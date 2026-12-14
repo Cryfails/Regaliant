@@ -16,6 +16,13 @@
 //! guest bytes by the opening upload; nothing is made here.
 //!
 //! Cost: one pass over the image's units per partner per distinct write that reaches a sparse partner; nothing for any other partner.
+//!
+//! The bound check of a read (`resource_sparse_bound`, `sparse_bound_case`) asks the record of one image about the bytes of one cell and gives
+//! three answers: bound; unbound (a current record shows a unit the cell meets that holds no memory, or bytes no unit names: `arena_gap`, with the
+//! case printed); not current over this image (map work waits for it, or the kernel's map changed inside its own span since the feed polled:
+//! `cpu_write_mapping_changed`, which every existing retake takes). A map change elsewhere in memory does not make the record not current.
+//! Cost per check: one record lookup, one pass over the image's units, one atomic compare for the gate; only after a map change one read of the
+//! log (shared by all checks of that generation, `Feed::map_current_over`).
 
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::resource::{Backing, Region, Resource, ResourceHistory, checked_end};
@@ -83,6 +90,33 @@ pub(super) fn reached_cells(
     }).collect()
 }
 
+/// The guest bytes of `part` of a sparse image in `layout` at `base`, pushed to `out` (one extent; one for each layer's tail when the image has one
+/// shared tail, `SINGLE_MIPTAIL`, whose bytes lie in every layer's slice). False when the layout does not say them.
+fn part_extents(
+    record: &SparseRecord, layout: &NativeLayout, base: u64, fs: &sparse::FormatSparse, block_mode: bool, part: Part, out: &mut Vec<(u64, u64)>,
+) -> bool {
+    let extent = |part| units::guest_extent(layout, base, record.levels, fs, block_mode, part);
+    match part {
+        Part::Tail(_) if fs.single_miptail() => (0..record.layers).all(|layer| {
+            extent(Part::Tail(sparse::Tail { layer })).map(|range| out.push(range)).is_some()
+        }),
+        _ => extent(part).map(|range| out.push(range)).is_some(),
+    }
+}
+
+/// Whether `part` can hold bytes of the cell the image span `span` names, by the part's own level and layer (its extent is not known): a unit
+/// lies on one level of one layer, a tail on every level from the first tail level, of its layer or of all of them with a shared tail.
+fn unit_may_meet(record: &SparseRecord, fs: &sparse::FormatSparse, part: Part, span: crate::gpu::native_frame::issue::seam::Span) -> bool {
+    let layers = span.first..span.first.saturating_add(span.count);
+    match part {
+        Part::Unit(u) | Part::Stencil(u) => (span.lo..=span.hi).contains(&u.level) && layers.contains(&u.layer),
+        Part::Tail(t) | Part::StencilTail(t) => {
+            span.hi >= units::tail_first(fs, record.levels) && (fs.single_miptail() || layers.contains(&t.layer))
+        }
+        Part::Meta(_) => false,
+    }
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// Check the actual native object before consulting its game backing.
     /// The active image at this base may be a different interpretation.
@@ -130,8 +164,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     ) -> Result<Vec<Backing>, &'static str> {
         if let Resource::Image { .. } = reach.resource {
             let entry = self.retained_resource_entry(reach)?;
-            if entry.sparse.is_some() && !self.resource_sparse_bound(entry, reach)? {
-                super::note_gap("sparse_unbound", reach);
+            if entry.sparse.is_some()
+                && let Some(case) = self.sparse_bound_case(entry, reach, &sparse::feed::KernelLog)?
+            {
+                super::note_gap_case("sparse_unbound", case, reach);
                 return Err(hole::ARENA_GAP);
             }
         }
@@ -141,58 +177,105 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// Verify that each sparse unit intersecting this resource claim is bound.
     /// Kernel mappings alone cannot prove that Vulkan accepted a sparse bind.
+    ///
+    /// Three answers (the same one [`NativeImages::sparse_bound_case`] gives, here without its case): `Ok(true)` bound; `Ok(false)` unbound (the
+    /// caller refuses `arena_gap`); `Err("cpu_write_mapping_changed")` the record is not current over this image (every existing retake takes it).
     pub(in crate::gpu::native_frame::images) fn resource_sparse_bound(
         &self, held: &Entry, reach: crate::gpu::native_frame::resource::Region,
     ) -> Result<bool, &'static str> {
-        let Resource::Image { surface, .. } = reach.resource else { return Ok(false) };
+        self.sparse_bound_case(held, reach, &sparse::feed::KernelLog).map(|unbound| unbound.is_none())
+    }
+
+    /// [`NativeImages::resource_sparse_bound`] over a given map log, with the case of an unbound answer: `Ok(None)` bound; `Ok(Some(case))` unbound,
+    /// the case naming which test of the record said so; `Err` not current over this image's span, or a refusal of the reach itself.
+    ///
+    /// A map change that leaves the image's own bytes alone does not make its record stale: a record is not current only when the feed has map
+    /// work waiting for this image, or the kernel's map changed inside the image's span since the feed last polled (`Feed::map_current_over`).
+    /// A record that is missing, another image's, or has no feed or binder behind it can never become current by a retake, so those stay unbound.
+    pub(in crate::gpu::native_frame::images) fn sparse_bound_case(
+        &self, held: &Entry, reach: crate::gpu::native_frame::resource::Region, log: &dyn sparse::feed::MapLog,
+    ) -> Result<Option<&'static str>, &'static str> {
+        let Resource::Image { surface, span, .. } = reach.resource else { return Ok(Some("not_an_image")) };
         let end = checked_end(reach.bytes)?;
-        let Some(record) = held.sparse.and_then(|id| self.sparse.record(id))
-            .filter(|record| record.image == surface.image
-                && (record.layers, record.levels) == (held.layers, held.levels)
-                && self.sparse_map_current())
-        else { return Ok(false) };
-        let layout = held.layout.as_ref().map_err(|why| why.name())?;
+        let Some(id) = held.sparse else { return Ok(Some("record_missing")) };
+        let Some(record) = self.sparse.record(id) else { return Ok(Some("record_missing")) };
+        if record.image != surface.image || (record.layers, record.levels) != (held.layers, held.levels) {
+            return Ok(Some("record_other_image"));
+        }
+        let Some(pending) = self.sparse.pending.as_ref() else { return Ok(Some("no_feed")) };
+        if pending.waiting_for(id) {
+            return Err(crate::gpu::native_frame::cpu_writes::map_changed("resident_reach.map_work_waits", reach.bytes));
+        }
+        if let Some(lane) = self.sparse.lane.as_ref() {
+            let own = held.range.map_or((reach.bytes.base, end), |(base, len)| (base, base.saturating_add(len)));
+            // The lane's lock is held for the question only; the refusal and its line come after.
+            match lane.with(|feed, binder| {
+                if binder.is_none() { Some("no_binder") } else if feed.map_current_over(log, id, own) { None } else { Some("map_moved") }
+            }) {
+                None => {}
+                Some("map_moved") => {
+                    return Err(crate::gpu::native_frame::cpu_writes::map_changed("resident_reach.map_moved_over_image", reach.bytes));
+                }
+                Some(case) => return Ok(Some(case)),
+            }
+        }
+        let want_stencil = surface.aspect == vk::ImageAspectFlags::STENCIL;
         let mut covered = Vec::new();
+        let mut extents = Vec::new();
         for &(part, resident) in &record.units {
             if matches!(part, Part::Meta(_)) { continue; }
             let stencil = matches!(part, Part::Stencil(_) | Part::StencilTail(_));
-            if stencil != (surface.aspect == vk::ImageAspectFlags::STENCIL) {
-                if !stencil && surface.aspect == vk::ImageAspectFlags::STENCIL && record.stencil.is_none() {
-                    return Ok(false);
+            if stencil != want_stencil {
+                if !stencil && want_stencil && record.stencil.is_none() {
+                    // The stencil bytes of a shared entry have no plane layout here to say which unit holds them.
+                    return Ok(Some("stencil_plane_unknown"));
                 }
                 continue;
             }
-            let range = if stencil {
-                record.stencil.as_ref().and_then(|guest| {
-                    let fs = guest.split.as_ref()?;
+            extents.clear();
+            let known = if stencil {
+                record.stencil.as_ref().is_some_and(|guest| guest.split.as_ref().is_some_and(|fs| {
                     let part = match part {
                         Part::Stencil(unit) => Part::Unit(unit),
                         Part::StencilTail(tail) => Part::Tail(tail),
-                        _ => return None,
+                        _ => return false,
                     };
-                    units::guest_extent(&guest.layout, guest.base, record.levels, fs, units::block_mode(&guest.layout, fs), part)
-                })
+                    part_extents(record, &guest.layout, guest.base, fs, units::block_mode(&guest.layout, fs), part, &mut extents)
+                }))
             } else {
-                units::guest_extent(layout, held.range.ok_or("resource_image_layout_unavailable")?.0, record.levels,
-                    &record.fs, record.block_mode, part)
+                let layout = held.layout.as_ref().map_err(|why| why.name())?;
+                let base = held.range.ok_or("resource_image_layout_unavailable")?.0;
+                part_extents(record, layout, base, &record.fs, record.block_mode, part, &mut extents)
             };
-            let Some((lo, hi)) = range else { return Ok(false) };
-            if lo < end && reach.bytes.base < hi {
-                if resident != Residency::Resident || record.place(part).is_none() {
-                    return Ok(false);
+            if !known {
+                // A unit whose guest bytes the layout does not say cannot be compared by bytes. Its identity says whether it can hold the reach at all.
+                let fs = record.stencil.as_ref().and_then(|g| g.split.as_ref()).filter(|_| stencil).unwrap_or(&record.fs);
+                if unit_may_meet(record, fs, part, span) {
+                    return Err("sparse_unit_extent_unknown");
                 }
-                covered.push((lo.max(reach.bytes.base), hi.min(end)));
+                continue;
+            }
+            for &(lo, hi) in &extents {
+                if lo < end && reach.bytes.base < hi {
+                    if resident != Residency::Resident {
+                        return Ok(Some("unit_not_resident"));
+                    }
+                    if record.place(part).is_none() {
+                        return Ok(Some("unit_unplaced"));
+                    }
+                    covered.push((lo.max(reach.bytes.base), hi.min(end)));
+                }
             }
         }
         covered.sort_unstable();
         let mut at = reach.bytes.base;
         for (lo, hi) in covered {
             if lo > at {
-                return Ok(false);
+                return Ok(Some("uncovered_bytes"));
             }
             at = at.max(hi);
         }
-        Ok(at == end)
+        Ok((at != end).then_some("uncovered_bytes"))
     }
 
     /// The sparse record stands for the binds now: the feed has no map work waiting and, with a live lane, the kernel's map has not moved since
@@ -405,6 +488,269 @@ mod tests {
         let mut odd = rec_clone(&rec);
         odd.units[0] = (Part::Unit(Unit { layer: 0, level: 0, block: None, slab: 0 }), Residency::NonResident);
         assert_eq!(reached_cells(&odd, &layout, V, &[(V, V + TILE)], cell.clone()), cell);
+    }
+
+    use crate::gpu::native_frame::images::version::ImageId;
+    use crate::gpu::native_frame::issue::seam::{Span, Surface};
+    use sparse::feed::{MapLog, Pages, SparseLane};
+    use sparse::host::ImageUnits;
+    use sparse::{BindList, MapEvent, PageRef, SparseBinds};
+    use std::cell::{Cell, RefCell};
+
+    /// The kernel log of a test: the generation now, the changes made, and whether the ring has lost its history.
+    struct Log {
+        now: Cell<u64>,
+        events: RefCell<Vec<MapEvent>>,
+        lost: Cell<bool>,
+        reads: Cell<u32>,
+    }
+    impl Log {
+        fn change(&self, start: u64, end: u64) {
+            self.now.set(self.now.get() + 1);
+            self.events.borrow_mut().push(MapEvent { map_gen: self.now.get(), start, end });
+        }
+    }
+    impl MapLog for Log {
+        fn generation(&self) -> u64 {
+            self.now.get()
+        }
+        fn changes_since(&self, generation: u64) -> Option<(u64, Vec<MapEvent>)> {
+            self.reads.set(self.reads.get() + 1);
+            (!self.lost.get()).then(|| (self.now.get(), self.events.borrow().iter().filter(|e| e.map_gen > generation).copied().collect()))
+        }
+    }
+
+    /// A pool that places every part and a bind queue that takes every list.
+    struct Pool;
+    impl Pages for Pool {
+        fn place(&mut self, _: SparseId, _: Part) -> Result<PageRef, &'static str> {
+            Ok(PageRef { chunk: 0, offset: 0 })
+        }
+    }
+    impl SparseBinds for Pool {
+        fn queue(&mut self, _: vk::Image, _: BindList) -> u64 {
+            0
+        }
+    }
+
+    struct Fix {
+        images: std::mem::ManuallyDrop<NativeImages>,
+        id: SparseId,
+        log: Log,
+        lane: Arc<SparseLane>,
+        tiles: Vec<((u32, u32), (u64, u64))>,
+    }
+
+    impl Fix {
+        /// The victim of the module's other tests (1920x540 RGBA16F at `V`, one unit per 64 KiB block, `resident` says which are bound), a lane
+        /// whose feed follows it with a binder, an empty pending list, and a log at generation 1 that the feed has seen.
+        fn new(resident: impl Fn((u64, u64)) -> bool) -> Fix {
+            let layout = game(1920, 540);
+            let all = tiles(&layout);
+            let mut images = std::mem::ManuallyDrop::new(NativeImages::new());
+            let mut victim = entry(V, layout.clone(), 1, 1, Made::Color);
+            victim.width = 1920;
+            victim.height = 540;
+            victim.format = vk::Format::R16G16B16A16_SFLOAT;
+            victim.image = vk::Image::from_raw(2);
+            let id = images.sparse.next_id();
+            victim.sparse = Some(id);
+            let fs = fs_of(&layout);
+            let mut parts = units::units_of_planes(&layout, V, 1, 1, &[], &fs, None, None).unwrap();
+            for (part, state) in parts.iter_mut() {
+                let Part::Unit(Unit { block: Some(at), .. }) = *part else { panic!("a unit a block: {part:?}") };
+                let extent = all.iter().find(|t| t.0 == at).unwrap().1;
+                *state = if resident(extent) { Residency::Resident } else { Residency::NonResident };
+            }
+            images.sparse.insert(id, SparseRecord {
+                image: victim.image, fs, block_bytes: 65536, memory_type_bits: 1, levels: 1, layers: 1, compressed: false,
+                block_mode: units::block_mode(&layout, &fs), geom: bindcheck::levels_of_image([1920, 540, 1], 1, false),
+                mask: units::LevelMask::of(&parts, 1, 1, &fs), units: parts.clone(), extra: units::Aspects::default(), stencil: None, view: None,
+            });
+            images.sparse.pending = Some(Arc::new(PendingMaps::default()));
+            let lane = Arc::new(SparseLane::new());
+            lane.set_binder(Box::new(Pool));
+            let map = Box::new(ImageUnits { layout: layout.clone(), base: V, layers: 1, levels: 1, fs });
+            lane.with(|feed, _| feed.register(id, victim.image, V, V + layout.slice_size, map, parts, 1));
+            images.sparse.lane = Some(lane.clone());
+            images.surf_insert(V, victim);
+            let log = Log { now: Cell::new(1), events: RefCell::new(Vec::new()), lost: Cell::new(false), reads: Cell::new(0) };
+            Fix { images, id, log, lane, tiles: all }
+        }
+
+        /// The cell of the victim over the bytes of its block `at`, as a read reaches it.
+        fn reach(&self, at: (u32, u32)) -> Region {
+            let (lo, hi) = self.tiles.iter().find(|t| t.0 == at).unwrap().1;
+            let image = self.images.active.surfaces[&V].image;
+            Region {
+                resource: Resource::Image {
+                    id: ImageId { logical: 1, incarnation: 1 },
+                    surface: Surface {
+                        base: V, image, view: vk::ImageView::null(), format: vk::Format::R16G16B16A16_SFLOAT,
+                        extent: vk::Extent3D { width: 1920, height: 540, depth: 1 }, aspect: vk::ImageAspectFlags::COLOR,
+                        image_aspect: vk::ImageAspectFlags::COLOR,
+                    },
+                    span: Span { base: V, lo: 0, hi: 0, first: 0, count: 1 },
+                },
+                bytes: GuestRange { base: lo, len: hi - lo },
+                rect: None, z: None, samples: None,
+            }
+        }
+
+        fn ask(&self, at: (u32, u32)) -> Result<Option<&'static str>, &'static str> {
+            self.images.sparse_bound_case(&self.images.active.surfaces[&V], self.reach(at), &self.log)
+        }
+
+        /// The submission poll: the feed takes the changes in (`nonres` is what the arena says is unmapped), the work goes to the store's list.
+        fn poll(&self, nonres: Vec<(u64, u64)>) {
+            let out = self.lane.with(|feed, _| feed.poll(&self.log, &move |_| nonres.clone(), &mut Pool));
+            self.images.sparse.pending.as_ref().unwrap().push(out.events, out.changes);
+        }
+    }
+
+    #[test]
+    fn a_map_change_outside_the_image_does_not_unbind_a_bound_read() {
+        let fix = Fix::new(|_| true);
+        assert_eq!(fix.ask((0, 0)), Ok(None), "nothing moved");
+        fix.log.change(0x1000, 0x2000);
+        assert!(fix.lane.with(|feed, _| feed.gate().moved(&fix.log)), "the gate moved: the old test would have said unbound");
+        assert_eq!(fix.ask((0, 0)), Ok(None));
+        assert_eq!(fix.ask((5, 2)), Ok(None));
+    }
+
+    #[test]
+    fn a_map_change_inside_the_image_is_not_current_until_the_feed_has_polled() {
+        let fix = Fix::new(|_| true);
+        let (lo, _) = fix.tiles.iter().find(|t| t.0 == (3, 1)).unwrap().1;
+        fix.log.change(lo + 0x100, lo + 0x200);
+        assert_eq!(fix.ask((0, 0)), Err("cpu_write_mapping_changed"), "a retake is asked for, not an unbound answer");
+        // The retake after the map work: the poll has taken the change in, the record stands.
+        fix.poll(Vec::new());
+        assert_eq!(fix.ask((0, 0)), Ok(None));
+        // The ring that no longer reaches back is not a current record either.
+        fix.log.change(lo, lo + 8);
+        fix.log.lost.set(true);
+        assert_eq!(fix.ask((0, 0)), Err("cpu_write_mapping_changed"));
+    }
+
+    #[test]
+    fn map_work_waiting_for_this_image_is_not_current() {
+        let fix = Fix::new(|_| true);
+        let (lo, hi) = fix.tiles.iter().find(|t| t.0 == (0, 0)).unwrap().1;
+        fix.log.change(lo, hi);
+        fix.poll(vec![(lo, hi)]);
+        assert!(fix.images.sparse.pending.as_ref().unwrap().waiting_for(fix.id));
+        assert_eq!(fix.ask((1, 0)), Err("cpu_write_mapping_changed"), "the store has not taken the unmap of block (0, 0)");
+        fix.images.sparse.pending.as_ref().unwrap().take();
+        assert_eq!(fix.ask((1, 0)), Ok(None), "taken");
+    }
+
+    #[test]
+    fn a_unit_the_record_shows_unbound_under_the_reach_is_still_unbound() {
+        let fix = Fix::new(|(lo, _)| lo != V);
+        assert_eq!(fix.ask((0, 0)), Ok(Some("unit_not_resident")));
+        assert_eq!(fix.ask((1, 0)), Ok(None), "a bound block next to it");
+        // A change of memory elsewhere does not turn the answer into a retake or into bound.
+        fix.log.change(0x1000, 0x2000);
+        assert_eq!(fix.ask((0, 0)), Ok(Some("unit_not_resident")));
+        assert_eq!(fix.ask((1, 0)), Ok(None));
+    }
+
+    #[test]
+    fn the_cases_of_a_record_that_no_retake_can_make_current_stay_unbound() {
+        let mut fix = Fix::new(|_| true);
+        let id = fix.id;
+        fix.images.sparse.records.get_mut(&id).unwrap().image = vk::Image::from_raw(9);
+        assert_eq!(fix.ask((0, 0)), Ok(Some("record_other_image")));
+        fix.images.sparse.records.get_mut(&id).unwrap().image = vk::Image::from_raw(2);
+        assert_eq!(fix.ask((0, 0)), Ok(None));
+        fix.images.sparse.pending = None;
+        assert_eq!(fix.ask((0, 0)), Ok(Some("no_feed")));
+        let mut fix = Fix::new(|_| true);
+        fix.images.sparse.lane = Some(Arc::new(SparseLane::new()));
+        assert_eq!(fix.ask((0, 0)), Ok(Some("no_binder")), "a lane with no binder binds nothing");
+    }
+
+    #[test]
+    fn a_unit_with_no_known_extent_is_skipped_when_it_cannot_meet_the_reach_and_refused_when_it_may() {
+        let mut fix = Fix::new(|_| true);
+        let id = fix.id;
+        // A slab of a block unit has no extent in block mode. Layer 5 is not a layer of the reach.
+        let slab = |layer| (Part::Unit(Unit { layer, level: 0, block: None, slab: 1 }), Residency::Resident);
+        fix.images.sparse.records.get_mut(&id).unwrap().units.push(slab(5));
+        assert_eq!(fix.ask((0, 0)), Ok(None), "another layer: skipped");
+        fix.images.sparse.records.get_mut(&id).unwrap().units.push(slab(0));
+        assert_eq!(fix.ask((0, 0)), Err("sparse_unit_extent_unknown"), "its own layer and level: it may hold the reach");
+    }
+
+    #[test]
+    fn a_block_no_unit_names_leaves_its_bytes_unbound() {
+        let mut fix = Fix::new(|_| true);
+        let id = fix.id;
+        let units = &mut fix.images.sparse.records.get_mut(&id).unwrap().units;
+        let hole = units.iter().position(|u| matches!(u.0, Part::Unit(Unit { block: Some((2, 0)), .. }))).unwrap();
+        units.remove(hole);
+        assert_eq!(fix.ask((2, 0)), Ok(Some("uncovered_bytes")));
+        assert_eq!(fix.ask((3, 0)), Ok(None));
+    }
+
+    #[test]
+    fn the_checks_of_one_generation_read_the_log_once() {
+        let fix = Fix::new(|_| true);
+        fix.log.change(0x1000, 0x2000);
+        for at in [(0, 0), (1, 0), (2, 0), (3, 0)] {
+            assert_eq!(fix.ask(at), Ok(None));
+        }
+        assert_eq!(fix.log.reads.get(), 1);
+    }
+
+    fn rec_of(fs: FormatSparse, layers: u32, levels: u32) -> SparseRecord {
+        SparseRecord {
+            image: vk::Image::from_raw(2), fs, block_bytes: 65536, memory_type_bits: 1, levels, layers, compressed: false, block_mode: true,
+            geom: Vec::new(), units: Vec::new(), mask: units::LevelMask::of(&[], layers, levels, &fs), extra: units::Aspects::default(),
+            stencil: None, view: None,
+        }
+    }
+
+    #[test]
+    fn a_shared_tail_lies_in_every_layer_and_a_layer_tail_in_its_own() {
+        let layout = NativeLayout::for_game(&SurfaceDesc { sw_mode: 27, format: 71, width: 256, height: 256, levels: 4, slices: 2, linear_pitch: None }).unwrap();
+        let tail = |flags| FormatSparse { granularity: [layout.block_w, layout.block_h, 1], flags, first_tail_lod: 2, tail_size: 0x1000, tail_offset: 0, tail_stride: 0 };
+        let (own, shared) = (tail(vk::SparseImageFormatFlags::empty()), tail(vk::SparseImageFormatFlags::SINGLE_MIPTAIL));
+        let mut out = Vec::new();
+        assert!(part_extents(&rec_of(shared, 2, 4), &layout, V, &shared, true, Part::Tail(sparse::Tail { layer: 0 }), &mut out));
+        assert_eq!(out.len(), 2, "one extent for each layer's slice");
+        assert_eq!(out[1].0, out[0].0 + layout.slice_size);
+        assert_eq!(out[1].1 - out[1].0, out[0].1 - out[0].0);
+        out.clear();
+        assert!(part_extents(&rec_of(own, 2, 4), &layout, V, &own, true, Part::Tail(sparse::Tail { layer: 1 }), &mut out));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, units::guest_extent(&layout, V, 4, &own, true, Part::Tail(sparse::Tail { layer: 1 })).unwrap().0);
+        // A layout that has fewer levels than the record names gives no tail extent.
+        out.clear();
+        let short = NativeLayout::for_game(&SurfaceDesc { sw_mode: 27, format: 71, width: 256, height: 256, levels: 1, slices: 1, linear_pitch: None }).unwrap();
+        assert!(!part_extents(&rec_of(own, 1, 4), &short, V, &own, true, Part::Tail(sparse::Tail { layer: 0 }), &mut out));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_part_may_meet_a_cell_by_its_own_level_and_layer() {
+        let layout = game(256, 256);
+        let fs = FormatSparse { first_tail_lod: 2, tail_size: 0x1000, ..fs_of(&layout) };
+        let shared = FormatSparse { flags: vk::SparseImageFormatFlags::SINGLE_MIPTAIL, ..fs };
+        let rec = rec_of(fs, 4, 4);
+        let cell = |lo, hi, first, count| Span { base: V, lo, hi, first, count };
+        let unit = |layer, level| Part::Unit(Unit { layer, level, block: None, slab: 1 });
+        assert!(unit_may_meet(&rec, &fs, unit(1, 0), cell(0, 0, 1, 1)));
+        assert!(!unit_may_meet(&rec, &fs, unit(1, 0), cell(0, 0, 2, 1)), "another layer");
+        assert!(!unit_may_meet(&rec, &fs, unit(1, 1), cell(0, 0, 1, 1)), "another level");
+        assert!(unit_may_meet(&rec, &fs, unit(3, 1), cell(0, 2, 2, 2)), "a span of levels and layers");
+        let tail = Part::Tail(sparse::Tail { layer: 2 });
+        assert!(unit_may_meet(&rec, &fs, tail, cell(2, 2, 2, 1)));
+        assert!(!unit_may_meet(&rec, &fs, tail, cell(1, 1, 2, 1)), "a level before the tail");
+        assert!(!unit_may_meet(&rec, &fs, tail, cell(2, 2, 0, 1)), "another layer's own tail");
+        assert!(unit_may_meet(&rec, &shared, tail, cell(2, 2, 0, 1)), "a shared tail holds every layer");
+        assert!(!unit_may_meet(&rec, &fs, Part::Meta(sparse::Tail { layer: 0 }), cell(0, 3, 0, 4)));
     }
 
     fn rec_clone(r: &SparseRecord) -> SparseRecord {

@@ -18,6 +18,7 @@ struct Fake {
     top: [AtomicU64; MAX_QUEUES],
     next_cmd: AtomicU64,
     side_top: [AtomicU64; MAX_QUEUES],
+    bind_reached: AtomicU64,
     barriers: Mutex<Vec<CmdId>>,
 }
 
@@ -37,6 +38,12 @@ impl Backend for Fake {
     fn side_submit(&self, slot: usize, side: &Side) -> Result<(), BackendError> {
         self.side_top[slot].store(side.value, Ordering::SeqCst);
         Ok(())
+    }
+    fn bind_sparse(&self, _batch: &binds::BindBatch) -> Result<(), BackendError> {
+        Ok(())
+    }
+    fn bind_value(&self) -> Result<u64, BackendError> {
+        Ok(self.bind_reached.load(Ordering::SeqCst))
     }
     fn wait_barrier(&self, cmd: CmdId) {
         self.barriers.lock().push(cmd);
@@ -90,6 +97,56 @@ impl Rig {
 
 fn label(addr: u64, value: u64) -> Effect {
     Effect::Label { addr, value, wide: false }
+}
+
+pub(crate) fn check_distinct_timelines() {
+    use crate::gpu::native_frame::{
+        compute::GuestRange,
+        issue::seam::RangeMark,
+        resource::{Backing, Retirement, Storage},
+    };
+
+    let r = Rig::new();
+    let slot = r.cs();
+    let s = &r.spine;
+    s.open_cmd(slot).unwrap();
+    let after = s.side_split(slot).unwrap();
+    let (cmd, pool) = s.side_cmd(slot).unwrap();
+    let value = s.queue_side(slot, cmd, pool, after).unwrap();
+    let side = OrderBatch { timeline: Timeline::GraphicsSide(slot), value };
+    let main = OrderBatch { timeline: Timeline::Queue(slot), value: after };
+    assert_eq!(s.phase(side), Ok(Phase::Completed));
+    assert_eq!(s.phase(main), Ok(Phase::Submitted));
+    assert!(s.orders_batch(side, main).unwrap());
+    assert!(!s.orders_batch(main, side).unwrap());
+
+    let bind = s.queue_bind(vec![binds::ImageBindOp {
+        image: 1,
+        blocks: vec![],
+        opaque: vec![binds::OpaqueBind { resource_offset: 0, size: 4096, memory: None, metadata: false }],
+        ordered: false,
+        about: None,
+    }]).unwrap();
+    let bind = OrderBatch { timeline: Timeline::SparseBind, value: bind };
+    assert_eq!(s.phase(bind), Ok(Phase::Recorded));
+    assert_eq!(s.advance(bind, Access::CpuWrite { slot: None }), Ok(Dependency::Wait(bind)));
+    assert_eq!(s.phase(bind), Ok(Phase::Submitted));
+    r.fake.bind_reached.store(bind.value, Ordering::Release);
+    assert_eq!(s.phase(bind), Ok(Phase::Completed));
+    assert_eq!(s.phase(main), Ok(Phase::Submitted));
+
+    let sealed = Retirement {
+        run: Backing {
+            allocation: 1,
+            storage: Storage::Owned { bytes: GuestRange { base: A, len: 4096 }, offset: 0, lifetime: 1 },
+            mark: RangeMark { touched: 0, image: 0, cp: 0, map: 0, copies: 0 },
+            watch: 0,
+        },
+        last_uses: Box::new([main, side, bind]),
+    };
+    assert_eq!(s.advance_retirement(&sealed), Ok(false));
+    r.finish_all();
+    assert_eq!(s.advance_retirement(&sealed), Ok(true));
 }
 
 /// Every form of an effect that writes: a 32-bit label, a 64-bit label, a clock stamp, deferred words. Each refuses a read of its

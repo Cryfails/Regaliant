@@ -27,6 +27,18 @@ struct Planner<'a> {
     upload: Option<&'a mut dyn ConversionUpload>,
 }
 
+/// One plain line when a transfer plan is refused `image_guest_bytes_compressed` (the line of `NativeImages::note_guest_compressed`; the
+/// planner holds no store, so the reader is the access it was asked for). Once per case and address, 48 lines in all. No behaviour change.
+fn note_compressed(case: &'static str, bytes: GuestRange, access: Option<Access>) {
+    static SEEN: parking_lot::Mutex<Vec<(&'static str, u64)>> = parking_lot::Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock();
+        if seen.len() >= 48 || seen.contains(&(case, bytes.base)) { return; }
+        seen.push((case, bytes.base));
+    }
+    crate::info!("NFRAME LIVE guest_bytes_compressed case={case} at={:#x} read={:#x}+{:#x} reader={access:?}", bytes.base, bytes.base, bytes.len);
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(crate) fn transfer_planner<'a>(
         history: &'a History<'a>,
@@ -459,6 +471,7 @@ impl Planner<'_> {
         let end = checked_end(from.bytes)?;
         for meta in history.layout(id, surface.aspect)?.metadata.iter() {
             if from.bytes.base < checked_end(*meta)? && meta.base < end {
+                note_compressed("transfer_colour_meets_metadata", from.bytes, None);
                 return Err("image_guest_bytes_compressed");
             }
         }
@@ -492,9 +505,11 @@ impl Planner<'_> {
         if matches!(to.resource, Resource::Metadata(_))
             && (!matches!(from.resource, Resource::Metadata(_)) || !byte_content)
         {
+            note_compressed("transfer_into_metadata", to.bytes, Some(access));
             return Err("image_guest_bytes_compressed");
         }
         if to_image && matches!(from.resource, Resource::Metadata(_)) {
+            note_compressed("transfer_metadata_into_image", from.bytes, Some(access));
             return Err("image_guest_bytes_compressed");
         }
         if matches!(from.resource, Resource::Host) && to_image {
@@ -662,6 +677,7 @@ impl Planner<'_> {
         if matches!(from.resource, Resource::Metadata(_))
             && self.contents.metadata(bytes, access)? != version.id
         {
+            note_compressed("transfer_metadata_version_changed", bytes, Some(access));
             return Err("image_guest_bytes_compressed");
         }
         if let Producer::Gpu { ref write, .. } = version.producer {

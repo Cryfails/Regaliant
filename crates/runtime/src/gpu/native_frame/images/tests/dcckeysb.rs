@@ -4,7 +4,7 @@
 use super::*;
 use crate::gpu::native_frame::images::refill::dcccompose;
 use crate::gpu::native_frame::images::refill::dcckeymap::{self, Rect, Shape};
-use crate::gpu::native_frame::images::refill::dcckeys::{why, KeysMade};
+use crate::gpu::native_frame::images::refill::dcckeys::{why, KeysMade, WriterProof};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -316,6 +316,35 @@ fn dcc_keys_singles_of_every_texel_size_take_the_colour_of_their_256_byte_block(
     assert!(said(&im).is_empty());
 }
 
+/// live18 unit D2: a comp to single key in a mip tail level is composed, not refused. The walk gives a tail level as one rectangle of the whole level (its keys are one
+/// byte throughout); it is cut into tiles whose block corners are texels of the level (the tail coordinates are whole `Block256_2d` blocks, `detile.rs`).
+#[test]
+fn dcc_keys_comp_to_single_in_the_mip_tail_is_composed_by_the_levels_own_blocks() {
+    let mut w = view_tsharp(6, 0, 5, 1);
+    w[3] = (w[3] & !(0x1f << 20)) | (27 << 20);
+    let meta = (0x1000_0000u64 + 0x100_0000) >> 8;
+    w[6] = DCC_ENABLE | DCC_PIPE_ALIGNED | DCC_ALPHA_ON_MSB | (((meta & 0xFF) as u32) << 24);
+    w[7] = (meta >> 8) as u32;
+    let s = texture_spec(&w).expect("a DCC chain T#");
+    let first_tail = s.layout.as_ref().unwrap().mips.iter().position(|m| m.tail.is_some()).expect("the chain has a tail") as u32;
+    assert!(first_tail >= 1 && first_tail < 6);
+    let mut im = live();
+    let made = im.texture_dcc_from_keys(&PatternArena::of(&[0x10]), &s);
+    assert!(said(&im).is_empty(), "{:?}", said(&im));
+    let KeysMade::Compose(c) = made else { panic!("a compose") };
+    for level in 0..6u32 {
+        let area: u64 = c.singles.iter().filter(|r| r.level == level).map(|r| u64::from(r.w) * u64::from(r.h)).sum();
+        assert_eq!(area, u64::from((256u32 >> level).max(1)).pow(2), "level {level}: every texel in one tile");
+    }
+    assert!(c.singles.iter().any(|r| r.level >= first_tail), "the tail's levels are composed");
+    assert_eq!(c.singles.len(), c.origins.len());
+    for (r, o) in c.singles.iter().zip(&c.origins) {
+        assert_eq!(*o, dcckeymap::block_origin(2, r.x, r.y).unwrap(), "RGBA8: the corner of the 8x8 block of the level's own coordinates");
+        assert!(o.0 <= r.x && o.1 <= r.y, "the colour's texel is a texel of the level");
+        assert!(r.w <= c.tile.0 && r.h <= c.tile.1, "a tail tile is a tile, not the whole level");
+    }
+}
+
 /// The block's corner of a texel, by texel size and edge (the table is addrlib's; an element size over 16 bytes has none).
 #[test]
 fn dcc_keys_block_origin_is_the_blocks_corner() {
@@ -514,18 +543,42 @@ fn dcc_keys_compose_unoffered_on_a_made_up_device() {
     vkformat::made_up_device(None);
 }
 
+/// A made-up memory manager that proves the reach of an unknown writer has no other view of its physical bytes (`WriterProof::aliases_of` answers none): no direct
+/// backing, no watch.
+struct NoOtherViews;
+
+impl WriterProof for NoOtherViews {
+    fn generation(&self) -> u64 { 1 }
+    fn backing(&self, _: u64, _: u64) -> Option<crate::mem::DirectBacking> { None }
+    fn current(&self, _: &[crate::mem::DirectBacking]) -> Vec<bool> { Vec::new() }
+    fn aliases_of(&self, _: u64, _: u64) -> Option<Vec<(u64, u64)>> { Some(Vec::new()) }
+}
+
 /// R5: an unknown writer whose reach is bounded leaves the keys of metadata outside its spans readable; an unbounded one still turns the read off.
+/// Where the memory manager proves the aliases of the reach (a made-up report), the held fill the reach cannot meet stays (live17 unit D, `void_unknown_writes`); the real
+/// manager cannot prove the aliases of an unmapped reach, so there the whole drop runs, as the unbounded write's does (`bounded.whole`).
 #[test]
 fn dcc_keys_unknown_reach() {
     let s = spec(56, 64, 64, 27, true);
     let (lo, size) = texture_dcc_meta(&s).unwrap();
     let mut reach = RangeSet::default();
     reach.add(lo + size + 0x10_0000, lo + size + 0x11_0000);
-    // A reach that misses the metadata: the keys are read (and the old voids happened: the proof of fills is gone).
+    // A reach that misses the metadata, aliases proven: the fill over the metadata stays held (the writer cannot have written it), and the keys are read.
+    let mut im = live();
+    im.refills.meta_writes.writers = Some(Box::new(NoOtherViews));
+    im.refills.meta.add(lo, lo + size, 0x4040_4040);
+    ImageStore::memory_write_unknown_reach(&mut im, &reach);
+    assert!(matches!(im.refills.meta.find(lo, lo + size), metaclear::Found::Whole(_)), "the fill the reach cannot meet is kept");
+    assert_eq!((im.refills.meta_writes.bounded.cuts, im.refills.meta_writes.bounded.whole, im.refills.meta_writes.unknown), (1, 0, 0));
+    let arena = PatternArena::of(&[0xFF]);
+    assert!(matches!(im.texture_dcc_from_keys(&arena, &s), KeysMade::Plain));
+    assert_eq!(arena.reads.get(), 1);
+    // The same reach, the real memory manager (nothing is mapped here, so the aliases cannot be proven): every held fill ends, as for an unbounded write.
     let mut im = live();
     im.refills.meta.add(lo, lo + size, 0x4040_4040);
     ImageStore::memory_write_unknown_reach(&mut im, &reach);
-    assert!(im.refills.meta.is_empty(), "every old void of the unknown writer stays");
+    assert!(im.refills.meta.is_empty(), "unproven aliases: the whole drop");
+    assert_eq!((im.refills.meta_writes.bounded.cuts, im.refills.meta_writes.bounded.whole), (0, 1));
     let arena = PatternArena::of(&[0xFF]);
     assert!(matches!(im.texture_dcc_from_keys(&arena, &s), KeysMade::Plain));
     assert_eq!(arena.reads.get(), 1);

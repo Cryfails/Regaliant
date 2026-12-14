@@ -2291,23 +2291,30 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     // A read-only texture made from the arena has no competing image writer. Match the
-    // actual held cell and its metadata before allowing raw data into the compose. No
+    // actual held cells and their metadata before allowing raw data into the compose. No
     // target, alias handoff, saved image, stale writer or previously refused cell qualifies.
-    pub(super) fn held_single(&self, arena: &dyn Arena, s: &TextureSpec) -> Option<Box<dcckeys::Compose>> {
+    // `levels` and `layers` are the view the bind reads (the same the refill plan is asked for): the cells this refresh uploads are the owed cells inside it
+    // (`take_intersect`), and the compose writes those cells only (`dcckeys::single_compose_of_cells`), so a texture of any number of levels and layers composes.
+    pub(super) fn held_single(&self, arena: &dyn Arena, s: &TextureSpec, levels: (u32, u32), layers: (u32, u32)) -> Option<Box<dcckeys::Compose>> {
         let base = s.t.base;
         let e = self.active.surfaces.get(&base)?;
         let rec = self.refills.refill.stale.get(&base)?;
         let (lo, size) = texture_dcc_meta(s).ok()?;
+        let slice = s.layout.as_ref().ok()?.slice_size;
         if e.made != Made::Texture || !e.compressed() || e.aspect != vk::ImageAspectFlags::COLOR
-            || family_of(e) != family_of_spec(s) || e.layers != 1 || e.saved_gpu || e.native_made
+            || family_of(e) != family_of_spec(s) || e.layers != s.layers || e.levels != s.levels || e.saved_gpu || e.native_made
             || e.stale || e.incomplete || e.any_created_holes() || self.contents.ledger.is_recorded(base)
-            || self.contents.ledger.refused.contains(&(base, 0, 0)) || rec.all || !rec.cells.contains(&(0, 0))
+            || rec.all
             || !rec.alias.is_empty() || !rec.alias_only.is_empty() || !rec.never.is_empty()
             || self.meta_span(base, e) != Some((lo, lo.checked_add(size)?))
-            || e.range != Some((base, s.layout.as_ref().ok()?.slice_size)) {
+            || e.range != Some((base, slice.checked_mul(u64::from(s.layers))?)) {
             return None;
         }
-        self.pending_single(arena, s)
+        let cells = take_intersect(&mut Evaluation::<SealOff>::off(), rec, e, levels, layers)?;
+        if cells.iter().any(|&(level, layer)| self.contents.ledger.refused.contains(&(base, level, layer))) {
+            return None;
+        }
+        self.pending_single(arena, s, Some(&cells))
     }
 
     fn refill_for_texture_view(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<&TextureSpec>) -> Result<(), &'static str> {
@@ -2343,7 +2350,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     if clear.is_ok() {
                         return Ok(());
                     }
-                    if !write && let Some(c) = self.held_single(io.arena, s) {
+                    if !write && let Some(c) = self.held_single(io.arena, s, levels, layers) {
                         let caps = self.transfer_caps();
                         let Some(plan) = self.refill_plan_with::<true, SealOff, _>(&mut Evaluation::off(), io.arena,
                             base, levels, layers, caps, &super::gpudetile::available, &mut NativeAsk, false, Some(&*io.rec), Some(&c))?

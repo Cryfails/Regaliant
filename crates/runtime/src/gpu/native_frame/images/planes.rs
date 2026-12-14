@@ -2155,7 +2155,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// 256 byte block (Mesa radv `radv_clear_dcc_comp_to_single`: the clear value is stored "at the beginning of every 256B block", `dcccompose.rs`), so the target's
     /// texels become, block by block, the colour the block's first texel holds. The PC way is `dcccompose.rs`: Vulkan copies of the image's own texels through one
     /// scratch image, no shader, no CPU read of any texel. It is taken here when
-    /// * the layout of the keys is addressed (`dcckeymap::walk`: the 64KB_R_X mode of a single sample surface, an element size with a block rule, no mip tail level),
+    /// * the blocks are addressed (`dcckeymap::uniform_singles`: every swizzle mode that has DCC, every sample count, every level including the mip tail's, every layer, an
+    ///   element size with a block rule; no key is placed, a whole fill needs none),
     /// * the first texels are the engine's own: a native write was recorded for the image (this frame, or an earlier frame's work made it), no writer of it was refused, no other hole is named and the arena owes it no cell
     ///   (else the texels the compose would read are not the game's, and the refusal stays, named, with the reason in the trace line),
     /// * the compose fits the frame's budget (`dcccompose.rs::compose_measure`: the device's report, not a number) and the device offers the copies.
@@ -2186,7 +2187,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let (first_layer, layer_count) = slices.unwrap_or((0, e.layers));
             let ledger = &self.contents.ledger;
             let base = t.base;
-            let cells: Vec<(u64, u32, u32)> = (0..e.levels.min(shape.first_tail.max(1)))
+            // Every level the compose writes, the mip tail's levels included.
+            let cells: Vec<(u64, u32, u32)> = (0..e.levels.max(1))
                 .flat_map(|level| (first_layer..first_layer.saturating_add(layer_count)).map(move |layer| (base, level, layer))).collect();
             if !(ledger.is_recorded(base) || e.native_made) {
                 return Err("first_texels_never_written");

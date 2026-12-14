@@ -8,6 +8,7 @@
 //! sampled: aliased HUD text and edges).
 
 use crate::gpu::native_frame::hostlife::vk_lost;
+use crate::gpu::native_frame::present::validation::{self, WindowEvent, WindowResult};
 use crate::gpu::native_frame::worker::output_settings::Backend;
 use super::{ctx, window};
 use ash::vk;
@@ -42,6 +43,16 @@ struct Half {
     format: vk::Format,
     width: u32,
     height: u32,
+}
+
+type WindowReadback = (vk::Buffer, vk::DeviceMemory, *mut u8, u32, u32);
+
+unsafe fn free_window_readback(c: &super::Ctx, (buf, mem, ..): WindowReadback) {
+    unsafe {
+        c.device.destroy_buffer(buf, None);
+        c.device.unmap_memory(mem);
+        c.device.free_memory(mem, None);
+    }
 }
 
 struct Presenter {
@@ -98,6 +109,16 @@ struct Presenter {
     menu_layout: Option<(u64, std::sync::Arc<crate::menubox::Layout>)>,
     /// The last present's id on this swapchain (`DS_PRESENT_STATS=1`: `waiter`).
     present_id: u64,
+    window_readback: [Option<WindowReadback>; FRAMES],
+    recording_failed: bool,
+}
+
+struct PresentWait {
+    generation: u64,
+    swapchain: u64,
+    id: u64,
+    queued_at: std::time::Instant,
+    evidence: Option<WindowEvent>,
 }
 
 /// On-screen frame times (`DS_PRESENT_STATS=1`): each present's id goes to a thread that waits
@@ -105,40 +126,42 @@ struct Presenter {
 /// swapchain is not destroyed while it waits (`PW_LOCK`, and `PW_GEN` drops older waits).
 static PW_LOCK: Mutex<()> = Mutex::new(());
 static PW_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static PW_TX: Mutex<Option<std::sync::mpsc::Sender<(u64, u64, u64, std::time::Instant)>>> = Mutex::new(None);
+static PW_TX: Mutex<Option<std::sync::mpsc::SyncSender<PresentWait>>> = Mutex::new(None);
 /// Frames by refreshes shown (1 to 7, 8 and more), all intervals and those over 25 ms.
 static PW_STATS: Mutex<([u64; 9], u64, u64)> = Mutex::new(([0; 9], 0, 0));
 /// The time from a present's call to its present wait's return (when the display showed it),
 /// in quarter milliseconds up to 64 ms (the last bucket: more).
 static PW_LATENCY: Mutex<[u64; 257]> = Mutex::new([0; 257]);
 
-fn present_waiter(rx: std::sync::mpsc::Receiver<(u64, u64, u64, std::time::Instant)>) {
+fn present_waiter(rx: std::sync::mpsc::Receiver<PresentWait>) {
     crate::log::set_thread_name("present-wait");
     let c = ctx();
     let pw = ash::khr::present_wait::Device::new(&c.instance, &c.device);
     let mut prev: Option<std::time::Instant> = None;
     let mut missed = 0u32;
-    while let Ok(first) = rx.recv() {
-        // (Behind, after a wait that timed out: only the newest present is waited for.)
-        let (mut generation, mut sc, mut id, mut at) = first;
-        while let Ok(m) = rx.try_recv() {
-            (generation, sc, id, at) = m;
-            prev = None;
+    while let Ok(mut wait) = rx.recv() {
+        // Statistics may skip intermediate samples. A validation wait keeps its own ID.
+        if !validation::ENABLED {
+            while let Ok(newest) = rx.try_recv() {
+                wait = newest;
+                prev = None;
+            }
         }
+        let PresentWait { generation, swapchain, id, queued_at, evidence } = wait;
         let start = std::time::Instant::now();
-        loop {
+        let confirmed = loop {
             let g = PW_LOCK.lock();
             if PW_GEN.load(std::sync::atomic::Ordering::Relaxed) != generation {
                 prev = None;
-                break;
+                break false;
             }
             use ash::vk::Handle;
-            let r = unsafe { pw.wait_for_present(vk::SwapchainKHR::from_raw(sc), id, 20_000_000).map_err(vk_lost("vkWaitForPresent")) };
+            let r = unsafe { pw.wait_for_present(vk::SwapchainKHR::from_raw(swapchain), id, 20_000_000).map_err(vk_lost("vkWaitForPresent")) };
             drop(g);
             match r {
                 Ok(()) => {
                     let now = std::time::Instant::now();
-                    let q = (now.saturating_duration_since(at).as_secs_f64() * 4000.0) as usize;
+                    let q = (now.saturating_duration_since(queued_at).as_secs_f64() * 4000.0) as usize;
                     PW_LATENCY.lock()[q.min(256)] += 1;
                     if let Some(p) = prev {
                         let gap = now.duration_since(p).as_secs_f64();
@@ -150,7 +173,7 @@ fn present_waiter(rx: std::sync::mpsc::Receiver<(u64, u64, u64, std::time::Insta
                         s.2 += (gap > 0.025) as u64;
                     }
                     prev = Some(now);
-                    break;
+                    break true;
                 }
                 Err(vk::Result::TIMEOUT) if start.elapsed() < std::time::Duration::from_secs(1) => continue,
                 r => {
@@ -160,9 +183,12 @@ fn present_waiter(rx: std::sync::mpsc::Receiver<(u64, u64, u64, std::time::Insta
                         crate::warn!("present waits: present {id} not shown within a second ({r:?}){}", if missed == 3 { "; not logged again" } else { "" });
                     }
                     prev = None;
-                    break;
+                    break false;
                 }
             }
+        };
+        if let Some(event) = evidence {
+            event.report(if confirmed { WindowResult::Presented } else { WindowResult::Unconfirmed });
         }
     }
 }
@@ -734,8 +760,13 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
             if modes.is_empty() {
                 return Err("present_surface_modes_empty".into());
             }
-            let mode = present_mode(p.backend, &modes, caps.max_image_count);
-            if mode == vk::PresentModeKHR::FIFO {
+            let mode = if validation::ENABLED && super::PRESENT_WAIT.load(std::sync::atomic::Ordering::Relaxed) {
+                // A successful wait in MAILBOX can also mean the image was replaced.
+                vk::PresentModeKHR::FIFO
+            } else {
+                present_mode(p.backend, &modes, caps.max_image_count)
+            };
+            if mode == vk::PresentModeKHR::FIFO && !validation::ENABLED {
                 crate::warn!("present_fifo_only: surface offers neither mailbox nor immediate presentation");
             }
             mode
@@ -774,6 +805,9 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
             {
                 let q = c.queue.lock();
                 c.device.queue_wait_idle(*q).map_err(vk_lost("vkQueueWaitIdle")).ok();
+            }
+            for readback in p.window_readback.iter_mut().filter_map(Option::take) {
+                free_window_readback(c, readback);
             }
             // (No present wait on it meanwhile, and none after: `present_waiter`.)
             let _pw = PW_LOCK.lock();
@@ -1121,6 +1155,8 @@ pub fn init(title: &str) -> Result<(), String> {
             menu_float: None,
             menu_layout: None,
             present_id: 0,
+            window_readback: [None; FRAMES],
+            recording_failed: false,
         };
         super::framewatch::init_from_env();
         create_swapchain(&mut p)?;
@@ -1147,11 +1183,15 @@ fn barrier(c: &super::Ctx, cmd: vk::CommandBuffer, img: vk::Image, old: vk::Imag
 
 /// Presents one frame as it is (the SDR path, or HDR10 for `Source::Image`'s `hdr`). Returns false if presentation is not possible (minimized).
 pub fn present(src: Source) -> bool {
-    present_with(src, Output::SDR, Backend::current(), None)
+    present_with(src, Output::SDR, Backend::current(), None, None)
 }
 
-pub(crate) fn present_native(src: Source, out: Output, ordinal: u64) -> bool {
-    present_with(src, out, Backend::Native, Some(ordinal))
+pub(crate) fn present_native(src: Source, out: Output, ordinal: u64, evidence: Option<WindowEvent>) -> bool {
+    let queued = present_with(src, out, Backend::Native, Some(ordinal), evidence);
+    if !queued && let Some(event) = evidence {
+        event.report(WindowResult::Failed);
+    }
+    queued
 }
 
 unsafe fn queue_present(backend: Backend, c: &super::Ctx, queue: vk::Queue, info: &vk::PresentInfoKHR<'_>) -> Result<bool, vk::Result> {
@@ -1170,7 +1210,7 @@ unsafe fn queue_present(backend: Backend, c: &super::Ctx, queue: vk::Queue, info
 /// Presents one frame under the display word's decision `out`: the swapchain is in `out.space` (made again when it changes), and the
 /// output pass runs first when `out` asks for it (`out.pass().needed()`; one extra blit and one dispatch of the shown size, none when it
 /// does not). Returns false if presentation is not possible (minimized, or the output pass could not be made: `present_output_failed`).
-fn present_with(src: Source, out: Output, backend: Backend, ordinal: Option<u64>) -> bool {
+fn present_with(src: Source, out: Output, backend: Backend, ordinal: Option<u64>, evidence: Option<WindowEvent>) -> bool {
     let c = ctx();
     let mut g = PRESENTER.lock();
     let Some(p) = g.as_mut() else {
@@ -1185,6 +1225,9 @@ fn present_with(src: Source, out: Output, backend: Backend, ordinal: Option<u64>
         }
         return false;
     };
+    if p.recording_failed {
+        return false;
+    }
     unsafe {
         // Frames in another colour space (HDR10, linear float, or SDR again): a new swapchain.
         if let Source::Image { hdr, .. } = &src {
@@ -1224,7 +1267,13 @@ fn present_with(src: Source, out: Output, backend: Backend, ordinal: Option<u64>
         }
         let f = p.frame % FRAMES;
         p.frame += 1;
-        c.device.wait_for_fences(&[p.fences[f]], true, u64::MAX).map_err(vk_lost("vkWaitForFences")).ok();
+        if c.device.wait_for_fences(&[p.fences[f]], true, u64::MAX).map_err(vk_lost("vkWaitForFences")).is_err() {
+            p.recording_failed = true;
+            return false;
+        }
+        if let Some(readback) = p.window_readback[f].take() {
+            free_window_readback(c, readback);
+        }
         if let Some(w) = p.watch.as_mut() {
             w.collect(f);
         }
@@ -1242,10 +1291,13 @@ fn present_with(src: Source, out: Output, backend: Backend, ordinal: Option<u64>
                 return false;
             }
         };
-        c.device.reset_fences(&[p.fences[f]]).map_err(vk_lost("vkResetFences")).ok();
         let cmd = p.cmds[f];
-        c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(vk_lost("vkResetCommandBuffer")).ok();
-        c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vk_lost("vkBeginCommandBuffer")).ok();
+        if c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(vk_lost("vkResetCommandBuffer")).is_err()
+            || c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vk_lost("vkBeginCommandBuffer")).is_err()
+        {
+            p.recording_failed = true;
+            return false;
+        }
         let dst = p.images[idx as usize];
         barrier(c, cmd, dst, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
         let (src_img, src_format, src_layout, sw, sh) = match src {
@@ -1392,26 +1444,44 @@ fn present_with(src: Source, out: Output, backend: Backend, ordinal: Option<u64>
             barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR);
             None
         };
-        c.device.end_command_buffer(cmd).map_err(vk_lost("vkEndCommandBuffer")).ok();
+        if c.device.end_command_buffer(cmd).map_err(vk_lost("vkEndCommandBuffer")).is_err()
+            || c.device.reset_fences(&[p.fences[f]]).map_err(vk_lost("vkResetFences")).is_err()
+        {
+            if let Some(readback) = shot {
+                free_window_readback(c, readback);
+            }
+            p.recording_failed = true;
+            return false;
+        }
         let done = p.done[idx as usize];
         if let Err(e) = c.submit(cmd, &[(p.acquire[f], vk::PipelineStageFlags::TRANSFER)], &[done], p.fences[f]) {
             crate::error!("{e}");
+            if let Some(readback) = shot {
+                free_window_readback(c, readback);
+            }
+            p.recording_failed = true;
             return false;
         }
-        if let Some((buf, mem, ptr, w, h)) = shot {
-            c.device.wait_for_fences(&[p.fences[f]], true, 5_000_000_000).map_err(vk_lost("vkWaitForFences")).ok();
-            let raw = std::slice::from_raw_parts(ptr, (w * h * 4) as usize).to_vec();
-            if let Some(rgba) = crate::gpu::native_frame::images::tool_rgba8(p.format, &raw) {
-                if let Some(dir) = crate::run_dir() {
-                    let path = dir.join(format!("window-{}.png", p.frame));
-                    if std::fs::write(&path, crate::gpu::png::encode(w, h, &rgba)).is_ok() {
-                        crate::info!("window shot of presented frame {}: {}", p.frame, path.display());
+        if let Some(readback @ (_, _, ptr, w, h)) = shot {
+            if c.device.wait_for_fences(&[p.fences[f]], true, 5_000_000_000).map_err(vk_lost("vkWaitForFences")).is_ok() {
+                let raw = std::slice::from_raw_parts(ptr, (w * h * 4) as usize);
+                if let Some(rgba) = crate::gpu::native_frame::images::tool_rgba8(p.format, raw) {
+                    if let Some(dir) = crate::run_dir() {
+                        let path = dir.join(format!("window-{}.png", p.frame));
+                        let png = crate::gpu::png::encode(w, h, &rgba);
+                        if std::fs::write(&path, &png).is_ok() {
+                            crate::info!("window shot of frame {}: {}", p.frame, path.display());
+                            if let Some(event) = evidence {
+                                event.capture(&png);
+                            }
+                        }
                     }
                 }
+                free_window_readback(c, readback);
+            } else {
+                p.window_readback[f] = Some(readback);
+                crate::warn!("window shot: readback completion unproved");
             }
-            c.device.destroy_buffer(buf, None);
-            c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
         }
         let scs = [p.swapchain];
         let idxs = [idx];
@@ -1433,17 +1503,30 @@ fn present_with(src: Source, out: Output, backend: Backend, ordinal: Option<u64>
         let presented = queue_present(backend, c, *q, &pi);
         drop(q);
         note_time(1, timed);
+        if presented.is_ok() && let Some(event) = evidence {
+            event.report(WindowResult::Queued);
+        }
         if pw && presented.is_ok() {
             use ash::vk::Handle;
             let mut tx = PW_TX.lock();
             if tx.is_none() {
-                let (s, r) = std::sync::mpsc::channel();
-                std::thread::Builder::new().name("present-wait".into()).spawn(move || present_waiter(r)).ok();
-                *tx = Some(s);
+                let (s, r) = std::sync::mpsc::sync_channel(32);
+                if std::thread::Builder::new().name("present-wait".into()).spawn(move || present_waiter(r)).is_ok() {
+                    *tx = Some(s);
+                }
             }
-            if let Some(s) = tx.as_ref() {
-                s.send((PW_GEN.load(std::sync::atomic::Ordering::Relaxed), p.swapchain.as_raw(), p.present_id, std::time::Instant::now())).ok();
+            let job = PresentWait {
+                generation: PW_GEN.load(std::sync::atomic::Ordering::Relaxed),
+                swapchain: p.swapchain.as_raw(),
+                id: p.present_id,
+                queued_at: std::time::Instant::now(),
+                evidence,
+            };
+            if !tx.as_ref().is_some_and(|sender| sender.try_send(job).is_ok()) && let Some(event) = evidence {
+                event.report(WindowResult::Unconfirmed);
             }
+        } else if presented.is_ok() && let Some(event) = evidence {
+            event.report(WindowResult::Unconfirmed);
         }
         match presented {
             Ok(false) => {}

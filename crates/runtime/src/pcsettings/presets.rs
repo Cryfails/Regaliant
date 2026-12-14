@@ -1,50 +1,72 @@
-//! Quality presets: the Graphics list's Quality Preset sets the render scale and the graphics
-//! settings together and shows Custom once one of them differs from every preset. The defaults
-//! are the original's (High); no preset is chosen for the player (the user, 2026-11-06 night: a
-//! launcher may offer one later).
+//! Scene quality presets. The menu stores the individual choices, with no
+//! separate preset value to get out of sync. Display, pacing, UI and AA remain
+//! independent player choices.
 
-/// The Quality Preset choice's options: 0 Custom, then the presets in order.
-pub const NAMES: [&str; 5] = ["Custom", "Low", "Medium", "High", "Ultra"];
+use super::graphics::{self, Setting, Snapshot};
+use crate::gpu::native_frame::output_settings::Backend;
+use Setting::*;
 
-/// Each preset's settings: (PC setting id, option index). High is the PS5's own quality (the
-/// settings' defaults: the Visual Mode's render size, tessellation and texture filtering);
-/// Ultra goes beyond it (the screen's own resolution, the finest tessellation, 16x filtering),
-/// Medium and Low trade detail for speed on modest GPUs (a lower render scale first: the largest
-/// saving on the GPU) and on the CPU side (a shorter reach of the sun's shadows: fewer draws
-/// into its cascades). Shadows stay on: the title's own switches turn them off altogether (the
-/// torches then light through walls).
-const PRESETS: [&[(&str, u32)]; 4] = [
-    // Low: 67% render scale, the title's PS4 Pro tessellation, the sun's shadows to 25 m.
-    &[("RenderScale", 3), ("GeometryDetail", 1), ("ShadowDistance", 3), ("TextureFiltering", 0)],
-    // Medium: 85%, the Performance mode's tessellation, the sun's shadows to 40 m.
-    &[("RenderScale", 5), ("GeometryDetail", 2), ("ShadowDistance", 2), ("TextureFiltering", 0)],
-    // High: as the PS5.
-    &[("RenderScale", 0), ("GeometryDetail", 0), ("ShadowDistance", 0), ("TextureFiltering", 0)],
-    // Ultra: 100% (the screen's resolution), the finest tessellation, 16x anisotropic filtering.
-    &[("RenderScale", 6), ("GeometryDetail", 5), ("ShadowDistance", 0), ("TextureFiltering", 2)],
+pub const NAMES: [&str; 6] = ["Custom", "Low", "Medium", "High", "Ultra", "Original"];
+pub(super) const LEGACY_NAMES: [&str; 5] = ["Custom", "Low", "Medium", "High", "Ultra"];
+
+const LEGACY_SCOPE: &[Setting] = &[RenderScale, GeometryDetail, ShadowDistance, TextureFiltering];
+const NATIVE_SCOPE: &[Setting] = &[
+    RenderScale, GeometryDetail, ShadowDistance, TextureFiltering, ShadowQuality,
+    ContactShadows, AmbientOcclusion, AoQuality, LodDistance, VirtualGeometry,
+    Reflections, ParticleQuality, VolumetricFog, MouseMotionBlur, DepthOfField,
+    Bloom, Vignette, Sharpness,
 ];
 
-fn key(id: &str) -> String {
-    format!("Setting_PC_{id}")
+fn preset(backend: Backend, choice: u32) -> Option<impl Iterator<Item = (Setting, u32)>> {
+    let (scope, overrides): (&[Setting], &[(Setting, u32)]) = match (backend, choice) {
+        (Backend::Legacy, 1) => (LEGACY_SCOPE, &[(RenderScale, 3), (GeometryDetail, 1), (ShadowDistance, 3)]),
+        (Backend::Legacy, 2) => (LEGACY_SCOPE, &[(RenderScale, 5), (GeometryDetail, 2), (ShadowDistance, 2)]),
+        (Backend::Legacy, 3) => (LEGACY_SCOPE, &[]),
+        (Backend::Legacy, 4) => (LEGACY_SCOPE, &[(RenderScale, 6), (GeometryDetail, 5), (TextureFiltering, 2)]),
+        (Backend::Native, 1) => (NATIVE_SCOPE, &[
+            (RenderScale, 3), (GeometryDetail, 1), (ShadowDistance, 3), (ShadowQuality, 1),
+            (AoQuality, 1), (Reflections, 1), (ParticleQuality, 2), (VolumetricFog, 1), (DepthOfField, 2),
+        ]),
+        (Backend::Native, 2) => (NATIVE_SCOPE, &[
+            (RenderScale, 5), (GeometryDetail, 2), (ShadowDistance, 2), (ShadowQuality, 2),
+            (AoQuality, 2), (Reflections, 2), (ParticleQuality, 3), (VolumetricFog, 2), (DepthOfField, 3),
+        ]),
+        (Backend::Native, 3) => (NATIVE_SCOPE, &[
+            (GeometryDetail, 3), (TextureFiltering, 1), (ShadowQuality, 3),
+            (AoQuality, 3), (Reflections, 3), (ParticleQuality, 1), (VolumetricFog, 3), (DepthOfField, 4),
+        ]),
+        (Backend::Native, 4) => (NATIVE_SCOPE, &[
+            (RenderScale, 6), (GeometryDetail, 5), (TextureFiltering, 2), (ShadowQuality, 4),
+            (AoQuality, 4), (Reflections, 4), (ParticleQuality, 1), (VolumetricFog, 4), (DepthOfField, 5),
+        ]),
+        (Backend::Native, 5) => (NATIVE_SCOPE, &[]),
+        _ => return None,
+    };
+    Some(scope.iter().map(move |&setting| {
+        let choice = overrides.iter().find(|&&(s, _)| s == setting)
+            .map_or(setting.original(), |&(_, choice)| choice);
+        (setting, choice)
+    }))
 }
 
-/// The preset the settings match (its option), 0 (Custom) when none.
+pub(super) fn matching(backend: Backend, snapshot: Snapshot) -> u32 {
+    (1..NAMES.len() as u32).find(|&choice| {
+        preset(backend, choice).is_some_and(|mut values| {
+            values.all(|(setting, value)| snapshot.choice(setting) == value)
+        })
+    }).unwrap_or(0)
+}
+
 pub fn current() -> u32 {
-    PRESETS
-        .iter()
-        .position(|p| p.iter().all(|(id, v)| super::store::value(&key(id)) == Some(*v)))
-        .map(|i| i as u32 + 1)
-        .unwrap_or(0)
+    matching(Backend::current(), graphics::current())
 }
 
-/// Sets a preset's settings (an option of the Quality Preset choice; Custom changes nothing).
+/// Custom changes no values. The store publishes and persists each preset once.
 pub fn apply(choice: u32) {
-    let Some(p) = choice.checked_sub(1).and_then(|i| PRESETS.get(i as usize)) else { return };
-    for (id, v) in p.iter() {
-        super::store::set_value(&key(id), *v);
+    let Some(values) = preset(Backend::current(), choice) else { return };
+    if super::store::set_graphics(&values.collect::<Vec<_>>()) {
+        crate::info!("pc settings: Quality Preset {}", NAMES[choice as usize]);
     }
-    crate::info!("pc settings: Quality Preset {}", NAMES[choice as usize]);
-    super::apply();
 }
 
 #[cfg(test)]
@@ -52,13 +74,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn presets_differ() {
-        for (i, a) in PRESETS.iter().enumerate() {
-            for b in &PRESETS[i + 1..] {
-                assert_ne!(a, b);
-            }
-            // Every preset sets the same settings (a change of one shows Custom).
-            assert_eq!(a.iter().map(|x| x.0).collect::<Vec<_>>(), PRESETS[0].iter().map(|x| x.0).collect::<Vec<_>>());
+    fn native_presets_match_one_snapshot_and_original_resets_every_quality_choice() {
+        for choice in 1..=5 {
+            let values: Vec<_> = preset(Backend::Native, choice).unwrap().collect();
+            let make = |sharpness| Snapshot::capture(|s| match s {
+                HdrOutput => Some(1),
+                Sharpness => Some(sharpness),
+                _ => values.iter().find(|&&(setting, _)| s == setting).map(|&(_, v)| v),
+            });
+            assert_eq!(matching(Backend::Native, make(0)), choice);
+            assert_eq!(matching(Backend::Native, make(1)), 0);
+            assert_eq!(make(0).choice(HdrOutput), 1);
         }
+        assert!(preset(Backend::Native, 5).unwrap().all(|(setting, v)| v == setting.original()));
+        assert_eq!(matching(Backend::Native, Snapshot::capture(|_| None)), 5);
+        assert_eq!(matching(Backend::Legacy, Snapshot::capture(|_| None)), 3);
     }
 }

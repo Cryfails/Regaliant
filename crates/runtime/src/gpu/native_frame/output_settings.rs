@@ -7,7 +7,8 @@ use std::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
-use crate::gpu::upscale::{self, DeviceUpscalers, Kind};
+use crate::gpu::upscale::{self, DeviceUpscalers, Kind, NativeTemporal};
+use crate::pcsettings::graphics::{self, Setting, Snapshot};
 
 use super::resource::{DeviceNeeds, DeviceProfile, NativeOutput, SamplerState};
 
@@ -20,6 +21,8 @@ pub(crate) enum Backend {
 pub(crate) const AA_TAA: u32 = 0;
 pub(crate) const AA_OFF: u32 = 1;
 const BASE_AA: &[(u32, &str)] = &[(AA_TAA, "TAA"), (AA_OFF, "Off")];
+const NATIVE_AA_REQUESTS: &[(u32, &str)] =
+    &[(AA_TAA, "Original"), (AA_OFF, "Off"), (2, "DLSS"), (3, "FSR"), (4, "XeSS")];
 const UPSCALERS: [(u32, Kind, &str, &str); 3] =
     [(2, Kind::Dlss, "dlss", "DLSS"), (3, Kind::Fsr, "fsr", "FSR"), (4, Kind::Xess, "xess", "XeSS")];
 
@@ -33,10 +36,10 @@ fn native_upscalers() -> u8 {
 
 fn native_upscaler_refusal(kind: Kind) -> &'static str {
     if native_upscalers() & kind.support_bit() == 0 {
-        "native_upscaler_device_unavailable"
+        upscale::NATIVE_DEVICE_UNAVAILABLE
     } else {
         // Until the native recorder has ordered temporal inputs, keep the game's TAA.
-        "native_upscaler_input_unavailable"
+        upscale::NATIVE_INPUT_UNAVAILABLE
     }
 }
 
@@ -45,14 +48,20 @@ fn native_upscaler_refusal(kind: Kind) -> &'static str {
 #[derive(Default)]
 pub(crate) struct Output {
     probed: DeviceUpscalers,
-    started: bool,
+    temporal: Option<NativeTemporal>,
 }
 
 impl Output {
     /// Live only, once T has chosen an adapter but before it creates a logical device.
     /// Instance extensions come from `upscale::instance_extensions` before this step.
     pub(crate) fn probe(instance: &ash::Instance, adapter: vk::PhysicalDevice) -> Self {
-        Self { probed: upscale::probe_device(instance, adapter), started: false }
+        Self { probed: upscale::probe_device(instance, adapter), temporal: None }
+    }
+
+    /// The recorder uses this device's service. A prepared parameter block
+    /// never authorizes a visual replacement on its own.
+    pub(crate) fn temporal(&self) -> Result<&NativeTemporal, &'static str> {
+        self.temporal.as_ref().ok_or("native_output_not_started")
     }
 }
 
@@ -62,7 +71,7 @@ impl NativeOutput for Output {
     }
 
     fn start(&mut self, profile: &DeviceProfile) -> Result<(), &'static str> {
-        if self.started {
+        if self.temporal.is_some() {
             return Err("native_output_already_started");
         }
         if self.probed.needs != profile.upscaler {
@@ -70,15 +79,18 @@ impl NativeOutput for Output {
         }
         NATIVE_UPSCALERS.compare_exchange(0, OUTPUT_STARTED | self.probed.mask, Release, Relaxed)
             .map_err(|_| "native_output_already_started")?;
-        self.started = true;
+        self.temporal = Some(NativeTemporal::new(self.probed.mask));
+        let requested = Backend::Native.requested_upscaler_kind();
+        if requested != Kind::Off {
+            crate::info!("native output: {} requested ({})",
+                Backend::Native.requested_upscaler(), native_upscaler_refusal(requested));
+        }
         Ok(())
     }
 
     fn shutdown(&mut self) -> Result<(), &'static str> {
-        if self.started {
-            NATIVE_CHOICE.store(Kind::Off as u8, Relaxed);
+        if self.temporal.take().is_some() {
             NATIVE_UPSCALERS.store(0, Release);
-            self.started = false;
         }
         Ok(())
     }
@@ -94,13 +106,16 @@ pub(crate) enum TextureFiltering {
 static ANISO: AtomicU8 = AtomicU8::new(TextureFiltering::AsOriginal as u8);
 
 impl TextureFiltering {
-    pub(crate) fn set(setting: Option<u32>) {
-        let choice = match setting {
-            Some(1) => Self::Anisotropic8,
-            Some(2) => Self::Anisotropic16,
+    pub(crate) fn from_choice(setting: u32) -> Self {
+        match setting {
+            1 => Self::Anisotropic8,
+            2 => Self::Anisotropic16,
             _ => Self::AsOriginal,
-        };
-        ANISO.store(choice as u8, Relaxed);
+        }
+    }
+
+    pub(crate) fn set(setting: Option<u32>) {
+        ANISO.store(Self::from_choice(setting.unwrap_or(0)) as u8, Relaxed);
     }
 
     pub(crate) fn current() -> Self {
@@ -140,6 +155,28 @@ impl TextureFiltering {
     }
 }
 
+pub(crate) fn native_graphics() -> Snapshot {
+    graphics::current()
+}
+
+/// Report the difference between a requested choice and an admitted native
+/// effect. Graphics consumers independently prove each destination is visual.
+pub(crate) fn graphics_refusal(snapshot: &Snapshot, setting: Setting) -> Option<&'static str> {
+    use Setting::*;
+    let requested = snapshot.choice(setting);
+    match setting {
+        WindowMode | Monitor | Resolution | RefreshRate | FrameRateLimit | HdrOutput => None,
+        AntiAliasing if requested == AA_TAA || requested == AA_OFF => Some("native_aa_visual_branch_pending"),
+        AntiAliasing => UPSCALERS.iter().find(|&&(code, _, _, _)| code == requested)
+            .map(|&(_, kind, _, _)| native_upscaler_refusal(kind)),
+        UpscaleMode => Some(upscale::NATIVE_INPUT_UNAVAILABLE),
+        TextureFiltering => Some("native_graphics_sampler_consumer_pending"),
+        LodDistance => Some("native_graphics_lod_thresholds_unproven"),
+        VSync => Some("native_graphics_vsync_consumer_pending"),
+        _ => Some("native_graphics_visual_consumer_pending"),
+    }
+}
+
 fn choices(mask: u8) -> &'static [(u32, &'static str)] {
     if mask == 0 {
         return BASE_AA;
@@ -172,6 +209,10 @@ impl Backend {
                 }))
             }
         }
+    }
+
+    pub(crate) fn native_aa_requests() -> &'static [(u32, &'static str)] {
+        NATIVE_AA_REQUESTS
     }
 
     pub(crate) fn apply_aa(self, stored: u32) {
@@ -248,7 +289,7 @@ mod tests {
         };
         let mut output = Output {
             probed: DeviceUpscalers { mask: Kind::Fsr.support_bit(), needs: wanted.clone() },
-            started: false,
+            temporal: None,
         };
         let mut profile = DeviceProfile {
             offer: Offer::from_report(Report::everything()),
@@ -260,14 +301,18 @@ mod tests {
         };
         assert_eq!(output.needs(), Ok(wanted.clone()));
         assert_eq!(output.start(&profile), Err("native_output_device_needs_mismatch"));
+        assert!(output.temporal().is_err());
         assert_eq!(Backend::Native.aa_choices(), BASE_AA);
         profile.upscaler = wanted;
         assert_eq!(output.start(&profile), Ok(()));
         assert_eq!(Backend::Native.aa_choices(), &[(AA_TAA, "TAA"), (AA_OFF, "Off"), (3, "FSR")]);
         assert_eq!(native_upscaler_refusal(Kind::Fsr), "native_upscaler_input_unavailable");
         assert_eq!(native_upscaler_refusal(Kind::Dlss), "native_upscaler_device_unavailable");
+        assert_eq!(output.temporal().unwrap().evaluate(Kind::Fsr, upscale::Quality::NativeAa, None),
+            Err(upscale::NATIVE_INPUT_UNAVAILABLE));
         assert_eq!(output.start(&profile), Err("native_output_already_started"));
         assert_eq!(output.shutdown(), Ok(()));
+        assert!(output.temporal().is_err());
         assert_eq!(Backend::Native.aa_choices(), BASE_AA);
     }
 

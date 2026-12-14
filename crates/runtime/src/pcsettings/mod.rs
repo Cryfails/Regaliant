@@ -12,6 +12,7 @@ pub mod bindings;
 pub mod cgpr;
 pub mod convar;
 pub mod glyphs;
+pub(crate) mod graphics;
 mod hud;
 pub mod pointer;
 pub mod popup;
@@ -144,7 +145,16 @@ pub const UPSCALE_FACTORS: [u32; 5] = [100, 150, 172, 200, 300];
 /// that one is in the Graphics & Display list now.)
 pub fn items() -> Vec<Item> {
     let backend = Backend::current();
-    visible_output_items(backend != Backend::Native || aa_list().len() > 2)
+    let mut items = visible_output_items(backend == Backend::Legacy || backend.aa_choices().len() > 2);
+    if backend == Backend::Native {
+        for item in &mut items {
+            graphics::original_labels(item);
+            if item.id == "AntiAliasing" {
+                item.tooltip = "Original keeps the game's AA. PC AA and upscalers require native temporal inputs. See pcstate for availability.".into();
+            }
+        }
+    }
+    items
 }
 
 fn visible_output_items(has_upscaling: bool) -> Vec<Item> {
@@ -225,14 +235,15 @@ pub const SHADOW_REACH: [Option<f32>; 4] = [None, Some(60.0), Some(40.0), Some(2
 
 /// The Graphics & Display list's items (a scrolling list opened from the PC tab: `GRAPHICS_LIST`).
 pub fn graphics_items() -> Vec<Item> {
+    let native = Backend::current() == Backend::Native;
     let s = |v: &str| v.to_string();
     let toggle = |id: &str, label: &str, tooltip: &str, on| Item { id: s(id), label: s(label), tooltip: s(tooltip), kind: ItemKind::Toggle(on) };
-    vec![
+    let mut items = vec![
         Item {
             id: s("QualityPreset"),
             label: s("Quality Preset"),
-            tooltip: s("Sets all graphics settings. High matches the PS5."),
-            kind: ItemKind::Preset(presets::NAMES.iter().map(|n| s(n)).collect()),
+            tooltip: s(if native { "Changes scene quality together. Original uses the game's choices." } else { "Sets graphics quality. High matches the PS5." }),
+            kind: ItemKind::Preset(if native { &presets::NAMES[..] } else { &presets::LEGACY_NAMES[..] }.iter().map(|n| s(n)).collect()),
         },
         Item {
             id: s("GeometryDetail"),
@@ -264,7 +275,7 @@ pub fn graphics_items() -> Vec<Item> {
             // (Named by what each gives: "Off" read as no blur and gave the game's full blur to a
             // player who saw every camera move smear, issue #6, 2026-11-25. The values stay.)
             tooltip: s("No Blur keeps plants sharp while the camera moves. Game's Blur uses the game's Motion Blur."),
-            kind: ItemKind::Choice(vec![s("Game's Blur"), s("Reduced Blur"), s("No Blur")], 2),
+            kind: ItemKind::Choice(vec![s("Game's Blur"), s("Reduced Blur"), s("No Blur")], if native { 0 } else { 2 }),
         },
         toggle("Bloom", "Bloom", "The glow around bright lights.", true),
         toggle("Vignette", "Vignette", "The darkening toward the image's edges.", true),
@@ -299,7 +310,16 @@ pub fn graphics_items() -> Vec<Item> {
             tooltip: s("Shows the frame rate and the PC's load in the bottom-right corner."),
             kind: ItemKind::Choice(vec![s("Off"), s("Frame Rate"), s("Full")], 0),
         },
-    ]
+    ];
+    if native {
+        for item in &mut items {
+            graphics::original_labels(item);
+            if matches!(item.id.as_str(), "Bloom" | "Vignette") {
+                item.kind = ItemKind::Choice(vec!["Off".into(), "Original".into()], 1);
+            }
+        }
+    }
+    items
 }
 
 /// Geometry Detail's tessellation per option (density, fade-out start, smallest edge): None for
@@ -312,7 +332,7 @@ pub const GEOMETRY_DETAIL: [Option<(f32, f32, f32)>; 6] =
 pub fn game_items() -> Vec<Item> {
     let s = |v: &str| v.to_string();
     let toggle = |id: &str, label: &str, tooltip: &str, on| Item { id: s(id), label: s(label), tooltip: s(tooltip), kind: ItemKind::Toggle(on) };
-    vec![
+    let mut items = vec![
         toggle("InvertMouseY", "Invert Mouse Y", "Moving the mouse forward looks down.", false),
         Item {
             id: s("UiSize"),
@@ -358,39 +378,34 @@ pub fn game_items() -> Vec<Item> {
             tooltip: s("Imports the saves put in the PS5 Saves folder at the next start."),
             kind: ItemKind::Choice(vec![s("No"), s("At Next Start")], 0),
         },
-    ]
+    ];
+    if Backend::current() == Backend::Native {
+        for item in &mut items {
+            graphics::original_labels(item);
+        }
+    }
+    items
 }
 
 
 /// Applies the PC settings to the title (its console variables, while the game runs) and to
 /// the port; at start and after every change. Settings at their defaults leave the title's own.
 pub fn apply() {
+    use graphics::Setting::*;
+    static APPLY: Mutex<()> = Mutex::new(());
+    let _apply = APPLY.lock();
     let get = |id: &str| store::value(&format!("Setting_PC_{id}"));
     let backend = Backend::current();
-    TextureFiltering::set(get("TextureFiltering"));
-    // Sharpening: the presenter's pass (amount x2: 1.00 moves a pixel twice its difference
-    // from its neighbours' mean, within their range).
-    let sharpen = SHARPNESS.get(get("Sharpness").unwrap_or(0) as usize).copied().unwrap_or(0.0);
-    crate::gpu::vk::sharpen::AMOUNT.store((sharpen * 2.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    let graphics = graphics::current();
     let sens = get("MouseSensitivity").map(f32::from_bits).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
     crate::input::PC_SENSITIVITY.store(sens.to_bits(), std::sync::atomic::Ordering::Relaxed);
     crate::input::PC_INVERT_Y.store(get("InvertMouseY") == Some(1), std::sync::atomic::Ordering::Relaxed);
     prompts::MODE.store(get("ButtonPrompts").unwrap_or(0).min(3) as u8, std::sync::atomic::Ordering::Relaxed);
-    MOUSE_BLUR.store(get("MouseMotionBlur").unwrap_or(2).min(2) as u8, std::sync::atomic::Ordering::Relaxed);
     crate::perfhud::set_mode(get("PerfOverlay").unwrap_or(0).min(2) as u8);
-    let geo = GEOMETRY_DETAIL.get(get("GeometryDetail").unwrap_or(0) as usize).copied().flatten();
-    convar::want("r_tessellationDensity", geo.map(|g| convar::float(g.0)));
-    convar::want("r_tessellationFadeOutStart", geo.map(|g| convar::float(g.1)));
-    convar::want("r_tessellationSmallestEdgeLength", geo.map(|g| convar::float(g.2)));
-    convar::want_capped("sunShadowMaxDistance", SHADOW_REACH.get(get("ShadowDistance").unwrap_or(0) as usize).copied().flatten());
-    // A saved upscaler code uses the game's TAA while the selected backend has no replacement.
-    let aa = store::raw_value("Setting_PC_AntiAliasing").unwrap_or(AA_TAA);
-    convar::want("r_aaMethod", (aa == AA_OFF).then_some(0));
-    backend.apply_aa(aa);
-    convar::want("r_bloomEnable", (get("Bloom") == Some(0)).then_some(0));
-    let vignette_off = get("Vignette") == Some(0);
-    convar::want("r_vignetteOverrideEnable", vignette_off.then_some(1));
-    convar::want("r_vignetteScale", vignette_off.then(|| convar::float(0.0)));
+    backend.apply_aa(graphics.choice(AntiAliasing));
+    if backend == Backend::Legacy {
+        apply_legacy_graphics(graphics);
+    }
     crate::hle::libs::audio2::OUTPUT_CHOICE.store(get("AudioOutput").unwrap_or(0).min(5), std::sync::atomic::Ordering::Relaxed);
     crate::hle::libs::audio2::PAD_SPEAKER.store(get("PadSpeaker") == Some(1), std::sync::atomic::Ordering::Relaxed);
     // Frame Rate Limit: 0 30 FPS (`tune frame_cap` 30), 1 60 FPS (the original's: the title
@@ -398,7 +413,7 @@ pub fn apply() {
     // start only away from the default), and as defaults: DS_FRAME_CAP and DS_UNCAPPED, and
     // scripts' `tune` lines, still decide where they are given.
     static FRAME_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-    let limit = get("FrameRateLimit").unwrap_or(1).min(2);
+    let limit = graphics.choice(FrameRateLimit);
     let was = FRAME_LIMIT.swap(limit, std::sync::atomic::Ordering::Relaxed);
     if was != limit && !(was == u32::MAX && limit == 1) {
         crate::gpu::tune::set_default("frame_cap", if limit == 0 { 30 } else { 0 });
@@ -411,19 +426,6 @@ pub fn apply() {
             crate::gpu::vk::window::reapply_mode();
         }
     }
-    UI_SIZE.store(UI_SIZES.get(get("UiSize").unwrap_or(0) as usize).copied().unwrap_or(100), std::sync::atomic::Ordering::Relaxed);
-    // Option 0: the title's own render size (0); 1-9 the percentages.
-    let scale = get("RenderScale").unwrap_or(0).checked_sub(1).and_then(|i| RENDER_SCALES.get(i as usize).copied()).unwrap_or(0);
-    crate::dispmode::SCALE_PCT.store(scale, std::sync::atomic::Ordering::Relaxed);
-    // While DLSS, FSR or XeSS replaces the TAA, the Upscaling mode sets the render size instead:
-    // the screen's over the mode's factor, the upscaler's output at the screen's (`dispmode::tick`).
-    // Until 2026-11-26 evening only Render Scale set it, by default the title's 1440 lines: at a
-    // 1440p or 1080p screen the upscalers only anti-aliased, at a cost (players' "DLSS gives no
-    // frames").
-    if backend == Backend::Legacy {
-        let factor = UPSCALE_FACTORS.get(get("UpscaleMode").unwrap_or(1) as usize).copied().unwrap_or(150);
-        crate::dispmode::UPSCALE_FACTOR.store(factor, std::sync::atomic::Ordering::Relaxed);
-    }
     // The window: applied when it changes (the window opens with it, `window_mode`).
     static WINDOW_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
     if let Some(m) = get("WindowMode") {
@@ -431,6 +433,31 @@ pub fn apply() {
             crate::gpu::vk::window::set_window_mode(m.min(2));
         }
     }
+}
+
+/// The reference renderer retains its existing game-variable path. Native
+/// implementations take the snapshot at the visual pass instead.
+fn apply_legacy_graphics(graphics: graphics::Snapshot) {
+    use graphics::Setting::*;
+    use std::sync::atomic::Ordering::Relaxed;
+    let choice = |setting| graphics.choice(setting) as usize;
+    self::TextureFiltering::set(Some(graphics.choice(TextureFiltering)));
+    crate::gpu::vk::sharpen::AMOUNT.store((SHARPNESS[choice(Sharpness)] * 2.0).to_bits(), Relaxed);
+    MOUSE_BLUR.store(choice(MouseMotionBlur) as u8, Relaxed);
+    let geo = GEOMETRY_DETAIL[choice(GeometryDetail)];
+    convar::want("r_tessellationDensity", geo.map(|g| convar::float(g.0)));
+    convar::want("r_tessellationFadeOutStart", geo.map(|g| convar::float(g.1)));
+    convar::want("r_tessellationSmallestEdgeLength", geo.map(|g| convar::float(g.2)));
+    convar::want_capped("sunShadowMaxDistance", SHADOW_REACH[choice(ShadowDistance)]);
+    convar::want("r_aaMethod", (graphics.choice(AntiAliasing) == AA_OFF).then_some(0));
+    convar::want("r_bloomEnable", (choice(Bloom) == 0).then_some(0));
+    let vignette_off = choice(Vignette) == 0;
+    convar::want("r_vignetteOverrideEnable", vignette_off.then_some(1));
+    convar::want("r_vignetteScale", vignette_off.then(|| convar::float(0.0)));
+    UI_SIZE.store(UI_SIZES[choice(UiSize)], Relaxed);
+    let scale = choice(RenderScale).checked_sub(1).map_or(0, |i| RENDER_SCALES[i]);
+    crate::dispmode::SCALE_PCT.store(scale, Relaxed);
+    crate::dispmode::UPSCALE_FACTOR.store(UPSCALE_FACTORS[choice(UpscaleMode)], Relaxed);
 }
 
 /// Motion Blur Fix (`MouseMotionBlur`): 0 Game's Blur (the game's own Motion Blur; "Off" until
@@ -448,6 +475,9 @@ pub const MOUSE_BLUR_REDUCED: f32 = 0.1;
 pub fn mouse_blur_tick() {
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
     static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
+    if Backend::current() == Backend::Native {
+        return;
+    }
     let state = MOUSE_BLUR.load(Relaxed);
     if LAST.swap(state, Relaxed) == state {
         return;
@@ -473,7 +503,8 @@ pub fn mouse_blur_tick() {
 /// first made (codes and labels).
 pub fn aa_list() -> &'static [(u32, &'static str)] {
     static LOGGED: std::sync::Once = std::sync::Once::new();
-    let choices = Backend::current().aa_choices();
+    let backend = Backend::current();
+    let choices = if backend == Backend::Native { Backend::native_aa_requests() } else { backend.aa_choices() };
     LOGGED.call_once(|| {
         crate::info!("pc settings: Anti-Aliasing offers {}", choices.iter().map(|(_, l)| *l).collect::<Vec<_>>().join(", "));
     });
@@ -506,6 +537,9 @@ static UI_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 
 /// The display safe area for the PC tab's HUD Margin (None: the whole screen).
 pub fn safe_area() -> Option<f32> {
+    if Backend::current() == Backend::Native {
+        return None;
+    }
     let v = store::raw_value("Setting_PC_HudMargin")?;
     HUD_MARGINS.get(v as usize).copied().filter(|r| *r < 1.0)
 }
@@ -558,6 +592,23 @@ pub fn state_report() {
         format!("SkipIntro {} / PadSpeaker {} / SaveFolder {} / ImportSaves {}", v("SkipIntro"), v("PadSpeaker"), v("SaveFolder"), v("ImportSaves")),
     ];
     crate::info!("pc settings: state: {}", lines.join("; "));
+    if backend == Backend::Native {
+        let snapshot = crate::gpu::native_frame::output_settings::native_graphics();
+        let choices = graphics::Setting::ALL.map(|setting| {
+            let choice = snapshot.choice(setting);
+            let original = snapshot.override_choice(setting).is_none();
+            let capability = crate::gpu::native_frame::output_settings::graphics_refusal(&snapshot, setting);
+            let label = setting.pending_options().map_or_else(
+                || if original { "Original".into() } else { choice.to_string() },
+                |options| options[choice as usize].into(),
+            );
+            let capability = capability.unwrap_or("host selection");
+            format!("{}={label} ({capability})", setting.key().trim_start_matches("Setting_PC_"))
+        });
+        let detected = backend.aa_choices().iter().skip(2).map(|&(_, name)| name).collect::<Vec<_>>();
+        crate::info!("native graphics requests: {}. SDKs admitted by adapter: {}", choices.join(", "),
+            if detected.is_empty() { "none".to_string() } else { detected.join(", ") });
+    }
     convar::report();
 }
 
@@ -646,6 +697,7 @@ pub fn init(path: std::path::PathBuf, safe: bool) {
     }
     // Keep the saved upscaler setting when the current renderer hides its menu row.
     let mut defs: Vec<store::Def> = output_items().iter().map(Item::def).collect();
+    defs.extend(graphics::pending_defs());
     defs.extend(trophy_items().iter().map(Item::def));
     defs.extend(graphics_items().iter().chain(game_items().iter()).map(Item::def));
     defs.extend(binding_items().iter().map(Item::def));

@@ -13,8 +13,13 @@
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::io::{self, Write};
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::{graphics::{self, Setting, Snapshot}, presets};
+use crate::gpu::native_frame::output_settings::Backend;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
@@ -69,6 +74,80 @@ struct Store {
     path: Option<PathBuf>,
     defs: HashMap<u32, Def>,
     values: HashMap<u32, u32>,
+}
+
+impl Store {
+    fn raw(&self, hash: u32) -> Option<u32> {
+        self.defs.get(&hash).map(|d| self.values.get(&hash).copied().unwrap_or(d.default))
+    }
+
+    fn graphics(&self) -> Snapshot {
+        Snapshot::capture(|setting| match setting {
+            Setting::Monitor => Some(crate::display::monitor_index()),
+            Setting::Resolution => Some(crate::display::resolution_index()),
+            Setting::RefreshRate => Some(crate::display::refresh_index()),
+            _ => self.raw(super::setting_hash(setting.key())),
+        })
+    }
+
+    /// Check the whole batch before committing it or publishing the new state.
+    fn update(&mut self, updates: &[(u32, u32)]) -> bool {
+        if updates.iter().any(|(hash, _)| {
+            !self.defs.get(hash).is_some_and(|d| matches!(d.live, None | Some(Live::AntiAliasing)))
+        }) {
+            return false;
+        }
+        self.values.extend(updates.iter().copied());
+        true
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else { return };
+        let mut names: Vec<_> = self.values.iter().filter_map(|(h, v)| {
+            self.defs.get(h).map(|d| (&d.name, d.kind, *v))
+        }).collect();
+        names.sort();
+        let text: String = std::iter::once("# PC settings (the game's SETTINGS screen, PC tab); written by the port\n".to_string())
+            .chain(names.iter().map(|(n, k, v)| format!("{n} = {}\n", fmt(*k, *v))))
+            .collect();
+        if let Err(e) = write_settings(path, text.as_bytes()) {
+            crate::warn!("pc settings: write {}: {e}", path.display());
+        }
+    }
+}
+
+fn write_settings(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("pc-tmp-{}-{seq}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let written = file.write_all(bytes);
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn install(store: Store) {
+    let mut slot = STORE.lock();
+    graphics::publish(store.graphics());
+    *slot = Some(store);
+}
+
+pub(super) fn set_graphics(updates: &[(Setting, u32)]) -> bool {
+    let updates: Vec<_> = updates.iter().map(|&(setting, value)| {
+        (super::setting_hash(setting.key()), setting.normalized(value))
+    }).collect();
+    let mut slot = STORE.lock();
+    let Some(store) = slot.as_mut() else { return false };
+    if !store.update(&updates) {
+        return false;
+    }
+    graphics::publish(store.graphics());
+    store.save();
+    true
 }
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
@@ -132,7 +211,7 @@ pub fn init(path: PathBuf, defs: Vec<Def>) {
     let n = values.len();
     let defs: HashMap<u32, Def> = defs.into_iter().map(|d| (super::setting_hash(&d.name), d)).collect();
     crate::info!("pc settings: {} settings, {n} set in {}", defs.len(), path.display());
-    *STORE.lock() = Some(Store { path: Some(path), defs, values });
+    install(Store { path: Some(path), defs, values });
 }
 
 /// Safe mode's store (the launcher's, for one start): every setting at its default but those in
@@ -141,7 +220,7 @@ pub fn init_session(defs: Vec<Def>, set: &[(&str, u32)]) {
     let values: HashMap<u32, u32> = set.iter().map(|(n, v)| (super::setting_hash(n), *v)).collect();
     let defs: HashMap<u32, Def> = defs.into_iter().map(|d| (super::setting_hash(&d.name), d)).collect();
     crate::info!("pc settings: safe mode: {} settings at their defaults for this session ({} set), the settings file left as it is", defs.len(), values.len());
-    *STORE.lock() = Some(Store { path: None, defs, values });
+    install(Store { path: None, defs, values });
 }
 
 /// The value of a PC key (its default when unset); `None` for other keys.
@@ -150,9 +229,7 @@ pub fn get(hash: u32) -> Option<u32> {
     let s = g.as_ref()?;
     let d = s.defs.get(&hash)?;
     if let Some(Live::Preset) = d.live {
-        // Reads other settings (the store's lock released first).
-        drop(g);
-        return Some(super::presets::current());
+        return Some(presets::matching(Backend::current(), graphics::current()));
     }
     match d.live {
         Some(Live::Trophy(id)) => return Some(crate::achievements::unlocked(id) as u32),
@@ -189,9 +266,7 @@ pub fn get(hash: u32) -> Option<u32> {
 pub fn raw_value(name: &str) -> Option<u32> {
     let hash = super::setting_hash(name);
     let g = STORE.lock();
-    let s = g.as_ref()?;
-    let d = s.defs.get(&hash)?;
-    Some(s.values.get(&hash).copied().unwrap_or(d.default))
+    g.as_ref()?.raw(hash)
 }
 
 /// The value of a PC setting by name.
@@ -201,10 +276,10 @@ pub fn value(name: &str) -> Option<u32> {
 
 /// Sets a PC setting by name (as the menu does: kept in pcsettings.txt); false when unknown.
 pub fn set_value(name: &str, bits: u32) -> bool {
-    set(super::setting_hash(name), bits)
+    set(super::setting_hash(name), bits, false)
 }
 
-fn set(hash: u32, bits: u32) -> bool {
+fn set(hash: u32, bits: u32, menu: bool) -> bool {
     let mut g = STORE.lock();
     let Some(s) = g.as_mut() else { return false };
     let Some(d) = s.defs.get(&hash).cloned() else { return false };
@@ -238,13 +313,22 @@ fn set(hash: u32, bits: u32) -> bool {
         return true;
     }
     // Anti-Aliasing: the menu's index becomes the code kept (the normal path below stores it).
-    let bits = if let Some(Live::AntiAliasing) = d.live { super::aa_list().get(bits as usize).map_or(super::AA_TAA, |(c, _)| *c) } else { bits };
+    let bits = if menu && matches!(d.live, Some(Live::AntiAliasing)) {
+        let Some(&(code, _)) = super::aa_list().get(bits as usize) else { return false };
+        code
+    } else {
+        bits
+    };
     if let Some(Live::Display(k)) = d.live {
         drop(g);
         match k {
             0 => crate::display::set_monitor_index(bits),
             1 => crate::display::set_resolution_index(bits),
             _ => crate::display::set_refresh_index(bits),
+        }
+        let slot = STORE.lock();
+        if let Some(store) = slot.as_ref() {
+            graphics::publish(store.graphics());
         }
         return true;
     }
@@ -255,18 +339,12 @@ fn set(hash: u32, bits: u32) -> bool {
     if s.values.get(&hash) == Some(&bits) {
         return true;
     }
-    s.values.insert(hash, bits);
-    crate::info!("pc settings: {} = {}", d.name, fmt(d.kind, bits));
-    if let Some(p) = &s.path {
-        let mut names: Vec<(&String, Kind, u32)> = s.values.iter().filter_map(|(h, v)| s.defs.get(h).map(|d| (&d.name, d.kind, *v))).collect();
-        names.sort();
-        let text: String = std::iter::once("# PC settings (the game's SETTINGS screen, PC tab); written by the port\n".to_string())
-            .chain(names.iter().map(|(n, k, v)| format!("{n} = {}\n", fmt(*k, *v))))
-            .collect();
-        if let Err(e) = std::fs::write(p, text) {
-            crate::warn!("pc settings: write {}: {e}", p.display());
-        }
+    if !s.update(&[(hash, bits)]) {
+        return false;
     }
+    graphics::publish(s.graphics());
+    crate::info!("pc settings: {} = {}", d.name, fmt(d.kind, bits));
+    s.save();
     true
 }
 
@@ -359,13 +437,15 @@ pub fn set_by_name(name: &str, value: &str) -> Result<(), String> {
     let h = super::setting_hash(name);
     let kind = STORE.lock().as_ref().and_then(|s| s.defs.get(&h).map(|d| d.kind)).ok_or_else(|| format!("no PC setting {name}"))?;
     let bits = parse(kind, value).ok_or_else(|| format!("bad value '{value}' for {name}"))?;
-    set(h, bits);
+    if !set(h, bits, false) {
+        return Err(format!("could not set {name}"));
+    }
     super::apply();
     Ok(())
 }
 
 fn taken(key: u32, bits: u32, kind: &str) {
-    if set(key, bits) {
+    if set(key, bits, true) {
         super::apply();
         STATS[3].fetch_add(1, Ordering::Relaxed);
     } else if STATS[4].fetch_add(1, Ordering::Relaxed) < 64 {
@@ -391,4 +471,21 @@ pub fn status() -> String {
         return String::new();
     }
     format!("    pc settings: scans answered (int/float) {}/{}, PC values taken {}, title values seen {}\n", s[1], s[2], s[3], s[4])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graphics_batch_rejects_the_whole_update_when_one_key_is_missing() {
+        let setting = Setting::GeometryDetail;
+        let hash = super::super::setting_hash(setting.key());
+        let def = Def { name: setting.key().into(), kind: Kind::Int, default: 0, live: None };
+        let mut store = Store { path: None, defs: HashMap::from([(hash, def)]), values: HashMap::new() };
+        assert!(!store.update(&[(hash, 4), (!hash, 2)]));
+        assert_eq!(store.raw(hash), Some(0));
+        assert!(store.update(&[(hash, 4)]));
+        assert_eq!(store.raw(hash), Some(4));
+    }
 }

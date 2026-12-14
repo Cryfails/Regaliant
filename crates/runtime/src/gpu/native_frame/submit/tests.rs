@@ -1187,28 +1187,117 @@ fn submit_a_word_that_meets_but_has_a_newer_refused_note_is_unproven_and_the_que
     assert_eq!(r.spine.q(g).open.waits[c], 1);
 }
 
+/// Waits for `began` (the wait has parked its reader), then a little more so the wait's first scans have run.
+fn wait_began(began: &AtomicBool) {
+    let t = Instant::now();
+    while !began.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(10) {
+        std::thread::yield_now();
+    }
+    assert!(began.load(Ordering::SeqCst), "the wait never began");
+    std::thread::sleep(Duration::from_millis(30));
+}
+
+fn end_within(h: JoinHandle<WaitEnd>, limit: Duration) -> WaitEnd {
+    let t = Instant::now();
+    while !h.is_finished() && t.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(h.is_finished(), "the wait did not end within {limit:?}");
+    h.join().unwrap()
+}
+
 #[test]
-fn submit_an_unknown_writer_raised_after_the_last_native_write_stays_protected_across_flip() {
+fn submit_an_unknown_writer_alone_polls_through_two_flips_then_ends_by_name_and_orders_after_its_queue() {
+    // n20n5 (R10): an unknown writer is per queue, not per word. It does not end a wait on its own; two flips do.
+    let r = Rig::new();
+    let (g, c, f) = (r.gfx(), r.cs(CS0), r.cs(CS0 + 1));
+    let book = with_book(&r);
+    r.spine.write_words(g, vec![(A, 1)], Some((A, 1, false))).unwrap();
+    r.spine.open_cmd(c).unwrap();
+    book.raise(c, r.spine.next_rseq());
+    let (s, began) = (r.spine.clone(), flag());
+    let waiter = std::thread::spawn(move || s.wait_mem(g, eq_req(A, 2), Some(began)));
+    wait_began(began);
+    // No flip: it polls. The writer's queue was asked to submit what it holds.
+    assert!(!waiter.is_finished(), "an unknown writer alone ended the wait with no flip");
+    assert!(r.spine.request[c].load(Ordering::Acquire));
+    // One flip: still polling.
+    r.spine.at_flip(f).unwrap();
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(!waiter.is_finished(), "ended after one flip");
+    // The second flip ends it, by name, and later work waits for the unknown writer's queue as before.
+    r.spine.at_flip(f).unwrap();
+    assert_eq!(end_within(waiter, Duration::from_secs(10)), WaitEnd::Timeout(name::WAIT_WRITER_UNKNOWN));
+    assert_eq!(r.stats(g).t_writer_unknown, 1);
+    assert_eq!(r.spine.q(g).open.waits[c], 1);
+    // The note stays across the flip: a later wait on another word starts its own count and ends the same way.
+    book.flip();
+    let (s, began) = (r.spine.clone(), flag());
+    let waiter = std::thread::spawn(move || s.wait_mem(g, eq_req(B, 4), Some(began)));
+    wait_began(began);
+    assert!(!waiter.is_finished(), "a new wait inherited the old wait's flips");
+    r.spine.at_flip(f).unwrap();
+    r.spine.at_flip(f).unwrap();
+    assert_eq!(end_within(waiter, Duration::from_secs(10)), WaitEnd::Timeout(name::WAIT_WRITER_UNKNOWN));
+    // A native write of the word after the note proves it: nothing is unknown any more.
+    r.spine.write_words(g, vec![(A, 2)], Some((A, 2, false))).unwrap();
+    assert!(matches!(r.spine.wait_mem(g, eq_req(A, 2), None), WaitEnd::Ordered | WaitEnd::Met { .. }));
+}
+
+#[test]
+fn submit_an_unknown_writer_wait_ends_at_once_when_the_word_is_written_before_the_flips_pass() {
+    // The poll still sees the word: a CPU write that meets the compare ends the wait with no flip, named unproven.
     let r = Rig::new();
     let (g, c) = (r.gfx(), r.cs(CS0));
     let book = with_book(&r);
     r.spine.write_words(g, vec![(A, 1)], Some((A, 1, false))).unwrap();
     r.spine.open_cmd(c).unwrap();
     book.raise(c, r.spine.next_rseq());
-    assert_eq!(r.spine.wait_mem(g, eq_req(A, 2), None), WaitEnd::Timeout(name::WAIT_WRITER_UNKNOWN));
-    assert_eq!(r.stats(g).t_writer_unknown, 1);
-    assert_eq!(r.spine.q(g).open.waits[c], 1);
-    book.flip();
-    // Submission and completion across the flip did not prove the writer.
-    // B separately checks the word book's flip callback and ownership rules.
-    r.spine.flush(c).unwrap();
-    r.spine.at_flip(g).unwrap();
-    r.finish_all();
-    assert_eq!(r.spine.wait_mem(g, eq_req(A, 2), None), WaitEnd::Timeout(name::WAIT_WRITER_UNKNOWN));
+    let (s, began) = (r.spine.clone(), flag());
+    let waiter = std::thread::spawn(move || s.wait_mem(g, eq_req(A, 2), Some(began)));
+    wait_began(began);
+    assert!(!waiter.is_finished());
+    r.host.wr32(A, 2);
+    assert_eq!(end_within(waiter, Duration::from_secs(10)), WaitEnd::Timeout(name::WAIT_WORD_UNPROVEN));
+    assert_eq!(r.stats(g).t_writer_unknown, 0);
+    assert_eq!(r.stats(g).t_word_unproven, 1);
+}
 
-    r.spine.write_words(g, vec![(A, 2)], Some((A, 2, false))).unwrap();
-    assert!(matches!(r.spine.wait_mem(g, eq_req(A, 2), None), WaitEnd::Ordered | WaitEnd::Met { .. }));
-    assert_eq!(r.spine.wait_mem(g, eq_req(B, 4), None), WaitEnd::Timeout(name::WAIT_WRITER_UNKNOWN));
+#[test]
+fn submit_a_refused_writer_still_ends_the_wait_with_no_flips_even_with_an_unknown_writer_raised() {
+    // Must change nothing: a refused writer that covers the word ends the wait at once, whatever else is raised.
+    let r = Rig::new();
+    let (g, c, d) = (r.gfx(), r.cs(CS0), r.cs(CS0 + 1));
+    let book = with_book(&r);
+    r.spine.release(g, vec![label(A, 1)]).unwrap();
+    r.spine.end_submission(g, 1, true).unwrap();
+    r.finish_all();
+    r.spine.open_cmd(c).unwrap();
+    r.spine.open_cmd(d).unwrap();
+    book.note(A, A + 4, r.spine.next_rseq(), c);
+    book.raise(d, r.spine.next_rseq());
+    let t = Instant::now();
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 2), None), WaitEnd::Timeout(name::WAIT_WRITER_REFUSED));
+    assert!(t.elapsed() < Duration::from_millis(100));
+    assert_eq!(r.stats(g).t_writer_refused, 1);
+    assert_eq!(r.stats(g).t_writer_unknown, 0);
+}
+
+#[test]
+fn submit_the_flip_count_moves_only_at_a_flip_and_the_wait_row_is_due_at_500_ms() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(CS0));
+    assert_eq!(r.spine.flips.load(Ordering::Acquire), 0);
+    // Submitting work and finishing it is not a flip.
+    r.spine.release(g, vec![label(A, 1)]).unwrap();
+    r.spine.end_submission(g, 1, true).unwrap();
+    r.finish_all();
+    r.spine.flush(c).unwrap();
+    assert_eq!(r.spine.flips.load(Ordering::Acquire), 0);
+    r.spine.at_flip(g).unwrap();
+    r.spine.at_flip(c).unwrap();
+    assert_eq!(r.spine.flips.load(Ordering::Acquire), 2);
+    assert_eq!(Cfg::default().report, Duration::from_millis(500));
 }
 
 // ---------------------------------------------------------------------------------------------

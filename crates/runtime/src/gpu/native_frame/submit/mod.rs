@@ -98,7 +98,9 @@ pub mod name {
     /// A command the engine refused or skipped is on the book as a writer of the word, noted after the word's newest native
     /// write: the wait ends at once, and the queue is ordered after that writer's queue.
     pub const WAIT_WRITER_REFUSED: &str = "wait_writer_refused";
-    /// A command that may have written anywhere was raised since the last flip, after the word's newest native write.
+    /// A command that may have written anywhere was raised since the last flip, after the word's newest native write, and the
+    /// wait has polled through `waits::UNKNOWN_WAIT_FLIPS` flips with nothing else to name. An unknown writer alone does not end
+    /// a wait sooner: it is per queue, not per word.
     pub const WAIT_WRITER_UNKNOWN: &str = "wait_writer_unknown";
     /// The word met the compare at the first read, but a refused or unknown writer is newer than its newest native write: the
     /// value is not proven. The reader goes on, ordered as for the two above.
@@ -240,7 +242,8 @@ pub trait Backend: Send + Sync {
 pub struct Cfg {
     /// A pending native write that would meet the compare has not completed: `wait_native_label` after this.
     pub gpu_stall: Duration,
-    /// The wait report, and the cycle check, every this long.
+    /// A wait that has not met prints one `NFRAME WAIT slot=` row once it is this old, then one every six times this long
+    /// (diagnosis only: nothing is decided by it).
     pub report: Duration,
     /// `ring_full_timeout` after this.
     pub ring_full: Duration,
@@ -256,7 +259,7 @@ impl Default for Cfg {
     fn default() -> Cfg {
         Cfg {
             gpu_stall: Duration::from_secs(2),
-            report: Duration::from_secs(3),
+            report: Duration::from_millis(500),
             ring_full: Duration::from_secs(2),
             progress_stall: Duration::from_secs(2),
             scan: Duration::from_millis(1),
@@ -561,6 +564,9 @@ pub struct Spine {
     /// Record order: stamped on every booking of an effect and on every note a live engine makes on its book, so that "after" means
     /// recorded after, across queues. (`wseq` is publish order.)
     rseq: AtomicU64,
+    /// Flips submitted so far, on any queue (`at_flip`): the progress count an unknown-writer wait is measured in
+    /// (`waits::resolve_waiting`). Never a clock.
+    flips: AtomicU64,
     /// The queues that are in a wait now (bit per slot).
     waiting_mask: AtomicU8,
     /// Changes while holding a queue lock whenever a reader enters or leaves a wait.
@@ -626,6 +632,7 @@ impl Spine {
             hist: Mutex::new(HashMap::new()),
             pend: pending::Pend::default(),
             rseq: AtomicU64::new(0),
+            flips: AtomicU64::new(0),
             waiting_mask: AtomicU8::new(0),
             wait_revision: AtomicU64::new(0),
             fatal: OnceLock::new(),
@@ -1241,6 +1248,7 @@ impl Spine {
             }
             self.wait_wake(SITE_AT_FLIP, super::flipstats::SITE_AT_FLIP, Duration::from_millis(1));
         }
+        self.flips.fetch_add(1, Ordering::AcqRel);
         Ok(last)
     }
 
@@ -2333,9 +2341,12 @@ impl Spine {
     /// 1. a compare no value can meet is named at once;
     /// 2. a pending native write that meets the compare is a timeline wait (`order_end`);
     /// 3. a pending write that does not (or a recorded shader write) is waited for, then the word is read again;
-    /// 4. a refused or skipped writer the book noted after the word's newest native write ends the wait at once by name
-    ///    (`wait_writer_refused`, `wait_writer_unknown`), and the queue is ordered after that writer's queue (`order_after`);
-    /// 5. otherwise the writer is the CPU or a first write still to come: the wait polls with no timeout, as the CP does,
+    /// 4. a refused or skipped writer the book noted over the word after its newest native write ends the wait at once by name
+    ///    (`wait_writer_refused`), and the queue is ordered after that writer's queue (`order_after`);
+    /// 5. an unknown writer (a command that may have written anywhere, noted per queue) ends the wait only after the wait has
+    ///    polled through `waits::UNKNOWN_WAIT_FLIPS` flips (counted in flips, never a clock), by `wait_writer_unknown`, ordered
+    ///    as in 4. Until then it polls: the word may yet be written by that writer or by the CPU;
+    /// 6. otherwise the writer is the CPU or a first write still to come: the wait polls with no timeout, as the CP does,
     ///    until the word meets, a writer is booked, the book names one, a cycle is found, or the process ends.
     /// An observed word that meets the compare but has a newer refused or unknown writer is `wait_word_unproven`.
     /// Later work is ordered after the refused or unknown writer's queue.
@@ -2378,6 +2389,7 @@ impl Spine {
             crate::gpu::park_reader(f);
         }
         let start = Instant::now();
+        let flips_at_start = self.flips.load(Ordering::Acquire);
         let mut next_scan = start;
         let mut next_report = start + self.cfg.report;
         let mut next_cycle = start + self.cfg.cycle_poll;
@@ -2405,6 +2417,13 @@ impl Spine {
                     }
                 }
                 let newer = self.word_newer(&req, p.rseq);
+                // A queue that raised an unknown writer holds work that may write the word and has not been submitted: ask it
+                // to, so the poll through its flips can see the word change (the same request a known pending write gets).
+                for other in 0..MAX_QUEUES {
+                    if other != slot && newer.unknown & (1 << other) != 0 && !self.request[other].load(Ordering::Acquire) {
+                        self.request[other].store(true, Ordering::Release);
+                    }
+                }
                 // A cycle among two or more waiting readers: looked for every `cycle_poll`, never by the wait's age.
                 let cycle = if p.mask == 0 && !newer.any() && now >= next_cycle && self.waiting_mask.load(Ordering::Acquire).count_ones() >= 2 {
                     next_cycle = now + self.cfg.cycle_poll;
@@ -2412,10 +2431,12 @@ impl Spine {
                 } else {
                     None
                 };
+                let flips_waited = self.flips.load(Ordering::Acquire).saturating_sub(flips_at_start);
                 if now >= next_report {
-                    next_report += self.cfg.report;
+                    // One row at `report` (500 ms), then a slow repeat, so a stuck wait is seen and does not flood.
+                    next_report = now + self.cfg.report.saturating_mul(6);
                     warn_rows(&format!(
-                        "NFRAME WAIT slot={slot} waiting {} ms on [{:#x}] func {} ref {:#x} mask {:#x}: pending_writers={:#04x} shader_writers={:#04x} history={} newer_refused={} newer_unknown={:#04x} cycle={} queues_waiting=[{}]{}",
+                        "NFRAME WAIT slot={slot} waiting {} ms on [{:#x}] func {} ref {:#x} mask {:#x}: pending_writers={:#04x} shader_writers={:#04x} history={} newer_refused={} newer_unknown={:#04x} flips_waited={} cycle={} queues_waiting=[{}]{}",
                         (now - start).as_millis(),
                         req.addr,
                         req.func,
@@ -2426,6 +2447,7 @@ impl Spine {
                         self.history_rseq(&req) != 0,
                         newer.refused.map_or(-1, |q| q as i32),
                         newer.unknown,
+                        flips_waited,
                         cycle.is_some(),
                         (0..MAX_QUEUES).filter_map(|i| self.q(i).waiting.as_ref().map(|w| format!("{i}:{:#x}", w.addr))).collect::<Vec<_>>().join(" "),
                         self.wait_note.get().map_or(String::new(), |f| format!(" {}", f(req.addr)))
@@ -2433,7 +2455,7 @@ impl Spine {
                 }
                 // A reached batch can still be writing the word and recording its history.
                 if !p.publishing {
-                    if let waits::Resolve::Fail(n) = waits::resolve(waits::Facts { cycle: cycle.is_some(), pending: p.mask != 0, newer }) {
+                    if let waits::Resolve::Fail(n) = waits::resolve_waiting(waits::Facts { cycle: cycle.is_some(), pending: p.mask != 0, newer }, flips_waited) {
                         let value = read();
                         if req.matches_value(value) {
                             if let Some(end) = self.met_after_read(slot, &req, true, unguarded) {

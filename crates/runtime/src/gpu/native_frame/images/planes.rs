@@ -752,7 +752,8 @@ pub(in crate::gpu::native_frame::images) fn plane_holes(pending: &[String], sten
 pub(in crate::gpu::native_frame::images) struct TextureDccClear {
     pub(in crate::gpu::native_frame::images) value: vk::ClearColorValue,
     fill: metaclear::MetaFill,
-    code: metaclear::DccCode,
+    /// The clear code of the fill; None: a whole comp to single fill over data bytes that are a held one-byte fill, whose colour is that fill's (`single_fill_value`).
+    code: Option<metaclear::DccCode>,
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
@@ -2061,8 +2062,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     self.meta_unresolved(t.base, metaclear::name::EXTENT_UNPROVEN);
                     return Ok(());
                 }
+                // A whole comp to single fill (every key 0x10): no clear colour in the metadata, the colour of every block is the first texel of its 256 byte block.
+                // Where those texels are the game's own CPU-side data (the data bytes are a held one-byte fill the game's dispatch made, `single_fill_value`) every block
+                // has the colour the fill's byte makes, so the image is that colour: the clear below, the cheapest way and the native clear. Else the PC way is the copies-only
+                // compose over the image's own texels (`target_comp_to_single`), not a refusal.
+                let single = !shared && metaclear::dcc_code(f.word) == Err(metaclear::name::DCC_COMP_TO_SINGLE);
+                let known = if single { self.single_fill_value(e) } else { None };
+                if single && known.is_none() {
+                    return self.target_comp_to_single(io, t, m, f, slices, lo, size, &head);
+                }
                 let range = layers_range(full_range(e.aspect, e.levels, e.layers), slices);
-                let value = if shared { Err(metaclear::name::DCC_SHARED_UNRESOLVED) } else { metaclear::dcc_code(f.word).and_then(|code| metaclear::dcc_clear(code, t.format, comp_swap, None)) };
+                let value = if shared {
+                    Err(metaclear::name::DCC_SHARED_UNRESOLVED)
+                } else if let Some((_, value)) = known {
+                    Ok(value)
+                } else {
+                    metaclear::dcc_code(f.word).and_then(|code| metaclear::dcc_clear(code, t.format, comp_swap, None))
+                };
                 let value = match value {
                     Ok(v) => v,
                     Err(why) => {
@@ -2098,6 +2114,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 let line = format!("{head} cleared to {bits:08x?}{}", slices.map_or(String::new(), |s| format!(" (slices {}..{})", s.0, s.0 + s.1)));
                 self.after_meta_clear(t.base, Some(slices.unwrap_or((0, 0))));
                 self.fill_line(line);
+                if let Some((byte, _)) = known {
+                    let cmd = crate::gpu::native_frame::compute::cmd_name(self.contents.ledger.cmd);
+                    let text = Self::comp_to_single_clear_line(f.index, f.word, (lo, size), t, &cmd, byte, bits);
+                    self.comp_to_single_trace(text);
+                }
             }
             // A colour target's CMASK is cleared through its clear job (`plan_color_clear`), never through this depth path; a fill that
             // arrives here is named, not guessed.
@@ -2128,6 +2149,114 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         Ok(())
+    }
+
+    /// A whole comp to single (0x10) fill met the DCC bind of the colour target `t` (`meta_clear`). The PS5 reads every block of the target as the first texel of its
+    /// 256 byte block (Mesa radv `radv_clear_dcc_comp_to_single`: the clear value is stored "at the beginning of every 256B block", `dcccompose.rs`), so the target's
+    /// texels become, block by block, the colour the block's first texel holds. The PC way is `dcccompose.rs`: Vulkan copies of the image's own texels through one
+    /// scratch image, no shader, no CPU read of any texel. It is taken here when
+    /// * the layout of the keys is addressed (`dcckeymap::walk`: the 64KB_R_X mode of a single sample surface, an element size with a block rule, no mip tail level),
+    /// * the first texels are the engine's own: a native write was recorded for the image (this frame, or an earlier frame's work made it), no writer of it was refused, no other hole is named and the arena owes it no cell
+    ///   (else the texels the compose would read are not the game's, and the refusal stays, named, with the reason in the trace line),
+    /// * the compose fits the frame's budget (`dcccompose.rs::compose_measure`: the device's report, not a number) and the device offers the copies.
+    /// Every outcome is one capped trace line (`dcc comp_to_single`). Over every budget the refusal keeps its name `target_dcc_comp_to_single` and the line names the
+    /// measured need. Cost: the tile walk (three table lookups a tile) and the copy regions (`Cost`), once per fill taken; nothing per draw.
+    #[allow(clippy::too_many_arguments)]
+    fn target_comp_to_single(&mut self, io: &mut Io<'_>, t: &TargetSpec, m: MetaBind, f: metaclear::MetaFill, slices: Option<(u32, u32)>, lo: u64, size: u64, head: &str) -> Result<(), &'static str> {
+        use crate::gpu::native_frame::images::refill::{dcccompose, dcckeys};
+        let name_why = metaclear::name::DCC_COMP_TO_SINGLE;
+        let mut measured = None;
+        let planned: Result<Box<dcckeys::Compose>, &'static str> = (|| {
+            let e = self.active.surfaces.get(&t.base).ok_or("image_missing")?;
+            let shape = dcckeys::target_shape(t, e, m.pipe_aligned).ok_or("layout_unproven")?;
+            let mut c = dcckeys::uniform_single_compose(&shape, size).map_err(|(refusal, _)| refusal)?;
+            // The bound slices only: a target bound to some slices of an array has the keys of those slices composed (`slice_run`, as the clear arm).
+            if let Some((first, count)) = slices {
+                let keep: Vec<bool> = c.singles.iter().map(|r| r.layer >= first && r.layer < first.saturating_add(count)).collect();
+                let mut at = 0;
+                c.singles.retain(|_| { at += 1; keep[at - 1] });
+                let mut at = 0;
+                c.origins.retain(|_| { at += 1; keep[at - 1] });
+                if c.singles.is_empty() {
+                    return Err("slices_outside_image");
+                }
+            }
+            measured = Some(self.compose_measure(e.format, &c));
+            // The texels the compose reads are the engine's own recorded ones.
+            let (first_layer, layer_count) = slices.unwrap_or((0, e.layers));
+            let ledger = &self.contents.ledger;
+            let base = t.base;
+            let cells: Vec<(u64, u32, u32)> = (0..e.levels.min(shape.first_tail.max(1)))
+                .flat_map(|level| (first_layer..first_layer.saturating_add(layer_count)).map(move |layer| (base, level, layer))).collect();
+            if !(ledger.is_recorded(base) || e.native_made) {
+                return Err("first_texels_never_written");
+            }
+            if cells.iter().any(|key| ledger.refused.contains(key)) {
+                return Err("first_texels_writer_refused");
+            }
+            // A write of an earlier frame (`native_made`) is the engine's own contents (an image it carried incomplete is refused below); this frame's writes must have
+            // overwritten every texel of every cell the compose writes, else a block's first texel is one nobody wrote.
+            if !e.native_made && !cells.iter().all(|key| ledger.recorded.contains(key) && ledger.cover_full(key)) {
+                return Err("first_texels_not_fully_written");
+            }
+            if e.pending.iter().any(|n| n != name::TARGET_DCC) || e.incomplete || e.stale || e.saved_gpu {
+                return Err("first_texels_other_hole");
+            }
+            if self.refill_view_owed(t.base, (0, e.levels.saturating_sub(1)), (first_layer, layer_count)) {
+                return Err("first_texels_owed_by_arena");
+            }
+            Ok(c)
+        })();
+        let result = planned.and_then(|c| {
+            let format = self.active.surfaces.get(&t.base).map(|e| e.format).ok_or("image_missing")?;
+            let scratches = self.compose_prepare_for(format, &c).map_err(|(why, cost)| {
+                measured = measured.map(|m: dcccompose::Measure| dcccompose::Measure { cost, ..m });
+                why
+            })?;
+            let tiles = c.singles.len();
+            self.dcc_compose_record(io, t.base, &c, scratches).map(|()| tiles)
+        });
+        let word = f.word;
+        let cmd = crate::gpu::native_frame::compute::cmd_name(self.contents.ledger.cmd);
+        let line = Self::comp_to_single_line(&result, f.index, word, (lo, size), t, &cmd, measured.as_ref());
+        self.comp_to_single_trace(line);
+        match result {
+            Ok(tiles) => {
+                let bytes = match slices {
+                    None => (lo, lo + size),
+                    Some((first, count)) => slice_run(lo, size, t.layers, first, count).ok_or(metaclear::name::EXTENT_UNPROVEN)?,
+                };
+                self.refills.meta.take(bytes.0, bytes.1);
+                let Some(e) = self.active.surfaces.get_mut(&t.base) else { return Ok(()) };
+                if D::WHAT_IF {
+                    let range = layers_range(full_range(e.aspect, e.levels, e.layers), slices);
+                    writer_spans::transfer_clear(io.rec, e, range, None);
+                }
+                // Every texel of every block of the bound slices was rewritten from the block's first texel: the DCC start hole is gone for a whole image.
+                if slices.is_none() {
+                    e.pending = pending_after_meta_clear(&e.pending, &[name::TARGET_DCC], true);
+                    e.created_holes = !e.pending.is_empty();
+                }
+                let range = e.range.filter(|_| e.made != Made::Depth);
+                if let Some((b, l)) = range {
+                    self.fills_subtract(b, b + l);
+                }
+                // The image now holds what a reader of the PS5 sees (every block's colour): the same state a fast clear leaves (`metastate.rs`, `Cleared`); some slices
+                // only: no state, as `after_meta_clear` leaves it.
+                if slices.is_none() {
+                    self.meta_set_cleared(t.base);
+                } else {
+                    self.meta_reset_image(t.base);
+                }
+                self.fill_line(format!("{head} composed from comp to single ({tiles} tiles)"));
+                Ok(())
+            }
+            Err(why) => {
+                self.fill_line(format!("{head} not cleared ({name_why}: {why})"));
+                self.meta_unresolved(t.base, name_why);
+                Ok(())
+            }
+        }
     }
 
     /// Records the clear an HTILE fill asks for (`c2`) over the bound layers and takes the fill: the part of `meta_clear` every HTILE word that
@@ -2578,8 +2707,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 return None;
             }
         };
-        let decoded = metaclear::dcc_code(f.word)
-            .and_then(|code| dcc_code_value(s, code).map(|value| TextureDccClear { value, fill: f, code }));
+        let decoded = match metaclear::dcc_code(f.word) {
+            // A comp to single fill whose data bytes the game's own dispatch filled with one byte: every block's first texel is that byte, the image is its clear value
+            // (`texture_single_fill_value`). Any other data keeps the named refusal (the held-image refresh composes it, `dcckeys.rs::pending_single`).
+            Err(metaclear::name::DCC_COMP_TO_SINGLE) => match self.texture_single_fill_value(s) {
+                Ok((_, value)) => Ok(TextureDccClear { value, fill: f, code: None }),
+                Err(_) => Err(metaclear::name::DCC_COMP_TO_SINGLE),
+            },
+            other => other.and_then(|code| dcc_code_value(s, code).map(|value| TextureDccClear { value, fill: f, code: Some(code) })),
+        };
         match decoded {
             Ok(clear) => Some(clear),
             Err(why) => {
@@ -2594,6 +2730,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let TextureDccClear { fill, code, .. } = clear;
         self.refills.meta.take(fill.lo, fill.hi);
         let head = texture_dcc_fill_line(s, fill);
+        let Some(code) = code else {
+            self.fill_line(format!("{head} cleared to the value of its held data fill (comp to single: every block's first texel is the fill's byte)"));
+            return;
+        };
         if code == metaclear::DccCode::C0000 {
             self.fill_line(format!("{head} cleared to zero"));
         } else {

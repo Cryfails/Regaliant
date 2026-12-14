@@ -1145,6 +1145,21 @@ impl PsWords {
 }
 
 impl PsInput {
+    /// Bit 7 of [`PsInput::param`] (a Location below `semantic::SEMANTIC_LOCATIONS` after the pair's link): the input is a per-primitive attribute, the tail of
+    /// SPI_PS_IN_CONTROL.NUM_PRIM_INTERP (`semantic::mark_primitive_inputs`). It is read at `PsInput::location()` from the mesh form's `PerPrimitiveEXT`
+    /// output of the parameter (`meshgs::output_primitive`), never interpolated: the input is flat.
+    pub const PRIMITIVE: u8 = 0x80;
+
+    /// Whether the input is a per-primitive attribute (`PsInput::PRIMITIVE`).
+    pub fn primitive(&self) -> bool {
+        self.param & Self::PRIMITIVE != 0
+    }
+
+    /// The Location of the input: `param` without the per-primitive bit.
+    pub fn location(&self) -> u32 {
+        u32::from(self.param & !Self::PRIMITIVE)
+    }
+
     /// `default` of an input taken from the vertex output when the draw's vertex stage writes its semantic and from the
     /// constant `default - BY_PRESENCE` when it does not.
     pub const BY_PRESENCE: u8 = 4;
@@ -4754,6 +4769,12 @@ impl<'a, H: EmissionHook> T<'a, H> {
         v
     }
 
+    /// The pointer a lane stores its per-primitive attribute through (`semantic::PRIMITIVE_PARAM`): the mesh form only (`meshgs::output_primitive`); another
+    /// stage has no per-primitive output and the caller refuses by name before asking.
+    fn output_primitive(&mut self, ty: Word, location: u32) -> Word {
+        meshgs::output_primitive(self, ty, location)
+    }
+
     fn output(&mut self, ty: Word, builtin: Option<BuiltIn>, location: Option<u32>) -> Word {
         if matches!(self.spec.stage, Stage::MeshGs(_)) {
             return meshgs::output(self, ty, builtin, location);
@@ -5414,12 +5435,18 @@ fn per_vertex_attrs(code: &[Inst]) -> BTreeSet<u32> {
     code.iter().filter(|i| i.enc == Enc::Vintrp && i.base_name() == Some("v_interp_mov_f32") && i.intrp_vsrc() & 3 != 2).map(|i| i.intrp_attr()).collect()
 }
 
+/// Whether a pixel stage has a per-primitive attribute (`PsInput::PRIMITIVE`): its module is SPIR-V 1.4 (SPV_EXT_mesh_shader's `PerPrimitiveEXT` input), with every
+/// global variable in the entry point's interface as the mesh form's is (`meshgs::interface`). False for every stage the pair link left as it was.
+pub(crate) fn uses_primitive_inputs(spec: &Spec) -> bool {
+    spec.stage == Stage::Fragment && spec.ps_inputs.iter().any(PsInput::primitive)
+}
+
 /// Vertex parameter (location) of attribute `attr` and whether it is
 /// flat-shaded; None for an attribute with a constant default.
 pub(crate) fn attr_location(spec: &Spec, attr: u32) -> Option<(u32, bool)> {
     match spec.ps_inputs.get(attr as usize) {
         Some(pi) if pi.constant().is_some() => None,
-        Some(pi) => Some((pi.param as u32, pi.flat)),
+        Some(pi) => Some((pi.location(), pi.flat)),
         None => Some((attr, false)),
     }
 }
@@ -6027,7 +6054,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     let code = lowered.as_deref().unwrap_or(code);
     let mut b = Builder::new();
     // The mesh form needs SPIR-V 1.4 (SPV_EXT_mesh_shader; VK_EXT_mesh_shader requires VK_KHR_spirv_1_4).
-    b.set_version(1, if matches!(spec.stage, Stage::MeshGs(_)) { 4 } else { 3 });
+    b.set_version(1, if matches!(spec.stage, Stage::MeshGs(_)) || uses_primitive_inputs(spec) { 4 } else { 3 });
     b.capability(Capability::Shader);
     if spec.stage == Stage::TessEval {
         b.capability(Capability::Tessellation);
@@ -7401,7 +7428,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         Stage::TessEval => ExecutionModel::TessellationEvaluation,
     };
     let mut iface = tr.interface.clone();
-    if let Stage::MeshGs(_) = spec.stage {
+    if matches!(spec.stage, Stage::MeshGs(_)) || uses_primitive_inputs(spec) {
         // SPIR-V 1.4: the interface lists every global variable the entry point uses, of any storage class but Function.
         iface = meshgs::interface(&tr, iface);
     }
@@ -11435,6 +11462,70 @@ mod tests {
             i += n.max(1);
         }
         false
+    }
+
+    /// N22-PS4: a per-primitive pixel input (`PsInput::PRIMITIVE`) is a flat input at its Location decorated `PerPrimitiveEXT` (5271) in a SPIR-V 1.4 module with
+    /// the `MeshShadingEXT` capability (5283) and `SPV_EXT_mesh_shader`; the same input without the mark is the SPIR-V 1.3 module it always was, with none of them.
+    #[test]
+    fn n22ps4_a_per_primitive_input_is_flat_perprimitive_in_a_spirv_1_4_module() {
+        let words = [0xc8280200, 0xc8290201, 0xf800180f, 0x0b0b0b0a, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let count = |spirv: &[u32], op: u32, word: u32, at: usize| {
+            let (mut n, mut i) = (0, 5);
+            while i < spirv.len() {
+                let len = ((spirv[i] >> 16) as usize).max(1);
+                n += usize::from(spirv[i] & 0xFFFF == op && spirv.get(i + at) == Some(&word));
+                i += len;
+            }
+            n
+        };
+        let mut spec = ps_spec(&[(3 | PsInput::PRIMITIVE, true)]);
+        assert!(uses_primitive_inputs(&spec));
+        let marked = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(marked.spirv[1], 0x0001_0400, "SPIR-V 1.4");
+        assert_eq!(count(&marked.spirv, 71, 5271, 2), 1, "one PerPrimitiveEXT decoration");
+        assert_eq!(count(&marked.spirv, 17, 5283, 1), 1, "the MeshShadingEXT capability, once");
+        assert_eq!(locations_of(&marked.spirv, 1), vec![3], "the Location without the mark");
+        assert_eq!(input_locations(&marked.spirv), vec![(3, false, true)], "flat, and not per vertex");
+        spec.ps_inputs = vec![PsInput { param: 3, flat: true, default: None }];
+        assert!(!uses_primitive_inputs(&spec));
+        let plain = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(plain.spirv[1], 0x0001_0300, "SPIR-V 1.3");
+        assert_eq!((count(&plain.spirv, 71, 5271, 2), count(&plain.spirv, 17, 5283, 1)), (0, 0));
+        assert_eq!(input_locations(&plain.spirv), vec![(3, false, true)]);
+    }
+
+    /// N22-PS4: the per-primitive marks are words of the stage (`o` of the vertex stage, `a` of the pixel stage's inputs), read back, and a stage without one has the
+    /// words and the hash it had.
+    #[test]
+    fn n22ps4_per_primitive_marks_are_in_the_words_and_the_hash_only_when_set() {
+        use super::semantic::PRIMITIVE_PARAM;
+        let hash = |s: &Spec| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let mut vs = cs_spec([1, 1, 1]);
+        vs.stage = Stage::MeshGs(MeshOut::Triangles);
+        vs.out_semantics = vec![(1, 4), (2, 9)];
+        let plain = vs.to_words();
+        vs.out_semantics = vec![(1, 4), (2 | PRIMITIVE_PARAM, 9)];
+        let marked = vs.to_words();
+        assert_ne!(plain, marked);
+        assert!(plain.contains("o1.4,2.9") && marked.contains("o1.4,130.9"), "{plain} / {marked}");
+        assert_eq!(Spec::from_words(&marked).as_ref(), Some(&vs), "{marked}");
+        let mut unmarked = vs.clone();
+        unmarked.out_semantics = vec![(1, 4), (2, 9)];
+        assert_ne!(hash(&unmarked), hash(&vs));
+        let mut ps = ps_spec(&[(1, false), (2, true)]);
+        let plain = ps.to_words();
+        ps.ps_inputs[1].param |= PsInput::PRIMITIVE;
+        let marked = ps.to_words();
+        assert_ne!(plain, marked);
+        assert_eq!(Spec::from_words(&marked).as_ref(), Some(&ps), "{marked}");
+        assert_eq!(Spec::from_words(&plain).map(|s| s.ps_inputs.iter().map(PsInput::primitive).collect::<Vec<_>>()), Some(vec![false, false]));
     }
 
     /// An input chosen by presence (`PsInput::by_presence`) reads the vertex output at its Location and picks it or the

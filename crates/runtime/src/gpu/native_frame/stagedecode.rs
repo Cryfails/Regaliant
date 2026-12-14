@@ -1034,6 +1034,15 @@ pub(crate) const PRIM_INTERP_PRODUCER_UNSUPPORTED: &str = "prim_interp_producer_
 pub(crate) const PRIM_INTERP_CONTROL_UNRECORDED: &str = "prim_interp_control_unrecorded";
 pub(crate) const PS_IN_CONTROL_COUNT: &str = "ps_in_control_count";
 
+/// N22-PS4: whether the per-primitive tail of a pixel stage has a producer this device can run. A vertex stage that exports primitive parameters
+/// (SPI_VS_OUT_CONFIG.PRIM_EXPORT_COUNT, bits 12:8, nonzero) is the producer the game wrote: the only Vulkan form that writes a value for each primitive is the
+/// mesh form's `PerPrimitiveEXT` output (`rdna::translate::meshgs::output_primitive`), so the producer is run where the device offers the mesh stage
+/// (`offer_mesh::is_enabled`; a device that reports none keeps the named stop) and, at the pair, where the vertex stage is that form (`fromsave`, `tool`).
+/// With no primitive export the tail is the constant each input's DEFAULT_VAL names (`primitive_input_default`, RADV's own form), which needs no producer.
+pub(crate) fn primitive_inputs_have_producer(mesh_offered: bool, primitive_exports: u32, tail_defaults: bool) -> bool {
+    if primitive_exports != 0 { mesh_offered } else { tail_defaults }
+}
+
 /// RADV writes OFFSET 0x20 and DEFAULT_VAL for these inputs, with no flat, sprite, or FP16 form.
 pub(crate) fn primitive_input_default(word: u32) -> bool {
     let inert = PS_INPUT_CNTL_NO_EFFECT | pixel_input_dup_inert(word) | pixel_input_valid_inert(word) | (0xf << 13); // CYL_WRAP has no effect on a constant.
@@ -3913,9 +3922,8 @@ impl<C: Census> NativeStages<C> {
             return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_count", Err(failed(PS_IN_CONTROL_COUNT)));
         }
         if input_count != vertex_count {
-            if primitive_export_count(ctx(SPI_VS_OUT_CONFIG)) != 0
-                || (vertex_count..input_count).any(|n| !primitive_input_default(ctx(SPI_PS_INPUT_CNTL_0 + 4 * n)))
-            {
+            let tail_defaults = (vertex_count..input_count).all(|n| primitive_input_default(ctx(SPI_PS_INPUT_CNTL_0 + 4 * n)));
+            if !primitive_inputs_have_producer(crate::gpu::offer_mesh::is_enabled(), primitive_export_count(ctx(SPI_VS_OUT_CONFIG)), tail_defaults) {
                 return rdna::decide!(Q, registers, "translation.stage.registers.pixel.primitive_input", Err(failed(PRIM_INTERP_PRODUCER_UNSUPPORTED)));
             }
         }
@@ -5603,6 +5611,23 @@ mod tests {
         assert_eq!(second_vertex_spec_pa(&stored, class, &offer).unwrap().pa_form, PaForm { prog_near: true, ..PaForm::default() });
         let plain = PaForm { ucp: 0x3F, prog_near: true, ..PaForm::default() };
         assert_eq!(second_vertex_spec_pa(&stored, plain, &offer).unwrap().pa_form, plain);
+    }
+
+    /// N22-PS4: the producer of the per-primitive tail, over every made-up device (mesh stage offered or not), every PRIM_EXPORT_COUNT value (the field's five
+    /// bits) and the two tail forms. A device that reports no mesh stage keeps the named stop for any primitive export; the constant tail needs no producer on
+    /// any device; a tail that is not the default form with no primitive export has no producer on any device.
+    #[test]
+    fn n22ps4_primitive_inputs_have_a_producer_only_by_the_mesh_form_or_the_default_constant() {
+        for mesh in [false, true] {
+            for exports in 0..32u32 {
+                let config = exports << 8 | 0x1f;
+                assert_eq!(primitive_export_count(config), exports);
+                for defaults in [false, true] {
+                    let want = if exports != 0 { mesh } else { defaults };
+                    assert_eq!(primitive_inputs_have_producer(mesh, primitive_export_count(config), defaults), want, "mesh {mesh} exports {exports} defaults {defaults}");
+                }
+            }
+        }
     }
 
     /// N22-PS3: the valid bits of a 32-bit input are inert (`pixel_input_valid_inert`) over every value of the two bits and FP16_INTERP_MODE, and the

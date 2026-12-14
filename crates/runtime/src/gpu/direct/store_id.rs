@@ -373,6 +373,12 @@ pub(super) fn recorded_ps_input_words(header: &[u8]) -> Vec<u32> {
 /// Validate the raw tail before it can contribute to a store recipe. An absent register
 /// pair is not proof of a default, even if the shader has semantic inputs.
 pub(super) fn recorded_primitive_input_defaults(header: &[u8]) -> Result<(), &'static str> {
+    recorded_primitive_input_defaults_with(header, false)
+}
+
+/// `recorded_primitive_input_defaults` where the pair has a producer for the tail (`producer`: N22-PS4, `stagedecode::primitive_inputs_have_producer`): the
+/// tail words are then the producer's controls, read by the pair's semantic link, and not the constants; the count and the recorded words are still checked.
+pub(super) fn recorded_primitive_input_defaults_with(header: &[u8], producer: bool) -> Result<(), &'static str> {
     let Some(control) = recorded_ps_in_control(header) else { return Ok(()) };
     if pixel_primitive_input_count(control) == 0 {
         return Ok(());
@@ -385,7 +391,7 @@ pub(super) fn recorded_primitive_input_defaults(header: &[u8]) -> Result<(), &'s
         .ok_or(PRIM_INTERP_CONTROL_UNRECORDED)?;
     let vertex_count = (control & PS_VERTEX_INPUT_COUNT_MASK) as usize;
     for word in &words[vertex_count..] {
-        if !primitive_input_default(word.ok_or(PRIM_INTERP_CONTROL_UNRECORDED)?) {
+        if !primitive_input_default(word.ok_or(PRIM_INTERP_CONTROL_UNRECORDED)?) && !producer {
             return Err(PRIM_INTERP_PRODUCER_UNSUPPORTED);
         }
     }

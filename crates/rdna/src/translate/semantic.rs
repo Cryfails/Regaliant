@@ -49,7 +49,18 @@ pub const PAD_SEMANTICS: u32 = 0b111_1111 << 15;
 /// The parameter of an `out_semantics` entry that is not exported: the vertex stage writes zero at the semantic's Location.
 pub const ZERO_PARAM: u8 = 32;
 
+/// Bit 7 of the parameter of an `out_semantics` entry: the vertex stage exports the parameter once for each primitive (a per-primitive attribute the
+/// primitive thread of the stage's NGG program exports, SPI_VS_OUT_CONFIG.PRIM_EXPORT_COUNT), not once for each vertex. In the mesh form it is a `PerPrimitiveEXT`
+/// output array indexed by the primitive lane (`meshgs::output_primitive`). The entry's other byte is the Location as ever. Every entry of the other form
+/// (a plain parameter below 32, `ZERO_PARAM`) is as it was, so the words and the hash of a stage with no such parameter are unchanged.
+pub const PRIMITIVE_PARAM: u8 = 0x80;
+
 pub const OVER_LOCATIONS: &str = "semantic_over_locations";
+/// A parameter (Location) the pixel stage reads both per vertex and per primitive: a Location of a stage interface is one or the other (Vulkan,
+/// interfaces: `PerPrimitiveEXT` must match on both sides of the interface).
+pub const PRIMITIVE_MIXED: &str = "ps_input_primitive_mixed";
+/// A per-primitive parameter (`PRIMITIVE_PARAM`) exported by a stage that is not the mesh form: no Vulkan form of the vertex stage has a per-primitive output.
+pub const PRIMITIVE_PARAM_STAGE: &str = "primitive_param_needs_mesh_form";
 pub const ABSENT: &str = "ps_input_semantic_absent";
 pub const INPUT_CONTROL: &str = "pixel_input_control";
 
@@ -148,6 +159,39 @@ pub fn out_semantics(outputs: &[u32]) -> Vec<(u8, u8)> {
 /// The Location the vertex stage writes parameter `param` at: `None` when no semantic of the stage's list is exported as it.
 pub fn out_location(list: &[(u8, u8)], param: u32) -> Option<u32> {
     list.iter().find(|&&(p, _)| p != ZERO_PARAM && u32::from(p) == param).and_then(|&(_, s)| semantic_location(s))
+}
+
+/// The Location the vertex stage writes parameter `param` at once for each primitive (`PRIMITIVE_PARAM`): `None` when the stage's list has no such entry.
+pub fn out_primitive_location(list: &[(u8, u8)], param: u32) -> Option<u32> {
+    list.iter().find(|&&(p, _)| p & PRIMITIVE_PARAM != 0 && u32::from(p & !PRIMITIVE_PARAM) == param).and_then(|&(_, s)| semantic_location(s))
+}
+
+/// Marks the per-primitive part of a pair after `linked_inputs`: each consumed, non-constant input from `tail` on (the inputs past
+/// SPI_PS_IN_CONTROL.NUM_INTERP, the per-primitive tail) is a per-primitive attribute (`PsInput::PRIMITIVE`, flat), and the `out` entry at its Location is
+/// exported once for each primitive (`PRIMITIVE_PARAM`). A Location the head also reads (per vertex) is the named refusal `PRIMITIVE_MIXED`. `consumed` is the
+/// pair's own test of an input the pixel code reads (an input it does not read keeps the word it had and takes no Location). Nothing changes where no input is
+/// marked. One walk over the inputs.
+pub fn mark_primitive_inputs(out: &mut [(u8, u8)], inputs: &mut [PsInput], tail: usize, consumed: &dyn Fn(usize) -> bool) -> Result<(), &'static str> {
+    let (mut vertex, mut primitive) = (0u32, 0u32);
+    for (i, input) in inputs.iter().enumerate().filter(|&(i, input)| consumed(i) && input.constant().is_none()) {
+        let Some(bit) = 1u32.checked_shl(input.location()) else { return Err(INPUT_CONTROL) };
+        if i >= tail { primitive |= bit } else { vertex |= bit }
+    }
+    if vertex & primitive != 0 {
+        return Err(PRIMITIVE_MIXED);
+    }
+    for (i, input) in inputs.iter_mut().enumerate() {
+        if i >= tail && consumed(i) && input.constant().is_none() {
+            input.param |= PsInput::PRIMITIVE;
+            input.flat = true;
+        }
+    }
+    for entry in out.iter_mut().filter(|entry| entry.0 != ZERO_PARAM && entry.0 & PRIMITIVE_PARAM == 0) {
+        if primitive >> entry.1 & 1 != 0 {
+            entry.0 |= PRIMITIVE_PARAM;
+        }
+    }
+    Ok(())
 }
 
 /// A pixel stage's inputs from its own semantic words: the Location of each (`PsInput::param`), whether it is flat, and
@@ -347,5 +391,52 @@ mod tests {
         assert!(!reads_undeclared_parameter(1, 0b10));
         assert!(!reads_undeclared_parameter(0x20, 0), "OFFSET 0x20 is the constant form");
         assert!(!reads_undeclared_parameter(0x21, 0), "the passthrough form is not a plain parameter");
+    }
+    /// N22-PS4: a per-primitive entry of the list is its own form: `out_location` never finds it as a plain parameter, `out_primitive_location` finds it by the
+    /// parameter without the mark, and a plain entry, a zero entry and an entry of another parameter are never found by it.
+    #[test]
+    fn n22ps4_a_per_primitive_entry_is_found_by_its_own_lookup_only() {
+        let list = [(2, 5), (4 | PRIMITIVE_PARAM, 9), (ZERO_PARAM, 17)];
+        assert_eq!(out_location(&list, 2), Some(5));
+        assert_eq!(out_location(&list, 4), None);
+        assert_eq!(out_location(&list, u32::from(4 | PRIMITIVE_PARAM)), None);
+        assert_eq!(out_primitive_location(&list, 4), Some(9));
+        assert_eq!(out_primitive_location(&list, 2), None);
+        assert_eq!(out_primitive_location(&list, u32::from(ZERO_PARAM)), None);
+        assert_eq!(out_primitive_location(&[], 4), None);
+    }
+
+    /// N22-PS4: the tail inputs a pair reads become per-primitive and flat, their Locations' entries are marked, the head and the constants are untouched; a Location
+    /// read per vertex and per primitive is refused by name; an unread tail input is left as it was.
+    #[test]
+    fn n22ps4_mark_primitive_inputs_marks_the_tail_and_its_locations_only() {
+        let mut inputs = [
+            PsInput { param: 0, flat: false, default: None },
+            PsInput { param: 1, flat: false, default: None },
+            PsInput { param: 2, flat: false, default: None },
+            PsInput { param: 0, flat: false, default: Some(1) },
+        ];
+        let mut out = vec![(0, 0), (4, 1), (7, 2)];
+        let all = |_: usize| true;
+        mark_primitive_inputs(&mut out, &mut inputs, 2, &all).unwrap();
+        assert_eq!(out, vec![(0, 0), (4, 1), (7 | PRIMITIVE_PARAM, 2)]);
+        assert_eq!(inputs[2], PsInput { param: 2 | PsInput::PRIMITIVE, flat: true, default: None });
+        assert!(inputs[2].primitive() && inputs[2].location() == 2);
+        assert_eq!((inputs[0], inputs[1]), (PsInput { param: 0, flat: false, default: None }, PsInput { param: 1, flat: false, default: None }));
+        assert_eq!(inputs[3], PsInput { param: 0, flat: false, default: Some(1) }, "a constant is never marked");
+        // A tail input of a Location the head reads.
+        let mut mixed = [PsInput { param: 3, flat: false, default: None }, PsInput { param: 3, flat: false, default: None }];
+        let mut out = vec![(5, 3)];
+        assert_eq!(mark_primitive_inputs(&mut out, &mut mixed, 1, &all), Err(PRIMITIVE_MIXED));
+        // An unread tail input.
+        let mut unread = [PsInput { param: 0, flat: false, default: None }, PsInput { param: 9, flat: false, default: None }];
+        let mut out = vec![(0, 0)];
+        mark_primitive_inputs(&mut out, &mut unread, 1, &|i| i == 0).unwrap();
+        assert_eq!((out, unread[1]), (vec![(0, 0)], PsInput { param: 9, flat: false, default: None }));
+        // No tail: nothing changes.
+        let mut head = [PsInput { param: 0, flat: false, default: None }];
+        let mut out = vec![(1, 0)];
+        mark_primitive_inputs(&mut out, &mut head, 1, &all).unwrap();
+        assert_eq!((out, head[0]), (vec![(1, 0)], PsInput { param: 0, flat: false, default: None }));
     }
 }

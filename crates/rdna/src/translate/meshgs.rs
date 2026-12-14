@@ -131,6 +131,8 @@ pub(super) struct State {
     last: Word,
     /// Output Location variables made so far.
     locations: Vec<(u32, Word)>,
+    /// The per-primitive output Location variables made so far (`output_primitive`).
+    prim_locations: Vec<(u32, Word)>,
 }
 
 fn array_of<H: EmissionHook>(tr: &mut T<'_, H>, elem: Word, n: u32) -> Word {
@@ -378,7 +380,7 @@ pub(super) fn inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
         .filter_map(|&(_, s)| super::semantic::semantic_location(s)).collect();
     tr.mesh = Some(State {
         lane, entry: Vec::new(), width: w, out, verts, psize, clip, cull,
-        indices, prims, prim_cull: 0, prim_layer, prim_viewport, scratch_layer, scratch_viewport, provoking, prim_count, last, locations: Vec::new(),
+        indices, prims, prim_cull: 0, prim_layer, prim_viewport, scratch_layer, scratch_viewport, provoking, prim_count, last, locations: Vec::new(), prim_locations: Vec::new(),
     });
     if !zero_locations.is_empty() {
         let z = tr.f(0.0);
@@ -389,6 +391,33 @@ pub(super) fn inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
         }
     }
     Ok(())
+}
+
+/// A per-primitive output of the stage (`semantic::PRIMITIVE_PARAM`): the pointer to the primitive `lane`'s element of the Location's `PerPrimitiveEXT` output
+/// array (`gl_MeshPrimitivesEXT` has the built-ins; a custom per-primitive output is `perprimitiveEXT out` in GLSL_EXT_mesh_shader, SPV_EXT_mesh_shader's
+/// `PerPrimitiveEXT` decoration on a Location variable). One lane is one primitive as well as one vertex: the lane that exports the primitive (target 20, `primitive_export`)
+/// exports its attributes, so the element is the lane's own. The array has one element for each lane (the group's most primitives). Made on first use, with its
+/// element pointer placed in the entry block as `output`'s are. Nothing is made for a program with no such parameter.
+pub(super) fn output_primitive<H: EmissionHook>(tr: &mut T<'_, H>, ty: Word, location: u32) -> Word {
+    let Some(st) = tr.mesh.as_ref() else { return 0 };
+    let (lane, w) = (st.lane, st.width);
+    let existing = st.prim_locations.iter().find(|&&(at, _)| at == location).map(|&(_, v)| v);
+    let v = match existing {
+        Some(v) => v,
+        None => {
+            let arr = array_of(tr, ty, w);
+            let v = var(tr, StorageClass::Output, arr);
+            tr.b.decorate(v, Decoration::Location, [Operand::LiteralBit32(location)]);
+            tr.b.decorate(v, Decoration::PerPrimitiveEXT, []);
+            tr.interface.push(v);
+            tr.mesh.as_mut().unwrap().prim_locations.push((location, v));
+            v
+        }
+    };
+    let ptr_ty = tr.b.type_pointer(None, StorageClass::Output, ty);
+    let id = tr.b.id();
+    tr.mesh.as_mut().unwrap().entry.push(Instruction::new(Op::AccessChain, Some(ptr_ty), Some(id), vec![Operand::IdRef(v), Operand::IdRef(lane)]));
+    id
 }
 
 /// The index at element `at` of the draw's index buffer, by its address (`word::INDEX_*`), 0 outside the buffer's `INDEX_COUNT` elements after
@@ -743,6 +772,34 @@ mod tests {
         assert!(!warned(&make(&with_read(4), &spec_of(0)).unwrap()), "bit clear");
         let other = make(&with_read(6), &spec_of(oc)).unwrap();
         assert!(!warned(&other) && other.spirv == make(&with_read(6), &spec_of(0)).unwrap().spirv, "SGPR 6 is the same module");
+    }
+
+    /// N22-PS4: a parameter the pair's link marked per primitive (`semantic::PRIMITIVE_PARAM`) is an `Output` array at its Location decorated `PerPrimitiveEXT`
+    /// (OpDecorate 71, decoration 5271), not a per-vertex one; the same program with the plain entry has no such decoration; a program with neither exports
+    /// nothing at that Location.
+    #[test]
+    fn n22ps4_a_per_primitive_parameter_is_a_perprimitive_output_array() {
+        use super::super::semantic::PRIMITIVE_PARAM;
+        let decorated = |spirv: &[u32], decoration: u32| -> Vec<u32> {
+            ops(spirv).into_iter().filter(|(op, w)| *op == 71 && w[2] == decoration).map(|(_, w)| w[1]).collect()
+        };
+        let location_of = |spirv: &[u32], var: u32| -> Option<u32> {
+            ops(spirv).into_iter().find(|(op, w)| *op == 71 && w[1] == var && w[2] == 30).map(|(_, w)| w[3])
+        };
+        let mut spec = mesh_spec(MeshOut::Triangles, false);
+        spec.out_semantics = vec![(0 | PRIMITIVE_PARAM, 3)];
+        let marked = make(&program(), &spec).expect("translates");
+        let vars = decorated(&marked.spirv, 5271);
+        assert_eq!(vars.len(), 1, "one PerPrimitiveEXT variable");
+        assert_eq!(location_of(&marked.spirv, vars[0]), Some(3));
+        spec.out_semantics = vec![(0, 3)];
+        let plain = make(&program(), &spec).expect("translates");
+        assert!(decorated(&plain.spirv, 5271).is_empty(), "the per-vertex form has no PerPrimitiveEXT variable");
+        assert!(ops(&plain.spirv).iter().any(|(op, w)| *op == 71 && w[2] == 30 && w[3] == 3), "the per-vertex form has its variable at Location 3");
+        // A program with no entry for the parameter writes nothing at any Location.
+        spec.out_semantics = vec![(5, 3)];
+        let none = make(&program(), &spec).expect("translates");
+        assert!(decorated(&none.spirv, 5271).is_empty());
     }
 
     #[test]

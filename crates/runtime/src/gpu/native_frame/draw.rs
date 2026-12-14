@@ -77,6 +77,7 @@ pub(super) mod overlay_trace;
 mod writer_spans;
 pub(super) mod alias_draw;
 mod dbforms;
+mod stencilpass;
 mod dbcopy;
 pub(crate) mod native_alternatives;
 pub(crate) mod primitive_conversion;
@@ -497,6 +498,13 @@ impl FetchProof {
             Some(code) => rdna::vgprs::names_vgpr(&code.insts, INSTANCE_ID_VGPR).map_err(|r| r.name),
             None => Err(refusal::MULTI_INSTANCED_IDS_UNBOUND),
         })
+    }
+
+    /// Whether every fragment of the stage's program exports the same stencil value (`rdna::translate::stencil_export_uniform`): the shape of a stencil
+    /// export plan's order (`targets::StencilExportShape::value_uniform`). False for a stage with no code here. One pass over the program, per draw that
+    /// has a stencil plan only.
+    pub fn stencil_export_uniform(&self) -> bool {
+        self.src.as_ref().is_some_and(|code| rdna::translate::stencil_export_uniform(&code.insts))
     }
 
     /// A proof that has said whether the stage names the instance id (a stage built by hand).
@@ -5570,7 +5578,9 @@ enum Recorded {
     /// stores are booked as not run and counted (owner G487: a draw is never skipped for a proof it lacks). Only a clear draw gets here with it
     /// set: any other draw whose vertex stage may store is drawn with the rasterizer discarded.
     EmptyScissor(super::images::CoverRect, bool),
-    Drawn { split: bool, color_suppressed: bool },
+    /// `stencil_hole`: the draw has a stencil export plan whose per-primitive order the recorder could not split (`stencilpass::name::ORDER_PER_DRAW`,
+    /// `CALLS_OVER_BUDGET`): recorded per draw, counted.
+    Drawn { split: bool, color_suppressed: bool, stencil_hole: Option<&'static str> },
 }
 
 /// What one draw issues, with its ranges already placed.
@@ -10343,6 +10353,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 if matches!(recorded, Recorded::Drawn { color_suppressed: true, .. }) {
                     notes.push(super::drawstate::refusal::BLEND_DUAL_NO_SECOND_EXPORT);
                 }
+                if let Recorded::Drawn { stencil_hole: Some(name), .. } = recorded {
+                    notes.push(name);
+                }
                 if !matches!(recorded, Recorded::Drawn { split: true, .. }) && super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.and_then(|d| d.bias_format())).is_ok_and(|b| b.2) {
                     notes.push(super::drawstate::refusal::DEPTH_BIAS_FACES);
                 }
@@ -10364,7 +10377,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     #[allow(clippy::too_many_arguments)]
     fn second_form<const OBSERVE: bool>(&self, cx: &Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey,
         tgt: &Targets, facts: &DsFacts, state: &EmitState, sel: ColorSelect, at: &At, regs: &Regs, shadow: Option<&mut DrawVisit<'_>>,
+        pass: Option<rdna::translate::PaForm>,
     ) -> Result<Option<Arc<GraphicsProgram>>, &'static str> {
+        // One pass of a stencil export plan (`stencilpass`): the draw's own key with the pass's pixel module (`FormKey::with_stencil_pass`); a pass with no
+        // stencil field is the draw's own form.
+        let stencil_pass = pair.pixel.is_some() && pass.is_some_and(|f| f.stencil_bit.is_some() || f.stencil_class.is_some());
         // The rasterizer-state forms of the draw (`state.pa.form`, covpa2v2) ride on the same key as the pixel stage's colour and dual-source forms (`form_need`) and
         // its output forms (`ps_out_need`, covpa2r).
         let pa = state.pa.form;
@@ -10429,7 +10446,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         };
         let generated = pair.pixel.is_none() && !out.is_default();
         let pa = rdna::translate::PaForm { persp_off: pa.persp_off && pair.pixel.is_some(), ..pa };
-        if need.is_none() && out.is_default() && pa == rdna::translate::PaForm::default() && kinds == 0 && fold.is_none() {
+        if need.is_none() && out.is_default() && pa == rdna::translate::PaForm::default() && kinds == 0 && fold.is_none() && !stencil_pass {
             return Ok(None);
         }
         let (mut classes, dual) = need.unwrap_or((0, false));
@@ -10450,7 +10467,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // The stage each part is made from: the pixel stage for the colour forms, the output forms and the linear interpolation (the vertex stage for the generated
         // pixel stage of a draw with none), the vertex stage for the rest. A stage that cannot be given a form (no source: a store without forms) refuses by the name
         // the draw had before forms existed.
-        let pixel_part = need.is_some() || pa.persp_off || !out.is_default() || kinds != 0 || fold.is_some();
+        let pixel_part = need.is_some() || pa.persp_off || !out.is_default() || kinds != 0 || fold.is_some() || stencil_pass;
         let vertex = if pa.vertex_part() {
             match pair.vertex.form.as_ref().filter(|_| pair.vertex.clip_info.is_some()) {
                 Some(v) => Some(v),
@@ -10476,6 +10493,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let key = FormKey {
             vertex: key.vertex, pixel, instance_slot: key.instance_slot, shared: key.key,
             rt: key.rt.and_then(Result::ok), classes, dual, out, generated, pa, swz, kinds, fold,
+        };
+        let key = match pass {
+            Some(form) if stencil_pass => key.with_stencil_pass(form)?,
+            _ => key,
         };
         self.form_of::<OBSERVE>(cx, src, vertex, program, key, shadow, at)
     }
@@ -10667,18 +10688,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let original_color = sel;
         let mut color_suppressed = false;
         let second = if pair.copy { None } else {
-            match self.second_form::<OBSERVE>(cx, pair, program, key, tgt, facts, &state, sel, at, regs, shadow.as_deref_mut()) {
+            match self.second_form::<OBSERVE>(cx, pair, program, key, tgt, facts, &state, sel, at, regs, shadow.as_deref_mut(), None) {
                 Err(super::drawstate::refusal::BLEND_DUAL_NO_SECOND_EXPORT) if self.publish_writes => {
                     color_suppressed = true;
                     suppress_draw_color(&mut state, &mut sel);
                     if let Some(back) = &mut back {
                         suppress_draw_color(back, &mut sel);
                     }
-                    self.second_form::<OBSERVE>(cx, pair, program, key, tgt, facts, &state, sel, at, regs, shadow.as_deref_mut())?
+                    self.second_form::<OBSERVE>(cx, pair, program, key, tgt, facts, &state, sel, at, regs, shadow.as_deref_mut(), None)?
                 }
                 other => other?,
             }
         };
+        // A pixel program that exports a stencil value into a state that reads it, on a device without the export: the passes of the plan (`stencilpass`),
+        // their modules made from the draw's own stored program here, before it is replaced by its second form.
+        let mut stencil = self.stencil_run::<OBSERVE, WHAT_IF>(cx, pair, program, key, tgt, facts, &state, sel, at, regs, c, issue, tess, shadow.as_deref_mut())?;
         let program: &Arc<GraphicsProgram> = match second {
             Some(f) => {
                 if OBSERVE && let Some(visit) = &mut shadow {
@@ -10712,6 +10736,19 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         } else {
             program
         };
+        // The pass modules take the same rectangle form as the draw's own program, and must be recorded where it is (one layout, one way of binding).
+        if let Some(run) = &mut stencil {
+            let rect = is_rect_list(regs) && pair.vertex.mesh.is_none();
+            for form in &mut run.forms {
+                if rect {
+                    let rectangle = self.rect_form::<OBSERVE>(cx, pair, &*form, regs, issue.indexed(), state.provoking_last)?;
+                    *form = rectangle;
+                }
+                if !stencilpass::same_layout(&**form, program) {
+                    return Err(stencilpass::name::LAYOUT_DIFFERS);
+                }
+            }
+        }
         if OBSERVE {
             let shaders = GraphicsShaders { vertex: program.vertex, geometry: program.geometry.unwrap_or_default(), fragment: pair.bound_pixel(program).unwrap_or_default() };
             self.observe_bound_program(c, cx, pair, program, tgt, facts, &state, back.as_ref(), issue, shaders, pops,
@@ -12207,7 +12244,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // as it is recorded below, the others are issued after it with their own scissor and test state. A draw whose planes ask nothing of a missing
         // page (every draw of the saved frames: PARTIALLY_RESIDENT 0) is the one variant, unchanged.
         let FaultPlan { state, back, extra, fills, layers: fill_layers, acts, scratch } = self.prt_fault_variants(cx, regs, tgt, facts, pair, state, back)?;
-        let split = back.is_some() || !extra.is_empty();
+        let faces_split = back.is_some() || !extra.is_empty();
+        // A stencil plan draws the pieces more than once: guarded and coverage decisions take it as a split draw (`Recorded::Drawn::split` is the faces' and
+        // pieces' alone).
+        let split = faces_split || stencil.is_some();
+        let plan_ref = stencil.as_ref().map(|run| (run, program, pair));
         if guarded.is_some() && (split || scratch.is_some() || !fills.is_empty()) {
             lookup_guard::note(lookup_guard::SPLIT_PIECES);
             return Err("draw_lookup_outputs_unproven");
@@ -12495,8 +12536,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 overlay_trace::draw(self.group.as_ref(), Some(state), *at, cb, call);
             }
         } else {
-            self.record_draw::<WHAT_IF>(cb, c, issue, first, launch, indirect_at, index,
-                table_recording.as_mut(), shadow.as_deref_mut(), *at);
+            self.record_variant::<WHAT_IF>(cb, c, issue, first, launch, indirect_at, index,
+                table_recording.as_mut(), shadow.as_deref_mut(), *at, plan_ref);
             // Once per emitted packet. Split faces and pieces share these records.
             if C::ENABLED && launch.is_none() && let Some(trace) = &mut self.indirect_trace
                 && let (Issue::Indirect { indexed, args, count, count_word, .. }, Some((buffer, offset, _))) = (issue, indirect_at)
@@ -12517,8 +12558,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             back.fsr.htile = back.fsr.htile && self.group.as_ref().is_some_and(|g| g.vrs.is_some());
             self.dev.set_state(cb, Some(&front), &back);
             self.last = Some((cb, back));
-            self.record_draw::<WHAT_IF>(cb, c, issue, first, launch, indirect_at, index,
-                table_recording.as_mut(), shadow.as_deref_mut(), *at);
+            self.record_variant::<WHAT_IF>(cb, c, issue, first, launch, indirect_at, index,
+                table_recording.as_mut(), shadow.as_deref_mut(), *at, plan_ref);
         }
         // The other pieces of a draw cut by a plane's PRT fault behaviour: the same command again over each piece's pixels (and, where a plane's test is
         // forced to pass there, with that test passing and its writes off). The pieces are disjoint, so every fragment is shaded once.
@@ -12529,8 +12570,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 let (_, last) = self.last.take().expect("the last piece's state was just set");
                 self.dev.set_state(cb, Some(&last), &next);
                 self.last = Some((cb, next));
-                self.record_draw::<WHAT_IF>(cb, c, issue, first, launch, indirect_at, index,
-                    table_recording.as_mut(), shadow.as_deref_mut(), *at);
+                self.record_variant::<WHAT_IF>(cb, c, issue, first, launch, indirect_at, index,
+                    table_recording.as_mut(), shadow.as_deref_mut(), *at, plan_ref);
             }
         }
         if let Some(why) = cx.io.rec.failed() {
@@ -12730,7 +12771,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         if let Some(run) = scratch_run {
             self.scratch_end(cx, run)?;
         }
-        Ok(Recorded::Drawn { split, color_suppressed })
+        Ok(Recorded::Drawn { split: faces_split, color_suppressed, stencil_hole: stencil.as_ref().and_then(|run| run.hole) })
     }
 
     /// The geometry set's launch (`rdna::translate::meshgs`): the group size P from the draw's subgroup registers (`vgt_gs::prims_per_group`), the

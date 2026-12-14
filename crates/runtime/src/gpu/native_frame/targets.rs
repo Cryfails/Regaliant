@@ -1801,7 +1801,10 @@ fn depth_attachment<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal
     // is read and the stencil planes and the test outcome are those of the game's words whatever the shader exports.
     // Otherwise `stencil_export_form` says which module the draw needs (`stencil_export::decide`: the one that keeps the export, or the one
     // that drops it, a second form of the program, `forms::kind::STENCIL_DROP`) or refuses it by name.
-    if let Err(why) = stencil_export_form(regs, modes, &facts, has_depth, stencil) {
+    // On a device without VK_EXT_shader_stencil_export the draw `stencil_export_form` refuses as `stencil_export_unsupported` is admitted when
+    // `stencil_export_plan` has passes for it (L13a, unit N22-PS4: the recorder in `draw.rs` draws the plan's passes, then the draw itself). Every
+    // other refusal (`stencil_export_replace_opval`, a plan with no reader that can run) is the plan's and is unchanged.
+    if let Err(why) = stencil_export_plan(regs, modes, &facts, has_depth, stencil) {
         return rdna::decide!(P, evaluation, "draw.depth.form.stencil_export_unavailable", Err(why));
     }
     let size = ctx(regs, 0x2801C);
@@ -3817,9 +3820,13 @@ pub(in crate::gpu::native_frame) mod tests {
         assert!(decode_with(&r, sel(&r), &modes_offering(false)).is_ok());
         assert!(decode_with(&r, sel(&r), &modes_offering(true)).is_ok());
         // The test value export with the compare EQUAL (it reads the exported value): `FragStencilRefEXT` where the device offers the extension,
-        // refused by name where it does not (no module has the export there).
+        // run as the passes of the class plan where it does not (`stencil_export_plan`, unit N22-PS4: the recorder draws the passes, then the draw).
         set(&mut r, 0x28800, 1 | (2 << 8));
-        assert_eq!(decode_with(&r, sel(&r), &modes_offering(false)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+        assert!(decode_with(&r, sel(&r), &modes_offering(false)).is_ok());
+        assert!(matches!(
+            stencil_export_plan(&r, &modes_offering(false), &ds_regs(&r, true, true).facts(), true, true),
+            Ok(StencilExportPlan::Classes(_))
+        ));
         assert!(decode_with(&r, sel(&r), &modes_offering(true)).is_ok());
         // Op value export, front face EQUAL: the compare reads the register's test value (bit 1 clear), and no operation reads the op value: the module
         // without the export (`Form::Drop`), on every device (second pass, row 71).
@@ -3840,7 +3847,7 @@ pub(in crate::gpu::native_frame) mod tests {
         set(&mut r, 0x28430, 0xFF << 16);
         set(&mut r, 0x2880C, 2);
         assert!(decode_with(&r, sel(&r), &modes_offering(true)).is_ok());
-        assert_eq!(decode_with(&r, sel(&r), &modes_offering(false)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+        assert!(decode_with(&r, sel(&r), &modes_offering(false)).is_ok());
         set(&mut r, 0x2880C, 4);
         assert!(decode_with(&r, sel(&r), &modes_offering(true)).is_ok());
         // Both kinds of reader that can run (the compare reads the exported test value, the REPLACE_OP stores the register's op value): two references, named.
@@ -4178,9 +4185,10 @@ pub(in crate::gpu::native_frame) mod tests {
                 let enabled = dctl & ENABLE != 0;
                 for (name, modes) in [("offered", &offered), ("withheld", &withheld)] {
                     let out = decode_with(&r, sel(&r), modes).map(|_| ());
-                    // The compare reads the exported value with bit 1 and the register's without: a device with no export cannot serve the first.
-                    let refused = exports && enabled && reads && dsc & 2 != 0 && name == "withheld";
-                    assert_eq!(out, if refused { Err(refusal::STENCIL_EXPORT_UNSUPPORTED) } else { Ok(()) }, "{name} dsc {dsc:#x} dctl {dctl:#x} sctl {sctl:#x} view {view:#x}");
+                    // The compare reads the exported value with bit 1 and the register's without: a device with no export serves the first as the
+                    // passes of the class plan (unit N22-PS4), so no state here is refused any more (the plan is Ok whenever a compare reads the value).
+                    let _ = (exports, enabled, reads);
+                    assert_eq!(out, Ok(()), "{name} dsc {dsc:#x} dctl {dctl:#x} sctl {sctl:#x} view {view:#x}");
                 }
             }
         }

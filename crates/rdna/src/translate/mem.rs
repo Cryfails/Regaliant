@@ -1604,7 +1604,18 @@ fn attr_input<H: EmissionHook>(tr: &mut T<'_, H>, attr: u32) -> R<Option<Word>> 
         return Ok(Some(v));
     }
     let v = tr.input(tr.t.v4f, None, Some(loc));
-    if flat {
+    if tr.spec.ps_inputs.get(attr as usize).is_some_and(|p| p.primitive()) {
+        // A per-primitive attribute (`PsInput::PRIMITIVE`): the mesh form's `PerPrimitiveEXT` output of the parameter, flat (Vulkan: a per-primitive fragment
+        // input is not interpolated). SPV_EXT_mesh_shader names the decoration; the module is SPIR-V 1.4 with every global in its interface (`uses_primitive_inputs`).
+        let declared = tr.b.module_ref().capabilities.iter()
+            .any(|i| matches!(i.operands.first(), Some(rspirv::dr::Operand::Capability(rspirv::spirv::Capability::MeshShadingEXT))));
+        if !declared {
+            tr.b.capability(rspirv::spirv::Capability::MeshShadingEXT);
+            tr.b.extension("SPV_EXT_mesh_shader");
+        }
+        tr.b.decorate(v, Decoration::PerPrimitiveEXT, []);
+        tr.b.decorate(v, Decoration::Flat, []);
+    } else if flat {
         tr.b.decorate(v, Decoration::Flat, []);
     } else if let Some(&bit) = tr.loc_pair.get(&loc) {
         // Route A (`psinput`): every smooth interpolation of the Location reads one pair; the card interpolates it the way that pair says.
@@ -1740,8 +1751,11 @@ pub(super) fn fp16_params<H: EmissionHook>(tr: &mut T<'_, H>, pc: u32, attr: u32
         }
         return Ok([tr.f(CONSTANTS[d as usize & 3][chan as usize]), zero, zero]);
     }
+    if pi.is_some_and(|p| p.primitive()) {
+        return Err(format!("ps_input_primitive_fp16: a 16-bit read of a per-primitive input at {pc:#x}"));
+    }
     let flat = pi.is_some_and(|p| p.flat);
-    let loc = pi.map(|p| p.param as u32).unwrap_or(attr);
+    let loc = pi.map(|p| p.location()).unwrap_or(attr);
     // The passthrough form (`PsWords::passthrough`): the parameter cache holds each vertex's raw dword, so P0, P10 and P20 are the raw halves of vertices 0, 1 and 2
     // (the 32-bit passthrough input's values, `interp_per_vertex`, are the ISA's own Table 53 definition; the 16-bit instructions read the halves of the same
     // dwords, RDNA 2 ISA 10.4.3), not differences. The word is flat by its FLAT_SHADE bit, and the passthrough form overrides it as it does for 32 bits.
@@ -1894,8 +1908,11 @@ fn interp_per_vertex<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, attr: u32, 
         let u = tr.to_u(v)?;
         return tr.set_vreg(ins.vdst() as u32, u);
     }
+    if pi.is_some_and(|p| p.primitive()) {
+        return Err(format!("ps_input_primitive_per_vertex: a per-vertex read of a per-primitive input at {:#x}", ins.pc));
+    }
     let flat = pi.is_some_and(|p| p.flat);
-    let loc = pi.map(|p| p.param as u32).unwrap_or(attr);
+    let loc = pi.map(|p| p.location()).unwrap_or(attr);
     tr.params = tr.params.max(attr + 1);
     let vars = per_vertex_vars(tr, ins.pc, loc);
     let pf = tr.b.type_pointer(None, StorageClass::Input, f);
@@ -8703,8 +8720,20 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
         ExportTarget::AdditionalPosition => tr.warn(format!("export to pos{} ignored: export_pos_channels_undefined (no layout of PA_CL_VS_OUT_CNTL gives the target a vector)", tgt - 12)),
         ExportTarget::Parameter => {
             let p = tgt - 32;
+            // A parameter the pair's link made per-primitive (`semantic::PRIMITIVE_PARAM`): the primitive thread's attribute, the mesh form's `PerPrimitiveEXT` output.
+            // No other stage has a form for it: the pair is refused by name rather than written as a per-vertex value the pixel stage would read as one.
+            let primitive = super::semantic::out_primitive_location(&tr.spec.out_semantics, p);
+            if primitive.is_some() && !matches!(tr.spec.stage, Stage::MeshGs(_)) {
+                return Err(format!("{}: parameter {p} is exported per primitive in a stage that is not the mesh form at {:#x}", super::semantic::PRIMITIVE_PARAM_STAGE, ins.pc));
+            }
             // The interface by semantic: a parameter is written at its semantic's Location, and one no semantic names is not.
-            let location = if tr.spec.out_semantics.is_empty() { Some(p) } else { super::semantic::out_location(&tr.spec.out_semantics, p) };
+            let location = if primitive.is_some() {
+                primitive
+            } else if tr.spec.out_semantics.is_empty() {
+                Some(p)
+            } else {
+                super::semantic::out_location(&tr.spec.out_semantics, p)
+            };
             let Some(location) = location else {
                 tr.params = tr.params.max(p + 1);
                 return Ok(());
@@ -8712,7 +8741,7 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             let var = match tr.out_params.get(&p) {
                 Some(&v) => v,
                 None => {
-                    let v = tr.output(tr.t.v4f, None, Some(location));
+                    let v = if primitive.is_some() { tr.output_primitive(tr.t.v4f, location) } else { tr.output(tr.t.v4f, None, Some(location)) };
                     tr.out_params.insert(p, v);
                     v
                 }

@@ -339,6 +339,13 @@ fn record_control_valid(reg: u32, primitive: bool) -> bool {
 /// hardware (nothing writes it); the record gives it the constant of its own SPI_PS_INPUT_CNTL_n DEFAULT_VAL (OFFSET 0x20, the
 /// register's DEFAULT_VAL bits 9:8, the register as the draw's state holds it), and its NUM_INTERP counts it.
 fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32, cover: u32) -> Result<usize, &'static str> {
+    controls_from_registers_with(ps, ctx, cover, false)
+}
+
+/// `controls_from_registers` where the pair has a producer for the per-primitive tail (`tail_producer`: N22-PS4, `record_primitive_producer_with`): the tail
+/// words are then the producer's controls (OFFSET names its primitive parameter, FLAT_SHADE set) and are recorded as they are, the same bit rules
+/// as a vertex input's word (`record_control_valid`); with none the tail must be RADV's constant default form.
+fn controls_from_registers_with(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32, cover: u32, tail_producer: bool) -> Result<usize, &'static str> {
     let header = &mut ps.header;
     let cx = usize::from(*header.get(0x1b).ok_or("pixel_header")?);
     let pairs = header.get(0x1e..0x1e + 8 * cx).ok_or("pixel_header")?.to_vec();
@@ -371,7 +378,7 @@ fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32, cover
     let mut added = Vec::new();
     for index in 0..count {
         let raw = ctx(SPI_PS_INPUT_CNTL_0 + index);
-        if index >= vertex_count && !primitive_input_default(raw) {
+        if index >= vertex_count && !tail_producer && !primitive_input_default(raw) {
             return Err(PRIM_INTERP_PRODUCER_UNSUPPORTED);
         }
         // The word a record holds (`record_control`): the bits the decode takes without reading are not part of it.
@@ -475,7 +482,13 @@ pub(super) fn register_interface(
 /// Record the proven draw-time zero primitive export count when the vertex header lacks the
 /// register. Preserve a matching source pair and refuse an ambiguous or nonzero producer.
 fn record_primitive_producer(vs: &mut StageRecord, out_config: u32) -> Result<(), &'static str> {
-    if primitive_export_count(out_config) != 0 {
+    record_primitive_producer_with(vs, out_config, false)
+}
+
+/// `record_primitive_producer` where a nonzero primitive export count has a producer (`producer`: the vertex stage is the mesh form and the device offers the
+/// mesh stage, `stagedecode::primitive_inputs_have_producer`): the count is then kept as the draw has it, and the header's own register must agree.
+fn record_primitive_producer_with(vs: &mut StageRecord, out_config: u32, producer: bool) -> Result<(), &'static str> {
+    if primitive_export_count(out_config) != 0 && !producer {
         return Err(PRIM_INTERP_PRODUCER_UNSUPPORTED);
     }
     let header = &mut vs.header;
@@ -484,7 +497,10 @@ fn record_primitive_producer(vs: &mut StageRecord, out_config: u32) -> Result<()
     let pairs = header.get(0x1e..at).ok_or("vertex_header")?;
     let mut matching = pairs.chunks_exact(8).filter(|p| u32::from_le_bytes(p[..4].try_into().unwrap()) == SPI_VS_OUT_CONFIG);
     if let Some(pair) = matching.next() {
-        if primitive_export_count(u32::from_le_bytes(pair[4..].try_into().unwrap())) != 0 || matching.next().is_some() {
+        let recorded = u32::from_le_bytes(pair[4..].try_into().unwrap());
+        if (primitive_export_count(recorded) != 0 && !producer) || matching.next().is_some()
+            || (producer && primitive_export_count(recorded) != primitive_export_count(out_config))
+        {
             return Err(PRIM_INTERP_PRODUCER_UNSUPPORTED);
         }
         return Ok(());
@@ -728,9 +744,15 @@ fn record_of(
             if !ps_header {
                 return Err(PRIM_INTERP_CONTROL_UNRECORDED);
             }
-            record_primitive_producer(&mut vs_record, ctx(SPI_VS_OUT_CONFIG))?;
+            // The producer of the tail: the vertex stage is the mesh form (a geometry set's stage) and the device offers the mesh stage.
+            let producer = matches!(vs.prepared.spec().stage, rdna::translate::Stage::MeshGs(_))
+                && crate::gpu::native_frame::stagedecode::primitive_inputs_have_producer(
+                    crate::gpu::offer_mesh::is_enabled(), primitive_export_count(ctx(SPI_VS_OUT_CONFIG)), false);
+            record_primitive_producer_with(&mut vs_record, ctx(SPI_VS_OUT_CONFIG), producer)?;
+            controls = controls_from_registers_with(record, ctx, 0, producer)?;
+        } else {
+            controls = controls_from_registers(record, ctx, 0)?;
         }
-        controls = controls_from_registers(record, ctx, 0)?;
     }
     if let (Some(stage), Some(record)) = (ps, ps_record.as_mut()) {
         let read = crate::gpu::native_frame::stagedecode::pixel_attributes_read(stage.prepared.insts());
@@ -1027,6 +1049,28 @@ mod tests {
         assert_eq!(key(&mut book), Err("vs_out_layout_unrecorded"));
         book.place(at, NGG_PGM_LO, absent_header(Some(layout)));
         assert_eq!(key(&mut book), Ok(first));
+    }
+
+    /// N22-PS4: where the tail has a producer (the mesh form on a device with the mesh stage) a nonzero primitive export count is recorded as the draw has it and
+    /// a tail word that is not the constant default form is recorded as it is; without one both keep the named stop. A header whose register has another count
+    /// than the draw is refused either way.
+    #[test]
+    fn n22ps4_a_producer_keeps_the_primitive_export_count_and_the_tail_words() {
+        let mut vs = sample().vs;
+        assert_eq!(record_primitive_producer_with(&mut vs, 1 << 8, true), Ok(()));
+        let captured = vs.header.clone();
+        assert_eq!(record_primitive_producer_with(&mut vs, 1 << 8, true), Ok(()), "the register is there and agrees");
+        assert_eq!(vs.header, captured);
+        assert_eq!(record_primitive_producer_with(&mut vs, 2 << 8, true), Err(PRIM_INTERP_PRODUCER_UNSUPPORTED), "the register has another count");
+        assert_eq!(record_primitive_producer_with(&mut vs, 1 << 8, false), Err(PRIM_INTERP_PRODUCER_UNSUPPORTED), "no producer");
+
+        let count = 1 | 1 << 9;
+        let regs = [(SPI_PS_IN_CONTROL, count), (SPI_PS_INPUT_CNTL_0, 7), (SPI_PS_INPUT_CNTL_0 + 1, 3 | 1 << 10)];
+        let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 7)]);
+        assert_eq!(controls_from_registers_with(&mut ps, &registers(&regs), 0, false), Err(PRIM_INTERP_PRODUCER_UNSUPPORTED));
+        let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 7)]);
+        assert_eq!(controls_from_registers_with(&mut ps, &registers(&regs), 0, true), Ok(1));
+        assert_eq!(recorded_ps_input_raw_controls(&ps.header), Ok(Some(vec![Some(7), Some(3 | 1 << 10)])));
     }
 
     #[test]

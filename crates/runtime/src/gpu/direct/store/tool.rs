@@ -464,22 +464,25 @@ const CYL_WRAP_BITS: u32 = 0xF << 13;
 /// than 32) refuses as differing. Without the arrays,
 /// the registered pairs alone are used; neither refuses by name.
 pub(super) fn pixel_input_controls(vs: &[u8], ps: &[u8]) -> Result<Vec<rdna::translate::PsInput>, String> {
-    pixel_input_controls_with_words(vs, ps).map(|(inputs, _)| inputs)
+    pixel_input_controls_with_words(vs, ps, crate::gpu::offer_mesh::is_enabled()).map(|(inputs, _)| inputs)
 }
 
 /// `pixel_input_controls` with the control word of each input as well: the game's mapping rule's own control where the saved
 /// arrays exist, else the registered pair (`None`: that pair is absent). Its DEFAULT_VAL (bits 9:8) is the constant an input takes
 /// where the vertex stage does not export the parameter it reads (`linked_pixel_controls`).
-fn pixel_input_controls_with_words(vs: &[u8], ps: &[u8]) -> Result<(Vec<rdna::translate::PsInput>, Vec<Option<u32>>), String> {
-    use super::super::store_id::{recorded_primitive_input_defaults, recorded_ps_in_control, recorded_vs_out_config};
+fn pixel_input_controls_with_words(vs: &[u8], ps: &[u8], mesh_offered: bool) -> Result<(Vec<rdna::translate::PsInput>, Vec<Option<u32>>), String> {
+    use super::super::store_id::{recorded_primitive_input_defaults_with, recorded_ps_in_control, recorded_vs_out_config};
     use crate::gpu::native_frame::stagedecode::{pixel_primitive_input_count, primitive_export_count, PRIM_INTERP_PRODUCER_UNSUPPORTED};
-    recorded_primitive_input_defaults(ps)?;
-    if recorded_ps_in_control(ps).is_some_and(|control| pixel_primitive_input_count(control) != 0)
+    let producer = primitive_tail_producer(vs, ps, mesh_offered);
+    recorded_primitive_input_defaults_with(ps, producer)?;
+    if !producer && recorded_ps_in_control(ps).is_some_and(|control| pixel_primitive_input_count(control) != 0)
         && recorded_vs_out_config(vs).is_none_or(|out| primitive_export_count(out) != 0)
     {
         return Err(PRIM_INTERP_PRODUCER_UNSUPPORTED.into());
     }
-    match declared_pixel_controls(vs, ps) {
+    match declared_pixel_controls(vs, ps, producer) {
+        // A tail with a producer is linked by the semantic words alone: a pair whose arrays were not saved has no way to say which parameter feeds an input.
+        None if producer => Err(PRIM_INTERP_PRODUCER_UNSUPPORTED.into()),
         Some(None) => Err(PIXEL_INPUT_CONTROL.into()),
         Some(Some((inputs, raw))) => match recorded_ps_input_raw_controls(ps) {
             Err(()) => Err(PIXEL_INPUT_DIFFERS.into()),
@@ -498,7 +501,19 @@ fn pixel_input_controls_with_words(vs: &[u8], ps: &[u8]) -> Result<(Vec<rdna::tr
     }
 }
 
-fn declared_pixel_controls(vs: &[u8], ps: &[u8]) -> Option<Option<(Vec<rdna::translate::PsInput>, Vec<u32>)>> {
+/// N22-PS4: whether the pair's per-primitive tail has a producer this device runs (`stagedecode::primitive_inputs_have_producer`): the pixel stage has
+/// a tail, the vertex stage is a geometry stage (header stage byte 6, the mesh form `rdna::translate::meshgs`: the only form with a per-primitive output,
+/// `PerPrimitiveEXT`), it registers SPI_VS_OUT_CONFIG with a nonzero PRIM_EXPORT_COUNT, and the device offers the mesh stage (`mesh_offered`: the device's
+/// `offer_mesh::is_enabled`, a test's made-up report). Anything else keeps the old rule (the constant default tail, or `prim_interp_producer_unsupported`).
+fn primitive_tail_producer(vs: &[u8], ps: &[u8], mesh_offered: bool) -> bool {
+    use super::super::store_id::{recorded_ps_in_control, recorded_vs_out_config};
+    use crate::gpu::native_frame::stagedecode::{pixel_primitive_input_count, primitive_export_count, primitive_inputs_have_producer};
+    vs.get(0x1a) == Some(&6)
+        && recorded_ps_in_control(ps).is_some_and(|control| pixel_primitive_input_count(control) != 0)
+        && recorded_vs_out_config(vs).is_some_and(|out| primitive_export_count(out) != 0 && primitive_inputs_have_producer(mesh_offered, primitive_export_count(out), false))
+}
+
+fn declared_pixel_controls(vs: &[u8], ps: &[u8], producer: bool) -> Option<Option<(Vec<rdna::translate::PsInput>, Vec<u32>)>> {
     use super::super::store_id::recorded_ps_in_control;
     use crate::gpu::native_frame::stagedecode::{pixel_input_total, pixel_primitive_input_count, primitive_input_default, ps_input_of};
     let outputs = pre_raster_semantics(vs)?;
@@ -510,7 +525,9 @@ fn declared_pixel_controls(vs: &[u8], ps: &[u8]) -> Option<Option<(Vec<rdna::tra
         }
         let vertex_count = inputs.len().checked_sub(pixel_primitive_input_count(config) as usize)?;
         let mut declared = Vec::with_capacity(inputs.len());
-        for &word in &inputs[..vertex_count] {
+        // With a producer the tail is read by its semantic as the head is (the producer is the vertex stage's primitive parameter of that semantic).
+        let by_semantic = if producer { inputs.len() } else { vertex_count };
+        for &word in &inputs[..by_semantic] {
             let producer = outputs.iter().copied().find(|&out| out & 0xff == word & 0xff);
             let control = crate::hle::libs::agc::ps_input_cntl(word, producer);
             if control & !0x73f != 0 {
@@ -523,7 +540,7 @@ fn declared_pixel_controls(vs: &[u8], ps: &[u8]) -> Option<Option<(Vec<rdna::tra
             };
             declared.push((input, control));
         }
-        if vertex_count != inputs.len() {
+        if by_semantic != inputs.len() {
             let raw = recorded_ps_input_raw_controls(ps).ok()??;
             for &control in raw.get(vertex_count..inputs.len())? {
                 let control = control.filter(|&word| primitive_input_default(word))?;
@@ -556,9 +573,19 @@ fn exported_parameters(code: &[rdna::Inst]) -> u32 {
 pub(crate) fn linked_pixel_controls(
     vs: &[u8], ps: &[u8], vertex: &[rdna::Inst], pixel: &[rdna::Inst], locations: u32,
 ) -> Result<(Vec<(u8, u8)>, Vec<rdna::translate::PsInput>), String> {
-    use crate::gpu::native_frame::stagedecode::{InputForm, pixel_attributes_read, pixel_input_form};
+    linked_pixel_controls_with(vs, ps, vertex, pixel, locations, crate::gpu::offer_mesh::is_enabled())
+}
+
+/// `linked_pixel_controls` on a device that offers the mesh stage or not (`mesh_offered`: the device's `offer_mesh::is_enabled`, a test's made-up report).
+/// Where the pair's per-primitive tail has a producer (`primitive_tail_producer`) the tail inputs the pixel code reads are marked per primitive
+/// (`semantic::mark_primitive_inputs`): the vertex stage's list then has `PRIMITIVE_PARAM` on the parameter each feeds, and the pair's keys carry the marks.
+pub(crate) fn linked_pixel_controls_with(
+    vs: &[u8], ps: &[u8], vertex: &[rdna::Inst], pixel: &[rdna::Inst], locations: u32, mesh_offered: bool,
+) -> Result<(Vec<(u8, u8)>, Vec<rdna::translate::PsInput>), String> {
+    use crate::gpu::native_frame::stagedecode::{InputForm, PS_VERTEX_INPUT_COUNT_MASK, pixel_attributes_read, pixel_input_form};
     use rdna::translate::semantic;
-    let (mut inputs, words) = pixel_input_controls_with_words(vs, ps)?;
+    let producer = primitive_tail_producer(vs, ps, mesh_offered);
+    let (mut inputs, words) = pixel_input_controls_with_words(vs, ps, mesh_offered)?;
     let read = pixel_attributes_read(pixel);
     // The constant of an input whose parameter the vertex stage does not export: DEFAULT_VAL of the input's own control word (the
     // game's value for it), for a plain parameter input of any semantic and for a passthrough input (L13g: the passthrough form reads the parameter's
@@ -571,7 +598,13 @@ pub(crate) fn linked_pixel_controls(
         .collect();
     let linked = if let (Some(outputs), Some(_)) = (pre_raster_semantics(vs), recorded_semantics(ps)) {
         let declared = outputs.iter().fold(0, |mask, word| mask | (1 << ((word >> 8) & 31)));
-        semantic::linked_inputs(&mut inputs, read.as_ref(), &absent, declared & exported_parameters(vertex), locations)?
+        let mut linked = semantic::linked_inputs(&mut inputs, read.as_ref(), &absent, declared & exported_parameters(vertex), locations)?;
+        if producer {
+            let tail = super::super::store_id::recorded_ps_in_control(ps).map_or(inputs.len(), |control| (control & PS_VERTEX_INPUT_COUNT_MASK) as usize);
+            let consumed = |i: usize| read.as_ref().is_none_or(|attrs| attrs.contains(&(i as u32)));
+            semantic::mark_primitive_inputs(&mut linked, &mut inputs, tail, &consumed)?;
+        }
+        linked
     } else {
         if read.as_ref().is_some_and(|attrs| attrs.last().is_some_and(|&i| i as usize >= inputs.len())) {
             return Err(PIXEL_INPUT_CONTROL.into());
@@ -604,7 +637,8 @@ pub(crate) fn check_draw_interface(
     control_at: impl Fn(u32) -> u32,
 ) -> Result<(), &'static str> {
     use crate::gpu::native_frame::stagedecode::{PS_INPUT_CNTL_NO_EFFECT, pixel_input_dup_inert, pixel_primitive_input_count};
-    let Some(declared) = declared_pixel_controls(vs, ps) else { return Ok(()) };
+    let producer = primitive_tail_producer(vs, ps, crate::gpu::offer_mesh::is_enabled());
+    let Some(declared) = declared_pixel_controls(vs, ps, producer) else { return Ok(()) };
     let (inputs, raw) = declared.ok_or(PIXEL_INPUT_CONTROL)?;
     // The parameters the vertex stage's own words declare, and where the per-primitive inputs start (they keep their own rule).
     let written = pre_raster_semantics(vs).map_or(u32::MAX, |outputs| outputs.iter().fold(0, |mask, word| mask | (1 << ((word >> 8) & 31))));
@@ -2314,6 +2348,40 @@ mod tests {
         assert_eq!(first.ps.as_ref().unwrap().key_spec().unwrap().ps_inputs,
             [PsInput { param: 3, flat: true, default: None }]);
         assert_eq!(canonical_program(missing).unwrap_err(), "pixel_input_control");
+    }
+
+    /// N22-PS4: the pair's per-primitive tail has a producer only when the vertex stage is a geometry stage (header stage byte 6), the pixel stage has a tail
+    /// (NUM_PRIM_INTERP, bits 13:9), the vertex header registers a nonzero PRIM_EXPORT_COUNT (bits 12:8 of SPI_VS_OUT_CONFIG) and the made-up device offers
+    /// the mesh stage; every other combination of the four is none (the old rule). Over both stages the game has, the device with and without the mesh stage,
+    /// PRIM_EXPORT_COUNT 0, 1 and 31, NUM_PRIM_INTERP 0, 1 and 31, and no SPI_VS_OUT_CONFIG pair at all.
+    #[test]
+    fn n22ps4_the_tail_has_a_producer_only_for_a_geometry_stage_with_primitive_exports_on_a_mesh_device() {
+        let header = |stage: u8, pairs: &[(u32, u32)]| {
+            let mut h = vec![0u8; 0x1e];
+            h[0x1a] = stage;
+            h[0x1b] = pairs.len() as u8;
+            for &(id, value) in pairs {
+                h.extend_from_slice(&id.to_le_bytes());
+                h.extend_from_slice(&value.to_le_bytes());
+            }
+            h
+        };
+        for mesh in [false, true] {
+            for stage in [2u8, 6] {
+                for exports in [0u32, 1, 31] {
+                    for tail in [0u32, 1, 31] {
+                        let vs = header(stage, &[(0x1b1, exports << 8 | 2)]);
+                        let ps = header(1, &[(0x1b6, 3 | tail << 9)]);
+                        let want = mesh && stage == 6 && exports != 0 && tail != 0;
+                        assert_eq!(primitive_tail_producer(&vs, &ps, mesh), want, "mesh {mesh} stage {stage} exports {exports} tail {tail}");
+                    }
+                }
+            }
+            // No SPI_VS_OUT_CONFIG pair: no producer.
+            assert!(!primitive_tail_producer(&header(6, &[]), &header(1, &[(0x1b6, 3 | 1 << 9)]), mesh));
+            // No SPI_PS_IN_CONTROL pair: no tail.
+            assert!(!primitive_tail_producer(&header(6, &[(0x1b1, 1 << 8)]), &header(1, &[]), mesh));
+        }
     }
 
     #[test]

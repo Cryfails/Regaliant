@@ -1988,6 +1988,33 @@ pub struct CsProgram {
     pub partial_tail: bool,
 }
 
+/// G487: the reasons a carrying command (a live call, or a `--run-all` replay) runs on inputs nothing proved: each word it read as the
+/// arena holds it (`lax`: address and the name it would have been refused by) and each unproven read it took (`taints`: name, address,
+/// the commands that may have written it), one reason per name. A `--run-all` replay also names its stand-ins (a word read as zero); a
+/// live call never has one. The roots of a live call's words are asked for the first [`LIVE_LAX_ROOTS`] only: the reason is one per name,
+/// and a blanket writer names the same roots for every word.
+fn note_carried(
+    unrun: &mut super::issue::seam::UnrunBook<'_>, run_all: bool, lax: Vec<(u64, &'static str)>,
+    taints: &[(&'static str, u64, Vec<u64>)],
+) {
+    for (n, (addr, kind)) in lax.into_iter().enumerate() {
+        let roots = if kind == refusal::UNRUN_WRITER_READ && (run_all || n < LIVE_LAX_ROOTS) {
+            unrun.roots_or_unknown(GuestRange { base: addr, len: 4 })
+        } else { Vec::new() };
+        unrun.taint_note(kind, addr, &roots);
+        if run_all && let Some(s) = super::issue::taint::stand_in_of_lax(kind) {
+            unrun.taint_stand_in(super::issue::taint::StandIn { addr, ..s });
+        }
+    }
+    for (name, addr, roots) in taints {
+        unrun.taint_note(name, *addr, roots);
+    }
+}
+
+/// How many words of a live call's carried words are asked for their roots (the reason is one per name; a blanket writer has the same
+/// roots for every word).
+const LIVE_LAX_ROOTS: usize = 16;
+
 /// What the lax store gives a dispatch the strict store has no program for (`--run-all` only, `ShaderStore::lax_compute`): the
 /// program and slots as the strict store gives them, and the forms the program was translated with taken one stated way
 /// (`direct/store/lax.rs`). The dispatch is tainted `stand_in:lax_<form>` for each.
@@ -2394,11 +2421,11 @@ pub(super) fn serve_images_in(images: &mut dyn ImageStore, io: &mut super::issue
     images.sync_to_arena(io, r).map(|_| ())
 }
 
-/// [`serve_images_in`] for a reader that holds no borrow of the context: `--run-all` taints the reader by the refusal instead and goes on
-/// with what the arena holds.
+/// [`serve_images_in`] for a reader that holds no borrow of the context: a carrying reader (`--run-all`, and a live call: G487) taints it by
+/// the refusal instead and goes on with what the arena holds.
 pub(super) fn serve_images(cx: &mut Ctx<'_>, r: GuestRange) -> Result<(), &'static str> {
     match serve_images_in(&mut *cx.images, &mut cx.io, r) {
-        Err(n) if cx.unrun.run_all() => {
+        Err(n) if cx.unrun.carry() => {
             cx.unrun.taint_note(n, r.base, &[]);
             Ok(())
         }
@@ -4616,7 +4643,8 @@ fn prove_table_source_with_limit<'a, const OBSERVE: bool, S: TableCounter, const
     let untouched = authoritative_table_source(lax_before, guest.lax.map(|l| l.borrow().len()), evaluation);
     watch.exact(R::TableUntainted, untouched, Some(base));
     decisive_table_visit(watch, R::TableUntainted, 0, "table_source_uses_authoritative_words", untouched, Some(base));
-    if !untouched {
+    // (A live call's table words that a skipped writer covers are the game's own memory: carried, counted by the dispatch.)
+    if !untouched && !guest.is_live() {
         return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, base));
     }
     let resource = ((STAGE_LIMIT || backing_sources_known) && ptr_form && matches!(addr, Addr::Known(_)))
@@ -5578,7 +5606,10 @@ fn published_pair_loads_why(
     use super::resolve::Kind;
     if jobs.is_empty() { return Err(pair_stop("published_no_jobs", 0)); }
     if let Some(i) = jobs.iter().position(|j| j.kind != Kind::Load) { return Err(pair_stop("published_job_not_load", i)); }
-    if guest.lax.is_some() { return Err(pair_stop("published_lax_reader", 0)); }
+    // (A replay's stand-in reader never publishes. A live reader carries a word a skipped writer covers, which is no published word: one
+    // carried read inside this proof refuses it by the same name, so a clean command is decided exactly as before.)
+    if guest.stands_in() { return Err(pair_stop("published_lax_reader", 0)); }
+    let carried = guest.carried_len();
     let mut pending = jobs.iter().peekable();
     let mut values = Vec::new();
     let first = tr::SGPR_DATA_USER as usize;
@@ -5602,6 +5633,7 @@ fn published_pair_loads_why(
             values.push(word);
         }
     }
+    if guest.carried_len() != carried { return Err(pair_stop("published_lax_reader", 0)); }
     let left = pending.count();
     if left > 0 { return Err(pair_stop("published_job_unmatched", left)); }
     let Some(dst) = block.get_mut(first..first + values.len()) else { return Err(pair_stop("published_block_short", values.len())) };
@@ -5842,7 +5874,8 @@ fn retry_pair_writer_why(
     start: PairReadEpoch, current: impl FnOnce() -> Option<PairReadEpoch>,
 ) -> Result<[u32; 8], PairStop> {
     use super::resolve::{Kind, Op};
-    if guest.lax.is_some() || !guest.blanket || guest.log.is_some() { return Err(pair_stop("retry_reader_unordered", 0)); }
+    if guest.stands_in() || !guest.blanket || guest.log.is_some() { return Err(pair_stop("retry_reader_unordered", 0)); }
+    let carried = guest.carried_len();
     if jobs.is_empty() { return Err(pair_stop("retry_no_jobs", 0)); }
     if let Some(i) = jobs.iter().position(|j| j.kind != Kind::Load) { return Err(pair_stop("retry_job_not_load", i)); }
     if sources.len() != prior.len() || !matches!(sources.len(), 4 | 8) { return Err(pair_stop("retry_word_count", sources.len())); }
@@ -5880,6 +5913,7 @@ fn retry_pair_writer_why(
     let mut scratch = block.to_vec();
     let mut queued = jobs.clone();
     published_pair_loads_why(guest, plan, user, code_base, &mut scratch, &mut queued)?;
+    if guest.carried_len() != carried { return Err(pair_stop("retry_reader_unordered", 0)); }
     if let Some(i) = sources.iter().zip(words).position(|(src, w)| !selector_matches(plan, src, w, &scratch, &queued)) {
         return Err(pair_stop("retry_selector_unproven", i));
     }
@@ -7204,9 +7238,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let epoch0 = cx.io.rec.write_epoch();
         trace.overwrite_epoch(epoch0);
         let run_all = cx.unrun.run_all();
+        // G487: `carry` is true for a live call and for `--run-all`. A missing input proof of a carrying command is a counted taint reason,
+        // never a skip; `run_all` alone keeps the replay's stand-ins and its transitive taint.
+        let carry = cx.unrun.carry();
         self.lax.borrow_mut().clear();
-        if run_all {
-            // `--run-all`: the image store's stand-ins of an earlier command are not this command's.
+        if carry {
+            // The image store's owed-read notes (`--run-all` also its stand-ins) of an earlier command are not this command's.
             let _ = cx.images.take_stand_ins();
         }
         if !compute_decision!(trace, epoch0, PREDICATION, predication_allows(d.predicated)) {
@@ -7453,10 +7490,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     .map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
                 // The arguments a skipped command may have written are not what the device holds.
                 if !ordered_arguments && compute_decision!(trace, epoch0, INDIRECT_WRITER, check_indirect_writer(&cx.unrun, r)) {
-                    if !run_all {
+                    if !carry {
                         return Err(Why { detail: Some(cx.unrun.refusal_count(true)), ..Why::at(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base) });
                     }
-                    // `--run-all`: the device reads them as they stand, and the args job checks the counts it launches by.
+                    // `--run-all` and a live call (G487): the device reads them as they stand, and the args job checks the counts it launches by.
                     let roots = cx.unrun.roots_or_unknown(r);
                     cx.unrun.taint_note(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base, &roots);
                 }
@@ -7639,7 +7676,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         if !bindless && !compute_decision!(trace, epoch0, SGPR_BLOCK, plain_sgpr_block_fits(block_dwords)) {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
-        let lax = run_all.then_some(&self.lax);
+        // G487: a carrying command (a live call too) reads a word a skipped writer covers as the arena holds it and notes it here.
+        let lax = carry.then_some(&self.lax);
         let guest = super::guest::GuestReader::<false, _> {
             arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true,
             log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax, watch,
@@ -8011,7 +8049,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 at, program, code_base, &analysed, slot, &user, (!any_gpu).then_some(&w), base, check, actual, bound,
             );
             if matches!(slot.spec, ResSpec::Image { dim: ImageDim::D3OrD2, .. })
-                && (!pair_trace::decision(pair_trace, "image_no_lax_words", !guest.lax.is_some_and(|log| !log.borrow().is_empty()))
+                && (!pair_trace::decision(pair_trace, "image_no_lax_words", !guest.substituted())
                     || !pair_trace::decision(pair_trace, "image_resource", res.kind == ResKind::Image)
                     || !pair_trace::decision(pair_trace, "image_float_pair_spec", slot.spec == RUNTIME_IMAGE)
                     || !pair_trace::decision(pair_trace, "typed_rows", runtime_rows(&analysed, bindless, &slots, i)))
@@ -8064,7 +8102,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
                 if runtime_sampler { device_samplers.push(i); } else { device_images.push(i); }
             }
-            if runtime_sampler && (guest.lax.is_some_and(|log| !log.borrow().is_empty())
+            if runtime_sampler && (guest.substituted()
                     || !res.dwords.iter().all(|p| survey::prov_registers_proved(p, regs)))
             {
                 if let Some(pair) = pair_trace.as_deref_mut() {
@@ -8256,21 +8294,36 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         && let Some(evidence) = self.dispatch_evidence.as_deref()
                     {
                         let op = cx.io.rec.write_claims().and_then(|claims| claims.operation(*at, 0)).map_err(Why::new)?;
-                        if let Some(proof) = evidence.append_reads(op, i, placed.range, buffer)
-                            .map_err(|why| Why::at(why, base))?
-                        {
+                        // (G487: a read whose append proof is missing reads the range as bound, counted as unproven.)
+                        let proof = match evidence.append_reads(op, i, placed.range, buffer) {
+                            Ok(proof) => proof,
+                            Err(why) if carry && super::resolve::carries(why) => {
+                                taints.push((why, base, Vec::new()));
+                                None
+                            }
+                            Err(why) => return Err(Why::at(why, base)),
+                        };
+                        if let Some(proof) = proof {
                             let clips = super::storeproof::append_read_clips(placed.range, v, proof.begin, proof.end,
-                                &proof.initialized, &proof.reachable)
-                                .ok_or_else(|| Why::at("dispatch_append_read_unproven", base))?;
-                            append_inputs.push((i, op, proof, clips));
-                            append_inputs.last().map(|entry| entry.3.as_slice())
+                                &proof.initialized, &proof.reachable);
+                            match clips {
+                                Some(clips) => {
+                                    append_inputs.push((i, op, proof, clips));
+                                    append_inputs.last().map(|entry| entry.3.as_slice())
+                                }
+                                None if carry => {
+                                    taints.push(("dispatch_append_read_unproven", base, Vec::new()));
+                                    None
+                                }
+                                None => return Err(Why::at("dispatch_append_read_unproven", base)),
+                            }
                         } else { None }
                     } else { None };
                     // A buffer the program reads over an image's memory reads the image's bytes: put in the arena first.
                     if res.read {
                         for &clip in indexed.unwrap_or(std::slice::from_ref(&placed.range)) {
                             if let Err(n) = serve_images_in(&mut *cx.images, &mut cx.io, clip) {
-                                if !run_all {
+                                if !carry {
                                     return Err(Why::at(n, clip.base));
                                 }
                                 taints.push((n, clip.base, Vec::new()));
@@ -8306,7 +8359,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     if let Some(blocked) = blocked {
                         // The detail is the first command that noted a write of the range (none: an unknown writer).
                         unrun_read.get_or_insert((refusal::UNRUN_WRITER_READ, blocked.base, cx.unrun.writer(blocked).map(|c| cmd_seq(c).min(u64::from(u32::MAX - 1)) as u32), None));
-                        if run_all {
+                        if carry {
                             taints.push((refusal::UNRUN_WRITER_READ, blocked.base, cx.unrun.roots_or_unknown(blocked)));
                         }
                     }
@@ -9077,7 +9130,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             }
         }
         let active_compare_pairs = if zero_comparison_input.is_some() { &[][..] } else { &analysed.compare_pairs };
-        let snapshots = if !active_compare_pairs.is_empty() && !run_all && unrun_read.is_none() {
+        // (G487: a live call takes the snapshots whether or not a skipped writer covers the image: it carries that read as unproven.)
+        let snapshots = if !active_compare_pairs.is_empty() && !run_all && (unrun_read.is_none() || cx.unrun.is_live()) {
             compare::prepare_snapshots(&analysed.compare_pairs, &slots, &mut bound, &mut *cx.images, &mut cx.io,
                 cx.unrun.is_live().then_some((at, program, pair_trace.as_deref_mut())))?
         } else { Vec::new() };
@@ -9088,7 +9142,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     compare::probe_color(&why, at, program, &analysed.compare_pairs, &slots, &bound, &mut *cx.images, run_all, unrun_read);
                     // The pending writer barred snapshot recording. Keep the writer edge
                     // when that dispatch still carries the original color binding.
-                    if !run_all && let Some((name, addr, level, span)) = unrun_read {
+                    if !carry && let Some((name, addr, level, span)) = unrun_read {
                         return Why { detail: level, span, ..Why::at(name, addr) };
                     }
                 }
@@ -9111,23 +9165,18 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             pair.phase("writer_proof");
         }
         let empty_table_substitute = WHAT_IF && !empty_tables.is_empty();
-        if run_all {
-            for (_, stand_in) in empty_tables {
-                cx.unrun.taint_stand_in(stand_in);
-            }
-            // Words the guest read as the arena holds them, and every read of unproven data: the dispatch runs, tainted.
-            let lax: Vec<(u64, &'static str)> = self.lax.borrow_mut().drain(..).collect();
-            for (addr, kind) in lax {
-                let roots = if kind == refusal::UNRUN_WRITER_READ { cx.unrun.roots_or_unknown(GuestRange { base: addr, len: 4 }) } else { Vec::new() };
-                cx.unrun.taint_note(kind, addr, &roots);
-                if let Some(s) = super::issue::taint::stand_in_of_lax(kind) {
-                    cx.unrun.taint_stand_in(super::issue::taint::StandIn { addr, ..s });
+        if carry {
+            // Stand-ins (`--run-all` only, never a live call): the empty tables.
+            if run_all {
+                for (_, stand_in) in empty_tables {
+                    cx.unrun.taint_stand_in(stand_in);
                 }
             }
-            for (name, addr, roots) in &taints {
-                cx.unrun.taint_note(name, *addr, roots);
-            }
-            // The stand-ins the image store made for this dispatch's fetches (`images/standin.rs`).
+            // Words the guest read as the arena holds them, and every read of unproven data: the dispatch runs, tainted. A live call
+            // (G487) runs on the game's own memory in queue order and counts each name as unproven.
+            let lax: Vec<(u64, &'static str)> = self.lax.borrow_mut().drain(..).collect();
+            note_carried(&mut cx.unrun, run_all, lax, &taints);
+            // The image store's owed-read notes (`--run-all`: and its stand-ins) for this dispatch's fetches (`images/standin.rs`).
             // (An owed read carries the roots of its writers: `images::note_stand_ins`.)
             super::images::note_stand_ins(&mut cx.unrun, cx.images.take_stand_ins());
             // A stand-in names itself, beside the refusal it covers (the lax store's program; its forms).
@@ -9814,15 +9863,29 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         return Err(Why::new("compute_comparison_input_changed"));
                     }
                 }
-                super::resolve::pin_selected_images_applying(cx.io.arena, &mut *cx.images, consumer, selected,
-                    Some(&mut |images: &mut dyn super::issue::seam::ImageStore| images.map_work(&mut cx.io))).map_err(Why::new)?;
+                if carry {
+                    // G487: a region whose pin fails by a name of a missing proof runs on the engine's contents and is counted unproven
+                    // (a taint reason of this command); the next region still pins. Any other name refuses as before.
+                    let unrun = &mut cx.unrun;
+                    super::resolve::pin_selected_images_carrying(cx.io.arena, &mut *cx.images, consumer, selected,
+                        Some(&mut |images: &mut dyn super::issue::seam::ImageStore| images.map_work(&mut cx.io)),
+                        &mut |region: super::resource::Region, why: &'static str| unrun.taint_note(why, region.bytes.base, &[]))
+                        .map_err(Why::new)?;
+                } else {
+                    super::resolve::pin_selected_images_applying(cx.io.arena, &mut *cx.images, consumer, selected,
+                        Some(&mut |images: &mut dyn super::issue::seam::ImageStore| images.map_work(&mut cx.io))).map_err(Why::new)?;
+                }
             }
             for binding in &bound {
                 let Bound::Buffer { res, placed, .. } = binding else { continue };
                 let Some(buffer) = placed.buf else { continue };
                 if let Some((_, operation, proof, clips)) = append_inputs.iter().find(|(index, ..)| index == res) {
                     if *operation != consumer { return Err(Why::new("write_recording_changed")); }
-                    proof.pin(cx, consumer, placed.range, buffer, clips).map_err(|why| Why::at(why, placed.range.base))?;
+                    match proof.pin(cx, consumer, placed.range, buffer, clips) {
+                        Ok(()) => {}
+                        Err(why) if carry && super::resolve::carries(why) => cx.unrun.taint_note(why, placed.range.base, &[]),
+                        Err(why) => return Err(Why::at(why, placed.range.base)),
+                    }
                     continue;
                 }
                 if !plan.resources[*res].read || placed.range.len == 0 || (ordered_arguments
@@ -9843,9 +9906,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     // into the copy on this command buffer (outside any rendering instance: a dispatch has none) and pinned once more.
                     match super::resolve::pin_buffer_input(cx.io.arena, &*cx.images, consumer, bytes, device) {
                         Ok(()) => {}
-                        Err(refused) => stage_after_refusal(refused, |f| self.gpu.upload_scope(cb, f), |up| {
+                        Err(refused) => match stage_after_refusal(refused, |f| self.gpu.upload_scope(cb, f), |up| {
                             super::resolve::pin_buffer_input_with(cx.io.arena, &mut *cx.images, &mut *cx.io.rec, up, consumer, bytes, device)
-                        }).map_err(|why| Why::at(why, bytes.base))?,
+                        }) {
+                            Ok(()) => {}
+                            // G487: the read runs on the buffer as it is (no version retained, no edge) and is counted unproven.
+                            Err(why) if carry && super::resolve::carries(why) => cx.unrun.taint_note(why, bytes.base, &[]),
+                            Err(why) => return Err(Why::at(why, bytes.base)),
+                        },
                     }
                 }
             }
@@ -9865,7 +9933,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 && proof.covers(launch, local, whole_groups, &block, &bound, plan)
         });
         let mut ordered_temporal = None;
-        let dispatch_writes = if cx.unrun.is_live() && !run_all && !cx.unrun.tainted_now()
+        // (G487: a live command that ran with an unproven input publishes its writes like any command that ran: its readers find a version.)
+        let dispatch_writes = if cx.unrun.is_live() && !run_all && (!cx.unrun.tainted_now() || cx.unrun.publishes_tainted())
             && !device_ranged && analysed.unbounded_store.is_none()
             && (guarded.is_some() || jobs.iter().all(|job| job.kind == super::resolve::Kind::Args))
             && bound.iter().any(|b| matches!(b, Bound::Buffer { written: true, .. }
@@ -11720,7 +11789,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 // book keeps what a skipped dispatch would have written).
                 if cx.unrun.tainted_now() {
                     cx.unrun.taint_finish(at.cmd());
-                    self.note_writes(at, program_address(regs), program, regs, cx, "dispatch_store_tainted");
+                    // (Only the replay books a tainted command as if it was skipped. A live command ran, and publishes its writes.)
+                    if cx.unrun.run_all() {
+                        self.note_writes(at, program_address(regs), program, regs, cx, "dispatch_store_tainted");
+                    }
                 }
                 for h in notes {
                     cx.io.holes.hole(h);
@@ -12568,7 +12640,8 @@ fn take_image(
             *roots_note = Some((t.base, roots(t.base, bytes), bytes));
         }
         unrun_read.get_or_insert((hole::READ_BEFORE_WRITE, t.base, None, Some(view)));
-        if run_all {
+        // (G487: a live call carries it too; the image's own contents are read as the engine holds them.)
+        if run_all || unrun.carry() {
             taints.push((hole::READ_BEFORE_WRITE, t.base, roots(t.base, bytes)));
         }
     }
@@ -12796,5 +12869,147 @@ mod n20sx_tests {
             assert_eq!(region.resource, reach().resource);
         }
         assert!(preserve_parts(reach(), &[], true).is_empty());
+    }
+}
+
+/// G487 (unit C, `compute.rs`): a dispatch whose input has no proof carries it. These tests hold what is decidable without a device: the
+/// reasons a carrying command takes (`note_carried`) and the two guards of the published pair loads, which a carried word must refuse.
+#[cfg(test)]
+mod carry_tests {
+    use super::*;
+    use super::super::issue::seam::{BookRef, LiveBook, UnrunBook};
+    use super::super::issue::taint::{STAND_IN, TaintReason};
+
+    fn kinds(book: &UnrunBook<'_>) -> Vec<String> {
+        book.taint().expect("a book").cur.iter().map(|r| r.kind.clone()).collect()
+    }
+
+    fn reason<'a>(book: &'a UnrunBook<'_>, kind: &str) -> &'a TaintReason {
+        book.taint().expect("a book").cur.iter().find(|r| r.kind == kind).expect("the reason")
+    }
+
+    /// A shared live book on which the skipped command 11 wrote `0x100..0x140`.
+    fn skipped() -> LiveBook {
+        let shared = LiveBook::default();
+        {
+            let mut book = shared.write();
+            book.cmd = 11;
+            book.note(GuestRange { base: 0x100, len: 0x40 });
+        }
+        shared.mark();
+        shared
+    }
+
+    /// A live call that read words a skipped writer covers and took an unproven image read: the command is tainted (it runs), one reason per
+    /// name, the words' reason names the skipped writer as its root, and the live book publishes what a tainted call wrote. Each reason of the
+    /// live call is a carry: no stand-in is ever named, whatever name the log holds.
+    #[test]
+    fn a_live_call_notes_its_carried_words_and_reads_as_reasons_with_their_roots_and_no_stand_in() {
+        let shared = skipped();
+        let mut delta = Unrun::default();
+        let mut book = UnrunBook::live_call(&shared, &mut delta);
+        assert!(book.carry() && book.publishes_tainted() && !book.run_all());
+        assert!(!book.tainted_now());
+        note_carried(&mut book, false,
+            vec![(0x110, refusal::UNRUN_WRITER_READ), (0x114, refusal::UNRUN_WRITER_READ), (0x5000, hole::ARENA_GAP)],
+            &[(hole::READ_BEFORE_WRITE, 0x120, vec![11])]);
+        assert!(book.tainted_now());
+        assert_eq!(kinds(&book), vec![refusal::UNRUN_WRITER_READ.to_string(), hole::ARENA_GAP.to_string(), hole::READ_BEFORE_WRITE.to_string()]);
+        let words = reason(&book, refusal::UNRUN_WRITER_READ);
+        assert_eq!((words.addr, words.roots.contains(&11)), (0x110, true));
+        assert_eq!(reason(&book, hole::READ_BEFORE_WRITE).roots, vec![11]);
+        assert!(!kinds(&book).iter().any(|k| k.starts_with(STAND_IN)), "a live call has no stand-in");
+        // It ran: the reasons stay with its command.
+        assert!(book.taint_finish(42));
+        assert!(book.taint().unwrap().cmds.contains_key(&42));
+    }
+
+    /// A call with nothing carried notes nothing (the must-change-nothing case): it stays clean, and `taint_finish` says so.
+    #[test]
+    fn a_call_with_nothing_carried_stays_clean() {
+        let shared = skipped();
+        let mut delta = Unrun::default();
+        let mut book = UnrunBook::live_call(&shared, &mut delta);
+        note_carried(&mut book, false, Vec::new(), &[]);
+        assert!(!book.tainted_now());
+        assert!(!book.taint_finish(42));
+    }
+
+    /// A `--run-all` replay names its stand-ins besides the hole they cover (a word read as zero), as before, and carries too.
+    #[test]
+    fn a_run_all_replay_still_names_its_stand_ins() {
+        let mut replay = Unrun { run_all: true, ..Default::default() };
+        let mut book = UnrunBook::replay(&mut replay);
+        assert!(book.carry() && book.run_all() && !book.publishes_tainted());
+        note_carried(&mut book, true, vec![(0x5000, hole::ARENA_GAP)], &[]);
+        let kinds = kinds(&book);
+        assert!(kinds.contains(&hole::ARENA_GAP.to_string()), "{kinds:?}");
+        assert!(kinds.contains(&format!("{STAND_IN}arena_gap_zero_word")), "{kinds:?}");
+    }
+
+    /// A strict replay (no `--run-all`) and a plain call carry nothing and publish nothing tainted.
+    #[test]
+    fn a_strict_replay_does_not_carry() {
+        let mut strict = Unrun::default();
+        let book = UnrunBook::replay(&mut strict);
+        assert!(!book.carry() && !book.publishes_tainted() && !book.run_all());
+    }
+
+    fn pair_rig(memory: &super::super::issue::allwhy::what_if::wifrange::witnesses::Memory) -> (Plan, Vec<u32>, Vec<Job>, u32) {
+        use rdna::analysis::{Ptr, ScalarLoad};
+        use super::super::issue::allwhy::what_if::wifrange::witnesses::WORDS;
+        let _ = memory;
+        let mut plan = Plan::default();
+        plan.loads.push(ScalarLoad { ptr: Ptr::User(0), offset: 0, dwords: 8 });
+        let offset = tr::SGPR_DATA_USER;
+        let jobs = vec![Job::load(Src::Chain(Chain { base: WORDS, ops: vec![] }), 0, offset, 8)];
+        (plan, vec![0; offset as usize + 8], jobs, offset)
+    }
+
+    /// The published pair loads are a proof that every word was published. A live reader that carried a word a skipped writer covers
+    /// refuses it by the name a replay's stand-in reader does, changing nothing; a live reader that carried nothing publishes as a reader
+    /// with no log does (the must-change-nothing case).
+    #[test]
+    fn the_published_pair_loads_refuse_a_carried_word_and_publish_for_a_clean_live_reader() {
+        use super::super::issue::allwhy::what_if::wifrange::witnesses::{Memory, WORDS};
+        let mut memory = Memory::new();
+        memory.put(WORDS, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let stale = RangeSet::default();
+        let user = [WORDS as u32, 0];
+        let log = std::cell::RefCell::new(Vec::new());
+        fn reader<'a>(
+            memory: &'a super::super::issue::allwhy::what_if::wifrange::witnesses::Memory, stale: &'a RangeSet,
+            log: &'a std::cell::RefCell<Vec<(u64, &'static str)>>, book: BookRef<'a>,
+        ) -> super::super::guest::Guest<'a> {
+            super::super::guest::GuestReader { arena: memory, stale, unrun: Some(book), blanket: true, log: None, sub: None, lax: Some(log), watch: () }
+        }
+        // A skipped writer over the third word.
+        let covering = LiveBook::default();
+        {
+            let mut book = covering.write();
+            book.cmd = 5;
+            book.note(GuestRange { base: WORDS + 8, len: 4 });
+        }
+        covering.mark();
+        let delta = Unrun::default();
+        let (plan, mut block, mut jobs, offset) = pair_rig(&memory);
+        let carried = reader(&memory, &stale, &log, BookRef::Live(&covering, &delta));
+        assert_eq!(published_pair_loads_why(&carried, &plan, &user, 0, &mut block, &mut jobs), Err(pair_stop("published_lax_reader", 0)));
+        assert_eq!(jobs.len(), 1, "nothing is committed");
+        assert!(block.iter().all(|&w| w == 0));
+        assert_eq!(log.borrow().len(), 1, "the word was carried and noted");
+        log.borrow_mut().clear();
+        // A replay's stand-in reader is refused at its entry, as before.
+        let replay_book = Unrun { run_all: true, ..Default::default() };
+        let stand_in = reader(&memory, &stale, &log, BookRef::Plain(&replay_book));
+        assert_eq!(published_pair_loads_why(&stand_in, &plan, &user, 0, &mut block, &mut jobs), Err(pair_stop("published_lax_reader", 0)));
+        assert!(log.borrow().is_empty());
+        // A live reader whose book covers nothing it reads publishes all the words.
+        let clean = LiveBook::default();
+        let clean_reader = reader(&memory, &stale, &log, BookRef::Live(&clean, &delta));
+        assert_eq!(published_pair_loads_why(&clean_reader, &plan, &user, 0, &mut block, &mut jobs), Ok(()));
+        assert!(jobs.is_empty());
+        assert_eq!(&block[offset as usize..], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(log.borrow().is_empty());
     }
 }

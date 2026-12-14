@@ -258,6 +258,142 @@ pub enum Flow {
 /// SET_PREDICATION state in force: every field of the packet (see `PredSeed`).
 pub(super) type Pred = super::savefmt::PredSeed;
 
+/// A packet as reached by one queue. The same guest address can be
+/// reached more than once, including within a single submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketOccurrence {
+    pub at: At,
+    pub buffer: GuestRange,
+    pub bytes: GuestRange,
+}
+
+/// The reaching SET_BASE. It supplies the address, while resource history
+/// still has to prove who produced the contents at that address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawArgumentBase {
+    pub source: PacketOccurrence,
+    pub address: u64,
+}
+
+/// An indirect draw request decoded from the reached packet. The recorder
+/// must resolve the actual argument and index contents through resource history.
+#[derive(Debug)]
+pub struct IndirectDraw {
+    pub occurrence: PacketOccurrence,
+    pub base: DrawArgumentBase,
+    pub offset: u32,
+    /// The full span of all requested records. A zero draw count reads none.
+    pub arguments: Option<GuestRange>,
+    pub index: Option<IndexBinding>,
+    pub draw_count: u32,
+    pub stride: u32,
+    pub count_word: Option<GuestRange>,
+    /// Additional multi-draw controls for the recorder's interface checks.
+    pub multi_control: Option<u32>,
+    pub base_vertex_location: u32,
+    pub start_instance_location: u32,
+    pub initiator: u32,
+}
+
+#[derive(Debug)]
+pub struct IndexBinding {
+    pub base: u64,
+    /// Size of the bound index buffer in elements.
+    pub count: u32,
+    pub index_type_bits: Option<u32>,
+}
+
+/// A single offer to the queue's draw consumer. Decode only when that
+/// consumer accepts typed input.
+pub struct IndirectDrawInput<'a> {
+    context: &'a CommandCtx<'a>,
+    base: Option<&'a DrawArgumentBase>,
+    buffer: GuestRange,
+    header: u32,
+}
+
+impl IndirectDrawInput<'_> {
+    /// Decode the requested work without accessing the argument or index memory.
+    pub fn decode(self) -> Result<IndirectDraw, &'static str> {
+        use super::{draw::refusal, issue::seam::hole::ARENA_GAP, regs::regvalid::indexed_geometry};
+        let c = self.context;
+        let &[offset, base_vertex_location, start_instance_location, fourth, ..] = c.payload else {
+            return Err(name::PACKET_PAYLOAD_SHORT);
+        };
+        if c.predicated {
+            return Err(refusal::DRAW_PREDICATED);
+        }
+        if c.bases_unknown & 1 != 0 {
+            return Err(name::SET_BASE_UNKNOWN);
+        }
+        let base = *self.base.ok_or("argument_base_producer_unseen")?;
+        let occurrence = PacketOccurrence {
+            at: At { queue: c.queue, submit: c.submit, seq: c.seq, packet: c.at },
+            buffer: self.buffer,
+            bytes: GuestRange { base: c.at, len: 4 * counted_dwords((self.header >> 16) & 0x3fff) },
+        };
+        let index = indexed_geometry(c.opcode).then(|| IndexBinding {
+            base: c.index_base,
+            count: c.index_count,
+            index_type_bits: c.regs.proven(Space::Uc, REG_VGT_INDEX_TYPE)
+                .then(|| c.regs.get(Space::Uc, REG_VGT_INDEX_TYPE) & 3),
+        });
+        let record_bytes = if index.is_some() { 20 } else { 16 };
+        let (draw_count, stride, count_word, multi_control, initiator) =
+            if matches!(c.opcode, op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI) {
+                let &[_, _, _, control, count, count_lo, count_hi, stride, initiator, ..] = c.payload else {
+                    return Err(name::PACKET_PAYLOAD_SHORT);
+                };
+                let count_word = if control & (1 << 30) != 0 {
+                    let address = addr64(count_lo, count_hi);
+                    if address & 3 != 0 {
+                        return Err(refusal::INDIRECT_ARGS_MISALIGNED);
+                    }
+                    address.checked_add(4).ok_or(ARENA_GAP)?;
+                    (count != 0).then_some(GuestRange { base: address, len: 4 })
+                } else {
+                    None
+                };
+                (count, stride, count_word, Some(control), initiator)
+            } else {
+                (1, record_bytes, None, None, fourth)
+            };
+        let stride = if draw_count > 1 {
+            if stride < record_bytes || stride & 3 != 0 {
+                return Err(refusal::MULTI_STRIDE);
+            }
+            stride
+        } else {
+            record_bytes
+        };
+        let arguments = if draw_count == 0 {
+            None
+        } else {
+            let address = base.address.checked_add(u64::from(offset)).ok_or(ARENA_GAP)?;
+            if address & 3 != 0 {
+                return Err(refusal::INDIRECT_ARGS_MISALIGNED);
+            }
+            let len = u64::from(draw_count - 1) * u64::from(stride) + u64::from(record_bytes);
+            address.checked_add(len).ok_or(ARENA_GAP)?;
+            Some(GuestRange { base: address, len })
+        };
+        Ok(IndirectDraw {
+            occurrence,
+            base,
+            offset,
+            arguments,
+            index,
+            draw_count,
+            stride,
+            count_word,
+            multi_control,
+            base_vertex_location,
+            start_instance_location,
+            initiator,
+        })
+    }
+}
+
 /// A draw or dispatch the walk reached, with the state it runs under (the save tool's collector reads it).
 pub struct CommandCtx<'a> {
     /// The queue, its title submission number and its packet number at this packet (the `At` of the command).
@@ -292,6 +428,11 @@ pub struct CommandCtx<'a> {
 /// Called for every draw and dispatch packet, after it is counted.
 pub trait CommandHook: Send {
     fn command(&mut self, c: &CommandCtx);
+    /// This is the single consumer call for an indirect draw packet.
+    /// Legacy consumers use the packet view until they adopt typed input.
+    fn indirect_draw(&mut self, input: IndirectDrawInput<'_>) {
+        self.command(input.context);
+    }
     fn what_if_packet(&mut self, _at: At, _opcode: u32, _header: u32, _words: u64, _predicated: bool) {}
     fn what_if_dma_range(&mut self, _at: At, _base: u64, _len: u64, _state: super::effects::DmaInsert) {}
     fn what_if_dma_form(&mut self, _at: At, _control: u32, _command: u32) {}
@@ -432,6 +573,8 @@ pub struct Reader<D: ReplayDiagnostics = NoDiag> {
     /// NUM_INSTANCES was set by a packet or a seed (see `CommandCtx::num_instances_set`).
     pub(super) num_instances_set: bool,
     pub(super) draw_indirect_base: u64,
+    draw_argument_base: Option<DrawArgumentBase>,
+    command_buffer: GuestRange,
     pub(super) dispatch_indirect_base: u64,
     /// See `CommandCtx::bases_unknown`.
     pub(super) bases_unknown: u8,
@@ -499,6 +642,8 @@ impl<D: ReplayDiagnostics> Reader<D> {
             num_instances: 1,
             num_instances_set: false,
             draw_indirect_base: 0,
+            draw_argument_base: None,
+            command_buffer: GuestRange { base: 0, len: 0 },
             dispatch_indirect_base: 0,
             bases_unknown: 0,
             indirect_data_base: [DataBase::Absent; 2],
@@ -560,6 +705,8 @@ impl<D: ReplayDiagnostics> Reader<D> {
         self.num_instances = s.num_instances;
         self.num_instances_set = true;
         self.draw_indirect_base = s.draw_indirect_base;
+        // The seed holds the address but has no reaching packet occurrence.
+        self.draw_argument_base = None;
         self.dispatch_indirect_base = s.dispatch_indirect_base;
         self.pred = s.pred;
         // The SET_BASE state: a seed that records it gives the queue's own; one that does not (a version 1 file, the old core's snapshot) leaves the
@@ -621,7 +768,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
         self.sub_stopped = false;
         if let Some(l) = &self.live {
             l.before_submission();
-            if self.owned.is_none() && !self.compute {
+            if cfg!(any(test, debug_assertions)) && self.owned.is_none() && !self.compute {
                 self.owned = ownership::installed();
             }
         }
@@ -1153,6 +1300,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
             return;
         }
         let mut f = Fetched::new(&*host, addr, size, tracing);
+        let previous_buffer = std::mem::replace(
+            &mut self.command_buffer,
+            GuestRange { base: addr, len: end - addr },
+        );
         // The trace's copy of the buffer (a REWIND moves the walk to live memory; the copy stays).
         let copy_trace = self.sealed_guard(addr, ReaderGuard::WalkTraceCopy(tracing));
         let mut rec = self.reader_selector(addr, sites::WALK_TRACE_COPY, copy_trace, u64::from(size), "copy_command_trace")
@@ -1384,6 +1535,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                         break;
                     }
                     f = Fetched::new(&*host, a, s, tracing);
+                    self.command_buffer = GuestRange { base: a, len: end - a };
                     let record = self.sealed_guard(at, ReaderGuard::WalkChainTraceIn(tracing));
                     rec = self.reader_selector(at, sites::WALK_CHAIN_TRACE_IN, record, a, "record_chain_trace")
                         .then(|| f.clone());
@@ -1407,6 +1559,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
         for (r, k, e) in &left {
             self.record(r, *k, *e, &*host);
         }
+        self.command_buffer = previous_buffer;
         self.depth -= 1;
     }
 
@@ -2304,6 +2457,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
                             rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.graphics_base.consume", result)
                         };
                         self.bases_unknown &= !1;
+                        self.draw_argument_base = Some(DrawArgumentBase {
+                            address: self.draw_indirect_base,
+                            source: self.packet_occurrence(at, n),
+                        });
                     }
                 } else {
                     let unknown = {
@@ -2315,6 +2472,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     };
                     self.note_skip_detail(name::SET_BASE_UNKNOWN, p(0) & 0xF | (h >> 1 & 1) << 4);
                     self.bases_unknown = unknown;
+                    self.draw_argument_base = None;
                 }
             }
             op::SET_PREDICATION => {
@@ -2766,15 +2924,28 @@ impl<D: ReplayDiagnostics> Reader<D> {
         if self.hook.is_none() {
             return;
         }
-        let payload: Vec<u32> = (0..n.min(16)).map(p).collect();
-        self.notify_with(opcode, h, at, &payload, self.num_instances, self.num_instances_set, None);
+        let mut words = [0; 16];
+        let len = n.min(words.len() as u64) as usize;
+        let payload = &mut words[..len];
+        for (index, word) in payload.iter_mut().enumerate() {
+            *word = p(index as u64);
+        }
+        self.notify_with(opcode, h, at, payload, self.num_instances, self.num_instances_set, None);
+    }
+
+    fn packet_occurrence(&self, at: u64, payload: u64) -> PacketOccurrence {
+        PacketOccurrence {
+            at: self.reader_at(at),
+            buffer: self.command_buffer,
+            bytes: GuestRange { base: at, len: 4 * (payload + 1) },
+        }
     }
 
     /// `notify` with the payload, instance count (and whether NUM_INSTANCES was set: `CommandCtx::num_instances_set`) and ids table the caller names (the private multi-instanced draw hands its fields over
     /// as a DRAW_INDEX_2 with the packet's own instance count; every other command holds the walk's NUM_INSTANCES).
     fn notify_with(&mut self, opcode: u32, h: u32, at: u64, payload: &[u32], num_instances: u32, num_instances_set: bool, instance_ids: Option<u64>) {
         let Some(mut hook) = self.hook.take() else { return };
-        hook.command(&CommandCtx {
+        let context = CommandCtx {
             queue: self.queue,
             submit: self.counts.submits,
             seq: self.counts.packets,
@@ -2791,7 +2962,17 @@ impl<D: ReplayDiagnostics> Reader<D> {
             num_instances_set,
             predicated: h & 1 != 0 && self.pred.is_some(),
             instance_ids,
-        });
+        };
+        if matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI) {
+            hook.indirect_draw(IndirectDrawInput {
+                context: &context,
+                base: self.draw_argument_base.as_ref(),
+                buffer: self.command_buffer,
+                header: h,
+            });
+        } else {
+            hook.command(&context);
+        }
         self.hook = Some(hook);
     }
 

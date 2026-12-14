@@ -115,9 +115,15 @@ fn emit_census() -> bool {
     *ON.get_or_init(|| std::env::var("DS_EMIT_CENSUS").ok().as_deref() == Some("1"))
 }
 
+/// An explicit reference run can keep its capture hooks. Native shipping
+/// imports require only the game mutations performed by the ordinary writers.
+fn command_observation_allowed() -> bool {
+    cfg!(any(test, debug_assertions)) || old_core_active()
+}
+
 /// For the status report: how much of the title's stream is written through these functions.
 pub fn emit_status() -> String {
-    if !emit_census() {
+    if !command_observation_allowed() || !emit_census() {
         return String::new();
     }
     format!(
@@ -132,11 +138,12 @@ fn emit(cb: u64, dw: &[u32]) -> u64 {
     use crate::gpu::native_pass::clip::stamp;
     // Native frame (`DS_NATIVE_FRAME=1`): the dwords are written as they are; no clip stamp or handover write book is kept.
     let old_core = old_core_active();
+    let observe = cfg!(any(test, debug_assertions)) || old_core;
     let epoch = if old_core { stamp::epoch() } else { 0 };
-    if emit_census() {
+    if observe && emit_census() {
         EMITS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    if obs::capture(obs::group::CALLERS | obs::group::PACKETS) {
+    if observe && obs::capture(obs::group::CALLERS | obs::group::PACKETS) {
         return emit_observed(cb, dw, epoch);
     }
     let pin = if epoch != 0 { stamp::begin_emit(epoch, cb) } else { None };
@@ -349,7 +356,7 @@ fn wait_reg_mem(cb: u64, compute: bool, size: u32, func: u32, engine: u32, cache
         emit(cb, &[hdr(op::WAIT_REG_MEM, 6, compute), control, lo(addr) & !3, hi(addr), lo(reference), lo(mask), poll])
     };
     use crate::gpu::native_pass::order;
-    let epoch = order::epoch();
+    let epoch = if command_observation_allowed() { order::epoch() } else { 0 };
     if epoch != 0 && packet != 0 && func == 3 && reference == 1
         && addr != 0 && addr & if wide { 7 } else { 3 } == 0
     {
@@ -383,7 +390,9 @@ unsafe fn write_data(cb: u64, compute: bool, dst: u32, cache_policy: u32, addr: 
     let mut v = vec![hdr(op::WRITE_DATA, 3 + n, compute), control, lo(addr), hi(addr)];
     v.extend_from_slice(unsafe { std::slice::from_raw_parts(data, n as usize) });
     let packet = emit(cb, &v);
-    crate::gpu::native_pass::readers::finish_acb_signal(cb, addr, data as u64, n, packet);
+    if command_observation_allowed() {
+        crate::gpu::native_pass::readers::finish_acb_signal(cb, addr, data as u64, n, packet);
+    }
     packet
 }
 
@@ -442,6 +451,9 @@ fn jump(cb: u64, compute: bool, chain: u32, cache_policy: u32, target: u64, size
 /// `DS_DRAW_TRACE=<index count>` (diagnosis): the guest call chains of the
 /// first 16 draw-builder calls with that index count.
 fn draw_trace(what: &str, count: u32) {
+    if !command_observation_allowed() {
+        return;
+    }
     use std::sync::atomic::{AtomicU32, Ordering};
     static WANT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     static LEFT: AtomicU32 = AtomicU32::new(16);
@@ -534,7 +546,8 @@ fn release_mem(cb: u64, compute: bool, action: u32, gcr: u32, dst: u32, cache_po
             hdr(op::RELEASE_MEM, 7, compute),
             action | (index << 8) | ((gcr & 0xFFF) << 12) | ((cache_policy & 3) << 25),
             ((dst & 3) << 16) | ((int_sel & 7) << 24) | ((data_sel & 7) << 29),
-            lo(addr) & !3,
+            // Leave the address intact for the reader's width and alignment checks.
+            lo(addr),
             hi(addr),
             lo(data),
             hi(data),
@@ -578,7 +591,9 @@ unsafe fn set_reg_range(cb: u64, compute: bool, opcode: u32, offset: u32, values
         v.extend_from_slice(unsafe { std::slice::from_raw_parts(values, n as usize) });
     }
     let packet = emit(cb, &v);
-    if crate::gpu::native_pass::witnesses_active() && values.is_null() && opcode == op::SET_SH_REG {
+    if values.is_null() && opcode == op::SET_SH_REG && command_observation_allowed()
+        && crate::gpu::native_pass::witnesses_active()
+    {
         crate::gpu::native_pass::reserve_sh_values(packet, n);
     }
     packet
@@ -650,12 +665,13 @@ unsafe fn patch_reg_addr(cmd: u64, regs: u64) -> i32 {
     if cmd == 0 {
         return ERR_INVALID;
     }
-    let observe = obs::capture(obs::group::PACKETS);
+    let diagnostics = command_observation_allowed();
+    let observe = diagnostics && obs::capture(obs::group::PACKETS);
     let before = if observe { upper::pair32(cmd, 4) } else { (U, U) };
     let (low, high) = (lo(regs), hi(regs));
     use crate::gpu::native_pass::{WriterKind, patch_mode_stamp, handover::{WriteOp, prepare_write}};
     let address = cmd.saturating_add(4);
-    let (handover, armed) = patch_mode_stamp(address, 8, WriterKind::RegAddr);
+    let (handover, armed) = if diagnostics { patch_mode_stamp(address, 8, WriterKind::RegAddr) } else { (false, false) };
     let write = if handover {
         prepare_write(None, address, 8, WriteOp::Address)
     } else {
@@ -678,10 +694,11 @@ unsafe fn patch_reg_count(cmd: u64, n: u32, add: bool) -> i32 {
     if cmd == 0 {
         return ERR_INVALID;
     }
-    let observe = obs::capture(obs::group::PACKETS);
+    let diagnostics = command_observation_allowed();
+    let observe = diagnostics && obs::capture(obs::group::PACKETS);
     use crate::gpu::native_pass::{WriterKind, patch_mode_stamp, handover::{WriteOp, prepare_write}};
     let address = cmd.saturating_add(12);
-    let (handover, armed) = patch_mode_stamp(address, 4, WriterKind::RegCount);
+    let (handover, armed) = if diagnostics { patch_mode_stamp(address, 4, WriterKind::RegCount) } else { (false, false) };
     let write = if handover {
         let operation = if add { WriteOp::CountAdd } else { WriteOp::CountSet };
         prepare_write(None, address, 4, operation)
@@ -900,14 +917,16 @@ sysv! {
     }
     fn sceAgcDcbDrawIndirectMultiGetSize() -> u64 { 40 }
     fn sceAgcDcbDrawIndexIndirectMulti(cb: u64, offset: u32, count_indirect: u32, max_count: u32, count_addr: u64, stride: u32, modifier: u64) -> u64 {
-        indirect_trace("DrawIndexIndirectMulti", offset);
+        if command_observation_allowed() {
+            indirect_trace("DrawIndexIndirectMulti", offset);
+        }
         emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT_MULTI, 9, DCB), offset, 0, 0, (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, 0)])
     }
     fn sceAgcDcbDrawIndexIndirectMultiGetSize() -> u64 { 40 }
 
     // ---- dispatches
     fn sceAgcCbDispatch(cb: u64, x: u32, y: u32, z: u32, modifier: u32) -> u64 {
-        if emit_census() {
+        if command_observation_allowed() && emit_census() {
             EMITS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         emit(cb, &[hdr(op::DISPATCH_DIRECT, 4, ACB), x, y, z, dispatch_initiator(modifier)])
@@ -982,12 +1001,13 @@ sysv! {
     }
     fn sceAgcSetPacketPredication(packet: u64, predicate: u32) -> i32 {
         if packet == 0 { return ERR_INVALID; }
-        write_predication(packet, predicate, obs::capture(obs::group::PACKETS));
+        let observe = command_observation_allowed() && obs::capture(obs::group::PACKETS);
+        write_predication(packet, predicate, observe);
         OK
     }
     fn sceAgcSetRangePredication(start: u64, end: u64, predicate: u32) -> i32 {
         if start == 0 || end < start { return ERR_INVALID; }
-        let observe = obs::capture(obs::group::PACKETS);
+        let observe = command_observation_allowed() && obs::capture(obs::group::PACKETS);
         let mut p = start;
         while p < end {
             let h = write_predication(p, predicate, observe);
@@ -1094,12 +1114,14 @@ sysv! {
         };
         *range = exposed;
         *range.add(1) = bytes;
-        crate::gpu::native_pass::exposed_payload_range(h, kind, exposed, bytes);
-        if obs::capture(obs::group::PACKETS) {
-            if kind != 0 {
-                payload_query(cmd.checked_add(8).unwrap_or(U), count4);
-            } else if (h >> 16) & 0x3fff != 0x3fff {
-                payload_query(cmd.checked_add(4).unwrap_or(U), count4 + 4);
+        if command_observation_allowed() {
+            crate::gpu::native_pass::exposed_payload_range(h, kind, exposed, bytes);
+            if obs::capture(obs::group::PACKETS) {
+                if kind != 0 {
+                    payload_query(cmd.checked_add(8).unwrap_or(U), count4);
+                } else if (h >> 16) & 0x3fff != 0x3fff {
+                    payload_query(cmd.checked_add(4).unwrap_or(U), count4 + 4);
+                }
             }
         }
         OK
@@ -1111,9 +1133,11 @@ sysv! {
         if out.is_null() || cmd == 0 { return ERR_INVALID; }
         let addr = if kind != 0 { cmd + 8 } else { cmd + 4 };
         *out = addr;
-        crate::gpu::native_pass::exposed_payload_address(cmd, addr, kind);
-        if obs::capture(obs::group::PACKETS) {
-            payload_query(addr, U);
+        if command_observation_allowed() {
+            crate::gpu::native_pass::exposed_payload_address(cmd, addr, kind);
+            if obs::capture(obs::group::PACKETS) {
+                payload_query(addr, U);
+            }
         }
         OK
     }
@@ -1126,11 +1150,13 @@ sysv! {
 
 #[inline(always)]
 fn draw_index_indirect(cb: u64, offset: u32, modifier: u64) -> u64 {
-    static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
-    if SEEN.lock().get_or_insert_with(Default::default).insert(modifier) {
-        crate::info!("agc: DrawIndexIndirect modifier {modifier:#018x}");
+    if command_observation_allowed() {
+        static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
+        if SEEN.lock().get_or_insert_with(Default::default).insert(modifier) {
+            crate::info!("agc: DrawIndexIndirect modifier {modifier:#018x}");
+        }
+        indirect_trace("DrawIndexIndirect", offset);
     }
-    indirect_trace("DrawIndexIndirect", offset);
     emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT, 4, DCB), offset, 0, 0, draw_initiator(modifier, 0)])
 }
 
@@ -1212,7 +1238,7 @@ indexed_entry!(draw_index_indirect_entry, draw_index_indirect_identified, sceAgc
 indexed_entry!(spot_index_indirect_entry, spot_index_identified, spot_index_indirect);
 
 fn draw_index_indirect_import() -> unsafe extern "sysv64" fn(u64, u32, u64) -> u64 {
-    if crate::gpu::native_pass::requested_at_boot() {
+    if command_observation_allowed() && crate::gpu::native_pass::requested_at_boot() {
         draw_index_indirect_entry
     } else {
         sceAgcDcbDrawIndexIndirect
@@ -1261,7 +1287,9 @@ pub fn register(r: &mut Registry) {
         sceAgcDcbGetLodStats, sceAgcDcbGetLodStatsGetSize, sceAgcGetPacketSize, sceAgcGetDataPacketPayloadRange, sceAgcSuspendPoint,
         sceAgcDebugRaiseException,
     ]);
-    if crate::gpu::native_pass::spotcap::requested() { register_spot_draw_imports(r); }
+    if command_observation_allowed() && crate::gpu::native_pass::spotcap::requested() {
+        register_spot_draw_imports(r);
+    }
     r.func_nid("libSceAgc", "-KRzWekV120", "-KRzWekV120 (unnamed: set VGT_INDEX_TYPE)", ds_agc_dcb_set_index_type as *const () as u64);
     r.func_nid("libSceAgc", "qj7QZpgr9Uw", "qj7QZpgr9Uw (unnamed: context state operation)", ds_agc_dcb_context_state_op as *const () as u64);
     r.func_nid("libSceAgc", "V++UgBtQhn0", "V++UgBtQhn0 (unnamed: data packet payload address)", ds_agc_get_data_packet_payload_address as *const () as u64);
@@ -1270,6 +1298,33 @@ pub fn register(r: &mut Registry) {
 #[cfg(test)]
 mod native_writer_tests {
     use super::*;
+
+    #[test]
+    fn release_writer_preserves_the_label_address() {
+        use crate::gpu::native_frame::{Host, Reader, SparseHost};
+        use std::sync::Arc;
+
+        let mut words = [0u32; 16];
+        let bottom = words.as_mut_ptr() as u64;
+        let top = bottom + 64;
+        let mut cb = [bottom, top, bottom, top, 0, 0, 0];
+        let command_buffer = cb.as_mut_ptr() as u64;
+        const LABEL: u64 = 0x8000;
+        for (address, value) in [(LABEL, 0x4275), (LABEL + 1, 0xffff)] {
+            release_mem(command_buffer, DCB, 0x28, 0, 0, 0, address, 1, value, 0, 0, 0, 0);
+        }
+        assert_eq!(cb[2], top);
+        assert_eq!(words[3], LABEL as u32);
+        assert_eq!(words[11], (LABEL + 1) as u32);
+
+        let host = Arc::new(SparseHost::new());
+        host.put(0x1000, &words);
+        let mut reader = Reader::new("release-label", 0, false, host.clone(), Default::default());
+        reader.run_submission(&[(0x1000, words.len() as u32)]);
+        assert!(reader.stops.is_empty(), "{:?}", reader.stops);
+        assert_eq!(host.rd32(LABEL), 0x4275);
+        assert_eq!(host.rd32(LABEL + 4), 0);
+    }
 
     #[test]
     fn native_pass_unarmed_draw_entry_keeps_original_arguments() {

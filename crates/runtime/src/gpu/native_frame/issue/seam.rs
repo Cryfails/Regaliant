@@ -42,6 +42,7 @@
 use super::super::compute::{At, ComputeId, ComputeStore, CsBinding, CsProgram, DispatchPacket, DispatchSpecs, GuestRange, LaxProgram, Verdict};
 use super::super::reader::CommandCtx;
 use super::super::regs::Regs;
+use super::super::resource;
 use super::super::savefmt::{SavedPlaneLayouts, SavedStencilLayout, SavedTexels};
 use crate::gpu::native_pass::direct::store_id::MrtClasses;
 use ash::vk;
@@ -305,6 +306,14 @@ pub struct RecordedFill {
 /// Lane A: the frame's guest memory on the device. The saved blocks are placed in runs of adjacent guest blocks,
 /// so any range inside one run is one buffer plus an offset.
 pub trait Arena {
+    /// B exposes J's live timeline here. A missing provider cannot prove order.
+    fn queue_order(&self) -> Result<&dyn resource::QueueOrder, &'static str> {
+        Err("resource_queue_order_unavailable")
+    }
+    /// B exposes the shared CPU/GPU destination gate to I and all readers.
+    fn visibility(&self) -> Result<&dyn resource::Visibility, &'static str> {
+        Err("resource_visibility_unavailable")
+    }
     /// The range on the device, or [`hole::ARENA_GAP`].
     fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str>;
     /// Exact compute buffer placement after the consumer has determined its
@@ -649,6 +658,11 @@ impl ImageUse {
 /// `DrawConsumer::close` except Send+Sync caches. `read_back` belongs to the walk, ends a segment, and consumers do
 /// not call it: a descriptor word a shader of the frame wrote is followed on the device (`resolve.rs`), or a hole is named.
 pub trait Recorder {
+    /// B supplies independent per-output reservations on the live recorder.
+    /// Unsupported recorders must refuse, never manufacture a receipt.
+    fn write_claims(&mut self) -> Result<&mut dyn resource::WriteClaims, &'static str> {
+        Err("resource_write_claims_unavailable")
+    }
     /// A color attachment is allowed to name the contents of a byte range only
     /// through the exact use that opened this rendering instance.
     fn color_claim(&self) -> Option<vk::Image> { None }
@@ -2596,6 +2610,22 @@ pub enum FeedbackAsk {
 }
 
 pub trait ImageStore {
+    /// Integration exposes H's resident pieces and alias cuts to B without
+    /// leaking a store guard. Take a snapshot only. A rechecks every version
+    /// and run at commit, including changes between the two lock acquisitions.
+    /// Refuses while game map changes wait: apply them with map_work(io) first.
+    /// The store lock is not reentrant: never call this, with_history,
+    /// Visibility or QueueOrder from inside either callback.
+    fn with_aliases(&self, _visit: &mut dyn FnMut(&dyn resource::AliasInvalidation)
+        -> Result<(), &'static str>) -> Result<(), &'static str> {
+        Err("resource_aliases_unavailable")
+    }
+    /// Integration exposes A's single history. Run the callback exactly once
+    /// under the store lock. Do not wait, record or reenter the store inside it.
+    fn with_history(&mut self, _visit: &mut dyn FnMut(&mut dyn resource::ResourceHistory)
+        -> Result<(), &'static str>) -> Result<(), &'static str> {
+        Err("resource_history_unavailable")
+    }
     fn publish_image_write(&self, _: &mut super::allwhy::writer_log::RecordedWrites<'_>, _: Surface, _: super::super::images::ImageWrite) {}
 
     fn publish_pass_clears(&self, _: &mut super::allwhy::writer_log::RecordedWrites<'_>, _: &[super::super::images::ColorClearJob],

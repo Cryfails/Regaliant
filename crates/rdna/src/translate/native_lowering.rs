@@ -6,7 +6,10 @@ use crate::translate::{self, Output, SgFrame, Spec, Stage, fmtplan::FormatPlan};
 
 #[path = "native_lowering/image_reach.rs"]
 mod image_reach;
-pub use image_reach::{CommandInputs, specialize_image_accesses};
+pub use image_reach::{
+    CommandInput, CommandInputs, ImageAccessGuard, ImageAccessVariant, prove_image_accesses,
+    specialize_image_accesses,
+};
 
 #[derive(Clone, Copy)]
 pub struct Profile {

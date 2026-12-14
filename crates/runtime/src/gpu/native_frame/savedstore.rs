@@ -16,10 +16,15 @@ use super::issue::allwhy::what_if::translation_seal::{Adopted, stored};
 use crate::gpu::native_pass::direct::store::receipts::{FlatStops, ReceiptFiles};
 use super::compute::{BindKind, ComputeId, ComputeLookup, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, LaxProgram, ReplayKey, WhatIfComputeResources};
 use super::issue::seam::{GfxStage, GraphicsKey, GraphicsProgram, ShaderStore};
+use super::native_shader::{NativeShaderPreparation, PreparedConditionalShader, hash_words};
+use super::resource::DeviceProfile;
 use crate::gpu::native_pass::direct::store::compute::{ComputeIndex, ComputeRegs, receipt_selector};
 use crate::gpu::native_pass::direct::store::startup::{self, BindingClass, GraphicsEntry, NativeStore, StoredBinding};
+use ash::vk;
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, HashSet};
+use rdna::native_lowering::CommandInputs;
+use rdna::translate::{self as tr, BindingKind};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -55,6 +60,7 @@ pub fn shared_folders(save: &Path) -> Option<(PathBuf, String)> {
 pub struct SavedStore {
     store: NativeStore,
     compute: ComputeIndex,
+    conditional: HashMap<(ComputeId, vk::ShaderEXT), Vec<Arc<ConditionalCompute>>>,
     /// The draws carry the shared store's key (`GraphicsKey::key`) and are looked up by it.
     shared: bool,
     /// Why the store input refused each dispatch it could not make a shape for, by the dispatch packet's address
@@ -74,6 +80,21 @@ pub struct SavedStore {
     /// a form it needs, so its pictures are exact.
     forms: super::forms::FormService,
     translation_receipts: Option<Arc<TranslationReceipts>>,
+}
+
+/// The shader object, resource slots and analysis input for one fixed-layout
+/// form. Keep this object (or the store holding it) alive through completion.
+pub(crate) struct ConditionalCompute {
+    pub program: CsProgram,
+    pub slots: ComputeSlots,
+    pub prepared: PreparedConditionalShader,
+    device: &'static crate::gpu::native_pass::direct::device::Device,
+}
+
+impl Drop for ConditionalCompute {
+    fn drop(&mut self) {
+        unsafe { self.device.destroy_form(self.program.object.shader) };
+    }
 }
 
 struct TranslationReceipts {
@@ -312,7 +333,7 @@ impl SavedStore {
     #[cfg(test)]
     pub(super) fn for_draw_test(store: NativeStore) -> Self {
         Self {
-            store, compute: ComputeIndex::new(), shared: false, refusals: BTreeMap::new(),
+            store, compute: ComputeIndex::new(), conditional: HashMap::new(), shared: false, refusals: BTreeMap::new(),
             compute_refused: BTreeMap::new(), found: pipecache::PipeMap::new(), lax: None,
             misses: None, forms: super::forms::FormService::vulkan(true), translation_receipts: None,
         }
@@ -347,7 +368,7 @@ impl SavedStore {
         let (compute, report) = startup::load_saved_compute(c, loaded)?;
         println!("native store: {} compute programs loaded, {} failed to load", report.loaded, report.failed.len());
         let refusals = read_refusals(input);
-        Ok(SavedStore { store, compute, shared: false, refusals, compute_refused: BTreeMap::new(), found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true), translation_receipts: None })
+        Ok(SavedStore { store, compute, conditional: HashMap::new(), shared: false, refusals, compute_refused: BTreeMap::new(), found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true), translation_receipts: None })
     }
 
     /// Loads the shared store's programs for the keys of save `name` (`shared/saves/<name>.keys`), graphics and
@@ -389,7 +410,7 @@ impl SavedStore {
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let refusals = keys.dispatch.iter().map(|(p, n)| (*p, intern(n))).collect();
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
-        Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true), translation_receipts: None })
+        Ok(SavedStore { store, compute, conditional: HashMap::new(), shared: true, refusals, compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true), translation_receipts: None })
     }
 
     /// Whether a draw waits for its second form (a replay: the census does not depend on compile timing) or is held back while it builds
@@ -527,7 +548,7 @@ impl SavedStore {
         );
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
-        let loaded = SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: Some(MissLog::default()), forms: super::forms::FormService::vulkan(true), translation_receipts: None };
+        let loaded = SavedStore { store, compute, conditional: HashMap::new(), shared: true, refusals: BTreeMap::new(), compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: Some(MissLog::default()), forms: super::forms::FormService::vulkan(true), translation_receipts: None };
         prepare(&loaded)?;
         loaded.set_form_waits(false);
         Ok(loaded)
@@ -564,6 +585,158 @@ fn live_phases_line(total_ms: u64, report: &crate::gpu::native_pass::direct::sto
 /// `overlap_wall` together, and counting both walls would hide this part (it came out zero) instead of naming it.
 fn unattributed_ms(total: u64, key_lists: u64, graphics: u64, compute: u64, overlap_wall: Option<u64>) -> u64 {
     total.saturating_sub(key_lists + overlap_wall.unwrap_or(graphics + compute))
+}
+
+impl SavedStore {
+    /// Startup preparation against the exact ordinary store selection and its
+    /// fixed bindless layout. The current command must later prove the guard.
+    pub(crate) fn prepare_conditional_compute(
+        &mut self,
+        id: ComputeId,
+        lookup: ComputeLookup<'_>,
+        words: &[u32],
+        profile: &DeviceProfile,
+        inputs: &(impl CommandInputs + ?Sized),
+    ) -> Result<bool, &'static str> {
+        let mut program = match lookup {
+            ComputeLookup::Id => self.compute.compute(&id),
+            ComputeLookup::Header(header) => self.compute.compute_by_header(&id, header),
+            ComputeLookup::Specs(specs, addresses) => self.compute.compute_for(&id, specs, addresses),
+        }?;
+        let ordinary = program.object.shader;
+        let facts = self.compute.bound_facts(&id, lookup, ordinary)
+            .ok_or("conditional_shader_ordinary_unproved")?;
+        let spec = tr::Spec::from_words(&facts.spec)
+            .ok_or("conditional_shader_spec_unavailable")?;
+        if !spec.bindless || !program.object.bindless {
+            return Ok(false);
+        }
+        if hash_words(words) != id.cs.get() {
+            return Err("native_shader_code_hash_mismatch");
+        }
+        let code = rdna::decode_native_program(words).map_err(|_| "native_shader_decode_failed")?;
+        let plan = rdna::analysis::analyze_native(&code, spec.user_sgprs, spec.user_base, &tr::spec_seeds(&spec));
+        let Some(prepared) = NativeShaderPreparation::prepare_conditional(profile, &code, &plan, &spec, inputs)
+            .map_err(|err| err.name)?
+        else {
+            return Ok(false);
+        };
+        let shader = &prepared.shader;
+        let key = (id, ordinary);
+        if self.conditional.get(&key).is_some_and(|forms| forms.iter().any(|form| {
+            form.prepared.shader.key == shader.key && form.prepared.guard == prepared.guard
+        })) {
+            return Ok(true);
+        }
+        let (bindings, slots) = conditional_bindings(shader)?;
+        program.bindings = bindings;
+        program.partial_tail = shader.out.partial_tail;
+        program.denorm32_left = crate::gpu::spirv_code::float_check(&shader.out.spirv)?;
+        let (device, handle) = make_conditional_object(profile, shader)?;
+        program.object.shader = handle;
+        self.conditional.entry(key).or_default().push(Arc::new(ConditionalCompute {
+            program, slots, prepared, device,
+        }));
+        Ok(true)
+    }
+
+    /// Read-only frame lookup. On a miss the caller uses the ordinary form.
+    /// Keep the proven inputs pinned and use the selected plan and slots together.
+    pub(crate) fn conditional_compute(
+        &self,
+        id: ComputeId,
+        ordinary: vk::ShaderEXT,
+        inputs: &dyn CommandInputs,
+    ) -> Option<Arc<ConditionalCompute>> {
+        self.conditional.get(&(id, ordinary))?.iter()
+            .find(|entry| entry.prepared.guard.matches(inputs))
+            .cloned()
+    }
+}
+
+fn make_conditional_object(
+    profile: &DeviceProfile,
+    shader: &super::resource::PreparedShader,
+) -> Result<(&'static crate::gpu::native_pass::direct::device::Device, vk::ShaderEXT), &'static str> {
+    use crate::gpu::native_pass::direct::{shaders::create_flags, work};
+    let ctx = crate::gpu::vk::ctx();
+    let device = ctx.direct.as_ref().ok_or("conditional_shader_objects_unavailable")?;
+    let spirv = crate::gpu::spirv_code::module_code_for_objects(&shader.out.spirv);
+    let layout = [super::bindless::set_layout().map_err(|_| "conditional_shader_layout_unavailable")?];
+    let stage = vk::ShaderStageFlags::COMPUTE;
+    let full = shader.spec.lane_identity;
+    let lanes = profile.modes.lowering_profile(&profile.offer, tr::Stage::Compute).subgroup_lanes;
+    if full && (lanes == 0 || lanes != crate::gpu::offer_modes::current().compute_lanes) {
+        return Err("conditional_shader_subgroup_unproved");
+    }
+    let required = if full { lanes } else if ctx.wants_subgroup32(stage) { 32 } else { 0 };
+    let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+        .required_subgroup_size(required);
+    let bytes = unsafe {
+        std::slice::from_raw_parts(spirv.as_ptr().cast::<u8>(), std::mem::size_of_val(spirv.as_ref()))
+    };
+    let mut info = vk::ShaderCreateInfoEXT::default()
+        .stage(stage)
+        .code_type(vk::ShaderCodeTypeEXT::SPIRV)
+        .code(bytes)
+        .name(c"main")
+        .flags(create_flags(stage, full))
+        .set_layouts(&layout)
+        .push_constant_ranges(super::bindless::push_range());
+    if required != 0 {
+        info = info.push_next(&mut subgroup);
+    }
+    match unsafe { work::shader_objects(&device.shaders, &[info], None, work::Site::Direct) } {
+        Ok(handles) if handles.first().is_some_and(|handle| *handle != vk::ShaderEXT::null()) => Ok((device, handles[0])),
+        Ok(handles) | Err((handles, _)) => {
+            for handle in handles.into_iter().filter(|&handle| handle != vk::ShaderEXT::null()) {
+                unsafe { device.destroy_form(handle) };
+            }
+            Err("conditional_shader_object_unavailable")
+        }
+    }
+}
+
+fn conditional_bindings(
+    shader: &super::resource::PreparedShader,
+) -> Result<(Vec<CsBinding>, ComputeSlots), &'static str> {
+    use rdna::analysis::ResKind;
+    let [sgpr, rest @ ..] = shader.out.bindings.as_slice() else {
+        return Err("conditional_shader_binding_unproved");
+    };
+    if !matches!(sgpr.kind, BindingKind::SgprData | BindingKind::SgprUniform) {
+        return Err("conditional_shader_binding_unproved");
+    }
+    let mut slots = ComputeSlots { sgpr: sgpr.binding, res: Vec::new(), watchdog: None, bindings: 0 };
+    for binding in rest {
+        if binding.kind == BindingKind::LodStats {
+            continue;
+        }
+        let index = binding.kind_resource().ok_or("conditional_shader_binding_unproved")?;
+        slots.res.push(super::compute::ResSlot {
+            res: index as u32,
+            binding: binding.binding,
+            spec: *shader.spec.resources.get(index).ok_or("conditional_shader_binding_unproved")?,
+            unsupported: match binding.kind {
+                BindingKind::ImageAlt(_) => Some("image_alt"),
+                BindingKind::CompareSampler(_) => Some("compare_sampler"),
+                _ => None,
+            },
+            mips: matches!(binding.kind, BindingKind::StorageImageMips(_)),
+            address: matches!(binding.kind, BindingKind::Address(_)),
+        });
+    }
+    let bindings = shader.plan.resources.iter().enumerate().map(|(index, resource)| CsBinding {
+        res: index as u32,
+        kind: match resource.kind {
+            ResKind::Buffer | ResKind::Global => BindKind::Buffer,
+            ResKind::Image => BindKind::Image,
+            ResKind::ImageTable => BindKind::ImageTable,
+            ResKind::Sampler => BindKind::Sampler,
+        },
+        writes: resource.written,
+    }).collect();
+    Ok((bindings, slots))
 }
 
 impl ComputeStore for SavedStore {
@@ -972,6 +1145,199 @@ impl SavedStore {
 mod tests {
     use super::*;
     use crate::gpu::native_frame::compute::{ComputeSpec, refusal};
+
+    fn conditional_test_spec(
+        code: &[rdna::Inst],
+        regs: ComputeRegs,
+    ) -> (rdna::analysis::Plan, tr::Spec) {
+        use rdna::analysis::ResKind;
+        let mut spec = crate::gpu::native_pass::direct::store::compute::native_spec(&regs, true, Vec::new());
+        spec.bindless = true;
+        spec.addresses = true;
+        spec.sgpr_ubo = 0;
+        let plan = rdna::analysis::analyze_native(&code, spec.user_sgprs, spec.user_base, &tr::spec_seeds(&spec));
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let compare_images: HashSet<_> = code.iter().filter(|inst| {
+            inst.base_name().is_some_and(|name| name.starts_with("image_gather4_c") || name.starts_with("image_sample_c"))
+        }).map(|inst| plan.inst_res[&inst.pc].0).collect();
+        spec.resources = plan.resources.iter().enumerate().map(|(index, resource)| match resource.kind {
+            ResKind::Global => tr::ResSpec::Global,
+            ResKind::Buffer => tr::ResSpec::Buffer { format: 5, dst_sel: 0xfac },
+            ResKind::Sampler => tr::ResSpec::Sampler,
+            ResKind::Image => {
+                let depth = compare_images.contains(&index);
+                tr::ResSpec::Image {
+                    dim: if depth { tr::ImageDim::D2Array } else { tr::ImageDim::D2 },
+                    class: tr::NumClass::Float,
+                    depth,
+                }
+            }
+            _ => panic!("unexpected test resource"),
+        }).collect();
+        (plan, spec)
+    }
+
+    #[test]
+    fn w4_conditional_recorded_shadow_programs() {
+        use super::super::file_host::Save;
+        use super::super::native_shader::DispatchInputEvidence;
+        use super::super::resource::{BindingBackend, ShaderBackend};
+        use super::super::savefmt::{BLOCK, GimgMeta, read_gimg};
+        use crate::gpu::native_pass::direct::capture::{MemRead, saved_header_with};
+        use crate::gpu::native_pass::direct::store::compute::ComputeCapture;
+        use crate::gpu::offer::{Offer, Report};
+        use crate::gpu::{offer_modes, spirv_code::FloatFacts};
+        use rspirv::spirv::Op;
+
+        let mut report = Report::everything();
+        report.limits.subgroup_supported_stages = vk::ShaderStageFlags::empty();
+        report.limits.subgroup_supported_operations = vk::SubgroupFeatureFlags::empty();
+        report.features.maximal_reconvergence = false;
+        let offer = Offer::from_report(report);
+        let float = FloatFacts {
+            snz: 7, preserve: 7, flush: 7, rte: 7, rtz: 7, shader: 31, ..FloatFacts::NONE
+        };
+        let profile = DeviceProfile {
+            modes: offer_modes::modes(&offer, &float),
+            offer,
+            enabled: vec![1].into(),
+            upscaler: Default::default(),
+            shaders: ShaderBackend::Pipelines,
+            bindings: BindingBackend::Indexed,
+        };
+        let saves = PathBuf::from(std::env::var_os("RPERF_JOINED_SAVES").expect("path to the capture directory"));
+        struct SavedRead<F>(F);
+        impl<F: Fn(u64, usize) -> Option<Vec<u8>>> MemRead for SavedRead<F> {
+            fn read(&mut self, address: u64, out: &mut [u8]) -> Option<()> {
+                out.copy_from_slice(&(self.0)(address, out.len())?);
+                Some(())
+            }
+        }
+        for (name, address, header, length, expected_hash, active) in [
+            ("title-0e11cdec", 0x1008898d00, 0x1008899500, 0x7e0, 0x47d03bf597a82414, false),
+            ("1-1-v1-0e11cdec", 0x1008899800, 0x1008899f00, 0x690, 0x672e9d01066597dc, true),
+        ] {
+            let dir = saves.join(name);
+            let save = Save::open(&dir).unwrap();
+            let blocks = save.frame_blocks(3).unwrap();
+            let read = |va: u64, len: usize| {
+                let base = va & !(BLOCK - 1);
+                let start = (va - base) as usize;
+                let block = save.raw_block(*blocks.get(&base)?).ok()?;
+                Some(block.get(start..start + len)?.to_vec())
+            };
+            let captured = |address, header, length| {
+                let header_bytes = saved_header_with(header, super::super::compute::REG_PGM_LO, &mut SavedRead(&read)).unwrap();
+                let words = read(address, length).unwrap().chunks_exact(4)
+                    .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect::<Vec<_>>();
+                ComputeCapture::new(header_bytes, &words, 0).unwrap()
+            };
+            let mask = captured(address, header, length);
+            assert_eq!(mask.code_hash, expected_hash);
+            let code = rdna::decode_native_program(&mask.code).unwrap();
+            let (plan, spec) = conditional_test_spec(&code, ComputeRegs::read(&mask.header).unwrap());
+            let depth = code.iter().find(|inst| inst.base_name() == Some("image_load")).unwrap();
+            let depth_resource = plan.inst_res[&depth.pc].0;
+            let record = save.meta.gimg[3].as_ref().unwrap();
+            let scenes = GimgMeta {
+                bytes: record.bytes,
+                recs: record.recs.iter().filter(|entry| entry.base == 0x10c7880000 && entry.vkformat == 100).cloned().collect(),
+            };
+            let texels = read_gimg(&dir, 3, &scenes).unwrap();
+            let [scene] = texels.as_slice() else { panic!("one scene depth image") };
+            let scene_zero = scene.data.iter().all(|&byte| byte == 0);
+            assert_eq!(scene_zero, !active);
+            let unknown_image = |_, _, _| None;
+            let use_image = |pc, resource, component| {
+                (scene_zero && (pc, resource, component) == (depth.pc, depth_resource, 0)).then_some(0)
+            };
+            let unknown_scalar = |_: &rdna::analysis::ScalarLoad, _| None;
+            let evidence = DispatchInputEvidence { user: &[], plan: &plan, scalar: &unknown_scalar, image: &use_image };
+            let ordinary = NativeShaderPreparation::prepare_decoded(&profile, &code, Arc::new(plan.clone()), spec.clone());
+            let ordinary = ordinary.unwrap_or_else(|err| panic!("{name}: {err}"));
+            let count = |shader: &super::super::resource::PreparedShader, op| {
+                rspirv::dr::load_words(&shader.out.spirv).unwrap().all_inst_iter()
+                    .filter(|inst| inst.class.opcode == op).count()
+            };
+            if active {
+                assert!(count(&ordinary, Op::ImageSampleDrefExplicitLod) > 0);
+            } else {
+                assert!(count(&ordinary, Op::ImageDrefGather) > 0);
+            }
+            let variant = NativeShaderPreparation::prepare_conditional(&profile, &code, &plan, &spec, &evidence).unwrap();
+            if active {
+                assert!(variant.is_none());
+            } else {
+                let variant = variant.expect("zero scene-depth branch");
+                assert!(variant.guard.required_inputs().eq([rdna::native_lowering::CommandInput::Image {
+                    pc: depth.pc, resource: depth_resource, component: 0,
+                }]));
+                assert!(variant.guard.matches(&evidence));
+                assert!(!variant.guard.matches(&DispatchInputEvidence { image: &unknown_image, ..evidence }));
+                assert!(!variant.guard.matches(&DispatchInputEvidence { image: &|_, _, _| Some(0.25f32.to_bits()), ..evidence }));
+                assert_eq!(count(&variant.shader, Op::ImageDrefGather), 0);
+                assert_eq!(count(&variant.shader, Op::ImageFetch), 1);
+                assert_eq!(count(&variant.shader, Op::ImageWrite), 1);
+                let (_, slots) = conditional_bindings(&variant.shader).unwrap();
+                assert!(slots.res.iter().all(|slot| slot.spec != tr::ResSpec::Sampler));
+            }
+
+            // The companion has its own program and image lookups in both
+            // captures. The mask's scene proof cannot stand in for its inputs.
+            let companion = captured(0x100889a200, 0x100889a700, 0x480);
+            assert_eq!(companion.code_hash, 0x07c787a8fdccbcae);
+            let code = rdna::decode_native_program(&companion.code).unwrap();
+            let (plan, spec) = conditional_test_spec(&code, ComputeRegs::read(&companion.header).unwrap());
+            let comparisons: Vec<_> = code.iter()
+                .filter(|inst| inst.base_name() == Some("image_sample_c_lz"))
+                .map(|inst| plan.inst_res[&inst.pc])
+                .collect();
+            let [first, second] = comparisons.as_slice() else { panic!("two companion comparisons") };
+            assert_eq!(first, second);
+            assert!(first.1.is_some());
+            assert!(plan.resources.iter().any(|resource| resource.kind == rdna::analysis::ResKind::Buffer && resource.written));
+            assert!(rdna::native_lowering::prove_image_accesses(&code, &plan, &spec,
+                &DispatchInputEvidence { user: &[], plan: &plan, scalar: &unknown_scalar, image: &unknown_image },
+            ).is_none());
+        }
+    }
+
+    #[test]
+    fn w4_conditional_scalar_evidence_keeps_the_other_comparison() {
+        use super::super::native_shader::DispatchInputEvidence;
+        let words = [
+            0xf400_0400, 0xfa00_0000, // s_load_dword s16, s[0:1], 0
+            0xbf8c_c07f, 0xbf06_0210, // s_waitcnt; s_cmp_eq_u32 s16, s2
+            0xbf85_0002, // s_cbranch_scc1 over the first gather
+            0xf120_0128, 0x0061_0004, // image_gather4_c, s[4:11], s[12:15]
+            0xbf06_8003, 0xbf85_0002, // an unknown user word can skip the second gather
+            0xf120_0128, 0x0061_0004, // same comparison pair reachable on the other branch
+            0xbf81_0000,
+        ];
+        let code = rdna::decode_native_program(&words).unwrap();
+        let (plan, spec) = conditional_test_spec(&code, ComputeRegs {
+            rsrc1: 0, rsrc2: 16 << 1, num_thread: [8, 8, 1],
+        });
+        let evidence = |scalar| DispatchInputEvidence {
+            user: &[0, 0, 7], plan: &plan, scalar, image: &|_, _, _| None,
+        };
+        let exact = |load: &rdna::analysis::ScalarLoad, word| (load.offset == 0 && word == 0).then_some(7);
+        let inputs = evidence(&exact);
+        let variant = rdna::native_lowering::prove_image_accesses(&code, &plan, &spec, &inputs).unwrap();
+        assert!(variant.guard.required_inputs().eq([
+            rdna::native_lowering::CommandInput::Scalar { load: 0, word: 0 },
+            rdna::native_lowering::CommandInput::User(2),
+        ]));
+        assert!(variant.guard.matches(&inputs));
+        assert!(!variant.guard.matches(&evidence(&|_, _| Some(8))));
+        assert!(!variant.guard.matches(&evidence(&|_, _| None)));
+        assert!(variant.guard.matches(&DispatchInputEvidence {
+            user: &[0, 0, 8], scalar: &|_, _| Some(8), ..inputs
+        }));
+        assert!(!variant.plan.inst_res.contains_key(&20));
+        assert_eq!(variant.plan.inst_res.get(&36), plan.inst_res.get(&36));
+        assert!(variant.plan.inst_res[&36].1.is_some());
+    }
 
     #[test]
     fn distinct_live_graphics_routes_get_distinct_miss_receipts() {

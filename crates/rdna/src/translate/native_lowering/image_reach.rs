@@ -25,6 +25,52 @@ pub trait CommandInputs {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommandInput {
+    User(u16),
+    Scalar {
+        load: usize,
+        word: u32,
+    },
+    Image {
+        pc: u32,
+        resource: usize,
+        component: u32,
+    },
+}
+
+/// The predicates used to remove branches. Indices belong to the ordinary
+/// plan. Validate them against fresh, ordered evidence on each use.
+#[derive(PartialEq, Eq)]
+pub struct ImageAccessGuard {
+    tests: Vec<(Comparison, bool)>,
+}
+
+impl ImageAccessGuard {
+    pub fn required_inputs(&self) -> impl Iterator<Item = CommandInput> + '_ {
+        self.tests
+            .iter()
+            .flat_map(|(test, _)| [test.a, test.b])
+            .filter_map(|word| match word {
+                Word::Input(input) => Some(input),
+                Word::Constant(_) => None,
+            })
+    }
+
+    pub fn matches(&self, inputs: &(impl CommandInputs + ?Sized)) -> bool {
+        self.tests
+            .iter()
+            .all(|&(test, expected)| test.eval(inputs) == Some(expected))
+    }
+}
+
+pub struct ImageAccessVariant {
+    pub code: Vec<Inst>,
+    pub plan: Plan,
+    pub spec: Spec,
+    pub guard: ImageAccessGuard,
+}
+
 /// Returns a smaller program and its own resource plan. A normal prepared
 /// shader is still required for commands whose current facts do not prove
 /// the same branches. No input values are substituted in the shader.
@@ -34,8 +80,20 @@ pub fn specialize_image_accesses(
     spec: &Spec,
     inputs: &impl CommandInputs,
 ) -> Option<(Vec<Inst>, Plan, Spec)> {
+    let variant = prove_image_accesses(code, plan, spec, inputs)?;
+    Some((variant.code, variant.plan, variant.spec))
+}
+
+pub fn prove_image_accesses(
+    code: &[Inst],
+    plan: &Plan,
+    spec: &Spec,
+    inputs: &(impl CommandInputs + ?Sized),
+) -> Option<ImageAccessVariant> {
     if code.is_empty()
         || spec.stage != Stage::Compute
+        || spec.cs_rsrc2 & translate::tess::RSRC2_HULL != 0
+        || spec.batched
         || spec.gpu_loads != 0
         || spec.gpu_res != 0
         || spec.sg_waves
@@ -53,40 +111,49 @@ pub fn specialize_image_accesses(
         return None;
     }
 
-    let mut s = [None; 128];
+    let mut s = [None; 106];
     for word in 0..spec.user_sgprs {
-        *s.get_mut(usize::from(spec.user_base.checked_add(word)?))? = inputs.user_word(word);
+        *s.get_mut(usize::from(spec.user_base.checked_add(word)?))? =
+            Some(Word::Input(CommandInput::User(word)));
     }
     let mut values = Values {
         s,
         v: [None; 256],
-        exec_empty: false,
+        exec_empty: None,
         scc: None,
     };
     let mut folded = Vec::new();
+    let mut tests = Vec::new();
     let mut index = 0;
     while let Some(inst) = code.get(index) {
         if inst.is_endpgm() {
             break;
         }
         if let Some(target) = inst.branch_target() {
-            let taken = match inst.base_name()? {
-                "s_branch" => true,
-                "s_cbranch_execz" if values.exec_empty => true,
-                "s_cbranch_execnz" if values.exec_empty => false,
-                "s_cbranch_scc0" => match values.scc {
-                    Some(value) => !value,
-                    None => break,
-                },
-                "s_cbranch_scc1" => match values.scc {
-                    Some(value) => value,
-                    None => break,
-                },
-                _ => break,
-            };
-            if inst.base_name() != Some("s_branch") {
+            let name = inst.base_name()?;
+            let taken = if name == "s_branch" {
+                true
+            } else {
+                let (test, expected, taken) = match name {
+                    "s_cbranch_execz" | "s_cbranch_execnz" => {
+                        let Some(test) = values.exec_empty else { break };
+                        (test, false, name == "s_cbranch_execz")
+                    }
+                    "s_cbranch_scc0" | "s_cbranch_scc1" => {
+                        let Some(test) = values.scc else { break };
+                        let Some(value) = test.eval(inputs) else {
+                            break;
+                        };
+                        (test, value, value == (name == "s_cbranch_scc1"))
+                    }
+                    _ => break,
+                };
+                if !tests.contains(&(test, expected)) {
+                    tests.push((test, expected));
+                }
                 folded.push((index, taken));
-            }
+                taken
+            };
             if taken {
                 index = code.binary_search_by_key(&target, |inst| inst.pc).ok()?;
                 continue;
@@ -162,33 +229,73 @@ pub fn specialize_image_accesses(
             spec.resources.get(old).cloned()
         })
         .collect::<Option<_>>()?;
-    Some((program, plan_out, spec_out))
+    Some(ImageAccessVariant {
+        code: program,
+        plan: plan_out,
+        spec: spec_out,
+        guard: ImageAccessGuard { tests },
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Word {
+    Constant(u32),
+    Input(CommandInput),
+}
+
+impl Word {
+    fn eval(self, inputs: &(impl CommandInputs + ?Sized)) -> Option<u32> {
+        match self {
+            Self::Constant(value) => Some(value),
+            Self::Input(CommandInput::User(word)) => inputs.user_word(word),
+            Self::Input(CommandInput::Scalar { load, word }) => inputs.scalar_word(load, word),
+            Self::Input(CommandInput::Image {
+                pc,
+                resource,
+                component,
+            }) => inputs.uniform_image_load(pc, resource, component),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Comparison {
+    op: &'static str,
+    a: Word,
+    b: Word,
+}
+
+impl Comparison {
+    fn eval(self, inputs: &(impl CommandInputs + ?Sized)) -> Option<bool> {
+        compare(self.op, self.a.eval(inputs)?, self.b.eval(inputs)?)
+    }
 }
 
 struct Values {
-    s: [Option<u32>; 128],
-    v: [Option<u32>; 256],
-    exec_empty: bool,
-    scc: Option<bool>,
+    s: [Option<Word>; 106],
+    v: [Option<Word>; 256],
+    // The compare that is known false and emptied EXEC.
+    exec_empty: Option<Comparison>,
+    scc: Option<Comparison>,
 }
 
 impl Values {
-    fn read(&self, inst: &Inst, operand: u16) -> Option<u32> {
+    fn read(&self, inst: &Inst, operand: u16) -> Option<Word> {
         match operand {
             // Special scalar registers are not ordinary user words.
             0..=105 => self.s[usize::from(operand)],
-            128..=192 => Some(u32::from(operand - 128)),
-            193..=208 => Some(0u32.wrapping_sub(u32::from(operand - 192))),
-            240..=247 => Some(
+            128..=192 => Some(Word::Constant(u32::from(operand - 128))),
+            193..=208 => Some(Word::Constant(0u32.wrapping_sub(u32::from(operand - 192)))),
+            240..=247 => Some(Word::Constant(
                 [0.5f32, -0.5, 1., -1., 2., -2., 4., -4.][usize::from(operand - 240)].to_bits(),
-            ),
-            255 => inst.lit,
+            )),
+            255 => inst.lit.map(Word::Constant),
             256..=511 => self.v[usize::from(operand - 256)],
             _ => None,
         }
     }
 
-    fn step(&mut self, inst: &Inst, plan: &Plan, inputs: &impl CommandInputs) -> bool {
+    fn step(&mut self, inst: &Inst, plan: &Plan, inputs: &(impl CommandInputs + ?Sized)) -> bool {
         let Some(name) = inst.base_name() else {
             return false;
         };
@@ -201,7 +308,8 @@ impl Values {
                 self.scc = self
                     .read(inst, inst.ssrc0())
                     .zip(self.read(inst, inst.ssrc1()))
-                    .and_then(|(a, b)| compare(name.strip_prefix("s_cmp_")?, a, b));
+                    .zip(name.strip_prefix("s_cmp_"))
+                    .map(|((a, b), op)| Comparison { op, a, b });
             }
             (Enc::Smem, name) if name.starts_with("s_load_dword") => {
                 let Some(load) = plan.inst_load.get(&inst.pc).copied() else {
@@ -209,39 +317,46 @@ impl Values {
                 };
                 let first = usize::from(inst.sdst());
                 let words = plan.loads[load].dwords;
-                let Some(dst) = self.s.get_mut(first..first + words as usize) else {
-                    return false;
-                };
-                // VCC is overwritten by SMEM in some shaders. EXEC is not a
-                // legal ordinary load destination for this proof.
-                if first + dst.len() > usize::from(crate::OP_EXEC_LO) {
+                let end = first + words as usize;
+                // Some loads also replace VCC. We track only ordinary SGPRs.
+                if end > usize::from(crate::OP_EXEC_LO) {
                     return false;
                 }
-                for (word, dst) in dst.iter_mut().enumerate() {
-                    *dst = inputs.scalar_word(load, word as u32);
+                for register in first..end.min(self.s.len()) {
+                    self.s[register] = Some(Word::Input(CommandInput::Scalar {
+                        load,
+                        word: (register - first) as u32,
+                    }));
                 }
             }
             (Enc::Vop1, "v_mov_b32") if inst.ext == Ext::None => {
-                if !self.exec_empty {
+                if self.exec_empty.is_none() {
                     self.v[usize::from(inst.vdst())] = self.read(inst, inst.src(0));
                 }
             }
             (Enc::Vop3, "v_lshl_add_u32") => {
-                if !self.exec_empty {
+                if self.exec_empty.is_none() {
                     self.v[usize::from(inst.vdst())] = None;
                 }
             }
             (Enc::Vopc, name) if inst.ext == Ext::None && name.starts_with("v_cmpx_") => {
-                let value = self
-                    .read(inst, inst.src(0))
-                    .zip(self.read(inst, inst.src(1)))
-                    .and_then(|(a, b)| compare(name.strip_prefix("v_cmpx_")?, a, b));
-                if value != Some(false) && !self.exec_empty {
-                    // A lane-dependent mask could make subsequent writes
-                    // conditional, so stop before borrowing any lane facts.
-                    return false;
+                if self.exec_empty.is_none() {
+                    let Some((a, b)) = self
+                        .read(inst, inst.src(0))
+                        .zip(self.read(inst, inst.src(1)))
+                    else {
+                        return false;
+                    };
+                    let test = Comparison {
+                        op: &name["v_cmpx_".len()..],
+                        a,
+                        b,
+                    };
+                    if test.eval(inputs) != Some(false) {
+                        return false;
+                    }
+                    self.exec_empty = Some(test);
                 }
-                self.exec_empty = true;
             }
             (Enc::Mimg, "image_load" | "image_load_mip")
                 if !inst.mimg_d16() && inst.w0 & (1 << 16) == 0 =>
@@ -254,14 +369,18 @@ impl Values {
                 {
                     return false;
                 }
-                if !self.exec_empty {
+                if self.exec_empty.is_none() {
                     let mut dst = usize::from(inst.vdst());
                     for component in 0..4 {
                         if inst.mimg_dmask() & (1 << component) != 0 {
                             let Some(word) = self.v.get_mut(dst) else {
                                 return false;
                             };
-                            *word = inputs.uniform_image_load(inst.pc, resource, component);
+                            *word = Some(Word::Input(CommandInput::Image {
+                                pc: inst.pc,
+                                resource,
+                                component,
+                            }));
                             dst += 1;
                         }
                     }

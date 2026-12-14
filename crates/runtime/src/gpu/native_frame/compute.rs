@@ -10045,6 +10045,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         match (fill_shape, filled) {
             (_, Some(proof)) => match proof {
                 Ok(f) => {
+                    // The game's DB_DEPTH_CLEAR and DB_STENCIL_CLEAR as the command processor holds them at this dispatch: an HTILE word of this
+                    // fill is the fast-clear word of that value (`metaclear::ClearRegs`). Two register reads.
+                    let clear_regs = super::metaclear::ClearRegs::of(regs);
                     // A target that binds this memory as its DCC or HTILE may be cleared by the word (`metaclear.rs`); the
                     // word need not be one repeated byte for that (an HTILE clear word is not).
                     let uniform = if let Some((at, scope)) = trace.seal_scope() {
@@ -10067,10 +10070,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             // version. Invalidate older copies without granting clear contents.
                             cx.images.memory_written(f.range);
                         } else {
-                            cx.images.dispatch_fill(&mut cx.io, f.range, f.word, uniform, receipt);
+                            cx.images.dispatch_fill(&mut cx.io, f.range, f.word, uniform, receipt, clear_regs);
                         }
                     } else if !self.live {
-                        cx.images.meta_filled(f.range, f.word);
+                        cx.images.meta_filled_with(f.range, f.word, clear_regs);
                         if let Some(byte) = uniform { cx.images.memory_filled(&mut cx.io, f.range, byte); }
                     }
                     if uniform.is_none() {

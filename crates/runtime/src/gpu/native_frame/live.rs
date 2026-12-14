@@ -2232,7 +2232,11 @@ impl SpineRecorder {
                 cells.push_piece((ticket, home, layer.ok_or("write_image_stamp_unproven")?))?;
             }
         }
-        let op = store.publish_claims(writes, validation, ids)?;
+        // H1: the store's old bytes that no GPU write and no pending CP effect of any queue speaks for are the CPU's (`adopt_old_contents`). The
+        // spine answers the pending CP effects for this queue's slot; the deferred completion-thread caller has no slot and passes none.
+        let spine = &self.spine;
+        let slot = self.slot;
+        let op = store.publish_claims_with(writes, validation, ids, Some(&|start, end| spine.gpu_read_hits_cp_effect(slot, start, end)))?;
         self.mark_published(op, &claims);
         for &(ticket, home, layer) in cells.iter() {
             let r = ticket.binding.range;
@@ -3946,6 +3950,9 @@ pub enum Link {
     /// A GPU read the resource history refused because this command's refused or unrun write blocks the bytes: the blocker's command (queue,
     /// command number, packet), found in the ring's command index. The history named it exactly, so it is no candidate.
     Blocker { queue: u32, seq: u64, packet: u64 },
+    /// A `texture_dcc` hole of a texture made `DccStart::ProducerBooked`: the command that booked (refused or skipped) the texture's metadata, which
+    /// the texture waited on when it was made (`ImageStore::texture_booker`), found in the ring's command index. The texture's hole is derived from it.
+    Booker { queue: u32, seq: u64, packet: u64 },
 }
 
 // Preserve the storage budget of the largest existing variant (the range read and its tag).
@@ -4010,6 +4017,12 @@ fn is_reader(n: &str) -> bool {
     is_image_reader(n) || is_memory_reader(n)
 }
 
+/// Whether the chain goes on past this booking: a reader's name (`is_reader`), or a `texture_dcc` hole that names its booked writer
+/// (`Link::Booker`). A `texture_dcc` hole with no known writer is a root under its name.
+fn follows_a_writer(r: &Refused) -> bool {
+    is_reader(r.name) || matches!(r.writer, Some(Link::Booker { .. }))
+}
+
 fn is_image_reader(n: &str) -> bool {
     n == hole::READ_BEFORE_WRITE || n == hole::IMAGE_CONTENTS_UNPROVEN || n == super::images::name::CARRY_INCOMPLETE || n == super::images::name::TEXTURE_VIEW_UNFILLED
 }
@@ -4060,6 +4073,11 @@ impl End {
 pub struct Walk {
     pub steps: Vec<Refused>,
     pub end: End,
+}
+
+/// A command's key in the ledger and the images' books (`At::cmd`): the queue's low 16 bits and the command number.
+fn command_key(queue: u32, seq: u64) -> u64 {
+    (u64::from(queue & 0xFFFF) << super::compute::CMD_SEQ_BITS) | (seq & ((1 << super::compute::CMD_SEQ_BITS) - 1))
 }
 
 /// The queue id a CP operation's ring entry carries (not a game queue).
@@ -4238,6 +4256,8 @@ pub struct RefusedRing {
     /// it (`Link::Blocker`). Bounded by `COMMAND_INDEX_CAP`: the oldest goes first (`command_order`).
     by_command: std::collections::HashMap<(u32, u64, u64), Refused>,
     command_order: std::collections::VecDeque<(u32, u64, u64)>,
+    /// The same commands by the ledger's command key (`At::cmd`), for a texture that names its booker by that key (`Link::Booker`). Same bound.
+    by_key: std::collections::HashMap<u64, (u32, u64, u64)>,
     next_id: u64,
     img_dropped: u64,
     census: Option<Box<refusal_census::Census>>,
@@ -4316,12 +4336,30 @@ impl RefusedRing {
             return;
         }
         let key = (r.queue, r.seq, r.packet);
+        self.by_key.insert(command_key(r.queue, r.seq), key);
         if self.by_command.insert(key, r).is_none() {
             if self.command_order.len() >= COMMAND_INDEX_CAP && let Some(oldest) = self.command_order.pop_front() {
                 self.by_command.remove(&oldest);
+                let oldest_key = command_key(oldest.0, oldest.1);
+                if self.by_key.get(&oldest_key) == Some(&oldest) {
+                    self.by_key.remove(&oldest_key);
+                }
             }
             self.command_order.push_back(key);
         }
+    }
+
+    /// The link of a texture's hole to the command the ledger key `cmd` names, when the ring holds that command's booking. None: the CP (no
+    /// command number), a command the ring never booked or no longer holds, or the command that raised the hole itself (`own`, no cycle).
+    fn booker_link(&self, cmd: u64, own: Option<(u32, u64)>) -> Option<Link> {
+        if cmd == u64::MAX {
+            return None;
+        }
+        let &(queue, seq, packet) = self.by_key.get(&cmd)?;
+        if own == Some((queue, seq)) || !self.by_command.contains_key(&(queue, seq, packet)) {
+            return None;
+        }
+        Some(Link::Booker { queue, seq, packet })
     }
 
     /// A booking left the book of surfaces for a newer booking or a cap: kept, by booking number, when a booked reader's link names it.
@@ -4486,7 +4524,7 @@ impl RefusedRing {
                 self.by_rseq.get(&rs).copied().ok_or(End::Evicted)
             }
             Some(Link::Rseq(rs) | Link::Unknown(Some(rs)) | Link::RangeCandidate { rseq: rs, .. }) => self.by_rseq.get(&rs).copied().ok_or(End::Evicted),
-            Some(Link::Blocker { queue, seq, packet }) => {
+            Some(Link::Blocker { queue, seq, packet } | Link::Booker { queue, seq, packet }) => {
                 self.by_command.get(&(queue, seq, packet)).copied().ok_or(End::BlockerUnbooked { queue, seq, packet })
             }
             Some(Link::Image { base, id } | Link::ImageOverlapCandidate(ImageOverlapCandidate { base, id, .. })) => {
@@ -4507,7 +4545,7 @@ impl RefusedRing {
         let same = |a: &Refused, b: &Refused| a.id == b.id && a.slot == b.slot && a.queue == b.queue && a.seq == b.seq && a.packet == b.packet && a.name == b.name;
         let end = loop {
             let cur = steps[steps.len() - 1];
-            if !is_reader(cur.name) {
+            if !follows_a_writer(&cur) {
                 break End::Root;
             }
             if steps.len() > MAX_CHAIN {
@@ -5141,7 +5179,10 @@ impl LiveShared {
                 ring.clear_written(w);
             }
         }
-        self.book_ring(fed, input, (texture_memory, owners, issue_latest), t, attempts, slot, at, command, first, fallback, refused);
+        // A `texture_dcc` hole of a texture made `ProducerBooked` is derived from the command that booked its metadata: the image store keeps that
+        // command's key by the texture's base (`dcc_booked_by`). One lock and one map lookup per such refusal, none otherwise.
+        let booker = first.filter(|f| refused && f.name == super::images::name::TEXTURE_DCC).and_then(|f| self.lock_images().0.texture_booker(f.addr));
+        self.book_ring(fed, input, (texture_memory, owners, issue_latest), t, attempts, slot, at, command, first, fallback, refused, booker);
     }
 
     /// Tells the game side what the call wrote or was booked to write: the ranges and images its skipped commands would have written, a write
@@ -5183,7 +5224,7 @@ impl LiveShared {
     /// The booking of `book_command` once the call's notes are published (`input`: a range lookup or a gap,
     /// `t`: the clock of a reader's look).
     #[allow(clippy::too_many_arguments)]
-    fn book_ring(&self, fed: Option<Fed2>, input: Option<Link>, (texture_memory, owners, issue_latest): (Option<TextureMemoryReceipt>, Option<ReadOwners>, Option<super::issue::seam::LiveLatest>), t: Option<std::time::Instant>, attempts: &[Span], slot: usize, at: Option<&At>, command: refusal_census::Command, first: Option<First>, fallback: &'static str, refused: bool) {
+    fn book_ring(&self, fed: Option<Fed2>, input: Option<Link>, (texture_memory, owners, issue_latest): (Option<TextureMemoryReceipt>, Option<ReadOwners>, Option<super::issue::seam::LiveLatest>), t: Option<std::time::Instant>, attempts: &[Span], slot: usize, at: Option<&At>, command: refusal_census::Command, first: Option<First>, fallback: &'static str, refused: bool, booker: Option<u64>) {
         let booked = fed.is_some() || (refused && !attempts.is_empty());
         let observe = refused && self.refusal_census;
         if !booked && !observe {
@@ -5230,6 +5271,10 @@ impl LiveShared {
             } else {
                 input
             };
+        }
+        // (The texture's hole names its booked writer when the ring holds that command: derived from it, no longer a root.)
+        if r.writer.is_none() && r.name == super::images::name::TEXTURE_DCC && let Some(cmd) = booker {
+            r.writer = ring.booker_link(cmd, at.map(|a| (a.queue, a.seq)));
         }
         if observe {
             refusal_census::observe(&mut ring, booked, command, &mut r);
@@ -5378,7 +5423,7 @@ impl LiveShared {
         let mut delta = Unrun { cmd: Unrun::NO_CMD, ..Unrun::default() };
         delta.note(dst);
         let fed = self.publish_into(&mut b, &delta, slot, spine, None);
-        self.book_ring(fed, None, (None, None, None), None, &[], slot, None, refusal_census::Command::Cp, None, refusal_census::COPY_OF_UNRUN_SOURCE, true);
+        self.book_ring(fed, None, (None, None, None), None, &[], slot, None, refusal_census::Command::Cp, None, refusal_census::COPY_OF_UNRUN_SOURCE, true, None);
         false
     }
 
@@ -5976,11 +6021,14 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.color_word_partner(regs)
     }
 
-    fn dispatch_fill(&mut self, io: &mut Io<'_>, r: GuestRange, word: u32, byte: Option<u8>, receipt: Option<RecordedFill>) {
+    fn dispatch_fill(
+        &mut self, io: &mut Io<'_>, r: GuestRange, word: u32, byte: Option<u8>, receipt: Option<RecordedFill>,
+        regs: Option<super::metaclear::ClearRegs>,
+    ) {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);
         let receipt = receipt.filter(|f| f.point.slot == self.slot && f.at.cmd() == self.cmd);
-        g.0.dispatch_fill(io, r, word, byte, receipt);
+        g.0.dispatch_fill(io, r, word, byte, receipt, regs);
     }
 
     fn memory_filled(&mut self, io: &mut Io<'_>, r: GuestRange, byte: u8) {
@@ -5991,6 +6039,14 @@ impl ImageStore for LockedImages {
 
     fn meta_filled(&mut self, r: GuestRange, word: u32) {
         self.shared.lock_images().0.meta_filled(r, word)
+    }
+
+    fn meta_filled_with(&mut self, r: GuestRange, word: u32, regs: Option<super::metaclear::ClearRegs>) {
+        self.shared.lock_images().0.meta_filled_with(r, word, regs)
+    }
+
+    fn texture_booker(&self, base: u64) -> Option<u64> {
+        self.shared.lock_images().0.texture_booker(base)
     }
 
     fn note_fill(&mut self, line: String) {
@@ -7353,6 +7409,10 @@ impl LiveCp for LiveQueue {
     }
 
     fn fill(&self, at: At, dst: u64, value: u32, bytes: u64) -> Result<(), &'static str> {
+        self.fill_with(at, dst, value, bytes, None)
+    }
+
+    fn fill_with(&self, at: At, dst: u64, value: u32, bytes: u64, regs: Option<super::metaclear::ClearRegs>) -> Result<(), &'static str> {
         let d = GuestRange { base: dst, len: bytes };
         self.void_fills(&[d]);
         let mapping = crate::mem::MAP_GEN.load(Ordering::Acquire);
@@ -7366,7 +7426,8 @@ impl LiveCp for LiveQueue {
             self.shared.cut_fresh();
             // ALIAS-07b: the DMA fill's word over a depth target's HTILE (`void_fills` reported the write first).
             if bytes != 0 {
-                self.shared.lock_images().0.meta_filled(d, value);
+                // The registers are the DMA packet's own (`Executor::dma_fill_regs`), never a later draw's.
+                self.shared.lock_images().0.meta_filled_with(d, value, regs);
                 self.shared.book.replace_arguments(self.slot, &[d], mapping);
             }
         }
@@ -7987,6 +8048,10 @@ impl Host for GuardHost {
     fn wr64(&self, a: u64, v: u64) {
         self.inner.wr64(a, v)
     }
+    fn note_clear_regs(&self, regs: Option<super::metaclear::ClearRegs>) {
+        self.inner.note_clear_regs(regs)
+    }
+
     fn fill32(&self, a: u64, v: u32, dwords: u64) {
         self.inner.fill32(a, v, dwords)
     }
@@ -8470,6 +8535,7 @@ pub fn stop_line(site: u64, start: u64, len: u64, wait: &Wait, ring: &RefusedRin
         match r.writer {
             Some(Link::ImageOverlapCandidate(_)) => text.push_str(" writer_evidence=image_overlap_candidate"),
             Some(Link::Blocker { queue, seq, packet }) => text.push_str(&format!(" writer_evidence=history_blocker blocker=q{queue}#{seq}@{packet:#x}")),
+            Some(Link::Booker { queue, seq, packet }) => text.push_str(&format!(" writer_evidence=dcc_booker booker=q{queue}#{seq}@{packet:#x}")),
             Some(Link::RangeCandidate { range, .. }) => text.push_str(&format!(" read={:#x}+{:#x} writer_evidence=range_candidate", range.base, range.len)),
             _ => {}
         }
@@ -10840,6 +10906,160 @@ mod tests {
         assert_eq!(rec.publish_resource_writes(&mut writes, None, &mut ids), Err("cpu_write_mapping_changed"));
         assert_eq!(ids.len(), 3);
         assert_eq!(writes.len(), 1);
+    }
+
+    /// Integration B1a, item 1 (H1 report, publish adoption): the recorder's publication hands the spine's pending CP effect check to
+    /// `publish_claims_with`, so a partial store over bytes only the CPU wrote publishes (its kept half is the CPU's bytes it was published over) where it used to
+    /// refuse `publication_previous_contents_unproven`. Must change nothing: with a CP effect of the queue pending over the old bytes the
+    /// publication still refuses, and they stay no Host version.
+    #[test]
+    fn ba_publication_adoption_runs_live_through_the_recorder() {
+        use super::super::resource::*;
+        use crate::mem;
+
+        struct DirectWindow;
+        impl Windows for DirectWindow {
+            fn window(&self, range: GuestRange) -> Result<BufRef, &'static str> { OneWindow.window(range) }
+            fn imported_window(&self, range: GuestRange) -> Option<BufRef> { self.window(range).ok() }
+            fn guest_of(&self, buffer: vk::Buffer) -> Option<u64> { OneWindow.guest_of(buffer) }
+        }
+
+        struct Cpu(u64);
+        impl CpuWriteHistory for Cpu {
+            fn generation(&self) -> MappingGeneration { MappingGeneration(self.0) }
+            fn capture(&self, _: GuestRange) -> Result<WriteCursor, &'static str> { unreachable!() }
+            fn record(&mut self, _: CpuChange) -> Result<(), &'static str> { unreachable!() }
+            fn since(&self, cursor: WriteCursor, _: &mut dyn FnMut(CpuChange) -> Result<(), &'static str>)
+                -> Result<WriteCursor, &'static str>
+            {
+                assert_eq!(cursor.run.mapping(), self.generation());
+                Ok(cursor)
+            }
+        }
+
+        const UNPROVEN: &str = "publication_previous_contents_unproven";
+        // This test reads the map generation. A test that maps memory moves it.
+        let _state = mem::test_state::MEM_BODY.lock();
+        // One partial store of a buffer whose bytes only the CPU wrote: (the publication's answer, whether the half it did not store reads as
+        // the store's own version afterwards: the version covers its whole region, the kept half being the CPU's bytes it was published over). `label`: a CP effect (a RELEASE_MEM label) of the queue is pending over the unwritten half first.
+        let publish = |label: bool| -> (Result<(), &'static str>, Vec<bool>) {
+            let map = mem::MAP_GEN.load(Ordering::Acquire);
+            let cpu = Arc::new(Cpu(map));
+            let mut images = super::super::images::NativeImages::new();
+            images.bind_resource_cpu_history(cpu.clone());
+            let r = Rig::build_over(true, true, Box::new(images), Arc::new(DirectWindow));
+            let sh = &r.queue.shared;
+            let order: Arc<dyn QueueOrder + Send + Sync> = r.spine.clone();
+            sh.bind_resource_visibility(&order, cpu).unwrap();
+            let whole = GuestRange { base: BASE + 0x50000, len: 16 };
+            let (stored, rest) = (GuestRange { base: whole.base, len: 8 }, GuestRange { base: whole.base + 8, len: 8 });
+            let region = |bytes: GuestRange| Region {
+                resource: Resource::Buffer(r.buf(bytes.base, bytes.len)), bytes, rect: None, z: None, samples: None,
+            };
+            let backing = |bytes: GuestRange| Backing {
+                allocation: 1, watch: 1,
+                mark: RangeMark { map, touched: 1, image: 1, cp: 1, copies: 1 },
+                storage: Storage::Direct(mem::BackingRun {
+                    guest: bytes.base, writer_protected: true,
+                    backing: mem::DirectBacking { physical: bytes.base, len: bytes.len, lifetime: 1, exposure: 0 },
+                }),
+            };
+            if label {
+                r.spine.release(r.slot, vec![Effect::Label { addr: rest.base, value: 7, wide: false }]).unwrap();
+            }
+            let mut rec = r.queue.rec.lock();
+            let cb = rec.cmd();
+            let op = rec.operation(at(crate::gpu::GFX, 0x500, 1), 0).unwrap();
+            let claim = rec.declare(WriteDeclaration {
+                op, output: 0, usage: Use::Write, reach: region(whole), load: Coverage::None, overwrite: Coverage::Whole,
+            }, &BindingProof::Prepared(op)).unwrap();
+            rec.reserve(claim, cb, &[backing(whole)]).unwrap();
+            let mut writes = Vec::new();
+            rec.recorded(claim, cb, &[Store {
+                region: region(whole), overwrite: Coverage::Bytes(stored), content: Content::Plain, origin: None,
+            }], &mut writes).unwrap();
+            let mut ids = Vec::new();
+            let done = rec.publish_resource_writes(&mut writes, None, &mut ids);
+            let reader = Access::Gpu { op: Operation { ordinal: 1, ..op }, usage: Use::Read };
+            let mut host = Vec::new();
+            sh.live_history(&mut |history| {
+                history.inspect(region(rest), &[backing(rest)], reader, &mut |_, evidence| {
+                    host.push(matches!(evidence, Evidence::Version(version) if matches!(version.producer, Producer::Gpu { .. })));
+                    Ok(())
+                })
+            }).unwrap();
+            if done.is_ok() {
+                assert_eq!(ids.len(), 1);
+            }
+            (done, host)
+        };
+        let (done, host) = publish(false);
+        assert_eq!(done, Ok(()), "the old half no GPU write and no pending CP effect speaks for is the CPU's");
+        assert_eq!(host, [true], "and the half it kept reads as the store's own version");
+        let (done, host) = publish(true);
+        assert_eq!(done, Err(UNPROVEN), "a pending CP effect over the old bytes keeps the refusal");
+        assert_eq!(host, [false], "and the half it kept has no version");
+    }
+
+    /// Integration B1a, item 2: the live store forwards the game's clear registers with a dispatch fill and with a metadata fill, and
+    /// the capture is the command's own (None when the game wrote none).
+    #[test]
+    fn ba_the_live_store_forwards_the_clear_registers_of_a_fill() {
+        use super::super::metaclear::ClearRegs;
+        let (mut locked, log, r) = rec_locked_with(RecStore::default());
+        let arena = super::super::issue::seam::fakes::OneRun { base: 0x1000, bytes: vec![0; 16], save_holes: Vec::new() };
+        let (mut rec, mut holes) = (super::super::issue::seam::fakes::NoteRecorder::default(), super::super::issue::seam::fakes::HoleList::default());
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        let regs = ClearRegs { depth_bits: 0.5f32.to_bits(), stencil_clear: Some(7) };
+        let range = GuestRange { base: BASE + 0x6000, len: 0x40 };
+        locked.dispatch_fill(&mut io, range, 0x1234, None, None, Some(regs));
+        locked.meta_filled_with(range, 0x5678, Some(regs));
+        locked.meta_filled_with(range, 0x9abc, None);
+        let line = |word: u32, regs: Option<ClearRegs>| format!("meta_filled_with {:#x}+{:#x} {word:#x} {regs:?}", range.base, range.len);
+        assert_eq!(log.lock().clone(), [line(0x1234, Some(regs)), line(0x5678, Some(regs)), line(0x9abc, None)]);
+        drop(r);
+    }
+
+    /// Integration B1a, item 3: `ImageStore::texture_booker` is forwarded by the live store (the census asks it of the shared store).
+    #[test]
+    fn ba_the_live_store_forwards_the_booker_of_a_texture() {
+        let (locked, log, _r) = rec_locked_with(RecStore { bookers: vec![(0x7000, 0x42)], ..RecStore::default() });
+        assert_eq!(locked.texture_booker(0x7000), Some(0x42));
+        assert_eq!(locked.texture_booker(0x7100), None);
+        assert_eq!(log.lock().clone(), ["texture_booker 0x7000", "texture_booker 0x7100"]);
+    }
+
+    /// Integration B1a, item 3 (live17 H2 part 2): a `texture_dcc` hole of a texture made `ProducerBooked` is linked to its booked writer,
+    /// so the chain goes on to the writer's own root and the census counts the hole as derived. Must change nothing: a texture with no
+    /// booker recorded, the CP as the booker, a command the ring never booked, and the hole's own command all stay roots under the name.
+    #[test]
+    fn ba_a_producer_booked_texture_hole_is_derived_from_its_booked_writer() {
+        let (writer, other) = (at(1000, 0x10, 9), at(1000, 0x20, 11));
+        let (tex, a, b, c, d) = (BASE + 0x9000, BASE + 0x9100, BASE + 0x9200, BASE + 0x9300, BASE + 0x9400);
+        let own_d = at(1000, 0x30, 40);
+        let bookers = vec![(tex, writer.cmd()), (b, u64::MAX), (c, at(1000, 0x99, 50).cmd()), (d, own_d.cmd())];
+        let r = Rig::with_images(true, Box::new(RecStore { bookers, ..RecStore::default() }));
+        // The booker is refused for its own reason: the root.
+        call(&r, 0, Some(&writer), first(hole::STORE_MISS, 0x10), "dispatch_not_run", true, &[], &[GuestRange { base: BASE + 0x2000, len: 0x80 }]);
+        // The texture's hole, raised by another command, names that writer through the store's booker key.
+        call(&r, 0, Some(&other), first("texture_dcc", tex), "texture_dcc", true, &[tex], &[]);
+        {
+            let ring = r.queue.shared.ring.lock();
+            let hole_booking = *ring.by_command.get(&(other.queue, other.seq, other.packet)).expect("the hole is booked");
+            assert_eq!(hole_booking.writer, Some(Link::Booker { queue: 1000, seq: 9, packet: 0x10 }));
+            let walk = ring.walk(&hole_booking);
+            assert_eq!(walk.end, End::Root);
+            assert_eq!(walk.steps.iter().map(|s| s.name).collect::<Vec<_>>(), ["texture_dcc", hole::STORE_MISS]);
+        }
+        // The other cases: no link, the walk ends at the hole itself. (`d` twice: the second time the ring holds its own command.)
+        for (n, base) in [a, b, c, d, d].into_iter().enumerate() {
+            let own = if base == d { own_d } else { at(1000, 0x30, 20 + n as u64) };
+            call(&r, 0, Some(&own), first("texture_dcc", base), "texture_dcc", true, &[base], &[]);
+            let ring = r.queue.shared.ring.lock();
+            let booked = *ring.by_command.get(&(own.queue, own.seq, own.packet)).expect("booked");
+            assert_eq!(booked.writer, None, "texture {base:#x} keeps no link");
+            assert_eq!(ring.walk(&booked).end, End::Root);
+        }
     }
 
     #[test]
@@ -14791,6 +15011,8 @@ mod tests {
         note_caller: bool,
         /// The store's own armed list (`Refill::armed`): set by `refill_overwrite`, taken by the next bind.
         armed: Vec<(u32, super::super::images::CoverRect)>,
+        /// What `texture_booker` answers: (texture base, the booking command's key).
+        bookers: Vec<(u64, u64)>,
     }
 
     impl ImageStore for RecStore {
@@ -14806,6 +15028,13 @@ mod tests {
         }
         fn map_work(&mut self, _io: &mut Io<'_>) {
             self.log.lock().push("map_work".to_string());
+        }
+        fn meta_filled_with(&mut self, r: GuestRange, word: u32, regs: Option<super::super::metaclear::ClearRegs>) {
+            self.log.lock().push(format!("meta_filled_with {:#x}+{:#x} {word:#x} {regs:?}", r.base, r.len));
+        }
+        fn texture_booker(&self, base: u64) -> Option<u64> {
+            self.log.lock().push(format!("texture_booker {base:#x}"));
+            self.bookers.iter().find(|b| b.0 == base).map(|b| b.1)
         }
         fn track_writers(&mut self) {
             self.log.lock().push("track_writers".to_string());

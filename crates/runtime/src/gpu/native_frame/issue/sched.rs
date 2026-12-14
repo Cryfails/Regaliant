@@ -832,12 +832,15 @@ pub struct QueueHost<D: ReplayDiagnostics, P: PicturePolicy> {
     packet: D::CpPacket,
     /// The address of the last word read (the word a failing wait polled).
     pub last_read: AtomicU64,
+    /// The game's clear registers for the DMA fill whose `fill32` comes next (`Host::note_clear_regs`): taken by that `fill32`, so a later fill
+    /// never reads an earlier packet's.
+    clear_regs: Mutex<Option<crate::gpu::native_frame::metaclear::ClearRegs>>,
 }
 
 impl<D: ReplayDiagnostics, P: PicturePolicy> QueueHost<D, P> {
     #[cfg(test)]
     pub(super) fn witness_host(sh: Arc<Shared<D, P>>, q: usize) -> Self {
-        Self { sh, q, packet: Default::default(), last_read: AtomicU64::new(0) }
+        Self { sh, q, packet: Default::default(), last_read: AtomicU64::new(0), clear_regs: Mutex::new(None) }
     }
 
     fn cp_packet(&self) -> Option<(At, u32)> {
@@ -942,7 +945,12 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
         self.note_write(a, &[v as u32, (v >> 32) as u32]);
     }
 
+    fn note_clear_regs(&self, regs: Option<crate::gpu::native_frame::metaclear::ClearRegs>) {
+        *self.clear_regs.lock() = regs;
+    }
+
     fn fill32(&self, a: u64, v: u32, dwords: u64) {
+        let clear_regs = self.clear_regs.lock().take();
         self.sh.host.fill32(a, v, dwords);
         self.sh.baton.progress();
         let mut w = self.sh.world();
@@ -975,7 +983,8 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
         // ALIAS-07b: a CP fill is a word written over its range: a depth target's HTILE bound there is cleared by it as by a dispatch fill
         // (`meta_filled`; the memory write itself was reported first, by `cp_op_evaluated`).
         if result.is_ok() && r.len != 0 {
-            w.images.meta_filled(r, v);
+            // The registers are those the command processor held for this packet (`Reader::dma_clear_regs`), not a draw's.
+            w.images.meta_filled_with(r, v, clear_regs);
         }
         let predicate = NativePredicate::evaluate(|| result).1;
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
@@ -2413,7 +2422,7 @@ pub struct QueueEnd {
 fn queue_thread<D: ReplayDiagnostics, P: PicturePolicy>(sh: &Arc<Shared<D, P>>, qi: usize, work: &QueueWork, seed: Option<&RegSeed>) -> QueueEnd {
     sh.baton.start(qi);
     let name = queue_name(work.queue);
-    let host = Arc::new(QueueHost { sh: sh.clone(), q: qi, packet: Default::default(), last_read: AtomicU64::new(0) });
+    let host = Arc::new(QueueHost { sh: sh.clone(), q: qi, packet: Default::default(), last_read: AtomicU64::new(0), clear_regs: Mutex::new(None) });
     let mut rd = Reader::<D>::with_diagnostics(&name, work.queue, work.queue != crate::gpu::GFX, host.clone(), sh.book.clone());
     if let Some(s) = seed {
         rd.seed(s);
@@ -3399,5 +3408,56 @@ mod writer_log_tests {
         assert_eq!(ordinary, run::<StrictCensus>(&fixture, &packets));
         assert_eq!(&ordinary.0[8..12], &4u32.to_le_bytes());
         assert_eq!(&ordinary.0[0x20..0x28], &[7, 0, 0, 0, 7, 0, 0, 0]);
+    }
+
+    /// Integration B1a (live17 Z, DMA fills): the DB_DEPTH_CLEAR and DB_STENCIL_CLEAR the command processor holds at a DMA_DATA fill reach the
+    /// image store with the fill (`meta_filled_with`), taken by that fill alone: a fill before the game wrote them, and the one after, each get
+    /// their own. Needs a device (the walk records the fill), like the tests above.
+    #[test]
+    fn a_dma_fill_hands_the_registers_of_its_own_packet_to_the_image_store() {
+        use crate::gpu::native_frame::issue::seam::Surface;
+        use crate::gpu::native_frame::metaclear::ClearRegs;
+        use ash::vk;
+        type Told = Arc<Mutex<Vec<(GuestRange, u32, Option<ClearRegs>)>>>;
+        struct Spy(Told);
+        impl ImageStore for Spy {
+            fn texture(&mut self, _io: &mut Io<'_>, _t: &[u32; 8], _write: bool) -> Result<Surface, &'static str> { Err("image_unresolved") }
+            fn color_target(&mut self, _io: &mut Io<'_>, _regs: &Regs, _slot: u32) -> Result<Surface, &'static str> { Err("image_unresolved") }
+            fn depth_target(&mut self, _io: &mut Io<'_>, _regs: &Regs) -> Result<Surface, &'static str> { Err("image_unresolved") }
+            fn sampler(&mut self, _s: &[u32; 4]) -> Result<vk::Sampler, &'static str> { Err("sampler_unresolved") }
+            fn written(&self, _base: u64) -> Option<Surface> { None }
+            fn meta_filled_with(&mut self, r: GuestRange, word: u32, regs: Option<ClearRegs>) {
+                self.0.lock().push((r, word, regs));
+            }
+        }
+        let _device = crate::mem::test_state::DEVICE.lock();
+        let _one = super::super::super::bindless::one_stream();
+        if let Err(error) = crate::gpu::vk::init() {
+            eprintln!("writer log device fixture unavailable: {error}");
+            return;
+        }
+        let fixture = Fixture::new();
+        let sh = fixture.world::<NoDiag>(1);
+        let told = Told::default();
+        sh.world().images = Box::new(Spy(told.clone()));
+        let host = Arc::new(QueueHost::witness_host(sh.clone(), 0));
+        let mut reader = Reader::<NoDiag>::with_diagnostics("clear-regs", crate::gpu::GFX, false, host, sh.book.clone());
+        reader.regs = Regs::unwritten();
+        reader.hook = Some(Box::new(Hook { sh: sh.clone(), reader_seal: () }));
+        let hi = (BASE >> 32) as u32;
+        let fill = |at: u32, value: u32| packet(op::DMA_DATA, &[2 << 29, value, 0, at, hi, 8]);
+        let context = |register: u32, value: u32| packet(op::SET_CONTEXT_REG, &[(register - 0x28000) / 4, value]);
+        let packets = [fill(0x100, 0x11), context(0x2802C, 0.5f32.to_bits()), context(0x28028, 7), fill(0x200, 0x22)];
+        let mut addr = BASE + 0x1000;
+        for words in &packets {
+            sh.host.put(addr, words);
+            reader.run(addr, words.len() as u32);
+            addr += 4 * words.len() as u64;
+        }
+        let at = |offset: u64| GuestRange { base: BASE + offset, len: 8 };
+        assert_eq!(told.lock().clone(), vec![
+            (at(0x100), 0x11, None),
+            (at(0x200), 0x22, Some(ClearRegs { depth_bits: 0.5f32.to_bits(), stencil_clear: Some(7) })),
+        ]);
     }
 }

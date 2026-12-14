@@ -544,8 +544,16 @@ impl<D: super::super::issue::allwhy::ReplayDiagnostics> Reader<D> {
 
     /// A DMA_DATA fill of `dwords` dwords with a value the CPU holds (a register's) behind recorded GPU work: one device fill.
     pub(super) fn dma_fill_in_stream(&mut self, l: &Arc<dyn LiveCp>, dst: u64, value: u32, dwords: u64) {
-        if let Err(why) = l.fill(self.reader_at(self.cur_packet), dst, value, dwords * 4) {
+        if let Err(why) = l.fill_with(self.reader_at(self.cur_packet), dst, value, dwords * 4, self.dma_clear_regs()) {
             self.note_skip(why);
         }
+    }
+
+    /// The game's DB_DEPTH_CLEAR and DB_STENCIL_CLEAR in the register file this DMA packet runs under (the walk's own state, in packet
+    /// order, as for the register source of COPY_DATA), for a fill that may become an HTILE clear: the image store keeps them with the
+    /// fill so a reader with no draw beside it names the value of an interior depth word or a stencil clear (`metaclear::ClearRegs`).
+    /// None when the game wrote no DB_DEPTH_CLEAR by then. Cost: two register reads per fill.
+    pub(super) fn dma_clear_regs(&self) -> Option<crate::gpu::native_frame::metaclear::ClearRegs> {
+        crate::gpu::native_frame::metaclear::ClearRegs::of(&self.regs)
     }
 }

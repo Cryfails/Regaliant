@@ -317,6 +317,7 @@ const WAVE2_UNCLASSIFIED: &[(&str, &str)] = &[
     ("runtime/src/gpu/native_frame/bindless.rs", "descriptor_table_reader_invalid"),
     ("runtime/src/gpu/native_frame/bindless.rs", "descriptor_table_upload_range_invalid"),
     ("runtime/src/gpu/native_frame/bindless.rs", "lookup_table_selection_changed"),
+    ("runtime/src/gpu/native_frame/compute.rs", "destination_descriptor_stale"),
     ("runtime/src/gpu/native_frame/compute.rs", "dispatch_append_counter_unproven"),
     ("runtime/src/gpu/native_frame/compute.rs", "dispatch_append_store_unproven"),
     ("runtime/src/gpu/native_frame/compute.rs", "dispatch_buffer_store_bounds"),

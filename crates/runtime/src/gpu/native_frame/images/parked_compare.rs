@@ -92,6 +92,98 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// Validate the exact incarnation and subresources named by the prepared
+    /// comparison. History supplies the current partition even for a parked
+    /// Vulkan object. The caller must pin the proofs and arrange queue order
+    /// before binding; this check never changes ownership or restores texels.
+    pub(in crate::gpu::native_frame) fn plan_parked_depth_compare(
+        versions: &dyn history::ResourceHistory,
+        depth: &dyn history::DepthImport,
+        image: history::ImageId,
+        surface: Surface,
+        view: Span,
+        runs: &[history::Backing],
+        metadata: Option<&dyn history::ContentState>,
+        access: history::Access,
+    ) -> Result<history::ViewDecision, &'static str> {
+        use history::{Blocker, ClearValue, Content, DepthRoute, Evidence, Region, Resource};
+        let layout = versions.layout(image, vk::ImageAspectFlags::DEPTH)?;
+        Self::check_resource_layout(layout)?;
+        let last_layer = view.first.checked_add(view.count).ok_or(name::SURFACE_ALIAS)?;
+        if view.base != surface.base || surface.base != layout.plane.base
+            || surface.format != layout.format || surface.aspect != layout.aspect
+            || surface.aspect != vk::ImageAspectFlags::DEPTH || !surface.image_aspect.contains(surface.aspect)
+            || surface.image == vk::Image::null() || surface.view == vk::ImageView::null()
+            || view.lo > view.hi || view.hi as usize >= layout.layout.mips.len()
+            || view.count == 0 || last_layer > layout.layers
+            || !matches!(access, history::Access::Gpu { usage: Use::Read, .. })
+        {
+            return Err(name::SURFACE_ALIAS);
+        }
+        for &bytes in layout.metadata.iter() {
+            metadata.ok_or("resource_view_metadata_unproven")?.metadata(bytes, access)?;
+        }
+        for level in view.lo..=view.hi {
+            for layer in view.first..last_layer {
+                let span = Span { lo: level, hi: level, first: layer, count: 1, ..view };
+                let bytes = Self::resource_cell_bytes(layout, level, layer)?;
+                let resource = Resource::Image { id: image, surface, span };
+                let cell = Region { resource, bytes, rect: None, z: None, samples: None };
+                let mut visited = false;
+                versions.inspect(cell, runs, access, &mut |clip, evidence| {
+                    let source = match evidence {
+                        Evidence::Version(source) => source,
+                        Evidence::Missing(why) => return Err(why),
+                        Evidence::Blocked(Blocker::Skipped { why, .. }) => return Err(*why),
+                        Evidence::Blocked(Blocker::Possible(store)) => return Err(store.why),
+                    };
+                    let Resource::Image { id, surface: bound, span: actual } = source.region.resource else {
+                        return Err(name::SURFACE_ALIAS);
+                    };
+                    if id != image || bound.image != surface.image || bound.base != view.base
+                        || bound.aspect != surface.aspect || bound.format != surface.format
+                        || actual.lo != level || actual.hi != level || layer < actual.first
+                        || actual.first.checked_add(actual.count).is_none_or(|end| layer >= end)
+                        || clip.resource != resource
+                    {
+                        return Err(name::SURFACE_ALIAS);
+                    }
+                    match source.content {
+                        Content::Native | Content::Clear(ClearValue::Depth(_)) => (),
+                        Content::Unknown(why) => return Err(why),
+                        Content::Pending { .. } => return Err("resource_view_pending"),
+                        _ => return Err(name::TARGET_DEPTH_STORAGE_CHANGED),
+                    }
+                    let mut covering = runs.iter().filter_map(|run| run.clip(clip.bytes).ok());
+                    let current = covering.next().ok_or("resource_missing_backing")?;
+                    if covering.next().is_some() {
+                        return Err(name::IMAGE_TWO_HOMES);
+                    }
+                    let original_view = Region { resource: Resource::Image { id, surface: bound, span }, ..clip };
+                    let proof = versions.revalidate(source.id, original_view, current, access)?;
+                    // The producer can cover more than this request. Give F
+                    // exactly the clip A revalidated, in the source view's coordinates.
+                    let clipped;
+                    let source = if original_view == proof.region && current == proof.backing {
+                        proof
+                    } else {
+                        clipped = history::ResourceVersion { region: original_view, backing: current, ..proof.clone() };
+                        &clipped
+                    };
+                    if depth.import(source, layout, clip, access)? != DepthRoute::Sample {
+                        return Err(name::TARGET_DEPTH_STORAGE_CHANGED);
+                    }
+                    visited = true;
+                    Ok(())
+                })?;
+                if !visited {
+                    return Err(hole::READ_BEFORE_WRITE);
+                }
+            }
+        }
+        Ok(history::ViewDecision::Restore(image))
+    }
+
     pub(in crate::gpu::native_frame::images) fn parked_compare_family(
         &self,
         s: &TextureSpec,

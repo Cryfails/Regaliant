@@ -6,6 +6,7 @@ use crate::gpu::native_frame::{
     issue::seam::{Arena, BufRef, Io, RangeMark, Span, Surface, Use, fakes},
 };
 use ash::vk::{self, Handle};
+use std::cell::RefCell;
 use std::sync::Arc;
 
 fn layout(format: vk::Format, tiled: bool, layers: u32) -> ImageLayout {
@@ -14,29 +15,33 @@ fn layout(format: vk::Format, tiled: bool, layers: u32) -> ImageLayout {
     } else {
         56
     };
+    image_layout(format, guest_format, if tiled { 27 } else { 0 }, (128, 64, layers), 0x40000)
+}
+
+fn image_layout(format: vk::Format, guest_format: u16, sw_mode: u32, (width, height, layers): (u32, u32, u32), base: u64) -> ImageLayout {
     let native = NativeLayout::for_game(&SurfaceDesc {
-        sw_mode: if tiled { 27 } else { 0 },
+        sw_mode,
         format: guest_format,
-        width: 128,
-        height: 64,
+        width,
+        height,
         levels: 1,
         slices: layers,
-        linear_pitch: (!tiled).then_some(256),
+        linear_pitch: (sw_mode == 0).then_some(256),
     })
     .unwrap();
     ImageLayout {
         format,
-        aspect: vk::ImageAspectFlags::COLOR,
+        aspect: if format == vk::Format::D32_SFLOAT { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR },
         extent: vk::Extent3D {
-            width: 128,
-            height: 64,
+            width,
+            height,
             depth: 1,
         },
         layers,
         samples: 1,
         stride: native.slice_size,
         plane: GuestRange {
-            base: 0x40000,
+            base,
             len: native.size(layers),
         },
         layout: Arc::new(native),
@@ -411,6 +416,7 @@ fn parked_image() {
             requested,
             pair,
             parked.map(|runs| (runs, None)),
+            None,
             access,
         )
     };
@@ -505,8 +511,184 @@ fn parked_image() {
             &color,
             None,
             None,
+            None,
             access
         ),
         Ok(ViewDecision::NewLifetime)
     );
+}
+
+fn fixture_surface(layout: &ImageLayout, handle: u64) -> Surface {
+    Surface {
+        base: layout.plane.base,
+        image: vk::Image::from_raw(handle),
+        view: vk::ImageView::from_raw(handle),
+        format: layout.format,
+        extent: layout.extent,
+        aspect: layout.aspect,
+        image_aspect: layout.aspect,
+    }
+}
+
+fn fixture_cell(layout: &ImageLayout, id: ImageId, surface: Surface, layer: u32) -> Region {
+    let (offset, len) = layout.layout.level_bytes(0).unwrap();
+    Region {
+        resource: Resource::Image {
+            id, surface,
+            span: Span { base: surface.base, lo: 0, hi: 0, first: layer, count: 1 },
+        },
+        bytes: GuestRange { base: layout.plane.base + layout.stride * u64::from(layer) + offset, len },
+        rect: None,
+        z: None,
+        samples: None,
+    }
+}
+
+fn fixture_version(region: Region, backing: Backing, id: u64, content: Content) -> ResourceVersion {
+    ResourceVersion {
+        id: VersionId(id), region, backing: backing.clip(region.bytes).unwrap(),
+        producer: Producer::Host { event: 1 }, content, origin: None,
+    }
+}
+
+fn fixture_backing(layout: &ImageLayout) -> Backing {
+    Backing {
+        allocation: 1,
+        storage: Storage::Owned { bytes: layout.plane, offset: 0, lifetime: 1 },
+        mark: RangeMark { touched: 1, image: 1, cp: 1, map: 1, copies: 1 },
+        watch: 1,
+    }
+}
+
+struct ImportProbe {
+    route: Result<DepthRoute, &'static str>,
+    calls: RefCell<Vec<(Region, Region)>>,
+}
+
+impl ImportProbe {
+    fn new(route: Result<DepthRoute, &'static str>) -> Self {
+        Self { route, calls: RefCell::new(Vec::new()) }
+    }
+}
+
+impl DepthImport for ImportProbe {
+    fn import(&self, source: &ResourceVersion, target: &ImageLayout, region: Region, _: Access)
+        -> Result<DepthRoute, &'static str> {
+        let Resource::Image { surface, .. } = region.resource else { unreachable!() };
+        assert_eq!(surface.aspect, vk::ImageAspectFlags::DEPTH);
+        assert_eq!(surface.format, target.format);
+        assert_eq!(surface.base, target.plane.base);
+        self.calls.borrow_mut().push((source.region, region));
+        self.route
+    }
+}
+
+#[test]
+fn pass2_d_shadow_comparison() {
+    // q48 #92/#104 name this four-layer D32 view. D checks its contents
+    // whenever an access reaches image binding. The prepared shader decides
+    // reachability from the actual split constants and scene-depth input.
+    let layout = image_layout(vk::Format::D32_SFLOAT, 22, 24, (1024, 1024, 4), 0x10c97b0000);
+    assert_eq!(layout.plane.len, 0x1000000);
+    let image = ImageId { logical: 1, incarnation: 2 };
+    let surface = fixture_surface(&layout, 2);
+    let backing = fixture_backing(&layout);
+    let colors = image_layout(vk::Format::R16G16B16A16_SFLOAT, 71, 27, (1280, 720, 1), layout.plane.base);
+    assert_eq!(colors.plane.len, 0x780000);
+    let mut history = Parked {
+        image, cells: (0..4).map(|layer| fixture_version(
+            fixture_cell(&layout, image, surface, layer), backing, u64::from(layer) + 1, Content::Native,
+        )).collect(),
+        layout, alternate: Some((ImageId { logical: 2, incarnation: 1 }, colors)),
+    };
+    let import = ImportProbe::new(Ok(DepthRoute::Sample));
+    let span = Span { base: surface.base, lo: 0, hi: 0, first: 0, count: 4 };
+    let choose = |history: &Parked, depth: &ImportProbe, run| NativeImages::<NoDiag>::plan_parked_depth_compare(
+        history, depth, image, surface, span, &[run], None, Access::Gpu { op: operation(), usage: Use::Read },
+    );
+    assert_eq!(choose(&history, &import, backing), Ok(ViewDecision::Restore(image)));
+    assert_eq!(import.calls.borrow().len(), 4);
+    assert!(import.calls.borrow().iter().all(|(from, to)| from == to));
+    assert_eq!(choose(&history, &ImportProbe::new(Ok(DepthRoute::Copy)), backing), Err("target_depth_storage_changed"));
+    assert_eq!(choose(&history, &import, Backing { watch: 2, ..backing }), Err("resource_backing_changed"));
+    history.cells[2].content = Content::Unknown("resource_alias_unproven");
+    assert_eq!(choose(&history, &import, backing), Err("resource_alias_unproven"));
+    history.cells.remove(2);
+    assert_eq!(choose(&history, &import, backing), Err("read_before_write"));
+}
+
+#[test]
+fn pass2_d_partial_color_coverage() {
+    use vk::Format as F;
+    let overlap_cases = [
+        (image_layout(F::R16G16B16A16_SFLOAT, 71, 27, (214, 120, 72), 0x10ca8f0000), 0x10cb4f0000),
+        (image_layout(F::R32_UINT, 20, 27, (2560, 1440, 4), 0x10cbb00000), 0x10cc3f0000),
+    ];
+    assert_eq!(overlap_cases[0].0.plane.base + 48 * overlap_cases[0].0.stride, overlap_cases[0].1);
+    assert_eq!(overlap_cases[1].0.stride, 0xf00000);
+    let prior = ImageId { logical: 1, incarnation: 1 };
+    let next = ImageId { logical: 2, incarnation: 1 };
+    for (old, base) in overlap_cases {
+        let target = image_layout(F::R16G16B16A16_SFLOAT, 71, 27, (1280, 720, 1), base);
+        assert!(old.plane.base < base && base < checked_end(old.plane).unwrap());
+        assert_eq!(target.plane.len, 0x780000);
+        let surface = fixture_surface(&target, 2);
+        let reach = fixture_cell(&target, next, surface, 0);
+        let history = Parked { image: prior, layout: old, cells: Vec::new(), alternate: Some((next, target)) };
+        let whole = WriteDeclaration { op: operation(), output: 0, usage: Use::Color, reach, load: Coverage::None, overwrite: Coverage::Whole };
+        let choose = |previous, write| NativeImages::<NoDiag>::plan_color_replacement(&history, previous, &write);
+        assert_eq!(choose(prior, whole), Ok(ViewDecision::NewLifetime));
+        let scissored = WriteDeclaration { reach: Region { rect: Some((0, 0, 1279, 720)), ..reach }, ..whole };
+        let blended = WriteDeclaration { load: Coverage::Whole, ..whole };
+        let masked = WriteDeclaration { overwrite: Coverage::None, ..whole };
+        for partial in [scissored, blended, masked] {
+            assert_eq!(choose(prior, partial), Err("color_attachment_load_unproven"));
+            assert_eq!(choose(next, partial), Ok(ViewDecision::Compatible));
+        }
+        let shortened = WriteDeclaration { reach: Region { bytes: GuestRange { len: reach.bytes.len - 256, ..reach.bytes }, ..reach }, ..whole };
+        assert_eq!(choose(prior, shortened), Err("surface_alias_mismatch"));
+        assert!(history.cells.is_empty(), "The replacement decision publishes no texels");
+    }
+}
+
+#[test]
+fn pass2_d_saved_gameplay_depth_incarnation() {
+    use vk::Format as F;
+    let atlas = image_layout(F::D32_SFLOAT, 22, 24, (1024, 1024, 80), 0x2000000);
+    let old = image_layout(F::R32_SFLOAT, 22, 24, (1024, 1024, 80), atlas.plane.base);
+    let old_id = ImageId { logical: 1, incarnation: 1 };
+    let atlas_id = ImageId { logical: 1, incarnation: 2 };
+    let unrelated = ImageId { logical: 2, incarnation: 1 };
+    let src = fixture_surface(&old, 1);
+    let dst = fixture_surface(&atlas, 2);
+    let backing = fixture_backing(&atlas);
+    let mut history = Parked { image: atlas_id, layout: atlas, cells: Vec::new(), alternate: Some((old_id, old)) };
+    let last_depth = fixture_cell(&history.layout, atlas_id, dst, 79);
+    let last_color = fixture_cell(&history.alternate.as_ref().unwrap().1, old_id, src, 79);
+    history.cells.push(fixture_version(last_color, backing, 81, Content::Plain));
+    let read = Access::Gpu { op: operation(), usage: Use::Read };
+    let choose = |history: &Parked, depth: &ImportProbe, target| NativeImages::<NoDiag>::plan_resource_view(
+        history, Some(depth), &history.cells[0], history.cells[0].backing, target, 1, &history.layout, None, None, Some(last_depth), read,
+    );
+    let refuse = ImportProbe::new(Err("target_depth_storage_changed"));
+    assert_eq!(choose(&history, &refuse, atlas_id), Err("target_depth_storage_changed"));
+    assert_eq!(*refuse.calls.borrow(), [(last_color, last_depth)]);
+    history.cells[0].content = Content::Native;
+    history.cells[0].origin = Some(VersionId(80));
+    let imported = ImportProbe::new(Ok(DepthRoute::Copy));
+    assert_eq!(choose(&history, &imported, atlas_id), Ok(ViewDecision::NativeCopy));
+    assert_eq!(*imported.calls.borrow(), [(last_color, last_depth)]);
+    let span = Span { base: dst.base, lo: 0, hi: 0, first: 0, count: 80 };
+    let sample = ImportProbe::new(Ok(DepthRoute::Sample));
+    let compare = |history: &Parked| NativeImages::<NoDiag>::plan_parked_depth_compare(
+        history, &sample, atlas_id, dst, span, &[backing], None, read,
+    );
+    assert_eq!(compare(&history), Err("read_before_write"));
+    history.cells.extend((0..80).map(|layer| fixture_version(
+        fixture_cell(&history.layout, atlas_id, dst, layer), backing, 82 + u64::from(layer), Content::Native,
+    )));
+    assert_eq!(compare(&history), Ok(ViewDecision::Restore(atlas_id)));
+    assert_eq!(sample.calls.borrow().len(), 80);
+    history.cells[80].region = fixture_cell(&history.layout, unrelated, dst, 79);
+    assert_eq!(compare(&history), Err("read_before_write"));
 }

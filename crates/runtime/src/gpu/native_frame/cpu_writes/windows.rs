@@ -37,13 +37,26 @@ struct Ledger {
     /// Written 4 KiB runs a take reset, `[lo, hi)` with the take's number, oldest first.
     taken: VecDeque<(u64, u64, u64)>,
     changes: VecDeque<(u64, CpuChange)>,
+    /// Numbers of the notes `lost` made (a failed take, or a port write the map could not date), oldest first. Trace only: a verdict
+    /// line says which kind of note reset a page. Nothing here changes a verdict.
+    lost_seqs: VecDeque<u64>,
+    /// The dating takes claims made (`date_take`), oldest first. Trace only.
+    dated: VecDeque<Dated>,
 }
+
+/// One dating take of a claim (`dated_stamp`): the stamp it gave, the guest range it took, the undated stamp it began at, and whether
+/// the take found a written page (then the stamp is the take's own note number).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Dated { stamp: u64, lo: u64, hi: u64, since: u64, found: bool }
+
+/// The most dating takes and lost notes kept for the trace.
+const TRACE_KEPT: usize = 256;
 
 type Changes = (u64, Vec<CpuChange>, Vec<(u64, u64)>);
 
 impl Ledger {
     const fn new() -> Self {
-        Self { seq: 0, floor: 0, taken: VecDeque::new(), changes: VecDeque::new() }
+        Self { seq: 0, floor: 0, taken: VecDeque::new(), changes: VecDeque::new(), lost_seqs: VecDeque::new(), dated: VecDeque::new() }
     }
 
     fn record(&mut self, change: CpuChange) {
@@ -62,6 +75,13 @@ impl Ledger {
         while self.taken.len() > KEPT {
             if let Some((_, _, s)) = self.taken.pop_front() { self.floor = self.floor.max(s); }
         }
+    }
+
+    /// A note of a range whose reset is unknown (`lost`): the same note, remembered as a lost one for the trace.
+    fn note_lost(&mut self, runs: impl IntoIterator<Item = (u64, u64)>) {
+        self.note(runs);
+        self.lost_seqs.push_back(self.seq);
+        if self.lost_seqs.len() > KEPT { self.lost_seqs.pop_front(); }
     }
 
     fn reset_since(&self, ranges: &[(u64, u64)], stamp: u64) -> bool {
@@ -86,6 +106,86 @@ impl Ledger {
                 b.lifetime == backing.lifetime && b.physical < backing.physical + backing.len
                     && backing.physical < b.physical + b.len
             })
+    }
+
+    /// The run of a change and its kind name (trace only).
+    fn change_run(change: &CpuChange) -> (&'static str, &crate::gpu::native_frame::resource::Backing) {
+        match change {
+            CpuChange::Written { run, .. } => ("port_write", run),
+            CpuChange::PossiblyWritten(run) => ("port_write_possible", run),
+            CpuChange::Remapped { old, .. } => ("remapped", old),
+        }
+    }
+
+    /// The newest recorded port write over the physical page `[phys, phys + 4096)` of `lifetime`: its number and kind (trace only).
+    fn port_write_over(&self, phys: u64, lifetime: u64) -> Option<(u64, &'static str)> {
+        self.changes.iter().rev().find_map(|(seq, change)| {
+            let (kind, run) = Self::change_run(change);
+            if kind == "remapped" { return None }
+            let Storage::Direct(other) = run.storage else { return None };
+            let b = other.backing;
+            (b.lifetime == lifetime && b.physical < phys + 4096 && phys < b.physical + b.len).then_some((*seq, kind))
+        })
+    }
+
+    /// The newest note over guest page `[page, page + 4096)`: its number and whether `lost` made it (trace only).
+    fn note_over(&self, page: u64) -> Option<(u64, bool)> {
+        self.taken.iter().rev().find(|&&(lo, hi, _)| lo < page + 4096 && page < hi)
+            .map(|&(_, _, seq)| (seq, self.lost_seqs.binary_search(&seq).is_ok()))
+    }
+
+    /// Where the write mark of guest `page` (physical `phys` of `lifetime`, when the backing is known) came from, from what the ledger
+    /// kept (trace only). The OS mark has no author: this is the ledger's evidence. A port write is the port's own host write; a lost note
+    /// is a port write the map could not date or a failed take; neither after the page's last take means a game write the watch caught.
+    fn page_source(&self, page: u64, phys: Option<(u64, u64)>, stamp: u64) -> String {
+        let take = self.note_over(page);
+        let port = phys.and_then(|(p, lifetime)| self.port_write_over(p, lifetime));
+        let when = |seq: u64| if seq > stamp { "after_stamp" } else { "before_stamp" };
+        match (port, take) {
+            (Some((seq, kind)), t) if t.is_none_or(|(ts, _)| seq > ts) => format!("{kind}(seq={seq},{})", when(seq)),
+            (_, Some((seq, true))) => format!("lost_note(seq={seq},{}; a port write without a map generation, or a failed take)", when(seq)),
+            _ if self.floor > 0 => format!("game_write_or_dropped_history(floor={})", self.floor),
+            _ => "game_write(no port write or lost note over the page since its last take)".to_string(),
+        }
+    }
+
+    /// How the claim's `stamp` was made: a dating take of a claim (`dated_stamp`, with the range and the undated stamp it began at), else undated.
+    fn stamp_origin(&self, stamp: u64) -> String {
+        match self.dated.iter().rev().find(|d| d.stamp == stamp) {
+            Some(d) => format!("dated(range={:#x}..{:#x},since={},found_pages={})", d.lo, d.hi, d.since, d.found),
+            None => "undated".to_string(),
+        }
+    }
+
+    /// The oldest note after `stamp` over `range` (the take that reset it), how many notes after `stamp` meet it, who took it (trace only).
+    fn reset_by(&self, range: (u64, u64), stamp: u64) -> String {
+        if self.floor > stamp { return format!("history_dropped(floor={},stamp={stamp})", self.floor) }
+        let first = self.taken.partition_point(|e| e.2 <= stamp);
+        let mut hits = self.taken.iter().skip(first).filter(|&&(lo, hi, _)| lo < range.1 && range.0 < hi);
+        let Some(&(lo, hi, seq)) = hits.next() else { return "none_found".to_string() };
+        let more = hits.count();
+        let kind = if self.lost_seqs.binary_search(&seq).is_ok() { "lost_note" } else { "take" };
+        let claim = match self.dated.iter().rev().find(|d| d.found && d.stamp == seq) {
+            Some(d) => format!("claim_dating_take(range={:#x}..{:#x},since={})", d.lo, d.hi, d.since),
+            None => "not_a_claim_dating_take".to_string(),
+        };
+        format!("{kind}(seq={seq},run={lo:#x}..{hi:#x},by={claim},more_after_stamp={more})")
+    }
+
+    /// The oldest recorded change after `stamp` over the physical `backing` (what `physical_change_since` found), trace only.
+    fn change_by(&self, backing: DirectBacking, stamp: u64) -> String {
+        if self.floor > stamp { return format!("history_dropped(floor={},stamp={stamp})", self.floor) }
+        let found = self.changes.iter().rev().take_while(|(seq, _)| *seq > stamp).filter_map(|(seq, change)| {
+            let (kind, run) = Self::change_run(change);
+            let Storage::Direct(other) = run.storage else { return None };
+            let b = other.backing;
+            (b.lifetime == backing.lifetime && b.physical < backing.physical + backing.len && backing.physical < b.physical + b.len)
+                .then_some((*seq, kind, b.physical, b.len))
+        }).last();
+        match found {
+            Some((seq, kind, physical, len)) => format!("{kind}(seq={seq},phys={physical:#x}+{len:#x})"),
+            None => "none_found".to_string(),
+        }
     }
 
     fn changes_since(&self, after: u64, views: &[(u64, u64)]) -> Result<Changes, &'static str> {
@@ -182,7 +282,7 @@ pub(crate) fn taken(pages: &[u64]) {
 
 /// A resetting take that failed: what it reset in `[lo, hi)` is unknown.
 pub(crate) fn lost(lo: u64, hi: u64) {
-    if lo < hi { LEDGER.lock().note([(lo & !4095, hi.next_multiple_of(4096))]) }
+    if lo < hi { LEDGER.lock().note_lost([(lo & !4095, hi.next_multiple_of(4096))]) }
 }
 
 /// The stamp a claim keeps after its own take of the marks over guest `[lo, hi)` (`take` resets them and records itself here, as
@@ -221,8 +321,14 @@ fn date_take(
     };
     let mut pages = Vec::new();
     take(&mut pages)?;
-    let after = ledger.lock().seq;
-    (before.checked_add(u64::from(!pages.is_empty())) == Some(after)).then_some(after)
+    let mut l = ledger.lock();
+    let after = l.seq;
+    let dated = (before.checked_add(u64::from(!pages.is_empty())) == Some(after)).then_some(after);
+    if let Some(stamp) = dated {
+        l.dated.push_back(Dated { stamp, lo, hi, since, found: !pages.is_empty() });
+        if l.dated.len() > TRACE_KEPT { l.dated.pop_front(); }
+    }
+    dated
 }
 
 fn page_runs(pages: &[u64]) -> Vec<(u64, u64)> {
@@ -284,16 +390,146 @@ fn marked_raw(lo: u64, hi: u64) -> Option<bool> {
 
 /// The view is the claim's own and only one, no page of it is marked and no
 /// take since `stamp` reset a written page of it.
+#[cfg(test)]
 fn judge(view: (u64, u64), views: &[(u64, u64)], stamp: u64, ledger: &Mutex<Ledger>,
-    mut marked: impl FnMut(u64, u64) -> Option<bool>) -> Result<(), Refusal> {
+    marked: impl FnMut(u64, u64) -> Option<bool>) -> Result<(), Refusal> {
+    judge_with(view, views, stamp, ledger, marked, &mut |_, _| {})
+}
+
+/// `judge`, and `refused` is told of a Marked or Reset verdict while the reset guard is still held and no ledger lock is (it locks the
+/// ledger itself, after any outside query). It changes no verdict: the trace of who marked the page and which take reset it.
+fn judge_with(view: (u64, u64), views: &[(u64, u64)], stamp: u64, ledger: &Mutex<Ledger>,
+    mut marked: impl FnMut(u64, u64) -> Option<bool>, refused: &mut dyn FnMut(Refusal, &Mutex<Ledger>)) -> Result<(), Refusal> {
     if views != [view] { return Err(Refusal::Aliased) }
     let _alone = RESETS.write();
     match marked(view.0, view.1) {
         None => return Err(Refusal::Unwatched),
-        Some(true) => return Err(Refusal::Marked),
+        Some(true) => {
+            refused(Refusal::Marked, ledger);
+            return Err(Refusal::Marked);
+        }
         Some(false) => {}
     }
-    if ledger.lock().reset_since(&[(view.0 & !4095, view.1.next_multiple_of(4096))], stamp) { Err(Refusal::Reset) } else { Ok(()) }
+    let reset = ledger.lock().reset_since(&[(view.0 & !4095, view.1.next_multiple_of(4096))], stamp);
+    if reset {
+        refused(Refusal::Reset, ledger);
+        Err(Refusal::Reset)
+    } else {
+        Ok(())
+    }
+}
+
+thread_local! {
+    /// Who is asking (`with_site`): a name and the base the asker holds, for the verdict trace only.
+    static SITE: std::cell::Cell<(&'static str, u64)> = const { std::cell::Cell::new(("claim", 0)) };
+}
+
+/// Runs `f` with `site` and `base` named as the asker of every `unwritten_since` inside it (the verdict trace says who was refused).
+/// Nothing else reads them.
+pub(crate) fn with_site<R>(site: &'static str, base: u64, f: impl FnOnce() -> R) -> R {
+    struct Restore((&'static str, u64));
+    impl Drop for Restore {
+        fn drop(&mut self) { SITE.with(|s| s.set(self.0)) }
+    }
+    let _restore = Restore(SITE.with(|s| s.replace((site, base))));
+    f()
+}
+
+/// The most verdict lines printed.
+const VERDICT_LINES: usize = 32;
+static VERDICT_SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The verdicts already printed (asker name, view start, stamp, verdict), so a claim refused again at every flip does not use the cap.
+static VERDICT_KEYS: Mutex<Vec<(&'static str, u64, u64, Refusal)>> = Mutex::new(Vec::new());
+
+/// Whether a verdict line can still be printed (one atomic load once the cap is reached).
+fn verdict_open() -> bool { VERDICT_SEEN.load(Ordering::Relaxed) < VERDICT_LINES }
+
+/// Takes one of the `VERDICT_LINES` for (asker, view, stamp, verdict); false when it was printed before or the cap is reached.
+fn verdict_claim(site: &'static str, view: (u64, u64), stamp: u64, verdict: Refusal) -> bool {
+    if !verdict_open() { return false }
+    let mut keys = VERDICT_KEYS.lock();
+    if keys.contains(&(site, view.0, stamp, verdict)) { return false }
+    if VERDICT_SEEN.fetch_add(1, Ordering::Relaxed) >= VERDICT_LINES { return false }
+    keys.push((site, view.0, stamp, verdict));
+    true
+}
+
+/// Prints the Marked line (once per asker, view and stamp, within the cap). The caller holds the reset guard; no ledger lock is held while
+/// the OS is asked or the line is written.
+fn trace_marked(ledger: &Mutex<Ledger>, site: (&'static str, u64), view: (u64, u64), backing: DirectBacking, stamp: u64) {
+    if !verdict_claim(site.0, view, stamp, Refusal::Marked) { return }
+    let found = marked_pages(view.0, view.1, 4);
+    let line = marked_line(&ledger.lock(), site, view, Some(backing), stamp, found);
+    crate::info!("{line}");
+}
+
+/// Prints the Reset line (once per asker, view and stamp, within the cap); `by` names the take or change that reset it, from the ledger.
+fn trace_reset(ledger: &Mutex<Ledger>, site: (&'static str, u64), view: (u64, u64), stamp: u64, by: impl FnOnce(&Ledger) -> String) {
+    if !verdict_claim(site.0, view, stamp, Refusal::Reset) { return }
+    let line = {
+        let l = ledger.lock();
+        let by = by(&l);
+        reset_line(&l, site, view, stamp, by)
+    };
+    crate::info!("{line}");
+}
+
+/// The written pages of one write-watched allocation's `[lo, hi)`, at most `limit`, without resetting anything; `true`: the cap cut the list.
+fn watch_pages_raw(lo: u64, hi: u64, limit: usize) -> Option<(Vec<u64>, bool)> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    let mut addrs = vec![std::ptr::null_mut::<std::ffi::c_void>(); limit + 1];
+    let (mut count, mut gran) = (addrs.len(), 0u32);
+    if unsafe { GetWriteWatch(0, lo as _, (hi - lo) as usize, addrs.as_mut_ptr(), &mut count, &mut gran) } != 0 { return None }
+    let mut pages: Vec<u64> = addrs[..count].iter().map(|&p| p as u64).collect();
+    let more = pages.len() > limit;
+    pages.truncate(limit);
+    Some((pages, more))
+}
+
+/// The pages of guest `[lo, hi)` the CPU wrote since their last take, at most `limit` of them, without resetting anything (as `marked` asks),
+/// and the tool's debt pages there. `more`: the cap cut the list. None: the query cannot tell. The caller holds the reset guard (trace only).
+fn marked_pages(lo: u64, hi: u64, limit: usize) -> Option<(Vec<u64>, Vec<u64>, bool)> {
+    let (lo, hi) = (lo & !4095, hi.next_multiple_of(4096));
+    let _gate = super::save_gate();
+    let pieces: Vec<(u64, u64)> = if super::mixed() { super::window_pieces(lo, hi).collect() } else { vec![(lo, hi)] };
+    let mut pages = Vec::new();
+    let mut more = false;
+    for (a, e) in pieces {
+        if super::mixed() {
+            if super::view_window(a) { return None }
+            if !super::mixed_made(a) { continue }
+        }
+        let (found, cut) = watch_pages_raw(a, e, limit)?;
+        pages.extend(found);
+        if cut || pages.len() > limit { more = true; pages.truncate(limit); break }
+    }
+    let mut debt = super::debt_in(lo, hi);
+    debt.truncate(limit);
+    Some((pages, debt, more))
+}
+
+/// The verdict line of a Marked verdict: the marked pages (the first few) with where each mark came from, and how the claim's stamp was made.
+fn marked_line(l: &Ledger, site: (&str, u64), view: (u64, u64), backing: Option<DirectBacking>, stamp: u64,
+    found: Option<(Vec<u64>, Vec<u64>, bool)>) -> String {
+    let phys = |page: u64| backing.map(|b| (b.physical.saturating_add(page.saturating_sub(view.0)), b.lifetime));
+    let pages = match &found {
+        Some((pages, _, more)) if !pages.is_empty() => format!("[{}]{}", pages.iter().map(|&p| format!("{p:#x}:{}", l.page_source(p, phys(p), stamp)))
+            .collect::<Vec<_>>().join(", "), if *more { "+more" } else { "" }),
+        Some(_) => "[none_now]".to_string(),
+        None => "[query_failed]".to_string(),
+    };
+    let debt = match &found {
+        Some((_, debt, _)) if !debt.is_empty() => format!(" tool_debt_pages={debt:x?}"),
+        _ => String::new(),
+    };
+    format!("NFRAME LIVE cpu_watch verdict={} site={} asker={:#x} view={:#x}+{:#x} stamp={stamp} stamp_origin={} ledger_seq={} pages={pages}{debt}",
+        Refusal::Marked.name(), site.0, site.1, view.0, view.1 - view.0, l.stamp_origin(stamp), l.seq)
+}
+
+/// The verdict line of a Reset verdict: the take that reset a written page of the view after the claim's stamp, and the claim that took it.
+fn reset_line(l: &Ledger, site: (&str, u64), view: (u64, u64), stamp: u64, by: String) -> String {
+    format!("NFRAME LIVE cpu_watch verdict={} site={} asker={:#x} view={:#x}+{:#x} stamp={stamp} stamp_origin={} ledger_seq={} reset_by={by}",
+        Refusal::Reset.name(), site.0, site.1, view.0, view.1 - view.0, l.stamp_origin(stamp), l.seq)
 }
 
 /// Whether the CPU left guest `view` (backed by `backing`, the map at `map`)
@@ -316,8 +552,18 @@ pub(crate) fn unwritten_since(view: (u64, u64), backing: DirectBacking, stamp: u
         (views, bytes, current)
     };
     if bytes != backing.len || view.1.checked_sub(view.0) != Some(backing.len) { return Err(Refusal::Aliased) }
-    judge(view, &views, stamp, &LEDGER, marked)?;
-    if LEDGER.lock().physical_change_since(backing, stamp) { return Err(Refusal::Reset); }
+    let site = SITE.with(|s| s.get());
+    let range = (view.0 & !4095, view.1.next_multiple_of(4096));
+    judge_with(view, &views, stamp, &LEDGER, marked, &mut |verdict, ledger| match verdict {
+        Refusal::Marked => trace_marked(ledger, site, view, backing, stamp),
+        Refusal::Reset => trace_reset(ledger, site, view, stamp, |l| l.reset_by(range, stamp)),
+        _ => {}
+    })?;
+    let changed = LEDGER.lock().physical_change_since(backing, stamp);
+    if changed {
+        trace_reset(&LEDGER, site, view, stamp, |l| l.change_by(backing, stamp));
+        return Err(Refusal::Reset);
+    }
     if MAP_GEN.load(Ordering::Acquire) != checked_map { return Err(Refusal::MapMoved) }
     Ok(())
 }
@@ -499,6 +745,138 @@ mod tests {
         for i in 0..=KEPT as u64 { l.note([(0x10_0000 + i * 0x1000, 0x10_1000 + i * 0x1000)]) }
         drop(l);
         assert_eq!(dated_on(&ledger, 0x9000_0000, 0x9000_1000, old, |_| Some(())), None, "a stamp older than the kept notes is unknown");
+    }
+
+    fn direct_backing(physical: u64, len: u64) -> DirectBacking {
+        DirectBacking { physical, len, lifetime: 7, exposure: 0 }
+    }
+
+    /// A recorded port write (`record_port`'s shape) over physical `[physical, physical + len)`.
+    fn port_write(ledger: &Mutex<Ledger>, physical: u64, len: u64) -> u64 {
+        use crate::gpu::native_frame::{issue::seam::RangeMark, resource::Backing};
+        let mut l = ledger.lock();
+        let event = l.seq + 1;
+        let run = Backing {
+            allocation: 7,
+            storage: Storage::Direct(super::super::BackingRun { guest: 0, backing: direct_backing(physical, len), writer_protected: false }),
+            mark: RangeMark { touched: 0, image: 0, cp: 0, map: 0, copies: 0 },
+            watch: event,
+        };
+        l.record(CpuChange::Written { event, run });
+        l.seq
+    }
+
+    /// The verdict line of a made-up mark: it names the page, says whether the port's own host write or a game write the watch caught made
+    /// it, and how the claim's stamp was made. Negative control: the page nobody recorded is a game write; the one the port wrote is the port's.
+    #[test]
+    fn cell_watch_marked_verdict_names_the_page_and_who_wrote_it() {
+        let m = watched(0x6420_0000_0000, 1 << 20);
+        let base = m.0;
+        let w = |off: u64| unsafe { std::ptr::write_volatile((base + off) as *mut u32, 7) };
+        let ledger = Mutex::new(Ledger::new());
+        let view = (base + 0x10000, base + 0x20000);
+        let backing = direct_backing(0x8000_0000, 0x10000);
+        let stamp = ledger.lock().seq;
+        w(0x11000);
+        w(0x12000);
+        // The port wrote the second page after the stamp (physical = backing + 0x2000).
+        let seq = port_write(&ledger, 0x8000_2000, 0x1000);
+        let mut lines = Vec::new();
+        let r = judge_with(view, &[view], stamp, &ledger, marked_raw, &mut |verdict, ledger| {
+            assert_eq!(verdict, Refusal::Marked);
+            lines.push(marked_line(&ledger.lock(), ("fresh_watch", base), view, Some(backing), stamp,
+                watch_pages_raw(view.0, view.1, 4).map(|(pages, more)| (pages, Vec::new(), more))));
+        });
+        assert_eq!(r, Err(Refusal::Marked));
+        assert_eq!(lines.len(), 1, "one line per verdict");
+        let line = &lines[0];
+        assert!(line.contains("verdict=cpu_marked") && line.contains("site=fresh_watch") && line.contains(&format!("asker={base:#x}")), "{line}");
+        assert!(line.contains(&format!("{:#x}:game_write(", base + 0x11000)), "a page nobody recorded: a game write: {line}");
+        assert!(line.contains(&format!("{:#x}:port_write(seq={seq},after_stamp)", base + 0x12000)), "the port's own write: {line}");
+        assert!(line.contains("stamp_origin=undated"), "{line}");
+        // A page cap cuts the list and says so.
+        let cut = watch_pages_raw(view.0, view.1, 1).unwrap();
+        assert_eq!((cut.0.len(), cut.1), (1, true));
+        // A take after the port write resets both marks: the next mark on that page is not the earlier port write's.
+        other_take(&ledger, base, base + (1 << 20));
+        w(0x12000);
+        let l = ledger.lock();
+        assert!(l.page_source(base + 0x12000, Some((0x8000_2000, 7)), stamp).starts_with("game_write("), "a take newer than the port write");
+        // A lost note newer than the page's take is named as such, not as a game write.
+        drop(l);
+        ledger.lock().note_lost([(base + 0x13000, base + 0x14000)]);
+        let l = ledger.lock();
+        assert!(l.page_source(base + 0x13000, Some((0x8000_3000, 7)), stamp).starts_with("lost_note("));
+        // A dropped history says so instead of claiming a game write.
+        let mut dropped = Ledger::new();
+        dropped.floor = 3;
+        assert!(dropped.page_source(base, None, 0).starts_with("game_write_or_dropped_history(floor=3"));
+    }
+
+    /// The verdict line of a made-up reset by another claim's dating take: it names the take, its run, and the claim that took it.
+    /// Negative controls: a take no claim made, a lost note, a dropped history, and a stamp the claim dated itself.
+    #[test]
+    fn cell_watch_reset_verdict_names_the_take_and_the_claim_that_took_it() {
+        let m = watched(0x6430_0000_0000, 1 << 20);
+        let base = m.0;
+        let w = |off: u64| unsafe { std::ptr::write_volatile((base + off) as *mut u32, 7) };
+        let ledger = Mutex::new(Ledger::new());
+        let view = (base + 0x10000, base + 0x20000);
+        let range = (view.0, view.1);
+        // Claim B stamps first. The CPU writes a page of its view. Claim A then dates its own range by one take of its own.
+        let b_stamp = ledger.lock().seq;
+        w(0x11000);
+        let a_since = ledger.lock().seq;
+        let a_take = |out: &mut Vec<u64>| { out.extend(other_take(&ledger, view.0, view.1)); Some(()) };
+        let a_stamp = dated_on(&ledger, view.0, view.1, a_since, a_take).expect("A's dating take is the sole take");
+        let mut lines = Vec::new();
+        let r = judge_with(view, &[view], b_stamp, &ledger, marked_raw, &mut |verdict, ledger| {
+            assert_eq!(verdict, Refusal::Reset);
+            let l = ledger.lock();
+            lines.push(reset_line(&l, ("claim", 0), view, b_stamp, l.reset_by(range, b_stamp)));
+        });
+        assert_eq!(r, Err(Refusal::Reset), "B is refused: another claim's take reset the page");
+        let line = &lines[0];
+        assert!(line.contains("verdict=cpu_reset") && line.contains("stamp_origin=undated"), "{line}");
+        assert!(line.contains(&format!("take(seq={a_stamp},run={:#x}..{:#x},by=claim_dating_take(range={:#x}..{:#x},since={a_since})", base + 0x11000, base + 0x12000, view.0, view.1)), "{line}");
+        // The claim that dated itself shows its stamp as dated.
+        assert!(ledger.lock().stamp_origin(a_stamp).starts_with(&format!("dated(range={:#x}..{:#x},since={a_since},found_pages=true)", view.0, view.1)));
+        // A take no claim made.
+        w(0x12000);
+        let since = ledger.lock().seq;
+        other_take(&ledger, base, base + (1 << 20));
+        let l = ledger.lock();
+        let by = l.reset_by(range, since);
+        assert!(by.contains("by=not_a_claim_dating_take") && by.starts_with("take("), "{by}");
+        // A lost note (a failed take or a port write the map could not date).
+        drop(l);
+        let since = ledger.lock().seq;
+        ledger.lock().note_lost([(view.0, view.0 + 0x1000)]);
+        assert!(ledger.lock().reset_by(range, since).starts_with("lost_note("));
+        // Nothing after the stamp meets the range; or the history was dropped.
+        let now = ledger.lock().seq;
+        assert_eq!(ledger.lock().reset_by(range, now), "none_found");
+        let mut dropped = Ledger::new();
+        dropped.note([(0x1000, 0x2000)]);
+        dropped.floor = 1;
+        assert!(dropped.reset_by((0x1000, 0x2000), 0).starts_with("history_dropped(floor=1"));
+        // A change the port recorded over the claim's backing (the second Reset path).
+        let backing = direct_backing(0x9000_0000, 0x10000);
+        let seq = port_write(&ledger, 0x9000_4000, 0x1000);
+        assert!(ledger.lock().change_by(backing, seq - 1).starts_with(&format!("port_write(seq={seq},phys=0x90004000+0x1000)")));
+        assert_eq!(ledger.lock().change_by(backing, seq), "none_found");
+    }
+
+    /// The asker's name is scoped: nested names restore, and the default is the unnamed claim.
+    #[test]
+    fn cell_watch_site_names_scope_and_restore() {
+        assert_eq!(SITE.with(|s| s.get()), ("claim", 0));
+        with_site("outer", 1, || {
+            assert_eq!(SITE.with(|s| s.get()), ("outer", 1));
+            with_site("inner", 2, || assert_eq!(SITE.with(|s| s.get()), ("inner", 2)));
+            assert_eq!(SITE.with(|s| s.get()), ("outer", 1));
+        });
+        assert_eq!(SITE.with(|s| s.get()), ("claim", 0));
     }
 
     #[test]

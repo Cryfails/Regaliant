@@ -150,13 +150,14 @@ fn classify(verdicts: impl IntoIterator<Item = Option<Result<(), crate::mem::cel
 }
 
 /// The class of the copy over `ranges` (`(start, len)`, each with its backing from `backings`) dated by `(ledger stamp, map generation)`.
-fn judge_ranges(ranges: &[(u64, u64)], backings: &[Option<crate::mem::DirectBacking>], dated: (u64, u64)) -> Watch {
-    classify(ranges.iter().zip(backings).filter(|(r, _)| r.1 > 0).map(|(r, b)| {
+fn judge_ranges(base: u64, ranges: &[(u64, u64)], backings: &[Option<crate::mem::DirectBacking>], dated: (u64, u64)) -> Watch {
+    // (A Marked or Reset answer prints its own capped line, `cpu_watch verdict=`, naming this copy's base: `cell_watch::with_site`.)
+    crate::mem::cell_watch::with_site("fresh_watch", base, || classify(ranges.iter().zip(backings).filter(|(r, _)| r.1 > 0).map(|(r, b)| {
         let backing = (*b)?;
         let end = r.0.checked_add(r.1)?;
         WATCH_QUERIES.fetch_add(1, Relaxed);
         Some(crate::mem::cell_watch::unwritten_since((r.0, end), backing, dated.0, dated.1))
-    }))
+    })))
 }
 
 /// The first registrations of copies are traced with their ranges and class (bounded).
@@ -402,7 +403,7 @@ impl Cursor {
             .map(|&(s, l)| if l == 0 { None } else { s.checked_add(l).and_then(|e| crate::mem::direct_backing(s, e)) })
             .collect();
         let dated = self.born_watch.get(&base).copied();
-        let watch = dated.map_or(Watch::Undated, |d| judge_ranges(ranges, &backings, d));
+        let watch = dated.map_or(Watch::Undated, |d| judge_ranges(base, ranges, &backings, d));
         trace_watch(base, ranges, watch);
         held.insert(base, Held { id, ranges: ranges.to_vec(), gap, watch, dated, backings });
         gap
@@ -449,9 +450,9 @@ impl Cursor {
             keep
         });
         // A copy proved unwritten (or refused for a reason that can change) is asked again; a marked or reset one cannot change class.
-        for h in self.held.get_mut().values_mut() {
+        for (base, h) in self.held.get_mut().iter_mut() {
             if let Some(d) = h.dated.filter(|_| !h.watch.sticky()) {
-                h.watch = judge_ranges(&h.ranges, &h.backings, d);
+                h.watch = judge_ranges(*base, &h.ranges, &h.backings, d);
             }
         }
         let t = self.watch_tally();

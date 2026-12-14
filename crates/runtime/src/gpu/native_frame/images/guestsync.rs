@@ -1427,7 +1427,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
             if !ordered {
-                return Verdict::Refuse(name::IMAGE_TWO_HOMES);
+                // G487 carry (N2c): two homes with no provable order give the memory as the game holds it, counted; strict refuses.
+                return self.unserved(name::IMAGE_TWO_HOMES, "two_homes");
             }
         }
         // A compressed surface (`Entry::compressed`: DCC or HTILE, by the frame-start hole or by a use) is the engine's own plain image: the engine
@@ -2163,7 +2164,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 } else if let Some(pieces) = io.arena.gpu_written_newer_pieces(range, stamp) {
                     pieces
                 } else {
-                    self.homes_newer_pieces(io.arena, *base, range, stamp).ok_or(name::IMAGE_TWO_HOMES)?
+                    match self.homes_newer_pieces(io.arena, *base, range, stamp) {
+                        Some(p) => p,
+                        // G487 carry (N2c): an order the homes table cannot give takes the whole range as the arena's (the memory as it stands).
+                        None if self.carrying() => vec![(range.base, range.base + range.len)],
+                        None => return Err(name::IMAGE_TWO_HOMES),
+                    }
                 };
                 // The bytes another surface's write left over this image's (`images/alias/handoff.rs`) are that surface's image's: it writes
                 // them back, this image's own older copy never does, so no byte has two images writing it in an unproven order.

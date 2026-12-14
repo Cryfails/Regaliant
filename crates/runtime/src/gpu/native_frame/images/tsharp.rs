@@ -783,13 +783,14 @@ impl NativeImages<NoDiag> {
         if self.clear_plane_cuts(request.plane, &runs)? != cuts {
             return Err("resource_version_changed");
         }
+        let carry = self.carrying();
         for run in runs {
             let mut decision = None;
             self.contents.ledger.history.visit_backed(run, &mut |version| {
                 if decision.is_none() && matches!(version.region.resource, history::Resource::Image { .. }) {
-                    decision = Some(Self::plan_resource_view(
+                    decision = Some(Self::plan_resource_view_in(
                         self.image_content_history(), None, version, run, id, run.allocation,
-                        requested, None, None, None, inputs.reader,
+                        requested, None, None, None, inputs.reader, carry,
                     )?);
                 }
                 Ok(())

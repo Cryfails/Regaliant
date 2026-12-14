@@ -1422,9 +1422,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         target: super::resource::ImageId, allocation: u64, requested: &super::resource::ImageLayout,
         access: super::resource::Access, evidence: Option<super::resource::LifetimeClearEvidence<'_>>,
     ) -> Result<super::resource::LifetimeClear, &'static str> {
-        let decision = Self::plan_resource_view(
+        let decision = Self::plan_resource_view_in(
             &self.contents.ledger.history, None, held, current, target, allocation,
-            requested, None, None, None, access,
+            requested, None, None, None, access, self.carrying(),
         )?;
         super::resource::LifetimeClear::prove(decision, target, requested, evidence, access)
     }

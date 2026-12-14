@@ -6502,6 +6502,9 @@ type Facts = Result<Arc<Analysed>, &'static str>;
 pub struct Analysed {
     pub plan: Plan,
     pub image_uses: Vec<super::issue::seam::ImageUses>,
+    /// By resource: the image resource with its `read` flag cleared when the code reads no texel of it (`dispatch_seal::texel_free_view`), for the
+    /// store-only gates that take a `Resource` (the overwrite arm and done, the volume proof). None: the plan's own resource is right.
+    texel_free: Vec<Option<rdna::analysis::Resource>>,
     /// The texel fetches of each image resource (`images::fetches`): with the S# words a dispatch resolves they give the levels a read
     /// reaches (`ImageUses::reach`, per dispatch).
     pub fetches: Vec<Vec<super::images::Fetch>>,
@@ -6892,8 +6895,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }).collect();
         let volume = volume::prove(&insts, &plan, rsrc2);
         let immediate_dword = dispatch_seal::immediate_dword(&insts, &plan);
-        let bounded_volume = plan.resources.iter()
-            .any(|res| res.kind == ResKind::Image && res.written && !res.read && !res.atomic)
+        // A size or LOD query is no texel read: an image the code only stores to and asks the size of is a store-only image (`reads_texels_of`).
+        let texel_free: Vec<Option<rdna::analysis::Resource>> = plan.resources.iter().enumerate()
+            .map(|(i, res)| dispatch_seal::texel_free_view(res, &image_uses.get(i).copied().unwrap_or_default())).collect();
+        let bounded_volume = plan.resources.iter().enumerate()
+            .any(|(i, res)| res.kind == ResKind::Image && res.written
+                && !dispatch_seal::reads_texels_of(res, &image_uses.get(i).copied().unwrap_or_default()))
             .then(|| super::storeproof::prove_bounded_volume(&insts, &plan, rsrc2)).flatten();
         let mut group_stores = Vec::new();
         let group_candidate = plan.resources.iter().any(|r| r.kind == ResKind::Image && r.written)
@@ -6920,7 +6927,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             .and_then(|&pair| dispatch_seal::nonzero_comparison(&insts, &plan, rsrc2, pair));
         let sample_forms = compare::sample_forms(&insts, &plan);
         let buffer_accesses = super::storeproof::buffer_accesses(&insts, &plan, rsrc2);
-        Ok(Arc::new(Analysed { plan, image_uses, fetches, order, fill, image_fill, copy, unbounded_store, store_levels, stores, buffer_accesses, group_stores, volume, bounded_volume, immediate_dword, fmt, mimg, class_agnostic, runtime_images, lod_forms, lod_feed_slot: std::sync::OnceLock::new(), compare_pairs, nonzero_comparison, sample_forms }))
+        Ok(Arc::new(Analysed { plan, image_uses, texel_free, fetches, order, fill, image_fill, copy, unbounded_store, store_levels, stores, buffer_accesses, group_stores, volume, bounded_volume, immediate_dword, fmt, mimg, class_agnostic, runtime_images, lod_forms, lod_feed_slot: std::sync::OnceLock::new(), compare_pairs, nonzero_comparison, sample_forms }))
     }
 
     pub(super) fn place(&self, arena: &dyn Arena, range: GuestRange, storage: bool) -> Result<Placed, Why> {
@@ -8530,7 +8537,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         // A read of it, more levels than views, or levels no proof names are refused by name (the dispatch's
                         // writes would not be known).
                         let named = |n: &'static str| Why::named(refusal::STORAGE_MIPS, n, t.base);
-                        if !compute_decision!(trace, epoch0, MIP_READ, storage_mips_write_only(res)) || res.atomic {
+                        let store_res = analysed.texel_free.get(i).and_then(Option::as_ref).unwrap_or(res);
+                        if !compute_decision!(trace, epoch0, MIP_READ, storage_mips_write_only(store_res)) || res.atomic {
                             return Err(named("storage_mips_read"));
                         }
                         if !compute_decision!(trace, epoch0, MIP_SPAN, storage_mips_span_fits(&t)) {
@@ -8543,7 +8551,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             let mut wk = w;
                             wk[3] = (wk[3] & !(0xf << 12)) | (level << 12);
                             if !super::images::is_null_stand_in(t.base) {
-                                overwrite::arm_with(&mut *cx.images, res, analysed.stores.get(i), &wk, relative, &ovw, i, Some(&mut *trace));
+                                overwrite::arm_with(&mut *cx.images, store_res, analysed.stores.get(i), &wk, relative, &ovw, i, Some(&mut *trace));
                             }
                             views.push((relative, take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &wk, true, false, None, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?));
                         }
@@ -8585,19 +8593,22 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                                 super::images::describe_read(&t, uses, { let view = super::images::view_range(&t); uses.reach.levels(view.0, view.1, t.min_lod) }, &smps)
                             });
                         }
+                        // The store-only gates see the resource as the texels it reads (`Analysed::texel_free`).
+                        let store_res = analysed.texel_free.get(i).and_then(Option::as_ref).unwrap_or(res);
                         if volume_launch_proved && jobs.is_empty() && !cx.unrun.tainted_now()
                             && let Some(cell) = analysed.bounded_volume.as_ref()
-                                .and_then(|proof| overwrite::VolumeCell::prove(proof, res, i, &w, &ovw, &block))
+                                .and_then(|proof| overwrite::VolumeCell::prove(proof, store_res, i, &w, &ovw, &block))
                         {
                             cell.arm(&mut *cx.images, &w);
                             volume_cell = Some((i, cell));
                         } else if !super::images::is_null_stand_in(t.base) {
-                            overwrite::arm_with(&mut *cx.images, res, analysed.stores.get(i), &w, 0, &ovw, i, Some(&mut *trace));
+                            overwrite::arm_with(&mut *cx.images, store_res, analysed.stores.get(i), &w, 0, &ovw, i, Some(&mut *trace));
                         }
                         if let Some(pair) = pair_trace.as_deref_mut() {
                             pair.resource(i, "image_surface");
                         }
-                        let reads_contents = res.read || res.atomic;
+                        // The contents are an input only when the code reads texels (`reads_texels_of`): a size query reads none.
+                        let reads_contents = dispatch_seal::reads_texels_of(res, &analysed.image_uses.get(i).copied().unwrap_or_default());
                         let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, res.written, reads_contents, volume_cell.filter(|(index, _)| *index == i).map(|(_, cell)| cell), uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?;
                         if pin_image_inputs && reads_contents && !surface.is_null() && !super::images::is_null_stand_in(t.base) {
                             let (lo, hi) = if res.written {
@@ -10070,7 +10081,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     for (layer, _, rect) in rects.into_iter().filter(|r| r.1 == 0) {
                         cx.images.mark_dispatch_rect(&mut cx.io, cb, *surface, level, layer, layers, rect);
                     }
-                    overwrite::done_with(&mut *cx.images, &plan.resources[*res], analysed.stores.get(*res), surface.base, level, words, 0, &ovw, *res, Some(&mut *trace));
+                    let store_res = analysed.texel_free.get(*res).and_then(Option::as_ref).unwrap_or(&plan.resources[*res]);
+                    overwrite::done_with(&mut *cx.images, store_res, analysed.stores.get(*res), surface.base, level, words, 0, &ovw, *res, Some(&mut *trace));
                 }
             }
             if let Bound::Mips { res, words, surfaces, levels, .. } = b && !surfaces[0].is_null() {
@@ -10091,7 +10103,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                     }
                     for (level, mip) in dispatch_seal::storage_mip_levels(&t, levels) {
-                        overwrite::done_with(&mut *cx.images, &plan.resources[*res], analysed.stores.get(*res), surfaces[0].base, mip, words, level, &ovw, *res, Some(&mut *trace));
+                        overwrite::done_with(&mut *cx.images, analysed.texel_free.get(*res).and_then(Option::as_ref).unwrap_or(&plan.resources[*res]), analysed.stores.get(*res), surfaces[0].base, mip, words, level, &ovw, *res, Some(&mut *trace));
                     }
                 }
             }
@@ -10389,6 +10401,71 @@ fn writer_log_dispatch_bound_mips_null_views_and_launch_proofs() {
     }
 }
 
+/// Whether the words a skipped store's reach was read from are still the words it was read from (item 5, n20cq). A store with no
+/// descriptor snapshot has its base and extent from words of guest memory read before the reach was decided; if those words changed,
+/// the reach is a guess and the store is unbounded. The whole mark (`Arena::range_mark`: any CPU-touched clip, the image epoch, any CP
+/// word of any queue, the map generation, any copy) moves on almost every command of a live engine, so it proves too little: it is
+/// the first test, and only when it moved is each guest range the words were read from asked of the history
+/// (`Arena::range_unchanged`), which counts only the events that touched that range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceStable {
+    /// The whole mark is equal, or the store has no source words of its own to ask about (a descriptor snapshot or no base at all).
+    Whole,
+    /// The mark moved, and the history proves that no event touched any range the words were read from (there may be none: the words
+    /// came from registers).
+    Own,
+    /// The mark moved, and an event touched one of the ranges.
+    Changed,
+    /// The mark moved, and the ranges were not recorded or the history proves nothing over one (a lost history, a writable alias).
+    Unproven,
+}
+
+impl SourceStable {
+    fn holds(self) -> bool {
+        matches!(self, Self::Whole | Self::Own)
+    }
+}
+
+/// `SourceStable` of one store. `ranges` records, only when the whole mark moved, the guest ranges the store's descriptor words are
+/// read from again (None: they cannot be recorded). No mark (an arena that keeps no history) proves nothing.
+fn source_stable(arena: &dyn Arena, mark: Option<RangeMark>, ranges: impl FnOnce() -> Option<Vec<(u64, u64)>>) -> SourceStable {
+    let Some(mark) = mark else { return SourceStable::Unproven };
+    if arena.range_mark() == Some(mark) {
+        return SourceStable::Whole;
+    }
+    let Some(ranges) = ranges() else { return SourceStable::Unproven };
+    for (base, len) in ranges {
+        match arena.range_unchanged(GuestRange { base, len }, mark) {
+            Some(true) => {}
+            Some(false) => return SourceStable::Changed,
+            None => return SourceStable::Unproven,
+        }
+    }
+    SourceStable::Own
+}
+
+/// The detail of an `unchanged_false_no_descriptor` line: which fields of the mark moved (`touched`: a CPU-touched clip, `image`: the image
+/// epoch, `cp`: a CP word, `map`: the map generation, `copies`: a copy), and what the store's own ranges said.
+fn unchanged_detail(then: Option<RangeMark>, now: Option<RangeMark>, stable: SourceStable) -> String {
+    let moved = match (then, now) {
+        (Some(then), Some(now)) => {
+            let fields: Vec<&str> = [
+                ("touched", then.touched != now.touched), ("image", then.image != now.image), ("cp", then.cp != now.cp),
+                ("map", then.map != now.map), ("copies", then.copies != now.copies),
+            ].into_iter().filter(|&(_, moved)| moved).map(|(name, _)| name).collect();
+            if fields.is_empty() { "none".to_string() } else { fields.join("+") }
+        }
+        _ => "mark_unavailable".to_string(),
+    };
+    let own = match stable {
+        SourceStable::Whole => "whole",
+        SourceStable::Own => "own_unchanged",
+        SourceStable::Changed => "own_changed",
+        SourceStable::Unproven => "own_unproven",
+    };
+    format!("moved={moved} {own}")
+}
+
 /// Which branch of `note_writes` left one output of a skipped dispatch with `Destination::Unbounded`, and why. The history treats one
 /// unbounded blocker as a block on every GPU read (`History::inspect_without`), so the next stop has to name the branch that made it.
 /// `Ok` is a bounded reach (no blocker change). `Err((branch, detail))` is the unbounded case:
@@ -10397,7 +10474,8 @@ fn writer_log_dispatch_bound_mips_null_views_and_launch_proofs() {
 /// - `store_unknown`: the store has no descriptor and no base at all (`Store::Unknown`);
 /// - `unchanged_false_no_descriptor`: no descriptor, and the map or a CP word moved since the first descriptor read;
 /// - `pointer_extent_unknown` / `no_reach`: no descriptor, nothing bounds the range;
-/// - `buffer_or_allocation_failed` / `buffer_or_allocation_unbounded`: the range has no resident, direct backing.
+/// - `buffer_or_allocation_failed` / `buffer_or_allocation_unbounded`: the range has no resident, direct backing; the unbounded one carries
+///   the test that failed (`probe_backing`: the `resident_runs` error name, or the alias walk's case).
 /// Each closure runs only on its branch, so a bounded store pays for no probe.
 fn decide_reach(
     has_descriptor: bool, unchanged: bool, kind: &'static str,
@@ -10421,7 +10499,7 @@ fn decide_reach(
     }
     match allocation() {
         None => Err((if kind == "unknown_at" { "pointer_extent_unknown" } else { "no_reach" }, "")),
-        Some(Ok(Unbounded)) => Err(("buffer_or_allocation_unbounded", "")),
+        Some(Ok(Unbounded)) => Err(("buffer_or_allocation_unbounded", probe())),
         Some(Ok(reach)) => Ok(reach),
         Some(Err(name)) => Err(("buffer_or_allocation_failed", name)),
     }
@@ -10430,13 +10508,15 @@ fn decide_reach(
 /// What `decide_reach` answered: a bounded reach, or the branch and detail that made the store unbounded.
 type Decided = Result<super::resource::Destination, (&'static str, &'static str)>;
 
-/// The game map moved under the snapshot while the reach was decided (`ComputeDestinations` answers it by the name
-/// `cpu_write_mapping_changed`, which `decide_reach` carries as the detail of the branch that asked; `classify_unbounded` carries it when
-/// the map moved between `classify` and the probe that names the case). That is not an unbounded store: it is a retake once the map
-/// work is applied. Any other answer, bounded or not, is final.
+/// The game map moved under the snapshot while the reach was decided, or the image store still owes the map work of a change it took
+/// (`ComputeDestinations` answers them by the names `cpu_write_mapping_changed` and `resource_maps_pending`, `resolve::map_work_owed`,
+/// which `decide_reach` carries as the detail of the branch that asked; `classify_unbounded` carries one when the map moved between
+/// `classify` and the probe that names the case). That is not an unbounded store: it is a retake once the map work is applied. Any other
+/// answer, bounded or not, is final.
 fn moved_map(decided: &Decided) -> bool {
-    matches!(decided, Err((branch, "cpu_write_mapping_changed"))
-        if matches!(*branch, "classify_failed" | "classify_unbounded" | "buffer_or_allocation_failed"))
+    matches!(decided, Err((branch, detail))
+        if super::resolve::map_work_owed(detail)
+            && matches!(*branch, "classify_failed" | "classify_unbounded" | "buffer_or_allocation_failed" | "buffer_or_allocation_unbounded"))
 }
 
 /// One try of a skipped dispatch's reach, for `retake_after_map_work`: a moved map is kept in `moved` and given back as the refusal that
@@ -10460,8 +10540,9 @@ fn unsettle_reach(result: Result<Decided, &'static str>, moved: Option<(&'static
 }
 
 /// The first case inside `ComputeDestinations::classify` that answers `Ok(Unbounded)` for a descriptor, found again by the same steps
-/// (refusal path only; nothing here changes the answer). A reach with a backing the probe cannot fault answers
-/// `direct_aliases_or_map`: the alias walk (`resolve::direct_aliases`) or a map that moved after `classify` looked.
+/// (refusal path only; nothing here changes the answer). A reach with a backing the probe cannot fault names the alias walk's case
+/// (`resolve::alias_walk_case`): `map_moved` (the map moved after `classify` looked), or `alias_walk_direct`, `alias_walk_owned`,
+/// `alias_walk_mixed` by the storage kind of the runs the walk could not prove.
 #[cold]
 fn probe_classify_unbounded(
     descriptor: &super::resource::Descriptor, arena: &dyn Arena, images: &dyn ImageStore,
@@ -10500,7 +10581,7 @@ fn probe_backing(arena: &dyn Arena, images: &dyn ImageStore, bytes: GuestRange) 
     use super::resource::{Region, Resource};
     let reach = Region { resource: Resource::Host, bytes, rect: None, z: None, samples: None };
     match super::resolve::resident_runs(arena, images, reach) {
-        Ok(_) => "direct_aliases_or_map",
+        Ok(runs) => super::resolve::alias_walk_case(arena, &runs),
         Err(name) => name,
     }
 }
@@ -10524,15 +10605,16 @@ fn unbounded_blocker_line(at: &At, program: u64, output: u32, store: &str, branc
     }
 }
 
-/// `attempt` once more after `apply` when the first try meets a game map that moved (`cpu_write_mapping_changed`). The map is read on
-/// other threads while a command is recorded: the change feed may hold map changes the images have not applied, so the retake follows
-/// `apply` (`ImageStore::map_work`), as the pins do (`resolve::pin_selected_images_applying`). A second change refuses. Any other
-/// answer is returned as it is, with no retake.
+/// `attempt` once more after `apply` when the first try meets a game map that moved (`cpu_write_mapping_changed`) or map work the image
+/// store still owes (`resource_maps_pending`; both are `resolve::map_work_owed`). The map is read on other threads while a command is
+/// recorded: the change feed may hold map changes the images have not applied, so the retake follows `apply` (`ImageStore::map_work`),
+/// as the pins do (`resolve::pin_selected_images_applying`). A second change refuses. Any other answer is returned as it is, with no
+/// retake.
 pub(super) fn retake_on_map_change<S, T>(
     state: &mut S, mut attempt: impl FnMut(&mut S) -> Result<T, &'static str>, apply: impl FnOnce(&mut S),
 ) -> Result<T, &'static str> {
     match attempt(state) {
-        Err("cpu_write_mapping_changed") => {
+        Err(why) if super::resolve::map_work_owed(why) => {
             apply(state);
             attempt(state)
         }
@@ -10555,7 +10637,7 @@ pub(super) fn retake_after_map_work<T>(
         note("applied");
         cx.images.map_work(&mut cx.io);
     });
-    if let Err("cpu_write_mapping_changed") = result {
+    if let Err(why) = result && super::resolve::map_work_owed(why) {
         note("refused_again");
     }
     result
@@ -10594,8 +10676,9 @@ fn an_unbounded_blocker_names_the_branch_that_made_it() {
     assert!(matches!(decide_reach(false, true, "unknown_at", never, no_probe, || Some(Ok(made_up_bounded()))), Ok(_)));
     assert_eq!(decide_reach(false, true, "unknown_at", never, no_probe, || None).err(), Some(("pointer_extent_unknown", "")));
     assert_eq!(decide_reach(false, true, "image", never, no_probe, || None).err(), Some(("no_reach", "")));
-    assert_eq!(decide_reach(false, true, "buffer", never, no_probe, || Some(Ok(Unbounded))).err(),
-        Some(("buffer_or_allocation_unbounded", "")));
+    // An unbounded allocation names the test that failed (`probe_backing`); a bounded one runs no probe.
+    assert_eq!(decide_reach(false, true, "buffer", never, || "alias_walk_direct", || Some(Ok(Unbounded))).err(),
+        Some(("buffer_or_allocation_unbounded", "alias_walk_direct")));
     assert_eq!(decide_reach(false, true, "buffer", never, no_probe, || Some(Err("resource_missing_backing"))).err(),
         Some(("buffer_or_allocation_failed", "resource_missing_backing")));
 }
@@ -10716,6 +10799,124 @@ fn a_map_change_between_declaration_and_check_takes_one_retake() {
     assert_eq!(run(1, "cpu_write_mapping_changed"), (Ok(7), 2, 1));
     assert_eq!(run(2, "cpu_write_mapping_changed"), (Err("cpu_write_mapping_changed"), 2, 1));
     assert_eq!(run(1, "resource_missing_backing"), (Err("resource_missing_backing"), 1, 0));
+}
+
+/// Item 1 (n20cq): `resource_maps_pending` (the image store still owes map work) is a retake like a moved map, at every retake of a command
+/// being recorded and in a skipped dispatch's reach; a second answer refuses with the name it was given. Must change nothing: any other
+/// refusal is final at once, and a bounded reach runs no map work.
+#[cfg(test)]
+#[test]
+fn n20cq_maps_pending_is_a_retake_like_a_moved_map() {
+    #[derive(Default)]
+    struct Run { attempts: u32, applied: u32, moves: u32 }
+    let run = |moves: u32, why: &'static str| {
+        let mut state = Run { moves, ..Run::default() };
+        let result = retake_on_map_change(&mut state, |s| {
+            s.attempts += 1;
+            if s.moves > 0 { s.moves -= 1; Err(why) } else { Ok(7u32) }
+        }, |s| s.applied += 1);
+        (result, state.attempts, state.applied)
+    };
+    for name in ["cpu_write_mapping_changed", "resource_maps_pending"] {
+        assert_eq!(run(0, name), (Ok(7), 1, 0), "{name}: no change, no map work");
+        assert_eq!(run(1, name), (Ok(7), 2, 1), "{name}: one retake");
+        assert_eq!(run(2, name), (Err(name), 2, 1), "{name}: a second answer refuses with its own name");
+    }
+    for name in ["resource_missing_backing", "resource_map_changed", "resource_alias_unproven", "dispatch_resource_input_pending"] {
+        assert_eq!(run(1, name), (Err(name), 1, 0), "{name} is final");
+    }
+
+    // The skipped dispatch's reach: the same four branches that retake for a moved map retake for pending map work.
+    struct Reach { moves: u32, attempts: u32, applied: u32 }
+    let go = |moves: u32, branch: &'static str, detail: &'static str| {
+        let (mut reach, mut moved) = (Reach { moves, attempts: 0, applied: 0 }, None);
+        let result = retake_on_map_change(&mut reach, |reach| {
+            reach.attempts += 1;
+            let decided: Decided = if reach.moves > 0 { reach.moves -= 1; Err((branch, detail)) } else { Ok(made_up_bounded()) };
+            settle_reach(decided, &mut moved)
+        }, |reach| reach.applied += 1);
+        (unsettle_reach(result, moved).map(|_| ()), reach.attempts, reach.applied)
+    };
+    let pending = "resource_maps_pending";
+    for branch in ["classify_failed", "classify_unbounded", "buffer_or_allocation_failed", "buffer_or_allocation_unbounded"] {
+        assert_eq!(go(0, branch, pending), (Ok(()), 1, 0), "{branch}");
+        assert_eq!(go(1, branch, pending), (Ok(()), 2, 1), "{branch}: one retake");
+        assert_eq!(go(2, branch, pending), (Err((branch, pending)), 2, 1), "{branch}: a second one stays unbounded and says so");
+    }
+    // Must change nothing: a pending-looking detail on a branch that is not about a reach, and any other detail, are final.
+    for (branch, detail) in [
+        ("store_unknown", pending), ("unchanged_false_no_descriptor", pending), ("pointer_extent_unknown", pending), ("no_reach", pending),
+        ("classify_failed", "resource_missing_backing"), ("buffer_or_allocation_unbounded", "alias_walk_owned"),
+    ] {
+        assert_eq!(go(1, branch, detail), (Err((branch, detail)), 1, 0), "{branch} {detail}");
+    }
+}
+
+/// Item 5 (n20cq): a store with no descriptor snapshot is unchanged when the whole mark is equal, or when the history proves that nothing
+/// touched any guest range its descriptor words were read from. A CP word moving elsewhere leaves the store bounded; a change of its own source words,
+/// a lost history and ranges that were not recorded leave it unbounded.
+#[cfg(test)]
+#[test]
+fn n20cq_a_store_is_unchanged_when_its_own_source_ranges_are() {
+    use std::cell::{Cell, RefCell};
+    struct Marked {
+        now: Cell<RangeMark>,
+        /// The answer of `range_unchanged` for a range, by base; absent: no proof.
+        ranges: RefCell<Vec<(u64, Option<bool>)>>,
+        asked: RefCell<Vec<(u64, u64)>>,
+    }
+    impl Arena for Marked {
+        fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { Err("resource_visibility_unavailable") }
+        fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { Err("desc_block_gpu_written") }
+        fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+        fn range_mark(&self) -> Option<RangeMark> { Some(self.now.get()) }
+        fn range_unchanged(&self, r: GuestRange, since: RangeMark) -> Option<bool> {
+            assert_eq!(since, MARK, "asked since the mark of the first read");
+            self.asked.borrow_mut().push((r.base, r.len));
+            self.ranges.borrow().iter().find(|&&(base, _)| base == r.base).and_then(|&(_, answer)| answer)
+        }
+    }
+    const MARK: RangeMark = RangeMark { touched: 1, image: 2, cp: 3, map: 4, copies: 5 };
+    let arena = |now: RangeMark, ranges: &[(u64, Option<bool>)]| Marked {
+        now: Cell::new(now), ranges: RefCell::new(ranges.to_vec()), asked: RefCell::new(Vec::new()),
+    };
+    let moved = RangeMark { cp: 9, ..MARK };
+    let boom = || -> Option<Vec<(u64, u64)>> { panic!("the ranges are recorded only when the whole mark moved") };
+    // The whole mark is equal: the old rule, nothing recorded, nothing asked.
+    let quiet = arena(MARK, &[]);
+    assert_eq!(source_stable(&quiet, Some(MARK), boom), SourceStable::Whole);
+    assert!(quiet.asked.borrow().is_empty());
+    // A CP word moved elsewhere: the store's own ranges are quiet, so it is unchanged (and bounded).
+    let own = [(0x1000, 8), (0x2000, 4)];
+    let elsewhere = arena(moved, &[(0x1000, Some(true)), (0x2000, Some(true))]);
+    assert_eq!(source_stable(&elsewhere, Some(MARK), || Some(own.to_vec())), SourceStable::Own);
+    assert_eq!(*elsewhere.asked.borrow(), own);
+    // Descriptor words that came from registers record no range: nothing in memory can have changed them.
+    assert_eq!(source_stable(&arena(moved, &[]), Some(MARK), || Some(Vec::new())), SourceStable::Own);
+    // One of its own ranges changed: unbounded, and the walk ends there.
+    let changed = arena(moved, &[(0x1000, Some(false)), (0x2000, Some(true))]);
+    assert_eq!(source_stable(&changed, Some(MARK), || Some(own.to_vec())), SourceStable::Changed);
+    assert_eq!(*changed.asked.borrow(), [(0x1000, 8)]);
+    // A lost history or a writable alias proves nothing; so do ranges that could not be recorded and an arena with no mark.
+    assert_eq!(source_stable(&arena(moved, &[(0x1000, Some(true)), (0x2000, None)]), Some(MARK), || Some(own.to_vec())), SourceStable::Unproven);
+    assert_eq!(source_stable(&arena(moved, &[]), Some(MARK), || None), SourceStable::Unproven);
+    assert_eq!(source_stable(&arena(MARK, &[]), None, boom), SourceStable::Unproven);
+    // What each answer does to the reach: bounded for `Whole` and `Own`, the old unbounded branch for the others.
+    for (stable, bounded) in [(SourceStable::Whole, true), (SourceStable::Own, true), (SourceStable::Changed, false), (SourceStable::Unproven, false)] {
+        let decided = decide_reach(false, stable.holds(), "buffer", || panic!("no descriptor"), || panic!("no probe"),
+            || Some(Ok(made_up_bounded())));
+        assert_eq!(decided.is_ok(), bounded, "{stable:?}");
+        if !bounded {
+            assert_eq!(decided.err(), Some(("unchanged_false_no_descriptor", "")));
+        }
+    }
+    // The line says which fields of the mark moved and what the ranges said.
+    assert_eq!(unchanged_detail(Some(MARK), Some(moved), SourceStable::Changed), "moved=cp own_changed");
+    assert_eq!(unchanged_detail(Some(MARK), Some(RangeMark { touched: 8, image: 8, cp: 8, map: 8, copies: 8 }), SourceStable::Unproven),
+        "moved=touched+image+cp+map+copies own_unproven");
+    assert_eq!(unchanged_detail(Some(MARK), Some(MARK), SourceStable::Whole), "moved=none whole");
+    assert_eq!(unchanged_detail(Some(MARK), None, SourceStable::Unproven), "moved=mark_unavailable own_unproven");
+    assert_eq!(unchanged_detail(None, Some(MARK), SourceStable::Unproven), "moved=mark_unavailable own_unproven");
 }
 
 impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamCompute<C, P, W> {
@@ -10916,13 +11117,37 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     Store::UnknownAt(why, base) => (cx.io.arena.pointer_extent(*base, true).ok()
                         .map(|len| (GuestRange { base: *base, len }, false)), *why),
                 };
-                let unchanged = mark.is_some_and(|mark| cx.io.arena.range_mark() == Some(mark));
                 let kind = match &s {
                     Store::Buffer(_) => "buffer",
                     Store::Image(..) => "image",
                     Store::Unknown(_) => "unknown",
                     Store::UnknownAt(..) => "unknown_at",
                 };
+                // A store with a descriptor snapshot is decided by `classify`, and one with no base at all is unknown whatever the mark did:
+                // only a store with no snapshot asks whether its own source words are unchanged (`source_stable`).
+                let stable = if descriptor.is_some() || kind == "unknown" {
+                    SourceStable::Whole
+                } else {
+                    source_stable(cx.io.arena, mark, || {
+                        let res = plan.resources.get(output)?;
+                        let log = std::cell::RefCell::new(Vec::new());
+                        let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: None, blanket: false, log: Some(&log), sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: () };
+                        match res.kind {
+                            ResKind::Global => {
+                                super::ranges::RecordedBindings::new(plan).global_range(&guest, res, &user, addr, None).ok()?;
+                            }
+                            ResKind::Buffer | ResKind::Image => {
+                                for p in res.dwords.iter().take(8) {
+                                    guest.prov(p, &user, addr).ok()?;
+                                }
+                            }
+                            _ => return None,
+                        }
+                        let read = log.borrow().clone();
+                        Some(read)
+                    })
+                };
+                let unchanged = stable.holds();
                 // A game map that moved under the snapshot is one retake after the map work, as the pins do (`resolve.rs`
                 // `buffer_or_allocation` answers it by name); only a second change leaves the store unbounded, and the line names it.
                 let mut moved = None;
@@ -10933,7 +11158,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     let decided = decide_reach(
                         descriptor.is_some(), unchanged, kind,
                         || resolver.classify(*at, descriptor.as_ref().expect("a descriptor is present when classify runs")),
-                        || probe_classify_unbounded(descriptor.as_ref().expect("a descriptor is present when classify runs"), cx.io.arena, &*cx.images),
+                        || match &descriptor {
+                            Some(descriptor) => probe_classify_unbounded(descriptor, cx.io.arena, &*cx.images),
+                            None => maybe_reach.map_or("no_reach", |(r, _)| probe_backing(cx.io.arena, &*cx.images, r)),
+                        },
                         || maybe_reach.map(|(r, exact)| resolver.buffer_or_allocation(r, exact)),
                     );
                     settle_reach(decided, &mut moved)
@@ -10941,6 +11169,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 let reach = match unsettle_reach(decided, moved) {
                     Ok(reach) => reach,
                     Err((branch, detail)) => {
+                        let moved_fields;
+                        let detail = if branch == "unchanged_false_no_descriptor" {
+                            moved_fields = unchanged_detail(mark, cx.io.arena.range_mark(), stable);
+                            moved_fields.as_str()
+                        } else {
+                            detail
+                        };
                         unbounded_blocker_line(at, program, output as u32, kind, branch, detail, why);
                         super::resource::Destination::Unbounded
                     }

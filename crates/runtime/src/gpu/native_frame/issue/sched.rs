@@ -24,6 +24,8 @@ use super::barrier::{CpTransfer, VkRecorder};
 use super::replay_instance_counter::{Probe as InstanceCounter, Sources as CounterSources};
 use super::allwhy::writer_log::{ExecutedWrite, Extent, Origin, Predication, ReadVersion, Reservation, Resource, Strength, WriterFence, WriterOwner};
 use super::seam::{Arena, BufRef, CmdNote, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Reasons, Recorder, ShaderStore, Unrun, hole};
+use crate::gpu::native_pass::direct::store::compute::{ReplayExecutable, ReplayForms};
+use crate::gpu::native_pass::direct::store::fromsave::PlacedObjects;
 use crate::gpu::native_frame::compute::{At, DispatchPacket, DispatchSink, GuestRange, Lookup, ProgramRegistry, ReplayKey, Verdict};
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LabelBook, Words};
 use crate::gpu::native_frame::file_host::FileHost;
@@ -1869,6 +1871,19 @@ pub struct SavedRegistry {
     /// (`header_after`), never one `find_headerless` accepted: what the game's own registrations of the frame's programs were made from
     /// (`found`). Sorted and without repeats by its type.
     found: Mutex<BTreeSet<(u64, u64)>>,
+    /// Saved replay only (`with_forms`): the store's installed compute forms. A program with no header whose content hash they hold is
+    /// registered by `find_headerless` with or without module evidence (owner G487: a missing proof of where the code sits does not skip
+    /// the dispatch; only a program the store does not hold does).
+    forms: Option<ReplayForms>,
+    /// Saved replay only (`with_executable`): the game's own executable, which proves the words of a detached built-in program.
+    executable: Option<Arc<ReplayExecutable>>,
+    /// The objects the game's executable places for graphics code with no object beside it (`with_placed_objects`). The replay's stage
+    /// decode (`NativeStages::on_saved`) takes them through `set_placed_objects`. None: the decode reads the live process's own (none in a replay).
+    placed: Option<Arc<PlacedObjects>>,
+    /// How many programs `find_headerless` registered by the store's forms alone, by whether the executable proves the words:
+    /// (proven, unproven). One per distinct address and frame (the lookup cache answers the rest).
+    proven: AtomicU64,
+    unproven: AtomicU64,
 }
 
 /// The program size a registration holds: 1 byte to 1 MiB less one, as the game's registry keeps it (`agc::shader_code_size`
@@ -2050,7 +2065,7 @@ impl<const REPLAY: bool> HeaderBytes for HeaderView<'_, '_, REPLAY> {
 
 impl SavedRegistry {
     pub fn new(host: Arc<FileHost>, table: Arc<LiveTable>) -> SavedRegistry {
-        SavedRegistry { host, table: RwLock::new(table), cache: Mutex::new(HashMap::new()), stages: Mutex::new(HashMap::new()), next: AtomicU64::new(1), headerless: Default::default(), found: Mutex::new(BTreeSet::new()) }
+        SavedRegistry { host, table: RwLock::new(table), cache: Mutex::new(HashMap::new()), stages: Mutex::new(HashMap::new()), next: AtomicU64::new(1), headerless: Default::default(), found: Mutex::new(BTreeSet::new()), forms: None, executable: None, placed: None, proven: AtomicU64::new(0), unproven: AtomicU64::new(0) }
     }
 
     /// A registry that is not on a frame yet (`begin_frame` puts it on one), with the store's headerless compute programs.
@@ -2061,6 +2076,36 @@ impl SavedRegistry {
     pub fn with_headerless(mut self, keys: Vec<ReplayKey>) -> SavedRegistry {
         self.headerless = keys.into_iter().collect();
         self
+    }
+
+    /// The store's installed compute forms (`ShaderStore::headerless_forms`): a headerless program they hold by content hash is registered
+    /// (`find_headerless`). Replay only; a registry without them answers as it always did.
+    pub(crate) fn with_forms(mut self, forms: ReplayForms) -> SavedRegistry {
+        self.forms = Some(forms);
+        self
+    }
+
+    /// The game's executable (`hdrless::executable_in`): a headerless program whose words it holds at that address is counted proven.
+    pub(crate) fn with_executable(mut self, executable: Option<Arc<ReplayExecutable>>) -> SavedRegistry {
+        self.executable = executable;
+        self
+    }
+
+    /// The executable's placed graphics objects, for the replay's stage decode (`placed_objects`).
+    pub(crate) fn with_placed_objects(mut self, placed: Arc<PlacedObjects>) -> SavedRegistry {
+        self.placed = Some(placed);
+        self
+    }
+
+    /// The placed objects this registry carries (None: none were given).
+    pub(crate) fn placed_objects(&self) -> Option<Arc<PlacedObjects>> {
+        self.placed.clone()
+    }
+
+    /// (proven, unproven): the headerless programs registered by the store's forms alone, by whether the game's executable proves their
+    /// words (`find_headerless`). Counted once per distinct address and frame.
+    pub fn headerless_counts(&self) -> (u64, u64) {
+        (self.proven.load(Ordering::Relaxed), self.unproven.load(Ordering::Relaxed))
     }
 
     /// A frame starts: `table` is its listed blocks. What was found in the last frame's memory is forgotten.
@@ -2092,10 +2137,32 @@ impl SavedRegistry {
     fn find_headerless(&self, code: u64) -> Lookup {
         let table = self.table.read().clone();
         let Some(p) = super::super::lr::hdrless::read_program(&self.host, &table, code) else { return Lookup::Absent };
-        if !p.held_by(&self.headerless) {
+        if p.held_by(&self.headerless) {
+            return Lookup::Registered { number: self.next.fetch_add(1, Ordering::Relaxed), size: p.bytes };
+        }
+        // No module or register evidence: the program is the game's own built-in one (its object sits in the executable's data, so no header
+        // follows the code). Its identity is the content hash of the words in memory, which is the store's own key. A hash the store holds is
+        // registered and runs with the words as they are in the game's memory at that point (owner G487); the executable's match, where
+        // there is an executable, only makes the count "proven". A hash the store does not hold stays Absent ("no shader").
+        if !self.forms.as_ref().is_some_and(|forms| forms.installed(p.hash)) {
             return Lookup::Absent;
         }
+        let counter = if self.executable_holds(code, p.bytes) { &self.proven } else { &self.unproven };
+        counter.fetch_add(1, Ordering::Relaxed);
         Lookup::Registered { number: self.next.fetch_add(1, Ordering::Relaxed), size: p.bytes }
+    }
+
+    /// Whether the game's executable holds exactly the `bytes` of code now read at `code` (the saved words, read once more here: the
+    /// registry's reader keeps no words). No executable, or a read that does not give all the bytes: not proven. One read of at most a
+    /// program's bytes per distinct address and frame.
+    fn executable_holds(&self, code: u64, bytes: usize) -> bool {
+        let Some(executable) = &self.executable else { return false };
+        let mut raw = vec![0u8; bytes];
+        if self.host.read_saved_exact(code, &mut raw).is_err() {
+            return false;
+        }
+        let words: Vec<u32> = raw.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        executable.matches(code, &words)
     }
 
     /// The header laid out after the code at `code` (256-byte aligned, magic and version, a size that ends at it). The search covers
@@ -2300,7 +2367,7 @@ impl ProgramRegistry for SavedRegistry {
             return *l;
         }
         let l = match self.find(addr) {
-            Lookup::Absent if !self.headerless.is_empty() => self.find_headerless(addr),
+            Lookup::Absent if !self.headerless.is_empty() || self.forms.is_some() => self.find_headerless(addr),
             l => l,
         };
         self.cache.lock().insert(addr, l);
@@ -3140,6 +3207,105 @@ mod tests {
         live.add(OB, OB + 0x1_0000);
         registry.begin_frame(Arc::new(LiveTable::new(Arc::new(super::super::arena::RunTable::new(vec![(OB, 0x1_0000)])), live)));
         (host, registry)
+    }
+
+    // ---- CSX: a headerless program (the executable's built-in compute program) the store's forms hold by content hash
+
+    /// The `found_rig` frame (headered compute A at OB, headerless s_endpgm E at OB+0x2000), with a registry that has no headerless keys:
+    /// the store's forms (`hashes` installed) and the executable (`exe`: words it holds at E's address) are the only evidence.
+    fn csx_rig(tag: &str, installed: Option<&[u64]>, exe: Option<&[u32]>) -> (Arc<SavedRegistry>, u64) {
+        use crate::gpu::native_frame::file_host::testsave::{Deflate, TestFrame, display, temp_dir, write};
+        let mut mem = vec![0u8; 0x1_0000];
+        put_header(&mut mem, OB, OB + 0x100, 0, OB, 0x100, OB + 0x160, 0, 0);
+        mem[0x2000..0x2004].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
+        let dir = temp_dir(tag);
+        write(&dir, "csx", &[TestFrame { flip: 1, display: display(), trace: Vec::new(), blocks: vec![(OB, mem)] }], Deflate::Zlib);
+        let save = Arc::new(crate::gpu::native_frame::file_host::Save::open(&dir).unwrap());
+        let host = Arc::new(FileHost::new(save, 0).unwrap());
+        let hash = crate::gpu::native_frame::compute::content_hash(&[0xBF81_0000]);
+        let mut registry = SavedRegistry::unframed(host, Vec::new());
+        if let Some(hashes) = installed {
+            registry = registry.with_forms(crate::gpu::native_pass::direct::store::compute::ReplayForms::installed_for_test(hashes));
+        }
+        if let Some(words) = exe {
+            registry = registry.with_executable(Some(Arc::new(ReplayExecutable::for_test(OB + 0x2000, words))));
+        }
+        let registry = Arc::new(registry);
+        let mut live = super::super::arena::RangeSet::default();
+        live.add(OB, OB + 0x1_0000);
+        registry.begin_frame(Arc::new(LiveTable::new(Arc::new(super::super::arena::RunTable::new(vec![(OB, 0x1_0000)])), live)));
+        (registry, hash)
+    }
+
+    #[test]
+    fn csx_detached_eboot_compute_registers_unproven() {
+        // No header after the code, no map table, no register form, and no executable: the store's forms hold the content hash, so the
+        // program is registered and counted unproven (owner G487), not skipped. Asking again is a cache hit and counts nothing.
+        let (reg, hash) = csx_rig("csxunproven", Some(&[hash_of_endpgm()]), None);
+        assert_eq!(hash, hash_of_endpgm());
+        let first = reg.lookup(OB + 0x2000);
+        assert!(matches!(first, Lookup::Registered { size: 4, .. }), "{first:?}");
+        assert_eq!(reg.headerless_counts(), (0, 1));
+        assert_eq!(reg.lookup(OB + 0x2000), first);
+        assert_eq!(reg.headerless_counts(), (0, 1));
+        assert_eq!(reg.found(), Vec::<(u64, u64)>::new(), "a headerless program is never listed as header-identified");
+    }
+
+    fn hash_of_endpgm() -> u64 {
+        crate::gpu::native_frame::compute::content_hash(&[0xBF81_0000])
+    }
+
+    #[test]
+    fn csx_detached_eboot_compute_proven_by_executable() {
+        let (reg, hash) = csx_rig("csxproven", Some(&[hash_of_endpgm()]), Some(&[0xBF81_0000]));
+        assert_eq!(hash, hash_of_endpgm());
+        assert!(matches!(reg.lookup(OB + 0x2000), Lookup::Registered { size: 4, .. }));
+        assert_eq!(reg.headerless_counts(), (1, 0));
+        // The executable holds other words at that address: still registered (the store holds the hash), counted unproven.
+        let (reg, _) = csx_rig("csxother", Some(&[hash_of_endpgm()]), Some(&[0xBF81_0001]));
+        assert!(matches!(reg.lookup(OB + 0x2000), Lookup::Registered { size: 4, .. }));
+        assert_eq!(reg.headerless_counts(), (0, 1));
+    }
+
+    #[test]
+    fn csx_hash_not_in_store_stays_unregistered() {
+        // Must change nothing: a program the store does not hold ("no shader") is Absent, which the dispatch names `cs_pgm_unregistered`, even
+        // with an executable that holds its words; and a registry with no forms answers as it always did.
+        let (reg, _) = csx_rig("csxabsent", Some(&[0xdead_beef]), Some(&[0xBF81_0000]));
+        assert_eq!(reg.lookup(OB + 0x2000), Lookup::Absent);
+        assert_eq!(reg.headerless_counts(), (0, 0));
+        let (reg, _) = csx_rig("csxnoforms", None, Some(&[0xBF81_0000]));
+        assert_eq!(reg.lookup(OB + 0x2000), Lookup::Absent);
+        assert_eq!(reg.headerless_counts(), (0, 0));
+        // An address in no listed block, or one that holds no program, is Absent whatever the forms hold.
+        let (reg, _) = csx_rig("csxunlisted", Some(&[hash_of_endpgm()]), None);
+        assert_eq!(reg.lookup(OB + 0x10_0000), Lookup::Absent);
+        assert_eq!(reg.lookup(OB + 0x3000), Lookup::Absent);
+        assert_eq!(reg.headerless_counts(), (0, 0));
+    }
+
+    #[test]
+    fn csx_headered_program_unchanged() {
+        // Must change nothing: a program with a header after its code is identified by the header, as before; the forms are not read for
+        // it, nothing is counted, and it is listed as header-identified.
+        let (reg, _) = csx_rig("csxheadered", Some(&[hash_of_endpgm()]), Some(&[0xBF81_0000]));
+        assert!(matches!(reg.lookup(OB), Lookup::Registered { size: 0x100, .. }));
+        assert_eq!(reg.headerless_counts(), (0, 0));
+        assert_eq!(reg.found(), vec![(OB + 0x100, OB)]);
+    }
+
+    #[test]
+    fn csx_s3_registry_placed_objects_reach_the_stage_decode() {
+        use crate::gpu::native_frame::stagedecode::{DeviceFacts, NativeStages};
+        // S3: the registry carries the executable's placed objects only when the replay gave them; `NativeStages::on_saved` hands them to
+        // `set_placed_objects`, so the decode keys headerless stages by them instead of reading the live process's (none in a replay).
+        let (reg, _) = csx_rig("csxplaced", None, None);
+        assert!(reg.placed_objects().is_none(), "none given: none carried");
+        let placed = Arc::new(PlacedObjects::of_entries([(OB + 0x2000, Err("eboot_object_unresolved"))]));
+        let with = Arc::new(SavedRegistry::unframed(reg.host.clone(), Vec::new()).with_placed_objects(placed));
+        assert_eq!(with.placed_objects().map(|p| p.len()), Some(1));
+        let stages = NativeStages::<NoDiag>::on_saved(true, DeviceFacts::default(), with);
+        assert_eq!(stages.placed_objects_state(), (1, None), "the decode keys by the registry's objects");
     }
 
     #[test]

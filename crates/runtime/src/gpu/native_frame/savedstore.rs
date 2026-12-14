@@ -318,6 +318,27 @@ pub fn note_live_root(root: &Path) -> Result<bool, String> {
     Ok(note_whole_set(lists.first().map_or("", String::as_str)))
 }
 
+/// The refusal an offline open answers when a root that holds the whole-game list (`saves/whole.keys`) is asked under another list name.
+pub const SHARED_LIST_NOT_WHOLE_SET: &str = "shared_list_not_whole_set";
+
+/// The offline opener's call of `note_whole_set` (`SavedStore::open_shared`): the form of the draws' keys is decided from the root, as
+/// `note_live_root` decides it for the live opener. A root that holds the whole-game list (`<root>/saves/whole.keys`) is the whole
+/// set; it is asked as `whole` only. Asked under any other list name it stops here, by name (`shared_list_not_whole_set`), instead of
+/// running with the plain form of key (`Origin::SavedFrame`) against a set that holds only `Origin::GameFile` entries, where every draw
+/// would miss the store. A root with no whole list is a per-save store, asked under its list's name as before (the form is off). The
+/// name `whole` asked of a root with no whole list is left to the loader (it names the missing list). Reads one file's existence.
+pub fn note_shared_root(root: &Path, name: &str) -> Result<bool, String> {
+    let set = crate::gpu::native_pass::direct::store::wholetool::SET_NAME;
+    if name != set && root.join("saves").join(format!("{set}.keys")).is_file() {
+        return Err(format!(
+            "{SHARED_LIST_NOT_WHOLE_SET}: the store root {} holds the whole-game list ({set}.keys) and was asked for the list {name:?}: \
+             a whole root is asked as {set:?} (--keys {set}), because its draws' keys have the whole-game form only",
+            root.display()
+        ));
+    }
+    Ok(note_whole_set(name))
+}
+
 impl SavedStore {
     #[cfg(test)]
     pub(super) fn draw_lookup_fixture(code: &[u32]) -> (Self, GraphicsKey) {
@@ -381,7 +402,7 @@ impl SavedStore {
     pub(super) fn open_shared_observing_compute(
         root: &Path, name: &str, loaded: impl FnMut(u64, ash::vk::ShaderEXT, &[u32]),
     ) -> Result<SavedStore, String> {
-        let whole = note_whole_set(name);
+        let whole = note_shared_root(root, name)?;
         let c = crate::gpu::vk::ctx();
         // A store of bindless programs (`m1-store/bindless-*`): the draws' keys are of the bindless form.
         crate::gpu::native_pass::direct::store::tool::set_bindless_records(crate::gpu::native_pass::direct::store::shared::is_bindless_root(root));
@@ -411,7 +432,9 @@ impl SavedStore {
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let refusals = keys.dispatch.iter().map(|(p, n)| (*p, intern(n))).collect();
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
-        Ok(SavedStore { store, compute, conditional: HashMap::new(), shared: true, refusals, compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true), translation_receipts: None })
+        // The miss log is on, as live has it (S4): a draw the store lacks names its keys (`NFRAME LIVE store_refused`), so the next replay can
+        // say which pair is missing. One lock and one set probe per miss; a hit costs nothing.
+        Ok(SavedStore { store, compute, conditional: HashMap::new(), shared: true, refusals, compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: Some(MissLog::default()), forms: super::forms::FormService::vulkan(true), translation_receipts: None })
     }
 
     /// Whether a draw waits for its second form (a replay: the census does not depend on compile timing) or is held back while it builds
@@ -1501,6 +1524,43 @@ mod tests {
         assert!(!crate::gpu::native_frame::stagedecode::whole_rt());
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(note_live_root(&root), Ok(false), "a root with no saves folder is no whole set");
+    }
+
+    /// The offline opener decides the key form from the root (`note_shared_root`): a root with the whole list asked as `whole` is the whole
+    /// set; asked under another name it stops by name; a root with only a per-save list is the plain form; and the live opener's rules
+    /// (`note_live_root`) are untouched.
+    #[test]
+    fn csx_s2_a_whole_root_asked_under_another_name_stops_at_open() {
+        let _one = WHOLE_FORM.lock();
+        let root = std::env::temp_dir().join(format!("dsport-shared-root-{}", std::process::id()));
+        let saves = root.join("saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        let list = |name: &str| std::fs::write(saves.join(format!("{name}.keys")), "").unwrap();
+        list("whole");
+        assert_eq!(note_shared_root(&root, "whole"), Ok(true));
+        assert!(crate::gpu::native_frame::stagedecode::whole_rt());
+        // The same root asked as a per-save list (the copy the runner made): a named stop, and the form switch is not touched.
+        let stray = note_shared_root(&root, "title-0e11cdec-sess").unwrap_err();
+        assert!(stray.starts_with(SHARED_LIST_NOT_WHOLE_SET), "{stray}");
+        assert!(stray.contains("--keys whole"), "{stray}");
+        assert!(crate::gpu::native_frame::stagedecode::whole_rt(), "a refused open changes nothing");
+        // A stray list beside the whole list does not matter when the whole list is asked.
+        list("title-0e11cdec-sess");
+        assert_eq!(note_shared_root(&root, "whole"), Ok(true));
+        // Must change nothing: a root with only per-save lists is the plain form, asked under any of its names.
+        std::fs::remove_file(saves.join("whole.keys")).unwrap();
+        assert_eq!(note_shared_root(&root, "title-0e11cdec-sess"), Ok(false));
+        assert!(!crate::gpu::native_frame::stagedecode::whole_rt());
+        // Must change nothing: no saves folder, no whole list; the name decides as before.
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(note_shared_root(&root, "x-sess"), Ok(false));
+        assert_eq!(note_shared_root(&root, "whole"), Ok(true));
+        // The live opener's own rule is unchanged: a whole list beside another list is still refused there.
+        std::fs::create_dir_all(&saves).unwrap();
+        list("whole");
+        list("x-sess");
+        assert!(note_live_root(&root).unwrap_err().contains("whole-game list and 1 other"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Opening the whole-game set turns on the whole form of the draws' keys, and any per-save list turns it off.

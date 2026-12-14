@@ -6667,8 +6667,7 @@ fn trace_dcc_draw_bind(why: &'static str, words: &[u32; 8], write: bool, uses: I
     if !dcc_reader_reason(why, words) {
         return;
     }
-    let read = uses.sample || uses.gather || uses.fetch || uses.other
-        || uses.without_forms() == ImageUses::default();
+    let read = uses.reads_texels();
     if read {
         let texture = crate::gpu::desc::Tsharp::decode(words);
         let levels = super::images::read_levels(&texture, uses, write);

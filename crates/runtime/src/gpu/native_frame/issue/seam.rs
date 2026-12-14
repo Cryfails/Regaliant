@@ -2599,7 +2599,8 @@ impl std::hash::Hash for FormTag {
 
 /// The image operations a program applies to one image resource, by kind. All false: nothing is proven (a resource no
 /// instruction names). `store` is `image_store` or `image_store_mip`. `other` is any instruction that is not a plain
-/// sample, a non-compare gather, a fetch or a store (compare, atomic, resource info, lod query, an unnamed opcode).
+/// sample, a non-compare gather, a fetch or a store (compare, atomic, resource info, lod query, a packed store, an unnamed opcode). Whether the
+/// uses read a texel is one rule, `ImageUses::reads_texels` (`images/envelope.rs`): a size query, a LOD query and a packed store read none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ImageUses {
     pub sample: bool,

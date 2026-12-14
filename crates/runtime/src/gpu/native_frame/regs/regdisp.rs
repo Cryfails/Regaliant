@@ -202,6 +202,22 @@ const fn bit(bits: &[u64], index: usize) -> bool {
 /// probe anyway, so one load serves both). Bit 32 is `layout::EVERY_WRITE`, bits 0 to 31 the layout key.
 const REFUSED_BIT: u64 = 1 << 33;
 
+// PGM_LO/HI for the graphics stages registered by AGC (PS, ES, LS, GS, HS).
+// Keep the register indices in stage-kind order, independent of packet layout.
+pub(in crate::gpu::native_frame) const GRAPHICS_PROGRAM_LO: [u32; 5] = [0x008, 0x0c8, 0x148, 0x088, 0x108];
+const PROGRAM_WRITE: u64 = 1 << 34;
+
+const fn graphics_program_word(index: u32) -> u8 {
+    let mut stage = 0;
+    while stage < GRAPHICS_PROGRAM_LO.len() {
+        if index & !1 == GRAPHICS_PROGRAM_LO[stage] {
+            return 1 << stage;
+        }
+        stage += 1;
+    }
+    0
+}
+
 /// The flag word of every register dword of a window: the layout key (`layout::build_keys`) and `REFUSED_BIT` where the bitmap has the bit.
 const fn build_flags<const N: usize, const W: usize>(space: Space, bits: &[u64; W]) -> [u64; N] {
     const { assert!(W * 64 == N) };
@@ -210,6 +226,9 @@ const fn build_flags<const N: usize, const W: usize>(space: Space, bits: &[u64; 
     while i < N {
         if bits[i >> 6] >> (i & 63) & 1 != 0 {
             out[i] |= REFUSED_BIT;
+        }
+        if matches!(space, Space::Sh) && graphics_program_word(i as u32) != 0 {
+            out[i] |= PROGRAM_WRITE;
         }
         i += 1;
     }
@@ -228,7 +247,10 @@ pub fn flag_word(space: Space, index: usize) -> u64 {
         Space::Sh => &FLAGS_SH,
         Space::Uc => &FLAGS_UC,
     };
-    t.get(index).copied().unwrap_or(0)
+    let flags = t.get(index).copied().unwrap_or(0);
+    // Regs::set uses the per-write probe. Route a program word through it
+    // even when that value does not generate a layout diagnostic.
+    if flags & PROGRAM_WRITE != 0 { flags | layout::EVERY_WRITE } else { flags }
 }
 
 /// The bitmap of a window.
@@ -312,6 +334,7 @@ pub const BEYOND_FILE_PAIR_DETAIL: u32 = 4;
 #[derive(Clone, Default, Debug)]
 pub struct Pending {
     map: HashMap<u32, u32>,
+    graphics_program_writes: u8,
     /// Writes that set a bit or enum value only one of the two register tables defines (`layout`): byte address -> count.
     layout: HashMap<u32, u32>,
 }
@@ -334,9 +357,16 @@ impl Pending {
     #[cold]
     #[inline(never)]
     pub fn note_layout(&mut self, space: Space, index: u32, value: u32) {
+        if space == Space::Sh {
+            self.graphics_program_writes |= graphics_program_word(index);
+        }
         if layout::flags(space, index, value) != 0 {
             bump(&mut self.layout, base(space) + 4 * index);
         }
+    }
+
+    pub(in crate::gpu::native_frame) fn take_graphics_program_writes(&mut self) -> u8 {
+        std::mem::take(&mut self.graphics_program_writes)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -417,6 +447,9 @@ fn pairs_in<const N: usize>(arr: &mut [u32; N], pending: &mut Pending, space: Sp
         if f & REFUSED_BIT != 0 {
             pending.note(space, index as u32);
         }
+        if f & PROGRAM_WRITE != 0 {
+            pending.graphics_program_writes |= graphics_program_word(index as u32);
+        }
         probed |= layout::probe(f, v);
     }
     if probed != 0 {
@@ -455,6 +488,9 @@ fn run_in<const N: usize>(arr: &mut [u32; N], pending: &mut Pending, space: Spac
         *slot = v;
         if f & REFUSED_BIT != 0 {
             pending.note(space, index as u32);
+        }
+        if f & PROGRAM_WRITE != 0 {
+            pending.graphics_program_writes |= graphics_program_word(index as u32);
         }
         probed |= layout::probe(f, v);
     }

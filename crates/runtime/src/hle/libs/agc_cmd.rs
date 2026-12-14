@@ -296,6 +296,12 @@ fn draw_initiator(modifier: u64, source_select: u32) -> u32 {
     source_select | extra
 }
 
+// The AGC indirect draw imports have no start-instance register argument.
+// Their packet field is zero. A shader can still declare a user-data slot;
+// the native issue path checks that declaration before using the record.
+pub(crate) const INDIRECT_START_INSTANCE_NO_REGISTER: u32 = 0;
+pub(crate) const INDIRECT_GS_USER_DATA_0: u32 = 0x8c;
+
 /// Dispatch initiator: COMPUTE_SHADER_EN | FORCE_START_AT_000 | Agc flag bits
 /// (ORDER_MODE, USE_THREAD_DIMENSIONS, ...).
 fn dispatch_initiator(modifier: u32) -> u32 {
@@ -907,20 +913,20 @@ sysv! {
     }
     fn sceAgcDcbDrawIndexIndirectGetSize() -> u64 { 20 }
     fn sceAgcDcbDrawIndirect(cb: u64, offset: u32, modifier: u64) -> u64 {
-        emit(cb, &[hdr(op::DRAW_INDIRECT, 4, DCB), offset, 0, 0, draw_initiator(modifier, 2)])
+        emit(cb, &[hdr(op::DRAW_INDIRECT, 4, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, draw_initiator(modifier, 2)])
     }
     fn sceAgcDcbDrawIndirectGetSize() -> u64 { 20 }
     /// DRAW_INDIRECT_MULTI: offset, base vtx loc, start inst loc, flags
     /// (count_indirect_enable bit 30), count, count addr lo/hi, stride, initiator.
     fn sceAgcDcbDrawIndirectMulti(cb: u64, offset: u32, count_indirect: u32, max_count: u32, count_addr: u64, stride: u32, modifier: u64) -> u64 {
-        emit(cb, &[hdr(op::DRAW_INDIRECT_MULTI, 9, DCB), offset, 0, 0, (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, 2)])
+        emit(cb, &[hdr(op::DRAW_INDIRECT_MULTI, 9, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, 2)])
     }
     fn sceAgcDcbDrawIndirectMultiGetSize() -> u64 { 40 }
     fn sceAgcDcbDrawIndexIndirectMulti(cb: u64, offset: u32, count_indirect: u32, max_count: u32, count_addr: u64, stride: u32, modifier: u64) -> u64 {
         if command_observation_allowed() {
             indirect_trace("DrawIndexIndirectMulti", offset);
         }
-        emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT_MULTI, 9, DCB), offset, 0, 0, (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, 0)])
+        emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT_MULTI, 9, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, 0)])
     }
     fn sceAgcDcbDrawIndexIndirectMultiGetSize() -> u64 { 40 }
 
@@ -1157,7 +1163,7 @@ fn draw_index_indirect(cb: u64, offset: u32, modifier: u64) -> u64 {
         }
         indirect_trace("DrawIndexIndirect", offset);
     }
-    emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT, 4, DCB), offset, 0, 0, draw_initiator(modifier, 0)])
+    emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT, 4, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, draw_initiator(modifier, 0)])
 }
 
 // The known title wrapper tail-jumps to this import. Save the bit and walk

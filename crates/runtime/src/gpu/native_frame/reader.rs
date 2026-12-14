@@ -275,6 +275,73 @@ pub struct DrawArgumentBase {
     pub address: u64,
 }
 
+/// A graphics program register pair that the game can write independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphicsStage {
+    Pixel,
+    Vertex,
+    Local,
+    Geometry,
+    Hull,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShaderRegistration {
+    pub address: u64,
+    pub number: u64,
+}
+
+/// The last reached write to either program word, with both words proven.
+/// The registration identifies the object; it does not hold its guest bytes alive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphicsSelection {
+    pub setter: PacketOccurrence,
+    pub program: u64,
+    pub registration: Option<ShaderRegistration>,
+    words: [u32; 2],
+}
+
+impl GraphicsSelection {
+    /// Check the identity attached to the immutable stage data the consumer will use.
+    pub fn require_registration(self, decoded: ShaderRegistration) -> Result<(), &'static str> {
+        let reached = self.registration.ok_or("shader_registration_unseen")?;
+        if reached != decoded {
+            return Err(super::draw::refusal::STAGE_CODE_CHANGED);
+        }
+        Ok(())
+    }
+}
+
+/// A single draw occurrence and its register state, borrowed until issue returns.
+/// A deferred consumer must retain the state and any stage data it will use.
+#[derive(Clone, Copy)]
+pub struct DrawInput<'a> {
+    pub context: &'a CommandCtx<'a>,
+    pub occurrence: PacketOccurrence,
+    graphics: Option<&'a [Option<GraphicsSelection>; regdisp::GRAPHICS_PROGRAM_LO.len()]>,
+}
+
+impl DrawInput<'_> {
+    pub fn stage(self, stage: GraphicsStage) -> Option<GraphicsSelection> {
+        let index = stage as usize;
+        let selection = self.graphics?[index]?;
+        (graphics_program_words(self.context.regs, index) == Some(selection.words)).then_some(selection)
+    }
+}
+
+fn graphics_program_words(regs: &Regs, index: usize) -> Option<[u32; 2]> {
+    let lo = regdisp::GRAPHICS_PROGRAM_LO[index];
+    (regs.proven(Space::Sh, lo) && regs.proven(Space::Sh, lo + 1))
+        .then(|| [regs.get(Space::Sh, lo), regs.get(Space::Sh, lo + 1)])
+}
+
+/// What must be proved for the start-instance word of each selected argument record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndirectStartInstance {
+    RequireZero { word_offset: u32 },
+    UseRecord { slot: u8, word_offset: u32 },
+}
+
 /// An indirect draw request decoded from the reached packet. The recorder
 /// must resolve the actual argument and index contents through resource history.
 #[derive(Debug)]
@@ -293,6 +360,39 @@ pub struct IndirectDraw {
     pub base_vertex_location: u32,
     pub start_instance_location: u32,
     pub initiator: u32,
+    vertex: Option<GraphicsSelection>,
+}
+
+impl IndirectDraw {
+    /// Match the packet destination to the declaration decoded from the selected
+    /// registration. The caller still has to prove the record bytes at this issue.
+    pub fn prove_start_instance(
+        &self, decoded: ShaderRegistration, slot: Result<Option<u8>, &'static str>,
+    ) -> Result<IndirectStartInstance, &'static str> {
+        use crate::hle::libs::agc_cmd::{INDIRECT_GS_USER_DATA_0, INDIRECT_START_INSTANCE_NO_REGISTER};
+        use super::draw::refusal;
+
+        self.vertex.ok_or(refusal::INSTANCE_SLOT_UNREAD)?.require_registration(decoded)?;
+        let slot = slot?;
+        let location = self.start_instance_location;
+        let user_registers = INDIRECT_GS_USER_DATA_0..INDIRECT_GS_USER_DATA_0 + 32;
+        if location != INDIRECT_START_INSTANCE_NO_REGISTER && !user_registers.contains(&location) {
+            return Err(refusal::INDIRECT_SGPR_LOCS);
+        }
+        if slot.is_some_and(|slot| slot >= 32) {
+            return Err(refusal::INSTANCE_SLOT_UNREAD);
+        }
+        if location != INDIRECT_START_INSTANCE_NO_REGISTER
+            && slot.map(|slot| INDIRECT_GS_USER_DATA_0 + u32::from(slot)) != Some(location)
+        {
+            return Err(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH);
+        }
+        let word_offset = if self.index.is_some() { 16 } else { 12 };
+        Ok(match slot {
+            Some(slot) => IndirectStartInstance::UseRecord { slot, word_offset },
+            None => IndirectStartInstance::RequireZero { word_offset },
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -306,10 +406,8 @@ pub struct IndexBinding {
 /// A single offer to the queue's draw consumer. Decode only when that
 /// consumer accepts typed input.
 pub struct IndirectDrawInput<'a> {
-    context: &'a CommandCtx<'a>,
+    draw: DrawInput<'a>,
     base: Option<&'a DrawArgumentBase>,
-    buffer: GuestRange,
-    header: u32,
 }
 
 impl<'a> IndirectDrawInput<'a> {
@@ -317,10 +415,14 @@ impl<'a> IndirectDrawInput<'a> {
         self.context
     }
 
+    pub fn draw(&self) -> DrawInput<'a> {
+        self.draw
+    }
+
     /// Decode the requested work without accessing the argument or index memory.
     pub fn decode(self) -> Result<IndirectDraw, &'static str> {
         use super::{draw::refusal, issue::seam::hole::ARENA_GAP, regs::regvalid::indexed_geometry};
-        let c = self.context;
+        let c = self.draw.context;
         let &[offset, base_vertex_location, start_instance_location, fourth, ..] = c.payload else {
             return Err(name::PACKET_PAYLOAD_SHORT);
         };
@@ -331,11 +433,7 @@ impl<'a> IndirectDrawInput<'a> {
             return Err(name::SET_BASE_UNKNOWN);
         }
         let base = *self.base.ok_or("argument_base_producer_unseen")?;
-        let occurrence = PacketOccurrence {
-            at: At { queue: c.queue, submit: c.submit, seq: c.seq, packet: c.at },
-            buffer: self.buffer,
-            bytes: GuestRange { base: c.at, len: 4 * counted_dwords((self.header >> 16) & 0x3fff) },
-        };
+        let occurrence = self.draw.occurrence;
         let index = indexed_geometry(c.opcode).then(|| IndexBinding {
             base: c.index_base,
             count: c.index_count,
@@ -394,6 +492,7 @@ impl<'a> IndirectDrawInput<'a> {
             base_vertex_location,
             start_instance_location,
             initiator,
+            vertex: self.draw.stage(GraphicsStage::Vertex),
         })
     }
 }
@@ -432,10 +531,18 @@ pub struct CommandCtx<'a> {
 /// Called for every draw and dispatch packet, after it is counted.
 pub trait CommandHook: Send {
     fn command(&mut self, c: &CommandCtx);
+    /// Opt in before walking the setters that will be needed at draw issue.
+    fn tracks_graphics_registrations(&self) -> bool { false }
+    fn graphics_registration(&self, program: u64) -> Option<u64> {
+        crate::hle::libs::agc::shader_registration(program)
+    }
+    fn draw_issue(&mut self, input: DrawInput<'_>) {
+        self.command(input.context);
+    }
     /// This is the single consumer call for an indirect draw packet.
     /// Legacy consumers use the packet view until they adopt typed input.
     fn indirect_draw(&mut self, input: IndirectDrawInput<'_>) {
-        self.command(input.context);
+        self.draw_issue(input.draw());
     }
     fn what_if_packet(&mut self, _at: At, _opcode: u32, _header: u32, _words: u64, _predicated: bool) {}
     fn what_if_dma_range(&mut self, _at: At, _base: u64, _len: u64, _state: super::effects::DmaInsert) {}
@@ -579,6 +686,7 @@ pub struct Reader<D: ReplayDiagnostics = NoDiag> {
     pub(super) draw_indirect_base: u64,
     draw_argument_base: Option<DrawArgumentBase>,
     command_buffer: GuestRange,
+    graphics: Option<[Option<GraphicsSelection>; regdisp::GRAPHICS_PROGRAM_LO.len()]>,
     pub(super) dispatch_indirect_base: u64,
     /// See `CommandCtx::bases_unknown`.
     pub(super) bases_unknown: u8,
@@ -648,6 +756,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
             draw_indirect_base: 0,
             draw_argument_base: None,
             command_buffer: GuestRange { base: 0, len: 0 },
+            graphics: None,
             dispatch_indirect_base: 0,
             bases_unknown: 0,
             indirect_data_base: [DataBase::Absent; 2],
@@ -711,6 +820,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
         self.draw_indirect_base = s.draw_indirect_base;
         // The seed holds the address but has no reaching packet occurrence.
         self.draw_argument_base = None;
+        self.graphics = None;
         self.dispatch_indirect_base = s.dispatch_indirect_base;
         self.pred = s.pred;
         // The SET_BASE state: a seed that records it gives the queue's own; one that does not (a version 1 file, the old core's snapshot) leaves the
@@ -1656,6 +1766,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
             D::packet(&mut self.diagnostic_packet).replace(current)
         };
         let flow = self.packet_body::<P>(batch, run, opcode, h, at, n, p);
+        let graphics_writes = self.regs.pending.take_graphics_program_writes();
+        if graphics_writes != 0 {
+            self.record_graphics_writes(at, n, graphics_writes);
+        }
         let finish = {
             let mut evaluation = packet_seal::begin::<P>(
                 batch, run, || D::packet(&mut self.diagnostic_packet).expect("WhatIf packet entry").0,
@@ -2945,6 +3059,28 @@ impl<D: ReplayDiagnostics> Reader<D> {
         }
     }
 
+    fn record_graphics_writes(&mut self, at: u64, n: u64, mut writes: u8) {
+        let Some(hook) = self.hook.as_ref().filter(|hook| hook.tracks_graphics_registrations()) else {
+            self.graphics = None;
+            return;
+        };
+        let setter = self.packet_occurrence(at, n);
+        let graphics = self.graphics.get_or_insert([None; regdisp::GRAPHICS_PROGRAM_LO.len()]);
+        while writes != 0 {
+            let index = writes.trailing_zeros() as usize;
+            writes &= writes - 1;
+            graphics[index] = graphics_program_words(&self.regs, index).map(|words| {
+                let program = (u64::from(words[0]) | u64::from(words[1] & 0xff) << 32) << 8;
+                let registration = if program == 0 {
+                    None
+                } else {
+                    hook.graphics_registration(program).map(|number| ShaderRegistration { address: program, number })
+                };
+                GraphicsSelection { setter, program, registration, words }
+            });
+        }
+    }
+
     /// `notify` with the payload, instance count (and whether NUM_INSTANCES was set: `CommandCtx::num_instances_set`) and ids table the caller names (the private multi-instanced draw hands its fields over
     /// as a DRAW_INDEX_2 with the packet's own instance count; every other command holds the walk's NUM_INSTANCES).
     fn notify_with(&mut self, opcode: u32, h: u32, at: u64, payload: &[u32], num_instances: u32, num_instances_set: bool, instance_ids: Option<u64>) {
@@ -2967,15 +3103,19 @@ impl<D: ReplayDiagnostics> Reader<D> {
             predicated: h & 1 != 0 && self.pred.is_some(),
             instance_ids,
         };
-        if matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI) {
-            hook.indirect_draw(IndirectDrawInput {
-                context: &context,
-                base: self.draw_argument_base.as_ref(),
-                buffer: self.command_buffer,
-                header: h,
-            });
-        } else {
+        if matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) {
             hook.command(&context);
+        } else {
+            let draw = DrawInput {
+                context: &context,
+                occurrence: self.packet_occurrence(at, u64::from((h >> 16) & 0x3fff) + 1),
+                graphics: self.graphics.as_ref(),
+            };
+            if matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI) {
+                hook.indirect_draw(IndirectDrawInput { draw, base: self.draw_argument_base.as_ref() });
+            } else {
+                hook.draw_issue(draw);
+            }
         }
         self.hook = Some(hook);
     }
@@ -3403,7 +3543,8 @@ impl<D: ReplayDiagnostics> Reader<D> {
             }
             PrivateOperation::Reset => {
                 self.reader_disposition(self.reader_at(at), sites::PRIVATE_OPCODE, "acb_reset", u64::from(operation));
-                self.regs.clear_sh()
+                self.regs.clear_sh();
+                self.graphics = None;
             }
             PrivateOperation::WriteMarker => {
                 self.reader_disposition(self.reader_at(at), sites::PRIVATE_OPCODE, "write_marker", u64::from(operation));

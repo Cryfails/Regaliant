@@ -8,6 +8,8 @@ use std::panic::Location;
 use std::sync::OnceLock;
 
 use super::super::compute::{At, GuestRange, cmd_name, refusal};
+use super::super::regs::Regs;
+use crate::gpu::native_pass::draw_sites;
 use super::super::issue::seam::{LiveLatest, Unrun};
 use super::super::issue::taint::TaintReason;
 pub(super) use super::super::present::validation::attribute;
@@ -956,6 +958,125 @@ pub(super) fn unproven_rows(ring: &RefusedRing) -> Vec<String> {
     UNPROVEN.lock().as_ref().map_or_else(Vec::new, |book| book.rows(ring))
 }
 
+// ---------------------------------------------------------------------------------------------
+// The draw state tuples (owner G488, row R23). Census only (`DS_LIVE_REFUSAL_CENSUS=1`); diagnostic.
+// ---------------------------------------------------------------------------------------------
+//
+// Which render states the title's draws reach the live lane with, read from the queue's register file when each draw ended: the twelve registers
+// that decide the target format, the depth state, the blend, the topology and the stage set. One row per distinct tuple (at most
+// `TUPLE_CAP`; a draw whose tuple is new past the cap is counted in the omitted row), with how many draws had it, how they ended (recorded,
+// accepted with no call, refused) and the first command and first refusal name. A run reads the state of a path it never saw before (the logo
+// movie) from these rows without a save. It reads registers the reader already holds: no memory, no device, no new proof.
+
+/// The registers of the tuple, by short name and byte address: CB_COLOR0_INFO, DB_Z_INFO, CB_BLEND0_CONTROL, VGT_PRIMITIVE_TYPE (uconfig),
+/// PA_SC_MODE_CNTL_0, PA_CL_VTE_CNTL, PA_CL_CLIP_CNTL, SPI_SHADER_COL_FORMAT, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, CB_COLOR_CONTROL,
+/// VGT_SHADER_STAGES_EN. (The addresses are the ones `draw.rs` and `census.rs` read them at.)
+const TUPLE_REGS: [(&str, u32); 12] = [
+    ("cb0_info", 0x28C70),
+    ("db_z_info", 0x28040),
+    ("cb_blend0", 0x28780),
+    ("vgt_prim_type", 0x30908),
+    ("pa_sc_mode0", 0x28A48),
+    ("pa_cl_vte", 0x28818),
+    ("pa_cl_clip", 0x28810),
+    ("spi_col_fmt", 0x28714),
+    ("db_shader", 0x2880C),
+    ("db_depth", 0x28800),
+    ("cb_color_ctl", 0x28808),
+    ("vgt_stages", 0x28B54),
+];
+/// Most distinct tuples the census keeps.
+pub(super) const TUPLE_CAP: usize = 64;
+
+type Tuple = [u32; TUPLE_REGS.len()];
+
+/// The registers of the tuple as the queue's register file holds them.
+pub(super) fn tuple_of(regs: &Regs) -> Tuple {
+    TUPLE_REGS.map(|(_, address)| regs.by_addr(address))
+}
+
+struct TupleRow {
+    values: Tuple,
+    first: u64,
+    recorded: u64,
+    no_call: u64,
+    refused: u64,
+    refusal: Option<&'static str>,
+}
+
+#[derive(Default)]
+pub(super) struct TupleBook {
+    index: HashMap<Tuple, usize>,
+    rows: Vec<TupleRow>,
+    /// Draws whose tuple was new once `TUPLE_CAP` were held.
+    dropped: u64,
+}
+
+impl TupleBook {
+    /// One draw that ended as `outcome`, with these register values; `first` is its command (`At::cmd`).
+    pub(super) fn note(&mut self, values: Tuple, first: u64, outcome: draw_sites::SiteOutcome) {
+        let slot = match self.index.get(&values) {
+            Some(&slot) => slot,
+            None if self.rows.len() < TUPLE_CAP => {
+                self.index.insert(values, self.rows.len());
+                self.rows.push(TupleRow { values, first, recorded: 0, no_call: 0, refused: 0, refusal: None });
+                self.rows.len() - 1
+            }
+            None => {
+                self.dropped = self.dropped.saturating_add(1);
+                return;
+            }
+        };
+        let row = &mut self.rows[slot];
+        match outcome {
+            draw_sites::SiteOutcome::Recorded => row.recorded = row.recorded.saturating_add(1),
+            draw_sites::SiteOutcome::NoCall => row.no_call = row.no_call.saturating_add(1),
+            draw_sites::SiteOutcome::Refused(name) => {
+                row.refused = row.refused.saturating_add(1);
+                row.refusal.get_or_insert(name);
+            }
+        }
+    }
+
+    /// `NFRAME LIVE STATE_TUPLE n=<draws> recorded=<n> no_call=<n> refused=<n> first=<command> refusal=<first refusal or -> <register>=<hex> ...`
+    /// in the order the tuples were first seen, then `NFRAME LIVE STATE_TUPLE_OMITTED draws=<n>` when the cap dropped any.
+    pub(super) fn rows(&self) -> Vec<String> {
+        let mut rows = Vec::with_capacity(self.rows.len() + 1);
+        for row in &self.rows {
+            let total = row.recorded.saturating_add(row.no_call).saturating_add(row.refused);
+            let mut text = format!(
+                "NFRAME LIVE STATE_TUPLE n={total} recorded={} no_call={} refused={} first={} refusal={}",
+                row.recorded, row.no_call, row.refused, cmd_name(row.first), row.refusal.unwrap_or("-")
+            );
+            for ((name, _), value) in TUPLE_REGS.iter().zip(row.values) {
+                let _ = write!(text, " {name}={value:#x}");
+            }
+            rows.push(text);
+        }
+        if self.dropped != 0 {
+            rows.push(format!("NFRAME LIVE STATE_TUPLE_OMITTED draws={}", self.dropped));
+        }
+        rows
+    }
+}
+
+static TUPLES: parking_lot::Mutex<Option<TupleBook>> = parking_lot::Mutex::new(None);
+
+/// A live draw ended as `outcome` with this register file (census only: one flag test with the census off). The queue's draws come from one
+/// reader thread each, so the lock is short and rarely held against another queue.
+pub(super) fn note_state_tuple(regs: &Regs, at: At, outcome: draw_sites::SiteOutcome) {
+    if !enabled() {
+        return;
+    }
+    let values = tuple_of(regs);
+    TUPLES.lock().get_or_insert_with(Default::default).note(values, at.cmd(), outcome);
+}
+
+/// The tuple rows of the process (`TupleBook::rows`); empty with the census off or while no draw ended.
+pub(super) fn state_tuple_rows() -> Vec<String> {
+    TUPLES.lock().as_ref().map_or_else(Vec::new, TupleBook::rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{Link, Span, hole, refusal};
@@ -1653,5 +1774,87 @@ mod tests {
         unproven.note(true, carried_at(1), Command::Draw, &[], None);
         assert!(unproven.row().is_none());
         assert!(unproven.rows(&enabled_ring()).is_empty());
+    }
+
+    fn tuple_regs(values: [u32; 12]) -> Regs {
+        use crate::gpu::native_frame::regs::Space;
+        let mut regs = Regs::new();
+        for ((_, address), value) in TUPLE_REGS.iter().zip(values) {
+            let (space, index) = match *address {
+                0x28000..=0x2FFFF => (Space::Ctx, (address - 0x28000) / 4),
+                _ => (Space::Uc, (address - 0x30000) / 4),
+            };
+            assert!(regs.set(space, index, value), "{address:#x}");
+        }
+        regs
+    }
+
+    #[test]
+    fn state_tuple_reads_each_register_from_its_own_file_and_address() {
+        let values = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        assert_eq!(tuple_of(&tuple_regs(values)), values);
+        // The twelve are the title's names: the context addresses `draw.rs` reads them at, and the uconfig primitive type.
+        let addresses: Vec<u32> = TUPLE_REGS.iter().map(|(_, a)| *a).collect();
+        assert_eq!(addresses, [0x28C70, 0x28040, 0x28780, 0x30908, 0x28A48, 0x28818, 0x28810, 0x28714, 0x2880C, 0x28800, 0x28808, 0x28B54]);
+        // Distinct addresses: a register is never read twice.
+        let mut sorted = addresses.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 12);
+    }
+
+    #[test]
+    fn state_tuple_book_counts_a_tuple_once_with_its_outcomes_and_keeps_first_seen_order() {
+        use draw_sites::SiteOutcome::{NoCall, Recorded, Refused};
+        let mut book = TupleBook::default();
+        assert!(book.rows().is_empty());
+        let a = [0xa0000183, 0x1, 0x2, 0x5, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0x9, 0xa];
+        let mut b = a;
+        b[3] = 0x4;
+        let at = |seq: u64| At { queue: 64, submit: 0, packet: 0x4000, seq }.cmd();
+        book.note(a, at(5), Recorded);
+        book.note(b, at(6), NoCall);
+        book.note(a, at(9), Refused("texture_format_unmapped"));
+        book.note(a, at(10), Refused("blend_unsupported"));
+        book.note(a, at(11), Recorded);
+        let rows = book.rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            format!(
+                "NFRAME LIVE STATE_TUPLE n=4 recorded=2 no_call=0 refused=2 first={} refusal=texture_format_unmapped \
+                 cb0_info=0xa0000183 db_z_info=0x1 cb_blend0=0x2 vgt_prim_type=0x5 pa_sc_mode0=0x3 pa_cl_vte=0x4 pa_cl_clip=0x5 \
+                 spi_col_fmt=0x6 db_shader=0x7 db_depth=0x8 cb_color_ctl=0x9 vgt_stages=0xa",
+                cmd_name(at(5))
+            )
+        );
+        assert!(rows[1].starts_with("NFRAME LIVE STATE_TUPLE n=1 recorded=0 no_call=1 refused=0 "), "{}", rows[1]);
+        assert!(rows[1].contains(" vgt_prim_type=0x4 ") && rows[1].contains("refusal=- "), "{}", rows[1]);
+    }
+
+    #[test]
+    fn state_tuple_book_stops_at_the_cap_and_counts_the_draws_it_dropped() {
+        use draw_sites::SiteOutcome::Recorded;
+        let mut book = TupleBook::default();
+        for n in 0..(TUPLE_CAP as u32 + 5) {
+            book.note([n, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1, Recorded);
+        }
+        // A tuple already held still counts after the cap; a new one is dropped.
+        book.note([0; 12], 1, Recorded);
+        let rows = book.rows();
+        assert_eq!(rows.len(), TUPLE_CAP + 1);
+        assert!(rows[0].starts_with("NFRAME LIVE STATE_TUPLE n=2 "), "{}", rows[0]);
+        assert_eq!(rows[TUPLE_CAP], "NFRAME LIVE STATE_TUPLE_OMITTED draws=5");
+    }
+
+    /// Must change nothing: with the census off a draw's state is not read or kept.
+    #[test]
+    fn state_tuple_census_off_keeps_nothing() {
+        if enabled() {
+            return;
+        }
+        let at = At { queue: 64, submit: 0, packet: 0x4000, seq: 1 };
+        note_state_tuple(&tuple_regs([9; 12]), at, draw_sites::SiteOutcome::Recorded);
+        assert!(state_tuple_rows().is_empty());
     }
 }

@@ -691,6 +691,185 @@ pub(crate) fn token_pending() -> Option<Option<usize>> {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// The title dispatch site token (owner G488, row R21). Diagnostic, off by default: `DS_LIVE_REFUSAL_CENSUS=1`.
+// ---------------------------------------------------------------------------------------------
+//
+// The same idea for the three AGC dispatch imports (`sceAgcCbDispatch`, `sceAgcDcbDispatchIndirect`, `sceAgcAcbDispatchIndirect`): the title
+// calls each through a guard (eboot +0x1d0a900, +0x1d0b040, +0x1d0ab80: 259, 40 and 36 call sites) that tail-jumps to the import, so the
+// return address at the import's entry is the title's call to the guard, as for the draws. There are 335 sites, so no table of them is kept:
+// the entry reads the five bytes before its return address (`e8` and a 32-bit displacement) and keeps the call's own address and its target.
+// A target that is the import's guard is a direct call. Any other target is a small title function that tail-jumps to the guard (the Bink
+// decode has three of them, +0x981560, +0x981710 and +0x981870, which jump to the CbDispatch guard at +0x9816f5, +0x98185a and +0x9819b1), and
+// the site named is the call to that function. The packet the import writes is bound to the key (`dispatch_bind`); the live dispatch hook
+// reports the outcome by the packet (`dispatch_outcome`); `dispatch_rows` prints a row per key, at most `DISPATCH_ROWS`, the rest in one `other`.
+// With the census off none of it runs. It is a diagnosis of the title build (the guard addresses are its fingerprint) and goes after the
+// first picture. Default on in shipping would be work in the frame path a PC engine does not need: NOT NATIVE.
+
+/// The dispatch guards' RVAs, by import index: CbDispatch, DcbDispatchIndirect, AcbDispatchIndirect.
+const DISPATCH_GUARDS: [u32; 3] = [0x1d0a900, 0x1d0b040, 0x1d0ab80];
+const DISPATCH_IMPORTS: [&str; 3] = ["CbDispatch", "DcbDispatchIndirect", "AcbDispatchIndirect"];
+/// The text of the title's Bink manager (`PS5BinkManager`: its dispatches are at +0x97d2c9 to +0x9819b1): a mark on the row, not a filter.
+const BINK_TEXT: std::ops::Range<u32> = 0x97d000..0x982000;
+/// Distinct keys the token keeps rows for (a key past it is counted in the `other` row).
+const DISPATCH_ROWS: usize = 64;
+/// Bytes of the call instruction before a return address: `e8` and a 32-bit displacement.
+const CALL_BYTES: u32 = CALL_LEN;
+/// A return address that is no place in the title's text, or that has no call before it.
+const NO_RVA: u32 = u32::MAX;
+
+/// Which call made a dispatch import run: the import (an index of `DISPATCH_GUARDS`), the RVA of the call instruction (`NO_RVA` when the
+/// return address is outside the title's text), and the RVA the call targets (0 when the five bytes are no `e8` call or point outside the text).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct DispatchKey {
+    import: u8,
+    call: u32,
+    target: u32,
+}
+
+impl DispatchKey {
+    const fn unnamed(import: usize) -> Self {
+        Self { import: import as u8, call: NO_RVA, target: 0 }
+    }
+}
+
+/// The key of the call that made import `import` return to `return_pc`, for a title at `base`. `bytes` reads the five bytes at an address of
+/// the title's text (it is asked only for an address inside it).
+fn dispatch_key(base: u64, import: usize, return_pc: u64, bytes: impl FnOnce(u64) -> Option<[u8; 5]>) -> DispatchKey {
+    if import >= DISPATCH_GUARDS.len() {
+        return DispatchKey::unnamed(0);
+    }
+    let Some(rva) = return_pc.checked_sub(base).filter(|rva| *rva < u64::from(TEXT_END)) else {
+        return DispatchKey::unnamed(import);
+    };
+    let Some(call) = (rva as u32).checked_sub(CALL_BYTES) else {
+        return DispatchKey::unnamed(import);
+    };
+    let target = match bytes(base + u64::from(call)) {
+        Some([0xe8, a, b, c, d]) => {
+            let displacement = i64::from(i32::from_le_bytes([a, b, c, d]));
+            u32::try_from(i64::from(call + CALL_BYTES) + displacement).ok().filter(|rva| *rva < TEXT_END).unwrap_or(0)
+        }
+        _ => 0,
+    };
+    DispatchKey { import: import as u8, call, target }
+}
+
+#[derive(Default)]
+struct DispatchTokens {
+    /// The key each packet address was bound to by its import (the oldest are all dropped past `BOUND_PACKETS`: the addresses are reused).
+    packets: HashMap<u64, DispatchKey>,
+    rows: BTreeMap<DispatchKey, SiteRow>,
+    /// Calls whose key arrived after `DISPATCH_ROWS` keys were held.
+    other: SiteRow,
+}
+
+impl DispatchTokens {
+    fn bind(&mut self, packet: u64, key: DispatchKey) {
+        if self.packets.len() >= BOUND_PACKETS {
+            self.packets.clear();
+        }
+        self.packets.insert(packet, key);
+    }
+
+    /// `Recorded` is a dispatch that ran, `Refused(name)` one that was refused or skipped by that name (`NoCall` is not used by a dispatch).
+    fn outcome(&mut self, packet: u64, outcome: SiteOutcome) {
+        let key = self.packets.get(&packet).copied().unwrap_or(DispatchKey::unnamed(0));
+        if self.rows.contains_key(&key) || self.rows.len() < DISPATCH_ROWS {
+            self.rows.entry(key).or_default().note(outcome);
+        } else {
+            self.other.note(outcome);
+        }
+    }
+
+    /// `NFRAME LIVE dispatch_sites site=all ran=<n> refused=<n>`, then for each key `NFRAME LIVE dispatch_sites import=<name> site=<call rva>
+    /// direct|via=<function rva> bink=<0|1> ran=<n> refused=<n> refusals=<name=n,...>`. `site=unnamed`: the return was no call of the title's
+    /// text, or no wrapper bound the packet (the first import's row). `site=other`: keys past the cap. Empty while no dispatch ended.
+    fn render(&self) -> Vec<String> {
+        let (mut ran, mut refused) = (0u64, 0u64);
+        let mut rows = Vec::new();
+        let mut line = |text: String, row: &SiteRow| {
+            ran = ran.saturating_add(row.recorded);
+            refused = refused.saturating_add(row.refused);
+            let mut names = row.refusals.clone();
+            names.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            let names = if names.is_empty() {
+                "-".to_owned()
+            } else {
+                names.iter().map(|(name, count)| format!("{name}={count}")).collect::<Vec<_>>().join(",")
+            };
+            rows.push(format!("NFRAME LIVE dispatch_sites {text} ran={} refused={} refusals={names}", row.recorded, row.refused));
+        };
+        for (key, row) in &self.rows {
+            if row.total() == 0 {
+                continue;
+            }
+            let import = DISPATCH_IMPORTS[usize::from(key.import).min(DISPATCH_IMPORTS.len() - 1)];
+            let text = if key.call == NO_RVA {
+                format!("import={import} site=unnamed")
+            } else {
+                let how = match key.target {
+                    0 => "target=none".to_owned(),
+                    target if target == DISPATCH_GUARDS[usize::from(key.import).min(DISPATCH_GUARDS.len() - 1)] => "direct".to_owned(),
+                    target => format!("via={target:#x}"),
+                };
+                format!("import={import} site={:#x} {how} bink={}", key.call, u8::from(BINK_TEXT.contains(&key.call)))
+            };
+            line(text, row);
+        }
+        if self.other.total() != 0 {
+            line("site=other".to_owned(), &self.other);
+        }
+        if !rows.is_empty() {
+            rows.insert(0, format!("NFRAME LIVE dispatch_sites site=all ran={ran} refused={refused}"));
+        }
+        rows
+    }
+}
+
+static DISPATCH_TOKENS: parking_lot::Mutex<Option<DispatchTokens>> = parking_lot::Mutex::new(None);
+
+thread_local! {
+    /// What the last dispatch import entered on this thread noted (taken by `dispatch_bind`).
+    static DISPATCH_PENDING: Cell<Option<DispatchKey>> = const { Cell::new(None) };
+}
+
+/// A dispatch import was entered (`agc_cmd`'s dispatch wrappers: the return address at its entry and the import's index): note the call.
+/// Runs on the title's stack: one five-byte read of the title's text and a thread-local store, no allocation.
+pub(crate) extern "sysv64" fn dispatch_enter(return_pc: u64, import: u32) {
+    let key = match token_base() {
+        // SAFETY: `dispatch_key` asks only for the five bytes before a return address inside the title's text, which is mapped for the whole run.
+        Some(base) => dispatch_key(base, import as usize, return_pc, |at| Some(unsafe { std::ptr::read_unaligned(at as *const [u8; 5]) })),
+        None => DispatchKey::unnamed(import as usize),
+    };
+    DISPATCH_PENDING.set(Some(key));
+}
+
+/// The import wrote the packet at `packet`: bind it to the call its entry noted (taken: one entry binds one packet).
+pub(crate) fn dispatch_bind(packet: u64) {
+    let Some(key) = DISPATCH_PENDING.take() else { return };
+    if packet == 0 {
+        return;
+    }
+    DISPATCH_TOKENS.lock().get_or_insert_with(Default::default).bind(packet, key);
+}
+
+/// The dispatch of the packet at `packet` ended as `outcome`: counted at the packet's call.
+pub(crate) fn dispatch_outcome(packet: u64, outcome: SiteOutcome) {
+    DISPATCH_TOKENS.lock().get_or_insert_with(Default::default).outcome(packet, outcome);
+}
+
+/// The status rows of the dispatch token (`DispatchTokens::render`); empty while no dispatch ended.
+pub(crate) fn dispatch_rows() -> Vec<String> {
+    DISPATCH_TOKENS.lock().as_ref().map_or_else(Vec::new, DispatchTokens::render)
+}
+
+/// What the last dispatch import entered on this thread noted, taken: (import, call rva, target rva).
+#[cfg(test)]
+pub(crate) fn dispatch_pending() -> Option<(usize, u32, u32)> {
+    DISPATCH_PENDING.take().map(|key| (usize::from(key.import), key.call, key.target))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -963,5 +1142,114 @@ mod tests {
         }
         // Every refusal counts; only the first SITE_REFUSALS names are listed.
         assert_eq!((row.refused, row.refusals.len()), (10, SITE_REFUSALS));
+    }
+
+    /// The text of a made-up title at 0x1000_0000: `calls` are (call rva, target rva) pairs, written as `e8` and the displacement.
+    fn fake_text(calls: &[(u32, u32)]) -> impl Fn(u64) -> Option<[u8; 5]> + '_ {
+        move |at| {
+            let call = (at - 0x1000_0000) as u32;
+            let (_, target) = calls.iter().copied().find(|(rva, _)| *rva == call)?;
+            let displacement = (i64::from(target) - i64::from(call + CALL_BYTES)) as i32;
+            let [a, b, c, d] = displacement.to_le_bytes();
+            Some([0xe8, a, b, c, d])
+        }
+    }
+
+    #[test]
+    fn dispatch_site_key_names_a_direct_call_and_a_call_of_a_wrapper_that_tail_jumps() {
+        let base = 0x1000_0000u64;
+        // Direct: the title's call at +0x980ffd to the CbDispatch guard; the import returns to the byte after it.
+        let calls = [(0x980ffd, 0x1d0a900), (0x980c26, 0x981560), (0x1d1000, 0x1d0ab80)];
+        let text = fake_text(&calls);
+        let key = dispatch_key(base, 0, base + 0x980ffd + 5, &text);
+        assert_eq!(key, DispatchKey { import: 0, call: 0x980ffd, target: 0x1d0a900 });
+        assert_eq!(key.target, DISPATCH_GUARDS[0]);
+        // Via: the wrapper at +0x981560 tail-jumps to the guard, so the import returns to its caller's call.
+        let key = dispatch_key(base, 0, base + 0x980c26 + 5, &text);
+        assert_eq!(key, DispatchKey { import: 0, call: 0x980c26, target: 0x981560 });
+        // The AcbDispatchIndirect guard is the third import.
+        let key = dispatch_key(base, 2, base + 0x1d1000 + 5, &text);
+        assert_eq!(key, DispatchKey { import: 2, call: 0x1d1000, target: DISPATCH_GUARDS[2] });
+    }
+
+    #[test]
+    fn dispatch_site_key_keeps_the_call_when_the_bytes_are_no_call_and_names_nothing_outside_the_text() {
+        let base = 0x1000_0000u64;
+        // No `e8` before the return: the call address is kept, the target is none.
+        let key = dispatch_key(base, 1, base + 0x2000, |_| Some([0xff, 0x15, 0, 0, 0]));
+        assert_eq!(key, DispatchKey { import: 1, call: 0x2000 - 5, target: 0 });
+        // A displacement that leaves the text: no target. One that stays in it: that target.
+        assert_eq!(dispatch_key(base, 1, base + 0x2000, |_| Some([0xe8, 0, 0, 0, 0x7f])).target, 0);
+        assert_eq!(dispatch_key(base, 1, base + 0x2000, |_| Some([0xe8, 0xf0, 0xff, 0xff, 0xff])).target, 0x2000 - 16);
+        // A return before the base, past the text, too near the start for a call, and a bad import index: unnamed, and the bytes are never
+        // asked for. An unreadable text keeps the call and names no target.
+        let never = |_: u64| -> Option<[u8; 5]> { panic!("no read outside the title's text") };
+        assert_eq!(dispatch_key(base, 0, base - 1, never), DispatchKey::unnamed(0));
+        assert_eq!(dispatch_key(base, 2, base + u64::from(TEXT_END), never), DispatchKey::unnamed(2));
+        assert_eq!(dispatch_key(base, 1, base + 4, never), DispatchKey::unnamed(1));
+        assert_eq!(dispatch_key(base, 3, base + 0x2000, never), DispatchKey::unnamed(0));
+        assert_eq!(dispatch_key(base, 0, base + 0x2000, |_| None), DispatchKey { import: 0, call: 0x2000 - 5, target: 0 });
+    }
+
+    #[test]
+    fn dispatch_site_rows_count_per_call_with_direct_via_bink_and_unbound_packets_apart() {
+        let mut tokens = DispatchTokens::default();
+        assert!(tokens.render().is_empty(), "no dispatch ended: no row");
+        let direct = DispatchKey { import: 0, call: 0x980ffd, target: 0x1d0a900 };
+        let via = DispatchKey { import: 0, call: 0x980c26, target: 0x981560 };
+        let other = DispatchKey { import: 1, call: 0x1d1000, target: 0x1d0b040 };
+        tokens.bind(0x5000, direct);
+        tokens.bind(0x5100, via);
+        tokens.bind(0x5200, other);
+        tokens.outcome(0x5000, SiteOutcome::Recorded);
+        tokens.outcome(0x5000, SiteOutcome::Refused("store_miss"));
+        tokens.outcome(0x5100, SiteOutcome::Recorded);
+        tokens.outcome(0x5100, SiteOutcome::Recorded);
+        tokens.outcome(0x5200, SiteOutcome::Refused("store_miss"));
+        tokens.outcome(0x9999, SiteOutcome::Recorded);
+        let rows = tokens.render();
+        assert_eq!(rows[0], "NFRAME LIVE dispatch_sites site=all ran=4 refused=2");
+        let has = |text: &str| assert!(rows.iter().any(|row| row == text), "{text}\n{rows:#?}");
+        has("NFRAME LIVE dispatch_sites import=CbDispatch site=0x980ffd direct bink=1 ran=1 refused=1 refusals=store_miss=1");
+        has("NFRAME LIVE dispatch_sites import=CbDispatch site=0x980c26 via=0x981560 bink=1 ran=2 refused=0 refusals=-");
+        has("NFRAME LIVE dispatch_sites import=DcbDispatchIndirect site=0x1d1000 direct bink=0 ran=0 refused=1 refusals=store_miss=1");
+        // A packet no wrapper bound is counted on the unnamed row of the first import.
+        has("NFRAME LIVE dispatch_sites import=CbDispatch site=unnamed ran=1 refused=0 refusals=-");
+        assert_eq!(rows.len(), 5);
+        // A packet bound again (the buffer is reused) takes the new key.
+        tokens.bind(0x5000, via);
+        tokens.outcome(0x5000, SiteOutcome::Recorded);
+        assert!(tokens.render().iter().any(|row| row.contains("site=0x980c26 via=0x981560 bink=1 ran=3")));
+    }
+
+    #[test]
+    fn dispatch_site_rows_stop_at_the_cap_and_count_the_rest_in_other() {
+        let mut tokens = DispatchTokens::default();
+        for call in 0..(DISPATCH_ROWS as u32 + 3) {
+            tokens.bind(0x1000 + u64::from(call), DispatchKey { import: 0, call: 0x100 + call, target: DISPATCH_GUARDS[0] });
+            tokens.outcome(0x1000 + u64::from(call), SiteOutcome::Recorded);
+        }
+        // A key already held still counts on its own row after the cap.
+        tokens.outcome(0x1000, SiteOutcome::Recorded);
+        let rows = tokens.render();
+        assert_eq!(tokens.rows.len(), DISPATCH_ROWS);
+        assert_eq!(rows[0], format!("NFRAME LIVE dispatch_sites site=all ran={} refused=0", DISPATCH_ROWS + 3 + 1));
+        assert!(rows.iter().any(|row| row == "NFRAME LIVE dispatch_sites site=other ran=3 refused=0 refusals=-"), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("site=0x100 direct bink=0 ran=2")), "{rows:#?}");
+        assert_eq!(rows.len(), DISPATCH_ROWS + 2);
+    }
+
+    #[test]
+    fn dispatch_site_token_entry_notes_the_call_once_and_a_bind_takes_it() {
+        // No title is loaded in a unit test (`token_base` finds none): the entry is noted unnamed, for the import it came through.
+        dispatch_enter(0x7000_0000, 1);
+        assert_eq!(dispatch_pending(), Some((1, NO_RVA, 0)));
+        assert_eq!(dispatch_pending(), None, "the pending call is taken");
+        // A bind with no packet binds nothing and still takes what was pending; with nothing pending a packet is bound to nothing.
+        dispatch_enter(0x7000_0000, 0);
+        dispatch_bind(0);
+        assert_eq!(dispatch_pending(), None);
+        dispatch_bind(0x6000);
+        assert!(!DISPATCH_TOKENS.lock().as_ref().is_some_and(|tokens| tokens.packets.contains_key(&0x6000)));
     }
 }

@@ -5245,12 +5245,139 @@ struct Drawn {
 }
 
 /// Replay has its own writer book. Live acceptance must reach the recorder.
+/// A live acceptance is counted by its reason (`no_draw_reasons`, owner G488): the status says why an accepted draw recorded no call.
 fn accept_no_draw(cx: &mut Ctx<'_>, at: At, proof: super::resource::NoDraw) -> Result<(), &'static str> {
     proof.validate(at)?;
     if cx.unrun.is_live() {
         cx.io.rec.write_claims()?.no_draw(at, proof)?;
+        no_draw_reasons::note_live(proof);
     }
     Ok(())
+}
+
+/// Why an accepted draw recorded no call (owner G488, row R20 of the live list). One relaxed atomic per reason, always on: it costs one
+/// `fetch_add` on a draw that records nothing, and nothing on any other draw. The status prints them (`live.rs`, `refusal_census_rows`), so a
+/// run can tell inert draws (HTILE-only, zero counts) from a draw whose scissor or count was decoded wrong.
+pub(crate) mod no_draw_reasons {
+    use super::super::resource::NoDraw;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// The reasons, in `index` order. A `ZeroCount` is split by which count was zero (`elements` first when both are).
+    pub(crate) const NAMES: [&str; 6] = ["zero_elements", "zero_instances", "empty_scissor", "inert_stages", "inert_code", "resolve"];
+
+    /// The slot of a proof's reason in `NAMES`.
+    pub(crate) fn index(proof: NoDraw) -> usize {
+        match proof {
+            NoDraw::ZeroCount { elements: 0, .. } => 0,
+            NoDraw::ZeroCount { .. } => 1,
+            NoDraw::EmptyScissor { .. } => 2,
+            NoDraw::InertStages => 3,
+            NoDraw::InertCode => 4,
+            NoDraw::Resolve { .. } => 5,
+        }
+    }
+
+    pub(crate) struct Counts([AtomicU64; NAMES.len()]);
+
+    impl Counts {
+        pub(crate) const fn new() -> Self {
+            Self([const { AtomicU64::new(0) }; NAMES.len()])
+        }
+
+        pub(crate) fn note(&self, proof: NoDraw) {
+            self.0[index(proof)].fetch_add(1, Relaxed);
+        }
+
+        /// `NFRAME LIVE no_draw total=<n> zero_elements=<n> zero_instances=<n> empty_scissor=<n> inert_stages=<n> inert_code=<n> resolve=<n>`,
+        /// None while no draw was accepted without a call.
+        pub(crate) fn row(&self) -> Option<String> {
+            let counts: Vec<u64> = self.0.iter().map(|n| n.load(Relaxed)).collect();
+            let total = counts.iter().fold(0u64, |sum, n| sum.saturating_add(*n));
+            if total == 0 {
+                return None;
+            }
+            let mut row = format!("NFRAME LIVE no_draw total={total}");
+            for (name, n) in NAMES.iter().zip(&counts) {
+                row.push_str(&format!(" {name}={n}"));
+            }
+            Some(row)
+        }
+    }
+
+    /// The process's live acceptances.
+    static LIVE: Counts = Counts::new();
+
+    /// A live draw was accepted with this proof and records no call.
+    pub(crate) fn note_live(proof: NoDraw) {
+        LIVE.note(proof);
+    }
+
+    /// The status row of the process (`Counts::row`).
+    pub(crate) fn row() -> Option<String> {
+        LIVE.row()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Every `NoDraw` form lands in its own slot, a zero element count wins over a zero instance count, and the row names each.
+        #[test]
+        fn no_draw_reasons_count_each_form_in_its_own_slot_and_print_one_row() {
+            let counts = Counts::new();
+            assert_eq!(counts.row(), None, "nothing accepted: no row");
+            let at = crate::gpu::native_frame::compute::At { queue: 0, submit: 0, packet: 0, seq: 0 };
+            let op = crate::gpu::native_frame::resource::Operation {
+                at,
+                batch: crate::gpu::native_frame::resource::Batch { timeline: crate::gpu::native_frame::resource::Timeline::Queue(0), value: 1 },
+                recording: 0,
+                ordinal: 0,
+            };
+            let proofs = [
+                NoDraw::ZeroCount { elements: 0, instances: 4 },
+                NoDraw::ZeroCount { elements: 0, instances: 0 },
+                NoDraw::ZeroCount { elements: 3, instances: 0 },
+                NoDraw::EmptyScissor { clipped: (5, 5, 5, 9) },
+                NoDraw::InertStages,
+                NoDraw::InertStages,
+                NoDraw::InertStages,
+                NoDraw::InertCode,
+                NoDraw::Resolve { op },
+            ];
+            for proof in proofs {
+                counts.note(proof);
+            }
+            assert_eq!(
+                counts.row().as_deref(),
+                Some("NFRAME LIVE no_draw total=9 zero_elements=2 zero_instances=1 empty_scissor=1 inert_stages=3 inert_code=1 resolve=1")
+            );
+            // Each named slot is the one `index` gives.
+            for (slot, name) in NAMES.iter().enumerate() {
+                let one = Counts::new();
+                let proof = match slot {
+                    0 => NoDraw::ZeroCount { elements: 0, instances: 1 },
+                    1 => NoDraw::ZeroCount { elements: 1, instances: 0 },
+                    2 => NoDraw::EmptyScissor { clipped: (0, 0, 0, 0) },
+                    3 => NoDraw::InertStages,
+                    4 => NoDraw::InertCode,
+                    _ => NoDraw::Resolve { op },
+                };
+                one.note(proof);
+                assert_eq!(index(proof), slot, "{name}");
+                assert!(one.row().unwrap().contains(&format!(" {name}=1")), "{name}");
+            }
+        }
+
+        /// Must change nothing: counting never decides a verdict (`note` takes the proof by value and returns nothing), and the process
+        /// counter starts empty in a process that accepted nothing live.
+        #[test]
+        fn no_draw_reasons_the_status_row_is_absent_until_a_live_draw_is_accepted() {
+            let counts = Counts::new();
+            assert!(counts.row().is_none());
+            counts.note(NoDraw::InertCode);
+            assert!(counts.row().unwrap().starts_with("NFRAME LIVE no_draw total=1 "));
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -935,16 +935,16 @@ sysv! {
         if command_observation_allowed() && emit_census() {
             EMITS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        emit(cb, &[hdr(op::DISPATCH_DIRECT, 4, ACB), x, y, z, dispatch_initiator(modifier)])
+        dispatch_site_bound(emit(cb, &[hdr(op::DISPATCH_DIRECT, 4, ACB), x, y, z, dispatch_initiator(modifier)]))
     }
     fn sceAgcCbDispatchGetSize() -> u64 { 20 }
     fn sceAgcDcbDispatchIndirect(cb: u64, offset: u32, flags: u32) -> u64 {
-        emit(cb, &[hdr(op::DISPATCH_INDIRECT, 2, ACB), offset, dispatch_initiator(flags)])
+        dispatch_site_bound(emit(cb, &[hdr(op::DISPATCH_INDIRECT, 2, ACB), offset, dispatch_initiator(flags)]))
     }
     fn sceAgcDcbDispatchIndirectGetSize() -> u64 { 12 }
     /// Compute queues take the argument address in the packet.
     fn sceAgcAcbDispatchIndirect(cb: u64, args: u64, modifier: u32) -> u64 {
-        emit(cb, &[hdr(op::DISPATCH_INDIRECT, 3, ACB), lo(args), hi(args), dispatch_initiator(modifier)])
+        dispatch_site_bound(emit(cb, &[hdr(op::DISPATCH_INDIRECT, 3, ACB), lo(args), hi(args), dispatch_initiator(modifier)]))
     }
     fn sceAgcAcbDispatchIndirectGetSize() -> u64 { 16 }
 
@@ -1262,6 +1262,17 @@ fn site_bound(packet: u64) -> u64 {
     packet
 }
 
+/// The dispatch twin of `site_bound` (owner G488, row R21): the packet a dispatch import wrote is bound to the call its entry noted
+/// (`draw_sites::dispatch_bind`). One relaxed load per dispatch with the census off.
+#[inline(always)]
+fn dispatch_site_bound(packet: u64) -> u64 {
+    use crate::gpu::native_pass::draw_sites;
+    if draw_sites::token_on() {
+        draw_sites::dispatch_bind(packet);
+    }
+    packet
+}
+
 /// The draw imports as the registry would otherwise serve them, by guard index (`draw_sites::GUARDS`): the site token's wrappers jump to them.
 static SITE_ENTRY: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
@@ -1302,6 +1313,53 @@ macro_rules! site_token_entries {
         )*
     };
 }
+/// The dispatch imports as the registry would otherwise serve them, by import index (`draw_sites::DISPATCH_GUARDS`): CbDispatch,
+/// DcbDispatchIndirect, AcbDispatchIndirect. The dispatch wrappers jump to them.
+static DISPATCH_ENTRY: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+// The same wrappers for the three dispatch imports (owner G488, row R21): the dispatch import is entered with the return address of the title's
+// call to its guard (the guard tail-jumps to the import, as for the draws); `draw_sites::dispatch_enter` reads the call before it. All three
+// imports take at most five arguments, all in registers, so the six argument registers saved around the call are everything they need.
+macro_rules! dispatch_token_entries {
+    ($(fn $entry:ident = $import:literal;)*) => {
+        $(
+            #[unsafe(naked)]
+            unsafe extern "sysv64" fn $entry() {
+                std::arch::naked_asm!(
+                    "mov r10, qword ptr [rsp]",
+                    "push rdi",
+                    "push rsi",
+                    "push rdx",
+                    "push rcx",
+                    "push r8",
+                    "push r9",
+                    "sub rsp, 8",
+                    "mov rdi, r10",
+                    "mov esi, {import}",
+                    "call {enter}",
+                    "add rsp, 8",
+                    "pop r9",
+                    "pop r8",
+                    "pop rcx",
+                    "pop rdx",
+                    "pop rsi",
+                    "pop rdi",
+                    "jmp qword ptr [rip + {original} + {offset}]",
+                    import = const $import,
+                    offset = const 8 * $import,
+                    enter = sym crate::gpu::native_pass::draw_sites::dispatch_enter,
+                    original = sym DISPATCH_ENTRY,
+                )
+            }
+        )*
+    };
+}
+dispatch_token_entries! {
+    fn dispatch_entry_cb = 0;
+    fn dispatch_entry_dcb_indirect = 1;
+    fn dispatch_entry_acb_indirect = 2;
+}
+
 site_token_entries! {
     fn site_entry_auto = 0;
     fn site_entry_index = 1;
@@ -1313,8 +1371,8 @@ site_token_entries! {
     fn site_entry_index_multi_instanced = 7;
 }
 
-/// `DS_LIVE_REFUSAL_CENSUS=1`: serves the eight draw imports through the site token's wrappers (the Spot capture's wrappers, when it is on,
-/// take their place). The originals are what `register` chose for each.
+/// `DS_LIVE_REFUSAL_CENSUS=1`: serves the eight draw imports and the three dispatch imports through the site token's wrappers (the Spot
+/// capture's wrappers, when it is on, take their place). The originals are what `register` chose for each.
 fn register_site_token_imports(r: &mut Registry) {
     use std::sync::atomic::Ordering::Relaxed;
     let entries: [(&str, u64, u64); 8] = [
@@ -1329,6 +1387,15 @@ fn register_site_token_imports(r: &mut Registry) {
     ];
     for (index, (name, entry, original)) in entries.into_iter().enumerate() {
         SITE_ENTRY[index].store(original, Relaxed);
+        r.func("libSceAgc", name, entry);
+    }
+    let dispatches: [(&str, u64, u64); 3] = [
+        ("sceAgcCbDispatch", dispatch_entry_cb as *const () as u64, sceAgcCbDispatch as *const () as u64),
+        ("sceAgcDcbDispatchIndirect", dispatch_entry_dcb_indirect as *const () as u64, sceAgcDcbDispatchIndirect as *const () as u64),
+        ("sceAgcAcbDispatchIndirect", dispatch_entry_acb_indirect as *const () as u64, sceAgcAcbDispatchIndirect as *const () as u64),
+    ];
+    for (index, (name, entry, original)) in dispatches.into_iter().enumerate() {
+        DISPATCH_ENTRY[index].store(original, Relaxed);
         r.func("libSceAgc", name, entry);
     }
     crate::gpu::native_pass::draw_sites::token_arm();
@@ -1442,6 +1509,53 @@ mod native_writer_tests {
         assert_eq!(draw(wrapper), draw(direct));
         // The wrapper noted its entry: this return address is no title site (no title is loaded in a unit test), so the entry is unnamed.
         assert_eq!(draw_sites::token_pending(), Some(None));
+    }
+
+    /// Owner G488, row R21: the dispatch wrapper hands the import every argument as it was and tail-jumps to it, so the packet, the returned
+    /// address and the cursor are the import's own; the unarmed `dispatch_site_bound` is the identity. Called through a real function pointer
+    /// (the wrapper is a naked function: a call is the only way to run it).
+    #[test]
+    fn agc_cmd_dispatch_wrappers_write_the_import_s_packet_and_note_their_entry() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use crate::gpu::native_pass::draw_sites;
+        assert_eq!(dispatch_site_bound(0x1234), 0x1234);
+        assert_eq!(dispatch_site_bound(0), 0);
+
+        // Each import writes the packet it always did, whether it is entered directly or through its wrapper.
+        fn run(entry: unsafe extern "sysv64" fn(u64, u64, u64, u64, u64) -> u64) -> ([u32; 16], u64) {
+            let mut words = [0u32; 16];
+            let bottom = words.as_mut_ptr() as u64;
+            let top = bottom + 64;
+            let mut cb = [bottom, top, bottom, top, 0, 0, 0];
+            let packet = unsafe { entry(cb.as_mut_ptr() as u64, 3, 0x1_0000_0004, 5, 0x100) };
+            (words, packet - bottom)
+        }
+        type Entry = unsafe extern "sysv64" fn(u64, u64, u64, u64, u64) -> u64;
+        let as_entry = |f: unsafe extern "sysv64" fn()| unsafe { std::mem::transmute::<unsafe extern "sysv64" fn(), Entry>(f) };
+        DISPATCH_ENTRY[0].store(sceAgcCbDispatch as *const () as u64, Relaxed);
+        DISPATCH_ENTRY[1].store(sceAgcDcbDispatchIndirect as *const () as u64, Relaxed);
+        DISPATCH_ENTRY[2].store(sceAgcAcbDispatchIndirect as *const () as u64, Relaxed);
+        // (The three imports take 5, 3 and 3 arguments: the rest of the registers are whatever they were and are ignored by each.)
+        let direct_cb: unsafe extern "sysv64" fn(u64, u32, u32, u32, u32) -> u64 = sceAgcCbDispatch;
+        let direct_cb: Entry = unsafe { std::mem::transmute(direct_cb) };
+        let direct_dcb: unsafe extern "sysv64" fn(u64, u32, u32) -> u64 = sceAgcDcbDispatchIndirect;
+        let direct_dcb: Entry = unsafe { std::mem::transmute(direct_dcb) };
+        let direct_acb: unsafe extern "sysv64" fn(u64, u64, u32) -> u64 = sceAgcAcbDispatchIndirect;
+        let direct_acb: Entry = unsafe { std::mem::transmute(direct_acb) };
+        let cases: [(unsafe extern "sysv64" fn(), Entry, usize); 3] = [
+            (dispatch_entry_cb, direct_cb, 0),
+            (dispatch_entry_dcb_indirect, direct_dcb, 1),
+            (dispatch_entry_acb_indirect, direct_acb, 2),
+        ];
+        for (wrapper, direct, import) in cases {
+            assert_eq!(run(as_entry(wrapper)), run(direct), "import {import}");
+            // The wrapper noted its entry: this return address is no title site (no title is loaded in a unit test), so the entry is unnamed,
+            // for the import it came through. Nothing was bound (the token is off), so the note is still pending and is taken here.
+            assert_eq!(draw_sites::dispatch_pending(), Some((import, u32::MAX, 0)), "import {import}");
+        }
+        // The CbDispatch packet is the five dwords the import writes.
+        let (words, _) = run(as_entry(dispatch_entry_cb));
+        assert_eq!(words[..5], [hdr(op::DISPATCH_DIRECT, 4, ACB), 3, 4, 5, dispatch_initiator(0x100)]);
     }
 
     #[test]

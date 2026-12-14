@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+use std::ops::Bound;
 use std::panic::Location;
 use std::sync::OnceLock;
 
@@ -109,11 +110,111 @@ pub(super) fn take_noted_blocked_read() -> Option<((u32, u64, u64), u64, (u32, u
     BLOCKED_READ.take().map(|n| (key(n.reader), n.addr, key(n.writer)))
 }
 
-/// The note that belongs to this refusal, if any. A note is used once and never outlives the next booking on its thread.
+/// The note that belongs to this refusal, if any. A note is used once and never outlives the next booking on its thread. The refusal may
+/// carry any name: a GPU read that the history refused under a blocker names the writer whatever the reader's own refusal is called
+/// (`live/visibility.rs`: a read no reader names keeps the writer's name), and the read's reader and first address say which refusal it is.
 fn take_blocked_read(r: &Refused) -> Option<BlockedRead> {
-    BLOCKED_READ.take().filter(|note| {
-        r.name == refusal::UNRUN_WRITER_READ && note.reader == Identity::of(r) && note.addr == r.addr
-    })
+    BLOCKED_READ.take().filter(|note| note.reader == Identity::of(r) && note.addr == r.addr)
+}
+
+/// The most roots (command keys) a draw hands the census for one refused image read.
+const ROOTS_NOTED: usize = 8;
+
+/// What the draw path found for one refused image read (`draw::image_roots`): the commands that may have written the image and, when the
+/// draw knows it, the image's own memory range (`images::texture_bytes`).
+#[derive(Clone, Copy)]
+struct ImageRoots {
+    reader: Identity,
+    base: u64,
+    keys: [u64; ROOTS_NOTED],
+    count: usize,
+    bytes: Option<GuestRange>,
+}
+
+thread_local! {
+    // The bytes of an image a GPU read asked for when the history refused it, by the reader's command.
+    static IMAGE_BACKING: Cell<Option<(Identity, GuestRange)>> = const { Cell::new(None) };
+    // The commands a refused image read of the draw path may see the writes of (`draw::image_roots`: `At::cmd` keys), by the reader's
+    // command and the image's base.
+    static IMAGE_ROOTS: Cell<Option<ImageRoots>> = const { Cell::new(None) };
+}
+
+/// Note the bytes of the image a GPU read of `reader` asked for and the history refused (the image's own range, the layer or levels of it
+/// the read named). One thread-local store on the refusal path.
+pub(super) fn note_image_backing(reader: At, bytes: GuestRange) {
+    IMAGE_BACKING.set(Some((Identity::at(reader), bytes)));
+}
+
+/// Note what the draw path found for a refused read of the image at `base`: the commands (`draw::image_roots`, `At::cmd` keys) and the
+/// image's memory range (`bytes`, from the texture's footprint, when it is known). The census links the reader to the newest of the commands
+/// it has observed, else to a refused writer whose target lies over `bytes`. The first `ROOTS_NOTED` commands are kept.
+#[allow(dead_code)] // Called from the draw path at its image reader sites once it passes the roots on (live18 unit L report, item 3).
+pub(super) fn note_image_roots(reader: At, base: u64, roots: &[u64], bytes: Option<GuestRange>) {
+    let mut keys = [0; ROOTS_NOTED];
+    let count = roots.len().min(ROOTS_NOTED);
+    keys[..count].copy_from_slice(&roots[..count]);
+    IMAGE_ROOTS.set(Some(ImageRoots { reader: Identity::at(reader), base, keys, count, bytes }));
+}
+
+/// A refusal that names an image's contents: the readers whose writer may sit anywhere over the image's bytes, not only at its base.
+fn is_image_contents_read(name: &str) -> bool {
+    matches!(name, super::hole::READ_BEFORE_WRITE | super::hole::IMAGE_CONTENTS_UNPROVEN)
+}
+
+/// The commands noted for this refusal's image read, and the image's range the draw path knew, if any. Takes the note; a note for another
+/// read is dropped with it.
+fn take_image_roots(r: &Refused) -> (Vec<u64>, Option<GuestRange>) {
+    match IMAGE_ROOTS.take() {
+        Some(note) if note.reader == Identity::of(r) && note.base == r.addr => {
+            (note.keys[..note.count].to_vec(), note.bytes.filter(|bytes| bytes.base == r.addr && bytes.len != 0))
+        }
+        _ => (Vec::new(), None),
+    }
+}
+
+/// The bytes the refusal's image read asked for, when the read is the refusal's own: the same command, and the range starts at the hole's
+/// address (the image's base). A read of a later level or layer, or of another image of the command, is not taken for it. Takes the note.
+fn take_image_backing(r: &Refused) -> Option<GuestRange> {
+    let (reader, bytes) = IMAGE_BACKING.take()?;
+    (reader == Identity::of(r) && bytes.base == r.addr && bytes.len != 0).then_some(bytes)
+}
+
+/// Most bookings of the book of surfaces one overlap search looks at.
+const OVERLAP_LOOK: usize = 512;
+/// Most bases before the image's own the search looks at, for a writer whose target starts before the image and runs into it.
+const OVERLAP_BEFORE: usize = 16;
+
+impl RefusedRing {
+    /// The newest command the census observed that wrote, or would have written, a surface over `bytes` other than the surface at
+    /// `bytes.base` itself (its own bookings are what the reader's link already read): a booking whose base lies inside `bytes`, or one whose
+    /// first would-write range runs into them from before. `own` (the reader's command) is never its own writer. Refusal path only; the
+    /// scan reads at most `OVERLAP_LOOK` bookings.
+    fn overlapping_writer(&self, bytes: GuestRange, own: Identity) -> Option<Identity> {
+        let census = self.census.as_deref()?;
+        let end = bytes.base.saturating_add(bytes.len);
+        if end <= bytes.base {
+            return None;
+        }
+        let known = |w: &Refused| {
+            let identity = Identity::of(w);
+            (identity != own && identity.nameable() && census.commands.contains_key(&identity)).then_some((w.id, identity))
+        };
+        let inside = self.img.range((Bound::Excluded(bytes.base), Bound::Excluded(end))).flat_map(|(_, list)| list.iter().map(|(_, w)| w)).take(OVERLAP_LOOK);
+        let before = self.img.range(..bytes.base).rev().take(OVERLAP_BEFORE).flat_map(|(_, list)| list.iter().map(|(_, w)| w))
+            .filter(|w| w.would.is_some_and(|(s, e)| s < end && e > bytes.base));
+        inside.chain(before).filter_map(known).max_by_key(|&(id, _)| id).map(|(_, identity)| identity)
+    }
+
+    /// The newest of the commands (`At::cmd` keys) the census observed, as the draw path found them for a read, other than `own`.
+    fn newest_of_roots(&self, roots: &[u64], own: Identity) -> Option<Identity> {
+        let census = self.census.as_deref()?;
+        roots.iter().filter_map(|key| {
+            let &(queue, seq, packet) = self.by_key.get(key)?;
+            let identity = Identity { queue, seq, packet };
+            let booked = self.by_command.get(&(queue, seq, packet))?;
+            (identity != own && identity.nameable() && census.commands.contains_key(&identity)).then_some((booked.id, identity))
+        }).max_by_key(|&(id, _)| id).map(|(_, identity)| identity)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -571,11 +672,24 @@ pub(super) fn observe_at(ring: &mut RefusedRing, booked: bool, command: Command,
     }
     // The booking already holds the blocker as the reader's link (`Link::Blocker`, `LiveShared::book_command`); a reader booked some other way
     // still finds the thread's note.
-    let blocked = match r.writer {
+    let mut blocked = match r.writer {
         Some(Link::Blocker { queue, seq, packet } | Link::Booker { queue, seq, packet }) => Some(Identity { queue, seq, packet }),
         _ => take_blocked_read(r).map(|note| note.writer),
     };
-    let read = if blocked.is_some() { None } else { ReadWriter::capture(ring, r, latest) };
+    let mut read = if blocked.is_some() { None } else { ReadWriter::capture(ring, r, latest) };
+    // An image reader whose link finds no writer (its own base was never booked, or the booking is gone) is linked to the newest writer
+    // the census observed over the image's bytes: the roots the draw path found, else a booked target inside, or running into, the bytes the
+    // history refused. Only a reader that would be unresolved moves; a linked one keeps its link.
+    let image = is_image_contents_read(r.name);
+    let (roots, noted_bytes) = if image { take_image_roots(r) } else { (Vec::new(), None) };
+    let backing = if image { take_image_backing(r).or(noted_bytes) } else { None };
+    if blocked.is_none() && image && matches!(Census::classify(ring, r, read), Outcome::Unresolved(_)) {
+        let own = Identity::of(r);
+        blocked = ring.newest_of_roots(&roots, own).or_else(|| backing.and_then(|bytes| ring.overlapping_writer(bytes, own)));
+        if blocked.is_some() {
+            read = None;
+        }
+    }
     let (outcome, blocker) = match (blocked, &ring.census) {
         (Some(writer), Some(census)) => {
             let (outcome, program) = census.classify_blocked(writer);
@@ -1093,5 +1207,168 @@ mod tests {
         let rows = Snapshot::take(&ring).expect("census").rows("status");
         assert!(rows.iter().any(|r| r.contains("group=unresolved reason=texture_dcc cause=writer_outside_census")), "{rows:?}");
         assert_eq!(ring.walk(&lost).end, End::BlockerUnbooked { queue: 64, seq: 99, packet: 0x4063 });
+    }
+
+    #[test]
+    fn any_gpu_read_a_blocker_holds_is_derived_whatever_its_refusal_is_called() {
+        // The history keeps the writer's own name for a read no reader names (an image's, say); the note still says who blocked it.
+        let mut ring = enabled_ring();
+        let a = skipped(1, 0xa1, "image_unresolved", None);
+        book(&mut ring, Some(1), a, &[], Command::Dispatch(0xa1));
+        for (seq, name) in [(2, hole::READ_BEFORE_WRITE), (3, "resource_alias_unproven"), (4, hole::IMAGE_CONTENTS_UNPROVEN)] {
+            blocked_read(&mut ring, skipped(seq, 0xb0 + seq, name, None), &a, Command::Dispatch(0xb0 + seq));
+        }
+        let rows = Snapshot::take(&ring).expect("census").rows("cpu_stop");
+        assert!(rows[0].contains("observed=4 root=1 derived=3 linked=3 candidate=0 unresolved=0"), "{}", rows[0]);
+        let groups: Vec<_> = rows.iter().filter(|row| row.contains("CENSUS_GROUP")).collect();
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        assert!(groups[0].contains("reason=image_unresolved cause=- root=1 derived=3 linked=3"), "{}", groups[0]);
+        // Must change nothing: a refusal with no note for it is a root under its own name, and a note for another address is not its note.
+        let mut alone = skipped(9, 0, "resource_alias_unproven", None);
+        note_blocked_read(at_of(&alone), alone.addr + 8, at_of(&a));
+        observe(&mut ring, false, Command::Dispatch(0), &mut alone);
+        let rows = Snapshot::take(&ring).expect("census").rows("status");
+        assert!(rows.iter().any(|r| r.contains("reason=resource_alias_unproven cause=- root=1 derived=0")), "{rows:?}");
+    }
+
+    const IMAGE: u64 = 0x10c9_7b00_00;
+    const TARGET: u64 = 0x10c9_f300_00;
+    const BACKING: u64 = 0x1c2_0000;
+
+    fn target_span(base: u64) -> Span {
+        Span { base, lo: 0, hi: 0, first: 0, count: 1 }
+    }
+
+    fn image_reader(seq: u64, name: &'static str, link: Option<Link>) -> Refused {
+        Refused { addr: IMAGE, ..skipped(seq, 0, name, link) }
+    }
+
+    fn image_rows(ring: &RefusedRing) -> Vec<String> {
+        Snapshot::take(ring).expect("census").rows("cpu_stop")
+    }
+
+    #[test]
+    fn an_image_reader_links_to_a_refused_writer_whose_target_lies_inside_its_backing() {
+        // #2120 reads the image at IMAGE; #2088 (refused for its own reason) was booked for a target that lies inside IMAGE's backing.
+        let mut ring = enabled_ring();
+        let writer = skipped(1, 0xa1, "texture_dcc", None);
+        book(&mut ring, Some(1), writer, &[target_span(TARGET)], Command::Draw);
+        let reader = image_reader(2, hole::IMAGE_CONTENTS_UNPROVEN, Some(Link::Unbooked { addr: IMAGE }));
+        note_image_backing(at_of(&reader), GuestRange { base: IMAGE, len: BACKING });
+        book(&mut ring, Some(2), reader, &[], Command::Draw);
+        let rows = image_rows(&ring);
+        assert!(rows[0].contains("observed=2 root=1 derived=1 linked=1 candidate=0 unresolved=0"), "{}", rows[0]);
+        assert!(rows.iter().any(|r| r.contains("reason=texture_dcc cause=- root=1 derived=1 linked=1")), "{rows:?}");
+        let evidence = rows.iter().find(|row| row.contains("CENSUS_EVIDENCE")).expect("evidence");
+        assert!(evidence.contains("blocked_by=q64#1@0x4001/00000000000000a1"), "{evidence}");
+    }
+
+    #[test]
+    fn an_image_reader_links_to_a_writer_whose_first_range_runs_into_its_backing_from_before() {
+        let mut ring = enabled_ring();
+        let before = IMAGE - 0x10_0000;
+        let into = Refused { would: Some((before, IMAGE + 0x1000)), ..skipped(1, 0xa1, "texture_dcc", None) };
+        let short = Refused { would: Some((before - 0x1000, IMAGE)), ..skipped(2, 0xa2, "other_failure", None) };
+        book(&mut ring, Some(1), into, &[target_span(before)], Command::Draw);
+        book(&mut ring, Some(2), short, &[target_span(before - 0x1000)], Command::Draw);
+        let reader = image_reader(3, hole::READ_BEFORE_WRITE, Some(Link::Unbooked { addr: IMAGE }));
+        note_image_backing(at_of(&reader), GuestRange { base: IMAGE, len: BACKING });
+        book(&mut ring, Some(3), reader, &[], Command::Draw);
+        let rows = image_rows(&ring);
+        assert!(rows[0].contains("observed=3 root=2 derived=1 linked=1 candidate=0 unresolved=0"), "{}", rows[0]);
+        assert!(rows.iter().any(|r| r.contains("reason=texture_dcc cause=- root=1 derived=1")), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("reason=other_failure cause=- root=1 derived=0")), "{rows:?}");
+    }
+
+    #[test]
+    fn the_overlap_link_changes_nothing_else() {
+        let mut ring = enabled_ring();
+        let writer = skipped(1, 0xa1, "texture_dcc", None);
+        let outside = skipped(2, 0xa2, "other_failure", None);
+        book(&mut ring, Some(1), writer, &[target_span(TARGET)], Command::Draw);
+        book(&mut ring, Some(2), outside, &[target_span(IMAGE + BACKING)], Command::Draw);
+        let backing = GuestRange { base: IMAGE, len: BACKING };
+        // No note: today's answer. A note of another command, of a later level (not the image's base) or of nothing: today's answer.
+        let none = image_reader(3, hole::IMAGE_CONTENTS_UNPROVEN, Some(Link::Unbooked { addr: IMAGE }));
+        let elsewhere = image_reader(4, hole::IMAGE_CONTENTS_UNPROVEN, Some(Link::Unbooked { addr: IMAGE }));
+        let later_level = image_reader(5, hole::READ_BEFORE_WRITE, Some(Link::Unbooked { addr: IMAGE }));
+        let empty = image_reader(6, hole::READ_BEFORE_WRITE, Some(Link::Unbooked { addr: IMAGE }));
+        let mut r = none;
+        observe(&mut ring, false, Command::Draw, &mut r);
+        note_image_backing(at_of(&none), backing);
+        let mut r = elsewhere;
+        observe(&mut ring, false, Command::Draw, &mut r);
+        note_image_backing(at_of(&later_level), GuestRange { base: IMAGE + 0x1000, len: BACKING });
+        let mut r = later_level;
+        observe(&mut ring, false, Command::Draw, &mut r);
+        note_image_backing(at_of(&empty), GuestRange { base: IMAGE, len: 0 });
+        let mut r = empty;
+        observe(&mut ring, false, Command::Draw, &mut r);
+        // A target that starts where the backing ends is outside it: the reader stays unresolved.
+        let past = image_reader(7, hole::IMAGE_CONTENTS_UNPROVEN, Some(Link::Unbooked { addr: IMAGE }));
+        note_image_backing(at_of(&past), GuestRange { base: IMAGE, len: TARGET - IMAGE });
+        let mut r = past;
+        observe(&mut ring, false, Command::Draw, &mut r);
+        // A reader the base link already resolves keeps that link, note or not.
+        let base_writer = skipped(8, 0xa8, "texture_dcc", None);
+        book(&mut ring, None, base_writer, &[target_span(IMAGE)], Command::Draw);
+        let linked = image_reader(9, hole::READ_BEFORE_WRITE, ring.image_link(IMAGE, Some(target_span(IMAGE))));
+        note_image_backing(at_of(&linked), backing);
+        let mut r = linked;
+        observe(&mut ring, false, Command::Draw, &mut r);
+        // A reader that is not an image's (a root name) is never moved.
+        let root = image_reader(10, "other_failure", None);
+        note_image_backing(at_of(&root), backing);
+        let mut r = root;
+        observe(&mut ring, false, Command::Draw, &mut r);
+        let rows = image_rows(&ring);
+        assert!(rows[0].contains("observed=10 root=4 derived=1 linked=1 candidate=0 unresolved=5"), "{}", rows[0]);
+        assert!(rows.iter().any(|r| r.contains("group=unresolved reason=image_contents_unproven cause=writer_unbooked")), "{rows:?}");
+    }
+
+    #[test]
+    fn the_roots_the_draw_path_found_link_an_image_reader_to_the_newest_observed_writer() {
+        use super::super::command_key;
+        let mut ring = enabled_ring();
+        let old = skipped(1, 0xa1, "texture_dcc", None);
+        let new = skipped(2, 0xa2, "other_failure", None);
+        book(&mut ring, Some(1), old, &[], Command::Draw);
+        book(&mut ring, Some(2), new, &[], Command::Draw);
+        let (k1, k2, ghost) = (command_key(old.queue, old.seq), command_key(new.queue, new.seq), command_key(64, 99));
+        let reader = image_reader(3, hole::IMAGE_CONTENTS_UNPROVEN, Some(Link::Unbooked { addr: IMAGE }));
+        note_image_roots(at_of(&reader), IMAGE, &[k1, k2, ghost], None);
+        book(&mut ring, Some(3), reader, &[], Command::Draw);
+        // Roots for another image are not this reader's.
+        let other = image_reader(4, hole::IMAGE_CONTENTS_UNPROVEN, Some(Link::Unbooked { addr: IMAGE }));
+        note_image_roots(at_of(&other), IMAGE + 0x100000, &[k1], None);
+        book(&mut ring, Some(4), other, &[], Command::Draw);
+        let rows = image_rows(&ring);
+        assert!(rows[0].contains("observed=4 root=2 derived=1 linked=1 candidate=0 unresolved=1"), "{}", rows[0]);
+        assert!(rows.iter().any(|r| r.contains("reason=other_failure cause=- root=1 derived=1 linked=1")), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("reason=texture_dcc cause=- root=1 derived=0")), "{rows:?}");
+        assert!(take_image_roots(&other).0.is_empty(), "a note is used once");
+    }
+
+    #[test]
+    fn the_image_range_the_draw_path_knows_finds_a_writer_over_it_when_no_root_was_observed() {
+        use super::super::command_key;
+        let mut ring = enabled_ring();
+        let writer = skipped(1, 0xa1, "texture_dcc", None);
+        book(&mut ring, Some(1), writer, &[target_span(TARGET)], Command::Draw);
+        let ghost = command_key(64, 99);
+        // The roots name no command the census saw, so the image's own range (the texture footprint) finds the writer inside it.
+        let reader = image_reader(2, hole::IMAGE_CONTENTS_UNPROVEN, Some(Link::Unbooked { addr: IMAGE }));
+        note_image_roots(at_of(&reader), IMAGE, &[ghost], Some(GuestRange { base: IMAGE, len: BACKING }));
+        book(&mut ring, Some(2), reader, &[], Command::Draw);
+        // A range that does not start at the image's base, and an empty one, are not the image's.
+        let moved = image_reader(3, hole::IMAGE_CONTENTS_UNPROVEN, Some(Link::Unbooked { addr: IMAGE }));
+        note_image_roots(at_of(&moved), IMAGE, &[], Some(GuestRange { base: IMAGE - 0x1000, len: BACKING }));
+        book(&mut ring, Some(3), moved, &[], Command::Draw);
+        let empty = image_reader(4, hole::READ_BEFORE_WRITE, Some(Link::Unbooked { addr: IMAGE }));
+        note_image_roots(at_of(&empty), IMAGE, &[], Some(GuestRange { base: IMAGE, len: 0 }));
+        book(&mut ring, Some(4), empty, &[], Command::Draw);
+        let rows = image_rows(&ring);
+        assert!(rows[0].contains("observed=4 root=1 derived=1 linked=1 candidate=0 unresolved=2"), "{}", rows[0]);
+        assert!(rows.iter().any(|r| r.contains("reason=texture_dcc cause=- root=1 derived=1 linked=1")), "{rows:?}");
     }
 }

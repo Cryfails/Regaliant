@@ -180,6 +180,10 @@ impl Providers {
                 }
                 Err(why)
             }
+            Err(why) if host_answerable(why) => {
+                note_no_host_answer(access, request, runs, why);
+                Err(why)
+            }
             done => done,
         }
     }
@@ -305,6 +309,49 @@ fn host_read(access: Access, request: Region, runs: &[Backing]) -> bool {
         && runs.iter().all(|run| matches!(run.storage, Storage::Direct(_)))
 }
 
+/// The storage kind that kept memory from answering a GPU read of bytes no version speaks for (`host_read` said no for a run that is
+/// not the game's own memory), or None when the read is not that kind of read.
+fn not_in_place(access: Access, request: Region, runs: &[Backing]) -> Option<&'static str> {
+    let bytes = matches!(access, Access::Gpu { usage: Use::Read | Use::Indirect | Use::TransferSrc, .. })
+        && matches!(request.resource, Resource::Host | Resource::Buffer(_) | Resource::Metadata(_));
+    let owned = runs.iter().filter(|run| matches!(run.storage, Storage::Owned { .. })).count();
+    (bytes && owned > 0).then_some(if owned == runs.len() { "owned" } else { "direct_and_owned" })
+}
+
+/// A capped line for a GPU read of bytes that nothing wrote and that memory cannot answer for because a run is the engine's own
+/// allocation (gfx #90: `read_before_write writer_unbooked` at a dmem address). Names the command, the bytes and the storage kind, so
+/// the next run says which reads meet an Owned run. The refusal is unchanged. Refusal path only.
+fn note_no_host_answer(access: Access, request: Region, runs: &[Backing], why: &'static str) {
+    static ROWS: AtomicU64 = AtomicU64::new(0);
+    let (Some(storage), Access::Gpu { op, .. }) = (not_in_place(access, request, runs), access) else { return };
+    if ROWS.fetch_add(1, Ordering::Relaxed) < 24 {
+        let At { queue, seq, packet, .. } = op.at;
+        crate::info!(
+            "NFRAME LIVE host_unanswered why={why} q{queue} #{seq} packet={packet:#x} range={:#x}+{:#x} storage={storage}",
+            request.bytes.base, request.bytes.len
+        );
+    }
+}
+
+/// The capped line of a `resource_alias_unproven` return of this file: the site, the command and the storage kinds of the runs.
+fn alias_unproven(site: &'static str, at: At, runs: &[Backing], range: GuestRange) -> &'static str {
+    static ROWS: AtomicU64 = AtomicU64::new(0);
+    if ROWS.fetch_add(1, Ordering::Relaxed) < 24 {
+        let owned = runs.iter().filter(|run| matches!(run.storage, Storage::Owned { .. })).count();
+        let storage = match (owned, runs.len()) {
+            (0, 0) => "none",
+            (0, _) => "direct",
+            (o, n) if o == n => "owned",
+            _ => "direct_and_owned",
+        };
+        crate::info!(
+            "NFRAME LIVE alias_unproven site=visibility.{site} q{} #{} range={:#x}+{:#x} storage={storage}",
+            at.queue, at.seq, range.base, range.len
+        );
+    }
+    "resource_alias_unproven"
+}
+
 /// A GPU write the memory holds in place: the device wrote the game's own window, so the bytes of a finished write are in memory.
 fn in_place(write: &RecordedWrite) -> bool {
     write.host_destination().is_some()
@@ -392,7 +439,8 @@ fn replaces_whole(write: &RecordedWrite) -> bool {
 
 /// Why a piece of a read cannot be used. A GPU read of bytes that an earlier refused or unrun writer
 /// still blocks is the reader's own refusal (`unrun_writer_read`), not the writer's verdict: the writer's
-/// verdict stays on the writer, and the reader names the writer through `blocker`.
+/// verdict stays on the writer, and the reader names the writer through `blocker`. Any other GPU read the same
+/// writer blocks (an image, or a read no reader names) keeps the writer's name as its refusal and still carries `blocker`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Unread {
     why: &'static str,
@@ -474,6 +522,10 @@ fn inspect(
     });
     if walked.is_err() {
         note_blocked(access, request, blocker);
+        if !is_bytes && let Access::Gpu { op, .. } = access {
+            // The image's bytes the refused read asked for: the census looks for a refused writer anywhere over them.
+            super::refusal_census::note_image_backing(op.at, request.bytes);
+        }
     }
     walked?;
     if result.is_empty() {
@@ -506,7 +558,9 @@ fn read_piece(
         Evidence::Blocked(blocker) if named_by_reader => {
             return Err(Unread { why: refusal::UNRUN_WRITER_READ, blocker: Some(blocker_at(blocker)) });
         }
-        Evidence::Blocked(blocker) => return Err(blocker_reason(blocker).into()),
+        // Not named by its reader: the refusal keeps the blocker's own name, and the blocker stays with it, so the census books the reader
+        // as derived of that writer. A CPU read keeps the writer's own verdict and names nobody.
+        Evidence::Blocked(blocker) => return Err(Unread { why: blocker_reason(blocker), blocker: (!cpu_read).then(|| blocker_at(blocker)) }),
         Evidence::Missing(why) => return Err(why.into()),
     };
     let backing = runs
@@ -586,7 +640,7 @@ fn validate_resolution(
             proven |= run.overlaps(*alias)?;
         }
         if !proven {
-            return Err("resource_alias_unproven");
+            return Err(alias_unproven("validate_resolution", previous.at, runs, bounds));
         }
     }
     Ok(())
@@ -634,7 +688,7 @@ impl Visibility for QueueArena<'_> {
                 run.allocation == alias.allocation && run.storage == alias.storage
             }))
         {
-            return Err("resource_alias_unproven");
+            return Err(alias_unproven("narrow", previous.at, runs, reach));
         }
         store.live_history(&mut |history| {
             if providers.cpu.generation().0 != map { return Err(map_changed("narrow", reach)); }
@@ -1234,9 +1288,13 @@ mod blocked_read_tests {
         // A GPU read of bytes: the reader's name, the writer's command. The writer's own verdict is not the reader's.
         assert_eq!(unrun(&skipped_writer, true), Some(Unread { why: "unrun_writer_read", blocker: Some(writer) }));
         assert_eq!(unrun(&possible(writer), true), Some(Unread { why: "unrun_writer_read", blocker: Some(writer) }));
-        // Anything else keeps the writer's verdict and names nobody.
-        assert_eq!(unrun(&skipped_writer, false), Some(Unread { why: "image_unresolved", blocker: None }));
-        assert_eq!(unrun(&possible(writer), false), Some(Unread { why: "unknown_writer", blocker: None }));
+        // A GPU read no reader names keeps the writer's verdict as its refusal, and still names the writer it is blocked by.
+        assert_eq!(unrun(&skipped_writer, false), Some(Unread { why: "image_unresolved", blocker: Some(writer) }));
+        assert_eq!(unrun(&possible(writer), false), Some(Unread { why: "unknown_writer", blocker: Some(writer) }));
+        // A CPU read keeps the writer's verdict and names nobody.
+        let cpu = |blocker: &Blocker| read_piece(true, region, Evidence::Blocked(blocker), &[run], true, false).err();
+        assert_eq!(cpu(&skipped_writer), Some(Unread { why: "image_unresolved", blocker: None }));
+        assert_eq!(cpu(&possible(writer)), Some(Unread { why: "unknown_writer", blocker: None }));
         // No blocker and no version: the read is still before any write.
         let before = read_piece(true, region, Evidence::Missing("read_before_write"), &[run], false, true).err();
         assert_eq!(before, Some(Unread { why: "read_before_write", blocker: None }));
@@ -1263,6 +1321,11 @@ mod blocked_read_tests {
         assert_eq!(unread, Unread { why: "image_unresolved", blocker: None });
         note_blocked(cpu, blocked, unread.blocker);
         assert_eq!(noted(), None);
+        // A GPU read no reader names (an image's, say) keeps the writer's name and notes the writer as well.
+        let unread = read_piece(true, blocked, Evidence::Blocked(&blocker), &[run], false, false).err().expect("blocked");
+        assert_eq!(unread.why, "image_unresolved");
+        note_blocked(gpu, blocked, unread.blocker);
+        assert_eq!(noted(), Some(((32, 9, 0x1009), 0x2000, (32, 7, 0x1007))));
         // A read no writer blocks and no version covers: read_before_write for both, and no note.
         for access in [gpu, cpu] {
             let before = read_piece(true, host(0x2100), Evidence::Missing("read_before_write"), &[run], false, true).err().expect("before");
@@ -1270,6 +1333,57 @@ mod blocked_read_tests {
             note_blocked(access, host(0x2100), before.blocker);
             assert_eq!(noted(), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod owned_run_line_tests {
+    use super::super::super::{issue::seam::RangeMark, resource::Storage};
+    use super::*;
+    use crate::mem::{BackingRun, DirectBacking};
+
+    fn run(owned: bool) -> Backing {
+        let mark = RangeMark { touched: 1, image: 1, cp: 1, map: 5, copies: 1 };
+        let storage = if owned {
+            Storage::Owned { bytes: GuestRange { base: 0x1000, len: 16 }, offset: 0, lifetime: 2 }
+        } else {
+            Storage::Direct(BackingRun {
+                guest: 0x1000,
+                backing: DirectBacking { physical: 0x10_1000, len: 16, lifetime: 2, exposure: 1 },
+                writer_protected: true,
+            })
+        };
+        Backing { allocation: 3, mark, watch: 5, storage }
+    }
+
+    fn gpu(usage: Use) -> Access {
+        use super::super::super::resource::{Batch, Timeline};
+        let at = At { queue: 32, submit: 1, packet: 0x1000, seq: 90 };
+        Access::Gpu { op: Operation { at, batch: Batch { timeline: Timeline::Queue(0), value: 1 }, recording: 1, ordinal: 0 }, usage }
+    }
+
+    fn bytes(resource: Resource) -> Region {
+        Region { resource, bytes: GuestRange { base: 0x1000, len: 4 }, rect: None, z: None, samples: None }
+    }
+
+    /// gfx #90's shape: a GPU read of bytes nothing wrote, over a run that is not the game's own memory, is the one case the line names. Every
+    /// read memory can answer (all Direct), every CPU read and every write is not.
+    #[test]
+    fn the_unanswered_host_read_names_the_storage_kind_of_a_run_that_is_not_in_place() {
+        let host = bytes(Resource::Host);
+        assert_eq!(not_in_place(gpu(Use::Read), host, &[run(true)]), Some("owned"));
+        assert_eq!(not_in_place(gpu(Use::Indirect), host, &[run(true), run(true)]), Some("owned"));
+        assert_eq!(not_in_place(gpu(Use::TransferSrc), host, &[run(false), run(true)]), Some("direct_and_owned"));
+        // Must change nothing: a read memory answers, a CPU read, a write and an empty run list name no storage.
+        assert_eq!(not_in_place(gpu(Use::Read), host, &[run(false)]), None);
+        assert!(host_read(gpu(Use::Read), host, &[run(false)]));
+        assert!(!host_read(gpu(Use::Read), host, &[run(true)]));
+        assert_eq!(not_in_place(Access::CpuRead { slot: None }, host, &[run(true)]), None);
+        assert_eq!(not_in_place(gpu(Use::Write), host, &[run(true)]), None);
+        assert_eq!(not_in_place(gpu(Use::Read), host, &[]), None);
+        // The line itself runs and changes no answer (a capped log line).
+        note_no_host_answer(gpu(Use::Read), host, &[run(true)], "read_before_write");
+        assert_eq!(alias_unproven("narrow", At { queue: 48, submit: 1, packet: 0x1000, seq: 17 }, &[run(true)], host.bytes), "resource_alias_unproven");
     }
 }
 

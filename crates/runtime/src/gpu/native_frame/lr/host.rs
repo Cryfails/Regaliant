@@ -779,6 +779,10 @@ impl Host for ReplayHost {
         self.veto_store(a, 8);
         self.inner.wr64(a, v)
     }
+    /// The clear registers of the DMA fill whose `fill32` follows go to the host that records the fill's metadata (the trait default drops them).
+    fn note_clear_regs(&self, regs: Option<crate::gpu::native_frame::metaclear::ClearRegs>) {
+        self.inner.note_clear_regs(regs)
+    }
     fn fill32(&self, a: u64, v: u32, dwords: u64) {
         self.veto_store(a, dwords.saturating_mul(4));
         self.inner.fill32(a, v, dwords)
@@ -1023,6 +1027,30 @@ mod tests {
         v.sort_unstable();
         v.dedup();
         v
+    }
+
+    /// Item 4 (n20cs): the replay host hands the clear registers of a DMA fill to the host under it (which records the fill's metadata), and
+    /// the fill itself reaches it too; a quiet inner host keeps nothing.
+    #[test]
+    fn n20cs_the_replay_host_forwards_the_clear_registers_of_a_fill() {
+        use crate::gpu::native_frame::metaclear::ClearRegs;
+        let (save, dir) = save_with("lrrhost-clearregs", "", true);
+        let inner = Arc::new(SparseHost::new());
+        inner.keep_clear_regs(true);
+        let h = ReplayHost::over(inner.clone(), save.clone(), 0).unwrap();
+        let regs = ClearRegs { depth_bits: 0.5f32.to_bits(), stencil_clear: Some(3) };
+        h.note_clear_regs(Some(regs));
+        h.fill32(0x4000, 0xABCD, 2);
+        h.note_clear_regs(None);
+        h.fill32(0x5000, 0x11, 1);
+        assert_eq!(inner.take_clear_regs(), vec![Some(regs), None], "one per fill, in order, None where the game wrote none");
+        assert_eq!((inner.rd32(0x4000), inner.rd32(0x4004), inner.rd32(0x5000)), (0xABCD, 0xABCD, 0x11), "the bytes land as before");
+        // Must change nothing: an inner host that keeps no fills keeps nothing.
+        let quiet = Arc::new(SparseHost::new());
+        let h = ReplayHost::over(quiet.clone(), save, 0).unwrap();
+        h.note_clear_regs(Some(regs));
+        assert!(quiet.take_clear_regs().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

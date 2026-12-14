@@ -5,6 +5,8 @@ use crate::gpu::native_frame::regs::Regs;
 use crate::gpu::native_frame::targets::{Targets, ctx};
 use crate::gpu::native_pass::direct::part::EmitState;
 use ash::vk;
+use super::{Ctx, Group, ImageUses, Item, StagePair, Surface, Tsharp};
+use super::super::issue::seam::Span;
 
 /// A storage destination only needs its old texels if the bound stage
 /// reads them. A write-only descriptor still proves no initialization.
@@ -24,6 +26,87 @@ pub(super) fn image_levels(t: &crate::gpu::desc::Tsharp, uses: Option<super::Ima
         let level = view_base_level(t);
         (level, level)
     }
+}
+
+fn bound_view(surface: Surface, raw: &[u32; 8], sampled: Option<ImageUses>) -> Option<(Surface, Span)> {
+    if surface.is_null() {
+        return None;
+    }
+    let (lo, hi) = image_levels(&Tsharp::decode(raw), sampled);
+    let (first, count) = super::super::images::texture_layers(raw);
+    Some((surface, Span { base: surface.base, lo, hi, first, count }))
+}
+
+#[cfg(test)]
+#[test]
+fn w5_read_names_the_bound_aspect_and_sampled_mips_or_single_storage_mip() {
+    use super::super::issue::seam::LevelReach;
+    let raw = [0x10e91200, 0xc4700000, 0x010dc1df, 0x91b31fac, 0, 0x00700030, 0x307b0000, 0x0010ea73];
+    let surface = Surface { base: 0x10e9120000, image: vk::Image::null(), view: vk::ImageView::null(),
+        format: vk::Format::D32_SFLOAT, extent: vk::Extent3D { width: 1920, height: 1080, depth: 1 },
+        aspect: vk::ImageAspectFlags::DEPTH, image_aspect: vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL };
+    let sampled = ImageUses { reach: LevelReach::WHOLE, ..Default::default() };
+    assert_eq!(bound_view(surface, &raw, Some(sampled)), Some((surface,
+        Span { base: surface.base, lo: 1, hi: 3, first: 0, count: 1 })));
+    assert_eq!(bound_view(surface, &raw, None), Some((surface,
+        Span { base: surface.base, lo: 1, hi: 1, first: 0, count: 1 })));
+}
+
+/// Resolve against this draw's instructions even when it joins an existing
+/// pass. Another shader using the same T# may reach different mip levels.
+pub(super) fn pin_draw_images(cx: &mut Ctx<'_>, at: super::At, group: &Group, pair: &StagePair,
+    vertex: &[Item], pixel: &[Item], rasterizer_discard: bool,
+) -> Result<(), &'static str> {
+    let mut views = Vec::new();
+    let mut push = |view| {
+        if let Some(view) = view && !views.contains(&view) {
+            views.push(view);
+        }
+    };
+    for (stage, items) in [(Some(&pair.vertex), vertex), (pair.pixel.as_ref().filter(|_| !rasterizer_discard), pixel)] {
+        let Some(stage) = stage else { continue };
+        for item in items {
+            match *item {
+                Item::Image { res, .. } if stage.is_read(res) => {
+                    let raw = stage.texture(res)?;
+                    let uses = stage.image_uses_of(res);
+                    let (_, surface) = group.textures.iter().find(|(key, _)| *key == (raw, uses.array_form))
+                        .ok_or(super::refusal::BINDING_MISMATCH)?;
+                    push(bound_view(*surface, &raw, Some(uses)));
+                }
+                Item::ImageTable { res, .. } if stage.is_read(res) => {
+                    let uses = stage.image_uses_of(res);
+                    for entry in stage.table(res)?.iter().flatten() {
+                        // A refused table row stays unbound. The table resolver
+                        // cannot turn it into a version for a different entry.
+                        if let Some((_, surface)) = group.textures.iter().find(|(key, _)| *key == (entry.raw, uses.array_form)) {
+                            push(bound_view(*surface, &entry.raw, Some(uses)));
+                        }
+                    }
+                }
+                Item::StorageImage { res, .. } => {
+                    // Shader analysis names the destination and whether it is read.
+                    // Without a coordinate and control-flow proof, untouched texels
+                    // of even a write-only destination must be preserved.
+                    let raw = stage.storage_texture(res)?;
+                    let (_, surface) = group.storage.iter().find(|(key, _)| *key == (raw, stage.image_uses_of(res).array_form))
+                        .ok_or(super::refusal::BINDING_MISMATCH)?;
+                    push(bound_view(*surface, &raw, None));
+                }
+                _ => {}
+            }
+        }
+    }
+    if !rasterizer_discard && pair.copy && let (Some(copy), Some(depth), Some(target)) = (group.copy, group.depth, group.targets.depth) {
+        let (first, count) = copy.layers;
+        push(Some((Surface { base: copy.base, view: copy.view, aspect: copy.aspect, ..depth },
+            Span { base: copy.base, lo: target.mip, hi: target.mip, first, count })));
+    }
+    if !views.is_empty() {
+        let consumer = cx.io.rec.write_claims()?.operation(at, 1)?;
+        super::super::resolve::pin_image_inputs(cx.io.arena, cx.images, consumer, &views)?;
+    }
+    Ok(())
 }
 
 /// Why a draw reads a target's old contents.

@@ -4,12 +4,12 @@ use super::{At, ColorLoad, Ctx, Hole, ImageUse, Surface, Targets, color_cover::O
 use super::{DrawVisit, allwhy::what_if::{Outcome, wifdraw::DrawRule}};
 use crate::gpu::native_frame::images::{CoverRect, alias_probe};
 use super::{ColorSelect, EmitState, Group, Issue, Regs, StagePair, color_cover::Proof};
-use super::super::issue::seam::{Span, Use};
+use super::super::issue::seam::{BufRef, Recorder, Span, Use};
 use super::super::resource::{
-    Backing, BindingProof, Claim, Content, Coverage, Operation, RecordedWrite, Region,
+    Backing, BindingProof, Claim, Content, Coverage, ImageId, ImageLayout, Operation, RecordedWrite, Region,
     Resource, Store, VersionId, WriteDeclaration, checked_end,
 };
-use std::{collections::BTreeSet, ops::Range};
+use std::{cell::Cell, collections::BTreeSet, ops::Range};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const ATTACHMENT: &str = "Vulkan VkAttachmentLoadOp and VkRenderingInfo; ordered attachment contents ledger";
@@ -27,6 +27,76 @@ pub(in crate::gpu::native_frame) struct Read {
     pub level: u32,
     pub layers: (u32, u32),
     pub samples: u32,
+}
+
+/// A full-cell overwrite proved before the target store chooses a lifetime.
+/// The store still supplies the real target identity and checks the overlap.
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_frame) struct AttachmentReplacement {
+    at: At,
+    target: super::targets::ColorTarget,
+}
+
+impl AttachmentReplacement {
+    pub(in crate::gpu::native_frame) fn declaration(
+        self, op: Operation, id: ImageId, layout: &ImageLayout, surface: Surface,
+    ) -> Result<WriteDeclaration, &'static str> {
+        let target = self.target;
+        if op.at != self.at || surface.base != target.base || surface.format != target.format
+            || surface.aspect != ash::vk::ImageAspectFlags::COLOR || surface.image_aspect != surface.aspect
+            || (surface.extent.width, surface.extent.height, surface.extent.depth) != (target.width, target.height, 1)
+            || layout.layout.thick.is_some()
+        {
+            return Err("draw_attachment_replacement_changed");
+        }
+        let reach = super::super::ranges::image_cell(id, layout, surface, target.mip, target.first_layer())?;
+        let declaration = WriteDeclaration { op, output: u32::from(target.slot), usage: Use::Color,
+            reach, load: Coverage::None, overwrite: Coverage::Whole };
+        declaration.validate()?;
+        Ok(declaration)
+    }
+}
+
+// The current ImageStore bind API only carries deferred-clear parameters.
+// Scope the optional overwrite to that synchronous call and its exact slot.
+#[derive(Clone, Copy)]
+struct ReplacementScope {
+    regs: *const Regs,
+    proof: AttachmentReplacement,
+    used: bool,
+}
+
+thread_local! {
+    static ATTACHMENT_REPLACEMENT: Cell<Option<ReplacementScope>> = const { Cell::new(None) };
+}
+
+/// Call from color binding before any incompatible ownership or refill check.
+/// An absent declaration leaves the ordinary attachment load in force.
+#[allow(dead_code)] // Consumed by the image store's replacement path.
+pub(in crate::gpu::native_frame) fn attachment_replacement(regs: &Regs, slot: u32) -> Option<AttachmentReplacement> {
+    ATTACHMENT_REPLACEMENT.with(|current| {
+        let mut scope = current.get()?;
+        if !std::ptr::eq(scope.regs, regs) || slot != u32::from(scope.proof.target.slot) {
+            return None;
+        }
+        scope.used = true;
+        current.set(Some(scope));
+        Some(scope.proof)
+    })
+}
+
+pub(super) fn bind_replacement<T>(regs: &Regs, at: At, target: super::targets::ColorTarget, bind: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(Option<ReplacementScope>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ATTACHMENT_REPLACEMENT.set(self.0);
+        }
+    }
+    let _restore = Restore(ATTACHMENT_REPLACEMENT.replace(Some(ReplacementScope {
+        regs, proof: AttachmentReplacement { at, target }, used: false,
+    })));
+    let bound = bind();
+    (bound, ATTACHMENT_REPLACEMENT.get().is_some_and(|scope| scope.used))
 }
 
 /// The colour attachment uses of an image the draw also samples or stores to on other cells (`Group::shared`) hold the image in GENERAL
@@ -324,6 +394,122 @@ pub(super) struct Plan {
     pub colors: Vec<Option<(ash::vk::ImageView, ColorLoad)>>,
 }
 
+fn image_region(images: &mut dyn super::ImageStore, read: Read, layer: u32, area: Option<CoverRect>)
+    -> Result<Option<(Region, CoverRect, (u32, u32))>, &'static str>
+{
+    let mut result = None;
+    images.with_history(&mut |history| {
+        let id = history.identity(read.surface)?;
+        let layout = history.layout(id, read.surface.aspect)?;
+        if layer >= layout.layers || layout.samples != read.samples || layout.layout.thick.is_some() {
+            return Err("draw_write_layout_unproven");
+        }
+        let mip = layout.layout.mips.get(read.level as usize).ok_or("draw_write_layout_unproven")?;
+        let extent = (mip.texel_w, mip.texel_h);
+        let whole = (0, 0, extent.0, extent.1);
+        let Some(reach) = super::color_cover::intersection(area.unwrap_or(whole), whole) else { return Ok(()) };
+        let (offset, len) = if layout.layout.msaa.is_some() && read.level == 0 {
+            (0, layout.stride)
+        } else {
+            layout.layout.level_bytes(read.level).ok_or("draw_write_layout_unproven")?
+        };
+        let base = u64::from(layer).checked_mul(layout.stride)
+            .and_then(|delta| delta.checked_add(offset))
+            .and_then(|delta| layout.plane.base.checked_add(delta))
+            .ok_or("draw_write_layout_unproven")?;
+        let bytes = super::GuestRange { base, len };
+        if checked_end(bytes)? > checked_end(layout.plane)? {
+            return Err("draw_write_layout_unproven");
+        }
+        let resource = Resource::Image { id, surface: read.surface,
+            span: Span { base: read.surface.base, lo: read.level, hi: read.level, first: layer, count: 1 } };
+        result = Some((Region { resource, bytes, rect: (reach != whole).then_some(reach), z: None, samples: None }, reach, extent));
+        Ok(())
+    })?;
+    Ok(result)
+}
+
+fn layers_of(read: Read) -> Result<Range<u32>, &'static str> {
+    let end = read.layers.0.checked_add(read.layers.1).filter(|end| *end > read.layers.0)
+        .ok_or("draw_write_layers_unproven")?;
+    Ok(read.layers.0..end)
+}
+
+pub(super) fn pin_loads(cx: &mut Ctx<'_>, at: At, loads: &[Option<Read>], area: CoverRect) -> Result<(), &'static str> {
+    use super::super::resource::{Access, Dependency};
+    if loads.iter().all(Option::is_none) { return Ok(()); }
+    let op = cx.io.rec.write_claims()?.operation(at, 1)?;
+    let access = Access::Gpu { op, usage: Use::Color };
+    let visibility = cx.io.arena.visibility()?;
+    for &read in loads.iter().flatten() {
+        for layer in layers_of(read)? {
+            if let Some((region, _, _)) = image_region(cx.images, read, layer, Some(area))? {
+                let runs = super::super::resolve::resident_runs(cx.io.arena, cx.images, region)?;
+                if visibility.check(access, region, &runs)? != Dependency::Ready {
+                    return Err("draw_attachment_input_pending");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The live image store returns these under the same lock as its store.
+/// Hold the legacy notification until the complete draw publishes successfully.
+#[derive(Clone, Copy)]
+struct ColorStamp {
+    surface: Surface,
+    range: super::GuestRange,
+    layer: u64,
+    home: u64,
+}
+
+#[derive(Default)]
+pub(super) struct RecordedColors {
+    stamps: [Option<ColorStamp>; 8],
+}
+
+impl RecordedColors {
+    pub(super) fn record(&mut self, cx: &mut Ctx<'_>, cb: ash::vk::CommandBuffer,
+        writes: &[Option<Read>], end: &std::sync::Arc<End>, at: At,
+    ) {
+        let mut recorder = ColorStampRecorder { rec: cx.io.rec, stamps: &mut self.stamps };
+        cx.images.record_draw_stores(&mut recorder, cb, writes, end, at);
+    }
+
+    pub(super) fn publish(self, rec: &mut dyn Recorder, cb: ash::vk::CommandBuffer) {
+        for stamp in self.stamps.into_iter().flatten() {
+            rec.recorded_cell(cb, stamp.surface, 0, stamp.range, stamp.layer, stamp.home);
+        }
+    }
+}
+
+struct ColorStampRecorder<'a> {
+    rec: &'a mut dyn Recorder,
+    stamps: &'a mut [Option<ColorStamp>; 8],
+}
+
+impl Recorder for ColorStampRecorder<'_> {
+    fn reserved_color(&self, surface: Surface) -> bool { self.rec.reserved_color(surface) }
+
+    fn recorded_cell(&mut self, _: ash::vk::CommandBuffer, surface: Surface, index: u32,
+        range: super::GuestRange, layer: u64, home: u64,
+    ) {
+        // record_draw_stores emits at most one cell for each of the eight MRTs.
+        if index == 0 && let Some(slot) = self.stamps.iter_mut().find(|stamp| stamp.is_none()) {
+            *slot = Some(ColorStamp { surface, range, layer, home });
+        }
+    }
+
+    fn cmd(&mut self) -> ash::vk::CommandBuffer { self.rec.cmd() }
+    fn buffer_use(&mut self, b: BufRef, u: Use) { self.rec.buffer_use(b, u); }
+    fn image_use(&mut self, image: ash::vk::Image, aspect: ash::vk::ImageAspectFlags, u: Use) { self.rec.image_use(image, aspect, u); }
+    fn cp_write(&mut self, dst: BufRef, words: &[u32]) -> Result<(), &'static str> { self.rec.cp_write(dst, words) }
+    fn cp_copy(&mut self, src: BufRef, dst: BufRef) -> Result<(), &'static str> { self.rec.cp_copy(src, dst) }
+    fn cp_fill(&mut self, dst: BufRef, value: u32) -> Result<(), &'static str> { self.rec.cp_fill(dst, value) }
+    fn read_back(&mut self, src: BufRef, out: &mut [u8]) -> Result<(), &'static str> { self.rec.read_back(src, out) }
+}
+
 /// Reused across draws. The recorder checks the open batch at reservation and
 /// again at issue. Keep reservations for the whole draw until its outputs
 /// can be published together.
@@ -344,12 +530,26 @@ impl DrawWrites {
         self.bindings = Some(bindings);
     }
 
+    pub(super) fn stamp_colors(&self, rec: &mut dyn Recorder, colors: &RecordedColors) -> Result<(), &'static str> {
+        for (claim, stores) in self.first.iter().chain(&self.pending) {
+            let pieces = &self.stores[stores.clone()];
+            let Some(Store { region: Region { resource: Resource::Image { surface, span, .. }, .. }, .. }) = pieces.first() else { continue };
+            if (span.lo, span.hi, span.first, span.count) != (0, 0, 0, 1) { continue; }
+            if let Some(stamp) = colors.stamps.iter().flatten().find(|stamp| stamp.surface == *surface)
+                && pieces.first().is_some_and(|piece| piece.region.bytes.base == stamp.range.base)
+                && pieces.last().is_some_and(|piece| checked_end(piece.region.bytes) == checked_end(stamp.range))
+            {
+                rec.write_image_stamps(*claim, stamp.home, stamp.layer)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn image(
         &mut self, cx: &mut Ctx<'_>, cb: ash::vk::CommandBuffer, op: Operation, output: u32,
         usage: Use, read: Read, area: Option<CoverRect>, overwrite: super::super::images::Must, content: Content,
     ) -> Result<(), &'static str> {
-        let load = !matches!(usage, Use::Write | Use::TransferDst);
-        self.image_access(cx, cb, op, output, usage, read, area, overwrite, content, load)
+        self.image_access(cx, cb, op, output, usage, read, area, overwrite, content, false)
     }
 
     pub(super) fn image_access(
@@ -357,48 +557,10 @@ impl DrawWrites {
         usage: Use, read: Read, area: Option<CoverRect>, overwrite: super::super::images::Must, content: Content,
         reads_old: bool,
     ) -> Result<(), &'static str> {
-        let end = read.layers.0.checked_add(read.layers.1).filter(|end| *end > read.layers.0)
-            .ok_or("draw_write_layers_unproven")?;
-        for layer in read.layers.0..end {
-            let mut region = None;
-            let mut coverage = Coverage::None;
-            cx.images.with_history(&mut |history| {
-                let id = history.identity(read.surface)?;
-                let layout = history.layout(id, read.surface.aspect)?;
-                if layer >= layout.layers || layout.samples != read.samples || layout.layout.thick.is_some() {
-                    return Err("draw_write_layout_unproven");
-                }
-                let mip = layout.layout.mips.get(read.level as usize).ok_or("draw_write_layout_unproven")?;
-                let extent = (mip.texel_w, mip.texel_h);
-                let whole = (0, 0, extent.0, extent.1);
-                let Some(reach) = super::color_cover::intersection(area.unwrap_or(whole), whole) else {
-                    return Ok(());
-                };
-                let (offset, len) = if layout.layout.msaa.is_some() && read.level == 0 {
-                    (0, layout.stride)
-                } else {
-                    layout.layout.level_bytes(read.level).ok_or("draw_write_layout_unproven")?
-                };
-                let base = u64::from(layer).checked_mul(layout.stride)
-                    .and_then(|delta| delta.checked_add(offset))
-                    .and_then(|delta| layout.plane.base.checked_add(delta))
-                    .ok_or("draw_write_layout_unproven")?;
-                let bytes = super::GuestRange { base, len };
-                if checked_end(bytes)? > checked_end(layout.plane)? {
-                    return Err("draw_write_layout_unproven");
-                }
-                coverage = super::color_cover::write_coverage(overwrite, reach, extent);
-                region = Some(Region {
-                    resource: Resource::Image {
-                        id, surface: read.surface,
-                        span: Span { base: read.surface.base, lo: read.level, hi: read.level, first: layer, count: 1 },
-                    },
-                    bytes, rect: (reach != whole).then_some(reach), z: None, samples: None,
-                });
-                Ok(())
-            })?;
-            if let Some(region) = region {
-                let load = super::reads::storage_load(reads_old && coverage != Coverage::Whole);
+        for layer in layers_of(read)? {
+            if let Some((region, reach, extent)) = image_region(cx.images, read, layer, area)? {
+                let coverage = super::color_cover::write_coverage(overwrite, reach, extent);
+                let load = super::reads::storage_load(reads_old || coverage != Coverage::Whole);
                 self.reserve(cx, cb, WriteDeclaration { op, output, usage, reach: region, load, overwrite: coverage }, content)?;
             }
         }

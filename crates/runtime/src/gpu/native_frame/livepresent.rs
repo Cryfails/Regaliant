@@ -494,16 +494,17 @@ impl Presenter {
         self.next = (idx + 1) % RING;
         let first = !r.used[idx];
         r.used[idx] = true;
-        self.ops.copy(cb, s.image, r.images[idx], info.width, info.height, first);
         #[cfg(test)]
         let observe = validation::ENABLED || self.observe_copies;
         #[cfg(not(test))]
         let observe = validation::ENABLED;
-        if observe {
+        let recording = observe.then(|| rec.recording());
+        self.ops.copy(cb, s.image, r.images[idx], info.width, info.height, first);
+        if let Some(recording) = recording {
             // The ring was the sole owner at slot selection and has never
             // issued a Weak lease. No consumer can acquire it mid-recording.
             Arc::get_mut(&mut r.leases[idx]).expect("free present slot").copy =
-                Some(validation::CopyId::record(s.base, info.width, info.height, rec.recording()));
+                Some(validation::CopyId::record(s.base, info.width, info.height, recording));
         }
         TICKETED.fetch_add(1, Ordering::Relaxed);
         let output = decided.map_or(crate::gpu::vk::present::Output::SDR, |d| crate::gpu::vk::present::Output { space: d.space, encode_srgb: d.encode_srgb, swap_rb: d.swap_rb });
@@ -551,7 +552,7 @@ pub(in crate::gpu::native_frame) mod tests {
     static DISPLAY_REFUSAL_TEST: Mutex<()> = Mutex::new(());
 
     #[derive(Default)]
-    struct Log(Mutex<Vec<String>>);
+    struct Log(Mutex<Vec<String>>, AtomicU64);
 
     struct Ops(Arc<Log>, Mutex<u64>);
 
@@ -572,6 +573,9 @@ pub(in crate::gpu::native_frame) mod tests {
     impl Recorder for Rec {
         fn cmd(&mut self) -> vk::CommandBuffer {
             vk::CommandBuffer::from_raw(if self.1 { 0 } else { 77 })
+        }
+        fn recording(&self) -> u64 {
+            self.0.1.load(Ordering::Relaxed)
         }
         fn buffer_use(&mut self, _b: BufRef, _u: Use) {}
         fn image_use(&mut self, image: vk::Image, _aspect: vk::ImageAspectFlags, u: Use) {
@@ -604,6 +608,28 @@ pub(in crate::gpu::native_frame) mod tests {
 
     fn leaf() -> RenderLeaf {
         RenderLeaf::new(Box::new(|_| {}))
+    }
+
+    pub(in crate::gpu::native_frame) fn record_three_display_copies() -> [validation::CopyId; 3] {
+        let log = Arc::new(Log::default());
+        let mut presenter = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        presenter.observe_copies = true;
+        let mut rec = Rec(log.clone(), false);
+        let tickets = std::array::from_fn(|i| {
+            let recording = i as u64 + 1;
+            log.1.store(recording, Ordering::Relaxed);
+            let mut info = info(64, 32, SDR);
+            info.address += recording * 0x1000;
+            info.display_ordinal = recording;
+            let source = Surface {
+                base: info.address,
+                image: vk::Image::from_raw(100 + recording),
+                ..surface(vk::Format::A2B10G10R10_UNORM_PACK32, 64, 32)
+            };
+            presenter.prepare_source(Ok(Some(source)), &info, &mut rec, &leaf()).unwrap()
+        });
+        assert_eq!(tickets.each_ref().map(|ticket| ticket.index), [0, 1, 2]);
+        tickets.map(|ticket| ticket.validation_copy().unwrap())
     }
 
     pub(in crate::gpu::native_frame) fn display_fixture() {

@@ -1,10 +1,13 @@
 //! Opt-in accounting of the first refusal of each live consumer call; the refusal books and execution decisions are unchanged.
 
 use std::collections::HashMap;
+use std::panic::Location;
 use std::sync::OnceLock;
 
+use super::super::compute::GuestRange;
 use super::super::issue::seam::LiveLatest;
 pub(super) use super::super::present::validation::attribute;
+use super::super::present::validation::WriterAttribution;
 use super::{End, Link, Refused, RefusedRing, is_reader};
 
 const GROUP_CAP: usize = 128;
@@ -21,6 +24,7 @@ pub(super) enum Command {
     Draw,
     Dispatch(u64),
     Cp,
+    CpuRead,
 }
 
 impl Command {
@@ -36,6 +40,7 @@ impl Command {
             Self::Draw => 0,
             Self::Dispatch(_) => 1,
             Self::Cp => 2,
+            Self::CpuRead => 3,
         }
     }
 }
@@ -82,19 +87,57 @@ enum Key {
     Root {
         refusal: &'static str,
         cause: Option<&'static str>,
+        origin: Option<Origin>,
     },
     Unresolved {
         refusal: &'static str,
         gap: Gap,
+        origin: Option<Origin>,
     },
 }
 
 impl Key {
-    fn describe(self) -> (&'static str, &'static str, &'static str) {
+    fn describe(self) -> (&'static str, &'static str, &'static str, Option<Origin>) {
         match self {
-            Self::Root { refusal, cause } => ("root", refusal, cause.unwrap_or("-")),
-            Self::Unresolved { refusal, gap } => ("unresolved", refusal, gap.name()),
+            Self::Root { refusal, cause, origin } => ("root", refusal, cause.unwrap_or("-"), origin),
+            Self::Unresolved { refusal, gap, origin } => ("unresolved", refusal, gap.name(), origin),
         }
+    }
+}
+
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct Origin(&'static str, u32, u32);
+
+impl From<&'static Location<'static>> for Origin {
+    fn from(site: &'static Location<'static>) -> Self {
+        Self(site.file(), site.line(), site.column())
+    }
+}
+
+fn site(origin: Option<Origin>) -> String {
+    origin.map_or_else(|| "unreported".into(), |Origin(file, line, column)| {
+        let file = file.replace('\\', "/");
+        let file = file.rsplit_once("crates/").map_or(file.as_str(), |(_, path)| path);
+        format!("{file}:{line}:{column}")
+    })
+}
+
+/// Copy the selected occurrence while the refusal book still holds it. A
+/// refusal stamp describes a would-write, even when the whole range matches.
+#[derive(Clone, Copy)]
+struct ReadWriter {
+    range: GuestRange,
+    attribution: WriterAttribution,
+    command: Option<(u32, u64, u64)>,
+}
+
+impl ReadWriter {
+    fn capture(ring: &RefusedRing, r: &Refused, latest: Option<&LiveLatest>) -> Option<Self> {
+        let Link::Read { seen, .. } = r.writer? else { return None };
+        let attribution = attribute(&seen, latest.or_else(|| ring.issue_latest.get(&r.id)));
+        let command = attribution.followed.and_then(|stamp| ring.by_rseq.get(&stamp))
+            .map(|writer| (writer.queue, writer.seq, writer.packet));
+        Some(Self { range: seen.range, attribution, command })
     }
 }
 
@@ -110,10 +153,12 @@ struct Example {
     addr: u64,
     refusal: &'static str,
     detail: Option<u32>,
+    read: Option<ReadWriter>,
+    origin: Option<Origin>,
 }
 
 impl Example {
-    fn new(r: &Refused, command: Command) -> Self {
+    fn new(r: &Refused, command: Command, read: Option<ReadWriter>, origin: Option<Origin>) -> Self {
         Self {
             kind: command.kind(),
             queue: r.queue,
@@ -125,6 +170,8 @@ impl Example {
             addr: r.addr,
             refusal: r.name,
             detail: r.detail.value(),
+            read,
+            origin,
         }
     }
 }
@@ -133,7 +180,7 @@ fn example(value: Option<Example>) -> String {
     value.map_or_else(
         || "-".into(),
         |e| {
-            let kind = ["draw", "dispatch", "cp"][e.kind];
+            let kind = ["draw", "dispatch", "cp", "cpu_read"][e.kind];
             let detail = e.detail.map_or_else(|| "-".into(), |v| v.to_string());
             format!(
                 "{kind},{},{},{},{:#x},{:016x},{},{:#x},{},{detail}",
@@ -141,6 +188,21 @@ fn example(value: Option<Example>) -> String {
             )
         },
     )
+}
+
+fn example_evidence(value: Option<Example>) -> String {
+    value.map_or_else(|| "-".into(), |e| {
+        let origin = site(e.origin);
+        let read = e.read.map_or_else(|| "-".into(), |read| {
+            let show_stamp = |stamp: Option<u64>| stamp.map_or_else(|| "-".into(), |s| s.to_string());
+            let selected = show_stamp(read.attribution.followed);
+            let earlier = show_stamp(read.attribution.earlier);
+            let candidate = read.attribution.candidate;
+            let writer = read.command.map_or_else(|| "-".into(), |(queue, seq, packet)| format!("q{queue}#{seq}@{packet:#x}"));
+            format!("{:#x}+{:#x}/{selected}/{earlier}/{candidate}/{writer}", read.range.base, read.range.len)
+        });
+        format!("{},{origin},{read}", e.refusal)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -230,7 +292,7 @@ impl Counts {
 #[derive(Clone, Default)]
 struct Group {
     counts: Counts,
-    by_kind: [u64; 3],
+    by_kind: [u64; 4],
     root_first: Option<Example>,
     root_last: Option<Example>,
     affected_first: Option<Example>,
@@ -251,22 +313,31 @@ impl Group {
         }
     }
 
-    fn row(&self, phase: &str, (kind, reason, cause): (&str, &str, &str)) -> String {
+    fn rows(&self, rows: &mut Vec<String>, phase: &str, (kind, reason, cause, origin): (&str, &str, &str, Option<Origin>)) {
         let Counts {
             root,
             linked,
             candidate,
             unresolved,
         } = self.counts;
-        let [draw, dispatch, cp] = self.by_kind;
+        let [draw, dispatch, cp, cpu_read] = self.by_kind;
         let derived = linked.saturating_add(candidate);
-        format!(
+        rows.push(format!(
             "NFRAME LIVE CENSUS_GROUP phase={phase} group={kind} reason={reason} cause={cause} root={root} derived={derived} linked={linked} candidate={candidate} unresolved={unresolved} draw={draw} dispatch={dispatch} cp={cp} root_first=[{}] root_last=[{}] affected_first=[{}] affected_last=[{}]",
             example(self.root_first),
             example(self.root_last),
             example(self.affected_first),
             example(self.affected_last)
-        )
+        ));
+        // Keep the original group row readable by existing report scripts.
+        let examples = [self.root_first, self.root_last, self.affected_first, self.affected_last];
+        if origin.is_some() || cpu_read != 0 || examples.into_iter().flatten().any(|e| e.read.is_some() || e.origin.is_some()) {
+            let origin = site(origin);
+            let [first_root, last_root, first_read, last_read] = examples.map(example_evidence);
+            rows.push(format!(
+                "NFRAME LIVE CENSUS_EVIDENCE phase={phase} group={kind} reason={reason} cause={cause} origin={origin} cpu_read={cpu_read} root_first=[{first_root}] root_last=[{last_root}] affected_first=[{first_read}] affected_last=[{last_read}] fields=refusal,site,range/selected_stamp/earlier_stamp/candidate/command"
+            ));
+        }
     }
 }
 
@@ -277,11 +348,11 @@ pub(super) struct Census {
 }
 
 impl Census {
-    fn resolve(ring: &RefusedRing, r: &Refused, latest: Option<&LiveLatest>) -> Result<(usize, bool), Gap> {
+    fn resolve(ring: &RefusedRing, r: &Refused, read: Option<ReadWriter>) -> Result<(usize, bool), Gap> {
         // A reader needs recorded input evidence to establish an edge.
         let edge = r.writer.ok_or(Gap::Unlinked)?;
-        let (writer, candidate) = if let Link::Read { seen, .. } = edge {
-            let selected = attribute(&seen, latest.or_else(|| ring.issue_latest.get(&r.id)));
+        let (writer, candidate) = if let Some(read) = read {
+            let selected = read.attribution;
             let stamp = selected.followed.ok_or(Gap::Unlinked)?;
             (ring.by_rseq.get(&stamp).copied().ok_or(Gap::Evicted)?, selected.candidate)
         } else {
@@ -300,9 +371,9 @@ impl Census {
         }
     }
 
-    fn classify(ring: &RefusedRing, r: &Refused, latest: Option<&LiveLatest>) -> Outcome {
-        if is_reader(r.name) || r.name == COPY_OF_UNRUN_SOURCE {
-            match Self::resolve(ring, r, latest) {
+    fn classify(ring: &RefusedRing, r: &Refused, read: Option<ReadWriter>) -> Outcome {
+        if is_reader(r.name) || matches!(r.name, COPY_OF_UNRUN_SOURCE | super::name::CPU_READ_OF_UNRUN_OUTPUT) {
+            match Self::resolve(ring, r, read) {
                 Ok((group, candidate)) => Outcome::Linked { group, candidate },
                 Err(gap) => Outcome::Unresolved(gap),
             }
@@ -311,7 +382,7 @@ impl Census {
         }
     }
 
-    fn note(&mut self, outcome: Outcome, booked: bool, command: Command, r: &mut Refused) {
+    fn note(&mut self, outcome: Outcome, booked: bool, e: Example, r: &mut Refused) {
         let group = match outcome {
             Outcome::Linked { group, .. } => group,
             outcome => {
@@ -319,10 +390,12 @@ impl Census {
                     Outcome::Root => Key::Root {
                         refusal: r.name,
                         cause: r.cause,
+                        origin: e.origin,
                     },
                     Outcome::Unresolved(gap) => Key::Unresolved {
                         refusal: r.name,
                         gap,
+                        origin: e.origin,
                     },
                     Outcome::Linked { .. } => unreachable!(),
                 };
@@ -339,7 +412,6 @@ impl Census {
             }
         };
         self.snapshot.counts.bump(outcome);
-        let e = Example::new(r, command);
         if group == SPILL {
             self.snapshot.spill.note(outcome, e);
         } else {
@@ -370,12 +442,19 @@ pub(super) fn observe(ring: &mut RefusedRing, booked: bool, command: Command, r:
 /// A newly refused reader has no booking id yet. Pass its issue-time receipt
 /// directly so ancestry is correct at the moment the census memoizes it.
 pub(super) fn observe_with_latest(ring: &mut RefusedRing, booked: bool, command: Command, r: &mut Refused, latest: Option<&LiveLatest>) {
+    observe_at(ring, booked, command, r, latest, None);
+}
+
+/// Supply the emitter's original site when available. A shared refusal name
+/// alone cannot identify its implementation site or classification.
+pub(super) fn observe_at(ring: &mut RefusedRing, booked: bool, command: Command, r: &mut Refused, latest: Option<&LiveLatest>, origin: Option<&'static Location<'static>>) {
     if ring.census.is_none() {
         return;
     }
-    let outcome = Census::classify(ring, r, latest);
+    let read = ReadWriter::capture(ring, r, latest);
+    let outcome = Census::classify(ring, r, read);
     if let Some(census) = &mut ring.census {
-        census.note(outcome, booked, command, r);
+        census.note(outcome, booked, Example::new(r, command, read, origin.map(Origin::from)), r);
     }
 }
 
@@ -417,13 +496,11 @@ impl Snapshot {
         ));
         self.groups
             .sort_unstable_by_key(|(key, group)| (std::cmp::Reverse(group.counts.total()), *key));
-        rows.extend(
-            self.groups
-                .iter()
-                .map(|(key, group)| group.row(phase, key.describe())),
-        );
+        for (key, group) in &self.groups {
+            group.rows(&mut rows, phase, key.describe());
+        }
         if group_omitted != 0 {
-            rows.push(self.spill.row(phase, ("spill", "-", "group_cap")));
+            self.spill.rows(&mut rows, phase, ("spill", "-", "group_cap", None));
         }
         rows
     }
@@ -667,7 +744,6 @@ mod tests {
 
     #[test]
     fn census_follows_the_complete_issue_time_writer_for_an_overwritten_read() {
-        use super::super::super::compute::GuestRange;
         use super::super::super::issue::seam::{LastWriters, LiveRead};
 
         let range = GuestRange { base: 0x100ec7fd00, len: 16 };
@@ -683,19 +759,54 @@ mod tests {
             last.note(range.base, range.base + range.len, stamp);
         }
         let seen = LiveRead { range, first: Some(first), detail_stamp: None, unknown: None, known: true };
-        let mut reader = skipped(73157, 0, refusal::UNRUN_WRITER_READ, Some(Link::Read { seen, latest: None }));
+        let mut reader = skipped(73157, 0, super::super::name::CPU_READ_OF_UNRUN_OUTPUT, Some(Link::Read { seen, latest: None }));
         let receipt = last.over(range);
         let unchanged = attribute(&seen, Some(&LiveLatest { complete: false, ..receipt }));
         assert_eq!((unchanged.followed, unchanged.earlier), (Some(first), None));
 
+        // A later write and a still later disjoint store cannot change the
+        // evidence the CPU read already captured. Nor can an unrelated late
+        // Link candidate act as evidence for this range.
+        last.note(range.base, range.base + range.len, newest + 1);
+        let disjoint = GuestRange { base: range.base + range.len, len: 4 };
+        last.note(disjoint.base, disjoint.base + disjoint.len, newest + 2);
+        assert_eq!(last.over(range).stamp, Some(newest + 1));
+        reader.writer = Some(Link::Read { seen, latest: Some(newest + 2) });
+
         // The new reader has no booking id until after observe.
-        observe_with_latest(&mut ring, true, Command::Dispatch(0), &mut reader, Some(&receipt));
+        observe_at(&mut ring, false, Command::CpuRead, &mut reader, Some(&receipt), Some(Location::caller()));
         assert_eq!(reader.id, 0);
+        let evicted = ReadWriter::capture(&ring, &reader, Some(&LiveLatest { stamp: Some(999999), ..receipt }));
+        assert!(matches!(Census::resolve(&ring, &reader, evicted), Err(Gap::Evicted)));
+        assert_eq!(ring.get(first).unwrap().seq, old.seq);
+        // Even removal of the selected booking keeps the observed command in
+        // the snapshot. Its refusal still supplies no completion or CPU data.
+        ring.by_rseq.remove(&newest);
         let rows = Snapshot::take(&ring).unwrap().rows("fixture");
         assert!(rows.iter().any(|r| r.contains("reason=fixture_newer_refusal cause=- root=1 derived=1 linked=1 candidate=0")));
         assert!(rows.iter().any(|r| r.contains("reason=fixture_earlier_refusal cause=- root=1 derived=0")));
-        assert_eq!(ring.get(first).unwrap().seq, old.seq);
-        assert!(matches!(Census::resolve(&ring, &reader, Some(&LiveLatest { stamp: Some(999999), ..receipt })), Err(Gap::Evicted)));
+        assert!(rows.iter().any(|r| r.contains(&format!("{:#x}+{:#x}/{newest}/{first}/false/q64#{}@{:#x}", range.base, range.len, new.seq, new.packet))));
+        assert!(rows.iter().any(|r| r.contains("cpu_read_of_unrun_output") && r.contains("cpu_read=1")));
+    }
+
+    #[test]
+    fn census_shared_refusal_names_keep_their_emitter_sites() {
+        let mut ring = enabled_ring();
+        let a = Location::caller();
+        let b = Location::caller();
+        for origin in [Some(a), Some(b), None] {
+            let mut r = skipped(1, 0, hole::ARENA_GAP, None);
+            observe_at(&mut ring, false, Command::Draw, &mut r, None, origin);
+        }
+        let rows = Snapshot::take(&ring).unwrap().rows("fixture");
+        assert!(rows[0].contains("observed=3 root=3 derived=0"));
+        assert_eq!(rows.iter().filter(|row| row.contains("reason=arena_gap cause=- root=1")).count(), 3);
+        for origin in [a, b] {
+            let origin = site(Some(Origin::from(origin)));
+            assert!(rows.iter().any(|row| row.contains("CENSUS_EVIDENCE")
+                && row.contains(&format!("origin={origin} cpu_read=0"))));
+        }
+        assert_eq!(rows.iter().filter(|row| row.contains("CENSUS_EVIDENCE")).count(), 2);
     }
 
     #[test]

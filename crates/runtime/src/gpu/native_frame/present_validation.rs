@@ -18,7 +18,7 @@ pub(crate) const ENABLED: bool = match option_env!("RPERF_PRESENT_VALIDATION") {
     None => false,
 };
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu::native_frame) struct WriterAttribution {
     pub followed: Option<u64>,
     pub earlier: Option<u64>,
@@ -41,7 +41,10 @@ pub(in crate::gpu::native_frame) fn attribute(seen: &LiveRead, latest: Option<&L
 /// Identities survive ring wrap. A consumer gets an id only from a leased
 /// ticket which actually recorded a copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CopyId(u64);
+pub(crate) struct CopyId {
+    id: u64,
+    recording: u64,
+}
 
 impl CopyId {
     pub(in crate::gpu::native_frame) fn record(address: u64, width: u32, height: u32, recording: u64) -> Self {
@@ -51,12 +54,12 @@ impl CopyId {
         if ENABLED {
             crate::info!("RPERF COPY stage=recorded id={id} address={address:#x} width={width} height={height} recording={recording}");
         }
-        Self(id)
+        Self { id, recording }
     }
 
     pub(super) fn associate(self, flip: u64, address: u64, width: u32, height: u32) {
         if ENABLED {
-            let Self(id) = self;
+            let id = self.id;
             crate::info!("RPERF COPY stage=associated id={id} flip={flip} address={address:#x} width={width} height={height}");
         }
     }
@@ -64,21 +67,41 @@ impl CopyId {
     /// J observes the exact batch which held the copy. Call on submit and
     /// completion or when those stages are observed. No query or wait here.
     pub(crate) fn progress(self, batch: Batch, recording: u64, phase: Phase) {
-        if !ENABLED || batch.value == 0 {
+        if !ENABLED {
             return;
         }
-        let stage = match phase {
-            Phase::Recorded => return, // Recorder emits this stage itself.
-            Phase::Submitted => "submitted",
-            Phase::Completed => "completed",
+        let id = self.id;
+        let stage = match self.progress_stage(batch, recording, phase) {
+            Ok(Some(stage)) => stage,
+            Ok(None) => return,
+            Err(reason) => {
+                crate::info!("RPERF COPY stage=invalid id={id} reason={reason}");
+                return;
+            }
         };
-        let Self(id) = self;
         let value = batch.value;
         match batch.timeline {
             Timeline::Queue(slot) => crate::info!("RPERF COPY stage={stage} id={id} timeline=queue/{slot} batch={value} recording={recording}"),
             Timeline::GraphicsSide(slot) => crate::info!("RPERF COPY stage={stage} id={id} timeline=graphics/{slot} batch={value} recording={recording}"),
-            Timeline::SparseBind => crate::info!("RPERF COPY stage={stage} id={id} timeline=sparse batch={value} recording={recording}"),
+            Timeline::SparseBind => unreachable!("progress_stage rejects the sparse bind timeline"),
         }
+    }
+
+    pub(in crate::gpu::native_frame) fn progress_stage(self, batch: Batch, recording: u64, phase: Phase) -> Result<Option<&'static str>, &'static str> {
+        if phase == Phase::Recorded {
+            return Ok(None); // The presenter reports recording directly.
+        }
+        if self.recording != recording {
+            return Err("display_copy_recording_mismatch");
+        }
+        if batch.value == 0 || batch.timeline == Timeline::SparseBind {
+            return Err("display_copy_invalid_batch");
+        }
+        Ok(Some(match phase {
+            Phase::Submitted => "submitted",
+            Phase::Completed => "completed",
+            Phase::Recorded => unreachable!(),
+        }))
     }
 }
 
@@ -126,11 +149,11 @@ pub(crate) fn window(scene: Scene, flip: u64, source: WindowSource, result: Wind
         return;
     }
     let phase = scene.name();
-    let (kind, CopyId(id)) = match source {
-        WindowSource::Fresh(id) => ("fresh", id),
-        WindowSource::GameRepeat(id) => ("game_repeat", id),
-        WindowSource::RefusedRepeat(id) => ("refused_repeat", id),
-        WindowSource::Diagnostic => ("diagnostic", CopyId(0)),
+    let (kind, id) = match source {
+        WindowSource::Fresh(copy) => ("fresh", copy.id),
+        WindowSource::GameRepeat(copy) => ("game_repeat", copy.id),
+        WindowSource::RefusedRepeat(copy) => ("refused_repeat", copy.id),
+        WindowSource::Diagnostic => ("diagnostic", 0),
     };
     let stage = match result {
         WindowResult::Queued => "queued",
@@ -145,7 +168,7 @@ pub(crate) fn window(scene: Scene, flip: u64, source: WindowSource, result: Wind
 pub(crate) fn capture(scene: Scene, copy: CopyId, png: &[u8]) {
     if ENABLED {
         let phase = scene.name();
-        let CopyId(id) = copy;
+        let id = copy.id;
         let bytes = png.len();
         let crc = crate::pspad::crc32(&[png]);
         crate::info!("RPERF CAPTURE phase={phase} copy={id} bytes={bytes} crc32={crc:08x}");

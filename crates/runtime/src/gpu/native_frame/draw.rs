@@ -5552,7 +5552,26 @@ fn guarded_draw_tables(
             planned.jobs.push(choices);
         }
     }
+    let carry = cx.unrun.carry();
     for (surface, span, table_source) in pins {
+        if carry {
+            // G487 carry: a region whose history pin answers with a proof name is a reason the draw is tainted (with its roots), and the
+            // draw goes on; the table's own version check is asked only of a region that pinned.
+            let mut carried: Vec<(GuestRange, &'static str)> = Vec::new();
+            let pinned = resolve::pin_selected_images_carrying(cx.io.arena, cx.images, consumer,
+                std::iter::once(resolve::ImageInput { surface, span, depth_compare: false, expected: None }),
+                Some(&mut |images: &mut dyn super::issue::seam::ImageStore| images.map_work(&mut cx.io)),
+                &mut |region: super::resource::Region, why: &'static str| carried.push((region.bytes, why)))?;
+            if carried.is_empty() {
+                if !pinned.versions.contains(&table_source) { return Err("lookup_table_image_version_changed"); }
+            } else {
+                for (bytes, why) in carried {
+                    let roots = cx.unrun.roots_or_unknown(bytes);
+                    cx.unrun.taint_note(why, bytes.base, &roots);
+                }
+            }
+            continue;
+        }
         let pinned = resolve::pin_selected_images_applying(cx.io.arena, cx.images, consumer,
             std::iter::once(resolve::ImageInput { surface, span, depth_compare: false, expected: None }),
             Some(&mut |images: &mut dyn super::issue::seam::ImageStore| images.map_work(&mut cx.io)))?;
@@ -7704,8 +7723,9 @@ fn bound_unrun_findings<const OBSERVE: bool>(
     cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue, sub: Option<u32>, all: bool, mut shadow: Option<&mut DrawVisit<'_>>, group: Option<&Group>,
 ) -> (Vec<Finding>, Option<&'static str>) {
     let mut out: Vec<Finding> = Vec::new();
-    // A live engine runs every command: nothing was skipped, so no read follows a skipped writer, and the image store
-    // keeps no unproven contents to name. Only a replay (the unrun book) checks.
+    // No book (`UnrunBook::live()`): every command runs and nothing was skipped. A book (a replay's, or a live call's over the shared live
+    // book, where a command with no PC form was skipped) checks; G487: a live call then carries (`UnrunBook::carry`), so each finding
+    // is a reason the draw is tainted, not a refusal.
     if !cx.unrun.is_replay() {
         return (out, None);
     }
@@ -7830,7 +7850,9 @@ fn bound_unrun_findings<const OBSERVE: bool>(
                         });
                         if let Some((name, _level, refused)) = texture_writer_contents::<OBSERVE>(cx.images, d.base, (lo, hi), super::images::texture_layers(&t), 0, shadow.as_deref_mut()) {
                             let uses = io.image_uses_of(res);
-                            let rgb = !refused && !all && matches!(*item, Item::Image { .. })
+                            // The rgb proof is off when every finding is asked for (`all`: a replay's survey, `--run-all`); a live carry call asks for
+                            // every finding too, and keeps the proof, as a clean live draw has it.
+                            let rgb = !refused && (!all || unrun.is_live()) && matches!(*item, Item::Image { .. })
                                 && (lo, hi) == (0, 0) && super::images::texture_layers(&t) == (0, 1)
                                 && matches!(name, hole::IMAGE_CONTENTS_UNPROVEN | hole::READ_BEFORE_WRITE)
                                 && group.and_then(|g| g.textures.iter().find(|(k, _)| *k == (t, uses.key_form())))
@@ -7884,17 +7906,19 @@ fn bound_unrun_findings<const OBSERVE: bool>(
     (out, None)
 }
 
-/// Reads that follow a skipped writer (after the other checks, so those keep their names): the draw refuses; under
-/// `--run-all` it is tainted by each of them instead.
+/// Reads that follow a skipped writer (after the other checks, so those keep their names): a strict replay refuses the draw. G487 carry (a live
+/// call, or a `--run-all` replay): the draw runs on the inputs as they are in queue order and each finding is a reason it is tainted
+/// (`UnrunBook::taint_note`), with the commands behind it as its roots. A live call that ran tainted publishes its writes like a clean one
+/// (`UnrunBook::publishes_tainted`); the live wrapper counts the reasons (`refusal_census::note_unproven`).
 fn check_unrun_reads<const OBSERVE: bool>(
     cx: &mut Ctx<'_>, at: At, pair: &StagePair, items: [&[Item]; 2], issue: &Issue, sub: Option<u32>, shadow: Option<&mut DrawVisit<'_>>, group: Option<&Group>,
 ) -> Result<(), &'static str> {
     if !cx.unrun.is_replay() {
         return Ok(());
     }
-    let run_all = cx.unrun.run_all();
-    let (found, err) = bound_unrun_findings::<OBSERVE>(cx, pair, items, issue, sub, run_all, shadow, group);
-    if !run_all {
+    let carry = cx.unrun.carry();
+    let (found, err) = bound_unrun_findings::<OBSERVE>(cx, pair, items, issue, sub, carry, shadow, group);
+    if !carry {
         return match (found.first(), err) {
             (Some(f), _) => {
                 // A live draw (no replay's uses): the refused image read's commands and memory reach the census on this thread, before the draw's
@@ -9192,10 +9216,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         if !cx.unrun.is_replay() {
             return Ok(Vec::new());
         }
-        let run_all = cx.unrun.run_all();
+        // G487: `carry()` (a live call, or a `--run-all` replay).
+        let carry = cx.unrun.carry();
         let detail = cx.unrun.unknown().min(u64::from(u32::MAX)) as u32;
-        // The arguments, count word and indices a command that did not run may have written: refused, or (`--run-all`) read by
-        // the device as the arena holds them, and the draw is tainted.
+        // The arguments, count word and indices a command that did not run may have written: refused, or (carry) read by
+        // the device as the arena holds them, and the draw is tainted. The args job still bounds every count it launches by.
         for (p, name, reader) in [
             (Some(args), refusal::INDIRECT_ARGS_UNRUN_WRITER, WriterRead::IndirectArgs),
             (count_word.as_ref(), refusal::INDIRECT_ARGS_UNRUN_WRITER, WriterRead::IndirectCount),
@@ -9208,7 +9233,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             } else {
                 writer_range::<OBSERVE, false>(&cx.unrun, reader, p.range, shadow.as_deref_mut())
             }) else { continue };
-            if !run_all {
+            if !carry {
                 super::live::trace_draw_argument_read(name, p.range);
                 return Err(Skip { detail: Some(detail), ..Skip::of(name) });
             }
@@ -10976,8 +11001,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 }
             }
         }
-        // `--run-all`: the image store's stand-ins this draw's fetches made are reasons it is tainted.
-        if run_all {
+        // `--run-all`: the image store's stand-ins this draw's fetches made are reasons it is tainted. G487 carry (live too): the owed reads
+        // (`stand.carry` makes the store note them, never a stand-in) are the same kind of reason.
+        if cx.unrun.carry() {
             // (An owed read carries the roots of its writers: `images::note_stand_ins`.)
             super::images::note_stand_ins(&mut cx.unrun, cx.images.take_stand_ins());
         }
@@ -11364,7 +11390,19 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                             } else {
                                 lod_overflow |= (t.raw[5] >> 25) & 1 != 0;
                             }
-                            if let Err(name) = table_entry_admission::<OBSERVE>(&cx.unrun, &*cx.images, Some(t), uses.reach, shadow.as_deref_mut()).value {
+                            let admission = table_entry_admission::<OBSERVE>(&cx.unrun, &*cx.images, Some(t), uses.reach, shadow.as_deref_mut()).value;
+                            // G487 carry: an entry whose contents nothing proved (a skipped writer may have written them) is bound as its view, as it
+                            // is in queue order, and noted as a reason the draw is tainted; it is not the null slot. (`unusable_in_prepare`, an
+                            // entry with no T#, stays the null slot: `Some(t)` is never that.)
+                            let admission = match admission {
+                                Err(name) if name != "unusable_in_prepare" && cx.unrun.carry() => {
+                                    let roots = image_roots(cx, t.base, super::images::texture_bytes(&t.raw).ok());
+                                    cx.unrun.taint_note(name, t.base, &roots);
+                                    Ok(())
+                                }
+                                other => other,
+                            };
+                            if let Err(name) = admission {
                                 failed.push((k as u32, name.to_string(), t.base));
                             } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == (t.raw, form)) {
                                 let depth = group.depth_read.contains(&t.raw) || s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
@@ -12081,10 +12119,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             self.scratch_attach(run);
         }
         // The attachment plan is applied after the fallible draw bindings.
-        let track_writes = self.publish_writes && !cx.unrun.tainted_now() && !tess
+        // G487: a live draw that ran tainted publishes its writes like a clean one (`publishes_tainted`); a `--run-all` replay's tainted draw
+        // does not (its writes are booked as a skipped draw's, below). The other reasons for no tracking keep their answers, so
+        // `draw_lookup_outputs_unproven` follows only them.
+        let track_writes = self.publish_writes && (!cx.unrun.tainted_now() || cx.unrun.publishes_tainted()) && !tess
             && scratch_run.is_none()
             && [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().all(|stage| stage.unbounded_store.is_none());
-        if self.publish_writes && !cx.unrun.run_all() && !cx.unrun.tainted_now() {
+        if self.publish_writes && !cx.unrun.run_all() && (!cx.unrun.tainted_now() || cx.unrun.publishes_tainted()) {
             let group = self.group.as_ref().expect("a group is prepared");
             reads::pin_draw_images(cx, *at, group, pair, &v_items, &p_items, rasterizer_discard)?;
         }
@@ -12258,7 +12299,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
         }
         let mut recorded_colors = color_pass::RecordedColors::default();
-        if let Some(end) = group.color_end.as_ref().filter(|_| !rasterizer_discard && !cx.unrun.tainted_now()) {
+        // (G487: a live draw that ran tainted records its colour stores like a clean one, so the image store knows it wrote its targets.)
+        if let Some(end) = group.color_end.as_ref().filter(|_| !rasterizer_discard && (!cx.unrun.tainted_now() || cx.unrun.publishes_tainted())) {
             let writes: [Option<color_pass::Read>; 8] = std::array::from_fn(|i| {
                 if color_outputs & (1 << i) == 0 {
                     return None;
@@ -12384,7 +12426,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         if let Some(rect) = rect {
             // `--run-all`: a draw that ran on data nothing proved. What it wrote is tainted for every later reader, as the
             // book keeps what a skipped draw would have written (the same ranges and surfaces, from the same registers).
-            if cx.unrun.tainted_now() {
+            // G487: only a replay does this. A live draw that ran tainted published its writes above, so its readers find a version and
+            // carry on; booking it as a skipped writer would be the cascade again.
+            if cx.unrun.tainted_now() && cx.unrun.run_all() {
                 let mut unknown = super::issue::seam::Unknowns::default();
                 note_stage_writes(&pair.vertex, DrawStorage::Direct, cx, &mut unknown);
                 if let Some(px) = &pair.pixel {
@@ -12523,6 +12567,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             return Ok(());
         }
         let group = self.group.as_ref().expect("a group is open");
+        // G487: a live call that carries runs the draw on these old contents, so it names no hole (a booked hole makes the command a refusal);
+        // the reason is noted below, as taint, for the census.
+        let live_carry = cx.unrun.carry() && !cx.unrun.run_all();
         let mut refused = false;
         let mut refused_bases: Vec<u64> = Vec::new();
         let name = |named: &mut BTreeSet<(u64, String)>, cx: &mut Ctx<'_>, base: u64, names: &[String]| {
@@ -12552,15 +12599,17 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 }
                 refused = true;
                 refused_bases.push(d.base);
-                name(&mut self.named, cx, d.base, &names);
+                if !live_carry {
+                    name(&mut self.named, cx, d.base, &names);
+                }
             }
         }
         if !refused {
             return Ok(());
         }
-        // `--run-all`: the draw runs on the old contents the arena holds (the surface's hole pattern) and is tainted. The
-        // holes are named all the same.
-        if cx.unrun.run_all() {
+        // G487 carry (a live call, or `--run-all`): the draw runs on the old contents the image store holds (a replay: the surface's
+        // hole pattern) and is tainted. The holes are named all the same.
+        if cx.unrun.carry() {
             for base in refused_bases {
                 cx.unrun.taint_note(refusal::TARGET_READ, base, &[]);
             }
@@ -13302,7 +13351,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let loads = std::array::from_fn::<_, 8, _>(|i| {
             reads[i].filter(|_| colors.get(i).is_some_and(|entry| entry.is_some_and(|(_, op)| op == ColorLoad::Load)))
         });
-        if self.publish_writes && !cx.unrun.run_all() && !cx.unrun.tainted_now() {
+        if self.publish_writes && !cx.unrun.run_all() && (!cx.unrun.tainted_now() || cx.unrun.publishes_tainted()) {
             color_pass::pin_loads(cx, at, &loads, area)?;
         }
         let mut views = PassViews {
@@ -15676,4 +15725,86 @@ fn attachment_loss_second_selector_and_budgets_are_independent() {
 #[cfg(feature = "live5-timing")]
 fn name_live_not_run() -> &'static str {
     super::live::name::LIVE_DRAW_NOT_RUN
+}
+
+/// G487 carry, draw level: what `check_unrun_reads` does with a read that follows a skipped writer, by book kind. A strict replay refuses by
+/// the same name; a `--run-all` replay and a live call run the draw and note the reason, with the skipped command as its root.
+#[cfg(test)]
+mod carry_tests {
+    use super::*;
+    use crate::gpu::native_frame::images::Fixm3b1AttachmentRig as Rig;
+    use crate::gpu::native_frame::issue::seam::{Io, LiveBook, Unrun, UnrunBook, fakes::{HoleList, NoShaders, NoteRecorder, OneRun}};
+
+    const AT: At = At { queue: 0, submit: 0, seq: 3, packet: 0x40 };
+    const READ: GuestRange = GuestRange { base: 0x10008, len: 4 };
+
+    /// A draw with a vertex stage whose one tracked word is at `READ` (no pixel stage, no items).
+    fn pair() -> StagePair {
+        let mut vertex = StageIo::of_plan(1, &Default::default(), false);
+        vertex.reads.push((READ.base, READ.len));
+        StagePair {
+            vertex, pixel: None, instance: Instance::NoSlot, header: None, slot_check: None,
+            key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None,
+            presence: 0, pixel_off: None, copy: false,
+        }
+    }
+
+    /// `mode`: 0 a live call, 1 a strict replay, 2 a `--run-all` replay. `setup` puts what a skipped command wrote on the book (its command is 7).
+    /// Returns the verdict, the reasons the draw was tainted by (kind, address, roots) and the holes booked.
+    fn check(mode: u8, setup: impl FnOnce(&mut Unrun)) -> (Result<(), &'static str>, Vec<(String, u64, Vec<u64>)>, usize) {
+        let mut rig = Rig::new(true);
+        let arena = OneRun { base: 0x10_0000, bytes: vec![0; 0x1000], save_holes: Vec::new() };
+        let (mut rec, mut holes) = (NoteRecorder(Vec::new()), HoleList::default());
+        let shared = LiveBook::default();
+        let mut delta = Unrun { run_all: mode == 2, ..Unrun::default() };
+        delta.cmd = 7;
+        setup(&mut delta);
+        let pair = pair();
+        let result = {
+            let mut cx = if mode == 0 {
+                Ctx::live_call(Io { arena: &arena, rec: &mut rec, holes: &mut holes }, rig.images(), &NoShaders, UnrunBook::live_call(&shared, &mut delta))
+            } else {
+                Ctx::replay(Io { arena: &arena, rec: &mut rec, holes: &mut holes }, rig.images(), &NoShaders, &mut delta)
+            };
+            check_unrun_reads::<false>(&mut cx, AT, &pair, [&[], &[]], &Issue::Auto(3), None, None, None)
+        };
+        let reasons = delta.taint.cur.iter().map(|r| (r.kind.clone(), r.addr, r.roots.clone())).collect();
+        (result, reasons, holes.0.len())
+    }
+
+    fn written(delta: &mut Unrun) {
+        delta.note(GuestRange { base: 0x10000, len: 16 });
+    }
+
+    /// A live draw whose stage reads bytes a skipped command wrote runs: no refusal, no hole, one reason with that command as its root.
+    /// A live draw with an unknown writer on the book runs too, with the address-0 reason. A clean live draw notes nothing.
+    #[test]
+    fn carry_a_live_draw_after_a_skipped_writer_runs_with_the_reason_and_its_root() {
+        let (result, reasons, holes) = check(0, written);
+        assert_eq!(result, Ok(()));
+        assert_eq!(reasons, vec![(refusal::UNRUN_WRITER_READ.to_string(), READ.base, vec![7u64])]);
+        assert_eq!(holes, 0);
+
+        let (result, reasons, holes) = check(0, |delta| delta.raise("test_unknown_writer"));
+        assert_eq!(result, Ok(()));
+        let kinds: Vec<_> = reasons.iter().map(|(kind, addr, _)| (kind.as_str(), *addr)).collect();
+        assert_eq!(kinds, vec![(refusal::UNRUN_WRITER_READ, 0)]);
+        assert_eq!(holes, 0);
+
+        let (result, reasons, holes) = check(0, |_| {});
+        assert_eq!(result, Ok(()));
+        assert!(reasons.is_empty() && holes == 0, "a clean live draw is untouched: {reasons:?}");
+    }
+
+    /// Must change nothing: a strict replay refuses by the same name and notes no reason; a `--run-all` replay runs the draw tainted by it.
+    #[test]
+    fn carry_a_strict_replay_still_refuses_and_a_run_all_replay_is_tainted_as_before() {
+        let (result, reasons, _) = check(1, written);
+        assert_eq!(result, Err(refusal::UNRUN_WRITER_READ));
+        assert!(reasons.is_empty(), "{reasons:?}");
+
+        let (result, reasons, _) = check(2, written);
+        assert_eq!(result, Ok(()));
+        assert!(reasons.iter().any(|(kind, addr, roots)| kind == refusal::UNRUN_WRITER_READ && *addr == READ.base && roots == &[7u64]), "{reasons:?}");
+    }
 }

@@ -104,7 +104,21 @@ pub(super) fn pin_draw_images(cx: &mut Ctx<'_>, at: super::At, group: &Group, pa
     }
     if !views.is_empty() {
         let consumer = cx.io.rec.write_claims()?.operation(at, 1)?;
-        super::super::resolve::pin_image_inputs(cx.io.arena, cx.images, consumer, &views)?;
+        if cx.unrun.carry() {
+            // G487 carry: a region whose history pin answers with a proof name is a reason the draw is tainted (its base, the commands
+            // behind it), not a refusal: the draw reads the image as it is in queue order, with no edge to a writer that never ran.
+            // Any other name refuses as before. With no error this pins exactly what `pin_image_inputs` pins.
+            let mut carried: Vec<(super::GuestRange, &'static str)> = Vec::new();
+            super::super::resolve::pin_selected_images_carrying(cx.io.arena, cx.images, consumer,
+                views.iter().map(|&(surface, span)| super::super::resolve::ImageInput { surface, span, depth_compare: false, expected: None }),
+                None, &mut |region: super::super::resource::Region, why: &'static str| carried.push((region.bytes, why)))?;
+            for (bytes, why) in carried {
+                let roots = cx.unrun.roots_or_unknown(bytes);
+                cx.unrun.taint_note(why, bytes.base, &roots);
+            }
+        } else {
+            super::super::resolve::pin_image_inputs(cx.io.arena, cx.images, consumer, &views)?;
+        }
     }
     Ok(())
 }

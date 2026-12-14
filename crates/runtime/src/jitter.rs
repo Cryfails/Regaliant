@@ -8,12 +8,13 @@
 //! eboot+0x2f35820, the first ones rounded to four decimals); the offset is
 //! `(2 * point - 1) * scale` with the scale pair at `[rsi]` (clip-space units per pixel).
 //!
-//! A hook at the function's entry repeats that computation and keeps the camera's offset per
+//! In the reference renderer, a hook at the function's entry repeats that computation and keeps the camera's offset per
 //! title frame (its frame counter; the other callers, with 16 phases and world-space scales,
 //! are left out). The upscalers ask for the frame whose TAA they replace by the port's flip
 //! count (`for_flip`): the two counters differ by a constant, taken from the oldest kept frame
 //! at the first request and again whenever no kept frame matches (a TAA recorded again after a
 //! dropped stretch finds the same frame). `DS_JITTER_LOG=<n>` logs the first `n` calls.
+//! Native temporal consumers use the game's written constants through `titlefix::temporal_view`.
 
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -162,4 +163,40 @@ pub fn for_flip(flips: u64) -> Option<Jitter> {
 /// Views jittered so far (diagnosis).
 pub fn calls() -> u64 {
     CALLS.load(Ordering::Relaxed)
+}
+
+/// Measure the shift from the two projections. Columns hold (clip x, y, z, w)
+/// coefficients. A screen translation adds a multiple of clip w to clip x/y.
+/// Check the game's written jitter as well, accepting either axis convention.
+/// The sign comes from the applied matrix and the viewport.
+pub(crate) fn projection_pixels(
+    base: &[[f32; 4]; 4],
+    applied: &[[f32; 4]; 4],
+    written: [f32; 2],
+    ndc_to_pixels: [f64; 2],
+) -> Option<[f64; 2]> {
+    if !base.iter().chain(applied).flatten().chain(&written).all(|v| v.is_finite())
+        || base.iter().zip(applied).any(|(a, b)| a[2..] != b[2..])
+    {
+        return None;
+    }
+    let pivot = base.iter().enumerate().max_by(|(_, a), (_, b)| a[3].abs().total_cmp(&b[3].abs()))?.0;
+    let w = f64::from(base[pivot][3]);
+    if w == 0.0 {
+        return None;
+    }
+    let mut pixels = [0.0; 2];
+    for axis in 0..2 {
+        let agrees = |delta: f32| {
+            base.iter().zip(applied).all(|(a, b)| {
+                b[axis] == a[axis] + a[3] * delta || b[axis] == a[3].mul_add(delta, a[axis])
+            })
+        };
+        if !agrees(written[axis]) && !agrees(-written[axis]) {
+            return None;
+        }
+        let delta = (f64::from(applied[pivot][axis]) - f64::from(base[pivot][axis])) / w;
+        pixels[axis] = delta * ndc_to_pixels[axis];
+    }
+    Some(pixels)
 }

@@ -4178,8 +4178,9 @@ impl DispatchWrites {
         }
         let mut cells = Vec::new();
         dispatch_seal::image_outputs(bound, |res, surface, mip, layers, words| {
-            let shadow = shadow_writes.iter().find(|write| write.shadow.view == surface.view);
+            let shadow = dispatch_image_write_back(surface, shadow_writes);
             let surface = shadow.map_or(surface, |write| write.own);
+            let mip = shadow.map_or(mip, |write| write.level());
             if surface.is_null() || super::images::is_null_stand_in(surface.base) {
                 return Ok(());
             }
@@ -6559,9 +6560,8 @@ fn volume_shadow_write_refuses_a_second_writer_of_the_original_image() {
     assert!(writes_shadow_home(home.image, &[(home, true), (shadow, true)]));
 }
 
-/// Claims use the guest's own image. GPU bindings keep the shadow view.
-fn dispatch_image_home(surface: Surface, writes: &[super::images::shadow::WriteBack]) -> Surface {
-    writes.iter().find(|write| write.shadow.view == surface.view).map_or(surface, |write| write.own)
+fn dispatch_image_write_back(surface: Surface, writes: &[super::images::shadow::WriteBack]) -> Option<super::images::shadow::WriteBack> {
+    writes.iter().copied().find(|write| write.shadow.view == surface.view)
 }
 
 /// Unit N20-DC3, item 5 (G398): `class_route` over EVERY T# format the store admits, against an oracle of the rule from the facts alone (the class of the T#'s format, the code's atomic
@@ -9153,16 +9153,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                     } else { None };
                     let mut served = None;
-                    if carry && fit == PlainFit::No {
+                    if fit == PlainFit::No {
                         let levels = if slot.mips { 1 } else { t.last_level.saturating_sub(t.base_level) + 1 };
                         let volume = volume_shadow_needed(slot.spec, want, stored, levels, &offer);
                         let atomic = analysed.mimg.get(&i).and_then(|f| f.atomic);
                         let (class, class_shadow) = dispatch_class_form(slot.spec, want, atomic, super::images::vkformat::kind_format(t.format));
-                        served = served_form(volume.or(class_shadow), class, view.is_some())
-                            .map_err(|name| Why::named(refusal::SPEC_DIFFERS, name, t.base))?;
+                        if carry || !matches!(class, ClassRoute::FilteredInteger(_)) {
+                            served = served_form(volume.or(class_shadow), class, view.is_some())
+                                .map_err(|name| Why::named(refusal::SPEC_DIFFERS, name, t.base))?;
+                        }
                     }
                     let bind = match served {
-                        Some(_) => Ok(PlainBind { array_form: false, form: None, taints: vec![refusal::SPEC_DIFFERS] }),
+                        Some(form) => Ok(PlainBind {
+                            array_form: false, form: None,
+                            taints: if form.volume_shadow() { vec![refusal::SPEC_DIFFERS] } else { Vec::new() },
+                        }),
                         None => plain_fit_bind(fit, slot.mips, carry, view, view_owed),
                     };
                     match bind {
@@ -9312,8 +9317,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         // The contents are an input only when the code reads texels (`reads_texels_of`): a size query reads none.
                         let reads_contents = dispatch_seal::reads_texels_of(res, &analysed.image_uses.get(i).copied().unwrap_or_default());
                         let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, res.written, reads_contents, volume_cell.filter(|(index, _)| *index == i).map(|(_, cell)| cell), uses, run_all, &mut grown, &bound, &mut unrun_read, &mut read_roots, &mut taints, &mut shadow_writes, watch)?;
-                        // (A shadow is no image of the store's: the read is pinned by its own T#'s image only where there is none, so a served form pins nothing.)
-                        if pin_image_inputs && reads_contents && served.is_none() && !surface.is_null() && !super::images::is_null_stand_in(t.base) {
+                        // Class views stay on the original image and use the normal input pin. A volume shadow is a separate copy.
+                        if pin_image_inputs && reads_contents && !uses.form.0.volume_shadow() && !surface.is_null() && !super::images::is_null_stand_in(t.base) {
                             let (lo, hi) = if res.written {
                                 let level = super::images::view_base_level(&t);
                                 (level, level)
@@ -10799,7 +10804,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 || (0..3).all(|axis| regs.proven(Space::Sh, REG_START_X + axis)));
         for b in &bound {
             if let Bound::Image { res, written: true, words, surface, .. } = b && !surface.is_null() {
-                let surface = &dispatch_image_home(*surface, &shadow_writes);
+                if let Some(write) = dispatch_image_write_back(*surface, &shadow_writes) {
+                    let level = write.level();
+                    cx.images.mark_written_cover(write.own.base, level, level, (0, 1), super::images::Must::Nothing);
+                    continue;
+                }
                 let t = Tsharp::decode(words);
                 let (level, layers) = (super::images::view_base_level(&t), super::images::texture_layers(words));
                 // The level and layers are recorded as touched; the texels the stores are proven to overwrite (`storeproof.rs`,
@@ -10814,9 +10823,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 if let Some((_, cell)) = checked_volume {
                     cx.images.mark_dispatch_volume(&mut cx.io, cb, *surface);
                     cell.done(&mut *cx.images);
-                } else if whole_volume && level == 0 && layers == (0, 1) && t.ty == 10
-                    && !shadow_writes.iter().any(|write| write.own.image == surface.image)
-                {
+                } else if whole_volume && level == 0 && layers == (0, 1) && t.ty == 10 {
                     cx.images.mark_dispatch_volume(&mut cx.io, cb, *surface);
                 } else if self.live && direct && clean && !whole_volume && level == 0
                     && !run_all && !WHAT_IF && !ALL_WHY && !d.predicated && !device_ranged
@@ -10825,8 +10832,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 {
                     cx.images.mark_dispatch_update(&mut cx.io, cb, *surface, layers);
                 } else {
-                    let whole = whole_volume && !shadow_writes.iter().any(|write| write.own.image == surface.image);
-                    let cover = if whole { super::images::Must::Whole } else { super::images::Must::Nothing };
+                    let cover = if whole_volume { super::images::Must::Whole } else { super::images::Must::Nothing };
                     cx.images.mark_written_cover(surface.base, level, level, layers, cover);
                 }
                 // T# TYPE 9 is a plain 2D view. Each group writes one whole texel of its base level.
@@ -10852,11 +10858,18 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 // `storeproof.rs` proves for a direct launch of whole groups, at the level each store names.
                 let t = Tsharp::decode(words);
                 let layers = super::images::texture_layers(words);
+                let mut has_shadow_write = false;
                 for (relative, mip) in dispatch_seal::storage_mip_levels(&t, levels) {
-                    let surface = dispatch_image_home(surfaces[relative as usize], &shadow_writes);
-                    cx.images.mark_written_cover(surface.base, mip, mip, layers, super::images::Must::Nothing);
+                    let surface = surfaces[relative as usize];
+                    if let Some(write) = dispatch_image_write_back(surface, &shadow_writes) {
+                        let level = write.level();
+                        cx.images.mark_written_cover(write.own.base, level, level, (0, 1), super::images::Must::Nothing);
+                        has_shadow_write = true;
+                    } else {
+                        cx.images.mark_written_cover(surface.base, mip, mip, layers, super::images::Must::Nothing);
+                    }
                 }
-                if direct && clean {
+                if direct && clean && !has_shadow_write {
                     if let Some(Ok(shapes)) = analysed.stores.get(*res) {
                         for (layer, level, rect) in super::storeproof::dispatch_rects(shapes, &user, groups, local, whole_groups, layers) {
                             if t.base_level + level <= t.last_level && levels.contains(&level) {
@@ -10977,8 +10990,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             } else {
                 None
             };
-            publish_dispatch_writes(&mut log, &bound, launch, unranged, exact,
-                |log, surface, write| cx.images.publish_image_write(log, surface, write));
+            publish_dispatch_writes(&mut log, &bound, launch, unranged, exact, |log, surface, mut write| {
+                if let Some(copy) = dispatch_image_write_back(surface, &shadow_writes) {
+                    write.range.base_mip_level = copy.level();
+                    cx.images.publish_image_write(log, copy.own, write);
+                } else {
+                    cx.images.publish_image_write(log, surface, write);
+                }
+            });
         }
         // A dispatch the dataflow proves fills memory with one word of its user data: the surfaces that memory holds are
         // that value (a clear), when the word is one repeated byte.

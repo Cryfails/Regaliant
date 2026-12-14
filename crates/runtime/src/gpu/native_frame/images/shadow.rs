@@ -94,13 +94,19 @@ pub(super) fn shadow_shape(form: ViewForm, own: Option<ImageDim>, src: &Source) 
             }
             match (own, src.volume) {
                 (Some(ImageDim::D3), true) => Ok(Shape { image_type: vk::ImageType::TYPE_3D, format: f, extent: vk::Extent3D { width: w, height: h, depth: src.depth.max(1) }, levels: src.levels, layers: 1, view: vk::ImageViewType::TYPE_3D }),
-                (Some(ImageDim::D2), false) => Ok(Shape { image_type: vk::ImageType::TYPE_2D, format: f, extent: vk::Extent3D { width: w, height: h, depth: 1 }, levels: src.levels, layers: src.layers.max(1), view: vk::ImageViewType::TYPE_2D }),
-                (Some(ImageDim::D2Array), false) => Ok(Shape { image_type: vk::ImageType::TYPE_2D, format: f, extent: vk::Extent3D { width: w, height: h, depth: 1 }, levels: src.levels, layers: src.layers.max(1), view: vk::ImageViewType::TYPE_2D_ARRAY }),
+                (Some(ImageDim::D1 | ImageDim::D2), false) => Ok(Shape { image_type: vk::ImageType::TYPE_2D, format: f, extent: vk::Extent3D { width: w, height: h, depth: 1 }, levels: src.levels, layers: src.layers.max(1), view: vk::ImageViewType::TYPE_2D }),
+                (Some(ImageDim::D1Array | ImageDim::D2Array), false) => Ok(Shape { image_type: vk::ImageType::TYPE_2D, format: f, extent: vk::Extent3D { width: w, height: h, depth: 1 }, levels: src.levels, layers: src.layers.max(1), view: vk::ImageViewType::TYPE_2D_ARRAY }),
                 _ => Err(SHAPE),
             }
         }
         _ => Err(SHAPE),
     }
+}
+
+fn mip_chain_fits(shape: &Shape) -> bool {
+    let longest_side = shape.extent.width.max(shape.extent.height).max(shape.extent.depth);
+    // Array layers do not contribute to the longest side of a VkImage.
+    shape.levels <= u32::BITS - longest_side.leading_zeros()
 }
 
 /// The copies that fill a shadow of `shape` from its source, one for each level. The level `l` of a volume is `max(1, depth >> l)` slices deep; a volume copied to a
@@ -287,6 +293,10 @@ impl WriteBack {
         (first, first + self.region.src_subresource.layer_count)
     }
 
+    pub(in crate::gpu::native_frame) fn level(self) -> u32 {
+        self.region.dst_subresource.mip_level
+    }
+
     pub(in crate::gpu::native_frame) fn record(self, rec: &mut dyn Recorder, recording: vk::CommandBuffer) -> Result<(), &'static str> {
         rec.image_use(self.shadow.image, self.shadow.image_aspect, Use::TransferSrc);
         rec.image_use(self.own.image, self.own.image_aspect, Use::TransferDst);
@@ -427,7 +437,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !features.contains(need) {
             return Err(UNOFFERED);
         }
-        if let Some(offer) = crate::gpu::offer::current() && !offer.image_extent_fits(shape.image_type, false, [shape.extent.width, shape.extent.height, shape.extent.depth], shape.layers) {
+        if !mip_chain_fits(&shape) || crate::gpu::offer::current().is_some_and(|offer|
+            !offer.image_extent_fits(shape.image_type, false, [shape.extent.width, shape.extent.height, shape.extent.depth], shape.layers))
+        {
             return Err(OVER_LIMIT);
         }
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
@@ -574,13 +586,29 @@ mod tests {
             let s = shadow_shape(ViewForm::Class(to), Some(ImageDim::D2), &f).unwrap();
             assert_eq!((s.format, s.levels, s.layers, s.view, s.image_type), (to, 2, 1, vk::ImageViewType::TYPE_2D, vk::ImageType::TYPE_2D));
         }
-        // The same format is no class view; another size is not compatible; a cube or 1D T# is not built.
+        // The same format is no class view, another size is incompatible, and a cube has a different binding.
         assert_eq!(shadow_shape(ViewForm::Class(vk::Format::R32_SFLOAT), Some(ImageDim::D2), &f), Err(SHAPE));
         assert_eq!(shadow_shape(ViewForm::Class(vk::Format::R16_UINT), Some(ImageDim::D2), &f), Err(SHAPE));
         assert_eq!(shadow_shape(ViewForm::Class(vk::Format::R32_UINT), Some(ImageDim::Cube), &f), Err(SHAPE));
-        assert_eq!(shadow_shape(ViewForm::Class(vk::Format::R32_UINT), Some(ImageDim::D1), &f), Err(SHAPE));
+        let row = Source { height: 1, ..f };
+        let form = ViewForm::Class(vk::Format::R32_UINT);
+        for (one_d, two_d) in [(ImageDim::D1, ImageDim::D2), (ImageDim::D1Array, ImageDim::D2Array)] {
+            assert_eq!(shadow_shape(form, Some(one_d), &row), shadow_shape(form, Some(two_d), &row));
+        }
         assert_eq!(shadow_shape(ViewForm::Class(vk::Format::R32_UINT), Some(ImageDim::D2), &Source { single: false, ..f }), Err(SHAPE));
         assert_eq!(shadow_shape(ViewForm::Class(vk::Format::R32_UINT), Some(ImageDim::D3), &f), Err(SHAPE), "a volume T# of a flat image");
+    }
+
+    #[test]
+    fn volume_shadow_mip_limit_uses_texel_extent_not_array_layers() {
+        let source = Source { width: 4, height: 2, ..volume(16, 5) };
+        let form = ViewForm::Shadow(ImageDim::D2Array);
+        let shape = shadow_shape(form, Some(ImageDim::D3), &source).unwrap();
+        assert!(!mip_chain_fits(&shape));
+        assert!(mip_chain_fits(&Shape { levels: 3, ..shape }));
+        let class_source = Source { format: vk::Format::R32_SFLOAT, ..source };
+        let class = shadow_shape(ViewForm::Class(vk::Format::R32_UINT), Some(ImageDim::D3), &class_source).unwrap();
+        assert!(mip_chain_fits(&class));
     }
 
     /// The copy is recorded when the image or its write stamp is not what the last copy saw, and only then.

@@ -295,43 +295,43 @@ const MSAA_CLEAR_LOCAL: u32 = 8;
 fn msaa_clear_offered(
     multisample_storage: bool,
     image_storage: bool,
-    target: vk::FormatFeatureFlags2,
-    raw_view: vk::FormatFeatureFlags2,
+    target: vk::FormatFeatureFlags,
+    raw_view: vk::FormatFeatureFlags,
 ) -> Result<(), &'static str> {
-    use vk::FormatFeatureFlags2 as F;
+    use vk::FormatFeatureFlags as F;
     if !multisample_storage || !image_storage || !target.contains(F::STORAGE_IMAGE) {
         return Err(target_spec::COLOR_CLEAR_MSAA_STORAGE_UNOFFERED);
     }
-    if !raw_view.contains(F::STORAGE_IMAGE | F::STORAGE_WRITE_WITHOUT_FORMAT) {
+    if !raw_view.contains(F::STORAGE_IMAGE) {
         return Err(target_spec::COLOR_CLEAR_MSAA_VIEW_UNOFFERED);
     }
     Ok(())
 }
 
-fn msaa_clear_features(c: &crate::gpu::vk::Ctx, format: vk::Format) -> vk::FormatFeatureFlags2 {
-    let mut flags = vk::FormatProperties3::default();
-    let mut props = vk::FormatProperties2::default().push_next(&mut flags);
-    unsafe { c.instance.get_physical_device_format_properties2(c.pdev, format, &mut props) };
-    flags.optimal_tiling_features
+/// The storage view names the exact UINT texel layout used by OpImageWrite.
+fn msaa_clear_format(format: vk::Format) -> Result<(usize, rspirv::spirv::ImageFormat, usize), &'static str> {
+    use rspirv::spirv::ImageFormat as I;
+    use vk::Format as F;
+    match format {
+        F::R8_UINT => Ok((0, I::R8ui, 1)),
+        F::R16_UINT => Ok((1, I::R16ui, 2)),
+        F::R32_UINT => Ok((2, I::R32ui, 4)),
+        F::R32G32_UINT => Ok((3, I::Rg32ui, 8)),
+        F::R32G32B32A32_UINT => Ok((4, I::Rgba32ui, 16)),
+        _ => Err(target_spec::COLOR_CLEAR_MSAA_VIEW_UNOFFERED),
+    }
 }
 
 /// Split the packed texel into the components of the size-compatible UINT view.
 fn msaa_clear_words(format: vk::Format, texel: &[u8]) -> Result<[u32; 4], &'static str> {
-    use vk::Format as F;
-    let components = match format {
-        F::R8_UINT | F::R16_UINT | F::R32_UINT => 1,
-        F::R32G32_UINT => 2,
-        F::R32G32B32A32_UINT => 4,
-        _ => return Err(target_spec::COLOR_CLEAR_MSAA_VIEW_UNOFFERED),
-    };
-    let width = texel.len() / components;
-    if width == 0 || width > 4 || width * components != texel.len() {
+    let (_, _, texel_bytes) = msaa_clear_format(format)?;
+    if texel.len() != texel_bytes {
         return Err(COLOR_CLEAR_UNPACKED);
     }
     let mut out = [0; 4];
-    for (word, src) in out.iter_mut().zip(texel.chunks_exact(width)) {
+    for (word, src) in out.iter_mut().zip(texel.chunks_exact(texel_bytes.min(4))) {
         let mut bytes = [0; 4];
-        bytes[..width].copy_from_slice(src);
+        bytes[..src.len()].copy_from_slice(src);
         *word = u32::from_le_bytes(bytes);
     }
     Ok(out)
@@ -345,12 +345,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let format = e.format;
         let key = msaaimg::storage_key(format, e.layers).map_err(|_| target_spec::COLOR_CLEAR_MSAA_VIEW_UNOFFERED)?;
         let raw = vk::Format::from_raw(key.format);
-        msaa_clear_offered(c.storage_image_multisample, e.msaa_storage, msaa_clear_features(c, format), msaa_clear_features(c, raw))?;
+        msaa_clear_offered(c.storage_image_multisample, e.msaa_storage, vkformat::format_features(format), vkformat::format_features(raw))?;
         let pieces = plan.iter().filter_map(|piece| piece.clear.as_ref()).map(|clear| {
             let texel = pack_clear(format, &clear.value)?;
             Ok((msaa_clear_words(raw, &texel)?, clear.rects.as_slice()))
         }).collect::<Result<Vec<_>, _>>()?;
-        Ok(MsaaClear { pipe: msaa_clear_pipe(c)?, view: self.msaa_storage_view(base)?, samples, pieces })
+        Ok(MsaaClear { pipe: msaa_clear_pipe(c, raw)?, view: self.msaa_storage_view(base)?, samples, pieces })
     }
 }
 
@@ -384,11 +384,13 @@ impl MsaaClear<'_> {
     }
 }
 
-fn msaa_clear_pipe(c: &crate::gpu::vk::Ctx) -> Result<MsaaClearPipe, &'static str> {
+fn msaa_clear_pipe(c: &crate::gpu::vk::Ctx, format: vk::Format) -> Result<MsaaClearPipe, &'static str> {
     use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
-    static PIPE: std::sync::OnceLock<Result<MsaaClearPipe, &'static str>> = std::sync::OnceLock::new();
-    *PIPE.get_or_init(|| {
-        let code = msaa_clear_module().map_err(|_| target_spec::COLOR_CLEAR_MSAA_PIPELINE)?;
+    use std::sync::OnceLock;
+    static PIPES: [OnceLock<Result<MsaaClearPipe, &'static str>>; 5] = [const { OnceLock::new() }; 5];
+    let (slot, format, _) = msaa_clear_format(format)?;
+    *PIPES[slot].get_or_init(|| {
+        let code = msaa_clear_module(format).map_err(|_| target_spec::COLOR_CLEAR_MSAA_PIPELINE)?;
         let bindings = [vk::DescriptorSetLayoutBinding::default().binding(0)
             .descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
         let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 36 }];
@@ -429,12 +431,15 @@ fn msaa_clear_pipe(c: &crate::gpu::vk::Ctx) -> Result<MsaaClearPipe, &'static st
 
 /// One invocation writes one sample. X and Y are relative to the rectangle,
 /// Z is the sample index. Rounded-up workgroups leave adjacent pixels alone.
-fn msaa_clear_module() -> Result<Vec<u32>, rspirv::dr::Error> {
+fn msaa_clear_module(format: rspirv::spirv::ImageFormat) -> Result<Vec<u32>, rspirv::dr::Error> {
     use rspirv::{binary::Assemble, dr::{Builder, Operand}, spirv::*};
     let mut b = Builder::new();
     b.set_version(1, 3);
-    for capability in [Capability::Shader, Capability::ImageMSArray, Capability::StorageImageMultisample, Capability::StorageImageWriteWithoutFormat] {
+    for capability in [Capability::Shader, Capability::ImageMSArray, Capability::StorageImageMultisample] {
         b.capability(capability);
+    }
+    if matches!(format, ImageFormat::R8ui | ImageFormat::R16ui | ImageFormat::Rg32ui) {
+        b.capability(Capability::StorageImageExtendedFormats);
     }
     b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
     let u = b.type_int(32, 0);
@@ -442,7 +447,7 @@ fn msaa_clear_module() -> Result<Vec<u32>, rspirv::dr::Error> {
     let v4 = b.type_vector(u, 4);
     let boolean = b.type_bool();
     let void = b.type_void();
-    let img = b.type_image(u, Dim::Dim2D, 0, 1, 1, 2, ImageFormat::Unknown, None);
+    let img = b.type_image(u, Dim::Dim2D, 0, 1, 1, 2, format, None);
     let img_ptr = b.type_pointer(None, StorageClass::UniformConstant, img);
     let image = b.variable(img_ptr, None, StorageClass::UniformConstant, None);
     b.decorate(image, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
@@ -1095,16 +1100,36 @@ mod clear_copy_tests {
 
     #[test]
     fn msaa_clear_requires_the_target_and_raw_storage_view_offers() {
-        use vk::FormatFeatureFlags2 as F;
+        use vk::FormatFeatureFlags as F;
         use target_spec::{COLOR_CLEAR_MSAA_STORAGE_UNOFFERED as IMAGE, COLOR_CLEAR_MSAA_VIEW_UNOFFERED as VIEW};
         let storage = F::STORAGE_IMAGE;
-        let raw = storage | F::STORAGE_WRITE_WITHOUT_FORMAT;
-        assert_eq!(msaa_clear_offered(true, true, storage, raw), Ok(()));
-        assert_eq!(msaa_clear_offered(false, true, storage, raw), Err(IMAGE));
-        assert_eq!(msaa_clear_offered(true, false, storage, raw), Err(IMAGE));
-        assert_eq!(msaa_clear_offered(true, true, F::COLOR_ATTACHMENT, raw), Err(IMAGE));
-        assert_eq!(msaa_clear_offered(true, true, storage, storage), Err(VIEW));
-        assert_eq!(msaa_clear_offered(true, true, storage, F::STORAGE_WRITE_WITHOUT_FORMAT), Err(VIEW));
+        assert_eq!(msaa_clear_offered(true, true, storage, storage), Ok(()));
+        assert_eq!(msaa_clear_offered(false, true, storage, storage), Err(IMAGE));
+        assert_eq!(msaa_clear_offered(true, false, storage, storage), Err(IMAGE));
+        assert_eq!(msaa_clear_offered(true, true, F::COLOR_ATTACHMENT, storage), Err(IMAGE));
+        assert_eq!(msaa_clear_offered(true, true, storage, F::SAMPLED_IMAGE), Err(VIEW));
+    }
+
+    #[test]
+    fn msaa_clear_kernel_matches_every_raw_view_format() {
+        use rspirv::spirv::{ImageFormat as I, Op};
+        for (bytes, format) in [(1, I::R8ui), (2, I::R16ui), (4, I::R32ui), (8, I::Rg32ui), (16, I::Rgba32ui)] {
+            let raw = msaaimg::uint_format(bytes).unwrap();
+            let (_, chosen, texel_bytes) = msaa_clear_format(raw).unwrap();
+            assert_eq!((chosen, texel_bytes), (format, bytes as usize));
+            let module = msaa_clear_module(chosen).unwrap();
+            let mut instructions = &module[5..];
+            let mut found = false;
+            while let Some(&header) = instructions.first() {
+                let len = (header >> 16) as usize;
+                if header & 0xffff == Op::TypeImage as u32 {
+                    assert_eq!(&instructions[3..=8], &[1, 0, 1, 1, 2, format as u32]);
+                    found = true;
+                }
+                instructions = &instructions[len..];
+            }
+            assert!(found);
+        }
     }
 
     #[test]

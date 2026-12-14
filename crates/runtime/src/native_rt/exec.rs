@@ -2308,6 +2308,40 @@ fn gather_seq_report(window: &str, seq: &mut Vec<(u64, u32, u32, Vec<(u8, u32)>,
     seq.clear();
 }
 
+/// `DS_NATIVE_TURN_STATE=<hash>:<n>` (diagnosis, with `DS_NATIVE_TURN_LOG` naming the program):
+/// its first n logged turns with their written ranges' coherence state (`Run::coh_state`).
+fn turn_state(hash: u64) -> bool {
+    static V: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    static N: AtomicU64 = AtomicU64::new(0);
+    let v = V.get_or_init(|| {
+        let s = std::env::var("DS_NATIVE_TURN_STATE").ok()?;
+        let (h, n) = s.split_once(':').unwrap_or((s.as_str(), "4"));
+        Some((u64::from_str_radix(h.trim(), 16).ok()?, n.trim().parse().unwrap_or(4)))
+    });
+    v.is_some_and(|(h, n)| h == hash && N.fetch_add(1, Ordering::Relaxed) < n)
+}
+
+/// `DS_NATIVE_TURN_LOG=<hash>[+<hash>...][@<flip>]` (diagnosis): each dispatch of those programs
+/// logged at its turn on the order side from that flip of the executor's (0 by default), 6000 at
+/// most: its queue and written ranges, and a buffer clear's (`CS_MEMSET32`, those of 4 KiB or
+/// more) destination, count and source words (the GPU's order of the GI's passes and clears at a
+/// level's start). The hash 0: the CP's DMA fills and copies of 4 KiB or more.
+fn turn_log_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TURN_LOG").is_ok_and(|v| !v.is_empty()))
+}
+
+fn turn_log(hash: u64, flip: u64) -> bool {
+    static V: OnceLock<(Vec<u64>, u64)> = OnceLock::new();
+    static N: AtomicU64 = AtomicU64::new(0);
+    let (hs, from) = V.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_TURN_LOG").unwrap_or_default();
+        let (h, f) = v.split_once('@').unwrap_or((v.as_str(), "0"));
+        (h.split('+').filter_map(|x| u64::from_str_radix(x.trim(), 16).ok()).collect(), f.trim().parse().unwrap_or(0))
+    });
+    flip >= *from && hs.contains(&hash) && N.fetch_add(1, Ordering::Relaxed) < 6000
+}
+
 /// The title's buffer clear (`cs_memset32`: dst[i] = src[i mod n] for i < count).
 const CS_MEMSET32: u64 = 0x9bd4e2b821404a17;
 
@@ -3072,6 +3106,14 @@ fn prebuild_gfx_on() -> bool {
 /// every `<every>`-th flip of its own, as at a long hitch, by a sleep, after a sync with the
 /// lister (`sync`) or after the GPU's idle besides (`idle`, as an image's read-back waits): the
 /// colour faults came after the NaN watch's 190 ms stalls, 2026-12-14.
+/// `DS_NATIVE_SIM_TAKE_US=<us>` (a test): each take of the executor (`Run::take_op`) starts with
+/// a spin of that many microseconds, so that the order side runs slower as a whole (the trace
+/// watch's peek before each take brought colour fields, 2026-12-14).
+fn sim_take_us() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_NATIVE_SIM_TAKE_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
 fn sim_stall() -> Option<(u64, u64, u8)> {
     static V: OnceLock<Option<(u64, u64, u8)>> = OnceLock::new();
     *V.get_or_init(|| {
@@ -7350,6 +7392,26 @@ fn trace_read_cap() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_N").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if trace_read_light() { 400 } else { 64 }))
 }
 
+/// `DS_NATIVE_EXEC_TRACE_ALL=<hash>[:<n>][,<hash>[:<n>]...]` (diagnosis): traced programs whose
+/// dispatches are taken, `DS_NATIVE_EXEC_TRACE_EVERY` aside, every one or the first n of each (a
+/// pass run once a load beside ones run every flip). Asked once a dispatch, at the read's choice.
+fn trace_all(hash: u64, take: bool) -> bool {
+    static V: OnceLock<Vec<(u64, u64, AtomicU64)>> = OnceLock::new();
+    let v = V.get_or_init(|| {
+        std::env::var("DS_NATIVE_EXEC_TRACE_ALL")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|t| {
+                let (h, n) = t.split_once(':').unwrap_or((t, ""));
+                let h = u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok()?;
+                Some((h, n.trim().parse().unwrap_or(u64::MAX), AtomicU64::new(0)))
+            })
+            .collect()
+    });
+    // (Counted at the inputs' read, `take`; the load words' read after it asks the same.)
+    v.iter().find(|e| e.0 == hash).is_some_and(|e| if take { e.2.fetch_add(1, Ordering::Relaxed) < e.1 } else { e.2.load(Ordering::Relaxed) <= e.1 })
+}
+
 /// `DS_NATIVE_EXEC_TRACE_EVERY=<n>` (diagnosis): a traced program's buffer inputs and load words
 /// taken at every nth title flip only, so the cap spans n times as long a walk.
 fn trace_every_due(flip: u64) -> bool {
@@ -7432,7 +7494,7 @@ fn trace_watch_arm(ranges: &[(usize, u64, u64)]) {
                 }
             }
             TRACE_BUF_ON.store(true, Ordering::Relaxed);
-            let n = crate::exception::set_watch(2 + i, base + off, 1, 8, false);
+            let n = if trace_watch_parts() & 1 != 0 { crate::exception::set_watch(2 + i, base + off, 1, 8, false) } else { 0 };
             crate::info!("native exec: trace watch: r{r} {base:#x}+{size:#x}: its writers logged, writes to {:#x} watched ({n} threads armed)", base + off);
         }
     }
@@ -7440,6 +7502,14 @@ fn trace_watch_arm(ranges: &[(usize, u64, u64)]) {
 
 /// The trace watch's slots armed (`trace_watch_arm`), a bit each.
 static TRACE_ARMED: AtomicU32 = AtomicU32::new(0);
+
+/// `DS_NATIVE_EXEC_TRACE_WATCH_PARTS=<mask>` (diagnosis, 7 by default): the trace watch's parts
+/// that act beyond logging, a bit each: 1 the hardware watchpoints, 2 the write marks peeked
+/// before each take (`watch_marks_note`), 4 the mirror compared before a copy (a sync).
+fn trace_watch_parts() -> u32 {
+    static M: OnceLock<u32> = OnceLock::new();
+    *M.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_WATCH_PARTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(7))
+}
 
 /// Whether `DS_NATIVE_EXEC_TRACE_WATCH` has a slot not armed yet.
 fn trace_watch_wanted() -> bool {
@@ -7463,14 +7533,18 @@ fn trace_watch_spec() -> &'static [(usize, u64)] {
     })
 }
 
-/// `DS_NATIVE_EXEC_TRACE_DUMP=<n>`: whether a traced dispatch's buffer ranges are written to files
-/// at this title flip: n flips at most, every 2048th, or with `DS_NATIVE_EXEC_TRACE_AT_NAN=1` the
-/// first ones the trace takes from the NaN's onset.
+/// `DS_NATIVE_EXEC_TRACE_DUMP=<n>[/<every>]`: whether a traced dispatch's buffer ranges are
+/// written to files at this title flip: n flips at most, every 2048th (or <every>th), or with
+/// `DS_NATIVE_EXEC_TRACE_AT_NAN=1` the first ones the trace takes from the NaN's onset.
 fn trace_dump_due(flip: u64) -> bool {
-    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static N: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     static DONE: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-    let n = *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_DUMP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
-    if n == 0 || (!super::images::trace_at_nan() && flip % 2048 != 0) {
+    let (n, every) = *N.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_EXEC_TRACE_DUMP").unwrap_or_default();
+        let (a, b) = v.split_once('/').unwrap_or((v.as_str(), "2048"));
+        (a.trim().parse().unwrap_or(0), b.trim().parse::<u64>().unwrap_or(2048).max(1))
+    });
+    if n == 0 || (!super::images::trace_at_nan() && flip % every != 0) {
         return false;
     }
     let mut g = DONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -14736,7 +14810,7 @@ struct Run {
     /// snapshot's spans, 3 an upload), the pages asking, of them GPU-written since the last drain,
     /// of those with GPU results not yet in guest memory, DMA-written, the first GPU-written one's
     /// allocator.
-    drain_note: Option<[u64; 6]>,
+    drain_note: Option<[u64; 7]>,
 }
 
 /// The executor's lister (NATIVE-DESIGN.md 10, the executor's second stage): the state of each
@@ -14924,6 +14998,91 @@ impl Run {
         let mut t = [0u32; 8];
         t.copy_from_slice(&c.words[o..o + 8]);
         Some(t)
+    }
+
+    /// `DS_NATIVE_TURN_STATE`'s words for guest [a, a + n): per 64 KiB block, its pages there with
+    /// GPU results not yet landed (g: in `gpu_dirty`, p: in a gather pending or not yet made), DMA
+    /// results (d), held (h), not copied into the mirror since its last give-back or ever (u),
+    /// marked written by the look thread (w) and by the OS now (o), still marked zero (z), as
+    /// counts after the letter; then what last changed their zero marks (Z, `ww::zero_why`), the
+    /// newest copy's look clock, the clock now and the window's last look (c), the executor's flip
+    /// of the GPU's last landing (L), the walk's flip of its last write of the executor's work (X),
+    /// and I where an import covers the block.
+    fn coh_state(&self, a: u64, n: u64) -> String {
+        let (p0, p1) = (a >> 12, (a + n + PAGE - 1) >> 12);
+        let mut out: Vec<String> = Vec::new();
+        let mut os: Vec<u64> = Vec::new();
+        let _ = crate::mem::written_pages(p0 << 12, p1 << 12, &mut os);
+        let os: std::collections::HashSet<u64> = os.iter().map(|x| x >> 12).collect();
+        let base = MARKS_BASE >> 12;
+        let mut b = p0 & !15;
+        while b < p1 {
+            let (q0, q1) = (b.max(p0), (b + 16).min(p1));
+            let mut c = [0u32; 7];
+            for p in q0..q1 {
+                c[0] += self.gpu_dirty.overlaps(p, p + 1) as u32;
+                c[1] += (self.dirty_gather.overlaps(p, p + 1) || self.pending_union.overlaps(p, p + 1)) as u32;
+                c[2] += self.dma_dirty.overlaps(p, p + 1) as u32;
+                c[3] += super::hold::any_in(p << 12, (p + 1) << 12) as u32;
+                let i = p.wrapping_sub(base) as usize;
+                c[4] += (p < base || self.known.get(i / 64).is_none_or(|w| w >> (i % 64) & 1 == 0)) as u32;
+                c[5] += wdirty_bit(p) as u32;
+                c[6] += os.contains(&p) as u32;
+            }
+            let mut t: String = ["g", "p", "d", "h", "u", "w", "o"].iter().zip(c.iter()).filter(|&(_, &v)| v > 0).map(|(k, v)| format!("{k}{v}")).collect();
+            // (The zero marks left and what last changed them (`DS_NATIVE_ZERO_WHY=1`), the newest
+            // copy's look clock against the clock now and the window's last look, the GPU's last
+            // landing and the walk's last write of the executor's work there, an import over it.)
+            let z = (q0..q1).filter(|&p| super::ww::zero_any(p, p + 1)).count();
+            if z > 0 {
+                t.push_str(&format!("z{z}"));
+            }
+            let mut why: Vec<u8> = (q0..q1).filter_map(super::ww::zero_why).collect();
+            why.sort_unstable();
+            why.dedup();
+            if !why.is_empty() {
+                t.push_str(&format!("Z{why:?}"));
+            }
+            let copied = (q0..q1).filter_map(|p| {
+                let i = p.checked_sub(base)? as usize;
+                self.copied_at.get(i / COPY_CHUNK)?.as_ref().map(|v| v[i % COPY_CHUNK])
+            }).max().unwrap_or(0);
+            let lk = looks().looked.get(((q0 - base) >> look_shift()) as usize).map_or(0, |x| x.load(Ordering::Relaxed));
+            t.push_str(&format!(" c{copied}/{}/{}", LOOK_CLOCK.load(Ordering::Relaxed), if lk >= LOOKING_EXEC { "now".to_string() } else { lk.to_string() }));
+            let a0 = q0 << 12;
+            if (MARKS_BASE..MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES).contains(&a0) {
+                let f = WB_LANDED[((a0 - MARKS_BASE) >> 16) as usize].load(Ordering::Relaxed);
+                if f > 0 {
+                    t.push_str(&format!(" L{}", f - 1));
+                }
+            }
+            if (SPAN_BASE..SPAN_END).contains(&a0) {
+                let f = exec_write_flips().get(((a0 - SPAN_BASE) >> 16) as usize).map_or(0, |x| x.load(Ordering::Relaxed));
+                if f > 0 {
+                    t.push_str(&format!(" X{f}"));
+                }
+            }
+            if self.imports.as_ref().and_then(|im| im.covering(a0, (q1 - q0) * PAGE)).is_some() {
+                t.push_str(" I");
+            }
+            out.push(format!("{:#x}:{}/{}", b << 12, t, q1 - q0));
+            b += 16;
+        }
+        out.join(" ")
+    }
+
+    /// `DS_NATIVE_TURN_LOG`'s words for a dispatch of `CS_MEMSET32`: its destination, count, n and
+    /// first source words as guest memory holds them now (`?` where GPU results are pending).
+    fn memset_desc(&self, user: &[u32]) -> String {
+        if user.len() < 12 {
+            return String::new();
+        }
+        let src = crate::gpu::desc::Vsharp::decode(&user[0..4]);
+        let dst = crate::gpu::desc::Vsharp::decode(&user[4..8]);
+        let cst = crate::gpu::desc::Vsharp::decode(&user[8..12]);
+        let rd = |a: u64| (super::shadow::guest_mapped(a, 4) && !self.gpu_unlanded(a, 4) && readable(a, 4)).then(|| unsafe { std::ptr::read_unaligned(a as *const u32) });
+        let hx = |v: Option<u32>| v.map_or("?".to_string(), |x| format!("{x:#x}"));
+        format!("; memset dst {:#x} (stride {}, {} records) count {} n {} from {:#x} [{} {}]", dst.base, dst.stride, dst.num_records, hx(rd(cst.base)), hx(rd(cst.base + 4)), src.base, hx(rd(src.base)), hx(rd(src.base + 4)))
     }
 
     /// A dispatch of the title's block copy (`CS_MEMSET32`: dst[i] = src[i mod n] for i < count,
@@ -16706,7 +16865,7 @@ impl Run {
     /// watch (pending a look) and by the looks (pending a take), logged before a take whenever
     /// they changed, the first 300: when the marks a take later copies came.
     fn watch_marks_note(&mut self) {
-        if !TRACE_BUF_ON.load(Ordering::Relaxed) || self.stats.watch_marks_logged >= 300 {
+        if !TRACE_BUF_ON.load(Ordering::Relaxed) || self.stats.watch_marks_logged >= 300 || trace_watch_parts() & 2 == 0 {
             return;
         }
         let w = TRACE_BUF_WATCH.lock().clone();
@@ -16734,6 +16893,12 @@ impl Run {
     }
 
     fn take_op(&mut self, mut ranges: Vec<(u64, u64)>, at: u64) -> Result<(), String> {
+        if sim_take_us() > 0 {
+            let t = Tick::now();
+            while t.elapsed().as_nanos() < (sim_take_us() * 1000) as u128 {
+                std::hint::spin_loop();
+            }
+        }
         self.watch_marks_note();
         if AB_SKIP_TAKES.load(Ordering::Relaxed) == 1 {
             TAKES_SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -17040,9 +17205,11 @@ impl Run {
                     self.stats.take_watch_logged += 1;
                     // (The mirror against guest memory over the pages to be copied, once the GPU is
                     // past the work so far: whether the copy changes the GPU's bytes.)
-                    let (lo_a, hi_a) = (lo << 12, (hi + 1) << 12);
-                    let (cp, cu, cwds, cfirst) = self.k.sync().cmp_mirror_quiet(lo_a, hi_a - lo_a);
-                    crate::info!("native exec: watched buffer {b:#x}: before the copy, the mirror against guest memory there: {cu} of {cp} pages unlike ({cwds} dwords; {cfirst})");
+                    if trace_watch_parts() & 4 != 0 {
+                        let (lo_a, hi_a) = (lo << 12, (hi + 1) << 12);
+                        let (cp, cu, cwds, cfirst) = self.k.sync().cmp_mirror_quiet(lo_a, hi_a - lo_a);
+                        crate::info!("native exec: watched buffer {b:#x}: before the copy, the mirror against guest memory there: {cu} of {cp} pages unlike ({cwds} dwords; {cfirst})");
+                    }
                     crate::info!("native exec: watched buffer {b:#x}: take {} copies {} of its pages from guest memory at flip {} (+{:#x} to +{:#x}; never copied {}, marked written {}, the GPU's writes since the drain on {}, since the gather on {}, a DMA's on {})", self.stats.takes, c[0], self.flips, (lo << 12).saturating_sub(b), ((hi + 1) << 12).saturating_sub(b), c[1], c[2], c[3], c[4], c[5]);
                 }
             }
@@ -18823,7 +18990,7 @@ impl Run {
             }
         }
         let owner = first.map_or(255, |p| crate::engine::owner(p << 12) as u64);
-        self.drain_note = Some([site, n, gd, pend, dma, owner]);
+        self.drain_note = Some([site, n, gd, pend, dma, owner, first.unwrap_or(0)]);
     }
 
     /// `native syncups` (diagnosis): a gather point forced, the work so far submitted, and the
@@ -18857,6 +19024,10 @@ impl Run {
         // (One of 20 ms or more logged with its cause, the first 60: at the level's first frame a
         // take's drain took ~1 s, the title's reads of GPU results timing out meanwhile, run -014514.)
         if let Some(n) = self.drain_note.take() {
+            // (`DS_NATIVE_TURN_LOG` on: every drain, its first page with GPU results.)
+            if turn_log_on() {
+                crate::info!("native exec: turn log: a drain at flip {} for {} pages ({} with GPU results, {} not yet in guest memory, {} DMA-written), the first {:#x}, {:.1} ms", self.flips, n[1], n[2], n[3], n[4], n[6] << 12, t.elapsed().as_secs_f64() * 1e3);
+            }
             static LOGGED: AtomicU64 = AtomicU64::new(0);
             if t.elapsed() >= Duration::from_millis(20) && LOGGED.fetch_add(1, Ordering::Relaxed) < 60 {
                 let site = ["?", "a take's pages", "a snapshot's spans", "an upload"][n[0].min(3) as usize];
@@ -19112,6 +19283,25 @@ impl Run {
             Op::Dispatch(d) => {
                 self.seq += 1;
                 self.cur_queue = q;
+                if (d.prog.hash != CS_MEMSET32 || d.wb.iter().map(|w| w.1).sum::<u64>() >= 4096) && turn_log(d.prog.hash, self.flips) {
+                    let w: Vec<String> = d.wb.iter().map(|(a, n)| format!("{a:#x}+{n:#x}")).collect();
+                    let mut extra = String::new();
+                    if d.prog.hash == CS_MEMSET32 {
+                        for u in std::iter::once(&d.rec.pre.user).chain(d.batch.iter().map(|m| &m.0.user)) {
+                            extra.push_str(&self.memset_desc(u));
+                        }
+                    }
+                    crate::info!("native exec: turn of {:016x} at flip {} on queue {q:#x}: writes {}{extra}", d.prog.hash, self.flips, w.join(","));
+                    // (`DS_NATIVE_TURN_STATE=<hash>:<n>`: that program's first n turns from the
+                    // log's flip with the coherence state of its written ranges, a 64 KiB block at
+                    // a time, before its take.)
+                    if turn_state(d.prog.hash) {
+                        for &(a, n) in d.wb.iter() {
+                            let st = self.coh_state(a, n);
+                            crate::info!("native exec: turn state of {:016x} at flip {}: {a:#x}+{n:#x}: {st}", d.prog.hash, self.flips);
+                        }
+                    }
+                }
                 (self.k.want.seq, self.k.want.q) = (self.seq, q);
                 if let Some(n) = d.note.as_ref() {
                     let w: Vec<String> = n.iter().map(|(b, s)| format!("{b:#x}+{s:#x}")).collect();
@@ -19233,6 +19423,9 @@ impl Run {
                 if SLOT_TRACE_ON.load(Ordering::Relaxed) {
                     slot_page_note("a fill", 0, q, self.flips, addr, bytes);
                 }
+                if bytes >= 4096 && turn_log(0, self.flips) {
+                    crate::info!("native exec: turn of a DMA fill at flip {} on queue {q:#x}: writes {addr:#x}+{bytes:#x} with {value:#x}", self.flips);
+                }
                 self.pcopy_drop(addr, addr + bytes);
                 if alone() && SYNC_UPS.load(Ordering::Relaxed) && bytes > 0 {
                     self.gpu_dirty.add(addr >> 12, (addr + bytes + PAGE - 1) >> 12);
@@ -19248,6 +19441,9 @@ impl Run {
             Op::Copy { src, dst, bytes } => {
                 if SLOT_TRACE_ON.load(Ordering::Relaxed) {
                     slot_page_note("a copy", src, q, self.flips, dst, bytes);
+                }
+                if bytes >= 4096 && turn_log(0, self.flips) {
+                    crate::info!("native exec: turn of a DMA copy at flip {} on queue {q:#x}: writes {dst:#x}+{bytes:#x} from {src:#x}", self.flips);
                 }
                 self.pcopy_drop(dst, dst + bytes);
                 let wb = alone() && alone_wb_on();
@@ -24183,7 +24379,7 @@ impl Lister {
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer
         // ranges as it will read them, the mirror's first words now, beside the walk's guest
         // memory the trace logged: GPU-written inputs (a work list's count) seen from this side.)
-        if trace_read() && super::images::traced(d.prog.hash) && (trace_every() > 0 || self.img.title_flip >= super::images::trace_from()) && trace_every_due(self.img.title_flip) && self.stats.read_traces < trace_read_cap() {
+        if trace_read() && super::images::traced(d.prog.hash) && (trace_every() > 0 || self.img.title_flip >= super::images::trace_from()) && (trace_every_due(self.img.title_flip) || trace_all(d.prog.hash, true)) && self.stats.read_traces < trace_read_cap() {
             self.stats.read_traces += 1;
             let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
             trace_watch_arm(&ranges);
@@ -24319,7 +24515,7 @@ impl Lister {
         // them when it runs (the walk's, or a snapshot's where it copied them), floats where they
         // look like ones, and guest memory's words now where they differ: constants the program
         // computes from, seen from this side.)
-        if trace_read() && super::images::traced(d.prog.hash) && (trace_every() > 0 || self.img.title_flip >= super::images::trace_from()) && trace_every_due(self.img.title_flip) && self.stats.load_traces < trace_read_cap().max(400) {
+        if trace_read() && super::images::traced(d.prog.hash) && (trace_every() > 0 || self.img.title_flip >= super::images::trace_from()) && (trace_every_due(self.img.title_flip) || trace_all(d.prog.hash, false)) && self.stats.load_traces < trace_read_cap().max(400) {
             self.stats.load_traces += 1;
             let show = |w: u32| {
                 let f = f32::from_bits(w);

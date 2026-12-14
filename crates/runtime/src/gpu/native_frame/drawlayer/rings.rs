@@ -334,6 +334,12 @@ fn emit(flip: u64) {
     if SITE_LINES.fetch_add(1, Relaxed) < LINE_CAP {
         crate::info!("{}", sites_text(flip, &hits));
     }
+    // The feed (unit FW): the join's counters and the register answers since the last line.
+    let delta = super::feed::delta();
+    let (answered, unanswered) = super::answer::take_delta();
+    if delta.iter().any(|&count| count != 0) || answered != "-" || unanswered != "-" {
+        crate::info!("{}", super::feed::line_text(flip, &delta, &answered, &unanswered));
+    }
     let total = LOADER.total();
     if LOADER_PRINTED.swap(total, Relaxed) != total {
         crate::info!("{}", LOADER.text());

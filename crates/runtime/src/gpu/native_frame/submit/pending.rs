@@ -12,14 +12,17 @@
 //!   is named in the queue's skip list (`take_hist_full`), apart from the `history_full` count, so a wait on an address the
 //!   history could not record is not read as proven. Nothing is pruned.
 //!
-//! Cost. Per effect booked: one leaf lock and one push (per word of a deferred write). Per batch published: one leaf lock of the
-//! queue and a retain over its few pending effects. Per GPU read range: one relaxed load of a queue mask when nothing is pending
-//! (the usual case); else two compares per queue with pending effects and, only inside that queue's span (min and max address),
-//! an exact scan of its pending effects. A refused read pays one more scan of the overlapping lists (`lowest_blocked`) so that its
+//! Cost. Per effect booked: one leaf lock and address-ordered insertion for its dwords. Per batch published: one leaf lock of
+//! the queue and a retain over its pending effects. Per GPU read range: one acquire load of the queue mask when nothing is pending.
+//! Inside a writer's span, two binary bounds restrict work to overlapping words. A refused read checks overlapping lists again (`lowest_blocked`) so that its
 //! receipt names the lowest blocked word of every queue and where that blocked run ends. The list locks are leaves (taken under a queue lock by the
 //! booking side, never held while taking any other lock), so the check is safe under a recorder's or the image store's lock.
 
-use super::{Effect, MAX_QUEUES, Spine};
+use super::{Effect, MAX_QUEUES, Spine, Stop};
+use super::super::{
+    compute::GuestRange,
+    resource::{Access, Batch, Dependency, QueueOrder, Timeline},
+};
 use parking_lot::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -137,6 +140,14 @@ impl ReadRefusal {
     }
 }
 
+/// Pending effects are kept in address order. Dwords starting up to three
+/// bytes before a byte range can still intersect it.
+fn overlapping(list: &[PendEff], start: u64, end: u64) -> &[PendEff] {
+    let first = list.partition_point(|e| e.end <= start);
+    let count = list[first..].partition_point(|e| e.start < end);
+    &list[first..first + count]
+}
+
 struct GateRefusal {
     reason: &'static str,
     word: Option<BlockedWord>,
@@ -224,6 +235,24 @@ pub(super) fn cpu_ranges(e: &Effect) -> Vec<(u64, u64)> {
 }
 
 impl Pend {
+    pub(super) fn overlaps_words(&self, slot: usize, words: &[(u64, u32)]) -> bool {
+        if self.mask.load(Ordering::Acquire) & (1 << slot) == 0 {
+            return false;
+        }
+        let list = self.list[slot].lock();
+        words.iter().any(|&(addr, _)| !overlapping(&list, addr, addr.saturating_add(4)).is_empty())
+    }
+
+    pub(super) fn latest_overlap(&self, slot: usize, start: u64, end: u64) -> u64 {
+        if self.mask.load(Ordering::Acquire) & (1 << slot) == 0
+            || end <= self.lo[slot].load(Ordering::Acquire)
+            || start >= self.hi[slot].load(Ordering::Acquire)
+        {
+            return 0;
+        }
+        overlapping(&self.list[slot].lock(), start, end).iter().map(|e| e.batch).max().unwrap_or(0)
+    }
+
     /// An effect of `slot`'s batch `batch`, at position `effect` in it, that writes `ranges` when the batch is done.
     pub(super) fn note(&self, slot: usize, batch: u64, effect: usize, ranges: &[(u64, u64)], kind: CpuEffect) {
         if ranges.is_empty() {
@@ -232,7 +261,8 @@ impl Pend {
         let mut l = self.list[slot].lock();
         for &(start, end) in ranges {
             for word in (start..end).step_by(4) {
-                l.push(PendEff { start: word, end: word + 4, batch, effect, streamed: false, kind });
+                let index = l.partition_point(|e| e.start <= word);
+                l.insert(index, PendEff { start: word, end: word + 4, batch, effect, streamed: false, kind });
             }
             self.lo[slot].fetch_min(start, Ordering::Release);
             self.hi[slot].fetch_max(end, Ordering::Release);
@@ -249,7 +279,7 @@ impl Pend {
         let mask = self.mask.load(Ordering::Acquire);
         for slot in 0..MAX_QUEUES {
             if mask & (1 << slot) != 0 && hi > self.lo[slot].load(Ordering::Acquire) && lo < self.hi[slot].load(Ordering::Acquire)
-                && self.list[slot].lock().iter().any(|e| lo < e.end && e.start < hi)
+                && !overlapping(&self.list[slot].lock(), lo, hi).is_empty()
             { return false; }
         }
         cuts.lock().current(lo, hi, since)
@@ -264,8 +294,8 @@ impl Pend {
             self.lo[slot].store(u64::MAX, Ordering::Release);
             self.hi[slot].store(0, Ordering::Release);
         } else {
-            self.lo[slot].store(l.iter().map(|e| e.start).min().unwrap_or(u64::MAX), Ordering::Release);
-            self.hi[slot].store(l.iter().map(|e| e.end).max().unwrap_or(0), Ordering::Release);
+            self.lo[slot].store(l[0].start, Ordering::Release);
+            self.hi[slot].store(l[l.len() - 1].end, Ordering::Release);
         }
     }
 
@@ -274,9 +304,12 @@ impl Pend {
     /// the word and for the effects of this queue's earlier batches (or earlier in this one) to the same dword.
     pub(super) fn mark_streamed(&self, slot: usize, batch: u64, words: &[(u64, u32)]) {
         let mut l = self.list[slot].lock();
-        for e in l.iter_mut().filter(|e| e.batch <= batch) {
-            if words.iter().any(|&(a, _)| a <= e.start && e.end <= a.saturating_add(4)) {
-                e.streamed = true;
+        for &(addr, _) in words {
+            let first = l.partition_point(|e| e.start < addr);
+            for e in l[first..].iter_mut().take_while(|e| e.start == addr) {
+                if e.batch <= batch {
+                    e.streamed = true;
+                }
             }
         }
     }
@@ -308,6 +341,41 @@ fn note_refusal(reader: usize, writer: usize, start: u64, end: u64, e: PendEff) 
 }
 
 impl Spine {
+    /// The blocked lookup is evidence about one exact range, not its extent.
+    /// Resolve the current blocker and force the caller to repeat the full lookup.
+    pub(super) fn resolve_pending_word(&self, reader: Access, request: GuestRange, blocked: ReadRefusal) -> Result<Dependency, Stop> {
+        let end = request.base.checked_add(request.len).ok_or(Stop(GPU_READ_OF_PENDING_CP_EFFECT))?;
+        let slot = match reader {
+            Access::Gpu { op, .. } => match op.batch.timeline {
+                Timeline::Queue(slot) | Timeline::GraphicsSide(slot) => Some(slot),
+                Timeline::SparseBind => None,
+            },
+            Access::CpuRead { slot } | Access::CpuWrite { slot } => slot,
+        };
+        if request.base != blocked.start || end != blocked.end || slot != Some(blocked.reader) {
+            return Err(Stop(GPU_READ_OF_PENDING_CP_EFFECT));
+        }
+        let Some((word, _)) = self.lowest_blocked(blocked.reader, request.base, end) else {
+            return Ok(Dependency::Retry);
+        };
+        // A still-pending replacement is a new dependency. Reread the original
+        // range even if the word that produced the original refusal retired.
+        let writer = Batch { timeline: Timeline::Queue(word.writer), value: word.effect.batch };
+        if word.writer != blocked.reader && word.waited < writer.value {
+            return Err(Stop(GPU_READ_OF_PENDING_CP_EFFECT));
+        }
+        if let Access::Gpu { op, .. } = reader {
+            if op.batch.timeline != Timeline::Queue(blocked.reader) || self.open_value(blocked.reader) != op.batch.value {
+                return Ok(Dependency::Retry);
+            }
+        }
+        let access = Access::CpuRead { slot };
+        if self.phase(writer)? == super::super::resource::Phase::Completed {
+            return Ok(Dependency::Retry);
+        }
+        self.advance(writer, access)
+    }
+
     pub(crate) fn clip_cp_stamp(&self) -> u64 {
         self.pend.cuts.get_or_init(Default::default).lock().stamp
     }
@@ -375,7 +443,7 @@ impl Spine {
                 continue;
             }
             let l = p.list[w].lock();
-            for &e in l.iter().filter(|e| e.start < end && start < e.end) {
+            for &e in overlapping(&l, start, end) {
                 if let Some(mut word) = self.pend_blocked(reader, w, e) {
                     if w != reader {
                         word.waited = self.waited_a[reader][w].load(Ordering::Acquire);
@@ -409,7 +477,7 @@ impl Spine {
                 continue;
             }
             let Some(list) = self.pend.list[w].try_lock() else { return Err(GateRefusal::new("overlap_scan_busy")) };
-            for &effect in list.iter().filter(|e| e.start < end && start < e.end) {
+            for &effect in overlapping(&list, start, end) {
                 let Some(mut word) = self.pend_blocked(reader, w, effect) else { continue };
                 if w == reader || effect.kind != CpuEffect::ReleaseLabel {
                     if w != reader {
@@ -463,7 +531,7 @@ impl Spine {
             return None;
         }
         let l = p.list[w].lock();
-        l.iter().filter(|e| e.start < end && start < e.end).find_map(|&e| self.pend_blocked(reader, w, e))
+        overlapping(&l, start, end).iter().find_map(|&e| self.pend_blocked(reader, w, e))
     }
 
     /// The matching word when neither publication nor same-queue ordering covers it.

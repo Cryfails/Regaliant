@@ -1513,13 +1513,14 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             self.note_skip(name::RELEASE_MEM_ADDRESS_RESERVED_BITS);
         }
         let write = matches!(data_sel, 1..=4) && dst_ok && addr_ok;
+        let bytes = if data_sel == 1 { 4 } else { 8 };
         if let Some((s, slot)) = self.spine.clone() {
             // Lane S: the label, the clock stamp and the interrupt are effects of the queue's next batch, written by the
             // completion thread once the queue's timeline passes it. Counted here as the step 1 path counts them.
             let mut effects = Vec::new();
             let mut label = false;
             if write {
-                if !self.host.mapped(a, 8) {
+                if !self.host.mapped(a, bytes) {
                     self.note_skip(name::RELEASE_MEM_OUTSIDE_MEMORY);
                     return;
                 }
@@ -1577,7 +1578,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             return;
         }
         if write {
-            if !self.host.mapped(a, 8) {
+            if !self.host.mapped(a, bytes) {
                 self.note_skip(name::RELEASE_MEM_OUTSIDE_MEMORY);
                 return;
             }
@@ -1718,7 +1719,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             return Flow::Next;
         }
         let bytes = if wide { 8 } else { 4 };
-        if !self.host.mapped(a, 8) {
+        if !self.host.mapped(a, bytes) {
             self.skip_wait(a, name::WAIT_LABEL_UNREADABLE);
             return Flow::Next;
         }

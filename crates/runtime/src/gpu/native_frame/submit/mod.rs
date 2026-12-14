@@ -29,6 +29,7 @@ mod copy_deps;
 pub use copy_deps::CopyDependencyHistory;
 pub(super) use copy_deps::Cut as CopyDependencyCut;
 use copy_deps::Event as DepEvent;
+use super::resource::{Access, Batch as OrderBatch, Dependency, Operation, Phase, QueueOrder, Timeline};
 pub mod device;
 pub mod family;
 pub mod pending;
@@ -41,6 +42,10 @@ mod tests;
 mod bind_tests;
 #[cfg(test)]
 mod pending_tests;
+#[cfg(test)]
+pub(crate) use pending_tests::check_distinct_timelines;
+#[cfg(test)]
+pub(crate) use tests::run_queue_ordering_fixture;
 #[cfg(test)]
 mod wide_wait_tests;
 #[cfg(test)]
@@ -370,6 +375,7 @@ struct Q {
     pending: u64,
     submitted: u64,
     done: u64,
+    retired_order: waits::Predecessors,
     waited: WaitValues,
     /// Effects after a same-queue barrier can still belong to the very same batch.
     waited_effect: usize,
@@ -384,6 +390,7 @@ struct Q {
     /// The newest side value given out, and the newest submitted.
     side_last: u64,
     side_submitted: u64,
+    submitted_side_order: waits::Predecessors,
     /// (game submission index, last batch value at its end), in order, until the value is done.
     subs: VecDeque<(u64, u64)>,
     pending_subs: VecDeque<(u64, u64)>,
@@ -408,6 +415,7 @@ impl Q {
             pending: 0,
             submitted: 0,
             done: 0,
+            retired_order: waits::Predecessors::default(),
             waited: [0; MAX_QUEUES],
             waited_effect: 0,
             cpu_waits: Vec::new(),
@@ -416,6 +424,7 @@ impl Q {
             side_ring: [RingSlot::default(); RING],
             side_last: 0,
             side_submitted: 0,
+            submitted_side_order: waits::Predecessors::default(),
             subs: VecDeque::new(),
             pending_subs: VecDeque::new(),
             stopped: false,
@@ -567,6 +576,8 @@ pub struct Spine {
     bind_open_a: AtomicBool,
     /// The newest bind value that `vkQueueBindSparse` has been called for: a batch with `bind_wait` v is ready when this is at least v.
     bind_submitted_a: AtomicU64,
+    bind_order: Mutex<waits::Predecessors>,
+    order_edges: Mutex<()>,
     copy_dependencies: Option<Arc<CopyDependencyHistory>>,
 }
 
@@ -612,6 +623,8 @@ impl Spine {
             bind_form: Mutex::new(()),
             bind_open_a: AtomicBool::new(false),
             bind_submitted_a: AtomicU64::new(0),
+            bind_order: Mutex::new(waits::Predecessors::default()),
+            order_edges: Mutex::new(()),
             copy_dependencies,
         })
     }
@@ -667,8 +680,25 @@ impl Spine {
     /// submit, no CPU wait): what a queue's first use of an image another queue used last needs (L3). The open batch, if it holds
     /// work, closes first (it must not wait: only later work does), and the writer's queue is asked to submit if it has not.
     pub fn gpu_wait(&self, slot: usize, writer: usize, value: u64) -> Result<bool, Stop> {
+        self.record_game_wait(slot, writer, value, "gpu_wait")
+    }
+
+    fn record_game_wait(&self, slot: usize, writer: usize, value: u64, reason: &'static str) -> Result<bool, Stop> {
         if writer == slot || writer >= MAX_QUEUES || value == 0 {
             return Ok(false);
+        }
+        let source = OrderBatch { timeline: Timeline::Queue(writer), value };
+        let needs_check = self.submitted_a[writer].load(Ordering::Acquire) < value
+            && self.waited_a[slot][writer].load(Ordering::Acquire) < value;
+        let _edges = needs_check.then(|| self.order_edges.lock());
+        if needs_check {
+            let next = {
+                let q = self.q(slot);
+                q.last_value + 1 + u64::from(q.open.has_work())
+            };
+            if self.orders_batch(source, OrderBatch { timeline: Timeline::Queue(slot), value: next })? {
+                return Err(Stop(name::WAIT_CYCLE));
+            }
         }
         let mut q = self.q(slot);
         self.check(&q)?;
@@ -681,7 +711,7 @@ impl Spine {
             let receipt = self.reserve_copy_dependency();
             q.open.waits[writer] = q.open.waits[writer].max(value);
             if let Some(receipt) = receipt {
-                receipt.finish(DepEvent::Wait { slot, value: q.last_value + 1, writer, wait: q.open.waits[writer], reason: "gpu_wait" });
+                receipt.finish(DepEvent::Wait { slot, value: q.last_value + 1, writer, wait: q.open.waits[writer], reason });
             }
             if self.submitted_a[writer].load(Ordering::Acquire) < value {
                 self.request[writer].store(true, Ordering::Release);
@@ -902,7 +932,18 @@ impl Spine {
         let mut any = false;
         loop {
             let batches = self.submit_batches(slot, q)?;
-            let sides = self.submit_sides(slot, q)?;
+            let sides = if q.sides.is_empty() {
+                false
+            } else {
+                // At most one queued batch per side pool. Capture the actual
+                // dependencies before the accepted submissions leave the queue.
+                let queued: [Option<Side>; RING] = std::array::from_fn(|i| q.sides.get(i).copied());
+                let progress = self.submit_sides(slot, q)?;
+                for side in queued.into_iter().flatten().take_while(|s| s.value <= q.side_submitted) {
+                    q.submitted_side_order.side_batch(slot, &side);
+                }
+                progress
+            };
             if !(batches || sides) {
                 return Ok(any);
             }
@@ -1075,6 +1116,7 @@ impl Spine {
             binds::log_refused_batch_once(&batch);
             return Err(self.fail_stop(e, "vkQueueBindSparse", format_args!("")));
         }
+        self.bind_order.lock().bind_batch(&batch);
         self.bind_submitted_a.store(batch.value, Ordering::SeqCst);
         Ok(true)
     }
@@ -1206,9 +1248,7 @@ impl Spine {
     /// writes one of `words`: the CPU's write reaches memory when its batch is done, so a stream write of a later word to
     /// the same address could land before it and be undone. Such words keep the CPU effect (the stream does not write them).
     pub fn cpu_effect_over(&self, slot: usize, words: &[(u64, u32)]) -> bool {
-        let q = self.q(slot);
-        let over = |b: &Batch| b.effects.iter().any(|e| !matches!(e, Effect::Words { gpu: true, .. }) && words.iter().any(|&(a, _)| e.writes(a, a + 4)));
-        over(&q.open) || q.closed.iter().chain(&q.inflight).chain(q.publishing.iter().flat_map(|bs| bs.iter())).any(over)
+        self.pend.overlaps_words(slot, words)
     }
 
     /// Books words that the queue's command stream has just recorded (the open batch holds that command buffer): the
@@ -1739,26 +1779,37 @@ impl Spine {
             run
         };
         let mut acc = QStats::default();
-        let mut effects = 0u64;
-        for b in run.iter() {
-            effects += b.effects.len() as u64;
-            if b.effects.iter().any(Effect::end_of_pipe) {
-                // The proof: the queue's counter, read again, is at least the batch's value at every end-of-pipe write.
-                match self.backend.value(slot) {
-                    Ok(v) if v >= b.value => {}
-                    Ok(v) => {
+        if let Some(last_eop) = run.iter().rev().find(|b| b.effects.iter().any(Effect::end_of_pipe)) {
+            // One monotonic counter proof covers the whole prefix. If it
+            // regressed, no effect from this attempt may escape to the host.
+            match self.backend.value(slot) {
+                Ok(v) if v >= last_eop.value => {}
+                Ok(v) => {
+                    for b in run.iter().filter(|b| b.value > v) {
                         for e in b.effects.iter().filter(|e| e.end_of_pipe()) {
                             acc.label_before_complete += 1;
                             crate::error!("native_frame submit: label_before_complete: slot {slot} batch {} counter {v}: {e:?}", b.value);
                         }
                     }
-                    Err(e) => {
-                        self.fail(e, "vkGetSemaphoreCounterValue", format_args!(" slot={slot} timeline=game"));
-                        self.q(slot).publishing = None;
-                        return;
+                    let mut q = self.q(slot);
+                    q.publishing = None;
+                    let batches = Arc::into_inner(run).expect("publication owned by the queue and completion worker");
+                    for batch in batches.into_iter().rev() {
+                        q.inflight.push_front(batch);
                     }
+                    q.stats.add(&acc);
+                    return;
+                }
+                Err(e) => {
+                    self.fail(e, "vkGetSemaphoreCounterValue", format_args!(" slot={slot} timeline=game"));
+                    self.q(slot).publishing = None;
+                    return;
                 }
             }
+        }
+        let mut effects = 0u64;
+        for b in run.iter() {
+            effects += b.effects.len() as u64;
             for (i, e) in b.effects.iter().enumerate() {
                 self.run_effect(slot, b.value, e, b.rseqs.get(i).copied().unwrap_or(0), now, &mut acc);
             }
@@ -1766,6 +1817,9 @@ impl Spine {
         let last = run.last().map_or(0, |b| b.value);
         {
             let mut q = self.q(slot);
+            for batch in run.iter() {
+                q.retired_order.game_batch(slot, batch);
+            }
             q.done = q.done.max(last);
             // Pair with the blocked mask and the second readiness check in both submit paths.
             self.done_a[slot].fetch_max(q.done, Ordering::SeqCst);
@@ -1942,11 +1996,19 @@ impl Spine {
                 }
             }
         }
+        // A matching value from the first slot is insufficient when another
+        // slot can replace it. Let the actual producers retire and read again.
+        if p.mask.count_ones() > 1 || p.shader != 0 {
+            p.matching = None;
+        }
         p
     }
 
     /// A matching stream value already establishes the dependence, even while its label is being published.
     fn order_wait(&self, slot: usize, writer: BatchPoint, effect: usize) -> Result<(), Stop> {
+        if slot != writer.slot {
+            self.record_game_wait(slot, writer.slot, writer.value, "label")?;
+        }
         let mut q = self.q(slot);
         self.check(&q)?;
         let waited = q.waited[writer.slot];
@@ -1968,19 +2030,6 @@ impl Spine {
                 q = self.q(slot);
                 q.waited_effect = effect;
                 self.pend_waited_effect(slot, effect);
-            } else {
-                // Effects already recorded must signal before they can be depended on. Only later work waits.
-                if q.open.has_work() {
-                    self.close_open(slot, &mut q);
-                }
-                let receipt = self.reserve_copy_dependency();
-                q.open.waits[writer.slot] = writer.value;
-                if let Some(receipt) = receipt {
-                    receipt.finish(DepEvent::Wait { slot, value: q.last_value + 1, writer: writer.slot, wait: writer.value, reason: "label" });
-                }
-                if self.submitted_a[writer.slot].load(Ordering::Acquire) < writer.value {
-                    self.request[writer.slot].store(true, Ordering::Release);
-                }
             }
             q.waited[writer.slot] = writer.value;
             self.waited_a[slot][writer.slot].store(writer.value, Ordering::Release);
@@ -2025,29 +2074,35 @@ impl Spine {
         (w.value & bits == value && Self::meets(req, w.value, w.wide)).then_some(h.last_batch).flatten()
     }
 
-    fn met_after_read(&self, slot: usize, req: &WaitReq, value: u64, polled: bool, unguarded: bool) -> WaitEnd {
+    fn met_after_read(&self, slot: usize, req: &WaitReq, polled: bool, unguarded: bool) -> Option<WaitEnd> {
         let p = self.pending_for(req);
-        if let Some((writer, effect)) = p.matching {
-            return self.order_end(slot, writer, effect, unguarded);
-        }
-        // A pending nonmatching write cannot prove the value already in memory. Check the refusal book before
-        // trusting either an observed word or its historical writer, including a word observed during polling.
+        // A retired or pending matching write can only discharge an older
+        // refusal through the word book. The current read is after the check
+        // for pending publication, so it cannot reuse the earlier comparison.
         if req.func & 7 != 0 {
-            let newer = self.word_newer(req, 0);
+            let newer = self.word_newer(req, if p.matching.is_some() { p.rseq } else { 0 });
             if newer.any() {
                 self.q(slot).stats.t_word_unproven += 1;
-                return match self.order_after(slot, &newer) {
+                return Some(match self.order_after(slot, &newer) {
                     Ok(()) => WaitEnd::Timeout(name::WAIT_WORD_UNPROVEN),
                     Err(s) => WaitEnd::Failed(s),
-                };
+                });
             }
         }
-        if p.mask == 0 {
-            if let Some(writer) = self.history_batch(req, value) {
-                return self.order_end(slot, writer, 0, unguarded);
-            }
+        if let Some((writer, effect)) = p.matching {
+            return Some(self.order_end(slot, writer, effect, unguarded));
         }
-        WaitEnd::Met { polled }
+        if p.mask != 0 {
+            return None;
+        }
+        let value = self.read_wait_word(req);
+        if !req.matches_value(value) {
+            return None;
+        }
+        if let Some(writer) = self.history_batch(req, value) {
+            return Some(self.order_end(slot, writer, 0, unguarded));
+        }
+        Some(WaitEnd::Met { polled })
     }
 
     fn batch_writes(&self, point: BatchPoint, start: u64, end: u64) -> bool {
@@ -2081,25 +2136,14 @@ impl Spine {
 
     /// Holds the reader until every effect of its own queue that has not published yet and writes any byte of `[start, start + len)` (a label of an
     /// earlier RELEASE_MEM, WRITE_DATA words the stream did not take) has: a later write of the range by the reader (a DMA fill or copy) is then the
-    /// last one, as it is in the command stream. Returns at once, with one lock of the queue and a scan of its pending effects, when none overlaps.
+    /// last one, as it is in the command stream. A disjoint write never waits.
     pub fn before_cpu_write(&self, slot: usize, start: u64, len: u64) -> Result<(), Stop> {
         if len == 0 {
             return Ok(());
         }
         let end = start.saturating_add(len);
         let mut targets = [0; MAX_QUEUES];
-        {
-            let q = self.q(slot);
-            let over = |b: &Batch| b.effects.iter().any(|e| !matches!(e, Effect::Words { gpu: true, .. }) && e.writes(start, end));
-            for b in q.publishing.iter().flat_map(|bs| bs.iter()).chain(&q.inflight).chain(&q.closed) {
-                if over(b) {
-                    targets[slot] = targets[slot].max(b.value);
-                }
-            }
-            if over(&q.open) {
-                targets[slot] = q.last_value + 1;
-            }
-        }
+        targets[slot] = self.pend.latest_overlap(slot, start, end);
         self.await_published(slot, &targets)
     }
 
@@ -2112,6 +2156,11 @@ impl Spine {
         }
         self.q(slot).stats.cpu_read_waits += 1;
         self.flush(slot)?;
+        for (writer, &value) in targets.iter().enumerate() {
+            if value > self.submitted_a[writer].load(Ordering::Acquire) {
+                self.submission_ready(OrderBatch { timeline: Timeline::Queue(writer), value })?;
+            }
+        }
         let started = Instant::now();
         while !done() {
             if let Some(f) = self.fatal.get() {
@@ -2216,21 +2265,26 @@ impl Spine {
     /// An observed word that meets the compare but has a newer refused or unknown writer is `wait_word_unproven`.
     /// Later work is ordered after the refused or unknown writer's queue.
     pub fn wait_mem_for(&self, slot: usize, req: WaitReq, flag: Option<&AtomicBool>, unguarded: bool) -> WaitEnd {
+        if req.func & 7 == 0 {
+            self.q(slot).stats.met_now += 1;
+            return WaitEnd::Met { polled: false };
+        }
         let read = || self.read_wait_word(&req);
         if let Some(n) = waits::never_meets(req.func, req.wide, req.mask, req.reference) {
             self.q(slot).stats.t_compare += 1;
             return WaitEnd::Timeout(n);
         }
         let p = self.pending_for(&req);
-        if let Some((writer, effect)) = p.matching {
-            return self.order_end(slot, writer, effect, unguarded);
+        if p.matching.is_some() {
+            if let Some(end) = self.met_after_read(slot, &req, false, unguarded) {
+                return end;
+            }
         }
         if let Err(s) = self.before_cpu_read(slot, req.addr, req.byte_len()) {
             return WaitEnd::Failed(s);
         }
         let value = read();
-        if req.matches_value(value) {
-            let end = self.met_after_read(slot, &req, value, false, unguarded);
+        if req.matches_value(value) && let Some(end) = self.met_after_read(slot, &req, false, unguarded) {
             if matches!(end, WaitEnd::Met { .. }) {
                 self.q(slot).stats.met_now += 1;
             }
@@ -2253,6 +2307,7 @@ impl Spine {
         let mut next_report = start + self.cfg.report;
         let mut next_cycle = start + self.cfg.cycle_poll;
         let mut spins = 0u32;
+        let mut compare_current = false;
         let end = loop {
             if self.host.shutting_down() {
                 break WaitEnd::Shutdown;
@@ -2264,8 +2319,9 @@ impl Spine {
             if now >= next_scan {
                 next_scan = now + self.cfg.scan;
                 let p = self.pending_for(&req);
-                if let Some((writer, effect)) = p.matching {
-                    break self.order_end(slot, writer, effect, unguarded);
+                compare_current = p.mask == 0;
+                if p.matching.is_some() && let Some(end) = self.met_after_read(slot, &req, true, unguarded) {
+                    break end;
                 }
                 // Another queue holds a write to the word it has not submitted: ask it to.
                 for other in 0..MAX_QUEUES {
@@ -2304,9 +2360,13 @@ impl Spine {
                 if !p.publishing {
                     if let waits::Resolve::Fail(n) = waits::resolve(waits::Facts { cycle: cycle.is_some(), pending: p.mask != 0, newer }) {
                         let value = read();
-                        break if req.matches_value(value) {
-                            self.met_after_read(slot, &req, value, true, unguarded)
-                        } else if let Some(edges) = cycle {
+                        if req.matches_value(value) {
+                            if let Some(end) = self.met_after_read(slot, &req, true, unguarded) {
+                                break end;
+                            }
+                            continue;
+                        }
+                        break if let Some(edges) = cycle {
                             let evidence = edges.iter().enumerate().filter_map(|(i, edge)| {
                                 let WaitEdge { req, value, writers } = (*edge)?;
                                 Some(format!("{i}:[{:#x}]/{} value={value:#x} func={} ref={:#x} mask={:#x} writers={writers:#04x}",
@@ -2323,9 +2383,10 @@ impl Spine {
                     }
                 }
             }
-            let value = read();
-            if req.matches_value(value) {
-                break self.met_after_read(slot, &req, value, true, unguarded);
+            if compare_current && req.matches_value(read())
+                && let Some(end) = self.met_after_read(slot, &req, true, unguarded)
+            {
+                break end;
             }
             if spins < 200 {
                 self.host.pause(spins);
@@ -2387,10 +2448,364 @@ impl Spine {
 // The process's spine and the selector
 // ---------------------------------------------------------------------------------------------
 
+impl Spine {
+    pub(crate) fn descriptor_copy_dependency(
+        &self,
+        version: &super::resource::ResourceVersion,
+        bytes: super::compute::GuestRange,
+        reader: Operation,
+    ) -> Result<Dependency, Stop> {
+        let writer = copy_deps::descriptor_producer(version, bytes)?;
+        self.dependency(writer, Access::Gpu { op: reader, usage: super::issue::seam::Use::Read })
+    }
+
+    pub(crate) fn advance_descriptor_copy(
+        &self,
+        version: &super::resource::ResourceVersion,
+        bytes: super::compute::GuestRange,
+        reader: Operation,
+    ) -> Result<Dependency, Stop> {
+        let writer = copy_deps::descriptor_producer(version, bytes)?;
+        let read = Access::Gpu { op: reader, usage: super::issue::seam::Use::Read };
+        match self.dependency(writer, read) {
+            Ok(Dependency::Ready) => Ok(Dependency::Ready),
+            Ok(_) | Err(Stop(waits::UNORDERED)) if writer.batch != reader.batch => self.advance(writer.batch, read),
+            result => result,
+        }
+    }
+
+    /// Called after O seals the allocation and releases its lock. Advance
+    /// all exact last uses; O rechecks the seal and mapping before retirement.
+    pub(crate) fn advance_retirement(&self, sealed: &super::resource::Retirement) -> Result<bool, Stop> {
+        let mut complete = true;
+        for &batch in &sealed.last_uses {
+            if self.phase(batch)? != Phase::Completed {
+                let _progress = self.advance(batch, Access::CpuWrite { slot: None })?;
+                complete &= self.phase(batch)? == Phase::Completed;
+            }
+        }
+        if complete {
+            sealed.check(|batch| self.phase(batch).map_err(|stop| stop.0)).map_err(Stop)?;
+        }
+        Ok(complete)
+    }
+
+    /// Only the still-open recording can accept a new dependency. A caller
+    /// keeping an old operation across a split must retake its resource proofs.
+    fn current_order_reader(&self, batch: OrderBatch) -> Result<bool, Stop> {
+        let Timeline::Queue(slot) = batch.timeline else {
+            return Ok(false);
+        };
+        let q = self.qs.get(slot).ok_or(Stop(waits::MISSING_BATCH))?.lock();
+        self.check(&q)?;
+        Ok(!q.stopped && batch.value == q.last_value + 1)
+    }
+
+    fn predecessors(&self, batch: OrderBatch) -> Result<waits::Predecessors, Stop> {
+        match batch.timeline {
+            Timeline::Queue(slot) => {
+                let q = self.qs.get(slot).ok_or(Stop(waits::MISSING_BATCH))?.lock();
+                self.check(&q)?;
+                let mut edges = waits::Predecessors::default();
+                if batch.value >= q.done {
+                    edges = q.retired_order;
+                    for b in q.publishing.iter().flat_map(|bs| bs.iter()).chain(&q.inflight).chain(&q.closed) {
+                        if b.value > batch.value { break; }
+                        edges.game_batch(slot, b);
+                    }
+                    if batch.value == q.last_value + 1 {
+                        edges.game_batch(slot, &q.open);
+                    }
+                }
+                Ok(edges)
+            }
+            Timeline::GraphicsSide(slot) => {
+                let q = self.qs.get(slot).ok_or(Stop(waits::MISSING_BATCH))?.lock();
+                self.check(&q)?;
+                let mut edges = waits::Predecessors::default();
+                if batch.value >= q.side_submitted {
+                    edges = q.submitted_side_order;
+                    for side in q.sides.iter().take_while(|s| s.value <= batch.value) {
+                        edges.side_batch(slot, side);
+                    }
+                }
+                Ok(edges)
+            }
+            Timeline::SparseBind => {
+                let binds = self.binds.lock();
+                let mut edges = waits::Predecessors::default();
+                if batch.value >= self.bind_submitted_a.load(Ordering::Acquire) {
+                    edges = *self.bind_order.lock();
+                    if let Some(open) = binds.open.as_ref().filter(|open| open.value == batch.value) {
+                        edges.bind_batch(open);
+                    }
+                }
+                Ok(edges)
+            }
+        }
+    }
+
+    /// Follow actual waits, including those inherited from earlier batches on
+    /// the same timeline. No submission or completed counter supplies an edge.
+    fn orders_batch(&self, reader: OrderBatch, writer: OrderBatch) -> Result<bool, Stop> {
+        let mut seen = waits::Predecessors::default();
+        let mut pending = Vec::new();
+        let mut next = Some(reader);
+        while let Some(batch) = next {
+            if batch.timeline == writer.timeline && batch.value >= writer.value {
+                return Ok(true);
+            }
+            if !seen.covers(batch) {
+                seen.note(batch);
+                let edges = self.predecessors(batch)?;
+                if edges.covers(writer) {
+                    return Ok(true);
+                }
+                pending.extend(edges.batches().filter(|&b| !seen.covers(b)));
+            }
+            next = pending.pop();
+        }
+        Ok(false)
+    }
+
+    fn submission_ready(&self, batch: OrderBatch) -> Result<bool, Stop> {
+        if self.phase(batch)? != Phase::Recorded {
+            return Ok(true);
+        }
+        match batch.timeline {
+            Timeline::Queue(slot) | Timeline::GraphicsSide(slot) => {
+                // Closed work can move here. An open foreign recording must
+                // be closed by its owner at a packet boundary.
+                let mut q = self.q(slot);
+                self.check(&q)?;
+                if batch.timeline == Timeline::Queue(slot) && batch.value > q.last_value {
+                    self.request_flush(slot);
+                }
+                let submitted = self.submit_closed(slot, &mut q)?;
+                drop(q);
+                if submitted { self.retry_closed(); }
+            }
+            Timeline::SparseBind => self.submit_binds()?,
+        }
+        // An earlier batch may itself be held on a still-open reader. Wake
+        // just those producer readers rather than flushing unrelated work.
+        let mut seen = waits::Predecessors::default();
+        seen.note(batch);
+        let mut pending: Vec<_> = self.predecessors(batch)?.batches().collect();
+        while let Some(before) = pending.pop() {
+            if seen.covers(before) || self.phase(before)? != Phase::Recorded { continue; }
+            seen.note(before);
+            match before.timeline {
+                Timeline::Queue(slot) | Timeline::GraphicsSide(slot) => self.request_flush(slot),
+                Timeline::SparseBind => self.submit_binds()?,
+            }
+            pending.extend(self.predecessors(before)?.batches());
+        }
+        Ok(self.phase(batch)? != Phase::Recorded)
+    }
+
+    /// Add a wait for an explicitly selected resource version. A foreign
+    /// side batch is reached through the game batch it feeds, using the
+    /// backend's existing side-to-game semaphore bridge.
+    fn record_resource_wait(&self, writer: OrderBatch, reader: OrderBatch) -> Result<(), Stop> {
+        let Timeline::Queue(slot) = reader.timeline else {
+            return Err(Stop(waits::UNORDERED));
+        };
+        if !self.current_order_reader(reader)? {
+            return Ok(());
+        }
+        let producer = if let Timeline::GraphicsSide(source) = writer.timeline {
+            if source == slot {
+                return Err(Stop(waits::UNORDERED));
+            }
+            let q = self.q(source);
+            let bridge = if q.retired_order.covers(writer) {
+                q.done
+            } else if let Some(game) = q.publishing.iter().flat_map(|bs| bs.iter()).chain(&q.inflight).chain(&q.closed)
+                .find(|b| b.side_wait.is_some_and(|v| v >= writer.value))
+            {
+                game.value
+            } else if q.open.side_wait.is_some_and(|v| v >= writer.value) {
+                q.last_value + 1
+            } else {
+                return Err(Stop(waits::UNORDERED));
+            };
+            OrderBatch { timeline: Timeline::Queue(source), value: bridge }
+        } else {
+            writer
+        };
+        let next = {
+            let q = self.q(slot);
+            OrderBatch { value: reader.value + u64::from(q.open.has_work()), ..reader }
+        };
+        match producer.timeline {
+            Timeline::Queue(source) if source != slot => {
+                self.gpu_wait(slot, source, producer.value)?;
+            }
+            Timeline::SparseBind => {
+                let _edges = self.order_edges.lock();
+                if self.orders_batch(producer, next)? {
+                    return Err(Stop(name::WAIT_CYCLE));
+                }
+                let mut q = self.q(slot);
+                if q.open.has_work() { self.close_open(slot, &mut q); }
+                let receipt = self.reserve_copy_dependency();
+                let value = q.open.bind_wait.unwrap_or(0).max(producer.value);
+                q.open.bind_wait = Some(value);
+                if let Some(receipt) = receipt {
+                    receipt.finish(DepEvent::BindTarget { slot, value, after_game: q.submitted, after_side: q.side_submitted });
+                }
+            }
+            _ => return Err(Stop(waits::UNORDERED)),
+        }
+        Ok(())
+    }
+}
+
+impl QueueOrder for Spine {
+    fn phase(&self, batch: OrderBatch) -> Result<Phase, Stop> {
+        if let Some(f) = self.fatal() {
+            return Err(Stop(f));
+        }
+        if batch.value == 0 { return Err(Stop(waits::MISSING_BATCH)); }
+        let value = batch.value;
+        let (recorded, submitted, completed) = match batch.timeline {
+            Timeline::Queue(slot) => {
+                let published = self.done_a.get(slot).ok_or(Stop(waits::MISSING_BATCH))?.load(Ordering::Acquire);
+                if value <= published { return Ok(Phase::Completed); }
+                if value <= self.submitted_a[slot].load(Ordering::Acquire) { return Ok(Phase::Submitted); }
+                let q = self.qs.get(slot).ok_or(Stop(waits::MISSING_BATCH))?.lock();
+                self.check(&q)?;
+                (q.last_value + u64::from(q.open.has_work() || q.open.waits != [0; MAX_QUEUES]), q.submitted, q.done)
+            }
+            Timeline::GraphicsSide(slot) => {
+                let q = self.qs.get(slot).ok_or(Stop(waits::MISSING_BATCH))?.lock();
+                self.check(&q)?;
+                let (recorded, submitted) = (q.side_last, q.side_submitted);
+                drop(q);
+                let done = if value <= submitted {
+                    self.backend.side_value(slot).map_err(|e| self.fail_stop(e, "side timeline", format_args!(" slot={slot}")))?
+                } else { 0 };
+                (recorded, submitted, done)
+            }
+            Timeline::SparseBind => {
+                let recorded = self.binds.lock().last;
+                let submitted = self.bind_submitted_a.load(Ordering::Acquire);
+                let done = if value <= submitted {
+                    self.backend.bind_value().map_err(|e| self.fail_stop(e, "sparse bind timeline", format_args!("")))?
+                } else { 0 };
+                (recorded, submitted, done)
+            }
+        };
+        if value > recorded { Err(Stop(waits::MISSING_BATCH)) }
+        else if value > submitted { Ok(Phase::Recorded) }
+        else if value > completed { Ok(Phase::Submitted) }
+        else { Ok(Phase::Completed) }
+    }
+
+    fn dependency(&self, writer: Operation, reader: Access) -> Result<Dependency, Stop> {
+        let phase = self.phase(writer.batch)?;
+        match reader {
+            Access::Gpu { op, .. } => {
+                if op.batch == writer.batch {
+                    let before = |o: Operation| (o.at.submit, o.at.seq, o.ordinal);
+                    let same_command = (writer.at.submit, writer.at.seq) == (op.at.submit, op.at.seq);
+                    if writer.recording == op.recording && writer.at.queue == op.at.queue
+                        && (!same_command || writer.at.packet == op.at.packet) && before(writer) < before(op)
+                    {
+                        return Ok(Dependency::Ready);
+                    }
+                    return Err(Stop(waits::UNORDERED));
+                }
+                let current = self.current_order_reader(op.batch)?;
+                if !current {
+                    self.phase(op.batch)?;
+                }
+                let direct = match (op.batch.timeline, writer.batch.timeline) {
+                    (Timeline::Queue(slot), Timeline::Queue(source)) if current => self.waited_a[slot][source].load(Ordering::Acquire) >= writer.batch.value,
+                    _ => false,
+                };
+                if !direct && !self.orders_batch(op.batch, writer.batch)? {
+                    return Err(Stop(waits::UNORDERED));
+                }
+                if phase == Phase::Recorded && op.batch.timeline != writer.batch.timeline {
+                    return Ok(Dependency::Submit(writer.batch));
+                }
+                Ok(Dependency::Ready)
+            }
+            Access::CpuRead { slot } | Access::CpuWrite { slot } => {
+                // Readers attached to a game queue need its actual order. A
+                // standalone host hook supplies its producer via the sealed
+                // resource version and still waits for host publication.
+                if let Some(slot) = slot {
+                    let q = self.qs.get(slot).ok_or(Stop(waits::MISSING_BATCH))?.lock();
+                    let reader = OrderBatch { timeline: Timeline::Queue(slot), value: q.last_value + 1 };
+                    drop(q);
+                    if !self.orders_batch(reader, writer.batch)? {
+                        return Err(Stop(waits::UNORDERED));
+                    }
+                }
+                Ok(match phase {
+                    Phase::Recorded => Dependency::Submit(writer.batch),
+                    Phase::Submitted => Dependency::Wait(writer.batch),
+                    Phase::Completed => Dependency::Ready,
+                })
+            }
+        }
+    }
+
+    fn advance(&self, writer: OrderBatch, reader: Access) -> Result<Dependency, Stop> {
+        self.phase(writer)?;
+        if let Access::Gpu { op, .. } = reader {
+            if !self.current_order_reader(op.batch)? {
+                return Ok(Dependency::Retry);
+            }
+            if op.batch == writer || (op.batch.timeline == writer.timeline && writer.value > op.batch.value) {
+                return Err(Stop(name::WAIT_CYCLE));
+            }
+            if !self.orders_batch(op.batch, writer)? {
+                self.record_resource_wait(writer, op.batch)?;
+            }
+            if writer.timeline != op.batch.timeline && !self.submission_ready(writer)? {
+                return Ok(if self.current_order_reader(op.batch)? { Dependency::Submit(writer) } else { Dependency::Retry });
+            }
+            return Ok(Dependency::Retry);
+        }
+        let (Access::CpuRead { slot } | Access::CpuWrite { slot }) = reader else { unreachable!() };
+        if let Some(slot) = slot {
+            if writer.timeline == Timeline::Queue(slot) && self.phase(writer)? == Phase::Recorded {
+                self.flush(slot)?;
+            }
+        }
+        if !self.submission_ready(writer)? {
+            for precursor in self.predecessors(writer)?.batches() {
+                if self.orders_batch(precursor, writer)? {
+                    return Err(Stop(name::WAIT_CYCLE));
+                }
+            }
+            return Ok(Dependency::Submit(writer));
+        }
+        if self.phase(writer)? == Phase::Completed {
+            return Ok(Dependency::Retry);
+        }
+        // Only the completion worker publishes command effects.
+        let budget = self.cfg.scan.min(Duration::from_millis(2));
+        if let Timeline::Queue(slot) = writer.timeline {
+            self.wait_done_at(slot, writer.value, budget, super::flipstats::SITE_CPU_READ);
+        } else {
+            self.wait_wake(SITE_CPU_READ, super::flipstats::SITE_CPU_READ, budget);
+        }
+        Ok(if self.phase(writer)? == Phase::Completed { Dependency::Retry } else { Dependency::Wait(writer) })
+    }
+
+    fn pending_word(&self, reader: Access, request: super::compute::GuestRange, blocked: pending::ReadRefusal) -> Result<Dependency, Stop> {
+        self.resolve_pending_word(reader, request, blocked)
+    }
+}
+
 static GLOBAL: OnceLock<Result<Arc<Spine>, &'static str>> = OnceLock::new();
 
-/// The process's spine, built on first use with the Vulkan device (its completion thread started). Err: the stop name
-/// every reader reports (no device).
+/// The process's spine and its completion worker, built on first use.
 pub fn global() -> Result<Arc<Spine>, &'static str> {
     GLOBAL
         .get_or_init(|| {

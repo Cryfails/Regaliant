@@ -3,6 +3,76 @@
 //! spine feeds them facts it read.
 
 use super::{MAX_QUEUES, name};
+use super::super::resource::{Batch, Timeline};
+
+pub(super) const MISSING_BATCH: &str = "queue_dependency_missing_batch";
+pub(super) const UNORDERED: &str = "queue_dependency_unordered";
+
+/// One greatest predecessor per exact timeline. This can summarize an ordered
+/// prefix but cannot be used to prove anything about an earlier batch in it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Predecessors {
+    game: [u64; MAX_QUEUES],
+    side: [u64; MAX_QUEUES],
+    bind: u64,
+}
+
+impl Predecessors {
+    pub(super) fn note(&mut self, batch: Batch) {
+        let value = match batch.timeline {
+            Timeline::Queue(slot) => &mut self.game[slot],
+            Timeline::GraphicsSide(slot) => &mut self.side[slot],
+            Timeline::SparseBind => &mut self.bind,
+        };
+        *value = (*value).max(batch.value);
+    }
+
+    pub(super) fn covers(&self, batch: Batch) -> bool {
+        batch.value != 0 && match batch.timeline {
+            Timeline::Queue(slot) => self.game.get(slot).is_some_and(|&v| v >= batch.value),
+            Timeline::GraphicsSide(slot) => self.side.get(slot).is_some_and(|&v| v >= batch.value),
+            Timeline::SparseBind => self.bind >= batch.value,
+        }
+    }
+
+    pub(super) fn batches(self) -> impl Iterator<Item = Batch> {
+        self.game.into_iter().enumerate().map(|(slot, value)| Batch { timeline: Timeline::Queue(slot), value })
+            .chain(self.side.into_iter().enumerate().map(|(slot, value)| Batch { timeline: Timeline::GraphicsSide(slot), value }))
+            .chain(std::iter::once(Batch { timeline: Timeline::SparseBind, value: self.bind }))
+            .filter(|batch| batch.value != 0)
+    }
+
+    pub(super) fn game_waits(&mut self, waits: &super::WaitValues) {
+        for (old, &new) in self.game.iter_mut().zip(waits) {
+            *old = (*old).max(new);
+        }
+    }
+
+    pub(super) fn game_batch(&mut self, slot: usize, batch: &super::Batch) {
+        self.game_waits(&batch.waits);
+        if let Some(value) = batch.side_wait {
+            self.note(Batch { timeline: Timeline::GraphicsSide(slot), value });
+        }
+        if let Some(value) = batch.bind_wait {
+            self.note(Batch { timeline: Timeline::SparseBind, value });
+        }
+    }
+
+    pub(super) fn side_batch(&mut self, slot: usize, side: &super::Side) {
+        self.game_waits(&side.waits);
+        self.note(Batch { timeline: Timeline::Queue(slot), value: side.after });
+        if let Some(value) = side.bind_wait {
+            self.note(Batch { timeline: Timeline::SparseBind, value });
+        }
+    }
+
+    pub(super) fn bind_batch(&mut self, bind: &super::binds::BindBatch) {
+        self.game_waits(&bind.waits);
+        for (old, &new) in self.side.iter_mut().zip(&bind.side_waits) {
+            *old = (*old).max(new);
+        }
+    }
+}
 
 /// The name of a compare that no value of the word can ever meet, or None when some value can (func 0 always meets).
 ///

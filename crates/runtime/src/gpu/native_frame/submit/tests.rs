@@ -364,6 +364,12 @@ fn submit_label_before_complete_counts_a_write_ahead_of_the_counter() {
     r.fake.script.lock().extend([5, 0]);
     r.step();
     assert_eq!(r.stats(g).label_before_complete, 2, "the label and the interrupt are both end-of-pipe writes");
+    assert_eq!(r.host.rd32(A), 0);
+    assert_eq!(r.host.eops.load(Ordering::Acquire), 0);
+    assert_eq!(r.spine.done_value(g), 0);
+    r.finish_all();
+    assert_eq!(r.host.rd32(A), 1);
+    assert_eq!(r.host.eops.load(Ordering::Acquire), 1);
 }
 
 #[test]
@@ -894,9 +900,14 @@ fn submit_wait_on_a_shader_written_word_ends_when_the_batch_has_published_it() {
     r.spine.open_cmd(c).unwrap();
     r.spine.set_shader_writes(Box::new(move |addr, _| if addr == A { vec![(c, 1)] } else { vec![] }));
     let host = r.host.clone();
+    let spine = r.spine.clone();
+    let fake = r.fake.clone();
     let writer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(20));
+        spine.end_submission(c, 1, true).unwrap();
         host.wr32(A, 1);
+        fake.complete(c, 1);
+        spine.step(Instant::now());
     });
     assert_eq!(r.spine.wait_mem(g, eq_req(A, 1), None), WaitEnd::Met { polled: true });
     writer.join().unwrap();
@@ -1148,7 +1159,7 @@ fn submit_history_cannot_prove_a_word_if_a_newer_writer_was_refused() {
     assert_eq!(r.spine.wait_mem(c, req, None), WaitEnd::Ordered);
     book.note(A, A + 4, r.spine.next_rseq(), g);
     assert_eq!(r.spine.wait_mem(c, req, None), WaitEnd::Timeout(name::WAIT_WORD_UNPROVEN));
-    assert_eq!(r.spine.met_after_read(c, &req, 2, true, false), WaitEnd::Timeout(name::WAIT_WORD_UNPROVEN));
+    assert_eq!(r.spine.met_after_read(c, &req, true, false), Some(WaitEnd::Timeout(name::WAIT_WORD_UNPROVEN)));
     assert_eq!(r.stats(c).t_word_unproven, 2);
 }
 
@@ -1355,6 +1366,107 @@ fn release(addr: u64, data: u64, data_sel: u32, int_sel: u32, ctx: u32) -> Vec<u
 
 fn cat(parts: &[Vec<u32>]) -> Vec<u32> {
     parts.iter().flatten().copied().collect()
+}
+
+#[test]
+fn submit_narrow_label_and_wait_at_the_end_of_the_mapping() {
+    use crate::gpu::native_frame::name as packet_name;
+
+    let rig = Rig::new();
+    let mut r = RRig::on(&rig, "gpu-gfx", GFX);
+    let last_word = r.next + 4092;
+    r.host.set_limits(r.next + 4096, r.next + 4096);
+    r.submit(&cat(&[
+        release(last_word, 9, 1, 0, 0),
+        wait_eq(last_word, 9),
+    ]));
+    assert_eq!(r.reader.skips.count(packet_name::RELEASE_MEM_OUTSIDE_MEMORY), 0);
+    assert_eq!(r.reader.skips.count(packet_name::WAIT_LABEL_UNREADABLE), 0);
+    assert!(r.reader.stops.is_empty(), "{:?}", r.reader.stops);
+    assert_eq!(r.host.rd32(last_word), 0);
+    rig.finish_all();
+    assert_eq!(r.host.rd32(last_word), 9);
+}
+
+pub(crate) fn run_queue_ordering_fixture() {
+    use crate::gpu::native_frame::{compute::{At, GuestRange}, issue::seam::Use};
+
+    let r = Rig::new();
+    let (graphics, compute) = (r.gfx(), r.cs(56));
+    let s = &r.spine;
+    let op = |slot, value, queue, seq| Operation {
+        at: At { queue, seq, submit: 1, packet: 0 },
+        batch: OrderBatch { timeline: Timeline::Queue(slot), value },
+        recording: value,
+        ordinal: 0,
+    };
+    let gpu = |op| Access::Gpu { op, usage: Use::Read };
+    let cpu = Access::CpuRead { slot: Some(compute) };
+
+    // The descriptor reader records before its producer is submitted.
+    s.open_cmd(graphics).unwrap();
+    let copy = op(graphics, 1, GFX, 14);
+    let consumer = op(compute, 1, 56, 512);
+    let next_on_graphics = op(graphics, 1, GFX, 15);
+    assert_eq!(s.dependency(copy, gpu(next_on_graphics)), Ok(Dependency::Ready));
+    assert_eq!(s.dependency(next_on_graphics, gpu(copy)), Err(Stop(waits::UNORDERED)));
+    s.open_cmd(compute).unwrap();
+    let copied_bytes = GuestRange { base: A, len: 720 };
+    let disjoint = B;
+    assert!(s.after_recorded(graphics, label(disjoint, 3)).unwrap());
+    assert!(s.after_recorded(graphics, label(A + 256, 4)).unwrap());
+    let always = WaitReq { func: 0, ..eq_req(A + 256, 5) };
+    assert_eq!(s.wait_mem(compute, always, None), WaitEnd::Met { polled: false });
+    assert_eq!(s.phase(copy.batch), Ok(Phase::Recorded));
+    assert_eq!(s.dependency(copy, gpu(consumer)), Err(Stop(waits::UNORDERED)));
+    assert_eq!(s.advance(copy.batch, gpu(consumer)), Ok(Dependency::Retry), "the consumer's earlier commands keep their original batch");
+    let consumer = op(compute, 2, 56, 512);
+    assert_eq!(s.dependency(copy, gpu(consumer)), Ok(Dependency::Submit(copy.batch)));
+    assert_eq!(s.dependency(copy, cpu), Ok(Dependency::Submit(copy.batch)));
+    assert_eq!(s.before_cpu_write(graphics, A, 256), Ok(()));
+    assert!(s.gpu_read_cp_window(compute, A, A + 256, || None::<()>).is_ok());
+    let blocked = s.gpu_read_cp_window(compute, A, A + 720, || None::<()>).unwrap_err();
+    assert_eq!(blocked.extent(), (256, 4, 460));
+    let wrong = GuestRange { len: 256, ..copied_bytes };
+    assert_eq!(s.pending_word(cpu, wrong, blocked), Err(Stop(pending::GPU_READ_OF_PENDING_CP_EFFECT)));
+    assert_eq!(s.pending_word(cpu, copied_bytes, blocked), Ok(Dependency::Submit(copy.batch)));
+    s.open_cmd(compute).unwrap();
+    s.release(compute, vec![label(A + 256, 9)]).unwrap();
+    s.flush(compute).unwrap();
+    assert_eq!(r.fake.submitted(), vec![(compute, vec![1])]);
+    s.poll_request(graphics).unwrap();
+    assert_eq!(s.phase(copy.batch), Ok(Phase::Submitted));
+    assert_eq!(s.dependency(copy, gpu(consumer)), Ok(Dependency::Ready));
+    assert!(r.fake.wait_items.lock().iter().any(|&(slot, value, waits)| slot == compute && value == 2 && waits[graphics] == 1));
+    r.fake.complete(compute, 2);
+    r.step();
+    assert_eq!(r.host.rd32(A + 256), 0, "the consumer's CPU write cannot publish ahead of the producer");
+    r.fake.complete(graphics, 1);
+    r.step();
+    assert_eq!(r.host.rd32(A + 256), 9);
+    assert_eq!(r.host.rd32(disjoint), 3);
+    assert_eq!(s.pending_word(cpu, copied_bytes, blocked), Ok(Dependency::Retry));
+    assert!(s.gpu_read_cp_window(compute, A, A + 720, || None::<()>).is_ok());
+
+    // Completed GPU work supplies no retroactive wait to an unrelated queue.
+    let unrelated = r.cs(64);
+    s.open_cmd(unrelated).unwrap();
+    assert_eq!(s.dependency(copy, gpu(op(unrelated, 1, 64, 363))), Err(Stop(waits::UNORDERED)));
+    assert_eq!(s.phase(OrderBatch { value: 12, ..copy.batch }), Err(Stop(waits::MISSING_BATCH)));
+
+    // The order96 handoff was already covered by its recorded wait.
+    s.open_cmd(graphics).unwrap();
+    let handoff = op(graphics, 2, GFX, 2064);
+    assert_eq!(s.gpu_wait(unrelated, graphics, 2), Ok(true));
+    assert_eq!(s.dependency(handoff, gpu(op(unrelated, 2, 64, 363))), Ok(Dependency::Submit(handoff.batch)));
+    s.poll_request(graphics).unwrap();
+    assert_eq!(s.dependency(handoff, gpu(op(unrelated, 2, 64, 363))), Ok(Dependency::Ready));
+
+    let next_graphics = s.open_value(graphics);
+    let next_compute = s.open_value(compute);
+    s.gpu_wait(graphics, compute, next_compute).unwrap();
+    assert_eq!(s.gpu_wait(compute, graphics, next_graphics), Err(Stop(name::WAIT_CYCLE)));
+    assert_eq!(s.q(compute).open.waits[graphics], 0);
 }
 
 struct RRig {

@@ -1,9 +1,54 @@
 //! Opt-in submission receipt for a selected live copy probe read. Never supplies a dependency to the engine.
 
 use super::super::compute::{At, GuestRange};
+use super::super::issue::seam::Use;
+use super::super::resource::{Backing, Content, Coverage, Operation, Producer, Resource, ResourceVersion, Store, WriteDeclaration, checked_end};
 use super::{MAX_QUEUES, Side, SubmitItem, WaitValues};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
+
+pub(super) const COPY_UNPROVEN: &str = "descriptor_copy_unproven";
+
+/// The resource history supplies the pinned current version and its real
+/// receipt. Only byte coverage from that copy can order a descriptor read.
+/// Mapping, alias and blocker checks remain with the caller's visibility gate.
+pub(super) fn descriptor_producer(
+    version: &ResourceVersion,
+    bytes: GuestRange,
+) -> Result<Operation, super::Stop> {
+    let Producer::Gpu { write, .. } = &version.producer else {
+        return Err(super::Stop(COPY_UNPROVEN));
+    };
+    check_copy_piece(version, write.declaration(), write.store(), write.backing(), bytes)
+}
+
+fn check_copy_piece(
+    version: &ResourceVersion,
+    declaration: &WriteDeclaration,
+    store: &Store,
+    backing: Backing,
+    bytes: GuestRange,
+) -> Result<Operation, super::Stop> {
+    let covers = |range: GuestRange| {
+        range.base <= bytes.base && checked_end(bytes).ok().zip(checked_end(range).ok()).is_some_and(|(read, end)| read <= end)
+    };
+    let copied = match store.overwrite {
+        Coverage::Whole => store.region.bytes,
+        Coverage::Bytes(range) => range,
+        _ => return Err(super::Stop(COPY_UNPROVEN)),
+    };
+    if !matches!(declaration.usage, Use::TransferDst | Use::Write)
+        || !matches!(version.region.resource, Resource::Buffer(_) | Resource::Metadata(_))
+        || store.origin.is_none() || version.origin != store.origin
+        || declaration.reach.resource != store.region.resource || store.region.resource != version.region.resource
+        || store.content != Content::Plain || version.content != Content::Plain
+        || !covers(declaration.reach.bytes) || !covers(version.region.bytes) || !covers(store.region.bytes) || !covers(copied)
+        || version.backing.clip(bytes).ok().zip(backing.clip(bytes).ok()).is_none_or(|(current, recorded)| current != recorded)
+    {
+        return Err(super::Stop(COPY_UNPROVEN));
+    }
+    Ok(declaration.op)
+}
 
 const CAPACITY: usize = 1024;
 const READS_PER_PACKET: u8 = 3;
@@ -499,6 +544,45 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_deps_descriptor_piece_requires_full_byte_coverage_and_current_backing() {
+        use crate::gpu::native_frame::{
+            issue::seam::{BufRef, RangeMark},
+            resource::{Batch, Region, Storage, Timeline, VersionId},
+        };
+        use ash::vk::{self, Handle};
+
+        let bytes = GuestRange { base: 0x1000, len: 720 };
+        let region = Region {
+            resource: Resource::Buffer(BufRef { buffer: vk::Buffer::from_raw(1), offset: 0, len: bytes.len }),
+            bytes, rect: None, z: None, samples: None,
+        };
+        let backing = Backing {
+            allocation: 1,
+            storage: Storage::Owned { bytes, offset: 0, lifetime: 1 },
+            mark: RangeMark { touched: 0, image: 0, cp: 0, map: 0, copies: 0 },
+            watch: 0,
+        };
+        let version = ResourceVersion {
+            id: VersionId(2), region, backing, producer: Producer::Host { event: 1 },
+            content: Content::Plain, origin: Some(VersionId(1)),
+        };
+        let op = Operation {
+            at: At { queue: crate::gpu::GFX, submit: 1, seq: 14, packet: 0 },
+            batch: Batch { timeline: Timeline::Queue(0), value: 1 },
+            recording: 1,
+            ordinal: 0,
+        };
+        let declaration = WriteDeclaration { op, output: 0, usage: Use::Write, reach: region, load: Coverage::None, overwrite: Coverage::Whole };
+        let store = Store { region, overwrite: Coverage::Bytes(bytes), content: Content::Plain, origin: version.origin };
+        assert_eq!(check_copy_piece(&version, &declaration, &store, backing, bytes), Ok(op));
+        let short = Store { overwrite: Coverage::Bytes(GuestRange { len: 716, ..bytes }), ..store };
+        assert_eq!(check_copy_piece(&version, &declaration, &short, backing, bytes), Err(super::super::Stop(COPY_UNPROVEN)));
+        let remapped = Backing { allocation: 2, ..backing };
+        assert_eq!(check_copy_piece(&version, &declaration, &store, remapped, bytes), Err(super::super::Stop(COPY_UNPROVEN)));
+        assert_eq!(descriptor_producer(&version, bytes), Err(super::super::Stop(COPY_UNPROVEN)));
+    }
 
     const QUEUE: QueueId = QueueId {
         family: Some(0),

@@ -3,7 +3,7 @@ use super::*;
 use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff, RowKey};
 use super::super::issue::allwhy::what_if::{Outcome, wifimg as w};
 use super::super::resource::{
-    Access, Backing, ClearValue, Content, DepthImport, DepthRoute, ImageLayout, Region, Resource,
+    Access, Backing, Content, DepthImport, DepthRoute, ImageLayout, Region, Resource,
     ResourceHistory, ResourceVersion, checked_end,
 };
 
@@ -17,6 +17,7 @@ pub(super) mod depth_lend;
 pub(super) mod msaaimg;
 #[path = "plane_msaa.rs"]
 pub(in crate::gpu::native_frame) mod plane_msaa;
+pub(in crate::gpu::native_frame) use planes::DepthArrayRestore;
 
 impl ImageLayout {
     /// Check one native 2D subresource in the coordinates used by history.
@@ -64,6 +65,17 @@ impl ImageLayout {
         }
         Ok(())
     }
+
+    /// The backing envelope of a complete mip in one non-volume layer.
+    pub(super) fn native_layer_bytes(&self, level: u32, layer: u32) -> Option<GuestRange> {
+        let (offset, len) = if self.samples == 1 {
+            self.layout.level_bytes(level)?
+        } else {
+            (0, self.layout.slice_size)
+        };
+        let base = self.plane.base.checked_add(self.stride.checked_mul(u64::from(layer))?)?;
+        Some(GuestRange { base: base.checked_add(offset)?, len })
+    }
 }
 
 /// D supplies the current backing from H and the actual recorder/device
@@ -92,11 +104,28 @@ impl DepthImport for NativeDepthImport<'_> {
         if self.history.identity(destination)? != destination_id {
             return Err(name::TARGET_DEPTH_LAYOUT_CHANGED);
         }
-        self.history.layout(destination_id, destination.aspect)?.check_native_region(region)?;
+        let registered = self.history.layout(destination_id, destination.aspect)?;
+        registered.check_native_region(region)?;
+        if !target.same_plane_layout(registered) {
+            return Err(name::TARGET_DEPTH_LAYOUT_CHANGED);
+        }
         select_depth_route(
             current.region, current.content, current.origin.is_some(), source_layout, target, region,
             access, self.unrestricted_depth, self.graphics, self.offer,
         )
+    }
+}
+
+impl ImageLayout {
+    fn same_plane_layout(&self, other: &Self) -> bool {
+        self.format == other.format && self.aspect == other.aspect && self.extent == other.extent
+            && self.layers == other.layers && self.samples == other.samples && self.stride == other.stride
+            && self.plane == other.plane && self.metadata == other.metadata
+            && self.layout.sw == other.layout.sw && self.layout.mips.len() == other.layout.mips.len()
+            && self.layout.mips.iter().zip(&other.layout.mips).all(|(a, b)| {
+                (a.texel_w, a.texel_h, a.pitch, a.padded_height, a.offset, a.tail)
+                    == (b.texel_w, b.texel_h, b.pitch, b.padded_height, b.offset, b.tail)
+            })
     }
 }
 
@@ -116,6 +145,7 @@ pub(in crate::gpu::native_frame) fn select_depth_route(
     let span_shape = |s: Span| (s.lo, s.first, s.count);
     let all_samples = u64::MAX >> (64 - target.samples);
     if source_layout.samples != target.samples || source_layout.extent != target.extent
+        || source_layout.stride != target.stride
         || span_shape(span) != span_shape(dst_span) || source.rect != region.rect
         || source.samples.unwrap_or(all_samples) != region.samples.unwrap_or(all_samples)
         || source.bytes.len != region.bytes.len
@@ -159,15 +189,7 @@ pub(in crate::gpu::native_frame) fn select_depth_route(
     if !plane_msaa::pair_listed(plane, target.format, surface.format) {
         return Err(layout_error);
     }
-    if graphics && match (plane, content) {
-        (DsPlane::Depth, Content::Clear(ClearValue::Depth(bits)))
-            if matches!(target.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT) =>
-        {
-            bits == 0 || (f32::MIN_POSITIVE..=1.0).contains(&f32::from_bits(bits))
-        }
-        (DsPlane::Stencil, Content::Clear(ClearValue::Stencil(_))) => true,
-        _ => false,
-    } {
+    if graphics && depth_restore::import_clear(target.format, plane, surface.format, content).is_some() {
         return Ok(DepthRoute::Render);
     }
     if plane == DsPlane::Depth && target.format != vk::Format::D16_UNORM && !unrestricted_depth {
@@ -473,6 +495,10 @@ impl PlaneLayout {
             trace_storage_gap(plane, base, gap, colour, self.htile);
             return Err(plane.storage_error());
         }
+        self.colour_source_layout(plane, base, colour)
+    }
+
+    fn colour_source_layout(self, plane: DsPlane, base: u64, colour: &Entry) -> Result<(), &'static str> {
         let native = colour.layout.as_ref().map_err(|r| r.name())?;
         if native.repack || colour.volume {
             return Err(plane.layout_error());
@@ -491,14 +517,14 @@ impl PlaneLayout {
 
     /// `colour_source` for a depth plane HTILE backs (depth-only layout, one sample) that the bind clears before use
     /// (`planes.rs::whole_depth_clear`): the colour image's texels are overwritten by that clear, so the
-    /// storage proof does not owe their HTILE. Every other fact `colour_source` proves is asked unchanged: the colour image is not
-    /// compressed, holds the plane's own range, stride, swizzle mode, size, format class and sample count, and the clear names
-    /// every layer of the plane (a layer it leaves out keeps the colour bytes, which no HTILE here describes).
+    /// storage proof does not owe their old texels or their compression state.
+    /// The old range, stride, shape and sample count still have to match.
+    /// A clear that leaves any layer untouched goes through ordinary import.
     pub(super) fn colour_source_cleared(self, plane: DsPlane, base: u64, colour: &Entry, clear: (u32, u32)) -> Result<(), &'static str> {
         if plane != DsPlane::Depth || self.samples != 1 || clear != (0, self.layers) || !self.htile.is_some_and(|h| !h.stencil) {
             return Err(plane.storage_error());
         }
-        Self { htile: None, ..self }.colour_source(plane, base, colour)
+        Self { htile: None, ..self }.colour_source_layout(plane, base, colour)
     }
 
     fn meta_plane(self) -> Option<Self> {

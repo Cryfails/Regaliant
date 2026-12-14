@@ -10,8 +10,8 @@
 //!   take). `G` = native work wrote `p`, or was booked to write it (unrun ranges and images), or raised a write of unknown extent, in
 //!   the frames `last(p)..m-1` (what `Host::device_wrote` and `device_wrote_unknown` told the host).
 //!   - C and not G: the player writes frame m's saved bytes of `p` (the game CPU's write: a plain store into the game's page).
-//!   - C and G: not written; the page is named `carry_page_gpu_written` (reads over it are refused through the save-hole path). The
-//!     save cannot say which write came last, and its bytes may be the old core's GPU output.
+//!   - C and G: the frame block is withheld and the page is named `carry_page_gpu_written`. A recorded submission
+//!     version can restore intervals outside the known native and saved device writes. The host applies it at its START.
 //!   - not C, not G, saved bytes differ from `last(p)`'s: not written; named `carry_page_changed_unlisted` (nothing the save lists or
 //!     the engine did explains it).
 //!   - not C and G: native's own result stands, no name. Not C, not G, bytes equal: nothing.
@@ -36,9 +36,12 @@
 
 #![allow(dead_code)] // the player (piece rplay) is the caller
 
-use super::host::ReplayHost;
+use super::host::{REWRITE, ReplayHost};
+use crate::gpu::native_frame::compute::GuestRange;
 use crate::gpu::native_frame::file_host::{BLOCK_BYTES, Save};
-use crate::gpu::native_frame::issue::arena::{CARRY_PAGE_CHANGED_UNLISTED, CARRY_PAGE_GPU_WRITTEN, RangeSet};
+use crate::gpu::native_frame::issue::arena::{
+    CARRY_PAGE_CHANGED_UNLISTED, CARRY_PAGE_GPU_WRITTEN, RangeSet, non_resident_of, save_hole_besides_of,
+};
 use crate::gpu::native_frame::trace;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -84,23 +87,23 @@ pub(crate) fn source(bucket: usize, describe: impl FnOnce() -> String) {
     }
 }
 
-/// What the engine's work wrote in one frame: the 4 KiB pages its told ranges meet, and whether it raised a write of unknown extent
+/// Exact ranges written or booked in one frame, and whether a writer had unknown extent
 /// (`ReplayHost::take_written`).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Written {
-    pub pages: RangeSet,
+    pub ranges: RangeSet,
     pub unknown: bool,
 }
 
 impl Written {
     /// What the host kept since its last take.
     pub fn take(host: &ReplayHost) -> Written {
-        let (pages, unknown) = host.take_written();
+        let (ranges, unknown) = host.take_written();
         if probing() {
             let [bounded, unbounded, ranged, arena, lost] = std::mem::take(&mut *SOURCES.lock());
             crate::info!("LR SOURCES frame={} unknown={unknown} bounded={bounded} unbounded={unbounded} ranged={ranged} arena={arena} lost={lost}", host.frame());
         }
-        Written { pages, unknown }
+        Written { ranges, unknown }
     }
 }
 
@@ -123,6 +126,8 @@ pub(crate) struct Plan {
     pub words: Vec<(u64, Vec<u8>)>,
     /// Mixed-page portions, grouped by verified direct record so a held image can veto the entire group.
     rebuilt: Vec<Vec<(u64, Vec<u8>)>>,
+    /// Bytes eligible for a scheduled CPU version on a mixed page, keyed by page.
+    mixed: BTreeMap<u64, RangeSet>,
     /// The pages named, (name, page address), in address order.
     pub holes: Vec<(&'static str, u64)>,
     /// What was named, by name: one per page for the hole names, one per block for a block the save lists and cannot give.
@@ -233,12 +238,45 @@ struct Job {
     pages: Vec<(usize, Act, u64)>,
 }
 
+struct MixedEvidence<'a> {
+    pages: HashSet<u64>,
+    /// Frame k's saved device-write footprint, frames 0 to the planned one. None: the save has no footprint for it.
+    saved_writes: Vec<Arc<Option<Vec<(u64, u64)>>>>,
+    native: &'a [Written],
+}
+
+impl MixedEvidence<'_> {
+    fn eligible(&self, first: usize, frame: usize, r: GuestRange) -> RangeSet {
+        let mut allowed = RangeSet::default();
+        let end = r.base + r.len;
+        allowed.add(r.base, end);
+        for (index, saved) in self.saved_writes.iter().enumerate().take(frame + 1).skip(first) {
+            let Some(saved) = (**saved).as_ref() else { return RangeSet::default() };
+            let start = saved.partition_point(|&(_, hi)| hi <= r.base);
+            for &(lo, hi) in saved[start..].iter().take_while(|&&(lo, _)| lo < end) {
+                allowed.remove(lo, hi);
+            }
+            if let Some(native) = self.native.get(index).filter(|_| index < frame) {
+                if native.unknown {
+                    return RangeSet::default();
+                }
+                for (lo, hi) in native.ranges.pieces(r.base, end) {
+                    allowed.remove(lo, hi);
+                }
+            }
+        }
+        allowed
+    }
+}
+
 /// The carry of one save: every frame's block list and `cpuw` list, read once, and the player's own record of what it put where.
 pub(crate) struct Carry {
     save: Arc<Save>,
     lists: Vec<Arc<HashMap<u64, u64>>>,
     cpuw: Vec<CpuW>,
     blocks: BTreeMap<u64, Held>,
+    /// Each frame's saved device-write footprint, read on first use (a mixed page needs frames `last(p)..=m` again at every later frame).
+    gpuw: Vec<Option<Arc<Option<Vec<(u64, u64)>>>>>,
     /// The next frame to plan (frame 0 is the player's own load: the blocks of its list are held with `last` = 0).
     next: usize,
 }
@@ -273,7 +311,8 @@ impl Carry {
                 }
             }
         }
-        Ok(Carry { save, lists, cpuw, blocks, next: 1 })
+        let gpuw = vec![None; frames];
+        Ok(Carry { save, lists, cpuw, blocks, gpuw, next: 1 })
     }
 
     /// The frames the save has.
@@ -387,8 +426,22 @@ impl Carry {
             }
             jobs.push(Job { addr, hash, pages });
         }
+        let mut evidence = MixedEvidence { pages: HashSet::new(), saved_writes: Vec::new(), native: written };
+        if jobs.iter().any(|j| j.pages.iter().any(|&(_, act, _)| act == Act::HoleGpuWritten)) {
+            if let Some(versions) = self.save.cpu_versions(m)? {
+                evidence.pages.extend(versions.iter().map(|v| v.page));
+                if !evidence.pages.is_empty() {
+                    for k in 0..=m {
+                        if self.gpuw[k].is_none() {
+                            self.gpuw[k] = Some(Arc::new(self.save.gpu_writes(k)?));
+                        }
+                        evidence.saved_writes.push(self.gpuw[k].clone().expect("just read"));
+                    }
+                }
+            }
+        }
         for chunk in jobs.chunks(CHUNK) {
-            if let Some(stop) = self.do_chunk(m, chunk, &mut plan, &mut holed) {
+            if let Some(stop) = self.do_chunk(m, chunk, &evidence, &mut plan, &mut holed) {
                 plan.stop = Some(stop);
                 plan.ms = t0.elapsed().as_secs_f64() * 1e3;
                 return Ok(plan);
@@ -435,7 +488,7 @@ impl Carry {
                     holed.entry(page).or_insert(CARRY_PAGE_GPU_WRITTEN);
                     if budget > 0 && r.kind == trace::KIND_SUBMISSION_BUFFER && r.queue == crate::gpu::GFX && at == start {
                         budget -= 1;
-                        let booked = (l..m).rev().find(|&k| written[k].pages.overlaps(page, page + PAGE));
+                        let booked = (l..m).rev().find(|&k| written[k].ranges.overlaps(page, page + PAGE));
                         let unknown = (l..m).rev().find(|&k| written[k].unknown);
                         let cpu = (l..=m).rev().find(|&k| self.c_of(k, k, page));
                         crate::info!("LR DIRECT frame={m} record={index} start={start:#x} end={end:#x} last={l} booked={booked:?} unknown={unknown:?} cpu={cpu:?}");
@@ -443,7 +496,7 @@ impl Carry {
                     if eligible {
                         // The writer's own interval and the submission's interval have ambiguous ordering.
                         // Demand a complete CPU interval strictly between the last known write and this submission.
-                        let last = (l..m).rev().find(|&k| written[k].pages.overlaps(page, page + PAGE));
+                        let last = (l..m).rev().find(|&k| written[k].ranges.overlaps(page, page + PAGE));
                         if let Some(g) = last.filter(|&g| {
                             !written[l..m].iter().any(|w| w.unknown)
                                 && (l..=m).all(|k| self.cpu_pages_known(k))
@@ -534,7 +587,7 @@ impl Carry {
     }
 
     /// The pages of up to `CHUNK` held blocks: the versions they need inflated on worker threads, then each page decided.
-    fn do_chunk(&mut self, m: usize, chunk: &[Job], plan: &mut Plan, holed: &mut BTreeMap<u64, &'static str>) -> Option<Stop> {
+    fn do_chunk(&mut self, m: usize, chunk: &[Job], evidence: &MixedEvidence<'_>, plan: &mut Plan, holed: &mut BTreeMap<u64, &'static str>) -> Option<Stop> {
         // Which versions are needed: frame m's of a block with a page to write or to compare against another hash, and the other hash's.
         let mut want: Vec<u64> = Vec::new();
         let mut index: HashMap<u64, usize> = HashMap::new();
@@ -576,6 +629,19 @@ impl Carry {
                     }
                     Act::HoleGpuWritten => {
                         holed.entry(p).or_insert(CARRY_PAGE_GPU_WRITTEN);
+                        let end = blk.len.saturating_sub(i as u64 * PAGE).min(PAGE) + p;
+                        let page = GuestRange { base: p, len: end - p };
+                        let first = blk.last[i] as usize;
+                        if evidence.pages.contains(&p)
+                            && save_hole_besides_of(&self.save.meta.holes[m], page, REWRITE).is_none()
+                            && !non_resident_of(&self.save.meta.nonres[m], page)
+                            && !(first..=m).any(|k| self.save.meta.mapchg[k].iter().any(|&(_, lo, hi)| lo < end && p < hi))
+                        {
+                            let allowed = evidence.eligible(first, m, page);
+                            if allowed.len() != 0 {
+                                plan.mixed.insert(p, allowed);
+                            }
+                        }
                     }
                     Act::Nothing => {}
                     Act::Compare if was == j.hash => blk.last[i] = m as u32,
@@ -672,9 +738,17 @@ impl Carry {
                 restored += 1;
             }
         }
-        // The host answers for frame m, with the named pages.
+        // The host applies the clipped versions at their recorded STARTs. Held image bytes remain protected.
         let extra: Vec<(String, u64)> = plan.holes.iter().map(|&(n, p)| (n.to_string(), p)).collect();
-        env.host.set_frame(m, extra).map_err(guest)?;
+        let mut mixed = plan.mixed.clone();
+        mixed.retain(|&p, allowed| {
+            let first = merged.partition_point(|&(_, end)| end <= p);
+            for &(start, end) in merged[first..].iter().take_while(|&&(start, _)| start < p + PAGE) {
+                allowed.remove(start, end);
+            }
+            allowed.len() != 0
+        });
+        env.host.set_frame_with_mixed(m, extra, mixed).map_err(guest)?;
         let mut counts = plan.counts.clone();
         if under_image > 0 {
             counts.insert(CPU_WRITE_UNDER_IMAGE, under_image);
@@ -693,7 +767,7 @@ impl Carry {
 
 /// G of page `p` for the frames `from..m`: the engine's work wrote it, was booked to, or raised a write of unknown extent.
 fn g_of(written: &[Written], from: usize, m: usize, p: u64) -> bool {
-    (from..m).any(|j| written[j].unknown || written[j].pages.overlaps(p, p + PAGE))
+    (from..m).any(|j| written[j].unknown || written[j].ranges.overlaps(p, p + PAGE))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -784,13 +858,13 @@ mod tests {
     fn wrote(pages: &[u64]) -> Written {
         let mut w = Written::default();
         for &p in pages {
-            w.pages.add(p, p + PAGE);
+            w.ranges.add(p, p + PAGE);
         }
         w
     }
 
     fn unknown() -> Written {
-        Written { pages: RangeSet::default(), unknown: true }
+        Written { ranges: RangeSet::default(), unknown: true }
     }
 
     fn okcpu(pages: &[u64]) -> Option<(Vec<u64>, u32)> {
@@ -882,12 +956,115 @@ mod tests {
         let mut c = Carry::new(save).unwrap();
         let p = c.plan(1, &[wrote(&[pg(A, 5) + 8])]).unwrap();
         assert!(p.write.is_empty(), "{:?}", writes(&p));
+        assert!(p.mixed.is_empty(), "an old save cannot prove CPU intervals");
         assert_eq!(p.holes, vec![(CARRY_PAGE_GPU_WRITTEN, pg(A, 5))]);
         assert_eq!(p.counts.get(CARRY_PAGE_GPU_WRITTEN), Some(&1));
         // Frame 2: nothing wrote it again and no CPU list of frame 2 names it, but frame 1's does and last(p) is still frame 0: still C, still G.
         let p = c.plan(2, &[wrote(&[pg(A, 5)]), none()]).unwrap();
         assert!(p.write.is_empty());
         assert_eq!(p.holes, vec![(CARRY_PAGE_GPU_WRITTEN, pg(A, 5))], "a named page stays named");
+        done(dir);
+    }
+
+    #[test]
+    fn mixed_resources_restore_parameters_before_release_and_keep_native_bytes_through_copy() {
+        use crate::gpu::native_frame::effects::LabelBook;
+        use crate::gpu::native_frame::reader::Reader;
+        use crate::gpu::native_frame::savefmt::{CpuVer, write_cpuv, write_gpuw_ranges};
+
+        // Words and packet layouts from the joined diagnosis. The test supplies the write
+        // evidence missing from that capture and uses stand-in source and destination buffers.
+        let parameters = A + 0x830;
+        let label = parameters + 8;
+        let neighbor = A + 0x880;
+        let copies = [0xb4_u32, 0xb4, 0, 0];
+        let release = [0xc0064900, 0x528, 0x40010000, label as u32, (label >> 32) as u32, 1, 0, 0];
+        let wait = [0xc0053c00, 0x15, label as u32, (label >> 32) as u32, 1, u32::MAX, 0x190];
+        let parameter_range = GuestRange { base: parameters, len: 16 };
+        let neighbor_range = GuestRange { base: neighbor, len: 4 };
+        let frames = [frame(vec![(A, base(7, &[]))]), frame(vec![(A, base(7, &[(0, 9)]))])];
+        let (save, dir) = fake_save("mixed-resource", &frames, &[okcpu(&[]), okcpu(&[A])]);
+        drop(save);
+        let mut first = CpuVer { page: A, first_sub: 0, last_sub: 0, bytes: vec![0x55; PAGE as usize] };
+        for (i, word) in copies.iter().enumerate() {
+            let off = (parameters - A) as usize + 4 * i;
+            first.bytes[off..off + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut second = first.clone();
+        second.first_sub = 1;
+        second.last_sub = 2;
+        second.bytes[(neighbor - A) as usize..(neighbor - A) as usize + 4].fill(0xaa);
+        // A later CPU version contains the pre-release bytes for this word.
+        // It must never undo the release while the wait depends on it.
+        write_cpuv(&dir, 1, &[first, second]).unwrap();
+        write_gpuw_ranges(&dir, 0, &[(neighbor, neighbor + 4)]).unwrap();
+        write_gpuw_ranges(&dir, 1, &[]).unwrap();
+        let meta_path = dir.join("meta.txt");
+        let mut meta = std::fs::read_to_string(&meta_path).unwrap();
+        meta.push_str("frame.1.cpuv=cpuv-1.bin versions=2\nframe.0.gpuw=gpuw-0.ranges ranges=1 bytes=4\nframe.1.gpuw=gpuw-1.ranges ranges=0 bytes=0\n");
+        std::fs::write(meta_path, meta).unwrap();
+        let save = Arc::new(Save::open(&dir).unwrap());
+        let versions = save.cpu_versions(1).unwrap().unwrap();
+
+        let mut carry = Carry::new(save.clone()).unwrap();
+        let unknown_plan = carry.plan(1, &[unknown()]).unwrap();
+        assert_eq!(unknown_plan.holes, [(CARRY_PAGE_GPU_WRITTEN, A)]);
+        assert!(unknown_plan.mixed.is_empty(), "a saved footprint cannot narrow an unknown native writer");
+
+        for neighbor_value in [0x1122_3344, 0xfedc_ba98] {
+            let mem = Arc::new(SparseHost::new());
+            let host = Arc::new(ReplayHost::over(mem.clone(), save.clone(), 0).unwrap());
+            host.set_recording(true);
+            host.wr32(neighbor, neighbor_value);
+            let native = [Written::take(&host)];
+            assert_eq!(native[0].ranges.ranges(), [(neighbor, neighbor + 4)]);
+            let mut carry = Carry::new(save.clone()).unwrap();
+            let plan = carry.plan(1, &native).unwrap();
+            assert_eq!(plan.holes, [(CARRY_PAGE_GPU_WRITTEN, A)]);
+            assert!(plan.write.is_empty());
+            carry.apply(&plan, &Env { mem: &FakeMem::default(), host: &host, held: &[], note: &|_, _| {}, device_wrote_calls: 0 }).unwrap();
+            assert_eq!(host.save_hole(parameter_range), Some(CARRY_PAGE_GPU_WRITTEN));
+            host.watch_versions(&versions, Some(&[]), &native);
+            let store = |addr, bytes: &[u8]| {
+                assert_eq!(bytes.len() % 4, 0);
+                for (i, word) in bytes.chunks_exact(4).enumerate() {
+                    mem.wr32(addr + 4 * i as u64, u32::from_le_bytes(word.try_into().unwrap()));
+                }
+                true
+            };
+            host.before_submission(0, false, &[]);
+            assert!(host.install_version(&versions[0], None, store));
+            assert_eq!(host.save_hole(parameter_range), None);
+            assert_eq!(std::array::from_fn::<_, 4, _>(|i| host.rd32(parameters + 4 * i as u64)), copies);
+
+            for (i, word) in release.into_iter().chain(wait).enumerate() {
+                mem.wr32(D + 4 * i as u64, word);
+            }
+            let mut reader = Reader::new("mixed resource", crate::gpu::GFX, false, host.clone(), Arc::new(LabelBook::default()));
+            reader.run(D, release.len() as u32);
+            assert_eq!(reader.counts.release_mem, 1);
+            assert_eq!(host.rd32(label), 1);
+
+            host.before_submission(1, false, &[]);
+            assert!(host.install_version(&versions[1], Some(&versions[0]), store));
+            reader.run(D + 4 * release.len() as u64, wait.len() as u32);
+            assert_eq!(reader.counts.waits, 1);
+            assert!(reader.stops.is_empty() && reader.skips.is_empty(), "{:?}", reader.skips);
+            assert_eq!(host.save_hole(parameter_range), None);
+            assert_eq!(std::array::from_fn::<_, 4, _>(|i| host.rd32(parameters + 4 * i as u64)), [0xb4, 0xb4, 1, 0]);
+
+            let source = D + PAGE;
+            let expected: Vec<u32> = (0..0xb4_u32).map(|i| i.wrapping_mul(0x1234_5678)).collect();
+            for (i, word) in expected.iter().enumerate() {
+                mem.wr32(source + 4 * i as u64, *word);
+            }
+            let words = host.rd32(parameters).min(host.rd32(parameters + 4));
+            host.copy(B, source, 4 * u64::from(words));
+            let copied: Vec<_> = (0..u64::from(words)).map(|i| host.rd32(B + 4 * i)).collect();
+            assert_eq!(copied, expected);
+            assert_eq!(host.rd32(neighbor), neighbor_value);
+            assert_eq!(host.save_hole(neighbor_range), Some(CARRY_PAGE_GPU_WRITTEN));
+        }
         done(dir);
     }
 

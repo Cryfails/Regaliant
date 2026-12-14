@@ -110,9 +110,9 @@ pub(in crate::gpu::native_frame) mod command_probe {
     }
 }
 
-/// The page the engine's writes are told in and the carry names (the save's `cpuw` page).
+/// The page the save uses for CPU versions and carry diagnostics.
 const PAGE: u64 = 4096;
-const REWRITE: &str = "cpu_rewrote_between_reads";
+pub(super) const REWRITE: &str = "cpu_rewrote_between_reads";
 
 /// A hole name as a `&'static str`: each distinct name is kept once for the life of the process (the names are the save's hole kinds and the
 /// carry's, a handful, never one per hole).
@@ -213,6 +213,7 @@ impl SaveFacts {
 struct Current {
     frame: usize,
     facts: SaveFacts,
+    mixed: BTreeMap<u64, RangeSet>,
 }
 
 // Enabled for saved replay only. Remember recent refusals on the thread that made the
@@ -309,6 +310,7 @@ enum Installed {
     Pending,
     /// Stable byte offsets [0, prefix) and [suffix, PAGE) through this START inclusive.
     Through { last: u32, prefix: u16, suffix: u16 },
+    Mixed { writable: RangeSet, ready: RangeSet, through: Option<u32> },
     Vetoed,
 }
 
@@ -319,8 +321,23 @@ impl Noted {
                 if let Some(probe) = &mut self.probe {
                     probe.reject(page, reason, Some((start, end)));
                 }
-                *v = Installed::Vetoed;
+                if let Installed::Mixed { writable, ready, .. } = v {
+                    writable.remove(start, end);
+                    if reason != "host_store" {
+                        // A booking or held image is not a completed store.
+                        ready.remove(start, end);
+                    }
+                } else {
+                    *v = Installed::Vetoed;
+                }
             }
+        }
+    }
+
+    fn record(&mut self, start: u64, end: u64) {
+        match self.ranges.last_mut() {
+            Some(last) if last.1 == start => last.1 = end,
+            _ => self.ranges.push((start, end)),
         }
     }
 }
@@ -362,7 +379,7 @@ impl ReplayHost {
         Ok(ReplayHost {
             inner,
             save,
-            cur: RwLock::new(Current { frame, facts }),
+            cur: RwLock::new(Current { frame, facts, mixed: BTreeMap::new() }),
             flips: AtomicU64::new(0),
             eops: AtomicU64::new(0),
             recording: AtomicBool::new(false),
@@ -379,6 +396,10 @@ impl ReplayHost {
     /// each `(name, page base)`), its GPU-image bases, its non-resident spans and its display, swapped as one (a Host call sees the old
     /// frame's facts or the new one's whole). Called between frames, with the queues idle; the flip and interrupt counts go on.
     pub fn set_frame(&self, frame: usize, extra_holes: Vec<(String, u64)>) -> Result<(), String> {
+        self.set_frame_with_mixed(frame, extra_holes, BTreeMap::new())
+    }
+
+    pub(super) fn set_frame_with_mixed(&self, frame: usize, extra_holes: Vec<(String, u64)>, mixed: BTreeMap<u64, RangeSet>) -> Result<(), String> {
         if frame >= self.save.meta.frames || frame >= self.save.meta.flip.len() || frame >= self.save.meta.display.len() {
             return Err(format!("save has no frame {frame} (frames={})", self.save.meta.frames));
         }
@@ -390,7 +411,7 @@ impl ReplayHost {
         n.versions.clear();
         n.probe = self.probing_versions.then(Box::default);
         drop(n);
-        *self.cur.write() = Current { frame, facts };
+        *self.cur.write() = Current { frame, facts, mixed };
         Ok(())
     }
 
@@ -425,6 +446,14 @@ impl ReplayHost {
             }
             let r = GuestRange { base: page, len: PAGE };
             let end = page + PAGE;
+            if let Some(writable) = cur.mixed.get(&page) {
+                n.versions.insert(page, Installed::Mixed {
+                    writable: writable.clone(),
+                    ready: RangeSet::default(),
+                    through: None,
+                });
+                continue;
+            }
             let rejected = if cur.facts.save_hole(r) != Some(REWRITE) {
                 Some("first_hole_is_not_cpu_rewrite")
             } else if let Some(hole) = cur.facts.save_hole_besides(r, REWRITE) {
@@ -433,7 +462,7 @@ impl ReplayHost {
                 Some("non_resident")
             } else if non_resident_of(gpu, r) {
                 Some("saved_gpu_write")
-            } else if previous.iter().any(|w| w.pages.overlaps(page, end)) {
+            } else if previous.iter().any(|w| w.ranges.overlaps(page, end)) {
                 Some("earlier_native_write")
             } else if self.save.meta.mapchg[cur.frame].iter().any(|&(_, s, e)| s < end && page < e) {
                 Some("saved_mapping_change")
@@ -468,6 +497,7 @@ impl ReplayHost {
         let page = r.base & !(PAGE - 1);
         let through = match n.versions.get(&page) {
             Some(Installed::Through { last, .. }) => Some(*last),
+            Some(Installed::Mixed { through, .. }) => *through,
             _ => None,
         };
         let (why, witness) = probe.rejected.get(&page).copied().unwrap_or(("no_eligible_version", None));
@@ -572,14 +602,17 @@ impl ReplayHost {
 
     /// Called only after the player stored all bytes, before the first applicable intake.
     pub(super) fn installed(&self, v: &CpuVer, previous: Option<&CpuVer>) {
-        let mut n = self.noted.lock();
+        Self::record_install(&mut self.noted.lock(), v, previous);
+    }
+
+    fn record_install(n: &mut Noted, v: &CpuVer, previous: Option<&CpuVer>) {
         let blocked = n.blocked;
         if n.sub != v.first_sub as usize {
             return;
         }
         let Some(state) = n.versions.get_mut(&v.page) else { return };
         if !blocked {
-            if !matches!(state, Installed::Vetoed) {
+            if matches!(state, Installed::Pending | Installed::Through { .. }) {
                 *state = Installed::Through { last: v.last_sub, prefix: PAGE as u16, suffix: 0 };
             }
             return;
@@ -600,9 +633,71 @@ impl ReplayHost {
         *last = v.last_sub;
     }
 
+    /// Store due versions through this method so only authorized bytes reach guest memory.
+    /// The caller has settled the older queues, or reported their blocked state.
+    pub(super) fn install_version(&self, v: &CpuVer, previous: Option<&CpuVer>, mut write: impl FnMut(u64, &[u8]) -> bool) -> bool {
+        let mut n = self.noted.lock();
+        if n.sub != v.first_sub as usize {
+            return true;
+        }
+        let blocked = n.blocked;
+        match n.versions.get_mut(&v.page) {
+            Some(Installed::Mixed { writable, ready, through }) => {
+                if blocked {
+                    let Some(old) = previous.filter(|old| old.page == v.page
+                        && Some(old.last_sub) == *through && old.last_sub.checked_add(1) == Some(v.first_sub))
+                    else {
+                        *through = None;
+                        return true;
+                    };
+                    for (start, end) in writable.spans() {
+                        let offset = (start - v.page) as usize;
+                        let len = (end - start) as usize;
+                        // Older queues can still read these bytes. Only the bytes shared by both
+                        // versions can remain available until their waits settle.
+                        let changed = old.bytes[offset..offset + len].iter().zip(&v.bytes[offset..offset + len])
+                            .map(|(before, after)| before != after);
+                        let mut first = None;
+                        for (i, differs) in changed.chain(std::iter::once(false)).enumerate() {
+                            if differs {
+                                first.get_or_insert(start + i as u64);
+                            } else if let Some(lo) = first.take() {
+                                ready.remove(lo, start + i as u64);
+                            }
+                        }
+                    }
+                } else {
+                    *through = None;
+                    for (start, end) in writable.spans() {
+                        if !write(start, &v.bytes[(start - v.page) as usize..(end - v.page) as usize]) {
+                            return false;
+                        }
+                        ready.add(start, end);
+                    }
+                }
+                *through = Some(v.last_sub);
+                true
+            }
+            Some(Installed::Pending | Installed::Through { .. }) => {
+                // The whole-page store a page with no mixed evidence has always had. It does not change.
+                if !write(v.page, &v.bytes) {
+                    return false;
+                }
+                Self::record_install(&mut n, v, previous);
+                true
+            }
+            _ => true,
+        }
+    }
+
     fn veto_store(&self, addr: u64, bytes: u64) {
-        if self.watching.load(Ordering::Acquire) {
-            self.noted.lock().veto(addr, addr.saturating_add(bytes), "host_store");
+        if bytes != 0 && self.device_writes_wanted() {
+            let end = addr.saturating_add(bytes);
+            let mut n = self.noted.lock();
+            n.veto(addr, end, "host_store");
+            if self.recording.load(Ordering::Relaxed) {
+                n.record(addr, end);
+            }
         }
     }
 
@@ -616,15 +711,15 @@ impl ReplayHost {
         self.recording.store(on, Ordering::Release);
     }
 
-    /// Takes what was kept since the last take: the 4 KiB pages every told range meets (merged, `[start, end)` page bounds), and whether
+    /// Takes what was kept since the last take: exact merged `[start, end)` ranges and whether
     /// a write of unknown extent was raised.
     pub fn take_written(&self) -> (RangeSet, bool) {
         let n = std::mem::take(&mut *self.noted.lock());
-        let mut pages = RangeSet::default();
+        let mut ranges = RangeSet::default();
         for (s, e) in n.ranges {
-            pages.add(s & !(PAGE - 1), e.saturating_add(PAGE - 1) & !(PAGE - 1));
+            ranges.add(s, e);
         }
-        (pages, n.unknown)
+        (ranges, n.unknown)
     }
 
     /// How many told ranges and unknown writes were kept so far (they count while recording is on).
@@ -735,7 +830,7 @@ impl Host for ReplayHost {
         if hole == CARRY_PAGE_GPU_WRITTEN {
             self.note_carry_read(frame, r, "range");
         }
-        if hole == REWRITE {
+        if hole == REWRITE || hole == CARRY_PAGE_GPU_WRITTEN {
             let watching = r.len != 0 && self.watching.load(Ordering::Acquire);
             if !watching && !self.probing_versions {
                 return Some(hole);
@@ -744,10 +839,13 @@ impl Host for ReplayHost {
             // path, so pending work, stale bytes and unrun writers still get their own checks.
             let page = r.base & !(PAGE - 1);
             let n = self.noted.lock();
-            let admitted = watching && r.len <= PAGE - (r.base - page)
-                && matches!(n.versions.get(&page), Some(&Installed::Through { last, prefix, suffix })
-                    if n.sub <= last as usize
-                        && (r.base - page + r.len <= u64::from(prefix) || r.base - page >= u64::from(suffix)));
+            let admitted = watching && r.len <= PAGE - (r.base - page) && match n.versions.get(&page) {
+                Some(Installed::Mixed { ready, through, .. }) => through.is_some_and(|last| n.sub <= last as usize)
+                    && ready.covers(r.base, r.base + r.len),
+                Some(&Installed::Through { last, prefix, suffix }) => hole == REWRITE && n.sub <= last as usize
+                    && (r.base - page + r.len <= u64::from(prefix) || r.base - page >= u64::from(suffix)),
+                _ => false,
+            };
             self.probe_word_proof(&n, frame, r, admitted);
             if admitted {
                 return None;
@@ -800,10 +898,7 @@ impl Host for ReplayHost {
         self.wrote_calls.fetch_add(1, Ordering::Relaxed);
         let mut n = self.noted.lock();
         n.veto(start, end, "device_write");
-        match n.ranges.last_mut() {
-            Some(last) if last.1 == start => last.1 = end,
-            _ => n.ranges.push((start, end)),
-        }
+        n.record(start, end);
     }
     fn device_wrote_unknown(&self) {
         if self.device_writes_wanted() {
@@ -1288,10 +1383,45 @@ hole.0.3=cpu_rewrote_between_reads 8000
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `device_wrote` and `device_wrote_unknown` are kept only while recording is on; `take_written` gives the 4 KiB pages the told ranges
-    /// meet, merged (a range that starts where the last one ended too), and whether an unknown write was raised; a take empties it.
     #[test]
-    fn device_wrote_is_kept_only_while_recording_and_take_written_merges_to_pages() {
+    fn mixed_versions_clip_held_and_booked_bytes_and_do_not_race_blocked_readers() {
+        let page = 0x5000;
+        let (save, dir) = save_with("lr-mixed-version-guard", "", true);
+        let h = ReplayHost::over(Arc::new(SparseHost::new()), save, 0).unwrap();
+        let mut allowed = RangeSet::default();
+        allowed.add(page, page + PAGE);
+        h.set_frame_with_mixed(0, vec![(CARRY_PAGE_GPU_WRITTEN.to_string(), page)], BTreeMap::from([(page, allowed)])).unwrap();
+        let before = CpuVer { page, first_sub: 0, last_sub: 0, bytes: vec![1; PAGE as usize] };
+        let mut after = CpuVer { page, first_sub: 1, last_sub: 1, bytes: before.bytes.clone() };
+        after.bytes[12] = 2;
+        after.bytes[16] = 2;
+        h.watch_versions(&[before.clone(), after.clone()], Some(&[]), &[]);
+        h.before_submission(0, false, &[(page + 30, 1)]);
+        h.device_wrote(page + 40, page + 42);
+        let mut stored = RangeSet::default();
+        assert!(h.install_version(&before, None, |addr, bytes| {
+            stored.add(addr, addr + bytes.len() as u64);
+            true
+        }));
+        assert_eq!(stored.ranges(), [(page, page + 30), (page + 31, page + 40), (page + 42, page + PAGE)]);
+        assert_eq!(h.save_hole(r(page + 29, 2)), Some(CARRY_PAGE_GPU_WRITTEN));
+        assert_eq!(h.save_hole(r(page + 40, 1)), Some(CARRY_PAGE_GPU_WRITTEN));
+        assert_eq!(h.save_hole(r(page + 42, 1)), None);
+
+        h.before_submission(1, true, &[]);
+        assert!(h.install_version(&after, Some(&before), |_, _| panic!("older readers are still blocked")));
+        assert_eq!(h.save_hole(r(page + 12, 1)), Some(CARRY_PAGE_GPU_WRITTEN));
+        assert_eq!(h.save_hole(r(page + 13, 3)), None);
+        assert_eq!(h.save_hole(r(page + 16, 1)), Some(CARRY_PAGE_GPU_WRITTEN));
+        h.before_submission(2, false, &[]);
+        assert_eq!(h.save_hole(r(page + 42, 1)), Some(CARRY_PAGE_GPU_WRITTEN));
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The host keeps exact intervals while recording, including ordered host stores.
+    #[test]
+    fn device_wrote_is_kept_only_while_recording_and_take_written_merges_exact_ranges() {
         let (save, dir) = save_with("lrrcarry-wrote", "", true);
         let h = ReplayHost::over(Arc::new(SparseHost::new()), save.clone(), 0).unwrap();
         // Off (the judged frame): nothing kept, nothing counted, the engine is told the host wants none.
@@ -1310,13 +1440,14 @@ hole.0.3=cpu_rewrote_between_reads 8000
         h.device_wrote(0x6000, 0x7000);
         h.device_wrote(0x7000, 0x7ffe);
         assert_eq!(h.wrote_calls(), 5, "an empty or backwards range is not a write");
-        let (pages, unknown) = h.take_written();
+        h.wr32(0xa002, 1);
+        let (ranges, unknown) = h.take_written();
         assert!(!unknown);
-        assert_eq!(pages.ranges(), vec![(0x1000, 0x3000), (0x6000, 0x8000), (0x9000, 0xA000)]);
+        assert_eq!(ranges.ranges(), vec![(0x1ff0, 0x2020), (0x6000, 0x7ffe), (0x9000, 0x9001), (0xa002, 0xa006)]);
         assert_eq!(h.take_written(), (RangeSet::default(), false), "a take empties what was kept");
         h.device_wrote_unknown();
-        let (pages, unknown) = h.take_written();
-        assert!(unknown && pages.len() == 0);
+        let (ranges, unknown) = h.take_written();
+        assert!(unknown && ranges.len() == 0);
         assert_eq!(h.wrote_calls(), 6);
         // Off again: the later writes are not kept.
         h.set_recording(false);

@@ -55,6 +55,11 @@ const BRANCH_FUNCTION_UNMODELLED: &str = "branch_function_unmodelled:";
 /// A DMA_DATA with `sas` set and a `src_sel` of 1 (gds); the detail is the `src_sel` (`dma_data_src_sel_sas_unmodelled:1`).
 const DMA_DATA_SRC_SEL_SAS_UNMODELLED: &str = "dma_data_src_sel_sas_unmodelled:";
 
+// AMD PAL gfx9_plus_merged_pm4_it_opcodes.h.
+const LOAD_UCONFIG_REG_INDEX: u32 = 0x64;
+const REGISTER_LOAD_UNPROVEN: &str = "load_register_run_read_unproved";
+const REGISTER_LOAD_UNREADABLE: &str = "load_register_run_unreadable";
+
 /// The save hole kind of a page the CPU rewrote while the frame's submissions were read (`save.rs`).
 const REWROTE_KIND: &str = "cpu_rewrote_between_reads";
 /// The page of `cpuv-<i>.bin`.
@@ -699,6 +704,8 @@ pub struct Reader<D: ReplayDiagnostics = NoDiag> {
     /// other persistent CP state it stays across submissions of the queue (this reader lives as long as the queue), and a saved frame's walk starts with the
     /// one its `RegSeed` holds (`IndirectSeed`): `Absent` until a SET_BASE sets it, `Unrecorded` when the seed's source did not record it.
     pub(super) indirect_data_base: [DataBase; 2],
+    /// The two shader types' independent SET_BASE index 4 addresses for indexed register loads.
+    register_load_base: [Option<(u64, bool)>; 2],
     pub(super) pred: Option<Pred>,
     ctx_stack: Vec<super::regs::ContextState>,
     /// The validated LOAD_*_REG input, reused by the next packet on this queue.
@@ -765,6 +772,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
             dispatch_indirect_base: 0,
             bases_unknown: 0,
             indirect_data_base: [DataBase::Absent; 2],
+            register_load_base: [None; 2],
             pred: None,
             ctx_stack: Vec::new(),
             load_pairs_scratch: Vec::new(),
@@ -2139,6 +2147,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.set_sh_registers.consume", result)
                 }.0;
                 self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "set_sh_registers", encodings: None }, Some(u64::from(opcode)), "-");
+                if self.live.is_some() && offset >> 16 != 0 {
+                    self.set_live_indexed_sh(opcode, offset, n, p);
+                    return Flow::Next;
+                }
                 if !{
                     let (mut evaluation, pass) =
                         evaluate::<P, packet_seal::ShaderReserved>(batch, run, || self.reader_at(at), offset);
@@ -2258,6 +2270,9 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 }
                 packet_seal::IndexedWrite::Refused(other) => {
                     self.note_skip_detail(name::REG_INDEX_UNMODELLED, other);
+                    if self.live.is_some() {
+                        return Flow::Next;
+                    }
                     let first = p(0) & 0xFFFF;
                     let count = n.saturating_sub(1);
                     if {
@@ -2293,6 +2308,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.set_sh_reg_offset.consume", result)
                 }.0;
                 self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "set_sh_reg_offset", encodings: None }, Some(u64::from(opcode)), "-");
+                if self.live.is_some() {
+                    self.carry_sh_offset(n, p);
+                    return Flow::Next;
+                }
                 self.note_skip(selected);
                 self.regs.unprove(Space::Sh);
             }
@@ -2305,7 +2324,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.load_context_reg_index.consume", result)
                 }.0;
                 self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "load_context_reg_index", encodings: None }, Some(u64::from(opcode)), "-");
-                self.load_packet(selected, n, p)
+                self.load_packet(selected, h, n, p)
             }
             op::LOAD_SH_REG_INDEX => {
                 let selected = {
@@ -2314,7 +2333,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.load_sh_reg_index.consume", result)
                 }.0;
                 self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "load_sh_reg_index", encodings: None }, Some(u64::from(opcode)), "-");
-                self.load_packet(selected, n, p)
+                self.load_packet(selected, h, n, p)
             }
             op::LOAD_UCONFIG_REG => {
                 let selected = {
@@ -2323,7 +2342,14 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.load_uconfig_reg.consume", result)
                 }.0;
                 self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "load_uconfig_reg", encodings: None }, Some(u64::from(opcode)), "-");
-                self.load_packet(selected, n, p)
+                self.load_packet(selected, h, n, p)
+            }
+            op::LOAD_CONTEXT_REG | op::LOAD_SH_REG if self.live.is_some() => {
+                let space = if opcode == op::LOAD_CONTEXT_REG { Space::Ctx } else { Space::Sh };
+                self.load_live_register_ranges(space, n, p);
+            }
+            LOAD_UCONFIG_REG_INDEX if self.live.is_some() => {
+                self.load_live_register_index(Space::Uc, h, n, p);
             }
             // PAL `PFP_CLEAR_STATE_cmd_enum`: 0 clear_state, 1 push_state, 2 pop_state, 3 push_clear_state (the same four operations as the
             // private CONTEXT_STATE packet); the field is bits 3:0 of the one payload dword. Another value is named, nothing is done.
@@ -2354,6 +2380,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.context_control.consume", result)
                 }.0;
                 self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "context_control", encodings: None }, Some(u64::from(opcode)), "-");
+                if self.live.is_some() {
+                    self.live_context_control(selected, p(1));
+                    return Flow::Next;
+                }
                 if !{
                     let mut evaluation =
                         packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::ContextShadow::ROW, packet_seal::ContextShadow::FACTS);
@@ -2581,6 +2611,15 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.set_base.consume", result)
                 }.0;
                 self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "set_base", encodings: None }, Some(u64::from(opcode)), "-");
+                if self.live.is_some() && p(0) & 0xf == 4 {
+                    if p(0) == 4 && p(1) & 7 == 0 {
+                        self.register_load_base[compute as usize] =
+                            Some((addr64(p(1), p(2)), !self.regs.unproven_writes));
+                    } else {
+                        self.note_skip_detail(name::SET_BASE_UNKNOWN, 4 | (u32::from(compute) << 4));
+                    }
+                    return Flow::Next;
+                }
                 if {
                     let mut evaluation =
                         packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::DataBase::ROW, packet_seal::DataBase::FACTS);
@@ -3323,7 +3362,75 @@ impl<D: ReplayDiagnostics> Reader<D> {
         }
     }
 
-    fn load_packet(&mut self, space: Space, payload: u64, p: &dyn Fn(u64) -> u32) {
+    fn set_live_indexed_sh(&mut self, opcode: u32, control: u32, payload: u64, p: &dyn Fn(u64) -> u32) {
+        let index = control >> 28;
+        let vmid_shift = (control >> 23) & 31;
+        let insert_vmid = self.compute && index == 1;
+        let cu_mask = opcode == op::SET_SH_REG_INDEX && index == 3;
+        if control & 0x007f_0000 != 0 || vmid_shift != 0 && !insert_vmid
+            || index != 0 && !insert_vmid && !cu_mask
+        {
+            self.note_skip_detail(name::REG_INDEX_UNMODELLED, control >> 16);
+            return;
+        }
+        // Vulkan owns the address-space selection and eligible execution units.
+        // Keep the supplied SH words for native shader and pipeline selection.
+        // The PC does not supply the console's firmware-inserted bits.
+        let predicated = self.regs.unproven_writes;
+        self.regs.unproven_writes |= insert_vmid || cu_mask;
+        if self.set_range(Space::Sh, control & 0xffff, payload, p) && (insert_vmid || cu_mask) {
+            let reason = if insert_vmid { "set_sh_vmid_unproven" } else { "set_sh_cu_mask_unproven" };
+            self.skips.note_count(reason, payload.saturating_sub(1));
+        }
+        self.regs.unproven_writes = predicated;
+    }
+
+    fn carry_sh_offset(&mut self, payload: u64, p: &dyn Fn(u64) -> u32) {
+        if payload != 3 {
+            self.note_skip_detail(name::LOAD_PACKET_LAYOUT_UNMODELLED, payload as u32);
+            return;
+        }
+        let control = p(0);
+        let index = control >> 30;
+        if control & 0x3fff_0000 != 0 || index == 3 {
+            self.note_skip_detail(name::REG_INDEX_UNMODELLED, control >> 16);
+            return;
+        }
+        let first = control & 0xffff;
+        if self.regs.run_fits(Space::Sh, first, 1) {
+            // PAL declares the union fields and mode names. It does not
+            // establish a source base, offset unit or result value for these modes.
+            self.regs.unprove_range(Space::Sh, first, 1);
+            self.note_skip_detail(name::SET_SH_REG_OFFSET, index);
+        } else {
+            self.note_skip_detail(name::REG_BEYOND_FILE, 1);
+        }
+    }
+
+    fn live_context_control(&mut self, load: u32, shadow: u32) {
+        const REG_ENABLES: u32 = 1 | 1 << 1 | 1 << 15 | 1 << 16 | 1 << 24;
+        const UPDATE: u32 = 1 << 31;
+        const CE_RAM: u32 = 1 << 28;
+        if (load & !(REG_ENABLES | UPDATE | CE_RAM)) | (shadow & !(REG_ENABLES | UPDATE)) != 0 {
+            self.note_skip(name::CONTEXT_CONTROL_BITS_UNMODELLED);
+        } else if load & (UPDATE | CE_RAM) == (UPDATE | CE_RAM) {
+            self.note_skip("context_control_ce_ram_unmodelled");
+        }
+        // The enable words have no source address. PAL restores actual shadow
+        // memory via the following LOAD packets. Native queues keep independent
+        // register state across Vulkan submissions and need no firmware save.
+    }
+
+    fn load_packet(&mut self, space: Space, header: u32, payload: u64, p: &dyn Fn(u64) -> u32) {
+        let live = self.live.is_some();
+        if live && payload != 3 {
+            if space == Space::Uc {
+                self.load_live_register_ranges(space, payload, p);
+            } else {
+                self.load_live_register_index(space, header, payload, p);
+            }
+            return;
+        }
         if payload == 4 && self.try_load_register_run(space, p) {
             return;
         }
@@ -3333,7 +3440,9 @@ impl<D: ReplayDiagnostics> Reader<D> {
         if !layout {
             self.note_skip_detail(name::LOAD_PACKET_LAYOUT_UNMODELLED, payload as u32);
             // Which registers a load of another layout writes is not known.
-            self.regs.unprove(space);
+            if !live {
+                self.regs.unprove(space);
+            }
             return;
         }
         let index = p(0) & 3;
@@ -3341,10 +3450,184 @@ impl<D: ReplayDiagnostics> Reader<D> {
         let direct = self.reader_check(at, sites::LOAD_FLAGS, direct, u64::from(index), name::LOAD_PACKET_INDEX_UNMODELLED);
         if !direct {
             self.note_skip_detail(name::LOAD_PACKET_INDEX_UNMODELLED, p(0) & 3);
-            self.regs.unprove(space);
+            if !live {
+                self.regs.unprove(space);
+            }
             return;
         }
         self.load_pairs(space, addr64(p(0), p(1)), p(2));
+    }
+
+    /// PAL's non-indexed packets concatenate a list of (register offset, count)
+    /// ranges in the packet and their dwords in memory.
+    fn load_live_register_ranges(&mut self, space: Space, payload: u64, p: &dyn Fn(u64) -> u32) {
+        if payload < 4 || payload % 2 != 0 {
+            self.note_skip_detail(name::LOAD_PACKET_LAYOUT_UNMODELLED, payload as u32);
+            return;
+        }
+        let (low, high) = (p(0), p(1));
+        if low & 3 != 0 || high >> 16 != 0 || self.compute && space != Space::Sh {
+            self.note_skip_detail(name::LOAD_PACKET_INDEX_UNMODELLED, low & 3);
+            return;
+        }
+        let mut address = addr64(low, high);
+        for field in (2..payload).step_by(2) {
+            let (first, count) = (p(field), p(field + 1));
+            if first >> 16 != 0 || count >> 14 != 0 {
+                self.note_skip_detail(name::LOAD_PACKET_LAYOUT_UNMODELLED, payload as u32);
+                return;
+            }
+            self.load_live_register_run(space, first, count, Some((address, true)));
+            if self.abandon {
+                return;
+            }
+            // At most 8191 ranges of at most 16383 dwords from a 48-bit base.
+            address += 4 * u64::from(count);
+        }
+    }
+
+    /// PAL's four-word indexed forms separate the address mode from the data layout.
+    fn load_live_register_index(&mut self, space: Space, header: u32, payload: u64, p: &dyn Fn(u64) -> u32) {
+        if payload != 4 {
+            self.note_skip_detail(name::LOAD_PACKET_LAYOUT_UNMODELLED, payload as u32);
+            return;
+        }
+        let (low, high, format, count) = (p(0), p(1), p(2), p(3));
+        let mode = low & 3;
+        if (mode >= 2 && space != Space::Sh) || mode == 3
+            || self.compute && (space != Space::Sh || mode == 1)
+        {
+            self.note_skip_detail(name::LOAD_PACKET_INDEX_UNMODELLED, mode);
+            return;
+        }
+        if format & 0x7fff_0000 != 0 || count >> 14 != 0 {
+            self.note_skip_detail(name::LOAD_PACKET_LAYOUT_UNMODELLED, payload as u32);
+            return;
+        }
+        if count == 0 {
+            return;
+        }
+        let source = match mode {
+            0 => Some((addr64(low, high & 0xffff), true)),
+            1 if low == 1 && high & 3 == 0 => {
+                let base = self.register_load_base[((header >> 1) & 1) as usize];
+                let source = base.and_then(|(base, proven)| {
+                    base.checked_add(u64::from(high)).map(|address| (address, proven))
+                });
+                if source.is_none() {
+                    let reason = if base.is_none() { "load_register_base_unset" } else { "load_register_base_overflow" };
+                    self.note_skip(reason);
+                }
+                source
+            }
+            1 => {
+                self.note_skip_detail(name::LOAD_PACKET_INDEX_UNMODELLED, mode);
+                return;
+            }
+            2 => self.live_register_load_pointer(addr64(low & !3, high & 0xffff)),
+            _ => unreachable!("validated load index"),
+        };
+        if self.abandon {
+            return;
+        }
+        if format >> 31 == 0 {
+            self.load_live_register_run(space, format & 0xffff, count, source);
+        } else {
+            match source {
+                Some((address, true)) => self.load_pairs(space, address, count),
+                Some((address, false)) => {
+                    let bytes = 8 * u64::from(count);
+                    if self.register_load_ordered(address, bytes, "load_pairs_wait_unproven").is_some() {
+                        let mapped = address.checked_add(bytes).is_some() && self.host.mapped(address, bytes);
+                        self.carry_load_pairs(space, address, count, mapped, false);
+                    }
+                }
+                // With no table address there are no destination offsets to carry.
+                None => self.skips.note_count(name::LOAD_PAIRS_UNREADABLE, u64::from(count)),
+            }
+        }
+    }
+
+    fn live_register_load_pointer(&mut self, address: u64) -> Option<(u64, bool)> {
+        if !self.host.mapped(address, 8) {
+            self.note_skip("load_register_pointer_unreadable");
+            return None;
+        }
+        let ordered = self.register_load_ordered(address, 8, "load_register_wait_unproven")?;
+        let proven = ordered && self.host.check_read(address, 8, name::CPU_READ_SHADER_WRITTEN);
+        if !proven {
+            self.note_skip("load_register_pointer_unproven");
+        }
+        let pointer = addr64(self.cpu_rd32(address), self.cpu_rd32(address + 4));
+        if pointer & 3 != 0 {
+            self.note_skip("load_register_pointer_unaligned");
+            return None;
+        }
+        Some((pointer, proven))
+    }
+
+    fn register_load_ordered(&mut self, address: u64, bytes: u64, wait_reason: &'static str) -> Option<bool> {
+        let order = self.spine.as_ref().map_or(Ok(()), |(spine, slot)| spine.before_cpu_read(*slot, address, bytes));
+        self.register_load_order_result(order, wait_reason)
+    }
+
+    fn load_live_register_run(&mut self, space: Space, first: u32, count: u32, source: Option<(u64, bool)>) {
+        if count == 0 {
+            return;
+        }
+        let dwords = u64::from(count);
+        if !self.regs.run_fits(space, first, dwords) {
+            self.note_skip_detail(name::REG_BEYOND_FILE, 1);
+            return;
+        }
+        let Some((address, source_proven)) = source else {
+            self.regs.unprove_range(space, first, count);
+            self.skips.note_count(REGISTER_LOAD_UNREADABLE, dwords);
+            return;
+        };
+        let bytes = 4 * dwords;
+        if address.checked_add(bytes).is_none() {
+            self.carry_register_run(space, first, count, address, false, false);
+            return;
+        }
+        let mapped = self.host.mapped(address, bytes);
+        let Some(ordered) = self.register_load_ordered(address, bytes, "load_register_wait_unproven") else {
+            return;
+        };
+        let visible = ordered && source_proven;
+        if mapped && visible && self.host.check_read(address, bytes, name::CPU_READ_SHADER_WRITTEN) {
+            self.apply_register_run(space, address, first, count);
+        } else {
+            self.carry_register_run(space, first, count, address, mapped, visible);
+        }
+    }
+
+    #[cold]
+    fn carry_register_run(&mut self, space: Space, first: u32, count: u32, base: u64, mapped: bool, visible: bool) {
+        let predicated = self.regs.unproven_writes;
+        let mut unproven = 0;
+        let mut unreadable = 0;
+        for i in 0..count {
+            let index = first + i;
+            let Some(word) = base.checked_add(4 * (u64::from(i) + 1)).map(|end| end - 4) else {
+                self.regs.unprove_range(space, index, count - i);
+                unreadable += u64::from(count - i);
+                break;
+            };
+            if !mapped && !self.host.mapped(word, 4) {
+                self.regs.unprove_range(space, index, 1);
+                unreadable += 1;
+                continue;
+            }
+            let proven = visible && self.host.check_read(word, 4, name::CPU_READ_SHADER_WRITTEN);
+            unproven += u64::from(!proven);
+            self.regs.unproven_writes = predicated || !proven;
+            let value = self.cpu_rd32(word);
+            self.regs.set(space, index, value);
+        }
+        self.regs.unproven_writes = predicated;
+        self.skips.note_count(REGISTER_LOAD_UNPROVEN, unproven);
+        self.skips.note_count(REGISTER_LOAD_UNREADABLE, unreadable);
     }
 
     /// PAL's PFP LOAD_CONTEXT_REG_INDEX, LOAD_SH_REG_INDEX and LOAD_UCONFIG_REG:
@@ -3376,6 +3659,13 @@ impl<D: ReplayDiagnostics> Reader<D> {
             return true;
         }
 
+        self.apply_register_run(space, address, first, count);
+        true
+    }
+
+    fn apply_register_run(&mut self, space: Space, address: u64, first: u32, count: u32) {
+        let dwords = u64::from(count);
+        let bytes = 4 * dwords;
         let host = &self.host;
         let pages = self.cpu_pages.as_deref().filter(|pages| pages.touches(address, bytes));
         let (queue, submit) = (self.queue, self.counts.submits);
@@ -3395,7 +3685,6 @@ impl<D: ReplayDiagnostics> Reader<D> {
         if space == Space::Sh && crate::heapprobe::on() {
             crate::heapprobe::note_sh(first, count, self.cur_packet);
         }
-        true
     }
 
     /// The AGC layout: guest memory holds `n` {offset, value} pairs.
@@ -3411,6 +3700,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
         let carry = self.live.is_some();
         let mapped = Self::sealed_guard_at(&mut self.hook, command, ReaderGuard::LoadMapped(&*self.host, a, bytes));
         let mapped = self.reader_check(at, sites::LOAD_MAPPED, mapped, a, name::LOAD_PAIRS_UNREADABLE);
+        let mapped = mapped && (!carry || a.checked_add(bytes).is_some());
         if !mapped && !carry {
             self.note_skip(name::LOAD_PAIRS_UNREADABLE);
             self.regs.unprove(space);
@@ -3418,8 +3708,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
             return;
         }
         let ordered = if carry {
-            let order = self.spine.as_ref().map_or(Ok(()), |(spine, slot)| spine.before_cpu_read(*slot, a, bytes));
-            let Some(ordered) = self.load_pairs_ordered(order) else { return };
+            let Some(ordered) = self.register_load_ordered(a, bytes, "load_pairs_wait_unproven") else { return };
             ordered
         } else {
             true
@@ -3454,8 +3743,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
         let reserved = self.sealed_guard(at, ReaderGuard::LoadReserve(&mut pairs, amount));
         if !self.reader_check(at, sites::LOAD_RESERVE, reserved, u64::from(n), "pair_scratch_reservation_failed") {
             self.load_pairs_scratch = pairs;
-            self.note_skip(name::LOAD_PAIRS_UNREADABLE);
-            self.regs.unprove(space);
+            self.load_pairs_without_scratch(space, a, n);
             return;
         }
         let view = (!versioned).then(|| self.host.view(a, 2 * n as u64)).flatten();
@@ -3481,12 +3769,23 @@ impl<D: ReplayDiagnostics> Reader<D> {
         self.load_pairs_scratch = pairs;
     }
 
+    #[cold]
+    fn load_pairs_without_scratch(&mut self, space: Space, address: u64, count: u32) {
+        if self.live.is_some() {
+            // Reuse the already ordered and mapped table without a snapshot.
+            self.carry_load_pairs(space, address, count, true, true);
+        } else {
+            self.note_skip(name::LOAD_PAIRS_UNREADABLE);
+            self.regs.unprove(space);
+        }
+    }
+
     /// Only a publication timeout can leave an otherwise running queue with unproven ordering.
-    fn load_pairs_ordered(&mut self, order: Result<(), Stop>) -> Option<bool> {
+    fn register_load_order_result(&mut self, order: Result<(), Stop>, wait_reason: &'static str) -> Option<bool> {
         match order {
             Ok(()) => Some(true),
             Err(Stop(super::submit::name::WAIT_NATIVE_LABEL)) if !self.host.shutting_down() => {
-                self.note_skip("load_pairs_wait_unproven");
+                self.note_skip(wait_reason);
                 Some(false)
             }
             Err(Stop(why)) => {
@@ -3516,8 +3815,14 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 unreadable += 1;
                 continue;
             }
-            let proven = pair_mapped && ordered && self.host.check_read(addr, 8, name::CPU_READ_SHADER_WRITTEN);
-            if pair_mapped {
+            let value_mapped = pair_mapped || self.host.mapped(addr + 4, 4);
+            let proven = value_mapped && ordered && if pair_mapped {
+                self.host.check_read(addr, 8, name::CPU_READ_SHADER_WRITTEN)
+            } else {
+                self.host.check_read(addr, 4, name::CPU_READ_SHADER_WRITTEN)
+                    && self.host.check_read(addr + 4, 4, name::CPU_READ_SHADER_WRITTEN)
+            };
+            if value_mapped {
                 unproven += u64::from(!proven);
             } else {
                 unreadable += 1;
@@ -3527,7 +3832,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 beyond_file = true;
                 continue;
             }
-            if !pair_mapped {
+            if !value_mapped {
                 // The offset exists but the value cannot be read. Preserve the held value for draw carry.
                 self.regs.unprove_range(space, offset, 1);
                 continue;
@@ -3562,6 +3867,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
 
     /// The four context-state operations (0 clear, 1 push, 2 pop, 3 push then clear) of CLEAR_STATE and of the private CONTEXT_STATE packet.
     fn context_state(&mut self, cmd: u32, unknown: &'static str) {
+        let writes_context = matches!(cmd, 0 | 3) || cmd == 2 && !self.ctx_stack.is_empty();
+        let uncertain = self.regs.unproven_writes;
+        let before = (self.live.is_some() && uncertain && writes_context)
+            .then(|| (self.regs.ctx.clone(), self.regs.proof.clone()));
         match cmd {
             0 => self.regs.clear_context(),
             1 => self.ctx_stack.push(self.regs.save_context()),
@@ -3569,7 +3878,9 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 Some(c) => self.regs.restore_context(c),
                 None => {
                     self.note_skip(name::CONTEXT_POP_EMPTY);
-                    self.regs.unprove(Space::Ctx);
+                    if self.live.is_none() {
+                        self.regs.unprove(Space::Ctx);
+                    }
                 }
             },
             3 => {
@@ -3578,12 +3889,27 @@ impl<D: ReplayDiagnostics> Reader<D> {
             }
             other => {
                 self.note_skip_detail(unknown, other);
-                self.regs.unprove(Space::Ctx);
+                if self.live.is_none() {
+                    self.regs.unprove(Space::Ctx);
+                }
             }
         }
-        // A predicated clear, push or pop may not have run: no context register is proven.
-        if self.regs.unproven_writes {
+        // A real clear or successful pop can change the entire context.
+        // A push, empty pop or undefined command writes no context registers.
+        if uncertain && self.live.is_none() {
             self.regs.unprove(Space::Ctx);
+        } else if let Some((values, proof)) = before {
+            let mut unproven = 0;
+            for (i, value) in values.into_iter().enumerate() {
+                let index = i as u32;
+                if self.regs.proven(Space::Ctx, index)
+                    && (value != self.regs.ctx[i] || !proof.test(Space::Ctx, index))
+                {
+                    self.regs.proof.unset(Space::Ctx, index);
+                    unproven += 1;
+                }
+            }
+            self.skips.note_count("context_state_write_unproven", unproven);
         }
     }
 
@@ -4074,7 +4400,8 @@ mod load_pair_visibility_tests {
     fn load_pair_visibility_publication_timeout_carries_and_device_loss_stops() {
         use crate::gpu::native_frame::submit::name::{STOP_DEVICE_LOST, WAIT_NATIVE_LABEL};
         let mut reader = fixture(&[1, 55, 2, 66], 0..0, 0..0, true);
-        let ordered = reader.load_pairs_ordered(Err(Stop(WAIT_NATIVE_LABEL))).expect("queue still running");
+        let wait_reason = "load_pairs_wait_unproven";
+        let ordered = reader.register_load_order_result(Err(Stop(WAIT_NATIVE_LABEL)), wait_reason).expect("queue still running");
         reader.carry_load_pairs(Space::Sh, DATA, 2, true, ordered);
         assert_eq!(reader.regs.get(Space::Sh, 1), 55);
         assert_eq!(reader.regs.get(Space::Sh, 2), 66);
@@ -4084,8 +4411,306 @@ mod load_pair_visibility_tests {
         assert_eq!(reader.skips.count("load_pairs_wait_unproven"), 1);
         assert_eq!(reader.skips.count("load_pairs_read_unproved"), 2);
         assert!(!reader.abandon);
-        assert_eq!(reader.load_pairs_ordered(Err(Stop(STOP_DEVICE_LOST))), None);
+        assert_eq!(reader.register_load_order_result(Err(Stop(STOP_DEVICE_LOST)), wait_reason), None);
         assert!(reader.abandon);
         assert_eq!(reader.stops, [STOP_DEVICE_LOST]);
+    }
+
+    fn run_register_packet(reader: &mut Reader, opcode: u32, flags: u32, payload: &[u32]) {
+        let header = 3 << 30 | (payload.len() as u32 - 1) << 16 | opcode << 8 | flags;
+        for (i, word) in std::iter::once(header).chain(payload.iter().copied()).enumerate() {
+            reader.host.wr32(COMMAND + 4 * i as u64, word);
+        }
+        reader.run(COMMAND, payload.len() as u32 + 1);
+        assert!(!reader.abandon);
+    }
+
+    #[test]
+    fn rl2_contiguous_carries_mapped_words_and_preserves_strict_replay() {
+        for live in [false, true] {
+            let mut reader = fixture(&[11, 22, 33, 44], DATA + 4..DATA + 8, DATA + 8..DATA + 12, live);
+            reader.regs.set(Space::Sh, 3, 99);
+            run_register_packet(&mut reader, op::LOAD_SH_REG_INDEX, 0, &[DATA as u32, 0, 1, 4]);
+            assert_eq!(reader.regs.get(Space::Sh, 1), if live { 11 } else { 0 });
+            assert_eq!(reader.regs.get(Space::Sh, 2), if live { 22 } else { 0 });
+            assert_eq!(reader.regs.get(Space::Sh, 3), 99);
+            assert_eq!(reader.regs.get(Space::Sh, 4), if live { 44 } else { 0 });
+            assert_eq!(reader.regs.proven(Space::Sh, 1), live);
+            assert!(!reader.regs.proven(Space::Sh, 2));
+            assert!(!reader.regs.proven(Space::Sh, 3));
+            assert_eq!(reader.regs.proven(Space::Sh, 4), live);
+            assert!(reader.regs.proven(Space::Sh, 5));
+            assert_eq!(reader.skips.count(REGISTER_LOAD_UNPROVEN), u64::from(live));
+            assert_eq!(reader.skips.count(REGISTER_LOAD_UNREADABLE), 1);
+        }
+    }
+
+    #[test]
+    fn rl2_contiguous_visible_runs_keep_values_and_bounds() {
+        for (opcode, space) in [(op::LOAD_CONTEXT_REG_INDEX, Space::Ctx), (op::LOAD_SH_REG_INDEX, Space::Sh), (op::LOAD_UCONFIG_REG, Space::Uc)] {
+            for live in [false, true] {
+                let mut reader = fixture(&[11, u32::MAX, 33], 0..0, 0..0, live);
+                run_register_packet(&mut reader, opcode, 0, &[DATA as u32, 0, 2, 3]);
+                assert_eq!(reader.regs.get(space, 2), 11);
+                assert_eq!(reader.regs.get(space, 3), u32::MAX);
+                assert_eq!(reader.regs.get(space, 4), 33);
+                assert!(reader.regs.proven(space, 2));
+                assert!(reader.regs.proven(space, 4));
+                let first = reader.regs.register_count(space) as u32 - 1;
+                run_register_packet(&mut reader, opcode, 0, &[DATA as u32, 0, first, 2]);
+                assert_eq!(reader.regs.get(space, first), 0);
+                assert!(reader.regs.proven(space, first));
+                assert_eq!(reader.skips.count(name::REG_BEYOND_FILE), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn rl2_pair_reservation_fallback_walks_in_order_without_scratch() {
+        for live in [false, true] {
+            let mut reader = fixture(&[0x1234_0001, 11, 2, 22, 1, 33], 0..0, 0..0, live);
+            reader.regs.set(Space::Sh, 1, 99);
+            reader.load_pairs_without_scratch(Space::Sh, DATA, 3);
+            assert_eq!(reader.regs.get(Space::Sh, 1), if live { 33 } else { 99 });
+            assert_eq!(reader.regs.get(Space::Sh, 2), if live { 22 } else { 0 });
+            assert_eq!(reader.regs.proven(Space::Sh, 1), live);
+            assert_eq!(reader.regs.proven(Space::Sh, 3), live);
+            assert!(reader.load_pairs_scratch.is_empty());
+            assert_eq!(reader.skips.count(name::LOAD_PAIRS_UNREADABLE), u64::from(!live));
+        }
+    }
+
+    #[test]
+    fn rl2_pal_plain_loads_walk_each_range_and_accept_empty_ranges() {
+        for (opcode, space) in [(op::LOAD_CONTEXT_REG, Space::Ctx), (op::LOAD_SH_REG, Space::Sh), (op::LOAD_UCONFIG_REG, Space::Uc)] {
+            let mut reader = fixture(&[11, 22, 33], 0..0, 0..0, true);
+            run_register_packet(&mut reader, opcode, 0, &[DATA as u32, 0, 1, 2, 6, 0, 4, 1]);
+            assert_eq!(reader.regs.get(space, 1), 11);
+            assert_eq!(reader.regs.get(space, 2), 22);
+            assert_eq!(reader.regs.get(space, 4), 33);
+            assert_eq!(reader.regs.get(space, 6), 0);
+            assert!(reader.regs.proven(space, 4));
+            assert!(reader.regs.proven(space, 6));
+        }
+    }
+
+    #[test]
+    fn rl2_pal_offset_modes_use_each_shader_types_set_base() {
+        let mut reader = fixture(&[0, 0, 6, 77, 9, 88], 0..0, 0..0, true);
+        run_register_packet(&mut reader, op::SET_BASE, 0, &[4, DATA as u32, 0]);
+        run_register_packet(&mut reader, op::SET_BASE, 2, &[4, DATA as u32 + 8, 0]);
+        run_register_packet(&mut reader, op::LOAD_CONTEXT_REG_INDEX, 0, &[1, 8, 3, 2]);
+        run_register_packet(&mut reader, op::LOAD_SH_REG_INDEX, 2, &[1, 8, 7, 2]);
+        run_register_packet(&mut reader, LOAD_UCONFIG_REG_INDEX, 0, &[1, 8, 1 << 31, 2]);
+        assert_eq!(reader.regs.get(Space::Ctx, 3), 6);
+        assert_eq!(reader.regs.get(Space::Ctx, 4), 77);
+        assert_eq!(reader.regs.get(Space::Sh, 7), 9);
+        assert_eq!(reader.regs.get(Space::Sh, 8), 88);
+        assert_eq!(reader.regs.get(Space::Uc, 6), 77);
+        assert_eq!(reader.regs.get(Space::Uc, 9), 88);
+        assert_eq!(reader.bases_unknown, 0);
+        assert_eq!(reader.skips.count(name::SET_BASE_UNKNOWN), 0);
+    }
+
+    #[test]
+    fn rl2_pal_indirect_address_keeps_bytes_and_propagates_pointer_proof() {
+        for (compute, format) in [(false, 4), (true, 1 << 31)] {
+            let mut reader = fixture(&[DATA as u32 + 8, 0, 6, 77, 9, 88], DATA..DATA + 4, 0..0, true);
+            reader.compute = compute;
+            run_register_packet(&mut reader, op::LOAD_SH_REG_INDEX, u32::from(compute) << 1, &[DATA as u32 | 2, 0, format, 2]);
+            let indices = if compute { [6, 9] } else { [4, 5] };
+            let expected = if compute { [77, 88] } else { [6, 77] };
+            for (index, value) in indices.into_iter().zip(expected) {
+                assert_eq!(reader.regs.get(Space::Sh, index), value);
+                assert!(!reader.regs.proven(Space::Sh, index));
+            }
+            assert!(reader.regs.proven(Space::Sh, 10));
+            assert_eq!(reader.skips.count("load_register_pointer_unproven"), 1);
+            let reason = if compute { "load_pairs_read_unproved" } else { REGISTER_LOAD_UNPROVEN };
+            assert_eq!(reader.skips.count(reason), 2);
+        }
+    }
+
+    #[test]
+    fn rl2_pal_direct_pairs_use_table_offsets_and_last_write() {
+        for (opcode, space) in [
+            (op::LOAD_CONTEXT_REG_INDEX, Space::Ctx), (op::LOAD_SH_REG_INDEX, Space::Sh), (LOAD_UCONFIG_REG_INDEX, Space::Uc),
+        ] {
+            let mut reader = fixture(&[1, 55, 3, 66, 1, 88], DATA + 4..DATA + 8, 0..0, true);
+            run_register_packet(&mut reader, opcode, 0, &[DATA as u32, 0xbeef_0000, 1 << 31, 3]);
+            assert_eq!(reader.regs.get(space, 1), 88);
+            assert_eq!(reader.regs.get(space, 3), 66);
+            assert!(reader.regs.proven(space, 1));
+            assert!(reader.regs.proven(space, 3));
+            assert_eq!(reader.skips.count("load_pairs_read_unproved"), 1);
+        }
+    }
+
+    #[test]
+    fn rl2_missing_pointer_or_base_changes_only_known_destinations() {
+        let mut reader = fixture(&[DATA as u32 + 9, 0], 0..0, 0..0, true);
+        reader.regs.set(Space::Sh, 7, 88);
+        run_register_packet(&mut reader, op::LOAD_SH_REG_INDEX, 0, &[DATA as u32 | 2, 0, 7, 1]);
+        run_register_packet(&mut reader, op::LOAD_SH_REG_INDEX, 0, &[1, 0, 1 << 31, 2]);
+        assert_eq!(reader.regs.get(Space::Sh, 7), 88);
+        assert!(!reader.regs.proven(Space::Sh, 7));
+        assert!(reader.regs.proven(Space::Sh, 8));
+        assert_eq!(reader.skips.count("load_register_pointer_unaligned"), 1);
+        assert_eq!(reader.skips.count("load_register_base_unset"), 1);
+        assert_eq!(reader.skips.count(REGISTER_LOAD_UNREADABLE), 1);
+        assert_eq!(reader.skips.count(name::LOAD_PAIRS_UNREADABLE), 2);
+    }
+
+    #[test]
+    fn rl2_reserved_load_layouts_and_selectors_leave_other_work_intact() {
+        let mut reader = fixture(&[11, 22, 33, 44], 0..0, 0..0, true);
+        for (opcode, args) in [
+            (op::LOAD_SH_REG_INDEX, vec![DATA as u32 | 3, 0, 1, 1]),
+            (op::LOAD_SH_REG_INDEX, vec![DATA as u32 | 3, 0, 1]),
+            (op::LOAD_CONTEXT_REG_INDEX, vec![DATA as u32 | 2, 0, 1, 1]),
+            (LOAD_UCONFIG_REG_INDEX, vec![DATA as u32 | 2, 0, 1, 1]),
+            (op::LOAD_SH_REG_INDEX, vec![DATA as u32, 0, 1 | 1 << 16, 1]),
+            (op::LOAD_SH_REG_INDEX, vec![DATA as u32, 0, 1, 1 << 14]),
+            (op::LOAD_UCONFIG_REG, vec![DATA as u32, 0, 1, 2, 3]),
+        ] {
+            run_register_packet(&mut reader, opcode, 0, &args);
+        }
+        for space in [Space::Sh, Space::Ctx, Space::Uc] {
+            assert!(reader.regs.proven(space, 1));
+            assert_eq!(reader.regs.get(space, 1), 0);
+        }
+        assert_eq!(reader.skips.count(name::LOAD_PACKET_INDEX_UNMODELLED), 4);
+        assert_eq!(reader.skips.count(name::LOAD_PACKET_LAYOUT_UNMODELLED), 3);
+        run_register_packet(&mut reader, op::SET_SH_REG, 0, &[1, 99]);
+        assert_eq!(reader.regs.get(Space::Sh, 1), 99);
+    }
+
+    #[test]
+    fn rl2_context_control_enables_preserve_queue_state_until_explicit_load() {
+        let mut reader = fixture(&[66], 0..0, 0..0, true);
+        let enables = 1 << 31 | 1 | 1 << 1 | 1 << 15 | 1 << 16 | 1 << 24;
+        for (load, shadow) in [(0, 0), (enables, 0), (0, enables), (enables, enables)] {
+            run_register_packet(&mut reader, op::CONTEXT_CONTROL, 0, &[load, shadow]);
+            for space in [Space::Ctx, Space::Sh, Space::Uc] {
+                assert!(reader.regs.proven(space, 1));
+                assert_eq!(reader.regs.get(space, 1), 0);
+            }
+        }
+        run_register_packet(&mut reader, op::CONTEXT_CONTROL, 0, &[1 << 31 | 1 << 28, 0]);
+        run_register_packet(&mut reader, op::CONTEXT_CONTROL, 0, &[1 << 30, 0]);
+        assert_eq!(reader.skips.count("context_control_ce_ram_unmodelled"), 1);
+        assert_eq!(reader.skips.count(name::CONTEXT_CONTROL_BITS_UNMODELLED), 1);
+        run_register_packet(&mut reader, op::LOAD_CONTEXT_REG, 0, &[DATA as u32, 0, 1, 1]);
+        assert_eq!(reader.regs.get(Space::Ctx, 1), 66);
+        assert!(reader.regs.proven(Space::Ctx, 1));
+        assert!(reader.regs.proven(Space::Sh, 1));
+    }
+
+    #[test]
+    fn rl2_indexed_sets_carry_defined_sh_words_leave_reserved_modes_unchanged() {
+        let mut reader = fixture(&[], 0..0, 0..0, true);
+        run_register_packet(&mut reader, op::SET_SH_REG_INDEX, 0, &[1, 11]);
+        run_register_packet(&mut reader, op::SET_SH_REG_INDEX, 0, &[3 << 28 | 2, 22]);
+        assert_eq!(reader.regs.get(Space::Sh, 1), 11);
+        assert_eq!(reader.regs.get(Space::Sh, 2), 22);
+        assert!(reader.regs.proven(Space::Sh, 1));
+        assert!(!reader.regs.proven(Space::Sh, 2));
+        assert_eq!(reader.skips.count("set_sh_cu_mask_unproven"), 1);
+        reader.compute = true;
+        run_register_packet(&mut reader, op::SET_SH_REG_INDEX, 2, &[1 << 28 | 31 << 23 | 3, 33]);
+        assert_eq!(reader.regs.get(Space::Sh, 3), 33);
+        assert!(!reader.regs.proven(Space::Sh, 3));
+        assert_eq!(reader.skips.count("set_sh_vmid_unproven"), 1);
+        for mode in (2..16).filter(|&mode| mode != 3) {
+            run_register_packet(&mut reader, op::SET_SH_REG_INDEX, 2, &[mode << 28 | 1, 99]);
+        }
+        assert_eq!(reader.regs.get(Space::Sh, 1), 11);
+        assert!(reader.regs.proven(Space::Sh, 1));
+        assert_eq!(reader.skips.count(name::REG_INDEX_UNMODELLED), 13);
+        run_register_packet(&mut reader, op::SET_CONTEXT_REG_INDEX, 0, &[1, 444]);
+        assert_eq!(reader.regs.get(Space::Ctx, 1), 0);
+        assert!(reader.regs.proven(Space::Ctx, 1));
+    }
+
+    #[test]
+    fn rl2_uconfig_index_type_instances_and_reserved_indices_keep_their_own_state() {
+        let mut reader = fixture(&[], 0..0, 0..0, true);
+        run_register_packet(&mut reader, op::SET_UCONFIG_REG_INDEX, 0, &[1, 44]);
+        run_register_packet(&mut reader, op::SET_UCONFIG_REG_INDEX, 0, &[2 << 28 | REG_VGT_INDEX_TYPE, 1]);
+        run_register_packet(&mut reader, op::SET_UCONFIG_REG_INDEX, 0, &[3 << 28 | 0x24d, 7]);
+        for index in (1..16).filter(|&index| !matches!(index, 2 | 3)) {
+            run_register_packet(&mut reader, op::SET_UCONFIG_REG_INDEX, 0, &[index << 28 | 1, 999]);
+        }
+        assert_eq!(reader.regs.get(Space::Uc, 1), 44);
+        assert_eq!(reader.regs.get(Space::Uc, REG_VGT_INDEX_TYPE), 1);
+        assert_eq!(reader.num_instances, 7);
+        assert!(reader.regs.proven(Space::Uc, 1));
+        assert_eq!(reader.skips.count(name::REG_INDEX_UNMODELLED), 13);
+    }
+
+    #[test]
+    fn rl2_shader_offset_keeps_held_value_and_unrelated_proof() {
+        for live in [false, true] {
+            let mut reader = fixture(&[], 0..0, 0..0, live);
+            for mode in 0..4 {
+                reader.regs.set(Space::Sh, 1, 55);
+                run_register_packet(&mut reader, op::SET_SH_REG_OFFSET, 0, &[mode << 30 | 1, 0, 0]);
+                assert_eq!(reader.regs.get(Space::Sh, 1), 55);
+                assert_eq!(reader.regs.proven(Space::Sh, 1), live && mode == 3);
+                assert_eq!(reader.regs.proven(Space::Sh, 2), live);
+                assert!(reader.regs.proven(Space::Ctx, 1));
+            }
+        }
+    }
+
+    #[test]
+    fn rl2_context_stack_restores_saved_values_and_ignores_empty_or_unknown_ops() {
+        let mut reader = fixture(&[], 0..0, 0..0, true);
+        reader.regs.set(Space::Ctx, 1, 55);
+        reader.regs.unprove_range(Space::Ctx, 1, 1);
+        for command in [1, 3] {
+            run_register_packet(&mut reader, op::CLEAR_STATE, 0, &[command]);
+            reader.regs.set(Space::Ctx, 1, 99);
+            run_register_packet(&mut reader, op::CLEAR_STATE, 0, &[2]);
+            assert_eq!(reader.regs.get(Space::Ctx, 1), 55);
+            assert!(!reader.regs.proven(Space::Ctx, 1));
+        }
+        reader.regs.set(Space::Ctx, 1, 77);
+        for command in 2..16 {
+            if command != 3 {
+                run_register_packet(&mut reader, op::CLEAR_STATE, 0, &[command]);
+            }
+        }
+        assert_eq!(reader.regs.get(Space::Ctx, 1), 77);
+        assert!(reader.regs.proven(Space::Ctx, 1));
+        assert!(reader.regs.proven(Space::Sh, 1));
+        assert!(reader.ctx_stack.is_empty());
+        assert_eq!(reader.skips.count(name::CONTEXT_POP_EMPTY), 1);
+        assert_eq!(reader.skips.count(name::CLEAR_STATE_CMD_UNKNOWN), 12);
+    }
+
+    #[test]
+    fn rl2_private_context_and_predicated_stack_writes_keep_independent_proof() {
+        let mut reader = fixture(&[], 0..0, 0..0, true);
+        reader.regs.set(Space::Ctx, 1, 55);
+        let mut push = [0; 26];
+        push[..3].copy_from_slice(&[DS_MAGIC, pop::CONTEXT_STATE, 1]);
+        run_register_packet(&mut reader, op::NOP, 0, &push);
+        assert_eq!(reader.ctx_stack.len(), 1);
+        reader.regs.set(Space::Ctx, 1, 99);
+        reader.regs.unproven_writes = true;
+        reader.context_state(1, name::CONTEXT_OP_UNKNOWN);
+        assert!(reader.regs.proven(Space::Ctx, 1));
+        reader.context_state(2, name::CONTEXT_OP_UNKNOWN);
+        assert!(reader.regs.proven(Space::Ctx, 1));
+        reader.context_state(2, name::CONTEXT_OP_UNKNOWN);
+        assert_eq!(reader.regs.get(Space::Ctx, 1), 55);
+        assert!(!reader.regs.proven(Space::Ctx, 1));
+        assert!(reader.regs.proven(Space::Ctx, 2));
+        assert!(reader.regs.proven(Space::Sh, 1));
+        assert_eq!(reader.skips.count("context_state_write_unproven"), 1);
+        reader.regs.unproven_writes = false;
+        run_register_packet(&mut reader, op::CLEAR_STATE, 0, &[0]);
+        assert!(reader.regs.proven(Space::Sh, 1));
     }
 }

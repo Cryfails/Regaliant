@@ -31,15 +31,14 @@ pub(in crate::gpu::native_frame) fn whole_groups(start: [u32; 3], indirect: bool
     start == [0; 3] && !indirect && whole_threads
 }
 
-/// The same exact launch rectangles used for refill apply to history.
-/// The native image store writes a full texel in its bound format.
-/// Its lowering in translate/mem.rs supplies zero for masked components.
-/// An additive store still needs its destination's previous version.
+/// Store coverage is independent of the shader's reads. The caller pins
+/// all actual inputs separately, including loads of a read/write binding.
+/// The native store writes a full texel, including masked components.
 pub(super) fn history_rects(
     analysed: &Analysed, res: usize, texture: &Tsharp, layers: (u32, u32),
     launch: &Launch<'_>, wave64: bool,
 ) -> Vec<(u32, u32, CoverRect)> {
-    if !launch.whole_groups || texture.ty == 10 || !write_only_image(&analysed.plan.resources[res]) {
+    if !launch.whole_groups || texture.ty == 10 {
         return Vec::new();
     }
     if !rdna::format::gfx10(texture.format).is_some_and(|f| !f.block && f.components() != 0) {
@@ -55,6 +54,69 @@ pub(super) fn history_rects(
         }));
     }
     rects
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CellStores {
+    Whole,
+    Partial { overwrite: Option<CoverRect>, prior: Vec<CoverRect> },
+}
+
+/// Disjoint launch proofs may complete a cell. For a partial result the
+/// current declaration format can express one rectangular overwrite.
+/// Preserve the rest against resource history, including any old holes.
+pub(super) fn cell_stores(
+    size: (u32, u32), rects: impl Iterator<Item = CoverRect>, whole: bool,
+) -> CellStores {
+    let (width, height) = size;
+    if whole { return CellStores::Whole; }
+    let mut clips = Vec::new();
+    for (x, y, r, b) in rects {
+        let (r, b) = (r.min(width), b.min(height));
+        if x < r && y < b {
+            if (x, y, r, b) == (0, 0, width, height) { return CellStores::Whole; }
+            clips.push((x, y, r, b));
+        }
+    }
+    if clips.len() > 1 {
+        let bounds = clips.iter().copied().reduce(|(x, y, r, b), (a, c, d, e)|
+            (x.min(a), y.min(c), r.max(d), b.max(e))).unwrap();
+        let (x, y, r, b) = bounds;
+        if storeproof::rects_cover(
+            clips.iter().map(|&(l, t, r, b)| (l - x, t - y, r - x, b - y)), r - x, b - y,
+        ) {
+            if bounds == (0, 0, width, height) { return CellStores::Whole; }
+            clips.clear();
+            clips.push(bounds);
+        }
+    }
+    let overwrite = clips.into_iter().max_by_key(|&(x, y, r, b)| u64::from(r - x) * u64::from(b - y));
+    let prior = match overwrite {
+        Some((x, y, r, b)) => [(0, 0, width, y), (0, b, width, height),
+            (0, y, x, b), (r, y, width, b)].into_iter().filter(|&(x, y, r, b)| x < r && y < b).collect(),
+        None => Vec::new(),
+    };
+    CellStores::Partial { overwrite, prior }
+}
+
+#[test]
+fn n16e_indirect_store_union_keeps_seams_and_clips_the_view() {
+    let size = (8, 4);
+    let first = [(0, 0, 8, 2)];
+    let second = [(0, 2, 12, 4)];
+    assert_eq!(cell_stores(size, first.into_iter().chain(second), false), CellStores::Whole);
+    assert_eq!(
+        cell_stores(size, first.into_iter().chain([(0, 3, 8, 4)]), false),
+        CellStores::Partial { overwrite: Some(first[0]), prior: vec![(0, 2, 8, 4)] },
+    );
+    assert_eq!(
+        cell_stores(size, [(1, 1, 5, 3)].into_iter(), false),
+        CellStores::Partial {
+            overwrite: Some((1, 1, 5, 3)), prior: vec![(0, 0, 8, 1), (0, 3, 8, 4), (0, 1, 1, 3), (5, 1, 8, 3)],
+        },
+    );
+    assert_eq!(cell_stores(size, [(8, 0, 12, 4)].into_iter(), false),
+        CellStores::Partial { overwrite: None, prior: vec![] });
 }
 
 /// A Vulkan 3D mip is one cell. Send one rectangle per proved Z slice

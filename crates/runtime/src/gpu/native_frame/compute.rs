@@ -3511,6 +3511,8 @@ impl ExactBufferWrite {
 /// Record every independently bound output in one history transaction.
 struct DispatchWrites {
     claims: Vec<(super::resource::Claim, Vec<super::resource::Store>, Vec<super::resource::Backing>)>,
+    indirect_image_cover: Vec<(Surface, super::issue::seam::Span, super::images::Must)>,
+    append_buffer_cover: Vec<(usize, Vec<GuestRange>)>,
 }
 
 /// Command evidence from the native owners of metadata and frame history.
@@ -3520,6 +3522,42 @@ pub(super) trait DispatchEvidence: Send + Sync {
     fn previous_image(&self, op: super::resource::Operation, input: u32, surface: Surface, span: super::issue::seam::Span)
         -> Result<Option<Vec<super::resource::VersionId>>, &'static str>;
     fn published(&self, op: super::resource::Operation, output: u32, region: super::resource::Region, version: super::resource::VersionId);
+
+    /// These bounds require command-time evidence for the complete append.
+    /// A counter increment by itself does not prove that any entry was stored.
+    fn append_stores(&self, _op: super::resource::Operation, _output: usize, _list: GuestRange, _buffer: BufRef)
+        -> Result<Option<AppendStores>, &'static str> { Ok(None) }
+
+    /// Supply the indices the bound shader can actually read, from the
+    /// same ordered counter/list generation and any selector inputs.
+    fn append_reads(&self, _op: super::resource::Operation, _input: usize, _list: GuestRange, _buffer: BufRef)
+        -> Result<Option<AppendReads>, &'static str> { Ok(None) }
+
+    /// Extra store coverage proven from the actual indirect arguments,
+    /// shader index inputs and selected image. The result names absolute
+    /// layer and mip coordinates of this operation's stores.
+    fn indirect_image_stores(
+        &self, _op: super::resource::Operation, _output: usize, _surface: Surface, _words: &[u32; 8],
+    ) -> Result<Vec<(u32, u32, super::images::CoverRect)>, &'static str> { Ok(Vec::new()) }
+}
+
+pub(super) struct AppendStores {
+    pub counter_output: usize,
+    pub counter_before: super::resource::VersionId,
+    pub begin: u32,
+    pub end: u32,
+    pub initialized: Vec<(u32, u32)>,
+}
+
+pub(super) struct AppendReads {
+    pub writer: super::resource::Operation,
+    pub counter: GuestRange,
+    pub counter_buffer: BufRef,
+    pub counter_version: super::resource::VersionId,
+    pub begin: u32,
+    pub end: u32,
+    pub initialized: Vec<(u32, u32)>,
+    pub reachable: Vec<(u32, u32)>,
 }
 
 fn fixed_buffer_descriptor(v: Vsharp) -> bool {
@@ -3538,16 +3576,155 @@ fn fixed_buffer_span(v: Vsharp, bound: GuestRange) -> Option<GuestRange> {
     Some(GuestRange { len, ..bound })
 }
 
+fn inspect_dispatch_buffer(
+    cx: &mut Ctx<'_>, op: super::resource::Operation, bytes: GuestRange, buf: BufRef,
+    mut accepts: impl FnMut(&super::resource::ResourceVersion) -> bool,
+) -> Result<(), &'static str> {
+    use super::resource::{Access, Evidence, Region, Resource, checked_end};
+    let region = Region { resource: Resource::Buffer(buf), bytes, rect: None, z: None, samples: None };
+    let backing = super::resolve::resident_runs(cx.io.arena, &*cx.images, region)?;
+    super::resolve::check_dispatch_input(cx.io.arena, op, region, &backing)?;
+    let mut next = bytes.base;
+    cx.images.with_history(&mut |history| history.inspect(region, &backing, Access::Gpu { op, usage: Use::Read },
+        &mut |clip, evidence| {
+            let Evidence::Version(version) = evidence else { return Err("dispatch_indexed_version_unproven") };
+            if clip.bytes.base != next || !accepts(version) {
+                return Err("dispatch_indexed_version_changed");
+            }
+            next = checked_end(clip.bytes)?;
+            Ok(())
+        }))?;
+    if next != checked_end(bytes)? { return Err("dispatch_indexed_version_unproven"); }
+    Ok(())
+}
+
+impl AppendReads {
+    fn pin(
+        &self, cx: &mut Ctx<'_>, op: super::resource::Operation, list: GuestRange, buffer: BufRef,
+        reads: &[GuestRange],
+    ) -> Result<(), &'static str> {
+        use super::resource::{ClearValue, Content, Coverage, Producer};
+        if self.counter.len != 4 || self.counter.base % 4 != 0 {
+            return Err("dispatch_append_counter_unproven");
+        }
+        inspect_dispatch_buffer(cx, op, self.counter, self.counter_buffer,
+            |version| version.id == self.counter_version
+                && matches!(&version.producer, Producer::Gpu { write, .. } if write.declaration().op == self.writer)
+                && (version.content == Content::Plain || version.content == Content::Clear(ClearValue::Fill(self.end))))?;
+        for &clip in reads {
+            let device = super::ranges::command_buffer_clip(list, buffer, clip).ok_or("dispatch_buffer_store_bounds")?;
+            inspect_dispatch_buffer(cx, op, clip, device, |version|
+                matches!(&version.producer, Producer::Gpu { write, .. }
+                    if write.declaration().op == self.writer && write.store().overwrite == Coverage::Whole))?;
+        }
+        Ok(())
+    }
+}
+
+impl AppendStores {
+    fn clips(
+        &self, cx: &mut Ctx<'_>, op: super::resource::Operation, bound: &[Bound],
+        list: GuestRange, descriptor: Vsharp,
+    ) -> Result<Vec<(GuestRange, bool)>, &'static str> {
+        use super::resource::{ClearValue, Content};
+        let (counter, buffer) = bound.iter().find_map(|binding| {
+            let Bound::Buffer { res, placed, written: true, .. } = binding else { return None };
+            (*res == self.counter_output && placed.range.len == 4 && placed.range.base % 4 == 0)
+                .then(|| placed.buf.map(|buf| (placed.range, buf))).flatten()
+        }).ok_or("dispatch_append_counter_unproven")?;
+        inspect_dispatch_buffer(cx, op, counter, buffer, |version|
+            version.id == self.counter_before && version.content == Content::Clear(ClearValue::Fill(self.begin)))?;
+        let clips = super::storeproof::append_read_clips(list, descriptor, self.begin, self.end,
+            &self.initialized, &self.initialized).ok_or("dispatch_append_store_unproven")?;
+        Ok(clips.into_iter().map(|clip| (clip, true)).collect())
+    }
+}
+
+/// A possibly written piece retains known contents only in the same
+/// current binding. An absent initializer is recorded as missing and
+/// refuses a later read of that piece. Real shader reads are pinned before
+/// this point even when the same dispatch will overwrite their destination.
+fn preserve_dispatch_stores(
+    cx: &mut Ctx<'_>, op: super::resource::Operation, reach: super::resource::Region,
+    runs: &[super::resource::Backing], out: &mut Vec<super::resource::Store>,
+) -> Result<(), &'static str> {
+    use super::resource::{Access, Content, Coverage, Evidence, Store};
+    let mut previous = Vec::new();
+    cx.images.with_history(&mut |history| history.inspect(reach, runs, Access::Gpu { op, usage: Use::Read },
+        &mut |region, evidence| {
+            let content = match evidence {
+                Evidence::Version(version) => preserved_dispatch_content(region.resource, version.region.resource)?,
+                Evidence::Missing(why) if matches!(why, "read_before_write" | "resource_missing_contents") => Content::Unknown(why),
+                // An unresolved writer or an unfinished transfer still needs
+                // its original visibility decision. Keep that refusal.
+                Evidence::Missing(why) => return Err(why),
+                Evidence::Blocked(_) => {
+                    previous.push((region, None));
+                    return Ok(());
+                }
+            };
+            previous.push((region, Some(content)));
+            Ok(())
+        }))?;
+    if previous.is_empty() { return Err("resource_missing_backing"); }
+    for (region, content) in previous {
+        let backing = runs.iter().find_map(|run| run.clip(region.bytes).ok()).ok_or("resource_missing_backing")?;
+        if !content.is_some_and(|content| matches!(content, Content::Unknown(_))) {
+            super::resolve::check_dispatch_input(cx.io.arena, op, region, &[backing])?;
+        }
+        let content = content.ok_or("dispatch_previous_contents_unproven")?;
+        out.push(Store { region, overwrite: Coverage::None, content, origin: None });
+    }
+    Ok(())
+}
+
+fn preserved_dispatch_content(
+    request: super::resource::Resource, previous: super::resource::Resource,
+) -> Result<super::resource::Content, &'static str> {
+    use super::resource::{Content, Resource};
+    match (request, previous) {
+        (Resource::Image { id, surface, span }, Resource::Image { id: old, surface: source, span: saved })
+            if id == old && surface.image == source.image && surface.aspect == source.aspect
+                && surface.format == source.format && saved.covers(&span) => Ok(Content::Native),
+        (Resource::Buffer(buffer), Resource::Buffer(source)) if buffer.buffer == source.buffer => Ok(Content::Plain),
+        _ => Err("resource_alias_unproven"),
+    }
+}
+
+#[test]
+fn n16e_partial_output_requires_the_same_image_lifetime_and_mip() {
+    use ash::vk::Handle;
+    use super::resource::{Content, ImageId, Resource};
+    let id = ImageId { logical: 8, incarnation: 1 };
+    let span = super::issue::seam::Span { base: 8192, lo: 0, hi: 0, first: 0, count: 1 };
+    let surface = Surface { base: span.base, image: vk::Image::from_raw(9), view: vk::ImageView::from_raw(11),
+        format: vk::Format::R8G8B8A8_UNORM, aspect: vk::ImageAspectFlags::COLOR,
+        image_aspect: vk::ImageAspectFlags::COLOR, extent: vk::Extent3D { width: 8, height: 4, depth: 1 } };
+    let image = |id, surface, span| Resource::Image { id, surface, span };
+    let target = image(id, surface, span);
+    assert_eq!(preserved_dispatch_content(target, target), Ok(Content::Native));
+    assert_eq!(preserved_dispatch_content(target, image(id, Surface { view: vk::ImageView::from_raw(12), ..surface }, span)),
+        Ok(Content::Native));
+    for prior in [
+        image(ImageId { incarnation: 2, ..id }, surface, span),
+        image(id, Surface { format: vk::Format::R16G16B16A16_SFLOAT, ..surface }, span),
+        image(id, Surface { image: vk::Image::from_raw(10), ..surface }, span),
+        image(id, surface, super::issue::seam::Span { lo: 1, hi: 1, ..span }),
+    ] {
+        assert_eq!(preserved_dispatch_content(target, prior), Err("resource_alias_unproven"));
+    }
+}
+
 impl DispatchWrites {
     fn prepare(
         cx: &mut Ctx<'_>, at: At, cb: vk::CommandBuffer, bound: &[Bound],
         exact: Option<(usize, ExactBufferWrite)>, volume: Option<(usize, overwrite::VolumeCell)>,
         analysed: &Analysed, launch: &overwrite::Launch<'_>, wave64: bool, scalar_block: Option<&[u32]>,
-        whole_volume: bool, descriptors: &[Option<Vsharp>], evidence: Option<&dyn DispatchEvidence>,
+        whole_volume: bool, indirect: bool, descriptors: &[Option<Vsharp>], evidence: Option<&dyn DispatchEvidence>,
         proof: super::resource::BindingProof,
     ) -> Result<Self, &'static str> {
         use super::resource::{Coverage, Region, Resource, Store, Content, WriteDeclaration};
-        let mut prepared = Self { claims: Vec::new() };
+        let mut prepared = Self { claims: Vec::new(), indirect_image_cover: Vec::new(), append_buffer_cover: Vec::new() };
         let op = match &proof {
             super::resource::BindingProof::Prepared(op) => *op,
             super::resource::BindingProof::Dynamic(ticket) => ticket.consumer,
@@ -3565,18 +3742,39 @@ impl DispatchWrites {
             });
             let singleton = launch.whole_groups && launch.groups == [1; 3] && launch.local == [1; 3];
             let descriptor = descriptors[*res].filter(|&v| fixed_buffer_descriptor(v));
-            let initialise_grid = descriptor.is_some_and(|v| {
+            let grid_prefix = descriptor.and_then(|v| {
                 let accesses = &analysed.buffer_accesses[*res];
-                accesses.grids.iter().any(|grid| {
-                    grid.initializes(v, placed.range.len, launch.user, launch.groups, launch.local, launch.whole_groups)
-                }) || scalar_block.is_some_and(|block| accesses.group_grids.iter().any(|grid| {
+                if scalar_block.is_some_and(|block| accesses.group_grids.iter().any(|grid| {
                     grid.initializes(v, placed.range.len, block, launch.groups, launch.local, wave64, launch.whole_groups)
-                }))
+                })) {
+                    Some(placed.range.len)
+                } else {
+                    accesses.grids.iter().filter_map(|grid|
+                        grid.initialized_prefix(v, placed.range.len, launch.user, launch.groups, launch.local, launch.whole_groups)
+                    ).max()
+                }
             });
-            let clips = if let Some(write) = complete {
+            let append = if complete.is_none() && !analysed.plan.resources[*res].read
+                && let Some(descriptor) = descriptor && descriptor.stride == 4
+                && let Some(evidence) = evidence
+                && let Some(append) = evidence.append_stores(op, *res, placed.range, buffer)?
+            {
+                if append.counter_output == *res || !analysed.plan.resources.get(append.counter_output)
+                    .is_some_and(|counter| counter.kind == ResKind::Buffer && counter.atomic && counter.written)
+                {
+                    return Err("dispatch_append_counter_unproven");
+                }
+                Some(append.clips(cx, op, bound, placed.range, descriptor)?)
+            } else { None };
+            let clips = if let Some(clips) = append {
+                prepared.append_buffer_cover.push((*res, clips.iter().map(|&(clip, _)| clip).collect()));
+                if clips.is_empty() { continue; }
+                clips
+            } else if let Some(write) = complete {
                 vec![(write.range(), true)]
-            } else if initialise_grid {
-                vec![(placed.range, true)]
+            } else if let Some(prefix) = grid_prefix {
+                super::ranges::buffer_clips(placed.range, [(0, placed.range.len, false), (0, prefix, true)].into_iter())
+                    .ok_or("dispatch_buffer_store_bounds")?
             } else {
                 descriptor.and_then(|v| {
                     let limit = fixed_buffer_span(v, placed.range)?;
@@ -3586,33 +3784,49 @@ impl DispatchWrites {
                 })
                     .unwrap_or_else(|| vec![(placed.range, false)])
             };
-            for (bytes, initializes) in clips {
-                let device = super::ranges::command_buffer_clip(placed.range, buffer, bytes).ok_or("resource_missing_backing")?;
-                let metadata = matches!(complete, Some(ExactBufferWrite::Fill(_)))
-                    && evidence.is_some_and(|evidence| evidence.metadata_fill(op, *res as u32, bytes, device));
-                let resource = if metadata { Resource::Metadata(device) } else { Resource::Buffer(device) };
-                let reach = Region { resource, bytes, rect: None, z: None, samples: None };
-                let pieces = super::resolve::resident_runs(cx.io.arena, &*cx.images, reach)?;
-                let overwrite = if initializes { Coverage::Whole } else { Coverage::None };
-                let load = if initializes { Coverage::None } else { Coverage::Whole };
-                if !initializes {
-                    super::resolve::check_dispatch_input(cx.io.arena, op, reach, &pieces)?;
-                }
-                let declaration = if metadata {
-                    super::metaclear::metadata_write(op, *res as u32, Use::Write, bytes, device, overwrite)?
-                } else {
-                    WriteDeclaration { op, output: *res as u32, usage: Use::Write, reach, load, overwrite }
+            let bytes = super::ranges::clip_envelope(&clips).ok_or("dispatch_buffer_store_bounds")?;
+            let device = super::ranges::command_buffer_clip(placed.range, buffer, bytes).ok_or("resource_missing_backing")?;
+            let metadata = matches!(complete, Some(ExactBufferWrite::Fill(_)))
+                && evidence.is_some_and(|evidence| evidence.metadata_fill(op, *res as u32, bytes, device));
+            let region_for = |clip| -> Result<Region, &'static str> {
+                let buffer = super::ranges::command_buffer_clip(bytes, device, clip).ok_or("resource_physical_overflow")?;
+                let resource = if metadata { Resource::Metadata(buffer) } else { Resource::Buffer(buffer) };
+                Ok(Region { resource, bytes: clip, rect: None, z: None, samples: None })
+            };
+            let reach = region_for(bytes)?;
+            let pieces = super::resolve::resident_runs(cx.io.arena, &*cx.images, reach)?;
+            let initialized = clips.iter().filter_map(|&(clip, proven)| proven.then_some(clip)).max_by_key(|clip| clip.len);
+            let overwrite = initialized.map_or(Coverage::None, |clip|
+                if clip == bytes { Coverage::Whole } else { Coverage::Bytes(clip) });
+            let declaration = if metadata {
+                super::metaclear::metadata_write(op, *res as u32, Use::Write, bytes, device, overwrite)?
+            } else {
+                WriteDeclaration { op, output: *res as u32, usage: Use::Write, reach, load: Coverage::None, overwrite }
+            };
+            let mut stores = Vec::new();
+            for (clip, _) in clips {
+                let region = region_for(clip)?;
+                let clipped;
+                let runs = if clip == bytes { pieces.as_slice() } else {
+                    clipped = pieces.iter().filter_map(|&piece| {
+                        let span = super::resolve::backing_bytes(piece);
+                        let base = span.base.max(clip.base);
+                        let end = (span.base + span.len).min(clip.base + clip.len);
+                        (base < end).then(|| piece.clip(GuestRange { base, len: end - base }))
+                    }).collect::<Result<Vec<_>, _>>()?;
+                    clipped.as_slice()
                 };
-                let stores = pieces.iter().map(|&piece| {
-                    let subrange = super::resolve::backing_bytes(piece);
-                    let buffer = super::ranges::command_buffer_clip(bytes, device, subrange).ok_or("resource_physical_overflow")?;
-                    let resource = if metadata { Resource::Metadata(buffer) } else { Resource::Buffer(buffer) };
-                    Ok(Store { region: Region { resource, bytes: subrange, ..reach },
-                        overwrite, content: complete.map_or(Content::Plain, ExactBufferWrite::content),
-                        origin: complete.and_then(ExactBufferWrite::origin) })
-                }).collect::<Result<Vec<_>, &'static str>>()?;
-                outputs.push((declaration, stores, pieces));
+                if initialized == Some(clip) {
+                    for &run in runs {
+                        stores.push(Store { region: region_for(super::resolve::backing_bytes(run))?,
+                            overwrite: Coverage::Whole, content: complete.map_or(Content::Plain, ExactBufferWrite::content),
+                            origin: complete.and_then(ExactBufferWrite::origin) });
+                    }
+                } else {
+                    preserve_dispatch_stores(cx, op, region, runs, &mut stores)?;
+                }
             }
+            outputs.push((declaration, stores, pieces));
         }
         let mut cells = Vec::new();
         dispatch_seal::image_outputs(bound, |res, surface, mip, layers, words| {
@@ -3623,7 +3837,19 @@ impl DispatchWrites {
                 return Err("dispatch_output_view_unavailable");
             }
             let t = Tsharp::decode(words);
-            let rectangles = overwrite::history_rects(analysed, res, &t, layers, launch, wave64);
+            let mut rectangles = overwrite::history_rects(analysed, res, &t, layers, launch, wave64);
+            if indirect && t.ty == 9 && let Some(evidence) = evidence {
+                for (layer, mip, rect) in evidence.indirect_image_stores(op, res, surface, words)? {
+                    let level = mip.checked_sub(t.base_level).filter(|_| mip <= t.last_level)
+                        .ok_or("dispatch_image_store_bounds")?;
+                    if layer < layers.0 || layer - layers.0 >= layers.1
+                        || rect.0 >= rect.2 || rect.1 >= rect.3
+                    {
+                        return Err("dispatch_image_store_bounds");
+                    }
+                    rectangles.push((layer, level, rect));
+                }
+            }
             cells.push((res, surface, mip, layers, t.base_level, rectangles));
             Ok(())
         })?;
@@ -3639,27 +3865,45 @@ impl DispatchWrites {
                     for layer in first..first.checked_add(count).ok_or("dispatch_image_cell_layout")? {
                         let reach = super::ranges::image_cell(id, layout, surface, mip, layer)?;
                         let size = &layout.layout.mips[mip as usize];
-                        let full = full_volume || super::storeproof::rects_cover(
+                        let coverage = overwrite::cell_stores((size.texel_w, size.texel_h),
                             rectangles.iter().filter_map(|&(slice, level, rect)| {
                                 (slice == layer && base_level.checked_add(level) == Some(mip)).then_some(rect)
-                            }), size.texel_w, size.texel_h);
-                        regions.push((res, reach, full));
+                            }), full_volume);
+                        regions.push((res, reach, coverage, (size.texel_w, size.texel_h)));
                     }
                 }
                 Ok(())
             })?;
-            for (res, reach, full) in regions {
+            for (res, reach, coverage, extent) in regions {
                 let pieces = super::resolve::resident_runs(cx.io.arena, &*cx.images, reach)?;
-                let overwrite = if full { Coverage::Whole } else { Coverage::None };
-                let load = if full { Coverage::None } else { Coverage::Whole };
-                if !full {
-                    super::resolve::check_dispatch_input(cx.io.arena, op, reach, &pieces)?;
+                let mut stores = Vec::new();
+                let overwrite = match coverage {
+                    overwrite::CellStores::Whole => Coverage::Whole,
+                    overwrite::CellStores::Partial { overwrite: Some(rect), prior } => {
+                        for rect in prior {
+                            preserve_dispatch_stores(cx, op, Region { rect: Some(rect), ..reach }, &pieces, &mut stores)?;
+                        }
+                        Coverage::Texels { rect, extent }
+                    }
+                    overwrite::CellStores::Partial { overwrite: None, .. } => {
+                        preserve_dispatch_stores(cx, op, reach, &pieces, &mut stores)?;
+                        Coverage::None
+                    }
+                };
+                if overwrite != Coverage::None {
+                    let rect = match overwrite { Coverage::Texels { rect, .. } => Some(rect), _ => None };
+                    stores.extend(pieces.iter().map(|&backing| Store {
+                        region: Region { bytes: super::resolve::backing_bytes(backing), rect, ..reach },
+                        overwrite: Coverage::Whole, content: Content::Native, origin: None,
+                    }));
+                    if indirect && let Resource::Image { surface, span, .. } = reach.resource {
+                        let cover = rect.map_or(super::images::Must::Whole, |rect|
+                            super::images::Must::Rect { rect, extent });
+                        prepared.indirect_image_cover.push((surface, span, cover));
+                    }
                 }
-                let declaration = WriteDeclaration { op, output: res as u32, usage: Use::Write, reach, load, overwrite };
-                let stores = pieces.iter().map(|&backing| Store {
-                    region: Region { bytes: super::resolve::backing_bytes(backing), ..reach },
-                    overwrite, content: Content::Native, origin: None,
-                }).collect();
+                let declaration = WriteDeclaration { op, output: res as u32, usage: Use::Write,
+                    reach, load: Coverage::None, overwrite };
                 outputs.push((declaration, stores, pieces));
             }
         }
@@ -3707,6 +3951,8 @@ impl DispatchWrites {
             if let Some(store) = stores.first()
                 && let Resource::Image { surface, span, .. } = store.region.resource
                 && span.lo == 0
+                && stores.iter().all(|store| store.region.rect.is_none()
+                    && !matches!(store.content, super::resource::Content::Unknown(_)))
                 && let Some((range, layer, home)) = cx.images.live_complete_stamps(surface, span.first, (span.first, 1))
                 && let (Some(first), Some(last)) = (stores.first(), stores.last())
                 && first.region.bytes.base == range.base
@@ -3744,6 +3990,9 @@ impl DispatchWrites {
         }).collect::<Vec<_>>());
         let mut ids = Vec::new();
         cx.io.rec.publish_resource_writes(&mut pieces, validation, &mut ids)?;
+        for (surface, span, cover) in self.indirect_image_cover {
+            cx.images.mark_written_cover(surface.base, span.lo, span.hi, (span.first, span.count), cover);
+        }
         if let Some((chain, recorded)) = ordered_temporal {
             chain.lock().published(recorded, &ids)?;
         }
@@ -7244,6 +7493,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
         let pin_image_inputs = cx.unrun.is_live() && !run_all && cx.io.arena.visibility().is_ok();
         let mut buffer_descriptors = if pin_image_inputs { vec![None; plan.resources.len()] } else { Vec::new() };
+        let mut append_inputs = Vec::new();
         let mut image_inputs = Vec::new();
         let mut zero_comparison_input = conditional.as_ref().map(|(_, input, ids)| (*input, ids.clone()));
         let mut storage_windows = Vec::new();
@@ -7683,13 +7933,32 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         // (`DS_HEAP_PROBE`, research: the descriptor this written range came from, with where its words came from.)
                         crate::heapprobe::note_desc(probe_desc(&guest, &res.dwords, i as u32, slot.binding, &user, code_base, placed.range, &w));
                     }
+                    let indexed = if pin_image_inputs && !WHAT_IF && !ALL_WHY && res.read && !res.written
+                        && analysed.buffer_accesses[i].reads.is_none()
+                        && let Some(v) = vsharp.filter(|&v| fixed_buffer_descriptor(v) && v.stride == 4)
+                        && let Some(buffer) = placed.buf
+                        && let Some(evidence) = self.dispatch_evidence.as_deref()
+                    {
+                        let op = cx.io.rec.write_claims().and_then(|claims| claims.operation(*at, 0)).map_err(Why::new)?;
+                        if let Some(proof) = evidence.append_reads(op, i, placed.range, buffer)
+                            .map_err(|why| Why::at(why, base))?
+                        {
+                            let clips = super::storeproof::append_read_clips(placed.range, v, proof.begin, proof.end,
+                                &proof.initialized, &proof.reachable)
+                                .ok_or_else(|| Why::at("dispatch_append_read_unproven", base))?;
+                            append_inputs.push((i, op, proof, clips));
+                            append_inputs.last().map(|entry| entry.3.as_slice())
+                        } else { None }
+                    } else { None };
                     // A buffer the program reads over an image's memory reads the image's bytes: put in the arena first.
                     if res.read {
-                        if let Err(n) = serve_images_in(&mut *cx.images, &mut cx.io, placed.range) {
-                            if !run_all {
-                                return Err(Why::at(n, base));
+                        for &clip in indexed.unwrap_or(std::slice::from_ref(&placed.range)) {
+                            if let Err(n) = serve_images_in(&mut *cx.images, &mut cx.io, clip) {
+                                if !run_all {
+                                    return Err(Why::at(n, clip.base));
+                                }
+                                taints.push((n, clip.base, Vec::new()));
                             }
-                            taints.push((n, base, Vec::new()));
                         }
                     }
                     let info = ri + tr::RES_INFO_DWORDS as usize * i;
@@ -7708,7 +7977,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     });
                     let mut reads = read_clips.as_deref().into_iter().flatten().map(|&(clip, _)| clip);
                     let blocked = if res.read && placed.range.len > 0 && !shared_record {
-                        if read_clips.is_some() {
+                        if let Some(indexed) = indexed {
+                            indexed.iter().copied().find(|&clip| compute_decision!(trace, epoch0, BUFFER_WRITER, check_buffer_writer(&cx.unrun, clip)))
+                        } else if read_clips.is_some() {
                             reads.find(|&clip| compute_decision!(trace, epoch0, BUFFER_WRITER, check_buffer_writer(&cx.unrun, clip)))
                         } else {
                             compute_decision!(trace, epoch0, BUFFER_WRITER, check_buffer_writer(&cx.unrun, placed.range)).then_some(placed.range)
@@ -7723,7 +7994,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             taints.push((refusal::UNRUN_WRITER_READ, blocked.base, cx.unrun.roots_or_unknown(blocked)));
                         }
                     }
-                    if !res.written && placed.range.len > 0 {
+                    if !res.written && placed.range.len > 0 && indexed.is_none() {
                         if let Some(kind) = cx.io.arena.save_hole(placed.range) {
                             if !covered(&self.written, placed.range) {
                                 // A page the CPU rewrote between reads, with the version this submission sees in the save: the
@@ -7958,7 +8229,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         // A read of it, more levels than views, or levels no proof names are refused by name (the dispatch's
                         // writes would not be known).
                         let named = |n: &'static str| Why::named(refusal::STORAGE_MIPS, n, t.base);
-                        if !compute_decision!(trace, epoch0, MIP_READ, storage_mips_write_only(res)) {
+                        if !compute_decision!(trace, epoch0, MIP_READ, storage_mips_write_only(res)) || res.atomic {
                             return Err(named("storage_mips_read"));
                         }
                         if !compute_decision!(trace, epoch0, MIP_SPAN, storage_mips_span_fits(&t)) {
@@ -8025,8 +8296,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         if let Some(pair) = pair_trace.as_deref_mut() {
                             pair.resource(i, "image_surface");
                         }
-                        let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, res.written, res.read, volume_cell.filter(|(index, _)| *index == i).map(|(_, cell)| cell), uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?;
-                        if pin_image_inputs && res.read && !surface.is_null() && !super::images::is_null_stand_in(t.base) {
+                        let reads_contents = res.read || res.atomic;
+                        let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, res.written, reads_contents, volume_cell.filter(|(index, _)| *index == i).map(|(_, cell)| cell), uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?;
+                        if pin_image_inputs && reads_contents && !surface.is_null() && !super::images::is_null_stand_in(t.base) {
                             let (lo, hi) = if res.written {
                                 let level = super::images::view_base_level(&t);
                                 (level, level)
@@ -9207,6 +9479,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             for binding in &bound {
                 let Bound::Buffer { res, placed, .. } = binding else { continue };
                 let Some(buffer) = placed.buf else { continue };
+                if let Some((_, operation, proof, clips)) = append_inputs.iter().find(|(index, ..)| index == res) {
+                    if *operation != consumer { return Err(Why::new("write_recording_changed")); }
+                    proof.pin(cx, consumer, placed.range, buffer, clips).map_err(|why| Why::at(why, placed.range.base))?;
+                    continue;
+                }
                 if !plan.resources[*res].read || placed.range.len == 0 || (ordered_arguments
                     && dispatch_seal::shares_indirect_record(d.indirect.zip(args), placed.range, buffer))
                 {
@@ -9305,7 +9582,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             // Deferred scalar loads have no proved CPU words in this block.
             let scalar_block = (jobs.is_empty() && !run_all).then_some(block.as_slice());
             Some(DispatchWrites::prepare(cx, *at, cb, &bound, exact, volume_cell, &analysed, &ovw, wave64, scalar_block,
-                whole_volume, &buffer_descriptors, self.dispatch_evidence.as_deref(), proof).map_err(Why::new)?)
+                whole_volume, !direct, &buffer_descriptors, self.dispatch_evidence.as_deref(), proof).map_err(Why::new)?)
         } else {
             None
         };
@@ -9510,7 +9787,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             // The words armed above are for the writes of this dispatch only.
             cx.images.disarm_color_words();
         }
-        if let Some(writes) = dispatch_writes {
+        let mut append_buffer_cover = Vec::new();
+        if let Some(mut writes) = dispatch_writes {
             let temporal = if super::output_settings::observe_temporal() && !run_all && !WHAT_IF && !ALL_WHY {
                 let lookup = match (specs.as_ref(), by_header.as_ref()) {
                     (Some((specs, addresses)), _) => ComputeLookup::Specs(specs, *addresses),
@@ -9521,6 +9799,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             } else {
                 None
             };
+            append_buffer_cover = std::mem::take(&mut writes.append_buffer_cover);
             writes.finish(cx, cb, None, temporal, self.dispatch_evidence.as_deref(), ordered_temporal, lookup).map_err(Why::new)?;
         }
         // A dispatch the dataflow proves fills memory with one word of its user data (`fillproof`: a straight-line program whose
@@ -9551,7 +9830,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 && f.range.len <= p.range.len && p.range.base.checked_add(p.range.len).is_some()).then_some(p)
         });
         for b in &bound {
-            if let Bound::Buffer { placed, written: true, .. } = b {
+            if let Bound::Buffer { res, placed, written: true, .. } = b {
                 if placed.range.len > 0 {
                     // (A live engine keeps neither set: its arena's pending-write table is what guards a later read.)
                     if !self.live {
@@ -9560,7 +9839,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     }
                     // A fill proven earlier no longer holds where this dispatch wrote. The bytes a proven fill dispatch wrote are
                     // its range, not the whole of its descriptor's range: an earlier proven fill of the rest stands.
-                    if destination.is_none() {
+                    if let Some((_, clips)) = append_buffer_cover.iter().find(|(index, _)| index == res) {
+                        for &clip in clips { cx.images.memory_written(clip); }
+                    } else if destination.is_none() {
                         cx.images.memory_written(bytes_written(placed.range, filled.as_ref().and_then(|f| f.as_ref().ok()).map(|f| f.range)));
                     }
                 }

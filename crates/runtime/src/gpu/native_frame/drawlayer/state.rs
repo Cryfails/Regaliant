@@ -130,6 +130,37 @@ pub(crate) struct Owner {
     pub height: u32,
     pub info_read: bool,
     pub extent_read: bool,
+    /// The 16 `{register index, value}` pairs the title's targets setter copies for this owner when it binds it to a colour slot: the
+    /// owner's own words at `owner+0xdc` (`owner+0x15c` when the set's flag bit 0 is set), raw (`Targets::note_blocks`). `None`: not a
+    /// colour slot's owner, or the block could not be read.
+    pub block: Option<[u64; 16]>,
+}
+
+/// Where an owner's colour block sits (`+9120a9`, `+9120c5`, `+9120f2`): `owner+0xdc`, or `owner+0x15c` when the set's flag dword has bit 0.
+pub(crate) const COLOR_BLOCK: u64 = 0xdc;
+pub(crate) const COLOR_BLOCK_FLAGGED: u64 = 0x15c;
+/// The depth owner's block of 17 pairs (`+91254a..+91259e`, 0x88 bytes at `owner+0x1dc`).
+pub(crate) const DEPTH_BLOCK: u64 = 0x1dc;
+
+/// What the title's targets setter passes for one colour slot (`+9120b9..+9120f2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColorSlot {
+    /// The owner is bound: its block of 16 pairs.
+    Bound([u64; 16]),
+    /// No owner, or one whose usage byte fails the setter's test (`(byte +0x62 | 2) == 3`): the setter passes 0 and the null template is sent.
+    Null,
+    /// The owner's usage byte or block was not read: nothing is stated.
+    Unread,
+}
+
+/// What the setter passes for the depth owner (`+912429`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DepthSlot {
+    /// The owner's block of 17 pairs, copied verbatim.
+    Block([u64; 17]),
+    /// No depth owner: the null template is sent.
+    Null,
+    Unread,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -138,12 +169,68 @@ pub(crate) struct Targets {
     pub depth: Owner,
     /// The set's flag dword (`set+0x48`).
     pub flags: u32,
+    /// Bit `n` set: colour slot `n`'s owner passed the setter's own usage test (`owner != 0 && (byte +0x62 | 2) == 3`).
+    pub bound: u8,
+    /// The depth owner's 17 pairs (`owner+0x1dc`), when there is an owner and they could be read.
+    pub depth_block: Option<[u64; 17]>,
 }
 
 /// The first 80 bytes of an attachment set, as the title lays them out.
 pub(crate) const SET_BYTES: usize = 0x50;
 
+impl Owner {
+    /// The setter's own usage test for a colour slot (`+9120b9..+9120c3`): `owner != 0` and `(byte +0x62 | 2) == 3`. `None` when the byte was
+    /// not read, so the test cannot be applied.
+    pub(crate) fn binds_color(&self) -> Option<bool> {
+        if self.address == 0 {
+            return Some(false);
+        }
+        self.info_read.then(|| (self.info[2] | 2) == 3)
+    }
+}
+
 impl Targets {
+    /// Reads the owner blocks the setter copies (the closures read the memory; every value they return is the title's own words). Called by
+    /// the hook after `decode`, so the blocks are the ones the setter reads at this very call. `color` reads 16 pairs at an address, `depth` 17.
+    pub(crate) fn note_blocks(
+        &mut self, mut color: impl FnMut(u64) -> Option<[u64; 16]>, mut depth: impl FnMut(u64) -> Option<[u64; 17]>,
+    ) {
+        let offset = if self.flags & 1 != 0 { COLOR_BLOCK_FLAGGED } else { COLOR_BLOCK };
+        for slot in 0..8 {
+            let owner = &mut self.colors[slot];
+            if owner.binds_color() == Some(true) {
+                self.bound |= 1 << slot;
+                owner.block = color(owner.address.wrapping_add(offset));
+            }
+        }
+        if self.depth.address != 0 {
+            self.depth_block = depth(self.depth.address.wrapping_add(DEPTH_BLOCK));
+        }
+    }
+
+    /// What the setter passes for colour slot `slot`.
+    pub(crate) fn color_slot(&self, slot: usize) -> ColorSlot {
+        let Some(owner) = self.colors.get(slot) else { return ColorSlot::Unread };
+        match owner.binds_color() {
+            Some(false) => ColorSlot::Null,
+            Some(true) => owner.block.map_or(ColorSlot::Unread, ColorSlot::Bound),
+            None => ColorSlot::Unread,
+        }
+    }
+
+    /// What the setter passes for the depth owner.
+    pub(crate) fn depth_slot(&self) -> DepthSlot {
+        if self.depth.address == 0 {
+            return DepthSlot::Null;
+        }
+        self.depth_block.map_or(DepthSlot::Unread, DepthSlot::Block)
+    }
+
+    /// The depth owner's format code the setter reads (`owner+0x1e0 & 3`, the value dword of the block's first pair), when the block was read.
+    pub(crate) fn depth_format(&self) -> Option<u32> {
+        self.depth_block.map(|block| (block[0] >> 32) as u32 & 3)
+    }
+
     /// Builds the targets of one set. `owner` reads one owner object (it is called for non-null pointers only).
     pub(crate) fn decode(set: &[u8; SET_BYTES], mut owner: impl FnMut(u64) -> Owner) -> Targets {
         let qword = |at: usize| u64::from_le_bytes(set[at..at + 8].try_into().unwrap());
@@ -175,6 +262,9 @@ pub(crate) struct Viewport {
     /// with the other four (`ALTERNATE_IGNORED_BITS`), so the extent above is the title's own; the raw word is here so
     /// those four bits are recorded, not dropped unseen.
     pub alternate_word: Option<u32>,
+    /// The top bits the viewport builder ORs into the two viewport scissor words (`template & 0x80008000`, dwords 1 and 3 of the 16 bytes at
+    /// `eboot+0x2783670`: entries 6 and 7 of the viewport template, `+1d1f507`, `+1d1f50e`), read where the builder reads them. `None`: not read.
+    pub flags: Option<[u32; 2]>,
 }
 
 /// The bits of the alternate viewport's extent word the title's own function ignores (bits 14 and 15 of the width half,
@@ -475,11 +565,18 @@ impl State {
     pub(crate) fn set_viewport(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
         let rect = [x0, y0, x1, y1];
         self.viewport = Viewport {
-            rect, scissor: rect.map(|v| v as u32 & 0x7fff), z: Z_RECT, alternate: false, alternate_word: None,
+            rect, scissor: rect.map(|v| v as u32 & 0x7fff), z: Z_RECT, alternate: false, alternate_word: None, flags: None,
         };
         self.view.scissor.writer = ScissorWriter::Viewport;
         self.view.scissor.rect = self.viewport.scissor;
         self.have |= VIEWPORT;
+    }
+
+    /// The top bits the viewport builder ORs into the viewport scissor words (`None`: the template could not be read).
+    pub(crate) fn note_viewport_flags(&mut self, flags: Option<[u32; 2]>) {
+        if flags.is_some() {
+            self.viewport.flags = flags;
+        }
     }
 
     /// The top bits the title's scissor writers OR into their words, read from the template at the moment the writer ran
@@ -496,7 +593,7 @@ impl State {
     pub(crate) fn set_alternate_viewport(&mut self, width: u32, height: u32, word: u32) {
         let rect = [0, 0, width as i32, height as i32];
         self.viewport = Viewport {
-            rect, scissor: rect.map(|v| v as u32 & 0x7fff), z: Z_ALTERNATE, alternate: true, alternate_word: Some(word),
+            rect, scissor: rect.map(|v| v as u32 & 0x7fff), z: Z_ALTERNATE, alternate: true, alternate_word: Some(word), flags: None,
         };
         self.have |= VIEWPORT | ALT_VIEWPORT;
     }
@@ -601,10 +698,13 @@ impl State {
         self.have |= RASTER_INPUTS;
     }
 
+    /// A depth request sends its own stencil references (`+911b81..+911c1b`), so an override stated before it is replaced: the override a
+    /// draw sees is only one stated after the newest depth request (owner G488, unit FW2: the registers follow queue order).
     pub(crate) fn set_depth(&mut self, words: [u64; 4], reference: u8) {
         self.depth = DepthState { words, reference };
         self.view.depth_inputs = None;
-        self.have = (self.have | DEPTH) & !DEPTH_INPUTS;
+        self.view.stencil_override = None;
+        self.have = (self.have | DEPTH) & !(DEPTH_INPUTS | STENCIL_OVERRIDE);
     }
 
     /// The depth constructor call whose output is the request's address.
@@ -656,6 +756,10 @@ pub(crate) struct DrawRecord {
     pub state: State,
     /// What a draw outside the encoder layer adds (default for an encoder layer draw).
     pub extra: DrawExtra,
+    /// What VGT_INDEX_TYPE held on the draw's command buffer when the draw's AGC import wrote its packet: the last value any of the title's
+    /// index type writes made there in queue order (`feed::note_index_type`), filled when the record is bound. `None` before the join, or when
+    /// the command buffer had none since its flip began.
+    pub index_type: Option<u32>,
 }
 
 impl DrawRecord {
@@ -668,6 +772,7 @@ impl DrawRecord {
             missing: kind.required() & !state.have,
             state: *state,
             extra: DrawExtra { site: super::sites::NO_SITE, ..DrawExtra::default() },
+            index_type: None,
         }
     }
 

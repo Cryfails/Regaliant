@@ -1,4 +1,4 @@
-//! Host scheduling of the GPU front end's threads: their priority (`tune
+//! Legacy host scheduling of the GPU front end's threads: their priority (`tune
 //! cp_priority`) and the logical CPUs they may run on (`tune cp_cpus`).
 //! The console's command processors are hardware beside the CPU cores,
 //! while here they are threads that queue behind the title's (13 job
@@ -16,6 +16,8 @@
 //! (FINDINGS.md 2026-10-24: +4% at a vista).
 
 use std::cell::Cell;
+
+use super::native_frame::worker::{output_settings::Backend, scheduling};
 
 /// `tune cp_cpus` value for the automatic choice (`auto_cpus`).
 pub const CPUS_AUTO: u64 = u64::MAX - 1;
@@ -83,12 +85,15 @@ pub fn set_main() {
     MAIN.with(|m| m.set(true));
 }
 
-/// Applies `tune cp_priority` and `tune cp_cpus` to the calling thread if
+/// Applies `tune cp_priority` and `tune cp_cpus` to the calling legacy thread if
 /// they changed since this thread last looked (two relaxed loads otherwise).
 /// `cp_priority 3`: above normal for the graphics command processor only
 /// (the critical path), normal for the other front-end threads.
 #[inline]
 pub fn apply() {
+    if !scheduling::use_legacy_queue_affinity(Backend::current()) {
+        return;
+    }
     let level = match super::tune::cp_priority() {
         3 => MAIN.with(|m| m.get()) as u64,
         p => p,
@@ -173,8 +178,11 @@ pub fn auto_cpus() -> u64 {
 /// The logical CPUs `guest_cpus` AUTO stands for: the process's CPUs
 /// outside the front end's (`cp_cpus`, AUTO resolved), when the front end
 /// has a CPU mask of its own and at least 8 logical CPUs are left; 0 (all)
-/// otherwise. Logged once.
+/// otherwise. Native sessions leave threads within the process's Windows scheduling policy.
 pub fn auto_guest_cpus() -> u64 {
+    if !scheduling::use_legacy_queue_affinity(Backend::current()) {
+        return 0;
+    }
     static MASK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MASK.get_or_init(|| {
         let front = match super::tune::cp_cpus() {

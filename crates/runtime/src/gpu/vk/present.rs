@@ -8,6 +8,7 @@
 //! sampled: aliased HUD text and edges).
 
 use crate::gpu::native_frame::hostlife::vk_lost;
+use crate::gpu::native_frame::worker::output_settings::Backend;
 use super::{ctx, window};
 use ash::vk;
 use parking_lot::Mutex;
@@ -44,6 +45,7 @@ struct Half {
 }
 
 struct Presenter {
+    backend: Backend,
     surface: vk::SurfaceKHR,
     swapchain: vk::SwapchainKHR,
     images: Vec<vk::Image>,
@@ -617,6 +619,23 @@ pub fn space_format(formats: &[vk::SurfaceFormatKHR], want: vk::ColorSpaceKHR, c
         .copied()
 }
 
+fn present_mode(backend: Backend, modes: &[vk::PresentModeKHR], max_images: u32) -> vk::PresentModeKHR {
+    if backend == Backend::Native {
+        let mailbox = modes.contains(&vk::PresentModeKHR::MAILBOX);
+        // Mailbox needs space for the displayed, pending and new image to replace a pending frame.
+        if mailbox && (max_images == 0 || max_images >= 3) {
+            return vk::PresentModeKHR::MAILBOX;
+        }
+        if modes.contains(&vk::PresentModeKHR::IMMEDIATE) {
+            return vk::PresentModeKHR::IMMEDIATE;
+        }
+        if mailbox {
+            return vk::PresentModeKHR::MAILBOX;
+        }
+    }
+    vk::PresentModeKHR::FIFO
+}
+
 unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
     let c = ctx();
     unsafe {
@@ -676,7 +695,6 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
                 crate::warn!("swapchain: the surface is {}x{}, the window's client {cw}x{ch} (Windows display scaling applied to this thread?)", extent.width, extent.height);
             }
         }
-        let count = (caps.min_image_count + 1).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
         let old = p.swapchain;
         // Exclusive fullscreen: held by the swapchain when the window asks for it (the PC tab's
         // Fullscreen), and never taken by the driver on its own for a window or borderless
@@ -698,6 +716,35 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
             vk::FullScreenExclusiveEXT::DISALLOWED
         });
         let mut fse_win = vk::SurfaceFullScreenExclusiveWin32InfoEXT::default().hmonitor(exclusive.unwrap_or(0) as vk::HMONITOR);
+        let mode = if p.backend == Backend::Native {
+            let modes = if c.fse.is_some() {
+                let fse = ash::ext::full_screen_exclusive::Instance::new(&c.entry, &c.instance);
+                let mut query_exclusive = fse_info;
+                let mut query_monitor = fse_win;
+                let mut info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(p.surface).push_next(&mut query_exclusive);
+                if exclusive.is_some() {
+                    info = info.push_next(&mut query_monitor);
+                }
+                fse.get_physical_device_surface_present_modes2(c.pdev, &info)
+                    .map_err(vk_lost("vkGetPhysicalDeviceSurfacePresentModes2EXT"))
+            } else {
+                c.surface_i.get_physical_device_surface_present_modes(c.pdev, p.surface)
+                    .map_err(vk_lost("vkGetPhysicalDeviceSurfacePresentModesKHR"))
+            }.map_err(|e| format!("surface present modes: {e}"))?;
+            if modes.is_empty() {
+                return Err("present_surface_modes_empty".into());
+            }
+            let mode = present_mode(p.backend, &modes, caps.max_image_count);
+            if mode == vk::PresentModeKHR::FIFO {
+                crate::warn!("present_fifo_only: surface offers neither mailbox nor immediate presentation");
+            }
+            mode
+        } else {
+            present_mode(p.backend, &[], caps.max_image_count)
+        };
+        let minimum = if mode == vk::PresentModeKHR::MAILBOX { 3 } else { 1 };
+        let maximum = if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count };
+        let count = (caps.min_image_count + 1).max(minimum).min(maximum);
         let mut sci = vk::SwapchainCreateInfoKHR::default()
             .surface(p.surface)
             .min_image_count(count)
@@ -709,7 +756,7 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(caps.current_transform)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-            .present_mode(vk::PresentModeKHR::FIFO)
+            .present_mode(mode)
             .clipped(true)
             .old_swapchain(old);
         if c.fse.is_some() {
@@ -771,7 +818,7 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
             }
         }
         crate::info!(
-            "swapchain {}x{} {:?} {:?} ({} images{})",
+            "swapchain {}x{} {:?} {:?} {mode:?} ({} images{})",
             extent.width,
             extent.height,
             fmt.format,
@@ -1003,15 +1050,7 @@ fn hidden_present_once() {
         if c.device.queue_submit(*q, &[si], h.fences[f]).map_err(vk_lost("vkQueueSubmit")).is_ok() {
             // (Through Streamline's present once DLSS runs, as a window's: it needs to see every
             // frame's present, `upscale::note_sl_present`.)
-            match crate::gpu::upscale::present_hook() {
-                Some(p) => {
-                    let _ = p(*q, &pi);
-                    crate::gpu::upscale::note_sl_present();
-                }
-                None => {
-                    let _ = c.swapchain_d.queue_present(*q, &pi).map_err(vk_lost("vkQueuePresent"));
-                }
-            }
+            let _ = queue_present(Backend::Legacy, c, *q, &pi);
             h.presented += 1;
             h.last = Some(std::time::Instant::now());
         }
@@ -1048,6 +1087,7 @@ pub fn init(title: &str) -> Result<(), String> {
             .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(FRAMES as u32)).map_err(vk_lost("vkAllocateCommandBuffers"))
             .map_err(|e| e.to_string())?;
         let mut p = Presenter {
+            backend: Backend::current(),
             surface,
             swapchain: vk::SwapchainKHR::null(),
             images: Vec::new(),
@@ -1107,22 +1147,41 @@ fn barrier(c: &super::Ctx, cmd: vk::CommandBuffer, img: vk::Image, old: vk::Imag
 
 /// Presents one frame as it is (the SDR path, or HDR10 for `Source::Image`'s `hdr`). Returns false if presentation is not possible (minimized).
 pub fn present(src: Source) -> bool {
-    present_with(src, Output::SDR)
+    present_with(src, Output::SDR, Backend::current(), None)
+}
+
+pub(crate) fn present_native(src: Source, out: Output, ordinal: u64) -> bool {
+    present_with(src, out, Backend::Native, Some(ordinal))
+}
+
+unsafe fn queue_present(backend: Backend, c: &super::Ctx, queue: vk::Queue, info: &vk::PresentInfoKHR<'_>) -> Result<bool, vk::Result> {
+    if backend == Backend::Legacy && let Some(present) = crate::gpu::upscale::present_hook() {
+        let result = unsafe { present(queue, info) };
+        crate::gpu::upscale::note_sl_present();
+        return match result {
+            vk::Result::SUCCESS => Ok(false),
+            vk::Result::SUBOPTIMAL_KHR => Ok(true),
+            error => Err(error),
+        };
+    }
+    unsafe { c.swapchain_d.queue_present(queue, info) }.map_err(vk_lost("vkQueuePresent"))
 }
 
 /// Presents one frame under the display word's decision `out`: the swapchain is in `out.space` (made again when it changes), and the
 /// output pass runs first when `out` asks for it (`out.pass().needed()`; one extra blit and one dispatch of the shown size, none when it
 /// does not). Returns false if presentation is not possible (minimized, or the output pass could not be made: `present_output_failed`).
-pub fn present_with(src: Source, out: Output) -> bool {
+fn present_with(src: Source, out: Output, backend: Backend, ordinal: Option<u64>) -> bool {
     let c = ctx();
     let mut g = PRESENTER.lock();
     let Some(p) = g.as_mut() else {
         drop(g);
-        headless_present();
+        if backend == Backend::Legacy {
+            headless_present();
+        }
         // Without a window: the frame watch still sees each frame (`framewatch::headless`).
         if let Source::Image { image, layout, width, height, .. } = src {
             super::framewatch::init_from_env();
-            super::framewatch::headless(image, layout, width, height);
+            super::framewatch::headless(backend, ordinal, image, layout, width, height);
         }
         return false;
     };
@@ -1281,7 +1340,7 @@ pub fn present_with(src: Source, out: Output) -> bool {
         // The frame watch's copy of the frame as shown (before the window's scaling).
         if super::framewatch::ON.load(std::sync::atomic::Ordering::Relaxed) && !p.watch_failed {
             if p.watch.is_none() {
-                match super::framewatch::Watch::new(FRAMES) {
+                match super::framewatch::Watch::new(FRAMES, backend) {
                     Ok(w) => p.watch = Some(w),
                     Err(e) => {
                         crate::warn!("frame watch: unavailable ({e})");
@@ -1290,7 +1349,7 @@ pub fn present_with(src: Source, out: Output) -> bool {
                 }
             }
             if let Some(w) = p.watch.as_mut() {
-                w.record(cmd, f, from, from_layout, fw, fh);
+                w.record(cmd, f, from, from_layout, fw, fh, ordinal);
             }
         }
         // The test menu's window over the frame, then the system text box (the character's name) over
@@ -1371,18 +1430,7 @@ pub fn present_with(src: Source, out: Output) -> bool {
         let timed = TIMED.load(std::sync::atomic::Ordering::Relaxed).then(std::time::Instant::now);
         let q = c.queue.lock();
         // (Through Streamline's present once DLSS runs: its per-frame bookkeeping.)
-        let presented = match crate::gpu::upscale::present_hook() {
-            Some(f) => {
-                let r = f(*q, &pi);
-                crate::gpu::upscale::note_sl_present();
-                match r {
-                    vk::Result::SUCCESS => Ok(false),
-                    vk::Result::SUBOPTIMAL_KHR => Ok(true),
-                    e => Err(e),
-                }
-            }
-            None => c.swapchain_d.queue_present(*q, &pi).map_err(vk_lost("vkQueuePresent")),
-        };
+        let presented = queue_present(backend, c, *q, &pi);
         drop(q);
         note_time(1, timed);
         if pw && presented.is_ok() {
@@ -1608,7 +1656,7 @@ unsafe fn upload_pixels(p: &mut Presenter, cmd: vk::CommandBuffer, data: &[u8], 
 
 #[cfg(test)]
 mod tests {
-    use super::{LAST_US, Output, fit, last_times, note_time, space_format};
+    use super::{Backend, LAST_US, Output, fit, last_times, note_time, present_mode, space_format};
     use ash::vk;
 
     const S: vk::ColorSpaceKHR = vk::ColorSpaceKHR::SRGB_NONLINEAR;
@@ -1617,6 +1665,19 @@ mod tests {
 
     fn fmt(format: vk::Format, color_space: vk::ColorSpaceKHR) -> vk::SurfaceFormatKHR {
         vk::SurfaceFormatKHR { format, color_space }
+    }
+
+    #[test]
+    fn native_output_present_mode_uses_only_offered_modes_and_keeps_legacy_fifo() {
+        use vk::PresentModeKHR as Mode;
+        let all = [Mode::FIFO, Mode::IMMEDIATE, Mode::MAILBOX];
+        assert_eq!(present_mode(Backend::Native, &all, 0), Mode::MAILBOX);
+        assert_eq!(present_mode(Backend::Native, &all, 3), Mode::MAILBOX);
+        assert_eq!(present_mode(Backend::Native, &all, 2), Mode::IMMEDIATE);
+        assert_eq!(present_mode(Backend::Native, &[Mode::FIFO, Mode::MAILBOX], 2), Mode::MAILBOX);
+        assert_eq!(present_mode(Backend::Native, &all[..2], 0), Mode::IMMEDIATE);
+        assert_eq!(present_mode(Backend::Native, &all[..1], 0), Mode::FIFO);
+        assert_eq!(present_mode(Backend::Legacy, &all, 0), Mode::FIFO);
     }
 
     #[test]

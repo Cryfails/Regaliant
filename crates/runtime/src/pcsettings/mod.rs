@@ -22,6 +22,7 @@ pub mod prompts;
 pub mod store;
 pub mod value;
 
+use crate::gpu::native_frame::worker::output_settings::{AA_OFF, AA_TAA, Backend};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -142,6 +143,28 @@ pub const UPSCALE_FACTORS: [u32; 5] = [100, 150, 172, 200, 300];
 /// and Controller Bindings lists. (Upscaling took Motion Blur Fix's row, 2026-11-26 evening:
 /// that one is in the Graphics & Display list now.)
 pub fn items() -> Vec<Item> {
+    visible_output_items(Backend::current())
+}
+
+fn visible_output_items(backend: Backend) -> Vec<Item> {
+    let mut items = output_items();
+    if backend == Backend::Native {
+        items.retain(|item| item.id != "UpscaleMode");
+        for item in &mut items {
+            match item.id.as_str() {
+                "RenderScale" => item.tooltip = "Lower runs faster, higher looks sharper.".into(),
+                "AntiAliasing" => {
+                    item.label = "Anti-Aliasing".into();
+                    item.tooltip = "Select the game's temporal anti-aliasing or turn it off.".into();
+                }
+                _ => {}
+            }
+        }
+    }
+    items
+}
+
+fn output_items() -> Vec<Item> {
     let s = |v: &str| v.to_string();
     vec![
         Item {
@@ -342,6 +365,7 @@ pub fn game_items() -> Vec<Item> {
 /// the port; at start and after every change. Settings at their defaults leave the title's own.
 pub fn apply() {
     let get = |id: &str| store::value(&format!("Setting_PC_{id}"));
+    let backend = Backend::current();
     let aniso = match get("TextureFiltering") {
         Some(1) => 8,
         Some(2) => 16,
@@ -363,23 +387,10 @@ pub fn apply() {
     convar::want("r_tessellationFadeOutStart", geo.map(|g| convar::float(g.1)));
     convar::want("r_tessellationSmallestEdgeLength", geo.map(|g| convar::float(g.2)));
     convar::want_capped("sunShadowMaxDistance", SHADOW_REACH.get(get("ShadowDistance").unwrap_or(0) as usize).copied().flatten());
-    // Anti-Aliasing by its code: the title's TAA, Off (r_aaMethod: EAAMethods::Off 0, TAA 1), or
-    // an upscaler in the TAA's place (the TAA stays on: its dispatch is what they replace, its
-    // jitter what they need). The upscaler stays chosen while it is not ready yet: these settings
-    // are first applied at the start, before the device that readies XeSS and FSR, and DLSS on a
-    // thread of its own a second or so after it; the title's TAA runs until then, and for good if
-    // it never is (`upscale::active`). Until 0.1.6 a code whose upscaler was not ready fell back to
-    // the TAA here, which at the start it always was: a saved DLSS, FSR or XeSS never took effect
-    // after a restart, while the menu still showed it (players' "DLSS not working", 2026-11-25).
+    // A saved upscaler code uses the game's TAA while the selected backend has no replacement.
     let aa = store::raw_value("Setting_PC_AntiAliasing").unwrap_or(AA_TAA);
     convar::want("r_aaMethod", (aa == AA_OFF).then_some(0));
-    // (`DS_UPSCALER` decides in development runs.)
-    if std::env::var_os("DS_UPSCALER").is_none() { crate::gpu::upscale::set_choice(match aa {
-        AA_DLSS => "dlss",
-        AA_FSR => "fsr",
-        AA_XESS => "xess",
-        _ => "off",
-    }); }
+    backend.apply_aa(aa);
     convar::want("r_bloomEnable", (get("Bloom") == Some(0)).then_some(0));
     let vignette_off = get("Vignette") == Some(0);
     convar::want("r_vignetteOverrideEnable", vignette_off.then_some(1));
@@ -400,7 +411,7 @@ pub fn apply() {
         // (In exclusive fullscreen at the Automatic refresh rate the mode follows the limit:
         // a whole multiple of 60 Hz while limited, the highest rate uncapped: `display`.)
         let uncapped_changed = if was == u32::MAX { limit == 2 } else { (was == 2) != (limit == 2) };
-        if uncapped_changed && crate::gpu::vk::window::window_mode() == 2 {
+        if backend == Backend::Legacy && uncapped_changed && crate::gpu::vk::window::window_mode() == 2 {
             crate::gpu::vk::window::reapply_mode();
         }
     }
@@ -413,8 +424,10 @@ pub fn apply() {
     // Until 2026-11-26 evening only Render Scale set it, by default the title's 1440 lines: at a
     // 1440p or 1080p screen the upscalers only anti-aliased, at a cost (players' "DLSS gives no
     // frames").
-    let factor = UPSCALE_FACTORS.get(get("UpscaleMode").unwrap_or(1) as usize).copied().unwrap_or(150);
-    crate::dispmode::UPSCALE_FACTOR.store(factor, std::sync::atomic::Ordering::Relaxed);
+    if backend == Backend::Legacy {
+        let factor = UPSCALE_FACTORS.get(get("UpscaleMode").unwrap_or(1) as usize).copied().unwrap_or(150);
+        crate::dispmode::UPSCALE_FACTOR.store(factor, std::sync::atomic::Ordering::Relaxed);
+    }
     // The window: applied when it changes (the window opens with it, `window_mode`).
     static WINDOW_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
     if let Some(m) = get("WindowMode") {
@@ -460,27 +473,15 @@ pub fn mouse_blur_tick() {
 }
 
 /// The window mode the window opens with (the PC tab's; `None`: the window's own default).
-/// Anti-Aliasing codes (what pcsettings.txt keeps).
-pub const AA_TAA: u32 = 0;
-pub const AA_OFF: u32 = 1;
-pub const AA_DLSS: u32 = 2;
-pub const AA_FSR: u32 = 3;
-pub const AA_XESS: u32 = 4;
-
 /// The Anti-Aliasing list of this session: TAA, Off, then each upscaler ready when the menu is
 /// first made (codes and labels).
 pub fn aa_list() -> &'static [(u32, &'static str)] {
-    static L: std::sync::OnceLock<Vec<(u32, &'static str)>> = std::sync::OnceLock::new();
-    L.get_or_init(|| {
-        let mut v = vec![(AA_TAA, "TAA"), (AA_OFF, "Off")];
-        for (code, name, label) in [(AA_DLSS, "dlss", "DLSS"), (AA_FSR, "fsr", "FSR"), (AA_XESS, "xess", "XeSS")] {
-            if crate::gpu::upscale::offered(name) {
-                v.push((code, label));
-            }
-        }
-        crate::info!("pc settings: Anti-Aliasing offers {}", v.iter().map(|(_, l)| *l).collect::<Vec<_>>().join(", "));
-        v
-    })
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    let choices = Backend::current().aa_choices();
+    LOGGED.call_once(|| {
+        crate::info!("pc settings: Anti-Aliasing offers {}", choices.iter().map(|(_, l)| *l).collect::<Vec<_>>().join(", "));
+    });
+    choices
 }
 
 /// HDR output allowed (the PC tab's HDR, Graphics & Display, `Setting_PC_HdrOutput`: Automatic is 0 and the default, Off is 1): with
@@ -527,13 +528,18 @@ pub fn state_report() {
     use std::sync::atomic::Ordering::Relaxed;
     let v = |id: &str| store::value(&format!("Setting_PC_{id}")).map_or("-".to_string(), |x| x.to_string());
     let f = |id: &str| store::value(&format!("Setting_PC_{id}")).map_or("-".to_string(), |x| format!("{:.2}", f32::from_bits(x)));
-    let up = crate::gpu::upscale::choice();
+    let backend = Backend::current();
+    let up = backend.requested_upscaler();
+    let upscaling = match backend {
+        Backend::Native => format!("Upscaler unavailable (render {:?})", crate::dispmode::render_size()),
+        Backend::Legacy => format!("UpscaleMode {} (factor {:.2}, upscaler in use {}, output {:?}, render {:?})", v("UpscaleMode"), crate::dispmode::UPSCALE_FACTOR.load(Relaxed) as f32 / 100.0, backend.upscaler_active(), crate::dispmode::upscale_output(), crate::dispmode::render_size()),
+    };
     let lines = [
         format!("WindowMode {} (window in mode {})", v("WindowMode"), crate::gpu::vk::window::window_mode()),
         format!("HdrOutput {} (HDR allowed {}, output range {})", v("HdrOutput"), hdr_allowed(), crate::hle::libs::videoout::dynamic_range()),
         format!("AspectRatio {} (output {:?})", v("AspectRatio"), crate::dispmode::output_size()),
         format!("RenderScale {} (scale {}%)", v("RenderScale"), crate::dispmode::SCALE_PCT.load(Relaxed)),
-        format!("UpscaleMode {} (factor {:.2}, upscaler in use {}, output {:?}, render {:?})", v("UpscaleMode"), crate::dispmode::UPSCALE_FACTOR.load(Relaxed) as f32 / 100.0, crate::gpu::upscale::active(), crate::dispmode::upscale_output(), crate::dispmode::render_size()),
+        upscaling,
         format!("Sharpness {} (amount {:.2})", v("Sharpness"), f32::from_bits(crate::gpu::vk::sharpen::AMOUNT.load(Relaxed))),
         format!("MouseSensitivity {} (in effect {:.2})", f("MouseSensitivity"), f32::from_bits(crate::input::PC_SENSITIVITY.load(Relaxed))),
         format!("InvertMouseY {} (in effect {})", v("InvertMouseY"), crate::input::PC_INVERT_Y.load(Relaxed)),
@@ -639,7 +645,9 @@ pub fn init(path: std::path::PathBuf, safe: bool) {
             crate::audio::set_output_device(Some(id));
         }
     }
-    let mut defs: Vec<store::Def> = tabs().iter().flat_map(|t| t.items.iter().map(Item::def)).collect();
+    // Keep the saved upscaler setting when the current renderer hides its menu row.
+    let mut defs: Vec<store::Def> = output_items().iter().map(Item::def).collect();
+    defs.extend(trophy_items().iter().map(Item::def));
     defs.extend(graphics_items().iter().chain(game_items().iter()).map(Item::def));
     defs.extend(binding_items().iter().map(Item::def));
     defs.extend(pad_binding_items().iter().map(Item::def));
@@ -1502,6 +1510,19 @@ fn text(orig: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod hdr_tests {
     use super::*;
+
+    #[test]
+    fn native_output_menu_hides_legacy_upscaling_and_keeps_its_saved_setting() {
+        let legacy = visible_output_items(Backend::Legacy);
+        let native = visible_output_items(Backend::Native);
+        let saved = legacy.iter().find(|item| item.id == "UpscaleMode").unwrap().def();
+        assert_eq!(saved.name, "Setting_PC_UpscaleMode");
+        assert_eq!(saved.default, 1);
+        assert!(native.iter().all(|item| item.id != "UpscaleMode"));
+        let aa = native.iter().find(|item| item.id == "AntiAliasing").unwrap();
+        assert_eq!(aa.label, "Anti-Aliasing");
+        assert!(native.iter().any(|item| item.id == "FrameRateLimit"));
+    }
 
     #[test]
     fn the_hdr_setting_is_automatic_by_default_and_off_reports_sdr() {

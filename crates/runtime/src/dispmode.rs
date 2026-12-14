@@ -48,6 +48,7 @@
 //! eboot+0x9fe6a8 and eboot+0xb2606e, `hook_r15` at eboot+0xde88c0). The
 //! option itself is left alone (the title saves its options).
 
+use crate::gpu::native_frame::worker::output_settings::Backend;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// The chosen mode (0: the title's own).
@@ -410,21 +411,13 @@ fn effective_size() -> u64 {
 static OUT_PENDING: AtomicU64 = AtomicU64::new(0);
 static OUT_TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// The old core's upscaler code (`gpu::upscale`) is read by the tick only when the native frame
-/// is not selected (`DS_NATIVE_FRAME=1`): no old-core code runs beside a native frame (STAGE 2
-/// rule 4; rule `dispmode_old_upscale_inert`). The old upscalers (DLSS, FSR, XeSS) replace the
-/// title's TAA inside the old executor's draws; a native boot runs none of them. Its values for
-/// what the old reads gave: `upscale::active()` = false (the title's TAA runs, so the render size
-/// comes from `SCALE_PCT` over the window's area, `rsize`, or the title's own size, as for a TAA
-/// run), `UPSCALE_OUT` = 0 (no output size held), and the textures' added bias = 0 (`note_sizes`
-/// never called). The display size a native boot shows is the offscreen display image's own
-/// (the native present), not a value of this tick. One `OnceLock` read per call.
+/// The window and render-target callbacks of the legacy renderer apply only in a legacy boot.
 fn old_upscale_reads() -> bool {
-    !crate::gpu::native_frame::selected()
+    Backend::current() == Backend::Legacy
 }
 
 /// The window's area the title's frame fills (its output's shape; None without a window). An old-core boot reads the
-/// old path's `vk::present::area()`; a native boot (`old_upscale_reads()` false) reads the native present's: the
+/// old path's `vk::present::area()`; a native boot reads the native present's: the
 /// native display image's shape fitted into the swapchain's extent (`native_frame::present::area`; this tick's
 /// `output_size()` stands in for the display's shape until the first flip). The old path's present is not read there
 /// (STAGE 2 rule 4). Per tick: a few atomic loads.
@@ -453,32 +446,17 @@ fn old_note_left_size(w: u32, h: u32) {
     crate::gpu::images::note_left_size(w, h);
 }
 
-/// The old upscaler's texture bias noted from the sizes in effect (not in a native boot).
-fn old_note_sizes() {
-    if !old_upscale_reads() {
-        return;
-    }
-    crate::gpu::upscale::note_sizes(render_size(), upscale_output().unwrap_or_else(output_size));
-}
-
-/// Whether an old upscaler replaces the TAA now (never in a native boot).
-fn old_upscaler_active() -> bool {
-    if !old_upscale_reads() {
-        return false;
-    }
-    crate::gpu::upscale::active()
-}
-
 /// The tick's upscaling decision from its inputs: an upscaler in the TAA's place, except in a run
-/// without a window with a size asked for by `rsize`. `active` is called only if `old_reads`.
-fn upscaling_now(old_reads: bool, active: impl FnOnce() -> bool, has_window: bool, headless_want: u64) -> bool {
-    old_reads && active() && !(!has_window && headless_want != 0)
+/// without a window with a size asked for by `rsize`.
+fn upscaling_now(active: bool, has_window: bool, headless_want: u64) -> bool {
+    active && (has_window || headless_want == 0)
 }
 
 pub fn tick() {
     apply_aspect();
+    let backend = Backend::current();
     // (The textures' bias for the upscaler's ratio, from the sizes in effect; not in a native boot.)
-    old_note_sizes();
+    backend.note_sizes(|| (render_size(), upscale_output().unwrap_or_else(output_size)));
     if RENDER_FROM_ENV.load(Ordering::Relaxed) || PULSE_LEFT.load(Ordering::Relaxed) > 0 {
         return;
     }
@@ -496,7 +474,7 @@ pub fn tick() {
     let headless_want = HEADLESS_WANT.load(Ordering::Relaxed);
     // An upscaler in the TAA's place: its Upscaling mode's size below the screen's, its output
     // at the screen's (`rsize` decides in a run without a window, for comparisons).
-    let upscaling = upscaling_now(old_upscale_reads(), old_upscaler_active, window.is_some(), headless_want);
+    let upscaling = upscaling_now(backend.upscaler_active(), window.is_some(), headless_want);
     let want = if upscaling {
         let ((rw, rh), (uw, uh)) = upscaling_sizes(area);
         let (ow, oh) = output_size();
@@ -784,10 +762,6 @@ mod tests {
         assert_eq!(scaled_for(3840, 2160, 90, 3840, 2160), (3456, 1944));
     }
 
-    // Source test (rule `dispmode_old_upscale_inert`): the old upscaler code is read only in two
-    // functions that start with the gate, and nowhere else outside the tests (the list may only
-    // shrink).
-
     /// The source before its tests, with `\n` line ends (a checkout may hold `\r\n`).
     fn code() -> &'static str {
         static SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -811,49 +785,23 @@ mod tests {
     }
 
     #[test]
-    fn dispmode_old_upscale_reads_sit_behind_the_gate() {
-        let sites: Vec<&str> = code_lines(code()).into_iter().filter(|l| l.contains("crate::gpu::upscale::")).collect();
-        assert_eq!(sites.len(), 2, "upscale reads in dispmode.rs: {sites:?}");
-        for name in ["old_note_sizes", "old_upscaler_active"] {
-            let body = code_lines(fn_text(name));
-            assert_eq!(body[1], "if !old_upscale_reads() {", "{name} must start with its gate");
-            assert_eq!(fn_text(name).matches("crate::gpu::upscale::").count(), 1, "{name}: its one read");
-        }
-        assert!(fn_text("old_note_sizes").contains("crate::gpu::upscale::note_sizes("));
-        assert!(fn_text("old_upscaler_active").contains("crate::gpu::upscale::active()"));
-        assert!(fn_text("old_upscale_reads").contains("!crate::gpu::native_frame::selected()"));
-        // The tick reaches them only through the two gated functions.
+    fn dispmode_routes_upscaler_work_through_the_output_backend() {
+        assert!(!code_lines(code()).iter().any(|line| line.contains("gpu::upscale::")));
         let tick = fn_text("pub fn tick");
-        assert!(tick.contains("old_note_sizes();") && tick.contains("upscaling_now(old_upscale_reads(), old_upscaler_active,"));
-        assert!(!tick.contains("upscale::"), "the tick reads the old upscaler outside its gate");
+        assert!(tick.contains("backend.note_sizes("));
+        assert!(tick.contains("upscaling_now(backend.upscaler_active(),"));
     }
 
     #[test]
-    fn upscaling_decision_native_reads_nothing_and_old_core_is_as_before() {
-        use std::cell::Cell;
-        // Old core selected: the decision is as before for every input.
+    fn dispmode_upscaling_decision_preserves_headless_size_override() {
         for active in [false, true] {
             for has_window in [false, true] {
                 for hw in [0u64, 0x0A00_0000_05A0] {
                     let before = active && !(!has_window && hw != 0);
-                    assert_eq!(upscaling_now(true, || active, has_window, hw), before, "old core: active {active} window {has_window} rsize {hw:#x}");
+                    assert_eq!(upscaling_now(active, has_window, hw), before, "active {active} window {has_window} rsize {hw:#x}");
                 }
             }
         }
-        // A native boot: never an upscaler, and the old state is never read, for every input.
-        for active in [false, true] {
-            for has_window in [false, true] {
-                for hw in [0u64, 0x0A00_0000_05A0] {
-                    let read = Cell::new(false);
-                    assert!(!upscaling_now(false, || { read.set(true); active }, has_window, hw));
-                    assert!(!read.get(), "native boot read the old upscaler's state");
-                }
-            }
-        }
-        // The old core reads `active` once.
-        let n = Cell::new(0);
-        upscaling_now(true, || { n.set(n.get() + 1); true }, true, 0);
-        assert_eq!(n.get(), 1);
     }
 
     #[test]

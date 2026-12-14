@@ -20,6 +20,7 @@
 //! snaps and turn starts) are ignored (`guard`). Without the variable nothing of this runs.
 
 use crate::gpu::native_frame::hostlife::vk_lost;
+use crate::gpu::native_frame::{submit, worker::output_settings::Backend};
 use super::present::imgmem::ImgMem;
 use ash::vk;
 use std::collections::VecDeque;
@@ -39,7 +40,7 @@ const AGREE: i32 = 10;
 const MIN_CELLS: usize = 2;
 
 pub static ON: AtomicBool = AtomicBool::new(false);
-/// The flip count of the frame being presented (`videoout`'s, set before each present): each
+/// The flip count of the frame being presented (from the native worker or legacy `videoout`): each
 /// recorded frame's goes to `<run dir>/frames-flip.bin` (u64 per frame, in frames-luma.bin's order).
 pub static SHOWN_FLIP: AtomicU64 = AtomicU64::new(0);
 /// Large flashes' frames saved (`DS_FRAME_WATCH=2`).
@@ -165,6 +166,7 @@ fn init_env() {
 }
 
 pub struct Watch {
+    backend: Backend,
     image: vk::Image,
     mem: ImgMem,
     /// One read-back buffer per presenter slot, and the log time of the frame recorded into it.
@@ -172,15 +174,9 @@ pub struct Watch {
     pending: Vec<Option<f64>>,
     pending_flip: Vec<u64>,
     flip_file: Option<std::fs::File>,
-    /// The graphics command processors' draw total when each frame was presented
-    /// (`<run dir>/frames-draws.bin`, u64 per frame in frames-flip.bin's order; 2026-11-21: a
-    /// flash frame's draws against its neighbours', the title's decision or the GPU's).
-    pending_draws: Vec<u64>,
-    draws_file: Option<std::fs::File>,
-    /// The draws left out so far while their pipelines compile (`async_gfx` and the inline
-    /// budget) when each frame was presented (`<run dir>/frames-leftout.bin`, same order).
-    pending_left: Vec<u64>,
-    left_file: Option<std::fs::File>,
+    /// Cumulative work sampled as the frame is recorded, two u64 files in frames-flip.bin order.
+    pending_work: Vec<[u64; 2]>,
+    work_files: [Option<std::fs::File>; 2],
     grids: VecDeque<(f64, [u8; CELLS])>,
     file: Option<std::fs::File>,
     logged: u32,
@@ -206,8 +202,42 @@ pub struct Watch {
 
 unsafe impl Send for Watch {}
 
+fn work_file_names(backend: Backend) -> [&'static str; 2] {
+    match backend {
+        Backend::Native => ["frames-native-vk-submits.bin", "frames-native-complete-through.bin"],
+        Backend::Legacy => ["frames-draws.bin", "frames-leftout.bin"],
+    }
+}
+
+/// Sums the native queues' Vulkan submit counts and published completion watermarks.
+/// With no native queue attached yet, u64::MAX denotes unavailable in both files.
+fn native_work(queues: &[submit::rows::QueueSnapshot]) -> [u64; 2] {
+    if queues.is_empty() {
+        return [u64::MAX; 2];
+    }
+    [
+        queues.iter().map(|q| q.stats.vk_submits).sum(),
+        queues.iter().map(|q| q.gauges.complete_through).sum(),
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn native_framewatch_reports_native_queue_work_in_separate_files() {
+    use submit::rows::{Gauges, QStats, QueueSnapshot};
+    let queue = |name: &str, vk_submits, complete_through| QueueSnapshot {
+        queue: name.into(),
+        stats: QStats { vk_submits, ..QStats::default() },
+        gauges: Gauges { complete_through, ..Gauges::default() },
+    };
+    assert_eq!(native_work(&[]), [u64::MAX; 2]);
+    assert_eq!(native_work(&[queue("gfx", 12, 19), queue("compute", 4, 8)]), [16, 27]);
+    assert_eq!(work_file_names(Backend::Native), ["frames-native-vk-submits.bin", "frames-native-complete-through.bin"]);
+    assert_eq!(work_file_names(Backend::Legacy), ["frames-draws.bin", "frames-leftout.bin"]);
+}
+
 impl Watch {
-    pub fn new(slots: usize) -> Result<Watch, String> {
+    pub(crate) fn new(slots: usize, backend: Backend) -> Result<Watch, String> {
         let c = super::ctx();
         unsafe {
             let ici = vk::ImageCreateInfo::default()
@@ -233,8 +263,8 @@ impl Watch {
             }
             let file = crate::run_dir().and_then(|d| std::fs::File::create(d.join("frames-luma.bin")).ok());
             let flip_file = crate::run_dir().and_then(|d| std::fs::File::create(d.join("frames-flip.bin")).ok());
-            let draws_file = crate::run_dir().and_then(|d| std::fs::File::create(d.join("frames-draws.bin")).ok());
-            let left_file = crate::run_dir().and_then(|d| std::fs::File::create(d.join("frames-leftout.bin")).ok());
+            let work_files = work_file_names(backend)
+                .map(|name| crate::run_dir().and_then(|d| std::fs::File::create(d.join(name)).ok()));
             let mut ring = Vec::new();
             let (mut pool, mut one_shot, mut ring_buf) = (None, None, None);
             let spike = SPIKE.load(Relaxed);
@@ -265,16 +295,15 @@ impl Watch {
                 if spike { "; spikes' frames saved at 960x540 (`DS_SPIKE_CAP`)" } else { "" }
             );
             Ok(Watch {
+                backend,
                 image,
                 mem,
                 bufs,
                 pending: vec![None; slots],
                 pending_flip: vec![0; slots],
                 flip_file,
-                pending_draws: vec![0; slots],
-                draws_file,
-                pending_left: vec![0; slots],
-                left_file,
+                pending_work: vec![[0; 2]; slots],
+                work_files,
                 grids: VecDeque::new(),
                 file,
                 logged: 0,
@@ -299,7 +328,7 @@ impl Watch {
     ///
     /// # Safety
     /// `cmd` is recording; `src` is valid in `layout` until the command buffer completes.
-    pub unsafe fn record(&mut self, cmd: vk::CommandBuffer, slot: usize, src: vk::Image, layout: vk::ImageLayout, w: u32, h: u32) {
+    pub unsafe fn record(&mut self, cmd: vk::CommandBuffer, slot: usize, src: vk::Image, layout: vk::ImageLayout, w: u32, h: u32, ordinal: Option<u64>) {
         let c = super::ctx();
         let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
         let to_dst = vk::ImageMemoryBarrier::default()
@@ -365,9 +394,21 @@ impl Watch {
             self.ring_t[i] = t;
         }
         self.pending[slot] = Some(t);
-        self.pending_flip[slot] = SHOWN_FLIP.load(Relaxed);
-        self.pending_draws[slot] = crate::gpu::cp::DRAWS.load(Relaxed);
-        self.pending_left[slot] = crate::gpu::exec::draw::ASYNC_GFX_STATS[0].load(Relaxed) + crate::gpu::exec::draw::INLINE_STATS[2].load(Relaxed);
+        self.pending_flip[slot] = match ordinal {
+            Some(ordinal) => {
+                SHOWN_FLIP.store(ordinal, Relaxed);
+                ordinal
+            }
+            None if self.backend == Backend::Legacy => SHOWN_FLIP.load(Relaxed),
+            None => 0,
+        };
+        self.pending_work[slot] = match self.backend {
+            Backend::Native => native_work(submit::snapshot().as_deref().unwrap_or_default()),
+            Backend::Legacy => [
+                crate::gpu::cp::DRAWS.load(Relaxed),
+                crate::gpu::exec::draw::ASYNC_GFX_STATS[0].load(Relaxed) + crate::gpu::exec::draw::INLINE_STATS[2].load(Relaxed),
+            ],
+        };
     }
 
     /// Saves the kept frames at the log times `times` (`SAVE`) as `flash_<ms>_<tag>.png`: copied
@@ -503,13 +544,16 @@ impl Watch {
         }
         SPIKE_STATS[0].fetch_add(1, Relaxed);
         let list: Vec<String> = found.iter().map(|&(k, d)| format!("r{}c{} {:+}", k / CELLS_X, k % CELLS_X, d)).collect();
-        let line = format!(
-            "spike cap: a {}-frame spike at flip {event_flip} (flips {lo}..{hi}): {} of {CELLS} cells jumped (row, column, levels against the outer frames): {}; vertex programs reading pages the CPU wrote within 2 flips, by recording flip: {}",
+        let mut line = format!(
+            "spike cap: a {}-frame spike at flip {event_flip} (flips {lo}..{hi}): {} of {CELLS} cells jumped (row, column, levels against the outer frames): {}",
             bad.len(),
             found.len(),
             list.join(", "),
-            cpu_vertex_draws(event_flip.saturating_sub(4), event_flip + bad.len() as u64)
         );
+        if self.backend == Backend::Legacy {
+            let programs = cpu_vertex_draws(event_flip.saturating_sub(4), event_flip + bad.len() as u64);
+            line.push_str(&format!("; vertex programs reading pages the CPU wrote within 2 flips, by recording flip: {programs}"));
+        }
         if self.spk_dumps >= spike_max() {
             if SPIKE_STATS[0].load(Relaxed) <= 200 {
                 crate::info!("{line} (not saved: {} dumps made)", self.spk_dumps);
@@ -548,7 +592,9 @@ impl Watch {
         // (`tune draw_trace`: the draws with a volatile input of recording flips event-3 to event+1 (and the
         // spike's own frames), inputs whose hashes disagree first.)
         let mut draws = String::new();
-        if let Some(text) = crate::gpu::drawtrace::dump(p.flip, p.flip.saturating_sub(3), p.flip + p.bad.len() as u64 + 1) {
+        if self.backend == Backend::Legacy
+            && let Some(text) = crate::gpu::drawtrace::dump(p.flip, p.flip.saturating_sub(3), p.flip + p.bad.len() as u64 + 1)
+        {
             let name = format!("spike_{}_draws.txt", p.flip);
             if std::fs::write(dir.join(&name), text).is_ok() {
                 draws = format!(" and {name}");
@@ -578,7 +624,9 @@ impl Watch {
             }
         }
         STATS[0].fetch_add(1, Relaxed);
-        super::super::exec::outlier_note(t as f64, self.pending_flip[slot] as u64);
+        if self.backend == Backend::Legacy {
+            super::super::exec::outlier_note(t, self.pending_flip[slot]);
+        }
         if let Some(f) = self.file.as_mut() {
             let mut rec = Vec::with_capacity(4 + CELLS);
             rec.extend_from_slice(&(t as f32).to_le_bytes());
@@ -588,11 +636,10 @@ impl Watch {
         if let Some(f) = self.flip_file.as_mut() {
             let _ = f.write_all(&self.pending_flip[slot].to_le_bytes());
         }
-        if let Some(f) = self.draws_file.as_mut() {
-            let _ = f.write_all(&self.pending_draws[slot].to_le_bytes());
-        }
-        if let Some(f) = self.left_file.as_mut() {
-            let _ = f.write_all(&self.pending_left[slot].to_le_bytes());
+        for (file, value) in self.work_files.iter_mut().zip(self.pending_work[slot]) {
+            if let Some(file) = file {
+                let _ = file.write_all(&value.to_le_bytes());
+            }
         }
         if SPIKE.load(Relaxed) {
             self.spike_step(t, self.pending_flip[slot], grid);
@@ -620,7 +667,7 @@ impl Watch {
                 if n >= CELLS / 4 {
                     STATS[2].fetch_add(1, Relaxed);
                 }
-                if n >= 20 {
+                if n >= 20 && self.backend == Backend::Legacy {
                     super::super::drawring::dump(tm);
                     let l = super::super::exec::worker_progs_line();
                     if !l.is_empty() {
@@ -688,7 +735,7 @@ static HEADLESS: parking_lot::Mutex<Option<Headless>> = parking_lot::Mutex::new(
 static HEADLESS_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// A flipped frame while no presenter runs (`present::present` without a window).
-pub fn headless(image: vk::Image, layout: vk::ImageLayout, w: u32, h: u32) {
+pub(crate) fn headless(backend: Backend, ordinal: Option<u64>, image: vk::Image, layout: vk::ImageLayout, w: u32, h: u32) {
     if !ON.load(Relaxed) || HEADLESS_FAILED.load(Relaxed) {
         return;
     }
@@ -706,7 +753,7 @@ pub fn headless(image: vk::Image, layout: vk::ImageLayout, w: u32, h: u32) {
                 for _ in 0..2 {
                     fences.push(c.device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(vk_lost("vkCreateFence")).map_err(|e| e.to_string())?);
                 }
-                Ok(Headless { watch: Watch::new(2)?, pool, cmds, fences, n: 0 })
+                Ok(Headless { watch: Watch::new(2, backend)?, pool, cmds, fences, n: 0 })
             }
         })();
         match made {
@@ -737,7 +784,7 @@ pub fn headless(image: vk::Image, layout: vk::ImageLayout, w: u32, h: u32) {
         // The frame's writes (earlier on this queue) before the copy reads it.
         let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
         c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
-        hd.watch.record(cmd, slot, image, layout, w, h);
+        hd.watch.record(cmd, slot, image, layout, w, h, ordinal);
         c.device.end_command_buffer(cmd).map_err(vk_lost("vkEndCommandBuffer")).ok();
         if c.submit(cmd, &[], &[], hd.fences[slot]).is_err() {
             HEADLESS_FAILED.store(true, Relaxed);

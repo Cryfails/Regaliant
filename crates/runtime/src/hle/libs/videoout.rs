@@ -1,10 +1,9 @@
 //! libSceVideoOut (PS5 API): display buffer sets, flip queue, vblank pacing,
 //! output status and color settings.
 //!
-//! A vblank thread executes queued flips: at each of the display's own vblanks where a
-//! window is on a fixed-refresh screen (the frame limit a whole number of them), as soon as
-//! the limit allows on a variable-refresh one, at 59.94 Hz on its own timer otherwise
-//! (`vblank_thread`, PACING.md).
+//! A vblank thread supplies the guest clock and flip status. The native presenter and
+//! the guest's flip queue use monotonic time for their frame limit. The legacy presenter
+//! can align flips with the display's vblanks (`vblank_thread`, PACING.md).
 //! Until the GPU renders into display buffers, presentation shows black: the
 //! guest display memory is not produced by the title's GPU work yet, so
 //! nothing else would be truthful. Color settings are recorded, not applied.
@@ -13,6 +12,7 @@
 //! FlipStatus, VblankStatus, OutputStatus {u32 resolution, u32 dynamicRange,
 //! u64 refreshRate, u64 flags, u64 reserved[3]}, ColorSettings {f32 gamma, ...}.
 
+use crate::gpu::native_frame::worker::{output_settings::Backend, scheduling};
 use crate::hle::Registry;
 use crate::{reg, sysv};
 use parking_lot::{Condvar, Mutex};
@@ -138,6 +138,17 @@ static FLIP_READY: std::sync::LazyLock<crate::thread::Waker> = std::sync::LazyLo
 /// The time between flips the frame limit asks for now (ns; 0: none, the frame rate uncapped).
 pub static PACE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The native presenter works from the current title request and PC limit, independently
+/// of the guest clock and the display's measured refresh period.
+pub(crate) fn native_present_gap() -> Duration {
+    let hz = scheduling::diagnostic_hz();
+    if pace::uncapped_on(hz, crate::gpu::tune::uncapped()) {
+        return Duration::ZERO;
+    }
+    let flip_rate = PORT.lock().as_ref().map_or(0, |p| p.flip_rate);
+    scheduling::native_frame_gap(false, pace::base_period(hz), flip_rate, crate::gpu::tune::frame_cap())
+}
+
 /// The last flip shown: its number and instant, and the time since the flip before it.
 pub fn latest_flip() -> Option<(u64, Instant, Duration)> {
     pace::latest_in(&FLIP_TIMES.lock())
@@ -233,6 +244,7 @@ static FLIP_CV: Condvar = Condvar::new();
 static VBLANK_CV: Condvar = Condvar::new();
 
 fn vblank_thread() {
+    let backend = Backend::current();
     crate::log::set_thread_name("vblank");
     // (`DS_SIM_HANG_AT=<s>`, a test: this thread stops that long after it began, no flip from
     // then on: a hung session for the hang watches.)
@@ -241,7 +253,7 @@ fn vblank_thread() {
     // flips are not quantized to 16.7 ms steps and A/Bs see frame cost below
     // a vblank (the title flips at every vblank, `sceVideoOutSetFlipRate(0)`;
     // it may pace or time its frames by them: not for behavior checks).
-    let hz = std::env::var("DS_VBLANK_HZ").ok().and_then(|v| v.parse::<f64>().ok()).filter(|h| (30.0..=1000.0).contains(h));
+    let hz = scheduling::diagnostic_hz();
     if let Some(h) = hz {
         crate::info!("vblank at {h} Hz (DS_VBLANK_HZ, diagnosis)");
     }
@@ -336,10 +348,14 @@ fn vblank_thread() {
         ) {
             next = n;
         }
-        let grid = crate::gpu::tune::flip_grid() && !vrr;
+        let grid = scheduling::present_on_grid(backend, crate::gpu::tune::flip_grid(), vrr);
+        let cap = crate::gpu::tune::frame_cap();
         // The frame limit off the grid: the least time between flips (the title's flip rate
         // and `tune frame_cap` count there as on the timer's grid).
-        let limit_gap = |flip_rate: u32| -> Duration { pace::limit_gap(uncapped, base, flip_rate, crate::gpu::tune::frame_cap()) };
+        let limit_gap = |flip_rate: u32| match backend {
+            Backend::Native => scheduling::native_frame_gap(uncapped, base, flip_rate, cap),
+            Backend::Legacy => pace::limit_gap(uncapped, base, flip_rate, cap),
+        };
         let now = Instant::now();
         if grid {
             if next > now {
@@ -382,16 +398,19 @@ fn vblank_thread() {
             if tick {
                 pace::note_tick(p, crate::hle::kernel::time::process_time_us(), unsafe { core::arch::x86_64::_rdtsc() });
             }
-            let cap = crate::gpu::tune::frame_cap();
             // The frame limit in frames a second (None: uncapped): the title's own flip rate
             // (every vblank of its 59.94 Hz, or every second or third), `tune frame_cap` under it.
             let limit_fps = pace::limit_fps(uncapped, base, p.flip_rate, cap);
             // Flips apart in ticks on a grid, and the time between flips the limit asks for.
-            let (interval, pace_gap): (u64, Duration) = pace::interval_pace(
-                &pace::Pass { base, period, uncapped, diag: hz.is_some(), grid, locked, cap, flip_rate: p.flip_rate },
-                limit_fps,
-                crate::displayclock::forced_refreshes,
-            );
+            let (interval, pace_gap) = if grid {
+                pace::interval_pace(
+                    &pace::Pass { base, period, uncapped, diag: hz.is_some(), grid, locked, cap, flip_rate: p.flip_rate },
+                    limit_fps,
+                    crate::displayclock::forced_refreshes,
+                )
+            } else {
+                (1, limit_gap(p.flip_rate))
+            };
             // (The limit's time to the tenth of a millisecond: a display's measured period wanders.)
             let kind = (if !grid { 3 } else if locked.is_some() { 2 } else { 1 }, if locked.is_some() && grid { interval as u32 } else { 0 }, (pace_gap.as_micros() as u64 + 50) / 100);
             if kind != logged || cap != last_cap {
@@ -404,7 +423,7 @@ fn vblank_thread() {
                         let rhz = 1.0 / display.as_secs_f64();
                         crate::info!("pacing: the display's grid ({rhz:.3} Hz measured): the title's vblank at each of its vblanks, flips at least {interval} apart ({:.2} frames a second at most; {limit})", rhz / interval as f64);
                     }
-                    (3, _) => crate::info!("pacing: off the grid ({}): a ready frame is shown {}; the title's vblank on its own {:.2} Hz timer", if vrr { "variable refresh" } else { "`tune flip_grid` 0" }, if pace_gap.is_zero() { "at once".to_string() } else { format!("{:.3} ms after the last at the earliest ({limit})", pace_gap.as_secs_f64() * 1e3) }, 1.0 / period.as_secs_f64()),
+                    (3, _) => crate::info!("pacing: a ready frame is shown {} ({}; title vblank at {:.2} Hz)", if pace_gap.is_zero() { "at once".to_string() } else { format!("{:.3} ms after the last at the earliest ({limit})", pace_gap.as_secs_f64() * 1e3) }, if backend == Backend::Native { "native frame scheduler" } else if vrr { "variable refresh" } else { "`tune flip_grid` 0" }, 1.0 / locked.unwrap_or(period).as_secs_f64()),
                     _ => crate::info!("pacing: the vblank thread's own {:.2} Hz timer: flips at least {interval} vblank(s) apart ({limit}{})", 1.0 / period.as_secs_f64(), if cap > 0 { format!(", `tune frame_cap` {cap}") } else { String::new() }),
                 }
             }

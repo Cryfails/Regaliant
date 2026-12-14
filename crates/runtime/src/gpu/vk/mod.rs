@@ -88,8 +88,8 @@ pub struct Ctx {
     /// [minSubgroupSize, maxSubgroupSize], compute among `requiredSubgroupSizeStages`): what the translation's lane
     /// identity needs (`Spec::lane_identity`). Without it the native store refuses those programs, `lane_identity_device`.
     pub compute_full32: bool,
-    /// Canonical enabled device extensions and features, captured at device creation for the
-    /// native shader store. None when a creation structure is unknown to the store.
+    /// Canonical shader compatibility bytes shared by the native profile, store and binary reuse.
+    /// None when a creation structure is unknown to the store.
     pub device_digest: Option<Vec<u8>>,
     /// What the vertex stage's outputs get from the device (`rdna::translate::posexport::Offer`): clip and cull distances, the layer and
     /// the viewport index, with the limits. Reported features and limits only, enabled as the device offers them.
@@ -795,19 +795,26 @@ fn maintenance8_enabled(report: &crate::gpu::offer::Report) -> bool {
     report.depth_color_copy()
 }
 
-/// The native store uses only the logical device's enabled extensions and features here.
-/// Vulkan's "Binary Shader Compatibility" allows binaries to be used on a "different logical
-/// and/or physical device". Queue allocation, application info and instance layers are outside this key.
+/// Exclude present ID and wait from the shader store's enabled device description.
 unsafe fn device_digest(dci: &vk::DeviceCreateInfo<'_>) -> Option<Vec<u8>> {
+    unsafe { enabled_device_digest(dci, false) }
+}
+
+/// Serialize enabled extensions and features. The pipeline binary cache also keys on presentation.
+/// Queue allocation, application info and instance layers are outside either key.
+unsafe fn enabled_device_digest(dci: &vk::DeviceCreateInfo<'_>, include_present: bool) -> Option<Vec<u8>> {
     use std::mem::{offset_of, size_of};
 
     let mut out = b"DSA7V002".to_vec();
     let mut extensions = Vec::with_capacity(dci.enabled_extension_count as usize);
     for i in 0..dci.enabled_extension_count as usize {
-        extensions.push(unsafe { CStr::from_ptr(*dci.pp_enabled_extension_names.add(i)) }.to_bytes());
+        let ext = unsafe { CStr::from_ptr(*dci.pp_enabled_extension_names.add(i)) };
+        if include_present || (ext != ash::khr::present_id::NAME && ext != ash::khr::present_wait::NAME) {
+            extensions.push(ext.to_bytes());
+        }
     }
     extensions.sort_unstable();
-    out.extend_from_slice(&dci.enabled_extension_count.to_le_bytes());
+    out.extend_from_slice(&(extensions.len() as u32).to_le_bytes());
     for ext in extensions {
         out.extend_from_slice(&(ext.len() as u32).to_le_bytes());
         out.extend_from_slice(ext);
@@ -836,6 +843,12 @@ unsafe fn device_digest(dci: &vk::DeviceCreateInfo<'_>) -> Option<Vec<u8>> {
     let mut node = dci.p_next.cast::<vk::BaseInStructure>();
     while !node.is_null() {
         let s = unsafe { (*node).s_type };
+        if !include_present && matches!(s,
+            vk::StructureType::PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR | vk::StructureType::PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR
+        ) {
+            node = unsafe { (*node).p_next };
+            continue;
+        }
         let size = body_size!(s;
             vk::PhysicalDeviceVulkan11Features<'static> => shader_draw_parameters,
             vk::PhysicalDeviceVulkan12Features<'static> => subgroup_broadcast_dynamic_id,
@@ -2001,6 +2014,7 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         );
         let device_digest = device_digest(&dci);
         let enabled = device_digest.as_deref().ok_or("store_device_features_unreadable")?;
+        let pipeline_features = if pbins { enabled_device_digest(&dci, true) } else { None };
         let mut object = vk::PhysicalDeviceShaderObjectPropertiesEXT::default();
         if has_objects {
             let mut all = vk::PhysicalDeviceProperties2::default().push_next(&mut object);
@@ -2128,7 +2142,7 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
             device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(vk_lost("vkCreateSemaphore")).map_err(|e| format!("effects timeline semaphore: {e}"))?
         };
         let pbin = if pbins {
-            match pbin::Fns::load(&instance, device.handle(), device_digest.as_deref()) {
+            match pbin::Fns::load(&instance, device.handle(), pipeline_features.as_deref()) {
                 Ok(fns) => {
                     crate::info!("Vulkan pipeline binaries: on");
                     Some(fns)

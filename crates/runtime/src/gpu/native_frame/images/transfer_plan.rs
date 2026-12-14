@@ -733,6 +733,21 @@ impl Planner<'_> {
         Ok(())
     }
 
+    /// The metadata arm of `prepare`: the metadata `bytes` a piece reads must still be the version the planner saw. Strict: a moved receipt (or none) refuses
+    /// `image_guest_bytes_compressed`. Carry (G487): the bytes are the memory's as the game holds them now, so a moved or missing receipt is counted and the
+    /// piece goes on with the version history found. Cost: one receipt lookup.
+    fn metadata_receipt(&self, bytes: GuestRange, access: Access, version: VersionId) -> Result<(), &'static str> {
+        if self.carry {
+            if self.contents.metadata(bytes, access) != Ok(version) {
+                note_carried("transfer_metadata_version_changed", bytes);
+            }
+        } else if self.contents.metadata(bytes, access)? != version {
+            note_compressed("transfer_metadata_version_changed", bytes, Some(access));
+            return Err("image_guest_bytes_compressed");
+        }
+        Ok(())
+    }
+
     fn prepare(
         &self,
         arena: &dyn Arena,
@@ -765,15 +780,7 @@ impl Planner<'_> {
             from.rect = Some(rect);
         }
         if matches!(from.resource, Resource::Metadata(_)) {
-            if self.carry {
-                // G487 carry: the receipt of the metadata moved (or none is proven): the bytes are the memory's as the game holds them now.
-                if self.contents.metadata(bytes, access) != Ok(version.id) {
-                    note_carried("transfer_metadata_version_changed", bytes);
-                }
-            } else if self.contents.metadata(bytes, access)? != version.id {
-                note_compressed("transfer_metadata_version_changed", bytes, Some(access));
-                return Err("image_guest_bytes_compressed");
-            }
+            self.metadata_receipt(bytes, access, version.id)?;
         }
         if let Producer::Gpu { ref write, .. } = version.producer {
             let order = arena.queue_order()?;
@@ -1532,5 +1539,44 @@ mod tests {
             false,
         );
         assert_eq!(off.err(), Some("image_guest_bytes_compressed"));
+    }
+
+    // ---- G487 carry (unit N4b). Not run in the lane (G484); the merge runs the filter `n20n4b_`. ----
+
+    /// The receipt the content state answers for a metadata range: a version, or a named failure.
+    struct Receipt(Result<VersionId, &'static str>);
+
+    impl ContentState for Receipt {
+        fn content(&self, _: Region, _: Operation, _: &[VersionId]) -> Result<Content, &'static str> {
+            Err("resource_view_metadata_unproven")
+        }
+
+        fn metadata(&self, _: GuestRange, _: Access) -> Result<VersionId, &'static str> {
+            self.0
+        }
+    }
+
+    /// The metadata arm of `Planner::prepare` (`metadata_receipt`): strict refuses a moved or missing receipt, carry counts it and goes on; the same
+    /// receipt is accepted either way (must change nothing). A planner with no history and no aliases is enough: the arm reads only the content state.
+    #[test]
+    fn n20n4b_the_metadata_version_arm_refuses_strict_and_counts_under_carry() {
+        let history = |_: &mut dyn FnMut(&mut dyn ResourceHistory) -> Result<(), &'static str>| -> Result<(), &'static str> { Ok(()) };
+        let aliases = |_: &mut dyn FnMut(&dyn AliasInvalidation) -> Result<(), &'static str>| -> Result<(), &'static str> { Ok(()) };
+        let bytes = GuestRange { base: META.base, len: META.len };
+        let access = Access::CpuRead { slot: None };
+        let mine = VersionId(1);
+        for (receipt, strict, carried) in [
+            (Receipt(Ok(VersionId(1))), Ok(()), Ok(())),
+            (Receipt(Ok(VersionId(2))), Err("image_guest_bytes_compressed"), Ok(())),
+            (Receipt(Err("resource_view_metadata_unproven")), Err("resource_view_metadata_unproven"), Ok(())),
+        ] {
+            for (carry, want) in [(false, strict), (true, carried)] {
+                let planner = Planner { history: &history, aliases: &aliases, contents: &receipt, upload: None, carry };
+                let before = CARRIED.load(std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(planner.metadata_receipt(bytes, access, mine), want, "carry {carry} receipt {:?}", receipt.0);
+                let counted = CARRIED.load(std::sync::atomic::Ordering::Relaxed) > before;
+                assert_eq!(counted, carry && receipt.0 != Ok(mine), "only a moved receipt under carry is counted: carry {carry} receipt {:?}", receipt.0);
+            }
+        }
     }
 }

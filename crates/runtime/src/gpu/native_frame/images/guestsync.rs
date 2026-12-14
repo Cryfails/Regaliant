@@ -29,7 +29,15 @@
 //! image answers keys uncompressed, every byte 0xFF (`key_spans`, `serve_keys`; Mesa `DCC_UNCOMPRESSED`, `metastate::dcc_uncompressed`; an HTILE
 //! word of all ones has zmask 0xF and smem 3, `metastate::htile_uncompressed`): the data the sync gives is plain, so the keys say so. No
 //! encoding is made and no GPU output is read by the CPU. A layer whose guest layout cannot be named (`image_guest_layout_unknown`,
-//! `image_guest_format`, `image_guest_volume_tail`) is the memory as the game holds it (`Verdict::AsIs`), counted. Strict and replay answers are unchanged.
+//! `image_guest_format`) is the memory as the game holds it (`Verdict::AsIs`), counted. Strict and replay answers are unchanged.
+//!
+//! N4b, the same rule for the rest of what stopped a buffer reader for a missing proof or a missing device route (the reader runs, the memory is the game's
+//! own bytes, every one counted by its reason): a volume with a mip tail gives its non-tail levels from the image and its tail levels as the memory holds
+//! them (`GUEST_VOLUME_TAIL_AS_IS`: the kernel's volume words have no room for tail coordinates); a layer is the image's when at least one level of it is
+//! proven and held, and a level nothing proved is the memory's (`GUEST_CONTENTS_UNPROVEN_AS_IS`; `image_contents_unproven`, `texture_view_unfilled`); a depth
+//! plane with no guest layout or no proof, a stencil plane the engine cannot lay out, a multisampled layer the device has no route for, and a device without
+//! the tile or depth word kernel are the memory as it is (`GUEST_DEPTH_UNSERVED_AS_IS`, `GUEST_MSAA_ROUTE_AS_IS`, `GUEST_NO_KERNEL_AS_IS`). Cost under
+//! carry: per layer judged one test per level up to the first the image gives, per synced layer one test per level; nothing under strict.
 //!
 //! Cost. The queries are one sorted lookup per buffer reader (the registry's index is built again only when a surface came or went)
 //! and, for each surface that meets the range, per layer one walk of the arena's stamped writes inside the layer. A sync costs, per
@@ -47,8 +55,26 @@ mod transfer_plan;
 
 /// G487 carry: the owed-read note (`stand_in:guest_layout_as_is`, beside `read_before_write`) of a layer the sync gave as the memory holds it.
 pub const GUEST_LAYOUT_AS_IS: &str = "guest_layout_as_is";
+/// G487 carry (N4b): a layer, or a level of one, whose contents nothing proved (`image_contents_unproven`, `texture_view_unfilled`) is the game's memory as it
+/// is, counted unproven. The engine's image is never given for a level it cannot prove.
+pub const GUEST_CONTENTS_UNPROVEN_AS_IS: &str = "guest_contents_unproven";
+/// G487 carry (N4b): a layer the engine holds no guest depth plane of (`image_guest_depth_unserved`: a stencil plane, a packed 24 bit depth, a depth plane
+/// whose proof is missing) is the game's memory as it is, counted.
+pub const GUEST_DEPTH_UNSERVED_AS_IS: &str = "guest_depth_unserved";
+/// G487 carry (N4b): a multisampled layer the device offers no route for (`image_msaa_storage`, `image_msaa_depth`: no storage view, no attachment pass, no
+/// depth copy) is the game's memory as it is, counted.
+pub const GUEST_MSAA_ROUTE_AS_IS: &str = "guest_msaa_route_none";
+/// G487 carry (N4b): the tail mips of a volume have no device kernel form (`NativeLayout::device_words`: the kernel's volume words have no room for the tail
+/// coordinates), so those levels are the game's memory as it is, counted; every other level of the volume is the image's.
+pub const GUEST_VOLUME_TAIL_AS_IS: &str = "guest_volume_tail";
+/// G487 carry (N4b): the device cannot run the kernel a layer's export needs (the tile kernel, the depth word kernel, or a layout the kernel's words cannot
+/// take): the layer is the game's memory as it is, counted. A device fact, never a card.
+pub const GUEST_NO_KERNEL_AS_IS: &str = "guest_no_kernel";
 /// G487 carry: the layers given as the memory holds them (`Verdict::AsIs`) since boot. For the status row.
 pub static CARRY_LAYERS_AS_IS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// G487 carry (N4b): the levels of a synced layer left as the memory holds them (tail mips of a volume, levels nothing proved, a layout the kernel cannot
+/// take) since boot. For the status row.
+pub static CARRY_LEVELS_AS_IS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// G487 carry: the metadata ranges answered keys uncompressed (`serve_keys`) since boot. For the status row.
 pub static CARRY_KEYS_SERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -228,9 +254,10 @@ pub(super) enum Verdict {
     Image,
     /// The image holds them, or the order is not provable, and the bytes cannot be given: the reader is refused by this name.
     Refuse(&'static str),
-    /// G487 carry: the engine cannot name this layer's guest layout, so the memory as the game holds it is the layer's (the sync gives nothing and
-    /// counts it, `note_layer_as_is`). Only under carry; strict gives `Refuse` of the layout's name.
-    AsIs,
+    /// G487 carry: the engine cannot give this layer's guest bytes (its guest layout cannot be named, its contents are unproven, the device has no route or
+    /// kernel for it), so the memory as the game holds it is the layer's (the sync gives nothing and counts it by the reason, `note_layer_as_is`). Only under
+    /// carry; strict gives `Refuse` of the refusal's name.
+    AsIs(&'static str),
 }
 
 /// Context for the layer sync of an image refill, apart from stencil write-back.
@@ -579,6 +606,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                             ctx.target, ctx.alias_only, spans.len(), &homes[..homes.len().min(4)], homes.len())
                     });
                 }
+                // G487 carry (N4b): a stencil plane the engine cannot lay out is the memory as the game holds it, counted by the sync (`carried_stencil`).
+                if self.carrying() && matches!(refusal, Some((_, name::IMAGE_GUEST_DEPTH_UNSERVED))) {
+                    return None;
+                }
                 refusal
             }
         })
@@ -673,20 +704,91 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(spans.len() as u32)
     }
 
-    /// A layer whose guest layout the engine cannot name (`image_guest_layout_unknown`, `image_guest_format`, `image_guest_volume_tail`): strict
-    /// refuses by `why`; under carry the memory as the game holds it is the layer's (`Verdict::AsIs`).
-    fn layout_unnamed(&self, why: &'static str) -> Verdict {
-        if self.carrying() { Verdict::AsIs } else { Verdict::Refuse(why) }
+    /// A layer the engine cannot give the bytes of for a missing proof or a missing device route: strict refuses by `why`; under carry the memory as the game
+    /// holds it is the layer's (`Verdict::AsIs(reason)`).
+    fn unserved(&self, why: &'static str, reason: &'static str) -> Verdict {
+        if self.carrying() { Verdict::AsIs(reason) } else { Verdict::Refuse(why) }
     }
 
-    /// A layer the sync gave as the memory holds it (`Verdict::AsIs`, asked by a real sync): one owed-read note of its command (`stand_in:guest_layout_as_is`
+    /// A layer whose guest layout the engine cannot name (`image_guest_layout_unknown`, `image_guest_format`): see [`Self::unserved`].
+    fn layout_unnamed(&self, why: &'static str) -> Verdict {
+        self.unserved(why, GUEST_LAYOUT_AS_IS)
+    }
+
+    /// The flag a caller of [`NativeImages::transfer_planner_carrying`] passes (`stand.carry` and not `stand.on`: the live store). The buffer readers' sync
+    /// (`sync_to_arena_of`) does not build a transfer planner; it applies the same carry rules itself (`key_spans`, `Verdict::AsIs`). No other caller builds a
+    /// planner for a buffer reader today (`record_initial_fill_transfer` fills images and stays strict); a caller that does passes this.
+    #[allow(dead_code)]
+    pub(in crate::gpu::native_frame) fn planner_carry(&self) -> bool {
+        self.carrying()
+    }
+
+    /// A layer the sync gave as the memory holds it (`Verdict::AsIs(reason)`, asked by a real sync): one owed-read note of its command (`stand_in:<reason>`
     /// beside `read_before_write`, drained by the consumer's `take_stand_ins`), one count, and a plain line for the first 16. Cost: one push and one add.
-    fn note_layer_as_is(&self, base: u64, start: u64) {
-        self.owe_read(GUEST_LAYOUT_AS_IS, start);
+    fn note_layer_as_is(&self, reason: &'static str, base: u64, start: u64) {
+        self.owe_read(reason, start);
         let n = CARRY_LAYERS_AS_IS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if n < 16 {
-            crate::info!("NFRAME LIVE guest_layout_as_is surface={base:#x} layer_at={start:#x}");
+            crate::info!("NFRAME LIVE {reason} surface={base:#x} layer_at={start:#x}");
         }
+    }
+
+    /// Levels of the synced layer at `start` that were left as the memory holds them (`reason`, the first one met): one owed-read note, one count of the
+    /// layer's levels and a plain line for the first 16. Cost: one push and one add.
+    fn note_levels_as_is(&self, reason: &'static str, base: u64, start: u64, levels: u64) {
+        self.owe_read(reason, start);
+        let n = CARRY_LEVELS_AS_IS.fetch_add(levels, std::sync::atomic::Ordering::Relaxed);
+        if n < 16 {
+            crate::info!("NFRAME LIVE {reason} surface={base:#x} layer_at={start:#x} levels={levels}");
+        }
+    }
+
+    /// G487 carry: why level `level` of layer `layer` of the surface `e` at `base` is left as the memory holds it by a sync of the layer (None: the image's
+    /// level is given). The levels of a volume's mip tail (no device kernel form), a level beyond the image's chain, and a level nothing proved (a view of it
+    /// that is not proven, or one no upload and no command filled): the memory's own bytes, counted unproven. A level the image never held is not asked
+    /// (`never_held_mask`). Cost: one `unproven_view` and one ledger lookup.
+    fn carry_level_skip(&self, base: u64, e: &Entry, layout: &crate::gpu::native_frame::detile::NativeLayout, layer: u32, level: u32) -> Option<&'static str> {
+        let Some(m) = layout.mips.get(level as usize).filter(|_| level < e.levels) else { return Some(GUEST_CONTENTS_UNPROVEN_AS_IS) };
+        if layout.thick.is_some() && m.tail.is_some() {
+            return Some(GUEST_VOLUME_TAIL_AS_IS);
+        }
+        if self.unproven_view(base, base, level, level, (layer, 1)).is_some()
+            || !((e.filled.0..=e.filled.1).contains(&level) || self.contents.ledger.level_recorded(base, level, (layer, 1)))
+        {
+            return Some(GUEST_CONTENTS_UNPROVEN_AS_IS);
+        }
+        None
+    }
+
+    /// G487 carry: the verdict of a layer the image holds newest, level by level (`carry_level_skip`): the image's when some level it held is given, else the
+    /// memory's as it is, by the reason of the first level left. Cost: one test per level up to the first given.
+    fn carry_levels_verdict(&self, base: u64, e: &Entry, layout: &crate::gpu::native_frame::detile::NativeLayout, layer: u32, never: u32) -> Verdict {
+        let mut first = None;
+        for level in 0..layout.mips.len() as u32 {
+            if heldlevels::in_mask(never, level) {
+                continue;
+            }
+            match self.carry_level_skip(base, e, layout, layer, level) {
+                None => return Verdict::Image,
+                Some(why) => {
+                    first.get_or_insert(why);
+                }
+            }
+        }
+        Verdict::AsIs(first.unwrap_or(GUEST_CONTENTS_UNPROVEN_AS_IS))
+    }
+
+    /// G487 carry: the stencil planes meeting `r` that the engine cannot lay out (`image_guest_depth_unserved` of `stencil_aux_refusal`), by the first byte of
+    /// each: the memory as the game holds it is theirs, counted by the sync. Empty unless carrying. Cost: one plane index lookup, and per plane meeting `r`
+    /// one `stencil_aux_refusal`.
+    fn carried_stencil(&self, arena: &dyn Arena, r: GuestRange) -> Vec<u64> {
+        if !self.carrying() || r.len == 0 {
+            return Vec::new();
+        }
+        self.stencil_planes_meeting(r, true).into_iter().filter_map(|owner| match self.stencil_aux_refusal(arena, owner, r) {
+            Some((at, name::IMAGE_GUEST_DEPTH_UNSERVED)) => Some(at),
+            _ => None,
+        }).collect()
     }
 
     /// The depth images (by base) whose stencil plane meets `r`, in the plane index's order. `skip_served`: less the plane being served by its own refill
@@ -1187,7 +1289,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let v = self.layer_verdict_of(arena, base, e, layer);
         if self.census_on() {
             Counts::bump(&self.recorders.counts.verdicts, match v {
-                Verdict::Arena | Verdict::AsIs => 0,
+                Verdict::Arena | Verdict::AsIs(_) => 0,
                 Verdict::Image => 1,
                 Verdict::Refuse(_) => 2,
             });
@@ -1343,19 +1445,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // A depth surface (HTILE or not) gives the depth plane's plain texels by the same rule (`guest_plane`); a stencil plane is not one of them.
         let Some((aspect, plane_bytes)) = guest_plane(e) else {
             self.trace_depth_failure("guest_plane", false, || format!("owner={base:#x} layer={layer} range={lr:x?} format={:?} samples={} conversion={:?}", e.format, e.samples, e.depth_layout.map(|d| d.conv)));
-            return Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED);
+            return self.unserved(name::IMAGE_GUEST_DEPTH_UNSERVED, GUEST_DEPTH_UNSERVED_AS_IS);
         };
         if aspect == vk::ImageAspectFlags::DEPTH {
             if let Err(why) = e.checked_plane(DsPlane::Depth, e.image, (0, e.levels), (layer, 1)) {
-                return Verdict::Refuse(why);
+                return self.unserved(why, GUEST_DEPTH_UNSERVED_AS_IS);
             }
         }
         let Ok(layout) = &e.layout else { return self.layout_unnamed(name::IMAGE_GUEST_LAYOUT_UNKNOWN) };
         if u64::from(plane_bytes) != 1u64 << layout.elem_log2 {
             return self.layout_unnamed(name::IMAGE_GUEST_FORMAT);
         }
-        if layout.thick.is_some() && layout.mips.iter().any(|m| m.tail.is_some()) {
-            return self.layout_unnamed(name::IMAGE_GUEST_VOLUME_TAIL);
+        // A volume with a mip tail: strict refuses. Under carry the non-tail levels are the image's (the kernel's volume words) and the tail levels the memory's
+        // as it is (`carry_level_skip`, `GUEST_VOLUME_TAIL_AS_IS`): the kernel has no tail coordinates for a volume (`NativeLayout::device_words`).
+        if layout.thick.is_some() && layout.mips.iter().any(|m| m.tail.is_some()) && !self.carrying() {
+            return Verdict::Refuse(name::IMAGE_GUEST_VOLUME_TAIL);
         }
         // A multisampled image is read back by the engine's own kernels (`msaaroute`: Vulkan's `vkCmdCopyImageToBuffer` takes only a one-sample image): by the
         // storage use the image was made with, or the attachment route's fetch, or (a depth plane) a scratch and a copy where the device reports them.
@@ -1369,7 +1473,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 ..TransferCaps::default()
             };
             if let Some(why) = msaaroute::refusal(e, caps, msaaroute::Move::ToGuest) {
-                return Verdict::Refuse(why);
+                return self.unserved(why, GUEST_MSAA_ROUTE_AS_IS);
             }
         }
         // A level nothing ever wrote into the image is not the image's (`heldlevels.rs`): its bytes are the memory's, the arena holds them, and
@@ -1378,6 +1482,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let levels = e.levels.saturating_sub(1);
         if never != 0 && (0..=levels).all(|l| heldlevels::in_mask(never, l)) {
             return Verdict::Arena;
+        }
+        // G487 carry: the levels the image holds and proves are the image's, every other level is the memory's as it is (`carry_level_skip`).
+        if self.carrying() {
+            return self.carry_levels_verdict(base, e, layout, layer, never);
         }
         // Contents the image holds must be proven (a command that ran wrote them, or the save does), as for any read of them.
         let runs = if never == 0 { vec![(0, levels)] } else { heldlevels::runs_without(0, levels, |l| heldlevels::in_mask(never, l)) };
@@ -1483,7 +1591,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 if best.is_some_and(|c| at >= c) {
                     break;
                 }
-                if at > base && !matches!(self.layer_verdict(arena, b, e, l), Verdict::Arena | Verdict::AsIs) {
+                if at > base && !matches!(self.layer_verdict(arena, b, e, l), Verdict::Arena | Verdict::AsIs(_)) {
                     best = Some(at);
                     break;
                 }
@@ -1529,7 +1637,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let met = !over.is_empty();
         let writers = self.refill_writers(refill);
         let owed = over.iter().any(|&b| self.first_owed(arena, b, r, writers).is_some()) || self.auxiliary_meeting(arena, r, refill).is_some() || self.uncovered_hole(arena, r).is_some()
-            || !self.stencil_sync_plan(arena, r).is_empty() || !self.key_spans(arena, r, &over).is_empty();
+            || !self.stencil_sync_plan(arena, r).is_empty() || !self.key_spans(arena, r, &over).is_empty()
+            || (refill.is_none() && !self.carried_stencil(arena, r).is_empty());
         (met, owed)
     }
 
@@ -1780,9 +1889,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     Verdict::Arena => {}
                     Verdict::Image if COLLECT => owed.push(l),
                     Verdict::Image => {}
-                    Verdict::AsIs => {
+                    Verdict::AsIs(why) => {
                         if COLLECT {
-                            self.note_layer_as_is(base, start);
+                            self.note_layer_as_is(why, base, start);
                         }
                     }
                     Verdict::Refuse(n) => {
@@ -1948,6 +2057,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     fn sync_layers_in(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {
         let plan = self.guest_sync_check::<true, false>(io.arena, r).value?;
+        // G487 carry: a stencil plane the engine cannot lay out is the memory as it is, counted (nothing is given for it).
+        if self.refills.refill.refill_sync.is_none() {
+            for at in self.carried_stencil(io.arena, r) {
+                self.note_layer_as_is(GUEST_DEPTH_UNSERVED_AS_IS, at, at);
+            }
+        }
         // The stencil planes the range meets whose newest bytes are the aspect's (`alias/stencil_home.rs`): disjoint bytes from the colour and depth layers'.
         let stencil = self.stencil_sync_plan(io.arena, r);
         if plan.is_empty() && stencil.is_empty() {
@@ -1959,7 +2074,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Ok(stencil.len() as u32);
         }
         if !super::super::gpudetile::tile_available() {
-            return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
+            if !self.carrying() {
+                return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
+            }
+            // G487 carry: a device without the tile kernel (buffer addresses, 8-bit storage through them) cannot build this export at all: the layers are
+            // the memory as the game holds it, counted, and the reader still runs.
+            for (base, owed) in &plan {
+                if let Some((lo, ss, _)) = self.active.surfaces.get(base).and_then(geometry) {
+                    for &l in owed {
+                        self.note_layer_as_is(GUEST_NO_KERNEL_AS_IS, *base, lo + u64::from(l) * ss);
+                    }
+                }
+            }
+            if stencil.is_empty() {
+                return Ok(0);
+            }
+            self.stencil_sync_run(io, &stencil)?;
+            self.note_stencil_synced(&stencil);
+            return Ok(stencil.len() as u32);
         }
         // Everything the recording needs is checked before the first command is recorded: where each layer lies on the device and the
         // kernel's words for each (mip, layer).
@@ -1994,6 +2126,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let plane = guest_plane(e).map_or(vk::ImageAspectFlags::COLOR, |p| p.0);
             let conv = e.depth_layout.map_or(DepthConv::Exact, |d| d.conv);
             if depth_formats::transfer_refusal(conv, true).is_some() {
+                // G487 carry: a device without the depth word kernel cannot build the held-to-guest conversion: this surface's layers are the memory as it is.
+                if self.carrying() {
+                    for &l in owed {
+                        self.note_layer_as_is(GUEST_NO_KERNEL_AS_IS, *base, lo + u64::from(l) * ss);
+                    }
+                    continue;
+                }
                 self.trace_depth_failure("guest_transfer", false, || format!("owner={base:#x} request={r:x?} format={:?} conversion={conv:?}", e.format));
                 return Err(name::IMAGE_GUEST_DEPTH_UNSERVED);
             }
@@ -2034,34 +2173,78 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     continue;
                 }
                 // A clipped refill cannot clear the save's whole source-layer hole.
-                first_layer |= l == 0 && (self.refills.refill.refill_sync.is_none_or(|refill| !refill.alias_only) || theirs.is_empty());
-                merged += u64::from(!theirs.is_empty() && e.compressed());
+                let first_here = l == 0 && (self.refills.refill.refill_sync.is_none_or(|refill| !refill.alias_only) || theirs.is_empty());
+                let merged_here = u64::from(!theirs.is_empty() && e.compressed());
                 let mut each = Vec::new();
                 if let Some(ms) = layout.msaa.as_deref() {
                     // One region a layer, no staging (the fused kernel writes the guest bytes from the image in place); the words of every part
                     // and sample, part-major.
                     let mut words: Vec<[u32; 28]> = Vec::new();
+                    let mut given = true;
                     for &(lo, hi) in &mine {
-                        words.push(ms.plane_words_all(l, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)?);
+                        match ms.plane_words_all(l, lo, hi) {
+                            Some(w) => words.push(w),
+                            // G487 carry: words the fused kernel cannot take are the memory's as it is for this layer.
+                            None if self.carrying() => {
+                                given = false;
+                                break;
+                            }
+                            None => return Err(name::IMAGE_GPU_WRITTEN_RANGE),
+                        }
+                    }
+                    if !given {
+                        self.note_levels_as_is(GUEST_NO_KERNEL_AS_IS, *base, range.base, 1);
+                        continue;
                     }
                     each.push((Region { mip: 0, layer: l, buffer_offset: 0, width: ms.width, height: ms.height, depth: ms.frags }, words));
+                    first_layer |= first_here;
+                    merged += merged_here;
                     layers.push((range, buf, each));
                     continue;
                 }
                 // A level nothing ever wrote into the image is the memory's already (`heldlevels.rs`): it is not copied back.
                 let never = self.never_held_mask(*base, e, heldlevels::Reader::Buffer);
+                // G487 carry: the levels left as the memory holds them (a volume's tail, a level nothing proved, a layout the kernel's words cannot take) and the
+                // reason of the first.
+                let mut left: Option<&'static str> = None;
+                let mut left_levels = 0u64;
                 for mip in 0..mips {
                     if heldlevels::in_mask(never, mip as u32) {
                         continue;
                     }
+                    if self.carrying() && let Some(why) = self.carry_level_skip(*base, e, layout, l, mip as u32) {
+                        left.get_or_insert(why);
+                        left_levels += 1;
+                        continue;
+                    }
                     let m = &layout.mips[mip];
-                    let words: Vec<[u32; 28]> = mine.iter().map(|&(lo, hi)| layout.device_words(mip, l, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)).collect::<Result<_, _>>()?;
+                    let words: Result<Vec<[u32; 28]>, &'static str> = mine.iter().map(|&(lo, hi)| layout.device_words(mip, l, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)).collect();
+                    let words = match words {
+                        Ok(words) => words,
+                        // G487 carry: a layout the kernel's words cannot take (a slice of 4 GiB or more, a table longer than 2^16, a volume's masks over 8 bits)
+                        // is the memory's as it is for that level.
+                        Err(_) if self.carrying() => {
+                            left.get_or_insert(GUEST_NO_KERNEL_AS_IS);
+                            left_levels += 1;
+                            continue;
+                        }
+                        Err(why) => return Err(why),
+                    };
                     let depth = layout.thick.as_ref().map_or(1, |t| t.mip_depth[mip]);
                     let region = Region { mip: mip as u32, layer: l, buffer_offset: staged, width: m.texel_w, height: m.texel_h, depth };
                     // (A held 16-bit depth has the held texels first, the guest's texels after them: `depth_formats::guest_offset`.)
                     staged += depth_formats::extra_bytes(conv, &region) + super::super::gpudetile::slot_bytes(words[0][7]);
                     each.push((region, words));
                 }
+                if let Some(why) = left {
+                    self.note_levels_as_is(why, *base, range.base, left_levels);
+                }
+                // A layer none of whose levels the image gives has no copy region (a copy of no regions is not valid), and the sync wrote nothing of it.
+                if each.is_empty() {
+                    continue;
+                }
+                first_layer |= first_here;
+                merged += merged_here;
                 layers.push((range, buf, each));
             }
             if !layers.is_empty() {
@@ -5382,7 +5565,7 @@ mod tests {
             s.stand.on = true;
             assert_eq!(first(&s), Verdict::Refuse(strict_name), "{what}: run-all keeps its answer");
             s.stand.on = false;
-            assert_eq!(first(&s), Verdict::AsIs, "{what}");
+            assert_eq!(first(&s), Verdict::AsIs(GUEST_LAYOUT_AS_IS), "{what}");
             assert_eq!(s.guest_sync_refusal_of(&a, all), None, "{what}");
             assert!(s.guest_sync_owed_of(&a, all), "{what}: the layer is still owed a sync call, which counts it");
             assert_eq!(s.guest_cut_of(&a, BASE - 0x1000), None, "{what}: the memory is the layer's, no cut");
@@ -5466,6 +5649,275 @@ mod tests {
         // An empty read.
         let empty = GuestRange { base: BASE, len: 0 };
         assert!(s.key_spans(&a, empty, &over).is_empty());
+        done(s);
+    }
+
+    // ---- G487 carry (unit N4b). Not run in the lane (G484); the merge runs the filter `n20n4b_`. ----
+
+    /// The verdicts of layers 0 and 1 of the surface at `BASE` with carry off, then on, then with a stand-in on (which is not carry).
+    fn strict_carry_stand_in(s: &mut CensusImages, a: &Stamped, ss: u64) -> (Vec<Verdict>, Vec<Verdict>, Vec<Verdict>) {
+        let strict = verdicts(s, a, ss);
+        s.stand.carry = true;
+        let carry = verdicts(s, a, ss);
+        s.stand.on = true;
+        let stand_in = verdicts(s, a, ss);
+        s.stand.on = false;
+        (strict, carry, stand_in)
+    }
+
+    /// A volume of 64x64x64 RGBA8 with 7 levels (sw mode 9): levels 0 and 1 are laid out whole, levels 2 to 6 share the mip tail's block.
+    fn volume_store(levels: u32, slices: u32) -> (CensusImages, Stamped, u64) {
+        let layout = NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: 9, format: 56, width: 64, height: 64, levels, slices, linear_pitch: None }).expect("volume layout");
+        let ss = layout.slice_size;
+        let mut e = entry(BASE, layout, levels, 1);
+        (e.volume, e.depth) = (true, slices);
+        let mut s = CensusImages::with_diagnostics();
+        s.surf_insert(BASE, e);
+        (s, Stamped::new(BASE, ss as usize, Vec::new()), ss)
+    }
+
+    /// N4b item 1, a volume with a mip tail: strict refuses `image_guest_volume_tail` as before. Under carry the layer is the image's (its non-tail levels
+    /// are the kernel's volume words), and each tail level is left as the memory holds it, by the reason `guest_volume_tail`; the sync plan holds the layer.
+    /// Must change nothing: a volume of one level (no tail) is the image's under strict and carry alike; a stand-in is not carry.
+    #[test]
+    fn n20n4b_carry_gives_the_non_tail_levels_of_a_volume_and_the_memory_for_its_tail() {
+        let (mut s, a, ss) = volume_store(7, 64);
+        s.contents.ledger.record_levels(BASE, 0, 6, (0, 1));
+        let e = &s.active.surfaces[&BASE];
+        let tails: Vec<bool> = e.layout.as_ref().unwrap().mips.iter().map(|m| m.tail.is_some()).collect();
+        assert_eq!(tails, [false, false, true, true, true, true, true], "the layout this test stands on");
+        let first = |s: &CensusImages| s.layer_verdict(&a, BASE, &s.active.surfaces[&BASE], 0);
+        assert_eq!(first(&s), Verdict::Refuse(name::IMAGE_GUEST_VOLUME_TAIL), "strict refuses");
+        s.stand.carry = true;
+        s.stand.on = true;
+        assert_eq!(first(&s), Verdict::Refuse(name::IMAGE_GUEST_VOLUME_TAIL), "a stand-in keeps the strict answer");
+        s.stand.on = false;
+        assert_eq!(first(&s), Verdict::Image, "carry: the non-tail levels are the image's");
+        let e = &s.active.surfaces[&BASE];
+        let layout = e.layout.as_ref().unwrap();
+        let left: Vec<Option<&str>> = (0..7).map(|l| s.carry_level_skip(BASE, e, layout, 0, l)).collect();
+        assert_eq!(left, [None, None, Some(GUEST_VOLUME_TAIL_AS_IS), Some(GUEST_VOLUME_TAIL_AS_IS), Some(GUEST_VOLUME_TAIL_AS_IS), Some(GUEST_VOLUME_TAIL_AS_IS), Some(GUEST_VOLUME_TAIL_AS_IS)]);
+        let all = GuestRange { base: BASE, len: ss };
+        assert_eq!(s.guest_sync_refusal_of(&a, all), None);
+        assert!(s.guest_sync_owed_of(&a, all));
+        assert_eq!(s.guest_sync_layers::<true>(&a, all, None), Ok(vec![(BASE, vec![0])]), "the volume is synced, not skipped");
+        done(s);
+
+        // A volume of one level has no tail: the same verdict either way.
+        let (mut s, a, ss) = volume_store(1, 8);
+        s.contents.ledger.record_levels(BASE, 0, 0, (0, 1));
+        let first = |s: &CensusImages| s.layer_verdict(&a, BASE, &s.active.surfaces[&BASE], 0);
+        assert_eq!(first(&s), Verdict::Image);
+        s.stand.carry = true;
+        assert_eq!(first(&s), Verdict::Image);
+        let e = &s.active.surfaces[&BASE];
+        assert_eq!(s.carry_level_skip(BASE, e, e.layout.as_ref().unwrap(), 0, 0), None);
+        assert_eq!(s.guest_sync_layers::<true>(&a, GuestRange { base: BASE, len: ss }, None), Ok(vec![(BASE, vec![0])]));
+        done(s);
+    }
+
+    /// N4b item 2, `image_contents_unproven` and `texture_view_unfilled`: strict refuses as before. Under carry the levels the image holds and proves are the
+    /// image's, and a level nothing proved is the memory's as it is (the reason `guest_contents_unproven`); a layer none of whose levels is proven is the
+    /// memory's whole (`Verdict::AsIs`), is still owed a sync call that counts it, and does not cut a pointer.
+    #[test]
+    fn n20n4b_carry_gives_the_proven_levels_and_the_memory_for_the_unproven() {
+        // Level 0 written and filled, level 1 attempted by a writer and proven by nothing, level 2 never held: strict refuses the layer, carry gives level 0.
+        let (mut s, a, ss) = store(|e| e.filled = (0, 0));
+        s.contents.ledger.record_levels(BASE, 0, 0, (0, 2));
+        s.contents.ledger.attempted.insert((BASE, 1));
+        let (strict, carry, stand_in) = strict_carry_stand_in(&mut s, &a, ss);
+        assert_eq!(strict, vec![Verdict::Refuse(name::TEXTURE_VIEW_UNFILLED); 2]);
+        assert_eq!(stand_in, strict, "a stand-in is not carry");
+        assert_eq!(carry, vec![Verdict::Image; 2]);
+        let e = &s.active.surfaces[&BASE];
+        let layout = e.layout.as_ref().unwrap();
+        assert_eq!(s.carry_level_skip(BASE, e, layout, 0, 0), None);
+        assert_eq!(s.carry_level_skip(BASE, e, layout, 0, 1), Some(GUEST_CONTENTS_UNPROVEN_AS_IS));
+        assert_eq!(s.carry_level_skip(BASE, e, layout, 0, 9), Some(GUEST_CONTENTS_UNPROVEN_AS_IS), "a level beyond the image's chain holds nothing");
+        done(s);
+
+        // Nothing proved at all (made with a hole, no command wrote it): strict names the hole, carry gives the memory, counted, and the layer is no cut.
+        let (mut s, a, ss) = GuestDepthFixture::target(vk::Format::D32_SFLOAT_S8_UINT, true, true);
+        let e = s.active.surfaces.get_mut(&BASE).unwrap();
+        e.created_holes = true;
+        e.pending.push(name::TARGET_HTILE.into());
+        e.saved_gpu = true;
+        let all = GuestRange { base: BASE, len: 2 * ss };
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(hole::IMAGE_CONTENTS_UNPROVEN); 2]);
+        s.stand.carry = true;
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::AsIs(GUEST_CONTENTS_UNPROVEN_AS_IS); 2]);
+        assert_eq!(s.guest_sync_refusal_of(&a, all), None);
+        assert!(s.stand.owed.borrow().is_empty());
+        assert_eq!(s.guest_sync_layers::<true>(&a, all, None), Ok(Vec::new()), "nothing is copied");
+        let owed = s.stand.owed.borrow();
+        assert!(!owed.is_empty() && owed.iter().all(|&(n, at)| n == GUEST_CONTENTS_UNPROVEN_AS_IS && at >= BASE), "{owed:?}");
+        drop(owed);
+        s.stand.owed.borrow_mut().clear();
+    }
+
+    /// N4b item 3, the depth plane: a layer with no guest depth plane (a format with no console depth layout, a stencil-only image) is refused
+    /// `image_guest_depth_unserved` by strict and is the memory's as it is under carry, without a refusal of the read or a cut. A depth layer that has its
+    /// plane is the image's under both (must change nothing).
+    #[test]
+    fn n20n4b_carry_gives_the_memory_for_a_depth_plane_the_engine_cannot_lay_out() {
+        let (mut s, a, ss) = store(|e| e.aspect = vk::ImageAspectFlags::DEPTH);
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
+        let (strict, carry, stand_in) = strict_carry_stand_in(&mut s, &a, ss);
+        assert_eq!(strict, vec![Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED); 2]);
+        assert_eq!(stand_in, strict);
+        assert_eq!(carry, vec![Verdict::AsIs(GUEST_DEPTH_UNSERVED_AS_IS); 2]);
+        let all = GuestRange { base: BASE, len: 2 * ss };
+        s.stand.carry = false;
+        assert_eq!(s.guest_sync_refusal_of(&a, all), Some(name::IMAGE_GUEST_DEPTH_UNSERVED));
+        assert_eq!(s.guest_cut_of(&a, BASE - 0x1000), Some(BASE), "strict cuts a pointer there");
+        s.stand.carry = true;
+        assert_eq!(s.guest_sync_refusal_of(&a, all), None);
+        assert_eq!(s.guest_cut_of(&a, BASE - 0x1000), None);
+        done(s);
+        // A depth image with its plane: the same verdict either way.
+        let (mut s, a, ss) = GuestDepthFixture::target(vk::Format::D32_SFLOAT, false, false);
+        s.contents.ledger.record_levels(BASE, 0, 0, (0, 2));
+        let (strict, carry, _) = strict_carry_stand_in(&mut s, &a, ss);
+        assert_eq!((strict, carry), (vec![Verdict::Image; 2], vec![Verdict::Image; 2]));
+    }
+
+    /// N4b item 3, the stencil plane: a depth image whose stencil plane has no layout of the engine's (`stencil_aux_refusal`: `image_guest_depth_unserved`)
+    /// refuses a read of the plane under strict. Under carry the read is not refused, the sync is owed (it counts, `carried_stencil`), and the memory is the
+    /// plane's. A read beside the plane names nothing.
+    #[test]
+    fn n20n4b_carry_gives_the_memory_for_a_stencil_plane_the_engine_cannot_lay_out() {
+        let (mut s, a, _) = GuestDepthFixture::target(vk::Format::D32_SFLOAT_S8_UINT, true, false);
+        s.active.surfaces.get_mut(&BASE).unwrap().depth_layout.as_mut().unwrap().stencil = None;
+        let (plane, _) = s.active.surfaces[&BASE].stencil.expect("the entry names its stencil memory");
+        let r = GuestRange { base: plane, len: 0x100 };
+        assert_eq!(s.guest_sync_refusal_of(&a, r), Some(name::IMAGE_GUEST_DEPTH_UNSERVED), "strict refuses");
+        assert!(s.carried_stencil(&a, r).is_empty());
+        s.stand.carry = true;
+        assert_eq!(s.guest_sync_refusal_of(&a, r), None);
+        assert_eq!(s.carried_stencil(&a, r), vec![plane]);
+        assert!(s.guest_sync_owed_of(&a, r), "the sync is asked, which counts it");
+        s.stand.on = true;
+        assert_eq!(s.guest_sync_refusal_of(&a, r), Some(name::IMAGE_GUEST_DEPTH_UNSERVED), "a stand-in is not carry");
+        assert!(s.carried_stencil(&a, r).is_empty());
+        s.stand.on = false;
+        let beside = GuestRange { base: BASE + 0x80_0000, len: 0x100 };
+        assert!(s.carried_stencil(&a, beside).is_empty());
+    }
+
+    /// N4b item 3, the multisample routes: a multisampled layer the device offers no way to read (no storage view, no attachment pass) is refused by the
+    /// route's name under strict and is the memory's as it is under carry. A layer that has a route (a storage view and the kernels) is the image's under
+    /// both (must change nothing).
+    #[test]
+    fn n20n4b_carry_gives_the_memory_for_a_multisample_layer_the_device_has_no_route_for() {
+        let (mut s, a, ss) = store(|e| e.samples = 4);
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
+        let (strict, carry, stand_in) = strict_carry_stand_in(&mut s, &a, ss);
+        assert_eq!(strict, vec![Verdict::Refuse(name::IMAGE_MSAA_STORAGE); 2]);
+        assert_eq!(stand_in, strict);
+        assert_eq!(carry, vec![Verdict::AsIs(GUEST_MSAA_ROUTE_AS_IS); 2]);
+        done(s);
+        let (mut s, a, _) = store(|e| {
+            e.samples = 4;
+            e.msaa_storage = true;
+        });
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
+        for carry in [false, true] {
+            s.stand.carry = carry;
+            let e = &s.active.surfaces[&BASE];
+            assert_eq!(s.layer_verdict_with(&a, BASE, e, 0, || true), Verdict::Image, "carry {carry}");
+        }
+        done(s);
+    }
+
+    /// N4b item 1, `image_guest_format`: the repacked 10_10_10_2 texel is not a format the engine converts. The image holds it rotated by two bits in an
+    /// `A2B10G10R10` format of the same four bytes, the kernel's words carry the rotate bit, and the layer is the image's under strict and carry alike. The
+    /// layouts that do give the refusal are the engine's own mismatches (a depth image held in a size other than the layout's, an image whose format is not
+    /// the layout's): the memory as it is under carry. Every guest colour format the engine can make has the element size of its layout, so no game value
+    /// reaches the refusal through a colour format.
+    #[test]
+    fn n20n4b_a_repacked_texel_is_exported_and_only_an_engine_mismatch_is_the_memory() {
+        let layout = layout_of(27, 44, 64, 64, 1, 2);
+        assert!(layout.repack && layout.elem_log2 == 2);
+        let words = layout.device_words(0, 0, 0, layout.slice_size).expect("the kernel takes a repacked layout");
+        assert_ne!(words[6] & rdna::kernels::DETILE_NATIVE_ROTATE, 0, "the kernel rotates the texel back to the guest's bits");
+        let ss = layout.slice_size;
+        let mut e = entry(BASE, layout, 1, 2);
+        e.format = vk::Format::A2B10G10R10_UNORM_PACK32;
+        let mut s = CensusImages::with_diagnostics();
+        s.surf_insert(BASE, e);
+        let a = Stamped::new(BASE, 2 * ss as usize, Vec::new());
+        s.contents.ledger.record_levels(BASE, 0, 0, (0, 2));
+        let (strict, carry, _) = strict_carry_stand_in(&mut s, &a, ss);
+        assert_eq!((strict, carry), (vec![Verdict::Image; 2], vec![Verdict::Image; 2]));
+        done(s);
+
+        // A depth image held as 32-bit float under a 2-byte layout: the engine's own mismatch.
+        let (mut s, a, ss16) = GuestDepthFixture::target(vk::Format::D16_UNORM, false, false);
+        s.active.surfaces.get_mut(&BASE).unwrap().format = vk::Format::D32_SFLOAT;
+        s.contents.ledger.record_levels(BASE, 0, 0, (0, 2));
+        let (strict, carry, _) = strict_carry_stand_in(&mut s, &a, ss16);
+        assert_eq!((strict, carry), (vec![Verdict::Refuse(name::IMAGE_GUEST_FORMAT); 2], vec![Verdict::AsIs(GUEST_LAYOUT_AS_IS); 2]));
+        drop(s);
+
+        // Every guest format that has a layout element and a Vulkan format has the same bytes in both.
+        let mut mismatched = Vec::new();
+        for id in 0..512u16 {
+            let (Ok((elem_log2, _)), Ok(native)) = (crate::gpu::native_frame::detile::format_elem(id), vkformat::preferred(id)) else { continue };
+            if let Some(bytes) = format_table::aspect_bytes(native.format, vk::ImageAspectFlags::COLOR)
+                && u64::from(bytes) != 1u64 << elem_log2
+            {
+                mismatched.push((id, native.format, bytes, 1u64 << elem_log2));
+            }
+        }
+        assert!(mismatched.is_empty(), "guest formats whose Vulkan texel is not the layout's element: {mismatched:?}");
+    }
+
+    /// N4b item 5, the HTILE branch of `key_spans` (the plane index, not the DCC walk): under carry the HTILE range of a depth surface whose newest bytes
+    /// are the engine's image is answered keys uncompressed in whole dwords inside the range, read alone or with the data. Strict answers nothing; a surface
+    /// the image holds nothing of (no command wrote it) leaves its HTILE as the memory holds it; a stand-in is not carry; an empty read names nothing.
+    #[test]
+    fn n20n4b_carry_answers_the_htile_of_a_depth_surface_the_image_holds() {
+        let (mut s, a, ss) = GuestDepthFixture::target(vk::Format::D32_SFLOAT_S8_UINT, true, true);
+        let (mb, ml) = s.active.surfaces[&BASE].metadata_range().expect("the target has HTILE");
+        let meta = GuestRange { base: mb, len: ml };
+        assert!(ml >= 0x10 && ml % 4 == 0 && mb % 4 == 0 && mb >= BASE + 2 * ss, "the range this test stands on: {meta:?}");
+        let whole = |s: &CensusImages, r: GuestRange| s.key_spans(&a, r, &s.over(r.base, r.base + r.len));
+        // The memory holds the surface (no command wrote it): nothing is answered even under carry.
+        s.stand.carry = true;
+        assert!(whole(&s, meta).is_empty(), "the image holds nothing, so the keys are the memory's");
+        s.stand.carry = false;
+        s.contents.ledger.record_levels(BASE, 0, 0, (0, 2));
+        assert!(whole(&s, meta).is_empty(), "strict answers no keys");
+        s.stand.carry = true;
+        s.stand.on = true;
+        assert!(whole(&s, meta).is_empty(), "a stand-in is not carry");
+        s.stand.on = false;
+        // The whole HTILE range, alone.
+        assert_eq!(whole(&s, meta), vec![meta]);
+        assert!(s.guest_sync_owed_of(&a, meta), "the sync is asked");
+        // Part of it: whole dwords inside the range (the partial dwords at both ends are filled whole), never outside.
+        let part = GuestRange { base: meta.base + 6, len: 9 };
+        assert_eq!(whole(&s, part), vec![GuestRange { base: meta.base + 4, len: 12 }]);
+        // The data of the surface and the first bytes of the HTILE in one read: only the HTILE bytes are answered.
+        let both = GuestRange { base: meta.base - 8, len: 8 + 6 };
+        let got = s.key_spans(&a, both, &[BASE]);
+        assert_eq!(got, vec![GuestRange { base: meta.base, len: 8 }]);
+        // An empty read, and a read that ends where the range starts.
+        assert!(whole(&s, GuestRange { base: meta.base, len: 0 }).is_empty());
+        assert!(whole(&s, GuestRange { base: meta.base - 0x10, len: 0x10 }).is_empty());
+        // A buffer write of the game's own over the range (a receipted fill) would keep the memory's keys (`meta_supplied`); with no tracking, none is seen.
+        assert!(!s.meta_supplied(&a, meta.base, meta.base + 4));
+    }
+
+    /// N4b item 4: the store names the carry a caller of `transfer_planner_carrying` passes: on only when the live store carries and no stand-in is on.
+    #[test]
+    fn n20n4b_the_planner_carry_flag_follows_the_store() {
+        let (mut s, _, _) = store(|_| {});
+        assert!(!s.planner_carry());
+        s.stand.carry = true;
+        assert!(s.planner_carry());
+        s.stand.on = true;
+        assert!(!s.planner_carry());
         done(s);
     }
 }

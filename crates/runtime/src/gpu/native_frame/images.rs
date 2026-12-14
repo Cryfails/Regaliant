@@ -3746,8 +3746,12 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn map_work(&mut self, io: &mut Io<'_>) {
+        // What the apply did is left for the live engine's line (`sparse::remap::take_map_applied`: the events and changes taken, the dense images
+        // met, the images left not current). An error names the images it left not current: each one is refused by its own name and retired, so its
+        // next bind takes it again, never a store-wide flag.
         if let Err(n) = self.apply_map_work(io) {
-            crate::warn!("native images: the game's map change was not applied to the sparse images: {n}");
+            let summary = sparse::remap::peek_map_applied();
+            crate::warn!("native images: the game's map change was not applied to every image: {n}; {}", summary.text());
         }
     }
 

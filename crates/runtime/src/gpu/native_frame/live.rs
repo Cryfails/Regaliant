@@ -4036,10 +4036,60 @@ fn is_reader(n: &str) -> bool {
     is_image_reader(n) || is_memory_reader(n)
 }
 
-/// Whether the chain goes on past this booking: a reader's name (`is_reader`), or a `texture_dcc` hole that names its booked writer
-/// (`Link::Booker`). A `texture_dcc` hole with no known writer is a root under its name.
+/// Whether the chain goes on past this booking: a reader's name (`is_reader`), a `texture_dcc` hole that names its booked writer
+/// (`Link::Booker`), or a refusal of any other name whose read the history refused under a blocking writer (`Link::Blocker`: the read
+/// that no reader name carries, `visibility.rs`). A `texture_dcc` hole with no known writer is a root under its name.
 fn follows_a_writer(r: &Refused) -> bool {
-    is_reader(r.name) || matches!(r.writer, Some(Link::Booker { .. }))
+    is_reader(r.name) || matches!(r.writer, Some(Link::Booker { .. } | Link::Blocker { .. }))
+}
+
+/// Most commands the colour pass hands the census for one refused attachment load.
+const LOAD_ROOTS_KEPT: usize = 8;
+
+/// What the colour pass found for a refused attachment load (`draw/color_pass.rs::name_holes`): the image's base and the commands that may have
+/// written it (`At::cmd` keys). The colour pass does not know the command it runs for, so the note waits here for `book_command`.
+#[derive(Clone, Copy)]
+struct LoadRoots {
+    base: u64,
+    keys: [u64; LOAD_ROOTS_KEPT],
+    count: usize,
+}
+
+thread_local! {
+    static LOAD_ROOTS: Cell<Option<LoadRoots>> = const { Cell::new(None) };
+    // Whether `LOAD_ROOTS` holds a note: the one byte `book_command` reads on a call that refused nothing.
+    static LOAD_ROOTS_NOTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The draw path found, for the image read `reader` refused (`draw.rs::check_unrun_reads`), the commands that may have written the image at `base`
+/// (`draw::image_roots`) and the image's memory range when the texture's footprint is known (`images::texture_bytes`). The census links the reader
+/// to the newest observed of them, else to a refused writer over `bytes` (`refusal_census::note_image_roots`). One thread-local store, on the
+/// refusal path of a live draw; the booking thread is the draw's.
+pub(super) fn note_image_roots(reader: At, base: u64, roots: &[u64], bytes: Option<GuestRange>) {
+    refusal_census::note_image_roots(reader, base, roots, bytes);
+}
+
+/// The colour pass refused the load of the attachment at `base` and found the commands that may have written it (`draw::image_roots`). The pass
+/// does not hold the command, so the note is kept here and `book_command` hands it to the census for the command's first hole when that hole is
+/// this image's. A note no booking claims is dropped at the next booking.
+pub(super) fn note_load_roots(base: u64, roots: &[u64]) {
+    let mut keys = [0; LOAD_ROOTS_KEPT];
+    let count = roots.len().min(LOAD_ROOTS_KEPT);
+    keys[..count].copy_from_slice(&roots[..count]);
+    LOAD_ROOTS.set(Some(LoadRoots { base, keys, count }));
+    LOAD_ROOTS_NOTED.set(true);
+}
+
+/// The colour pass's pending note (base and commands), emptied: what a test reads of `note_load_roots`.
+#[cfg(test)]
+pub(super) fn take_noted_load_roots() -> Option<(u64, Vec<u64>)> {
+    LOAD_ROOTS_NOTED.set(false);
+    LOAD_ROOTS.take().map(|held| (held.base, held.keys[..held.count].to_vec()))
+}
+
+/// Whether a refusal names the contents of an image, the ones the census may link by the roots the draw path found.
+fn is_image_contents_name(name: &str) -> bool {
+    name == hole::READ_BEFORE_WRITE || name == hole::IMAGE_CONTENTS_UNPROVEN
 }
 
 fn is_image_reader(n: &str) -> bool {
@@ -4965,8 +5015,11 @@ impl LiveShared {
         let mut sink = LiveHoles::new(holes.clone());
         let mut io = Io { arena: &arena, rec: recorder, holes: &mut sink };
         images.map_work(&mut io);
+        // What the apply did (the store leaves it, `ImageStore::map_work` returns nothing): the dense images a change met, and the images a failed phase
+        // left not current. Taken always, so no apply's summary is read as a later one's.
+        let applied = super::images::sparse::remap::take_map_applied();
         if MAP_WORK_LINES.fetch_add(1, Ordering::Relaxed) < MAP_WORK_LINES_MAX {
-            crate::info!("NFRAME LIVE map_work site=submission q{slot} {}", named.as_deref().unwrap_or("events=0 changes=0 carried=true"));
+            crate::info!("NFRAME LIVE map_work site=submission q{slot} {} {}", named.as_deref().unwrap_or("events=0 changes=0 carried=true"), applied.text());
         }
     }
 
@@ -5168,6 +5221,16 @@ impl LiveShared {
             f
         });
         let refused = skipped || first.is_some();
+        // The colour pass's note of the commands behind a refused attachment load goes to the census when the command's first hole is that image's.
+        // Always taken, so it never outlives its command. Cost: one thread-local byte read.
+        if LOAD_ROOTS_NOTED.get() {
+            LOAD_ROOTS_NOTED.set(false);
+            if let (Some(held), Some(at), Some(f)) = (LOAD_ROOTS.take(), at, first)
+                && refused && is_image_contents_name(f.name) && f.addr == held.base
+            {
+                refusal_census::note_image_roots(*at, held.base, &held.keys[..held.count], None);
+            }
+        }
         if (delta.unknown > 0 || delta.ranged > 0) && self.arena.host.device_writes_wanted() {
             let bucket = if delta.ranged > 0 { 2 } else if delta.unbounded > 0 || delta.reach.len() == 0 { 1 } else { 0 };
             super::lr::carry::source(bucket, || {
@@ -5188,6 +5251,13 @@ impl LiveShared {
         // A reader's input is looked up on the word book before this call's own notes go on it (`publish`): the call may write what it
         // read, and its own note must not be named as the writer of its input. (Leaf lock, one read.)
         let reader = refused && first.is_some_and(|f| is_reader(f.name));
+        // A refusal of any other name whose read the history refused under a blocking writer names it too: the chain follows that command, so the
+        // readers the census books as derived (`visibility.rs` keeps the blocker for a read no reader names) are followed here as well. The note is
+        // the reader's own (its command and the hole's address). A `texture_dcc` hole follows the command that booked its metadata instead.
+        let blocked = first.filter(|f| refused && !reader && f.name != super::images::name::TEXTURE_DCC).and_then(|f| {
+            let (queue, seq, packet) = refusal_census::take_blocker(at?, f.addr)?;
+            Some(Link::Blocker { queue, seq, packet })
+        });
         let t = reader.then(std::time::Instant::now);
         let input = first.filter(|_| reader).and_then(|f| {
             // The resource history refused this read under a blocking writer and named it (`live/visibility.rs`): the chain follows that command.
@@ -5268,6 +5338,7 @@ impl LiveShared {
             _ => None,
         };
         debug_assert!(delta.destination_set.is_none_or(|(booked, _)| at == Some(&booked)));
+        let input = input.or(blocked);
         let fed = self.publish(delta, slot, spine);
         if !written.is_empty() {
             // (Work this call recorded over a part a refused writer was booked for: that booking ends, before the call books its own.)
@@ -5368,6 +5439,9 @@ impl LiveShared {
             } else {
                 input
             };
+        } else if let Some(link @ Link::Blocker { .. }) = input {
+            // (A refusal of another name that the history refused under a blocker: derived from it, `follows_a_writer`.)
+            r.writer = Some(link);
         }
         // (The texture's hole names its booked writer when the ring holds that command: derived from it, no longer a root.)
         if r.writer.is_none() && r.name == super::images::name::TEXTURE_DCC && let Some(cmd) = booker {
@@ -12174,6 +12248,69 @@ mod tests {
         // A command no one can name (a CP operation) is no blocker.
         refusal_census::note_blocked_read(reader, w, At { seq: u64::MAX, ..blocker });
         assert_eq!(refusal_census::take_blocker(&reader, w), None);
+    }
+
+    /// WQ1: a refusal of a name no reader carries, whose read the history refused under a blocking writer, is derived from that writer: its booking links
+    /// to the blocker (`Link::Blocker`) and the chain follows it to the blocker's own refusal. The note is the read's own (the command and the hole's
+    /// address): a refusal with no note, or with a note for another address, stays a root, and the note for another address stays for its read.
+    #[test]
+    fn wq1_a_refusal_of_any_name_whose_read_the_history_blocked_follows_the_blocker() {
+        let r = Rig::new(true);
+        let (w, v, lone) = (BASE + 0x1000, BASE + 0x2000, BASE + 0x3000);
+        let blocker = at(1000, 0x10, 9);
+        call(&r, 0, Some(&blocker), first(hole::STORE_MISS, 0x10), "dispatch_not_run", true, &[], &[GuestRange { base: w, len: 0x80 }]);
+        let other_name = "resource_view_unproven";
+        assert!(!is_reader(other_name) && other_name != super::super::images::name::TEXTURE_DCC);
+        let reader = at(1000, 0x30, 12);
+        refusal_census::note_blocked_read(reader, w, blocker);
+        call(&r, 0, Some(&reader), first(other_name, w), "dispatch_not_run", true, &[], &[GuestRange { base: v, len: 0x80 }]);
+        {
+            let ring = r.queue.shared.ring.lock();
+            let booked = ring.by_command.get(&(1000, 12, 0x30)).copied().expect("the refused command is booked");
+            assert!(matches!(booked.writer, Some(Link::Blocker { queue: 1000, seq: 9, packet: 0x10 })), "{:?}", booked.writer);
+            assert!(follows_a_writer(&booked));
+            let walk = ring.walk(&booked);
+            assert_eq!(walk.steps.len(), 2, "the refusal and the blocker");
+            assert_eq!((walk.steps[1].name, walk.end), (hole::STORE_MISS, End::Root));
+        }
+        assert_eq!(refusal_census::take_blocker(&reader, w), None, "the booking used the note");
+        // No note: a root. A note for another address: a root, and the note stays for its own read.
+        let alone = at(1000, 0x31, 13);
+        call(&r, 0, Some(&alone), first(other_name, lone), "dispatch_not_run", true, &[], &[GuestRange { base: lone, len: 0x80 }]);
+        let moved = at(1000, 0x32, 14);
+        refusal_census::note_blocked_read(moved, w + 8, blocker);
+        call(&r, 0, Some(&moved), first(other_name, w), "dispatch_not_run", true, &[], &[GuestRange { base: lone + 0x100, len: 0x80 }]);
+        let ring = r.queue.shared.ring.lock();
+        for key in [(1000, 13, 0x31), (1000, 14, 0x32)] {
+            let booked = ring.by_command.get(&key).copied().expect("booked");
+            assert!(booked.writer.is_none() && !follows_a_writer(&booked), "{key:?}: {:?}", booked.writer);
+            assert_eq!(ring.walk(&booked).end, End::Root);
+        }
+        drop(ring);
+        assert_eq!(refusal_census::take_blocker(&moved, w + 8), Some((1000, 9, 0x10)), "the note for another address is still there");
+    }
+
+    /// WQ2: the colour pass's note of the commands behind a refused attachment load is kept for one booking only: a command that books it, with the first
+    /// hole of that image or another, takes it off, and the notes the pass makes keep the first eight commands.
+    #[test]
+    fn wq2_the_roots_a_refused_attachment_load_found_never_outlive_the_command_that_follows() {
+        let r = Rig::new(true);
+        let image = BASE + 0x10000;
+        let held = || LOAD_ROOTS_NOTED.get() || LOAD_ROOTS.take().is_some();
+        note_load_roots(image, &[3, 4]);
+        assert!(LOAD_ROOTS_NOTED.get());
+        call(&r, 0, Some(&at(1000, 0x50, 20)), first(hole::READ_BEFORE_WRITE, image), "draw_refused", true, &[], &[]);
+        assert!(!held(), "a note for the first hole's image is used by that command");
+        note_load_roots(image + 0x1000, &[3]);
+        call(&r, 0, Some(&at(1000, 0x51, 21)), first(hole::READ_BEFORE_WRITE, image), "draw_refused", true, &[], &[]);
+        assert!(!held(), "a note for another image is dropped with the command");
+        note_load_roots(image, &[3]);
+        call(&r, 0, Some(&at(1000, 0x52, 22)), None, "draw_done", false, &[], &[]);
+        assert!(!held(), "a command that refused nothing drops it too");
+        note_load_roots(image, &(0..LOAD_ROOTS_KEPT as u64 + 4).collect::<Vec<_>>());
+        let kept = LOAD_ROOTS.take().expect("noted");
+        assert_eq!((kept.base, kept.count, kept.keys[LOAD_ROOTS_KEPT - 1]), (image, LOAD_ROOTS_KEPT, LOAD_ROOTS_KEPT as u64 - 1));
+        LOAD_ROOTS_NOTED.set(false);
     }
 
     #[test]

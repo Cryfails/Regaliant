@@ -3,7 +3,7 @@
 //! prints none): RGBA8 (format 56), swizzle mode 27, one level, the metadata a made-up place after the data. Plan and records only (no device).
 
 use super::*;
-use crate::gpu::native_frame::images::refill::dcckeys::{why, KeysMade, MetaWrites, Proof, WriterProof};
+use crate::gpu::native_frame::images::refill::dcckeys::{why, DccStart, KeysMade, MetaWrites, Proof, WriterProof};
 use std::cell::Cell;
 
 /// The texture addresses and sizes of the log (`dsport.log` lines 1754, 1783, 1796, 1804, 1817).
@@ -937,4 +937,278 @@ fn pending_single_refuses_creation_and_refresh_without_native_color() {
     ImageStore::meta_filled(&mut im, range(lo, lo + size), 0);
     let clear = im.texture_dcc_bind_clear(&spec, true, None).unwrap().expect("a whole native clear");
     assert_eq!(floats(clear.value), [0.0; 4]);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// live17 unit D: a DCC texture whose metadata nothing of the engine wrote or filled (`NoFill`) takes its first contents from the game's own bytes
+// of that metadata when one code fills them (`cpu_meta_start`), the decision a game fill of the same word gets. Plan and records only (no device).
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+use crate::gpu::native_frame::images::planes::DccWordStart;
+
+/// The words a register clear of RGBA8 unorm was applied with (R 0x20, G 0x40, B 0x80, A 0xFF).
+const CPU_REGISTER_WORDS: [u32; 2] = [0xFF80_4020, 0];
+
+fn said_kinds(im: &NativeImages<ImageCensusOnly>) -> Vec<(u64, &'static str)> {
+    im.refills.meta_writes.starts.said.iter().copied().collect()
+}
+
+fn clear_of(start: Option<DccWordStart>) -> [f32; 4] {
+    match start {
+        Some(DccWordStart::Clear(v)) => floats(v),
+        _ => panic!("not a clear"),
+    }
+}
+
+/// gfx #8's shape (a 256x256 texture whose 4 KiB of metadata the game's CPU left at 0x00) is cleared to zero; every clear code gives the value a fill of
+/// the same word gives, for every address and size of the log; 0xFF is the plain upload. One read of the extent each.
+#[test]
+fn n20d_one_code_in_the_games_own_metadata_gives_what_a_fill_of_the_code_gives() {
+    for (base, w, h) in LOG_TEXTURES {
+        let s = spec_at(base, w, h);
+        for key in [0x00u8, 0x40, 0x80, 0xC0] {
+            let arena = KeyArena::of(key);
+            let mut im = live();
+            let start = im.cpu_meta_start(&arena, &s);
+            let fill = from_fill(&s, u32::from_ne_bytes([key; 4])).expect("the fill rule's value");
+            assert_eq!(clear_of(start), floats(fill), "{base:#x} {w}x{h} key {key:#x}");
+            assert_eq!(arena.reads.get(), 1, "one read of the metadata extent");
+            assert!(said_kinds(&im).is_empty(), "no refusal line for a taken code");
+        }
+        let arena = KeyArena::of(0xFF);
+        let mut im = live();
+        assert!(matches!(im.cpu_meta_start(&arena, &s), Some(DccWordStart::Plain)), "{base:#x}");
+        assert_eq!(arena.reads.get(), 1);
+    }
+    let s = spec_at(0x11_4370_0000, 256, 256);
+    assert_eq!(texture_dcc_meta(&s).map(|m| m.1), Ok(0x1000), "gfx #8's metadata is 4 KiB");
+    let mut im = live();
+    assert_eq!(clear_of(im.cpu_meta_start(&KeyArena::of(0x00), &s)), [0.0; 4]);
+}
+
+/// A metadata extent over one read chunk is read in chunks, every byte checked: one different byte in the last chunk makes the keys mixed.
+#[test]
+fn n20d_a_large_metadata_extent_is_read_whole_in_chunks() {
+    let s = spec_at(0x10_0000_0000, 16384, 16384);
+    let (_, size) = texture_dcc_meta(&s).expect("extent");
+    assert!(size > 1 << 20, "{size:#x}");
+    let arena = KeyArena::of(0x00);
+    let mut im = live();
+    assert_eq!(clear_of(im.cpu_meta_start(&arena, &s)), [0.0; 4]);
+    assert_eq!(u64::from(arena.reads.get()), size.div_ceil(1 << 20));
+    // The arena indexes its key by address: a key as long as the extent plus one has one byte per address, so one 0xFF at the last address is one byte.
+    let (lo, _) = texture_dcc_meta(&s).expect("extent");
+    let mut odd = KeyArena::of(0x00);
+    odd.key = vec![0u8; size as usize + 1];
+    let at = (lo as usize + size as usize - 1) % odd.key.len();
+    odd.key[at] = 0xFF;
+    let mut im = live();
+    assert!(im.cpu_meta_start(&odd, &s).is_none());
+    assert_eq!(said_kinds(&im), [(s.t.base, "mixed")]);
+}
+
+/// Code 0x20: the colour is the clear words the game set on the writing target (the same value a register clear of that target gives); with none recorded
+/// the texture stays on `texture_dcc_register_clear_unread`, one line.
+#[test]
+fn n20d_code_0x20_takes_the_game_set_clear_words_or_stays_unread() {
+    let s = spec_at(0x10_0b52_0000, 64, 64);
+    let base = s.t.base;
+    let mut im = live();
+    assert!(im.cpu_meta_start(&KeyArena::of(0x20), &s).is_none());
+    assert_eq!(said_kinds(&im), [(base, "refused")]);
+    assert!(im.cpu_meta_start(&KeyArena::of(0x20), &s).is_none());
+    assert_eq!(said_kinds(&im).len(), 1, "one line a texture");
+    let mut im = live();
+    im.active.register_clear_words.insert(base, crate::gpu::native_frame::images::create::RegisterClear { words: CPU_REGISTER_WORDS, format: s.format, comp_swap: 0 });
+    let oracle = metaclear::dcc_clear(metaclear::DccCode::Register, vk::Format::R8G8B8A8_UNORM, 0, Some(CPU_REGISTER_WORDS)).expect("the target's own value");
+    assert_eq!(clear_of(im.cpu_meta_start(&KeyArena::of(0x20), &s)), floats(oracle));
+    assert!(said_kinds(&im).is_empty());
+    // A writer of another format: the words are packed for it, the image is read in another.
+    let mut im = live();
+    im.active.register_clear_words.insert(base, crate::gpu::native_frame::images::create::RegisterClear { words: CPU_REGISTER_WORDS, format: vk::Format::R16G16B16A16_SFLOAT, comp_swap: 0 });
+    assert!(im.cpu_meta_start(&KeyArena::of(0x20), &s).is_none());
+    assert_eq!(said_kinds(&im), [(base, "refused")]);
+}
+
+/// Mixed keys and comp-to-single (0x10) keep the hole (`texture_dcc`) until the owner rules (live17 OD1), and one line per texture counts them; a key
+/// that is no code (a compressed block) and an arena that refuses name their reason. No clear, no upload is taken for any of them.
+#[test]
+fn n20d_mixed_keys_and_comp_to_single_keep_the_hole_and_are_counted() {
+    let s = spec_at(0x10_bf90_0000, 64, 64);
+    let base = s.t.base;
+    let one = |arena: &KeyArena| {
+        let mut im = live();
+        let start = im.cpu_meta_start(arena, &s);
+        (start.is_none(), said_kinds(&im))
+    };
+    assert_eq!(one(&KeyArena::of(0x10)), (true, vec![(base, "mixed")]), "comp to single");
+    let mut mixed = KeyArena::of(0xFF);
+    mixed.key = vec![0xFF, 0x00];
+    assert_eq!(one(&mixed), (true, vec![(base, "mixed")]));
+    mixed.key = vec![0xFF, 0xFF, 0xFF, 0x40];
+    assert_eq!(one(&mixed), (true, vec![(base, "mixed")]), "one key among 0xFF");
+    assert_eq!(one(&KeyArena::of(0x37)), (true, vec![(base, "refused")]), "no code");
+    let mut arena = KeyArena::of(0xFF);
+    arena.refuse = Some("gpu_write_pending_fixture");
+    assert_eq!(one(&arena), (true, vec![(base, "refused")]));
+    assert_eq!(arena.reads.get(), 1, "the one read that was refused");
+    // The extent the T# names is not proven: nothing is read.
+    let plain_t = texture_spec(&words_at(base, 64, 64, false, true)).expect("a T# with no DCC");
+    let arena = KeyArena::of(0xFF);
+    let mut im = live();
+    assert!(im.cpu_meta_start(&arena, &plain_t).is_none());
+    assert_eq!(arena.reads.get(), 0, "no DCC, no read");
+}
+
+/// Must change nothing: any GPU writer, booked or unknown, any fill the game issued, a replay run, and a stale span keep the hole with no read of the
+/// game's bytes. (The same cases `dcc_unfilled_start` names `ProducerBooked` and `FillNotTaken` for.)
+#[test]
+fn n20d_a_gpu_writer_a_fill_or_a_replay_run_keeps_the_hole_and_reads_nothing() {
+    let (base, w, h) = (0x10_bf90_0000u64, 64u32, 64u32);
+    let s = spec_at(base, w, h);
+    let (lo, size) = texture_dcc_meta(&s).expect("extent");
+    let hi = lo + size;
+    let cases: Vec<(&str, Box<dyn Fn(&mut NativeImages<ImageCensusOnly>)>)> = vec![
+        ("a recorded buffer write over the metadata", Box::new(move |im| ImageStore::memory_written(im, range(lo, hi)))),
+        ("a skipped command's write", Box::new(move |im| ImageStore::skipped_wrote(im, range(lo + 0x10, lo + 0x20), false, &[]))),
+        ("a proven fill of the metadata", Box::new(move |im| ImageStore::meta_filled(im, range(lo, hi), 0))),
+        ("a partial fill of the metadata", Box::new(move |im| ImageStore::meta_filled(im, range(lo, lo + 0x100), 0))),
+        ("a texture write through a T# whose metadata is this one", Box::new(move |im| ImageStore::unrun_texture_write(im, &words_at(base, w, h, true, true)))),
+        ("a write of unknown extent", Box::new(|im| ImageStore::memory_write_unknown(im))),
+    ];
+    for (what, hook) in cases {
+        let arena = KeyArena::of(0x00);
+        let mut im = live();
+        hook(&mut im);
+        assert!(im.cpu_meta_start(&arena, &s).is_none(), "{what}");
+        assert_eq!(arena.reads.get(), 0, "{what}: the arena is not asked");
+        assert!(said_kinds(&im).is_empty(), "{what}: the booked cases keep their own line, `no_fill_producer_booked`");
+    }
+    // A write beside the metadata is no producer of it: the route is taken.
+    let arena = KeyArena::of(0x00);
+    let mut im = live();
+    ImageStore::memory_written(&mut im, range(hi, hi + 0x1000));
+    assert_eq!(clear_of(im.cpu_meta_start(&arena, &s)), [0.0; 4]);
+    // A replay run records nothing to prove "no GPU command wrote it", so it takes nothing and reads nothing.
+    let arena = KeyArena::of(0x00);
+    let mut im = replay();
+    assert!(im.cpu_meta_start(&arena, &s).is_none());
+    assert_eq!(arena.reads.get(), 0);
+    assert!(im.refills.meta_writes.is_empty());
+    // A stale span over the metadata (a dropped fill) is no fresh bytes of the game.
+    let arena = KeyArena::of(0x00);
+    let r = Report::up();
+    let mut im = judged(own_table(), &r);
+    ImageStore::meta_filled(&mut im, range(lo, hi), 0x4040_4040);
+    r.exposed.lock().unwrap().push(lo);
+    r.bump();
+    im.fresh_flip();
+    assert_eq!(im.stale_carried_meta(lo, hi), Err(why::FILL_STALE));
+    assert!(im.cpu_meta_start(&arena, &s).is_none());
+    assert_eq!(arena.reads.get(), 0);
+}
+
+/// The image made from the game's own bytes is held like a carried fill: a CPU-writable backing is carried with a write-watch claim only, a protected
+/// one is dropped when a CPU writer is exposed to it, and the dropped span is stale, so a later read of the held image is refused
+/// (`dcc_carried_fill_stale`). A quiet flip keeps it.
+#[test]
+fn n20d_the_held_image_is_dropped_when_the_cpu_can_write_its_metadata() {
+    use crate::gpu::native_frame::copyfresh::Event;
+    let (base, w, h) = (0x10_bf90_0000u64, 64u32, 64u32);
+    let s = spec_at(base, w, h);
+    let (lo, size) = texture_dcc_meta(&s).expect("extent");
+    let layout = super::refill::layout_of(27, 56, 64, 64, 1, 1);
+    let held = |r: &std::sync::Arc<Report>| {
+        let mut im = judged(own_table(), r);
+        assert_eq!(clear_of(im.cpu_meta_start(&KeyArena::of(0x00), &s)), [0.0; 4]);
+        // What the caller does after the image is made (`texture_surface_of`). (A colour entry: a pure copy of the data is retired at a flip when no
+        // stream source is installed, as this test engine has none; that is the copy's own freshness, not the metadata's.)
+        im.surf_insert(base, super::refill::entry(base, layout.clone(), vk::Format::R8G8B8A8_UNORM, Made::Color, 1, 1));
+        im.meta_note_dcc(base, lo, size);
+        im.meta_carry_note(lo, lo + size);
+        im
+    };
+    let r = Report::up();
+    let mut im = held(&r);
+    assert_eq!(proofs(&im), vec!["protected"]);
+    im.fresh_flip();
+    im.fresh_flip();
+    assert_eq!(proofs(&im), vec!["protected"], "kept over quiet flips");
+    assert!(im.stale_held_meta(base).is_ok());
+    r.exposed.lock().unwrap().push(lo);
+    r.bump();
+    im.fresh_flip();
+    assert!(proofs(&im).is_empty(), "a CPU writer was exposed to the bytes: the proof ended");
+    assert_eq!(im.stale_held_meta(base), Err(why::FILL_STALE));
+    // The CPU-writable backing from the start: unproven, and with no write watch (no claim) dropped at the first flip.
+    let r = Report::up();
+    r.exposed.lock().unwrap().push(lo);
+    let mut im = held(&r);
+    assert_eq!(proofs(&im), vec![why::FILL_CPU_WRITABLE]);
+    im.fresh_flip();
+    assert!(proofs(&im).is_empty());
+    assert_eq!(im.stale_held_meta(base), Err(why::FILL_STALE));
+    // An event that names the bytes (the port's own write, a stream chunk) drops it too.
+    let t = own_table();
+    let r = Report::up();
+    let mut im = judged(t, &r);
+    assert_eq!(clear_of(im.cpu_meta_start(&KeyArena::of(0x00), &s)), [0.0; 4]);
+    im.surf_insert(base, super::refill::entry(base, layout.clone(), vk::Format::R8G8B8A8_UNORM, Made::Color, 1, 1));
+    im.meta_note_dcc(base, lo, size);
+    im.meta_carry_note(lo, lo + size);
+    t.invalidate(lo, 0x10, Event::PortWrite);
+    im.fresh_flip();
+    assert_eq!(im.stale_held_meta(base), Err(why::FILL_STALE));
+    // A later GPU writer of the metadata stops the route for the next texture (the booked case).
+    let mut im = live();
+    im.meta_writes_note(lo, lo + size);
+    assert!(im.cpu_meta_start(&KeyArena::of(0x00), &s).is_none());
+}
+
+/// The command that booked a texture's metadata is kept with the range, named in the `no_fill_producer_booked` line and kept for the census link.
+#[test]
+fn n20d_the_booking_command_is_kept_with_each_touched_range() {
+    use crate::gpu::native_frame::compute::{cmd_name, CMD_SEQ_BITS};
+    let s = spec_at(0x10_ea90_0000, 64, 64);
+    let (lo, size) = texture_dcc_meta(&s).expect("extent");
+    let gfx = |seq: u64| (0xFFFFu64 << CMD_SEQ_BITS) | seq;
+    let mut im = live();
+    assert_eq!(im.dcc_booker(&s), None, "nothing booked");
+    im.contents.ledger.cmd = gfx(2043);
+    im.meta_writes_note(lo + 0x10, lo + 0x20);
+    im.contents.ledger.cmd = gfx(2100);
+    im.meta_writes_note(lo + size + 0x1000, lo + size + 0x2000);
+    assert_eq!(im.dcc_booker(&s).map(cmd_name), Some("gfx#2043".to_string()), "the range beside the metadata is not its booker");
+    // The newest booker of the range wins.
+    im.contents.ledger.cmd = gfx(2200);
+    im.meta_writes_note(lo + size - 4, lo + size + 4);
+    assert_eq!(im.dcc_booker(&s).map(cmd_name), Some("gfx#2200".to_string()));
+    // One command's neighbouring notes are one record.
+    im.contents.ledger.cmd = gfx(2300);
+    for i in 0..64u64 {
+        im.meta_writes_note(0x20_0000_0000 + i * 0x100, 0x20_0000_0000 + (i + 1) * 0x100);
+    }
+    assert_eq!(im.refills.meta_writes.booked.iter().filter(|b| b.2 == gfx(2300)).count(), 1);
+    // The start note keeps it by base for the census, and `touched` still decides the start.
+    assert_eq!(im.dcc_unfilled_start(&s), DccStart::ProducerBooked(why::DEVICE_WRITTEN));
+    assert_eq!(im.dcc_booked_by(s.t.base), None);
+    im.dcc_start_note(&s, DccStart::ProducerBooked(why::DEVICE_WRITTEN));
+    assert_eq!(im.dcc_booked_by(s.t.base).map(cmd_name), Some("gfx#2200".to_string()));
+    // A command of unknown extent: the first such command.
+    let mut im = live();
+    im.contents.ledger.cmd = gfx(7);
+    im.meta_writes_unknown();
+    im.contents.ledger.cmd = gfx(9);
+    im.meta_writes_unknown();
+    assert_eq!(im.dcc_booker(&s).map(cmd_name), Some("gfx#7".to_string()));
+    // A texture of another case names no booker, and a replay run keeps no record.
+    let mut im = live();
+    im.dcc_start_note(&s, DccStart::NoFill);
+    assert_eq!(im.dcc_booked_by(s.t.base), None);
+    let mut im = replay();
+    im.contents.ledger.cmd = gfx(5);
+    im.meta_writes_note(lo, lo + size);
+    im.dcc_start_note(&s, DccStart::ProducerBooked(why::DEVICE_WRITTEN));
+    assert!(im.refills.meta_writes.booked.is_empty());
+    assert_eq!(im.dcc_booked_by(s.t.base), None);
 }

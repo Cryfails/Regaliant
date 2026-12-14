@@ -12588,7 +12588,7 @@ impl VkGpu {
         unsafe {
             let data = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4);
             c.device.cmd_update_buffer(cb, buffer, at, data);
-            let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::UNIFORM_READ);
+            let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::UNIFORM_READ | vk::AccessFlags::SHADER_READ);
             c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
         }
         self.at = at + bytes;

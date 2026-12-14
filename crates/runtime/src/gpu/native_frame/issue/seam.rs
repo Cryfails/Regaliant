@@ -942,6 +942,10 @@ pub struct Unrun {
     /// On a call's delta, the stamp observed with a refusal count, never a command id.
     pub live_first_rseq: Option<u64>,
     pub live_count_detail: bool,
+    /// Complete list supplied by the dispatch or draw after booking every
+    /// possible output in ResourceHistory. The shared book holds its stamp.
+    pub(in crate::gpu::native_frame) destination_set: Option<(At, usize)>,
+    pub(in crate::gpu::native_frame) destinations: std::collections::BTreeMap<At, LiveDestination>,
     /// Opt-in live diagnostics. The shared book holds the stamp index. A call's
     /// delta holds its first blocked read, written by a shared BookRef.
     pub live_sources: Option<Box<LiveSources>>,
@@ -996,6 +1000,64 @@ pub struct Unrun {
     /// Replay test tool (`--compare-gimg`), None otherwise: what each command the walk met is (`CmdNote`), by command key. Nothing
     /// reads it but the comparison table; a live engine and a plain replay never set it.
     pub notes: Option<std::collections::BTreeMap<u64, CmdNote>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame) struct LiveDestination {
+    pub stamp: u64,
+    pub slot: usize,
+    pub runs: Option<Vec<resource::Backing>>,
+}
+
+impl Unrun {
+    fn destination_hits(
+        &self, range: GuestRange,
+        mut visit: impl FnMut(&LiveDestination),
+    ) {
+        if self.destinations.is_empty() { return; }
+        let mut current = None;
+        for destination in self.destinations.values() {
+            let Some(runs) = &destination.runs else {
+                visit(destination);
+                continue;
+            };
+            let snapshot = current.get_or_insert_with(|| {
+                let map = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+                let end = resource::checked_end(range).ok()?;
+                let runs = crate::mem::resource_backing_runs(map, range)?;
+                let mut at = range.base;
+                for run in &runs {
+                    let bytes = run.guest_range();
+                    if bytes.base != at { return None; }
+                    at = resource::checked_end(bytes).ok()?;
+                }
+                (at == end).then_some(runs)
+            });
+            if snapshot.as_ref().is_none_or(|current| current.iter().any(|run| {
+                runs.iter().any(|candidate| match (candidate.storage, run.storage) {
+                    (resource::Storage::Direct(_), resource::Storage::Owned { .. })
+                    | (resource::Storage::Owned { .. }, resource::Storage::Direct(_)) => false,
+                    _ => candidate.overlaps(*run).unwrap_or(true),
+                })
+            })) {
+                visit(destination);
+            }
+        }
+    }
+
+    pub(in crate::gpu::native_frame) fn destination_stamp(&self, range: GuestRange, include_unbounded: bool) -> Option<u64> {
+        let mut oldest = None;
+        self.destination_hits(range, |writer| {
+            if include_unbounded || writer.runs.is_some() {
+                oldest = Some(oldest.map_or(writer.stamp, |stamp: u64| stamp.min(writer.stamp)));
+            }
+        });
+        oldest
+    }
+
+    fn blanket_destinations(&self) -> u64 {
+        self.destinations.values().filter(|writer| writer.runs.is_none()).count() as u64
+    }
 }
 
 /// The lowest command that noted each byte: disjoint segments `[start, end)` with that command, kept by splitting at the ends of
@@ -1332,6 +1394,10 @@ impl Unrun {
     /// writer of each byte, the unknown writers by cause and the commands that raised them. The taint book and the report notes are not
     /// carried (a live engine reads neither across calls).
     pub fn absorb(&mut self, d: &Unrun) {
+        self.absorb_live(d, false);
+    }
+
+    pub(in crate::gpu::native_frame) fn absorb_live(&mut self, d: &Unrun, tracked: bool) {
         if !d.log.is_empty() && let Some(index) = &mut self.live_sources {
             // The publisher pushed one stamp per entry of `d.log`, in order, before this call. Any other shape means the stamps
             // do not line up with the entries: the newest-writer index stops answering instead of guessing.
@@ -1353,7 +1419,9 @@ impl Unrun {
             self.earliest.add(start, end, cmd);
             self.log.push((start, end, cmd, image));
         }
-        self.unknown += d.unknown;
+        if !tracked {
+            self.unknown += d.unknown;
+        }
         for (&k, &v) in &d.why {
             *self.why.entry(k).or_insert(0) += v;
         }
@@ -1423,6 +1491,11 @@ impl Unrun {
 pub struct LiveBook {
     pub book: parking_lot::RwLock<Unrun>,
     nonempty: super::super::lockstat::Flag,
+    destination_writers: std::sync::atomic::AtomicBool,
+    /// Serializes a refresh of the destination runs. A refresh reads the
+    /// resource history with no book lock, then installs under the book lock:
+    /// the two are never held together.
+    refresh: parking_lot::Mutex<()>,
     pub stats: super::super::lockstat::Locks,
 }
 
@@ -1463,12 +1536,71 @@ impl LiveBook {
             return;
         }
         let mut book = self.write();
-        if book.unknown != 0 || book.covers_known(src) {
+        if book.unknown != 0 || book.covers_known(src) || book.destination_stamp(src, true).is_some() {
             return;
         }
         if let (Some(args), Some(end)) = (&mut book.ordered_args, dst.base.checked_add(dst.len)) {
             args.replace(slot, dst.base, end, mapping);
         }
+    }
+
+    pub(in crate::gpu::native_frame) fn refresh_guard(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.refresh.lock()
+    }
+
+    /// Booked occurrences the caller wants refreshed, read under the shared lock only.
+    pub(in crate::gpu::native_frame) fn destination_ats(&self, affected: impl Fn(At) -> bool) -> Vec<At> {
+        if !self.has_destination_writers() { return Vec::new(); }
+        self.stats.book_r.read(&self.book).destinations.keys().copied().filter(|&at| affected(at)).collect()
+    }
+
+    /// Install the history's current answer. An empty list has retired. An
+    /// error keeps the entry as it was, which stays protective.
+    pub(in crate::gpu::native_frame) fn install_destinations(
+        &self, fresh: Vec<(At, Result<Option<Vec<resource::Backing>>, &'static str>)>,
+    ) {
+        let mut book = self.write();
+        for (at, result) in fresh {
+            match result {
+                Ok(Some(runs)) if runs.is_empty() => { book.destinations.remove(&at); }
+                Ok(runs) => {
+                    if let Some(writer) = book.destinations.get_mut(&at) { writer.runs = runs; }
+                }
+                Err(_) => (),
+            }
+        }
+        self.mark_destinations(!book.destinations.is_empty());
+    }
+
+    pub(in crate::gpu::native_frame) fn mark_destinations(&self, pending: bool) {
+        self.destination_writers.store(pending, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(in crate::gpu::native_frame) fn has_destination_writers(&self) -> bool {
+        self.destination_writers.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(in crate::gpu::native_frame) fn look_with_destinations<T>(
+        &self,
+        bytes: GuestRange,
+        mut read_word: impl FnMut() -> (super::super::submit::waits::Book, T),
+    ) -> (super::super::submit::waits::Book, T) {
+        if !self.has_destination_writers() {
+            let read = read_word();
+            if !self.has_destination_writers() { return read; }
+        }
+        // The publisher shares this lock when it replaces the word notes
+        // and inserts a destination. Read both parts in one protected view.
+        let g = self.stats.book_r.read(&self.book);
+        let (mut book, witness) = read_word();
+        g.destination_hits(bytes, |writer| {
+            if writer.runs.is_none() {
+                book.unknown[writer.slot] = book.unknown[writer.slot].max(writer.stamp);
+            } else if book.refused.is_none_or(|(stamp, _)| stamp < writer.stamp) {
+                book.refused = Some((writer.stamp, writer.slot));
+            }
+        });
+        (book, witness)
     }
 
     /// Marks the book as holding something (called under the write lock that put it there).
@@ -1508,8 +1640,9 @@ impl BookRef<'_> {
     #[inline]
     fn shared_covers(b: &LiveBook, d: &Unrun, r: GuestRange, blanket: bool, indirect_slot: Option<usize>, latest: bool) -> bool {
         b.read().is_some_and(|g| {
-            let blocked = if blanket { g.covers(r) } else { g.covers_known(r) };
-            if blocked && g.unknown == 0
+            let narrowed = g.destination_stamp(r, blanket);
+            let blocked = if blanket { g.covers(r) } else { g.covers_known(r) } || narrowed.is_some();
+            if blocked && g.unknown == 0 && narrowed.is_none()
                 && let (Some(slot), Some(args), Some(end)) = (indirect_slot, &g.ordered_args, r.base.checked_add(r.len))
                 && !g.images.overlaps(r.base, end)
                 && args.proves(slot, r.base, end, crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire))
@@ -1521,7 +1654,7 @@ impl BookRef<'_> {
                     range: r,
                     first: index.first.min_over(r.base, r.base.saturating_add(r.len)),
                     detail_stamp: g.source_stamp(index, r, latest),
-                    unknown: if blanket { g.live_first_rseq } else { None },
+                    unknown: if blanket { g.live_first_rseq.or(narrowed) } else { narrowed },
                     known: g.covers_known(r),
                 });
                 d.live_latest.get_or_init(|| index.last.over(r));
@@ -1551,7 +1684,8 @@ impl BookRef<'_> {
         match *self {
             BookRef::Plain(u) => u.covers_memory(r),
             BookRef::Live(b, d) => d.covers_memory(r) || b.read().is_some_and(|g| {
-                let blocked = g.covers_memory(r);
+                let possible = g.destination_stamp(r, true).is_some();
+                let blocked = g.covers_memory(r) || possible;
                 if blocked && let Some(index) = &g.live_sources
                     && let Some(end) = r.base.checked_add(r.len).filter(|&end| end > r.base)
                 {
@@ -1561,7 +1695,7 @@ impl BookRef<'_> {
                             range: r,
                             buffer_overlap,
                             first_buffer_stamp: if buffer_overlap { index.first_buffer.min_over(r.base, end) } else { None },
-                            unknown: g.unknown != 0,
+                            unknown: g.unknown != 0 || possible,
                             ranged: g.ranged != 0,
                         }
                     });
@@ -1582,7 +1716,7 @@ impl BookRef<'_> {
     pub fn unknown(&self) -> u64 {
         match *self {
             BookRef::Plain(u) => u.unknown,
-            BookRef::Live(b, d) => d.unknown + b.read().map_or(0, |g| g.unknown),
+            BookRef::Live(b, d) => d.unknown + b.read().map_or(0, |g| g.unknown + g.blanket_destinations()),
         }
     }
 
@@ -1940,7 +2074,7 @@ impl<'a> UnrunBook<'a> {
     /// A bounded descriptor cannot disprove a different, unbounded writer.
     pub(in crate::gpu::native_frame) fn storage_group_veto(&self) -> Option<&'static str> {
         let Kind::Live(shared, delta) = &self.0 else { return Some("not_live") };
-        let unbounded = |b: &Unrun| b.unknown != 0 || b.ranged != 0;
+        let unbounded = |b: &Unrun| b.unknown != 0 || b.ranged != 0 || !b.destinations.is_empty();
         if self.run_all() || self.tainted_now() { return Some("substitute"); }
         if unbounded(delta) || shared.read().is_some_and(|g| unbounded(&g)) { return Some("unbounded_writer"); }
         None
@@ -1982,7 +2116,7 @@ impl<'a> UnrunBook<'a> {
         let n = match &mut self.0 {
             Kind::Live(shared, delta) => {
                 let g = shared.read();
-                let count = delta.unknown + g.as_ref().map_or(0, |u| u.unknown);
+                let count = delta.unknown + g.as_ref().map_or(0, |u| u.unknown + u.blanket_destinations());
                 if indirect || count > 0 {
                     delta.live_count_detail = true;
                     delta.live_first_rseq = g.as_ref().and_then(|u| u.live_first_rseq);
@@ -1998,6 +2132,15 @@ impl<'a> UnrunBook<'a> {
     pub(in crate::gpu::native_frame) fn blocked_store_word(&mut self, addr: u64) {
         if let Kind::Live(_, d) = &mut self.0 {
             d.live_blocked_store.get_or_insert(addr);
+        }
+    }
+
+    /// Opt in only after ResourceHistory has accepted every possible output
+    /// of this command, including unbounded entries. Keep the blanket
+    /// refusal if the full set is unavailable.
+    pub(in crate::gpu::native_frame) fn track_destinations(&mut self, at: At, outputs: usize) {
+        if let Kind::Live(_, delta) = &mut self.0 {
+            delta.destination_set = Some((at, outputs));
         }
     }
 

@@ -259,47 +259,70 @@ pub(crate) struct BackingRun {
     pub writer_protected: bool,
 }
 
+use crate::gpu::native_frame::{
+    compute::GuestRange,
+    issue::seam::RangeMark,
+    resource::{Backing, MappingGeneration, Storage, checked_end},
+};
+
+#[derive(Clone, Copy)]
+struct OwnedAllocation {
+    id: u64,
+    base: u64,
+}
+
+fn next_backing_lifetime() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("allocation lifetime exhausted")
+}
+
 impl MemState {
-    fn cpu_write_backing(
-        &self,
-        bytes: crate::gpu::native_frame::compute::GuestRange,
-        generation: crate::gpu::native_frame::resource::MappingGeneration,
-    ) -> Result<crate::gpu::native_frame::resource::Backing, &'static str> {
-        use crate::gpu::native_frame::{issue::seam::RangeMark, resource::{Backing, Storage, checked_end}};
-        let end = checked_end(bytes)?;
-        let vma = self.find(bytes.base).filter(|v| v.prot != 0 && v.kind == VmaKind::Direct)
-            .ok_or("cpu_write_backing_unavailable")?;
-        if end > vma.end() {
-            return Err("cpu_write_multiple_runs");
-        }
-        let physical = vma.phys.checked_add(bytes.base - vma.start).ok_or("resource_physical_overflow")?;
-        let physical_end = physical.checked_add(bytes.len).ok_or("resource_physical_overflow")?;
-        let (&base, block) = self.dmem.range(..=physical).next_back().ok_or("cpu_write_backing_unavailable")?;
-        if physical_end > base + block.size || block.lifetime == 0 {
-            return Err("cpu_write_multiple_runs");
-        }
-        let backing = DirectBacking { physical, len: bytes.len, lifetime: block.lifetime, exposure: block.image_exposure };
-        Ok(Backing {
-            allocation: backing.lifetime,
-            storage: Storage::Direct(BackingRun { guest: bytes.base, backing, writer_protected: !block.image_writer_unproven }),
-            // The CPU provider owns map and watch. Callers bind the other
-            // range marks to the resource operation that captures the cursor.
+    // Return the maximal provable run beginning at start, clipped to limit.
+    fn backing_at(&self, start: u64, limit: u64, generation: MappingGeneration) -> Option<Backing> {
+        let vma = self.find(start).filter(|v| v.prot != 0)?;
+        let end = limit.min(vma.end());
+        let len = end.checked_sub(start).filter(|&len| len != 0)?;
+        let (allocation, storage) = match vma.kind {
+            VmaKind::Reserved => return None,
+            VmaKind::Direct => {
+                let physical = vma.phys.checked_add(start - vma.start)?;
+                let (&base, block) = self.dmem.range(..=physical).next_back()?;
+                let len = len.min(base.checked_add(block.size)?.checked_sub(physical)?);
+                if len == 0 || block.lifetime == 0 { return None; }
+                let backing = DirectBacking { physical, len, lifetime: block.lifetime, exposure: block.image_exposure };
+                (block.lifetime, Storage::Direct(BackingRun {
+                    guest: start, backing, writer_protected: !block.image_writer_unproven,
+                }))
+            }
+            VmaKind::Flexible | VmaKind::Module | VmaKind::Internal => {
+                let owned = self.owned.get(&vma.start)?;
+                (owned.id, Storage::Owned {
+                    bytes: GuestRange { base: start, len },
+                    offset: start.checked_sub(owned.base)?,
+                    lifetime: owned.id,
+                })
+            }
+        };
+        Some(Backing {
+            allocation, storage,
             mark: RangeMark { map: generation.0, touched: 0, image: 0, cp: 0, copies: 0 },
             watch: 0,
         })
     }
 
+    fn cpu_write_backing(&self, bytes: GuestRange, generation: MappingGeneration) -> Result<Backing, &'static str> {
+        let end = checked_end(bytes)?;
+        let run = self.backing_at(bytes.base, end, generation).ok_or("cpu_write_backing_unavailable")?;
+        run.clip(bytes).map_err(|_| "cpu_write_multiple_runs")
+    }
+
     pub(crate) fn cpu_write_views(
-        &self,
-        bytes: crate::gpu::native_frame::compute::GuestRange,
-        generation: crate::gpu::native_frame::resource::MappingGeneration,
-    ) -> Result<(
-        crate::gpu::native_frame::resource::Backing,
-        Vec<(crate::gpu::native_frame::compute::GuestRange, u64)>,
-    ), &'static str> {
-        use crate::gpu::native_frame::{compute::GuestRange, resource::Storage};
+        &self, bytes: GuestRange, generation: MappingGeneration,
+    ) -> Result<(Backing, Vec<(GuestRange, u64)>), &'static str> {
         let run = self.cpu_write_backing(bytes, generation)?;
-        let Storage::Direct(view) = run.storage else { unreachable!("direct backing") };
+        let Storage::Direct(view) = run.storage else { return Ok((run, vec![(bytes, 0)])); };
         let start = view.backing.physical;
         let end = start + bytes.len;
         let views = self.vmas.values().filter(|v| v.kind == VmaKind::Direct && v.prot != 0)
@@ -311,56 +334,102 @@ impl MemState {
         Ok((run, views))
     }
 
-    /// An alias can disappear before its Windows write marks are polled.
-    /// Keep the old physical clip invalidation visible to the other views.
-    fn note_cpu_unmap(&self, vma: &Vma, generation: u64) {
-        use crate::gpu::native_frame::{compute::GuestRange, resource::{CpuChange, MappingGeneration}};
-        if !crate::gpu::native_frame::selected() || vma.kind != VmaKind::Direct || vma.prot == 0 {
-            return;
-        }
-        let physical_end = vma.phys + vma.size;
-        let first = self.dmem.range(..=vma.phys).next_back().map_or(vma.phys, |(&base, _)| base);
-        for (&base, block) in self.dmem.range(first..physical_end) {
-            let lo = base.max(vma.phys);
-            let hi = (base + block.size).min(physical_end);
-            if lo < hi {
-                let bytes = GuestRange { base: vma.start + (lo - vma.phys), len: hi - lo };
-                if let Ok(old) = self.cpu_write_backing(bytes, MappingGeneration(generation - 1)) {
-                    cell_watch::record(CpuChange::Remapped { old, generation: MappingGeneration(generation) });
+    /// Walk proven parts, preserving gaps so callers can distinguish a
+    /// partial snapshot from complete coverage.
+    pub(crate) fn visit_resource_backing(
+        &self, start: u64, end: u64, generation: MappingGeneration, mut visit: impl FnMut(Backing, GuestRange),
+    ) {
+        let first = self.find(start).map_or(start, |v| v.start);
+        for (_, v) in self.vmas.range(first..end) {
+            let mut at = v.start.max(start);
+            let end = v.end().min(end);
+            while at < end {
+                if let Some(run) = self.backing_at(at, end, generation) {
+                    let bytes = match run.storage {
+                        Storage::Direct(run) => GuestRange { base: run.guest, len: run.backing.len },
+                        Storage::Owned { bytes, .. } => bytes,
+                    };
+                    visit(run, bytes);
+                    at = bytes.base + bytes.len;
+                } else if v.kind == VmaKind::Direct && v.prot != 0 {
+                    let Some(physical) = v.phys.checked_add(at - v.start) else { break; };
+                    let Some(next) = self.dmem.range((std::ops::Bound::Excluded(physical), std::ops::Bound::Unbounded)).next()
+                        .and_then(|(&physical, _)| v.start.checked_add(physical - v.phys))
+                    else { break; };
+                    at = next;
+                } else {
+                    break;
                 }
             }
         }
     }
 
+    /// An alias can disappear before its Windows write marks are polled.
+    /// Keep the old backing invalidation visible to earlier consumers.
+    fn note_cpu_unmap(&self, vma: &Vma, generation: u64) {
+        use crate::gpu::native_frame::resource::CpuChange;
+        if !crate::gpu::native_frame::selected() || vma.prot == 0 { return; }
+        self.visit_resource_backing(vma.start, vma.end(), MappingGeneration(generation - 1), |old, _| {
+            cell_watch::record(CpuChange::Remapped { old, generation: MappingGeneration(generation) });
+        });
+    }
+
     fn record_cpu_port_runs(&self, start: u64, end: u64, generation: u64) {
-        use crate::gpu::native_frame::{compute::GuestRange, resource::MappingGeneration};
-        let first = self.find(start).map_or(start, |v| v.start);
         let mut next = start;
-        for (_, v) in self.vmas.range(first..end) {
-            let lo = v.start.max(start);
-            let hi = v.end().min(end);
-            if v.kind != VmaKind::Direct || v.prot == 0 {
-                continue;
-            }
-            let physical = v.phys + (lo - v.start);
-            let physical_end = physical + (hi - lo);
-            let first = self.dmem.range(..=physical).next_back().map_or(physical, |(&base, _)| base);
-            for (&base, block) in self.dmem.range(first..physical_end) {
-                let a = base.max(physical);
-                let b = (base + block.size).min(physical_end);
-                if a >= b || block.lifetime == 0 {
-                    continue;
-                }
-                let bytes = GuestRange { base: lo + (a - physical), len: b - a };
-                if let Ok(run) = self.cpu_write_backing(bytes, MappingGeneration(generation)) {
-                    cell_watch::lost(next, bytes.base);
-                    cell_watch::record_port(run);
-                    next = bytes.base + bytes.len;
-                }
-            }
-        }
+        self.visit_resource_backing(start, end, MappingGeneration(generation), |run, bytes| {
+            cell_watch::lost(next, bytes.base);
+            cell_watch::record_port(run);
+            next = bytes.base + bytes.len;
+        });
         cell_watch::lost(next, end);
     }
+}
+
+/// Snapshot the proven Direct and Owned parts under the map lock.
+pub(crate) fn resource_backing_runs(generation: u64, bytes: GuestRange) -> Option<Vec<Backing>> {
+    use std::sync::atomic::Ordering::Acquire;
+    let end = checked_end(bytes).ok()?;
+    let mem = MEM.lock();
+    if MAP_GEN.load(Acquire) != generation { return None; }
+    let mut runs = Vec::new();
+    mem.visit_resource_backing(bytes.base, end, MappingGeneration(generation), |run, _| runs.push(run));
+    (MAP_GEN.load(Acquire) == generation).then_some(runs)
+}
+
+/// Return every other view of these proven runs in the same map snapshot.
+/// Owned allocations have one view. A Direct alias needs complete allocated
+/// backing, including the same physical offset, lifetime and exposure.
+pub(crate) fn resource_backing_aliases(generation: u64, runs: &[Backing]) -> Result<Vec<Backing>, &'static str> {
+    use std::sync::atomic::Ordering::Acquire;
+    let mem = MEM.lock();
+    if MAP_GEN.load(Acquire) != generation { return Err("cpu_write_mapping_changed"); }
+    let mut aliases = Vec::new();
+    for &source in runs {
+        let bytes = source.guest_range();
+        let map = MappingGeneration(generation);
+        let (current, views) = mem.cpu_write_views(bytes, map)?;
+        if source.mapping() != map || current.allocation != source.allocation || current.storage != source.storage {
+            return Err("cpu_write_mapping_changed");
+        }
+        for (view, offset) in views.into_iter().filter(|(view, _)| *view != bytes) {
+            let original = GuestRange { base: bytes.base + offset, len: view.len };
+            let Storage::Direct(want) = source.clip(original)?.storage else {
+                return Err("resource_alias_unproven");
+            };
+            let alias = mem.cpu_write_backing(view, map)?;
+            let Storage::Direct(got) = alias.storage else { return Err("resource_alias_unproven"); };
+            if actual_direct_backing(got) != actual_direct_backing(want) {
+                return Err("resource_alias_unproven");
+            }
+            aliases.push(Backing { mark: source.mark, watch: source.watch, ..alias });
+        }
+    }
+    if MAP_GEN.load(Acquire) != generation { return Err("cpu_write_mapping_changed"); }
+    Ok(aliases)
+}
+
+fn actual_direct_backing(run: BackingRun) -> (DirectBacking, bool) {
+    (run.backing, run.writer_protected)
 }
 
 impl BackingRun {
@@ -445,6 +514,8 @@ pub struct MemState {
     pub vmas: BTreeMap<u64, Vma>,
     pub dmem: BTreeMap<u64, DmemBlock>,
     pub flexible_used: u64,
+    // One identity per non-Direct allocation. Split VMAs share the original base.
+    owned: BTreeMap<u64, OwnedAllocation>,
     // H and J use this one table under MEM for mapping changes and GPU uses.
     pub(crate) allocation_lifetimes: crate::gpu::native_frame::cpu_writes::Allocations,
     internal_cursor: u64,
@@ -1635,6 +1706,7 @@ pub static MEM: Mutex<MemState> = Mutex::new(MemState {
     vmas: BTreeMap::new(),
     dmem: BTreeMap::new(),
     flexible_used: 0,
+    owned: BTreeMap::new(),
     allocation_lifetimes: crate::gpu::native_frame::cpu_writes::Allocations::new(),
     internal_cursor: INTERNAL_BASE,
     mapped_without_direct_alloc: false,
@@ -5136,6 +5208,7 @@ impl MemState {
             vmas: BTreeMap::new(),
             dmem: BTreeMap::new(),
             flexible_used: 0,
+            owned: BTreeMap::new(),
             allocation_lifetimes: crate::gpu::native_frame::cpu_writes::Allocations::new(),
             internal_cursor: INTERNAL_BASE,
             mapped_without_direct_alloc: false,
@@ -5182,6 +5255,9 @@ impl MemState {
                 hi.off += lo.size;
             }
             hi.start = addr;
+            if let Some(&owned) = self.owned.get(&lo.start) {
+                self.owned.insert(addr, owned);
+            }
             self.vmas.insert(lo.start, lo);
             self.vmas.insert(hi.start, hi);
         }
@@ -5220,6 +5296,7 @@ impl MemState {
         for k in keys {
             self.note_cpu_unmap(&self.vmas[&k], generation);
             let v = self.vmas.remove(&k).unwrap();
+            self.owned.remove(&k);
             if matches!(v.kind, VmaKind::Direct | VmaKind::Flexible) {
                 unmapped_with_gpu_writes(&v);
             }
@@ -5388,6 +5465,9 @@ impl MemState {
             self.flexible_used += size;
         }
         self.vmas.insert(addr, Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string(), slots, off, born: crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) });
+        if matches!(kind, VmaKind::Flexible | VmaKind::Module | VmaKind::Internal) {
+            self.owned.insert(addr, OwnedAllocation { id: next_backing_lifetime(), base: addr });
+        }
         let physical = (kind == VmaKind::Direct).then_some(phys);
         let operation = MapOperation::Map { kind, prot, physical };
         if let Some(generation) = self.publish_readable(addr, addr + size, operation).filter(|_| kind != VmaKind::Reserved) {
@@ -5672,8 +5752,7 @@ impl MemState {
             return None;
         }
         crate::memtrail::engine(self, "dmem alloc", cand, cand + len, format_args!("type {mtype} align {align:#x}"), true);
-        static NEXT_LIFETIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let lifetime = NEXT_LIFETIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let lifetime = next_backing_lifetime();
         self.dmem.insert(cand, DmemBlock { size: len, mtype, lifetime, ..Default::default() });
         // Some modes permit direct mappings before there is an allocation.
         // Their prior host-writer history is unknown, restricted to the mapped parts.
@@ -5819,6 +5898,49 @@ mod mapsites;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn n16bcd_backing_covers_owned_and_direct_with_a_gap_and_reuse_control() {
+        let base = MMAP_BASE;
+        let mut mem = MemState::for_test();
+        let put = |mem: &mut MemState, start, kind| {
+            mem.vmas.insert(start, vma_of(start, PAGE, kind, PROT_GPU_READ, 0, 0, "test"));
+        };
+        put(&mut mem, base, VmaKind::Flexible);
+        put(&mut mem, base + PAGE, VmaKind::Direct);
+        put(&mut mem, base + 3 * PAGE, VmaKind::Flexible);
+        let owned = OwnedAllocation { id: next_backing_lifetime(), base };
+        mem.owned.insert(base, owned);
+        // The other Flexible mapping has a distinct allocation, even at offset zero.
+        mem.owned.insert(base + 3 * PAGE, OwnedAllocation {
+            id: next_backing_lifetime(), base: base + 3 * PAGE,
+        });
+        let direct = next_backing_lifetime();
+        mem.dmem.insert(0, DmemBlock::test_image_allocation(PAGE / 2, direct, 0));
+        let snapshot = |mem: &MemState, generation| {
+            let mut runs = Vec::new();
+            mem.visit_resource_backing(base, base + 4 * PAGE, MappingGeneration(generation), |run, _| runs.push(run));
+            runs
+        };
+        let runs = snapshot(&mem, 12);
+        assert_eq!(runs.iter().map(|run| run.guest_range()).collect::<Vec<_>>(), [
+            GuestRange { base, len: PAGE },
+            GuestRange { base: base + PAGE, len: PAGE / 2 },
+            GuestRange { base: base + 3 * PAGE, len: PAGE },
+        ]);
+        assert_eq!(runs[0].storage, Storage::Owned { bytes: runs[0].guest_range(), offset: 0, lifetime: owned.id });
+        assert_eq!(runs[1].allocation, direct);
+        assert_eq!(runs[1].mapping(), MappingGeneration(12));
+        assert!(!runs[0].overlaps(runs[2]).unwrap());
+        assert_eq!(runs[0].overlaps(runs[1]), Err("resource_alias_unproven"));
+        let tail = GuestRange { base: base + PAGE / 2, len: PAGE / 2 };
+        mem.split_at(tail.base, crate::sections::SPLIT_PROTECT);
+        assert_eq!(mem.cpu_write_views(tail, MappingGeneration(13)).unwrap().1, [(tail, 0)]);
+        assert_eq!(mem.cpu_write_backing(tail, MappingGeneration(13)).unwrap().storage, runs[0].clip(tail).unwrap().storage);
+        mem.owned.insert(tail.base, OwnedAllocation { id: next_backing_lifetime(), base: tail.base });
+        let replaced = mem.cpu_write_backing(tail, MappingGeneration(14)).unwrap();
+        assert!(!runs[0].overlaps(replaced).unwrap());
+    }
 
     #[test]
     fn diagnostic_copy_agrees_with_reason_on_success_and_refusal() {

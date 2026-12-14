@@ -122,8 +122,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(held)
     }
 
-    /// Backing provider for AliasPlan. Use the same physical lookup for
-    /// active and retained images, with the image's own residency evidence.
+    /// Resolve active and retained images against their own residency evidence.
+    /// Buffers and mapped image planes may span Direct and Owned allocations.
     pub(in crate::gpu::native_frame) fn history_resource_backing(
         &self, arena: &dyn Arena, reach: Region,
     ) -> Result<Vec<Backing>, &'static str> {

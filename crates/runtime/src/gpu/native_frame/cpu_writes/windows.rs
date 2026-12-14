@@ -142,6 +142,20 @@ pub(crate) fn reset_guard() -> parking_lot::RwLockReadGuard<'static, ()> { RESET
 
 pub(crate) fn query_guard() -> parking_lot::RwLockWriteGuard<'static, ()> { RESETS.write() }
 
+/// Reconcile Windows marks for both an owned view and any set of Direct
+/// aliases. The caller holds the map, the view and the exclusive query guard.
+pub(crate) fn take_views(
+    views: &[(crate::gpu::native_frame::compute::GuestRange, u64)],
+) -> Result<(), &'static str> {
+    let mut pages = Vec::new();
+    for &(view, _) in views {
+        super::native_take_under_guard(view.base, view.len, &mut pages, 7)
+            .ok_or("cpu_writes_windows_unavailable")?;
+        pages.clear();
+    }
+    Ok(())
+}
+
 pub(crate) fn record(change: CpuChange) {
     LEDGER.lock().record(change);
 }

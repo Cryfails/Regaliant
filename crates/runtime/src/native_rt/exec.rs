@@ -9641,7 +9641,7 @@ enum ProbeWhat {
     FirstRead(u64, u64, (usize, u64, u64), Vec<u64>, Vec<u8>, Vec<u8>),
 }
 
-/// `DS_NATIVE_FIRST_READ=<hash>[,<hash>...]` (diagnosis, no stall): the first `FIRST_READ_MAX`
+/// `DS_NATIVE_FIRST_READ=<hash>[+<hash>...]` (diagnosis, no stall): the first `FIRST_READ_MAX`
 /// dispatches of those programs with a range of 64 KiB to 1 MiB. Each such range's first 32
 /// pages are read from the mirror after the work before the dispatch (256 bytes a page, probes
 /// read at a later flip), beside guest memory's bytes as the dispatch is recorded, and logged as
@@ -9649,7 +9649,7 @@ enum ProbeWhat {
 /// weights reach the mirror at their first use, without the stalls of a traced read.
 fn first_read_on(hash: u64) -> bool {
     static V: OnceLock<Vec<u64>> = OnceLock::new();
-    V.get_or_init(|| std::env::var("DS_NATIVE_FIRST_READ").unwrap_or_default().split(',').filter_map(|t| u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok()).collect()).contains(&hash)
+    V.get_or_init(|| std::env::var("DS_NATIVE_FIRST_READ").unwrap_or_default().split([',', '+']).filter_map(|t| u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok()).collect()).contains(&hash)
 }
 const FIRST_READ_MAX: u64 = 24;
 
@@ -14661,8 +14661,9 @@ struct LStats {
     probes_checked: u64,
     mispredicts: u64,
     probes_skipped: u64,
-    /// `first_read_on`'s dispatches read.
+    /// `first_read_on`'s dispatches read, and whether the first with a large range came.
     first_reads: u64,
+    first_read_started: bool,
 }
 
 /// Whether the mirror's block `g` (of `per` pages) holds GPU results guest memory does not hold
@@ -22430,7 +22431,13 @@ impl Lister {
                             e[8] += (mx != gy) as u32;
                         }
                     }
-                    let parts: Vec<String> = blocks.iter().map(|(b, e)| format!("+{:#x}: {}/{}/{}/{} | {}/{}/{}/{} | {}", b << 16, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8])).collect();
+                    let mut parts: Vec<String> = blocks.iter().map(|(b, e)| format!("+{:#x}: {}/{}/{}/{} | {}/{}/{}/{} | {}", b << 16, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8])).collect();
+                    // (A small range, a count: its first words as well.)
+                    if size < 0x10000 {
+                        let words = |b: &[u8]| b.chunks_exact(4).take(8).map(|x| format!("{:08x}", u32::from_le_bytes([x[0], x[1], x[2], x[3]]))).collect::<Vec<_>>().join(" ");
+                        let m = bytes.first().and_then(|b| b.as_ref()).map(|b| words(b)).unwrap_or_default();
+                        parts.push(format!("mirror [{m}], guest [{}]", words(&guest[..guest.len().min((size as usize).min(256) & !3)])));
+                    }
                     let marked = zero.iter().filter(|&&z| z & 0x80 != 0).count();
                     let mut whys: Vec<u8> = zero.iter().map(|&z| z & 0x7f).collect();
                     whys.sort_unstable();
@@ -24617,30 +24624,38 @@ impl Lister {
         // without waiting, beside guest memory's bytes now.)
         if first_read_on(d.prog.hash) && self.stats.first_reads < FIRST_READ_MAX {
             let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
-            let mut any = false;
-            for (r, base, size) in ranges {
-                if !(0x10000..=0x100000).contains(&size) || !self.ex.mirror.contains(base, size) {
-                    continue;
-                }
-                any = true;
-                let addrs: Vec<u64> = (0..32u64).map(|k| base + k * PAGE).filter(|&a| a + 256 <= base + size).collect();
-                let mut guest = Vec::with_capacity(addrs.len() * 256);
-                let mut zero = Vec::with_capacity(addrs.len());
-                for &a in &addrs {
-                    if readable(a, 256) {
-                        // SAFETY: 256 readable bytes of guest memory.
-                        guest.extend_from_slice(unsafe { std::slice::from_raw_parts(a as *const u8, 256) });
-                    } else {
-                        guest.extend_from_slice(&[0xee; 256]);
-                    }
-                    let p = a >> 12;
-                    zero.push(if super::ww::zero_any(p, p + 1) { 0x80 } else { 0 } | super::ww::zero_why(p).unwrap_or(0x7f).min(0x7f));
-                }
-                let probes: Vec<(u64, u64)> = addrs.iter().map(|&a| (a, 256)).collect();
-                self.check_later(ProbeWhat::FirstRead(d.prog.hash, self.img.title_flip, (r, base, size), addrs, guest, zero), &probes);
+            // (From the first dispatch with a range of 64 KiB or more on, the level's first pass:
+            // a menu's passes with small ranges alone are left out.)
+            if ranges.iter().any(|&(_, base, size)| (0x10000..=0x100000).contains(&size) && self.ex.mirror.contains(base, size)) {
+                self.stats.first_read_started = true;
             }
-            if any {
+            if self.stats.first_read_started {
                 self.stats.first_reads += 1;
+                for (r, base, size) in ranges {
+                    // (A range under 64 KiB, a count or a header, read whole up to 256 bytes.)
+                    let small = size < 0x10000;
+                    let len = if small { size.min(256) & !3 } else { 256 };
+                    if len == 0 || size > 0x100000 || !self.ex.mirror.contains(base, len) {
+                        continue;
+                    }
+                    let addrs: Vec<u64> = if small { vec![base] } else { (0..32u64).map(|k| base + k * PAGE).filter(|&a| a + 256 <= base + size).collect() };
+                    // (Guest memory's bytes 256 a probe, past `len` filled with 0xee.)
+                    let mut guest = Vec::with_capacity(addrs.len() * 256);
+                    let mut zero = Vec::with_capacity(addrs.len());
+                    for &a in &addrs {
+                        if readable(a, len) {
+                            // SAFETY: `len` readable bytes of guest memory.
+                            guest.extend_from_slice(unsafe { std::slice::from_raw_parts(a as *const u8, len as usize) });
+                        } else {
+                            guest.extend(std::iter::repeat_n(0xee, len as usize));
+                        }
+                        guest.extend(std::iter::repeat_n(0xee, 256 - len as usize));
+                        let p = a >> 12;
+                        zero.push(if super::ww::zero_any(p, p + 1) { 0x80 } else { 0 } | super::ww::zero_why(p).unwrap_or(0x7f).min(0x7f));
+                    }
+                    let probes: Vec<(u64, u64)> = addrs.iter().map(|&a| (a, len)).collect();
+                    self.check_later(ProbeWhat::FirstRead(d.prog.hash, self.img.title_flip, (r, base, size), addrs, guest, zero), &probes);
+                }
             }
         }
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer

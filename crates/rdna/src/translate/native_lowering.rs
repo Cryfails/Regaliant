@@ -4,6 +4,10 @@ use crate::Inst;
 use crate::analysis::Plan;
 use crate::translate::{self, Output, SgFrame, Spec, Stage, fmtplan::FormatPlan};
 
+#[path = "native_lowering/image_reach.rs"]
+mod image_reach;
+pub use image_reach::{CommandInputs, specialize_image_accesses};
+
 #[derive(Clone, Copy)]
 pub struct Profile {
     /// Size of the shader's subgroup, or zero if the stage cannot use subgroups.
@@ -21,6 +25,7 @@ pub struct Lowered {
     pub spec: Spec,
     pub output: Output,
     pub formats: FormatPlan,
+    pub selected_lod: Option<translate::lodfeed::SelectedLayout>,
 }
 
 #[derive(Debug)]
@@ -48,11 +53,16 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-pub fn lower(
+pub fn lower(code: &[Inst], plan: &Plan, spec: Spec, profile: Profile) -> Result<Lowered, Refusal> {
+    lower_with_feedback(code, plan, spec, profile, &[])
+}
+
+pub fn lower_with_feedback(
     code: &[Inst],
     plan: &Plan,
     mut spec: Spec,
     profile: Profile,
+    selected_pairs: &[(usize, usize)],
 ) -> Result<Lowered, Refusal> {
     if code.is_empty() {
         return Err(Refusal::named("native_shader_empty_program"));
@@ -116,6 +126,14 @@ pub fn lower(
         }
     }
 
+    let selected_lod = if selected_pairs.is_empty() {
+        None
+    } else {
+        Some(
+            translate::lodfeed::SelectedLayout::new(code, plan, &spec, selected_pairs)
+                .map_err(Refusal::named)?,
+        )
+    };
     let output = translate::translate_prepared(
         code,
         plan,
@@ -124,6 +142,7 @@ pub fn lower(
         lanes,
         profile.pops_memory_model,
         profile.subgroup_aggregation,
+        selected_lod.as_ref(),
     )
     .map_err(|detail| lowering_refusal("native_shader_lowering_refused", detail))?;
     if let Some(warning) = output.warnings.first() {
@@ -141,6 +160,7 @@ pub fn lower(
         spec,
         output,
         formats,
+        selected_lod,
     })
 }
 

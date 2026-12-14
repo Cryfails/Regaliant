@@ -5855,6 +5855,7 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
     let table = tr.image_tables.get(&ri).copied();
     // The pointer to the image variable's element (an atomic's texel pointer is made from it), where the instruction has one.
     let mut element: Option<Word> = None;
+    let mut image_slot = None;
     let image = match table {
         Some(pc) => {
             // The T# came from a table at a run-time offset: index the array
@@ -5864,6 +5865,7 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
                 None if tr.spec.bindless => table_slot(tr, ins, pc, ri)?,
                 None => table_index(tr, ins, pc)?,
             };
+            image_slot = Some(idx);
             let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
             let p = e(tr.b.access_chain(pt, None, var, [idx]))?;
             tr.b.decorate(p, Decoration::NonUniform, []);
@@ -5887,7 +5889,9 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
         }
         None if bind.is_some() => {
             // An element of the bindless table, at the index the SGPR data's bind block holds.
-            let p = tr.bindless_element(var, img_ty, bind.unwrap_or_default())?;
+            let idx = tr.sgpr_data(bind.unwrap_or_default())?;
+            image_slot = Some(idx);
+            let p = tr.bindless_element_at_index(var, img_ty, idx)?;
             element = Some(p);
             e(tr.b.load(img_ty, None, p, None, []))?
         }
@@ -6158,7 +6162,7 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
             }
             Ok(())
         }
-        Sample => sample(tr, ins, name, image, img_ty, si, idim, rdim, depth, res_ty, &write_result, observer),
+        Sample => sample(tr, ins, name, image, image_slot, img_ty, si, idim, rdim, depth, res_ty, &write_result, observer),
         _ => {
             tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
             Ok(())
@@ -6456,7 +6460,7 @@ fn write_private_table_result<H: EmissionHook>(tr: &mut T<'_, H>, output: Word, 
 /// this image's view): one dword for an image resource, and for an image table the dword of the entry the lane selects, so each entry
 /// of a table gets the sampler its own T# needs. Cost: one scalar dword load per sample (a table: the index arithmetic of `table_entry` and one
 /// load); nothing for a sampler resource used with one image resource.
-fn pair_sampler<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, smp: usize, compare: bool) -> R<Option<Word>> {
+fn pair_sampler<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, smp: usize, compare: bool) -> R<Option<(Word, Word)>> {
     let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(None) };
     let Some(k) = tr.pairs.iter().position(|&p| p == (ri, smp)) else { return Ok(None) };
     let var = tr.bindless_sampler_array(smp, compare)?;
@@ -6474,11 +6478,12 @@ fn pair_sampler<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, smp: usize, comp
             tr.b.decorate(p, Decoration::NonUniform, []);
             let s = e(tr.b.load(sty, None, p, None, []))?;
             tr.b.decorate(s, Decoration::NonUniform, []);
-            Ok(Some(s))
+            Ok(Some((s, idx)))
         }
         None => {
-            let p = tr.bindless_element(var, sty, row + u32::from(compare))?;
-            Ok(Some(e(tr.b.load(sty, None, p, None, []))?))
+            let idx = tr.sgpr_data(row + u32::from(compare))?;
+            let p = tr.bindless_element_at_index(var, sty, idx)?;
+            Ok(Some((e(tr.b.load(sty, None, p, None, []))?, idx)))
         }
     }
 }
@@ -7224,7 +7229,7 @@ pub(super) fn sample_cube_dimension_mismatch(idim: ImageDim) -> bool {
     idim != ImageDim::Cube
 }
 
-fn sample<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Option<usize>, idim: ImageDim, rdim: ImageDim, depth: bool, res_ty: Word, write_result: &dyn Fn(&mut T<'_, H>, Word) -> R<()>, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
+fn sample<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, image: Word, image_slot: Option<Word>, img_ty: Word, si: Option<usize>, idim: ImageDim, rdim: ImageDim, depth: bool, res_ty: Word, write_result: &dyn Fn(&mut T<'_, H>, Word) -> R<()>, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     let f = tr.t.f32;
     let SampleOperands {
         gather, get_lod, offset: has_o, compare: has_c, derivative: has_d,
@@ -7239,9 +7244,17 @@ fn sample<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, na
         tr.warn(format!("{:#x}: depth comparison on a color {rdim:?} image (not emulated)", ins.pc));
     }
     let compare = has_c && !manual_cmp && !get_lod;
-    let sampler = match pair_sampler(tr, ins, sidx, compare)? {
-        Some(s) => s,
-        None => tr.sampler_value(sidx, compare)?,
+    let selected = tr.selected_lod.is_some_and(|layout| layout.row(ins.pc).is_some());
+    let (sampler, sampler_slot) = match pair_sampler(tr, ins, sidx, compare)? {
+        Some((sampler, slot)) => (sampler, Some(slot)),
+        None if selected => {
+            let var = tr.bindless_sampler_array(sidx, compare)?;
+            let at = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * sidx as u32 + u32::from(compare);
+            let idx = tr.sgpr_data(at)?;
+            let p = tr.bindless_element_at_index(var, tr.sampler_ty, idx)?;
+            (e(tr.b.load(tr.sampler_ty, None, p, None, []))?, Some(idx))
+        }
+        None => (tr.sampler_value(sidx, compare)?, None),
     };
     let si_ty = tr.b.type_sampled_image(img_ty);
     let simg = e(tr.b.sampled_image(si_ty, None, image, sampler))?;
@@ -7518,6 +7531,7 @@ fn sample<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, na
             let s = super::lodfeed::SampleIn {
                 image,
                 simg,
+                slots: image_slot.zip(sampler_slot),
                 coord,
                 rdim,
                 bias,

@@ -41,7 +41,7 @@ use super::EmissionHook;
 use super::what_if::{Visit, pops_checks::{LOD_OFFSET, LOD_TABLE_WRITES, Observer}};
 use crate::seal::{Evaluation, EvaluationPolicy, Input, Off, On, WitnessBatch};
 use super::mem::{lod_coord, lod_count_slot};
-use super::{e, ImageDim, Stage, R, T};
+use super::{e, ok, ImageDim, Stage, R, T};
 use crate::Inst;
 use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Instruction, Operand};
@@ -57,7 +57,7 @@ pub const FEED_MIPS_AT: u32 = 0;
 pub const FEED_COUNTS_AT: u32 = FEED_BANKS;
 /// Dword of the first overflow word: bit `b % 32` of word `b / 32` is set when a count slot of bank `b` wrapped past 2^32.
 pub const FEED_OVERFLOW_AT: u32 = FEED_COUNTS_AT + FEED_BANKS * FEED_SLOTS;
-/// Dword of the device taint word (bits: [`TAINT_DEVICE`]; no sample form sets one now, the kernel keeps the word for a device-side fact no CPU
+/// Dword of the device taint word (bits: [`TAINT_DEVICE`]; the kernel keeps the word for a device-side fact no CPU
 /// rule can name).
 pub const FEED_TAINT_AT: u32 = FEED_OVERFLOW_AT + FEED_BANKS / 32;
 /// Dwords and bytes of the feedback buffer.
@@ -98,6 +98,86 @@ pub fn info_word(bank: u32, base: u32, levels: u32, min_lod: u32) -> u32 {
 /// `maxSamplerLodBias`), and in bit 31 of the last word whether the sampler's mipmap mode is NEAREST.
 pub fn sampler_info(bias: f32, min_lod: f32, max_lod: f32, max_bias: f32, nearest: bool) -> [u32; 4] {
     [bias.to_bits(), min_lod.to_bits(), max_lod.to_bits(), (max_bias.abs().to_bits() & 0x7FFF_FFFF) | (u32::from(nearest) << 31)]
+}
+
+/// Address (two words) and record count (one word) following the ordinary
+/// feed address. Only the selected-feedback variant reads these words.
+pub fn selected_feed_offset(plan: &crate::analysis::Plan) -> u32 {
+    super::lod_feed_offset(plan) + 2
+}
+
+pub const SELECTED_FEED_DWORDS: u32 = 3;
+pub const SELECTED_ROW_DWORDS: u32 = 2;
+pub const SELECTED_RECORD_DWORDS: u32 = 7;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct SelectedPair {
+    pub image: usize,
+    pub sampler: usize,
+    /// A comparison instruction. The prepared view determines whether it
+    /// uses the comparison sampler slot or the ordinary one.
+    pub comparison: bool,
+}
+
+/// The side buffer starts with one [first record, count] header per row.
+/// A plain binding uses entry zero. An image table uses the same entry as
+/// its texture instruction. Both slots and the metadata must be published
+/// together from the exact same versions as the actual descriptor binding.
+#[derive(Debug)]
+pub struct SelectedLayout {
+    pub rows: Vec<SelectedPair>,
+    sites: crate::HashMap<u32, u32>,
+}
+
+impl SelectedLayout {
+    pub fn new(
+        code: &[Inst],
+        plan: &crate::analysis::Plan,
+        spec: &super::Spec,
+        pairs: &[(usize, usize)],
+    ) -> Result<Self, &'static str> {
+        if !spec.bindless || !spec.addresses || !spec.lod_stats {
+            return Err(name::FORM_NOT_FIXED);
+        }
+        let mut sites = Vec::new();
+        for inst in code {
+            let Some(&(image, sampler)) = plan.inst_res.get(&inst.pc) else { continue };
+            let form = lod_form(inst.base_name().unwrap_or(""), spec.stage, false);
+            if form == LodForm::Operand && pairs.iter().any(|&(r, _)| r == image) {
+                // Sampling records do not describe storage or fetch operands.
+                return Err(name::TSHARP_GPU_RESOLVED);
+            }
+            let Some(sampler) = sampler else { continue };
+            if form.handled() && pairs.contains(&(image, sampler)) {
+                let comparison = super::mem::sample_operands(inst.base_name().unwrap_or("")).compare;
+                sites.push((inst.pc, SelectedPair { image, sampler, comparison }));
+            }
+        }
+        let mut rows: Vec<_> = sites.iter().map(|&(_, pair)| pair).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        if pairs.iter().any(|&(image, sampler)| !rows.iter().any(|row| {
+            row.image == image && row.sampler == sampler
+        })) {
+            return Err(name::TSHARP_GPU_RESOLVED);
+        }
+        let sites = sites.into_iter().map(|(pc, pair)| {
+            let row = rows.binary_search(&pair).expect("collected selected LOD pair");
+            (pc, row as u32)
+        }).collect();
+        Ok(Self { rows, sites })
+    }
+
+    pub(super) fn row(&self, pc: u32) -> Option<u32> {
+        self.sites.get(&pc).copied()
+    }
+}
+
+/// Both descriptor indexes are the actual bound slots, without class tags.
+/// Zero indexes encode a missing record. Zero image_info is valid for a
+/// proven, uncounted image. Sampler words use [`sampler_info`].
+pub fn selected_record(image: u32, sampler: u32, image_info: u32, words: [u32; 4]) -> [u32; 7] {
+    [image, sampler, image_info, words[0], words[1], words[2], words[3]]
 }
 
 /// Estimate labels for the test harness. A label is a bit in a `u16` mask.
@@ -395,6 +475,7 @@ pub fn entry_high_word(old: u32, mip: u32, sum: u64, overflow: bool) -> u32 {
 pub(super) struct SampleIn<'a> {
     pub image: Word,
     pub simg: Word,
+    pub slots: Option<(Word, Word)>,
     pub coord: Word,
     pub rdim: ImageDim,
     pub bias: Option<Word>,
@@ -520,6 +601,121 @@ fn image_info<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
     })
 }
 
+fn data_address<H: EmissionHook>(tr: &mut T<'_, H>, off: u32) -> R<Word> {
+    let u64t = tr.t.u64;
+    let lo = tr.sgpr_data(off)?;
+    let hi = tr.sgpr_data(off + 1)?;
+    let lo = e(tr.b.u_convert(u64t, None, lo))?;
+    let hi = e(tr.b.u_convert(u64t, None, hi))?;
+    let shift = tr.u64c(32);
+    let hi = e(tr.b.shift_left_logical(u64t, None, hi, shift))?;
+    e(tr.b.bitwise_or(u64t, None, hi, lo))
+}
+
+fn physical_word<H: EmissionHook>(tr: &mut T<'_, H>, base: Word, word: Word) -> R<Word> {
+    let byte = tr.u64c(2);
+    let byte = e(tr.b.shift_left_logical(tr.t.u64, None, word, byte))?;
+    let address = e(tr.b.i_add(tr.t.u64, None, base, byte))?;
+    let ty = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, tr.t.u32);
+    e(tr.b.convert_u_to_ptr(ty, None, address))
+}
+
+fn read_word<H: EmissionHook>(tr: &mut T<'_, H>, base: Word, word: Word) -> R<Word> {
+    let ptr = physical_word(tr, base, word)?;
+    e(tr.b.load(tr.t.u32, None, ptr, Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(4)]))
+}
+
+fn selected_info<H: EmissionHook>(
+    tr: &mut T<'_, H>, ins: &Inst, image: usize, row: u32, slots: (Word, Word), sampler_words: bool,
+) -> R<(Word, Word, [Word; 4])> {
+    let (u, bt, u64t) = (tr.t.u32, tr.t.bool_, tr.t.u64);
+    let zero = tr.u(0);
+    let no = tr.bool_c(false);
+    let entry = match tr.image_tables.get(&image).copied() {
+        Some(pc) => {
+            let offset = tr.emission.lod_offset(&tr.table_offsets, ins.pc, pc)?;
+            let offset = e(tr.b.load(u, None, offset, None, []))?;
+            let shift = tr.u(5);
+            e(tr.b.shift_right_logical(u, None, offset, shift))?
+        }
+        None => zero,
+    };
+    let at = selected_feed_offset(tr.plan);
+    let base = data_address(tr, at)?;
+    let total = tr.sgpr_data(at + 2)?;
+    let empty = tr.u64c(0);
+    let present = e(tr.b.i_not_equal(bt, None, base, empty))?;
+    let (header, header_end) = (tr.b.id(), tr.b.id());
+    let start = tr.current_label()?;
+    ok(tr.b.selection_merge(header_end, SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(present, header, header_end, []))?;
+    e(tr.b.begin_block(Some(header)))?;
+    let first_at = tr.u64c(u64::from(row) * u64::from(SELECTED_ROW_DWORDS));
+    let count_at = tr.u64c(u64::from(row) * u64::from(SELECTED_ROW_DWORDS) + 1);
+    let first = read_word(tr, base, first_at)?;
+    let count = read_word(tr, base, count_at)?;
+    let within_row = e(tr.b.u_less_than(bt, None, entry, count))?;
+    let first_valid = e(tr.b.u_less_than(bt, None, first, total))?;
+    let room = e(tr.b.i_sub(u, None, total, first))?;
+    let within_buffer = e(tr.b.u_less_than(bt, None, entry, room))?;
+    let access = e(tr.b.logical_and(bt, None, within_row, within_buffer))?;
+    let access = e(tr.b.logical_and(bt, None, access, first_valid))?;
+    let (record, record_end) = (tr.b.id(), tr.b.id());
+    ok(tr.b.selection_merge(record_end, SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(access, record, record_end, []))?;
+    e(tr.b.begin_block(Some(record)))?;
+    let index = e(tr.b.i_add(u, None, first, entry))?;
+    let index = e(tr.b.u_convert(u64t, None, index))?;
+    let stride = tr.u64c(u64::from(SELECTED_RECORD_DWORDS));
+    let head = tr.u64c(tr.selected_lod.unwrap().rows.len() as u64 * u64::from(SELECTED_ROW_DWORDS));
+    let index = e(tr.b.i_mul(u64t, None, index, stride))?;
+    let record_at = e(tr.b.i_add(u64t, None, head, index))?;
+    let mut words = [zero; SELECTED_RECORD_DWORDS as usize];
+    let read_count = if sampler_words { words.len() } else { 3 };
+    for (field, word) in words.iter_mut().take(read_count).enumerate() {
+        let field = tr.u64c(field as u64);
+        let at = e(tr.b.i_add(u64t, None, record_at, field))?;
+        *word = read_word(tr, base, at)?;
+    }
+    let image_matches = e(tr.b.i_equal(bt, None, slots.0, words[0]))?;
+    let sampler_matches = e(tr.b.i_equal(bt, None, slots.1, words[1]))?;
+    let image_present = e(tr.b.i_not_equal(bt, None, slots.0, zero))?;
+    let sampler_present = e(tr.b.i_not_equal(bt, None, slots.1, zero))?;
+    let matches = e(tr.b.logical_and(bt, None, image_matches, sampler_matches))?;
+    let slots_present = e(tr.b.logical_and(bt, None, image_present, sampler_present))?;
+    let valid = e(tr.b.logical_and(bt, None, matches, slots_present))?;
+    ok(tr.b.branch(record_end))?;
+    e(tr.b.begin_block(Some(record_end)))?;
+    let valid = e(tr.b.phi(bt, None, [(valid, record), (no, header)]))?;
+    for word in &mut words[2..] {
+        *word = e(tr.b.phi(u, None, [(*word, record), (zero, header)]))?;
+    }
+    ok(tr.b.branch(header_end))?;
+    e(tr.b.begin_block(Some(header_end)))?;
+    let valid = e(tr.b.phi(bt, None, [(valid, record_end), (no, start)]))?;
+    for word in &mut words[2..] {
+        *word = e(tr.b.phi(u, None, [(*word, record_end), (zero, start)]))?;
+    }
+    // A lookup miss is neither an uncounted texture nor a successful
+    // report. Retain the feedback kernel's existing device refusal.
+    let missing = e(tr.b.logical_not(bt, None, valid))?;
+    let active = tr.active()?;
+    let missing = e(tr.b.logical_and(bt, None, missing, active))?;
+    tr.guarded(missing, &mut |tr| {
+        let feed = data_address(tr, super::lod_feed_offset(tr.plan))?;
+        let has_feed = e(tr.b.i_not_equal(bt, None, feed, empty))?;
+        tr.guarded(has_feed, &mut |tr| {
+            let at = tr.u64c(u64::from(FEED_TAINT_AT));
+            let ptr = physical_word(tr, feed, at)?;
+            let scope = tr.u(spirv::Scope::Device as u32);
+            let bit = tr.u(TAINT_DEVICE);
+            e(tr.b.atomic_or(u, None, ptr, scope, zero, bit))?;
+            Ok(())
+        })
+    })?;
+    Ok((words[2], valid, [words[3], words[4], words[5], words[6]]))
+}
+
 /// The feedback after a sample of a counted T#: the finest level read and one count, into the frame's feedback buffer. `form` is one that counts
 /// (`LodForm::handled`, not [`LodForm::Operand`]), `s` the instruction's operands. Emitted in the block of the sample (the implicit-LOD query needs
 /// the sample's quad), then guarded: only an active, non-helper invocation whose T# counts does anything. The level is absolute: the view's base
@@ -530,7 +726,15 @@ fn image_info<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
 pub(super) fn after_sample<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, s: &SampleIn, form: LodForm, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     let Some(&(r, smp)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(()) };
     let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
-    let (info, in_table) = image_info(tr, ins, r, observer)?;
+    let selected_row = tr.selected_lod.and_then(|layout| layout.row(ins.pc));
+    let (info, in_table, selected_sampler) = if let Some(row) = selected_row {
+        let slots = s.slots.ok_or(name::SSHARP_GPU_RESOLVED)?;
+        let (info, valid, sampler) = selected_info(tr, ins, r, row, slots, form.chain())?;
+        (info, Some(valid), Some(sampler))
+    } else {
+        let (info, in_table) = image_info(tr, ins, r, observer)?;
+        (info, in_table, None)
+    };
     let zero_f = tr.f(0.0);
     // The finest level read, relative to the view, as a float already floored.
     let level = match form {
@@ -554,10 +758,12 @@ pub(super) fn after_sample<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H
         LodForm::ImplicitBias | LodForm::Explicit | LodForm::ExplicitZero | LodForm::Gradient => {
             let Some(smp) = smp else { return Ok(()) };
             // The engine's own sampler and view values (not the S#'s or T#'s bits through any hardware formula).
-            let mut sw = [0; 4];
-            for (k, w) in sw.iter_mut().enumerate() {
-                *w = tr.res_info(smp, k as u32)?;
-            }
+            let sw = if let Some(sampler) = selected_sampler {
+                sampler
+            } else {
+                [tr.res_info(smp, 0)?, tr.res_info(smp, 1)?,
+                    tr.res_info(smp, 2)?, tr.res_info(smp, 3)?]
+            };
             let sb = e(tr.b.bitcast(f, None, sw[0]))?;
             let min_lod = e(tr.b.bitcast(f, None, sw[1]))?;
             let max_lod = e(tr.b.bitcast(f, None, sw[2]))?;

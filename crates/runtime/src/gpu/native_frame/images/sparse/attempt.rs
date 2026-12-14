@@ -1033,8 +1033,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.sparse_forget_follow(id);
         }
         if let (Some(d), Some(lane)) = (&e.dense, &self.sparse.lane) {
-            let base = d.base;
-            lane.with(|feed, _| feed.unregister_dense(base));
+            let (base, ranges) = (d.base, super::dense::follow_ranges(d.base, d.slice, d.layers, e.depth_layout));
+            lane.with(|feed, _| feed.unregister_dense_planes(base, &ranges));
         }
     }
 

@@ -325,11 +325,21 @@ fn merged_ranges(pairs: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u64)> {
     merged
 }
 
+/// Whether `event` meets any of the sorted, disjoint `ranges` (`(start, end)`): one binary search.
+pub(super) fn meets_ranges(ranges: &[(u64, u64)], event: &MapEvent) -> bool {
+    let first = ranges.partition_point(|r| r.1 <= event.start);
+    ranges.get(first).is_some_and(|r| r.0 < event.end)
+}
+
 /// The feed: the sparse images it follows and the generation it has seen.
 pub struct Feed {
     gate: Arc<FeedGate>,
-    /// The dense images (route C) followed by their guest base: they take no binds from the feed, only the events (`FeedOut::events`).
-    dense: BTreeMap<u64, u32>,
+    /// The dense images (route C) followed by their guest base: they take no binds from the feed, only the events (`FeedOut::events`). One entry
+    /// per registration (an image made again at the same base is registered again before the old one is let go): the guest ranges the image's
+    /// parts occupy (its layers, its stencil plane, its HTILE), sorted and disjoint.
+    dense: BTreeMap<u64, Vec<Vec<(u64, u64)>>>,
+    /// The union of every dense registration's ranges, sorted and disjoint: an event is handed over only if it meets one of them.
+    dense_ranges: Vec<(u64, u64)>,
     /// By guest base and id (aliased images may share a base).
     images: BTreeMap<(u64, SparseId), FeedImage>,
     /// The second plane of an image (its stencil plane): its guest base and id, to the plane's end and the key of the image in `images`.
@@ -353,7 +363,7 @@ impl Default for Feed {
 
 impl Feed {
     pub fn new() -> Feed {
-        Feed { gate: Arc::new(FeedGate { seen: AtomicU64::new(0), images: AtomicUsize::new(0), depth_images: AtomicUsize::new(0) }), dense: BTreeMap::new(), images: BTreeMap::new(), planes: BTreeMap::new(), max_len: 0, notes: FeedNotes::default(), epoch: 0, replay_done: None, unpolled: Mutex::new(None) }
+        Feed { gate: Arc::new(FeedGate { seen: AtomicU64::new(0), images: AtomicUsize::new(0), depth_images: AtomicUsize::new(0) }), dense: BTreeMap::new(), dense_ranges: Vec::new(), images: BTreeMap::new(), planes: BTreeMap::new(), max_len: 0, notes: FeedNotes::default(), epoch: 0, replay_done: None, unpolled: Mutex::new(None) }
     }
 
     /// The lock-free side the submission path checks first.
@@ -517,30 +527,52 @@ impl Feed {
         }
     }
 
-    /// Follows a dense image (route C) made at guest `base`: its layers are kept in step with the game's map by `NativeImages::dense_apply` from the
-    /// events of the same log (`FeedOut::events`). `gen_before_query`: as for [`Feed::register`].
-    pub fn register_dense(&mut self, base: u64, gen_before_query: u64) {
+    /// Follows a dense image (route C) made at guest `base` whose parts lie in `ranges` (`(start, end)`: its layers, its stencil plane, its HTILE; any
+    /// order, empty ones dropped): its layers are kept in step with the game's map by `NativeImages::dense_apply` from the events of the same log
+    /// (`FeedOut::events`), and a poll hands it only the events that meet one of the ranges. `gen_before_query`: as for [`Feed::register`].
+    pub fn register_dense_planes(&mut self, base: u64, ranges: &[(u64, u64)], gen_before_query: u64) {
         if (self.images.is_empty() && self.dense.is_empty()) || gen_before_query < self.gate.seen.load(Ordering::Relaxed) {
             self.gate.seen.store(gen_before_query, Ordering::Relaxed);
         }
-        *self.dense.entry(base).or_insert(0) += 1;
-        self.store_count();
+        self.dense.entry(base).or_default().push(merged_ranges(ranges.iter().copied()));
+        self.dense_changed();
     }
 
-    /// Stops following a dense image of guest `base` (made again, or retired).
-    pub fn unregister_dense(&mut self, base: u64) {
-        if let Some(n) = self.dense.get_mut(&base) {
-            *n -= 1;
-            if *n == 0 {
+    /// [`Feed::register_dense_planes`] for an image whose ranges the caller does not know: it is handed every event (the whole address space). Only
+    /// for a caller with no image behind it (a test double); the store names the ranges.
+    pub fn register_dense(&mut self, base: u64, gen_before_query: u64) {
+        self.register_dense_planes(base, &[(0, u64::MAX)], gen_before_query);
+    }
+
+    /// Stops following a dense image of guest `base` made with `ranges` (made again, or retired): the registration with exactly these ranges goes, so
+    /// an image made again at the same base keeps its own. No such registration: nothing goes (more events than needed are handed over, never fewer).
+    pub fn unregister_dense_planes(&mut self, base: u64, ranges: &[(u64, u64)]) {
+        let ranges = merged_ranges(ranges.iter().copied());
+        if let Some(list) = self.dense.get_mut(&base) {
+            if let Some(at) = list.iter().position(|r| *r == ranges) {
+                list.remove(at);
+            }
+            if list.is_empty() {
                 self.dense.remove(&base);
             }
         }
+        self.dense_changed();
+    }
+
+    /// [`Feed::unregister_dense_planes`] for a [`Feed::register_dense`] registration.
+    pub fn unregister_dense(&mut self, base: u64) {
+        self.unregister_dense_planes(base, &[(0, u64::MAX)]);
+    }
+
+    /// The registrations changed: the union of their ranges and the gate's count are made again (once per image made or buried).
+    fn dense_changed(&mut self) {
+        self.dense_ranges = merged_ranges(self.dense.values().flatten().flatten().copied());
         self.store_count();
     }
 
     fn store_count(&self) {
-        let dense: u32 = self.dense.values().sum();
-        self.gate.images.store(self.images.len() + dense as usize, Ordering::Release);
+        let dense: usize = self.dense.values().map(Vec::len).sum();
+        self.gate.images.store(self.images.len() + dense, Ordering::Release);
     }
 
     /// Stops following an image (it was destroyed or reshaped).
@@ -610,7 +642,9 @@ impl Feed {
                     }
                 }
                 if !self.dense.is_empty() {
-                    out.events = events;
+                    // Only the changes inside a dense image's memory: an event outside every range is no work for `dense_apply`.
+                    let ranges = &self.dense_ranges;
+                    out.events = events.into_iter().filter(|e| meets_ranges(ranges, e)).collect();
                 }
                 (to, keys, ranges, true)
             }
@@ -2022,5 +2056,86 @@ pub(crate) mod tests {
         let (mut f, log, mem, mut io) = pool(7);
         log.change(slot(2).0, slot(2).1);
         assert!(f.poll(&log, &mem.answer(), &mut io).events.is_empty());
+    }
+    /// A dense image followed by its ranges is handed only the events that meet them. An event outside every dense range: no events (no work).
+    /// One inside, one that starts below and reaches in, one that spans the image: handed over. An overflowed log gives the whole space whatever the
+    /// ranges. Must change nothing: an event that meets is handed over whole and in log order; a sparse image alone gets none.
+    #[test]
+    fn a_dense_image_is_handed_only_the_events_that_meet_its_ranges() {
+        let mut f = Feed::new();
+        let (log, mem, mut io) = (Log::new(8), Mem::new(&[]), Rec::default());
+        let gate = f.gate();
+        // The image's layers, and a second plane (a stencil plane) elsewhere.
+        f.register_dense_planes(BASE, &[(BASE + SLOT, BASE + 3 * SLOT), (BASE + 8 * SLOT, BASE + 9 * SLOT)], 0);
+        // Outside every range: below, between, above, and touching an end.
+        for (s, e) in [(BASE, BASE + SLOT), (BASE + 3 * SLOT, BASE + 4 * SLOT), (BASE + 9 * SLOT, BASE + 10 * SLOT), (BASE + 5 * SLOT, BASE + 6 * SLOT)] {
+            log.change(s, e);
+        }
+        assert!(gate.moved(&log), "the gate still moves: the generation is read");
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert!(out.events.is_empty() && out.changes.is_empty() && out.refused.is_empty() && io.lists.is_empty(), "no work for an unrelated map change");
+        // Inside, reaching in from below, reaching out above, spanning the image, inside the second plane.
+        let inside = [(BASE + 2 * SLOT, BASE + 2 * SLOT + 1), (BASE, BASE + SLOT + 1), (BASE + 3 * SLOT - 1, BASE + 4 * SLOT), (BASE, BASE + 10 * SLOT), (BASE + 8 * SLOT + 5, BASE + 8 * SLOT + 6)];
+        let outside = (BASE + 4 * SLOT, BASE + 5 * SLOT);
+        for (i, &(s, e)) in inside.iter().enumerate() {
+            log.change(s, e);
+            if i == 2 {
+                log.change(outside.0, outside.1);
+            }
+        }
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        let got: Vec<(u64, u64)> = out.events.iter().map(|e| (e.start, e.end)).collect();
+        assert_eq!(got, inside.to_vec(), "every event that meets a range, in log order, and none of the others");
+        // The image let go: nothing is followed, no events.
+        f.unregister_dense_planes(BASE, &[(BASE + SLOT, BASE + 3 * SLOT), (BASE + 8 * SLOT, BASE + 9 * SLOT)]);
+        log.change(BASE + SLOT, BASE + 2 * SLOT);
+        assert!(!gate.moved(&log));
+        // An overflowed log hands over the whole address space, whatever the ranges.
+        f.register_dense_planes(BASE, &[(BASE + SLOT, BASE + 2 * SLOT)], log.gen_now.get());
+        for i in 0..12 {
+            log.change(BASE + 20 * SLOT + i, BASE + 20 * SLOT + i + 1);
+        }
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(out.events, vec![MapEvent { map_gen: log.gen_now.get(), start: 0, end: u64::MAX }]);
+        // A sparse image alone: no events kept.
+        let (mut f, log, mem, mut io) = pool(7);
+        log.change(slot(2).0, slot(2).1);
+        assert!(f.poll(&log, &mem.answer(), &mut io).events.is_empty());
+    }
+
+    /// An image made again at the same base is registered before the old one is let go: the old one's removal takes its own ranges, the new one keeps
+    /// its own. A removal that names ranges no registration has takes nothing (more events, never fewer).
+    #[test]
+    fn a_dense_image_made_again_keeps_its_own_ranges() {
+        let mut f = Feed::new();
+        let (log, mem, mut io) = (Log::new(8), Mem::new(&[]), Rec::default());
+        let (old, new) = ([(BASE, BASE + SLOT)], [(BASE + 4 * SLOT, BASE + 5 * SLOT)]);
+        f.register_dense_planes(BASE, &old, 0);
+        f.register_dense_planes(BASE, &new, 0);
+        f.unregister_dense_planes(BASE, &old);
+        log.change(BASE, BASE + 1);
+        assert!(f.poll(&log, &mem.answer(), &mut io).events.is_empty(), "the old image's memory is no longer followed");
+        log.change(BASE + 4 * SLOT, BASE + 4 * SLOT + 1);
+        assert_eq!(f.poll(&log, &mem.answer(), &mut io).events.len(), 1, "the new image's memory is");
+        f.unregister_dense_planes(BASE, &[(BASE + 9 * SLOT, BASE + 10 * SLOT)]);
+        log.change(BASE + 4 * SLOT, BASE + 4 * SLOT + 1);
+        assert_eq!(f.poll(&log, &mem.answer(), &mut io).events.len(), 1, "a removal of ranges nobody registered takes nothing");
+        f.unregister_dense_planes(BASE, &new);
+        log.change(BASE, BASE + 1);
+        assert!(!f.gate().moved(&log), "nothing is followed any more");
+    }
+
+    /// `meets_ranges` is the one test of an event against sorted, disjoint ranges: the same answer as testing every range one by one.
+    #[test]
+    fn an_event_meets_ranges_as_the_plain_test_says() {
+        let ranges = [(10u64, 20u64), (30, 31), (40, 50)];
+        for start in 0..60u64 {
+            for end in start..61 {
+                let event = MapEvent { map_gen: 1, start, end };
+                let plain = ranges.iter().any(|r| start < r.1 && r.0 < end);
+                assert_eq!(meets_ranges(&ranges, &event), plain, "event {start}..{end}");
+            }
+        }
+        assert!(!meets_ranges(&[], &MapEvent { map_gen: 1, start: 0, end: u64::MAX }));
     }
 }

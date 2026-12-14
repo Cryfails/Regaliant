@@ -617,7 +617,7 @@ impl SavedStore {
             let Some(guard) = super::compute::dispatch_seal::nonzero_comparison(&code, &plan, facts.rsrc2, *pair) else { continue };
             let specs = facts.resources.iter().copied().map(Some).collect::<Vec<_>>();
             let addresses = facts.addresses;
-            let inputs = crate::gpu::native_shader::DispatchInputEvidence {
+            let inputs = super::native_shader::DispatchInputEvidence {
                 user: &[], plan: &plan, scalar: &|_, _| None,
                 image: &|pc, resource, component| ((pc, resource, component) == (guard.pc, guard.source, 0)).then_some(0),
             };

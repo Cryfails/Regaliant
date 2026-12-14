@@ -430,7 +430,10 @@ impl LiveShared {
             match change {
                 CpuChange::Written { event, run } if run.mapping() == generation => {
                     let bytes = super::super::resolve::backing_bytes(run);
-                    let change = CpuChange::Written { event, run: providers.cpu.capture(bytes)?.run };
+                    if super::super::cpu_writes::revalidate_cpu_clip(&*providers.cpu, WriteCursor { run }, bytes).is_err() {
+                        continue;
+                    }
+                    let change = CpuChange::Written { event, run };
                     let mut images = self.lock_images();
                     if let super::StoredImages::Native(native) = &mut images.0 {
                         // A port write supplies exact bytes, but the watch

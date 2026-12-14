@@ -2354,7 +2354,7 @@ impl ComputeConsumer {
 // with) comes through `ComputeSlotSource`, which lane F's store implements next to `ComputeStore`.
 
 use super::issue::arena::RangeSet;
-use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, ImageStore, RangeMark, Surface, Unrun, Use, hole};
+use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, ImageStore, Io, RangeMark, Surface, Unrun, Use, hole};
 use crate::gpu::desc::{Tsharp, Vsharp};
 use compare::SampleUses;
 use rdna::analysis::{Plan, ResKind};
@@ -6983,7 +6983,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 let mut words = [0; 8];
                 if source.dwords.len() != words.len() { return None; }
                 for (word, prov) in words.iter_mut().zip(&source.dwords) {
-                    let Val::Known(value) = read_descriptor_word(&mut Evaluation::off(), &guest, prov, &user, code_base).ok()? else { return None };
+                    let Val::Known(value) = dispatch_seal::read_descriptor_word(&mut Evaluation::off(), &guest, prov, &user, code_base).ok()? else { return None };
                     *word = value;
                 }
                 let texture = Tsharp::decode(&words);
@@ -7007,7 +7007,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 let pin = super::resolve::pin_selected_images(cx.io.arena, &mut *cx.images, operation,
                     std::iter::once(super::resolve::ImageInput { surface, span, depth_compare: false, expected: None })).ok()?;
                 if !pin.zero { return None; }
-                let evidence = crate::gpu::native_shader::DispatchInputEvidence {
+                let evidence = super::native_shader::DispatchInputEvidence {
                     user: &[], plan: &analysed.plan, scalar: &|_, _| None,
                     image: &|pc, res, component| ((pc, res, component) == (guard.pc, guard.source, 0)).then_some(0),
                 };

@@ -5252,8 +5252,7 @@ impl LockedImages {
                 }
                 match &mut g.0 {
                     StoredImages::Native(images) => images.stage_parked_depth_comparison(io, &spec, used, access, None)?,
-                    #[cfg(test)]
-                    _ => None,
+                    StoredImages::Custom(_) => None,
                 }
             };
             if let Some(staged) = staged {
@@ -7554,8 +7553,7 @@ impl super::compute::DispatchEvidence for LiveShared {
         let g = self.lock_images();
         match &g.0 {
             StoredImages::Native(images) => images.registered_metadata_fill(range),
-            #[cfg(test)]
-            _ => false,
+            StoredImages::Custom(_) => false,
         }
     }
 

@@ -149,7 +149,7 @@ pub(crate) fn record(change: CpuChange) {
 pub(crate) fn record_port(run: crate::gpu::native_frame::resource::Backing) {
     let mut ledger = LEDGER.lock();
     let event = ledger.seq + 1;
-    ledger.record(CpuChange::Written { event, run });
+    ledger.record(CpuChange::Written { event, run: crate::gpu::native_frame::resource::Backing { watch: event, ..run } });
 }
 
 /// Capture a consistent suffix while the caller excludes resetting queries.

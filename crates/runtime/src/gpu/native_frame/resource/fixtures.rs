@@ -13,7 +13,7 @@ mod g;
 mod h;
 mod i;
 mod j;
-pub(super) mod joined;
+pub(in crate::gpu::native_frame) mod joined;
 mod k;
 mod l;
 mod m;

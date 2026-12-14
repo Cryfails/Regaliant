@@ -3831,6 +3831,11 @@ fn note_dropped_compute_write(reach: super::resource::Region) {
     }
 }
 
+/// What a partial store keeps of the bytes it does not overwrite, when the version that held them is through another view of the same bytes
+/// (another image, lifetime, format, level or buffer): the other view can meet the bytes, so the write cuts it, and what the store leaves is
+/// contents no version of THIS view speaks for. A PC engine tracks aliased memory conservatively; it does not refuse the write. The
+/// preserved part is `Content::Unknown`, so a read of it is refused by name (the same contents a store over a never-written part keeps), and
+/// the store itself runs (n20rq item 4). The same view keeps its contents exactly as before.
 fn preserved_dispatch_content(
     request: super::resource::Resource, previous: super::resource::Resource,
 ) -> Result<super::resource::Content, &'static str> {
@@ -3840,9 +3845,13 @@ fn preserved_dispatch_content(
             if id == old && surface.image == source.image && surface.aspect == source.aspect
                 && surface.format == source.format && saved.covers(&span) => Ok(Content::Native),
         (Resource::Buffer(buffer), Resource::Buffer(source)) if buffer.buffer == source.buffer => Ok(Content::Plain),
-        _ => Err("resource_alias_unproven"),
+        _ => Ok(Content::Unknown(ALIAS_VIEW_CONTENT)),
     }
 }
+
+/// The reason of the unknown contents a partial store keeps over bytes another view held (see `preserved_dispatch_content`): the name the
+/// store was refused by before, so a read that meets it is told the same thing.
+const ALIAS_VIEW_CONTENT: &str = "resource_alias_unproven";
 
 #[test]
 fn n16e_partial_output_requires_the_same_image_lifetime_and_mip() {
@@ -3864,8 +3873,14 @@ fn n16e_partial_output_requires_the_same_image_lifetime_and_mip() {
         image(id, Surface { image: vk::Image::from_raw(10), ..surface }, span),
         image(id, surface, super::issue::seam::Span { lo: 1, hi: 1, ..span }),
     ] {
-        assert_eq!(preserved_dispatch_content(target, prior), Err("resource_alias_unproven"));
+        // Another view of the same bytes (n20rq): the store is no longer refused; what it preserves is unknown contents, never native ones.
+        assert_eq!(preserved_dispatch_content(target, prior), Ok(Content::Unknown("resource_alias_unproven")));
     }
+    // A buffer through another buffer, and an image against a buffer, are other views of the bytes too.
+    let buffer = |raw| Resource::Buffer(BufRef { buffer: vk::Buffer::from_raw(raw), offset: 0, len: 16 });
+    assert_eq!(preserved_dispatch_content(buffer(1), buffer(1)), Ok(Content::Plain));
+    assert_eq!(preserved_dispatch_content(buffer(1), buffer(2)), Ok(Content::Unknown("resource_alias_unproven")));
+    assert_eq!(preserved_dispatch_content(target, buffer(1)), Ok(Content::Unknown("resource_alias_unproven")));
 }
 
 /// The cell a storage-image claim asks the image ledger to stamp: (surface, layer, the layers of the bound view). The view is what names
@@ -9364,8 +9379,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     (plan.resources[*res].read && dispatch_seal::shares_indirect_record(Some((arg_range, a)), placed.range, buffer))
                         .then_some((placed.range, buffer))
                 }).collect();
-                a = super::resolve::ordered_indirect(cx, *at, arg_range, a, &reads)
-                    .map_err(|name| Why::at(name, arg_range.base))?;
+                // The record the resolver kernel reads is a GPU read of bytes: where its check is refused only because the CPU's bytes have
+                // no version and the device reads an engine-owned copy, they are staged and copied into the copy on the command being
+                // recorded (the lane's ring), and the record is checked once more. A lane with no uploader keeps the refusal.
+                let recording = cx.io.rec.cmd();
+                a = match super::resolve::ordered_indirect(cx, *at, arg_range, a, &reads) {
+                    Err(refused) if super::resolve::cpu_bytes_answer(refused) => stage_after_refusal(refused, |f| self.gpu.upload_scope(recording, f), |up| {
+                        super::resolve::ordered_indirect_with(cx, *at, arg_range, a, &reads, Some(up))
+                    }),
+                    done => done,
+                }.map_err(|name| Why::at(name, arg_range.base))?;
                 // The resolver kernel reads the original record as storage.
                 // The ring copy is the source of the native indirect launch.
                 cx.io.rec.buffer_use(a, Use::Read);
@@ -10586,6 +10609,35 @@ fn probe_backing(arena: &dyn Arena, images: &dyn ImageStore, bytes: GuestRange) 
     }
 }
 
+/// What a skipped store with no base at all (`store_unknown`) can reach, by the cause that left it without one (n20rq item 5), as the detail
+/// of its `unbounded_blocker` line. The conservative PC answer is the one the history already gets: an unbounded blocker, which holds every
+/// GPU read until the store is bounded, because the address (or the table) the shader stores through is produced on the device or by
+/// words the registers do not prove, and the CPU cannot name a range without running the shader. An image table is the one cause whose
+/// reach is a set the code could name: the images its entries name (`prove_table_source`, one T# read for each of its entries). A
+/// destination is one range whose runs cover every byte (`resource/visibility.rs`), and a set of images is not one range, so it stays
+/// unbounded with this detail until a destination can hold a set.
+fn store_unknown_reach(why: &str) -> &'static str {
+    match why {
+        "dispatch_store_image_table" => "reach=images_its_table_names(entries_not_read)",
+        refusal::DESC_GPU_WRITTEN_STORE => "reach=any_gpu_writable_memory(descriptor_written_by_the_gpu)",
+        "dispatch_store_unproven_descriptor_input" => "reach=any_gpu_writable_memory(descriptor_words_not_proved)",
+        _ => "reach=any_gpu_writable_memory(descriptor_words_unreadable)",
+    }
+}
+
+/// One capped line per skipped store the device drops (refusal path only, 16 per run).
+#[cold]
+fn device_value_store_line(at: &At, program: u64, output: u32, kind: &str) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    if LINES.load(Relaxed) < 16 && LINES.fetch_add(1, Relaxed) < 16 {
+        crate::info!(
+            "NFRAME LIVE write_dropped_device_value site=skipped_store q{} #{} packet={:#x} program={program:016x} output={output} store={kind}",
+            at.queue, at.seq, at.packet
+        );
+    }
+}
+
 /// The text of one `unbounded_blocker` line. `output` is `u32::MAX` for a blocker that is not one store of the plan.
 fn unbounded_blocker_text(at: &At, program: u64, output: u32, store: &str, branch: &str, detail: &str, why: &str) -> String {
     let output = if output == u32::MAX { "none".to_string() } else { output.to_string() };
@@ -10605,24 +10657,85 @@ fn unbounded_blocker_line(at: &At, program: u64, output: u32, store: &str, branc
     }
 }
 
-/// `attempt` once more after `apply` when the first try meets a game map that moved (`cpu_write_mapping_changed`) or map work the image
-/// store still owes (`resource_maps_pending`; both are `resolve::map_work_owed`). The map is read on other threads while a command is
-/// recorded: the change feed may hold map changes the images have not applied, so the retake follows `apply` (`ImageStore::map_work`),
-/// as the pins do (`resolve::pin_selected_images_applying`). A second change refuses. Any other answer is returned as it is, with no
-/// retake.
-pub(super) fn retake_on_map_change<S, T>(
-    state: &mut S, mut attempt: impl FnMut(&mut S) -> Result<T, &'static str>, apply: impl FnOnce(&mut S),
-) -> Result<T, &'static str> {
-    match attempt(state) {
-        Err(why) if super::resolve::map_work_owed(why) => {
-            apply(state);
-            attempt(state)
-        }
-        done => done,
+/// What `retake_until_stable` did: how many retakes it made, and the map clock at the start and at the last look (`resolve::map_clock`,
+/// one tick for each map event the feed hands over).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Retaken {
+    pub retakes: u32,
+    pub first: u64,
+    pub last: u64,
+    /// The attempt that ended it was still refused by a moved map (the game's map was still moving when the retakes ran out).
+    pub refused: bool,
+}
+
+impl Retaken {
+    /// The map events seen from the first attempt to the last look.
+    pub(super) fn events(&self) -> u64 {
+        self.last.saturating_sub(self.first)
     }
 }
 
-/// `retake_on_map_change` for a command being recorded. `site` names the caller in the one capped line a retake prints.
+/// `attempt`, taken again after `apply` for as long as it is refused by a moved map (`owed`), until the game's map generation is the
+/// same before and after an attempt, as a PC engine re-reads a table that changed under it. The map is read on other threads while a
+/// command is recorded: the change feed may hold map changes the images have not applied, so each retake follows `apply`
+/// (`ImageStore::map_work`), as the pins do (`resolve::pin_selected_images_applying`).
+///
+/// The loop is bounded by the map events the feed has handed over, never by a fixed count: the first retake is owed to the work the feed
+/// already held when the attempt began, and each retake after it is owed to one more map event (`clock`, the map generation, ticks once
+/// for each event) seen since the first attempt began. An attempt that is refused again with no new event since the last retake is not a
+/// map that is still moving: nothing new can change its answer, so it is the answer. Any other answer is returned as it is with no
+/// retake. Cost: nothing for an attempt that is not refused; per retake one `apply` and one more attempt.
+pub(super) fn retake_until_stable<S, T>(
+    site: &'static str, state: &mut S, mut attempt: impl FnMut(&mut S) -> Result<T, &'static str>, mut apply: impl FnMut(&mut S),
+    owed: impl Fn(&'static str) -> bool, mut clock: impl FnMut() -> u64,
+) -> (Result<T, &'static str>, Retaken) {
+    let first = clock();
+    let mut tally = Retaken { retakes: 0, first, last: first, refused: false };
+    loop {
+        let result = attempt(state);
+        let Err(why) = result else { return (result, tally) };
+        if !owed(why) {
+            return (result, tally);
+        }
+        tally.last = clock();
+        if u64::from(tally.retakes) > tally.events() {
+            tally.refused = true;
+            retake_stop_line(site, &tally, why);
+            return (result, tally);
+        }
+        apply(state);
+        tally.retakes += 1;
+    }
+}
+
+/// The one capped line of a retake that ran out (refusal path only, 32 lines per run): which site, how many retakes, and the map events seen,
+/// so a map that keeps moving is named with its counts.
+#[cold]
+fn retake_stop_line(site: &str, tally: &Retaken, why: &str) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    if LINES.load(Relaxed) < 32 && LINES.fetch_add(1, Relaxed) < 32 {
+        crate::info!("{}", retake_stop_text(site, tally, why));
+    }
+}
+
+fn retake_stop_text(site: &str, tally: &Retaken, why: &str) -> String {
+    format!(
+        "NFRAME LIVE map_retake_stop site={site} retakes={} events={} first_gen={} last_gen={} why={why}",
+        tally.retakes, tally.events(), tally.first, tally.last
+    )
+}
+
+/// `retake_until_stable` for a pair of attempt and apply with no site (the tests' form), over the game's own map clock and the two names
+/// `resolve::map_work_owed` says.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn retake_on_map_change<S, T>(
+    state: &mut S, attempt: impl FnMut(&mut S) -> Result<T, &'static str>, apply: impl FnMut(&mut S),
+) -> Result<T, &'static str> {
+    retake_until_stable("map_change", state, attempt, apply, super::resolve::map_work_owed, super::resolve::map_clock).0
+}
+
+/// `retake_until_stable` for a command being recorded. `site` names the caller in the lines a retake prints.
 pub(super) fn retake_after_map_work<T>(
     cx: &mut Ctx<'_>, site: &'static str, attempt: impl FnMut(&mut Ctx<'_>) -> Result<T, &'static str>,
 ) -> Result<T, &'static str> {
@@ -10633,14 +10746,10 @@ pub(super) fn retake_after_map_work<T>(
             crate::info!("NFRAME LIVE map_retake site={site} {what}");
         }
     };
-    let result = retake_on_map_change(cx, attempt, |cx| {
+    retake_until_stable(site, cx, attempt, |cx| {
         note("applied");
         cx.images.map_work(&mut cx.io);
-    });
-    if let Err(why) = result && super::resolve::map_work_owed(why) {
-        note("refused_again");
-    }
-    result
+    }, super::resolve::map_work_owed, super::resolve::map_clock).0
 }
 
 #[cfg(test)]
@@ -10850,6 +10959,96 @@ fn n20cq_maps_pending_is_a_retake_like_a_moved_map() {
     ] {
         assert_eq!(go(1, branch, detail), (Err((branch, detail)), 1, 0), "{branch} {detail}");
     }
+}
+
+/// Item 1 (n20rq): a map that keeps moving is retaken once for each map event the feed handed over (the game's map generation ticks once
+/// for each), never a fixed count; with a quiet map it is the one retake it always was. Must change nothing: an answer that is not a moved
+/// map is final at once, and a pass makes no retake.
+#[cfg(test)]
+#[test]
+fn n20rq_a_moving_map_is_retaken_for_each_event_and_a_quiet_one_once() {
+    use std::cell::Cell;
+    #[derive(Default)]
+    struct Run { attempts: u32, applied: u32 }
+    const MOVED: &str = "cpu_write_mapping_changed";
+    // `fail` attempts are refused with `why`; `ticks` says whether each refusal is a map event (the clock ticks) or not.
+    let run = |fail: u32, ticks: bool, why: &'static str| {
+        let clock = Cell::new(7u64);
+        let mut state = Run::default();
+        let (result, tally) = retake_until_stable(
+            "test", &mut state,
+            |s| {
+                s.attempts += 1;
+                if s.attempts <= fail {
+                    if ticks { clock.set(clock.get() + 1); }
+                    Err(why)
+                } else {
+                    Ok(s.attempts)
+                }
+            },
+            |s| s.applied += 1,
+            super::resolve::map_work_owed,
+            || clock.get(),
+        );
+        (result, state.attempts, state.applied, tally)
+    };
+    // The map moves five times, each one an event: five retakes, the sixth attempt passes. No fixed count stops it.
+    let (result, attempts, applied, tally) = run(5, true, MOVED);
+    assert_eq!((result, attempts, applied), (Ok(6), 6, 5));
+    assert_eq!((tally.retakes, tally.events(), tally.refused), (5, 5, false));
+    // The map moves a hundred times: still no fixed count.
+    assert_eq!(run(100, true, MOVED).0, Ok(101));
+    // A quiet map (no new event) is the one retake it always was, and the stop names the counts.
+    let (result, attempts, applied, tally) = run(2, false, MOVED);
+    assert_eq!((result, attempts, applied), (Err(MOVED), 2, 1));
+    assert_eq!((tally.retakes, tally.events(), tally.refused, tally.first, tally.last), (1, 0, true, 7, 7));
+    assert_eq!(retake_stop_text("site", &tally, MOVED),
+        "NFRAME LIVE map_retake_stop site=site retakes=1 events=0 first_gen=7 last_gen=7 why=cpu_write_mapping_changed");
+    // The pending-work name retakes the same way.
+    assert_eq!(run(3, true, "resource_maps_pending").0, Ok(4));
+    // Must change nothing: a pass with no refusal makes no retake, and another refusal is final with no apply.
+    let (result, attempts, applied, tally) = run(0, true, MOVED);
+    assert_eq!((result, attempts, applied, tally.retakes), (Ok(1), 1, 0, 0));
+    for why in ["resource_missing_backing", "resource_alias_unproven", "dispatch_resource_input_pending"] {
+        let (result, attempts, applied, tally) = run(3, true, why);
+        assert_eq!((result, attempts, applied, tally.refused), (Err(why), 1, 0, false), "{why}");
+    }
+}
+
+/// Item 1 (n20rq), through the resolver's own clock: with the thread's map clock rising on each snapshot, `buffer_or_allocation` hands up a
+/// moved map as the retake whatever name the snapshot failed with, and the loop around it follows the events.
+#[cfg(test)]
+#[test]
+fn n20rq_the_loop_follows_the_resolvers_own_map_clock() {
+    use super::resolve::clock_override;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let ticks = Rc::new(Cell::new(0u64));
+    let moved = Rc::clone(&ticks);
+    let mut attempts = 0u32;
+    let result = clock_override::with(move || moved.get(), || {
+        retake_on_map_change(&mut attempts, |attempts| {
+            *attempts += 1;
+            if *attempts <= 4 { ticks.set(ticks.get() + 1); Err("cpu_write_mapping_changed") } else { Ok(*attempts) }
+        }, |_| {})
+    });
+    assert_eq!(result, Ok(5));
+    // Outside the closure the thread's clock is back to 0: a quiet map is one retake.
+    let mut attempts = 0u32;
+    let result = retake_on_map_change(&mut attempts, |attempts| { *attempts += 1; Err::<u32, _>("cpu_write_mapping_changed") }, |_| {});
+    assert_eq!((result, attempts), (Err("cpu_write_mapping_changed"), 2));
+}
+
+/// Item 5 (n20rq): what a store with no base can reach, by the cause that left it without one. Every cause is conservative (unbounded), and
+/// the line names which.
+#[cfg(test)]
+#[test]
+fn n20rq_a_store_with_no_base_names_what_it_can_reach() {
+    assert!(store_unknown_reach("dispatch_store_image_table").starts_with("reach=images_its_table_names"));
+    assert!(store_unknown_reach(refusal::DESC_GPU_WRITTEN_STORE).contains("written_by_the_gpu"));
+    assert!(store_unknown_reach("dispatch_store_unproven_descriptor_input").contains("words_not_proved"));
+    // Must change nothing: any other cause is the general case, still every GPU-writable byte.
+    assert!(store_unknown_reach("anything_else").starts_with("reach=any_gpu_writable_memory"));
 }
 
 /// Item 5 (n20cq): a store with no descriptor snapshot is unchanged when the whole mark is equal, or when the history proves that nothing
@@ -11167,22 +11366,32 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     settle_reach(decided, &mut moved)
                 });
                 let reach = match unsettle_reach(decided, moved) {
-                    Ok(reach) => reach,
+                    Ok(reach) => Some(reach),
+                    // A store wholly into bytes of a partially resident texture that hold no memory: the device drops it (the same rule as
+                    // `store_runs` for a dispatch that runs), so it reaches nothing and the history is given no blocker for it.
+                    Err((_, detail)) if detail == super::resolve::DEVICE_VALUE_STORE => {
+                        device_value_store_line(at, program, output as u32, kind);
+                        None
+                    }
                     Err((branch, detail)) => {
                         let moved_fields;
                         let detail = if branch == "unchanged_false_no_descriptor" {
                             moved_fields = unchanged_detail(mark, cx.io.arena.range_mark(), stable);
                             moved_fields.as_str()
+                        } else if branch == "store_unknown" {
+                            store_unknown_reach(why)
                         } else {
                             detail
                         };
                         unbounded_blocker_line(at, program, output as u32, kind, branch, detail, why);
-                        super::resource::Destination::Unbounded
+                        Some(super::resource::Destination::Unbounded)
                     }
                 };
-                blockers.push(super::resource::Blocker::Possible(super::resource::UnresolvedDestination {
-                    at: *at, output: output as u32, descriptor, reach, inputs: Arc::from([]), why,
-                }));
+                if let Some(reach) = reach {
+                    blockers.push(super::resource::Blocker::Possible(super::resource::UnresolvedDestination {
+                        at: *at, output: output as u32, descriptor, reach, inputs: Arc::from([]), why,
+                    }));
+                }
             }
             match s {
                 Store::Buffer(r) => cx.unrun.note(r),

@@ -10076,15 +10076,17 @@ fn writer_log_dispatch_bound_mips_null_views_and_launch_proofs() {
 impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamCompute<C, P, W> {
     fn note_unknown_dispatch(at: &At, cx: &mut Ctx<'_>, why: &'static str) {
         cx.unrun.raise(why);
-        if cx.unrun.is_live() && cx.io.arena.visibility().is_ok()
-            && let Err(name) = cx.images.with_history(&mut |history| {
+        if cx.unrun.is_live() && cx.io.arena.visibility().is_ok() {
+            match cx.images.with_history(&mut |history| {
                 history.block(super::resource::Blocker::Possible(super::resource::UnresolvedDestination {
                     at: *at, output: u32::MAX, descriptor: None,
                     reach: super::resource::Destination::Unbounded, inputs: Arc::from([]), why,
                 }))
-            })
-        {
-            cx.unrun.raise(name);
+            }) {
+                Err(name) => cx.unrun.raise(name),
+                // The history holds the one blocker of this command: that is its complete output list.
+                Ok(()) => cx.unrun.track_destinations(*at, 1),
+            }
         }
     }
 
@@ -10321,15 +10323,19 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     reach: super::resource::Destination::Unbounded, inputs: Arc::from([]), why,
                 }));
             }
-            if !blockers.is_empty()
-                && let Err(why) = cx.images.with_history(&mut |history| {
+            // The history must accept every possible output of this command before the book may narrow by destination:
+            // the count of blockers registered for `at` is the count the book expects (`UnrunBook::track_destinations`).
+            let outputs = blockers.len();
+            if !blockers.is_empty() {
+                match cx.images.with_history(&mut |history| {
                     for blocker in blockers.drain(..) {
                         history.block(blocker)?;
                     }
                     Ok(())
-                })
-            {
-                unknown.get_or_insert(why);
+                }) {
+                    Err(why) => { unknown.get_or_insert(why); }
+                    Ok(()) => cx.unrun.track_destinations(*at, outputs),
+                }
             }
         }
         // One command, one unknown: the first thing about it that cannot be bounded.

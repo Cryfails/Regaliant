@@ -813,6 +813,9 @@ pub fn submitted(made: &[(u64, u64, u64, bool)], seq: u64) {
 /// texture regions on them other than `except` (the caller's) are told.
 /// `who`: the caller (`mem::WW_WHO_NAMES`; statistics).
 pub fn take_written_for(base: u64, size: u64, out: &mut Vec<u64>, except: Option<u32>, who: usize) -> Option<()> {
+    if super::native_frame::selected() {
+        return super::native_frame::cpu_writes::take_written(base, size, out, who);
+    }
     let first = out.len();
     let census = super::epochcensus::on().then(super::epochcensus::begin);
     let (mut g, r, upto) = take_unlocked(base, size, out, except, who);

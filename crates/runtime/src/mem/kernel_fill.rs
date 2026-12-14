@@ -53,12 +53,23 @@ pub fn written<T: GuestFill>(into_guest: bool, len: u64, r: &io::Result<T>) -> u
     }
 }
 
-/// Notes what the operation that returned `r` wrote of `[base, base + len)` to the held-copy table (through the probe's
-/// `wwprobe::note_port_write`, which feeds `copyfresh::note_port_write` whatever the probe's switch says).
-pub fn note<T: GuestFill>(base: u64, len: u64, into_guest: bool, r: &io::Result<T>) {
+/// Exercise held-copy invalidation without a live mapping snapshot.
+#[cfg(test)]
+pub(crate) fn note<T: GuestFill>(base: u64, len: u64, into_guest: bool, r: &io::Result<T>) {
+    note_at(base, len, into_guest, r, None);
+}
+
+pub(super) fn note_at<T: GuestFill>(
+    base: u64, len: u64, into_guest: bool, r: &io::Result<T>, generation: Option<u64>,
+) {
     let n = written(into_guest, len, r);
     if n != 0 {
-        crate::gpu::native_frame::wwprobe::note_port_write(base, n);
+        use crate::gpu::native_frame::{copyfresh, wwprobe};
+        copyfresh::note_port_write(base, n);
+        if generation.is_some() {
+            super::record_cpu_port_write(base, n, generation.filter(|_| r.is_ok()));
+        }
+        wwprobe::note_port_observation(base, n);
     }
 }
 

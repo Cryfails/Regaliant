@@ -497,8 +497,9 @@ pub fn global() -> &'static Freshness {
     })
 }
 
-/// The port's own code wrote guest `[base, base + len)` (called from `wwprobe::note_port_write`, whatever the probe's switch
-/// says: the rule must not depend on a test probe).
+/// Invalidates held copies when a completed or possibly partial port write
+/// reaches guest `[base, base + len)`. The kernel fill path can also publish
+/// exact completed bytes to the allocation's write history.
 pub fn note_port_write(base: u64, len: u64) {
     global().invalidate(base, len, Event::PortWrite);
 }

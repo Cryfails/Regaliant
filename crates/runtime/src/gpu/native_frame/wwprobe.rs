@@ -1,5 +1,5 @@
 //! The write-watch probe (live plan step L2, side-session item A1, owner G280 to G282): a COUNTED probe in the first live
-//! boots, OFF by default (`DS_LIVE_WW_PROBE=1` turns it on). It is not a feature of the shipping frame path.
+//! debug boots. Set `DS_LIVE_WW_PROBE=1` to enable it in a debug executable.
 //!
 //! What it learns, for the owner's choice between a game-side streaming hook and a shipped watch (the plan marks a shipped
 //! watch NATIVE while the gate text calls per-frame watches not native; that wording is his call):
@@ -12,9 +12,8 @@
 //!   announce.
 //!
 //! Cost off: one cached bool read per flip. Cost on: per flip one pass over the imported windows (a lock, a sort-free walk of
-//! at most `WINDOWS_MAX` entries), one `mem::take_written` per run and one merge of two sorted lists. It resets the CPU's
-//! write marks of the runs it takes, which only the old core's start-up machinery (down in a native boot, `boot.rs`) also
-//! takes, so a probe boot is a native boot and nothing else reads those marks.
+//! at most `WINDOWS_MAX` entries), one `mem::take_written` per run and one merge of two sorted lists. The memory manager
+//! records the reset in the shared history before other readers can use the queried range.
 //!
 //! Strict: a take that fails is counted (`ww_take_failed`) and its pages are unknown, never zero.
 
@@ -24,8 +23,11 @@ use std::sync::OnceLock;
 /// The probe's switch (the environment variable name).
 pub const SWITCH: &str = "DS_LIVE_WW_PROBE";
 
-/// Whether the probe is on: `DS_LIVE_WW_PROBE=1`, read once.
+/// Whether the probe is on in a debug executable: `DS_LIVE_WW_PROBE=1`, read once.
 pub fn on() -> bool {
+    if !cfg!(debug_assertions) {
+        return false;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| on_from(std::env::var(SWITCH).ok().as_deref()))
 }
@@ -63,6 +65,15 @@ const PORT_MAX: usize = 1 << 16;
 pub fn note_port_write(base: u64, len: u64) {
     // The engine's own rule first, whatever the probe's switch says (`copyfresh`: event driven, one range insert).
     super::copyfresh::note_port_write(base, len);
+    if super::selected() {
+        // These callers supply a range at completion without a pre-write
+        // map snapshot. The bytes invalidate a clip but cannot publish it.
+        crate::mem::record_cpu_port_write(base, len, None);
+    }
+    note_port_observation(base, len);
+}
+
+pub(crate) fn note_port_observation(base: u64, len: u64) {
     if !on() || len == 0 {
         return;
     }

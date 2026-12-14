@@ -640,6 +640,9 @@ pub(super) struct DrawWrites {
     first: Option<(Claim, Range<usize>)>,
     pending: Vec<(Claim, Range<usize>)>,
     stores: Vec<Store>,
+    /// The bytes each held claim pins (first pin's base to last pin's end), kept while its stores are. A colour attachment's pins are the
+    /// whole resident cell, its stores only the texel bytes (`collect_stores`), so the stamp test compares against these.
+    pinned: Vec<(Claim, super::GuestRange)>,
     bindings: Option<BindingProof>,
     backing: Vec<Backing>,
     recorded: Vec<RecordedWrite>,
@@ -657,9 +660,11 @@ impl DrawWrites {
             let pieces = &self.stores[stores.clone()];
             let Some(Store { region: Region { resource: Resource::Image { surface, span, .. }, .. }, .. }) = pieces.first() else { continue };
             if (span.lo, span.hi, span.first, span.count) != (0, 0, 0, 1) { continue; }
+            // The stamp is the image's whole live cell: it is matched by what the claim pins (the full resident cell), not by its stores,
+            // which are the texel bytes only and end short of the cell wherever the cell has allocation padding.
+            let pins = self.pinned.iter().find(|(held, _)| held == claim).map(|&(_, bytes)| bytes);
             if let Some(stamp) = colors.stamps.iter().flatten().find(|stamp| stamp.surface == *surface)
-                && pieces.first().is_some_and(|piece| piece.region.bytes.base == stamp.range.base)
-                && pieces.last().is_some_and(|piece| checked_end(piece.region.bytes) == checked_end(stamp.range))
+                && pins_are_the_cell(pins, stamp.range)
             {
                 rec.write_image_stamps(*claim, stamp.home, stamp.layer)?;
             }
@@ -696,7 +701,8 @@ impl DrawWrites {
         self.backing.clear();
         let start = self.stores.len();
         // A color attachment's store is the bytes its texels occupy, never the allocation padding around them: another image's
-        // live version over the padding keeps its contents (`AliasInvalidation::resident_stores`). Anything else is the whole cell.
+        // live version over the padding keeps its contents (`AliasInvalidation::resident_stores`). Its pins are still the whole resident
+        // cell (Vulkan binds the attachment's memory whole). Anything else is the whole cell for both.
         let color = declaration.usage == Use::Color;
         let mut dropped = false;
         let result = cx.images.with_aliases(&mut |aliases| {
@@ -722,6 +728,7 @@ impl DrawWrites {
             }
             Ok(claim)
         }).inspect_err(|_| self.stores.truncate(start))?;
+        self.pinned.push((claim, pinned_bytes(&self.backing)));
         let pending = (claim, start..self.stores.len());
         if self.first.is_none() {
             self.first = Some(pending);
@@ -734,6 +741,7 @@ impl DrawWrites {
     pub(super) fn cancel(&mut self, rec: &mut dyn super::Recorder) {
         self.bindings = None;
         self.stores.clear();
+        self.pinned.clear();
         if self.first.is_none() && self.pending.is_empty() {
             return;
         }
@@ -765,6 +773,7 @@ impl DrawWrites {
                 self.first = None;
                 self.pending.clear();
                 self.stores.clear();
+                self.pinned.clear();
                 return Err(why);
             }
         };
@@ -785,6 +794,7 @@ impl DrawWrites {
             }
         }
         self.stores.clear();
+        self.pinned.clear();
         let expected_ticket = match &bindings {
             Some(BindingProof::Dynamic(ticket)) => Some(ticket),
             _ => None,
@@ -1353,18 +1363,21 @@ pub(in crate::gpu::native_frame) fn seal_color_load_fixtures() -> rdna::seal::Wi
     scope.take_sealed()
 }
 
-/// The stores of one declared write: the runs of `declaration.reach` that have memory, each as a `Store` (a colour attachment's are the bytes its
-/// texels occupy, never the allocation padding around them: another image's live version over the padding keeps its contents,
-/// `AliasInvalidation::resident_stores`; anything else is the whole cell). Returns true when the declaration made no store because the whole
-/// reach is the device's value (`AliasInvalidation::device_value`): the write is dropped, not refused. Any other declaration with no store keeps its
-/// refusal with the caller (`resource_missing_backing`). `stores` and `backing` are only appended to.
+/// The stores and the pins of one declared write. The pins (`backing`) are the runs of `declaration.reach` that have memory: the whole resident
+/// cell, padding included, for every write (a Vulkan attachment's memory is bound whole, and the claim reserves and protects what is bound).
+/// The stores are what the write publishes, one `Store` for each run: a colour attachment's are the bytes its texels occupy, never the
+/// allocation padding around them (another image's live version over the padding keeps its contents,
+/// `AliasInvalidation::resident_stores`); anything else is the whole cell. A write with no other image over its cell has the same runs for
+/// both. Returns true when the declaration made no store because the whole reach is the device's value (`AliasInvalidation::device_value`):
+/// the write is dropped, not refused. Any other declaration with no store keeps its refusal with the caller (`resource_missing_backing`).
+/// `stores` and `backing` are only appended to. A colour write walks the map twice (pins, then stores); if the map moved between the two
+/// walks the write is a retake (`cpu_write_mapping_changed`), never stores over one map and pins over another.
 fn collect_stores(
     aliases: &dyn super::super::resource::AliasInvalidation, arena: &dyn super::super::issue::seam::Arena, declaration: &WriteDeclaration,
     content: Content, color: bool, stores: &mut Vec<Store>, backing: &mut Vec<Backing>,
 ) -> Result<bool, &'static str> {
     let start = stores.len();
-    let mut piece = |region: Region, run: Backing| -> Result<(), &'static str> {
-        backing.push(run);
+    let mut push = |region: Region| {
         let overwrite = match (declaration.overwrite, region.rect) {
             (Coverage::Texels { rect, extent }, Some(piece)) => {
                 super::color_cover::write_coverage(super::super::images::Must::Rect { rect, extent }, piece, extent)
@@ -1372,17 +1385,43 @@ fn collect_stores(
             (coverage, _) => coverage,
         };
         stores.push(Store { region, overwrite, content, origin: None });
-        Ok(())
     };
     if color {
-        aliases.resident_stores(arena, declaration.reach, &mut piece)?;
+        let first = backing.len();
+        aliases.resident(arena, declaration.reach, &mut |_, run| { backing.push(run); Ok(()) })?;
+        let map = backing.get(first).map(|run| run.mark.map);
+        aliases.resident_stores(arena, declaration.reach, &mut |region, run| {
+            if map != Some(run.mark.map) {
+                return Err("cpu_write_mapping_changed");
+            }
+            push(region);
+            Ok(())
+        })?;
     } else {
-        aliases.resident(arena, declaration.reach, &mut piece)?;
+        aliases.resident(arena, declaration.reach, &mut |region, run| {
+            backing.push(run);
+            push(region);
+            Ok(())
+        })?;
     }
     if stores.len() == start {
         return aliases.device_value(arena, declaration.reach);
     }
     Ok(false)
+}
+
+/// The bytes a claim's pins span: the first pin's base to the last pin's end (an empty range when it pins nothing, which no stamp matches).
+fn pinned_bytes(pins: &[Backing]) -> super::GuestRange {
+    let (Some(first), Some(last)) = (pins.first(), pins.last()) else { return super::GuestRange { base: 0, len: 0 } };
+    let base = first.guest_range().base;
+    let end = checked_end(last.guest_range()).unwrap_or(base);
+    super::GuestRange { base, len: end.saturating_sub(base) }
+}
+
+/// Whether a claim's pins are exactly an image's live cell (a stamp's range): the stamp may be written for the claim only then.
+fn pins_are_the_cell(pins: Option<super::GuestRange>, cell: super::GuestRange) -> bool {
+    pins.is_some_and(|pins| pins.len != 0 && pins.base == cell.base
+        && matches!((checked_end(pins), checked_end(cell)), (Ok(a), Ok(b)) if a == b))
 }
 
 /// One capped line per dropped write: which image and bytes, so a run shows how often the game writes blocks it holds no memory for.
@@ -1659,6 +1698,254 @@ mod n20vx_tests {
         let (mut stores, mut backing) = (Vec::new(), Vec::new());
         assert_eq!(collect_stores(&Bare, &arena, &declaration(), Content::Native, false, &mut stores, &mut backing), Ok(false));
         assert!(stores.is_empty() && backing.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod n22k3_tests {
+    //! N22-K3: a colour attachment write pins the whole resident cell and stores only the bytes its texels occupy.
+    use super::*;
+    use ash::vk::{self, Handle};
+    use super::super::GuestRange;
+    use super::super::super::detile::{NativeLayout, SurfaceDesc};
+    use super::super::super::issue::seam::{Arena, RangeMark, fakes::OneRun};
+    use super::super::super::resource::{AliasInvalidation, Batch, Invalidation, Storage, Timeline};
+
+    /// One 4-byte-texel colour cell: the image, its surface and the cell over the whole of level 0.
+    struct Fix {
+        layout: ImageLayout,
+        cell: Region,
+        width: u32,
+        height: u32,
+    }
+
+    fn cell(width: u32, height: u32) -> Fix {
+        let native = NativeLayout::for_game(&SurfaceDesc { sw_mode: 9, format: 22, width, height, levels: 1, slices: 1, linear_pitch: None }).unwrap();
+        let base = 0x10cbaf0000;
+        let plane = GuestRange { base, len: native.slice_size };
+        let extent = vk::Extent3D { width, height, depth: 1 };
+        let (format, aspect) = (vk::Format::R32_UINT, vk::ImageAspectFlags::COLOR);
+        let layout = ImageLayout { format, aspect, extent, layers: 1, samples: 1, stride: native.slice_size, plane,
+            layout: std::sync::Arc::new(native), metadata: [].into() };
+        let surface = Surface { base, image: vk::Image::from_raw(7), view: vk::ImageView::from_raw(8), format, aspect, image_aspect: aspect, extent };
+        let id = ImageId { logical: 1, incarnation: 1 };
+        let cell = super::super::super::ranges::image_cell(id, &layout, surface, 0, 0).unwrap();
+        Fix { layout, cell, width, height }
+    }
+
+    fn run(bytes: GuestRange) -> Backing {
+        let mark = RangeMark { map: 1, touched: 0, image: 0, cp: 0, copies: 0 };
+        Backing { allocation: 1, storage: Storage::Owned { bytes, offset: 0, lifetime: 1 }, mark, watch: 0 }
+    }
+
+    /// A plan whose whole reach is one resident run. `alias`: another image's version lies over the cell, so `resident_stores` answers the
+    /// texel intervals of the layout (as `AliasPlan::resident_stores` does). Without it `resident_stores` is the trait default.
+    struct Plan<'a> {
+        alias: Option<&'a ImageLayout>,
+    }
+
+    impl AliasInvalidation for Plan<'_> {
+        fn resident(&self, _: &dyn Arena, reach: Region, visit: &mut dyn FnMut(Region, Backing) -> Result<(), &'static str>) -> Result<(), &'static str> {
+            visit(reach, run(reach.bytes))
+        }
+        fn resident_stores(&self, arena: &dyn Arena, reach: Region, visit: &mut dyn FnMut(Region, Backing) -> Result<(), &'static str>) -> Result<(), &'static str> {
+            let Some(layout) = self.alias else { return self.resident(arena, reach, visit) };
+            let mut pieces = Vec::new();
+            self.resident(arena, reach, &mut |region, backing| { pieces.push((region, backing)); Ok(()) })?;
+            match attachment_store_bytes(layout, reach)? {
+                None => for (region, backing) in pieces { visit(region, backing)?; },
+                Some(texels) => for (region, backing) in pieces {
+                    for texel in &texels {
+                        let lo = region.bytes.base.max(texel.base);
+                        let hi = (region.bytes.base + region.bytes.len).min(texel.base + texel.len);
+                        if lo < hi {
+                            let bytes = GuestRange { base: lo, len: hi - lo };
+                            visit(Region { bytes, ..region }, backing.clip(bytes)?)?;
+                        }
+                    }
+                },
+            }
+            Ok(())
+        }
+        fn cuts(&self, _: Region, _: &[Backing], _: &mut Vec<Invalidation>) -> Result<(), &'static str> { unreachable!() }
+        fn remap(&self, _: GuestRange, _: &[Backing], _: &[Backing], _: &mut Vec<Invalidation>) -> Result<(), &'static str> { unreachable!() }
+    }
+
+    fn declaration(cell: &Fix, rect: CoverRect) -> WriteDeclaration {
+        let op = Operation { at: At { queue: 0, submit: 1, packet: 1, seq: 1 }, batch: Batch { timeline: Timeline::Queue(0), value: 1 }, recording: 1, ordinal: 0 };
+        let whole = (0, 0, cell.width, cell.height);
+        let reach = Region { rect: (rect != whole).then_some(rect), ..cell.cell };
+        let overwrite = if rect == whole { Coverage::Whole } else { Coverage::Texels { rect, extent: (cell.width, cell.height) } };
+        WriteDeclaration { op, output: 0, usage: Use::Color, reach, load: Coverage::None, overwrite }
+    }
+
+    /// (result, stores, pins) of `collect_stores` for a colour write.
+    fn collect(cell: &Fix, plan: &Plan<'_>, rect: CoverRect, color: bool) -> (Result<bool, &'static str>, Vec<Store>, Vec<Backing>) {
+        let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+        let (mut stores, mut backing) = (Vec::new(), Vec::new());
+        let result = collect_stores(plan, &arena, &declaration(cell, rect), Content::Native, color, &mut stores, &mut backing);
+        (result, stores, backing)
+    }
+
+    /// Every extent: a cell that is exactly its tiles (no padding), one texel, a partial edge tile in each axis, and several tiles with an edge tile.
+    const EXTENTS: [(u32, u32); 7] = [(128, 128), (1, 1), (27, 15), (128, 127), (129, 128), (129, 129), (200, 100)];
+
+    /// Every scissor extent of a `w` by `h` target: none (the whole), the interior, the first texel, the last texel, the first row, the last column,
+    /// the last row and the first column.
+    fn scissors(w: u32, h: u32) -> Vec<CoverRect> {
+        let mut out = vec![(0, 0, w, h), (0, 0, 1, 1), (w - 1, h - 1, w, h), (0, 0, w, 1), (w - 1, 0, w, h), (0, h - 1, w, h), (0, 0, 1, h)];
+        if w > 2 && h > 2 {
+            out.push((1, 1, w - 1, h - 1));
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The bytes the texels of `rect` occupy, by the layout's own offset function.
+    fn occupied(cell: &Fix, rect: CoverRect) -> Vec<bool> {
+        let bytes = cell.cell.bytes;
+        let mut taken = vec![false; bytes.len as usize];
+        for y in rect.1..rect.3 {
+            for x in rect.0..rect.2 {
+                let at = cell.layout.plane.base + cell.layout.layout.offset(0, 0, x, y);
+                for address in at..at + 4 {
+                    taken[(address - bytes.base) as usize] = true;
+                }
+            }
+        }
+        taken
+    }
+
+    /// The pins are one run over the whole cell: no gap, no overrun, one allocation, one map. (This is what `covered_backing_over` asks of the pins.)
+    fn assert_pins_are_the_cell(cell: &Fix, pins: &[Backing], why: &str) {
+        assert_eq!(pins.len(), 1, "{why}");
+        assert_eq!(pins[0].guest_range(), cell.cell.bytes, "{why}");
+        assert_ne!(pins[0].allocation, 0, "{why}");
+        assert_eq!(pinned_bytes(pins), cell.cell.bytes, "{why}");
+    }
+
+    /// K3 (aliased): another image over the cell. For every extent and every scissor the pins are the whole cell (padding included) and the stores are
+    /// exactly the bytes the texels occupy, each inside one pin, none overlapping, each over the declared reach and rect.
+    #[test]
+    fn an_aliased_colour_write_pins_the_cell_and_stores_only_its_texels_for_every_extent_and_scissor() {
+        for (w, h) in EXTENTS {
+            let cell = cell(w, h);
+            let plan = Plan { alias: Some(&cell.layout) };
+            for rect in scissors(w, h) {
+                let why = format!("{w}x{h} scissor {rect:?}");
+                let (result, stores, pins) = collect(&cell, &plan, rect, true);
+                assert_eq!(result, Ok(false), "{why}");
+                assert_pins_are_the_cell(&cell, &pins, &why);
+                let mut seen = vec![false; cell.cell.bytes.len as usize];
+                for store in &stores {
+                    assert_eq!(store.region.rect, (rect != (0, 0, w, h)).then_some(rect), "{why}");
+                    assert_eq!(store.region.resource, cell.cell.resource, "{why}");
+                    assert_eq!(store.overwrite, Coverage::Whole, "{why}");
+                    for address in store.region.bytes.base..store.region.bytes.base + store.region.bytes.len {
+                        let byte = &mut seen[(address - cell.cell.bytes.base) as usize];
+                        assert!(!*byte, "{why}: stores overlap");
+                        *byte = true;
+                    }
+                    assert!(pins[0].clip(store.region.bytes).is_ok(), "{why}: a store outside its pin");
+                }
+                assert_eq!(seen, occupied(&cell, rect), "{why}: the stores are the texel bytes");
+            }
+        }
+    }
+
+    /// K3, the padding case by name: a partial edge tile leaves allocation padding, which the pins hold and the stores do not; a cell that is
+    /// exactly its tiles has none, so its one store is the whole cell.
+    #[test]
+    fn a_partial_edge_tile_leaves_padding_in_the_pins_and_out_of_the_stores() {
+        let total = |stores: &[Store]| stores.iter().map(|store| store.region.bytes.len).sum::<u64>();
+        let cell_27 = cell(27, 15);
+        let (_, stores, pins) = collect(&cell_27, &Plan { alias: Some(&cell_27.layout) }, (0, 0, 27, 15), true);
+        assert_pins_are_the_cell(&cell_27, &pins, "27x15");
+        assert_eq!(total(&stores), 27 * 15 * 4);
+        assert!(total(&stores) < cell_27.cell.bytes.len);
+        let exact = cell(128, 128);
+        let (_, stores, pins) = collect(&exact, &Plan { alias: Some(&exact.layout) }, (0, 0, 128, 128), true);
+        assert_pins_are_the_cell(&exact, &pins, "128x128");
+        assert_eq!((stores.len(), total(&stores)), (1, exact.cell.bytes.len));
+    }
+
+    /// Must change nothing: with no other image over the cell (`resident_stores` is `resident`), a colour write has the stores and the pins it
+    /// had before, which are those of a write that is not a colour write: the one resident run, as store and as pin.
+    #[test]
+    fn a_colour_write_with_no_alias_has_the_stores_and_pins_it_had() {
+        for (w, h) in EXTENTS {
+            let cell = cell(w, h);
+            for rect in scissors(w, h) {
+                let why = format!("{w}x{h} scissor {rect:?}");
+                let (result, stores, pins) = collect(&cell, &Plan { alias: None }, rect, true);
+                let (result_plain, stores_plain, pins_plain) = collect(&cell, &Plan { alias: None }, rect, false);
+                assert_eq!((result, result_plain), (Ok(false), Ok(false)), "{why}");
+                assert_eq!(pins, pins_plain, "{why}");
+                assert_pins_are_the_cell(&cell, &pins, &why);
+                assert_eq!(stores.len(), 1, "{why}");
+                assert_eq!(stores.len(), stores_plain.len(), "{why}");
+                for (a, b) in stores.iter().zip(&stores_plain) {
+                    assert_eq!((a.region.bytes, a.region.rect, a.overwrite), (b.region.bytes, b.region.rect, b.overwrite), "{why}");
+                }
+                assert_eq!(stores[0].region.bytes, cell.cell.bytes, "{why}");
+            }
+        }
+    }
+
+    /// A map that moved between the pin walk and the store walk is a retake, never stores over one map and pins over another.
+    #[test]
+    fn a_map_that_moves_between_the_pin_walk_and_the_store_walk_is_a_retake() {
+        struct Moving(Cell2);
+        type Cell2 = std::cell::Cell<u64>;
+        impl AliasInvalidation for Moving {
+            fn resident(&self, _: &dyn Arena, reach: Region, visit: &mut dyn FnMut(Region, Backing) -> Result<(), &'static str>) -> Result<(), &'static str> {
+                self.0.set(self.0.get() + 1);
+                let mut backing = run(reach.bytes);
+                backing.mark.map = self.0.get();
+                visit(reach, backing)
+            }
+            fn cuts(&self, _: Region, _: &[Backing], _: &mut Vec<Invalidation>) -> Result<(), &'static str> { unreachable!() }
+            fn remap(&self, _: GuestRange, _: &[Backing], _: &[Backing], _: &mut Vec<Invalidation>) -> Result<(), &'static str> { unreachable!() }
+        }
+        let cell = cell(27, 15);
+        let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+        let (mut stores, mut backing) = (Vec::new(), Vec::new());
+        let moved = collect_stores(&Moving(Cell2::new(0)), &arena, &declaration(&cell, (0, 0, 27, 15)), Content::Native, true, &mut stores, &mut backing);
+        assert_eq!(moved, Err("cpu_write_mapping_changed"));
+        // A write that is not a colour write walks once and never meets the check.
+        let (mut stores, mut backing) = (Vec::new(), Vec::new());
+        assert_eq!(collect_stores(&Moving(Cell2::new(0)), &arena, &declaration(&cell, (0, 0, 27, 15)), Content::Native, false, &mut stores, &mut backing), Ok(false));
+        assert_eq!((stores.len(), backing.len()), (1, 1));
+    }
+
+    /// The stamp is the image's live cell. It is written for a claim whose pins are exactly that cell, even when its stores (texels only) end
+    /// short of it; it is not written for a claim whose pins stop short (a device-value gap) or that pins nothing.
+    #[test]
+    fn the_stamp_is_matched_by_the_pins_not_by_the_texel_stores() {
+        let cell = cell(27, 15);
+        let plan = Plan { alias: Some(&cell.layout) };
+        let (_, stores, pins) = collect(&cell, &plan, (0, 0, 27, 15), true);
+        let stamp = cell.cell.bytes;
+        let first = stores.first().unwrap().region.bytes;
+        let last = stores.last().unwrap().region.bytes;
+        // What the old test compared: the first and last texel store. It misses the cell wherever the cell has padding at an end.
+        assert!(first.base != stamp.base || checked_end(last) != checked_end(stamp), "the texel stores do not span the cell");
+        assert!(pins_are_the_cell(Some(pinned_bytes(&pins)), stamp));
+        assert!(!pins_are_the_cell(None, stamp));
+        assert!(!pins_are_the_cell(Some(GuestRange { base: stamp.base, len: stamp.len - 1 }), stamp));
+        assert!(!pins_are_the_cell(Some(GuestRange { base: stamp.base + 1, len: stamp.len - 1 }), stamp));
+        assert!(!pins_are_the_cell(Some(pinned_bytes(&[])), stamp));
+    }
+
+    /// Several runs span from the first run's base to the last run's end, whatever lies between (as the stores' first and last did).
+    #[test]
+    fn the_pinned_bytes_span_the_first_pin_to_the_last() {
+        let a = run(GuestRange { base: 0x1000, len: 0x1000 });
+        let b = run(GuestRange { base: 0x2000, len: 0x3000 });
+        assert_eq!(pinned_bytes(&[a, b]), GuestRange { base: 0x1000, len: 0x4000 });
+        assert_eq!(pinned_bytes(&[b]), GuestRange { base: 0x2000, len: 0x3000 });
+        assert_eq!(pinned_bytes(&[]).len, 0);
     }
 }
 

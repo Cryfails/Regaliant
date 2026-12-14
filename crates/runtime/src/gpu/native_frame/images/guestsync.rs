@@ -592,11 +592,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         !index.aux[first..].iter().take_while(|&&(a, ..)| a < end).any(|&(_, b, ..)| r.base < b)
     }
 
-    /// G487 carry (live): the store's `stand.carry` is set and no stand-in is on (the test `display_source` makes). A missing proof of what a buffer reader
-    /// meets is then a count, not a refusal.
-    fn carrying(&self) -> bool {
-        self.stand.carry && !self.stand.on
-    }
+    // G487 carry: `carrying()` (images/create.rs) is the one source of the fact.
 
     /// Whether the game's own ordered buffer writes (receipted fills) cover the metadata bytes `[lo, hi)` (`lo < hi`): the arena then holds the
     /// memory's keys, which an image clear cannot supply.

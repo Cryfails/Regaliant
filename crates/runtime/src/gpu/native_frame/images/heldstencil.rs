@@ -60,7 +60,37 @@ pub(in crate::gpu::native_frame::images) enum StencilServe {
     Msaa(Option<&'static str>, crate::gpu::native_frame::detile::MsaaLayout),
 }
 
+/// Unit N20-DC3, fixlist L13c: the draw-per-bit fallback of a multisample stencil plane a device has no copy route for (`msaaroute::stencil_route_for` refused: the device
+/// offers neither the depth-to-colour copy nor a storage multisample image). Vulkan has no buffer copy into a multisampled image (VUID-vkCmdCopyBufferToImage-dstImage-07973) and a
+/// stencil aspect has no storage use, but a draw writes it: with the stencil test enabled, `compareOp ALWAYS`, `passOp REPLACE`, reference `0xFF` and a `writeMask` of one bit,
+/// a draw writes that bit of every covered sample (Vulkan, "Stencil Test": `writeMask` selects the bits `passOp` writes), and the pixel stage discards the samples whose source bit is
+/// 0 (the source plane staged as an `R8_UINT` image, read per sample with sample-rate shading). Eight passes cover the eight bits once each, after the aspect is cleared to 0. The
+/// pixel stage's bit module and the draw's state belong to lane PS2 (`crates/rdna`, `direct/store`); this file keeps the plan and the call.
+pub(in crate::gpu::native_frame::images) const STENCIL_BIT_DRAWS_UNBUILT: &str = "image_msaa_stencil_bit_draws_unbuilt";
+
+/// One pass of the draw-per-bit fallback: the bit of the source the pixel stage keeps, the stencil `writeMask` of the pass and the `reference` it writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) struct StencilBitPass {
+    pub bit: u32,
+    pub write_mask: u32,
+    pub reference: u32,
+}
+
+/// The eight passes, lowest bit first. Pure.
+pub(in crate::gpu::native_frame::images) fn stencil_bit_passes() -> [StencilBitPass; 8] {
+    std::array::from_fn(|i| StencilBitPass { bit: i as u32, write_mask: 1 << i, reference: 0xFF })
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// The fallback of a multisample stencil plane with no device route: the plane's bytes by eight draws, one for each bit (`stencil_bit_passes`). The hook of the pixel stage's
+    /// bit module (lane PS2, not merged into this build): without it the answer is the route's own refusal `no_route`, as before, so nothing changes until it is wired. The call
+    /// is made from both serve sites (`serve_never_held_stencil`, `serve_newer_slot_stencil`) with the plane's layout, so the module needs no other change to them.
+    pub(in crate::gpu::native_frame::images) fn serve_stencil_bit_draws(&mut self, io: &mut Io<'_>, base: u64, plane_base: u64,
+        ms: &crate::gpu::native_frame::detile::MsaaLayout, no_route: &'static str) -> Result<u64, &'static str> {
+        let _ = (io, base, plane_base, ms);
+        Err(no_route)
+    }
+
     /// Whether the stencil plane of the depth image `e` held at `base` holds nothing the engine wrote and no skipped writer may have changed in the
     /// memory, so the arena's bytes are the plane's contents. See the module text for the per-aspect ledger. Pure; cost: one `stencil_level_mask`
     /// and two range lookups.
@@ -142,7 +172,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let bytes = match serve {
             StencilServe::Plain(layout) | StencilServe::Tiled(layout) => self.serve_stencil_copy(io, base, plane_base, &layout)?,
             StencilServe::Msaa(None, ms) => self.serve_stencil_msaa(io, base, plane_base, &ms)?,
-            StencilServe::Msaa(Some(why), _) => return Err(why),
+            // No device route of the copy: the draw-per-bit fallback (`serve_stencil_bit_draws`; it answers the route's own refusal until the pixel stage's bit module is merged).
+            StencilServe::Msaa(Some(why), ms) => self.serve_stencil_bit_draws(io, base, plane_base, &ms, why)?,
         };
         self.note_stencil_copy(base, stamp, ownership_stamp);
         self.refills.refill.stencil.remove(&plane_base);
@@ -238,5 +269,28 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.msaa_store_stencil_layers(io, base, &fills)?;
         self.refills.refill.counts[1] += u64::from(layers);
         Ok(staged)
+    }
+}
+
+#[cfg(test)]
+mod bit_pass_tests {
+    use super::*;
+
+    /// The eight passes name each bit of the byte once, in order, with disjoint one-bit write masks that together are the whole byte and a reference that sets every bit
+    /// a pass may write.
+    #[test]
+    fn the_bit_passes_cover_the_byte_once() {
+        let passes = stencil_bit_passes();
+        assert_eq!(passes.iter().map(|p| p.bit).collect::<Vec<_>>(), (0..8).collect::<Vec<_>>());
+        let mut seen = 0u32;
+        for p in passes {
+            assert_eq!(p.write_mask.count_ones(), 1);
+            assert_eq!(p.write_mask, 1 << p.bit);
+            assert_eq!(seen & p.write_mask, 0, "the masks are disjoint");
+            seen |= p.write_mask;
+            assert_eq!(p.reference & p.write_mask, p.write_mask, "a pass writes its bit set");
+        }
+        assert_eq!(seen, 0xFF);
+        assert_ne!(STENCIL_BIT_DRAWS_UNBUILT, "");
     }
 }

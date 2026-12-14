@@ -6449,6 +6449,114 @@ pub fn class_route(slot: ResSpec, have: ResSpec, atomic: Option<NumClass>, forma
     }
 }
 
+/// Unit N20-DC3: the form the store serves a plain image from where the program's spec differs from the T#'s and the engine makes the image the program declares
+/// (`ViewForm::Shadow`: a volume read as 2D or as a 2D array, a copy of its slices; `ViewForm::Class`: a 32-bit atomic through a view of the same image in the atomic's class),
+/// or the name of what stays refused. `view_built` is that a view of the declared dimension answers (`plain_image_view`: no class route is asked then), `written` that the
+/// resource is stored to or atomically updated, `mips` the per-level storage binding. Pure.
+/// * A volume read: `Some(Shadow(dim))`. A volume written (a store, an atomic, a per-level storage view): `volume_shadow_write_unbuilt` (the shadow's write-back and the
+///   ledger of writes through an image the store does not own are not built).
+/// * An atomic class view: `Some(Class(R32_UINT or R32_SINT))`; per-level: `class_view_mips_unbuilt`.
+/// * A filtered sample of an integer T# stays `class_view_unbuilt` (it needs the shader store's form of the T#'s class, with a NEAREST filter: lane PS2).
+/// * Everything else: `None` (the dispatch binds as it did).
+pub fn served_form(volume: Option<ImageDim>, class: ClassRoute, view_built: bool, written: bool, mips: bool) -> Result<Option<super::issue::seam::ViewForm>, &'static str> {
+    use super::issue::seam::ViewForm;
+    if let Some(dim) = volume {
+        return if written || mips { Err("volume_shadow_write_unbuilt") } else { Ok(Some(ViewForm::Shadow(dim))) };
+    }
+    if view_built {
+        return Ok(None);
+    }
+    match class {
+        ClassRoute::None => Ok(None),
+        ClassRoute::AtomicView(_) if mips => Err("class_view_mips_unbuilt"),
+        ClassRoute::AtomicView(format) => Ok(Some(ViewForm::Class(format))),
+        ClassRoute::FilteredInteger(_) => Err("class_view_unbuilt"),
+    }
+}
+
+/// Unit N20-DC3, item 5 (G398): `class_route` over EVERY T# format the store admits, against an oracle of the rule from the facts alone (the class of the T#'s format, the code's atomic
+/// class, the format's size). Every pair of (stored class, atomic class) is asked for each. The invariants every route must keep: an atomic view only on a 32-bit one-channel
+/// format, in the atomic's own class and a format of the T#'s compatibility class (a legal `MUTABLE_FORMAT` view); a filtered integer only for a float program on an integer T#
+/// with no atomic. Must change nothing: the same class, and a program of no one class, are never a route, for any format. Coverage: formats with no admitted image encoding are
+/// skipped by name (`image_num_class` refuses them before a bind); the three 32-bit one-channel formats are all met.
+#[cfg(test)]
+#[test]
+fn class_route_over_every_t_sharp_format_keeps_the_rules_of_the_routes() {
+    use ImageDim::*;
+    let r32 = |f: Option<vk::Format>| f.is_some_and(|f| matches!(f, vk::Format::R32_SFLOAT | vk::Format::R32_UINT | vk::Format::R32_SINT));
+    let classes = [NumClass::Float, NumClass::Uint, NumClass::Sint, NumClass::Any];
+    let (mut met, mut skipped) = (0u32, 0u32);
+    let mut r32_formats = std::collections::BTreeSet::new();
+    for id in 0u16..512 {
+        let Ok(held) = image_num_class(id) else { skipped += 1; continue };
+        let format = super::images::vkformat::kind_format(id);
+        met += 1;
+        if r32(format) {
+            r32_formats.insert(format.map(|f| f.as_raw()));
+        }
+        let have = ResSpec::Image { dim: D2, class: held, depth: false };
+        for wanted in classes {
+            for atomic in [None, Some(NumClass::Uint), Some(NumClass::Sint)] {
+                let slot = ResSpec::Image { dim: D2, class: wanted, depth: false };
+                let got = class_route(slot, have, atomic, format);
+                let integer_held = matches!(held, NumClass::Uint | NumClass::Sint);
+                let expected = if wanted == held || wanted == NumClass::Any {
+                    ClassRoute::None
+                } else if matches!(wanted, NumClass::Uint | NumClass::Sint) {
+                    match atomic {
+                        Some(c) if c == wanted && r32(format) => ClassRoute::AtomicView(if wanted == NumClass::Uint { vk::Format::R32_UINT } else { vk::Format::R32_SINT }),
+                        _ => ClassRoute::None,
+                    }
+                } else if atomic.is_none() && integer_held {
+                    ClassRoute::FilteredInteger(held)
+                } else {
+                    ClassRoute::None
+                };
+                assert_eq!(got, expected, "T# format {id} ({format:?}) held {held:?}, program {wanted:?}, atomic {atomic:?}");
+                if let ClassRoute::AtomicView(to) = got {
+                    assert!(super::images::format_table::view_compatible(format.unwrap(), to), "{id}: the view format is of the T#'s compatibility class");
+                }
+                // Another dimension or another depth flag is never a class route (the pair is a different spec, not a class).
+                let other = ResSpec::Image { dim: D2Array, class: wanted, depth: false };
+                assert_eq!(class_route(other, have, atomic, format), ClassRoute::None, "{id}: dimension");
+                let depth = ResSpec::Image { dim: D2, class: wanted, depth: true };
+                assert_eq!(class_route(depth, have, atomic, format), ClassRoute::None, "{id}: depth flag");
+            }
+        }
+    }
+    assert!(met > 0 && skipped < 512, "the table is walked: {met} met, {skipped} skipped");
+    assert_eq!(r32_formats.len(), 3, "R32 float, uint and sint all appear among the T# formats: {r32_formats:?}");
+}
+
+/// Unit N20-DC3: `served_form`, every case. A volume read is a shadow of the declared dimension; a volume written, and any per-level storage binding of one, keeps its named
+/// refusal; an atomic class view is the class form, per-level refused by name; a filtered integer stays `class_view_unbuilt`. Must change nothing: no volume, no class route, and
+/// a dimension a view answers (the class route is not asked then) are `None`, for every written and mips value.
+#[cfg(test)]
+#[test]
+fn served_form_names_each_route_and_changes_nothing_otherwise() {
+    use super::issue::seam::ViewForm;
+    for dim in [ImageDim::D2, ImageDim::D2Array] {
+        assert_eq!(served_form(Some(dim), ClassRoute::None, false, false, false), Ok(Some(ViewForm::Shadow(dim))));
+        assert_eq!(served_form(Some(dim), ClassRoute::None, false, true, false), Err("volume_shadow_write_unbuilt"));
+        assert_eq!(served_form(Some(dim), ClassRoute::None, false, false, true), Err("volume_shadow_write_unbuilt"));
+    }
+    for (c, f) in [(NumClass::Uint, vk::Format::R32_UINT), (NumClass::Sint, vk::Format::R32_SINT)] {
+        let _ = c;
+        assert_eq!(served_form(None, ClassRoute::AtomicView(f), false, true, false), Ok(Some(ViewForm::Class(f))));
+        assert_eq!(served_form(None, ClassRoute::AtomicView(f), false, true, true), Err("class_view_mips_unbuilt"));
+        // A view of the declared dimension answers: no class route is asked.
+        assert_eq!(served_form(None, ClassRoute::AtomicView(f), true, true, false), Ok(None));
+    }
+    assert_eq!(served_form(None, ClassRoute::FilteredInteger(NumClass::Uint), false, false, false), Err("class_view_unbuilt"));
+    assert_eq!(served_form(None, ClassRoute::FilteredInteger(NumClass::Sint), true, false, false), Ok(None));
+    for written in [false, true] {
+        for mips in [false, true] {
+            assert_eq!(served_form(None, ClassRoute::None, false, written, mips), Ok(None));
+            assert_eq!(served_form(None, ClassRoute::None, true, written, mips), Ok(None));
+        }
+    }
+}
+
 /// What a plain image resource's fit and view decide at the bind (the `match fit` of `run_observation`, lifted so every `PlainFit` by mips by carry is a test).
 #[derive(Debug, PartialEq, Eq)]
 pub struct PlainBind {
@@ -8953,18 +9061,23 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             None => None,
                         }
                     } else { None };
+                    // Unit N20-DC3: the engine's own image of the declared type (`ViewForm::Shadow`, a volume read as 2D or as a 2D array) or the view of another class
+                    // of the same image (`ViewForm::Class`, a 32-bit atomic): `images/shadow.rs` serves them from `texture_used`; the dispatch counts each as unproven.
+                    let mut served: Option<super::issue::seam::ViewForm> = None;
                     if carry && fit == PlainFit::No {
                         // (A per-level storage binding makes one view for each level: each is one level.)
                         let levels = if slot.mips { 1 } else { t.last_level.saturating_sub(t.base_level) + 1 };
-                        if volume_shadow_needed(slot.spec, want, stored, levels, &offer).is_some() {
-                            return Err(Why::named(refusal::SPEC_DIFFERS, "volume_shadow_unbuilt", t.base));
-                        }
+                        let volume = volume_shadow_needed(slot.spec, want, stored, levels, &offer);
                         let atomic = analysed.mimg.get(&i).and_then(|f| f.atomic);
-                        if view.is_none() && class_route(slot.spec, want, atomic, super::images::vkformat::kind_format(t.format)) != ClassRoute::None {
-                            return Err(Why::named(refusal::SPEC_DIFFERS, "class_view_unbuilt", t.base));
-                        }
+                        let class = class_route(slot.spec, want, atomic, super::images::vkformat::kind_format(t.format));
+                        served = served_form(volume, class, view.is_some(), stored || res.written, slot.mips)
+                            .map_err(|name| Why::named(refusal::SPEC_DIFFERS, name, t.base))?;
                     }
-                    match plain_fit_bind(fit, slot.mips, carry, view, view_owed) {
+                    let bind = match served {
+                        Some(_) => Ok(PlainBind { array_form: false, form: None, taints: vec![refusal::SPEC_DIFFERS] }),
+                        None => plain_fit_bind(fit, slot.mips, carry, view, view_owed),
+                    };
+                    match bind {
                         Ok(bind) => {
                             for name in bind.taints {
                                 taints.push((name, t.base, Vec::new()));
@@ -9083,8 +9196,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                         // The contents are an input only when the code reads texels (`reads_texels_of`): a size query reads none.
                         let reads_contents = dispatch_seal::reads_texels_of(res, &analysed.image_uses.get(i).copied().unwrap_or_default());
-                        let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, res.written, reads_contents, volume_cell.filter(|(index, _)| *index == i).map(|(_, cell)| cell), uses, run_all, &mut grown, &bound, &mut unrun_read, &mut read_roots, &mut taints, watch)?;
-                        if pin_image_inputs && reads_contents && !surface.is_null() && !super::images::is_null_stand_in(t.base) {
+                        let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, res.written, reads_contents, volume_cell.filter(|(index, _)| *index == i).map(|(_, cell)| cell), served.map_or(uses, |form| uses.with_form(form)), run_all, &mut grown, &bound, &mut unrun_read, &mut read_roots, &mut taints, watch)?;
+                        // (A shadow is no image of the store's: the read is pinned by its own T#'s image only where there is none, so a served form pins nothing.)
+                        if pin_image_inputs && reads_contents && served.is_none() && !surface.is_null() && !super::images::is_null_stand_in(t.base) {
                             let (lo, hi) = if res.written {
                                 let level = super::images::view_base_level(&t);
                                 (level, level)

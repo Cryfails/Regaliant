@@ -823,3 +823,54 @@ mod n20vx_tests {
         }
     }
 }
+
+/// Unit N20-DC3 (fixlist L13d): the formats an image of a 32-bit one-channel format is made viewable in, so a 32-bit atomic in another number class (`compute::class_route`,
+/// `ClassRoute::AtomicView`) is a view of the same image. Vulkan: an image created with `MUTABLE_FORMAT` and a `VkImageFormatListCreateInfo` can be viewed in any listed
+/// format that is compatible with its own (VkImageViewCreateInfo valid usage; the format list keeps the driver's compression); R32_SFLOAT, R32_UINT and R32_SINT are one
+/// size-compatible class, and R32_UINT and R32_SINT carry STORAGE_IMAGE_ATOMIC in Vulkan's required format tables. None for every other format (no flag, no list: the image is
+/// made as it was). Pure.
+pub(in crate::gpu::native_frame::images) fn class_format_list(format: vk::Format) -> Option<[vk::Format; 3]> {
+    matches!(format, vk::Format::R32_SFLOAT | vk::Format::R32_UINT | vk::Format::R32_SINT)
+        .then_some([vk::Format::R32_SFLOAT, vk::Format::R32_UINT, vk::Format::R32_SINT])
+}
+
+/// The create flags an image of `format` made viewable in its class takes: `MUTABLE_FORMAT` where `class_format_list` names one, else none. Pure.
+pub(in crate::gpu::native_frame::images) fn class_create_flags(format: vk::Format) -> vk::ImageCreateFlags {
+    if class_format_list(format).is_some() { vk::ImageCreateFlags::MUTABLE_FORMAT } else { vk::ImageCreateFlags::empty() }
+}
+
+/// Whether an image made as `image` with the format list `listed` (None: no list, no `MUTABLE_FORMAT`) can be viewed as `view`: the same format, or a listed format of the
+/// image's compatibility class (the rule `view_in_with` asks, `images/shadow.rs` relies on). Pure.
+pub(in crate::gpu::native_frame::images) fn class_view_declared(image: vk::Format, listed: Option<&[vk::Format]>, view: vk::Format) -> bool {
+    view == image || listed.is_some_and(|l| l.contains(&view) && l.contains(&image) && format_table::view_compatible(image, view))
+}
+
+#[cfg(test)]
+mod class_list_tests {
+    use super::*;
+    use vk::Format as F;
+
+    /// The three 32-bit one-channel formats list each other and are the only formats with a list; every listed pair is a legal view of the other. Must change nothing: every other
+    /// colour format (a 16-bit one, a two-channel 32-bit one, an sRGB pair, depth) has no list and no flag.
+    #[test]
+    fn the_32_bit_one_channel_formats_are_viewable_in_each_other_and_no_other_format_is() {
+        let r32 = [F::R32_SFLOAT, F::R32_UINT, F::R32_SINT];
+        for f in r32 {
+            let list = class_format_list(f).expect("listed");
+            assert_eq!(list, r32);
+            assert_eq!(class_create_flags(f), vk::ImageCreateFlags::MUTABLE_FORMAT);
+            for v in r32 {
+                assert!(class_view_declared(f, Some(&list), v), "{f:?} as {v:?}");
+                assert!(!class_view_declared(f, None, v) || v == f, "an image with no list is viewed as its own format only");
+            }
+        }
+        for f in [F::R16_UINT, F::R16_SFLOAT, F::R32G32_SFLOAT, F::R8G8B8A8_UNORM, F::R8G8B8A8_SRGB, F::R32G32B32A32_UINT, F::D32_SFLOAT, F::UNDEFINED] {
+            assert_eq!(class_format_list(f), None, "{f:?}");
+            assert_eq!(class_create_flags(f), vk::ImageCreateFlags::empty(), "{f:?}");
+            assert!(class_view_declared(f, None, f));
+            assert!(!class_view_declared(f, Some(&r32), F::R32_UINT) || f == F::R32_UINT, "{f:?}: a format outside the list is no view of it");
+        }
+        // A listed format of another size class is no view (a made-up list).
+        assert!(!class_view_declared(F::R32_UINT, Some(&[F::R32_UINT, F::R16_UINT]), F::R16_UINT));
+    }
+}

@@ -4381,6 +4381,29 @@ fn nest_trace() -> bool {
 /// joins would nest as deep as it is long).
 const MAX_NEST: u32 = 24;
 
+/// `RDNA_NEST_UPTO=<n>` (diagnosis): only the first n nodes with dominated blocks nest.
+fn nest_upto_take(has_kids: bool) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    static USED: AtomicU64 = AtomicU64::new(0);
+    match *N.get_or_init(|| std::env::var("RDNA_NEST_UPTO").ok().and_then(|v| v.trim().parse().ok())) {
+        Some(n) if has_kids => {
+            let i = USED.fetch_add(1, Ordering::Relaxed);
+            if std::env::var("RDNA_NEST_UPTO_SAY").is_ok() && i + 1 == n {
+                eprintln!("nest-upto: node {i} nested last");
+            }
+            i < n
+        }
+        _ => true,
+    }
+}
+
+/// `MAX_NEST`, or `RDNA_MAX_NEST=<n>` (diagnosis: AMD's compiler and the nesting depth).
+fn max_nest() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("RDNA_MAX_NEST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(MAX_NEST))
+}
+
 /// Blocks `lo..hi` of `starts` (`Spec::dom_nest`), each emitted inside the
 /// guarded region of its immediate dominator over the range's forward edges
 /// (back edges end a pass; exits leave it): a block can run in a pass only
@@ -4531,7 +4554,7 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
         }
         let s = node.start;
         let end = starts.get(node.lo + 1).copied().unwrap_or(u32::MAX);
-        let nested = depth < MAX_NEST;
+        let nested = depth < max_nest() && nest_upto_take(!g.kids[k].is_empty());
         if certain {
             emit_block_body(tr, code, s, end)?;
             if nested && !g.kids[k].is_empty() {
@@ -4756,7 +4779,24 @@ fn per_half(ins: &Inst) -> bool {
 /// from: `native-compile --inspect <hash> --lines`.)
 pub static DEBUG_LINES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// `RDNA_SKIP_FILE=<file>` (diagnosis: reducing a program a driver's compiler fails on): the
+/// instructions at the listed addresses (hex, one a line) are left out, branches and the program's
+/// end kept, so the control flow stays as it is.
+fn skipped(ins: &Inst) -> bool {
+    static SET: std::sync::OnceLock<Option<crate::HashSet<u32>>> = std::sync::OnceLock::new();
+    let Some(set) = SET.get_or_init(|| {
+        let t = std::fs::read_to_string(std::env::var_os("RDNA_SKIP_FILE")?).ok()?;
+        Some(t.lines().filter_map(|l| u32::from_str_radix(l.trim().trim_start_matches("0x"), 16).ok()).collect())
+    }) else {
+        return false;
+    };
+    set.contains(&ins.pc) && ins.branch_target().is_none() && !ins.is_endpgm()
+}
+
 fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
+    if skipped(ins) {
+        return Ok(());
+    }
     if tr.w2 && tr.halves == 2 && !tr.half_fixed && per_half(ins) {
         // (The hardware reads an instruction's operands before it writes its results: the low
         // half's SGPR writes, a compare's VCC word or a carry's, are held until the high half has

@@ -488,11 +488,14 @@ pub(crate) fn play_frame(e: &dyn Engine, plan: &FeedPlan, versions: &[CpuVer], f
         if due {
             for &v in &plan.due[k] {
                 let ver = &versions[v];
-                if !e.write(ver.page, &ver.bytes) {
+                // A watched host stores each version itself: a page both the CPU and the GPU wrote takes only the bytes
+                // the recording proves (never the whole page over a native write), every other page the whole page.
+                let stored = match host.filter(|h| h.watching_versions()) {
+                    Some(h) => h.install_version(ver, versions[..v].last(), |a, b| e.write(a, b)),
+                    None => e.write(ver.page, &ver.bytes),
+                };
+                if !stored {
                     return Err(stop(STOP_CPUV_UNWRITABLE, format!("page {:#x} version of submissions {}..={} lies in no mapped block", ver.page, ver.first_sub, ver.last_sub)));
-                }
-                if let Some(h) = host && h.watching_versions() {
-                    h.installed(ver, versions[..v].last());
                 }
             }
         }

@@ -601,6 +601,8 @@ impl ReplayHost {
     }
 
     /// Called only after the player stored all bytes, before the first applicable intake.
+    /// (The player stores through `install_version`; this is the record alone, for the tests.)
+    #[cfg(test)]
     pub(super) fn installed(&self, v: &CpuVer, previous: Option<&CpuVer>) {
         Self::record_install(&mut self.noted.lock(), v, previous);
     }
@@ -637,6 +639,15 @@ impl ReplayHost {
     /// The caller has settled the older queues, or reported their blocked state.
     pub(super) fn install_version(&self, v: &CpuVer, previous: Option<&CpuVer>, mut write: impl FnMut(u64, &[u8]) -> bool) -> bool {
         let mut n = self.noted.lock();
+        if !matches!(n.versions.get(&v.page), Some(Installed::Mixed { .. })) {
+            // The whole-page store a page with no mixed evidence has always had, whatever the page's state
+            // (not armed, rejected, vetoed or installed): it does not change.
+            if !write(v.page, &v.bytes) {
+                return false;
+            }
+            Self::record_install(&mut n, v, previous);
+            return true;
+        }
         if n.sub != v.first_sub as usize {
             return true;
         }
@@ -676,14 +687,6 @@ impl ReplayHost {
                     }
                 }
                 *through = Some(v.last_sub);
-                true
-            }
-            Some(Installed::Pending | Installed::Through { .. }) => {
-                // The whole-page store a page with no mixed evidence has always had. It does not change.
-                if !write(v.page, &v.bytes) {
-                    return false;
-                }
-                Self::record_install(&mut n, v, previous);
                 true
             }
             _ => true,

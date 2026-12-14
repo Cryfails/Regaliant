@@ -1291,6 +1291,14 @@ static VRAM_LOOK: AtomicU64 = AtomicU64::new(0);
 /// Set when the pressure comes from more than the budget (memory the driver refused, the commit
 /// short): every texture unused for 30 flips given back then, as before.
 static VRAM_PRESSURE_HARD: AtomicBool = AtomicBool::new(false);
+/// The pressure is the PC's commit alone: short of `LOW_COMMIT_MIB` but not under
+/// `COMMIT_CRITICAL_MIB`, nothing refused lately and video memory under its line. The eviction
+/// rounds then give back textures unused for 300 flips, not 30 (`slab_drain_first`): another
+/// program's commit does not come back for ours, and textures used again within seconds went and
+/// came back every round (run -105640, 614 a minute made again within 300 flips).
+static VRAM_COMMIT_ONLY: AtomicBool = AtomicBool::new(false);
+/// The PC's commit low enough to give back every texture unused for 30 flips whatever its cause.
+const COMMIT_CRITICAL_MIB: u64 = 2048;
 /// `Texture Detail` changed what it gives (`request_tex_remake`): every texture given back at the
 /// executor's next round, made again under the new choice at its next use.
 static TEX_REMAKE: AtomicBool = AtomicBool::new(false);
@@ -20456,7 +20464,8 @@ impl Run {
                         tp[1] += te.elapsed();
                         crate::info!("native exec: Texture Detail changed (textures held without their top level: {}): {n} textures given back at flip {} ({} MiB) in {:.1} ms, made again under it at their next use", ::native::exec::tex_less(), self.flips, b >> 20, te.elapsed().as_secs_f64() * 1e3);
                     }
-                    let (every, keep) = if pressed { (15, 30) } else { (120, 300) };
+                    let commit_only = slab_drain_first() && VRAM_COMMIT_ONLY.load(Ordering::Relaxed);
+                    let (every, keep) = if pressed { (15, if commit_only { 300 } else { 30 }) } else { (120, 300) };
                     // (`DS_NATIVE_EXEC_EVICT_KEEP=<flips>`, diagnosis: the flips an unused image is
                     // kept, under memory pressure and with room too.)
                     let keep = evict_keep().unwrap_or(keep);
@@ -26232,6 +26241,9 @@ fn run(rx: Receiver<Msg>) {
                     crate::info!("native exec: Texture Detail's Automatic: Reduced from now on, video memory short for {} s of the session ({}; video memory {} MiB of budget {} MiB; textures held without their top level now: {})", vram_short_ticks / 2, if changed { "the textures made again under it at their next use" } else { "the setting's own choice stays" }, budget.map_or(0, |(u, _)| u >> 20), budget.map_or(0, |(_, b)| b >> 20), ::native::exec::tex_less());
                 }
                 VRAM_PRESSURE_HARD.store(hard, Ordering::Relaxed);
+                let refused_now = ticks <= refused_until && refused_seen > 0;
+                let vram_over = budget.is_some_and(|(u, b)| b > 0 && u * 100 > b * line);
+                VRAM_COMMIT_ONLY.store(commit_short && !refused_now && !vram_over && commit >= COMMIT_CRITICAL_MIB, Ordering::Relaxed);
                 VRAM_EXCESS.store(budget.map_or(0, |(u, b)| u.saturating_sub(holes).saturating_sub(b / 100 * vram_target_pct())), Ordering::Relaxed);
                 VRAM_LOOK.fetch_add(1, Ordering::Relaxed);
                 VRAM_PRESSURE.store(vram_hot, Ordering::Relaxed);

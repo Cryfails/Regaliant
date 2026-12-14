@@ -11156,10 +11156,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             // plane taken) or by another queue's call: the recorder refused its handle by name (`imagelife::Refuse::Buried`) when the group's uses
             // were declared. The store holds the replacement (its contents were moved by a copy recorded before the old image was buried), so the
             // draw is prepared once more and every target and texture is fetched again, as for the feedback remake above. A second refusal stays.
-            if reshape_reprepare::asked(&begun) {
+            // K9: prepared again until the fetch is stable, at most reshape_reprepare::REPREPARE_MAX times, each counted.
+            begun = reshape_reprepare::settle(begun, || {
                 let _ = cx.images.refill_watch_end();
-                begun = self.prepare_group::<OBSERVE>(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, program.bindless, depth_draw.map(|(d, _)| d), area, (*at, 0), evidence.as_deref_mut(), shadow.as_deref_mut(), watch);
-            }
+                self.prepare_group::<OBSERVE>(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, program.bindless, depth_draw.map(|(d, _)| d), area, (*at, 0), evidence.as_deref_mut(), shadow.as_deref_mut(), watch)
+            });
             // A resolve that was refused keeps no list of its image uses (the watch stops with it, not at the next frame).
             if begun.is_err() {
                 let _ = cx.images.refill_watch_end();

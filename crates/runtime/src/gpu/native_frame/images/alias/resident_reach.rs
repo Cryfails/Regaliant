@@ -35,8 +35,19 @@
 //! device does not, so zeros would be wrong), bytes no unit names (`uncovered_bytes`), bytes several blocks name where some are bound
 //! (`unit_partly_resident`), a record that is missing, another image's, or without a feed or binder, and a stencil read of a record with no stencil plane.
 //!
+//! The same rule on route C (unit N22-KC, K7): an unmapped page under a dense image (the named fallback of the sparse route, `sparse/dense.rs`) is
+//! the device's value too. The dense image holds zero bytes under its non-resident spans, so `dense_reach` gives those spans cut to the reach as
+//! `SparseReach::Device`, and every consumer of a sparse image's device ranges (`history_resource_backing`, `history_device_ranges`,
+//! `resource_bound_ranges`, `check_device_value_source`, `retained_image_sources_with`) takes them the same way. A dense image is read as before where no
+//! span meets the reach. When the record is not current (map work waits, or the kernel's map moved inside the image's span since the feed polled) the
+//! answer is the retake `cpu_write_mapping_changed`, never a guess.
+//!
+//! Under carry (G487, `NativeImages::carrying`) a case that is no device value no longer stops the command: `history_resource_backing` and
+//! `resource_bound_ranges` take the mapped bytes as the game's own and count the case (`alias::note_gap_carried`); strict keeps `arena_gap`. The
+//! refusal path names its case (`history_device_case`).
+//!
 //! Cost per check: one record lookup, one pass over the image's units, one atomic compare for the gate; only after a map change one read of the
-//! log (shared by all checks of that generation, `Feed::map_current_over`).
+//! log (shared by all checks of that generation, `Feed::map_current_over`). A dense image: one binary search, and the gate when a span meets.
 
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::resource::{Backing, Region, Resource, ResourceHistory, checked_end};
@@ -268,12 +279,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !held.aspect.contains(surface.aspect) {
             return Err("resource_image_layout_changed");
         }
-        if let Some(dense) = &held.dense
-            && meets_sorted(&dense.spans, reach.bytes.base, end)
-        {
-            super::note_gap("dense_non_resident", reach);
-            return Err(hole::ARENA_GAP);
-        }
+        // A dense image (route C) is no refusal here: the zero bytes it holds under its non-resident spans are the device's value, named by
+        // `dense_reach` the way a sparse image's unbound blocks are (owner G391; the module doc of `sparse/dense.rs`).
         Ok(held)
     }
 
@@ -289,13 +296,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut device = Vec::new();
         if let Resource::Image { .. } = reach.resource {
             let entry = self.retained_resource_entry(reach)?;
-            if entry.sparse.is_some() {
+            if entry.sparse.is_some() || entry.dense.is_some() {
                 match self.sparse_reach_now(entry, reach)? {
                     SparseReach::Bound => {}
                     SparseReach::Device(ranges) => device = ranges,
                     SparseReach::Refused(case) => {
                         super::note_gap_case("sparse_unbound", case, reach);
-                        return Err(hole::ARENA_GAP);
+                        // G487: a record that cannot say which bytes are the device's does not stop the command under carry. The game's bytes
+                        // stand as the map holds them (the runs below, the mapped parts only) and the case is counted unproven.
+                        if !self.carrying() {
+                            return Err(hole::ARENA_GAP);
+                        }
+                        super::note_gap_carried("sparse_unbound", case, reach);
                     }
                 }
             }
@@ -332,7 +344,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 .collect()),
             SparseReach::Refused(case) => {
                 super::note_gap_case("sparse_unbound", case, reach);
-                Err(hole::ARENA_GAP)
+                if !self.carrying() {
+                    return Err(hole::ARENA_GAP);
+                }
+                // G487 carry: no byte of the reach is called the device's value; the mapped bytes are the game's own, counted unproven.
+                super::note_gap_carried("sparse_unbound", case, reach);
+                Ok(vec![(reach.bytes.base, end)])
             }
         }
     }
@@ -356,7 +373,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Ok(Vec::new());
         }
         let Ok(entry) = self.retained_resource_entry(reach) else { return Ok(Vec::new()) };
-        if entry.sparse.is_none() {
+        if entry.sparse.is_none() && entry.dense.is_none() {
             return Ok(Vec::new());
         }
         match self.sparse_reach_now(entry, reach) {
@@ -364,6 +381,33 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Ok(_) => Ok(Vec::new()),
             Err("cpu_write_mapping_changed") => Err("cpu_write_mapping_changed"),
             Err(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// Why [`NativeImages::history_device_ranges`] names no device value for `reach` (or too little of it), as one name for the line of
+    /// `AliasPlan::resident`. Asked on the refusal path only, after the answer was found short, so the answer is taken once more and its silent
+    /// branches are named: the entry's own error (`resource_image_inactive`, `resource_image_identity_changed`, `resource_invalid_subresource`, ...),
+    /// an image with neither a sparse record nor a dense record (`plain_image_no_record`), the record's refusal (`unit_unplaced`,
+    /// `uncovered_bytes`, `unit_partly_resident`, `record_missing`, `record_other_image`, `no_feed`, `no_binder`, `stencil_plane_unknown`), the
+    /// error that was swallowed (`sparse_unit_extent_unknown`, `cell_span_unknown`, ...), a record that calls the reach bound while the map says
+    /// unmapped bytes lie in it (`record_says_bound`), and a record whose device ranges leave some unmapped bytes out (`device_ranges_short`).
+    /// A reach that is no image's is `not_an_image`. Cost: one more lookup, only on a refusal.
+    pub(in crate::gpu::native_frame) fn history_device_case(&self, reach: Region) -> &'static str {
+        if !matches!(reach.resource, Resource::Image { .. }) {
+            return "not_an_image";
+        }
+        let entry = match self.retained_resource_entry(reach) {
+            Ok(entry) => entry,
+            Err(why) => return why,
+        };
+        if entry.sparse.is_none() && entry.dense.is_none() {
+            return "plain_image_no_record";
+        }
+        match self.sparse_reach_now(entry, reach) {
+            Ok(SparseReach::Bound) => "record_says_bound",
+            Ok(SparseReach::Device(_)) => "device_ranges_short",
+            Ok(SparseReach::Refused(case)) => case,
+            Err(why) => why,
         }
     }
 
@@ -437,7 +481,42 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         &self, held: &Entry, reach: crate::gpu::native_frame::resource::Region, log: &dyn sparse::feed::MapLog,
     ) -> Result<SparseReach, &'static str> {
         let Resource::Image { surface, span, .. } = reach.resource else { return Ok(SparseReach::Refused("not_an_image")) };
+        // Route C (the named fallback of the same rule): the dense image's own record of its non-resident spans answers.
+        if held.sparse.is_none() && held.dense.is_some() {
+            return self.dense_reach(held, reach.bytes, log);
+        }
         self.sparse_reach(held, surface.image, surface.aspect, span, reach.bytes, log)
+    }
+
+    /// What the record of a dense image (route C) says about the guest bytes `bytes`: the spans its layers were made to match (`Dense::spans`) are
+    /// zero bytes in the image, the device's value for a non-resident read (Vulkan, Sparse Resources, `residencyNonResidentStrict`: "access to
+    /// non-resident regions of resources will be guaranteed to return values as if the resource was populated with 0"; owner G391), so a read there
+    /// needs no run and no version, exactly as a sparse image's unbound block. Three answers, as for a sparse image:
+    /// - `Bound`: no non-resident span meets the bytes (every byte is as the arena holds it);
+    /// - `Device(ranges)`: the spans cut to the bytes (sorted, disjoint, joined);
+    /// - `Err("cpu_write_mapping_changed")`: the record is not current over this image (the feed has map work waiting, or the kernel's map changed
+    ///   inside the image's span since the feed polled): the spans may be stale, so a retake, never a guess.
+    /// A dense image with no span meeting the bytes asks nothing of the map (a comparison and a binary search). A replay with no feed at all
+    /// keeps the spans the image was made with (nothing follows the map there, as `Feed` says of a replay's residency).
+    pub(in crate::gpu::native_frame::images) fn dense_reach(
+        &self, held: &Entry, bytes: GuestRange, log: &dyn sparse::feed::MapLog,
+    ) -> Result<SparseReach, &'static str> {
+        let Some(dense) = held.dense.as_ref() else { return Ok(SparseReach::Refused("record_missing")) };
+        let end = checked_end(bytes)?;
+        if !dense.meets_spans(bytes.base, end) {
+            return Ok(SparseReach::Bound);
+        }
+        if self.sparse.pending.as_ref().is_some_and(|pending| pending.waiting()) {
+            return Err(crate::gpu::native_frame::cpu_writes::map_changed("resident_reach.dense_map_work_waits", bytes));
+        }
+        if let Some(lane) = self.sparse.lane.as_ref() {
+            let range = dense.range();
+            let own = (range.base, range.base.saturating_add(range.len));
+            if !lane.with(|feed, _| feed.dense_map_current_over(log, own)) {
+                return Err(crate::gpu::native_frame::cpu_writes::map_changed("resident_reach.dense_map_moved_over_image", bytes));
+            }
+        }
+        Ok(SparseReach::Device(dense.device_ranges(bytes.base, end)))
     }
 
     /// What the record of the sparse image `held` (the Vulkan image `image`) says about the guest bytes `bytes` of `span`'s cell, read as `aspect`:
@@ -1462,6 +1541,253 @@ mod tests {
         broken.images.sparse.records.get_mut(&broken.id).unwrap().block_mode = off;
         let held = &broken.images.active.surfaces[&V];
         assert_eq!(broken.images.resource_bound_ranges(held, broken.reach((1, 0))), Err(hole::ARENA_GAP));
+    }
+
+    // ---- N22-KC (K7): route C reads its zeros, the refusal path names its case, carry takes the bytes the record cannot name ----
+
+    /// The entry `Fix::new` made, as the dense image of route C: no record, zero bytes under `holes` (the spans its layers were made to match).
+    fn make_dense(fix: &mut Fix, holes: &[(u64, u64)]) {
+        let e = fix.images.active.surfaces.get_mut(&V).unwrap();
+        let slice = e.layout.as_ref().unwrap().slice_size;
+        e.sparse = None;
+        e.dense = Some(sparse::dense::Dense {
+            fallback: "prt_sparse_unsupported", base: V, slice, layers: 1, lo: 0, hi: slice, view: None, mips: 0..1,
+            spans: holes.to_vec(), depth_runs: None,
+        });
+    }
+
+    fn tile(fix: &Fix, at: (u32, u32)) -> (u64, u64) {
+        fix.tiles.iter().find(|t| t.0 == at).unwrap().1
+    }
+
+    /// K7 item 1. A dense image's reach that meets its non-resident spans is no longer refused `arena_gap` by the entry: its spans cut to the reach are
+    /// the device's value, the same answer a sparse image's unbound block gives. Must change nothing: a reach no span meets is bound, and the sparse
+    /// image of the same layout and the same block gives the same device range.
+    #[test]
+    fn k7_a_dense_image_gives_its_zero_spans_as_the_devices_value_like_a_sparse_image() {
+        let mut dense = Fix::new(|_| true);
+        let (request, _) = registered(&mut dense);
+        let first = tile(&dense, (0, 0));
+        make_dense(&mut dense, &[first]);
+        let unbound = GuestRange { base: first.0, len: first.1 - first.0 };
+        let on_dense = {
+            let _log = Installed::of(&dense);
+            assert!(dense.images.retained_resource_entry(request).is_ok(), "the entry is not refused for its spans");
+            assert_eq!(reach_of(&dense, dense.reach((0, 0))), Ok(SparseReach::Device(vec![unbound])));
+            assert_eq!(reach_of(&dense, dense.reach((1, 0))), Ok(SparseReach::Bound), "no span meets a block beside it");
+            let beside = Region { bytes: dense.reach((1, 0)).bytes, ..request };
+            assert_eq!(dense.images.history_device_ranges(beside), Ok(Vec::new()));
+            // The whole level: only the span's bytes are the device's.
+            assert_eq!(reach_of(&dense, whole(&dense)), Ok(SparseReach::Device(vec![unbound])));
+            // The check of a retained device-value source holds while the span stands.
+            assert_eq!(dense.images.check_device_value_source(Region { bytes: unbound, ..request }), Ok(()));
+            dense.images.history_device_ranges(request)
+        };
+        let mut sparse_fix = Fix::new(|(lo, _)| lo != V);
+        let (sparse_request, _) = registered(&mut sparse_fix);
+        let on_sparse = {
+            let _log = Installed::of(&sparse_fix);
+            sparse_fix.images.history_device_ranges(sparse_request)
+        };
+        assert_eq!(on_dense, Ok(vec![unbound]));
+        assert_eq!(on_dense, on_sparse, "route B and route C give the one value");
+        // A span that is gone from the record is no device value: the byte is as the arena holds it.
+        make_dense(&mut dense, &[]);
+        let _log = Installed::of(&dense);
+        assert_eq!(dense.images.history_device_ranges(request), Ok(Vec::new()));
+        assert_eq!(dense.images.check_device_value_source(Region { bytes: unbound, ..request }), Err(crate::gpu::native_frame::resource::ImageSource::CHANGED));
+    }
+
+    /// K7 item 1, the record's currency (a dense image has no sparse id). A map change outside the image leaves the spans standing; one inside the image's
+    /// span, or map work waiting for the store, is the retake; a reach no span meets asks nothing of the map; with no feed at all (a replay) the spans the
+    /// image was made with stand.
+    #[test]
+    fn k7_a_dense_record_that_is_not_current_is_a_retake_and_a_reach_no_span_meets_asks_nothing() {
+        let mut fix = Fix::new(|_| true);
+        let (request, _) = registered(&mut fix);
+        let first = tile(&fix, (0, 0));
+        make_dense(&mut fix, &[first]);
+        let _log = Installed::of(&fix);
+        let device: Result<SparseReach, &'static str> = Ok(SparseReach::Device(vec![GuestRange { base: first.0, len: first.1 - first.0 }]));
+        assert_eq!(reach_of(&fix, fix.reach((0, 0))), device);
+        fix.log.change(0x1000, 0x2000);
+        assert_eq!(reach_of(&fix, fix.reach((0, 0))), device, "a change elsewhere in memory");
+        let reads = fix.log.reads.get();
+        fix.log.change(fix.tiles[3].1.0 + 0x10, fix.tiles[3].1.0 + 0x20);
+        assert_eq!(reach_of(&fix, fix.reach((1, 0))), Ok(SparseReach::Bound), "no span meets the reach: the log is not read for it");
+        assert_eq!(fix.log.reads.get(), reads);
+        assert_eq!(reach_of(&fix, fix.reach((0, 0))), Err("cpu_write_mapping_changed"), "a change inside the image's span");
+        assert_eq!(fix.images.history_device_ranges(request), Err("cpu_write_mapping_changed"));
+        // The retake after the feed has taken the change in.
+        fix.poll(Vec::new());
+        fix.images.sparse.pending.as_ref().unwrap().take();
+        assert_eq!(reach_of(&fix, fix.reach((0, 0))), device);
+        // Map work waiting for the store: a retake until it is taken.
+        fix.images.sparse.pending.as_ref().unwrap().push(vec![sparse::MapEvent { map_gen: 1, start: 0, end: 1 }], Vec::new());
+        assert_eq!(reach_of(&fix, fix.reach((0, 0))), Err("cpu_write_mapping_changed"));
+        assert_eq!(reach_of(&fix, fix.reach((1, 0))), Ok(SparseReach::Bound), "and a reach no span meets is still bound");
+        fix.images.sparse.pending.as_ref().unwrap().take();
+        assert_eq!(reach_of(&fix, fix.reach((0, 0))), device);
+        // No feed at all: the spans stand.
+        fix.log.change(fix.tiles[3].1.0 + 0x10, fix.tiles[3].1.0 + 0x20);
+        fix.images.sparse.lane = None;
+        fix.images.sparse.pending = None;
+        assert_eq!(reach_of(&fix, fix.reach((0, 0))), device);
+    }
+
+    /// `Dense::meets_spans` and `Dense::device_ranges` over every shape of a span against a reach: inside, across an edge, touching, apart, several spans,
+    /// the whole image, an empty reach. The spans are cut to the reach and the touching parts joined.
+    #[test]
+    fn k7_the_spans_of_a_dense_image_are_cut_to_the_reach() {
+        let spans = [(100, 200), (300, 400), (400, 450)];
+        let dense = sparse::dense::Dense {
+            fallback: "prt_sparse_unsupported", base: 0, slice: 1000, layers: 1, lo: 0, hi: 1000, view: None, mips: 0..1,
+            spans: spans.to_vec(), depth_runs: None,
+        };
+        let r = |base, len| GuestRange { base, len };
+        assert_eq!(dense.device_ranges(0, 1000), [r(100, 100), r(300, 150)], "the whole image: the touching spans are joined");
+        assert_eq!(dense.device_ranges(120, 160), [r(120, 40)], "inside one span");
+        assert_eq!(dense.device_ranges(150, 320), [r(150, 50), r(300, 20)], "across the gap between two");
+        assert_eq!(dense.device_ranges(200, 300), [], "between two spans: they only touch it");
+        assert_eq!(dense.device_ranges(0, 100), [], "ends where the first starts");
+        assert_eq!(dense.device_ranges(450, 1000), [], "starts where the last ends");
+        assert_eq!(dense.device_ranges(420, 440), [r(420, 20)]);
+        assert_eq!(dense.device_ranges(500, 500), [], "an empty reach");
+        let probe = |lo, hi| dense.meets_spans(lo, hi);
+        assert!(probe(0, 1000) && probe(199, 201) && probe(399, 401) && probe(449, 460));
+        assert!(!probe(200, 300) && !probe(0, 100) && !probe(450, 1000) && !probe(500, 500));
+        let none = sparse::dense::Dense { spans: Vec::new(), ..dense.clone() };
+        assert!(!none.meets_spans(0, u64::MAX));
+        assert_eq!(none.device_ranges(0, u64::MAX), []);
+    }
+
+    /// K7 item 2: the refusal path names the case that said no device value. Every silent branch of `history_device_ranges` has a name.
+    #[test]
+    fn k7_the_refusal_names_which_test_of_the_record_said_no() {
+        let case = |fix: &mut Fix| {
+            let (request, _) = registered(fix);
+            let _log = Installed::of(fix);
+            fix.images.history_device_case(request)
+        };
+        // The record names an unbound block: the answer is a device range, so a refusal means the range left some unmapped bytes out.
+        assert_eq!(case(&mut Fix::new(|(lo, _)| lo != V)), "device_ranges_short");
+        // Every block bound: the record says bound.
+        assert_eq!(case(&mut Fix::new(|_| true)), "record_says_bound");
+        // A resident block with no placement: the record's own refusal.
+        let mut unplaced = Fix::new(|_| true);
+        let id = unplaced.id;
+        let off = !unplaced.images.sparse.records[&id].block_mode;
+        unplaced.images.sparse.records.get_mut(&id).unwrap().block_mode = off;
+        assert_eq!(case(&mut unplaced), "unit_unplaced");
+        // Another image's record, and a record that is gone.
+        let mut other = Fix::new(|_| true);
+        let id = other.id;
+        other.images.sparse.records.get_mut(&id).unwrap().image = vk::Image::from_raw(9);
+        assert_eq!(case(&mut other), "record_other_image");
+        // The error `history_device_ranges` swallows: a unit whose bytes the layout does not hold, in the reach's own level and layer.
+        let mut unknown = Fix::new(|_| true);
+        let id = unknown.id;
+        unknown.images.sparse.records.get_mut(&id).unwrap().units.push((Part::Unit(Unit { layer: 0, level: 0, block: None, slab: 1 }), Residency::Resident));
+        assert_eq!(case(&mut unknown), "sparse_unit_extent_unknown");
+        // An image with neither record: plain.
+        let mut plain = Fix::new(|_| true);
+        plain.images.active.surfaces.get_mut(&V).unwrap().sparse = None;
+        assert_eq!(case(&mut plain), "plain_image_no_record");
+        // The entry's own error, and a reach that is no image's.
+        let mut aspect = Fix::new(|_| true);
+        let (request, _) = registered(&mut aspect);
+        aspect.images.active.surfaces.get_mut(&V).unwrap().aspect = vk::ImageAspectFlags::DEPTH;
+        assert_eq!(aspect.images.history_device_case(request), "resource_image_layout_changed");
+        assert_eq!(aspect.images.history_device_case(Region { resource: Resource::Host, ..request }), "not_an_image");
+        // Must change nothing: the answers of the question itself are what they were for each of these.
+        let mut same = Fix::new(|_| true);
+        let (request, _) = registered(&mut same);
+        let _log = Installed::of(&same);
+        assert_eq!(same.images.history_device_ranges(request), Ok(Vec::new()));
+    }
+
+    /// K7 gate (G487). Under carry a record that cannot name the device's bytes does not stop the read: the mapped bytes are the game's own and the
+    /// case is counted. Strict keeps `arena_gap`, and so does the run-all stand-in mode (which is not carry).
+    #[test]
+    fn k7_under_carry_a_refused_record_takes_the_mapped_bytes_and_strict_keeps_arena_gap() {
+        let mut fix = Fix::new(|(lo, _)| lo != V);
+        let _log = Installed::of(&fix);
+        let off = !fix.images.sparse.records[&fix.id].block_mode;
+        fix.images.sparse.records.get_mut(&fix.id).unwrap().block_mode = off;
+        let reach = fix.reach((1, 0));
+        let end = reach.bytes.base + reach.bytes.len;
+        assert_eq!(fix.images.resource_bound_ranges(&fix.images.active.surfaces[&V], reach), Err(hole::ARENA_GAP), "strict");
+        fix.images.stand.carry = true;
+        let before = super::super::arena_gap_carried();
+        assert_eq!(fix.images.resource_bound_ranges(&fix.images.active.surfaces[&V], reach), Ok(vec![(reach.bytes.base, end)]));
+        assert!(super::super::arena_gap_carried() > before, "counted");
+        fix.images.stand.on = true;
+        assert_eq!(fix.images.resource_bound_ranges(&fix.images.active.surfaces[&V], reach), Err(hole::ARENA_GAP), "the stand-ins are not carry");
+        // Must change nothing: a record that does name the device's bytes answers the same with carry on.
+        let mut good = Fix::new(|(lo, _)| lo != V);
+        let _again = Installed::of(&good);
+        good.images.stand.carry = true;
+        let first = tile(&good, (0, 0));
+        let level_end = level_bytes(&good).base + level_bytes(&good).len;
+        assert_eq!(good.images.resource_bound_ranges(&good.images.active.surfaces[&V], whole(&good)), Ok(vec![(first.1, level_end)]));
+    }
+
+    /// G398 coverage of the PRT mapping states under an image, and of the device's report. Each state of a page of a PRT aperture (mapped; unmapped;
+    /// in an aperture with nothing unmapped now; outside every aperture) and each report (sparse residency offered; no `sparseBinding`; no 2D residency;
+    /// not strict; no queue that binds) gives its route by the device's own report and by nothing else: no card, vendor or driver is asked.
+    #[test]
+    fn k7_the_route_of_an_image_comes_from_the_devices_report_and_the_mapping_state_only() {
+        use sparse::dense::{Route, route_for_kind};
+        use sparse::offer::{ImageKind, SparseFamily, SparseReport, offer_of};
+        struct Aperture {
+            unmapped: Vec<(u64, u64)>,
+            aperture: (u64, u64),
+        }
+        impl Arena for Aperture {
+            fn locate(&self, _: GuestRange) -> Result<crate::gpu::native_frame::issue::seam::BufRef, &'static str> { Err(hole::ARENA_GAP) }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { Err(hole::ARENA_GAP) }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+            fn non_resident(&self, r: GuestRange) -> bool { !self.non_resident_spans(r).is_empty() }
+            fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
+                crate::gpu::native_frame::issue::arena::non_resident_spans_of(&self.unmapped, r)
+            }
+            fn prt_region(&self, r: GuestRange) -> bool { sparse::feed::in_prt_aperture(r, &[self.aperture, (0, 0), (0, 0)]) }
+        }
+        let family = SparseFamily { flags: vk::QueueFlags::GRAPHICS | vk::QueueFlags::SPARSE_BINDING, count: 1 };
+        let report = |f: &dyn Fn(&mut SparseReport)| {
+            let mut r = SparseReport { binding: true, image2d: true, image3d: true, strict: true, families: vec![family], ..Default::default() };
+            f(&mut r);
+            offer_of(&r)
+        };
+        let slice = 0x1_0000u64;
+        let (base, layers) = (V, 4u32);
+        let whole = (base, base + slice * u64::from(layers));
+        let states = [
+            ("a page unmapped inside the aperture", Aperture { unmapped: vec![(base + slice, base + 2 * slice)], aperture: whole }, true),
+            ("every page unmapped", Aperture { unmapped: vec![whole], aperture: whole }, true),
+            ("mapped, but inside the aperture (the game can unmap it later)", Aperture { unmapped: vec![], aperture: whole }, true),
+            ("mapped, outside every aperture", Aperture { unmapped: vec![], aperture: (0x10_0000, 0x1000) }, false),
+        ];
+        for (state, arena, prt) in &states {
+            let route = |offer| route_for_kind(arena, base, slice, layers, ImageKind::Image2D, &offer);
+            // The device offers sparse residency: route B is made by `sparse_try` (this rule's `Normal`); an image that is no PRT image is plain.
+            assert_eq!(route(report(&|_| {})), Route::Normal, "{state}");
+            // Without sparse residency every PRT image takes route C under the name of what the device lacks; a plain image stays plain.
+            let dense = |name| if *prt { Route::Dense(name) } else { Route::Normal };
+            assert_eq!(route(report(&|r| r.binding = false)), dense("prt_sparse_unsupported"), "{state}: no sparseBinding");
+            assert_eq!(route(report(&|r| r.image2d = false)), dense("prt_sparse_unsupported"), "{state}: no sparseResidencyImage2D");
+            assert_eq!(route(report(&|r| r.families.clear())), dense("prt_sparse_no_queue"), "{state}: no queue family that binds");
+            assert_eq!(route(report(&|r| r.strict = false)), dense("prt_device_not_strict"), "{state}: not strict");
+        }
+        // A volume asks for 3D residency, and an image of 4 samples for its own count.
+        let arena = &states[0].1;
+        let no3d = report(&|r| r.image3d = false);
+        assert_eq!(route_for_kind(arena, base, slice, layers, ImageKind::Image3D, &no3d), Route::Dense("prt_sparse_unsupported"));
+        assert_eq!(route_for_kind(arena, base, slice, layers, ImageKind::Image2D, &no3d), Route::Normal);
+        assert_eq!(route_for_kind(arena, base, slice, layers, ImageKind::Msaa(4), &report(&|r| r.samples4 = false)), Route::Dense("prt_sparse_unsupported"));
+        assert_eq!(route_for_kind(arena, base, slice, layers, ImageKind::Msaa(4), &report(&|r| r.samples4 = true)), Route::Normal);
+        // An empty slice has no bytes: plain whatever the device offers.
+        assert_eq!(route_for_kind(arena, base, 0, layers, ImageKind::Image2D, &report(&|r| r.binding = false)), Route::Normal);
     }
 
     fn rec_clone(r: &SparseRecord) -> SparseRecord {

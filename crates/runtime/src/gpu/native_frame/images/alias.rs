@@ -39,6 +39,9 @@ type VisitVersion<'a> = dyn FnMut(&ResourceVersion) -> Result<(), &'static str> 
 type ReadVersions<'a> = dyn for<'visit> Fn(Backing, &'visit mut VisitVersion<'visit>) -> Result<(), &'static str> + 'a;
 /// The guest bytes of a reach that lie in blocks of a sparse image no memory is bound to (sorted, disjoint): the device's value, no run.
 type ReadDevice<'a> = dyn Fn(ResourceRegion) -> Result<Vec<crate::gpu::native_frame::compute::GuestRange>, &'static str> + 'a;
+/// Why the device provider named no device value (or too little of it) for a reach: one name for the line of a refused or carried gap
+/// (`NativeImages::history_device_case`). Asked on that path only.
+type ReadWhy<'a> = dyn Fn(ResourceRegion) -> &'static str + 'a;
 type ReadLayout<'a> = dyn Fn(super::version::ImageId, ash::vk::ImageAspectFlags) -> Result<&'a super::version::ImageLayout, &'static str> + 'a;
 
 /// Borrow the map snapshot and the authoritative physical interval index.
@@ -50,6 +53,14 @@ pub(in crate::gpu::native_frame) struct AliasPlan<'a> {
     layouts: Option<&'a ReadLayout<'a>>,
     /// Which bytes of a reach are the device's value (a non-resident block of a sparse image). None: every byte of a reach needs a run.
     device: Option<&'a ReadDevice<'a>>,
+    /// The name of the case when the device provider found a reach's unmapped bytes no device value: only for the line of a refusal or a carried gap.
+    why: Option<&'a ReadWhy<'a>>,
+    /// G487 carry: bytes of a reach that have no run and are no device value (memory no mapping holds, or a record that cannot place them) do not stop
+    /// the command. The runs that exist are visited, the gap is counted (`note_gap_carried`) and the game's bytes stand as the map holds them. False
+    /// (strict, replay, every plan not made by the live store) keeps `arena_gap`.
+    carry: bool,
+    /// How many gaps this plan carried (read by the tests; the process-wide count is [`arena_gap_carried`]).
+    carried: std::cell::Cell<u32>,
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
@@ -60,7 +71,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame) fn alias_plan<'a>(
         backing: &'a ReadBacking<'a>, versions: &'a ReadVersions<'a>,
     ) -> AliasPlan<'a> {
-        AliasPlan { backing, versions, layouts: None, device: None }
+        AliasPlan { backing, versions, layouts: None, device: None, why: None, carry: false, carried: std::cell::Cell::new(0) }
     }
 
     /// The live provider shares the physical index for reads, remaps,
@@ -74,9 +85,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         let layouts = |id, aspect| self.image_content_history().layout(id, aspect);
         let device = |reach| self.history_device_ranges(reach);
+        let why = |reach| self.history_device_case(reach);
         let mut plan = Self::alias_plan(&backing, &versions);
         plan.layouts = Some(&layouts);
         plan.device = Some(&device);
+        plan.why = Some(&why);
+        plan.carry = self.carrying();
         // The command the plan runs for, so an `alias_unproven` line names it. For a buffer reader the ledger's command can be another
         // queue's last (`with_sync_reader` holds the reader's own and is private to the ledger).
         crate::mem::with_alias_command(crate::mem::alias_command_of_key(self.contents.ledger.cmd), || visit(&plan))
@@ -112,20 +126,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let history = self.image_content_history();
         let layout = history.layout(id, surface.aspect)?;
         let versions = |run, visit: &mut VisitVersion<'_>| self.contents.ledger.history.visit_backed(run, visit);
-        let aliases = Self::alias_plan(backing, &versions);
+        let mut aliases = Self::alias_plan(backing, &versions);
+        aliases.carry = self.carrying();
         let mut pieces = Vec::new();
         let mut runs = Vec::new();
         let mut device_pieces = Vec::new();
         visit_image_cells(layout, request, |cell| {
             let entry = self.retained_resource_entry(cell)?;
             // The bytes of a block no memory is bound to are the device's value: read from the sparse image itself, with no run and no version.
-            let device = if entry.sparse.is_some() {
+            let device = if entry.sparse.is_some() || entry.dense.is_some() {
                 match self.sparse_reach_now(entry, cell)? {
                     resident_reach::SparseReach::Bound => Vec::new(),
                     resident_reach::SparseReach::Device(ranges) => ranges,
                     resident_reach::SparseReach::Refused(case) => {
                         note_gap_case("sparse_source_unbound", case, cell);
-                        return Err(hole::ARENA_GAP);
+                        // G487 carry: the record cannot name the device's bytes, so none is called so; the mapped bytes are the game's own.
+                        if !self.carrying() {
+                            return Err(hole::ARENA_GAP);
+                        }
+                        note_gap_carried("sparse_source_unbound", case, cell);
+                        Vec::new()
                     }
                 }
             } else {
@@ -320,22 +340,55 @@ pub(in crate::gpu::native_frame::images) fn note_gap(site: &str, reach: Resource
 /// [`note_gap`] for a site that has more than one way to refuse: `case` names the one that fired (`sparse_unbound`: which test of the record).
 /// Its own cap, so the cases of one site do not use up the lines of the others.
 pub(in crate::gpu::native_frame::images) fn note_gap_case(site: &str, case: &str, reach: ResourceRegion) {
-    static LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    note_gap_line(&LINES, site, case, reach);
+    use std::sync::atomic::AtomicUsize;
+    // One cap for each site that names a case, so the lines of `sparse_unbound` cannot use up the lines of `non_resident`.
+    static LINES: [AtomicUsize; 4] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+    let at = match site {
+        "non_resident" => 0,
+        "sparse_unbound" => 1,
+        "sparse_source_unbound" => 2,
+        _ => 3,
+    };
+    note_gap_line(&LINES[at], site, case, reach);
 }
 
 fn note_gap_line(lines: &std::sync::atomic::AtomicUsize, site: &str, case: &str, reach: ResourceRegion) {
     if lines.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 24 { return; }
-    let what = match reach.resource {
+    let case = if case.is_empty() { String::new() } else { format!(" case={case}") };
+    crate::info!("NFRAME LIVE arena_gap_reach site={site}{case} reach={:#x}+{:#x} {}: {}",
+        reach.bytes.base, reach.bytes.len, gap_what(reach), crate::mem::backing_gap_report(reach.bytes));
+}
+
+/// What a reach is, for the line of a gap: the image's base, format, levels and layers, or the resource's kind.
+fn gap_what(reach: ResourceRegion) -> String {
+    match reach.resource {
         Resource::Image { surface, span, .. } => format!("image base {:#x} {:?} levels {}..={} layers {}+{}",
             surface.base, surface.format, span.lo, span.hi, span.first, span.count),
         Resource::Buffer(_) => "buffer".to_string(),
         Resource::Metadata(_) => "metadata".to_string(),
         Resource::Host => "host".to_string(),
-    };
+    }
+}
+
+/// Gaps carried under G487 since the process began: bytes of a reach with no run that were no device value, where the command went on with the
+/// runs that exist (the game's own bytes, counted unproven) instead of being refused `arena_gap`. One relaxed add each; nothing without a gap.
+static GAPS_CARRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The count of carried gaps (see [`note_gap_carried`]), for the census.
+#[allow(dead_code)] // read by the census wiring and the tests
+pub(in crate::gpu::native_frame) fn arena_gap_carried() -> u64 {
+    GAPS_CARRIED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One gap carried (G487): counted, and one plain log line for the first few, with the site, the case and the mapping state behind the first
+/// missing byte. `case` is empty where no case is known. A gap is a refusal turned into a counted run, not a frame cost.
+pub(in crate::gpu::native_frame::images) fn note_gap_carried(site: &str, case: &str, reach: ResourceRegion) {
+    static LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    GAPS_CARRIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 24 { return; }
     let case = if case.is_empty() { String::new() } else { format!(" case={case}") };
-    crate::info!("NFRAME LIVE arena_gap_reach site={site}{case} reach={:#x}+{:#x} {what}: {}",
-        reach.bytes.base, reach.bytes.len, crate::mem::backing_gap_report(reach.bytes));
+    crate::info!("NFRAME LIVE arena_gap_carried unproven site={site}{case} reach={:#x}+{:#x} {}: {}",
+        reach.bytes.base, reach.bytes.len, gap_what(reach), crate::mem::backing_gap_report(reach.bytes));
 }
 
 impl AliasPlan<'_> {
@@ -351,31 +404,47 @@ impl AliasPlan<'_> {
 
     /// One snapshot of the reach's backing, checked whole: one map generation, no overlap, every byte covered by a run, or by the device's
     /// value (a block of a sparse image no memory is bound to has no run and needs none).
-    fn resident_snapshot(&self, arena: &dyn Arena, reach: ResourceRegion, end: u64) -> Result<Vec<Backing>, &'static str> {
+    ///
+    /// The second answer says a gap was carried (G487, `carry`): some bytes had no run and were no device value, and the plan went on with the runs
+    /// that exist. Strict (`carry` false) refuses that gap `arena_gap` as before.
+    fn resident_snapshot(&self, arena: &dyn Arena, reach: ResourceRegion, end: u64) -> Result<(Vec<Backing>, bool), &'static str> {
         let runs = (self.backing)(arena, reach)?;
         validate_runs(&runs)?;
         let mut device: Option<Vec<GuestRange>> = None;
+        let mut gap = false;
         let mut at = reach.bytes.base;
         for run in &runs {
             let Some(bytes) = intersection(reach.bytes, run_bytes(*run))? else { continue };
             if bytes.base != at {
                 if !self.device_covers(&mut device, reach, GuestRange { base: at, len: bytes.base - at })? {
-                    note_gap("run_gap", reach);
-                    return Err(hole::ARENA_GAP);
+                    if !self.carry {
+                        note_gap("run_gap", reach);
+                        return Err(hole::ARENA_GAP);
+                    }
+                    gap = true;
                 }
             }
             at = checked_end(bytes)?;
         }
         if at != end && !self.device_covers(&mut device, reach, GuestRange { base: at, len: end - at })? {
-            note_gap("run_end", reach);
-            return Err(hole::ARENA_GAP);
+            if !self.carry {
+                note_gap("run_end", reach);
+                return Err(hole::ARENA_GAP);
+            }
+            gap = true;
         }
         if let Some(mark) = arena.range_mark()
             && runs.first().is_some_and(|run| run.mark.map != mark.map)
         {
             return Err(crate::gpu::native_frame::cpu_writes::map_changed("alias.resident_snapshot", reach.bytes));
         }
-        Ok(runs)
+        Ok((runs, gap))
+    }
+
+    /// One gap carried by this plan (G487): counted in the plan and in the process, and named by the first few lines (`note_gap_carried`).
+    fn carry_gap(&self, site: &str, case: &str, reach: ResourceRegion) {
+        self.carried.set(self.carried.get().saturating_add(1));
+        note_gap_carried(site, case, reach);
     }
 
     /// Whether `gap` lies inside one device range of `reach`, asking the provider once per plan call (`cache`).
@@ -400,26 +469,44 @@ pub(in crate::gpu::native_frame::images) fn lies_in_device(device: &[GuestRange]
 impl AliasInvalidation for AliasPlan<'_> {
     /// The game maps memory on other threads while a dispatch is recorded, so the map can move between the backing snapshot and its
     /// check. A moved map takes the snapshot once more (the provider reads the generation afresh) and refuses only if it moves again.
-    /// A byte no mapping covers is still `arena_gap`.
+    /// A byte no mapping covers is still `arena_gap`, except under carry (G487, `AliasPlan::carry`): the runs that exist are visited, the gap is
+    /// counted unproven (`note_gap_carried`) and the command runs on the game's bytes as the map holds them. There are no bytes under an unmapped
+    /// page to import or copy (the kernel's map holds no page there), so the carry visits no run for it; where a buffer or an image must be formed
+    /// over the gap, that is the binder's question (the lines of the report name it).
     fn resident(
         &self, arena: &dyn Arena, reach: ResourceRegion,
         visit: &mut dyn FnMut(ResourceRegion, Backing) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         let end = checked_end(reach.bytes)?;
+        let mut counted = false;
         if arena.non_resident(reach.bytes) {
             // Unmapped bytes inside a partially-resident-texture aperture are the device's value only where the image's own record says the
-            // block holds no memory; any other unmapped byte is a gap, as before.
+            // block holds no memory (route B: an unbound block; route C: a span the dense image holds zero bytes under); any other unmapped byte
+            // is a gap, as before.
             let spans = arena.non_resident_spans(reach.bytes);
             let device = if self.device.is_some() { self.device_ranges(reach)? } else { Vec::new() };
             if device.is_empty() || !spans.iter().all(|&(lo, hi)| lies_in_device(&device, GuestRange { base: lo, len: hi - lo })) {
-                note_gap("non_resident", reach);
-                return Err(hole::ARENA_GAP);
+                // The refusal path only: the line names which test of the record said no (`NativeImages::history_device_case`).
+                let case = match (self.device, self.why) {
+                    (None, _) => "no_device_provider",
+                    (Some(_), Some(why)) => why(reach),
+                    (Some(_), None) => "no_case_provider",
+                };
+                note_gap_case("non_resident", case, reach);
+                if !self.carry {
+                    return Err(hole::ARENA_GAP);
+                }
+                self.carry_gap("non_resident", case, reach);
+                counted = true;
             }
         }
-        let runs = match self.resident_snapshot(arena, reach, end) {
+        let (runs, gap) = match self.resident_snapshot(arena, reach, end) {
             Err("cpu_write_mapping_changed") => self.resident_snapshot(arena, reach, end)?,
             done => done?,
         };
+        if gap && !counted {
+            self.carry_gap("run_gap", "", reach);
+        }
         for run in runs {
             if let Some(bytes) = intersection(reach.bytes, run_bytes(run))? {
                 visit(ResourceRegion { bytes, ..reach }, run.clip(bytes)?)?;
@@ -473,18 +560,23 @@ impl AliasInvalidation for AliasPlan<'_> {
         let overlapping = runs_overlap(&ordered);
         let mut at = reach.bytes.base;
         let mut staged = Vec::new();
-        // A gap between runs is no cut when it lies in the device's value: a write there is discarded, so it changes no version.
+        // A gap between runs is no cut when it lies in the device's value: a write there is discarded, so it changes no version. Under carry
+        // (G487) any other gap is no cut either: no version lies over bytes with no run, so there is nothing to cut, and it is counted.
         let mut device: Option<Vec<GuestRange>> = None;
+        let mut gap = false;
         for &run in ordered.iter() {
             let Some(bytes) = intersection(reach.bytes, run_bytes(run))? else { continue; };
             if bytes.base > at
                 && !self.device_covers(&mut device, reach, GuestRange { base: at, len: bytes.base - at })?
             {
-                return Err(crate::mem::alias_unproven(
-                    "alias.cuts.gap", None,
-                    || storage_kinds(runs),
-                    || format!("reach {:#x}+{:#x} gap {at:#x}+{:#x}", reach.bytes.base, reach.bytes.len, bytes.base - at),
-                ));
+                if !self.carry {
+                    return Err(crate::mem::alias_unproven(
+                        "alias.cuts.gap", None,
+                        || storage_kinds(runs),
+                        || format!("reach {:#x}+{:#x} gap {at:#x}+{:#x}", reach.bytes.base, reach.bytes.len, bytes.base - at),
+                    ));
+                }
+                gap = true;
             }
             at = at.max(checked_end(bytes)?);
             let incoming = run.clip(bytes)?;
@@ -503,11 +595,17 @@ impl AliasInvalidation for AliasPlan<'_> {
             })?;
         }
         if at < end && !self.device_covers(&mut device, reach, GuestRange { base: at, len: end - at })? {
-            return Err(crate::mem::alias_unproven(
-                "alias.cuts.tail_gap", None,
-                || storage_kinds(runs),
-                || format!("reach {:#x}+{:#x} tail gap {at:#x}+{:#x}", reach.bytes.base, reach.bytes.len, end - at),
-            ));
+            if !self.carry {
+                return Err(crate::mem::alias_unproven(
+                    "alias.cuts.tail_gap", None,
+                    || storage_kinds(runs),
+                    || format!("reach {:#x}+{:#x} tail gap {at:#x}+{:#x}", reach.bytes.base, reach.bytes.len, end - at),
+                ));
+            }
+            gap = true;
+        }
+        if gap {
+            self.carry_gap("cuts_gap", "", reach);
         }
         out.extend(staged);
         Ok(())
@@ -5058,5 +5156,181 @@ mod n20xq_tests {
         assert!(!runs_overlap(&[a, b]));
         assert!(runs_overlap(&[a, b, c]), "c starts inside b");
         assert!(!runs_overlap(&[]));
+    }
+}
+
+/// Unit N22-KC (K7, gate): bytes with no run that are no device value (memory no mapping holds, a PRT page no record calls the device's) no longer stop
+/// the command under carry (G487). The runs that exist are visited, the gap is counted unproven and no cut is made over it. Strict keeps `arena_gap`.
+#[cfg(test)]
+mod n22kc_tests {
+    use super::*;
+    use crate::gpu::native_frame::issue::seam::{BufRef, RangeMark, fakes::OneRun};
+    use std::cell::Cell;
+
+    /// An arena that names some bytes unmapped inside a partially-resident-texture aperture (`Arena::non_resident_spans`).
+    struct Unmapped {
+        inner: OneRun,
+        spans: Vec<(u64, u64)>,
+    }
+
+    impl Arena for Unmapped {
+        fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> { self.inner.locate(r) }
+        fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> { self.inner.read(r, out) }
+        fn save_hole(&self, r: GuestRange) -> Option<&str> { self.inner.save_hole(r) }
+        fn non_resident(&self, r: GuestRange) -> bool { !self.non_resident_spans(r).is_empty() }
+        fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
+            crate::gpu::native_frame::issue::arena::non_resident_spans_of(&self.spans, r)
+        }
+    }
+
+    const BASE: u64 = 0x2_0000;
+
+    fn range(base: u64, len: u64) -> GuestRange {
+        GuestRange { base, len }
+    }
+
+    fn owned(bytes: GuestRange, allocation: u64) -> Backing {
+        let mark = RangeMark { map: 1, touched: 0, image: 0, cp: 0, copies: 0 };
+        Backing { allocation, storage: Storage::Owned { bytes, offset: 0, lifetime: allocation }, mark, watch: 0 }
+    }
+
+    fn arena(unmapped: &[GuestRange]) -> Unmapped {
+        Unmapped {
+            inner: OneRun { base: BASE, bytes: vec![0; 192], save_holes: Vec::new() },
+            spans: unmapped.iter().map(|r| (r.base, r.base + r.len)).collect(),
+        }
+    }
+
+    fn reach() -> ResourceRegion {
+        ResourceRegion { resource: Resource::Host, bytes: range(BASE, 192), rect: None, z: None, samples: None }
+    }
+
+    fn found(plan: &AliasPlan<'_>, arena: &dyn Arena) -> Result<Vec<Backing>, &'static str> {
+        let mut runs = Vec::new();
+        plan.resident(arena, reach(), &mut |_, run| { runs.push(run); Ok(()) }).map(|()| runs)
+    }
+
+    /// A PRT page no record calls the device's value (the case K7 names): strict refuses `arena_gap`, carry visits the two runs around it, counts it
+    /// and asks the case provider once. Must change nothing: with the device range naming the page the case provider is not asked, nothing is counted,
+    /// and a retake from the provider stays a retake under carry.
+    #[test]
+    fn k7_an_unmapped_page_no_record_names_is_carried_and_counted_and_a_named_one_is_not() {
+        let (first, middle, last) = (range(BASE, 64), range(BASE + 64, 64), range(BASE + 128, 64));
+        let (a, b) = (owned(first, 1), owned(last, 2));
+        let versions = |_: Backing, _: &mut VisitVersion<'_>| Ok(());
+        let backing = |_: &dyn Arena, _: ResourceRegion| -> Result<Vec<Backing>, &'static str> { Ok(vec![a, b]) };
+        let none = |_: ResourceRegion| -> Result<Vec<GuestRange>, &'static str> { Ok(Vec::new()) };
+        let named = move |_: ResourceRegion| -> Result<Vec<GuestRange>, &'static str> { Ok(vec![middle]) };
+        let asked = Cell::new(0u32);
+        let why = |_: ResourceRegion| -> &'static str { asked.set(asked.get() + 1); "plain_image_no_record" };
+
+        // Strict: the page is a gap, and the case provider is asked for the line.
+        let mut plan = NativeImages::<NoDiag>::alias_plan(&backing, &versions);
+        plan.device = Some(&none);
+        plan.why = Some(&why);
+        assert_eq!(found(&plan, &arena(&[middle])), Err(hole::ARENA_GAP));
+        assert_eq!((asked.get(), plan.carried.get()), (1, 0), "named once, nothing carried");
+
+        // Carry: the runs on both sides, the gap counted, no refusal.
+        plan.carry = true;
+        let before = arena_gap_carried();
+        assert_eq!(found(&plan, &arena(&[middle])), Ok(vec![a, b]));
+        assert_eq!((asked.get(), plan.carried.get()), (2, 1));
+        assert!(arena_gap_carried() > before);
+
+        // Must change nothing: the device range names the page. No case is asked, nothing is counted, the same runs come back.
+        let mut covered = NativeImages::<NoDiag>::alias_plan(&backing, &versions);
+        covered.device = Some(&named);
+        covered.why = Some(&why);
+        covered.carry = true;
+        assert_eq!(found(&covered, &arena(&[middle])), Ok(vec![a, b]));
+        assert_eq!((asked.get(), covered.carried.get()), (2, 0));
+
+        // A retake from the provider is a retake under carry too, never a carried gap.
+        let moved = |_: ResourceRegion| -> Result<Vec<GuestRange>, &'static str> { Err("cpu_write_mapping_changed") };
+        let mut retake = NativeImages::<NoDiag>::alias_plan(&backing, &versions);
+        retake.device = Some(&moved);
+        retake.carry = true;
+        assert_eq!(found(&retake, &arena(&[middle])), Err("cpu_write_mapping_changed"));
+        assert_eq!(retake.carried.get(), 0);
+
+        // No provider at all (every plan the live store did not make): the line says so, and under carry the gap is carried the same way.
+        let mut bare = NativeImages::<NoDiag>::alias_plan(&backing, &versions);
+        assert_eq!(found(&bare, &arena(&[middle])), Err(hole::ARENA_GAP));
+        bare.carry = true;
+        assert_eq!(found(&bare, &arena(&[middle])), Ok(vec![a, b]));
+        assert_eq!(bare.carried.get(), 1);
+    }
+
+    /// Bytes outside every reservation (no mapping, and no PRT aperture, so the arena names nothing non-resident): strict refuses `arena_gap` at the
+    /// snapshot, carry visits the runs that exist and counts one gap, in the middle and at the end of the reach alike. Every byte covered: no count.
+    #[test]
+    fn k7_bytes_outside_every_reservation_are_carried_with_the_runs_that_exist() {
+        let (first, last) = (range(BASE, 64), range(BASE + 128, 64));
+        let (a, b) = (owned(first, 1), owned(last, 2));
+        let whole = [owned(range(BASE, 192), 3)];
+        let versions = |_: Backing, _: &mut VisitVersion<'_>| Ok(());
+        let middle_gap = |_: &dyn Arena, _: ResourceRegion| -> Result<Vec<Backing>, &'static str> { Ok(vec![a, b]) };
+        let end_gap = |_: &dyn Arena, _: ResourceRegion| -> Result<Vec<Backing>, &'static str> { Ok(vec![a]) };
+        let nothing = |_: &dyn Arena, _: ResourceRegion| -> Result<Vec<Backing>, &'static str> { Ok(Vec::new()) };
+        let covered = |_: &dyn Arena, _: ResourceRegion| -> Result<Vec<Backing>, &'static str> { Ok(whole.to_vec()) };
+        let plans = [
+            ("a gap in the middle", NativeImages::<NoDiag>::alias_plan(&middle_gap, &versions), 2usize),
+            ("a gap at the end", NativeImages::<NoDiag>::alias_plan(&end_gap, &versions), 1),
+            ("no run at all", NativeImages::<NoDiag>::alias_plan(&nothing, &versions), 0),
+        ];
+        for (name, mut plan, carried_runs) in plans {
+            assert_eq!(found(&plan, &arena(&[])), Err(hole::ARENA_GAP), "{name}: strict");
+            assert_eq!(plan.carried.get(), 0, "{name}");
+            plan.carry = true;
+            let runs = found(&plan, &arena(&[])).unwrap_or_else(|why| panic!("{name}: carry refused {why}"));
+            assert_eq!((runs.len(), plan.carried.get()), (carried_runs, 1), "{name}: the runs that exist, one gap counted");
+        }
+        // Must change nothing: every byte covered counts nothing with carry on.
+        let mut whole_plan = NativeImages::<NoDiag>::alias_plan(&covered, &versions);
+        whole_plan.carry = true;
+        assert_eq!(found(&whole_plan, &arena(&[])).map(|runs| runs.len()), Ok(1));
+        assert_eq!(whole_plan.carried.get(), 0);
+    }
+
+    /// A write over bytes with no run: strict is the unproven cut (`alias.cuts.gap`, `alias.cuts.tail_gap`); carry cuts what the runs that exist hold
+    /// versions over and counts the gap. A gap that is the device's value is no cut and no count, in both modes.
+    #[test]
+    fn k7_a_write_over_a_gap_cuts_the_versions_over_the_runs_and_counts_the_gap_under_carry() {
+        let (first, middle, last) = (range(BASE, 64), range(BASE + 64, 64), range(BASE + 128, 64));
+        let (a, b) = (owned(first, 1), owned(last, 2));
+        let held = ResourceVersion {
+            id: VersionId(1), region: ResourceRegion { bytes: first, ..reach() }, backing: a,
+            content: Content::Plain, producer: super::super::version::Producer::Host { event: 1 }, origin: None,
+        };
+        let versions = |run: Backing, visit: &mut VisitVersion<'_>| {
+            if run.overlaps(a)? { visit(&held)?; }
+            Ok(())
+        };
+        let backing = |_: &dyn Arena, _: ResourceRegion| -> Result<Vec<Backing>, &'static str> { Ok(vec![a, b]) };
+        let mut plan = NativeImages::<NoDiag>::alias_plan(&backing, &versions);
+        let mut cuts = Vec::new();
+        // Strict: a gap between the runs, and a gap after the last run, are the unproven cut.
+        assert_eq!(plan.cuts(reach(), &[a, b], &mut cuts), Err("resource_alias_unproven"));
+        assert_eq!(plan.cuts(reach(), &[a], &mut cuts), Err("resource_alias_unproven"));
+        assert!(cuts.is_empty(), "a refused cut leaves the plan as it was");
+        plan.carry = true;
+        plan.cuts(reach(), &[a, b], &mut cuts).unwrap();
+        assert_eq!((cuts.len(), plan.carried.get()), (1, 1), "the version over the first run is cut, the gap counted");
+        assert_eq!(cuts[0].affected.bytes, first);
+        cuts.clear();
+        plan.cuts(reach(), &[a], &mut cuts).unwrap();
+        assert_eq!((cuts.len(), plan.carried.get()), (1, 2), "a gap after the last run too");
+        // Must change nothing: a gap the device holds is no cut and no count in either mode.
+        let named = move |_: ResourceRegion| -> Result<Vec<GuestRange>, &'static str> { Ok(vec![middle]) };
+        let mut device = NativeImages::<NoDiag>::alias_plan(&backing, &versions);
+        device.device = Some(&named);
+        let mut again = Vec::new();
+        for carry in [false, true] {
+            device.carry = carry;
+            again.clear();
+            assert_eq!(device.cuts(reach(), &[a, b], &mut again), Ok(()));
+            assert_eq!((again.len(), device.carried.get()), (1, 0));
+        }
     }
 }

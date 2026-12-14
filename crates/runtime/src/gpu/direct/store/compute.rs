@@ -28,6 +28,7 @@ use rdna::translate::{self as tr, BindingKind, ResSpec, Spec, Stage};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const CAPTURE_MAGIC: &[u8; 8] = b"DSA7CC02";
 const PROGRAM_MAGIC: &[u8; 8] = b"DSA7CP02";
@@ -1128,6 +1129,8 @@ pub(crate) struct Facts {
     pub program_id: u64,
     /// Decoded code size of a full object eligible for a saved module lookup, zero otherwise.
     module_bytes: u32,
+    /// A replay uses the content hash to find candidates, then compares all instruction words.
+    replay_words: Option<Arc<[u32]>>,
     /// COMPUTE_PGM_RSRC1 of the header: the float mode the program was translated for (`CsProgram::rsrc1`).
     pub rsrc1: u32,
     /// The program's highest named VGPR plus one, made once from the stored code when the program is added (`CsProgram::vgprs`).
@@ -1189,6 +1192,102 @@ impl Facts {
 // `ComputeRegs::vgprs` and `ComputeRegs::float_mode`. Wave size is already in ComputeId.
 const TRANSLATION_RSRC1_MASK: u32 = 0x3f | (0xff << 12) | (1 << 21) | (1 << 23) | (1 << 26);
 
+/// Translation-relevant registers established at a recorded dispatch.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct ReplayDispatch {
+    pub wave64: bool,
+    pub rsrc1: u32,
+    pub rsrc2: u32,
+    pub local: [u32; 3],
+    pub needs_partial_tail: bool,
+}
+
+/// Installed candidates for a saved registration. A hash only indexes the bucket.
+#[derive(Default)]
+pub(crate) struct ReplayForms(HashMap<ComputeId, Vec<Facts>>);
+
+/// Require the terminal word to be an instruction, even at the exact boundary
+/// of the saved bytes. A literal with the same bits cannot end the program.
+pub(crate) fn replay_program_extent(words: &[u32]) -> Option<usize> {
+    let insts = rdna::decode_native_program(words).ok()?;
+    let last = insts.last().filter(|inst| inst.is_endpgm())?;
+    if insts.iter().filter_map(rdna::Inst::branch_target).any(|target| insts.binary_search_by_key(&target, |i| i.pc).is_err()) {
+        return None;
+    }
+    Some(last.pc as usize / 4 + last.len as usize)
+}
+
+impl ReplayForms {
+    pub(crate) fn holds(&self, hash: u64, words: &[u32], module: bool, config: ReplayDispatch) -> bool {
+        let Some(cs) = std::num::NonZeroU64::new(hash) else { return false };
+        let id = ComputeId { cs, spec: contract::ComputeSpec { wave64: config.wave64 } };
+        let Some(forms) = self.0.get(&id) else { return false };
+        let compatible = forms.iter().filter(|f| {
+            (f.from_registers || module && f.module_bytes as usize == std::mem::size_of_val(words))
+                && f.replay_words.as_deref() == Some(words)
+                && f.local_size == config.local
+                && (f.rsrc1 ^ config.rsrc1) & TRANSLATION_RSRC1_MASK == 0
+                && (!config.needs_partial_tail || f.partial_tail)
+        });
+        // Use the same ordering as a dispatch lookup. The exception-enable fallback
+        // is allowed only when the ordinary header lookup also permits it.
+        let exact = compatible.clone().any(|f| f.rsrc2 == config.rsrc2);
+        let mut hits = compatible.filter(|f| {
+            if exact {
+                f.rsrc2 == config.rsrc2
+            } else {
+                crate::gpu::native_frame::compute::rsrc2_matches_header(config.rsrc2, f.rsrc2)
+            }
+        });
+        hits.next().is_some_and(|first| hits.all(|other| first.same_translation(other)))
+    }
+}
+
+/// Built-in compute objects placed by the original executable's own references.
+/// Only the decoded instruction extent is used. Object padding carries no evidence.
+pub(crate) struct ReplayExecutable(BTreeMap<u64, Option<Box<[u32]>>>);
+
+impl ReplayExecutable {
+    pub(crate) fn read(game: &Path) -> Result<Self, &'static str> {
+        let eboot = super::ebootset::read(game);
+        if let Some(reason) = eboot.unread {
+            return Err(reason);
+        }
+        let mut programs = Self(BTreeMap::new());
+        for program in &eboot.programs {
+            let Some(address) = crate::mem::MODULE_BASE.checked_add(program.code_at) else { continue };
+            let mut words: Vec<_> = program.raw.code.chunks_exact(4)
+                .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+                .collect();
+            let Some(extent) = replay_program_extent(&words) else { continue };
+            words.truncate(extent);
+            programs.add(address, words.into_boxed_slice());
+        }
+        Ok(programs)
+    }
+
+    fn add(&mut self, address: u64, words: Box<[u32]>) {
+        use std::collections::btree_map::Entry;
+        match self.0.entry(address) {
+            Entry::Vacant(entry) => { entry.insert(Some(words)); }
+            Entry::Occupied(mut entry) => {
+                if entry.get().as_deref() != Some(&words[..]) {
+                    entry.insert(None);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn matches(&self, address: u64, words: &[u32]) -> bool {
+        self.0.get(&address).and_then(Option::as_deref) == Some(words)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(address: u64, words: &[u32]) -> Self {
+        Self(BTreeMap::from([(address, Some(words.into()))]))
+    }
+}
+
 /// The lookup names (STAGE2-CONTRACTS section 5, plus one the contract does not have).
 pub(crate) mod lookup {
     pub const STORE_MISS: &str = "store_miss";
@@ -1249,9 +1348,11 @@ impl ComputeIndex {
             // Keep the distinct refusal names of the two word scans.
             Err(_) => (Err("vgpr_decode_failed"), Err("program_use_decode_failed")),
         };
+        let module_bytes = program.module_bytes(spec.wave64);
         let facts = Facts {
             program_id,
-            module_bytes: program.module_bytes(spec.wave64),
+            module_bytes,
+            replay_words: (module_bytes != 0 || program.from_registers).then(|| Arc::from(&program.cs.code[..])),
             rsrc1: regs.rsrc1,
             vgprs,
             uses,
@@ -1437,6 +1538,18 @@ impl ComputeIndex {
             keys.push(ReplayKey::ReadOnlyModule { hash: id.cs.get(), bytes: first.module_bytes as usize });
         }
         keys
+    }
+
+    /// Checked companion to the address-only reader's legacy keys. Keep every
+    /// installed form until the recorded dispatch can separate the candidates.
+    pub(crate) fn replay_forms(&self) -> ReplayForms {
+        ReplayForms(self.by_id.iter().filter_map(|(&id, forms)| {
+            let forms: Vec<_> = forms.iter().filter(|form| {
+                form.replay_words.is_some() && self.objects.contains_key(&form.program_id)
+                    && self.slots.contains_key(&form.program_id)
+            }).cloned().collect();
+            (!forms.is_empty()).then_some((id, forms))
+        }).collect())
     }
 
     /// The registered content hashes of the stored programs built from dispatch registers (no shader object).
@@ -2590,6 +2703,120 @@ mod tests {
         index.insert(&a.program, &a.resources).unwrap();
         index.insert(&b.program, &b.resources).unwrap();
         assert!(index.facts(&id).is_ok());
+    }
+
+    #[test]
+    fn j1_prepared_forms_require_exact_code_and_resolve_only_a_unique_configuration() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let capture = ComputeCapture::new(modifier_pair_header(), &EBOOT_CODE, 1).unwrap();
+        let a = lower(&capture, true, Some(&[buffer(75, 4012)])).unwrap();
+        let config = ReplayDispatch { wave64: true, rsrc1: 0x402c_0041, rsrc2: 0x90, local: [64, 1, 1], needs_partial_tail: false };
+        let hash = capture.code_hash;
+        let mut index = ComputeIndex::new();
+        index.insert(&a.program, &a.resources).unwrap();
+        assert!(!index.replay_forms().holds(hash, &EBOOT_CODE, true, config));
+        install_replay_object(&mut index, &a);
+        let forms = index.replay_forms();
+        assert!(forms.holds(hash, &EBOOT_CODE, true, config));
+        assert!(!forms.holds(hash, &EBOOT_CODE, false, config));
+        assert!(!forms.holds(hash, &EBOOT_CODE[..8], true, config));
+        let mut different_words = EBOOT_CODE;
+        different_words[2] ^= 1;
+        assert!(!forms.holds(hash, &different_words, true, config), "even under the same bucket hash");
+        assert!(!forms.holds(hash, &EBOOT_CODE, true, ReplayDispatch { rsrc1: config.rsrc1 ^ (1 << 12), ..config }));
+        assert!(!forms.holds(hash, &EBOOT_CODE, true, ReplayDispatch { rsrc2: 0, ..config }));
+        assert!(!forms.holds(hash, &EBOOT_CODE, true, ReplayDispatch { local: [32, 1, 1], ..config }));
+        assert!(!forms.holds(hash, &EBOOT_CODE, true, ReplayDispatch { wave64: false, ..config }));
+
+        let wave32 = lower(&capture, false, Some(&[buffer(75, 4012)])).unwrap();
+        let mut wave32 = wave32;
+        wave32.program.modifier |= 1 << 15;
+        index.insert(&wave32.program, &wave32.resources).unwrap();
+        install_replay_object(&mut index, &wave32);
+        let forms = index.replay_forms();
+        assert!(forms.holds(hash, &EBOOT_CODE, true, config));
+        assert!(forms.holds(hash, &EBOOT_CODE, true, ReplayDispatch { wave64: false, ..config }));
+
+        let mut conflict = lower(&ComputeCapture::new(modifier_pair_header(), &EBOOT_CODE, 0x21).unwrap(),
+            true, Some(&[buffer(75, 4012)])).unwrap();
+        conflict.resources[0].writes = !conflict.resources[0].writes;
+        index.insert(&conflict.program, &conflict.resources).unwrap();
+        install_replay_object(&mut index, &conflict);
+        assert!(!index.replay_forms().holds(hash, &EBOOT_CODE, true, config), "packet modifier alone cannot distinguish translations");
+    }
+
+    #[test]
+    fn j1_recorded_metadata_dispatch_registers_and_proves_the_full_fill_extent() {
+        use crate::gpu::native_frame::{compute, fillproof, savefmt, trace};
+        use crate::gpu::native_frame::compute::{AgcRegistry, GuestRange, Lookup, ProgramRegistry};
+        use crate::gpu::native_frame::file_host::{Save, testsave::{Deflate, TestFrame, display, temp_dir, write}};
+        use crate::gpu::native_frame::lr::hdrless::{self, Feed, refusal};
+        use crate::hle::libs::agc_cmd::op;
+
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let code = 0x8_0271_be00;
+        let base = code & !0xffff;
+        let user = [0xea76_8000, 0x10_0010, 0x1400, 0x4_bfac, 0, 0, 0, 0];
+        let initiator = 0x61;
+        let dims = [0x1400, 1, 1];
+        let pkt = |opcode: u32, payload: &[u32]| {
+            let mut words = vec![0xc000_0000 | ((payload.len() as u32 - 1) << 16) | (opcode << 8)];
+            words.extend_from_slice(payload);
+            words
+        };
+        let commands = [
+            pkt(op::SET_SH_REG, &[REG_PGM_LO, (code >> 8) as u32, (code >> 40) as u32]),
+            pkt(op::SET_SH_REG, &[REG_RSRC1, 0x402c_0041, 0x90]),
+            pkt(op::SET_SH_REG, &[REG_NUM_THREAD_X, 64, 1, 1]),
+            pkt(op::SET_SH_REG, &[&[compute::REG_USER_DATA], user.as_slice()].concat()),
+            pkt(op::DISPATCH_DIRECT, &[dims[0], dims[1], dims[2], initiator]),
+        ].concat();
+        let mut block = vec![0; (code - base) as usize];
+        block.extend(EBOOT_CODE.iter().flat_map(|word| word.to_le_bytes()));
+        let trace = trace::SharedBuf::default();
+        let writer = trace::TraceWriter::with_writer(Box::new(trace.clone())).unwrap();
+        writer.set_active(true);
+        writer.record(crate::gpu::GFX, trace::KIND_SUBMISSION_START, 1, &[]);
+        writer.record(crate::gpu::GFX, trace::KIND_SUBMISSION_BUFFER, base + 0x1_0000, &commands);
+        writer.set_active(false);
+        let dir = temp_dir("j1-fill");
+        write(&dir, "j1-fill", &[TestFrame { flip: 1, display: display(), trace: trace.0.lock().clone(), blocks: vec![(base, block)] }], Deflate::Zlib);
+        let meta = dir.join("meta.txt");
+        let original = std::fs::read_to_string(&meta).unwrap();
+        // An unrelated CPU write can coexist with the executable's original code.
+        std::fs::write(&meta, format!("{original}frame.0.cpuw=cpuw-0.pages pages=1 failed_takes=0\n")).unwrap();
+        savefmt::write_cpuw_pages(&dir, 0, &[base]).unwrap();
+        let save = Arc::new(Save::open(&dir).unwrap());
+        let executable = Arc::new(ReplayExecutable::for_test(code, &EBOOT_CODE));
+        let mut index = ComputeIndex::new();
+        for modifier in [1, 0x21] {
+            let capture = ComputeCapture::new(modifier_pair_header(), &EBOOT_CODE, modifier).unwrap();
+            let prepared = lower(&capture, true, Some(&[buffer(75, 4012)])).unwrap();
+            index.insert(&prepared.program, &prepared.resources).unwrap();
+            install_replay_object(&mut index, &prepared);
+        }
+        let mut feed = Feed::with_prepared(index.replay_forms());
+        let read = |exe| hdrless::pre_pass_with_executable(&save, 0, exe).unwrap();
+        let wrong = Arc::new(ReplayExecutable::for_test(code + 0x100, &EBOOT_CODE));
+        for no_evidence in [read(None), read(Some(wrong))] {
+            assert_eq!(feed.feed(&no_evidence).unwrap().refused[refusal::NOT_IN_STORE], [(code, 1)]);
+            assert_eq!(AgcRegistry.lookup(code), Lookup::Absent);
+        }
+        let frame = read(Some(executable.clone()));
+        assert_eq!(feed.feed(&frame).unwrap().registered, 1);
+        assert_eq!(feed.feed(&frame).unwrap().kept, 1);
+        assert!(matches!(AgcRegistry.lookup(code), Lookup::Registered { size: 36, .. }));
+
+        let shape = fillproof::prove(&rdna::decode_native_program(&EBOOT_CODE).unwrap(), 8).unwrap();
+        let local = [64, 1, 1];
+        let launch = compute::direct_launch(dims, [0; 3], initiator, local, [65535; 3]).unwrap();
+        let fill = fillproof::dispatch_fill(&shape, &user, 0x90, launch.count, local, launch.whole_threads).unwrap();
+        assert_eq!(fill.range, GuestRange { base: 0x10ea_768000, len: 0x14000 });
+        assert_eq!(fill.word, 0);
+
+        savefmt::write_cpuw_pages(&dir, 0, &[code & !4095]).unwrap();
+        let lost = read(Some(executable));
+        assert_eq!(feed.feed(&lost).unwrap_err().code, code);
     }
 
     #[test]

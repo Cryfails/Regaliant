@@ -13,8 +13,9 @@
 //!    lists the programs a dispatch ran that no header names, each read from the saved blocks to its `s_endpgm` exactly as
 //!    `SavedRegistry::find_headerless` reads it (4 reads of 128, 512, 2048, 8192 words): its address, its bytes, its content hash
 //!    (`compute::content_hash`, the id a store holds a program under) and how many dispatches ran it.
-//! 2. [`Feed::feed`]: a program built from registers, or one complete translation of the same decoded length in a proven
-//!    read-only module, is registered under its address with the size its
+//! 2. The checked feed compares every instruction with the installed store forms and checks the registers
+//!    and packet for each dispatch at that address. Detached objects need independent module evidence.
+//!    [`Feed::feed`] registers the proven program under its address with the size its
 //!    words span, through the HLE's own registration call (`agc::register_saved_shader`) over an object image made of the fields that call
 //!    reads (magic, version, type 0, the program register pair, the code size), all from the dispatch's own program address and the
 //!    words read. The live registry then answers as it does for the game's registration: the engine reads and hashes the same words
@@ -27,16 +28,18 @@
 //! one registry insert per newly identified program. Nothing runs per frame, draw or dispatch afterwards: the engine's lookups are the
 //! registry's own.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use crate::gpu::native_frame::compute::{self, content_hash, program_extent, Lookup, ProgramRegistry, ReplayKey};
+use crate::gpu::native_pass::direct::store::compute::{ReplayDispatch, ReplayExecutable, ReplayForms, replay_program_extent};
+use crate::gpu::native_frame::compute::{self, content_hash, Lookup, ProgramRegistry, ReplayKey};
 use crate::gpu::native_frame::file_host::{FileHost, Save};
 use crate::gpu::native_frame::issue::arena::LiveTable;
 use crate::gpu::native_frame::lr::regfeed::{self, AskRegistry};
-use crate::gpu::native_frame::reader::{CommandCtx, CommandHook};
+use crate::gpu::native_frame::reader::{self, CommandCtx, CommandHook};
+use crate::gpu::native_frame::{regs::Space, savefmt};
 use crate::hle::libs::agc;
 use crate::hle::libs::agc_cmd::op;
 
@@ -63,8 +66,13 @@ pub struct Headerless {
     pub bytes: usize,
     /// The content hash of those words (`compute::content_hash`).
     pub hash: u64,
+    words: Vec<u32>,
     /// The frame independently proves stable, read-only module backing for the entire code.
     module: bool,
+    /// The original executable and this older capture independently agree on the code.
+    executable: bool,
+    /// A missing register or packet field cannot select a prepared form.
+    configs: BTreeSet<Option<ReplayDispatch>>,
     /// Dispatches of the frame that ran it (direct and indirect).
     pub dispatches: u64,
 }
@@ -91,6 +99,12 @@ impl Headerless {
     pub(crate) fn held_by(&self, store: &HashSet<ReplayKey>) -> bool {
         store.contains(&ReplayKey::Registers(self.hash))
             || self.module && store.contains(&ReplayKey::ReadOnlyModule { hash: self.hash, bytes: self.bytes })
+    }
+
+    fn held_by_prepared(&self, forms: &ReplayForms) -> bool {
+        !self.configs.is_empty() && self.configs.iter().all(|config| {
+            config.is_some_and(|config| forms.holds(self.hash, &self.words, self.module || self.executable, config))
+        })
     }
 }
 
@@ -119,22 +133,117 @@ fn stable_module(host: &FileHost, code: u64, bytes: usize) -> bool {
     })
 }
 
+/// Old saves have no map table. The executable establishes where the game's
+/// own code places the object and its instructions. A complete CPU write log
+/// must also leave those pages alone, including writable ELF segments.
+struct LegacyWrites {
+    cpu_pages: Vec<u64>,
+    gpu_ranges: Vec<(u64, u64)>,
+}
+
+impl LegacyWrites {
+    fn read(save: &Save, frame: usize) -> Option<Self> {
+        if save.meta.maps.get(frame)?.is_some() || !save.meta.mapchg.get(frame)?.is_empty()
+            || !save.meta.map_changes.get(frame)?.is_empty()
+        {
+            return None;
+        }
+        let meta = std::fs::read_to_string(save.dir.join("meta.txt")).ok()?;
+        let line = format!("frame.{frame}.cpuw=cpuw-{frame}.pages pages=");
+        let (pages, failed) = meta.lines().find_map(|s| s.strip_prefix(&line))?.split_once(" failed_takes=")?;
+        let count = pages.parse::<usize>().ok()?;
+        if failed.parse::<u64>().ok()? != 0 {
+            return None;
+        }
+        let cpu_pages = savefmt::read_cpuw_pages(&save.dir, frame).ok()?;
+        if cpu_pages.len() != count || cpu_pages.iter().any(|page| page % 4096 != 0)
+            || cpu_pages.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return None;
+        }
+        Some(Self { cpu_pages, gpu_ranges: save.gpu_writes(frame).ok()?.unwrap_or_default() })
+    }
+
+    fn unchanged(&self, code: u64, bytes: usize) -> bool {
+        let Some(end) = code.checked_add(bytes as u64) else { return false };
+        let page = code & !4095;
+        let cpu = self.cpu_pages.partition_point(|&start| start < page);
+        let gpu = self.gpu_ranges.partition_point(|&(_, stop)| stop <= code);
+        !self.cpu_pages.get(cpu).is_some_and(|&start| start < end)
+            && !self.gpu_ranges.get(gpu).is_some_and(|&(start, _)| start < end)
+    }
+}
+
+fn dispatch_config(c: &CommandCtx<'_>) -> Option<ReplayDispatch> {
+    use compute::{REG_NUM_THREAD_X, REG_PGM_LO, REG_RSRC1, REG_RSRC2};
+    let packet = reader::decide_dispatch_packet(
+        &mut rdna::seal::Evaluation::off(),
+        c.opcode == op::DISPATCH_INDIRECT, c.predicated, c.payload.len() as u64,
+        &|index| c.payload[index as usize], c.bases_unknown, c.dispatch_indirect_base,
+    );
+    let canonical = compute::whole_launch(&packet, c.regs);
+    let (packet, regs) = canonical.as_ref().map_or((&packet, c.regs), |(packet, regs)| (packet, regs));
+    let packet = packet.as_ref().ok()?;
+    if compute::initiator_refusal(packet.initiator).is_some() || compute::partial_tg_en_without_counts(packet.initiator, regs) {
+        return None;
+    }
+    if ![REG_PGM_LO, REG_PGM_LO + 1, REG_RSRC1, REG_RSRC2, REG_NUM_THREAD_X, REG_NUM_THREAD_X + 1, REG_NUM_THREAD_X + 2]
+        .into_iter().all(|r| regs.proven(Space::Sh, r))
+    {
+        return None;
+    }
+    let header = compute::DispatchHeader::read(regs).ok()?;
+    if header.local.contains(&0) {
+        return None;
+    }
+    Some(ReplayDispatch {
+        wave64: packet.initiator & compute::INITIATOR_W32 == 0,
+        rsrc1: regs.get(Space::Sh, REG_RSRC1),
+        rsrc2: header.rsrc2,
+        local: header.local,
+        needs_partial_tail: regs.tail.counts != [0; 3] || regs.tail.indirect_dims,
+    })
+}
+
 /// One exact read per attempted extent, once per distinct address and frame. Never
 /// hash synthetic zeroes from a hole. A complete decode must end inside the read.
 pub(crate) fn read_program(host: &FileHost, table: &LiveTable, code: u64) -> Option<Headerless> {
-    for words in READ_WORDS {
-        if !table.contains(code, 4 * words) {
-            continue;
+    let mut raw = Vec::new();
+    let read = |count: u64, raw: &mut Vec<u8>| {
+        if !code.checked_add(4 * count).is_some_and(|end| table.is_live(code, end)) {
+            return false;
         }
-        let mut raw = vec![0; 4 * words as usize];
-        host.read_saved_exact(code, &mut raw).ok()?;
-        let ws: Vec<_> = raw.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
-        let Ok(n) = program_extent(&ws) else { continue };
-        if n == 0 || n >= ws.len() || !rdna::native_end_word(ws[n - 1]) {
-            continue;
+        raw.resize(4 * count as usize, 0);
+        host.read_saved_exact(code, raw).is_ok()
+    };
+    let mut previous = 0;
+    for limit in READ_WORDS {
+        let full = read(limit, &mut raw);
+        if !full {
+            // Code may end immediately before an absent byte. Find its exact
+            // readable prefix without extending the shader through that hole.
+            let (mut lo, mut hi) = (previous, limit);
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if read(mid, &mut raw) { lo = mid; } else { hi = mid; }
+            }
+            if lo == previous || !read(lo, &mut raw) {
+                return None;
+            }
         }
-        let bytes = 4 * n;
-        return Some(Headerless { code, bytes, hash: content_hash(&ws[..n]), module: stable_module(host, code, bytes), dispatches: 0 });
+        let mut words: Vec<_> = raw.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        if let Some(n) = replay_program_extent(&words) {
+            words.truncate(n);
+            let bytes = 4 * n;
+            return Some(Headerless {
+                code, bytes, hash: content_hash(&words), words, module: stable_module(host, code, bytes),
+                executable: false, configs: BTreeSet::new(), dispatches: 0,
+            });
+        }
+        if !full {
+            return None;
+        }
+        previous = limit;
     }
     None
 }
@@ -149,6 +258,8 @@ struct Ask {
     host: Arc<FileHost>,
     table: Arc<LiveTable>,
     counted: Arc<Mutex<Counted>>,
+    executable: Option<Arc<ReplayExecutable>>,
+    legacy_writes: Option<Arc<LegacyWrites>>,
 }
 
 impl CommandHook for Ask {
@@ -162,17 +273,38 @@ impl CommandHook for Ask {
             return;
         }
         let mut counted = self.counted.lock();
-        let e = counted.entry(addr).or_insert_with(|| (0, read_program(&self.host, &self.table, addr)));
+        let e = counted.entry(addr).or_insert_with(|| {
+            let program = read_program(&self.host, &self.table, addr).map(|mut program| {
+                program.executable = self.executable.as_ref().is_some_and(|exe| exe.matches(addr, &program.words))
+                    && self.legacy_writes.as_ref().is_some_and(|log| log.unchanged(addr, program.bytes));
+                program
+            });
+            (0, program)
+        });
         e.0 += 1;
+        if let Some(program) = &mut e.1 {
+            program.configs.insert(dispatch_config(c));
+        }
     }
 }
 
 /// What frame `frame` runs, for the registrations: the header pairs (as `regfeed::pre_pass`) and the programs no header names. Reader-only:
 /// no device, nothing drawn. Errors are the save's.
 pub fn pre_pass(save: &Arc<Save>, frame: usize) -> Result<FramePrograms, String> {
+    pre_pass_with_executable(save, frame, None)
+}
+
+/// Walk the recorded dispatches using an untouched view of the captured code.
+/// The original game executable is optional when the save has kernel map evidence.
+pub(crate) fn pre_pass_with_executable(save: &Arc<Save>, frame: usize, executable: Option<Arc<ReplayExecutable>>) -> Result<FramePrograms, String> {
     let counted = Arc::new(Mutex::new(Counted::new()));
+    let code_host = Arc::new(FileHost::new(save.clone(), frame)?);
+    let legacy_writes = executable.as_ref().and_then(|_| LegacyWrites::read(save, frame)).map(Arc::new);
     let walk = regfeed::walk_frame(save, frame, &|w| {
-        Box::new(Ask { inner: AskRegistry { registry: w.registry.clone() }, host: w.host.clone(), table: w.table.clone(), counted: counted.clone() })
+        Box::new(Ask {
+            inner: AskRegistry { registry: w.registry.clone() }, host: code_host.clone(), table: w.table.clone(),
+            counted: counted.clone(), executable: executable.clone(), legacy_writes: legacy_writes.clone(),
+        })
     })?;
     let mut out = FramePrograms { pairs: walk.registry.found(), ..FramePrograms::default() };
     for (code, (dispatches, read)) in std::mem::take(&mut *counted.lock()) {
@@ -258,13 +390,22 @@ pub struct Changed {
 
 /// The session's headerless registrations and the saved store keys.
 pub struct Feed {
-    store: HashSet<ReplayKey>,
-    registered: BTreeMap<u64, u64>,
+    store: Store,
+    registered: BTreeMap<u64, (u64, Vec<u32>)>,
+}
+
+enum Store {
+    Keys(HashSet<ReplayKey>),
+    Prepared(ReplayForms),
 }
 
 impl Feed {
     pub fn new(store: &[ReplayKey]) -> Feed {
-        Feed { store: store.iter().copied().collect(), registered: BTreeMap::new() }
+        Feed { store: Store::Keys(store.iter().copied().collect()), registered: BTreeMap::new() }
+    }
+
+    pub(crate) fn with_prepared(forms: ReplayForms) -> Feed {
+        Feed { store: Store::Prepared(forms), registered: BTreeMap::new() }
     }
 
     /// Registers what `frame` ran that no header names, as far as the store holds it. A refusal of the registration call itself is counted
@@ -272,30 +413,39 @@ impl Feed {
     pub fn feed(&mut self, frame: &FramePrograms) -> Result<FeedReport, Changed> {
         let mut report = FeedReport::default();
         for u in &frame.unread {
-            if let Some(&was) = self.registered.get(&u.code) {
+            if let Some(&(was, _)) = self.registered.get(&u.code) {
                 return Err(Changed { code: u.code, was, now: None });
             }
             report.refused.entry(refusal::UNREAD).or_default().push((u.code, u.dispatches));
         }
         for p in &frame.headerless {
-            let earlier = self.registered.get(&p.code).copied();
-            if !p.held_by(&self.store) {
-                if let Some(was) = earlier {
+            let earlier = self.registered.get(&p.code);
+            let held = match &self.store {
+                Store::Keys(keys) => p.held_by(keys),
+                Store::Prepared(forms) => p.held_by_prepared(forms),
+            };
+            if !held {
+                if let Some(&(was, _)) = earlier {
                     return Err(Changed { code: p.code, was, now: Some(p.hash) });
                 }
                 report.refused.entry(refusal::NOT_IN_STORE).or_default().push((p.code, p.dispatches));
                 continue;
             }
-            if earlier == Some(p.hash) {
+            if earlier.is_some_and(|(hash, words)| *hash == p.hash && *words == p.words) {
                 report.kept += 1;
                 continue;
             }
             match register_one(p) {
                 Ok(()) => {
-                    self.registered.insert(p.code, p.hash);
+                    self.registered.insert(p.code, (p.hash, p.words.clone()));
                     report.registered += 1;
                 }
-                Err(name) => report.refused.entry(name).or_default().push((p.code, p.dispatches)),
+                Err(name) => {
+                    if let Some(&(was, _)) = earlier {
+                        return Err(Changed { code: p.code, was, now: Some(p.hash) });
+                    }
+                    report.refused.entry(name).or_default().push((p.code, p.dispatches));
+                }
             }
         }
         Ok(report)
@@ -379,6 +529,13 @@ mod tests {
     const E_WORDS: [u32; 1] = [END];
     const F_WORDS: [u32; 2] = [NOP, END];
 
+    fn example(code: u64, words: &[u32], dispatches: u64) -> Headerless {
+        Headerless {
+            code, words: words.into(), bytes: std::mem::size_of_val(words), hash: content_hash(words),
+            configs: BTreeSet::from([None]), module: false, executable: false, dispatches,
+        }
+    }
+
     /// Programs: A with a header after it (+0x0, header +0x100), headerless E (+0x2000), headerless F (+0x3000); G no end within 8192 words
     /// (+0x4000, nops to the block's end... 0x4000 + 0x8000 stays inside); one program at +0x8_0000 outside the saved block.
     fn mixed(base: u64) -> Arc<Save> {
@@ -411,8 +568,8 @@ mod tests {
         assert_eq!(found.pairs, regfeed::pre_pass(&save, 0).unwrap());
         // E ran twice direct and once indirect; F once. A is not listed, and neither is the dispatch with program address 0.
         let want = vec![
-            Headerless { module: false, code: base + 0x2000, bytes: 4, hash: content_hash(&E_WORDS), dispatches: 3 },
-            Headerless { module: false, code: base + 0x3000, bytes: 8, hash: content_hash(&F_WORDS), dispatches: 1 },
+            example(base + 0x2000, &E_WORDS, 3),
+            example(base + 0x3000, &F_WORDS, 1),
         ];
         assert_eq!(found.headerless, want);
         // G (no s_endpgm in the longest read) and the program outside the block are unread, by address, with their dispatches.
@@ -474,20 +631,20 @@ mod tests {
     #[test]
     fn words_that_change_at_a_registered_address_are_registered_again_if_the_store_holds_them_and_stop_otherwise() {
         let base = 0x4_1400_0000;
-        let e = |hash, bytes| Headerless { module: false, code: base, bytes, hash, dispatches: 1 };
+        let e = |hash, words: &[u32]| Headerless { hash, ..example(base, words, 1) };
         let frame = |p: Headerless| FramePrograms { headerless: vec![p], ..FramePrograms::default() };
         let (h1, h2, h3) = (content_hash(&E_WORDS), content_hash(&F_WORDS), 0xABCD);
         let mut feed = Feed::new(&[Registers(h1), Registers(h2)]);
-        assert_eq!(feed.feed(&frame(e(h1, 4))).map(|r| r.registered), Ok(1));
+        assert_eq!(feed.feed(&frame(e(h1, &E_WORDS))).map(|r| r.registered), Ok(1));
         let first = match AgcRegistry.lookup(base) {
             Lookup::Registered { number, size: 4 } => number,
             other => panic!("{other:?}"),
         };
         // New words the store holds: registered again (a new registration number, the new size).
-        assert_eq!(feed.feed(&frame(e(h2, 8))).map(|r| r.registered), Ok(1));
+        assert_eq!(feed.feed(&frame(e(h2, &F_WORDS))).map(|r| r.registered), Ok(1));
         assert!(matches!(AgcRegistry.lookup(base), Lookup::Registered { number, size: 8 } if number != first));
         // New words the store does not hold: the old registration would answer for them, so the session stops.
-        assert_eq!(feed.feed(&frame(e(h3, 4))), Err(Changed { code: base, was: h2, now: Some(h3) }));
+        assert_eq!(feed.feed(&frame(e(h3, &E_WORDS))), Err(Changed { code: base, was: h2, now: Some(h3) }));
     }
 
     #[test]
@@ -556,6 +713,28 @@ mod tests {
         assert_eq!(FeedReport::default().line(), "headerless programs: 0 registered, 0 already, left unregistered: none");
     }
 
+    #[test]
+    fn j1_a_program_can_end_at_the_last_saved_word() {
+        let base = 0x4_1800_0000;
+        let code = base + 0xff00;
+        let mut exact = [NOP; 64];
+        exact[63] = END;
+        let mut missing_end = exact;
+        // s_mov_b32 s0, literal. The word with s_endpgm's bits is its immediate.
+        missing_end[62] = 0xbe80_00ff;
+        for (words_at_end, complete) in [(&exact, true), (&missing_end, false)] {
+            let save = save_of("hdrless-boundary", base, |mem| words(mem, base, code, words_at_end), [set_sh(code), direct()].concat());
+            let found = pre_pass(&save, 0).unwrap();
+            if complete {
+                assert_eq!(found.headerless, [example(code, words_at_end, 1)]);
+                assert!(found.unread.is_empty());
+            } else {
+                assert!(found.headerless.is_empty());
+                assert_eq!(found.unread, [Unread { code, dispatches: 1 }]);
+            }
+        }
+    }
+
     /// The listing over a real save (`cargo test ... -- --ignored --nocapture`): `DS_HDRLESS_SAVE` names the save's folder. Prints, per
     /// frame, the programs no header names with their words' hash, bytes and dispatches. Reads the save only.
     #[test]
@@ -580,7 +759,7 @@ mod tests {
     fn the_object_image_names_the_program_the_registration_call_reads() {
         // A program address with bits above 40 (the high register pair word), a size of one word and the largest read.
         for (code, bytes) in [(0x4_1600_0000u64, 4usize), (0x4_1600_1000, 4 * 8192), (0x12_3400_5600, 20)] {
-            register_one(&Headerless { module: false, code, bytes, hash: 0, dispatches: 0 }).unwrap();
+            register_one(&Headerless { bytes, ..example(code, &[], 0) }).unwrap();
             assert!(matches!(AgcRegistry.lookup(code), Lookup::Registered { size, .. } if size == bytes), "{code:#x}");
         }
     }

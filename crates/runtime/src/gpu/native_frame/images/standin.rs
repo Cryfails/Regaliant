@@ -20,6 +20,7 @@
 
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::images::refill::take_reach;
+use crate::gpu::native_frame::images::refill::dcckeys::{CarryKeys, Compose, KeysMade};
 use crate::gpu::native_frame::issue::seam::UnrunBook;
 use crate::gpu::native_frame::issue::taint::STAND_IN;
 use rdna::seal::{Evaluation, Off as SealOff};
@@ -36,13 +37,24 @@ pub const CARRY_CONTENTS_OWED: &str = "carry_contents_owed";
 pub const VIEW_UNFILLED_OWED: &str = "view_unfilled_owed";
 /// A bound view's contents are still unproven after the upload (`carry_unproven_view`); the command reads the image as it is.
 pub const VIEW_CONTENTS_OWED: &str = "view_contents_owed";
-/// Kinds of image `carry_upload` has no upload route for (named by `carry_plan`; the report says what a PC way would be for each).
+/// Kinds of image `carry_upload` has no upload route for (named by `carry_plan` or the stencil plane's route; the report says what a PC way would be for each).
+/// `CARRY_NO_ROUTE_PLANE` is now only a multisampled stencil plane (its fused store is `heldstencil.rs`'s, which the carry call cannot reach).
+/// `CARRY_NO_ROUTE_COMPRESSED` and `CARRY_NO_ROUTE_INCOMPLETE` are no longer given by `carry_plan` (owner G487, unit N3): a compressed image takes the DCC key
+/// retake (`carry_keys_for`) or its data bytes as plain texels, an incomplete image takes the cells no recorded writer covered. They stay as the names of
+/// the owed counts below, so a census reads one string for each kind.
 pub const CARRY_NO_ROUTE_PLANE: &str = "carry_contents_depth_plane";
 pub const CARRY_NO_ROUTE_COMPRESSED: &str = "carry_contents_compressed";
 pub const CARRY_NO_ROUTE_INCOMPLETE: &str = "carry_contents_incomplete";
 pub const CARRY_NO_ROUTE_LAYOUT: &str = "carry_contents_layout";
+/// Owed counts of the kinds `carry_upload` now serves from the game's memory as it stands (`stand_in:<name>` beside `read_before_write`, never a refusal):
+/// a compressed image whose keys could not be retaken (its data bytes were taken as plain texels), and an image an earlier writer of unknown extent may have
+/// reached (`Entry::incomplete`: the cells no recorded writer covered were taken).
+pub const CARRY_COMPRESSED_OWED: &str = CARRY_NO_ROUTE_COMPRESSED;
+pub const CARRY_INCOMPLETE_OWED: &str = CARRY_NO_ROUTE_INCOMPLETE;
 /// A cell whose memory is not resident or is a hole of a save: the game's memory holds nothing there to give.
 pub const CARRY_NO_MEMORY: &str = "carry_contents_no_memory";
+/// How many DCC specs `State::carry_specs` keeps before it starts again (a spec is a few hundred bytes).
+const CARRY_SPEC_CAP: usize = 4096;
 
 /// What `carry_upload` will give the image at a base: the cells to take from memory, the sparse cells no page backs (proven as the device's
 /// value, nothing copied), whether a skipped or refused writer owes bytes of the cells (counted), and the first cell reason with no route.
@@ -52,6 +64,12 @@ pub(in crate::gpu::native_frame::images) struct CarryPlan {
     pub unbound: Vec<(u32, u32)>,
     pub owed: bool,
     pub blocked: Option<&'static str>,
+    /// The image is compressed (DCC for colour, HTILE for depth): its data bytes are not texels. A colour image takes the DCC key retake first
+    /// (`carry_keys_for`), else every compressed image takes its data bytes as plain texels, counted (`CARRY_COMPRESSED_OWED`).
+    pub compressed: bool,
+    /// An earlier writer of unknown extent may have reached the image (`Entry::incomplete`): the cells no recorded writer covered are taken and counted
+    /// (`CARRY_INCOMPLETE_OWED`).
+    pub incomplete: bool,
 }
 
 /// The commands a read of `addr` that a refused or tainted writer owes comes from: the stand-in note of such a read
@@ -90,6 +108,10 @@ pub(in crate::gpu::native_frame::images) struct State {
     /// The unfilled views this bind met under carry (`unfilled_view_or_taint`): base and the refusal strict would have given. The bind
     /// uploads their levels once its surface is made (`flush_carry_unfilled`), then clears the list.
     pub carry_unfilled: Vec<(u64, &'static str)>,
+    /// G487 carry (unit N3): the spec of the last DCC T# met at each base (`spec_face`), kept so the keys of a compressed image made earlier can be retaken
+    /// for the levels it never held (`carry_keys_for`; `NativeImages::carry_keys_start` needs a `TextureSpec`). Carry only, one entry per base, at most
+    /// `CARRY_SPEC_CAP` of them.
+    pub carry_specs: HashMap<u64, TextureSpec>,
     /// (kind, address): `stand_in:<name>` and the hole it covers, drained by the consumer after each command.
     pub notes: Vec<(String, u64)>,
     /// A counter that grows with every recorded or noted write: a side image copied at an earlier value is stale.
@@ -334,28 +356,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     /// G487 carry: which cells of levels `lo..=hi` and `layers` (first, count) of the image at `base` the store never wrote, and whether
-    /// the game's memory can give them. A cell is taken when no uploaded or covered write proves it (`filled`, a full cover), no command that
-    /// ran touched it (`recorded`; a level an earlier frame's command wrote is in the book and is not taken, unless this frame
-    /// refused its writer), and the memory is resident, not a hole of a save and not another image's newer bytes (`two_homes`). A skipped
-    /// or refused writer over the bytes (`has_skipped_writer`, `voided`) is NOT a reason to keep the cell: its bytes are the game's own, as
-    /// memory holds them, and the plan says `owed` so the read is counted. A sparse cell no page backs is the device's value
-    /// (`unbound`, proven as creation proves it). Err: a kind of image with no upload route (the names say which). Pure; cost: one range
-    /// lookup per cell.
+    /// the game's memory can give them. A cell is taken when no uploaded or covered write proves it (`filled`, a full cover), no command that ran touched it (`recorded`; a level an earlier frame's command wrote is in the book and is not taken, unless this frame
+    /// refused its writer), and the memory is resident, not a hole of a save and not another image's newer bytes (`two_homes`, unless
+    /// `carry_home_resolved`). A skipped or refused writer over the bytes (`has_skipped_writer`, `voided`) is NOT a reason to keep the cell: its bytes are
+    /// the game's own, as memory holds them, and the plan says `owed` so the read is counted. A sparse cell no page backs is the device's value
+    /// (`unbound`, proven as creation proves it).
+    ///
+    /// Unit N3 (owner G487): the three kinds that had no route are planned like any other image, the plan says what the route must do for them:
+    /// * a depth or stencil image (`e.aspect`): the cells are the depth plane's; the refill detiles them into the DEPTH aspect (`refill_run`, one
+    ///   `vkCmdCopyBufferToImage` of the aspect) and the stencil plane has its own route (`carry_stencil_plane`);
+    /// * a compressed image (`compressed`): colour takes the DCC key retake first (`carry_keys_for`), every compressed image otherwise takes its data bytes as
+    ///   plain texels, counted (`CARRY_COMPRESSED_OWED`);
+    /// * an incomplete image (`incomplete`): the cells no recorded writer covered are taken, counted (`CARRY_INCOMPLETE_OWED`).
+    ///
+    /// Err: only a layout or device route that no PC way gives (`never_held_refusal`: a multisampled image whose refill the device does not offer, no
+    /// byte window for a cell). Pure; cost: one range lookup per cell.
     pub(in crate::gpu::native_frame::images) fn carry_plan(&self, arena: &dyn Arena, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Result<CarryPlan, &'static str> {
         let mut plan = CarryPlan::default();
         let Some(e) = self.active.surfaces.get(&base) else { return Ok(plan) };
-        // No upload route: a depth or stencil plane has no per-level view (its bytes come by the depth restore's owed arms), a compressed
-        // colour image needs its keys (`dcckeys.rs`), a carried-incomplete image has writers of unknown extent, and a multisampled image
-        // needs the device's multisample refill.
-        if e.aspect != vk::ImageAspectFlags::COLOR {
-            return Err(CARRY_NO_ROUTE_PLANE);
-        }
-        if e.compressed() {
-            return Err(CARRY_NO_ROUTE_COMPRESSED);
-        }
-        if e.incomplete {
-            return Err(CARRY_NO_ROUTE_INCOMPLETE);
-        }
+        plan.compressed = e.compressed();
+        plan.incomplete = e.incomplete;
         if let Some(why) = self.never_held_refusal(e) {
             return Err(why);
         }
@@ -395,7 +415,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     plan.blocked.get_or_insert(CARRY_NO_MEMORY);
                 } else if arena.save_hole(r).is_some() {
                     plan.blocked.get_or_insert(CARRY_NO_MEMORY);
-                } else if self.two_homes(arena, base, a, b) {
+                } else if self.two_homes(arena, base, a, b) && !self.carry_home_resolved(base, a, b) {
                     plan.blocked.get_or_insert(name::IMAGE_TWO_HOMES);
                 } else {
                     plan.owed |= self.refills.voided.overlaps(a, b) || ledger.homes.has_skipped_writer(a, b);
@@ -406,6 +426,29 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(plan)
     }
 
+    /// The hook for unit N2 (two homes of one memory, `image_two_homes`): whether the other image's newer bytes of `a..b` were already written to the
+    /// game's memory (the newer home synced by the guest sync's tile path), so the bytes the arena holds there are the newest and the cell can be taken
+    /// from them. N2 makes this true for the ranges it synced and removes `IMAGE_TWO_HOMES` from `blocked` in effect; until then no range is resolved
+    /// and the cell stays blocked and named, as before. Pure.
+    pub(in crate::gpu::native_frame::images) fn carry_home_resolved(&self, _base: u64, _a: u64, _b: u64) -> bool {
+        false
+    }
+
+    /// Runs `f` with the image at `base` standing as plain texels: the compression flags (`Entry::metadata`, `Entry::dcc`, `Entry::compressed`) are down for the
+    /// call and put back after it. The refill refuses the cells of a compressed image by name (`image_guest_bytes_compressed`: the game's bytes are
+    /// the console's compressed bytes, no decoder is public), and the carry takes those bytes as texels all the same: the bytes are the game's own
+    /// as memory holds them, counted unproven (`CARRY_COMPRESSED_OWED`), as the DCC key retake does for a texture that is made (`dcckeys.rs`, route
+    /// "texels"). Nothing is decoded and nothing is made up. A base with no image just calls `f`.
+    pub(in crate::gpu::native_frame::images) fn carry_as_plain<R>(&mut self, base: u64, f: impl FnOnce(&mut Self) -> R) -> R {
+        let flags = self.active.surfaces.get_mut(&base).map(|e| (std::mem::take(&mut e.metadata), std::mem::take(&mut e.dcc)));
+        let out = f(self);
+        if let Some((metadata, dcc)) = flags && let Some(e) = self.active.surfaces.get_mut(&base) {
+            e.metadata = metadata;
+            e.dcc = dcc;
+        }
+        out
+    }
+
     /// G487 carry (`ImageStore::carry_contents`): the levels of the image at `base` the store never wrote get the game's memory bytes once,
     /// by the route a never-held level already has: the cells are owed the arena's bytes (`owe_never_held`) and the refill serves them
     /// (`refill_view`: the detile of what a recorded buffer write left, or the staged bytes), which proves each cell in the ledger
@@ -414,19 +457,77 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// beside `read_before_write`, with the writers as roots). Ok: nothing was owed or every cell was given. Err: the first reason a cell
     /// has no upload route (`carry_plan`) or the refill's own name; the cells that could be given were. Does nothing unless `stand.carry`
     /// (and never with `stand.on`, whose stand-ins decide). Cost: nothing for a clean image; one plan and one refill per level served.
+    ///
+    /// Unit N3 (owner G487): every kind of never-written image is made from the game's memory under carry. A depth image takes its depth plane through the
+    /// same refill (its DEPTH aspect) and then its stencil plane (`carry_stencil_plane`, the STENCIL aspect); a base that is a depth image's stencil plane
+    /// names that image's plane. A compressed colour image takes the DCC key retake (`carry_keys_for`, `dcckeys::carry_keys_start`): keys that say one clear colour
+    /// clear the cells, keys of several kinds compose over the plain upload for the planned cells only (`carry_filter_compose`), plain keys and no keys give the
+    /// data bytes as plain texels. An incomplete image takes the cells no recorded writer covered and counts them.
     pub(in crate::gpu::native_frame::images) fn carry_upload(&mut self, io: &mut Io<'_>, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Result<(), &'static str> {
         if !self.stand.carry || self.stand.on || hi < lo {
             return Ok(());
+        }
+        // A T# at a depth image's stencil plane reads that plane: the image is the depth image's, the plane has its own route.
+        let image = self.canon(base);
+        if image != base {
+            return self.carry_stencil_plane(io, image);
         }
         let plan = self.carry_plan(io.arena, base, lo, hi, layers)?;
         for &(l, y) in &plan.unbound {
             self.contents.ledger.initialize_cell((base, l, y));
         }
-        if plan.cells.is_empty() {
-            return plan.blocked.map_or(Ok(()), Err);
+        let served = if plan.cells.is_empty() { Ok(()) } else { self.carry_cells(io, base, (lo, hi), layers, &plan) };
+        // The depth image's stencil plane: never written, given the game's memory once (nothing for any other image).
+        let stencil = self.carry_stencil_plane(io, base);
+        served?;
+        stencil?;
+        plan.blocked.map_or(Ok(()), Err)
+    }
+
+    /// The cells of `plan` are given the game's memory: the keys of a compressed colour image first (`carry_keys_for`), then one of the three routes
+    /// (a clear colour, the plain upload, the plain upload and the filtered compose), and the counts (`carry_contents_owed`, `carry_contents_incomplete`,
+    /// `carry_contents_compressed`). Err: the route's own name; nothing is counted then.
+    fn carry_cells(&mut self, io: &mut Io<'_>, base: u64, levels: (u32, u32), layers: (u32, u32), plan: &CarryPlan) -> Result<(), &'static str> {
+        let mut keys = if plan.compressed { self.carry_keys_for(io.arena, base) } else { None };
+        let clear = match keys.as_ref().map(|(k, _)| &k.keys) {
+            Some(KeysMade::Clear(value)) => Some(*value),
+            _ => None,
+        };
+        let served = match clear {
+            Some(value) => self.carry_clear_cells(io, base, plan, value),
+            None => self.carry_upload_cells(io, base, levels, layers, plan),
+        };
+        let keys_taken = keys.is_some();
+        let composed = match (served, keys.take()) {
+            (Ok(()), Some((k, spec))) => self.carry_compose_cells(io, base, plan, k, &spec),
+            (served, Some((k, _))) => {
+                self.carry_keys_abandon(k);
+                served
+            }
+            (served, None) => served,
+        };
+        composed?;
+        if plan.owed {
+            self.stand_note(CARRY_CONTENTS_OWED, base, hole::READ_BEFORE_WRITE);
         }
+        if plan.incomplete {
+            self.stand_note(CARRY_INCOMPLETE_OWED, base, hole::READ_BEFORE_WRITE);
+        }
+        if plan.compressed && !keys_taken {
+            self.stand_note(CARRY_COMPRESSED_OWED, base, hole::READ_BEFORE_WRITE);
+        }
+        Ok(())
+    }
+
+    /// The plain upload of the planned cells: owed the arena's bytes (`owe_never_held`), served by the refill (`refill_view`), the marks taken back whatever
+    /// the answer. A compressed image stands as plain texels for the refill (`carry_as_plain`). Err: the refill's own name.
+    fn carry_upload_cells(&mut self, io: &mut Io<'_>, base: u64, levels: (u32, u32), layers: (u32, u32), plan: &CarryPlan) -> Result<(), &'static str> {
         let added = self.owe_never_held(base, plan.cells.clone());
-        let served = self.refill_view(io, base, (lo, hi), layers);
+        let served = if plan.compressed {
+            self.carry_as_plain(base, |images| images.refill_view(io, base, levels, layers))
+        } else {
+            self.refill_view(io, base, levels, layers)
+        };
         if let Some(rec) = self.refills.refill.stale.get_mut(&base) {
             for c in &added {
                 rec.cells.remove(c);
@@ -436,11 +537,74 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.refills.refill.stale.remove(&base);
             }
         }
-        served?;
-        if plan.owed {
-            self.stand_note(CARRY_CONTENTS_OWED, base, hole::READ_BEFORE_WRITE);
+        served
+    }
+
+    /// The keys of the compressed colour image at `base`, taken again from the game's memory (`dcckeys::carry_keys_start`, unit U5), with the spec they were
+    /// taken for. None: the image is not a colour image whose spec this store met (`carry_note_spec`) at the image's own shape, or the key retake took nothing
+    /// (it names its reason in its own line): the caller takes the data bytes as plain texels, counted. Cost: one clone of the spec, one key retake.
+    fn carry_keys_for(&mut self, arena: &dyn Arena, base: u64) -> Option<(CarryKeys, TextureSpec)> {
+        let e = self.active.surfaces.get(&base)?;
+        let spec = self.stand.carry_specs.get(&base)?;
+        if e.aspect != vk::ImageAspectFlags::COLOR || spec.format != e.format || spec.dim == Dim::D3
+            || (spec.t.width, spec.t.height, spec.levels, spec.layers, spec.samples) != (e.width, e.height, e.levels, e.layers, e.samples)
+        {
+            return None;
         }
-        plan.blocked.map_or(Ok(()), Err)
+        let spec = spec.clone();
+        let k = self.carry_keys_start(arena, &spec)?;
+        Some((k, spec))
+    }
+
+    /// Keys that say one clear colour: the planned cells ARE that colour (one `vkCmdClearColorImage` of each cell's subresource; the driver converts the
+    /// value to the format), no bytes are read. Each cell is proven in the ledger and its producer is the transfer, as the refill's own clear route does
+    /// (`refill_run`, `fill_image`). Err: the recorder's name.
+    fn carry_clear_cells(&mut self, io: &mut Io<'_>, base: u64, plan: &CarryPlan, value: vk::ClearColorValue) -> Result<(), &'static str> {
+        let Some(image) = self.active.surfaces.get(&base).map(|e| e.image) else { return Ok(()) };
+        io.rec.image_use(image, vk::ImageAspectFlags::COLOR, Use::TransferDst);
+        let cmd = io.rec.cmd();
+        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
+            return Err(why);
+        }
+        for &(level, layer) in &plan.cells {
+            let range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: level, level_count: 1, base_array_layer: layer, layer_count: 1,
+            };
+            io.rec.clear_color_image(cmd, image, range, value);
+        }
+        if let Some(why) = io.rec.failed() {
+            return Err(why);
+        }
+        for &(level, layer) in &plan.cells {
+            self.contents.ledger.initialize_cell((base, level, layer));
+            self.contents.ledger.color_producer(base, (level, level), (layer, 1), ColorStore::Transfer { recording: io.rec.recording() });
+        }
+        self.stand.epoch += 1;
+        self.refills.refill.counts[1] += plan.cells.len() as u64;
+        Ok(())
+    }
+
+    /// After the plain upload of the planned cells: the tiles of the retaken keys that are clear codes or comp to single, composed over the cells the upload
+    /// wrote and nowhere else (`carry_filter_compose`; the compose of `dcccompose.rs` copies tiles by (level, layer), and a cell that already held texels is
+    /// not touched). Keys that are plain give nothing to compose. The keys held as the game's own bytes are noted (`meta_carry_note`) as a made texture's are. The
+    /// scratch images `carry_keys_start` made are for the whole compose and go back; the filtered compose makes its own. Err: the compose's own name
+    /// (a device that does not offer its copies, a full frame budget); the cells then hold the plain texels, counted by the caller as an error of the cell route.
+    fn carry_compose_cells(&mut self, io: &mut Io<'_>, base: u64, plan: &CarryPlan, k: CarryKeys, spec: &TextureSpec) -> Result<(), &'static str> {
+        let filtered = match &k.keys {
+            KeysMade::Compose(c) => Some(carry_filter_compose(c, &plan.cells)),
+            _ => None,
+        };
+        let held = k.held;
+        self.carry_keys_abandon(k);
+        if held && let Some((lo, hi)) = texture_dcc_meta(spec).ok().and_then(|(lo, size)| Some((lo, lo.checked_add(size)?))) {
+            self.meta_carry_note(lo, hi);
+        }
+        let Some(c) = filtered else { return Ok(()) };
+        if c.clears.is_empty() && c.singles.is_empty() {
+            return Ok(());
+        }
+        let scratches = self.dcc_compose_prepare(spec, &c)?;
+        self.dcc_compose_record(io, base, &c, scratches)
     }
 
     /// [`Self::note_owed_read`] from a check that only holds `&self`: kept until `flush_owed`. Cost: one push per owed read.
@@ -466,7 +630,30 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// The T# spec of a fetch. A T# word the strict decode refuses as not proven (a bit the decode does not read, a mip range
     /// past the resource's chain) is, with the stand-ins on, taken at face value: the decode's own fields. Every other refusal
     /// (a type, format or mip range the decode cannot lay out) stands.
+    ///
+    /// G487 carry (unit N3): under carry (never with `--run-all`) the spec of a DCC T# is kept per base (`carry_note_spec`), so the keys of a compressed image
+    /// made earlier can be retaken for the levels it never held. Cost: one `dcc` test; for a DCC spec in carry one map lookup and a compare.
     pub(in crate::gpu::native_frame::images) fn spec_face(&mut self, tsharp: &[u32; 8], uses: ImageUses, write: bool) -> Result<TextureSpec, &'static str> {
+        let spec = self.spec_face_decode(tsharp, uses, write)?;
+        if self.stand.carry && !self.stand.on && spec.dcc {
+            self.carry_note_spec(&spec);
+        }
+        Ok(spec)
+    }
+
+    /// The spec of a DCC T# is kept for `carry_keys_for` (one per base, replaced when the T# words change). Carry only.
+    pub(in crate::gpu::native_frame::images) fn carry_note_spec(&mut self, s: &TextureSpec) {
+        let kept = self.stand.carry_specs.get(&s.t.base).is_some_and(|k| k.t.raw == s.t.raw && k.format == s.format);
+        if kept {
+            return;
+        }
+        if self.stand.carry_specs.len() >= CARRY_SPEC_CAP && !self.stand.carry_specs.contains_key(&s.t.base) {
+            self.stand.carry_specs.clear();
+        }
+        self.stand.carry_specs.insert(s.t.base, s.clone());
+    }
+
+    fn spec_face_decode(&mut self, tsharp: &[u32; 8], uses: ImageUses, write: bool) -> Result<TextureSpec, &'static str> {
         let lax = self.texture_decode.lax_unread;
         let stand_in = self.stand.on;
         let strict = if D::WHAT_IF && !lax && let Some(replay) = self.contents.ledger.diagnostics.range_replay()
@@ -919,6 +1106,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 }
 
+/// The compose of retaken keys (`dcckeys::Compose`: the rectangles of the tiles whose keys are clear codes, and the tiles of comp to single with the block
+/// corner each takes its colour from) cut down to the cells `cells` (level, layer): the tiles of any other cell are left out, so composing it over an image
+/// writes only the cells a carry upload just filled and never a cell that already held texels. The tile size and the sample count are the keys' own. Pure; cost:
+/// one pass over the rectangles.
+pub(in crate::gpu::native_frame::images) fn carry_filter_compose(c: &Compose, cells: &[(u32, u32)]) -> Compose {
+    let keep = |level: u32, layer: u32| cells.contains(&(level, layer));
+    let clears = c.clears.iter()
+        .map(|(value, rects)| (*value, rects.iter().copied().filter(|r| keep(r.level, r.layer)).collect::<Vec<_>>()))
+        .filter(|(_, rects)| !rects.is_empty())
+        .collect();
+    let (mut singles, mut origins) = (Vec::new(), Vec::new());
+    for (rect, origin) in c.singles.iter().zip(&c.origins) {
+        if keep(rect.level, rect.layer) {
+            singles.push(*rect);
+            origins.push(*origin);
+        }
+    }
+    Compose { clears, singles, origins, tile: c.tile, samples: c.samples }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1142,7 +1349,7 @@ mod tests {
     /// A cell whose memory is a save's hole has nothing to give: named, not taken. Kinds with no upload route are named too.
     #[test]
     fn carry_contents_plan_names_what_it_cannot_give() {
-        let (mut store, mut arena, base) = carry_fixture();
+        let (store, mut arena, base) = carry_fixture();
         let len = arena.bytes.len() as u64;
         arena.save_holes.push((GuestRange { base, len }, "hole".into()));
         let plan = store.carry_plan(&arena, base, 0, 0, (0, 1)).unwrap();
@@ -1151,13 +1358,167 @@ mod tests {
         arena.save_holes.clear();
         // No image held: the first read makes it from memory, nothing to do here.
         assert_eq!(store.carry_plan(&arena, base + 0x100000, 0, 0, (0, 1)), Ok(CarryPlan::default()));
-        store.active.surfaces.get_mut(&base).unwrap().incomplete = true;
-        assert_eq!(store.carry_plan(&arena, base, 0, 0, (0, 1)), Err(CARRY_NO_ROUTE_INCOMPLETE));
-        store.active.surfaces.get_mut(&base).unwrap().incomplete = false;
-        store.active.surfaces.get_mut(&base).unwrap().aspect = vk::ImageAspectFlags::DEPTH;
-        assert_eq!(store.carry_plan(&arena, base, 0, 0, (0, 1)), Err(CARRY_NO_ROUTE_PLANE));
     }
 
+    /// The three kinds that had no route are planned now (owner G487, unit N3): an incomplete image takes the cells no recorded writer covered and says so, a
+    /// compressed image is planned and says so (its route takes the keys or the data bytes as plain texels), a depth image is planned like a colour one (its
+    /// depth plane goes through the refill). A cell a command that ran touched stays the image's in every kind.
+    #[test]
+    fn carry_contents_plan_serves_incomplete_compressed_and_depth_images() {
+        let (mut store, arena, base) = carry_fixture();
+        // Incomplete: the cell no recorded writer covered is taken and the plan says the image is incomplete.
+        store.active.surfaces.get_mut(&base).unwrap().incomplete = true;
+        let plan = store.carry_plan(&arena, base, 0, 0, (0, 1)).unwrap();
+        assert_eq!((plan.cells.as_slice(), plan.incomplete, plan.compressed, plan.blocked), (&[(0, 0)][..], true, false, None));
+        // A cell a command that ran touched keeps its texels in an incomplete image too.
+        store.contents.ledger.recorded.insert((base, 0, 0));
+        assert!(store.carry_plan(&arena, base, 0, 0, (0, 1)).unwrap().cells.is_empty());
+        store.contents.ledger.recorded.clear();
+        store.active.surfaces.get_mut(&base).unwrap().incomplete = false;
+        // Compressed (either flag of `Entry::compressed`): planned, and the plan says it.
+        for flag in 0..2 {
+            let e = store.active.surfaces.get_mut(&base).unwrap();
+            (e.metadata, e.dcc) = (flag == 0, flag == 1);
+            let plan = store.carry_plan(&arena, base, 0, 0, (0, 1)).unwrap();
+            assert_eq!((plan.cells.as_slice(), plan.compressed, plan.incomplete, plan.blocked), (&[(0, 0)][..], true, false, None), "flag {flag}");
+        }
+        let e = store.active.surfaces.get_mut(&base).unwrap();
+        (e.metadata, e.dcc) = (false, false);
+        // Depth: the plane's cell is planned like a colour cell.
+        store.active.surfaces.get_mut(&base).unwrap().aspect = vk::ImageAspectFlags::DEPTH;
+        let plan = store.carry_plan(&arena, base, 0, 0, (0, 1)).unwrap();
+        assert_eq!((plan.cells.as_slice(), plan.compressed, plan.blocked), (&[(0, 0)][..], false, None));
+        store.active.surfaces.get_mut(&base).unwrap().aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+        assert_eq!(store.carry_plan(&arena, base, 0, 0, (0, 1)).unwrap().cells, vec![(0, 0)]);
+        // A depth cell a command that ran touched, and one a cover proves, are not taken.
+        store.contents.ledger.recorded.insert((base, 0, 0));
+        assert!(store.carry_plan(&arena, base, 0, 0, (0, 1)).unwrap().cells.is_empty());
+    }
+
+    /// The compressed image stands as plain texels for one call and its flags come back exactly as they were, whatever the call answers.
+    #[test]
+    fn carry_as_plain_puts_the_compression_flags_back() {
+        let (mut store, _arena, base) = carry_fixture();
+        for (metadata, dcc) in [(true, false), (false, true), (true, true), (false, false)] {
+            let e = store.active.surfaces.get_mut(&base).unwrap();
+            (e.metadata, e.dcc) = (metadata, dcc);
+            let seen = store.carry_as_plain(base, |images| {
+                let e = &images.active.surfaces[&base];
+                (e.compressed(), e.metadata, e.dcc)
+            });
+            assert_eq!(seen, (false, false, false), "plain inside the call");
+            let e = &store.active.surfaces[&base];
+            assert_eq!((e.metadata, e.dcc, e.compressed()), (metadata, dcc, metadata || dcc), "flags back after it");
+        }
+        // No image at the base: the call just runs.
+        assert_eq!(store.carry_as_plain(base + 0x100000, |_| 7), 7);
+    }
+
+    /// The hook for unit N2: no range is resolved until N2 makes it so, so the cell stays blocked and named as before.
+    #[test]
+    fn carry_home_resolved_is_the_hook_unit_n2_fills() {
+        let (store, _arena, base) = carry_fixture();
+        assert!(!store.carry_home_resolved(base, base, base + 64));
+    }
+
+    /// A DCC spec is kept per base under carry only, one entry for a T# that did not change, replaced when its words change; a plain T# keeps nothing.
+    #[test]
+    fn carry_keeps_one_dcc_spec_per_base() {
+        let words = [0x10000, 0xc0700000, 0x0005c00b, 0x90900204, 0, 0x00700000, 0, 0];
+        let mut plain = texture_spec(&words).unwrap();
+        assert!(!plain.dcc, "the fixture T# has no compression bit");
+        let mut store = NativeImages::new();
+        store.stand.carry = true;
+        // `spec_face` of a T# without DCC keeps nothing; the same words with the DCC flag of the spec are kept once.
+        let face = store.spec_face(&words, ImageUses::default(), false).unwrap();
+        assert!(!face.dcc && store.stand.carry_specs.is_empty());
+        plain.dcc = true;
+        let base = plain.t.base;
+        store.carry_note_spec(&plain);
+        store.carry_note_spec(&plain);
+        assert_eq!(store.stand.carry_specs.len(), 1);
+        assert_eq!(store.stand.carry_specs[&base].t.raw, plain.t.raw);
+        // Other words at the same base replace the entry; another base adds one.
+        let mut changed = plain.clone();
+        changed.t.raw[3] ^= 1;
+        store.carry_note_spec(&changed);
+        assert_eq!((store.stand.carry_specs.len(), store.stand.carry_specs[&base].t.raw), (1, changed.t.raw));
+        let mut other = plain.clone();
+        other.t.base += 0x100000;
+        store.carry_note_spec(&other);
+        assert_eq!(store.stand.carry_specs.len(), 2);
+    }
+
+    /// Strict and `--run-all` keep no spec at all (`spec_face` keeps one only under carry and never with the stand-ins on).
+    #[test]
+    fn carry_spec_is_kept_only_under_carry() {
+        // A DCC T#: the fixture words with the compression bit and a metadata address word (RDNA2 ISA Table 45, word 6 bit 21).
+        let words = [0x10000, 0xc0700000, 0x0005c00b, 0x90900204, 0, 0x00700000, 1 << 21, 0x10];
+        for (carry, on) in [(false, false), (false, true), (true, true)] {
+            let mut store = NativeImages::new();
+            store.stand.carry = carry;
+            store.stand.on = on;
+            let _ = store.spec_face(&words, ImageUses::default(), false);
+            assert!(store.stand.carry_specs.is_empty(), "carry={carry} on={on}");
+        }
+    }
+
+    /// The compose of retaken keys is cut to the planned cells: the tiles of every other cell are left out, the tile size and sample count are kept.
+    #[test]
+    fn carry_filter_compose_keeps_only_the_planned_cells() {
+        use crate::gpu::native_frame::images::refill::dcckeymap::Rect;
+        let rect = |level, layer, x| Rect { level, layer, x, y: 0, w: 8, h: 8 };
+        let c = Compose {
+            clears: vec![
+                (vk::ClearColorValue { float32: [0.0; 4] }, vec![rect(0, 0, 0), rect(1, 0, 0), rect(1, 1, 8)]),
+                (vk::ClearColorValue { float32: [1.0; 4] }, vec![rect(0, 0, 8)]),
+            ],
+            singles: vec![rect(0, 0, 16), rect(1, 0, 16), rect(2, 1, 16)],
+            origins: vec![(16, 0), (16, 8), (24, 8)],
+            tile: (8, 8),
+            samples: 1,
+        };
+        let cut = carry_filter_compose(&c, &[(1, 0), (2, 1)]);
+        assert_eq!(cut.clears.len(), 1, "the clear colour with no tile left is dropped");
+        assert_eq!(cut.clears[0].1, vec![rect(1, 0, 0)]);
+        assert_eq!(cut.singles, vec![rect(1, 0, 16), rect(2, 1, 16)]);
+        assert_eq!(cut.origins, vec![(16, 8), (24, 8)], "each single keeps its own block corner");
+        assert_eq!((cut.tile, cut.samples), ((8, 8), 1));
+        // Every cell planned: nothing is dropped. No cell planned: nothing is left.
+        let all = carry_filter_compose(&c, &[(0, 0), (1, 0), (1, 1), (2, 1)]);
+        assert_eq!((all.clears.len(), all.singles.len(), all.origins.len()), (2, 3, 3));
+        let none = carry_filter_compose(&c, &[]);
+        assert!(none.clears.is_empty() && none.singles.is_empty() && none.origins.is_empty());
+    }
+
+    /// A depth image with a stencil plane nothing wrote and a stencil base: the plane's base names the depth image, and an image with no stencil plane
+    /// gives the upload nothing more to do (the early exits of the stencil route, no recording).
+    #[test]
+    fn carry_upload_asks_the_stencil_route_only_for_an_unwritten_plane() {
+        let (mut store, arena, base) = carry_fixture();
+        // Mark the cell as covered so the cell route has nothing to do; the stencil route is the only thing asked.
+        store.contents.ledger.initialize_cell((base, 0, 0));
+        let mut rec = crate::gpu::native_frame::issue::seam::fakes::NoteRecorder::default();
+        let mut holes = crate::gpu::native_frame::issue::seam::fakes::HoleList::default();
+        {
+            let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+            // No stencil plane: nothing is done, and a stencil base that is no image's is no image.
+            assert_eq!(store.carry_upload(&mut io, base, 0, 0, (0, 1)), Ok(()));
+            assert_eq!(store.carry_stencil_plane(&mut io, base), Ok(()));
+            assert_eq!(store.carry_stencil_plane(&mut io, base + 0x100000), Ok(()));
+            // A plane a clear of the aspect filled, or a copy already served, is not given again.
+            let e = store.active.surfaces.get_mut(&base).unwrap();
+            e.aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+            e.stencil = Some((base + 0x40000, 0x10000));
+            e.stencil_fill = Some(0);
+            assert_eq!(store.carry_stencil_plane(&mut io, base), Ok(()));
+            let e = store.active.surfaces.get_mut(&base).unwrap();
+            e.stencil_fill = None;
+            e.stencil_served = Some(9);
+            assert_eq!(store.carry_stencil_plane(&mut io, base), Ok(()));
+        }
+        assert!(store.stand.notes.is_empty() && store.refills.refill.stale.is_empty(), "nothing was owed or noted");
+    }
     /// The upload does nothing without carry, and never with `--run-all` (whose stand-ins decide): no cell is owed.
     #[test]
     fn carry_contents_changes_nothing_without_carry() {

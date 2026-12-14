@@ -2274,13 +2274,16 @@ pub(in crate::gpu::native_frame::images) struct TileClears {
 }
 
 /// The tiles of the layer `layer` of a `(width, height)` image read through the fills `runs` (sorted, disjoint, over the layer's HTILE range
-/// `range`): each tile's word is the run that holds its dword, read by `read`; a tile no run holds is untouched. The rule of
-/// `alias/htile_part.rs::plan_layer`, with a clear value per word instead of one for the fill (a sampled read has no DB_DEPTH_CLEAR to
-/// ask, so the word names the value: `depth_layout::sampled_word`). Err: `EXTENT_UNPROVEN` (the placement is not proven for a tile) or
-/// `read`'s refusal. Pure. Cost: one `htile_offset` and one binary search per tile (32,400 tiles at 1080p: about 0.2 ms, once per fill).
+/// `range`): each tile's word is the run that holds its dword, read by `read` (which sees the run, so the clear registers the run was
+/// recorded with can name its value); a tile no run holds is untouched. The rule of `alias/htile_part.rs::plan_layer`, with a clear value per
+/// run instead of one for the fill. One aspect at a time: a stencil-results layout is planned twice, once per aspect (`depth_layout`).
+/// `samples` 1, 2, 4 and 8 have a placement (`htile_offset`: one HTILE dword covers the 8 x 8 pixels of every sample, so a rectangle of tiles
+/// is a rectangle of pixels and `vkCmdClearAttachments` clears all samples of it); any other count is `EXTENT_UNPROVEN`. Err:
+/// `EXTENT_UNPROVEN` (the placement is not proven for a tile) or `read`'s refusal. Pure. Cost: one `htile_offset` and one binary search per
+/// tile (32,400 tiles at 1080p: about 0.2 ms, once per fill).
 pub(in crate::gpu::native_frame::images) fn plan_tiles(
     (width, height): (u32, u32), samples: u32, layer: u32, range: GuestRange, runs: &[metaclear::MetaFill],
-    read: &dyn Fn(u32) -> Result<TileWord, &'static str>,
+    read: &dyn Fn(&metaclear::MetaFill) -> Result<TileWord, &'static str>,
 ) -> Result<TileClears, &'static str> {
     use std::collections::BTreeMap;
     const TILE: u32 = 8;
@@ -2300,7 +2303,7 @@ pub(in crate::gpu::native_frame::images) fn plan_tiles(
             let at = range.base + off;
             let i = runs.partition_point(|f| f.hi <= at);
             let part = match runs.get(i).filter(|f| f.lo <= at) {
-                Some(f) => Some(read(f.word)?),
+                Some(f) => Some(read(f)?),
                 None => None,
             };
             match part {
@@ -2544,8 +2547,8 @@ mod sampled_tiles_tests {
     }
 
     /// Reads 1 as a clear to 0.0, 2 as a clear to 1.0, 3 as the uncompressed word, anything else is the refusal.
-    fn read(word: u32) -> Result<TileWord, &'static str> {
-        match word {
+    fn read(f: &metaclear::MetaFill) -> Result<TileWord, &'static str> {
+        match f.word {
             1 => Ok(TileWord::Clear(0.0f32.to_bits())),
             2 => Ok(TileWord::Clear(1.0f32.to_bits())),
             3 => Ok(TileWord::Plain),
@@ -2596,8 +2599,35 @@ mod sampled_tiles_tests {
         let w = 16;
         assert_eq!(plan_tiles((16, 16), 1, 0, range, &[fill(at(w, 0, 0), 9)], &read), Err(metaclear::name::HTILE_WORD));
         assert_eq!(plan_tiles((16, 16), 1, 0, GuestRange { base: BASE, len: 4 }, &[], &read), Err(metaclear::name::EXTENT_UNPROVEN));
-        assert_eq!(plan_tiles((16, 16), 3, 0, range, &[], &read), Err(metaclear::name::EXTENT_UNPROVEN));
+        for samples in [0, 3, 5, 16] {
+            assert_eq!(plan_tiles((16, 16), samples, 0, range, &[], &read), Err(metaclear::name::EXTENT_UNPROVEN), "samples {samples}");
+        }
         let none = plan_tiles((16, 16), 1, 0, range, &[fill(BASE + 0x7000, 1)], &read).unwrap();
         assert_eq!((none.clear_tiles, none.plain_tiles, none.rects.len()), (0, 0, 0));
+    }
+
+    /// A multisampled image has a placement for 2, 4 and 8 samples (one dword covers the 8 x 8 pixels of every sample): the same rectangles of
+    /// pixels come out, with the tile addresses each count's table gives.
+    #[test]
+    fn a_multisampled_layer_is_planned_as_rectangles_of_pixels() {
+        let range = GuestRange { base: BASE, len: 0x8000 };
+        for samples in [2u32, 4, 8] {
+            for layer in [0u32, 1, 3] {
+                let w = 16;
+                let place = |x: u32, y: u32| BASE + htile_offset(w, samples, layer, x, y).unwrap() as u64;
+                let mut runs = vec![fill(place(0, 0), 1), fill(place(8, 0), 1), fill(place(8, 8), 2)];
+                runs.sort_by_key(|f| f.lo);
+                let plan = plan_tiles((16, 16), samples, layer, range, &runs, &read).unwrap();
+                let rect = |x, y, w, h| vk::Rect2D { offset: vk::Offset2D { x, y }, extent: vk::Extent2D { width: w, height: h } };
+                assert_eq!(plan.rects, vec![
+                    (0.0f32.to_bits(), rect(0, 0, 16, 8)),
+                    (1.0f32.to_bits(), rect(8, 8, 8, 8)),
+                ], "samples {samples} layer {layer}");
+                assert_eq!((plan.clear_tiles, plan.plain_tiles), (3, 0));
+            }
+        }
+        // The 8 sample table puts a layer's tiles somewhere other than the 1, 2 and 4 sample table does.
+        assert_ne!(htile_offset(64, 8, 1, 8, 8), htile_offset(64, 4, 1, 8, 8));
+        assert_eq!(htile_offset(64, 2, 1, 8, 8), htile_offset(64, 4, 1, 8, 8));
     }
 }

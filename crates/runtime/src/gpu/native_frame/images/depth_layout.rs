@@ -1265,27 +1265,29 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// depth aspect backed by HTILE on the guest. Use the same proof for the
     /// view, the read-only survey and the source of a strict pre-draw copy.
     ///
-    /// A survey (and this check) is asked before the bind that takes a pending HTILE fill as the depth clear it is
-    /// (`take_sampled_depth_fill`): a fill that bind will take is no refusal here. The bind itself (`check_sampled_depth_owed`) accepts no
-    /// fill that is still pending, so a fill that was not taken is refused where the bind is made, never read through.
+    /// A raw read (T# compression off) does not consult HTILE (RDNA2 ISA, image resource table, bit 213 "Compression Enable" is what turns the
+    /// metadata on; Mesa `ac_descriptors` / radv put the HTILE address in the descriptor only with it): the plane's bytes are what the read
+    /// returns, and an HTILE fill that is pending over them changes none of those bytes. So no pending fill refuses a raw read, and none is
+    /// taken: the fill stays pending for the DB bind or the compression-on read that does consult it (`take_sampled_depth_fill`).
     pub(super) fn check_sampled_depth(&self, e: &Entry, s: &TextureSpec) -> Result<(), &'static str> {
-        self.sampled_depth_checked(e, s, false, true).map(|_| ())
+        self.sampled_depth_checked(e, s, false).map(|_| ())
     }
 
     /// [`Self::check_sampled_depth`] for the bind of a sampled view. `owed_ok` (`--run-all` only, `ImageStore::set_run_all`): bytes a
     /// refused or tainted writer owes are no refusal; `Ok(true)` says they are owed, and the caller notes the read as a taint
     /// (`NativeImages::note_owed_read`). Every other refusal stands. Strict and live pass `false` and see the same refusals as before.
     pub(super) fn check_sampled_depth_owed(&self, e: &Entry, s: &TextureSpec, owed_ok: bool) -> Result<bool, &'static str> {
-        self.sampled_depth_checked(e, s, owed_ok, false)
+        self.sampled_depth_checked(e, s, owed_ok)
     }
 
-    fn sampled_depth_checked(&self, e: &Entry, s: &TextureSpec, owed_ok: bool, survey: bool) -> Result<bool, &'static str> {
+    fn sampled_depth_checked(&self, e: &Entry, s: &TextureSpec, owed_ok: bool) -> Result<bool, &'static str> {
         let native_only = e.native_only_depth_read(s, false);
         let range = e.texture_plane_range(DsPlane::Depth, s, false, native_only)?;
         if !native_only {
             return Ok(false);
         }
-        self.held_depth_texels_with(e, s.t.base, range, (s.base_level, s.view_levels), (s.base_layer, s.view_layers), owed_ok, survey)
+        // A raw read: HTILE is not consulted, so a pending fill over it is not a refusal (`htile_blind`).
+        self.held_depth_texels_with(e, s.t.base, range, (s.base_level, s.view_levels), (s.base_layer, s.view_layers), owed_ok, true)
     }
 
     /// `range` is the layout-checked guest data range for these subresources.
@@ -1296,18 +1298,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// The proof of `check_held_depth_texels`. A writer of the texels or of their HTILE that was refused or skipped leaves them owed
     /// (`read_before_write`): refused, or with `owed_ok` carried on as `Ok(true)` after every other check has passed (a read of
     /// bytes owed by a tainted writer is a taint with that writer's roots, owner G271). The ledger's own refusal by that name
-    /// (a level a refused writer owes) is the same case. Any other name is refused as before. Cost: the same range lookups as
-    /// before; no allocation.
+    /// (a level a refused writer owes) is the same case. Any other name is refused as before.
+    ///
+    /// A pending HTILE fill over the layers is a refusal of every reader but a raw sampled read (the copies and stand-ins that read the plane to
+    /// keep it: the guest's tiles are in a state the plane does not hold). Cost: the same range lookups as before; no allocation.
     pub(super) fn held_depth_texels(&self, e: &Entry, base: u64, range: GuestRange, levels: (u32, u32), layers: (u32, u32), owed_ok: bool) -> Result<bool, &'static str> {
         self.held_depth_texels_with(e, base, range, levels, layers, owed_ok, false)
     }
 
-    /// `survey`: the question is asked before the bind, so an HTILE fill the bind will take as a depth clear (`sampled_fill_plan`) is no refusal
-    /// (a whole fill of a depth-only image leaves every layer proven by the clear, so nothing else is asked of the state before it). The bind
-    /// asks with `survey` false: a fill still pending then is the refusal it was. Cost for `survey`: nothing while no fill is pending; else
-    /// one fill lookup and the plan (a partial fill walks its tiles once, about 0.2 ms at 1080p).
+    /// `htile_blind`: the reader is a raw sampled read, which does not consult HTILE, so a pending HTILE fill over the layers is no refusal: the
+    /// plane's bytes stand as the engine holds them (item 4 of unit Z, fix round; the sources are at `check_sampled_depth`). The cells a write
+    /// over the HTILE alone marked owed are no refusal either (`raw_depth_meta_only`). Every other check stands.
     #[allow(clippy::too_many_arguments)]
-    fn held_depth_texels_with(&self, e: &Entry, base: u64, range: GuestRange, (level, levels): (u32, u32), layers: (u32, u32), owed_ok: bool, survey: bool) -> Result<bool, &'static str> {
+    fn held_depth_texels_with(&self, e: &Entry, base: u64, range: GuestRange, (level, levels): (u32, u32), layers: (u32, u32), owed_ok: bool, htile_blind: bool) -> Result<bool, &'static str> {
         if e.touched != self.contents.frame_no {
             return Err(name::CARRY_INCOMPLETE);
         }
@@ -1316,22 +1319,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let meta = proof.htile_plane().and_then(|p| p.htile_layers(layers)).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
         // A raw read of cells their own recorded write homes is not owed by a write over their HTILE alone (`raw_depth_meta_only`).
         let raw = || self.raw_depth_meta_only(base, (level, last_level), layers);
-        let taken = if survey { self.sampled_fill_plan(e, layers).ok().flatten() } else { None };
-        if let Some(plan) = &taken
-            && matches!(plan.what, SampledWhat::Whole { .. }) && !e.aspect.contains(vk::ImageAspectFlags::STENCIL)
-        {
-            return Ok(false);
-        }
-        if taken.is_none() {
-            let pending = self.refills.meta.find(meta.base, meta.base + meta.len) != metaclear::Found::None;
-            if pending || (self.refill_view_owed(base, (level, last_level), layers) && !raw()) {
-                if pending {
-                    self.note_guest_compressed("held_depth_htile_fill_pending", meta.base, Some(meta));
-                } else {
-                    self.note_guest_compressed("held_depth_cells_owed", range.base, Some(range));
-                }
-                return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
+        let pending = !htile_blind && self.refills.meta.find(meta.base, meta.base + meta.len) != metaclear::Found::None;
+        if pending || (self.refill_view_owed(base, (level, last_level), layers) && !raw()) {
+            if pending {
+                self.note_guest_compressed("held_depth_htile_fill_pending", meta.base, Some(meta));
+            } else {
+                self.note_guest_compressed("held_depth_cells_owed", range.base, Some(range));
             }
+            return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
         }
         let mut owed = false;
         if self.contents.ledger.homes.has_skipped_writer(range.base, range.base + range.len)
@@ -1351,17 +1346,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 }
 
-/// What one HTILE word (Z-only layout) says to a sampled read of the depth plane: the fast-clear word of depth 0.0 or 1.0 is a clear to that
+/// What one HTILE word (Z-only layout) says to a read that consults HTILE: the fast-clear word of depth 0.0 or 1.0 is a clear to that
 /// value, the uncompressed word says the plane's bytes are the data. Mesa `ac_descriptors.h` (`HTILE_Z_CLEAR_REG`: "This only clears HiZ and
 /// sets the Z/S state to cleared. The DB register contain the full clear values"; `HTILE_Z_UNCOMPRESSED`), PAL `Gfx9Htile::GetClearValue`
 /// (`metaclear::htile_word`: the word keeps the depth in 14 bits, so it names the value exactly only at the endpoints), radv
 /// `radv_is_fast_clear_depth_allowed` (a texture-compatible HTILE is fast cleared to 0.0 or 1.0 only: the texture unit has no DB_DEPTH_CLEAR to ask).
-/// A sampled read carries no DB_DEPTH_CLEAR, so these are the values the word proves. Every word is covered:
+/// With no register recorded beside the word, these are the values the word proves. Every word is covered:
 /// - zmask 0 and the word of depth 0.0 or 1.0: `Clear` of that depth, by `metaclear::htile_clear` (its format rules stand: `CLEAR_INEXACT`
 ///   for D16 other than 0 and 1, `HTILE_WORD` for a format that has no clear);
 /// - zmask 0xF: `Plain`, whatever the Z range (`metaclear::htile_parts`);
-/// - zmask 0 with any other Z range: the value is an interior depth the word holds in 14 bits and the full value is in DB_DEPTH_CLEAR, which the
-///   read does not carry: `CLEAR_INEXACT`;
+/// - zmask 0 with any other Z range: the value is an interior depth the word holds in 14 bits and the full value is in DB_DEPTH_CLEAR, which
+///   this function does not carry: `CLEAR_INEXACT` (`sampled_parts` reads it from the registers the fill was recorded with);
 /// - zmask 1 to 0xE (compressed Z planes, an AMD encoding no held source defines): `HTILE_WORD`.
 pub(super) fn sampled_word(word: u32, format: vk::Format) -> Result<TileWord, &'static str> {
     for depth in [0.0f32, 1.0] {
@@ -1376,7 +1371,71 @@ pub(super) fn sampled_word(word: u32, format: vk::Format) -> Result<TileWord, &'
     }
 }
 
-/// What a pending HTILE fill over the layers a raw sampled read names asks of the engine's depth image (`NativeImages::sampled_fill_plan`).
+/// What one HTILE word says to a read that consults HTILE, aspect by aspect, with the clear registers its fill was recorded with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SampledParts {
+    pub depth: TileWord,
+    /// The stencil half (only in the layout with stencil results): a clear to DB_STENCIL_CLEAR's low byte, or the plane's bytes.
+    pub stencil: Option<TileWord>,
+    /// The DB_DEPTH_CLEAR bits the word is the fast-clear word of (`MetaKind::Htile`), and the stencil value of the layout.
+    pub depth_bits: u32,
+    pub stencil_clear: u32,
+}
+
+/// [`sampled_word`] for both layouts, with the clear registers the fill was recorded with (`metaclear::Pending::regs_of`). The registers only
+/// ever name a value the word itself proves: a word counts as the clear of DB_DEPTH_CLEAR only when it is exactly the fast-clear word of that
+/// value (`metaclear::htile_parts`), so a register that is not the one the fill was made with (a stale capture) names nothing and the word is
+/// read alone. Every value of the word and of the registers has an answer:
+/// - Z-only layout: the word alone (`sampled_word`) when it says anything; else, with registers, an interior-depth fast-clear word of
+///   DB_DEPTH_CLEAR is `Clear` of that depth (Vulkan clears the f32 exactly; D16 keeps `CLEAR_INEXACT`: only 0 and 1 are exact there);
+///   without registers `CLEAR_INEXACT`;
+/// - layout with stencil results: needs DB_STENCIL_CLEAR (the stencil value is not in the word: Mesa "The DB register contain the full clear
+///   values"), so without registers it is `STENCIL_REGS`; with them each aspect is read by `metaclear::htile_parts` for DB_DEPTH_CLEAR, then
+///   0.0 and 1.0; the stencil half is `Clear` of the register's low byte (smem 0), `Plain` (smem 3), or `HTILE_WORD` (smem 1 and 2, an AMD
+///   encoding no source defines). A format that is not D32_SFLOAT_S8_UINT is `HTILE_WORD`.
+/// Pure. Cost: a few comparisons.
+pub(super) fn sampled_parts(word: u32, format: vk::Format, stencil_layout: bool, regs: Option<metaclear::ClearRegs>) -> Result<SampledParts, &'static str> {
+    use metaclear::Part;
+    let valid = |bits: u32| (0.0..=1.0).contains(&f32::from_bits(bits));
+    let plain_bits = regs.map(|r| r.depth_bits).filter(|&b| valid(b)).unwrap_or(0.0f32.to_bits());
+    if !stencil_layout {
+        let alone = sampled_word(word, format);
+        return match alone {
+            Ok(depth) => Ok(SampledParts { depth, stencil: None, depth_bits: match depth { TileWord::Clear(bits) => bits, TileWord::Plain => plain_bits }, stencil_clear: 0 }),
+            Err(why) => {
+                if let Some(r) = regs
+                    && let Ok(p) = metaclear::htile_parts(word, r.depth_bits, 0, true, format)
+                    && p.depth == Part::Clear
+                {
+                    return Ok(SampledParts { depth: TileWord::Clear(p.depth_value.to_bits()), stencil: None, depth_bits: r.depth_bits, stencil_clear: 0 });
+                }
+                Err(why)
+            }
+        };
+    }
+    let Some(regs) = regs else { return Err(sampled_why::STENCIL_REGS) };
+    let Some(stencil) = regs.stencil_clear else { return Err(sampled_why::STENCIL_REGS) };
+    let mut first = None;
+    for depth_bits in [regs.depth_bits, 0.0f32.to_bits(), 1.0f32.to_bits()] {
+        match metaclear::htile_parts(word, depth_bits, stencil, false, format) {
+            Ok(p) => {
+                let part = |part: Part, value: u32| match part { Part::Clear => TileWord::Clear(value), Part::Plain => TileWord::Plain };
+                return Ok(SampledParts {
+                    depth: part(p.depth, p.depth_value.to_bits()),
+                    stencil: p.stencil.map(|s| part(s, p.stencil_value)),
+                    depth_bits,
+                    stencil_clear: stencil & 0xFF,
+                });
+            }
+            Err(why) => {
+                first.get_or_insert(why);
+            }
+        }
+    }
+    Err(first.unwrap_or(metaclear::name::HTILE_WORD))
+}
+
+/// What a pending HTILE fill over the layers a sampled read names asks of the engine's depth image (`NativeImages::sampled_fill_plan`).
 struct SampledFill {
     /// The target description of the held layout, for the engine's own HTILE clear (`check_htile_clear`, `htile_by_parts`).
     t: TargetSpec,
@@ -1389,26 +1448,31 @@ struct SampledFill {
 
 enum SampledWhat {
     /// One fill holds the HTILE of every layer of the read.
-    Whole { fill: metaclear::MetaFill, word: TileWord },
-    /// Fills reach some tiles of the layers: the rectangles of the cleared tiles, with their depth bits.
+    Whole { fill: metaclear::MetaFill, parts: SampledParts },
+    /// Fills reach some tiles of the layers: the rectangles of the cleared tiles of each aspect, with their values.
     Partial { jobs: Vec<depth_restore::ClearRegion>, clear_tiles: u32, plain_tiles: u32 },
 }
 
-/// The names the trace line `NFRAME LIVE sampled_depth_fill` gives a fill the sampled read could not take (each leaves the refusal it was).
+/// The names the trace line `NFRAME LIVE sampled_depth_fill` gives a fill the sampled read could not take (each is a refusal of the read it
+/// belongs to, `image_guest_bytes_compressed`, when the read consults HTILE).
 mod sampled_why {
-    pub const STENCIL_LAYOUT: &str = "htile_stencil_layout";
+    /// The layout with stencil results needs DB_STENCIL_CLEAR (and DB_DEPTH_CLEAR) recorded with the fill (`metaclear::ClearRegs`), and the
+    /// capture that records them is not wired where the fill is recorded: the fill was recorded without them.
+    pub const STENCIL_REGS: &str = "htile_stencil_layout_no_clear_registers";
+    pub const STENCIL_PLANE: &str = "htile_stencil_layout_no_stencil_plane";
     pub const SAMPLES: &str = "partial_samples";
     pub const NOT_OWED_BY_WORDS: &str = "partial_not_owed_by_words";
     pub const NO_TILE: &str = "partial_no_tile_reached";
+    pub const NOT_RECORDED: &str = "whole_not_recorded";
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
-    /// The pending HTILE fill over the HTILE bytes of `layers` of the depth image `e`, read as the depth clear it is (`sampled_word`), or why not.
+    /// The pending HTILE fill over the HTILE bytes of `layers` of the depth image `e`, read as the depth clear it is (`sampled_parts`), or why not.
     /// Pure: nothing is recorded or changed. Ok(None): no fill is pending there (or the image has no HTILE to fill). Err: the name of what
-    /// stops it (a refusal of `check_htile_clear`, `sampled_word`, or `sampled_why`); the fill stays pending and the read keeps its refusal.
-    /// The HTILE layout with stencil results has the stencil clear value in DB_STENCIL_CLEAR, which a read of the depth plane does not carry,
-    /// and taking the fill would spend that half; it stays for the bind that has the register (`STENCIL_LAYOUT`).
-    /// Cost: one lookup while nothing is pending; a partial fill walks its tiles (about 0.2 ms at 1080p), once.
+    /// stops it (a refusal of `check_htile_clear`, `sampled_parts`, or `sampled_why`); the fill stays pending.
+    /// The clear registers come from the fill (`metaclear::Pending::regs_of`): with them an interior depth word and the stencil half of the
+    /// layout with stencil results are read; without them those two keep their names (`CLEAR_INEXACT`, `STENCIL_REGS`).
+    /// Cost: one lookup while nothing is pending; a partial fill walks its tiles (about 0.2 ms at 1080p, twice with stencil results), once.
     fn sampled_fill_plan(&self, e: &Entry, layers: (u32, u32)) -> Result<Option<SampledFill>, &'static str> {
         use metaclear::{Found, name as mname};
         if self.refills.meta.is_empty() {
@@ -1423,11 +1487,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if found == Found::None {
             return Ok(None);
         }
-        if h.stencil {
-            return Err(sampled_why::STENCIL_LAYOUT);
-        }
+        let stencil_layout = h.stencil;
         let full = depth.htile_layers((0, depth.layers)).ok_or(mname::EXTENT_UNPROVEN)?;
         let stencil = proof.stencil;
+        // The layout with stencil results has a stencil plane to clear: the image must hold it, tiled by this HTILE.
+        if stencil_layout && (stencil.is_none_or(|p| p.htile.is_none()) || !e.aspect.contains(vk::ImageAspectFlags::STENCIL)) {
+            return Err(sampled_why::STENCIL_PLANE);
+        }
         let t = TargetSpec {
             base: depth.base, format: e.format, width: depth.desc.width, height: depth.desc.height, layers: depth.layers,
             slice: layers.0, slice_count: layers.1, sw_mode: depth.desc.sw_mode, compressed: true,
@@ -1435,48 +1501,60 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             stencil_tiled: stencil.is_some_and(|p| p.htile.is_some()), stencil_sw_mode: stencil.map_or(0, |p| p.desc.sw_mode),
             samples: depth.samples, mip: 0, levels: depth.desc.levels, form: ColorForm::Plain, conv: proof.conv,
         };
-        let m = MetaBind {
-            base: h.base, size: Ok(full.len), pipe_aligned: h.pipe_aligned,
-            kind: MetaKind::Htile { depth_bits: 0, stencil_clear: 0, tile_stencil_disabled: true },
-        };
+        let kind = |depth_bits: u32, stencil_clear: u32| MetaKind::Htile { depth_bits, stencil_clear, tile_stencil_disabled: !stencil_layout };
+        let m = MetaBind { base: h.base, size: Ok(full.len), pipe_aligned: h.pipe_aligned, kind: kind(0, 0) };
         let guest = t.guest_format();
-        let none = metaclear::DepthClear { depth: 0.0, stencil: None };
+        let regs_of = |f: &metaclear::MetaFill| self.refills.meta.regs_of(f);
         match found {
             Found::None => Ok(None),
             Found::Whole(fill) => {
-                let word = sampled_word(fill.word, guest)?;
-                let bits = match word { TileWord::Clear(bits) => bits, TileWord::Plain => 0.0f32.to_bits() };
-                let m = MetaBind { kind: MetaKind::Htile { depth_bits: bits, stencil_clear: 0, tile_stencil_disabled: true }, ..m };
-                e.check_htile_clear(m, &t, layers, metaclear::DepthClear { depth: f32::from_bits(bits), stencil: None })?;
+                let parts = sampled_parts(fill.word, guest, stencil_layout, regs_of(&fill))?;
+                let m = MetaBind { kind: kind(parts.depth_bits, parts.stencil_clear), ..m };
+                let clear = metaclear::DepthClear { depth: f32::from_bits(parts.depth_bits), stencil: stencil_layout.then_some(parts.stencil_clear) };
+                e.check_htile_clear(m, &t, layers, clear)?;
                 // The uncompressed word leaves the plane's bytes standing: only where the words alone owed them (`lift_htile_marks`).
-                if word == TileWord::Plain && !self.htile_lift_ready(t.base, layers) {
+                if parts.depth == TileWord::Plain && !self.htile_lift_ready(t.base, layers) {
                     return Err(mname::HTILE_WORD);
                 }
-                Ok(Some(SampledFill { t, m, meta, layers, what: SampledWhat::Whole { fill, word } }))
+                Ok(Some(SampledFill { t, m, meta, layers, what: SampledWhat::Whole { fill, parts } }))
             }
             Found::Partial(_) => {
                 // The words are placed per tile only where addrlib's placement is proven (`PlaneLayout::raw_metadata`: one level, 32 KiB
-                // aligned pipe-aligned HTILE of a 64 KiB depth swizzle) and for one sample (`sparse/depth_remap.rs::htile_offset`).
-                if e.samples != 1 || depth.samples != 1 {
+                // aligned pipe-aligned HTILE of a 64 KiB depth swizzle) and for the sample counts the table has (1, 2, 4, 8:
+                // `sparse/depth_remap.rs::htile_offset`; any other count is `EXTENT_UNPROVEN` from `plan_tiles`). One HTILE dword covers
+                // the 8 x 8 pixels of every sample, and `vkCmdClearAttachments` clears all samples of a rectangle, so a multisampled image
+                // is planned and cleared by rectangles of pixels exactly as a single sample one is.
+                if e.samples != depth.samples {
                     return Err(sampled_why::SAMPLES);
                 }
                 if !self.htile_lift_ready(t.base, layers) {
                     return Err(sampled_why::NOT_OWED_BY_WORDS);
                 }
+                let none = metaclear::DepthClear { depth: 0.0, stencil: stencil_layout.then_some(0) };
                 e.check_htile_clear(m, &t, layers, none)?;
                 let runs: Vec<metaclear::MetaFill> = self.refills.meta.runs_meeting(meta.base, end).to_vec();
-                let read = |word: u32| sampled_word(word, guest);
+                let read_depth = |f: &metaclear::MetaFill| sampled_parts(f.word, guest, stencil_layout, regs_of(f)).map(|p| p.depth);
+                let read_stencil = |f: &metaclear::MetaFill| sampled_parts(f.word, guest, stencil_layout, regs_of(f))
+                    .and_then(|p| p.stencil.ok_or(mname::HTILE_WORD));
                 let (mut clear_tiles, mut plain_tiles) = (0u32, 0u32);
                 let mut jobs = Vec::new();
                 for layer in layers.0..layers.0 + layers.1 {
                     let Some((range, _)) = depth.raw_metadata(layer)? else { return Err(mname::EXTENT_UNPROVEN) };
-                    let plan = plan_tiles((t.width, t.height), depth.samples, layer, range, &runs, &read)?;
+                    let plan = plan_tiles((t.width, t.height), depth.samples, layer, range, &runs, &read_depth)?;
                     clear_tiles += plan.clear_tiles;
                     plain_tiles += plan.plain_tiles;
                     jobs.extend(plan.rects.into_iter().map(|(bits, rect)| depth_restore::ClearRegion {
                         region: Rectangle { plane: DsPlane::Depth, layer, level: 0, rect },
                         value: bits,
                     }));
+                    if stencil_layout {
+                        // The stencil half of the same words: its own tiles (smem 0 cleared to DB_STENCIL_CLEAR, smem 3 the plane's bytes).
+                        let plan = plan_tiles((t.width, t.height), depth.samples, layer, range, &runs, &read_stencil)?;
+                        jobs.extend(plan.rects.into_iter().map(|(value, rect)| depth_restore::ClearRegion {
+                            region: Rectangle { plane: DsPlane::Stencil, layer, level: 0, rect },
+                            value,
+                        }));
+                    }
                 }
                 if clear_tiles + plain_tiles == 0 {
                     return Err(sampled_why::NO_TILE);
@@ -1486,14 +1564,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
-    /// A raw sampled read of the depth image at `base` (T# compression off) over `layers`, with a pending HTILE fill over their HTILE: the fill is
-    /// the depth clear the game issued, taken the way the target bind takes it (`planes.rs::meta_clear`) before the read is bound:
-    /// - a whole fill of a clear word: `vkCmdClearDepthStencilImage` of its value on the engine's depth image (`htile_by_parts`, the shared route);
+    /// A read of the depth image at `base` over `layers` that consults HTILE (T# compression on: the descriptor names the HTILE, RDNA2 ISA
+    /// bit 213 "Compression Enable"; Mesa puts the HTILE address in the descriptor only with it) with a pending HTILE fill over their HTILE:
+    /// the fill is what the texture unit returns for the tiles it clears, so it is the depth clear the game issued, taken the way the target
+    /// bind takes it (`planes.rs::meta_clear`) before the read is bound:
+    /// - a whole fill of a clear word: `vkCmdClearDepthStencilImage` of its value on the engine's depth image (`htile_by_parts`, the shared
+    ///   route; the stencil half of the layout with stencil results is cleared with DB_STENCIL_CLEAR when the fill carries it);
     /// - a whole fill of the uncompressed word: the plane's bytes stand, the marks the words made are lifted (`lift_htile_marks`);
     /// - a fill that reaches some tiles: the rectangles of the cleared tiles are cleared inside the depth image (`clear_regions_to_held`,
-    ///   `vkCmdClearAttachments` of the rectangles), the tiles of an uncompressed word stand, tiles no fill reached keep what they hold.
-    /// The fill is spent for these layers; the fills of the image's other layers stay. A fill the plan refuses (`sampled_fill_plan`) stays pending and
-    /// the read is refused where it is bound (`held_depth_texels`), with one capped line naming why. Err: the clear could not be recorded.
+    ///   `vkCmdClearAttachments` of the rectangles, all samples), the tiles of an uncompressed word stand, tiles no fill reached keep what
+    ///   they hold.
+    /// The fill is spent for these layers; the fills of the image's other layers stay. A raw read never gets here: it does not consult HTILE
+    /// (`check_sampled_depth`). A fill that cannot be taken is refused as `image_guest_bytes_compressed` with one capped line naming why
+    /// (`guest_bytes_compressed case=`), never read through: the read would return the clear and the engine's image does not hold it.
     /// Cost: nothing while no fill is pending (one `is_empty`); else the plan, and one clear per fill, once.
     pub(super) fn take_sampled_depth_fill(&mut self, io: &mut Io<'_>, base: u64, layers: (u32, u32)) -> Result<(), &'static str> {
         if self.refills.meta.is_empty() {
@@ -1509,7 +1592,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Ok(None) => return Ok(()),
                 Err(why) => {
                     self.note_sampled_fill(base, layers, why);
-                    return Ok(());
+                    self.note_guest_compressed("compressed_read_fill_not_taken", base, None);
+                    return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
                 }
             }
         };
@@ -1517,21 +1601,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let end = meta.base + meta.len;
         let slices = (layers != (0, t.layers)).then_some(layers);
         match what {
-            SampledWhat::Whole { fill, word } => {
+            SampledWhat::Whole { fill, parts } => {
                 // `htile_by_parts` voids the HTILE of every layer (`MetaBind::void_range`): the fills of the layers this read does not name stay.
-                let kept = self.fills_outside(&m, meta);
+                let kept: Vec<(metaclear::MetaFill, Option<metaclear::ClearRegs>)> =
+                    self.fills_outside(&m, meta).into_iter().map(|f| (f, self.refills.meta.regs_of(&f))).collect();
                 let head = format!("meta fill #{} htile {:#x}+{:#x} word {:#010x}: sampled depth {:#x} {:?} layers {}..{}",
                     fill.index, meta.base, meta.len, fill.word, t.base, t.format, layers.0, layers.0 + layers.1);
                 self.htile_by_parts(io, &t, m, fill, slices, &head);
                 if self.refills.meta.find(meta.base, end) == metaclear::Found::None {
-                    for f in kept {
-                        self.refills.meta.add(f.lo, f.hi, f.word);
+                    for (f, regs) in kept {
+                        self.refills.meta.add_with_regs(f.lo, f.hi, f.word, regs);
                     }
-                    self.note_sampled_fill(t.base, layers, if matches!(word, TileWord::Plain) { "whole_plain_taken" } else { "whole_clear_taken" });
+                    self.note_sampled_fill(t.base, layers, if matches!(parts.depth, TileWord::Plain) { "whole_plain_taken" } else { "whole_clear_taken" });
+                    Ok(())
                 } else {
-                    self.note_sampled_fill(t.base, layers, "whole_not_recorded");
+                    self.note_sampled_fill(t.base, layers, sampled_why::NOT_RECORDED);
+                    self.note_guest_compressed("compressed_read_fill_not_recorded", base, Some(meta));
+                    Err(name::IMAGE_GUEST_BYTES_COMPRESSED)
                 }
-                Ok(())
             }
             SampledWhat::Partial { jobs, clear_tiles, plain_tiles } => {
                 if !jobs.is_empty() {
@@ -1550,6 +1637,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     self.alias_depth_dependencies(t.base, layers, vk::ImageAspectFlags::DEPTH);
                     self.alias_write_extent(t.base, Some((0, 0, layers)));
                     self.fills_subtract_written(t.base, Some((0, 0, layers)));
+                }
+                if jobs.iter().any(|j| j.region.plane == DsPlane::Stencil)
+                    && let Some(e) = self.active.surfaces.get_mut(&t.base)
+                {
+                    // Rectangles of the stencil plane were cleared: the plane is no longer one value or the bytes the guest holds, so no whole-plane
+                    // fact about it stands (a later stencil read proves its contents again, or is refused by its own rule).
+                    e.stencil_fill = None;
+                    e.stencil_absorbed = false;
+                    e.stencil_served = None;
                 }
                 self.refills.refill.alias3.htile_partial_rects += jobs.len() as u64;
                 self.fill_line(format!("meta fill htile {:#x}+{:#x}: sampled depth {:#x} {:?} layers {}..{}: part of each layer: {clear_tiles} tiles cleared in {} rectangles, {plain_tiles} tiles left standing (the uncompressed word)",
@@ -2268,14 +2364,19 @@ mod sampled_fill_tests {
     use crate::gpu::native_frame::issue::seam::fakes::{HoleList, OneRun};
     use crate::gpu::native_frame::issue::seam::Recorder;
     use ash::vk::Handle as _;
-    use metaclear::name as mname;
+    use metaclear::{ClearRegs, name as mname};
+    use sparse::depth_remap::htile_offset;
 
     const BASE: u64 = 0x1030_0000_00;
     const META: u64 = 0x1031_0000_00;
+    const STENCIL: u64 = 0x1032_0000_00;
 
-    /// Notes the depth clears it is asked for: (first layer, layer count, depth).
+    /// What one depth clear it was asked for was: (first layer, layer count, depth, stencil, aspects).
+    type Clear = (u32, u32, f32, u32, vk::ImageAspectFlags);
+
+    /// Notes the depth clears it is asked for.
     #[derive(Default)]
-    struct ClearRec { clears: Vec<(u32, u32, f32)> }
+    struct ClearRec { clears: Vec<Clear> }
 
     impl Recorder for ClearRec {
         fn cmd(&mut self) -> vk::CommandBuffer { vk::CommandBuffer::from_raw(1) }
@@ -2286,7 +2387,7 @@ mod sampled_fill_tests {
         fn cp_fill(&mut self, _: BufRef, _: u32) -> Result<(), &'static str> { Ok(()) }
         fn read_back(&mut self, _: BufRef, _: &mut [u8]) -> Result<(), &'static str> { Err("no_device") }
         fn clear_depth_stencil_image(&mut self, _: vk::CommandBuffer, _: vk::Image, range: vk::ImageSubresourceRange, value: vk::ClearDepthStencilValue) {
-            self.clears.push((range.base_array_layer, range.layer_count, value.depth));
+            self.clears.push((range.base_array_layer, range.layer_count, value.depth, value.stencil, range.aspect_mask));
         }
     }
 
@@ -2295,40 +2396,63 @@ mod sampled_fill_tests {
         proof: DepthLayout,
         /// The HTILE bytes of one layer.
         stride: u64,
-        layers: u32,
+        samples: u32,
     }
+
+    const DEPTH: vk::ImageAspectFlags = vk::ImageAspectFlags::DEPTH;
+    const BOTH: vk::ImageAspectFlags = vk::ImageAspectFlags::from_raw(vk::ImageAspectFlags::DEPTH.as_raw() | vk::ImageAspectFlags::STENCIL.as_raw());
 
     /// A depth image of `layers` layers of 64 x 64 D32_SFLOAT with HTILE (swizzle 24, pipe aligned, no stencil results), made this frame.
     fn rig(layers: u32) -> Rig {
+        rig_with(layers, 1, false)
+    }
+
+    /// The same with `samples` samples, or as D32_SFLOAT_S8_UINT with a tiled stencil plane (the layout with stencil results).
+    fn rig_with(layers: u32, samples: u32, stencil: bool) -> Rig {
         let t = TargetSpec {
-            base: BASE, format: vk::Format::D32_SFLOAT, width: 64, height: 64, layers,
-            slice: 0, slice_count: layers, sw_mode: 24, compressed: true, stencil: false,
-            stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1,
-            form: ColorForm::Plain, conv: DepthConv::Exact,
+            base: BASE, format: if stencil { vk::Format::D32_SFLOAT_S8_UINT } else { vk::Format::D32_SFLOAT }, width: 64, height: 64, layers,
+            slice: 0, slice_count: layers, sw_mode: 24, compressed: true, stencil,
+            stencil_base: if stencil { STENCIL } else { 0 }, stencil_tiled: stencil, stencil_sw_mode: if stencil { 24 } else { 0 },
+            samples, mip: 0, levels: 1, form: ColorForm::Plain, conv: DepthConv::Exact,
         };
         let stride = htile_stride(&t, true).unwrap();
         let meta = MetaBind {
             base: META, size: Ok(stride * u64::from(layers)), pipe_aligned: true,
-            kind: MetaKind::Htile { depth_bits: 0, stencil_clear: 0, tile_stencil_disabled: true },
+            kind: MetaKind::Htile { depth_bits: 0, stencil_clear: 0, tile_stencil_disabled: !stencil },
         };
-        let proof = DepthLayout::for_target(&t, Some(&meta), None).unwrap();
-        let layout = NativeLayout::for_game(&target_desc(&t, true).unwrap()).unwrap();
+        let plane = stencil.then(|| stencil_bytes(&t, t.stencil_sw_mode << 4, STENCIL).unwrap());
+        let proof = DepthLayout::for_target(&t, Some(&meta), plane).unwrap();
+        let desc = target_desc(&t, true).unwrap();
+        let layout = if samples == 1 { NativeLayout::for_game(&desc) } else { NativeLayout::for_game_msaa(&desc, samples) }.unwrap();
         let mut e = fixture::entry(BASE, layout, t.format, Made::Depth, 1, layers);
-        (e.width, e.height, e.samples, e.aspect) = (t.width, t.height, 1, vk::ImageAspectFlags::DEPTH);
+        (e.width, e.height, e.samples, e.aspect) = (t.width, t.height, samples, if stencil { BOTH } else { DEPTH });
+        if let Some(plane) = plane {
+            e.stencil = Some((plane.base, plane.len));
+            e.stencil_sw_mode = t.stencil_sw_mode;
+            e.stencil_tiled = true;
+        }
         e.depth_layout = Some(proof);
         let mut images = NativeImages::new();
         images.refills.transfer_caps = Some(TransferCaps::default());
         images.surf_insert(BASE, e);
         let frame = images.contents.frame_no;
         images.active.surfaces.get_mut(&BASE).unwrap().touched = frame;
-        Rig { images, proof, stride, layers }
+        Rig { images, proof, stride, samples }
     }
 
     fn fill(r: &mut Rig, layer_from: u32, layer_to: u32, word: u32) {
         r.images.refills.meta.add(META + r.stride * u64::from(layer_from), META + r.stride * u64::from(layer_to), word);
     }
 
-    fn take(r: &mut Rig, layers: (u32, u32)) -> (Result<(), &'static str>, Vec<(u32, u32, f32)>) {
+    fn fill_regs(r: &mut Rig, layer_from: u32, layer_to: u32, word: u32, regs: ClearRegs) {
+        r.images.refills.meta.add_with_regs(META + r.stride * u64::from(layer_from), META + r.stride * u64::from(layer_to), word, Some(regs));
+    }
+
+    fn regs(depth: f32, stencil: Option<u32>) -> ClearRegs {
+        ClearRegs { depth_bits: depth.to_bits(), stencil_clear: stencil }
+    }
+
+    fn take(r: &mut Rig, layers: (u32, u32)) -> (Result<(), &'static str>, Vec<Clear>) {
         let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
         let mut rec = ClearRec::default();
         let mut holes = HoleList::default();
@@ -2337,11 +2461,26 @@ mod sampled_fill_tests {
         (result, rec.clears)
     }
 
-    /// The survey's answer (`survey`) and the bind's for the layers.
-    fn held(r: &Rig, layers: (u32, u32), survey: bool) -> Result<bool, &'static str> {
+    /// The raw read's answer for the layers.
+    fn held(r: &Rig, layers: (u32, u32)) -> Result<bool, &'static str> {
         let e = &r.images.active.surfaces[&BASE];
         let range = r.proof.dz().range();
-        r.images.held_depth_texels_with(e, BASE, range, (0, 1), layers, false, survey)
+        r.images.held_depth_texels_with(e, BASE, range, (0, 1), layers, false, true)
+    }
+
+    /// The same for a reader that is not a raw sampled read (a copy that keeps the plane).
+    fn held_other(r: &Rig, layers: (u32, u32)) -> Result<bool, &'static str> {
+        let e = &r.images.active.surfaces[&BASE];
+        let range = r.proof.dz().range();
+        r.images.held_depth_texels(e, BASE, range, (0, 1), layers, false)
+    }
+
+    fn plan(r: &Rig, layers: (u32, u32)) -> Result<Option<SampledFill>, &'static str> {
+        r.images.sampled_fill_plan(&r.images.active.surfaces[&BASE], layers)
+    }
+
+    fn at(r: &Rig, x: u32, y: u32) -> u64 {
+        META + htile_offset(64, r.samples, 0, x, y).unwrap() as u64
     }
 
     const ZERO: u32 = 0;
@@ -2372,21 +2511,96 @@ mod sampled_fill_tests {
         assert_eq!(sampled_word(ZERO, vk::Format::X8_D24_UNORM_PACK32), Err(mname::HTILE_WORD));
     }
 
-    /// A whole fill of the clear word of depth 0.0 or 1.0 over the layers of a raw sampled read is one depth clear of exactly those layers on the
-    /// engine's image, and the fill is spent; the survey passed before it, the bind passes after it.
+    /// Every value of the word and of the clear registers has an answer, in both layouts: the registers name a value only when the word is
+    /// exactly that value's fast-clear word.
+    #[test]
+    fn sampled_parts_covers_every_value_of_the_word_and_of_the_registers() {
+        let d32 = vk::Format::D32_SFLOAT;
+        let ds = vk::Format::D32_SFLOAT_S8_UINT;
+        let bits = |d: f32| d.to_bits();
+        let half = metaclear::htile_word(0.5, false);
+        let z_only = |word, format, regs| sampled_parts(word, format, false, regs).map(|p| (p.depth, p.stencil, p.depth_bits));
+        // Z-only, no registers: the word alone, as `sampled_word`.
+        assert_eq!(z_only(ZERO, d32, None), Ok((TileWord::Clear(bits(0.0)), None, bits(0.0))));
+        assert_eq!(z_only(half, d32, None), Err(mname::CLEAR_INEXACT));
+        // Z-only, an interior fast-clear word of the register's depth is that depth, whatever the stencil register says.
+        for r in [regs(0.5, None), regs(0.5, Some(9))] {
+            assert_eq!(z_only(half, d32, Some(r)), Ok((TileWord::Clear(bits(0.5)), None, bits(0.5))));
+        }
+        // A register that is not the one the word was made from names nothing: the word is read alone.
+        assert_eq!(z_only(half, d32, Some(regs(0.25, None))), Err(mname::CLEAR_INEXACT));
+        assert_eq!(z_only(ZERO, d32, Some(regs(0.5, None))), Ok((TileWord::Clear(bits(0.0)), None, bits(0.0))));
+        // Out of range or NaN registers: the word is read alone.
+        for bad in [2.0f32, -1.0, f32::NAN] {
+            assert_eq!(z_only(half, d32, Some(regs(bad, None))), Err(mname::CLEAR_INEXACT));
+        }
+        // D16: only the endpoints are exact, with or without registers.
+        assert_eq!(z_only(half, vk::Format::D16_UNORM, Some(regs(0.5, None))), Err(mname::CLEAR_INEXACT));
+        assert_eq!(z_only(one(), vk::Format::D16_UNORM, Some(regs(0.5, None))), Ok((TileWord::Clear(bits(1.0)), None, bits(1.0))));
+        // The uncompressed word and the compressed zmasks.
+        assert_eq!(z_only(0xFFFC_000F, d32, Some(regs(0.5, None))), Ok((TileWord::Plain, None, bits(0.5))));
+        assert_eq!(z_only(0xFFFC_000F, d32, None), Ok((TileWord::Plain, None, bits(0.0))));
+        for zmask in 1..0xF {
+            assert_eq!(z_only(zmask, d32, Some(regs(0.5, None))), Err(mname::HTILE_WORD), "zmask {zmask}");
+        }
+        // Layout with stencil results: the stencil register is not in the word, so no registers (or no stencil register) is `STENCIL_REGS`.
+        let both = |d: f32| metaclear::htile_word(d, true);
+        assert_eq!(sampled_parts(both(0.0), ds, true, None).err(), Some(sampled_why::STENCIL_REGS));
+        assert_eq!(sampled_parts(both(0.0), ds, true, Some(regs(0.0, None))).err(), Some(sampled_why::STENCIL_REGS));
+        let parts = |word, format, r| sampled_parts(word, format, true, Some(r)).map(|p| (p.depth, p.stencil, p.depth_bits, p.stencil_clear));
+        // Both aspects cleared: depth by the word (any interior value of the register), stencil by the register's low byte.
+        assert_eq!(parts(both(0.5), ds, regs(0.5, Some(0x1_07))), Ok((TileWord::Clear(bits(0.5)), Some(TileWord::Clear(7)), bits(0.5), 7)));
+        assert_eq!(parts(both(1.0), ds, regs(1.0, Some(0))), Ok((TileWord::Clear(bits(1.0)), Some(TileWord::Clear(0)), bits(1.0), 0)));
+        // A register that is not the word's depth: the endpoints still read from the word alone.
+        assert_eq!(parts(both(1.0), ds, regs(0.5, Some(3))), Ok((TileWord::Clear(bits(1.0)), Some(TileWord::Clear(3)), bits(1.0), 3)));
+        assert_eq!(parts(both(0.5), ds, regs(0.25, Some(3))).err(), Some(mname::HTILE_WORD));
+        // The uncompressed word of this layout is plain in both aspects; one half cleared and the other plain is each half read alone.
+        assert_eq!(parts(metaclear::htile_uncompressed(true), ds, regs(0.5, Some(1))), Ok((TileWord::Plain, Some(TileWord::Plain), bits(0.5), 1)));
+        let depth_clear_stencil_plain = (both(0.5) & metaclear::HTILE_DEPTH_WRITEMASK) | (metaclear::htile_uncompressed(true) & metaclear::HTILE_STENCIL_WRITEMASK);
+        assert_eq!(parts(depth_clear_stencil_plain, ds, regs(0.5, Some(5))), Ok((TileWord::Clear(bits(0.5)), Some(TileWord::Plain), bits(0.5), 5)));
+        let depth_plain_stencil_clear = (metaclear::htile_uncompressed(true) & metaclear::HTILE_DEPTH_WRITEMASK) | (both(0.5) & metaclear::HTILE_STENCIL_WRITEMASK);
+        assert_eq!(parts(depth_plain_stencil_clear, ds, regs(0.5, Some(5))), Ok((TileWord::Plain, Some(TileWord::Clear(5)), bits(0.5), 5)));
+        // smem 1 and 2 (compressed stencil) and a format that is not D32S8 are refused.
+        for smem in [1u32, 2] {
+            let word = (both(0.5) & !0x300) | (smem << 8);
+            assert_eq!(parts(word, ds, regs(0.5, Some(5))).err(), Some(mname::HTILE_WORD), "smem {smem}");
+        }
+        assert_eq!(parts(both(0.5), d32, regs(0.5, Some(5))).err(), Some(mname::HTILE_WORD));
+    }
+
+    /// A raw read does not consult HTILE: no pending fill, whatever its word, refuses it or changes its answer, and none is taken.
+    #[test]
+    fn a_raw_read_keeps_the_plane_bytes_whatever_fill_is_pending() {
+        let baseline = held(&rig(1), (0, 1));
+        for word in [ZERO, one(), metaclear::htile_word(0.5, false), 0x3, 0x10, 0xFFFC_000F] {
+            let mut r = rig(1);
+            fill(&mut r, 0, 1, word);
+            assert_eq!(held(&r, (0, 1)), baseline, "word {word:#x}: the fill is no part of what a raw read returns");
+            assert!(!r.images.refills.meta.is_empty(), "word {word:#x}: the fill stays pending for the bind that consults it");
+        }
+        // The other readers of the plane keep the refusal they had.
+        let mut r = rig(1);
+        fill(&mut r, 0, 1, ZERO);
+        assert_eq!(held_other(&r, (0, 1)), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+        // A partial fill is no different, and neither is one with registers.
+        let mut r = rig(1);
+        let tile = at(&r, 8, 0);
+        r.images.refills.meta.add_with_regs(tile, tile + 4, ZERO, Some(regs(0.5, None)));
+        assert_eq!(held(&r, (0, 1)), baseline);
+        assert!(!r.images.refills.meta.is_empty());
+    }
+
+    /// A whole fill of the clear word of depth 0.0 or 1.0 over the layers of a read that consults HTILE is one depth clear of exactly those
+    /// layers on the engine's image, and the fill is spent.
     #[test]
     fn a_whole_fill_of_a_clear_word_is_taken_as_one_depth_clear() {
         for (word, depth) in [(ZERO, 0.0f32), (one(), 1.0)] {
             let mut r = rig(1);
             fill(&mut r, 0, 1, word);
-            // Before the take: the bind keeps the refusal, the survey does not ask the state the clear will give.
-            assert_eq!(held(&r, (0, 1), false), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
-            assert_eq!(held(&r, (0, 1), true), Ok(false));
             let (result, clears) = take(&mut r, (0, 1));
             assert_eq!(result, Ok(()));
-            assert_eq!(clears, vec![(0, 1, depth)], "one clear of the value, whole image");
+            assert_eq!(clears, vec![(0, 1, depth, 0, DEPTH)], "one clear of the value, whole image, depth only");
             assert!(r.images.refills.meta.is_empty(), "the fill is spent");
-            assert_ne!(held(&r, (0, 1), false), Err(name::IMAGE_GUEST_BYTES_COMPRESSED), "the bind no longer sees a pending fill");
         }
     }
 
@@ -2397,84 +2611,159 @@ mod sampled_fill_tests {
         fill(&mut r, 0, 2, ZERO);
         let (result, clears) = take(&mut r, (1, 1));
         assert_eq!(result, Ok(()));
-        assert_eq!(clears, vec![(1, 1, 0.0)], "layer 1 only");
+        assert_eq!(clears, vec![(1, 1, 0.0, 0, DEPTH)], "layer 1 only");
         let stride = r.stride;
         assert_eq!(r.images.refills.meta.find(META + stride, META + 2 * stride), metaclear::Found::None, "layer 1's fill is spent");
         assert!(matches!(r.images.refills.meta.find(META, META + stride), metaclear::Found::Whole(_)), "layer 0's fill stays");
     }
 
-    /// An interior depth word, a compressed word and a format without a clear rule are not taken: nothing is recorded, the fill stays, and the
-    /// bind and the survey both keep the refusal by its name.
+    /// An interior depth word is the game's DB_DEPTH_CLEAR when the fill carries it: one clear of that value. The registers of the fills of
+    /// other layers survive the take.
     #[test]
-    fn a_word_no_rule_reads_is_left_pending_and_the_refusal_stays() {
+    fn an_interior_depth_word_is_cleared_to_the_registers_value() {
+        let mut r = rig(2);
+        fill_regs(&mut r, 0, 2, metaclear::htile_word(0.5, false), regs(0.5, None));
+        let (result, clears) = take(&mut r, (1, 1));
+        assert_eq!(result, Ok(()));
+        assert_eq!(clears, vec![(1, 1, 0.5, 0, DEPTH)]);
+        let stride = r.stride;
+        let metaclear::Found::Whole(kept) = r.images.refills.meta.find(META, META + stride) else { panic!("layer 0's fill stays") };
+        assert_eq!(r.images.refills.meta.regs_of(&kept), Some(regs(0.5, None)), "and keeps its registers");
+        let (result, clears) = take(&mut r, (0, 1));
+        assert_eq!((result, clears), (Ok(()), vec![(0, 1, 0.5, 0, DEPTH)]));
+        assert!(r.images.refills.meta.is_empty());
+    }
+
+    /// Without the registers an interior word, a compressed word and a format without a clear rule are not taken: nothing is recorded, the fill
+    /// stays, and the read that consults HTILE is refused by its name, never read through.
+    #[test]
+    fn a_word_no_rule_reads_is_left_pending_and_the_read_is_refused() {
         for word in [metaclear::htile_word(0.5, false), 0x3, 0x10] {
             let mut r = rig(1);
             fill(&mut r, 0, 1, word);
-            assert!(r.images.sampled_fill_plan(&r.images.active.surfaces[&BASE], (0, 1)).is_err(), "word {word:#x}");
+            assert!(plan(&r, (0, 1)).is_err(), "word {word:#x}");
             let (result, clears) = take(&mut r, (0, 1));
-            assert_eq!((result, clears.len()), (Ok(()), 0), "word {word:#x}");
+            assert_eq!((result, clears.len()), (Err(name::IMAGE_GUEST_BYTES_COMPRESSED), 0), "word {word:#x}");
             assert!(!r.images.refills.meta.is_empty(), "word {word:#x}: the fill stays");
-            assert_eq!(held(&r, (0, 1), true), Err(name::IMAGE_GUEST_BYTES_COMPRESSED), "word {word:#x}: survey");
-            assert_eq!(held(&r, (0, 1), false), Err(name::IMAGE_GUEST_BYTES_COMPRESSED), "word {word:#x}: bind");
         }
+        // A register that is not the word's value does not make it one.
+        let mut r = rig(1);
+        fill_regs(&mut r, 0, 1, metaclear::htile_word(0.5, false), regs(0.25, None));
+        assert_eq!(plan(&r, (0, 1)).err(), Some(mname::CLEAR_INEXACT));
+        // A compressed word with registers is still refused.
+        let mut r = rig(1);
+        fill_regs(&mut r, 0, 1, 0x3, regs(0.5, None));
+        assert_eq!(plan(&r, (0, 1)).err(), Some(mname::HTILE_WORD));
     }
 
-    /// The layout with stencil results keeps its fill for the bind that has DB_STENCIL_CLEAR.
+    /// The layout with stencil results needs the stencil register. Without it the fill stays and the read is refused; with it, the whole fill is
+    /// one clear of both aspects, the stencil to DB_STENCIL_CLEAR's low byte.
     #[test]
-    fn the_htile_layout_with_stencil_results_is_left_to_the_bind() {
+    fn the_htile_layout_with_stencil_results_clears_the_stencil_with_its_register() {
+        let word = metaclear::htile_word(0.5, true);
+        let mut r = rig_with(1, 1, true);
+        fill(&mut r, 0, 1, word);
+        assert_eq!(plan(&r, (0, 1)).err(), Some(sampled_why::STENCIL_REGS));
+        let (result, clears) = take(&mut r, (0, 1));
+        assert_eq!((result, clears.len()), (Err(name::IMAGE_GUEST_BYTES_COMPRESSED), 0));
+        assert!(!r.images.refills.meta.is_empty());
+        let mut r = rig_with(1, 1, true);
+        fill_regs(&mut r, 0, 1, word, regs(0.5, Some(0x1_07)));
+        let (result, clears) = take(&mut r, (0, 1));
+        assert_eq!(result, Ok(()));
+        assert_eq!(clears, vec![(0, 1, 0.5, 7, BOTH)], "depth and stencil in one clear");
+        assert!(r.images.refills.meta.is_empty());
+        // A depth-only image whose HTILE says it holds stencil results has no stencil plane to clear.
         let mut r = rig(1);
-        fill(&mut r, 0, 1, ZERO);
+        fill_regs(&mut r, 0, 1, ZERO, regs(0.0, Some(0)));
         let mut proof = r.proof;
         let mut depth = proof.depth.unwrap();
         depth.htile.as_mut().unwrap().stencil = true;
         proof.depth = Some(depth);
         r.images.active.surfaces.get_mut(&BASE).unwrap().depth_layout = Some(proof);
-        assert_eq!(r.images.sampled_fill_plan(&r.images.active.surfaces[&BASE], (0, 1)).err(), Some(sampled_why::STENCIL_LAYOUT));
-        let (result, clears) = take(&mut r, (0, 1));
-        assert_eq!((result, clears.len()), (Ok(()), 0));
-        assert!(!r.images.refills.meta.is_empty());
+        assert_eq!(plan(&r, (0, 1)).err(), Some(sampled_why::STENCIL_PLANE));
     }
 
-    /// Must change nothing: no pending fill means no plan, no clear, and the same answer from the survey and the bind.
+    /// Must change nothing: no pending fill means no plan, no clear, and the same answer from the raw read.
     #[test]
     fn with_no_fill_pending_nothing_changes() {
         let mut r = rig(2);
         for layers in [(0, 1), (0, 2), (1, 1)] {
-            assert!(r.images.sampled_fill_plan(&r.images.active.surfaces[&BASE], layers).unwrap().is_none());
+            assert!(plan(&r, layers).unwrap().is_none());
             let (result, clears) = take(&mut r, layers);
             assert_eq!((result, clears.len()), (Ok(()), 0));
-            assert_eq!(held(&r, layers, true), held(&r, layers, false));
         }
         // A fill over some other memory is not this image's.
         r.images.refills.meta.add(META + 0x100_0000, META + 0x100_1000, ZERO);
-        assert!(r.images.sampled_fill_plan(&r.images.active.surfaces[&BASE], (0, 2)).unwrap().is_none());
+        assert!(plan(&r, (0, 2)).unwrap().is_none());
+        let (result, clears) = take(&mut r, (0, 2));
+        assert_eq!((result, clears.len()), (Ok(()), 0));
     }
 
     /// A partial fill: refused while the words are not alone what owes the layer; planned tile by tile when they are (one rectangle of the tiles
     /// the fill names, by its value), the tiles no fill reached untouched.
     #[test]
     fn a_partial_fill_clears_only_the_rectangles_of_its_tiles() {
-        use sparse::depth_remap::htile_offset;
         let mut r = rig(1);
-        let at = |x: u32, y: u32| META + htile_offset(64, 1, 0, x, y).unwrap() as u64;
         // The tiles (0,0) and (8,0) cleared to 0.0, (16,0) cleared to 1.0, (24,0) uncompressed; the other 60 tiles no fill reached.
         for (x, word) in [(0, ZERO), (8, ZERO), (16, one()), (24, 0xFFFC_000F)] {
-            r.images.refills.meta.add(at(x, 0), at(x, 0) + 4, word);
+            let tile = at(&r, x, 0);
+            r.images.refills.meta.add(tile, tile + 4, word);
         }
-        let e = &r.images.active.surfaces[&BASE];
-        assert_eq!(r.images.sampled_fill_plan(e, (0, 1)).err(), Some(sampled_why::NOT_OWED_BY_WORDS), "contents the words alone do not account for");
-        assert_eq!(held(&r, (0, 1), true), Err(name::IMAGE_GUEST_BYTES_COMPRESSED), "the survey keeps the refusal too");
+        assert_eq!(plan(&r, (0, 1)).err(), Some(sampled_why::NOT_OWED_BY_WORDS), "contents the words alone do not account for");
         // Owed by the words alone (`htile_owed`), never written by a command.
         r.images.aliases.htile_owed.entry(BASE).or_default().insert(0);
-        let e = &r.images.active.surfaces[&BASE];
-        let plan = r.images.sampled_fill_plan(e, (0, 1)).unwrap().expect("a plan");
-        let SampledWhat::Partial { jobs, clear_tiles, plain_tiles } = plan.what else { panic!("a partial fill") };
+        let planned = plan(&r, (0, 1)).unwrap().expect("a plan");
+        let SampledWhat::Partial { jobs, clear_tiles, plain_tiles } = planned.what else { panic!("a partial fill") };
         assert_eq!((clear_tiles, plain_tiles), (3, 1));
-        let rects: Vec<(u32, i32, i32, u32, u32)> = jobs.iter().map(|j| (j.value, j.region.rect.offset.x, j.region.rect.offset.y, j.region.rect.extent.width, j.region.rect.extent.height)).collect();
-        assert_eq!(rects, vec![(0.0f32.to_bits(), 0, 0, 16, 8), (1.0f32.to_bits(), 16, 0, 8, 8)]);
-        // A word no rule reads in one tile refuses the whole fill.
-        r.images.refills.meta.add(at(32, 0), at(32, 0) + 4, metaclear::htile_word(0.5, false));
-        assert_eq!(r.images.sampled_fill_plan(&r.images.active.surfaces[&BASE], (0, 1)).err(), Some(mname::CLEAR_INEXACT));
-        let _ = r.layers;
+        let rects: Vec<(DsPlane, u32, i32, i32, u32, u32)> = jobs.iter().map(|j| (j.region.plane, j.value, j.region.rect.offset.x, j.region.rect.offset.y, j.region.rect.extent.width, j.region.rect.extent.height)).collect();
+        assert_eq!(rects, vec![(DsPlane::Depth, 0.0f32.to_bits(), 0, 0, 16, 8), (DsPlane::Depth, 1.0f32.to_bits(), 16, 0, 8, 8)]);
+        // A word no rule reads in one tile refuses the whole fill; with the register that makes it a clear it is one more rectangle.
+        let tile = at(&r, 32, 0);
+        r.images.refills.meta.add(tile, tile + 4, metaclear::htile_word(0.5, false));
+        assert_eq!(plan(&r, (0, 1)).err(), Some(mname::CLEAR_INEXACT));
+        r.images.refills.meta.add_with_regs(tile, tile + 4, metaclear::htile_word(0.5, false), Some(regs(0.5, None)));
+        let planned = plan(&r, (0, 1)).unwrap().expect("a plan");
+        let SampledWhat::Partial { jobs, clear_tiles, .. } = planned.what else { panic!("a partial fill") };
+        assert_eq!(clear_tiles, 4);
+        assert_eq!(jobs.last().map(|j| (j.value, j.region.rect.offset.x)), Some((0.5f32.to_bits(), 32)));
+    }
+
+    /// A multisampled image is planned by rectangles of pixels too: the same tiles, placed by the table of its sample count.
+    #[test]
+    fn a_multisampled_partial_fill_is_planned_by_rectangles_of_pixels() {
+        for samples in [2u32, 4, 8] {
+            let mut r = rig_with(1, samples, false);
+            for x in [0, 8] {
+                let tile = at(&r, x, 8);
+                r.images.refills.meta.add(tile, tile + 4, ZERO);
+            }
+            r.images.aliases.htile_owed.entry(BASE).or_default().insert(0);
+            let planned = plan(&r, (0, 1)).unwrap().expect("a plan");
+            let SampledWhat::Partial { jobs, clear_tiles, .. } = planned.what else { panic!("a partial fill") };
+            assert_eq!(clear_tiles, 2, "samples {samples}");
+            let rects: Vec<(i32, i32, u32, u32)> = jobs.iter().map(|j| (j.region.rect.offset.x, j.region.rect.offset.y, j.region.rect.extent.width, j.region.rect.extent.height)).collect();
+            assert_eq!(rects, vec![(0, 8, 16, 8)], "samples {samples}");
+        }
+    }
+
+    /// The stencil half of a partial fill of the layout with stencil results: its own rectangles of the stencil plane, by the register's byte.
+    #[test]
+    fn a_partial_fill_of_the_stencil_layout_clears_both_planes_by_rectangles() {
+        let mut r = rig_with(1, 1, true);
+        let word = metaclear::htile_word(0.5, true);
+        let plain_stencil = (word & metaclear::HTILE_DEPTH_WRITEMASK) | (metaclear::htile_uncompressed(true) & metaclear::HTILE_STENCIL_WRITEMASK);
+        for (x, w) in [(0, word), (8, word), (16, plain_stencil)] {
+            let tile = at(&r, x, 0);
+            r.images.refills.meta.add_with_regs(tile, tile + 4, w, Some(regs(0.5, Some(9))));
+        }
+        r.images.aliases.htile_owed.entry(BASE).or_default().insert(0);
+        let planned = plan(&r, (0, 1)).unwrap().expect("a plan");
+        let SampledWhat::Partial { jobs, .. } = planned.what else { panic!("a partial fill") };
+        let rects: Vec<(DsPlane, u32, i32, u32)> = jobs.iter().map(|j| (j.region.plane, j.value, j.region.rect.offset.x, j.region.rect.extent.width)).collect();
+        assert_eq!(rects, vec![
+            (DsPlane::Depth, 0.5f32.to_bits(), 0, 24),
+            (DsPlane::Stencil, 9, 0, 16),
+        ], "depth cleared in all three tiles, stencil in the first two (the third keeps the plane's bytes)");
     }
 }

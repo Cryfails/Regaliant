@@ -2285,9 +2285,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         // The cells a dispatch is proven to overwrite whole, armed for this one bind of its storage view (`ImageStore::refill_overwrite`).
         let skip = std::mem::take(&mut self.refills.refill.armed);
-        // A raw read of a depth image whose HTILE a fill is pending over: the fill is the game's depth clear, taken before the read is bound
-        // (`take_sampled_depth_fill`), and before the idle test: a fill alone owes the refill nothing. Cost: one `is_empty` per read.
-        if !write && !self.refills.meta.is_empty() && !tsharp::guest_compression_enabled(tsharp) {
+        // A read that consults HTILE (T# compression on: the descriptor carries the HTILE address, RDNA2 ISA bit 213) of a depth image whose HTILE a
+        // fill is pending over: the fill is the game's depth clear, taken before the read is bound (`take_sampled_depth_fill`), and before the idle
+        // test: a fill alone owes the refill nothing. A raw read (compression off) does not consult HTILE and keeps the plane as the engine holds
+        // it (`check_sampled_depth`). Cost: one `is_empty` per read.
+        if !write && !self.refills.meta.is_empty() && tsharp::guest_compression_enabled(tsharp) {
             let requested = checked.map(|s| self.refill_use_of_spec(s, write)).or_else(|| self.refill_texture_view(tsharp, write, uses));
             if let Some(TextureUse::Cells(base, _, layers)) = requested {
                 self.take_sampled_depth_fill(io, base, layers)?;

@@ -7987,6 +7987,10 @@ impl DispatchSink for LiveDispatch {
             receipt.report(*at, program);
         }
         count_dispatch(&verdict);
+        // The title dispatch site that made the dispatch (`DS_LIVE_REFUSAL_CENSUS=1`, diagnostic: `draw_sites::dispatch_outcome`).
+        if refusal_census::enabled() {
+            draw_sites::dispatch_outcome(at.packet, if skipped { draw_sites::SiteOutcome::Refused(why) } else { draw_sites::SiteOutcome::Recorded });
+        }
         if let Some(dcc) = dcc { dcc.finish(why, skipped, holes.1); }
         if sh.display_trace.is_some() {
             super::images::alias_probe::finish(*at, None, Some(*d), program, skipped, why, holes.1, None,
@@ -8016,6 +8020,9 @@ impl DispatchSink for LiveDispatch {
         let mut holes = LiveHoles::new(self.holes.clone());
         // (A dispatch the book skipped before the sink has no verdict of the sink's: it is a refused dispatch.)
         count::note_dispatch(false);
+        if refusal_census::enabled() {
+            draw_sites::dispatch_outcome(at.packet, draw_sites::SiteOutcome::Refused(why));
+        }
         {
             let qa = QueueArena::new(&sh.arena, &self.spine, self.slot);
             let mut cx = Ctx::live_call(Io { arena: &qa, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
@@ -8214,6 +8221,8 @@ impl LiveDraws {
                 draw_sites::SiteOutcome::NoCall
             };
             draw_sites::token_outcome(c.at, outcome);
+            // The state tuple of the draw (owner G488, row R23): census only, read from the registers the reader holds for this draw.
+            refusal_census::note_state_tuple(c.regs, at, outcome);
         }
         drop(lane);
         // An open draw group still draws into its surfaces after this call: it keeps them pinned until the lane closes (a dispatch on
@@ -9209,6 +9218,8 @@ pub(super) fn refusal_census_rows() -> Vec<String> {
     // Always on: the commands that ran on inputs nothing proved, counted by reason (`NFRAME LIVE unproven`, owner G487). A line of its own: the
     // status prints one log line a row, and the pass lines grep it from the start of a line.
     let mut rows: Vec<String> = refusal_census::unproven_row().into_iter().collect();
+    // Always on, a line of its own: why the draws the lane accepted recorded no call (owner G488, row R20: `draw::no_draw_reasons`).
+    rows.extend(super::draw::no_draw_reasons::row());
     let Some(g) = GLOBAL.get().and_then(|g| g.as_ref().ok()).filter(|g| g.shared.refusal_census) else {
         return rows;
     };
@@ -9220,6 +9231,9 @@ pub(super) fn refusal_census_rows() -> Vec<String> {
         rows.extend(refusal_census::unproven_rows(&ring));
     }
     rows.extend(draw_sites::token_rows());
+    // The dispatch sites and the draw state tuples (owner G488, rows R21 and R23): census only.
+    rows.extend(draw_sites::dispatch_rows());
+    rows.extend(refusal_census::state_tuple_rows());
     rows
 }
 
@@ -10174,6 +10188,20 @@ mod tests {
                 .filter(|(key, _)| *key == name).collect();
             assert_eq!(values.len(), 1, "{name} in {line}");
             assert!(values[0].1.parse::<u64>().is_ok());
+        }
+    }
+
+    /// Owner G488, row R20: the status carries one `no_draw` line (always on, no census needed) once a live draw was accepted with no call, and the
+    /// census-only rows (dispatch sites, state tuples) are not there without an installed census.
+    #[test]
+    fn refusal_census_rows_carry_one_no_draw_line_once_a_live_draw_was_accepted_without_a_call() {
+        crate::gpu::native_frame::draw::no_draw_reasons::note_live(crate::gpu::native_frame::resource::NoDraw::InertCode);
+        let rows = refusal_census_rows();
+        let lines: Vec<&String> = rows.iter().filter(|row| row.starts_with("NFRAME LIVE no_draw total=")).collect();
+        assert_eq!(lines.len(), 1, "{rows:#?}");
+        assert!(lines[0].contains(" inert_code=") && !lines[0].contains(" inert_code=0 "), "{}", lines[0]);
+        if GLOBAL.get().is_none() {
+            assert!(!rows.iter().any(|row| row.starts_with("NFRAME LIVE dispatch_sites") || row.starts_with("NFRAME LIVE STATE_TUPLE")), "{rows:#?}");
         }
     }
 

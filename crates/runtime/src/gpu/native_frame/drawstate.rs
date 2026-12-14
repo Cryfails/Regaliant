@@ -30,7 +30,7 @@ pub mod refusal {
     /// state for both faces, and the one-draw-for-each-face form (`faces_differ`) is exact only when the order cannot matter
     /// (the draw is then recorded with the front face's state, and this named hole).
     pub const DEPTH_BIAS_FACES: &str = "depth_bias_faces_differ";
-    /// PA_SU_POLY_OFFSET_DB_FMT_CNTL bits above the two fields the register database defines (NEG_NUM_DB_BITS bits 0..7, DB_IS_FLOAT_FMT bit 8).
+    /// Legacy line/point reader's refusal (pastate.rs). Polygon bias decodes the defined fields only.
     pub const DEPTH_BIAS_FORMAT: &str = "depth_bias_format_reserved_bits";
     /// A depth attachment whose bit count or mantissa this file does not know (every Vulkan depth format is one of the six it lists).
     pub const DEPTH_BIAS_ATTACHMENT: &str = "depth_bias_attachment_format_unknown";
@@ -590,11 +590,9 @@ pub fn depth_unit(format: vk::Format) -> Option<DepthUnit> {
 pub fn prepared_depth_bias_constant(
     fmt_cntl: u32, offset: f32, primitive_depth_exponent: Option<i16>,
 ) -> Result<f32, &'static str> {
-    if fmt_cntl >> 9 != 0 {
-        return Err(refusal::DEPTH_BIAS_FORMAT);
-    }
-    let mut exponent = i32::from(fmt_cntl as i8);
-    if fmt_cntl & 0x100 != 0 && offset != 0.0 {
+    let (neg, float) = depth_bias_fields(fmt_cntl);
+    let mut exponent = i32::from(neg);
+    if float && offset != 0.0 {
         let source = primitive_depth_exponent
             .filter(|e| (-149..=127).contains(e))
             .ok_or("depth_bias_primitive_exponent_unproven")?;
@@ -623,13 +621,9 @@ pub fn prepared_depth_bias_constant(
 ///   attachment, where Vulkan's r is not constant);
 /// * a float word on a float attachment: Vulkan's own rule, rescaled by 2^(NEG_NUM_DB_BITS + 23) when NEG_NUM_DB_BITS is not -23: `BiasUnit::Mantissa`;
 /// * a float word on a fixed-point attachment: `depth_bias_float_word_on_unorm` (a Vulkan gap);
-/// * bits above bit 8: `depth_bias_format_reserved_bits` (no field of the database).
+/// * only bits 0–8 define the unit (the GFX10.3 masks and the refusal trace).
 pub fn depth_bias_unit(fmt_cntl: u32, format: vk::Format) -> Result<BiasUnit, &'static str> {
-    if fmt_cntl >> 9 != 0 {
-        return Err(refusal::DEPTH_BIAS_FORMAT);
-    }
-    let neg = (fmt_cntl & 0xFF) as u8 as i8;
-    let float = (fmt_cntl >> 8) & 1 != 0;
+    let (neg, float) = depth_bias_fields(fmt_cntl);
     let unit = depth_unit(format).ok_or(refusal::DEPTH_BIAS_ATTACHMENT)?;
     match (float, unit) {
         (false, DepthUnit::Unorm(n)) if i16::from(neg) == -i16::from(n) => Ok(BiasUnit::Format),
@@ -639,6 +633,12 @@ pub fn depth_bias_unit(fmt_cntl: u32, format: vk::Format) -> Result<BiasUnit, &'
         (true, DepthUnit::Float) => Ok(BiasUnit::Mantissa { exp: neg }),
         (true, DepthUnit::Unorm(_)) => Err(refusal::DEPTH_BIAS_FLOAT_ON_UNORM),
     }
+}
+
+/// Decode NEG_NUM_DB_BITS and DB_IS_FLOAT_FMT for any native bias form.
+pub(crate) fn depth_bias_fields(word: u32) -> (i8, bool) {
+    let defined = word & 0x1ff;
+    (defined as i8, defined & 0x100 != 0)
 }
 
 /// The depth bias state: (enabled, [constant factor, clamp, slope factor] as f32 bits, approximated, the unit of the constant factor).
@@ -679,16 +679,20 @@ fn depth_bias_predicate<P: rdna::seal::EvaluationPolicy>(
         return rdna::decide!(P, evaluation, "draw.state.depth_bias.no_attachment", Ok((false, None, false, BiasUnit::Format)));
     };
     let (front, back) = visible_faces(mode, rect);
-    let en = |bit: u32| mode & (1 << bit) != 0;
     let [clamp, front_scale, front_offset, back_scale, back_offset] = [0x28B7C, 0x28B80, 0x28B84, 0x28B88, 0x28B8C].map(|a| ctx(regs, a));
+    // Both signs of zero disable the entire offset for that face. Its unit
+    // and clamp are irrelevant when neither term can change the depth.
+    let en = |bit: u32, scale: u32, offset: u32| mode & (1 << bit) != 0 && (scale | offset) & 0x7fff_ffff != 0;
+    let front_on = en(11, front_scale, front_offset);
+    let back_on = en(12, back_scale, back_offset);
     // The face the state is taken from, and whether the other rasterized face has the same state.
     let (enabled, scale, offset, approx) = match (front, back) {
         (false, false) => return rdna::decide!(P, evaluation, "draw.state.depth_bias.culled", Ok((false, None, false, BiasUnit::Format))),
-        (true, false) => (en(11), front_scale, front_offset, false),
-        (false, true) => (en(12), back_scale, back_offset, false),
+        (true, false) => (front_on, front_scale, front_offset, false),
+        (false, true) => (back_on, back_scale, back_offset, false),
         (true, true) => {
-            let same = en(11) == en(12) && (!en(11) || (front_scale, front_offset) == (back_scale, back_offset));
-            (en(11), front_scale, front_offset, !same)
+            let same = front_on == back_on && (!front_on || (front_scale, front_offset) == (back_scale, back_offset));
+            (front_on, front_scale, front_offset, !same)
         }
     };
     if !enabled {
@@ -1271,8 +1275,15 @@ pub fn forced_dst_alpha_equation(
 pub fn forced_dst_alpha_plan(
     equation: super::super::native_pass::tables::BlendEquation, format: vk::Format, attrib: u32, write_mask: u8, constants: [u32; 4], slot: usize,
 ) -> Result<(super::super::native_pass::tables::BlendEquation, Option<rdna::translate::AlphaFold>), &'static str> {
+    let mut equation = super::draw::output_conversion::drop_inactive_src1(equation, write_mask);
     if attrib & FORCE_DST_ALPHA_1 == 0 {
         return Ok((equation, None));
+    }
+    // The fold must not allocate a carry for color channels the draw cannot write.
+    if write_mask & 7 == 0 {
+        equation.src_color = vk::BlendFactor::ONE;
+        equation.dst_color = vk::BlendFactor::ZERO;
+        equation.color_op = vk::BlendOp::ADD;
     }
     super::super::native_pass::tables::force_dst_alpha_fold(equation, format, write_mask & 8 != 0, constants)
         .map(|(e, fold)| (e, fold.map(|f| rdna::translate::AlphaFold { slot: slot as u8, ..f })))
@@ -2903,6 +2914,18 @@ mod tests {
     }
 
     #[test]
+    fn n13r_inert_depth_bias_does_not_read_the_format_word() {
+        let mut regs = bias_regs((1 << 31) | 0x1E9);
+        let format = Some(vk::Format::D32_SFLOAT);
+        let front = (1 << 11) | 2;
+        set(&mut regs, 0x28B80, (-0.0f32).to_bits());
+        set(&mut regs, 0x28B84, 0.0f32.to_bits());
+        assert_eq!(depth_bias(&regs, front, false, format), Ok((false, None, false, BiasUnit::Format)));
+        set(&mut regs, 0x28B80, 16.0f32.to_bits());
+        assert_eq!(depth_bias(&regs, front, false, format), Ok((true, Some([0, 0, 1.0f32.to_bits()]), false, BiasUnit::Format)));
+    }
+
+    #[test]
     fn depth_bias_is_one_state_for_the_rasterized_faces_in_the_units_of_the_bound_format() {
         let d32 = Some(vk::Format::D32_SFLOAT);
         let d16 = Some(vk::Format::D16_UNORM);
@@ -2916,9 +2939,9 @@ mod tests {
         // D16 with a float word: a Vulkan gap, named.
         assert_eq!(depth_bias(&r, on, false, d16), Err(refusal::DEPTH_BIAS_FLOAT_ON_UNORM));
         assert_eq!(depth_bias(&bias_regs(0xF0), on, false, d16).map(|b| (b.0, b.3)), Ok((true, BiasUnit::Format)));
-        // Bits outside the two fields: named.
-        assert_eq!(depth_bias(&bias_regs(f32_units | (1 << 9)), on, false, d32), Err(refusal::DEPTH_BIAS_FORMAT));
-        assert_eq!(depth_bias(&bias_regs(0xF0 | (1 << 31)), on, false, d16), Err(refusal::DEPTH_BIAS_FORMAT));
+        // Bits outside the two fields do not change the active unit.
+        assert_eq!(depth_bias(&bias_regs(f32_units | (1 << 9)), on, false, d32), depth_bias(&r, on, false, d32));
+        assert_eq!(depth_bias(&bias_regs(0xF0 | (1 << 31)), on, false, d16), depth_bias(&bias_regs(0xF0), on, false, d16));
         // No depth attachment: nothing to bias.
         assert_eq!(depth_bias(&bias_regs(0), on, false, None), Ok((false, None, false, BiasUnit::Format)));
         // One face on, the other off: the front's state, approximate, unless the other face is culled.
@@ -2960,7 +2983,7 @@ mod tests {
         }
         // A depth format the file does not know, and the bits above the fields.
         assert_eq!(depth_bias_unit(f(-16, false), vk::Format::R8_UNORM), Err(refusal::DEPTH_BIAS_ATTACHMENT));
-        assert_eq!(depth_bias_unit(f(-16, false) | (1 << 9), vk::Format::D16_UNORM), Err(refusal::DEPTH_BIAS_FORMAT));
+        assert_eq!(depth_bias_unit(f(-16, false) | (1 << 9), vk::Format::D16_UNORM), Ok(U::Format));
         // Every NEG_NUM_DB_BITS value on each class: a unit or a named refusal, never a panic, and the format's own word is the only Format.
         for neg in i8::MIN..=i8::MAX {
             for float in [false, true] {

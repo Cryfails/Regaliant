@@ -157,49 +157,8 @@ pub fn packed_logic(rop3: u8, source: u32, destination: u32, write_bits: u32) ->
 pub fn stencil_sample(
     ops: u32, func: u32, refmask: u32, old: u8, depth_passed: bool,
 ) -> Result<(bool, u8), &'static str> {
-    use crate::gpu::native_pass::tables;
-    let test = refmask as u8;
-    let compare_mask = (refmask >> 8) as u8;
-    let mask = (refmask >> 16) as u8;
-    let operand = (refmask >> 24) as u8;
-    let reference = test & compare_mask;
-    let stored = old & compare_mask;
-    let passed = match tables::compare_op(func).ok() {
-        Some(vk::CompareOp::NEVER) => false,
-        Some(vk::CompareOp::LESS) => reference < stored,
-        Some(vk::CompareOp::EQUAL) => reference == stored,
-        Some(vk::CompareOp::LESS_OR_EQUAL) => reference <= stored,
-        Some(vk::CompareOp::GREATER) => reference > stored,
-        Some(vk::CompareOp::NOT_EQUAL) => reference != stored,
-        Some(vk::CompareOp::GREATER_OR_EQUAL) => reference >= stored,
-        Some(vk::CompareOp::ALWAYS) => true,
-        _ => return Err("stencil_sample_compare_undefined"),
-    };
-    let selector = (ops >> (if !passed { 0 } else if depth_passed { 4 } else { 8 })) & 0xF;
-    use tables::ReplaceRef;
-    use vk::StencilOp as S;
-    let next = match selector {
-        2 => u8::MAX,
-        10 => old & operand,
-        11 => old | operand,
-        12 => old ^ operand,
-        13 => !(old & operand),
-        14 => !(old | operand),
-        15 => !(old ^ operand),
-        _ => match tables::stencil_op(selector).ok().map(|op| (op.op, op.reference)) {
-            Some((S::KEEP, _)) => old,
-            Some((S::ZERO, _)) => 0,
-            Some((S::REPLACE, ReplaceRef::Test)) => test,
-            Some((S::REPLACE, ReplaceRef::Op)) => operand,
-            Some((S::INCREMENT_AND_CLAMP, _)) => old.saturating_add(1),
-            Some((S::DECREMENT_AND_CLAMP, _)) => old.saturating_sub(1),
-            Some((S::INVERT, _)) => !old,
-            Some((S::INCREMENT_AND_WRAP, _)) => old.wrapping_add(1),
-            Some((S::DECREMENT_AND_WRAP, _)) => old.wrapping_sub(1),
-            _ => return Err("stencil_sample_operation_undefined"),
-        },
-    };
-    Ok((passed, (old & !mask) | (next & mask)))
+    use super::draw::output_conversion::{self, StencilExport};
+    output_conversion::stencil_sample(ops, func, refmask, StencilExport::default(), old, depth_passed)
 }
 
 #[cfg(test)]

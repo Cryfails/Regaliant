@@ -41,6 +41,12 @@
 //! address is not mapped at all (`prepare_unmapped`, counted `display_unmapped`). A display address inside a larger image, or a volume image,
 //! is read by that image's own layout: `SrcAt` is where the picture starts (x, y, slice or layer), `Source::Window` marks it (`display_window`).
 //!
+//! Direct (N8c): a display buffer a descriptor cannot hold (a base that is not a multiple of 256, a linear pitch that is not a multiple of 256
+//! bytes) is read at its exact byte address by the image store (`images::display_memory::display_direct`) into a buffer, and the present copies
+//! that buffer into its ring image (`PresentOps::copy_buffer`, `vkCmdCopyBufferToImage` with the buffer's own row length: the copy at the byte
+//! offset a PC engine would do). It is the same kind of picture as one made from memory (`display_from_memory`, shown as `presented_from_memory`) and
+//! is also counted `display_direct`.
+//!
 //! Refusals, by name and counted: `present_not_written` (no command wrote the display surface; counted for every such flip, whether it then
 //! presented black or, with no address or size, showed the last picture again),
 //! Every `present_not_written` flip is also counted under one `display_absent_*` reason (`Absence`: no address, no image, an image of another base only, no writer, a writer that recorded nothing, authority of an earlier frame), told by the image store's own state; none is answered with another image.
@@ -49,6 +55,7 @@
 
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::effects::FlipInfo;
+use super::images::display_memory::Staged;
 use super::issue::seam::{Recorder, Surface, Use};
 use super::live_draw::RenderLeaf;
 use super::offscreen;
@@ -290,6 +297,7 @@ static UNMAPPED: AtomicU64 = AtomicU64::new(0);
 static WINDOW: AtomicU64 = AtomicU64::new(0);
 static VOLUME_SLICE: AtomicU64 = AtomicU64::new(0);
 static MEMORY_REFUSED: AtomicU64 = AtomicU64::new(0);
+static DIRECT: AtomicU64 = AtomicU64::new(0);
 
 /// Why the image store holds no surface to copy at a flip's display address (`ImageStore::display_source` answered `Ok(None)`: the flips
 /// `present_not_written` counts). The store's own state tells them apart; every one presents black (`display_unwritten`) and none is ever
@@ -450,8 +458,9 @@ pub fn row() -> String {
     let black = SHOWN_BLACK.load(Ordering::Relaxed);
     let from_memory = SHOWN_MEMORY.load(Ordering::Relaxed);
     let volume_slice = VOLUME_SLICE.load(Ordering::Relaxed);
+    let direct = DIRECT.load(Ordering::Relaxed);
     format!(
-        "present_ticketed={} present_not_written={} display_transfer={} present_ring_failed={} present_no_command_buffer={} presented={presented} presented_new_picture={new_picture} presented_repeat_picture={repeat} presented_hue_clear={clear} present_attempt_failed={failed} {}={} {}={} {}={} {}={} {}={} {}={} {}={} {}={} display_volume_slice={volume_slice} presented_unwritten_black={black} presented_from_memory={from_memory} {} {} presented_game_repeat={game} presented_refused_repeat={refused} presented_unclassified_repeat={unknown} present_dropped={dropped} {}",
+        "present_ticketed={} present_not_written={} display_transfer={} present_ring_failed={} present_no_command_buffer={} presented={presented} presented_new_picture={new_picture} presented_repeat_picture={repeat} presented_hue_clear={clear} present_attempt_failed={failed} {}={} {}={} {}={} {}={} {}={} {}={} {}={} {}={} display_volume_slice={volume_slice} display_direct={direct} presented_unwritten_black={black} presented_from_memory={from_memory} {} {} presented_game_repeat={game} presented_refused_repeat={refused} presented_unclassified_repeat={unknown} present_dropped={dropped} {}",
         TICKETED.load(Ordering::Relaxed),
         NOT_WRITTEN.load(Ordering::Relaxed),
         TRANSFER.load(Ordering::Relaxed),
@@ -527,6 +536,11 @@ pub trait PresentOps: Send + Sync {
     /// corner of the first layer) to the corner of `dst` (left in GENERAL) in `cb`, outside a rendering instance. `first`: the image has no
     /// layout yet (UNDEFINED).
     fn copy(&self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, w: u32, h: u32, first: bool, at: SrcAt);
+    /// Copies the `w` x `h` texels of the buffer `src` that start at byte `offset` to the corner of `dst` (left in GENERAL) in `cb`, outside a
+    /// rendering instance. `row_length` is the distance in texels between two rows of the buffer (`VkBufferImageCopy::bufferRowLength`; 0 means
+    /// tightly packed); `offset` is a multiple of the texel size. `first`: the image has no layout yet (UNDEFINED).
+    #[allow(clippy::too_many_arguments)]
+    fn copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, offset: u64, dst: vk::Image, w: u32, h: u32, row_length: u32, first: bool);
     /// Clears all of `dst` to opaque black (left in GENERAL) in `cb`, outside a rendering instance: the picture of a flip with no display
     /// surface, and the part of a ring image outside a smaller display image's copy. `first`: the image has no layout yet (UNDEFINED).
     fn clear(&self, cb: vk::CommandBuffer, dst: vk::Image, first: bool);
@@ -586,6 +600,26 @@ impl PresentOps for VkPresentOps {
         unsafe {
             c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&before));
             c.device.cmd_copy_image(cb, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::GENERAL, &[region]);
+            c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&after));
+        }
+    }
+
+    fn copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, offset: u64, dst: vk::Image, w: u32, h: u32, row_length: u32, first: bool) {
+        let c = crate::gpu::vk::ctx();
+        // Vulkan, `VkBufferImageCopy`: "bufferRowLength and bufferImageHeight specify in texels a subregion of a larger two- or three-dimensional
+        // image in buffer memory"; a row length of 0 is `imageExtent.width`, and a non-zero one must be at least that. The image is in GENERAL.
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(offset)
+            .buffer_row_length(row_length)
+            .buffer_image_height(0)
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+            .image_offset(vk::Offset3D::default())
+            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+        let before = ring_before(dst, first);
+        let after = ring_after(dst);
+        unsafe {
+            c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&before));
+            c.device.cmd_copy_buffer_to_image(cb, src, dst, vk::ImageLayout::GENERAL, &[region]);
             c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&after));
         }
     }
@@ -672,6 +706,9 @@ enum Fill {
     /// A copy of `src` (the image behind the display surface, of guest base `base`), `overlap` texels wide and high, from `at`; the rest
     /// of the ring image is black when the overlap is smaller than the flip.
     Copy { src: vk::Image, aspect: vk::ImageAspectFlags, base: u64, overlap: (u32, u32), at: SrcAt, from: Source },
+    /// A copy of the buffer `Staged` names (the bytes the image store read at the exact display address, `display_direct`), the flip's size or
+    /// the part of it the buffer covers; the rest of the ring image is black.
+    Staged(Staged),
 }
 
 /// The format of a black picture's ring when no ring of the flip's size exists yet: opaque 8-bit, blittable on every device (the worker's own
@@ -755,6 +792,38 @@ impl Presenter {
             NOT_WRITTEN.fetch_add(1, Ordering::Relaxed);
         }
         self.prepare_copy(Some(surface), info, rec, leaf, None, at, from)
+    }
+
+    /// The picture the image store read at the exact display address (`images::display_memory::display_direct`: a base or a linear pitch a
+    /// descriptor cannot hold): `staged` names the buffer, copied into the ring image with the buffer's own row length. The same decision as a
+    /// picture made from memory (`prepare_copy`, `Source::Memory`): a B-first word is the red-first image through the red-blue swap, the word's
+    /// field is refused by name where the device cannot show it. Counted `display_from_memory` and `display_direct`. One flip, one copy, in the
+    /// flip's batch; no CPU read here.
+    pub(in crate::gpu::native_frame) fn prepare_staged(&mut self, staged: Staged, info: &FlipInfo, rec: &mut dyn Recorder, leaf: &RenderLeaf) -> Result<Ticket, &'static str> {
+        // No command that ran wrote the display surface: `present_not_written` keeps its meaning for every such flip.
+        NOT_WRITTEN.fetch_add(1, Ordering::Relaxed);
+        let b_first = (info.pixel_format >> 24) & 0xFF == 0x00;
+        let word = if b_first { (info.pixel_format & !(0xFFu64 << 24)) | (0x22u64 << 24) } else { info.pixel_format };
+        let (mut decided, mut notes) = offscreen::decide_noted(word, staged.format, &[vk::ColorSpaceKHR::SRGB_NONLINEAR]);
+        if matches!(decided, Err(offscreen::Field::HdrNotOffered | offscreen::Field::HdrNotCarried)) || decided.is_ok_and(|d| d.encode_srgb) {
+            (decided, notes) = offscreen::decide_noted(word, staged.format, &self.ops.colour_spaces());
+        }
+        if decided.is_err() || staged.buffer == vk::Buffer::null() || staged.width == 0 || staged.height == 0 {
+            TRANSFER.fetch_add(1, Ordering::Relaxed);
+            return Err(match decided {
+                Err(f) => {
+                    if f != offscreen::Field::ImageFormat {
+                        note_refused_word(info.pixel_format, f);
+                    }
+                    f.name()
+                }
+                Ok(_) => name::DISPLAY_TRANSFER,
+            });
+        }
+        offscreen::count_notes(notes);
+        let ring = self.ring_for(staged.format, info.width, info.height)?;
+        let output = decided.map_or(crate::gpu::vk::present::Output::SDR, |d| crate::gpu::vk::present::Output { space: d.space, encode_srgb: d.encode_srgb, swap_rb: d.swap_rb || b_first });
+        self.issue(ring, info, Fill::Staged(staged), output, rec, leaf, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -911,6 +980,22 @@ impl Presenter {
                 // The copy record names the flip's own address (a window's source image has another base).
                 (if from == Source::Window { info.address } else { base }, if from == Source::Memory { KIND_MEMORY } else { KIND_GAME })
             }
+            Fill::Staged(s) => {
+                let mut first = first;
+                let overlap = (s.width.min(info.width), s.height.min(info.height));
+                if overlap != (info.width, info.height) {
+                    // A buffer smaller than the flip: what it covers is the picture, the rest of the registered rectangle is black.
+                    self.ops.clear(cb, dst, first);
+                    first = false;
+                    SIZE_OVERLAP.fetch_add(1, Ordering::Relaxed);
+                }
+                self.ops.copy_buffer(cb, s.buffer, s.offset, dst, overlap.0, overlap.1, s.row_length, first);
+                FROM_MEMORY.fetch_add(1, Ordering::Relaxed);
+                DIRECT.fetch_add(1, Ordering::Relaxed);
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| crate::info!("live present: display address {:#x} {}x{} has no engine image and is not a buffer a descriptor holds: presenting the game's memory read at its exact byte address (display_from_memory, display_direct, unproven)", info.address, info.width, info.height));
+                (info.address, KIND_MEMORY)
+            }
         };
         r.leases[idx].kind.store(kind, Ordering::Relaxed);
         if let Some(recording) = recording {
@@ -989,6 +1074,10 @@ pub(in crate::gpu::native_frame) mod tests {
             // The corner of the first layer logs as it always did; any other start is named after the size.
             let from = if at == SrcAt::default() { String::new() } else { format!(" at {},{},{},{}", at.x, at.y, at.z, at.layer) };
             self.0.0.lock().push(format!("copy cb{} {}->{} {w}x{h} first={first}{from}", cb.as_raw(), src.as_raw(), dst.as_raw()));
+        }
+
+        fn copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, offset: u64, dst: vk::Image, w: u32, h: u32, row_length: u32, first: bool) {
+            self.0.0.lock().push(format!("copy_buffer cb{} buf{}+{offset} ->{} {w}x{h} row={row_length} first={first}", cb.as_raw(), src.as_raw(), dst.as_raw()));
         }
 
         fn clear(&self, cb: vk::CommandBuffer, dst: vk::Image, first: bool) {
@@ -1466,10 +1555,69 @@ pub(in crate::gpu::native_frame) mod tests {
         assert_eq!(one(Surface { base: 0x2000, ..volume }, SrcAt { z: 4, ..SrcAt::default() }, Source::Window).0, Err(name::DISPLAY_TRANSFER));
     }
 
+    /// A buffer the image store read at the exact display address (`display_direct`): the buffer 9 at byte 12 on a given row length.
+    fn staged(w: u32, h: u32, row_length: u32, format: vk::Format) -> Staged {
+        Staged { buffer: vk::Buffer::from_raw(9), offset: 12, format, width: w, height: h, row_length }
+    }
+
+    #[test]
+    fn a_buffer_read_at_the_exact_address_is_copied_with_its_own_row_length_counted_display_direct_and_is_a_memory_picture() {
+        const RGBA: u64 = 0x8000_0000_2200_0000;
+        let log = Arc::new(Log::default());
+        let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        let mut rec = Rec(log.clone(), false);
+        let (direct, memory, not_written) = (token("display_direct"), token(name::DISPLAY_FROM_MEMORY), token(name::PRESENT_NOT_WRITTEN));
+        let t = p.prepare_staged(staged(64, 32, 70, vk::Format::R8G8B8A8_UNORM), &info(64, 32, RGBA), &mut rec, &leaf()).unwrap();
+        // The picture of memory: not a game image, not black; the ring is in the buffer's format; one copy of the buffer from its byte offset
+        // with its own row length (a row pitch the descriptor could not hold), and no image use (the source is a buffer).
+        assert!(t.is_from_memory() && !t.is_unwritten());
+        assert_eq!((t.width, t.height, t.output), (64, 32, crate::gpu::vk::present::Output::SDR));
+        assert_eq!(*log.0.lock(), ["make R8G8B8A8_UNORM 64x32", "copy_buffer cb77 buf9+12 ->1001 64x32 row=70 first=true"]);
+        assert!(token("display_direct") > direct && token(name::DISPLAY_FROM_MEMORY) > memory && token(name::PRESENT_NOT_WRITTEN) > not_written, "{}", row());
+        drop(t);
+        // A B-first word is the red-first image through the red-blue swap, as for every picture made from memory.
+        let b = p.prepare_staged(staged(64, 32, 64, vk::Format::R8G8B8A8_UNORM), &info(64, 32, 0x8000_0000_0000_0000), &mut rec, &leaf()).unwrap();
+        assert!(b.output.swap_rb && b.is_from_memory());
+        drop(b);
+        // The other two size classes ride in their own ring format.
+        let f = p.prepare_staged(staged(64, 32, 64, vk::Format::R16G16B16A16_SFLOAT), &info(64, 32, 0xC001_0006_2200_0000), &mut rec, &leaf()).unwrap();
+        assert_eq!(f.format, vk::Format::R16G16B16A16_SFLOAT.as_raw());
+        drop(f);
+        let a = p.prepare_staged(staged(64, 32, 64, vk::Format::A2B10G10R10_UNORM_PACK32), &info(64, 32, SDR), &mut rec, &leaf()).unwrap();
+        assert_eq!(a.format, vk::Format::A2B10G10R10_UNORM_PACK32.as_raw());
+        drop(a);
+        // A buffer smaller than the flip covers part of it: the ring image is cleared first, then the part is copied.
+        let log = Arc::new(Log::default());
+        let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        let overlap = token(name::DISPLAY_SIZE_OVERLAP);
+        p.prepare_staged(staged(32, 16, 40, vk::Format::R8G8B8A8_UNORM), &info(64, 32, RGBA), &mut Rec(log.clone(), false), &leaf()).unwrap();
+        assert_eq!(*log.0.lock(), ["make R8G8B8A8_UNORM 64x32", "clear cb77 1001 first=true", "copy_buffer cb77 buf9+12 ->1001 32x16 row=40 first=false"]);
+        assert!(token(name::DISPLAY_SIZE_OVERLAP) > overlap);
+    }
+
+    #[test]
+    fn a_buffer_picture_the_device_cannot_show_is_refused_by_name_and_nothing_is_recorded() {
+        const RGBA: u64 = 0x8000_0000_2200_0000;
+        let log = Arc::new(Log::default());
+        let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        let mut rec = Rec(log.clone(), false);
+        let a2b10 = vk::Format::A2B10G10R10_UNORM_PACK32;
+        // HDR on a device with no HDR colour space: the same named fallback as a picture made from memory.
+        assert_eq!(p.prepare_staged(staged(64, 32, 64, a2b10), &info(64, 32, HDR), &mut rec, &leaf()), Err("display_transfer:hdr_colour_space_not_offered"));
+        // A format that is no display layout, no buffer, no size.
+        assert_eq!(p.prepare_staged(staged(64, 32, 64, vk::Format::R32_SFLOAT), &info(64, 32, SDR), &mut rec, &leaf()), Err("display_transfer:image_format"));
+        assert_eq!(p.prepare_staged(Staged { buffer: vk::Buffer::null(), ..staged(64, 32, 64, vk::Format::R8G8B8A8_UNORM) }, &info(64, 32, RGBA), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER));
+        assert_eq!(p.prepare_staged(staged(0, 32, 64, vk::Format::R8G8B8A8_UNORM), &info(64, 32, RGBA), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER));
+        assert_eq!(p.prepare_staged(staged(64, 0, 64, vk::Format::R8G8B8A8_UNORM), &info(64, 32, RGBA), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER));
+        assert!(log.0.lock().is_empty(), "nothing is made or recorded for a refusal: {:?}", log.0.lock());
+        // No command buffer: named, nothing recorded.
+        assert_eq!(p.prepare_staged(staged(64, 32, 64, vk::Format::R8G8B8A8_UNORM), &info(64, 32, RGBA), &mut Rec(log.clone(), true), &leaf()), Err(name::PRESENT_NO_COMMAND_BUFFER));
+    }
+
     #[test]
     fn the_row_has_the_memory_tokens_and_a_refused_memory_flip_is_counted_by_name() {
         let row = row();
-        for key in [name::DISPLAY_FROM_MEMORY, name::DISPLAY_UNMAPPED, name::DISPLAY_WINDOW, name::DISPLAY_MEMORY_REFUSED, "display_volume_slice", "presented_from_memory", "presented_unwritten_black"] {
+        for key in [name::DISPLAY_FROM_MEMORY, name::DISPLAY_UNMAPPED, name::DISPLAY_WINDOW, name::DISPLAY_MEMORY_REFUSED, "display_volume_slice", "display_direct", "presented_from_memory", "presented_unwritten_black"] {
             assert!(row.split(' ').any(|t| t.starts_with(&format!("{key}="))), "{key} in {row}");
         }
         let before = token(name::DISPLAY_MEMORY_REFUSED);
@@ -1556,6 +1704,9 @@ pub(in crate::gpu::native_frame) mod tests {
         fn copy(&self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, w: u32, h: u32, first: bool, at: SrcAt) {
             self.0.copy(cb, src, dst, w, h, first, at)
         }
+        fn copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, offset: u64, dst: vk::Image, w: u32, h: u32, row_length: u32, first: bool) {
+            self.0.copy_buffer(cb, src, offset, dst, w, h, row_length, first)
+        }
         fn clear(&self, cb: vk::CommandBuffer, dst: vk::Image, first: bool) {
             self.0.clear(cb, dst, first)
         }
@@ -1594,6 +1745,9 @@ pub(in crate::gpu::native_frame) mod tests {
         }
         fn copy(&self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, w: u32, h: u32, first: bool, at: SrcAt) {
             self.0.copy(cb, src, dst, w, h, first, at)
+        }
+        fn copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, offset: u64, dst: vk::Image, w: u32, h: u32, row_length: u32, first: bool) {
+            self.0.copy_buffer(cb, src, offset, dst, w, h, row_length, first)
         }
         fn clear(&self, cb: vk::CommandBuffer, dst: vk::Image, first: bool) {
             self.0.clear(cb, dst, first)
@@ -1642,6 +1796,9 @@ pub(in crate::gpu::native_frame) mod tests {
         }
         fn copy(&self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, w: u32, h: u32, first: bool, at: SrcAt) {
             self.0.copy(cb, src, dst, w, h, first, at)
+        }
+        fn copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, offset: u64, dst: vk::Image, w: u32, h: u32, row_length: u32, first: bool) {
+            self.0.copy_buffer(cb, src, offset, dst, w, h, row_length, first)
         }
         fn clear(&self, cb: vk::CommandBuffer, dst: vk::Image, first: bool) {
             self.0.clear(cb, dst, first)

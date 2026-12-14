@@ -46,6 +46,103 @@ use super::resource::{
 };
 use super::issue::seam::{BufRef, Use};
 
+/// A proved resource use in an opt-in temporal observation. Keep the exact
+/// version set even when the ledger splits an image across several pieces.
+#[derive(Debug)]
+pub(crate) struct TemporalResource {
+    request: Region,
+    reader: Operation,
+    producer: Option<(Operation, u32)>,
+    versions: Vec<VersionId>,
+}
+
+impl TemporalResource {
+    /// The caller supplies the actual selected access, including the resolved
+    /// descriptor's region and backing. A permit alone cannot name a view.
+    #[allow(dead_code)] // Opt-in temporal observer wiring follows phase A.
+    pub(crate) fn resolve(
+        history: &dyn super::resource::ResourceHistory,
+        order: &dyn QueueOrder,
+        request: Region,
+        runs: &[Backing],
+        access: Access,
+        permit: super::resource::PublicationPermit,
+    ) -> Result<Self, &'static str> {
+        let Access::Gpu { op: reader, .. } = access else {
+            return Err("temporal_resource_requires_gpu_reader");
+        };
+        permit.check(reader)?;
+        checked_end(request.bytes)?;
+        let mut versions = Vec::new();
+        let mut producer = None;
+        history.inspect(request, runs, access, &mut |_, evidence| {
+            let version = match evidence {
+                Evidence::Version(version) => version,
+                Evidence::Missing(why) => return Err(why),
+                Evidence::Blocked(_) => return Err("temporal_resource_blocked"),
+            };
+            match version.content {
+                Content::Pending { .. } => return Err("temporal_resource_pending"),
+                Content::Unknown(why) => return Err(why),
+                Content::Clear(_) | Content::Plain | Content::Native => {}
+            }
+            let writer = match &version.producer {
+                Producer::Gpu { write, .. } => {
+                    let declaration = write.declaration();
+                    Some((declaration.op, declaration.output))
+                }
+                Producer::Host { .. } => None,
+            };
+            if let Some((writer, _)) = writer {
+                match order.dependency(writer, access) {
+                    Ok(Dependency::Ready) => {}
+                    Ok(_) => return Err("temporal_resource_order_pending"),
+                    Err(_) => return Err("temporal_resource_order_unproved"),
+                }
+            }
+            if versions.is_empty() {
+                producer = writer;
+            } else if producer != writer {
+                producer = None;
+            }
+            versions.push(version.id);
+            Ok(())
+        })?;
+        if versions.is_empty() {
+            return Err("temporal_resource_version_missing");
+        }
+        versions.sort_unstable_by_key(|id| id.0);
+        versions.dedup();
+        Ok(Self { request, reader, producer, versions })
+    }
+
+    pub(crate) fn region(&self) -> Region { self.request }
+
+    pub(crate) fn reader(&self) -> Operation { self.reader }
+
+    pub(crate) fn producer(&self) -> Option<(Operation, u32)> { self.producer }
+
+    pub(crate) fn versions(&self) -> &[VersionId] { &self.versions }
+
+    /// View handles may differ between storage and sampled bindings. Match
+    /// the same incarnation, subresource, coverage and producer versions.
+    pub(crate) fn same_image_contents(&self, other: &Self) -> bool {
+        let Resource::Image { id, span, surface } = self.request.resource else { return false; };
+        let Resource::Image { id: rhs, span: rhs_span, surface: rhs_surface } = other.request.resource else {
+            return false;
+        };
+        id == rhs && span == rhs_span && surface.aspect == rhs_surface.aspect
+            && surface.format == rhs_surface.format && surface.extent == rhs_surface.extent
+            && self.request.rect == other.request.rect && self.request.z == other.request.z
+            && self.request.samples == other.request.samples && self.versions == other.versions
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(request: Region, reader: Operation, producer: Option<(Operation, u32)>, versions: Vec<VersionId>) -> Self {
+        Self { request, reader, producer, versions }
+    }
+}
+
 /// The lookup callback supplies the completed result for this exact
 /// occurrence. It must not reread the current value of a reused descriptor.
 pub(super) struct ComputeDestinations<'a> {

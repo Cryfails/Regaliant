@@ -2006,6 +2006,28 @@ pub(crate) enum ComputeLookup<'a> {
     Specs(&'a DispatchSpecs, bool),
 }
 
+impl ComputeLookup<'_> {
+    /// Call only for a strict selection and the analysis of that same game
+    /// executable. The store must recognize the selected object and variant.
+    #[allow(dead_code)] // Opt-in temporal observer wiring follows phase A.
+    pub(crate) fn temporal_program(
+        self, store: &dyn ComputeStore, id: ComputeId, selected: &CsProgram, plan: &Plan,
+    ) -> Result<temporal::TaaProgram, &'static str> {
+        let (header, specs) = match self {
+            Self::Id => (None, None),
+            Self::Header(header) => (Some(header), None),
+            Self::Specs(specs, addresses) => (None, Some((specs, addresses))),
+        };
+        let shader = selected.object.shader;
+        if shader == vk::ShaderEXT::null() {
+            return Err("temporal_program_selection_unproved");
+        }
+        let store_key = store.selected_compute_store_key(&id, header, specs, shader)
+            .ok_or("temporal_program_selection_unproved")?;
+        temporal::TaaProgram::identify(id, store_key, plan)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ReplayTableShader {
     pub(crate) shader: vk::ShaderEXT,
@@ -10333,6 +10355,7 @@ fn dispatch_reach(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word
 }
 
 pub(super) mod compare;
+pub(crate) mod temporal;
 #[cfg(test)]
 mod compare_tests;
 pub(super) mod overwrite;

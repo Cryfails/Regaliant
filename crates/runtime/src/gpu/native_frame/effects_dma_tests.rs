@@ -119,7 +119,7 @@ impl LiveCp for RecCp {
         self.recording.load(Ordering::SeqCst)
     }
 
-    fn stream_words(&self, words: &[(u64, u32)], _label: Option<(u64, u64, bool)>) -> Result<StreamWords, Stop> {
+    fn stream_words(&self, _at: crate::gpu::native_frame::compute::At, words: &[(u64, u32)], _label: Option<(u64, u64, bool)>) -> Result<StreamWords, Stop> {
         if let Some(n) = *self.refuse.lock() {
             return Ok(StreamWords { recorded: 0, batch: None, refused: Some(n) });
         }
@@ -127,11 +127,11 @@ impl LiveCp for RecCp {
         Ok(StreamWords { recorded: words.len(), batch: Some(1), refused: None })
     }
 
-    fn cpu_words(&self, _words: &[(u64, u32)], _batch: u64, _stream: bool) -> Result<(), &'static str> {
+    fn cpu_words(&self, _at: crate::gpu::native_frame::compute::At, _words: &[(u64, u32)], _batch: u64, _stream: bool) -> Result<(), &'static str> {
         Ok(())
     }
 
-    fn copy(&self, dst: u64, src: u64, bytes: u64) -> Result<(), &'static str> {
+    fn copy(&self, _at: crate::gpu::native_frame::compute::At, dst: u64, src: u64, bytes: u64) -> Result<(), &'static str> {
         if let Some(n) = *self.refuse.lock() {
             return Err(n);
         }
@@ -139,7 +139,7 @@ impl LiveCp for RecCp {
         Ok(())
     }
 
-    fn fill(&self, dst: u64, value: u32, bytes: u64) -> Result<(), &'static str> {
+    fn fill(&self, _at: crate::gpu::native_frame::compute::At, dst: u64, value: u32, bytes: u64) -> Result<(), &'static str> {
         if let Some(n) = *self.refuse.lock() {
             return Err(n);
         }

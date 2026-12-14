@@ -535,7 +535,7 @@ impl<D: super::super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             }
         };
         for (d, s, n) in steps {
-            if let Err(why) = l.copy(d, s, n) {
+            if let Err(why) = l.copy(self.reader_at(self.cur_packet), d, s, n) {
                 self.note_skip(why);
                 return;
             }
@@ -544,7 +544,7 @@ impl<D: super::super::issue::allwhy::ReplayDiagnostics> Reader<D> {
 
     /// A DMA_DATA fill of `dwords` dwords with a value the CPU holds (a register's) behind recorded GPU work: one device fill.
     pub(super) fn dma_fill_in_stream(&mut self, l: &Arc<dyn LiveCp>, dst: u64, value: u32, dwords: u64) {
-        if let Err(why) = l.fill(dst, value, dwords * 4) {
+        if let Err(why) = l.fill(self.reader_at(self.cur_packet), dst, value, dwords * 4) {
             self.note_skip(why);
         }
     }

@@ -318,7 +318,7 @@ pub fn packet_refused() {
 /// The sink a reader's LOD_STATS packet goes to (the live engine's queue: the kernel is recorded in the queue's stream).
 pub trait LodSink: Send + Sync {
     /// One packet. Ok: the work is in the stream. Err: not done (named; nothing of the game's buffer was written).
-    fn lod_stats(&self, addr: u64, size: u32, flags: u32) -> Result<(), &'static str>;
+    fn lod_stats(&self, at: super::compute::At, addr: u64, size: u32, flags: u32) -> Result<(), &'static str>;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------

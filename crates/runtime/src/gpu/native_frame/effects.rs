@@ -255,6 +255,9 @@ pub struct StreamWords {
 /// M3 (live consumers, `live.rs`): one queue's CP operations that go in its command stream, so that they keep their place
 /// among the GPU work recorded around them (a dispatch's result reaches the words a later copy reads, a label behind the
 /// work it follows). Held by a reader with live consumers only; every other reader runs its CP operations on the CPU.
+///
+/// Each operation carries the `At` of the packet that made it (the same place a draw or dispatch of the queue carries), so the version it
+/// publishes is ordered against every command and CP operation of the queue by the queue's own packet order.
 pub trait LiveCp: Send + Sync {
     /// Whether the queue holds recorded GPU work that is not done. A CP operation behind none is run on the CPU as before.
     fn recording(&self) -> bool;
@@ -263,16 +266,16 @@ pub trait LiveCp: Send + Sync {
     /// a PC engine). The queue's effect list holds only their book (history, waits, CPU reads) and writes nothing. Until the
     /// batch is done the arena answers them from its overlay. `recorded` leading words went in the stream; the rest were not
     /// (`refused`: named, the range is on the book): the caller gives those a CPU effect (words the GPU does not write).
-    fn stream_words(&self, words: &[(u64, u32)], label: Option<(u64, u64, bool)>) -> Result<StreamWords, Stop>;
+    fn stream_words(&self, at: super::compute::At, words: &[(u64, u32)], label: Option<(u64, u64, bool)>) -> Result<StreamWords, Stop>;
     /// Words deferred as a CPU effect that made `batch`: the arena answers them from its overlay until the batch is done.
     /// `stream`: the words are also written in the stream at their place, for the GPU work recorded after them (a word a
     /// pending CPU effect of the queue also writes: the CPU effect, in order after that one, is the final writer). Err: the
     /// stream does not hold them (named; the range is on the book).
-    fn cpu_words(&self, words: &[(u64, u32)], batch: u64, stream: bool) -> Result<(), &'static str>;
+    fn cpu_words(&self, at: super::compute::At, words: &[(u64, u32)], batch: u64, stream: bool) -> Result<(), &'static str>;
     /// A copy of guest memory in the stream (COPY_DATA, DMA_DATA). Err: not recorded (named; the destination is on the book).
-    fn copy(&self, dst: u64, src: u64, bytes: u64) -> Result<(), &'static str>;
+    fn copy(&self, at: super::compute::At, dst: u64, src: u64, bytes: u64) -> Result<(), &'static str>;
     /// A fill of guest memory with `value` in the stream (DMA_DATA). Err: not recorded (named).
-    fn fill(&self, dst: u64, value: u32, bytes: u64) -> Result<(), &'static str>;
+    fn fill(&self, at: super::compute::At, dst: u64, value: u32, bytes: u64) -> Result<(), &'static str>;
     /// A game GPU stamp in the stream at this place (`gamestamp`): a device timestamp after all earlier work (`top` false: RELEASE_MEM
     /// data_sel 3 and 4) or when the command processor reaches it (`top` true: COPY_DATA source 9 and 10). The booking for `Effect::Stamp`, or the
     /// refusal (named; the word is not written). None by default: no device stream measures it.
@@ -903,7 +906,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                 // The GPU work recorded after these words still reads them from the stream (as before this slice).
                 also_stream = true;
             } else {
-                let r = l.stream_words(&words, label)?;
+                let r = l.stream_words(self.reader_at(self.cur_packet), &words, label)?;
                 if let Some(n) = r.refused {
                     self.note_skip(n);
                 }
@@ -916,7 +919,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
         let rest = words[from..].to_vec();
         let batch = s.write_words_noted(slot, rest.clone(), if from == 0 { label } else { None }, bulk)?;
         if let (Some(l), Some(b)) = (&self.live, batch) {
-            if let Err(n) = l.cpu_words(&rest, b, also_stream) {
+            if let Err(n) = l.cpu_words(self.reader_at(self.cur_packet), &rest, b, also_stream) {
                 self.note_skip(n);
             }
         }
@@ -1134,7 +1137,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                     return;
                 }
                 self.note_dma_range(dst_a, bytes);
-                if let Err(n) = l.copy(dst_a, src_v, bytes) {
+                if let Err(n) = l.copy(self.reader_at(self.cur_packet), dst_a, src_v, bytes) {
                     self.note_skip(n);
                 }
                 return;
@@ -1345,7 +1348,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                     }
                 } else if let Some(l) = &live {
                     // Behind recorded GPU work: in the stream, at its place.
-                    if let Err(n) = l.fill(dst, v, bytes / 4 * 4) {
+                    if let Err(n) = l.fill(self.reader_at(self.cur_packet), dst, v, bytes / 4 * 4) {
                         self.note_skip(n);
                     }
                 } else {
@@ -1371,7 +1374,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                 }
                 if let (Some(l), false, false) = (&live, saic, daic) {
                     // A plain copy behind recorded GPU work: in the stream, not read and written by the CPU ahead of it.
-                    if let Err(n) = l.copy(dst, src, bytes) {
+                    if let Err(n) = l.copy(self.reader_at(self.cur_packet), dst, src, bytes) {
                         self.note_skip(n);
                     }
                     return;

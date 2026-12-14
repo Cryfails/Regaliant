@@ -2088,26 +2088,21 @@ pub struct SpineRecorder {
     side_scope: u32,
     /// The graphics side batch being recorded (`submit::side`): while it is open every command goes into its command buffer.
     side: Option<OpenSide>,
-    /// Where the queue's command-processor operations sit among its commands (`CpOrder`).
+    /// The packet the last command-processor operation came from, and how many operations it has made (`CpOrder`).
     cp_order: CpOrder,
 }
 
 /// Where a command-processor operation (WRITE_DATA, RELEASE_MEM data, DMA_DATA copy and fill, LOD stats) of a queue sits among the queue's
 /// commands, so that its version in the resource history is ordered the way the queue runs it.
 ///
-/// The reader hands the live queue a CP operation with no command number. Its place is the last command the queue's hooks saw
-/// (`SpineRecorder::note_command`): that command's `At`, with `seq` moved up by `group`. A group is the CP operations that follow one
-/// command in one submission, batch and recording. A group holds at least one packet, so `seq + group` is never past the packet that
-/// made the operation, and so never at or past the next command's own number; the `submit` is the command's plus the submissions the
-/// queue began since (`SpineRecorder::note_submission`, one per reader submission). `ordinal` orders the operations of one group.
+/// The reader hands the live queue the `At` of the packet that made the operation (the same `At` a draw or dispatch carries: the queue, the
+/// submission, the packet's address and the queue's packet number), so a CP write is ordered by queue order against every command and every
+/// other CP operation of the queue. `ordinal` orders the operations of one packet (they share the batch and recording, or have no order).
 /// Costs a few integer stores per CP operation.
 #[derive(Default)]
 struct CpOrder {
-    base: Option<At>,
-    submits: u64,
-    group: u64,
+    at: Option<At>,
     ordinal: u32,
-    key: Option<(u64, u64, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -2795,37 +2790,14 @@ impl SpineRecorder {
 /// vkCmdFillBuffer, vkCmdCopyBuffer) is a GPU write of the buffer range, in the order the queue records it; a later read of those bytes
 /// by a dispatch is ordered after it by the barrier `order_cp` records, and finds it in the history as it finds a dispatch's write.
 impl SpineRecorder {
-    /// The queue's hooks saw a command (a draw, a dispatch, a flip) at `at`: CP operations from here are after it.
-    pub(super) fn note_command(&mut self, at: At) {
-        self.cp_order = CpOrder { base: Some(at), ..CpOrder::default() };
-    }
-
-    /// The queue's number, before it has seen a command: CP operations are placed after the start of the queue.
-    pub(super) fn seed_cp_queue(&mut self, queue: u32) {
-        if self.cp_order.base.is_none() {
-            self.cp_order.base = Some(At { queue, submit: 0, packet: 0, seq: 0 });
-        }
-    }
-
-    /// The reader began a submission (`LiveCp::before_submission`).
-    pub(super) fn note_submission(&mut self) {
-        self.cp_order.submits += 1;
-    }
-
-    /// The next CP operation of the open batch, ordered after every command and CP operation before it on this queue and before every one
-    /// after it (see `CpOrder`). Err: the queue has seen no command and was not seeded.
-    fn cp_operation(&mut self) -> Result<super::resource::Operation, &'static str> {
+    /// The next CP operation of the open batch, made by the packet at `at`: ordered by the queue's packet order against every command and CP
+    /// operation of the queue, and by `ordinal` against the other operations of the same packet.
+    fn cp_operation(&mut self, at: At) -> Result<super::resource::Operation, &'static str> {
         use super::resource::WriteClaims;
-        let base = self.cp_order.base.ok_or("cp_order_unseen")?;
-        let place = self.operation(base, 0)?;
-        let key = (self.cp_order.submits, place.batch.value, place.recording);
-        if self.cp_order.key != Some(key) {
-            self.cp_order.key = Some(key);
-            self.cp_order.group += 1;
-            self.cp_order.ordinal = 0;
+        if self.cp_order.at != Some(at) {
+            self.cp_order = CpOrder { at: Some(at), ordinal: 0 };
         }
         self.cp_order.ordinal += 1;
-        let at = At { queue: base.queue, submit: base.submit + self.cp_order.submits, packet: base.packet, seq: base.seq + self.cp_order.group };
         self.operation(at, self.cp_order.ordinal)
     }
 
@@ -2835,14 +2807,14 @@ impl SpineRecorder {
     /// published after the write was recorded (the write stands; a blocker is installed over its bytes, so no later read takes the older
     /// version of them).
     fn cp_publish(
-        &mut self, region: super::resource::Region, runs: &[super::resource::Backing],
+        &mut self, at: At, region: super::resource::Region, runs: &[super::resource::Backing],
         content: impl FnOnce(super::resource::Operation) -> super::resource::Content,
         record: impl FnOnce(&mut Self) -> Result<(), &'static str>,
     ) -> (Result<(), &'static str>, Option<&'static str>) {
         use super::resource::{BindingProof, Coverage, Store, WriteClaims, WriteDeclaration};
         self.begin_call();
         let placed = match self.begin() {
-            Some(cb) => self.cp_operation().map(|op| (cb, op)),
+            Some(cb) => self.cp_operation(at).map(|op| (cb, op)),
             None => Err(self.failed.get().unwrap_or("write_operation_not_open")),
         };
         let (cb, op) = match placed {
@@ -7075,7 +7047,7 @@ impl super::lodfeed::LodSink for LiveQueue {
     /// game's buffer the packet named as not written (a read of it stops by the refusal's name) and notes `lod_stats_after_refused_packet`
     /// into the interval: the feedback buffer was not reset, so the next packet's counts span both. Per packet (about one a frame): one
     /// decode, at most 32 interval entries compared, one `done_value` load for each entry of another queue.
-    fn lod_stats(&self, addr: u64, size: u32, flags: u32) -> Result<(), &'static str> {
+    fn lod_stats(&self, at: At, addr: u64, size: u32, flags: u32) -> Result<(), &'static str> {
         use super::lodfeed as lod;
         if addr == 0 {
             return Ok(());
@@ -7112,7 +7084,7 @@ impl super::lodfeed::LodSink for LiveQueue {
                 None => super::resource::Content::Plain,
             };
             let mut rec = self.rec.lock();
-            self.cp_store(&mut rec, d, b, |_| content, |rec| rec.cp_lod_stats(b, &plan, ring))
+            self.cp_store(at, &mut rec, d, b, |_| content, |rec| rec.cp_lod_stats(b, &plan, ring))
         })();
         match done {
             Ok(()) => {
@@ -7183,7 +7155,7 @@ impl LiveQueue {
     /// history is not on (no providers), when an image holds some of the bytes, or when the bytes' backing is not at hand: the last is counted.
     /// Cost: one backing lookup, one alias query and one history publication per CP write.
     fn cp_store(
-        &self, rec: &mut SpineRecorder, r: GuestRange, b: BufRef,
+        &self, at: At, rec: &mut SpineRecorder, r: GuestRange, b: BufRef,
         content: impl FnOnce(super::resource::Operation) -> super::resource::Content,
         record: impl FnOnce(&mut SpineRecorder) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
@@ -7193,7 +7165,7 @@ impl LiveQueue {
         let region = super::resource::Region { resource: super::resource::Resource::Buffer(b), bytes: r, rect: None, z: None, samples: None };
         match self.cp_runs(region) {
             Ok(Some(runs)) => {
-                let (done, unpublished) = rec.cp_publish(region, &runs, content, record);
+                let (done, unpublished) = rec.cp_publish(at, region, &runs, content, record);
                 if let Some(why) = unpublished {
                     note_cp_unpublished(why, r);
                 }
@@ -7231,10 +7203,9 @@ impl LiveCp for LiveQueue {
 
     fn before_submission(&self) {
         self.shared.sparse_submission(&self.spine, &self.holes);
-        self.rec.lock().note_submission();
     }
 
-    fn stream_words(&self, words: &[(u64, u32)], label: Option<(u64, u64, bool)>) -> Result<StreamWords, Stop> {
+    fn stream_words(&self, at: At, words: &[(u64, u32)], label: Option<(u64, u64, bool)>) -> Result<StreamWords, Stop> {
         // Each run of adjacent words is one update of the game's memory in the stream (the stream is their one writer).
         let mut recorded = 0;
         let mut refused = None;
@@ -7247,7 +7218,7 @@ impl LiveCp for LiveQueue {
             let done = (|| {
                 let b = self.locate(r)?;
                 let mut rec = self.rec.lock();
-                self.cp_store(&mut rec, r, b, |_| super::resource::Content::Plain, |rec| rec.cp_write(b, &vals))
+                self.cp_store(at, &mut rec, r, b, |_| super::resource::Content::Plain, |rec| rec.cp_write(b, &vals))
             })();
             if let Err(n) = done {
                 refused = Some(self.unrecorded(r, if n == hole::ARENA_GAP { name::CP_NOT_RECORDED } else { n }));
@@ -7269,7 +7240,7 @@ impl LiveCp for LiveQueue {
         Ok(StreamWords { recorded, batch: Some(batch), refused })
     }
 
-    fn cpu_words(&self, words: &[(u64, u32)], batch: u64, stream: bool) -> Result<(), &'static str> {
+    fn cpu_words(&self, at: At, words: &[(u64, u32)], batch: u64, stream: bool) -> Result<(), &'static str> {
         let mapping = crate::mem::MAP_GEN.load(Ordering::Acquire);
         self.shared.arena.note_cp_words(words, self.slot, batch);
         self.note_word_replacements(words, mapping);
@@ -7285,7 +7256,7 @@ impl LiveCp for LiveQueue {
             let done = (|| {
                 let b = self.locate(r)?;
                 let mut rec = self.rec.lock();
-                self.cp_store(&mut rec, r, b, |_| super::resource::Content::Plain, |rec| rec.cp_write(b, &vals))
+                self.cp_store(at, &mut rec, r, b, |_| super::resource::Content::Plain, |rec| rec.cp_write(b, &vals))
             })();
             if let Err(n) = done {
                 return Err(self.unrecorded(r, if n == hole::ARENA_GAP { name::CP_NOT_RECORDED } else { n }));
@@ -7297,14 +7268,14 @@ impl LiveCp for LiveQueue {
         Ok(())
     }
 
-    fn copy(&self, dst: u64, src: u64, bytes: u64) -> Result<(), &'static str> {
+    fn copy(&self, at: At, dst: u64, src: u64, bytes: u64) -> Result<(), &'static str> {
         let (s, d) = (GuestRange { base: src, len: bytes }, GuestRange { base: dst, len: bytes });
         self.void_fills(&[d]);
         let mapping = crate::mem::MAP_GEN.load(Ordering::Acquire);
         let done = (|| {
             let (sb, db) = (self.locate(s)?, self.locate(d)?);
             let mut rec = self.rec.lock();
-            self.cp_store(&mut rec, d, db, |op| self.cp_source_content(op, s, sb), |rec| rec.cp_copy(sb, db))
+            self.cp_store(at, &mut rec, d, db, |op| self.cp_source_content(op, s, sb), |rec| rec.cp_copy(sb, db))
         })();
         if done.is_ok() {
             if self.shared.note_copy(s, d, self.slot, &self.spine) {
@@ -7317,14 +7288,14 @@ impl LiveCp for LiveQueue {
         done.map_err(|n| self.unrecorded(d, n))
     }
 
-    fn fill(&self, dst: u64, value: u32, bytes: u64) -> Result<(), &'static str> {
+    fn fill(&self, at: At, dst: u64, value: u32, bytes: u64) -> Result<(), &'static str> {
         let d = GuestRange { base: dst, len: bytes };
         self.void_fills(&[d]);
         let mapping = crate::mem::MAP_GEN.load(Ordering::Acquire);
         let done = (|| {
             let b = self.locate(d)?;
             let mut rec = self.rec.lock();
-            self.cp_store(&mut rec, d, b, |_| super::resource::Content::Clear(super::resource::ClearValue::Fill(value)),
+            self.cp_store(at, &mut rec, d, b, |_| super::resource::Content::Clear(super::resource::ClearValue::Fill(value)),
                 |rec| rec.cp_fill(b, value))
         })();
         if done.is_ok() {
@@ -7355,7 +7326,6 @@ impl LiveCp for LiveQueue {
         let _call = InCall::new(&self.shared.flight, self.slot);
         let mut rec = self.rec.lock();
         rec.begin_call();
-        rec.note_command(at);
         self.shared.leaf.close();
         let gfx = self.shared.counts.flips.load(Ordering::Relaxed);
         static PROBE: OnceLock<bool> = OnceLock::new();
@@ -7572,7 +7542,6 @@ impl DispatchSink for LiveDispatch {
         self.images.set_occurrence(*at);
         let mut rec = self.rec.lock();
         rec.begin_call();
-        rec.note_command(*at);
         sh.staging_pressure(&mut rec);
         let mut holes = LiveHoles::new(self.holes.clone());
         if let Err(why) = sh.sync_cpu_resource_events() {
@@ -7646,7 +7615,6 @@ impl DispatchSink for LiveDispatch {
         let dcc = DccCommandScope::begin(&sh, *at, "dispatch", None, None);
         let mut rec = self.rec.lock();
         rec.begin_call();
-        rec.note_command(*at);
         sh.staging_pressure(&mut rec);
         let mut holes = LiveHoles::new(self.holes.clone());
         // (A dispatch the book skipped before the sink has no verdict of the sink's: it is a refused dispatch.)
@@ -7751,7 +7719,6 @@ impl LiveDraws {
         let dcc = DccCommandScope::begin(&sh, at, "draw", None, Some(c.regs));
         let mut rec = self.rec.lock();
         rec.begin_call();
-        rec.note_command(at);
         sh.staging_pressure(&mut rec);
         let mut holes = LiveHoles::new(self.holes.clone());
         if let Err(why) = sh.sync_cpu_resource_events() {
@@ -9108,7 +9075,6 @@ pub fn install(reader: &mut Reader) -> Result<bool, String> {
     }).clone().map_err(|e| super::boot::store_stop_reason_at(&root, &e))?;
     let gpu = LiveGpu::new(Box::new(super::compute::VkGpu::new()), spine.clone(), slot);
     let (queue, dispatch, draws) = queue_parts(g.shared.clone(), spine, slot, reader.queue == crate::gpu::GFX, g.slots.clone(), Box::new(VkOps), Box::new(gpu));
-    queue.rec.lock().seed_cp_queue(reader.queue);
     reader.host = Arc::new(GuardHost { inner: reader.host.clone(), arena: g.shared.arena.clone(), holes: queue.holes.clone() });
     if let Some(cs) = reader.cs.as_mut() {
         cs.sink = Some(Box::new(dispatch));
@@ -9669,7 +9635,7 @@ mod tests {
         let q = r.queue.clone();
         let t = std::thread::spawn(move || {
             for k in 0..64u64 {
-                q.copy(a + 0x4000 + 0x100 * k, a + 0x100 * k, 0x40).unwrap();
+                q.copy(cp_at(), a + 0x4000 + 0x100 * k, a + 0x100 * k, 0x40).unwrap();
             }
             tx.send(()).unwrap();
         });
@@ -9687,15 +9653,15 @@ mod tests {
         r.queue.shared.note_unrecorded(GuestRange { base: a, len: 0x80 }, r.slot, &r.spine, "test");
         assert!(r.queue.shared.words.covers(a + 0x40, 4));
         // A copy from the middle of it: the destination is noted by the CP (NO_CMD) on the unrun book and on the word book.
-        r.queue.copy(a + 0x2000, a + 0x40, 0x20).unwrap();
+        r.queue.copy(cp_at(), a + 0x2000, a + 0x40, 0x20).unwrap();
         assert!(r.queue.shared.book.book.read().covers_known(GuestRange { base: a + 0x2000, len: 0x20 }));
         assert!(r.queue.shared.words.covers(a + 0x2000, 0x20));
         assert!(!r.queue.shared.words.covers(a + 0x2020, 0x20), "only the copied bytes");
         // A copy from the destination follows the chain.
-        r.queue.copy(a + 0x3000, a + 0x2000, 0x20).unwrap();
+        r.queue.copy(cp_at(), a + 0x3000, a + 0x2000, 0x20).unwrap();
         assert!(r.queue.shared.words.covers(a + 0x3000, 0x20));
         // A copy from clean memory notes nothing.
-        r.queue.copy(a + 0x5000, a + 0x4000, 0x20).unwrap();
+        r.queue.copy(cp_at(), a + 0x5000, a + 0x4000, 0x20).unwrap();
         assert!(!r.queue.shared.words.covers(a + 0x5000, 0x20));
     }
 
@@ -9718,11 +9684,11 @@ mod tests {
         assert!(sh.words.covers(a, 12));
         assert!(blocked(r.slot));
 
-        assert_eq!(r.queue.fill(a + 1, 1, 4), Err(CP_UNALIGNED));
+        assert_eq!(r.queue.fill(cp_at(), a + 1, 1, 4), Err(CP_UNALIGNED));
         assert!(blocked(r.slot));
-        r.queue.fill(a, 1, 8).unwrap();
+        r.queue.fill(cp_at(), a, 1, 8).unwrap();
         assert!(blocked(r.slot));
-        let words = r.queue.stream_words(&[(a + 8, 1)], None).unwrap();
+        let words = r.queue.stream_words(cp_at(), &[(a + 8, 1)], None).unwrap();
         assert_eq!(words.recorded, 1);
         assert!(sh.book.book.read().covers(span), "the old all-writes predicate still refuses");
         assert!(!blocked(r.slot));
@@ -9731,10 +9697,10 @@ mod tests {
         // A refusal later in the same stream puts that byte back on the dependency.
         sh.note_unrecorded(GuestRange { base: a + 8, len: 4 }, r.slot, &r.spine, "new_refusal");
         assert!(blocked(r.slot));
-        r.queue.fill(a + 8, 1, 4).unwrap();
+        r.queue.fill(cp_at(), a + 8, 1, 4).unwrap();
         assert!(!blocked(r.slot));
         sh.note_unrecorded(span, (r.slot + 1) % MAX_QUEUES, &r.spine, "foreign_refusal");
-        r.queue.fill(a, 1, 12).unwrap();
+        r.queue.fill(cp_at(), a, 1, 12).unwrap();
         assert!(blocked(r.slot));
     }
 
@@ -9749,24 +9715,24 @@ mod tests {
             UnrunBook::live_call(&rig.queue.shared.book, &mut delta).covers_indirect(span)
         };
         sh.note_unrecorded(span, r.slot, &r.spine, "refused_producer");
-        r.queue.fill(a, 1, 12).unwrap();
+        r.queue.fill(cp_at(), a, 1, 12).unwrap();
         assert!(!blocked(&r, span));
         assert!(!blocked(&r, GuestRange { base: a + 12, len: 12 }));
         let mut unknown = Unrun::default();
         unknown.raise("unknown_producer");
         sh.publish(&unknown, r.slot, &r.spine);
-        r.queue.fill(a, 1, 12).unwrap();
+        r.queue.fill(cp_at(), a, 1, 12).unwrap();
         assert!(blocked(&r, span));
         sh.flip();
         assert!(blocked(&r, span));
-        r.queue.fill(a, 1, 12).unwrap();
+        r.queue.fill(cp_at(), a, 1, 12).unwrap();
         assert!(blocked(&r, span));
 
         let image_rig = Rig::new(true);
         let mut image = Unrun::default();
         image.note_image(GuestRange { base: a, len: 4 });
         image_rig.queue.shared.publish(&image, image_rig.slot, &image_rig.spine);
-        image_rig.queue.fill(a, 1, 12).unwrap();
+        image_rig.queue.fill(cp_at(), a, 1, 12).unwrap();
         assert!(blocked(&image_rig, span));
     }
 
@@ -9783,12 +9749,12 @@ mod tests {
         sh.note_unrecorded(span, r.slot, &r.spine, "refused_producer");
         // A copy of bytes a refused command may have written carries its dependency.
         sh.note_unrecorded(GuestRange { base: a + 0x40, len: 12 }, r.slot, &r.spine, "refused_source");
-        r.queue.copy(a, a + 0x40, 12).unwrap();
+        r.queue.copy(cp_at(), a, a + 0x40, 12).unwrap();
         assert!(blocked(r.slot));
         // A partial copy from clean memory leaves refused bytes unreplaced.
-        r.queue.copy(a, a + 0x4000, 8).unwrap();
+        r.queue.copy(cp_at(), a, a + 0x4000, 8).unwrap();
         assert!(blocked(r.slot));
-        r.queue.copy(a + 8, a + 0x4008, 4).unwrap();
+        r.queue.copy(cp_at(), a + 8, a + 0x4008, 4).unwrap();
         assert!(!blocked(r.slot));
         assert!(sh.book.book.read().covers(span), "the old all-writes predicate still refuses");
         assert!(blocked((r.slot + 1) % MAX_QUEUES));
@@ -9796,7 +9762,7 @@ mod tests {
         let mut unknown = Unrun::default();
         unknown.raise("unknown_producer");
         sh.publish(&unknown, r.slot, &r.spine);
-        r.queue.copy(a, a + 0x4000, 12).unwrap();
+        r.queue.copy(cp_at(), a, a + 0x4000, 12).unwrap();
         assert!(blocked(r.slot));
     }
 
@@ -9809,19 +9775,19 @@ mod tests {
         let a = BASE + 0x1000;
         // Words the source gives no meaning: named, nothing recorded, and the part of the game's buffer the packet named is on the books as
         // not written (a read of it stops by name), up to the 0x840 bytes of entries.
-        assert_eq!(r.queue.lod_stats(a, 0x1000, 1), Err(lname::FLAGS), "a reserved bit has no meaning in any source");
+        assert_eq!(r.queue.lod_stats(cp_at(), a, 0x1000, 1), Err(lname::FLAGS), "a reserved bit has no meaning in any source");
         assert!(r.queue.shared.words.covers(a + 0x40, 8) && r.queue.shared.words.covers(a + 0x838, 8));
-        assert_eq!(r.queue.lod_stats(a + 0x4004, 0x1000, 0x80000), Err(lname::BUFFER_UNALIGNED));
+        assert_eq!(r.queue.lod_stats(cp_at(), a + 0x4004, 0x1000, 0x80000), Err(lname::BUFFER_UNALIGNED));
         assert!(r.queue.shared.words.covers(a + 0x4004 + 0x40, 8));
         // Too small: only the size it declared.
-        assert_eq!(r.queue.lod_stats(a + 0x8000, 0x100, 0x80000), Err(lname::BUFFER_TOO_SMALL));
+        assert_eq!(r.queue.lod_stats(cp_at(), a + 0x8000, 0x100, 0x80000), Err(lname::BUFFER_TOO_SMALL));
         assert!(r.queue.shared.words.covers(a + 0x8000 + 0xF8, 8));
         assert!(!r.queue.shared.words.covers(a + 0x8000 + 0x100, 8));
         // Size 0: nothing to book.
-        assert_eq!(r.queue.lod_stats(a + 0xC000, 0, 0x80000), Err(lname::BUFFER_TOO_SMALL));
+        assert_eq!(r.queue.lod_stats(cp_at(), a + 0xC000, 0, 0x80000), Err(lname::BUFFER_TOO_SMALL));
         assert!(!r.queue.shared.words.covers(a + 0xC000, 8));
         // Must change nothing: no buffer names nothing and books nothing.
-        assert_eq!(r.queue.lod_stats(0, 0x1000, 0), Ok(()));
+        assert_eq!(r.queue.lod_stats(cp_at(), 0, 0x1000, 0), Ok(()));
         assert!(!r.queue.shared.words.covers(0, 8));
         assert!(!r.queue.recording(), "no kernel was recorded");
         // A queue that is not the graphics queue gets no answer (PAL has the packet in the ME header only), whatever the words say.
@@ -9837,22 +9803,22 @@ mod tests {
             present: Mutex::new(super::super::livepresent::Presenter::new(Box::new(super::super::livepresent::VkPresentOps))),
         };
         let b = BASE + 0x20000;
-        assert_eq!(other.lod_stats(b, 0x1000, 0x80000), Err(pname::NOT_GRAPHICS_QUEUE));
+        assert_eq!(other.lod_stats(cp_at(), b, 0x1000, 0x80000), Err(pname::NOT_GRAPHICS_QUEUE));
         assert!(r.queue.shared.words.covers(b + 0x40, 8));
-        assert_eq!(other.lod_stats(0, 0, 0), Ok(()));
+        assert_eq!(other.lod_stats(cp_at(), 0, 0, 0), Ok(()));
         assert!(!r.queue.recording());
         // A handled packet where the engine has no feedback buffer (no device here): named, and the game's range is on the books as not
         // written, so a read of it is refused by name (never a zero). With a device the kernel is recorded for it.
         let c = a + 0x6000;
         r.fake.lod_feed.store(false, Ordering::SeqCst);
-        assert_eq!(r.queue.lod_stats(c, 0x1000, 0x80000), Err(lname::UNAVAILABLE));
+        assert_eq!(r.queue.lod_stats(cp_at(), c, 0x1000, 0x80000), Err(lname::UNAVAILABLE));
         assert!(r.queue.shared.words.covers(c + 0x40, 8));
         assert!(!r.queue.recording(), "nothing was recorded for it either");
         // With the feedback buffer and kernel (the made-up device has them): the kernel is in the stream, on the command buffer of the batch,
         // and the packet's own range is the part the kernel writes (no refusal names it, so it is not on the books as unwritten).
         r.fake.lod_feed.store(true, Ordering::SeqCst);
         let d = a + 0x10000;
-        match r.queue.lod_stats(d, 0x1000, 0x80000) {
+        match r.queue.lod_stats(cp_at(), d, 0x1000, 0x80000) {
             Ok(()) => {}
             // (The process's interval is shared by the tests of the process, so the answer is Ok or a name of the lod_stats family.)
             Err(why) => assert!(why.starts_with("lod_stats_"), "{why}"),
@@ -9878,7 +9844,7 @@ mod tests {
             rec.cp_copy(r.buf(a + 0x1000, 0x40), r.buf(a + 0x2000, 0x40)).unwrap();
             rec.cp_fill(r.buf(a + 0x3000, 0x40), 0xAB).unwrap();
         }
-        assert_eq!(r.queue.stream_words(&[(a + 0x4000, 7)], None).unwrap().recorded, 1);
+        assert_eq!(r.queue.stream_words(cp_at(), &[(a + 0x4000, 7)], None).unwrap().recorded, 1);
         r.queue.rec.lock().buffer_use(r.buf(a + 0x5000, 0x80), Use::Write);
         assert!(r.queue.recording(), "the queue holds recorded GPU work");
         // The label follows the seven operations (RELEASE_MEM after them in the stream).
@@ -9923,7 +9889,7 @@ mod tests {
         let w = BASE + 0x2000;
         r.queue.rec.lock().buffer_use(r.buf(BASE + 0x1000, 0x80), Use::Write);
         assert!(r.spine.would_defer_words(r.slot), "behind recorded GPU work the words wait for it");
-        let s = r.queue.stream_words(&[(w, 0x55)], None).unwrap();
+        let s = r.queue.stream_words(cp_at(), &[(w, 0x55)], None).unwrap();
         assert_eq!((s.recorded, s.batch), (1, Some(r.spine.open_value(r.slot))));
         assert_eq!(r.host.get(w), 0, "not in memory yet");
         let mut out = [0u8; 4];
@@ -9940,7 +9906,7 @@ mod tests {
         let r = Rig::new(true);
         let w = BASE + 0x2000;
         r.queue.rec.lock().buffer_use(r.buf(BASE + 0x1000, 0x80), Use::Write);
-        let s = r.queue.stream_words(&[(w, 0x55)], Some((w, 0x55, false))).unwrap();
+        let s = r.queue.stream_words(cp_at(), &[(w, 0x55)], Some((w, 0x55, false))).unwrap();
         assert_eq!(s.recorded, 1);
         r.spine.end_submission(r.slot, 1, true).unwrap();
         // The device runs the batch: the stream's update puts the word in the game's memory, ahead of the batch's completion.
@@ -10066,7 +10032,7 @@ mod tests {
         r.spine.release(r.slot, vec![Effect::Label { addr: w, value: 5, wide: false }]).unwrap();
         // A word to the label's address: the CPU effect stays its writer and the stream also writes it.
         let batch = r.spine.write_words(r.slot, vec![(w, 7)], None).unwrap().unwrap();
-        r.queue.cpu_words(&[(w, 7)], batch, true).unwrap();
+        r.queue.cpu_words(cp_at(), &[(w, 7)], batch, true).unwrap();
         let own = QueueArena::new(&r.arena, &r.spine, r.slot);
         // (The label at the same address is written first and the word last: the stream's value is the final one.)
         assert!(own.locate(GuestRange { base: w, len: 4 }).is_ok());
@@ -10076,7 +10042,7 @@ mod tests {
         // A second word, past it, that the stream also wrote.
         let w2 = w + 0x40;
         let batch = r.spine.write_words(r.slot, vec![(w2, 1)], None).unwrap().unwrap();
-        r.queue.cpu_words(&[(w2, 1)], batch, true).unwrap();
+        r.queue.cpu_words(cp_at(), &[(w2, 1)], batch, true).unwrap();
         assert!(own.locate(GuestRange { base: w2, len: 4 }).is_ok(), "the queue's own stream wrote it at its place");
         // Another queue is not ordered by this queue's stream.
         let c = r.spine.attach(0x77, "acb").unwrap();
@@ -10996,23 +10962,23 @@ mod tests {
         let page = CpPage::map();
         let r = cp_rig();
         let (word, neighbour) = (GuestRange { base: page.0 + 0x40, len: 4 }, GuestRange { base: page.0 + 0x44, len: 4 });
-        r.queue.rec.lock().note_command(at(crate::gpu::GFX, page.0 + 0x100, 1));
+        // The packets of the queue: a CP write at seq 2, and a second at seq 3 (the dispatch that reads is at seq 9).
+        let (first_at, second_at) = (at(crate::gpu::GFX, page.0 + 0x100, 2), at(crate::gpu::GFX, page.0 + 0x108, 3));
         // No command wrote the word: the read is refused, and still is for the word beside it after a CP write of the first.
         assert_eq!(cp_read(&r, 9, word), Err("read_before_write"));
         *CP_LAST.lock() = None;
-        let Ok(words) = r.queue.stream_words(&[(word.base, 0x135e)], None) else { panic!("the queue stopped") };
+        let Ok(words) = r.queue.stream_words(first_at, &[(word.base, 0x135e)], None) else { panic!("the queue stopped") };
         assert_eq!(words.recorded, 1);
         assert!(words.refused.is_none());
         // (a) A dispatch that reads the word pins the CP write's version, which sits after the command before it and before the one after.
-        assert_eq!(cp_read(&r, 9, word), Ok(vec![At { seq: 2, ..at(crate::gpu::GFX, page.0 + 0x100, 1) }]));
+        assert_eq!(cp_read(&r, 9, word), Ok(vec![first_at]));
         // (b) A word no command wrote still refuses, alone or with the written one.
         assert_eq!(cp_read(&r, 9, neighbour), Err("read_before_write"));
         assert_eq!(cp_read(&r, 9, GuestRange { base: word.base, len: 8 }), Err("read_before_write"));
         // A second CP write of the word in the same gap replaces the first (ordered after it); a RELEASE_MEM-like run of two words too.
-        let Ok(_) = r.queue.stream_words(&[(word.base, 7), (neighbour.base, 8)], None) else { panic!("the queue stopped") };
+        let Ok(_) = r.queue.stream_words(second_at, &[(word.base, 7), (neighbour.base, 8)], None) else { panic!("the queue stopped") };
         assert_eq!(*CP_LAST.lock(), None, "a CP write could not be published");
-        assert_eq!(cp_read(&r, 9, GuestRange { base: word.base, len: 8 }),
-            Ok(vec![At { seq: 2, ..at(crate::gpu::GFX, page.0 + 0x100, 1) }]));
+        assert_eq!(cp_read(&r, 9, GuestRange { base: word.base, len: 8 }), Ok(vec![second_at]));
     }
 
     #[test]
@@ -11024,7 +10990,7 @@ mod tests {
         let (both, first, second) = (GuestRange { base: page.0 + 0x80, len: 8 },
             GuestRange { base: page.0 + 0x80, len: 4 }, GuestRange { base: page.0 + 0x84, len: 4 });
         let refused = at(crate::gpu::GFX, page.0 + 0x200, 3);
-        r.queue.rec.lock().note_command(refused);
+        let (first_write, second_write) = (At { seq: 4, ..refused }, At { seq: 5, ..refused });
         let arena = QueueArena::new(&r.arena, &r.spine, r.slot);
         let backing = super::super::cpu_writes::direct_cpu_clips(both, arena.range_mark().unwrap()).unwrap()[0];
         let region = Region { resource: Resource::Buffer(r.buf(both.base, both.len)), bytes: both, rect: None, z: None, samples: None };
@@ -11035,13 +11001,13 @@ mod tests {
         let refusal = cp_read(&r, 9, first).unwrap_err();
         assert_ne!(refusal, "read_before_write");
         assert_eq!(cp_read(&r, 9, second), Err(refusal));
-        let Ok(_) = r.queue.stream_words(&[(first.base, 5)], None) else { panic!("the queue stopped") };
-        assert_eq!(cp_read(&r, 9, first), Ok(vec![At { seq: 4, ..refused }]));
+        let Ok(_) = r.queue.stream_words(first_write, &[(first.base, 5)], None) else { panic!("the queue stopped") };
+        assert_eq!(cp_read(&r, 9, first), Ok(vec![first_write]));
         assert_eq!(cp_read(&r, 9, second), Err(refusal));
         assert_eq!(cp_read(&r, 9, both), Err(refusal));
         // The rest of the bytes are released by their own write.
-        let Ok(_) = r.queue.stream_words(&[(second.base, 6)], None) else { panic!("the queue stopped") };
-        assert_eq!(cp_read(&r, 9, both), Ok(vec![At { seq: 4, ..refused }]));
+        let Ok(_) = r.queue.stream_words(second_write, &[(second.base, 6)], None) else { panic!("the queue stopped") };
+        assert_eq!(cp_read(&r, 9, both), Ok(vec![first_write, second_write]));
     }
 
     #[test]
@@ -11051,15 +11017,14 @@ mod tests {
         let r = cp_rig();
         let (filled, copied, unwritten) = (GuestRange { base: page.0 + 0x100, len: 16 },
             GuestRange { base: page.0 + 0x200, len: 16 }, GuestRange { base: page.0 + 0x300, len: 16 });
-        let wrote = at(crate::gpu::GFX, page.0 + 0x100, 1);
-        r.queue.rec.lock().note_command(wrote);
+        let (fill_at, copy_at, last_at) = (at(crate::gpu::GFX, page.0 + 0x100, 2), at(crate::gpu::GFX, page.0 + 0x104, 3), at(crate::gpu::GFX, page.0 + 0x108, 4));
         *CP_LAST.lock() = None;
-        assert_eq!(r.queue.fill(filled.base, 0xabcd, filled.len).map_err(|_| ()), Ok(()));
-        assert_eq!(cp_read(&r, 9, filled), Ok(vec![At { seq: 2, ..wrote }]));
+        assert_eq!(r.queue.fill(fill_at, filled.base, 0xabcd, filled.len).map_err(|_| ()), Ok(()));
+        assert_eq!(cp_read(&r, 9, filled), Ok(vec![fill_at]));
         // A copy of what a CP fill wrote is a version of its own; a copy of what nothing wrote is not readable (it is no more than its source).
-        assert_eq!(r.queue.copy(copied.base, filled.base, 16).map_err(|_| ()), Ok(()));
-        assert_eq!(cp_read(&r, 9, copied), Ok(vec![At { seq: 2, ..wrote }]));
-        assert_eq!(r.queue.copy(copied.base, unwritten.base, 16).map_err(|_| ()), Ok(()));
+        assert_eq!(r.queue.copy(copy_at, copied.base, filled.base, 16).map_err(|_| ()), Ok(()));
+        assert_eq!(cp_read(&r, 9, copied), Ok(vec![copy_at]));
+        assert_eq!(r.queue.copy(last_at, copied.base, unwritten.base, 16).map_err(|_| ()), Ok(()));
         assert_eq!(*CP_LAST.lock(), None, "a CP write could not be published");
         assert!(cp_read(&r, 9, copied).is_err());
     }
@@ -11127,7 +11092,7 @@ mod tests {
             let original = sh.words.look(output, 8).refused.unwrap();
             sh.note_unrecorded(bytes, r.slot, &r.spine, "history_incomplete");
             let value = picture as u32 + 1;
-            assert_eq!(r.queue.stream_words(&[(output, value), (output + 4, value)], None).unwrap().recorded, 2);
+            assert_eq!(r.queue.stream_words(cp_at(), &[(output, value), (output + 4, value)], None).unwrap().recorded, 2);
             submit_and_complete(&r);
             sh.flip();
             assert_eq!(sh.words.look(output, 8).refused, Some(original));
@@ -11192,7 +11157,7 @@ mod tests {
         submit_and_complete(&r);
         assert!(matches!(hooks.wait_for_writers(a, 4), Wait::Done | Wait::NoWriter));
         assert_eq!(r.host.get(a), 0xcafef00d);
-        assert_eq!(r.queue.stream_words(&[(a + 0x100, 0x11112222)], None).unwrap().recorded, 1);
+        assert_eq!(r.queue.stream_words(cp_at(), &[(a + 0x100, 0x11112222)], None).unwrap().recorded, 1);
         submit_and_complete(&r);
         assert_eq!(r.host.get(a), 0xcafef00d);
         assert_eq!(r.host.get(a + 0x100), 0x11112222);
@@ -11251,7 +11216,7 @@ mod tests {
         assert_eq!(wait_cpu_output(&order, op, std::time::Instant::now()), Err("resource_cpu_dependency_pending"));
         assert_eq!(r.host.get(bytes.base), 0);
         submit_and_complete(&r);
-        assert_eq!(r.queue.stream_words(&[(bytes.base + 4, 0x10101010)], None).unwrap().recorded, 1);
+        assert_eq!(r.queue.stream_words(cp_at(), &[(bytes.base + 4, 0x10101010)], None).unwrap().recorded, 1);
         submit_and_complete(&r);
         assert_eq!(wait_cpu_output(&order, write.declaration().op, std::time::Instant::now()), Ok(()));
         assert_eq!(write.store().region, region);
@@ -11443,6 +11408,13 @@ mod tests {
 
     fn at(queue: u32, packet: u64, seq: u64) -> At {
         At { queue, submit: 1, packet, seq }
+    }
+
+    /// The `At` of the next packet of a test queue that makes command-processor operations: later in the queue than every one before it.
+    fn cp_at() -> At {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        at(crate::gpu::GFX, 0x4_0000 + 4 * seq, seq)
     }
 
     #[test]
@@ -15129,7 +15101,7 @@ mod tests {
         r.leaf.begin(cb);
         assert!(r.leaf.is_open(cb));
         // A CP write (and a copy, and a fill) cannot be recorded inside a rendering instance (VUID-vkCmdCopyBuffer-renderpass and siblings).
-        assert_eq!(r.queue.stream_words(&[(a + 0x4000, 7)], None).unwrap().recorded, 1);
+        assert_eq!(r.queue.stream_words(cp_at(), &[(a + 0x4000, 7)], None).unwrap().recorded, 1);
         assert!(!r.leaf.is_open(cb), "the instance ended");
         r.spine.flush(r.slot).unwrap();
         let ops = r.ops_of(value);
@@ -15751,25 +15723,25 @@ mod tests {
         let (r, log) = cmd_rig();
         let a = BASE + 0x6000;
         // stream_words: one void per run of adjacent words (two runs here), taken in one go, before the write is recorded.
-        r.queue.stream_words(&[(a, 1), (a + 4, 2), (a + 0x100, 3)], None).unwrap();
+        r.queue.stream_words(cp_at(), &[(a, 1), (a + 4, 2), (a + 0x100, 3)], None).unwrap();
         assert_eq!(*log.lock(), vec![format!("memory_written {a:#x} 0x8"), format!("memory_written {:#x} 0x4", a + 0x100)]);
         // cpu_words, with and without a stream write.
         log.lock().clear();
-        r.queue.cpu_words(&[(a + 0x200, 9)], 1, false).unwrap();
-        r.queue.cpu_words(&[(a + 0x300, 9), (a + 0x304, 9)], 1, true).unwrap();
+        r.queue.cpu_words(cp_at(), &[(a + 0x200, 9)], 1, false).unwrap();
+        r.queue.cpu_words(cp_at(), &[(a + 0x300, 9), (a + 0x304, 9)], 1, true).unwrap();
         assert_eq!(*log.lock(), vec![format!("memory_written {:#x} 0x4", a + 0x200), format!("memory_written {:#x} 0x8", a + 0x300)]);
         // copy: the destination, not the source.
         log.lock().clear();
-        r.queue.copy(a + 0x1000, a + 0x40, 0x20).unwrap();
+        r.queue.copy(cp_at(), a + 0x1000, a + 0x40, 0x20).unwrap();
         assert_eq!(*log.lock(), vec![format!("memory_written {:#x} 0x20", a + 0x1000)]);
         // fill.
         log.lock().clear();
-        r.queue.fill(a + 0x2000, 0, 0x40).unwrap();
+        r.queue.fill(cp_at(), a + 0x2000, 0, 0x40).unwrap();
         assert_eq!(*log.lock(), vec![format!("memory_written {:#x} 0x40", a + 0x2000)]);
         // Must change nothing: no words, nothing voided (and the image store is not taken).
         log.lock().clear();
-        r.queue.stream_words(&[], None).unwrap();
-        r.queue.cpu_words(&[], 1, true).unwrap();
+        r.queue.stream_words(cp_at(), &[], None).unwrap();
+        r.queue.cpu_words(cp_at(), &[], 1, true).unwrap();
         assert!(log.lock().is_empty(), "{:?}", log.lock());
     }
 
@@ -15779,7 +15751,7 @@ mod tests {
         // A range that wraps the address space has no place in the arena (`arena_gap`): the stream cannot record the write (named); the
         // game's memory is written all the same.
         let far = u64::MAX - 3;
-        let s = r.queue.stream_words(&[(far, 5)], None).unwrap();
+        let s = r.queue.stream_words(cp_at(), &[(far, 5)], None).unwrap();
         assert_eq!(s.recorded, 0);
         assert!(s.refused.is_some());
         assert_eq!(*log.lock(), vec![format!("memory_written {far:#x} 0x4")]);

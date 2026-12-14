@@ -21,12 +21,22 @@
 //! three answers: bound; unbound (a current record shows a unit the cell meets that holds no memory, or bytes no unit names: `arena_gap`, with the
 //! case printed); not current over this image (map work waits for it, or the kernel's map changed inside its own span since the feed polled:
 //! `cpu_write_mapping_changed`, which every existing retake takes). A map change elsewhere in memory does not make the record not current.
+//! Which bytes a part holds: `unit_extent` (a tile, a whole level or a tail by the layout's own rules and the unit's own level, layer, block and slab,
+//! never by the record's flag), and for a stencil read `plane_of` (the stencil plane's layout of a shared entry, the stencil entry's own parts, or the
+//! parts of a stencil-only format). A part the layout holds no bytes for is skipped when its own level and layer cannot meet the reach, else the
+//! check refuses `sparse_unit_extent_unknown`.
+//!
+//! An unbound answer is still `arena_gap` at the callers. A read of a proven-unbound unit gives the device's value (`residencyNonResidentStrict`:
+//! zeros) and needs no guest bytes, but every consumer of this check wants a guest `Backing` run for each byte of the reach (`AliasPlan::resident_snapshot`,
+//! `ImageSource::backing`), and a non-resident block has no guest memory to run over; serving it needs a source that is the image's own value
+//! (`images/version.rs` `ImageSource`, `images/parked_compare.rs`, `images.rs` `resource_backing`), outside this unit's files.
+//!
 //! Cost per check: one record lookup, one pass over the image's units, one atomic compare for the gate; only after a map change one read of the
 //! log (shared by all checks of that generation, `Feed::map_current_over`).
 
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::resource::{Backing, Region, Resource, ResourceHistory, checked_end};
-use sparse::{Part, Residency, make::SparseRecord, units};
+use sparse::{Part, Residency, Unit, make::SparseRecord, units};
 
 /// Of `cells` (level, layer) of the sparse image `rec` describes at `base` with `layout`, the ones a write of `spans` can change: a cell is
 /// kept when a resident part with memory meets the spans or has no known extent, or when the record does not account for every part of it.
@@ -90,17 +100,81 @@ pub(super) fn reached_cells(
     }).collect()
 }
 
+/// The guest bytes of one unit or tail, by the layout's own rules (`units::guest_extent`, the rules the change feed meets a map range by) and
+/// the unit's own level, layer, block and slab, with no record flag in between:
+/// - a block unit (`block` named; `slab` is its block's z coordinate in a volume) is the 64 KiB tile the layout puts there (`units::tile_start`: the
+///   tile's row-major place in its level, and for a volume the thick slab it lies in). Such a unit exists only where the layout is a 64 KiB tiled
+///   swizzle, so the layout says it, not `SparseRecord::block_mode`: a record whose flag disagrees with its own units still holds tile units;
+/// - a unit of a whole level (`block` none, `slab` 0) is the level's bytes;
+/// - a tail is the hull of the levels from the tail's first (`units::tail_first`).
+/// None where the layout does not hold that part: a level or tile it does not size, an address overflow, a layout that is not a 64 KiB tiled one
+/// asked for a tile, and `block` none with `slab` above 0, a shape the engine never forms (`units::units_of_with`) and never places
+/// (`units::place_of`: no memory for it).
+pub(super) fn unit_extent(layout: &NativeLayout, base: u64, levels: u32, fs: &sparse::FormatSparse, part: Part) -> Option<(u64, u64)> {
+    let Part::Unit(u) = part else { return units::guest_extent(layout, base, levels, fs, false, part) };
+    match u.block {
+        Some(_) if layout.linear || layout.block_log2 != 16 => None,
+        Some(_) => units::guest_extent(layout, base, levels, fs, true, part),
+        None => units::guest_extent(layout, base, levels, fs, false, part),
+    }
+}
+
 /// The guest bytes of `part` of a sparse image in `layout` at `base`, pushed to `out` (one extent; one for each layer's tail when the image has one
-/// shared tail, `SINGLE_MIPTAIL`, whose bytes lie in every layer's slice). False when the layout does not say them.
+/// shared tail, `SINGLE_MIPTAIL`, whose bytes lie in every layer's slice). False when the layout does not say them ([`unit_extent`]).
 fn part_extents(
-    record: &SparseRecord, layout: &NativeLayout, base: u64, fs: &sparse::FormatSparse, block_mode: bool, part: Part, out: &mut Vec<(u64, u64)>,
+    record: &SparseRecord, layout: &NativeLayout, base: u64, fs: &sparse::FormatSparse, part: Part, out: &mut Vec<(u64, u64)>,
 ) -> bool {
-    let extent = |part| units::guest_extent(layout, base, record.levels, fs, block_mode, part);
+    let extent = |part| unit_extent(layout, base, record.levels, fs, part);
     match part {
         Part::Tail(_) if fs.single_miptail() => (0..record.layers).all(|layer| {
             extent(Part::Tail(sparse::Tail { layer })).map(|range| out.push(range)).is_some()
         }),
         _ => extent(part).map(|range| out.push(range)).is_some(),
+    }
+}
+
+/// Where the bytes of a part of the record lie for a read of one aspect.
+enum Plane<'a> {
+    /// The part is not of the aspect read (a depth part for a stencil read, a stencil part for a depth or colour read): not asked.
+    Skip,
+    /// The part's own entry and the entry's layout: colour, depth, or the one plane of a stencil-only format.
+    Own,
+    /// A stencil read of a depth and stencil image under ONE shared entry: the primary part's block holds the same level of the stencil plane, whose
+    /// guest layout the record keeps (`StencilGuest`, made by `stencil_plane_of` from the depth target's stencil plane, the way depth and stencil
+    /// layouts are made for this format). Its bytes are the whole stencil level of the unit's level (`ImagePlanes::second_extent`).
+    Shared(&'a sparse::host::StencilGuest),
+    /// A part of the stencil aspect's own entry, over the stencil plane's layout and the entry's own block.
+    Split(&'a sparse::host::StencilGuest, &'a sparse::FormatSparse),
+    /// A read the record cannot place at all (see [`plane_of`]).
+    Unplaced,
+}
+
+/// Which plane the bytes of `part` are in for a read of `want_stencil`'s aspect. Cases, by what `aspects_sparse` lets through (every aspect of the
+/// image in exactly one entry; a depth and stencil image is one shared entry or two) and `attempt.rs` registers (`StencilGuest` whenever the image
+/// has a stencil beside its depth):
+/// - colour or depth read: every primary part is `Own`; stencil parts are `Skip`;
+/// - stencil read, record with a stencil plane and a stencil entry of its own: its `Stencil` parts are `Split`, the depth parts `Skip`;
+/// - stencil read, record with a stencil plane under a shared entry: every primary part is `Shared`;
+/// - stencil read, record with no stencil plane, image of the stencil aspect alone (a stencil-only format, one entry): the primary parts are the
+///   stencil bytes, `Own`;
+/// - stencil read, no stencil plane, an image that has depth too: not reachable (a depth and stencil image with no stencil plane is not made
+///   sparse: `stencil_input` refuses it, `prt_sparse_format_unsupported`), so an `Unplaced` answer names a record that cannot exist.
+fn plane_of<'a>(record: &'a SparseRecord, held_aspect: vk::ImageAspectFlags, part: Part, want_stencil: bool) -> Plane<'a> {
+    let stencil_part = matches!(part, Part::Stencil(_) | Part::StencilTail(_));
+    if matches!(part, Part::Meta(_)) {
+        return Plane::Skip;
+    }
+    if !want_stencil {
+        return if stencil_part { Plane::Skip } else { Plane::Own };
+    }
+    match (record.stencil.as_deref(), stencil_part) {
+        (Some(guest), true) => match guest.split.as_ref() {
+            Some(fs) => Plane::Split(guest, fs),
+            None => Plane::Unplaced,
+        },
+        (Some(guest), false) => if guest.split.is_some() { Plane::Skip } else { Plane::Shared(guest) },
+        (None, true) => Plane::Unplaced,
+        (None, false) => if held_aspect == vk::ImageAspectFlags::STENCIL { Plane::Own } else { Plane::Unplaced },
     }
 }
 
@@ -223,33 +297,36 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut covered = Vec::new();
         let mut extents = Vec::new();
         for &(part, resident) in &record.units {
-            if matches!(part, Part::Meta(_)) { continue; }
-            let stencil = matches!(part, Part::Stencil(_) | Part::StencilTail(_));
-            if stencil != want_stencil {
-                if !stencil && want_stencil && record.stencil.is_none() {
-                    // The stencil bytes of a shared entry have no plane layout here to say which unit holds them.
-                    return Ok(Some("stencil_plane_unknown"));
-                }
-                continue;
-            }
             extents.clear();
-            let known = if stencil {
-                record.stencil.as_ref().is_some_and(|guest| guest.split.as_ref().is_some_and(|fs| {
+            let mut fs = &record.fs;
+            let known = match plane_of(record, held.aspect, part, want_stencil) {
+                Plane::Skip => continue,
+                Plane::Unplaced => return Ok(Some("stencil_plane_unknown")),
+                Plane::Own => {
+                    let layout = held.layout.as_ref().map_err(|why| why.name())?;
+                    let base = held.range.ok_or("resource_image_layout_unavailable")?.0;
+                    part_extents(record, layout, base, &record.fs, part, &mut extents)
+                }
+                Plane::Shared(guest) => {
+                    // The same level (or the same tail) of the stencil plane: a unit of any block names the plane's whole level.
+                    let part = match part {
+                        Part::Unit(unit) => Part::Unit(Unit { block: None, ..unit }),
+                        tail => tail,
+                    };
+                    part_extents(record, &guest.layout, guest.base, &record.fs, part, &mut extents)
+                }
+                Plane::Split(guest, split) => {
+                    fs = split;
                     let part = match part {
                         Part::Stencil(unit) => Part::Unit(unit),
                         Part::StencilTail(tail) => Part::Tail(tail),
-                        _ => return false,
+                        other => other,
                     };
-                    part_extents(record, &guest.layout, guest.base, fs, units::block_mode(&guest.layout, fs), part, &mut extents)
-                }))
-            } else {
-                let layout = held.layout.as_ref().map_err(|why| why.name())?;
-                let base = held.range.ok_or("resource_image_layout_unavailable")?.0;
-                part_extents(record, layout, base, &record.fs, record.block_mode, part, &mut extents)
+                    part_extents(record, &guest.layout, guest.base, split, part, &mut extents)
+                }
             };
             if !known {
-                // A unit whose guest bytes the layout does not say cannot be compared by bytes. Its identity says whether it can hold the reach at all.
-                let fs = record.stencil.as_ref().and_then(|g| g.split.as_ref()).filter(|_| stencil).unwrap_or(&record.fs);
+                // A part whose guest bytes the layout does not hold cannot be compared by bytes. Its own level and layer say whether it can hold the reach.
                 if unit_may_meet(record, fs, part, span) {
                     return Err("sparse_unit_extent_unknown");
                 }
@@ -338,7 +415,7 @@ mod tests {
     use super::super::tests::entry;
     use crate::gpu::native_frame::detile::SurfaceDesc;
     use ash::vk::Handle;
-    use sparse::{FormatSparse, SparseId, Unit, bindcheck, host::PendingMaps};
+    use sparse::{FormatSparse, SparseId, bindcheck, host::PendingMaps};
     use std::sync::Arc;
 
     const V: u64 = 0x4000_0000;
@@ -675,7 +752,7 @@ mod tests {
     fn a_unit_with_no_known_extent_is_skipped_when_it_cannot_meet_the_reach_and_refused_when_it_may() {
         let mut fix = Fix::new(|_| true);
         let id = fix.id;
-        // A slab of a block unit has no extent in block mode. Layer 5 is not a layer of the reach.
+        // A slab unit of a layout that is not a volume has no bytes. Layer 5 is not a layer of the reach.
         let slab = |layer| (Part::Unit(Unit { layer, level: 0, block: None, slab: 1 }), Residency::Resident);
         fix.images.sparse.records.get_mut(&id).unwrap().units.push(slab(5));
         assert_eq!(fix.ask((0, 0)), Ok(None), "another layer: skipped");
@@ -718,18 +795,18 @@ mod tests {
         let tail = |flags| FormatSparse { granularity: [layout.block_w, layout.block_h, 1], flags, first_tail_lod: 2, tail_size: 0x1000, tail_offset: 0, tail_stride: 0 };
         let (own, shared) = (tail(vk::SparseImageFormatFlags::empty()), tail(vk::SparseImageFormatFlags::SINGLE_MIPTAIL));
         let mut out = Vec::new();
-        assert!(part_extents(&rec_of(shared, 2, 4), &layout, V, &shared, true, Part::Tail(sparse::Tail { layer: 0 }), &mut out));
+        assert!(part_extents(&rec_of(shared, 2, 4), &layout, V, &shared, Part::Tail(sparse::Tail { layer: 0 }), &mut out));
         assert_eq!(out.len(), 2, "one extent for each layer's slice");
         assert_eq!(out[1].0, out[0].0 + layout.slice_size);
         assert_eq!(out[1].1 - out[1].0, out[0].1 - out[0].0);
         out.clear();
-        assert!(part_extents(&rec_of(own, 2, 4), &layout, V, &own, true, Part::Tail(sparse::Tail { layer: 1 }), &mut out));
+        assert!(part_extents(&rec_of(own, 2, 4), &layout, V, &own, Part::Tail(sparse::Tail { layer: 1 }), &mut out));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0, units::guest_extent(&layout, V, 4, &own, true, Part::Tail(sparse::Tail { layer: 1 })).unwrap().0);
         // A layout that has fewer levels than the record names gives no tail extent.
         out.clear();
         let short = NativeLayout::for_game(&SurfaceDesc { sw_mode: 27, format: 71, width: 256, height: 256, levels: 1, slices: 1, linear_pitch: None }).unwrap();
-        assert!(!part_extents(&rec_of(own, 1, 4), &short, V, &own, true, Part::Tail(sparse::Tail { layer: 0 }), &mut out));
+        assert!(!part_extents(&rec_of(own, 1, 4), &short, V, &own, Part::Tail(sparse::Tail { layer: 0 }), &mut out));
         assert!(out.is_empty());
     }
 
@@ -750,6 +827,254 @@ mod tests {
         assert!(!unit_may_meet(&rec, &fs, tail, cell(1, 1, 2, 1)), "a level before the tail");
         assert!(!unit_may_meet(&rec, &fs, tail, cell(2, 2, 0, 1)), "another layer's own tail");
         assert!(unit_may_meet(&rec, &shared, tail, cell(2, 2, 0, 1)), "a shared tail holds every layer");
+        assert!(!unit_may_meet(&rec, &fs, Part::Meta(sparse::Tail { layer: 0 }), cell(0, 3, 0, 4)));
+    }
+
+    #[test]
+    fn a_block_unit_has_its_tile_whatever_the_records_flag_says() {
+        let mut fix = Fix::new(|(lo, _)| lo != V);
+        let id = fix.id;
+        fix.images.sparse.records.get_mut(&id).unwrap().block_mode = false;
+        assert_eq!(fix.ask((0, 0)), Ok(Some("unit_not_resident")), "an unbound tile is the answer, not an unknown extent");
+        // The record's own place for a tile is the block bind it never made with this flag: the memory is not there, so the answer is unbound too.
+        assert_eq!(fix.ask((1, 0)), Ok(Some("unit_unplaced")));
+        fix.images.sparse.records.get_mut(&id).unwrap().block_mode = true;
+        assert_eq!(fix.ask((1, 0)), Ok(None), "the flag the layout gives: bound");
+    }
+
+    /// A block unit of a layout that is not a 64 KiB tiled one has no tile; a unit with no block and a slab is a shape nothing forms or places.
+    #[test]
+    fn a_unit_the_layout_holds_no_bytes_for_has_no_extent() {
+        let layout = game(1920, 540);
+        let fs = fs_of(&layout);
+        let tile = block(1, 0);
+        assert!(unit_extent(&layout, V, 1, &fs, tile).is_some());
+        let mut linear = layout.clone();
+        linear.linear = true;
+        assert_eq!(unit_extent(&linear, V, 1, &fs, tile), None);
+        let mut small = layout.clone();
+        small.block_log2 = 12;
+        assert_eq!(unit_extent(&small, V, 1, &fs, tile), None);
+        assert_eq!(unit_extent(&layout, V, 1, &fs, Part::Unit(Unit { layer: 0, level: 0, block: None, slab: 2 })), None);
+        assert_eq!(unit_extent(&layout, V, 1, &fs, block(99, 0)), None, "a tile past the level");
+        assert!(unit_extent(&layout, V, 1, &fs, Part::Unit(Unit { layer: 0, level: 0, block: None, slab: 0 })).is_some(), "a whole level");
+    }
+
+    fn lone_region(image: vk::Image, aspect: vk::ImageAspectFlags, bytes: (u64, u64)) -> Region {
+        Region {
+            resource: Resource::Image {
+                id: ImageId { logical: 1, incarnation: 1 },
+                surface: Surface {
+                    base: V, image, view: vk::ImageView::null(), format: vk::Format::R16G16B16A16_SFLOAT,
+                    extent: vk::Extent3D { width: 64, height: 64, depth: 1 }, aspect, image_aspect: aspect,
+                },
+                span: Span { base: V, lo: 0, hi: 0, first: 0, count: 1 },
+            },
+            bytes: GuestRange { base: bytes.0, len: bytes.1 - bytes.0 },
+            rect: None, z: None, samples: None,
+        }
+    }
+
+    /// One sparse image at `V` with a record of `parts`, no lane (a record with no feed behind it is read as it stands) and an empty pending list.
+    fn lone(
+        layout: &NativeLayout, aspect: vk::ImageAspectFlags, fs: FormatSparse, dims: [u32; 3], parts: Vec<(Part, Residency)>,
+        stencil: Option<sparse::host::StencilGuest>, extra: units::Aspects, record_block_mode: bool,
+    ) -> (std::mem::ManuallyDrop<NativeImages>, SparseId) {
+        let mut images = std::mem::ManuallyDrop::new(NativeImages::new());
+        let mut e = entry(V, layout.clone(), 1, 1, Made::Color);
+        e.width = dims[0];
+        e.height = dims[1];
+        e.aspect = aspect;
+        e.image = vk::Image::from_raw(2);
+        let id = images.sparse.next_id();
+        e.sparse = Some(id);
+        let mask = units::LevelMask::of_planes(&parts, 1, 1, &fs, &extra);
+        images.sparse.insert(id, SparseRecord {
+            image: e.image, fs, block_bytes: 65536, memory_type_bits: 1, levels: 1, layers: 1, compressed: false, block_mode: record_block_mode,
+            geom: bindcheck::levels_of_image(dims, 1, false), mask, units: parts, extra,
+            stencil: stencil.map(Box::new), view: None,
+        });
+        images.sparse.pending = Some(Arc::new(PendingMaps::default()));
+        images.surf_insert(V, e);
+        (images, id)
+    }
+
+    fn no_log() -> Log {
+        Log { now: Cell::new(1), events: RefCell::new(Vec::new()), lost: Cell::new(false), reads: Cell::new(0) }
+    }
+
+    /// A volume of 2 x 2 x 2 thick blocks: its block units carry their z coordinate, and a tile of z block 1 lies after every tile of z block 0.
+    #[test]
+    fn the_tiles_of_a_volume_are_placed_by_their_own_slab() {
+        let layout = NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: 9, format: 14, width: 64, height: 64, levels: 1, slices: 64, linear_pitch: None }).unwrap();
+        let fs = FormatSparse { granularity: [32, 32, 32], flags: vk::SparseImageFormatFlags::empty(), first_tail_lod: 1, tail_size: 0, tail_offset: 0, tail_stride: 0 };
+        assert!(units::block_mode(&layout, &fs));
+        let parts = units::units_of(&layout, V, 1, 1, &[], &fs).unwrap();
+        assert_eq!(parts.len(), 8);
+        let bytes = |part| unit_extent(&layout, V, 1, &fs, part).unwrap();
+        let tile = |bx, by, slab| Part::Unit(Unit { layer: 0, level: 0, block: Some((bx, by)), slab });
+        assert_eq!(bytes(tile(0, 0, 0)).0, V);
+        assert!(bytes(tile(1, 1, 0)).1 <= bytes(tile(0, 0, 1)).0, "slab 0 ends before slab 1 starts");
+        // Each tile has its bytes whatever the record's flag says: with the layout's flag every bound tile is bound and a non-resident one is unbound;
+        // with the other flag the record places no tile, so a resident one is unbound (`unit_unplaced`) and a non-resident one is the same answer as before.
+        for flag in [true, false] {
+            let mut parts = parts.clone();
+            let (images, id) = lone(&layout, vk::ImageAspectFlags::COLOR, fs, [64, 64, 64], parts.clone(), None, units::Aspects::default(), flag);
+            let held = &images.active.surfaces[&V];
+            let log = no_log();
+            for (part, _) in &parts {
+                let (lo, hi) = bytes(*part);
+                let want = if flag { Ok(None) } else { Ok(Some("unit_unplaced")) };
+                assert_eq!(images.sparse_bound_case(held, lone_region(held.image, vk::ImageAspectFlags::COLOR, (lo, hi)), &log), want, "flag {flag} {part:?}");
+            }
+            parts[5].1 = Residency::NonResident;
+            let want = bytes(parts[5].0);
+            let (images, _) = lone(&layout, vk::ImageAspectFlags::COLOR, fs, [64, 64, 64], parts, None, units::Aspects::default(), flag);
+            let held = &images.active.surfaces[&V];
+            assert_eq!(images.sparse_bound_case(held, lone_region(held.image, vk::ImageAspectFlags::COLOR, want), &log), Ok(Some("unit_not_resident")));
+            let _ = id;
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Shape {
+        Shared,
+        Split,
+        StencilOnly,
+        NoPlane,
+    }
+
+    const S: u64 = V + 0x100_0000;
+
+    fn stencil_plane() -> NativeLayout {
+        NativeLayout::for_game(&SurfaceDesc { sw_mode: 27, format: 1, width: 256, height: 256, levels: 1, slices: 1, linear_pitch: None }).unwrap()
+    }
+
+    /// A 256x256 depth and stencil image of each shape the device and the engine can give it: a shared entry (one block holds both planes), two
+    /// entries, the stencil aspect alone, and the made-up record with no stencil plane.
+    fn depth_stencil(shape: Shape, tweak: impl Fn(&Part) -> Residency) -> (std::mem::ManuallyDrop<NativeImages>, NativeLayout, NativeLayout, vk::ImageAspectFlags) {
+        use sparse::host::StencilGuest;
+        let depth = game(256, 256);
+        let st = stencil_plane();
+        let (fs, fs_s) = (fs_of(&depth), fs_of(&st));
+        let both = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+        let plane_geom = units::PlaneGeom {
+            aspect: vk::ImageAspectFlags::STENCIL.as_raw(), fs: fs_s, levels: bindcheck::levels_of_image([256, 256, 1], 1, false),
+            block_mode: units::block_mode(&st, &fs_s),
+        };
+        let stencil_in = |split| Some(units::StencilIn { layout: &st, base: S, split });
+        let (layout, aspect, fs_rec, mut parts, guest, extra) = match shape {
+            Shape::Shared => (depth.clone(), both, fs, units::units_of_planes(&depth, V, 1, 1, &[], &fs, stencil_in(None), None).unwrap(),
+                Some(StencilGuest { layout: st.clone(), base: S, split: None }), units::Aspects::default()),
+            Shape::Split => (depth.clone(), both, fs, units::units_of_planes(&depth, V, 1, 1, &[], &fs, stencil_in(Some(&fs_s)), None).unwrap(),
+                Some(StencilGuest { layout: st.clone(), base: S, split: Some(fs_s) }), units::Aspects { stencil: Some(plane_geom), meta: None }),
+            Shape::StencilOnly => (st.clone(), vk::ImageAspectFlags::STENCIL, fs_s, units::units_of_planes(&st, V, 1, 1, &[], &fs_s, None, None).unwrap(),
+                None, units::Aspects::default()),
+            Shape::NoPlane => (depth.clone(), both, fs, units::units_of_planes(&depth, V, 1, 1, &[], &fs, None, None).unwrap(),
+                None, units::Aspects::default()),
+        };
+        for (part, state) in parts.iter_mut() {
+            *state = tweak(part);
+        }
+        let block_mode = units::block_mode(&layout, &fs_rec);
+        let (images, _) = lone(&layout, aspect, fs_rec, [256, 256, 1], parts, guest, extra, block_mode);
+        (images, depth, st, aspect)
+    }
+
+    fn ask_aspect(images: &NativeImages, aspect: vk::ImageAspectFlags, bytes: (u64, u64)) -> Result<Option<&'static str>, &'static str> {
+        let held = &images.active.surfaces[&V];
+        images.sparse_bound_case(held, lone_region(held.image, aspect, bytes), &no_log())
+    }
+
+    const STENCIL: vk::ImageAspectFlags = vk::ImageAspectFlags::STENCIL;
+    const DEPTH: vk::ImageAspectFlags = vk::ImageAspectFlags::DEPTH;
+
+    /// A stencil read of a depth and stencil image under one shared entry is asked of the blocks of that entry over the stencil plane's own bytes.
+    #[test]
+    fn a_stencil_read_under_a_shared_entry_is_checked_over_the_stencil_plane() {
+        let stencil_all = (S, S + stencil_plane().slice_size);
+        let (images, depth, _, _) = depth_stencil(Shape::Shared, |_| Residency::Resident);
+        assert_eq!(ask_aspect(&images, STENCIL, stencil_all), Ok(None), "every block bound: the stencil plane is bound");
+        let first = units::guest_extent(&depth, V, 1, &fs_of(&depth), true, block(0, 0)).unwrap();
+        assert_eq!(ask_aspect(&images, DEPTH, first), Ok(None));
+        let unbound_block = |p: &Part| if *p == block(1, 0) { Residency::NonResident } else { Residency::Resident };
+        let (images, _, _, _) = depth_stencil(Shape::Shared, unbound_block);
+        assert_eq!(ask_aspect(&images, STENCIL, stencil_all), Ok(Some("unit_not_resident")), "a block of the shared entry holds stencil bytes too");
+        assert_eq!(ask_aspect(&images, DEPTH, first), Ok(None), "a depth read of a bound block is unchanged");
+    }
+
+    #[test]
+    fn a_stencil_read_under_an_entry_of_its_own_is_asked_of_the_stencil_parts_only() {
+        let stencil_all = (S, S + stencil_plane().slice_size);
+        let (images, depth, _, _) = depth_stencil(Shape::Split, |_| Residency::Resident);
+        assert_eq!(ask_aspect(&images, STENCIL, stencil_all), Ok(None));
+        let first = units::guest_extent(&depth, V, 1, &fs_of(&depth), true, block(0, 0)).unwrap();
+        // A depth part that is not bound does not make a stencil read unbound, and a stencil part that is not bound does not make a depth read so.
+        let (images, _, _, _) = depth_stencil(Shape::Split, |p| if matches!(p, Part::Unit(_)) { Residency::NonResident } else { Residency::Resident });
+        assert_eq!(ask_aspect(&images, STENCIL, stencil_all), Ok(None), "the depth blocks are not the stencil plane's");
+        assert_eq!(ask_aspect(&images, DEPTH, first), Ok(Some("unit_not_resident")));
+        let (images, _, _, _) = depth_stencil(Shape::Split, |p| if matches!(p, Part::Stencil(_)) { Residency::NonResident } else { Residency::Resident });
+        assert_eq!(ask_aspect(&images, STENCIL, stencil_all), Ok(Some("unit_not_resident")));
+        assert_eq!(ask_aspect(&images, DEPTH, first), Ok(None));
+    }
+
+    /// A stencil-only format has one entry, which is the stencil plane itself: its parts are the stencil bytes.
+    #[test]
+    fn a_stencil_only_image_is_read_over_its_own_parts() {
+        let all = (V, V + stencil_plane().slice_size);
+        let (images, _, _, _) = depth_stencil(Shape::StencilOnly, |_| Residency::Resident);
+        assert_eq!(ask_aspect(&images, STENCIL, all), Ok(None));
+        let (images, _, _, _) = depth_stencil(Shape::StencilOnly, |_| Residency::NonResident);
+        assert_eq!(ask_aspect(&images, STENCIL, all), Ok(Some("unit_not_resident")));
+    }
+
+    /// A depth and stencil record with no stencil plane is not one the engine makes (`stencil_input` refuses the image); the name stays for a record that
+    /// says so. A depth read of it is as for any image.
+    #[test]
+    fn a_depth_and_stencil_record_with_no_stencil_plane_names_the_stencil_read_only() {
+        let (images, depth, _, _) = depth_stencil(Shape::NoPlane, |_| Residency::Resident);
+        assert_eq!(ask_aspect(&images, STENCIL, (S, S + 0x100)), Ok(Some("stencil_plane_unknown")));
+        let first = units::guest_extent(&depth, V, 1, &fs_of(&depth), true, block(0, 0)).unwrap();
+        assert_eq!(ask_aspect(&images, DEPTH, first), Ok(None));
+    }
+
+    /// Every value of what `unit_may_meet` reads of a part and of the cell: level, layer, tail, slab, and the cell's own span.
+    #[test]
+    fn what_a_part_may_meet_is_its_level_layer_tail_and_never_its_slab() {
+        let layout = game(256, 256);
+        let fs = FormatSparse { first_tail_lod: 2, tail_size: 0x1000, ..fs_of(&layout) };
+        let shared = FormatSparse { flags: vk::SparseImageFormatFlags::SINGLE_MIPTAIL, ..fs };
+        let none = FormatSparse { tail_size: 0, ..fs };
+        let rec = rec_of(fs, 4, 4);
+        let cell = |lo, hi, first, count| Span { base: V, lo, hi, first, count };
+        // slab: any value of a unit of the cell's level and layer may meet it, and none of another level or layer does.
+        for slab in [0, 1, 7, u32::MAX] {
+            for stencil in [false, true] {
+                let u = Unit { layer: 1, level: 1, block: None, slab };
+                let part = if stencil { Part::Stencil(u) } else { Part::Unit(u) };
+                assert!(unit_may_meet(&rec, &fs, part, cell(1, 1, 1, 1)), "slab {slab} stencil {stencil}");
+                assert!(!unit_may_meet(&rec, &fs, part, cell(0, 0, 1, 1)));
+                assert!(!unit_may_meet(&rec, &fs, part, cell(1, 1, 0, 1)));
+            }
+        }
+        // layer: the first, the last and past the last of the cell's layers; a count whose end overflows saturates and does not wrap.
+        let unit = |layer| Part::Unit(Unit { layer, level: 0, block: None, slab: 0 });
+        assert!(unit_may_meet(&rec, &fs, unit(2), cell(0, 0, 2, 3)));
+        assert!(unit_may_meet(&rec, &fs, unit(4), cell(0, 0, 2, 3)));
+        assert!(!unit_may_meet(&rec, &fs, unit(5), cell(0, 0, 2, 3)));
+        assert!(!unit_may_meet(&rec, &fs, unit(1), cell(0, 0, 2, 3)));
+        assert!(unit_may_meet(&rec, &fs, unit(u32::MAX - 1), cell(0, 0, u32::MAX - 3, u32::MAX)));
+        // level: a level span of the cell, its edges both ways.
+        let at = |level| Part::Unit(Unit { layer: 0, level, block: None, slab: 0 });
+        assert!(unit_may_meet(&rec, &fs, at(1), cell(1, 3, 0, 1)) && unit_may_meet(&rec, &fs, at(3), cell(1, 3, 0, 1)));
+        assert!(!unit_may_meet(&rec, &fs, at(0), cell(1, 3, 0, 1)) && !unit_may_meet(&rec, &fs, at(4), cell(1, 3, 0, 1)));
+        // tail: the tail's levels from `first_tail_lod`, own layer or every layer; no tail when the device reports none; stencil tail like a tail.
+        let tail = |layer| Part::Tail(sparse::Tail { layer });
+        assert!(unit_may_meet(&rec, &fs, tail(0), cell(0, 2, 0, 1)) && unit_may_meet(&rec, &fs, tail(0), cell(3, 3, 0, 1)));
+        assert!(!unit_may_meet(&rec, &fs, tail(0), cell(0, 1, 0, 1)));
+        assert!(!unit_may_meet(&rec, &fs, tail(1), cell(2, 2, 0, 1)) && unit_may_meet(&rec, &shared, tail(1), cell(2, 2, 0, 1)));
+        assert!(!unit_may_meet(&rec, &none, tail(0), cell(0, 3, 0, 4)), "no tail: levels hold everything");
+        assert!(unit_may_meet(&rec, &fs, Part::StencilTail(sparse::Tail { layer: 0 }), cell(2, 3, 0, 1)));
         assert!(!unit_may_meet(&rec, &fs, Part::Meta(sparse::Tail { layer: 0 }), cell(0, 3, 0, 4)));
     }
 

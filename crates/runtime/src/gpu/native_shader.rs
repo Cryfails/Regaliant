@@ -3,13 +3,50 @@
 
 use crate::gpu::native_frame::resource::{DeviceProfile, PreparedShader, ShaderPreparation};
 use crate::gpu::spirv_code;
-use rdna::analysis::Plan;
-use rdna::native_lowering::{self, Refusal};
+use rdna::analysis::{Plan, ScalarLoad};
+use rdna::native_lowering::{self, CommandInputs, ImageAccessGuard, Refusal};
 use rdna::translate::{self, BindingKind, Spec, Stage};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 pub(crate) struct NativeShaderPreparation;
+
+/// An executable and the proof required to switch to its smaller binding plan.
+pub(crate) struct PreparedConditionalShader {
+    pub code: Arc<[rdna::Inst]>,
+    pub shader: Arc<PreparedShader>,
+    pub guard: ImageAccessGuard,
+}
+
+/// Adapts a dispatch's register snapshot and ordered resource evidence.
+/// An unresolved load, stale version or unproved view returns None. The
+/// callbacks must keep any successful proof pinned through issue.
+pub(crate) struct DispatchInputEvidence<'a> {
+    pub user: &'a [u32],
+    pub plan: &'a Plan,
+    pub scalar: &'a dyn Fn(&ScalarLoad, u32) -> Option<u32>,
+    pub image: &'a dyn Fn(u32, usize, u32) -> Option<u32>,
+}
+
+impl CommandInputs for DispatchInputEvidence<'_> {
+    fn user_word(&self, word: u16) -> Option<u32> {
+        self.user.get(usize::from(word)).copied()
+    }
+
+    fn scalar_word(&self, load: usize, word: u32) -> Option<u32> {
+        let load = self.plan.loads.get(load)?;
+        (word < load.dwords)
+            .then(|| (self.scalar)(load, word))
+            .flatten()
+    }
+
+    fn uniform_image_load(&self, pc: u32, resource: usize, component: u32) -> Option<u32> {
+        if self.plan.inst_res.get(&pc) != Some(&(resource, None)) {
+            return None;
+        }
+        (self.image)(pc, resource, component)
+    }
+}
 
 pub(crate) fn hash_words(words: &[u32]) -> u64 {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -30,9 +67,7 @@ impl ShaderPreparation for NativeShaderPreparation {
 }
 
 impl NativeShaderPreparation {
-    /// Select a command-specific shader form before requesting the ordinary
-    /// form's images. Use only facts pinned to this command. A cache hit for
-    /// the resulting shader still requires a fresh proof for the new command.
+    /// Prepare a command-specific form off the frame thread.
     pub(crate) fn prepare_for_command(
         profile: &DeviceProfile,
         program: &[rdna::Inst],
@@ -40,12 +75,28 @@ impl NativeShaderPreparation {
         spec: &Spec,
         inputs: &impl native_lowering::CommandInputs,
     ) -> Result<Option<Arc<PreparedShader>>, Refusal> {
-        let Some((program, plan, spec)) =
-            native_lowering::specialize_image_accesses(program, plan, spec, inputs)
+        Self::prepare_conditional(profile, program, plan, spec, inputs)
+            .map(|variant| variant.map(|variant| variant.shader))
+    }
+
+    pub(crate) fn prepare_conditional(
+        profile: &DeviceProfile,
+        program: &[rdna::Inst],
+        plan: &Plan,
+        spec: &Spec,
+        inputs: &(impl CommandInputs + ?Sized),
+    ) -> Result<Option<PreparedConditionalShader>, Refusal> {
+        let Some(variant) = native_lowering::prove_image_accesses(program, plan, spec, inputs)
         else {
             return Ok(None);
         };
-        Self::prepare_decoded(profile, &program, Arc::new(plan), spec).map(Some)
+        let shader =
+            Self::prepare_decoded(profile, &variant.code, Arc::new(variant.plan), variant.spec)?;
+        Ok(Some(PreparedConditionalShader {
+            code: variant.code.into(),
+            shader,
+            guard: variant.guard,
+        }))
     }
 
     /// Prepare a known executable extent. The caller owns its header or

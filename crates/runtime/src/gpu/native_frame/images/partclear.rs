@@ -142,8 +142,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let plan = plan_partial(&pieces, &m, &geometry, t, proven_clear_words(regs, slot, t.format, words)).map_err(PartialClearError::Unproved)?;
         let word0 = 0x28C8C + 0x3C * slot;
         let needs_clear = plan.iter().any(|p| p.clear.is_some());
-        // A render pass and vkCmdClearAttachments require a graphics pool. A live compute queue uses a graphics side batch.
-        if needs_clear && !io.rec.graphics_work_offered() {
+        // A render pass and vkCmdClearAttachments require a graphics pool. A live compute queue uses a graphics side batch. Where none is offered the rectangles are
+        // written by buffer-to-image copies of the packed clear colour (`stage_clear_copies`, unit N20-DC3): `vkCmdCopyBufferToImage` runs on a compute or transfer queue.
+        // A multisample image has no such copy (VUID-vkCmdCopyBufferToImage-dstImage-07973): that case keeps the named refusal.
+        let by_copy = needs_clear && !io.rec.graphics_work_offered();
+        if by_copy && self.active.surfaces.get(&t.base).is_none_or(|e| e.samples > 1) {
             return Err(PartialClearError::Recording(COLOR_CLEAR_QUEUE));
         }
         // The fill is a recorded guest buffer producer, as for the whole fill's clear: the recorder attaches its submission dependency before the clear.
@@ -164,7 +167,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let (image, aspect);
         {
             let e = self.active.surfaces.get_mut(&t.base).expect("held colour target");
-            for piece in &plan {
+            for piece in plan.iter().filter(|_| !by_copy) {
                 let Some(clear) = &piece.clear else { continue };
                 let mut last = None;
                 for r in &clear.rects {
@@ -183,7 +186,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let e = &self.active.surfaces[&t.base];
             (e.width, e.height)
         };
-        if needs_clear {
+        if by_copy {
+            // Packed first (nothing is changed unless every rectangle can be staged), then the fill's currency, then the copies.
+            let format = self.active.surfaces[&t.base].format;
+            let jobs = self.stage_clear_copies(format, &plan).map_err(PartialClearError::Recording)?;
+            if matches!(m.kind, MetaKind::Dcc { .. }) {
+                self.refresh_carried_meta();
+                self.stale_carried_meta(lo, hi).map_err(PartialClearError::Recording)?;
+                self.stale_held_meta(t.base).map_err(PartialClearError::Recording)?;
+            }
+            record_clear_copies(io, image, aspect, jobs).map_err(PartialClearError::Recording)?;
+        } else if needs_clear {
             graphics_scoped(&mut *io.rec, |rec| {
                 record_partial_clears(rec, image, aspect, (width, height), &plan, &views, || {
                     if matches!(m.kind, MetaKind::Dcc { .. }) {
@@ -236,6 +249,241 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(())
     }
 }
+
+/// The most bytes of one staging buffer of the clear copies: a rectangle larger than this is copied in bands of rows (`copy_bands`), every band reading the same colour pattern.
+const CLEAR_STAGE_CAP: u64 = 1 << 20;
+
+/// The bands a `w` by `h` rectangle of `texel`-byte texels is copied in so the pattern buffer stays within `cap` bytes: (first row, rows) for each, one row at least. Pure.
+pub(in crate::gpu::native_frame::images) fn copy_bands(w: u32, h: u32, texel: u32, cap: u64) -> Vec<(u32, u32)> {
+    if w == 0 || h == 0 || texel == 0 {
+        return Vec::new();
+    }
+    let row = u64::from(w) * u64::from(texel);
+    let rows = (cap / row).clamp(1, u64::from(h)) as u32;
+    (0..h).step_by(rows as usize).map(|y| (y, rows.min(h - y))).collect()
+}
+
+/// The staged copies of a partial fill's clear: for each clearing piece one host buffer of its packed colour and the copy regions that write each rectangle from it.
+pub(in crate::gpu::native_frame::images) type ClearCopies = Vec<(vk::Buffer, Vec<vk::BufferImageCopy>)>;
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    /// Unit N20-DC3 (the COLOR_CLEAR_QUEUE route): packs each clearing piece's colour as the texels of `format` (`pack_clear`: the bytes a clear of that value leaves, Vulkan
+    /// Fundamental Types, numeric conversions) into a host buffer filled with it, and builds the regions that copy it into each rectangle (one region for each band of rows,
+    /// `copy_bands`). A format `pack_clear` has no layout for is refused by name; nothing is recorded here. Cost: one host buffer (at most 1 MiB, held until the frame's submit
+    /// completes) for each clearing piece, one region for each rectangle band.
+    fn stage_clear_copies(&mut self, format: vk::Format, plan: &[PartialPiece]) -> Result<ClearCopies, &'static str> {
+        let c = self.device();
+        let mut jobs: ClearCopies = Vec::new();
+        for piece in plan {
+            let Some(clear) = &piece.clear else { continue };
+            let texel = pack_clear(format, &clear.value)?;
+            let t = texel.len() as u64;
+            let mut size = 0u64;
+            let mut regions = Vec::new();
+            for r in &clear.rects {
+                for (y, rows) in copy_bands(r.w, r.h, texel.len() as u32, CLEAR_STAGE_CAP) {
+                    size = size.max(u64::from(r.w) * u64::from(rows) * t);
+                    regions.push(vk::BufferImageCopy::default().buffer_offset(0).buffer_row_length(0).buffer_image_height(0)
+                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: r.layer, layer_count: 1 })
+                        .image_offset(vk::Offset3D { x: r.x as i32, y: (r.y + y) as i32, z: 0 })
+                        .image_extent(vk::Extent3D { width: r.w, height: rows, depth: 1 }));
+                }
+            }
+            if size == 0 {
+                continue;
+            }
+            let (buffer, memory, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+                crate::warn!("native images: colour clear staging {size} bytes: {e}");
+                name::IMAGE_UPLOAD
+            })?;
+            // SAFETY: the buffer is `size` bytes of mapped host memory just made, written once here before any copy reads it.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, size as usize) };
+            for chunk in bytes.chunks_exact_mut(texel.len()) {
+                chunk.copy_from_slice(&texel);
+            }
+            self.hold(memstat::Kind::Upload, buffer, memory, size);
+            jobs.push((buffer, regions));
+        }
+        Ok(jobs)
+    }
+}
+
+/// Records the staged clear copies into the colour image: one `TransferDst` use of the image, then each piece's regions from its buffer (Vulkan, `vkCmdCopyBufferToImage`: a
+/// graphics, compute or transfer queue; the rest of the image is untouched). The recorder's failure or a null command is `COLOR_CLEAR_CHANGED`.
+pub(in crate::gpu::native_frame::images) fn record_clear_copies(io: &mut Io<'_>, image: vk::Image, aspect: vk::ImageAspectFlags, jobs: ClearCopies) -> Result<(), &'static str> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    io.rec.image_use(image, aspect, Use::TransferDst);
+    let cmd = io.rec.cmd();
+    if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(COLOR_CLEAR_CHANGED)) {
+        return Err(why);
+    }
+    let d = &ctx().device;
+    for (buffer, regions) in &jobs {
+        unsafe { d.cmd_copy_buffer_to_image(cmd, *buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, regions) };
+    }
+    Ok(())
+}
+
+/// How a channel of a clear colour is stored: its place in the clear value (R 0, G 1, B 2, A 3) and its width in bits.
+type Field = (usize, u32);
+
+/// The fields of a packed format, lowest bits first (Vulkan Formats: a packed format lists its components from the most significant bit down), or None for a format
+/// stored as one field after another in memory order (`array_fields`).
+fn packed_fields(format: vk::Format) -> Option<Vec<Field>> {
+    use vk::Format as F;
+    const R: usize = 0;
+    const G: usize = 1;
+    const B: usize = 2;
+    const A: usize = 3;
+    Some(match format {
+        F::A2B10G10R10_UNORM_PACK32 | F::A2B10G10R10_SNORM_PACK32 | F::A2B10G10R10_UINT_PACK32 | F::A2B10G10R10_SINT_PACK32 => vec![(R, 10), (G, 10), (B, 10), (A, 2)],
+        F::A2R10G10B10_UNORM_PACK32 | F::A2R10G10B10_SNORM_PACK32 | F::A2R10G10B10_UINT_PACK32 | F::A2R10G10B10_SINT_PACK32 => vec![(B, 10), (G, 10), (R, 10), (A, 2)],
+        F::B10G11R11_UFLOAT_PACK32 => vec![(R, 11), (G, 11), (B, 10)],
+        F::R5G6B5_UNORM_PACK16 => vec![(B, 5), (G, 6), (R, 5)],
+        F::B5G6R5_UNORM_PACK16 => vec![(R, 5), (G, 6), (B, 5)],
+        F::R5G5B5A1_UNORM_PACK16 => vec![(A, 1), (B, 5), (G, 5), (R, 5)],
+        F::B5G5R5A1_UNORM_PACK16 => vec![(A, 1), (R, 5), (G, 5), (B, 5)],
+        F::A1R5G5B5_UNORM_PACK16 => vec![(B, 5), (G, 5), (R, 5), (A, 1)],
+        F::A1B5G5R5_UNORM_PACK16_KHR => vec![(R, 5), (G, 5), (B, 5), (A, 1)],
+        F::A4B4G4R4_UNORM_PACK16 => vec![(R, 4), (G, 4), (B, 4), (A, 4)],
+        F::A4R4G4B4_UNORM_PACK16 => vec![(B, 4), (G, 4), (R, 4), (A, 4)],
+        F::R4G4B4A4_UNORM_PACK16 => vec![(A, 4), (B, 4), (G, 4), (R, 4)],
+        F::B4G4R4A4_UNORM_PACK16 => vec![(A, 4), (R, 4), (G, 4), (B, 4)],
+        F::R4G4_UNORM_PACK8 => vec![(G, 4), (R, 4)],
+        _ => return None,
+    })
+}
+
+/// The fields of a format stored channel after channel in memory order: `channels` fields of the texel's size divided by the channel count (8, 16 or 32 bits), R G B A, or
+/// B G R A for the BGRA formats. None for a format that is no such array (compressed, a depth or planar format, or a packed one).
+fn array_fields(format: vk::Format, channels: usize, bytes: u32) -> Option<Vec<Field>> {
+    use vk::Format as F;
+    if channels == 0 || channels > 4 || bytes == 0 || (bytes * 8) % channels as u32 != 0 {
+        return None;
+    }
+    let bits = bytes * 8 / channels as u32;
+    if !matches!(bits, 8 | 16 | 32) {
+        return None;
+    }
+    let order: [usize; 4] = if matches!(format, F::B8G8R8A8_UNORM | F::B8G8R8A8_SNORM | F::B8G8R8A8_USCALED | F::B8G8R8A8_SSCALED | F::B8G8R8A8_UINT | F::B8G8R8A8_SINT | F::B8G8R8A8_SRGB) {
+        [2, 1, 0, 3]
+    } else {
+        [0, 1, 2, 3]
+    };
+    Some(order[..channels].iter().map(|&c| (c, bits)).collect())
+}
+
+/// `v` as a float of a 5-bit exponent and `mant` mantissa bits (bias 15): a 16-bit half (`signed`, 10 bits) or the unsigned 11 and 10 bit floats of B10G11R11 (6 and 5 bits;
+/// Vulkan Fundamental Types, "Unsigned 11-Bit Floating-Point Numbers"/"10-Bit"). Rounds to nearest even; a half overflows to infinity, the unsigned forms saturate at their
+/// largest finite value; a negative value of an unsigned form is 0; a NaN is a quiet NaN. Pure.
+fn small_float(v: f32, mant: u32, signed: bool) -> u32 {
+    let sign = u32::from(signed && v.is_sign_negative());
+    let sign_bit = sign << (mant + 5);
+    if v.is_nan() {
+        return sign_bit | (0x1F << mant) | (1 << (mant - 1));
+    }
+    if !signed && v.is_sign_negative() {
+        return 0;
+    }
+    let a = v.abs();
+    let max_finite = (0x1E << mant) | ((1 << mant) - 1);
+    if a.is_infinite() {
+        return if signed { sign_bit | (0x1F << mant) } else { max_finite };
+    }
+    // Below the smallest normal (2^-14): the subnormals, a multiple of 2^-(14 + mant).
+    if a < 6.103_515_6e-5 {
+        let m = (a * (1u64 << (14 + mant)) as f32).round_ties_even() as u32;
+        return sign_bit | m;
+    }
+    let bits = a.to_bits();
+    let mut e = ((bits >> 23) & 0xFF) as i32 - 127;
+    let frac = bits & 0x7F_FFFF;
+    let shift = 23 - mant;
+    let mut m = frac >> shift;
+    let rem = frac & ((1 << shift) - 1);
+    let half = 1 << (shift - 1);
+    if rem > half || (rem == half && m & 1 == 1) {
+        m += 1;
+    }
+    if m == 1 << mant {
+        m = 0;
+        e += 1;
+    }
+    let exp = e + 15;
+    if exp >= 31 {
+        return if signed { sign_bit | (0x1F << mant) } else { max_finite };
+    }
+    sign_bit | ((exp as u32) << mant) | m
+}
+
+/// The sRGB encoding of a linear value (Vulkan Fundamental Types, "sRGB Transfer Functions"): the piecewise transfer function, on [0, 1].
+fn srgb_encode(c: f32) -> f32 {
+    let c = if c.is_nan() { 0.0 } else { c.clamp(0.0, 1.0) };
+    if c <= 0.003_130_8 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// One field of a texel: the clear colour's component `c` stored in `bits` bits as the number kind `kind` of the format says (Vulkan Fundamental Types: unorm and snorm
+/// round to nearest, an integer clamps into the field, a float is the format's float; `srgb`: the encoded colour channels, alpha stays linear unorm).
+fn encode_field(kind: rdna::format::Num, srgb: bool, value: &vk::ClearColorValue, c: usize, bits: u32) -> Result<u64, &'static str> {
+    use rdna::format::Num;
+    let mask = if bits >= 32 { u64::from(u32::MAX) } else { (1u64 << bits) - 1 };
+    // SAFETY: a `ClearColorValue` is four 32-bit values; each member reads the same bytes as that number kind.
+    let (f, u, i) = unsafe { (value.float32[c], value.uint32[c], value.int32[c]) };
+    Ok(match kind {
+        Num::Unorm => (f64::from(if f.is_nan() { 0.0 } else { f.clamp(0.0, 1.0) }) * mask as f64).round() as u64 & mask,
+        Num::Srgb => {
+            let v = if c == 3 { f } else { srgb_encode(f) };
+            (f64::from(if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }) * mask as f64).round() as u64 & mask
+        }
+        Num::Snorm => {
+            let top = ((1u64 << (bits - 1)) - 1) as f64;
+            ((f64::from(if f.is_nan() { 0.0 } else { f.clamp(-1.0, 1.0) }) * top).round() as i64 as u64) & mask
+        }
+        Num::Uint => u64::from(u).min(mask),
+        Num::Sint => {
+            let (lo, hi) = (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1);
+            (i64::from(i).clamp(lo, hi) as u64) & mask
+        }
+        Num::Float => match bits {
+            32 => u64::from(f.to_bits()),
+            16 => u64::from(small_float(f, 10, true)),
+            11 => u64::from(small_float(f, 6, false)),
+            10 => u64::from(small_float(f, 5, false)),
+            _ => return Err(COLOR_CLEAR_UNPACKED),
+        },
+        Num::Uscaled | Num::Sscaled => return Err(COLOR_CLEAR_UNPACKED),
+    } & mask)
+}
+
+/// The bytes of one texel of `format` that a clear to `value` leaves (the texel pattern the clear copies repeat). Every colour format of the engine's colour-target table
+/// has a layout here (the array formats of 8, 16 and 32 bit channels, the BGRA formats, A2B10G10R10 and A2R10G10B10, B10G11R11, the 16 and 8 bit packed formats); a
+/// format with none (the shared-exponent E5B9G9R9, a compressed or scaled format, a depth format) is `COLOR_CLEAR_UNPACKED`. Pure.
+pub(in crate::gpu::native_frame::images) fn pack_clear(format: vk::Format, value: &vk::ClearColorValue) -> Result<Vec<u8>, &'static str> {
+    let color = format_table::color(format).filter(|c| !c.compressed()).ok_or(COLOR_CLEAR_UNPACKED)?;
+    let srgb = color.kind == rdna::format::Num::Srgb;
+    let bytes = color.block.bytes as usize;
+    if let Some(fields) = packed_fields(format) {
+        let mut word = 0u64;
+        let mut at = 0;
+        for (c, bits) in fields {
+            word |= encode_field(color.kind, srgb, value, c, bits)? << at;
+            at += bits;
+        }
+        return Ok(word.to_le_bytes()[..bytes].to_vec());
+    }
+    let fields = array_fields(format, usize::from(color.channels), color.block.bytes).ok_or(COLOR_CLEAR_UNPACKED)?;
+    let mut out = Vec::with_capacity(bytes);
+    for (c, bits) in fields {
+        let v = encode_field(color.kind, srgb, value, c, bits)?;
+        out.extend_from_slice(&v.to_le_bytes()[..(bits / 8) as usize]);
+    }
+    Ok(out)
+}
+
+/// The format has no packed-texel layout in `pack_clear`: the copy route cannot write its clear colour (the graphics route clears it by the device's own conversion).
+pub(in crate::gpu::native_frame::images) const COLOR_CLEAR_UNPACKED: &str = "color_clear_format_unpacked";
 
 /// The partial fill's clears of `plan`, recorded inside the caller's `graphics_scoped` scope: `graphics_work` opens the side batch of a live compute queue
 /// before the image is used (nothing of the fill was recorded before it). A graphics queue and a replay recorder: the same calls, in the same order.
@@ -499,5 +747,132 @@ mod tests {
         // and gather 2 of 8; the other 3 change nothing.
         let tiles = u64::from(t.width / 8) * u64::from(t.height / 8);
         assert_eq!(pixels(&clear.rects) + pixels(gather), tiles * 5 / 8 * 64);
+    }
+}
+
+/// Unit N20-DC3: the packed clear colour of the COLOR_CLEAR_QUEUE route, and its bands.
+#[cfg(test)]
+mod clear_copy_tests {
+    use super::*;
+    use vk::Format as F;
+
+    fn float(v: [f32; 4]) -> vk::ClearColorValue {
+        vk::ClearColorValue { float32: v }
+    }
+    fn uint(v: [u32; 4]) -> vk::ClearColorValue {
+        vk::ClearColorValue { uint32: v }
+    }
+    fn sint(v: [i32; 4]) -> vk::ClearColorValue {
+        vk::ClearColorValue { int32: v }
+    }
+
+    /// The array formats: unorm and snorm round to nearest, the BGRA formats store blue first, integers clamp into the field, 16 and 32 bit floats are the format's floats, an
+    /// sRGB colour is encoded (alpha stays linear). Each is the bytes in memory order.
+    #[test]
+    fn the_array_formats_pack_in_memory_order() {
+        assert_eq!(pack_clear(F::R8G8B8A8_UNORM, &float([1.0, 0.0, 0.5, 1.0])).unwrap()[..2], [255, 0]);
+        let half = pack_clear(F::R8G8B8A8_UNORM, &float([1.0, 0.0, 0.5, 1.0])).unwrap()[2];
+        assert!(half == 127 || half == 128, "0.5 rounds to a neighbour: {half}");
+        assert_eq!(pack_clear(F::B8G8R8A8_UNORM, &float([1.0, 0.0, 0.0, 1.0])).unwrap(), vec![0, 0, 255, 255]);
+        assert_eq!(pack_clear(F::R8_UNORM, &float([2.0, 0.0, 0.0, 0.0])).unwrap(), vec![255], "out of range clamps");
+        assert_eq!(pack_clear(F::R8_UNORM, &float([f32::NAN, 0.0, 0.0, 0.0])).unwrap(), vec![0]);
+        assert_eq!(pack_clear(F::R8G8_SNORM, &float([-1.0, 1.0, 0.0, 0.0])).unwrap(), vec![0x81, 0x7F]);
+        assert_eq!(pack_clear(F::R16G16_UNORM, &float([1.0, 0.0, 0.0, 0.0])).unwrap(), vec![0xFF, 0xFF, 0, 0]);
+        assert_eq!(pack_clear(F::R8G8B8A8_UINT, &uint([1, 300, 7, 255])).unwrap(), vec![1, 255, 7, 255], "an integer clamps into the field");
+        assert_eq!(pack_clear(F::R8_SINT, &sint([-200, 0, 0, 0])).unwrap(), vec![0x80]);
+        assert_eq!(pack_clear(F::R16_SINT, &sint([-2, 0, 0, 0])).unwrap(), vec![0xFE, 0xFF]);
+        assert_eq!(pack_clear(F::R32_UINT, &uint([0xDEAD_BEEF, 0, 0, 0])).unwrap(), 0xDEAD_BEEFu32.to_le_bytes().to_vec());
+        assert_eq!(pack_clear(F::R32_SFLOAT, &float([1.5, 0.0, 0.0, 0.0])).unwrap(), 1.5f32.to_le_bytes().to_vec());
+        assert_eq!(pack_clear(F::R16_SFLOAT, &float([1.0, 0.0, 0.0, 0.0])).unwrap(), vec![0x00, 0x3C]);
+        let wide = pack_clear(F::R32G32B32A32_SFLOAT, &float([1.0, 2.0, 3.0, 4.0])).unwrap();
+        assert_eq!(wide.len(), 16);
+        assert_eq!(&wide[12..], 4.0f32.to_le_bytes());
+        // sRGB: linear 0.5 is 188 (0.735357 of 255), alpha 0.5 stays 127 or 128.
+        let s = pack_clear(F::R8G8B8A8_SRGB, &float([0.5, 0.0, 1.0, 0.5])).unwrap();
+        assert_eq!((s[0], s[1], s[2]), (188, 0, 255));
+        assert!(s[3] == 127 || s[3] == 128);
+        assert_eq!(pack_clear(F::B8G8R8A8_SRGB, &float([0.0, 0.0, 1.0, 1.0])).unwrap(), vec![255, 0, 0, 255]);
+    }
+
+    /// The packed formats list their fields from the lowest bit up in the order `packed_fields` gives, in one little-endian word of the texel's size.
+    #[test]
+    fn the_packed_formats_pack_fields_from_the_lowest_bit() {
+        // A2B10G10R10: R is the low ten bits, A the top two.
+        let w = |v: Vec<u8>| u32::from_le_bytes(v.try_into().unwrap());
+        assert_eq!(w(pack_clear(F::A2B10G10R10_UNORM_PACK32, &float([1.0, 0.0, 0.0, 1.0])).unwrap()), 0xC000_03FF);
+        assert_eq!(w(pack_clear(F::A2B10G10R10_UINT_PACK32, &uint([5, 6, 7, 9])).unwrap()), (3 << 30) | (7 << 20) | (6 << 10) | 5, "the alpha clamps to its two bits");
+        assert_eq!(w(pack_clear(F::A2R10G10B10_UNORM_PACK32, &float([1.0, 0.0, 0.0, 0.0])).unwrap()), 0x3FF << 20);
+        // B10G11R11 of (1, 1, 1): exponent 15, no mantissa (R and G: 15 << 6, B: 15 << 5).
+        assert_eq!(w(pack_clear(F::B10G11R11_UFLOAT_PACK32, &float([1.0, 1.0, 1.0, 0.0])).unwrap()), (15 << 6) | ((15 << 6) << 11) | ((15 << 5) << 22));
+        assert_eq!(w(pack_clear(F::B10G11R11_UFLOAT_PACK32, &float([-1.0, 0.0, 0.0, 0.0])).unwrap()), 0, "a negative unsigned float is 0");
+        // 16 bit: R5G6B5 holds red in the top five bits; A4B4G4R4 holds alpha in the top four.
+        let h = |v: Vec<u8>| u16::from_le_bytes(v.try_into().unwrap());
+        assert_eq!(h(pack_clear(F::R5G6B5_UNORM_PACK16, &float([1.0, 0.0, 0.0, 0.0])).unwrap()), 0xF800);
+        assert_eq!(h(pack_clear(F::B5G6R5_UNORM_PACK16, &float([1.0, 0.0, 0.0, 0.0])).unwrap()), 0x001F);
+        assert_eq!(h(pack_clear(F::A4B4G4R4_UNORM_PACK16, &float([0.0, 0.0, 0.0, 1.0])).unwrap()), 0xF000);
+        assert_eq!(h(pack_clear(F::R5G5B5A1_UNORM_PACK16, &float([0.0, 0.0, 0.0, 1.0])).unwrap()), 0x0001);
+        assert_eq!(pack_clear(F::R4G4_UNORM_PACK8, &float([1.0, 0.0, 0.0, 0.0])).unwrap(), vec![0xF0], "R is the high nibble");
+    }
+
+    /// The small floats: half precision values of the format's own table, rounding to nearest even, overflow to infinity for a half and saturation for the unsigned forms,
+    /// the subnormals, signed zero.
+    #[test]
+    fn the_small_floats_convert_as_the_formats_define() {
+        for (v, bits) in [(1.0f32, 0x3C00u32), (0.5, 0x3800), (-2.0, 0xC000), (65504.0, 0x7BFF), (65536.0, 0x7C00), (f32::INFINITY, 0x7C00), (f32::NEG_INFINITY, 0xFC00),
+            (5.960_464_5e-8, 0x0001), (6.103_515_6e-5, 0x0400), (0.0, 0), (-0.0, 0x8000), (1.000_976_6, 0x3C01), (1.000_488_3, 0x3C00), (1.001_464_8, 0x3C02)] {
+            assert_eq!(small_float(v, 10, true), bits, "{v}");
+        }
+        assert_eq!(small_float(f32::NAN, 10, true) & 0x7C00, 0x7C00);
+        assert_ne!(small_float(f32::NAN, 10, true) & 0x3FF, 0);
+        // Unsigned: R11 and B10.
+        assert_eq!(small_float(1.0, 6, false), 15 << 6);
+        assert_eq!(small_float(1.0, 5, false), 15 << 5);
+        assert_eq!(small_float(-3.0, 6, false), 0);
+        assert_eq!(small_float(1e30, 6, false), (0x1E << 6) | 0x3F, "saturates at the largest finite value");
+        assert_eq!(small_float(f32::INFINITY, 5, false), (0x1E << 5) | 0x1F);
+    }
+
+    /// A format the packer has no layout for is named, never guessed: a shared exponent, a compressed, a scaled and a depth format. Must change nothing for the colour-target
+    /// table: every format `color_plan` can answer for a colour layout packs.
+    #[test]
+    fn a_format_without_a_layout_is_named_and_every_target_format_packs() {
+        for f in [F::E5B9G9R9_UFLOAT_PACK32, F::BC7_UNORM_BLOCK, F::R8_USCALED, F::D32_SFLOAT, F::UNDEFINED] {
+            assert_eq!(pack_clear(f, &float([0.0; 4])), Err(COLOR_CLEAR_UNPACKED), "{f:?}");
+        }
+        let mut met = 0;
+        for layout in 0..32u32 {
+            for kind in 0..8u32 {
+                for swap in 0..4u32 {
+                    let Ok(plan) = format_table::color_plan(layout, kind, swap) else { continue };
+                    if plan.format == F::E5B9G9R9_UFLOAT_PACK32 {
+                        continue;
+                    }
+                    met += 1;
+                    let value = vk::ClearColorValue { uint32: [1, 2, 3, 1] };
+                    let packed = pack_clear(plan.format, &value);
+                    let size = format_table::color(plan.format).map(|c| c.block.bytes as usize);
+                    assert_eq!(packed.as_ref().map(Vec::len).ok(), size, "{:?} (layout {layout} kind {kind} swap {swap})", plan.format);
+                }
+            }
+        }
+        assert!(met > 20, "the colour-target table is walked: {met}");
+    }
+
+    /// The bands of a rectangle: the rows are covered once, in order, no band is above the cap (a band is one row at least), and a rectangle that fits is one band. Must
+    /// change nothing: an empty rectangle has no band.
+    #[test]
+    fn a_rectangle_is_copied_in_bands_within_the_cap() {
+        assert_eq!(copy_bands(16, 16, 4, 1 << 20), vec![(0, 16)]);
+        let bands = copy_bands(3840, 512, 8, 1 << 20);
+        assert_eq!(bands.iter().map(|b| b.1).sum::<u32>(), 512);
+        assert!(bands.iter().all(|&(_, rows)| u64::from(rows) * 3840 * 8 <= 1 << 20));
+        let mut at = 0;
+        for (y, rows) in bands {
+            assert_eq!(y, at);
+            at += rows;
+        }
+        // A row above the cap is a band of one row each.
+        assert_eq!(copy_bands(1 << 20, 3, 4, 1 << 20), vec![(0, 1), (1, 1), (2, 1)]);
+        assert!(copy_bands(0, 4, 4, 1 << 20).is_empty() && copy_bands(4, 0, 4, 1 << 20).is_empty() && copy_bands(4, 4, 0, 1 << 20).is_empty());
     }
 }

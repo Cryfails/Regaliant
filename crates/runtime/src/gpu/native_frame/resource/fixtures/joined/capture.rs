@@ -16,6 +16,9 @@ use crate::gpu::native_frame::{
 
 use super::commands::{Buffer, Queues, Root, Submission};
 
+#[path = "initial.rs"]
+pub(super) mod initial;
+
 /// The trace writes each root after its indirect buffers, even when records on
 /// different queues interleave. A START belongs only to the queue that wrote it.
 pub(super) fn command_occurrences(records: Vec<Record>) -> Result<Queues, String> {
@@ -155,16 +158,16 @@ impl Case {
             .expect("joined fixture case")
     }
 
-    fn scene(self) -> &'static str {
+    fn recording(self) -> (&'static str, Option<&'static str>) {
         match self {
-            // The packet addresses in the cited census are from this save.
-            Self::Shadow | Self::Lighting | Self::Post => "title-5357289c",
-            Self::ShadowOneOne => "1-1-v1-0e11cdec",
-            Self::ShadowFourTwo | Self::Lifetime => "4-2-v6-0e11cdec",
-            Self::Pictures => "title-0e11cdec",
+            // The three census windows address this exact recording. A
+            // replacement must carry its own census and proof windows.
+            Self::Shadow | Self::Lighting | Self::Post => ("title-5357289c", Some(TITLE_CENSUS)),
+            Self::ShadowOneOne => ("1-1-v1-0e11cdec", None),
+            Self::ShadowFourTwo | Self::Lifetime => ("4-2-v6-0e11cdec", None),
+            Self::Pictures => ("title-0e11cdec", None),
             Self::Opening => unreachable!("opening has its own capture directory"),
-            // The CPU census names this frame's packet, not the -0e11cdec packet.
-            Self::Cpu => "1-1-v1-d7f2be2e",
+            Self::Cpu => ("1-1-v1-d7f2be2e", Some(CPU_CENSUS)),
         }
     }
 
@@ -207,6 +210,7 @@ pub(super) struct LifetimePackets {
 pub(super) struct Inputs {
     pub case: Case,
     pub save: Arc<Save>,
+    pub initial: initial::ContentsBeforeCapture,
     pub saves: PathBuf,
     pub perf: PathBuf,
     pub commands: Vec<Command>,
@@ -218,12 +222,13 @@ impl Inputs {
         let perf = saves
             .parent()
             .expect("per-run data above the capture directory");
-        let dir = if case == Case::Opening {
-            PathBuf::from(
+        let (dir, census) = if case == Case::Opening {
+            (PathBuf::from(
                 std::env::var_os("RPERF_JOINED_OPENING").expect("opening capture directory"),
-            )
+            ), None)
         } else {
-            saves.join(case.scene())
+            let (scene, census) = case.recording();
+            (saves.join(scene), census)
         };
         let save = Arc::new(Save::open(&dir).expect("open the genuine capture"));
         assert!(save.meta.frames > case.last());
@@ -233,19 +238,14 @@ impl Inputs {
                 "a later title capture cannot prove the opening"
             );
         }
-        let commands = match case {
-            Case::Shadow => census_window(perf, TITLE_CENSUS, &[529..=553]),
-            Case::Lighting => census_window(
-                perf,
-                TITLE_CENSUS,
-                &[529..=553, 571..=694, 1191..=1220, 1233..=3276],
-            ),
-            Case::Post => {
-                census_window(perf, TITLE_CENSUS, &[944..=1147, 3282..=3400, 3414..=3534])
-            }
-            Case::Cpu => census_window(perf, CPU_CENSUS, &[6460..=6464]),
-            _ => Vec::new(),
+        let windows: &[RangeInclusive<usize>] = match case {
+            Case::Shadow => &[529..=553],
+            Case::Lighting => &[529..=553, 571..=694, 1191..=1220, 1233..=3276],
+            Case::Post => &[944..=1147, 3282..=3400, 3414..=3534],
+            Case::Cpu => &[6460..=6464],
+            _ => &[],
         };
+        let commands = census.map_or_else(Vec::new, |path| census_window(perf, path, windows));
         let packets = save.records(case.last()).expect("frame command trace");
         for command in &commands {
             assert!(
@@ -284,6 +284,7 @@ impl Inputs {
         }
         Self {
             case,
+            initial: initial::ContentsBeforeCapture::new(save.clone()),
             save,
             saves: saves.to_owned(),
             perf: perf.to_owned(),
@@ -291,6 +292,17 @@ impl Inputs {
             lifetime,
         }
     }
+
+}
+
+#[test]
+fn n16k_keeps_the_census_with_its_recording() {
+    for case in [Case::Lighting, Case::Post, Case::Shadow] {
+        assert_eq!(case.recording(), ("title-5357289c", Some(TITLE_CENSUS)));
+    }
+    assert_eq!(Case::Cpu.recording(), ("1-1-v1-d7f2be2e", Some(CPU_CENSUS)));
+    assert_eq!(Case::Pictures.recording(), ("title-0e11cdec", None));
+    assert_eq!(Case::Lifetime.recording(), ("4-2-v6-0e11cdec", None));
 }
 
 fn hex(word: &str) -> u64 {

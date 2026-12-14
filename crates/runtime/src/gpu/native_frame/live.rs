@@ -46,10 +46,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use write_claims::{OutputList, ReservationBook};
 
 mod mask_word_stop;
 mod refusal_census;
 mod stream_row;
+pub(super) mod visibility;
 pub(super) mod write_claims;
 
 /// Refusal and hole names of the live engine. Stable: the boot's scorer matches them.
@@ -1142,6 +1144,7 @@ fn run_table(mut wins: Vec<(u64, u64, u64)>) -> Vec<DevRun> {
 /// The seam's arena over the game's memory in place (see the module's text).
 pub struct LiveArena {
     content_id: Option<usize>,
+    resource_providers: OnceLock<visibility::Providers>,
     host: Arc<dyn Host>,
     win: Arc<dyn Windows>,
     progress: Arc<dyn Progress>,
@@ -1151,9 +1154,10 @@ pub struct LiveArena {
     /// What the unrun book says of a word, for the waits and the CPU hooks (leaf lock; never read under the book lock). Shared with
     /// `LiveShared`, which feeds it.
     pub(crate) words: Arc<super::wordbook::WordBook>,
-    /// Native writes recorded since the last `feed` (guest ranges), kept only while the word book holds a note: the call that fed the book
-    /// cuts the notes they cover (`WordBook::cut_written`). Leaf lock.
-    fresh: Mutex<Vec<(u64, u64)>>,
+    /// Exact outputs recorded while the word book holds a note. Their
+    /// coordinates and queue occurrence are captured before cutting debt.
+    /// Leaf lock.
+    fresh: Mutex<Vec<super::wordbook::FreshWrite>>,
     fresh_any: std::sync::atomic::AtomicBool,
     /// The one range a hook keeps a cached verdict for (`watch`).
     watched: Watch,
@@ -1186,6 +1190,7 @@ impl LiveArena {
         let content_id = NEXT_CONTENT_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| x.checked_add(1)).ok();
         LiveArena {
             content_id,
+            resource_providers: OnceLock::new(),
             host,
             win,
             progress,
@@ -1232,28 +1237,36 @@ impl LiveArena {
         self.watched.seq.load(Ordering::Acquire)
     }
 
-    /// Native work wrote `[start, end)`: counted for the watched range's verdict, and kept for the next `feed` while a note could be cut by
-    /// it (one load of the word book's flag otherwise).
+    /// A possible device write invalidates the cache. It does not replace
+    /// a missing producer that held the bytes before the command.
     fn note_native(&self, start: u64, end: u64) {
         let (ws, wl) = (self.watched.start.load(Ordering::Relaxed), self.watched.len.load(Ordering::Relaxed));
         if wl != 0 && start < ws.saturating_add(wl) && ws < end {
             self.watched.seq.fetch_add(2, Ordering::AcqRel);
         }
-        if self.words.has_notes() {
-            let mut f = self.fresh.lock();
-            f.push((start, end));
-            self.fresh_any.store(true, Ordering::Release);
-        }
     }
 
-    /// The native writes since the last take (nothing, with no lock, when there are none).
-    fn take_fresh(&self) -> Vec<(u64, u64)> {
+    fn note_replacement(&self, spine: &Spine, slot: usize, range: GuestRange, map: u64) {
+        if !self.words.has_notes() { return; }
+        let Ok(hi) = super::resource::checked_end(range) else { return };
+        let mut fresh = self.fresh.lock();
+        fresh.push(super::wordbook::FreshWrite {
+            lo: range.base, hi, slot, recorded: spine.next_rseq(), map,
+        });
+        self.fresh_any.store(true, Ordering::Release);
+    }
+
+    /// Exact writes from this mapping, in the queues that issued them.
+    fn take_fresh(&self) -> Vec<super::wordbook::FreshWrite> {
         if !self.fresh_any.load(Ordering::Acquire) {
             return Vec::new();
         }
         let mut f = self.fresh.lock();
         self.fresh_any.store(false, Ordering::Release);
-        std::mem::take(&mut *f)
+        let mut writes = std::mem::take(&mut *f);
+        let map = crate::mem::MAP_GEN.load(Ordering::Acquire);
+        writes.retain(|write| write.map == map);
+        writes
     }
 
     /// The engine's images across queues.
@@ -1535,6 +1548,7 @@ pub struct QueueArena<'a> {
     inner: &'a LiveArena,
     spine: &'a Spine,
     slot: usize,
+    queue_order: std::cell::OnceCell<Arc<dyn super::resource::QueueOrder + Send + Sync>>,
     dispatch_cp_refusal: Option<&'a Cell<Option<ReadRefusal>>>,
     copy_probe: Option<(u64, At)>,
 }
@@ -1552,7 +1566,7 @@ fn copy_probe_address() -> Option<u64> {
 
 impl<'a> QueueArena<'a> {
     pub fn new(inner: &'a LiveArena, spine: &'a Spine, slot: usize) -> QueueArena<'a> {
-        QueueArena { inner, spine, slot, dispatch_cp_refusal: None, copy_probe: None }
+        QueueArena { inner, spine, slot, queue_order: std::cell::OnceCell::new(), dispatch_cp_refusal: None, copy_probe: None }
     }
 
     fn copy_hit(&self, r: GuestRange) -> Option<(u64, At)> {
@@ -1626,6 +1640,21 @@ impl QueueArena<'_> {
 }
 
 impl Arena for QueueArena<'_> {
+    fn queue_order(&self) -> Result<&dyn super::resource::QueueOrder, &'static str> {
+        if self.queue_order.get().is_none() {
+            let order = self.inner.resource_providers()
+                .map_err(|_| "resource_queue_order_unavailable")?.order()?;
+            let _ = self.queue_order.set(order);
+        }
+        self.queue_order.get().map(|order| &**order as &dyn super::resource::QueueOrder)
+            .ok_or("resource_queue_order_unavailable")
+    }
+
+    fn visibility(&self) -> Result<&dyn super::resource::Visibility, &'static str> {
+        self.inner.resource_providers()?;
+        Ok(self)
+    }
+
     fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
         self.locate_live(r, None)
     }
@@ -2043,11 +2072,10 @@ pub struct SpineRecorder {
     pending_images: Vec<ImageUse>,
     fill_scope: Cell<Option<FillStart>>,
     declared_fill: Cell<Option<FillHandle>>,
-    declared_cell: Option<(ClipTicket, u32)>,
-    pending_claim: Option<(vk::Image, u64)>,
-    command_image: Option<(vk::Image, u64)>,
-    command_color: Option<(vk::Image, u64)>,
-    reserved_attachment: bool,
+    declared_cells: OutputList<(ClipTicket, u32, Use)>,
+    pending_outputs: OutputList<(vk::Image, Use, u64)>,
+    command_outputs: OutputList<(vk::Image, Use, u64)>,
+    claims: ReservationBook,
     pending_bufs: Vec<(BufRef, Use, bool, u8)>,
     /// The device offers this queue graphics side batches (`Spine::side_offered`: its family cannot record depth or stencil copies, the main family can).
     side_ok: bool,
@@ -2134,11 +2162,10 @@ impl SpineRecorder {
             pending_images: Vec::new(),
             fill_scope: Cell::new(None),
             declared_fill: Cell::new(None),
-            declared_cell: None,
-            pending_claim: None,
-            command_image: None,
-            command_color: None,
-            reserved_attachment: false,
+            declared_cells: OutputList::default(),
+            pending_outputs: OutputList::default(),
+            command_outputs: OutputList::default(),
+            claims: ReservationBook::default(),
             pending_bufs: Vec::new(),
             side_ok,
             side_scope: 0,
@@ -2331,14 +2358,13 @@ impl SpineRecorder {
     /// buffer (it was skipped or refused after declaring some), so they are dropped. A command's list is then its own uses and nothing
     /// else, however many it declares, and a carry is exact (one Vec clear per call).
     pub fn begin_call(&mut self) {
+        self.claims.clear_call();
         self.fill_scope.set(None);
         self.declared_fill.set(None);
-        self.declared_cell = None;
-        self.pending_claim = None;
-        self.command_image = None;
+        self.declared_cells.clear();
+        self.pending_outputs.clear();
+        self.command_outputs.clear();
         self.pending_images.clear();
-        self.command_color = None;
-        self.reserved_attachment = false;
         self.pending_bufs.clear();
     }
 
@@ -2400,7 +2426,13 @@ impl SpineRecorder {
                 && self.graphics_queue && matches!(intent, ImageIntent::ColorAttachment { level: 0, first: 0, count: 1, general: false });
             let mut mem = self.arena.mem.lock();
             let claim = if color { mem.clips.color_write(image, slot, batch) } else { mem.clips.image_write(image, slot, batch, storage) };
-            self.pending_claim = (storage || color).then_some((image, claim));
+            if storage || color {
+                self.pending_outputs.remove_where(|(held, usage, _)| *held == image && *usage == u);
+                if self.pending_outputs.push((image, u, claim)).is_err() {
+                    mem.clips.resolve_image(claim, ImageEffect::Discarded);
+                    self.failed.set(Some("write_output_limit"));
+                }
+            }
         }
         self.hazards.note_image(u);
         Ok(step)
@@ -2416,6 +2448,7 @@ impl SpineRecorder {
         }
         for _ in 0..CARRY_MAX {
             let Some(cb) = self.begin() else { return false };
+            self.pending_outputs.clear();
             for (b, u, note, kind) in self.pending_bufs.clone() {
                 self.use_buffer(b, u, note, kind);
             }
@@ -2565,80 +2598,18 @@ impl SpineRecorder {
     }
 }
 
-impl Recorder for SpineRecorder {
-    fn cmd(&mut self) -> vk::CommandBuffer {
-        let mut writes = self.pending_images.iter().filter(|i| super::issue::barrier::writes(i.usage));
-        let first = writes.next().copied();
-        let claim = self.pending_claim.take().filter(|&(image, _)|
-            first.is_some_and(|i| i.image == image) && writes.next().is_none());
-        self.command_image = claim.filter(|_| first.is_some_and(|i| i.usage == Use::Write));
-        self.command_color = claim.filter(|_| first.is_some_and(|i| i.usage == Use::Color));
-        self.reserved_attachment = false;
-        self.declared_cell = None;
-        // The command has declared its uses; what it declares from here is the next command's.
-        self.pending_images.clear();
-        self.pending_bufs.clear();
-        self.begin().unwrap_or_else(vk::CommandBuffer::null)
+impl SpineRecorder {
+    fn cell_reservation(&self, surface: Surface, (first, count): (u32, u32), usage: Option<Use>) -> Option<ClipTicket> {
+        let source = ClipSource::Cell { image: surface.image, writer: surface.base, index: first, view: surface.view };
+        self.declared_cells.iter().find_map(|&(ticket, n, u)| {
+            (n == count && ticket.binding.source == source && usage.is_none_or(|expected| u == expected)).then_some(ticket)
+        })
     }
 
-    fn submit_pair_source(&mut self, r: GuestRange) -> Result<Option<u64>, &'static str> {
-        let Some(end) = r.base.checked_add(r.len) else { return Ok(None) };
-        if !matches!(r.len, 8 | 32) || r.base & 3 != 0 || self.failed.get().is_some()
-            || self.side.is_some() || self.side_scope != 0 || self.fill_scope.get().is_some()
-            || self.declared_cell.is_some() || self.declared_fill.get().is_some()
-            || !self.pending_images.is_empty() || !self.pending_bufs.is_empty()
-        { return Ok(None); }
-        let target = {
-            let mem = self.arena.pruned();
-            if mem.cp.range(r.base..end).next().is_some() { return Ok(None); }
-            let mut target = 0;
-            for w in mem.writes().filter(|w| w.start < end && r.base < w.end) {
-                if w.slot != self.slot { return Ok(None); }
-                target = target.max(w.value);
-            }
-            target
-        };
-        if target == 0 || !self.spine.clip_cp_current(r.base, end, self.spine.clip_cp_stamp()) {
-            return Ok(None);
-        }
-        // Never close a later recording to accelerate an already submitted
-        // batch. A new cmd() resets the hazard and binding state as usual.
-        let cmd = (self.batch == target && self.cb != vk::CommandBuffer::null()).then_some(self.cb.as_raw());
-        self.spine.submit_pair_source(self.slot, target, cmd).map_err(|Stop(n)| n)
-    }
-
-    fn poll_pair_source(&mut self, value: u64) -> Result<bool, &'static str> {
-        self.spine.poll_pair_source(self.slot, value).map_err(|Stop(n)| n)
-    }
-
-    fn finish_pair_observed(&mut self, value: u64) -> Result<(bool, &'static str), &'static str> {
-        self.spine.finish_pair_source(self.slot, value).map_err(|Stop(n)| n)
-    }
-
-    fn color_claim(&self) -> Option<vk::Image> {
-        self.command_color.map(|(image, _)| image)
-    }
-
-    fn reserve_color(&mut self, cb: vk::CommandBuffer, surface: Surface, r: GuestRange) {
-        if self.color_claim() != Some(surface.image) || self.command_image.is_some()
-            || surface.view == vk::ImageView::null() || r.base != surface.base || r.len == 0 { return; }
-        // One attachment, level and layer. Reuse the actual cell capture,
-        // queue waits, CPU write watch, physical backing and batch checks.
-        self.command_image = self.command_color.take();
-        self.reserve_cell(cb, surface, 0, r, 1);
-        self.reserved_attachment = self.reserved_view(surface, (0, 1));
-    }
-
-    fn reserved_color(&self, surface: Surface) -> bool {
-        self.reserved_attachment && self.reserved_view(surface, (0, 1))
-    }
-
-    fn reserve_cell(&mut self, cb: vk::CommandBuffer, surface: Surface, index: u32, r: GuestRange, count: u32) {
-        self.declared_cell = None;
-        let Some((image, claim)) = self.command_image.take() else {
-            // The command declared no single eligible image write (`cmd`).
+    fn reserve_image_cell(&mut self, cb: vk::CommandBuffer, surface: Surface, index: u32, r: GuestRange, count: u32, usage: Use) {
+        let Some((image, _, claim)) = self.command_outputs.remove_where(|(held, u, _)| *held == surface.image && *u == usage) else {
             if array_reserve_trace(count) {
-                crate::info!("NFRAME LIVE cell_reserve exit=command_image slot={} batch={:#x} image={:#x} range={:#x}+{:#x} count={count}",
+                crate::info!("NFRAME LIVE cell_reserve exit=write_claim_missing slot={} batch={:#x} image={:#x} range={:#x}+{:#x} count={count}",
                     self.slot, self.batch, surface.base, r.base, r.len);
             }
             return;
@@ -2685,7 +2656,14 @@ impl Recorder for SpineRecorder {
         // own stamp again at publication and use (`current`), so one the take reset is refused there, never assumed.
         let undated = captures.0.is_none() && captures.1.is_none()
             && captures.2.as_ref().is_none_or(|m| m.1.iter().any(Option::is_none));
-        let marks = if undated { take_cell_marks(r) } else { None };
+        let marks = if undated {
+            match self.arena.resource_providers.get() {
+                Some(providers) => providers.cpu.capture(r).ok().map(|cursor| cursor.run.watch),
+                None => take_cell_marks(r),
+            }
+        } else {
+            None
+        };
         let dated = marks.map(|stamp| (stamp, capture())).filter(|(stamp, again)| captures_dated(again, *stamp));
         let mut retook = None;
         if let Some((stamp, again)) = dated {
@@ -2723,25 +2701,122 @@ impl Recorder for SpineRecorder {
             crate::info!("NFRAME LIVE cell_reserve miss slot={} batch={:#x} image={image:?} claim={claim:#x} range={:#x}+{:#x} count={count} captured={} split={} backing={backing} unproven_runs={unproven} alias={alias} watch={watch} take={undated}/{marks:x?}/{retook:x?} group={group:x?} epoch={:#x} ordered={ordered} wide={}",
                 self.slot, self.batch, r.base, r.len, b.is_some(), split.is_some(), mem.clips.epoch, !mem.wide.is_empty());
         }
-        self.declared_cell = ticket.map(|t| (t, count));
+        if let Some(ticket) = ticket {
+            if self.declared_cells.push((ticket, count, usage)).is_err() {
+                self.failed.set(Some("write_output_limit"));
+            }
+        }
     }
 
-    fn reserved_view(&self, surface: Surface, (first, count): (u32, u32)) -> bool {
-        self.declared_cell.is_some_and(|(ticket, n)| n == count && ticket.binding.source == (ClipSource::Cell {
-            image: surface.image, writer: surface.base, index: first, view: surface.view,
-        }))
+}
+
+impl Recorder for SpineRecorder {
+    fn write_claims(&mut self) -> Result<&mut dyn super::resource::WriteClaims, &'static str> {
+        Ok(self)
+    }
+
+    fn publish_resource_writes(
+        &mut self,
+        writes: &mut Vec<super::resource::RecordedWrite>,
+        validation: Option<&dyn super::resource::LookupValidation>,
+        ids: &mut Vec<super::resource::VersionId>,
+    ) -> Result<(), &'static str> {
+        let store = self.arena.resource_providers()?.store()?;
+        let op = store.publish_claims(writes, validation, ids)?;
+        self.claims.published(op);
+        Ok(())
+    }
+
+    fn write_image_stamps(&mut self, claim: super::resource::Claim, home: u64, layer: u64) -> Result<(), &'static str> {
+        self.claims.image_stamps(claim, home, layer)
+    }
+
+    fn cmd(&mut self) -> vk::CommandBuffer {
+        self.command_outputs.clear();
+        std::mem::swap(&mut self.command_outputs, &mut self.pending_outputs);
+        self.declared_cells.clear();
+        // The command has declared its uses; what it declares from here is the next command's.
+        self.pending_images.clear();
+        self.pending_bufs.clear();
+        self.begin().unwrap_or_else(vk::CommandBuffer::null)
+    }
+
+    fn submit_pair_source(&mut self, r: GuestRange) -> Result<Option<u64>, &'static str> {
+        let Some(end) = r.base.checked_add(r.len) else { return Ok(None) };
+        if !matches!(r.len, 8 | 32) || r.base & 3 != 0 || self.failed.get().is_some()
+            || self.side.is_some() || self.side_scope != 0 || self.fill_scope.get().is_some()
+            || !self.declared_cells.is_empty() || self.declared_fill.get().is_some()
+            || !self.pending_images.is_empty() || !self.pending_bufs.is_empty()
+        { return Ok(None); }
+        let target = {
+            let mem = self.arena.pruned();
+            if mem.cp.range(r.base..end).next().is_some() { return Ok(None); }
+            let mut target = 0;
+            for w in mem.writes().filter(|w| w.start < end && r.base < w.end) {
+                if w.slot != self.slot { return Ok(None); }
+                target = target.max(w.value);
+            }
+            target
+        };
+        if target == 0 || !self.spine.clip_cp_current(r.base, end, self.spine.clip_cp_stamp()) {
+            return Ok(None);
+        }
+        // Never close a later recording to accelerate an already submitted
+        // batch. A new cmd() resets the hazard and binding state as usual.
+        let cmd = (self.batch == target && self.cb != vk::CommandBuffer::null()).then_some(self.cb.as_raw());
+        self.spine.submit_pair_source(self.slot, target, cmd).map_err(|Stop(n)| n)
+    }
+
+    fn poll_pair_source(&mut self, value: u64) -> Result<bool, &'static str> {
+        self.spine.poll_pair_source(self.slot, value).map_err(|Stop(n)| n)
+    }
+
+    fn finish_pair_observed(&mut self, value: u64) -> Result<(bool, &'static str), &'static str> {
+        self.spine.finish_pair_source(self.slot, value).map_err(|Stop(n)| n)
+    }
+
+    fn color_claim(&self) -> Option<vk::Image> {
+        self.command_outputs.iter().find_map(|&(image, usage, _)| (usage == Use::Color).then_some(image))
+    }
+
+    fn has_color_claim(&self, image: vk::Image) -> bool {
+        self.command_outputs.iter().any(|&(held, usage, _)| held == image && usage == Use::Color)
+    }
+
+    fn reserve_color(&mut self, cb: vk::CommandBuffer, surface: Surface, r: GuestRange) {
+        if surface.view == vk::ImageView::null() || r.base != surface.base || r.len == 0 { return; }
+        self.reserve_image_cell(cb, surface, 0, r, 1, Use::Color);
+    }
+
+    fn reserved_color(&self, surface: Surface) -> bool {
+        self.cell_reservation(surface, (0, 1), Some(Use::Color)).is_some()
+    }
+
+    fn reserve_cell(&mut self, cb: vk::CommandBuffer, surface: Surface, index: u32, r: GuestRange, count: u32) {
+        self.reserve_image_cell(cb, surface, index, r, count, Use::Write);
+    }
+
+    fn reserved_view(&self, surface: Surface, range: (u32, u32)) -> bool {
+        self.cell_reservation(surface, range, None).is_some()
     }
 
     fn recorded_cell(&mut self, cb: vk::CommandBuffer, surface: Surface, index: u32, r: GuestRange, layer: u64, home: u64) {
-        let Some((view_ticket, count)) = self.declared_cell else { return };
-        if count == 1 { self.declared_cell = None; }
-        // The booked member carries its own layer's backing; never re-derive it from the view.
-        let Some(ticket) = self.arena.mem.lock().clips.reserved_member(view_ticket, index, count) else { return };
         let source = ClipSource::Cell { image: surface.image, writer: surface.base, index, view: surface.view };
+        let Some(&(view_ticket, count, _)) = self.declared_cells.iter().find(|(ticket, count, _)| {
+            matches!(ticket.binding.source, ClipSource::Cell { image, writer, index: first, view }
+                if image == surface.image && writer == surface.base && view == surface.view
+                    && index >= first && index - first < *count)
+        }) else { return };
+        // The booked member carries its own layer's backing.
+        let Some(ticket) = self.arena.mem.lock().clips.reserved_member(view_ticket, index, count) else { return };
         if ticket.binding.source == source && ticket.binding.range == r && self.current_ticket(ticket, cb) {
             self.arena.mem.lock().clips.publish(ticket, r, home, ClipProof::Cell { layer });
         }
+        if count == 1 {
+            self.declared_cells.remove_where(|(t, _, _)| *t == view_ticket);
+        }
     }
+
 
     fn publish_arena_word(&mut self, fill: RecordedFill, home: u64) {
         let Some(handle) = self.declared_fill.get() else { return };
@@ -3045,7 +3120,9 @@ impl Recorder for SpineRecorder {
         let cb = self.order_cp()?;
         let (k, s, e) = self.key(&src);
         self.hazards.note(k, s, e, Use::TransferSrc);
-        self.use_buffer(dst, Use::TransferDst, true, crate::heapprobe::KIND_COPY);
+        if self.use_buffer(dst, Use::TransferDst, true, crate::heapprobe::KIND_COPY) != Some(cb) {
+            return Err("cp_recording_changed");
+        }
         self.ops.copy_buffer(cb, src.buffer, dst.buffer, src.offset, dst.offset, src.len);
         Ok(())
     }
@@ -3057,9 +3134,15 @@ impl Recorder for SpineRecorder {
         if dst.offset % 4 != 0 || dst.len % 4 != 0 {
             return Err(CP_UNALIGNED);
         }
+        let map = crate::mem::MAP_GEN.load(Ordering::Acquire);
         let cb = self.order_cp()?;
-        self.use_buffer(dst, Use::TransferDst, true, crate::heapprobe::KIND_FILL);
+        if self.use_buffer(dst, Use::TransferDst, true, crate::heapprobe::KIND_FILL) != Some(cb) {
+            return Err("cp_recording_changed");
+        }
         self.ops.fill_buffer(cb, dst.buffer, dst.offset, dst.len, value);
+        if let Some(range) = self.arena.guest_range(&dst) {
+            self.arena.note_replacement(&self.spine, self.slot, range, map);
+        }
         Ok(())
     }
 
@@ -4109,7 +4192,7 @@ impl RefusedRing {
             Some(Link::RangeUnbooked(range)) => Err(End::RangeUnbooked(range)),
             Some(Link::Unknown(None)) => Err(End::Unlinked),
             Some(Link::Read { seen, .. }) => {
-                let rs = if seen.known { seen.detail_stamp.or(seen.first) } else { seen.unknown }.ok_or(End::Unlinked)?;
+                let rs = self.selected_read_writer(cur, &seen).ok_or(End::Unlinked)?;
                 self.by_rseq.get(&rs).copied().ok_or(End::Evicted)
             }
             Some(Link::Rseq(rs) | Link::Unknown(Some(rs)) | Link::RangeCandidate { rseq: rs, .. }) => self.by_rseq.get(&rs).copied().ok_or(End::Evicted),
@@ -4158,8 +4241,7 @@ impl RefusedRing {
         let same = |a: &Refused, b: &Refused| a.id == b.id && a.slot == b.slot && a.queue == b.queue && a.seq == b.seq && a.packet == b.packet && a.name == b.name;
         main.steps.iter().find_map(|cur| {
             let Some(Link::Read { seen, latest: Some(rs) }) = cur.writer else { return None };
-            let followed = if seen.known { seen.detail_stamp.or(seen.first) } else { seen.unknown };
-            if followed == Some(rs) {
+            if self.selected_read_writer(cur, &seen) == Some(rs) {
                 return None;
             }
             let r = self.by_rseq.get(&rs)?;
@@ -4170,33 +4252,34 @@ impl RefusedRing {
         })
     }
 
-    /// The chain behind the newest refused publication over a memory read's bytes as the read was issued (`issue_latest`), for the nearest
-    /// step of `main` whose receipt PROVES it: the index kept track (`complete`) and that one publication owns every byte of the read
-    /// (`whole`, so no byte is left to the writer the main chain follows). A partial owner, a lost index, an evicted or already shown
-    /// command name nothing here (the receipt itself still prints). Evidence for the STOP line only: it selects no writer, never
-    /// changes what blocks, and `main` (the earliest writer) stays as it is.
-    fn issue_latest_walk(&self, main: &Walk) -> Option<(u64, Walk)> {
-        let same = |a: &Refused, b: &Refused| a.id == b.id && a.slot == b.slot && a.queue == b.queue && a.seq == b.seq && a.packet == b.packet && a.name == b.name;
-        let shown = self.latest_walk(main).map(|(rs, _)| rs);
+    fn selected_read_writer(&self, cur: &Refused, seen: &super::issue::seam::LiveRead) -> Option<u64> {
+        whole_read_writer(seen, self.issue_latest.get(&cur.id))
+            .filter(|stamp| self.by_rseq.contains_key(stamp))
+            .or_else(|| earlier_read_writer(seen))
+    }
+
+    /// When the issue-time proof moves the main chain to a newer writer,
+    /// keep the overwritten writer visible in the report.
+    fn earlier_read_walk(&self, main: &Walk) -> Option<(u64, Walk)> {
         main.steps.iter().find_map(|cur| {
             let Some(Link::Read { seen, .. }) = cur.writer else { return None };
-            let rs = self.issue_latest.get(&cur.id).filter(|l| l.complete && l.whole && l.range == seen.range).and_then(|l| l.stamp)?;
-            if Some(rs) == followed_stamp(&seen) || Some(rs) == shown {
-                return None;
-            }
-            let r = self.by_rseq.get(&rs)?;
-            if main.steps.iter().any(|s| same(s, r)) {
-                return None;
-            }
-            Some((rs, self.walk(r)))
+            let earlier = earlier_read_writer(&seen)?;
+            if self.selected_read_writer(cur, &seen) == Some(earlier) { return None; }
+            Some((earlier, self.walk(self.by_rseq.get(&earlier)?)))
         })
     }
 }
 
-/// The record sequence the chain follows from a memory read: the lowest-command stamp over its bytes at issue (or the first of the
-/// range), or for a read only an unknown writer blocked, that writer's.
-fn followed_stamp(seen: &super::issue::seam::LiveRead) -> Option<u64> {
+fn earlier_read_writer(seen: &super::issue::seam::LiveRead) -> Option<u64> {
     if seen.known { seen.detail_stamp.or(seen.first) } else { seen.unknown }
+}
+
+fn whole_read_writer(
+    seen: &super::issue::seam::LiveRead,
+    latest: Option<&super::issue::seam::LiveLatest>,
+) -> Option<u64> {
+    latest.filter(|entry| seen.known && entry.complete && entry.whole && entry.range == seen.range)
+        .and_then(|entry| entry.stamp)
 }
 
 /// Epochs of a live engine, the live form of the replay's frames for the bindless table (`bindless::Slots`): a slot a released surface
@@ -4516,16 +4599,12 @@ impl LiveShared {
         (self.draw_make)()
     }
 
-    /// The gfx queue's flip: the unrun book forgets its unknown writers (their number is counted by name, a named gap),
-    /// keeps its ranges. True: there were some. One write take of the book, the word book's flip inside it (a publish is atomic
-    /// against it).
+    /// Drop flip-local reporting detail. A display flip supplies no evidence
+    /// about the outstanding writers in either book.
     fn flip(&self) -> bool {
         let had = {
             let mut b = self.book.write();
             let had = b.unknown > 0;
-            b.unknown = 0;
-            b.live_first_rseq = None;
-            b.why.clear();
             b.first = None;
             b.clear_log();
             self.words.flip();
@@ -4540,14 +4619,14 @@ impl LiveShared {
     /// book: the stamp order is the book order, and the call's notes appear all at once (and before the call's batch can be submitted: the
     /// queue's own thread submits it, after the call). A call that added nothing costs the arena's fresh-write check and two compares.
     ///
-    /// Native writes the arena was told of since the last publish cut the older notes over their ranges first (`WordBook::cut_written`, the
-    /// newest writer of those bytes is a native one); this call's own notes, stamped by the same number, stay.
+    /// Exact native outputs replace older notes on the same queue over the
+    /// bytes they actually write. Current-call refusals stay.
     ///
     /// Returns the stamp when the call added a note or an unknown writer (what the refused-command ring is keyed by).
     fn publish(&self, delta: &Unrun, slot: usize, spine: &Spine) -> Option<Fed2> {
-        let noted = !delta.log.is_empty() || delta.unknown > 0;
-        if !noted && delta.ranged == 0 {
-            self.cut_fresh(spine);
+        let noted = !delta.log.is_empty() || delta.unknown > 0 || delta.ranged > 0;
+        if !noted {
+            self.cut_fresh();
             return None;
         }
         let mut b = self.book.write();
@@ -4557,10 +4636,11 @@ impl LiveShared {
     /// `publish` with the book's write lock held by the caller.
     fn publish_into(&self, book: &mut Unrun, delta: &Unrun, slot: usize, spine: &Spine) -> Option<Fed2> {
         let fresh = self.arena.take_fresh();
-        let noted = !delta.log.is_empty() || delta.unknown > 0;
-        let stamp = (noted || !fresh.is_empty()).then(|| spine.next_rseq());
-        if let (Some(stamp), false) = (stamp, fresh.is_empty()) {
-            self.words.cut_written(fresh.iter().copied(), stamp);
+        let unknown = delta.unknown > 0 || delta.ranged > 0;
+        let noted = !delta.log.is_empty() || unknown;
+        let stamp = noted.then(|| spine.next_rseq());
+        if !noted {
+            self.words.replace_written(&fresh);
         }
         if delta.unknown > 0 && book.unknown == 0 {
             book.live_first_rseq = stamp;
@@ -4586,14 +4666,12 @@ impl LiveShared {
         let blocked_store = delta.live_blocked_store.map(|addr| {
             (addr, self.words.look(addr, 4).refused.map(|(rs, _)| rs))
         });
-        // The call's whole addition under one take of the word book's lock.
-        self.words.note_all(delta.log.iter().map(|&(start, end, _, _)| (start, end)), stamp, slot);
-        let mut cause = None;
-        if delta.unknown > 0 {
-            self.words.raise(slot, stamp);
-            // (A raise is rare enough to look at the causes: a handful of names.)
-            cause = delta.why.keys().next().copied();
-        }
+        self.words.publish(&fresh, delta.log.iter().map(|&(start, end, _, _)| (start, end)), stamp, slot, unknown);
+        // An old dynamic binding that ran without a resolved destination
+        // cannot authorize host reads merely because its batch completed.
+        let cause = delta.why.keys().next().copied().or(
+            (delta.ranged > 0).then_some("desc_gpu_written_store"),
+        );
         // (What the call would have written: its first range and how many it added to the unrun book, for the host's book of commands.)
         let would = delta.log.first().map(|&(s, e, _, _)| (s, e));
         let ranges = delta.log.len().min(u32::MAX as usize) as u32;
@@ -4602,12 +4680,8 @@ impl LiveShared {
 
     /// Native writes made outside a consumer call (CP words, copies and fills the queue recorded) cut the notes they cover at once. A
     /// relaxed load when there are none (the word book's lock is a leaf).
-    fn cut_fresh(&self, spine: &Spine) {
-        let fresh = self.arena.take_fresh();
-        if !fresh.is_empty() {
-            let stamp = spine.next_rseq();
-            self.words.cut_written(fresh.iter().copied(), stamp);
-        }
+    fn cut_fresh(&self) {
+        self.words.replace_written(&self.arena.take_fresh());
     }
 
     /// Books the command a consumer call was, after the call: its notes go on the books (`publish`), then the ring entry for the notes it made
@@ -4701,7 +4775,7 @@ impl LiveShared {
         // receipt only where it is another command than the followed one, or where the index lost track. The read's own range only.
         let issue_latest = match input {
             Some(Link::Read { seen, .. }) => delta.live_latest.get().copied()
-                .filter(|l| l.range == seen.range && (!l.complete || l.stamp.is_some_and(|s| Some(s) != followed_stamp(&seen)))),
+                .filter(|l| l.range == seen.range && (!l.complete || l.stamp.is_some_and(|s| Some(s) != earlier_read_writer(&seen)))),
             _ => None,
         };
         let fed = self.publish(delta, slot, spine);
@@ -4936,19 +5010,20 @@ impl LiveShared {
     /// readers): a copy of a source nothing skipped wrote, which is nearly every copy, takes no book lock at all. The word book holds
     /// every range the unrun book was given (`publish_into`, in the same write take as the note), so a "no" from it is the unrun book's
     /// "no"; past an overflow it says "yes" and the unrun book answers (`WordBook::covers`).
-    fn note_copy(&self, src: GuestRange, dst: GuestRange, slot: usize, spine: &Spine) {
+    fn note_copy(&self, src: GuestRange, dst: GuestRange, slot: usize, spine: &Spine) -> bool {
         if !self.words.covers(src.base, src.len) {
-            return;
+            return true;
         }
         COPY_WORLD_TAKES.fetch_add(1, Ordering::Relaxed);
         let mut b = self.book.write();
         if !b.covers_known(src) {
-            return;
+            return true;
         }
         let mut delta = Unrun { cmd: Unrun::NO_CMD, ..Unrun::default() };
         delta.note(dst);
         let fed = self.publish_into(&mut b, &delta, slot, spine);
         self.book_ring(fed, None, (None, None, None), None, &[], slot, None, refusal_census::Command::Cp, None, refusal_census::COPY_OF_UNRUN_SOURCE, true);
+        false
     }
 
     /// The `NFRAME LIVE LOCKS` row: the short locks that replaced the world lock, what each queue's calls count, and what the engine refused
@@ -5243,18 +5318,13 @@ impl ImageStore for LockedImages {
         // The image ledger and the matched stamps must be observed under
         // one lock. A partial draw may keep prior cover, never enlarge it here.
         if at != end.first || end.rgb_image.is_some() { return; }
-        let mut enabled = writes.iter().flatten();
-        let Some(w) = enabled.next() else { return };
-        if enabled.next().is_some() || w.level != 0 || w.layers != (0, 1) || w.samples != 1
-            || !rec.reserved_color(w.surface) { return; }
-        let stamps = g.0.live_complete_stamps(w.surface, 0, w.layers);
-        if let Some((r, layer, home)) = stamps {
-            rec.recorded_cell(cb, w.surface, 0, r, layer, home);
-        }
-        static TRACED: AtomicU64 = AtomicU64::new(0);
-        if TRACED.fetch_add(1, Ordering::Relaxed) < 16 {
-            crate::info!("NFRAME LIVE color_cell cmd={} image={:#x} complete_stamps={stamps:x?}",
-                super::compute::cmd_name(at.cmd()), w.surface.base);
+        for w in writes.iter().flatten() {
+            if w.level != 0 || w.layers != (0, 1) || w.samples != 1 || !rec.reserved_color(w.surface) {
+                continue;
+            }
+            if let Some((r, layer, home)) = g.0.live_complete_stamps(w.surface, 0, w.layers) {
+                rec.recorded_cell(cb, w.surface, 0, r, layer, home);
+            }
         }
     }
 
@@ -6556,7 +6626,7 @@ impl super::lodfeed::LodSink for LiveQueue {
         })();
         match done {
             Ok(()) => {
-                self.shared.cut_fresh(&self.spine);
+                self.shared.cut_fresh();
                 match plan.taints.first() {
                     Some(why) => Err(self.unrecorded(d, *why)),
                     None => Ok(()),
@@ -6566,6 +6636,21 @@ impl super::lodfeed::LodSink for LiveQueue {
                 lod::packet_refused();
                 Err(self.unrecorded(d, n))
             }
+        }
+    }
+}
+
+impl LiveQueue {
+    fn note_word_replacements(&self, words: &[(u64, u32)], mapping: u64) {
+        if !self.shared.words.has_notes() { return; }
+        for run in words.chunk_by(|a, b| {
+            let a = a.0 & !3;
+            let b = b.0 & !3;
+            b >= a && b - a <= 4
+        }) {
+            let base = run[0].0 & !3;
+            let last = run[run.len() - 1].0 & !3;
+            self.shared.arena.note_replacement(&self.spine, self.slot, GuestRange { base, len: last - base + 4 }, mapping);
         }
     }
 }
@@ -6605,23 +6690,25 @@ impl LiveCp for LiveQueue {
         let taken = words[..recorded].to_vec();
         let batch = self.spine.book_stream_words(self.slot, taken, if recorded == words.len() { label } else { None })?;
         self.shared.arena.note_cp_words(&words[..recorded], self.slot, batch);
+        self.note_word_replacements(&words[..recorded], mapping);
         if recorded == words.len() {
             self.shared.book.replace_arguments(self.slot, &spans, mapping);
         }
-        self.shared.cut_fresh(&self.spine);
+        self.shared.cut_fresh();
         Ok(StreamWords { recorded, batch: Some(batch), refused })
     }
 
     fn cpu_words(&self, words: &[(u64, u32)], batch: u64, stream: bool) -> Result<(), &'static str> {
+        let mapping = crate::mem::MAP_GEN.load(Ordering::Acquire);
         self.shared.arena.note_cp_words(words, self.slot, batch);
-        self.shared.cut_fresh(&self.spine);
+        self.note_word_replacements(words, mapping);
+        self.shared.cut_fresh();
         let rs = runs(words);
         let spans: Vec<GuestRange> = rs.iter().map(|(a, v)| GuestRange { base: *a, len: 4 * v.len() as u64 }).collect();
         self.void_fills(&spans);
         if !stream {
             return Ok(());
         }
-        let mapping = crate::mem::MAP_GEN.load(Ordering::Acquire);
         for (addr, vals) in rs {
             let r = GuestRange { base: addr, len: 4 * vals.len() as u64 };
             let done = (|| {
@@ -6647,8 +6734,10 @@ impl LiveCp for LiveQueue {
             self.rec.lock().cp_copy(sb, db)
         })();
         if done.is_ok() {
-            self.shared.cut_fresh(&self.spine);
-            self.shared.note_copy(s, d, self.slot, &self.spine);
+            if self.shared.note_copy(s, d, self.slot, &self.spine) {
+                self.shared.arena.note_replacement(&self.spine, self.slot, d, mapping);
+            }
+            self.shared.cut_fresh();
             // The recorded copy wrote every destination byte in queue order: a replacement of older refused arguments from a clean source.
             self.shared.book.replace_copied_arguments(self.slot, s, d, mapping);
         }
@@ -6664,7 +6753,7 @@ impl LiveCp for LiveQueue {
             self.rec.lock().cp_fill(b, value)
         })();
         if done.is_ok() {
-            self.shared.cut_fresh(&self.spine);
+            self.shared.cut_fresh();
             // ALIAS-07b: the DMA fill's word over a depth target's HTILE (`void_fills` reported the write first).
             if bytes != 0 {
                 self.shared.lock_images().0.meta_filled(d, value);
@@ -6727,8 +6816,8 @@ impl LiveCp for LiveQueue {
 
     fn flip(&self) {
         let t = self.gfx.then(std::time::Instant::now);
-        if self.gfx && self.shared.flip() {
-            self.holes.lock().note(name::UNRUN_UNKNOWN_EARLIER_FLIP, 1);
+        if self.gfx {
+            self.shared.flip();
         }
         if self.gfx {
             self.shared.end_epoch(&self.spine);
@@ -6818,7 +6907,9 @@ impl LiveDispatch {
         let first = seen.and_then(|seen| seen.first);
         let detail = seen.and_then(|seen| seen.detail_stamp);
         let unknown = seen.and_then(|seen| seen.unknown);
-        let issue_writer = identify(detail.or(first));
+        let issue_writer = identify(seen.and_then(|read| {
+            whole_read_writer(read, delta.live_latest.get()).filter(|stamp| ring.get(*stamp).is_some()).or(detail.or(first))
+        }));
         let unknown_writer = identify(unknown);
         let latest_writer = identify(latest.map(|(stamp, _)| stamp));
         drop(ring);
@@ -7039,6 +7130,14 @@ impl CommandHook for LiveDraws {
                 None => (draw.run(&at, c, &mut cx), "draw_refused"),
             };
             let recorded_call = live_draw::thread_calls_recorded() != calls_before;
+            let verdict = if verdict == Verdict::Done && !recorded_call && rec.claims.take_no_draw(at).is_none() {
+                let why = "draw_no_call_unproven";
+                delta.raise(why);
+                holes.hole(Hole::new(why, at.packet));
+                Verdict::Skip(why)
+            } else {
+                verdict
+            };
             fallback = match verdict {
                 Verdict::Skip(n) | Verdict::SkipDetail(n, _) => n,
                 Verdict::Done => named,
@@ -7225,11 +7324,13 @@ pub enum Wait {
     /// The newest writer of a byte of the range is a command the engine refused or skipped (a word book note no later native write cut),
     /// noted at record sequence `rseq` by queue slot `slot`: named `cpu_read_of_unrun_output`.
     UnrunWriter { rseq: u64, slot: usize },
-    /// A command that may have written anywhere was raised since the last flip (queue slot `slot`, record sequence `rseq`): named
+    /// An unresolved command may have written anywhere (queue slot `slot`, record sequence `rseq`): named
     /// `cpu_read_of_unrun_output`, detail `unknown_writer`.
     UnknownWriter { rseq: u64, slot: usize },
     /// A queue's reader had not taken every submission the game made before the read within `gpu_stall`: named `readback_reader_behind`.
     ReaderBehind,
+    /// The physical version or its required producer could not be established.
+    ResourceRefused(&'static str),
 }
 
 impl Wait {
@@ -7240,6 +7341,7 @@ impl Wait {
             Wait::TimedOut => Some(name::READBACK_WAIT_TIMEOUT),
             Wait::UnrunWriter { .. } | Wait::UnknownWriter { .. } => Some(name::CPU_READ_OF_UNRUN_OUTPUT),
             Wait::ReaderBehind => Some(name::READBACK_READER_BEHIND),
+            Wait::ResourceRefused(_) => Some(name::CPU_READ_OF_UNRUN_OUTPUT),
         }
     }
 }
@@ -7354,7 +7456,7 @@ impl Hooks {
     ///  b) the pending native writers of the range are waited for (each queue is asked to submit what it holds), at most `gpu_stall` in
     ///     all, else `TimedOut`;
     ///  c) a note over the range that no later native write cut (the newest writer was refused or skipped) is `UnrunWriter`;
-    ///  d) an unknown writer raised since the last flip is `UnknownWriter`;
+    ///  d) an unresolved unbounded writer is `UnknownWriter`;
     ///  f) otherwise `Done` (a writer was waited for) or `NoWriter`.
     /// Called on a game thread, never the queue's reader. The time of a) and b) together is bounded by `gpu_stall`: a hang guard, never
     /// a rule of pacing (a wait that ends in time costs only what the writer takes).
@@ -7368,7 +7470,7 @@ impl Hooks {
         let mut pending_cp = (len == 4 && self.mask_word_stop).then(mask_word_stop::PendingCp::default);
         let writers = self.hook_writers(start, len, &mut pending_cp);
         let quiet = self.arena.words.quiet();
-        if caught_fast && writers.is_empty() && quiet {
+        if caught_fast && writers.is_empty() && quiet && self.arena.resource_providers.get().is_none() {
             return Wait::NoWriter;
         }
         let t = std::time::Instant::now();
@@ -7431,6 +7533,12 @@ impl Hooks {
                 return stop;
             }
         }
+        if let Some(providers) = self.arena.resource_providers.get() {
+            if let Err(why) = providers.cpu_read(&self.arena, GuestRange { base: start, len }, t + stall) {
+                return Wait::ResourceRefused(why);
+            }
+            return Wait::Done;
+        }
         if waited { Wait::Done } else { Wait::NoWriter }
     }
 
@@ -7460,6 +7568,9 @@ impl Hooks {
     /// verdict of `NoWriter` is kept while the word book, the arena's native writes and the game's submissions are as they were when
     /// it was made, so a read costs the loads of one slot and no lock. Any other outcome is not kept.
     pub fn wait_for_writers_cached(&self, start: u64, len: u64) -> Wait {
+        if self.arena.resource_providers.get().is_some() {
+            return self.wait_for_writers(start, len);
+        }
         let watch = self.arena.watch(start, len);
         let (book, subs) = (self.arena.words.generation(), (self.submits)());
         if self.verdict.hit(start, len, book, watch, subs) {
@@ -7673,8 +7784,14 @@ pub fn stop_line(site: u64, start: u64, len: u64, wait: &Wait, ring: &RefusedRin
                 text.push_str(&tail("latest_retired", format!("booking:{id}"), &old));
             }
         }
-        if let Some((rs, alt)) = ring.issue_latest_walk(w) {
-            text.push_str(&tail("issue_latest", rs.to_string(), &alt));
+        if let Some((rs, alt)) = ring.earlier_read_walk(w) {
+            text.push_str(&tail("issue_earlier", rs.to_string(), &alt));
+            if let Some((id, old)) = ring.retired_walk(&alt) {
+                text.push_str(&tail("issue_earlier_retired", format!("booking:{id}"), &old));
+            }
+            if let Some((_, cover, covering)) = ring.cover_of(&alt) {
+                text.push_str(&tail("issue_earlier_cover", format!("booking:{}", cover.writer.id), &covering));
+            }
         }
         text
     };
@@ -7698,6 +7815,7 @@ pub fn stop_line(site: u64, start: u64, len: u64, wait: &Wait, ring: &RefusedRin
             }
             None => (name::UNKNOWN_WRITER.to_string(), format!("slot{slot} rseq {rseq}"), "unknown".into(), "unknown (not in the ring)".into(), "unknown".into(), "none".into()),
         },
+        Wait::ResourceRefused(why) => (why.into(), "none".into(), "none".into(), why.into(), "none".into(), "none".into()),
         _ => ("none".into(), "none".into(), "none".into(), "none".into(), "none".into(), "none".into()),
     };
     // (The game code that called the readback helper, when the hook knew it: an offset in the game's image, 0 when not.)
@@ -8133,7 +8251,9 @@ pub fn install(reader: &mut Reader) -> Result<bool, String> {
 // ---------------------------------------------------------------------------------------------
 
 #[cfg(test)]
-pub(super) use self::tests::DepthTestLive;
+pub(super) use self::tests::{
+    DepthTestLive, fixture_completed_cpu_output, fixture_cross_flip_protection, fixture_output_receipts,
+};
 
 #[cfg(test)]
 mod tests {
@@ -8716,10 +8836,10 @@ mod tests {
         sh.note_unrecorded(span, r.slot, &r.spine, "refused_producer");
         assert!(blocked(r.slot));
 
-        // A possible shader write cuts the WordBook, but it proves no byte was replaced.
+        // Declaring a possible shader write proves no byte was replaced.
         r.queue.rec.lock().buffer_use(r.buf(a, 12), Use::Write);
-        sh.cut_fresh(&r.spine);
-        assert!(!sh.words.covers(a, 12));
+        sh.cut_fresh();
+        assert!(sh.words.covers(a, 12));
         assert!(blocked(r.slot));
 
         assert_eq!(r.queue.fill(a + 1, 1, 4), Err(CP_UNALIGNED));
@@ -9489,6 +9609,162 @@ mod tests {
         assert!(!rec.would_barrier(r.buf(a + 0x1000, 0x100), Use::Read));
     }
 
+    pub(in crate::gpu::native_frame) fn fixture_output_receipts() {
+        use super::super::resource::{
+            Backing, BindingProof, Content, Coverage, ImageId, Region, Resource, Storage, Store, VerifiedWrites,
+            WriteClaims, WriteDeclaration,
+        };
+        let r = Rig::new(true);
+        let mut rec = r.queue.rec.lock();
+        let cb = rec.cmd();
+        let cmd = at(crate::gpu::GFX, 0x40, 2);
+        let op = rec.operation(cmd, 0).unwrap();
+        let base = BASE + 0x40_0000;
+        let color = |base, image, format, aspect| Region {
+            resource: Resource::Image {
+                id: ImageId { logical: image, incarnation: 1 },
+                surface: Surface {
+                    base, image: vk::Image::from_raw(image), view: vk::ImageView::from_raw(image),
+                    format, extent: vk::Extent3D { width: 1280, height: 720, depth: 1 }, aspect, image_aspect: aspect,
+                },
+                span: Span { base, lo: 0, hi: 0, first: 0, count: 1 },
+            },
+            bytes: GuestRange { base, len: 1280 * 720 * 8 },
+            rect: None,
+            z: None,
+            samples: None,
+        };
+        let first = color(base, 1, vk::Format::R16G16B16A16_SFLOAT, vk::ImageAspectFlags::COLOR);
+        let second = color(base + 0x100_0000, 2, vk::Format::R16G16B16A16_SFLOAT, vk::ImageAspectFlags::COLOR);
+        let mut depth = color(base + 0x180_0000, 3, vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH);
+        depth.bytes.len = 1280 * 720 * 4;
+        let range = GuestRange { base: base + 0x200_0000, len: 0x10000 };
+        let storage = Region { resource: Resource::Buffer(r.buf(BASE + 0x2000, range.len)), bytes: range, ..first };
+        let mark = RangeMark { touched: 1, image: 1, cp: 1, map: crate::mem::MAP_GEN.load(Ordering::Acquire), copies: 1 };
+        let backing = |bytes: GuestRange| Backing {
+            allocation: 1, storage: Storage::Owned { bytes, offset: bytes.base, lifetime: 1 }, mark, watch: 1,
+        };
+        let declare = |output, usage, reach| WriteDeclaration { op, output, usage, reach, load: Coverage::None, overwrite: Coverage::Whole };
+        let mut outputs = Vec::new();
+        for (output, (usage, region)) in [(Use::Color, first), (Use::Color, second), (Use::Depth { write: true }, depth), (Use::Write, storage)]
+            .into_iter().enumerate()
+        {
+            let declaration = declare(output as u32, usage, region);
+            let claim = rec.declare(declaration, &BindingProof::Prepared(op)).unwrap();
+            assert_eq!(rec.declare(declaration, &BindingProof::Prepared(op)), Ok(claim));
+            rec.reserve(claim, cb, &[backing(region.bytes)]).unwrap();
+            if matches!(region.resource, Resource::Image { .. }) {
+                rec.write_image_stamps(claim, 11, 12).unwrap();
+            }
+            outputs.push((claim, region));
+        }
+        let Resource::Image { id, surface, span } = first.resource else { unreachable!() };
+        let layer = Region {
+            resource: Resource::Image { id, surface, span: Span { first: 1, ..span } },
+            bytes: GuestRange { base: first.bytes.base + first.bytes.len, ..first.bytes },
+            ..first
+        };
+        let layer_claim = rec.declare(declare(0, Use::Color, layer), &BindingProof::Prepared(op)).unwrap();
+        rec.reserve(layer_claim, cb, &[backing(layer.bytes)]).unwrap();
+        outputs.push((layer_claim, layer));
+        let clash = rec.declare(declare(4, Use::Color, first), &BindingProof::Prepared(op)).unwrap();
+        assert_eq!(rec.reserve(clash, cb, &[backing(first.bytes)]), Err("write_unordered_overlap"));
+        rec.cancel(clash).unwrap();
+        let mut receipts = Vec::new();
+        for (claim, region) in outputs {
+            let content = if matches!(region.resource, Resource::Image { .. }) { Content::Native } else { Content::Plain };
+            rec.recorded(claim, cb, &[Store { region, overwrite: Coverage::Whole, content, origin: None }], &mut receipts).unwrap();
+            assert_eq!(rec.cancel(claim), Err("write_claim_missing"));
+        }
+        let checked = VerifiedWrites::check(&mut receipts, |_| panic!("prepared input has no GPU lookup")).unwrap();
+        assert_eq!(checked.pieces().len(), 5);
+        let handoff = GuestRange { base, len: 0x10000 };
+        assert_eq!(checked.pieces()[0].backing().clip(handoff).unwrap(), backing(handoff));
+        assert_eq!(checked.pieces()[0].stamps(), (11, Some(12)));
+        assert_eq!(checked.pieces()[4].stamps(), (0, None));
+        checked.drain().for_each(drop);
+
+        assert_eq!(rec.declare(declare(0, Use::Color, first), &BindingProof::Prepared(op)), Err("write_claim_consumed"));
+        let before_split = rec.declare(declare(5, Use::Color, first), &BindingProof::Prepared(op)).unwrap();
+        r.spine.flush(r.slot).unwrap();
+        let cb = rec.cmd();
+        let op = rec.operation(cmd, 0).unwrap();
+        let restored = WriteClaims::carry(&mut *rec, before_split, op, &BindingProof::Prepared(op)).unwrap();
+        assert_eq!(rec.reserve(before_split, cb, &[backing(first.bytes)]), Err("write_claim_missing"));
+        rec.reserve(restored, cb, &[backing(first.bytes)]).unwrap();
+        rec.write_image_stamps(restored, 21, 22).unwrap();
+        let region = Region { rect: Some((16, 16, 48, 48)), ..first };
+        rec.recorded(restored, cb, &[Store { region, overwrite: Coverage::Whole, content: Content::Native, origin: None }], &mut receipts).unwrap();
+        assert_eq!(receipts[0].store().region.rect, region.rect);
+        assert_eq!(receipts[0].declaration().op, op);
+
+        // A later operation in the same recording gets its own output.
+        let next = rec.operation(at(crate::gpu::GFX, 0x44, 3), 0).unwrap();
+        let claim = rec.declare(WriteDeclaration { op: next, ..declare(0, Use::Color, first) }, &BindingProof::Prepared(next)).unwrap();
+        rec.reserve(claim, cb, &[backing(first.bytes)]).unwrap();
+        rec.cancel(claim).unwrap();
+    }
+
+    pub(in crate::gpu::native_frame) fn fixture_cross_flip_protection() {
+        let r = Rig::new(true);
+        let sh = &r.queue.shared;
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let a = BASE + 0x1000;
+        let stamp = note_over(&r, a, "known_output_missing");
+        let blocked = Wait::UnrunWriter { rseq: stamp, slot: r.slot };
+        sh.flip();
+        sh.flip();
+        assert_eq!(hooks.wait_for_writers(a, 0x80), blocked);
+        let _pump = Pump::start(&r.fake, &r.spine);
+        r.queue.rec.lock().cp_fill(r.buf(a, 0x40), 0).unwrap();
+        sh.cut_fresh();
+        assert_eq!(hooks.wait_for_writers(a, 0x80), blocked, "partial replacement protects the tail");
+        r.queue.rec.lock().cp_fill(r.buf(a + 0x40, 0x40), 0).unwrap();
+        sh.cut_fresh();
+        assert!(matches!(hooks.wait_for_writers(a, 0x80), Wait::Done | Wait::NoWriter));
+
+        let other = r.spine.attach(17, "other").unwrap();
+        let range = GuestRange { base: a, len: 0x80 };
+        sh.note_unrecorded(range, other, &r.spine, "unordered_writer");
+        let stamp = sh.words.look(a, range.len).refused.unwrap().0;
+        r.queue.rec.lock().cp_fill(r.buf(a, range.len), 0).unwrap();
+        sh.cut_fresh();
+        assert_eq!(sh.words.look(a, range.len).refused, Some((stamp, other)));
+        assert_eq!(hooks.wait_for_writers(a, range.len), Wait::UnrunWriter { rseq: stamp, slot: other });
+        sh.words.forget(&[(a, a + range.len)]);
+
+        let mut delta = Unrun::default();
+        delta.raise("unknown_extent");
+        let unbounded = sh.publish(&delta, r.slot, &r.spine).unwrap().stamp;
+        let unknown = Wait::UnknownWriter { rseq: unbounded, slot: r.slot };
+        sh.flip();
+        sh.flip();
+        assert_eq!(hooks.wait_for_writers(a, 0x80), unknown);
+        let unrelated = GuestRange { base: a + 0x1000, len: 0x80 };
+        assert!(UnrunBook::live_call(&sh.book, &mut Unrun::default()).covers(unrelated));
+        assert_eq!(hooks.wait_for_writers(unrelated.base, unrelated.len), unknown);
+        let mut device = Unrun::default();
+        device.device_ranged("desc_gpu_written_store");
+        let unresolved = sh.publish(&device, r.slot, &r.spine).unwrap();
+        assert_eq!(unresolved.cause, Some("desc_gpu_written_store"));
+        sh.flip();
+        assert_eq!(hooks.wait_for_writers(a, 0x80), Wait::UnknownWriter { rseq: unresolved.stamp, slot: r.slot });
+    }
+
+    pub(in crate::gpu::native_frame) fn fixture_completed_cpu_output() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let a = BASE + 0x1000;
+        let missing = note_over(&r, a + 4, "output_never_produced");
+        r.queue.rec.lock().buffer_use(r.buf(a, 4), Use::Write);
+        r.spine.release(r.slot, vec![Effect::Label { addr: a, value: 0xcafef00d, wide: false }]).unwrap();
+        assert_eq!(r.host.get(a), 0, "the effect has not completed");
+        let _pump = Pump::start(&r.fake, &r.spine);
+        assert!(matches!(hooks.wait_for_writers(a, 4), Wait::Done | Wait::NoWriter));
+        assert_eq!(r.host.get(a), 0xcafef00d);
+        assert_eq!(hooks.wait_for_writers(a + 4, 4), Wait::UnrunWriter { rseq: missing, slot: r.slot });
+    }
+
     // ---- the ring, and the hooks ----
 
     #[test]
@@ -9565,8 +9841,8 @@ mod tests {
         let a = BASE + 0x1000;
         let _rseq = note_over(&r, a, "live_cp_not_recorded");
         // A native write of the first half only: the second half is still unrun output.
-        r.queue.rec.lock().buffer_use(r.buf(a, 0x40), Use::Write);
-        r.queue.shared.cut_fresh(&r.spine);
+        r.queue.rec.lock().cp_fill(r.buf(a, 0x40), 0).unwrap();
+        r.queue.shared.cut_fresh();
         let _pump = Pump::start(&r.fake, &r.spine);
         r.spine.end_submission(r.slot, 1, true).unwrap();
         assert!(matches!(hooks.wait_for_writers(a + 0x40, 0x40), Wait::UnrunWriter { .. }), "the bytes past the write are still noted");
@@ -9576,7 +9852,7 @@ mod tests {
         assert!(!r.arena.words.covers(a, 0x40), "the note over the written half is gone");
         assert!(r.arena.words.covers(a + 0x40, 0x40));
         // A write over the rest, recorded through a consumer's own feed (the stamp of the call): cut too.
-        r.queue.rec.lock().buffer_use(r.buf(a + 0x40, 0x40), Use::Write);
+        r.queue.rec.lock().cp_fill(r.buf(a + 0x40, 0x40), 0).unwrap();
         r.queue.shared.publish(&Unrun::default(), r.slot, &r.spine);
         assert!(!r.arena.words.covers(a, 0x80));
         r.spine.end_submission(r.slot, 1, true).unwrap();
@@ -9589,7 +9865,7 @@ mod tests {
         let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
         let a = BASE + 0x1000;
         // The native write first, then a refused command over the same bytes: the newest writer is the refused one.
-        r.queue.rec.lock().buffer_use(r.buf(a, 0x80), Use::Write);
+        r.queue.rec.lock().cp_fill(r.buf(a, 0x80), 0).unwrap();
         let rseq = note_over(&r, a, "live_cp_not_recorded");
         let _pump = Pump::start(&r.fake, &r.spine);
         r.spine.end_submission(r.slot, 1, true).unwrap();
@@ -10424,7 +10700,7 @@ mod tests {
         assert!(line.contains("prepublish_refused=q64 #38"), "{line}");
         assert!(line.contains("first_unknown_rseq=Some("), "{line}");
         assert!(sh.flip());
-        assert_eq!(hooks.wait_for_writers(cpu, 4), Wait::NoWriter);
+        assert_eq!(hooks.wait_for_writers(cpu, 4), wait);
         assert!(matches!(hooks.wait_for_writers(args + 8, 4), Wait::UnrunWriter { .. }));
     }
 
@@ -10482,7 +10758,8 @@ mod tests {
         };
         let a = BASE + 0x2000;
         let line = line_for(Some(GuestRange { base: a, len: 0x10 }));
-        assert!(line.contains("root q7 #9 program none earlier (after 1 steps)"), "{line}");
+        assert!(line.contains("root q8 #11 program none later (after 1 steps)"), "{line}");
+        assert!(line.contains("issue_earlier_chain=") && line.contains("q7 #9 program none earlier"), "{line}");
         assert!(line.contains(&format!("prepublish_owners={a:#x}+0x10:")), "{line}");
         assert!(line.contains("(q8 #11) owners_more=0 owned_scan=0x10/0x10/0x10 followed_prepublish=overwritten book_overflow=false book_changed=false"), "{line}");
         let line = line_for(Some(GuestRange { base: a + 8, len: 8 }));
@@ -10709,12 +10986,12 @@ mod tests {
                 first(refusal::UNRUN_WRITER_READ, a), "skip", true, None);
             stop_of(&r, &hooks, w)
         };
-        // The later writer owns every byte: the receipt and its chain, the earliest writer still the root.
+        // The later writer owns every byte. Keep the earlier writer as evidence.
         let line = line_for(Some(input));
-        assert!(line.contains("root q7 #9 program none earlier (after 1 steps)"), "{line}");
+        assert!(line.contains("root q8 #11 program none later (after 1 steps)"), "{line}");
         assert!(line.contains("prepublish_latest=none"), "{line}");
         assert!(line.contains(&format!("(q8 #11) issue_latest_range={a:#x}+0x10 issue_latest_whole=true issue_latest_complete=true")), "{line}");
-        assert!(line.contains(" issue_latest_chain=") && line.contains(" q8 #11 program none later addr 0x20 "), "{line}");
+        assert!(line.contains(" issue_earlier_chain=") && line.contains(" q7 #9 program none earlier addr 0x10 "), "{line}");
         assert!(!line.contains(" latest_chain="), "{line}");
         // A later writer of part of the bytes: named, not whole, no chain of its own, the earliest writer still owns the rest.
         let line = line_for(Some(GuestRange { base: a + 8, len: 8 }));
@@ -10749,13 +11026,11 @@ mod tests {
         };
         let proven = LiveLatest { range, stamp: Some(2), whole: true, complete: true };
         let line = line_for(None, proven);
-        assert!(line.contains("root q7 #1 program none first_refusal (after 1 steps)"), "{line}");
+        assert!(line.contains("root q8 #2 program none latest_refusal (after 1 steps)"), "{line}");
         assert!(line.contains(&format!("issue_latest=2(q8 #2) issue_latest_range={BASE:#x}+0x4 issue_latest_whole=true issue_latest_complete=true")), "{line}");
-        let alt = format!(" end root_refusal issue_latest_chain=2 q8 #2 program none latest_refusal addr {BASE:#x} flip 3 would {BASE:#x}+0x4 x1 end root_refusal flip 4");
-        assert!(line.contains(&alt), "{line}");
-        // The same command `prepublish_latest` already chains is shown once, under that name.
+        assert!(line.contains("issue_earlier_chain=1 q7 #1 program none first_refusal"), "{line}");
         let line = line_for(Some(2), proven);
-        assert_eq!((line.matches(" latest_chain=").count(), line.matches("issue_latest_chain=").count()), (1, 0), "{line}");
+        assert_eq!((line.matches(" latest_chain=").count(), line.matches("issue_earlier_chain=").count()), (0, 1), "{line}");
         // Receipts that prove nothing print themselves and add no chain: partial, index lost (with or without a stamp), the followed writer,
         // a command the ring no longer holds, another range.
         for (receipt, text) in [
@@ -10768,7 +11043,7 @@ mod tests {
         ] {
             let line = line_for(None, receipt);
             assert!(line.contains(text), "{line}");
-            assert!(!line.contains("issue_latest_chain="), "{line}");
+            assert!(!line.contains("issue_earlier_chain="), "{line}");
             assert!(line.contains("root q7 #1 program none first_refusal (after 1 steps)") && line.contains("end root_refusal flip 4"), "{line}");
         }
     }
@@ -10863,9 +11138,8 @@ mod tests {
         assert!(line.contains(&format!("detail unknown_writer writer q{} #7 program d07cc984c3426d63 refusal ", crate::gpu::GFX)), "{line}");
         let refusal = r.queue.shared.ring.lock().get(rseq).map(|x| x.name).unwrap();
         assert!(!refusal.is_empty() && !line.contains("refusal none"), "{line}");
-        // A flip forgets the unknown writer (the book's own horizon): the same read is then clean again.
-        r.arena.words.flip();
-        assert_eq!(hooks.wait_for_writers(a, 0x40), Wait::NoWriter);
+        r.queue.shared.flip();
+        assert_eq!(hooks.wait_for_writers(a, 0x40), w);
     }
 
     #[test]
@@ -10947,8 +11221,8 @@ mod tests {
         assert_eq!(hooks.wait_for_writers(word, 4), bounded, "the bounded refusal still wins");
         let witness = mask_word_stop::take(word, 4, bounded).expect("bounded STOP witness");
         assert!(witness.line(0, None).contains("refusal_stamp=bounded"));
-        r.arena.words.flip();
-        assert_eq!(hooks.wait_for_writers(word + 4, 4), Wait::NoWriter);
+        r.queue.shared.flip();
+        assert_eq!(hooks.wait_for_writers(word + 4, 4), Wait::UnknownWriter { rseq: 13, slot });
     }
 
     #[test]
@@ -10962,8 +11236,8 @@ mod tests {
         assert_eq!(w, Wait::UnknownWriter { rseq: stamp, slot: r.slot });
         let line = stop_line(0xa20cae, a, 0x40, &w, &r.queue.shared.ring.lock(), 1);
         assert!(line.contains("detail unknown_writer"), "{line}");
-        r.arena.words.flip();
-        assert_eq!(hooks.wait_for_writers(a + 0x9000, 0x40), Wait::NoWriter);
+        r.queue.shared.flip();
+        assert_eq!(hooks.wait_for_writers(a + 0x9000, 0x40), w);
     }
 
     #[test]
@@ -11755,7 +12029,7 @@ mod tests {
     }
 
     #[test]
-    fn live_clip_color_requires_one_unshared_color_declaration() {
+    fn live_clip_color_keeps_independent_eligible_outputs() {
         let rig = Rig::new(true);
         let mut rec = rig.queue.rec.lock();
         let a = vk::Image::from_raw(123);
@@ -11764,21 +12038,27 @@ mod tests {
         rec.image_uses(&[color, ImageUse::new(b, vk::ImageAspectFlags::COLOR, Use::Read)]);
         rec.cmd();
         assert_eq!(rec.color_claim(), Some(a));
-        assert!(rec.command_image.is_none());
+        assert!(!rec.command_outputs.iter().any(|(_, usage, _)| *usage == Use::Write));
         rec.begin_call();
         assert!(rec.color_claim().is_none());
         for invalid in [
             vec![color.shared()], vec![ImageUse::color_level(a, 1, (0, 1))],
             vec![ImageUse::color(a, (1, 1))], vec![ImageUse::color(a, (0, 2))],
-            vec![color, ImageUse::color(b, (0, 1))],
-            vec![ImageUse::new(b, vk::ImageAspectFlags::COLOR, Use::Write), color],
         ] {
             rec.begin_call();
             rec.image_uses(&invalid);
             rec.cmd();
             assert!(rec.color_claim().is_none());
-            assert!(rec.command_image.is_none());
         }
+        rec.begin_call();
+        rec.image_uses(&[color, ImageUse::color(b, (0, 1))]);
+        rec.cmd();
+        assert!(rec.has_color_claim(a) && rec.has_color_claim(b));
+        rec.begin_call();
+        rec.image_uses(&[ImageUse::new(b, vk::ImageAspectFlags::COLOR, Use::Write), color]);
+        rec.cmd();
+        assert!(rec.has_color_claim(a));
+        assert!(rec.command_outputs.iter().any(|&(image, u, _)| image == b && u == Use::Write));
     }
 
     #[test]
@@ -11805,20 +12085,20 @@ mod tests {
     }
 
     #[test]
-    fn live_clip_layers_require_one_storage_declaration() {
+    fn live_clip_layers_keep_storage_with_an_independent_transfer() {
         let rig = Rig::new(true);
         let mut rec = rig.queue.rec.lock();
         let image = vk::Image::from_raw(123);
         let color = vk::ImageAspectFlags::COLOR;
         rec.image_use(image, color, Use::Write);
         rec.cmd();
-        assert_eq!(rec.command_image.map(|c| c.0), Some(image));
+        assert!(rec.command_outputs.iter().any(|&(held, u, _)| held == image && u == Use::Write));
         rec.begin_call();
-        assert!(rec.command_image.is_none());
+        assert!(rec.command_outputs.is_empty());
         rec.image_use(image, color, Use::Write);
         rec.image_use(vk::Image::from_raw(124), color, Use::TransferDst);
         rec.cmd();
-        assert!(rec.command_image.is_none());
+        assert!(rec.command_outputs.iter().any(|&(held, u, _)| held == image && u == Use::Write));
     }
 
     #[test]
@@ -13301,9 +13581,11 @@ mod tests {
         assert!(!sh.book.is_clear());
         // A call that noted nothing publishes nothing (and takes no stamp).
         assert!(sh.publish(&Unrun::default(), r.slot, &r.spine).is_none());
-        // A flip forgets the unknown writer and keeps the ranges.
+        // A flip keeps the unknown writer and the ranges.
         assert!(sh.flip());
-        assert!(sh.book.book.read().covers_known(GuestRange { base: BASE + 0x110, len: 4 }) && sh.book.book.read().unknown == 0);
+        let book = sh.book.book.read();
+        assert!(book.covers_known(GuestRange { base: BASE + 0x110, len: 4 }));
+        assert_eq!(book.unknown, 1);
     }
 
     #[test]
@@ -13901,6 +14183,7 @@ mod tests {
         }
         fn run(&mut self, _at: &At, _c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
             cx.images.mark_written(BASE + 0x40);
+            live_draw::note_thread_call_for_test();
             Verdict::Done
         }
     }
@@ -14106,7 +14389,10 @@ mod tests {
         fn runs(&self) -> bool {
             true
         }
-        fn run(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>) -> Verdict {
+        fn run(&mut self, at: &At, _c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
+            cx.io.rec.write_claims().unwrap().no_draw(*at, super::super::resource::NoDraw::ZeroCount {
+                elements: 0, instances: 1,
+            }).unwrap();
             Verdict::Done
         }
     }

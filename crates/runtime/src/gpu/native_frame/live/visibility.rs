@@ -1,0 +1,624 @@
+//! Live reads use A's physical history and J's queue dependencies. Only
+//! evidence collection runs under the image store lock.
+
+use super::super::{
+    compute::GuestRange,
+    issue::seam::{Arena, BufRef, Use},
+    resource::{
+        Access, Backing, Blocker, Content, CpuWriteHistory, Dependency, Destination, Evidence,
+        LookupValidation, Operation, Producer, QueueOrder, RecordedWrite, Region, Resource,
+        ResourceHistory, UnresolvedDestination, VerifiedWrites, VersionId, Visibility, checked_end,
+    },
+};
+use super::{LiveArena, LiveShared, QueueArena};
+use std::sync::{Arc, Weak};
+
+pub(crate) struct Providers {
+    pub order: Weak<dyn QueueOrder + Send + Sync>,
+    pub cpu: Arc<dyn CpuWriteHistory + Send + Sync>,
+    pub store: Weak<LiveShared>,
+}
+
+enum CpuRuns {
+    One(Backing),
+    Many(Vec<Backing>),
+}
+
+impl CpuRuns {
+    fn pieces(&self) -> &[Backing] {
+        match self {
+            Self::One(run) => std::slice::from_ref(run),
+            Self::Many(runs) => runs,
+        }
+    }
+}
+
+impl Providers {
+    pub(super) fn order(&self) -> Result<Arc<dyn QueueOrder + Send + Sync>, &'static str> {
+        self.order
+            .upgrade()
+            .ok_or("resource_queue_order_unavailable")
+    }
+
+    pub(super) fn store(&self) -> Result<Arc<LiveShared>, &'static str> {
+        self.store.upgrade().ok_or("resource_history_unavailable")
+    }
+
+    fn check_mapping(&self, pieces: &[Backing]) -> Result<(), &'static str> {
+        let generation = self.cpu.generation();
+        for &piece in pieces {
+            if piece.mapping() != generation {
+                return Err("cpu_write_mapping_changed");
+            }
+        }
+        Ok(())
+    }
+
+    fn cpu_runs(&self, arena: &LiveArena, request: Region) -> Result<CpuRuns, &'static str> {
+        match self.cpu.capture(request.bytes) {
+            Ok(cursor) => Ok(CpuRuns::One(cursor.run)),
+            Err(why) => {
+                let mut runs = Vec::new();
+                self.store()?
+                    .lock_images()
+                    .0
+                    .with_aliases(&mut |aliases| {
+                        aliases.resident(arena, request, &mut |_, backing| {
+                            runs.try_reserve(1).map_err(|_| "resource_read_memory")?;
+                            runs.push(backing);
+                            Ok(())
+                        })
+                    })
+                    .map_err(|_| why)?;
+                super::write_claims::covered_backing(request.bytes, &runs)?;
+                Ok(CpuRuns::Many(runs))
+            }
+        }
+    }
+
+    pub(super) fn cpu_read(
+        &self,
+        arena: &LiveArena,
+        bytes: GuestRange,
+        deadline: std::time::Instant,
+    ) -> Result<(), &'static str> {
+        let order = self.order()?;
+        let access = Access::CpuRead { slot: None };
+        let request = Region {
+            resource: Resource::Host,
+            bytes,
+            rect: None,
+            z: None,
+            samples: None,
+        };
+        let mut previous: Option<CpuRuns> = None;
+        let mut last_edge = None;
+        loop {
+            let runs = self.cpu_runs(arena, request)?;
+            if let Some(old) = previous.as_ref() {
+                if old.pieces().len() != runs.pieces().len()
+                    || old
+                        .pieces()
+                        .iter()
+                        .zip(runs.pieces())
+                        .any(|(a, b)| a.allocation != b.allocation || a.storage != b.storage)
+                {
+                    return Err("cpu_write_mapping_changed");
+                }
+            }
+            let dependency = self.check(&*order, access, request, runs.pieces())?;
+            previous = Some(runs);
+            let batch = match dependency {
+                Dependency::Ready => return Ok(()),
+                Dependency::Submit(batch) | Dependency::Wait(batch) => batch,
+                Dependency::Retry => return Err("resource_cpu_dependency_retry"),
+            };
+            let phase = order.phase(batch).map_err(|stop| stop.0)?;
+            let edge = (dependency, phase);
+            if last_edge == Some(edge) || std::time::Instant::now() >= deadline {
+                return Err("resource_cpu_dependency_pending");
+            }
+            last_edge = Some(edge);
+            match order.advance(batch, access).map_err(|stop| stop.0)? {
+                Dependency::Ready | Dependency::Retry => {}
+                _ => return Err("resource_cpu_dependency_pending"),
+            }
+        }
+    }
+
+    fn check(
+        &self,
+        order: &dyn QueueOrder,
+        access: Access,
+        request: Region,
+        runs: &[Backing],
+    ) -> Result<Dependency, &'static str> {
+        let store = self.store()?;
+        self.check_mapping(runs)?;
+        let mut proof = None;
+        store.live_history(&mut |history| {
+            let read = inspect(history, access, request, runs)?;
+            if read.iter().any(|piece| piece.writer.is_some()) {
+                proof = Some(read);
+            } else {
+                revalidate_read(history, access, &read)?;
+            }
+            Ok(())
+        })?;
+        if let Some(proof) = proof {
+            // Queue state can acquire submit locks. Check it after dropping
+            // the history lock, then revalidate before using the receipts.
+            for piece in proof.iter() {
+                let Some(writer) = piece.writer else { continue };
+                let dependency = order.dependency(writer, access).map_err(|stop| stop.0)?;
+                if dependency != Dependency::Ready {
+                    self.check_mapping(runs)?;
+                    return Ok(dependency);
+                }
+            }
+            store.live_history(&mut |history| revalidate_read(history, access, &proof))?;
+        }
+        self.check_mapping(runs)?;
+        Ok(Dependency::Ready)
+    }
+}
+
+fn blocker_reason(blocked: &Blocker) -> &'static str {
+    match blocked {
+        Blocker::Skipped { why, .. } => why,
+        Blocker::Possible(write) => write.why,
+    }
+}
+
+struct ReadPiece {
+    version: VersionId,
+    region: Region,
+    backing: Backing,
+    writer: Option<Operation>,
+}
+
+fn revalidate_read(
+    history: &mut dyn ResourceHistory,
+    access: Access,
+    proof: &super::write_claims::OutputList<ReadPiece>,
+) -> Result<(), &'static str> {
+    for piece in proof.iter() {
+        history.revalidate(piece.version, piece.region, piece.backing, access)?;
+    }
+    if let Access::Gpu { op, .. } = access {
+        for piece in proof.iter() {
+            history.retain(piece.version, op.batch)?;
+        }
+    }
+    Ok(())
+}
+
+fn inspect(
+    history: &dyn ResourceHistory,
+    access: Access,
+    request: Region,
+    runs: &[Backing],
+) -> Result<super::write_claims::OutputList<ReadPiece>, &'static str> {
+    super::write_claims::covered_backing(request.bytes, runs)?;
+    let mut result = super::write_claims::OutputList::default();
+    let is_bytes = matches!(
+        request.resource,
+        Resource::Host | Resource::Buffer(_) | Resource::Metadata(_)
+    );
+    let end = checked_end(request.bytes)?;
+    let mut next = request.bytes.base;
+    history.inspect(request, runs, access, &mut |clip, evidence| {
+        if is_bytes {
+            let clip_end = checked_end(clip.bytes)?;
+            if clip.bytes.base != next || clip_end > end {
+                return Err("resource_incomplete_contents");
+            }
+            next = clip_end;
+        }
+        result.push_piece(read_piece(is_bytes, clip, evidence, runs)?)
+    })?;
+    if result.is_empty() {
+        return Err("resource_missing_contents");
+    }
+    if is_bytes && next != end {
+        return Err("resource_incomplete_contents");
+    }
+    Ok(result)
+}
+
+fn read_piece(
+    is_bytes: bool,
+    clip: Region,
+    evidence: Evidence<'_>,
+    runs: &[Backing],
+) -> Result<ReadPiece, &'static str> {
+    let version = match evidence {
+        Evidence::Version(version) => version,
+        Evidence::Blocked(blocker) => return Err(blocker_reason(blocker)),
+        Evidence::Missing(why) => return Err(why),
+    };
+    let backing = runs
+        .iter()
+        .find_map(|run| run.clip(clip.bytes).ok())
+        .ok_or("resource_missing_backing")?;
+    if let Content::Unknown(why) = version.content {
+        return Err(why);
+    }
+    if matches!(version.content, Content::Pending { .. }) {
+        return Err("resource_contents_pending");
+    }
+    if is_bytes && !matches!(version.content, Content::Plain) {
+        return Err("resource_bytes_unavailable");
+    }
+    let writer = match &version.producer {
+        Producer::Gpu { write, .. } => Some(write.declaration().op),
+        Producer::Host { .. } => None,
+    };
+    Ok(ReadPiece {
+        version: version.id,
+        region: clip,
+        backing,
+        writer,
+    })
+}
+
+/// Check the resolver's witness before asking A to replace a blocker.
+/// A owns the occurrence comparison and indexes the resulting physical reach.
+fn validate_resolution(
+    previous: &UnresolvedDestination,
+    resolved: &Destination,
+    generation: u64,
+) -> Result<(), &'static str> {
+    let descriptor = previous
+        .descriptor
+        .as_ref()
+        .ok_or("resource_descriptor_unproven")?;
+    if descriptor.generation == 0 || descriptor.mark.map != generation {
+        return Err("resource_stale_descriptor");
+    }
+    let (bounds, runs, aliases) = match resolved {
+        Destination::Allocation {
+            bounds,
+            runs,
+            aliases,
+        } => (*bounds, &**runs, &**aliases),
+        Destination::Exact {
+            region,
+            runs,
+            aliases,
+        } => (region.bytes, &**runs, &**aliases),
+        Destination::Unbounded => return Err("resource_destination_unbounded"),
+    };
+    super::write_claims::covered_backing(bounds, runs)?;
+    if runs
+        .iter()
+        .chain(aliases)
+        .any(|run| run.mark.map != generation)
+    {
+        return Err("cpu_write_mapping_changed");
+    }
+    for alias in aliases {
+        let mut proven = false;
+        for run in runs {
+            proven |= run.overlaps(*alias)?;
+        }
+        if !proven {
+            return Err("resource_alias_unproven");
+        }
+    }
+    Ok(())
+}
+
+impl Visibility for QueueArena<'_> {
+    fn check(
+        &self,
+        access: Access,
+        request: Region,
+        runs: &[Backing],
+    ) -> Result<Dependency, &'static str> {
+        let providers = self.inner.resource_providers()?;
+        let order = providers.order()?;
+        providers.check(&*order, access, request, runs)
+    }
+
+    fn narrow(
+        &self,
+        previous: &UnresolvedDestination,
+        resolved: Destination,
+    ) -> Result<(), &'static str> {
+        let providers = self.inner.resource_providers()?;
+        let store = providers.store()?;
+        validate_resolution(previous, &resolved, providers.cpu.generation().0)?;
+        // A compares the original descriptor generation, inputs and current
+        // blocker under the store lock before replacing that one occurrence.
+        store.live_history(&mut |history| history.narrow(previous, resolved.clone()))
+    }
+
+    fn indirect(
+        &self,
+        reader: Operation,
+        request: GuestRange,
+        runs: &[Backing],
+    ) -> Result<BufRef, &'static str> {
+        checked_end(request)?;
+        let b = self.locate_dispatch_buffer(request)?;
+        let region = Region {
+            resource: Resource::Buffer(b),
+            bytes: request,
+            rect: None,
+            z: None,
+            samples: None,
+        };
+        (self.check(
+            Access::Gpu {
+                op: reader,
+                usage: Use::Indirect,
+            },
+            region,
+            runs,
+        )? == Dependency::Ready)
+            .then_some(b)
+            .ok_or("indirect_args_dependency_pending")
+    }
+}
+
+impl LiveArena {
+    pub(super) fn resource_providers(&self) -> Result<&Providers, &'static str> {
+        self.resource_providers
+            .get()
+            .ok_or("resource_visibility_unavailable")
+    }
+}
+
+impl LiveShared {
+    /// Install once after A, J and O have supplied the live providers.
+    pub(crate) fn bind_resource_visibility(
+        self: &Arc<Self>,
+        order: &Arc<dyn QueueOrder + Send + Sync>,
+        cpu: Arc<dyn CpuWriteHistory + Send + Sync>,
+    ) -> Result<(), &'static str> {
+        self.arena
+            .resource_providers
+            .set(Providers {
+                order: Arc::downgrade(order),
+                cpu,
+                store: Arc::downgrade(self),
+            })
+            .map_err(|_| "resource_visibility_already_bound")
+    }
+
+    pub(super) fn live_history(
+        &self,
+        visit: &mut dyn FnMut(&mut dyn ResourceHistory) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        self.lock_images().0.with_history(visit)
+    }
+
+    /// Booking an actual identified destination must happen before
+    /// returning from its producer, so no consumer can read a stale version.
+    pub(crate) fn block_destination(
+        &self,
+        cause: UnresolvedDestination,
+    ) -> Result<(), &'static str> {
+        self.live_history(&mut |history| history.block(Blocker::Possible(cause.clone())))
+    }
+
+    pub(crate) fn publish_claims(
+        &self,
+        writes: &mut Vec<RecordedWrite>,
+        validation: Option<&dyn LookupValidation>,
+        ids: &mut Vec<VersionId>,
+    ) -> Result<Operation, &'static str> {
+        let first_id = ids.len();
+        let count = writes.len();
+        let op = writes.first().ok_or("publication_empty")?.declaration().op;
+        let checked = if writes.iter().all(|w| w.declaration().op == op) {
+            VerifiedWrites::check(writes, |ticket| {
+                validation
+                    .ok_or("gpu_lookup_validation_unavailable")?
+                    .result(ticket)
+            })
+        } else {
+            Err("publication_mixed_operations")
+        };
+        let error = match checked {
+            Ok(verified) => {
+                let mut cuts = Vec::new();
+                let snapshot = self.lock_images().0.with_aliases(&mut |aliases| {
+                    for write in verified.pieces() {
+                        aliases.cuts(write.store().region, &[write.backing()], &mut cuts)?;
+                    }
+                    Ok(())
+                });
+                let mut verified = Some(verified);
+                match snapshot.and_then(|()| {
+                    self.live_history(&mut |history| {
+                        history.publish(verified.take().ok_or("publication_reentered")?, &cuts, ids)
+                    })
+                }) {
+                    Ok(())
+                        if writes.is_empty() && ids.len().checked_sub(first_id) == Some(count) =>
+                    {
+                        return Ok(op);
+                    }
+                    Ok(()) => "publication_incomplete",
+                    Err(why) => why,
+                }
+            }
+            Err(why) => why,
+        };
+        self.live_history(&mut |history| {
+            for write in writes.iter() {
+                let intent = write.declaration();
+                history.block(Blocker::Skipped {
+                    at: intent.op.at,
+                    region: intent.reach,
+                    backing: write.backing().clip(intent.reach.bytes).ok(),
+                    why: error,
+                })?;
+            }
+            Ok(())
+        })?;
+        Err(error)
+    }
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn fixture_destination_proof() {
+    use super::super::{
+        compute::At,
+        issue::seam::RangeMark,
+        resource::{Descriptor, Storage},
+    };
+    use crate::mem::{BackingRun, DirectBacking};
+    use rdna::analysis::{ResKind, Resource as ShaderResource};
+
+    let mark = RangeMark {
+        touched: 1,
+        image: 1,
+        cp: 1,
+        map: 5,
+        copies: 1,
+    };
+    let at = At {
+        queue: 4,
+        submit: 2,
+        packet: 0x80,
+        seq: 3,
+    };
+    let shader = ShaderResource {
+        kind: ResKind::Global,
+        dwords: Vec::new(),
+        written: true,
+        read: false,
+        formatted: false,
+        atomic: false,
+        table: None,
+        extent: None,
+        proven_extent: Some(4),
+        proven_index: 0,
+        proven_voffset: 0,
+        proven_soffset: 0,
+        scalar: false,
+    };
+    let write = UnresolvedDestination {
+        at,
+        output: 1,
+        descriptor: Some(Descriptor {
+            program: 1,
+            binding: 1,
+            source: Arc::new(shader),
+            words: Some(GuestRange {
+                base: 0x1000,
+                len: 8,
+            }),
+            captured: Arc::from([]),
+            generation: 2,
+            mark,
+        }),
+        reach: Destination::Unbounded,
+        inputs: Arc::from([]),
+        why: "unknown_writer",
+    };
+    let direct = |guest, physical| Backing {
+        allocation: 3,
+        mark,
+        watch: 5,
+        storage: Storage::Direct(BackingRun {
+            guest,
+            backing: DirectBacking {
+                physical,
+                len: 4,
+                lifetime: 2,
+                exposure: 1,
+            },
+            writer_protected: true,
+        }),
+    };
+    let bytes = GuestRange {
+        base: 0x2000,
+        len: 4,
+    };
+    let store = direct(bytes.base, 0x4000);
+    let alias = direct(0x3000, 0x4000);
+    let disjoint = direct(0x5000, 0x6000);
+    let resolved = |aliases: Arc<[Backing]>| Destination::Allocation {
+        bounds: bytes,
+        runs: Arc::from([store]),
+        aliases,
+    };
+    assert_eq!(
+        validate_resolution(&write, &resolved(Arc::from([alias])), 5),
+        Ok(())
+    );
+    assert!(store.overlaps(alias).unwrap());
+    assert!(!store.overlaps(disjoint).unwrap());
+    assert_eq!(
+        validate_resolution(&write, &resolved(Arc::from([disjoint])), 5),
+        Err("resource_alias_unproven")
+    );
+    assert_eq!(
+        validate_resolution(&write, &resolved(Arc::from([alias])), 6),
+        Err("resource_stale_descriptor")
+    );
+    assert_eq!(
+        validate_resolution(&write, &Destination::Unbounded, 5),
+        Err("resource_destination_unbounded")
+    );
+
+    // The lane fixture supplies the same evidence shapes A exposes.
+    // The production read decision must propagate possible destinations
+    // and require a real byte version in both consumers.
+    use super::super::resource::ResourceVersion;
+    use ash::vk::{self, Handle};
+    let access = |resource, backing| Region {
+        resource,
+        bytes: super::write_claims::backing_bytes(backing),
+        rect: None,
+        z: None,
+        samples: None,
+    };
+    for resource in [
+        Resource::Host,
+        Resource::Buffer(BufRef {
+            buffer: vk::Buffer::from_raw(1),
+            offset: 0,
+            len: 4,
+        }),
+    ] {
+        let allow = access(resource, disjoint);
+        let version = ResourceVersion {
+            id: VersionId(1),
+            region: allow,
+            backing: disjoint,
+            producer: Producer::Host { event: 1 },
+            content: Content::Plain,
+            origin: None,
+        };
+        let narrowed = Blocker::Possible(UnresolvedDestination {
+            reach: resolved(Arc::from([alias])),
+            ..write.clone()
+        });
+        let unresolved = Blocker::Possible(write.clone());
+        assert!(read_piece(true, allow, Evidence::Version(&version), &[disjoint]).is_ok());
+        let overlap = access(resource, alias);
+        assert_eq!(
+            read_piece(true, overlap, Evidence::Blocked(&narrowed), &[alias]).err(),
+            Some("unknown_writer")
+        );
+        assert_eq!(
+            read_piece(true, allow, Evidence::Blocked(&unresolved), &[disjoint]).err(),
+            Some("unknown_writer")
+        );
+        assert_eq!(
+            read_piece(
+                true,
+                allow,
+                Evidence::Missing("resource_missing_contents"),
+                &[disjoint]
+            )
+            .err(),
+            Some("resource_missing_contents")
+        );
+    }
+}

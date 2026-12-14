@@ -251,6 +251,8 @@ impl Providers {
     }
 }
 
+/// The blocker's own verdict (the refusal of the writer it was booked for). A read that is not a carry call (`reader_named`) takes it as
+/// its refusal; a carry call takes its own name instead (`read_piece`).
 fn blocker_reason(blocked: &Blocker) -> &'static str {
     match blocked {
         Blocker::Skipped { why, .. } => why,
@@ -459,10 +461,11 @@ fn replaces_whole(write: &RecordedWrite) -> bool {
         && matches!(write.store().content, Content::Plain | Content::Clear(ClearValue::Fill(_)))
 }
 
-/// Why a piece of a read cannot be used. A GPU read of bytes that an earlier refused or unrun writer
-/// still blocks is the reader's own refusal (`unrun_writer_read`), not the writer's verdict: the writer's
-/// verdict stays on the writer, and the reader names the writer through `blocker`. Any other GPU read the same
-/// writer blocks (an image, or a read no reader names) keeps the writer's name as its refusal and still carries `blocker`.
+/// Why a piece of a read cannot be used. A GPU read that an earlier refused or unrun writer still blocks is the reader's own refusal
+/// (G487, a carry call, `reader_named`): `unrun_writer_read` for bytes, `read_before_write` for an image. Both are proof names the
+/// caller carries (`resolve::carries`). The writer's verdict stays on the writer, and the reader names the writer through `blocker`, so the
+/// census still books the writer as the root. Any other read the same writer blocks (a CPU read, a transfer or indirect read) keeps the
+/// writer's name as its refusal and still carries `blocker` (a CPU read names nobody).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Unread {
     why: &'static str,
@@ -472,6 +475,23 @@ struct Unread {
 impl From<&'static str> for Unread {
     fn from(why: &'static str) -> Self {
         Self { why, blocker: None }
+    }
+}
+
+/// The refusal of an image read that an unrun writer blocks: the image has no version of its own to read from yet (G487), the same name
+/// the history gives a read of an image nothing wrote.
+const IMAGE_BLOCKED_READ: &str = "read_before_write";
+
+/// Whether the read is a carry call that takes its own name under a blocker. Every GPU read of the live arena is a live call, and a live
+/// call is a carry call (`BookRef::carry`: a missing proof taints the command and it runs). A read of bytes is named when it is a shader
+/// read (`Use::Read`: the engine's plain bytes read; indirect and transfer reads keep the writer's name, as before). A read of an image is
+/// named when it is a shader read or a colour load (`Use::Color`, the load of an attachment the draw blends over, which the draw carries by
+/// `resolve::carries` too). A CPU read keeps the writer's verdict: its hook decides on what the readers took (`Hooks`), not here.
+fn reader_named(access: Access, is_bytes: bool) -> bool {
+    match access {
+        Access::Gpu { usage, .. } if is_bytes => matches!(usage, Use::Read),
+        Access::Gpu { usage, .. } => matches!(usage, Use::Read | Use::Color),
+        Access::CpuRead { .. } | Access::CpuWrite { .. } => false,
     }
 }
 
@@ -524,8 +544,9 @@ fn inspect(
     );
     let end = checked_end(request.bytes)?;
     let mut next = request.bytes.base;
-    // Only a GPU read of bytes is named after its blocker. A CPU read keeps the writer's own verdict.
-    let gpu_bytes_read = is_bytes && matches!(access, Access::Gpu { usage: Use::Read, .. });
+    // A carry call (a live GPU shader read, or an image's colour load) is named after its own refusal, never the writer's verdict. A
+    // CPU read keeps the writer's own verdict.
+    let named_by_reader = reader_named(access, is_bytes);
     let mut blocker = None;
     let walked = history.inspect(request, runs, access, &mut |clip, evidence| {
         if is_bytes {
@@ -535,7 +556,7 @@ fn inspect(
             }
             next = clip_end;
         }
-        let piece = read_piece(is_bytes, clip, evidence, runs, matches!(access, Access::CpuRead { .. }), gpu_bytes_read)
+        let piece = read_piece(is_bytes, clip, evidence, runs, matches!(access, Access::CpuRead { .. }), named_by_reader)
             .map_err(|unread| {
                 blocker = unread.blocker;
                 unread.why
@@ -577,8 +598,12 @@ fn read_piece(
 ) -> Result<ReadPiece, Unread> {
     let version = match evidence {
         Evidence::Version(version) => version,
+        // G487 carry: the reader's own name for the proof it lacks, whatever the blocker's verdict is (a skipped or refused writer's, or an
+        // unbounded blocker's). The blocker stays named, so the census books the writer as the root and the reader as derived. The
+        // command then runs on the memory or image as it stands in queue order, counted unproven by its caller.
         Evidence::Blocked(blocker) if named_by_reader => {
-            return Err(Unread { why: refusal::UNRUN_WRITER_READ, blocker: Some(blocker_at(blocker)) });
+            let why = if is_bytes { refusal::UNRUN_WRITER_READ } else { IMAGE_BLOCKED_READ };
+            return Err(Unread { why, blocker: Some(blocker_at(blocker)) });
         }
         // Not named by its reader: the refusal keeps the blocker's own name, and the blocker stays with it, so the census books the reader
         // as derived of that writer. A CPU read keeps the writer's own verdict and names nobody.
@@ -1355,6 +1380,50 @@ mod blocked_read_tests {
             assert_eq!(noted(), None);
         }
     }
+
+    /// N21-VB (G487): a GPU read of an image that an unrun writer blocks is the reader's own `read_before_write`, whatever the writer's
+    /// verdict is (a refused writer's, or an unbounded blocker's), and it still names the writer for the census. The writer's verdict
+    /// stays on the writer.
+    #[test]
+    fn a_blocked_gpu_read_of_an_image_is_the_readers_read_before_write_and_names_the_blocking_writer() {
+        let region = host(0x2000);
+        let run = backing(0x2000);
+        let writer = at(32, 7);
+        let image = |blocker: &Blocker, named| read_piece(false, region, Evidence::Blocked(blocker), &[run], false, named).err();
+        for (blocker, verdict) in [
+            (skipped(writer, region, run, "image_unresolved"), "image_unresolved"),
+            (skipped(writer, region, run, "stage_prepare_failed"), "stage_prepare_failed"),
+            (possible(writer), "unknown_writer"),
+        ] {
+            // The carry call: the reader's own name, the writer as the blocker.
+            assert_eq!(image(&blocker, true), Some(Unread { why: "read_before_write", blocker: Some(writer) }), "{verdict}");
+            // Must change nothing: a call that is not a carry call keeps the writer's name and still names the writer.
+            assert_eq!(image(&blocker, false), Some(Unread { why: verdict, blocker: Some(writer) }), "{verdict}");
+            // A CPU read keeps the writer's verdict and names nobody.
+            let cpu = read_piece(false, region, Evidence::Blocked(&blocker), &[run], true, false).err();
+            assert_eq!(cpu, Some(Unread { why: verdict, blocker: None }), "{verdict}");
+        }
+        // Must change nothing: an image no writer blocks and no version covers is still the read before any write, and a version is a piece.
+        let before = read_piece(false, region, Evidence::Missing("read_before_write"), &[run], false, true).err();
+        assert_eq!(before, Some(Unread { why: "read_before_write", blocker: None }));
+    }
+
+    /// N21-VB: which reads are carry calls that take their own name under a blocker. A shader read of bytes or an image, and the colour
+    /// load of an image, are. An indirect or transfer read, a write, and a CPU read or write are not and keep the writer's name.
+    #[test]
+    fn only_a_gpu_shader_read_or_an_image_colour_load_takes_its_own_name_under_a_blocker() {
+        let gpu = |usage| Access::Gpu { op: operation(at(32, 9)), usage };
+        for is_bytes in [true, false] {
+            assert!(reader_named(gpu(Use::Read), is_bytes), "a shader read, bytes={is_bytes}");
+            for usage in [Use::Write, Use::Indirect, Use::TransferSrc, Use::TransferDst, Use::Depth { write: false }] {
+                assert!(!reader_named(gpu(usage), is_bytes), "{usage:?} bytes={is_bytes} keeps the writer's name");
+            }
+            assert!(!reader_named(Access::CpuRead { slot: None }, is_bytes));
+            assert!(!reader_named(Access::CpuWrite { slot: None }, is_bytes));
+        }
+        assert!(reader_named(gpu(Use::Color), false), "the colour load of an image");
+        assert!(!reader_named(gpu(Use::Color), true), "no colour load of bytes exists: it keeps the writer's name");
+    }
 }
 
 #[cfg(test)]
@@ -1965,6 +2034,41 @@ mod h1_host_bytes_tests {
         assert_eq!(adopt_host_bytes(history, source, buffer(written), &[fresh], None, &|_| false).len(), 0);
         assert_eq!(adopt_host_bytes(history, source, buffer(written), &[fresh], None, &|_| true).len(), 1);
         assert_eq!(answers_as(&*history, source, buffer(written), &[fresh]), ["host"]);
+    }
+
+    /// N21-VB (G487), the live history end to end: bytes a refused writer's blocker covers, read by the GPU as a shader read, are the
+    /// reader's own `unrun_writer_read` and the census is told the writer; an unbounded blocker (it may have written anything) is the
+    /// same for every read of bytes anywhere. The same bytes read by the CPU, as a transfer source or as indirect arguments keep the
+    /// writer's verdict (must change nothing), and bytes no blocker covers are not refused.
+    #[test]
+    fn l2_a_blocked_gpu_shader_read_of_bytes_takes_the_readers_name_and_other_reads_keep_the_writers() {
+        let (mut images, cpu) = rig();
+        let history = images.resource_history();
+        let (region, run) = (buffer(range(0xa000, 16)), direct(0xa000, 16, cpu.now()));
+        let refused = At { queue: 0, submit: 1, packet: 0x1004, seq: 4 };
+        history.block(Blocker::Skipped { at: refused, region, backing: Some(run), why: "image_unresolved" }).unwrap();
+        let noted = || super::super::refusal_census::take_noted_blocked_read();
+        let _ = noted();
+        let gpu = |usage| Access::Gpu { op: operation(9, 9), usage };
+
+        assert_eq!(inspect(&*history, gpu(Use::Read), region, &[run]).err(), Some("unrun_writer_read"));
+        assert_eq!(noted(), Some(((0, 9, 0x1009), 0xa000, (0, 4, 0x1004))), "the writer stays the blocker the census books");
+        // Must change nothing: every other kind of read keeps the writer's verdict; the GPU ones still name the writer.
+        for usage in [Use::Indirect, Use::TransferSrc] {
+            assert_eq!(inspect(&*history, gpu(usage), region, &[run]).err(), Some("image_unresolved"), "{usage:?}");
+            assert_eq!(noted(), Some(((0, 9, 0x1009), 0xa000, (0, 4, 0x1004))), "{usage:?}");
+        }
+        assert_eq!(inspect(&*history, Access::CpuRead { slot: None }, region, &[run]).err(), Some("image_unresolved"));
+        assert_eq!(noted(), None, "a CPU read names nobody");
+
+        // An unbounded blocker holds every read of bytes: under carry each is the reader's own name, not the writer's `unknown_writer`.
+        history.block(Blocker::Possible(UnresolvedDestination {
+            at: refused, output: 1, descriptor: None, reach: Destination::Unbounded, inputs: Arc::from([]), why: "unknown_writer",
+        })).unwrap();
+        let (free, free_run) = (buffer(range(0xc000, 16)), direct(0xc000, 16, cpu.now()));
+        assert_eq!(inspect(&*history, gpu(Use::Read), free, &[free_run]).err(), Some("unrun_writer_read"));
+        assert_eq!(inspect(&*history, Access::CpuRead { slot: None }, free, &[free_run]).err(), Some("unknown_writer"));
+        let _ = noted();
     }
 }
 

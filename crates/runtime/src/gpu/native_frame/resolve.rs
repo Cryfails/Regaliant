@@ -636,6 +636,11 @@ fn carried_cell(cell: Result<Region, &'static str>, carry: bool) -> Result<Optio
 
 /// One region's pin answer in carry mode. `Ok(Some(pin))`: pinned. `Ok(None)`: it failed by a carried name and `note` (the caller's
 /// `on_unproven`) took it. Any other failure, or any failure with `carry` off, is the error.
+///
+/// A region whose writer the engine did not run (a refused or skipped command, or an unbounded blocker) fails here by the reader's own
+/// name, never the writer's verdict (G487 unit N21-VB, `live/visibility.rs` `read_piece`): `read_before_write` for an image,
+/// `unrun_writer_read` for bytes. Both are in [`carries`], so the read goes on, tainted. The writer stays the blocker the census books. A
+/// writer's own verdict (`image_unresolved`, `unknown_writer` ...) is not a carried name and is never needed here.
 fn carried_pin(
     pinned: Result<ImagePin, &'static str>, region: Region, carry: bool, note: &mut dyn FnMut(Region, &'static str),
 ) -> Result<Option<ImagePin>, &'static str> {
@@ -676,7 +681,9 @@ fn pin_each<'a>(
 /// other name keeps today's answer (a refusal is a B name: nothing to build the command from, or a device limit). A name that meets a
 /// site and is not here is a skip: the lane that meets it reports it so it can be added. The wrappers `image_unresolved` and
 /// `buffer_unresolved` are not here (their class is the inner name's), nor the waits (`wait_*`, which already carry on), nor
-/// the CPU-read names (`cpu_read_of_unrun_output`, `readback_*`, the live wrapper's).
+/// the CPU-read names (`cpu_read_of_unrun_output`, `readback_*`, the live wrapper's). A GPU read that an unrun writer blocks is named by the
+/// reader (`unrun_writer_read` for bytes, `read_before_write` for an image: `live/visibility.rs` `read_piece`), so the wrappers never reach
+/// this list from a blocked read; the writer keeps its own verdict and stays the blocker.
 #[cfg_attr(not(test), allow(dead_code))] // called by the draw and dispatch units (G487) when they merge
 pub(super) fn carries(why: &str) -> bool {
     matches!(why,
@@ -6187,5 +6194,45 @@ mod n20na_tests {
             let off = carried_pin(Err(name), region, false, &mut |_: Region, _: &'static str| panic!("carry off reports nothing"));
             assert_eq!(off.err(), Some(name));
         }
+    }
+
+    /// N21-VB (G487): a region whose writer is blocked fails by the reader's own name (`live/visibility.rs`), and both names are carried:
+    /// noted once with the region's base, the pin walk goes on, with carry off they are the error. The writer's own verdict is not a
+    /// carried name (must change nothing: a read that keeps the writer's name still refuses, in carry mode too).
+    #[test]
+    fn a_blocked_read_under_the_readers_own_name_is_carried_and_a_writers_verdict_is_not() {
+        for name in ["read_before_write", "unrun_writer_read"] {
+            assert!(carries(name), "{name}");
+            let region = Region::bare(BASE);
+            let mut noted = Vec::new();
+            let on = carried_pin(Err(name), region, true, &mut |r: Region, why: &'static str| noted.push((r.bytes.base, why)));
+            assert!(matches!(on, Ok(None)), "{name}");
+            assert_eq!(noted, vec![(BASE, name)]);
+            let off = carried_pin(Err(name), region, false, &mut |_: Region, _: &'static str| panic!("carry off reports nothing"));
+            assert_eq!(off.err(), Some(name));
+        }
+        for verdict in ["image_unresolved", "buffer_unresolved", "unknown_writer", "dispatch_unproven"] {
+            assert!(!carries(verdict), "{verdict}: a writer's verdict is the writer's");
+            let on = carried_pin(Err(verdict), Region::bare(BASE), true, &mut |_: Region, _: &'static str| panic!("not carried"));
+            assert_eq!(on.err(), Some(verdict));
+        }
+    }
+
+    /// N21-VB: a pin walk over several regions, one of which is blocked by an unrun writer, pins the others and goes on (the blocked one
+    /// adds no version and makes `zero` false), in carry mode, and stops at it with carry off.
+    #[test]
+    fn a_pin_walk_goes_past_a_blocked_region_in_carry_mode_only() {
+        let regions = || vec![
+            (Region::bare(BASE), false, None), (Region::bare(BASE + 0x1000), false, None), (Region::bare(BASE + 0x2000), false, None),
+        ];
+        let pin_one = |at: Region, _: bool, _: Option<&[VersionId]>| {
+            if at.bytes.base == BASE + 0x1000 { Err("read_before_write") } else { Ok(ImagePin { zero: true, versions: Vec::new() }) }
+        };
+        let mut noted = Vec::new();
+        let walked = pin_each(regions(), true, pin_one, true, &mut |r: Region, why: &'static str| noted.push((r.bytes.base, why)));
+        assert!(walked.as_ref().is_ok_and(|pin| !pin.zero), "a carried region makes zero false");
+        assert_eq!(noted, vec![(BASE + 0x1000, "read_before_write")]);
+        let strict = pin_each(regions(), true, pin_one, false, &mut |_: Region, _: &'static str| panic!("carry off reports nothing"));
+        assert_eq!(strict.err(), Some("read_before_write"));
     }
 }

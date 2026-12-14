@@ -2498,15 +2498,16 @@ pub struct PrevWrites {
     pub surfaces: Arc<BTreeSet<u64>>,
 }
 
-/// The dimension a stage reads an image resource as: the view type its translation declares the image variable with (`stagedecode::dim_agrees`
-/// decides it, `translate::declared_view`). The draw keys each T#'s view by it (`Group::textures`, `Group::storage`): one T# read as two
-/// dimensions has a view of each of the one image.
+/// The dimension a stage reads an image resource as, where it is not the T#'s own: the view type its translation declares the image variable with
+/// (`stagedecode::dim_agrees` decides it, `translate::declared_view`). The draw keys each T#'s view by it (`Group::textures`, `Group::storage`): one T# read
+/// as two dimensions has a view of each of the one image.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ViewForm {
-    /// Not recorded: a use made outside a stage's resolve (a table slot, an observation, a test), whose key is the T#'s own view.
+    /// The T#'s own view: a use made outside a stage's resolve (a table slot, an observation, a test), or a stage that declares the image as the dimension
+    /// of its T# (`draw::form_uses` records no form for it, so every shader that agrees with its T# keeps the key it always had).
     #[default]
     Unset,
-    /// The stage declares the image as this dimension.
+    /// The stage declares the image as this dimension, which is not the T#'s own: a view of the image as another type (`translate::view_need`).
     As(rdna::translate::ImageDim),
     /// Merged uses that declare different dimensions: one view cannot serve them (`merge`).
     Mixed,
@@ -2523,18 +2524,54 @@ impl ViewForm {
         }
     }
 
-    /// Whether the stage declares the image as a 2D array: the form `ImageUses::array_form` names (the sites of `images/tsharp.rs` and
-    /// `compute.rs` still read that field until they take this form).
+    /// Whether the stage declares the image as a 2D array: the form `ImageUses::array_form` names (the one-layer array of a 2D T#).
     pub fn is_array_2d(self) -> bool {
         self == ViewForm::As(rdna::translate::ImageDim::D2Array)
     }
 
-    /// The form the draw keys a T#'s view by: the views the engine makes of one T# today are its own and the one-layer 2D array of a 2D T#
-    /// (`images::view_form_built`), so every other form shares the T#'s own key, `Unset`, as an image table's entries do (a table's uses record no
-    /// form). When the view maker builds the other forms this returns the form itself, and every key site already carries it.
+    /// The form the draw keys a T#'s view by: the form itself. A form that is not the T#'s own is a view of its own, and the T#'s own view
+    /// (`Unset`) is the key a table's entries have, since a table's uses record no form (`images::view_form_built` lists the views that are made).
     pub fn key(self) -> ViewForm {
-        if self.is_array_2d() { self } else { ViewForm::Unset }
+        self
     }
+
+    /// The place of the form among the views of one T# in a draw (`second_view`): the own view first, then the declared dimensions in a fixed order.
+    pub fn rank(self) -> u8 {
+        use rdna::translate::ImageDim::*;
+        match self {
+            ViewForm::Unset => 0,
+            ViewForm::As(D1) => 1,
+            ViewForm::As(D2) => 2,
+            ViewForm::As(D3) => 3,
+            ViewForm::As(Cube) => 4,
+            ViewForm::As(D1Array) => 5,
+            ViewForm::As(D2Array) => 6,
+            ViewForm::As(D2Msaa) => 7,
+            ViewForm::As(D2MsaaArray) => 8,
+            ViewForm::As(CubeArray) => 9,
+            ViewForm::Mixed => 10,
+            ViewForm::As(D3OrD2) => 11,
+        }
+    }
+}
+
+/// Whether the view of a T# in `form` is the second view of that T# among `keys` (the `(T#, form)` keys of one draw's group): another view of the same T#
+/// with a smaller rank is held. Two views of one T# in one draw would take one bindless key, so the second takes the array purposes
+/// (`Purpose::array_of`: a purpose of its own for the view); the first keeps the plain ones, as the one view of a T# always did. A T# held in three forms has
+/// no purpose left for the third: the caller refuses it (`forms_of`).
+pub fn second_view<'a>(mut keys: impl Iterator<Item = &'a ([u32; 8], ViewForm)>, t: [u32; 8], form: ViewForm) -> bool {
+    keys.any(|(k, f)| *k == t && f.rank() < form.rank())
+}
+
+/// How many different forms the T# `t` is held in among `keys`, with `form` counted.
+pub fn forms_of<'a>(keys: impl Iterator<Item = &'a ([u32; 8], ViewForm)>, t: [u32; 8], form: ViewForm) -> usize {
+    let mut seen = vec![form];
+    for (k, f) in keys {
+        if *k == t && !seen.contains(f) {
+            seen.push(*f);
+        }
+    }
+    seen.len()
 }
 
 /// `ImageUses::form`. It names the view a use is made through, not what the use does: two uses that do the same things are equal whatever
@@ -2718,8 +2755,8 @@ impl ImageUses {
         ImageUses { form: FormTag(form), ..self }
     }
 
-    /// The form this use's view is keyed by (`ViewForm::key`); `array_form` set without a form (a use made outside a stage's resolve) is the
-    /// 2D-array form.
+    /// The form this use's view is keyed by (`ViewForm::key`); `array_form` set without a form (a use made outside a stage's resolve, or a stage whose spec is
+    /// the 2D array, own T# or not) is the 2D-array form.
     pub fn key_form(&self) -> ViewForm {
         if self.array_form { ViewForm::As(rdna::translate::ImageDim::D2Array) } else { self.form.0.key() }
     }
@@ -4724,12 +4761,29 @@ mod tests {
         assert_eq!(array.merge(ImageUses::default()).view_form(), ViewForm::As(D2Array));
         assert_eq!(plain.merge(array).view_form(), ViewForm::Mixed);
         assert_eq!(plain.merge(array).merge(plain).view_form(), ViewForm::Mixed);
-        // The key: the array form, else the T#'s own.
+        // The key: the form where there is one (a view of another dimension is a view of its own), else the T#'s own.
         assert_eq!(array.key_form(), ViewForm::As(D2Array));
-        for u in [ImageUses::default(), sample, plain, cube, sample.with_form(ViewForm::Mixed), sample.with_form(ViewForm::As(D3))] {
+        assert_eq!(cube.key_form(), ViewForm::As(CubeArray));
+        assert_eq!(plain.key_form(), ViewForm::As(D2));
+        assert_eq!(sample.with_form(ViewForm::As(D3)).key_form(), ViewForm::As(D3));
+        assert_eq!(sample.with_form(ViewForm::Mixed).key_form(), ViewForm::Mixed);
+        for u in [ImageUses::default(), sample] {
             assert_eq!(u.key_form(), ViewForm::Unset, "{:?}", u.view_form());
         }
         assert_eq!(ImageUses { array_form: true, ..sample }.key_form(), ViewForm::As(D2Array));
+        // The second view of a T# in a draw takes the array purposes: the smaller rank is the first, a third form has no purpose left.
+        let t = [1u32; 8];
+        let keys = [(t, ViewForm::Unset), (t, ViewForm::As(D2Array)), ([2u32; 8], ViewForm::As(D2))];
+        assert!(!second_view(keys.iter(), t, ViewForm::Unset));
+        assert!(second_view(keys.iter(), t, ViewForm::As(D2Array)));
+        assert!(!second_view(keys.iter(), [3u32; 8], ViewForm::As(D2Array)));
+        assert!(!second_view(keys[2..].iter(), [2u32; 8], ViewForm::As(D2)));
+        assert_eq!(forms_of(keys.iter(), t, ViewForm::As(D2Array)), 2);
+        assert_eq!(forms_of(keys.iter(), t, ViewForm::As(CubeArray)), 3);
+        assert_eq!(forms_of(keys.iter(), [3u32; 8], ViewForm::As(D2)), 1);
+        let all = [ViewForm::Unset, ViewForm::As(D1), ViewForm::As(D2), ViewForm::As(D3), ViewForm::As(Cube), ViewForm::As(D1Array), ViewForm::As(D2Array), ViewForm::As(D2Msaa), ViewForm::As(D2MsaaArray), ViewForm::As(CubeArray), ViewForm::Mixed];
+        let ranks: std::collections::BTreeSet<u8> = all.iter().map(|f| f.rank()).collect();
+        assert_eq!(ranks.len(), all.len(), "every form has a place of its own");
         // What the use does is not its form.
         assert_eq!(plain, sample);
         assert_eq!(array, cube);

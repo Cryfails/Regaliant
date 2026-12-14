@@ -221,7 +221,7 @@ impl StandIn {
     pub(in crate::gpu::native_frame) fn scratch_read(self, uses: ImageUses) -> bool {
         match self {
             StandIn::Uint | StandIn::Sint => uses.sample || uses.gather || uses.fetch,
-            _ => uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default(),
+            _ => uses.sample || uses.gather || uses.fetch || uses.other || uses.without_forms() == ImageUses::default(),
         }
     }
 }
@@ -1888,6 +1888,9 @@ pub(in crate::gpu::native_frame) fn texture_dim_of(ty: u32, depth: u32, base_arr
 
 #[path = "tsharp/viewcheck.rs"]
 mod viewcheck;
+// The view of a T# the stage declares as another dimension than its own (`ViewForm`): its type, layers and what it asks of the image and the device.
+#[path = "tsharp/viewform.rs"]
+pub(in crate::gpu::native_frame) mod viewform;
 
 fn texture_view_type(dim: Dim, write: bool) -> vk::ImageViewType {
     // A sampled cube uses the cube-array shader binding even for one cube.
@@ -3136,6 +3139,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // (A force-degamma use is refused: the made image has no sRGB view, `texture_force_degamma_no_view_format`.)
             Err(why) if self.stand.on && !write && !uses.degamma && matches!(why, name::SURFACE_ALIAS | name::IMAGE_PLANE_BUFFER_WRITE) => {
                 let s = self.spec_face(tsharp, uses, write)?;
+                // The stand-in image is made of the spec and has the spec's view: a form the spec does not describe keeps its refusal.
+                if viewform::foreign(&s.t, uses) {
+                    return Err(why);
+                }
                 self.side_texture(io, &s, why)
             }
             r => r,
@@ -3161,7 +3168,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn texture_surface_of(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<TextureSpec>, window: Option<(u32, u32)>, initialized: bool) -> Result<Surface, &'static str> {
         // A storage view reads existing contents only when its instructions also read.
         // The view reads when its uses say so; no declared use is taken as a read.
-        let reads = uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
+        let reads = uses.sample || uses.gather || uses.fetch || uses.other || uses.without_forms() == ImageUses::default();
         let declared = uses;
         let dcc_storage_reads = write.then_some(reads);
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
@@ -3173,6 +3180,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Some(window) = window {
             s.slices = window;
         }
+        // The view of the form the stage reads the T# in (`ViewForm`): the T#'s own for every stage that agrees with it. A form the device or the
+        // T#'s layers cannot give is refused by name here, before the image is touched.
+        // (The device's offer is asked only for a form that is not the T#'s own: the frame's ordinary binds ask nothing.)
+        let form = uses.key_form();
+        let shape = viewform::form_view(&s, form, write, &if form == ViewForm::Unset { Default::default() } else { super::view_offer() })?;
         // A storage view keeps the identity mapping (`name::TEXTURE_STORAGE_CHANNEL_ORDER`): a format whose stored channels sit in other
         // components has no storage view that reads or writes them in the shader's order.
         if let Some(why) = storage_view_refusal(&s, write) {
@@ -3226,9 +3238,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             self.touch(io, dbase, true, false);
             if let Some(f) = self.facts(dbase) {
+                // The stencil plane is read as the T#'s own plain 2D view only (`stencil_fits`): a form of another view of it stays `surface_alias_mismatch`.
+                if !shape.own {
+                    return Err(name::SURFACE_ALIAS);
+                }
                 return match self.stencil_surface(io, &s, write, dbase, &f) {
                     // `--run-all`: the reader gets an image of its own description made from the arena's bytes.
-                    Err(why) if self.stand.on && !write => self.side_texture(io, &s, why),
+                    Err(why) if self.stand.on && !write && !viewform::foreign(&s.t, uses) => self.side_texture(io, &s, why),
                     r => r,
                 };
             }
@@ -3304,7 +3320,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         // A CUBE or CUBE_ARRAY view of a depth image: only a sampled read of the image the depth target made (`decide_texture_range`,
         // `cube_view_refusal`); a cube store and a cube view of any other depth image stay `surface_alias_mismatch`.
-        let cube_view = matches!(s.dim, Dim::Cube | Dim::CubeArray);
+        let cube_view = matches!(shape.ty, vk::ImageViewType::CUBE | vk::ImageViewType::CUBE_ARRAY);
         if depth_read && cube_view && (write || self.active.surfaces.get(&t.base).is_none_or(|e| e.made != Made::Depth)) {
             return Err(name::SURFACE_ALIAS);
         }
@@ -3372,7 +3388,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     return Err(name::IMAGE_PLANE_BUFFER_WRITE);
                 }
                 self.count_device_value(t.base, &s, write, uses);
-                return self.depth_plane_surface(t.base, &s, min_lod);
+                return self.depth_plane_surface(t.base, &s, min_lod, &shape);
             }
             if family_of(e) != family || e.layers < s.layers {
                 return Err(name::SURFACE_ALIAS);
@@ -3543,7 +3559,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if twin.is_some() {
                 // The image just made is the depth image of the T#'s bytes: it is read through its depth aspect.
                 self.count_device_value(t.base, &s, write, uses);
-                return self.depth_plane_surface(t.base, &s, min_lod);
+                return self.depth_plane_surface(t.base, &s, min_lod, &shape);
             }
         }
         // fixlive5: a store through a DCC T# changes the keys the PS5 holds and the engine keeps images plain: the game's memory no longer says what the
@@ -3556,7 +3572,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         self.count_device_value(t.base, &s, write, uses);
         // A storage view is single level and keeps the identity mapping; a sampled view carries the T#'s swizzle.
-        let ty = texture_view_type(s.dim, write);
+        let ty = shape.ty;
         let (comps, levels) = if write { (IDENTITY, (s.base_level, 1)) } else { (s.swizzle, (s.base_level, s.view_levels)) };
         let aspect = self.active.surfaces[&t.base].aspect;
         // The sRGB view of a force-degamma sampler: the twin of the T#'s format, which the image must have been declared with.
@@ -3574,9 +3590,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             aspect: aspect.as_raw(),
             comps: [comps.r.as_raw(), comps.g.as_raw(), comps.b.as_raw(), comps.a.as_raw()],
             levels,
-            layers: (s.base_layer, s.view_layers),
+            layers: shape.layers,
             min_lod,
-            slices: s.slices,
+            slices: shape.slices,
             purpose: if write { Purpose::Storage } else { Purpose::Sampled },
         };
         // A storage view of a multisampled image (a shader store through a multisampled T#): the device's report decides, once per new view (a cached
@@ -3631,7 +3647,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// The view of the depth plane of the depth image held at `base` that a T# reads (R32 over D32, R16 over D16): the image's own
     /// format and its depth aspect, the T#'s swizzle, levels and layers.
-    fn depth_plane_surface(&mut self, base: u64, s: &TextureSpec, min_lod: u32) -> Result<Surface, &'static str> {
+    fn depth_plane_surface(&mut self, base: u64, s: &TextureSpec, min_lod: u32, shape: &viewform::ViewShape) -> Result<Surface, &'static str> {
         let t = &s.t;
         let e = self.active.surfaces.get(&base).ok_or(name::IMAGE_CREATE)?;
         // `--run-all`: bytes a refused or tainted writer owes are read as the image holds them, and the read is a taint (owner G271).
@@ -3640,11 +3656,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if owed {
             self.note_owed_read("depth_texels_owed", base);
         }
-        let ty = match s.dim {
-            Dim::D2 | Dim::D2Msaa => vk::ImageViewType::TYPE_2D,
-            // The one form of a sampled cube is a cube array (`stagedecode`): a single cube is its layer 0.
-            Dim::Cube | Dim::CubeArray => vk::ImageViewType::CUBE_ARRAY,
-            _ => vk::ImageViewType::TYPE_2D_ARRAY,
+        let ty = if shape.own {
+            match s.dim {
+                Dim::D2 | Dim::D2Msaa => vk::ImageViewType::TYPE_2D,
+                // The one form of a sampled cube is a cube array (`stagedecode`): a single cube is its layer 0.
+                Dim::Cube | Dim::CubeArray => vk::ImageViewType::CUBE_ARRAY,
+                _ => vk::ImageViewType::TYPE_2D_ARRAY,
+            }
+        } else {
+            shape.ty
         };
         let key = ViewKey {
             ty: ty.as_raw(),
@@ -3652,7 +3672,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             aspect: vk::ImageAspectFlags::DEPTH.as_raw(),
             comps: [s.swizzle.r.as_raw(), s.swizzle.g.as_raw(), s.swizzle.b.as_raw(), s.swizzle.a.as_raw()],
             levels: (s.base_level, s.view_levels),
-            layers: (s.base_layer, s.view_layers),
+            layers: shape.layers,
             min_lod,
             slices: (0, 0),
             purpose: Purpose::Sampled,

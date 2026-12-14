@@ -12668,35 +12668,62 @@ fn covdbs4_copy_rect_and_pixel_output() {
     assert_eq!(asked.len(), 1);
 }
 
-/// `form_uses` records the dimension a stage's spec declares each plain image as (`ImageUses::form`) and its two old cases, and the draw keys
-/// the T#'s view by the 2D-array form or its own (`ImageUses::key_form`): the same keys the bool had, for every dimension a spec can hold.
-/// Where it must change nothing: a resource that is no plain image (a sampler) and a stage that agrees with its T# keep the T#'s own key.
+/// `form_uses` records the dimension a stage's spec declares each plain image as where it is not the T#'s own (`ImageUses::form`) and its two old cases,
+/// and the draw keys the T#'s view by the form or, with none, its own (`ImageUses::key_form`; `array_form` alone is the 2D-array key, as the bool was).
+/// Where it must change nothing: a resource that is no plain image (a sampler), a stage that agrees with its T# (a cube and a cube array are one case),
+/// and a T# of no known type keep the T#'s own key.
 #[test]
-fn form_uses_records_the_declared_dimension_and_keys_as_the_bool_did() {
+fn form_uses_records_the_declared_dimension_where_it_is_not_the_t_sharps_own() {
     use rdna::tables::MIMG;
     use crate::gpu::native_frame::issue::seam::ViewForm;
+    use tr::ImageDim::*;
     let op = MIMG.iter().find(|(_, x)| x.split('/').next() == Some("image_load")).unwrap().0 as u32;
     // image_load v[4:7], v[8:10], s[0:7] dmask 0xF dim 2D-array; s_endpgm
     let words = [(0x3Cu32 << 26) | (op << 18) | (0xF << 8) | (5 << 3), 8 | (4 << 8), 0xBF81_0000];
     let code = rdna::decode_program(&words).unwrap();
     let plan = rdna::analysis::analyze(&code, 16, 0);
     assert_eq!(plan.resources.len(), 1);
-    for (dim, key, array, plain) in [
-        (tr::ImageDim::D2Array, ViewForm::As(tr::ImageDim::D2Array), true, false),
-        (tr::ImageDim::D2, ViewForm::Unset, false, true),
-        (tr::ImageDim::D3, ViewForm::Unset, false, false),
-        (tr::ImageDim::CubeArray, ViewForm::Unset, false, false),
-        (tr::ImageDim::D1Array, ViewForm::Unset, false, false),
+    let tsharp = |ty: u32, depth: u32| {
+        let mut t = Tsharp::decode(&[0; 8]);
+        (t.ty, t.depth) = (ty, depth);
+        Resolved::Image(t)
+    };
+    // (T# type, its depth, the spec's dimension, the form recorded, the key, array_form, plain_form)
+    for (ty, depth, dim, form, key, array, plain) in [
+        // The T#'s own dimension: no form; only the old cases speak.
+        (9, 0, D2, ViewForm::Unset, ViewForm::Unset, false, true),
+        (13, 4, D2Array, ViewForm::Unset, ViewForm::As(D2Array), true, false),
+        (8, 0, D1, ViewForm::Unset, ViewForm::Unset, false, false),
+        (12, 4, D1Array, ViewForm::Unset, ViewForm::Unset, false, false),
+        (10, 4, D3, ViewForm::Unset, ViewForm::Unset, false, false),
+        (11, 6, Cube, ViewForm::Unset, ViewForm::Unset, false, false),
+        (11, 12, CubeArray, ViewForm::Unset, ViewForm::Unset, false, false),
+        (11, 6, CubeArray, ViewForm::Unset, ViewForm::Unset, false, false),
+        (14, 0, D2Msaa, ViewForm::Unset, ViewForm::Unset, false, false),
+        // Another dimension than the T#'s: the form is the key (a view of its own).
+        (9, 0, D2Array, ViewForm::As(D2Array), ViewForm::As(D2Array), true, false),
+        (8, 0, D1Array, ViewForm::As(D1Array), ViewForm::As(D1Array), false, false),
+        (14, 0, D2MsaaArray, ViewForm::As(D2MsaaArray), ViewForm::As(D2MsaaArray), false, false),
+        (13, 4, D2, ViewForm::As(D2), ViewForm::As(D2), false, true),
+        (11, 6, D2, ViewForm::As(D2), ViewForm::As(D2), false, true),
+        (11, 12, D2Array, ViewForm::As(D2Array), ViewForm::As(D2Array), true, false),
+        (13, 12, CubeArray, ViewForm::As(CubeArray), ViewForm::As(CubeArray), false, false),
+        (10, 4, D2, ViewForm::As(D2), ViewForm::As(D2), false, true),
+        // A T# of no known type has no own dimension to differ from: nothing is recorded.
+        (3, 0, D2Array, ViewForm::Unset, ViewForm::As(D2Array), true, false),
     ] {
         let specs = [tr::ResSpec::Image { dim, class: tr::NumClass::Float, depth: false }];
-        let uses = form_uses(crate::gpu::native_frame::images::image_uses(&code, &plan), &specs, &plan);
-        assert_eq!(uses[0].view_form(), ViewForm::As(dim), "{dim:?}");
-        assert_eq!((uses[0].array_form, uses[0].plain_form), (array, plain), "{dim:?}");
-        assert_eq!(uses[0].key_form(), key, "{dim:?}");
-        assert!(uses[0].fetch, "{dim:?}: the use itself is untouched");
+        let uses = form_uses(crate::gpu::native_frame::images::image_uses(&code, &plan), &specs, &plan, &[tsharp(ty, depth)]);
+        assert_eq!(uses[0].view_form(), form, "T# type {ty} as {dim:?}");
+        assert_eq!((uses[0].array_form, uses[0].plain_form), (array, plain), "T# type {ty} as {dim:?}");
+        assert_eq!(uses[0].key_form(), key, "T# type {ty} as {dim:?}");
+        assert!(uses[0].fetch, "T# type {ty} as {dim:?}: the use itself is untouched");
     }
-    // No spec for the resource, or a spec that is no image: the use stays unrecorded.
-    let uses = form_uses(crate::gpu::native_frame::images::image_uses(&code, &plan), &[tr::ResSpec::Sampler], &plan);
+    // No spec for the resource, a spec that is no image, or a resource that is no T#: the use stays unrecorded.
+    let resources = [tsharp(9, 0)];
+    let uses = form_uses(crate::gpu::native_frame::images::image_uses(&code, &plan), &[tr::ResSpec::Sampler], &plan, &resources);
     assert_eq!((uses[0].view_form(), uses[0].array_form, uses[0].plain_form), (ViewForm::Unset, false, false));
-    assert_eq!(form_uses(crate::gpu::native_frame::images::image_uses(&code, &plan), &[], &plan)[0].view_form(), ViewForm::Unset);
+    assert_eq!(form_uses(crate::gpu::native_frame::images::image_uses(&code, &plan), &[], &plan, &resources)[0].view_form(), ViewForm::Unset);
+    let spec = [tr::ResSpec::Image { dim: D2Array, class: tr::NumClass::Float, depth: false }];
+    assert_eq!(form_uses(crate::gpu::native_frame::images::image_uses(&code, &plan), &spec, &plan, &[])[0].view_form(), ViewForm::Unset);
 }

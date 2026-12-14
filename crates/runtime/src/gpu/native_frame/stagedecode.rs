@@ -5820,8 +5820,8 @@ mod tests {
 
     /// The stage's dimension under a made-up device report and a made-up list of the views the view maker builds: every pair `translate::declared_view`
     /// allows sets the dimension the code declares where the view is built and offered, and refuses by the census case where it is not. The live
-    /// decode (`decide_live_dimension`) builds only the one-layer 2D array of a 2D T# (`images::view_form_built`), so every other pair refuses as
-    /// before; the other agreeing pairs keep their dimension.
+    /// decode (`decide_live_dimension`) builds every view `translate::view_need` has but a volume as 2D (`images::view_form_built`), so that pair refuses
+    /// as `view_not_built` and the pairs Vulkan has no view for by their own case; the agreeing pairs keep their dimension.
     #[test]
     fn the_stage_dimension_is_the_declared_view_where_it_is_built_and_offered() {
         use translate::ImageDim::*;
@@ -5842,7 +5842,7 @@ mod tests {
             }
         }
         // The view of another type: its dimension, with the device's offer and the view maker's list.
-        for (dim, d, to) in [(D2, 5u8, D2Array), (D2Array, 1, D2), (Cube, 1, D2), (CubeArray, 5, D2Array), (D2Array, 3, CubeArray), (D1Array, 0, D1), (D2MsaaArray, 6, D2Msaa), (D3, 1, D2)] {
+        for (dim, d, to) in [(D2, 5u8, D2Array), (D2Array, 1, D2), (Cube, 1, D2), (CubeArray, 5, D2Array), (D2Array, 3, CubeArray), (D1Array, 0, D1), (D2MsaaArray, 6, D2Msaa), (D3, 1, D2), (D1, 4, D1Array), (D2Msaa, 7, D2MsaaArray)] {
             assert_eq!(decide(dim, &facts(&[d], false), &all, open), (true, to), "{dim:?} DIM {d}");
             // Not built: the refusal, the dimension untouched.
             assert_eq!(decide(dim, &facts(&[d], false), &all, closed), (false, dim), "{dim:?} DIM {d} not built");
@@ -5852,27 +5852,34 @@ mod tests {
         assert_eq!(decide(D3, &facts(&[1], true), &translate::ViewOffer { sampled_2d_of_3d: true, ..none }, open), (false, D3));
         assert_eq!(decide(D3, &facts(&[1], true), &translate::ViewOffer { storage_2d_of_3d: true, ..none }, open), (true, D2));
         assert_eq!(decide(D2Array, &facts(&[3], false), &none, open), (false, D2Array));
-        // No Vulkan view: the 1D family as 2D, a 3D image as a 2D array, a non-array image as an array the translation does not clamp.
-        for (dim, d) in [(D1, 1u8), (D1Array, 1), (D3, 5), (D2, 2), (D1, 4), (D2Msaa, 7)] {
+        // No Vulkan view: the 1D family as 2D, a 3D image as a 2D array, a 2D image as a volume, a multisampled one as a single-sample 2D.
+        for (dim, d) in [(D1, 1u8), (D1Array, 1), (D3, 5), (D2, 2), (D2Msaa, 1), (D2, 6)] {
             assert_eq!(decide(dim, &facts(&[d], false), &all, open), (false, dim), "{dim:?} DIM {d}");
         }
-        // The live decode: the one 2D-to-2D-array promotion and every pair the code agrees on, nothing else.
+        // The live decode: the views the engine builds, every pair the code agrees on, and nothing else.
         let live = |dim: ImageDim, f: &translate::MimgFacts| {
             let mut d = dim;
             (decide_live_dimension(&mut d, f, &mut rdna::seal::Evaluation::off()), d)
         };
         assert_eq!(live(D2, &facts(&[5], false)), (true, D2Array));
         assert_eq!(live(D2, &facts(&[1, 5], false)), (true, D2));
-        assert_eq!(live(D2Array, &facts(&[1], false)), (false, D2Array));
+        assert_eq!(live(D2Array, &facts(&[1], false)), (true, D2));
+        assert_eq!(live(D1, &facts(&[4], false)), (true, D1Array));
+        assert_eq!(live(D2Msaa, &facts(&[7], false)), (true, D2MsaaArray));
+        assert_eq!(live(Cube, &facts(&[5], false)), (true, D2Array));
+        // The volume as 2D stays closed until its image is made with the 2D-view flag; the pairs with no view refuse by their case.
         assert_eq!(live(D3, &facts(&[1], false)), (false, D3));
         assert_eq!(live(D1Array, &facts(&[1], false)), (false, D1Array));
+        assert_eq!(live(D3, &facts(&[5], false)), (false, D3));
         // The census names the case of a refused pair.
         assert_eq!(type_dim_case(D2Array, &facts(&[1], false), &all, closed), "view_not_built");
         assert_eq!(type_dim_case(D3, &facts(&[1], false), &none, open), "image_view_sampled_2d_of_3d_unoffered");
         assert_eq!(type_dim_case(D3, &facts(&[1], true), &none, open), "image_view_storage_2d_of_3d_unoffered");
         assert_eq!(type_dim_case(D2Array, &facts(&[3], false), &none, open), "image_view_cube_array_unoffered");
         assert_eq!(type_dim_case(D1Array, &facts(&[1], false), &all, open), "image_view_none");
-        assert_eq!(type_dim_case(D1, &facts(&[4], false), &all, open), "image_view_array_of_non_array");
+        assert_eq!(type_dim_case(D1, &facts(&[4], false), &all, open), "agrees");
+        assert_eq!(type_dim_case(D3, &facts(&[5], false), &all, open), "image_view_2d_array_of_3d");
+        assert_eq!(type_dim_case(D3, &facts(&[1], false), &all, crate::gpu::native_frame::images::view_form_built), "view_not_built");
         // A refusal in the run's counts has its case.
         let mut d = D1Array;
         assert_eq!(form_agrees(&mut d, &facts(&[1], false)), Err("image_type_not_dim"));

@@ -628,7 +628,7 @@ impl StageIo {
         sample_uses.sort_unstable();
         compare_pairs.sort_unstable();
         compare_pairs.dedup();
-        let mut image_uses = form_uses(super::images::image_uses(insts, &tr.plan), &tr.spec.resources, &tr.plan);
+        let mut image_uses = form_uses(super::images::image_uses(insts, &tr.plan), &tr.spec.resources, &tr.plan, &resources);
         direct_sample_masks(insts, &tr.plan, &resources, &mut image_uses);
         prt_zero_uses(insts, &tr.plan, &resources, &mut image_uses);
         level_reach_uses(insts, &tr.plan, &resources, &mut image_uses);
@@ -4329,12 +4329,21 @@ fn check_program_resources(program: &GraphicsProgram, stage: GfxStage, items: &[
 
 /// `uses` with the form each plain image resource's spec reads it in (`ImageUses::form`, the dimension the stage declares the image as, which
 /// `stagedecode::dim_agrees` made of the code's DIM and the T#'s type; and its two cases `array_form` and `plain_form`, which the view maker
-/// still reads): a 2D T# the code reads as a 2D array is viewed as the one-layer array. Once per stage, with the stage's `StageIo`.
-fn form_uses(mut uses: Vec<ImageUses>, specs: &[tr::ResSpec], plan: &rdna::analysis::Plan) -> Vec<ImageUses> {
+/// still reads): a form is recorded only where the stage declares the image as another dimension than its T#'s own (`own_dim`; a cube and a cube array
+/// are one case), so every shader that agrees with its T# keeps the key it always had and a table's entries (which record none) share its view.
+/// The image of a 2D T# read as a 2D array is the one-layer array, of a cube T# read as 2D the face, of a 2D-array T# read as a cube array the cubes
+/// (`images::view_form_built`, `tsharp::viewform::form_view`). Once per stage, with the stage's `StageIo`.
+fn form_uses(mut uses: Vec<ImageUses>, specs: &[tr::ResSpec], plan: &rdna::analysis::Plan, resources: &[Resolved]) -> Vec<ImageUses> {
     for (i, u) in uses.iter_mut().enumerate() {
         if plan.resources.get(i).is_some_and(|r| r.kind == rdna::analysis::ResKind::Image) {
             if let Some(tr::ResSpec::Image { dim, .. }) = specs.get(i) {
-                *u = u.with_form(ViewForm::As(*dim));
+                let own = match resources.get(i) {
+                    Some(Resolved::Image(t)) => tr::ImageDim::from_type(t.ty, t.depth.saturating_sub(t.base_array)),
+                    _ => None,
+                };
+                if own.is_some_and(|own| !same_view_dim(own, *dim)) {
+                    *u = u.with_form(ViewForm::As(*dim));
+                }
             }
             match specs.get(i) {
                 Some(tr::ResSpec::Image { dim: tr::ImageDim::D2Array, .. }) => u.array_form = true,
@@ -4344,6 +4353,12 @@ fn form_uses(mut uses: Vec<ImageUses>, specs: &[tr::ResSpec], plan: &rdna::analy
         }
     }
     uses
+}
+
+/// Whether two dimensions are one view of an image: equal, or a cube and a cube array (the T# layer count tells which).
+fn same_view_dim(a: tr::ImageDim, b: tr::ImageDim) -> bool {
+    use tr::ImageDim::{Cube, CubeArray};
+    a == b || (matches!(a, Cube | CubeArray) && matches!(b, Cube | CubeArray))
 }
 
 /// A missing plan binding invalidates the proof for this stage. An unknown
@@ -4590,6 +4605,11 @@ fn bind_texture(
 ) -> Result<(), &'static str> {
     if g.textures.iter().any(|(k, _)| *k == (t, form)) {
         return Ok(());
+    }
+    // A T# held in three forms of one draw: the bindless key has two view purposes per T# (`Purpose::array_of`), so no key is left for the third
+    // (`seam::second_view`). Vulkan has no limit here: the third needs a purpose of its own in the bindless table, which is not this unit's.
+    if super::issue::seam::forms_of(g.textures.iter().map(|(k, _)| k), t, form) > 2 {
+        return Err(super::images::name::IMAGE_VIEW_FORMS_DIFFER);
     }
     // Every operation of both stages on this T# in this form (a T# bound in two stages is made once; one read in both forms, as a
     // plain 2D image and as the one-layer 2D array, has a view of each: `Group::textures`).
@@ -11194,7 +11214,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         let depth = group.depth_read.contains(&t) || depth_image;
                         let (layout, purpose) = sampled_layout(depth, group.held_layout(s.image));
                         // The array form of a T# the draw also reads as a plain image: a key of its own.
-                        let purpose = if form.is_array_2d() && group.textures.iter().any(|(k, _)| *k == (t, ViewForm::Unset)) { purpose.array_of() } else { purpose };
+                        let purpose = if super::issue::seam::second_view(group.textures.iter().map(|(k, _)| k), t, form) { purpose.array_of() } else { purpose };
                         // The sRGB view of a force-degamma use is a view of its own, so a key of its own (`Purpose::srgb_of`).
                         let purpose = io.image_uses_of(res).view_purpose(purpose);
                         if program.bindless {
@@ -11236,7 +11256,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         put_image_class(io, res, &t, &mut data)?;
                         let form = io.image_uses_of(res).key_form();
                         let (_, s) = group.storage.iter().find(|(k, _)| *k == (t, form)).ok_or(refusal::BINDING_MISMATCH)?;
-                        let purpose = if form.is_array_2d() && group.storage.iter().any(|(k, _)| *k == (t, ViewForm::Unset)) { super::bindless::Purpose::StorageArray } else { super::bindless::Purpose::Storage };
+                        let purpose = if super::issue::seam::second_view(group.storage.iter().map(|(k, _)| k), t, form) { super::bindless::Purpose::StorageArray } else { super::bindless::Purpose::Storage };
                         if program.bindless {
                             data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, if s.is_null() { Bound::Null } else { Bound::Storage(s.view, super::bindless::Key::tsharp(&t, purpose)) }, Some(super::compute::image_num_class(Tsharp::decode(&t).format)?.code()))?;
                         } else {
@@ -11273,7 +11293,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                             } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == (t.raw, form)) {
                                 let depth = group.depth_read.contains(&t.raw) || s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
                                 let (layout, purpose) = sampled_layout(depth, group.held_layout(s.image));
-                                let purpose = if form.is_array_2d() && group.textures.iter().any(|(k, _)| *k == (t.raw, ViewForm::Unset)) { purpose.array_of() } else { purpose };
+                                let purpose = if super::issue::seam::second_view(group.textures.iter().map(|(k, _)| k), t.raw, form) { purpose.array_of() } else { purpose };
                                 let purpose = uses.view_purpose(purpose);
                                 known.push(super::bindless::TableEntry { index: k as u32, words: t.raw, view: s.view, layout, purpose, base: t.base });
                             } else {
@@ -12569,6 +12589,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     let u = io.image_uses_of(res);
                     if g.storage.iter().any(|(k, _)| *k == (t, u.key_form())) {
                         continue;
+                    }
+                    // Three forms of one T# in one draw: no bindless purpose is left for the third (`bind_texture`).
+                    if super::issue::seam::forms_of(g.storage.iter().map(|(k, _)| k), t, u.key_form()) > 2 {
+                        return Err(super::images::name::IMAGE_VIEW_FORMS_DIFFER);
                     }
                     let forms = ImageUses { array_form: u.array_form, plain_form: u.plain_form, form: u.form, ..ImageUses::default() };
                     let s = super::images::texture_used_watched(&mut *cx.images, &mut cx.io, &t, true, forms, watch).inspect_err(|&why| {

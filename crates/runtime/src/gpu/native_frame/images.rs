@@ -153,7 +153,7 @@ use super::compute::{At, GuestRange};
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
 use super::metaclear;
 use super::issue::arena::RangeSet;
-use super::issue::seam::{Arena, Area, BufRef, CompareFacts, DumpFacts, FeedbackAsk, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Recorder, RefillUse, Span, Surface, Unrun, Use, hole};
+use super::issue::seam::{Arena, Area, BufRef, CompareFacts, DumpFacts, FeedbackAsk, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Recorder, RefillUse, Span, Surface, Unrun, Use, ViewForm, hole};
 
 #[inline(always)]
 pub(super) fn texture_used_watched(images: &mut dyn ImageStore, io: &mut Io<'_>, words: &[u32; 8], write: bool,
@@ -165,21 +165,36 @@ pub(super) fn texture_used_watched(images: &mut dyn ImageStore, io: &mut Io<'_>,
         images.texture_used(io, words, write, uses)
     }
 }
-/// Whether the view of a T# of dimension `from` as dimension `to` is one the engine makes today: the views `images/tsharp.rs` builds from the
-/// uses' forms (`texture_spec_view`: a 2D T# read as the one-layer 2D array, `ImageUses::array_form`, and every T# read as its own dimension).
-/// `translate::declared_view` names every view Vulkan allows; a stage whose code asks another is refused as `image_type_not_dim` until the view
-/// maker takes the stage's `ViewForm` (the 2D array as a 2D view of its base layer, a cube as 2D, a 3D as 2D, a 2D array as a cube array): that
-/// is the one place to add the pair, and the decode, the keys and the census need nothing more. A pure function of the two dimensions: no device.
+/// Whether the view of a T# of dimension `from` as dimension `to` is one the engine makes: `images/tsharp.rs` builds the view of the stage's `ViewForm`
+/// (`tsharp::viewform::form_view`: the view type and the layers it takes from the T# and the form) and the images it makes carry the flags the view
+/// needs, so every pair `translate::view_need` has a view for is built but one:
+///
+/// * `Plain` pairs (a 2D, 1D or multisampled 2D T# as the one-layer array, an array as the 2D view of its base layer, a cube or cube array as 2D or 2D array,
+///   a cube as a cube array and back): the image's own type allows the view.
+/// * `CubeCompatible` (a 2D-array T# as a cube array): the image is made `CUBE_COMPATIBLE` by its shape (`createinfo::cube_shape`: square, 6 layers or
+///   more) where the device offers it, and the view maker refuses a T# whose layer count is no multiple of 6 or an image without the flag, by name.
+/// * `TwoDOfThreeD` (a 3D T# as 2D): NOT built. The image must be made with `VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT` (VUID-VkDescriptorImageInfo-
+///   imageView-07796), a flag of the create info that `images/createinfo.rs` writes and `Entry` must record; neither file is this unit's. The view maker
+///   and the decode already take the pair (`viewform::form_view`, `translate::declared_view_offered`), so the pair opens by one line here when they do.
+///
+/// A pure function of the two dimensions: no device.
 pub(crate) fn view_form_built(from: rdna::translate::ImageDim, to: rdna::translate::ImageDim) -> bool {
-    use rdna::translate::ImageDim;
-    from == to || (from == ImageDim::D2 && to == ImageDim::D2Array)
+    use rdna::translate::ViewNeed;
+    from == to || matches!(rdna::translate::view_need(from, to), Some(ViewNeed::Plain | ViewNeed::CubeCompatible))
 }
 
-/// What the device offers for views of an image as another type (`translate::ViewOffer`). The views the engine makes today need nothing of the
-/// device beyond what it already requires, so this is the empty report: the device's `VK_EXT_image_2d_view_of_3d` and `imageCubeArray` answers
-/// are filled in by the view maker's file when it takes the forms in `view_form_built`.
+/// What the device offers for views of an image as another type (`translate::ViewOffer`): the device's own report, the Vulkan features it enabled at
+/// creation. `imageCubeArray` is the offer's core feature; `sampler2DViewOf3D` and `image2DViewOf3D` are those of `VK_EXT_image_2d_view_of_3d`
+/// (`vk::image_2d_view_of_3d`). Before a device exists (a unit test with no device) nothing is offered. One atomic load each; the decode asks once per stage.
 pub(crate) fn view_offer() -> rdna::translate::ViewOffer {
-    rdna::translate::ViewOffer::default()
+    let (sampled, storage) = crate::gpu::vk::image_2d_view_of_3d();
+    view_offer_of(crate::gpu::offer::current().is_some_and(|offer| offer.report.features.image_cube_array), sampled, storage)
+}
+
+/// `view_offer` from a device's report (`imageCubeArray`, `sampler2DViewOf3D`, `image2DViewOf3D`): the one place the three answers become the offer, so a
+/// made-up report decides the same on every device.
+pub(crate) fn view_offer_of(image_cube_array: bool, sampler_2d_view_of_3d: bool, image_2d_view_of_3d: bool) -> rdna::translate::ViewOffer {
+    rdna::translate::ViewOffer { cube_array: image_cube_array, sampled_2d_of_3d: sampler_2d_view_of_3d, storage_2d_of_3d: image_2d_view_of_3d }
 }
 
 use super::regs::Regs;
@@ -226,6 +241,9 @@ pub mod name {
     pub const TEXTURE_TYPE: &str = "texture_type_unmapped";
     /// A 1D or 1D-array T# whose swizzle mode is outside the 1D mask of AMD's address library (`Gfx10Rsrc1dSwModeMask`: linear, 64 KiB Z_X, 64 KiB R_X).
     pub const TEXTURE_1D_LAYOUT: &str = "texture_1d_layout_unmodeled";
+    /// A replay's copy of a plane the draw also writes is an image of the T#'s spec with the spec's view (`standin::side_texture`); the T# read as another
+    /// dimension than the spec's (`ImageUses::key_form`) has no such copy, and the read of the target itself stays the refusal.
+    pub const TEXTURE_FORM_NO_COPY: &str = "texture_is_target";
     /// A 2D T# two bindings of one draw read in two forms, a plain 2D image and a one-layer 2D array (`ImageUses`): one view cannot be both.
     pub const IMAGE_VIEW_FORMS_DIFFER: &str = "image_view_forms_differ";
     /// A 3D volume the store does not model (kept as a name: the T# reads as a volume only in the 64 KiB S mode, one level).
@@ -2151,6 +2169,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if let Some((why, _, refused)) = self.unproven_view(image, s.base, lo, hi, texture_layers(tsharp)) {
                 if write || refused || image != s.base || (lo, hi) != (0, 0) || texture_layers(tsharp) != (0, 1)
                     || !matches!(why, hole::IMAGE_CONTENTS_UNPROVEN | hole::READ_BEFORE_WRITE)
+                    || uses.key_form() != ViewForm::Unset
                     || !self.rgb_sample(&s, uses)
                 {
                     return Err(why);
@@ -2240,10 +2259,17 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn texture_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
+        // The copy is an image of the spec with the spec's view: a form of the T# the spec does not describe keeps the refusal that asked for the copy.
+        if tsharp::viewform::foreign(&Tsharp::decode(tsharp), uses) {
+            return Err(name::TEXTURE_FORM_NO_COPY);
+        }
         self.copy_for_target_read(io, tsharp, uses)
     }
 
     fn texture_pre_draw_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
+        if tsharp::viewform::foreign(&Tsharp::decode(tsharp), uses) {
+            return Err(name::TEXTURE_FORM_NO_COPY);
+        }
         self.pre_draw_copy(io, tsharp, uses)
     }
 
@@ -2368,7 +2394,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn sampled_rgb_current(&self, surface: &Surface, uses: ImageUses) -> bool {
-        self.rgb_sample(surface, uses)
+        uses.key_form() == ViewForm::Unset && self.rgb_sample(surface, uses)
     }
 
     fn record_color_stores(&mut self, writes: &[Option<super::draw::color_pass::Read>], end: &Arc<super::draw::color_pass::End>, at: compute::At) {

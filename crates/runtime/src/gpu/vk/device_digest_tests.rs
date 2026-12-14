@@ -132,6 +132,7 @@ fn every_structure(with: impl FnOnce(&mut vk::DeviceCreateInfo<'_>, Vec<i32>)) {
     let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
     let mut min_lod = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
     let mut sliced_view = vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT::default();
+    let mut view_2d_of_3d = vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT::default();
     let mut local_read = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default();
     let mut nonseamless = vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT::default();
     let mut bc = vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT::default();
@@ -151,6 +152,7 @@ fn every_structure(with: impl FnOnce(&mut vk::DeviceCreateInfo<'_>, Vec<i32>)) {
     all_on(&mut fault);
     all_on(&mut min_lod);
     all_on(&mut sliced_view);
+    all_on(&mut view_2d_of_3d);
     all_on(&mut local_read);
     all_on(&mut nonseamless);
     all_on(&mut bc);
@@ -182,6 +184,7 @@ fn every_structure(with: impl FnOnce(&mut vk::DeviceCreateInfo<'_>, Vec<i32>)) {
             fault: Some(&mut fault),
             min_lod: Some(&mut min_lod),
             sliced_view: Some(&mut sliced_view),
+            view_2d_of_3d: Some(&mut view_2d_of_3d),
             local_read: Some(&mut local_read),
             nonseamless: Some(&mut nonseamless),
             bc_swizzle: Some(&mut bc),
@@ -204,10 +207,10 @@ fn every_structure(with: impl FnOnce(&mut vk::DeviceCreateInfo<'_>, Vec<i32>)) {
 fn device_digest_states_every_structure_device_creation_chains() {
     every_structure(|dci, t| {
         // 3 core versions, mutable descriptor, robustness2, present id and wait, barycentric, maximal reconvergence and uniform control flow,
-        // early/late fragment tests, pixel interlock, fault, min lod, sliced view of 3D, local read, non-seamless cube map, border colour swizzle, custom border colour, executable properties, maintenance5 (21 with the two
+        // early/late fragment tests, pixel interlock, fault, min lod, sliced view of 3D, 2D view of 3D, local read, non-seamless cube map, border colour swizzle, custom border colour, executable properties, maintenance5 (21 with the two
         // pipeline binaries structures) and the 19 of the shader-object device. The latter include the line rasterization, 8-bit index and mesh features,
         // fragment shading rate, and the three structures of the attachment feedback loop (`Report::all_on` offers the GENERAL route).
-        assert_eq!(t.len(), 3 + 1 + 1 + 2 + 1 + 2 + 2 + 9 + 1 + 2 + 19, "chain: {t:?}");
+        assert_eq!(t.len(), 3 + 1 + 1 + 2 + 1 + 2 + 2 + 10 + 1 + 2 + 19, "chain: {t:?}");
         assert!(t.contains(&vk::PhysicalDevicePresentIdFeaturesKHR::STRUCTURE_TYPE.as_raw()));
         assert!(t.contains(&vk::PhysicalDevicePresentWaitFeaturesKHR::STRUCTURE_TYPE.as_raw()));
         assert!(t.contains(&vk::PhysicalDeviceMeshShaderFeaturesEXT::STRUCTURE_TYPE.as_raw()));
@@ -215,6 +218,8 @@ fn device_digest_states_every_structure_device_creation_chains() {
         assert!(t.contains(&vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT::STRUCTURE_TYPE.as_raw()));
         assert!(t.contains(&<direct::UnifiedImageLayoutsFeatures as TaggedStructure>::STRUCTURE_TYPE.as_raw()));
         assert!(t.contains(&vk::PhysicalDeviceIndexTypeUint8FeaturesKHR::STRUCTURE_TYPE.as_raw()));
+        // The 2D view of 3D features (`images::view_offer`): stated in the digest with a size.
+        assert!(t.contains(&vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT::STRUCTURE_TYPE.as_raw()));
         // The fragment shading rate features (covdbz4: pipeline and attachment rates) are stated in the digest with a size.
         assert!(t.contains(&vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::STRUCTURE_TYPE.as_raw()));
         // The two structures this piece found unsized: the list restart and depth bias control features.

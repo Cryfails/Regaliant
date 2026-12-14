@@ -1394,7 +1394,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let held = self.active.surfaces.get(&self.canon(surface.base))
                 .filter(|entry| entry.image == surface.image)
                 .ok_or("resource_image_inactive")?;
-            if held.sparse.is_some() {
+            if held.sparse.is_some() || held.dense.is_some() {
                 bound = self.resource_bound_ranges(held, reach)?;
             }
         }

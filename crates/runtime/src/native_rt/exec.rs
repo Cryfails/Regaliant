@@ -2318,17 +2318,28 @@ fn gather_seq_report(window: &str, seq: &mut Vec<(u64, u32, u32, Vec<(u8, u32)>,
     seq.clear();
 }
 
-/// `DS_NATIVE_TURN_STATE=<hash>[+<hash>...]:<n>` (diagnosis, with `DS_NATIVE_TURN_LOG` naming the
-/// programs): each one's first n logged turns with their written ranges' coherence state
-/// (`Run::coh_state`).
+/// `DS_NATIVE_TURN_STATE=<hash>[@<hash>][+<hash>...]:<n>` (diagnosis, with `DS_NATIVE_TURN_LOG`
+/// naming the programs): each one's first n logged turns with their written ranges' coherence
+/// state (`Run::coh_state`), with `@` only once the program named there had one.
 fn turn_state(hash: u64) -> bool {
-    static V: OnceLock<(Vec<(u64, AtomicU64)>, u64)> = OnceLock::new();
+    static V: OnceLock<(Vec<(u64, AtomicU64, u64)>, u64)> = OnceLock::new();
     let (hs, n) = V.get_or_init(|| {
         let s = std::env::var("DS_NATIVE_TURN_STATE").unwrap_or_default();
         let (h, n) = s.split_once(':').unwrap_or((s.as_str(), "4"));
-        (h.split('+').filter_map(|x| u64::from_str_radix(x.trim(), 16).ok()).map(|x| (x, AtomicU64::new(0))).collect(), n.trim().parse().unwrap_or(4))
+        let hs = h
+            .split('+')
+            .filter_map(|x| {
+                let (x, after) = x.split_once('@').unwrap_or((x, ""));
+                Some((u64::from_str_radix(x.trim(), 16).ok()?, AtomicU64::new(0), u64::from_str_radix(after.trim(), 16).unwrap_or(0)))
+            })
+            .collect();
+        (hs, n.trim().parse().unwrap_or(4))
     });
-    hs.iter().find(|(h, _)| *h == hash).is_some_and(|(_, c)| c.fetch_add(1, Ordering::Relaxed) < *n)
+    let Some((_, c, after)) = hs.iter().find(|(h, _, _)| *h == hash) else { return false };
+    if *after != 0 && !hs.iter().any(|(h, c, _)| h == after && c.load(Ordering::Relaxed) != 0) {
+        return false;
+    }
+    c.fetch_add(1, Ordering::Relaxed) < *n
 }
 
 /// `DS_NATIVE_TURN_LOG=<hash>[+<hash>...][@<flip>]` (diagnosis): each dispatch of those programs
@@ -7406,24 +7417,43 @@ fn trace_read_cap() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_N").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if trace_read_light() { 400 } else { 64 }))
 }
 
-/// `DS_NATIVE_EXEC_TRACE_ALL=<hash>[:<n>][,<hash>[:<n>]...]` (diagnosis): traced programs whose
+/// `DS_NATIVE_EXEC_TRACE_ALL=<hash>[:<n>][@<hash>][,...]` (diagnosis): traced programs whose
 /// dispatches are taken, `DS_NATIVE_EXEC_TRACE_EVERY` aside, every one or the first n of each (a
-/// pass run once a load beside ones run every flip). Asked once a dispatch, at the read's choice.
+/// pass run once a load beside ones run every flip), with `@` only once the program named there
+/// was taken (a pass run every flip from the level's first run of another). Asked once a
+/// dispatch, at the read's choice.
 fn trace_all(hash: u64, take: bool) -> bool {
-    static V: OnceLock<Vec<(u64, u64, AtomicU64)>> = OnceLock::new();
+    static V: OnceLock<Vec<(u64, u64, AtomicU64, u64)>> = OnceLock::new();
+    static TAKEN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
     let v = V.get_or_init(|| {
         std::env::var("DS_NATIVE_EXEC_TRACE_ALL")
             .unwrap_or_default()
             .split(',')
             .filter_map(|t| {
+                let (t, after) = t.split_once('@').unwrap_or((t, ""));
                 let (h, n) = t.split_once(':').unwrap_or((t, ""));
                 let h = u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok()?;
-                Some((h, n.trim().parse().unwrap_or(u64::MAX), AtomicU64::new(0)))
+                let after = u64::from_str_radix(after.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+                Some((h, n.trim().parse().unwrap_or(u64::MAX), AtomicU64::new(0), after))
             })
             .collect()
     });
+    let Some((i, e)) = v.iter().enumerate().find(|(_, e)| e.0 == hash) else { return false };
+    if e.3 != 0 && !v.iter().enumerate().any(|(j, x)| x.0 == e.3 && TAKEN.get(j).is_some_and(|t| t.load(Ordering::Relaxed) != 0)) {
+        return false;
+    }
     // (Counted at the inputs' read, `take`; the load words' read after it asks the same.)
-    v.iter().find(|e| e.0 == hash).is_some_and(|e| if take { e.2.fetch_add(1, Ordering::Relaxed) < e.1 } else { e.2.load(Ordering::Relaxed) <= e.1 })
+    if take {
+        let ok = e.2.fetch_add(1, Ordering::Relaxed) < e.1;
+        if ok {
+            if let Some(t) = TAKEN.get(i) {
+                t.store(1, Ordering::Relaxed);
+            }
+        }
+        ok
+    } else {
+        e.2.load(Ordering::Relaxed) <= e.1
+    }
 }
 
 /// `DS_NATIVE_EXEC_TRACE_EVERY=<n>` (diagnosis): a traced program's buffer inputs and load words
@@ -17195,7 +17225,8 @@ impl Run {
                     let i = (p - base) as usize;
                     let known = self.known[i / 64] & (1 << (i % 64)) != 0;
                     self.stats.take_over_gpu += 1;
-                    if self.stats.take_over_gpu <= 400 {
+                    // (From a flip given: 20,000, enough for a level's start.)
+                    if self.stats.take_over_gpu <= if trim_log_from().is_some_and(|f| f > 1) { 20_000 } else { 400 } {
                         crate::info!("native exec: trim log: a take copies over the GPU's writes not yet gathered: page {:#x} at flip {} (copied before {known}, written by the CPU {}, the GPU {}, a DMA {}, gathered set {})", p << 12, self.flips, wdirty_bit(p), self.gpu_dirty.overlaps(p, p + 1), self.dma_dirty.overlaps(p, p + 1), self.dirty_gather.overlaps(p, p + 1));
                     }
                 }

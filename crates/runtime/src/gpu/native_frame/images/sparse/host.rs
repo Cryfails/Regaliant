@@ -409,6 +409,7 @@ pub(super) mod tests {
 
     #[test]
     fn fixrsparse_replay_attaches_the_reported_route_and_preserves_plain_images() {
+        let Ok(_device) = crate::mem::test_state::device("fixrsparse_replay_attaches_the_reported_route_and_preserves_plain_images") else { return };
         let ask = make::Ask {
             format: vk::Format::R8G8B8A8_UNORM, usage: vk::ImageUsageFlags::SAMPLED,
             flags: make::sparse_flags(vk::ImageCreateFlags::empty()), volume: false,

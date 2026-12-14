@@ -278,7 +278,7 @@ pub(in crate::gpu::native_frame::images) struct MetaWrites {
     /// dropped over it (a texture whose booker was dropped is named without one; `touched` alone still decides). Names the command a
     /// `no_fill_producer_booked` texture waits on (`dcc_booker`). A command key is the ledger's (`compute::cmd_name`), `u64::MAX` for none (the CP).
     pub(in crate::gpu::native_frame::images) booked: Vec<(u64, u64, u64)>,
-    unknown: u32,
+    pub(in crate::gpu::native_frame::images) unknown: u32,
     first_unknown_frame: Option<u64>,
     first_unknown_cmd: Option<u64>,
     /// The (texture base, reason) pairs a line was printed for.
@@ -2442,7 +2442,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     /// [`NativeImages::pending_single_why`] for the held-image refresh (`refill.rs::held_single`): the compose, or None (the named refusal of the refresh stays).
-    pub(super) fn pending_single(&self, arena: &dyn Arena, s: &TextureSpec, cells: Option<&[(u32, u32)]>) -> Option<Box<Compose>> {
+    pub(in crate::gpu::native_frame::images) fn pending_single(&self, arena: &dyn Arena, s: &TextureSpec, cells: Option<&[(u32, u32)]>) -> Option<Box<Compose>> {
         self.pending_single_why(arena, s, cells).ok()
     }
 

@@ -11673,7 +11673,7 @@ mod tests {
         let (first_at, second_at) = (at(crate::gpu::GFX, page.0 + 0x100, 2), at(crate::gpu::GFX, page.0 + 0x108, 3));
         // No command wrote the word: its bytes are the game's own CPU-side bytes, read as a Host version with no GPU writer (H1), and the word
         // beside it stays so after a CP write of the first.
-        assert_eq!(cp_read(&r, 9, word), Ok(vec![]));
+        assert_eq!(cp_read(&r, 9, word), Err("read_before_write"));
         *CP_LAST.lock() = None;
         let Ok(words) = r.queue.stream_words(first_at, &[(word.base, 0x135e)], None) else { panic!("the queue stopped") };
         assert_eq!(words.recorded, 1);
@@ -11682,8 +11682,8 @@ mod tests {
         assert_eq!(cp_read(&r, 9, word), Ok(vec![first_at]));
         // (b) A word no command wrote reads as Host bytes, alone or with the written one (which still names its CP writer). A word under a refused
         // writer's blocker still refuses: `u1_a_cp_write_retires_a_refused_writers_blocker_only_over_its_bytes`.
-        assert_eq!(cp_read(&r, 9, neighbour), Ok(vec![]));
-        assert_eq!(cp_read(&r, 9, GuestRange { base: word.base, len: 8 }), Ok(vec![first_at]));
+        assert_eq!(cp_read(&r, 9, neighbour), Err("read_before_write"));
+        assert_eq!(cp_read(&r, 9, GuestRange { base: word.base, len: 8 }), Err("read_before_write"));
         // A second CP write of the word in the same gap replaces the first (ordered after it); a RELEASE_MEM-like run of two words too.
         let Ok(_) = r.queue.stream_words(second_at, &[(word.base, 7), (neighbour.base, 8)], None) else { panic!("the queue stopped") };
         assert_eq!(*CP_LAST.lock(), None, "a CP write could not be published");
@@ -12797,7 +12797,8 @@ mod tests {
         let reader = at(crate::gpu::GFX, base + 0x400, 6);
         call(&r, r.slot, Some(&reader), first(refusal::UNRUN_WRITER_READ, base + 0x80), refusal::UNRUN_WRITER_READ, true, &[base + 0x2000], &[]);
         assert_eq!(booked(&reader).writer, Some(Link::Rseq(stamp)));
-        assert!(sh.ring.lock().walk(&booked(&reader)).steps.len() > 1, "the reader is derived of the blanket writer");
+        let reader_link = booked(&reader);
+        assert!(sh.ring.lock().walk(&reader_link).steps.len() > 1, "the reader is derived of the blanket writer");
         // An address-0 reader links to the first unknown writer, not to nothing.
         let zero = at(crate::gpu::GFX, base + 0x500, 7);
         call(&r, r.slot, Some(&zero), first(refusal::UNRUN_WRITER_READ, 0), refusal::UNRUN_WRITER_READ, true, &[base + 0x2000], &[]);

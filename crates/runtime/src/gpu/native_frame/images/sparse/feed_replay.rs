@@ -1667,6 +1667,7 @@ pub(super) mod tests {
 
     #[test]
     fn fixrsparse_replay_feed_records_consumed_decisions() {
+        let Ok(_device) = crate::mem::test_state::device("fixrsparse_replay_feed_records_consumed_decisions") else { return };
         use super::super::super::Unit;
         use rdna::seal::{InputKind, Outcome};
 

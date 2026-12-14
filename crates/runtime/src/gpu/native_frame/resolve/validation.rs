@@ -15,7 +15,7 @@ use std::{collections::HashMap, sync::OnceLock};
 
 use super::{encode, guard_bindings, DeviceRuns, Job, Kind, Resolver, BUFFER_BYTES, MAX_JOBS};
 use super::super::{
-    bindless::{Key, LookupTable, Purpose, Table, KEY_ENTRY_DWORDS},
+    bindless::{Key, KeyIndex, LookupTable, Purpose, Table, Value, KEY_ENTRY_DWORDS},
     live_ring::LookupResults,
     resource::{
         BindingProof, Input, LookupResult, LookupTicket, LookupValidation, Operation, QueueOrder,
@@ -31,6 +31,100 @@ const ARGS_OUT: usize = ARGS_IN + ARG_WORDS;
 pub(crate) const SLOT_WORDS: usize = ARGS_OUT + ARG_WORDS;
 /// Zero means unwritten. Other values use the existing resolver refusal codes.
 pub(crate) use rdna::kernels::RESOLVE_LOOKUP_SUCCESS as SUCCESS;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame) struct TableSelection {
+    pub key: Key,
+    pub version: TableVersion,
+    pub value: Value,
+}
+
+/// Classed rows encode the class beside the array index.
+pub(in crate::gpu::native_frame) fn binding_word(job: &Job, value: Value) -> Option<u32> {
+    if value.index == 0 || value.layout_ok != 1 || job.flags & kernels::JOB_FLAG_RUNTIME_PAIR != 0 {
+        return None;
+    }
+    if job.flags & kernels::JOB_FLAG_TABLE_CLASSED != 0 {
+        (value.dim == job.out2 && value.class < 3 && value.index < 1 << 30)
+            .then_some(value.index | (value.class << 30))
+    } else {
+        (value.binding == job.expect).then_some(value.index)
+    }
+}
+
+/// A projected key must still pass the resolver's exact device comparison.
+/// Known source words only prune candidates. They cannot authorize a draw.
+pub(in crate::gpu::native_frame) fn matches_table_job(job: &Job, key: Key) -> bool {
+    if !job.purposes.contains(&(key.purpose as u8))
+        || !job.words.iter().zip(key.words).all(|(src, word)| {
+            !matches!(src, super::Src::Known(expected) if *expected != word)
+        })
+    {
+        return false;
+    }
+    match job.kind {
+        Kind::Image => job.words.len() == 8 && job.flags & kernels::JOB_FLAG_RUNTIME_PAIR == 0,
+        Kind::Sampler if job.words.len() == 4 && key.purpose == Purpose::Sampler => {
+            let [s0, _, _, s3, border, perf, custom, lod] = key.words;
+            let ty = s3 >> 30;
+            let mut mapped = if ty == 1 && job.flags & kernels::JOB_FLAG_BORDER_MAP != 0 { job.out2 } else { 0 };
+            if ty != 3 && job.flags & kernels::JOB_FLAG_BORDER_INT != 0 && (s0 & 0x124) != 0 {
+                if mapped == 0 { mapped = super::super::bindless::border_word((0xfac, false)); }
+                mapped |= 0x1000;
+            }
+            [perf, custom, lod] == [0; 3] && border == mapped
+        }
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+pub(in crate::gpu::native_frame) struct DrawLookupTables {
+    pub entries: Vec<(Key, TableVersion)>,
+    pub jobs: Vec<Vec<TableSelection>>,
+}
+
+struct SelectionCopy {
+    source: vk::Buffer,
+    source_offset: u64,
+    choices: HashMap<u32, TableSelection>,
+}
+
+fn selection_copies(
+    jobs: &[Job], choices: &DrawLookupTables, words: &mut [u32], source_buffer: vk::Buffer,
+) -> Result<Vec<Option<SelectionCopy>>, &'static str> {
+    if jobs.len() != choices.jobs.len() { return Err("lookup_job_set_unproven"); }
+    let table = KeyIndex { mem: words };
+    jobs.iter().zip(&choices.jobs).map(|(job, allowed)| {
+        if !matches!(job.kind, Kind::Image | Kind::Sampler) {
+            return if allowed.is_empty() { Ok(None) } else { Err("lookup_table_selection_changed") };
+        }
+        if allowed.is_empty() { return Err("lookup_table_selection_unproven"); }
+        let mut values = HashMap::with_capacity(allowed.len());
+        let mut exact = HashMap::with_capacity(allowed.len());
+        for entry in allowed {
+            if table.get(&entry.key) != Some(entry.value) || !matches_table_job(job, entry.key) {
+                return Err("lookup_table_selection_changed");
+            }
+            exact.insert(entry.key, entry.version);
+            let word = binding_word(job, entry.value).ok_or("lookup_table_selection_changed")?;
+            if values.insert(word, *entry).is_some() { return Err("lookup_table_selection_ambiguous"); }
+        }
+        for &(key, version) in &choices.entries {
+            if matches_table_job(job, key) && table.get(&key).and_then(|value| binding_word(job, value)).is_some()
+                && exact.get(&key) != Some(&version)
+            {
+                return Err("lookup_table_selection_changed");
+            }
+        }
+        let (source, offset) = job.block;
+        let source_offset = offset.checked_add(u64::from(job.out) * 4).ok_or("lookup_block_unavailable")?;
+        if source == vk::Buffer::null() || source != source_buffer || !source_offset.is_multiple_of(4) {
+            return Err("lookup_block_unavailable");
+        }
+        Ok(Some(SelectionCopy { source, source_offset, choices: values }))
+    }).collect()
+}
 
 pub(crate) fn result_header(words: &[u32]) -> Option<[u32; HEADER_WORDS]> {
     words.get(..HEADER_WORDS)?.try_into().ok()
@@ -312,6 +406,7 @@ pub(crate) struct GuardedIndirect {
     buffer: vk::Buffer,
     offset: u64,
     kind: IndirectKind,
+    selection: Vec<Option<SelectionCopy>>,
 }
 
 pub(crate) type SharedLookup = std::sync::Arc<parking_lot::Mutex<LookupBuffer>>;
@@ -336,10 +431,24 @@ pub(in crate::gpu::native_frame) fn guard_work(
     cb: vk::CommandBuffer, resolver_op: Operation, consumer: Operation, args: GuardArgs,
     inputs: &[Input], bindings: &[(Key, TableVersion)], jobs: &[Job], runs: &DeviceRuns, ring: u64,
 ) -> Result<GuardedWork, &'static str> {
+    guard_work_with_selection(slot, resolver, io, cb, resolver_op, consumer, args, inputs, bindings,
+        jobs, runs, ring, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::gpu::native_frame) fn guard_work_with_selection(
+    slot: &mut Option<SharedLookup>, resolver: &mut Resolver, io: &mut super::super::issue::seam::Io<'_>,
+    cb: vk::CommandBuffer, resolver_op: Operation, consumer: Operation, args: GuardArgs,
+    inputs: &[Input], bindings: &[(Key, TableVersion)], jobs: &[Job], runs: &DeviceRuns, ring: u64,
+    draw_tables: Option<(&DrawLookupTables, vk::Buffer)>,
+) -> Result<GuardedWork, &'static str> {
     if slot.is_none() {
         let shader_int64 = crate::gpu::vk::float_facts().shader & crate::gpu::spirv_code::FloatFacts::INT64 != 0;
-        let features = vk::PhysicalDeviceFeatures::default().shader_int64(shader_int64);
-        *slot = Some(std::sync::Arc::new(parking_lot::Mutex::new(unsafe { LookupBuffer::create(16384, &features)? })));
+        let first_instance = crate::gpu::vk::ctx().direct.as_ref().is_some_and(|direct| direct.capabilities.draw_indirect_first_instance);
+        let features = vk::PhysicalDeviceFeatures::default().shader_int64(shader_int64).draw_indirect_first_instance(first_instance);
+        *slot = Some(std::sync::Arc::new(parking_lot::Mutex::new(unsafe {
+            LookupBuffer::create_inner(16384, &features, draw_tables.is_some())?
+        })));
     }
     let storage = slot.as_ref().expect("lookup storage allocated").clone();
     let order = io.arena.queue_order()?;
@@ -347,7 +456,7 @@ pub(in crate::gpu::native_frame) fn guard_work(
         let mut tables = super::super::bindless::table().map_err(|_| "lookup_table_unavailable")?;
         unsafe {
             record_guarded_bindings(&mut storage.lock(), resolver, cb, resolver_op, consumer,
-                args, inputs, bindings, &mut tables, order, jobs, runs, ring)
+                args, inputs, bindings, &mut tables, order, jobs, runs, ring, draw_tables)
         }
     };
     match result {
@@ -394,9 +503,14 @@ impl GuardedIndirect {
                 }
             }
         }
-        storage.recorded.insert(self.ticket.generation, self.kind);
+        storage.recorded.insert(self.ticket.generation, RecordedLookup { kind: self.kind, selection: self.selection });
         Ok(())
     }
+}
+
+struct RecordedLookup {
+    kind: IndirectKind,
+    selection: Vec<Option<SelectionCopy>>,
 }
 
 /// One bounded coherent buffer for a recording queue. B drains the exact
@@ -411,7 +525,8 @@ pub(crate) struct LookupBuffer {
     max_dispatch: [u32; 3],
     first_instance: bool,
     results: LookupResults,
-    recorded: HashMap<u64, IndirectKind>,
+    recorded: HashMap<u64, RecordedLookup>,
+    selection_start: Option<usize>,
 }
 
 // SAFETY: the mapping is owned by this buffer. The sole recorder initializes
@@ -427,12 +542,16 @@ impl LookupBuffer {
         words: usize,
         enabled: &vk::PhysicalDeviceFeatures,
     ) -> Result<Self, &'static str> {
+        unsafe { Self::create_inner(words, enabled, false) }
+    }
+
+    unsafe fn create_inner(words: usize, enabled: &vk::PhysicalDeviceFeatures, selection: bool) -> Result<Self, &'static str> {
         let c = ctx();
         if !c.device_addresses || enabled.shader_int64 == 0 {
             return Err("gpu_lookup_validation_unavailable");
         }
         let bytes = words
-            .checked_mul(4)
+            .checked_mul(if selection { 8 } else { 4 })
             .filter(|_| words > SLOT_WORDS)
             .ok_or("lookup_capacity")? as u64;
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER
@@ -460,6 +579,7 @@ impl LookupBuffer {
                 first_instance: enabled.draw_indirect_first_instance != 0,
                 results: LookupResults::new(words),
                 recorded: HashMap::new(),
+                selection_start: selection.then_some(words),
             }),
             Err(why) => {
                 unsafe { destroy_buffer(buffer, memory) };
@@ -478,12 +598,23 @@ impl LookupBuffer {
         let Some(words) = self.results.ready_words(ticket, order)? else {
             return Ok(());
         };
-        let kind = self.recorded.get(&ticket.generation).ok_or("lookup_consumer_not_recorded")?;
+        let recorded = self.recorded.get(&ticket.generation).ok_or("lookup_consumer_not_recorded")?;
         // SAFETY: the exact batch is complete and the guard recorded host
         // visibility. This slot stays reserved for this ticket.
         let slot = unsafe { std::slice::from_raw_parts(self.mapped.add(words.start), SLOT_WORDS) };
-        if slot[HEADER_WORDS - 1] == SUCCESS && slot[ARGS_OUT..][..kind.work_words()].contains(&0) {
-            return Err("lookup_consumer_no_work");
+        if result_header(slot).is_some_and(|[_, _, _, _, code]| code == SUCCESS) {
+            if slot[ARGS_OUT..][..recorded.kind.work_words()].contains(&0) {
+                return Err("lookup_consumer_no_work");
+            }
+            if !recorded.selection.is_empty() {
+                let start = self.selection_start.ok_or("lookup_table_selection_unproven")? + words.start;
+                for (index, copy) in recorded.selection.iter().enumerate() {
+                    let Some(copy) = copy else { continue };
+                    let selected = unsafe { self.mapped.add(start + index).read() };
+                    let entry = copy.choices.get(&selected).ok_or("lookup_table_selection_changed")?;
+                    if !ticket.tables.contains(&entry.version) { return Err("lookup_table_selection_changed"); }
+                }
+            }
         }
         self.results.finish(ticket, slot)
     }
@@ -569,6 +700,7 @@ pub(crate) struct ResolverValidation<'a, F> {
     record_resolver: Option<F>,
     indirect: Option<GuardedIndirect>,
     failed_recording: Option<LookupTicket>,
+    selection: Vec<Option<SelectionCopy>>,
 }
 
 impl<'a, F: FnOnce(&mut GuardWrites) -> Result<(), &'static str>> ResolverValidation<'a, F> {
@@ -587,6 +719,7 @@ impl<'a, F: FnOnce(&mut GuardWrites) -> Result<(), &'static str>> ResolverValida
             record_resolver: Some(record_resolver),
             indirect: None,
             failed_recording: None,
+            selection: Vec::new(),
         }
     }
 
@@ -624,7 +757,11 @@ pub(crate) unsafe fn record_guarded_bindings(
     jobs: &[Job],
     runs: &DeviceRuns,
     ring: u64,
+    draw_tables: Option<(&DrawLookupTables, vk::Buffer)>,
 ) -> Result<(BindingProof, GuardedIndirect), (&'static str, Option<LookupTicket>)> {
+    if draw_tables.is_some() && jobs.iter().any(|job| matches!(job.kind, Kind::Image | Kind::Sampler)) && bindings.is_empty() {
+        return Err(("lookup_table_selection_unproven", None));
+    }
     let table = if bindings.is_empty() {
         None
     } else {
@@ -633,6 +770,15 @@ pub(crate) unsafe fn record_guarded_bindings(
     let mut validation = ResolverValidation::new(lookup, cb, resolver_op, args, |guard: &mut GuardWrites| {
         unsafe { guard.record_jobs(resolver, jobs, runs, table.as_ref(), ring) }
     });
+    if let Some((choices, source_buffer)) = draw_tables && !bindings.is_empty() {
+        if validation.storage.selection_start.is_none() {
+            return Err(("lookup_table_selection_unproven", None));
+        }
+        let Some(table) = &table else { return Err(("lookup_table_selection_unproven", None)) };
+        let versions: Vec<_> = bindings.iter().map(|&(_, version)| version).collect();
+        let mut words = table.words_for(resolver_op, consumer, &versions).map_err(|why| (why, None))?.to_vec();
+        validation.selection = selection_copies(jobs, choices, &mut words, source_buffer).map_err(|why| (why, None))?;
+    }
     match guard_bindings(consumer, inputs, bindings, order, tables, &mut validation) {
         Ok(proof) => Ok((proof, validation.into_indirect().map_err(|why| (why, None))?)),
         Err(why) => Err((why, validation.failed_recording())),
@@ -691,6 +837,9 @@ impl<F: FnOnce(&mut GuardWrites) -> Result<(), &'static str>> LookupValidation
             let slot = self.storage.mapped.add(start);
             slot.write_bytes(0, words);
             std::ptr::copy_nonoverlapping(args.as_ptr(), slot.add(ARGS_IN), args.len());
+            if let Some(selection_start) = self.storage.selection_start && !self.selection.is_empty() {
+                self.storage.mapped.add(selection_start + start).write_bytes(0, self.selection.len());
+            }
         }
         let mut writes = GuardWrites::new(
             address,
@@ -708,6 +857,9 @@ impl<F: FnOnce(&mut GuardWrites) -> Result<(), &'static str>> LookupValidation
             self.failed_recording = Some(ticket);
             return Err(why);
         }
+        if let Some(selection_start) = self.storage.selection_start && !self.selection.is_empty() {
+            record_selections(self.storage.buffer, self.cb, selection_start + start, &self.selection);
+        }
         record_guard(
             self.storage,
             self.cb,
@@ -723,6 +875,7 @@ impl<F: FnOnce(&mut GuardWrites) -> Result<(), &'static str>> LookupValidation
             buffer: self.storage.buffer,
             offset: offset + 4 * ARGS_OUT as u64,
             kind,
+            selection: std::mem::take(&mut self.selection),
         });
         Ok(ticket)
     }
@@ -777,6 +930,38 @@ pub(super) fn create_pipeline(code: &[u32], push_bytes: u32) -> Result<(vk::Pipe
                 Err("lookup_guard_pipeline")
             }
         }
+    }
+}
+
+fn record_selections(buffer: vk::Buffer, cb: vk::CommandBuffer, start: usize, selection: &[Option<SelectionCopy>]) {
+    let Some(source) = selection.iter().flatten().next().map(|copy| copy.source) else { return };
+    let regions: Vec<_> = selection.iter().enumerate().filter_map(|(index, copy)| {
+        Some(vk::BufferCopy {
+            src_offset: copy.as_ref()?.source_offset,
+            dst_offset: (start + index) as u64 * 4,
+            size: 4,
+        })
+    }).collect();
+    let ready = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+    let readback = [vk::BufferMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COPY)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+        .dst_access_mask(vk::AccessFlags2::HOST_READ)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .buffer(buffer)
+        .offset(start as u64 * 4)
+        .size(selection.len() as u64 * 4)];
+    let device = &ctx().device;
+    unsafe {
+        device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&ready));
+        device.cmd_copy_buffer(cb, source, buffer, &regions);
+        device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().buffer_memory_barriers(&readback));
     }
 }
 
@@ -945,3 +1130,208 @@ pub(crate) fn shader() -> Result<Vec<u32>, dr::Error> {
 #[cfg(test)]
 #[path = "validation_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn n16g_device_lookup_selects_exact_texture_and_sampler_versions() {
+    use super::super::{
+        bindless::{Slot, VersionedTables, array_dim_class, binding_of_view},
+        issue::{arena::{DevRun, Written}, barrier::VkRecorder, seam::{Recorder, Surface}},
+        resource::{Access, Batch, Comparison, Dependency, DescriptorTables, ImageId, Phase, SamplerPair, TableChange, Timeline, VersionId},
+        submit::{Stop, pending::ReadRefusal},
+    };
+    use super::{Chain, Op, Src};
+    use crate::gpu::native_pass::rres_sampler::{SampleUses, SamplerCaps, decode_for};
+    use ash::vk::Handle;
+
+    struct Order(Option<Batch>);
+    impl QueueOrder for Order {
+        fn phase(&self, batch: Batch) -> Result<Phase, Stop> {
+            Ok(if self.0 == Some(batch) { Phase::Completed } else { Phase::Submitted })
+        }
+        fn dependency(&self, writer: Operation, access: Access) -> Result<Dependency, Stop> {
+            let Access::Gpu { op, .. } = access else { unreachable!() };
+            assert!(writer.batch.value < op.batch.value || writer.batch == op.batch && writer.ordinal < op.ordinal);
+            Ok(Dependency::Ready)
+        }
+        fn advance(&self, _: Batch, _: Access) -> Result<Dependency, Stop> { panic!("wait in proof") }
+        fn pending_word(&self, _: Access, _: super::GuestRange, _: ReadRefusal) -> Result<Dependency, Stop> {
+            panic!("submit in proof")
+        }
+    }
+    let _device = crate::mem::test_state::DEVICE.lock();
+    crate::gpu::vk::init().unwrap();
+    let c = ctx();
+    let mut rec = VkRecorder::new(vec![], std::sync::Arc::new(Written::default())).unwrap();
+    let operation = |batch, recording, ordinal| Operation {
+        at: super::At { queue: 0, seq: batch, submit: batch, packet: 16 },
+        batch: Batch { timeline: Timeline::Queue(0), value: batch }, recording, ordinal,
+    };
+    let mut order = Order(None);
+    let mut resolver = Resolver::new();
+    let features = vk::PhysicalDeviceFeatures::default().shader_int64(true);
+    let mut lookup = unsafe { LookupBuffer::create_inner(64, &features, true).unwrap() };
+    let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+    let (buffer, memory, _) = c.host_buffer(128, usage).unwrap();
+    let address = c.buffer_address(buffer);
+    let guest = 0x1000;
+    let runs = DeviceRuns { version: 1, runs: std::sync::Arc::new(vec![DevRun { start: guest, end: guest + 48, dev: address }]) };
+    let tex = [1, 2, 3, 9 << 28, 5, 6, 7, 8];
+    let mut alternative = tex;
+    alternative[0] = 9;
+    let sampler = [3 << 12, 0, 0, 0];
+    let tex_binding = binding_of_view(vk::ImageViewType::TYPE_2D, vk::Format::R8_UNORM, false).unwrap();
+    let (dim, class) = array_dim_class(tex_binding).unwrap();
+    let tex_value = Value { index: 7, binding: tex_binding, dim, class, layout_ok: 1 };
+    let alternate_value = Value { index: 8, ..tex_value };
+    let sampler_value = Value { index: 11, binding: rdna::translate::BINDLESS_SAMPLERS, dim: 0, class: 0, layout_ok: 1 };
+    let caps = SamplerCaps { mirror_once: true, max_lod_bias: 16., max_anisotropy: 16., anisotropy: true, non_seamless: true };
+    let aspect = vk::ImageAspectFlags::DEPTH;
+    let pair = SamplerPair {
+        key: Key::ssharp(&sampler, false, None),
+        state: decode_for(sampler, false, caps, SampleUses::default()).unwrap(),
+        ordinary: sampler_value,
+        comparison: Comparison::Native(Value { index: 12, ..sampler_value }),
+        image: ImageId { logical: 1, incarnation: 1 },
+        view: Surface { base: 0x2000, image: vk::Image::from_raw(1), view: vk::ImageView::from_raw(2),
+            format: vk::Format::D32_SFLOAT, extent: vk::Extent3D { width: 2, height: 2, depth: 1 }, aspect, image_aspect: aspect },
+        mapping: [vk::ComponentSwizzle::IDENTITY; 4],
+    };
+    let key = Key::tsharp(&tex, Purpose::SampledReadOnly);
+    let alt_key = Key::tsharp(&alternative, Purpose::SampledReadOnly);
+    let owner = operation(1, 1, 0);
+    let mut tables = VersionedTables::new().unwrap();
+    let tex_version = tables.publish_changes(owner, &[TableChange::View { key, value: tex_value, source: VersionId(1) }]).unwrap();
+    let alt_version = tables.publish_changes(owner, &[TableChange::View { key: alt_key, value: alternate_value, source: VersionId(2) }]).unwrap();
+    let smp_version = tables.publish_changes(owner, &[TableChange::Samplers(pair)]).unwrap();
+    let view = TableSelection { key, version: tex_version, value: tex_value };
+    let alt = TableSelection { key: alt_key, version: alt_version, value: alternate_value };
+    let smp = TableSelection { key: pair.key, version: smp_version, value: sampler_value };
+    let selection = DrawLookupTables {
+        entries: vec![(key, tex_version), (alt_key, alt_version), (smp.key, smp_version)],
+        jobs: vec![vec![view, alt], vec![smp]],
+    };
+    let source = |start: u32, words: u32| (0..words).map(|word| Src::Chain(Chain {
+        base: guest, ops: vec![Op::Deref32(start + word * 4)],
+    })).collect();
+    let mut jobs = [Job::table_entry_classed(source(0, 8), 0, tex_binding), Job::sampler(source(32, 4), 1, sampler_value.binding)];
+    for job in &mut jobs { job.block = (buffer, 64); }
+    // The guarded consumer uses the same indirect record as production. A
+    // compute consumer keeps this fixture independent of a window or shader store.
+    let (pipe, layout) = create_pipeline(&shader().unwrap(), PUSH_BYTES).unwrap();
+
+    for (batch, texture, sample, selected) in [
+        (2, alternative, sampler, Some(alt)),
+        (3, tex, [sampler[0], 0, 0, 1], None),
+    ] {
+        let cb = rec.cmd();
+        let resolver_op = operation(batch, rec.recording(), 1);
+        let consumer = operation(batch, rec.recording(), 2);
+        let mut actual = texture.into_iter().chain(sample).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        unsafe { c.device.cmd_update_buffer(cb, buffer, 0, &actual) };
+        actual.clear();
+        let table = tables.prepare_guarded_lookup(&selection.entries, resolver_op, consumer).unwrap();
+        let versions: Vec<_> = selection.entries.iter().map(|&(_, version)| version).collect();
+        let mut projection = table.words_for(resolver_op, consumer, &versions).unwrap().to_vec();
+        let copies = selection_copies(&jobs, &selection, &mut projection, buffer).unwrap();
+        let ring = rec.ring().address();
+        let mut guard = ResolverValidation::new(&mut lookup, cb, resolver_op, GuardArgs::Dispatch([1, 1, 1]),
+            |guard: &mut GuardWrites| unsafe { guard.record_jobs(&mut resolver, &jobs, &runs, Some(&table), ring) });
+        guard.selection = copies;
+        let inputs = [super::GuestRange { base: guest, len: 32 }, super::GuestRange { base: guest + 32, len: 16 }]
+            .map(|bytes| Input { producer: owner.at, bytes, op: Some(owner), version: Some(VersionId(3)) });
+        let BindingProof::Dynamic(ticket) = guard_bindings(consumer, &inputs, &selection.entries, &order, &mut tables, &mut guard).unwrap()
+        else { unreachable!() };
+        let indirect = guard.into_indirect().unwrap();
+        let words = lookup.results.pending_words(&ticket).unwrap().unwrap();
+        // Run a harmless consumer using a distinct scratch slot in the same
+        // backing allocation. It must never overwrite the proof slot.
+        let mut push = [0u8; PUSH_BYTES as usize];
+        let scratch_address = lookup.address + 4 * 32;
+        push[..8].copy_from_slice(&scratch_address.to_le_bytes());
+        unsafe {
+            c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+            c.device.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
+            indirect.record(&mut lookup, cb, consumer).unwrap();
+        }
+        assert_eq!(lookup.completed_result(&ticket, &order).err(), Some("lookup_pending"));
+        if selected.is_none() {
+            let samplers = pair.keys().unwrap();
+            tables.publish_changes(consumer, &[TableChange::RemoveView(key), TableChange::RemoveView(alt_key),
+                TableChange::RemoveSamplers { ordinary: samplers[0], comparison: samplers[1] }]).unwrap();
+            tables.completed(owner.batch).unwrap();
+            assert!(tables.retains(Slot { binding: alternate_value.binding, index: alternate_value.index }, Some(VersionId(2))));
+            assert!(tables.retains(Slot { binding: sampler_value.binding, index: sampler_value.index }, None));
+        }
+        rec.submit_wait().unwrap();
+        order.0 = Some(consumer.batch);
+        if let Some(selected) = selected {
+            lookup.completed_result(&ticket, &order).unwrap();
+            let recorded = &lookup.recorded[&ticket.generation];
+            let start = lookup.selection_start.unwrap() + words.start;
+            for (index, expected) in [selected, smp].into_iter().enumerate() {
+                let word = unsafe { lookup.mapped.add(start + index).read() };
+                assert_eq!(recorded.selection[index].as_ref().unwrap().choices.get(&word), Some(&expected));
+            }
+        } else {
+            assert_eq!(lookup.completed_result(&ticket, &order).err(), Some("desc_gpu_sampler_unregistered"));
+        }
+        lookup.retire(&ticket, &order).unwrap();
+        tables.completed(consumer.batch).unwrap();
+    }
+    assert!(!tables.retains(Slot { binding: alternate_value.binding, index: alternate_value.index }, Some(VersionId(2))));
+    assert!(!tables.retains(Slot { binding: sampler_value.binding, index: sampler_value.index }, None));
+    unsafe {
+        c.device.destroy_pipeline(pipe, None);
+        c.device.destroy_pipeline_layout(layout, None);
+        destroy_buffer(buffer, memory);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn n16g_projection_matches_only_exact_job_keys_and_refuses_changes() {
+    use super::super::bindless::{array_dim_class, binding_of_view};
+    use super::Src;
+
+    let tex = [1, 2, 3, 9 << 28, 5, 6, 7, 8];
+    let binding = binding_of_view(vk::ImageViewType::TYPE_2D, vk::Format::R8_UNORM, false).unwrap();
+    let (dim, class) = array_dim_class(binding).unwrap();
+    let value = Value { index: 7, binding, dim, class, layout_ok: 1 };
+    let key = Key::tsharp(&tex, Purpose::SampledReadOnly);
+    let mut job = Job::table_entry_classed((0..8).map(|_| Src::Known(0)).collect(), 0, binding);
+    job.words = tex.iter().map(|&word| Src::Known(word)).collect();
+    // A known word prunes. It never authorizes: the device compares the whole key.
+    assert!(matches_table_job(&job, key));
+    job.words[2] = Src::Known(4);
+    assert!(!matches_table_job(&job, key));
+    job.words[2] = Src::Known(3);
+    // A layout the image is not in, a zero index and a wrong class all miss.
+    assert!(binding_word(&job, Value { layout_ok: 0, ..value }).is_none());
+    assert!(binding_word(&job, Value { index: 0, ..value }).is_none());
+    assert!(binding_word(&job, Value { class: 3, ..value }).is_none());
+    assert_eq!(binding_word(&job, value), Some(7 | (class << 30)));
+
+    let owner = Operation {
+        at: super::At { queue: 0, seq: 1, submit: 1, packet: 16 },
+        batch: super::super::resource::Batch { timeline: super::super::resource::Timeline::Queue(0), value: 1 },
+        recording: 1, ordinal: 0,
+    };
+    let allowed = TableSelection { key, version: TableVersion { table: 1, generation: 1, owner }, value };
+    let mut mem = vec![0u32; KEY_ENTRY_DWORDS * 16];
+    let mut live = 0;
+    KeyIndex { mem: &mut mem }.insert(&key, value, &mut live).unwrap();
+    let choices = DrawLookupTables { entries: vec![(key, allowed.version)], jobs: vec![vec![allowed]] };
+    job.block = (vk::Buffer::null(), 0);
+    // No block, so the selection cannot be read back: refused by name.
+    assert_eq!(selection_copies(std::slice::from_ref(&job), &choices, &mut mem, vk::Buffer::null()).err(),
+        Some("lookup_block_unavailable"));
+    // The table no longer holds the projected value: the draw cannot issue.
+    let mut changed = vec![0u32; KEY_ENTRY_DWORDS * 16];
+    assert_eq!(selection_copies(std::slice::from_ref(&job), &choices, &mut changed, vk::Buffer::null()).err(),
+        Some("lookup_table_selection_changed"));
+    // Nothing projected for a texture job is an unproven selection.
+    let none = DrawLookupTables { entries: vec![], jobs: vec![vec![]] };
+    assert_eq!(selection_copies(std::slice::from_ref(&job), &none, &mut mem, vk::Buffer::null()).err(),
+        Some("lookup_table_selection_unproven"));
+}

@@ -3511,6 +3511,8 @@ impl ExactBufferWrite {
 /// Record every independently bound output in one history transaction.
 struct DispatchWrites {
     claims: Vec<(super::resource::Claim, Vec<super::resource::Store>, Vec<super::resource::Backing>)>,
+    /// Beside `claims`: the layers of the bound view an image claim's cell was cut from (`None` for a buffer).
+    views: Vec<Option<(u32, u32)>>,
     indirect_image_cover: Vec<(Surface, super::issue::seam::Span, super::images::Must)>,
     append_buffer_cover: Vec<(usize, Vec<GuestRange>)>,
 }
@@ -3715,6 +3717,77 @@ fn n16e_partial_output_requires_the_same_image_lifetime_and_mip() {
     }
 }
 
+/// The cell a storage-image claim asks the image ledger to stamp: (surface, layer, the layers of the bound view). The view is what names
+/// the image, so an image or view that is null cannot be stamped and refuses. A claim stamps only the level 0 cell it overwrites whole and
+/// proves (no rectangle, no refused store): the cell index of the ledger holds level 0, and a deeper level or a partial write is published
+/// by the resource history alone (it carries no stamps and needs none). `None` for a buffer claim. Cost: a few comparisons a claim.
+fn storage_stamp_ask(
+    stores: &[super::resource::Store], view: Option<(u32, u32)>,
+) -> Result<Option<(Surface, u32, (u32, u32))>, &'static str> {
+    use super::resource::{Content, Resource};
+    let Some(Resource::Image { surface, span, .. }) = stores.first().map(|store| store.region.resource) else { return Ok(None) };
+    if surface.image == vk::Image::null() || surface.view == vk::ImageView::null() {
+        return Err("write_image_stamp_unproven");
+    }
+    if span.lo != 0 || span.hi != 0 || span.count != 1
+        || stores.iter().any(|store| store.region.rect.is_some() || matches!(store.content, Content::Unknown(_)))
+    {
+        return Ok(None);
+    }
+    let layers = view.unwrap_or((span.first, 1));
+    if span.first < layers.0 || span.first - layers.0 >= layers.1 {
+        return Err("write_image_stamp_unproven");
+    }
+    Ok(Some((surface, span.first, layers)))
+}
+
+#[test]
+fn storage_stamp_asks_name_the_bound_view_of_every_view_type() {
+    use ash::vk::Handle;
+    use super::resource::{Content, Coverage, ImageId, Region, Resource, Store};
+    use super::issue::seam::Span;
+    let surface = Surface { base: 0x10000, image: vk::Image::from_raw(9), view: vk::ImageView::from_raw(11),
+        format: vk::Format::R8G8B8A8_UNORM, aspect: vk::ImageAspectFlags::COLOR,
+        image_aspect: vk::ImageAspectFlags::COLOR, extent: vk::Extent3D { width: 8, height: 4, depth: 1 } };
+    let store = |surface: Surface, lo: u32, first: u32, rect: Option<(u32, u32, u32, u32)>, content| Store {
+        region: Region {
+            resource: Resource::Image { id: ImageId { logical: 8, incarnation: 1 }, surface,
+                span: Span { base: surface.base, lo, hi: lo, first, count: 1 } },
+            bytes: GuestRange { base: surface.base + 0x1000 * u64::from(first), len: 0x1000 },
+            rect, z: None, samples: None,
+        },
+        overwrite: Coverage::Whole, content, origin: None,
+    };
+    // 2D: the view is layer 0 of one.
+    assert_eq!(storage_stamp_ask(&[store(surface, 0, 0, None, Content::Native)], Some((0, 1))), Ok(Some((surface, 0, (0, 1)))));
+    // A slice of a 2D array: the cell is the slice, the layers are the whole bound view. The view (1, 3) names slice 2.
+    for slice in 1..4 {
+        assert_eq!(storage_stamp_ask(&[store(surface, 0, slice, None, Content::Native)], Some((1, 3))),
+            Ok(Some((surface, slice, (1, 3)))));
+    }
+    // A slice outside the bound view is not that view's.
+    assert_eq!(storage_stamp_ask(&[store(surface, 0, 4, None, Content::Native)], Some((1, 3))), Err("write_image_stamp_unproven"));
+    assert_eq!(storage_stamp_ask(&[store(surface, 0, 0, None, Content::Native)], Some((1, 3))), Err("write_image_stamp_unproven"));
+    // 3D: the volume is one cell, layer 0 of a view of one layer.
+    assert_eq!(storage_stamp_ask(&[store(surface, 0, 0, None, Content::Plain)], Some((0, 1))), Ok(Some((surface, 0, (0, 1)))));
+    // A mip level above 0 is no cell of the level 0 index, and a partial or refused write proves no whole cell: no ask, no refusal.
+    assert_eq!(storage_stamp_ask(&[store(surface, 1, 0, None, Content::Native)], Some((0, 1))), Ok(None));
+    assert_eq!(storage_stamp_ask(&[store(surface, 0, 0, Some((0, 0, 4, 4)), Content::Native)], Some((0, 1))), Ok(None));
+    assert_eq!(storage_stamp_ask(&[store(surface, 0, 0, None, Content::Unknown("image_unresolved"))], Some((0, 1))), Ok(None));
+    // A claim without a recorded view layer asks for its own layer.
+    assert_eq!(storage_stamp_ask(&[store(surface, 0, 2, None, Content::Native)], None), Ok(Some((surface, 2, (2, 1)))));
+    // A view that cannot name its image refuses.
+    for unnamed in [Surface { view: vk::ImageView::null(), ..surface }, Surface { image: vk::Image::null(), ..surface }] {
+        assert_eq!(storage_stamp_ask(&[store(unnamed, 0, 0, None, Content::Native)], Some((0, 1))), Err("write_image_stamp_unproven"));
+    }
+    // Changes nothing: no store, and a buffer claim, ask for nothing.
+    assert_eq!(storage_stamp_ask(&[], None), Ok(None));
+    let buffer = Store { region: Region { resource: Resource::Buffer(super::issue::seam::BufRef { buffer: vk::Buffer::from_raw(1),
+        offset: 0x10000, len: 0x40 }), bytes: GuestRange { base: 0x10000, len: 0x40 }, rect: None, z: None, samples: None },
+        overwrite: Coverage::Whole, content: Content::Plain, origin: None };
+    assert_eq!(storage_stamp_ask(&[buffer], Some((0, 1))), Ok(None));
+}
+
 impl DispatchWrites {
     fn prepare(
         cx: &mut Ctx<'_>, at: At, cb: vk::CommandBuffer, bound: &[Bound],
@@ -3724,7 +3797,7 @@ impl DispatchWrites {
         proof: super::resource::BindingProof,
     ) -> Result<Self, &'static str> {
         use super::resource::{Coverage, Region, Resource, Store, Content, WriteDeclaration};
-        let mut prepared = Self { claims: Vec::new(), indirect_image_cover: Vec::new(), append_buffer_cover: Vec::new() };
+        let mut prepared = Self { claims: Vec::new(), views: Vec::new(), indirect_image_cover: Vec::new(), append_buffer_cover: Vec::new() };
         let op = match &proof {
             super::resource::BindingProof::Prepared(op) => *op,
             super::resource::BindingProof::Dynamic(ticket) => ticket.consumer,
@@ -3826,7 +3899,7 @@ impl DispatchWrites {
                     preserve_dispatch_stores(cx, op, region, runs, &mut stores)?;
                 }
             }
-            outputs.push((declaration, stores, pieces));
+            outputs.push((declaration, stores, pieces, None));
         }
         let mut cells = Vec::new();
         dispatch_seal::image_outputs(bound, |res, surface, mip, layers, words| {
@@ -3869,12 +3942,12 @@ impl DispatchWrites {
                             rectangles.iter().filter_map(|&(slice, level, rect)| {
                                 (slice == layer && base_level.checked_add(level) == Some(mip)).then_some(rect)
                             }), full_volume);
-                        regions.push((res, reach, coverage, (size.texel_w, size.texel_h)));
+                        regions.push((res, reach, coverage, (size.texel_w, size.texel_h), (first, count)));
                     }
                 }
                 Ok(())
             })?;
-            for (res, reach, coverage, extent) in regions {
+            for (res, reach, coverage, extent, view) in regions {
                 let pieces = super::resolve::resident_runs(cx.io.arena, &*cx.images, reach)?;
                 let mut stores = Vec::new();
                 let overwrite = match coverage {
@@ -3904,11 +3977,11 @@ impl DispatchWrites {
                 }
                 let declaration = WriteDeclaration { op, output: res as u32, usage: Use::Write,
                     reach, load: Coverage::None, overwrite };
-                outputs.push((declaration, stores, pieces));
+                outputs.push((declaration, stores, pieces, Some(view)));
             }
         }
         let recorder = cx.io.rec.write_claims()?;
-        for (declaration, stores, pieces) in outputs {
+        for (declaration, stores, pieces, view) in outputs {
             let claim = match recorder.declare(declaration, &proof) {
                 Ok(claim) => claim,
                 Err(why) => {
@@ -3926,6 +3999,7 @@ impl DispatchWrites {
                 return Err(why);
             }
             prepared.claims.push((claim, stores, pieces));
+            prepared.views.push(view);
         }
         let current = recorder.operation(at, 0);
         if current != Ok(op) {
@@ -3946,20 +4020,21 @@ impl DispatchWrites {
     ) -> Result<(), &'static str> {
         let mut pieces = Vec::new();
         let mut failure = None;
-        for (claim, stores, _) in &self.claims {
-            use super::resource::Resource;
-            if let Some(store) = stores.first()
-                && let Resource::Image { surface, span, .. } = store.region.resource
-                && span.lo == 0
-                && stores.iter().all(|store| store.region.rect.is_none()
-                    && !matches!(store.content, super::resource::Content::Unknown(_)))
-                && let Some((range, layer, home)) = cx.images.live_complete_stamps(surface, span.first, (span.first, 1))
-                && let (Some(first), Some(last)) = (stores.first(), stores.last())
-                && first.region.bytes.base == range.base
-                && super::resource::checked_end(last.region.bytes) == super::resource::checked_end(range)
-                && let Err(why) = cx.io.rec.write_image_stamps(*claim, home, layer)
-            {
-                failure.get_or_insert(why);
+        for (index, (claim, stores, _)) in self.claims.iter().enumerate() {
+            // Every storage-image cell is named by the bound view it was cut from: its layers are the view's, whatever its type.
+            match storage_stamp_ask(stores, self.views.get(index).copied().flatten()) {
+                Err(why) => { failure.get_or_insert(why); }
+                Ok(Some((surface, layer, layers))) => {
+                    if let Some((range, stamp, home)) = cx.images.live_complete_stamps(surface, layer, layers)
+                        && let (Some(first), Some(last)) = (stores.first(), stores.last())
+                        && first.region.bytes.base == range.base
+                        && super::resource::checked_end(last.region.bytes) == super::resource::checked_end(range)
+                        && let Err(why) = cx.io.rec.write_image_stamps(*claim, home, stamp)
+                    {
+                        failure.get_or_insert(why);
+                    }
+                }
+                Ok(None) => {}
             }
             let recorder = cx.io.rec.write_claims()?;
             if let Err(why) = recorder.recorded(*claim, cb, stores, &mut pieces) {

@@ -502,9 +502,15 @@ impl ReservationBook {
             || layer == 0
             || !matches!(held.intent.reach.resource, Resource::Image { .. })
             || held.cb == vk::CommandBuffer::null()
-            || held.stamps.is_some()
         {
             return Err("write_image_stamp_unproven");
+        }
+        // One cell is named by the dispatch's update proof (`recorded_cell`) and again by the dispatch's own receipt. The same
+        // stamps twice are one proof. Two different pairs for one cell are two answers to one question: refuse.
+        match held.stamps {
+            Some(known) if known == (home, layer) => return Ok(()),
+            Some(_) => return Err("write_image_stamp_ambiguous"),
+            None => {}
         }
         held.stamps = Some((home, layer));
         Ok(())
@@ -1178,4 +1184,92 @@ pub(in crate::gpu::native_frame) fn fixture_guarded_siblings() {
     assert_eq!(checked.pieces().len(), 2);
     assert_eq!(checked.drain().count(), 2);
     assert!(writes.is_empty());
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::*;
+    use crate::gpu::native_frame::{
+        issue::seam::{BufRef, Span, Surface},
+        resource::{ImageId, Timeline},
+    };
+    use ash::vk::Handle;
+
+    fn operation() -> Operation {
+        Operation {
+            at: At { queue: 0, submit: 3, packet: 4, seq: 5 },
+            batch: Batch { timeline: Timeline::Queue(0), value: 1 },
+            recording: 1,
+            ordinal: 2,
+        }
+    }
+
+    fn surface(base: u64) -> Surface {
+        Surface {
+            base, image: vk::Image::from_raw(9), view: vk::ImageView::from_raw(11), format: vk::Format::R8G8B8A8_UNORM,
+            aspect: vk::ImageAspectFlags::COLOR, image_aspect: vk::ImageAspectFlags::COLOR,
+            extent: vk::Extent3D { width: 8, height: 4, depth: 1 },
+        }
+    }
+
+    fn cell(output: u32, base: u64, lo: u32, first: u32) -> WriteDeclaration {
+        let bytes = GuestRange { base: base + 0x1000 * u64::from(first + 4 * lo), len: 0x1000 };
+        let reach = Region {
+            resource: Resource::Image {
+                id: ImageId { logical: 8, incarnation: 1 },
+                surface: surface(base),
+                span: Span { base, lo, hi: lo, first, count: 1 },
+            },
+            bytes, rect: None, z: None, samples: None,
+        };
+        WriteDeclaration { op: operation(), output, usage: Use::Write, reach, load: Coverage::None, overwrite: Coverage::Whole }
+    }
+
+    fn open(book: &mut ReservationBook, intent: WriteDeclaration) -> Claim {
+        let claim = book.declare(intent, &BindingProof::Prepared(intent.op)).unwrap();
+        book.get_mut(claim).unwrap().cb = vk::CommandBuffer::from_raw(5);
+        claim
+    }
+
+    /// Every cell a dispatch writes (a 2D image, a slice of a 2D array, a 3D slice, a mip level) takes the stamps the dispatch
+    /// names for it, and the dispatch's own receipt may name them a second time.
+    #[test]
+    fn a_storage_cell_of_any_view_type_carries_its_stamps_once_or_again() {
+        let mut book = ReservationBook::default();
+        // (base, mip, layer): a plain 2D image, slices of an array, the one slice of a volume, and a mip level.
+        for (output, (base, lo, first)) in [(0x10000, 0, 0), (0x20000, 0, 0), (0x20000, 0, 2), (0x30000, 0, 0), (0x40000, 1, 0)]
+            .into_iter().enumerate()
+        {
+            let claim = open(&mut book, cell(output as u32, base, lo, first));
+            let stamps = (100 + output as u64, 200 + output as u64);
+            assert_eq!(book.image_stamps(claim, stamps.0, stamps.1), Ok(()));
+            assert_eq!(book.get(claim).unwrap().stamps, Some(stamps));
+            assert_eq!(book.image_stamps(claim, stamps.0, stamps.1), Ok(()), "the same proof named twice is one proof");
+            assert_eq!(book.get(claim).unwrap().stamps, Some(stamps));
+            assert_eq!(book.image_stamps(claim, stamps.0, stamps.1 + 1), Err("write_image_stamp_ambiguous"));
+            assert_eq!(book.get(claim).unwrap().stamps, Some(stamps), "a refused second answer changes nothing");
+        }
+    }
+
+    /// Changes nothing: a stamp that proves nothing, a buffer claim and a claim with no open command buffer still refuse.
+    #[test]
+    fn an_unproven_stamp_or_a_buffer_claim_still_refuses() {
+        let mut book = ReservationBook::default();
+        let claim = open(&mut book, cell(0, 0x10000, 0, 0));
+        assert_eq!(book.image_stamps(claim, 0, 7), Err("write_image_stamp_unproven"));
+        assert_eq!(book.image_stamps(claim, 7, 0), Err("write_image_stamp_unproven"));
+        assert_eq!(book.get(claim).unwrap().stamps, None);
+        let closed = book.declare(cell(1, 0x20000, 0, 0), &BindingProof::Prepared(operation())).unwrap();
+        assert_eq!(book.image_stamps(closed, 7, 8), Err("write_image_stamp_unproven"));
+        let bytes = GuestRange { base: 0x90000, len: 64 };
+        let buffer = Region {
+            resource: Resource::Buffer(BufRef { buffer: vk::Buffer::from_raw(1), offset: bytes.base, len: bytes.len }),
+            bytes, rect: None, z: None, samples: None,
+        };
+        let intent = WriteDeclaration { op: operation(), output: 2, usage: Use::Write, reach: buffer, load: Coverage::None,
+            overwrite: Coverage::Whole };
+        let claim = open(&mut book, intent);
+        assert_eq!(book.image_stamps(claim, 7, 8), Err("write_image_stamp_unproven"));
+        assert_eq!(book.image_stamps(Claim(u64::MAX), 7, 8), Err("write_claim_missing"));
+    }
 }

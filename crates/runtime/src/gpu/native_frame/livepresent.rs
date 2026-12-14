@@ -2,7 +2,7 @@
 //! present worker blits to the swapchain.
 //!
 //! At a flip the gfx reader asks the image store for the surface of the display buffer (`ImageStore::written`: a command of the engine
-//! wrote it). A surface of a format the display conversion knows ([`DisplayLayout`]), of the display's size, under a format word that decodes
+//! wrote it). A surface of a format the display conversion knows ([`offscreen::DisplayLayout`]), of the display's size, under a format word that decodes
 //! (`offscreen::display_for`: the word cut into fields whose values a source defines, the layout it names the image's, an HDR word only where the device offers its colour space), is copied with `vkCmdCopyImage` (same format both sides) into the next of
 //! three present images, left in GENERAL, in the batch the flip closes. The ticket names that image; the worker blits it
 //! (`vk::present::present`, which blits a GENERAL image in place).
@@ -32,7 +32,8 @@ use crate::gpu::native_frame::hostlife::vk_lost;
 use super::effects::FlipInfo;
 use super::issue::seam::{Recorder, Surface, Use};
 use super::live_draw::RenderLeaf;
-use super::offscreen::{self, DisplayLayout};
+use super::offscreen;
+use super::present::validation;
 pub mod spaces;
 use ash::vk::{self, Handle};
 use parking_lot::Mutex;
@@ -76,7 +77,18 @@ pub struct Ticket {
     /// (`offscreen::Decision`). `Output::SDR` (the saved word's) is the image as it is, with no pass.
     pub output: crate::gpu::vk::present::Output,
     // Each slot has one owner in the ring. A ticket pins it while a consumer may still queue reads.
-    pub(super) lease: Option<Arc<()>>,
+    pub(super) lease: Option<Arc<SlotLease>>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct SlotLease {
+    copy: Option<validation::CopyId>,
+}
+
+impl Ticket {
+    pub(crate) fn validation_copy(&self) -> Option<validation::CopyId> {
+        self.lease.as_ref().and_then(|lease| lease.copy)
+    }
 }
 
 /// Images in the ring: the worker may still blit one while the next flip's copy fills another and a third waits.
@@ -181,12 +193,18 @@ pub enum Shown {
     NewPicture,
     /// The last native picture again (a flip nothing wrote the display surface for): no new picture, no new game data.
     RepeatPicture,
+    /// A repeat explicitly requested by the game.
+    GameRepeat,
+    /// The previous image presented because the requested fresh copy was refused.
+    RefusedRepeat,
     /// The hue clear: no native picture existed yet, so the worker made one. Not a game image.
     HueClear,
 }
 
 static SHOWN_NEW: AtomicU64 = AtomicU64::new(0);
 static SHOWN_REPEAT: AtomicU64 = AtomicU64::new(0);
+static SHOWN_GAME_REPEAT: AtomicU64 = AtomicU64::new(0);
+static SHOWN_REFUSED_REPEAT: AtomicU64 = AtomicU64::new(0);
 static SHOWN_CLEAR: AtomicU64 = AtomicU64::new(0);
 static SHOWN_FAILED: AtomicU64 = AtomicU64::new(0);
 
@@ -199,6 +217,8 @@ pub fn note_shown(kind: Shown, ok: bool) {
         match kind {
             Shown::NewPicture => &SHOWN_NEW,
             Shown::RepeatPicture => &SHOWN_REPEAT,
+            Shown::GameRepeat => &SHOWN_GAME_REPEAT,
+            Shown::RefusedRepeat => &SHOWN_REFUSED_REPEAT,
             Shown::HueClear => &SHOWN_CLEAR,
         }
     };
@@ -207,7 +227,16 @@ pub fn note_shown(kind: Shown, ok: bool) {
 
 /// The flips of each kind the swapchain took, and the ones it did not: (new picture, repeated picture, hue clear, failed).
 pub fn shown_counts() -> (u64, u64, u64, u64) {
-    (SHOWN_NEW.load(Ordering::Relaxed), SHOWN_REPEAT.load(Ordering::Relaxed), SHOWN_CLEAR.load(Ordering::Relaxed), SHOWN_FAILED.load(Ordering::Relaxed))
+    let (unknown, game, refused) = repeat_counts();
+    (SHOWN_NEW.load(Ordering::Relaxed), unknown + game + refused, SHOWN_CLEAR.load(Ordering::Relaxed), SHOWN_FAILED.load(Ordering::Relaxed))
+}
+
+fn repeat_counts() -> (u64, u64, u64) {
+    (
+        SHOWN_REPEAT.load(Ordering::Relaxed),
+        SHOWN_GAME_REPEAT.load(Ordering::Relaxed),
+        SHOWN_REFUSED_REPEAT.load(Ordering::Relaxed),
+    )
 }
 
 /// The `NFRAME LIVE` row's present part: copies ticketed, flips shown again (nothing wrote the display surface), refused transfers, the
@@ -215,9 +244,13 @@ pub fn shown_counts() -> (u64, u64, u64, u64) {
 /// (`present_flip_replaced`, `present_flip_blank`, `present_flip_unsized`, `present_flip_oversized`; `present::Lost`).
 pub fn row() -> String {
     let (presented, dropped) = (*super::present::totals())();
-    let (new_picture, repeat, clear, failed) = shown_counts();
+    let (unknown, game, refused) = repeat_counts();
+    let repeat = unknown + game + refused;
+    let new_picture = SHOWN_NEW.load(Ordering::Relaxed);
+    let clear = SHOWN_CLEAR.load(Ordering::Relaxed);
+    let failed = SHOWN_FAILED.load(Ordering::Relaxed);
     format!(
-        "present_ticketed={} present_not_written={} display_transfer={} present_ring_failed={} present_no_command_buffer={} presented={presented} presented_new_picture={new_picture} presented_repeat_picture={repeat} presented_hue_clear={clear} present_attempt_failed={failed} {}={} {}={} {} {} present_dropped={dropped} {}",
+        "present_ticketed={} present_not_written={} display_transfer={} present_ring_failed={} present_no_command_buffer={} presented={presented} presented_new_picture={new_picture} presented_repeat_picture={repeat} presented_hue_clear={clear} present_attempt_failed={failed} {}={} {}={} {} {} presented_game_repeat={game} presented_refused_repeat={refused} presented_unclassified_repeat={unknown} present_dropped={dropped} {}",
         TICKETED.load(Ordering::Relaxed),
         NOT_WRITTEN.load(Ordering::Relaxed),
         TRANSFER.load(Ordering::Relaxed),
@@ -352,7 +385,7 @@ struct Ring {
     images: Vec<vk::Image>,
     /// Which images have been copied into (the first copy leaves UNDEFINED).
     used: [bool; RING],
-    leases: [Arc<()>; RING],
+    leases: [Arc<SlotLease>; RING],
 }
 
 /// The gfx queue's present: the ring and the rule that decides what a flip shows.
@@ -361,11 +394,17 @@ pub struct Presenter {
     rings: Vec<Ring>,
     cur: Option<usize>,
     next: usize,
+    #[cfg(test)]
+    observe_copies: bool,
 }
 
 impl Presenter {
     pub fn new(ops: Box<dyn PresentOps>) -> Presenter {
-        Presenter { ops, rings: Vec::new(), cur: None, next: 0 }
+        Presenter {
+            ops, rings: Vec::new(), cur: None, next: 0,
+            #[cfg(test)]
+            observe_copies: false,
+        }
     }
 
     /// The ring of this format and size: the current one, one made before for it, or a new one.
@@ -383,7 +422,7 @@ impl Presenter {
         }
         match self.ops.make(format, w, h) {
             Ok(images) if images.len() == RING => {
-                self.rings.push(Ring { format, w, h, images, used: [false; RING], leases: std::array::from_fn(|_| Arc::new(())) });
+                self.rings.push(Ring { format, w, h, images, used: [false; RING], leases: std::array::from_fn(|_| Arc::new(SlotLease::default())) });
                 self.cur = Some(self.rings.len() - 1);
                 Ok(self.rings.len() - 1)
             }
@@ -399,6 +438,13 @@ impl Presenter {
     /// The flip's picture: `surface` is what the image store holds as written at the display buffer's address. Records the copy into
     /// `rec`'s open batch and returns the ticket, or names why the flip shows no new picture. Nothing is recorded for a refusal.
     pub fn prepare(&mut self, surface: Option<Surface>, info: &FlipInfo, rec: &mut dyn Recorder, leaf: &RenderLeaf) -> Result<Ticket, &'static str> {
+        self.prepare_source(Ok(surface), info, rec, leaf)
+    }
+
+    /// Accept only the image store's proven display source. Preserve its
+    /// original refusal when coverage or a producer is missing.
+    pub(crate) fn prepare_source(&mut self, source: Result<Option<Surface>, &'static str>, info: &FlipInfo, rec: &mut dyn Recorder, leaf: &RenderLeaf) -> Result<Ticket, &'static str> {
+        let surface = source.inspect_err(|_| note_display_unproven())?;
         let Some(s) = surface else {
             NOT_WRITTEN.fetch_add(1, Ordering::Relaxed);
             return Err(name::PRESENT_NOT_WRITTEN);
@@ -407,7 +453,8 @@ impl Presenter {
         // takes too, `offscreen::decide_noted`): a refused word is named by its field and counted under its own word, on the refusal path
         // only. The SDR spaces are all a word needs unless it is HDR or linear float, so the device is asked only then. A word outside the
         // twelve public ones is drawn by the image's own format and counted (`display_word_unlisted` and the field notes), once per flip.
-        let fits = (s.extent.width, s.extent.height, s.extent.depth) == (info.width, info.height, 1);
+        let fits = s.base == info.address && s.image != vk::Image::null()
+            && (s.extent.width, s.extent.height, s.extent.depth) == (info.width, info.height, 1);
         let (mut decided, mut notes) = offscreen::decide_noted(info.pixel_format, s.format, &[vk::ColorSpaceKHR::SRGB_NONLINEAR]);
         if matches!(decided, Err(offscreen::Field::HdrNotOffered | offscreen::Field::HdrNotCarried)) || decided.is_ok_and(|d| d.encode_srgb) {
             (decided, notes) = offscreen::decide_noted(info.pixel_format, s.format, &self.ops.colour_spaces());
@@ -448,6 +495,16 @@ impl Presenter {
         let first = !r.used[idx];
         r.used[idx] = true;
         self.ops.copy(cb, s.image, r.images[idx], info.width, info.height, first);
+        #[cfg(test)]
+        let observe = validation::ENABLED || self.observe_copies;
+        #[cfg(not(test))]
+        let observe = validation::ENABLED;
+        if observe {
+            // The ring was the sole owner at slot selection and has never
+            // issued a Weak lease. No consumer can acquire it mid-recording.
+            Arc::get_mut(&mut r.leases[idx]).expect("free present slot").copy =
+                Some(validation::CopyId::record(s.base, info.width, info.height, rec.recording()));
+        }
         TICKETED.fetch_add(1, Ordering::Relaxed);
         let output = decided.map_or(crate::gpu::vk::present::Output::SDR, |d| crate::gpu::vk::present::Output { space: d.space, encode_srgb: d.encode_srgb, swap_rb: d.swap_rb });
         Ok(Ticket { image: r.images[idx].as_raw(), format: r.format.as_raw(), width: info.width, height: info.height, index: idx as u8, output, lease: Some(r.leases[idx].clone()) })
@@ -486,10 +543,12 @@ pub fn nshot_due() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::gpu::native_frame) mod tests {
     use super::super::issue::seam::BufRef;
     use super::*;
     use std::sync::Arc;
+
+    static DISPLAY_REFUSAL_TEST: Mutex<()> = Mutex::new(());
 
     #[derive(Default)]
     struct Log(Mutex<Vec<String>>);
@@ -547,6 +606,60 @@ mod tests {
         RenderLeaf::new(Box::new(|_| {}))
     }
 
+    pub(in crate::gpu::native_frame) fn display_fixture() {
+        use super::super::present::{Flip, Mailbox};
+
+        let _test = DISPLAY_REFUSAL_TEST.lock();
+        let log = Arc::new(Log::default());
+        let mut presenter = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        presenter.observe_copies = true;
+        let mut rec = Rec(log.clone(), false);
+        let mut source = surface(vk::Format::A2B10G10R10_UNORM_PACK32, 64, 32);
+        let info = info(64, 32, SDR);
+        let leaf = leaf();
+        let copy = |presenter: &mut Presenter, rec: &mut Rec, source| {
+            presenter.prepare_source(source, &info, rec, &leaf)
+        };
+
+        // A stale source is absent; incomplete coverage and a refused final
+        // writer preserve their exact reason before touching the recorder.
+        for (source, reason) in [
+            (Ok(None), name::PRESENT_NOT_WRITTEN),
+            (Err(super::super::draw::refusal::COLOR_LOAD_UNPROVEN), "color_attachment_load_unproven"),
+            (Err(super::super::issue::seam::hole::READ_BEFORE_WRITE), "read_before_write"),
+        ] {
+            assert_eq!(copy(&mut presenter, &mut rec, source), Err(reason));
+        }
+        source.base += 4;
+        assert_eq!(copy(&mut presenter, &mut rec, Ok(Some(source))), Err(name::DISPLAY_TRANSFER));
+        source.base = info.address;
+        assert!(log.0.lock().is_empty());
+
+        let mailbox = Mailbox::new();
+        let first = copy(&mut presenter, &mut rec, Ok(Some(source))).unwrap();
+        let first_id = first.validation_copy().unwrap();
+        let old_slot = first.index;
+        assert!(!mailbox.post(Flip { ordinal: 1, address: info.address, width: info.width,
+            height: info.height, format: SDR as u32, ticket: Some(first) }));
+        let later_a = copy(&mut presenter, &mut rec, Ok(Some(source))).unwrap();
+        let later_b = copy(&mut presenter, &mut rec, Ok(Some(source))).unwrap();
+        assert_eq!(copy(&mut presenter, &mut rec, Ok(Some(source))), Err(name::PRESENT_RING_BUSY));
+
+        let delayed = mailbox.take().unwrap().ticket.unwrap();
+        assert_eq!(delayed.validation_copy(), Some(first_id));
+        let same_picture = delayed.clone();
+        assert_eq!(same_picture.validation_copy(), Some(first_id));
+        drop(delayed);
+        assert_eq!(copy(&mut presenter, &mut rec, Ok(Some(source))), Err(name::PRESENT_RING_BUSY));
+        drop(same_picture);
+        let wrapped = copy(&mut presenter, &mut rec, Ok(Some(source))).unwrap();
+        assert_eq!(wrapped.index, old_slot);
+        for ticket in [later_a, later_b, wrapped] {
+            assert_ne!(ticket.validation_copy(), Some(first_id));
+        }
+        assert_eq!(log.0.lock().iter().filter(|line| line.starts_with("copy ")).count(), 4);
+    }
+
     #[test]
     fn a_written_display_surface_is_copied_into_the_ring_in_order() {
         let log = Arc::new(Log::default());
@@ -602,6 +715,7 @@ mod tests {
 
     #[test]
     fn a_written_but_unproven_display_surface_is_counted_apart_from_not_written() {
+        let _test = DISPLAY_REFUSAL_TEST.lock();
         let token = |key: &str| row().split(' ').find_map(|t| t.strip_prefix(key)?.strip_prefix('=')?.parse::<u64>().ok()).unwrap();
         let before = token(name::PRESENT_DISPLAY_UNPROVEN);
         note_display_unproven();
@@ -862,14 +976,19 @@ mod tests {
     #[test]
     fn a_flip_the_swapchain_took_is_counted_by_what_it_showed_and_a_failed_present_is_no_picture() {
         let before = shown_counts();
+        let repeat_before = repeat_counts();
         note_shown(Shown::NewPicture, true);
         note_shown(Shown::RepeatPicture, true);
         note_shown(Shown::RepeatPicture, true);
+        note_shown(Shown::GameRepeat, true);
+        note_shown(Shown::RefusedRepeat, true);
         note_shown(Shown::HueClear, true);
         // A failed present of a new picture counts as a failure, under no kind of picture.
         note_shown(Shown::NewPicture, false);
         let after = shown_counts();
-        assert_eq!((after.0 - before.0, after.1 - before.1, after.2 - before.2, after.3 - before.3), (1, 2, 1, 1));
+        assert_eq!((after.0 - before.0, after.1 - before.1, after.2 - before.2, after.3 - before.3), (1, 4, 1, 1));
+        let repeat_after = repeat_counts();
+        assert_eq!((repeat_after.0 - repeat_before.0, repeat_after.1 - repeat_before.1, repeat_after.2 - repeat_before.2), (2, 1, 1));
         let row = row();
         for token in ["presented_new_picture", "presented_repeat_picture", "presented_hue_clear", "present_attempt_failed"] {
             assert!(row.split(' ').any(|t| t.split('=').next() == Some(token)), "{token} in {row}");

@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use super::{End, Refused, RefusedRing, is_reader};
+use super::super::issue::seam::LiveLatest;
+pub(super) use super::super::present::validation::attribute;
+use super::{End, Link, Refused, RefusedRing, is_reader};
 
 const GROUP_CAP: usize = 128;
 const SPILL: usize = GROUP_CAP;
@@ -275,11 +277,16 @@ pub(super) struct Census {
 }
 
 impl Census {
-    fn resolve(ring: &RefusedRing, r: &Refused) -> Result<(usize, bool), Gap> {
+    fn resolve(ring: &RefusedRing, r: &Refused, latest: Option<&LiveLatest>) -> Result<(usize, bool), Gap> {
         // A reader needs recorded input evidence to establish an edge.
         let edge = r.writer.ok_or(Gap::Unlinked)?;
-        let candidate = edge.is_candidate();
-        let writer = ring.follow(r).map_err(Gap::from_end)?;
+        let (writer, candidate) = if let Link::Read { seen, .. } = edge {
+            let selected = attribute(&seen, latest.or_else(|| ring.issue_latest.get(&r.id)));
+            let stamp = selected.followed.ok_or(Gap::Unlinked)?;
+            (ring.by_rseq.get(&stamp).copied().ok_or(Gap::Evicted)?, selected.candidate)
+        } else {
+            (ring.follow(r).map_err(Gap::from_end)?, edge.is_candidate())
+        };
         if writer.id == 0 || writer.id > ring.next_id {
             return Err(Gap::Unobserved);
         }
@@ -293,9 +300,9 @@ impl Census {
         }
     }
 
-    fn classify(ring: &RefusedRing, r: &Refused) -> Outcome {
+    fn classify(ring: &RefusedRing, r: &Refused, latest: Option<&LiveLatest>) -> Outcome {
         if is_reader(r.name) || r.name == COPY_OF_UNRUN_SOURCE {
-            match Self::resolve(ring, r) {
+            match Self::resolve(ring, r, latest) {
                 Ok((group, candidate)) => Outcome::Linked { group, candidate },
                 Err(gap) => Outcome::Unresolved(gap),
             }
@@ -357,10 +364,16 @@ impl Census {
 }
 
 pub(super) fn observe(ring: &mut RefusedRing, booked: bool, command: Command, r: &mut Refused) {
+    observe_with_latest(ring, booked, command, r, None);
+}
+
+/// A newly refused reader has no booking id yet. Pass its issue-time receipt
+/// directly so ancestry is correct at the moment the census memoizes it.
+pub(super) fn observe_with_latest(ring: &mut RefusedRing, booked: bool, command: Command, r: &mut Refused, latest: Option<&LiveLatest>) {
     if ring.census.is_none() {
         return;
     }
-    let outcome = Census::classify(ring, r);
+    let outcome = Census::classify(ring, r, latest);
     if let Some(census) = &mut ring.census {
         census.note(outcome, booked, command, r);
     }
@@ -632,7 +645,7 @@ mod tests {
             (root_edge, Gap::Overwritten),
         ] {
             let r = skipped(FIRST_LATE + 4, 0, hole::READ_BEFORE_WRITE, Some(edge));
-            assert!(matches!(Census::classify(&ring, &r), Outcome::Unresolved(actual) if actual == gap));
+            assert!(matches!(Census::classify(&ring, &r, None), Outcome::Unresolved(actual) if actual == gap));
         }
 
         let rows = Snapshot::take(&ring).unwrap().rows("cpu_stop");
@@ -650,6 +663,39 @@ mod tests {
             assert_eq!(detail.value(), value);
             assert_eq!(format!("{detail:?}"), format!("{value:?}"));
         }
+    }
+
+    #[test]
+    fn census_follows_the_complete_issue_time_writer_for_an_overwritten_read() {
+        use super::super::super::compute::GuestRange;
+        use super::super::super::issue::seam::{LastWriters, LiveRead};
+
+        let range = GuestRange { base: 0x100ec7fd00, len: 16 };
+        let mut ring = enabled_ring();
+        let mut last = LastWriters::default();
+        let (first, newest) = (280998, 288258);
+        // Model two observed refusal groups, without asserting that either
+        // hypothetical deeper cause is the terminal cause in pm12ci.
+        let old = skipped(684593, 0, "fixture_earlier_refusal", None);
+        let new = skipped(156120, 0, "fixture_newer_refusal", None);
+        for (stamp, r) in [(first, old), (newest, new)] {
+            book(&mut ring, Some(stamp), r, &[], Command::Dispatch(0));
+            last.note(range.base, range.base + range.len, stamp);
+        }
+        let seen = LiveRead { range, first: Some(first), detail_stamp: None, unknown: None, known: true };
+        let mut reader = skipped(73157, 0, refusal::UNRUN_WRITER_READ, Some(Link::Read { seen, latest: None }));
+        let receipt = last.over(range);
+        let unchanged = attribute(&seen, Some(&LiveLatest { complete: false, ..receipt }));
+        assert_eq!((unchanged.followed, unchanged.earlier), (Some(first), None));
+
+        // The new reader has no booking id until after observe.
+        observe_with_latest(&mut ring, true, Command::Dispatch(0), &mut reader, Some(&receipt));
+        assert_eq!(reader.id, 0);
+        let rows = Snapshot::take(&ring).unwrap().rows("fixture");
+        assert!(rows.iter().any(|r| r.contains("reason=fixture_newer_refusal cause=- root=1 derived=1 linked=1 candidate=0")));
+        assert!(rows.iter().any(|r| r.contains("reason=fixture_earlier_refusal cause=- root=1 derived=0")));
+        assert_eq!(ring.get(first).unwrap().seq, old.seq);
+        assert!(matches!(Census::resolve(&ring, &reader, Some(&LiveLatest { stamp: Some(999999), ..receipt })), Err(Gap::Evicted)));
     }
 
     #[test]

@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 pub(crate) use super::FlipSink;
+#[path = "present_validation.rs"]
+pub(crate) mod validation;
 
 /// The selector: the native frame runs only with `DS_NATIVE_FRAME=1`.
 pub(crate) fn enabled_from(value: Option<&str>) -> bool {
@@ -432,6 +434,9 @@ impl FlipSink for PresentSink {
 
     fn flip_with(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32, ticket: Option<super::livepresent::Ticket>) {
         note_flip();
+        if validation::ENABLED && let Some(id) = ticket.as_ref().and_then(super::livepresent::Ticket::validation_copy) {
+            id.associate(ordinal, address, width, height);
+        }
         let flip = Flip { ordinal, address, width, height, format, ticket };
         note_display_size(&flip);
         if self.mailbox.post(flip) {

@@ -1180,7 +1180,7 @@ fn submit_a_word_that_meets_but_has_a_newer_refused_note_is_unproven_and_the_que
 }
 
 #[test]
-fn submit_an_unknown_writer_raised_after_the_last_native_write_ends_the_wait_and_a_flip_forgets_it() {
+fn submit_a_flip_cannot_discharge_an_unknown_writer() {
     let r = Rig::new();
     let (g, c) = (r.gfx(), r.cs(CS0));
     let book = with_book(&r);
@@ -1190,12 +1190,16 @@ fn submit_an_unknown_writer_raised_after_the_last_native_write_ends_the_wait_and
     assert_eq!(r.spine.wait_mem(g, eq_req(A, 2), None), WaitEnd::Timeout(name::WAIT_WRITER_UNKNOWN));
     assert_eq!(r.stats(g).t_writer_unknown, 1);
     assert_eq!(r.spine.q(g).open.waits[c], 1);
-    // After the flip the unknown writer is forgotten: the wait polls again (the CPU writes the word).
-    book.flip();
-    let began = flag();
-    let writer = cpu_writes_later(&r, B, 4, Duration::from_millis(30), began);
-    assert_eq!(r.spine.wait_mem(g, eq_req(B, 4), Some(began)), WaitEnd::Met { polled: true });
-    writer.join().unwrap();
+    // Submission and completion across the flip did not prove the writer.
+    // B separately checks the word book's flip callback and ownership rules.
+    r.spine.flush(c).unwrap();
+    r.spine.at_flip(g).unwrap();
+    r.finish_all();
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 2), None), WaitEnd::Timeout(name::WAIT_WRITER_UNKNOWN));
+
+    r.spine.write_words(g, vec![(A, 2)], Some((A, 2, false))).unwrap();
+    assert!(matches!(r.spine.wait_mem(g, eq_req(A, 2), None), WaitEnd::Ordered | WaitEnd::Met { .. }));
+    assert_eq!(r.spine.wait_mem(g, eq_req(B, 4), None), WaitEnd::Timeout(name::WAIT_WRITER_UNKNOWN));
 }
 
 // ---------------------------------------------------------------------------------------------

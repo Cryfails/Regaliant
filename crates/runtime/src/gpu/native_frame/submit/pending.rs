@@ -21,7 +21,10 @@
 use super::{Effect, MAX_QUEUES, Spine, Stop};
 use super::super::{
     compute::GuestRange,
-    resource::{Access, Batch, Dependency, QueueOrder, Timeline},
+    resource::{
+        Access, Backing, Batch, Content, Coverage, Dependency, Operation, Producer, QueueOrder,
+        Region, Resource, ResourceVersion, Store, Timeline, VersionId, WriteDeclaration, checked_end,
+    },
 };
 use parking_lot::Mutex;
 use std::sync::OnceLock;
@@ -31,6 +34,91 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 pub const GPU_READ_OF_PENDING_CP_EFFECT: &str = "gpu_read_of_pending_cp_effect";
 /// A new address could not be recorded in the full write history.
 pub const WRITE_HISTORY_FULL: &str = "write_history_full";
+
+const READBACK_DESTINATION_UNPROVEN: &str = "cpu_readback_destination_unproven";
+const READBACK_SOURCE_CHANGED: &str = "cpu_readback_source_changed";
+
+/// One byte piece selected by resource history for a CPU read. Keep it
+/// across progress of its exact GPU batch. History must revalidate the
+/// piece and its backing after dropping the lock to make that progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CpuReadbackSource {
+    version: VersionId,
+    writer: Operation,
+    output: u32,
+    destination: Region,
+    bytes: GuestRange,
+    backing: Backing,
+}
+
+impl CpuReadbackSource {
+    /// Capture from A's current published version, after its alias and
+    /// blocker checks. A skipped or unresolved writer has no byte receipt.
+    pub(crate) fn capture(version: &ResourceVersion, bytes: GuestRange) -> Result<Self, Stop> {
+        let Producer::Gpu { write, .. } = &version.producer else {
+            return Err(Stop(READBACK_DESTINATION_UNPROVEN));
+        };
+        Self::capture_store(version, write.declaration(), write.store(), write.backing(), bytes)
+    }
+
+    pub(super) fn capture_store(
+        version: &ResourceVersion, declaration: &WriteDeclaration, store: &Store,
+        recorded_backing: Backing, bytes: GuestRange,
+    ) -> Result<Self, Stop> {
+        let unproven = Stop(READBACK_DESTINATION_UNPROVEN);
+        let end = checked_end(bytes).map_err(|_| unproven)?;
+        let covers = |range: GuestRange| {
+            range.base <= bytes.base && checked_end(range).is_ok_and(|hi| hi >= end)
+        };
+        let binding = |region: Region| {
+            let (metadata, buffer) = match region.resource {
+                Resource::Buffer(buffer) => (false, buffer),
+                Resource::Metadata(buffer) => (true, buffer),
+                _ => return None,
+            };
+            let delta = bytes.base.checked_sub(region.bytes.base)?;
+            let offset = buffer.offset.checked_add(delta)?;
+            (covers(region.bytes) && delta.checked_add(bytes.len)? <= buffer.len
+                && offset.checked_add(bytes.len).is_some())
+                .then_some((metadata, buffer.buffer, offset))
+        };
+        let written = match store.overwrite {
+            Coverage::Whole => store.region.bytes,
+            Coverage::Bytes(written) => written,
+            _ => return Err(unproven),
+        };
+        let backing = recorded_backing.clip(bytes).map_err(|_| unproven)?;
+        let destination = binding(store.region).ok_or(unproven)?;
+        if declaration.validate().is_err()
+            || binding(declaration.reach) != Some(destination)
+            || binding(version.region) != Some(destination)
+            || version.content != Content::Plain || store.content != Content::Plain
+            || !covers(written)
+            || version.backing.clip(bytes).ok() != Some(backing)
+        {
+            return Err(unproven);
+        }
+        Ok(Self {
+            version: version.id,
+            writer: declaration.op,
+            output: declaration.output,
+            destination: store.region,
+            bytes,
+            backing,
+        })
+    }
+
+    /// Gate the producer of these bytes. A native staging readback also
+    /// needs its own copy completion before the CPU can consume it.
+    pub(crate) fn dependency(
+        self, current: Self, order: &dyn QueueOrder, slot: Option<usize>,
+    ) -> Result<Dependency, Stop> {
+        if self != current {
+            return Err(Stop(READBACK_SOURCE_CHANGED));
+        }
+        order.dependency(self.writer, Access::CpuRead { slot })
+    }
+}
 
 /// One dword a CPU effect will write when its batch is done. Both halves of a wide effect share its batch and effect IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

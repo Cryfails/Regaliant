@@ -43,7 +43,7 @@ mod bind_tests;
 #[cfg(test)]
 mod pending_tests;
 #[cfg(test)]
-pub(crate) use pending_tests::check_distinct_timelines;
+pub(crate) use pending_tests::{Rig as QueueFixture, check_distinct_timelines, readback_fixture_source};
 #[cfg(test)]
 pub(crate) use tests::run_queue_ordering_fixture;
 #[cfg(test)]
@@ -387,7 +387,8 @@ struct Q {
     sides: VecDeque<Side>,
     /// The side ring: the pools of the family the side batches record in.
     side_ring: [RingSlot; RING],
-    /// The newest side value given out, and the newest submitted.
+    side_recording: Option<SideRecording>,
+    /// The newest side value queued, and the newest submitted.
     side_last: u64,
     side_submitted: u64,
     submitted_side_order: waits::Predecessors,
@@ -422,6 +423,7 @@ impl Q {
             ring: [RingSlot::default(); RING],
             sides: VecDeque::new(),
             side_ring: [RingSlot::default(); RING],
+            side_recording: None,
             side_last: 0,
             side_submitted: 0,
             submitted_side_order: waits::Predecessors::default(),
@@ -436,6 +438,21 @@ impl Q {
             stats: QStats::default(),
         }
     }
+
+    fn recording_side(&self) -> Option<SideRecording> {
+        self.side_recording.filter(|side| {
+            side.value > self.side_last && side.after == self.last_value
+                && self.side_ring[side.pool].held
+                && self.side_ring.iter().filter(|pool| pool.held).count() == 1
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SideRecording {
+    pool: usize,
+    after: u64,
+    value: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1516,6 +1533,26 @@ impl Spine {
         self.q(slot).last_value + 1
     }
 
+    /// The signal of the slot's sole open graphics-side recording. The
+    /// recorder calls this after side_split and side_cmd, before issuing work
+    /// or reserving outputs. It must verify the value returned by queue_side
+    /// before publishing those outputs.
+    pub(crate) fn side_recording_batch(
+        &self, slot: usize, pool: usize, after: u64,
+    ) -> Result<OrderBatch, Stop> {
+        let mut q = self.qs.get(slot).ok_or(Stop(waits::MISSING_BATCH))?.lock();
+        self.check(&q)?;
+        if after != q.last_value
+            || !q.side_ring.get(pool).is_some_and(|pool| pool.held)
+            || q.side_ring.iter().filter(|pool| pool.held).count() != 1
+        {
+            return Err(Stop(waits::MISSING_BATCH));
+        }
+        let value = q.side_last.checked_add(1).ok_or(Stop(waits::MISSING_BATCH))?;
+        q.side_recording = Some(SideRecording { pool, after, value });
+        Ok(OrderBatch { timeline: Timeline::GraphicsSide(slot), value })
+    }
+
     /// The newest batch value that holds anything recorded on `slot` so far (the open batch's, when it holds work): the queue has
     /// finished all it has recorded once `done_value` reaches it.
     pub fn recorded_through(&self, slot: usize) -> u64 {
@@ -2528,6 +2565,13 @@ impl Spine {
                     for side in q.sides.iter().take_while(|s| s.value <= batch.value) {
                         edges.side_batch(slot, side);
                     }
+                    if let Some(side) = q.recording_side().filter(|side| side.value == batch.value) {
+                        edges.game_waits(&q.open.waits);
+                        edges.note(OrderBatch { timeline: Timeline::Queue(slot), value: side.after });
+                        if let Some(value) = q.open.bind_wait {
+                            edges.note(OrderBatch { timeline: Timeline::SparseBind, value });
+                        }
+                    }
                 }
                 Ok(edges)
             }
@@ -2681,7 +2725,8 @@ impl QueueOrder for Spine {
             Timeline::GraphicsSide(slot) => {
                 let q = self.qs.get(slot).ok_or(Stop(waits::MISSING_BATCH))?.lock();
                 self.check(&q)?;
-                let (recorded, submitted) = (q.side_last, q.side_submitted);
+                let recorded = q.recording_side().map_or(q.side_last, |side| side.value);
+                let submitted = q.side_submitted;
                 drop(q);
                 let done = if value <= submitted {
                     self.backend.side_value(slot).map_err(|e| self.fail_stop(e, "side timeline", format_args!(" slot={slot}")))?

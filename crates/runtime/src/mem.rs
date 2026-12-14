@@ -445,6 +445,8 @@ pub struct MemState {
     pub vmas: BTreeMap<u64, Vma>,
     pub dmem: BTreeMap<u64, DmemBlock>,
     pub flexible_used: u64,
+    // H and J use this one table under MEM for mapping changes and GPU uses.
+    pub(crate) allocation_lifetimes: crate::gpu::native_frame::cpu_writes::Allocations,
     internal_cursor: u64,
     mapped_without_direct_alloc: bool,
 }
@@ -1633,6 +1635,7 @@ pub static MEM: Mutex<MemState> = Mutex::new(MemState {
     vmas: BTreeMap::new(),
     dmem: BTreeMap::new(),
     flexible_used: 0,
+    allocation_lifetimes: crate::gpu::native_frame::cpu_writes::Allocations::new(),
     internal_cursor: INTERNAL_BASE,
     mapped_without_direct_alloc: false,
 });
@@ -5129,7 +5132,14 @@ impl MemState {
     /// An empty map (tests of the memory trail).
     #[cfg(test)]
     pub fn for_test() -> MemState {
-        MemState { vmas: BTreeMap::new(), dmem: BTreeMap::new(), flexible_used: 0, internal_cursor: INTERNAL_BASE, mapped_without_direct_alloc: false }
+        MemState {
+            vmas: BTreeMap::new(),
+            dmem: BTreeMap::new(),
+            flexible_used: 0,
+            allocation_lifetimes: crate::gpu::native_frame::cpu_writes::Allocations::new(),
+            internal_cursor: INTERNAL_BASE,
+            mapped_without_direct_alloc: false,
+        }
     }
 
     /// Finds a free, aligned range of `size` bytes at or above `hint`.

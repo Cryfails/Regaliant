@@ -139,7 +139,7 @@ impl CpuWriteHistory for CpuWrites {
     }
 }
 
-fn coordinates(run: Backing) -> (GuestRange, u64, u64) {
+pub(super) fn coordinates(run: Backing) -> (GuestRange, u64, u64) {
     match run.storage {
         Storage::Direct(direct) => (
             GuestRange {
@@ -174,7 +174,7 @@ pub(super) fn clip_change(
         return Ok(None);
     }
     let lo = from.max(to);
-    let hi = (from + w.len).min(to + r.len);
+    let hi = physical_bounds(writer)?.1.min(physical_bounds(reader)?.1);
     if lo >= hi {
         return Ok(None);
     }
@@ -204,8 +204,25 @@ pub(super) fn clip_change(
 
 #[derive(Default)]
 struct Allocation {
-    batches: Vec<Batch>,
+    uses: BTreeMap<(u64, u64), Vec<Batch>>,
     sealed: BTreeMap<(u64, u64), Seal>,
+}
+
+impl Allocation {
+    fn is_sealed(&self, span: (u64, u64)) -> bool {
+        // Seals are disjoint. Only the last one starting before the end can overlap.
+        self.sealed
+            .range(..(span.1, 0))
+            .next_back()
+            .is_some_and(|(&other, _)| overlaps(span, other))
+    }
+}
+
+fn note_batch(batches: &mut Vec<Batch>, until: Batch) {
+    match batches.iter_mut().find(|b| b.timeline == until.timeline) {
+        Some(batch) => batch.value = batch.value.max(until.value),
+        None => batches.push(until),
+    }
 }
 
 struct Seal {
@@ -222,12 +239,25 @@ pub(crate) struct Allocations {
     runs: BTreeMap<(bool, u64, u64), Allocation>,
 }
 
+/// J creates this after observing completion with no map or history lock
+/// held. H presents it back to the same seal before destroying the mapping.
+pub(crate) struct CompletedRetirement(Retirement);
+
+impl CompletedRetirement {
+    pub(crate) fn observe(
+        sealed: &Retirement,
+        phase: impl FnMut(Batch) -> Result<Phase, &'static str>,
+    ) -> Result<Self, &'static str> {
+        sealed.check(phase)?;
+        Ok(Self(Retirement {
+            run: sealed.run,
+            last_uses: sealed.last_uses.clone(),
+        }))
+    }
+}
+
 fn allocation_key(run: Backing) -> Result<(bool, u64, u64), &'static str> {
-    let (bytes, offset, lifetime) = coordinates(run);
-    checked_end(bytes)?;
-    offset
-        .checked_add(bytes.len)
-        .ok_or("resource_physical_overflow")?;
+    let (_, _, lifetime) = coordinates(run);
     if lifetime == 0 || run.allocation == 0 {
         return Err("allocation_lifetime_unproven");
     }
@@ -238,9 +268,13 @@ fn allocation_key(run: Backing) -> Result<(bool, u64, u64), &'static str> {
     ))
 }
 
-fn physical_bounds(run: Backing) -> (u64, u64) {
+fn physical_bounds(run: Backing) -> Result<(u64, u64), &'static str> {
     let (bytes, offset, _) = coordinates(run);
-    (offset, offset + bytes.len)
+    checked_end(bytes)?;
+    let end = offset
+        .checked_add(bytes.len)
+        .ok_or("resource_physical_overflow")?;
+    Ok((offset, end))
 }
 
 fn overlaps((a, b): (u64, u64), (lo, hi): (u64, u64)) -> bool {
@@ -249,28 +283,12 @@ fn overlaps((a, b): (u64, u64), (lo, hi): (u64, u64)) -> bool {
 
 impl AllocationLifetime for Allocations {
     fn retain_run(&mut self, run: Backing, until: Batch) -> Result<(), &'static str> {
-        if until.value == 0 {
-            return Err("allocation_gpu_use_pending");
-        }
-        let state = self.runs.entry(allocation_key(run)?).or_default();
-        let span = physical_bounds(run);
-        if state.sealed.keys().any(|&other| overlaps(span, other)) {
-            return Err("allocation_lifetime_sealed");
-        }
-        match state
-            .batches
-            .iter_mut()
-            .find(|b| b.timeline == until.timeline)
-        {
-            Some(batch) => batch.value = batch.value.max(until.value),
-            None => state.batches.push(until),
-        }
-        Ok(())
+        self.retain_runs(&[run], until)
     }
 
     fn seal(&mut self, run: Backing) -> Result<Retirement, &'static str> {
+        let span = physical_bounds(run)?;
         let state = self.runs.entry(allocation_key(run)?).or_default();
-        let span = physical_bounds(run);
         if let Some(seal) = state.sealed.get_mut(&span) {
             if seal.retired {
                 return Err("allocation_lifetime_retired");
@@ -284,13 +302,18 @@ impl AllocationLifetime for Allocations {
                 last_uses: seal.batches.clone(),
             });
         }
-        if state.sealed.keys().any(|&other| overlaps(span, other)) {
+        if state.is_sealed(span) {
             return Err("allocation_lifetime_sealed");
         }
-        // Waiting for the highest recorded value per timeline also covers
-        // any earlier use of this clip on that timeline. Disjoint uses can
-        // continue recording without changing this seal or its dependencies.
-        let last_uses = state.batches.clone().into_boxed_slice();
+        let mut last_uses = Vec::new();
+        for (&used, batches) in state.uses.range(..(span.1, 0)) {
+            if overlaps(span, used) {
+                for &batch in batches {
+                    note_batch(&mut last_uses, batch);
+                }
+            }
+        }
+        let last_uses = last_uses.into_boxed_slice();
         state.sealed.insert(
             span,
             Seal {
@@ -317,49 +340,108 @@ impl AllocationLifetime for Allocations {
 }
 
 impl Allocations {
+    pub(crate) const fn new() -> Self {
+        Self {
+            runs: BTreeMap::new(),
+        }
+    }
+
+    /// Retain all clips of a single recording together. A sealed or invalid
+    /// clip cannot leave an unsubmitted batch pinned on the earlier clips.
+    pub(crate) fn retain_runs(
+        &mut self,
+        runs: &[Backing],
+        until: Batch,
+    ) -> Result<(), &'static str> {
+        if until.value == 0 {
+            return Err("allocation_gpu_use_pending");
+        }
+        for &run in runs {
+            let key = allocation_key(run)?;
+            let span = physical_bounds(run)?;
+            if self
+                .runs
+                .get(&key)
+                .is_some_and(|state| state.is_sealed(span))
+            {
+                return Err("allocation_lifetime_sealed");
+            }
+        }
+        for &run in runs {
+            let state = self.runs.entry(allocation_key(run)?).or_default();
+            note_batch(state.uses.entry(physical_bounds(run)?).or_default(), until);
+        }
+        Ok(())
+    }
+
     fn sealed_state(&mut self, sealed: &Retirement) -> Result<&mut Seal, &'static str> {
         let key = allocation_key(sealed.run)?;
+        let span = physical_bounds(sealed.run)?;
         self.runs
             .get_mut(&key)
-            .and_then(|s| s.sealed.get_mut(&physical_bounds(sealed.run)))
+            .and_then(|s| s.sealed.get_mut(&span))
             .filter(|s| s.run == sealed.run && !s.retired && s.batches == sealed.last_uses)
             .ok_or("allocation_retirement_unproven")
     }
 
-    /// Takes observed phases only. Do any submissions, waits and resource
-    /// progress before acquiring the map lock and calling this method.
+    /// Apply an observation made outside the map lock. A refreshed or
+    /// already-consumed seal cannot be retired with this observation.
     pub(crate) fn observe_completion(
         &mut self,
-        sealed: &Retirement,
-        phase: impl FnMut(Batch) -> Result<Phase, &'static str>,
+        completed: CompletedRetirement,
     ) -> Result<(), &'static str> {
-        let state = self.sealed_state(sealed)?;
-        sealed.check(phase)?;
-        state.completed = true;
+        self.sealed_state(&completed.0)?.completed = true;
         Ok(())
     }
 
-    /// Drop the seal after the map removes the retired clip. Drop the
-    /// accumulated queue values only after the allocation's last clip goes.
+    /// Drop the seal after H invalidates the old ownership and the map
+    /// removes the clip. Keep the portions of each use outside that clip.
     pub(crate) fn forget_retired(
         &mut self,
         run: Backing,
         allocation_removed: bool,
     ) -> Result<(), &'static str> {
         let key = allocation_key(run)?;
-        let span = physical_bounds(run);
+        let span = physical_bounds(run)?;
         let state = self
             .runs
             .get_mut(&key)
             .ok_or("allocation_retirement_unproven")?;
-        if !state.sealed.get(&span).is_some_and(|s| s.retired)
-            || allocation_removed && state.sealed.values().any(|s| !s.retired)
+        if !state
+            .sealed
+            .get(&span)
+            .is_some_and(|s| s.retired && s.run == run)
         {
             return Err("allocation_retirement_unproven");
         }
-        state.sealed.remove(&span);
         if allocation_removed {
+            if state.sealed.len() != 1
+                || state
+                    .uses
+                    .keys()
+                    .any(|&(lo, hi)| lo < span.0 || span.1 < hi)
+            {
+                return Err("allocation_retirement_unproven");
+            }
             self.runs.remove(&key);
+        } else {
+            state.sealed.remove(&span);
+            let overlapping: Vec<_> = state
+                .uses
+                .range(..(span.1, 0))
+                .filter_map(|(&used, _)| overlaps(used, span).then_some(used))
+                .collect();
+            for (lo, hi) in overlapping {
+                let batches = state.uses.remove(&(lo, hi)).expect("retained span");
+                for rest in [(lo, hi.min(span.0)), (lo.max(span.1), hi)] {
+                    if rest.0 < rest.1 {
+                        let held = state.uses.entry(rest).or_default();
+                        for &batch in &batches {
+                            note_batch(held, batch);
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }

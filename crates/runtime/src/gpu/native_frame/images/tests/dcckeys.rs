@@ -249,7 +249,8 @@ fn dcc_keys_hooks_of_the_bind_and_store_sites_are_in_place() {
     assert!(tsharp.contains("self.meta_writes_note(first, end);"), "the store through a DCC T#");
     let alias = text("alias.rs");
     assert!(alias.contains("self.meta_writes_note(r.base, end);"), "the depth dependencies' write");
-    assert!(tsharp.contains("self.texture_dcc_keys_made(&s, &keys);") && tsharp.contains("self.texture_dcc_from_keys(io.arena, &s)"));
+    assert!(tsharp.contains("self.require_native_dcc_color(s)?;"));
+    assert!(!tsharp.contains("self.texture_dcc_from_keys(") && !tsharp.contains("self.texture_dcc_keys_made("));
 }
 
 /// The arena's own refusal and the replay: with the live engine off nothing new runs (same answer, no read, nothing recorded).
@@ -907,20 +908,10 @@ fn a_replay_run_records_no_proof_and_calls_no_kernel() {
     assert_eq!(im.refills.meta_writes.proven_checks, 0);
 }
 
-/// The live key is a block encoding, never an RGBA16F clear value. A GPU write to
-/// the metadata alone cannot supply the block origins. No reads of host keys allowed.
+/// This metadata fill needs actual color contents. Both the first bind and a
+/// held image refresh keep the named refusal until a native producer exists.
 #[test]
-fn pending_single_uses_the_data_blocks_on_creation_and_refresh() {
-    struct Device(GuestRange);
-    impl Arena for Device {
-        fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { Err(hole::ARENA_GAP) }
-        fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
-        fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { panic!("read GPU keys") }
-        fn gpu_written(&self, r: GuestRange) -> bool { r.base == self.0.base && self.0.len > 0 }
-        fn gpu_pending_write_pieces(&self, r: GuestRange) -> Option<Vec<(u64, u64)>> {
-            Some(vec![(r.base, r.base + self.0.len.min(r.len))])
-        }
-    }
+fn pending_single_refuses_creation_and_refresh_without_native_color() {
     let base = 0x10_bf90_0000;
     let mut words = words_at(base, 64, 64, true, true);
     words[1] = (words[1] & !(0x1ff << 20)) | (71 << 20);
@@ -930,35 +921,20 @@ fn pending_single_uses_the_data_blocks_on_creation_and_refresh() {
     let layout = spec.layout.as_ref().unwrap();
     let data = GuestRange { base, len: layout.slice_size };
     assert_eq!((size, data.len), (0x1000, 0x10000));
-    let gpu = Device(data);
     let mut im = live();
     im.meta_writes_note(lo, lo + size);
     im.meta_writes_note(base, base + data.len);
     im.refills.meta.add(lo, lo + size, 0x1010_1010);
     assert!(im.texture_dcc_clear(&spec).is_none() && !im.texture_dcc_plain(&spec));
-    for len in [0, data.len - 1] {
-        assert!(matches!(im.texture_dcc_from_keys(&Device(GuestRange { base, len }), &spec), KeysMade::Hole));
-    }
-    let KeysMade::Compose(c) = im.texture_dcc_from_keys(&gpu, &spec) else { panic!("missing block compose") };
-    assert_eq!((c.tile, c.singles.len()), ((8, 4), 128));
-    assert_eq!((c.origins[0], c.origins[1], c.origins[127]), ((0, 0), (8, 0), (56, 60)));
-    assert!(c.clears.is_empty());
+    let reason = metaclear::name::DCC_COMP_TO_SINGLE;
+    assert_eq!(im.texture_dcc_bind_clear(&spec, true, None).err(), Some(reason));
     im.surf_insert(base, super::refill::entry(base, layout.clone(), spec.format, Made::Texture, 1, 1));
     im.note_compression(base, true);
     im.meta_note_dcc(base, lo, size);
     ImageStore::memory_written(&mut im, data);
-    let next = im.held_single(&gpu, &spec).expect("same block origins on refresh");
-    assert_eq!(next.origins, c.origins);
+    assert_eq!(im.texture_dcc_bind_clear(&spec, true, None).err(), Some(reason));
     assert!(!im.meta_plain(base) && !im.meta_cleared(base));
-    im.refills.refill.stale.get_mut(&base).unwrap().alias.push((base, base + 4, base - 4));
-    assert!(im.held_single(&gpu, &spec).is_none());
-    im.refills.refill.stale.get_mut(&base).unwrap().alias.clear();
-    im.contents.ledger.refused.insert((base, 0, 0));
-    assert!(im.held_single(&gpu, &spec).is_none());
-    im.contents.ledger.refused.clear();
-    im.refills.meta.add(lo, lo + size, 0x3737_3737);
-    assert!(im.held_single(&gpu, &spec).is_none());
-    im.refills.meta.add(lo, lo + size, 0x1010_1010);
-    ImageStore::memory_written(&mut im, range(lo, lo + 4));
-    assert!(im.held_single(&gpu, &spec).is_none());
+    ImageStore::meta_filled(&mut im, range(lo, lo + size), 0);
+    let clear = im.texture_dcc_bind_clear(&spec, true, None).unwrap().expect("a whole native clear");
+    assert_eq!(floats(clear.value), [0.0; 4]);
 }

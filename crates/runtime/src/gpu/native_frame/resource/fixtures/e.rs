@@ -1,14 +1,15 @@
 use ash::vk::{self, Handle};
 
 use crate::gpu::native_frame::{
-    compute::GuestRange,
-    images::format_table,
-    issue::seam::{BufRef, RangeMark, Recorder, Span, Surface, Use},
+    compute::{At, GuestRange},
+    images::{DCC_ALPHA_ON_MSB, DCC_ENABLE, DCC_PIPE_ALIGNED, format_table, texture_clear_request, texture_spec},
+    issue::seam::{BufRef, FillPoint, FillStart, RangeMark, RecordedFill, Recorder, Span, Surface, Use},
     metaclear::{
-        self, MetadataReceipt, Pending, classify_store, current_metadata_backing,
+        self, ClearBacking, ClearProducer, MetadataReceipt, OrderedClearFill, Pending, classify_store, current_metadata_backing,
         record_color_materialization,
     },
     resource::*,
+    submit::{Stop, pending::ReadRefusal},
 };
 
 const FORMAT: vk::Format = vk::Format::R8G8B8A8_UINT;
@@ -343,4 +344,130 @@ fn wave3_clear_reinterpretation() {
         invalid.include(bytes, Evidence::Version(&image_version)),
         Err("resource_metadata_producer_missing")
     );
+}
+
+struct ClearOrder<'a>(&'a [(Operation, Operation)]);
+
+impl QueueOrder for ClearOrder<'_> {
+    fn phase(&self, _: Batch) -> Result<Phase, Stop> {
+        Ok(Phase::Recorded)
+    }
+
+    fn dependency(&self, writer: Operation, reader: Access) -> Result<Dependency, Stop> {
+        match reader {
+            Access::Gpu { op, .. } if self.0.contains(&(writer, op)) => Ok(Dependency::Ready),
+            _ => Err(Stop("fixture_unordered_writer")),
+        }
+    }
+
+    fn advance(&self, _: Batch, _: Access) -> Result<Dependency, Stop> {
+        panic!("clear evidence must not advance a queue under the image lock")
+    }
+
+    fn pending_word(&self, _: Access, _: GuestRange, _: ReadRefusal) -> Result<Dependency, Stop> {
+        panic!("clear evidence does not resolve argument words")
+    }
+}
+
+fn clear_op(slot: usize, seq: u64) -> Operation {
+    Operation {
+        at: At { queue: slot as u32, submit: 1, packet: 0x1000 + seq * 4, seq },
+        batch: Batch { timeline: Timeline::Queue(slot), value: 1 },
+        recording: 1,
+        ordinal: 0,
+    }
+}
+
+#[test]
+fn transient_image_lifetime_clear() {
+    // Both the opening and gameplay geometry, at independently chosen bases.
+    for (base, meta, width, height, metadata_len) in [
+        (0x10cf700000_u64, 0x10ea7e6000_u64, 1280_u32, 720_u32, 0x9000),
+        (0x10e0fc0000_u64, 0x10ea768000_u64, 1920_u32, 1080_u32, 0x14000),
+    ] {
+        let encoded_meta = meta >> 8;
+        let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+        let (w, h) = (width - 1, height - 1);
+        let words = [
+            (base >> 8) as u32, (71 << 20) | ((w & 3) << 30), (w >> 2) | (h << 14),
+            dst | (27 << 20) | (9 << 28), 0, 0,
+            DCC_ENABLE | DCC_PIPE_ALIGNED | DCC_ALPHA_ON_MSB | ((encoded_meta as u32 & 0xff) << 24),
+            (encoded_meta >> 8) as u32,
+        ];
+        let spec = texture_spec(&words).unwrap();
+        let request = texture_clear_request(&spec).unwrap();
+        assert_eq!(request.metadata_bytes, GuestRange { base: meta, len: metadata_len });
+        assert!(request.plane.len > u64::from(width) * u64::from(height) * 8);
+
+        let shadows = clear_op(2, 1);
+        let fill_op = clear_op(0, 2);
+        let sample = clear_op(0, 3);
+        let reader = Access::Gpu { op: sample, usage: Use::Read };
+        let ordered = ClearOrder(&[(shadows, fill_op), (fill_op, sample)]);
+        let unordered = ClearOrder(&[(fill_op, sample)]);
+        let fill = RecordedFill {
+            at: fill_op.at,
+            range: request.metadata_bytes,
+            word: 0,
+            point: FillPoint {
+                start: FillStart { before: 1, memory: 1, map: 3, events: 1 },
+                slot: 0,
+                batch: fill_op.batch.value,
+                version: 2,
+                buffer: BufRef { buffer: vk::Buffer::from_raw(3), offset: 0, len: metadata_len },
+            },
+        };
+        let data = backing(request.plane);
+        let meta = backing(request.metadata_bytes);
+        let plane = [ClearBacking { bytes: request.plane, at_fill: data }];
+        let metadata = [ClearBacking { bytes: request.metadata_bytes, at_fill: meta }];
+        let prove = |fill: Option<RecordedFill>, cpu: &AdvanceMap, order: &ClearOrder<'_>| {
+            let writers = [shadows];
+            let source = fill.map(|fill| ClearProducer { fill, operation: fill_op, plane: &plane, metadata: &metadata, plane_writers: &writers });
+            OrderedClearFill::prove(request, source, reader, cpu, order)
+        };
+        let cpu = AdvanceMap { change: None };
+        assert_eq!(prove(None, &cpu, &ordered).err(), Some("resource_clear_producer_missing"));
+        let short = RecordedFill { range: GuestRange { len: metadata_len - 0x1000, ..fill.range }, ..fill };
+        assert_eq!(prove(Some(short), &cpu, &ordered).err(), Some("texture_dcc_fill_partial"));
+        assert_eq!(prove(Some(fill), &cpu, &unordered).err(), Some("fixture_unordered_writer"));
+        let remapped = AdvanceMap { change: Some(CpuChange::Remapped { old: data, generation: cpu.generation() }) };
+        assert_eq!(prove(Some(fill), &remapped, &ordered).err(), Some("resource_metadata_backing_changed"));
+
+        let expired = prove(Some(fill), &cpu, &ordered).unwrap();
+        assert_eq!(expired.finish_with(|_, _, _| Err("resource_metadata_order_unproven")).err(), Some("resource_metadata_order_unproven"));
+        let clear = prove(Some(fill), &cpu, &ordered).unwrap().finish_with(|_, bytes, current| {
+            assert_eq!(bytes, request.metadata_bytes);
+            assert_eq!(current.storage, meta.storage);
+            assert_eq!(current.mapping(), cpu.generation());
+            // The combined fixture supplies this version from I's actual write through A.
+            Ok(VersionId(10))
+        }).unwrap();
+        assert_eq!(clear.value_for(request, ViewDecision::Compatible), Err("resource_clear_lifetime_mismatch"));
+        let value = clear.value_for(request, ViewDecision::NewLifetime).unwrap();
+        assert_eq!(value, ClearValue::Color { format: vk::Format::R16G16B16A16_SFLOAT, words: [0; 4] });
+        let inputs = clear.inputs();
+        assert_eq!(inputs.sources, &[VersionId(10)]);
+        assert_eq!(inputs.metadata[0].0, request.metadata_bytes);
+        assert_eq!(inputs.plane[0].0, request.plane);
+        assert_eq!((inputs.producer, inputs.reader), (fill_op, reader));
+
+        let region = image_region(0);
+        let Resource::Image { mut surface, mut span, .. } = region.resource else { unreachable!() };
+        surface.base = base;
+        surface.format = spec.format;
+        surface.extent = vk::Extent3D { width, height, depth: 1 };
+        surface.image = vk::Image::from_raw(20);
+        span.base = base;
+        let region = Region {
+            resource: Resource::Image { id: ImageId { logical: 2, incarnation: 2 }, surface, span },
+            bytes: request.plane,
+            ..region
+        };
+        let mut rec = Clears::default();
+        record_color_materialization(&mut rec, region, value).unwrap();
+        assert_eq!(rec.writes, [(surface.image, 0, [0; 4])]);
+        let store = Store { region, overwrite: Coverage::Whole, content: Content::Clear(value), origin: None };
+        assert_eq!(classify_store(region, &store, &[]), Ok(Content::Clear(value)));
+    }
 }

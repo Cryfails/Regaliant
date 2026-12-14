@@ -28,11 +28,11 @@ use super::metapattern;
 
 use super::{
     compute::GuestRange,
-    issue::seam::{BufRef, Recorder, Use},
+    issue::seam::{BufRef, RecordedFill, Recorder, Use},
     resource::{
         Access, Backing, ClearValue, Content, ContentState, Coverage, CpuWriteHistory, Dependency,
         Evidence, Operation, Producer, QueueOrder, RecordedWrite, Region, Resource, ResourceHistory, Store, VersionId,
-        WriteCursor, checked_end,
+        Timeline, ViewDecision, WriteCursor, checked_end,
     },
 };
 
@@ -142,6 +142,12 @@ impl ContentState for NativeContent<'_> {
     }
 
     fn metadata(&self, bytes: GuestRange, access: Access) -> Result<VersionId, &'static str> {
+        self.read_metadata(bytes, access, None)
+    }
+}
+
+impl NativeContent<'_> {
+    fn read_metadata(&self, bytes: GuestRange, access: Access, fill: Option<&OrderedClearFill>) -> Result<VersionId, &'static str> {
         let read = self.metadata_read.as_ref().ok_or("resource_metadata_history_unavailable")?;
         let mut receipt = MetadataReceipt::new(bytes)?;
         if read.buffer.buffer == vk::Buffer::null() || read.buffer.len < bytes.len
@@ -157,16 +163,214 @@ impl ContentState for NativeContent<'_> {
             samples: None,
         };
         read.history.inspect(request, read.runs, access, &mut |clip, evidence| {
-            if let Evidence::Version(version) = evidence
-                && let Producer::Gpu { write, .. } = &version.producer
-                && !read.ordered.iter().any(|edge| edge.writer == write.declaration().op && edge.reader == access)
-            {
-                return Err("resource_metadata_order_unproven");
+            if let Evidence::Version(version) = evidence {
+                if let Some(fill) = fill {
+                    let Producer::Gpu { write, .. } = &version.producer else {
+                        return Err("resource_clear_fill_changed");
+                    };
+                    let declaration = write.declaration();
+                    let store = write.store();
+                    if declaration.op != fill.edge.writer
+                        || declaration.reach.bytes != fill.fill.range
+                        || declaration.reach.resource != Resource::Metadata(fill.fill.point.buffer)
+                        || store.origin.is_some()
+                        || classify_store(store.region, store, &[])? != Content::Clear(ClearValue::Fill(fill.fill.word))
+                        || version.content != store.content
+                    {
+                        return Err("resource_clear_fill_changed");
+                    }
+                } else if let Producer::Gpu { write, .. } = &version.producer
+                    && !read.ordered.iter().any(|edge| edge.writer == write.declaration().op && edge.reader == access)
+                {
+                    return Err("resource_metadata_order_unproven");
+                }
             }
             receipt.include(clip, evidence)
         })?;
         receipt.finish()
     }
+}
+
+/// A full descriptor, not the minimum bytes reached by the sampled view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TextureClearRequest {
+    pub words: [u32; 8],
+    pub plane: GuestRange,
+    pub metadata_bytes: GuestRange,
+    pub format: vk::Format,
+    pub descriptor_format: u16,
+    pub alpha_on_msb: bool,
+    pub channels: [u8; 4],
+}
+
+/// H partitions the two full ranges at actual physical boundaries. O and
+/// the fill publisher supply the snapshots of those runs at the fill.
+pub(crate) struct ClearBacking {
+    pub bytes: GuestRange,
+    pub at_fill: Backing,
+}
+
+pub(crate) struct ClearProducer<'a> {
+    pub fill: RecordedFill,
+    pub operation: Operation,
+    pub plane: &'a [ClearBacking],
+    pub metadata: &'a [ClearBacking],
+    /// Complete physical-overlap query from A/H, including parked owners.
+    /// Reject blockers before supplying this list.
+    pub plane_writers: &'a [Operation],
+}
+
+/// Prepared outside the store lock. Rebuild after a wait, split or remap.
+pub(crate) struct OrderedClearFill {
+    request: TextureClearRequest,
+    fill: RecordedFill,
+    edge: MetadataOrder,
+    metadata: Vec<(GuestRange, Backing)>,
+    plane: Vec<(GuestRange, Backing)>,
+}
+
+/// E supplies initialization only. This receipt says nothing about the old
+/// image's contents or whether D should replace it.
+pub(crate) struct LifetimeClear {
+    ordered: OrderedClearFill,
+    sources: Vec<VersionId>,
+    value: ClearValue,
+}
+
+impl OrderedClearFill {
+    pub(crate) fn prove(
+        request: TextureClearRequest,
+        source: Option<ClearProducer<'_>>,
+        reader: Access,
+        cpu: &dyn CpuWriteHistory,
+        order: &dyn QueueOrder,
+    ) -> Result<Self, &'static str> {
+        let ClearProducer { fill, operation: producer, plane, metadata, plane_writers }
+            = source.ok_or("resource_clear_producer_missing")?;
+        if fill.range.base != request.metadata_bytes.base || fill.range.len > request.metadata_bytes.len {
+            return Err("resource_clear_fill_placement");
+        }
+        if fill.range.len < request.metadata_bytes.len {
+            return Err(super::images::name::TEXTURE_DCC_FILL_PARTIAL);
+        }
+        if !matches!(reader, Access::Gpu { .. }) || fill.at != producer.at
+            || producer.batch.timeline != Timeline::Queue(fill.point.slot)
+            || producer.batch.value == 0 || producer.batch.value != fill.point.batch
+            || fill.point.version == 0 || fill.point.buffer.buffer == vk::Buffer::null()
+            || fill.point.buffer.len < fill.range.len
+        {
+            return Err("resource_clear_fill_unproven");
+        }
+        let edge = MetadataOrder::prove(order, producer, reader)?;
+        let before_fill = Access::Gpu { op: producer, usage: Use::Write };
+        for &writer in plane_writers {
+            MetadataOrder::prove(order, writer, before_fill)?;
+        }
+        let generation = cpu.generation();
+        let check = |range, pieces: &[ClearBacking]| {
+            let end = checked_end(range)?;
+            let mut next = range.base;
+            let mut runs = Vec::with_capacity(pieces.len());
+            for piece in pieces {
+                if piece.bytes.base != next || piece.at_fill.mark.map != fill.point.start.map {
+                    return Err("resource_clear_backing_unproven");
+                }
+                next = checked_end(piece.bytes)?;
+                if next > end {
+                    return Err("resource_clear_backing_unproven");
+                }
+                let current = current_metadata_backing(cpu, piece.at_fill, piece.bytes)?;
+                if current.mapping() != generation {
+                    return Err("resource_metadata_backing_changed");
+                }
+                runs.push((piece.bytes, current));
+            }
+            if next != end {
+                return Err("resource_clear_backing_unproven");
+            }
+            Ok(runs)
+        };
+        let plane = check(request.plane, plane)?;
+        let metadata = check(request.metadata_bytes, metadata)?;
+        for &(_, data) in &plane {
+            for &(_, meta) in &metadata {
+                if data.overlaps(meta)? {
+                    return Err("resource_clear_metadata_alias");
+                }
+            }
+        }
+        if cpu.generation() != generation {
+            return Err("resource_metadata_backing_changed");
+        }
+        Ok(Self { request, fill, edge, metadata, plane })
+    }
+
+    /// Query A after CPU and queue checks. Only the same game fill may be
+    /// current over every byte. A later fill, a host write or a skipped
+    /// writer cannot silently take the place of the prepared producer.
+    pub(crate) fn finish(
+        self,
+        history: &dyn ResourceHistory,
+    ) -> Result<LifetimeClear, &'static str> {
+        self.finish_with(|fill, bytes, backing| {
+            let offset = fill.fill.point.buffer.offset.checked_add(bytes.base - fill.fill.range.base)
+                .ok_or("resource_metadata_binding_missing")?;
+            let read = NativeContent {
+                write: None,
+                metadata_read: Some(MetadataRead {
+                    history,
+                    buffer: BufRef { offset, len: bytes.len, ..fill.fill.point.buffer },
+                    runs: std::slice::from_ref(&backing),
+                    ordered: &[],
+                }),
+            };
+            read.read_metadata(bytes, fill.edge.reader, Some(fill))
+        })
+    }
+
+    pub(super) fn finish_with(
+        self,
+        mut current_fill: impl FnMut(&Self, GuestRange, Backing) -> Result<VersionId, &'static str>,
+    ) -> Result<LifetimeClear, &'static str> {
+        let mut sources = Vec::with_capacity(self.metadata.len());
+        for &(bytes, run) in &self.metadata {
+            sources.push(current_fill(&self, bytes, run)?);
+        }
+        let code = dcc_code(self.fill.word)?;
+        let value = dcc_clear_view(code, self.request.descriptor_format, self.request.alpha_on_msb)?;
+        let value = clear_in_components(value, self.request.channels);
+        let value = ClearValue::Color { format: self.request.format, words: unsafe { value.uint32 } };
+        Ok(LifetimeClear { ordered: self, sources, value })
+    }
+}
+
+impl LifetimeClear {
+    pub(crate) fn value_for(&self, request: TextureClearRequest, decision: ViewDecision) -> Result<ClearValue, &'static str> {
+        if decision != ViewDecision::NewLifetime || self.ordered.request != request {
+            return Err("resource_clear_lifetime_mismatch");
+        }
+        Ok(self.value)
+    }
+
+    /// Pins for the commit check. Source ids correspond to metadata clips in
+    /// order. The plane snapshots cover the full destination independently.
+    pub(crate) fn inputs(&self) -> LifetimeClearInputs<'_> {
+        LifetimeClearInputs {
+            sources: &self.sources,
+            metadata: &self.ordered.metadata,
+            plane: &self.ordered.plane,
+            producer: self.ordered.edge.writer,
+            reader: self.ordered.edge.reader,
+        }
+    }
+}
+
+pub(crate) struct LifetimeClearInputs<'a> {
+    pub sources: &'a [VersionId],
+    pub metadata: &'a [(GuestRange, Backing)],
+    pub plane: &'a [(GuestRange, Backing)],
+    pub producer: Operation,
+    pub reader: Access,
 }
 
 /// Classify one recorded output, already split by the recorder. For a color

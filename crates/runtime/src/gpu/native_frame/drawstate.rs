@@ -1953,9 +1953,14 @@ pub enum Kind {
     ///   everything about how the work is scheduled to the implementation;
     /// * the layout of the card (PA_SC_RASTER_CONFIG and _1, PA_SC_SCREEN_EXTENT_CONTROL, PA_SC_TILE_STEERING_OVERRIDE: which
     ///   render backend, packer and shader engine owns which tile): a property of the GPU, not of what the game draws;
-    /// * quantization and tie rules (PA_SU_VTX_CNTL ROUND_MODE and QUANT_MODE, PA_SU_HARDWARE_SCREEN_OFFSET, PA_SC_EDGERULE): the
+    /// * quantization and tie rules (PA_SU_VTX_CNTL ROUND_MODE and QUANT_MODE, PA_SC_EDGERULE): the
     ///   specification leaves the sub-pixel precision of the viewport transform (`subPixelPrecisionBits`) and the choice of the
     ///   fragment on an edge two primitives share to the implementation, within rules that hold for any value;
+    /// * PA_SU_HARDWARE_SCREEN_OFFSET (rows ctx-0168 and ctx-0169, list R28): the placement of the viewport inside the hardware's fixed point
+    ///   coordinate range, a guard band choice that moves no pixel (the source note is above the two rows in `FIELDS`);
+    /// * the five fields only Mesa's gfx10 table names (rows ctx-1086 to ctx-1090, list R27; the console's own layout, gfx103, has no field at
+    ///   these bits, so each is a reserved bit there): hardware scheduling and layout fields and one vertex stage output the Vulkan stages have no
+    ///   form of, every value taken, each with its source above its row in `FIELDS`;
     /// * the small primitive filter (PA_SU_SMALL_PRIM_FILTER_CNTL): it drops only primitives that cover no sample, which
     ///   rasterization turns into no fragment as well (RADV writes SMALL_PRIM_FILTER_ENABLE set for Vulkan, so Vulkan's result
     ///   holds with the filter on; with it off the same primitives rasterize to nothing);
@@ -2029,7 +2034,18 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Free, Need::Always, "ctx-0165", "PA_SC_EDGERULE.ER_LINE_RL", 0x28230, 1, 0x0, 18, 6),
     f!(Kind::Free, Need::Always, "ctx-0166", "PA_SC_EDGERULE.ER_LINE_TB", 0x28230, 1, 0x0, 24, 4),
     f!(Kind::Free, Need::Always, "ctx-0167", "PA_SC_EDGERULE.ER_LINE_BT", 0x28230, 1, 0x0, 28, 4),
-    // PA_SU_HARDWARE_SCREEN_OFFSET
+    // PA_SU_HARDWARE_SCREEN_OFFSET (rows ctx-0168 and ctx-0169, list R28). Source note: the layout is AMD's (Linux gc_10_3_0_sh_mask.h, the register's
+    // masks: HW_SCREEN_OFFSET_X bits 8:0 = 0x000001FF, HW_SCREEN_OFFSET_Y bits 24:16 = 0x01FF0000; no other field, bits 31:25 and 15:9 reserved; Mesa
+    // gfx10.json and gfx103.json agree). Meaning: RADV writes it only from the viewport rectangle, in `radv_emit_guardband_state` (Mesa radv_cmd_buffer.c,
+    // r6c copy lines 6395 to 6443): `ac_compute_guardband(.., AC_QUANT_MODE_16_8_FIXED_POINT_1_256TH, ..)` returns `hw_screen_offset_x/y`, written as
+    // `S_028234_HW_SCREEN_OFFSET_X(hw_screen_offset_x >> 4) | S_028234_HW_SCREEN_OFFSET_Y(hw_screen_offset_y >> 4)` in one emit with PA_CL_GB_VERT_CLIP_ADJ,
+    // VERT_DISC_ADJ, HORZ_CLIP_ADJ and HORZ_DISC_ADJ (the same register file the engine's `guard_band` reads). So the word is the driver's own choice of where
+    // the viewport sits in the fixed point (16.8) coordinate range, a different value for every viewport rectangle, and a Vulkan image never depends on it:
+    // the picture is given by the viewport transform (PA_CL_VPORT_*SCALE and *OFFSET, read by their own rules), the scissors and the window offset
+    // (`window_offset`), none of which reads this word. The title's values (X 32, 60, 120; Y 16, 32, 68, the saves' census) are what that rule writes for a
+    // viewport centred at half of 1024, 1920 and 3840 wide, and 512, 1024 and 2160 high, in units of 16 pixels (best evidence: the arithmetic of the values,
+    // the viewport extents were not measured for this note). Nothing else in the engine reads address 0x28234. Every value of both 9 bit fields (0 to
+    // 511) is taken and moves nothing (test `n20nc_hardware_screen_offset_moves_nothing_for_every_value`).
     f!(Kind::Free, Need::Always, "ctx-0168", "PA_SU_HARDWARE_SCREEN_OFFSET.HW_SCREEN_OFFSET_X", 0x28234, 1, 0x0, 0, 9),
     f!(Kind::Free, Need::Always, "ctx-0169", "PA_SU_HARDWARE_SCREEN_OFFSET.HW_SCREEN_OFFSET_Y", 0x28234, 1, 0x0, 16, 9),
     // PA_SC_VPORT_SCISSOR_[1..15]_TL
@@ -2397,6 +2413,34 @@ pub static FIELDS: &[Field] = &[
     // PA_CL_OBJPRIM_ID_CNTL
     f!(Kind::Free, Need::Always, "ctx-1084", "PA_CL_OBJPRIM_ID_CNTL.OBJ_ID_SEL", 0x28834, 1, 0x0, 0, 1),
     f!(Kind::Free, Need::Always, "ctx-1085", "PA_CL_OBJPRIM_ID_CNTL.ADD_PIPED_PRIM_ID", 0x28834, 1, 0x0, 1, 1),
+    // The five fields only Mesa's gfx10.json names inside registers the console's layout (gfx103) has (rows ctx-1086 to ctx-1090, list R27, coverage
+    // lint G398). Common source: gfx103.json and AMD's own Linux gc_10_3_0_sh_mask.h name no field at any of these bits (they are reserved there), so the
+    // console's layout gives each no meaning; the register layer (`regs/regdisp`, test `covpa_the_gfx10_only_bits_are_counted_when_set_and_never_refused`)
+    // already counts a write that sets one (`register_layout_one_table:<address>`), keeps its value and never refuses it. Each row is `Free` and not read:
+    // no Vulkan state exists for it and RADV (`radv_shader_graphics.c` lines 244 to 255, `radv_cmd_buffer.c` lines 14264 to 14297) and radeonsi
+    // (`si_state_shaders.cpp` lines 985 to 993) both write the registers without these bits and pass Vulkan's tests, so a draw with the bit 0 or 1 is the same
+    // Vulkan draw. Every value (0 and 1) of each is tested (`n20nc_the_gfx10_named_context_bits_are_free_rows`).
+    // ctx-1086 PA_CL_VS_OUT_CNTL.USE_VTX_SHD_OBJPRIM_ID (0x2881C bit 26): the vertex stage's exported object and primitive id. Vulkan has no vertex stage output of
+    // a primitive id (a fragment stage's `PrimitiveId` input is the primitive's own index; only a mesh stage writes one), so a draw with the bit set takes the
+    // primitive's own index; a pixel program that reads a primitive id the vertex program wrote is the translator's business (the pixel stage's input
+    // declaration), not a draw state. Seen: value 0 in every vertex program of the saves (coverage row, written 18478 times with 0).
+    f!(Kind::Free, Need::Always, "ctx-1086", "PA_CL_VS_OUT_CNTL.USE_VTX_SHD_OBJPRIM_ID", 0x2881C, 1, 0x0, 26, 1),
+    // ctx-1087 PA_SC_MODE_CNTL_0.SCALE_LINE_WIDTH_PAD (0x28A48 bit 4): a pad of the scan converter's line width scale. The engine's line width is
+    // PA_SU_LINE_CNTL.WIDTH through `line_width`, and RADV writes PA_SC_MODE_CNTL_0 with ALTERNATE_RBS_PER_TILE, VPORT_SCISSOR_ENABLE, LINE_STIPPLE_ENABLE
+    // and MSAA_ENABLE only, on every chip (best evidence: the field name and RADV's write; no AMD text defines the pad).
+    f!(Kind::Free, Need::Always, "ctx-1087", "PA_SC_MODE_CNTL_0.SCALE_LINE_WIDTH_PAD", 0x28A48, 1, 0x0, 4, 1),
+    // ctx-1088 PA_SC_TILE_STEERING_OVERRIDE.DISABLE_SRBSL_DB_OPTIMIZED_PACKING (0x2835C bit 8): a render backend and depth block packing choice, in the register whose other
+    // fields are the card's layout (ctx-0225 to ctx-0230, `Free` as the layout of the card). Its row is in the coverage list as ctx-1088 and was not on the
+    // lane's list; it is the same family and the same rule, so it is taken here.
+    f!(Kind::Free, Need::Always, "ctx-1088", "PA_SC_TILE_STEERING_OVERRIDE.DISABLE_SRBSL_DB_OPTIMIZED_PACKING", 0x2835C, 1, 0x0, 8, 1),
+    // ctx-1089 PA_SU_SMALL_PRIM_FILTER_CNTL.SC_1XMSAA_COMPATIBLE_DISABLE (0x28830 bit 6) and ctx-1090 .SRBSL_ENABLE (bit 5): the small primitive filter's
+    // neighbours, a scan converter compatibility mode for one sample draws and the render backend packing enable the field above names. The console's own
+    // clear state for the register is 0x21 (`hle/libs/agc_defaults.rs` line 43, `regvalid_clear_values.rs` line 534), which sets SRBSL_ENABLE (bit 5) with
+    // SMALL_PRIM_FILTER_ENABLE, so the first draw of every queue holds ctx-1090 = 1 and it must be taken: it is (the test words of
+    // `the_console_words_of_the_saves_are_all_accepted` hold 0x28830 = 0x21). The small primitive filter's own reason (`Free` group above) applies to the
+    // register: it drops only primitives that cover no sample.
+    f!(Kind::Free, Need::Always, "ctx-1089", "PA_SU_SMALL_PRIM_FILTER_CNTL.SC_1XMSAA_COMPATIBLE_DISABLE", 0x28830, 1, 0x0, 6, 1),
+    f!(Kind::Free, Need::Always, "ctx-1090", "PA_SU_SMALL_PRIM_FILTER_CNTL.SRBSL_ENABLE", 0x28830, 1, 0x0, 5, 1),
 ];
 
 /// The Vulkan-expressible form of the registers the fields above stand for, per register: the bits that must hold `want`
@@ -3457,6 +3501,105 @@ mod tests {
         set(&mut r, 0x283A8, 1);
         set(&mut r, 0x283A0, 0x0100_0100);
         assert_eq!(gfx10_only_register(&r), Some("register_layout_gfx10_only:PA_SC_RIGHT_VERT_GRID"));
+    }
+
+    /// Rows ctx-1086 to ctx-1090 (list R27, unit NC): the five fields only Mesa's gfx10 table names inside registers the console's layout has. Each is
+    /// in the table once, as a one bit `Free` row that every draw kind reads, and both values of each are taken for every draw kind; the other bits of the
+    /// same words, the neighbouring rows and the checked rows are untouched.
+    #[test]
+    fn n20nc_the_gfx10_named_context_bits_are_free_rows() {
+        let rows: [(&str, &str, u32, u32); 5] = [
+            ("ctx-1086", "PA_CL_VS_OUT_CNTL.USE_VTX_SHD_OBJPRIM_ID", 0x2881C, 26),
+            ("ctx-1087", "PA_SC_MODE_CNTL_0.SCALE_LINE_WIDTH_PAD", 0x28A48, 4),
+            ("ctx-1088", "PA_SC_TILE_STEERING_OVERRIDE.DISABLE_SRBSL_DB_OPTIMIZED_PACKING", 0x2835C, 8),
+            ("ctx-1089", "PA_SU_SMALL_PRIM_FILTER_CNTL.SC_1XMSAA_COMPATIBLE_DISABLE", 0x28830, 6),
+            ("ctx-1090", "PA_SU_SMALL_PRIM_FILTER_CNTL.SRBSL_ENABLE", 0x28830, 5),
+        ];
+        for (row, name, addr, bit) in rows {
+            let found: Vec<&Field> = FIELDS.iter().filter(|f| f.row == row).collect();
+            assert_eq!(found.len(), 1, "{row} is in the table once");
+            let f = found[0];
+            assert_eq!((f.name, f.addr, f.count, f.stride, f.lo, f.bits), (name, addr, 1, 0, bit, 1), "{row}");
+            assert!(matches!(f.kind, Kind::Free) && f.when == Need::Always, "{row}");
+            // No other row of the table sits on the bit.
+            for g in FIELDS.iter().filter(|g| g.row != row) {
+                let overlap = (0..g.count).any(|i| g.addr + i * g.stride == addr && field_mask(g) & field_mask(f) != 0);
+                assert!(!overlap, "{row} overlaps {}", g.name);
+            }
+            // Both values, for a triangle, a line, a point and both.
+            for v in 0..2u32 {
+                for (lines, points) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let mut r = raster_baseline();
+                    put(&mut r, f, 0, v);
+                    assert_eq!(raster_registers(&r, lines, points), Ok(()), "{row} = {v} lines {lines} points {points}");
+                    assert_eq!(raster_registers_ms(&r, lines, points, true), Ok(()), "{row} = {v} multisampled");
+                }
+            }
+        }
+        // The five bits set together beside the baseline: taken, as is every other bit of their four words.
+        let mut all = raster_baseline();
+        for (_, _, addr, bit) in rows {
+            let cur = all.ctx[((addr - 0x28000) / 4) as usize];
+            set(&mut all, addr, cur | 1 << bit);
+        }
+        assert_eq!(raster_registers(&all, true, true), Ok(()));
+        // Must change nothing: a checked field of another register still refuses by its own name with the five bits set (PA_CL_NANINF_CNTL.VTE_XY_INF_DISCARD
+        // is `Is(0)`), and the console's clear state word of the small primitive filter (0x21, which holds ctx-1090 = 1) and the saves' words are taken.
+        let mut bad = all;
+        set(&mut bad, 0x28820, 1);
+        assert_eq!(raster_registers(&bad, false, false), Err("raster_state:PA_CL_NANINF_CNTL.VTE_XY_INF_DISCARD"));
+        for (addr, word) in [(0x28830u32, 0x21u32), (0x28830, 0x7F), (0x28A48, 2), (0x28A48, 0x7F), (0x2881C, 0x0124_0000), (0x2881C, 0x0124_0000 | 1 << 26), (0x2835C, 0x100)] {
+            let mut r = raster_baseline();
+            set(&mut r, addr, word);
+            assert_eq!(raster_registers(&r, true, true), Ok(()), "{addr:#x} = {word:#x}");
+        }
+        // The neighbouring bits keep their rows: the small primitive filter's own five bits and the mode word's four are still the rows they were.
+        for (row, addr, lo) in [("ctx-0621", 0x28830u32, 0u32), ("ctx-0625", 0x28830, 4), ("ctx-0703", 0x28A48, 6), ("ctx-0701", 0x28A48, 3), ("ctx-0230", 0x2835C, 20)] {
+            let f = FIELDS.iter().find(|f| f.row == row).unwrap_or_else(|| panic!("{row}"));
+            assert_eq!((f.addr, f.lo, f.kind), (addr, lo, Kind::Free), "{row}");
+        }
+    }
+
+    /// Rows ctx-0168 and ctx-0169 (PA_SU_HARDWARE_SCREEN_OFFSET, list R28, unit NC): the two 9 bit fields are `Free` rows, and every one of the 512 values of
+    /// each, in every pairing, is taken by the raster state and changes no answer; the word's reserved bits are not this table's; the registers around it
+    /// (the window offset, the guard band words and the scissors that make the picture) still decide as they did.
+    #[test]
+    fn n20nc_hardware_screen_offset_moves_nothing_for_every_value() {
+        let fx = FIELDS.iter().find(|f| f.row == "ctx-0168").unwrap();
+        let fy = FIELDS.iter().find(|f| f.row == "ctx-0169").unwrap();
+        assert_eq!((fx.addr, fx.lo, fx.bits, fy.addr, fy.lo, fy.bits), (0x28234, 0, 9, 0x28234, 16, 9));
+        assert!(matches!(fx.kind, Kind::Free) && matches!(fy.kind, Kind::Free) && fx.when == Need::Always && fy.when == Need::Always);
+        assert_eq!(field_mask(fx), 0x0000_01FF);
+        assert_eq!(field_mask(fy), 0x01FF_0000);
+        let mut r = raster_baseline();
+        let want = raster_registers(&r, true, true);
+        assert_eq!(want, Ok(()));
+        for x in 0..512u32 {
+            for y in 0..512u32 {
+                set(&mut r, 0x28234, y << 16 | x);
+                assert_eq!(raster_registers(&r, true, true), want, "x {x} y {y}");
+            }
+        }
+        // The values the title sends (saves' census: X 32, 60, 120; Y 16, 32, 68), and the reserved bits (31:25 and 15:9).
+        for (x, y) in [(32u32, 16u32), (60, 32), (120, 68), (120, 16), (32, 68)] {
+            set(&mut r, 0x28234, y << 16 | x);
+            assert_eq!(raster_registers(&r, false, false), Ok(()), "x {x} y {y}");
+        }
+        for word in [0xFFFF_FFFFu32, 0xFE00_FE00, 0x0000_FE00, 0xFE00_0000] {
+            set(&mut r, 0x28234, word);
+            assert_eq!(raster_registers(&r, true, true), Ok(()), "{word:#x}");
+        }
+        // Must change nothing: with the largest offset the window offset, guard band and checked rows decide exactly as they do with none.
+        let words: [(u32, u32); 6] = [(0x28200, 0x0010_0020), (0x28204, 0), (0x28BE8, 0.5f32.to_bits()), (0x28BEC, 0.5f32.to_bits()), (0x28820, 1), (0x28A48, 2)];
+        for (addr, word) in words {
+            let mut a = raster_baseline();
+            let mut b = raster_baseline();
+            set(&mut a, addr, word);
+            set(&mut b, addr, word);
+            set(&mut b, 0x28234, 0x01FF_01FF);
+            assert_eq!(raster_registers(&a, true, true), raster_registers(&b, true, true), "{addr:#x} = {word:#x}");
+            assert_eq!(raster_registers(&a, false, false), raster_registers(&b, false, false), "{addr:#x} = {word:#x}");
+        }
     }
 
     #[test]

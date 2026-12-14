@@ -486,6 +486,10 @@ struct Pending {
     mask: u8,
     /// Queues whose write to it sits in an open or closed (unsubmitted) batch.
     unsubmitted: u8,
+    /// Queues whose pending write to it may have run: it sits in a batch being published or in flight, or it is a recorded shader write whose
+    /// batch was submitted. The device may have made it before the guest bytes show it. A write never submitted cannot have run, so the guest
+    /// bytes are current with respect to it and a poll reads them (the CP reads memory whatever writers are pending). Always within `mask`.
+    submitted: u8,
     /// Some queue's newest pending write meets the compare.
     matching: Option<(BatchPoint, usize)>,
     /// The completion thread is publishing a batch that writes the address.
@@ -2042,13 +2046,17 @@ impl Spine {
                 }
                 writes_address
             };
+            // Whether a write of the address sits in a batch that was submitted (publishing or in flight): it may have run.
+            let mut ran = false;
             if let Some(batches) = &q.publishing {
                 for b in batches.iter() {
-                    p.publishing |= scan(b, b.value, false);
+                    let w = scan(b, b.value, false);
+                    p.publishing |= w;
+                    ran |= w;
                 }
             }
             for b in &q.inflight {
-                scan(b, b.value, false);
+                ran |= scan(b, b.value, false);
             }
             for b in &q.closed {
                 scan(b, b.value, true);
@@ -2058,6 +2066,9 @@ impl Spine {
                 p.mask |= 1 << slot;
                 if unsub {
                     p.unsubmitted |= 1 << slot;
+                }
+                if ran {
+                    p.submitted |= 1 << slot;
                 }
                 if let Some((v, wide)) = written.filter(|&(_, wide)| !req.wide || wide) {
                     p.rseq = p.rseq.max(rseq);
@@ -2076,6 +2087,8 @@ impl Spine {
                 p.shader |= 1 << slot;
                 if self.submitted_a[slot].load(Ordering::Acquire) < value {
                     p.unsubmitted |= 1 << slot;
+                } else {
+                    p.submitted |= 1 << slot;
                 }
             }
         }
@@ -2175,7 +2188,11 @@ impl Spine {
         if let Some((writer, effect)) = p.matching {
             return Some(self.order_end(slot, writer, effect, unguarded));
         }
-        if p.mask != 0 {
+        // The first look (not polled) keeps queue order: any pending write, a submitted one or one this queue has still to submit (its own
+        // earlier write is before the wait in the stream), holds the read until it publishes. A poll holds only for a write that may have run
+        // (`Pending::submitted`): a write never submitted, which only a submit can start (a booking nothing submits, a queue stopped by
+        // `read_ok`), would otherwise keep the poll blind for ever, where the CP reads the word whatever is pending.
+        if if polled { p.submitted != 0 } else { p.mask != 0 } {
             return None;
         }
         let value = self.read_wait_word(req);
@@ -2340,7 +2357,8 @@ impl Spine {
     /// A wait is decided by who can still write the word, never by the clock (`waits::resolve`):
     /// 1. a compare no value can meet is named at once;
     /// 2. a pending native write that meets the compare is a timeline wait (`order_end`);
-    /// 3. a pending write that does not (or a recorded shader write) is waited for, then the word is read again;
+    /// 3. a pending write that does not (or a recorded shader write) is waited for, then the word is read again; a write never submitted
+    ///    cannot have run, so it does not hold the poll's read of the word (only a write that may have run does: `Pending::submitted`);
     /// 4. a refused or skipped writer the book noted over the word after its newest native write ends the wait at once by name
     ///    (`wait_writer_refused`), and the queue is ordered after that writer's queue (`order_after`);
     /// 5. an unknown writer (a command that may have written anywhere, noted per queue) ends the wait only after the wait has
@@ -2406,7 +2424,8 @@ impl Spine {
             if now >= next_scan {
                 next_scan = now + self.cfg.scan;
                 let p = self.pending_for(&req);
-                compare_current = p.mask == 0;
+                // Read the word every spin unless a write that may have run is still to publish (`Pending::submitted`).
+                compare_current = p.submitted == 0;
                 if p.matching.is_some() && let Some(end) = self.met_after_read(slot, &req, true, unguarded) {
                     break end;
                 }

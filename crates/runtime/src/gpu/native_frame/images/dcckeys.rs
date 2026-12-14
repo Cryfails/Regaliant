@@ -3302,7 +3302,8 @@ mod dk_tests {
         assert!(matches!(k.keys, KeysMade::Plain) && !k.held);
         assert_eq!(im.refills.meta_writes.retaken.get(&(why::WRITER_UNKNOWN, "plain_unaddressed")), Some(&2));
         assert!(im.carry_finish(&s, why::WRITER_UNKNOWN, Err((why::BLOCK_ENCODED, " (key 0x37 at +0x0)".to_string())), true, "memory").is_none());
-        assert_eq!(said(&im), [why::BLOCK_ENCODED]);
+        // `said` holds every printed line, the plain route's and the refusal's: one line per (texture, name).
+        assert_eq!(said(&im), ["plain_unaddressed", why::BLOCK_ENCODED]);
     }
 
     /// The first-bind line: a retaken start has its own case and carries the reason; a store-only bind does not turn it into a deferred hole.

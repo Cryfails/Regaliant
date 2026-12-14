@@ -264,6 +264,18 @@ const LOCAL_ERRORS: &[(&str, &[&str])] = &[
         ],
     ),
     ("images/alias_probe.rs", &["overflow"]),
+    (
+        "images/dcckeys.rs",
+        &[
+            "data_bytes_not_the_devices_own",
+            "data_not_a_byte_fill",
+            "data_pending_partial",
+            "data_pending_unknown",
+            "fill_not_exact_single",
+            "no_cell",
+            "shape",
+        ],
+    ),
     ("images/fresh.rs", &["parked"]),
     (
         "images/guestsync.rs",
@@ -287,6 +299,23 @@ const LOCAL_ERRORS: &[(&str, &[&str])] = &[
             "voided",
         ],
     ),
+    (
+        "images/planes.rs",
+        &[
+            "first_texels_never_written",
+            "first_texels_not_fully_written",
+            "first_texels_other_hole",
+            "first_texels_owed_by_arena",
+            "first_texels_writer_refused",
+            "image_missing",
+            "layout_unproven",
+            "slices_outside_image",
+        ],
+    ),
+    (
+        "images/sparse/depth_remap.rs",
+        &["cpu_marked", "identity_changed", "no_stamp", "no_view"],
+    ),
     ("issue/allwhy/audit.rs", &["bad_guard", "deferred_failure"]),
     (
         "issue/allwhy/what_if/shader_probe/fixtrreadc.rs",
@@ -294,6 +323,7 @@ const LOCAL_ERRORS: &[(&str, &[&str])] = &[
     ),
     ("issue/replay_count_producer.rs", &["selector"]),
     ("issue/replay_instance_counter.rs", &["refusal", "selector"]),
+    ("live.rs", &["fixture_no_capture"]),
     ("livepresent.rs", &["no"]),
     ("lr/carry.rs", &["refused"]),
     ("lr/player.rs", &["refused"]),

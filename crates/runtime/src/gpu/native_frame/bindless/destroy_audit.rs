@@ -141,6 +141,24 @@ const RAW_SITES: &[Site] = &[
         views: &["self.view, None"],
         images: &["self.image, None"],
     },
+    Site {
+        file: "native_frame/resource/fixtures/q.rs",
+        reason: "the depth-compare fixture's two private 1x1 depth images and views, read through its own slot cache, never in the table",
+        views: &["self.surface.view, None"],
+        images: &["self.surface.image, None"],
+    },
+    Site {
+        file: "native_frame/resource/fixtures/r.rs",
+        reason: "the fixture's private colour and depth attachments and their views, bound only as its own rendering attachments",
+        views: &["self.2, None"],
+        images: &["self.0, None"],
+    },
+    Site {
+        file: "native_frame/resource/fixtures/s.rs",
+        reason: "the feedback fixture's image and two views; each view is released from the table (release_view) before it is destroyed",
+        views: &["view, None"],
+        images: &["self.image, None"],
+    },
 ];
 
 #[test]

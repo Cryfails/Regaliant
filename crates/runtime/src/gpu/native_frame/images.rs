@@ -1066,6 +1066,9 @@ pub(super) struct NativeImages<D: ImageDiagnostics = NoDiag> {
     srgb_views: srgbpair::ViewFamily,
     refills: refill::RefillState,
     frame_census: diagnostics::FrameCensus,
+    /// The swizzle mode of the colour target a draw last bound at each guest base (`note_display_sw`; N8c): the first source of the mode a display
+    /// buffer read from memory is laid out in (`display_memory::display_sw_mode`). Bounded (`display_memory::SW_MEMORY_CAP`); not part of any proof.
+    display_sw: HashMap<u64, u32>,
     /// The process device, set by the first store method that makes or hands out a device object (`device`). A store that never made one
     /// (the pure tests' stores hold made-up handles that no device made) has none: its drop, its reaper and its flip's reap never reach
     /// the process device, which another test may be using. Vulkan, vkDestroyImage: the image "must be a valid VkImage handle".
@@ -2374,7 +2377,9 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {
-        self.bind_color(io, regs, slot, None).and_then(|(surface, _)| self.register_bound_surface(surface))
+        let surface = self.bind_color(io, regs, slot, None).and_then(|(surface, _)| self.register_bound_surface(surface))?;
+        self.note_display_sw(&surface);
+        Ok(surface)
     }
     fn color_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) -> Result<Surface, &'static str> {
         self.bind_color_with::<true>(io, regs, slot, None, Some(visit)).map(|(surface, _)| surface)
@@ -2384,7 +2389,9 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         -> Result<(Surface, Option<ColorClearJob>), &'static str>
     {
         let (surface, clear) = self.bind_color(io, regs, slot, begin)?;
-        Ok((self.register_bound_surface(surface)?, clear))
+        let surface = self.register_bound_surface(surface)?;
+        self.note_display_sw(&surface);
+        Ok((surface, clear))
     }
     fn color_pass_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>,
         visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
@@ -4005,22 +4012,29 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
 
 /// The display of a flip with no written engine image. The PS5 scans out what display memory holds, and a CPU or the movie decoder may have
 /// written those bytes; so when `display_source` finds nothing the picture is made from guest memory (G487: the bytes are the game's, the run
-/// is counted unproven), through the store's own texture path (`bind_texture`: the upload from the arena and the detile, no new detiler),
-/// by the flip's own size, pixel format word and tiling mode. Black stays only where the address is not mapped at all.
+/// is counted unproven), by the flip's own size, pixel format word and tiling mode. Black stays only where the address is not mapped at all.
+///
+/// Two routes read the bytes. The store's own texture path (`bind_texture`: the upload from the arena and the detile, no new detiler) takes a
+/// buffer a T# can describe: a base that is a multiple of 256 and, for a linear buffer, a row pitch that is a multiple of 256 bytes. Every other
+/// value is read straight from guest memory at its exact byte address (`display_direct`, N8c): a buffer-to-image copy at the byte offset, with
+/// the buffer's own row length (Vulkan `VkBufferImageCopy::bufferRowLength`) for a linear buffer, the store's CPU detile for a tiled one.
 ///
 /// Each field of the registered buffer and what is done for every value it can hold:
 /// * `address`: 0 and no showable size never reach here (`Flip::refusal`). A multiple of 256 below 2^48 is written into the descriptor's base
-///   (word 0 and word 1 bits 7:0); another value is refused `display_memory_base_unaligned` (a T# holds the base shifted by 8; the SDK places
-///   display buffers on 64 KiB).
+///   (word 0 and word 1 bits 7:0) and read by the store's texture path; any other value below 2^48 is read at its exact byte address by the
+///   direct route (the descriptor cannot hold it: a T# holds the base shifted by 8, RDNA2 ISA Table 45); a value with bits above 47 names no
+///   memory (x86-64 user addresses are 47-bit) and is `Unmapped`.
 /// * `width`, `height`: 1 to `present::MAX_SIDE`; others refused `display_memory_size` (no image of that size can be made).
 /// * `pitch` (pixels): below the width is the width (a pitch below the width describes no surface); a tiled buffer takes it as the width of the
-///   surface it lays out (the blocks per row follow the pitch), a linear one as the custom row pitch of the descriptor (the store refuses a
-///   pitch that is not a multiple of 256 bytes by its own name, `texture_linear_pitch_unaligned`).
-/// * `tiling`: the SDK's two values, TILE (0, swizzle mode 27, 64 KiB R_X: the mode the title's own render targets and textures of the saves
-///   use, and a scan-out mode of RDNA2) and LINEAR (1); any other value is refused `display_memory_tiling_unknown` (the SDK defines no other).
+///   surface it lays out (the blocks per row follow the pitch), a linear one as the row pitch: the descriptor's custom pitch when it is a
+///   multiple of 256 bytes (Mesa `ac_set_mutable_tex_desc_fields`, addrlib `ApplyCustomizedPitchHeight`), else the direct route's
+///   `bufferRowLength` (the T# cannot hold it, the buffer can).
+/// * `tiling`: the SDK's two values, TILE (0) and LINEAR (1); any other value is refused `display_memory_tiling_unknown` (the SDK defines no
+///   other). A TILE buffer is laid out in the swizzle mode of the colour target the game last rendered at its address (`note_display_sw`), else in
+///   mode 27 (64 KiB R_X, `TILE_SW_MODE`): the SDK's TILE names no swizzle mode and the registered attribute holds none.
 /// * `pixel_format`: by the word's size class (tag 0x80 8-bit, 0x81 10:10:10:2, 0xC0 16-bit float) for the twelve public words and every
 ///   unlisted word that has a class; another tag is refused `display_memory_word_size_class` (no texel size to read memory by). A B-first word
-///   (pixel byte 0x00) reads as the red-first image shown through the red-blue swap (`livepresent::prepare_copy`).
+///   (pixel byte 0x00) reads as the red-first image shown through the red-blue swap (`livepresent::prepare_copy`, `prepare_staged`).
 pub(super) mod display_memory {
     use super::*;
     use super::super::effects::FlipInfo;
@@ -4031,15 +4045,23 @@ pub(super) mod display_memory {
     pub(in crate::gpu::native_frame) mod refusal {
         pub const TILING: &str = "display_memory_tiling_unknown";
         pub const WORD: &str = "display_memory_word_size_class";
+        /// A descriptor was asked for a base it cannot hold (`display_tsharp`); the flip path reads such a base directly and never asks.
         pub const BASE: &str = "display_memory_base_unaligned";
         pub const SIZE: &str = "display_memory_size";
+        /// The direct route met bytes the CPU may not read (a device write is pending over them) in a layout a device copy cannot carry (a tiled
+        /// or repacked one: the detile kernels take descriptors at 256-aligned bases only).
+        pub const GPU_WRITTEN: &str = "display_memory_direct_gpu_written";
+        /// The device holds the bytes at an offset that is not a multiple of the texel size (Vulkan `vkCmdCopyBufferToImage`: `bufferOffset`).
+        pub const DEVICE_OFFSET: &str = "display_memory_device_offset";
     }
 
     /// `SceVideoOutTilingMode`: TILE (the GPU's tiled layout) and LINEAR (public SDK constants).
     pub(in crate::gpu::native_frame) const TILING_TILE: u32 = 0;
     pub(in crate::gpu::native_frame) const TILING_LINEAR: u32 = 1;
-    /// The swizzle mode of a TILE display buffer: gfx10 SW_64KB_R_X. Best evidence (G391, named): the title's own textures and render targets in the
-    /// saves use mode 27 (and 24), and AMD's display engine scans RDNA2 surfaces in the R_X modes.
+    /// The swizzle mode of a TILE display buffer when the game rendered no colour target at its address: gfx10 SW_64KB_R_X. Best evidence
+    /// (G391, named): the SDK's TILE and the registered attribute name no swizzle mode, the title's own textures and render targets in the saves
+    /// use mode 27 (and 24), and AMD's display engine scans RDNA2 surfaces in the R_X modes. The first choice is the game's own render target
+    /// (`display_sw_mode`).
     pub(in crate::gpu::native_frame) const TILE_SW_MODE: u32 = 27;
     /// T# formats of the three size classes (gfx10 IMG_FORMAT: 8_8_8_8_UNORM, 10_10_10_2_UNORM, 16_16_16_16_FLOAT; `format_table`), red first.
     const FORMAT_8: u32 = 56;
@@ -4051,6 +4073,13 @@ pub(super) mod display_memory {
     /// Named in the unproven counter's log line.
     const MEMORY_UNPROVEN: &str = "display_from_memory";
     const WINDOW_UNPROVEN: &str = "display_window";
+    /// The most guest bytes the direct route reads for one flip: 1 GiB. The largest display there is, 8K in 16-bit float, is 265 MB; a bigger
+    /// buffer is a host memory limit, not a layout (refused `display_memory_size`).
+    const DIRECT_MAX_BYTES: u64 = 1 << 30;
+    /// The pieces a partly mapped buffer is read in once the whole read found a gap: one page, the granularity memory is mapped in.
+    const PIECE: usize = 4 << 10;
+    /// The colour targets whose swizzle mode is remembered (`remember_sw`); the map is cleared when it is full.
+    pub(in crate::gpu::native_frame) const SW_MEMORY_CAP: usize = 1024;
 
     /// A flip's display buffer as the game registered it (`sceVideoOutRegisterBuffers2`: the buffer's attribute and address).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4081,12 +4110,31 @@ pub(super) mod display_memory {
         (0..16).find_map(|i| crate::hle::libs::videoout::display_buffer(i).and_then(|(b, a)| (b.addr == address).then_some(a.tiling)))
     }
 
+    /// A buffer the flip's batch copies into the ring image (`PresentOps::copy_buffer`): the direct route's answer.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::gpu::native_frame) struct Staged {
+        /// A host buffer the store holds until the batch is done, or the arena's own device buffer.
+        pub buffer: vk::Buffer,
+        /// Byte offset of the first texel in `buffer`: a multiple of the texel size.
+        pub offset: u64,
+        /// The ring image's format: the texel's own Vulkan format (the store's format table).
+        pub format: vk::Format,
+        /// The picture's size (the flip's rectangle).
+        pub width: u32,
+        pub height: u32,
+        /// `bufferRowLength` in texels: the distance between two rows of `buffer`.
+        pub row_length: u32,
+    }
+
     /// What the store's texture path makes of a flip with no image.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(in crate::gpu::native_frame) enum Picked {
         /// A surface to copy from `at`: an image made from memory (`Source::Memory`), or one of another base that holds the address (`Window`),
         /// or the display's own surface (`Game`, what `display_source` answers).
         Surface { surface: Surface, at: SrcAt, from: Source },
+        /// The bytes at the display address, read from guest memory by the direct route (`display_direct`): a buffer the present copies into its
+        /// ring image (`Presenter::prepare_staged`). Counted `display_from_memory` and `display_direct`.
+        Staged(Staged),
         /// The address is not mapped at all: nothing to read; the present shows black (`display_unmapped`).
         Unmapped,
         /// The store makes no memory picture here (strict mode keeps `display_source`'s answer): the caller does what it did before.
@@ -4124,8 +4172,8 @@ pub(super) mod display_memory {
         b.pitch.max(b.width)
     }
 
-    /// The surface description of a buffer (what `buffer_bytes` sizes).
-    fn desc_of(b: &DisplayBuffer, t: Texels) -> Result<SurfaceDesc, &'static str> {
+    /// The surface description of a buffer (what `buffer_bytes` sizes) laid out in the tiled swizzle mode `sw_mode` (a linear buffer has none).
+    pub(super) fn desc_of_sw(b: &DisplayBuffer, t: Texels, sw_mode: u32) -> Result<SurfaceDesc, &'static str> {
         let linear = match b.tiling {
             TILING_TILE => false,
             TILING_LINEAR => true,
@@ -4137,7 +4185,7 @@ pub(super) mod display_memory {
             return Err(refusal::SIZE);
         }
         Ok(SurfaceDesc {
-            sw_mode: if linear { 0 } else { TILE_SW_MODE },
+            sw_mode: if linear { 0 } else { sw_mode },
             format: t.format as u16,
             width: if linear { b.width } else { pitch },
             height: b.height,
@@ -4147,16 +4195,24 @@ pub(super) mod display_memory {
         })
     }
 
+    /// [`desc_of_sw`] in the default tiled mode.
+    #[cfg(test)]
+    fn desc_of(b: &DisplayBuffer, t: Texels) -> Result<SurfaceDesc, &'static str> {
+        desc_of_sw(b, t, TILE_SW_MODE)
+    }
+
     /// The guest bytes the buffer covers by its own layout (the extent of one slice), or why its layout refuses.
+    #[cfg(test)]
     pub(super) fn buffer_bytes(b: &DisplayBuffer, t: Texels) -> Result<u64, &'static str> {
         extent_bytes(&desc_of(b, t)?)
     }
 
-    /// The 2D T# of the buffer: the descriptor the store's texture path takes, built from the registered attributes (the store's own idiom for a
-    /// surface it describes itself: it builds twin descriptors the same way). Linear buffers carry the row pitch (DEPTH and PITCH_MSB, RDNA2 ISA
-    /// Table 45; `linearpitch.rs`), tiled ones the pitch as their width.
-    pub(super) fn display_tsharp(b: &DisplayBuffer, t: Texels) -> Result<[u32; 8], &'static str> {
-        let d = desc_of(b, t)?;
+    /// The 2D T# of the buffer in swizzle mode `sw_mode`: the descriptor the store's texture path takes, built from the registered attributes (the
+    /// store's own idiom for a surface it describes itself: it builds twin descriptors the same way). Linear buffers carry the row pitch (DEPTH
+    /// and PITCH_MSB, RDNA2 ISA Table 45; `linearpitch.rs`), tiled ones the pitch as their width. A base that is not a multiple of 256 is refused
+    /// here (`display_memory_base_unaligned`): the T# cannot hold it, and `route_of` sends such a buffer to the direct route instead.
+    pub(super) fn display_tsharp_sw(b: &DisplayBuffer, t: Texels, sw_mode: u32) -> Result<[u32; 8], &'static str> {
+        let d = desc_of_sw(b, t, sw_mode)?;
         if b.address & 0xFF != 0 || b.address >> 48 != 0 {
             return Err(refusal::BASE);
         }
@@ -4172,11 +4228,115 @@ pub(super) mod display_memory {
         Ok([w0, w1, w2, w3, w4, 0, 0, 0])
     }
 
+    /// [`display_tsharp_sw`] in the default tiled mode.
+    #[cfg(test)]
+    pub(super) fn display_tsharp(b: &DisplayBuffer, t: Texels) -> Result<[u32; 8], &'static str> {
+        display_tsharp_sw(b, t, TILE_SW_MODE)
+    }
+
+    /// How a buffer is read.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Route {
+        /// The store's texture path, with this descriptor (a base that is a multiple of 256, and for a linear buffer a pitch that is a multiple of
+        /// 256 bytes: the only values the descriptor holds).
+        Store([u32; 8]),
+        /// Straight from guest memory at the exact byte address (`display_direct`).
+        Direct,
+    }
+
+    /// The route of a buffer (pure): refusals of the tiling and the size are the same on both routes, as is the layout (`desc_of_sw`). Every
+    /// base and every row pitch has a route.
+    pub(super) fn route_of(b: &DisplayBuffer, t: Texels, sw_mode: u32) -> Result<Route, &'static str> {
+        let d = desc_of_sw(b, t, sw_mode)?;
+        let base_holds = b.address & 0xFF == 0 && b.address >> 48 == 0;
+        let pitch_holds = d.linear_pitch.is_none_or(|p| (u64::from(p) * u64::from(t.bytes)) % 256 == 0);
+        if base_holds && pitch_holds {
+            Ok(Route::Store(display_tsharp_sw(b, t, sw_mode)?))
+        } else {
+            Ok(Route::Direct)
+        }
+    }
+
+    /// What the direct route reads and how it reaches the ring image (pure, from the layout).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct DirectPlan {
+        /// A linear layout the buffer-to-image copy takes as the guest holds it (rows `row_texels` apart): no CPU pass over the bytes. Else the
+        /// bytes are detiled (or repacked) on the CPU into tight rows of `row_texels`.
+        pub raw: bool,
+        /// The guest bytes read at the exact address.
+        pub len: u64,
+        /// `bufferRowLength`.
+        pub row_texels: u32,
+    }
+
+    pub(super) fn direct_plan(b: &DisplayBuffer, t: Texels, layout: &NativeLayout) -> Result<DirectPlan, &'static str> {
+        let m = layout.mips.first().ok_or(refusal::SIZE)?;
+        let raw = layout.linear && !layout.repack;
+        let (len, row_texels) = if raw {
+            // The last row needs its width only: `(rows - 1)` pitches and one row of texels.
+            let pitch = u64::from(pitch_of(b));
+            ((u64::from(b.height.saturating_sub(1)) * pitch + u64::from(b.width)) * u64::from(t.bytes), pitch as u32)
+        } else {
+            (layout.slice_size, m.width)
+        };
+        if len == 0 || len > DIRECT_MAX_BYTES {
+            return Err(refusal::SIZE);
+        }
+        Ok(DirectPlan { raw, len, row_texels })
+    }
+
+    /// The guest bytes of `r` as the CPU sees a texture (`Arena::read_texture`). A buffer part of which is outside every block of memory is read
+    /// in pieces and the pieces nothing is mapped under read as zero (nothing is there; the caller has already answered `Unmapped` where the
+    /// whole buffer is unmapped). Err: a refusal that is not a gap (a device write is pending over the bytes).
+    pub(super) fn read_display_bytes(arena: &dyn Arena, r: GuestRange) -> Result<Vec<u8>, &'static str> {
+        let n = usize::try_from(r.len).map_err(|_| refusal::SIZE)?;
+        let mut out = vec![0u8; n];
+        match arena.read_texture(r, &mut out) {
+            Ok(()) => return Ok(out),
+            Err(e) if e == hole::ARENA_GAP => {}
+            Err(e) => return Err(e),
+        }
+        out.fill(0);
+        for (i, piece) in out.chunks_mut(PIECE).enumerate() {
+            let at = GuestRange { base: r.base + (i * PIECE) as u64, len: piece.len() as u64 };
+            match arena.read_texture(at, piece) {
+                Ok(()) => {}
+                Err(e) if e == hole::ARENA_GAP => piece.fill(0),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+
     /// Whether nothing at the buffer's first byte, and (when its size is known) its last byte, is mapped: `hole::ARENA_GAP` is the arena's
     /// name for memory outside every block. A buffer mapped at either end is read (the store names its own gaps).
     fn unmapped(arena: &dyn Arena, address: u64, bytes: Option<u64>) -> bool {
         let gap = |at: u64| matches!(arena.read(GuestRange { base: at, len: 1 }, &mut [0u8; 1]), Err(e) if e == hole::ARENA_GAP);
         gap(address) && bytes.map_or(true, |n| n == 0 || gap(address.saturating_add(n - 1)))
+    }
+
+    /// Remembers the swizzle mode `sw` of the colour target bound at `base` (pure; the map is cleared when full).
+    pub(super) fn remember_sw(map: &mut HashMap<u64, u32>, base: u64, sw: u32) {
+        if map.get(&base) == Some(&sw) {
+            return;
+        }
+        if map.len() >= SW_MEMORY_CAP {
+            map.clear();
+        }
+        map.insert(base, sw);
+    }
+
+    /// Logs (the first few times) which source named the swizzle mode of a tiled display buffer.
+    fn note_display_sw_source(address: u64, sw: u32, from_target: bool) {
+        static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            let why = if from_target {
+                "the swizzle mode of the colour target the game last rendered at that address"
+            } else {
+                "no colour target of the game was rendered at that address, the registered attribute names no swizzle mode: the default 64 KiB R_X"
+            };
+            crate::info!("live present: display address {address:#x} read from memory in swizzle mode {sw}: {why}");
+        }
     }
 
     /// Where in an image's own layout (level 0) guest byte offset `off` is, when it is the start of a texel the layout can name: the first
@@ -4223,6 +4383,27 @@ pub(super) mod display_memory {
     }
 
     impl<D: ImageDiagnostics> NativeImages<D> {
+        /// A draw bound `surface` as a colour target: its swizzle mode is what a display buffer at the same address is laid out in (the game's own
+        /// render target is the display's source, the way a PC engine's swapchain image is its last render target). Two hash lookups per bind;
+        /// nothing for a depth image, a multisampled one or a volume.
+        pub(super) fn note_display_sw(&mut self, surface: &Surface) {
+            let base = self.canon(surface.base);
+            let Some(e) = self.active.surfaces.get(&base) else { return };
+            if e.aspect != vk::ImageAspectFlags::COLOR || e.samples != 1 || e.volume {
+                return;
+            }
+            let sw = e.sw_mode;
+            remember_sw(&mut self.display_sw, base, sw);
+        }
+
+        /// The swizzle mode a TILE display buffer at `address` is laid out in, and whether the game's own render target named it. First choice: the
+        /// colour target the game last rendered at that address (a mode this engine lays out as a tiled 2D surface). Else the default
+        /// (`TILE_SW_MODE`): the SDK's TILE and the registered attribute (`videoout` `BufferAttr`) name no swizzle mode.
+        pub(super) fn display_sw_mode(&self, address: u64) -> (u32, bool) {
+            let target = self.display_sw.get(&address).copied().filter(|&sw| sw != 0 && detile::has_layout(sw));
+            (target.unwrap_or(TILE_SW_MODE), target.is_some())
+        }
+
         /// An image of another base that holds the display address inside it, and where its picture starts (`window_origin`): the nearest base
         /// below the address, a held single-sample colour image of its own layout. None when no image holds the address at a texel start.
         fn display_window(&self, address: u64) -> Option<(Surface, SrcAt)> {
@@ -4246,11 +4427,13 @@ pub(super) mod display_memory {
         /// The picture of a flip, chosen in this order. (1) The display's own surface (`display_source`: a command wrote it, or the store held it
         /// under carry), as before. (2) Under carry only (G487: the proof is missing, not the memory), an image of another base that holds the
         /// address at a texel start, read from there by its own pitch and layout (`Source::Window`, counted unproven). (3) The game's memory at the
-        /// address, made into an image by the store's texture path from the flip's own size, pixel word and tiling (`Source::Memory`, counted
-        /// unproven). Memory not mapped at all answers `Unmapped` (black). A word, tiling, base or size the path cannot describe is refused by
-        /// name (`refusal`) and counted `display_memory_refused`; so is a refusal of the store's own texture path.
+        /// address: through the store's texture path from the flip's own size, pixel word and tiling (`Source::Memory`, counted unproven) where a
+        /// descriptor holds the buffer (`route_of`), else read at its exact byte address (`display_direct`: `Picked::Staged`). Memory not mapped at
+        /// all answers `Unmapped` (black). A word, tiling or size the path cannot describe is refused by name (`refusal`) and counted
+        /// `display_memory_refused`; so is a refusal of the store's own texture path.
         /// Strict mode answers `NoImage` where `display_source` finds none, as before. Cost: the same as `display_source` when an image covers
-        /// the address; otherwise one pass over the surfaces and one texture bind, on a flip with no image only.
+        /// the address; otherwise one pass over the surfaces and one texture bind (or one read of the buffer and one host copy), on a flip with
+        /// no image only.
         pub(in crate::gpu::native_frame) fn display_pick(&mut self, io: &mut Io<'_>, b: &DisplayBuffer) -> Result<Picked, &'static str> {
             if let Some(surface) = self.display_source(b.address)? {
                 return Ok(Picked::Surface { surface, at: SrcAt::default(), from: Source::Game });
@@ -4267,15 +4450,77 @@ pub(super) mod display_memory {
                 why
             };
             let texels = texels_of(b.pixel_format).map_err(refused)?;
-            let words = display_tsharp(b, texels).map_err(refused)?;
-            if unmapped(io.arena, b.address, buffer_bytes(b, texels).ok()) {
+            let (sw, from_target) = self.display_sw_mode(b.address);
+            let route = route_of(b, texels, sw).map_err(refused)?;
+            // No user address has bits above 47: nothing is mapped there.
+            if b.address >> 48 != 0 {
                 return Ok(Picked::Unmapped);
             }
+            let desc = desc_of_sw(b, texels, sw).map_err(refused)?;
+            if unmapped(io.arena, b.address, extent_bytes(&desc).ok()) {
+                return Ok(Picked::Unmapped);
+            }
+            if b.tiling == TILING_TILE {
+                note_display_sw_source(b.address, sw, from_target);
+            }
             note_present_display_unproven(b.address, MEMORY_UNPROVEN);
-            let made = self.bind_texture(io, &words, false, ImageUses::default());
-            self.refills.refill.armed_volume = None;
-            let surface = made.map_err(refused)?;
-            Ok(Picked::Surface { surface, at: SrcAt::default(), from: Source::Memory })
+            match route {
+                Route::Store(words) => {
+                    let made = self.bind_texture(io, &words, false, ImageUses::default());
+                    self.refills.refill.armed_volume = None;
+                    let surface = made.map_err(refused)?;
+                    Ok(Picked::Surface { surface, at: SrcAt::default(), from: Source::Memory })
+                }
+                Route::Direct => self.display_direct(io, b, texels, &desc).map_err(refused),
+            }
+        }
+
+        /// The direct route (N8c): the buffer's bytes read at their exact byte address and handed to the present as a buffer. A buffer-to-image
+        /// copy at the byte offset: a base the descriptor cannot hold is no problem for a copy, and a linear buffer's own row pitch is Vulkan's
+        /// `bufferRowLength`. Linear rows are copied as the guest holds them (a device write over them is copied on the device, from the arena's
+        /// own buffer); a tiled buffer is detiled by the store's CPU detile (`upload::detile_slice`, the same code its texture upload uses) into
+        /// tight rows first. The staging buffer is held by the store until the batch that copies from it is done (`hold`). Cost per flip: one read of
+        /// the buffer, one host buffer, one copy (and the detile for a tiled buffer); the picture is read again at every flip (the game may change
+        /// the bytes between flips, as the display engine would see).
+        fn display_direct(&mut self, io: &mut Io<'_>, b: &DisplayBuffer, t: Texels, desc: &SurfaceDesc) -> Result<Picked, &'static str> {
+            let format = vkformat::resolve(t.format as u16)?.format;
+            let layout = NativeLayout::for_game(desc).map_err(|r| r.name())?;
+            let plan = direct_plan(b, t, &layout)?;
+            let range = GuestRange { base: b.address, len: plan.len };
+            let texel = u64::from(t.bytes);
+            // The batch the copy goes in is opened before the staging is held (the store ties it to the queue's open batch, `stamp_staging`).
+            if io.rec.cmd() == vk::CommandBuffer::null() {
+                return Err(livepresent::name::PRESENT_NO_COMMAND_BUFFER);
+            }
+            let (buffer, offset) = match read_display_bytes(io.arena, range) {
+                Ok(bytes) => {
+                    let data = if plan.raw {
+                        bytes
+                    } else {
+                        let (mut staging, mut regions) = (Vec::new(), Vec::new());
+                        upload::detile_slice(&layout, &bytes, 0, &mut staging, &mut regions);
+                        staging
+                    };
+                    let c = self.device();
+                    let (buffer, memory, ptr) = c.host_buffer(data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|_| name::IMAGE_UPLOAD)?;
+                    // SAFETY: `ptr` is the start of a mapped host-visible buffer of `data.len()` bytes made just above.
+                    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
+                    self.hold(memstat::Kind::Upload, buffer, memory, data.len() as u64);
+                    (buffer, 0)
+                }
+                // A device write is pending over the bytes: the CPU may not read them. A linear buffer is copied from the arena's own device
+                // buffer (`vkCmdCopyBufferToImage`, source offset = the guest address's place in it).
+                Err(_) if plan.raw => {
+                    let at = io.arena.locate(range)?;
+                    if at.offset % texel != 0 {
+                        return Err(refusal::DEVICE_OFFSET);
+                    }
+                    io.rec.buffer_use(at, Use::TransferSrc);
+                    (at.buffer, at.offset)
+                }
+                Err(_) => return Err(refusal::GPU_WRITTEN),
+            };
+            Ok(Picked::Staged(Staged { buffer, offset, format, width: b.width, height: b.height, row_length: plan.row_texels }))
         }
     }
 
@@ -4388,6 +4633,170 @@ pub(super) mod display_memory {
             assert!(!unmapped(&arena, 0x1000, Some(0x4000)), "mapped at the first byte");
             assert!(!unmapped(&arena, 0x0F00, Some(0x200)), "mapped at the last byte only");
             assert!(unmapped(&arena, 0x9000, Some(0)), "an empty extent has no last byte");
+        }
+
+        const LINEAR_ODD_NOTE: &str = "texture_linear_pitch_unaligned";
+
+        /// Every buffer has a route: the store's texture path where a descriptor holds it (a base that is a multiple of 256 and, for a linear buffer,
+        /// a pitch that is a multiple of 256 bytes), the direct read of the exact byte address for every other base and pitch. The two refusals both
+        /// routes share (the tiling, the size) stay on both. The store still refuses the unaligned pitch for any other texture (nothing changed there).
+        #[test]
+        fn display_memory_the_route_is_the_store_where_a_descriptor_holds_the_buffer_and_the_direct_read_for_every_other_base_and_pitch() {
+            let t8 = texels_of(RGBA8).unwrap();
+            let t16 = texels_of(F16).unwrap();
+            let is_store = |b: &DisplayBuffer, t| matches!(route_of(b, t, TILE_SW_MODE), Ok(Route::Store(_)));
+            let is_direct = |b: &DisplayBuffer, t| route_of(b, t, TILE_SW_MODE) == Ok(Route::Direct);
+            // Aligned: the store, with the very descriptor `display_tsharp` built before (must change nothing for what the store served).
+            let tiled = buf(1920, 1080, 1920, RGBA8, TILING_TILE);
+            assert_eq!(route_of(&tiled, t8, TILE_SW_MODE), Ok(Route::Store(display_tsharp(&tiled, t8).unwrap())));
+            let linear = buf(1920, 1080, 1920, RGBA8, TILING_LINEAR);
+            assert_eq!(route_of(&linear, t8, TILE_SW_MODE), Ok(Route::Store(display_tsharp(&linear, t8).unwrap())));
+            assert!(is_store(&buf(1920, 1080, 2048, RGBA8, TILING_LINEAR), t8));
+            assert!(is_store(&buf(1920, 1080, 1920, F16, TILING_LINEAR), t16), "1920 * 8 bytes is 60 * 256");
+            // A tiled buffer has no pitch limit: any pitch is the width of the surface it lays out.
+            assert!(is_store(&buf(1900, 1080, 1901, RGBA8, TILING_TILE), t8));
+            // A linear pitch that is not a multiple of 256 bytes is read directly (a pitch below the width is the width).
+            for (width, pitch, word, t) in [(1900, 1900, RGBA8, t8), (1900, 1921, RGBA8, t8), (1900, 1921, F16, t16), (1900, 1925, F16, t16), (1900, 100, RGBA8, t8)] {
+                let b = buf(width, 1080, pitch, word, TILING_LINEAR);
+                assert!(is_direct(&b, t), "pitch {pitch}");
+                // The store refuses the same descriptor by its own name, for this texture and every other one.
+                let words = display_tsharp(&b, t).unwrap();
+                assert_eq!(texture_spec(&words).err(), Some(LINEAR_ODD_NOTE), "pitch {pitch}");
+            }
+            // A base that is not a multiple of 256, tiled or linear: read directly (the descriptor refuses it by name).
+            for address in [0x10_c125_0004u64, 0x10_c125_0080, 0x10_c125_00ff, 0x10_c125_0101, 1, 3] {
+                for tiling in [TILING_TILE, TILING_LINEAR] {
+                    let b = DisplayBuffer { address, ..buf(1920, 1080, 1920, RGBA8, tiling) };
+                    assert_eq!(display_tsharp(&b, t8), Err(refusal::BASE), "{address:#x}");
+                    assert!(is_direct(&b, t8), "{address:#x} tiling {tiling}");
+                }
+            }
+            // Bits above 47: no descriptor holds them; the pick answers `Unmapped` before it reads.
+            assert!(is_direct(&DisplayBuffer { address: 1 << 48, ..tiled }, t8));
+            // The shared refusals, on an aligned and an unaligned base alike.
+            let side = super::super::super::present::MAX_SIDE;
+            for address in [0x10_c125_0000u64, 0x10_c125_0004] {
+                for (w, h, pitch, tiling, why) in [
+                    (64, 64, 64, 2, refusal::TILING), (64, 64, 64, u32::MAX, refusal::TILING),
+                    (0, 64, 64, TILING_TILE, refusal::SIZE), (64, 0, 64, TILING_LINEAR, refusal::SIZE),
+                    (64, 64, side + 1, TILING_LINEAR, refusal::SIZE), (side + 1, 64, side + 1, TILING_TILE, refusal::SIZE),
+                ] {
+                    let b = DisplayBuffer { address, ..buf(w, h, pitch, RGBA8, tiling) };
+                    assert_eq!(route_of(&b, t8, TILE_SW_MODE), Err(why), "{address:#x} {w}x{h} pitch {pitch} tiling {tiling}");
+                }
+            }
+        }
+
+        /// The direct read lays a buffer out exactly as the store's texture path does where both can (same slice, pitch and width), and holds the
+        /// pitch the descriptor cannot.
+        #[test]
+        fn display_memory_the_direct_route_lays_a_buffer_out_exactly_as_the_store_does_and_holds_the_pitch_the_descriptor_cannot() {
+            let t8 = texels_of(RGBA8).unwrap();
+            for b in [
+                buf(1920, 1080, 1920, RGBA8, TILING_TILE), buf(1900, 1080, 2048, RGBA8, TILING_TILE),
+                buf(1920, 1080, 1920, RGBA8, TILING_LINEAR), buf(1920, 1080, 2048, RGBA8, TILING_LINEAR),
+            ] {
+                let spec = texture_spec(&display_tsharp(&b, t8).unwrap()).unwrap();
+                let store = spec.layout.as_ref().unwrap();
+                let direct = NativeLayout::for_game(&desc_of_sw(&b, t8, TILE_SW_MODE).unwrap()).unwrap();
+                assert_eq!((direct.slice_size, direct.mips[0].pitch, direct.mips[0].width, direct.linear), (store.slice_size, store.mips[0].pitch, store.mips[0].width, store.linear), "{b:?}");
+            }
+            let odd = buf(1900, 1080, 1900, RGBA8, TILING_LINEAR);
+            let l = NativeLayout::for_game(&desc_of_sw(&odd, t8, TILE_SW_MODE).unwrap()).unwrap();
+            assert_eq!((l.mips[0].pitch, l.mips[0].width, l.slice_size), (1900, 1900, 1900 * 1080 * 4));
+            // The CPU form of the same rows (the repack and tiled path) is the guest's rows cut to the width: a 4 x 3 picture on a pitch of 6.
+            let b = DisplayBuffer { address: 0x1001, ..buf(4, 3, 6, RGBA8, TILING_LINEAR) };
+            let layout = NativeLayout::for_game(&desc_of_sw(&b, t8, TILE_SW_MODE).unwrap()).unwrap();
+            let guest: Vec<u8> = (0..layout.slice_size as u8).collect();
+            let (mut staging, mut regions) = (Vec::new(), Vec::new());
+            upload::detile_slice(&layout, &guest, 0, &mut staging, &mut regions);
+            let want: Vec<u8> = (0..3usize).flat_map(|y| guest[y * 24..y * 24 + 16].to_vec()).collect();
+            assert_eq!(staging, want);
+            assert_eq!((regions[0].width, regions[0].height), (4, 3));
+        }
+
+        /// What the direct route reads: a linear buffer as the guest holds its rows (the last row needs its width only), a tiled one the whole
+        /// slice; the largest buffer is the host limit and no more.
+        #[test]
+        fn display_memory_the_direct_read_takes_the_rows_as_they_lie_for_linear_and_the_whole_slice_for_tiled() {
+            let (t8, t16) = (texels_of(RGBA8).unwrap(), texels_of(F16).unwrap());
+            let plan = |b: &DisplayBuffer, t: Texels| direct_plan(b, t, &NativeLayout::for_game(&desc_of_sw(b, t, TILE_SW_MODE).unwrap()).unwrap());
+            assert_eq!(plan(&buf(1900, 1080, 1900, RGBA8, TILING_LINEAR), t8), Ok(DirectPlan { raw: true, len: 1900 * 1080 * 4, row_texels: 1900 }));
+            assert_eq!(plan(&buf(1900, 1080, 2000, RGBA8, TILING_LINEAR), t8), Ok(DirectPlan { raw: true, len: (1079 * 2000 + 1900) * 4, row_texels: 2000 }));
+            assert_eq!(plan(&buf(1900, 1080, 100, RGBA8, TILING_LINEAR), t8), Ok(DirectPlan { raw: true, len: 1900 * 1080 * 4, row_texels: 1900 }), "a pitch below the width is the width");
+            assert_eq!(plan(&buf(1280, 720, 1281, F16, TILING_LINEAR), t16).map(|p| p.len), Ok((719 * 1281 + 1280) * 8));
+            assert_eq!(plan(&buf(64, 1, 64, RGBA8, TILING_LINEAR), t8).map(|p| p.len), Ok(64 * 4));
+            let tiled = buf(1920, 1080, 1920, RGBA8, TILING_TILE);
+            let p = plan(&tiled, t8).unwrap();
+            assert_eq!((p.raw, p.row_texels), (false, 1920));
+            assert_eq!(Ok(p.len), buffer_bytes(&tiled, t8));
+            assert_eq!(plan(&buf(1900, 1080, 2048, RGBA8, TILING_TILE), t8).map(|p| (p.raw, p.row_texels)), Ok((false, 2048)));
+            let side = super::super::super::present::MAX_SIDE;
+            assert!(plan(&buf(side, side, side, RGBA8, TILING_LINEAR), t8).is_ok(), "1 GiB is the limit and fits");
+            assert_eq!(plan(&buf(side, side, side, F16, TILING_LINEAR), t16), Err(refusal::SIZE));
+        }
+
+        /// The bytes are read at the exact byte address (any address, not only a multiple of 256); a gap inside the buffer reads as zero and
+        /// the part that is mapped is read.
+        #[test]
+        fn display_memory_the_bytes_are_read_at_the_exact_address_and_a_gap_inside_the_buffer_reads_as_zero() {
+            use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+            let bytes: Vec<u8> = (0..0x30000u32).map(|i| (i % 251) as u8 + 1).collect();
+            let arena = OneRun { base: 0x10_0000, bytes: bytes.clone(), save_holes: vec![] };
+            for at in [0u64, 1, 3, 255, 257, 0x1234] {
+                let r = read_display_bytes(&arena, GuestRange { base: 0x10_0000 + at, len: 100 }).unwrap();
+                assert_eq!(&r[..], &bytes[at as usize..at as usize + 100], "at +{at}");
+            }
+            // Past the end of the memory: the pieces that are mapped are read, the one nothing is mapped under is zero.
+            let r = read_display_bytes(&arena, GuestRange { base: 0x10_0000, len: 0x40000 }).unwrap();
+            assert_eq!(r.len(), 0x40000);
+            assert_eq!(&r[..0x30000], &bytes[..]);
+            assert!(r[0x30000..].iter().all(|&b| b == 0));
+            // Nothing mapped at all: zeros (the pick answers `Unmapped` before it asks).
+            assert!(read_display_bytes(&arena, GuestRange { base: 0x90_0000, len: 0x100 }).unwrap().iter().all(|&b| b == 0));
+        }
+
+        /// A tiled buffer is laid out in the swizzle mode the game rendered it in, else in the default; a linear buffer has none.
+        #[test]
+        fn display_memory_a_tiled_buffer_is_laid_out_in_the_swizzle_mode_the_game_rendered_it_in_else_the_default() {
+            let t8 = texels_of(RGBA8).unwrap();
+            let b = buf(1920, 1080, 1920, RGBA8, TILING_TILE);
+            // The descriptor and the layout carry the mode asked for.
+            for sw in [24u32, 27] {
+                let words = display_tsharp_sw(&b, t8, sw).unwrap();
+                assert_eq!(texture_spec(&words).unwrap().t.sw_mode, sw);
+                assert_eq!(route_of(&b, t8, sw), Ok(Route::Store(words)));
+            }
+            for sw in [5u32, 9, 10, 24, 25, 26, 27] {
+                assert_eq!(desc_of_sw(&b, t8, sw).unwrap().sw_mode, sw);
+            }
+            let linear = buf(1920, 1080, 1920, RGBA8, TILING_LINEAR);
+            assert_eq!(display_tsharp_sw(&linear, t8, 24), display_tsharp(&linear, t8), "a linear buffer has no swizzle mode");
+            // Must change nothing: the default is mode 27 as it was.
+            assert_eq!(display_tsharp(&b, t8), display_tsharp_sw(&b, t8, TILE_SW_MODE));
+            assert_eq!(TILE_SW_MODE, 27);
+            // The store's pick: the last colour target's mode where it is a tiled mode this engine lays out, else the default.
+            let mut s = NativeImages::new();
+            for (base, sw) in [(0x1000_0000u64, 24u32), (0x2000_0000, 0), (0x3000_0000, 31), (0x4000_0000, 9)] {
+                s.display_sw.insert(base, sw);
+            }
+            assert_eq!(s.display_sw_mode(0x1000_0000), (24, true));
+            assert_eq!(s.display_sw_mode(0x2000_0000), (TILE_SW_MODE, false), "a linear target names no tiled mode");
+            assert_eq!(s.display_sw_mode(0x3000_0000), (TILE_SW_MODE, false), "a mode this engine has no layout for");
+            assert_eq!(s.display_sw_mode(0x4000_0000), (9, true));
+            assert_eq!(s.display_sw_mode(0x5000_0000), (TILE_SW_MODE, false), "no target was rendered there");
+            // The memory of targets is the last one bound, and is bounded.
+            let mut m = HashMap::new();
+            remember_sw(&mut m, 0x10, 27);
+            remember_sw(&mut m, 0x10, 27);
+            assert_eq!(m.len(), 1);
+            remember_sw(&mut m, 0x10, 24);
+            assert_eq!(m.get(&0x10), Some(&24));
+            for i in 0..SW_MEMORY_CAP as u64 {
+                remember_sw(&mut m, 0x1000 + i, 27);
+            }
+            remember_sw(&mut m, 0x9_0000, 27);
+            assert!(m.len() <= SW_MEMORY_CAP && m.get(&0x9_0000) == Some(&27));
         }
 
         /// The start of an address inside a larger image, by that image's own layout: a layer start, a row of a linear image, a tile block of a

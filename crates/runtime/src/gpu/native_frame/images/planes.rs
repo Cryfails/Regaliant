@@ -1140,9 +1140,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// the plane is owed (`image_guest_bytes_compressed`); a plain plane passes. The store and the read-only survey ask this.
     pub(in crate::gpu::native_frame::images) fn check_htile_store(&self, base: u64, e: &Entry) -> Result<(), &'static str> {
         let Some(meta) = e.depth_layout.and_then(|d| d.htile_range()) else { return Ok(()) };
-        if self.refills.meta.find(meta.base, meta.base + meta.len) != metaclear::Found::None
-            || self.refill_view_owed(base, (0, 0), (0, e.layers))
-        {
+        // (The site is named in the trace line, `note_guest_compressed`: which of the two owed things refused.)
+        let case = if self.refills.meta.find(meta.base, meta.base + meta.len) != metaclear::Found::None {
+            Some("htile_store_fill_held")
+        } else if self.refill_view_owed(base, (0, 0), (0, e.layers)) {
+            Some("htile_store_refill_owed")
+        } else {
+            None
+        };
+        if let Some(case) = case {
+            self.note_guest_compressed(case, meta.base, Some(GuestRange { base: meta.base, len: meta.len }));
             return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
         }
         Ok(())
@@ -2632,6 +2639,28 @@ fn texture_dcc_fill_line(s: &TextureSpec, fill: metaclear::MetaFill) -> String {
 /// the game's memory holds (`dcckeys.rs`) both take it here.
 pub(in crate::gpu::native_frame::images) fn dcc_code_value(s: &TextureSpec, code: metaclear::DccCode) -> Result<vk::ClearColorValue, &'static str> {
     metaclear::dcc_clear_view(code, s.t.format, s.t.raw[6] & DCC_ALPHA_ON_MSB != 0).map(|value| dcc_value_in_image_order(s, value))
+}
+
+/// What one DCC metadata word (every key one byte) makes of a texture's first contents.
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_frame::images) enum DccWordStart {
+    /// Every key 0xFF (`DCC_UNCOMPRESSED`): the data bytes are the texels, no clear.
+    Plain,
+    /// Every key one clear code: the image is this value, in the image's channel order.
+    Clear(vk::ClearColorValue),
+}
+
+/// The decision a metadata word gets, the same for the word of a game fill and for the game's own CPU-side bytes (`dcckeys.rs::cpu_meta_start`): 0xFF is plain
+/// (`metaclear::dcc_code`: `DCC_UNCOMPRESSED`), a clear code is its value in the T#'s format (`dcc_code_value`), code 0x20 (the colour is in the writing target's
+/// `CB_COLORn_CLEAR_WORD0/1`) is the value of the clear words the game set, `register` (`NativeImages::register_value`), and every other word is the refusal
+/// `metaclear::dcc_code` names (`dcc_comp_to_single` for 0x10, `dcc_code_unknown` for a byte that is no code). Pure.
+pub(in crate::gpu::native_frame::images) fn dcc_word_start(s: &TextureSpec, word: u32, register: &Result<vk::ClearColorValue, &'static str>) -> Result<DccWordStart, &'static str> {
+    match metaclear::dcc_code(word) {
+        Err(why) if why == metaclear::name::DCC_UNCOMPRESSED => Ok(DccWordStart::Plain),
+        Err(why) => Err(why),
+        Ok(metaclear::DccCode::Register) => (*register).map(DccWordStart::Clear),
+        Ok(code) => dcc_code_value(s, code).map(DccWordStart::Clear),
+    }
 }
 
 /// The value is in the T#'s stored channel order; the image's Vulkan format may hold the channels in another (`vkformat`).

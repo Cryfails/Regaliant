@@ -607,13 +607,16 @@ fn dcc_keys_fixlive5b_sites_are_in_place() {
     assert!(!tsharp.contains("self.texture_dcc_compose_prepare(") && !tsharp.contains("self.texture_dcc_compose_apply("));
     let compute = text("compute.rs");
     assert!(compute.contains("Store::UnknownAt(\"dispatch_store_pointer\", base)")
-        && compute.contains("Store::UnknownAt(\"dispatch_store_buffer_unbounded\", v.base)"));
+        && compute.contains("Store::UnknownAt(\"dispatch_store_buffer_unbounded\", base)"));
     let (_, bounded) = compute.split_once("Store::UnknownAt(why, base) => {").expect("unknown store handling");
     assert!(bounded.contains("unknown.bounded(&mut cx.unrun, why, base,"));
     assert!(compute.contains("unknown.raise_on(&mut cx.unrun);"));
     let draw = text("draw.rs");
     assert_eq!(draw.matches("unknown.bounded(&mut cx.unrun,").count(), 1, "the one site of a live skipped stage's stores (the code-only read is a replay's)");
-    assert_eq!(draw.matches("unknown.raise_on(&mut cx.unrun);").count(), 2);
+    // (91d2f5d10: a draw with an empty scissor no longer records its vertex stage's stores; the skipped draw's own book is `note_writer_coverage`, which
+    // takes the one unknown of the command and its bound: the tainted-draw site raises, the skipped-draw site books.)
+    assert_eq!(draw.matches("unknown.raise_on(&mut cx.unrun);").count(), 1);
+    assert!(draw.contains("note_writer_coverage::<REPORT>(&mut cx.unrun, unknown.cause(), unknown.is_bounded(), visit);"));
     let live = text("live.rs");
     assert!(live.contains("memory_write_unknown_reach(&delta.reach)") && live.contains("memory_write_unknown_reach(reach)"));
 }
@@ -637,4 +640,25 @@ fn dcc_keys_fixlive5c_sites_are_in_place() {
         files += usize::from(n > 0);
     }
     assert_eq!((sites, files), (2, 2));
+}
+
+/// live17 unit D: the sites of the first-contents route are in place (a source check, as for fixlive5b's): the one caller of the game's-own-bytes route, its hold
+/// like a carried fill, the unconditional hold-back of replays, the one trace site of `planes.rs` and the stale-check order of the store-only bind.
+#[test]
+fn n20d_sites_are_in_place() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu/native_frame");
+    let text = |f: &str| std::fs::read_to_string(root.join(f)).expect("source").replace('\r', "");
+    let tsharp = text("images/tsharp.rs");
+    assert_eq!(tsharp.matches("self.cpu_meta_start(io.arena, &s)").count(), 1, "the one caller of the route");
+    let (before, after) = tsharp.split_once("self.cpu_meta_start(io.arena, &s)").expect("the caller");
+    assert!(before.ends_with("{\n                "), "asked only inside the guard of the cases that took nothing");
+    assert!(after.contains("self.meta_carry_note(lo, hi);"), "the made image is held like a carried fill");
+    assert!(!tsharp.contains("owner G481"), "G481 is the Codex-to-Claude rule, not a DCC rule");
+    let keys = text("images/dcckeys.rs");
+    assert!(keys.contains("if !self.retirement.live_retire || !s.dcc || self.dcc_unfilled_start(s) != DccStart::NoFill {"), "live only, and only the NoFill case");
+    assert!(keys.contains("pub(in crate::gpu::native_frame::images) fn cpu_meta_word(arena: &dyn Arena, s: &TextureSpec)"));
+    assert_eq!(keys.matches("arena.read(GuestRange { base: at, len }, &mut buf)").count(), 1, "the one read of the game's own bytes");
+    let planes = text("images/planes.rs");
+    assert!(planes.contains("note_guest_compressed(case, meta.base, Some(GuestRange { base: meta.base, len: meta.len }))"));
+    assert_eq!(planes.matches("Err(name::IMAGE_GUEST_BYTES_COMPRESSED)").count(), 1);
 }

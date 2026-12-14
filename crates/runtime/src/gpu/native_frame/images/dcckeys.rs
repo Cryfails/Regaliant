@@ -239,8 +239,13 @@ pub(in crate::gpu::native_frame::images) const CARRIED_CAP: usize = 1 << 12;
 pub(in crate::gpu::native_frame::images) struct MetaWrites {
     probe: Option<Box<DccProbe>>,
     touched: RangeSet,
+    /// The command each `touched` range was booked by (`meta_writes_note`): `(lo, hi, command key)`, newest last, at most `BOOKED_CAP`, the oldest half
+    /// dropped over it (a texture whose booker was dropped is named without one; `touched` alone still decides). Names the command a
+    /// `no_fill_producer_booked` texture waits on (`dcc_booker`). A command key is the ledger's (`compute::cmd_name`), `u64::MAX` for none (the CP).
+    pub(in crate::gpu::native_frame::images) booked: Vec<(u64, u64, u64)>,
     unknown: u32,
     first_unknown_frame: Option<u64>,
+    first_unknown_cmd: Option<u64>,
     /// The (texture base, reason) pairs a line was printed for.
     pub(in crate::gpu::native_frame::images) said: BTreeSet<(u64, &'static str)>,
     lines: u32,
@@ -287,7 +292,20 @@ const START_LINE_CAP: u32 = 128;
 pub(in crate::gpu::native_frame::images) struct StartLog {
     pub(in crate::gpu::native_frame::images) said: BTreeSet<(u64, &'static str)>,
     lines: u32,
+    /// The `cpu_meta` lines (the game's own metadata bytes read: refused or mixed) printed, under their own cap.
+    cpu_lines: u32,
+    /// The command each `no_fill_producer_booked` texture (by base) waits on (`dcc_booker`), for the census link to its writer. At most `BOOKED_BY_CAP`.
+    booked_by: std::collections::BTreeMap<u64, u64>,
 }
+
+/// The most booking records `MetaWrites::booked` keeps.
+const BOOKED_CAP: usize = 1 << 14;
+/// The most textures `StartLog::booked_by` names a booker for (over it, the older ones are forgotten).
+const BOOKED_BY_CAP: usize = 1024;
+/// The most `cpu_meta` lines (`cpu_meta_line`) printed in a session.
+const CPU_META_LINE_CAP: u32 = 64;
+/// The bytes of a texture's metadata read at once (`cpu_meta_word`).
+const CPU_META_CHUNK: u64 = 1 << 20;
 
 /// What decided the first contents of a DCC texture at its first bind (`texture_surface_of`), one value for every way the bind can go. No value
 /// invents metadata: the contents come from a fill or clear the game issued, from a proven plain or saved image, or the image keeps its start hole
@@ -301,6 +319,11 @@ pub(in crate::gpu::native_frame::images) enum DccStart {
     GameFillScoped,
     /// The game's fill says every block is uncompressed: the data bytes are the texels, no hole.
     GameFillPlain,
+    /// No GPU command wrote or fill named the metadata (`NoFill`) and the game's own CPU-side metadata bytes are one clear code: the image is made cleared to
+    /// that code's value, as a fill of the same word makes it (`cpu_meta_start`). Held like a carried fill (`meta_carry_note`).
+    CpuMetaClear,
+    /// The same bytes are one uncompressed code (0xFF): the data bytes are the texels, no hole.
+    CpuMetaPlain,
     /// An unbound resource's stand-in: a zero clear, nothing of the save or the game.
     StandIn,
     /// The old core's saved image of the texture, whole.
@@ -326,9 +349,9 @@ impl DccStart {
     /// The case, in the words of the first-bind line.
     pub(in crate::gpu::native_frame::images) fn case(self) -> &'static str {
         match self {
-            Self::GameFill => "game_fill_taken",
+            Self::GameFill | Self::CpuMetaClear => "game_fill_taken",
             Self::GameFillScoped => "game_fill_taken_in_scope",
-            Self::GameFillPlain => "game_fill_uncompressed",
+            Self::GameFillPlain | Self::CpuMetaPlain => "game_fill_uncompressed",
             Self::StandIn => "stand_in",
             Self::Saved => "saved_image",
             Self::GpuProduced => "gpu_produced",
@@ -345,6 +368,7 @@ impl DccStart {
     pub(in crate::gpu::native_frame::images) fn detail(self) -> &'static str {
         match self {
             Self::FillNotTaken(why) | Self::ProducerBooked(why) | Self::ExtentUnproven(why) => why,
+            Self::CpuMetaClear | Self::CpuMetaPlain => "cpu_meta",
             _ => "-",
         }
     }
@@ -697,7 +721,8 @@ impl MetaWrites {
     /// Whether nothing is recorded (what a replay run must keep).
     #[cfg(test)]
     pub(in crate::gpu::native_frame::images) fn is_empty(&self) -> bool {
-        self.touched.len() == 0 && self.unknown == 0 && self.said.is_empty() && self.lines == 0 && self.carried.is_empty() && self.carried_dropped == (0, 0)
+        self.touched.len() == 0 && self.booked.is_empty() && self.first_unknown_cmd.is_none() && self.starts.booked_by.is_empty() && self.starts.cpu_lines == 0
+            && self.unknown == 0 && self.said.is_empty() && self.lines == 0 && self.carried.is_empty() && self.carried_dropped == (0, 0)
             && self.unproven_dropped == [0; 2] && self.stale.len() == 0
             && self.watch_kept == 0 && self.watch_refused == 0
             && self.map_gen_seen == 0 && self.event_seen == 0
@@ -1222,11 +1247,76 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
+    /// The first contents of a DCC texture whose metadata nothing of this engine wrote or filled (`DccStart::NoFill`) from the game's own bytes of that
+    /// metadata (live only). No GPU command wrote or was booked to write a byte of it since boot and no command of unknown extent ran (`dcc_unfilled_start`),
+    /// so the bytes are the game's CPU-side data, like the data bytes the opening upload reads (not a read of GPU-written memory; the arena's own read
+    /// still refuses a byte a pending GPU write covers). `cpu_meta_word` reads them once, here, at creation; when they are one code the answer is the one a
+    /// game fill of that word gets (`planes::dcc_word_start`: `metaclear::dcc_code`, `planes::dcc_code_value`): a clear of the code's value, or the plain
+    /// upload for 0xFF; code 0x20 takes the clear words the game set on the writing target (`register_value`), else stays `texture_dcc_register_clear_unread`.
+    /// Keys of more than one value and code 0x10 (comp to single) keep the hole `texture_dcc` until the owner rules (live17 OD1): one line names them
+    /// (`dcc cpu_meta mixed ... codes=`). None: nothing taken, the hole stays and the line says why. The caller then holds the image like a carried fill
+    /// (`meta_carry_note`), so a CPU write over the bytes later drops it (`cpu_marked`) and a later GPU writer stops this route (`touched`).
+    /// Cost: once per DCC texture made with `NoFill`: one range query, one read of its metadata (4 KiB for 256x256, 0x48000 for 3840x2160 RGBA16F), one byte scan.
+    pub(in crate::gpu::native_frame::images) fn cpu_meta_start(&mut self, arena: &dyn Arena, s: &TextureSpec) -> Option<planes::DccWordStart> {
+        if !self.retirement.live_retire || !s.dcc || self.dcc_unfilled_start(s) != DccStart::NoFill {
+            return None;
+        }
+        let register = self.register_value(s);
+        match cpu_meta_word(arena, s) {
+            Ok(word) => match planes::dcc_word_start(s, word, &register) {
+                Ok(start) => Some(start),
+                Err(why) if why == metaclear::name::DCC_COMP_TO_SINGLE => {
+                    self.cpu_meta_line(s, "mixed", format!("codes={:#04x}", word & 0xFF));
+                    None
+                }
+                Err(why) => {
+                    self.cpu_meta_line(s, "refused", format!("({why}, key {:#04x})", word & 0xFF));
+                    None
+                }
+            },
+            Err(CpuMetaRead::Mixed(codes)) => {
+                let codes: Vec<String> = codes.iter().map(|c| format!("{c:#04x}")).collect();
+                self.cpu_meta_line(s, "mixed", format!("codes={}", codes.join(",")));
+                None
+            }
+            Err(CpuMetaRead::Refused(why)) => {
+                self.cpu_meta_line(s, "refused", format!("({why})"));
+                None
+            }
+        }
+    }
+
+    /// `NFRAME LIVE dcc cpu_meta <mixed|refused> <base> <format> <w>x<h> <detail>`: once per texture and kind, 64 a session (`CPU_META_LINE_CAP`), then one
+    /// line naming the cap. So the next live run counts the textures that keep `texture_dcc` for their metadata bytes.
+    fn cpu_meta_line(&mut self, s: &TextureSpec, kind: &'static str, detail: String) {
+        let log = &mut self.refills.meta_writes.starts;
+        if !log.said.insert((s.t.base, kind)) {
+            return;
+        }
+        if log.cpu_lines >= CPU_META_LINE_CAP {
+            if log.cpu_lines == CPU_META_LINE_CAP {
+                log.cpu_lines += 1;
+                crate::info!("NFRAME LIVE dcc cpu_meta: {CPU_META_LINE_CAP} lines printed, later ones are not (cap)");
+            }
+            return;
+        }
+        log.cpu_lines += 1;
+        crate::info!("NFRAME LIVE dcc cpu_meta {kind} {:#x} {:?} {}x{} {detail}", s.t.base, s.format, s.t.width, s.t.height);
+    }
+
     /// The one line of a DCC texture's first bind: which case gave it its first contents (`DccStart`). Once per texture and case, 128 a session, then
-    /// one line naming the cap; the pair is recorded for every engine, the line is printed by the live engine only.
+    /// one line naming the cap; the pair is recorded for every engine, the line is printed by the live engine only. A `no_fill_producer_booked` texture
+    /// names the command that booked its metadata (` by gfx#2043`, `dcc_booker`; `cp` for the CP), and that command is kept for the census (`dcc_booked_by`).
     pub(in crate::gpu::native_frame::images) fn dcc_start_note(&mut self, s: &TextureSpec, start: DccStart) {
         let live = self.retirement.live_retire;
+        let booker = if live && matches!(start, DccStart::ProducerBooked(_)) { self.dcc_booker(s) } else { None };
         let log = &mut self.refills.meta_writes.starts;
+        if let Some(cmd) = booker {
+            if log.booked_by.len() >= BOOKED_BY_CAP && !log.booked_by.contains_key(&s.t.base) {
+                log.booked_by.clear();
+            }
+            log.booked_by.insert(s.t.base, cmd);
+        }
         if !log.said.insert((s.t.base, start.case())) || !live {
             return;
         }
@@ -1239,14 +1329,48 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         log.lines += 1;
         let at = texture_dcc_meta(s).map_or(String::new(), |(lo, size)| format!(" meta {lo:#x}+{size:#x}"));
-        crate::info!("NFRAME LIVE dcc first bind {:#x} {:?} {}x{} lv{} sw {}{at}: {} ({})",
+        let by = booker.map_or(String::new(), |cmd| format!(" by {}", crate::gpu::native_frame::compute::cmd_name(cmd)));
+        crate::info!("NFRAME LIVE dcc first bind {:#x} {:?} {}x{} lv{} sw {}{at}: {} ({}){by}",
             s.t.base, s.format, s.t.width, s.t.height, s.levels, s.t.sw_mode, start.case(), start.detail());
     }
 
+    /// The command that booked (refused or skipped) the metadata of the texture `s`, for a `ProducerBooked` start: the newest command whose booked range
+    /// meets its metadata (`MetaWrites::booked`), or, when a command of unknown extent ran (`WRITER_UNKNOWN`), the first such command. None: no record
+    /// (the record is bounded, `BOOKED_CAP`). The key is the ledger's (`compute::cmd_name`); `u64::MAX` is the CP. Cost: one walk of at most `BOOKED_CAP`
+    /// records, once per texture made with this start.
+    pub(in crate::gpu::native_frame::images) fn dcc_booker(&self, s: &TextureSpec) -> Option<u64> {
+        let (lo, size) = texture_dcc_meta(s).ok()?;
+        let hi = lo.checked_add(size)?;
+        let w = &self.refills.meta_writes;
+        if w.unknown > 0 { w.first_unknown_cmd } else { w.booked.iter().rev().find(|b| b.0 < hi && lo < b.1).map(|b| b.2) }
+    }
+
+    /// The command a `no_fill_producer_booked` texture at `base` waited on when it was made (`dcc_start_note`): the writer the census links the texture to.
+    pub(in crate::gpu::native_frame::images) fn dcc_booked_by(&self, base: u64) -> Option<u64> {
+        self.refills.meta_writes.starts.booked_by.get(&base).copied()
+    }
+
     /// A GPU command wrote, or was booked to write (refused or skipped), the guest range `[lo, hi)`. Live engine only: a replay run keeps nothing.
+    /// The command (the ledger's current one) is kept with the range (`dcc_booker`).
     pub(in crate::gpu::native_frame::images) fn meta_writes_note(&mut self, lo: u64, hi: u64) {
         if self.retirement.live_retire {
-            self.refills.meta_writes.touched.add(lo, hi);
+            let cmd = self.contents.ledger.cmd;
+            let w = &mut self.refills.meta_writes;
+            w.touched.add(lo, hi);
+            if lo < hi {
+                match w.booked.last_mut() {
+                    Some(last) if last.2 == cmd && lo <= last.1 && last.0 <= hi => {
+                        last.0 = last.0.min(lo);
+                        last.1 = last.1.max(hi);
+                    }
+                    _ => {
+                        if w.booked.len() >= BOOKED_CAP {
+                            w.booked.drain(..BOOKED_CAP / 2);
+                        }
+                        w.booked.push((lo, hi, cmd));
+                    }
+                }
+            }
         }
     }
 
@@ -1564,10 +1688,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// A GPU command of unknown extent ran (it may have written anywhere). Live engine only.
     pub(in crate::gpu::native_frame::images) fn meta_writes_unknown(&mut self) {
         if self.retirement.live_retire {
-            let frame = self.contents.frame_no;
+            let (frame, cmd) = (self.contents.frame_no, self.contents.ledger.cmd);
             let w = &mut self.refills.meta_writes;
             w.unknown = w.unknown.saturating_add(1);
             w.first_unknown_frame.get_or_insert(frame);
+            w.first_unknown_cmd.get_or_insert(cmd);
         }
     }
 
@@ -1840,7 +1965,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// (`texture_dcc_register_clear_unread`: no writer is recorded, so there are no words), the writer's format is not the texture's image format
     /// (`texture_dcc_register_writer_format`: the words' packing is the writer's, the image is read in another), and whatever `dcc_clear` refuses for the
     /// words (`target_clear_word_unproven`, `target_clear_inexact`). Cost: one map lookup and a few shifts, once per texture made from keys.
-    #[cfg(test)]
     fn register_value(&self, s: &TextureSpec) -> Result<vk::ClearColorValue, &'static str> {
         let rec = self.active.register_clear_words.get(&s.t.base).ok_or(metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD)?;
         if rec.format != s.format {
@@ -1896,6 +2020,43 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let Ok((lo, size)) = texture_dcc_meta(s) else { return };
         self.note_compression(s.t.base, true);
         self.meta_set_state(s.t.base, lo, lo.saturating_add(size), state);
+    }
+}
+
+/// Why the game's own metadata bytes of a texture are not one code (`cpu_meta_word`).
+pub(in crate::gpu::native_frame::images) enum CpuMetaRead {
+    /// The bytes could not be taken as the CPU sees them: the name (a pending GPU write over a byte, an unmapped span, an extent of no whole words).
+    Refused(&'static str),
+    /// The keys have more than one value: every distinct key byte, ascending.
+    Mixed(Vec<u8>),
+}
+
+/// The one word the game's own bytes of a DCC texture's metadata (`texture_dcc_meta`) repeat: every key byte one value `b`, the word `b` in every byte
+/// (the shape of a fill word, `metaclear::dcc_code`). Read once, in chunks of `CPU_META_CHUNK`; the arena refuses a byte a pending GPU write covers.
+/// Keys of more than one value are `CpuMetaRead::Mixed` with every distinct key. Cost: one read of the extent and one byte scan.
+pub(in crate::gpu::native_frame::images) fn cpu_meta_word(arena: &dyn Arena, s: &TextureSpec) -> Result<u32, CpuMetaRead> {
+    let extent = || CpuMetaRead::Refused(metaclear::name::EXTENT_UNPROVEN);
+    let (lo, size) = texture_dcc_meta(s).map_err(CpuMetaRead::Refused)?;
+    let hi = lo.checked_add(size).ok_or_else(extent)?;
+    if size == 0 || (lo | size) & 3 != 0 {
+        return Err(extent());
+    }
+    let mut seen = [false; 256];
+    let mut buf = Vec::new();
+    let mut at = lo;
+    while at < hi {
+        let len = (hi - at).min(CPU_META_CHUNK);
+        buf.resize(usize::try_from(len).map_err(|_| extent())?, 0u8);
+        arena.read(GuestRange { base: at, len }, &mut buf).map_err(CpuMetaRead::Refused)?;
+        for &b in &buf {
+            seen[usize::from(b)] = true;
+        }
+        at += len;
+    }
+    let mut keys = (0..=255u8).filter(|&b| seen[usize::from(b)]);
+    match (keys.next(), keys.next()) {
+        (Some(b), None) => Ok(u32::from_ne_bytes([b; 4])),
+        _ => Err(CpuMetaRead::Mixed((0..=255u8).filter(|&b| seen[usize::from(b)]).collect())),
     }
 }
 

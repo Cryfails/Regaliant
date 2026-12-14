@@ -2562,11 +2562,45 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let end = rb.saturating_add(rl);
             (*b != base && rb < hi && lo < end && history.image_holds_current(e.image, lo.max(rb), hi.min(end))).then_some((*b, rb, rl))
         });
-        if let Some((owner, at, len)) = conflict && self.contents.ledger.home_trace_active() {
-            self.trace_home_conflict(site, Some(base), (lo, hi), owner,
-                (at, at.saturating_add(len)), None, self.contents.ledger.latest.get(&owner).copied());
+        if let Some((owner, at, len)) = conflict {
+            if self.contents.ledger.home_trace_active() {
+                self.trace_home_conflict(site, Some(base), (lo, hi), owner,
+                    (at, at.saturating_add(len)), None, self.contents.ledger.latest.get(&owner).copied());
+            }
+            self.note_two_homes(site, base, (lo, hi), owner);
         }
         conflict.is_some()
+    }
+
+    /// One plain line where `two_homes_at` answers yes (R6): the asking image, the image that holds the bytes (base, format, size, home)
+    /// and what the history says about it. Own cap, once per site, asking base and holder: 32 lines in all. Reads the surface table, the
+    /// home table and the history's own yes/no only, so it changes no answer and asks the arena nothing.
+    #[cold]
+    fn note_two_homes(&self, site: &'static str, base: u64, request: (u64, u64), owner: u64) {
+        static SEEN: parking_lot::Mutex<Vec<(&'static str, u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+        if !claim_two_homes_line(&mut SEEN.lock(), (site, base, owner)) { return; }
+        crate::info!("{}", self.two_homes_text(site, base, request, owner));
+    }
+
+    /// The text of the line `note_two_homes` prints. `history_piece` is the history's own yes for the holder over the overlap; the piece's
+    /// version id, backing and writer are private to `images/version.rs` (`image_holds_current` walks them), so only its answer is named here.
+    fn two_homes_text(&self, site: &'static str, base: u64, request: (u64, u64), owner: u64) -> String {
+        let l = &self.contents.ledger;
+        let shape = |e: &Entry| format!("{:?} {}x{}x{}lv x{}layers s{} sw{} range={:x?} image={:#x} native_made={} saved_gpu={}",
+            e.format, e.width, e.height, e.levels, e.layers, e.samples, e.sw_mode, e.range, ash::vk::Handle::as_raw(e.image),
+            e.native_made, e.saved_gpu);
+        let asking = self.active.surfaces.get(&base).map_or_else(|| "not_in_store".to_string(), shape);
+        let Some(held) = self.active.surfaces.get(&owner) else {
+            return format!("NFRAME LIVE two_homes {} site={site} ask={base:#x}[{asking}] request={request:x?} holder={owner:#x}[not_in_store]",
+                super::compute::cmd_name(l.cmd));
+        };
+        let (rb, rl) = held.range.unwrap_or((owner, 0));
+        let (a, b) = (request.0.max(rb), request.1.min(rb.saturating_add(rl)));
+        let homes: Vec<_> = l.homes.pieces(a, b).into_iter().take(4).collect();
+        let piece = l.history.image_holds_current(held.image, a, b);
+        format!("NFRAME LIVE two_homes {} site={site} ask={base:#x}[{asking}] request={request:x?} holder={owner:#x}[{}] overlap={a:#x}..{b:#x} \
+            holder_home={homes:x?} stamp={:x?} history_piece={piece} history_versions={}",
+            super::compute::cmd_name(l.cmd), shape(held), l.latest.get(&owner).copied(), l.history.has_image_versions(held.image))
     }
 
     /// The layers of an image over memory the GPU wrote as a buffer that `done` lacks, put in the image's order on the device: one
@@ -2796,6 +2830,13 @@ fn take_pending_write_name(names: &mut BTreeSet<String>) -> bool {
     saved || live
 }
 
+/// Whether the `two_homes` line for `key` may print: not before for the same site, asking base and holder, and fewer than 32 in all.
+fn claim_two_homes_line(seen: &mut Vec<(&'static str, u64, u64)>, key: (&'static str, u64, u64)) -> bool {
+    if seen.len() >= 32 || seen.contains(&key) { return false; }
+    seen.push(key);
+    true
+}
+
 #[cfg(test)]
 mod route_tests {
     use super::*;
@@ -2805,6 +2846,44 @@ mod route_tests {
     use crate::gpu::native_frame::issue::seam::fakes::OneRun;
     use crate::gpu::native_frame::issue::seam::{Arena, BufRef};
     use crate::gpu::native_frame::live::name::DESC_BLOCK_GPU_WRITTEN;
+
+    #[test]
+    fn two_homes_line_is_capped_and_says_who_holds_the_bytes() {
+        use ash::vk::Handle;
+        // The cap: once per (site, asking base, holder), 32 lines in all.
+        let mut seen = Vec::new();
+        assert!(claim_two_homes_line(&mut seen, ("a", 1, 2)));
+        assert!(!claim_two_homes_line(&mut seen, ("a", 1, 2)));
+        assert!(claim_two_homes_line(&mut seen, ("b", 1, 2)));
+        for n in 0..40u64 { claim_two_homes_line(&mut seen, ("c", n, 0)); }
+        assert_eq!(seen.len(), 32);
+        assert!(!claim_two_homes_line(&mut seen, ("d", 99, 99)));
+
+        // A made-up two-homes case: another image holds a completed GPU write over 16 KiB at `other`.
+        const ASK: u64 = 0x1000_0000;
+        let other = 0x2000_0000u64;
+        let mut store = NativeImages::new();
+        let native = NativeLayout::for_game(&SurfaceDesc {
+            sw_mode: 27, format: 56, width: 64, height: 64, levels: 1, slices: 1, linear_pitch: None,
+        }).unwrap();
+        let size = native.slice_size;
+        let mut held = crate::gpu::native_frame::images::tests::refill::entry(other, native, vk::Format::R8G8B8A8_UNORM, Made::Texture, 1, 1);
+        held.image = vk::Image::from_raw(0x2a2);
+        store.contents.ledger.history.fixture_image_write(held.image, other);
+        store.surf_insert(other, held);
+
+        // The answer is yes over the holder's bytes, and the line names the asker, the holder, its format, size, home and the history's yes.
+        assert!(store.two_homes_at("test_site", ASK, other, other + 0x1000));
+        let text = store.two_homes_text("test_site", ASK, (other, other + 0x1000), other);
+        for part in ["NFRAME LIVE two_homes", "site=test_site", "ask=0x10000000[not_in_store]", "holder=0x20000000[R8G8B8A8_UNORM 64x64x1lv",
+            "image=0x2a2", "overlap=0x20000000..0x20001000", "history_piece=true", "history_versions=true"] {
+            assert!(text.contains(part), "{part} missing from {text}");
+        }
+        // Must change nothing: the answer is the same asked again, a request off the holder's bytes is no, and the holder asking for itself is no.
+        assert!(store.two_homes_at("test_site", ASK, other, other + 0x1000));
+        assert!(!store.two_homes_at("test_site", ASK, other + size + 0x1000, other + size + 0x2000));
+        assert!(!store.two_homes_at("test_site", other, other, other + 0x1000));
+    }
 
     /// A run whose bytes a GPU write covers: the read is refused by the given name (the saved host's or the live host's), the device holds the bytes.
     pub(super) struct Pending(pub(super) OneRun, pub(super) &'static str);

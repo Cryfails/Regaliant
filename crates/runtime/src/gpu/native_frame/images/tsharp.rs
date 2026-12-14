@@ -3033,6 +3033,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Ok(None);
         }
         let storage = storage_reads.and_then(|reads| texture_dcc_write_void(&s.t.raw, Some(s)).map(|(first, end)| (reads, first, end)));
+        // A store-only bind can already have deferred its refill to a whole fill. If the proof of that fill expired since, the bind is refused and the debt
+        // kept, before the candidate (which treats a stale span as no fill and would let the bind take the fill away below).
+        if may_clear && let Some((false, first, end)) = storage && matches!(self.refills.meta.find(first, end), metaclear::Found::Whole(_)) {
+            self.refresh_carried_meta();
+            self.stale_held_meta(s.t.base)?;
+            self.stale_carried_meta(first, end)?;
+        }
         if may_clear && storage.is_none_or(|(_, lo, hi)| {
             // The candidate checks the placement before accepting a wider fill.
             matches!(self.refills.meta.find(lo, hi), metaclear::Found::Whole(_))
@@ -3425,6 +3432,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // Metadata a whole proven fill says is uncompressed: the data bytes are plain texels, no start hole (covdesc2t3 R24, `texture_dcc_plain`).
             let dcc_plain = no_data_fill && !deferred_clear && dcc_clear.is_none() && self.texture_dcc_plain(&s);
             let dcc_saved = no_data_fill && !deferred_clear && dcc_clear.is_none() && !dcc_meta_touched && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, view_levels).is_some();
+            // Metadata that nothing of this engine wrote or filled (`NoFill`) and that no GPU command was booked over: the game's own CPU-side bytes, read once
+            // here, when they are one code, give the first contents a fill of that code gives (`cpu_meta_start`). Asked only where every case above took
+            // nothing and the start hole would stay; live engine only (a replay's arena is a save, and it records no booking to prove "no GPU command").
+            let cpu_meta = if s.dcc && no_data_fill && !unbound && !overwrite_volume && !deferred_clear && pending_clear.is_none() && !dcc_plain && !dcc_saved
+                && !gpu_produced(io.arena.save_hole_at(t.base))
+            {
+                self.cpu_meta_start(io.arena, &s)
+            } else {
+                None
+            };
+            let (dcc_clear, dcc_plain) = match cpu_meta {
+                Some(super::planes::DccWordStart::Clear(value)) => (Some(value), false),
+                Some(super::planes::DccWordStart::Plain) => (None, true),
+                None => (dcc_clear, dcc_plain),
+            };
             let start_hole = if overwrite_volume {
                 Some(hole::IMAGE_CONTENTS_UNPROVEN)
             } else if deferred_clear {
@@ -3433,8 +3455,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 (s.dcc && !dcc_saved && !dcc_plain && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC)
             };
             if s.dcc {
-                // The one line of this decision (owner G481, live15 U4): which case gave the texture its first contents. A fill the game issued is
-                // the clear (`GameFill`); with none, the start hole stays and no metadata is made up (`NoFill`, `ProducerBooked`, `FillNotTaken`).
+                // The one line of this decision (live15 U4): which case gave the texture its first contents. A fill the game issued is the clear
+                // (`GameFill`); with none, the game's own metadata bytes when one code fills them (`CpuMetaClear`, `CpuMetaPlain`); else the start hole
+                // stays and no metadata is made up (`NoFill`, `ProducerBooked`, `FillNotTaken`).
                 let start = if unbound {
                     DccStart::StandIn
                 } else if overwrite_volume {
@@ -3443,6 +3466,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     DccStart::GameFillScoped
                 } else if pending_clear.is_some() {
                     DccStart::GameFill
+                } else if let Some(word) = cpu_meta {
+                    match word {
+                        super::planes::DccWordStart::Clear(_) => DccStart::CpuMetaClear,
+                        super::planes::DccWordStart::Plain => DccStart::CpuMetaPlain,
+                    }
                 } else if dcc_plain {
                     DccStart::GameFillPlain
                 } else if dcc_saved {
@@ -3489,6 +3517,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let made = self.create_reshaped(io, plan, unproven);
             self.active.store_only_maker = false;
             made?;
+            if cpu_meta.is_some() {
+                // The image holds the game's own bytes of the metadata, as a taken fill is held: a CPU write over them later drops it (`judge_carried_meta`,
+                // `cpu_marked`), and a GPU writer of them stops this route for the next texture (`touched`).
+                if let Some((lo, hi)) = texture_dcc_meta(&s).ok().and_then(|(lo, size)| Some((lo, lo.checked_add(size)?))) {
+                    self.meta_carry_note(lo, hi);
+                }
+            }
             if let Some(clear) = pending_clear {
                 if deferred_clear {
                     self.clear_texture_dcc(io, t.base, clear, &s)?;
@@ -3765,6 +3800,12 @@ fn store_only_clear_refuses_expiry_between_refill_and_bind() {
     generation.store(2, Relaxed);
     assert!(matches!(images.texture_dcc_bind_clear(&spec, true, Some(false)), Err(why::FILL_STALE)));
     assert!(images.texture_dcc_clear_candidate(&spec).is_none());
+    // The span stays stale after the refusal (nothing took it away), so a read of the held image is refused as well.
+    assert_eq!(images.stale_carried_meta(lo, lo + len), Err(why::FILL_STALE));
+    // Must change nothing: a store that reads (`Some(true)`) and a bind with no storage view keep their answers over the stale span (not this refusal).
+    for reads in [Some(true), None] {
+        assert!(!matches!(images.texture_dcc_bind_clear(&spec, true, reads), Err(why::FILL_STALE)), "{reads:?}: not a store-only bind");
+    }
 }
 
 #[cfg(test)]

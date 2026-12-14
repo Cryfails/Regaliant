@@ -182,6 +182,72 @@ fn same_layout(a: &history::ImageLayout, b: &history::ImageLayout) -> bool {
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// Enter the existing ownership transition only after the caller has
+    /// proved the retained native read against history. A live writer or a
+    /// shadowed candidate still cannot be displaced by this read.
+    pub(in crate::gpu::native_frame::images) fn restore_proven_depth_shape(
+        &mut self, base: u64, ask: AskedShape, image: vk::Image,
+    ) -> Result<(), &'static str> {
+        let (held, parked) = self.reshape_facts(base).ok_or(name::SURFACE_ALIAS)?;
+        let Reshape::Restore(index) = reshape_of(&held, &ask, &parked) else { return Err(name::SURFACE_ALIAS) };
+        if self.contents.parked.get(&base).and_then(|candidates| candidates.get(index))
+            .is_none_or(|candidate| candidate.e.image != image || candidate.shadowed)
+        {
+            return Err(name::SURFACE_ALIAS);
+        }
+        self.reshape(base, &ask)?;
+        Ok(())
+    }
+
+    /// Advance only retained clips whose own producer's CPU window is still
+    /// clean. A touched piece keeps its old cursor and cannot prove a read.
+    pub(in crate::gpu::native_frame::images) fn refresh_parked_depth_sources(
+        &mut self, image: history::ImageId, surface: Surface, view: Span, runs: &[history::Backing],
+    ) -> Result<(), &'static str> {
+        use crate::gpu::native_frame::cpu_writes::{CpuWrites, revalidate_cpu_clip};
+        use history::{Resource, WriteCursor, checked_end};
+        let layout = self.image_content_history().layout(image, surface.aspect)?;
+        let mut updates = Vec::new();
+        let end_layer = view.first.checked_add(view.count).ok_or(name::SURFACE_ALIAS)?;
+        for &run in runs {
+            let bytes = planes::backing_bytes(run);
+            let end = checked_end(bytes)?;
+            self.contents.ledger.history.visit_backed(run, &mut |version| {
+                let Resource::Image { id, surface: source, span } = version.region.resource else { return Ok(()) };
+                let old = version.backing;
+                if id != image || source.image != surface.image || source.aspect != surface.aspect
+                    || span.lo != span.hi || !(view.lo..=view.hi).contains(&span.lo)
+                    || (old.watch, old.mark.map, old.mark.copies) == (run.watch, run.mark.map, run.mark.copies)
+                {
+                    return Ok(());
+                }
+                let source_end = span.first.checked_add(span.count).ok_or(name::SURFACE_ALIAS)?;
+                let producer_end = checked_end(version.region.bytes)?;
+                for layer in view.first.max(span.first)..end_layer.min(source_end) {
+                    let cell = Self::resource_cell_bytes(layout, span.lo, layer)?;
+                    let start = bytes.base.max(cell.base).max(version.region.bytes.base);
+                    let stop = end.min(checked_end(cell)?).min(producer_end);
+                    if start >= stop { continue; }
+                    let bytes = GuestRange { base: start, len: stop - start };
+                    let next = run.clip(bytes)?;
+                    let Ok(proof) = revalidate_cpu_clip(&CpuWrites, WriteCursor { run: old }, bytes) else { continue };
+                    if proof.run.allocation == next.allocation && proof.run.storage == next.storage
+                        && proof.run.mark.map == next.mark.map && proof.run.watch == next.watch
+                    {
+                        let span = Span { first: layer, count: 1, ..span };
+                        let region = history::Region { bytes, resource: Resource::Image { id, surface: source, span }, ..version.region };
+                        updates.push((version.id, region, old, next));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        for (id, region, old, next) in updates {
+            self.refresh_resource_backing(id, region, old, next)?;
+        }
+        Ok(())
+    }
+
     pub(in crate::gpu::native_frame::images) fn check_resource_layout(layout: &history::ImageLayout) -> Result<(), &'static str> {
         history::checked_end(layout.plane)?;
         let first = layout.layout.mips.first().ok_or(name::SURFACE_ALIAS)?;

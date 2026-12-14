@@ -89,6 +89,26 @@ pub(crate) struct VersionedTables {
     sources: HashMap<VersionId, usize>,
 }
 
+/// Immutable key-table bytes selected for one resolver and consumer batch.
+/// Construction pins the referenced slots and sources before recording.
+pub(crate) struct LookupTable {
+    words: Vec<u32>,
+    versions: Vec<TableVersion>,
+    resolver: Operation,
+    consumer: Operation,
+}
+
+impl LookupTable {
+    pub(super) fn words_for(
+        &self, resolver: Operation, consumer: Operation, versions: &[TableVersion],
+    ) -> Result<&[u32], &'static str> {
+        if (self.resolver, self.consumer) != (resolver, consumer) || self.versions != versions {
+            return Err("lookup_table_selection_changed");
+        }
+        Ok(&self.words)
+    }
+}
+
 impl VersionedTables {
     pub(crate) fn new() -> Result<Self, &'static str> {
         let id = NEXT_TABLE.fetch_update(SeqCst, SeqCst, |id| id.checked_add(1))
@@ -181,6 +201,19 @@ impl VersionedTables {
             }
         }
         Ok(words)
+    }
+
+    pub(crate) fn prepare_guarded_lookup(
+        &mut self, inputs: &[(Key, TableVersion)], resolver: Operation, consumer: Operation,
+    ) -> Result<LookupTable, &'static str> {
+        // An existing snapshot can refer to a retired entry. New work must
+        // acquire the current version, even if somebody else still pins it.
+        if inputs.iter().any(|&(key, version)| self.current(key) != Some(version)) {
+            return Err(VERSION_UNAVAILABLE);
+        }
+        let words = self.prepare_lookup(inputs, resolver.batch, consumer.batch)?;
+        let versions = inputs.iter().map(|&(_, version)| version).collect();
+        Ok(LookupTable { words, versions, resolver, consumer })
     }
 
     fn validate_reader(&self, reader: Batch) -> Result<(), &'static str> {
@@ -1996,6 +2029,22 @@ impl Table {
         &mut self, inputs: &[(Key, TableVersion)], resolver: Batch, consumer: Batch,
     ) -> Result<Vec<u32>, &'static str> {
         self.versions.prepare_lookup(inputs, resolver, consumer)
+    }
+
+    pub(crate) fn prepare_guarded_lookup(
+        &mut self, inputs: &[(Key, TableVersion)], resolver: Operation, consumer: Operation,
+    ) -> Result<LookupTable, &'static str> {
+        for &(key, version) in inputs {
+            let entry = self.versions.exact(key, version).ok_or(VERSION_UNAVAILABLE)?;
+            if let EntryProof::View(_) = entry.proof {
+                let slot = Slot { binding: entry.value.binding, index: entry.value.index };
+                let (info, layout) = self.slot_meta.get(&slot).ok_or(VERSION_UNAVAILABLE)?;
+                if entry.value.layout_ok != u32::from(layouts_match(*layout, layout_of(info.image), info.aspect)) {
+                    return Err(VERSION_UNAVAILABLE);
+                }
+            }
+        }
+        self.versions.prepare_guarded_lookup(inputs, resolver, consumer)
     }
 
     fn create() -> Result<Table, String> {

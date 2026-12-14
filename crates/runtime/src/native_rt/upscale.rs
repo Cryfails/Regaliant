@@ -646,7 +646,24 @@ fn make_device_dlss(dir: &std::path::Path, asks: &[::native::gpu::Ask]) -> Resul
     };
     let g = ::native::gpu::Gpu::new_asking(Some(&x), asks);
     sl_messages();
-    let g = g?;
+    // (A device Streamline's additions keep from being made (DLSS Frame Generation's and Reflex's
+    // extensions and queues): made again without them, frame generation off for the session, the
+    // game going on. An RTX 5070 laptop with the driver's own Streamline plugins refused them
+    // with ERROR_INITIALIZATION_FAILED and the game ended at its start, GitHub issue 63.)
+    // (`DS_NATIVE_SIM_SL_DEVICE_FAIL=1`, a test: the first device taken as refused.)
+    let g = if std::env::var("DS_NATIVE_SIM_SL_DEVICE_FAIL").ok().as_deref() == Some("1") {
+        drop(g);
+        Err("ERROR_INITIALIZATION_FAILED (simulated)".to_string())
+    } else {
+        g
+    };
+    let g = match g {
+        Ok(g) => g,
+        Err(e) => {
+            crate::warn!("native upscaler: the device with Streamline's additions was not made ({e}): made without them, DLSS Frame Generation and Reflex unavailable this session");
+            return ::native::gpu::Gpu::new_asking(None, asks);
+        }
+    };
     crate::info!("native upscaler: DLSS's additions to the device {}{}", g.extras_said, if g.extras_on { "; the window's surface and the swapchain through Streamline's proxies" } else { "" });
     SL_DEVICE.store(g.extras_on, Relaxed);
     if g.extras_on {

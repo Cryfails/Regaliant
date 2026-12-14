@@ -71,6 +71,7 @@ struct ResourceView<'a> {
     current: history::Backing,
     target: history::ImageId,
     target_allocation: u64,
+    destination: Option<history::Region>,
     mutable_format: Option<vk::Format>,
     parked: Option<(&'a [history::Backing], Option<&'a dyn history::ContentState>)>,
 }
@@ -102,18 +103,32 @@ impl history::ViewPlanner for ResourceView<'_> {
             Content::Pending { .. } => return Err("resource_view_pending"),
             _ => {}
         }
-        if source.aspect != requested.aspect {
-            if requested.aspect == vk::ImageAspectFlags::COLOR {
-                return Ok(ViewDecision::NewLifetime);
-            }
-            return match self.depth.ok_or("resource_depth_import_unavailable")?
-                .import(held, requested, held.region, access)?
-            {
-                DepthRoute::Sample if id == self.target => Ok(ViewDecision::Compatible),
-                DepthRoute::Sample => Err(name::SURFACE_ALIAS),
-                DepthRoute::Copy => Ok(ViewDecision::NativeCopy),
-                DepthRoute::Render => Ok(ViewDecision::Convert),
+        if requested.aspect != vk::ImageAspectFlags::COLOR {
+            let destination = self.destination.ok_or("resource_depth_destination_unproven")?;
+            let Resource::Image { id: dest_id, surface: dest, span } = destination.resource else {
+                return Err(name::SURFACE_ALIAS);
             };
+            if dest_id != self.target || dest.aspect != requested.aspect || dest.format != requested.format {
+                return Err(name::SURFACE_ALIAS);
+            }
+            let depth = self.depth.ok_or("resource_depth_import_unavailable")?;
+            if let Some((runs, metadata)) = self.parked {
+                if id != self.target || surface.image != dest.image {
+                    return Err(name::SURFACE_ALIAS);
+                }
+                return NativeImages::<NoDiag>::plan_parked_depth_compare(
+                    self.versions, depth, id, dest, span, runs, metadata, access,
+                );
+            }
+            return match depth.import(held, requested, destination, access)? {
+                DepthRoute::Sample if id == self.target && surface.image == dest.image => Ok(ViewDecision::Compatible),
+                DepthRoute::Copy if id != self.target && surface.image != dest.image => Ok(ViewDecision::NativeCopy),
+                DepthRoute::Render if id != self.target && surface.image != dest.image => Ok(ViewDecision::Convert),
+                _ => Err(name::SURFACE_ALIAS),
+            };
+        }
+        if source.aspect != requested.aspect {
+            return Ok(ViewDecision::NewLifetime);
         }
 
         let pair = declared_format_pair(source.format, requested.format, self.mutable_format);
@@ -129,9 +144,6 @@ impl history::ViewPlanner for ResourceView<'_> {
         }
         if source.format == requested.format && same_layout(source, requested) {
             return Ok(ViewDecision::NativeCopy);
-        }
-        if source.aspect != vk::ImageAspectFlags::COLOR {
-            return Err(name::SURFACE_ALIAS);
         }
         let from = super::reshape_colour::byte_form(source, held.content)?;
         let to = super::reshape_colour::byte_form(requested, held.content)?;
@@ -173,7 +185,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn check_resource_layout(layout: &history::ImageLayout) -> Result<(), &'static str> {
         history::checked_end(layout.plane)?;
         let first = layout.layout.mips.first().ok_or(name::SURFACE_ALIAS)?;
-        if layout.aspect.as_raw().count_ones() != 1 || layout.samples == 0 || layout.layers == 0
+        if layout.aspect.as_raw().count_ones() != 1 || layout.samples == 0 || layout.samples > 64 || layout.layers == 0
             || layout.stride < layout.layout.slice_size || layout.layout.slice_size == 0
             || layout.stride.checked_mul(u64::from(layout.layers)).is_none_or(|size| size > layout.plane.len)
             || (layout.extent.width, layout.extent.height) != (first.texel_w, first.texel_h)
@@ -197,10 +209,94 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         requested: &history::ImageLayout,
         mutable_format: Option<vk::Format>,
         parked: Option<(&[history::Backing], Option<&dyn history::ContentState>)>,
+        destination: Option<history::Region>,
         access: history::Access,
     ) -> Result<history::ViewDecision, &'static str> {
-        ResourceView { versions, depth, current, target, target_allocation, mutable_format, parked }
+        ResourceView { versions, depth, current, target, target_allocation, destination, mutable_format, parked }
             .view(held, requested, access)
+    }
+
+    /// Decide after the draw has proved its output coverage, before asking for any
+    /// old contents. H supplies the overlapping incarnation. The binding is
+    /// staged. Publish its producer and overlap cuts in the same transaction.
+    pub(in crate::gpu::native_frame) fn plan_color_replacement(
+        versions: &dyn history::ResourceHistory,
+        previous: history::ImageId,
+        write: &history::WriteDeclaration,
+    ) -> Result<history::ViewDecision, &'static str> {
+        use history::{Coverage, Resource, ViewDecision};
+        write.validate()?;
+        let Resource::Image { id, surface, span } = write.reach.resource else {
+            return Err(name::SURFACE_ALIAS);
+        };
+        let requested = versions.layout(id, surface.aspect)?;
+        Self::check_resource_layout(requested)?;
+        if write.usage != Use::Color || requested.aspect != vk::ImageAspectFlags::COLOR
+            || surface.aspect != requested.aspect || surface.format != requested.format
+            || span.base != requested.plane.base
+        {
+            return Err(name::SURFACE_ALIAS);
+        }
+        let layers = span.first.checked_add(span.count).filter(|&end| end <= requested.layers)
+            .ok_or(name::SURFACE_ALIAS)?;
+        let mip = requested.layout.mips.get(span.lo as usize).ok_or(name::SURFACE_ALIAS)?;
+        let extent = (mip.texel_w, mip.texel_h);
+        let whole = (0, 0, extent.0, extent.1);
+        let samples = u64::MAX >> (64 - requested.samples);
+        let first = Self::resource_cell_bytes(requested, span.lo, span.first)?;
+        let last = Self::resource_cell_bytes(requested, span.lo, layers - 1)?;
+        // A single declaration may only cover multiple contiguous layer cells.
+        if write.reach.bytes.base != first.base
+            || history::checked_end(write.reach.bytes)? != history::checked_end(last)?
+            || (span.count > 1 && first.len != requested.stride)
+            || write.reach.z.is_some()
+            || write.reach.rect.is_some_and(|rect| rect.2 > extent.0 || rect.3 > extent.1)
+            || write.reach.samples.is_some_and(|mask| mask & !samples != 0)
+        {
+            return Err(name::SURFACE_ALIAS);
+        }
+        if id == previous {
+            // The usual load checks apply against this incarnation's contents.
+            return Ok(ViewDecision::Compatible);
+        }
+        if write.load != Coverage::None
+            || write.reach.rect.is_some_and(|rect| rect != whole)
+            || write.reach.samples.is_some_and(|mask| mask != samples)
+            || (write.overwrite != Coverage::Whole && write.overwrite != (Coverage::Texels { rect: whole, extent }))
+        {
+            return Err("color_attachment_load_unproven");
+        }
+        Ok(ViewDecision::NewLifetime)
+    }
+
+    /// Byte bounds of one native 2D cell. A shared mip tail stays shared,
+    /// while history still distinguishes its logical levels.
+    pub(in crate::gpu::native_frame::images) fn resource_cell_bytes(
+        layout: &history::ImageLayout, level: u32, layer: u32,
+    ) -> Result<GuestRange, &'static str> {
+        let bad = name::SURFACE_ALIAS;
+        if layer >= layout.layers || layout.extent.depth != 1 || layout.layout.thick.is_some() {
+            return Err(bad);
+        }
+        let (offset, len) = match layout.layout.msaa.as_ref() {
+            None if layout.samples == 1 => layout.layout.level_bytes(level).ok_or(bad)?,
+            Some(msaa) if level == 0 && msaa.frags == layout.samples => {
+                let len = if layout.aspect == vk::ImageAspectFlags::COLOR { layout.stride } else { layout.layout.slice_size };
+                (0, len)
+            }
+            _ => return Err(bad),
+        };
+        if offset.checked_add(len).is_none_or(|end| end > layout.stride) {
+            return Err(bad);
+        }
+        let base = layout.stride.checked_mul(u64::from(layer))
+            .and_then(|delta| delta.checked_add(offset))
+            .and_then(|delta| layout.plane.base.checked_add(delta)).ok_or(bad)?;
+        let bytes = GuestRange { base, len };
+        if history::checked_end(bytes)? > history::checked_end(layout.plane)? {
+            return Err(bad);
+        }
+        Ok(bytes)
     }
 }
 

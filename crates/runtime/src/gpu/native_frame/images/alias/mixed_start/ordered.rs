@@ -27,6 +27,15 @@ enum Proof {
 /// The census name of an ordered refill planned and run with a missing receipt (`record_ordered_alias_refill`, G487 carry): `stand_in:ordered_alias_owed`.
 pub const ORDERED_ALIAS_OWED: &str = "ordered_alias_owed";
 
+/// The census name of an ordered refill whose cells, in part or whole, were made from the memory after the holders of their bytes were written back
+/// (`record_ordered_alias_refill`, G487 carry, unit N2b): a piece whose home kind or receipts the copy route does not serve (a level above 0, an unknown or
+/// whole-surface home, a stencil home, two writes no order is known between), `stand_in:ordered_alias_writeback_owed`.
+pub const ORDERED_ALIAS_WRITEBACK_OWED: &str = "ordered_alias_writeback_owed";
+
+/// The census name of an ordered refill planned or run with a fact of the target image, or a pin of a mapping or an image identity, not asked
+/// (`record_ordered_alias_refill`, G487 carry, unit N2b): `stand_in:ordered_alias_state_owed`.
+pub const ORDERED_ALIAS_STATE_OWED: &str = "ordered_alias_state_owed";
+
 // A live import can be writable by the CPU. In that case we may not
 // materialize a constant from the old command. Copy the current bytes
 // only when their exact dispatch, binding and GPU order are still known.
@@ -59,6 +68,10 @@ pub(in crate::gpu::native_frame::images) struct OrderedAliasTransfer {
     carried: bool,
     // The target image's base, for that count.
     target: u64,
+    // G487 carry (unit N2b): the holders' ranges written back to the arena before the transfer reads it, oldest write first (`carry_holders`). Empty without carry.
+    writebacks: Vec<GuestRange>,
+    // G487 carry (unit N2b): a fact of the target image or a pin was not asked (counted `ORDERED_ALIAS_STATE_OWED`).
+    state_owed: bool,
 }
 
 // A PRT cell can take an ordered copy only while all bytes remain
@@ -106,6 +119,7 @@ impl OrderedAliasTransfer {
     }
 }
 
+#[derive(Clone)]
 struct Source<'a> {
     image: vk::Image,
     layout: &'a NativeLayout,
@@ -369,13 +383,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         caps: TransferCaps,
     ) -> Option<OrderedAliasTransfer> {
         let mut probe = RefillProbe::select(self, base, cells.len());
-        if !self.retirement.live_retire || cells.is_empty() || self.contents.ledger.homes.unplaced != 0 {
+        if !self.retirement.live_retire || cells.is_empty() {
             return None;
+        }
+        // G487 carry (unit N2b): a write the home table could not place (`unplaced`) leaves the table short, not the memory wrong: the holders are written back
+        // by the layers they hold (`carry_holders`), so the plan goes on and is counted. Strict and replays stop as before.
+        let carry = self.carrying();
+        let mut state_owed = false;
+        if self.contents.ledger.homes.unplaced != 0 {
+            if !carry {
+                return None;
+            }
+            state_owed = true;
         }
         // G487 carry (live): a piece whose receipt is missing is not a reason to stop. The source cell's image is the newest home by the homes table,
         // an arena piece is the memory's, and both are copied as they stand in queue order (the recorder orders each copy after the writes before it);
         // the refill is counted (`ORDERED_ALIAS_OWED`). Strict, replays and every other store keep the receipts as the only route.
-        let carry = self.carrying();
         let mut carried = false;
         RefillProbe::at(&mut probe, "epoch");
         let epoch = arena.clip_epoch()?;
@@ -393,22 +416,31 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // surface's data bytes are texels only where its metadata is current and plain (`meta_plain_of`, the refill gate's own
         // test): the fill words and source texels below are then composed as the plain bytes they are. A source passes the same test.
         RefillProbe::at(&mut probe, "target_compressed");
+        // G487 carry (unit N2b): the target's cells are rewritten whole from the memory, so its own compression state and the facts that prove its old
+        // contents (`stale`, `incomplete`, `prior_shape_wrote`, carried and deferred writers, an owed-every-cell record) are not asked: counted, not refused.
         if dst.compressed() && !self.meta_plain_of(base, dst) {
-            return None;
+            if !carry {
+                return None;
+            }
+            state_owed = true;
         }
         RefillProbe::at(&mut probe, "target_debt");
         let rec = self.alias_record(base)?;
         RefillProbe::at(&mut probe, "target_state");
+        if dst.image == vk::Image::null() || (rec.alias.is_empty() && !(carry && rec.owes_every_cell())) {
+            return None;
+        }
         if dst.stale
             || dst.incomplete
             || dst.prior_shape_wrote
             || rec.owes_every_cell()
-            || rec.alias.is_empty()
-            || dst.image == vk::Image::null()
             || !dst.carried.is_empty()
             || !dst.deferred.is_empty()
         {
-            return None;
+            if !carry {
+                return None;
+            }
+            state_owed = true;
         }
 
         RefillProbe::at(&mut probe, "target_range");
@@ -418,23 +450,31 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return None;
         }
         let dense = if let Some(d) = dst.dense.as_ref() {
-            RefillProbe::at(&mut probe, "target_dense_shape");
-            if d.base != base || d.slice != layout.slice_size || d.layers != dst.layers
-                || d.view.is_some() || d.lo != 0 || d.hi != d.slice || d.mips != (0..layout.mips.len())
-                || d.depth_runs.is_some() || dst.depth_layout.is_some()
-            {
-                return None;
-            }
-            RefillProbe::at(&mut probe, "target_dense_mapping");
-            let check = MapPin {
-                whole: GuestRange { base, len: dst_len },
-                generation: epoch.1,
-                pending: self.sparse.pending.as_ref()?.clone(),
+            // G487 carry (unit N2b): a dense target whose bytes are not all mapped, or whose shape the pin does not take, is made without the pin; counted.
+            let pin = 'dense: {
+                RefillProbe::at(&mut probe, "target_dense_shape");
+                if d.base != base || d.slice != layout.slice_size || d.layers != dst.layers
+                    || d.view.is_some() || d.lo != 0 || d.hi != d.slice || d.mips != (0..layout.mips.len())
+                    || d.depth_runs.is_some() || dst.depth_layout.is_some()
+                {
+                    break 'dense None;
+                }
+                RefillProbe::at(&mut probe, "target_dense_mapping");
+                let Some(pending) = self.sparse.pending.as_ref() else { break 'dense None };
+                let check = MapPin { whole: GuestRange { base, len: dst_len }, generation: epoch.1, pending: pending.clone() };
+                if !d.spans.is_empty() || !check.current(arena, epoch.1) {
+                    break 'dense None;
+                }
+                Some(check)
             };
-            if !d.spans.is_empty() || !check.current(arena, epoch.1) {
-                return None;
+            match pin {
+                Some(check) => Some(check),
+                None if carry => {
+                    state_owed = true;
+                    None
+                }
+                None => return None,
             }
-            Some(check)
         } else {
             None
         };
@@ -450,12 +490,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut proofs = Vec::new();
         let mut pins = Vec::new();
         let mut plain = Vec::new();
-        let mut sources = BTreeMap::new();
+        let mut sources: BTreeMap<(u64, u32), Source> = BTreeMap::new();
         let mut target = Vec::new();
         let mut fills = Vec::new();
         let mut reads = Vec::new();
         let mut scratch_base = u64::MAX;
         let mut scratch_end = 0;
+        let mut holders: Vec<(u64, GuestRange)> = Vec::new();
         for c in cells {
             let key = (c.level, c.layer);
             if let Some(probe) = &mut probe {
@@ -465,7 +506,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 probe.cursor = None;
                 probe.piece = None;
             }
-            if c.layer >= dst.layers || !rec.cells.contains(&key) {
+            if c.layer >= dst.layers || (!rec.cells.contains(&key) && !(carry && rec.owes_every_cell())) {
                 return None;
             }
             let layer_base = base.checked_add(u64::from(c.layer).checked_mul(layout.slice_size)?)?;
@@ -486,261 +527,302 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 || mip.tail.is_some()
                 || mip.texel_w != mip.width
                 || mip.texel_h != mip.height
-                || self.refills.voided.overlaps(lo, hi)
-                || ledger.pending_color_store((base, c.level, c.layer))
                 || in_device_runs(&dst.device_value, c.layer)
             {
                 return None;
+            }
+            // G487 carry (unit N2b): bytes a skipped writer voided, and a colour store of the target cell not yet published, are the game's own memory and
+            // the queue order of the recorder; counted.
+            if self.refills.voided.overlaps(lo, hi) || ledger.pending_color_store((base, c.level, c.layer)) {
+                if !carry {
+                    return None;
+                }
+                state_owed = true;
             }
             let range = GuestRange { base: lo, len: hi - lo };
             if dst.sparse.is_some() {
                 match self.pin_ordered_cell(arena, dst, base, key, range, epoch.1) {
                     Ok(pin) => pins.push(pin),
-                    Err(why) => { RefillProbe::at(&mut probe, why); return None; }
+                    Err(why) => {
+                        RefillProbe::at(&mut probe, why);
+                        if !carry {
+                            return None;
+                        }
+                        state_owed = true;
+                    }
                 }
             }
             RefillProbe::at(&mut probe, "target_backing");
-            if arena.non_resident(range)
-                || (arena.prt_region(range) && dense.is_none() && dst.sparse.is_none())
-                || arena.unordered_sparse_map(range, false)
-                || arena.save_hole(range).is_some()
-                || !self.alias_transfer_aux_clear(range)
-            {
+            if arena.non_resident(range) || arena.save_hole(range).is_some() || !self.alias_transfer_aux_clear(range) {
                 return None;
             }
-            let mut cursor = lo;
-            let target_cell = BTreeSet::from([key]);
-            for (a, b, home, home_stamp) in ledger.homes.pieces(lo, hi) {
-                // Every byte needs a current home, including source padding
-                // that aliases destination texels. Bound private scatter work.
-                if let Some(probe) = &mut probe {
-                    probe.phase = "home_coverage";
-                    probe.cursor = Some(cursor);
-                    probe.piece = Some((a, b, home, home_stamp));
-                }
-                if (mixed && proofs.len() >= CELL_LIMIT) || a != cursor || b <= a || home_stamp == 0 {
+            // A mapping no pin proves: the memory is the game's as it is mapped now (the pins' own refusal names stay the strict answer).
+            if (arena.prt_region(range) && dense.is_none() && dst.sparse.is_none()) || arena.unordered_sparse_map(range, false) {
+                if !carry {
                     return None;
                 }
-                let range = GuestRange { base: a, len: b - a };
-                // A held image layer written after this piece's home reached these bytes, yet the table never got that write
-                // (pm11si gfx#2064: the R32 layer 0x10cbb00000 written at 0x19b under the fill f9). Over an arena piece the
-                // receipted arena bytes seed the piece, padding included, and the layer's texels are scattered over them. Over
-                // another image's cell the two scatters would have no order: refused. A layer that cannot be read stops the plan.
-                RefillProbe::at(&mut probe, "unhomed_newer");
-                let unhomed = self.unhomed_newer(&near, (a, b), home_stamp)?;
-                match home {
-                    Home::Arena => for &(w, y, window, stamp) in &unhomed {
-                        RefillProbe::at(&mut probe, "unhomed_newer_source");
-                        if mixed && proofs.len() + newer.len() >= CELL_LIMIT {
-                            return None;
-                        }
-                        let source = self.active.surfaces.get(&w)?;
-                        let slice = source.ordered_source_shape(w, y)?;
-                        let key = (w, 0, y);
-                        if source.image == vk::Image::null()
-                            || source.stale
-                            || source.incomplete
-                            || source.prior_shape_wrote
-                            || window.0 < slice.base
-                            || window.1 > slice.base.checked_add(slice.len)?
-                            || !ledger.recorded.contains(&key)
-                            || !ledger.cover_full(&key)
-                            || ledger.dropped.contains(&key)
-                            || ledger.refused.contains(&key)
-                            || ledger.pending_color_store(key)
-                        {
-                            return None;
-                        }
-                        if source.compressed() {
-                            if source.aspect != vk::ImageAspectFlags::COLOR || !self.meta_plain_of(w, source) {
+                state_owed = true;
+            }
+            // G487 carry (unit N2b): every piece of the cell is tried by the receipts and copies below (`walk`). Where one cannot be (a home kind the copy has no
+            // route for: a level above 0, an unknown or whole-surface home, a stencil home; two writes no order is known between; a source whose state or
+            // pins are not proven), what the walk added is taken back and the whole cell is made the way a PC engine reads memory: the holders of its bytes are
+            // written back to the arena, oldest write first (`carry_holders`), and the cell reads the arena. Strict and replays stop at the first piece as before.
+            let mark = carry.then(|| (proofs.len(), reads.len(), fills.len(), newer.len(), plain.len(), pins.len(), sources.clone(), scratch_base, carried));
+            let walked: Option<()> = (|| -> Option<()> {
+                let mut cursor = lo;
+                let target_cell = BTreeSet::from([key]);
+                for (a, b, home, home_stamp) in ledger.homes.pieces(lo, hi) {
+                    // Every byte needs a current home, including source padding
+                    // that aliases destination texels. Bound private scatter work.
+                    if let Some(probe) = &mut probe {
+                        probe.phase = "home_coverage";
+                        probe.cursor = Some(cursor);
+                        probe.piece = Some((a, b, home, home_stamp));
+                    }
+                    if (mixed && proofs.len() >= CELL_LIMIT) || a != cursor || b <= a || home_stamp == 0 {
+                        return None;
+                    }
+                    let range = GuestRange { base: a, len: b - a };
+                    // A held image layer written after this piece's home reached these bytes, yet the table never got that write
+                    // (pm11si gfx#2064: the R32 layer 0x10cbb00000 written at 0x19b under the fill f9). Over an arena piece the
+                    // receipted arena bytes seed the piece, padding included, and the layer's texels are scattered over them. Over
+                    // another image's cell the two scatters would have no order: refused. A layer that cannot be read stops the plan.
+                    RefillProbe::at(&mut probe, "unhomed_newer");
+                    let unhomed = self.unhomed_newer(&near, (a, b), home_stamp)?;
+                    match home {
+                        Home::Arena => for &(w, y, window, stamp) in &unhomed {
+                            RefillProbe::at(&mut probe, "unhomed_newer_source");
+                            if mixed && proofs.len() + newer.len() >= CELL_LIMIT {
                                 return None;
                             }
-                            if !plain.contains(&(w, source.image)) {
-                                plain.push((w, source.image));
+                            let source = self.active.surfaces.get(&w)?;
+                            let slice = source.ordered_source_shape(w, y)?;
+                            let key = (w, 0, y);
+                            if source.image == vk::Image::null()
+                                || source.stale
+                                || source.incomplete
+                                || source.prior_shape_wrote
+                                || window.0 < slice.base
+                                || window.1 > slice.base.checked_add(slice.len)?
+                                || !ledger.recorded.contains(&key)
+                                || !ledger.cover_full(&key)
+                                || ledger.dropped.contains(&key)
+                                || ledger.refused.contains(&key)
+                                || ledger.pending_color_store(key)
+                            {
+                                return None;
+                            }
+                            if source.compressed() {
+                                if source.aspect != vk::ImageAspectFlags::COLOR || !self.meta_plain_of(w, source) {
+                                    return None;
+                                }
+                                if !plain.contains(&(w, source.image)) {
+                                    plain.push((w, source.image));
+                                }
+                            }
+                            if (source.sparse.is_some() || source.dense.is_some()) && !sources.contains_key(&(w, y)) {
+                                match self.pin_ordered_cell(arena, source, w, (0, y), slice, epoch.1) {
+                                    Ok(pin) => pins.push(pin),
+                                    Err(why) => { RefillProbe::at(&mut probe, why); return None; }
+                                }
+                            }
+                            let source_layout = source.layout.as_ref().ok()?;
+                            if !self.ordered_creation_piece(base, dst, caps, w, source, y, window, &target_cell) {
+                                return None;
+                            }
+                            sources
+                                .entry((w, y))
+                                .or_insert_with(|| Source { image: source.image, layout: source_layout, base: slice.base, windows: Vec::new() })
+                                .windows
+                                .push(window);
+                            scratch_base = scratch_base.min(slice.base);
+                            newer.push((w, y, source.image, stamp));
+                        },
+                        Home::Cell { base: writer, .. } => {
+                            if unhomed.iter().any(|n| n.0 != writer) {
+                                RefillProbe::at(&mut probe, "cell_newer_writer");
+                                return None;
                             }
                         }
-                        if (source.sparse.is_some() || source.dense.is_some()) && !sources.contains_key(&(w, y)) {
-                            match self.pin_ordered_cell(arena, source, w, (0, y), slice, epoch.1) {
-                                Ok(pin) => pins.push(pin),
-                                Err(why) => { RefillProbe::at(&mut probe, why); return None; }
-                            }
-                        }
-                        let source_layout = source.layout.as_ref().ok()?;
-                        if !self.ordered_creation_piece(base, dst, caps, w, source, y, window, &target_cell) {
-                            return None;
-                        }
-                        sources
-                            .entry((w, y))
-                            .or_insert_with(|| Source { image: source.image, layout: source_layout, base: slice.base, windows: Vec::new() })
-                            .windows
-                            .push(window);
-                        scratch_base = scratch_base.min(slice.base);
-                        newer.push((w, y, source.image, stamp));
-                    },
-                    Home::Cell { base: writer, .. } => {
-                        if unhomed.iter().any(|n| n.0 != writer) {
-                            RefillProbe::at(&mut probe, "cell_newer_writer");
-                            return None;
-                        }
+                        _ => {}
                     }
-                    _ => {}
+                    if let Some(probe) = &mut probe {
+                        probe.phase = match home {
+                            Home::Arena => "arena_alignment",
+                            Home::Cell { level: 0, .. } => "cell_source_entry",
+                            _ => "unsupported_home",
+                        };
+                    }
+                    let proof = match home {
+                        Home::Arena => {
+                            // The receipt records a constant GPU fill. Replay the
+                            // same word in private scratch without reading backing.
+                            if (a | b) & 3 != 0 {
+                                return None;
+                            }
+                            RefillProbe::at(&mut probe, "arena_word_receipt");
+                            if let Some(word) = arena.ordered_arena_word(range, home_stamp) {
+                                fills.push((a, b - a, word));
+                                Proof::Fill { range, home_stamp, word }
+                            } else {
+                                RefillProbe::at(&mut probe, "arena_backing");
+                                let fill = self.guest_reads.homes.lock().recorded_fill(home_stamp);
+                                let backed = fill
+                                    .filter(|fill| home_stamp > fill.point.start.before && proofs.len() < CELL_LIMIT)
+                                    .and_then(|fill| Some((fill_buffer(arena, range, fill)?, fill)));
+                                match backed {
+                                    Some((buf, fill)) => {
+                                        reads.push((a, buf));
+                                        Proof::Backing { range, recorded: Box::new(fill) }
+                                    }
+                                    // G487 carry: no receipt orders the arena's bytes here, so they are copied as the arena holds them.
+                                    None if carry && proofs.len() < CELL_LIMIT => {
+                                        let buf = arena.locate(range).ok().filter(|b| (b.offset | b.len) & 3 == 0)?;
+                                        carried = true;
+                                        reads.push((a, buf));
+                                        Proof::Located { range, buf }
+                                    }
+                                    None => return None,
+                                }
+                            }
+                        }
+                        Home::Cell { base: writer, level: 0, layer } => {
+                            let source = self.active.surfaces.get(&writer)?;
+                            RefillProbe::at(&mut probe, "cell_source_layout");
+                            let slice = source.ordered_source_shape(writer, layer)?;
+                            // A compressed source's data bytes are its texels only while its metadata is
+                            // current and plain, the target's own test. The receipt is colour only. The
+                            // plan pins the state and recording checks it again.
+                            RefillProbe::at(&mut probe, "cell_source_compressed");
+                            if source.compressed() {
+                                if source.aspect != vk::ImageAspectFlags::COLOR || !self.meta_plain_of(writer, source) {
+                                    return None;
+                                }
+                                if !plain.contains(&(writer, source.image)) {
+                                    plain.push((writer, source.image));
+                                }
+                            }
+                            if (source.sparse.is_some() || source.dense.is_some()) && !sources.contains_key(&(writer, layer)) {
+                                match self.pin_ordered_cell(arena, source, writer, (0, layer), slice, epoch.1) {
+                                    Ok(pin) => pins.push(pin),
+                                    Err(why) => { RefillProbe::at(&mut probe, why); return None; }
+                                }
+                            }
+                            let source_layout = source.layout.as_ref().ok()?;
+                            let source_key = (writer, 0, layer);
+                            RefillProbe::at(&mut probe, "cell_source_stamp");
+                            let layer_stamp = ledger.latest_layer.get(&(writer, layer)).copied()?;
+                            RefillProbe::at(&mut probe, "cell_alias_debt");
+                            let debt = rec.alias.get(rec.alias.partition_point(|s| s.1 <= a))?;
+                            RefillProbe::at(&mut probe, "cell_source_state");
+                            if writer == base
+                                || source.image == dst.image
+                                || source.image == vk::Image::null()
+                                || source.stale
+                                || source.incomplete
+                                || source.prior_shape_wrote
+                                || a < slice.base
+                                || b > slice.base.checked_add(slice.len)?
+                                || debt.0 > a
+                                || debt.1 < b
+                                || debt.2 != writer
+                                || layer_stamp < home_stamp
+                                || !ledger.recorded.contains(&source_key)
+                                || !ledger.cover_full(&source_key)
+                                || ledger.dropped.contains(&source_key)
+                                || ledger.refused.contains(&source_key)
+                                || ledger.pending_color_store(source_key)
+                            {
+                                return None;
+                            }
+                            RefillProbe::at(&mut probe, "cell_transfer_legality");
+                            if !self.ordered_creation_piece(base, dst, caps, writer, source, layer, (a, b), &target_cell) {
+                                return None;
+                            }
+                            RefillProbe::at(&mut probe, "cell_occupied_bytes");
+                            if occupied_clip(source_layout, layer, a - slice.base, b - slice.base).is_none() {
+                                // Bytes the source layout skips still hold the arena write kept under the cell.
+                                RefillProbe::at(&mut probe, "cell_source_padding");
+                                match self.ordered_source_padding(arena, source_layout, layer, slice, (a, b), home_stamp) {
+                                    Some(padding) => {
+                                        if proofs.len() + padding.proofs.len() >= CELL_LIMIT {
+                                            return None;
+                                        }
+                                        reads.extend(padding.reads);
+                                        proofs.extend(padding.proofs);
+                                    }
+                                    // G487 carry: the bytes the source layout skips are the memory's. The clip is seeded from the arena as it holds
+                                    // it and the cell's texels are scattered over it, so only those bytes are the image's.
+                                    None if carry && proofs.len() < CELL_LIMIT => {
+                                        let clip = GuestRange { base: a, len: b - a };
+                                        let buf = arena.locate(clip).ok().filter(|r| (r.offset | r.len) & 3 == 0)?;
+                                        carried = true;
+                                        reads.push((a, buf));
+                                        proofs.push(Proof::Located { range: clip, buf });
+                                    }
+                                    None => return None,
+                                }
+                            }
+                            RefillProbe::at(&mut probe, "cell_ordered_receipt");
+                            let receipted = arena.ordered_cell_clip(range, source.image, layer_stamp, home_stamp);
+                            if !receipted && !carry {
+                                if probe.is_some() {
+                                    self.trace_home_conflict("ordered_cell_receipt", Some(base), (a, b), writer,
+                                        (slice.base, slice.base + slice.len), Some(layer), Some(layer_stamp));
+                                }
+                                return None;
+                            }
+                            sources
+                                .entry((writer, layer))
+                                .or_insert_with(|| Source {
+                                    image: source.image,
+                                    layout: source_layout,
+                                    base: slice.base,
+                                    windows: Vec::new(),
+                                })
+                                .windows
+                                .push((a, b));
+                            scratch_base = scratch_base.min(slice.base);
+                            if receipted {
+                                Proof::Cell { range, image: source.image, layer_stamp, home_stamp }
+                            } else {
+                                carried = true;
+                                Proof::Carried
+                            }
+                        }
+                        _ => return None,
+                    };
+                    proofs.push(proof);
+                    cursor = b;
                 }
                 if let Some(probe) = &mut probe {
-                    probe.phase = match home {
-                        Home::Arena => "arena_alignment",
-                        Home::Cell { level: 0, .. } => "cell_source_entry",
-                        _ => "unsupported_home",
-                    };
+                    probe.phase = "home_tail";
+                    probe.cursor = Some(cursor);
+                    probe.piece = None;
                 }
-                let proof = match home {
-                    Home::Arena => {
-                        // The receipt records a constant GPU fill. Replay the
-                        // same word in private scratch without reading backing.
-                        if (a | b) & 3 != 0 {
-                            return None;
-                        }
-                        RefillProbe::at(&mut probe, "arena_word_receipt");
-                        if let Some(word) = arena.ordered_arena_word(range, home_stamp) {
-                            fills.push((a, b - a, word));
-                            Proof::Fill { range, home_stamp, word }
-                        } else {
-                            RefillProbe::at(&mut probe, "arena_backing");
-                            let fill = self.guest_reads.homes.lock().recorded_fill(home_stamp);
-                            let backed = fill
-                                .filter(|fill| home_stamp > fill.point.start.before && proofs.len() < CELL_LIMIT)
-                                .and_then(|fill| Some((fill_buffer(arena, range, fill)?, fill)));
-                            match backed {
-                                Some((buf, fill)) => {
-                                    reads.push((a, buf));
-                                    Proof::Backing { range, recorded: Box::new(fill) }
-                                }
-                                // G487 carry: no receipt orders the arena's bytes here, so they are copied as the arena holds them.
-                                None if carry && proofs.len() < CELL_LIMIT => {
-                                    let buf = arena.locate(range).ok().filter(|b| (b.offset | b.len) & 3 == 0)?;
-                                    carried = true;
-                                    reads.push((a, buf));
-                                    Proof::Located { range, buf }
-                                }
-                                None => return None,
-                            }
-                        }
-                    }
-                    Home::Cell { base: writer, level: 0, layer } => {
-                        let source = self.active.surfaces.get(&writer)?;
-                        RefillProbe::at(&mut probe, "cell_source_layout");
-                        let slice = source.ordered_source_shape(writer, layer)?;
-                        // A compressed source's data bytes are its texels only while its metadata is
-                        // current and plain, the target's own test. The receipt is colour only. The
-                        // plan pins the state and recording checks it again.
-                        RefillProbe::at(&mut probe, "cell_source_compressed");
-                        if source.compressed() {
-                            if source.aspect != vk::ImageAspectFlags::COLOR || !self.meta_plain_of(writer, source) {
-                                return None;
-                            }
-                            if !plain.contains(&(writer, source.image)) {
-                                plain.push((writer, source.image));
-                            }
-                        }
-                        if (source.sparse.is_some() || source.dense.is_some()) && !sources.contains_key(&(writer, layer)) {
-                            match self.pin_ordered_cell(arena, source, writer, (0, layer), slice, epoch.1) {
-                                Ok(pin) => pins.push(pin),
-                                Err(why) => { RefillProbe::at(&mut probe, why); return None; }
-                            }
-                        }
-                        let source_layout = source.layout.as_ref().ok()?;
-                        let source_key = (writer, 0, layer);
-                        RefillProbe::at(&mut probe, "cell_source_stamp");
-                        let layer_stamp = ledger.latest_layer.get(&(writer, layer)).copied()?;
-                        RefillProbe::at(&mut probe, "cell_alias_debt");
-                        let debt = rec.alias.get(rec.alias.partition_point(|s| s.1 <= a))?;
-                        RefillProbe::at(&mut probe, "cell_source_state");
-                        if writer == base
-                            || source.image == dst.image
-                            || source.image == vk::Image::null()
-                            || source.stale
-                            || source.incomplete
-                            || source.prior_shape_wrote
-                            || a < slice.base
-                            || b > slice.base.checked_add(slice.len)?
-                            || debt.0 > a
-                            || debt.1 < b
-                            || debt.2 != writer
-                            || layer_stamp < home_stamp
-                            || !ledger.recorded.contains(&source_key)
-                            || !ledger.cover_full(&source_key)
-                            || ledger.dropped.contains(&source_key)
-                            || ledger.refused.contains(&source_key)
-                            || ledger.pending_color_store(source_key)
-                        {
-                            return None;
-                        }
-                        RefillProbe::at(&mut probe, "cell_transfer_legality");
-                        if !self.ordered_creation_piece(base, dst, caps, writer, source, layer, (a, b), &target_cell) {
-                            return None;
-                        }
-                        RefillProbe::at(&mut probe, "cell_occupied_bytes");
-                        if occupied_clip(source_layout, layer, a - slice.base, b - slice.base).is_none() {
-                            // Bytes the source layout skips still hold the arena write kept under the cell.
-                            RefillProbe::at(&mut probe, "cell_source_padding");
-                            match self.ordered_source_padding(arena, source_layout, layer, slice, (a, b), home_stamp) {
-                                Some(padding) => {
-                                    if proofs.len() + padding.proofs.len() >= CELL_LIMIT {
-                                        return None;
-                                    }
-                                    reads.extend(padding.reads);
-                                    proofs.extend(padding.proofs);
-                                }
-                                // G487 carry: the bytes the source layout skips are the memory's. The clip is seeded from the arena as it holds
-                                // it and the cell's texels are scattered over it, so only those bytes are the image's.
-                                None if carry && proofs.len() < CELL_LIMIT => {
-                                    let clip = GuestRange { base: a, len: b - a };
-                                    let buf = arena.locate(clip).ok().filter(|r| (r.offset | r.len) & 3 == 0)?;
-                                    carried = true;
-                                    reads.push((a, buf));
-                                    proofs.push(Proof::Located { range: clip, buf });
-                                }
-                                None => return None,
-                            }
-                        }
-                        RefillProbe::at(&mut probe, "cell_ordered_receipt");
-                        let receipted = arena.ordered_cell_clip(range, source.image, layer_stamp, home_stamp);
-                        if !receipted && !carry {
-                            if probe.is_some() {
-                                self.trace_home_conflict("ordered_cell_receipt", Some(base), (a, b), writer,
-                                    (slice.base, slice.base + slice.len), Some(layer), Some(layer_stamp));
-                            }
-                            return None;
-                        }
-                        sources
-                            .entry((writer, layer))
-                            .or_insert_with(|| Source {
-                                image: source.image,
-                                layout: source_layout,
-                                base: slice.base,
-                                windows: Vec::new(),
-                            })
-                            .windows
-                            .push((a, b));
-                        scratch_base = scratch_base.min(slice.base);
-                        if receipted {
-                            Proof::Cell { range, image: source.image, layer_stamp, home_stamp }
-                        } else {
-                            carried = true;
-                            Proof::Carried
-                        }
-                    }
-                    _ => return None,
-                };
-                proofs.push(proof);
-                cursor = b;
-            }
-            if let Some(probe) = &mut probe {
-                probe.phase = "home_tail";
-                probe.cursor = Some(cursor);
-                probe.piece = None;
-            }
-            if cursor != hi {
-                return None;
+                if cursor != hi {
+                    return None;
+                }
+                Some(())
+            })();
+            if walked.is_none() {
+                let (np, nr, nf, nn, npl, npi, saved, sb, was_carried) = mark?;
+                proofs.truncate(np);
+                reads.truncate(nr);
+                fills.truncate(nf);
+                newer.truncate(nn);
+                plain.truncate(npl);
+                pins.truncate(npi);
+                sources = saved;
+                scratch_base = sb;
+                carried = was_carried;
+                RefillProbe::at(&mut probe, "carry_written_back");
+                let whole = GuestRange { base: lo, len: hi - lo };
+                let buf = arena.locate(whole).ok().filter(|r| (r.offset | r.len) & 3 == 0)?;
+                reads.push((lo, buf));
+                proofs.push(Proof::Located { range: whole, buf });
+                holders.extend(self.carry_holders(&near, (lo, hi)));
+                carried = true;
             }
             target.push((lo, hi, layer_base, *c));
             scratch_base = scratch_base.min(layer_base);
@@ -808,7 +890,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         transfer.packed_len = packed.max(finish);
         RefillProbe::at(&mut probe, "planned");
-        Some(OrderedAliasTransfer { transfer, proofs, dense, pins, plain, newer, carried, target: base })
+        // The holders' write-backs, oldest write first, each range once.
+        holders.sort_by_key(|h| h.0);
+        let mut writebacks: Vec<GuestRange> = Vec::new();
+        for (_, r) in holders {
+            if !writebacks.contains(&r) {
+                writebacks.push(r);
+            }
+        }
+        Some(OrderedAliasTransfer { transfer, proofs, dense, pins, plain, newer, carried, target: base, writebacks, state_owed })
     }
 
     /// The layers of the `near` images (base, first byte, end) that meet `[a, b)` and were written after the piece's home was put
@@ -845,6 +935,45 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Some(out)
     }
 
+    /// G487 carry (unit N2b): the holders of the bytes of `[lo, hi)` the copy route does not serve, each with the stamp of its write: the home table's pieces
+    /// that are not the arena's, and every layer of every other image meeting the range whose own write stamp the table never got (`unhomed_newer` finds the
+    /// ones newer than a piece; here all are named, two layers meeting one byte included). Sorted by the caller, the oldest write first, so the writes
+    /// are made to memory in the order the game made them and the newest bytes win (the PS5 result is the bytes memory holds at the reader's point in queue
+    /// order). Pure; cost: one table walk and one map lookup per near image and layer met.
+    fn carry_holders(&self, near: &[(u64, u64, u64)], (lo, hi): (u64, u64)) -> Vec<(u64, GuestRange)> {
+        let ledger = &self.contents.ledger;
+        let mut out = Vec::new();
+        for (a, b, home, stamp) in ledger.homes.pieces(lo, hi) {
+            if a < b && !matches!(home, Home::Arena) {
+                out.push((stamp, GuestRange { base: a, len: b - a }));
+            }
+        }
+        for &(w, rlo, rhi) in near {
+            if rhi <= lo || hi <= rlo {
+                continue;
+            }
+            let Some(e) = self.active.surfaces.get(&w) else { continue };
+            let (a, b) = (lo.max(rlo), hi.min(rhi));
+            let Some(slice) = e.slice.filter(|&n| n > 0 && !e.volume) else {
+                // No layer stride: the image's newest write stands for the whole meeting.
+                if let Some(&stamp) = ledger.latest.get(&w) {
+                    out.push((stamp, GuestRange { base: a, len: b - a }));
+                }
+                continue;
+            };
+            for y in (a - rlo) / slice..=(b - 1 - rlo) / slice {
+                let Ok(layer) = u32::try_from(y) else { continue };
+                let Some(&stamp) = ledger.latest_layer.get(&(w, layer)) else { continue };
+                let at = rlo.saturating_add(y.saturating_mul(slice));
+                let (x, z) = (a.max(at), b.min(at.saturating_add(slice)));
+                if x < z {
+                    out.push((stamp, GuestRange { base: x, len: z - x }));
+                }
+            }
+        }
+        out
+    }
+
     /// Every layer the plan scattered as an unhomed newer write is still that image's, with that write its newest, run and complete.
     fn ordered_newer_held(&self, newer: &[(u64, u32, vk::Image, u64)]) -> bool {
         let ledger = &self.contents.ledger;
@@ -874,16 +1003,39 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !gpudetile::tile_available() || !gpudetile::available() {
             return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
         }
-        if work.pins.iter().any(|p| !p.held(self)) || !self.ordered_newer_held(&work.newer) { return Err(name::IMAGE_TWO_HOMES); }
+        // G487 carry (unit N2b): a pin or an image identity checked again at record time is a proof of the plan's sources, not of the bytes: the planned
+        // images are held until the frame's fence (`bury`), so the copy is made from them as they are and counted. Strict and replays refuse as before.
+        let carry = self.carrying();
+        let mut state_owed = work.state_owed;
+        if work.pins.iter().any(|p| !p.held(self)) || !self.ordered_newer_held(&work.newer) {
+            if !carry {
+                return Err(name::IMAGE_TWO_HOMES);
+            }
+            state_owed = true;
+        }
         if !self.ordered_plain_held(&work.plain) {
-            self.note_guest_compressed("ordered_alias_plain_not_held", work.plain.first().map_or(0, |&(at, _)| at), None);
-            return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
+            if !carry {
+                self.note_guest_compressed("ordered_alias_plain_not_held", work.plain.first().map_or(0, |&(at, _)| at), None);
+                return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
+            }
+            state_owed = true;
+        }
+        // The holders of the bytes the cells read from the arena are written back first, oldest write first (a write-back the store refuses leaves the
+        // memory as it is, the game's own bytes: counted with the rest). The recorder orders the copies below after these writes.
+        for r in &work.writebacks {
+            let _ = self.sync_to_arena_of(io, *r);
         }
         if !self.record_mixed_start(io, &work.transfer, |arena| work.current(arena))? {
             return Err(name::IMAGE_UPLOAD);
         }
         if work.carried {
             self.stand_note(ORDERED_ALIAS_OWED, work.target, name::IMAGE_TWO_HOMES);
+        }
+        if !work.writebacks.is_empty() {
+            self.stand_note(ORDERED_ALIAS_WRITEBACK_OWED, work.target, name::IMAGE_TWO_HOMES);
+        }
+        if state_owed {
+            self.stand_note(ORDERED_ALIAS_STATE_OWED, work.target, name::IMAGE_TWO_HOMES);
         }
         Ok(work.transfer.guest_len + work.transfer.packed_len)
     }
@@ -1164,6 +1316,274 @@ mod tests {
         assert!(!work.current(&memory), "the arena placed the bytes elsewhere");
         s.stand.carry = false;
         s.active.surfaces.clear();
+    }
+
+    /// Unit N2b: a two-image fixture. The colour target at `base` (RGBA16F, two tiles) is owed by the writer at `base + tile` (an R32G32 image of
+    /// `width` texels); the writer's tile has `home` as its newest home and the target's first tile is the arena's (a recorded fill).
+    struct Fx {
+        s: NativeImages,
+        base: u64,
+        writer: u64,
+        tile: u64,
+        image: vk::Image,
+        fill_stamp: u64,
+        home_stamp: u64,
+        layer_stamp: u64,
+    }
+
+    fn fx(home: Home, width: u32) -> Fx {
+        use crate::gpu::native_frame::images::tests::refill::entry;
+        use ash::vk::Handle;
+
+        let tile = 1u64 << 16;
+        let base = 0x1000_0000;
+        let writer = base + tile;
+        let end = base + 2 * tile;
+        let mut s = NativeImages::new();
+        let layout = |sw_mode, width, height| {
+            NativeLayout::for_game(&SurfaceDesc { sw_mode, format: 64, width, height, levels: 1, slices: 1, linear_pitch: None }).unwrap()
+        };
+        let mut src = entry(writer, layout(27, width, 64), vk::Format::R32G32_UINT, Made::Texture, 1, 1);
+        let mut dst = entry(base, layout(9, 256, 64), vk::Format::R16G16B16A16_SFLOAT, Made::Texture, 1, 1);
+        src.image = vk::Image::from_raw(11);
+        dst.image = vk::Image::from_raw(12);
+        let image = src.image;
+        s.surf_insert(writer, src);
+        s.surf_insert(base, dst);
+        s.link_overlaps(base);
+        s.retirement.live_retire = true;
+        let fill_stamp = issue::arena::write_stamp();
+        let home_stamp = issue::arena::write_stamp();
+        s.contents.ledger.record_levels(writer, 0, 0, (0, 1));
+        s.contents.ledger.homes.put(writer, end, home, home_stamp);
+        s.contents.ledger.homes.put(base, writer, Home::Arena, fill_stamp);
+        s.alias_owe(writer, base, &[(writer, end)], BTreeSet::from([(0, 0)]));
+        let layer_stamp = s.contents.ledger.latest_layer[&(writer, 0)];
+        Fx { s, base, writer, tile, image, fill_stamp, home_stamp, layer_stamp }
+    }
+
+    /// An arena whose bytes the planner may locate (4 KiB into buffer 17) and whose receipts are the ones the fixture's stamps name; `receipted` false
+    /// gives none for the source cell's clip.
+    struct Resident {
+        fill: GuestRange,
+        fill_stamp: u64,
+        source: GuestRange,
+        image: vk::Image,
+        layer_stamp: u64,
+        home_stamp: u64,
+        receipted: bool,
+        moved: std::cell::Cell<bool>,
+    }
+
+    impl Resident {
+        fn of(f: &Fx, receipted: bool) -> Resident {
+            Resident {
+                fill: GuestRange { base: f.base, len: f.tile },
+                fill_stamp: f.fill_stamp,
+                source: GuestRange { base: f.writer, len: f.tile },
+                image: f.image,
+                layer_stamp: f.layer_stamp,
+                home_stamp: f.home_stamp,
+                receipted,
+                moved: std::cell::Cell::new(false),
+            }
+        }
+    }
+
+    impl Arena for Resident {
+        fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+            use ash::vk::Handle;
+            Ok(BufRef { buffer: vk::Buffer::from_raw(17), offset: if self.moved.get() { 8192 } else { 4096 }, len: r.len })
+        }
+        fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> {
+            panic!("device composition has no CPU read")
+        }
+        fn save_hole(&self, _: GuestRange) -> Option<&str> {
+            None
+        }
+        fn clip_epoch(&self) -> Option<(u64, u64, u64)> {
+            Some((1, 0, 0))
+        }
+        fn ordered_arena_word(&self, clip: GuestRange, home_stamp: u64) -> Option<u32> {
+            (clip == self.fill && home_stamp == self.fill_stamp).then_some(0x4e7361b2)
+        }
+        fn ordered_cell_clip(&self, clip: GuestRange, image: vk::Image, layer_stamp: u64, home_stamp: u64) -> bool {
+            self.receipted && (clip, image, layer_stamp, home_stamp) == (self.source, self.image, self.layer_stamp, self.home_stamp)
+        }
+    }
+
+    /// G487 carry (unit N2b, owner G487): a home the copy route has no way for (a level above 0, an unknown writer, a whole-surface write, a stencil
+    /// plane) no longer stops the plan. The holder is written back to the arena (`writebacks`, oldest write first), the whole cell reads the arena as it
+    /// then stands (`Proof::Located`), and the plan is counted. Strict and run-all give no plan for the same homes; carry changes nothing for a cell
+    /// the copy route serves (that case keeps its receipts and writes nothing back).
+    #[test]
+    fn n20n2b_a_cell_over_a_home_the_copy_route_cannot_serve_is_written_back_and_read_from_memory_under_carry_only() {
+        use crate::gpu::native_frame::images::refill::Route;
+        let caps = TransferCaps::default();
+        let homes = |writer: u64| [
+            ("unknown", Home::Unknown(hole::READ_BEFORE_WRITE)),
+            ("surface", Home::Surface { base: writer }),
+            ("cell level 1", Home::Cell { base: writer, level: 1, layer: 0 }),
+            ("stencil", Home::Stencil { base: writer, layer: 0 }),
+        ];
+        for (what, home) in homes(0x1001_0000) {
+            let mut f = fx(home, 128);
+            let arena = Resident::of(&f, true);
+            let want = [Cell { level: 0, layer: 0, window: (0, 2 * f.tile), route: Route::Cpu }];
+            assert!(f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).is_none(), "strict: {what} gives no plan");
+            f.s.stand.on = true;
+            f.s.stand.carry = true;
+            assert!(f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).is_none(), "run-all stand-ins never carry: {what}");
+            f.s.stand.on = false;
+            let work = f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).unwrap_or_else(|| panic!("carry writes {what} back and reads memory"));
+            assert!(work.carried && !work.state_owed, "{what}");
+            assert_eq!(work.writebacks, vec![GuestRange { base: f.writer, len: f.tile }], "{what}: the holder's bytes are written back first");
+            assert_eq!(work.proofs.len(), 1, "{what}: the cell is one proof");
+            assert!(matches!(work.proofs[0], Proof::Located { range, .. } if range == GuestRange { base: f.base, len: 2 * f.tile }), "{what}");
+            assert!(work.transfer.sources.is_empty() && work.transfer.arena_fills.is_empty(), "{what}: nothing is copied from the holder's image");
+            assert_eq!(work.transfer.arena_reads.len(), 1);
+            assert_eq!(work.transfer.guest_len, 2 * f.tile);
+            assert!(work.current(&arena), "{what}");
+            arena.moved.set(true);
+            assert!(!work.current(&arena), "{what}: the plan stops being current when the arena places the bytes elsewhere");
+            f.s.stand.carry = false;
+            assert!(f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).is_none(), "carry off again: {what}");
+            f.s.active.surfaces.clear();
+        }
+
+        // Must change nothing: a cell the copy route serves (its receipts are all there) is planned the same with carry on and writes nothing back.
+        let mut f = fx(Home::Cell { base: 0x1001_0000, level: 0, layer: 0 }, 128);
+        let arena = Resident::of(&f, true);
+        let want = [Cell { level: 0, layer: 0, window: (0, 2 * f.tile), route: Route::Cpu }];
+        let off = f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).expect("receipted");
+        f.s.stand.carry = true;
+        let on = f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).expect("receipted");
+        for work in [&off, &on] {
+            assert!(!work.carried && !work.state_owed && work.writebacks.is_empty());
+            assert!(work.proofs.iter().all(|p| !matches!(p, Proof::Located { .. } | Proof::Carried)));
+        }
+        assert_eq!(off.transfer.source_tiles.len(), on.transfer.source_tiles.len());
+        f.s.active.surfaces.clear();
+    }
+
+    /// G487 carry (unit N2b): two writes with no order between them (`unhomed_newer`: a layer written after the piece's home, never put in the table;
+    /// `cell_newer_writer`: a second image's newer layer over a cell home) are both written back, oldest first, and the cell reads the arena. A refused
+    /// newer write, which strict never falls back from, is the same case. Strict gives no plan.
+    #[test]
+    fn n20n2b_two_writes_with_no_order_are_written_back_oldest_first_and_read_from_memory() {
+        use crate::gpu::native_frame::images::refill::Route;
+        let caps = TransferCaps::default();
+        // The pm11si case: the homes table says the arena (a fill), the writer's layer was written after it and never put in the table.
+        let mut f = fx(Home::Arena, 128);
+        let arena = Resident::of(&f, false);
+        f.s.contents.ledger.homes.put(f.base, f.base + 2 * f.tile, Home::Arena, f.fill_stamp);
+        f.s.contents.ledger.record_levels(f.writer, 0, 0, (0, 1));
+        f.s.contents.ledger.refuse_levels(f.writer, 0, 0, (0, 1));
+        let want = [Cell { level: 0, layer: 0, window: (0, 2 * f.tile), route: Route::Cpu }];
+        assert!(f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).is_none(), "strict: a refused newer write never falls back to the older fill");
+        f.s.stand.carry = true;
+        let work = f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).expect("carry writes the holder back and reads memory");
+        assert!(work.carried);
+        assert_eq!(work.writebacks, vec![GuestRange { base: f.writer, len: f.tile }]);
+        assert!(matches!(work.proofs[..], [Proof::Located { .. }]));
+        f.s.active.surfaces.clear();
+
+        // Two layers of two images meeting one byte: the older write is written back first.
+        let mut f = fx(Home::Cell { base: 0x1001_0000, level: 0, layer: 0 }, 128);
+        let arena = Resident::of(&f, false);
+        let other = f.base + f.tile / 2;
+        let mut third = crate::gpu::native_frame::images::tests::refill::entry(other, NativeLayout::for_game(&SurfaceDesc { sw_mode: 27, format: 64, width: 128, height: 64, levels: 1, slices: 1, linear_pitch: None }).unwrap(), vk::Format::R32G32_UINT, Made::Texture, 1, 1);
+        third.image = { use ash::vk::Handle; vk::Image::from_raw(13) };
+        f.s.surf_insert(other, third);
+        f.s.link_overlaps(f.base);
+        f.s.contents.ledger.record_levels(other, 0, 0, (0, 1));
+        let want = [Cell { level: 0, layer: 0, window: (0, 2 * f.tile), route: Route::Cpu }];
+        assert!(f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).is_none(), "strict: a second image's newer layer over a cell home has no order");
+        f.s.stand.carry = true;
+        let work = f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).expect("carry writes both back");
+        let stamps = |at: u64| f.s.contents.ledger.latest_layer[&(at, 0)];
+        assert!(stamps(f.writer) < stamps(other), "the third image was written last");
+        assert_eq!(work.writebacks.len(), 2, "{:?}", work.writebacks);
+        assert_eq!(work.writebacks[0], GuestRange { base: f.writer, len: f.tile }, "the older write first");
+        assert_eq!(work.writebacks[1].base, other, "the newer write last, so its bytes win");
+        f.s.active.surfaces.clear();
+    }
+
+    /// G487 carry (unit N2b): the facts of the target image (`stale`, `incomplete`, `prior_shape_wrote`, a carried or deferred writer) are not asked: its
+    /// cells are rewritten whole from the memory. The plan is counted `state_owed`. Strict and run-all keep their refusal for each; a clean target is
+    /// not counted.
+    #[test]
+    fn n20n2b_target_state_flags_are_counted_under_carry_and_refuse_without_it() {
+        use crate::gpu::native_frame::images::refill::Route;
+        let caps = TransferCaps::default();
+        let mut f = fx(Home::Cell { base: 0x1001_0000, level: 0, layer: 0 }, 128);
+        let arena = Resident::of(&f, true);
+        let base = f.base;
+        let want = [Cell { level: 0, layer: 0, window: (0, 2 * f.tile), route: Route::Cpu }];
+        let clean = f.s.plan_ordered_alias_refill(&arena, base, &want, caps).expect("a clean target");
+        assert!(!clean.state_owed);
+        f.s.stand.carry = true;
+        assert!(!f.s.plan_ordered_alias_refill(&arena, base, &want, caps).expect("a clean target under carry").state_owed, "nothing to count");
+        f.s.stand.carry = false;
+        type Flag = fn(&mut Entry, bool);
+        let flags: [(&str, Flag); 5] = [
+            ("stale", |e, on| e.stale = on),
+            ("incomplete", |e, on| e.incomplete = on),
+            ("prior_shape_wrote", |e, on| e.prior_shape_wrote = on),
+            ("carried", |e, on| e.carried = if on { vec!["x".to_string()] } else { Vec::new() }),
+            ("deferred", |e, on| e.deferred = if on { vec!["x".to_string()] } else { Vec::new() }),
+        ];
+        for (what, set) in flags {
+            set(f.s.active.surfaces.get_mut(&base).unwrap(), true);
+            assert!(f.s.plan_ordered_alias_refill(&arena, base, &want, caps).is_none(), "strict: {what}");
+            f.s.stand.on = true;
+            f.s.stand.carry = true;
+            assert!(f.s.plan_ordered_alias_refill(&arena, base, &want, caps).is_none(), "run-all stand-ins never carry: {what}");
+            f.s.stand.on = false;
+            let work = f.s.plan_ordered_alias_refill(&arena, base, &want, caps).unwrap_or_else(|| panic!("carry plans a target with {what}"));
+            assert!(work.state_owed && !work.carried && work.writebacks.is_empty(), "{what}: counted, nothing else changes");
+            f.s.stand.carry = false;
+            set(f.s.active.surfaces.get_mut(&base).unwrap(), false);
+        }
+        assert!(f.s.plan_ordered_alias_refill(&arena, base, &want, caps).is_some(), "the flags are back");
+        // A write the homes table could not place (`unplaced`) is the same: counted under carry, a stop without it.
+        f.s.contents.ledger.homes.unplaced = 1;
+        assert!(f.s.plan_ordered_alias_refill(&arena, base, &want, caps).is_none());
+        f.s.stand.carry = true;
+        assert!(f.s.plan_ordered_alias_refill(&arena, base, &want, caps).expect("carry").state_owed);
+        f.s.active.surfaces.clear();
+    }
+
+    /// G487 carry (unit N2b, the padding-seed arm): a source cell with texel padding (a 100-texel-wide image in 128-column tiles) whose padding no receipt
+    /// orders (`ordered_source_padding` gives nothing) is seeded from the arena over its whole clip and the cell's texels are scattered over it, counted.
+    /// Strict gives no plan; the cell's own receipt is still the proof of its texels; a clean 128-texel source needs no seed.
+    #[test]
+    fn n20n2b_unreceipted_source_padding_is_seeded_from_the_arena_under_carry_only() {
+        use crate::gpu::native_frame::images::refill::Route;
+        use ash::vk::Handle;
+        let caps = TransferCaps::default();
+        let mut f = fx(Home::Cell { base: 0x1001_0000, level: 0, layer: 0 }, 100);
+        let arena = Resident::of(&f, true);
+        let want = [Cell { level: 0, layer: 0, window: (0, 2 * f.tile), route: Route::Cpu }];
+        assert!(f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).is_none(), "strict: the padding has no receipt");
+        f.s.stand.carry = true;
+        let work = f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).expect("carry seeds the clip from the arena");
+        assert!(work.carried && work.writebacks.is_empty());
+        let seeds = work.proofs.iter().filter(|p| matches!(p, Proof::Located { range, .. } if *range == GuestRange { base: f.writer, len: f.tile })).count();
+        assert_eq!(seeds, 1, "the whole clip is the seed");
+        assert!(work.proofs.iter().any(|p| matches!(p, Proof::Cell { .. })), "the cell's texels keep their receipt");
+        assert_eq!(work.transfer.arena_reads, [BufRef { buffer: vk::Buffer::from_raw(17), offset: 4096, len: f.tile }]);
+        assert_eq!(work.transfer.arena_fills, [(0, f.tile, 0x4e7361b2)], "the target's own first tile keeps its fill");
+        assert_eq!(work.transfer.source_tiles.len(), 1);
+        assert!(work.current(&arena));
+        // A source with no padding needs no seed.
+        let mut g = fx(Home::Cell { base: 0x1001_0000, level: 0, layer: 0 }, 128);
+        g.s.stand.carry = true;
+        let arena = Resident::of(&g, true);
+        let plain = g.s.plan_ordered_alias_refill(&arena, g.base, &want, caps).expect("no padding");
+        assert!(!plain.carried && plain.transfer.arena_reads.is_empty());
+        f.s.active.surfaces.clear();
+        g.s.active.surfaces.clear();
     }
 
     /// The composition planner (and `try_mixed_start`) targets one-sample colour images: a depth image such as the parked D32 array q48#92 restores

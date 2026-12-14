@@ -397,6 +397,17 @@ pub const PARKED_TAIL_OWED: &str = "parked_tail_owed";
 /// The census name of a colour read of another shape of a written image served by the write-back and the creation fill (`reshape_sync_for`, G487 carry).
 pub const COLOUR_REIMPORT_OWED: &str = "colour_reimport_owed";
 
+/// The census name of a carried colour read whose held image's write-back the store refused (`reshape_sync_for`, G487 carry, unit N2b): the new image reads the memory
+/// as it stands, `stand_in:colour_reimport_unsynced_owed`.
+pub const COLOUR_REIMPORT_UNSYNCED_OWED: &str = "colour_reimport_unsynced_owed";
+
+/// The census name of a parked image past the held range that was remade from the memory (its form facts: compressed, stencil, sparse, dense, volume, samples,
+/// `parked_form_remake`; G487 carry, unit N2b): `stand_in:parked_tail_remade_owed` beside `surface_alias_mismatch`.
+pub const PARKED_TAIL_REMADE_OWED: &str = "parked_tail_remade_owed";
+
+/// The census name of a remake whose write-back of the parked image's bytes was refused or not possible (`carry_remake_parked_tail`): the memory is read as it stands.
+pub const PARKED_TAIL_REMADE_UNSYNCED_OWED: &str = "parked_tail_remade_unsynced_owed";
+
 /// The first fact that keeps a parked image from coming back whole under a read past the held range (`parked_tail` names all of them `"parked"`),
 /// in the order the gate tests them; None: the image itself is plain and proven. `stale` is the mark of `judge_parked_tails` (`fresh.rs`: no proof
 /// the CPU left the memory past the held range alone since the park; its cause is the image's `parked_tail_unproven` row). Pure.
@@ -448,6 +459,13 @@ fn parked_unproven_facts<D: ImageDiagnostics>(p: &Parked<D>, cpu_proven: bool, c
     } else {
         return None;
     })
+}
+
+/// G487 carry (unit N2b): the first fact of the parked image's form (compressed, stencil, sparse, dense, volume, samples): the facts the cell refill moves
+/// none of, so the image does not come back as itself under carry (`parked_tail_after` gives None, the read is made from the memory: `carry_remake_parked_tail`).
+/// Pure.
+fn parked_form_fact<D: ImageDiagnostics>(p: &Parked<D>) -> Option<&'static str> {
+    parked_unproven_facts(p, true, true)
 }
 
 /// The parts of a parked image's range `(plo, phi)` outside the held range `(hlo, hhi)`, in address order. Pure.
@@ -574,13 +592,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Reshape::Refuse => self.read_reshape_served_for(base, ask, made, compared),
             Reshape::Keep | Reshape::Restore(_) => false,
         };
-        if !parks || !held.recorded || e.any_created_holes() || e.prior_shape_wrote {
+        // G487 carry: a colour read the carry route serves (`carry_colour_reimport`) is counted once its write-back is made. Unit N2b: it does not need the
+        // held image's writers to have run, its image to be free of created holes or an earlier shape's bytes: whatever the engine's image holds is written
+        // back and the memory holds the rest as it is.
+        let colour = !compared && made == ask.family.format && !matches!(made, vk::Format::D32_SFLOAT | vk::Format::D16_UNORM)
+            && self.carry_colour_reimport(base, ask);
+        if !parks || (!colour && (!held.recorded || e.any_created_holes() || e.prior_shape_wrote)) {
             return;
         }
         let Some((lo, len)) = e.range else { return };
-        // G487 carry: a colour read the carry route serves (`carry_colour_reimport`) is counted once its write-back is made.
-        let colour = !compared && made == ask.family.format && !matches!(made, vk::Format::D32_SFLOAT | vk::Format::D16_UNORM)
-            && self.carry_colour_reimport(base, ask);
+        let missing = if colour { self.carry_colour_missing(base, ask) } else { None };
         match self.sync_to_arena_of(io, GuestRange { base: lo, len }) {
             Ok(_) => {
                 self.refills.refill.alias_reshape[0] += 1;
@@ -595,7 +616,62 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Err(why) => {
                 self.refills.refill.alias_reshape[1] += 1;
                 self.refills.refill.reshape_why = Some(why);
+                // A carried colour read is made from the memory as it stands when the store gives no write-back (a held image with holes or an earlier shape's
+                // bytes, a layer with newer arena parts and no order): the read goes on, counted by the refusal of its own.
+                if colour {
+                    self.refills.refill.reshape_synced = Some(base);
+                    self.stand_note(COLOUR_REIMPORT_OWED, base, name::SURFACE_ALIAS);
+                    self.stand_note(COLOUR_REIMPORT_UNSYNCED_OWED, base, name::SURFACE_ALIAS);
+                    if !ask.write {
+                        self.sync_held_tail(io, base, ask, (lo, lo.saturating_add(len)));
+                    }
+                }
             }
+        }
+        if let Some(why) = missing {
+            self.stand_note(&format!("colour_reimport_{why}_owed"), base, name::SURFACE_ALIAS);
+        }
+    }
+
+    /// G487 carry (unit N2b): the form fact (`parked_form_fact`) that makes a read of the parked shape of `base`, whose memory reaches past the held image's range,
+    /// a remake from the memory and not a restore. None: carry is off, or no parked image of the shape reaches past the held range, or its form is plain.
+    /// Pure; cost: two map lookups and one list scan.
+    pub(in crate::gpu::native_frame::images) fn parked_form_remake(&self, base: u64, ask: &AskedShape) -> Option<&'static str> {
+        if !self.carrying() {
+            return None;
+        }
+        let held = self.active.surfaces.get(&base)?;
+        let (hlo, hhi) = held.range.and_then(|(lo, len)| Some((lo, lo.checked_add(len)?)))?;
+        let p = self.contents.parked.get(&base)?.iter().find(|p| family_of(&p.e) == ask.family)?;
+        let (plo, phi) = p.e.range.and_then(|(lo, len)| Some((lo, lo.checked_add(len)?)))?;
+        if hlo <= plo && phi <= hhi {
+            return None;
+        }
+        parked_form_fact(p)
+    }
+
+    /// G487 carry (unit N2b): a parked image of the asked shape that reaches past the held range and is no plain one-sample image (`parked_form_remake`) is
+    /// made again from the memory. Its own bytes outside the held range (every cell the range does not hold whole, in the windows `split_tail::tail_parts`
+    /// gives) are written back to the arena where the store can (`sync_parked_tail`: one-sample two-dimensional layers, compressed ones as the plain
+    /// texels the engine's image holds); a form the write-back has no route for (multisampled, volume) or a refusal leaves the memory as it is, the game's
+    /// own bytes. Counted `stand_in:parked_tail_remade_owed` beside `surface_alias_mismatch`, and `..._unsynced_owed` where nothing was written back. The new
+    /// image is then made from the arena like any image over bytes a written image held. Cost: one write-back of the parked image's tail.
+    fn carry_remake_parked_tail(&mut self, io: &mut Io<'_>, base: u64, ask: &AskedShape, held: (u64, u64)) {
+        let Some(index) = self.contents.parked.get(&base).and_then(|v| v.iter().position(|p| family_of(&p.e) == ask.family)) else { return };
+        let parts = {
+            let e = &self.contents.parked[&base][index].e;
+            let outside: BTreeSet<(u32, u32)> = (0..e.layers).flat_map(|y| (0..e.levels).map(move |l| (l, y)))
+                .filter(|&(l, y)| e.cell_span(l, y).is_none_or(|(a, b)| !(held.0 <= a && b <= held.1)))
+                .collect();
+            split_tail::tail_parts(e, held, &outside)
+        };
+        let synced = match parts {
+            Some(parts) if !parts.is_empty() => self.sync_parked_tail(io, base, index, &parts).is_ok(),
+            _ => false,
+        };
+        self.stand_note(PARKED_TAIL_REMADE_OWED, base, name::SURFACE_ALIAS);
+        if !synced {
+            self.stand_note(PARKED_TAIL_REMADE_UNSYNCED_OWED, base, name::SURFACE_ALIAS);
         }
     }
 
@@ -603,6 +679,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// own bytes outside the held range written back to the arena (`sync_parked_tail`), so the restore owes them the arena's bytes whole
     /// (`owe_held_tail`). A refusal is counted by its name and the cells stay unproven. Cost: nothing without a split cell.
     fn sync_held_tail(&mut self, io: &mut Io<'_>, base: u64, ask: &AskedShape, held: (u64, u64)) {
+        if self.parked_form_remake(base, ask).is_some() {
+            self.carry_remake_parked_tail(io, base, ask, held);
+            return;
+        }
         let Some(Ok(t)) = self.parked_tail(base, ask) else { return };
         if t.split.is_empty() {
             return;
@@ -667,8 +747,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if e.aspect != vk::ImageAspectFlags::COLOR
             || e.stencil.is_some()
             || (e.compressed() && !colour_carry)
-            || e.any_created_holes()
-            || e.prior_shape_wrote
+            || (e.any_created_holes() && !colour_carry)
+            || (e.prior_shape_wrote && !colour_carry)
             || e.range.is_none()
             || family_of(e) == ask.family
             || e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd))
@@ -677,7 +757,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let Some((held, parked)) = self.reshape_facts(base) else { return false };
         let caps = self.transfer_caps();
-        held.recorded
+        (held.recorded || colour_carry)
             && reshape_of(&held, ask, &parked) == Reshape::Refuse
             && !matches!(transfer_between(&held.family, &Family { format: made, ..ask.family }, caps), Transfer::Refuse(_))
             // A parked image of the shape whose memory reaches past the held range comes back as itself (`parked_tail`): the transfer is into
@@ -729,8 +809,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut carried: Option<&'static str> = None;
         // Only a plain image whose whole contents were proven when it was parked, with no stencil plane the cell refill does not move.
         if let Some(first) = parked_unproven_field_with(p, cpu_proven) {
-            if !carry || parked_unproven_facts(p, cpu_proven, true).is_some() {
+            if !carry {
                 return Some(Err("parked"));
+            }
+            // The facts of the image's form: its cell refill cannot give the bytes back to a restored image, so under carry it does not come back. The read
+            // is made from the memory, after the parked image's own bytes past the held range were written back to it (`parked_form_remake`,
+            // `carry_remake_parked_tail`): the answer is the one of a parked image that reaches nowhere past the held range, a new image from the arena.
+            if parked_form_fact(p).is_some() {
+                return None;
             }
             carried = Some(first);
         }
@@ -1262,7 +1348,8 @@ mod tests {
     /// G487 carry (R7, pm12ci q48#92/#104: a D32 1024x1024 array parked under a held RGBA16F image, `surface_alias_mismatch`): under carry the facts
     /// that only prove the parked tail's bytes (the CPU proof, writers that did not run, a shadow, another home, another surface, a refused or
     /// dropped row) no longer refuse the restore; the first one is named in `HeldTail::carried` and the restore is counted
-    /// (`stand_in:parked_tail_owed`). With carry off each keeps its refusal; the facts of the image's form (samples) keep it under carry too.
+    /// (`stand_in:parked_tail_owed`). With carry off each keeps its refusal. Unit N2b: every value `HeldTail::carried` can name has a case here (the
+    /// facts of the image's form are the remake test's: `n20n2b_a_parked_image_of_another_form_is_remade_from_memory_under_carry`).
     #[test]
     fn n20n2_a_parked_tail_with_unproven_facts_is_restored_under_carry_only() {
         let carried = |s: &NativeImages, ask: &AskedShape| match s.parked_tail(A, ask) {
@@ -1280,12 +1367,36 @@ mod tests {
             s.alias_forfeit(A, &[(A + 3 * ss, A + 3 * ss + 4)]);
             s.surf_insert(A, held);
         };
+        // Unit N2b: the nine values no case named. The writers that did not run (the parked image's own flags) ...
+        let incomplete: Setup = |s, _| s.contents.parked.get_mut(&A).expect("parked")[0].e.incomplete = true;
+        let created_holes: Setup = |s, _| s.contents.parked.get_mut(&A).expect("parked")[0].e.created_holes = true;
+        let prior_shape_wrote: Setup = |s, _| s.contents.parked.get_mut(&A).expect("parked")[0].e.prior_shape_wrote = true;
+        let pending: Setup = |s, _| s.contents.parked.get_mut(&A).expect("parked")[0].e.pending.push("x".to_string());
+        let deferred: Setup = |s, _| s.contents.parked.get_mut(&A).expect("parked")[0].e.deferred.push("x".to_string());
+        let carried_writers: Setup = |s, _| s.contents.parked.get_mut(&A).expect("parked")[0].e.carried.push("x".to_string());
+        // ... another shape of the base whose memory lies in the tail, a level a writer was fetched for with no recorded row, and a dropped proof.
+        let overlap: Setup = |s, _| {
+            let other = entry(A, layout(512, 2), 1, 2, Made::Texture);
+            assert!(family_of(&other) != family_of(&s.contents.parked[&A][0].e), "another shape");
+            s.contents.parked.get_mut(&A).expect("parked").push(Parked { e: other, rows: Rows::default(), shadowed: false });
+        };
+        let unrun: Setup = |s, _| s.contents.parked.get_mut(&A).expect("parked")[0].rows.attempted.push((A, 0));
+        let dropped: Setup = |s, _| s.contents.parked.get_mut(&A).expect("parked")[0].rows.dropped.push((A, 0, 2));
         let cases = [
             ("refused_rows", refused_rows, "parked"),
             ("stale", stale, "parked"),
             ("shadow_untracked", untracked, "shadow_untracked"),
             ("home", home, "home"),
             ("shadow", shadow, "shadow"),
+            ("incomplete", incomplete, "parked"),
+            ("created_holes", created_holes, "parked"),
+            ("prior_shape_wrote", prior_shape_wrote, "parked"),
+            ("pending", pending, "parked"),
+            ("deferred", deferred, "parked"),
+            ("carried", carried_writers, "parked"),
+            ("overlap", overlap, "overlap"),
+            ("unrun", unrun, "unrun"),
+            ("dropped", dropped, "dropped"),
         ];
         for (fact, setup, strict) in cases {
             let (mut s, ask, ss) = fixture(TransferCaps::of_device(true));
@@ -1302,13 +1413,15 @@ mod tests {
             done(s);
         }
 
-        // The facts of the form stay refusals under carry: a four-sample parked image asked for as its own shape.
+        // The facts of the form are not restores under carry (unit N2b): the image is remade from the memory (`parked_tail` says None, as for a parked image
+        // that reaches nowhere past the held range); with carry off they keep the refusal.
         let (mut s, _, _) = fixture(TransferCaps::of_device(true));
-        s.stand.carry = true;
         s.contents.parked.get_mut(&A).expect("parked")[0].e.samples = 4;
         let ask4 = AskedShape { family: family_of(&s.contents.parked[&A][0].e), stencil: false, plane_of_held: false, write: false };
-        assert_eq!(s.parked_tail(A, &ask4), Some(Err("parked")), "samples is the image's form");
-        assert!(!s.read_reshape_served(A, &ask4));
+        assert_eq!(s.parked_tail(A, &ask4), Some(Err("parked")), "carry off: samples is the image's form");
+        s.stand.carry = true;
+        assert_eq!(s.parked_tail(A, &ask4), None, "carry: remade from the memory");
+        assert_eq!(s.parked_form_remake(A, &ask4), Some("samples"));
         done(s);
 
         // The control with nothing unproven: carry changes nothing.
@@ -1318,6 +1431,144 @@ mod tests {
         s.refills.refill.reshape_synced = Some(A);
         assert_eq!(s.reshape(A, &ask), Ok(None));
         assert!(!s.stand.notes.iter().any(|(k, _)| k.contains(PARKED_TAIL_OWED)), "nothing was unproven: nothing is counted");
+        done(s);
+    }
+
+    /// G487 carry (unit N2b): a parked image past the held range whose form the cell refill moves none of (compressed, stencil, sparse, dense, volume,
+    /// samples) does not come back as itself and is not refused: `parked_tail` says None (the read is made from the memory, as for a parked image that
+    /// reaches nowhere past the held range) and `parked_form_remake` names the fact. Carry off, and the run-all stand-ins, keep `Err("parked")`; a plain
+    /// parked image still comes back; a form fact of a parked image inside the held range changes nothing.
+    #[test]
+    fn n20n2b_a_parked_image_of_another_form_is_remade_from_memory_under_carry() {
+        type Form = fn(&mut Entry);
+        let forms: [(&str, Form); 6] = [
+            ("compressed", |e| e.dcc = true),
+            ("stencil", |e| e.stencil = Some((A + 0x100, 0x100))),
+            ("sparse", |e| e.sparse = Some(crate::gpu::native_frame::images::sparse::SparseId(1))),
+            ("dense", |e| e.dense = Some(crate::gpu::native_frame::images::sparse::dense::Dense {
+                fallback: "test", base: A, slice: 1, layers: 1, lo: 0, hi: 1, view: None, mips: 0..1, spans: Vec::new(), depth_runs: None,
+            })),
+            ("volume", |e| e.volume = true),
+            ("samples", |e| e.samples = 4),
+        ];
+        for (fact, set) in forms {
+            let (mut s, _, _) = fixture(TransferCaps::of_device(true));
+            set(&mut s.contents.parked.get_mut(&A).expect("parked")[0].e);
+            let ask = AskedShape { family: family_of(&s.contents.parked[&A][0].e), stencil: false, plane_of_held: false, write: false };
+            assert_eq!(s.parked_tail(A, &ask), Some(Err("parked")), "carry off: {fact}");
+            assert_eq!(s.parked_form_remake(A, &ask), None, "carry off: {fact}");
+            s.stand.carry = true;
+            s.stand.on = true;
+            assert_eq!(s.parked_tail(A, &ask), Some(Err("parked")), "run-all stand-ins are not carry: {fact}");
+            assert_eq!(s.parked_form_remake(A, &ask), None);
+            s.stand.on = false;
+            assert_eq!(s.parked_tail(A, &ask), None, "carry: {fact} is remade from the memory");
+            assert_eq!(s.parked_form_remake(A, &ask), Some(fact));
+            // The unproven facts of the tail come with it and change nothing: the form is what decides.
+            s.contents.parked_shadow.clear();
+            assert_eq!(s.parked_tail(A, &ask), None, "{fact} with its tail untracked");
+            done(s);
+        }
+
+        // Must change nothing: a plain parked image comes back, with carry on as before.
+        let (mut s, ask, _) = fixture(TransferCaps::of_device(true));
+        s.stand.carry = true;
+        assert!(matches!(s.parked_tail(A, &ask), Some(Ok(_))));
+        assert_eq!(s.parked_form_remake(A, &ask), None);
+        // A parked image inside the held range is no tail at all, whatever its form.
+        s.contents.parked.get_mut(&A).expect("parked")[0].e.samples = 4;
+        let ask4 = AskedShape { family: family_of(&s.contents.parked[&A][0].e), stencil: false, plane_of_held: false, write: false };
+        s.contents.parked.get_mut(&A).expect("parked")[0].e.range = Some((A, 0x1000));
+        assert_eq!((s.parked_tail(A, &ask4), s.parked_form_remake(A, &ask4)), (None, None));
+        done(s);
+    }
+
+    /// G487 carry (unit N2b): the act of the remake. Every cell of the parked image the held range does not hold whole is given to the write-back (the
+    /// windows past the range), and the remake is counted `parked_tail_remade_owed`; where the store has no route for the form (a multisampled image) or
+    /// refuses, the memory is read as it stands and `..._unsynced_owed` says so. Nothing happens for a plain parked image or with carry off.
+    #[test]
+    fn n20n2b_the_remake_of_a_parked_image_writes_its_tail_back_or_counts_that_it_could_not() {
+        use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder, OneRun};
+        let run = |s: &mut NativeImages, ask: &AskedShape, ss: u64| {
+            let arena = OneRun { base: A, bytes: vec![0; (4 * ss) as usize], save_holes: Vec::new() };
+            let (mut rec, mut holes) = (NoteRecorder::default(), HoleList::default());
+            let held = s.active.surfaces[&A].range.map(|(lo, len)| (lo, lo + len)).expect("held range");
+            s.sync_held_tail(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, A, ask, held);
+        };
+        let notes = |s: &NativeImages, what: &str| s.stand.notes.iter().filter(|(k, _)| k == &format!("stand_in:{what}")).count();
+
+        // Multisampled: the write-back has no route for it, so the memory stays as it is and the count says so.
+        let (mut s, _, ss) = fixture(TransferCaps::of_device(true));
+        s.stand.carry = true;
+        s.contents.parked.get_mut(&A).expect("parked")[0].e.samples = 4;
+        let ask = AskedShape { family: family_of(&s.contents.parked[&A][0].e), stencil: false, plane_of_held: false, write: false };
+        run(&mut s, &ask, ss);
+        assert_eq!((notes(&s, PARKED_TAIL_REMADE_OWED), notes(&s, PARKED_TAIL_REMADE_UNSYNCED_OWED)), (1, 1));
+        assert!(s.stand.notes.contains(&(name::SURFACE_ALIAS.to_string(), A)));
+        done(s);
+
+        // Must change nothing: carry off counts nothing, and a plain parked image is restored, not remade.
+        let (mut s, ask, ss) = fixture(TransferCaps::of_device(true));
+        s.contents.parked.get_mut(&A).expect("parked")[0].e.dcc = true;
+        let ask_dcc = AskedShape { family: family_of(&s.contents.parked[&A][0].e), ..ask };
+        run(&mut s, &ask_dcc, ss);
+        assert!(s.stand.notes.is_empty(), "carry off");
+        s.contents.parked.get_mut(&A).expect("parked")[0].e.dcc = false;
+        s.stand.carry = true;
+        run(&mut s, &ask, ss);
+        assert_eq!(notes(&s, PARKED_TAIL_REMADE_OWED), 0, "a plain image is restored");
+        done(s);
+    }
+
+    /// G487 carry (unit N2b): the colour read of another shape is served whatever the facts of `route` say (an unclean held image, a shape of no known
+    /// size), each missing fact named for its count; with carry off the read keeps its refusal.
+    #[test]
+    fn n20n2b_a_colour_read_goes_without_the_facts_of_the_route_under_carry_only() {
+        let (mut s, ask) = compressed_rgba8_under_rgba16f();
+        // A native image: its writers ran, so the read of another shape is `Reshape::Refuse`.
+        s.active.surfaces.get_mut(&A).unwrap().native_made = true;
+        let cases: [fn(&mut NativeImages); 3] = [
+            |s| s.active.surfaces.get_mut(&A).unwrap().prior_shape_wrote = true,
+            |s| s.active.surfaces.get_mut(&A).unwrap().created_holes = true,
+            |s| s.active.surfaces.get_mut(&A).unwrap().incomplete = true,
+        ];
+        for set in cases {
+            set(&mut s);
+            assert!(!s.read_reshape_served(A, &ask), "carry off: refused as before");
+            s.stand.carry = true;
+            assert!(s.carry_colour_reimport(A, &ask), "carry: served");
+            assert_eq!(s.carry_colour_missing(A, &ask), Some("held_unproven"));
+            assert!(s.read_reshape_served(A, &ask), "carry: served");
+            s.stand.carry = false;
+            let e = s.active.surfaces.get_mut(&A).unwrap();
+            (e.prior_shape_wrote, e.created_holes, e.incomplete) = (false, false, false);
+        }
+        // A shape of no known size: served, named `asked_size_unknown`.
+        let ask_unknown = AskedShape {
+            family: Family { format: vk::Format::BC7_UNORM_BLOCK, ..family_of(&s.active.surfaces[&A]) }, stencil: false, plane_of_held: false, write: false,
+        };
+        s.stand.carry = true;
+        assert!(s.carry_colour_reimport(A, &ask_unknown));
+        assert_eq!(s.carry_colour_missing(A, &ask_unknown), Some("asked_size_unknown"));
+        // Every fact held: nothing is missing, and the read is served as before.
+        assert_eq!(s.carry_colour_missing(A, &ask), None);
+        assert!(s.carry_colour_reimport(A, &ask));
+        // Still not a carry: a write, a stencil or plane read, the held shape, a run-all stand-in.
+        assert!(!s.carry_colour_reimport(A, &AskedShape { write: true, ..ask }));
+        assert!(!s.carry_colour_reimport(A, &AskedShape { stencil: true, ..ask }));
+        assert!(!s.carry_colour_reimport(A, &AskedShape { plane_of_held: true, ..ask }));
+        s.stand.on = true;
+        assert!(!s.carry_colour_reimport(A, &ask), "run-all stand-ins are not carry");
+        s.stand.on = false;
+        done(s);
+
+        // An unrecorded held image (no recorded row, not made by a native command) is served too: the memory holds what the writers that did not run left.
+        let (mut s, ask) = compressed_rgba8_under_rgba16f();
+        s.contents.ledger.recorded.clear();
+        assert!(!s.carry_colour_reimport(A, &ask), "carry off");
+        s.stand.carry = true;
+        assert!(s.carry_colour_reimport(A, &ask));
+        assert_eq!(s.carry_colour_missing(A, &ask), Some("held_unrecorded"));
         done(s);
     }
 

@@ -490,6 +490,7 @@ pub(super) trait RunUploader {
 /// handed to `hold` (the image store's `hold`, which frees it once a submit has completed). Vulkan, vkCmdCopyBuffer: the destination
 /// needs `TRANSFER_DST` usage and the region must lie inside both buffers; the copy is ordered against other uses by the barrier
 /// `Recorder::buffer_use(.., TransferDst)` records.
+#[allow(dead_code)] // Built by the dispatch and draw recorders in part B (compute.rs, draw/color_pass.rs).
 pub(super) struct StagedCopy<'a> {
     /// The command buffer the read being pinned is recorded into.
     pub cb: vk::CommandBuffer,
@@ -646,6 +647,7 @@ fn upload_cpu_bytes(
 /// `pin_buffer_input` for a caller that holds the command being recorded: where the pin is refused only because the CPU's bytes have no
 /// version and the device reads an engine-owned copy of them, the bytes are staged and copied into that copy (`upload_cpu_bytes`), and the
 /// pin is taken once more. With nothing to upload, or any other refusal, the answer is the refusal `pin_buffer_input` gave.
+#[allow(dead_code)] // Called by the dispatch recorder in part B (compute.rs).
 pub(super) fn pin_buffer_input_with(
     arena: &dyn Arena, images: &mut dyn ImageStore, rec: &mut dyn Recorder, up: &mut dyn RunUploader,
     consumer: Operation, bytes: GuestRange, buffer: BufRef,

@@ -4071,6 +4071,10 @@ impl Reg {
         if k.ty3d || unit == 0 || size % unit != 0 || size == 0 || size > stride as usize || sub % unit.max(1) != 0 || sub >= size || !unit.is_power_of_two() || stride == 0 || stride as usize % unit != 0 || k.base < from || block_format(k.format) || (crate::gpu::images::is_depth(k.format) && !(super::exec::fill_wide() && k.format == ash::vk::Format::D32_SFLOAT)) {
             return None;
         }
+        // (At most 16 M texels scanned a position: a large image's fill left out past it.)
+        if (k.width as u64) * (k.height as u64) * (k.layers.max(1) as u64) > 1 << 24 {
+            return None;
+        }
         let sw = self.sw_mode_of(k)?;
         let rel = k.base - from;
         let key = (*k, sw, stride, rel, sub);

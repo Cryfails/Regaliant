@@ -3821,6 +3821,8 @@ fn fill_log(user: &[u32], el: Option<&FillElement>, groups: Groups) {
 /// when it is one texel, as before 2026-12-14. On: an element of several texels too, each texel
 /// its own bytes. Three faulty players' 0.2.0 sessions (the RTX 5070 Ti's flickering, a 3070 Ti's
 /// fog glitches, GitHub issue 61) left such fills out, over R8, R8G8 and R32 images.
+const FILL_WIDE_TEXELS: usize = 1 << 18;
+
 pub(crate) fn fill_wide() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_FILL_WIDE").ok().as_deref() != Some("0"))
@@ -14238,6 +14240,8 @@ impl Front {
 
 #[derive(Default)]
 struct XStats {
+    /// The last slab drain round under pressure gave nothing back (`slab_drain_first`).
+    drain_stuck: bool,
     /// The NaN watch's last 30 totals (`DS_NATIVE_EXEC_NAN_WATCH`).
     nan_hist: VecDeque<u64>,
     /// Holds whose stuck queues were described (`check`).
@@ -20502,7 +20506,10 @@ impl Run {
                             let lx = self.k.sync();
                             lx.ex.images.slab_bytes.saturating_sub(lx.ex.images.slab_used())
                         };
-                        let drain_first = pressed && super::tex::on() && evict_keep().is_none() && slab_drain_first() && holes >= ::native::exec::SLAB_BYTES;
+                        // (Not while the last drain round got nowhere (every slab held by images in
+                        // use, or put off): then the round gives back as before, the review of
+                        // 2026-12-14.)
+                        let drain_first = pressed && super::tex::on() && evict_keep().is_none() && slab_drain_first() && holes >= ::native::exec::SLAB_BYTES && !self.stats.drain_stuck;
                         let cap = if drain_first {
                             0
                         } else if pressed && super::tex::on() && !VRAM_PRESSURE_HARD.load(Ordering::Relaxed) && evict_keep().is_none() {
@@ -20525,6 +20532,7 @@ impl Run {
                             let te = Instant::now();
                             let lx = self.k.sync();
                             let (sn, sb) = lx.img.evict_slabs(&mut lx.ex, keep, 64 << 20, 64);
+                            self.stats.drain_stuck = drain_first && sn == 0;
                             tp[1] += te.elapsed();
                             if sn > 0 && (self.stats.evict_rounds % 10 == 0 || self.k.sync().img.stats.slab_drained == sn) {
                                 let lx = self.k.sync();
@@ -23331,7 +23339,9 @@ impl Lister {
                 // its bytes, positions with the same bytes together. `DS_NATIVE_FILL_WIDE=0`: an
                 // element of one texel alone, as before 2026-12-14.)
                 let el = &c.bytes[..c.size as usize];
-                let wide = fill_wide() && unit > 0 && el.len() % unit == 0;
+                // (Not a dense element (one every element's bytes, its texels unlike): each texel a
+                // copy region of its own, millions on a large image, left out as before.)
+                let wide = fill_wide() && unit > 0 && el.len() % unit == 0 && (c.stride as usize) > el.len();
                 let subs: Vec<usize> = if wide { (0..el.len()).step_by(unit).collect() } else if el.len() == unit { vec![0] } else { Vec::new() };
                 let mut lists: Vec<(Vec<u8>, Vec<(u32, u32, u32, u32)>)> = Vec::new();
                 let mut whole = !subs.is_empty();
@@ -23351,7 +23361,8 @@ impl Lister {
                     }
                 }
                 let n: usize = lists.iter().map(|x| x.1.len()).sum();
-                if whole && n > 0 {
+                // (At most `FILL_WIDE_TEXELS` texels a fill, each a copy region: past it left out.)
+                if whole && n > 0 && (el.len() == unit || n <= FILL_WIDE_TEXELS) {
                     let Some(img) = self.img.images.get(&k) else { continue };
                     for (v, list) in &lists {
                         self.ex.store_texels(&img.n, &list[..], v)?;

@@ -71,6 +71,12 @@ pub fn note_support(sl: &Sl, pdev: ash::vk::PhysicalDevice) {
     *WHY_NOT.lock().unwrap_or_else(|e| e.into_inner()) = why.join("; ");
 }
 
+/// Frame generation refused for the session (`why`): the device was made without Streamline's
+/// additions, so the PC menu does not offer it (`may_offer`).
+pub fn refuse(why: &str) {
+    *WHY_NOT.lock().unwrap_or_else(|e| e.into_inner()) = why.to_string();
+}
+
 /// Frame generation after the device is made with Streamline's additions: its functions taken,
 /// DLSS-G loaded when the setting has it on and unloaded until it is turned on otherwise, and
 /// Reflex's low-latency mode with it, as `set_loaded` has them when the setting changes in play.

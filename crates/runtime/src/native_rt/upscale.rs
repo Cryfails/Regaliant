@@ -660,7 +660,8 @@ fn make_device_dlss(dir: &std::path::Path, asks: &[::native::gpu::Ask]) -> Resul
     let g = match g {
         Ok(g) => g,
         Err(e) => {
-            crate::warn!("native upscaler: the device with Streamline's additions was not made ({e}): made without them, DLSS Frame Generation and Reflex unavailable this session");
+            crate::warn!("native upscaler: the device with Streamline's additions was not made ({e}): made without them, DLSS, DLSS Frame Generation and Reflex unavailable this session (the title's TAA, FSR and XeSS remain)");
+            super::framegen::refuse("the device could not be made with DLSS Frame Generation's additions");
             return ::native::gpu::Gpu::new_asking(None, asks);
         }
     };

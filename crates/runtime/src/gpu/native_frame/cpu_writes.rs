@@ -7,7 +7,7 @@ pub(crate) use history::{Allocations, CompletedRetirement, CpuWrites};
 
 use super::{
     compute::GuestRange,
-    resource::{Backing, CpuChange, CpuWriteHistory, Operation, Phase, WriteCursor},
+    resource::{Backing, CpuChange, CpuWriteHistory, Operation, Phase, Storage, WriteCursor, checked_end},
 };
 
 /// Capture at the actual producer boundary, before recording the producer.
@@ -18,6 +18,7 @@ pub(crate) fn capture_cpu_clip(
     expected: Backing,
 ) -> Result<WriteCursor, &'static str> {
     let (bytes, _, _) = history::coordinates(expected);
+    expected.clip(bytes)?;
     let mut cursor = history.capture(bytes)?;
     if cursor.run.allocation != expected.allocation
         || cursor.run.storage != expected.storage
@@ -40,10 +41,38 @@ pub(crate) fn revalidate_cpu_clip(
     let clip = WriteCursor {
         run: cursor.run.clip(bytes)?,
     };
-    history.since(clip, &mut |change| match change {
+    let next = history.since(clip, &mut |change| match change {
         CpuChange::Written { .. } | CpuChange::PossiblyWritten(_) => Err("cpu_write_clip_changed"),
         CpuChange::Remapped { .. } => Err("cpu_write_mapping_changed"),
-    })
+    })?;
+    let mut checked = clip;
+    checked.advance(next.run, clip.run.watch, clip.run.mapping())?;
+    Ok(checked)
+}
+
+/// Snapshot direct pieces in one mapping generation. This is a producer
+/// cursor only if captured before recording that producer.
+pub(crate) fn direct_cpu_clips(
+    bytes: GuestRange,
+    mark: super::issue::seam::RangeMark,
+) -> Result<Vec<Backing>, &'static str> {
+    let end = checked_end(bytes)?;
+    let direct = crate::mem::direct_backing_runs(mark.map, &[(bytes.base, end)])
+        .ok_or("cpu_write_mapping_changed")?;
+    let cpu = CpuWrites;
+    let mut captured = Vec::with_capacity(direct.len());
+    for run in direct {
+        let mut cursor = cpu.capture(GuestRange { base: run.guest, len: run.backing.len })?;
+        if cursor.run.mapping().0 != mark.map || cursor.run.storage != Storage::Direct(run) {
+            return Err("cpu_write_mapping_changed");
+        }
+        cursor.run.mark = mark;
+        captured.push(cursor.run);
+    }
+    if cpu.generation().0 != mark.map {
+        return Err("cpu_write_mapping_changed");
+    }
+    Ok(captured)
 }
 
 /// CPU-side evidence for a readback booked against an exact GPU writer.

@@ -3,6 +3,218 @@ use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff, RowKey};
 use super::*;
 use super::super::draw;
 
+#[cfg(test)]
+mod retained_tests {
+    use super::{Arc, Arena, At, GuestRange, ImageStore, Io, NativeImages, NoDiag, Regs, Span, Use, vk};
+    use crate::gpu::native_frame::{
+        cpu_writes::{capture_cpu_clip, revalidate_cpu_clip},
+        issue::{arena::Written, barrier::VkRecorder, seam::{RangeMark, fakes::{HoleList, OneRun}}},
+        resource::*,
+    };
+    use crate::mem::{BackingRun, DirectBacking};
+    use std::sync::Mutex;
+
+    struct SavedCpu {
+        run: Backing,
+        writes: Mutex<Vec<Backing>>,
+    }
+
+    impl CpuWriteHistory for SavedCpu {
+        fn generation(&self) -> MappingGeneration {
+            self.run.mapping()
+        }
+
+        fn capture(&self, bytes: GuestRange) -> Result<WriteCursor, &'static str> {
+            let run = self.run.clip(bytes)?;
+            let watch = self.writes.lock().unwrap().len() as u64;
+            Ok(WriteCursor { run: Backing { watch, ..run } })
+        }
+
+        fn record(&mut self, _: CpuChange) -> Result<(), &'static str> {
+            unreachable!("the fixture feeds its captured writes directly")
+        }
+
+        fn since(
+            &self, cursor: WriteCursor,
+            visit: &mut dyn FnMut(CpuChange) -> Result<(), &'static str>,
+        ) -> Result<WriteCursor, &'static str> {
+            let writes = self.writes.lock().unwrap();
+            for &write in &writes[cursor.run.watch as usize..] {
+                if write.overlaps(cursor.run)? {
+                    visit(CpuChange::PossiblyWritten(write))?;
+                }
+            }
+            let run = Backing { watch: writes.len() as u64, ..cursor.run };
+            Ok(WriteCursor { run })
+        }
+    }
+
+    fn depth(store: &mut NativeImages, io: &mut Io<'_>, base: u64, layers: u32) -> Region {
+        let mut regs = Regs::new();
+        for (address, value) in [
+            (0x28008, (layers - 1) << 13), (0x2801c, 63 | (63 << 16)),
+            (0x28040, 3 | (24 << 4)), (0x28abc, 1 << 18),
+            (0x28048, (base >> 8) as u32), (0x28050, (base >> 8) as u32),
+        ] {
+            regs.ctx[((address - 0x28000) / 4) as usize] = value;
+        }
+        let surface = store.depth_target(io, &regs).unwrap();
+        let entry = &store.active.surfaces[&base];
+        let layout = Arc::new(entry.layout.as_ref().unwrap().clone());
+        let plane = GuestRange { base, len: layout.slice_size * u64::from(layers) };
+        let id = store.resource_history().register(surface.image, None, Arc::new(ImageLayout {
+            format: surface.format, aspect: surface.aspect, extent: surface.extent,
+            layers, samples: 1, stride: layout.slice_size, layout, plane, metadata: Arc::from([]),
+        })).unwrap();
+        store.bind_resource_view(id, surface).unwrap();
+        Region {
+            resource: Resource::Image {
+                id, surface, span: Span { base, lo: 0, hi: 0, first: 0, count: layers },
+            },
+            bytes: plane, rect: None, z: None, samples: None,
+        }
+    }
+
+    fn record_clear(io: &mut Io<'_>, cell: Region) -> Content {
+        let Resource::Image { surface, span, .. } = cell.resource else { unreachable!() };
+        let range = vk::ImageSubresourceRange::default().aspect_mask(surface.aspect)
+            .base_mip_level(span.lo).level_count(1).base_array_layer(span.first).layer_count(1);
+        let value = (span.first + 1) as f32 / 8.0;
+        io.rec.image_use(surface.image, surface.image_aspect, Use::TransferDst);
+        let cmd = io.rec.cmd();
+        io.rec.clear_depth_stencil_image(cmd, surface.image, range, vk::ClearDepthStencilValue {
+            depth: value, stencil: 0,
+        });
+        Content::Clear(ClearValue::Depth(value.to_bits()))
+    }
+
+    fn operation(seq: u64) -> Operation {
+        Operation {
+            at: At { queue: 0, submit: seq, seq, packet: seq },
+            batch: Batch { timeline: Timeline::Queue(0), value: seq },
+            recording: seq, ordinal: 0,
+        }
+    }
+
+    fn publish_clear(
+        store: &mut NativeImages, io: &mut Io<'_>, cpu: &SavedCpu, cell: Region,
+        pieces: &[GuestRange], op: Operation, cuts: &[Invalidation],
+    ) -> Vec<VersionId> {
+        let cursors = pieces.iter().map(|&bytes| {
+            capture_cpu_clip(cpu, cpu.run.clip(bytes).unwrap()).unwrap()
+        }).collect::<Vec<_>>();
+        let content = record_clear(io, cell);
+        io.rec.settle().unwrap();
+        let mut writes = pieces.iter().zip(cursors).map(|(&bytes, cursor)| {
+            let region = Region { bytes, ..cell };
+            RecordedWrite::fixture(
+                WriteDeclaration { op, output: 0, usage: Use::TransferDst, reach: cell,
+                    load: Coverage::None, overwrite: Coverage::Whole },
+                revalidate_cpu_clip(cpu, cursor, bytes).unwrap().run,
+                Store { region, overwrite: Coverage::Whole, content, origin: None },
+            )
+        }).collect();
+        let mut ids = Vec::new();
+        let history = store.resource_history();
+        history.publish(VerifiedWrites::check(&mut writes, |_| unreachable!()).unwrap(), cuts, &mut ids).unwrap();
+        history.progress(op.batch, Phase::Completed).unwrap();
+        ids
+    }
+
+    #[test]
+    fn history_retained_depth_array_keeps_exact_backing_and_owner() {
+        let _device = crate::mem::test_state::DEVICE.lock();
+        crate::gpu::vk::init().expect("Vulkan for the retained depth array fixture");
+        let base = 0x1000_0000;
+        let arena = OneRun { base, bytes: vec![0; 0x10_0000], save_holes: Vec::new() };
+        let mut recorder = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
+        let mut holes = HoleList::default();
+        let mut io = Io { arena: &arena, rec: &mut recorder, holes: &mut holes };
+        let mut store = NativeImages::new();
+        let array = depth(&mut store, &mut io, base, 4);
+        let Resource::Image { id, surface, .. } = array.resource else { unreachable!() };
+        let mut cells = Vec::new();
+        super::version::visit_image_cells(store.image_content_history().layout(id, surface.aspect).unwrap(),
+            array, |cell| { cells.push(cell); Ok(()) }).unwrap();
+        let cpu = Arc::new(SavedCpu {
+            run: Backing {
+                allocation: 1,
+                storage: Storage::Direct(BackingRun {
+                    guest: base,
+                    backing: DirectBacking { physical: base, len: array.bytes.len, lifetime: 1, exposure: 1 },
+                    writer_protected: false,
+                }),
+                mark: RangeMark { touched: 0, image: 0, cp: 0, map: 1, copies: 0 },
+                watch: 0,
+            },
+            writes: Mutex::new(Vec::new()),
+        });
+        store.bind_resource_cpu_history(cpu.clone());
+        let first_half = GuestRange { len: cells[2].bytes.len / 2, ..cells[2].bytes };
+        let second_half = GuestRange { base: first_half.base + first_half.len, ..first_half };
+        let mut initial = Vec::new();
+        for (i, &cell) in cells.iter().enumerate() {
+            let halves = [first_half, second_half];
+            let pieces = if i == 2 { &halves[..] } else { std::slice::from_ref(&cell.bytes) };
+            initial.extend(publish_clear(&mut store, &mut io, &cpu, cell, pieces, operation(i as u64 + 1), &[]));
+        }
+        store.park_current(base);
+        // The old binding's write-attempt rows expire at a flip. The
+        // recorded producer receipts still belong to the displaced image.
+        store.history_fixture_flip();
+        let replacement = depth(&mut store, &mut io, base, 1);
+        assert_eq!(store.resource_history().identity(surface), Err("resource_image_inactive"));
+        assert_eq!(store.image_content_history().retained_identity(surface), Ok(id));
+
+        let snapshot = |_: &dyn Arena, region: Region| Ok(vec![cpu.capture(region.bytes)?.run]);
+        let access = Access::Gpu { op: operation(7), usage: Use::Read };
+        let sources = store.retained_image_sources_with(&arena, array, access, Some(&initial), &snapshot).unwrap();
+        assert_eq!(sources.iter().map(|s| s.version).collect::<Vec<_>>(), initial);
+        assert_eq!(sources[2].region.bytes, first_half);
+        assert_eq!(sources[3].region.bytes, second_half);
+        assert_eq!(sources[3].writer, Some(operation(3)));
+        let too_early = Access::Gpu { op: operation(1), usage: Use::Read };
+        assert_eq!(store.retained_image_sources_with(&arena, array, too_early, None, &snapshot),
+            Err("resource_writer_after_reader"));
+        let side_batch = Batch { timeline: Timeline::GraphicsSide(0), value: 1 };
+        let side_read = Access::Gpu { op: Operation { batch: side_batch, ..operation(5) }, usage: Use::Read };
+        store.retain_image_sources(&sources[..1], side_read).unwrap();
+
+        let mut cuts = Vec::new();
+        {
+            let versions = |run, visit: &mut dyn FnMut(&ResourceVersion) -> Result<(), &'static str>| {
+                store.contents.ledger.history.visit_backed(run, visit)
+            };
+            let aliases = NativeImages::<NoDiag>::alias_plan(&snapshot, &versions);
+            aliases.lifetime_cuts(&arena, &[replacement], &mut cuts).unwrap();
+            assert_eq!(cuts.iter().map(|c| c.previous).collect::<Vec<_>>(), initial[..1]);
+        }
+        let new = publish_clear(&mut store, &mut io, &cpu, replacement, &[replacement.bytes], operation(6), &cuts);
+        let backing = cpu.run.clip(cells[0].bytes).unwrap();
+        let retirement = Retirement { run: backing, last_uses: Box::new([]) };
+        assert_eq!(store.retire_resource_backing(&retirement), Err("allocation_gpu_use_pending"));
+        assert_eq!(store.retained_image_sources_with(&arena, replacement, access, Some(&new), &snapshot).unwrap()[0].version, new[0]);
+        // The current writer exists, but belongs to the replacement image.
+        assert_eq!(store.retained_image_sources_with(&arena, cells[0], access, None, &snapshot),
+            Err("resource_alias_unproven"));
+        store.resource_history().progress(side_batch, Phase::Completed).unwrap();
+
+        cpu.writes.lock().unwrap().push(cpu.run.clip(second_half).unwrap());
+        assert_eq!(store.retained_image_sources_with(&arena, cells[2], access, None, &snapshot),
+            Err("cpu_write_clip_changed"));
+        let history = store.image_content_history();
+        let first = sources[2];
+        assert!(history.revalidate(first.version, first.region, cpu.capture(first_half).unwrap().run, access).is_ok());
+        assert_eq!(store.retained_image_sources_with(&arena, cells[1], access, None, &snapshot).unwrap()[0].version, initial[1]);
+        assert_eq!(store.retained_image_sources_with(&arena, cells[3], access, None, &snapshot).unwrap()[0].version, initial[4]);
+
+        store.remap_resource_backing(cells[3].bytes, &[cpu.run], &[]).unwrap();
+        assert_eq!(store.retained_image_sources_with(&arena, cells[3], access, None, &snapshot), Err("read_before_write"));
+        store.retire_resource_image(surface.image);
+        assert_eq!(store.image_content_history().retained_identity(surface), Err("resource_image_unknown"));
+    }
+}
+
 #[path = "alias.rs"]
 pub(super) mod alias;
 #[path = "cover.rs"]
@@ -1557,7 +1769,19 @@ pub(in crate::gpu::native_frame) struct AliasConflict {
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// Integration's ImageStore provider forwards to this persistent book.
     pub(in crate::gpu::native_frame) fn resource_history(&mut self) -> &mut dyn super::version::ResourceHistory {
+        if self.retirement.live_retire {
+            self.freshness.fresh.hold();
+            self.contents.ledger.history.use_live_cpu();
+        }
         &mut self.contents.ledger.history
+    }
+
+    /// Saved-command replay can install the same cursor interface with the
+    /// captured map and host writes instead of consulting the live kernel.
+    pub(in crate::gpu::native_frame) fn bind_resource_cpu_history(
+        &mut self, cpu: Arc<dyn super::super::resource::CpuWriteHistory + Send + Sync>,
+    ) {
+        self.contents.ledger.history.set_cpu(cpu);
     }
 
     /// D/F can inspect the exact registered depth incarnation, including
@@ -1571,6 +1795,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame) fn bind_resource_view(
         &mut self, id: super::version::ImageId, surface: Surface,
     ) -> Result<(), &'static str> {
+        if self.retirement.live_retire {
+            self.freshness.fresh.hold();
+            self.contents.ledger.history.use_live_cpu();
+        }
         self.contents.ledger.history.bind_view(id, surface)
     }
 
@@ -1591,6 +1819,37 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     pub(in crate::gpu::native_frame) fn retire_resource_image(&mut self, image: vk::Image) {
         self.contents.ledger.history.retire_image(image);
+    }
+
+    /// Apply a replayed or observed mapping change against current receipts.
+    /// Lost or changed backing removes just the affected physical pieces.
+    pub(in crate::gpu::native_frame) fn remap_resource_backing(
+        &mut self, changed: GuestRange, before: &[super::version::Backing], after: &[super::version::Backing],
+    ) -> Result<(), &'static str> {
+        use super::super::resource::ResourceHistory;
+        let mut cuts = Vec::new();
+        use super::super::resource::AliasInvalidation;
+        self.with_resource_alias_plan(|aliases| aliases.remap(changed, before, after, &mut cuts))?;
+        self.contents.ledger.history.invalidate(&cuts)
+    }
+
+    /// The caller has proved the source edges outside the lock. Revalidate
+    /// every selected clip before retaining any of them for this reader.
+    pub(in crate::gpu::native_frame) fn retain_image_sources(
+        &mut self, sources: &[super::version::ImageSource], access: super::super::resource::Access,
+    ) -> Result<(), &'static str> {
+        use super::super::resource::Access;
+        let Access::Gpu { op, .. } = access else {
+            return Err("resource_gpu_access_required");
+        };
+        let history = self.resource_history();
+        for source in sources {
+            history.revalidate(source.version, source.region, source.backing, access)?;
+        }
+        for source in sources {
+            history.retain(source.version, op.batch)?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]

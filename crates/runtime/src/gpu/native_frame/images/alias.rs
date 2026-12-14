@@ -29,7 +29,7 @@
 use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::{self as wf, Predicate};
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::resource::{
-    AliasInvalidation, Backing, ClearValue, Content, Invalidation, Region as ResourceRegion,
+    Access, AliasInvalidation, Backing, ClearValue, Content, Invalidation, Region as ResourceRegion,
     Resource, ResourceVersion, Storage, VersionId, checked_end,
 };
 use rdna::seal::{Evaluation, EvaluationPolicy, Off, RowKey};
@@ -54,6 +54,72 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         backing: &'a ReadBacking<'a>, versions: &'a ReadVersions<'a>,
     ) -> AliasPlan<'a> {
         AliasPlan { backing, versions }
+    }
+
+    /// The live provider shares the physical index for reads, remaps,
+    /// publication and replacement planning.
+    pub(in crate::gpu::native_frame) fn with_resource_alias_plan<T>(
+        &self, visit: impl FnOnce(&AliasPlan<'_>) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        let backing = |arena: &dyn Arena, reach| self.history_resource_backing(arena, reach);
+        let versions = |run, visit: &mut dyn FnMut(&ResourceVersion) -> Result<(), &'static str>| {
+            self.contents.ledger.history.visit_backed(run, visit)
+        };
+        visit(&Self::alias_plan(&backing, &versions))
+    }
+
+    /// Stage exact source clips from the same history used for publication.
+    /// The caller checks each producer edge outside the image lock, then
+    /// revalidates the clips before retaining or recording the sources.
+    pub(in crate::gpu::native_frame) fn retained_image_sources(
+        &self, arena: &dyn Arena, request: ResourceRegion, access: Access,
+        expected: Option<&[VersionId]>,
+    ) -> Result<Vec<super::version::ImageSource>, &'static str> {
+        self.retained_image_sources_with(arena, request, access, expected, &|arena, cell| {
+            let mark = arena.range_mark().ok_or("resource_backing_mark_unavailable")?;
+            crate::gpu::native_frame::cpu_writes::direct_cpu_clips(cell.bytes, mark)
+        })
+    }
+
+    /// A saved-command provider can supply its own physical runs without
+    /// substituting the active image at the requested virtual address.
+    pub(in crate::gpu::native_frame) fn retained_image_sources_with(
+        &self, arena: &dyn Arena, request: ResourceRegion, access: Access,
+        expected: Option<&[VersionId]>, backing: &ReadBacking<'_>,
+    ) -> Result<Vec<super::version::ImageSource>, &'static str> {
+        use super::version::{ImageSource, Producer, visit_image_cells};
+        let Resource::Image { id, surface, .. } = request.resource else {
+            return Err("resource_image_binding_required");
+        };
+        let history = self.image_content_history();
+        let layout = history.layout(id, surface.aspect)?;
+        let versions = |run, visit: &mut VisitVersion<'_>| self.contents.ledger.history.visit_backed(run, visit);
+        let aliases = Self::alias_plan(backing, &versions);
+        let mut pieces = Vec::new();
+        let mut runs = Vec::new();
+        visit_image_cells(layout, request, |cell| {
+            let entry = self.retained_resource_entry(cell)?;
+            if entry.sparse.is_some() && !self.resource_sparse_bound(entry, cell)? {
+                return Err(hole::ARENA_GAP);
+            }
+            runs.clear();
+            aliases.resident(arena, cell, &mut |_, run| {
+                runs.push(run);
+                Ok(())
+            })?;
+            history.inspect_image(cell, &runs, access, expected, &mut |region, proof| {
+                let index = runs.partition_point(|&run| run_bytes(run).base <= region.bytes.base);
+                let backing = index.checked_sub(1).and_then(|i| runs[i].clip(region.bytes).ok())
+                    .ok_or("resource_missing_backing")?;
+                let writer = match &proof.producer {
+                    Producer::Gpu { write, .. } => Some(write.declaration().op),
+                    Producer::Host { .. } => None,
+                };
+                pieces.push(ImageSource { region, backing, version: proof.id, writer });
+                Ok(())
+            })
+        })?;
+        Ok(pieces)
     }
 }
 

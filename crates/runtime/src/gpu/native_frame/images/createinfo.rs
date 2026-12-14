@@ -834,6 +834,18 @@ pub(in crate::gpu::native_frame::images) fn class_format_list(format: vk::Format
         .then_some([vk::Format::R32_SFLOAT, vk::Format::R32_UINT, vk::Format::R32_SINT])
 }
 
+/// The class-compatible formats of a storage image. The caller must create
+/// with MUTABLE_FORMAT in either case. Where image format lists are offered,
+/// it also attaches this list to retain the device's format-specific choices.
+pub(in crate::gpu::native_frame::images) fn storage_class_formats(
+    format: vk::Format, samples: vk::SampleCountFlags, usage: vk::ImageUsageFlags, srgb_pair: Option<vk::Format>,
+) -> Option<[vk::Format; 3]> {
+    if samples != vk::SampleCountFlags::TYPE_1 || !usage.contains(vk::ImageUsageFlags::STORAGE) || srgb_pair.is_some() {
+        return None;
+    }
+    class_format_list(format)
+}
+
 /// The create flags an image of `format` made viewable in its class takes: `MUTABLE_FORMAT` where `class_format_list` names one, else none. Pure.
 pub(in crate::gpu::native_frame::images) fn class_create_flags(format: vk::Format) -> vk::ImageCreateFlags {
     if class_format_list(format).is_some() { vk::ImageCreateFlags::MUTABLE_FORMAT } else { vk::ImageCreateFlags::empty() }
@@ -849,6 +861,18 @@ pub(in crate::gpu::native_frame::images) fn class_view_declared(image: vk::Forma
 mod class_list_tests {
     use super::*;
     use vk::Format as F;
+
+    #[test]
+    fn only_single_sample_r32_storage_images_take_the_class_list() {
+        use vk::{ImageUsageFlags as U, SampleCountFlags as S};
+        let r32 = Some([F::R32_SFLOAT, F::R32_UINT, F::R32_SINT]);
+        for f in r32.unwrap() {
+            assert_eq!(storage_class_formats(f, S::TYPE_1, U::SAMPLED | U::STORAGE, None), r32);
+            assert_eq!(storage_class_formats(f, S::TYPE_1, U::SAMPLED, None), None);
+            assert_eq!(storage_class_formats(f, S::TYPE_4, U::STORAGE, None), None);
+        }
+        assert_eq!(storage_class_formats(F::R8G8B8A8_UNORM, S::TYPE_1, U::STORAGE, Some(F::R8G8B8A8_SRGB)), None);
+    }
 
     /// The three 32-bit one-channel formats list each other and are the only formats with a list; every listed pair is a legal view of the other. Must change nothing: every other
     /// colour format (a 16-bit one, a two-channel 32-bit one, an sRGB pair, depth) has no list and no flag.

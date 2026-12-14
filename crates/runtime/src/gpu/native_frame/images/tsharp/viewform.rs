@@ -94,7 +94,7 @@ pub(super) fn form_view(s: &TextureSpec, form: ViewForm, write: bool, offer: &Vi
         ViewForm::Mixed => return Err(name::IMAGE_VIEW_FORMS_DIFFER),
         // A form the engine serves from an image of its own (`images/shadow.rs`, unit N20-DC3): the T#'s own image is bound as it is, with its own view, and the
         // consumer asks for the shadow or the class view of it. `bind_texture` takes the form off before it gets here; a use that still carries one gets the own view.
-        ViewForm::Shadow(_) | ViewForm::Class(_) => return Ok(own_view),
+        ViewForm::Shadow(_) | ViewForm::ShadowClass(..) | ViewForm::Class(_) => return Ok(own_view),
         ViewForm::As(d) => d,
     };
     let Some(own) = own_dim(&s.t) else { return Ok(own_view) };
@@ -315,7 +315,7 @@ mod tests {
         let s = spec(dim, t, 0, layers, 1);
         assert_eq!(form_view(&s, ViewForm::Mixed, false, &all), Err(name::IMAGE_VIEW_FORMS_DIFFER));
         // The forms the engine serves from an image of its own keep the own view of the T#, whatever the device offers (and are no foreign dimension).
-        for form in [ViewForm::Shadow(ImageDim::D2), ViewForm::Shadow(ImageDim::D2Array), ViewForm::Class(vk::Format::R32_UINT)] {
+        for form in [ViewForm::Shadow(ImageDim::D2), ViewForm::Shadow(ImageDim::D2Array), ViewForm::ShadowClass(ImageDim::D2, vk::Format::R32_UINT), ViewForm::Class(vk::Format::R32_UINT)] {
             let got = form_view(&s, form, false, &offer(false, false, false)).unwrap();
             assert!(got.own, "{form:?}");
             assert_eq!(declared_other(&t_of(3, 1, 0), form), None, "{form:?}");

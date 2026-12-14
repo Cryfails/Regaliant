@@ -628,22 +628,24 @@ fn submit_graphics_is_slot_zero_and_the_table_holds_eight() {
 }
 
 #[test]
-fn submit_ring_of_three_pools_then_ring_full_then_reuse_after_the_timeline_passes() {
+fn submit_ring_of_three_frame_pools_then_ring_full_then_reuse_after_the_timeline_passes() {
     let r = Rig::new();
     let g = r.gfx();
+    // One batch in each of three frames (a flip ends a frame): every pool of the ring holds a frame the device has not finished.
     for i in 0..RING {
         let c = r.spine.open_cmd(g).unwrap();
         assert_eq!(r.spine.open_cmd(g), Ok(c), "one command buffer per batch");
         r.spine.release(g, vec![label(A + 4 * i as u64, 1)]).unwrap();
+        r.spine.at_flip(g).unwrap();
     }
-    // The fourth batch has no pool: what is closed is submitted, then it waits and refuses by name.
+    // The fourth frame has no pool: what is closed is submitted, then it waits and refuses by name.
     let t = Instant::now();
     assert_eq!(r.spine.open_cmd(g), Err(Stop(name::RING_FULL_TIMEOUT)));
     assert!(t.elapsed() >= Duration::from_millis(55));
-    assert_eq!(r.fake.submitted(), vec![(0, vec![1, 2, 3])]);
+    assert_eq!(r.fake.submitted(), vec![(0, vec![1]), (0, vec![2]), (0, vec![3])]);
     assert_eq!(r.stats(g).t_ring_full, 1);
     assert!(r.fake.resets.lock().is_empty());
-    // The timeline passes batch 1 only: its pool is reset and reused, the other two are not.
+    // The timeline passes batch 1 only: its frame's pool is reset and reused, the other two are not.
     r.fake.complete(0, 1);
     r.step();
     r.spine.open_cmd(g).unwrap();

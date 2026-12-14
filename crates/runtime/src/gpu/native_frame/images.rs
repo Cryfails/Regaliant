@@ -3564,7 +3564,8 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     /// engine's image is presented as it is. A surface with a load hole is presented and counted (`present_display_unproven`); a display
     /// address no command that ran wrote, with an image held at it, presents the held image, counted the same way (`present_not_written`).
     /// With no image at all there is nothing to present from here (`display_source` has no `Io`, so it cannot make one from memory): the
-    /// absence is noted as before and the answer is `Ok(None)`. Cost: one flag test when strict; one count per unproven present.
+    /// absence is noted as before and the answer is `Ok(None)`. The flip path that has an `Io` asks `display_memory::display_pick` instead
+    /// (N8 round 2: it calls this first, then makes the picture from guest memory). Cost: one flag test when strict; one count per unproven present.
     fn display_source(&self, base: u64) -> Result<Option<Surface>, &'static str> {
         let carry = self.stand.carry && !self.stand.on;
         let written = self.written(base);
@@ -3993,6 +3994,440 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
                 c.device.destroy_buffer(buffer, None);
                 c.device.free_memory(memory, None);
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// N8 round 2 (G487): a flip's display address no engine image covers is presented from the game's memory
+// ---------------------------------------------------------------------------------------------
+
+/// The display of a flip with no written engine image. The PS5 scans out what display memory holds, and a CPU or the movie decoder may have
+/// written those bytes; so when `display_source` finds nothing the picture is made from guest memory (G487: the bytes are the game's, the run
+/// is counted unproven), through the store's own texture path (`bind_texture`: the upload from the arena and the detile, no new detiler),
+/// by the flip's own size, pixel format word and tiling mode. Black stays only where the address is not mapped at all.
+///
+/// Each field of the registered buffer and what is done for every value it can hold:
+/// * `address`: 0 and no showable size never reach here (`Flip::refusal`). A multiple of 256 below 2^48 is written into the descriptor's base
+///   (word 0 and word 1 bits 7:0); another value is refused `display_memory_base_unaligned` (a T# holds the base shifted by 8; the SDK places
+///   display buffers on 64 KiB).
+/// * `width`, `height`: 1 to `present::MAX_SIDE`; others refused `display_memory_size` (no image of that size can be made).
+/// * `pitch` (pixels): below the width is the width (a pitch below the width describes no surface); a tiled buffer takes it as the width of the
+///   surface it lays out (the blocks per row follow the pitch), a linear one as the custom row pitch of the descriptor (the store refuses a
+///   pitch that is not a multiple of 256 bytes by its own name, `texture_linear_pitch_unaligned`).
+/// * `tiling`: the SDK's two values, TILE (0, swizzle mode 27, 64 KiB R_X: the mode the title's own render targets and textures of the saves
+///   use, and a scan-out mode of RDNA2) and LINEAR (1); any other value is refused `display_memory_tiling_unknown` (the SDK defines no other).
+/// * `pixel_format`: by the word's size class (tag 0x80 8-bit, 0x81 10:10:10:2, 0xC0 16-bit float) for the twelve public words and every
+///   unlisted word that has a class; another tag is refused `display_memory_word_size_class` (no texel size to read memory by). A B-first word
+///   (pixel byte 0x00) reads as the red-first image shown through the red-blue swap (`livepresent::prepare_copy`).
+pub(super) mod display_memory {
+    use super::*;
+    use super::super::effects::FlipInfo;
+    use super::super::livepresent::{self, Source, SrcAt};
+    use super::super::offscreen::{self, DisplayLayout};
+
+    /// Names of what this path refuses (counted `display_memory_refused`, logged once each).
+    pub(in crate::gpu::native_frame) mod refusal {
+        pub const TILING: &str = "display_memory_tiling_unknown";
+        pub const WORD: &str = "display_memory_word_size_class";
+        pub const BASE: &str = "display_memory_base_unaligned";
+        pub const SIZE: &str = "display_memory_size";
+    }
+
+    /// `SceVideoOutTilingMode`: TILE (the GPU's tiled layout) and LINEAR (public SDK constants).
+    pub(in crate::gpu::native_frame) const TILING_TILE: u32 = 0;
+    pub(in crate::gpu::native_frame) const TILING_LINEAR: u32 = 1;
+    /// The swizzle mode of a TILE display buffer: gfx10 SW_64KB_R_X. Best evidence (G391, named): the title's own textures and render targets in the
+    /// saves use mode 27 (and 24), and AMD's display engine scans RDNA2 surfaces in the R_X modes.
+    pub(in crate::gpu::native_frame) const TILE_SW_MODE: u32 = 27;
+    /// T# formats of the three size classes (gfx10 IMG_FORMAT: 8_8_8_8_UNORM, 10_10_10_2_UNORM, 16_16_16_16_FLOAT; `format_table`), red first.
+    const FORMAT_8: u32 = 56;
+    const FORMAT_10: u32 = 50;
+    const FORMAT_16F: u32 = 71;
+    /// T# word 3: DST_SEL identity (X, Y, Z, W = 4, 5, 6, 7), TYPE 2D (9).
+    const DST_SEL_IDENTITY: u32 = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    const TYPE_2D: u32 = 9;
+    /// Named in the unproven counter's log line.
+    const MEMORY_UNPROVEN: &str = "display_from_memory";
+    const WINDOW_UNPROVEN: &str = "display_window";
+
+    /// A flip's display buffer as the game registered it (`sceVideoOutRegisterBuffers2`: the buffer's attribute and address).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::gpu::native_frame) struct DisplayBuffer {
+        pub address: u64,
+        pub width: u32,
+        pub height: u32,
+        /// Pixels per row.
+        pub pitch: u32,
+        pub pixel_format: u64,
+        pub tiling: u32,
+    }
+
+    impl DisplayBuffer {
+        pub(in crate::gpu::native_frame) fn of(info: &FlipInfo, tiling: u32) -> DisplayBuffer {
+            DisplayBuffer { address: info.address, width: info.width, height: info.height, pitch: info.pitch, pixel_format: info.pixel_format, tiling }
+        }
+
+        /// The flip's buffer with the tiling mode its registration set (`registered_tiling`; TILE where the registry names none).
+        pub(in crate::gpu::native_frame) fn registered(info: &FlipInfo) -> DisplayBuffer {
+            Self::of(info, registered_tiling(info.address).unwrap_or(TILING_TILE))
+        }
+    }
+
+    /// The tiling mode of the attribute the buffer at `address` was registered with: one lock of the video-out port per slot, only for a flip no
+    /// engine image covers.
+    pub(in crate::gpu::native_frame) fn registered_tiling(address: u64) -> Option<u32> {
+        (0..16).find_map(|i| crate::hle::libs::videoout::display_buffer(i).and_then(|(b, a)| (b.addr == address).then_some(a.tiling)))
+    }
+
+    /// What the store's texture path makes of a flip with no image.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::gpu::native_frame) enum Picked {
+        /// A surface to copy from `at`: an image made from memory (`Source::Memory`), or one of another base that holds the address (`Window`),
+        /// or the display's own surface (`Game`, what `display_source` answers).
+        Surface { surface: Surface, at: SrcAt, from: Source },
+        /// The address is not mapped at all: nothing to read; the present shows black (`display_unmapped`).
+        Unmapped,
+        /// The store makes no memory picture here (strict mode keeps `display_source`'s answer): the caller does what it did before.
+        NoImage,
+    }
+
+    /// The texels of a word's size class: the T# format and the texel size, and whether the word names blue first.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Texels {
+        pub format: u32,
+        pub bytes: u32,
+        pub b_first: bool,
+    }
+
+    /// The size class of a registered pixel format word. Every value: the twelve public words by their layout, an unlisted word by its tag,
+    /// another tag refused by name.
+    pub(super) fn texels_of(word: u64) -> Result<Texels, &'static str> {
+        let tag = (word >> 56) as u8;
+        let (format, bytes) = match offscreen::decode(word).layout {
+            Some(DisplayLayout::Rgba8 | DisplayLayout::Bgra8) => (FORMAT_8, 4),
+            Some(DisplayLayout::A2B10G10R10 | DisplayLayout::A2R10G10B10) => (FORMAT_10, 4),
+            Some(DisplayLayout::Rgba16F) => (FORMAT_16F, 8),
+            None => match tag {
+                0x80 => (FORMAT_8, 4),
+                0x81 => (FORMAT_10, 4),
+                0xC0 => (FORMAT_16F, 8),
+                _ => return Err(refusal::WORD),
+            },
+        };
+        Ok(Texels { format, bytes, b_first: (word >> 24) as u8 == 0x00 })
+    }
+
+    /// The row pitch of the surface in pixels: the registered pitch, never below the width.
+    fn pitch_of(b: &DisplayBuffer) -> u32 {
+        b.pitch.max(b.width)
+    }
+
+    /// The surface description of a buffer (what `buffer_bytes` sizes).
+    fn desc_of(b: &DisplayBuffer, t: Texels) -> Result<SurfaceDesc, &'static str> {
+        let linear = match b.tiling {
+            TILING_TILE => false,
+            TILING_LINEAR => true,
+            _ => return Err(refusal::TILING),
+        };
+        let side = 1..=super::super::present::MAX_SIDE;
+        let pitch = pitch_of(b);
+        if !side.contains(&b.width) || !side.contains(&b.height) || !side.contains(&pitch) {
+            return Err(refusal::SIZE);
+        }
+        Ok(SurfaceDesc {
+            sw_mode: if linear { 0 } else { TILE_SW_MODE },
+            format: t.format as u16,
+            width: if linear { b.width } else { pitch },
+            height: b.height,
+            levels: 1,
+            slices: 1,
+            linear_pitch: linear.then_some(pitch),
+        })
+    }
+
+    /// The guest bytes the buffer covers by its own layout (the extent of one slice), or why its layout refuses.
+    pub(super) fn buffer_bytes(b: &DisplayBuffer, t: Texels) -> Result<u64, &'static str> {
+        extent_bytes(&desc_of(b, t)?)
+    }
+
+    /// The 2D T# of the buffer: the descriptor the store's texture path takes, built from the registered attributes (the store's own idiom for a
+    /// surface it describes itself: it builds twin descriptors the same way). Linear buffers carry the row pitch (DEPTH and PITCH_MSB, RDNA2 ISA
+    /// Table 45; `linearpitch.rs`), tiled ones the pitch as their width.
+    pub(super) fn display_tsharp(b: &DisplayBuffer, t: Texels) -> Result<[u32; 8], &'static str> {
+        let d = desc_of(b, t)?;
+        if b.address & 0xFF != 0 || b.address >> 48 != 0 {
+            return Err(refusal::BASE);
+        }
+        let linear = d.linear_pitch.is_some();
+        let w = d.width - 1;
+        let w0 = (b.address >> 8) as u32;
+        let w1 = ((b.address >> 40) & 0xFF) as u32 | (t.format << 20) | ((w & 3) << 30);
+        // Word 2 bit 31 is the resource level (RDNA2 ISA Table 45: "Set to 1").
+        let w2 = (w >> 2) | ((d.height - 1) << 14) | (1 << 31);
+        let w3 = DST_SEL_IDENTITY | (d.sw_mode << 20) | (TYPE_2D << 28);
+        let w4 = d.linear_pitch.map_or(0, |p| ((p - 1) & 0x1FFF) | ((((p - 1) >> 13) & 1) << 13));
+        debug_assert_eq!(linear, d.sw_mode == 0);
+        Ok([w0, w1, w2, w3, w4, 0, 0, 0])
+    }
+
+    /// Whether nothing at the buffer's first byte, and (when its size is known) its last byte, is mapped: `hole::ARENA_GAP` is the arena's
+    /// name for memory outside every block. A buffer mapped at either end is read (the store names its own gaps).
+    fn unmapped(arena: &dyn Arena, address: u64, bytes: Option<u64>) -> bool {
+        let gap = |at: u64| matches!(arena.read(GuestRange { base: at, len: 1 }, &mut [0u8; 1]), Err(e) if e == hole::ARENA_GAP);
+        gap(address) && bytes.map_or(true, |n| n == 0 || gap(address.saturating_add(n - 1)))
+    }
+
+    /// Where in an image's own layout (level 0) guest byte offset `off` is, when it is the start of a texel the layout can name: the first
+    /// texel of array layer `off / slice_size`, or inside a layer the texel that starts a row of a linear layout, or that starts a tile block of
+    /// a tiled one (checked against the layout's own offset function, so a block whose first texel is not at the block's first byte is not
+    /// taken). None where the offset is not such a start (the memory route reads it instead). Pure.
+    pub(super) fn window_origin(layout: &NativeLayout, off: u64, layers: u32) -> Option<SrcAt> {
+        if layout.thick.is_some() || layout.msaa.is_some() {
+            return None;
+        }
+        let slice = layout.slice_size;
+        if slice == 0 {
+            return None;
+        }
+        let layer = u32::try_from(off / slice).ok().filter(|&l| l < layers.max(1))?;
+        let rem = off % slice;
+        if rem == 0 {
+            return Some(SrcAt { layer, ..SrcAt::default() });
+        }
+        let m = layout.mips.first()?;
+        if m.tail.is_some() {
+            return None;
+        }
+        let (x, y) = if layout.linear {
+            let elem = 1u64 << layout.elem_log2;
+            let row = u64::from(m.pitch) * elem;
+            if row == 0 || rem % elem != 0 {
+                return None;
+            }
+            (u32::try_from((rem % row) / elem).ok()?, u32::try_from(rem / row).ok()?)
+        } else {
+            let block = 1u64 << layout.block_log2;
+            if rem % block != 0 || layout.block_w == 0 || layout.block_h == 0 {
+                return None;
+            }
+            let n = rem >> layout.block_log2;
+            let per_row = u64::from((m.pitch / layout.block_w).max(1));
+            (u32::try_from((n % per_row) * u64::from(layout.block_w)).ok()?, u32::try_from((n / per_row) * u64::from(layout.block_h)).ok()?)
+        };
+        if x >= m.pitch || y >= m.padded_height || x >= m.texel_w || y >= m.texel_h {
+            return None;
+        }
+        (layout.offset(0, layer, x, y) == off).then_some(SrcAt { x, y, z: 0, layer })
+    }
+
+    impl<D: ImageDiagnostics> NativeImages<D> {
+        /// An image of another base that holds the display address inside it, and where its picture starts (`window_origin`): the nearest base
+        /// below the address, a held single-sample colour image of its own layout. None when no image holds the address at a texel start.
+        fn display_window(&self, address: u64) -> Option<(Surface, SrcAt)> {
+            let mut best: Option<(u64, Surface, SrcAt)> = None;
+            for (&base, e) in self.active.surfaces.iter() {
+                let Some((_, len)) = e.range else { continue };
+                if base >= address || address - base >= len || best.as_ref().is_some_and(|b| b.0 > base) {
+                    continue;
+                }
+                if e.aspect != vk::ImageAspectFlags::COLOR || e.samples != 1 || e.volume || e.image == vk::Image::null() {
+                    continue;
+                }
+                let (Some(last), Ok(layout)) = (e.last, e.layout.as_ref()) else { continue };
+                let Some(at) = window_origin(layout, address - base, e.layers) else { continue };
+                let surface = Surface { base, image: e.image, view: last.view, format: e.format, extent: vk::Extent3D { width: e.width, height: e.height, depth: 1 }, aspect: vk::ImageAspectFlags::COLOR, image_aspect: e.aspect };
+                best = Some((base, surface, at));
+            }
+            best.map(|(_, surface, at)| (surface, at))
+        }
+
+        /// The picture of a flip, chosen in this order. (1) The display's own surface (`display_source`: a command wrote it, or the store held it
+        /// under carry), as before. (2) Under carry only (G487: the proof is missing, not the memory), an image of another base that holds the
+        /// address at a texel start, read from there by its own pitch and layout (`Source::Window`, counted unproven). (3) The game's memory at the
+        /// address, made into an image by the store's texture path from the flip's own size, pixel word and tiling (`Source::Memory`, counted
+        /// unproven). Memory not mapped at all answers `Unmapped` (black). A word, tiling, base or size the path cannot describe is refused by
+        /// name (`refusal`) and counted `display_memory_refused`; so is a refusal of the store's own texture path.
+        /// Strict mode answers `NoImage` where `display_source` finds none, as before. Cost: the same as `display_source` when an image covers
+        /// the address; otherwise one pass over the surfaces and one texture bind, on a flip with no image only.
+        pub(in crate::gpu::native_frame) fn display_pick(&mut self, io: &mut Io<'_>, b: &DisplayBuffer) -> Result<Picked, &'static str> {
+            if let Some(surface) = self.display_source(b.address)? {
+                return Ok(Picked::Surface { surface, at: SrcAt::default(), from: Source::Game });
+            }
+            if !(self.stand.carry && !self.stand.on) {
+                return Ok(Picked::NoImage);
+            }
+            if let Some((surface, at)) = self.display_window(b.address) {
+                note_present_display_unproven(b.address, WINDOW_UNPROVEN);
+                return Ok(Picked::Surface { surface, at, from: Source::Window });
+            }
+            let refused = |why: &'static str| {
+                livepresent::note_memory_refused(why);
+                why
+            };
+            let texels = texels_of(b.pixel_format).map_err(refused)?;
+            let words = display_tsharp(b, texels).map_err(refused)?;
+            if unmapped(io.arena, b.address, buffer_bytes(b, texels).ok()) {
+                return Ok(Picked::Unmapped);
+            }
+            note_present_display_unproven(b.address, MEMORY_UNPROVEN);
+            let made = self.bind_texture(io, &words, false, ImageUses::default());
+            self.refills.refill.armed_volume = None;
+            let surface = made.map_err(refused)?;
+            Ok(Picked::Surface { surface, at: SrcAt::default(), from: Source::Memory })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const RGBA8: u64 = 0x8000_0000_2200_0000;
+        const BGRA8: u64 = 0x8000_0000_0000_0000;
+        const A2B10: u64 = 0x8100_0000_2200_0000;
+        const HDR: u64 = 0x8100_0704_2200_0000;
+        const F16: u64 = 0xC001_0006_2200_0000;
+        const F16_B: u64 = 0xC001_0006_0000_0000;
+
+        fn buf(w: u32, h: u32, pitch: u32, word: u64, tiling: u32) -> DisplayBuffer {
+            DisplayBuffer { address: 0x10_c125_0000, width: w, height: h, pitch, pixel_format: word, tiling }
+        }
+
+        /// Every pixel word: its size class, texel size and blue-first flag. The twelve public words, unlisted words by tag, other tags refused.
+        #[test]
+        fn display_memory_a_word_gives_its_size_class_and_b_first_and_an_unknown_tag_is_refused_by_name() {
+            let t = |w| texels_of(w);
+            assert_eq!(t(RGBA8), Ok(Texels { format: FORMAT_8, bytes: 4, b_first: false }));
+            assert_eq!(t(BGRA8), Ok(Texels { format: FORMAT_8, bytes: 4, b_first: true }));
+            assert_eq!(t(A2B10), Ok(Texels { format: FORMAT_10, bytes: 4, b_first: false }));
+            assert_eq!(t(0x8100_0000_0000_0000), Ok(Texels { format: FORMAT_10, bytes: 4, b_first: true }));
+            assert_eq!(t(HDR), Ok(Texels { format: FORMAT_10, bytes: 4, b_first: false }));
+            assert_eq!(t(0x8100_0704_0000_0000), Ok(Texels { format: FORMAT_10, bytes: 4, b_first: true }));
+            assert_eq!(t(F16), Ok(Texels { format: FORMAT_16F, bytes: 8, b_first: false }));
+            assert_eq!(t(F16_B), Ok(Texels { format: FORMAT_16F, bytes: 8, b_first: true }));
+            assert_eq!(t(0xC001_0707_2200_0000), Ok(Texels { format: FORMAT_16F, bytes: 8, b_first: false }));
+            assert_eq!(t(0x8100_0006_2200_0000), Ok(Texels { format: FORMAT_10, bytes: 4, b_first: false }));
+            assert_eq!(t(0x8000_0000_0000_0000 | 0x2200_0000), t(RGBA8));
+            // Unlisted words take their class from the tag (the engine draws them by their image's own format and counts them).
+            assert_eq!(t(0x8000_0000_2300_0000).map(|x| x.format), Ok(FORMAT_8));
+            assert_eq!(t(0x8101_0000_2200_0000).map(|x| x.format), Ok(FORMAT_10));
+            assert_eq!(t(0xC000_0000_2200_0000).map(|x| x.format), Ok(FORMAT_16F));
+            // A tag with no size class, and the empty word, are refused by name.
+            for word in [0u64, u64::MAX, 0x4800_0006_2200_0000, 0x8200_0000_2200_0000, 0x7F00_0000_0000_0000] {
+                assert_eq!(t(word), Err(refusal::WORD), "{word:#018x}");
+            }
+        }
+
+        /// The descriptor of a tiled and of a linear buffer, read back by the store's own decode (`texture_spec`): base, size, format, swizzle mode,
+        /// pitch, and the layout's bytes are the ones `buffer_bytes` says.
+        #[test]
+        fn display_memory_the_descriptor_decodes_to_the_registered_size_format_tiling_and_pitch() {
+            let t8 = texels_of(RGBA8).unwrap();
+            let tiled = display_tsharp(&buf(1920, 1080, 1920, RGBA8, TILING_TILE), t8).unwrap();
+            let spec = texture_spec(&tiled).unwrap();
+            assert_eq!((spec.t.base, spec.t.width, spec.t.height, spec.t.sw_mode, spec.t.ty), (0x10_c125_0000, 1920, 1080, TILE_SW_MODE, 9));
+            assert_eq!(spec.format, vk::Format::R8G8B8A8_UNORM);
+            assert_eq!(spec.layout.as_ref().unwrap().slice_size, buffer_bytes(&buf(1920, 1080, 1920, RGBA8, TILING_TILE), t8).unwrap());
+            // A pitch wider than the width: a tiled surface lays out its blocks by the pitch, shown as the width-by-height corner of it.
+            let wide = buf(1900, 1080, 1920, RGBA8, TILING_TILE);
+            assert_eq!(texture_spec(&display_tsharp(&wide, t8).unwrap()).unwrap().t.width, 1920);
+            assert_eq!(buffer_bytes(&wide, t8), buffer_bytes(&buf(1920, 1080, 1920, RGBA8, TILING_TILE), t8));
+            // A pitch below the width is the width.
+            assert_eq!(display_tsharp(&buf(1920, 1080, 100, RGBA8, TILING_TILE), t8), display_tsharp(&buf(1920, 1080, 1920, RGBA8, TILING_TILE), t8));
+            // Linear: swizzle mode 0 and the row pitch in the descriptor (a multiple of 256 bytes: 1920 * 4 = 30 * 256).
+            let linear = display_tsharp(&buf(1920, 1080, 1920, RGBA8, TILING_LINEAR), t8).unwrap();
+            let spec = texture_spec(&linear).unwrap();
+            assert_eq!((spec.t.sw_mode, spec.t.width, spec.t.height), (0, 1920, 1080));
+            assert_eq!(spec.layout.as_ref().unwrap().mips[0].pitch, 1920);
+            assert_eq!(spec.layout.as_ref().unwrap().slice_size, 1920 * 1080 * 4);
+            let padded = display_tsharp(&buf(1920, 1080, 2048, RGBA8, TILING_LINEAR), t8).unwrap();
+            assert_eq!(texture_spec(&padded).unwrap().layout.as_ref().unwrap().mips[0].pitch, 2048);
+            // The other size classes: 10-bit and 16-bit float, tiled; the swizzle is the buffer's, whatever the class.
+            let spec = texture_spec(&display_tsharp(&buf(3840, 2160, 3840, F16, TILING_TILE), texels_of(F16).unwrap()).unwrap()).unwrap();
+            assert_eq!((spec.format, spec.t.width, spec.t.height), (vk::Format::R16G16B16A16_SFLOAT, 3840, 2160));
+            let spec = texture_spec(&display_tsharp(&buf(1280, 720, 1280, A2B10, TILING_TILE), texels_of(A2B10).unwrap()).unwrap()).unwrap();
+            assert_eq!((spec.t.width, spec.t.height, spec.t.sw_mode), (1280, 720, TILE_SW_MODE));
+            // A B-first word reads as the red-first image (the swap is the output pass's): the descriptor does not differ.
+            assert_eq!(display_tsharp(&buf(64, 64, 64, BGRA8, TILING_TILE), texels_of(BGRA8).unwrap()), display_tsharp(&buf(64, 64, 64, RGBA8, TILING_TILE), t8));
+        }
+
+        /// A value the path cannot describe is refused by name, never guessed: tiling modes the SDK does not define, sizes, an unaligned base.
+        #[test]
+        fn display_memory_values_no_descriptor_holds_are_refused_by_name() {
+            let t8 = texels_of(RGBA8).unwrap();
+            for tiling in [2u32, 3, 7, u32::MAX] {
+                assert_eq!(display_tsharp(&buf(64, 64, 64, RGBA8, tiling), t8), Err(refusal::TILING), "tiling {tiling}");
+                assert_eq!(buffer_bytes(&buf(64, 64, 64, RGBA8, tiling), t8), Err(refusal::TILING));
+            }
+            let side = super::super::super::present::MAX_SIDE;
+            for (w, h, pitch) in [(0, 64, 64), (64, 0, 64), (side + 1, 64, side + 1), (64, side + 1, 64), (64, 64, side + 1)] {
+                assert_eq!(display_tsharp(&buf(w, h, pitch, RGBA8, TILING_TILE), t8), Err(refusal::SIZE), "{w}x{h} pitch {pitch}");
+            }
+            let mut b = buf(64, 64, 64, RGBA8, TILING_TILE);
+            for address in [0x10_c125_0004u64, 0x10_c125_0080, 1, 1 << 48] {
+                b.address = address;
+                assert_eq!(display_tsharp(&b, t8), Err(refusal::BASE), "{address:#x}");
+            }
+            b.address = 1 << 40;
+            assert!(display_tsharp(&b, t8).is_ok(), "bits 47:40 go to word 1");
+            assert_eq!(Tsharp::decode(&display_tsharp(&b, t8).unwrap()).base, 1 << 40);
+            // The largest side is a surface: the descriptor holds it (14 bits of height, 12 + 2 of width).
+            let t = display_tsharp(&buf(side, side, side, RGBA8, TILING_TILE), t8).unwrap();
+            assert_eq!((Tsharp::decode(&t).width, Tsharp::decode(&t).height), (side, side));
+        }
+
+        /// Memory that is nowhere (the arena's gap at both ends) is unmapped; mapped at either end is read.
+        #[test]
+        fn display_memory_an_address_with_nothing_mapped_at_its_first_and_last_byte_is_unmapped() {
+            use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+            let arena = OneRun { base: 0x1000, bytes: vec![0; 0x100], save_holes: vec![] };
+            assert!(unmapped(&arena, 0x9000, Some(0x100)), "both ends outside");
+            assert!(unmapped(&arena, 0x9000, None), "size unknown: the first byte decides");
+            assert!(!unmapped(&arena, 0x1000, Some(0x100)));
+            assert!(!unmapped(&arena, 0x1000, Some(0x4000)), "mapped at the first byte");
+            assert!(!unmapped(&arena, 0x0F00, Some(0x200)), "mapped at the last byte only");
+            assert!(unmapped(&arena, 0x9000, Some(0)), "an empty extent has no last byte");
+        }
+
+        /// The start of an address inside a larger image, by that image's own layout: a layer start, a row of a linear image, a tile block of a
+        /// tiled one. Never another texel than the one the layout puts at that byte.
+        #[test]
+        fn display_memory_a_window_start_is_the_texel_the_images_own_layout_puts_there() {
+            // Linear 256 x 64 RGBA8 (natural pitch 256 texels = 1024 bytes, a multiple of 256).
+            let desc = SurfaceDesc { sw_mode: 0, format: 56, width: 256, height: 64, levels: 1, slices: 1, linear_pitch: None };
+            let linear = NativeLayout::for_game(&desc).unwrap();
+            assert_eq!(window_origin(&linear, 0, 1), Some(SrcAt::default()));
+            assert_eq!(window_origin(&linear, 3 * 1024, 1), Some(SrcAt { y: 3, ..SrcAt::default() }));
+            assert_eq!(window_origin(&linear, 3 * 1024 + 40 * 4, 1), Some(SrcAt { x: 40, y: 3, z: 0, layer: 0 }));
+            assert_eq!(window_origin(&linear, 3 * 1024 + 2, 1), None, "inside a texel");
+            assert_eq!(window_origin(&linear, 64 * 1024, 1), None, "past the image");
+            // Layers: the start of layer k, and a row in layer k; a layer the image has not.
+            let layers = linear.slice_size;
+            assert_eq!(window_origin(&linear, 2 * layers, 3), Some(SrcAt { layer: 2, ..SrcAt::default() }));
+            assert_eq!(window_origin(&linear, 2 * layers + 1024, 3), Some(SrcAt { y: 1, z: 0, x: 0, layer: 2 }));
+            assert_eq!(window_origin(&linear, 3 * layers, 3), None);
+            // Tiled 512 x 512 RGBA8 mode 27: at the corner, at the start of every block (kept only where the layout puts the block's first texel on
+            // the block's first byte), and at no other byte.
+            let desc = SurfaceDesc { sw_mode: TILE_SW_MODE, format: 56, width: 512, height: 512, levels: 1, slices: 1, linear_pitch: None };
+            let tiled = NativeLayout::for_game(&desc).unwrap();
+            assert_eq!(window_origin(&tiled, 0, 1), Some(SrcAt::default()));
+            let (bw, bh) = (tiled.block_w, tiled.block_h);
+            let mut seen = 0;
+            for by in 0..(512 / bh) {
+                for bx in 0..(512 / bw) {
+                    let (x, y) = (bx * bw, by * bh);
+                    let off = tiled.offset(0, 0, x, y);
+                    match window_origin(&tiled, off, 1) {
+                        Some(at) => {
+                            assert_eq!(at, SrcAt { x, y, z: 0, layer: 0 }, "block ({bx}, {by})");
+                            seen += 1;
+                        }
+                        None => assert_ne!(off % (1 << tiled.block_log2), 0, "a block start the layout puts on its first byte is found: ({bx}, {by})"),
+                    }
+                }
+            }
+            assert!(seen >= 1, "at least the corner block");
+            assert_eq!(window_origin(&tiled, 4, 1), None, "inside a texel, inside a block");
         }
     }
 }

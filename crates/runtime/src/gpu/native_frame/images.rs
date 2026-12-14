@@ -32,6 +32,8 @@
 #![allow(dead_code)]
 
 mod create;
+pub(crate) mod native_conversion;
+pub(crate) mod native_sampler;
 #[cfg(test)]
 #[path = "images/wifimg_fixture.rs"]
 mod wifimg_fixture;
@@ -64,6 +66,7 @@ pub(super) mod depth_layout;
 mod evict;
 mod guestsync;
 mod ledger;
+pub(super) mod version;
 pub(super) mod alias_probe;
 mod rgb;
 mod msaaattach;

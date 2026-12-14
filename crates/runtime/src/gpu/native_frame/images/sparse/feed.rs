@@ -340,6 +340,9 @@ pub struct Feed {
     /// Registrations and removals so far: a replay count is not made twice for the same images and the same `mapchg` lines.
     epoch: u64,
     replay_done: Option<(u64, u64)>,
+    /// What [`Feed::map_current_over`] last read: the generation the feed had seen, the generation its read ended at, and the changes between as sorted,
+    /// disjoint ranges. Several checks in one stretch of recording ask the same question of the same log; one walk answers them all.
+    unpolled: Mutex<Option<(u64, u64, Vec<(u64, u64)>)>>,
 }
 
 impl Default for Feed {
@@ -350,7 +353,7 @@ impl Default for Feed {
 
 impl Feed {
     pub fn new() -> Feed {
-        Feed { gate: Arc::new(FeedGate { seen: AtomicU64::new(0), images: AtomicUsize::new(0), depth_images: AtomicUsize::new(0) }), dense: BTreeMap::new(), images: BTreeMap::new(), planes: BTreeMap::new(), max_len: 0, notes: FeedNotes::default(), epoch: 0, replay_done: None }
+        Feed { gate: Arc::new(FeedGate { seen: AtomicU64::new(0), images: AtomicUsize::new(0), depth_images: AtomicUsize::new(0) }), dense: BTreeMap::new(), images: BTreeMap::new(), planes: BTreeMap::new(), max_len: 0, notes: FeedNotes::default(), epoch: 0, replay_done: None, unpolled: Mutex::new(None) }
     }
 
     /// The lock-free side the submission path checks first.
@@ -360,6 +363,41 @@ impl Feed {
 
     pub fn image_count(&self) -> usize {
         self.images.len()
+    }
+
+    /// Whether the map changes the feed has not polled yet leave the image `id` at `span` (base, end) as its record has it: no change after the
+    /// feed's last poll meets any plane the image was registered with (the span itself when the feed does not follow the image). With nothing
+    /// unpolled this is the gate's answer, two atomic loads. Otherwise one read of the log's changes since the poll (at most
+    /// `mem::SPARSE_CHANGES_KEEP`), kept for the next question about the same two generations.
+    /// False when the log no longer reaches back, or moved again while it was read: a record is not taken for current on a guess.
+    /// The submission poll still owns the binds: this only says whether the record could differ over this image, never changes it.
+    pub(in crate::gpu::native_frame::images) fn map_current_over(&self, log: &dyn MapLog, id: SparseId, span: (u64, u64)) -> bool {
+        if !self.gate.moved(log) {
+            return true;
+        }
+        let seen = self.gate.seen.load(Ordering::Relaxed);
+        let now = log.generation();
+        let meets = |changes: &[(u64, u64)]| {
+            let planes = self.images.get(&(span.0, id)).map_or(std::slice::from_ref(&span), |img| img.planes.as_slice());
+            planes.iter().any(|&(lo, hi)| {
+                let first = changes.partition_point(|c| c.1 <= lo);
+                changes.get(first).is_some_and(|c| c.0 < hi)
+            })
+        };
+        let mut memo = self.unpolled.lock();
+        if let Some((from, through, changes)) = memo.as_ref()
+            && (*from, *through) == (seen, now)
+        {
+            return !meets(changes);
+        }
+        let Some((through, events)) = log.poll_changes_since(seen) else {
+            *memo = None;
+            return false;
+        };
+        let changes = merged_ranges(events.iter().map(|e| (e.start, e.end)));
+        let current = !meets(&changes) && log.generation() == through;
+        *memo = (through == now).then_some((seen, through, changes));
+        current
     }
 
     /// Compare only the map changes that can affect a source already proved complete.
@@ -1315,6 +1353,66 @@ pub(crate) mod tests {
         state[2].1 = Residency::NonResident;
         f.register(SparseId(1), vk::Image::from_raw(img), BASE, BASE + 4 * SLOT, Box::new(Slots { base: BASE, n: 4 }), state, 0);
         (f, Log::new(8), Mem::new(&[slot(2)]), Rec::default())
+    }
+
+    #[test]
+    fn a_record_is_current_over_an_image_unless_a_change_meets_its_span() {
+        let (mut feed, log, mem, mut io) = pool(7);
+        let (id, span) = (SparseId(1), (BASE, BASE + 4 * SLOT));
+        assert!(feed.map_current_over(&log, id, span), "nothing moved: the gate answers");
+        assert_eq!(log.since_calls.get(), 0, "and the log is not read");
+        // A change of other memory: the gate moved, the image's record did not.
+        log.change(BASE + 10 * SLOT, BASE + 11 * SLOT);
+        assert!(feed.gate().moved(&log));
+        assert!(feed.map_current_over(&log, id, span));
+        // Touching the span at either end, and an empty range inside it, meet no byte.
+        log.change(BASE - SLOT, BASE);
+        log.change(BASE + 4 * SLOT, BASE + 5 * SLOT);
+        log.change(BASE + SLOT, BASE + SLOT);
+        assert!(feed.map_current_over(&log, id, span), "edges and an empty range");
+        // One byte inside.
+        log.change(BASE + 3 * SLOT + 8, BASE + 3 * SLOT + 9);
+        assert!(!feed.map_current_over(&log, id, span));
+        // The poll takes the changes in: current again, and the gate agrees.
+        feed.poll(&log, &mem.answer(), &mut io);
+        assert!(!feed.gate().moved(&log));
+        assert!(feed.map_current_over(&log, id, span));
+    }
+
+    #[test]
+    fn current_over_reads_the_log_once_for_one_stretch_and_not_on_a_guess() {
+        let (feed, log, _, _) = pool(7);
+        let (id, span) = (SparseId(1), (BASE, BASE + 4 * SLOT));
+        log.change(BASE + 10 * SLOT, BASE + 11 * SLOT);
+        for _ in 0..5 {
+            assert!(feed.map_current_over(&log, id, span));
+        }
+        assert_eq!(log.since_calls.get(), 1, "five questions of one generation, one read");
+        log.change(BASE + SLOT, BASE + 2 * SLOT);
+        assert!(!feed.map_current_over(&log, id, span), "a new generation is read again");
+        assert_eq!(log.since_calls.get(), 2);
+        // The ring no longer reaches back: the history is lost, so the record is not taken for current.
+        let (feed, _, _, _) = pool(8);
+        let small = Log::new(1);
+        for k in 0..3 {
+            small.change(BASE + (10 + k) * SLOT, BASE + (11 + k) * SLOT);
+        }
+        assert!(feed.gate().moved(&small));
+        assert!(!feed.map_current_over(&small, id, span), "history lost");
+    }
+
+    #[test]
+    fn current_over_follows_every_plane_of_the_image_and_a_span_for_an_image_it_does_not() {
+        let mut feed = Feed::new();
+        let id = SparseId(3);
+        let planes = [(BASE, BASE + 2 * SLOT), (BASE + 20 * SLOT, BASE + 22 * SLOT)];
+        feed.register_planes(id, vk::Image::from_raw(5), &planes, Box::new(Slots { base: BASE, n: 2 }), all_resident(2), 0);
+        let log = Log::new(8);
+        log.change(BASE + 21 * SLOT, BASE + 21 * SLOT + 4);
+        assert!(!feed.map_current_over(&log, id, planes[0]), "a change in the second plane meets the image");
+        // An id the feed does not follow is asked by the span given.
+        assert!(feed.map_current_over(&log, SparseId(9), (BASE + 8 * SLOT, BASE + 9 * SLOT)));
+        assert!(!feed.map_current_over(&log, SparseId(9), (BASE + 20 * SLOT, BASE + 21 * SLOT + 8)));
     }
 
     #[test]

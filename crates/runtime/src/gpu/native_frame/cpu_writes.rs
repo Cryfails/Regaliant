@@ -10,6 +10,16 @@ use super::{
     resource::{Backing, CpuChange, CpuWriteHistory, Operation, Phase, WriteCursor},
 };
 
+/// The refusal name for a moved map, with a capped line that says which site took it and the bytes it asked about (R8: which `cpu_write_mapping_changed`
+/// refuses a live frame). Refusal path only: nothing is counted or printed when the map did not move.
+pub(in crate::gpu::native_frame) fn map_changed(site: &str, bytes: GuestRange) -> &'static str {
+    static LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+        crate::info!("NFRAME LIVE map_changed site={site} range={:#x}+{:#x}", bytes.base, bytes.len);
+    }
+    "cpu_write_mapping_changed"
+}
+
 /// Capture at the actual producer boundary, before recording the producer.
 /// Use one cursor per physical clip of the image plane or buffer. The caller
 /// supplies the backing already resolved for that operation.
@@ -24,7 +34,7 @@ pub(crate) fn capture_cpu_clip(
         || cursor.run.storage != expected.storage
         || cursor.run.mapping() != expected.mapping()
     {
-        return Err("cpu_write_mapping_changed");
+        return Err(map_changed("cpu_writes.capture_cpu_clip", bytes));
     }
     cursor.run.mark = expected.mark;
     Ok(cursor)
@@ -43,7 +53,7 @@ pub(crate) fn revalidate_cpu_clip(
     };
     let next = history.since(clip, &mut |change| match change {
         CpuChange::Written { .. } | CpuChange::PossiblyWritten(_) => Err("cpu_write_clip_changed"),
-        CpuChange::Remapped { .. } => Err("cpu_write_mapping_changed"),
+        CpuChange::Remapped { .. } => Err(map_changed("cpu_writes.revalidate_cpu_clip", bytes)),
     })?;
     let mut checked = clip;
     checked.advance(next.run, clip.run.watch, clip.run.mapping())?;
@@ -57,14 +67,14 @@ pub(crate) fn direct_cpu_clips(
     mark: super::issue::seam::RangeMark,
 ) -> Result<Vec<Backing>, &'static str> {
     let mut runs = crate::mem::resource_backing_runs(mark.map, bytes)
-        .ok_or("cpu_write_mapping_changed")?;
+        .ok_or_else(|| map_changed("cpu_writes.direct_cpu_clips_runs", bytes))?;
     let cpu = CpuWrites;
     for run in &mut runs {
         run.mark = mark;
         *run = capture_cpu_clip(&cpu, *run)?.run;
     }
     if cpu.generation().0 != mark.map {
-        return Err("cpu_write_mapping_changed");
+        return Err(map_changed("cpu_writes.direct_cpu_clips_generation", bytes));
     }
     Ok(runs)
 }

@@ -86,7 +86,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             crate::gpu::native_frame::cpu_writes::direct_cpu_clips(cell.bytes, mark)
         })?;
         if arena.range_mark().is_none_or(|current| current.map != mark.map) {
-            return Err("cpu_write_mapping_changed");
+            return Err(crate::gpu::native_frame::cpu_writes::map_changed("alias.retained_image_sources", request.bytes));
         }
         Ok(sources)
     }
@@ -109,8 +109,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut runs = Vec::new();
         visit_image_cells(layout, request, |cell| {
             let entry = self.retained_resource_entry(cell)?;
-            if entry.sparse.is_some() && !self.resource_sparse_bound(entry, cell)? {
-                note_gap("sparse_source_unbound", cell);
+            if entry.sparse.is_some()
+                && let Some(case) = self.sparse_bound_case(entry, cell, &sparse::feed::KernelLog)?
+            {
+                note_gap_case("sparse_source_unbound", case, cell);
                 return Err(hole::ARENA_GAP);
             }
             runs.clear();
@@ -211,7 +213,7 @@ pub(in crate::gpu::native_frame::images) fn validate_runs(runs: &[Backing]) -> R
         let bytes = run_bytes(run);
         if bytes.base < end { return Err("resource_alias_unproven"); }
         if run.mapping() != runs[0].mapping() {
-            return Err("cpu_write_mapping_changed");
+            return Err(crate::gpu::native_frame::cpu_writes::map_changed("alias.validate_runs", bytes));
         }
         run.clip(bytes)?;
         end = checked_end(bytes)?;
@@ -223,7 +225,18 @@ pub(in crate::gpu::native_frame::images) fn validate_runs(runs: &[Backing]) -> R
 /// with the mapping state behind it (`mem::backing_gap_report`). The first few only: a gap is a refusal, not a frame cost.
 pub(in crate::gpu::native_frame::images) fn note_gap(site: &str, reach: ResourceRegion) {
     static LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    if LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 24 { return; }
+    note_gap_line(&LINES, site, "", reach);
+}
+
+/// [`note_gap`] for a site that has more than one way to refuse: `case` names the one that fired (`sparse_unbound`: which test of the record).
+/// Its own cap, so the cases of one site do not use up the lines of the others.
+pub(in crate::gpu::native_frame::images) fn note_gap_case(site: &str, case: &str, reach: ResourceRegion) {
+    static LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    note_gap_line(&LINES, site, case, reach);
+}
+
+fn note_gap_line(lines: &std::sync::atomic::AtomicUsize, site: &str, case: &str, reach: ResourceRegion) {
+    if lines.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 24 { return; }
     let what = match reach.resource {
         Resource::Image { surface, span, .. } => format!("image base {:#x} {:?} levels {}..={} layers {}+{}",
             surface.base, surface.format, span.lo, span.hi, span.first, span.count),
@@ -231,7 +244,8 @@ pub(in crate::gpu::native_frame::images) fn note_gap(site: &str, reach: Resource
         Resource::Metadata(_) => "metadata".to_string(),
         Resource::Host => "host".to_string(),
     };
-    crate::info!("NFRAME LIVE arena_gap_reach site={site} reach={:#x}+{:#x} {what}: {}",
+    let case = if case.is_empty() { String::new() } else { format!(" case={case}") };
+    crate::info!("NFRAME LIVE arena_gap_reach site={site}{case} reach={:#x}+{:#x} {what}: {}",
         reach.bytes.base, reach.bytes.len, crate::mem::backing_gap_report(reach.bytes));
 }
 
@@ -256,7 +270,7 @@ impl AliasPlan<'_> {
         if let Some(mark) = arena.range_mark()
             && runs.first().is_some_and(|run| run.mark.map != mark.map)
         {
-            return Err("cpu_write_mapping_changed");
+            return Err(crate::gpu::native_frame::cpu_writes::map_changed("alias.resident_snapshot", reach.bytes));
         }
         Ok(runs)
     }

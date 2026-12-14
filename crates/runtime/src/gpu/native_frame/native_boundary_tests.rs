@@ -211,6 +211,16 @@ fn native_v_boundary_mapping_changes_reach_native_copy_validation() {
     );
 }
 
+#[test]
+fn native_v_boundary_sparse_unit_extent_unknown_is_catalogued_at_its_one_site() {
+    // A sparse unit whose guest bytes the layout does not say, and which may hold the cell a read asks about: the bound check cannot compare it by
+    // bytes, so it refuses under its own name (`resident_reach::sparse_bound_case`). A unit that cannot hold the cell is skipped, not refused.
+    let site = "runtime/src/gpu/native_frame/images/alias/resident_reach.rs";
+    assert!(WAVE2_UNCLASSIFIED.binary_search(&(site, "sparse_unit_extent_unknown")).is_ok());
+    let source = include_str!("images/alias/resident_reach.rs");
+    assert!(source.contains("Err(\"sparse_unit_extent_unknown\")"), "the site the catalogue names refuses under it");
+}
+
 // These named stubs and guards arrived in the contract merge, after the scan.
 const CONTRACT_GUARDS: &[&str] = &[
     "cpu_writes_history_unavailable",
@@ -408,6 +418,7 @@ const WAVE2_UNCLASSIFIED: &[(&str, &str)] = &[
     ("runtime/src/gpu/native_frame/images/alias/resident_reach.rs", "resource_image_layout_changed"),
     ("runtime/src/gpu/native_frame/images/alias/resident_reach.rs", "resource_image_layout_unavailable"),
     ("runtime/src/gpu/native_frame/images/alias/resident_reach.rs", "resource_invalid_subresource"),
+    ("runtime/src/gpu/native_frame/images/alias/resident_reach.rs", "sparse_unit_extent_unknown"),
     ("runtime/src/gpu/native_frame/images/create.rs", "resource_reshape_incomplete_record"),
     ("runtime/src/gpu/native_frame/images/create.rs", "resource_reshape_not_recorded"),
     ("runtime/src/gpu/native_frame/images/dcckeys.rs", "resource_clear_fill_changed"),

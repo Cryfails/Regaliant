@@ -370,6 +370,13 @@ impl PendingMaps {
         self.work.lock().changes.iter().any(|ch| ch.id == id)
     }
 
+    /// Whether the record of sparse image `id` waits for map work: work is waiting and some of it is the image's own. Work that changes other
+    /// images leaves this image's record as the store has it (a poll hands over a change only for an image whose units moved). With nothing
+    /// waiting: one relaxed atomic load, no lock.
+    pub fn waiting_for(&self, id: SparseId) -> bool {
+        self.waiting() && self.touches(id)
+    }
+
     /// The work, and nothing left.
     pub fn take(&self) -> MapWork {
         let mut w = self.work.lock();
@@ -432,6 +439,24 @@ pub(super) mod tests {
             Err(name::PRT_REPLAY_MAP_ORDER_UNPROVEN));
         assert!(bind.0.get().is_none());
         assert_eq!(bind.wait_after(0), Ok(None));
+    }
+
+    #[test]
+    fn waiting_for_is_the_images_own_work_only() {
+        let p = PendingMaps::default();
+        let (mine, other) = (SparseId(1), SparseId(2));
+        assert!(!p.waiting_for(mine), "nothing waits");
+        let change = |id| ImageChange {
+            id, image: vk::Image::null(), mapped: Vec::new(), unmapped: Vec::new(), tails: Vec::new(), bind_value: 0,
+            depth: Vec::new(), generation: 1, depth_tracked: false, refusal: None,
+        };
+        p.push(vec![MapEvent { map_gen: 2, start: 0x1000, end: 0x2000 }], vec![change(other)]);
+        assert!(p.waiting() && !p.waiting_for(mine), "another image's work, and the events alone, are not mine");
+        assert!(p.waiting_for(other));
+        p.push(Vec::new(), vec![change(mine)]);
+        assert!(p.waiting_for(mine));
+        p.take();
+        assert!(!p.waiting_for(mine) && !p.waiting_for(other), "taken");
     }
 
     #[test]

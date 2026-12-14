@@ -4,6 +4,7 @@
 //! Neither success path depends on the shared diagnostic ring.
 
 use ash::vk;
+use rdna::kernels;
 use rspirv::{
     binary::Assemble,
     dr::{self, Builder, Operand},
@@ -11,10 +12,10 @@ use rspirv::{
 };
 
 use super::super::{
+    bindless::Purpose,
     live_ring::LookupResults,
     resource::{
-        Input, LookupResult, LookupTicket, LookupValidation, Operation, Phase, QueueOrder,
-        TableVersion,
+        Input, LookupResult, LookupTicket, LookupValidation, Operation, QueueOrder, TableVersion,
     },
 };
 use crate::gpu::vk::ctx;
@@ -25,7 +26,7 @@ const ARGS_IN: usize = HEADER_WORDS;
 const ARGS_OUT: usize = ARGS_IN + ARG_WORDS;
 pub(crate) const SLOT_WORDS: usize = ARGS_OUT + ARG_WORDS;
 /// Zero means unwritten. Other values use the existing resolver refusal codes.
-pub(crate) const SUCCESS: u32 = u32::MAX;
+pub(crate) use rdna::kernels::RESOLVE_LOOKUP_SUCCESS as SUCCESS;
 
 pub(crate) fn result_header(words: &[u32]) -> Option<[u32; HEADER_WORDS]> {
     words.get(..HEADER_WORDS)?.try_into().ok()
@@ -36,6 +37,18 @@ pub(crate) enum IndirectKind {
     Dispatch,
     Draw,
     DrawIndexed,
+}
+
+impl IndirectKind {
+    fn argument_record(self) -> (u32, u32, u32) {
+        use kernels::*;
+        let draw_flags = ARGS_ZERO_VERTEX | ARGS_ZERO_INSTANCE | ARGS_ADD_VERTEX;
+        match self {
+            Self::Dispatch => (ARGS_FORM_DISPATCH, 12, ARGS_THREAD_DIMS | ARGS_TAIL_WORD),
+            Self::Draw => (ARGS_FORM_DRAW, 16, draw_flags),
+            Self::DrawIndexed => (ARGS_FORM_INDEXED, 20, draw_flags),
+        }
+    }
 }
 
 pub(crate) enum GuardArgs {
@@ -61,49 +74,128 @@ impl GuardArgs {
     }
 }
 
-/// The only addresses I supplies to resolver jobs for this command. A job
-/// writes SUCCESS only after creating the actual binding or bounded args.
-/// A missing job leaves zero. Each required outcome has one final writer.
-#[derive(Clone, Copy)]
+/// Adds the private outcome destination to each ordinary encoded resolver job.
+/// I records those records with `rdna::kernels::desc_resolve_guarded`.
+/// A missing job leaves zero. Reject two jobs targeting the same outcome.
 pub(crate) struct GuardWrites {
-    buffer: vk::Buffer,
-    offset: u64,
     address: u64,
-    required: u32,
+    written: Vec<bool>,
     args_binding: Option<u32>,
-}
-
-pub(crate) struct ArgumentWrites {
-    pub destination: (vk::Buffer, u64),
-    pub outcome: u64,
+    kind: IndirectKind,
+    max_dispatch: [u32; 3],
+    first_instance: bool,
 }
 
 impl GuardWrites {
-    pub(crate) fn outcome(self, binding: u32) -> Result<u64, &'static str> {
+    pub(crate) fn new(
+        address: u64,
+        required: usize,
+        args_binding: Option<u32>,
+        kind: IndirectKind,
+        max_dispatch: [u32; 3],
+        first_instance: bool,
+    ) -> Self {
+        Self {
+            address,
+            written: vec![false; required],
+            args_binding,
+            kind,
+            max_dispatch,
+            first_instance,
+        }
+    }
+
+    pub(crate) fn encode_binding(
+        &mut self,
+        binding: u32,
+        job: &mut [u32],
+    ) -> Result<(), &'static str> {
         if Some(binding) == self.args_binding {
             return Err("lookup_arguments_require_own_outcome");
         }
-        self.outcome_address(binding)
-    }
-
-    fn outcome_address(self, binding: u32) -> Result<u64, &'static str> {
-        if binding >= self.required {
-            return Err("lookup_binding_out_of_range");
+        let valid = matches!(job.first_chunk::<6>(), Some([kind, words, _, _, _, out2]) if
+            (*kind, *words) == (kernels::JOB_BUFFER, 4)
+            || (*kind, *words) == (kernels::JOB_IMAGE, 8)
+            || (*kind, *words) == (kernels::JOB_SAMPLER, 4)
+            || ((*kind, *words) == (kernels::JOB_LOAD, 1) && *out2 != 0));
+        if !valid {
+            return Err("lookup_invalid_job");
         }
-        Ok(self.address + 4 * (SLOT_WORDS as u64 + u64::from(binding)))
+        if job[0] == kernels::JOB_SAMPLER
+            && !job.get(7).is_some_and(|&purpose| {
+                purpose == Purpose::Sampler as u32 || purpose == Purpose::CompareSampler as u32
+            })
+        {
+            return Err("lookup_sampler_purpose_unproven");
+        }
+        self.encode(binding, job)
     }
 
-    /// The bounded argument-copy job owns both writes. SUCCESS means the
-    /// complete legal record, including all group or index and instance
-    /// bounds, was written. Static binding outcomes cannot fill this slot.
-    pub(crate) fn arguments(self) -> Result<ArgumentWrites, &'static str> {
+    fn encode(&mut self, binding: u32, job: &mut [u32]) -> Result<(), &'static str> {
+        let written = self
+            .written
+            .get_mut(binding as usize)
+            .ok_or("lookup_binding_out_of_range")?;
+        if *written {
+            return Err("lookup_outcome_already_encoded");
+        }
+        let address = self.address + 4 * (SLOT_WORDS as u64 + u64::from(binding));
+        kernels::set_resolve_lookup_outcome(job, address)?;
+        *written = true;
+        Ok(())
+    }
+
+    /// I supplies an ordered source and draw/index limits. The destination
+    /// and its outcome are both assigned here. The kernel validates the
+    /// record's words before its result can authorize indirect execution.
+    pub(crate) fn encode_arguments(&mut self, job: &mut [u32]) -> Result<(), &'static str> {
+        use kernels::*;
         let binding = self
             .args_binding
             .ok_or("lookup_unexpected_device_arguments")?;
-        Ok(ArgumentWrites {
-            destination: (self.buffer, self.offset + 4 * ARGS_IN as u64),
-            outcome: self.outcome_address(binding)?,
-        })
+        let (form, bytes, allowed_flags) = self.kind.argument_record();
+        let at = |word| word as usize;
+        if job.len() != at(RESOLVE_JOB_DWORDS)
+            || job[0] != JOB_ARGS
+            || job[1] != 0
+            || job[at(ARGS_FORM)] != form
+            || job[at(ARGS_COUNT)] != 1
+            || job[at(ARGS_FLAGS)] & !allowed_flags != 0
+        {
+            return Err("lookup_unproven_device_arguments");
+        }
+        let source = u64::from(job[at(ARGS_SRC)]) | (u64::from(job[at(ARGS_SRC) + 1]) << 32);
+        let valid_span =
+            |addr: u64, len| addr != 0 && addr % 4 == 0 && addr.checked_add(len).is_some();
+        if !valid_span(source, u64::from(bytes)) {
+            return Err("lookup_unproven_device_arguments");
+        }
+        if form == ARGS_FORM_DISPATCH && job[at(ARGS_LOCAL)..][..3].contains(&0) {
+            return Err("lookup_unproven_device_arguments");
+        }
+        if form == ARGS_FORM_DISPATCH && job[at(ARGS_FLAGS)] & ARGS_TAIL_WORD != 0 {
+            let tail =
+                u64::from(job[at(ARGS_TAIL_DST)]) | (u64::from(job[at(ARGS_TAIL_DST) + 1]) << 32);
+            if !valid_span(tail, 4) {
+                return Err("lookup_unproven_device_arguments");
+            }
+        }
+        self.encode(binding, job)?;
+        let address = self.address + 4 * ARGS_IN as u64;
+        job[2] = address as u32;
+        job[3] = (address >> 32) as u32;
+        job[at(ARGS_DST_STRIDE)] = bytes;
+        if form == ARGS_FORM_DISPATCH {
+            for (limit, device_limit) in job[at(ARGS_LIMITS)..][..3]
+                .iter_mut()
+                .zip(self.max_dispatch)
+            {
+                *limit = (*limit).min(device_limit);
+            }
+        } else if !self.first_instance {
+            job[at(ARGS_FLAGS)] |= ARGS_ZERO_INSTANCE;
+        }
+        Ok(())
     }
 }
 
@@ -219,12 +311,9 @@ impl LookupBuffer {
         ticket: &LookupTicket,
         order: &dyn QueueOrder,
     ) -> Result<(), &'static str> {
-        let Some(words) = self.results.pending_words(ticket)? else {
+        let Some(words) = self.results.ready_words(ticket, order)? else {
             return Ok(());
         };
-        if order.phase(ticket.resolver.batch).map_err(|stop| stop.0)? != Phase::Completed {
-            return Ok(());
-        }
         // SAFETY: the exact batch is complete and the guard recorded host
         // visibility. The coherent header stays reserved for this ticket.
         let header =
@@ -243,16 +332,13 @@ impl LookupBuffer {
         ticket: &LookupTicket,
         order: &dyn QueueOrder,
     ) -> Result<(), &'static str> {
-        if order.phase(ticket.consumer.batch).map_err(|stop| stop.0)? != Phase::Completed {
-            return Err("lookup_pending");
-        }
-        self.results.retire(ticket)
+        self.results.retire_completed(ticket, order)
     }
 
     /// SAFETY: the recorder must have discarded the command buffer and ruled
     /// out any submission of it. A split with submitted work needs retire.
     pub(crate) unsafe fn discard(&mut self, ticket: &LookupTicket) -> Result<(), &'static str> {
-        self.results.retire(ticket)
+        unsafe { self.results.discard(ticket) }
     }
 }
 
@@ -289,7 +375,7 @@ pub(crate) struct ResolverValidation<'a, F> {
     failed_recording: Option<LookupTicket>,
 }
 
-impl<'a, F: FnOnce(GuardWrites) -> Result<(), &'static str>> ResolverValidation<'a, F> {
+impl<'a, F: FnOnce(&mut GuardWrites) -> Result<(), &'static str>> ResolverValidation<'a, F> {
     pub(crate) fn new(
         storage: &'a mut LookupBuffer,
         cb: vk::CommandBuffer,
@@ -320,7 +406,7 @@ impl<'a, F: FnOnce(GuardWrites) -> Result<(), &'static str>> ResolverValidation<
     }
 }
 
-impl<F: FnOnce(GuardWrites) -> Result<(), &'static str>> LookupValidation
+impl<F: FnOnce(&mut GuardWrites) -> Result<(), &'static str>> LookupValidation
     for ResolverValidation<'_, F>
 {
     fn guard(
@@ -370,13 +456,14 @@ impl<F: FnOnce(GuardWrites) -> Result<(), &'static str>> LookupValidation
             slot.write_bytes(0, words);
             std::ptr::copy_nonoverlapping(args.as_ptr(), slot.add(ARGS_IN), args.len());
         }
-        let recorded = record(GuardWrites {
-            buffer: self.storage.buffer,
-            offset,
+        let recorded = record(&mut GuardWrites::new(
             address,
-            required: ticket.required,
+            inputs.len(),
             args_binding,
-        });
+            kind,
+            self.storage.max_dispatch,
+            self.storage.first_instance,
+        ));
         if let Err(why) = recorded {
             self.failed_recording = Some(ticket);
             return Err(why);

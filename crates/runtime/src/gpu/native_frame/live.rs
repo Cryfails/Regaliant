@@ -2088,6 +2088,26 @@ pub struct SpineRecorder {
     side_scope: u32,
     /// The graphics side batch being recorded (`submit::side`): while it is open every command goes into its command buffer.
     side: Option<OpenSide>,
+    /// Where the queue's command-processor operations sit among its commands (`CpOrder`).
+    cp_order: CpOrder,
+}
+
+/// Where a command-processor operation (WRITE_DATA, RELEASE_MEM data, DMA_DATA copy and fill, LOD stats) of a queue sits among the queue's
+/// commands, so that its version in the resource history is ordered the way the queue runs it.
+///
+/// The reader hands the live queue a CP operation with no command number. Its place is the last command the queue's hooks saw
+/// (`SpineRecorder::note_command`): that command's `At`, with `seq` moved up by `group`. A group is the CP operations that follow one
+/// command in one submission, batch and recording. A group holds at least one packet, so `seq + group` is never past the packet that
+/// made the operation, and so never at or past the next command's own number; the `submit` is the command's plus the submissions the
+/// queue began since (`SpineRecorder::note_submission`, one per reader submission). `ordinal` orders the operations of one group.
+/// Costs a few integer stores per CP operation.
+#[derive(Default)]
+struct CpOrder {
+    base: Option<At>,
+    submits: u64,
+    group: u64,
+    ordinal: u32,
+    key: Option<(u64, u64, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -2188,6 +2208,7 @@ impl SpineRecorder {
             side_ok,
             side_scope: 0,
             side: None,
+            cp_order: CpOrder::default(),
         }
     }
 
@@ -2768,6 +2789,135 @@ impl SpineRecorder {
         }
     }
 
+}
+
+/// A command-processor data write as the resource history sees it (`LiveQueue::cp_store`). Vulkan: a transfer write (vkCmdUpdateBuffer,
+/// vkCmdFillBuffer, vkCmdCopyBuffer) is a GPU write of the buffer range, in the order the queue records it; a later read of those bytes
+/// by a dispatch is ordered after it by the barrier `order_cp` records, and finds it in the history as it finds a dispatch's write.
+impl SpineRecorder {
+    /// The queue's hooks saw a command (a draw, a dispatch, a flip) at `at`: CP operations from here are after it.
+    pub(super) fn note_command(&mut self, at: At) {
+        self.cp_order = CpOrder { base: Some(at), ..CpOrder::default() };
+    }
+
+    /// The queue's number, before it has seen a command: CP operations are placed after the start of the queue.
+    pub(super) fn seed_cp_queue(&mut self, queue: u32) {
+        if self.cp_order.base.is_none() {
+            self.cp_order.base = Some(At { queue, submit: 0, packet: 0, seq: 0 });
+        }
+    }
+
+    /// The reader began a submission (`LiveCp::before_submission`).
+    pub(super) fn note_submission(&mut self) {
+        self.cp_order.submits += 1;
+    }
+
+    /// The next CP operation of the open batch, ordered after every command and CP operation before it on this queue and before every one
+    /// after it (see `CpOrder`). Err: the queue has seen no command and was not seeded.
+    fn cp_operation(&mut self) -> Result<super::resource::Operation, &'static str> {
+        use super::resource::WriteClaims;
+        let base = self.cp_order.base.ok_or("cp_order_unseen")?;
+        let place = self.operation(base, 0)?;
+        let key = (self.cp_order.submits, place.batch.value, place.recording);
+        if self.cp_order.key != Some(key) {
+            self.cp_order.key = Some(key);
+            self.cp_order.group += 1;
+            self.cp_order.ordinal = 0;
+        }
+        self.cp_order.ordinal += 1;
+        let at = At { queue: base.queue, submit: base.submit + self.cp_order.submits, packet: base.packet, seq: base.seq + self.cp_order.group };
+        self.operation(at, self.cp_order.ordinal)
+    }
+
+    /// Runs the CP write `record` over `region` and publishes its version: the bytes of `region` hold `content` in the history from this
+    /// operation on, and a refused writer's blocker over exactly those bytes is retired (`History::publish`). `runs` are the bytes' backing.
+    /// The first result is the write's own: an Err means `record` failed and nothing was published. The second is why the version could not be
+    /// published after the write was recorded (the write stands; a blocker is installed over its bytes, so no later read takes the older
+    /// version of them).
+    fn cp_publish(
+        &mut self, region: super::resource::Region, runs: &[super::resource::Backing],
+        content: impl FnOnce(super::resource::Operation) -> super::resource::Content,
+        record: impl FnOnce(&mut Self) -> Result<(), &'static str>,
+    ) -> (Result<(), &'static str>, Option<&'static str>) {
+        use super::resource::{BindingProof, Coverage, Store, WriteClaims, WriteDeclaration};
+        self.begin_call();
+        let placed = match self.begin() {
+            Some(cb) => self.cp_operation().map(|op| (cb, op)),
+            None => Err(self.failed.get().unwrap_or("write_operation_not_open")),
+        };
+        let (cb, op) = match placed {
+            Ok(placed) => placed,
+            Err(why) => return (record(self), Some(why)),
+        };
+        let declaration = WriteDeclaration { op, output: 0, usage: Use::TransferDst, reach: region, load: Coverage::None, overwrite: Coverage::Whole };
+        let claim = match WriteClaims::declare(self, declaration, &BindingProof::Prepared(op)) {
+            Ok(claim) => match WriteClaims::reserve(self, claim, cb, runs) {
+                Ok(()) => Ok(claim),
+                Err(why) => {
+                    let _ = WriteClaims::cancel(self, claim);
+                    Err(why)
+                }
+            },
+            Err(why) => Err(why),
+        };
+        let claim = match claim {
+            Ok(claim) => claim,
+            Err(why) => {
+                let done = record(self);
+                if done.is_ok() {
+                    self.cp_block(op, region, runs, why);
+                }
+                return (done, Some(why));
+            }
+        };
+        let content = content(op);
+        let done = record(self);
+        if done.is_err() {
+            let _ = WriteClaims::cancel(self, claim);
+            return (done, None);
+        }
+        let mut writes = Vec::new();
+        let store = Store { region, overwrite: Coverage::Whole, content, origin: None };
+        if let Err(why) = WriteClaims::recorded(self, claim, cb, &[store], &mut writes) {
+            return (done, Some(why));
+        }
+        let shared = match self.arena.resource_providers().and_then(|providers| providers.store()) {
+            Ok(shared) => shared,
+            Err(why) => return (done, Some(why)),
+        };
+        let mut ids = Vec::new();
+        (done, self.publish_writes(&shared, &mut writes, None, &mut ids).err())
+    }
+
+    /// A CP write was recorded and its version could not be published: its bytes get a blocker (a refusal by `why`) so that no later read
+    /// takes what the history held of them before. Only a bytes range with a backing can hold one.
+    fn cp_block(&self, op: super::resource::Operation, region: super::resource::Region, runs: &[super::resource::Backing], why: &'static str) {
+        use super::resource::{Blocker, Resource, checked_end};
+        let Ok(shared) = self.arena.resource_providers().and_then(|providers| providers.store()) else { return };
+        let reach = region.bytes;
+        let Ok(end) = checked_end(reach) else { return };
+        let result = shared.live_history(&mut |history| {
+            for &run in runs {
+                let held = write_claims::backing_bytes(run);
+                let base = reach.base.max(held.base);
+                let len = end.min(checked_end(held)?).saturating_sub(base);
+                if len == 0 {
+                    continue;
+                }
+                let bytes = GuestRange { base, len };
+                let mut part = super::resource::Region { bytes, ..region };
+                if let Resource::Buffer(buffer) | Resource::Metadata(buffer) = &mut part.resource {
+                    buffer.offset = buffer.offset.checked_add(base - reach.base).ok_or("resource_physical_overflow")?;
+                    buffer.len = len;
+                }
+                history.block(Blocker::Skipped { at: op.at, region: part, backing: Some(run.clip(bytes)?), why })?;
+            }
+            Ok(())
+        });
+        if let Err(protection) = result {
+            self.spine.stop_session(protection);
+        }
+    }
 }
 
 impl Recorder for SpineRecorder {
@@ -6957,7 +7107,12 @@ impl super::lodfeed::LodSink for LiveQueue {
         let ring = self.shared.rings.get().map_or(0, |r| r.current().addr);
         let done = (|| {
             let b = self.locate(d)?;
-            self.rec.lock().cp_lod_stats(b, &plan, ring)
+            let content = match plan.taints.first() {
+                Some(why) => super::resource::Content::Unknown(*why),
+                None => super::resource::Content::Plain,
+            };
+            let mut rec = self.rec.lock();
+            self.cp_store(&mut rec, d, b, |_| content, |rec| rec.cp_lod_stats(b, &plan, ring))
         })();
         match done {
             Ok(()) => {
@@ -6975,7 +7130,86 @@ impl super::lodfeed::LodSink for LiveQueue {
     }
 }
 
+/// CP writes in the resource history. The first lines of a CP write that was recorded and could not be published are logged (the count is kept).
+static CP_UNPUBLISHED: AtomicU64 = AtomicU64::new(0);
+/// The name of the last one (for tests).
+#[cfg(test)]
+static CP_LAST: Mutex<Option<&'static str>> = Mutex::new(None);
+
+fn note_cp_unpublished(why: &'static str, r: GuestRange) {
+    #[cfg(test)]
+    { *CP_LAST.lock() = Some(why); }
+    if CP_UNPUBLISHED.fetch_add(1, Ordering::Relaxed) < 24 {
+        crate::info!("NFRAME LIVE cp_unpublished {why} {:#x}+{:#x}", r.base, r.len);
+    }
+}
+
 impl LiveQueue {
+    /// The backing a CP write over `region` publishes against: the same runs a dispatch reading the bytes pins (`resolve::resident_runs`).
+    /// None: an image (or the metadata of one) holds some of the bytes, and the image store owns what a CP write does to them (`void_fills`,
+    /// `meta_filled`). A buffer or host version of the bytes is no reason: the publication cuts it (`History::publish`).
+    fn cp_runs(&self, region: super::resource::Region) -> Result<Option<Vec<super::resource::Backing>>, &'static str> {
+        let arena = QueueArena::new(&self.shared.arena, &self.spine, self.slot);
+        let images = LockedImages::new(self.shared.clone(), self.slot);
+        let runs = super::resolve::resident_runs(&arena, &images, region)?;
+        let mut cuts = Vec::new();
+        images.with_aliases(&mut |aliases| aliases.cuts(region, &runs, &mut cuts))?;
+        let image_held = cuts.iter().any(|cut| matches!(cut.affected.resource,
+            super::resource::Resource::Image { .. } | super::resource::Resource::Metadata(_)));
+        Ok((!image_held).then_some(runs))
+    }
+
+    /// What a CP copy leaves in its destination: the source's bytes if every one of them is a version this operation may read, else the
+    /// refusal a dispatch reading the source would get (a copy never turns a refused or unwritten source into a readable destination).
+    fn cp_source_content(&self, op: super::resource::Operation, bytes: GuestRange, buffer: BufRef) -> super::resource::Content {
+        use super::resource::{Access, Content, Dependency, Region, Resource};
+        let region = Region { resource: Resource::Buffer(buffer), bytes, rect: None, z: None, samples: None };
+        let arena = QueueArena::new(&self.shared.arena, &self.spine, self.slot);
+        let images = LockedImages::new(self.shared.clone(), self.slot);
+        let runs = match super::resolve::resident_runs(&arena, &images, region) {
+            Ok(runs) => runs,
+            Err(why) => return Content::Unknown(why),
+        };
+        let access = Access::Gpu { op, usage: Use::TransferSrc };
+        match arena.visibility().and_then(|visibility| visibility.check(access, region, &runs)) {
+            Ok(Dependency::Ready) => Content::Plain,
+            Ok(_) => Content::Unknown("cp_copy_source_dependency_pending"),
+            Err(why) => Content::Unknown(why),
+        }
+    }
+
+    /// Records a CP write of `r` (`record`) and publishes its version (`content`, given the operation that wrote it) in the resource history,
+    /// in the queue's order, so a later dispatch reading the bytes pins it. Nothing is published, and the write is recorded as before, when the
+    /// history is not on (no providers), when an image holds some of the bytes, or when the bytes' backing is not at hand: the last is counted.
+    /// Cost: one backing lookup, one alias query and one history publication per CP write.
+    fn cp_store(
+        &self, rec: &mut SpineRecorder, r: GuestRange, b: BufRef,
+        content: impl FnOnce(super::resource::Operation) -> super::resource::Content,
+        record: impl FnOnce(&mut SpineRecorder) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        if r.len == 0 || self.shared.arena.resource_providers.get().is_none() {
+            return record(rec);
+        }
+        let region = super::resource::Region { resource: super::resource::Resource::Buffer(b), bytes: r, rect: None, z: None, samples: None };
+        match self.cp_runs(region) {
+            Ok(Some(runs)) => {
+                let (done, unpublished) = rec.cp_publish(region, &runs, content, record);
+                if let Some(why) = unpublished {
+                    note_cp_unpublished(why, r);
+                }
+                done
+            }
+            Ok(None) => {
+                note_cp_unpublished("cp_write_over_image_memory", r);
+                record(rec)
+            }
+            Err(why) => {
+                note_cp_unpublished(why, r);
+                record(rec)
+            }
+        }
+    }
+
     fn note_word_replacements(&self, words: &[(u64, u32)], mapping: u64) {
         if !self.shared.words.has_notes() { return; }
         for run in words.chunk_by(|a, b| {
@@ -6997,6 +7231,7 @@ impl LiveCp for LiveQueue {
 
     fn before_submission(&self) {
         self.shared.sparse_submission(&self.spine, &self.holes);
+        self.rec.lock().note_submission();
     }
 
     fn stream_words(&self, words: &[(u64, u32)], label: Option<(u64, u64, bool)>) -> Result<StreamWords, Stop> {
@@ -7011,7 +7246,8 @@ impl LiveCp for LiveQueue {
             let r = GuestRange { base: addr, len: 4 * vals.len() as u64 };
             let done = (|| {
                 let b = self.locate(r)?;
-                self.rec.lock().cp_write(b, &vals)
+                let mut rec = self.rec.lock();
+                self.cp_store(&mut rec, r, b, |_| super::resource::Content::Plain, |rec| rec.cp_write(b, &vals))
             })();
             if let Err(n) = done {
                 refused = Some(self.unrecorded(r, if n == hole::ARENA_GAP { name::CP_NOT_RECORDED } else { n }));
@@ -7048,7 +7284,8 @@ impl LiveCp for LiveQueue {
             let r = GuestRange { base: addr, len: 4 * vals.len() as u64 };
             let done = (|| {
                 let b = self.locate(r)?;
-                self.rec.lock().cp_write(b, &vals)
+                let mut rec = self.rec.lock();
+                self.cp_store(&mut rec, r, b, |_| super::resource::Content::Plain, |rec| rec.cp_write(b, &vals))
             })();
             if let Err(n) = done {
                 return Err(self.unrecorded(r, if n == hole::ARENA_GAP { name::CP_NOT_RECORDED } else { n }));
@@ -7066,7 +7303,8 @@ impl LiveCp for LiveQueue {
         let mapping = crate::mem::MAP_GEN.load(Ordering::Acquire);
         let done = (|| {
             let (sb, db) = (self.locate(s)?, self.locate(d)?);
-            self.rec.lock().cp_copy(sb, db)
+            let mut rec = self.rec.lock();
+            self.cp_store(&mut rec, d, db, |op| self.cp_source_content(op, s, sb), |rec| rec.cp_copy(sb, db))
         })();
         if done.is_ok() {
             if self.shared.note_copy(s, d, self.slot, &self.spine) {
@@ -7085,7 +7323,9 @@ impl LiveCp for LiveQueue {
         let mapping = crate::mem::MAP_GEN.load(Ordering::Acquire);
         let done = (|| {
             let b = self.locate(d)?;
-            self.rec.lock().cp_fill(b, value)
+            let mut rec = self.rec.lock();
+            self.cp_store(&mut rec, d, b, |_| super::resource::Content::Clear(super::resource::ClearValue::Fill(value)),
+                |rec| rec.cp_fill(b, value))
         })();
         if done.is_ok() {
             self.shared.cut_fresh();
@@ -7115,6 +7355,7 @@ impl LiveCp for LiveQueue {
         let _call = InCall::new(&self.shared.flight, self.slot);
         let mut rec = self.rec.lock();
         rec.begin_call();
+        rec.note_command(at);
         self.shared.leaf.close();
         let gfx = self.shared.counts.flips.load(Ordering::Relaxed);
         static PROBE: OnceLock<bool> = OnceLock::new();
@@ -7331,6 +7572,7 @@ impl DispatchSink for LiveDispatch {
         self.images.set_occurrence(*at);
         let mut rec = self.rec.lock();
         rec.begin_call();
+        rec.note_command(*at);
         sh.staging_pressure(&mut rec);
         let mut holes = LiveHoles::new(self.holes.clone());
         if let Err(why) = sh.sync_cpu_resource_events() {
@@ -7404,6 +7646,7 @@ impl DispatchSink for LiveDispatch {
         let dcc = DccCommandScope::begin(&sh, *at, "dispatch", None, None);
         let mut rec = self.rec.lock();
         rec.begin_call();
+        rec.note_command(*at);
         sh.staging_pressure(&mut rec);
         let mut holes = LiveHoles::new(self.holes.clone());
         // (A dispatch the book skipped before the sink has no verdict of the sink's: it is a refused dispatch.)
@@ -7508,6 +7751,7 @@ impl LiveDraws {
         let dcc = DccCommandScope::begin(&sh, at, "draw", None, Some(c.regs));
         let mut rec = self.rec.lock();
         rec.begin_call();
+        rec.note_command(at);
         sh.staging_pressure(&mut rec);
         let mut holes = LiveHoles::new(self.holes.clone());
         if let Err(why) = sh.sync_cpu_resource_events() {
@@ -8864,6 +9108,7 @@ pub fn install(reader: &mut Reader) -> Result<bool, String> {
     }).clone().map_err(|e| super::boot::store_stop_reason_at(&root, &e))?;
     let gpu = LiveGpu::new(Box::new(super::compute::VkGpu::new()), spine.clone(), slot);
     let (queue, dispatch, draws) = queue_parts(g.shared.clone(), spine, slot, reader.queue == crate::gpu::GFX, g.slots.clone(), Box::new(VkOps), Box::new(gpu));
+    queue.rec.lock().seed_cp_queue(reader.queue);
     reader.host = Arc::new(GuardHost { inner: reader.host.clone(), arena: g.shared.arena.clone(), holes: queue.holes.clone() });
     if let Some(cs) = reader.cs.as_mut() {
         cs.sink = Some(Box::new(dispatch));
@@ -10673,6 +10918,150 @@ mod tests {
         mem::MEM.lock().map(base, mem::PAGE, VmaKind::Flexible,
             mem::PROT_CPU_READ | mem::PROT_CPU_WRITE, 0, 0, "n16bcd replacement").unwrap();
         assert!(providers.cpu_read(&r.arena, first.bytes, std::time::Instant::now(), &pending).is_err());
+    }
+
+    // ---- U1: command-processor data writes publish versions in the resource history ----
+
+    /// One window over the game's memory, handed out as an import of that memory (a direct backing, as the live engine has).
+    struct CpWindow;
+
+    impl Windows for CpWindow {
+        fn window(&self, bytes: GuestRange) -> Result<BufRef, &'static str> { OneWindow.window(bytes) }
+        fn imported_window(&self, bytes: GuestRange) -> Option<BufRef> { self.window(bytes).ok() }
+        fn guest_of(&self, buffer: vk::Buffer) -> Option<u64> { OneWindow.guest_of(buffer) }
+    }
+
+    /// One mapped page of the game's memory for the length of a test.
+    struct CpPage(u64);
+
+    impl CpPage {
+        fn map() -> CpPage {
+            use crate::mem::{self, VmaKind};
+            mem::reserve_guest_range().unwrap();
+            let mut mem = mem::MEM.lock();
+            let base = mem.find_free(BASE + 0x100_0000, mem::PAGE, mem::PAGE, mem::GUEST_END).unwrap();
+            mem.map(base, mem::PAGE, VmaKind::Flexible,
+                mem::PROT_CPU_READ | mem::PROT_CPU_WRITE | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE, 0, 0, "u1 cp page").unwrap();
+            CpPage(base)
+        }
+    }
+
+    impl Drop for CpPage {
+        fn drop(&mut self) {
+            crate::mem::MEM.lock().unmap_range(self.0, self.0 + crate::mem::PAGE);
+        }
+    }
+
+    /// A live queue with the resource history on, over a mapped page, that has run a command at `seq` 1.
+    fn cp_rig() -> Rig {
+        let r = Rig::build_over(true, false, Box::new(super::super::images::NativeImages::new()), Arc::new(CpWindow));
+        let order: Arc<dyn super::super::resource::QueueOrder + Send + Sync> = r.spine.clone();
+        r.queue.shared.bind_resource_visibility(&order, Arc::new(super::super::cpu_writes::CpuWrites)).unwrap();
+        r
+    }
+
+    /// What a dispatch reading `bytes` at command `seq` finds: `Ok(the producers of each piece)` or the refusal (`resolve::pin_buffer_input`,
+    /// the call the dispatch makes for each buffer clip it reads).
+    fn cp_read(r: &Rig, seq: u64, bytes: GuestRange) -> Result<Vec<At>, &'static str> {
+        use super::super::resource::*;
+        let consumer = {
+            let mut rec = r.queue.rec.lock();
+            rec.begin_call();
+            let _ = rec.cmd();
+            rec.operation(at(crate::gpu::GFX, BASE + 0x7000, seq), 0).unwrap()
+        };
+        let arena = QueueArena::new(&r.arena, &r.spine, r.slot);
+        let images = LockedImages::new(r.queue.shared.clone(), r.slot);
+        super::super::resolve::pin_buffer_input(&arena, &images, consumer, bytes, r.buf(bytes.base, bytes.len))?;
+        let region = Region { resource: Resource::Buffer(r.buf(bytes.base, bytes.len)), bytes, rect: None, z: None, samples: None };
+        let runs = super::super::resolve::resident_runs(&arena, &images, region)?;
+        let mut writers = Vec::new();
+        r.queue.shared.live_history(&mut |history| {
+            history.inspect(region, &runs, Access::Gpu { op: consumer, usage: Use::Read }, &mut |_, evidence| {
+                if let Evidence::Version(version) = evidence
+                    && let Producer::Gpu { write, .. } = &version.producer
+                {
+                    writers.push(write.declaration().op.at);
+                }
+                Ok(())
+            })
+        })?;
+        writers.dedup();
+        Ok(writers)
+    }
+
+    #[test]
+    fn u1_a_cp_word_is_a_version_a_dispatch_pins() {
+        let _state = crate::mem::test_state::MEM_BODY.lock();
+        let page = CpPage::map();
+        let r = cp_rig();
+        let (word, neighbour) = (GuestRange { base: page.0 + 0x40, len: 4 }, GuestRange { base: page.0 + 0x44, len: 4 });
+        r.queue.rec.lock().note_command(at(crate::gpu::GFX, page.0 + 0x100, 1));
+        // No command wrote the word: the read is refused, and still is for the word beside it after a CP write of the first.
+        assert_eq!(cp_read(&r, 9, word), Err("read_before_write"));
+        *CP_LAST.lock() = None;
+        let Ok(words) = r.queue.stream_words(&[(word.base, 0x135e)], None) else { panic!("the queue stopped") };
+        assert_eq!(words.recorded, 1);
+        assert!(words.refused.is_none());
+        // (a) A dispatch that reads the word pins the CP write's version, which sits after the command before it and before the one after.
+        assert_eq!(cp_read(&r, 9, word), Ok(vec![At { seq: 2, ..at(crate::gpu::GFX, page.0 + 0x100, 1) }]));
+        // (b) A word no command wrote still refuses, alone or with the written one.
+        assert_eq!(cp_read(&r, 9, neighbour), Err("read_before_write"));
+        assert_eq!(cp_read(&r, 9, GuestRange { base: word.base, len: 8 }), Err("read_before_write"));
+        // A second CP write of the word in the same gap replaces the first (ordered after it); a RELEASE_MEM-like run of two words too.
+        let Ok(_) = r.queue.stream_words(&[(word.base, 7), (neighbour.base, 8)], None) else { panic!("the queue stopped") };
+        assert_eq!(*CP_LAST.lock(), None, "a CP write could not be published");
+        assert_eq!(cp_read(&r, 9, GuestRange { base: word.base, len: 8 }),
+            Ok(vec![At { seq: 2, ..at(crate::gpu::GFX, page.0 + 0x100, 1) }]));
+    }
+
+    #[test]
+    fn u1_a_cp_write_retires_a_refused_writers_blocker_only_over_its_bytes() {
+        use super::super::resource::*;
+        let _state = crate::mem::test_state::MEM_BODY.lock();
+        let page = CpPage::map();
+        let r = cp_rig();
+        let (both, first, second) = (GuestRange { base: page.0 + 0x80, len: 8 },
+            GuestRange { base: page.0 + 0x80, len: 4 }, GuestRange { base: page.0 + 0x84, len: 4 });
+        let refused = at(crate::gpu::GFX, page.0 + 0x200, 3);
+        r.queue.rec.lock().note_command(refused);
+        let arena = QueueArena::new(&r.arena, &r.spine, r.slot);
+        let backing = super::super::cpu_writes::direct_cpu_clips(both, arena.range_mark().unwrap()).unwrap()[0];
+        let region = Region { resource: Resource::Buffer(r.buf(both.base, both.len)), bytes: both, rect: None, z: None, samples: None };
+        r.queue.shared.live_history(&mut |history| {
+            history.block(Blocker::Skipped { at: refused, region, backing: Some(backing), why: "dispatch_unproven" })
+        }).unwrap();
+        // (c) The refused writer's bytes are refused, by its name, until a CP write covers them.
+        let refusal = cp_read(&r, 9, first).unwrap_err();
+        assert_ne!(refusal, "read_before_write");
+        assert_eq!(cp_read(&r, 9, second), Err(refusal));
+        let Ok(_) = r.queue.stream_words(&[(first.base, 5)], None) else { panic!("the queue stopped") };
+        assert_eq!(cp_read(&r, 9, first), Ok(vec![At { seq: 4, ..refused }]));
+        assert_eq!(cp_read(&r, 9, second), Err(refusal));
+        assert_eq!(cp_read(&r, 9, both), Err(refusal));
+        // The rest of the bytes are released by their own write.
+        let Ok(_) = r.queue.stream_words(&[(second.base, 6)], None) else { panic!("the queue stopped") };
+        assert_eq!(cp_read(&r, 9, both), Ok(vec![At { seq: 4, ..refused }]));
+    }
+
+    #[test]
+    fn u1_cp_fills_and_copies_publish_what_they_wrote() {
+        let _state = crate::mem::test_state::MEM_BODY.lock();
+        let page = CpPage::map();
+        let r = cp_rig();
+        let (filled, copied, unwritten) = (GuestRange { base: page.0 + 0x100, len: 16 },
+            GuestRange { base: page.0 + 0x200, len: 16 }, GuestRange { base: page.0 + 0x300, len: 16 });
+        let wrote = at(crate::gpu::GFX, page.0 + 0x100, 1);
+        r.queue.rec.lock().note_command(wrote);
+        *CP_LAST.lock() = None;
+        assert_eq!(r.queue.fill(filled.base, 0xabcd, filled.len).map_err(|_| ()), Ok(()));
+        assert_eq!(cp_read(&r, 9, filled), Ok(vec![At { seq: 2, ..wrote }]));
+        // A copy of what a CP fill wrote is a version of its own; a copy of what nothing wrote is not readable (it is no more than its source).
+        assert_eq!(r.queue.copy(copied.base, filled.base, 16).map_err(|_| ()), Ok(()));
+        assert_eq!(cp_read(&r, 9, copied), Ok(vec![At { seq: 2, ..wrote }]));
+        assert_eq!(r.queue.copy(copied.base, unwritten.base, 16).map_err(|_| ()), Ok(()));
+        assert_eq!(*CP_LAST.lock(), None, "a CP write could not be published");
+        assert!(cp_read(&r, 9, copied).is_err());
     }
 
     #[test]

@@ -1117,7 +1117,7 @@ fn wanted_on() -> bool {
     super::native_frame::hostlife::gate_by(std::env::var("DS_GPU").ok().as_deref(), player_install())
 }
 
-/// Whether this is a player's install (`default_on` was called): what an unset `DS_GPU` / `DS_NATIVE_FRAME` follow.
+/// Whether the reference renderer runs on a player install, for an unset `DS_GPU`.
 pub(crate) fn player_install() -> bool {
     DEFAULT_ON.load(Ordering::Acquire)
 }
@@ -1125,39 +1125,28 @@ pub(crate) fn player_install() -> bool {
 /// Whether GPU execution is wanted (the startup preload's gate, `gpu::preload`: `enabled` would
 /// start the resident and front-end machinery).
 pub(crate) fn wanted() -> bool {
-    wanted_on()
+    !super::native_frame::selected() && wanted_on()
 }
 
 pub fn enabled() -> bool {
+    if super::native_frame::selected() {
+        return false;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         if !wanted_on() {
             return false;
         }
-        super::native_frame::live::before_device();
         match super::vk::init() {
             Ok(()) => {
                 crate::info!("gpu: executing the GPU work on Vulkan");
                 super::reconv::check();
                 super::reconv::nan_check();
-                // (DS_LIVE_STORE_PREFETCH=1 with the live engine asked for: the store starts loading now on its own thread, not at the first
-                // worker's install, `native_frame::live::prefetch_store`. Unset, nothing.)
-                super::native_frame::live::prefetch_store();
-                // (A native boot starts none of the old memory machinery: the live arena uses the game's memory in place,
-                // `native_frame::boot`.)
-                let resident_down = super::native_frame::boot::down(super::native_frame::boot::Old::Resident);
-                let fe2_down = super::native_frame::boot::down(super::native_frame::boot::Old::FrontEnd2);
-                if !resident_down {
-                    super::resident::init();
-                }
-                if !fe2_down {
-                    super::fe2::init();
-                }
-                if !resident_down {
-                    super::resident::section_test_maybe();
-                    super::resident::mixed_test_maybe();
-                    super::resident::protect_test_maybe();
-                }
+                super::resident::init();
+                super::fe2::init();
+                super::resident::section_test_maybe();
+                super::resident::mixed_test_maybe();
+                super::resident::protect_test_maybe();
                 true
             }
             Err(e) => {

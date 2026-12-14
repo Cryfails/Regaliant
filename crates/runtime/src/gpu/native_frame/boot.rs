@@ -11,7 +11,7 @@
 //! log shows what stayed down and why. The source test (`tests::native_boot_reaches_no_old_machinery`) fails when a start site
 //! loses its gate.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// A piece of the old core's start-up machinery.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -82,11 +82,10 @@ pub fn down(what: Old) -> bool {
 // The host is chosen before the log exists
 // ---------------------------------------------------------------------------------------------
 
-/// The selector's answer on `DS_NATIVE_FRAME` alone, for the host's choice (`main`), which comes before the log and the paths: it
-/// logs nothing and leaves `selected` unread. A set value decides as `selected` does; unset, a player install's default is not
-/// known yet and the boot is taken as the old core's (it is today, `hostlife::CUTOVER_DONE`). `host_line` names a disagreement.
+/// The selector's answer before logging and before `selected` is first read.
+/// An explicit value decides alone. Unset follows the install kind and tool route noted at entry.
 pub fn native_before_log(value: Option<&str>) -> bool {
-    native_before_log_by(value, noted_install().unwrap_or(false))
+    native_before_log_by(value, player_game())
 }
 
 /// [`native_before_log`] for a known install kind: a set value decides alone; unset, a player install follows the owner's
@@ -99,6 +98,7 @@ pub fn native_before_log_by(value: Option<&str>, player_install: bool) -> bool {
 /// flag (`gpu::exec::player_install`) is set only when the GPU gate is reached, after the host's choice and the selector's first
 /// read, so a default read from it there would be the development answer for a player (the selector caches its first answer).
 static INSTALL: AtomicU8 = AtomicU8::new(0);
+static REFERENCE_TOOL: AtomicBool = AtomicBool::new(false);
 
 /// Notes the install kind (`main`: early from the layout for the host's choice, again from the parsed paths before the selector's
 /// first read). Touches no old-core state.
@@ -125,12 +125,24 @@ pub fn install_by(layout_dev: bool, root_argument: bool) -> bool {
 pub fn note_install_early() {
     let dev = dsconfig::paths::Paths::current().layout == dsconfig::paths::Layout::Dev;
     note_install(install_by(dev, std::env::args_os().any(|a| a == "--root")));
+    REFERENCE_TOOL.store(std::env::args_os().any(|a| reference_tool_argument(&a)), Ordering::Release);
+}
+
+fn reference_tool_argument(arg: &std::ffi::OsStr) -> bool {
+    matches!(arg.to_str(), Some(
+        "--prepare-play" | "--precompile-all" | "--compile-bench" | "--translation-fingerprint"
+        | "--pb-check" | "--pb-test" | "--pipeline-test" | "--dispatch-bench" | "--record-bench"
+    ))
+}
+
+fn player_game() -> bool {
+    noted_install().unwrap_or(false) && !REFERENCE_TOOL.load(Ordering::Acquire)
 }
 
 /// What an unset `DS_NATIVE_FRAME` means by the noted install kind (`selected`). False for an explicit value (it decides alone)
 /// and for an install kind not noted.
 pub fn noted_default_native(explicit: bool) -> bool {
-    super::unset_default_by(explicit, || noted_install().unwrap_or(false))
+    super::unset_default_by(explicit, player_game)
 }
 
 /// Whether this process becomes the host of the game's process: it would (`wants_host`) and the boot is not native. Pure.
@@ -192,7 +204,7 @@ pub fn install_failure_stops(game: bool) -> bool {
 #[cfg(not(test))]
 pub fn stop_boot(reason: &str) -> ! {
     crate::fatal_report(&format!("NFRAME LIVE BOOT STOP {reason}"));
-    crate::fatal_exit(crate::EXIT_LIVE_BOOT, "live engine: the store did not load")
+    crate::fatal_exit(crate::EXIT_LIVE_BOOT, &format!("native renderer startup failed ({reason})"))
 }
 
 #[cfg(test)]
@@ -422,7 +434,7 @@ mod tests {
         let flag = |v: bool| { let asked = &asked; move || { asked.set(asked.get() + 1); v } };
         assert!(!super::super::unset_default_by(true, flag(true)));
         assert_eq!(asked.get(), 0, "an explicit value must not ask the old core");
-        // Unset: the flag is asked once and the default is `default_native` of it (false until the cutover word is given).
+        // Unset: the flag is asked once and the default follows `default_native`.
         assert_eq!(super::super::unset_default_by(false, flag(true)), super::super::hostlife::default_native(true));
         assert_eq!(super::super::unset_default_by(false, flag(false)), false);
         assert_eq!(asked.get(), 2);
@@ -453,8 +465,8 @@ mod tests {
         // Unset: a player install follows the cutover word (`default_native`), a development run is the old core's.
         assert_eq!(native_before_log_by(None, true), super::super::hostlife::default_native(true));
         assert!(!native_before_log_by(None, false));
-        // The word is what flips it: with it, a player's unset boot would be native and unhosted (`hosts_by`), without it the old core's.
-        assert_eq!(hosts_by(|| true, native_before_log_by(None, true)), !super::super::hostlife::CUTOVER_DONE);
+        assert!(native_before_log_by(None, true), "G478 makes a player game native by default");
+        assert!(!hosts_by(|| true, native_before_log_by(None, true)));
         assert!(hosts_by(|| true, native_before_log_by(None, false)), "a development run keeps its host");
         // An explicit value never takes the noted kind's default (`selected`); an install not noted is no player.
         assert!(!noted_default_native(true));
@@ -512,5 +524,15 @@ mod tests {
             assert_eq!(queue.matches(call).count(), 1, "{call} escaped the reference route");
         }
         assert!(queue.contains("fast_register(q);"));
+    }
+
+    #[test]
+    fn boot_player_default_leaves_reference_preparation_on_its_original_route() {
+        for flag in ["--prepare-play", "--precompile-all", "--pb-check", "--pipeline-test"] {
+            assert!(reference_tool_argument(flag.as_ref()));
+        }
+        for flag in ["--headless", "--root", "--native-objects", "--help"] {
+            assert!(!reference_tool_argument(flag.as_ref()));
+        }
     }
 }

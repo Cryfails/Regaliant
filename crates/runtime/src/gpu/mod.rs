@@ -4394,6 +4394,29 @@ struct Queue {
 }
 
 static QUEUES: Mutex<Vec<&'static Queue>> = Mutex::new(Vec::new());
+static NATIVE_READERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Called after native admission closes. The worker checks shutdown under
+/// its pending lock before taking another batch or sleeping.
+pub(crate) fn stop_native_readers() -> Result<(), &'static str> {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+    for q in QUEUES.lock().iter() {
+        let _pending = q.pending.lock();
+        q.cv.notify_all();
+    }
+    let handles = std::mem::take(&mut *NATIVE_READERS.lock());
+    let calling_thread = std::thread::current().id();
+    let mut result = Ok(());
+    for handle in handles {
+        if handle.thread().id() == calling_thread {
+            return Err("native_reader_self_join");
+        }
+        if handle.join().is_err() {
+            result = Err("native_reader_panicked");
+        }
+    }
+    result
+}
 
 fn queue(id: u32) -> &'static Queue {
     let mut qs = QUEUES.lock();
@@ -4425,10 +4448,13 @@ fn queue(id: u32) -> &'static Queue {
     let name = if id == GFX { "gpu-gfx".to_string() } else { format!("gpu-acb{id:#x}") };
     if native {
         crate::info!("gpu: {name} native queue worker started");
+        let reader = std::thread::Builder::new().name(name.clone()).stack_size(8 << 20)
+            .spawn(move || native_frame::worker(q, &name)).expect("native GPU queue thread");
+        NATIVE_READERS.lock().push(reader);
     } else {
         crate::info!("gpu: {name} command processor started");
+        crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || worker(q, &name))).expect("gpu queue thread");
     }
-    crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || if native { native_frame::worker(q, &name) } else { worker(q, &name) })).expect("gpu queue thread");
     q
 }
 
@@ -4944,7 +4970,9 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     // Native frame (`DS_NATIVE_FRAME=1`): the native reader's own intake. None of the old core's preparation below
     // (fe3 probe, native_pass packet, span, clip stamp, handover, scout, replay hold) runs in a native boot.
     if native_frame::selected() {
-        native_frame::intake(queue_id, buffers);
+        if !buffers.is_empty() {
+            native_frame::runtime_host::services::admit(|| native_frame::intake(queue_id, buffers));
+        }
         return;
     }
     if buffers.is_empty() {

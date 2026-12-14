@@ -5,8 +5,7 @@
 //!   Any other value leaves the reference renderer decoding only. The native renderer starts its own Vulkan device.
 //! * Engine (`native_wanted`): the native reader is the default engine of a player install; `DS_NATIVE_FRAME=0` selects
 //!   the old core while it exists; a development checkout selects native only with `DS_NATIVE_FRAME=1` (as before).
-//!   The default flip of a player install waits for the owner's cutover word: `CUTOVER_DONE` is false until then, so
-//!   `native_frame::selected` changes nothing today.
+//!   G478 made native the default for player installs.
 //! * Lost device (`report_device_lost`): Vulkan spec, `VK_ERROR_DEVICE_LOST`: "the logical device ... has been lost";
 //!   after a device loss the application destroys the device and treats its objects as invalid, nothing more can be
 //!   drawn. A PC engine therefore ends the run: the first report sets the process flag, keeps the run directory
@@ -46,9 +45,8 @@ mod devicehold_audit;
 #[cfg(test)]
 mod lost_tests;
 
-/// The owner's cutover word (G231/G232) has been given: a player install selects the native reader by default.
-/// Until then `native_frame::selected` is as before (only `DS_NATIVE_FRAME=1`).
-pub const CUTOVER_DONE: bool = false;
+/// G478: a player install selects the native reader by default.
+pub const CUTOVER_DONE: bool = true;
 
 /// The time between the first device-lost report and the end of the game: the device's fault and checkpoint
 /// reports are logged meanwhile (the old core's 3 s, `gpu::exec::lose_device`).
@@ -68,7 +66,7 @@ pub fn gate_by(env_ds_gpu: Option<&str>, player_install: bool) -> bool {
 }
 
 /// The one decision which engine runs: `DS_NATIVE_FRAME=1` native, any other value the old core, unset: native on a
-/// player install (`player_install` is already `default_native(...)`: false until `CUTOVER_DONE`).
+/// player install (`player_install` already reflects `default_native(...)`).
 pub fn native_wanted(env_ds_native_frame: Option<&str>, player_install: bool) -> bool {
     on_by(env_ds_native_frame, player_install)
 }
@@ -76,15 +74,6 @@ pub fn native_wanted(env_ds_native_frame: Option<&str>, player_install: bool) ->
 /// Whether an unset `DS_NATIVE_FRAME` means native: a player install, once the owner has given the cutover word.
 pub fn default_native(player_install: bool) -> bool {
     player_install && CUTOVER_DONE
-}
-
-/// Native device startup entry point. The Vulkan backend chooses and validates the
-/// native device requirements here when the device capability work lands.
-pub(crate) fn initialize_native_device() {
-    if let Err(error) = crate::gpu::vk::init() {
-        crate::error!("native_boot: Vulkan device unavailable: {error}");
-        crate::no_gpu_exit(&format!("Vulkan: {error}"));
-    }
 }
 
 /// What the host does for the rules: the exit (after `after`), the log line, the kept run directory.

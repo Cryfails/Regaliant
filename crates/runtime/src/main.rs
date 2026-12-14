@@ -2196,8 +2196,7 @@ pub const EXIT_NO_GPU: u32 = 11;
 /// The live engine refused a CPU read of GPU output (`gpu::native_frame::live::refuse_cpu_read`): the STOP line and the heap watch's report
 /// are in the log and `crash.txt`; the game was handed no value.
 pub const EXIT_LIVE_STOP: u32 = 0xD503;
-/// A native live boot whose engine could not be built (the store did not load): it ends at boot with the named reason, before the game runs
-/// (`gpu::native_frame::boot::stop_boot`: the STOP line and `crash.txt` name the store root).
+/// The native renderer could not start. The STOP line and `crash.txt` record the named reason.
 pub const EXIT_LIVE_BOOT: u32 = 0xD504;
 
 /// Whether this run has no window (`--headless`): no message boxes then.
@@ -2223,7 +2222,7 @@ fn fatal_text(code: u32, reason: &str) -> String {
     match code {
         EXIT_DEVICE_LOST => format!("The graphics card stopped responding, so the game has to close.\n\nUpdating the graphics driver may help. If it happens again, please report it and attach the log.{log}"),
         EXIT_MEMORY => format!("Windows ran out of memory for the game, so it has to close.\n\nClose other programs and start the game again. If it happens again, let Windows manage the page file size (Settings > System > About > Advanced system settings > Performance > Advanced > Virtual memory).{log}"),
-        EXIT_START => format!("The game could not start ({reason}).\n\nPlease report it and attach the log.{log}"),
+        EXIT_START | EXIT_LIVE_BOOT => format!("The game could not start ({reason}).\n\nPlease report it and attach the log.{log}"),
         EXIT_NO_GPU => format!("The game could not start the graphics card ({reason}).\n\nIf Windows reported a graphics driver problem, restart Windows. Otherwise update the graphics driver: the game needs a Vulkan 1.3 graphics card.{log}"),
         _ => format!("The game met an error it cannot recover from and has to close.\n\nPlease report it and attach the log.{log}"),
     }
@@ -2540,8 +2539,12 @@ pub fn shutdown(code: i32) -> ! {
     // (A native shadow window still open names its own counts before the GPU teardown; a no-op otherwise.)
     gpu::native_pass::flush_at_process_end();
     hle::libs::videoout::wait_shots();
-    gpu::shutdown();
-    if !native {
+    if native {
+        if let Err(reason) = gpu::native_frame::runtime_host::services::shutdown_game() {
+            error!("native shutdown: {reason}");
+        }
+    } else {
+        gpu::shutdown();
         gpu::native_pass::direct::capture::finish();
         gpu::pcache::clear_crash_suspects();
         gpu::upscale::streamline_settled("the start ended cleanly first");
@@ -3044,11 +3047,7 @@ This happens when other software takes that range. Restart the PC and try again.
         }
     }
     let translation_tool = cfg.compile_bench.is_some() || cfg.precompile_all.is_some();
-    if native && !translation_tool && cfg.pb_check.is_none() {
-        // Also required by headless game boots. Window startup reuses this device.
-        gpu::native_frame::hostlife::initialize_native_device();
-    }
-    if !cfg.headless {
+    if !native && !cfg.headless {
         if let Err(e) = gpu::vk::present::init("Regaliant - Demon's Souls") {
             warn!("no presentation window: {e}");
         }
@@ -3223,6 +3222,13 @@ This happens when other software takes that range. Restart the PC and try again.
         let _ = std::fs::write(cfg.run_dir.join("unresolved.txt"), lines.join("\n") + "\n");
     }
     info!("load+link+patch took {:.1} ms; {} distinct unresolved function imports", t0.elapsed().as_secs_f64() * 1000.0, unresolved);
+    if native {
+        // The output settings and relocated executable are ready. No guest
+        // module has started, so no queue can see a partly started host.
+        if let Err(reason) = gpu::native_frame::runtime_host::services::start_game(cfg.headless, &eboot) {
+            gpu::native_frame::boot::stop_boot(reason);
+        }
+    }
     // The startup shader preload (2026-11-28): the pipelines recent sessions used, made live
     // before the title starts, with a progress frame (`gpu::preload`).
     if !gpu::native_frame::boot::down(gpu::native_frame::boot::Old::StartupPreload) {
@@ -3313,7 +3319,7 @@ This happens when other software takes that range. Restart the PC and try again.
         }
         if boot_watch > 0 && start.elapsed() >= Duration::from_secs(boot_watch) {
             if gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) == 0
-                && if native { gpu::vk::try_ctx().is_some() } else { gpu::exec::enabled() }
+                && if native { gpu::native_frame::runtime_host::services::game_running() } else { gpu::exec::enabled() }
             {
                 warn!("boot watch: no frame flipped {boot_watch} s after start (DS_BOOT_WATCH); guest thread stacks:\n{}", thread_summary_ex(true));
             }

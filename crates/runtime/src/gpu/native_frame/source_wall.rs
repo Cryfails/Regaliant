@@ -756,6 +756,7 @@ const RUNTIME_BOUNDARY: &[&str] = &[
     "gpu/native_pass/rres_sampler.rs", "gpu/native_pass/tables.rs", "gpu/native_pass/mod.rs",
     "gpu/precache.rs", "gpu/track.rs", "gpu/desc.rs", "gpu/offer.rs",
     "main.rs", "gpu/mod.rs", "mem.rs", "engine.rs", "dispmode.rs", "cullread.rs",
+    "loader.rs", "patch.rs", "titlefix.rs", "sections.rs", "exception.rs", "thread.rs", "window_ram.rs",
 ];
 
 // Existing imports recorded for the package split from native13. Each limit is
@@ -765,6 +766,7 @@ const REFERENCE_DEPENDENCIES: &[(&str, &str)] = &[
     ("cullread.rs", "cp:7 exec:16"),
     ("dispmode.rs", "images:1 upscale:2"),
     ("engine.rs", "cp:2 fe2:4 images:1 precache:1"),
+    ("exception.rs", "resident:3 track:1 pcache:5"),
     ("gpu/direct/capture.rs", "exec:1"),
     ("gpu/direct/depth_slots.rs", "cp:1"),
     ("gpu/direct/part.rs", "core2:6 cp:2 exec:1 resident:2"),
@@ -1105,6 +1107,8 @@ fn runtime_source_wall_covers_indirect_reference_routes() {
         ("hle/libs/agc.rs", "fn new_bridge() { crate::gpu::precompile::created(); }", "precompile"),
         ("pcsettings/mod.rs", "use crate::{gpu::{images as old}}; fn set() { old::ANISO.store(2, relaxed); }", "images"),
         ("mem.rs", "use crate::gpu::{resident as mirror}; fn f() { mirror::page(); }", "resident"),
+        ("loader.rs", "use crate::gpu::images as legacy; fn f() { legacy::init(); }", "images"),
+        ("thread.rs", "use crate::{gpu as renderer}; fn launch() { renderer::core2::boot(); }", "core2"),
         ("gpu/native_frame/new.rs", "use crate::gpu::*;", "glob"),
     ];
     for (file, source, forbidden) in cases {

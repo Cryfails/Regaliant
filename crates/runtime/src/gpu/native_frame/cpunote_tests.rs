@@ -483,20 +483,20 @@ impl LiveCp for StreamAll {
     fn recording(&self) -> bool {
         true
     }
-    fn stream_words(&self, words: &[(u64, u32)], _label: Option<(u64, u64, bool)>) -> Result<StreamWords, Stop> {
+    fn stream_words(&self, _at: crate::gpu::native_frame::compute::At, words: &[(u64, u32)], _label: Option<(u64, u64, bool)>) -> Result<StreamWords, Stop> {
         self.ops.lock().push("words");
         let recorded = self.recorded.min(words.len());
         Ok(StreamWords { recorded, batch: Some(1), refused: (recorded < words.len()).then_some("test_not_recorded") })
     }
-    fn cpu_words(&self, _words: &[(u64, u32)], _batch: u64, _stream: bool) -> Result<(), &'static str> {
+    fn cpu_words(&self, _at: crate::gpu::native_frame::compute::At, _words: &[(u64, u32)], _batch: u64, _stream: bool) -> Result<(), &'static str> {
         self.ops.lock().push("cpu_words");
         Ok(())
     }
-    fn copy(&self, _dst: u64, _src: u64, _bytes: u64) -> Result<(), &'static str> {
+    fn copy(&self, _at: crate::gpu::native_frame::compute::At, _dst: u64, _src: u64, _bytes: u64) -> Result<(), &'static str> {
         self.ops.lock().push("copy");
         Ok(())
     }
-    fn fill(&self, _dst: u64, _value: u32, _bytes: u64) -> Result<(), &'static str> {
+    fn fill(&self, _at: crate::gpu::native_frame::compute::At, _dst: u64, _value: u32, _bytes: u64) -> Result<(), &'static str> {
         self.ops.lock().push("fill");
         Ok(())
     }

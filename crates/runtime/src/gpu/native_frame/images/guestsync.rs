@@ -540,6 +540,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     && !arena.non_resident(bytes) && !arena.unordered_sparse_map(bytes, false)
                     && !self.refills.voided.overlaps(lo, hi)
                     && self.fill_cover_why(arena, lo, hi, 0).is_ok();
+                if !supplied {
+                    self.note_guest_compressed("auxiliary_meeting", lo, Some(r));
+                }
                 (!supplied).then_some((lo, name::IMAGE_GUEST_BYTES_COMPRESSED))
             } else {
                 if refill.is_some_and(|ctx| self.refill_owns_stencil_overlap(arena, r, owner, ctx, |lo, hi| {
@@ -1333,7 +1336,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// `guest_plane`), so it is named `image_guest_depth_unserved`, not a layout nobody knows.
     fn uncovered_name(&self, arena: &dyn Arena, b: u64) -> &'static str {
         match arena.save_hole_at(b) {
-            Some("target_dcc" | "target_htile") => name::IMAGE_GUEST_BYTES_COMPRESSED,
+            Some("target_dcc" | "target_htile") => {
+                self.note_guest_compressed("uncovered_name", b, None);
+                name::IMAGE_GUEST_BYTES_COMPRESSED
+            }
             _ if self.depth_bindings.stencil_of.contains_key(&b) => {
                 self.trace_depth_failure("uncovered_stencil", false, || format!("owner={:x?} address={b:#x}", self.depth_bindings.stencil_of.get(&b)));
                 name::IMAGE_GUEST_DEPTH_UNSERVED

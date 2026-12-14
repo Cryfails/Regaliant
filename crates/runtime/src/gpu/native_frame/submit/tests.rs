@@ -2030,16 +2030,16 @@ impl crate::gpu::native_frame::effects::LiveCp for StampLive {
     fn recording(&self) -> bool {
         false
     }
-    fn stream_words(&self, _w: &[(u64, u32)], _l: Option<(u64, u64, bool)>) -> Result<crate::gpu::native_frame::effects::StreamWords, Stop> {
+    fn stream_words(&self, _at: crate::gpu::native_frame::compute::At, _w: &[(u64, u32)], _l: Option<(u64, u64, bool)>) -> Result<crate::gpu::native_frame::effects::StreamWords, Stop> {
         Ok(crate::gpu::native_frame::effects::StreamWords { recorded: 0, batch: None, refused: Some("stamp_live_records_no_words") })
     }
-    fn cpu_words(&self, _w: &[(u64, u32)], _batch: u64, _stream: bool) -> Result<(), &'static str> {
+    fn cpu_words(&self, _at: crate::gpu::native_frame::compute::At, _w: &[(u64, u32)], _batch: u64, _stream: bool) -> Result<(), &'static str> {
         Ok(())
     }
-    fn copy(&self, _d: u64, _s: u64, _n: u64) -> Result<(), &'static str> {
+    fn copy(&self, _at: crate::gpu::native_frame::compute::At, _d: u64, _s: u64, _n: u64) -> Result<(), &'static str> {
         Err("stamp_live_records_no_copy")
     }
-    fn fill(&self, _d: u64, _v: u32, _n: u64) -> Result<(), &'static str> {
+    fn fill(&self, _at: crate::gpu::native_frame::compute::At, _d: u64, _v: u32, _n: u64) -> Result<(), &'static str> {
         Err("stamp_live_records_no_fill")
     }
     fn stamp(&self, top: bool) -> Result<u64, &'static str> {

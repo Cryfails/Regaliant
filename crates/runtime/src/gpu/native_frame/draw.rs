@@ -5467,8 +5467,9 @@ fn guarded_draw_tables(
         }
     }
     for (surface, span, table_source) in pins {
-        let pinned = resolve::pin_selected_images(cx.io.arena, cx.images, consumer,
-            std::iter::once(resolve::ImageInput { surface, span, depth_compare: false, expected: None }))?;
+        let pinned = resolve::pin_selected_images_applying(cx.io.arena, cx.images, consumer,
+            std::iter::once(resolve::ImageInput { surface, span, depth_compare: false, expected: None }),
+            Some(&mut |images: &mut dyn super::issue::seam::ImageStore| images.map_work(&mut cx.io)))?;
         if !pinned.versions.contains(&table_source) { return Err("lookup_table_image_version_changed"); }
     }
     Ok(planned)

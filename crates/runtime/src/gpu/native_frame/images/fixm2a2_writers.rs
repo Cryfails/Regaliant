@@ -186,8 +186,10 @@ pub(crate) fn creation_batch() -> (WitnessBatch, Vec<Input>) {
         if class == "two_homes" {
             // Another image the frame recorded writes into holds the same bytes.
             let layout = layout_for(27, 1).unwrap();
-            images.surf_insert(other, super::tests::refill::entry(other, layout, COLOR, Made::Texture, 1, 1));
-            images.contents.ledger.recorded.insert((other, 0, 0));
+            let mut held = super::tests::refill::entry(other, layout, COLOR, Made::Texture, 1, 1);
+            held.image = <vk::Image as ash::vk::Handle>::from_raw(0x2a2);
+            images.contents.ledger.history.fixture_image_write(held.image, other);
+            images.surf_insert(other, held);
         }
         let mut rec = writer_recorder(slice, None);
         writer_case(&images.contents.ledger.diagnostics, MSAA_DEVICE_INPUT_ROW, class);
@@ -197,7 +199,6 @@ pub(crate) fn creation_batch() -> (WitnessBatch, Vec<Input>) {
         cases += 1;
         if class == "two_homes" {
             images.surf_remove(&other);
-            images.contents.ledger.recorded.remove(&(other, 0, 0));
         }
     }
     finish(&images, cases)

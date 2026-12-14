@@ -269,25 +269,6 @@ pub(super) fn note_shadow(book: &mut HashMap<(u64, u64), Vec<(u64, u64)>>, key: 
     }
 }
 
-/// [`NativeImages::two_homes`] on the other surfaces' (base, memory range), the ledger's recorded writes and the stamp of each
-/// surface's latest one (a surface with rows and no stamp counts as the newest), and `buffer_newer(start, end, stamp)`: whether buffer
-/// writes newer than `stamp` cover all of `start..end`. A write through another image counts when it meets `[lo, hi)` and buffer writes
-/// newer than it do not cover the memory it meets.
-pub(super) fn first_two_home_conflict(surfaces: impl Iterator<Item = (u64, (u64, u64))>, recorded: &BTreeSet<(u64, u32, u32)>, latest: &BTreeMap<u64, u64>, buffer_newer: &dyn Fn(u64, u64, u64) -> bool, base: u64, lo: u64, hi: u64) -> Option<u64> {
-    surfaces.into_iter().find_map(|(b, (rb, rl))| {
-        if b == base || rb >= hi || lo >= rb.saturating_add(rl) || !any_layer(recorded, b) {
-            return None;
-        }
-        let stamp = latest.get(&b).copied().unwrap_or(u64::MAX);
-        (!buffer_newer(rb.max(lo), rb.saturating_add(rl).min(hi), stamp)).then_some(b)
-    })
-}
-
-#[cfg(test)]
-pub(super) fn two_homes_among(surfaces: impl Iterator<Item = (u64, (u64, u64))>, recorded: &BTreeSet<(u64, u32, u32)>, latest: &BTreeMap<u64, u64>, buffer_newer: &dyn Fn(u64, u64, u64) -> bool, base: u64, lo: u64, hi: u64) -> bool {
-    first_two_home_conflict(surfaces, recorded, latest, buffer_newer, base, lo, hi).is_some()
-}
-
 thread_local! {
     // Buffer readers do not set the shared image ledger's command. A different queue may own its last value.
     static SYNC_READER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -315,6 +296,23 @@ impl<D: ImageDiagnostics> Ledger<D> {
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// One plain line when a buffer reader's bytes are refused as `image_guest_bytes_compressed`, naming the address, the reader and which of the
+    /// two cases fired: `auxiliary_meeting` (the read covers metadata words no ordered game write supplied) or `uncovered_name` (the save holds a
+    /// DCC or HTILE hole at an address no surface of the store covers). Once per case and address, 48 lines in all. No behaviour change.
+    pub(super) fn note_guest_compressed(&self, case: &'static str, at: u64, read: Option<GuestRange>) {
+        static SEEN: parking_lot::Mutex<Vec<(&'static str, u64)>> = parking_lot::Mutex::new(Vec::new());
+        {
+            let mut seen = SEEN.lock();
+            if seen.len() >= 48 || seen.contains(&(case, at)) { return; }
+            seen.push((case, at));
+        }
+        let cmd = super::compute::cmd_name(SYNC_READER.get().unwrap_or(self.contents.ledger.cmd));
+        match read {
+            Some(r) => crate::info!("NFRAME LIVE guest_bytes_compressed case={case} at={at:#x} read={:#x}+{:#x} reader={cmd}", r.base, r.len),
+            None => crate::info!("NFRAME LIVE guest_bytes_compressed case={case} at={at:#x} reader={cmd}"),
+        }
+    }
+
     /// Observe the existing refusal under the image lock. No arena queries here: live reads can prune pending writes.
     #[cold]
     pub(super) fn trace_home_conflict(&self, site: &'static str, target: Option<u64>, request: (u64, u64),

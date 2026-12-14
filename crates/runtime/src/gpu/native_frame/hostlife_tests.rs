@@ -168,10 +168,14 @@ fn hostlife_sources_are_wired() {
     assert!(!exec.contains("crate::no_gpu_exit(&format!(\"Vulkan: {e}\"))"));
     let frame = src("src/gpu/native_frame/mod.rs");
     assert!(frame.contains("hostlife::native_wanted(setting.as_deref(), default)"), "selected() uses the pure engine rule");
-    assert!(frame.contains("vk::select_adapter()"));
-    assert!(frame.contains("Output::probe(&adapter.instance, adapter.physical)"));
+    // The adapter is chosen once, before any device exists, and the output settings are probed on that same instance and adapter.
+    assert!(frame.contains("native_device::RuntimeDevice::select(output_settings::Output::instance_extensions)"));
+    assert!(frame.contains("device.selected_adapter()"));
+    assert!(frame.contains("Output::probe(instance, adapter)"));
+    // The device is then made on the adapter that was selected (the selection is consumed by `start`), never on a second choice.
     let host = src("src/gpu/native_frame/native_device.rs");
-    assert!(host.contains("runtime_vk::init_native_on(needs, self.adapter.take())"));
+    assert!(host.contains("runtime_vk::select_native_adapter(instance_extensions)"));
+    assert!(host.contains("runtime_vk::init_native_selected(adapter, needs)"));
     let main = src("src/main.rs");
     assert!(main.contains("gpu::native_frame::install_game_services()"));
     assert!(main.contains("runtime_host::services::start_game(cfg.headless, &eboot)"));

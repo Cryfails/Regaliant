@@ -319,6 +319,7 @@ const WAVE2_UNCLASSIFIED: &[(&str, &str)] = &[
     ("runtime/src/gpu/native_frame/compute.rs", "dispatch_publication_receipt_count"),
     ("runtime/src/gpu/native_frame/compute.rs", "lookup_binding_layout_unproved"),
     ("runtime/src/gpu/native_frame/compute.rs", "temporal_program_selection_unproved"),
+    ("runtime/src/gpu/native_frame/compute.rs", "write_image_stamp_unproven"),
     ("runtime/src/gpu/native_frame/compute.rs", "write_stale_operation"),
     ("runtime/src/gpu/native_frame/compute/dispatch_seal.rs", "dispatch_output_view_unavailable"),
     ("runtime/src/gpu/native_frame/compute/temporal.rs", "temporal_binding_missing"),

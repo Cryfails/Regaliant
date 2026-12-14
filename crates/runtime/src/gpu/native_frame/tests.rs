@@ -594,18 +594,23 @@ fn native_frame_display_buffer_wait_ends_when_the_buffer_is_free() {
 fn the_lod_stats_packet_goes_to_the_feedback_sink() {
     use super::lodfeed::LodSink;
     use std::sync::Mutex;
-    struct Sink(Mutex<Vec<(u64, u32, u32)>>, Mutex<Result<(), &'static str>>);
+    struct Sink(Mutex<Vec<(u64, u32, u32)>>, Mutex<Result<(), &'static str>>, Mutex<Vec<super::compute::At>>);
     impl LodSink for Sink {
-        fn lod_stats(&self, addr: u64, size: u32, flags: u32) -> Result<(), &'static str> {
+        fn lod_stats(&self, at: super::compute::At, addr: u64, size: u32, flags: u32) -> Result<(), &'static str> {
+            self.2.lock().unwrap().push(at);
             self.0.lock().unwrap().push((addr, size, flags));
             *self.1.lock().unwrap()
         }
     }
-    let sink = Arc::new(Sink(Mutex::new(Vec::new()), Mutex::new(Ok(()))));
+    let sink = Arc::new(Sink(Mutex::new(Vec::new()), Mutex::new(Ok(())), Mutex::new(Vec::new())));
     let mut rig = Rig::new();
     rig.reader.lod = Some(sink.clone());
     rig.run(&cat(&[private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0x80000]), private(pop::LOD_STATS, &[0, 0, 0x1000, 0x80000])]));
     assert_eq!(*sink.0.lock().unwrap(), vec![(BASE, 0x1000, 0x80000)]);
+    // The sink gets the packet's own place: the reader's queue and the packet's address.
+    let places = sink.2.lock().unwrap().clone();
+    assert_eq!(places.len(), 1);
+    assert!(places[0].queue == rig.reader.queue && places[0].packet != 0);
     assert_eq!(rig.skip(name::LOD_STATS_NOT_WRITTEN), 0);
     *sink.1.lock().unwrap() = Err("lod_stats_flags_unproven");
     rig.run(&private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0]));
@@ -617,7 +622,7 @@ fn the_lod_stats_packet_goes_to_the_feedback_sink() {
 /// A recording sink for the LOD_STATS packet tests.
 struct CountingSink(std::sync::Mutex<Vec<(u64, u32, u32)>>);
 impl super::lodfeed::LodSink for CountingSink {
-    fn lod_stats(&self, addr: u64, size: u32, flags: u32) -> Result<(), &'static str> {
+    fn lod_stats(&self, _at: super::compute::At, addr: u64, size: u32, flags: u32) -> Result<(), &'static str> {
         self.0.lock().unwrap().push((addr, size, flags));
         Ok(())
     }

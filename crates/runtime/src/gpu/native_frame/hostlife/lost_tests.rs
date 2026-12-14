@@ -166,7 +166,10 @@ fn hostlife_lost_present_acquire_and_submit_sites_carry_the_funnel() {
     // The sites the made-up present and acquire stand for: the real calls end in the funnel (the audit finds every other one).
     let src = |p: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(p)).unwrap();
     let present = src("src/gpu/vk/present.rs");
-    assert!(present.matches("queue_present(*q, &pi).map_err(vk_lost(\"vkQueuePresent\"))").count() == 2, "both present calls");
+    // One wrapper makes the device call and ends in the funnel; both presenting sites (the legacy path and `present_with`) go through it.
+    assert_eq!(present.matches(".queue_present(").count(), 1, "the only raw device present is in the wrapper");
+    assert_eq!(present.matches("c.swapchain_d.queue_present(queue, info).map_err(vk_lost(\"vkQueuePresentKHR\"))").count(), 1, "the wrapper ends in the funnel");
+    assert_eq!(present.matches("queue_present(Backend::Legacy, c, *q, &pi)").count() + present.matches("queue_present(backend, c, *q, &pi)").count(), 2, "both present calls");
     assert_eq!(present.matches(".acquire_next_image(").count(), 2);
     assert_eq!(present.matches(".acquire_next_image(").count(), present.matches("map_err(vk_lost(\"vkAcquireNextImage\"))").count());
     let vk = src("src/gpu/vk/mod.rs");

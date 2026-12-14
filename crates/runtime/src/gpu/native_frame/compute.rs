@@ -9542,14 +9542,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     }) {
                         return Err(Why::new("compute_comparison_input_changed"));
                     }
-                    let pin = super::resolve::pin_selected_images(cx.io.arena, &mut *cx.images, consumer,
+                    let pin = super::resolve::pin_selected_images_applying(cx.io.arena, &mut *cx.images, consumer,
                         std::iter::once(super::resolve::ImageInput { surface: *source, span: *span,
-                            depth_compare: false, expected: Some(ids.as_slice()) })).map_err(Why::new)?;
+                            depth_compare: false, expected: Some(ids.as_slice()) }),
+                        Some(&mut |images: &mut dyn super::issue::seam::ImageStore| images.map_work(&mut cx.io))).map_err(Why::new)?;
                     if !pin.zero || pin.versions != *ids {
                         return Err(Why::new("compute_comparison_input_changed"));
                     }
                 }
-                super::resolve::pin_selected_images(cx.io.arena, &mut *cx.images, consumer, selected).map_err(Why::new)?;
+                super::resolve::pin_selected_images_applying(cx.io.arena, &mut *cx.images, consumer, selected,
+                    Some(&mut |images: &mut dyn super::issue::seam::ImageStore| images.map_work(&mut cx.io))).map_err(Why::new)?;
             }
             for binding in &bound {
                 let Bound::Buffer { res, placed, .. } = binding else { continue };

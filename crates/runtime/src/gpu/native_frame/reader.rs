@@ -3569,7 +3569,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     self.reader_check(at, sites::LOD_ROUTE, self.lod.is_some(), buffer, name::LOD_STATS_NOT_WRITTEN);
                     match &self.lod {
                         Some(sink) => {
-                            let result = sink.lod_stats(buffer, a(2), a(3));
+                            let result = sink.lod_stats(self.reader_at(at), buffer, a(2), a(3));
                             self.reader_check(at, sites::PRIVATE_LOD_OBSERVED, result.is_ok(), buffer, result.as_ref().err().copied().unwrap_or("-"));
                             if let Err(why) = result {
                                 self.note_skip(why);

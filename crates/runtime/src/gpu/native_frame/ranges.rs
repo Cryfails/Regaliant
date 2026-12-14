@@ -179,6 +179,52 @@ pub(super) fn command_buffer_clip(
     Some(super::issue::seam::BufRef { offset, len: clip.len, ..buffer })
 }
 
+/// Turn fixed byte accesses into disjoint clips. An out-of-range instruction
+/// is left to the ordinary binding rules, including partial payload handling.
+pub(super) fn fixed_buffer_clips(
+    binding: GuestRange,
+    accesses: impl Iterator<Item = (u32, u32, bool)>,
+) -> Option<Vec<(GuestRange, bool)>> {
+    let mut edges = Vec::new();
+    for (offset, len, overwrite) in accesses {
+        let start = u64::from(offset);
+        let end = start + u64::from(len);
+        if len == 0 || end > binding.len { return None; }
+        edges.push((start, 1i64, i64::from(overwrite)));
+        edges.push((end, -1, -i64::from(overwrite)));
+    }
+    edges.sort_unstable_by_key(|&(offset, ..)| offset);
+    let mut clips: Vec<(GuestRange, bool)> = Vec::new();
+    let (mut previous, mut accesses, mut initializers) = (0, 0, 0);
+    for (offset, access, initializer) in edges {
+        if previous < offset && accesses != 0 {
+            let base = binding.base.checked_add(previous)?;
+            let len = offset - previous;
+            base.checked_add(len)?;
+            let overwrite = initializers != 0;
+            if let Some((last, same)) = clips.last_mut()
+                && *same == overwrite && last.base + last.len == base
+            {
+                last.len += len;
+            } else {
+                clips.push((GuestRange { base, len }, overwrite));
+            }
+        }
+        (previous, accesses, initializers) = (offset, accesses + access, initializers + initializer);
+    }
+    Some(clips)
+}
+
+#[test]
+fn w3_buffer_clips_keep_unwritten_bytes_outside_the_claim() {
+    let binding = GuestRange { base: 0x1000, len: 16 };
+    assert_eq!(fixed_buffer_clips(binding, [(0, 12, false)].into_iter()),
+        Some(vec![(GuestRange { len: 12, ..binding }, false)]));
+    assert_eq!(fixed_buffer_clips(binding, [(12, 4, true), (8, 8, false)].into_iter()),
+        Some(vec![(GuestRange { base: 0x1008, len: 4 }, false), (GuestRange { base: 0x100c, len: 4 }, true)]));
+    assert!(fixed_buffer_clips(binding, [(14, 4, true)].into_iter()).is_none());
+}
+
 /// Derive the footprint of the exact image cell from A's registered
 /// layout. Adjacent mip-tail cells may share bytes and remain distinct.
 pub(super) fn image_cell(

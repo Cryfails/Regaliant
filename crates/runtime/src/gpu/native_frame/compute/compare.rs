@@ -154,7 +154,6 @@ pub(in crate::gpu::native_frame) fn selected_sampler(
 /// I supplies the view's complete layer range and backing and collects J's dependencies
 /// before issue. If S cannot eliminate the image read from the prepared shader, this
 /// check is required even when a saved dispatch with the same shader skipped the gather.
-#[allow(dead_code)] // I calls this after D and F have materialized the current depth image.
 pub(in crate::gpu::native_frame) fn require_depth_contents(
     history: &dyn ResourceHistory,
     request: Region,
@@ -199,6 +198,12 @@ pub(in crate::gpu::native_frame) fn require_depth_contents(
         return Err(VIEW_UNRESOLVED);
     }
     Ok(())
+}
+
+/// Mark the actual comparison views after snapshot preparation. Plain
+/// sampled views of the same depth allocation still use their own span.
+pub(super) fn is_depth_read(resource: usize, surface: Surface, pairs: &[(usize, usize)]) -> bool {
+    surface.aspect == vk::ImageAspectFlags::DEPTH && pairs.iter().any(|&(image, _)| image == resource)
 }
 
 pub(in crate::gpu::native_frame) fn active_depth_version(

@@ -31,6 +31,32 @@ pub(in crate::gpu::native_frame) fn whole_groups(start: [u32; 3], indirect: bool
     start == [0; 3] && !indirect && whole_threads
 }
 
+/// The same exact launch rectangles used for refill apply to history.
+/// The native image store writes a full texel in its bound format.
+/// Its lowering in translate/mem.rs supplies zero for masked components.
+/// An additive store still needs its destination's previous version.
+pub(super) fn history_rects(
+    analysed: &Analysed, res: usize, texture: &Tsharp, layers: (u32, u32),
+    launch: &Launch<'_>, wave64: bool,
+) -> Vec<(u32, u32, CoverRect)> {
+    if !launch.whole_groups || texture.ty == 10 || !write_only_image(&analysed.plan.resources[res]) {
+        return Vec::new();
+    }
+    if !rdna::format::gfx10(texture.format).is_some_and(|f| !f.block && f.components() != 0) {
+        return Vec::new();
+    }
+    let mut rects = analysed.stores[res].as_ref().map_or_else(|_| Vec::new(), |shapes| {
+        storeproof::dispatch_rects(shapes, launch.user, launch.groups, launch.local, true, layers)
+    });
+    if texture.ty == 9 && layers.1 == 1 {
+        rects.extend(analysed.group_stores.iter().filter_map(|&(index, shape)| {
+            (index == res).then(|| shape.rect(launch.groups, launch.local, wave64, true))
+                .flatten().map(|rect| (layers.0, 0, rect))
+        }));
+    }
+    rects
+}
+
 /// A Vulkan 3D mip is one cell. Send one rectangle per proved Z slice
 /// so refill can check coverage against the image selected by the bind.
 #[derive(Clone, Copy)]

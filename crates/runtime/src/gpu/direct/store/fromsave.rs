@@ -1407,8 +1407,9 @@ mod tests {
         assert!(placed.is_ok(), "{placed:?}");
         assert_eq!(placed, expected);
         assert_ne!(placed, headerless);
-        // A register proof supplies the layout, but no semantic array. The vertex object supplies
-        // a known empty array, which canonical_program maps to the padded semantic interface.
+        // A register proof supplies the layout, but no semantic array. Alone, a vertex stage is keyed by its code and its layout:
+        // the semantic array only links a pair (27e546d41), so the record's known empty array and the registers' layout give the one
+        // program (one module for a program, no variants).
         use super::super::super::store_id::recorded_semantics;
         let layout_only = absent_header(Some(layout));
         assert_eq!(recorded_semantics(&record), Some(Vec::new()));
@@ -1421,7 +1422,7 @@ mod tests {
             &|_, _| None, Some(layout), false,
         ).unwrap();
         assert_eq!(by_regs, Ok(layout_key));
-        assert_ne!(placed, by_regs);
+        assert_eq!(placed, by_regs);
         assert_eq!(book.shared_key(&objects, NO_PUSH, &regs, &plain, None, None, None, None, true), headerless);
     }
 

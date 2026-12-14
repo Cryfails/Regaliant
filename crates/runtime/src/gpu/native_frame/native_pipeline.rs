@@ -1,10 +1,8 @@
 //! Conventional Vulkan pipelines built from the same validated SPIR-V used
 //! by shader objects. The prepared interface and the draw state remain inputs.
 
-use super::{
-    hostlife::{vk_lost, vk_lost_pair},
-    resource::{DeviceProfile, StoreIdentity},
-};
+use super::resource::{DeviceProfile, StoreIdentity};
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use crate::gpu::spirv_code;
 use ash::vk;
 
@@ -32,12 +30,9 @@ fn module<'a>(
     }
     spirv_code::float_check(code.words)?;
     let info = vk::ShaderModuleCreateInfo::default().code(code.words);
-    let handle = unsafe {
-        device
-            .create_shader_module(&info, None)
-            .map_err(vk_lost("vkCreateShaderModule"))
-    }
-    .map_err(|_| "native_pipeline_shader_module_failed")?;
+    // The work wrappers count this module with the rest of the shader work (`Site::Exec`, as the engine's other kernels) and map a lost device.
+    let handle = unsafe { device.work_shader_module(&info, None, Site::Exec) }
+        .map_err(|_| "native_pipeline_shader_module_failed")?;
     Ok(Module(device, handle))
 }
 
@@ -80,11 +75,7 @@ pub(crate) unsafe fn compute(
     }
     let module = module(device, profile, &code)?;
     let stage = info.stage.module(module.1);
-    created(device, unsafe {
-        device
-            .create_compute_pipelines(cache, &[info.stage(stage)], None)
-            .map_err(vk_lost_pair("vkCreateComputePipelines"))
-    })
+    created(device, unsafe { device.work_compute_pipelines(cache, &[info.stage(stage)], None, Site::Exec) })
 }
 
 /// Prepare a graphics pipeline for the draw's declared framebuffer and fixed
@@ -115,9 +106,5 @@ pub(crate) unsafe fn graphics(
         .zip(&modules)
         .map(|(stage, module)| stage.module(module.1))
         .collect();
-    created(device, unsafe {
-        device
-            .create_graphics_pipelines(cache, &[info.stages(&stages)], None)
-            .map_err(vk_lost_pair("vkCreateGraphicsPipelines"))
-    })
+    created(device, unsafe { device.work_graphics_pipelines(cache, &[info.stages(&stages)], None, Site::Exec) })
 }

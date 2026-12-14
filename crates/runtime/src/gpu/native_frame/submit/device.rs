@@ -1,5 +1,5 @@
-//! The thin Vulkan side of lane S: one timeline semaphore and one command-pool ring per game queue, and the calls that
-//! submit, count and wait. Every rule (order, values, labels, waits, complete_through) is in the device-free core
+//! The thin Vulkan side of lane S: one timeline semaphore and one command-pool ring per game queue (a pool per frame in flight: it takes
+//! every batch of its frame and is reset when the frame's last batch is done), and the calls that submit, count and wait. Every rule (order, values, labels, waits, complete_through) is in the device-free core
 //! (`super`); this file only turns its `Backend` calls into Vulkan calls. No unit test runs it (no test device): it is
 //! checked by the build and by the wave 2 boot's rows. Two parts are pure and have unit tests: the queue family
 //! (`family`) and the end-of-batch host barrier's masks (`hostbarrier`, tested in `devpure_tests`).
@@ -41,6 +41,9 @@ pub fn host_barrier_on() -> bool {
 pub fn set_host_barrier(on: bool) {
     HOST_BARRIER.store(on, Ordering::Release);
 }
+
+/// Command buffers made at once when a game queue's frame pool needs another one.
+const FRAME_ALLOC_CHUNK: u32 = 16;
 
 struct Pool {
     pool: vk::CommandPool,
@@ -125,7 +128,7 @@ impl VkBackend {
         }
         let mut btci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let bind_sem = unsafe { ctx.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut btci), None).map_err(vk_lost("vkCreateSemaphore")) }.map_err(|e| setup(e, "bind timeline semaphore"))?;
-        crate::info!("native_frame submit: {MAX_QUEUES} timelines, {RING} command pools each; compute queues on {}", if ctx.compute.is_some() { "the compute family's queue" } else { "the main queue (fallback no_compute_family)" });
+        crate::info!("native_frame submit: {MAX_QUEUES} timelines, {RING} frame command pools each (a pool takes every batch of its frame); compute queues on {}", if ctx.compute.is_some() { "the compute family's queue" } else { "the main queue (fallback no_compute_family)" });
         let mut tl = vk::PhysicalDeviceTimelineSemaphoreProperties::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut tl);
         unsafe { ctx.instance.get_physical_device_properties2(ctx.pdev, &mut p2) };
@@ -155,6 +158,8 @@ impl Backend for VkBackend {
         self.copy_dependencies.clone()
     }
 
+    /// Resets a frame pool: every command buffer of it returns to the initial state (its frame's batches are all done) and the pool keeps its
+    /// memory for the next frame (no RELEASE_RESOURCES).
     fn reset_pool(&self, slot: usize, pool: usize) -> Result<(), BackendError> {
         let mut p = self.pools[slot][pool].lock();
         unsafe { self.ctx.device.reset_command_pool(p.pool, vk::CommandPoolResetFlags::empty()) }.map_err(|e| map(e, "vkResetCommandPool"))?;
@@ -165,14 +170,33 @@ impl Backend for VkBackend {
     fn begin_cmd(&self, slot: usize, pool: usize) -> Result<CmdId, BackendError> {
         let mut p = self.pools[slot][pool].lock();
         if p.next >= p.bufs.len() {
-            let info = vk::CommandBufferAllocateInfo::default().command_pool(p.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
-            let cb = unsafe { self.ctx.device.allocate_command_buffers(&info) }.map_err(|e| map(e, "vkAllocateCommandBuffers"))?[0];
-            p.bufs.push(cb);
+            // A frame pool takes many batches: the buffers are made a chunk at a time and kept across resets (a reset returns them all to the
+            // initial state, `reset_pool`), so the allocation calls stop once a frame's batch count has been seen.
+            let info = vk::CommandBufferAllocateInfo::default().command_pool(p.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(FRAME_ALLOC_CHUNK);
+            let cbs = unsafe { self.ctx.device.allocate_command_buffers(&info) }.map_err(|e| map(e, "vkAllocateCommandBuffers"))?;
+            p.bufs.extend(cbs);
         }
         let cb = p.bufs[p.next];
         p.next += 1;
         unsafe { self.ctx.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }.map_err(|e| map(e, "vkBeginCommandBuffer"))?;
         Ok(cb.as_raw())
+    }
+
+    fn end_cmd(&self, _slot: usize, cmd: CmdId, value: u64) -> Result<(), BackendError> {
+        let cb = vk::CommandBuffer::from_raw(cmd);
+        // Vulkan 1.3 synchronization2: a memory dependency from every earlier write of this batch (a shader or a
+        // transfer) to the HOST stage makes it available to host reads and writes of the imported memory once
+        // the batch's signal (the timeline value, which the completion thread waits for) has passed. The label
+        // the game waits on is written by the CPU after that, never before. The masks are `hostbarrier::end_barrier`.
+        if let Some(end) = end_barrier(host_barrier_on()) {
+            let barrier = end.to_vk();
+            let info = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
+            unsafe { self.ctx.device.cmd_pipeline_barrier2(cb, &info) };
+        }
+        // Vulkan, "Command Pools": a pool is externally synchronized, recording and ending its command buffers included. The pool of this
+        // batch takes the next batches of the frame, so the batch is ended here by the thread that closes it (the queue's lock is held), never at
+        // `submit`, which another queue's reader can run while this queue records.
+        unsafe { self.ctx.device.end_command_buffer(cb) }.map_err(|e| map_end(e, value))
     }
 
     fn wait_barrier(&self, cmd: CmdId) {
@@ -190,17 +214,8 @@ impl Backend for VkBackend {
         for it in items {
             match it.cmd {
                 Some(raw) => {
+                    // (Already ended, with its host barrier, when its batch closed: `end_cmd`.)
                     let cb = vk::CommandBuffer::from_raw(raw);
-                    // Vulkan 1.3 synchronization2: a memory dependency from every earlier write of this batch (a shader or a
-                    // transfer) to the HOST stage makes it available to host reads and writes of the imported memory once
-                    // the batch's signal (the timeline value, which the completion thread waits for) has passed. The label
-                    // the game waits on is written by the CPU after that, never before. The masks are `hostbarrier::end_barrier`.
-                    if let Some(end) = end_barrier(host_barrier_on()) {
-                        let barrier = end.to_vk();
-                        let info = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
-                        unsafe { self.ctx.device.cmd_pipeline_barrier2(cb, &info) };
-                    }
-                    unsafe { self.ctx.device.end_command_buffer(cb) }.map_err(|e| map_end(e, it.value))?;
                     cbs.push(vec![vk::CommandBufferSubmitInfo::default().command_buffer(cb)]);
                 }
                 None => cbs.push(Vec::new()),

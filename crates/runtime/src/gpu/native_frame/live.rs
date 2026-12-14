@@ -7295,6 +7295,41 @@ fn present_probe_retired(retired: Option<(u64, Walk)>) -> String {
         old.steps.len() - 1, last.queue, last.seq, last.name, last.addr, last.program, last.cause.unwrap_or("none"), old.end.text())
 }
 
+/// How a flip's ordered proof of its display image stopped (G487, L1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplayProofStop {
+    /// The copy cannot be recorded (no command buffer for it, or a recording that is not the copy's own): the flip shows no new picture.
+    Cannot(&'static str),
+    /// A proof of the display image's bytes is missing (a byte with no version, a writer not ordered, map or alias bookkeeping behind, ...):
+    /// the copy is still recorded from the engine's own image. Never skipped for the missing proof.
+    Missing(&'static str),
+}
+
+impl DisplayProofStop {
+    /// The class of a refusal by `DisplayRead::pin`, `display_region` or the map check: only the copy's own recording mismatch (the ticket's
+    /// copy would not be the one the proof names) cannot be built; every other name is a proof that is missing.
+    fn of(why: &'static str) -> Self {
+        if matches!(why, "display_copy_recording_mismatch") { Self::Cannot(why) } else { Self::Missing(why) }
+    }
+
+    fn why(self) -> &'static str {
+        match self {
+            Self::Cannot(why) | Self::Missing(why) => why,
+        }
+    }
+}
+
+/// Why `ImageStore::display_source` accepted a display surface without a proof of its contents under carry (G487), from the facts it judges:
+/// no command that ran wrote the surface (it is the held image), and the first hole of its colour load (its name, if any). A hole is named
+/// `read_before_write` or `color_attachment_load_unproven`, and it wins over the unwritten case, as in `display_source`. None: proven.
+fn accepted_display_unproven(unwritten: bool, first_color_hole: Option<&str>) -> Option<&'static str> {
+    match first_color_hole {
+        Some(hole::READ_BEFORE_WRITE) => Some(hole::READ_BEFORE_WRITE),
+        Some(_) => Some(super::draw::refusal::COLOR_LOAD_UNPROVEN),
+        None => unwritten.then_some(super::livepresent::name::PRESENT_NOT_WRITTEN),
+    }
+}
+
 /// Runs of adjacent ascending addresses of `words`: (address, values).
 fn runs(words: &[(u64, u32)]) -> Vec<(u64, Vec<u32>)> {
     let mut out: Vec<(u64, Vec<u32>)> = Vec::new();
@@ -7308,6 +7343,26 @@ fn runs(words: &[(u64, u32)]) -> Vec<(u64, Vec<u32>)> {
 }
 
 impl LiveQueue {
+    /// The present probe (`DS_LIVE_PRESENT_PROBE=1`, the first four gfx flips) and the display trace (`DS_LIVE_PRESENT_TRACE=1`, the first 1024):
+    /// the booked refusal and the last writer of the display address, named by command and site, with `why` the source's reason (a refused
+    /// source, an accepted one the store could not prove, or the ordered proof's refusal). Both are off by default: nothing runs then.
+    fn display_diagnosis(&self, info: &FlipInfo, gfx: u64, probe: bool, trace: Option<&Arc<Mutex<DisplayTrace>>>, why: &str, held: bool) {
+        if probe {
+            let (booked, retired) = {
+                let ring = self.shared.ring.lock();
+                let booked = ring.display_refusal(info.address);
+                // (A walk that ends `writer_overwritten` also names the booking the displaced writer's reader selected: diagnosis only.)
+                let retired = booked.as_ref().and_then(|w| ring.retired_walk(w));
+                (booked, retired)
+            };
+            crate::info!("{}{}", present_probe_line(info, gfx, why, held, booked), present_probe_retired(retired));
+        }
+        if let Some(trace) = trace {
+            let line = trace.lock().line(info.address, gfx, why);
+            crate::info!("{}", line);
+        }
+    }
+
     fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
         self.shared.arena.locate(r)
     }
@@ -7679,31 +7734,32 @@ impl LiveCp for LiveQueue {
         static PROBE: OnceLock<bool> = OnceLock::new();
         let probe = gfx < 4 && *PROBE.get_or_init(|| std::env::var("DS_LIVE_PRESENT_PROBE").as_deref() == Ok("1"));
         let trace = self.shared.display_trace.as_ref().filter(|_| gfx < 1024);
-        let (source, missing) = {
+        let diagnose = probe || trace.is_some();
+        let (source, missing, accepted, held) = {
             let g = self.shared.lock_images();
             let source = g.0.display_source(info.address);
+            let held = diagnose && g.0.held(info.address).is_some();
             let missing = match source {
                 Ok(Some(_)) => None,
-                _ if probe || trace.is_some() => Some((source.err().unwrap_or(super::livepresent::name::PRESENT_NOT_WRITTEN), g.0.held(info.address).is_some())),
+                _ if diagnose => Some((source.err().unwrap_or(super::livepresent::name::PRESENT_NOT_WRITTEN), held)),
                 _ => None,
             };
-            (source, missing)
+            // A source the store accepted under carry without a proof of its contents (L3: `display_source` counts it and answers
+            // `Ok(Some(_))`, so `missing` is None). Judged again from the same facts, and only while a diagnosis is on: the probe and the
+            // trace name the display's last writer for it as they do for a refused source.
+            let accepted = match source {
+                Ok(Some(surface)) if diagnose => {
+                    let hole = (surface.aspect == vk::ImageAspectFlags::COLOR)
+                        .then(|| g.0.color_load_holes(&surface, (0, 1), (0, 0, surface.extent.width, surface.extent.height)))
+                        .and_then(|holes| holes.into_iter().next());
+                    accepted_display_unproven(g.0.written(info.address).is_none(), hole.as_ref().map(|hole| hole.name.as_str()))
+                }
+                _ => None,
+            };
+            (source, missing, accepted, held)
         };
         if let Some((why, held)) = missing {
-            if probe {
-                let (booked, retired) = {
-                    let ring = self.shared.ring.lock();
-                    let booked = ring.display_refusal(info.address);
-                    // (A walk that ends `writer_overwritten` also names the booking the displaced writer's reader selected: diagnosis only.)
-                    let retired = booked.as_ref().and_then(|w| ring.retired_walk(w));
-                    (booked, retired)
-                };
-                crate::info!("{}{}", present_probe_line(info, gfx, why, held, booked), present_probe_retired(retired));
-            }
-            if let Some(trace) = trace {
-                let line = trace.lock().line(info.address, gfx, why);
-                crate::info!("{}", line);
-            }
+            self.display_diagnosis(info, gfx, probe, trace, why, held);
         }
         let surface = match source {
             Ok(surface) => surface,
@@ -7717,30 +7773,48 @@ impl LiveCp for LiveQueue {
         };
         let mut presenter = self.present.lock();
         let ticket = if let Some(surface) = surface && self.shared.arena.resource_providers.get().is_some() {
-            let proof = (|| {
+            let proof = (|| -> Result<super::livepresent::DisplayRead, DisplayProofStop> {
                 use super::resource::WriteClaims;
                 let arena = QueueArena::new(&self.shared.arena, &self.spine, self.slot);
                 let region = {
                     let g = self.shared.lock_images();
                     if self.shared.maps_waiting() {
-                        return Err("resource_maps_pending");
+                        return Err(DisplayProofStop::of("resource_maps_pending"));
                     }
-                    g.0.display_region(surface)?
+                    g.0.display_region(surface).map_err(DisplayProofStop::of)?
                 };
                 rec.cmd();
-                let op = rec.operation(at, 0)?;
+                // No command buffer to record the copy in: nothing can be copied.
+                let op = rec.operation(at, 0).map_err(DisplayProofStop::Cannot)?;
                 let mut images = LockedImages::new(self.shared.clone(), self.slot);
-                super::livepresent::DisplayRead::pin(&arena, &mut images, region, op)
+                super::livepresent::DisplayRead::pin(&arena, &mut images, region, op).map_err(DisplayProofStop::of)
             })();
             match proof {
-                Ok(source) => presenter.prepare_ordered(source, info, &mut *rec, &self.shared.leaf).ok()?,
-                Err(why) => {
-                    super::livepresent::note_display_unproven();
-                    self.holes.lock().note(why, 1);
-                    return None;
+                Ok(source) => {
+                    if let Some(why) = accepted {
+                        self.display_diagnosis(info, gfx, probe, trace, why, held);
+                    }
+                    presenter.prepare_ordered(source, info, &mut *rec, &self.shared.leaf).ok()?
+                }
+                Err(stop) => {
+                    // G487: a missing proof of the display image's bytes does not drop the flip. The hole is noted (by its name, once); the
+                    // flip was counted unproven once, where `display_source` accepted the surface. The copy is the plain one: `vkCmdCopyImage`
+                    // from the engine's own image in this batch, the bytes as they stand in queue order. Only a copy that cannot be recorded
+                    // shows no new picture.
+                    self.holes.lock().note(stop.why(), 1);
+                    if diagnose {
+                        self.display_diagnosis(info, gfx, probe, trace, stop.why(), held);
+                    }
+                    match stop {
+                        DisplayProofStop::Cannot(_) => return None,
+                        DisplayProofStop::Missing(_) => presenter.prepare(Some(surface), info, &mut *rec, &self.shared.leaf).ok()?,
+                    }
                 }
             }
         } else if surface.is_some() {
+            if let Some(why) = accepted {
+                self.display_diagnosis(info, gfx, probe, trace, why, held);
+            }
             presenter.prepare(surface, info, &mut *rec, &self.shared.leaf).ok()?
         } else {
             // No engine image holds the display address (N8): under carry the store makes the picture from the game's display memory by the
@@ -7944,6 +8018,7 @@ fn note_unproven_call(at: &At, command: refusal_census::Command, delta: &Unrun, 
 impl DispatchSink for LiveDispatch {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
         let sh = self.shared.clone();
+        super::gputime::note_program(self.slot, program);
         let _call = InCall::new(&sh.flight, self.slot);
         let dcc = DccCommandScope::begin(&sh, *at, "dispatch", Some(program), None);
         if self.gfx {
@@ -8484,6 +8559,8 @@ pub enum Wait {
     /// `cpu_read_of_unrun_output`, detail `unknown_writer`.
     UnknownWriter { rseq: u64, slot: usize },
     /// A queue's reader had not taken every submission the game made before the read within `gpu_stall`: named `readback_reader_behind`.
+    /// (L6: the hook no longer waits for the readers' backlog, so it never answers this; the name and its counter stay for the census.)
+    #[cfg_attr(not(test), allow(dead_code))]
     ReaderBehind,
     /// The physical version or its required producer could not be established.
     ResourceRefused(&'static str),
@@ -8565,9 +8642,12 @@ pub struct Hooks {
     /// writer to read), and the time they took: the cost of the rule when it has something to do.
     slow: AtomicU64,
     slow_us: AtomicU64,
-    /// Catch-ups that waited, their time.
+    /// Catch-ups that waited, their time. (Since L6 the hook never waits for the readers' backlog: both stay 0, and the row keeps its tokens.)
     caught_waits: AtomicU64,
     caught_us: AtomicU64,
+    /// Reads made while a reader still held a submission it had not taken (`catch_up(ZERO)` false): the hook does not wait for it, it
+    /// decides on the work the readers have taken. Named `cpu_read_backlog_untaken` in the row, so a game that relied on timing shows.
+    backlog_untaken: AtomicU64,
     /// STOP outcomes by kind.
     behind: AtomicU64,
     unrun: AtomicU64,
@@ -8592,6 +8672,7 @@ impl Hooks {
             slow_us: AtomicU64::new(0),
             caught_waits: AtomicU64::new(0),
             caught_us: AtomicU64::new(0),
+            backlog_untaken: AtomicU64::new(0),
             behind: AtomicU64::new(0),
             unrun: AtomicU64::new(0),
             unknown: AtomicU64::new(0),
@@ -8607,33 +8688,38 @@ impl Hooks {
 
     /// The game's CPU is about to read [start, start+len) that recorded GPU work may write. In order (the rule for a CPU read of GPU
     /// output: it reads only what the work that writes it has run, never output whose work did not):
-    ///  a) every queue's reader takes every submission the game made before the read (a reader parked at a wait counts as caught up),
-    ///     else `ReaderBehind`;
+    ///  a) (L6) no wait for the readers' backlog. The game is ordered after exactly the GPU work whose completion it has seen (a label, an
+    ///     event, the data), and every signal it can see is written only after a reader took that submission, so every writer it is
+    ///     ordered after is already recorded or booked when the hook runs. A submission still untaken is work the game did not order
+    ///     before the read: it is not forced ahead of it, and the read is counted `cpu_read_backlog_untaken`;
     ///  b) the pending native writers of the range are waited for (each queue is asked to submit what it holds), at most `gpu_stall` in
     ///     all, else `TimedOut`;
     ///  c) a note over the range that no later native write cut (the newest writer was refused or skipped) is `UnrunWriter`;
     ///  d) an unresolved unbounded writer is `UnknownWriter`;
     ///  f) otherwise `Done` (a writer was waited for) or `NoWriter`.
-    /// Called on a game thread, never the queue's reader. The time of a) and b) together is bounded by `gpu_stall`: a hang guard, never
-    /// a rule of pacing (a wait that ends in time costs only what the writer takes).
+    /// Called on a game thread, never the queue's reader. The time of b) is bounded by `gpu_stall`: a hang guard, never a rule of pacing
+    /// (a wait that ends in time costs only what the writer takes). `ReaderBehind` can no longer come from here.
     ///
-    /// Cost with nothing to do (all queues caught up, no writer pending, the word book empty): two relaxed loads a queue, the arena's
-    /// write table taken once (a leaf lock) and two relaxed loads of the book; no clock is read.
+    /// Cost with nothing to do (no writer pending, the word book empty): one non-waiting look at each queue (two relaxed loads), the
+    /// arena's write table taken once (a leaf lock) and two relaxed loads of the book; no clock is read.
     pub fn wait_for_writers(&self, start: u64, len: u64) -> Wait {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let stall = self.spine.cfg().gpu_stall;
-        let caught_fast = (self.catch_up)(Duration::ZERO);
+        // L6: a look that never waits. A reader that still holds a submission is counted, not waited for.
+        if !(self.catch_up)(Duration::ZERO) {
+            self.backlog_untaken.fetch_add(1, Ordering::Relaxed);
+        }
         let mut pending_cp = (len == 4 && self.mask_word_stop).then(mask_word_stop::PendingCp::default);
         let writers = self.hook_writers(start, len, &mut pending_cp);
         let providers = self.arena.resource_providers.get();
         let destinations = providers.and_then(|p| p.store.upgrade())
             .is_some_and(|store| store.book.has_destination_writers());
         let quiet = self.arena.words.quiet() && !destinations;
-        if caught_fast && writers.is_empty() && quiet {
+        if writers.is_empty() && quiet {
             return Wait::NoWriter;
         }
         let t = std::time::Instant::now();
-        let done = self.slow_check(start, len, caught_fast, writers, stall, t, &mut pending_cp);
+        let done = self.slow_check(start, len, writers, stall, t, &mut pending_cp);
         self.slow.fetch_add(1, Ordering::Relaxed);
         self.slow_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         done
@@ -8650,21 +8736,8 @@ impl Hooks {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn slow_check(&self, start: u64, len: u64, caught_fast: bool, mut writers: Vec<(usize, u64)>, stall: Duration, t: std::time::Instant, pending_cp: &mut Option<mask_word_stop::PendingCp>) -> Wait {
-        // a) (The first catch-up asked for no waiting: this one waits.)
-        if !caught_fast {
-            let c = std::time::Instant::now();
-            let ok = (self.catch_up)(stall);
-            self.caught_waits.fetch_add(1, Ordering::Relaxed);
-            self.caught_us.fetch_add(c.elapsed().as_micros() as u64, Ordering::Relaxed);
-            super::flipstats::blocked_since(super::flipstats::SITE_HOOK_CATCH_UP, c);
-            if !ok {
-                self.behind.fetch_add(1, Ordering::Relaxed);
-                return Wait::ReaderBehind;
-            }
-            // (What the readers took meanwhile may have recorded writers of the range.)
-            writers = self.hook_writers(start, len, pending_cp);
-        }
+    fn slow_check(&self, start: u64, len: u64, writers: Vec<(usize, u64)>, stall: Duration, t: std::time::Instant, pending_cp: &mut Option<mask_word_stop::PendingCp>) -> Wait {
+        // a) (L6: no catch-up here. The writers are the ones the readers have taken; see `wait_for_writers`.)
         if let Some(providers) = self.arena.resource_providers.get() {
             if let Some(stop) = self.check_cpu_book(start, len, pending_cp, &writers) {
                 return stop;
@@ -8765,7 +8838,7 @@ impl Hooks {
     pub fn row(&self) -> String {
         let (gpu, cp) = self.arena.pending();
         format!(
-            "NFRAME LIVE imports={} import_bytes={} import_fails={} hook_calls={} hook_cached={} hook_slow={} hook_slow_us={} hook_catch_up_waits={} hook_catch_up_us={} {}={} {}={} {}={} unknown_writer={} hook_waits={} hook_wait_ms={} {}={} pending_gpu_writes={gpu} pending_cp_words={cp} world_takes=0 world_contended=0 world_wait_ms=0 world_wait_max_us=0 copy_book_takes={} import_snapshots={} import_snapshot_bytes={} import_code_pages={} import_mixed_protection={} gpu_read_of_pending_cp_effect={}",
+            "NFRAME LIVE imports={} import_bytes={} import_fails={} hook_calls={} hook_cached={} hook_slow={} hook_slow_us={} hook_catch_up_waits={} hook_catch_up_us={} {}={} {}={} {}={} unknown_writer={} hook_waits={} hook_wait_ms={} {}={} pending_gpu_writes={gpu} pending_cp_words={cp} world_takes=0 world_contended=0 world_wait_ms=0 world_wait_max_us=0 copy_book_takes={} import_snapshots={} import_snapshot_bytes={} import_code_pages={} import_mixed_protection={} gpu_read_of_pending_cp_effect={} cpu_read_backlog_untaken={}",
             VK_COUNTS.imports.load(Ordering::Relaxed),
             VK_COUNTS.import_bytes.load(Ordering::Relaxed),
             VK_COUNTS.import_fails.load(Ordering::Relaxed),
@@ -8792,6 +8865,7 @@ impl Hooks {
             VK_COUNTS.refused_code.load(Ordering::Relaxed),
             VK_COUNTS.refused_mixed.load(Ordering::Relaxed),
             self.arena.cp_effect_reads_total.load(Ordering::Relaxed),
+            self.backlog_untaken.load(Ordering::Relaxed),
         )
     }
 }
@@ -13810,32 +13884,98 @@ mod tests {
     }
 
     #[test]
-    fn live_hook_catch_up_waits_for_an_undecoded_submission_and_a_stuck_reader_is_reader_behind() {
+    fn live_hook_never_waits_for_the_readers_backlog_and_counts_the_read() {
+        // L6: the game is ordered after the work whose completion it has seen, all of which a reader has taken. A submission a reader still
+        // holds is not waited for (a stuck reader used to end the read `readback_reader_behind` after `gpu_stall`): the read is decided on
+        // the work taken, and counted `cpu_read_backlog_untaken`.
         let r = Rig::new(true);
         let a = BASE + 0x1000;
-        // The game submitted work the reader has not taken: the first (no-wait) look says so, the waiting one ends when it is taken.
-        let taken = Arc::new(AtomicBool::new(false));
-        let t = taken.clone();
-        let hooks = Hooks::new(r.spine.clone(), r.arena.clone()).with_queues(
+        let asked_to_wait = Arc::new(AtomicBool::new(false));
+        let flag = asked_to_wait.clone();
+        let stuck = Hooks::new(r.spine.clone(), r.arena.clone()).with_queues(
             Box::new(move |max| {
-                if max.is_zero() {
-                    return t.load(Ordering::SeqCst);
+                if !max.is_zero() {
+                    flag.store(true, Ordering::SeqCst);
                 }
-                t.store(true, Ordering::SeqCst);
-                true
+                false
             }),
             Box::new(|| 0),
         );
-        assert_eq!(hooks.wait_for_writers(a, 0x40), Wait::NoWriter);
-        assert_eq!(hooks.caught_waits.load(Ordering::Relaxed), 1, "it waited for the reader once");
-        assert_eq!(hooks.wait_for_writers(a, 0x40), Wait::NoWriter);
-        assert_eq!(hooks.caught_waits.load(Ordering::Relaxed), 1, "caught up: no second wait");
-        // A reader that never takes it: named, and a STOP.
-        let stuck = Hooks::new(r.spine.clone(), r.arena.clone()).with_queues(Box::new(|_| false), Box::new(|| 0));
-        let w = stuck.wait_for_writers(a, 0x40);
-        assert_eq!(w, Wait::ReaderBehind);
-        assert_eq!(w.stop_name(), Some("readback_reader_behind"));
-        assert!(stuck.row().contains("readback_reader_behind=1"));
+        let t = std::time::Instant::now();
+        assert_eq!(stuck.wait_for_writers(a, 0x40), Wait::NoWriter);
+        assert_eq!(stuck.wait_for_writers(a, 0x40), Wait::NoWriter);
+        assert!(t.elapsed() < r.spine.cfg().gpu_stall, "a stuck reader costs the read no stall");
+        assert!(!asked_to_wait.load(Ordering::SeqCst), "no catch-up with a wait is ever asked for");
+        assert_eq!(stuck.backlog_untaken.load(Ordering::Relaxed), 2);
+        assert_eq!((stuck.caught_waits.load(Ordering::Relaxed), stuck.behind.load(Ordering::Relaxed)), (0, 0));
+        let row = stuck.row();
+        assert!(row.contains("cpu_read_backlog_untaken=2") && row.contains("readback_reader_behind=0") && row.contains("hook_catch_up_waits=0"), "{row}");
+        // The book's verdict is given at once, with the backlog still there (the note was made by a command a reader took).
+        let rseq = note_over(&r, a, "live_cp_not_recorded");
+        assert_eq!(stuck.wait_for_writers(a, 0x40), Wait::UnrunWriter { rseq, slot: r.slot });
+        assert_eq!(stuck.backlog_untaken.load(Ordering::Relaxed), 3);
+        // Must change nothing: readers that have taken everything are not counted, and the answer is the same.
+        let caught = Hooks::new(r.spine.clone(), r.arena.clone()).with_queues(Box::new(|_| true), Box::new(|| 0));
+        assert_eq!(caught.wait_for_writers(a + 0x1000, 0x40), Wait::NoWriter);
+        assert_eq!(caught.backlog_untaken.load(Ordering::Relaxed), 0);
+        assert!(caught.row().contains("cpu_read_backlog_untaken=0"));
+    }
+
+    #[test]
+    fn display_proof_stop_only_a_copy_that_cannot_be_recorded_drops_the_flip() {
+        // L1: a missing proof of the display image never drops the flip: every carried name, and the other names the ordered read refuses
+        // with, are `Missing` (the copy is recorded from the engine's own image). Only the copy's own recording mismatch is `Cannot`.
+        let mismatch = "display_copy_recording_mismatch";
+        assert_eq!(DisplayProofStop::of(mismatch), DisplayProofStop::Cannot(mismatch));
+        assert_eq!(DisplayProofStop::of(mismatch).why(), mismatch);
+        for why in [
+            hole::READ_BEFORE_WRITE, hole::IMAGE_CONTENTS_UNPROVEN, "resource_maps_pending", "present_source_dependency_pending",
+            "display_source_version_missing", "display_source_view_incomplete", "display_source_image_required", "resource_writer_after_reader",
+        ] {
+            assert_eq!(DisplayProofStop::of(why), DisplayProofStop::Missing(why), "{why}");
+            assert_eq!(DisplayProofStop::of(why).why(), why);
+        }
+        // Every name in the carried list is a missing proof, whatever it is called.
+        for why in [
+            "unrun_writer_read", "read_before_write", "image_contents_unproven", "color_load_unproven", "resource_maps_pending",
+            "resource_alias_unproven", "resource_missing_backing", "resource_image_unknown", "present_display_unproven", "present_not_written",
+            "draw_lookup_outputs_unproven", "texture_dcc", "target_htile", "parked_tail_unproven",
+        ] {
+            assert!(super::super::resolve::carries(why), "{why}");
+            assert_eq!(DisplayProofStop::of(why), DisplayProofStop::Missing(why), "{why}");
+        }
+    }
+
+    #[test]
+    fn accepted_display_unproven_names_what_display_source_accepted_unproven() {
+        // L3: the facts `display_source` judges, in its order: a colour load hole wins over an image no command wrote.
+        assert_eq!(accepted_display_unproven(false, None), None, "a written, proven surface is not named");
+        assert_eq!(accepted_display_unproven(true, None), Some("present_not_written"));
+        assert_eq!(accepted_display_unproven(false, Some("read_before_write")), Some("read_before_write"));
+        assert_eq!(accepted_display_unproven(true, Some("read_before_write")), Some("read_before_write"));
+        // Any other hole name is the colour-load refusal, as `display_source` words it.
+        assert_eq!(accepted_display_unproven(false, Some("image_contents_unproven")), Some(super::super::draw::refusal::COLOR_LOAD_UNPROVEN));
+        assert_eq!(accepted_display_unproven(true, Some("color_attachment_load_unproven")), Some(super::super::draw::refusal::COLOR_LOAD_UNPROVEN));
+    }
+
+    #[test]
+    fn live_hook_with_a_backlog_still_waits_for_a_recorded_native_writer() {
+        // L6 must-change-nothing: rule b) stays. A recorded native writer of the range is waited for until its batch is done, with or
+        // without a backlog on the readers.
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone()).with_queues(Box::new(|_| false), Box::new(|| 0));
+        let a = BASE + 0x1000;
+        r.queue.rec.lock().buffer_use(r.buf(a, 0x80), Use::Write);
+        // Nobody completes it: the hook gives up after the stall, by name (the writer is the reason, not the backlog).
+        assert_eq!(hooks.wait_for_writers(a, 0x40), Wait::TimedOut);
+        // The device completes it: the hook sees it done and answers Done.
+        let _pump = Pump::start(&r.fake, &r.spine);
+        r.spine.end_submission(r.slot, 1, true).unwrap();
+        assert_eq!(hooks.wait_for_writers(a, 0x40), Wait::Done);
+        assert_eq!(hooks.wait_for_writers(a, 0x40), Wait::NoWriter, "a finished writer is dropped from the table");
+        assert_eq!(hooks.backlog_untaken.load(Ordering::Relaxed), 3);
+        assert_eq!(hooks.waits.load(Ordering::Relaxed), 2, "the two reads with a writer waited for its batch");
+        assert!(hooks.row().contains("readback_wait_timeout=1"));
     }
 
     #[test]

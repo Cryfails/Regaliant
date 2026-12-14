@@ -39,6 +39,8 @@ pub mod waits;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod frame_tests;
+#[cfg(test)]
 mod bind_tests;
 #[cfg(test)]
 mod pending_tests;
@@ -74,8 +76,13 @@ const SITE_DONE: usize = 1;
 const SITE_RING_FULL: usize = 2;
 const SITE_CPU_READ: usize = 3;
 const SITE_LABEL: usize = 4;
-/// Command pools per queue (each its own VkCommandPool).
+/// Command pools per queue (each its own VkCommandPool). A game queue's pools are its frames in flight: one pool holds every batch of a frame
+/// (`FramePool`), and the reader blocks for a pool only when all of them hold a frame the device has not finished. A queue's graphics side
+/// batches (`side`) still take one pool each.
 pub const RING: usize = 3;
+/// Most batches one frame pool takes before the queue moves on to the next pool, so a long run with no flip (a load) cannot grow one pool
+/// without end. The graphics queue records about 64 batches a flip.
+pub const FRAME_BATCH_CAP: u32 = 256;
 /// The write history holds at most this many addresses.
 const HISTORY_CAP: usize = 1 << 18;
 /// Latest writes kept per address in the history.
@@ -185,6 +192,13 @@ pub trait Backend: Send + Sync {
     fn reset_pool(&self, slot: usize, pool: usize) -> Result<(), BackendError>;
     /// A command buffer of the pool, begun.
     fn begin_cmd(&self, slot: usize, pool: usize) -> Result<CmdId, BackendError>;
+    /// The batch `value` of `slot` closes: its command buffer is ended here, once its last commands are recorded (the closing call holds the queue's lock).
+    /// A pool holds many batches of a frame, and Vulkan command pools are externally synchronized (a pool must not be used by two threads at
+    /// once, recording included), so a command buffer is never ended later by the thread that submits it: the one thread that records a queue's
+    /// open batch ends it. A backend that ends its command buffers in `submit` keeps this default.
+    fn end_cmd(&self, _slot: usize, _cmd: CmdId, _value: u64) -> Result<(), BackendError> {
+        Ok(())
+    }
     /// Orders previous and subsequent commands on this game queue.
     fn wait_barrier(&self, cmd: CmdId);
     #[doc(hidden)]
@@ -354,6 +368,23 @@ struct RingSlot {
     last_value: u64,
 }
 
+/// One command pool of a game queue's frame ring. It takes every batch recorded while it is the queue's current pool: those of one frame (the
+/// flips the spine has seen stay the same) up to `FRAME_BATCH_CAP` batches. It is reset, for the next frame, once the newest batch it holds is
+/// done (the queue's timeline is the fence), never earlier.
+#[derive(Clone, Copy, Default)]
+struct FramePool {
+    /// Begun at least once since its creation (a pool never begun needs no reset).
+    used: bool,
+    /// The open batch's command buffer comes from this pool.
+    held: bool,
+    /// The value of the newest batch with a command buffer closed in it since its last reset (0: none yet).
+    last_value: u64,
+    /// Batches whose command buffers were begun in it since its last reset.
+    batches: u32,
+    /// The spine's flip count (`Spine::flips`) when it took the first batch of this frame.
+    flip: u64,
+}
+
 /// A reader can already have the correct device wait when the writer's CPU label
 /// is still pending. Hold only later submissions, on both families, until the
 /// completion worker publishes the labels. Every target is already submitted.
@@ -388,7 +419,10 @@ struct Q {
     /// Awaited writers whose CPU effects are not yet published. The stream orders every later reader CPU read after
     /// the wait, so an entry stays until its writer is done, whether or not this queue has submitted since.
     cpu_waits: Vec<BatchPoint>,
-    ring: [RingSlot; RING],
+    /// The frame ring: `RING` command pools, the frames in flight (`FramePool`).
+    ring: [FramePool; RING],
+    /// The pool the queue records its batches in now (the current frame's): None before the first batch.
+    cur: Option<usize>,
     /// The graphics side batches (`side`): queued, not yet submitted, in value order.
     sides: VecDeque<Side>,
     /// The side ring: the pools of the family the side batches record in.
@@ -426,7 +460,8 @@ impl Q {
             waited: [0; MAX_QUEUES],
             waited_effect: 0,
             cpu_waits: Vec::new(),
-            ring: [RingSlot::default(); RING],
+            ring: [FramePool::default(); RING],
+            cur: None,
             sides: VecDeque::new(),
             side_ring: [RingSlot::default(); RING],
             side_recording: None,
@@ -443,6 +478,26 @@ impl Q {
             stall_flagged: false,
             stats: QStats::default(),
         }
+    }
+
+    /// The pool the next batch records in without a reset: the current frame's pool, while the flip count is the one it began the frame at and it
+    /// holds fewer than `FRAME_BATCH_CAP` batches. (The open batch may still hold it: it is about to close.)
+    fn frame_pool(&self, flips: u64) -> Option<usize> {
+        let p = self.cur?;
+        let f = &self.ring[p];
+        (f.flip == flips && f.batches < FRAME_BATCH_CAP).then_some(p)
+    }
+
+    /// The pool a new frame begins in: one that holds no batch the device has not finished and that the open batch does not hold. A pool never
+    /// begun first, then the one whose newest batch is oldest. The current pool is one of them once its frame is over (it was sealed by a flip
+    /// or by the cap, and `frame_pool` did not answer).
+    fn free_pool(&self) -> Option<usize> {
+        (0..RING).filter(|&p| !self.ring[p].held && self.ring[p].last_value <= self.done).min_by_key(|&p| (self.ring[p].used, self.ring[p].last_value))
+    }
+
+    /// The pool the reader must wait for when no pool is free: the not-held pool whose newest batch is oldest, and that batch's value.
+    fn oldest_pool_value(&self) -> Option<u64> {
+        (0..RING).filter(|&p| !self.ring[p].held && self.ring[p].last_value > self.done).map(|p| self.ring[p].last_value).min()
     }
 
     fn recording_side(&self) -> Option<SideRecording> {
@@ -498,6 +553,14 @@ struct Pending {
     shader: u8,
     /// The newest record sequence among the pending native writes to the address (0: none).
     rseq: u64,
+    /// The dwords the submitted writes (in flight) put on the word once they have landed, in queue order, as (mask over the word, value): the word
+    /// is then `(read & !mask) | value`. Some((0, 0)) when no submitted write is pending. None when one of them cannot be overlaid: its bytes are not
+    /// known here (a stamp, written at completion; a shader write), submitted writes of two queues (their order is not known), a batch being
+    /// published, or a write that does not lie on the word's dwords.
+    lands: Option<(u64, u64)>,
+    /// Queues whose submitted pending writes include WRITE_DATA words (`Effect::Words`). For the waiting queue itself those were made by the CP
+    /// before the wait, so the word read now must already hold them: the poll holds for them until they publish.
+    ran_words: u8,
 }
 
 /// A WAIT_REG_MEM against guest memory.
@@ -513,6 +576,14 @@ pub struct WaitReq {
 impl WaitReq {
     fn matches_value(&self, value: u64) -> bool {
         compare(self.func, value & self.mask, self.reference & self.mask)
+    }
+
+    /// The compare of the word as it is read now, and of the same word once the submitted writes `lands` (`Pending::lands`: mask, value) have
+    /// landed on it. The CP may read the word at either moment, so both are the PS5's own outcomes: the poll ends only when both meet. With no
+    /// write to land (`None`, or a zero mask) it is `matches_value` alone.
+    fn matches_landed(&self, value: u64, lands: Option<(u64, u64)>) -> bool {
+        let (mask, written) = lands.unwrap_or((0, 0));
+        self.matches_value(value) && (mask == 0 || self.matches_value((value & !mask) | written))
     }
 
     fn byte_len(&self) -> u64 {
@@ -585,6 +656,13 @@ pub struct Spine {
     /// Blocking calls and nanoseconds blocked, by site (`WAIT_SITES`, `wait_wake`).
     wait_n: [AtomicU64; WAIT_SITES.len()],
     wait_ns: [AtomicU64; WAIT_SITES.len()],
+    /// Time a reader blocked for a command pool (the `ring_full` site), by the waiting queue and the queue slot the oldest held batch waits
+    /// on (`ring_full_blocker`): nanoseconds and polls. The diagonal is time spent behind the queue's own GPU work.
+    ring_full_ns: [[AtomicU64; MAX_QUEUES]; MAX_QUEUES],
+    ring_full_n: [[AtomicU64; MAX_QUEUES]; MAX_QUEUES],
+    /// Frames begun (a pool taken for a new frame) and, of those, the ones begun because the old frame reached `FRAME_BATCH_CAP`.
+    frames_begun: AtomicU64,
+    frames_capped: AtomicU64,
     /// The recorded GPU (shader) writes a live engine knows of that cover [addr, addr+len): (queue slot, batch value) of each
     /// that has not completed (`set_shader_writes`). The pending table of L2 of the live plan: a wait on a word a shader writes
     /// has a known writer.
@@ -609,6 +687,23 @@ pub struct Spine {
     bind_order: Mutex<waits::Predecessors>,
     order_edges: Mutex<()>,
     copy_dependencies: Option<Arc<CopyDependencyHistory>>,
+}
+
+/// The queue slot a batch that waits on other queues' timelines is held up by: the queue it waits on that is furthest behind (the batch needs
+/// value `waits[w]` and the queue's done value `done[w]` is below it, the largest gap), the lowest slot on a tie. None of them: the batch is
+/// not held by another queue, so its own queue `own`.
+fn blocker_slot(own: usize, waits: &WaitValues, done: &[u64; MAX_QUEUES]) -> usize {
+    let mut best: Option<(u64, usize)> = None;
+    for (w, &v) in waits.iter().enumerate() {
+        if w == own || v == 0 || done[w] >= v {
+            continue;
+        }
+        let gap = v - done[w];
+        if best.is_none_or(|(g, _)| gap > g) {
+            best = Some((gap, w));
+        }
+    }
+    best.map_or(own, |(_, w)| w)
 }
 
 fn warn_rows(what: &str) {
@@ -646,6 +741,10 @@ impl Spine {
             wait_note: OnceLock::new(),
             wait_n: std::array::from_fn(|_| AtomicU64::new(0)),
             wait_ns: std::array::from_fn(|_| AtomicU64::new(0)),
+            ring_full_ns: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            ring_full_n: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            frames_begun: AtomicU64::new(0),
+            frames_capped: AtomicU64::new(0),
             shader_writes: OnceLock::new(),
             batch_end: OnceLock::new(),
             batch_begin: OnceLock::new(),
@@ -935,6 +1034,18 @@ impl Spine {
         q.last_value += 1;
         let v = q.last_value;
         q.open.value = v;
+        // The batch's command buffer is ended here, by the thread that closes it: its pool takes the next batch of the frame, which another
+        // thread may submit this one meanwhile (`Backend::end_cmd`).
+        if let Some(cmd) = q.open.cmd {
+            if let Err(e) = self.backend.end_cmd(slot, cmd, v) {
+                let s = self.fail_stop(
+                    e,
+                    "end command buffer backend",
+                    format_args!(" slot={slot} timeline=game first_attempted={v} last_attempted={v} prior_accepted={} prior_done={}", q.submitted, q.done),
+                );
+                q.dead = Some(s.0);
+            }
+        }
         if let Some(p) = q.open.pool {
             q.ring[p].held = false;
             q.ring[p].last_value = v;
@@ -1637,9 +1748,11 @@ impl Spine {
     // Command pools
     // -------------------------------------------------------------------------------------------
 
-    /// The open batch's command buffer, begun (one per batch). Claims a pool of the queue's ring on the batch's first
-    /// call; with the ring full it submits what is closed and waits for a pool whose last batch is done, then
-    /// refuses `ring_full_timeout` after `cfg.ring_full`.
+    /// The open batch's command buffer, begun (one per batch). The queue records the batches of a frame (the flips the spine has seen stay the
+    /// same, up to `FRAME_BATCH_CAP` batches) from one pool of its frame ring, and takes the next pool for the next frame: one that holds no
+    /// batch the device has not finished, reset first. With every pool holding such a frame (the frames in flight limit) it submits what is
+    /// closed and waits for the oldest frame's newest batch to be done, then refuses `ring_full_timeout` after `cfg.ring_full`. The time it
+    /// waits is booked to the queue slot the oldest held batch waits on (`ring_full_row`).
     pub fn open_cmd(&self, slot: usize) -> Result<CmdId, Stop> {
         self.open_cmd_new(slot).map(|(c, _)| c)
     }
@@ -1661,8 +1774,13 @@ impl Spine {
             if let Some(c) = q.open.cmd {
                 return Ok((c, q.last_value + 1, false));
             }
-            let done = q.done;
-            if let Some(p) = (0..RING).find(|&p| !q.ring[p].held && q.ring[p].last_value <= done) {
+            let flips = self.flips.load(Ordering::Acquire);
+            // The frame's own pool first (no reset: its batches may still be recording or running); else a pool for a new frame.
+            let (picked, new_frame) = match q.frame_pool(flips) {
+                Some(p) => (Some(p), false),
+                None => (q.free_pool(), true),
+            };
+            if let Some(p) = picked {
                 let fail_recording = |e, what| {
                     let item = q.last_value + 1;
                     self.fail_stop(
@@ -1674,11 +1792,22 @@ impl Spine {
                         ),
                     )
                 };
-                if q.ring[p].used {
+                if new_frame && q.ring[p].used {
                     self.backend.reset_pool(slot, p).map_err(|e| fail_recording(e, "vkResetCommandPool"))?;
                 }
                 let c = self.backend.begin_cmd(slot, p).map_err(|e| fail_recording(e, "begin command buffer backend"))?;
-                q.ring[p] = RingSlot { used: true, held: true, last_value: 0 };
+                if new_frame {
+                    // (A frame that ended at the cap, not at a flip, is counted apart.)
+                    if q.cur.is_some_and(|cur| q.ring[cur].flip == flips && q.ring[cur].batches >= FRAME_BATCH_CAP) {
+                        self.frames_capped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.frames_begun.fetch_add(1, Ordering::Relaxed);
+                    q.ring[p] = FramePool { used: true, held: true, last_value: 0, batches: 1, flip: flips };
+                    q.cur = Some(p);
+                } else {
+                    q.ring[p].held = true;
+                    q.ring[p].batches += 1;
+                }
                 let receipt = self.reserve_copy_dependency();
                 q.open.cmd = Some(c);
                 q.open.pool = Some(p);
@@ -1704,9 +1833,44 @@ impl Spine {
                 q.stats.t_ring_full += 1;
                 return Err(Stop(name::RING_FULL_TIMEOUT));
             }
+            let blocker = self.ring_full_blocker(slot, &q);
             drop(q);
+            let began = Instant::now();
             self.wait_wake(SITE_RING_FULL, super::flipstats::SITE_RING_FULL, Duration::from_millis(1));
+            self.ring_full_ns[slot][blocker].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            self.ring_full_n[slot][blocker].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// The queue slot the reader of `slot` is held up by while it waits for a pool: the oldest held batch (the newest batch of the oldest frame
+    /// not yet done) is waiting on the queue that is furthest behind what it needs (`blocker_slot`); with no such queue, or when the batch is
+    /// already being published, the reader waits for the queue's own GPU work and the slot is its own.
+    fn ring_full_blocker(&self, slot: usize, q: &Q) -> usize {
+        let Some(value) = q.oldest_pool_value() else { return slot };
+        let Some(b) = q.inflight.iter().chain(q.closed.iter()).find(|b| b.value == value) else { return slot };
+        let done: [u64; MAX_QUEUES] = std::array::from_fn(|w| self.done_a[w].load(Ordering::Acquire));
+        blocker_slot(slot, &b.waits, &done)
+    }
+
+    /// The ring-full time so far as row text: per waiting queue, per queue slot it was held up by, the milliseconds and the polls (a poll is one
+    /// 1 ms wait), then the frames begun and how many ended at `FRAME_BATCH_CAP`. Empty parts are left out.
+    pub fn ring_full_row(&self) -> String {
+        let mut s = String::new();
+        for waiter in 0..MAX_QUEUES {
+            for on in 0..MAX_QUEUES {
+                let (ns, n) = (self.ring_full_ns[waiter][on].load(Ordering::Relaxed), self.ring_full_n[waiter][on].load(Ordering::Relaxed));
+                if n != 0 {
+                    s.push_str(&format!(" ring_full_q{waiter}_on_q{on}_ms={:.1} ring_full_q{waiter}_on_q{on}_polls={n}", ns as f64 / 1e6));
+                }
+            }
+        }
+        s.push_str(&format!(" frames_begun={} frames_capped={}", self.frames_begun.load(Ordering::Relaxed), self.frames_capped.load(Ordering::Relaxed)));
+        s
+    }
+
+    /// The ring-full nanoseconds booked by waiting queue `waiter` to blocking slot `on` (the tests and the rows read it).
+    pub fn ring_full_ns_on(&self, waiter: usize, on: usize) -> u64 {
+        self.ring_full_ns[waiter][on].load(Ordering::Relaxed)
     }
 
     // -------------------------------------------------------------------------------------------
@@ -1734,8 +1898,8 @@ impl Spine {
         if target <= q.submitted { return Ok(Some(target)); }
         if target > q.last_value {
             if target != q.last_value + 1 || cmd.is_none() || q.open.cmd != cmd { return Ok(None); }
-            // Avoid introducing a pool wait when the command resumes.
-            if !q.ring.iter().any(|p| !p.held && p.last_value <= q.done) { return Ok(None); }
+            // Avoid introducing a pool wait when the command resumes: the frame's pool takes the next batch, or a pool of the ring is free.
+            if q.frame_pool(self.flips.load(Ordering::Acquire)).is_none() && q.free_pool().is_none() { return Ok(None); }
             self.close_open(slot, &mut q);
         }
         let progress = self.submit_closed(slot, &mut q)?;
@@ -2026,8 +2190,35 @@ impl Spine {
         }
     }
 
+    /// The dwords of the wait's word an effect writes, as (mask, value) over the word (the low dword at `req.addr`, the high one at `req.addr + 4`
+    /// for a 64-bit wait). None: an effect that writes the word with bytes not known here (a stamp, written at completion), or does not write whole
+    /// dwords of the word's own places. Cost: one pass over the effect's words.
+    fn effect_word(e: &Effect, req: &WaitReq) -> Option<(u64, u64)> {
+        let (mut mask, mut bits) = (0u64, 0u64);
+        let mut put = |at: u64, word: u32| {
+            if at == req.addr {
+                mask |= 0xFFFF_FFFF;
+                bits = (bits & !0xFFFF_FFFF) | u64::from(word);
+            } else if req.wide && at == req.addr.saturating_add(4) {
+                mask |= 0xFFFF_FFFF << 32;
+                bits = (bits & 0xFFFF_FFFF) | (u64::from(word) << 32);
+            }
+        };
+        match e {
+            Effect::Words { words, .. } => words.iter().for_each(|&(at, word)| put(at, word)),
+            Effect::Label { addr, value, wide } => {
+                put(*addr, *value as u32);
+                if *wide {
+                    put(addr.saturating_add(4), (*value >> 32) as u32);
+                }
+            }
+            _ => return None,
+        }
+        (mask != 0).then_some((mask, bits))
+    }
+
     fn pending_for(&self, req: &WaitReq) -> Pending {
-        let mut p = Pending::default();
+        let mut p = Pending { lands: Some((0, 0)), ..Pending::default() };
         for slot in 0..MAX_QUEUES {
             let q = self.q(slot);
             let mut newest = None;
@@ -2048,15 +2239,31 @@ impl Spine {
             };
             // Whether a write of the address sits in a batch that was submitted (publishing or in flight): it may have run.
             let mut ran = false;
+            // What the in-flight writes put on the word once they land (`Pending::lands`), and whether any of them is WRITE_DATA words.
+            let mut lands = Some((0u64, 0u64));
+            let mut ran_words = false;
             if let Some(batches) = &q.publishing {
                 for b in batches.iter() {
                     let w = scan(b, b.value, false);
                     p.publishing |= w;
                     ran |= w;
+                    // A batch being published has some of its effects written and some not: what is still to land is not known.
+                    if w {
+                        lands = None;
+                    }
                 }
             }
+            let mut land = |b: &Batch| {
+                for e in &b.effects {
+                    if e.writes(req.addr, req.addr.saturating_add(req.byte_len())) {
+                        ran_words |= matches!(e, Effect::Words { .. });
+                        lands = lands.and_then(|(m, x)| Self::effect_word(e, req).map(|(em, ex)| (m | em, (x & !em) | ex)));
+                    }
+                }
+            };
             for b in &q.inflight {
                 ran |= scan(b, b.value, false);
+                land(b);
             }
             for b in &q.closed {
                 scan(b, b.value, true);
@@ -2068,7 +2275,12 @@ impl Spine {
                     p.unsubmitted |= 1 << slot;
                 }
                 if ran {
+                    // The writes of two queues have no known order between them, so their overlay is not known either.
+                    p.lands = if p.submitted != 0 { None } else { p.lands.and(lands) };
                     p.submitted |= 1 << slot;
+                    if ran_words {
+                        p.ran_words |= 1 << slot;
+                    }
                 }
                 if let Some((v, wide)) = written.filter(|&(_, wide)| !req.wide || wide) {
                     p.rseq = p.rseq.max(rseq);
@@ -2089,6 +2301,8 @@ impl Spine {
                     p.unsubmitted |= 1 << slot;
                 } else {
                     p.submitted |= 1 << slot;
+                    // A submitted shader write has bytes not known here: nothing can be overlaid on the word.
+                    p.lands = None;
                 }
             }
         }
@@ -2192,11 +2406,23 @@ impl Spine {
         // earlier write is before the wait in the stream), holds the read until it publishes. A poll holds only for a write that may have run
         // (`Pending::submitted`): a write never submitted, which only a submit can start (a booking nothing submits, a queue stopped by
         // `read_ok`), would otherwise keep the poll blind for ever, where the CP reads the word whatever is pending.
-        if if polled { p.submitted != 0 } else { p.mask != 0 } {
+        // The poll also reads over a submitted write whose bytes are known (`Pending::lands`): it ends only when the word meets the compare as it is
+        // now and as it will be once those writes have landed, the two moments the CP may read it at. It holds where the bytes are not known (a
+        // stamp, a shader write, two queues' writes, a batch being published), and for the waiting queue's own WRITE_DATA words: the CP made them
+        // before the wait, so the word must already hold them.
+        if !polled && p.mask != 0 {
             return None;
         }
+        let lands = if polled {
+            match p.lands {
+                Some(lands) if p.ran_words & (1 << slot) == 0 => Some(lands),
+                _ => return None,
+            }
+        } else {
+            None
+        };
         let value = self.read_wait_word(req);
-        if !req.matches_value(value) {
+        if !req.matches_landed(value, lands) {
             return None;
         }
         if let Some(writer) = self.history_batch(req, value) {
@@ -2358,7 +2584,9 @@ impl Spine {
     /// 1. a compare no value can meet is named at once;
     /// 2. a pending native write that meets the compare is a timeline wait (`order_end`);
     /// 3. a pending write that does not (or a recorded shader write) is waited for, then the word is read again; a write never submitted
-    ///    cannot have run, so it does not hold the poll's read of the word (only a write that may have run does: `Pending::submitted`);
+    ///    cannot have run, so it does not hold the poll's read of the word (only a write that may have run does: `Pending::submitted`, and it holds
+    ///    only where the word as it will be once it lands is not known: `Pending::lands`; where it is, the poll ends when the word meets the
+    ///    compare as it is and as it will be);
     /// 4. a refused or skipped writer the book noted over the word after its newest native write ends the wait at once by name
     ///    (`wait_writer_refused`), and the queue is ordered after that writer's queue (`order_after`);
     /// 5. an unknown writer (a command that may have written anywhere, noted per queue) ends the wait only after the wait has
@@ -2413,6 +2641,8 @@ impl Spine {
         let mut next_cycle = start + self.cfg.cycle_poll;
         let mut spins = 0u32;
         let mut compare_current = false;
+        // What the submitted writes of the word put on it once they land, from the last scan (`Pending::lands`; None: nothing known to overlay).
+        let mut lands_now: Option<(u64, u64)> = None;
         let end = loop {
             if self.host.shutting_down() {
                 break WaitEnd::Shutdown;
@@ -2424,8 +2654,10 @@ impl Spine {
             if now >= next_scan {
                 next_scan = now + self.cfg.scan;
                 let p = self.pending_for(&req);
-                // Read the word every spin unless a write that may have run is still to publish (`Pending::submitted`).
-                compare_current = p.submitted == 0;
+                // Read the word every spin unless a write that may have run is still to publish and its bytes are not known (`Pending::lands`), or
+                // is the waiting queue's own WRITE_DATA (`Pending::ran_words`): with none submitted the overlay is empty and this is the plain read.
+                lands_now = p.lands.filter(|_| p.ran_words & (1 << slot) == 0);
+                compare_current = lands_now.is_some();
                 if p.matching.is_some() && let Some(end) = self.met_after_read(slot, &req, true, unguarded) {
                     break end;
                 }
@@ -2499,7 +2731,7 @@ impl Spine {
                     }
                 }
             }
-            if compare_current && req.matches_value(read())
+            if compare_current && req.matches_landed(read(), lands_now)
                 && let Some(end) = self.met_after_read(slot, &req, true, unguarded)
             {
                 break end;
@@ -2967,6 +3199,11 @@ pub fn global() -> Result<Arc<Spine>, &'static str> {
             Ok(spine)
         })
         .clone()
+}
+
+/// The ring-full and frame counters (`Spine::ring_full_row`) as row text, if S is running (it never starts S).
+pub fn ring_full_row() -> Option<String> {
+    GLOBAL.get().and_then(|g| g.as_ref().ok()).map(|s| s.ring_full_row())
 }
 
 /// The queues' counters now, if S is running.

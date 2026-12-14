@@ -73,6 +73,58 @@ pub(super) fn scalar_vsharp_range_with_linearity<W: Watch>(
         .ok_or_else(|| Why::at(refusal::IMAGE_TABLE_EXTENT, v.base & !3))
 }
 
+/// What a scalar-read V# declares (RDNA2 ISA 7.2.1 and Table 37): NUM_RECORDS in units of STRIDE, bytes at stride 0, from BASE_ADDRESS with its two low
+/// bits ignored. The product is the declared bound that the hardware checks every access against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScalarSpan {
+    /// NUM_RECORDS x max(1, STRIDE) bytes from the base, all inside the 48-bit guest address space: the resource's own extent.
+    Bounded(GuestRange),
+    /// The product runs past the end of the 48-bit guest address space (the base is below 2^48 by construction, so an all ones NUM_RECORDS
+    /// with a large STRIDE at a high base does it). Every byte from `base` to the end of the space is in range by the descriptor, so the
+    /// descriptor itself gives no extent a table can be sized by: the bytes a reader actually reaches are the only bound
+    /// ([`ScalarSpan::within_reach`]). `base` is the V# base with its two low bits cleared.
+    Unbounded { base: u64 },
+}
+
+impl ScalarSpan {
+    /// The range a reader that reaches `reach` bytes from the base may use. Bounded: the declared span as it is (the caller checks its own
+    /// reach against it, as it always did). Unbounded: `[base, base + reach)`, the bytes the shader's analysed index reach (a table) or
+    /// its pointer slot (a scalar load at a known offset) touches. That range is inside the declared span, because the declared span covers
+    /// the rest of the space. Refused only when the reach itself runs past the end of the 48-bit space: no memory exists there (the amdgpu
+    /// GMC's 48-bit GPU virtual address; the GPU takes a page fault) so there is no result to reproduce.
+    /// Cost: one compare, no allocation.
+    pub(super) fn within_reach(self, reach: u64) -> Result<GuestRange, Why> {
+        match self {
+            ScalarSpan::Bounded(range) => Ok(range),
+            ScalarSpan::Unbounded { base } => super::ranges::guest_range(base, reach)
+                .map_err(|_| Why::at(refusal::IMAGE_TABLE_EXTENT, base)),
+        }
+    }
+}
+
+/// How many unbounded scalar V# were named in the log this process (a cap, so a frame full of them cannot flood it).
+static UNBOUNDED_SPANS_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const UNBOUNDED_SPANS_LOG_CAP: u32 = 8;
+
+/// The span a scalar V# declares, [`scalar_vsharp_range_with`]'s answer with its one refusal (the product runs past the guest space) made
+/// the `Unbounded` span instead of an error. The watch, the layout test and the field census are the same calls as there. The first few
+/// unbounded ones are named in the log (their words), so a run says which V# values reach this.
+pub(super) fn scalar_vsharp_span_with<W: Watch>(v: &Vsharp, watch: W) -> Result<ScalarSpan, Why> {
+    match scalar_vsharp_range_with(v, watch) {
+        Ok(range) => Ok(ScalarSpan::Bounded(range)),
+        Err(why) if why.verdict == refusal::IMAGE_TABLE_EXTENT => {
+            let seen = UNBOUNDED_SPANS_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if seen < UNBOUNDED_SPANS_LOG_CAP {
+                crate::info!(
+                    "NFRAME scalar vsharp unbounded base={:#x} stride={} num_records={:#x} (declared span passes the 48-bit space; bounded by the reader's reach)",
+                    v.base & !3, v.stride, v.num_records);
+            }
+            Ok(ScalarSpan::Unbounded { base: v.base & !3 })
+        }
+        Err(why) => Err(why),
+    }
+}
+
 /// Why a dispatch is skipped: the verdict's name, the hole's name, and the address the hole is about.
 #[derive(Clone, Debug)]
 pub(super) struct Why {
@@ -961,7 +1013,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                 self.word_pair_for_use::<ADDRESS>(at, false)
             }
             Ptr::Buffer(vsharp, off) => {
-                let range = self.scalar_binding(vsharp, user, code_base)?;
+                let range = self.scalar_binding_reaching(vsharp, user, code_base, u64::from(*off) + 8)?;
                 let at = self.pointer_slot(range, *off)?;
                 self.word_pair_for_use::<ADDRESS>(at, false)
             }
@@ -1066,18 +1118,36 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                 }
             },
             Ptr::Buffer(vsharp, off) => {
-                let source = self.scalar_binding(vsharp, user, code_base)?;
+                let source = self.scalar_binding_reaching(vsharp, user, code_base, u64::from(*off) + 8)?;
                 self.pointer_in_binding(source, *off)
             }
         }
     }
 
     /// Decode the actual SH resource used by the scalar instruction.
+    /// A V# whose declared span runs past the guest space is refused here (`image_table_extent_unknown`), as before: this form knows no reach to
+    /// bound it by. A reader that knows its reach calls [`Self::scalar_binding_reaching`] (a pointer slot: its offset + 8) or
+    /// [`Self::scalar_extent`] (a table: the shader's analysed extent decides).
     pub(super) fn scalar_binding(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<GuestRange, Why> {
-        let descriptor = self.watch.under_predicate("guest.rs::GuestReader::binding_vsharp", || {
+        scalar_vsharp_range_with(&self.scalar_descriptor(words, user, code_base)?, self.watch)
+    }
+
+    /// The span the scalar V# declares: `Bounded` as [`Self::scalar_binding`] gives it, or `Unbounded` where that refuses for a product past the
+    /// guest space. Every other refusal (a word not read, a substituted word) is the same as there.
+    pub(super) fn scalar_extent(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<ScalarSpan, Why> {
+        scalar_vsharp_span_with(&self.scalar_descriptor(words, user, code_base)?, self.watch)
+    }
+
+    /// The scalar V#'s binding for a reader that touches `reach` bytes from its base: the declared span, or (the declared span passes the guest
+    /// space) `[base, base + reach)`.
+    pub(super) fn scalar_binding_reaching(&self, words: &[Prov; 4], user: &[u32], code_base: u64, reach: u64) -> Result<GuestRange, Why> {
+        self.scalar_extent(words, user, code_base)?.within_reach(reach)
+    }
+
+    fn scalar_descriptor(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<Vsharp, Why> {
+        self.watch.under_predicate("guest.rs::GuestReader::binding_vsharp", || {
             self.read_binding_vsharp::<true>(words, user, code_base, Some("guest.rs::GuestReader::scalar_binding"), |known| super::ranges::observe_scalar_span(known, self.watch))
-        });
-        scalar_vsharp_range_with(&descriptor?, self.watch)
+        })
     }
 
     pub(super) fn binding_vsharp(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<Vsharp, Why> {
@@ -1631,5 +1701,138 @@ mod tests {
             Addr::Known(_) => panic!("a chain"),
         }
         refused(through(0x120), 0x0010_0000_0000_1000);
+    }
+
+    /// Memory that answers every address with the dword 0x1000, so a pointer slot anywhere in the space reads as the pair 0x0000_1000_0000_1000.
+    struct Flat;
+
+    impl Arena for Flat {
+        fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> {
+            Err(hole::ARENA_GAP)
+        }
+        fn read(&self, _: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+            for (k, b) in out.iter_mut().enumerate() {
+                *b = 0x1000u32.to_le_bytes()[k % 4];
+            }
+            Ok(())
+        }
+        fn save_hole(&self, _: GuestRange) -> Option<&str> {
+            None
+        }
+    }
+
+    /// The words of a buffer V# with the given base, stride and NUM_RECORDS (TYPE 0, the usual word 3).
+    fn sized_vsharp(base: u64, stride: u32, records: u32) -> [u32; 4] {
+        [base as u32, (base >> 32) as u32 & 0xffff | stride << 16, records, 0xFAC]
+    }
+
+    fn consts(w: [u32; 4]) -> [Prov; 4] {
+        [Prov::Const(w[0]), Prov::Const(w[1]), Prov::Const(w[2]), Prov::Const(w[3])]
+    }
+
+    /// L13e, RDNA2 ISA 7.2.1 and Table 37, for every value of BASE_ADDRESS, STRIDE and NUM_RECORDS the cases below pick the edges of: a scalar V# is
+    /// `Bounded` by NUM_RECORDS x max(1, STRIDE) bytes from the base with its two low bits cleared exactly when that fits the 48-bit space, and
+    /// `Unbounded` (never an error) when it passes it. The old range form keeps its refusal, with the base as the address.
+    #[test]
+    fn a_scalar_v_sharp_span_is_bounded_exactly_when_records_times_stride_fits_the_guest_space() {
+        use super::super::ranges::GUEST_END;
+        let bases = [0u64, 3, 4, 0x1003, 1 << 32, 1 << 47, GUEST_END - 0x1_0000_0000, GUEST_END - 0x1000, GUEST_END - 4, GUEST_END - 1];
+        let strides = [0u32, 1, 2, 4, 16, 0x3fff];
+        let records = [0u32, 1, 64, 0x1_0000, 0x7fff_ffff, u32::MAX];
+        let (mut bounded, mut unbounded) = (0, 0);
+        for base in bases {
+            for stride in strides {
+                for n in records {
+                    let v = Vsharp::decode(&sized_vsharp(base, stride, n));
+                    assert_eq!(v.base, base, "the helper keeps the 48 bit base");
+                    let len = u64::from(n) * u64::from(stride.max(1));
+                    let at = base & !3;
+                    let fits = len <= GUEST_END - at;
+                    let got = scalar_vsharp_span_with(&v, ()).expect("a span is never an error");
+                    let old = scalar_vsharp_range(&v).map_err(|w| (w.verdict, w.addr));
+                    if fits {
+                        bounded += 1;
+                        assert_eq!(got, ScalarSpan::Bounded(GuestRange { base: at, len }), "{base:#x} {stride} {n:#x}");
+                        assert_eq!(old, Ok(GuestRange { base: at, len }));
+                        let kept = got.within_reach(len + 8).expect("a bounded span is never refused by a reach");
+                        assert_eq!((kept.base, kept.len), (at, len), "a bounded span stays as declared");
+                    } else {
+                        unbounded += 1;
+                        assert_eq!(got, ScalarSpan::Unbounded { base: at }, "{base:#x} {stride} {n:#x}");
+                        assert_eq!(old, Err((refusal::IMAGE_TABLE_EXTENT, Some(at))), "the range form keeps its refusal");
+                    }
+                }
+            }
+        }
+        assert!(bounded > 0 && unbounded > 0, "both arms are exercised: {bounded} {unbounded}");
+    }
+
+    /// L13e: an unbounded span is bounded by the reach of the reader, up to the last byte of the 48-bit space; a reach past it is the one
+    /// refusal that stays (no memory is there), named `image_table_extent_unknown` at the base.
+    #[test]
+    fn an_unbounded_scalar_v_sharp_is_bounded_by_the_reach_of_its_reader() {
+        use super::super::ranges::GUEST_END;
+        let base = 0xF000_0000_0000u64;
+        let v = Vsharp::decode(&sized_vsharp(base, 0x3fff, u32::MAX));
+        let span = scalar_vsharp_span_with(&v, ()).unwrap();
+        assert_eq!(span, ScalarSpan::Unbounded { base });
+        let room = GUEST_END - base;
+        for reach in [0u64, 8, 32, 0x1000, room - 1, room] {
+            let r = span.within_reach(reach).unwrap_or_else(|w| panic!("reach {reach:#x}: {w:?}"));
+            assert_eq!((r.base, r.len), (base, reach));
+        }
+        for reach in [room + 1, room + 8, u64::MAX] {
+            let why = span.within_reach(reach).unwrap_err();
+            assert_eq!((why.verdict, why.addr), (refusal::IMAGE_TABLE_EXTENT, Some(base)), "reach {reach:#x}");
+        }
+        // A base with its two low bits set names the cleared base.
+        let low = Vsharp::decode(&sized_vsharp(base | 3, 0x3fff, u32::MAX));
+        assert_eq!(scalar_vsharp_span_with(&low, ()).unwrap(), ScalarSpan::Unbounded { base });
+    }
+
+    /// L13e through the reader: a table's V# that passes the guest space comes back as `Unbounded` from `scalar_extent` (the shader's analysed
+    /// extent then decides, in the caller), a read slot at a known offset is bounded by offset + 8 and read, and a bounded V# is as it was.
+    #[test]
+    fn a_scalar_binding_through_an_unbounded_v_sharp_is_bounded_by_its_reach_and_a_bounded_one_is_unchanged() {
+        let arena = Flat;
+        let stale = RangeSet::default();
+        let g = guest(&arena, &stale);
+        let base = 0xF000_0000_0000u64;
+        let unbounded = consts(sized_vsharp(base, 0x3fff, u32::MAX));
+        // The old form refuses it, as before.
+        let why = g.scalar_binding(&unbounded, &[], 0).unwrap_err();
+        assert_eq!((why.verdict, why.addr), (refusal::IMAGE_TABLE_EXTENT, Some(base)));
+        // The extent form names it.
+        assert_eq!(g.scalar_extent(&unbounded, &[], 0).unwrap(), ScalarSpan::Unbounded { base });
+        // The reaching form gives the reach, and the slot check passes inside it and refuses past it.
+        let range = g.scalar_binding_reaching(&unbounded, &[], 0, 0x28).unwrap();
+        assert_eq!((range.base, range.len), (base, 0x28));
+        assert_eq!(g.pointer_slot(range, 0x20).unwrap(), base + 0x20);
+        assert_eq!(g.pointer_slot(range, 0x24).unwrap_err().verdict, refusal::IMAGE_TABLE_EXTENT);
+        // A pointer read through the V# at offset 0x20 is read, not refused (the slot holds the dword 0x1000 twice).
+        let ptr = Ptr::Buffer(Box::new(unbounded.clone()), 0x20);
+        assert_eq!(g.ptr_addr(&ptr, &[], 0).unwrap(), 0x0000_1000_0000_1000);
+        assert!(matches!(g.chain_ptr(&ptr, &[], 0), Ok(Addr::Known(0x0000_1000_0000_1000))));
+        // A misaligned offset is still the slot refusal, bounded or not.
+        assert_eq!(g.ptr_addr(&Ptr::Buffer(Box::new(unbounded.clone()), 0x22), &[], 0).unwrap_err().verdict, refusal::IMAGE_TABLE_EXTENT);
+        // A slot whose offset + 8 passes the end of the space has no memory: refused at the base.
+        let near_end = consts(sized_vsharp(super::super::ranges::GUEST_END - 8, 0x3fff, u32::MAX));
+        assert_eq!(g.scalar_extent(&near_end, &[], 0).unwrap(), ScalarSpan::Unbounded { base: super::super::ranges::GUEST_END - 8 });
+        assert_eq!(g.ptr_addr(&Ptr::Buffer(Box::new(near_end.clone()), 0), &[], 0).unwrap(), 0x0000_1000_0000_1000);
+        let why = g.ptr_addr(&Ptr::Buffer(Box::new(near_end), 4), &[], 0).unwrap_err();
+        assert_eq!((why.verdict, why.addr), (refusal::IMAGE_TABLE_EXTENT, Some(super::super::ranges::GUEST_END - 8)));
+        // Must change nothing: a bounded V# (base 0x100, 64 records of 4 bytes = 256) is the same range from all three forms, whatever the reach.
+        let bounded = consts(sized_vsharp(0x100, 4, 64));
+        let want = GuestRange { base: 0x100, len: 256 };
+        assert_eq!(g.scalar_binding(&bounded, &[], 0).unwrap(), want);
+        assert_eq!(g.scalar_extent(&bounded, &[], 0).unwrap(), ScalarSpan::Bounded(want));
+        for reach in [0u64, 8, 256, 0x1_0000] {
+            assert_eq!(g.scalar_binding_reaching(&bounded, &[], 0, reach).unwrap(), want);
+        }
+        // Its slot check is as it was: the last slot fits, one past it refuses.
+        assert_eq!(g.pointer_slot(want, 248).unwrap(), 0x100 + 248);
+        assert_eq!(g.pointer_slot(want, 252).unwrap_err().verdict, refusal::IMAGE_TABLE_EXTENT);
+        assert_eq!(g.ptr_addr(&Ptr::Buffer(Box::new(bounded.clone()), 248), &[], 0).unwrap(), 0x0000_1000_0000_1000);
+        assert_eq!(g.ptr_addr(&Ptr::Buffer(Box::new(bounded), 252), &[], 0).unwrap_err().verdict, refusal::IMAGE_TABLE_EXTENT);
     }
 }

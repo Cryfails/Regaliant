@@ -56,9 +56,50 @@ pub(crate) use span::fam2::rows::{
     patch_refused as fam2_rows_refused,
 };
 pub(crate) mod report;
-mod diagnostic_host;
-use diagnostic_host::{boot_request, level_becomes_nonzero};
-pub(crate) use diagnostic_host::{VALIDATION_BUILD, flush_at_process_end, mapping_changed, observe_construction};
+use super::native_frame::diagnostic_host;
+use super::native_frame::resource::{HleCallback, Observation};
+use diagnostic_host::{boot_request, level_becomes_nonzero, valid_level};
+pub(crate) use diagnostic_host::{VALIDATION_BUILD, flush_at_process_end};
+
+#[cfg(test)]
+pub(crate) fn registered_content_for_test(header: u64, stage: u8, mapping: u64) -> Option<u64> {
+    let read = |addr, dst: &mut [u8]| crate::mem::copy_checked_diagnostic(addr, dst, mapping);
+    direct::store_client::registered_content(readers::packet_header(header, stage, &read, &read).ok()?)
+}
+
+/// Optional stage 1 consumers of the generation published by the memory manager.
+#[inline]
+pub(crate) fn mapping_changed(generation: u64, start: u64, end: u64) {
+    if !diagnostic_host::admits(HleCallback::Observer(Observation::LifetimeRow), || true) {
+        return;
+    }
+    if census::armed() {
+        census::changed(generation, start, end);
+    }
+    span::record_mapping_change(generation, start, end);
+}
+
+pub(crate) fn observe_construction(cb: u64, begin: u64, end: u64) {
+    if !diagnostic_host::admits(HleCallback::Observer(Observation::CommandBufferInitWitness), || true) {
+        return;
+    }
+    let epoch = order::epoch();
+    if epoch != 0 {
+        order::construct(epoch, cb, begin, end);
+    } else {
+        let epoch = order::construction_epoch();
+        if epoch != 0 {
+            order::construct_counted(epoch, cb, begin, end);
+        }
+    }
+    let stamp_epoch = clip::stamp::epoch();
+    if stamp_epoch != 0 {
+        clip::stamp::construct(stamp_epoch, cb, begin, end);
+    }
+    if handover::tracking() {
+        handover::init_intent(cb, begin, end);
+    }
+}
 
 static REJECTED_SITE: OnceLock<u64> = OnceLock::new();
 pub(super) const MAX_SAMPLE_RATE: u64 = 64;
@@ -71,10 +112,6 @@ pub(crate) fn cb_init_ready() {
     CB_INIT_INSTALLED.store(true, Ordering::Release);
 }
 
-
-pub(super) const fn valid_level(level: u64) -> bool {
-    matches!(level, 0 | 1 | 3)
-}
 
 /// For code that runs before install (device creation), where `tune::native_pass()` still reads 0:
 /// the boot request will make native_pass 1 or 3.

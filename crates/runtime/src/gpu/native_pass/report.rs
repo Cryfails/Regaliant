@@ -1530,7 +1530,7 @@ const SHADOW_ONLY: &str =
 static SHADOW_CLOCK: AtomicBool = AtomicBool::new(false);
 
 #[inline]
-pub(super) fn shadow_active() -> bool {
+pub(in crate::gpu) fn shadow_active() -> bool {
     super::diagnostic_host::VALIDATION_BUILD && SHADOW_CLOCK.load(Ordering::Acquire)
 }
 

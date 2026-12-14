@@ -1,8 +1,31 @@
 //! Admission and lifecycle for the stage 1 diagnostics.
 
+use crate::gpu::native_frame::{self, resource::HleCallback};
+#[cfg(any(test, debug_assertions))]
+use crate::gpu::native_pass::report;
 use std::sync::OnceLock;
 
 pub(crate) const VALIDATION_BUILD: bool = cfg!(any(test, debug_assertions));
+
+/// Preserve game callbacks regardless of witness admission. Only the reference
+/// renderer and explicit validation sessions may evaluate an observer gate.
+#[inline]
+pub(crate) fn admits(callback: HleCallback, requested: impl FnOnce() -> bool) -> bool {
+    admit_if(callback, native_frame::selected, VALIDATION_BUILD, requested)
+}
+
+#[inline]
+fn admit_if(
+    callback: HleCallback,
+    native: impl FnOnce() -> bool,
+    validation: bool,
+    requested: impl FnOnce() -> bool,
+) -> bool {
+    match callback {
+        HleCallback::Game(_) => true,
+        HleCallback::Observer(_) => (validation || !native()) && requested(),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shadow {
@@ -23,12 +46,12 @@ fn shadow_request(raw: Option<&str>, native: bool, level: Option<u64>, validatio
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct BootRequest {
-    pub(super) native: bool,
-    pub(super) level: Option<u64>,
-    pub(super) prepare: bool,
-    pub(super) strict_hooks: bool,
-    pub(super) shadow: bool,
+pub(crate) struct BootRequest {
+    pub(crate) native: bool,
+    pub(crate) level: Option<u64>,
+    pub(crate) prepare: bool,
+    pub(crate) strict_hooks: bool,
+    pub(crate) shadow: bool,
 }
 
 impl BootRequest {
@@ -51,15 +74,19 @@ impl BootRequest {
 
 static BOOT_REQUEST: OnceLock<BootRequest> = OnceLock::new();
 
-pub(super) const fn level_becomes_nonzero(level: Option<u64>) -> bool {
+pub(crate) const fn level_becomes_nonzero(level: Option<u64>) -> bool {
     matches!(level, Some(1 | 3))
+}
+
+pub(crate) const fn valid_level(level: u64) -> bool {
+    matches!(level, 0 | 1 | 3)
 }
 
 fn parse_level(raw: &str) -> Option<u64> {
     raw.trim()
         .parse::<u64>()
         .ok()
-        .filter(|&level| super::valid_level(level))
+        .filter(|&level| valid_level(level))
 }
 
 fn boot_level(raw: Result<String, std::env::VarError>) -> Option<u64> {
@@ -78,7 +105,7 @@ fn boot_level(raw: Result<String, std::env::VarError>) -> Option<u64> {
     }
 }
 
-pub(super) fn boot_request() -> &'static BootRequest {
+pub(crate) fn boot_request() -> &'static BootRequest {
     BOOT_REQUEST.get_or_init(|| {
         let native = crate::gpu::native_frame::selected();
         let level = boot_level(std::env::var("DS_NATIVE_PASS"));
@@ -103,43 +130,13 @@ pub(super) fn boot_request() -> &'static BootRequest {
     })
 }
 
-/// Optional stage 1 consumers of the map generation published by the memory manager.
-#[inline]
-pub(crate) fn mapping_changed(generation: u64, start: u64, end: u64) {
-    if super::census::armed() {
-        super::census::changed(generation, start, end);
-    }
-    super::span::record_mapping_change(generation, start, end);
-}
-
-pub(crate) fn observe_construction(cb: u64, begin: u64, end: u64) {
-    use super::{clip::stamp, handover, order};
-
-    let epoch = order::epoch();
-    if epoch != 0 {
-        order::construct(epoch, cb, begin, end);
-    } else {
-        let epoch = order::construction_epoch();
-        if epoch != 0 {
-            order::construct_counted(epoch, cb, begin, end);
-        }
-    }
-    let stamp_epoch = stamp::epoch();
-    if stamp_epoch != 0 {
-        stamp::construct(stamp_epoch, cb, begin, end);
-    }
-    if handover::tracking() {
-        handover::init_intent(cb, begin, end);
-    }
-}
-
 /// Keep a final diagnostic row when a validation process ends inside a window. The worker gets one second.
 #[inline]
 pub(crate) fn flush_at_process_end() {
     #[cfg(any(test, debug_assertions))]
-    if super::report::shadow_active()
+    if report::shadow_active()
         && !bounded(
-            super::report::shadow_flush_open,
+            report::shadow_flush_open,
             std::time::Duration::from_secs(1),
         )
     {
@@ -164,7 +161,31 @@ fn bounded(work: impl FnOnce() + Send + 'static, wait: std::time::Duration) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::native_frame::resource::{GameInput, Observation};
     use std::time::Duration;
+
+    #[test]
+    fn typed_game_callbacks_are_independent_of_witness_admission() {
+        for input in [
+            GameInput::AllocateOrGrowCommandBuffer,
+            GameInput::CreateAndRegisterShader,
+            GameInput::TextureChunkCompleted,
+            GameInput::PortWrite,
+            GameInput::ReadbackWait,
+        ] {
+            assert!(admit_if(
+                HleCallback::Game(input),
+                || panic!("consulted the renderer for a game callback"),
+                false,
+                || panic!("consulted the witness gate for a game callback"),
+            ));
+        }
+        let observer = HleCallback::Observer(Observation::ReadbackObservation);
+        assert!(!admit_if(observer, || true, false, || panic!("opened a shipping witness")));
+        assert!(!admit_if(observer, || true, true, || false));
+        assert!(admit_if(observer, || true, true, || true));
+        assert!(admit_if(observer, || false, false, || true));
+    }
 
     #[test]
     fn shipping_native_ignores_all_observer_boot_switches() {

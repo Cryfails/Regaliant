@@ -548,15 +548,8 @@ pub fn instance_extensions(avail: &[vk::ExtensionProperties]) -> Vec<CString> {
     out
 }
 
-/// What the device must enable for the prepared upscalers.
-#[derive(Default)]
-pub struct DeviceNeeds {
-    pub extensions: Vec<CString>,
-    /// VK_EXT_mutable_descriptor_type's feature.
-    pub mutable_descriptor: bool,
-    /// Vulkan 1.0-1.3 features by name (`apply_features`).
-    pub features: Vec<String>,
-}
+pub use crate::gpu::native_frame::resource::DeviceNeeds;
+use crate::gpu::native_frame::resource::feature_slot;
 
 static XESS_DEVICE_OK: AtomicBool = AtomicBool::new(false);
 static DLSS_DEVICE_OK: AtomicBool = AtomicBool::new(false);
@@ -591,29 +584,6 @@ pub fn device_needs(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Devic
     n
 }
 
-/// A feature the port knows, by its Vulkan name: its field in the 1.0 to
-/// 1.3 feature structures.
-fn feature_slot<'a>(
-    f10: &'a mut vk::PhysicalDeviceFeatures,
-    f11: &'a mut vk::PhysicalDeviceVulkan11Features<'_>,
-    f12: &'a mut vk::PhysicalDeviceVulkan12Features<'_>,
-    f13: &'a mut vk::PhysicalDeviceVulkan13Features<'_>,
-    name: &str,
-) -> Option<&'a mut vk::Bool32> {
-    Some(match name {
-        "shaderInt16" => &mut f10.shader_int16,
-        "storageBuffer16BitAccess" => &mut f11.storage_buffer16_bit_access,
-        "uniformAndStorageBuffer16BitAccess" => &mut f11.uniform_and_storage_buffer16_bit_access,
-        "timelineSemaphore" => &mut f12.timeline_semaphore,
-        "descriptorIndexing" => &mut f12.descriptor_indexing,
-        "bufferDeviceAddress" => &mut f12.buffer_device_address,
-        "shaderFloat16" => &mut f12.shader_float16,
-        "shaderStorageBufferArrayNonUniformIndexing" => &mut f12.shader_storage_buffer_array_non_uniform_indexing,
-        "subgroupSizeControl" => &mut f13.subgroup_size_control,
-        "computeFullSubgroups" => &mut f13.compute_full_subgroups,
-        _ => return None,
-    })
-}
 
 /// Turns on the features named in `n` (those the port knows).
 pub fn apply_features(

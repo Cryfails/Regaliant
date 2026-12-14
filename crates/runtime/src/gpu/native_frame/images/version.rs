@@ -26,7 +26,7 @@ use super::super::{
 use super::CoverRect;
 use crate::mem::BackingRun;
 use ash::vk;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// Stable identity assigned by A. Never recycle across flips, retirement or
@@ -330,10 +330,11 @@ pub(crate) trait ResourceHistory {
     }
     /// Retrieve the complete layout, including for parked images.
     fn layout(&self, id: ImageId, aspect: vk::ImageAspectFlags) -> Result<&ImageLayout, &'static str>;
-    /// Whether a color store has published fewer bytes than its declared cell (the allocation padding of a texel store,
-    /// `AliasInvalidation::resident_stores`). Only then can a whole-cell read find padding with no version of its own, and
-    /// `inspect_image` limits the read to the bytes the texels occupy. Before that it is the whole-cell read it always was.
-    fn padding_unpublished(&self) -> bool {
+    /// Whether a color store of this image has published fewer bytes than its declared cell (the allocation padding of a
+    /// texel store, `AliasInvalidation::resident_stores`). Only then can a whole-cell read of it find padding with no version
+    /// of its own, and `inspect_image` limits the read to the bytes the texels occupy. Any other image keeps the whole-cell
+    /// read it always had.
+    fn padding_unpublished(&self, _id: ImageId) -> bool {
         false
     }
     /// Visit an exact partition in consumer coordinates, including gaps.
@@ -384,7 +385,7 @@ pub(crate) trait ResourceHistory {
             visit(region, version)
         };
         let layout = self.layout(id, surface.aspect)?;
-        let padded = self.padding_unpublished();
+        let padded = self.padding_unpublished(id);
         visit_image_cells(layout, request, |cell| {
             let texels = if padded {
                 super::super::draw::color_pass::attachment_store_bytes(layout, cell)?
@@ -763,25 +764,32 @@ pub(super) struct History {
     pending: BTreeMap<TimelineKey, BTreeMap<u64, BTreeSet<VersionId>>>,
     producing: BTreeMap<TimelineKey, BTreeMap<u64, BTreeSet<VersionId>>>,
     phases: BTreeMap<TimelineKey, (u64, u64)>,
-    /// A color store published fewer bytes than its cell (`ResourceHistory::padding_unpublished`). Never cleared.
-    padding_unpublished: bool,
+    /// The images with a color store that published fewer bytes than its cell (`ResourceHistory::padding_unpublished`).
+    /// Never cleared; an image not in it reads whole cells.
+    padding_unpublished: HashSet<ImageId>,
 }
 
-/// Whether the color stores of one claim leave bytes of its declared cell unpublished (allocation padding of a texel store).
-fn leaves_padding(writes: &[RecordedWrite]) -> bool {
-    let mut totals: Vec<(super::super::resource::Claim, u64, u64)> = Vec::new();
+/// Adds to `padded` every image with a claim whose color stores leave bytes of its declared cell unpublished (allocation
+/// padding of a texel store).
+fn leaves_padding(writes: &[RecordedWrite], padded: &mut HashSet<ImageId>) {
+    let mut totals: Vec<(super::super::resource::Claim, ImageId, u64, u64)> = Vec::new();
     for write in writes {
         let declaration = write.declaration();
-        if declaration.usage != Use::Color || !matches!(declaration.reach.resource, Resource::Image { .. }) {
+        let Resource::Image { id, .. } = declaration.reach.resource else { continue };
+        if declaration.usage != Use::Color {
             continue;
         }
         let stored = write.store().region.bytes.len;
         match totals.iter_mut().find(|total| total.0 == write.claim()) {
-            Some(total) => total.2 += stored,
-            None => totals.push((write.claim(), declaration.reach.bytes.len, stored)),
+            Some(total) => total.3 += stored,
+            None => totals.push((write.claim(), id, declaration.reach.bytes.len, stored)),
         }
     }
-    totals.iter().any(|&(_, cell, stored)| stored < cell)
+    for (_, id, cell, stored) in totals {
+        if stored < cell {
+            padded.insert(id);
+        }
+    }
 }
 
 impl History {
@@ -2110,8 +2118,8 @@ impl ResourceHistory for History {
         Ok(id)
     }
 
-    fn padding_unpublished(&self) -> bool {
-        self.padding_unpublished
+    fn padding_unpublished(&self, id: ImageId) -> bool {
+        self.padding_unpublished.contains(&id)
     }
 
     fn layout(
@@ -2288,7 +2296,7 @@ impl ResourceHistory for History {
             staged.push((region, clip, backing, released));
         }
         // Every receipt and cut is checked before anything drains or publishes.
-        self.padding_unpublished |= leaves_padding(writes.pieces());
+        leaves_padding(writes.pieces(), &mut self.padding_unpublished);
         for write in writes.pieces() {
             if let Some(origin) = write.store().origin {
                 self.pin(origin, write.declaration().op.batch);
@@ -2686,5 +2694,26 @@ impl History {
             self.replace_blocked(id, remaining);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod n17fix_padding_tests {
+    use super::*;
+
+    #[test]
+    fn n17fix_padding_flag_is_per_image() {
+        let a = ImageId { logical: 1, incarnation: 1 };
+        let b = ImageId { logical: 2, incarnation: 1 };
+        let mut history = History::default();
+        assert!(!ResourceHistory::padding_unpublished(&history, a));
+        assert!(!ResourceHistory::padding_unpublished(&history, b));
+        // A store with no writes leaves no padding for any image.
+        leaves_padding(&[], &mut history.padding_unpublished);
+        assert!(history.padding_unpublished.is_empty());
+        // One image's padded store marks that image only: the other keeps the whole-cell read.
+        history.padding_unpublished.insert(a);
+        assert!(ResourceHistory::padding_unpublished(&history, a));
+        assert!(!ResourceHistory::padding_unpublished(&history, b));
     }
 }

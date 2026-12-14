@@ -2331,15 +2331,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn clear_texture_dcc(&mut self, io: &mut Io<'_>, base: u64, clear: TextureDccClear, spec: &TextureSpec) -> Result<(), &'static str> {
         let e = self.active.surfaces.get(&base).expect("texture DCC clear needs a matching image");
         let range = full_range(e.aspect, e.levels, e.layers);
+        // Inside an initialization scope the clear is recorded with a history receipt when the game's own fill of the clear words has
+        // one, a history version over the metadata bytes and a ready order edge. Where it has none of them (`dcc_clear_unrecorded`: only
+        // those three names, raised before anything was recorded), the clear is the plain one of the game's clear value, as it was
+        // before receipts existed: no receipt is made and no value is invented.
+        let mut recorded = false;
         if let Some(at) = self.initialization_at {
             let ordinal = io.rec.begin_texture_lifetime(at)?;
             let mut writes = Vec::new();
             let result = io.rec.write_claims().and_then(|claims| claims.operation(at, ordinal))
                 .and_then(|op| self.record_texture_dcc_initialization(io, op, base, range, clear, &mut writes));
             let ended = io.rec.finish_texture_lifetime(false);
-            result.and(ended)?;
-            self.initialization_writes.push(writes);
-        } else {
+            if result.as_ref().is_err_and(|why| dcc_clear_unrecorded(why)) {
+                ended?;
+            } else {
+                result.and(ended)?;
+                self.initialization_writes.push(writes);
+                recorded = true;
+            }
+        }
+        if !recorded {
+            let e = self.active.surfaces.get(&base).expect("texture DCC clear needs a matching image");
             io.rec.image_use(e.image, e.aspect, Use::TransferDst);
             let cmd = io.rec.cmd();
             if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_UPLOAD)) {
@@ -2689,4 +2701,11 @@ impl Entry {
             self.created_holes = !self.pending.is_empty();
         }
     }
+}
+
+/// The three misses of `record_texture_dcc_initialization` that leave a DCC clear without a history receipt: no recorded fill of the clear
+/// words, a fill other than the one the game's clear named, or an order edge from its producer not yet ready. Each is raised before the
+/// recording holds anything, so the clear of the game's own value runs plainly instead.
+pub(in crate::gpu::native_frame::images) fn dcc_clear_unrecorded(why: &str) -> bool {
+    matches!(why, "resource_clear_producer_missing" | "resource_clear_fill_changed" | "resource_clear_dependency_pending")
 }

@@ -545,6 +545,17 @@ pub(super) fn pin_loads(cx: &mut Ctx<'_>, at: At, loads: &[Option<Read>], area: 
     Ok(())
 }
 
+/// A recorded draw with DCC on writes its compression words over the DCC range its registers name: tell the store of every colour slot
+/// the draw writes (ALIAS-08). The same call follows an ordinary and a guarded draw: if the guard skips the draw, the words stay marked as
+/// possibly rewritten, which only makes the store more careful.
+pub(super) fn target_metas(images: &mut dyn super::super::issue::seam::ImageStore, regs: &Regs, writes: &[Option<Read>]) {
+    for (slot, write) in writes.iter().enumerate() {
+        if write.is_some() {
+            images.target_meta_written(regs, slot as u32);
+        }
+    }
+}
+
 /// The live image store returns these under the same lock as its store.
 /// Hold the legacy notification until the complete draw publishes successfully.
 #[derive(Clone, Copy)]

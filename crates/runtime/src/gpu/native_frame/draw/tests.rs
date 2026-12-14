@@ -556,6 +556,8 @@ struct Imgs {
     writes: Vec<(&'static str, u64)>,
     /// What the lane told the store a write proved (`mark_written_cover`): (base, the layers, the proof).
     covers: Vec<(u64, (u32, u32), crate::gpu::native_frame::images::Must)>,
+    /// The colour slots the lane told the store a recorded draw wrote the DCC words of (`ImageStore::target_meta_written`).
+    metas: Vec<u32>,
     initialized: Vec<(u64, (u32, u32), crate::gpu::native_frame::images::Must)>,
     /// The frame-start holes of targets: (base, name).
     start: Vec<(u64, &'static str)>,
@@ -793,6 +795,9 @@ impl seam::ImageStore for Imgs {
     }
     fn refused_write(&mut self, base: u64) {
         self.writes.push(("refused", base));
+    }
+    fn target_meta_written(&mut self, _regs: &Regs, slot: u32) {
+        self.metas.push(slot);
     }
     fn record_color_stores(&mut self, writes: &[Option<color_pass::Read>], end: &Arc<color_pass::End>, at: At) {
         for w in writes.iter().flatten() {
@@ -1095,7 +1100,7 @@ fn rig_with_writer<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Poli
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None, depth: Default::default(), unavailable_image: None, refused_image_use: false, invalidate_load: None, writers: Default::default(), writer_calls: Cell::new(0), no_draw: Some(Vec::new()) },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None, unavailable_targets: Vec::new(), expired_load: None, depth_needs_binding: false, views: Vec::new(), uav_span: None, feedback: Vec::new(), feedback_asked: 0, word_partner: false, armed: Vec::new(), cover_why: Vec::new() },
+        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), metas: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None, unavailable_targets: Vec::new(), expired_load: None, depth_needs_binding: false, views: Vec::new(), uav_span: None, feedback: Vec::new(), feedback_asked: 0, word_partner: false, armed: Vec::new(), cover_why: Vec::new() },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
@@ -5129,6 +5134,41 @@ impl Rig {
     fn last_hole(&self) -> String {
         self.holes.0.last().map(|h| h.name.clone()).unwrap_or_default()
     }
+}
+
+#[test]
+fn n17fix_a_guarded_draw_leaves_the_target_marks_of_an_ordinary_draw() {
+    // A guarded draw has no opening overwrite, so its end holds no cover. The lane records its colour stores and target metadata
+    // exactly as an ordinary draw with that end does: every written slot is marked written with no cover, and its DCC words marked.
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let base = 0x10d0980000;
+    let surface = |base: u64, handle: u64| Surface {
+        base,
+        image: vk::Image::from_raw(handle),
+        view: vk::ImageView::from_raw(handle + 1),
+        format: vk::Format::R8G8B8A8_UNORM,
+        extent: vk::Extent3D { width: 16, height: 16, depth: 1 },
+        aspect: vk::ImageAspectFlags::COLOR,
+        image_aspect: vk::ImageAspectFlags::COLOR,
+    };
+    let read = |base, handle| color_pass::Read { surface: surface(base, handle), level: 0, layers: (0, 1), samples: 1 };
+    let writes = [Some(read(base, 4)), None, Some(read(base + 0x10000, 6))];
+    let end = Arc::new(color_pass::End::new(at, 9));
+    let regs = Regs::new();
+    let mut ordinary = rig();
+    let cb = vk::CommandBuffer::null();
+    seam::ImageStore::record_draw_stores(&mut ordinary.imgs, &mut ordinary.rec, cb, &writes, &end, at);
+    color_pass::target_metas(&mut ordinary.imgs, &regs, &writes);
+    let mut guarded = rig();
+    seam::ImageStore::record_color_stores(&mut guarded.imgs, &writes, &end, at);
+    color_pass::target_metas(&mut guarded.imgs, &regs, &writes);
+    assert_eq!(guarded.imgs.writes, [("written", base), ("written", base + 0x10000)]);
+    assert_eq!(guarded.imgs.writes, ordinary.imgs.writes);
+    assert_eq!(guarded.imgs.covers, ordinary.imgs.covers);
+    assert!(guarded.imgs.covers.iter().all(|(_, _, must)| *must == Must::Nothing), "{:?}", guarded.imgs.covers);
+    // The DCC words of every written slot are marked, and of no empty slot.
+    assert_eq!(guarded.imgs.metas, [0, 2]);
+    assert_eq!(guarded.imgs.metas, ordinary.imgs.metas);
 }
 
 #[test]

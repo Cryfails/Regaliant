@@ -667,11 +667,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         fill: issue::seam::RecordedFill,
         piece: Region,
     ) -> Result<Store, &'static str> {
+        if declaration.reach.resource != Resource::Metadata(fill.point.buffer) {
+            return Err("resource_clear_fill_changed");
+        }
+        Self::recorded_clear_fill(declaration, fill, piece)
+    }
+
+    pub(crate) fn recorded_clear_fill(
+        declaration: WriteDeclaration,
+        fill: issue::seam::RecordedFill,
+        piece: Region,
+    ) -> Result<Store, &'static str> {
         let op = declaration.op;
         if op.at != fill.at || op.batch.timeline != super::super::super::resource::Timeline::Queue(fill.point.slot)
             || op.batch.value != fill.point.batch || fill.point.version == 0
             || declaration.reach.bytes != fill.range
-            || declaration.reach.resource != Resource::Metadata(fill.point.buffer)
+            || !matches!(declaration.reach.resource, Resource::Metadata(buffer) | Resource::Buffer(buffer)
+                if buffer == fill.point.buffer)
             || declaration.overwrite != Coverage::Whole || declaration.load != Coverage::None
         {
             return Err("resource_clear_fill_changed");

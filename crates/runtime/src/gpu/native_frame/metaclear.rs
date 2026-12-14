@@ -45,6 +45,13 @@ pub(crate) fn record_color_materialization(
     destination: Region,
     clear: ClearValue,
 ) -> Result<Store, &'static str> {
+    record_color_in(rec, destination, clear, None)
+}
+
+pub(super) fn record_color_in(
+    rec: &mut dyn Recorder, destination: Region, clear: ClearValue,
+    recording: Option<(vk::CommandBuffer, u64)>,
+) -> Result<Store, &'static str> {
     checked_end(destination.bytes)?;
     let (Resource::Image { surface, span, .. }, ClearValue::Color { format, words }) = (destination.resource, clear)
     else { return Err(name::CLEAR_WORD_UNPROVEN); };
@@ -67,6 +74,9 @@ pub(crate) fn record_color_materialization(
     }
     if cmd == vk::CommandBuffer::null() {
         return Err("resource_clear_recording_unavailable");
+    }
+    if recording.is_some_and(|expected| expected != (cmd, rec.recording())) {
+        return Err("write_recording_changed");
     }
     let range = vk::ImageSubresourceRange {
         aspect_mask: surface.aspect,
@@ -332,7 +342,10 @@ impl NativeContent<'_> {
                     };
                     let declaration = write.declaration();
                     let store = write.store();
-                    let expected = super::images::NativeImages::<super::images::NoDiag>::recorded_metadata_fill(
+                    // A fill can be issued before a descriptor identifies its
+                    // destination as metadata. Only the exact recorded fill
+                    // may give that byte result a metadata interpretation.
+                    let expected = super::images::NativeImages::<super::images::NoDiag>::recorded_clear_fill(
                         *declaration, fill.fill, store.region,
                     )?;
                     if declaration.op != fill.edge.writer || store.origin.is_some()
@@ -346,7 +359,7 @@ impl NativeContent<'_> {
                     return Err("resource_metadata_order_unproven");
                 }
             }
-            receipt.include(clip, evidence)
+            receipt.include_byte_result(clip, evidence, fill.is_some())
         })?;
         receipt.finish()
     }
@@ -366,6 +379,7 @@ pub(crate) struct TextureClearRequest {
 
 /// H partitions the two full ranges at actual physical boundaries. O and
 /// the fill publisher supply the snapshots of those runs at the fill.
+#[derive(Clone, Copy)]
 pub(crate) struct ClearBacking {
     pub bytes: GuestRange,
     pub at_fill: Backing,
@@ -387,6 +401,7 @@ pub(crate) struct OrderedClearFill {
     fill: RecordedFill,
     edge: MetadataOrder,
     metadata: Vec<(GuestRange, Backing)>,
+    metadata_at_fill: Vec<ClearBacking>,
     plane: Vec<(GuestRange, Backing)>,
 }
 
@@ -452,6 +467,7 @@ impl OrderedClearFill {
             Ok(runs)
         };
         let plane = check(request.plane, plane)?;
+        let metadata_at_fill = metadata.to_vec();
         let metadata = check(request.metadata_bytes, metadata)?;
         for &(_, data) in &plane {
             for &(_, meta) in &metadata {
@@ -463,7 +479,7 @@ impl OrderedClearFill {
         if cpu.generation() != generation {
             return Err("resource_metadata_backing_changed");
         }
-        Ok(Self { request, fill, edge, metadata, plane })
+        Ok(Self { request, fill, edge, metadata, metadata_at_fill, plane })
     }
 
     /// Query A after CPU and queue checks. Only the same game fill may be
@@ -473,20 +489,28 @@ impl OrderedClearFill {
         self,
         history: &dyn ResourceHistory,
     ) -> Result<LifetimeClear, &'static str> {
-        self.finish_with(|fill, bytes, backing| {
-            let offset = fill.fill.point.buffer.offset.checked_add(bytes.base - fill.fill.range.base)
-                .ok_or("resource_metadata_binding_missing")?;
-            let read = NativeContent {
-                write: None,
-                metadata_read: Some(MetadataRead {
-                    history,
-                    buffer: BufRef { offset, len: bytes.len, ..fill.fill.point.buffer },
-                    runs: std::slice::from_ref(&backing),
-                    ordered: &[],
-                }),
-            };
-            read.read_metadata(bytes, fill.edge.reader, Some(fill))
-        })
+        self.finish_with(|fill, bytes, _| fill.current_version(history, bytes))
+    }
+
+    fn current_version(
+        &self, history: &dyn ResourceHistory, bytes: GuestRange,
+    ) -> Result<VersionId, &'static str> {
+        // History keeps the producer's cursor. CPU proof has separately
+        // checked the entire interval from that cursor through this bind.
+        let original = self.metadata_at_fill.iter().find(|piece| piece.bytes == bytes)
+            .ok_or("resource_metadata_binding_missing")?;
+        let offset = self.fill.point.buffer.offset.checked_add(bytes.base - self.fill.range.base)
+            .ok_or("resource_metadata_binding_missing")?;
+        let read = NativeContent {
+            write: None,
+            metadata_read: Some(MetadataRead {
+                history,
+                buffer: BufRef { offset, len: bytes.len, ..self.fill.point.buffer },
+                runs: std::slice::from_ref(&original.at_fill),
+                ordered: &[],
+            }),
+        };
+        read.read_metadata(bytes, self.edge.reader, Some(self))
     }
 
     pub(super) fn finish_with(
@@ -506,6 +530,25 @@ impl OrderedClearFill {
 }
 
 impl LifetimeClear {
+    pub(super) fn revalidate(
+        &self, history: &dyn ResourceHistory, cpu: &dyn CpuWriteHistory,
+    ) -> Result<(), &'static str> {
+        for (&(bytes, prior), &source) in self.ordered.metadata.iter().zip(&self.sources) {
+            let current = current_metadata_backing(cpu, prior, bytes)?;
+            if current.mapping() != prior.mapping()
+                || self.ordered.current_version(history, bytes)? != source
+            {
+                return Err("resource_clear_fill_changed");
+            }
+        }
+        for &(bytes, prior) in &self.ordered.plane {
+            if current_metadata_backing(cpu, prior, bytes)?.mapping() != prior.mapping() {
+                return Err("resource_metadata_backing_changed");
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn value_for(&self, request: TextureClearRequest, decision: ViewDecision) -> Result<ClearValue, &'static str> {
         if decision != ViewDecision::NewLifetime || self.ordered.request != request {
             return Err("resource_clear_lifetime_mismatch");
@@ -585,6 +628,10 @@ impl MetadataReceipt {
     }
 
     pub(super) fn include(&mut self, clip: Region, evidence: Evidence<'_>) -> Result<(), &'static str> {
+        self.include_byte_result(clip, evidence, false)
+    }
+
+    fn include_byte_result(&mut self, clip: Region, evidence: Evidence<'_>, recorded_fill: bool) -> Result<(), &'static str> {
         let end = checked_end(clip.bytes)?;
         if self.next != clip.bytes.base || end > self.end || !matches!(clip.resource, Resource::Metadata(_)) {
             return Err("resource_metadata_coverage_unproven");
@@ -595,7 +642,8 @@ impl MetadataReceipt {
             Evidence::Blocked(super::resource::Blocker::Skipped { why, .. }) => return Err(why),
             Evidence::Blocked(super::resource::Blocker::Possible(_)) => return Err("texture_dcc_meta_writer_unknown"),
         };
-        if !matches!(version.region.resource, Resource::Metadata(_))
+        if !(matches!(version.region.resource, Resource::Metadata(_))
+            || recorded_fill && matches!(version.region.resource, Resource::Buffer(_)))
             || !matches!(version.content, Content::Plain | Content::Clear(ClearValue::Fill(_)))
         {
             return Err("resource_metadata_producer_missing");

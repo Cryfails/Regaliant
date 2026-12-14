@@ -2135,9 +2135,167 @@ pub(super) const COLOR_CLEAR_CHANGED: &str = "color_attachment_clear_changed_bef
 /// on a live compute queue whose device offers no graphics side batch (`Recorder::graphics_work_offered`): the fill stays the named hole.
 pub(super) const COLOR_CLEAR_QUEUE: &str = "color_attachment_clear_graphics_queue";
 
+use crate::gpu::native_frame::resource as recorded;
+
+/// A detached attachment and its exact output declaration. The draw reserves
+/// these runs, records all exports and publishes its receipt set together.
+#[must_use]
+pub(crate) struct ColorReplacement {
+    entry: Entry,
+    previous: Option<vk::Image>,
+    pub declaration: recorded::WriteDeclaration,
+    pub backing: Vec<recorded::Backing>,
+    metadata: Option<GuestRange>,
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    pub(crate) fn stage_color_replacement(
+        &mut self, arena: &dyn Arena, regs: &Regs, slot: u32,
+        op: recorded::Operation, overwrite: Must,
+    ) -> Result<Option<ColorReplacement>, &'static str> {
+        use recorded::{Coverage, Resource};
+        let target = target_description::<false>(regs, Some(slot), &[], None)?;
+        if self.active.surfaces.get(&target.base).is_some_and(|entry| {
+            family_of(entry) == bind_family(&target) && entry.layers == target.layers
+        }) {
+            return Ok(None);
+        }
+        let extent = target.level_extent();
+        let whole = Must::Rect { rect: (0, 0, extent.0, extent.1), extent };
+        if !(overwrite == whole || overwrite == Must::Whole) {
+            // Partial coverage must follow the normal load or genuine
+            // initialization path. Do not suppress its refill.
+            return Ok(None);
+        }
+        if target.form != ColorForm::Plain || target.mip != 0 || target.levels != 1
+            || target.samples != 1 || target.store_layers() != (0, target.layers)
+        {
+            return Ok(None);
+        }
+        let desc = target_desc(&target, false)?;
+        let layout = target_layout(&target, &desc).map_err(|why| why.name())?;
+        let plane = GuestRange {
+            base: target.base,
+            len: layout.slice_size.checked_mul(u64::from(target.layers)).ok_or(name::SURFACE_ALIAS)?,
+        };
+        let range = recorded::Region { resource: Resource::Host, bytes: plane, rect: None, z: None, samples: None };
+        let previous_owner = self.color_replacement_owner(plane)?;
+        if arena.non_resident(plane) {
+            return Err(hole::ARENA_GAP);
+        }
+        let backing = self.resource_backing(arena, range)?;
+        let mut previous = None;
+        for &run in &backing {
+            self.contents.ledger.history.visit_backed(run, &mut |version| {
+                if let Resource::Image { id, .. } = version.region.resource {
+                    previous.get_or_insert(id);
+                }
+                Ok(())
+            })?;
+        }
+        let Some(previous) = previous else { return Ok(None) };
+        let metadata = if target.compressed {
+            let meta = dcc_bind(regs, slot, &target);
+            let bytes = GuestRange { base: meta.base, len: meta.size.map_err(|_| metaclear::name::EXTENT_UNPROVEN)? };
+            recorded::checked_end(bytes)?;
+            let runs = self.resource_backing(arena, recorded::Region { bytes, ..range })?;
+            for &plane_run in &backing {
+                for &meta_run in &runs {
+                    if plane_run.overlaps(meta_run)? {
+                        return Err("resource_clear_metadata_alias");
+                    }
+                }
+            }
+            Some(bytes)
+        } else { None };
+        let plan = Plan {
+            base: target.base, format: target.format, width: target.width, height: target.height,
+            levels: target.levels, layers: target.layers, sw_mode: target.sw_mode, cube: false,
+            volume: false, depth: 1, samples: target.samples, made: Made::Color,
+            slice_extent: Some(layout.slice_size), layout: Ok(layout), start_hole: None,
+            stencil_hole: false, depth_layout: None, stencil_plane: None, view: None,
+            dcc_saved: false, dcc_clear: None, skip_layers: 0, locations: false,
+        };
+        let (entry, reach) = self.make_empty_color_lifetime(plan, Purpose::Color, metadata.as_slice().into())?;
+        let declaration = recorded::WriteDeclaration {
+            op, output: slot, usage: Use::Color, reach, load: Coverage::None, overwrite: Coverage::Whole,
+        };
+        match Self::plan_color_replacement(self.image_content_history(), previous, &declaration) {
+            Ok(recorded::ViewDecision::NewLifetime) => Ok(Some(ColorReplacement {
+                entry, previous: previous_owner, declaration, backing, metadata,
+            })),
+            decision => {
+                self.bury(entry);
+                Err(decision.err().unwrap_or("color_attachment_load_unproven"))
+            }
+        }
+    }
+
+    /// Check again in the publisher's commit lock before it cuts any prior
+    /// versions. All staged attachments are checked before publishing any.
+    pub(crate) fn validate_color_replacement(
+        &self, replacement: &ColorReplacement,
+    ) -> Result<(), &'static str> {
+        if self.color_replacement_owner(replacement.declaration.reach.bytes)? != replacement.previous {
+            return Err("resource_version_changed");
+        }
+        Ok(())
+    }
+
+    /// Call while committing the already published receipts, under the same
+    /// store lock. A failed or cancelled draw discards the detached image.
+    pub(crate) fn finish_color_replacement(
+        &mut self, replacement: ColorReplacement, published: &[recorded::VersionId],
+    ) -> Result<(), &'static str> {
+        use recorded::{Access, Resource};
+        if let Err(why) = self.validate_color_replacement(&replacement) {
+            self.discard_color_replacement(replacement);
+            return Err(why);
+        }
+        let ColorReplacement { entry, declaration, backing, metadata, .. } = replacement;
+        let Resource::Image { surface, span, .. } = declaration.reach.resource else { unreachable!() };
+        // History excludes the reader's own writes. The subsequent
+        // operation in the same recording can verify the new versions.
+        let result = declaration.op.ordinal.checked_add(1).ok_or("color_attachment_receipt_missing").and_then(|ordinal| {
+            let reader = Access::Gpu { op: recorded::Operation { ordinal, ..declaration.op }, usage: Use::Read };
+            self.image_content_history().inspect_image(declaration.reach, &backing, reader, Some(published), &mut |_, version| {
+                match &version.producer {
+                    recorded::Producer::Gpu { write, .. } if *write.declaration() == declaration => Ok(()),
+                    _ => Err("color_attachment_receipt_missing"),
+                }
+            })
+        });
+        if let Err(why) = result {
+            self.bury(entry);
+            return Err(why);
+        }
+        self.note_initialized_color(entry, surface.base);
+        let base = surface.base;
+        if let Some(bytes) = metadata {
+            self.meta_note_dcc(base, bytes.base, bytes.len);
+            self.meta_writes_note(bytes.base, bytes.base + bytes.len);
+            self.note_compression(base, true);
+        }
+        self.remember(surface, true);
+        self.mark_written_cover_with(base, span.lo, span.hi, (span.first, span.count), Must::Whole, true);
+        Ok(())
+    }
+
+    pub(crate) fn discard_color_replacement(&mut self, replacement: ColorReplacement) {
+        self.bury(replacement.entry);
+    }
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn bind_color(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
         self.bind_color_with::<false>(io, regs, slot, begin, None)
+    }
+
+    pub(crate) fn bind_color_with_output(
+        &mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>,
+        output: &recorded::WriteDeclaration,
+    ) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
+        self.finish_color_bind::<false, _>(&mut Evaluation::off(), io, regs, slot, begin, None, Some(output))
     }
 
     pub(super) fn bind_color_with<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>, mut shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
@@ -2157,7 +2315,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn admit_color_bind<const WHAT_IF: bool, P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>,
         io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>, shadow: Option<&mut Visit<'_>>,
     ) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
-        let result = self.finish_color_bind::<WHAT_IF, P>(evaluation, io, regs, slot, begin, shadow);
+        let result = self.finish_color_bind::<WHAT_IF, P>(evaluation, io, regs, slot, begin, shadow, None);
         rdna::consume_decision!(P, evaluation, "draw.target.color_bind.consume", result)
     }
 
@@ -2213,6 +2371,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     fn finish_color_bind<const WHAT_IF: bool, P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>,
         io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>, mut shadow: Option<&mut Visit<'_>>,
+        output: Option<&recorded::WriteDeclaration>,
     ) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
         let stand_before = if D::ENABLED { self.stand.notes.len() } else { 0 };
         let description = target_description::<false>(regs, Some(slot), &[], None);
@@ -2344,7 +2503,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         } else if WHAT_IF && let Some(visit) = &mut shadow {
             visit.check(CLEAR_JOB, slot as u8, Outcome::NotApplicable("color_target_uncompressed"), Some(target.base));
         }
-        if let Err(why) = self.target_refill::<WHAT_IF>(io, surface.base, target.mip, layers, slot as u8, shadow) {
+        let refill = if let Some(output) = output {
+            match output.reach.resource {
+                recorded::Resource::Image { surface: declared, span, .. }
+                    if declared == surface && output.output == slot && span.lo == target.mip
+                        && (span.first, span.count) == layers => self.refill_color_declaration(io, output),
+                _ => Err("color_attachment_declaration_changed"),
+            }
+        } else {
+            self.target_refill::<WHAT_IF>(io, surface.base, target.mip, layers, slot as u8, shadow)
+        };
+        if let Err(why) = refill {
             if why == name::IMAGE_TWO_HOMES && self.refills.meta_writes.probing_dcc() && self.contents.ledger.home_trace_active() {
                 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
                 static REPORTS: AtomicUsize = AtomicUsize::new(0);

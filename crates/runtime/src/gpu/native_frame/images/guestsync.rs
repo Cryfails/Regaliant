@@ -346,6 +346,24 @@ pub(super) fn geometry(e: &Entry) -> Option<(u64, u64, u32)> {
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    pub(super) fn lifetime_metadata_fill(
+        &self, bytes: GuestRange,
+    ) -> Result<Option<issue::seam::RecordedFill>, &'static str> {
+        let end = super::super::resource::checked_end(bytes)?;
+        let fill = match self.refills.meta.find(bytes.base, end) {
+            metaclear::Found::None => return Ok(None),
+            metaclear::Found::Partial(_) => return Err(name::TEXTURE_DCC_FILL_PARTIAL),
+            metaclear::Found::Whole(fill) if (fill.lo, fill.hi) == (bytes.base, end) => fill,
+            metaclear::Found::Whole(_) => return Err("resource_clear_fill_placement"),
+        };
+        let stamp = self.contents.ledger.homes.single_arena_stamp(bytes.base, end)
+            .ok_or("resource_clear_producer_missing")?;
+        let receipt = self.guest_reads.homes.lock().recorded_fill(stamp)
+            .filter(|receipt| receipt.range == bytes && receipt.word == fill.word)
+            .ok_or("resource_clear_producer_missing")?;
+        Ok(Some(receipt))
+    }
+
     /// `HashMap::insert` of a surface, noted for the registry's index.
     pub(super) fn surf_insert(&mut self, base: u64, e: Entry) -> Option<Entry> {
         self.arm_alias_writer(base, &e);

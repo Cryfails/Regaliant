@@ -80,6 +80,29 @@ pub(in crate::gpu::native_frame::images) fn htile_uncompressed(word: u32, stenci
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    pub(in crate::gpu::native_frame::images) fn install_cleared_lifetime(&mut self, entry: Entry, request: metaclear::TextureClearRequest) {
+        let base = request.plane.base;
+        let last = entry.levels - 1;
+        let layers = (0, entry.layers);
+        self.note_initialized_color(entry, base);
+        self.mark_written_cover_with(base, 0, last, layers, Must::Whole, true);
+        let meta = request.metadata_bytes;
+        self.meta_note_dcc(base, meta.base, meta.len);
+        self.refills.meta.take(meta.base, meta.base + meta.len);
+        self.note_compression(base, true);
+        self.meta_set_cleared(base);
+    }
+
+    pub(in crate::gpu::native_frame::images) fn note_initialized_color(&mut self, mut entry: Entry, base: u64) {
+        self.retire(base);
+        self.refill_dropped(base);
+        entry.created_holes = false;
+        entry.deferred.clear();
+        entry.filled = (0, entry.levels - 1);
+        entry.native_made = true;
+        self.surf_insert(base, entry);
+    }
+
     /// Validate the metadata subset of a mixed transaction before B publishes
     /// all outputs together. A texture bind or a clear of a VkImage does not
     /// create readable metadata bytes.

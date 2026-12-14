@@ -97,8 +97,8 @@ fn clip_write(old: ResourceRegion, write: ResourceRegion, bytes: GuestRange) -> 
     if let (Resource::Image { id: a, surface: old_surface, span: old_span },
             Resource::Image { id: b, surface: new_surface, span: new_span }) = (old.resource, write.resource)
         && a == b && old_surface.image == new_surface.image && old_surface.aspect == new_surface.aspect
-        && old_span.lo == new_span.lo && old_span.hi == new_span.hi && old_span.first == new_span.first
-        && old_span.count == 1 && new_span.count == 1
+        && old_span.lo == new_span.lo && old_span.hi == new_span.hi && old_span.count == 1
+        && old_span.first.checked_sub(new_span.first).is_some_and(|offset| offset < new_span.count)
     {
         affected.rect = match (old.rect, write.rect) {
             (Some((x, y, r, b)), Some((a, top, c, d))) => {

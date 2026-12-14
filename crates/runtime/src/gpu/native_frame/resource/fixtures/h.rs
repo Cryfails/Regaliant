@@ -153,6 +153,11 @@ fn wave3_partial_array() {
     // A native write in the same image narrows the cut in texels as well.
     let mut target = versions[71].region;
     target.rect = Some((64, 8, 192, 48));
+    if let Resource::Image { id, surface, mut span } = target.resource {
+        span.first = 70;
+        span.count = 2;
+        target.resource = Resource::Image { id, surface, span };
+    }
     aliases.cuts(target, &[versions[71].backing], &mut cuts).unwrap();
     assert_eq!(cuts.last().unwrap().affected.bytes, ranges[71]);
     assert_eq!(cuts.last().unwrap().affected.rect, target.rect);

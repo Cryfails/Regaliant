@@ -11,7 +11,7 @@ use ash::vk;
 
 use super::handlers::{handle, owner_of, stage_of, Local, Regs, HEADER_BYTES};
 use super::rings::{self, DescriptorCopy, ThreadRing, COPY_CAP, DRAW_CAP, LOADER};
-use super::sites::{Group, Hook, Refused, SITES};
+use super::sites::{Group, Hook, Refused, FIRST_PART, GROUPS, SITES};
 use super::state::{
     field_names, CopyEvent, DrawKind, DrawRecord, Owner, ShaderRef, State, Targets, BINDINGS, BLEND, DEPTH, INDEX, RASTER,
     SET_BYTES, SHADER, TARGETS, VIEWPORT,
@@ -61,7 +61,11 @@ fn drained(local: &Local) -> Vec<DrawRecord> {
 #[test]
 fn drawlayer_site_table_is_in_hook_order_and_spans_never_overlap() {
     for (index, site) in SITES.iter().enumerate() {
-        assert_eq!(site.hook as usize, index, "{:#x}", site.rva);
+        if index < FIRST_PART {
+            // The first part's hooks are numbered by their position; the second part's share hooks across sites, and the
+            // trampoline hands the handler the site's index.
+            assert_eq!(site.hook as usize, index, "{:#x}", site.rva);
+        }
         assert_eq!(Hook::from_index(index as u32), Some(site.hook));
         assert!(site.len >= 5, "a hook span is at least a jump: {:#x}", site.rva);
         // A hook's context window holds its own span.
@@ -89,7 +93,7 @@ fn drawlayer_span_fingerprints_match_the_documented_bytes() {
         (0x912e60, "554889e54157"), (0xa82534, "c5fc1087bc000000"), (0x905654, "4889412048895128"),
         (0xac1383, "4c8920807d9801"), (0x8b15d3, "5b415c415e"), (0x8aa45f, "48c7462000000000"),
     ];
-    assert_eq!(spans.len(), SITES.len());
+    assert_eq!(spans.len(), FIRST_PART);
     for (site, (rva, bytes)) in SITES.iter().zip(spans) {
         let bytes = hex(bytes);
         assert_eq!((site.rva, site.len, site.hash), (rva, bytes.len(), fnv1a(&bytes)));
@@ -129,7 +133,7 @@ fn drawlayer_plan_admits_the_documented_image_and_names_every_change() {
     let image = documented();
     let read = |rva: u64, len: usize| image.get(&(rva, len)).copied();
     let plan = super::plan_with(&read, &[]);
-    for group in [Group::Encoder, Group::Material, Group::Loader] {
+    for group in GROUPS {
         assert_eq!(plan.refused(group), None, "{group:?}");
     }
 

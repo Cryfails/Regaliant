@@ -23,8 +23,26 @@ pub(crate) const DEPTH: u32 = 1 << 5;
 pub(crate) const INDEX: u32 = 1 << 6;
 /// Copies of tables to the card's memory seen on this encoder. Informational: a draw may rely on tables copied earlier.
 pub(crate) const BINDINGS: u32 = 1 << 7;
+// Informational bits of the second part (never required by a draw kind): the setters that need no state to be complete
+// but that a draw may rely on.
+/// The target owner's size (`+912040`).
+pub(crate) const BOUNDS: u32 = 1 << 8;
+/// The alternate viewport (`+913f10`) set the viewport.
+pub(crate) const ALT_VIEWPORT: u32 = 1 << 9;
+/// The scissor override (`+992fdf`) set the scissor.
+pub(crate) const SCISSOR_OVERRIDE: u32 = 1 << 10;
+/// A clip push or pop (`+ddb750`, `+ddb990`) set the scissor.
+pub(crate) const CLIP: u32 = 1 << 11;
+/// A clear (`+9133f0`) was stated on this encoder.
+pub(crate) const CLEAR: u32 = 1 << 12;
+/// The raster constructor's inputs were joined to the raster request.
+pub(crate) const RASTER_INPUTS: u32 = 1 << 13;
+/// The depth constructor's selectors were joined to the depth request.
+pub(crate) const DEPTH_INPUTS: u32 = 1 << 14;
+/// The stencil override (`+a579f0`) replaced the stencil references.
+pub(crate) const STENCIL_OVERRIDE: u32 = 1 << 15;
 
-const FIELD_NAMES: [(u32, &str); 8] = [
+const FIELD_NAMES: [(u32, &str); 16] = [
     (SHADER, "shader"),
     (TARGETS, "targets"),
     (VIEWPORT, "viewport"),
@@ -33,6 +51,14 @@ const FIELD_NAMES: [(u32, &str); 8] = [
     (DEPTH, "depth"),
     (INDEX, "index"),
     (BINDINGS, "bindings"),
+    (BOUNDS, "bounds"),
+    (ALT_VIEWPORT, "alt_viewport"),
+    (SCISSOR_OVERRIDE, "scissor_override"),
+    (CLIP, "clip"),
+    (CLEAR, "clear"),
+    (RASTER_INPUTS, "raster_inputs"),
+    (DEPTH_INPUTS, "depth_inputs"),
+    (STENCIL_OVERRIDE, "stencil_override"),
 ];
 
 /// The names of the bits in `mask`, comma separated, or `none`.
@@ -49,6 +75,16 @@ pub(crate) enum DrawKind {
     IndexOffset,
     /// `+914430`: `DrawIndexOffset` with the instance count set around it.
     IndexOffsetInstanced,
+    /// `+913c7d`: the rectangle helper's three vertex `DrawIndexAuto` (primitive selector 7).
+    Rect,
+    /// `+1d21659`, `+1d25029`: the SDK toolkit's `DrawIndexAuto`. Its state is set through AGC register packets.
+    ToolkitAuto,
+    /// `+1d0b080`: `DrawIndirect` (arguments in a GPU buffer).
+    Indirect,
+    /// `+1d0b110`: `DrawIndexIndirect`.
+    IndexIndirect,
+    /// `+1d0b0d0`: `DrawIndexIndirectMulti` (the count stays on the GPU).
+    IndexIndirectMulti,
 }
 
 impl DrawKind {
@@ -56,8 +92,11 @@ impl DrawKind {
     pub(crate) fn required(self) -> u32 {
         let base = SHADER | TARGETS | VIEWPORT | BLEND | RASTER | DEPTH;
         match self {
-            DrawKind::Auto => base,
-            DrawKind::IndexOffset | DrawKind::IndexOffsetInstanced => base | INDEX,
+            DrawKind::Auto | DrawKind::Rect | DrawKind::Indirect => base,
+            DrawKind::IndexOffset | DrawKind::IndexOffsetInstanced | DrawKind::IndexIndirect
+            | DrawKind::IndexIndirectMulti => base | INDEX,
+            // The toolkit sets its shaders, targets and registers in packets of its own.
+            DrawKind::ToolkitAuto => 0,
         }
     }
 }
@@ -124,8 +163,165 @@ pub(crate) struct Viewport {
     /// x0, y0, x1, y1 as the title asked.
     pub rect: [i32; 4],
     /// The same four values cut to 15 bits, which is what the title builds its scissor from. The scissor words the
-    /// title also carries (their top bits) come from a template of its own and are not read.
+    /// title also carries (their top bits) come from a template of its own (`Scissor::flags`).
     pub scissor: [u32; 4],
+    /// Z scale and offset as the title's setter stores them (float bits): 1.0 and 0.0 for the rectangle setter, 0.5 and
+    /// 0.5 for the alternate viewport.
+    pub z: [u32; 2],
+    /// The alternate viewport (`+913f10`) set this one.
+    pub alternate: bool,
+}
+
+/// `1.0f32` and `0.0f32`: what `+911e70` stores as the Z scale and offset.
+pub(crate) const Z_RECT: [u32; 2] = [0x3f80_0000, 0];
+/// `0.5f32` twice: what `+913f10` stores.
+pub(crate) const Z_ALTERNATE: [u32; 2] = [0x3f00_0000, 0x3f00_0000];
+
+/// Which setter wrote the scissor last.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ScissorWriter {
+    #[default]
+    None,
+    Viewport,
+    Override,
+    ClipPush,
+    ClipPop,
+}
+
+/// The scissor as the title states it, apart from the viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Scissor {
+    pub writer: ScissorWriter,
+    /// x0, y0, x1, y1 cut to 15 bits.
+    pub rect: [u32; 4],
+    /// The top bits the title ORs into the two scissor words (`template & 0x80008000`, dwords 1 and 3 of its template),
+    /// when the template was read.
+    pub flags: [u32; 2],
+    pub flags_read: bool,
+    /// Entries on the clip stack after the last push or pop.
+    pub clip_depth: u32,
+    /// The clip stack could not be read at the last push or pop.
+    pub clip_unread: bool,
+}
+
+/// What a clear states (`+9133f0`), as the title passes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClearEvent {
+    /// Bit 0 colour, bit 1 depth, bit 2 stencil.
+    pub flags: u32,
+    /// The colour lanes `[xmm0.l0, xmm1.l0, xmm0.l1, xmm1.l1]` (float bits).
+    pub color: [u32; 4],
+    /// The depth request (`xmm2.l0`, float bits). A request below zero or NaN clears no depth.
+    pub depth: u32,
+    pub stencil: u32,
+    /// The xmm lanes were handed to the handler.
+    pub lanes_read: bool,
+    /// Bit `i` set: colour slot `i` of the encoder is bound (`E+0x20..0x60`), when `slots_read`.
+    pub color_slots: u8,
+    pub slots_read: bool,
+    /// The depth owner `E+0xa0` is bound, when `depth_read`.
+    pub depth_bound: bool,
+    pub depth_read: bool,
+}
+
+impl ClearEvent {
+    /// Whether the depth aspect is cleared: asked, not below zero and not NaN, and a depth target bound.
+    pub(crate) fn depth_cleared(&self) -> bool {
+        let depth = f32::from_bits(self.depth);
+        self.flags & 2 != 0 && depth >= 0.0 && self.depth_bound
+    }
+
+    /// Whether the stencil aspect is cleared: asked, the sign bit of the argument clear, and a depth target bound.
+    pub(crate) fn stencil_cleared(&self) -> bool {
+        self.flags & 4 != 0 && (self.stencil as i32) >= 0 && self.depth_bound
+    }
+
+    /// Whether the colour aspect is cleared: asked and at least one colour slot bound.
+    pub(crate) fn color_cleared(&self) -> bool {
+        self.flags & 1 != 0 && self.color_slots != 0
+    }
+}
+
+/// A raster constructor call (`+902357`): its inputs, and the bias floats it returns negated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RasterInputs {
+    pub mode: u32,
+    pub cull: u32,
+    /// The two bias floats the constructor was given (float bits).
+    pub bias: [u32; 2],
+}
+
+impl RasterInputs {
+    /// The bias bits a raster request carries for these inputs: the constructor stores the floats negated.
+    pub(crate) fn request_bias(&self) -> [u32; 2] {
+        self.bias.map(|bits| bits ^ 0x8000_0000)
+    }
+}
+
+/// A depth constructor call (`+90245b`): the four register selectors and the output address. The eight stack arguments
+/// the title passes are not read (the guest stack is never read); their content is in the prepared qwords the depth
+/// setter states.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DepthInputs {
+    pub output: u64,
+    pub selectors: [u32; 4],
+}
+
+/// The state the second part adds to an encoder's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ViewExtra {
+    /// The target owner's size from `+912040`.
+    pub bounds: [u32; 2],
+    pub scissor: Scissor,
+    /// The last clear and how many were stated since the encoder's command buffer began.
+    pub clear: ClearEvent,
+    pub clears: u32,
+    /// The raster constructor inputs whose negated bias bits are the raster request's, when one matched.
+    pub raster_inputs: Option<RasterInputs>,
+    /// The depth constructor call whose output is the depth request's address, when one matched.
+    pub depth_inputs: Option<DepthInputs>,
+    /// The stencil reference the override put on both faces.
+    pub stencil_override: Option<u8>,
+}
+
+/// What the command buffer level guards were told for one command buffer (a draw outside the encoder layer reads them).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CbState {
+    /// The indirect argument buffer address (`SetBaseIndirectArgs`).
+    pub base_args: Option<u64>,
+    /// The index buffer address (`SetIndexBuffer`).
+    pub index_base: Option<u64>,
+    /// The index count (`SetIndexCount`).
+    pub index_count: Option<u32>,
+    /// The index size code (`SetIndexType`): 0 sixteen bit, 1 thirty-two bit.
+    pub index_size: Option<u32>,
+    /// The instance count set before a toolkit draw.
+    pub instances: Option<u32>,
+}
+
+/// The register arguments the SDK toolkit's draw functions were called with (six integer registers, raw).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ToolkitArgs {
+    pub seen: bool,
+    /// `rdi, rsi, rdx, rcx, r8, r9`.
+    pub regs: [u64; 6],
+}
+
+/// What a draw outside the encoder layer adds to its record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrawExtra {
+    /// The `SITES` index of the hook that saw the draw (`sites::NO_SITE` for an encoder layer draw).
+    pub site: u16,
+    /// The guard's modifier argument (its top three bits clear: the guard skips the draw).
+    pub modifier: u64,
+    /// Indirect forms: the offset into the argument buffer, the argument buffer's base address, the stride (the multi form
+    /// only: the single forms pass none), the maximum count and the count's address (0: none).
+    pub offset: u32,
+    pub base_args: Option<u64>,
+    pub stride: u32,
+    pub max_count: u32,
+    pub count_address: u64,
+    pub toolkit: ToolkitArgs,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -191,7 +387,21 @@ pub(crate) struct State {
     /// The last four copies, oldest overwritten first (`copies[(copy_count - 1) % 4]` is the newest).
     pub copies: [CopyEvent; 4],
     pub copy_count: u32,
+    pub view: ViewExtra,
 }
+
+/// A clip or scissor entry `x0, x1, y0, y1` as the scissor `x0, y0, x1, y1` cut to 15 bits.
+pub(crate) fn entry_rect(entry: [u32; 4]) -> [u32; 4] {
+    [entry[0], entry[2], entry[1], entry[3]].map(|v| v & 0x7fff)
+}
+
+/// The title's unsigned intersection of two clip entries: the larger low edges, the smaller high edges.
+pub(crate) fn intersect(top: [u32; 4], pushed: [u32; 4]) -> [u32; 4] {
+    [top[0].max(pushed[0]), top[1].min(pushed[1]), top[2].max(pushed[2]), top[3].min(pushed[3])]
+}
+
+/// What a pop to an empty stack shows: the full 0x4000 square.
+pub(crate) const EMPTY_CLIP: [u32; 4] = [0, 0x4000, 0, 0x4000];
 
 impl State {
     pub(crate) fn set_shader_pair(&mut self, vertex: ShaderRef, pixel: ShaderRef) {
@@ -219,8 +429,85 @@ impl State {
 
     pub(crate) fn set_viewport(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
         let rect = [x0, y0, x1, y1];
-        self.viewport = Viewport { rect, scissor: rect.map(|v| v as u32 & 0x7fff) };
+        self.viewport = Viewport { rect, scissor: rect.map(|v| v as u32 & 0x7fff), z: Z_RECT, alternate: false };
+        self.view.scissor.writer = ScissorWriter::Viewport;
+        self.view.scissor.rect = self.viewport.scissor;
         self.have |= VIEWPORT;
+    }
+
+    /// `+913f10`: `(0, 0, width, height)` with the Z scale and offset 0.5, 0.5. The scissor is not touched.
+    pub(crate) fn set_alternate_viewport(&mut self, width: u32, height: u32) {
+        let rect = [0, 0, width as i32, height as i32];
+        self.viewport = Viewport { rect, scissor: rect.map(|v| v as u32 & 0x7fff), z: Z_ALTERNATE, alternate: true };
+        self.have |= VIEWPORT | ALT_VIEWPORT;
+    }
+
+    /// `+912040`: the target owner's width and height.
+    pub(crate) fn set_bounds(&mut self, width: u32, height: u32) {
+        self.view.bounds = [width, height];
+        self.have |= BOUNDS;
+    }
+
+    /// `+992fdf`: the override rectangle `x0, x1, y0, y1` as the object holds it.
+    pub(crate) fn set_scissor_override(&mut self, entry: [u32; 4], flags: Option<[u32; 2]>) {
+        self.set_scissor(ScissorWriter::Override, entry_rect(entry), flags);
+        self.have |= SCISSOR_OVERRIDE;
+    }
+
+    /// `+ddb750`: `depth_after` entries on the stack, the new top `entry` (`x0, x1, y0, y1`, already intersected).
+    pub(crate) fn set_clip_push(&mut self, depth_after: u32, entry: [u32; 4], flags: Option<[u32; 2]>) {
+        self.set_scissor(ScissorWriter::ClipPush, entry_rect(entry), flags);
+        self.view.scissor.clip_depth = depth_after;
+        self.view.scissor.clip_unread = false;
+        self.have |= CLIP;
+    }
+
+    /// `+ddb990`: `depth_after` entries remain and the entry below the old top (`EMPTY_CLIP` when none) is the scissor.
+    pub(crate) fn set_clip_pop(&mut self, depth_after: u32, entry: [u32; 4], flags: Option<[u32; 2]>) {
+        self.set_scissor(ScissorWriter::ClipPop, entry_rect(entry), flags);
+        self.view.scissor.clip_depth = depth_after;
+        self.view.scissor.clip_unread = false;
+        self.have |= CLIP;
+    }
+
+    /// The clip stack could not be read: the depth is unknown and says so.
+    pub(crate) fn clip_lost(&mut self) {
+        self.view.scissor.clip_unread = true;
+        self.have |= CLIP;
+    }
+
+    fn set_scissor(&mut self, writer: ScissorWriter, rect: [u32; 4], flags: Option<[u32; 2]>) {
+        let scissor = &mut self.view.scissor;
+        scissor.writer = writer;
+        scissor.rect = rect;
+        if let Some(flags) = flags {
+            scissor.flags = flags;
+            scissor.flags_read = true;
+        }
+    }
+
+    /// `+9133f0`.
+    pub(crate) fn note_clear(&mut self, event: ClearEvent) {
+        self.view.clear = event;
+        self.view.clears = self.view.clears.wrapping_add(1);
+        self.have |= CLEAR;
+    }
+
+    /// `+a579f0`: the reference that replaces both faces'.
+    pub(crate) fn set_stencil_override(&mut self, reference: u8) {
+        self.view.stencil_override = Some(reference);
+        self.have |= STENCIL_OVERRIDE;
+    }
+
+    /// The index request the command buffer level guards stated, for a draw whose encoder never made an index request.
+    pub(crate) fn adopt_cb_index(&mut self, cb: &CbState) {
+        if self.have & INDEX != 0 {
+            return;
+        }
+        let (Some(base), Some(count)) = (cb.index_base, cb.index_count) else { return };
+        let width = if cb.index_size == Some(1) { 4 } else { 2 };
+        self.index = IndexState { base, high: (base >> 32) as u32, count, width };
+        self.have |= INDEX;
     }
 
     /// `+9113a0`: one control word to all eight slots, and the write mask.
@@ -245,12 +532,26 @@ impl State {
 
     pub(crate) fn set_raster(&mut self, word: u64, bias: [u32; 2]) {
         self.raster = Raster { word, bias };
-        self.have |= RASTER;
+        self.view.raster_inputs = None;
+        self.have = (self.have | RASTER) & !RASTER_INPUTS;
+    }
+
+    /// The raster constructor call whose negated bias bits are this request's (`inputs` is the thread's newest match).
+    pub(crate) fn join_raster_inputs(&mut self, inputs: RasterInputs) {
+        self.view.raster_inputs = Some(inputs);
+        self.have |= RASTER_INPUTS;
     }
 
     pub(crate) fn set_depth(&mut self, words: [u64; 4], reference: u8) {
         self.depth = DepthState { words, reference };
-        self.have |= DEPTH;
+        self.view.depth_inputs = None;
+        self.have = (self.have | DEPTH) & !DEPTH_INPUTS;
+    }
+
+    /// The depth constructor call whose output is the request's address.
+    pub(crate) fn join_depth_inputs(&mut self, inputs: DepthInputs) {
+        self.view.depth_inputs = Some(inputs);
+        self.have |= DEPTH_INPUTS;
     }
 
     /// `+9142c0`: the three words of an index request (base low, base high and width bits, count).
@@ -294,6 +595,8 @@ pub(crate) struct DrawRecord {
     /// The needed state no request on this encoder had set.
     pub missing: u32,
     pub state: State,
+    /// What a draw outside the encoder layer adds (default for an encoder layer draw).
+    pub extra: DrawExtra,
 }
 
 impl DrawRecord {
@@ -305,7 +608,13 @@ impl DrawRecord {
             order, flip, thread, kind, encoder, command_buffer, primitive, first_index, count, instances,
             missing: kind.required() & !state.have,
             state: *state,
+            extra: DrawExtra { site: super::sites::NO_SITE, ..DrawExtra::default() },
         }
+    }
+
+    pub(crate) fn with_extra(mut self, extra: DrawExtra) -> DrawRecord {
+        self.extra = extra;
+        self
     }
 
     pub(crate) fn complete(&self) -> bool {

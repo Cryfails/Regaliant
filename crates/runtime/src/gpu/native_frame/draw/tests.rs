@@ -7137,6 +7137,199 @@ pub(in crate::gpu::native_frame) fn package_g_partial_color_coverage() {
 
     covpairs_layered_blend_requires_prior_validity_on_each_rendering_layer();
     colorload_plans_all_mrt_locations_before_admitting_a_pass();
+
+    // Padded intervals from the postprocessing trace. The fog case starts at
+    // slice 48; the R32 case spans the boundary between slices 0 and 1.
+    const EXTENT: (u32, u32) = (1280, 720);
+    let full = (0, 0, EXTENT.0, EXTENT.1);
+    for (base, previous, stride, old_layer, crosses_layer, shader_control) in [
+        (0x10cb4f0000u64, 0x10ca8f0000, 0x4_0000, 48, true, 0x50),
+        (0x10cc3f0000u64, 0x10cbb00000, 0xf0_0000, 0, true, 0x10),
+    ] {
+        assert_eq!((base - previous) / stride, old_layer);
+        assert_eq!(base + 0x78_0000 > previous + (old_layer + 1) * stride, crosses_layer);
+        let mut regs = regs_with(base);
+        set(&mut regs, 0x28C70, (12 << 2) | (7 << 8) | (1 << 18));
+        set(&mut regs, 0x28EC0, ((EXTENT.0 - 1) << 14) | (EXTENT.1 - 1));
+        set(&mut regs, 0x2880C, shader_control);
+        covpairs_scissor(&mut regs, full);
+        viewport(&mut regs, 1280.0, 720.0);
+        let run = |regs: &Regs, old| {
+            let mut rig = rig();
+            script_textured(&mut rig, 0x1000, 0x10_0100);
+            rig.imgs.start.push((base, hole::IMAGE_CONTENTS_UNPROVEN));
+            // The overlapping old resource is valid. It cannot load the new one.
+            rig.imgs.initialize_color(previous, old_layer as u32, None);
+            if let Some(rect) = old {
+                rig.imgs.initialize_color(base, 0, Some(rect));
+            }
+            let verdict = rig.auto(regs);
+            let load = rig.passes.borrow().first().and_then(|pass| pass.colors[0].map(|(_, load)| load));
+            (verdict, load)
+        };
+        let refused = (Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN), None);
+        if shader_control & 0x40 != 0 {
+            assert_eq!(run(&regs, None), refused);
+        }
+        // Control with a discard-free executable and its corresponding state.
+        set(&mut regs, 0x2880C, 0x10);
+        assert_eq!(run(&regs, None), (Verdict::Done, Some(ColorLoad::DontCare)));
+        let mut masked = regs.clone();
+        set(&mut masked, 0x28238, 7);
+        let mut blended = regs.clone();
+        blend_on(&mut blended);
+        let mut samples = regs.clone();
+        set(&mut samples, 0x28C38, 0xfffe_fffe);
+        set(&mut samples, 0x28C3C, 0xfffe_fffe);
+        for partial in [&masked, &blended, &samples] {
+            assert_eq!(run(partial, None), refused);
+            assert_eq!(run(partial, Some(full)), (Verdict::Done, Some(ColorLoad::Load)));
+        }
+        let patch = (10, 0, 1279, 720);
+        viewport(&mut blended, 1279.0, 720.0);
+        covpairs_scissor(&mut blended, (10, 0, 1280, 720));
+        assert_eq!(run(&blended, Some(patch)), (Verdict::Done, Some(ColorLoad::Load)));
+        assert_eq!(run(&blended, Some((10, 0, 1278, 720))), refused);
+    }
+}
+
+pub(in crate::gpu::native_frame) fn package_g_lighting_outputs() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut r = storing_rig(true);
+    let mut regs = regs_with(0x10bf900000);
+    set(&mut regs, 0x2880C, 1 << 12);
+    set(&mut regs, 0x28800, 1);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let mem = StageMem { arena: &r.arena, images: &r.imgs, sub: None, shaders: None };
+    let mut pair = r.lane.stages.prepare(&regs, &mem).unwrap();
+    let group = r.lane.group.as_mut().unwrap();
+    let pixel = pair.pixel.as_mut().unwrap();
+    let hdr = 0x10bf9000;
+    let half = 0x10d31c00;
+    let mask = 0x10d26800;
+    group.storage.clear();
+    pixel.resources = [hdr, half, mask].map(tsharp).into();
+    pixel.written = vec![true; 3];
+    pixel.read = vec![true, false, false];
+    for index in 0..3 {
+        let raw = pixel.storage_texture(index).unwrap();
+        group.storage.push(((raw, false), surface(u64::from(raw[0]) << 8,
+            vk::Format::R8_UNORM, vk::ImageAspectFlags::COLOR)));
+    }
+    let mut outputs = Vec::new();
+    let mut collect = |out, write, read| {
+        let ShaderStoreWrite::Image(read_view) = write else { panic!("expected an image") };
+        outputs.push((out, read_view.surface.base, reads::storage_load(read)));
+        Ok(())
+    };
+    shader_stores(group, &pair, false, &mut collect).unwrap();
+    assert_eq!(outputs, [
+        (10, u64::from(hdr) << 8, resource::Coverage::Whole),
+        (11, u64::from(half) << 8, resource::Coverage::None),
+        (12, u64::from(mask) << 8, resource::Coverage::None),
+    ]);
+    group.storage.pop();
+    assert_eq!(shader_stores(group, &pair, false, |_, _, _| Ok(())), Err(refusal::BINDING_MISMATCH));
+
+    let t = |last: u32| Tsharp::decode(&[half, 0, 0, (9 << 28) | (last << 16), 0, last << 4, 0, 0]);
+    for last in [3, 5] {
+        let mut view = t(last);
+        view.width = 128;
+        view.height = 128;
+        assert_eq!(reads::image_levels(&view, Some(ImageUses { reach: LevelReach::WHOLE, ..Default::default() })), (0, last));
+        assert_eq!(reads::image_levels(&view, None), (0, 0));
+    }
+}
+
+pub(in crate::gpu::native_frame) fn package_g_both_color_outputs() {
+    let area = (0, 0, 4, 4);
+    let bases = [0x10bf900000, 0x10c4590000];
+    let requests = std::array::from_fn::<_, 2, _>(|slot| Some(color_pass::Read {
+        surface: surface(bases[slot], [vk::Format::R16G16B16A16_SFLOAT, vk::Format::R8G8B8A8_UNORM][slot], vk::ImageAspectFlags::COLOR),
+        level: 0, layers: (0, 1), samples: 1,
+    }));
+    let mut state = EmitState::default();
+    state.colors[0].write_mask = vk::ColorComponentFlags::RGBA;
+    state.colors[1].write_mask = vk::ColorComponentFlags::RGBA;
+    let run = |locations: &[u32]| {
+        let mut r = rig();
+        let outputs = color_outputs(&state, Some(locations), 2);
+        for (slot, base) in bases.into_iter().enumerate() {
+            r.imgs.start.push((base, hole::IMAGE_CONTENTS_UNPROVEN));
+            if outputs & (1 << slot) != 0 {
+                r.imgs.initialize_color(base, 0, Some(area));
+            }
+        }
+        let io = Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes };
+        let mut cx = Ctx::replay(io, &mut r.imgs, &r.store, &mut r.unrun);
+        // Check independent consumers, as the compute reduction and temporal
+        // draw cannot infer RGBA8 from the existence of the HDR sibling.
+        requests.map(|read| color_pass::Plan::open::<false>(&mut cx, &mut BTreeSet::new(), &[read], &[None], area, area, None, None)
+            .map(|plan| plan.colors[0].unwrap().1))
+    };
+    assert_eq!(run(&[0, 1]), [Ok(ColorLoad::Load); 2]);
+    assert_eq!(run(&[0, u32::MAX]), [Ok(ColorLoad::Load), Err(refusal::COLOR_LOAD_UNPROVEN)]);
+    assert_eq!(run(&[u32::MAX, 1]), [Err(refusal::COLOR_LOAD_UNPROVEN), Ok(ColorLoad::Load)]);
+}
+
+pub(in crate::gpu::native_frame) fn package_g_positive_lookup() {
+    use resource::{Batch, Input, LookupResult, LookupTicket, LookupValidity, Operation, TableVersion, Timeline};
+    let consumer = Operation {
+        at: At { queue: u32::MAX, submit: 8, packet: 64, seq: 2 },
+        batch: Batch { timeline: Timeline::Queue(0), value: 3 },
+        recording: 5,
+        ordinal: 1,
+    };
+    let resolver = Operation { ordinal: 0, ..consumer };
+    let old = TableVersion { table: 2, generation: 3, owner: resolver };
+    let new = TableVersion { generation: 4, ..old };
+    let ticket = LookupTicket { consumer, resolver, generation: 29, required: 2, tables: Arc::from([old]) };
+    let mut result = LookupResult { ticket: ticket.clone(), validity: LookupValidity::Pending };
+    assert_eq!(draw_lookup_proof(consumer, 2, ticket.clone(), &result), Err("lookup_pending"));
+    result.validity = LookupValidity::Failed {
+        binding: 1,
+        dependency: Input { producer: resolver.at, bytes: GuestRange { base: 128, len: 16 }, op: Some(resolver), version: None },
+        why: "graphics_comparison_sampler_unresolved",
+    };
+    assert_eq!(draw_lookup_proof(consumer, 2, ticket.clone(), &result), Err("graphics_comparison_sampler_unresolved"));
+    result.validity = LookupValidity::Valid { resolved: 1 };
+    assert_eq!(draw_lookup_proof(consumer, 2, ticket.clone(), &result), Err("lookup_incomplete"));
+    result.validity = LookupValidity::Valid { resolved: 2 };
+    // Replacing the lookup must not change the version pinned by this consumer.
+    result.ticket.tables = Arc::from([new]);
+    assert_eq!(draw_lookup_proof(consumer, 2, ticket.clone(), &result), Err("lookup_stale_or_invalid"));
+    result.ticket.tables = Arc::from([old]);
+    assert_eq!(draw_lookup_proof(consumer, 3, ticket.clone(), &result), Err("lookup_incomplete"));
+    assert_eq!(draw_lookup_proof(Operation { recording: 6, ..consumer }, 2, ticket.clone(), &result), Err("lookup_wrong_consumer"));
+    assert_eq!(draw_lookup_proof(consumer, 2, ticket.clone(), &result), Ok(resource::BindingProof::Dynamic(ticket)));
+}
+
+pub(in crate::gpu::native_frame) fn package_g_alternative_controls() {
+    let mut regs = regs_with(0x10bf900000);
+    set(&mut regs, 0x28A94, 1);
+    set(&mut regs, 0x2840C, 0x12ff);
+    let wide = indexform::widen_if_needed(&regs, 1, 9, false, None).unwrap();
+    assert_eq!((wide.width, wide.out_elems(), wide.reset, wide.vertex_offset()), (1, 9, Some(0xff), 0));
+    assert_eq!(indexform::widen_if_needed(&regs, 1, 9, true, None), None);
+    set(&mut regs, 0x28A94, 3);
+    let wide = indexform::widen_if_needed(&regs, 1, 9, false, None).unwrap();
+    assert_eq!(wide.reset, None);
+
+    let mut state = EmitState::default();
+    state.colors[0].enable = true;
+    state.colors[0].write_mask = vk::ColorComponentFlags::RGBA;
+    state.colors[0].color = (vk::BlendFactor::SRC1_COLOR, vk::BlendFactor::ONE, vk::BlendOp::MIN);
+    state.colors[0].alpha = (vk::BlendFactor::SRC1_ALPHA, vk::BlendFactor::ONE, vk::BlendOp::ADD);
+    state.depth_write = true;
+    drop_inactive_dual_sources(&mut state);
+    assert_eq!(state.colors[0].color.0, vk::BlendFactor::ONE);
+    assert_eq!(state.colors[0].alpha.0, vk::BlendFactor::SRC1_ALPHA);
+    let mut selected = ColorSelect::of(&regs, 1);
+    assert_eq!(selected.mask(0), 15);
+    suppress_draw_color(&mut state, &mut selected);
+    assert_eq!(color_outputs(&state, None, 1), 0);
+    assert_eq!(selected.mask(0), 0);
+    assert!(state.depth_write);
 }
 
 pub(in crate::gpu::native_frame) fn package_g_accepted_without_draw() {
@@ -7146,6 +7339,7 @@ pub(in crate::gpu::native_frame) fn package_g_accepted_without_draw() {
     let mut r = rig();
     r.live_book = Some(seam::LiveBook::default());
     r.rec.no_draw = None;
+    *r.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
     let regs = regs_with(0x10d0980000);
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[0, 2], 1, false),
         Verdict::Skip("resource_write_claims_unavailable"));

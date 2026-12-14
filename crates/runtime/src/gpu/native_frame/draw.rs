@@ -944,7 +944,8 @@ fn attachment_locations_of(mask: u32, split: u8, classes: &[u8; 8], at: &[u32; 8
 fn form_need(p: &StageIo, tgt: &Targets, state: &EmitState, sel: ColorSelect) -> Result<Option<(u16, bool)>, &'static str> {
     let reads_second = |i: usize| {
         let b = &state.colors[i];
-        tgt.colors[i].is_some() && b.enable && [b.color.0, b.color.1, b.alpha.0, b.alpha.1].into_iter().any(super::drawstate::dual_source)
+        tgt.colors[i].is_some() && b.enable && !b.write_mask.is_empty()
+            && [b.color.0, b.color.1, b.alpha.0, b.alpha.1].into_iter().any(super::drawstate::dual_source)
     };
     let class_of = |slot: usize| -> Result<u32, &'static str> {
         let target = tgt.colors[slot].ok_or(refusal::MRT_CLASS_MISMATCH)?;
@@ -997,6 +998,36 @@ fn form_need(p: &StageIo, tgt: &Targets, state: &EmitState, sel: ColorSelect) ->
         }
     }
     Ok((classes != 0).then_some((classes, false)))
+}
+
+/// Vulkan still sees every factor in the pipeline state. Remove SRC1 only
+/// where its components cannot be read by the equation the draw issues.
+fn drop_inactive_dual_sources(state: &mut EmitState) {
+    use vk::{BlendFactor as F, BlendOp as O};
+    let remove = |factor: &mut F| {
+        if super::drawstate::dual_source(*factor) {
+            *factor = F::ONE;
+        }
+    };
+    for blend in state.colors.iter_mut().filter(|blend| blend.enable) {
+        let mask = blend.write_mask.as_raw();
+        if mask & 7 == 0 || matches!(blend.color.2, O::MIN | O::MAX) {
+            remove(&mut blend.color.0);
+            remove(&mut blend.color.1);
+        }
+        if mask & 8 == 0 || matches!(blend.alpha.2, O::MIN | O::MAX) {
+            remove(&mut blend.alpha.0);
+            remove(&mut blend.alpha.1);
+        }
+    }
+}
+
+fn suppress_draw_color(state: &mut EmitState, select: &mut ColorSelect) {
+    select.write_masks = 0;
+    for blend in &mut state.colors {
+        blend.enable = false;
+        blend.write_mask = vk::ColorComponentFlags::empty();
+    }
 }
 
 /// The output forms of the pixel stage a draw needs (`rdna::translate::psout`, `FormKey::out`): the per-pixel AA masks (`pastate::aa_masks`: a `SampleMask`
@@ -1325,6 +1356,15 @@ pub trait DrawDevice {
     #[allow(clippy::too_many_arguments)]
     fn resolve_loads(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: resolve::Stamp, _at: &At, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _uses: bool) -> Result<bool, &'static str> {
         Err(resolve::refusal::RESOLVER_UNAVAILABLE)
+    }
+
+    /// Retrieve the exact ticket and completed result for the resolver jobs
+    /// feeding this draw. A provider must pin those table versions and keep
+    /// the resolved binding block live through the consumer's retirement.
+    fn completed_draw_lookups(&mut self, _consumer: super::resource::Operation, _cb: vk::CommandBuffer, _jobs: &[Job])
+        -> Result<(super::resource::LookupTicket, super::resource::LookupResult), &'static str>
+    {
+        Err("gpu_lookup_validation_unavailable")
     }
 
     /// Records the resolve of jobs that read what the jobs of the same draw (recorded just before by `resolve_loads`) wrote: the open batch is ended, so they
@@ -5105,6 +5145,74 @@ struct DrawWriteInputs<'a> {
     facts: &'a DsFacts,
     pair: &'a StagePair,
     rasterizer_discard: bool,
+    color_outputs: u8,
+}
+
+fn color_outputs(state: &EmitState, locations: Option<&[u32]>, count: usize) -> u8 {
+    state.colors[..count].iter().enumerate().fold(0, |mask, (slot, color)| {
+        if !color.write_mask.is_empty() && locations.is_none_or(|map| map.get(slot).is_some_and(|&loc| loc != u32::MAX)) {
+            mask | (1 << slot)
+        } else {
+            mask
+        }
+    })
+}
+
+fn draw_lookup_proof(
+    consumer: super::resource::Operation, required: usize,
+    ticket: super::resource::LookupTicket, result: &super::resource::LookupResult,
+) -> Result<super::resource::BindingProof, &'static str> {
+    use super::resource::BindingProof;
+    if usize::try_from(ticket.required).ok() != Some(required) {
+        return Err("lookup_incomplete");
+    }
+    let proof = BindingProof::Dynamic(ticket);
+    proof.permit(Some(result))?.check(consumer)?;
+    Ok(proof)
+}
+
+enum ShaderStoreWrite {
+    Image(color_pass::Read),
+    Buffer(GuestRange, BufRef),
+}
+
+fn shader_stores(
+    group: &Group, pair: &StagePair, rasterizer_discard: bool,
+    mut visit: impl FnMut(u32, ShaderStoreWrite, bool) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let stages = [Some(&pair.vertex), pair.pixel.as_ref().filter(|_| !rasterizer_discard)];
+    let mut output = 10u32;
+    for io in stages.into_iter().flatten() {
+        for (index, _) in io.written.iter().enumerate().filter(|&(_, wrote)| *wrote) {
+            let destination = match io.resources.get(index) {
+                Some(Resolved::Image(_)) => {
+                    let raw = io.storage_texture(index)?;
+                    let (_, surface) = group.storage.iter().find(|(key, _)| *key == (raw, io.image_uses_of(index).array_form))
+                        .ok_or(refusal::BINDING_MISMATCH)?;
+                    (!surface.is_null()).then(|| ShaderStoreWrite::Image(color_pass::Read {
+                        surface: *surface, level: reads::image_levels(&Tsharp::decode(&raw), None).0,
+                        layers: super::images::texture_layers(&raw), samples: 1,
+                    }))
+                }
+                Some(Resolved::Buffer(_) | Resolved::Global(..)) => {
+                    let (bytes, _, _) = io.buffer(index)?;
+                    if bytes.len == 0 {
+                        None
+                    } else {
+                        let &(_, buffer) = group.buffers.iter().find(|(key, _)| *key == (bytes.base, bytes.len))
+                            .ok_or(refusal::BINDING_MISMATCH)?;
+                        (!is_null_buffer(&buffer)).then_some(ShaderStoreWrite::Buffer(bytes, buffer))
+                    }
+                }
+                _ => return Err("draw_storage_destination_unproven"),
+            };
+            if let Some(destination) = destination {
+                visit(output, destination, io.is_read(index))?;
+            }
+            output = output.checked_add(1).ok_or("draw_write_outputs_overflow")?;
+        }
+    }
+    Ok(())
 }
 
 fn reserve_draw_writes(
@@ -5113,7 +5221,7 @@ fn reserve_draw_writes(
 ) -> Result<(), &'static str> {
     use super::{images::Must, resource::{Content, Coverage, Region, Resource, WriteDeclaration}};
 
-    let DrawWriteInputs { scissor, select, facts, pair, rasterizer_discard } = inputs;
+    let DrawWriteInputs { scissor, select, facts, pair, rasterizer_discard, color_outputs } = inputs;
     if end.is_some_and(|end| end.rgb_image.is_some()) {
         return Ok(());
     }
@@ -5124,7 +5232,7 @@ fn reserve_draw_writes(
         let layers = targets.layered.unwrap_or(1);
         for (slot, surface) in group.colors.iter().copied().enumerate() {
             let (Some(surface), Some(target)) = (surface, targets.colors[slot]) else { continue };
-            if !color_enabled(select.mask(slot), target.swz, &surface) {
+            if color_outputs & (1 << slot) == 0 || !color_enabled(select.mask(slot), target.swz, &surface) {
                 continue;
             }
             let read = color_pass::Read { surface, level: target.mip, layers: (target.first_layer(), target.layers_of(layers)), samples: targets.raster.samples };
@@ -5143,39 +5251,20 @@ fn reserve_draw_writes(
             }
         }
     }
-    // Static shader outputs can point outside the raster reach. Unlike an
-    // attachment overwrite, a bound storage descriptor proves no initialized texels.
-    let stages = [Some(&pair.vertex), pair.pixel.as_ref().filter(|_| !rasterizer_discard)];
-    let mut output = 10u32;
-    for io in stages.into_iter().flatten() {
-        for (index, _) in io.written.iter().enumerate().filter(|&(_, wrote)| *wrote) {
-            match io.resources.get(index) {
-                Some(Resolved::Image(t)) => {
-                    let (_, surface) = group.storage.iter().find(|(key, _)| *key == (t.raw, io.image_uses_of(index).array_form))
-                        .ok_or(refusal::BINDING_MISMATCH)?;
-                    if !surface.is_null() {
-                        let read = color_pass::Read { surface: *surface, level: super::images::view_base_level(t),
-                            layers: super::images::texture_layers(&t.raw), samples: 1 };
-                        writes.image(cx, cb, op, output, Use::Write, read, None, Must::Nothing, Content::Native)?;
-                    }
-                }
-                Some(Resolved::Buffer(_) | Resolved::Global(..)) => {
-                    let (bytes, _, _) = io.buffer(index)?;
-                    if bytes.len != 0 {
-                        let &(_, buffer) = group.buffers.iter().find(|(key, _)| *key == (bytes.base, bytes.len))
-                            .ok_or(refusal::BINDING_MISMATCH)?;
-                        let region = Region { resource: Resource::Buffer(buffer), bytes, rect: None, z: None, samples: None };
-                        let load = if io.is_read(index) { Coverage::Whole } else { Coverage::None };
-                        writes.reserve(cx, cb, WriteDeclaration { op, output, usage: Use::Write,
-                            reach: region, load, overwrite: Coverage::None }, Content::Plain)?;
-                    }
-                }
-                _ => return Err("draw_storage_destination_unproven"),
+    // Shader writes are independent of the raster rectangle. Reserve every
+    // bound destination and preserve its actual old-contents dependency.
+    shader_stores(group, pair, rasterizer_discard, |output, destination, read_old| {
+        match destination {
+            ShaderStoreWrite::Image(read) => {
+                writes.image_access(cx, cb, op, output, Use::Write, read, None, Must::Nothing, Content::Native, read_old)
             }
-            output = output.checked_add(1).ok_or("draw_write_outputs_overflow")?;
+            ShaderStoreWrite::Buffer(bytes, buffer) => {
+                let region = Region { resource: Resource::Buffer(buffer), bytes, rect: None, z: None, samples: None };
+                writes.reserve(cx, cb, WriteDeclaration { op, output, usage: Use::Write,
+                    reach: region, load: reads::storage_load(read_old), overwrite: Coverage::None }, Content::Plain)
+            }
         }
-    }
-    Ok(())
+    })
 }
 
 /// A guest range and where it lies on the device.
@@ -5221,9 +5310,7 @@ struct MeshLaunch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Recorded {
     EmptyScissor(super::images::CoverRect),
-    Drawn,
-    /// One draw call for each face (`drawstate::faces_differ`).
-    Split,
+    Drawn { split: bool, color_suppressed: bool },
 }
 
 /// What one draw issues, with its ranges already placed.
@@ -7493,9 +7580,7 @@ fn bound_unrun_findings<const OBSERVE: bool>(
                         // not prove them.
                         // Only the levels a fetch through the stage's samplers can reach (`LevelReach`).
                         let res = match *item { Item::Image { res, .. } | Item::ImageTable { res, .. } => res, _ => unreachable!() };
-                        let reach = io.image_uses_of(res).reach;
-                        let view = super::images::view_range(&d);
-                        let (lo, hi) = reach.levels(view.0, view.1, d.min_lod);
+                        let (lo, hi) = reads::image_levels(&d, Some(io.image_uses_of(res)));
                         cx.images.log_read(d.base, &|| {
                             let mut smps: Vec<[u32; 4]> = Vec::new();
                             for u in io.sample_uses.iter().filter(|u| u.0 == res) {
@@ -7540,7 +7625,7 @@ fn bound_unrun_findings<const OBSERVE: bool>(
                         Err(e) => return (out, Some(e)),
                     };
                     let d = Tsharp::decode(&t);
-                    if let Some((name, _level, refused)) = texture_writer_contents::<OBSERVE>(cx.images, d.base, (super::images::view_base_level(&d), super::images::view_base_level(&d)), super::images::texture_layers(&t), 1, shadow.as_deref_mut()) {
+                    if let Some((name, _level, refused)) = texture_writer_contents::<OBSERVE>(cx.images, d.base, reads::image_levels(&d, None), super::images::texture_layers(&t), 1, shadow.as_deref_mut()) {
                         if !all {
                             alias_draw::failed(unrun, name, "storage_contents", 0, Some(t), None);
                             super::live::trace_texture(name, "storage_contents", &t, Some(_level), None);
@@ -8582,7 +8667,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let payload = required_packet_words::<OBSERVE>(c, shadow.as_deref_mut());
         let Some(&[max_size, offset, count, initiator]) = payload else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
         vgt::initiator(initiator, 0)?;
-        let (ty, width) = index_type_of(regs, || self.dev.caps().index_uint8)?;
+        let index8 = self.dev.caps().index_uint8;
+        let (ty, width) = index_type_of(regs, || index8 || self.publish_writes)?;
         if !range_offset_aligned(c.index_base, width) {
             return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
         }
@@ -8594,6 +8680,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         restart_index_ok(regs, width)?;
         let Some(rewrite) = indexform::plan(regs, width, count, W::ENABLED)? else { return Ok(None) };
+        let rewrite = indexform::widen_if_needed(regs, width, count, index8, rewrite);
         let base = index_start(c.index_base, offset, width).ok_or(hole::ARENA_GAP)?;
         let range = GuestRange { base, len: u64::from(count) * width };
         self.serve_images(cx, range)?;
@@ -8611,7 +8698,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let payload = required_packet_words::<OBSERVE>(c, shadow.as_deref_mut());
         let Some(&[max_size, lo, hi, count, initiator]) = payload else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
         vgt::initiator(initiator, 0)?;
-        let (ty, width) = index_type_of(regs, || self.dev.caps().index_uint8)?;
+        let index8 = self.dev.caps().index_uint8;
+        let (ty, width) = index_type_of(regs, || index8 || self.publish_writes)?;
         let base = u64::from(lo) | (u64::from(hi) << 32);
         if !range_offset_aligned(base, width) {
             return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
@@ -8624,6 +8712,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         restart_index_ok(regs, width)?;
         let Some(rewrite) = indexform::plan(regs, width, count, W::ENABLED)? else { return Ok(None) };
+        let rewrite = indexform::widen_if_needed(regs, width, count, index8, rewrite);
         let range = GuestRange { base, len: u64::from(count) * width };
         self.serve_images(cx, range)?;
         let index = place::<OBSERVE>(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit), shadow.as_deref_mut())?;
@@ -8735,7 +8824,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let mut ty = vk::IndexType::UINT16;
         let mut rewrite = None;
         if indexed {
-            (ty, width) = index_type_of(regs, || caps.index_uint8)?;
+            (ty, width) = index_type_of(regs, || caps.index_uint8 || self.publish_writes)?;
             if !range_offset_aligned(c.index_base, width) {
                 return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
             }
@@ -9735,7 +9824,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 }
                 // The depth bias of the two faces, when Vulkan's one state is the front face's (`drawstate::depth_bias`): not a hole
                 // when the draw was made once for each face (`Recorded::Split`).
-                if recorded != Recorded::Split && super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.and_then(|d| d.bias_format())).is_ok_and(|b| b.2) {
+                if matches!(recorded, Recorded::Drawn { color_suppressed: true, .. }) {
+                    notes.push(super::drawstate::refusal::BLEND_DUAL_NO_SECOND_EXPORT);
+                }
+                if !matches!(recorded, Recorded::Drawn { split: true, .. }) && super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.and_then(|d| d.bias_format())).is_ok_and(|b| b.2) {
                     notes.push(super::drawstate::refusal::DEPTH_BIAS_FACES);
                 }
                 // The colour write conversion bits against the card's own Vulkan conversion (`targets::conversion_holes`): drawn, with the named hole.
@@ -9929,7 +10021,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     #[cfg_attr(not(feature = "loop-watchdog"), allow(unused_variables))]
     fn draw_checked<const OBSERVE: bool, const WHAT_IF: bool>(
         &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey, tgt: &Targets, facts: &DsFacts,
-        sel: ColorSelect, issue: &Issue, pops: targets::PopsForm, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch,
+        mut sel: ColorSelect, issue: &Issue, pops: targets::PopsForm, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch,
     ) -> Result<Recorded, &'static str> {
         // The recorder's write epoch before this command declares anything: a batch of resolves is joined only if nothing wrote
         // memory since its last command (`resolve::Resolver::joins`).
@@ -9953,7 +10045,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // face, when no order of their fragments can show (`drawstate::faces_commute`, and stages that write nothing); else the
         // one draw with the front face's state and its named hole (the polygon types: the refusal).
         let face_input = (regs, tgt, facts, sel, issue.indexed(), pair);
-        let (state, back) = if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
+        let (mut state, mut back) = if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
             visit.with_target_evaluation(
                 survey_seal::STATE_DECODED, "observed", "decoded_targets",
                 rdna::seal::Provenance::Exact { facts: "native target state and the draw's proved fixed-function registers" },
@@ -9964,6 +10056,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         } else {
             take_draw_face_state::<_, false>(&mut rdna::seal::Evaluation::off(), face_input, None)
         }?;
+        drop_inactive_dual_sources(&mut state);
+        if let Some(back) = &mut back {
+            drop_inactive_dual_sources(back);
+        }
         let scissors_empty = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut()
             .and_then(|visit| visit.exact_guard_evaluation("draw.state.scissors", 0, None))
         {
@@ -10034,7 +10130,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // A depth or stencil copy draw has none: its form is the copy form below, made of the stored program (`dbcopy::form`; a second form would build a vertex or
         // generated stage the copy never binds, inside the same budget).
         let formed: Arc<GraphicsProgram>;
-        let second = if pair.copy { None } else { self.second_form::<OBSERVE>(cx, pair, program, key, tgt, facts, &state, sel, at, regs, shadow.as_deref_mut())? };
+        let original_color = sel;
+        let mut color_suppressed = false;
+        let second = if pair.copy { None } else {
+            match self.second_form::<OBSERVE>(cx, pair, program, key, tgt, facts, &state, sel, at, regs, shadow.as_deref_mut()) {
+                Err(super::drawstate::refusal::BLEND_DUAL_NO_SECOND_EXPORT) if self.publish_writes => {
+                    color_suppressed = true;
+                    suppress_draw_color(&mut state, &mut sel);
+                    if let Some(back) = &mut back {
+                        suppress_draw_color(back, &mut sel);
+                    }
+                    self.second_form::<OBSERVE>(cx, pair, program, key, tgt, facts, &state, sel, at, regs, shadow.as_deref_mut())?
+                }
+                other => other?,
+            }
+        };
         let program: &Arc<GraphicsProgram> = match second {
             Some(f) => {
                 if OBSERVE && let Some(visit) = &mut shadow {
@@ -10115,6 +10225,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         program_bindings::<OBSERVE>(program, ProgramBinding::Pixel(pair), shadow.as_deref_mut())?;
         // One more job for an indirect draw: the args job that copies its records into the engine's indirect ring.
         let job_count = resolver_jobs(pair, issue, c.regs)?;
+        let binding_jobs = if self.publish_writes {
+            pair.vertex.resolver_job_count()? + pair.pixel.as_ref().map_or(Ok(0), StageIo::resolver_job_count)?
+        } else {
+            0
+        };
         let jobs_fit = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut()
             .and_then(|visit| visit.exact_guard_evaluation("draw.program.resolver_capacity", 0, None))
         {
@@ -11198,6 +11313,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let mut diagnostic_args = None;
         // The records of an indirect draw whose index range is the scanning form's (`indexform::ScanRecords`).
         let mut scan_records: Option<indexform::ScanRecords> = None;
+        let stage_job_count = jobs.len();
         if let Issue::Indirect { indexed, args, count, stride, index, start_loc, count_word, .. } = issue {
             let slotted = indirect_slot(pair, *start_loc)?;
             let record = record_bytes(*indexed);
@@ -11465,6 +11581,18 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 resolve::note_proofs::<OBSERVE>(cx, at, &jobs, evidence.as_deref());
             }
         }
+        // Binding results must cover every stage job. Index and argument
+        // conversion jobs do not resolve a shader binding.
+        let lookup = if binding_jobs == 0 {
+            None
+        } else {
+            if binding_jobs != stage_job_count {
+                return Err(refusal::STORE_BINDINGS_DIFFER);
+            }
+            let consumer = cx.io.rec.write_claims()?.operation(*at, 1)?;
+            let (ticket, result) = self.dev.completed_draw_lookups(consumer, cb, &jobs[..stage_job_count])?;
+            Some((draw_lookup_proof(consumer, binding_jobs, ticket, &result)?, result))
+        };
         // A tessellation chunk: the hull pass and its barriers come first, outside a rendering instance (`tess_pre`); the chunk's draw is then recorded below as any
         // draw is, with its own bind, state, push block and patch draw. Two faces would run the hull passes twice: refused by name.
         if tess && (back.is_some() || !program.bindless) {
@@ -11502,6 +11630,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 group.rec = recording;
             }
         }
+        let color_outputs = color_outputs(&state, locations.as_deref(), tgt.color_count());
         let old = self.last.as_ref().filter(|(lcb, _)| *lcb == cb).map(|(_, s)| s);
         let had_state = old.is_some();
         // All pieces use the same feedback state. When depth is redirected to scratch,
@@ -11659,10 +11788,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             self.scratch_attach(run);
         }
         // The attachment plan is applied after the fallible draw bindings.
-        let static_writes = self.publish_writes && !cx.unrun.tainted_now() && job_count == 0 && !tess
+        let track_writes = self.publish_writes && !cx.unrun.tainted_now() && !tess
             && scratch_run.is_none()
             && [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().all(|stage| stage.unbounded_store.is_none());
-        let write_inputs = static_writes.then_some(DrawWriteInputs { scissor, select: sel, facts, pair, rasterizer_discard });
+        if let Some((proof, _)) = &lookup {
+            if !track_writes {
+                return Err("draw_lookup_outputs_unproven");
+            }
+            self.draw_writes.set_bindings(proof.clone());
+        }
+        let write_inputs = track_writes.then_some(DrawWriteInputs { scissor, select: sel, facts, pair, rasterizer_discard, color_outputs });
         if self.group.as_ref().is_some_and(|g| !g.rendering) {
             let direct = !split && !tess && mesh.is_none() && program.geometry.is_none()
                 && locations.as_deref().is_none_or(|map| map.iter().copied().eq(0..tgt.color_count() as u32))
@@ -11681,8 +11816,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let overwrite = if !publish_cover && matches!(pair.vertex.cover, StageCover::Deferred) {
                 color_cover::Overwrite::NONE
             } else { overwrite };
-            self.open_group::<OBSERVE>(cx, *at, open_area, overwrite, rgb && direct, publish_cover, write_inputs,
-                evidence.as_deref_mut(), shadow.as_deref_mut(), trace.as_mut())?;
+            if let Err(why) = self.open_group::<OBSERVE>(cx, *at, open_area, overwrite, rgb && direct, publish_cover, write_inputs,
+                evidence.as_deref_mut(), shadow.as_deref_mut(), trace.as_mut())
+            {
+                self.draw_writes.cancel(cx.io.rec);
+                return Err(why);
+            }
         } else if let Some(inputs) = write_inputs {
             let group = self.group.as_ref().expect("a group is open");
             if let Err(why) = reserve_draw_writes(&mut self.draw_writes, cx, group, *at, group.area, group.color_end.as_deref(), inputs) {
@@ -11734,7 +11873,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 overlay_trace::draw(self.group.as_ref(), Some(state), *at, cb, call);
             }
         } else {
-            self.record_draw::<WHAT_IF>(cb, c, issue, first, launch, indirect_at,
+            self.record_draw::<WHAT_IF>(cb, c, issue, first, launch, indirect_at, index,
                 table_recording.as_mut(), shadow.as_deref_mut(), *at);
             // Once per emitted packet. Split faces and pieces share these records.
             if C::ENABLED && launch.is_none() && let Some(trace) = &mut self.indirect_trace
@@ -11756,7 +11895,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             back.fsr.htile = back.fsr.htile && self.group.as_ref().is_some_and(|g| g.vrs.is_some());
             self.dev.set_state(cb, Some(&front), &back);
             self.last = Some((cb, back));
-            self.record_draw::<WHAT_IF>(cb, c, issue, first, launch, indirect_at,
+            self.record_draw::<WHAT_IF>(cb, c, issue, first, launch, indirect_at, index,
                 table_recording.as_mut(), shadow.as_deref_mut(), *at);
         }
         // The other pieces of a draw cut by a plane's PRT fault behaviour: the same command again over each piece's pixels (and, where a plane's test is
@@ -11768,12 +11907,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 let (_, last) = self.last.take().expect("the last piece's state was just set");
                 self.dev.set_state(cb, Some(&last), &next);
                 self.last = Some((cb, next));
-                self.record_draw::<WHAT_IF>(cb, c, issue, first, launch, indirect_at,
+                self.record_draw::<WHAT_IF>(cb, c, issue, first, launch, indirect_at, index,
                     table_recording.as_mut(), shadow.as_deref_mut(), *at);
             }
         }
-        if static_writes {
-            self.draw_writes.finish(cx, cb)?;
+        if track_writes {
+            self.draw_writes.finish_checked(cx, cb, lookup.as_ref().map(|(_, result)| result))?;
         }
         let group = self.group.as_mut().expect("a group is open");
         if let (Some(draw), Some(surface)) = (group.depth_draw, group.depth) {
@@ -11811,6 +11950,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         if let Some(end) = group.color_end.as_ref().filter(|_| !rasterizer_discard && !cx.unrun.tainted_now()) {
             let writes: [Option<color_pass::Read>; 8] = std::array::from_fn(|i| {
+                if color_outputs & (1 << i) == 0 {
+                    return None;
+                }
                 let surface = group.colors.get(i).copied().flatten().filter(|s| color_enabled(sel.mask(i), tgt.colors[i].map_or(0, |t| t.swz), s))?;
                 let target = tgt.colors[i]?;
                 Some(color_pass::Read { surface, level: target.mip, layers: (target.first_layer(), target.layers_of(tgt.layered.unwrap_or(1))), samples: tgt.raster.samples })
@@ -11866,21 +12008,41 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
             mark_cover(&mut *cx.images, d.base, level, layers, cover, Some(aspects));
         }
-        for item in &p_items {
-            if let Item::StorageImage { res, .. } = *item {
-                if let Some(io) = pair.pixel.as_ref() {
+        // The compatibility ledger uses the same destinations as the
+        // receipt path. Update it after recording, for either stage.
+        if track_writes {
+            shader_stores(group, pair, rasterizer_discard, |_, destination, _| {
+                match destination {
+                    ShaderStoreWrite::Image(read) => cx.images.mark_written_cover(read.surface.base, read.level, read.level, read.layers, super::images::Must::Nothing),
+                    ShaderStoreWrite::Buffer(bytes, _) => cx.images.memory_written(bytes),
+                }
+                Ok(())
+            })?;
+        } else {
+            for item in &p_items {
+                if let Item::StorageImage { res, .. } = *item
+                    && let Some(io) = pair.pixel.as_ref().filter(|_| !rasterizer_discard)
+                {
                     let t = io.storage_texture(res)?;
                     if let Some((_, s)) = group.storage.iter().find(|(k, _)| *k == (t, io.image_uses_of(res).array_form)).filter(|(_, s)| !s.is_null()) {
-                        let level = super::images::view_base_level(&Tsharp::decode(&t));
+                        let level = reads::image_levels(&Tsharp::decode(&t), None).0;
                         cx.images.mark_written_cover(s.base, level, level, super::images::texture_layers(&t), super::images::Must::Nothing);
                     }
                 }
             }
         }
         let diagnostic_area = group.color_diagnostic.then_some(group.area);
+        if color_suppressed {
+            for (slot, target) in tgt.colors.iter().enumerate() {
+                let Some(target) = target.filter(|_| original_color.mask(slot) != 0) else { continue };
+                let layers = (target.first_layer(), target.layers_of(tgt.layered.unwrap_or(1)));
+                cx.images.unrun_target_write(regs, Some(slot as u32));
+                cx.images.refuse_color_area(target.base, target.mip, layers, rect_to_taint(scissor));
+            }
+        }
         // No second draw can blend against, or otherwise observe, the
         // discarded lane. The next rendering instance must prove its LOAD.
-        if group.color_end.as_ref().is_some_and(|end| end.rgb_image.is_some()) {
+        if color_suppressed || group.color_end.as_ref().is_some_and(|end| end.rgb_image.is_some()) {
             self.end_group();
         }
         if ranged {
@@ -11910,7 +12072,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         if let Some(run) = scratch_run {
             self.scratch_end(cx, run)?;
         }
-        Ok(if split { Recorded::Split } else { Recorded::Drawn })
+        Ok(Recorded::Drawn { split, color_suppressed })
     }
 
     /// The geometry set's launch (`rdna::translate::meshgs`): the group size P from the draw's subgroup registers (`vgt_gs::prims_per_group`), the
@@ -11973,7 +12135,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     }
 
     fn record_draw<const WHAT_IF: bool>(&mut self, cb: vk::CommandBuffer, c: &CommandCtx<'_>, issue: &Issue,
-        first: u32, mesh: Option<(u32, u32)>, indirect_at: Option<(vk::Buffer, u64, u64)>, mut table: Option<&mut GraphicsTableRecording>,
+        first: u32, mesh: Option<(u32, u32)>, indirect_at: Option<(vk::Buffer, u64, u64)>,
+        index: Option<(BufRef, vk::IndexType)>, mut table: Option<&mut GraphicsTableRecording>,
         mut visit: Option<&mut DrawVisit<'_>>, packet: At,
     ) {
         let state = self.last.as_ref().map(|(_, state)| state);
@@ -11988,9 +12151,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         let limit = indexed_batch_limit(&*self.dev, issue);
         let closes = !WHAT_IF && loop_closes(issue, c.regs);
-        if closes && let Issue::Indirect { index: Some((ty, p)), .. } = issue {
-            // The strip over the record's range reads the game's index buffer; the closing lines before it bound their own indices.
-            let bind = (p.buf, *ty);
+        if closes && let Some(bind) = index {
+            // A closing draw binds its own pairs. Restore the main draw's
+            // actual binding on the next piece, including a widened stream.
             let g = self.group.as_mut().expect("a group is open");
             if g.index != Some(bind) {
                 g.index = Some(bind);
@@ -12417,7 +12580,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     UseKey::Buffer { base, len, write } => {
                         if let Some((_, b)) = g.buffers.iter().find(|(k, _)| *k == (base, len)).filter(|(_, b)| !is_null_buffer(b)) {
                             cx.io.rec.buffer_use(*b, if write { Use::Write } else { Use::Read });
-                            if write {
+                            if write && !self.publish_writes {
                                 cx.images.memory_written(GuestRange { base, len });
                             }
                         }
@@ -12698,7 +12861,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
     }
 
-    fn open_group<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, at: At, area: super::images::CoverRect, overwrite: color_cover::Overwrite, rgb: bool, publish_cover: bool,
+    fn open_group<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, at: At, area: super::images::CoverRect, mut overwrite: color_cover::Overwrite, rgb: bool, publish_cover: bool,
         write_inputs: Option<DrawWriteInputs<'_>>,
         evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, mut trace: Option<&mut color_pass::OpeningTrace<'_>>) -> Result<(), &'static str> {
         let g = self.group.as_mut().expect("a group is prepared");
@@ -12711,6 +12874,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let target = tgt.colors[i]?;
             Some(color_pass::Read { surface, level: target.mip, layers: (target.first_layer(), target.layers_of(layers)), samples: tgt.raster.samples })
         });
+        let retain_cover = publish_cover && g.depth.is_none() && g.storage.is_empty() && g.shared.is_empty() && g.feedback.is_empty();
+        if self.publish_writes && overwrite.slots != 0 {
+            let outputs = write_inputs.filter(|_| retain_cover).map_or(0, |inputs| inputs.color_outputs);
+            overwrite.slots &= outputs;
+            for slot in 0..g.colors.len() {
+                if overwrite.has(slot) && !color_pass::representable_cover(&reads[..g.colors.len()], tgt, slot, area) {
+                    overwrite.slots &= !(1 << slot);
+                }
+            }
+        }
         let preferred = if g.depth.is_none() && g.colors.iter().any(Option::is_some) {
             tgt.area().map_or(area, |(w, h)| (0, 0, w, h))
         } else {
@@ -12738,7 +12911,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let end = reads.iter().any(Option::is_some).then(|| {
             let mut end = color_pass::End::new(at, g.rec);
             end.rgb_image = rgb_target.map(|r| r.surface.image);
-            if publish_cover && g.depth.is_none() && g.storage.is_empty() && g.shared.is_empty() && g.feedback.is_empty() {
+            if retain_cover {
                 end.retain_opening_covers(&reads[..g.colors.len()], tgt, &plan, overwrite);
             }
             Arc::new(end)

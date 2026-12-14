@@ -340,6 +340,23 @@ pub(super) fn plan_indirect(regs: &Regs, width: u64, elems: u32, records: u32, w
     }
 }
 
+/// Reuse the ordered GPU index conversion when the source is UINT8 and
+/// Vulkan only accepts wider indices. Existing loop/rectangle plans already
+/// convert the data. Otherwise keep ordinals and translate the restart value.
+pub(super) fn widen_if_needed(
+    regs: &Regs, width: u64, elems: u32, index8: bool, existing: Option<IndexRewrite>,
+) -> Option<IndexRewrite> {
+    if existing.is_some() || width != 1 || elems == 0 || index8 {
+        return existing;
+    }
+    use super::super::drawstate as ds;
+    let enable = targets::ctx(regs, 0x28A94);
+    let word = targets::ctx(regs, 0x2840C);
+    let restart = (ds::restart_mode(enable, word, width) != ds::Restart::Off)
+        .then(|| compare_value(enable, word, width));
+    Some(IndexRewrite::parallel(elems, width, restart, false, 0))
+}
+
 /// The plan of a line loop's generated indices (DRAW_INDEX_AUTO of type 18) of `vertices` vertices: `None` for fewer than two (nothing is drawn).
 pub(super) fn auto_plan(vertices: u32, what_if: bool) -> Result<Option<IndexRewrite>, &'static str> {
     if vertices < 2 {

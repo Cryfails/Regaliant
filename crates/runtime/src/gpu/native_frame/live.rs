@@ -5731,6 +5731,10 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.display_source(base)
     }
 
+    fn display_region(&self, surface: Surface) -> Result<super::resource::Region, &'static str> {
+        self.shared.lock_images().0.display_region(surface)
+    }
+
     fn held(&self, base: u64) -> Option<Surface> {
         self.shared.lock_images().0.held(base)
     }

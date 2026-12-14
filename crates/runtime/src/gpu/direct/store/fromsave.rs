@@ -286,7 +286,7 @@ fn stage_record(stage: &Stage, program_lo: u32, header_of: HeaderRecords, draw_v
 
 use crate::gpu::native_frame::stagedecode::{
     native_ps_input_control_valid, pixel_fp16, pixel_input_dup_inert, pixel_input_passthrough, pixel_input_total, pixel_primitive_input_count,
-    primitive_export_count, primitive_input_default, PRIM_INTERP_CONTROL_UNRECORDED, PRIM_INTERP_PRODUCER_UNSUPPORTED,
+    pixel_input_valid_inert, primitive_export_count, primitive_input_default, PRIM_INTERP_CONTROL_UNRECORDED, PRIM_INTERP_PRODUCER_UNSUPPORTED,
     PS_INPUT_CNTL_NO_EFFECT, PS_IN_CONTROL_COUNT, PS_IN_CONTROL_NO_EFFECT, PS_PRIMITIVE_INPUT_COUNT_MASK, PS_VERTEX_INPUT_COUNT_MASK,
 };
 /// Context register dword indices from 0x28000.
@@ -303,11 +303,9 @@ const PA_CL_VS_OUT_CNTL_PAIR: u32 = 0x207;
 /// what the PC way computes, `rdna::translate` widens a half exactly and interpolates in f32). Kept: for a 16-bit input (FP16_INTERP_MODE) the whole second-attribute
 /// block, which names its second half, and ROTATE_PC_PTR of a passthrough input (the strict vertex order).
 fn record_control(raw: u32) -> u32 {
-    let mut inert = PS_INPUT_CNTL_NO_EFFECT | pixel_input_dup_inert(raw);
+    let mut inert = PS_INPUT_CNTL_NO_EFFECT | pixel_input_dup_inert(raw) | pixel_input_valid_inert(raw);
     if pixel_fp16(raw) != 0 {
         inert &= !(0xf << 20);
-    } else {
-        inert |= 3 << 24;
     }
     if pixel_input_passthrough(raw) != 0 {
         inert &= !(1 << 11);
@@ -315,22 +313,20 @@ fn record_control(raw: u32) -> u32 {
     raw & !inert
 }
 
-/// Whether a record can hold the word `reg` (`record_control` of a register): a word the decode makes a form of (`native_ps_input_control_valid`: the FP16 forms
-/// need ATTR0_VALID and go with no passthrough or wrapped channel, since no source gives that combination a meaning), with the fields a record carries.
-/// A per-vertex record (`primitive`: the draw has per-primitive inputs) takes the decode's validity alone; the others also name the fields they carry, so a
-/// wrapped channel (CYL_WRAP, bits 13 to 16) and a point sprite word (PT_SPRITE_TEX, bit 17) stay refused (`ps_input_control_bits`): their words need the draw's
-/// primitive type and the per-vertex route, which a pair record does not hold. OFFSET 0x20 with FLAT_SHADE and a DEFAULT_VAL of 1 to 3 is the constant of
-/// that DEFAULT_VAL (L13g): RADV writes `OFFSET(0x20) | DEFAULT_VAL(v)` for an input whose slot is a constant and `FLAT_SHADE` on top of it for a flat input
-/// (`radv_precompute_vgt_ps_inputs`, `radv_ps_input_type_bits`), and radeonsi reads OFFSET 0x20 as the default form before it reads FLAT_SHADE
-/// (`si_emit_spi_map`); so the check reads it as the constant (FLAT_SHADE of a constant changes nothing). The record keeps the word as it is.
+/// Whether a record can hold the word `reg` (`record_control` of a register): a word the decode makes a form of (`native_ps_input_control_valid`: every
+/// combination of FP16_INTERP_MODE, ATTR0_VALID and ATTR1_VALID, the 16-bit form beside the passthrough form or a CYL_WRAP channel, OFFSET 0x20 with FLAT_SHADE and a
+/// DEFAULT_VAL of 1 to 3 as the DEFAULT_VAL constant; DUP with the 16-bit form and the reserved bits 6, 7, 12 and 26 to 31 are the words no source defines),
+/// with the fields a record carries. The record carries a wrapped channel (CYL_WRAP, bits 13 to 16) and a point sprite word (PT_SPRITE_TEX, bit 17, and
+/// PT_SPRITE_TEX_ATTR1 of a 16-bit input) as the word: the stage's own spec words (`PsWords::cyl_wrap`, `PsWords::sprite`) come from the draw that made the
+/// record (`StageView::spec`), which refused the draw by name when the primitive was not a point list or the sprite state was off
+/// (`stagedecode::pixel_sprites`), and a device without per-vertex values refuses the wrapped channel in the translation (`cyl_wrap_unoffered`). A per-vertex
+/// record (`primitive`: the draw has per-primitive inputs) takes the decode's validity alone; the others also name the fields they carry. Cost: a few bit tests.
 fn record_control_valid(reg: u32, primitive: bool) -> bool {
-    const CARRIED: u32 = 0x73f | 1 << 11 | 1 << 19 | 0xf << 20 | 3 << 24;
-    // The point sprite channel of the high half (PT_SPRITE_TEX_ATTR1, bit 23 of a 16-bit input with ATTR1_VALID) reads the draw's primitive type as bit 17 does.
-    if !primitive && (reg & !CARRIED != 0 || pixel_fp16(reg) & rdna::translate::FP16_SPRITE1 != 0) {
+    const CARRIED: u32 = 0x73f | 1 << 11 | 0xf << 13 | 1 << 17 | 1 << 19 | 0xf << 20 | 3 << 24;
+    if !primitive && reg & !CARRIED != 0 {
         return false;
     }
-    let flat_constant = reg & 0x3f == 0x20 && reg & (1 << 10) != 0 && (reg >> 8) & 3 != 0;
-    native_ps_input_control_valid(if flat_constant { reg & !(1 << 10) } else { reg })
+    native_ps_input_control_valid(reg)
 }
 
 /// Keep the draw's controls for a headerless vertex stage or for an explicit per-primitive
@@ -1384,7 +1380,9 @@ mod tests {
         let mut ps = pixel_stage(1, &[]);
         assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1 | 1 << 15)]), 0), Err("ps_in_control_differs"));
         let mut ps = pixel_stage(1, &[]);
-        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 1 << 19)]), 0), Err("ps_input_control_bits"), "FP16_INTERP_MODE has no form");
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 1 << 19 | 1 << 18)]), 0), Err("ps_input_control_bits"), "DUP with the 16-bit form has no definition");
+        let mut ps = pixel_stage(1, &[]);
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 1 << 19)]), 0), Ok(1), "FP16_INTERP_MODE with no valid half is a form");
         // ATTR1_VALID of a 32-bit input is inert (`record_control`): the record is the word without it. With FP16_INTERP_MODE it is the high half.
         let mut ps = pixel_stage(1, &[]);
         assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 1 << 25)]), 0), Ok(1), "ATTR1_VALID of a 32-bit input");
@@ -1454,8 +1452,9 @@ mod tests {
 
     /// L13g, items 1 and 2 of the pixel input forms: the 16-bit interpolation modes and the valid bits record as the word (the translator widens a half
     /// exactly and interpolates in f32), ATTR0_VALID and ATTR1_VALID of a 32-bit input are inert, OFFSET 0x20 with FLAT_SHADE and a DEFAULT_VAL of 1 to 3 records,
-    /// and every combination no source gives a meaning (FP16 without ATTR0_VALID, ATTR1_VALID of a 16-bit input without ATTR0_VALID, FP16 with DUP, a passthrough
-    /// or a wrapped channel, a point sprite channel) stays refused by name. Must change nothing: the words the record took before.
+    /// and (N22-PS3) every other combination records as the word too: FP16 without ATTR0_VALID, ATTR1_VALID of a 16-bit input without ATTR0_VALID, a passthrough
+    /// or a wrapped channel in 16 bits, a wrapped channel or a point sprite channel of either width. Only DUP with the 16-bit form (no source defines it) and the
+    /// reserved bits stay refused by name. Must change nothing: the words the record took before.
     #[test]
     fn a_record_takes_the_16_bit_modes_and_the_flat_constant_and_refuses_what_no_source_defines() {
         const FP16: u32 = 1 << 19;
@@ -1494,18 +1493,28 @@ mod tests {
             let word = 0x20 | default << 8;
             assert_eq!(add(word), (Ok(1), Ok(Some(vec![Some(word)]))), "{word:#x}");
         }
-        // What no source defines.
+        // The combinations of the 16-bit form that were refused before (N22-PS3): each is the word, whole.
         for word in [
             3 | FP16,                       // FP16_INTERP_MODE without ATTR0_VALID
             3 | FP16 | A1,                  // the high half without the low
-            3 | FP16 | A0 | 1 << 18,        // DUP of a 16-bit input
+            FP16,                           // neither half marked valid
             0x21 | FP16 | A0,               // a passthrough input in 16 bits
+            0x21 | FP16 | A0 | 1 << 11,     // with the strict vertex order
             0x20 | 1 << 10 | FP16 | A0,     // the passthrough of parameter 0 in 16 bits
             3 | FP16 | A0 | 1 << 13,        // a wrapped channel in 16 bits
+            3 | FP16 | A0 | 0xf << 13,
             3 | FP16 | A0 | 1 << 17,        // a point sprite channel of the low half
             3 | FP16 | A0 | A1 | 1 << 23,   // a point sprite channel of the high half
             3 | 1 << 17,                    // a point sprite channel of a 32-bit input
+            0x20 | 1 << 17,                 // a point sprite constant
             3 | 1 << 13, 3 | 0xf << 13,     // wrapped channels of a 32-bit input
+        ] {
+            assert_eq!(add(word), (Ok(1), Ok(Some(vec![Some(word)]))), "{word:#x}");
+        }
+        // What no source defines: DUP of the 16-bit form (no AMD register guide for this generation gives it a meaning: `stagedecode::src::DUP`) and the reserved bits.
+        for word in [
+            3 | FP16 | A0 | 1 << 18,        // DUP of a 16-bit input
+            3 | FP16 | 1 << 18,
             3 | 1 << 6, 3 | 1 << 7, 3 | 1 << 12, 3 | 1 << 26, 3 | 1 << 31, // reserved bits
         ] {
             assert_eq!(add(word).0, Err("ps_input_control_bits"), "{word:#x}");

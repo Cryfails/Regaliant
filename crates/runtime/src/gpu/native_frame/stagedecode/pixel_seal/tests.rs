@@ -101,9 +101,9 @@ pub(crate) fn stage_pixel_plan_fixtures() -> WitnessBatch {
                         let word = offset | (flat << 10) | (wrap << 13) | (default << 8);
                         set(&mut regs, SPI_PS_INPUT_CNTL_0, word);
                         // OFFSET and FLAT_SHADE name a form: a parameter, a constant, or the passthrough read of a parameter (OFFSET bit 5);
-                        // OFFSET 0x20 with FLAT_SHADE and a DEFAULT_VAL of 1 to 3 is the one pair no source defines.
+                        // OFFSET 0x20 with FLAT_SHADE and a DEFAULT_VAL of 1 to 3 is the DEFAULT_VAL constant (every word has a form now).
                         let passthrough = offset > 32 || offset == 32 && flat == 1 && default == 0;
-                        let valid = offset < 32 || offset == 32 && flat == 0 || passthrough;
+                        let valid = true;
                         let wrapped = valid && offset < 32 && flat == 0 && wrap != 0;
                         let needs_vertices = wrapped || passthrough;
                         let error = if !valid { Some("ps_input_offset") }
@@ -125,8 +125,9 @@ pub(crate) fn stage_pixel_plan_fixtures() -> WitnessBatch {
         set(&mut regs, SPI_PS_INPUT_CNTL_0 + 4 * slot, 0x520);
         set(&mut regs, SPI_PS_IN_CONTROL, slot);
         check(&regs, false, SampleMode::Single, count_pass, (slot != 0).then_some(control_pass).flatten(), wrap_pass, None, false);
+        // 0x520 is OFFSET 0x20 with FLAT_SHADE and DEFAULT_VAL 1: the flat constant of that DEFAULT_VAL, so the word is read and accepted.
         set(&mut regs, SPI_PS_IN_CONTROL, slot + 1);
-        check(&regs, false, SampleMode::Single, count_pass, Some("translation.pixel.control.offset"), None, Some("ps_input_offset"), false);
+        check(&regs, false, SampleMode::Single, count_pass, control_pass, wrap_pass, None, false);
     }
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let stages: NativeStages = NativeStages::with_device(false, DeviceFacts::default());

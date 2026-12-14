@@ -216,6 +216,82 @@ mod tests {
         assert!(run(&low, &s).is_ok());
     }
 
+    /// The number of instructions of SPIR-V opcode `op`.
+    fn count_op(spirv: &[u32], op: u32) -> usize {
+        let (mut n, mut i) = (0, 5);
+        while i < spirv.len() {
+            let (o, w) = (spirv[i] & 0xFFFF, (spirv[i] >> 16) as usize);
+            if o == op {
+                n += 1;
+            }
+            i += w.max(1);
+        }
+        n
+    }
+    const F_SUB: u32 = 131;
+
+    /// N22-PS3: a 16-bit input beside the passthrough form reads the raw halves of vertices 0, 1 and 2 (no differences), a flat word notwithstanding; beside a
+    /// CYL_WRAP channel the exact halves of vertices 1 and 2 are wrapped before they are differenced; without per-vertex values each is refused by its own
+    /// name. Must change nothing: the plain smooth input keeps its two differences and its one fused multiply-add.
+    #[test]
+    fn n22ps3_fp16_passthrough_and_wrapped_channels_compose_with_the_halves() {
+        use super::super::super::{CYL_WRAP_UNOFFERED, PASSTHROUGH_UNOFFERED};
+        let low = program(&[interp16(P1LL, 10, 0, 0, 0, 0, 0, 0)]);
+        let plain = run(&low, &spec(FP16_ON | FP16_ATTR0)).unwrap();
+        let base = count_op(&plain.spirv, F_SUB);
+        assert!(base >= 2, "the two differences of the smooth input");
+        assert_eq!((glsl(&plain.spirv).iter().filter(|&&x| x == FMA).count(), glsl(&plain.spirv).iter().filter(|&&x| x == UNPACK).count()), (1, 3));
+        // The passthrough form (the word is flat by FLAT_SHADE): three raw halves, no subtraction, read per vertex.
+        let mut pt = spec(FP16_ON | FP16_ATTR0);
+        pt.ps_inputs = vec![PsInput { param: 0, flat: true, default: None }];
+        pt.ps_words.passthrough = vec![1];
+        let m = run(&low, &pt).unwrap();
+        assert_eq!((count_op(&m.spirv, F_SUB), glsl(&m.spirv).iter().filter(|&&x| x == FMA).count(), glsl(&m.spirv).iter().filter(|&&x| x == UNPACK).count()), (base - 2, 1, 3));
+        assert_eq!((decorated(&m.spirv, PER_VERTEX), decorated(&m.spirv, FLAT)), (1, 0), "read per vertex, not the provoking vertex's");
+        // The strict-order form reads the same values.
+        pt.ps_words.passthrough = vec![2];
+        assert_eq!(run(&low, &pt).unwrap().spirv, m.spirv);
+        // p2 of the passthrough input: P20 is vertex 2's raw half.
+        let both = program(&[interp16(P1LL, 10, 0, 0, 0, 0, 0, 0), interp16(P2, 10, 1, 0, 0, 0, 10, 0)]);
+        pt.ps_words.passthrough = vec![1];
+        let two_steps = run(&both, &pt).unwrap();
+        let smooth_two = run(&both, &spec(FP16_ON | FP16_ATTR0)).unwrap();
+        assert!(count_op(&two_steps.spirv, F_SUB) < count_op(&smooth_two.spirv, F_SUB), "no differences for the raw values");
+        // Without per-vertex values the passthrough form is refused by its own name.
+        pt.barycentric = false;
+        assert_eq!(run(&low, &pt).err().as_deref(), Some(PASSTHROUGH_UNOFFERED));
+        // A wrapped channel (bit 0 of channel 0): the module differs from the plain one, with more subtractions (the wrap's own); channel 1 is not wrapped.
+        let mut wr = spec(FP16_ON | FP16_ATTR0);
+        wr.ps_words.cyl_wrap = vec![1];
+        let w = run(&low, &wr).unwrap();
+        assert!(count_op(&w.spirv, F_SUB) > base);
+        assert_ne!(w.spirv, plain.spirv);
+        let other = program(&[interp16(P1LL, 10, 0, 0, 1, 0, 0, 0)]);
+        assert_eq!(count_op(&run(&other, &wr).unwrap().spirv, F_SUB), base, "a channel whose bit is clear is not wrapped");
+        wr.barycentric = false;
+        assert_eq!(run(&low, &wr).err().as_deref(), Some(CYL_WRAP_UNOFFERED));
+        // The high half of a wrapped channel wraps too, from its own exact halves.
+        let mut hi = spec(BOTH);
+        hi.ps_words.cyl_wrap = vec![1];
+        let high = program(&[interp16(P1LL, 10, 0, 0, 0, 1, 0, 0)]);
+        assert!(count_op(&run(&high, &hi).unwrap().spirv, F_SUB) > base);
+    }
+
+    /// N22-PS3: FP16_INTERP_MODE without ATTR0_VALID is the input whose valid half is the high one (or none): a program that reads the high half works, one that
+    /// reads the low half is refused by the half's name, as before. Must change nothing: the word with ATTR0_VALID reads both as before.
+    #[test]
+    fn n22ps3_fp16_without_attr0_valid_reads_only_the_halves_it_marks() {
+        let low = program(&[interp16(P1LL, 10, 0, 0, 0, 0, 0, 0)]);
+        let high = program(&[interp16(P1LL, 10, 0, 0, 0, 1, 0, 0)]);
+        let only_high = spec(FP16_ON | FP16_ATTR1);
+        assert!(run(&high, &only_high).is_ok());
+        assert!(run(&low, &only_high).err().unwrap().starts_with("ps_input_fp16_half_invalid"));
+        let none = spec(FP16_ON);
+        assert!(run(&low, &none).err().unwrap().starts_with("ps_input_fp16_half_invalid"));
+        assert!(run(&high, &none).err().unwrap().starts_with("ps_input_fp16_half_invalid"));
+        assert!(run(&low, &spec(BOTH)).is_ok() && run(&high, &spec(BOTH)).is_ok());
+    }
+
     /// The words: a 16-bit interpolant is a word of its own and reads back equal; a word of an earlier form reads back as it was.
     #[test]
     fn covspips3_fp16_words_round_trip_and_leave_earlier_words_alone() {

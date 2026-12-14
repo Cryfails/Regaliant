@@ -1699,6 +1699,8 @@ fn sprite_channel<H: EmissionHook>(tr: &mut T<'_, H>, sprite: u16, sel: u16, pc:
 ///   per vertex; each vertex's half is widened exactly, P0 is vertex 0's and P10, P20 the differences from it (the same differences the
 ///   32-bit form reads, computed here in f32 over the exact halves: no f16 subtract of the SPI is imitated);
 /// * a flat parameter: the half of the provoking vertex's dword, P10 = P20 = 0;
+/// * a smooth parameter with CYL_WRAP on the channel: vertices 1 and 2 of the exact halves are taken the shorter way round from vertex 0 first
+///   (`cyl_wrap_vertex`), then differenced; a passthrough parameter (`PsWords::passthrough`): P0, P10, P20 are the raw halves of vertices 0, 1, 2;
 /// * a constant input (OFFSET 0x20): the DEFAULT_VAL vector's channel (the low half only; the high half is USE_DEFAULT_ATTR1's);
 /// * the high half with USE_DEFAULT_ATTR1: the DEFAULT_VAL_ATTR1 vector's channel, with PT_SPRITE_TEX_ATTR1 the point sprite channel (best
 ///   evidence, named `attr1_by_name`: the fields' own names, which PAL and RADV never set), the low half with PT_SPRITE_TEX likewise (radeonsi:
@@ -1740,11 +1742,18 @@ pub(super) fn fp16_params<H: EmissionHook>(tr: &mut T<'_, H>, pc: u32, attr: u32
     }
     let flat = pi.is_some_and(|p| p.flat);
     let loc = pi.map(|p| p.param as u32).unwrap_or(attr);
+    // The passthrough form (`PsWords::passthrough`): the parameter cache holds each vertex's raw dword, so P0, P10 and P20 are the raw halves of vertices 0, 1 and 2
+    // (the 32-bit passthrough input's values, `interp_per_vertex`, are the ISA's own Table 53 definition; the 16-bit instructions read the halves of the same
+    // dwords, RDNA 2 ISA 10.4.3), not differences. The word is flat by its FLAT_SHADE bit, and the passthrough form overrides it as it does for 32 bits.
+    let passthrough = tr.spec.ps_words.passthrough_of(attr) != 0;
+    // CYL_WRAP bit `chan` of a smooth input (`PsWords::cyl_wrap`): vertices 1 and 2 of the channel are taken the shorter way round [0, 1] from vertex 0, over the exact
+    // halves (a 16-bit value is a number in [0, 1] as a 32-bit one is; the same `cyl_wrap_vertex`).
+    let wrap = !flat && tr.spec.ps_words.wrap_of(attr) >> chan & 1 != 0;
     let half = |tr: &mut T<'_, H>, raw: Word| -> R<Word> {
         let u = tr.to_u(raw)?;
         super::alu::half_to_f(tr, u, word == 1)
     };
-    let params = if flat {
+    let params = if flat && !passthrough {
         let var = attr_input(tr, attr)?.ok_or_else(|| format!("ps_input_fp16_unset: no input at {pc:#x}"))?;
         let v = e(tr.b.load(tr.t.v4f, None, var, None, []))?;
         let raw = e(tr.b.composite_extract(tr.t.f32, None, v, [chan]))?;
@@ -1757,8 +1766,17 @@ pub(super) fn fp16_params<H: EmissionHook>(tr: &mut T<'_, H>, pc: u32, attr: u32
             let raw = per_vertex_raw(tr, pc, vars, pf, chan, k)?;
             hs[k as usize] = half(tr, raw)?;
         }
-        let (p10, p20) = (e(tr.b.f_sub(tr.t.f32, None, hs[1], hs[0]))?, e(tr.b.f_sub(tr.t.f32, None, hs[2], hs[0]))?);
-        [hs[0], p10, p20]
+        if wrap {
+            for k in 1..3 {
+                hs[k] = cyl_wrap_vertex(tr, hs[k], hs[0])?;
+            }
+        }
+        if passthrough {
+            hs
+        } else {
+            let (p10, p20) = (e(tr.b.f_sub(tr.t.f32, None, hs[1], hs[0]))?, e(tr.b.f_sub(tr.t.f32, None, hs[2], hs[0]))?);
+            [hs[0], p10, p20]
+        }
     };
     // An input chosen by presence: the constant when the vertex stage lacks its semantic (P0), no difference then (P10, P20).
     let p0 = by_presence(tr, attr, chan, params[0])?;

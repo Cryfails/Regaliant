@@ -1075,7 +1075,7 @@ pub(super) mod tests {
         assert!(regs.write_by_addr(SPI_PS_IN_CONTROL, 1));
         for (header, control, object_branch, pixel_branch) in [
             (Header::Registered, 0, "translation.stage.object.registered", "translation.pixel.control.accept"),
-            (Header::Registered, 0x520, "translation.stage.object.registered", "translation.pixel.control.offset"),
+            (Header::Registered, RESERVED_CONTROL_PROBE, "translation.stage.object.registered", "translation.pixel.control.bits"),
             (Header::Headerless, 0, "translation.stage.object.headerless", "translation.pixel.control.accept"),
         ] {
             assert!(regs.write_by_addr(SPI_PS_INPUT_CNTL_0, control));
@@ -1191,12 +1191,13 @@ pub(super) mod tests {
         let mut control = baseline.clone();
         control.unprove_addr(last);
         let (branches, _) = run(&control, false);
-        for branch in ["translation.pixel.control.accept", "translation.pixel.control.bits", "translation.pixel.control.offset",
+        // (`translation.pixel.control.offset` is no longer reached: every OFFSET and FLAT_SHADE word has a form, `pixel_input_form`.)
+        for branch in ["translation.pixel.control.accept", "translation.pixel.control.bits",
             "translation.field.input_wrap.pass", "translation.field.input_wrap.fail"] {
             assert!(branches.contains(branch), "{branch}");
         }
         assert!(!run(&control, true).0.contains("translation.field.input_wrap.fail"));
-        assert!(control.write_by_addr(SPI_PS_INPUT_CNTL_0, 0x520));
+        assert!(control.write_by_addr(SPI_PS_INPUT_CNTL_0, RESERVED_CONTROL_PROBE));
         let (blocked, _) = run(&control, false);
         assert!(!blocked.iter().any(|branch| branch.starts_with("translation.pixel.control.") || branch.starts_with("translation.field.input_wrap.")));
         assert!(control.write_by_addr(SPI_PS_IN_CONTROL, 0));

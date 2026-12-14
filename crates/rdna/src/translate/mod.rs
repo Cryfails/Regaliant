@@ -5468,20 +5468,34 @@ fn interp16_attr(i: &Inst) -> u32 {
 }
 
 /// The locations a 16-bit interpolation reads smooth: read per vertex (their bits travel exactly, nothing is interpolated as a float).
+/// A 16-bit input in the passthrough form (`PsWords::passthrough`, flat by its word) is read per vertex as well: each vertex's raw halves, not the provoking vertex's.
 fn fp16_smooth_locations(code: &[Inst], spec: &Spec) -> BTreeSet<u32> {
     code.iter()
         .filter(|i| is_interp16(i))
-        .filter_map(|i| attr_location(spec, interp16_attr(i)).filter(|&(_, flat)| !flat).map(|(loc, _)| loc))
+        .filter_map(|i| {
+            let attr = interp16_attr(i);
+            attr_location(spec, attr).filter(|&(_, flat)| !flat || spec.ps_words.passthrough_of(attr) != 0).map(|(loc, _)| loc)
+        })
         .collect()
+}
+
+/// The attribute a pixel interpolation instruction reads: the ATTR field of a VINTRP instruction, the attribute of a 16-bit VOP3 interpolation (`interp16_attr`).
+fn interp_attr_of(i: &Inst) -> Option<u32> {
+    if i.enc == Enc::Vintrp {
+        Some(i.intrp_attr())
+    } else if is_interp16(i) {
+        Some(interp16_attr(i))
+    } else {
+        None
+    }
 }
 
 /// The locations read through an interpolant that needs the per-vertex values by its own word: a wrapped channel
 /// (`PsWords::cyl_wrap`, interpolated from the per-vertex values) and a passthrough input (`PsWords::passthrough`, the raw value of each vertex).
 fn wrapped_or_passthrough_locations(code: &[Inst], spec: &Spec) -> BTreeSet<u32> {
     let mut out = BTreeSet::new();
-    for i in code.iter().filter(|i| i.enc == Enc::Vintrp) {
-        if let Some((loc, flat)) = attr_location(spec, i.intrp_attr()) {
-            let attr = i.intrp_attr();
+    for attr in code.iter().filter_map(interp_attr_of) {
+        if let Some((loc, flat)) = attr_location(spec, attr) {
             if !flat && spec.ps_words.wrap_of(attr) != 0 || spec.ps_words.passthrough_of(attr) != 0 {
                 out.insert(loc);
             }
@@ -6160,8 +6174,8 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     if spec.stage == Stage::Fragment && !(spec.barycentric || bary_io.is_some()) && !H::SHADOW {
         let needed = wrapped_or_passthrough_locations(code, spec);
         if !needed.is_empty() {
-            let wrapped = code.iter().filter(|i| i.enc == Enc::Vintrp).any(|i| {
-                attr_location(spec, i.intrp_attr()).is_some_and(|(_, flat)| !flat) && spec.ps_words.wrap_of(i.intrp_attr()) != 0
+            let wrapped = code.iter().filter_map(interp_attr_of).any(|attr| {
+                attr_location(spec, attr).is_some_and(|(_, flat)| !flat) && spec.ps_words.wrap_of(attr) != 0
             });
             return Err(if wrapped { CYL_WRAP_UNOFFERED } else { PASSTHROUGH_UNOFFERED }.to_string());
         }

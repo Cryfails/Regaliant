@@ -2640,8 +2640,17 @@ mod tests {
             let inputs = canon.ps.as_ref().unwrap().key_spec().unwrap().ps_inputs;
             assert_eq!(inputs[2], PsInput { param: 0, flat: control & 1 << 10 != 0, default: Some(0) }, "{control:#x}");
         }
-        // A control the translator has no input form for (FP16 without ATTR0_VALID) is refused by the registers' interface, and the caller keeps the mapping's name.
-        let draw = regs(5, &[0, 1 << 19, 2, 3, 4]);
+        // N22-PS3: every other combination of the 16-bit form is a form too (FP16 without ATTR0_VALID, the passthrough form or a wrapped channel beside it).
+        for control in [1u32 << 19, 1 << 19 | 1 << 25, 0x21 | 1 << 10 | 1 << 19 | 1 << 24, 1 << 19 | 1 << 24 | 1 << 13] {
+            let draw = regs(5, &[0, control, 2, 3, 4]);
+            let ctx = |index: u32| value(&draw, index);
+            let mut program = build(&[0x0000_0007]);
+            assert_eq!(register_interface(&mut program.vs, program.ps.as_mut().unwrap(), &ctx, Some(&read)), Ok(5), "{control:#x}");
+            let words = super::super::super::store_id::recorded_ps_input_words(&program.ps.as_ref().unwrap().header);
+            assert_eq!(words[1], control, "the record holds the word whole");
+        }
+        // A control no source gives a form (DUP with the 16-bit form) is refused by the registers' interface, and the caller keeps the mapping's name.
+        let draw = regs(5, &[0, 1 << 19 | 1 << 18, 2, 3, 4]);
         let ctx = |index: u32| value(&draw, index);
         let mut program = build(&[0x0000_0007]);
         assert_eq!(register_interface(&mut program.vs, program.ps.as_mut().unwrap(), &ctx, Some(&read)), Err("ps_input_control_bits"));

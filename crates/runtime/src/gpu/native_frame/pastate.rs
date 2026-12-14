@@ -880,7 +880,7 @@ pub fn pa_form(regs: &Regs, clip_n: u32, g: &Geometry, _points: bool, offer: imp
         }
     }
     let xy_clip = xform && g.xform.is_some_and(|x| x.vte & 0x100 != 0) && ctx(regs, 0x28810) & (1 << 16) == 0;
-    let mut form = PaForm { ucp: 0, prog_near: near_on, xform, xy_clip, persp_off: false };
+    let mut form = PaForm { ucp: 0, prog_near: near_on, xform, xy_clip, persp_off: false, ..PaForm::default() };
     let own = Layout::of(ctx(regs, 0x2881C));
     // The user planes: every plane declared (the one form of the program serves every enable), the enables read at run time; where the device's limits do not hold all six with the
     // stage's own distances, the draw's own enables are the planes declared (at most 63 forms of a program).

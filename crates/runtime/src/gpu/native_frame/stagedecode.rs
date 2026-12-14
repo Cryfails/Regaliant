@@ -404,14 +404,14 @@ struct Fld {
 
 /// What the primary source of each field says (one line each; file names are the sources' own).
 mod src {
-    pub const OFFSET: &str = "RADV 23.1.0 radv_pipeline_graphics.c offset_to_ps_input and Mesa main radv_shader_graphics.c radv_ps_input_type_bits (local copy r6c): OFFSET 0..31 is a parameter (FLAT_SHADE by the interpolation mode); a DEFAULT_VAL constant is OFFSET 0x20 with DEFAULT_VAL and no FLAT_SHADE; the passthrough form (\"Force parameter cache to be read in passthrough mode\") is OFFSET bit 5 ORed into the parameter number with FLAT_SHADE, so OFFSET 0x21..0x3F reads parameter OFFSET & 31 and OFFSET 0x20 with FLAT_SHADE and DEFAULT_VAL 0 reads parameter 0 as each vertex's raw value (RDNA 2 ISA 10.4.2 Table 53: v_interp_mov selects P10, P20 or P0, p1 is P10 * S + P0, p2 is P20 * S + D, with the raw values of vertices 1, 2 and 0). Values no source defines: OFFSET 0x20 with FLAT_SHADE and DEFAULT_VAL 1..3 (a constant or the passthrough of parameter 0: nothing says which) is refused ps_input_offset; OFFSET 0x21..0x3F without FLAT_SHADE is taken as the passthrough form (the source ties the form to OFFSET bit 5 alone: best evidence, G391); the form needs per-vertex values (fragmentShaderBarycentric or the geometry-stage route), else ps_input_passthrough_unoffered";
+    pub const OFFSET: &str = "RADV 23.1.0 radv_pipeline_graphics.c offset_to_ps_input and Mesa main radv_shader_graphics.c radv_ps_input_type_bits (local copy r6c): OFFSET 0..31 is a parameter (FLAT_SHADE by the interpolation mode); a DEFAULT_VAL constant is OFFSET 0x20 with DEFAULT_VAL and no FLAT_SHADE; the passthrough form (\"Force parameter cache to be read in passthrough mode\") is OFFSET bit 5 ORed into the parameter number with FLAT_SHADE, so OFFSET 0x21..0x3F reads parameter OFFSET & 31 and OFFSET 0x20 with FLAT_SHADE and DEFAULT_VAL 0 reads parameter 0 as each vertex's raw value (RDNA 2 ISA 10.4.2 Table 53: v_interp_mov selects P10, P20 or P0, p1 is P10 * S + P0, p2 is P20 * S + D, with the raw values of vertices 1, 2 and 0). OFFSET 0x20 with FLAT_SHADE and DEFAULT_VAL 1..3 is the DEFAULT_VAL constant (radv_precompute_vgt_ps_inputs writes OFFSET(0x20) | DEFAULT_VAL(v) for a constant slot and radv_ps_input_type_bits ORs FLAT_SHADE on top for a flat input; radeonsi si_emit_spi_map reads OFFSET 0x20 as the default form before it reads FLAT_SHADE; the passthrough of parameter 0 is written with DEFAULT_VAL 0 only); OFFSET 0x21..0x3F without FLAT_SHADE is taken as the passthrough form (the source ties the form to OFFSET bit 5 alone: best evidence, G391); the form needs per-vertex values (fragmentShaderBarycentric or the geometry-stage route), else ps_input_passthrough_unoffered";
     pub const ROTATE: &str = "Mesa main radv_shader_graphics.c radv_ps_input_type_bits: ROTATE_PC_PTR with OFFSET bit 5 and FLAT_SHADE is \"Rotate parameter cache contents to strict vertex order\", the order of Vulkan's PerVertexKHR (Vulkan spec, Interfaces, PerVertexKHR) which the passthrough form reads (value 1, `PsWords::passthrough` 2); value 0 reads the order the game's own per-vertex programs were checked on (the same input, `PsWords::passthrough` 1; best evidence); a word that is not a passthrough input does not depend on it (RDNA 2 ISA 3.12 lists the complete state of a pixel wave and ROTATE_PC_PTR is not in it; the interpolation P0 + I * P10 + J * P20 does not depend on the order of vertices): taken, counted";
     pub const CYL: &str = "PAL SpiPsInputCntl writes CYL_WRAP (gfx10) from the pipeline's cylWrap word, PAL pipeline metadata cylWrap: \"Cylindrical wrap control\" (4 bits, bit c wraps channel c: best evidence, the field's width and name); RADV never sets it; a wrapped channel is interpolated the shorter way round [0, 1] from the per-vertex values (VK_KHR_fragment_shader_barycentric, `rdna::translate::mem::cyl_wrap_vertex`), without that feature the refusal is cyl_wrap_unoffered";
     pub const PTSPRITE: &str = "RADV radv_shader_graphics.c radv_ps_inputs (local copy r6c): the point coordinate input (VARYING_SLOT_PNTC) has PT_SPRITE_TEX and OFFSET 0x20; radeonsi si_state_shaders.cpp ORs PT_SPRITE_TEX into the word of a sprite texture coordinate and keeps its OFFSET; PAL SpiPsInputCntl writes it from a flag. The word is the point coordinate of a point: each channel by SPI_INTERP_CONTROL_0 (`PsWords::sprite`, translation PointCoord, Vulkan Interfaces: PointCoord, normalized to the size of the point with its origin in the upper left corner of the point, defined for point primitives), taken for a parameter or a constant input of a draw whose VGT_PRIMITIVE_TYPE is POINTLIST with PNT_SPRITE_ENA 1; refused by name otherwise (ps_point_coord_not_point, ps_point_sprite_disabled, ps_point_sprite_form for a passthrough input)";
     pub const DUP: &str = "SPI_PS_INPUT_CNTL.DUP (bit 18, the second-attribute block beside FP16_INTERP_MODE and ATTR0/1_VALID: Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name it, PAL SpiPsInputCntl and RADV never write it, no text read says what 1 does). Value 0 is what every driver sends. Value 1 on a 32-bit input (FP16_INTERP_MODE 0, which also keeps ATTR0_VALID and ATTR1_VALID 0): the block it belongs to is the 16-bit attribute pair and a 32-bit input has none, so the translation reads no value from it and takes it (best evidence, named `dup_32bit_inert`, G391 and G397; the same reading `ATTR1_BLOCK` gives its neighbours). Value 1 with FP16_INTERP_MODE 1: refused `ps_input_control_bits` (the 16-bit pair is where it could change a value and no text read gives that form). Not read: no AMD register guide for this generation exists on amd.com or gpuopen.com (the programming documentation page lists ISA documents only; the Southern Islands and Sea Islands register guides are on x.org and answered HTTP 403, and they are not an allowed download). Census (covspips4): 0 of 8973 pixel programs and 0 saved draws (SPI_PS_INPUT_CNTL values 0x400 and 0x14 only) set it.";
     pub const UNWRITTEN: &str = "Mesa gfx103.json names the field; neither RADV 23.1.0 (radv_pipeline_graphics.c) nor PAL (SpiPsInputCntl) sets it: RADV writes the whole word, so 0 is the value a conformant driver sends and no source defines another";
-    pub const FP16: &str = "RADV radv_ps_input_type_bits (Mesa main radv_shader_graphics.c, local copy r6c) sets FP16_INTERP_MODE with ATTR0_VALID for a 16-bit input and ATTR1_VALID as well for the high half (\"must be set even if only the high 16 bits are used\"); PAL SpiPsInputCntl writes them from flags; RDNA 2 ISA 10.4.3 and 12.12 V_INTERP_P1LL_F16 (D.f32 = P10.f16 * S0.f32 + P0.f16), V_INTERP_P1LV_F16 and V_INTERP_P2_F16 (D.f16 = P20.f16 * S0.f32 + S2.f32) read the halves of the parameter dwords the vertex stage exported packed (SRC0 = {attr_word, attr_chan, attr}, attr_word picking the half). The word is `PsWords::fp16` (`pixel_fp16`): the pixel translation reads the vertex stage's 32-bit parameter dword bit-exact per vertex (the passthrough form's route, `translate::mem::fp16_params`) and applies the ISA's three formulas in f32 over the exact halves, writing the f16 half the instruction names (`translate::alu::psfp16`); a device that gives no per-vertex values refuses a smooth 16-bit input by name (`ps_input_fp16_unoffered`), and an input whose combination of FP16, ATTR0_VALID and ATTR1_VALID, or whose use with the passthrough form or a CYL_WRAP channel, no source gives is refused `ps_input_control_bits` (`pixel_fp16_invalid`)";
-    pub const ATTR1: &str = "PAL SpiPsInputCntl writes ATTR1_VALID from a flag and RADV (radv_ps_input_type_bits) sets it only with FP16_INTERP_MODE and ATTR0_VALID for a high-half 16-bit input; it is the high half of the 16-bit form (see FP16): the pixel translation reads that half only with ATTR1_VALID set and refuses a read of a half the word does not mark valid (`ps_input_fp16_half_invalid`); ATTR1_VALID without FP16_INTERP_MODE and ATTR0_VALID is refused `ps_input_control_bits`";
+    pub const FP16: &str = "RADV radv_ps_input_type_bits (Mesa main radv_shader_graphics.c, local copy r6c) sets FP16_INTERP_MODE with ATTR0_VALID for a 16-bit input and ATTR1_VALID as well for the high half (\"must be set even if only the high 16 bits are used\"); PAL SpiPsInputCntl writes them from flags; RDNA 2 ISA 10.4.3 and 12.12 V_INTERP_P1LL_F16 (D.f32 = P10.f16 * S0.f32 + P0.f16), V_INTERP_P1LV_F16 and V_INTERP_P2_F16 (D.f16 = P20.f16 * S0.f32 + S2.f32) read the halves of the parameter dwords the vertex stage exported packed (SRC0 = {attr_word, attr_chan, attr}, attr_word picking the half). The word is `PsWords::fp16` (`pixel_fp16`): the pixel translation reads the vertex stage's 32-bit parameter dword bit-exact per vertex (the passthrough form's route, `translate::mem::fp16_params`) and applies the ISA's three formulas in f32 over the exact halves, writing the f16 half the instruction names (`translate::alu::psfp16`); a device that gives no per-vertex values refuses a smooth 16-bit input by name (`ps_input_fp16_unoffered`). Every combination of FP16_INTERP_MODE, ATTR0_VALID and ATTR1_VALID is a form: each valid bit says which half the word holds, and a program that reads a half the word does not mark valid is refused by the translation (`ps_input_fp16_half_invalid`; RADV's \"must be set\" is a driver's rule for what hardware needs, not a definition of the other values, so the PC way reads only what the word marks); with FP16_INTERP_MODE clear the two bits are inert (`pixel_input_valid_inert`, best evidence: no driver sets them for a 32-bit input). The form beside the passthrough form reads the raw per-vertex halves (P0, P10, P20 are the halves of vertices 0, 1 and 2, as a 32-bit passthrough input's are the values, RDNA 2 ISA 10.4.2 and 10.4.3), and beside a CYL_WRAP channel the exact halves of that channel's vertices 1 and 2 are taken the shorter way round from vertex 0, as a 32-bit wrapped channel's (`translate::mem::fp16_params`); best evidence, named `fp16_composition`: the two definitions compose, no text defines the pair";
+    pub const ATTR1: &str = "PAL SpiPsInputCntl writes ATTR1_VALID from a flag and RADV (radv_ps_input_type_bits) sets it only with FP16_INTERP_MODE and ATTR0_VALID for a high-half 16-bit input; it is the high half of the 16-bit form (see FP16): the pixel translation reads that half only with ATTR1_VALID set and refuses a read of a half the word does not mark valid (`ps_input_fp16_half_invalid`); ATTR1_VALID without ATTR0_VALID is the 16-bit input whose only valid half is the high one, and without FP16_INTERP_MODE it is inert (`pixel_input_valid_inert`)";
     pub const ATTR1_BLOCK: &str = "Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name DUP (bit 18, taken for value 1 on a 32-bit input and refused with the 16-bit form by its own row), USE_DEFAULT_ATTR1 (20), DEFAULT_VAL_ATTR1 (22:21) and PT_SPRITE_TEX_ATTR1 (23) beside ATTR0_VALID (24) and ATTR1_VALID (25) and FP16_INTERP_MODE (19); PAL SpiPsInputCntl writes none of them and RADV 23.1.0 sets only the ATTR*_VALID and FP16 bits for a 16-bit input; the _ATTR1 fields belong to the second 16-bit attribute (the high half), which exists only with ATTR1_VALID and FP16_INTERP_MODE set. Best evidence, named (G391, `attr1_by_name`): no program text settles what the fields do beyond their names, so a word with FP16_INTERP_MODE and ATTR1_VALID takes them as the constant (USE_DEFAULT_ATTR1 with DEFAULT_VAL_ATTR1, the same four vectors as the 32-bit OFFSET 0x20 form) or the point sprite channel (PT_SPRITE_TEX_ATTR1) of the high half (`pixel_fp16`); in every other word the block bits are counted by name and inert";
     pub const VSOUT_COUNT: &str = "RADV radv_emit_hw_ngg: VS_EXPORT_COUNT = param exports - 1 and PRIM_EXPORT_COUNT = per-primitive exports, both counted from the program's own exports, which the translation reads from its exp instructions";
     pub const HALFPACK: &str = "PAL SpiVsOutConfig (pal-gfx9AbiToPipelineRegisters.h 341-366, local copy r6c) sets VS_HALF_PACK from a device setting alone (vsHalfPackThreshold against the export count): \"If the number of VS output semantics exceeds the half-pack threshold, then enable VS half-pack mode\", the same code object either way; RADV 23.1.0 never sets it. It changes how the parameter cache stores the vertex stage's exports, not what the program exports: the 32-bit forms read the same values and the 16-bit forms (FP16_INTERP_MODE, `PsWords::fp16`) read the raw parameter dwords the vertex program wrote through the per-vertex route (`translate::mem::fp16_params`), which the field does not change, so it is taken and counted (`reg_field_no_effect`)";
@@ -1036,7 +1036,7 @@ pub(crate) const PS_IN_CONTROL_COUNT: &str = "ps_in_control_count";
 
 /// RADV writes OFFSET 0x20 and DEFAULT_VAL for these inputs, with no flat, sprite, or FP16 form.
 pub(crate) fn primitive_input_default(word: u32) -> bool {
-    let inert = PS_INPUT_CNTL_NO_EFFECT | pixel_input_dup_inert(word) | (0xf << 13); // CYL_WRAP has no effect on a constant.
+    let inert = PS_INPUT_CNTL_NO_EFFECT | pixel_input_dup_inert(word) | pixel_input_valid_inert(word) | (0xf << 13); // CYL_WRAP has no effect on a constant.
     word & !inert & !(3 << 8) == 0x20
 }
 
@@ -1096,28 +1096,24 @@ pub(crate) fn native_ps_input_control_valid(word: u32) -> bool {
 }
 
 fn pixel_control_valid(word: u32, reserved: u32) -> bool {
-    // DUP (18) of a 32-bit input is inert (`pixel_input_dup_inert`); with the 16-bit form it stays a reserved bit.
-    predicate::input_bits(word & !pixel_input_dup_inert(word), reserved | pixel_fp16_invalid(word)).passes()
+    // DUP (18) of a 32-bit input is inert (`pixel_input_dup_inert`); with the 16-bit form it stays a reserved bit (no source defines it). ATTR0_VALID (24) and
+    // ATTR1_VALID (25) are not reserved bits at all: with FP16_INTERP_MODE (19) clear they are inert (`pixel_input_valid_inert`), with it set they name which halves
+    // the 16-bit input holds (`pixel_fp16`), every combination of the two being a form (a read of a half the word does not mark valid is the translation's own
+    // named refusal, `ps_input_fp16_half_invalid`), beside the passthrough form and a CYL_WRAP channel as well (`translate::mem::fp16_params`).
+    predicate::input_bits(word & !pixel_input_dup_inert(word), reserved).passes()
 }
 
 /// A word the pixel input control refuses by its reserved bits (DUP with the 16-bit form: `src::DUP`), for the tests and fixtures that need one.
 #[allow(dead_code)]
 pub(crate) const RESERVED_CONTROL_PROBE: u32 = (1 << 18) | (1 << 19);
 
-/// The FP16_INTERP_MODE (19), ATTR0_VALID (24) and ATTR1_VALID (25) bits of an input word when they are a combination no source gives a form
-/// (the bits themselves, so that the word's reserved-bit check refuses them), else 0. RADV `radv_ps_input_type_bits` (Mesa main
-/// radv_shader_graphics.c, local copy r6c) gives the 16-bit forms as exclusive branches of one chain beside the passthrough and 32-bit ones:
-/// FP16_INTERP_MODE needs ATTR0_VALID ("must be set if FP16_INTERP_MODE is set"), ATTR1_VALID is the high half and only goes with it, and
-/// neither ATTR bit means anything for a 32-bit input; the form is for a parameter, a constant or a point sprite word, not for the
-/// passthrough form or a CYL_WRAP channel (a wrapped channel is a 32-bit interpolation of the per-vertex values). Cost: five bit tests.
-fn pixel_fp16_invalid(word: u32) -> u32 {
-    const BITS: u32 = (1 << 19) | (1 << 24) | (1 << 25);
-    let (fp16, a0, a1) = (word >> 19 & 1 != 0, word >> 24 & 1 != 0, word >> 25 & 1 != 0);
-    if !fp16 && !a0 && !a1 {
-        return 0;
-    }
-    let exclusive = pixel_input_passthrough(word) != 0 || pixel_input_wrap(word) != 0;
-    if fp16 && a0 && !exclusive { 0 } else { BITS }
+/// ATTR0_VALID (24) and ATTR1_VALID (25) of an input word when they are inert: the word is a 32-bit input (FP16_INTERP_MODE 0), for which the two bits say
+/// nothing (they are the valid flags of the two packed 16-bit attributes of one parameter dword: RADV `radv_ps_input_type_bits` and radeonsi
+/// `si_emit_spi_map` set them only with FP16_INTERP_MODE, and a 32-bit interpolant is the parameter's 32-bit value whatever they hold: best evidence, named
+/// `attr_valid_32bit_inert`, G391), else 0. The store builder drops them from a record (`direct::store::fromsave::record_control`), as it drops DUP of a 32-bit
+/// input (`pixel_input_dup_inert`). Cost: two bit tests.
+pub(crate) fn pixel_input_valid_inert(word: u32) -> u32 {
+    if word >> 19 & 1 == 0 { word & (3 << 24) } else { 0 }
 }
 
 /// The DUP bit (18) of an input word when it is inert: the word is a 32-bit input (FP16_INTERP_MODE 0), which has no second 16-bit attribute for the
@@ -1127,14 +1123,17 @@ pub(crate) fn pixel_input_dup_inert(word: u32) -> u32 {
     if word >> 19 & 1 == 0 { word & (1 << 18) } else { 0 }
 }
 
-/// The 16-bit form of an input word for `PsWords::fp16` (`translate::FP16_*`): 0 for a 32-bit input. A word that is not a valid combination
-/// (`pixel_fp16_invalid`) is refused before this is read. The second half's own source (USE_DEFAULT_ATTR1 with DEFAULT_VAL_ATTR1, PT_SPRITE_TEX_ATTR1) is
+/// The 16-bit form of an input word for `PsWords::fp16` (`translate::FP16_*`): 0 for a 32-bit input. The second half's own source (USE_DEFAULT_ATTR1 with DEFAULT_VAL_ATTR1, PT_SPRITE_TEX_ATTR1) is
 /// read only with ATTR1_VALID: the fields' own names are the best evidence (G391, `attr1_by_name`): PAL and RADV never set them.
 pub(crate) fn pixel_fp16(control: u32) -> u8 {
     if control >> 19 & 1 == 0 {
         return 0;
     }
-    let mut w = translate::FP16_ON | translate::FP16_ATTR0;
+    // ATTR0_VALID marks the low half valid; without it the low half is not (a program that reads it gets the translation's `ps_input_fp16_half_invalid`).
+    let mut w = translate::FP16_ON;
+    if control >> 24 & 1 != 0 {
+        w |= translate::FP16_ATTR0;
+    }
     if control >> 17 & 1 != 0 {
         w |= translate::FP16_SPRITE0;
     }
@@ -1170,11 +1169,12 @@ pub(crate) enum InputForm {
     Passthrough { strict: bool },
 }
 
-/// The form of an SPI_PS_INPUT_CNTL word, None for the one combination no source defines: OFFSET 0x20 with FLAT_SHADE and a DEFAULT_VAL
-/// of 1 to 3 (a constant, or the passthrough of parameter 0: RADV writes the passthrough of parameter 0 with DEFAULT_VAL 0, and nothing says
-/// which of the two the other values are). OFFSET 0x21 to 0x3F without FLAT_SHADE is the passthrough form too (RADV never writes it; the
-/// source ties the passthrough form to OFFSET bit 5, and FLAT_SHADE only says which vertex a non-passthrough read takes): best evidence, named
-/// in the field's `src`. Cost: three bit tests.
+/// The form of an SPI_PS_INPUT_CNTL word (every word has one: the result is `Some` for every value, the `Option` is kept for the callers' signatures).
+/// OFFSET 0x20 is the DEFAULT_VAL constant (RADV `radv_precompute_vgt_ps_inputs` writes `OFFSET(0x20) | DEFAULT_VAL(v)` for a constant or undefined slot and
+/// `radv_ps_input_type_bits` ORs FLAT_SHADE on top of it for a flat input; radeonsi `si_emit_spi_map` reads OFFSET 0x20 as the default form before it reads
+/// FLAT_SHADE), whatever FLAT_SHADE holds, except the one word RADV writes for the passthrough of parameter 0: OFFSET 0x20 with FLAT_SHADE and DEFAULT_VAL 0.
+/// OFFSET 0x21 to 0x3F without FLAT_SHADE is the passthrough form too (RADV never writes it; the source ties the passthrough form to OFFSET bit 5, and
+/// FLAT_SHADE only says which vertex a non-passthrough read takes): best evidence, named in the field's `src`. Cost: three bit tests.
 pub(crate) fn pixel_input_form(control: u32) -> Option<InputForm> {
     let offset = control & 63;
     let flat = control & (1 << 10) != 0;
@@ -1182,9 +1182,8 @@ pub(crate) fn pixel_input_form(control: u32) -> Option<InputForm> {
     let strict = control & (1 << 11) != 0;
     match offset {
         0..=31 => Some(InputForm::Parameter),
-        32 if !flat => Some(InputForm::Constant(default)),
-        32 if default == 0 => Some(InputForm::Passthrough { strict }),
-        32 => None,
+        32 if !flat || default != 0 => Some(InputForm::Constant(default)),
+        32 => Some(InputForm::Passthrough { strict }),
         _ => Some(InputForm::Passthrough { strict }),
     }
 }
@@ -2996,7 +2995,8 @@ pub(crate) fn second_vertex_spec_pa(stored: &Spec, pa: PaForm, offer: &rdna::tra
         return Err(super::forms::refusal::NO_SOURCE);
     }
     let mut spec = stored.clone();
-    spec.pa_form = PaForm { persp_off: false, ..pa };
+    // The pixel stage's own fields (the rasterizer decoration and the stencil export pass) are not the vertex stage's: a pass form must not fork the vertex form key.
+    spec.pa_form = PaForm { persp_off: false, stencil_bit: None, stencil_class: None, ..pa };
     let own = rdna::translate::posexport::Layout::of(stored.vs_out.unwrap_or(0));
     super::pastate::offered(offer, own, spec.pa_form)?;
     Ok(spec)
@@ -5589,6 +5589,43 @@ mod tests {
         assert_eq!(spec.pa_form, PaForm { persp_off: true, ..PaForm::default() });
     }
 
+    /// N22-PS3: the vertex form of a pixel stage's pass key does not carry the pass: `second_vertex_spec_pa` strips `stencil_bit` and `stencil_class` (and
+    /// `persp_off`) and keeps the vertex fields. Must change nothing: a form with none of those fields is copied whole.
+    #[test]
+    fn n22ps3_the_vertex_form_has_no_stencil_pass_fields() {
+        use rdna::translate::posexport::Offer;
+        let mut stored = file_vertex_spec(&DeviceFacts::default(), 4, 0, false, None);
+        stored.clip_planes = true;
+        let offer = Offer { clip_distance: true, cull_distance: true, max_clip: 8, max_cull: 8, max_combined: 8, ..Offer::default() };
+        let pass = PaForm { ucp: 0x3F, persp_off: true, stencil_bit: Some(3), ..PaForm::default() };
+        assert_eq!(second_vertex_spec_pa(&stored, pass, &offer).unwrap().pa_form, PaForm { ucp: 0x3F, ..PaForm::default() });
+        let class = PaForm { prog_near: true, stencil_class: Some((0x10, 0xF0)), ..PaForm::default() };
+        assert_eq!(second_vertex_spec_pa(&stored, class, &offer).unwrap().pa_form, PaForm { prog_near: true, ..PaForm::default() });
+        let plain = PaForm { ucp: 0x3F, prog_near: true, ..PaForm::default() };
+        assert_eq!(second_vertex_spec_pa(&stored, plain, &offer).unwrap().pa_form, plain);
+    }
+
+    /// N22-PS3: the valid bits of a 32-bit input are inert (`pixel_input_valid_inert`) over every value of the two bits and FP16_INTERP_MODE, and the
+    /// per-primitive default form (`primitive_input_default`) takes a constant word with them as it takes one without. Must change nothing: a word with none of
+    /// them is as it was; a flat constant or a passthrough word is no default form.
+    #[test]
+    fn n22ps3_valid_bits_are_inert_for_a_32_bit_word_and_the_primitive_default_ignores_them() {
+        for fp16 in 0..2u32 {
+            for valid in 0..4u32 {
+                let word = fp16 << 19 | valid << 24;
+                assert_eq!(pixel_input_valid_inert(word), if fp16 == 0 { valid << 24 } else { 0 }, "{word:#x}");
+            }
+        }
+        for default in 0..4u32 {
+            let constant = 0x20 | default << 8;
+            assert!(primitive_input_default(constant), "{constant:#x}");
+            assert!(primitive_input_default(constant | 3 << 24), "{constant:#x} with the valid bits of a 32-bit input");
+            assert!(!primitive_input_default(constant | 1 << 19 | 1 << 24), "{constant:#x} as a 16-bit input");
+            assert!(!primitive_input_default(constant | 1 << 10), "a flat constant is not the default form: {constant:#x}");
+        }
+        assert!(!primitive_input_default(0x21));
+    }
+
     /// The tessellation set's registers: the LS and HS programs, the HS resources and user data and the user data address, at the pairs `gfx103.json` gives
     /// (the values are hs_main's: PGM_LO_HS and PGM_HI_HS are patched by the registration, RSRC2_HS 0x200084 has 2 user data words).
     #[test]
@@ -7693,10 +7730,17 @@ pub(crate) mod r8_tests {
                                     expect.ps_input_addr |= x << f.lo;
                                     assert_eq!(spec, expect, "{note}: a taken layout bit changes only the layout word");
                                 } else if f.src == src::FP16 || f.src == src::ATTR1 {
-                                    // FP16_INTERP_MODE, ATTR0_VALID and ATTR1_VALID are words of the 16-bit form (`pixel_fp16`): each alone is not a combination
-                                    // a source gives (FP16 needs ATTR0, ATTR0 and ATTR1 need FP16): refused by the word's name; the pairs are
-                                    // `covspips3_fp16_*`.
-                                    assert_eq!(got.err(), (x != 0).then_some("ps_input_control_bits"), "{note}");
+                                    // FP16_INTERP_MODE, ATTR0_VALID and ATTR1_VALID are words of the 16-bit form (`pixel_fp16`): FP16_INTERP_MODE alone is the 16-bit
+                                    // input with no half marked valid; either valid bit alone, with FP16_INTERP_MODE clear, is inert (`pixel_input_valid_inert`);
+                                    // the pairs are `covspips3_fp16_*`.
+                                    let spec = got.unwrap_or_else(|e| panic!("{note}: refused {e}"));
+                                    if f.lo == 19 && x != 0 {
+                                        let at = ((f.addr - SPI_PS_INPUT_CNTL_0) / 4 + k) as usize;
+                                        assert_eq!(spec.ps_words.fp16.get(at).copied(), Some(translate::FP16_ON), "{note}");
+                                        assert_eq!(spec.ps_words.fp16.iter().filter(|&&m| m != 0).count(), 1, "{note}");
+                                    } else {
+                                        assert_eq!(spec, want, "{note}: an inert valid bit changes nothing");
+                                    }
                                 } else if f.row == "ctx-0305" {
                                     // PT_SPRITE_TEX is a point sprite word: the baseline's PNT_SPRITE_ENA is clear (`covspips_point_sprite_*` take it apart).
                                     assert_eq!(got.err(), (x != 0).then_some("ps_point_sprite_disabled"), "{note}");
@@ -7886,8 +7930,7 @@ pub(crate) mod r8_tests {
                         let word = offset | dv << 8 | flat << 10 | rotate << 11;
                         let form = pixel_input_form(word);
                         let want = if offset < 32 { Some(InputForm::Parameter) }
-                            else if offset == 32 && flat == 0 { Some(InputForm::Constant(dv as u8)) }
-                            else if offset == 32 && dv != 0 { None }
+                            else if offset == 32 && (flat == 0 || dv != 0) { Some(InputForm::Constant(dv as u8)) }
                             else { Some(InputForm::Passthrough { strict: rotate == 1 }) };
                         assert_eq!(form, want, "{word:#x}");
                         assert_eq!(ps_input_of(word).is_some(), want.is_some(), "{word:#x}");
@@ -7895,7 +7938,7 @@ pub(crate) mod r8_tests {
                         // Only an interpolated parameter wraps; a passthrough input needs the vertices without a wrap mask.
                         let wrapped = word | 0xA << 13;
                         assert_eq!(pixel_cyl_wrap(wrapped), if offset < 32 && flat == 0 { 0xA } else { 0 }, "{word:#x}");
-                        assert_eq!(pixel_input_wrap(wrapped) != 0, want.is_some() && (offset < 32 && flat == 0 || offset > 32 || offset == 32 && flat == 1), "{word:#x}");
+                        assert_eq!(pixel_input_wrap(wrapped) != 0, offset < 32 && flat == 0 || offset > 32 || offset == 32 && flat == 1 && dv == 0, "{word:#x}");
                     }
                 }
             }
@@ -8047,17 +8090,17 @@ pub(crate) mod r8_tests {
             regs.ctx[word] = control;
             let got = pixel(&lane, &regs);
             match bits {
-                0 => assert_eq!(got.unwrap(), plain),
-                // FP16 with ATTR0_VALID, with and without ATTR1_VALID: the 16-bit form (RADV: ATTR0 "must be set if FP16_INTERP_MODE is set").
-                3 | 7 => {
+                // No FP16_INTERP_MODE: the valid bits are inert, the word is the 32-bit input's (`pixel_input_valid_inert`).
+                0 | 2 | 4 | 6 => assert_eq!(got.unwrap(), plain, "{control:#x}"),
+                // FP16_INTERP_MODE with every combination of the two valid bits is the 16-bit form that names exactly the halves it marks valid (RADV sets
+                // ATTR0_VALID with it; the other combinations are forms too, a read of an unmarked half is the translation's own refusal).
+                _ => {
                     let spec = got.unwrap_or_else(|e| panic!("{control:#x}: {e}"));
-                    let want = FP16_ON | FP16_ATTR0 | if bits == 7 { FP16_ATTR1 } else { 0 };
+                    let want = FP16_ON | if bits & 2 != 0 { FP16_ATTR0 } else { 0 } | if bits & 4 != 0 { FP16_ATTR1 } else { 0 };
                     assert_eq!(spec.ps_words.fp16.first().copied(), Some(want), "{control:#x}");
                     assert!(spec.ps_words.fp16.iter().skip(1).all(|&m| m == 0));
                     assert_eq!(Spec { ps_words: plain.ps_words.clone(), ..spec }, plain, "{control:#x}: the word is all that changes");
                 }
-                // Every other combination is no form a source gives.
-                _ => assert_eq!(got.err(), Some("ps_input_control_bits"), "{control:#x}"),
             }
         }
         // The second half's own source needs ATTR1_VALID: USE_DEFAULT_ATTR1 and DEFAULT_VAL_ATTR1 (the four constant vectors).
@@ -8074,11 +8117,17 @@ pub(crate) mod r8_tests {
         let mut regs = base.clone();
         regs.ctx[word] = 0x20 | fp16 | a0;
         assert_eq!(pixel(&lane, &regs).unwrap().ps_words.fp16[0], FP16_ON | FP16_ATTR0);
-        // The 16-bit form beside the passthrough form (OFFSET bit 5) or a wrapped channel: the forms are exclusive branches of RADV's chain.
-        for exclusive in [0x21u32, 1 << 13, 0xF << 13] {
+        // The 16-bit form beside the passthrough form (OFFSET bit 5) or a wrapped channel: the parameter cache's raw per-vertex halves, and the halves of a
+        // wrapped channel taken the shorter way round; both need the per-vertex values (the device's `barycentric`, else the named `*_unoffered` refusal).
+        for exclusive in [0x21u32, 0x20 | 1 << 10, 1 << 13, 0xF << 13] {
             let mut regs = base.clone();
             regs.ctx[word] = exclusive | fp16 | a0;
-            assert_eq!(pixel(&with_bary, &regs).err(), Some("ps_input_control_bits"), "{exclusive:#x}");
+            let spec = pixel(&with_bary, &regs).unwrap_or_else(|e| panic!("{exclusive:#x}: {e}"));
+            assert_eq!(spec.ps_words.fp16[0], FP16_ON | FP16_ATTR0, "{exclusive:#x}");
+            assert_eq!(spec.ps_words.passthrough.first().copied().unwrap_or(0) != 0, exclusive & 0x20 != 0, "{exclusive:#x}");
+            assert_eq!(spec.ps_words.cyl_wrap.first().copied().unwrap_or(0), (exclusive >> 13 & 0xF) as u8, "{exclusive:#x}");
+            let want = if exclusive & 0x20 != 0 { translate::PASSTHROUGH_UNOFFERED } else { translate::CYL_WRAP_UNOFFERED };
+            assert_eq!(pixel(&lane, &regs).err(), Some(want), "{exclusive:#x}: no per-vertex values");
         }
         // A point sprite channel in either half (PT_SPRITE_TEX for the low one, PT_SPRITE_TEX_ATTR1 with ATTR1_VALID for the high one) reads the sprite fields.
         let interp = ((SPI_INTERP_CONTROL_0 - 0x28000) / 4) as usize;
@@ -8096,6 +8145,13 @@ pub(crate) mod r8_tests {
         let mut regs = base.clone();
         regs.ctx[word] = 1 << 23 | fp16 | a0;
         assert_eq!(pixel(&lane, &regs).unwrap().ps_words.fp16[0], FP16_ON | FP16_ATTR0);
+        // The valid bits of a 32-bit input and the second-attribute block beside them change nothing; DUP with the 16-bit form stays refused (no source defines it).
+        let mut regs = base.clone();
+        regs.ctx[word] = a0 | a1 | 1 << 18;
+        assert_eq!(pixel(&lane, &regs).unwrap(), plain);
+        regs.ctx[word] = fp16 | 1 << 18;
+        assert_eq!(pixel(&lane, &regs).err(), Some("ps_input_control_bits"));
+        assert_eq!((pixel_input_valid_inert(a0 | a1), pixel_input_valid_inert(fp16 | a0), pixel_input_valid_inert(a1)), (a0 | a1, 0, a1));
     }
 
     /// covspips3: POS_FLOAT_LOCATION at each stage mode with a position VGPR (POS_X bit 8, POS_Y bit 9) or a depth one (POS_Z bit 10, POS_W bit 11):
@@ -8178,8 +8234,10 @@ pub(crate) mod r8_tests {
         // The last interpolant word (index 31) is read: an offset above 0x20 there is refused by name.
         regs.ctx[((SPI_PS_INPUT_CNTL_0 - 0x28000) / 4) as usize + 31] = 0x21;
         assert_eq!(pixel(&lane, &regs).err(), Some(translate::PASSTHROUGH_UNOFFERED));
+        // OFFSET 0x20 with FLAT_SHADE and a DEFAULT_VAL of 1 is the constant of that DEFAULT_VAL (RADV writes it for a flat constant), no refusal.
         regs.ctx[((SPI_PS_INPUT_CNTL_0 - 0x28000) / 4) as usize + 31] = 0x520;
-        assert_eq!(pixel(&lane, &regs).err(), Some("ps_input_offset"));
+        let spec = pixel(&lane, &regs).expect("a flat constant of DEFAULT_VAL 1 is a form");
+        assert_eq!(spec.ps_inputs[31], PsInput { param: 0, flat: true, default: Some(1) });
     }
 
     /// SPI_PS_INPUT_ENA (ctx-0327 to 0342): the enabled inputs are a subset of the laid-out ones (RADV clears the ENA bits of the VGPRs the program
@@ -8515,15 +8573,29 @@ pub(crate) mod r8_tests {
         regs.ctx[word] = block;
         assert_eq!(pixel(&lane, &regs).unwrap(), pixel(&lane, &base).unwrap());
         assert_eq!(counted_nonzero(&regs), vec!["SPI_PS_INPUT_CNTL.USE_DEFAULT_ATTR1", "SPI_PS_INPUT_CNTL.DEFAULT_VAL_ATTR1", "SPI_PS_INPUT_CNTL.PT_SPRITE_TEX_ATTR1"]);
-        for guard in [1 << 19, 1 << 25, 1 << 24, 1 << 13, 1 << 14, 1 << 15, 1 << 16, 0xF << 13] {
+        for guard in [1 << 13, 1 << 14, 1 << 15, 1 << 16, 0xF << 13] {
             for with in [0, block] {
                 let mut regs = base.clone();
                 regs.ctx[word] = guard | with;
                 // CYL_WRAP (16:13) is the pixel stage's own input word rule (`PsWords`): refused `cyl_wrap_unoffered` where the device gives no
-                // per-vertex values; every other bit is refused as before.
-                let want = if guard & (0xF << 13) != 0 { translate::CYL_WRAP_UNOFFERED } else { "ps_input_control_bits" };
-                assert_eq!(pixel(&lane, &regs).err(), Some(want), "{guard:#x} with block {with:#x}");
+                // per-vertex values.
+                assert_eq!(pixel(&lane, &regs).err(), Some(translate::CYL_WRAP_UNOFFERED), "{guard:#x} with block {with:#x}");
             }
+        }
+        // FP16_INTERP_MODE and the two valid bits are forms of their own now (`covspips3_fp16_words_over_attr0_attr1_and_the_other_input_forms`), and with
+        // FP16_INTERP_MODE clear the valid bits are inert: the 32-bit word keeps its spec.
+        for inert in [1u32 << 24, 1 << 25, 3 << 24] {
+            for with in [0, block] {
+                let mut regs = base.clone();
+                regs.ctx[word] = inert | with;
+                assert_eq!(pixel(&lane, &regs).unwrap(), pixel(&lane, &base).unwrap(), "{inert:#x} with block {with:#x}");
+            }
+        }
+        // A reserved bit (6, 7, 12, 26..31) is still refused by name.
+        for reserved in [1u32 << 6, 1 << 7, 1 << 12, 1 << 26, 1 << 31] {
+            let mut regs = base.clone();
+            regs.ctx[word] = reserved;
+            assert_eq!(pixel(&lane, &regs).err(), Some("ps_input_control_bits"), "{reserved:#x}");
         }
     }
 

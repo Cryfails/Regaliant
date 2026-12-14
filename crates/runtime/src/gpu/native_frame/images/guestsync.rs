@@ -24,6 +24,13 @@
 //! counts the layers; best evidence, G391: PAL and Mesa decompress before raw access, the DCC encoding is not public). Cost: the same as
 //! an uncompressed sync, plus one flag test and one add per synced surface when the census tool asked.
 //!
+//! G487 carry (live: `stand.carry` set, `stand.on` unset; N4): a buffer reader is never refused for the metadata of a surface or for a guest layout
+//! the engine cannot name. The metadata (an HTILE range, the last bound DCC range of a colour surface) of a surface whose newest bytes are the engine's
+//! image answers keys uncompressed, every byte 0xFF (`key_spans`, `serve_keys`; Mesa `DCC_UNCOMPRESSED`, `metastate::dcc_uncompressed`; an HTILE
+//! word of all ones has zmask 0xF and smem 3, `metastate::htile_uncompressed`): the data the sync gives is plain, so the keys say so. No
+//! encoding is made and no GPU output is read by the CPU. A layer whose guest layout cannot be named (`image_guest_layout_unknown`,
+//! `image_guest_format`, `image_guest_volume_tail`) is the memory as the game holds it (`Verdict::AsIs`), counted. Strict and replay answers are unchanged.
+//!
 //! Cost. The queries are one sorted lookup per buffer reader (the registry's index is built again only when a surface came or went)
 //! and, for each surface that meets the range, per layer one walk of the arena's stamped writes inside the layer. A sync costs, per
 //! layer, one copy and one dispatch per mip, two global barriers per sync call, and a device staging buffer of the layers' bytes held to
@@ -37,6 +44,13 @@ pub(super) mod fresh;
 
 #[path = "transfer_plan.rs"]
 mod transfer_plan;
+
+/// G487 carry: the owed-read note (`stand_in:guest_layout_as_is`, beside `read_before_write`) of a layer the sync gave as the memory holds it.
+pub const GUEST_LAYOUT_AS_IS: &str = "guest_layout_as_is";
+/// G487 carry: the layers given as the memory holds them (`Verdict::AsIs`) since boot. For the status row.
+pub static CARRY_LAYERS_AS_IS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// G487 carry: the metadata ranges answered keys uncompressed (`serve_keys`) since boot. For the status row.
+pub static CARRY_KEYS_SERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Default)]
 pub(super) struct GuestReads {
@@ -214,6 +228,9 @@ pub(super) enum Verdict {
     Image,
     /// The image holds them, or the order is not provable, and the bytes cannot be given: the reader is refused by this name.
     Refuse(&'static str),
+    /// G487 carry: the engine cannot name this layer's guest layout, so the memory as the game holds it is the layer's (the sync gives nothing and
+    /// counts it, `note_layer_as_is`). Only under carry; strict gives `Refuse` of the layout's name.
+    AsIs,
 }
 
 /// Context for the layer sync of an image refill, apart from stencil write-back.
@@ -531,15 +548,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 return None;
             }
             if meta {
+                // G487 carry: never a refusal. The keys of a surface the image holds newest are answered uncompressed (`key_spans`, `serve_keys`);
+                // any other metadata is the memory as the game holds it.
+                if self.carrying() {
+                    return None;
+                }
                 let lo = a.max(r.base);
                 let hi = b.min(stop);
-                let bytes = GuestRange { base: lo, len: hi - lo };
                 // An image clear cannot supply encoded metadata. These are actual buffer
                 // writes from the game, checked only over the metadata portion of the read.
-                let supplied = self.contents.ledger.track && !D::SAVED_REPLAY
-                    && !arena.non_resident(bytes) && !arena.unordered_sparse_map(bytes, false)
-                    && !self.refills.voided.overlaps(lo, hi)
-                    && self.fill_cover_why(arena, lo, hi, 0).is_ok();
+                let supplied = self.meta_supplied(arena, lo, hi);
                 if !supplied {
                     self.note_guest_compressed("auxiliary_meeting", lo, Some(r));
                 }
@@ -572,6 +590,107 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let index = self.index();
         let first = index.aux_reach.partition_point(|&end| end <= r.base);
         !index.aux[first..].iter().take_while(|&&(a, ..)| a < end).any(|&(_, b, ..)| r.base < b)
+    }
+
+    /// G487 carry (live): the store's `stand.carry` is set and no stand-in is on (the test `display_source` makes). A missing proof of what a buffer reader
+    /// meets is then a count, not a refusal.
+    fn carrying(&self) -> bool {
+        self.stand.carry && !self.stand.on
+    }
+
+    /// Whether the game's own ordered buffer writes (receipted fills) cover the metadata bytes `[lo, hi)` (`lo < hi`): the arena then holds the
+    /// memory's keys, which an image clear cannot supply.
+    fn meta_supplied(&self, arena: &dyn Arena, lo: u64, hi: u64) -> bool {
+        let bytes = GuestRange { base: lo, len: hi - lo };
+        self.contents.ledger.track && !D::SAVED_REPLAY
+            && !arena.non_resident(bytes) && !arena.unordered_sparse_map(bytes, false)
+            && !self.refills.voided.overlaps(lo, hi)
+            && self.fill_cover_why(arena, lo, hi, 0).is_ok()
+    }
+
+    /// Whether some layer of the surface `e` at `base` has its newest bytes in the engine's image and the sync gives them plain: the blocks whose
+    /// keys are answered uncompressed. Cost: one layer judgment per layer, to the first that is the image's.
+    fn image_serves(&self, arena: &dyn Arena, base: u64, e: &Entry) -> bool {
+        let Some((_, _, layers)) = geometry(e) else { return false };
+        (0..layers).any(|l| self.layer_verdict(arena, base, e, l) == Verdict::Image)
+    }
+
+    /// G487 carry: the metadata ranges meeting `r` that are answered keys uncompressed: the HTILE of a depth surface (the plane index) and the last bound
+    /// DCC range of a colour compressed surface in `over` (the surfaces whose data meet `r`, `metastate::meta_span`), whose newest bytes are the engine's
+    /// image (`image_serves`) and which the game's own ordered buffer writes do not cover (`meta_supplied`). A piece is whole dwords inside the
+    /// range it belongs to (the fill is by dwords); a range that is not dword aligned (no AMD layout gives one) is left as the memory holds it. Metadata of
+    /// a surface the image does not hold newest is the memory as the game holds it. Empty unless carrying. Cost: one range scan of the plane index and one
+    /// walk of `over`, and a layer judgment per surface whose metadata meets `r`.
+    fn key_spans(&self, arena: &dyn Arena, r: GuestRange, over: &[u64]) -> Vec<GuestRange> {
+        let mut spans = Vec::new();
+        if !self.carrying() || r.len == 0 {
+            return spans;
+        }
+        let stop = r.base.saturating_add(r.len);
+        // The index lock is not held while the surfaces are judged (see `auxiliary_meeting`).
+        let mut metas: Vec<(u64, u64, u64)> = {
+            let h = self.index();
+            let first = h.aux_reach.partition_point(|&end| end <= r.base);
+            h.aux[first..].iter().take_while(|&&(a, ..)| a < stop).filter(|&&(_, b, meta, _)| meta && b > r.base).map(|&(a, b, _, owner)| (a, b, owner)).collect()
+        };
+        for &base in over {
+            let Some(e) = self.active.surfaces.get(&base) else { continue };
+            if e.aspect.contains(vk::ImageAspectFlags::COLOR) && e.compressed() && let Some((a, b)) = self.meta_span(base, e) && a < stop && r.base < b {
+                metas.push((a, b, base));
+            }
+        }
+        for (a, b, owner) in metas {
+            let Some(e) = self.active.surfaces.get(&owner) else { continue };
+            let (lo, hi) = (a.max(r.base), b.min(stop));
+            if lo >= hi || !self.image_serves(arena, owner, e) || self.meta_supplied(arena, lo, hi) {
+                continue;
+            }
+            let (lo, hi) = ((lo & !3).max(a), hi.saturating_add(3).min(u64::MAX - 3) & !3);
+            let hi = hi.min(b);
+            if lo >= hi || lo % 4 != 0 || hi % 4 != 0 {
+                continue;
+            }
+            spans.push(GuestRange { base: lo, len: hi - lo });
+        }
+        spans
+    }
+
+    /// G487 carry: the keys `key_spans` names are written uncompressed (every byte 0xFF, `cp_fill`) into the arena's device copy, in the recorder's
+    /// order, before the reader. Returns the ranges written. Err: the arena has no run for a range (nothing to write into).
+    fn serve_keys(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {
+        if !self.carrying() {
+            return Ok(0);
+        }
+        let over = self.over(r.base, r.base.saturating_add(r.len));
+        let spans = self.key_spans(io.arena, r, &over);
+        for span in &spans {
+            if io.arena.non_resident(*span) {
+                return Err(name::IMAGE_GPU_WRITTEN_NONRESIDENT);
+            }
+            let buf = io.arena.locate(*span).map_err(|_| name::IMAGE_GPU_WRITTEN_RANGE)?;
+            io.rec.cp_fill(buf, u32::MAX)?;
+            let n = CARRY_KEYS_SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 16 {
+                crate::info!("NFRAME LIVE guest_keys_uncompressed at={:#x}+{:#x}", span.base, span.len);
+            }
+        }
+        Ok(spans.len() as u32)
+    }
+
+    /// A layer whose guest layout the engine cannot name (`image_guest_layout_unknown`, `image_guest_format`, `image_guest_volume_tail`): strict
+    /// refuses by `why`; under carry the memory as the game holds it is the layer's (`Verdict::AsIs`).
+    fn layout_unnamed(&self, why: &'static str) -> Verdict {
+        if self.carrying() { Verdict::AsIs } else { Verdict::Refuse(why) }
+    }
+
+    /// A layer the sync gave as the memory holds it (`Verdict::AsIs`, asked by a real sync): one owed-read note of its command (`stand_in:guest_layout_as_is`
+    /// beside `read_before_write`, drained by the consumer's `take_stand_ins`), one count, and a plain line for the first 16. Cost: one push and one add.
+    fn note_layer_as_is(&self, base: u64, start: u64) {
+        self.owe_read(GUEST_LAYOUT_AS_IS, start);
+        let n = CARRY_LAYERS_AS_IS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 16 {
+            crate::info!("NFRAME LIVE guest_layout_as_is surface={base:#x} layer_at={start:#x}");
+        }
     }
 
     /// The depth images (by base) whose stencil plane meets `r`, in the plane index's order. `skip_served`: less the plane being served by its own refill
@@ -1072,7 +1191,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let v = self.layer_verdict_of(arena, base, e, layer);
         if self.census_on() {
             Counts::bump(&self.recorders.counts.verdicts, match v {
-                Verdict::Arena => 0,
+                Verdict::Arena | Verdict::AsIs => 0,
                 Verdict::Image => 1,
                 Verdict::Refuse(_) => 2,
             });
@@ -1235,12 +1354,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 return Verdict::Refuse(why);
             }
         }
-        let Ok(layout) = &e.layout else { return Verdict::Refuse(name::IMAGE_GUEST_LAYOUT_UNKNOWN) };
+        let Ok(layout) = &e.layout else { return self.layout_unnamed(name::IMAGE_GUEST_LAYOUT_UNKNOWN) };
         if u64::from(plane_bytes) != 1u64 << layout.elem_log2 {
-            return Verdict::Refuse(name::IMAGE_GUEST_FORMAT);
+            return self.layout_unnamed(name::IMAGE_GUEST_FORMAT);
         }
         if layout.thick.is_some() && layout.mips.iter().any(|m| m.tail.is_some()) {
-            return Verdict::Refuse(name::IMAGE_GUEST_VOLUME_TAIL);
+            return self.layout_unnamed(name::IMAGE_GUEST_VOLUME_TAIL);
         }
         // A multisampled image is read back by the engine's own kernels (`msaaroute`: Vulkan's `vkCmdCopyImageToBuffer` takes only a one-sample image): by the
         // storage use the image was made with, or the attachment route's fetch, or (a depth plane) a scratch and a copy where the device reports them.
@@ -1368,7 +1487,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 if best.is_some_and(|c| at >= c) {
                     break;
                 }
-                if at > base && self.layer_verdict(arena, b, e, l) != Verdict::Arena {
+                if at > base && !matches!(self.layer_verdict(arena, b, e, l), Verdict::Arena | Verdict::AsIs) {
                     best = Some(at);
                     break;
                 }
@@ -1413,8 +1532,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let over = self.over(r.base, end);
         let met = !over.is_empty();
         let writers = self.refill_writers(refill);
-        let owed = over.into_iter().any(|b| self.first_owed(arena, b, r, writers).is_some()) || self.auxiliary_meeting(arena, r, refill).is_some() || self.uncovered_hole(arena, r).is_some()
-            || !self.stencil_sync_plan(arena, r).is_empty();
+        let owed = over.iter().any(|&b| self.first_owed(arena, b, r, writers).is_some()) || self.auxiliary_meeting(arena, r, refill).is_some() || self.uncovered_hole(arena, r).is_some()
+            || !self.stencil_sync_plan(arena, r).is_empty() || !self.key_spans(arena, r, &over).is_empty();
         (met, owed)
     }
 
@@ -1665,6 +1784,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     Verdict::Arena => {}
                     Verdict::Image if COLLECT => owed.push(l),
                     Verdict::Image => {}
+                    Verdict::AsIs => {
+                        if COLLECT {
+                            self.note_layer_as_is(base, start);
+                        }
+                    }
                     Verdict::Refuse(n) => {
                         if n == name::IMAGE_TWO_HOMES && self.contents.ledger.home_trace_active() {
                             let site = if COLLECT { "sync_unordered" } else { "preflight_unordered" };
@@ -1821,6 +1945,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     fn sync_to_arena_in(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {
+        let synced = self.sync_layers_in(io, r)?;
+        // G487 carry: the metadata of the surfaces the sync gave plain answers keys uncompressed (nothing without carry).
+        Ok(synced + self.serve_keys(io, r)?)
+    }
+
+    fn sync_layers_in(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {
         let plan = self.guest_sync_check::<true, false>(io.arena, r).value?;
         // The stencil planes the range meets whose newest bytes are the aspect's (`alias/stencil_home.rs`): disjoint bytes from the colour and depth layers'.
         let stencil = self.stencil_sync_plan(io.arena, r);
@@ -5212,5 +5342,134 @@ mod tests {
         s.meta_filled_with(range(a), 0, None);
         assert_eq!(held(&s, a).1, None);
         assert_eq!(held(&s, b).1, Some(regs(0.5, Some(7))));
+    }
+
+    // ---- G487 carry (unit N4). Not run in the lane (G484); the merge runs the filter `n20n4_`. ----
+
+    /// Records the fills a sync asks for (offset, length, word) and nothing else.
+    #[derive(Default)]
+    struct FillRecorder(Vec<(u64, u64, u32)>);
+
+    impl Recorder for FillRecorder {
+        fn cmd(&mut self) -> vk::CommandBuffer { vk::CommandBuffer::from_raw(1) }
+        fn buffer_use(&mut self, _: BufRef, _: Use) { panic!("no buffer use") }
+        fn image_use(&mut self, _: vk::Image, _: vk::ImageAspectFlags, _: Use) { panic!("no image use") }
+        fn cp_write(&mut self, _: BufRef, _: &[u32]) -> Result<(), &'static str> { panic!("no CP write") }
+        fn cp_copy(&mut self, _: BufRef, _: BufRef) -> Result<(), &'static str> { panic!("no CP copy") }
+        fn cp_fill(&mut self, dst: BufRef, value: u32) -> Result<(), &'static str> {
+            self.0.push((dst.offset, dst.len, value));
+            Ok(())
+        }
+        fn read_back(&mut self, _: BufRef, _: &mut [u8]) -> Result<(), &'static str> { panic!("no readback") }
+    }
+
+    /// R9 under carry: a layer whose guest layout the engine cannot name (no layout, or an element that is not the format's) is the memory as the
+    /// game holds it: no refusal, the sync is still asked (it counts, one owed-read note a layer), and a pointer is not cut at it. Strict (carry off)
+    /// refuses each by its own name and cuts there (must change nothing). A stand-in (`stand.on`) is not carry.
+    #[test]
+    fn n20n4_carry_gives_the_memory_for_a_layout_the_engine_cannot_name() {
+        let cases: [(&str, fn(&mut Entry), &'static str); 2] = [
+            ("no layout", |e| e.layout = Err(crate::gpu::native_frame::detile::Refusal::FormatUnmapped), name::IMAGE_GUEST_LAYOUT_UNKNOWN),
+            ("an element that is not the format's", |e| e.format = vk::Format::R8_UNORM, name::IMAGE_GUEST_FORMAT),
+        ];
+        for (what, edit, strict_name) in cases {
+            let (mut s, a, ss) = store(edit);
+            s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
+            let all = GuestRange { base: BASE, len: 2 * ss };
+            let first = |s: &CensusImages| s.layer_verdict(&a, BASE, &s.active.surfaces[&BASE], 0);
+            assert_eq!(first(&s), Verdict::Refuse(strict_name), "{what}: strict refuses");
+            assert_eq!(s.guest_sync_refusal_of(&a, all), Some(strict_name), "{what}");
+            assert_eq!(s.guest_cut_of(&a, BASE - 0x1000), Some(BASE), "{what}: strict cuts a pointer there");
+            assert!(s.guest_sync_layers::<true>(&a, all, None).is_err(), "{what}");
+            // A stand-in is not carry.
+            s.stand.carry = true;
+            s.stand.on = true;
+            assert_eq!(first(&s), Verdict::Refuse(strict_name), "{what}: run-all keeps its answer");
+            s.stand.on = false;
+            assert_eq!(first(&s), Verdict::AsIs, "{what}");
+            assert_eq!(s.guest_sync_refusal_of(&a, all), None, "{what}");
+            assert!(s.guest_sync_owed_of(&a, all), "{what}: the layer is still owed a sync call, which counts it");
+            assert_eq!(s.guest_cut_of(&a, BASE - 0x1000), None, "{what}: the memory is the layer's, no cut");
+            // A real sync request (COLLECT) gives no layer to copy and notes each layer given as the memory holds it.
+            assert!(s.stand.owed.borrow().is_empty());
+            let plan = s.guest_sync_layers::<true>(&a, all, None).unwrap();
+            assert!(plan.is_empty(), "{what}: nothing is copied");
+            let owed = s.stand.owed.borrow();
+            assert!(!owed.is_empty() && owed.iter().all(|&(n, at)| n == GUEST_LAYOUT_AS_IS && at >= BASE), "{what}: {owed:?}");
+            drop(owed);
+            assert!(CARRY_LAYERS_AS_IS.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+            s.stand.owed.borrow_mut().clear();
+            done(s);
+        }
+    }
+
+    /// The meta range of a colour compressed surface and the data of one layer of it, in one read: under carry the sync answers the range keys
+    /// uncompressed (one `cp_fill` of 0xFF over the metadata), strict answers nothing. The same for a range of whole dwords inside the metadata only.
+    #[test]
+    fn n20n4_carry_answers_keys_uncompressed_for_the_metadata_of_plain_served_data() {
+        let (mut s, a, ss) = store(|e| e.dcc = true);
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
+        let meta = GuestRange { base: BASE + 2 * ss, len: 0x1000 };
+        s.meta_note_dcc(BASE, meta.base, meta.len);
+        let read = GuestRange { base: BASE + ss, len: ss + 0x1000 };
+        let over = s.over(read.base, read.base + read.len);
+        assert_eq!(over, vec![BASE]);
+        assert!(s.key_spans(&a, read, &over).is_empty(), "strict answers no keys");
+        let mut recorder = FillRecorder::default();
+        assert_eq!(s.serve_keys(&mut Io { arena: &a, rec: &mut recorder, holes: &mut Sink }, read), Ok(0));
+        assert!(recorder.0.is_empty());
+
+        s.stand.carry = true;
+        assert_eq!(s.key_spans(&a, read, &over), vec![meta]);
+        assert!(s.guest_sync_owed_of(&a, read));
+        assert_eq!(s.serve_keys(&mut Io { arena: &a, rec: &mut recorder, holes: &mut Sink }, read), Ok(1));
+        assert_eq!(recorder.0, vec![(2 * ss, 0x1000, u32::MAX)], "every byte of the metadata is 0xFF");
+        assert!(CARRY_KEYS_SERVED.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+
+        // A read that holds only part of the metadata (its last byte inside the fifth dword) is answered in whole dwords inside the metadata
+        // range, and only a read that also meets the surface's data (the DCC range of a colour surface is found through its data).
+        let part = GuestRange { base: BASE + 2 * ss - 2, len: 0x15 };
+        let over = s.over(part.base, part.base + part.len);
+        assert_eq!(s.key_spans(&a, part, &over), vec![GuestRange { base: meta.base, len: 0x14 }]);
+        let only = GuestRange { base: meta.base + 6, len: 0x13 };
+        let over = s.over(only.base, only.base + only.len);
+        assert!(over.is_empty() && s.key_spans(&a, only, &over).is_empty(), "the metadata alone, no data of the surface: the memory as it is");
+
+        // A metadata range that is not dword aligned has no fill form: left as the memory holds it.
+        s.meta_note_dcc(BASE, meta.base + 2, 0x1000);
+        let over = s.over(read.base, read.base + read.len);
+        assert!(s.key_spans(&a, read, &over).is_empty());
+        done(s);
+    }
+
+    /// The keys are answered only for the blocks the image gives plain: a surface no command wrote (the memory holds it) and a read that meets no
+    /// metadata answer nothing. A plain surface without DCC has no metadata to answer.
+    #[test]
+    fn n20n4_carry_answers_no_keys_where_the_image_gives_nothing() {
+        // A compressed surface the image never wrote: its layers are the arena's, so are its keys.
+        let (mut s, a, ss) = store(|e| e.dcc = true);
+        let meta = GuestRange { base: BASE + 2 * ss, len: 0x1000 };
+        s.meta_note_dcc(BASE, meta.base, meta.len);
+        s.stand.carry = true;
+        let read = GuestRange { base: BASE + ss, len: ss + 0x1000 };
+        let over = s.over(read.base, read.base + read.len);
+        assert!(s.key_spans(&a, read, &over).is_empty());
+        done(s);
+        // A surface the image wrote that holds no DCC range (never bound as a target): nothing to answer.
+        let (mut s, a, ss) = store(|e| e.dcc = true);
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
+        s.stand.carry = true;
+        let read = GuestRange { base: BASE, len: 2 * ss + 0x1000 };
+        let over = s.over(read.base, read.base + read.len);
+        assert!(s.key_spans(&a, read, &over).is_empty());
+        // The read meets the data only: no metadata, no keys.
+        s.meta_note_dcc(BASE, BASE + 3 * ss, 0x1000);
+        let read = GuestRange { base: BASE, len: ss };
+        let over = s.over(read.base, read.base + read.len);
+        assert!(s.key_spans(&a, read, &over).is_empty());
+        // An empty read.
+        let empty = GuestRange { base: BASE, len: 0 };
+        assert!(s.key_spans(&a, empty, &over).is_empty());
+        done(s);
     }
 }

@@ -25,6 +25,21 @@ struct Planner<'a> {
     aliases: &'a Aliases<'a>,
     contents: &'a dyn ContentState,
     upload: Option<&'a mut dyn ConversionUpload>,
+    /// G487 carry (live, `stand.carry`, `stand.on` unset): a missing proof of a buffer reader's metadata or guest layout is a count, not a
+    /// refusal (`work_with`). False for every planner a caller builds with `transfer_planner`: strict and replay answers are unchanged.
+    carry: bool,
+}
+
+/// G487 carry: the transfers planned since boot that were answered from the memory as it is, or with keys uncompressed (`note_carried`). For the
+/// status row (the owner of `live.rs` reads it through `images`).
+pub(super) static CARRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// G487 carry: one count and, for the first 16, one plain line for a transfer answered under carry (`case` names the rule). Cost: one atomic add.
+fn note_carried(case: &'static str, bytes: GuestRange) {
+    let n = CARRIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 16 {
+        crate::info!("NFRAME LIVE transfer_carried case={case} at={:#x}+{:#x}", bytes.base, bytes.len);
+    }
 }
 
 /// One plain line when a transfer plan is refused `image_guest_bytes_compressed` (the line of `NativeImages::note_guest_compressed`; the
@@ -46,11 +61,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         contents: &'a dyn ContentState,
         upload: Option<&'a mut dyn ConversionUpload>,
     ) -> impl TransferPlanner + 'a {
+        Self::transfer_planner_carrying(history, aliases, contents, upload, false)
+    }
+
+    /// [`Self::transfer_planner`] with the G487 carry rules (`carry`: `stand.carry` and not `stand.on`, the live store). Under carry a buffer
+    /// reader's piece is never refused for its metadata or its guest layout: the metadata of bytes the engine's image gives plain answers keys
+    /// uncompressed (every byte 0xFF: Mesa `DCC_UNCOMPRESSED`; an HTILE word of all ones has zmask 0xF and smem 3, `metastate::htile_uncompressed`), and
+    /// an image whose guest layout cannot be named gives the memory as the game holds it, counted (`CARRIED`). An image destination keeps its
+    /// refusals (its contents are taken from memory by `standin::carry_upload`).
+    pub(crate) fn transfer_planner_carrying<'a>(
+        history: &'a History<'a>,
+        aliases: &'a Aliases<'a>,
+        contents: &'a dyn ContentState,
+        upload: Option<&'a mut dyn ConversionUpload>,
+        carry: bool,
+    ) -> impl TransferPlanner + 'a {
         Planner {
             history,
             aliases,
             contents,
             upload,
+            carry,
         }
     }
 
@@ -115,6 +146,8 @@ enum Work {
     Image(Surface, Surface, vk::ImageCopy),
     Upload(BufRef, Surface, vk::BufferImageCopy),
     Export(Surface, BufRef, vk::BufferImageCopy),
+    /// G487 carry: the range's every byte becomes 0xFF (`vkCmdFillBuffer`): the metadata of blocks served plain, keys uncompressed.
+    Keys(BufRef),
 }
 
 fn same_image_span(from: Resource, to: Resource) -> bool {
@@ -478,6 +511,7 @@ impl Planner<'_> {
         Ok(())
     }
 
+    #[cfg(test)]
     fn work(
         history: &dyn ResourceHistory,
         source: &ResourceVersion,
@@ -487,6 +521,23 @@ impl Planner<'_> {
         source_backing: Backing,
         target_backing: Backing,
         access: Access,
+    ) -> Result<(Work, Content), &'static str> {
+        Self::work_with(history, source, from, to, destination, source_backing, target_backing, access, false)
+    }
+
+    /// The work that makes `to` hold what `from` holds. `carry`: see [`NativeImages::transfer_planner_carrying`]; with it false every answer
+    /// and refusal is the strict one.
+    #[allow(clippy::too_many_arguments)]
+    fn work_with(
+        history: &dyn ResourceHistory,
+        source: &ResourceVersion,
+        from: Region,
+        to: Region,
+        destination: Region,
+        source_backing: Backing,
+        target_backing: Backing,
+        access: Access,
+        carry: bool,
     ) -> Result<(Work, Content), &'static str> {
         let from_image = matches!(from.resource, Resource::Image { .. });
         let to_image = matches!(to.resource, Resource::Image { .. });
@@ -505,10 +556,25 @@ impl Planner<'_> {
         if matches!(to.resource, Resource::Metadata(_))
             && (!matches!(from.resource, Resource::Metadata(_)) || !byte_content)
         {
-            note_compressed("transfer_into_metadata", to.bytes, Some(access));
-            return Err("image_guest_bytes_compressed");
+            if !carry {
+                note_compressed("transfer_into_metadata", to.bytes, Some(access));
+                return Err("image_guest_bytes_compressed");
+            }
+            // G487 carry: the bytes the game copied into its metadata (a buffer holding plain bytes) are copied below, as any buffer bytes are. The
+            // newest producer of these metadata bytes being anything else (an engine image, a host upload, contents that are no bytes) means the
+            // data it made is served plain (an image's texels, never compressed blocks: the engine keeps no compression), and the metadata of
+            // plain blocks says so: every key uncompressed. No encoding is made and no GPU output is read by the CPU. A range that is not whole
+            // dwords has no `vkCmdFillBuffer` form (the metadata of DCC and HTILE is dword aligned, so this is a malformed region only).
+            if !(matches!(from.resource, Resource::Buffer(_)) && byte_content) {
+                let dst = byte_buffer(destination, to.bytes)?;
+                if dst.offset % 4 != 0 || dst.len % 4 != 0 || dst.len == 0 {
+                    return Err("resource_transfer_bounds");
+                }
+                note_carried("transfer_keys_uncompressed", to.bytes);
+                return Ok((Work::Keys(dst), Content::Plain));
+            }
         }
-        if to_image && matches!(from.resource, Resource::Metadata(_)) {
+        if to_image && matches!(from.resource, Resource::Metadata(_)) && !carry {
             note_compressed("transfer_metadata_into_image", from.bytes, Some(access));
             return Err("image_guest_bytes_compressed");
         }
@@ -571,15 +637,34 @@ impl Planner<'_> {
                 ))
             }
             (true, false) => {
-                let src = Self::cell(history, from)?;
-                let dst = byte_buffer(destination, to.bytes)?;
-                if src.has_metadata {
-                    Self::colour_clear_of_metadata(history, from)?;
+                let exported: Result<(Work, Content), &'static str> = (|| {
+                    let src = Self::cell(history, from)?;
+                    let dst = byte_buffer(destination, to.bytes)?;
+                    if src.has_metadata {
+                        match Self::colour_clear_of_metadata(history, from) {
+                            // G487 carry: the texels go out whole. A metadata range inside the colour bytes of its own image has no AMD layout
+                            // (DCC and HTILE have their own base registers), so the overlap is a malformed region, counted.
+                            Err("image_guest_bytes_compressed") if carry => {
+                                note_carried("transfer_colour_meets_metadata", from.bytes)
+                            }
+                            other => other?,
+                        }
+                    }
+                    Ok((
+                        Work::Export(src.surface, dst, src.linear_export(dst)?),
+                        Content::Plain,
+                    ))
+                })();
+                match exported {
+                    // G487 carry: the engine cannot lay this image out in guest bytes here (tiled, several levels or layers, a block format, a
+                    // volume, repacked texels). The reader gets the memory as the game holds it, counted. (The tiled guest bytes of an image
+                    // newer than memory are `guestsync::sync_to_arena`'s, by the tile kernel.)
+                    Err("image_guest_layout_unknown") if carry => {
+                        note_carried("transfer_layout_as_is", from.bytes);
+                        Ok((Work::Direct, Content::Plain))
+                    }
+                    other => other,
                 }
-                Ok((
-                    Work::Export(src.surface, dst, src.linear_export(dst)?),
-                    Content::Plain,
-                ))
             }
             (true, true) => {
                 let src = Self::cell(history, from)?;
@@ -591,6 +676,11 @@ impl Planner<'_> {
                     Work::Image(src.surface, dst.surface, src.image_copy(&dst)?),
                     Content::Native,
                 ))
+            }
+            // G487 carry: a buffer that no byte form describes (its newest producer is not bytes) is the memory as the game holds it, counted.
+            _ if carry && !to_image => {
+                note_carried("transfer_layout_as_is", to.bytes);
+                Ok((Work::Direct, Content::Plain))
             }
             _ => Err("image_guest_layout_unknown"),
         }
@@ -674,11 +764,16 @@ impl Planner<'_> {
         {
             from.rect = Some(rect);
         }
-        if matches!(from.resource, Resource::Metadata(_))
-            && self.contents.metadata(bytes, access)? != version.id
-        {
-            note_compressed("transfer_metadata_version_changed", bytes, Some(access));
-            return Err("image_guest_bytes_compressed");
+        if matches!(from.resource, Resource::Metadata(_)) {
+            if self.carry {
+                // G487 carry: the receipt of the metadata moved (or none is proven): the bytes are the memory's as the game holds them now.
+                if self.contents.metadata(bytes, access) != Ok(version.id) {
+                    note_carried("transfer_metadata_version_changed", bytes);
+                }
+            } else if self.contents.metadata(bytes, access)? != version.id {
+                note_compressed("transfer_metadata_version_changed", bytes, Some(access));
+                return Err("image_guest_bytes_compressed");
+            }
         }
         if let Producer::Gpu { ref write, .. } = version.producer {
             let order = arena.queue_order()?;
@@ -704,7 +799,7 @@ impl Planner<'_> {
         let mut output = None;
         (self.history)(&mut |history| {
             let pinned = history.revalidate(version.id, from, source_backing, access)?;
-            output = Some(Self::work(
+            output = Some(Self::work_with(
                 history,
                 pinned,
                 from,
@@ -713,6 +808,7 @@ impl Planner<'_> {
                 source_backing,
                 target_backing,
                 access,
+                self.carry,
             )?);
             Ok(())
         })?;
@@ -981,6 +1077,7 @@ impl Work {
                 image_use(rec, src, Use::TransferSrc);
                 rec.buffer_use(dst, Use::TransferDst);
             }
+            Work::Keys(dst) => rec.buffer_use(dst, Use::TransferDst),
         }
         if let Some(why) = rec.failed() {
             return Err(why);
@@ -1028,6 +1125,9 @@ impl Work {
                     dst.buffer,
                     &[copy],
                 ),
+                Work::Keys(dst) => {
+                    crate::gpu::vk::ctx().device.cmd_fill_buffer(cb, dst.buffer, dst.offset, dst.len, u32::MAX)
+                }
             }
         }
         rec.failed().map_or(Ok(()), Err)
@@ -1288,5 +1388,149 @@ mod tests {
         let from = buffer(f.image.bytes, false);
         let to = f.image;
         assert!(serve(from, Content::Plain, to, &mut f).is_ok());
+    }
+
+    // ---- G487 carry (unit N4). Not run in the lane (G484); the merge runs the filter `n20n4_`. ----
+
+    /// `serve` under carry (`Planner::work_with` with `carry` true).
+    fn serve_carrying(
+        source: Region, content: Content, to: Region, fixture: &mut Fixture,
+    ) -> Result<(Work, Content), &'static str> {
+        let version = version(source, content);
+        Planner::work_with(
+            fixture.store.resource_history(),
+            &version,
+            source,
+            to,
+            to,
+            backing(source.bytes),
+            backing(to.bytes),
+            Access::CpuRead { slot: None },
+            true,
+        )
+    }
+
+    /// A buffer region of its own buffer handle (`raw`) and binding offset, so two of them never overlap as one buffer.
+    fn buffer_at(raw: u64, offset: u64, bytes: GuestRange, metadata: bool) -> Region {
+        let binding = BufRef { buffer: vk::Buffer::from_raw(raw), offset, len: bytes.len };
+        Region {
+            resource: if metadata { Resource::Metadata(binding) } else { Resource::Buffer(binding) },
+            bytes,
+            rect: None,
+            z: None,
+            samples: None,
+        }
+    }
+
+    /// R8 under carry: the metadata of a range the engine's image gives plain answers keys uncompressed (one fill of 0xFF bytes over the
+    /// metadata range), where strict refuses `image_guest_bytes_compressed`. The game's own bytes copied into its metadata are copied, not
+    /// replaced by keys. A range that is not whole dwords has no fill form and is named.
+    #[test]
+    fn n20n4_carry_answers_the_metadata_of_plain_blocks_with_keys() {
+        let mut f = fixture(true, &[META]);
+        let to = buffer(META, true);
+        assert_eq!(serve(f.image, Content::Native, to, &mut f).err(), Some("image_guest_bytes_compressed"), "strict refuses");
+        let (work, content) = serve_carrying(f.image, Content::Native, to, &mut f).unwrap();
+        assert!(matches!(content, Content::Plain));
+        let Work::Keys(keys) = work else { panic!("the metadata of plain blocks is filled with keys") };
+        assert_eq!((keys.buffer, keys.offset, keys.len), (vk::Buffer::from_raw(9), 0, META.len));
+
+        // The game's own plain bytes copied into its metadata stay a copy of those bytes.
+        let source = buffer_at(10, 0, GuestRange { base: BASE + 0x200_0000, len: META.len }, false);
+        assert_eq!(serve(source, Content::Plain, to, &mut f).err(), Some("image_guest_bytes_compressed"), "strict refuses");
+        let (work, content) = serve_carrying(source, Content::Plain, to, &mut f).unwrap();
+        assert!(matches!(content, Content::Plain));
+        let Work::Buffer(src, dst) = work else { panic!("a byte copy") };
+        assert_eq!((src.buffer, dst.buffer), (vk::Buffer::from_raw(10), vk::Buffer::from_raw(9)));
+
+        // Metadata that is already bytes in a metadata buffer copies as strict does (must change nothing).
+        let meta_source = buffer_at(11, 0, GuestRange { base: BASE + 0x300_0000, len: META.len }, true);
+        let strict = serve(meta_source, Content::Plain, to, &mut f).unwrap();
+        let carried = serve_carrying(meta_source, Content::Plain, to, &mut f).unwrap();
+        assert!(matches!((strict.0, carried.0), (Work::Buffer(..), Work::Buffer(..))));
+
+        // A destination that is not whole dwords has no fill form.
+        let odd = buffer_at(9, 2, GuestRange { base: META.base, len: 0x40 }, true);
+        assert_eq!(serve_carrying(f.image, Content::Native, odd, &mut f).err(), Some("resource_transfer_bounds"));
+        let short = buffer_at(9, 0, GuestRange { base: META.base, len: 0x3e }, true);
+        assert_eq!(serve_carrying(f.image, Content::Native, short, &mut f).err(), Some("resource_transfer_bounds"));
+    }
+
+    /// R8 under carry: bytes the game wrote into its metadata, read as an image's bytes, are image bytes (a buffer holds them, a linear image is
+    /// made from them as from any bytes). Strict keeps `image_guest_bytes_compressed`.
+    #[test]
+    fn n20n4_carry_takes_a_metadata_source_into_an_image_as_bytes() {
+        let mut f = fixture(true, &[]);
+        let meta = buffer(META, true);
+        let to = f.image;
+        assert_eq!(serve(meta, Content::Plain, to, &mut f).err(), Some("image_guest_bytes_compressed"), "strict refuses");
+        let (work, content) = serve_carrying(meta, Content::Plain, to, &mut f).unwrap();
+        assert!(matches!(work, Work::Upload(..)));
+        assert!(matches!(content, Content::Native));
+        // An image that carries metadata still cannot take bytes into its texels here: that refusal is the layout's, named as before.
+        let mut g = fixture(true, &[META]);
+        let (meta, to) = (buffer(META, true), g.image);
+        assert_eq!(serve_carrying(meta, Content::Plain, to, &mut g).err(), Some("image_guest_layout_unknown"));
+    }
+
+    /// R8 under carry: an export of colour bytes that meet metadata goes out whole (strict refuses).
+    #[test]
+    fn n20n4_carry_exports_colour_bytes_that_meet_metadata() {
+        let mut f = fixture(true, &[GuestRange { base: BASE + 0x100, len: 0x40 }]);
+        let to = buffer(f.image.bytes, false);
+        assert_eq!(exported(serve(f.image, Content::Native, to, &mut f)).err(), Some("image_guest_bytes_compressed"));
+        let (from, dst, copy) = exported(serve_carrying(f.image, Content::Native, to, &mut f)).unwrap();
+        let Resource::Image { surface, .. } = f.image.resource else { unreachable!() };
+        assert_eq!(from, surface);
+        assert_eq!((dst.offset, dst.len, copy.buffer_offset), (0, f.image.bytes.len, 0));
+    }
+
+    /// R9 under carry: an image whose guest bytes this planner cannot lay out gives the memory as it is (`Work::Direct`, no command), where strict
+    /// refuses `image_guest_layout_unknown`. A plain linear image is exported as strict does (must change nothing). A buffer whose newest producer is
+    /// no bytes gives the memory as it is. An image destination keeps its refusal.
+    #[test]
+    fn n20n4_carry_gives_memory_as_is_for_a_layout_the_planner_cannot_name() {
+        for metadata in [&[][..], &[META][..]] {
+            let mut f = fixture(false, metadata);
+            let to = buffer(f.image.bytes, false);
+            assert_eq!(exported(serve(f.image, Content::Native, to, &mut f)).err(), Some("image_guest_layout_unknown"), "strict refuses");
+            let (work, content) = serve_carrying(f.image, Content::Native, to, &mut f).unwrap();
+            assert!(matches!(work, Work::Direct) && matches!(content, Content::Plain));
+        }
+        // A plain linear image: the same export either way.
+        let mut f = fixture(true, &[]);
+        let to = buffer(f.image.bytes, false);
+        let strict = exported(serve(f.image, Content::Native, to, &mut f)).unwrap();
+        let carried = exported(serve_carrying(f.image, Content::Native, to, &mut f)).unwrap();
+        assert_eq!((strict.1, strict.2.buffer_offset), (carried.1, carried.2.buffer_offset));
+        // A buffer read of a buffer whose content is no bytes.
+        let bytes = GuestRange { base: BASE + 0x400_0000, len: 0x100 };
+        let (from, to) = (buffer_at(10, 0, bytes, false), buffer_at(9, 0, bytes, false));
+        assert_eq!(serve(from, Content::Native, to, &mut f).err(), Some("image_guest_layout_unknown"), "strict refuses");
+        let (work, _) = serve_carrying(from, Content::Native, to, &mut f).unwrap();
+        assert!(matches!(work, Work::Direct));
+        // An image destination from a buffer that is no bytes: no layout-free way to make the texels here (`standin::carry_upload` makes them
+        // from memory), so the refusal stays.
+        let to = f.image;
+        assert_eq!(serve_carrying(from, Content::Native, to, &mut f).err(), Some("image_guest_layout_unknown"));
+    }
+
+    /// Must change nothing: the carry flag off answers every case the strict tests above give.
+    #[test]
+    fn n20n4_carry_off_is_the_strict_answer() {
+        let mut f = fixture(true, &[META]);
+        let to = buffer(META, true);
+        let off = Planner::work_with(
+            f.store.resource_history(),
+            &version(f.image, Content::Native),
+            f.image,
+            to,
+            to,
+            backing(f.image.bytes),
+            backing(to.bytes),
+            Access::CpuRead { slot: None },
+            false,
+        );
+        assert_eq!(off.err(), Some("image_guest_bytes_compressed"));
     }
 }

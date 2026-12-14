@@ -93,19 +93,21 @@ fn push_run(draws: &mut Vec<Range<u32>>, run: Range<u32>) -> Result<(), &'static
 /// Position first, followed by all exported locations in ascending order.
 /// Each value occupies one vec4 in a StorageBuffer record. K establishes the
 /// interpolation qualifiers and writes three post-vertex records per rectangle.
+/// The two prepared near/far clip distances optionally occupy the next vec4.
 /// A layer export appends one vec4, with the numeric layer in its first
 /// component. K and G prove that layer is within the bound attachment range.
-/// Viewport and clip-distance exports require a different prepared interface.
+/// Other built-in exports require a different prepared interface.
 pub(crate) struct RectangleRows {
     pub smooth: u32,
     pub flat: u32,
     pub last: bool,
+    pub clip_planes: bool,
     pub layer: bool,
 }
 
 impl RectangleRows {
     fn fields_per_vertex(&self) -> u32 {
-        1 + (self.smooth | self.flat).count_ones() + u32::from(self.layer)
+        1 + (self.smooth | self.flat).count_ones() + u32::from(self.clip_planes) + u32::from(self.layer)
     }
 
     pub(crate) fn byte_count(&self, rectangles: u32) -> Result<u64, &'static str> {
@@ -124,21 +126,36 @@ impl RectangleRows {
     /// vertices as a strip for each rectangle, with firstVertex = 4 * rectangle
     /// number, or emits that index stream with a strip restart between
     /// rectangles. Primitive/instance-dependent inputs stay in the records.
-    pub(crate) fn vertex_stage(&self, set: u32, binding: u32, shader_output_layer: bool) -> Result<Vec<u32>, &'static str> {
+    pub(crate) fn vertex_stage(&self, set: u32, binding: u32, offer: &rdna::translate::posexport::Offer) -> Result<Vec<u32>, &'static str> {
+        use rdna::translate::posexport::refusal;
         use rspirv::{
             binary::Assemble,
             dr::{Builder, Operand},
             spirv::{self, BuiltIn, Decoration as D, StorageClass as S},
         };
         self.byte_count(0)?;
-        if self.layer && !shader_output_layer {
-            return Err(rdna::translate::posexport::refusal::DEVICE_LAYER);
+        if self.layer && !offer.output_layer {
+            return Err(refusal::DEVICE_LAYER);
+        }
+        if self.clip_planes {
+            if !offer.clip_distance {
+                return Err(refusal::DEVICE_CLIP);
+            }
+            if offer.max_clip < 2 {
+                return Err(refusal::DEVICE_MAX_CLIP);
+            }
+            if offer.max_combined < 2 {
+                return Err(refusal::DEVICE_MAX_COMBINED);
+            }
         }
         let mut b = Builder::new();
         b.set_version(1, if self.layer { 5 } else { 3 });
         b.capability(spirv::Capability::Shader);
         if self.layer {
             b.capability(spirv::Capability::ShaderLayer);
+        }
+        if self.clip_planes {
+            b.capability(spirv::Capability::ClipDistance);
         }
         b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
         let uint = b.type_int(32, 0);
@@ -183,6 +200,14 @@ impl RectangleRows {
         let one = b.constant_bit32(uint, 1);
         let two = b.constant_bit32(uint, 2);
         let three = b.constant_bit32(uint, 3);
+        let clip = self.clip_planes.then(|| {
+            let array = b.type_array(float, two);
+            let ptr = b.type_pointer(None, S::Output, array);
+            let output = b.variable(ptr, None, S::Output, None);
+            b.decorate(output, D::BuiltIn, [Operand::BuiltIn(BuiltIn::ClipDistance)]);
+            fields.push((output, false));
+            (output, array)
+        });
         let stride = b.constant_bit32(uint, self.fields_per_vertex());
         let first_stride = b.constant_bit32(uint, 3 * self.fields_per_vertex());
         let flat_corner = if self.last { two } else { zero };
@@ -204,10 +229,22 @@ impl RectangleRows {
             let ptr = b.access_chain(row_ptr, None, source, [zero, element]).unwrap();
             b.load(vec4, None, ptr, None, []).unwrap()
         };
+        let store = |b: &mut Builder, output, packed| {
+            let value = if let Some((clip_output, array)) = clip
+                && output == clip_output
+            {
+                let near = b.composite_extract(float, None, packed, [0]).unwrap();
+                let far = b.composite_extract(float, None, packed, [1]).unwrap();
+                b.composite_construct(array, None, [near, far]).unwrap()
+            } else {
+                packed
+            };
+            b.store(output, value, None, []).unwrap();
+        };
         for (field, &(output, _)) in fields.iter().enumerate().filter(|&(_, &(_, flat))| flat) {
             let field = b.constant_bit32(uint, field as u32);
             let value = load(&mut b, flat_corner, field);
-            b.store(output, value, None, []).unwrap();
+            store(&mut b, output, value);
         }
         if let Some(output) = layer {
             let field = b.constant_bit32(uint, fields.len() as u32);
@@ -230,14 +267,14 @@ impl RectangleRows {
             let side_b = load(&mut b, two, field);
             let sum = b.f_add(vec4, None, side_a, side_b).unwrap();
             let value = b.f_sub(vec4, None, sum, origin).unwrap();
-            b.store(output, value, None, []).unwrap();
+            store(&mut b, output, value);
         }
         b.branch(end).unwrap();
         b.begin_block(Some(copy)).unwrap();
         for (field, &(output, _)) in fields.iter().enumerate().filter(|&(_, &(_, flat))| !flat) {
             let field = b.constant_bit32(uint, field as u32);
             let value = load(&mut b, corner, field);
-            b.store(output, value, None, []).unwrap();
+            store(&mut b, output, value);
         }
         b.branch(end).unwrap();
         b.begin_block(Some(end)).unwrap();

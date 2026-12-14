@@ -31,7 +31,7 @@ impl Route {
     }
 }
 
-const ROWS: RectangleRows = RectangleRows { smooth: 1, flat: 0, last: false, layer: true };
+const ROWS: RectangleRows = RectangleRows { smooth: 1, flat: 0, last: false, clip_planes: true, layer: true };
 
 /// The existing geometry form is the reference. Compare the native strip made
 /// from the converted vertices with both it and an explicit four-vertex
@@ -50,17 +50,19 @@ fn wave3_direct_control() {
     let indexed = render(&[&first, &second], Route::ConvertedIndexed);
     let mut control_a = [first[0], first[1], first[2], first[0]];
     control_a[3][..2].copy_from_slice(&[0.5, 0.5]);
+    control_a[3][8] = 1.25;
     let mut control_b = [second[0], second[1], second[2], second[0]];
     control_b[3][..2].copy_from_slice(&[1.0, 1.0]);
+    control_b[3][8] = 1.75;
     for vertex in control_a.iter_mut().chain(control_b.iter_mut()) {
-        vertex[8] = 1.0;
+        vertex[12] = 1.0;
     }
     let control = render(&[&control_a, &control_b], Route::Direct);
 
     assert_eq!(original, converted);
     assert_eq!(original, indexed);
     assert_eq!(original, control);
-    let [overlap, first_only, second_only, outside] = [3 * 8 + 3, 0, 63, 7].map(|pixel| pixel + LAYER_PIXELS);
+    let [overlap, first_only, second_only, outside, clipped] = [3 * 8 + 3, 1, 63, 7, 0].map(|pixel| pixel + LAYER_PIXELS);
     let stencil = &original[PIXELS * 8..];
     assert_eq!([stencil[overlap], stencil[first_only], stencil[second_only], stencil[outside]], [0x32, 0x31, 0x31, 0x30]);
     let depth = |pixel: usize| {
@@ -72,14 +74,17 @@ fn wave3_direct_control() {
         (0..LAYER_PIXELS).all(|pixel| stencil[pixel] == 0x30 && depth(pixel) == 1.0 && original[pixel * 4..pixel * 4 + 4] == [0, 0, 255, 255])
     );
     assert_eq!(&original[outside * 4..outside * 4 + 4], &[0, 0, 255, 255]);
+    assert_eq!(stencil[clipped], 0x30);
+    assert_eq!(depth(clipped), 1.0);
+    assert_eq!(&original[clipped * 4..clipped * 4 + 4], &[0, 0, 255, 255]);
     let color = &original[overlap * 4..overlap * 4 + 4];
     assert!((63..=65).contains(&color[0]) && (127..=129).contains(&color[1]) && (63..=65).contains(&color[2]));
     assert_eq!(gvk::VALIDATION_ERRORS.load(std::sync::atomic::Ordering::Relaxed), errors);
 }
 
-fn rect_vertices(min: [f32; 2], max: [f32; 2], z: f32, color: [f32; 4]) -> [[f32; 12]; 3] {
+fn rect_vertices(min: [f32; 2], max: [f32; 2], z: f32, color: [f32; 4]) -> [[f32; 16]; 3] {
     [[min[0], min[1], 1.0], [max[0], min[1], 0.0], [min[0], max[1], 0.0]]
-        .map(|[x, y, layer]| [x, y, z, 1.0, color[0], color[1], color[2], color[3], layer, 0.0, 0.0, 0.0])
+        .map(|[x, y, layer]| [x, y, z, 1.0, color[0], color[1], color[2], color[3], x + 0.75, 1.0, 0.0, 0.0, layer, 0.0, 0.0, 0.0])
 }
 
 fn shader(stage: spirv::ExecutionModel, route: Route) -> Vec<u32> {
@@ -91,6 +96,9 @@ fn shader(stage: spirv::ExecutionModel, route: Route) -> Vec<u32> {
     b.capability(spirv::Capability::Shader);
     if builtin_layer {
         b.capability(spirv::Capability::ShaderLayer);
+    }
+    if is_vertex {
+        b.capability(spirv::Capability::ClipDistance);
     }
     b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
     let float = b.type_float(32, None);
@@ -115,7 +123,7 @@ fn shader(stage: spirv::ExecutionModel, route: Route) -> Vec<u32> {
         let ptr = b.type_pointer(None, S::Output, ty);
         let l_in = b.variable(input, None, S::Input, None);
         let l_out = b.variable(ptr, None, S::Output, None);
-        b.decorate(l_in, Decoration::Location, [Operand::LiteralBit32(2)]);
+        b.decorate(l_in, Decoration::Location, [Operand::LiteralBit32(3)]);
         if builtin_layer {
             b.decorate(l_out, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Layer)]);
         } else {
@@ -124,6 +132,18 @@ fn shader(stage: spirv::ExecutionModel, route: Route) -> Vec<u32> {
         }
         interface.extend([l_in, l_out]);
         (l_in, l_out, ty)
+    });
+    let clip = is_vertex.then(|| {
+        let uint = b.type_int(32, 0);
+        let two = b.constant_bit32(uint, 2);
+        let array = b.type_array(float, two);
+        let ptr = b.type_pointer(None, S::Output, array);
+        let clip_in = b.variable(input, None, S::Input, None);
+        let clip_out = b.variable(ptr, None, S::Output, None);
+        b.decorate(clip_in, Decoration::Location, [Operand::LiteralBit32(2)]);
+        b.decorate(clip_out, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::ClipDistance)]);
+        interface.extend([clip_in, clip_out]);
+        (clip_in, clip_out, array)
     });
     let void = b.type_void();
     let ty = b.type_function(void, []);
@@ -140,6 +160,13 @@ fn shader(stage: spirv::ExecutionModel, route: Route) -> Vec<u32> {
         let value = b.composite_extract(float, None, value, [0]).unwrap();
         let value = b.convert_f_to_u(ty, None, value).unwrap();
         b.store(l_out, value, None, []).unwrap();
+    }
+    if let Some((clip_in, clip_out, array)) = clip {
+        let value = b.load(vec4, None, clip_in, None, []).unwrap();
+        let near = b.composite_extract(float, None, value, [0]).unwrap();
+        let far = b.composite_extract(float, None, value, [1]).unwrap();
+        let value = b.composite_construct(array, None, [near, far]).unwrap();
+        b.store(clip_out, value, None, []).unwrap();
     }
     b.ret().unwrap();
     b.end_function().unwrap();
@@ -203,7 +230,7 @@ fn range(aspects: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default().aspect_mask(aspects).level_count(1).layer_count(LAYERS)
 }
 
-fn render(rectangles: &[&[[f32; 12]]; 2], route: Route) -> Vec<u8> {
+fn render(rectangles: &[&[[f32; 16]]; 2], route: Route) -> Vec<u8> {
     use vk::{AccessFlags as A, ImageAspectFlags as Aspect, ImageLayout as L, PipelineStageFlags as P};
     let c = gvk::ctx();
     let d = &c.device;
@@ -374,17 +401,13 @@ fn pipeline(d: &ash::Device, route: Route) -> (vk::PipelineLayout, Vec<vk::Descr
         let mut source = vec![
             (
                 vk::ShaderStageFlags::VERTEX,
-                if converted {
-                    ROWS.vertex_stage(0, 0, gvk::ctx().vs_out.output_layer).unwrap()
-                } else {
-                    shader(spirv::ExecutionModel::Vertex, route)
-                },
+                if converted { ROWS.vertex_stage(0, 0, &gvk::ctx().vs_out).unwrap() } else { shader(spirv::ExecutionModel::Vertex, route) },
             ),
             (vk::ShaderStageFlags::FRAGMENT, shader(spirv::ExecutionModel::Fragment, route)),
         ];
         if geometry {
             let pass = RectPass { layer: Some(1), ..RectPass::default() };
-            source.push((vk::ShaderStageFlags::GEOMETRY, rect_list_gs_with(1, 1, false, &pass)));
+            source.push((vk::ShaderStageFlags::GEOMETRY, rect_list_gs_with(1, 1, true, &pass)));
         }
         let modules: Vec<_> =
             source.iter().map(|(_, code)| d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None).unwrap()).collect();
@@ -393,9 +416,9 @@ fn pipeline(d: &ash::Device, route: Route) -> (vk::PipelineLayout, Vec<vk::Descr
             .zip(&modules)
             .map(|((stage, _), &module)| vk::PipelineShaderStageCreateInfo::default().stage(*stage).module(module).name(c"main"))
             .collect();
-        let binding = [vk::VertexInputBindingDescription::default().stride(48).input_rate(vk::VertexInputRate::VERTEX)];
-        let attributes =
-            [0, 1, 2].map(|i| vk::VertexInputAttributeDescription::default().location(i).offset(i * 16).format(vk::Format::R32G32B32A32_SFLOAT));
+        let binding = [vk::VertexInputBindingDescription::default().stride(64).input_rate(vk::VertexInputRate::VERTEX)];
+        let attributes = [0, 1, 2, 3]
+            .map(|i| vk::VertexInputAttributeDescription::default().location(i).offset(i * 16).format(vk::Format::R32G32B32A32_SFLOAT));
         let vin = if converted {
             vk::PipelineVertexInputStateCreateInfo::default()
         } else {

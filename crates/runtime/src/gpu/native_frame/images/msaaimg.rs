@@ -341,33 +341,50 @@ fn pipe_of(load: bool) -> Result<&'static Pipe, &'static str> {
 /// (no buffer address); a device without the feature is `image_msaa_storage_unsupported`.
 fn gather_pipe() -> Result<&'static Pipe, &'static str> {
     static GATHER: OnceLock<Result<Pipe, String>> = OnceLock::new();
-    GATHER
-        .get_or_init(|| {
-            let c = ctx();
-            if !c.storage_image_multisample {
-                return Err("no multisampled storage images".to_string());
-            }
-            unsafe {
-                let binding = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
-                let set = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&binding), None).map_err(vk_lost("vkCreateDescriptorSetLayout")).map_err(|e| format!("msaa gather set layout: {e}"))?;
-                let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::MSAA_GATHER_PC_WORDS as u32 }];
-                let sets = [set];
-                let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&ranges), None).map_err(vk_lost("vkCreatePipelineLayout")).map_err(|e| format!("msaa gather layout: {e}"))?;
-                let code = rdna::kernels::msaa_sample_gather();
-                let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("msaa gather module: {e}"))?;
-                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-                let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-                let pipeline = c.device.work_compute_pipelines(vk::PipelineCache::null(), &[ci], None, Site::Exec).map_err(|(_, e)| format!("msaa gather pipeline: {e}"));
-                c.device.destroy_shader_module(module, None);
-                Ok(Pipe { pipeline: pipeline?[0], layout })
-            }
-        })
-        .as_ref()
-        .map_err(|e| {
-            crate::warn!("native_frame: the multisampled sample gather kernel is unavailable: {e}");
-            name::IMAGE_MSAA_STORAGE
-        })
+    GATHER.get_or_init(|| make_gather_pipe(false)).as_ref().map_err(|e| {
+        crate::warn!("native_frame: the multisampled sample gather kernel is unavailable: {e}");
+        name::IMAGE_MSAA_STORAGE
+    })
 }
+
+/// The masked sample gather's pipeline ([`rdna::kernels::msaa_sample_gather_masked`]): the gather's, plus a read only storage buffer (binding 1) for the region mask. The same device gate
+/// (`shaderStorageImageMultisample`); a storage buffer needs no feature.
+fn masked_gather_pipe() -> Result<&'static Pipe, &'static str> {
+    static GATHER: OnceLock<Result<Pipe, String>> = OnceLock::new();
+    GATHER.get_or_init(|| make_gather_pipe(true)).as_ref().map_err(|e| {
+        crate::warn!("native_frame: the masked multisampled sample gather kernel is unavailable: {e}");
+        name::IMAGE_MSAA_STORAGE
+    })
+}
+
+fn make_gather_pipe(masked: bool) -> Result<Pipe, String> {
+    let c = ctx();
+    if !c.storage_image_multisample {
+        return Err("no multisampled storage images".to_string());
+    }
+    unsafe {
+        let mut binding = vec![vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        if masked {
+            binding.push(vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE));
+        }
+        let set = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&binding), None).map_err(vk_lost("vkCreateDescriptorSetLayout")).map_err(|e| format!("msaa gather set layout: {e}"))?;
+        let words = if masked { rdna::kernels::MSAA_GATHER_MASKED_PC_WORDS } else { rdna::kernels::MSAA_GATHER_PC_WORDS };
+        let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * words as u32 }];
+        let sets = [set];
+        let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&ranges), None).map_err(vk_lost("vkCreatePipelineLayout")).map_err(|e| format!("msaa gather layout: {e}"))?;
+        let code = if masked { rdna::kernels::msaa_sample_gather_masked() } else { rdna::kernels::msaa_sample_gather() };
+        let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("msaa gather module: {e}"))?;
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+        let pipeline = c.device.work_compute_pipelines(vk::PipelineCache::null(), &[ci], None, Site::Exec).map_err(|(_, e)| format!("msaa gather pipeline: {e}"));
+        c.device.destroy_shader_module(module, None);
+        Ok(Pipe { pipeline: pipeline?[0], layout })
+    }
+}
+
+/// A gather over this many rectangles or fewer is one dispatch for each rectangle ([`record_gather`]); a gather over more is the region form (one masked dispatch for each layer it reaches,
+/// [`MaskedJob`]). Thousands of dispatches with a barrier between each is the cost the region form removes.
+pub(in crate::gpu::native_frame::images) const GATHER_RECT_DISPATCHES: usize = 4096;
 
 /// One gather dispatch: the pixels `(x + i * step, y + j * step)`, `i < width`, `j < height`, of array layer `layer` of the image view (`view`, the unsigned
 /// integer view of the whole array), `frags` samples a pixel, each logical sample given the physical sample its nibble of `map` names
@@ -401,14 +418,45 @@ pub(in crate::gpu::native_frame::images) fn gather_available() -> bool {
     gather_pipe().is_ok()
 }
 
-/// Records the gathers of `jobs` into `cb` over the multisampled image's storage view `view` (in `GENERAL`, the caller's `image_use` of `Use::Write`): a
-/// global barrier before and one after, one dispatch a job, as [`record`]'s. Cost: no work for no jobs; per job one descriptor push, one push constant
-/// block and one dispatch of one invocation a pixel of the rectangle, each reading and writing every sample of its pixel.
-pub(in crate::gpu::native_frame::images) fn record_gather(cb: vk::CommandBuffer, view: vk::ImageView, jobs: &[GatherJob]) -> Result<(), &'static str> {
-    if jobs.is_empty() {
+/// The region form of a gather: the dispatch of `job` (its bounding rectangle) over the cells of `mask`, the engine's own list of the cells the CPU decided from addrlib's tables
+/// (`samplemap::region_jobs_of`). `cell_w_log2`, `cell_h_log2` are the log2 of the cell's size in pixels, `cols` the cells in a row of the picture, bit `cell_y * cols + cell_x` the cell
+/// `(pixel_x >> cell_w_log2, pixel_y >> cell_h_log2)`; `buffer` is the device buffer made for `mask` ([`NativeImages::gather_mask_buffer`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) struct MaskedJob {
+    pub job: GatherJob,
+    pub cell_w_log2: u32,
+    pub cell_h_log2: u32,
+    pub cols: u32,
+    pub mask: Vec<u32>,
+    pub buffer: vk::Buffer,
+}
+
+impl MaskedJob {
+    /// The masked kernel's push constants: the gather's nine, then the cell grid (`rdna::kernels::msaa_sample_gather_masked`).
+    pub fn push_constants(&self) -> [u32; 12] {
+        let p = self.job.push_constants();
+        [p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], self.cell_w_log2, self.cell_h_log2, self.cols]
+    }
+}
+
+/// One step of a gather's recording, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) enum GatherStep {
+    Rect(GatherJob),
+    Masked(MaskedJob),
+}
+
+/// Records the gathers of `steps` into `cb` over the multisampled image's storage view `view` (in `GENERAL`, the caller's `image_use` of `Use::Write`): a
+/// global barrier before and one after, one dispatch a step, as [`record`]'s. Cost: no work for no steps; per rectangle step one push constant block and one dispatch of one invocation a
+/// pixel of the rectangle (the descriptor is pushed once for the run of them), each reading and writing every sample of its pixel; per masked step the mask's upload (`vkCmdUpdateBuffer`, at most
+/// 65536 bytes a call, Vulkan spec), one barrier from that transfer to the shader read, one descriptor push and one dispatch of one invocation a pixel of the bounding rectangle, the invocations
+/// outside the mask returning at once.
+pub(in crate::gpu::native_frame::images) fn record_gather(cb: vk::CommandBuffer, view: vk::ImageView, steps: &[GatherStep]) -> Result<(), &'static str> {
+    if steps.is_empty() {
         return Ok(());
     }
-    let pipe = gather_pipe()?;
+    let plain = steps.iter().any(|s| matches!(s, GatherStep::Rect(_))).then(gather_pipe).transpose()?;
+    let masked = steps.iter().any(|s| matches!(s, GatherStep::Masked(_))).then(masked_gather_pipe).transpose()?;
     let c = ctx();
     let before = [vk::MemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -420,6 +468,12 @@ pub(in crate::gpu::native_frame::images) fn record_gather(cb: vk::CommandBuffer,
         .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
         .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
         .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE)];
+    // Vulkan Synchronization: a transfer write (`vkCmdUpdateBuffer`) is made visible to a storage buffer read by a barrier from the transfer stage to the compute stage.
+    let uploaded = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)];
     let after = [vk::MemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
         .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
@@ -427,25 +481,60 @@ pub(in crate::gpu::native_frame::images) fn record_gather(cb: vk::CommandBuffer,
         .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
     unsafe {
         c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
-        c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+        // Which pipeline (and so which descriptor set layout) is bound: a plain step binds and pushes once for the run of plain steps.
+        let mut bound_plain = false;
         let info = [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
-        let write = [vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&info)];
-        c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &write);
-        for (i, j) in jobs.iter().enumerate() {
-            // A job may read pixels an earlier job of the list wrote (the same pixel gathered twice is a gather of a gather): the order is the list's.
-            if i > 0 {
-                c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&between));
+        for (i, step) in steps.iter().enumerate() {
+            // A step may read pixels an earlier step of the list wrote (the same pixel gathered twice is a gather of a gather): the order is the list's.
+            match step {
+                GatherStep::Rect(j) => {
+                    let pipe = plain.expect("a plain pipeline for a rectangle step");
+                    if i > 0 {
+                        c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&between));
+                    }
+                    if !bound_plain {
+                        c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                        let write = [vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&info)];
+                        c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &write);
+                        bound_plain = true;
+                    }
+                    let bytes: Vec<u8> = j.push_constants().iter().flat_map(|w| w.to_le_bytes()).collect();
+                    c.device.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+                    dispatch_pixels(cb, u64::from(j.count()));
+                }
+                GatherStep::Masked(m) => {
+                    let pipe = masked.expect("a masked pipeline for a masked step");
+                    // Upload the mask (the bytes of `m.mask`, at most 65536 a call), then make it visible to the shader, then wait for what the step before wrote.
+                    let bytes: Vec<u8> = m.mask.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    for (n, part) in bytes.chunks(65536).enumerate() {
+                        c.device.cmd_update_buffer(cb, m.buffer, (n * 65536) as u64, part);
+                    }
+                    let both = [uploaded[0], between[0]];
+                    c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(if i > 0 { &both[..] } else { &both[..1] }));
+                    c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                    let buffer_info = [vk::DescriptorBufferInfo::default().buffer(m.buffer).offset(0).range(vk::WHOLE_SIZE)];
+                    let write = [
+                        vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&info),
+                        vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffer_info),
+                    ];
+                    c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &write);
+                    bound_plain = false;
+                    let bytes: Vec<u8> = m.push_constants().iter().flat_map(|w| w.to_le_bytes()).collect();
+                    c.device.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+                    dispatch_pixels(cb, u64::from(m.job.count()));
+                }
             }
-            let bytes: Vec<u8> = j.push_constants().iter().flat_map(|w| w.to_le_bytes()).collect();
-            c.device.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
-            let n = u64::from(j.count());
-            let gx = n.div_ceil(u64::from(rdna::kernels::MSAA_IMAGE_LOCAL_SIZE)).clamp(1, 65535) as u32;
-            let gy = n.div_ceil(u64::from(rdna::kernels::MSAA_IMAGE_ROW)).max(1) as u32;
-            c.device.cmd_dispatch(cb, gx, gy, 1);
         }
         c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
     }
     Ok(())
+}
+
+/// One dispatch of `n` invocations in groups of the kernels' local size, `MSAA_IMAGE_ROW` invocations a row of groups.
+unsafe fn dispatch_pixels(cb: vk::CommandBuffer, n: u64) {
+    let gx = n.div_ceil(u64::from(rdna::kernels::MSAA_IMAGE_LOCAL_SIZE)).clamp(1, 65535) as u32;
+    let gy = n.div_ceil(u64::from(rdna::kernels::MSAA_IMAGE_ROW)).max(1) as u32;
+    unsafe { ctx().device.cmd_dispatch(cb, gx, gy, 1) };
 }
 
 /// Whether the engine's multisampled image kernels can run on this device (buffer addresses, multisampled storage images, the two pipelines).
@@ -746,6 +835,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
         self.hold(crate::gpu::native_frame::images::memstat::Kind::Upload, buffer, memory, bytes.len() as u64);
         Ok(c.buffer_address(buffer))
+    }
+
+    /// A device buffer for the region mask of a masked gather (`words` of it, filled by the recording, [`record_gather`]): a storage buffer the transfer writes, held until a submit has completed.
+    pub(in crate::gpu::native_frame::images) fn gather_mask_buffer(&mut self, words: usize) -> Result<vk::Buffer, &'static str> {
+        let c = self.device();
+        let bytes = (words.max(1) * 4) as u64;
+        let (buffer, memory) = c.device_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| {
+            crate::warn!("native_frame: the mask of a masked sample gather could not be made: {e}");
+            name::IMAGE_MSAA_STORAGE
+        })?;
+        self.hold(crate::gpu::native_frame::images::memstat::Kind::Upload, buffer, memory, bytes);
+        Ok(buffer)
     }
 
     /// The storage view of the multisampled image held at `base` (made once): what the sync's load kernel binds.

@@ -123,6 +123,24 @@ const RAW_SITES: &[Site] = &[
         views: &["self.0, None"],
         images: &["self.image, None"],
     },
+    Site {
+        file: "native_frame/images/prtscratch.rs",
+        reason: "PRT fault scratch depth views, made here for the round trip's own rendering attachment and never noted in the table; the scratch image goes through the owned-image helper",
+        views: &["*v, None"],
+        images: &[],
+    },
+    Site {
+        file: "native_frame/images/alias/mixed_start.rs",
+        reason: "the mixed-start device test's two copy-only images, never viewed or registered",
+        views: &[],
+        images: &["image, None"],
+    },
+    Site {
+        file: "native_frame/tess_draw_device_tests.rs",
+        reason: "the tessellation draw test's own color target and its attachment view, private to the test",
+        views: &["self.view, None"],
+        images: &["self.image, None"],
+    },
 ];
 
 #[test]
@@ -168,4 +186,39 @@ fn raw_vulkan_image_destruction_is_confined_to_the_helpers_and_named_sites() {
         }
     }
     assert!(seen.is_empty(), "raw Vulkan image destruction outside the audited sites (file, is view, arguments, line): {seen:?}");
+}
+
+/// The text of one file under `src/gpu`, without its comment lines (a mention of a call is not a call).
+fn code_of(rel: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu").join(rel);
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{rel}: {e}"));
+    text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn every_audited_site_names_its_file_once_with_a_reason_and_an_existing_source() {
+    let mut files: Vec<&str> = RAW_SITES.iter().map(|s| s.file).collect();
+    for site in RAW_SITES {
+        assert!(!site.reason.trim().is_empty(), "{} has no reason", site.file);
+        assert!(!site.views.is_empty() || !site.images.is_empty(), "{} audits no call", site.file);
+        assert!(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu").join(site.file).is_file(), "{} is not a source file", site.file);
+    }
+    files.sort_unstable();
+    let before = files.len();
+    files.dedup();
+    assert_eq!(before, files.len(), "a file is listed twice: its calls belong in one entry");
+}
+
+#[test]
+fn a_file_that_destroys_a_view_raw_never_notes_a_view_in_the_table() {
+    // A raw view destruction leaves the table's slot and the registered-view map as they are, so it is only sound for a view that was
+    // never registered. The registering call is `note_view`; the scan must find it where it is known to be made (the controls) and
+    // in none of the files that destroy a view without the helper.
+    let call = concat!("note", "_view(");
+    for control in ["native_frame/images/tsharp.rs", "native_frame/bindless.rs"] {
+        assert!(code_of(control).contains(call), "{control} registers views: the scan would be blind without it");
+    }
+    for site in RAW_SITES.iter().filter(|s| !s.views.is_empty() && s.file != "native_frame/bindless.rs") {
+        assert!(!code_of(site.file).contains(call), "{} destroys a view raw and also registers views ({})", site.file, site.reason);
+    }
 }

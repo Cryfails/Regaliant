@@ -149,8 +149,253 @@ fn prohibited_file(file: &str) -> bool {
     })
 }
 
+/// What scanning one file did to the validator, in visit order. It is a function of the file's bytes and the four
+/// values of `Key`; the one disk probe (`flat`) is replayed, never cached.
+enum Effect {
+    Error(String),
+    Site { branch: bool, id: String, location: Location, duplicate: String },
+    Read { file: String, module: String, dir: PathBuf, blocked: bool },
+    Module { flat: Option<PathBuf>, file: PathBuf, module: String, dir: PathBuf, blocked: bool, escape: String },
+}
+
+struct Key<'a> {
+    file: &'a str,
+    module: &'a str,
+    dir: &'a str,
+    blocked: bool,
+}
+
+fn scan(file: &str, module: &str, module_dir: &Path, blocked: bool, source: &str) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    match syn::parse_file(source) {
+        Ok(syntax) => {
+            let blocked = blocked || prohibited_file(file) || guarded(&syntax.attrs);
+            let mut scanner = Scanner {
+                effects: &mut effects,
+                file: file.to_owned(),
+                module: module.to_owned(),
+                module_dir: module_dir.to_path_buf(),
+                blocked,
+                position: Position::Other,
+                function: String::new(),
+                parameters: Vec::new(),
+                in_decision_arm: false,
+                guard_seen: false,
+                implementation: None,
+                inline_depth: 0,
+            };
+            scanner.visit_file(&syntax);
+        }
+        Err(error) => effects.push(Effect::Error(format!("{file}: Rust syntax: {error}"))),
+    }
+    effects
+}
+
+/// Per-file scan results kept in OUT_DIR. An entry is replayed only when the scanner executable that wrote it is
+/// byte-identical to the running one and the entry holds the same key and the same source bytes.
+struct Cache {
+    dir: PathBuf,
+}
+
+impl Cache {
+    fn open(out: &Path) -> Option<Self> {
+        let exe = std::fs::read(std::env::current_exe().ok()?).ok()?;
+        let dir = out.join("seal_scan");
+        let identity = dir.join("scanner.exe");
+        if std::fs::read(&identity).ok().as_deref() != Some(exe.as_slice()) {
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).ok()?;
+            }
+            std::fs::create_dir_all(&dir).ok()?;
+            std::fs::write(&identity, &exe).ok()?;
+        }
+        Some(Self { dir })
+    }
+
+    fn path(&self, key: &Key<'_>) -> PathBuf {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (key.file, key.module, key.dir, key.blocked).hash(&mut hasher);
+        self.dir.join(format!("{:016x}.bin", hasher.finish()))
+    }
+
+    fn load(&self, key: &Key<'_>, source: &str) -> Option<Vec<Effect>> {
+        let bytes = std::fs::read(self.path(key)).ok()?;
+        let mut reader = Reader(&bytes);
+        let same = reader.bytes()? == key.file.as_bytes()
+            && reader.bytes()? == key.module.as_bytes()
+            && reader.bytes()? == key.dir.as_bytes()
+            && reader.bytes()? == &[key.blocked as u8][..]
+            && reader.bytes()? == source.as_bytes();
+        if !same {
+            return None;
+        }
+        let body = reader.bytes()?;
+        let digest = reader.take(8)?;
+        if !reader.0.is_empty() || digest != fingerprint(body) {
+            return None;
+        }
+        let mut reader = Reader(body);
+        let count = reader.number()?;
+        let mut effects = Vec::new();
+        for _ in 0..count {
+            effects.push(match reader.byte()? {
+                0 => Effect::Error(reader.string()?),
+                1 => Effect::Site {
+                    branch: reader.flag()?,
+                    id: reader.string()?,
+                    location: Location {
+                        file: reader.string()?,
+                        module: reader.string()?,
+                        function: reader.string()?,
+                        span: (reader.number()?, reader.number()?),
+                    },
+                    duplicate: reader.string()?,
+                },
+                2 => Effect::Read {
+                    file: reader.string()?,
+                    module: reader.string()?,
+                    dir: reader.string()?.into(),
+                    blocked: reader.flag()?,
+                },
+                3 => Effect::Module {
+                    flat: match reader.byte()? {
+                        0 => None,
+                        1 => Some(reader.string()?.into()),
+                        _ => return None,
+                    },
+                    file: reader.string()?.into(),
+                    module: reader.string()?,
+                    dir: reader.string()?.into(),
+                    blocked: reader.flag()?,
+                    escape: reader.string()?,
+                },
+                _ => return None,
+            });
+        }
+        reader.0.is_empty().then_some(effects)
+    }
+
+    fn store(&self, key: &Key<'_>, source: &str, effects: &[Effect]) {
+        if let Some(bytes) = encode(key, source, effects) {
+            let path = self.path(key);
+            let temp = path.with_extension("tmp");
+            if std::fs::write(&temp, bytes).is_ok() && std::fs::rename(&temp, &path).is_err() {
+                let _ = std::fs::remove_file(&temp);
+            }
+        }
+    }
+}
+
+/// Digest of an entry's stored effects, checked before any of them is decoded. It catches damaged entries, not
+/// forgery: OUT_DIR is as trusted as the generated seal files. `DefaultHasher::new` is keyed identically in every
+/// instance, and an entry is only read by the executable that wrote it.
+fn fingerprint(body: &[u8]) -> [u8; 8] {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(body);
+    hasher.finish().to_le_bytes()
+}
+
+fn put_number(out: &mut Vec<u8>, number: usize) {
+    out.extend_from_slice(&(number as u64).to_le_bytes());
+}
+
+fn put(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_number(out, bytes.len());
+    out.extend_from_slice(bytes);
+}
+
+fn encode(key: &Key<'_>, source: &str, effects: &[Effect]) -> Option<Vec<u8>> {
+    let mut head = Vec::new();
+    for part in [key.file.as_bytes(), key.module.as_bytes(), key.dir.as_bytes(), &[key.blocked as u8][..], source.as_bytes()] {
+        put(&mut head, part);
+    }
+    let mut out = Vec::new();
+    put_number(&mut out, effects.len());
+    for effect in effects {
+        match effect {
+            Effect::Error(text) => {
+                out.push(0);
+                put(&mut out, text.as_bytes());
+            }
+            Effect::Site { branch, id, location, duplicate } => {
+                out.push(1);
+                out.push(*branch as u8);
+                for text in [id, &location.file, &location.module, &location.function] {
+                    put(&mut out, text.as_bytes());
+                }
+                put_number(&mut out, location.span.0);
+                put_number(&mut out, location.span.1);
+                put(&mut out, duplicate.as_bytes());
+            }
+            Effect::Read { file, module, dir, blocked } => {
+                out.push(2);
+                put(&mut out, file.as_bytes());
+                put(&mut out, module.as_bytes());
+                put(&mut out, dir.to_str()?.as_bytes());
+                out.push(*blocked as u8);
+            }
+            Effect::Module { flat, file, module, dir, blocked, escape } => {
+                out.push(3);
+                match flat {
+                    Some(flat) => {
+                        out.push(1);
+                        put(&mut out, flat.to_str()?.as_bytes());
+                    }
+                    None => out.push(0),
+                }
+                put(&mut out, file.to_str()?.as_bytes());
+                put(&mut out, module.as_bytes());
+                put(&mut out, dir.to_str()?.as_bytes());
+                out.push(*blocked as u8);
+                put(&mut out, escape.as_bytes());
+            }
+        }
+    }
+    put(&mut head, &out);
+    head.extend_from_slice(&fingerprint(&out));
+    Some(head)
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let (head, tail) = self.0.split_at_checked(len)?;
+        self.0 = tail;
+        Some(head)
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn number(&mut self) -> Option<usize> {
+        usize::try_from(u64::from_le_bytes(self.take(8)?.try_into().ok()?)).ok()
+    }
+
+    fn flag(&mut self) -> Option<bool> {
+        match self.byte()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn bytes(&mut self) -> Option<&'a [u8]> {
+        let len = self.number()?;
+        self.take(len)
+    }
+
+    fn string(&mut self) -> Option<String> {
+        String::from_utf8(self.bytes()?.to_vec()).ok()
+    }
+}
+
 struct Validator<'a> {
     workspace: &'a Path,
+    cache: Option<Cache>,
     parsed: BTreeSet<(String, String)>,
     visited_files: BTreeSet<String>,
     active_files: BTreeSet<String>,
@@ -162,6 +407,7 @@ impl<'a> Validator<'a> {
     fn new(workspace: &'a Path) -> Self {
         Self {
             workspace,
+            cache: None,
             parsed: BTreeSet::new(),
             visited_files: BTreeSet::new(),
             active_files: BTreeSet::new(),
@@ -199,26 +445,51 @@ impl<'a> Validator<'a> {
         blocked: bool,
         source: &str,
     ) {
-        match syn::parse_file(source) {
-            Ok(syntax) => {
-                let blocked = blocked || prohibited_file(&file) || guarded(&syntax.attrs);
-                let mut scanner = Scanner {
-                    validator: self,
-                    file,
-                    module,
-                    module_dir,
-                    blocked,
-                    position: Position::Other,
-                    function: String::new(),
-                    parameters: Vec::new(),
-                    in_decision_arm: false,
-                    guard_seen: false,
-                    implementation: None,
-                    inline_depth: 0,
-                };
-                scanner.visit_file(&syntax);
+        let key = module_dir.to_str().map(|dir| Key { file: &file, module: &module, dir, blocked });
+        let cache = self.cache.as_ref().zip(key.as_ref());
+        let effects = match cache.and_then(|(cache, key)| cache.load(key, source)) {
+            Some(effects) => effects,
+            None => {
+                let effects = scan(&file, &module, &module_dir, blocked, source);
+                if let Some((cache, key)) = cache {
+                    cache.store(key, source, &effects);
+                }
+                effects
             }
-            Err(error) => self.errors.push(format!("{file}: Rust syntax: {error}")),
+        };
+        self.apply(effects);
+    }
+
+    fn apply(&mut self, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Error(text) => self.errors.push(text),
+                Effect::Site { branch, id, location, duplicate } => {
+                    let map = if branch {
+                        &mut self.sites.branches
+                    } else {
+                        &mut self.sites.consumers
+                    };
+                    if map.insert(id, location).is_some() {
+                        self.errors.push(duplicate);
+                    }
+                }
+                Effect::Read { file, module, dir, blocked } => {
+                    self.read_module(Path::new(&file), module, dir, blocked)
+                }
+                Effect::Module { flat, file, module, dir, blocked, escape } => {
+                    let file = match flat {
+                        Some(flat) if self.workspace.join(&flat).is_file() => flat,
+                        _ => file,
+                    };
+                    let clean = clean_relative(&file);
+                    if clean.starts_with("crates/") {
+                        self.read_module(Path::new(&clean), module, dir, blocked);
+                    } else {
+                        self.errors.push(escape);
+                    }
+                }
+            }
         }
     }
 }
@@ -237,8 +508,8 @@ fn clean_relative(path: &Path) -> String {
     parts.join("/")
 }
 
-struct Scanner<'a, 'w> {
-    validator: &'a mut Validator<'w>,
+struct Scanner<'a> {
+    effects: &'a mut Vec<Effect>,
     file: String,
     module: String,
     module_dir: PathBuf,
@@ -269,15 +540,15 @@ impl Position {
     }
 }
 
-impl Scanner<'_, '_> {
-    fn error(&mut self, span: Span, message: impl std::fmt::Display) {
+impl Scanner<'_> {
+    fn message(&self, span: Span, message: impl std::fmt::Display) -> String {
         let pos = span.start();
-        self.validator.errors.push(format!(
-            "{}:{}:{}: {message}",
-            self.file,
-            pos.line,
-            pos.column + 1
-        ));
+        format!("{}:{}:{}: {message}", self.file, pos.line, pos.column + 1)
+    }
+
+    fn error(&mut self, span: Span, message: impl std::fmt::Display) {
+        let text = self.message(span, message);
+        self.effects.push(Effect::Error(text));
     }
 
     fn scoped(&mut self, blocked: bool, visit: impl FnOnce(&mut Self)) {
@@ -450,14 +721,8 @@ impl Scanner<'_, '_> {
                 span: (start.line, start.column + 1),
             };
             let id = arguments.id.value();
-            let map = if name == "decide" {
-                &mut self.validator.sites.branches
-            } else {
-                &mut self.validator.sites.consumers
-            };
-            if map.insert(id.clone(), location).is_some() {
-                self.error(call.span(), format!("duplicate seal site {id}"));
-            }
+            let duplicate = self.message(call.span(), format!("duplicate seal site {id}"));
+            self.effects.push(Effect::Site { branch: name == "decide", id, location, duplicate });
         } else if name == "include" {
             if self.file == "crates/rdna/src/seal.rs"
                 && self.module == "rdna::seal"
@@ -480,12 +745,12 @@ impl Scanner<'_, '_> {
                 self.error(call.span(), "seal include escapes source tree");
                 return;
             }
-            self.validator.read_module(
-                Path::new(&clean),
-                self.module.clone(),
-                self.module_dir.clone(),
-                self.blocked,
-            );
+            self.effects.push(Effect::Read {
+                file: clean,
+                module: self.module.clone(),
+                dir: self.module_dir.clone(),
+                blocked: self.blocked,
+            });
         } else {
             if call
                 .path
@@ -566,6 +831,7 @@ impl Scanner<'_, '_> {
             return;
         }
 
+        let mut flat: Option<PathBuf> = None;
         let (file, dir) = if let Some(path) = explicit {
             let dir = if self.inline_depth == 0 {
                 &source_dir
@@ -577,26 +843,19 @@ impl Scanner<'_, '_> {
             (file, dir)
         } else {
             let dir = self.module_dir.join(&name);
-            let flat = dir.with_extension("rs");
+            flat = Some(dir.with_extension("rs"));
             let nested = dir.join("mod.rs");
-            let file = if self.validator.workspace.join(&flat).is_file() {
-                flat
-            } else {
-                nested
-            };
-            (file, dir)
+            (nested, dir)
         };
-        let clean = clean_relative(&file);
-        if !clean.starts_with("crates/") {
-            self.error(item.span(), "seal module path escapes source tree");
-            return;
-        }
-        self.validator.read_module(
-            Path::new(&clean),
+        let escape = self.message(item.span(), "seal module path escapes source tree");
+        self.effects.push(Effect::Module {
+            flat,
+            file,
             module,
             dir,
-            blocked || !self.function.is_empty(),
-        );
+            blocked: blocked || !self.function.is_empty(),
+            escape,
+        });
     }
 }
 
@@ -665,7 +924,7 @@ fn expression_attributes(expression: &Expr) -> &[Attribute] {
     )
 }
 
-impl<'ast> Visit<'ast> for Scanner<'_, '_> {
+impl<'ast> Visit<'ast> for Scanner<'_> {
     fn visit_item(&mut self, item: &'ast Item) {
         match item {
             Item::Mod(item) => self.module(item),
@@ -1001,8 +1260,9 @@ fn check_bindings<'a>(
     }
 }
 
-fn validate(workspace: &Path) -> Result<Index, String> {
+fn validate(workspace: &Path, cache: Option<Cache>) -> Result<Index, String> {
     let mut validator = Validator::new(workspace);
+    validator.cache = cache;
     for (krate, file) in ROOTS {
         let file = Path::new(file);
         validator.read_module(file, (*krate).into(), file.parent().unwrap().into(), false);
@@ -1178,9 +1438,9 @@ pub fn run(workspace: &Path, package: &str) {
             println!("cargo:rerun-if-changed={}", absolute.display());
         }
     }
-    let (keys, adapters) =
-        checked(workspace, package).unwrap_or_else(|error| panic!("seal registry:\n{error}"));
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo build-script output"));
+    let (keys, adapters) = checked_with(workspace, package, Cache::open(&out))
+        .unwrap_or_else(|error| panic!("seal registry:\n{error}"));
     for (file, content) in [("seal_keys.rs", keys), ("seal_adapters.rs", adapters)] {
         let path = out.join(file);
         if std::fs::read_to_string(&path).ok().as_deref() != Some(&content) {
@@ -1190,12 +1450,20 @@ pub fn run(workspace: &Path, package: &str) {
 }
 
 fn checked(workspace: &Path, package: &str) -> Result<(String, String), String> {
+    checked_with(workspace, package, None)
+}
+
+fn checked_with(
+    workspace: &Path,
+    package: &str,
+    cache: Option<Cache>,
+) -> Result<(String, String), String> {
     let inputs = inputs(workspace)?;
     let mut entries = Vec::new();
     for (family, source) in &inputs {
         entries.extend(registry::parse(family, source)?);
     }
-    let index = validate(workspace)?;
+    let index = validate(workspace, cache)?;
     let (branches, consumers) = check_bindings(&index, entries.iter().map(|entry| entry.binding))?;
     Ok(generate(package, &index, &branches, &consumers))
 }
@@ -1413,6 +1681,100 @@ mod tests {
             binding(),
             "generated include needs an accounted production source",
         );
+    }
+
+    #[test]
+    fn cache_flags_accept_only_zero_and_one() {
+        let mut reader = Reader(&[0, 1, 2]);
+        assert_eq!(reader.flag(), Some(false));
+        assert_eq!(reader.flag(), Some(true));
+        assert_eq!(reader.flag(), None);
+    }
+
+    #[test]
+    fn damaged_cache_entry_is_never_replayed() {
+        let out = scratch("damage");
+        Cache::open(&out).expect("cache opens");
+        let read = || {
+            let mut validator = Validator::new(Path::new("."));
+            validator.cache = Some(Cache { dir: out.join("seal_scan") });
+            validator.read_source(
+                "crates/rdna/src/native.rs".into(),
+                "rdna::native".into(),
+                PathBuf::new(),
+                false,
+                "fn broken( {",
+            );
+            validator.errors
+        };
+        let expected = read();
+        assert!(expected.iter().any(|error| error.contains("Rust syntax")), "{expected:?}");
+        let entry = std::fs::read_dir(out.join("seal_scan"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "bin"))
+            .expect("entry stored");
+        let stored = std::fs::read(&entry).unwrap();
+        assert_eq!(read(), expected);
+        for index in 0..stored.len() {
+            let mut damaged = stored.clone();
+            damaged[index] ^= 1;
+            std::fs::write(&entry, &damaged).unwrap();
+            assert_eq!(read(), expected, "byte {index}");
+            assert_eq!(std::fs::read(&entry).unwrap(), stored, "byte {index} not rewritten");
+        }
+        for len in [0, stored.len() / 2, stored.len() - 1] {
+            std::fs::write(&entry, &stored[..len]).unwrap();
+            assert_eq!(read(), expected, "length {len}");
+            assert_eq!(std::fs::read(&entry).unwrap(), stored, "length {len} not rewritten");
+        }
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("seal-scan-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn cached_scan_matches_a_fresh_scan_of_both_production_graphs() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap();
+        let out = scratch("graphs");
+        let fresh = checked(workspace, "rdna").unwrap();
+        let cold = checked_with(workspace, "rdna", Some(Cache::open(&out).expect("cache opens"))).unwrap();
+        let warm = checked_with(workspace, "rdna", Some(Cache::open(&out).expect("cache opens"))).unwrap();
+        assert_eq!(cold, fresh);
+        assert_eq!(warm, fresh);
+        assert!(std::fs::read_dir(out.join("seal_scan")).unwrap().count() > 10);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn cache_never_replays_a_different_source_under_the_same_key() {
+        let out = scratch("source");
+        let read = |source: &str| {
+            let mut validator = Validator::new(Path::new("."));
+            validator.cache = Some(Cache::open(&out).expect("cache opens"));
+            validator.read_source(
+                "crates/rdna/src/native.rs".into(),
+                "rdna::native".into(),
+                PathBuf::new(),
+                false,
+                source,
+            );
+            validator.errors
+        };
+        assert!(read("fn fine() {}").is_empty());
+        assert!(read("fn fine() {}").is_empty());
+        let broken = read("fn broken( {");
+        assert!(broken.iter().any(|error| error.contains("Rust syntax")), "{broken:?}");
+        assert_eq!(read("fn broken( {"), broken);
+        assert!(read("fn fine() {}").is_empty());
+        let _ = std::fs::remove_dir_all(&out);
     }
 
     #[test]

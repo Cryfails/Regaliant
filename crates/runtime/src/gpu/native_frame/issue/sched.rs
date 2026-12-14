@@ -21,9 +21,10 @@ use super::super::images::NoDiag;
 use super::super::ring::USE_KEYMISS_WORDS;
 use super::arena::{GpuArena, LiveTable, Written};
 use super::barrier::{CpTransfer, VkRecorder};
+use super::replay_instance_counter::{Probe as InstanceCounter, Sources as CounterSources};
 use super::allwhy::writer_log::{ExecutedWrite, Extent, Origin, Predication, ReadVersion, Reservation, Resource, Strength, WriterFence, WriterOwner};
 use super::seam::{Arena, BufRef, CmdNote, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Reasons, Recorder, ShaderStore, Unrun, hole};
-use crate::gpu::native_frame::compute::{At, DispatchPacket, DispatchSink, GuestRange, Lookup, ProgramRegistry, Verdict};
+use crate::gpu::native_frame::compute::{At, DispatchPacket, DispatchSink, GuestRange, Lookup, ProgramRegistry, ReplayKey, Verdict};
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LabelBook, Words};
 use crate::gpu::native_frame::file_host::FileHost;
 use crate::gpu::native_frame::reader::{CommandCtx, CommandHook, Reader};
@@ -40,6 +41,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub(in crate::gpu::native_frame) mod held_compute;
+mod mask8;
 
 #[cfg(test)]
 #[path = "fixcompc_fixtures.rs"]
@@ -273,6 +275,9 @@ pub struct World<D: ReplayDiagnostics = NoDiag, P: PicturePolicy = PicturesOff> 
     pending: Option<(u64, Vec<u32>)>,
     pending_cp_writes: D::CpWrites,
     pub arena: GpuArena,
+    mask_probe: Option<Box<mask8::Probe>>,
+    // The recorder precedes this private readback in abort drop order.
+    pub(super) instance_counter: Option<Box<InstanceCounter>>,
 }
 
 /// What the image store may hold only until a submit has completed before the walk settles (`World::settle_over_budget`): 1 GiB.
@@ -323,7 +328,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             rec.writer_fence.attach(D::collecting(&mut allwhy));
         }
-        Self { allwhy, images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), prt_pictures, tainted_at: Vec::new(), refused_at: Vec::new(), pending: None, pending_cp_writes: Default::default(), arena }
+        Self { mask_probe: None, instance_counter: None, allwhy, images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), prt_pictures, tainted_at: Vec::new(), refused_at: Vec::new(), pending: None, pending_cp_writes: Default::default(), arena }
     }
 
     /// Runs `f` with the seam's context and the two consumers.
@@ -353,15 +358,20 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         self.rec.writer_fence.command(owner, predication, &self.unrun);
     }
 
+    #[inline]
     fn with_ctx_and_diagnostics<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>, &mut dyn DrawConsumer, &mut dyn DispatchConsumer, &mut D::Frame) -> R) -> R {
-        let World { images, shaders, draw, dispatch, rec, holes, arena, unrun, allwhy, .. } = self;
+        self.with_counter_ctx(|cx, draw, dispatch, diagnostics, _| f(cx, draw, dispatch, diagnostics))
+    }
+
+    fn with_counter_ctx<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>, &mut dyn DrawConsumer, &mut dyn DispatchConsumer, &mut D::Frame, Option<&mut InstanceCounter>) -> R) -> R {
+        let World { images, shaders, draw, dispatch, rec, holes, arena, unrun, allwhy, instance_counter, .. } = self;
         let (unknown, ranged, noted) = (unrun.unknown, unrun.ranged, unrun.log.len());
         let (ring, notes, gates) = (rec.ring().address(), rec.ring().notes(), rec.ring().gates());
         let mut cx = Ctx::replay(Io { arena: &*arena, rec: &mut *rec as &mut dyn Recorder, holes: &mut *holes as &mut dyn HoleSink }, &mut **images, &**shaders, unrun);
         cx.ring = ring;
         cx.notes = Some(notes);
         cx.gates = gates;
-        let result = f(&mut cx, &mut **draw, &mut **dispatch, allwhy);
+        let result = f(&mut cx, &mut **draw, &mut **dispatch, allwhy, instance_counter.as_deref_mut());
         // A command that ran and wrote where only the device knows (`Unrun::device_ranged`) leaves every fill proof void as an
         // unknown writer does.
         if unrun.unknown != unknown || unrun.ranged != ranged {
@@ -783,7 +793,10 @@ pub struct Shared<D: ReplayDiagnostics = NoDiag, P: PicturePolicy = PicturesOff>
 
 impl<D: ReplayDiagnostics, P: PicturePolicy> Shared<D, P> {
     /// `registry` is the replay's (one for every frame of the session): it starts this frame on the arena's table.
-    pub fn new(world: World<D, P>, host: Arc<FileHost>, queues: usize, registry: Arc<SavedRegistry>) -> Arc<Self> {
+    pub fn new(mut world: World<D, P>, host: Arc<FileHost>, queues: usize, registry: Arc<SavedRegistry>) -> Arc<Self> {
+        if !D::ENABLED && !P::ENABLED && !world.unrun.run_all && !cfg!(feature = "loop-watchdog") {
+            world.mask_probe = mask8::Probe::request(&host);
+        }
         registry.begin_frame(world.arena.table());
         let written = world.arena.written.clone();
         let cpu_pages = world.arena.cpu_pages();
@@ -1553,6 +1566,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy, S: ReaderSealStorage> CommandHook f
             let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq && a.queue == at.queue)).map_or_else(|| n.to_string(), |h| h.name.clone());
             w.refused_at.push((at, false, n, hole));
         }
+        if let Some(probe) = w.instance_counter.as_mut() {
+            probe.draw(at, c, v, tainted);
+        }
         w.prt_reads(at, false, &v, tainted);
         w.draws.note_taint(v, tainted);
     }
@@ -1626,6 +1642,13 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
         if let Some(n) = w.unrun.notes.as_mut() {
             n.insert(at.cmd(), CmdNote { order: n.len() as u64, kind: "dispatch", packet: at.packet, program: format!("cs={program:x}"), ..CmdNote::default() });
         }
+        if let Some(mut probe) = w.mask_probe.take() {
+            match probe.before(&mut *w, *at, d, program, regs) {
+                Err(reason) => eprintln!("mask8 inconclusive {reason}"),
+                Ok(()) if !probe.finished() => w.mask_probe = Some(probe),
+                Ok(()) => (),
+            }
+        }
         let opcode = if D::ENABLED && d.groups.is_none() { op::DISPATCH_INDIRECT } else { op::DISPATCH_DIRECT };
         let mut evidence = D::ENABLED.then(|| {
             w.observe_writers();
@@ -1635,8 +1658,12 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             w.writer_command(Some((*at, opcode)));
         }
-        let v = w.with_ctx_and_diagnostics(|cx, draw, dispatch, collected| {
+        let counter_step = w.instance_counter.as_ref().and_then(|probe| probe.dispatch_index(*at));
+        let v = w.with_counter_ctx(|cx, draw, dispatch, collected, counter| {
             draw.close(cx);
+            if let (Some(step), Some(probe)) = (counter_step, counter) {
+                probe.before(step, *at, d, program, regs, cx);
+            }
             if <D::WhatIf as WhatIfPolicy>::ENABLED {
                 let arguments = super::super::compute::what_if_arguments(
                     *at, d, regs, &cx.io, &*cx.images, cx.unrun.what_if_replay_book(),
@@ -1706,6 +1733,19 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
         if w.unrun.run_all && let Verdict::Skip(n) | Verdict::SkipDetail(n, _) = v {
             let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq && a.queue == at.queue)).map_or_else(|| n.to_string(), |h| h.name.clone());
             w.refused_at.push((*at, true, n, hole));
+        }
+        if let Some(mut probe) = w.mask_probe.take() {
+            match probe.after(&*w, *at, v, tainted) {
+                Err(reason) => eprintln!("mask8 inconclusive {reason}"),
+                Ok(()) => w.mask_probe = Some(probe),
+            }
+        }
+        if let Some(step) = counter_step {
+            let World { instance_counter, arena, images, unrun, rec, .. } = &mut *w;
+            if let Some(probe) = instance_counter {
+                let sources = CounterSources { arena, images: &**images, book: super::seam::BookRef::Plain(unrun) };
+                probe.after(step, *at, v, tainted, sources, rec);
+            }
         }
         w.prt_reads(*at, true, &v, tainted);
         w.dispatches.note_taint(v, tainted);
@@ -1814,9 +1854,8 @@ pub struct SavedRegistry {
     /// The graphics stages' objects by code address (the draw path's one lookup per stage address and frame).
     stages: Mutex<HashMap<u64, Staged>>,
     next: AtomicU64,
-    /// Content hashes of programs the store holds with no shader object (eboot-resident): a program no header names
-    /// is accepted if its code hashes to one of them.
-    headerless: Vec<u64>,
+    /// Saved replay only. Shared with the live replay's reader-only pre-pass.
+    headerless: std::collections::HashSet<ReplayKey>,
     /// Every (header address, code address) this frame's lookups identified through a header laid out after the code
     /// (`header_after`), never one `find_headerless` accepted: what the game's own registrations of the frame's programs were made from
     /// (`found`). Sorted and without repeats by its type.
@@ -2002,16 +2041,16 @@ impl<const REPLAY: bool> HeaderBytes for HeaderView<'_, '_, REPLAY> {
 
 impl SavedRegistry {
     pub fn new(host: Arc<FileHost>, table: Arc<LiveTable>) -> SavedRegistry {
-        SavedRegistry { host, table: RwLock::new(table), cache: Mutex::new(HashMap::new()), stages: Mutex::new(HashMap::new()), next: AtomicU64::new(1), headerless: Vec::new(), found: Mutex::new(BTreeSet::new()) }
+        SavedRegistry { host, table: RwLock::new(table), cache: Mutex::new(HashMap::new()), stages: Mutex::new(HashMap::new()), next: AtomicU64::new(1), headerless: Default::default(), found: Mutex::new(BTreeSet::new()) }
     }
 
     /// A registry that is not on a frame yet (`begin_frame` puts it on one), with the store's headerless compute programs.
-    pub fn unframed(host: Arc<FileHost>, headerless: Vec<u64>) -> SavedRegistry {
+    pub fn unframed(host: Arc<FileHost>, headerless: Vec<ReplayKey>) -> SavedRegistry {
         SavedRegistry::new(host, Arc::new(LiveTable::default())).with_headerless(headerless)
     }
 
-    pub fn with_headerless(mut self, hashes: Vec<u64>) -> SavedRegistry {
-        self.headerless = hashes;
+    pub fn with_headerless(mut self, keys: Vec<ReplayKey>) -> SavedRegistry {
+        self.headerless = keys.into_iter().collect();
         self
     }
 
@@ -2040,28 +2079,14 @@ impl SavedRegistry {
         f(&View { host: &self.host, table: &table })
     }
 
-    /// A program with no header laid out after its code (the eboot's own): read as the old core reads an unregistered
-    /// program (the words from its address up to its `s_endpgm`), and taken only if its content hash is one the
-    /// store built from dispatch registers. Absent otherwise.
+    /// Both saved hosts use the same checked reader and store criteria.
     fn find_headerless(&self, code: u64) -> Lookup {
-        use super::super::compute::{content_hash, program_extent};
         let table = self.table.read().clone();
-        for words in [128u64, 512, 2048, 8192] {
-            if !table.contains(code, 4 * words) {
-                continue;
-            }
-            let w: Vec<u32> = (0..words).map(|i| self.host.rd32(code + 4 * i)).collect();
-            let Ok(n) = program_extent(&w) else { continue };
-            if n as u64 == words {
-                // No s_endpgm inside what was read: a longer read may find it.
-                continue;
-            }
-            if !self.headerless.contains(&content_hash(&w[..n])) {
-                return Lookup::Absent;
-            }
-            return Lookup::Registered { number: self.next.fetch_add(1, Ordering::Relaxed), size: 4 * n };
+        let Some(p) = super::super::lr::hdrless::read_program(&self.host, &table, code) else { return Lookup::Absent };
+        if !p.held_by(&self.headerless) {
+            return Lookup::Absent;
         }
-        Lookup::Absent
+        Lookup::Registered { number: self.next.fetch_add(1, Ordering::Relaxed), size: p.bytes }
     }
 
     /// The header laid out after the code at `code` (256-byte aligned, magic and version, a size that ends at it). The search covers
@@ -3100,7 +3125,7 @@ mod tests {
         let words: Vec<u32> = (0..128u64).map(|i| host.rd32(OB + 0x2000 + 4 * i)).collect();
         let n = crate::gpu::native_frame::compute::program_extent(&words).expect("the program decodes");
         assert_eq!(n, 1, "an s_endpgm alone");
-        let headerless = vec![crate::gpu::native_frame::compute::content_hash(&words[..n])];
+        let headerless = vec![ReplayKey::Registers(crate::gpu::native_frame::compute::content_hash(&words[..n]))];
         let registry = Arc::new(SavedRegistry::unframed(host.clone(), headerless));
         let mut live = super::super::arena::RangeSet::default();
         live.add(OB, OB + 0x1_0000);

@@ -1,13 +1,9 @@
 use ash::vk;
 
-#[cfg(test)]
 use super::derive::DerivedMember;
 use super::record::RECORD_BYTES;
-#[cfg(test)]
 use super::record::DrawWords;
-#[cfg(test)]
 use super::ring::Uploaded;
-#[cfg(test)]
 use super::walk::Mode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,7 +70,6 @@ fn w2_index_words(
     Some(words)
 }
 
-#[cfg(test)]
 pub(super) fn draws(
     members: &[DerivedMember],
     mode: Mode,

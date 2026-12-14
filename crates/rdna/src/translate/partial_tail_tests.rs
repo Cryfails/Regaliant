@@ -24,6 +24,76 @@ fn make(words: &[u32], s: &Spec) -> Output {
     translate(&code, &plan, s).unwrap()
 }
 
+/// Preparing a shader with the decision log must produce exactly the module
+/// that the normal loader validates, including both full and tail bodies.
+#[test]
+fn store_trace_and_plain_reload_emit_identical_partial_groups() {
+    for (words, tail) in [(plain_words(), true), (barrier_words(), false), (barrier_words(), true)] {
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut s = spec([64, 1, 1], tail);
+        s.known_active = true;
+        let plain = translate(&code, &plan, &s).unwrap();
+        let mut batch = crate::seal::WitnessBatch::default();
+        let logged = emission_seal::translate_inputs::<false>(
+            &code, &plan, &s, SgFrame::Exact32, 0, false, &mut batch, false,
+            |_| None, |_| Vec::new(), |_| {},
+        ).unwrap();
+        assert!(logged.spirv == plain.spirv,
+            "tail={tail}, barriers prepared={} normal={}, words prepared={} normal={}",
+            count(&logged.spirv, OP_CONTROL_BARRIER), count(&plain.spirv, OP_CONTROL_BARRIER),
+            logged.spirv.len(), plain.spirv.len());
+    }
+}
+
+#[test]
+fn large_texel_program_shares_the_guarded_body_in_store_and_reload() {
+    // s_barrier prevents early return. Each buffer_load_format_x v4, v0, s[0:3] idxen
+    // needs both a view and a raw path. There are no writes to EXEC in this fixture.
+    for (loads, bodies) in [(1, 2), (partial_tail::SHARE_TEXEL_SITES, 1)] {
+        let mut words = vec![0xBF8A_0000];
+        for _ in 0..loads {
+            words.extend([0xE000_2000, 0x8000_0400]);
+        }
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut s = spec([64, 1, 1], true);
+        s.user_sgprs = 8;
+        s.known_active = true;
+        s.addresses = true;
+        s.resources = plan.resources.iter().map(|r| match r.kind {
+            ResKind::Global => ResSpec::Global,
+            _ if r.formatted => ResSpec::Buffer { format: FORMAT_NATIVE, dst_sel: 0xFAC },
+            _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+        }).collect();
+        let plain = translate(&code, &plan, &s).unwrap();
+        assert!(plain.partial_tail && has_member_at(&plain.spirv, ring::PUSH_CS_PARTIAL));
+        assert_eq!(count(&plain.spirv, OP_CONTROL_BARRIER), bodies);
+        assert_eq!(plain.known_active > 0, bodies == 2);
+        let mut batch = crate::seal::WitnessBatch::default();
+        let mut format_plans = 0;
+        let logged = emission_seal::translate_inputs::<false>(
+            &code, &plan, &s, SgFrame::Exact32, 0, false, &mut batch, false,
+            |decision| {
+                if let emission_seal::TranslationDecision::Emission { row: "shader.translation.inputs:translation_format_plan", .. } = decision {
+                    format_plans += 1;
+                }
+                None
+            }, |_| Vec::new(), |_| {},
+        ).unwrap();
+        assert_eq!(format_plans, 1);
+        assert!(logged.spirv == plain.spirv, "{loads} loads: store and reload differ");
+        if bodies == 1 {
+            // The existing no-shortcut translation keeps the packed tail, lane predicates
+            // and barrier. Neither launch may acquire an early return or skip the guards.
+            s.known_active = false;
+            let guarded = translate(&code, &plan, &s).unwrap();
+            assert!(plain.spirv == guarded.spirv, "shared body differs from guarded reference");
+        }
+    }
+}
+
 fn count(spirv: &[u32], opcode: u32) -> usize {
     let (mut i, mut n) = (5, 0);
     while i < spirv.len() {

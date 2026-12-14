@@ -46,7 +46,7 @@ use super::host::{ImagePlanes, ImageUnits, StencilGuest};
 use super::make::{self, Ask, SparseRecord};
 use super::pool;
 use super::units::{self, LevelGeom, LevelMask};
-use super::{Part, Residency, SparseId};
+use super::{FormatSparse, Part, Residency, SparseId};
 use crate::gpu::native_frame::compute::GuestRange;
 use crate::gpu::native_frame::detile::{NativeLayout, SurfaceDesc};
 use crate::gpu::native_frame::hostlife::{lost_code, vk_lost};
@@ -59,6 +59,7 @@ use rdna::seal::{Evaluation, EvaluationPolicy, Off, RowKey};
 pub(in crate::gpu::native_frame::images) struct SparseMade {
     pub image: vk::Image,
     pub id: SparseId,
+    pub sampled_pair: Option<vk::Format>,
     /// Which levels of which layers hold memory, for the upload.
     pub mask: LevelMask,
 }
@@ -362,15 +363,21 @@ fn take_sparse_host<P: EvaluationPolicy>(
 }
 
 fn decide_sparse_creation<P: EvaluationPolicy>(
-    evaluation: &mut Evaluation<'_, P>, device: &ash::Device, info: &vk::ImageCreateInfo<'_>,
-) -> Result<vk::Image, vk::Result> {
+    evaluation: &mut Evaluation<'_, P>, device: &ash::Device,
+    info: &vk::ImageCreateInfo<'_>, mutable: Option<&vk::ImageCreateInfo<'_>>,
+) -> Result<(vk::Image, bool), vk::Result> {
     #[cfg(test)]
     let mock = crate::gpu::vk::test_failure::take(crate::gpu::vk::test_failure::Call::CreateImage);
     #[cfg(not(test))]
     let mock = None::<vk::Result>;
     let created = match mock {
         Some(error) => Err(lost_code(error, "vkCreateImage")),
-        None => unsafe { device.create_image(info, None).map_err(vk_lost("vkCreateImage")) },
+        None => {
+            let create = |ci: &vk::ImageCreateInfo<'_>| unsafe {
+                device.create_image(ci, None).map_err(vk_lost("vkCreateImage"))
+            };
+            create_sparse_with_optional_view(info, mutable, create)
+        }
     };
     match created {
         Ok(image) => rdna::decide!(P, evaluation, "image.sparse.create.created", Ok(image)),
@@ -378,11 +385,54 @@ fn decide_sparse_creation<P: EvaluationPolicy>(
     }
 }
 
+fn create_sparse_with_optional_view(
+    info: &vk::ImageCreateInfo<'_>, mutable: Option<&vk::ImageCreateInfo<'_>>,
+    create: impl Fn(&vk::ImageCreateInfo<'_>) -> Result<vk::Image, vk::Result>,
+) -> Result<(vk::Image, bool), vk::Result> {
+    if let Some(ci) = mutable {
+        match create(ci) {
+            Ok(image) => return Ok((image, true)),
+            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    create(info).map(|image| (image, false))
+}
+
+#[test]
+fn sparse_byte_view_creation_retains_plain_fallback_and_real_errors() {
+    use ash::vk::Handle;
+    use std::cell::Cell;
+    let plain = vk::ImageCreateInfo::default().flags(make::sparse_flags(vk::ImageCreateFlags::empty()));
+    let pair = plain.flags(plain.flags | vk::ImageCreateFlags::MUTABLE_FORMAT);
+    let image = vk::Image::from_raw(1);
+    let calls = Cell::new(0);
+    let try_make = |answer| {
+        create_sparse_with_optional_view(&plain, Some(&pair), |info| {
+            calls.set(calls.get() + 1);
+            if info.flags == pair.flags { answer } else { Ok(image) }
+        })
+    };
+    assert_eq!(try_make(Ok(image)), Ok((image, true)));
+    assert_eq!(calls.replace(0), 1);
+    assert_eq!(try_make(Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)), Ok((image, false)));
+    assert_eq!(calls.replace(0), 2);
+    assert_eq!(try_make(Err(vk::Result::ERROR_DEVICE_LOST)), Err(vk::Result::ERROR_DEVICE_LOST));
+    assert_eq!(calls.replace(0), 1);
+    assert_eq!(create_sparse_with_optional_view(&plain, None, |info| {
+        calls.set(calls.get() + 1);
+        assert_eq!(info.flags, plain.flags);
+        Ok(image)
+    }), Ok((image, false)));
+    assert_eq!(calls.get(), 1);
+}
+
 #[inline]
 fn take_sparse_creation<P: EvaluationPolicy>(
-    evaluation: &mut Evaluation<'_, P>, device: &ash::Device, info: &vk::ImageCreateInfo<'_>,
-) -> Result<vk::Image, vk::Result> {
-    let created = decide_sparse_creation(evaluation, device, info);
+    evaluation: &mut Evaluation<'_, P>, device: &ash::Device,
+    info: &vk::ImageCreateInfo<'_>, mutable: Option<&vk::ImageCreateInfo<'_>>,
+) -> Result<(vk::Image, bool), vk::Result> {
+    let created = decide_sparse_creation(evaluation, device, info, mutable);
     rdna::consume_decision!(P, evaluation, "image.sparse.create.consume", created)
 }
 
@@ -513,6 +563,45 @@ fn take_stencil_disjoint<P: EvaluationPolicy>(
 ) -> bool {
     let result = decide_stencil_disjoint(evaluation, primary, stencil);
     rdna::consume_decision!(P, evaluation, "image.sparse.stencil_span.consume", result)
+}
+
+/// Without per-layer uploads this case needs a dense texture, even if it starts fully mapped.
+fn live_array_tail_requires_dense(ask: &Ask, fs: &FormatSparse, base: u64, slice: u64) -> bool {
+    let shader_or_target_write = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    ask.layers > 1
+        && !ask.volume
+        && ask.samples == vk::SampleCountFlags::TYPE_1
+        && !ask.usage.intersects(shader_or_target_write)
+        && fs.single_miptail()
+        && fs.first_tail_lod == 0
+        && fs.tail_size != 0
+        && slice != 0
+        && base.is_multiple_of(crate::mem::PAGE)
+        && slice.is_multiple_of(crate::mem::PAGE)
+}
+
+fn shared_tail_follows_layers(ask: &Ask, aspect: vk::ImageAspectFlags, skip_layers: u32, made_texture: bool, fs: &FormatSparse) -> bool {
+    aspect == vk::ImageAspectFlags::COLOR && skip_layers == 0 && made_texture
+        && ask.layers > 1 && !ask.volume && ask.samples == vk::SampleCountFlags::TYPE_1
+        && ask.usage.contains(vk::ImageUsageFlags::SAMPLED)
+        && !ask.usage.intersects(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+        && fs.single_miptail() && fs.first_tail_lod == 0 && fs.tail_size != 0
+}
+
+/// The units of a sparse image from `generic`, the evaluated generic route's result (`units::take_units_of_planes`), and `tail_layers`, each layer's tail state
+/// when the engine can follow the layers of a shared tail (`Feed::register_tail_layers`). `need_feed`: the image is a live array whose layers can outgrow one
+/// shared tail ([`live_array_tail_requires_dense`]). The generic result is returned as it is unless the layers are followed (`units::follow_shared_tail`); an
+/// image that needs the follow and has none stays the named dense route even when its layers agree now.
+fn tracked_units(
+    generic: Result<Vec<(Part, Residency)>, &'static str>, tail_layers: Option<&[Residency]>, need_feed: bool,
+    stencil: bool, meta: Option<&FormatSparse>, layers: u32,
+) -> Result<Vec<(Part, Residency)>, &'static str> {
+    match tail_layers {
+        Some(states) => units::follow_shared_tail(generic, states, stencil, meta, layers),
+        None if need_feed && generic.is_ok() => Err(name::PRT_SPARSE_SINGLE_MIPTAIL),
+        None => generic,
+    }
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
@@ -652,11 +741,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Some(f) => sci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
             None => sci,
         };
+        // One sparse allocation is shared by the storage and sampled views.
+        // Keep the ordinary sparse request available if the driver rejects the pair.
+        let sampled_pair = self.sparse_byte_pair_for(&ask);
+        let formats = [p.format, sampled_pair.unwrap_or(p.format)];
+        let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
+        let mutable = if sampled_pair.is_some() {
+            Some(sci.flags(sci.flags | vk::ImageCreateFlags::MUTABLE_FORMAT).push_next(&mut list))
+        } else {
+            None
+        };
         let created = w::with_image_evaluation(&self.contents.ledger.diagnostics, SPARSE_CREATE_ROW,
-            SPARSE_CREATE_ROW.prerequisite, |evaluation| take_sparse_creation(evaluation, &c.device, &sci),
-            || take_sparse_creation(&mut Evaluation::<Off>::off(), &c.device, &sci));
-        let image = match created {
-            Ok(i) => i,
+            SPARSE_CREATE_ROW.prerequisite,
+            |evaluation| take_sparse_creation(evaluation, &c.device, &sci, mutable.as_ref()),
+            || take_sparse_creation(&mut Evaluation::<Off>::off(), &c.device, &sci, mutable.as_ref()));
+        let (image, made_mutable) = match created {
+            Ok(result) => result,
             Err(e) => {
                 crate::warn!("native images: sparse vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);
                 return self.sparse_dense(name::PRT_SPARSE_FORMAT_UNSUPPORTED);
@@ -698,10 +798,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Err(why) => return fail(self, why),
         };
         let mem = unsafe { c.device.get_image_memory_requirements(image) };
-        let units = w::with_image_evaluation(&self.contents.ledger.diagnostics, SPARSE_UNITS_ROW,
+        // Every image takes the generic route first, and its decision is the row's record (`take_units_of_planes`, registered): a tracked shared tail is never
+        // formed without it. What follows only reads its result.
+        let generic = w::with_image_evaluation(&self.contents.ledger.diagnostics, SPARSE_UNITS_ROW,
             SPARSE_UNITS_ROW.prerequisite,
             |evaluation| units::take_units_of_planes(evaluation, layout, p.base, p.layers, p.levels, &spans, &fs, stencil_in, asp.meta.as_ref()),
             || units::units_of_planes(layout, p.base, p.layers, p.levels, &spans, &fs, stencil_in, asp.meta.as_ref()));
+        // Only the live, tracked, fully tail-resident layout can represent different layer states.
+        // All other consumers use the generic units, including depth and saved inputs.
+        let need_feed = !D::SAVED_REPLAY && aspect == vk::ImageAspectFlags::COLOR && p.skip_layers == 0
+            && p.made == super::super::Made::Texture && live_array_tail_requires_dense(&ask, &fs, p.base, layout.slice_size);
+        // A stencil plane or a metadata aspect with parts is a second part the feed cannot follow (`units::follow_shared_tail`, which holds that rule).
+        let tail_layers = if need_feed && self.sparse.lane.is_some()
+            && shared_tail_follows_layers(&ask, aspect, p.skip_layers, p.made == super::super::Made::Texture, &fs) {
+            units::shared_tail_layers(layout, p.base, p.layers, p.levels, &spans, &fs)
+        } else {
+            None
+        };
+        let units = tracked_units(generic, tail_layers.as_deref(), need_feed, stencil_in.is_some(), asp.meta.as_ref(), p.layers);
+        // The feed's follow of the layers is registered only for units the helper admitted.
+        let tail_layers = tail_layers.filter(|_| units.is_ok());
         let mut units = match units {
             Ok(u) => u,
             Err(n) => return fail(self, n),
@@ -730,7 +846,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let (compressed, block_mode) = (is_compressed(p.format), units::block_mode(layout, &fs));
         let extent = [sci.extent.width, sci.extent.height, sci.extent.depth];
         let geom = bindcheck::levels_of_image(extent, sci.mip_levels, compressed);
-        let vk_facts = bindcheck::VkFacts { extent, flags: sci.flags.as_raw(), size: mem.size, memory_type_bits: mem.memory_type_bits, address_space: c.limits.sparse_address_space_size, aliased: false };
+        let flags = if made_mutable { sci.flags | vk::ImageCreateFlags::MUTABLE_FORMAT } else { sci.flags };
+        let vk_facts = bindcheck::VkFacts { extent, flags: flags.as_raw(), size: mem.size, memory_type_bits: mem.memory_type_bits, address_space: c.limits.sparse_address_space_size, aliased: false };
         let extra = units::Aspects {
             stencil: match (&stencil_in, &asp.stencil) {
                 (Some(si), Some(se)) => Some(units::PlaneGeom { aspect: se.aspect.as_raw(), fs: se.fs, levels: bindcheck::levels_of_image(extent, sci.mip_levels, false), block_mode: units::block_mode(si.layout, &se.fs) }),
@@ -783,6 +900,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let map = Box::new(ImagePlanes { primary, stencil: guest.clone(), meta: asp.meta });
             lane.with(|feed, _| {
                 feed.register_planes(id, image, &planes, map, units.clone(), generation);
+                if let Some(layers) = tail_layers {
+                    feed.register_tail_layers(p.base, id, layers);
+                }
                 if D::WHAT_IF {
                     let mut observed = false;
                     self.contents.ledger.diagnostics.what_if(|v| {
@@ -799,7 +919,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             });
         }
         self.sparse.insert(id, SparseRecord { image, fs, block_bytes: mem.alignment, memory_type_bits: mem.memory_type_bits, levels: p.levels, layers: p.layers, compressed, block_mode, geom, extra, stencil: guest.map(Box::new), units, mask: mask.clone(), view: p.view });
-        rdna::decide!(P, evaluation, "draw.target.create_attempt.sparse_allocated", Made::Sparse(SparseMade { image, id, mask }))
+        let sampled_pair = sampled_pair.filter(|_| made_mutable);
+        rdna::decide!(P, evaluation, "draw.target.create_attempt.sparse_allocated", Made::Sparse(SparseMade { image, id, mask, sampled_pair }))
     }
 
     #[inline(always)]
@@ -926,6 +1047,105 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 pub(super) mod tests {
     use super::*;
 
+    #[test]
+    fn live_read_only_array_uses_dense_when_layers_can_outgrow_a_shared_tail() {
+        let base = 0x20_0000;
+        let desc = SurfaceDesc { sw_mode: 9, format: 174, width: 128, height: 128,
+            levels: 8, slices: 8, linear_pitch: None };
+        let layout = NativeLayout::for_game(&desc).unwrap();
+        let ask = Ask { format: vk::Format::BC3_UNORM_BLOCK, usage: vk::ImageUsageFlags::SAMPLED,
+            flags: make::sparse_flags(vk::ImageCreateFlags::empty()), volume: false,
+            samples: vk::SampleCountFlags::TYPE_1, width: 128, height: 128, depth: 1, layers: 8, levels: 8 };
+        let fs = FormatSparse { granularity: [256, 256, 1], flags: vk::SparseImageFormatFlags::SINGLE_MIPTAIL,
+            first_tail_lod: 0, tail_size: 0x1_0000, tail_offset: 0, tail_stride: 0 };
+        let slice = layout.slice_size;
+        let later_spans = [(base + 4 * slice, base + 8 * slice)];
+        let initial = units::units_of(&layout, base, ask.layers, ask.levels, &[], &fs).unwrap();
+        assert_eq!(initial, [(Part::Tail(super::super::Tail { layer: 0 }), Residency::Resident)]);
+        assert_eq!(units::units_of(&layout, base, ask.layers, ask.levels, &later_spans, &fs),
+            Err(name::PRT_SPARSE_SINGLE_MIPTAIL));
+        assert!(live_array_tail_requires_dense(&ask, &fs, base, slice));
+
+        let per_layer = FormatSparse { flags: vk::SparseImageFormatFlags::empty(), tail_stride: 0x1_0000, ..fs };
+        assert!(units::units_of(&layout, base, ask.layers, ask.levels, &later_spans, &per_layer).is_ok());
+        assert!(!live_array_tail_requires_dense(&ask, &per_layer, base, slice));
+        assert!(!live_array_tail_requires_dense(&Ask { layers: 1, ..ask }, &fs, base, slice));
+        assert!(!live_array_tail_requires_dense(&Ask { usage: ask.usage | vk::ImageUsageFlags::STORAGE, ..ask }, &fs, base, slice));
+        assert!(!live_array_tail_requires_dense(&ask, &FormatSparse { first_tail_lod: 1, ..fs }, base, slice));
+        assert!(!live_array_tail_requires_dense(&ask, &FormatSparse { tail_size: 0, ..fs }, base, slice));
+        assert!(!live_array_tail_requires_dense(&ask, &fs, base + 1, slice));
+    }
+
+    #[test]
+    fn live_read_only_array_follows_its_layers_through_a_shared_tail() {
+        let base = 0x20_0000;
+        let desc = SurfaceDesc { sw_mode: 9, format: 174, width: 128, height: 128,
+            levels: 8, slices: 8, linear_pitch: None };
+        let layout = NativeLayout::for_game(&desc).unwrap();
+        let ask = Ask { format: vk::Format::BC3_UNORM_BLOCK, usage: vk::ImageUsageFlags::SAMPLED,
+            flags: make::sparse_flags(vk::ImageCreateFlags::empty()), volume: false,
+            samples: vk::SampleCountFlags::TYPE_1, width: 128, height: 128, depth: 1, layers: 8, levels: 8 };
+        let fs = FormatSparse { granularity: [256, 256, 1], flags: vk::SparseImageFormatFlags::SINGLE_MIPTAIL,
+            first_tail_lod: 0, tail_size: 0x1_0000, tail_offset: 0, tail_stride: 0 };
+        let slice = layout.slice_size;
+        let later_spans = [(base + 4 * slice, base + 8 * slice)];
+        let initial = units::units_of(&layout, base, ask.layers, ask.levels, &[], &fs).unwrap();
+        assert_eq!(initial, [(Part::Tail(super::super::Tail { layer: 0 }), Residency::Resident)]);
+        // The upload feed must be present before the shared region can follow different mappings.
+        let layers = units::shared_tail_layers(&layout, base, ask.layers, ask.levels, &later_spans, &fs).unwrap();
+        assert!(units::shared_tail_differs(&layers));
+        let color = vk::ImageAspectFlags::COLOR;
+        assert!(shared_tail_follows_layers(&ask, color, 0, true, &fs));
+        // The cases that are not followed keep the named route for layers that differ.
+        let per_layer = FormatSparse { flags: vk::SparseImageFormatFlags::empty(), tail_stride: 0x1_0000, ..fs };
+        assert!(units::units_of(&layout, base, ask.layers, ask.levels, &later_spans, &per_layer).is_ok());
+        assert!(!shared_tail_follows_layers(&ask, color, 0, true, &per_layer));
+        assert!(!shared_tail_follows_layers(&Ask { layers: 1, ..ask }, color, 0, true, &fs));
+        assert!(!shared_tail_follows_layers(&Ask { usage: ask.usage | vk::ImageUsageFlags::STORAGE, ..ask }, color, 0, true, &fs));
+        assert!(!shared_tail_follows_layers(&Ask { usage: ask.usage | vk::ImageUsageFlags::COLOR_ATTACHMENT, ..ask }, color, 0, true, &fs));
+        assert!(!shared_tail_follows_layers(&Ask { samples: vk::SampleCountFlags::TYPE_4, ..ask }, color, 0, true, &fs));
+        assert!(!shared_tail_follows_layers(&Ask { volume: true, ..ask }, color, 0, true, &fs));
+        assert!(!shared_tail_follows_layers(&ask, vk::ImageAspectFlags::DEPTH, 0, true, &fs));
+        assert!(!shared_tail_follows_layers(&ask, color, 2, true, &fs), "layers carried from an older image");
+        assert!(!shared_tail_follows_layers(&ask, color, 0, false, &fs));
+        assert!(!shared_tail_follows_layers(&ask, color, 0, true, &FormatSparse { tail_size: 0, ..fs }));
+        assert!(!shared_tail_follows_layers(&ask, color, 0, true, &FormatSparse { first_tail_lod: 1, ..fs }));
+    }
+
+    #[test]
+    fn tracked_shared_tails_take_the_generic_result_first_and_lift_only_its_one_refusal() {
+        let base = 0x20_0000;
+        let desc = SurfaceDesc { sw_mode: 9, format: 174, width: 128, height: 128,
+            levels: 8, slices: 8, linear_pitch: None };
+        let layout = NativeLayout::for_game(&desc).unwrap();
+        let fs = FormatSparse { granularity: [256, 256, 1], flags: vk::SparseImageFormatFlags::SINGLE_MIPTAIL,
+            first_tail_lod: 0, tail_size: 0x1_0000, tail_offset: 0, tail_stride: 0 };
+        let slice = layout.slice_size;
+        let region = |state| vec![(Part::Tail(super::super::Tail { layer: 0 }), state)];
+        let generic = |spans: &[(u64, u64)]| units::units_of_planes(&layout, base, 8, 8, spans, &fs, None, None);
+        let later = [(base + 4 * slice, base + 8 * slice)];
+        let states = units::shared_tail_layers(&layout, base, 8, 8, &later, &fs).unwrap();
+        // Positive: layers that differ were refused by the generic route and are followed.
+        assert_eq!(generic(&later), Err(name::PRT_SPARSE_SINGLE_MIPTAIL));
+        assert_eq!(tracked_units(generic(&later), Some(&states), true, false, None, 8), Ok(region(Residency::Resident)));
+        // Positive: layers that agree and are followed form the generic units.
+        let agree = units::shared_tail_layers(&layout, base, 8, 8, &[], &fs).unwrap();
+        assert_eq!(tracked_units(generic(&[]), Some(&agree), true, false, None, 8), generic(&[]));
+        // Negative: an image that needs the follow and has none is dense even when it starts fully mapped; the refusal is the generic one when layers differ.
+        assert_eq!(tracked_units(generic(&[]), None, true, false, None, 8), Err(name::PRT_SPARSE_SINGLE_MIPTAIL));
+        assert_eq!(tracked_units(generic(&later), None, true, false, None, 8), Err(name::PRT_SPARSE_SINGLE_MIPTAIL));
+        // An image that needs no follow keeps the generic result whole: units when they form, the generic refusal when they do not.
+        assert_eq!(tracked_units(generic(&[]), None, false, false, None, 8), generic(&[]));
+        assert_eq!(tracked_units(generic(&later), None, false, false, None, 8), generic(&later));
+        // Negative: a stencil plane, or a metadata aspect with parts, is more than the singleton the feed follows.
+        assert_eq!(tracked_units(generic(&later), Some(&states), true, true, None, 8), Err(name::PRT_SPARSE_SINGLE_MIPTAIL));
+        let meta = FormatSparse { tail_offset: 0x80_0000, tail_size: 0x4_0000, ..fs };
+        assert_eq!(tracked_units(generic(&later), Some(&states), true, false, Some(&meta), 8), Err(name::PRT_SPARSE_SINGLE_MIPTAIL));
+        // A refusal other than the one the follow answers is never admitted.
+        let part = [(base + 2 * slice + 0x100, base + 3 * slice)];
+        assert_eq!(tracked_units(generic(&part), Some(&states), true, false, None, 8), Err(name::PRT_BIND_GRANULARITY));
+    }
+
     const DS: vk::ImageAspectFlags = vk::ImageAspectFlags::from_raw(vk::ImageAspectFlags::DEPTH.as_raw() | vk::ImageAspectFlags::STENCIL.as_raw());
 
     pub(in crate::gpu::native_frame) fn wifimg_fence_sparse_creation_witnesses(witnesses: &mut wf::Witnesses) {
@@ -989,7 +1209,7 @@ pub(super) mod tests {
         let native = NativeLayout::for_game(&desc).unwrap();
         let base = 0x20_0000;
         let depth = super::super::super::depth_layout::PlaneLayout::from_native(base, desc, &native, 1);
-        let proof = super::super::super::DepthLayout { depth, stencil: None };
+        let proof = super::super::super::DepthLayout { depth: Some(depth), stencil: None, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact };
         let mut visits = Visits::default();
         for layers in [2, 3] {
             let result = take_depth_registration(&mut Evaluation::<Off>::off(), Some(proof), DsPlane::Depth, &native, base, 1, layers, &StencilPlane::Absent);

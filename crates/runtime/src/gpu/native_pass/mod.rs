@@ -60,6 +60,34 @@ pub(crate) mod report;
 struct BootRequest {
     level: Option<u64>,
     prepare: bool,
+    shadow: bool,
+}
+
+/// `DS_NATIVE_SHADOW=1`: the native frame's own shadow of the walk capture (`report::shadow_tick`). The title's walk
+/// and reader hooks read the game's calls directly. The windows arm themselves on the native reader's flips, set no
+/// native_pass level, own no packet and take nothing from the old command decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shadow {
+    Off,
+    On,
+    Refused(&'static str),
+}
+
+/// The shadow request's rule. `native_frame`: `DS_NATIVE_FRAME=1` given explicitly (install checks
+/// `native_frame::selected()` again). A legacy level at boot keeps the shadow off.
+fn shadow_request(raw: Option<&str>, native_frame: bool, level: Option<u64>) -> Shadow {
+    match raw {
+        None | Some("0") => Shadow::Off,
+        Some("1") if !native_frame => Shadow::Refused("native_frame_off"),
+        Some("1") if level_becomes_nonzero(level) => Shadow::Refused("native_pass_level_set"),
+        Some("1") => Shadow::On,
+        Some(_) => Shadow::Refused("invalid_value"),
+    }
+}
+
+/// Whether the boot installs the walk and reader hooks.
+fn prepares(level: Option<u64>, hooks: bool, shadow: Shadow) -> bool {
+    level_becomes_nonzero(level) || hooks || shadow == Shadow::On
 }
 
 static BOOT_REQUEST: OnceLock<BootRequest> = OnceLock::new();
@@ -110,10 +138,20 @@ fn boot_request() -> &'static BootRequest {
     BOOT_REQUEST.get_or_init(|| {
         let level = boot_level(std::env::var("DS_NATIVE_PASS"));
         spotcap::requested();
-        let prepare = level_becomes_nonzero(level) || std::env::var("DS_NATIVE_PASS_HOOKS").as_deref() == Ok("1");
+        let native_frame = super::native_frame::enabled_by(std::env::var("DS_NATIVE_FRAME").ok().as_deref());
+        let shadow = shadow_request(std::env::var("DS_NATIVE_SHADOW").ok().as_deref(), native_frame, level);
+        if let Shadow::Refused(reason) = shadow {
+            crate::warn!("NPASS SHADOW_GAP label=NS reason={reason} (DS_NATIVE_SHADOW=1 needs DS_NATIVE_FRAME=1 and no DS_NATIVE_PASS level)");
+        }
+        let prepare = prepares(level, std::env::var("DS_NATIVE_PASS_HOOKS").as_deref() == Ok("1"), shadow);
         crate::hle::libs::fiber::set_boot_diagnostics(prepare);
-        BootRequest { level, prepare }
+        BootRequest { level, prepare, shadow: shadow == Shadow::On }
     })
+}
+
+/// A native shadow boot (`DS_NATIVE_SHADOW=1`): the legacy level and window controls are refused.
+pub(crate) fn shadow_requested() -> bool {
+    boot_request().shadow
 }
 
 /// Read the startup request once. Only the loader can make it effective.
@@ -145,7 +183,9 @@ pub(crate) fn install_ready(issue_return: Option<u64>) {
     span::install();
     super::flightrec::measurement_enable(super::flightrec::MeasurementOwner::NativePass, true);
     INSTALLED.store(true, Ordering::Release);
-    if boot_request().level == Some(1) {
+    if boot_request().shadow {
+        report::shadow_ready();
+    } else if boot_request().level == Some(1) {
         let _ = set_level(1);
     }
 }
@@ -155,6 +195,41 @@ pub(crate) fn finish_startup_handover() {
         && let Err(error) = set_level(3)
     {
         crate::warn!("{error}");
+    }
+}
+
+/// How long a process end waits for the shadow's flush row (`flush_at_process_end`).
+const FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a boot's request makes the process end owe the shadow a flush: only a native shadow boot ever arms a
+/// window (`install_ready`). No request taken, or any other boot, owes nothing.
+fn flush_owed(request: Option<&BootRequest>) -> bool {
+    request.is_some_and(|request| request.shadow)
+}
+
+/// Runs `work` on its own thread and waits at most `wait` for it. `false` when it did not finish in time (or the
+/// thread could not start): the caller goes on and the work is left to the process end. The ending path must
+/// never hang on a lock the work needs (a process that cannot end held the GPU lost, 2026-11-11, `no_gpu_exit`).
+fn bounded(work: impl FnOnce() + Send + 'static, wait: std::time::Duration) -> bool {
+    let (done, finished) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new().name("npass-flush".into()).spawn(move || {
+        work();
+        let _ = done.send(());
+    });
+    started.is_ok() && finished.recv_timeout(wait).is_ok()
+}
+
+/// The process is ending (`shutdown`, `fatal_exit`): a shadow window still open names its own tallies and flushes its
+/// direct counts (`report::shadow_flush_open`), which the host tick otherwise draws only when the window closes.
+/// pm11wi window 4 (flips 403 to 531) ended in `fatal_exit` at flip 529 and left `direct_input=pending_window_close`
+/// as its last word. A no-op unless this boot is a native shadow boot, and it never creates the boot request.
+/// Bounded by `FLUSH_WAIT`. These are checked reads: nothing here records, completes or presents GPU work.
+pub(crate) fn flush_at_process_end() {
+    if !flush_owed(BOOT_REQUEST.get()) {
+        return;
+    }
+    if !bounded(report::shadow_flush_open, FLUSH_WAIT) {
+        crate::warn!("NPASS SHADOW_FLUSH label=NS window=unknown reason=flush_not_finished scope=handling_only owner=none");
     }
 }
 
@@ -173,6 +248,7 @@ pub(crate) enum LevelError {
     Unprepared,
     Site(u64),
     CheckUnavailable,
+    Shadow,
 }
 
 impl fmt::Display for LevelError {
@@ -183,6 +259,7 @@ impl fmt::Display for LevelError {
             Self::Unprepared => "native_pass requires DS_NATIVE_PASS_HOOKS=1, DS_NATIVE_PASS=1 or DS_NATIVE_PASS=3 at startup",
             Self::Site(rva) => return write!(f, "native_pass startup preflight failed at eboot+{rva:#x}"),
             Self::CheckUnavailable => "native_pass is unavailable because the required hooks are not installed",
+            Self::Shadow => "native_pass levels are off in a native shadow boot (DS_NATIVE_SHADOW=1)",
         })
     }
 }
@@ -190,6 +267,10 @@ impl fmt::Display for LevelError {
 pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
     if !valid_level(level) {
         return Err(if level == 2 { LevelError::Reserved } else { LevelError::Invalid });
+    }
+    // The shadow's admission is its own. A level change would end it or arm the old windows.
+    if shadow_requested() {
+        return Err(LevelError::Shadow);
     }
     if level != 0 {
         if let Some(&rva) = REJECTED_SITE.get() {
@@ -241,9 +322,60 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
 }
 
 #[cfg(test)]
+mod flush_tests {
+    use super::{BootRequest, bounded, flush_owed};
+    use std::time::Duration;
+
+    fn request(shadow: bool) -> BootRequest {
+        BootRequest { level: None, prepare: shadow, shadow }
+    }
+
+    #[test]
+    fn process_end_flush_is_owed_only_to_a_native_shadow_boot() {
+        // Positive: a shadow boot armed windows, so its end owes the flush.
+        assert!(flush_owed(Some(&request(true))));
+        // Negative: a boot without the shadow, and a process whose request was never taken, owe nothing.
+        assert!(!flush_owed(Some(&request(false))));
+        assert!(!flush_owed(None));
+    }
+
+    #[test]
+    fn process_end_flush_is_bounded() {
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = ran.clone();
+        // Positive: work that finishes in time is reported finished, and it ran.
+        assert!(bounded(move || seen.store(true, std::sync::atomic::Ordering::SeqCst), Duration::from_secs(5)));
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+        // Negative: work still blocked at the deadline is not reported finished, and the caller is not held for it.
+        let start = std::time::Instant::now();
+        assert!(!bounded(|| std::thread::sleep(Duration::from_millis(600)), Duration::from_millis(30)));
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{LevelError, boot_level, level_becomes_nonzero, parse_level, set_level};
+    use super::{LevelError, Shadow, boot_level, level_becomes_nonzero, parse_level, prepares, set_level, shadow_request};
     use crate::gpu::tune;
+
+    #[test]
+    fn native_shadow_needs_a_native_frame_boot_and_no_legacy_level() {
+        // Positive: a native frame boot with the level unset or 0 takes the shadow, and the shadow alone installs the hooks.
+        assert_eq!(shadow_request(Some("1"), true, None), Shadow::On);
+        assert_eq!(shadow_request(Some("1"), true, Some(0)), Shadow::On);
+        assert!(prepares(None, false, Shadow::On));
+        // Negative: no request, the old core's boot, a legacy level and a malformed value each keep it off, by name.
+        assert_eq!(shadow_request(None, true, None), Shadow::Off);
+        assert_eq!(shadow_request(Some("0"), true, None), Shadow::Off);
+        assert_eq!(shadow_request(Some("1"), false, None), Shadow::Refused("native_frame_off"));
+        assert_eq!(shadow_request(Some("1"), true, Some(1)), Shadow::Refused("native_pass_level_set"));
+        assert_eq!(shadow_request(Some("1"), true, Some(3)), Shadow::Refused("native_pass_level_set"));
+        assert_eq!(shadow_request(Some("on"), true, None), Shadow::Refused("invalid_value"));
+        assert!(!prepares(None, false, Shadow::Refused("native_frame_off")));
+        assert!(!prepares(Some(0), false, Shadow::Off));
+        // The existing routes still prepare as before.
+        assert!(prepares(Some(1), false, Shadow::Off) && prepares(None, true, Shadow::Off));
+    }
 
     #[test]
     fn the_boot_request_says_when_the_level_will_be_nonzero() {

@@ -798,12 +798,12 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
     fn depth_spec(format: vk::Format, layers: u32, slice: u32, slice_count: u32) -> TargetSpec {
         TargetSpec {
             base: DEPTH_BASE, format, width: SIDE, height: SIDE, layers, slice, slice_count, sw_mode: 24, compressed: true,
-            stencil: vkformat::image_aspects(format).contains(vk::ImageAspectFlags::STENCIL), stencil_base: STENCIL_BASE, stencil_tiled: false, stencil_sw_mode: 24, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain,
+            stencil: vkformat::image_aspects(format).contains(vk::ImageAspectFlags::STENCIL), stencil_base: STENCIL_BASE, stencil_tiled: false, stencil_sw_mode: 24, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact,
         }
     }
 
     fn color_spec() -> TargetSpec {
-        TargetSpec { base: COLOR_BASE, format: vk::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain }
+        TargetSpec { base: COLOR_BASE, format: vk::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact }
     }
 
     fn htile_bind_of(t: &TargetSpec, depth: f32, stencil: u32, tile_stencil_disabled: bool) -> MetaBind {

@@ -19,10 +19,12 @@
 //! public sources, see docs/PROVENANCE.md); every writer here emits exactly that
 //! many bytes, and returns the address of its first packet (0 on failure).
 
-use super::agc::{alloc_dw, alloc_dw_observed, cb as cb_field, pm4_hdr};
+use super::agc::{alloc_dw, alloc_dw_observed, cb as cb_field, old_core_active, pm4_hdr};
 use crate::gpu::native_observe::{self as obs, Tag, U, code, upper};
 use crate::hle::{Registry, cstr};
 use crate::{reg, sysv};
+
+pub mod multi_instanced;
 
 // PM4 type-3 opcodes (gfx10; AMD's open-source headers, see docs/PROVENANCE.md).
 pub mod op {
@@ -128,7 +130,9 @@ pub fn emit_status() -> String {
 
 fn emit(cb: u64, dw: &[u32]) -> u64 {
     use crate::gpu::native_pass::clip::stamp;
-    let epoch = stamp::epoch();
+    // Native frame (`DS_NATIVE_FRAME=1`): the dwords are written as they are; no clip stamp or handover write book is kept.
+    let old_core = old_core_active();
+    let epoch = if old_core { stamp::epoch() } else { 0 };
     if emit_census() {
         EMITS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -141,7 +145,7 @@ fn emit(cb: u64, dw: &[u32]) -> u64 {
         #[cfg(test)]
         if let Some(after) = STAMP_AFTER_ALLOC.take() { after(); }
         use crate::gpu::native_pass::{handover_active, handover::{WriteOp, prepare_write}};
-        let write = if handover_active() {
+        let write = if old_core && handover_active() {
             prepare_write(Some(cb), p, dw.len() as u64 * 4, WriteOp::PacketCopy)
         } else {
             None
@@ -207,7 +211,7 @@ fn emit_observed(cb: u64, dw: &[u32], epoch: u64) -> u64 {
         #[cfg(test)]
         if let Some(after) = STAMP_AFTER_ALLOC.take() { after(); }
         use crate::gpu::native_pass::{handover_active, handover::{WriteOp, prepare_write}};
-        let write = if handover_active() {
+        let write = if old_core_active() && handover_active() {
             prepare_write(Some(cb), p, dw.len() as u64 * 4, WriteOp::PacketCopy)
         } else {
             None
@@ -844,7 +848,8 @@ sysv! {
     fn sceAgcDcbSetNumInstancesGetSize() -> u64 { 8 }
     fn sceAgcDcbDrawIndex(cb: u64, count: u32, addr: u64, modifier: u64) -> u64 {
         draw_trace("DrawIndex", count);
-        emit(cb, &[hdr(op::DRAW_INDEX_2, 5, DCB), count.max(1), lo(addr), hi(addr), count, draw_initiator(modifier, 0)])
+        let [max_size, index_lo, index_hi, count, initiator] = multi_instanced::draw_index_2(count, addr, draw_initiator(modifier, 0));
+        emit(cb, &[hdr(op::DRAW_INDEX_2, 5, DCB), max_size, index_lo, index_hi, count, initiator])
     }
     fn sceAgcDcbDrawIndexGetSize() -> u64 { 24 }
     fn sceAgcDcbDrawIndexAuto(cb: u64, count: u32, modifier: u64) -> u64 {
@@ -862,7 +867,8 @@ sysv! {
     /// draw to the consumer that draws DRAW_INDEX_2. Packet: [NOP header, DS_MAGIC, op, count, address lo, hi, ids lo, hi, instances, initiator].
     fn sceAgcDcbDrawIndexMultiInstanced(cb: u64, count: u32, addr: u64, ids: u64, instances: u32, modifier: u64) -> u64 {
         draw_trace("DrawIndexMultiInstanced", count);
-        private(cb, DCB, pop::DRAW_INDEX_MULTI_INSTANCED, &[count, lo(addr), hi(addr), lo(ids), hi(ids), instances, draw_initiator(modifier, 0)])
+        let draw = multi_instanced::MultiInstanced { count, index: addr, ids, instances, initiator: draw_initiator(modifier, 0) };
+        private(cb, DCB, pop::DRAW_INDEX_MULTI_INSTANCED, &draw.args())
     }
     /// 10 dwords: the NOP header, the magic, the operation and seven arguments.
     fn sceAgcDcbDrawIndexMultiInstancedGetSize() -> u64 { 40 }

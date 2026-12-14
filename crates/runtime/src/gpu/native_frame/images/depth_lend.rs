@@ -21,6 +21,8 @@
 //! plane must still be the image at the base (same `VkImage`, same layer count and one level, the lent image's own sample count), and the new bind's
 //! layout must match the lent image's (`DepthLayout::check_rebind`: the whole `Htile`: base, stride, pipe alignment, stencil
 //! flag). Any other case leaves the lend unused, and the earlier route runs and refuses by its own name.
+//! A fully resident sparse lend also retains its registration across a clean boundary. The map feed follows all of its
+//! incarnations and drops the lend before remapping any of them. Pending work still blocks a sparse import.
 //!
 //! Which planes are lent. The export (`depth_plane_to_colour`) takes a depth image of any layer count and of one sample or of 2, 4 or 8
 //! (every level of the depth plane goes to the same level of the colour image, one copy region per level, `level_plane_regions`; the
@@ -61,16 +63,15 @@ pub(in crate::gpu::native_frame::images) struct Lent {
     /// The newest write stamp over the HTILE range at the lend (or at the frame start that carried it: none), the baseline
     /// every later bind and carry compares against in the frame of the ledger it was read from.
     htile_stamp: Option<u64>,
-    /// The stencil plane HTILE tiles (TILE_STENCIL_DISABLE clear), whose 8-bit colour image holds a copy of the lent image's stencil
-    /// aspect: see [`StencilLend`].
+    /// The stencil copy retained for a tiled stencil lend or for a fully resident sparse depth/stencil pair.
     stencil: Option<StencilLend>,
 }
 
-/// The 8-bit colour image of a lent depth image's HTILE-tiled stencil plane. The plane is a plane of memory of its own with its
+/// The 8-bit colour image of a lent depth image's stencil plane. The plane is a plane of memory of its own with its
 /// own base and swizzle mode whether HTILE tiles it or not (Mesa `ac_init_gfx9_ds_surface`, GFX10 and GFX10.3: `db_stencil_base =
 /// va + stencil_offset` and `SW_MODE = stencil_swizzle_mode` are set before and whatever `htile_stencil_disabled` is; the field only
 /// adds the plane's state to the HTILE, `S_02803C_TILE_STENCIL_DISABLE`), so it is lent like the depth plane: the lent image keeps
-/// the true stencil aspect, the colour image is a copy of it that no one has written, and the bind drops the copy.
+/// the true stencil aspect. The bind drops the tiled copy and imports the ordinary stencil copy through the existing plane path.
 #[derive(Clone, Copy)]
 pub(in crate::gpu::native_frame::images) struct StencilLend {
     pub(in crate::gpu::native_frame::images) base: u64,
@@ -103,6 +104,56 @@ impl Lends {
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// Both incarnations must already own all of their sparse pages. The binder follows
+    /// them separately by id, including the DB metadata range (sparse/attempt.rs).
+    /// A changed mapping ends the lend before either image can be used again.
+    fn resident_lend_plane(&self, entry: &Entry) -> bool {
+        let Some(id) = entry.sparse else { return false };
+        let Some(record) = self.sparse.record(id) else { return false };
+        record.image == entry.image && record.levels == 1 && record.layers == entry.layers
+            && !record.units.is_empty() && record.resident_count() == record.units.len()
+            && entry.device_value.is_empty() && entry.dense.is_none()
+    }
+
+    fn sparse_plane_pair(&self, base: u64, d: &Entry, colour: &Entry) -> bool {
+        let depth = vk::ImageAspectFlags::DEPTH;
+        let combined = depth | vk::ImageAspectFlags::STENCIL;
+        let supported = match d.format {
+            vk::Format::D32_SFLOAT => d.aspect == depth && d.stencil.is_none(),
+            vk::Format::D32_SFLOAT_S8_UINT => d.aspect == combined && !d.stencil_tiled,
+            _ => false,
+        };
+        supported && d.samples == 1 && d.levels == 1
+            && colour.made == Made::Texture && colour.format == vk::Format::R32_SFLOAT
+            && colour.aspect == vk::ImageAspectFlags::COLOR && !colour.compressed()
+            && (colour.width, colour.height, colour.layers, colour.samples, colour.levels, colour.sw_mode)
+                == (d.width, d.height, d.layers, d.samples, d.levels, d.sw_mode)
+            && d.range.is_some_and(|(b, len)| b == base && len != 0) && d.range == colour.range
+            && d.slice.is_some() && d.slice == colour.slice && d.sparse != colour.sparse
+            && self.resident_lend_plane(d) && self.resident_lend_plane(colour)
+    }
+
+    /// Sparse depth and stencil are registered together. Keep the exact ordinary stencil copy as well as the depth copy.
+    fn sparse_stencil_lend(&self, depth: &Entry) -> Option<StencilLend> {
+        let plane = depth.depth_layout?.stencil?;
+        let range = plane.range();
+        let id = depth.sparse?;
+        let registered = self.sparse.record(id)?.stencil.as_deref()?;
+        let copy = self.active.surfaces.get(&range.base)?;
+        if depth.stencil != Some((range.base, range.len))
+            || registered.layout.elem_log2 != 0
+            || plane.check_map_layout(DsPlane::Stencil, registered.base, &registered.layout, 1, depth.layers).is_err()
+            || copy.made != Made::Texture || copy.format != vk::Format::R8_UINT
+            || copy.aspect != vk::ImageAspectFlags::COLOR || copy.layers != depth.layers
+            || copy.sparse == Some(id) || !self.resident_lend_plane(copy)
+            || plane.colour_source(DsPlane::Stencil, range.base, copy).is_err()
+        {
+            return None;
+        }
+        let stamp = self.contents.ledger.homes.newest_stamp(range.base, range.base.saturating_add(range.len));
+        Some(StencilLend { base: range.base, image: copy.image, range, stamp })
+    }
+
     /// The export is done: the depth image `old`, whose plane the colour image now at `base` holds, is lent (kept, out of the store)
     /// when HTILE backs it, else buried as before.
     pub(in crate::gpu::native_frame::images) fn lend_depth(&mut self, base: u64, old: Entry) {
@@ -112,12 +163,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.bury(old);
             return;
         };
-        if old.sparse.is_some() || old.made != Made::Depth {
+        let sparse = old.sparse.is_some();
+        let mut stencil = None;
+        let allowed = old.made == Made::Depth && (!sparse || {
+            self.sparse_plane_pair(base, &old, &self.active.surfaces[&base]) && {
+                if old.aspect.contains(vk::ImageAspectFlags::STENCIL) {
+                    stencil = self.sparse_stencil_lend(&old);
+                    stencil.is_some()
+                } else {
+                    true
+                }
+            }
+        });
+        if sparse && self.contents.ledger.log_on {
+            self.contents.ledger.log_removal(base, format!("sparse depth export: pair eligible {allowed}, HTILE {:#x}+{:#x}", htile.base, htile.len));
+        }
+        if !allowed {
             self.bury(old);
             return;
         }
         let htile_stamp = self.contents.ledger.homes.newest_stamp(htile.base, htile.base.saturating_add(htile.len));
-        let lent = Lent { depth: old, colour, htile_stamp, stencil: None };
+        let lent = Lent { depth: old, colour, htile_stamp, stencil };
         self.depth_bindings.lent.taken.remove(&base);
         if let Some(previous) = self.depth_bindings.lent.lent.insert(base, lent) {
             self.bury(previous.depth);
@@ -144,6 +210,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if held.check_rebind(proof).is_err() {
             return false;
         }
+        if d.sparse.is_some() && t.stencil && !l.stencil.is_some_and(|s| self.stencil_lend_is_current(s)) {
+            return false;
+        }
         let Some(meta) = held.htile_range() else { return false };
         let end = meta.base.saturating_add(meta.len);
         let homes = &self.contents.ledger.homes;
@@ -153,6 +222,35 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // The write homes are of one frame, and `carry_lends` gives each carried lend the baseline of the frame it enters (no
         // write yet), so in every frame any recorded write over the HTILE bytes since the baseline changes the stamp.
         homes.newest_stamp(meta.base, end) == l.htile_stamp
+    }
+
+    /// A DB bind can precede the next texture fetch that drains pending maps.
+    /// Ask at preflight under the image-store lock. The subsequent take uses
+    /// that decision and the same entries, without sampling the queue again.
+    pub(in crate::gpu::native_frame::images) fn depth_import_matches(&self, t: &TargetSpec, proof: DepthLayout, base: u64, colour: &Entry) -> bool {
+        self.lend_matches(t, proof, base, colour)
+            && !(colour.sparse.is_some() && self.sparse.pending.as_ref().is_some_and(|maps| maps.waiting())
+                && self.depth_bindings.lent.lent.get(&base).is_some_and(|l| l.depth.sparse.is_some()))
+    }
+
+    /// The depth image stays registered with the sparse feed while it is out
+    /// of the active store. No remap can silently bypass that image and later
+    /// restore it. Drop it even if the subsequent transfer fails.
+    pub(in crate::gpu::native_frame::images) fn invalidate_remapped_lends(
+        &mut self, events: &[sparse::MapEvent], changes: &[sparse::feed::ImageChange],
+    ) {
+        if self.depth_bindings.lent.is_empty() {
+            return;
+        }
+        let dead: Vec<_> = self.depth_bindings.lent.lent.iter().filter_map(|(&base, l)| {
+            let id = l.depth.sparse?;
+            let changed = changes.iter().any(|c| c.id == id || c.image == l.colour
+                || l.stencil.is_some_and(|s| c.image == s.image))
+                || events.iter().any(|m| l.depth.backing_ranges()
+                    .any(|(b, len)| m.start < b.saturating_add(len) && b < m.end));
+            changed.then_some(base)
+        }).collect();
+        self.drop_lends(&dead);
     }
 
     /// Whether the depth image `e` of a plane can be lent when its plane is exported: HTILE backs it (see `lend_depth`).
@@ -179,7 +277,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return false;
         }
         let Some(s) = self.depth_bindings.lent.lent.get(&t.base).and_then(|l| l.stencil) else { return false };
-        if s.base != t.stencil_base || self.active.surfaces.get(&s.base).is_none_or(|e| e.image != s.image || e.compressed()) {
+        s.base == t.stencil_base && self.stencil_lend_is_current(s)
+    }
+
+    fn stencil_lend_is_current(&self, s: StencilLend) -> bool {
+        if self.active.surfaces.get(&s.base).is_none_or(|e| e.image != s.image || e.compressed()) {
             return false;
         }
         let end = s.range.base.saturating_add(s.range.len);
@@ -232,10 +334,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return;
         }
         let homes = &self.contents.ledger.homes;
-        let dead: Vec<u64> = self.depth_bindings.lent.lent.iter().filter(|(_, l)| {
+        let dead: Vec<u64> = self.depth_bindings.lent.lent.iter().filter(|(base, l)| {
             let Some(meta) = l.depth.depth_layout.and_then(|d| d.htile_range()) else { return true };
             let end = meta.base.saturating_add(meta.len);
-            f.prev.unknown_writer
+            // A clean frame boundary does not change the registered sparse incarnations.
+            // Any map work that does change them invalidates the lend before applying the work.
+            let sparse_contents_changed = l.depth.sparse.is_some() && (
+                f.prev.surfaces.contains(*base)
+                || l.depth.range.is_none_or(|(b, len)| {
+                    f.prev.ranges.overlaps(b, b.saturating_add(len)) || ledger::meets_block(&f.changed, b, len)
+                })
+                || l.stencil.is_some_and(|s| {
+                    f.prev.surfaces.contains(&s.base)
+                        || self.active.surfaces.get(&s.base).is_none_or(|e| e.image != s.image || e.compressed())
+                }));
+            sparse_contents_changed || f.prev.unknown_writer
                 || f.prev.ranges.overlaps(meta.base, end)
                 || ledger::meets_block(&f.changed, meta.base, meta.len)
                 || homes.has_skipped_writer(meta.base, end)

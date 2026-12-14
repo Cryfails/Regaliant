@@ -3553,12 +3553,38 @@ mod lane_probe;
 mod rl_probe;
 mod gfx_key;
 
-/// Whether a GPU import may cover guest [base, base+len) (`exec`).
+/// A live host import pins its Windows pages until retirement. An occupied
+/// registry is a positive answer, so the memory manager defers decommit.
+/// The selector is fixed for the process. In particular a native miss must
+/// not fall through to the previous engine's import or re-import locks.
 pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
-    exec::imports_may_cover(base, len)
+    import_coverage(native_frame::selected(), base, len, native_frame::live::windows_may_cover, exec::imports_may_cover)
+}
+
+#[inline]
+fn import_coverage(
+    native: bool, base: u64, len: u64,
+    windows: impl FnOnce(u64, u64) -> bool,
+    previous: impl FnOnce(u64, u64) -> bool,
+) -> bool {
+    if native { windows(base, len) } else { previous(base, len) }
+}
+
+#[cfg(test)]
+#[test]
+fn native_import_lifetime_never_falls_back_to_old_imports() {
+    for covered in [false, true] {
+        let check = |base, len| {
+            assert_eq!((base, len), (0x10001, 0x40fff));
+            covered
+        };
+        assert_eq!(import_coverage(true, 0x10001, 0x40fff, check, |_, _| panic!("old lookup")), covered);
+        assert_eq!(import_coverage(false, 0x10001, 0x40fff, |_, _| panic!("wrong router"), check), covered);
+    }
 }
 pub mod offer;
 pub mod offer_modes;
+pub mod offer_mesh;
 pub mod pcache;
 pub mod storero;
 pub mod reconv;
@@ -3866,7 +3892,33 @@ pub(crate) fn caught_up_all(max: std::time::Duration) -> CaughtUp {
     caught_up_over(fast_queues(), max)
 }
 
+/// How often a catch-up wait looks again without a wakeup: only for `shutting_down`, which signals no queue. A reader's progress
+/// (`done`) and its parking at a wait (`park_reader`) both signal `done_cv` under `pending`, so neither waits for this.
+const CATCH_UP_RECHECK: std::time::Duration = std::time::Duration::from_millis(5);
+
 fn caught_up_over(queues: impl Iterator<Item = &'static Queue>, max: std::time::Duration) -> CaughtUp {
+    caught_up_over_every(queues, max, CATCH_UP_RECHECK)
+}
+
+/// The native reader parks at a wait: sets the queue's `cp_waiting` and wakes every thread waiting on that queue's `done_cv`
+/// (`caught_up_all`, `wait_gfx_caught_up`, the submit throttle), which count a parked reader as caught up. Without the wakeup a
+/// waiter only saw the park at its next timed recheck. The notify takes `pending`, as the waiters check the flag under it before
+/// sleeping: a waiter either saw the flag set or is asleep on `done_cv` when the notify comes, so no wakeup is lost. Clearing the
+/// flag needs no wakeup (no thread waits for a reader to leave a wait). A flag no queue owns (a test reader) is only set.
+pub(crate) fn park_reader(flag: &std::sync::atomic::AtomicBool) {
+    match fast_queues().find(|q| std::ptr::eq(&q.cp_waiting, flag)) {
+        Some(q) => park_queue(q),
+        None => flag.store(true, Ordering::SeqCst),
+    }
+}
+
+fn park_queue(q: &Queue) {
+    q.cp_waiting.store(true, Ordering::SeqCst);
+    let _g = q.pending.lock();
+    q.done_cv.notify_all();
+}
+
+fn caught_up_over_every(queues: impl Iterator<Item = &'static Queue>, max: std::time::Duration, recheck: std::time::Duration) -> CaughtUp {
     let mut slow: Option<(&'static Queue, u64)> = None;
     let mut behind = Vec::new();
     for q in queues {
@@ -3891,7 +3943,7 @@ fn caught_up_over(queues: impl Iterator<Item = &'static Queue>, max: std::time::
             if left.is_zero() || shutting_down() {
                 return CaughtUp::Behind;
             }
-            q.done_cv.wait_for(&mut g, left.min(std::time::Duration::from_millis(5)));
+            q.done_cv.wait_for(&mut g, left.min(recheck));
         }
     }
     CaughtUp::Yes
@@ -5605,5 +5657,56 @@ mod catch_up_tests {
         // No time to wait (the hook's first look): behind at once.
         let lag = queue_with(2, 1, false);
         assert_eq!(caught_up_over([lag].into_iter(), std::time::Duration::ZERO), CaughtUp::Behind);
+    }
+
+    // A recheck far past the wait's limit: only a signalled wakeup can end the wait early.
+    const NO_RECHECK: std::time::Duration = std::time::Duration::from_secs(600);
+
+    #[test]
+    fn a_reader_parking_while_a_hook_waits_wakes_it_at_once() {
+        let lag = queue_with(5, 3, false);
+        let t0 = std::time::Instant::now();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            park_queue(lag);
+        });
+        assert_eq!(caught_up_over_every([lag].into_iter(), std::time::Duration::from_secs(10), NO_RECHECK), CaughtUp::Yes);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "the park woke the wait: {:?}", t0.elapsed());
+        t.join().unwrap();
+        assert_eq!(lag.done.load(Ordering::SeqCst), 3, "parking takes no submission");
+    }
+
+    #[test]
+    fn a_park_without_its_wakeup_is_only_seen_when_the_wait_ends() {
+        // Negative control: the flag set the old way (no notify) leaves the hook asleep for its whole limit.
+        let lag = queue_with(5, 3, false);
+        let t0 = std::time::Instant::now();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            lag.cp_waiting.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(caught_up_over_every([lag].into_iter(), std::time::Duration::from_millis(300), NO_RECHECK), CaughtUp::Yes);
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(300), "no wakeup came: {:?}", t0.elapsed());
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn a_wakeup_without_progress_or_park_leaves_the_hook_behind() {
+        let lag = queue_with(5, 3, false);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let _g = lag.pending.lock();
+            lag.done_cv.notify_all();
+        });
+        assert_eq!(caught_up_over_every([lag].into_iter(), std::time::Duration::from_millis(100), NO_RECHECK), CaughtUp::Behind);
+        t.join().unwrap();
+        assert!(!lag.cp_waiting.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn parking_an_unowned_flag_only_sets_it() {
+        let f = std::sync::atomic::AtomicBool::new(false);
+        park_reader(&f);
+        assert!(f.load(Ordering::SeqCst));
     }
 }

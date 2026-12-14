@@ -304,6 +304,19 @@ fn value_of(field: &Field, state: Option<&State>) -> FieldState<Value> {
     }
 }
 
+/// The index the encoder holds at a member's issue, as the title's send rules left it: base,
+/// count and element width in bytes. A part never stated stays unseen, never a default.
+pub(super) fn reaching_index(state: Option<&State>) -> Result<ReachingIndex, TraceId> {
+    match state.copied() {
+        Some(State { base: Some(base), count: Some(count), width: Some(width), .. }) => {
+            Ok(ReachingIndex { base, count, width })
+        }
+        _ => Err(TraceId { reason: "index_state_unseen", next_rva: 0xad8e38 }),
+    }
+}
+
+use crate::gpu::native_pass::direct::members::ReachingIndex;
+
 // The group uses statically initialized storage.
 pub(super) fn install() {}
 

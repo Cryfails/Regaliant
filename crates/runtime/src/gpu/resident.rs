@@ -959,8 +959,10 @@ pub(crate) fn settled_with_split(base: u64, len: u64, split_preserved: bool) {
     crate::hosted::forget(base, len);
     // (Front end 4's held pages there: their pending words died with the
     // mapping; marks and held bits cleared.)
-    super::fe2::c4_forgotten(base, len, split_preserved);
-    super::fe2::hash_clear_range(base, len);
+    if !super::native_frame::selected() {
+        super::fe2::c4_forgotten(base, len, split_preserved);
+        super::fe2::hash_clear_range(base, len);
+    }
 }
 
 /// An access violation at `addr` (`write`: a write): handled when it is a

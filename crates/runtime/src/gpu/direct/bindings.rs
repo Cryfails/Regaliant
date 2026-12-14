@@ -36,6 +36,15 @@ pub struct Program<'a> {
 /// compile, allocate, or retain the caller's record.
 pub trait ProgramSource {
     fn lookup(&self, key: ProgramShape) -> Option<Program<'_>>;
+
+    /// A store that keeps saved recipes rather than a state-run plan (the startup store, `walk_live`)
+    /// values one run's SGPR blocks and raw descriptor words into `out` itself. None: `lookup`'s plan
+    /// is a state-run plan, lowered by `lower_stage`.
+    fn saved_run(
+        &self, _key: ProgramShape, _run: super::walk_live::SavedInput, _out: &mut super::walk_live::SavedRun,
+    ) -> Option<Result<(), NotOwned>> {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]

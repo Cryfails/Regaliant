@@ -27,10 +27,10 @@ pub(super) fn global_lds(inst: &Inst) -> bool {
     bits(inst.w0, 13, 1) != 0
 }
 
-// AMD RDNA2 ISA, MUBUF/MTBUF instruction encodings. Check the same fields
-// read by the translator, including encodings for which it issues a warning.
+// AMD RDNA2 ISA Tables 96 and 98: LDS is MUBUF bit 16. MTBUF uses that
+// bit for OP[0]. TFE is bit 55 in both encodings.
 pub fn buffer_lds_tfe(inst: &Inst) -> bool {
-    bits(inst.w0, 16, 1) != 0 || bits(inst.w1, 23, 1) != 0
+    (inst.enc == Enc::Mubuf && bits(inst.w0, 16, 1) != 0) || bits(inst.w1, 23, 1) != 0
 }
 
 // AMD RDNA2 ISA, MIMG instruction fields A16 and D16. The admitted subset
@@ -376,6 +376,31 @@ mod tests {
         assert_eq!(pass[0].pass, Some(true));
         assert_eq!(blocked[1..], fail[1..]);
         assert_eq!(blocked[1..], pass[1..]);
+    }
+
+    #[test]
+    fn buffer_flags_distinguish_mtbuf_opcode_from_mubuf_lds() {
+        let mtbuf_xy = (0x3a << 26) | (62 << 19) | (5 << 16);
+        let mubuf = (0x38 << 26) | (0xc << 18);
+        let lds = 1 << 16;
+        let tfe = 1 << 23;
+        for (w0, w1, name, accepted) in [
+            (mtbuf_xy, 0, "tbuffer_store_format_xy", true),
+            (mtbuf_xy, tfe, "tbuffer_store_format_xy", false),
+            (mubuf, 0, "buffer_load_dword", true),
+            (mubuf | lds, 0, "buffer_load_dword", false),
+            (mubuf, tfe, "buffer_load_dword", false),
+        ] {
+            let inst = crate::decode(&[w0, w1], 0).unwrap();
+            assert_eq!(inst.base_name(), Some(name));
+            let mut seen = None;
+            instruction(&inst, None, |guard| {
+                if guard.name == "translation_buffer_lds_tfe_unsupported" {
+                    seen = guard.pass;
+                }
+            });
+            assert_eq!(seen, Some(accepted), "{name} {w0:#x} {w1:#x}");
+        }
     }
 
     #[test]

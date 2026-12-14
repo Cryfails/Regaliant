@@ -388,3 +388,6 @@ fn a_first_command_buffer_that_is_never_submitted_leaves_no_unfilled_page() {
     assert!(all_zero(&bytes), "the page read after the second command buffer: {}", describe(&bytes));
     second.finish(c);
 }
+
+#[path = "roll_device_tests.rs"]
+mod roll_device_tests;

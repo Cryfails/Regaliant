@@ -28,6 +28,76 @@ fn a_full_overwrite_of_an_unproven_target_opens_dont_care_in_replay_and_live() {
     }
 }
 
+#[test]
+fn colorload_full_overwrite_survives_pass_break_but_a_partial_write_does_not() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    for live in [false, true] {
+        for full in [true, false] {
+            let mut r = rig();
+            r.live = live;
+            script_textured(&mut r, 0x1000, 0x10_0100);
+            r.imgs.start = vec![(BASE, hole::IMAGE_CONTENTS_UNPROVEN)];
+            let mut first = regs_with(BASE);
+            if !full {
+                covpairs_scissor(&mut first, (0, 0, 1920, 2160));
+                r.imgs.initialize_color(BASE, 0, Some((0, 0, 1920, 2160)));
+            }
+            assert_eq!(r.auto(&first), Verdict::Done);
+            r.close();
+            r.seq += 1;
+            let mut blend = regs_with(BASE);
+            blend_on(&mut blend);
+            if full {
+                assert_eq!(first_load(&r), ColorLoad::DontCare);
+                assert_eq!(r.auto(&blend), Verdict::Done);
+                assert_eq!(r.passes.borrow()[1].colors[0].unwrap().1, ColorLoad::Load);
+                assert_eq!(proved_covers(&r, BASE)[1].1, Must::Nothing);
+            } else {
+                assert_eq!(r.auto(&blend), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
+            }
+        }
+    }
+}
+
+#[test]
+fn colorload_partial_opening_overwrites_allow_only_covered_blends() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let left = (0, 0, 1920, 2160);
+    let right = (1920, 0, 3840, 2160);
+    for live in [false, true] {
+        for second_overwrite in [false, true] {
+            let mut r = rig();
+            r.live = live;
+            script_textured(&mut r, 0x1000, 0x10_0100);
+            r.imgs.start = vec![(BASE, hole::IMAGE_CONTENTS_UNPROVEN)];
+            let mut first = regs_with(BASE);
+            covpairs_scissor(&mut first, left);
+            assert_eq!(r.auto(&first), Verdict::Done);
+            assert_eq!((r.passes.borrow()[0].area, first_load(&r)), (left, ColorLoad::DontCare));
+            r.close();
+            r.seq += 1;
+
+            let mut next = regs_with(BASE);
+            covpairs_scissor(&mut next, if second_overwrite { right } else { left });
+            if !second_overwrite { blend_on(&mut next); }
+            assert_eq!(r.auto(&next), Verdict::Done);
+            assert_eq!(r.passes.borrow()[1].colors[0].unwrap().1,
+                if second_overwrite { ColorLoad::DontCare } else { ColorLoad::Load });
+            r.close();
+            r.seq += 1;
+
+            let mut blend = regs_with(BASE);
+            blend_on(&mut blend);
+            if second_overwrite {
+                assert_eq!(r.auto(&blend), Verdict::Done);
+                assert_eq!(r.passes.borrow()[2].colors[0].unwrap().1, ColorLoad::Load);
+            } else {
+                assert_eq!(r.auto(&blend), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
+            }
+        }
+    }
+}
+
 /// Must change nothing: every state that can keep an old byte keeps the load (here a proven image, so the load is LOAD).
 #[test]
 fn a_state_that_keeps_an_old_byte_keeps_the_load() {

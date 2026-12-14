@@ -187,7 +187,7 @@ impl<F: FnMut(&mut dyn FnMut(&mut WitnessBatch))> PixelPlan for RecordPixel<F> {
     }
 
     fn count(&mut self, count: u32) -> bool {
-        self.record(Guard::Count, COUNT, "NUM_INTERP 0 through 32 or 33 through 63", |_| true,
+        self.record(Guard::Count, COUNT, "NUM_INTERP + NUM_PRIM_INTERP 0 through 32 or 33 through 94", |_| true,
             |evaluation| adopt_field(evaluation, Field::InputCount(count)))
             .unwrap_or_else(|| NativePixel.count(count))
     }

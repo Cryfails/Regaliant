@@ -90,7 +90,7 @@ pub enum Gate {
     /// Colour slot i may be written: its nibble of CB_TARGET_MASK & CB_SHADER_MASK and of SPI_SHADER_COL_FORMAT is not 0 (the
     /// slot's write mask, `targets::ColorSelect::mask`, before the pixel stage's own output mask).
     Slot(u8),
-    /// SPI_PS_INPUT_CNTL_i with i below the interpolant count (SPI_PS_IN_CONTROL.NUM_INTERP, bits 5:0, at most 32), when the pixel stage runs.
+    /// SPI_PS_INPUT_CNTL_i below NUM_INTERP + NUM_PRIM_INTERP (up to 32), when the pixel stage runs.
     PsIn(u8),
     /// SPI_SHADER_USER_DATA_GS_i (the vertex stage) with i below its user SGPR count (SPI_SHADER_PGM_RSRC2_GS: bits 5:1 and 27).
     GsUser(u8),
@@ -547,7 +547,7 @@ impl Gates {
             classes,
             gs_user: stage_user_count(sh_word(regs, GS_RSRC2)),
             ps_user: if ps_on && regs.proven_addr(PS_RSRC2) { stage_user_count(sh_word(regs, PS_RSRC2)) } else { 0 },
-            ps_in: if ps_on && regs.proven_addr(0x286D8) { (ctx_word(regs, 0x286D8) & 0x3F).min(32) } else { 0 },
+            ps_in: if ps_on && regs.proven_addr(0x286D8) { crate::gpu::native_frame::stagedecode::pixel_input_total(ctx_word(regs, 0x286D8)).min(32) } else { 0 },
             cs_user: 0,
         }
     }
@@ -947,7 +947,7 @@ fn visit_geometry_entries(regs: &Regs, opcode: u32, mut visit: impl FnMut(Space,
                 Gate::ColorInputs => either(ps_on, colors),
                 Gate::Slot(i) => slot(i),
                 Gate::PsIn(_) if ps_on == Some(false) => Some(false),
-                Gate::PsIn(i) => (ps_on == Some(true) && regs.proven_addr(0x286d8)).then(|| u32::from(i) < (ctx_word(regs, 0x286d8) & 0x3f).min(32)),
+                Gate::PsIn(i) => (ps_on == Some(true) && regs.proven_addr(0x286d8)).then(|| u32::from(i) < crate::gpu::native_frame::stagedecode::pixel_input_total(ctx_word(regs, 0x286d8)).min(32)),
                 Gate::GsUser(_) => regs.proven_addr(GS_RSRC2).then(|| g.applies(e)),
                 Gate::PsUser(_) if ps_on == Some(false) => Some(false),
                 Gate::PsUser(i) => (ps_on == Some(true) && regs.proven_addr(PS_RSRC2)).then(|| u32::from(i) < stage_user_count(sh_word(regs, PS_RSRC2))),

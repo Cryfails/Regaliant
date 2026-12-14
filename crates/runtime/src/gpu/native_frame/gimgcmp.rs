@@ -60,6 +60,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone)]
 pub struct ComparePlan {
     pub out: PathBuf,
+    pub(super) overlay_trace: Option<std::sync::Arc<super::draw::overlay_trace::Trace>>,
 }
 
 /// How the components of one texel are stored.
@@ -451,6 +452,102 @@ fn change_text(format: vk::Format, a: &[u8], b: &[u8], w: u32) -> String {
     format!("{:.2}% of {} texels differ, {:.2}% beyond tolerance, largest {:.6}", pct(st.differing, st.texels), st.texels, pct(st.beyond, st.texels), st.max)
 }
 
+fn overlay_delta(old: &[u8], new: &[u8], width: u32, bpp: usize) -> (usize, Option<[u32; 4]>) {
+    let mut changed = 0;
+    let mut bounds: Option<[u32; 4]> = None;
+    let stride = width as usize * bpp;
+    for (y, (old, new)) in old.chunks_exact(stride).zip(new.chunks_exact(stride)).enumerate() {
+        if old == new {
+            continue;
+        }
+        for (x, (old, new)) in old.chunks_exact(bpp).zip(new.chunks_exact(bpp)).enumerate() {
+            if old == new {
+                continue;
+            }
+            changed += 1;
+            let (x, y) = (x as u32, y as u32);
+            let b = bounds.get_or_insert([x, y, x + 1, y + 1]);
+            *b = [b[0].min(x), b[1].min(y), b[2].max(x + 1), b[3].max(y + 1)];
+        }
+    }
+    (changed, bounds)
+}
+
+fn overlay_bytes(out: &mut String, r: &super::savefmt::GimgRec, f: &CompareFacts, bpp: usize,
+    saved_start: &[u8], saved_next: Option<&[u8]>, native_start: Option<&[u8]>, native_final: &[u8],
+    why_no_start: &str,
+) {
+    if r.layers != 1 || r.levels != 1 || f.layers != 1 || f.levels != 1 {
+        let _ = writeln!(out, "overlay bytes=unsupported_mip_or_layer_count saved={}x{} native={}x{}",
+            r.levels, r.layers, f.levels, f.layers);
+        return;
+    }
+    if f.aspect != vk::ImageAspectFlags::COLOR || f.format != vk::Format::from_raw(r.vkformat)
+        || r.width == 0 || r.bytes > 128 << 20
+    {
+        let _ = writeln!(out, "overlay bytes=unsupported_color_format_extent_or_size");
+        return;
+    }
+    let _ = writeln!(out, "overlay bytes l0a0 width={} height={} bpp={bpp} saved_start_fnv={:#018x} native_final_fnv={:#018x}",
+        r.width, r.height, fnv1a64(saved_start), fnv1a64(native_final));
+    if let Some(end) = saved_next {
+        let (changed, bounds) = overlay_delta(saved_start, end, r.width, bpp);
+        let _ = writeln!(out, "overlay saved_delta raw_texels={changed} xyxy={bounds:?} saved_next_fnv={:#018x} native_final_exact={}",
+            fnv1a64(end), native_final == end);
+        if let Some([x0, y0, x1, y1]) = bounds {
+            let box_equal = |a: &[u8], b: &[u8]| (y0..y1).all(|y| {
+                let row = y as usize * r.width as usize;
+                let bytes = (row + x0 as usize) * bpp..(row + x1 as usize) * bpp;
+                a[bytes.clone()] == b[bytes]
+            });
+            let final_exact = box_equal(native_final, end);
+            let start_exact = native_start.map(|start| box_equal(start, saved_start));
+            let _ = writeln!(out, "overlay saved_changed_box native_start_exact={start_exact:?} native_final_exact={final_exact}");
+        }
+    } else {
+        let _ = writeln!(out, "overlay saved_next=unavailable");
+    }
+    if let Some(start) = native_start {
+        let (changed, bounds) = overlay_delta(start, native_final, r.width, bpp);
+        let _ = writeln!(out, "overlay native_delta raw_texels={changed} xyxy={bounds:?} native_start_fnv={:#018x} native_start_exact={}",
+            fnv1a64(start), start == saved_start);
+    } else {
+        let why = if why_no_start.is_empty() { "comparison did not read a start snapshot" } else { why_no_start };
+        let _ = writeln!(out, "overlay native_start=unavailable reason={why}");
+    }
+}
+
+fn overlay_writers(out: &mut String, row: &Row, facts: Option<&CompareFacts>, unrun: &Unrun, holes: &[Hole],
+    notes: &BTreeMap<u64, CmdNote>, trace: &super::draw::overlay_trace::Trace,
+) {
+    use super::draw::overlay_trace::LIMIT;
+    let range = facts.and_then(|f| f.guest_range);
+    let related_holes = || holes.iter().filter(|h| h.addr == trace.base || h.area.is_some_and(|a| a.surface == trace.base));
+    let overlaps = || unrun.log.iter().filter(|(lo, hi, _, _)| range.is_some_and(|(b, n)| b < *hi && *lo < b.saturating_add(n)));
+    let holes_count = related_holes().count();
+    let refused_count = overlaps().count();
+    let _ = writeln!(out,
+        "overlay ledger writers={} pending_refused_writer={} overlapping_refusal_spans={refused_count} guest_range={range:?} named_holes={holes_count} unknown_writers={} unbounded_writers={} ranged_device_writers={} compare={}",
+        row.writers.len(), row.refused, unrun.unknown, unrun.unbounded, unrun.ranged, row.short);
+    if row.writers.len() + holes_count + refused_count > LIMIT {
+        let _ = writeln!(out, "overlay ledger=unavailable detail_limit_exceeded budget={LIMIT}");
+        trace.report(out, &[], false, |cmd| cmd_text(cmd, notes));
+        return;
+    }
+    let mut writers = row.writers.clone();
+    writers.sort_by_key(|cmd| (notes.get(cmd).map_or(u64::MAX, |n| n.order), *cmd));
+    for &cmd in &writers {
+        let _ = writeln!(out, "overlay writer cmd={cmd:#x} note={}", cmd_text(cmd, notes));
+    }
+    for &(lo, hi, cmd, image) in overlaps() {
+        let _ = writeln!(out, "overlay refused_span cmd={cmd:#x} guest=[{lo:#x},{hi:#x}) image={image} note={}", cmd_text(cmd, notes));
+    }
+    for h in related_holes() {
+        let _ = writeln!(out, "overlay hole cmd={:?} {h}", h.at.map(|at| at.cmd()));
+    }
+    trace.report(out, &writers, writers.iter().all(|cmd| notes.contains_key(cmd)), |cmd| cmd_text(cmd, notes));
+}
+
 /// Runs the comparison for `frame` and writes `<out>/gimg-compare-f<frame>.txt`. Needs the recorder idle (the frame's final submit
 /// done) and no rendering instance open. Returns the file and a one-line summary.
 pub fn run<P: super::prtpics::policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(plan: &ComparePlan, frame: usize, save: &Save, images: &dyn ImageStore, rec: &mut VkRecorder<P, F>, unrun: &Unrun, holes: &[Hole]) -> Result<(PathBuf, String), String> {
@@ -464,12 +561,29 @@ pub fn run<P: super::prtpics::policy::Policy, F: crate::gpu::native_frame::issue
     let notes = unrun.notes.as_ref().unwrap_or(&empty);
     let path = plan.out.join(format!("gimg-compare-f{frame}.txt"));
     let mut txt = format!("# gimg compare, frame {frame} of {}: native image at the end of the frame against the old core's images (see the pairing line)\n", save.dir.file_name().and_then(|n| n.to_str()).unwrap_or(""));
+    let overlay = plan.overlay_trace.as_deref().filter(|t| t.frame == frame);
+    if let Some(trace) = overlay {
+        let _ = writeln!(txt, "# overlay frame={frame} color_base={:#x} scope=frame_only", trace.base);
+    }
     let Some(Some(meta)) = save.meta.gimg.get(frame) else {
+        if overlay.is_some() {
+            txt.push_str("overlay bytes=missing_saved_frame\n");
+        }
         txt.push_str("the save holds no gimg for this frame\n");
         std::fs::write(&path, &txt).map_err(|e| format!("{}: {e}", path.display()))?;
         return Ok((path, "no gimg for the frame".to_string()));
     };
     let next = save.meta.gimg.get(frame + 1).and_then(|m| m.as_ref());
+    let overlay = overlay.filter(|trace| {
+        let saved = meta.recs.iter().filter(|r| r.base == trace.base).count();
+        if saved == 1 {
+            true
+        } else {
+            let _ = writeln!(txt, "overlay bytes=missing_or_ambiguous_saved_record records={saved}");
+            trace.report(&mut txt, &[], false, |cmd| cmd_text(cmd, notes));
+            false
+        }
+    });
     let mut files = GimgFiles::new(&save.dir);
     // The CPU's writes from the hold of frame N to the take after it: read once, only when there is a next frame to pair with.
     let cpuw = next.map(|_| cpuw_of(save, frame));
@@ -478,6 +592,7 @@ pub fn run<P: super::prtpics::policy::Policy, F: crate::gpu::native_frame::issue
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut max_shown = 0usize;
     for (k, r) in meta.recs.iter().enumerate() {
+        let trace = overlay.filter(|t| t.base == r.base);
         let saved_format = vk::Format::from_raw(r.vkformat);
         let facts = images.compare_facts(r.base);
         let extent = format!("{}x{} l{} a{}{}", r.width, r.height, r.levels, r.layers, if r.depth > 1 { format!(" d{}", r.depth) } else { String::new() });
@@ -585,6 +700,11 @@ pub fn run<P: super::prtpics::policy::Policy, F: crate::gpu::native_frame::issue
                     Err(e) => (None, e),
                 }
             };
+            if trace.is_some() {
+                let next_unique = next.is_some_and(|m| m.recs.iter().filter(|n| n.base == r.base).count() == 1);
+                overlay_bytes(&mut txt, r, f, tb as usize, &this,
+                    next_bytes.as_deref().filter(|_| next_unique), start_bytes.as_deref(), &native, why_no_start);
+            }
             let mut st = Stat::default();
             for &(l, y, lw, lh, o) in &regions {
                 let n = lw as usize * lh as usize * tb as usize;
@@ -655,6 +775,12 @@ pub fn run<P: super::prtpics::policy::Policy, F: crate::gpu::native_frame::issue
         let wtag = if written { "written" } else { "unwritten" };
         *counts.entry(format!("{wtag}:{}", row.short)).or_default() += 1;
         row.status = status;
+        if let Some(trace) = trace {
+            if row.split.is_none() {
+                let _ = writeln!(txt, "overlay bytes=unavailable reason={}", row.status);
+            }
+            overlay_writers(&mut txt, &row, facts.as_ref(), unrun, holes, notes, trace);
+        }
         by_base.insert(r.base, format!("{} {}", wtag, row.short));
         max_shown = max_shown.max(row.writers.len());
         rows.push(row);

@@ -437,10 +437,49 @@ pub extern "sysv64" fn tex_chunk_hook(regs: *const u64, _arg: u32) {
     if observe {
         observe_tex_chunk(chunk);
     }
-    note_tex_chunk(crate::gpu::native_frame::copyfresh::global(), &chunk);
-    if let Ok(chunk) = chunk {
-        crate::gpu::images::stream_chunk_done(chunk.base + chunk.offset, chunk.size);
+    let table = crate::gpu::native_frame::copyfresh::global();
+    // The event number before the chunk's own event: the publication's order against the stamps of the copies (`streamnote::publish`).
+    let before = table.latest();
+    // The publication is entered before the event is raised: a use that sees the event (and so retires its copy) always finds the
+    // publication to claim, and the memory snapshot is the one under the bytes the title just finished. Its exact order against the
+    // copies' stamps is settled once the event has a number.
+    let published = match &chunk {
+        Ok(chunk) => {
+            use crate::gpu::native_frame::streamnote::publish;
+            route_tex_chunk(
+                crate::gpu::native_frame::selected(),
+                chunk,
+                |start| publish::global().publish_unsettled(chunk.base, start, chunk.size, before, publish::snapshot(start, chunk.size)),
+                crate::gpu::images::stream_chunk_done,
+            )
+            .filter(|native| *native)
+            .and_then(|_| chunk.base.checked_add(chunk.offset))
+            .map(|start| (start, chunk.size))
+        }
+        Err(_) => None,
+    };
+    note_tex_chunk(table, &chunk);
+    // The same physical bytes seen through another guest view are as new: one event per other view (`streamnote::hook`).
+    if let Some((start, len)) = chunk.as_ref().ok().and_then(|c| Some((c.base.checked_add(c.offset)?, c.size))) {
+        crate::gpu::native_frame::streamnote::hook::chunk_aliases_into(table, start, len);
     }
+    if let Some((start, len)) = published {
+        use crate::gpu::native_frame::streamnote::publish;
+        publish::global().settle(start, len, before, publish::event_number(table, before, start, len));
+    }
+}
+
+/// Where a decoded chunk goes besides its freshness event: the native frame's publication ledger with the native reader selected, the
+/// old core's marking (`images::stream_chunk_done`, `track::cpu_range`) otherwise; never both, so neither engine takes the other's
+/// callback as its own readiness. A start that overflows names no range (`note_tex_chunk` already dropped every held copy): neither.
+fn route_tex_chunk(native: bool, chunk: &TextureChunk, publish: impl FnOnce(u64), old: impl FnOnce(u64, u64)) -> Option<bool> {
+    let start = chunk.base.checked_add(chunk.offset)?;
+    if native {
+        publish(start);
+    } else {
+        old(start, chunk.size);
+    }
+    Some(native)
 }
 
 /// What the native engine takes from a hook call (`streamnote`): a decoded chunk is an event over its interval (held live images over

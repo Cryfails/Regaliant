@@ -192,7 +192,7 @@ impl StageRecord {
         Ok(key)
     }
 
-    fn validate(&self, expected: Stage) -> Result<(), String> {
+    fn validate(&self, expected: impl Fn(Stage) -> bool) -> Result<(), String> {
         if !(0x1e..=MAX_HEADER_BYTES).contains(&self.header.len())
             || self.code.is_empty() || self.code.len() > MAX_CODE_WORDS
             || self.spec.len() > MAX_SPEC_BYTES
@@ -203,7 +203,7 @@ impl StageRecord {
         if hash_words(&self.code) != self.code_hash {
             return Err("stored code does not match its hash".into());
         }
-        if self.key_spec()?.stage != expected {
+        if !expected(self.key_spec()?.stage) {
             return Err("wrong shader stage".into());
         }
         Ok(())
@@ -324,9 +324,10 @@ impl Program {
     }
 
     fn validate(&self) -> Result<(), String> {
-        self.vs.validate(Stage::Vertex)?;
+        // The first stage is the vertex, mesh, or tessellation evaluation stage.
+        self.vs.validate(|stage| matches!(stage, Stage::Vertex | Stage::MeshGs(_) | Stage::TessEval))?;
         if let Some(ps) = &self.ps {
-            ps.validate(Stage::Fragment)?;
+            ps.validate(|stage| stage == Stage::Fragment)?;
         }
         let push = ash::vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR.as_raw();
         if self.flags != if self.push { push } else { 0 } || self.bindings.len() > MAX_BINDINGS {
@@ -519,8 +520,11 @@ pub(super) fn write_binary(
     atomic_write(path, &out).map_err(|e| e.to_string())
 }
 
+const MAX_BINARY_FILE_BYTES: usize = MAX_BINARY_BYTES + 8 * 1024 + 80 + 16 * recipe::MAX_ROWS;
+
 pub(super) enum BinaryReadError {
-    Version,
+    Missing(String),
+    Version(&'static str),
     Record(String),
 }
 
@@ -535,11 +539,40 @@ impl From<&str> for BinaryReadError {
 pub(super) fn read_binary(
     path: &Path, identity: &str, expected: BinaryHeader, program: u64,
 ) -> Result<(Vec<recipe::RecipeRow>, Vec<u8>), BinaryReadError> {
-    let bytes = read_limited(path, MAX_BINARY_BYTES + 8 * 1024 + 80 + 16 * recipe::MAX_ROWS).map_err(|e| e.to_string())?;
-    if [BINARY_MAGIC_V1, BINARY_MAGIC_V2, BINARY_MAGIC_V3, BINARY_MAGIC_V4].iter().any(|magic| bytes.starts_with(*magic)) {
-        return Err(BinaryReadError::Version);
+    let bytes = read_limited(path, MAX_BINARY_FILE_BYTES).map_err(|e| e.to_string())?;
+    decode_binary(bytes, identity, expected, program)
+}
+
+fn read_store_binary(
+    dir: &Path, leaf: &str, identity: &str, expected: BinaryHeader, program: u64,
+) -> Result<(Vec<recipe::RecipeRow>, Vec<u8>), BinaryReadError> {
+    let bytes = read_store_leaf(dir, leaf, MAX_BINARY_FILE_BYTES).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => BinaryReadError::Missing(e.to_string()),
+        _ => BinaryReadError::Record(e.to_string()),
+    })?;
+    decode_binary(bytes, identity, expected, program)
+}
+
+/// Checks the whole file (magic, seal, identity, header, program, recipe, end) and returns its rows and driver payload. The payload is
+/// the file's own allocation with the envelope in front of it removed, not a second copy beside the file: a start reads every
+/// key's binaries on up to 16 threads, so the copy was a second allocation and fill per stage while the file was still held.
+fn decode_binary(
+    mut bytes: Vec<u8>, identity: &str, expected: BinaryHeader, program: u64,
+) -> Result<(Vec<recipe::RecipeRow>, Vec<u8>), BinaryReadError> {
+    let (rows, payload) = parse_binary(&bytes, identity, expected, program)?;
+    bytes.truncate(payload.end);
+    bytes.drain(..payload.start);
+    Ok((rows, bytes))
+}
+
+/// Every check of `decode_binary`, borrowing the file: the recipe rows and where in `bytes` the driver payload lies.
+fn parse_binary(
+    bytes: &[u8], identity: &str, expected: BinaryHeader, program: u64,
+) -> Result<(Vec<recipe::RecipeRow>, std::ops::Range<usize>), BinaryReadError> {
+    if let Some(version) = older_magic_name(bytes) {
+        return Err(BinaryReadError::Version(version));
     }
-    let mut input = Bytes::checked(&bytes, BINARY_MAGIC)?;
+    let mut input = Bytes::checked(bytes, BINARY_MAGIC)?;
     if input.bytes(8 * 1024)? != identity.as_bytes() {
         return Err("shader binary driver identity differs".into());
     }
@@ -560,7 +593,9 @@ pub(super) fn read_binary(
     if header != expected || binary.is_empty() {
         return Err("shader binary header differs or payload is empty".into());
     }
-    Ok((rows, binary.into()))
+    // `binary` is a sub-slice of `bytes` (`Bytes` only splits), so its offset is the distance between their starts.
+    let start = binary.as_ptr() as usize - bytes.as_ptr() as usize;
+    Ok((rows, start..start + binary.len()))
 }
 
 /// The driver payload of a saved binary of this envelope (`DSA7B005`), read for a reuse (`reuse`): the magic and the seal checked,
@@ -596,18 +631,102 @@ pub(super) fn saved_rows(bytes: &[u8]) -> Result<Vec<recipe::RecipeRow>, String>
 pub(super) fn older_magic(path: &Path) -> &'static str {
     let mut head = [0u8; 8];
     let read = fs::File::open(path).and_then(|mut file| file.read_exact(&mut head));
-    match read {
-        Ok(()) if &head == BINARY_MAGIC_V1 => "DSA7B001",
-        Ok(()) if &head == BINARY_MAGIC_V4 => "DSA7B004",
-        Ok(()) if &head == BINARY_MAGIC_V2 => "DSA7B002",
-        Ok(()) if &head == BINARY_MAGIC_V3 => "DSA7B003",
-        _ => "unknown",
+    read.ok().and_then(|()| older_magic_name(&head)).unwrap_or("unknown")
+}
+
+fn older_magic_name(bytes: &[u8]) -> Option<&'static str> {
+    match bytes.get(..8)? {
+        head if head == BINARY_MAGIC_V1 => Some("DSA7B001"),
+        head if head == BINARY_MAGIC_V2 => Some("DSA7B002"),
+        head if head == BINARY_MAGIC_V3 => Some("DSA7B003"),
+        head if head == BINARY_MAGIC_V4 => Some("DSA7B004"),
+        _ => None,
     }
 }
 
 /// The envelope this build writes and reads, for the version warnings.
 pub(super) fn binary_magic_name() -> &'static str {
     std::str::from_utf8(BINARY_MAGIC).unwrap_or("unknown")
+}
+
+#[cfg(test)]
+mod binary_payload_tests {
+    use super::*;
+
+    fn header() -> BinaryHeader {
+        BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 0x11, bindings_hash: 0x22, subgroup_size: 32, ps_facts: PsFacts::default() }
+    }
+
+    fn recipe_rows() -> [recipe::RecipeRow; 3] {
+        use recipe::{RecipeOp, RecipeRow};
+        [
+            RecipeRow { op: RecipeOp::Stage, flags: 1, a: 0, b: 0, c: 0 },
+            RecipeRow { op: RecipeOp::Sgpr, flags: 0, a: 0, b: u32::MAX, c: 0 },
+            RecipeRow { op: RecipeOp::Stores, flags: 0, a: 0, b: 1, c: kinds::VERSION },
+        ]
+    }
+
+    fn written(tag: &str, payload: &[u8]) -> (PathBuf, Vec<u8>) {
+        let dir = std::env::temp_dir().join(format!("ds-binary-payload-{}-{tag}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("pair.bin");
+        write_binary(&path, "driver identity", header(), 7, &recipe_rows(), payload).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap(); fs::remove_dir(&dir).unwrap();
+        (path, bytes)
+    }
+
+    #[test]
+    fn decode_binary_returns_the_payload_in_the_files_own_allocation() {
+        let payload: Vec<u8> = (0..4099u32).map(|i| (i * 7 + 3) as u8).collect();
+        let (_, bytes) = written("positive", &payload);
+        let (file_ptr, file_capacity) = (bytes.as_ptr(), bytes.capacity());
+        let Ok((rows, out)) = decode_binary(bytes, "driver identity", header(), 7) else { panic!("a valid binary must decode") };
+        assert_eq!(rows.as_slice(), &recipe_rows());
+        assert_eq!(out, payload);
+        assert_eq!((out.as_ptr(), out.capacity()), (file_ptr, file_capacity), "no second allocation");
+    }
+
+    #[test]
+    fn decode_binary_keeps_every_check() {
+        let payload = vec![0xA5u8; 256];
+        let (_, good) = written("negative", &payload);
+        let refused = |bytes: Vec<u8>, identity: &str, header: BinaryHeader, program: u64| {
+            match decode_binary(bytes, identity, header, program) {
+                Ok(_) => None,
+                Err(BinaryReadError::Record(reason)) => Some(reason),
+                Err(_) => Some("version".to_string()),
+            }
+        };
+        assert_eq!(refused(good.clone(), "driver identity", header(), 8).as_deref(), Some("recipe_program_differs"));
+        assert!(refused(good.clone(), "other identity", header(), 7).is_some());
+        assert!(refused(good.clone(), "driver identity", BinaryHeader { spirv_hash: 0x12, ..header() }, 7).is_some());
+        let mut flipped = good.clone();
+        let middle = flipped.len() / 2;
+        flipped[middle] ^= 1;
+        assert_eq!(refused(flipped, "driver identity", header(), 7).as_deref(), Some("bad checksum"));
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert!(refused(trailing, "driver identity", header(), 7).is_some());
+        assert!(refused(good, "driver identity", header(), 7).is_none());
+    }
+
+    #[test]
+    fn read_limited_sizes_its_buffer_from_the_file_and_keeps_the_cap() {
+        let (path, bytes) = written("limited", &[9u8; 1000]);
+        let dir = std::env::temp_dir().join(format!("ds-binary-payload-{}-cap", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("file.bin");
+        fs::write(&file, &bytes).unwrap();
+        let read = read_limited(&file, bytes.len()).unwrap();
+        assert_eq!((read.len(), read.capacity()), (bytes.len(), bytes.len() + 1), "one exact allocation");
+        assert_eq!(read, bytes);
+        let too_small = read_limited(&file, bytes.len() - 1).unwrap_err();
+        assert_eq!(too_small.kind(), io::ErrorKind::InvalidData);
+        assert!(read_limited(&dir.join("missing.bin"), 16).is_err());
+        fs::remove_file(&file).unwrap(); fs::remove_dir(&dir).unwrap();
+        let _ = path;
+    }
 }
 
 /// A manifest keeps counts separate from records so an incomplete capture is
@@ -854,8 +973,43 @@ fn seal(out: &mut Vec<u8>) {
 }
 
 pub(super) fn read_limited(path: &Path, max: usize) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    // `Take` gives `read_to_end` no size hint, so an unsized buffer grows by doubling (copies, and up to twice the file held).
+    // Size it from the file's length, capped at the limit: a file that grows or lies still reads to the cap and fails as before.
     let mut out = Vec::new();
-    fs::File::open(path)?.take(max as u64 + 1).read_to_end(&mut out)?;
+    if let Ok(meta) = file.metadata() {
+        let _ = out.try_reserve_exact((meta.len().min(max as u64) as usize).saturating_add(1));
+    }
+    read_limited_file(file, max, out)
+}
+
+/// The caller checks the store directory. Check its final component on the same handle read.
+fn read_store_leaf(dir: &Path, leaf: &str, max: usize) -> io::Result<Vec<u8>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::Component;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+    let mut parts = Path::new(leaf).components();
+    let (Some(Component::Normal(name)), None) = (parts.next(), parts.next()) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid A7 child path"));
+    };
+    let path = dir.join(name);
+    let file = fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
+    let meta = file.metadata()?;
+    if reparse(&meta) || !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid A7 store file: {}", path.display())));
+    }
+    if meta.len() > max as u64 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
+    }
+    // Take retains the hard cap and still reads to EOF if the length changes.
+    let mut out = Vec::new();
+    out.try_reserve_exact(meta.len() as usize + 1).map_err(io::Error::other)?;
+    read_limited_file(file, max, out)
+}
+
+fn read_limited_file(file: fs::File, max: usize, mut out: Vec<u8>) -> io::Result<Vec<u8>> {
+    file.take(max as u64 + 1).read_to_end(&mut out)?;
     if out.len() > max {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
     }

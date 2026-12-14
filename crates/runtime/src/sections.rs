@@ -472,10 +472,18 @@ pub fn alias_covers(a: u64, n: u64, slot: u8) -> bool {
 }
 
 fn covers(s: &State, slot: u8, a: u64, n: u64) -> bool {
+    covers_in(&s.aliases, slot, a, n)
+}
+
+/// `covers` over the alias table. A view none of whose guest bytes map through it any more (`refs` 0: released by `alias_unref`, kept
+/// only because an import may still use it, or until `retry_deferred`) is not a cover: it shows the pages of a mapping that is gone, so
+/// an import or a new mapping must not be put on it (the guest range may be mapped again meanwhile, through another section or offset,
+/// in another slot). It is not free either (`alias_free`): its slot stays taken until it is unmapped.
+fn covers_in(aliases: &BTreeMap<(u8, u64), Alias>, slot: u8, a: u64, n: u64) -> bool {
     let mut p = a;
     while p < a + n {
-        match s.aliases.range(..=(slot, p)).next_back() {
-            Some((&(sl, st), al)) if sl == slot && st <= p && p < st + al.size => p = st + al.size,
+        match aliases.range(..=(slot, p)).next_back() {
+            Some((&(sl, st), al)) if sl == slot && st <= p && p < st + al.size && al.refs > 0 => p = st + al.size,
             _ => return false,
         }
     }
@@ -782,6 +790,32 @@ mod tests {
         map_new_view(at, 4 * k, Sec::Dmem, 8 * k, PAGE_READWRITE).unwrap();
         assert_eq!(unsafe { std::ptr::read_volatile(at as *const u32) }, 0);
         unmap_view(at).unwrap();
+    }
+
+    /// An alias view whose guest bytes were all released (kept only for an import or until `retry_deferred`) is no cover: a new import
+    /// or mapping of the same guest range must not be put on it. Positive: a referenced view and a bridge of two covers; negatives: the
+    /// released one, a gap, another slot, and a partly released view (still referenced).
+    #[test]
+    fn a_released_alias_view_is_not_a_cover() {
+        let k = 16u64 << 10;
+        let mut m: BTreeMap<(u8, u64), Alias> = BTreeMap::new();
+        m.insert((0, 0x1000_0000), Alias { size: 4 * k, refs: 4 * k });
+        m.insert((0, 0x1000_0000 + 4 * k), Alias { size: 4 * k, refs: 4 * k });
+        m.insert((1, 0x1000_0000), Alias { size: 4 * k, refs: 4 * k });
+        assert!(covers_in(&m, 0, 0x1000_0000, 8 * k), "two adjacent referenced views are one cover");
+        assert!(covers_in(&m, 1, 0x1000_0000, 4 * k));
+        assert!(!covers_in(&m, 2, 0x1000_0000, k), "no view in that slot");
+        assert!(!covers_in(&m, 1, 0x1000_0000, 5 * k), "a gap after the view");
+        // Part of the second view released: referenced still, the cover stays.
+        m.get_mut(&(0, 0x1000_0000 + 4 * k)).unwrap().refs = k;
+        assert!(covers_in(&m, 0, 0x1000_0000, 8 * k));
+        // All of it released: it covers nothing (and its own bytes least of all), the first view still does.
+        m.get_mut(&(0, 0x1000_0000 + 4 * k)).unwrap().refs = 0;
+        assert!(!covers_in(&m, 0, 0x1000_0000, 8 * k));
+        assert!(!covers_in(&m, 0, 0x1000_0000 + 4 * k, k));
+        assert!(covers_in(&m, 0, 0x1000_0000, 4 * k));
+        // Another slot's view of the same bytes is the cover to use.
+        assert!(covers_in(&m, 1, 0x1000_0000, 4 * k));
     }
 
     #[test]

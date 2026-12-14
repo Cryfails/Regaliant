@@ -76,6 +76,10 @@ fn lifetime_sites() -> Sites {
     }
 }
 
+mod slots;
+pub(super) use slots::{take as take_root_record, RootRecord};
+#[cfg(test)]
+pub(super) use slots::SlotRef;
 mod streams;
 pub(super) use streams::{compacted_start, in_compacted, renderer_global as stream_renderer_global};
 mod types;
@@ -89,6 +93,7 @@ pub(super) use streams::{discard_row_stream, take_row_stream};
 pub(super) use indirect::{Comparison as A10Comparison, Failure as A10Failure, DrawRange, render as render_a10};
 pub(super) use shader::{HEADER_PAIR_GROUPS, HEADER_PAIR_REGISTERS};
 pub(super) use types::{Field, LowerLeaf, ProgramOrigin, ShaderStage, Source, Value, WalkTitle};
+pub(super) use types::HeaderInput;
 
 pub(super) fn capture_epoch() -> u64 {
     sites::epoch_relaxed()
@@ -273,7 +278,83 @@ impl WalkVersions {
             metrics::note_loss(epoch, Loss::Full, 0xad8f11);
         }
     }
+
+    /// The issue rows for the direct member input, in issue order. A row whose encoder or
+    /// generation was not proved at issue has no receipt; an A10 refusal keeps its own trace.
+    pub(super) fn issue_readings(&self) -> impl Iterator<Item = IssueReading> + '_ {
+        self.members.iter().map(|row| IssueReading {
+            bit: row.bit,
+            receipt: row.state.as_ref().map(|snapshot| snapshot.sequence).map_err(|trace| *trace),
+            draw: row.indirect.map(|copy| (copy.base, copy.words, copy.reaching())).map_err(|failure| failure.trace()),
+        })
+    }
+
+    /// The issue rows for the direct run input, in issue order: the title's root call that reached
+    /// each issue, the index the encoder held at it, and the kept stream table of that root call,
+    /// looked up once a root call. A row with no proved snapshot carries its trace in every part.
+    pub(super) fn issue_runs(&self) -> impl Iterator<Item = IssueRun> + '_ {
+        let mut last: Option<(u64, Result<(VertexStream, u64), TraceId>)> = None;
+        self.members.iter().map(move |row| {
+            let (state, entry) = match (&row.state, &self.entry) {
+                (Ok(state), Ok(entry)) => (state, entry),
+                (Err(trace), _) | (_, Err(trace)) => return IssueRun::unread(row.bit, *trace),
+            };
+            let frozen = FrozenMember {
+                walk: self.title, bit: row.bit, state, entry, shader_modifier: None, polygon_mode: self.polygon_mode,
+                indirect: row.indirect, groups: ProjectedGroups::default(), inherited: ProjectedGroups::default(),
+            };
+            let roots = frozen.group::<bindings::State>();
+            let call = bindings::walk_call(roots, &frozen);
+            let stream = match (&call, &last) {
+                (Ok(call), Some((sequence, table))) if *sequence == call.sequence => *table,
+                _ => {
+                    let table = kept_stream(bindings::stream_table(roots, &frozen));
+                    last = call.as_ref().ok().map(|call| (call.sequence, table));
+                    table
+                }
+            };
+            IssueRun {
+                bit: row.bit,
+                receipt: Ok(state.sequence),
+                call,
+                index: assembly::reaching_index(frozen.group::<assembly::State>()),
+                stream,
+            }
+        })
+    }
+
+    /// The issue rows' root call records, in issue order: the ticket of the slot bytes and material
+    /// kept at the title's root call that reached each issue, scoped to the same proved snapshot.
+    pub(super) fn issue_records(&self) -> impl Iterator<Item = IssueRecord> + '_ {
+        self.members.iter().map(move |row| {
+            let (state, entry) = match (&row.state, &self.entry) {
+                (Ok(state), Ok(entry)) => (state, entry),
+                (Err(trace), _) | (_, Err(trace)) => return IssueRecord { bit: row.bit, receipt: Err(*trace), ticket: Err(*trace) },
+            };
+            let frozen = FrozenMember {
+                walk: self.title, bit: row.bit, state, entry, shader_modifier: None, polygon_mode: self.polygon_mode,
+                indirect: row.indirect, groups: ProjectedGroups::default(), inherited: ProjectedGroups::default(),
+            };
+            IssueRecord {
+                bit: row.bit,
+                receipt: Ok(state.sequence),
+                ticket: bindings::walk_record(frozen.group::<bindings::State>(), &frozen),
+            }
+        })
+    }
+
+    pub(super) fn title(&self) -> WalkTitle { self.title }
+
+    /// The walk's entry snapshot sequence, the receipt of the walk-level title values.
+    pub(super) fn receipt(&self) -> Result<u64, TraceId> {
+        self.entry.as_ref().map(|snapshot| snapshot.sequence).map_err(|trace| *trace)
+    }
+
+    pub(super) fn rows_dropped(&self) -> bool { self.members.dropped }
 }
+
+use crate::gpu::native_pass::direct::members::{kept_stream, IssueReading, IssueRecord, IssueRun};
+use crate::gpu::native_pass::direct::record::VertexStream;
 
 impl Drop for WalkVersions {
     fn drop(&mut self) {

@@ -77,18 +77,18 @@ pub(in crate::gpu) fn load_saved_compute(
 pub(in crate::gpu) fn load_shared_compute(
     c: &runtime_vk::Ctx, shared_root: &Path, keys: &super::shared::KeyList, trusted: bool, rebuild_rejected: bool,
 ) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport), String> {
-    load_shared_compute_observing(c, shared_root, keys, trusted, rebuild_rejected, |_, _, _| {})
+    load_shared_compute_observing(c, shared_root, keys, trusted, rebuild_rejected, load_threads(), |_, _, _| {})
 }
 
 pub(in crate::gpu) fn load_shared_compute_observing(
-    c: &runtime_vk::Ctx, shared_root: &Path, keys: &super::shared::KeyList, trusted: bool, rebuild_rejected: bool,
+    c: &runtime_vk::Ctx, shared_root: &Path, keys: &super::shared::KeyList, trusted: bool, rebuild_rejected: bool, threads: usize,
     loaded: impl FnMut(u64, ash::vk::ShaderEXT, &[u32]),
 ) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport), String> {
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
     let opened = Instant::now();
     let root = super::shared::SharedRoot::open(shared_root, &Identity::query(c)?, false)?;
     let root_us = opened.elapsed().as_micros();
-    let (index, mut report) = super::computevk::load_shared_observing(c, d, &root, &keys.compute, trusted, rebuild_rejected, loaded)?;
+    let (index, mut report) = super::computevk::load_shared_observing(c, d, &root, &keys.compute, trusted, rebuild_rejected, threads, loaded)?;
     report.root_us = root_us;
     if !report.absent.is_empty() {
         crate::warn!("compute load: {} keys have neither an entry nor a stored refusal ({}), first {:016x}", report.absent.len(), super::shared::STORE_ENTRY_ABSENT, report.absent[0]);
@@ -99,8 +99,174 @@ pub(in crate::gpu) fn load_shared_compute_observing(
 /// The whole-game set's completion record under `shared_root` for this compatible device offer (`wholetool::trusted_record`): the build
 /// writes it only after every record and binary of the set was lowered, made and read back, so a valid one means the load does not
 /// lower again.
-pub(in crate::gpu) fn whole_set_record(c: &runtime_vk::Ctx, shared_root: &Path) -> Result<super::wholetool::SetRecord, &'static str> {
-    super::wholetool::trusted_record(shared_root, &Identity::query(c)?)
+pub(in crate::gpu) fn whole_set_record(
+    c: &runtime_vk::Ctx, shared_root: &Path,
+) -> Result<(super::wholetool::SetRecord, super::shared::KeyList), String> {
+    let identity = Identity::query(c)?;
+    // The refusal names the identity part that differs from the store's device folders, so a boot on another device offer says which
+    // (`wholetool::refusal_detail`); the caller reports it once, so it is not warned here as well.
+    super::wholetool::trusted_record(shared_root, &identity)
+        .map_err(|reason| super::wholetool::refusal_detail(shared_root, &identity, reason))
+}
+
+/// The whole-set proof used by preparation and live startup. Both load the exact manifest
+/// without recompiling rejected binaries or lowering compute records a second time.
+pub(in crate::gpu) struct WholeReload {
+    pub graphics: NativeStore,
+    pub compute: super::compute::ComputeIndex,
+    pub report: super::computevk::LoadReport,
+    pub coverage: WholeCoverage,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu) struct WholeCoverage {
+    pub graphics_loaded: usize,
+    pub graphics_refused: usize,
+    pub graphics_refusal_hash: u64,
+    pub compute_loaded: usize,
+}
+
+pub(in crate::gpu) fn load_whole(
+    c: &runtime_vk::Ctx, shared_root: &Path, keys: &super::shared::KeyList,
+    loaded: impl FnMut(u64, ash::vk::ShaderEXT, &[u32]),
+) -> Result<WholeReload, String> {
+    if keys.graphics.is_empty() && keys.compute.is_empty() {
+        return Err("the whole-game manifest has no graphics or compute keys".into());
+    }
+    let plan = plan_halves(load_threads_for(true), keys.graphics.len(), keys.compute.len());
+    // Private bytes before and after the halves; the process also takes game guest allocations meanwhile.
+    let private_mib = || crate::gpu::compbench::private_bytes() >> 20;
+    let private_start = private_mib();
+    let (graphics_ms, compute_ms) = (AtomicU64::new(0), AtomicU64::new(0));
+    // An overlapped load shares its one worker budget between the halves (`wholetool::Governor`), so a worker the shorter half or a
+    // barrier leaves idle runs the other half's items; the split above is where each half starts.
+    let governor = plan.overlap.then(|| super::wholetool::Governor::new(plan.graphics + plan.compute));
+    let halves_at = Instant::now();
+    let (graphics, (compute, report)) = run_halves(
+        plan.overlap,
+        || {
+            let _governed = governor.as_ref().map(|g| g.enter());
+            let t = Instant::now();
+            let graphics = NativeStore::load_shared_keys(c, shared_root, keys, SharedLoad::Whole, plan.graphics);
+            graphics_ms.store(t.elapsed().as_millis() as u64, Relaxed);
+            graphics
+        },
+        || {
+            let _governed = governor.as_ref().map(|g| g.enter());
+            let t = Instant::now();
+            let compute = load_shared_compute_observing(c, shared_root, keys, true, false, plan.compute, loaded);
+            compute_ms.store(t.elapsed().as_millis() as u64, Relaxed);
+            compute
+        },
+    )?;
+    let halves_us = halves_at.elapsed().as_micros() as u64;
+    note_halves(plan, halves_us);
+    if let Some((budget, peak, waits, waited_ms)) = governor.as_ref().map(|g| g.report()) {
+        crate::info!("NFRAME LIVE store worker budget shared by the halves: budget={budget} most_running_at_once={peak} permit_waits={waits} permit_wait_ms_summed_over_workers={waited_ms}");
+    }
+    crate::info!(
+        "NFRAME LIVE store halves {}: wall {} ms; graphics {} ms on {} workers, compute {} ms on {} workers (each half's own clock; a load that overlaps has its halves' walls sum past the wall), private_mib start={private_start} after_both={} (graphics programs {}, compute loaded {})",
+        if plan.overlap { "overlapped" } else { "one after the other" }, halves_us / 1000, graphics_ms.load(Relaxed), plan.graphics,
+        compute_ms.load(Relaxed), plan.compute, private_mib(), graphics.programs.len(), report.loaded
+    );
+    report.check_whole(keys.compute.len())?;
+    let mut refusal_hash = super::Fnv::new();
+    for (&key, &reason) in &graphics.key_refused {
+        refusal_hash.u64(key);
+        refusal_hash.u64(reason.len() as u64);
+        refusal_hash.bytes(reason.as_bytes());
+    }
+    let coverage = WholeCoverage {
+        graphics_loaded: graphics.programs.len(),
+        graphics_refused: graphics.key_refused.len(),
+        graphics_refusal_hash: refusal_hash.finish(),
+        compute_loaded: report.loaded,
+    };
+    Ok(WholeReload { graphics, compute, report, coverage })
+}
+
+/// Runs the two independent halves of a whole-set load at the same time. Measured on the 24-thread card (pm11li: graphics 9,207 ms,
+/// compute 13,504 ms, run one after the other), each half alone leaves threads idle at its own barriers (the graphics batches' tails, the
+/// compute path scan and index build) and while its files are read; the other half's workers take those slots. Both halves still read and
+/// verify every entry in full: nothing is skipped or trusted that the sequential load did not trust. The graphics half takes the new
+/// thread (the stack the store thread gave it), the compute half stays on the caller, so the caller's `loaded` observer is untouched.
+/// A failure is deterministic: both halves are always joined and the graphics half's error comes first, as in the sequential order; a
+/// graphics panic is an error of its own name. Extra memory: one thread stack plus the second half's in-flight entries.
+fn overlap_halves<G: Send, C>(
+    graphics: impl FnOnce() -> Result<G, String> + Send, compute: impl FnOnce() -> Result<C, String>,
+) -> Result<(G, C), String> {
+    let (graphics, compute) = std::thread::scope(|s| {
+        let handle = std::thread::Builder::new().name("nframe-store-graphics".into()).stack_size(8 << 20).spawn_scoped(s, graphics)
+            .map_err(|e| format!("the graphics half of the whole-game load did not start: {e}"))?;
+        let compute = compute();
+        let graphics = handle.join().unwrap_or_else(|_| Err(GRAPHICS_HALF_PANICKED.to_string()));
+        Ok::<_, String>((graphics, compute))
+    })?;
+    Ok((graphics?, compute?))
+}
+
+const GRAPHICS_HALF_PANICKED: &str = "the graphics half of the whole-game load panicked";
+
+/// Run the halves as `overlap_halves` does, or (a budget with no second worker to give, or a half with nothing to load) one after the
+/// other on the caller in the sequential order: graphics first, and a graphics failure ends the load before the compute half reads a
+/// file. A graphics panic is the same named error either way.
+fn run_halves<G: Send, C>(
+    overlap: bool, graphics: impl FnOnce() -> Result<G, String> + Send, compute: impl FnOnce() -> Result<C, String>,
+) -> Result<(G, C), String> {
+    if overlap {
+        return overlap_halves(graphics, compute);
+    }
+    let graphics = std::panic::catch_unwind(std::panic::AssertUnwindSafe(graphics))
+        .unwrap_or_else(|_| Err(GRAPHICS_HALF_PANICKED.to_string()))?;
+    Ok((graphics, compute()?))
+}
+
+/// What one key of the compute half costs against one of the graphics half, from the pm11ni live load (graphics: 14,026 keys, 181 s of
+/// worker time; compute: 10,691 keys, 262 s): the split below follows the work, not the key count.
+const COMPUTE_KEY_WEIGHT: usize = 2;
+
+/// How a whole-game load spends its worker budget (`load_threads_for(true)`: the user's `DS_LOAD_THREADS`, else the machine's).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HalfPlan {
+    overlap: bool,
+    graphics: usize,
+    compute: usize,
+}
+
+/// The budget is the most pool workers both halves may run at once: measured, each half alone already keeps 13 (graphics) and 20
+/// (compute) of 24 threads busy in its read and driver calls, so two full pools only fight over the CPU, the disk and the driver and
+/// inflate every per-thread clock. An overlapped load splits the budget by the work each half has (at least one worker each, the sum
+/// exactly the budget); the threads that coordinate (the compute half's caller, the graphics half's store thread, the in-order
+/// admission) are not pool workers. With a budget of one, or a half with no keys, nothing is shared and each half is the whole budget.
+fn plan_halves(budget: usize, graphics_keys: usize, compute_keys: usize) -> HalfPlan {
+    let budget = budget.max(1);
+    if budget < 2 || graphics_keys == 0 || compute_keys == 0 {
+        return HalfPlan { overlap: false, graphics: budget, compute: budget };
+    }
+    let (g, c) = (graphics_keys, compute_keys.saturating_mul(COMPUTE_KEY_WEIGHT));
+    let graphics = (budget as u128 * g as u128 / (g as u128 + c as u128)) as usize;
+    let graphics = graphics.clamp(1, budget - 1);
+    HalfPlan { overlap: true, graphics, compute: budget - graphics }
+}
+
+/// The last whole-game load's overlap, for the live phase line: wall in us (0: none overlapped) and the two pools.
+static HALVES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn note_halves(plan: HalfPlan, wall_us: u64) {
+    HALVES[0].store(if plan.overlap { wall_us.max(1) } else { 0 }, Relaxed);
+    HALVES[1].store(plan.graphics as u64, Relaxed);
+    HALVES[2].store(plan.compute as u64, Relaxed);
+}
+
+/// A load that is not a whole-game one has no overlap to report (`NativeStore::load_shared_all` clears the last whole load's note).
+pub(super) fn clear_halves() {
+    HALVES[0].store(0, Relaxed);
+}
+
+/// `Some((wall ms, graphics workers, compute workers))` when the whole-game load ran its halves at the same time, else None.
+pub(in crate::gpu) fn overlapped_halves() -> Option<(u64, u64, u64)> {
+    let wall_us = HALVES[0].load(Relaxed);
+    (wall_us != 0).then(|| (wall_us / 1000, HALVES[1].load(Relaxed), HALVES[2].load(Relaxed)))
 }
 
 /// What the graphics half of a shared load spent, in ms, for the live store line: [key lists read, store root and conflicts, threaded
@@ -773,6 +939,19 @@ impl NativeStore {
         self.ready_by_key(key, vs, ps, instance_slot).map(|ready| self.entry_of(ready))
     }
 
+    /// The keys of the programs this store holds for exactly these stages' code in this form (`ready_by_code`'s filter), up to `limit`,
+    /// and how many there are. Never an answer: a draw whose key finds nothing is told apart from a pair the store lacks by whether
+    /// this is empty (the pair is held under another key: a field of the draw's record differs from the build's).
+    pub(in crate::gpu) fn held_pair_keys(&self, vs: u64, ps: Option<u64>, instance_slot: Option<u8>, limit: usize) -> (Vec<u64>, usize) {
+        let form = instance_slot.map(|slot| 8 + u16::from(slot));
+        let mut held = self.programs.iter().filter(|(_, r)| {
+            r.vs_key.code_hash == vs && r.ps_key.map(|k| k.code_hash) == ps && r.vs_spec.base_instance_sgpr == form
+        });
+        let keys: Vec<u64> = held.by_ref().take(limit).map(|(key, _)| *key).collect();
+        let total = keys.len() + held.count();
+        (keys, total)
+    }
+
     fn ready_by_key(&self, key: u64, vs: u64, ps: Option<u64>, instance_slot: Option<u8>) -> Result<&Ready, &'static str> {
         if self.conflicts.contains(&key) {
             return Err(super::shared::STORE_KEY_CONFLICT);
@@ -794,7 +973,7 @@ impl NativeStore {
         let exact = |ready: &Ready| match stage {
             rdna::translate::Stage::Vertex => Some((ready.prepared.shaders.vertex, ready.vs_key)),
             rdna::translate::Stage::Fragment => ready.ps_key.map(|key| (ready.prepared.shaders.fragment, key)),
-            rdna::translate::Stage::Compute => None,
+            rdna::translate::Stage::Compute | rdna::translate::Stage::MeshGs(_) | rdna::translate::Stage::TessEval => None,
         }.is_some_and(|(handle, key)| handle == shader && key.code_hash == code_hash);
         let ready = if let Some(keys) = keys {
             keys.into_iter().flatten().filter_map(|key| self.programs.get(&key)).find(|ready| exact(ready))
@@ -804,7 +983,7 @@ impl NativeStore {
         match stage {
             rdna::translate::Stage::Vertex => Some(&ready.vs_spec),
             rdna::translate::Stage::Fragment => ready.ps_spec.as_ref(),
-            rdna::translate::Stage::Compute => None,
+            rdna::translate::Stage::Compute | rdna::translate::Stage::MeshGs(_) | rdna::translate::Stage::TessEval => None,
         }
     }
 
@@ -878,22 +1057,27 @@ impl NativeStore {
         if keys.graphics.is_empty() && keys.compute.is_empty() {
             return Err(format!("the shared store has no key list for {name}"));
         }
-        Self::load_shared_keys(c, shared_root, keys, false)
+        let store = Self::load_shared_keys(c, shared_root, &keys, SharedLoad::Saved, load_threads())?;
+        Ok((store, keys))
     }
 
     /// `load_shared` for every key any save's list names (`<root>/saves/*.keys`): the live engine's store (no save, so no one
     /// list). Reads the store only; a key with no entry under this driver and translator is `missing`, as in a save's list.
     pub(in crate::gpu) fn load_shared_all(c: &runtime_vk::Ctx, shared_root: &Path) -> Result<(NativeStore, super::shared::KeyList), String> {
+        clear_halves();
         let t = Instant::now();
         let keys = super::shared::KeyList::read_all(shared_root)?;
         phase(5, t);
         if keys.graphics.is_empty() && keys.compute.is_empty() {
             return Err("the shared store has no key list".to_string());
         }
-        Self::load_shared_keys(c, shared_root, keys, true)
+        let store = Self::load_shared_keys(c, shared_root, &keys, SharedLoad::Live, load_threads())?;
+        Ok((store, keys))
     }
 
-    fn load_shared_keys(c: &runtime_vk::Ctx, shared_root: &Path, keys: super::shared::KeyList, rebuild_rejected: bool) -> Result<(NativeStore, super::shared::KeyList), String> {
+    fn load_shared_keys(
+        c: &runtime_vk::Ctx, shared_root: &Path, keys: &super::shared::KeyList, mode: SharedLoad, threads: usize,
+    ) -> Result<NativeStore, String> {
         use super::shared::SharedRoot;
         let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
         let start = Instant::now();
@@ -901,25 +1085,34 @@ impl NativeStore {
         let mut store = Self::default();
         store.cap = Some(SHARED_MAX_PROGRAMS);
         store.note_conflicts(root.conflict_keys()?);
+        if mode == SharedLoad::Whole && let Some(&key) = keys.compute.intersection(&store.conflicts).next() {
+            return Err(format!("whole compute {key:016x}: {}", super::shared::STORE_KEY_CONFLICT));
+        }
         phase(7, start);
         let (mut incompatible, mut missing) = (0, 0);
         // The first half of each key's load (its files read, its objects made) runs on threads, a batch of keys at a
         // time; the second half (handles, recipes, lowering) runs here in key order, so the store is what a
         // single-threaded load would make.
-        let threads = load_threads();
         let ordered: Vec<u64> = keys.graphics.iter().copied().collect();
         let (total, mut staged) = (ordered.len(), 0usize);
-        for batch in ordered.chunks(LOAD_BATCH) {
+        for batch in ordered.chunks(graphics_load_batch()) {
             // A progress line a screen can show (RPERF-G006): about one per batch.
             staged += batch.len();
             crate::info!("STORE LOAD graphics done={staged} total={total}");
             let staged_at = Instant::now();
-            let outs = super::wholetool::parallel(batch, threads, |&key| stage_shared_key(c, d, &root, &store.conflicts, key, rebuild_rejected));
+            let outs = super::wholetool::parallel(batch, threads, |&key| stage_shared_key(c, d, &root, &store.conflicts, key, mode));
             phase(6, staged_at);
             for (&key, out) in batch.iter().zip(outs) {
                 incompatible += out.incompatible;
                 missing += out.missing;
                 let why = match out.load? {
+                    KeyLoad::StoredRefusal(why) => {
+                        store.key_refused.insert(key, why);
+                        continue;
+                    }
+                    KeyLoad::Done(Ok(())) if mode == SharedLoad::Whole => {
+                        return Err(format!("whole graphics {key:016x}: {}", super::shared::STORE_KEY_CONFLICT));
+                    }
                     KeyLoad::Done(Ok(())) => continue,
                     KeyLoad::Done(Err(why)) => why,
                     KeyLoad::Staged { program, staged } => {
@@ -937,6 +1130,9 @@ impl NativeStore {
                         }
                     }
                 };
+                if mode == SharedLoad::Whole {
+                    return Err(format!("whole graphics {key:016x}: {why}"));
+                }
                 store.key_refused.insert(key, why);
             }
         }
@@ -945,11 +1141,11 @@ impl NativeStore {
         phase(8, p7_at);
         phase(9, start);
         let lowered = store.lowered.iter().filter(|result| result.is_ok()).count();
-        crate::info!("NATIVE SHARED keys={} loaded={} refused={} conflicts={} incompatible={incompatible} missing={missing} lowered={lowered} us={} phase_us(record={} modules={} read={} create={} rest={})",
+        crate::info!("NATIVE SHARED keys={} loaded={} refused={} conflicts={} incompatible={incompatible} missing={missing} lowered={lowered} us={} worker_us_summed_over_threads(record={} modules={} read={} create={} rest={})",
             keys.graphics.len(), store.programs.len(), store.key_refused.len(), store.conflicts.len(), start.elapsed().as_micros(),
             LOAD_US[0].load(Relaxed), LOAD_US[1].load(Relaxed), LOAD_US[2].load(Relaxed), LOAD_US[3].load(Relaxed), LOAD_US[4].load(Relaxed));
         let _ = super::super::sgpr_witness::enabled();
-        Ok((store, keys))
+        Ok(store)
     }
 
     pub(in crate::gpu) fn lookup_pair(&self, id: u64) -> Option<PreparedObjects> {
@@ -1200,19 +1396,144 @@ fn stage_record<'a>(
 /// Keys staged on the threads at a time.
 const LOAD_BATCH: usize = 256;
 
-/// The threads a shared load stages keys on: `DS_LOAD_THREADS`, else the machine's, at most 16.
+/// The most keys `DS_GRAPHICS_LOAD_BATCH` may stage at a time: 29% of the whole store's graphics keys, which the finished store holds anyway.
+const MAX_LOAD_BATCH: usize = 4096;
+
+/// Keys the graphics half stages between its barriers: `LOAD_BATCH`, or `DS_GRAPHICS_LOAD_BATCH` (256 to 4096) to run fewer, longer
+/// batches. The keys are still admitted in key order, so the store is the same.
+fn graphics_load_batch() -> usize {
+    graphics_load_batch_of(std::env::var("DS_GRAPHICS_LOAD_BATCH").ok().as_deref())
+}
+
+fn graphics_load_batch_of(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).map_or(LOAD_BATCH, |n| n.clamp(LOAD_BATCH, MAX_LOAD_BATCH))
+}
+
+#[cfg(test)]
+#[test]
+fn graphics_load_batch_is_opt_in_and_bounded() {
+    assert_eq!(graphics_load_batch_of(None), LOAD_BATCH);
+    assert_eq!(graphics_load_batch_of(Some("1024")), 1024);
+    assert_eq!(graphics_load_batch_of(Some(" 2048 ")), 2048);
+    for unset in ["", "0", "abc", "-1", "100"] {
+        assert_eq!(graphics_load_batch_of(Some(unset)), LOAD_BATCH, "{unset}");
+    }
+    assert_eq!(graphics_load_batch_of(Some("999999")), MAX_LOAD_BATCH);
+}
+
+/// Positive: each half waits for the other to have started, so a sequential run could not finish (the wait times out and fails).
+#[cfg(test)]
+#[test]
+fn whole_halves_run_at_the_same_time_and_return_both_results() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let (to_compute, from_graphics) = channel::<()>();
+    let (to_graphics, from_compute) = channel::<()>();
+    let out = overlap_halves(
+        move || {
+            to_compute.send(()).unwrap();
+            from_compute.recv_timeout(Duration::from_secs(20)).map_err(|_| "compute never started".to_string())?;
+            Ok(7u32)
+        },
+        move || {
+            to_graphics.send(()).unwrap();
+            from_graphics.recv_timeout(Duration::from_secs(20)).map_err(|_| "graphics never started".to_string())?;
+            Ok("compute")
+        },
+    );
+    assert_eq!(out, Ok((7, "compute")));
+}
+
+/// Negative: the failure is the same on every run. Both halves run to the end; the graphics error wins, then the compute error, and a
+/// graphics panic is named instead of tearing the load down.
+#[cfg(test)]
+#[test]
+fn whole_halves_fail_in_the_sequential_order() {
+    let ran = AtomicU64::new(0);
+    let both = overlap_halves(
+        || { ran.fetch_add(1, Relaxed); Err::<u8, _>("graphics failed".to_string()) },
+        || { ran.fetch_add(1, Relaxed); Err::<u8, _>("compute failed".to_string()) },
+    );
+    assert_eq!(both, Err("graphics failed".to_string()));
+    assert_eq!(ran.load(Relaxed), 2);
+    let compute_only = overlap_halves(|| Ok(1u8), || Err::<u8, _>("compute failed".to_string()));
+    assert_eq!(compute_only, Err("compute failed".to_string()));
+    let panicked = overlap_halves(|| -> Result<u8, String> { panic!("boom") }, || Ok(2u8));
+    assert_eq!(panicked, Err("the graphics half of the whole-game load panicked".to_string()));
+}
+
+/// Positive: an overlapped load never runs more pool workers than its budget, every half has one, and the split follows the work.
+/// Negative: a budget of one, or a half with no keys, is not overlapped and keeps its whole budget.
+#[cfg(test)]
+#[test]
+fn whole_plan_stays_inside_the_budget_and_falls_back_when_nothing_can_be_shared() {
+    for budget in 2..=64 {
+        for (g, c) in [(14_026, 10_691), (1, 1), (1, 1_000_000), (1_000_000, 1), (3, 5)] {
+            let plan = plan_halves(budget, g, c);
+            assert!(plan.overlap);
+            assert!(plan.graphics >= 1 && plan.compute >= 1, "{budget} {g} {c}: {plan:?}");
+            assert_eq!(plan.graphics + plan.compute, budget, "{budget} {g} {c}");
+        }
+    }
+    let live = plan_halves(24, 14_026, 10_691);
+    assert_eq!(live, HalfPlan { overlap: true, graphics: 9, compute: 15 });
+    assert_eq!(plan_halves(1, 100, 100), HalfPlan { overlap: false, graphics: 1, compute: 1 });
+    assert_eq!(plan_halves(0, 100, 100), HalfPlan { overlap: false, graphics: 1, compute: 1 });
+    assert_eq!(plan_halves(8, 0, 100), HalfPlan { overlap: false, graphics: 8, compute: 8 });
+    assert_eq!(plan_halves(8, 100, 0), HalfPlan { overlap: false, graphics: 8, compute: 8 });
+}
+
+/// Positive: one after the other, the graphics half ends before the compute half starts. Negative: a graphics failure or panic ends the
+/// load before the compute half runs at all; a compute failure is still reported; the overlapped form is `overlap_halves`.
+#[cfg(test)]
+#[test]
+fn halves_one_after_the_other_keep_the_sequential_order_and_stop_at_the_first_failure() {
+    let order = std::sync::Mutex::new(Vec::new());
+    let ok = run_halves(false, || { order.lock().unwrap().push("graphics"); Ok(1u8) }, || { order.lock().unwrap().push("compute"); Ok(2u8) });
+    assert_eq!(ok, Ok((1, 2)));
+    assert_eq!(*order.lock().unwrap(), ["graphics", "compute"]);
+
+    let compute_ran = AtomicU64::new(0);
+    let failed = run_halves(false, || Err::<u8, _>("graphics failed".to_string()), || { compute_ran.fetch_add(1, Relaxed); Ok(2u8) });
+    assert_eq!(failed, Err("graphics failed".to_string()));
+    let panicked = run_halves(false, || -> Result<u8, String> { panic!("boom") }, || { compute_ran.fetch_add(1, Relaxed); Ok(2u8) });
+    assert_eq!(panicked, Err(GRAPHICS_HALF_PANICKED.to_string()));
+    assert_eq!(compute_ran.load(Relaxed), 0);
+    let compute_failed = run_halves(false, || Ok(1u8), || Err::<u8, _>("compute failed".to_string()));
+    assert_eq!(compute_failed, Err("compute failed".to_string()));
+    assert_eq!(run_halves(true, || Ok(1u8), || Ok(2u8)), Ok((1, 2)));
+}
+
+/// The thread budget for a load outside the strict whole-game store path.
 pub(in crate::gpu) fn load_threads() -> usize {
+    load_threads_for(false)
+}
+
+fn load_threads_for(whole: bool) -> usize {
     // (Tests only: the count a test asked for on this thread, so no test sets the process environment for it.)
     #[cfg(test)]
     if let Some(threads) = crate::mem::test_state::load_threads() {
         return threads;
     }
     std::env::var("DS_LOAD_THREADS").ok().and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()).min(16))
+        .unwrap_or_else(|| default_load_threads(whole, std::thread::available_parallelism().map_or(4, |n| n.get())))
 }
 
-/// One key of a save's list, staged: refused or left to the lookup (`Done`), or its record and made objects.
+fn default_load_threads(whole: bool, available: usize) -> usize {
+    let cap = if whole && available >= 24 { 24 } else { 16 };
+    available.min(cap)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SharedLoad {
+    Saved,
+    Live,
+    Whole,
+}
+
+/// A stored refusal is a build result. A loader failure must never count as one.
 enum KeyLoad<'a> {
+    StoredRefusal(&'static str),
     Done(Result<(), &'static str>),
     Staged { program: super::Program, staged: Staged<'a> },
 }
@@ -1226,37 +1547,48 @@ struct KeyOut<'a> {
 /// The first half of one key's load. Ok(Done(Ok)) is a conflict left to the lookup, Done(Err(name)) a refusal (a key with no entry
 /// is its stored refusal or `store_entry_absent`).
 fn stage_shared_key<'a>(
-    c: &'a runtime_vk::Ctx, d: &'a Device, root: &super::shared::SharedRoot, conflicts: &BTreeSet<u64>, key: u64, rebuild_rejected: bool,
+    c: &'a runtime_vk::Ctx, d: &'a Device, root: &super::shared::SharedRoot, conflicts: &BTreeSet<u64>, key: u64, mode: SharedLoad,
 ) -> KeyOut<'a> {
     let (mut incompatible, mut missing) = (0, 0);
-    let load = stage_shared_key_inner(c, d, root, conflicts, key, &mut incompatible, &mut missing, rebuild_rejected);
+    let load = stage_shared_key_inner(c, d, root, conflicts, key, &mut incompatible, &mut missing, mode);
     KeyOut { load, incompatible, missing }
 }
 
 fn stage_shared_key_inner<'a>(
     c: &'a runtime_vk::Ctx, d: &'a Device, root: &super::shared::SharedRoot, conflicts: &BTreeSet<u64>, key: u64,
-    incompatible: &mut u64, missing: &mut u64, rebuild_rejected: bool,
+    incompatible: &mut u64, missing: &mut u64, mode: SharedLoad,
 ) -> Result<KeyLoad<'a>, String> {
     if conflicts.contains(&key) {
         return Ok(KeyLoad::Done(Ok(())));
     }
-    if !root.has_entry(key) {
-        // A key with neither an entry nor a stored refusal is the named `store_entry_absent` (it was `Done(Ok)`, which left a draw
-        // the generic `store_miss`).
-        let stored = root.refusal(key)?;
-        if stored.is_none() {
-            *missing += 1;
-        }
-        return Ok(KeyLoad::Done(Err(super::shared::absent_key_refusal(stored))));
-    }
     let t0 = Instant::now();
-    let folder = root.entry_folder(key)?;
-    let program = match super::read_limited(&super::child(&folder.dir, "record.a7p")?, super::MAX_PROGRAM_BYTES)
-        .map_err(|e| e.to_string()).and_then(|bytes| super::Program::decode(&bytes))
-    {
+    let (folder, bytes) = match entry_record(root, key) {
+        Some((folder, bytes)) => (folder, Ok(bytes)),
+        None => {
+            if !root.has_entry(key) {
+                // A key with neither an entry nor a stored refusal is the named `store_entry_absent` (it was `Done(Ok)`, which left a
+                // draw the generic `store_miss`).
+                if let Some(stored) = root.refusal(key)? {
+                    if mode == SharedLoad::Whole && stored.trim().is_empty() {
+                        return Err(format!("whole graphics {key:016x}: empty stored refusal"));
+                    }
+                    return Ok(KeyLoad::StoredRefusal(super::shared::absent_key_refusal(Some(stored))));
+                }
+                *missing += 1;
+                return Ok(KeyLoad::Done(Err(super::shared::STORE_ENTRY_ABSENT)));
+            }
+            let folder = root.entry_folder(key)?;
+            let bytes = super::read_limited(&super::child(&folder.dir, "record.a7p")?, super::MAX_PROGRAM_BYTES);
+            (folder, bytes.map_err(|e| e.to_string()))
+        }
+    };
+    let program = match bytes.and_then(|bytes| super::Program::decode(&bytes)) {
         Ok(program) => program,
         Err(_) => return Ok(KeyLoad::Done(Err(Poison::Unavailable.label()))),
     };
+    if mode == SharedLoad::Whole && super::shared::SharedKey::of(&program)?.0 != key {
+        return Ok(KeyLoad::Done(Err(super::shared::STORE_KEY_MISMATCH)));
+    }
     phase(0, t0);
     let t1 = Instant::now();
     let index = match folder.modules(key, &[], program.ps.is_some()) {
@@ -1267,10 +1599,51 @@ fn stage_shared_key_inner<'a>(
         return Ok(KeyLoad::Done(Err(Poison::Annotation.label())));
     }
     phase(1, t1);
-    Ok(match stage_record(c, d, &folder, key, key, &program, index.modules, incompatible, missing, rebuild_rejected)? {
+    Ok(match stage_record(c, d, &folder, key, key, &program, index.modules, incompatible, missing, mode == SharedLoad::Live)? {
         Ok(staged) => KeyLoad::Staged { program, staged },
         Err(poison) => KeyLoad::Done(Err(refusal_name(poison, &program))),
     })
+}
+
+/// The entry's folder and record bytes when its record opens. `has_entry` and `entry_folder` each check every component of the entry's
+/// path (`child`, one stat each) and `has_entry` stats the folder again: three stats per key that a record opened inside the checked
+/// folder already answers (pm11si: the graphics half's wall exceeded its timed work over 9 workers by 983 and 1,363 ms, about three
+/// stats per key at the compute half's measured 0.55 to 0.86 ms). The folder and the record keep their reparse checks. None: any other
+/// outcome, which the caller resolves by the full sequence, so an absent entry, a stored refusal, a reparse point or an unreadable
+/// record is named as before.
+fn entry_record(root: &super::shared::SharedRoot, key: u64) -> Option<(Folder, Vec<u8>)> {
+    let folder = root.entry_folder(key).ok()?;
+    let bytes = super::read_limited(&super::child(&folder.dir, "record.a7p").ok()?, super::MAX_PROGRAM_BYTES).ok()?;
+    Some((folder, bytes))
+}
+
+#[test]
+fn an_entry_record_is_read_once_and_every_other_outcome_takes_the_full_sequence() {
+    let temp = super::tests::Temp::new();
+    let identity = Identity { uuid: [0xcd; 16], binary_version: 27, pipeline_cache_uuid: [0; 16], modes: 0 };
+    let root = super::shared::SharedRoot::open(&temp.0, &identity, true).unwrap();
+    let (present, bare, absent) = (0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64, 0x9999_aaaa_bbbb_ccccu64);
+    let dir = root.entry_dir(present).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("record.a7p"), b"record bytes").unwrap();
+    // Positive: the record's own bytes, from the folder `entry_folder` names.
+    let (folder, bytes) = entry_record(&root, present).expect("a readable record");
+    assert_eq!(folder.dir, root.entry_dir(present).unwrap());
+    assert_eq!(bytes, b"record bytes");
+    // Negative: a folder with no record is still an entry (the full sequence names it unavailable, not absent).
+    std::fs::create_dir_all(root.entry_dir(bare).unwrap()).unwrap();
+    assert!(entry_record(&root, bare).is_none());
+    assert!(root.has_entry(bare));
+    // Negative: no folder is no entry (the full sequence reads the stored refusal or names `store_entry_absent`).
+    assert!(entry_record(&root, absent).is_none());
+    assert!(!root.has_entry(absent));
+    // Negative: a record over the size limit is not read here either.
+    let big = 0xdddd_eeee_ffff_0000u64;
+    let dir = root.entry_dir(big).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("record.a7p"), vec![0u8; super::MAX_PROGRAM_BYTES + 1]).unwrap();
+    assert!(entry_record(&root, big).is_none());
+    assert!(root.has_entry(big));
 }
 
 fn load_refusal(error: ReloadError, captured: u64, incompatible: &mut u64, missing: &mut u64) -> Poison {
@@ -1635,6 +2008,27 @@ mod tests {
     }
 
     #[test]
+    fn held_pair_keys_name_only_the_entries_of_the_same_code_and_form() {
+        let code = super::super::tests::sample().vs.code_hash;
+        let mut store = NativeStore::default();
+        // Nothing loaded: the pair is not in the store (a lookup that misses is a pair the store lacks).
+        assert_eq!(store.held_pair_keys(code, None, None, 4), (Vec::new(), 0));
+        loaded_in_form(&mut store, 0xA, None, 11);
+        loaded_in_form(&mut store, 0xB, Some(10), 22);
+        loaded_in_form(&mut store, 0xC, None, 33);
+        // Positive: the plain form is held under two keys, the base-instance form under one, whatever key the draw asked.
+        assert_eq!(store.held_pair_keys(code, None, None, 4), (vec![0xA, 0xC], 2));
+        assert_eq!(store.held_pair_keys(code, None, Some(2), 4), (vec![0xB], 1));
+        // The list is cut at the limit and the total still counts every entry.
+        assert_eq!(store.held_pair_keys(code, None, None, 1), (vec![0xA], 2));
+        // Negative: other code, another pixel stage and an unloaded form hold nothing, and nothing here becomes an answer.
+        assert_eq!(store.held_pair_keys(code ^ 1, None, None, 4), (Vec::new(), 0));
+        assert_eq!(store.held_pair_keys(code, Some(1), None, 4), (Vec::new(), 0));
+        assert_eq!(store.held_pair_keys(code, None, Some(3), 4), (Vec::new(), 0));
+        assert_eq!(store.graphics_by_key(0xD, code, None, None).err(), Some("store_miss"));
+    }
+
+    #[test]
     fn a_keyed_lookup_answers_only_the_entry_of_its_key_code_and_form() {
         let code = super::super::tests::sample().vs.code_hash;
         let generation = |store: &NativeStore, key, vs, slot| store.graphics_by_key(key, vs, None, slot).map(|e| e.objects.layout_generation);
@@ -1949,7 +2343,15 @@ mod tests {
 
 #[cfg(test)]
 mod load_thread_seam_tests {
-    use super::load_threads;
+    use super::{default_load_threads, load_threads, load_threads_for};
+
+    #[test]
+    fn only_whole_loads_raise_the_default_on_wide_hosts() {
+        for (available, ordinary, whole) in [(4, 4, 4), (16, 16, 16), (23, 16, 16), (24, 16, 24), (64, 16, 24)] {
+            assert_eq!(default_load_threads(false, available), ordinary);
+            assert_eq!(default_load_threads(true, available), whole);
+        }
+    }
 
     /// A test's own thread count (`test_state::set_load_threads`) is read by this thread only, ends with its guard, and leaves the
     /// environment alone; without one `load_threads` answers as before.
@@ -1957,12 +2359,18 @@ mod load_thread_seam_tests {
     fn the_load_thread_count_is_per_thread_and_restores() {
         let env = std::env::var("DS_LOAD_THREADS").ok();
         let normal = load_threads();
+        let whole = load_threads_for(true);
         {
             let _one = crate::mem::test_state::set_load_threads(1);
             assert_eq!(load_threads(), 1);
-            std::thread::spawn(move || assert_eq!(load_threads(), normal)).join().unwrap();
+            assert_eq!(load_threads_for(true), 1);
+            std::thread::spawn(move || {
+                assert_eq!(load_threads(), normal);
+                assert_eq!(load_threads_for(true), whole);
+            }).join().unwrap();
         }
         assert_eq!(load_threads(), normal);
+        assert_eq!(load_threads_for(true), whole);
         assert_eq!(std::env::var("DS_LOAD_THREADS").ok(), env, "the environment is untouched");
     }
 }

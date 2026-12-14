@@ -35,6 +35,19 @@ use taint::TPiece;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Seeds {
     pub tid_max: [Option<u32>; 3],
+    /// The generated hull pass of a tessellation draw (`translate::tess`, `Spec` with `RSRC2_HULL`): `Some(n)` says the SGPR data's words
+    /// are the hardware's front-end wave state (AMD RDNA 2 ISA 3.12.2, "Front End Shader (LS+HS)"), of which only s0 and s1 (the user
+    /// data address) and the HS shader's `n` user data registers from s8 are values the game's registers give; s2 to s7 and the
+    /// scalars after the user data are the engine's own per-group values and hold nothing a plan may take as known.
+    pub hull_user: Option<u8>,
+    /// The SGPRs that hold a tessellation ring's base as the wave starts (`translate::tess`; AMD RDNA 2 ISA 3.12.2: the hull wave's s2 "Off-chip LDS
+    /// base" and s4 "TF buffer base", the domain wave's s4 "Off-chip LDS base"): [off-chip, factor]. The analysis follows a buffer access whose
+    /// SOFFSET is one of them unchanged as an access of the engine's ring (`Plan::rings`).
+    pub rings: [Option<u16>; 2],
+    /// A VGPR the stage's front end fills in every lane that runs, with a value in `0..=max` (`(register, max)`). The tessellation evaluation
+    /// stage's v7 is the patch's index in its thread group (AMD RDNA 2 ISA 3.12.2, "Primitive Shader (GS)" VGPR table; the engine's own control stage
+    /// computes it as `PrimitiveId % patches`, `translate::tess`), so it is below the draw's patches per group.
+    pub front_vgpr: Option<(u16, u32)>,
 }
 
 impl Seeds {
@@ -57,7 +70,7 @@ impl Seeds {
                 tid_max[k] = Some(n - 1);
             }
         }
-        Seeds { tid_max }
+        Seeds { tid_max, hull_user: None, rings: [None; 2], front_vgpr: None }
     }
 }
 
@@ -129,42 +142,48 @@ fn cube_and(a: &Cube, b: &Cube) -> Option<Cube> {
 
 /// Whether every literal of `small` is in `big` (the cube `big` lies inside the cube `small`).
 fn cube_within(big: &Cube, small: &Cube) -> bool {
-    small.iter().all(|l| big.binary_search_by_key(&l.0, |x| x.0).is_ok_and(|k| big[k].1 == l.1))
+    let mut rest = big.as_slice();
+    for (i, literal) in small.iter().enumerate() {
+        while rest.first().is_some_and(|x| x.0 < literal.0) {
+            rest = &rest[1..];
+        }
+        if rest.len() < small.len() - i || rest[0] != *literal {
+            return false;
+        }
+        rest = &rest[1..];
+    }
+    true
 }
 
 fn reduce(mut cubes: Vec<Cube>) -> Option<Set> {
     loop {
         cubes.sort();
         cubes.dedup();
-        let mut changed = false;
-        // A cube inside another one adds nothing.
+        // After deduplication a cube inside another has strictly more literals.
         let mut keep = vec![true; cubes.len()];
         for i in 0..cubes.len() {
             if !keep[i] {
                 continue;
             }
             for j in 0..cubes.len() {
-                if i != j && keep[j] && cube_within(&cubes[j], &cubes[i]) {
+                if cubes[i].len() < cubes[j].len() && keep[j] && cube_within(&cubes[j], &cubes[i]) {
                     keep[j] = false;
-                    changed = true;
                 }
             }
         }
-        if changed {
-            let mut k = keep.into_iter();
-            cubes.retain(|_| k.next().unwrap_or(true));
-        }
+        let mut k = keep.into_iter();
+        cubes.retain(|_| k.next().unwrap_or(true));
+        // Removing cubes preserves sorted order and cannot create new pairs. Only a merge needs another pass.
+        let mut changed = false;
         // Two cubes that differ only in one atom's polarity are the cube without it.
         'merge: for i in 0..cubes.len() {
             for j in i + 1..cubes.len() {
                 if cubes[i].len() == cubes[j].len() {
-                    let diff: Vec<usize> = (0..cubes[i].len()).filter(|&k| cubes[i][k] != cubes[j][k]).collect();
-                    if let [k] = diff[..] {
+                    let mut diff = (0..cubes[i].len()).filter(|&k| cubes[i][k] != cubes[j][k]);
+                    if let (Some(k), None) = (diff.next(), diff.next()) {
                         if cubes[i][k].0 == cubes[j][k].0 {
-                            let mut c = cubes[i].clone();
-                            c.remove(k);
                             cubes.remove(j);
-                            cubes[i] = c;
+                            cubes[i].remove(k);
                             changed = true;
                             break 'merge;
                         }
@@ -433,6 +452,77 @@ pub(crate) fn operand_code(ins: &Inst, i: usize) -> Option<u16> {
     }
 }
 
+/// `operand_code` for an SDWA instruction that selects a byte or a word of a source (RDNA2 ISA, 13.3.7 SDWA: SRC0_SEL [18:16] and SRC1_SEL [26:24]:
+/// 0 to 3 BYTE_0 to BYTE_3, 4 WORD_0, 5 WORD_1, 6 DWORD; "SEXT" [19] and [27] sign-extend the selection, so it is not followed): the operand's code and
+/// the select. The destination select, the clamp and the output modifier must be as `operand_code` asks, and no source has a modifier.
+pub(crate) fn operand_code_selected(ins: &Inst, i: usize) -> Option<(u16, u32)> {
+    let Ext::Sdwa(d) = ins.ext else { return operand_code(ins, i).map(|op| (op, 6)) };
+    if !matches!(ins.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vopc) {
+        return None;
+    }
+    let dst_ok = ins.enc == Enc::Vopc || (crate::bits(d, 8, 3) == 6 && crate::bits(d, 13, 3) == 0 && crate::bits(d, 14, 2) == 0);
+    let two = ins.enc != Enc::Vop1;
+    let mods_ok = crate::bits(d, 19, 3) == 0 && (!two || crate::bits(d, 27, 3) == 0);
+    let (sel0, sel1) = (crate::bits(d, 16, 3), crate::bits(d, 24, 3));
+    if !dst_ok || !mods_ok || sel0 > 6 || (two && sel1 > 6) {
+        return None;
+    }
+    match i {
+        0 => Some((if crate::bits(d, 23, 1) != 0 { crate::bits(d, 0, 8) as u16 } else { OP_VGPR0 + crate::bits(d, 0, 8) as u16 }, sel0)),
+        1 if two => {
+            let raw = crate::bits(ins.w0, 9, 8) as u16;
+            Some((if crate::bits(d, 31, 1) != 0 { raw } else { OP_VGPR0 + raw }, sel1))
+        }
+        _ => None,
+    }
+}
+
+/// The interval of the values a select (`operand_code_selected`) takes of a source holding `(lo, hi)`: zero-extended, so a byte is below 2^8 and a word
+/// below 2^16; a source already below the selected field's top is unchanged for the lowest byte and word, and 0 for a higher one.
+fn select_range((lo, hi): (u32, u32), sel: u32) -> (u32, u32) {
+    let (shift, mask) = match sel {
+        0..=3 => (8 * sel, 0xFF),
+        4 | 5 => (16 * (sel - 4), 0xFFFF),
+        _ => return (lo, hi),
+    };
+    if shift > 0 && hi >> shift == 0 {
+        (0, 0)
+    } else if shift == 0 && hi <= mask {
+        (lo, hi)
+    } else {
+        (0, mask)
+    }
+}
+
+/// The VGPR dwords an LDS (DS) instruction writes from `vdst` (RDNA 2 ISA, section 12.12 and 13.9, DS: `DS_WRITE_*` is `DS[ADDR] = DATA` with no result, `DS_READ2_B32`
+/// and `DS_READ2ST64_B32` return two dwords and the `_B64` forms four, `DS_READ_B64`, `_B96` and `_B128` two, three and four, every other read one, an atomic
+/// with a return (`_RTN_`) one dword or, for a 64-bit type, two, `DS_WRXCHG2*_RTN` two dwords or, for `_B64`, four). Any other instruction is taken to write
+/// four, which leaves no fact about a register it could write.
+fn ds_dst_dwords(name: &str) -> u16 {
+    if name.starts_with("ds_write") {
+        return 0;
+    }
+    if name.contains("wrxchg2") {
+        return if name.ends_with("b64") { 4 } else { 2 };
+    }
+    if name.starts_with("ds_read2") {
+        return if name.ends_with("b64") { 4 } else { 2 };
+    }
+    match name {
+        "ds_read_b64" => return 2,
+        "ds_read_b96" => return 3,
+        "ds_read_b128" => return 4,
+        _ => {}
+    }
+    if name.starts_with("ds_read") {
+        return 1;
+    }
+    if name.contains("_rtn_") {
+        return if name.ends_with("64") { 2 } else { 1 };
+    }
+    4
+}
+
 fn next_mask(hi: u32) -> u32 {
     if hi == 0 { 0 } else { u32::MAX >> hi.leading_zeros() }
 }
@@ -508,6 +598,19 @@ impl Lanes {
         // component ranges from zero through to the size of the workgroup in that dimension minus one"), so a lane that has no thread
         // has no invocation and executes nothing, and every lane that does run has ids in range, whatever mask the program's own
         // writes give EXEC (`s_bfm_b64 exec_lo, 10, 0`, a mask built from SGPRs). Without a launch there is no piece at all.
+        // (A hull pass's v0 and v1 are the front end's patch id and `rel_ids`, not thread ids: it claims none, and the range of the one it
+        // knows: `rel_ids` holds the patch's index in its group in bits 7:0 and the control point in 12:8, so it is below 2^13.)
+        if let Some((reg, max)) = seeds.front_vgpr {
+            if l.live(reg) {
+                l.pieces.push(Piece { reg, mask: Set::full(), lo: 0, hi: max, tz: if max == 0 { 32 } else { 0 } });
+            }
+        }
+        if seeds.hull_user.is_some() {
+            if l.live(1) {
+                l.pieces.push(Piece { reg: 1, mask: Set::full(), lo: 0, hi: 0x1FFF, tz: 0 });
+            }
+            return l;
+        }
         for (k, max) in seeds.tid_max.iter().enumerate() {
             if let (Some(max), true) = (max, l.live(k as u16)) {
                 l.pieces.push(Piece { reg: k as u16, mask: Set::full(), lo: 0, hi: *max, tz: if *max == 0 { 32 } else { 0 } });
@@ -813,11 +916,19 @@ impl Lanes {
 
     /// The range of source operand `i` of `ins` in the lanes of `x`: a VGPR's pieces, or what the scalar side proved.
     fn operand_range(&self, ins: &Inst, i: usize, x: &Set, sr: &[Option<(u32, u32)>; 3]) -> Option<(u32, u32)> {
-        let op = operand_code(ins, i)?;
-        if op >= OP_VGPR0 {
+        let (op, sel) = operand_code_selected(ins, i)?;
+        let range = if op >= OP_VGPR0 {
             self.range_over(op - OP_VGPR0, x)
         } else {
             sr.get(i).copied().flatten()
+        };
+        // A zero-extended byte or word select is below 2^8 or 2^16 whatever the source holds (RDNA2 ISA 13.3.7: SRC0_SEL 0..=5 BYTE_0..WORD_1,
+        // SEXT clear: `operand_code_selected` refuses SEXT); a whole dword (6) of an unknown source stays unknown.
+        match range {
+            Some(r) => Some(select_range(r, sel)),
+            None if sel <= 3 => Some((0, 0xFF)),
+            None if sel <= 5 => Some((0, 0xFFFF)),
+            None => None,
         }
     }
 
@@ -937,7 +1048,7 @@ impl Lanes {
     /// without modifiers, no SDWA or DPP). Every rule is the ISA's operation on the operand intervals; where a result could wrap
     /// past 2^32 nothing is claimed.
     fn alu_range(&self, ins: &Inst, name: &str, x: &Set, sr: &[Option<(u32, u32)>; 3]) -> Option<(u32, u32)> {
-        if operand_code(ins, 0).is_none() || (ins.enc == Enc::Vop2 && operand_code(ins, 1).is_none()) {
+        if operand_code_selected(ins, 0).is_none() || (ins.enc == Enc::Vop2 && operand_code_selected(ins, 1).is_none()) {
             return None;
         }
         if ins.enc == Enc::Vop3 && (ins.vop3_abs() != 0 || ins.vop3_neg() != 0 || ins.vop3_clamp() || ins.vop3_omod() != 0 || ins.vop3_opsel() != 0) {
@@ -1200,7 +1311,13 @@ impl Lanes {
                 }
                 self.valu(ins, name, sr);
             }
-            Enc::Ds => self.drop_regs(ins.vdst(), 4),
+            // (The VGPRs an LDS instruction writes: `ds_dst_dwords`; a write instruction writes none, so a value kept across `ds_write_b128` stays.)
+            Enc::Ds => {
+                let n = ds_dst_dwords(name);
+                if n > 0 {
+                    self.drop_regs(ins.vdst(), n);
+                }
+            }
             Enc::Mubuf | Enc::Mtbuf => {
                 if !name.contains("_store") {
                     // The components named, and the status dword of tfe (MUBUF and MTBUF word 1 bit 23, "TFE [55]").
@@ -1507,7 +1624,8 @@ pub(crate) fn relevant_vgprs(code: &[Inst]) -> Option<Vec<bool>> {
                 _ => 0,
             };
             for i in 0..nsrc {
-                let Some(op) = operand_code(ins, i) else { continue };
+                // A selected byte or word of a source reads that source (RDNA2 ISA 13.3.7: SRC0 [39:32], S0 [55] 0 = VGPR; `operand_range` follows it).
+                let Some(op) = operand_code_selected(ins, i).map(|(op, _)| op) else { continue };
                 if op >= OP_VGPR0 && !live[usize::from(op - OP_VGPR0)] {
                     live[usize::from(op - OP_VGPR0)] = true;
                     grew = true;
@@ -1609,11 +1727,19 @@ mod tests {
     /// The proven extent of `global_load_dword v1, v1, s48 offset:12` after `body` (the words that set up v1 and others): the analysis the lane
     /// facts feed. `body` may make the load's address unknown (None) or known (the bytes it reaches).
     fn reach_after(body: &[u32]) -> Option<u32> {
+        reach_seeded(body, None)
+    }
+
+    /// `reach_after` for a program whose launch seeds are `seeds` (None: the plain analysis).
+    fn reach_seeded(body: &[u32], seeds: Option<&Seeds>) -> Option<u32> {
         let mut words = vec![0xf408_0c00, 0xfa00_0008];
         words.extend_from_slice(body);
         words.extend_from_slice(&[0xdc30_800c, 0x0130_0001, 0xbf81_0000]);
         let code = crate::decode_program(&words).unwrap();
-        let plan = crate::analysis::analyze(&code, 2, 0);
+        let plan = match seeds {
+            None => crate::analysis::analyze(&code, 2, 0),
+            Some(s) => crate::analysis::analyze_seeded(&code, 2, 0, false, s),
+        };
         let g: Vec<_> = plan.resources.iter().filter(|r| r.kind == crate::analysis::ResKind::Global && r.dwords.len() == 2).collect();
         assert_eq!(g.len(), 1, "{:?}", plan.resources);
         g[0].proven_extent
@@ -1643,6 +1769,46 @@ mod tests {
         assert_eq!(reach_after(&[set]), Some(16));
     }
 
+    /// Rows COVVGT-0007, 0008 (the game's hull program reads LDS between the registers it computes): an LDS instruction drops the VGPRs it writes and no
+    /// others (RDNA 2 ISA, DS). With `v1 = 0` known, the global load at `v1` reaches 16 bytes after a write (`ds_write_b128` has no result) and after a read
+    /// whose result registers are v2.. (`ds_read2_b32` v2 writes v2 and v3), and none after a read that writes v1 (`ds_read2_b32` v0 writes v0 and v1,
+    /// `ds_read_b128` v0 writes v0 to v3, `ds_add_rtn_u64` v1 writes v1 and v2). An instruction of a name not listed writes four, as it did.
+    #[test]
+    fn an_lds_instruction_drops_the_registers_it_writes_and_no_others() {
+        let set = vop1("v_mov_b32", 1, 128);
+        let ds = |name: &str, vdst: u32| [0xD800_0000 | tab_op(crate::tables::DS, name) << 18, 10 | vdst << 24];
+        let after = |name: &str, vdst: u32| {
+            let d = ds(name, vdst);
+            reach_after(&[set, d[0], d[1]])
+        };
+        assert_eq!(after("ds_write_b128", 0), Some(16));
+        assert_eq!(after("ds_write2_b32", 0), Some(16));
+        assert_eq!(after("ds_read2_b32", 2), Some(16));
+        assert_eq!(after("ds_read2_b32", 0), None);
+        assert_eq!(after("ds_read_b32", 2), Some(16));
+        assert_eq!(after("ds_read_b32", 1), None);
+        assert_eq!(after("ds_read_b64", 2), Some(16));
+        assert_eq!(after("ds_read_b96", 2), Some(16));
+        assert_eq!(after("ds_read_b128", 2), Some(16));
+        assert_eq!(after("ds_read_b128", 0), None);
+        assert_eq!(after("ds_read2_b64", 2), Some(16));
+        assert_eq!(after("ds_read2_b64", 0), None);
+        assert_eq!(after("ds_add_rtn_u64", 2), Some(16));
+        assert_eq!(after("ds_add_rtn_u64", 1), None);
+        assert_eq!(after("ds_add_rtn_u32", 1), None);
+        assert_eq!(after("ds_wrxchg2_rtn_b64", 2), Some(16));
+        assert_eq!(after("ds_wrxchg2_rtn_b64", 0), None);
+        // (Not listed: four registers, as before.)
+        assert_eq!(after("ds_add_u32", 0), None);
+        for (name, want) in [
+            ("ds_write_b32", 0), ("ds_write_addtid_b32", 0), ("ds_read2_b32", 2), ("ds_read2st64_b32", 2), ("ds_read2_b64", 4), ("ds_read2st64_b64", 4),
+            ("ds_read_b64", 2), ("ds_read_b96", 3), ("ds_read_b128", 4), ("ds_read_u8", 1), ("ds_read_u16_d16_hi", 1), ("ds_read_addtid_b32", 1),
+            ("ds_add_rtn_u32", 1), ("ds_cmpst_rtn_b64", 2), ("ds_wrxchg2_rtn_b32", 2), ("ds_wrxchg2st64_rtn_b64", 4), ("ds_swizzle_b32", 4), ("ds_add_u32", 4),
+        ] {
+            assert_eq!(ds_dst_dwords(name), want, "{name}");
+        }
+    }
+
     /// VOP3 `v_add_u32 v1, 4, v1` (a VOP2 op in the VOP3 encoding: opcode 0x100 + the VOP2 opcode; RDNA 2 ISA 13.3): `w0` flag bits are added.
     fn vop3_add(w0_flags: u32, w1_flags: u32) -> [u32; 2] {
         [0xd500_0000 | (0x100 + tab_op(crate::tables::VOP2, "v_add_u32")) << 16 | 1 | w0_flags, 132 | 257 << 9 | w1_flags]
@@ -1664,16 +1830,78 @@ mod tests {
         assert_eq!(with(vop3_add(0, 1 << 29)), None, "neg of src0");
         assert_eq!(with(vop3_add(0, 1 << 27)), None, "omod");
         assert_eq!(with(vop3_add(1 << 11, 0)), None, "opsel");
-        // v_mov_b32 v1, v2 (v2 = 0) as SDWA with src0_sel WORD_0 (4): a sub-dword select; and as DPP quad_perm identity (dpp_ctrl 0xe4).
+        // v_mov_b32 v1, v2 (v2 = 0) as SDWA with src0_sel WORD_0 (4): a sub-dword select is followed (zero-extended, `select_range`: the word of a value below 2^16 is
+        // the value), so the load reaches 16 bytes; with SEXT (bit 19) the select is sign-extended and not followed; and as DPP quad_perm identity (dpp_ctrl 0xe4).
         let set2 = vop1("v_mov_b32", 2, 128);
         let mov = vop1("v_mov_b32", 1, 0xf9);
         let sdwa = [mov, 2 | 6 << 8 | 4 << 16];
+        let sdwa_sext = [mov, 2 | 6 << 8 | 4 << 16 | 1 << 19];
         let dpp = [vop1("v_mov_b32", 1, 0xfa), 2 | 0xe4 << 8 | 0xf << 24 | 0xf << 28];
-        for w in [sdwa, dpp] {
+        for (w, want) in [(sdwa, Some(16)), (sdwa_sext, None), (dpp, None)] {
             let mut body = vec![set, set2];
             body.extend_from_slice(&w);
-            assert_eq!(reach_after(&body), None, "{w:x?}");
+            assert_eq!(reach_after(&body), want, "{w:x?}");
         }
+        // v_mul_u32_u24 v1, 48, v2 as SDWA with the inline constant 48 as its scalar source (S0, bit 23, with SRC0 = 128 + 48) and the byte 0 of v2 as the
+        // other (SRC1_SEL 0): the scalar side's range of the constant is read through the SDWA dword, so the product of 48 and the byte of 0 is 0.
+        let mul = [tab_op(crate::tables::VOP2, "v_mul_u32_u24") << 25 | 1 << 17 | 2 << 9 | 0xf9, (128 + 48) | 6 << 8 | 6 << 16 | 1 << 23];
+        assert_eq!(reach_after(&[set, set2, mul[0], mul[1]]), Some(16));
+    }
+
+    /// Rows covvgt4td-R2 and R3 (RDNA2 ISA 13.3.7 SDWA: SRC0_SEL [18:16], SRC1_SEL [26:24], 0 to 3 BYTE_0 to BYTE_3, 4 WORD_0, 5 WORD_1, 6 DWORD, 7 reserved;
+    /// SEXT [19] and [27] clear: zero-extended): a selected byte or word of a source is followed with the source's value (0 shifted out of a higher byte) and, of a
+    /// source with no fact, is below 2^8 or 2^16; a dword select of an unknown source and a reserved select give no range; a sign-extended select is not followed.
+    /// Cost: one match per SDWA source in the liveness walk and one compare per selected operand, at plan time.
+    #[test]
+    fn every_sdwa_source_select_is_followed_zero_extended() {
+        let set2 = vop1("v_mov_b32", 2, 128);
+        let mov = vop1("v_mov_b32", 1, 0xf9);
+        // v_mov_b32 v1, v2 with SRC0_SEL `sel`, v2 = 0: the select of 0 is 0 in every select, so the load at v1 reaches 16 bytes.
+        for sel in 0..=7u32 {
+            let want = if sel == 7 { None } else { Some(16) };
+            assert_eq!(reach_after(&[set2, mov, 2 | 6 << 8 | sel << 16]), want, "known 0, sel {sel}");
+            assert_eq!(reach_after(&[set2, mov, 2 | 6 << 8 | sel << 16 | 1 << 19]), None, "known 0, sel {sel} with SEXT");
+        }
+        // v2 holds nothing known (no write): a byte is below 2^8, a word below 2^16; a dword and the reserved select give nothing.
+        for sel in 0..=7u32 {
+            let want = match sel {
+                0..=3 => Some(0xFF + 16),
+                4 | 5 => Some(0xFFFF + 16),
+                _ => None,
+            };
+            assert_eq!(reach_after(&[mov, 2 | 6 << 8 | sel << 16]), want, "unknown, sel {sel}");
+            assert_eq!(reach_after(&[mov, 2 | 6 << 8 | sel << 16 | 1 << 19]), None, "unknown, sel {sel} with SEXT");
+        }
+        // A byte above the value: v2 = 5, BYTE_1 is 0, WORD_0 is 5, BYTE_0 is 5.
+        let set5 = vop1("v_mov_b32", 2, 133);
+        assert_eq!(reach_after(&[set5, mov, 2 | 6 << 8 | 1 << 16]), Some(16));
+        assert_eq!(reach_after(&[set5, mov, 2 | 6 << 8 | 4 << 16]), Some(21));
+        assert_eq!(reach_after(&[set5, mov, 2 | 6 << 8]), Some(21));
+        // VOP2 SRC1_SEL: v_mul_u32_u24 v1, 48, v2 with the byte 0 or the word 0 of the unknown v2: 48 * 255 and 48 * 65535 plus the load's 16 bytes.
+        let mul = |sel1: u32| [tab_op(crate::tables::VOP2, "v_mul_u32_u24") << 25 | 1 << 17 | 2 << 9 | 0xf9, (128 + 48) | 6 << 8 | 6 << 16 | 1 << 23 | sel1 << 24];
+        let m = mul(0);
+        assert_eq!(reach_after(&[m[0], m[1]]), Some(48 * 0xFF + 16));
+        let m = mul(4);
+        assert_eq!(reach_after(&[m[0], m[1]]), Some(48 * 0xFFFF + 16));
+        let m = mul(6);
+        assert_eq!(reach_after(&[m[0], m[1]]), None, "a dword of an unknown register");
+    }
+
+    /// Row covvgt4td-R1: a VGPR the stage's front end fills (`Seeds::front_vgpr`, the evaluation stage's v7, the patch's index in its group) is bounded in
+    /// every lane that runs, and no other register is: `v_lshlrev_b32 v1, 4, v7` reaches 254 * 16 + 16 bytes; the same program with no seed, and v8 with the
+    /// seed on v7, reach nothing. Cost: one piece per analysis, at plan time.
+    #[test]
+    fn a_front_vgpr_seed_bounds_its_register_and_no_other() {
+        let shl = |vsrc1: u32| tab_op(crate::tables::VOP2, "v_lshlrev_b32") << 25 | 1 << 17 | (vsrc1 - 256) << 9 | 132;
+        let seeds = |reg: u16, max: u32| Seeds { front_vgpr: Some((reg, max)), ..Default::default() };
+        assert_eq!(reach_seeded(&[shl(256 + 7)], Some(&seeds(7, 254))), Some(254 * 16 + 16));
+        assert_eq!(reach_seeded(&[shl(256 + 7)], Some(&seeds(7, 0))), Some(16));
+        // Must change nothing: no seed, the plain analysis, and the other register.
+        assert_eq!(reach_seeded(&[shl(256 + 7)], Some(&Seeds::default())), None);
+        assert_eq!(reach_after(&[shl(256 + 7)]), None);
+        assert_eq!(reach_seeded(&[shl(256 + 8)], Some(&seeds(7, 254))), None);
+        // A write replaces the seed: v7 = 3 after the front end's value.
+        assert_eq!(reach_seeded(&[vop1("v_mov_b32", 7, 131), shl(256 + 7)], Some(&seeds(7, 254))), Some(3 * 16 + 16));
     }
 
     /// Row proof-0035: the value range of a VALU result is followed only for the listed integer ops (`alu_range`): `v_add_u32` of 0 and 4 is 4

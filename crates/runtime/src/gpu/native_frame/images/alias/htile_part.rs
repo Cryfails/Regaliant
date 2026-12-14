@@ -145,7 +145,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if e.samples != 1 || e.check_htile_clear(m, t, layers, metaclear::DepthClear { depth, stencil: None }).is_err() {
                 return Err(why::LAYOUT);
             }
-            (e.samples, e.depth_layout.ok_or(why::LAYOUT)?)
+            (e.samples, e.depth_layout.and_then(|layout| layout.depth).ok_or(why::LAYOUT)?)
         };
         let other = std::cell::Cell::new(None::<u32>);
         let format = t.format;
@@ -160,7 +160,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut jobs: Vec<ClearRegion> = Vec::new();
         let (mut clear_tiles, mut plain_tiles) = (0u64, 0u64);
         for layer in layers.0..layers.0 + layers.1 {
-            let Ok(Some((range, _))) = proof.depth.raw_metadata(layer) else { return Err(why::LAYOUT) };
+            let Ok(Some((range, _))) = proof.raw_metadata(layer) else { return Err(why::LAYOUT) };
             match plan_layer((t.width, t.height), samples, layer, range, &runs, &read) {
                 Ok(plan) => {
                     clear_tiles += u64::from(plan.clear_tiles);
@@ -193,6 +193,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // A command wrote the image: its plane bytes are no longer its contents for a later word (`wrote`), and the partners over its
             // plane and words are marked as a whole-range clear marks them.
             self.contents.ledger.attempted.insert((t.base, 0));
+            // The cleared regions are depth; the plane's tiles beside them are not proven untouched, so the row is a stencil row too.
+            self.contents.ledger.note_stencil(t.base, 0);
             self.stand.epoch += 1;
             self.alias_depth_dependencies(t.base, layers, vk::ImageAspectFlags::DEPTH);
             self.alias_write_extent(t.base, Some((0, 0, layers)));

@@ -259,7 +259,7 @@ fn alias07b_a_colour_draw_that_writes_the_uncompressed_word_leaves_the_plane_sta
     // The bind reads it: Mesa HTILE_Z_UNCOMPRESSED, the plane's bytes are the data: both layers lifted, the fill taken.
     let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
     let (mut rec, mut sink) = (NoteRecorder::default(), Sink);
-    s.meta_clear(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, &t, m);
+    s.meta_clear(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, &t, m).unwrap();
     assert!(!layer_unproven(&s, DEPTH, 0) && !layer_unproven(&s, DEPTH, 1), "the plane bytes stand");
     assert_eq!(s.refills.refill.alias3.htile_plain_lifted, 1);
     assert!(s.refills.meta.is_empty());
@@ -278,7 +278,7 @@ fn alias07b_an_image_a_command_wrote_or_a_marked_plane_keeps_the_mark_and_a_word
     ImageStore::disarm_color_words(&mut s);
     let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
     let (mut rec, mut sink) = (NoteRecorder::default(), Sink);
-    s.meta_clear(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, &t, m);
+    s.meta_clear(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, &t, m).unwrap();
     assert!(layer_unproven(&s, DEPTH, 0) && layer_unproven(&s, DEPTH, 1));
     assert_eq!(s.refills.refill.alias3.htile_plain_lifted, 0);
     assert_eq!(s.refills.refill.alias3.htile_other.iter().filter(|o| o.1 != 0).count(), 1, "the uncompressed word of an image no rule can read is counted");
@@ -291,14 +291,14 @@ fn alias07b_an_image_a_command_wrote_or_a_marked_plane_keeps_the_mark_and_a_word
     s.take_from_partner(DEPTH, Marks::Whole);
     assert!(s.aliases.htile_owed.get(&DEPTH).is_none());
     let (mut rec, mut sink) = (NoteRecorder::default(), Sink);
-    s.meta_clear(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, &t, m);
+    s.meta_clear(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, &t, m).unwrap();
     assert!(layer_unproven(&s, DEPTH, 0));
     done(s);
     // A word that is neither the clear word nor the uncompressed word: counted by its value (at most 8 values, the rest one line).
     let (mut s, _, t, m) = htile_store(2);
     s.refills.meta.add(m.base, m.base + m.size.unwrap(), 0x1234_5678);
     let (mut rec, mut sink) = (NoteRecorder::default(), Sink);
-    s.meta_clear(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, &t, m);
+    s.meta_clear(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, &t, m).unwrap();
     assert!(s.refills.refill.line().contains("alias_htile_word_other 0x12345678: 1"), "{}", s.refills.refill.line());
     for w in 0..10u32 {
         s.refills.refill.alias3.note_other_word(0x100 + w);
@@ -532,6 +532,68 @@ fn alias09_no_stencil_plane_changes_nothing() {
     done(s);
 }
 
+#[test]
+fn fixdwb1_stencil_alias_and_buffer_keep_a_newer_four_byte_store() {
+    use super::refill::Arn;
+    use crate::gpu::native_frame::images::alias::stencil_home::StencilSync;
+
+    let (mut s, proof) = store(1, true, false);
+    let layer = proof.stencil.unwrap().layer_range(0).unwrap();
+    let (lo, hi) = (layer.base, layer.base + layer.len);
+    let a = Arn::new(lo, layer.len as usize);
+    s.alias_depth_dependencies_with(DEPTH, (0, 1), vk::ImageAspectFlags::STENCIL, true);
+    let store = GuestRange { base: lo + 8, len: 4 };
+    struct Pending(Option<GuestRange>);
+    impl Arena for Pending {
+        fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { Err(hole::ARENA_GAP) }
+        fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { Err(hole::ARENA_GAP) }
+        fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+        fn gpu_written(&self, _: GuestRange) -> bool { true }
+        fn gpu_pending_write_pieces(&self, _: GuestRange) -> Option<Vec<(u64, u64)>> {
+            self.0.map(|r| vec![(r.base, r.base + r.len)])
+        }
+    }
+    let pending = Pending(Some(store));
+    assert_eq!(s.stencil_aux_refusal(&pending, DEPTH, layer), Some((lo, name::IMAGE_TWO_HOMES)));
+    a.record_device_write(store);
+    ImageStore::memory_written(&mut s, store);
+
+    // Create the colour alias after the stencil and buffer writes, from their two recorded homes.
+    s.surf_insert(lo, rgba32(1, lo));
+    s.link_overlaps(lo);
+    let marks = s.marks_at_creation(lo).expect("the stencil owner reaches the colour alias");
+    assert!(matches!(s.creation_handoff(lo, marks), Marks::Cells(cells) if cells.is_empty()));
+    let windows = vec![(lo, lo + 8), (lo + 12, hi)];
+    let expected = vec![StencilSync { base: DEPTH, layers: vec![(0, Some(windows.clone()))] }];
+    let alias = s.stencil_alias_sync_plan(&a, lo, &[(lo, hi)]).unwrap();
+    assert_eq!(alias, expected);
+    assert_eq!(s.stencil_sync_plan(&a, layer), expected);
+    assert_eq!(s.stencil_sync_plan(&pending, layer), expected);
+    assert_eq!(s.stencil_aux_refusal(&Pending(None), DEPTH, layer), Some((lo, name::IMAGE_TWO_HOMES)));
+    let mut bytes = vec![0; layer.len as usize];
+    let new = [0x11, 0x22, 0x33, 0x44];
+    bytes[8..12].copy_from_slice(&new);
+    // Apply the exact windows the writer sends to the tile kernel and to the recorder.
+    for (start, end) in windows {
+        bytes[(start - lo) as usize..(end - lo) as usize].fill(0xA5);
+        let r = GuestRange { base: start, len: end - start };
+        a.record_device_write(r);
+        s.homes_memory_written(r);
+    }
+    assert_eq!(&bytes[8..12], &new);
+    assert!(bytes[..8].iter().chain(&bytes[12..]).all(|&v| v == 0xA5));
+    assert!(s.stencil_alias_sync_plan(&a, lo, &[(lo, hi)]).unwrap().is_empty());
+    assert_eq!(s.stencil_aux_refusal(&a, DEPTH, layer), None);
+    assert!(s.stencil_sync_plan(&a, layer).is_empty(), "the buffer reader needs no second copy");
+
+    let f = FrameStart { frame: 1, changed: Default::default(), prev: Default::default(), memory: Default::default() };
+    s.begin_write_frame(&f);
+    let next = Arn::new(lo, layer.len as usize);
+    assert_eq!(s.stencil_aux_refusal(&next, DEPTH, layer), None);
+    assert!(s.stencil_sync_plan(&next, layer).is_empty(), "the next arena has no stale copy to export");
+    done(s);
+}
+
 /// Needs a device: `cargo test ... stencil_aspect_round_trip_on_the_device -- --ignored --nocapture`. A 1920x1080 `D32_SFLOAT_S8_UINT` image has a
 /// pattern written to its stencil aspect; `stencil_write_back` writes the aspect to the arena in the plane's guest layout (the arena's bytes are the
 /// pattern run through `tile_mip`, the layout's own tiling); a second image of the same shape is then filled by `stencil_refill` (ALIAS-09b), once from the
@@ -705,7 +767,7 @@ fn alias07b_a_partial_fill_of_uncompressed_words_lifts_the_layers_the_words_alon
     assert!(layer_unproven(&s, DEPTH, 0) && layer_unproven(&s, DEPTH, 1));
     let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
     let (mut rec, mut sink) = (NoteRecorder::default(), Sink);
-    s.meta_clear(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, &t, m);
+    s.meta_clear(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, &t, m).unwrap();
     // No tile names a clear (no Vulkan call), the plane bytes of the tiles it names stand, the rest were never changed: the marks are lifted.
     assert!(!layer_unproven(&s, DEPTH, 0) && !layer_unproven(&s, DEPTH, 1), "{}", s.refills.refill.line());
     assert!(s.refills.meta.is_empty());
@@ -721,7 +783,7 @@ fn alias07b_a_partial_fill_keeps_fill_partial_by_name_when_the_words_alone_do_no
     let (mut s, _, t, m) = htile_store(2);
     s.refills.meta.add(m.base, m.base + 0x40, 0xFFFC_000F);
     let (mut rec, mut sink) = (NoteRecorder::default(), Sink);
-    s.meta_clear(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, &t, m);
+    s.meta_clear(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, &t, m).unwrap();
     assert!(layer_unproven(&s, DEPTH, 0), "fill_partial marks the image");
     assert!(!s.refills.meta.is_empty());
     assert!(s.refills.refill.line().contains("alias_htile_partial_not_owed_by_words: 1"), "{}", s.refills.refill.line());
@@ -805,7 +867,7 @@ fn htile_partial_clear_on_the_device() {
     assert!(layer_unproven(&s, DEPTH, 0));
     let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
     let mut sink = Sink;
-    s.meta_clear(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, &t, m);
+    s.meta_clear(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, &t, m).unwrap();
     assert!(s.refills.refill.alias3.htile_partial_refused.iter().all(|n| *n == 0), "{}", s.refills.refill.line());
     assert!(s.refills.refill.alias3.htile_partial_rects >= 1, "{}", s.refills.refill.line());
     assert!(!layer_unproven(&s, DEPTH, 0) && s.refills.meta.is_empty());
@@ -833,13 +895,15 @@ fn htile_partial_clear_on_the_device() {
 }
 
 /// ALIAS-09b: the sync of one stencil layer of the depth image being served (`Refill::sync_for`) is not refused for meeting that image's own plane;
-/// any other sync of the plane, and a range that reaches past it, still are (the plane is an unserved auxiliary range there).
+/// a lost layer still refuses any other sync and a range that reaches past the plane.
 #[test]
 fn alias09b_the_sync_of_the_served_images_own_stencil_layer_is_not_refused_as_an_unserved_range() {
     let (mut s, proof, _) = stencil_store(2, 1);
     let plane = proof.stencil.unwrap();
     let l0 = plane.layers_range(0, 1).unwrap();
     let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+    assert_eq!(s.guest_sync_refusal_of(&arena, l0), None, "the untouched layer is already in the arena");
+    s.stencil_lose_layers(DEPTH, 0..1);
     assert_eq!(s.guest_sync_refusal_of(&arena, l0), Some(name::IMAGE_GUEST_DEPTH_UNSERVED), "any other sync");
     s.refills.refill.sync_for = Some(DEPTH);
     assert_eq!(s.guest_sync_refusal_of(&arena, l0), None, "the served image's own plane");

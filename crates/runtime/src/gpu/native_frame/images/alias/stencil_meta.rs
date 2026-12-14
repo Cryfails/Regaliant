@@ -32,10 +32,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let run = layers.0..layers.0.saturating_add(layers.1);
         if expanded {
             self.aliases.stencil_expanded.entry(base).or_default().extend(run);
-        } else if let Some(set) = self.aliases.stencil_expanded.get_mut(&base) {
-            for y in run {
-                set.remove(&y);
+        } else {
+            self.stencil_meta_unserve(base);
+            if let Some(set) = self.aliases.stencil_expanded.get_mut(&base) {
+                for y in run {
+                    set.remove(&y);
+                }
             }
+        }
+    }
+
+    /// The copy that gave a tiled stencil plane's bytes to the image (`heldstencil.rs`, `Entry::stencil_served`) held them as the tile words said
+    /// they were; once those words may have changed the copy no longer says what a read of the plane gives, so the stamp is voided. One lookup.
+    fn stencil_meta_unserve(&mut self, base: u64) {
+        // A different image can keep the expansion map nonempty during a plain plane's DB write.
+        if let Some(e) = self.active.surfaces.get_mut(&base)
+            && e.depth_layout.and_then(|d| d.stencil).is_some_and(|s| !s.is_plain())
+        {
+            e.forget_stencil_copy_proof();
         }
     }
 
@@ -89,6 +103,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Some((b, (first..end).collect()))
         }).collect();
         for (b, layers) in met {
+            self.stencil_meta_unserve(b);
             if let Some(set) = self.aliases.stencil_expanded.get_mut(&b) {
                 for y in layers {
                     set.remove(&y);
@@ -99,6 +114,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// The layers `layers` of the depth image at `base` are no longer known expanded (a mark of their cells).
     pub(in crate::gpu::native_frame::images) fn stencil_meta_forget_layers(&mut self, base: u64, layers: impl Iterator<Item = u32>) {
+        self.stencil_meta_unserve(base);
         if let Some(set) = self.aliases.stencil_expanded.get_mut(&base) {
             for y in layers {
                 set.remove(&y);
@@ -110,9 +126,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn stencil_meta_forget(&mut self, base: Option<u64>) {
         match base {
             Some(b) => {
+                self.stencil_meta_unserve(b);
                 self.aliases.stencil_expanded.remove(&b);
             }
-            None => self.aliases.stencil_expanded.clear(),
+            None => {
+                let tracked: Vec<u64> = self.aliases.stencil_expanded.keys().copied().collect();
+                for b in tracked {
+                    self.stencil_meta_unserve(b);
+                }
+                self.aliases.stencil_expanded.clear();
+            }
         }
     }
 }

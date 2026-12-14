@@ -76,6 +76,9 @@ pub(in crate::gpu::native_frame) struct Slot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::gpu::native_frame) struct Proof {
     pub overwrite: Overwrite,
+    /// Separate from whole-cell coverage. The caller must prove the failed
+    /// LOAD is of a fresh, single-cell target before discarding old alpha.
+    pub rgb: bool,
     pub draw: &'static str,
     pub slots: [Option<&'static str>; 8],
 }
@@ -138,19 +141,79 @@ pub(in crate::gpu::native_frame) fn draw_facts<'a>(
     Ok(pixel)
 }
 
+/// The CB_BLEND_RED..ALPHA words (f32 bits) the draw blends with: the state's, and only when the registers hold the same written words.
+fn constants_of(regs: &Regs, state: &EmitState) -> Option<[u32; 4]> {
+    let c = state.blend_constants?;
+    ([0x28414u32, 0x28418, 0x2841C, 0x28420].map(|a| word(regs, a)) == c.map(Some)).then_some(c)
+}
+
+/// Whether channel `chan` (0 to 2 colour, 3 alpha) of one equation (source factor, destination factor, operation) is a function of the source and
+/// the constants and nothing the destination holds (Vulkan, Framebuffer, Blending). The operation is ADD, SUBTRACT or REVERSE_SUBTRACT (MIN and MAX
+/// read the destination whatever the factors are). The destination factor is exactly zero: ZERO, or a constant factor whose written constant is
+/// +-0.0 (CONSTANT_*) or 1.0 (ONE_MINUS_CONSTANT_*); CONSTANT_COLOR is the constant of this channel, CONSTANT_ALPHA the alpha constant. The source
+/// factor reads no destination component (DST_*; SRC_ALPHA_SATURATE is min(A_s, 1 - A_d) for colour and 1 for alpha) and no second source (SRC1_*:
+/// the second export is no fact of this proof).
+fn channel_blind(chan: usize, (fs, fd, op): (vk::BlendFactor, vk::BlendFactor, vk::BlendOp), constants: Option<[u32; 4]>) -> bool {
+    use vk::BlendFactor as B;
+    if !matches!(op, vk::BlendOp::ADD | vk::BlendOp::SUBTRACT | vk::BlendOp::REVERSE_SUBTRACT) {
+        return false;
+    }
+    let (zero, one) = (|bits: u32| bits << 1 == 0, |bits: u32| bits == 1f32.to_bits());
+    let dst_zero = match (fd, constants) {
+        (B::ZERO, _) => true,
+        (B::CONSTANT_COLOR, Some(c)) => zero(c[chan]),
+        (B::ONE_MINUS_CONSTANT_COLOR, Some(c)) => one(c[chan]),
+        (B::CONSTANT_ALPHA, Some(c)) => zero(c[3]),
+        (B::ONE_MINUS_CONSTANT_ALPHA, Some(c)) => one(c[3]),
+        _ => false,
+    };
+    let src_blind = match fs {
+        B::ZERO | B::ONE | B::SRC_COLOR | B::ONE_MINUS_SRC_COLOR | B::SRC_ALPHA | B::ONE_MINUS_SRC_ALPHA
+        | B::CONSTANT_COLOR | B::ONE_MINUS_CONSTANT_COLOR | B::CONSTANT_ALPHA | B::ONE_MINUS_CONSTANT_ALPHA => true,
+        B::SRC_ALPHA_SATURATE => chan == 3,
+        _ => false,
+    };
+    dst_zero && src_blind
+}
+
+/// The blend of slot `i` (CB_BLENDi_CONTROL.ENABLE, bit 30, and the decoded Vulkan equation, which must agree): Ok when the slot does not blend or
+/// every stored channel's equation ignores the destination (`channel_blind`; the alpha equation only where the format stores alpha). The Ok value is
+/// the source channels the factors read beyond the format's own (8: source alpha). A destination factor of zero times a stored value is zero only
+/// where every stored pattern is a finite number: UNORM, SNORM and sRGB. A float slot (a stored NaN or infinity times 0 is NaN) or an unknown
+/// format is no proof. Cost: at most four channel checks and four register compares.
+pub(in crate::gpu::native_frame) fn blend_gate(regs: &Regs, state: &EmitState, i: usize, format: vk::Format) -> Result<u8, &'static str> {
+    use rdna::format::Num;
+    let blend = state.colors[i];
+    let Some(reg) = word(regs, 0x28780 + 4 * i as u32) else { return Err(name::BLEND) };
+    if (reg & (1 << 30) != 0) != blend.enable {
+        return Err(name::BLEND);
+    }
+    if !blend.enable {
+        return Ok(0);
+    }
+    if !crate::gpu::native_frame::images::format_table::color(format).is_some_and(|c| matches!(c.kind, Num::Unorm | Num::Snorm | Num::Srgb)) {
+        return Err(name::BLEND);
+    }
+    let (req, constants) = (reads::format_channels(format), constants_of(regs, state));
+    let mut source_alpha = false;
+    for chan in (0..4usize).filter(|c| req >> c & 1 != 0) {
+        let eq = if chan == 3 { blend.alpha } else { blend.color };
+        if !channel_blind(chan, eq, constants) {
+            return Err(name::BLEND);
+        }
+        source_alpha |= matches!(eq.0, vk::BlendFactor::SRC_ALPHA | vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
+    }
+    Ok(if source_alpha { 8 } else { 0 })
+}
+
 /// The facts of one colour slot (11 to 15 of the plan).
 pub(in crate::gpu::native_frame) fn slot_facts(
     regs: &Regs, state: &EmitState, sel: ColorSelect, pixel: &Pixel, slot: Slot, feedback: bool,
 ) -> Result<(), &'static str> {
     let i = slot.index;
     let blend = state.colors[i];
-    // CB_BLENDi_CONTROL.ENABLE (bit 30). Every enabled equation reads the destination or can: Vulkan (Render Pass, Load
-    // Operations) makes "any ... blending operation which sources these poison values" poison, so ONE/ZERO/ADD is no proof.
-    // The register is read as well as the decoded state: a decode that dropped the blend of a format is not a proof.
-    let blend_reg = word(regs, 0x28780 + 4 * i as u32);
-    if blend.enable || blend_reg.is_none_or(|w| w & (1 << 30) != 0) {
-        return Err(name::BLEND);
-    }
+    // CB_BLENDi_CONTROL.ENABLE and the decoded blend (`blend_gate`): off, or an equation whose result ignores the destination.
+    let extra = blend_gate(regs, state, i, slot.format)?;
     // Every channel of the format must be selected (CB_TARGET_MASK & CB_SHADER_MASK, the export format, the program's MRT mask)
     // and enabled in the Vulkan write mask: a masked channel keeps its old value.
     let req = reads::format_channels(slot.format);
@@ -159,7 +222,9 @@ pub(in crate::gpu::native_frame) fn slot_facts(
     }
     // The program exports every needed channel: SPI_SHADER_COL_FORMAT's nibble (SPI_SHADER_EX_FORMAT) against the EXP's EN bits.
     let col_format = ((sel.col_format >> (4 * i)) & 0xF) as u8;
-    if !pixel.covers_color(i, col_format, sel.mask(i), req) {
+    // A source alpha factor reads the program's alpha export even where the format stores none: it must be exported and enabled too.
+    let need = req | extra;
+    if extra != 0 && sel.mask(i) & need != need || !pixel.covers_color(i, col_format, sel.mask(i), need) {
         return Err(name::EXPORT);
     }
     // Vulkan Synchronization, Feedback Loops: the slot's image is also a texture or storage image of the instance.
@@ -189,7 +254,7 @@ pub(in crate::gpu::native_frame) fn prove(
     d: &Draw<'_>, slots: &[Slot], feedback: impl Fn(vk::Image) -> bool,
     cover: impl FnOnce() -> Result<reads::Rect, &'static str>,
 ) -> Proof {
-    let none = |draw| Proof { overwrite: Overwrite::NONE, draw, slots: [None; 8] };
+    let none = |draw| Proof { overwrite: Overwrite::NONE, rgb: false, draw, slots: [None; 8] };
     if slots.is_empty() {
         return none(name::PROVED);
     }
@@ -210,11 +275,28 @@ pub(in crate::gpu::native_frame) fn prove(
     if !overwrite.holds(d.needed) {
         return none(name::AREA);
     }
-    let mut out = Proof { overwrite, draw: name::PROVED, slots: [None; 8] };
+    let mut out = Proof { overwrite, rgb: false, draw: name::PROVED, slots: [None; 8] };
     for &slot in slots {
         match slot_facts(d.regs, d.state, d.sel, pixel, slot, feedback(slot.image)) {
             Ok(()) => out.overwrite.slots |= 1 << slot.index,
-            Err(e) => out.slots[slot.index] = Some(e),
+            Err(e) => {
+                out.slots[slot.index] = Some(e);
+                // WRITE_MASK comes after the blend checks. Repeat the later
+                // export and feedback tests for exactly RGB in identity order.
+                if e == name::WRITE_MASK && slots.len() == 1 && slot.index == 0
+                    && slot.format == vk::Format::R16G16B16A16_SFLOAT
+                    && d.tgt.colors[0].is_some_and(|t| t.swz == 0 && t.mip == 0 && !t.volume
+                        && t.slices == (0, 0) && t.format == slot.format
+                        && d.needed == (0, 0, t.width, t.height))
+                    && d.tgt.depth.is_none() && d.tgt.raster.samples == 1
+                    && d.sel.mask(0) == 7 && d.state.colors[0].write_mask.as_raw() == 7
+                    && pixel.covers_color(0, (d.sel.col_format & 15) as u8, 7, 7)
+                    && blend_gate(d.regs, d.state, 0, slot.format) == Ok(0)
+                    && !feedback(slot.image)
+                {
+                    out.rgb = true;
+                }
+            }
         }
     }
     out
@@ -264,7 +346,7 @@ mod tests {
 
     fn depth_target() -> crate::gpu::native_frame::targets::DepthTarget {
         crate::gpu::native_frame::targets::DepthTarget {
-            base: 0x20_0000, stencil_base: 0x30_0000, width: 64, height: 64, format: vk::Format::D32_SFLOAT_S8_UINT,
+            base: 0x20_0000, stencil_base: 0x30_0000, width: 64, height: 64, format: vk::Format::D32_SFLOAT_S8_UINT, guest: vk::Format::D32_SFLOAT_S8_UINT,
             has_depth: true, has_stencil: true, slices: (0, 0), mip: 0, sw_modes: [0; 2], htile: None,
         }
     }
@@ -321,6 +403,33 @@ mod tests {
     }
 
     #[test]
+    fn rgb_proof_is_not_whole_cover_and_requires_full_geometry_and_export() {
+        let mut r = Rig::new(RGBA16F);
+        assert!(!r.run().rgb);
+        set(&mut r.regs, 0x2823C, 7);
+        set(&mut r.regs, 0x28714, 4);
+        r.pixel = Some(StageCover::Pixel(Ok(Pixel::default().test_export(0, true, 15))));
+        r.state.colors[0].write_mask = vk::ColorComponentFlags::from_raw(7);
+        let proof = r.run();
+        assert!(proof.rgb);
+        assert!(!proof.overwrite.has(0));
+        r.feedback = true;
+        assert!(!r.run().rgb);
+        r.feedback = false;
+        r.state.colors[0].enable = true;
+        assert!(!r.run().rgb);
+        r.state.colors[0].enable = false;
+        r.needed = (0, 0, 63, 64);
+        assert!(!r.run().rgb);
+        r.needed = AREA;
+        r.cover = Ok((1, 0, 64, 64));
+        assert!(!r.run().rgb);
+        r.cover = Ok(FULL);
+        r.pixel = Some(StageCover::Pixel(Ok(Pixel::default().test_export(0, true, 3))));
+        assert!(!r.run().rgb);
+    }
+
+    #[test]
     fn row_01_blend_enable_off_passes_every_enabled_equation_fails() {
         use vk::{BlendFactor as F, BlendOp as O};
         let mut r = Rig::new(RGBA16F);
@@ -334,6 +443,8 @@ mod tests {
             r.state.colors[0].enable = true;
             r.state.colors[0].color = eq;
             r.state.colors[0].alpha = eq;
+            // RGBA16F stores floats: a stored NaN or infinity times a zero factor is not zero, so no equation is a proof there.
+            set(&mut r.regs, 0x28780, 1 << 30);
             assert_eq!(r.why(), Some(name::BLEND), "{eq:?}");
         }
         // The decoded state says off but CB_BLEND0_CONTROL.ENABLE (bit 30) is set: not a proof.
@@ -342,6 +453,65 @@ mod tests {
         assert_eq!(r.why(), Some(name::BLEND));
         set(&mut r.regs, 0x28780, !(1 << 30));
         assert_eq!(r.why(), None);
+    }
+
+    #[test]
+    fn row_01b_a_blend_that_ignores_the_destination_overwrites_a_finite_format() {
+        use vk::{BlendFactor as F, BlendOp as O};
+        const RGBA8: vk::Format = vk::Format::R8G8B8A8_UNORM;
+        const RG8: vk::Format = vk::Format::R8G8_UNORM;
+        let one = 1f32.to_bits();
+        let keep = (F::ONE, F::ZERO, O::ADD);
+        let rig = |format: vk::Format, color: (F, F, O), alpha: (F, F, O), constants: Option<[u32; 4]>| {
+            let mut r = Rig::new(format);
+            set(&mut r.regs, 0x28780, 1 << 30);
+            r.state.colors[0].enable = true;
+            r.state.colors[0].color = color;
+            r.state.colors[0].alpha = alpha;
+            r.state.blend_constants = constants;
+            for (a, w) in [0x28414u32, 0x28418, 0x2841C, 0x28420].into_iter().zip(constants.unwrap_or([0; 4])) {
+                set(&mut r.regs, a, w);
+            }
+            r
+        };
+        // True positives: a zero destination factor, a source factor that reads no destination, on a format whose stored patterns are all finite.
+        for format in [RGBA8, vk::Format::R8G8B8A8_SRGB, vk::Format::R8G8B8A8_SNORM] {
+            for op in [O::ADD, O::SUBTRACT, O::REVERSE_SUBTRACT] {
+                assert_eq!(rig(format, (F::ONE, F::ZERO, op), (F::ONE, F::ZERO, op), None).why(), None, "{format:?} {op:?}");
+            }
+            assert_eq!(rig(format, (F::SRC_ALPHA, F::ZERO, O::ADD), (F::SRC_ALPHA_SATURATE, F::ZERO, O::ADD), None).why(), None);
+            assert_eq!(rig(format, (F::ONE, F::CONSTANT_COLOR, O::ADD), (F::ONE, F::CONSTANT_ALPHA, O::ADD), Some([0, 0x8000_0000, 0, 0])).why(), None);
+            assert_eq!(rig(format, (F::ONE, F::ONE_MINUS_CONSTANT_COLOR, O::ADD), (F::ONE, F::ONE_MINUS_CONSTANT_ALPHA, O::ADD), Some([one; 4])).why(), None);
+        }
+        // A format without alpha: the alpha equation is not evaluated, and a source alpha factor needs the alpha export the format does not store.
+        assert_eq!(rig(RG8, keep, (F::DST_ALPHA, F::DST_ALPHA, O::MAX), None).why(), None);
+        let mut r = rig(RG8, (F::SRC_ALPHA, F::ZERO, O::ADD), keep, None);
+        assert_eq!(r.why(), None);
+        r.pixel = Some(StageCover::Pixel(Ok(Pixel::default().test_export(0, false, 3))));
+        assert_eq!(r.why(), Some(name::EXPORT));
+        // True negatives: a destination term, MIN and MAX, a factor that reads the destination or the second source, a channel only the alpha equation reads.
+        for (color, alpha) in [
+            ((F::ONE, F::ONE, O::ADD), keep), ((F::ONE, F::ZERO, O::MIN), keep), ((F::ONE, F::ZERO, O::MAX), keep),
+            ((F::DST_COLOR, F::ZERO, O::ADD), keep), ((F::ONE_MINUS_DST_ALPHA, F::ZERO, O::ADD), keep),
+            ((F::SRC_ALPHA_SATURATE, F::ZERO, O::ADD), keep), ((F::SRC1_COLOR, F::ZERO, O::ADD), keep),
+            ((F::SRC_ALPHA, F::ONE_MINUS_SRC_ALPHA, O::ADD), (F::SRC_ALPHA, F::ONE_MINUS_SRC_ALPHA, O::ADD)),
+            (keep, (F::ONE, F::ONE, O::ADD)), (keep, (F::ONE, F::ZERO, O::MAX)), (keep, (F::DST_ALPHA, F::ZERO, O::ADD)),
+            ((F::ONE, F::SRC_COLOR, O::ADD), keep),
+        ] {
+            assert_eq!(rig(RGBA8, color, alpha, None).why(), Some(name::BLEND), "{color:?} {alpha:?}");
+        }
+        // A float slot is no proof whatever the equation.
+        assert_eq!(rig(RGBA16F, keep, keep, None).why(), Some(name::BLEND));
+        // A constant factor is zero only for a written constant that makes it so, in every stored channel.
+        for (fd, constants) in [(F::CONSTANT_COLOR, Some([0, 0, one, 0])), (F::CONSTANT_ALPHA, Some([0, 0, 0, one])),
+            (F::ONE_MINUS_CONSTANT_COLOR, Some([one, one, 0, one])), (F::CONSTANT_COLOR, None), (F::CONSTANT_COLOR, Some([0, 0, 0, 0x3F00_0000]))] {
+            assert_eq!(rig(RGBA8, (F::ONE, fd, O::ADD), (F::ONE, fd, O::ADD), constants).why(), Some(name::BLEND), "{fd:?} {constants:?}");
+        }
+        // The state's constants must equal the written registers.
+        let mut r = rig(RGBA8, (F::ONE, F::CONSTANT_COLOR, O::ADD), (F::ONE, F::CONSTANT_ALPHA, O::ADD), Some([0; 4]));
+        assert_eq!(r.why(), None);
+        set(&mut r.regs, 0x28414, one);
+        assert_eq!(r.why(), Some(name::BLEND));
     }
 
     #[test]

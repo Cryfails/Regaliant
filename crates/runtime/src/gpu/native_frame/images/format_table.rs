@@ -206,6 +206,7 @@ colors! {
         A1B5G5R5_UNORM_PACK16_KHR, Unorm, Plain, 2, 4;
         A1R5G5B5_UNORM_PACK16, Unorm, Plain, 2, 4;
         R5G5B5A1_UNORM_PACK16, Unorm, Plain, 2, 4;
+        R4G4_UNORM_PACK8, Unorm, Plain, 1, 2;
         BC1_RGB_UNORM_BLOCK, Unorm, Bc1Rgb, 8, 3;
         BC1_RGB_SRGB_BLOCK, Srgb, Bc1Rgb, 8, 3;
     }
@@ -525,6 +526,38 @@ pub(crate) fn depth_target(zfmt: u32, stencil: bool) -> Result<vk::Format, &'sta
     }
 }
 
+/// `depth_target` as the native engine reads it: DB_Z_INFO.FORMAT 2 (Z_24) is mapped too, with stencil as D24_UNORM_S8_UINT and (covdbz3) alone as
+/// `X8_D24_UNORM_PACK32`, so every depth-bearing pair of the 2 bit field maps (the element, size and device check are `target_depth_bytes` and
+/// `depth_formats::held`). The sealed branch `draw.depth.bind_format.unmapped_depth` is therefore unreachable by a bound surface (the only pair it
+/// served, Z_24 alone, maps, and (0, no stencil) is unbound and never asked); it is closed by the branch proof
+/// `covdbz3_depth_only_unmapped_unreachable` (images/depth_format_proof.rs), named in `catalogue/retired.tsv` as a comment. `depth_target` keeps the
+/// old table's meaning (the old direct path reads it and must not change); the native frame asks this one.
+///
+/// Z_24 (covdbz2, owner G391: no text under the coverage sources states the element, so the best evidence is named here). AMD's RDNA2 ISA
+/// lists no depth-buffer element; Mesa `ac_descriptors.c` (`ac_init_gfx9_ds_surface`) writes Z_24 through the same fields as the others and
+/// addrlib sizes a depth element by bytes (4 for Z_24). The element is taken as one 32-bit word with the unorm depth in bits 23:0 and bits
+/// 31:24 unused, which is Vulkan `X8_D24_UNORM_PACK32` ("24 unsigned normalized bits in the depth component and, optionally, 8 bits that are
+/// unused", Formats) and the depth aspect copy format of `D24_UNORM_S8_UINT` (Copies, Table 1: the depth aspect copies as
+/// `X8_D24_UNORM_PACK32`). Mesa `u_format` Z24X8_UNORM is the same word (24-bit unorm, then 8 unused bits).
+pub(crate) fn depth_target_pc(zfmt: u32, stencil: bool) -> Result<vk::Format, &'static str> {
+    use vk::Format as F;
+    match (zfmt, stencil) {
+        // Z_24 with stencil maps to the combined format; Z_24 alone (covdbz3) maps to the 32-bit word with 24 unorm depth bits.
+        (2, true) => Ok(F::D24_UNORM_S8_UINT),
+        (2, false) => Ok(F::X8_D24_UNORM_PACK32),
+        _ => depth_target(zfmt, stencil),
+    }
+}
+
+/// The bytes of a depth texel of a target's guest layout: `guest_depth_bytes`, and 4 for the two Z_24 formats (see `depth_target_pc`).
+/// A target's layout only: the guest transfer sites (`guest_depth_bytes`) keep a 24-bit packing unserved.
+pub(crate) fn target_depth_bytes(format: vk::Format) -> Option<u32> {
+    match format {
+        vk::Format::X8_D24_UNORM_PACK32 | vk::Format::D24_UNORM_S8_UINT => Some(4),
+        _ => guest_depth_bytes(format),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct DepthStencil {
     depth: Option<Depth>,
@@ -647,7 +680,7 @@ pub(crate) fn snapshot_plane(format: vk::Format) -> Option<(vk::ImageAspectFlags
         | F::A4B4G4R4_UNORM_PACK16 | F::R4G4B4A4_UNORM_PACK16 | F::A1B5G5R5_UNORM_PACK16_KHR
         | F::A4R4G4B4_UNORM_PACK16 | F::B4G4R4A4_UNORM_PACK16 | F::R5G6B5_UNORM_PACK16 | F::B5G5R5A1_UNORM_PACK16
         | F::A2R10G10B10_SNORM_PACK32 | F::A2R10G10B10_SINT_PACK32
-        | F::A1R5G5B5_UNORM_PACK16 | F::R5G5B5A1_UNORM_PACK16 | F::A8B8G8R8_UNORM_PACK32
+        | F::A1R5G5B5_UNORM_PACK16 | F::R5G5B5A1_UNORM_PACK16 | F::R4G4_UNORM_PACK8 | F::A8B8G8R8_UNORM_PACK32
         | F::A8B8G8R8_SRGB_PACK32 => None,
         _ => color(format).filter(|c| !c.compressed()).map(|c| (A::COLOR, c.block.bytes)),
     }

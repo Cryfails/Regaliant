@@ -797,3 +797,305 @@ fn s3_zero_draw_price_is_unavailable() {
     assert!(line.contains("draws=0"));
     assert!(line.contains("ns_per_draw=unavailable us_per_flip=unavailable largest_thread_us=unavailable threads=0"));
 }
+
+pub(super) type Events = std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>;
+
+/// The recording queue's claimer as the tests drive it: it records what it was asked and answers as configured.
+#[derive(Default)]
+pub(super) struct FakeClaims {
+    /// `look` reports that a claim records a barrier.
+    pub barrier: bool,
+    /// The layout every claim leaves its image in, when not the requested one.
+    pub leave: Option<vk::ImageLayout>,
+    /// The claim with this ordinal (0 based) is refused.
+    pub deny_at: Option<usize>,
+    pub looked: Vec<ImageRequest>,
+    pub claimed: Vec<ImageRequest>,
+    pub committed: Vec<ImageClaim>,
+    pub released: Vec<ImageClaim>,
+    pub events: Events,
+}
+
+impl ImageClaims for FakeClaims {
+    fn look(&mut self, request: ImageRequest) -> Result<bool, NotOwned> {
+        self.looked.push(request);
+        Ok(self.barrier)
+    }
+    fn claim(&mut self, request: ImageRequest) -> Result<ImageClaim, NotOwned> {
+        if self.deny_at == Some(self.claimed.len()) {
+            return Err(NotOwned::reason("image_other_queue_uncovered"));
+        }
+        self.claimed.push(request);
+        self.events.borrow_mut().push("claim");
+        Ok(ImageClaim { request, layout: self.leave.unwrap_or(request.layout), ticket: self.claimed.len() as u64 })
+    }
+    fn commit(&mut self, claim: ImageClaim) {
+        self.events.borrow_mut().push("commit");
+        self.committed.push(claim);
+    }
+    fn release(&mut self, claim: ImageClaim) {
+        self.events.borrow_mut().push("release");
+        self.released.push(claim);
+    }
+}
+
+/// A `VecSink` that accepts image descriptors, can end a rendering and logs its order against the claimer's.
+struct ImageSink {
+    inner: VecSink,
+    events: Events,
+    can_end: bool,
+    descriptor_images: usize,
+}
+
+impl ImageSink {
+    fn new(events: &Events, can_end: bool) -> Self {
+        Self { inner: VecSink::new(), events: events.clone(), can_end, descriptor_images: 0 }
+    }
+}
+
+impl Sink for ImageSink {
+    fn open_rendering(&self) -> Option<Rendering> { self.inner.open_rendering() }
+    fn end_rendering(&mut self) -> bool {
+        if !self.can_end {
+            return false;
+        }
+        self.events.borrow_mut().push("end_rendering");
+        self.inner.rendering = None;
+        true
+    }
+    fn room(&self, ops: usize, words: usize) -> Result<(), NotOwned> { self.inner.room(ops, words) }
+    fn begin_rendering(&mut self, rendering: Rendering) {
+        self.events.borrow_mut().push("begin");
+        self.inner.begin_rendering(rendering);
+    }
+    fn bind(&mut self, shaders: GraphicsShaders) { self.inner.bind(shaders) }
+    fn state(&mut self, command: Command) { self.inner.state(command) }
+    fn descriptors(&mut self, _: vk::PipelineLayout, descriptors: &[Descriptor], _: Uploaded) {
+        self.events.borrow_mut().push("descriptors");
+        self.descriptor_images += descriptors.iter().filter(|d| matches!(d, Descriptor::Image(..))).count();
+        self.inner.push(Op::Descriptors);
+    }
+    fn push_bases(&mut self, layout: vk::PipelineLayout, bases: [u32; 2]) { self.inner.push_bases(layout, bases) }
+    fn index(&mut self, index: IndexBinding) { self.inner.index(index) }
+    fn draw(&mut self, draw: Draw) { self.inner.draw(draw) }
+    fn invalidate_graphics_binds(&mut self) { self.inner.invalidate_graphics_binds() }
+}
+
+fn sampled(raw: u64) -> ResolvedView {
+    ResolvedView { handle: vk::ImageView::from_raw(raw), layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }
+}
+
+/// A prepared run that binds the SGPR block and samples `views`, as the walk's lowering would have prepared it.
+fn image_run(views: &[ResolvedView]) -> PreparedRun {
+    let mut descriptors = Descriptors::new();
+    descriptors.push(Descriptor::Sgpr(0, SgprBlock::STORAGE), 64).unwrap();
+    for (i, view) in views.iter().enumerate() {
+        descriptors.push(Descriptor::Image(2 + i as u32, *view), 64).unwrap();
+    }
+    let shaders = GraphicsShaders { vertex: vk::ShaderEXT::from_raw(0x1000), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() };
+    let index = IndexBinding { buffer: vk::Buffer::from_raw(12), offset: 32, format: vk::IndexType::UINT16 };
+    PreparedRun::new(shaders, vk::PipelineLayout::from_raw(101), descriptors, [0, 0], true, index)
+}
+
+/// The fixture's walk selected through the real path, its prepared runs then replaced by `runs`.
+fn selected_with(f: &Fixture, scratch: &mut Scratch, runs: Vec<PreparedRun>) -> Selected {
+    let selected = select(&f.walk(), &resolved_defaults(), WINDOW, Mode::CardRead, CAPS, &STORE, &Resources, None,
+        scratch, &mut Price::new(false), &mut None).unwrap();
+    scratch.prepared.clear();
+    scratch.prepared.extend(runs);
+    selected
+}
+
+struct ClaimRig {
+    f: Fixture,
+    events: Events,
+    sink: ImageSink,
+    claims: FakeClaims,
+    upload: TestUpload,
+    scratch: Scratch,
+    counts: ThreadCounts,
+}
+
+impl ClaimRig {
+    fn new(can_end: bool) -> Self {
+        let events = Events::default();
+        Self {
+            f: Fixture::new(2),
+            sink: ImageSink::new(&events, can_end),
+            claims: FakeClaims { events: events.clone(), ..Default::default() },
+            events,
+            upload: TestUpload::new(200),
+            scratch: Scratch::new(),
+            counts: ThreadCounts::default(),
+        }
+    }
+
+    fn selected(&mut self, runs: Vec<PreparedRun>) -> Selected {
+        selected_with(&self.f, &mut self.scratch, runs)
+    }
+
+    fn record(&mut self, selected: Selected) -> Outcome {
+        record_prepared_claimed(&self.f.walk(), selected, WINDOW, Mode::CardRead, CAPS, &mut self.sink, &mut self.claims,
+            &mut self.scratch, &mut self.upload, &mut self.counts, Price::new(false))
+    }
+
+    fn log(&self) -> Vec<&'static str> { self.events.borrow().clone() }
+
+    /// Nothing was claimed, recorded or staged.
+    fn assert_untouched(&self) {
+        assert!(self.claims.claimed.is_empty() && self.claims.committed.is_empty() && self.claims.released.is_empty());
+        assert!(self.sink.inner.ops.is_empty() && self.upload.stage_calls == 0);
+        assert!(self.scratch.pins.is_empty());
+    }
+}
+
+fn refused(reason: &'static str) -> Outcome { Outcome::NotOwned(NotOwned::reason(reason)) }
+
+#[test]
+fn claimed_images_are_pinned_before_the_first_descriptor_and_committed_after_the_draws() {
+    let mut rig = ClaimRig::new(true);
+    let view = sampled(0x7777_0001);
+    let selected = rig.selected(vec![image_run(&[view])]);
+    assert_eq!(rig.record(selected), Outcome::Owned);
+    // The sampled view first, in the layout its descriptor names, then the walk's depth attachment.
+    let sampled_use = ImageRequest { view: view.handle, layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, role: ImageRole::Sampled };
+    assert_eq!(rig.claims.looked, rig.claims.claimed);
+    assert_eq!(rig.claims.claimed[0], sampled_use);
+    assert_eq!(rig.claims.claimed.len(), 2);
+    assert_eq!(rig.claims.claimed[1].role, ImageRole::DepthStencilAttachment);
+    assert_eq!(rig.claims.claimed[1].layout, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    // Claims, then the rendering, then the descriptors that name the image, then the commit.
+    let log = rig.log();
+    let first = |name| log.iter().position(|e| *e == name).unwrap();
+    let last_claim = log.iter().rposition(|e| *e == "claim").unwrap();
+    assert!(last_claim < first("begin") && first("begin") < first("descriptors") && first("descriptors") < first("commit"), "{log:?}");
+    assert_eq!(rig.sink.descriptor_images, 1);
+    assert_eq!((rig.claims.committed.len(), rig.claims.released.len()), (2, 0));
+    assert!(rig.claims.committed.iter().all(|claim| claim.layout == claim.request.layout));
+    assert!(rig.scratch.pins.is_empty());
+}
+
+#[test]
+fn a_walk_that_samples_an_image_is_refused_where_nothing_claims_it() {
+    // The unclaimed entry.
+    let mut f = ClaimRig::new(true);
+    let selected = f.selected(vec![image_run(&[sampled(0x7777_0001)])]);
+    let mut sink = VecSink::new();
+    let outcome = record_prepared(&f.f.walk(), selected, WINDOW, Mode::CardRead, CAPS, &mut sink, &mut f.scratch,
+        &mut f.upload, &mut f.counts, Price::new(false));
+    assert_eq!(outcome, refused("image_claim_missing"));
+    assert!(sink.ops.is_empty() && f.upload.stage_calls == 0);
+    // The claimed entry with a claimer that has none.
+    let selected = f.selected(vec![image_run(&[sampled(0x7777_0001)])]);
+    let outcome = record_prepared_claimed(&f.f.walk(), selected, WINDOW, Mode::CardRead, CAPS, &mut f.sink, &mut NoClaims,
+        &mut f.scratch, &mut f.upload, &mut f.counts, Price::new(false));
+    assert_eq!(outcome, refused("image_claim_missing"));
+    f.assert_untouched();
+    // Control: the same walk with no image in it records through the unclaimed entry.
+    let selected = select(&f.f.walk(), &resolved_defaults(), WINDOW, Mode::CardRead, CAPS, &STORE, &Resources, None,
+        &mut f.scratch, &mut Price::new(false), &mut None).unwrap();
+    let outcome = record_prepared(&f.f.walk(), selected, WINDOW, Mode::CardRead, CAPS, &mut sink, &mut f.scratch,
+        &mut f.upload, &mut f.counts, Price::new(false));
+    assert_eq!(outcome, Outcome::Owned);
+    assert!(!sink.ops.is_empty());
+}
+
+#[test]
+fn a_claim_that_leaves_another_layout_than_the_descriptor_names_records_nothing() {
+    let mut rig = ClaimRig::new(true);
+    rig.claims.leave = Some(vk::ImageLayout::GENERAL);
+    let selected = rig.selected(vec![image_run(&[sampled(0x7777_0001)])]);
+    assert_eq!(rig.record(selected), refused("image_layout_mismatch"));
+    // The mismatched grant is given back, and nothing was recorded or staged.
+    assert_eq!((rig.claims.claimed.len(), rig.claims.released.len(), rig.claims.committed.len()), (1, 1, 0));
+    assert!(rig.sink.inner.ops.is_empty() && rig.upload.stage_calls == 0 && rig.scratch.pins.is_empty());
+}
+
+#[test]
+fn a_refused_later_claim_gives_back_the_earlier_ones() {
+    let mut rig = ClaimRig::new(true);
+    rig.claims.deny_at = Some(1);
+    let selected = rig.selected(vec![image_run(&[sampled(0x7777_0001)])]);
+    assert_eq!(rig.record(selected), refused("image_other_queue_uncovered"));
+    assert_eq!((rig.claims.claimed.len(), rig.claims.released.len(), rig.claims.committed.len()), (1, 1, 0));
+    assert!(rig.sink.inner.ops.is_empty() && rig.upload.stage_calls == 0 && rig.scratch.pins.is_empty());
+    // Control: the same walk with no claim refused records and commits both.
+    let mut control = ClaimRig::new(true);
+    let selected = control.selected(vec![image_run(&[sampled(0x7777_0001)])]);
+    assert_eq!(control.record(selected), Outcome::Owned);
+    assert_eq!((control.claims.released.len(), control.claims.committed.len()), (0, 2));
+}
+
+#[test]
+fn a_refused_upload_gives_back_every_claim() {
+    let mut rig = ClaimRig::new(true);
+    rig.upload.refusal = Some(NotOwned::reason("defer_capacity"));
+    let selected = rig.selected(vec![image_run(&[sampled(0x7777_0001)])]);
+    assert_eq!(rig.record(selected), refused("defer_capacity"));
+    assert_eq!((rig.claims.claimed.len(), rig.claims.released.len(), rig.claims.committed.len()), (2, 2, 0));
+    assert!(rig.sink.inner.ops.is_empty() && rig.scratch.pins.is_empty());
+}
+
+#[test]
+fn a_barrier_inside_an_open_rendering_ends_it_first_and_the_walk_begins_again() {
+    // No barrier needed: the open rendering is kept, and the walk only draws into it.
+    let mut kept = ClaimRig::new(true);
+    let selected = kept.selected(vec![image_run(&[sampled(0x7777_0001)])]);
+    kept.sink.inner.rendering = Some(selected.rendering);
+    assert_eq!(kept.record(selected), Outcome::Owned);
+    assert!(!kept.log().iter().any(|e| *e == "end_rendering" || *e == "begin"), "{:?}", kept.log());
+
+    // A barrier: the rendering ends before the first claim, the claims record outside it, the walk begins its own.
+    let mut moved = ClaimRig::new(true);
+    moved.claims.barrier = true;
+    let selected = moved.selected(vec![image_run(&[sampled(0x7777_0001)])]);
+    moved.sink.inner.rendering = Some(selected.rendering);
+    assert_eq!(moved.record(selected), Outcome::Owned);
+    let log = moved.log();
+    let at = |name| log.iter().position(|e| *e == name).unwrap();
+    assert!(at("end_rendering") < at("claim") && at("claim") < at("begin") && at("begin") < at("descriptors"), "{log:?}");
+
+    // A sink that cannot end the rendering refuses the walk before anything is claimed.
+    let mut stuck = ClaimRig::new(false);
+    stuck.claims.barrier = true;
+    let selected = stuck.selected(vec![image_run(&[sampled(0x7777_0001)])]);
+    stuck.sink.inner.rendering = Some(selected.rendering);
+    stuck.sink.inner.ops.clear();
+    assert_eq!(stuck.record(selected), refused("image_transition_in_rendering"));
+    stuck.assert_untouched();
+
+    // The walk could not begin again with other load/store operations: refused, still open.
+    let mut cleared = ClaimRig::new(true);
+    cleared.claims.barrier = true;
+    let mut selected = cleared.selected(vec![image_run(&[sampled(0x7777_0001)])]);
+    selected.rendering.load_store.load = vk::AttachmentLoadOp::CLEAR;
+    cleared.sink.inner.rendering = Some(selected.rendering);
+    assert_eq!(cleared.record(selected), refused("pass.attachments.load_store"));
+    cleared.assert_untouched();
+    assert!(cleared.sink.inner.rendering.is_some() && !cleared.log().contains(&"end_rendering"));
+}
+
+#[test]
+fn one_view_in_two_layouts_or_too_many_views_are_refused_before_any_claim() {
+    let mut rig = ClaimRig::new(true);
+    let reading = sampled(0x7777_0001);
+    let writing = ResolvedView { layout: vk::ImageLayout::GENERAL, ..reading };
+    let selected = rig.selected(vec![image_run(&[reading, writing])]);
+    assert_eq!(rig.record(selected), refused("image_layout_conflict"));
+    assert!(rig.claims.looked.is_empty());
+    rig.assert_untouched();
+    // The same view named twice in one layout is one claim.
+    let selected = rig.selected(vec![image_run(&[reading, reading])]);
+    assert_eq!(rig.record(selected), Outcome::Owned);
+    assert_eq!(rig.claims.claimed.len(), 2, "the view once, and the depth attachment");
+
+    let mut full = ClaimRig::new(true);
+    let runs = (0..3u64).map(|run| {
+        let views: Vec<_> = (0..30u64).map(|i| sampled(0x7000_0000 + run * 100 + i)).collect();
+        image_run(&views)
+    }).collect();
+    let selected = full.selected(runs);
+    assert_eq!(full.record(selected), refused("image_claim_capacity"));
+    assert!(full.claims.looked.is_empty());
+    full.assert_untouched();
+}

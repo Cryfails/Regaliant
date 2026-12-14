@@ -987,6 +987,14 @@ mod observe_tests {
     use super::*;
 
     #[test]
+    fn native_depth_wait_overrides_the_legacy_diagnostic() {
+        assert_eq!(depth_fixes(true, false), (true, false));
+        assert_eq!(depth_fixes(true, true), (true, false));
+        assert_eq!(depth_fixes(false, false), (true, false));
+        assert_eq!(depth_fixes(false, true), (false, true));
+    }
+
+    #[test]
     fn disabled_observer_does_not_suppress_the_legacy_callback() {
         static NATIVE: AtomicU64 = AtomicU64::new(0);
         static LEGACY: AtomicU64 = AtomicU64::new(0);
@@ -1481,7 +1489,8 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     let rejected = usize::from(native.as_ref().is_some_and(Result::is_err));
     install_title_then_native(p, |p| apply_title_fixes(p, ranges, &FIXES, observe_boot, native_boot, stop_on_failure),
         native.map(|result| move |p: &mut crate::patch::Patcher| match result {
-            Ok(plan) => install_native_pass(p, ranges, plan, stop_on_failure),
+            // The native shadow reads the title's calls through the reader sites, so its boot installs them too.
+            Ok(plan) => install_native_pass(p, ranges, plan, stop_on_failure || crate::gpu::native_pass::shadow_requested()),
             Err((rva, reason)) => crate::gpu::native_pass::reject_site(rva, reason),
         }), rejected);
     crate::gpu::native_pass::memory::reserve(false, || 0);
@@ -1528,21 +1537,30 @@ fn title_fix_failure(stop_on_failure: bool, message: std::fmt::Arguments<'_>) {
     }
 }
 
+fn depth_fixes(native_frame: bool, diagnostic: bool) -> (bool, bool) {
+    (native_frame || !diagnostic, !native_frame && diagnostic)
+}
+
 fn apply_title_fixes(
     p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], table: &[Fix],
     observe_boot: bool, native_boot: bool, stop_on_failure: bool,
 ) -> (usize, usize) {
     let mut sites = Vec::new();
+    let depth_diagnostic = std::env::var_os("DS_CULLREAD_DIAG").is_some();
+    let (depth_wait, legacy_depth_diagnostic) = depth_fixes(crate::gpu::native_frame::selected(), depth_diagnostic);
+    if depth_diagnostic && !legacy_depth_diagnostic {
+        crate::info!("cullread_diag_needs_old_core: using the native depth wait");
+    }
     // The version table and its startup predicates determine the expected
     // entries before any fingerprint check can fail or any patch can run.
     let mut planned = Vec::new();
     for (i, f) in table.iter().enumerate() {
         let (observe, legacy, site) = match &f.change {
             Change::ObserveDepth { at } => {
-                let legacy = selected(f.only_with);
-                let site = observe_boot.then(|| native_site(p, f, *at, legacy));
-                (observe_boot && legacy, legacy, site)
+                let site = observe_boot.then(|| native_site(p, f, *at, depth_wait));
+                (observe_boot && depth_wait, depth_wait, site)
             }
+            Change::Hook { .. } if f.only_with == Some("DS_CULLREAD_DIAG") => (false, legacy_depth_diagnostic, None),
             Change::Observe { at, legacy, .. } | Change::ObserveShared { at, legacy, .. } => {
                 let observe = observe_boot && selected(f.only_with);
                 let legacy = legacy.as_ref().is_some_and(|h| selected(h.only_with));

@@ -151,7 +151,7 @@ pub(in crate::gpu::native_frame::images) fn entry(base: u64, layout: NativeLayou
     let depth = vkformat::is_depth_stencil(format);
     let (width, height) = (layout.mips[0].texel_w, layout.mips[0].texel_h);
     let desc = SurfaceDesc { sw_mode: layout.sw, width, height, levels, slices: layers, format: layout_format(1 << layout.elem_log2).unwrap(), linear_pitch: None };
-    let depth_layout = depth.then(|| DepthLayout { depth: depth_layout::PlaneLayout::from_native(base, desc, &layout, 1), stencil: None });
+    let depth_layout = depth.then(|| DepthLayout { depth: Some(depth_layout::PlaneLayout::from_native(base, desc, &layout, 1)), stencil: None, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact });
     Entry {
         cube_ok: false,
         sparse: None,
@@ -194,6 +194,8 @@ pub(in crate::gpu::native_frame::images) fn entry(base: u64, layout: NativeLayou
         stencil_hole: false,
         stencil_fill: None,
         stencil_absorbed: false,
+        carried: Vec::new(),
+        stencil_served: None,
         stencil_tiled: false,
         stencil_sw_mode: 0,
         depth_layout,
@@ -300,7 +302,7 @@ pub(super) fn wifimg_fence_refill_combines_versions_and_alias_proof_without_muta
             s.contents.ledger.unprove_cell(&(BASE, 0, 0));
             let r = GuestRange { base: BASE, len: hi - lo };
             let mut e = crate::gpu::native_frame::issue::allwhy::Evidence::default();
-            s.observe_guest_sync_with::<true>(&arena, r, &mut e);
+            s.observe_guest_sync_with::<true>(&arena, r, &mut e, Some(guestsync::RefillSync { target: BASE, alias_only: false }));
         }
         s.active.surfaces.clear();
     }
@@ -364,6 +366,61 @@ fn a_write_over_part_of_a_cell_has_the_images_own_newer_bytes_synced_first() {
     assert_eq!(q.sync.len(), 1, "an older buffer write is no reason to leave the image's bytes out of the sync");
     done(s);
     done(t);
+}
+
+#[test]
+fn alias_refill_checks_only_the_sources_it_uses() {
+    let (mut s, arena) = rgba(BASE);
+    let (source_base, source_end) = span(&s, BASE, 1, 0);
+    let (other_base, layer_end) = span(&s, BASE, 0, 0);
+    assert!(source_base < source_end && source_end <= other_base);
+    let caps = TransferCaps::default();
+    let mut insert = |base| {
+        let mut e = entry(base, layout_of(27, 56, 128, 128, 1, 1), vk::Format::R8G8B8A8_UNORM, Made::Texture, 1, 1);
+        e.saved_gpu = true;
+        let size = e.slice.unwrap();
+        s.surf_insert(base, e);
+        size
+    };
+    let size = insert(source_base);
+    assert!(source_base + size <= source_end && other_base + insert(other_base) <= layer_end);
+    s.contents.ledger.record_levels(BASE, 0, 2, (0, 1));
+    s.contents.ledger.initialize_cell((source_base, 0, 0));
+    s.alias_owe(source_base, BASE, &[(source_base, source_base + size)], [(1, 0)].into());
+    let layer = range(BASE, layer_end);
+    // A raw reader still needs all overlapping sources.
+    assert_eq!(s.guest_sync_refusal_of(&arena, layer), Some(hole::IMAGE_CONTENTS_UNPROVEN));
+    let refill = guestsync::RefillSync { target: BASE, alias_only: true };
+    assert!(s.guest_sync_owed_for(&arena, layer, Some(refill)));
+    let planned = plan(&s, &arena, BASE, (1, 1), (0, 1), caps).unwrap().unwrap();
+    assert_eq!(planned.sync, [layer]);
+    assert_eq!(planned.cells.iter().map(|c| (c.level, c.layer)).collect::<Vec<_>>(), [(1, 0)]);
+
+    // A true source still needs proof, and the first refusal is captured only during a dump.
+    s.contents.ledger.unprove_cell(&(source_base, 0, 0));
+    let refused = |s: &NativeImages| plan(s, &arena, BASE, (1, 1), (0, 1), caps).unwrap_err();
+    assert_eq!(refused(&s), hole::IMAGE_CONTENTS_UNPROVEN);
+    assert!(s.contents.ledger.checks.borrow().is_empty());
+    s.log_writers();
+    assert_eq!(refused(&s), hole::IMAGE_CONTENTS_UNPROVEN);
+    assert_eq!(refused(&s), hole::IMAGE_CONTENTS_UNPROVEN);
+    {
+        let rows = s.contents.ledger.checks.borrow();
+        let lines = &rows[&BASE];
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert!(line.contains(&format!("source={source_base:#x} layer=0")));
+        assert!(line.contains(&format!("{source_base:#x}..{:#x}->{source_base:#x}", source_base + size)));
+        assert!(line.contains("L0:Some((\"image_contents_unproven\", 0, false))"));
+    }
+    let mut evidence = crate::gpu::native_frame::issue::allwhy::Evidence::default();
+    assert_eq!(s.observe_guest_sync_with::<true>(&arena, layer, &mut evidence, Some(refill)), Some(hole::IMAGE_CONTENTS_UNPROVEN));
+
+    // A mixed refill still checks other overlapping candidates.
+    s.contents.ledger.initialize_cell((source_base, 0, 0));
+    s.refills.refill.stale.get_mut(&BASE).unwrap().alias_only.remove(&(1, 0));
+    assert_eq!(refused(&s), hole::IMAGE_CONTENTS_UNPROVEN);
+    done(s);
 }
 
 #[test]
@@ -961,6 +1018,9 @@ fn view_of(base: u64, levels: (u32, u32), layers: (u32, u32), aspect: vk::ImageA
 #[test]
 fn a_write_over_a_stencil_plane_makes_a_use_of_the_plane_owe_the_resolve_again_until_it_is_asked() {
     let (mut s, a) = depth_with_plane();
+    // A draw wrote the image (a row of the ledger): the plane is the image's, not the arena's (a plane nothing wrote is served, fixlive6c).
+    s.contents.ledger.attempted.insert((BASE, 0));
+    s.contents.ledger.stencil.insert((BASE, 0));
     let (mut sink, mut rec) = (Sink, NoteRecorder::default());
     let use_of = texture_use(plane_t(), false);
     assert!(!s.refill_owed(&use_of), "nothing is marked");
@@ -1014,6 +1074,9 @@ fn a_store_that_holds_no_stencil_plane_marks_none_and_a_write_elsewhere_changes_
 #[test]
 fn a_stencil_plane_a_slot_views_is_refused_by_name_before_any_command_unless_the_image_holds_what_was_written() {
     let (mut s, a) = depth_with_plane();
+    // A draw wrote the image (a row of the ledger): the plane is the image's, not the arena's (a plane nothing wrote is served, fixlive6c).
+    s.contents.ledger.attempted.insert((BASE, 0));
+    s.contents.ledger.stencil.insert((BASE, 0));
     let (mut sink, mut rec) = (Sink, NoteRecorder::default());
     let stencil = view_of(BASE, (0, 1), (0, 1), vk::ImageAspectFlags::STENCIL);
     // Not marked: nothing is asked of the plane.
@@ -1116,7 +1179,7 @@ fn stencil_fill_checks_the_recording_family_for_every_sample_count() {
     for samples in [1, 2, 4, 8] {
         let t = TargetSpec {
             base: BASE, format: vk::Format::D32_SFLOAT_S8_UINT, width: 64, height: 64, layers: 1, slice: 0, slice_count: 1,
-            sw_mode: 24, compressed: true, stencil: true, stencil_base: PLANE, stencil_tiled: false, stencil_sw_mode: 24, samples, mip: 0, levels: 1, form: ColorForm::Plain,
+            sw_mode: 24, compressed: true, stencil: true, stencil_base: PLANE, stencil_tiled: false, stencil_sw_mode: 24, samples, mip: 0, levels: 1, form: ColorForm::Plain, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact,
         };
         let mut regs = Regs::new();
         set(&mut regs, 0x28014, (0x80_0000 >> 8) as u32);
@@ -1367,6 +1430,39 @@ fn a_write_over_a_compressed_surface_whose_cells_the_layout_does_not_give_marks_
     // The metadata is named before the layout is asked for: the layout's own name does not hide it.
     assert_eq!(plan(&s, &a, BASE, (0, 2), (0, 2), TransferCaps::default()).err(), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
     done(s);
+}
+
+#[test]
+fn a_skipped_writer_after_a_buffer_write_ends_the_arena_debt_of_its_colour_cells() {
+    // pm11gi-meta77 L2378..L2383: a fill over a DCC image's data, then its own storage writer skipped (q40#418): the reader q40#434 was
+    // refused `image_guest_bytes_compressed`, naming the bytes, not the writer. On a plain surface the same refill was planned and
+    // `refill_served` cleared the refused row: the reader got the bytes from before the skipped writer.
+    for dcc in [false, true] {
+        let (mut s, a) = if dcc { compressed(false) } else { rgba(BASE) };
+        s.refills.transfer_caps = Some(TransferCaps::default());
+        let ((lo, hi), (lo1, hi1)) = (span(&s, BASE, 1, 0), span(&s, BASE, 1, 1));
+        write(&mut s, &a, lo, hi);
+        write(&mut s, &a, lo1, hi1);
+        assert_eq!(marked(&s, BASE), vec![(1, 0), (1, 1)], "dcc {dcc}");
+        ImageStore::refused_write_levels(&mut s, BASE, 1, 1, (0, 1));
+        // The refused row names the read of layer 0; the arena owes it nothing. Layer 1, which the writer did not reach, stays owed.
+        assert_eq!(marked(&s, BASE), vec![(1, 1)], "dcc {dcc}");
+        assert!(s.contents.ledger.refused.contains(&(BASE, 1, 0)));
+        assert!(matches!(plan(&s, &a, BASE, (1, 1), (0, 1), TransferCaps::default()), Ok(None)), "dcc {dcc}");
+        let owed = plan(&s, &a, BASE, (1, 1), (1, 1), TransferCaps::default());
+        if dcc { assert_eq!(owed.err(), Some(name::IMAGE_GUEST_BYTES_COMPRESSED)); } else { assert!(matches!(owed, Ok(Some(_)))); }
+        // A buffer write after the skipped writer is newer than it: owed again, as any write over the cell.
+        write(&mut s, &a, lo, hi);
+        assert_eq!(marked(&s, BASE), vec![(1, 0), (1, 1)], "dcc {dcc}");
+        done(s);
+    }
+    // A depth plane keeps its debt (its raw reads and stencil rows are the plane rules').
+    let (mut t, b) = compressed(true);
+    let (lo, hi) = span(&t, BASE, 1, 0);
+    write(&mut t, &b, lo, hi);
+    ImageStore::refused_write_levels(&mut t, BASE, 1, 1, (0, 1));
+    assert_eq!(marked(&t, BASE), vec![(1, 0)]);
+    done(t);
 }
 
 #[test]

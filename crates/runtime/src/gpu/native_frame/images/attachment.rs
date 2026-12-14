@@ -233,8 +233,11 @@ fn holes_with<const MARK: bool, D: ImageDiagnostics>(
         admit_attachment_layers(&mut Evaluation::off(), first, count, e.layers)
     };
     let Some(end) = end else { return unproven() };
-    if !load_gate!(AttachmentGate::Identity(e, surface, level), Some(base))
-        || !load_gate!(AttachmentGate::Extent(extent), Some(base))
+    // The surface's extent is asked before it is compared with the image: `identity_matches` compares against `mip_extent`, which never yields a zero
+    // axis (Vulkan "Conventional Images": `max(floor(extent / 2^level), 1)`, covcb2t2m 579668a13), so a zero extent would be named by the identity gate and
+    // the nonzero gate could never be seen to refuse. Both gates refuse by the same hole, so the verdict of a draw is the one it was.
+    if !load_gate!(AttachmentGate::Extent(extent), Some(base))
+        || !load_gate!(AttachmentGate::Identity(e, surface, level), Some(base))
         || !load_gate!(AttachmentGate::Shape(e), Some(base))
         || !load_gate!(AttachmentGate::Aspect(e, surface), Some(base))
     {
@@ -281,13 +284,35 @@ fn holes_with<const MARK: bool, D: ImageDiagnostics>(
         } else {
             let cell = (base, level, layer);
             let ledger = &images.contents.ledger;
-            let Some(reason) = cell_contents::<MARK, _>(ledger, cell, rect, extent, created, e.incomplete, part, shadow.as_deref_mut()) else { continue };
+            // A sparse cell's cover is the binds the store has applied: while a map change of the image waits, it may name unbound blocks.
+            let contents = cell_contents::<MARK, _>(ledger, cell, rect, extent, created, e.incomplete, part, shadow.as_deref_mut())
+                .or_else(|| images.sparse_map_pending(e).then_some(hole::IMAGE_CONTENTS_UNPROVEN));
+            let Some(reason) = contents else {
+                if !MARK && images.retirement.live_retire { trace_prior_store(ledger, cell, rect, "covered", &|| sparse_backing(images, e, cell, rect, extent)); }
+                continue;
+            };
             if MARK && reason == "color_attachment_store_pending" && let Some(visit) = &mut shadow {
                 what_if_completed_store(ledger, cell, rect, extent, created, e.incomplete, part, visit);
             }
             reason
         };
         if MARK { continue; }
+        if images.retirement.live_retire {
+            let ledger = &images.contents.ledger;
+            let cell = (base, level, layer);
+            if rect == (0, 0, extent.0, extent.1) && super::alias_probe::first_load_target() == Some(surface.base) {
+                super::alias_probe::capture_first_load_cell(ledger, cell, rect, reason);
+            }
+            trace_prior_store(ledger, cell, rect, reason, &|| sparse_backing(images, e, cell, rect, extent));
+        }
+        static REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if images.retirement.live_retire && crate::gpu::native_frame::draw::attachment_probe(base, &REPORTS) {
+            let ledger = &images.contents.ledger;
+            let cell = (base, level, layer);
+            crate::info!("NFRAME LIVE attachment_probe query cmd={} cell={cell:x?} rect={rect:?} reason={reason} format={:?} sparse={} span={:x?} created={created} incomplete={} pending={:?} dropped={} refused={} cover={:?}",
+                crate::gpu::native_frame::compute::cmd_name(ledger.cmd), e.format, e.sparse.is_some(), e.cell_span(level, layer),
+                e.incomplete, e.pending, ledger.dropped.contains(&cell), ledger.refused.contains(&cell), ledger.cover.get(&cell));
+        }
         let prior = holes.len();
         if reason == hole::READ_BEFORE_WRITE || reason == "color_attachment_store_pending" || owed {
             holes.push(make(reason, layer));
@@ -308,6 +333,38 @@ fn holes_with<const MARK: bool, D: ImageDiagnostics>(
         }
     }
     holes
+}
+
+/// The backing of the load rectangle of a sparse cell now (`sparse::opening`): None for a dense image, Some(None) when every block under it is bound.
+fn sparse_backing<D: ImageDiagnostics>(images: &NativeImages<D>, e: &Entry, (_, level, layer): (u64, u32, u32), rect: CoverRect, extent: (u32, u32)) -> Option<Option<&'static str>> {
+    e.sparse.map(|_| images.sparse_opening_unbacked(e, level, layer, rect, extent))
+}
+
+/// A query may be a preferred-area probe. Only the display trace names the final refusal.
+fn trace_prior_store<D: ImageDiagnostics>(ledger: &Ledger<D>, cell: (u64, u32, u32), rect: CoverRect, reason: &str, sparse: &dyn Fn() -> Option<Option<&'static str>>) {
+    use std::sync::{OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}};
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static COVERED: AtomicUsize = AtomicUsize::new(0);
+    static MISSING: AtomicUsize = AtomicUsize::new(0);
+    if !*ENABLED.get_or_init(|| std::env::var("DS_LIVE_PRESENT_TRACE").as_deref() == Ok("1")) { return; }
+    let counter = if reason == "covered" { &COVERED } else { &MISSING };
+    if counter.load(Relaxed) >= 96 { return; }
+    let prior = ledger.last_color_store(cell);
+    let (opening, whole, rgb) = match prior {
+        Some(super::ColorStore::Raster { end, .. }) => {
+            let read = end.opening_reads.iter().find(|r| (r.surface.base, r.level, r.layers.0) == cell);
+            let opening = read.map(|_| end.opening_area);
+            let whole = read.is_some_and(|r| end.opening_area == (0, 0, r.surface.extent.width, r.surface.extent.height));
+            (opening, whole, end.rgb_image.is_some())
+        }
+        _ => (None, false, false),
+    };
+    if reason == "covered" && opening.is_none() { return; }
+    if prior.is_none() && !ledger.recorded.contains(&cell) && !ledger.dropped.contains(&cell) { return; }
+    if counter.fetch_add(1, Relaxed) >= 96 { return; }
+    let writer = prior.and_then(super::ColorStore::at).map(|a| crate::gpu::native_frame::compute::cmd_name(a.cmd()));
+    crate::info!("NFRAME LIVE load_probe cell={cell:x?} rect={rect:?} reason={reason} writer={writer:?} opening_whole={whole} rgb_only={rgb} cover={:?} recorded={} dropped={} refused={} opening_rect={opening:?} sparse_backing={:?}",
+        ledger.cover.get(&cell), ledger.recorded.contains(&cell), ledger.dropped.contains(&cell), ledger.refused.contains(&cell), sparse());
 }
 
 /// A cover belongs to the retained image. The next capture can invalidate it through a changed

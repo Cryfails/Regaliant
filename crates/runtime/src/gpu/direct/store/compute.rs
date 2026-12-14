@@ -864,6 +864,22 @@ impl ComputeProgram {
         ComputeRegs::read(&self.cs.header)
     }
 
+    /// The normalized header starts at the object's size field and includes SHADER_SIZE.
+    /// The object may have padding. A saved registration covers only the decoded instructions.
+    fn module_bytes(&self, wave64: bool) -> u32 {
+        let Some(header) = self.cs.header.get(..8) else { return 0 };
+        let size = u32::from_le_bytes(header[..4].try_into().unwrap());
+        let code = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        let bytes = (self.cs.code.len() * 4) as u32;
+        if !self.from_registers && (0x60..=64 * 1024).contains(&size) && (bytes..=256 * 1024).contains(&code)
+            && wave64 == (self.modifier & (1 << 15) == 0) && self.cs.code.last().is_some_and(|&w| rdna::native_end_word(w))
+        {
+            bytes
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn wave64(&self) -> Result<bool, String> {
         Ok(self.cs.key_spec()?.wave64)
     }
@@ -1015,7 +1031,11 @@ impl ComputeProgram {
     }
 
     pub(crate) fn read(path: &Path) -> Result<Self, String> {
-        Self::decode(&read_limited(path, MAX_PROGRAM_BYTES).map_err(|e| e.to_string())?)
+        Self::decode(&Self::read_bytes(path)?)
+    }
+
+    pub(super) fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
+        read_limited(path, MAX_PROGRAM_BYTES).map_err(|e| e.to_string())
     }
 }
 
@@ -1099,19 +1119,21 @@ pub(crate) mod contract {
     pub use crate::gpu::native_frame::compute::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeSpec, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, ResSlot};
 }
 
-use crate::gpu::native_frame::compute::ComputeLookup;
+use crate::gpu::native_frame::compute::{ComputeLookup, ReplayKey, reguse};
 use contract::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, ResSlot};
 
 /// What the store knows of one stored compute program, without a device.
 #[derive(Clone, Debug)]
 pub(crate) struct Facts {
     pub program_id: u64,
+    /// Decoded code size of a full object eligible for a saved module lookup, zero otherwise.
+    module_bytes: u32,
     /// COMPUTE_PGM_RSRC1 of the header: the float mode the program was translated for (`CsProgram::rsrc1`).
     pub rsrc1: u32,
     /// The program's highest named VGPR plus one, made once from the stored code when the program is added (`CsProgram::vgprs`).
     pub vgprs: Result<rdna::vgprs::Extent, &'static str>,
     /// What the program's code does with PRIV, FWD_PROGRESS, SCRATCH_EN and SHARED_VGPR_CNT (`CsProgram::uses`), scanned once at insert.
-    pub uses: Result<crate::gpu::native_frame::compute::reguse::Uses, &'static str>,
+    pub uses: Result<reguse::Uses, &'static str>,
     pub rsrc2: u32,
     pub local_size: [u32; 3],
     pub bindings: Vec<CsBinding>,
@@ -1206,14 +1228,29 @@ impl ComputeIndex {
 
     /// Adds a stored program. A program the lowering would refuse is not added by the caller.
     pub(crate) fn insert(&mut self, program: &ComputeProgram, resources: &[Resource]) -> Result<(), String> {
+        self.insert_prepared(Self::prepare(program, resources, program.id())?);
+        Ok(())
+    }
+
+    /// Independent per record. The trusted loader already checked the program id before loading the object.
+    pub(super) fn prepare(program: &ComputeProgram, resources: &[Resource], program_id: u64) -> Result<(ComputeId, Facts), String> {
         let regs = program.regs().map_err(|e| e.to_string())?;
         let spec = program.cs.key_spec()?;
         let cs = std::num::NonZeroU64::new(program.cs.code_hash).ok_or("zero content hash")?;
+        let (vgprs, uses) = match rdna::decode_program(&program.cs.code) {
+            Ok(insts) => (
+                rdna::vgprs::vgpr_extent_bounded(&insts).map_err(|r| r.name),
+                Ok(reguse::uses_of(&insts, regs.rsrc2)),
+            ),
+            // Keep the distinct refusal names of the two word scans.
+            Err(_) => (Err("vgpr_decode_failed"), Err("program_use_decode_failed")),
+        };
         let facts = Facts {
-            program_id: program.id(),
+            program_id,
+            module_bytes: program.module_bytes(spec.wave64),
             rsrc1: regs.rsrc1,
-            vgprs: rdna::vgprs::vgpr_extent_bounded_words(&program.cs.code).map_err(|r| r.name),
-            uses: crate::gpu::native_frame::compute::reguse::uses_of_words(&program.cs.code, regs.rsrc2),
+            vgprs,
+            uses,
             rsrc2: regs.rsrc2,
             local_size: spec.cs_local_size,
             bindings: resources.iter().map(|r| CsBinding { res: r.res, kind: r.kind, writes: r.writes }).collect(),
@@ -1231,11 +1268,14 @@ impl ComputeIndex {
             partial_tail: spec.partial_tail,
         };
         let id = ComputeId { cs, spec: contract::ComputeSpec { wave64: spec.wave64 } };
+        Ok((id, facts))
+    }
+
+    pub(super) fn insert_prepared(&mut self, (id, facts): (ComputeId, Facts)) {
         let entry = self.by_id.entry(id).or_default();
         if !entry.iter().any(|f| f.program_id == facts.program_id) {
             entry.push(facts);
         }
-        Ok(())
     }
 
     /// The stored program of `id` and its facts: the program that reads its buffers through descriptors (a dyn_buffers variant
@@ -1374,6 +1414,25 @@ impl ComputeIndex {
 
     pub(crate) fn len(&self) -> usize {
         self.by_id.values().map(Vec::len).sum()
+    }
+
+    /// A save can lack an executable's detached shader object. Admit its code only where
+    /// one wave and one complete installed translation are possible. Identical translations
+    /// with different packet modifiers count once, as in the ordinary lookup.
+    pub(crate) fn replay_keys(&self) -> Vec<ReplayKey> {
+        let mut keys: Vec<_> = self.from_registers().into_iter().map(ReplayKey::Registers).collect();
+        for (id, forms) in &self.by_id {
+            let other_wave = ComputeId { cs: id.cs, spec: contract::ComputeSpec { wave64: !id.spec.wave64 } };
+            let Some(first) = forms.first() else { continue };
+            if first.module_bytes == 0 || self.by_id.contains_key(&other_wave)
+                || !self.objects.contains_key(&first.program_id) || !self.slots.contains_key(&first.program_id)
+                || !forms[1..].iter().all(|f| f.module_bytes == first.module_bytes && first.same_program(f))
+            {
+                continue;
+            }
+            keys.push(ReplayKey::ReadOnlyModule { hash: id.cs.get(), bytes: first.module_bytes as usize });
+        }
+        keys
     }
 
     /// The registered content hashes of the stored programs built from dispatch registers (no shader object).
@@ -1694,6 +1753,55 @@ mod tests {
     use crate::gpu::native_frame::compute::{num_class, refusal as consumer};
     use rdna::translate::{ImageDim, NumClass};
 
+    /// Check the very same per-save records the replay opens, including retranslation
+    /// failures otherwise counted only in the census. Read-only and opt-in.
+    #[test]
+    #[ignore = "requires DS_CHECK_ENTRIES and DS_CHECK_MANIFEST from a prepared native store"]
+    fn prepared_compute_records_match_the_replay_translation() {
+        crate::gpu::native_pass::direct::device::enable_tool();
+        crate::gpu::vk::init().expect("Vulkan tool device");
+        let entries = PathBuf::from(std::env::var_os("DS_CHECK_ENTRIES").expect("entries"));
+        let manifest = PathBuf::from(std::env::var_os("DS_CHECK_MANIFEST").expect("manifest"));
+        let text = std::fs::read_to_string(manifest).unwrap();
+        let mut ids = std::collections::BTreeSet::new();
+        for key in text.lines().filter_map(|s| s.strip_prefix("c ")) {
+            assert!(ids.insert(u64::from_str_radix(key, 16).unwrap()));
+        }
+        assert!(!ids.is_empty());
+        let paths = ids.iter().map(|id| entries.join(format!("{id:016x}")).join(format!("{id:016x}.a7cp"))).collect();
+        let (loaded, census, _) = load_programs_timed(paths, 8).unwrap();
+        let present: std::collections::BTreeSet<_> = loaded.iter().map(|l| l.program.id()).collect();
+        eprintln!("PREPARED listed={} loaded={} refusals={:?} examples={:?}", ids.len(), present.len(), census.refused, census.examples);
+        for id in ids.difference(&present).take(16) {
+            let path = entries.join(format!("{id:016x}")).join(format!("{id:016x}.a7cp"));
+            let program = match ComputeProgram::read(&path) {
+                Ok(p) => p,
+                Err(e) => { eprintln!("RELOAD {id:016x} read={e}"); continue; }
+            };
+            let cap = ComputeCapture {
+                header: program.cs.header.clone(), code: program.cs.code.clone(), code_hash: program.cs.code_hash,
+                modifier: program.modifier, from_registers: program.from_registers,
+            };
+            let spec = program.cs.key_spec().unwrap();
+            match lower_with(&cap, spec.wave64, Some(&spec.resources), spec.bindless, spec.addresses, true) {
+                Err(r) => eprintln!("RELOAD {id:016x} lowering={r}"),
+                Ok(l) => {
+                    let p = &l.program;
+                    eprintln!("RELOAD {id:016x} new={:016x} code={:016x} spec_diff={} spv_diff={} write_diff={} layout_diff={} cs_equal={} old_spv={:016x} new_spv={:016x}",
+                        p.id(), cap.code_hash, program.cs.spec != p.cs.spec, program.cs.spirv_hash != p.cs.spirv_hash,
+                        program.cs.write_bits != p.cs.write_bits, program.bindings != p.bindings, program.cs == p.cs,
+                        program.cs.spirv_hash, p.cs.spirv_hash);
+                    if program.cs.spec != p.cs.spec {
+                        let a = program.cs.spec.split_whitespace();
+                        let b = p.cs.spec.split_whitespace();
+                        eprintln!("SPEC_DIFF {:?}", a.zip(b).enumerate().filter(|(_, (a,b))| a != b).take(5).collect::<Vec<_>>());
+                    }
+                }
+            }
+        }
+        assert!(ids == present && census.refused.is_empty(), "prepared compute records lost on reload");
+    }
+
     /// A compute header: 0x1e fixed bytes (stage 0, no CX pairs, `pairs` SH pairs), then the SH pairs.
     pub(super) fn header(pairs: &[(u32, u32)]) -> Vec<u8> {
         let mut bytes = vec![0u8; 0x1e];
@@ -1980,6 +2088,46 @@ mod tests {
         // An M0-relative access is bounded by the allocation, its bases are named (`Spec::vgprs`).
         let relative = facts_of(0x402c_017f, &[movrels, END]);
         assert_eq!(relative.vgprs, Ok(rdna::vgprs::Extent { fixed: 8, relative: true }));
+    }
+
+    #[test]
+    fn compute_index_instruction_facts_match_the_independent_word_scans() {
+        use rdna::vgprs::Extent;
+
+        const MOV: u32 = 0x7e00_0000 | 9 << 17 | 1 << 9 | (256 + 2); // v_mov_b32 v9, v2
+        const MOVRELS: u32 = 0x7e00_0000 | 5 << 17 | 67 << 9 | (256 + 7); // v_movrels_b32 v5, v7
+        const MOV_TTMP: u32 = 0xbefb_0303; // s_mov_b32 ttmp15, s3 (the scratch offset with this header)
+        const UNKNOWN_VOP1: u32 = 0x7e00_0000 | 0xff << 9;
+
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let header_rsrc2 = rsrc2(2, 0);
+        let mut program = lower(&capture(header_rsrc2, [64, 1, 1]), true, None).unwrap().program;
+        let cases = [
+            ("fixed", &[MOV, MOV_TTMP, END][..], Ok(Extent { fixed: 10, relative: false }), Ok(true)),
+            ("relative", &[MOVRELS, MOV_TTMP, END][..], Ok(Extent { fixed: 8, relative: true }), Ok(true)),
+            ("decode refusal", &[MOV_TTMP, 0xffff_ffff][..], Err("vgpr_decode_failed"), Err("program_use_decode_failed")),
+            ("extent refusal", &[UNKNOWN_VOP1, MOV_TTMP, END][..], Err("vgpr_unknown_opcode"), Ok(true)),
+        ];
+        for (case, words, extent, names_ttmp_and_scratch) in cases {
+            // Supply the test words after lowering so refusal cases reach the index's scans.
+            program.cs.code = words.to_vec();
+            program.cs.code_hash = hash_words(words);
+            let mut index = ComputeIndex::new();
+            index.insert(&program, &[]).unwrap();
+            let id = ComputeId {
+                cs: std::num::NonZeroU64::new(program.cs.code_hash).unwrap(),
+                spec: contract::ComputeSpec { wave64: true },
+            };
+            let facts = index.facts(&id).unwrap();
+            assert_eq!(facts.vgprs, rdna::vgprs::vgpr_extent_bounded_words(words).map_err(|r| r.name), "{case}");
+            assert_eq!(facts.uses, reguse::uses_of_words(words, header_rsrc2), "{case}");
+            assert_eq!(facts.vgprs, extent, "{case}");
+            assert_eq!(
+                facts.uses.map(|uses| uses.ttmp_write && uses.scratch_touched),
+                names_ttmp_and_scratch,
+                "{case}",
+            );
+        }
     }
 
     /// The program's spec carries the allocation its own header's VGPRS gives (the encoded count rounded up to the gfx10.3 allocation
@@ -2361,6 +2509,16 @@ mod tests {
         (0..MODIFIER_PAIR_HEADER.len()).step_by(2).map(|i| u8::from_str_radix(&MODIFIER_PAIR_HEADER[i..i + 2], 16).unwrap()).collect()
     }
 
+    fn install_replay_object(index: &mut ComputeIndex, lowered: &Lowered) {
+        let id = lowered.program.id();
+        index.set_recipe(id, &lowered.recipe).unwrap();
+        index.set_object(id, ComputeObject {
+            shader: ash::vk::ShaderEXT::null(), set_layout: ash::vk::DescriptorSetLayout::null(),
+            pipeline_layout: ash::vk::PipelineLayout::null(), push: true, sgpr_pc: false,
+            bindless: false, addresses: false, lod_stats: false, local_size: lowered.program.regs().unwrap().num_thread,
+        });
+    }
+
     #[test]
     fn one_program_under_two_dispatch_modifiers_is_one_program() {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
@@ -2391,6 +2549,19 @@ mod tests {
         // Both records keep their own modifier as a field.
         let mods: Vec<u32> = index.by_id[&id].iter().map(|f| f.modifier).collect();
         assert_eq!(mods, vec![0x1, 0x21]);
+        assert!(index.replay_keys().is_empty(), "no installed object");
+        install_replay_object(&mut index, &a);
+        install_replay_object(&mut index, &b);
+        assert_eq!(index.replay_keys(), [ReplayKey::ReadOnlyModule { hash: id.cs.get(), bytes: 4 * EBOOT_CODE.len() }]);
+        let mut wrong = b.program.clone();
+        wrong.modifier |= 1 << 15;
+        assert_eq!(wrong.module_bytes(true), 0);
+        wrong.modifier = b.program.modifier;
+        wrong.cs.header[4..8].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(wrong.module_bytes(true), 0);
+        let other = ComputeId { cs: id.cs, spec: contract::ComputeSpec { wave64: false } };
+        index.by_id.insert(other, index.by_id[&id].clone());
+        assert!(index.replay_keys().is_empty(), "two waves");
     }
 
     #[test]
@@ -2407,6 +2578,9 @@ mod tests {
         index.insert(&a.program, &a.resources).unwrap();
         index.insert(&b.program, &other).unwrap();
         assert_eq!(index.facts(&id).err(), Some(lookup::STORE_SPEC_AMBIGUOUS));
+        install_replay_object(&mut index, &a);
+        install_replay_object(&mut index, &b);
+        assert!(index.replay_keys().is_empty(), "conflicting resource facts");
         // The same pair with equal resource facts is one program.
         let mut index = ComputeIndex::new();
         index.insert(&a.program, &a.resources).unwrap();
@@ -2460,6 +2634,7 @@ mod tests {
         assert!(index.facts(&id).unwrap().from_registers);
         // The walk accepts a program no header names only if its hash is listed here.
         assert_eq!(index.from_registers(), vec![cap.code_hash]);
+        assert_eq!(index.replay_keys(), [ReplayKey::Registers(cap.code_hash)]);
         let mut with_header = ComputeIndex::new();
         let headed = lower(&with_header_capture(), true, Some(&[buffer(75, 4012)])).ok().unwrap();
         with_header.insert(&headed.program, &headed.resources).unwrap();

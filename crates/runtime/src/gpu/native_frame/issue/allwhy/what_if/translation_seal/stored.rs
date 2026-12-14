@@ -60,6 +60,8 @@ fn stage_number(stage: translate::Stage) -> u64 {
         translate::Stage::Vertex => 0,
         translate::Stage::Fragment => 1,
         translate::Stage::Compute => 2,
+        translate::Stage::TessEval => 3,
+        stage @ translate::Stage::MeshGs(_) => 3 + u64::from(stage.index()),
     }
 }
 
@@ -151,6 +153,17 @@ pub(crate) fn encode_stop(
     id.spec = adopted.specialization;
     id.module = adopted.result;
     encode(id, adopted)
+}
+
+/// A stopped graphics pair has no selected spec. Its first slot can carry
+/// any pre-raster stage. Read only that discriminator here, then authenticate
+/// the entire record against the selected key, program and stop below.
+pub(crate) fn pre_raster_stop_stage(bytes: &[u8]) -> Result<translate::Stage, &'static str> {
+    use translate::{MeshOut, Stage};
+    let value = bytes.get(24..32).ok_or(INVALID)?;
+    [Stage::Vertex, Stage::TessEval, Stage::MeshGs(MeshOut::Points),
+        Stage::MeshGs(MeshOut::Lines), Stage::MeshGs(MeshOut::Triangles)]
+        .into_iter().find(|&s| stage_number(s).to_le_bytes() == value).ok_or(DIFFERENT)
 }
 
 pub(crate) fn decode_stop(

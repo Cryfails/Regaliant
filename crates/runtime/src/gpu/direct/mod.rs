@@ -7,6 +7,7 @@ pub(crate) mod store;
 pub(crate) mod store_client;
 pub(in crate::gpu::native_pass) mod derive;
 pub(in crate::gpu::native_pass) mod record;
+pub(in crate::gpu::native_pass) mod members;
 pub(in crate::gpu) mod part;
 pub(in crate::gpu) mod span;
 pub(in crate::gpu::native_pass) mod plan;
@@ -14,7 +15,13 @@ pub(in crate::gpu::native_pass) mod preset;
 pub(in crate::gpu) mod device;
 pub(in crate::gpu) mod shaders;
 pub(in crate::gpu) mod walk;
+pub(in crate::gpu::native_pass) mod walk_live;
+pub(in crate::gpu::native_pass) mod bridge;
+pub(in crate::gpu) mod native_order;
 pub(in crate::gpu::native_pass) mod bindings;
+// Native resource ownership has no dependency on the old guest-memory mirror.
+#[path = "resident.rs"]
+pub(in crate::gpu::native_pass) mod live_resources;
 pub(in crate::gpu::native_pass) mod depth_slots;
 pub(in crate::gpu) mod ring;
 pub(in crate::gpu) mod sgpr_witness;

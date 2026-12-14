@@ -49,6 +49,18 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
+/// The event cursors of one moment (`Arena::range_mark`), each of a history kept after the writes it names retire: the arena's range
+/// log (buffer writes, CP words, arena-wide writes and image-ledger changes), the deferred CP effect cuts, the guest map generation and
+/// the CPU write events. `Arena::range_unchanged` asks what of them touched one range since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RangeMark {
+    pub touched: u64,
+    pub image: u64,
+    pub cp: u64,
+    pub map: u64,
+    pub copies: u64,
+}
+
 // ---------------------------------------------------------------------------------------------
 // Hole names (stable: holes-<i>.txt is matched by them)
 // ---------------------------------------------------------------------------------------------
@@ -130,6 +142,12 @@ pub trait HoleSink {
     fn emitted(&self) -> usize { 0 }
 
     fn hole(&mut self, h: Hole);
+
+    /// An exact behavior observed on a completed command. The default preserves the replay report.
+    fn observation(&mut self, h: Hole) {
+        self.hole(h);
+    }
+
     /// The replay report for the refused command whose hole was just named: every other reason it fails for on its own.
     /// Report only; nothing recorded or decided depends on it. Nothing by default.
     fn also(&mut self, _reasons: Reasons) {}
@@ -256,11 +274,45 @@ pub struct BufRef {
     pub len: u64,
 }
 
+/// Snapshot before declaring a possible fill. A declaration alone grants no bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct FillStart {
+    pub before: u64,
+    pub memory: u64,
+    pub map: u64,
+    pub events: u64,
+}
+
+/// Only issued after the direct launch was recorded. The batch may still be
+/// open. A reader must establish a device dependency and check the version.
+#[derive(Clone, Copy, Debug)]
+pub struct FillPoint {
+    pub start: FillStart,
+    pub slot: usize,
+    pub batch: u64,
+    pub version: u64,
+    pub buffer: BufRef,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RecordedFill {
+    pub at: At,
+    pub range: GuestRange,
+    pub word: u32,
+    pub point: FillPoint,
+}
+
 /// Lane A: the frame's guest memory on the device. The saved blocks are placed in runs of adjacent guest blocks,
 /// so any range inside one run is one buffer plus an offset.
 pub trait Arena {
     /// The range on the device, or [`hole::ARENA_GAP`].
     fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str>;
+    /// Exact compute buffer placement after the consumer has determined its
+    /// extent. The live arena can retain the refusal for the dispatch's verdict.
+    fn locate_dispatch_buffer(&self, r: GuestRange) -> Result<BufRef, &'static str> { self.locate(r) }
+    /// After a refused dispatch placement, the longest possible initial length
+    /// before the reported pending label. The caller still has to place it.
+    fn before_dispatch_label(&self, _range: GuestRange) -> Option<u64> { None }
     /// Whether this exact index range also ends at the VkBuffer's creation size.
     /// This only verifies an already proven range for legacy index binding.
     fn buffer_ends_at(&self, _range: GuestRange, _placed: BufRef) -> bool { false }
@@ -334,8 +386,22 @@ pub trait Arena {
     fn gpu_written_none_newer(&self, _r: GuestRange, _stamp: u64) -> bool {
         false
     }
+    /// The nonzero stamp to take before copying a stencil plane from this arena.
+    fn stencil_copy_stamp(&self) -> u64 {
+        super::arena::write_stamp()
+    }
+    /// Whether the arena still has no newer buffer write to a copied stencil plane. The live arena
+    /// checks pending writes here. Image-store notifications preserve invalidation after retirement.
+    fn stencil_copy_current(&self, r: GuestRange, stamp: u64) -> bool {
+        self.gpu_written_none_newer(r, stamp)
+    }
     /// The first save hole that overlaps the range and is not of kind `kind`. The default is the strict one: any hole.
     fn save_hole_besides(&self, r: GuestRange, _kind: &str) -> Option<&str> {
+        self.save_hole(r)
+    }
+    /// A save hole on `r` accepted by the predicate. Arenas that cannot enumerate
+    /// their save holes conservatively report the first one.
+    fn save_hole_matching(&self, r: GuestRange, _accept: &dyn Fn(&str, u64) -> bool) -> Option<&str> {
         self.save_hole(r)
     }
     /// The texels the save tool read back from the old core's GPU image at `base` at the hold that starts the session's
@@ -418,6 +484,27 @@ pub trait Arena {
     /// write recorded after `stamp` left in the buffer's hands. None when a write of unknown extent may have touched `r` (no part can
     /// be told from another). The default says none (an arena that keeps no stamps).
     fn gpu_written_newer_pieces(&self, _r: GuestRange, _stamp: u64) -> Option<Vec<(u64, u64)>> {
+        None
+    }
+    /// Live alias reads pin the image ledger and check one stable cut around every source.
+    /// Never infer order from the ledger's write clock alone.
+    fn clip_epoch(&self) -> Option<(u64, u64, u64)> { None }
+    /// The cursors a ranged proof across a wait compares later (`range_unchanged`). None: this arena keeps no durable history.
+    fn range_mark(&self) -> Option<RangeMark> { None }
+    /// Some(true): no event of any route touched a byte of `r` since `since`, retired or not (a write of unknown extent touches every
+    /// range), and no image-ledger row lies over it now. Some(false): one did. None: a history lost the mark or this arena keeps none,
+    /// so nothing is proven. Unrelated traffic elsewhere in the guest does not count (`clip_epoch` counts all of it).
+    fn range_unchanged(&self, _r: GuestRange, _since: RangeMark) -> Option<bool> { None }
+    fn ordered_cell_clip(&self, _clip: GuestRange, _image: vk::Image, _layer: u64, _home: u64) -> bool { false }
+    fn ordered_arena_word(&self, _clip: GuestRange, _home: u64) -> Option<u32> { None }
+    fn ordered_arena_clip(&self, clip: GuestRange, home: u64) -> bool { self.ordered_arena_word(clip, home).is_some() }
+    /// True only for a device reader ordered after this exact fill on the same backing.
+    fn ordered_fill(&self, _fill: RecordedFill, _part: GuestRange) -> bool { false }
+    /// Diagnostic only: observe arena facts for a competing image's exact layer and clipped alias.
+    fn trace_owned_alias_arena(&self, _cmd: &str, _layer: GuestRange, _clip: GuestRange) {}
+    /// Pending buffer writes cut to `r`, with no ordering proof. None means the range or the
+    /// writer's reach is unknown. Stencil uses this only with ordered, matching image-store homes.
+    fn gpu_pending_write_pieces(&self, _r: GuestRange) -> Option<Vec<(u64, u64)>> {
         None
     }
     /// Whether the save names any byte of `r` non-resident (memory not mapped inside a partially-resident-texture aperture): a read of
@@ -562,6 +649,18 @@ impl ImageUse {
 /// `DrawConsumer::close` except Send+Sync caches. `read_back` belongs to the walk, ends a segment, and consumers do
 /// not call it: a descriptor word a shader of the frame wrote is followed on the device (`resolve.rs`), or a hole is named.
 pub trait Recorder {
+    /// A color attachment is allowed to name the contents of a byte range only
+    /// through the exact use that opened this rendering instance.
+    fn color_claim(&self) -> Option<vk::Image> { None }
+    fn reserve_color(&mut self, _cb: vk::CommandBuffer, _surface: Surface, _range: GuestRange) {}
+    fn reserved_color(&self, _surface: Surface) -> bool { false }
+    fn reserve_cell(&mut self, _cb: vk::CommandBuffer, _surface: Surface, _index: u32, _range: GuestRange, _count: u32) {}
+    fn reserved_view(&self, _surface: Surface, _layers: (u32, u32)) -> bool { false }
+    fn recorded_cell(&mut self, _cb: vk::CommandBuffer, _surface: Surface, _index: u32, _range: GuestRange, _layer: u64, _home: u64) {}
+    fn publish_arena_word(&mut self, _fill: RecordedFill, _home: u64) {}
+    fn fill_start(&self) -> Option<FillStart> { None }
+    fn recorded_fill(&self, _start: FillStart, _cb: vk::CommandBuffer, _buffer: BufRef, _range: GuestRange) -> Option<FillPoint> { None }
+
     /// The executed-write index exists only on the WhatIf replay recorder.
     fn writer_log(&self) -> Option<&super::allwhy::writer_log::WriterFences> { None }
 
@@ -577,6 +676,19 @@ pub trait Recorder {
     /// between them wrote memory. Resolves of descriptor words are batched across commands only while it holds still.
     fn write_epoch(&self) -> u64 {
         0
+    }
+    /// Live only. Submit the producer of a pending scalar range before this
+    /// command has declared any use. A batch number is never read authority.
+    fn submit_pair_source(&mut self, _range: GuestRange) -> Result<Option<u64>, &'static str> { Ok(None) }
+    /// One progress observation on this queue only. Never wait for completion.
+    fn poll_pair_source(&mut self, _value: u64) -> Result<bool, &'static str> { Ok(false) }
+    /// The live recorder may finish a previously submitted, effect-free source.
+    fn finish_pair_source(&mut self, value: u64) -> Result<bool, &'static str> {
+        self.finish_pair_observed(value).map(|(ready, _)| ready)
+    }
+    /// The completion result and the actual path taken. A poll alone never claims a wait.
+    fn finish_pair_observed(&mut self, value: u64) -> Result<(bool, &'static str), &'static str> {
+        self.poll_pair_source(value).map(|ready| (ready, "poll_only"))
     }
     /// Command-time replay probe. An unavailable recorder leaves a named residual.
     fn what_if_transfer_cmd(&self) -> Option<vk::CommandBuffer> {
@@ -627,6 +739,15 @@ pub trait Recorder {
     /// map-work scope (`side_scope_begin`) on a device that offers graphics side batches (`submit::side`): the call opens one, and every command up
     /// to `side_scope_end` is recorded into it, ordered between the queue's batches by timeline semaphores.
     fn graphics_for(&mut self, _aspect: vk::ImageAspectFlags) -> bool { self.graphics_queue() }
+    /// Whether graphics-only work (a depth or stencil clear, a multisample depth or stencil copy, a render pass: Vulkan, the pool "must support
+    /// VK_QUEUE_GRAPHICS_BIT operations", VUID-vkCmdClearDepthStencilImage-commandBuffer-cmdpool, VUID-vkCmdBeginRendering-commandBuffer-cmdpool,
+    /// VUID-vkCmdCopyImage-commandBuffer-12449) can be recorded: now, or in a scope the caller opens (`graphics_scoped`). Replay and every graphics
+    /// queue: yes (`graphics_queue`). A live compute queue: yes only where the device offers graphics side batches (`submit::side`). It opens nothing.
+    fn graphics_work_offered(&self) -> bool { self.graphics_queue() }
+    /// Makes graphics-only work recordable: on a live compute queue inside a scope (`side_scope_begin`) with side batches offered it opens one
+    /// (once per scope, `graphics_for`'s side batch), and every command up to `side_scope_end` is recorded into it. False: it cannot be (the
+    /// caller names its own refusal; a failure of the queue is in `failed`). A graphics queue and a replay recorder: `graphics_queue`, nothing opens.
+    fn graphics_work(&mut self) -> bool { self.graphics_queue() }
     /// A map-work scope begins (`apply_map_work`, the fill of a new image): depth or stencil copies may use a graphics side batch until it ends.
     fn side_scope_begin(&mut self) {}
     /// The outermost map-work scope ends: an open graphics side batch is closed and queued. Err: it could not be (named).
@@ -634,6 +755,10 @@ pub trait Recorder {
     /// Take the command buffer at an out-of-rendering boundary and invalidate
     /// any graphics state cached by the next caller of `recording`.
     fn graphics_utility_cmd(&mut self) -> vk::CommandBuffer { self.cmd() }
+    /// Emit a color transfer clear after the caller transitions the image.
+    fn clear_color_image(&mut self, cmd: vk::CommandBuffer, image: vk::Image, range: vk::ImageSubresourceRange, value: vk::ClearColorValue) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+    }
     /// Emit a transfer clear after the caller admits the queue and transitions the image.
     /// VUID-vkCmdClearDepthStencilImage-commandBuffer-cmdpool: the pool "must support VK_QUEUE_GRAPHICS_BIT operations".
     fn clear_depth_stencil_image(&mut self, cmd: vk::CommandBuffer, image: vk::Image, range: vk::ImageSubresourceRange, value: vk::ClearDepthStencilValue) {
@@ -704,6 +829,55 @@ pub trait Recorder {
     }
 }
 
+/// Runs `work` inside a scope in which graphics-only work of a compute queue may use a graphics side batch (`Recorder::graphics_work`, opened by
+/// the first command that needs it, closed with the scope). Nested scopes join the outermost one's batch. The work's refusal wins; else the
+/// close's. Cost: two trait calls on a graphics queue or a replay; on a compute queue that records graphics-only work, one batch split.
+pub fn graphics_scoped<T>(rec: &mut dyn Recorder, work: impl FnOnce(&mut dyn Recorder) -> Result<T, &'static str>) -> Result<T, &'static str> {
+    rec.side_scope_begin();
+    let done = work(&mut *rec);
+    let closed = rec.side_scope_end();
+    match (done, closed) {
+        (Ok(v), Ok(())) => Ok(v),
+        (Err(why), _) | (Ok(_), Err(why)) => Err(why),
+    }
+}
+
+pub(in crate::gpu::native_frame) mod ordered_args;
+
+/// Probe-only. First stamps survive flips. The parallel stamp vector has
+/// exactly the lifetime of the current-flip log used by the command detail.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct LiveSources {
+    pub first: FirstWriters,
+    /// Texture memory checks ignore refused image writes. Keep their buffer history separate.
+    pub first_buffer: FirstWriters,
+    /// The newest publication over each byte, which survives a flip as `first` does. Filled by `Unrun::absorb` from the stamps
+    /// pushed for the delta's entries just before it.
+    pub last: LastWriters,
+    pub stamps: Vec<u64>,
+}
+
+/// Evidence at the point a live read was blocked. Unlike the current-flip command
+/// number, the first range stamp survives a flip as long as coverage does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveRead {
+    pub range: GuestRange,
+    pub first: Option<u64>,
+    pub detail_stamp: Option<u64>,
+    pub unknown: Option<u64>,
+    pub known: bool,
+}
+
+/// Probe-only observation from the guard that rejected a texture's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame) struct LiveTextureMemory {
+    pub range: GuestRange,
+    pub buffer_overlap: bool,
+    pub first_buffer_stamp: Option<u64>,
+    pub unknown: bool,
+    pub ranged: bool,
+}
+
 /// What the walk skipped that may have written guest memory: a command a consumer skipped (or could not record)
 /// notes here the ranges it would have written, from its prepared stages and registers (no execution needed). Only
 /// a command whose ranges truly cannot be known raises `unknown` (and says why in `why`). A later command that reads
@@ -712,6 +886,25 @@ pub trait Recorder {
 /// (`sched.rs`) holds it; consumers add to it through [`Ctx::unrun`].
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Unrun {
+    /// Present while a live dispatch with indirect arguments or a live draw is being considered (only their indirect argument and
+    /// count reads ask it, `UnrunBook::covers_indirect`).
+    pub(in crate::gpu::native_frame) live_indirect_slot: Option<usize>,
+    /// The live book's exact same-queue argument replacement evidence.
+    pub(in crate::gpu::native_frame) ordered_args: Option<Box<ordered_args::OrderedArgs>>,
+    /// Live diagnostics only. On the shared book, the first unknown stamp since flip.
+    /// On a call's delta, the stamp observed with a refusal count, never a command id.
+    pub live_first_rseq: Option<u64>,
+    pub live_count_detail: bool,
+    /// Opt-in live diagnostics. The shared book holds the stamp index. A call's
+    /// delta holds its first blocked read, written by a shared BookRef.
+    pub live_sources: Option<Box<LiveSources>>,
+    pub live_read: std::sync::OnceLock<LiveRead>,
+    /// Set with `live_read`: the newest refused publication over the same bytes. `live_read.first` names the oldest writer and
+    /// `detail_stamp` only the current flip's log, so a later producer that overwrote the range in an earlier flip is named only here.
+    pub live_latest: std::sync::OnceLock<LiveLatest>,
+    pub(in crate::gpu::native_frame) live_texture_memory: std::sync::OnceLock<LiveTextureMemory>,
+    /// First unread store descriptor word covered by a known skipped write.
+    pub live_blocked_store: Option<u64>,
     /// Skipped commands that may have written anywhere (their written ranges are not known).
     pub unknown: u64,
     /// The same, by cause (a stable name each).
@@ -737,10 +930,12 @@ pub struct Unrun {
     /// The commands that raised an unknown writer (the first `Unrun::MAX_UNKNOWN_LOG`), for the roots of a taint.
     pub unknown_cmds: Vec<u64>,
     /// fixlive5b: where the commands that raised an unknown writer with a bounded reach could have written (`Unrun::raise_with`): the guest span of the
-    /// buffer or pointer they store through, as far as the game's own GPU-visible mapping runs (`ptrext::pointer_extent`, G391). Only a live call's delta reads it.
+    /// buffer or pointer they store through, as far as the game's own GPU-visible mapping runs (`ptrext::pointer_extent`, G391). Only a live call's delta reads it
+    /// (the image store's `void_unknown`); `absorb` does not carry it. It is not an exact write range: it starts at the base (a store below it is not excluded)
+    /// and the callers keep only `PointerBind::len`, not its engine-side `cut`. So `covers*` never answer from it and an unknown writer stays a blanket one.
     pub reach: super::arena::RangeSet,
-    /// How many of `unknown` had no bounded reach (every `raise` that is not `raise_with(.., true)`): while it is zero, a live engine knows where the unknown
-    /// writers could have written.
+    /// How many of `unknown` had no bounded reach (every `raise` that is not `raise_with(.., true)`): while it is zero on a call's delta, that call knows
+    /// where its unknown writers could have written. The shared book is not told (`absorb` carries neither this nor `reach`).
     pub unbounded: u64,
     /// Commands that ran and wrote guest memory the CPU cannot bound (a store through a descriptor a shader of the frame wrote,
     /// `Unrun::device_ranged`): the device holds what they wrote, the CPU view does not. Their reach is the whole arena (the
@@ -806,6 +1001,15 @@ impl FirstWriters {
         }
     }
 
+    /// Live-only first coverage in publication order. Later stamps cannot
+    /// lower an earlier stamp. Stop extending at the cap, never discard older
+    /// coverage or report a newer stamp as the first for an omitted byte.
+    pub(in crate::gpu::native_frame) fn note_source(&mut self, start: u64, end: u64, stamp: u64) {
+        if start < end && self.seg.len() < 1 << 17 {
+            self.add(start, end, stamp);
+        }
+    }
+
     /// The lowest command that noted a byte of `[start, end)` (or a point strictly inside it), if any. A range with no length meets
     /// no byte: None (as `RangeSet::overlaps` says; a read of no bytes has no writer, and no caller asks).
     pub fn min_over(&self, start: u64, end: u64) -> Option<u64> {
@@ -828,6 +1032,85 @@ impl FirstWriters {
             }
         }
         best
+    }
+}
+
+/// The newest publication over each byte, kept across flips (live probe only). [`FirstWriters`] names who wrote a byte first; a later
+/// refused writer over the same bytes is the one whose output the device would have held, and once a flip has cleared the log
+/// (`Unrun::source_stamp` reads that log) only this still names it. Publication stamps only grow, so a note replaces what it covers.
+/// A note older than something it covers, one past the cap, or one the stamp index lacks cannot be placed: `lost` is then set for good
+/// and every answer says so, never an older writer in its place. It changes no verdict: the book's ranges still decide what blocks.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct LastWriters {
+    /// start -> (end, stamp of the newest publication over it)
+    seg: std::collections::BTreeMap<u64, (u64, u64)>,
+    lost: bool,
+}
+
+/// The newest refused publication over a blocked read's bytes (`LastWriters::over`), taken under the guard that blocked it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveLatest {
+    pub range: GuestRange,
+    /// Stamp of the newest publication that noted a byte of `range`. None: none did, or the index lost track (`complete`).
+    pub stamp: Option<u64>,
+    /// That publication owns every byte of `range`: no older writer's bytes remain in it. False when only some bytes are its own.
+    pub whole: bool,
+    /// False once a note could not be placed. `stamp` is then None, not a guess.
+    pub complete: bool,
+}
+
+impl LastWriters {
+    const CAP: usize = 1 << 17;
+
+    /// Notes `[start, end)` as published at `stamp`, replacing every older note it covers.
+    pub(in crate::gpu::native_frame) fn note(&mut self, start: u64, end: u64, stamp: u64) {
+        if self.lost || start >= end {
+            return;
+        }
+        if self.seg.len() + 3 > Self::CAP || self.newest(start, end).is_some_and(|(newest, _)| newest > stamp) {
+            self.mark_lost();
+            return;
+        }
+        self.split(start);
+        self.split(end);
+        while let Some((&s, _)) = self.seg.range(start..end).next() {
+            self.seg.remove(&s);
+        }
+        self.seg.insert(start, (end, stamp));
+    }
+
+    /// The index no longer follows the book: answer nothing from here on.
+    pub(in crate::gpu::native_frame) fn mark_lost(&mut self) {
+        self.lost = true;
+        self.seg.clear();
+    }
+
+    fn split(&mut self, at: u64) {
+        if let Some((&s, &(e, c))) = self.seg.range(..at).next_back() {
+            if e > at {
+                self.seg.insert(s, (at, c));
+                self.seg.insert(at, (e, c));
+            }
+        }
+    }
+
+    /// The newest stamp over `[start, end)` and whether one stamp owns every byte of it. None when no byte was noted.
+    fn newest(&self, start: u64, end: u64) -> Option<(u64, bool)> {
+        let left = self.seg.range(..start).next_back().filter(|&(_, &(e, _))| e > start);
+        let (mut newest, mut whole, mut at) = (None::<u64>, true, start);
+        for (&s, &(e, c)) in left.into_iter().chain(self.seg.range(start..end)) {
+            whole &= s <= at && newest.is_none_or(|n| n == c);
+            newest = Some(newest.map_or(c, |n| n.max(c)));
+            at = e.min(end);
+        }
+        newest.map(|n| (n, whole && at >= end))
+    }
+
+    /// The newest publication over the bytes of `r`.
+    pub fn over(&self, r: GuestRange) -> LiveLatest {
+        let end = r.base.saturating_add(r.len);
+        let found = if self.lost || end <= r.base { None } else { self.newest(r.base, end) };
+        LiveLatest { range: r, stamp: found.map(|f| f.0), whole: found.is_some_and(|f| f.1), complete: !self.lost }
     }
 }
 
@@ -946,6 +1229,9 @@ impl Unrun {
     pub fn clear_log(&mut self) {
         self.log.clear();
         self.earliest = FirstWriters::default();
+        if let Some(index) = &mut self.live_sources {
+            index.stamps.clear();
+        }
     }
 
     /// Whether the range may hold something a skipped command wrote (a buffer-like read: vertex, index, indirect
@@ -999,6 +1285,18 @@ impl Unrun {
     /// writer of each byte, the unknown writers by cause and the commands that raised them. The taint book and the report notes are not
     /// carried (a live engine reads neither across calls).
     pub fn absorb(&mut self, d: &Unrun) {
+        if !d.log.is_empty() && let Some(index) = &mut self.live_sources {
+            // The publisher pushed one stamp per entry of `d.log`, in order, before this call. Any other shape means the stamps
+            // do not line up with the entries: the newest-writer index stops answering instead of guessing.
+            match index.stamps.len().checked_sub(d.log.len()).filter(|&at| at == self.log.len()) {
+                Some(at) => {
+                    for (&(start, end, _, _), &stamp) in d.log.iter().zip(&index.stamps[at..]) {
+                        index.last.note(start, end, stamp);
+                    }
+                }
+                None => index.last.mark_lost(),
+            }
+        }
         for &(start, end, cmd, image) in &d.log {
             if image {
                 self.images.add(start, end);
@@ -1026,6 +1324,39 @@ impl Unrun {
                 self.ranged_cmds.push(c);
             }
         }
+    }
+
+    /// Index a live call's refused buffer ranges before absorbing its delta.
+    pub(in crate::gpu::native_frame) fn note_argument_refusals(&mut self, slot: usize, delta: &Self) {
+        if !delta.log.is_empty() {
+            let args = self.ordered_args.get_or_insert_with(Default::default);
+            for &(start, end, _, image) in &delta.log {
+                if !image {
+                    args.note(slot, start, end);
+                }
+            }
+        }
+        if delta.unknown != 0 && let Some(args) = &mut self.ordered_args {
+            args.forget_replacements();
+        }
+    }
+
+    /// Live diagnostics: the publication stamp of the refused writer a blocked read of `r` names. Otherwise the entry of
+    /// the lowest command, as `writer` answers, with publication order breaking queue ties. `latest` (indirect arguments):
+    /// the last publication over a byte of the read, the writer whose bytes the device would hold had it run. An older
+    /// refused writer it overwrote is not the source. Stamps are publication order, so neither the queue bits of a key nor
+    /// a wrapped sequence reorder them. An index that does not hold one stamp per log entry names nothing rather than a
+    /// neighbouring entry.
+    pub(in crate::gpu::native_frame) fn source_stamp(&self, index: &LiveSources, r: GuestRange, latest: bool) -> Option<u64> {
+        let end = r.base.saturating_add(r.len);
+        let hits = self.log.iter().zip(&index.stamps).filter(|&(&(s, e, _, _), _)| s < end && r.base < e);
+        if !latest {
+            return hits.min_by_key(|&(&(_, _, cmd, _), _)| cmd).map(|(_, &stamp)| stamp);
+        }
+        if index.stamps.len() != self.log.len() {
+            return None;
+        }
+        hits.map(|(_, &stamp)| stamp).max()
     }
 
     /// Whether the delta added nothing the shared book keeps.
@@ -1056,6 +1387,41 @@ impl LiveBook {
 
     pub fn write(&self) -> super::super::lockstat::Timed<'_, parking_lot::RwLockWriteGuard<'_, Unrun>> {
         self.stats.book_w.write(&self.book)
+    }
+
+    /// A successful CP fill or streamed immediate write, recorded before any later
+    /// command on this slot. This deliberately uses no may-write or CPU overlay.
+    pub(in crate::gpu::native_frame) fn replace_arguments(&self, slot: usize, ranges: &[GuestRange], mapping: u64) {
+        if ranges.is_empty() || !self.nonempty.get() {
+            return;
+        }
+        let mut book = self.write();
+        if book.unknown != 0 {
+            return;
+        }
+        if let Some(args) = &mut book.ordered_args {
+            for range in ranges {
+                if let Some(end) = range.base.checked_add(range.len) {
+                    args.replace(slot, range.base, end, mapping);
+                }
+            }
+        }
+    }
+
+    /// A recorded CP copy, before any later command on this slot, wrote every byte of `dst` from `src`. It replaces older refused
+    /// arguments as a fill does, but only while no refused or unknown writer of the shared book reaches the source: a copy of bytes a
+    /// skipped command may have written carries that dependency instead (`note_copy`, which runs first).
+    pub(in crate::gpu::native_frame) fn replace_copied_arguments(&self, slot: usize, src: GuestRange, dst: GuestRange, mapping: u64) {
+        if dst.len == 0 || !self.nonempty.get() {
+            return;
+        }
+        let mut book = self.write();
+        if book.unknown != 0 || book.covers_known(src) {
+            return;
+        }
+        if let (Some(args), Some(end)) = (&mut book.ordered_args, dst.base.checked_add(dst.len)) {
+            args.replace(slot, dst.base, end, mapping);
+        }
     }
 
     /// Marks the book as holding something (called under the write lock that put it there).
@@ -1090,11 +1456,38 @@ pub enum BookRef<'a> {
 }
 
 impl BookRef<'_> {
+    /// Capture only a blocked shared read, under the very same guard that
+    /// decided it. A descriptor used to enumerate stores ignores unknowns.
+    #[inline]
+    fn shared_covers(b: &LiveBook, d: &Unrun, r: GuestRange, blanket: bool, indirect_slot: Option<usize>, latest: bool) -> bool {
+        b.read().is_some_and(|g| {
+            let blocked = if blanket { g.covers(r) } else { g.covers_known(r) };
+            if blocked && g.unknown == 0
+                && let (Some(slot), Some(args), Some(end)) = (indirect_slot, &g.ordered_args, r.base.checked_add(r.len))
+                && !g.images.overlaps(r.base, end)
+                && args.proves(slot, r.base, end, crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire))
+            {
+                return false;
+            }
+            if blocked && let Some(index) = &g.live_sources {
+                d.live_read.get_or_init(|| LiveRead {
+                    range: r,
+                    first: index.first.min_over(r.base, r.base.saturating_add(r.len)),
+                    detail_stamp: g.source_stamp(index, r, latest),
+                    unknown: if blanket { g.live_first_rseq } else { None },
+                    known: g.covers_known(r),
+                });
+                d.live_latest.get_or_init(|| index.last.over(r));
+            }
+            blocked
+        })
+    }
+
     /// See [`Unrun::covers`].
     pub fn covers(&self, r: GuestRange) -> bool {
         match *self {
             BookRef::Plain(u) => u.covers(r),
-            BookRef::Live(b, d) => d.covers(r) || b.read().is_some_and(|g| g.covers(r)),
+            BookRef::Live(b, d) => d.covers(r) || Self::shared_covers(b, d, r, true, None, false),
         }
     }
 
@@ -1102,7 +1495,7 @@ impl BookRef<'_> {
     pub fn covers_known(&self, r: GuestRange) -> bool {
         match *self {
             BookRef::Plain(u) => u.covers_known(r),
-            BookRef::Live(b, d) => d.covers_known(r) || b.read().is_some_and(|g| g.covers_known(r)),
+            BookRef::Live(b, d) => d.covers_known(r) || Self::shared_covers(b, d, r, false, None, false),
         }
     }
 
@@ -1110,7 +1503,24 @@ impl BookRef<'_> {
     pub fn covers_memory(&self, r: GuestRange) -> bool {
         match *self {
             BookRef::Plain(u) => u.covers_memory(r),
-            BookRef::Live(b, d) => d.covers_memory(r) || b.read().is_some_and(|g| g.covers_memory(r)),
+            BookRef::Live(b, d) => d.covers_memory(r) || b.read().is_some_and(|g| {
+                let blocked = g.covers_memory(r);
+                if blocked && let Some(index) = &g.live_sources
+                    && let Some(end) = r.base.checked_add(r.len).filter(|&end| end > r.base)
+                {
+                    d.live_texture_memory.get_or_init(|| {
+                        let buffer_overlap = g.ranges.overlaps(r.base, end);
+                        LiveTextureMemory {
+                            range: r,
+                            buffer_overlap,
+                            first_buffer_stamp: if buffer_overlap { index.first_buffer.min_over(r.base, end) } else { None },
+                            unknown: g.unknown != 0,
+                            ranged: g.ranged != 0,
+                        }
+                    });
+                }
+                blocked
+            }),
         }
     }
 
@@ -1143,6 +1553,252 @@ impl BookRef<'_> {
             BookRef::Live(..) => false,
         }
     }
+}
+
+/// Resolved before booking any output. A missing descriptor or veto can only
+/// select the original conservative refusal. The raw words also serve the bounded trace.
+pub struct SkippedStorageGroup {
+    pub generation: u64,
+    pub outputs: Vec<(usize, Option<[u32; 8]>)>,
+    pub veto: Option<&'static str>,
+}
+
+#[test]
+fn indirect_read_names_last_refused_writer_of_its_bytes() {
+    let r = |base, len| GuestRange { base, len };
+    let gfx = |seq: u64| (0xFFFF << 40) | seq;
+    let shared = LiveBook::default();
+    {
+        let mut g = shared.write();
+        // Published first: an argument writer over 65 dispatch records. Then a later writer over record 40 only.
+        for (cmd, range, stamp) in [(gfx(4752), r(0x7a0, 0x30c), 0x5ea), (gfx(4760), r(0x980, 0xc), 0x5f0)] {
+            g.cmd = cmd;
+            g.note(range);
+            let s = g.live_sources.get_or_insert_with(Default::default);
+            s.first.note_source(range.base, range.base + range.len, stamp);
+            s.stamps.push(stamp);
+        }
+        shared.mark();
+    }
+    let seen = |delta: &Unrun| delta.live_read.get().map(|s| (s.first, s.detail_stamp, s.known));
+    // The indirect reader of record 40 names the later writer; the lowest command (4752) wrote bytes it overwrote.
+    let mut delta = Unrun::default();
+    assert!(UnrunBook::live_call(&shared, &mut delta).covers_indirect(r(0x980, 0xc)));
+    assert_eq!(seen(&delta), Some((Some(0x5ea), Some(0x5f0), true)));
+    // Record 39 only the first writer covers: it stays named, and the read stays refused.
+    let mut delta = Unrun::default();
+    assert!(UnrunBook::live_call(&shared, &mut delta).covers_indirect(r(0x974, 0xc)));
+    assert_eq!(seen(&delta), Some((Some(0x5ea), Some(0x5ea), true)));
+    // Negative control: a plain buffer read of record 40 keeps the lowest-command naming.
+    let mut delta = Unrun::default();
+    assert!(UnrunBook::live_call(&shared, &mut delta).covers(r(0x980, 0xc)));
+    assert_eq!(seen(&delta), Some((Some(0x5ea), Some(0x5ea), true)));
+    // A wrapped sequence: a later publication with the lowest key is still the last writer.
+    {
+        let mut g = shared.write();
+        g.cmd = gfx(3);
+        g.note(r(0x980, 0x4));
+        let s = g.live_sources.as_mut().unwrap();
+        s.first.note_source(0x980, 0x984, 0x5f4);
+        s.stamps.push(0x5f4);
+    }
+    let mut delta = Unrun::default();
+    assert!(UnrunBook::live_call(&shared, &mut delta).covers_indirect(r(0x980, 0xc)));
+    assert_eq!(seen(&delta), Some((Some(0x5ea), Some(0x5f4), true)));
+    // Negative control: arguments no refused writer reached are not blocked and name nothing.
+    let mut delta = Unrun::default();
+    assert!(!UnrunBook::live_call(&shared, &mut delta).covers_indirect(r(0x1000, 0xc)));
+    assert_eq!(seen(&delta), None);
+    // A log entry without its stamp: still refused, but no neighbouring writer is named.
+    {
+        let mut g = shared.write();
+        g.cmd = gfx(9);
+        g.note(r(0x980, 0xc));
+    }
+    let mut delta = Unrun::default();
+    assert!(UnrunBook::live_call(&shared, &mut delta).covers_indirect(r(0x980, 0xc)));
+    assert_eq!(seen(&delta), Some((Some(0x5ea), None, true)));
+}
+
+/// A publication as `LiveShared::publish_into` makes it: the entry's stamp goes on the index, then the delta is absorbed.
+#[cfg(test)]
+fn publish_refusal(shared: &LiveBook, slot: usize, range: GuestRange, stamp: u64) {
+    let mut delta = Unrun { cmd: stamp, ..Unrun::default() };
+    delta.note(range);
+    let mut g = shared.write();
+    let index = g.live_sources.get_or_insert_with(Default::default);
+    index.first.note_source(range.base, range.base + range.len, stamp);
+    index.stamps.push(stamp);
+    g.note_argument_refusals(slot, &delta);
+    g.absorb(&delta);
+    drop(g);
+    shared.mark();
+}
+
+/// What a blocked indirect read of `range` on queue `slot` saw: the verdict, the oldest writer's evidence and the newest's.
+#[cfg(test)]
+fn indirect_read(shared: &LiveBook, slot: usize, range: GuestRange) -> (bool, Option<LiveRead>, Option<LiveLatest>) {
+    let mut delta = Unrun { live_indirect_slot: Some(slot), ..Unrun::default() };
+    let blocked = UnrunBook::live_call(shared, &mut delta).covers_indirect(range);
+    (blocked, delta.live_read.get().copied(), delta.live_latest.get().copied())
+}
+
+#[test]
+fn a_later_refused_producer_is_named_across_a_flip_and_the_original_stays_the_first_writer() {
+    let r = |base, len| GuestRange { base, len };
+    let latest = |range, stamp, whole| Some(LiveLatest { range, stamp, whole, complete: true });
+    let shared = LiveBook::default();
+    publish_refusal(&shared, 0, r(0x1000, 0x40), 10);
+    publish_refusal(&shared, 1, r(0x1010, 0x10), 20);
+    shared.write().clear_log();
+    // The log is gone, so the current-flip stamp names nothing; the first writer survives and is the overwritten original.
+    let (blocked, read, newest) = indirect_read(&shared, 0, r(0x1010, 0x10));
+    assert!(blocked);
+    let read = read.unwrap();
+    assert_eq!((read.first, read.detail_stamp, read.known), (Some(10), None, true));
+    assert_eq!(newest, latest(r(0x1010, 0x10), Some(20), true));
+    // Only part of the original's bytes were overwritten: the newest names itself, but does not own the whole read.
+    let (blocked, _, newest) = indirect_read(&shared, 0, r(0x1000, 0x40));
+    assert!(blocked);
+    assert_eq!(newest, latest(r(0x1000, 0x40), Some(20), false));
+    // Bytes nothing overwrote still name the original, whole.
+    let (blocked, _, newest) = indirect_read(&shared, 0, r(0x1030, 0x10));
+    assert!(blocked);
+    assert_eq!(newest, latest(r(0x1030, 0x10), Some(10), true));
+    // Negative control: a read no refusal reached is not blocked and names nothing.
+    assert_eq!(indirect_read(&shared, 0, r(0x2000, 0x10)), (false, None, None));
+    // A read that runs past the only note still names it, but not as the owner of every byte.
+    let shared = LiveBook::default();
+    publish_refusal(&shared, 0, r(0x1000, 0x10), 10);
+    let (blocked, _, newest) = indirect_read(&shared, 0, r(0x1008, 0x10));
+    assert!(blocked);
+    assert_eq!(newest, latest(r(0x1008, 0x10), Some(10), false));
+}
+
+#[test]
+fn the_newest_writer_index_stops_answering_instead_of_naming_an_older_writer() {
+    let r = |base, len| GuestRange { base, len };
+    let silent = |range| LiveLatest { range, stamp: None, whole: false, complete: false };
+    // A note older than one it covers cannot be placed. The ranges still block.
+    let shared = LiveBook::default();
+    publish_refusal(&shared, 0, r(0x1000, 0x10), 20);
+    publish_refusal(&shared, 0, r(0x1004, 0x4), 5);
+    let (blocked, read, newest) = indirect_read(&shared, 1, r(0x1000, 0x10));
+    assert!(blocked, "losing the index never admits a read");
+    assert_eq!(read.map(|s| s.first), Some(Some(5)));
+    assert_eq!(newest, Some(silent(r(0x1000, 0x10))));
+    // A delta whose stamps were not pushed first (the index lacks them) is lost as well, for later reads of other bytes too.
+    let shared = LiveBook::default();
+    publish_refusal(&shared, 0, r(0x1000, 0x10), 10);
+    {
+        let mut delta = Unrun { cmd: 11, ..Unrun::default() };
+        delta.note(r(0x3000, 0x10));
+        shared.write().absorb(&delta);
+    }
+    let (blocked, _, newest) = indirect_read(&shared, 1, r(0x1000, 0x10));
+    assert!(blocked);
+    assert_eq!(newest, Some(silent(r(0x1000, 0x10))));
+    // A book that keeps no index (the probe is off) names nothing and blocks as before.
+    let shared = LiveBook::default();
+    {
+        let mut delta = Unrun { cmd: 1, ..Unrun::default() };
+        delta.note(r(0x1000, 0x10));
+        shared.write().absorb(&delta);
+        shared.mark();
+    }
+    assert_eq!(indirect_read(&shared, 1, r(0x1000, 0x10)), (true, None, None));
+    // The cap: past it the index is lost rather than extended with older answers.
+    let mut last = LastWriters::default();
+    for i in 0..LastWriters::CAP as u64 {
+        last.note(i * 0x10, i * 0x10 + 8, i + 1);
+    }
+    assert_eq!(last.over(r(0, 8)), silent(r(0, 8)));
+    let mut last = LastWriters::default();
+    last.note(0x100, 0x110, 3);
+    assert_eq!(last.over(r(0x100, 0)), LiveLatest { range: r(0x100, 0), stamp: None, whole: false, complete: true });
+    assert_eq!(last.over(r(0x100, 0x10)), LiveLatest { range: r(0x100, 0x10), stamp: Some(3), whole: true, complete: true });
+}
+
+#[test]
+fn an_overwritten_refusal_of_another_queue_still_blocks_after_a_recorded_replacement() {
+    let r = |base, len| GuestRange { base, len };
+    let args = r(0x4000, 0xc);
+    let proves = |shared: &LiveBook, slot| {
+        shared.book.read().ordered_args.as_ref().is_some_and(|a| a.proves(slot, args.base, args.base + args.len, 7))
+    };
+    let shared = LiveBook::default();
+    publish_refusal(&shared, 0, args, 10);
+    assert!(!proves(&shared, 0), "nothing replaced it yet");
+    // A recorded write on the refusing queue, before any later command, replaces it: only that queue is proven.
+    shared.replace_arguments(0, &[args], 7);
+    assert!(proves(&shared, 0));
+    assert!(!proves(&shared, 1));
+    // The other queue's refusal over the same bytes is not ordered with that write: the replacement proves nothing about it.
+    publish_refusal(&shared, 1, args, 20);
+    assert!(!proves(&shared, 0));
+    let (blocked, _, newest) = indirect_read(&shared, 0, args);
+    assert!(blocked);
+    assert_eq!(newest, Some(LiveLatest { range: args, stamp: Some(20), whole: true, complete: true }));
+    // Even once that queue records its own replacement, queue 0's older refusal is still an unordered one for it.
+    shared.replace_arguments(1, &[args], 7);
+    assert!(!proves(&shared, 0));
+    assert!(!proves(&shared, 1));
+    // An unknown writer is never replaced away.
+    let shared = LiveBook::default();
+    publish_refusal(&shared, 0, args, 10);
+    shared.write().unknown = 1;
+    shared.replace_arguments(0, &[args], 7);
+    assert!(!proves(&shared, 0));
+}
+
+#[test]
+fn skipped_storage_group_veto_reads_local_and_shared_before_booking() {
+    let shared = LiveBook::default();
+    let mut delta = Unrun::default();
+    assert_eq!(UnrunBook::live_call(&shared, &mut delta).storage_group_veto(), None);
+    delta.unknown = 1;
+    assert_eq!(UnrunBook::live_call(&shared, &mut delta).storage_group_veto(), Some("unbounded_writer"));
+    delta.unknown = 0;
+    {
+        let mut g = shared.write();
+        g.ranged = 1;
+        shared.mark();
+    }
+    assert_eq!(UnrunBook::live_call(&shared, &mut delta).storage_group_veto(), Some("unbounded_writer"));
+    assert_eq!(UnrunBook::live().storage_group_veto(), Some("not_live"));
+}
+
+#[test]
+fn known_unrun_ranges_stay_exact_and_a_bounded_reach_does_not_narrow_an_unknown_writer() {
+    let r = |base, len| GuestRange { base, len };
+    let shared = LiveBook::default();
+    {
+        let mut first = Unrun { cmd: 7, ..Unrun::default() };
+        first.note(r(0x2000, 0x40));
+        let mut g = shared.write();
+        g.absorb(&first);
+        shared.mark();
+    }
+    // Positive: with no unknown writer, only the noted bytes are refused, on the shared book and through a later call.
+    let mut delta = Unrun { cmd: 8, ..Unrun::default() };
+    let book = UnrunBook::live_call(&shared, &mut delta);
+    assert!(book.covers(r(0x203c, 4)) && book.book().unwrap().covers_memory(r(0x2000, 0x40)));
+    assert!(!book.covers(r(0x2040, 4)) && !book.covers(r(0x1ffc, 4)), "a neighbour of a known write is not unknown memory");
+    assert!(!book.book().unwrap().covers_memory(r(0x9000, 0x100)));
+    assert_eq!(book.unknown(), 0);
+    // Negative: a writer with only a bounded reach is still a writer of unknown range, on its own delta and after publication.
+    let mut bounded = Unrun { cmd: 9, ..Unrun::default() };
+    bounded.raise_with("stage_store_pointer", true);
+    bounded.note_reach(0x4000, 0x4040);
+    assert_eq!(bounded.unbounded, 0);
+    assert!(bounded.covers(r(0x9000, 4)) && bounded.covers_memory(r(0x3ff0, 4)), "the reach starts at the base and may be cut: not exact");
+    shared.write().absorb(&bounded);
+    let mut later = Unrun { cmd: 10, ..Unrun::default() };
+    let book = UnrunBook::live_call(&shared, &mut later);
+    assert!(book.covers(r(0x9000, 4)) && book.covers_indirect(r(0x9000, 4)) && book.book().unwrap().covers_memory(r(0x9000, 4)));
+    assert!(!book.book().unwrap().covers_known(r(0x9000, 4)) && book.book().unwrap().covers_known(r(0x2000, 4)), "known ranges stay answerable beside it");
+    let g = shared.book.read();
+    assert_eq!((g.unknown, g.unbounded, g.reach.len()), (1, 0, 0), "the shared book keeps no reach to narrow from");
 }
 
 /// The cause of the one unknown a command raises ("one command, one unknown: the first thing about it that cannot be bounded") and whether every thing about
@@ -1234,6 +1890,15 @@ impl<'a> UnrunBook<'a> {
         }
     }
 
+    /// A bounded descriptor cannot disprove a different, unbounded writer.
+    pub(in crate::gpu::native_frame) fn storage_group_veto(&self) -> Option<&'static str> {
+        let Kind::Live(shared, delta) = &self.0 else { return Some("not_live") };
+        let unbounded = |b: &Unrun| b.unknown != 0 || b.ranged != 0;
+        if self.run_all() || self.tainted_now() { return Some("substitute"); }
+        if unbounded(delta) || shared.read().is_some_and(|g| unbounded(&g)) { return Some("unbounded_writer"); }
+        None
+    }
+
     pub(in crate::gpu::native_frame) fn what_if_replay_book(&self) -> &Unrun {
         match &self.0 {
             Kind::Replay(book) => book,
@@ -1262,6 +1927,31 @@ impl<'a> UnrunBook<'a> {
     /// Skipped commands that may have written anywhere (0 without a book).
     pub fn unknown(&self) -> u64 {
         self.book().map_or(0, |b| b.unknown())
+    }
+
+    /// Keep the first unknown writer and the displayed count from one read.
+    /// An unstamped count must not fall through to a packet-number lookup.
+    pub(in crate::gpu::native_frame) fn refusal_count(&mut self, indirect: bool) -> u32 {
+        let n = match &mut self.0 {
+            Kind::Live(shared, delta) => {
+                let g = shared.read();
+                let count = delta.unknown + g.as_ref().map_or(0, |u| u.unknown);
+                if indirect || count > 0 {
+                    delta.live_count_detail = true;
+                    delta.live_first_rseq = g.as_ref().and_then(|u| u.live_first_rseq);
+                }
+                count
+            }
+            Kind::Replay(u) => u.unknown,
+            Kind::None => 0,
+        };
+        n.min(u64::from(u32::MAX)) as u32
+    }
+
+    pub(in crate::gpu::native_frame) fn blocked_store_word(&mut self, addr: u64) {
+        if let Kind::Live(_, d) = &mut self.0 {
+            d.live_blocked_store.get_or_insert(addr);
+        }
     }
 
     /// See [`Unrun::raise`]; nothing without a book.
@@ -1445,6 +2135,16 @@ impl<'a> UnrunBook<'a> {
         self.book().is_some_and(|b| b.covers(r))
     }
 
+    /// Indirect dispatch and draw argument reads can follow an exact prior
+    /// replacement on the same live queue. A local refusal still vetoes the read.
+    /// A blocked read names the last refused publication over its bytes (`Unrun::source_stamp`).
+    pub(in crate::gpu::native_frame) fn covers_indirect(&self, r: GuestRange) -> bool {
+        match &self.0 {
+            Kind::Live(b, d) => d.covers(r) || BookRef::shared_covers(b, d, r, true, d.live_indirect_slot, true),
+            _ => self.covers(r),
+        }
+    }
+
     /// See [`Unrun::writer`]; none without a book. A live call: the lowest of the shared book's and the delta's.
     pub fn writer(&self, r: GuestRange) -> Option<u64> {
         match &self.0 {
@@ -1602,6 +2302,9 @@ pub struct ImageUses {
     /// Some texel fetch of the resource has TFE or LWE set (MIMG dword 0 bits 16 and 17; `images/envelope.rs` `image_uses`): counted under the suffix
     /// `:tfe` of `prt_nonresident_device_value` when it reads a non-resident layer.
     pub prt_tfe: bool,
+    /// Union of direct graphics image_sample_lz DMASKs. Zero means no
+    /// evidence. An unsupported use forces all four channels.
+    pub sample_mask: u8,
     /// The mip levels a fetch of the resource can reach, from its instructions and the S# each samples with
     /// ([`LevelReach`]); not known (the whole view) when the stage says nothing.
     pub reach: LevelReach,
@@ -1743,6 +2446,7 @@ impl ImageUses {
             prt_proven: self.prt_proven || o.prt_proven,
             prt_unproven: self.prt_unproven || o.prt_unproven,
             prt_tfe: self.prt_tfe || o.prt_tfe,
+            sample_mask: self.sample_mask | o.sample_mask,
             reach: self.reach.merge(o.reach),
         }
     }
@@ -1971,7 +2675,7 @@ pub trait ImageStore {
         self.color_pass_target(io, regs, slot, begin)
     }
 
-    /// Validate every pending fill before consuming any of them.
+    /// Validate every pending fill before recording the attachment clear.
     fn claim_attachment_clears(&mut self, colors: &[super::super::images::ColorClearJob], depth: Option<&super::super::images::DepthClearJob>)
         -> Result<super::super::targets::DepthLoad, &'static str>
     {
@@ -1980,6 +2684,9 @@ pub trait ImageStore {
         }
         depth.map_or(Ok(Default::default()), |clear| self.claim_depth_clear(clear))
     }
+
+    /// Consume the validated fills once attachment clear recording has begun.
+    fn take_attachment_clears(&mut self, _colors: &[super::super::images::ColorClearJob], _depth: Option<&super::super::images::DepthClearJob>) {}
 
     /// Recheck loaded cells and claim clear jobs at the Vulkan begin boundary.
     fn begin_color_pass(
@@ -1990,8 +2697,14 @@ pub trait ImageStore {
         if loads.iter().any(Option::is_some) && self.color_pass_holes(loads, area).iter().any(|holes| !holes.is_empty()) {
             return Err(super::super::draw::refusal::COLOR_LOAD_UNPROVEN);
         }
-        let depth_load = if colors.is_empty() && depth.is_none() { Default::default() } else { self.claim_attachment_clears(colors, depth)? };
+        if colors.is_empty() && depth.is_none() {
+            let depth_load = Default::default();
+            begin(depth_load);
+            return Ok(depth_load);
+        }
+        let depth_load = self.claim_attachment_clears(colors, depth)?;
         begin(depth_load);
+        self.take_attachment_clears(colors, depth);
         Ok(depth_load)
     }
 
@@ -2005,12 +2718,29 @@ pub trait ImageStore {
         self.mark_written_cover(surface.base, level, level, (layer, 1), super::super::images::Must::Whole);
     }
 
+    /// This exact LOAD failed solely on missing initialization of a fresh target.
+    fn fresh_rgb_target(&self, _surface: &Surface) -> bool { false }
+
+    /// Completed RGB-only raster store, exact sampled view and direct instruction uses.
+    fn sampled_rgb_current(&self, _surface: &Surface, _uses: ImageUses) -> bool { false }
+
+    /// Most stores do not publish live queue receipts. Their draw accounting is unchanged.
+    fn record_draw_stores(&mut self, _rec: &mut dyn Recorder, _cb: vk::CommandBuffer,
+        writes: &[Option<super::super::draw::color_pass::Read>], end: &std::sync::Arc<super::super::draw::color_pass::End>, at: At) {
+        self.record_color_stores(writes, end, at);
+    }
+
     fn record_color_stores(&mut self, writes: &[Option<super::super::draw::color_pass::Read>], _end: &std::sync::Arc<super::super::draw::color_pass::End>, _at: At) {
         for write in writes.iter().flatten() {
             self.mark_written_cover(write.surface.base, write.level, write.level, write.layers, super::super::images::Must::Nothing);
         }
     }
 
+    /// The shading rate attachment of a pass whose depth surface holds an HTILE rate (covdbz4, `images::vrsrate`): built into the open command
+    /// buffer outside a rendering instance, or the reason it cannot be (the draws then shade at the HTILE rate 1x1, `vrs_htile_rate_full`).
+    fn htile_rate_attachment(&mut self, _io: &mut Io<'_>, _source: super::super::images::RateSource, _caps: &crate::gpu::offer::FsrCaps) -> Result<super::super::images::RateAttachment, &'static str> {
+        Err("vrs_no_images")
+    }
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str>;
     fn depth_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) -> Result<Surface, &'static str> {
         self.depth_target(io, regs)
@@ -2046,6 +2776,11 @@ pub trait ImageStore {
         _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>,
     ) -> Result<vk::Sampler, &'static str> {
         self.sampler_compare(words, compare, uses)
+    }
+    /// Optional read-only snapshot of the actual written color image for a direct Dref binding.
+    /// No owner change. None keeps the original format refusal.
+    fn compare_snapshot(&mut self, _io: &mut Io<'_>, _words: &[u32; 8], _source: Surface) -> Result<Option<Surface>, &'static str> {
+        Ok(None)
     }
     /// Whether this optimal-tiling view format supports depth comparison on the device.
     fn depth_compare_format(&mut self, _format: vk::Format) -> bool {
@@ -2183,6 +2918,13 @@ pub trait ImageStore {
         let _ = regs;
         false
     }
+    /// A proved dispatch publishes its exact write and both fill records in one store call.
+    fn dispatch_fill(&mut self, io: &mut Io<'_>, r: GuestRange, word: u32, byte: Option<u8>, _receipt: Option<RecordedFill>) {
+        self.memory_written(r);
+        self.meta_filled(r, word);
+        if let Some(byte) = byte { self.memory_filled(io, r, byte); }
+    }
+
     /// A recorded dispatch is proven to have stored `byte` in every byte of the guest range `r`
     /// (`native_frame/fillproof.rs`). A surface this frame has used whose whole extent lies in `r` is cleared to what
     /// the byte means in its format and counts as written; a surface made later in the frame from memory still so
@@ -2290,6 +3032,33 @@ pub trait ImageStore {
     fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
         let _ = (lo, hi, layers);
         self.refused_write(base);
+    }
+    /// A skipped draw's color target with its current slot's register proof.
+    fn refused_color_target(&mut self, spec: &super::super::images::TargetSpec, _regs: &Regs, _slot: u32) {
+        self.refused_write_levels(spec.base, spec.mip, spec.mip, spec.store_layers());
+    }
+    /// Always book this owner, even when no grouped alias proof is available.
+    fn refused_storage_group(&mut self, t: &crate::gpu::desc::Tsharp, _group: &SkippedStorageGroup) {
+        let (lo, hi) = super::super::images::view_range(t);
+        self.refused_write_levels(t.base, lo, hi, super::super::images::texture_layers(&t.raw));
+    }
+    /// Bound a refused pixel storage write together with all of its color planes.
+    /// A backend without the combined proof must invalidate ordinary aliases.
+    fn refused_storage_with_colors(&mut self, t: &crate::gpu::desc::Tsharp, _regs: &Regs) {
+        let (lo, hi) = super::super::images::view_range(t);
+        self.refused_write_levels(t.base, lo, hi, super::super::images::texture_layers(&t.raw));
+    }
+    /// A skipped dispatch with a single known storage output. Keep its descriptor for alias bounds.
+    fn refused_storage_write(&mut self, t: &crate::gpu::desc::Tsharp) {
+        let (lo, hi) = super::super::images::view_range(t);
+        self.refused_write_levels(t.base, lo, hi, super::super::images::texture_layers(&t.raw));
+    }
+    /// [`ImageStore::refused_write_levels`] by a refused or skipped writer of a depth target that writes the `aspects` (the draw's own decision,
+    /// `DsRegs::facts`): a store that keeps its rows per aspect (`NativeImages`) makes the row depth only when the STENCIL aspect is not in
+    /// `aspects`. The default is the aspect-blind call (every row may have reached every aspect).
+    fn refused_depth_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), aspects: vk::ImageAspectFlags) {
+        let _ = aspects;
+        self.refused_write_levels(base, lo, hi, layers);
     }
     /// [`ImageStore::refused_write`] for the array layers `layers` (first, count) of the surface's base level.
     fn refused_write_layers(&mut self, base: u64, layers: (u32, u32)) {
@@ -2480,6 +3249,28 @@ pub trait ImageStore {
         self.start_holes(base)
     }
 
+    /// The pieces a draw into the depth surface at `base` (target layers `layers`: first, count) is cut into where a partially resident plane's
+    /// FAULT_BEHAVIOR acts on a page that is not resident (covdbz4, `images/prtfault.rs`); None where the draw is not cut (the default: a store
+    /// with no depth image, and every draw whose planes ask nothing of a missing page).
+    fn prt_fault_pieces(&self, _arena: &dyn Arena, _base: u64, _layers: (u32, u32), _ask: &super::super::images::PrtFaultAsk)
+        -> Result<Option<super::super::images::PrtFaultCut>, &'static str> {
+        Ok(None)
+    }
+
+    /// The scratch plan of a draw the cut does not serve (covdbz6, `images/prtfault.rs`: the scratch round trip): the holes of each plane the draw uses per
+    /// layer of `layers` (first, count) inside its region, and the values the scratch holds over them. Ok(None) where there is no hole (the draw is as it is);
+    /// Err with a name where it cannot be served. The default (a store with no depth image): no hole.
+    fn prt_fault_scratch_plan(&self, _arena: &dyn Arena, _base: u64, _layers: (u32, u32), _ask: &super::super::images::PrtScratchAsk)
+        -> Result<Option<super::super::images::PrtScratchPlan>, &'static str> {
+        Ok(None)
+    }
+
+    /// The scratch depth/stencil image for the depth surface at `base` and its view over `layers` (first, count) (covdbz6, `images/prtscratch.rs`), made
+    /// on the first call and kept. The default refuses by name.
+    fn prt_fault_scratch(&mut self, _base: u64, _layers: (u32, u32), _level: u32) -> Result<Surface, &'static str> {
+        Err("target_prt_fault_scratch_unmade")
+    }
+
     /// Whether a running group's image generation or owed bytes require a rebind.
     fn group_refill_owed(&self, uses: &[RefillUse], _depth: Option<Surface>) -> bool {
         self.refill_owed(uses)
@@ -2599,6 +3390,11 @@ pub trait ImageStore {
     ) {
         self.refill_overwritten(base, level, rects);
     }
+    /// After `refill_overwritten`, for the same recorded dispatch: its proven rectangles with the store's T# words, for the DCC keys the store rewrote
+    /// (`images/dcckeys.rs`, `store_proved_dcc_overwrite`; live only). Nothing by default.
+    fn store_proved_dcc_overwrite(&mut self, words: &[u32; 8], base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, super::super::images::CoverRect)>) {
+        let _ = (words, base, level, rects);
+    }
 
     /// Whether a buffer reader of `r` is owed a [`ImageStore::sync_to_arena`]: an image whose guest memory meets `r` holds the newest bytes,
     /// or the save names GPU-image memory in `r` that no image of the store covers. A pure query (nothing is recorded); false by default.
@@ -2631,6 +3427,28 @@ pub trait ImageStore {
     fn guest_syncs(&self) -> (u64, u64) {
         (0, 0)
     }
+    fn live_cell_range(&self, _surface: Surface, _layer: u32) -> Option<GuestRange> { None }
+    fn live_cell_stamps(&self, _surface: Surface, _layer: u32, _rect: super::super::images::CoverRect) -> Option<(GuestRange, u64, u64)> { None }
+    fn live_view_layer(&self, surface: Surface, layer: u32, layers: (u32, u32)) -> Option<GuestRange> {
+        if layers == (layer, 1) { self.live_cell_range(surface, layer) } else { None }
+    }
+    fn live_view_stamps(&self, surface: Surface, layer: u32, layers: (u32, u32), rect: super::super::images::CoverRect) -> Option<(GuestRange, u64, u64)> {
+        if layers == (layer, 1) { self.live_cell_stamps(surface, layer, rect) } else { None }
+    }
+    fn live_complete_stamps(&self, _surface: Surface, _layer: u32, _layers: (u32, u32)) -> Option<(GuestRange, u64, u64)> { None }
+    fn live_dispatch_prior(&self, _base: u64, _image: vk::Image, _layers: (u32, u32)) -> bool { false }
+    fn mark_dispatch_update(&mut self, _io: &mut Io<'_>, _cb: vk::CommandBuffer, surface: Surface, layers: (u32, u32)) {
+        self.mark_written_cover(surface.base, 0, 0, layers, super::super::images::Must::Nothing);
+    }
+    fn reserve_dispatch_cell(&mut self, _io: &mut Io<'_>, _cb: vk::CommandBuffer, _surface: Surface, _layers: (u32, u32)) {}
+    fn mark_dispatch_volume(&mut self, _io: &mut Io<'_>, _cb: vk::CommandBuffer, surface: Surface) {
+        self.mark_written_cover(surface.base, 0, 0, (0, 1), super::super::images::Must::Whole);
+    }
+    fn mark_dispatch_rect(&mut self, _io: &mut Io<'_>, _cb: vk::CommandBuffer, surface: Surface,
+        level: u32, layer: u32, _layers: (u32, u32), rect: super::super::images::CoverRect) {
+        self.mark_written_cover(surface.base, level, level, (layer, 1), super::super::images::Must::Rect { rect, extent: (0, 0) });
+    }
+
     /// A live engine, one store behind a short lock for every queue (`live::LockedImages`): the queue (`slot`) whose fetch follows (the
     /// write ledger books its writes to that queue). Nothing by default.
     fn live_caller(&mut self, slot: usize) {
@@ -2879,10 +3697,9 @@ pub trait ShaderStore: ComputeStore {
         let _ = req;
         super::super::forms::Form::Refused(super::super::forms::refusal::NO_SOURCE)
     }
-    /// The content hashes of compute programs the store built with no shader object next to their code, from the
-    /// registers every dispatch of the program ran with (`from_registers`). The walk accepts a program at an
-    /// address no header names only if its code hashes to one of these.
-    fn headerless_compute(&self) -> Vec<u64> {
+    /// Candidates for saved code with no adjacent shader object. Module keys also
+    /// require independent evidence of read-only module backing in the saved frame.
+    fn headerless_compute(&self) -> Vec<super::super::compute::ReplayKey> {
         Vec::new()
     }
     /// Why the store input refused the dispatch whose packet is at `packet` (the name `storecap` wrote), when the
@@ -2942,6 +3759,9 @@ impl<'a> Ctx<'a> {
 /// Lane B: called by the walk at each draw, with the register file after the packet's own writes (`c.regs`).
 /// A skipped draw names its hole (address and screen area) and returns the verdict for the rows.
 pub trait DrawConsumer {
+    /// Single-frame strict replay only, selected before the first ring allocation.
+    fn select_indirect_trace(&mut self, _windows: &str) -> bool { false }
+    fn copy_indirect_trace(&mut self, _rec: &mut dyn Recorder) -> Option<super::super::draw::indirect_trace::Pending> { None }
     fn take_table_census(&mut self) -> Option<super::super::compute::TableExtentCounts> { None }
     fn take_census_rows(&mut self) -> super::allwhy::CensusRows { Default::default() }
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict;

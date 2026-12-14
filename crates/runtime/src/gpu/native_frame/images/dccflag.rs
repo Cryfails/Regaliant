@@ -160,6 +160,8 @@ mod tests {
             stencil_hole: false,
             stencil_fill: None,
             stencil_absorbed: false,
+            carried: Vec::new(),
+            stencil_served: None,
             stencil_tiled: false,
             stencil_sw_mode: 0,
             depth_layout: None,

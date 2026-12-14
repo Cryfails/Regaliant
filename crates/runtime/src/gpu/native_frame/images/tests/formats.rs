@@ -172,8 +172,8 @@ fn with_format(id: u32) -> [u32; 8] {
 }
 
 /// The T# FORMAT ids the old table leaves out and the native path's map (`vkformat`) takes where the device offers the format:
-/// 10_10_10_2 UNORM SNORM UINT SINT (repacked), 2_10_10_10 SNORM and SINT, 1_5_5_5, 5_5_5_1 and 4_4_4_4.
-const NATIVE_ONLY: [u16; 9] = [44, 45, 48, 49, 51, 55, 134, 135, 136];
+/// 10_10_10_2 UNORM SNORM UINT SINT (repacked), 2_10_10_10 SNORM and SINT, 1_5_5_5, 5_5_5_1, 4_4_4_4 and 4_4 (R4G4).
+const NATIVE_ONLY: [u16; 10] = [44, 45, 48, 49, 51, 55, 134, 135, 136, 137];
 
 /// Every id the table maps (the answer must be non-None for exactly these).
 fn mapped_t_ids() -> Vec<u16> {
@@ -230,7 +230,7 @@ fn every_t_format_id_maps_to_the_format_its_name_says() {
         let spec = texture_spec(&with_format(id as u32)).map(|s| s.format);
         match got {
             Some(f) => assert_eq!(spec, Ok(f), "texture_spec of T# FORMAT {id}"),
-            // The native path's own map (`vkformat`) takes the nine colour layouts the old table leaves out (here on a device that offers
+            // The native path's own map (`vkformat`) takes the ten colour layouts the old table leaves out (here on a device that offers
             // them all); every other id the table refuses stays the named refusal.
             None if NATIVE_ONLY.contains(&id) => assert_eq!(spec, crate::gpu::native_frame::images::tsharp::vkformat::resolve(id).map(|n| n.format), "texture_spec of T# FORMAT {id}"),
             None => assert_eq!(spec, Err(name::TEXTURE_FORMAT), "texture_spec of T# FORMAT {id}"),
@@ -283,7 +283,7 @@ fn storage_format_keeps_every_format_but_is_named_for_srgb() {
                 let sampled = texture_spec(&words).unwrap();
                 let stored = texture_spec_view(&words, false, store, true).unwrap();
                 assert_eq!((sampled.format, stored.format), (nf, nf), "native view format of T# FORMAT {id}");
-                let expected = matches!(id, 44 | 45 | 48 | 49 | 135).then_some(name::TEXTURE_STORAGE_CHANNEL_ORDER);
+                let expected = matches!(id, 44 | 45 | 48 | 49 | 135 | 137).then_some(name::TEXTURE_STORAGE_CHANNEL_ORDER);
                 assert_eq!(storage_view_refusal(&stored, true), expected, "T# FORMAT {id}");
                 continue;
             }
@@ -300,6 +300,39 @@ fn storage_format_keeps_every_format_but_is_named_for_srgb() {
     // Must change nothing: the title's colour formats are not sRGB-named and keep their format in a storage view.
     assert!(!view_format_is_srgb(&with_format(56)));
     assert_eq!(texture_spec_view(&with_format(56), false, store, true).unwrap().format, vk::Format::R8G8B8A8_UNORM);
+}
+
+/// T# 4_4 UNORM (137, Mesa `GFX10_FORMAT`): two 4-bit fields in one byte, x in bits 0..3 (`rdna::format` lists the widths from the least significant bit
+/// up). Vulkan `R4G4_UNORM_PACK8` has R in bits 4..7 and G in bits 0..3 (Vulkan Formats), so stored x is G and y is R: `chan` [1, 0, 2, 3]. The old
+/// table has no entry (still refused by it), the element sizes agree (one byte), and the native map takes it only where the device offers the format.
+#[test]
+fn the_4_4_texture_format_is_r4g4_in_the_other_channel_order_and_only_where_the_device_offers_it() {
+    use vkformat::made_up_device;
+    let g = rdna::format::gfx10(137).unwrap();
+    assert_eq!((g.name, g.bits, g.bytes(), g.num), ("4_4_UNORM", [4, 4, 0, 0], 1, rdna::format::Num::Unorm));
+    assert_eq!(format_table::base_format(137), None);
+    assert_eq!(oracle::vk_format(137), None);
+    let r4g4 = vk::Format::R4G4_UNORM_PACK8;
+    assert_eq!(format_table::aspect_bytes(r4g4, vk::ImageAspectFlags::COLOR), Some(1));
+    assert_eq!(oracle::texel_bytes(r4g4), 1);
+    assert_eq!(format_table::color(r4g4).map(|c| (c.kind, c.channels)), Some((rdna::format::Num::Unorm, 2)));
+    assert_eq!(format_table::snapshot_plane(r4g4), None);
+    // Offered: a sampled and a storage view of the one format, in the other channel order (a storage view refuses that order by name).
+    made_up_device(None);
+    let store = ImageUses { store: true, forms: envelope::F_STORE, ..Default::default() };
+    let words = with_format(137);
+    let (sampled, stored) = (texture_spec(&words).unwrap(), texture_spec_view(&words, false, store, true).unwrap());
+    assert_eq!((sampled.format, sampled.chan), (r4g4, [1, 0, 2, 3]));
+    assert_eq!(storage_view_refusal(&stored, true), Some(name::TEXTURE_STORAGE_CHANNEL_ORDER));
+    assert_eq!(storage_view_refusal(&sampled, false), None);
+    // Not offered (the device reports no R4G4, only its neighbours): the named refusal, never R8G8 or R4G4B4A4.
+    let full = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR | vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
+    made_up_device(Some((true, [vk::Format::R8G8_UNORM, vk::Format::R8_UNORM, vk::Format::R4G4B4A4_UNORM_PACK16].into_iter().map(|f| (f, full)).collect())));
+    assert_eq!(texture_spec(&words).unwrap_err(), name::TEXTURE_FORMAT_NOT_OFFERED);
+    assert_eq!(texture_spec_view(&words, false, store, true).unwrap_err(), name::TEXTURE_FORMAT_NOT_OFFERED);
+    made_up_device(None);
+    // Must change nothing: 8_8 (the neighbouring two channel id) is the old table's R8G8 with the identity order.
+    assert_eq!(texture_spec(&with_format(14)).map(|s| (s.format, s.chan)), Ok((vk::Format::R8G8_UNORM, vkformat::IDENTITY_CHAN)));
 }
 
 /// covcb2t: the swap 0 (STD) pairs whose Vulkan format has no T# id of the same bits (`format_table::swapped_color_pair`): 2_10_10_10 SNORM and
@@ -511,11 +544,11 @@ fn the_depth_stencil_and_compressed_predicates_cover_every_vulkan_format_the_tab
     for (z, s, want) in [
         (0u32, 0u32, Err(name::TARGET_UNBOUND)),
         (1, 0, Ok((vk::Format::D16_UNORM, false))),
-        (2, 0, Err(name::TARGET_FORMAT)),
+        (2, 0, Ok((vk::Format::X8_D24_UNORM_PACK32, false))),
         (3, 0, Ok((vk::Format::D32_SFLOAT, false))),
-        (0, 1, Err(name::TARGET_ZS_FORMAT)),
-        (1, 1, Err(name::TARGET_ZS_FORMAT)),
-        (2, 1, Err(name::TARGET_ZS_FORMAT)),
+        (0, 1, Ok((vk::Format::S8_UINT, true))),
+        (1, 1, Ok((vk::Format::D16_UNORM_S8_UINT, true))),
+        (2, 1, Ok((vk::Format::D24_UNORM_S8_UINT, true))),
         (3, 1, Ok((vk::Format::D32_SFLOAT_S8_UINT, true))),
     ] {
         let mut r = Regs::new();
@@ -531,7 +564,7 @@ fn the_depth_stencil_and_compressed_predicates_cover_every_vulkan_format_the_tab
             assert_eq!(vkformat::has_stencil(f), st);
             let a = vkformat::image_aspects(f);
             assert_eq!(a.contains(vk::ImageAspectFlags::STENCIL), st);
-            assert!(a.contains(vk::ImageAspectFlags::DEPTH) || !st);
+            assert!(a.contains(vk::ImageAspectFlags::DEPTH) || !st || f == vk::Format::S8_UINT);
         }
     }
 }

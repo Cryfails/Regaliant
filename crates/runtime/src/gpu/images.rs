@@ -2224,7 +2224,9 @@ fn is_block(fmt: u16) -> bool {
 pub fn texel_bytes(f: vk::Format) -> u32 {
     use vk::Format as F;
     match f {
-        F::R8_UNORM | F::R8_SNORM | F::R8_UINT | F::R8_SINT | F::R8_SRGB | F::S8_UINT => 1,
+        F::R8_UNORM | F::R8_SNORM | F::R8_UINT | F::R8_SINT | F::R8_SRGB | F::S8_UINT
+        // The 8 bit pack the native path maps a T# 4_4 to (`native_frame/images/vkformat.rs`); the old core maps none of it.
+        | F::R4G4_UNORM_PACK8 => 1,
         F::R16_UNORM | F::R16_SNORM | F::R16_UINT | F::R16_SINT | F::R16_SFLOAT | F::R8G8_UNORM | F::R8G8_SNORM | F::R8G8_UINT | F::R8G8_SINT | F::R8G8_SRGB | F::B5G6R5_UNORM_PACK16 | F::D16_UNORM
         // The 16 bit packs the native path maps a T# 4_4_4_4, 1_5_5_5 or 5_5_5_1 to (`native_frame/images/vkformat.rs`); the old core maps none of them.
         | F::A4B4G4R4_UNORM_PACK16 | F::R4G4B4A4_UNORM_PACK16 | F::A1B5G5R5_UNORM_PACK16_KHR | F::A1R5G5B5_UNORM_PACK16 | F::R5G5B5A1_UNORM_PACK16 => 2,
@@ -3051,6 +3053,8 @@ pub fn order_lane(ord: u64) -> u64 {
 /// `replay::plan_gimg`). Frames are the old core's own flip counts; 0 is unknown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RecGen {
+    /// Actual aspect read into this record. Depth and stencil have colour formats in the save.
+    pub aspect: vk::ImageAspectFlags,
     /// GPU work wrote the image (`Image::gpu_written`).
     pub gpu_written: bool,
     /// Blocks GPU work stored through block views are in it (`Image::gpu_parts`): not a plain write generation.
@@ -5385,12 +5389,13 @@ fn flip_census(ns: u64) {
     FLIP_CUR[2].fetch_add(ns, Relaxed);
 }
 
-/// The texture streaming census's line ("" before a chunk).
+/// Old tracker activity. Report zero explicitly to distinguish a clean run from a missing sample.
 pub fn stream_status() -> String {
     use std::sync::atomic::Ordering::Relaxed;
     let chunks = STREAM_STATS[0].load(Relaxed);
     if chunks == 0 {
-        return String::new();
+        let marked = STREAM_STATS[2].load(Relaxed);
+        return format!("    legacy stream counts: chunks={chunks} marked={marked}\n");
     }
     let names = ["< 1 ms", "1-5 ms", "5-20 ms", "20-100 ms", "0.1-1 s", "1 s or more", "none"];
     let part = |w: usize| -> String {
@@ -10176,7 +10181,7 @@ impl Images {
         for k in keys {
             let Some((image, rg)) = self.map.get(&k).map(|i| {
                 let (wrote, last, made, made_ord, wrote_ord) = i.used.gens();
-                (i.image, RecGen { gpu_written: i.gpu_written, parts: !i.gpu_parts.is_empty(), wrote, last, made, made_ord, wrote_ord, span: i.span })
+                (i.image, RecGen { aspect: vk::ImageAspectFlags::COLOR, gpu_written: i.gpu_written, parts: !i.gpu_parts.is_empty(), wrote, last, made, made_ord, wrote_ord, span: i.span })
             }) else {
                 continue;
             };
@@ -10202,7 +10207,7 @@ impl Images {
                     Ok(d) => {
                         out.push(tex(k.base, plane_fmt.as_raw(), d));
                         out_srcs.push(None);
-                        out_gens.push(rg);
+                        out_gens.push(RecGen { aspect: vk::ImageAspectFlags::DEPTH, ..rg });
                     }
                     Err(e) => {
                         refused.push(("gpu_image_read_failed", k.base, e));
@@ -10215,7 +10220,7 @@ impl Images {
                         Ok(d) => {
                             out.push(tex(sb, vk::Format::R8_UINT.as_raw(), d));
                             out_srcs.push(None);
-                            out_gens.push(rg);
+                            out_gens.push(RecGen { aspect: vk::ImageAspectFlags::STENCIL, ..rg });
                             room -= texels(1, (1, 1));
                         }
                         Err(e) => refused.push(("gpu_image_read_failed", sb, e)),

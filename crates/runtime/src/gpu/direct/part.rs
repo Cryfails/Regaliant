@@ -784,7 +784,7 @@ pub(super) fn live_witnesses(clip: (u32, u32), clamp: u32, shader: (u32, u32), v
 // (`emit::State::from_facts`) both call, each with its own inputs: the old side fills them from the CP's registers,
 // the native side from sealed records. No lock, no allocation.
 
-pub(in crate::gpu) use super::emit::{BiasUnit, RasterEmission, State as EmitState, Viewport as EmitViewport};
+pub(in crate::gpu) use super::emit::{attachment_texel, combine_log2, fsr_row, note_htile_full, BiasUnit, Fsr, RasterEmission, State as EmitState, Viewport as EmitViewport};
 pub(in crate::gpu) use super::emit::{Conservative, Degenerate, DiscardRects, LineStipple, PaEmit};
 pub(in crate::gpu) use super::emit::{BIAS_UNIT_RANGE, BIAS_UNORM_ON_FLOAT, POINT_SIZE_ONE, POINT_SIZE_VERTEX};
 
@@ -1995,5 +1995,84 @@ mod tests {
             assert_eq!(reason.name(), name);
             assert_eq!(Refusal::ALL.iter().filter(|other| other.name() == name).count(), 1, "{name}");
         }
+    }
+
+    /// The mirror-bound indirect predicates named in the code of `text` (comment lines, trailing comments and
+    /// `#[cfg(test)] mod` blocks gone): `card_check` (reads `resident::MIRROR_BASE`..`MIRROR_END`), the `sh_decide`
+    /// family over it, and their `ShGlobals`/`ShSource` inputs. `base_ok` counts only when named through `part` (a path
+    /// or a `part::{..}` import): `depthproof::base_ok` is the native reader's own.
+    fn mirror_predicates(text: &str) -> Vec<&'static str> {
+        let delta = |l: &str| l.matches('{').count() as i32 - l.matches('}').count() as i32;
+        let mut code = String::new();
+        let mut skip: Option<i32> = None;
+        let mut lines = text.lines().peekable();
+        while let Some(line) = lines.next() {
+            if let Some(depth) = &mut skip {
+                *depth += delta(line);
+                if *depth <= 0 { skip = None; }
+                continue;
+            }
+            if line.trim() == "#[cfg(test)]" && lines.peek().is_some_and(|next| next.trim_start().starts_with("mod ")) {
+                let head = lines.next().unwrap_or("");
+                if delta(head) > 0 { skip = Some(delta(head)); }
+                continue;
+            }
+            if line.trim_start().starts_with("//") { continue; }
+            let line = match line.find("//") { Some(at) if !line[..at].contains('"') => &line[..at], _ => line };
+            code.push_str(line);
+            code.push('\n');
+        }
+        let mut found: Vec<&'static str> =
+            ["card_check", "sh_decide", "ShGlobals", "ShSource"].into_iter().filter(|name| code.contains(name)).collect();
+        let through_part = code.contains("part::base_ok") || code.match_indices("part::{").any(|(at, _)| {
+            let rest = &code[at..];
+            rest[..rest.find('}').unwrap_or(rest.len())].split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "base_ok")
+        });
+        if through_part { found.push("base_ok"); }
+        found
+    }
+
+    #[test]
+    fn g448_mirror_predicate_scan_reads_code_only() {
+        // Negative: comments, a test module and the native reader's own `depthproof::base_ok` name nothing.
+        let text = "// card_check(s)\nuse crate::gpu::native_frame::images::depthproof::base_ok;\nlet a = depthproof::base_ok(b, 0); // sh_decide\n#[cfg(test)]\nmod t {\n    fn f() { card_check(); }\n}\nlet c = 1;\n";
+        assert_eq!(mirror_predicates(text), Vec::<&str>::new());
+        // Positive: a split `part::{..}` import, a type and a qualified call are found, and code after a test module is read.
+        let text = "use crate::gpu::native_pass::direct::part::{\n    EmitState, base_ok,\n};\nlet g: ShGlobals = x;\n";
+        assert_eq!(mirror_predicates(text), vec!["ShGlobals", "base_ok"]);
+        let text = "#[cfg(test)]\nmod t {\n    fn f() {}\n}\nlet r = part::card_check(&s, true, 0, 0, a, 20);\n";
+        assert_eq!(mirror_predicates(text), vec!["card_check"]);
+    }
+
+    /// G448: `card_check` reads the old resident mirror's range for core2's indirect card path. Its only production route is
+    /// the old command processor (`cp.rs`: `LiveSh`, `impl C3Port for Cp`, which drives `native_pass::packet::c2w` and its
+    /// `prepare::freeze` â†’ `sh_decide_at`). A native boot never builds a `Cp` (`gpu::worker` is not spawned and `submit`
+    /// returns at `native_frame::intake`), so the native reader must not reach these predicates by any other name either.
+    #[test]
+    fn g448_native_frame_never_names_the_mirror_bound_indirect_predicates() {
+        let gpu = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gpu");
+        let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        // Positive control: the old-core callers are seen by the same scan.
+        let cp = mirror_predicates(&read(&gpu.join("cp.rs")));
+        assert!(cp.contains(&"ShSource") && cp.contains(&"ShGlobals"), "{cp:?}");
+        let c2w = gpu.join("native_pass").join("packet").join("c2w");
+        assert!(mirror_predicates(&read(&c2w.join("prepare.rs"))).contains(&"sh_decide"));
+        assert!(mirror_predicates(&read(&c2w.with_extension("rs"))).contains(&"sh_decide"));
+        // Negative: no production file of the native reader names one.
+        let mut stack = vec![gpu.join("native_frame")];
+        let mut files = 0;
+        while let Some(dir) = stack.pop() {
+            for path in std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()) {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                if path.is_dir() {
+                    if name != "tests" && name != "fixtures" { stack.push(path); }
+                    continue;
+                }
+                if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") || name == "source_wall.rs" { continue; }
+                files += 1;
+                assert_eq!(mirror_predicates(&read(&path)), Vec::<&str>::new(), "{}", path.display());
+            }
+        }
+        assert!(files > 0);
     }
 }

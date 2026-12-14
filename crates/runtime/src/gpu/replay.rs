@@ -914,8 +914,18 @@ impl Run {
     }
 }
 
+/// The refusal of an old-core tool in a native boot (pure): `native` is `native_frame::selected()`. The old core's replay and save
+/// tools hold and record the old command processor's submissions; in a native boot that core is not running, and asking whether it
+/// may execute (`exec::enabled`) is itself old-core work, so this is answered before that query.
+fn old_core_tool_refusal(native: bool, tool: &str) -> Option<String> {
+    native.then(|| format!("the {tool} tool runs in an old-core boot (DS_NATIVE_FRAME unset)"))
+}
+
 /// Arms a replay of `iterations` iterations (see the module documentation).
 pub fn start(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) -> Result<(), String> {
+    if let Some(why) = old_core_tool_refusal(super::native_frame::selected(), "replay") {
+        return Err(why);
+    }
     if !super::exec::enabled() {
         return Err("GPU execution is off".into());
     }
@@ -1201,11 +1211,12 @@ fn take_map_planes() -> Vec<MapPlane> {
 /// The old core runs every frame as it does without the tool (the title is held at frame boundaries only).
 pub fn start_save(dir: Option<std::path::PathBuf>, frames: u32, screen: String) -> Result<(), String> {
     use super::native_frame::savefmt::BlockStore;
+    // (The native refusal comes before the old core's availability query, `exec::enabled`.)
+    if let Some(why) = old_core_tool_refusal(super::native_frame::selected(), "save") {
+        return Err(why);
+    }
     if !super::exec::enabled() {
         return Err("GPU execution is off".into());
-    }
-    if super::native_frame::selected() {
-        return Err("the save tool runs in an old-core boot (DS_NATIVE_FRAME unset)".into());
     }
     if !crate::mem::save_ww_possible() {
         return Err("the save tool needs write watching of guest memory, not section-backed memory or view windows (the CPU's writes are taken per submission)".into());
@@ -1438,11 +1449,14 @@ fn image_kind(name: &str) -> bool {
 /// or HTILE name is covered when its image is: the old core's image is plain, the metadata plane is no state of it, and a reader
 /// that makes the image from its texels needs no metadata (`images::NativeImages::target`, `dcc_saved`).
 ///
-/// The writer rule for a base that holds records of several shapes (`replaced_records`): a record of a shape no reader (a T# of the
+/// An exact colour upload with a single known device plane owner is redundant even for a named shape.
+/// For several shapes (`replaced_records`), a record of a shape no reader (a T# of the
 /// frame) or target of the frame asks for is not saved when GPU work wrote the same memory through another shape after the old core
 /// last changed that record; `dropped` holds those records (indices into the read's images) and `notes` names each (`RECORD_REPLACED`).
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(super) struct GimgPlan {
+    /// Subset of dropped records that must never be registered as sources of frame-zero references.
+    duplicate_uploads: std::collections::BTreeSet<usize>,
     pub dropped: Vec<usize>,
     pub keep: Vec<usize>,
     pub holes: Vec<(String, u64)>,
@@ -1522,7 +1536,7 @@ fn rec_text(t: &super::native_frame::savefmt::SavedTexels) -> String {
 ///
 /// A record is asked for when a T# of the frame reads its shape (`rec_fits_key`) or a target of the frame at the base is of its plane
 /// (`holes`: `target_contents` any, `target_depth` a depth plane, `target_stencil` the stencil plane; a target's hole carries no
-/// shape). With no T# of the frame at the base no shape is asked: every record stays. A record that is not asked for is not saved
+/// shape). With no T# at the base only duplicate uploads can be removed. A record that is not asked for is not saved
 /// when another record at the base of another shape (`rec_shape`: the engine's `Family` test, `reshape_of`) was written by GPU
 /// work (a draw or a storage binding: `RecGen::wrote`) in a later frame than anything the old core noted of the record (`RecGen::last`:
 /// made, uploaded, written, used), the writer's texels cover the record's, and the record holds no block-view parts: the memory
@@ -1540,6 +1554,41 @@ fn rec_text(t: &super::native_frame::savefmt::SavedTexels) -> String {
 struct Replaced {
     dropped: std::collections::BTreeMap<usize, (u64, String)>,
     kept: Vec<(&'static str, u64, String)>,
+    duplicate_uploads: std::collections::BTreeSet<usize>,
+}
+
+/// One device plane may share its entire saved spec with an upload that was never GPU-owned.
+/// The colour format alone cannot identify a plane. Keep all contenders if any ownership is
+/// unknown, partial or contested. A use stamp on the upload is not a write.
+fn plane_for_upload(r: usize, at: &[usize], images: &[super::native_frame::savefmt::SavedTexels], gens: &[super::images::RecGen]) -> Option<usize> {
+    use ash::vk::{Format, ImageAspectFlags as Aspect};
+    let upload = |g: &super::images::RecGen| g.aspect == Aspect::COLOR && !g.gpu_written && !g.parts && g.wrote == 0;
+    if !upload(gens.get(r)?) {
+        return None;
+    }
+    let spec = rec_spec(&images[r]);
+    let aspect = match Format::from_raw(spec.1) {
+        Format::R32_SFLOAT | Format::R16_UNORM => Aspect::DEPTH,
+        Format::R8_UINT => Aspect::STENCIL,
+        _ => return None,
+    };
+    let mut owner = None;
+    for &w in at {
+        if rec_spec(&images[w]) != spec {
+            continue;
+        }
+        let g = gens.get(w)?;
+        if upload(g) {
+            continue;
+        }
+        if owner.is_some() || g.aspect != aspect || !g.gpu_written || g.parts || g.wrote == 0
+            || images[w].data.is_empty() || images[w].data.len() != images[r].data.len()
+        {
+            return None;
+        }
+        owner = Some(w);
+    }
+    owner
 }
 
 fn replaced_records(holes: &[(String, u64)], meta_bases: &[(u64, u64)], textures: &[super::desc::Tsharp], images: &[super::native_frame::savefmt::SavedTexels], gens: &[super::images::RecGen], by_base: &std::collections::HashMap<u64, Vec<usize>>) -> Replaced {
@@ -1556,6 +1605,15 @@ fn replaced_records(holes: &[(String, u64)], meta_bases: &[(u64, u64)], textures
         }
     }
     let mut out = Replaced::default();
+    // Include unnamed bases. A later frame can be the first to name an image held at frame zero.
+    for (&base, at) in by_base.iter().filter(|(_, at)| at.len() > 1) {
+        for &r in at {
+            if let Some(w) = plane_for_upload(r, at, images, gens) {
+                out.duplicate_uploads.insert(r);
+                out.dropped.insert(r, (base, format!("{} colour upload replaced by GPU {:?} readback {}", rec_text(&images[r]), gens[w].aspect, rec_text(&images[w]))));
+            }
+        }
+    }
     for (base, ks) in &kinds {
         let Some(at) = by_base.get(base).filter(|v| v.len() > 1) else { continue };
         let keys: Vec<super::images::ImageKey> = textures.iter().filter(|t| t.base == *base).filter_map(super::images::Images::key_of).collect();
@@ -1563,6 +1621,9 @@ fn replaced_records(holes: &[(String, u64)], meta_bases: &[(u64, u64)], textures
             continue;
         }
         for &r in at {
+            if out.duplicate_uploads.contains(&r) {
+                continue;
+            }
             let (rec, rs) = (&images[r], rec_spec(&images[r]));
             let asked = keys.iter().any(|key| rec_fits_key(&rs, key))
                 || ks.iter().any(|k| match *k {
@@ -1699,12 +1760,19 @@ pub(super) fn plan_gimg(holes: &[(String, u64)], meta_bases: &[(u64, u64)], text
         }
     }
     plan.keep = keep.into_iter().collect();
+    plan.duplicate_uploads = replaced.duplicate_uploads;
     for (k, (base, why)) in replaced.dropped {
         plan.dropped.push(k);
         plan.notes.push((RECORD_REPLACED.to_string(), base, why));
     }
     plan.notes.extend(replaced.kept.into_iter().map(|(n, base, why)| (n.to_string(), base, why)));
     plan
+}
+
+/// Keep indices aligned with the read and its source bits. Registering an obsolete upload
+/// would let a later byte match put it back alongside the plane in frame zero via needed0.
+fn first_image_ids(images: &[super::native_frame::savefmt::SavedTexels], plan: &GimgPlan) -> Vec<Option<super::native_frame::savefmt::GimgIdentity>> {
+    images.iter().enumerate().map(|(k, t)| (!plan.duplicate_uploads.contains(&k)).then(|| super::native_frame::savefmt::gimg_identity(t))).collect()
 }
 
 /// One frame recorded for the save: from a held submission after a flip (the first frame waits for it; later frames
@@ -1966,8 +2034,8 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
     // frame 0's file alone, and a surface a later frame first reads was held by the device then).
     let mut first_read: Option<Vec<super::native_frame::savefmt::SavedTexels>> = None;
     let mut first_bases: Vec<RecSpec> = Vec::new();
-    // The first frame's records the writer rule drops (`plan_gimg`: a shape nothing asks for, replaced by a later write): not in
-    // `gimg-0.bin` unless a later frame refers to them (`needed0`), and not a cover for a later frame's name.
+    // Dropped records do not cover later names. A later byte reference can retain a replaced shape in
+    // `gimg-0.bin` via `needed0`. Duplicate uploads are excluded from the reference index entirely.
     let mut first_dropped: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let mut first_srcs: Vec<Option<u64>> = Vec::new();
     let mut named_bases: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
@@ -1978,7 +2046,7 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
     // The identities of the first frame's images that a later frame refers to (its file must hold them), and the first frame's
     // images' identities in read order.
     let mut needed0: std::collections::HashSet<savefmt::GimgIdentity> = std::collections::HashSet::new();
-    let mut first_ids: Vec<savefmt::GimgIdentity> = Vec::new();
+    let mut first_ids: Vec<Option<savefmt::GimgIdentity>> = Vec::new();
     // Step 0 is the lead frame; step k + 1 is saved frame k.
     for step in 0..=frames as usize {
         let lead = step == 0;
@@ -2069,8 +2137,8 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                 // (Frame 0's file is written at the end of the run, with the images every frame names: `first_read`. Its images are
                 // identified now, for the frames that find the same bytes at their own hold.)
                 if step == 1 {
-                    first_ids = gimg.images.iter().map(savefmt::gimg_identity).collect();
-                    for id in &first_ids {
+                    first_ids = first_image_ids(&gimg.images, &plan);
+                    for id in first_ids.iter().flatten() {
                         stored.entry(*id).or_insert((0, u64::MAX));
                     }
                 }
@@ -2253,7 +2321,7 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
             .into_iter()
             .zip(first_ids.iter())
             .enumerate()
-            .filter(|(k, (t, id))| (named_bases.contains(&t.base) && !first_dropped.contains(k)) || needed0.contains(*id))
+            .filter(|(k, (t, id))| (named_bases.contains(&t.base) && !first_dropped.contains(k)) || id.as_ref().is_some_and(|id| needed0.contains(id)))
             .map(|(k, (t, _))| (t, first_srcs.get(k).copied().flatten()))
             .unzip();
         if !keep.is_empty() && !meta.frames.is_empty() {
@@ -2278,6 +2346,36 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
         }
     }
     crate::info!("save: done ({done} frame(s) recorded, {} written)", meta.frames.len());
+}
+
+#[cfg(test)]
+mod native_refusal_tests {
+    use super::*;
+
+    /// A native boot refuses both old-core tools by name; the old core's boot (negative control) is not refused here.
+    #[test]
+    fn old_core_tools_are_refused_in_a_native_boot_only() {
+        for tool in ["replay", "save"] {
+            let why = old_core_tool_refusal(true, tool).expect("a native boot refuses");
+            assert!(why.contains(tool) && why.contains("old-core boot"), "{why}");
+            assert_eq!(old_core_tool_refusal(false, tool), None, "{tool}");
+        }
+    }
+
+    /// Source check: each tool answers the native refusal before it asks the old core whether GPU execution is on
+    /// (`exec::enabled`), and nothing else in the file asks it before the refusal.
+    #[test]
+    fn old_core_availability_is_asked_after_the_native_refusal() {
+        let src = include_str!("replay.rs");
+        let code: Vec<&str> = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+        for sig in ["pub fn start(", "pub fn start_save("] {
+            let at = code.iter().position(|l| l.contains(sig)).unwrap_or_else(|| panic!("replay.rs lost {sig}"));
+            let body = &code[at..];
+            let refusal = body.iter().position(|l| l.contains("old_core_tool_refusal(super::native_frame::selected()")).expect("the native refusal");
+            let asked = body.iter().position(|l| l.contains("super::exec::enabled()")).expect("the availability query");
+            assert!(refusal < asked, "{sig}: the old core is asked before the native refusal");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2377,11 +2475,87 @@ mod plan_gimg_tests {
     const LARGE: u64 = 0x20000;
 
     fn rgen(gpu_written: bool, wrote: u64, last: u64) -> super::super::images::RecGen {
-        super::super::images::RecGen { gpu_written, parts: false, wrote, last, made: last, made_ord: 0, wrote_ord: 0, span: 0 }
+        super::super::images::RecGen { aspect: ash::vk::ImageAspectFlags::COLOR, gpu_written, parts: false, wrote, last, made: last, made_ord: 0, wrote_ord: 0, span: 0 }
     }
 
     fn rgen_s(gpu_written: bool, wrote: u64, last: u64, span: u64) -> super::super::images::RecGen {
         super::super::images::RecGen { span, ..rgen(gpu_written, wrote, last) }
+    }
+
+    #[test]
+    fn device_plane_replaces_only_the_exact_colour_upload_and_keeps_names() {
+        use ash::vk::ImageAspectFlags as Aspect;
+        for (fmt, t_format, bytes, aspect, name) in [
+            (Format::R32_SFLOAT, 22, 4, Aspect::DEPTH, "target_depth"),
+            (Format::R16_UNORM, 7, 2, Aspect::DEPTH, "target_depth"),
+            (Format::R8_UINT, 5, 1, Aspect::STENCIL, "target_stencil"),
+        ] {
+            let mut colour = tex(0x1000, fmt);
+            colour.layers = 80;
+            colour.data = vec![1; 4 * 4 * 80 * bytes];
+            let mut plane = colour.clone();
+            plane.data.fill(2);
+            let upload = rgen(false, 0, 12);
+            let writer = super::super::images::RecGen { aspect, ..rgen(true, 9, 9) };
+            let holes = vec![(name.to_string(), 0x1000), ("gpu_image_contents".to_string(), 0x1000)];
+            let mut texs = [reader(0x1000, fmt, t_format, 4, 4, 0)];
+            texs[0].ty = 13;
+            texs[0].depth = 80;
+            let images = [colour.clone(), plane.clone()];
+            let plan = plan_gimg(&holes, &[], &texs, &images, &[upload, writer], &[], &[]);
+            assert_eq!(plan.keep, [1]);
+            assert_eq!(plan.dropped, [0]);
+            assert_eq!(plan.gpu, holes);
+            assert!(plan.holes.is_empty() && plan.extra.is_empty());
+            assert_eq!(plan.notes[0].0, RECORD_REPLACED);
+            assert_eq!(images[plan.keep[0]].data, plane.data);
+
+            // No texture reader, opposite cache order. Frame zero can be named for the first time later.
+            let images = [plane, colour];
+            for names in [&holes[..1], &holes[..0]] {
+                let plan = plan_gimg(names, &[], &[], &images, &[writer, upload], &[], &[]);
+                assert_eq!(plan.dropped, [1]);
+                assert_eq!(plan.gpu, names);
+                let ids = first_image_ids(&images, &plan);
+                assert_eq!(ids, [Some(super::super::native_frame::savefmt::gimg_identity(&images[0])), None]);
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_owners_and_mismatched_uploads_stay_in_the_capture() {
+        use super::super::images::RecGen;
+        use ash::vk::ImageAspectFlags as Aspect;
+        let holes = [("target_depth".to_string(), 0x1000)];
+        let colour = tex(0x1000, Format::R32_SFLOAT);
+        let mut plane = colour.clone();
+        plane.data.fill(2);
+        let upload = rgen(false, 0, 4);
+        let writer = RecGen { aspect: Aspect::DEPTH, ..rgen(true, 9, 9) };
+        let images = [colour.clone(), plane.clone(), plane.clone()];
+        let unchanged = |images: &[SavedTexels], gens: &[RecGen]| {
+            let plan = plan_gimg(&holes, &[], &[], images, gens, &[], &[]);
+            assert_eq!(plan.keep, (0..images.len()).collect::<Vec<_>>());
+            assert!(plan.dropped.is_empty() && plan.notes.is_empty());
+            assert!(first_image_ids(images, &plan).iter().all(Option::is_some));
+        };
+        unchanged(&images, &[upload, writer, writer]);
+        unchanged(&images, &[upload, writer]);
+        for gens in [
+            [rgen(true, 1, 1), writer],
+            [RecGen { parts: true, ..upload }, writer],
+            [RecGen { wrote: 1, ..upload }, writer],
+            [RecGen::default(), writer],
+            [upload, RecGen { wrote: 0, ..writer }],
+            [upload, RecGen { parts: true, ..writer }],
+            [upload, RecGen { aspect: Aspect::COLOR, ..writer }],
+            [upload, RecGen { aspect: Aspect::STENCIL, ..writer }],
+        ] {
+            unchanged(&images[..2], &gens);
+        }
+        for other in [SavedTexels { layers: 2, ..colour.clone() }, SavedTexels { levels: 2, ..colour.clone() }, SavedTexels { data: vec![], ..colour }] {
+            unchanged(&[other, plane.clone()], &[upload, writer]);
+        }
     }
 
     /// A command order of lane `lane` (the compute queue bit clear) at position `pos` (`images::order_next`).

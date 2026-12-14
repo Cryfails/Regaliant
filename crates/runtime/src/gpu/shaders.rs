@@ -2463,9 +2463,10 @@ pub static ARMED_CENSUS: [[[std::sync::atomic::AtomicU64; 4]; 2]; 3] = [const { 
 fn armed_census(stage: Stage, reads: &[(u64, u64)], res: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     let st = match stage {
-        Stage::Vertex => 0,
+        Stage::Vertex | Stage::TessEval => 0,
         Stage::Fragment => 1,
         Stage::Compute => 2,
+        Stage::MeshGs(_) => 0,
     };
     for (k, &(a, n)) in reads.iter().enumerate() {
         let c = &ARMED_CENSUS[st][if k < res { 0 } else { 1 }];
@@ -4324,7 +4325,7 @@ pub(in crate::gpu) fn translate_code_unkept_with_plan(
     let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56;
     let insts = rdna::decode_native_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
     let plan = Arc::new(if native {
-        rdna::analysis::analyze_native(&insts, key_spec.user_sgprs, key_spec.user_base, &Default::default())
+        rdna::analysis::analyze_native(&insts, key_spec.user_sgprs, key_spec.user_base, &rdna::translate::spec_seeds(&key_spec))
     } else {
         rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, false)
     });

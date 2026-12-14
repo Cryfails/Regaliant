@@ -458,6 +458,8 @@ pub(super) struct Pass {
 pub(super) fn free_batch(placer: &SharedPlacer, dev: &mut dyn Device, dead: &[Dead], idle: Idle, destroy: &mut dyn FnMut(&Dead)) {
     for d in dead {
         let held: Option<Held> = placer.detach(d.image);
+        // Its image homes go before its views and the image do (`stagingretire::LIVE_IMAGES`): no reader is handed a handle being destroyed.
+        super::stagingretire::LIVE_IMAGES.forget(d.image);
         destroy(d);
         match held {
             Some(h) => placer.give_back(dev, h),
@@ -524,6 +526,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
+    /// Once per flip, a live upload queue only (`set_live_staging`): every upload of this store's line whose image is no longer its surface
+    /// at the upload's key (parked, moved, reused by another surface, retired), or that a command was fetched to write, wrote, had a writer
+    /// refused or has a writer bound, is withdrawn with its homes. The same write facts `evictable` keeps an image for: a home is an image whose
+    /// contents are its guest bytes alone. A write is counted `image_home_written`. Cost: one lock and one pass over the line's uploads.
+    pub(super) fn prune_image_homes(&mut self) {
+        use super::stagingretire::{HomeHold, LIVE_IMAGES, book_id, home_refusal};
+        let Some(book) = &self.transfers.live_staging else { return };
+        let (surfaces, ledger) = (&self.active.surfaces, &self.contents.ledger);
+        let (_, written) = LIVE_IMAGES.retain_held(book_id(book), |key, image| match surfaces.get(&key) {
+            Some(e) if e.image == image => {
+                let wrote = any_level(&ledger.attempted, key) || ledger.is_recorded(key) || any_layer(&ledger.refused, key) || e.bound_writer.is_some() || e.stale;
+                if wrote { HomeHold::Written } else { HomeHold::Kept }
+            }
+            _ => HomeHold::Left,
+        });
+        for _ in 0..written {
+            LIVE_IMAGES.refuse(home_refusal::WRITTEN);
+        }
+    }
+
     /// The flip's reap: free what is due off this thread, and release cold images when the device is short of memory.
     pub(super) fn reap_evict(&mut self, gate: &dyn super::issue::seam::RetireGate) {
         // The store's own device, never whatever device the process has: a pure store reads no real budget and frees nothing on it.
@@ -537,6 +559,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn reap_with(&mut self, gate: &dyn super::issue::seam::RetireGate, report: &dyn Report) -> Pass {
         let mut pass = Pass::default();
         self.sparse_reap_discards();
+        self.prune_image_homes();
         let batch = self.reap_retired(gate);
         if !self.retirement.live_retire {
             debug_assert!(batch.is_empty());
@@ -722,6 +745,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let picked = pick_cold(list, p);
         for &base in &picked {
             self.retirement.evict.uses.remove(&base);
+            // An evictable image holds its guest bytes alone, which is what a home is: it leaves the homes before the retire takes its tick.
+            if let Some(image) = self.active.surfaces.get(&base).map(|e| e.image) {
+                self.withdraw_image_home(image);
+            }
             self.retire(base);
         }
         EVICTED.fetch_add(picked.len() as u64, Ordering::Relaxed);

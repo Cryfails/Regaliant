@@ -6,7 +6,9 @@ use std::sync::atomic::{
 use super::super::game::TraceId;
 use super::Loss;
 use super::sites::{Abi, Fingerprint, HookArgs};
+use super::slots;
 use super::streams;
+use crate::gpu::native_pass::direct::record::ROOT_SLOTS;
 use super::types::{
     Capture, CaptureFailure, Field, FieldState, FrozenMember, LowerLeaf, ReaderSite, Source, Value,
 };
@@ -58,12 +60,31 @@ struct Root {
     layout: Result<Layout, TraceId>,
     // Present only while the `stream_receipts` switch is on.
     stream: Option<streams::Receipt>,
+    /// The walk's own call values, for the direct run input. A row's root call has none.
+    walk: Result<WalkCall, TraceId>,
+    /// The ticket of the slot bytes and material kept at this call (`slots::take`), when armed.
+    record: Result<u64, TraceId>,
 }
+
+/// What the title held at a walk's root call: the root array (`RSI`), the state run record
+/// `S = R15 + RBX` and the inline index V# at `S+8`, read once at the call.
+#[derive(Clone, Copy, PartialEq)]
+struct WalkCall {
+    root: u64,
+    run: u64,
+    inline: [u32; 4],
+}
+
+const ROW_CALL: TraceId = trace("root_call_is_row", 0xab586f);
+const INLINE_UNREAD: TraceId = trace("root_call_inline_unread", 0xad8e38);
+const ROOT_UNSEEN: TraceId = trace("root_call_unseen", 0xad8e38);
 
 #[derive(Clone, Copy, PartialEq)]
 struct Layout {
     mask: u32,
     material: Result<MaterialBlock, TraceId>,
+    /// The material the walk frame selected.
+    pointer: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +258,18 @@ fn capture_root(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Cap
         )
     });
     let layout = read_layout(args, capture, frame);
+    let record = if row { Err(ROW_CALL) } else { root_record(args, capture, layout) };
+    // One 16-byte read a walk root call: the V# the title's inline setter at `+ad8e38` takes next.
+    let walk = if row {
+        Err(ROW_CALL)
+    } else {
+        let run = args.gpr(15).wrapping_add(args.gpr(3));
+        capture.read::<16>(run.wrapping_add(8)).map(|bytes| WalkCall {
+            root: args.gpr(6),
+            run,
+            inline: std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())),
+        }).ok_or(INLINE_UNREAD)
+    };
     capture.apply(args.gpr(7), |state, sequence| {
         state.root = Some(Root {
             epoch: args.epoch,
@@ -244,8 +277,49 @@ fn capture_root(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Cap
             sequence,
             layout,
             stream,
+            walk,
+            record,
         });
     })
+}
+
+/// The slot bytes and the material the title held at a walk's root call, kept for the walk's close.
+/// One read of each witnessed slot extent a call, armed with the `stream_receipts` switch.
+fn root_record(args: &HookArgs<'_>, capture: &Capture<State>, layout: Result<Layout, TraceId>) -> Result<u64, TraceId> {
+    if !streams::enabled() {
+        return Err(slots::UNARMED);
+    }
+    let layout = layout?;
+    let root = args.gpr(6);
+    let slot = |i: usize| -> Result<slots::SlotRef, TraceId> {
+        let extent = slots::EXTENTS[i];
+        if extent == slots::Extent::Unwitnessed {
+            return Err(slots::UNWITNESSED);
+        }
+        let offset = slot_offset(layout.mask, ROOT_SLOTS[i]).ok_or(slots::ABSENT)?;
+        let address = root
+            .checked_add(offset)
+            .and_then(|at| capture.read::<8>(at))
+            .map(u64::from_le_bytes)
+            .filter(|&address| address != 0)
+            .ok_or(slots::POINTER)?;
+        let len = match extent {
+            slots::Extent::Bytes(len) => len,
+            _ => {
+                let block = layout.material?;
+                if block.address != address {
+                    return Err(slots::MATERIAL_ADDRESS);
+                }
+                if block.bytes > slots::MATERIAL_CAPACITY {
+                    return Err(slots::OVER);
+                }
+                block.bytes
+            }
+        };
+        Ok(slots::SlotRef { address, len })
+    };
+    let record = slots::RootRecord { material: layout.pointer, mask: layout.mask, slots: std::array::from_fn(slot) };
+    slots::record(args.epoch, record, &mut |address: u64, bytes: &mut [u8]| capture.copy(address, bytes))
 }
 
 // +ac33e0/6. RDI=set, RSI=new table array. The array it replaces sits at
@@ -414,7 +488,7 @@ fn read_layout(
     capture: &Capture<State>,
     frame: Result<(u64, u32), TraceId>,
 ) -> Result<Layout, TraceId> {
-    let (material, mask) = frame?;
+    let (pointer, mask) = frame?;
     let root = args.gpr(6);
     let read_word = |offset| {
         if root == 0 {
@@ -426,7 +500,7 @@ fn read_layout(
     };
     validate_layout(mask, read_word)?;
     let material = slot_offset(mask, MATERIAL_BIT).map_or(Err(MATERIAL_ABSENT), |offset| {
-        let dimensions = material
+        let dimensions = pointer
             .checked_add(0x510)
             .and_then(|at| capture.read::<8>(at))
             .ok_or(MATERIAL_BLOCK)?;
@@ -435,7 +509,7 @@ fn read_layout(
         let address = read_word(offset).ok_or(MATERIAL_BLOCK)?;
         material_block(address, size, count)
     });
-    Ok(Layout { mask, material })
+    Ok(Layout { mask, material, pointer })
 }
 
 fn material_block(address: u64, size: u32, count: u32) -> Result<MaterialBlock, TraceId> {
@@ -677,6 +751,27 @@ pub(super) fn stream_table(
     let root = reaching_root(state, member);
     streams::stream_table_now(root.and_then(|root| root.stream).as_ref())
 }
+
+/// The title's root call that reached this member in its own walk, for the direct run input. The
+/// receipt's slot 0 comparison rides along; it is read from the same call and never computed here.
+pub(super) fn walk_call(state: Option<&State>, member: &FrozenMember<'_>) -> Result<RootCall, TraceId> {
+    let root = reaching_root(state, member).ok_or(ROOT_UNSEEN)?;
+    let call = root.walk?;
+    Ok(RootCall {
+        sequence: root.sequence,
+        root: call.root,
+        run: call.run,
+        inline: call.inline,
+        slot0: root.stream.and_then(|stream| stream.slot0_equal),
+    })
+}
+
+/// The ticket of the slot bytes and material kept at the root call that reached this member.
+pub(super) fn walk_record(state: Option<&State>, member: &FrozenMember<'_>) -> Result<u64, TraceId> {
+    reaching_root(state, member).ok_or(ROOT_UNSEEN)?.record
+}
+
+use crate::gpu::native_pass::direct::members::RootCall;
 
 pub(super) fn project(
     field: &Field,

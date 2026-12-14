@@ -66,6 +66,8 @@ mod register_seal;
 #[cfg(test)]
 mod spish;
 #[cfg(test)]
+mod placed_tests;
+#[cfg(test)]
 pub(crate) use register_seal::stage_register_seal_fixtures;
 #[cfg(test)]
 pub(crate) use offer_seal::device_offer_seal_fixtures;
@@ -164,9 +166,79 @@ fn stage_user(regs: &Regs, base: u32, count: u16) -> &[u32] {
     &regs.sh[base as usize..base as usize + usize::from(count)]
 }
 
+/// `mmSPI_SHADER_USER_DATA_ADDR_LO_GS` 0x1a22 and `mmSPI_SHADER_USER_DATA_ADDR_HI_GS` 0x1a23 (Mesa `gfx103.json`: 45576 = 0xB208 and 45580 = 0xB20C; the
+/// user data registers `SPI_SHADER_USER_DATA_GS_0` start at 0xB230): the merged ES+GS wave's SGPRs 0 and 1 (RDNA 2 ISA 3.12.2 "SGPR Initialization",
+/// Geometry Shader (ES+GS): "GS User Data Address Low/High comes from SPI_SHADER_USER_DATA_LO/HI_GS").
+const GS_USER_ADDR: u32 = sh_index(0x1a22);
+
+/// The register that fills a user-area dword. The address registers replace slots 30 and 31 only when the plan names the merged
+/// wave's address pair. A larger user allocation keeps its own registers at those slots.
+fn user_register(base: u32, index: u32, user_addr: bool) -> u32 {
+    let addr = u32::from(rdna::analysis::USER_ADDR);
+    if user_addr && base == GS_USER_DATA && (addr..addr + 2).contains(&index) { GS_USER_ADDR + (index - addr) } else { base + index }
+}
+
+/// A stage's user words as its SGPR data holds them: `count` words from the user data registers, then (a plan that names the user data address,
+/// `Plan::user_addr`, of the merged ES+GS wave) zero words up to the pair's dwords and the address registers' two words, 32 in all, taken as the hardware loads
+/// them (nothing is assumed of a register no command wrote: a read through it refuses as any other pointer read does). Every other stage borrows its registers.
+fn stage_user_words<'a>(regs: &'a Regs, base: u32, count: u16, plan: &Plan, buf: &'a mut [u32; 32]) -> &'a [u32] {
+    if !plan.user_addr || base != GS_USER_DATA {
+        return stage_user(regs, base, count);
+    }
+    let words = usize::from(count.min(rdna::analysis::USER_ADDR));
+    buf.fill(0);
+    buf[..words].copy_from_slice(stage_user(regs, base, words as u16));
+    for k in 0..2 {
+        buf[usize::from(rdna::analysis::USER_ADDR) + k] = sh(regs, GS_USER_ADDR + k as u32);
+    }
+    &buf[..]
+}
+
 /// The address of the draw's pixel program from the registers (`PS_PGM_LO`/`HI`), 0 when none is set.
 pub(crate) fn pixel_addr(regs: &Regs) -> u64 {
     program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI))
+}
+
+/// The tessellation set's first and hull stage registers (`gfx103.json` `register_mappings`, SH space from byte 0xB000, a dword index each):
+/// `SPI_SHADER_USER_DATA_ADDR_LO_HS` 0xB408 and `_HI_HS` 0xB40C (the front-end wave's s0 and s1, AMD RDNA 2 ISA 3.12.2 "Front End Shader (LS+HS)"),
+/// `SPI_SHADER_PGM_LO_HS` 0xB420 and `_HI_HS` 0xB424 (the HS program), `SPI_SHADER_PGM_RSRC1_HS` 0xB428, `SPI_SHADER_PGM_RSRC2_HS` 0xB42C and
+/// `SPI_SHADER_USER_DATA_HS_0` 0xB430 (its user data), `SPI_SHADER_PGM_LO_LS` 0xB520 and `_HI_LS` 0xB524 (the LS program, the front end's first half).
+const HS_ADDR_LO: u32 = (0xB408 - 0xB000) / 4;
+const HS_PGM_LO: u32 = (0xB420 - 0xB000) / 4;
+const HS_RSRC1: u32 = (0xB428 - 0xB000) / 4;
+const HS_RSRC2: u32 = (0xB42C - 0xB000) / 4;
+const HS_USER_DATA: u32 = (0xB430 - 0xB000) / 4;
+const LS_PGM_LO: u32 = (0xB520 - 0xB000) / 4;
+
+/// The address of the draw's LS program (the first half of the front-end stage, `SPI_SHADER_PGM_LO_LS`/`HI_LS`), 0 when none is set.
+#[allow(dead_code)]
+pub(crate) fn ls_addr(regs: &Regs) -> u64 {
+    program_addr(sh(regs, LS_PGM_LO), sh(regs, LS_PGM_LO + 1))
+}
+
+/// The address of the draw's HS program (`SPI_SHADER_PGM_LO_HS`/`HI_HS`), 0 when none is set.
+#[allow(dead_code)]
+pub(crate) fn hull_addr(regs: &Regs) -> u64 {
+    program_addr(sh(regs, HS_PGM_LO), sh(regs, HS_PGM_LO + 1))
+}
+
+/// The HS stage's user data, as many words as its `SPI_SHADER_PGM_RSRC2_HS` names (USER_SGPR bits 5:1 and USER_SGPR_MSB bit 27, the same fields as the
+/// other stages' `user_count`), and its resources word (the hull pass's LDS and trap bits are the translation's `rdna::translate::tess`).
+#[allow(dead_code)]
+pub(crate) fn hull_user(regs: &Regs) -> &[u32] {
+    stage_user(regs, HS_USER_DATA, user_count(sh(regs, HS_RSRC2)))
+}
+
+/// `SPI_SHADER_PGM_RSRC2_HS` and `SPI_SHADER_PGM_RSRC1_HS` as the registers hold them.
+#[allow(dead_code)]
+pub(crate) fn hull_resources(regs: &Regs) -> (u32, u32) {
+    (sh(regs, HS_RSRC1), sh(regs, HS_RSRC2))
+}
+
+/// The front-end wave's s0 and s1: the HS user data address (`SPI_SHADER_USER_DATA_ADDR_LO_HS` and `_HI_HS`, bits 47:32 of the high word).
+#[allow(dead_code)]
+pub(crate) fn hull_user_data_address(regs: &Regs) -> u64 {
+    u64::from(sh(regs, HS_ADDR_LO)) | u64::from(sh(regs, HS_ADDR_LO + 1) & 0xFFFF) << 32
 }
 
 /// The address of the dispatch's compute program from the registers (`COMPUTE_PGM_LO`/`HI`), 0 when none is set.
@@ -178,14 +250,29 @@ pub(crate) fn compute_addr(regs: &Regs) -> u64 {
 /// section 3.12.2 "SGPR Initialization", Geometry Shader (ES+GS): SGPR 0 to 7 are fixed, then the user data registers.
 /// The pixel stage's user data starts at s0 (same section, Pixel Shader).
 const NGG_USER_BASE: u16 = 8;
+/// A flag on the user base of a stage plan's key: the plan of a geometry stage's mesh form (`Spec::stage` is `MeshGs`). Never a real SGPR number.
+const MESH_PLAN: u16 = 0x8000;
+
+/// The plan and descriptor memo keys distinguish the mesh and domain forms at the same physical SGPR base.
+fn plan_base(spec: &Spec, tess_domain: bool) -> u16 {
+    spec.user_base | match (spec.stage, tess_domain) {
+        (StageKind::MeshGs(_), _) => MESH_PLAN,
+        (StageKind::Vertex, true) => TESS_PLAN_KEY,
+        _ => 0,
+    }
+}
 
 /// `mmVGT_SHADER_STAGES_EN` 0x02d5; `VGT_SHADER_STAGES_EN__GS_W32_EN_MASK` 0x00400000 (bit 22): the NGG stage runs
 /// as wave32; clear means wave64.
 const VGT_SHADER_STAGES_EN: u32 = ctx_addr(0x02d5);
+/// The bit of a plan's cache key that marks a tessellation domain program's plan (no user base has it).
+const TESS_PLAN_KEY: u16 = 0x4000;
+/// `VGT_SHADER_STAGES_EN` LS_EN (bits 1:0) and HS_EN (bit 2): the stage enables a tessellation draw has on (`draw::vgt::tess_gate`).
+const TESS_STAGE_BITS: u32 = 0b111;
 /// `mmPA_CL_VS_OUT_CNTL` 0x0207 (`gfx103.json`): which outputs the vertex stage exports after POS0 and in which vector
 /// (`rdna::translate::posexport`).
 const PA_CL_VS_OUT_CNTL: u32 = ctx_addr(0x0207);
-/// `mmSPI_PS_IN_CONTROL` 0x01b6: `NUM_INTERP_MASK` 0x3F (bits 5:0), `PS_W32_EN_MASK` 0x8000 (bit 15).
+/// `mmSPI_PS_IN_CONTROL` 0x01b6: NUM_INTERP bits 5:0, NUM_PRIM_INTERP bits 13:9, PS_W32_EN bit 15.
 const SPI_PS_IN_CONTROL: u32 = ctx_addr(0x01b6);
 /// `mmSPI_PS_INPUT_CNTL_0` 0x0191 (the following dwords are `_1` to `_31`): `OFFSET_MASK` 0x3F, `DEFAULT_VAL_MASK`
 /// 0x300 (bits 9:8), `FLAT_SHADE_MASK` 0x400 (bit 10). OFFSET 0x20 with a `DEFAULT_VAL` is a constant input and
@@ -337,7 +424,7 @@ mod src {
     pub const PARAMGEN: &str = "Mesa gfx10.json names SPI_PS_IN_CONTROL bit 6 PARAM_GEN and Mesa gfx103.json, the PS5's generation, has no field there (its bits are NUM_INTERP 0..5, OFFCHIP_PARAM_EN 7, LATE_PC_DEALLOC 8, NUM_PRIM_INTERP 9..13, BC_OPTIMIZE_DISABLE 14, PS_W32_EN 15); Linux gc_10_3_0_sh_mask.h agrees; RADV radv_shader_graphics.c writes PARAM_GEN only as a GFX11 workaround and never on gfx10.3: bit 6 is no field of this hardware, so it changes nothing the program sees and is taken and counted (`reg_field_no_effect`)";
     pub const OFFCHIP: &str = "SPI_PS_IN_CONTROL.OFFCHIP_PARAM_EN (bit 7; Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h). Native way taken, PS5 meaning unread (G391, G397, best evidence, named `offchip_native_way`): the name, PAL (SpiPsInControl takes it from a code object metadata flag, gfx9AbiToPipelineRegisters.h, and PAL writes nothing else about it) and the ISA (RDNA 2 ISA 10.4: a pixel program's interpolation values are only P0, P10 and P20 of the parameters the vertex program exports) say where parameters are stored, not what they are; a PC engine has no parameter cache to place and passes the vertex stage's outputs as Vulkan stage interface variables. RADV never sets it. Not read: no AMD register guide for this generation exists on amd.com or gpuopen.com (the programming documentation page lists ISA documents only; the Southern Islands and Sea Islands register guides are on x.org and answered HTTP 403, and they are not an allowed download). Every value is taken, nothing is read, and the replay census counts the draws that carry 1 (`Counted`). Census (covspips4): 0 of 8973 pixel programs and every saved draw (SPI_PS_IN_CONTROL 1..7) have it clear.";
     pub const LATEPC: &str = "RDNA 2 ISA 3.12 Initial Wave State lists the complete state of a pixel wave and LATE_PC_DEALLOC is not in it; PAL SpiPsInControl writes it from a pipeline flag and RADV never sets it; Mesa gfx103.json names it and gives it no other meaning; it paces when the parameter cache is freed, so no value a program reads depends on it";
-    pub const NUMPRIM: &str = "RADV radv_emit_ps_inputs / radv_cmd_buffer.c (local copy r6c, GFX10_3): NUM_INTERP and NUM_PRIM_INTERP separately contain the number of per-vertex and per-primitive PS input attributes, per-primitive ones listed after the per-vertex ones (mesh shaders); no source says which interpolant words are the per-primitive ones, and the engine has no mesh stage that exports per-primitive parameters (open): refused Per-primitive words are filled by the NGG stage's primitive threads (radv_cmd_buffer.c, local copy r6c); the engine's vertex stage runs per vertex, so a provoking-vertex flat copy would be a stand-in, not the PS5's value. The native route is the NGG program translated as a VK_EXT_mesh_shader stage with PerPrimitiveEXT outputs: a new vertex-side mechanism, open for the lead. Census (covspips4, 2026-12-12; the whole-set census reader `covscan3`, tags `ps_reg:*`, over the 8973 pixel programs of the game's files, and the saved captures' register values `regvals.tsv`): NUM_PRIM_INTERP is 0 in all 8973 programs and in every saved draw (SPI_PS_IN_CONTROL 1..7): the game needs neither route. The two PC ways, for the day a program sets it: the last NUM_PRIM_INTERP interpolant words (RADV radv_shader_graphics.c `radv_precompute_ps_inputs`: \"Per-primitive PS inputs: the HW needs these to be last\"; NUM_INTERP is the per-vertex count, radv_cmd_buffer.c `radv_emit_ps_inputs`) are the per-primitive inputs, read flat from the provoking vertex when the vertex program writes the value on every vertex of the primitive, else PerPrimitiveEXT from a mesh stage. The first needs a proof, per pair, that the exporting vertex program writes the same value at every vertex of a primitive (nothing in a program text proves it: a vertex program's exports follow its vertex data), the second is the NGG program as a VK_EXT_mesh_shader stage; the draw lane runs only the NGG vertex stage (`legacy_stage_enabled` refuses every other stage form), so a per-primitive writer cannot occur there except the primitive-id export of RADV's `export_prim_id_per_primitive`. Neither is built: no program needs it (named `ps_in_control_bits`, counted 0). Second pass (covspips5, 2026-12-12) over the PC ways, what each needs and why neither is reachable from the stages the draw lane runs: the last NUM_PRIM_INTERP words of the NUM_INTERP + NUM_PRIM_INTERP list are the per-primitive inputs (RADV `radv_precompute_ps_inputs`, `radv_emit_ps_inputs`: NUM_INTERP is `num_inputs - num_per_primitive`); a per-primitive word is the value a primitive thread exported (EXP to a primitive parameter, counted by SPI_VS_OUT_CONFIG.PRIM_EXPORT_COUNT, `radv_precompute_registers_hw_vs`), and a vertex thread has no such export, so (1) the flat route (Vulkan `Flat`, the provoking vertex) takes a vertex export as the primitive value only with a proof that every vertex of a primitive exports the same value, which no program text gives, and (2) the PerPrimitiveEXT route (Vulkan: the `PerPrimitiveEXT` decoration is for mesh-stage outputs and fragment inputs, never a vertex stage) needs the NGG program with primitive exports translated as a VK_EXT_mesh_shader stage, a stage form `legacy_stage_enabled` and the vertex lane do not build. The one per-primitive export a vertex-only NGG pipeline makes (RADV `export_prim_id_per_primitive`, the primitive id) has no recognised producer in the translation either (no EXP of a primitive id is classified). A per-primitive word made from a constant (OFFSET 0x20 without FLAT_SHADE) needs no producer, but the record the whole-game store keeps (`store_id`, `fromsave::controls_from_registers`) counts interpolant words by NUM_INTERP alone, so the draw and the store would read different words: not taken by one side only. NUM_PRIM_INTERP stays `Only(0)`; the device-offer rule for a future build is: PerPrimitiveEXT when the device offers VK_EXT_mesh_shader (an offer `DeviceFacts` does not carry yet: it is added with that stage and tested with a made-up device report), else flat from the provoking vertex with the uniform-export proof, else this refusal by name. This is the open mechanism `mesh_stage_prim_interp` for the lead.";
+    pub const NUMPRIM: &str = "Mesa gfx103.json NUM_PRIM_INTERP[13:9]; RADV radv_precompute_ps_inputs appends per-primitive inputs after per-vertex inputs, and radv_emit_ps_inputs counts them separately. RADV radv_precompute_vgt_ps_inputs and radv_emit_ps_inputs write OFFSET 0x20 plus DEFAULT_VAL, without FLAT_SHADE, for an input supplied by a constant. A 32-bit default needs no primitive exporter. Other tail inputs or a nonzero PRIM_EXPORT_COUNT need a native primitive producer";
     pub const BCOPT: &str = "PAL SpiPsInControl (pal-gfx9AbiToPipelineRegisters.h 316-338, local copy r6c) writes BC_OPTIMIZE_DISABLE from a pipeline flag and RADV never sets it; RDNA 2 ISA 3.12.2 lists the pixel SGPR {bc_optimize, prim_mask[14:0], lds_offset[15:0]} and radeonsi si_state_shaders.cpp (r6c, bc_optimize_for_persp / bc_optimize_for_linear) shows the bit means the prolog may take the center I/J for the centroid I/J when the whole pixel is covered. Re-read with real centroid pairs (covspips3): the translation's centroid pairs are the card's own centroid interpolation (Centroid decoration or InterpolateAtCentroid, `translate::psinput`), equal to the center's wherever the optimization applies, and the prim_mask SGPR's bc_optimize bit is 0 (\"centroid valid\"), so both values of the field give the program the same values: taken and counted (`reg_field_no_effect`)";
     pub const CNTLS: &str = "SPI_BARYC_CNTL PERSP_CENTER_CNTL, PERSP_CENTROID_CNTL, LINEAR_CENTER_CNTL and LINEAR_CENTROID_CNTL (bits 0, 4, 8, 12; Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name them and give no meaning). Native way taken, PS5 meaning unread (G391, G397, best evidence, named `baryc_cntl_native_way`): the translation builds each barycentric pair the program lays out (SPI_PS_INPUT_ADDR bits 0..2 and 4..6, RDNA 2 ISA 10.4 and 3.12) at the location the pair is named for, which is what Vulkan's fixed function does (`psinput`: CENTER, CENTROID, SAMPLE), so a bit of this register that only chooses between the hardware's pairs has no PC counterpart and changes nothing the translation builds. Evidence for that reading: PAL writes only POS_FLOAT_LOCATION and FRONT_FACE_ALL_BITS (gfx9AbiToPipelineRegisters.h SpiBarycCntl), RADV radv_emit_rasterization_samples writes the four bits as 0, Mesa radeonsi commit 5edcb682 stopped setting them (\\\"The centroid / center interpolation related bits have different meanings as of SI\\\") and instead lays out separate CENTER and CENTROID pairs in SPI_PS_INPUT_ADDR, which is the layout the translation reads; the RDNA 2 ISA text does not mention them. Not read: no AMD register guide for this generation exists on amd.com or gpuopen.com (the programming documentation page lists ISA documents only; the Southern Islands and Sea Islands register guides are on x.org and answered HTTP 403, and they are not an allowed download). Every value is taken, nothing is read, and the replay census counts the draws that carry 1 (`Counted`). Census (covspips4): 0 of 8973 pixel programs and 0 saved draws set one.";
     pub const ULC: &str = "Mesa radeonsi si_shader_ps (23.1, si_state_shaders.cpp) writes SPI_BARYC_CNTL POS_FLOAT_ULC(info->base.fs.pixel_center_integer): 1 puts the upper-left corner of the pixel in the position VGPRs (GLSL pixel_center_integer: FragCoord.xy a half pixel below Vulkan's pixel-center FragCoord), 0 the center; RADV never sets it";
@@ -408,6 +495,10 @@ const SPI_VS_OUT_CONFIG: u32 = ctx_addr(0x01b1);
 /// slot) and the reserved 3 stay a stage the lane does not run.
 const VGT_STAGES_LEGACY: u32 = 0xEF;
 const VGT_STAGES_PRIMGEN_EN: u32 = 1 << 13;
+/// VGT_SHADER_STAGES_EN.GS_EN (bit 5, Mesa `gfx103.json`).
+const VGT_STAGES_GS_EN: u32 = 1 << 5;
+/// VGT_GS_OUT_PRIM_TYPE (context 0x28A6C).
+const VGT_GS_OUT_PRIM_TYPE: u32 = ctx_addr(0x029b);
 /// The refusal of a draw whose VGT_SHADER_STAGES_EN names a stage the draw lane does not run, or has no NGG.
 const LEGACY_STAGE_ENABLED: &str = "legacy_stage_enabled";
 
@@ -466,7 +557,7 @@ static FIELDS: &[Fld] = &[
     Fld { row: "ctx-0366", sp: Sp::Ctx, addr: 0x286D8, lo: 0, w: 6, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]), src: src::NUMINTERP, rule: Rule::Only(&UP_TO_32), refusal: "ps_in_control_count" },
     Fld { row: "ctx-0367", sp: Sp::Ctx, addr: 0x286D8, lo: 7, w: 1, inst: 1, stride: 0, def: Def::All, src: src::OFFCHIP, rule: Rule::Counted, refusal: "" },
     Fld { row: "ctx-0368", sp: Sp::Ctx, addr: 0x286D8, lo: 8, w: 1, inst: 1, stride: 0, def: Def::All, src: src::LATEPC, rule: Rule::Counted, refusal: "" },
-    Fld { row: "ctx-0369", sp: Sp::Ctx, addr: 0x286D8, lo: 9, w: 5, inst: 1, stride: 0, def: Def::All, src: src::NUMPRIM, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
+    Fld { row: "ctx-0369", sp: Sp::Ctx, addr: 0x286D8, lo: 9, w: 5, inst: 1, stride: 0, def: Def::All, src: src::NUMPRIM, rule: Rule::Words, refusal: PRIM_INTERP_PRODUCER_UNSUPPORTED },
     Fld { row: "ctx-0370", sp: Sp::Ctx, addr: 0x286D8, lo: 14, w: 1, inst: 1, stride: 0, def: Def::All, src: src::BCOPT, rule: Rule::Counted, refusal: "" },
     Fld { row: "ctx-1091", sp: Sp::Ctx, addr: 0x286D8, lo: 6, w: 1, inst: 1, stride: 0, def: Def::All, src: src::PARAMGEN, rule: Rule::Counted, refusal: "" },
     Fld { row: "ctx-0372", sp: Sp::Ctx, addr: 0x286E0, lo: 0, w: 1, inst: 1, stride: 0, def: Def::All, src: src::CNTLS, rule: Rule::Counted, refusal: "" },
@@ -686,6 +777,9 @@ struct Folded {
     pixel_choices: Vec<Choice>,
     vertex: Vec<Pin>,
     vertex_choices: Vec<Choice>,
+    /// The same for the geometry set's mesh form (`GEOMETRY_FREE` rows left out).
+    geometry: Vec<Pin>,
+    geometry_choices: Vec<Choice>,
     /// The SPI_PS_INPUT_CNTL bits no field takes beyond OFFSET: every interpolant's word.
     cntl_mask: u32,
 }
@@ -721,10 +815,10 @@ pub(crate) const PS_INPUT_CNTL_NO_EFFECT: u32 = (1 << 11) | (1 << 20) | (3 << 21
 pub(crate) const PS_IN_CONTROL_NO_EFFECT: u32 = (1 << 6) | (1 << 7) | (1 << 8) | (1 << 14);
 
 /// The `Counted` fields of the registers in force that hold a nonzero value the decode takes without reading it, by name, each once (the replay
-/// census's rows `reg_field_no_effect:<name>`). An interpolant word counts only inside NUM_INTERP, the words the decode reads. Census only:
+/// census's rows `reg_field_no_effect:<name>`). An interpolant word counts only inside NUM_INTERP + NUM_PRIM_INTERP. Census only:
 /// no draw calls it, so it costs the frame nothing.
 pub(super) fn counted_nonzero(regs: &Regs) -> Vec<&'static str> {
-    let words = (targets::ctx(regs, SPI_PS_IN_CONTROL) & 0x3F).min(32);
+    let words = pixel_input_total(targets::ctx(regs, SPI_PS_IN_CONTROL)).min(32);
     let mut out: Vec<&'static str> = Vec::new();
     for f in FIELDS.iter().filter(|f| matches!(f.rule, Rule::Counted)) {
         let Some(&(_, name)) = COUNTED_NAMES.iter().find(|(row, _)| *row == f.row) else { continue };
@@ -737,6 +831,12 @@ pub(super) fn counted_nonzero(regs: &Regs) -> Vec<&'static str> {
     }
     out
 }
+
+/// The rows of the NGG stage's registers that the geometry stage's mesh form takes under a looser rule than the vertex form. None now: since the vertex form takes
+/// every SPI_SHADER_PGM_RSRC2_GS.LDS_SIZE value (`sh-0122` is `Rule::Any`: no program the engine runs as a vertex stage reads LDS), the one row the mesh form
+/// freed (the workgroup memory the merged ES+GS program declares for its ES-to-GS exchange, which the mesh shader declares as shared memory, `meshgs`) is
+/// free in both. The list stays for a row the two forms would rule differently.
+const GEOMETRY_FREE: &[&str] = &[];
 
 /// Whether a field is checked by the vertex stage's decode (the NGG stage's registers and the vertex-side SPI registers).
 fn vertex_side(f: &Fld) -> bool {
@@ -783,18 +883,28 @@ fn folded() -> &'static Folded {
                 continue;
             }
             let vertex = vertex_side(f);
+            let geometry = vertex && !GEOMETRY_FREE.contains(&f.row);
             if values.len() == 1 {
-                let (pins, sp, addr) = if vertex { (&mut out.vertex, f.sp, f.addr) } else { (&mut out.pixel, f.sp, f.addr) };
-                match pins.iter_mut().find(|p| p.sp == sp && p.addr == addr && p.refusal == f.refusal) {
-                    Some(p) => {
-                        p.mask |= mask << f.lo;
-                        p.want |= values[0] << f.lo;
+                let mut put = |pins: &mut Vec<Pin>| {
+                    let (sp, addr) = (f.sp, f.addr);
+                    match pins.iter_mut().find(|p| p.sp == sp && p.addr == addr && p.refusal == f.refusal) {
+                        Some(p) => {
+                            p.mask |= mask << f.lo;
+                            p.want |= values[0] << f.lo;
+                        }
+                        None => pins.push(Pin { sp, addr, mask: mask << f.lo, want: values[0] << f.lo, refusal: f.refusal }),
                     }
-                    None => pins.push(Pin { sp, addr, mask: mask << f.lo, want: values[0] << f.lo, refusal: f.refusal }),
+                };
+                put(if vertex { &mut out.vertex } else { &mut out.pixel });
+                if geometry {
+                    put(&mut out.geometry);
                 }
             } else {
-                let c = Choice { sp: f.sp, addr: f.addr, lo: f.lo, mask, values, refusal: f.refusal };
-                if vertex { out.vertex_choices.push(c) } else { out.pixel_choices.push(c) }
+                let choice = || Choice { sp: f.sp, addr: f.addr, lo: f.lo, mask, values, refusal: f.refusal };
+                if vertex { out.vertex_choices.push(choice()) } else { out.pixel_choices.push(choice()) }
+                if geometry {
+                    out.geometry_choices.push(choice());
+                }
             }
         }
         out
@@ -904,8 +1014,72 @@ fn sample_coverage_bad(input_addr: u32) -> bool {
     !predicate::sample_coverage(input_addr).passes()
 }
 
+pub(crate) const PS_VERTEX_INPUT_COUNT_MASK: u32 = 0x3f;
+pub(crate) const PS_PRIMITIVE_INPUT_COUNT_MASK: u32 = 0x1f << 9;
+
+pub(crate) const fn pixel_primitive_input_count(control: u32) -> u32 {
+    (control & PS_PRIMITIVE_INPUT_COUNT_MASK) >> 9
+}
+
+/// GFX10.3 supplies the per-vertex inputs first, followed by the per-primitive inputs, in one 32-word register array.
+pub(crate) const fn pixel_input_total(control: u32) -> u32 {
+    (control & PS_VERTEX_INPUT_COUNT_MASK) + pixel_primitive_input_count(control)
+}
+
+pub(crate) const fn primitive_export_count(vs_out_config: u32) -> u32 {
+    (vs_out_config >> 8) & 0x1f
+}
+
+pub(crate) const PRIM_INTERP_PRODUCER_UNSUPPORTED: &str = "prim_interp_producer_unsupported";
+pub(crate) const PRIM_INTERP_CONTROL_UNRECORDED: &str = "prim_interp_control_unrecorded";
+pub(crate) const PS_IN_CONTROL_COUNT: &str = "ps_in_control_count";
+
+/// RADV writes OFFSET 0x20 and DEFAULT_VAL for these inputs, with no flat, sprite, or FP16 form.
+pub(crate) fn primitive_input_default(word: u32) -> bool {
+    let inert = PS_INPUT_CNTL_NO_EFFECT | pixel_input_dup_inert(word) | (0xf << 13); // CYL_WRAP has no effect on a constant.
+    word & !inert & !(3 << 8) == 0x20
+}
+
+/// No instruction of the stage exports a parameter (targets 32 to 63) or leaves the program by a call or an indirect jump.
+pub(crate) fn exports_no_parameter(insts: &[rdna::Inst]) -> bool {
+    insts.iter().all(|i| {
+        !(i.enc == rdna::Enc::Exp && (32..64).contains(&i.exp_target()))
+            && !matches!(i.base_name(), Some("s_setpc_b64" | "s_swappc_b64" | "s_call_b64"))
+    })
+}
+
+/// The pixel attributes a stage's code reads: the ATTR field of each VINTRP instruction and the low six bits of SRC0 of the three 16-bit
+/// VOP3 interpolations (RDNA 2 ISA 10.4.2 and 10.4.3). None when the code could read a parameter another way: an LDS instruction or an
+/// LDS_DIRECT operand (254; the parameters are in LDS), an instruction the decode does not name, an interpolation in another encoding, or
+/// a jump out of the listed code. An attribute missing from the set reaches no instruction of the program, so its input control is inert.
+/// Cost: one pass over the program, once per distinct draw key (`Book::shared_key` caches it).
+pub(crate) fn pixel_attributes_read(insts: &[rdna::Inst]) -> Option<std::collections::BTreeSet<u32>> {
+    use rdna::Enc;
+    let mut read = std::collections::BTreeSet::new();
+    for i in insts {
+        let name = i.base_name()?;
+        if i.enc == Enc::Ds || matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_call_b64") {
+            return None;
+        }
+        if matches!(i.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p) && (0..3).any(|k| i.src(k) == 254) {
+            return None;
+        }
+        match i.enc {
+            Enc::Vintrp => {
+                read.insert(i.intrp_attr());
+            }
+            Enc::Vop3 if matches!(name, "v_interp_p1ll_f16" | "v_interp_p1lv_f16") || name.starts_with("v_interp_p2_f16") => {
+                read.insert(u32::from(i.src(0)) & 63);
+            }
+            _ if name.starts_with("v_interp_") => return None,
+            _ => {}
+        }
+    }
+    Some(read)
+}
+
 fn pixel_input_count(control: u32) -> Option<u32> {
-    let count = control & 0x3f;
+    let count = pixel_input_total(control);
     predicate::input_count(count).passes().then_some(count)
 }
 
@@ -915,6 +1089,10 @@ fn pixel_export_bad(col: u32, slot: u32) -> bool {
 
 fn pixel_input_layout_matches(enable: u32, address: u32) -> bool {
     predicate::input_enable(enable, address).passes()
+}
+
+pub(crate) fn native_ps_input_control_valid(word: u32) -> bool {
+    pixel_control_valid(word, folded().cntl_mask) && ps_input_of(word).is_some()
 }
 
 fn pixel_control_valid(word: u32, reserved: u32) -> bool {
@@ -1096,7 +1274,8 @@ fn closed_prefix(insts: &[rdna::Inst]) -> bool {
 /// * Buffers and globals are read by device address (`Spec::addresses`): the fixed layout has no storage buffer descriptor.
 /// * A buffer the program reads or writes by format is converted by the card's own units (`FORMAT_NATIVE`): a vertex input
 ///   attribute or a texel buffer view, by what the code does with it (`translate::fmtplan`); the draw gives the unit the V#'s
-///   format. A formatted access through a V# a shader wrote has no CPU words to give the unit: `desc_gpu_formatted_buffer_written`.
+///   format. A device-selected V# can feed an instruction-owned dword unpack by address; a unit that needs the V# format on the CPU
+///   still reports `desc_gpu_formatted_buffer_written`.
 ///   A program whose formatted accesses no unit takes is the named refusal `fmtplan` gives (`buffer_format_d16_unsupported`, ...).
 /// * An image whose T# a shader of the frame wrote has the dimension its MIMG instructions name (RDNA 2 ISA, MIMG DIM) and the
 ///   class its use gives (`one_form_images` or `table_form`). A dimension that is not one is a named refusal.
@@ -1158,7 +1337,9 @@ fn native_specs_with_format<'a>(
     if planned.formats != 0 {
         let fmt = format(planned)?;
         for g in &facts.gpu {
-            if g.kind == Kind::Buffer && planned.formats & (1 << g.res.min(63)) != 0 {
+            if g.kind == Kind::Buffer && planned.formats & (1 << g.res.min(63)) != 0
+                && fmt.device_unpack_offset(g.res).is_none()
+            {
                 return Err(cs_refusal::DESC_GPU_FORMATTED_BUFFER_WRITTEN);
             }
         }
@@ -1325,9 +1506,45 @@ pub struct DeviceFacts {
     pub vs_out: rdna::translate::posexport::Offer,
 }
 
+/// Test builds only: a made-up device report for the thread (a unit test has no Vulkan context). The store tool's canonical program reads the device's position
+/// outputs through `DeviceFacts::of_device` as a draw's stage does; a test that builds a program that exports a layer or a viewport index gives the report it
+/// builds with here, and the thread reads the process's own again when the guard drops.
+#[cfg(test)]
+pub(crate) mod test_device {
+    use super::DeviceFacts;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static OFFER: RefCell<Option<DeviceFacts>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn current() -> Option<DeviceFacts> {
+        OFFER.with(|o| o.borrow().clone())
+    }
+
+    /// Restores what the thread read before.
+    #[must_use = "the guard restores the report when it drops"]
+    pub struct Guard(Option<DeviceFacts>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OFFER.with(|o| *o.borrow_mut() = self.0.take());
+        }
+    }
+
+    /// This thread reads `facts` as the device's until the guard drops.
+    pub(crate) fn with(facts: DeviceFacts) -> Guard {
+        Guard(OFFER.with(|o| o.borrow_mut().replace(facts)))
+    }
+}
+
 impl DeviceFacts {
     /// From the process's Vulkan context (all off before it exists).
     pub fn of_device() -> DeviceFacts {
+        #[cfg(test)]
+        if let Some(facts) = test_device::current() {
+            return facts;
+        }
         // (No write-back switch of the old front end is read: a native stage translation has no written-bit map, by
         // construction, see `common_spec_of`.)
         match crate::gpu::vk::try_ctx() {
@@ -1596,6 +1813,26 @@ impl StageView for NativeStage {
     }
 }
 
+/// A hull pass of the engine, made once for its programs and registers (`NativeStages::hull_stage`): the merged first stage and hull program joined, its
+/// plan, its translation and the ring sizes the programs' proven reach gives (`rdna::translate::tess::ring_plan`). The draw's own words (the HS user data)
+/// are not part of it.
+pub struct HullPass {
+    pub hull: super::hull::Hull,
+    pub plan: Arc<Plan>,
+    pub spirv: Vec<u32>,
+    pub rings: rdna::translate::tess::RingPlan,
+    /// What the pass is a function of (the programs' hashes, the resource words, the geometry, the wave size and the device's group limit).
+    pub key: u64,
+}
+
+/// A tessellation draw's hull pass and the HS user data words of this draw.
+pub struct HullStage {
+    pub pass: Arc<HullPass>,
+    /// Ring layout for this draw, including the domain program's reach.
+    pub rings: translate::tess::RingPlan,
+    pub user_words: Vec<u32>,
+}
+
 /// A dispatch's program and the descriptors its plan names (`NativeStages::dispatch_stage`).
 pub struct DispatchStage {
     pub code: Arc<Code>,
@@ -1766,8 +2003,17 @@ impl Arena for Tried<'_> {
     fn gpu_written_newer(&self, r: GuestRange, stamp: u64) -> bool {
         self.inner.gpu_written_newer(r, stamp)
     }
+    fn stencil_copy_stamp(&self) -> u64 {
+        self.inner.stencil_copy_stamp()
+    }
+    fn stencil_copy_current(&self, r: GuestRange, stamp: u64) -> bool {
+        self.inner.stencil_copy_current(r, stamp)
+    }
     fn gpu_written_newer_pieces(&self, r: GuestRange, stamp: u64) -> Option<Vec<(u64, u64)>> {
         self.inner.gpu_written_newer_pieces(r, stamp)
+    }
+    fn gpu_pending_write_pieces(&self, r: GuestRange) -> Option<Vec<(u64, u64)>> {
+        self.inner.gpu_pending_write_pieces(r)
     }
     fn forward_source(&self, addr: u64) -> Option<u64> {
         self.note(GuestRange { base: addr, len: 4 });
@@ -1917,6 +2163,9 @@ struct KeyInputs {
     rect_list: bool,
     instance_slot: Option<u8>,
     vertex: (u64, u64, Option<u64>),
+    draw_vs_out: Option<u32>,
+    /// The draw proves a headerless vertex stage exports no parameter (`exports_no_parameter` and the written registers).
+    no_params: bool,
     pixel: Option<(u64, u64, Option<u64>)>,
     in_control: u32,
     controls: Vec<u32>,
@@ -2021,9 +2270,21 @@ pub struct Book {
     seen: HashMap<u64, (u64, u64)>,
     /// The frame of the session (0 for the first).
     pub frame: u64,
+    /// Header records of the objects the game's executable places for a stage with no object beside its code
+    /// (`fromsave::PlacedObjects`), by (object address, program register): what the key and the presence word read for them.
+    placed: HashMap<(u64, u32), Vec<u8>>,
 }
 
 impl Book {
+    /// The header record of the object at `at` for the stage of program register `program_lo` is `record` (read from the executable).
+    pub fn place(&mut self, at: u64, program_lo: u32, record: Vec<u8>) {
+        self.placed.insert((at, program_lo), record);
+    }
+
+    pub fn placed_record(&self, at: u64, program_lo: u32) -> Option<&[u8]> {
+        self.placed.get(&(at, program_lo)).map(Vec::as_slice)
+    }
+
     pub fn note_code(&mut self, addr: u64, hash: u64) -> Result<(), &'static str> {
         self.note_code_with(addr, hash, &mut rdna::seal::Evaluation::off())
     }
@@ -2063,26 +2324,50 @@ impl Book {
         let ctx = |index: u32| unset(regs.ctx.get(index as usize).copied().unwrap_or(0));
         let prim = regs.uc.get(VGT_PRIMITIVE_TYPE).copied().unwrap_or(0);
         let in_control = ps.map_or(0, |_| ctx(0x1b6));
+        // Native stage preparation already validated this layout against the device.
+        // The key may carry it only when the command proves the same register value.
+        let draw_vs_out = if vs_header.is_none() {
+            vs.spec().vs_out.filter(|&word| {
+                let raw = targets::ctx(regs, PA_CL_VS_OUT_CNTL);
+                regs.proven_addr(PA_CL_VS_OUT_CNTL) && raw != super::census::UNSET
+                    && word == (raw & rdna::translate::posexport::MASK)
+            })
+        } else {
+            None
+        };
+        // A stage with no shader object says nothing of its parameter exports. The draw proves it exports none when its SPI_VS_OUT_CONFIG is
+        // written with NO_PC_EXPORT (bit 7), its code has no parameter export, and the pixel stage's SPI_PS_IN_CONTROL and input controls are
+        // written too (`fromsave::pixel_inputs_unproduced_or_unread` reads them, with the attributes the pixel code reads).
+        let no_params = vs_header.is_none() && ps.is_some() && {
+            let raw = regs.by_addr(0x286c4); // SPI_VS_OUT_CONFIG
+            regs.proven_addr(0x286c4) && raw != super::census::UNSET && raw & 0x80 != 0 && exports_no_parameter(vs.insts())
+                && regs.proven_addr(0x286d8) && (0..pixel_input_total(in_control).min(32)).all(|i| regs.proven_addr(0x28644 + 4 * i))
+        };
         let inputs = KeyInputs {
             rect_list: prim & 0x3F == 0x11,
             instance_slot,
             vertex: (vs.code_hash(), vs.translation_key(), vs_header.map(|h| h.0)),
+            draw_vs_out,
+            no_params,
             pixel: ps.map(|p| (p.code_hash(), p.translation_key(), ps_header.map(|h| h.0))),
             in_control,
-            controls: (0..(in_control & 0x3f).min(32)).map(|i| ctx(0x191 + i)).collect(),
+            controls: (0..pixel_input_total(in_control).min(32)).map(|i| ctx(0x191 + i)).collect(),
             game_file,
         };
         if let Some(found) = self.keys.get(&inputs) {
             return *found;
         }
-        let records = |h: u64, program_lo: u32| objects.record(h, program_lo).ok();
+        let placed = &self.placed;
+        let records = |h: u64, program_lo: u32| placed.get(&(h, program_lo)).cloned().or_else(|| objects.record(h, program_lo).ok());
         let mut made = fromsave::shared_key_origin_with(
             push_fits, prim, &Stage { prepared: vs, header: vs_header.map(|h| h.0) },
-            ps.map(|prepared| Stage { prepared, header: ps_header.map(|h| h.0) }).as_ref(), &ctx, instance_slot, game_file, &records,
+            ps.map(|prepared| Stage { prepared, header: ps_header.map(|h| h.0) }).as_ref(), &ctx, instance_slot, game_file, &records, draw_vs_out, no_params,
         );
         // A pair with no record because a header's words are not in the saved memory is named so (not a store miss).
         if made == Err("store_miss")
-            && [(vs_header, NGG_PROGRAM_LO), (ps_header.filter(|_| ps.is_some()), PS_PROGRAM_LO)].into_iter().any(|(h, lo)| h.is_some_and(|(h, _)| objects.record(h, lo) == Err(refusal::SHADER_HEADER_UNREAD)))
+            && [(vs_header, NGG_PROGRAM_LO), (ps_header.filter(|_| ps.is_some()), PS_PROGRAM_LO)].into_iter().any(|(h, lo)| {
+                h.is_some_and(|(h, _)| !self.placed.contains_key(&(h, lo)) && objects.record(h, lo) == Err(refusal::SHADER_HEADER_UNREAD))
+            })
         {
             made = Err(refusal::SHADER_HEADER_UNREAD);
         }
@@ -2094,7 +2379,13 @@ impl Book {
     /// pair of headers.
     pub fn presence(&mut self, objects: &dyn StageObjects, vs_header: Option<(u64, u8)>, ps_header: Option<(u64, u8)>) -> u32 {
         let key = (vs_header.map(|h| h.0), ps_header.map(|h| h.0));
-        *self.presence.entry(key).or_insert_with(|| fromsave::semantic_presence_with(key.0, key.1, &|h, lo| objects.record(h, lo).ok()))
+        if let Some(found) = self.presence.get(&key) {
+            return *found;
+        }
+        let placed = &self.placed;
+        let word = fromsave::semantic_presence_with(key.0, key.1, &|h, lo| placed.get(&(h, lo)).cloned().or_else(|| objects.record(h, lo).ok()));
+        self.presence.insert(key, word);
+        word
     }
 
     pub fn begin_frame(&mut self) {
@@ -2123,6 +2414,11 @@ pub struct NativeStages<C: Census = super::images::NoDiag> {
     /// Programs by content hash (decoding is kept across frames: the hash proves the words).
     decoded: HashMap<u64, Arc<Code>>,
     plans: HashMap<(u64, u16, u16), Result<Arc<Planned>, &'static str>>,
+    /// A tessellation draw's domain program is being prepared (`prepare_tess_stages`): its plan takes the tessellation evaluation stage's seeds and its translation
+    /// is the stored tessellation evaluation form (`file_tess_eval_spec`). False for every other draw: the vertex path is byte for byte as it was.
+    tess_domain: bool,
+    /// The hull passes made so far, by everything they are a function of (`hull_stage`): a pass is translated once for its programs and registers.
+    hull_passes: HashMap<u64, Arc<HullPass>>,
     translations: HashMap<(u64, u64), Vec<Arc<Translated>>>,
     /// A stage's whole-game form (`rt_form`) by its translation's key: a function of the stage's code and spec alone.
     rt_forms: HashMap<u64, Result<Option<Arc<Translated>>, &'static str>>,
@@ -2148,6 +2444,13 @@ pub struct NativeStages<C: Census = super::images::NoDiag> {
     stand_now: Vec<StandIn>,
     /// The detail of the last refusal.
     pub last_error: Option<&'static str>,
+    /// The objects the game's executable places for code with no object beside it (`fromsave::PlacedObjects`): read on the first
+    /// keyed draw of such a stage (`fromsave::live_placed_objects`), unless set (`set_placed_objects`).
+    placed: std::sync::OnceLock<Arc<fromsave::PlacedObjects>>,
+    /// The program a draw's prepare has just read through the arena and proved current (its change verdict, `program_source`), kept for
+    /// the rest of that one prepare only (`prepare_stages_with`): the stage's own read of the same address is that read, not a second
+    /// verdict. Empty outside a prepare, so the next draw (and every other entry point) asks the arena's stamps again.
+    proven_now: Option<(u64, Arc<Code>)>,
 }
 
 #[derive(Default)]
@@ -2157,13 +2460,20 @@ struct AttachmentCover {
 }
 
 impl AttachmentCover {
+    fn vertex_cover(&mut self, code: &Code, spec: &Spec) -> StageCover {
+        let key = (code.hash, spec.user_sgprs, spec.user_base);
+        let vertex = self.vertex.entry(key).or_insert_with(|| coverproof::prove_vertex(&code.insts, key.1, key.2).map(Arc::new));
+        StageCover::Vertex(vertex.clone())
+    }
+
+    fn pixel_cover(&mut self, code: &Code) -> StageCover {
+        StageCover::Pixel(*self.pixel.entry(code.hash).or_insert_with(|| coverproof::prove_pixel(&code.insts)))
+    }
+
     fn attach(&mut self, pair: &mut StagePair, vs: &NativeStage, ps: Option<&NativeStage>) {
-        let key = (vs.code.hash, vs.tr.spec.user_sgprs, vs.tr.spec.user_base);
-        let vertex = self.vertex.entry(key).or_insert_with(|| coverproof::prove_vertex(&vs.code.insts, key.1, key.2).map(Arc::new));
-        pair.vertex.cover = StageCover::Vertex(vertex.clone());
+        pair.vertex.cover = self.vertex_cover(&vs.code, &vs.tr.spec);
         if let (Some(io), Some(ps)) = (pair.pixel.as_mut(), ps) {
-            let pixel = self.pixel.entry(ps.code.hash).or_insert_with(|| coverproof::prove_pixel(&ps.code.insts));
-            io.cover = StageCover::Pixel(*pixel);
+            io.cover = self.pixel_cover(&ps.code);
         }
     }
 }
@@ -2260,6 +2570,29 @@ pub(crate) fn file_vertex_spec(device: &DeviceFacts, user_sgprs: u16, trap_prese
     spec.user_base = NGG_USER_BASE;
     spec.wave64 = wave64;
     spec.base_instance_sgpr = instance_slot.map(|k| NGG_USER_BASE + u16::from(k));
+    spec
+}
+
+/// The spec of a geometry stage of the game's own shader file (the mesh form, `Stage::MeshGs`), as `mesh_spec` makes it from the registers: the engine's
+/// options and the device as a draw's stage has them, the stage's own user data count, its RSRC2 bits (`translate::meshgs::cs_rsrc2_of`), wave size and output
+/// class. The caller sets the float mode, the VGPR allocation and the resources, as for a vertex stage.
+pub(crate) fn file_mesh_spec(device: &DeviceFacts, out: translate::MeshOut, user_sgprs: u16, cs_rsrc2: u32, wave64: bool, instance_slot: Option<u16>) -> Spec {
+    let mut spec = common_spec_of(device, StageKind::MeshGs(out));
+    spec.user_sgprs = user_sgprs;
+    spec.cs_rsrc2 = cs_rsrc2;
+    spec.user_base = NGG_USER_BASE;
+    spec.wave64 = wave64;
+    // The vertex stage's rule: the start instance goes to user SGPR `NGG_USER_BASE + slot` (the mesh stage writes the draw's first instance there).
+    spec.base_instance_sgpr = instance_slot.map(|k| NGG_USER_BASE + k);
+    spec
+}
+
+/// The spec of the game's domain program (the NGG passthrough form of a tessellation evaluation shader, `OC_LDS_EN` 1) as a Vulkan tessellation
+/// evaluation stage: the vertex stage's one form with the stage changed (`rdna::translate::tess`): the same registers (the ES program, the GS resources
+/// and user data), no start instance (a tessellation draw has no instance slot: the patches of every instance are drawn in one pass).
+pub(crate) fn file_tess_eval_spec(device: &DeviceFacts, user_sgprs: u16, trap_present: u32, wave64: bool) -> Spec {
+    let mut spec = file_vertex_spec(device, user_sgprs, trap_present, wave64, None);
+    spec.stage = StageKind::TessEval;
     spec
 }
 
@@ -2767,6 +3100,8 @@ impl<C: Census> NativeStages<C> {
             code: HashMap::new(),
             decoded: HashMap::new(),
             plans: HashMap::new(),
+            tess_domain: false,
+            hull_passes: HashMap::new(),
             translations: HashMap::new(),
             rt_forms: HashMap::new(),
             attachment_cover: None,
@@ -2780,12 +3115,98 @@ impl<C: Census> NativeStages<C> {
             last_addr: None,
             stand_now: Vec::new(),
             last_error: None,
+            placed: std::sync::OnceLock::new(),
+            proven_now: None,
         }
+    }
+
+    /// The executable's placed objects this decode keys headerless stages by (instead of the live process's own).
+    pub fn set_placed_objects(&mut self, placed: Arc<fromsave::PlacedObjects>) {
+        self.placed = std::sync::OnceLock::from(placed);
+    }
+
+    /// The header a keyed draw's stage at `addr` (code hash `hash`, no object beside its code) takes from the object the game's executable
+    /// places for that code: None when none is placed, the object's address and stage byte with its record put in the book (`Book::place`)
+    /// when it is this program in the plain form. A placement that names other code, another start-instance form, or does not resolve is
+    /// the key's refusal by name: never the headerless key, never an entry of another program.
+    fn placed_header(&mut self, addr: u64, hash: u64, program_lo: u32, kind: u8) -> Result<Option<(u64, u8)>, &'static str> {
+        let placed = Arc::clone(self.placed.get_or_init(fromsave::live_placed_objects));
+        match placed.get(addr) {
+            None => Ok(None),
+            Some(Err(name)) => Err(name),
+            Some(Ok(object)) if object.code_hash != hash => Err(refusal::SHADER_HEADER_PROGRAM_DIFFERS),
+            Some(Ok(object)) if object.instance_slot.is_some() => Err("instance_form_differs"),
+            // An object of another stage kind is a different program: it has no record (as `Book::shared_key` answers such a header).
+            Some(Ok(object)) if object.kind != kind => Err("store_miss"),
+            Some(Ok(object)) => {
+                self.place_record(object.at, program_lo, &object.record);
+                Ok(Some((object.at, object.kind)))
+            }
+        }
+    }
+
+    /// Put a placed object's record in the book for the frame (`Book::place`), copying it only where the book does not already hold exactly
+    /// these bytes for this program register: a keyed draw asks for the same few objects every time, and the book keeps them for the frame.
+    fn place_record(&mut self, at: u64, program_lo: u32, record: &[u8]) {
+        if self.book.placed_record(at, program_lo) != Some(record) {
+            self.book.place(at, program_lo, record.to_vec());
+        }
+    }
+
+    /// `placed_header` for a headerless vertex stage, in the one form the whole-game set builds the placed object's stage in
+    /// (`wholeset::Entry::of`): the object's address and stage byte, and the start-instance slot of that form (None: the plain form). The
+    /// form is the object's own; it is decided before the stage is prepared, so the stage is prepared and keyed in it. A domain draw has no
+    /// base-instance form: an object that names a slot is then another form, by name.
+    fn placed_vertex(&mut self, addr: u64, hash: u64) -> Result<Option<((u64, u8), Option<u8>)>, &'static str> {
+        let placed = Arc::clone(self.placed.get_or_init(fromsave::live_placed_objects));
+        match placed.get(addr) {
+            None => Ok(None),
+            Some(Err(name)) => Err(name),
+            Some(Ok(object)) if object.code_hash != hash => Err(refusal::SHADER_HEADER_PROGRAM_DIFFERS),
+            Some(Ok(object)) if object.kind != 2 => Err("store_miss"),
+            Some(Ok(object)) if self.tess_domain && object.instance_slot.is_some() => Err("instance_form_differs"),
+            Some(Ok(object)) => {
+                self.place_record(object.at, NGG_PROGRAM_LO, &object.record);
+                Ok(Some(((object.at, object.kind), object.instance_slot)))
+            }
+        }
+    }
+
+    /// The object the game's executable places for the headerless vertex stage of the draw at `addr` (`placed_vertex`), for a tool that
+    /// records the pair the live key looks up (the store-input capture). The code is read as the stage decode reads it; code that cannot
+    /// be read places nothing (the stage decode names it).
+    pub fn placed_vertex_object(&mut self, mem: &StageMem<'_>, addr: u64) -> Result<Option<((u64, u8), Option<u8>)>, &'static str> {
+        match self.program(mem, addr) {
+            Ok(code) => self.placed_vertex(addr, code.hash),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// The object placed for the headerless pixel stage at `addr` (`placed_header`), as `placed_vertex_object` reads it.
+    pub fn placed_pixel_object(&mut self, mem: &StageMem<'_>, addr: u64) -> Result<Option<(u64, u8)>, &'static str> {
+        match self.program(mem, addr) {
+            Ok(code) => self.placed_header(addr, code.hash, PS_PROGRAM_LO, 1),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// The header record placed for the object at `at` for program register `program_lo` (`Book::place`), if one was.
+    pub fn placed_record(&self, at: u64, program_lo: u32) -> Option<Vec<u8>> {
+        self.book.placed_record(at, program_lo).map(<[u8]>::to_vec)
+    }
+
+    /// Why the placed objects this decode keys headerless stages by are none (`PlacedObjects::unread`), and how many there are.
+    pub fn placed_objects_state(&self) -> (usize, Option<&'static str>) {
+        let placed = self.placed.get_or_init(fromsave::live_placed_objects);
+        (placed.len(), placed.unread)
     }
 
     /// The program at `addr`, read through the arena: the registered size's words, cut at the last decoded
     /// instruction (`program_extent`).
     fn program(&mut self, mem: &StageMem<'_>, addr: u64) -> Result<Arc<Code>, Refuse> {
+        if let Some((at, code)) = &self.proven_now && *at == addr {
+            return Ok(code.clone());
+        }
         let (lookup, stamp, tried, words, missing) = match self.program_source(mem, addr, || self.registry.lookup(addr)) {
             ProgramSource::Cached(found) => return found.result.clone().map_err(failed),
             ProgramSource::Read { lookup, stamp, tried, words, missing } => (lookup, stamp, tried, words, missing),
@@ -2934,11 +3355,13 @@ impl<C: Census> NativeStages<C> {
         &mut self, code: &Code, user_sgprs: u16, user_base: u16,
         evaluation: &mut rdna::seal::Evaluation<'_, P>,
     ) -> Result<Arc<Planned>, Refuse> {
+        // A domain program's plan is its own (the engine's off-chip ring: `stage_seeds(TessEval)`): its cache key carries a bit no user base has.
+        let tess = user_base & TESS_PLAN_KEY != 0;
         let key = (code.hash, user_sgprs, user_base);
         let planned = match self.cached_plan(key) {
             Some(found) => found.clone(),
             None => {
-                let made = Self::make_plan(code, user_sgprs, user_base);
+                let made = if tess { Self::make_plan_seeded(code, user_sgprs, user_base & !TESS_PLAN_KEY, &translate::stage_seeds(StageKind::TessEval)) } else { Self::make_plan(code, user_sgprs, user_base) };
                 self.plans.insert(key, made.clone());
                 made
             }
@@ -2994,9 +3417,19 @@ impl<C: Census> NativeStages<C> {
         Self::make_plan_checked(code, user_sgprs, user_base).0
     }
 
+    /// `make_plan` under the seeds of the stage's form (`translate::stage_seeds`).
+    fn make_plan_seeded(code: &Code, user_sgprs: u16, user_base: u16, seeds: &rdna::analysis::Seeds) -> Result<Arc<Planned>, &'static str> {
+        let plan = Arc::new(rdna::analysis::analyze_native(&code.insts, user_sgprs, user_base, seeds));
+        Self::finish_plan_checked(code, user_base, plan).0
+    }
+
     fn make_plan_checked(code: &Code, user_sgprs: u16, user_base: u16) -> (Result<Arc<Planned>, &'static str>, StagePredicateVisit) {
+        // The geometry stage's mesh form (`plan_base`): its user data starts where the NGG stage's does, and it has no vertex input unit, so no load is
+        // a vertex attribute (every access is a texel buffer element, the compute form of `fmtplan`).
+        let mesh = user_base & MESH_PLAN != 0;
+        let user_base = user_base & !MESH_PLAN;
         let plan = Arc::new(rdna::analysis::analyze_native(&code.insts, user_sgprs, user_base, &Default::default()));
-        Self::finish_plan_checked(code, user_base, plan)
+        Self::finish_plan_checked(code, if mesh { MESH_PLAN } else { user_base }, plan)
     }
 
     fn finish_plan_checked(code: &Code, user_base: u16, plan: Arc<Plan>) -> (Result<Arc<Planned>, &'static str>, StagePredicateVisit) {
@@ -3049,6 +3482,12 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn vertex_spec_impl(&self, regs: &Regs, base_instance: Option<u16>) -> Result<Spec, Refuse> {
+        // The geometry set (GS_EN, bit 5, in the stage word): its stage is the mesh form of the merged ES+GS program. One AND for every other draw.
+        if targets::ctx(regs, VGT_SHADER_STAGES_EN) & VGT_STAGES_GS_EN != 0 {
+            if let Ok(super::draw::vgt::StageSet::Geometry) = super::draw::vgt::stage_set(targets::ctx(regs, VGT_SHADER_STAGES_EN)) {
+                return self.mesh_spec(regs, base_instance);
+            }
+        }
         let mut state = ();
         let mut evaluation = rdna::seal::Evaluation::<rdna::seal::Off>::begin(&mut state, || unreachable!());
         self.adopt_vertex_registers(regs, base_instance, &mut evaluation, vertex_legacy_stages, native_pixel_interface)
@@ -3088,6 +3527,37 @@ impl<C: Census> NativeStages<C> {
         spec.vgprs = Some(rdna::vgprs::Allocation::of_field(sh(regs, GS_RSRC1), spec.wave64).with_shared(rsrc2));
         spec.base_instance_sgpr = base_instance.map(|k| NGG_USER_BASE + k);
         rdna::decide!(P, evaluation, "translation.stage.registers.vertex.accept", Ok(spec))
+    }
+
+    /// The geometry set's stage spec (`Stage::MeshGs`, `rdna::translate::meshgs`): the NGG ES+GS program as one mesh-shader workgroup of one wave. The
+    /// registers of the NGG stage are the vertex form's (`GEOMETRY_FREE`), but SPI_SHADER_PGM_RSRC2_GS.LDS_SIZE is carried: the program's declared exchange memory,
+    /// bits 26:19 in units of 128 dwords, the compute layout's unit (Mesa `ac_shader_encode_lds_size`, `S_00B22C_LDS_SIZE`); and the output primitive class
+    /// is `VGT_GS_OUT_PRIM_TYPE.OUTPRIM_TYPE`. The draw's words go after the stage's user words in its SGPR data, so the user words and the draw's words
+    /// must fit the record's user area. The start instance is the draw word FIRST_INSTANCE, written to the base-instance user SGPR when the program names a slot
+    /// (`base_instance`, as the vertex stage); an indirect draw is refused in the draw (`ngg_gs_indirect_draw`).
+    fn mesh_spec(&self, regs: &Regs, base_instance: Option<u16>) -> Result<Spec, Refuse> {
+        let stages = targets::ctx(regs, VGT_SHADER_STAGES_EN);
+        let f = folded();
+        if let Some(d) = native_pixel_interface(regs, &f.geometry, &f.geometry_choices, &[]) {
+            return Err(failed(d));
+        }
+        let out = translate::meshgs::out_of(targets::ctx(regs, VGT_GS_OUT_PRIM_TYPE)).map_err(failed)?;
+        let rsrc2 = sh(regs, GS_RSRC2);
+        let user_sgprs = user_count(rsrc2);
+        if u32::from(user_sgprs) + translate::meshgs::WORDS > translate::SGPR_DATA_USER {
+            return Err(failed(translate::meshgs::USER_WORDS_OVER_RECORD));
+        }
+        // The game file's object makes this spec by the same function (`file_mesh_spec`): one stored form per program.
+        let wave64 = (stages >> 22) & 1 == 0;
+        let mut spec = file_mesh_spec(&self.device, out, user_sgprs, translate::meshgs::cs_rsrc2_of(rsrc2), wave64, base_instance);
+        // The vertex stage's register rules (`check_vertex_registers`): EXCP_EN of RSRC2 with a trap handler is refused by name, the float mode takes EXCP_EN and
+        // the VGPR allocation SHARED_VGPR_CNT, as the game file's object gives them (`wholeset`).
+        if let Some(d) = excp_trap_refusal(rsrc2, GS_EXCP_SHIFT) {
+            return Err(failed(d));
+        }
+        spec.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Vertex, sh(regs, GS_RSRC1)).with_excp(rsrc2 >> GS_EXCP_SHIFT));
+        spec.vgprs = Some(rdna::vgprs::Allocation::of_field(sh(regs, GS_RSRC1), spec.wave64).with_shared(rsrc2));
+        Ok(spec)
     }
 
     /// The pixel stage's spec from the registers. A pixel input or an MRT the registers give in a form the cited
@@ -3185,9 +3655,17 @@ impl<C: Census> NativeStages<C> {
         if !pixel_input_layout_matches(ctx(SPI_PS_INPUT_ENA), ctx(SPI_PS_INPUT_ADDR)) {
             return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_layout", Err(failed("ps_input_ena")));
         }
-        let input_count = in_control & 63;
+        let vertex_count = in_control & PS_VERTEX_INPUT_COUNT_MASK;
+        let input_count = pixel_input_total(in_control);
         if !pixel.count(input_count) {
-            return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_count", Err(failed("ps_in_control_count")));
+            return rdna::decide!(Q, registers, "translation.stage.registers.pixel.input_count", Err(failed(PS_IN_CONTROL_COUNT)));
+        }
+        if input_count != vertex_count {
+            if primitive_export_count(ctx(SPI_VS_OUT_CONFIG)) != 0
+                || (vertex_count..input_count).any(|n| !primitive_input_default(ctx(SPI_PS_INPUT_CNTL_0 + 4 * n)))
+            {
+                return rdna::decide!(Q, registers, "translation.stage.registers.pixel.primitive_input", Err(failed(PRIM_INTERP_PRODUCER_UNSUPPORTED)));
+            }
         }
         let col = ctx(SPI_SHADER_COL_FORMAT);
         if predicate::adopt_export_formats::<OBSERVE, P>(exports, col, &mut visit).is_some() {
@@ -3426,6 +3904,83 @@ impl<C: Census> NativeStages<C> {
             return Err(failed("desc_gpu_written"));
         }
         Ok(DispatchStage { code, plan: planned.plan.clone(), resources: facts.resources.clone(), reads: facts.reads.clone() })
+    }
+
+    /// A tessellation draw's stages: the domain program as the vertex slot's stage, prepared as the stored tessellation evaluation form (the vertex path with
+    /// the LS and HS enables of `VGT_SHADER_STAGES_EN` read as off, which the route's gate has already proved, and the stage changed at the translation), and
+    /// the hull pass (`hull_stage`). `max_invocations` is the device's `maxComputeWorkGroupInvocations`. A vertex-only draw never comes here.
+    pub fn prepare_tess_stages(&mut self, regs: &Regs, mem: &StageMem<'_>, form: &super::draw::tess_form::TessForm, max_invocations: u32) -> Result<(StagePair, HullStage), &'static str> {
+        self.last_error = None;
+        self.last_addr = None;
+        let mut hull = match self.hull_stage(regs, mem, form, max_invocations) {
+            Ok(h) => h,
+            Err(r) => {
+                self.last_error = Some(r.detail);
+                self.last_addr = r.addr;
+                return Err(r.name);
+            }
+        };
+        let mut domain = regs.clone();
+        let stages = targets::ctx(regs, VGT_SHADER_STAGES_EN);
+        domain.write_by_addr(VGT_SHADER_STAGES_EN, stages & !TESS_STAGE_BITS);
+        self.tess_domain = true;
+        let made = self.prepare_stages_with(&domain, mem, (), lower_checked_stage);
+        self.tess_domain = false;
+        let (pair, domain, _) = made?;
+        let domain = domain.expect("tessellation draw prepares its domain program");
+        use translate::tess::{ring_plan, ring_reaches};
+        let [domain_oc, domain_tf] = ring_reaches(&domain.tr.plan)?;
+        let [hull_oc, hull_tf] = ring_reaches(&hull.pass.plan)?;
+        hull.rings = ring_plan(form.config, form.modes.domain, hull_oc.max(domain_oc), hull_tf.max(domain_tf))?;
+        Ok((pair, hull))
+    }
+
+    /// The hull pass of a tessellation draw: the draw's LS and HS programs (registered objects, read through the arena like every stage) joined
+    /// (`hull::hull_of`), planned under the pass's seeds and translated as the engine's compute form, once for the pair of programs, their resource words,
+    /// the geometry and the wave size. The pass binds no resource: one the plan names is `tess_hull_resource_unsupported`. The rings' sizes come from the
+    /// plan's proven reach (`tess::ring_reaches`, `tess::ring_plan`), never from the game's ring registers. Cost: the first draw of a pair decodes, joins,
+    /// plans and translates; the next draws of the pair read the HS user words and one hash.
+    pub fn hull_stage(&mut self, regs: &Regs, mem: &StageMem<'_>, form: &super::draw::tess_form::TessForm, max_invocations: u32) -> Result<HullStage, Refuse> {
+        let (ls_at, hs_at) = (ls_addr(regs), hull_addr(regs));
+        let ls = self.program(mem, ls_at)?;
+        let hs = self.program(mem, hs_at)?;
+        let (rsrc1, rsrc2) = hull_resources(regs);
+        let user_words = hull_user(regs).to_vec();
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (ls.hash, hs.hash, rsrc1, rsrc2, form.config.patches, form.config.input_cp, form.config.output_cp, form.hull_wave32, max_invocations).hash(&mut h);
+            h.finish()
+        };
+        if let Some(pass) = self.hull_passes.get(&key) {
+            if pass.hull.user as usize != user_words.len() {
+                return Err(failed(super::hull::refusal::USER_WORDS));
+            }
+            return Ok(HullStage { pass: pass.clone(), rings: pass.rings, user_words });
+        }
+        let input = super::hull::HullIn { ls: &ls.words, hs: &hs.words, hs_rsrc1: rsrc1, hs_rsrc2: rsrc2, config: form.config, wave32: form.hull_wave32 };
+        let hull = super::hull::hull_of(&self.device, max_invocations, &input).map_err(failed)?;
+        if hull.user as usize != user_words.len() {
+            return Err(failed(super::hull::refusal::USER_WORDS));
+        }
+        let insts = rdna::decode_native_program(&hull.code).map_err(|_| failed("tess_hull_undecodable"))?;
+        let plan = Arc::new(rdna::analysis::analyze_native(&insts, hull.spec.user_sgprs, hull.spec.user_base, &translate::spec_seeds(&hull.spec)));
+        if !plan.errors.is_empty() {
+            return Err(failed("tess_hull_plan_errors"));
+        }
+        if !super::hull::buffers_only(&plan) || !plan.resources.is_empty() {
+            return Err(failed(super::hull::refusal::RESOURCE));
+        }
+        let [oc, tf] = translate::tess::ring_reaches(&plan).map_err(failed)?;
+        let rings = translate::tess::ring_plan(form.config, form.modes.domain, oc, tf).map_err(failed)?;
+        let code = Self::decode_words(hull.code.clone(), content_hash(&hull.code)).map_err(failed)?;
+        let spirv = match lower_checked_stage(&code, &plan, &hull.spec, true)? {
+            Ok(out) => out.spirv,
+            Err(_) => return Err(failed("translate_failed")),
+        };
+        let pass = Arc::new(HullPass { hull, plan, spirv, rings, key });
+        self.hull_passes.insert(key, pass.clone());
+        Ok(HullStage { pass, rings, user_words })
     }
 
     /// Capture the MIMG form even when only run-all can execute with an empty table.
@@ -3728,7 +4283,9 @@ impl<C: Census> NativeStages<C> {
                     // device-ranged writer (`Recorder::write_unbounded`). A Global pointer has no resolver job (it is no V# or T#).
                     if OBSERVE {
                         let (stage, evidence) = observation.as_mut().expect("run-all evidence");
-                        if res.kind == ResKind::Buffer && planned.formats & (1 << i.min(63)) != 0 {
+                        if res.kind == ResKind::Buffer && planned.formats & (1 << i.min(63)) != 0
+                            && planned.fmt.as_ref().ok().and_then(|fmt| fmt.device_unpack_offset(i)).is_none()
+                        {
                             stage_failure(failed(cs_refusal::DESC_GPU_FORMATTED_BUFFER_WRITTEN), format_args!("{stage}:resource:{i}"), evidence);
                         }
                         evidence.unevaluated(format!("{stage}_stage_resource:{i}:device_selected_words"));
@@ -4195,6 +4752,15 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn prepare_stages_with(&mut self, regs: &Regs, mem: &StageMem<'_>, watch: impl Watch,
+        lower: impl FnMut(&Code, &Plan, &Spec, bool) -> Result<translate::R<Output>, Refuse>,
+    ) -> Result<(StagePair, Option<NativeStage>, Option<NativeStage>), &'static str> {
+        let made = self.prepare_stages_in(regs, mem, watch, lower);
+        // What one prepare proved of the program's bytes is not the next draw's: its own read asks the arena's stamps again.
+        self.proven_now = None;
+        made
+    }
+
+    fn prepare_stages_in(&mut self, regs: &Regs, mem: &StageMem<'_>, watch: impl Watch,
         mut lower: impl FnMut(&Code, &Plan, &Spec, bool) -> Result<translate::R<Output>, Refuse>,
     ) -> Result<(StagePair, Option<NativeStage>, Option<NativeStage>), &'static str> {
         self.last_error = None;
@@ -4203,6 +4769,43 @@ impl<C: Census> NativeStages<C> {
         let (vs_addr, ps_addr) = stage_prepare::addresses(regs);
         let (Registered { instance, header: vs_header, slot_check }, Registered { header: ps_header, .. }) =
             stage_prepare::register_pair(vs_addr, ps_addr, |_, addr| register(&*self.objects, addr))?;
+        // A domain program has no start-instance form (a tessellation draw's instances are drawn in one pass).
+        let instance = if self.tess_domain { Instance::NoSlot } else { instance };
+        // A keyed vertex stage with no object beside its code (the executable's built-in programs) takes the object the game's own data
+        // places for that code (`placed_vertex`): its record keys the pair, and the start-instance slot it names is the stage's one form, as
+        // the whole-game set builds it (`wholeset::Entry::of`). The object then proves the instance, as a header beside the code would.
+        let (mut placed_vs, mut placed_refusal, mut placed_hash) = (None, None, None);
+        let registered_instance = instance;
+        let mut instance = if self.shared_keys && vs_header.is_none() && vs_addr != 0 {
+            let placement = match self.program(mem, vs_addr) {
+                Ok(code) => {
+                    placed_hash = Some(code.hash);
+                    let placement = self.placed_vertex(vs_addr, code.hash);
+                    // This read is the one the stage below takes (and the start-instance form's): one verdict for the draw.
+                    self.proven_now = Some((vs_addr, code));
+                    placement
+                }
+                // Code that cannot be read places nothing: the stage decode below names it.
+                Err(_) => Ok(None),
+            };
+            match placement {
+                Ok(Some((header, Some(slot)))) => {
+                    placed_vs = Some(header);
+                    Instance::Slot(slot)
+                }
+                Ok(Some((header, None))) => {
+                    placed_vs = Some(header);
+                    Instance::NoSlot
+                }
+                Ok(None) => instance,
+                Err(name) => {
+                    placed_refusal = Some(name);
+                    instance
+                }
+            }
+        } else {
+            instance
+        };
         let fail = |this: &mut Self, r: Refuse| {
             this.last_error = Some(r.detail);
             this.last_addr = r.addr;
@@ -4218,7 +4821,28 @@ impl<C: Census> NativeStages<C> {
             |_, (addr, hash), _| self.book.note_code(addr, hash))?;
         let mut key_rt = None;
         let mut key_rt_indirect = None;
-        let (key, key_indirect) = if self.shared_keys {
+        // A stage with no object beside its code (the executable's built-in programs) is keyed, with the presence word, by the object the
+        // game's own data places for that code, as the whole-game set builds its pair (`wholeset::GameSet::add_eboot`). The vertex stage's
+        // placement was taken before it was prepared (its form); the code it was taken for is the code prepared (the same read).
+        let (key_vs_header, mut key_ps_header) = (vs_header.or(placed_vs), ps_header);
+        // Code that changed between the placement and the preparation is not the placed program: its key is refused, and the draw keeps
+        // only what its own registration proved of the instance.
+        if placed_vs.is_some() && placed_hash != Some(vs.code.hash) {
+            placed_refusal = Some(refusal::SHADER_HEADER_PROGRAM_DIFFERS);
+            instance = registered_instance;
+        }
+        if self.shared_keys {
+            if let (None, Some(pixel)) = (ps_header, ps.as_ref()) {
+                match self.placed_header(ps_addr, pixel.code.hash, PS_PROGRAM_LO, 1) {
+                    Ok(found) => key_ps_header = found,
+                    Err(name) => placed_refusal = placed_refusal.or(Some(name)),
+                }
+            }
+        }
+        let (key, key_indirect) = if let (true, Some(name)) = (self.shared_keys, placed_refusal) {
+            (Some(Err(name)), matches!(instance, Instance::Slot(_)).then_some(Err(name)))
+        } else if self.shared_keys {
+            let (vs_header, ps_header) = (key_vs_header, key_ps_header);
             let ps_view = ps.as_ref().map(|p| p as &dyn StageView);
             let plain = self.book.shared_key(&*self.objects, push_fits, regs, &vs, ps_view, vs_header, ps_header, one_slot, false);
             // An indirect draw asks for the base-instance form of the vertex stage (the slot its header names).
@@ -4245,7 +4869,8 @@ impl<C: Census> NativeStages<C> {
         } else {
             (None, None)
         };
-        let presence = if ps.is_some() { self.book.presence(&*self.objects, vs_header, ps_header) } else { u32::MAX };
+        // The presence word is the one the keyed program's interface is made from (a placed object's semantic words included).
+        let presence = if ps.is_some() { self.book.presence(&*self.objects, key_vs_header, key_ps_header) } else { u32::MAX };
         let mut pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), slot_check, key, key_indirect, key_rt, key_rt_indirect, deferred: None, presence, pixel_off: None, copy: false };
         // The border colour table entries of the stages' type 3 S# (`bordertable.rs`): read per draw, only for a stage that has one; the ranges read join
         // the stage's reads, which the draw checks against skipped writers like every descriptor word.
@@ -4328,6 +4953,27 @@ impl<C: Census> Stages for NativeStages<C> {
 
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         self.prepare_stages(regs, mem).map(|(pair, ..)| pair)
+    }
+
+    fn prepare_tess(&mut self, regs: &Regs, mem: &StageMem<'_>, form: &super::draw::tess_form::TessForm, max_invocations: u32) -> Result<(StagePair, HullStage), &'static str> {
+        self.prepare_tess_stages(regs, mem, form, max_invocations)
+    }
+
+    fn color_opening_cover(&mut self, pair: &StagePair) -> Option<(StageCover, StageCover)> {
+        let pixel = pair.pixel.as_ref()?;
+        let (vs, ps) = (pair.vertex.form.as_ref()?, pixel.form.as_ref()?);
+        if !self.stand_now.is_empty() || pair.deferred.is_some() || pair.copy || pair.pixel_off.is_some()
+            || vs.tr.spec.stage != StageKind::Vertex || ps.tr.spec.stage != StageKind::Fragment
+            || vs.code.hash != pair.vertex.code_hash || ps.code.hash != pixel.code_hash
+        {
+            return None;
+        }
+        let cache = self.attachment_cover.get_or_insert_with(Box::default);
+        let export = cache.pixel_cover(&ps.code);
+        if !matches!(export, StageCover::Pixel(Ok(_))) {
+            return Some((StageCover::Deferred, export));
+        }
+        Some((cache.vertex_cover(&vs.code, &vs.tr.spec), export))
     }
 
     fn prepare_depth_cover(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
@@ -4419,7 +5065,8 @@ impl<C: Census> Stages for NativeStages<C> {
                 continue;
             }
             let planned = self.plan(&code, user_sgprs, user_base).map_err(|r| CodeRefusal::from(r.detail))?;
-            let user = stage_user(regs, user_data, user_sgprs);
+            let mut words = [0u32; 32];
+            let user = stage_user_words(regs, user_data, user_sgprs, &planned.plan, &mut words);
             for res in planned.plan.resources.iter().filter(|r| r.written) {
                 stores.push(CodeStore { kind: res.kind, proven_extent: res.proven_extent, proven_index: res.proven_index, dwords: res.dwords.clone(), user: user.to_vec(), code_base: addr });
             }
@@ -4585,6 +5232,34 @@ mod tests {
         let linear = key(PaForm { persp_off: true, ..PaForm::default() });
         let spec = second_form_spec(&pixel, &[], &linear).unwrap();
         assert_eq!(spec.pa_form, PaForm { persp_off: true, ..PaForm::default() });
+    }
+
+    /// The tessellation set's registers: the LS and HS programs, the HS resources and user data and the user data address, at the pairs `gfx103.json` gives
+    /// (the values are hs_main's: PGM_LO_HS and PGM_HI_HS are patched by the registration, RSRC2_HS 0x200084 has 2 user data words).
+    #[test]
+    fn ls_and_hull_registers_are_read_from_their_pairs() {
+        use super::super::regs::Space;
+        let mut r = Regs::new();
+        for (idx, v) in [(0x108u32, 0x1234_5678u32), (0x109, 0x1FF), (0x148, 0xABCD), (0x149, 0x7), (0x10A, 0x312C_0081), (0x10B, 0x20_0084), (0x10C, 0xAAAA), (0x10D, 0xBBBB), (0x10E, 0xCCCC),
+            (0x102, 0x8000_0010), (0x103, 0xFFFF_1234)] {
+            r.set(Space::Sh, idx, v);
+        }
+        // MEM_BASE is the low 8 bits of the high word, the address is shifted left by 8.
+        assert_eq!(hull_addr(&r), (0x1234_5678u64 | 0xFF << 32) << 8);
+        assert_eq!(ls_addr(&r), (0xABCDu64 | 0x7 << 32) << 8);
+        assert_eq!(hull_resources(&r), (0x312C_0081, 0x20_0084));
+        assert_eq!(hull_user(&r), &[0xAAAA, 0xBBBB], "USER_SGPR 2 words, not the next register");
+        assert_eq!(hull_user_data_address(&r), 0x8000_0010u64 | 0x1234 << 32);
+        // The vertex form's registers are no part of it, and a program of the pairs left alone is 0.
+        let mut none = Regs::new();
+        none.set(Space::Sh, 0x108, 0);
+        assert_eq!((ls_addr(&none), hull_addr(&none)), (0, 0));
+        assert_eq!(hull_user(&none).len(), 0);
+        let (device, trap) = (DeviceFacts::default(), 0);
+        let tes = file_tess_eval_spec(&device, 4, trap, true);
+        let vertex = file_vertex_spec(&device, 4, trap, true, None);
+        assert_eq!(tes.stage, StageKind::TessEval);
+        assert_eq!(Spec { stage: StageKind::Vertex, ..tes }, vertex, "the one form of the domain program is the vertex form with the stage changed");
     }
 
     #[test]
@@ -5164,6 +5839,140 @@ mod tests {
         regs
     }
 
+    /// The geometry set (round covvgt3g): a stage word with GS_EN gives the mesh form's spec, the one the game file's geometry object gives
+    /// (`file_mesh_spec`: one stored form per program), made from the same bits (`meshgs::cs_rsrc2_of`); the exchange memory the NGG stage of a vertex
+    /// draw must not have (`ngg_rsrc_bits`) is the program's own here; every other register rule is the vertex stage's.
+    #[test]
+    fn a_geometry_stage_word_gives_the_mesh_spec_the_game_file_gives_its_object() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let registry = Arc::new(registered());
+        let stages = lane(&registry);
+        let ctx_at = |regs: &mut Regs, addr: u32, v: u32| regs.ctx[((addr - 0x28000) / 4) as usize] = v;
+        let mut regs = draw_regs(TABLE);
+        // The vertex form of the registers takes the exchange memory of the NGG stage as it is (`sh-0122` is any value) and carries none of it.
+        let vertex_word = targets::ctx(&regs, VGT_SHADER_STAGES_EN);
+        let mut with_lds = regs.clone();
+        with_lds.sh[GS_RSRC2 as usize] |= 19 << 19;
+        assert_eq!(translate::meshgs::lds_dwords(stages.vertex_spec(&with_lds, None).expect("any LDS_SIZE").cs_rsrc2), 0);
+        // The geometry set: ES_STAGE_REAL, GS_EN, PRIMGEN_EN, wave32 (GS_W32_EN, bit 22), and the registers of a program with 19 units of exchange memory.
+        ctx_at(&mut regs, VGT_SHADER_STAGES_EN, 0x10 | 0x20 | 0x2000 | 1 << 22);
+        ctx_at(&mut regs, VGT_GS_OUT_PRIM_TYPE, 2);
+        regs.sh[GS_RSRC2 as usize] |= 0x40 | 19 << 19;
+        let spec = stages.vertex_spec(&regs, None).expect("the geometry set's stage");
+        assert_eq!(spec.stage, StageKind::MeshGs(translate::MeshOut::Triangles));
+        assert!(!spec.wave64 && spec.user_sgprs == 2 && spec.user_base == NGG_USER_BASE);
+        assert_eq!(translate::meshgs::lds_dwords(spec.cs_rsrc2), 19 * 128);
+        // The game file's object gives the same spec from the fields it holds (its RSRC2 value, wave size, output class).
+        let rsrc2 = sh(&regs, GS_RSRC2);
+        let rsrc1 = sh(&regs, GS_RSRC1);
+        let mut file = file_mesh_spec(&DeviceFacts::default(), translate::MeshOut::Triangles, user_count(rsrc2), translate::meshgs::cs_rsrc2_of(rsrc2), false, None);
+        file.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Vertex, rsrc1).with_excp(rsrc2 >> GS_EXCP_SHIFT));
+        file.vgprs = Some(rdna::vgprs::Allocation::of_field(rsrc1, false).with_shared(rsrc2));
+        assert_eq!(file.to_words(), spec.to_words());
+        // EXCP_EN and SHARED_VGPR_CNT are the spec's too (the vertex stage's rule), and a trap handler with an exception enabled is refused by name.
+        let mut shared = regs.clone();
+        shared.sh[GS_RSRC2 as usize] = (shared.sh[GS_RSRC2 as usize] & !translate::RSRC2_TRAP_PRESENT) | 3 << 28 | 1 << GS_EXCP_SHIFT;
+        let spec_shared = stages.vertex_spec(&shared, None).expect("shared VGPRs and EXCP_EN, no trap handler");
+        assert_ne!(spec_shared.to_words(), spec.to_words());
+        let mut file_shared = file_mesh_spec(&DeviceFacts::default(), translate::MeshOut::Triangles, user_count(sh(&shared, GS_RSRC2)), translate::meshgs::cs_rsrc2_of(sh(&shared, GS_RSRC2)), false, None);
+        file_shared.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Vertex, rsrc1).with_excp(sh(&shared, GS_RSRC2) >> GS_EXCP_SHIFT));
+        file_shared.vgprs = Some(rdna::vgprs::Allocation::of_field(rsrc1, false).with_shared(sh(&shared, GS_RSRC2)));
+        assert_eq!(file_shared.to_words(), spec_shared.to_words());
+        let mut trapped = shared.clone();
+        trapped.sh[GS_RSRC2 as usize] |= translate::RSRC2_TRAP_PRESENT;
+        assert_eq!(stages.vertex_spec(&trapped, None).unwrap_err().detail, EXCP_WITH_TRAP_HANDLER);
+        // The base-instance form (5.1, `mesh_spec_takes_the_base_instance_slot`): the slot is the spec's, as the vertex stage's.
+        let slotted = stages.vertex_spec(&regs, Some(3)).expect("a slot");
+        assert_eq!(slotted.base_instance_sgpr, Some(NGG_USER_BASE + 3));
+        assert_eq!(spec.base_instance_sgpr, None);
+        let file_slotted = file_mesh_spec(&DeviceFacts::default(), translate::MeshOut::Triangles, user_count(rsrc2), translate::meshgs::cs_rsrc2_of(rsrc2), false, Some(3));
+        assert_eq!(file_slotted.base_instance_sgpr, slotted.base_instance_sgpr);
+        // Wave64 is the stage word's own bit; the output class is the register's, the two rectangle classes and the reserved values are named.
+        let mut wave64 = regs.clone();
+        ctx_at(&mut wave64, VGT_SHADER_STAGES_EN, 0x10 | 0x20 | 0x2000);
+        assert!(stages.vertex_spec(&wave64, None).unwrap().wave64);
+        for (value, want) in [(0, Ok(translate::MeshOut::Points)), (1, Ok(translate::MeshOut::Lines)), (3, Err("ngg_gs_out_prim_unsupported:rect")), (9, Err("ngg_gs_out_prim_unsupported:reserved"))] {
+            let mut r = regs.clone();
+            ctx_at(&mut r, VGT_GS_OUT_PRIM_TYPE, value);
+            let got = stages.vertex_spec(&r, None).map(|s| s.stage).map_err(|e| e.detail);
+            assert_eq!(got, want.map(StageKind::MeshGs), "OUTPRIM_TYPE {value}");
+        }
+        // The draw's words and the user words must fit the 32 dwords of the user area (24 + 10 do not).
+        let mut over = regs.clone();
+        over.sh[GS_RSRC2 as usize] = (over.sh[GS_RSRC2 as usize] & !(0x1F << 1)) | 24 << 1;
+        assert_eq!(stages.vertex_spec(&over, None).unwrap_err().detail, "ngg_gs_user_words_over_record");
+        // Any other stage word with GS_EN (ES_EN 0 with GS_EN and passthrough) is not the geometry set: the vertex stage's legacy refusal, as before.
+        let mut legacy = regs.clone();
+        ctx_at(&mut legacy, VGT_SHADER_STAGES_EN, vertex_word | 0x20);
+        assert_eq!(stages.vertex_spec(&legacy, None).unwrap_err().detail, LEGACY_STAGE_ENABLED);
+    }
+
+    #[test]
+    fn domain_preparation_keeps_pixel_stage_and_separates_plans() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let (arena, registry) = (Mem::new(true), Arc::new(registered()));
+        let fragment = PROGRAM + 0x100;
+        arena.put(fragment, &[0x7e00_0280, 0xf800_080f, 0, END_PGM]);
+        let mut regs = draw_regs(TABLE);
+        regs.sh[PS_PGM_LO as usize] = (fragment >> 8) as u32;
+        regs.ctx[((SPI_SHADER_COL_FORMAT - 0x28000) / 4) as usize] = 9;
+        let mem = StageMem { arena: &arena, images: &NoImages, sub: None, shaders: None };
+        // The shared READER fixture loads a descriptor table and needs a refusal ring.
+        // Domain shaders receive the patch interface instead, so keep this as a rejection.
+        let mut reader = lane(&registry);
+        reader.prepare_stages(&regs, &mem).unwrap();
+        reader.tess_domain = true;
+        let mut reason = None;
+        let failed = reader.prepare_stages_with(&regs, &mem, (), |code, plan, spec, proved| {
+            let out = lower_checked_stage(code, plan, spec, proved)?;
+            if let Err(why) = &out {
+                reason = Some(why.clone());
+            }
+            Ok(out)
+        });
+        assert!(failed.is_err());
+        assert_eq!(reason.as_deref(), Some(translate::tess::TESS_EVAL_TABLE_ACCESS));
+
+        // A position export with no table access is legal in both stages. Keep identical
+        // code bytes so the analysis cache must distinguish the stage, not just the hash.
+        let position = [0x7e00_0280, 0xf800_08cf, 0, END_PGM];
+        arena.put(PROGRAM, &position);
+        let simple = object_fixture::ShaderFixture::new(PROGRAM, &position, object_fixture::Header::Registered, DeviceFacts::default());
+        let mut stages = lane(&simple);
+
+        let (_, vertex, pixel) = stages.prepare_stages(&regs, &mem).unwrap();
+        let (vertex, pixel) = (vertex.unwrap(), pixel.unwrap());
+        assert_eq!(vertex.tr.spec.stage, StageKind::Vertex);
+        assert_eq!(pixel.tr.spec.stage, StageKind::Fragment);
+
+        // Run the same pre/post pair as prepare_tess_stages after it has admitted the hull.
+        stages.tess_domain = true;
+        let (_, domain, tess_pixel) = stages.prepare_stages(&regs, &mem).unwrap_or_else(|name| panic!("{name}: {:?}", stages.last_error));
+        let (domain, tess_pixel) = (domain.unwrap(), tess_pixel.unwrap());
+        assert_eq!(domain.tr.spec.stage, StageKind::TessEval);
+        assert!(domain.tr.spec.bindless);
+        assert_eq!(tess_pixel.tr.spec.stage, StageKind::Fragment);
+        assert!(Arc::ptr_eq(&tess_pixel.tr, &pixel.tr));
+
+        let spec = &vertex.tr.spec;
+        let hash = vertex.code.hash;
+        let key = |base| (hash, spec.user_sgprs, base);
+        let mut mesh = spec.clone();
+        mesh.stage = StageKind::MeshGs(translate::MeshOut::Triangles);
+        let ordinary_base = plan_base(spec, false);
+        let domain_base = plan_base(spec, true);
+        let mesh_base = plan_base(&mesh, false);
+        assert_eq!([ordinary_base, domain_base, mesh_base], [NGG_USER_BASE, NGG_USER_BASE | TESS_PLAN_KEY, NGG_USER_BASE | MESH_PLAN]);
+        stages.plan(&vertex.code, spec.user_sgprs, mesh_base).unwrap();
+        let ordinary_plan = stages.plans.get(&key(ordinary_base)).unwrap().as_ref().unwrap();
+        let domain_plan = stages.plans.get(&key(domain_base)).unwrap().as_ref().unwrap();
+        let mesh_plan = stages.plans.get(&key(mesh_base)).unwrap().as_ref().unwrap();
+        assert!(Arc::ptr_eq(&ordinary_plan.plan, &vertex.tr.plan));
+        assert!(Arc::ptr_eq(&domain_plan.plan, &domain.tr.plan));
+        assert!(!Arc::ptr_eq(ordinary_plan, domain_plan));
+        assert!(!Arc::ptr_eq(mesh_plan, domain_plan) && !Arc::ptr_eq(mesh_plan, ordinary_plan));
+    }
+
     #[test]
     fn strict_depth_stage_preparation_caches_coverage_only_when_requested() {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
@@ -5177,10 +5986,19 @@ mod tests {
         let mem = StageMem { arena: &arena, images: &NoImages, sub: None, shaders: None };
         let mut stages = lane(&registry);
         let live = stages.prepare(&regs, &mem).unwrap_or_else(|e| panic!("{e}: {:?}", stages.last_error));
-        let live_pixel = live.pixel.unwrap();
+        let live_pixel = live.pixel.as_ref().unwrap();
         assert!(matches!(live.vertex.cover, StageCover::Deferred));
         assert!(matches!(live_pixel.cover, StageCover::Deferred));
         assert!(stages.attachment_cover.is_none());
+
+        let (vs, ps) = stages.color_opening_cover(&live).unwrap();
+        assert!(matches!(vs, StageCover::Vertex(_)));
+        assert!(matches!(ps, StageCover::Pixel(Ok(p)) if p.covers_color(0, 9, 15, 15)));
+        assert!(matches!(live.vertex.cover, StageCover::Deferred));
+        assert!(matches!(live_pixel.cover, StageCover::Deferred));
+        let mut mismatch = stages.prepare(&regs, &mem).unwrap();
+        mismatch.vertex.code_hash ^= 1;
+        assert!(stages.color_opening_cover(&mismatch).is_none());
 
         let candidate = stages.prepare_depth_cover(&regs, &mem).unwrap();
         let pixel = candidate.pixel.unwrap();
@@ -5222,6 +6040,42 @@ mod tests {
         let reads = mem.reads.get();
         warm.indirect_vertex(&regs, &StageMem { arena: &mem, images: &NoImages, sub: None, shaders: None }, PROGRAM, 3).unwrap();
         assert_eq!(mem.reads.get(), reads);
+    }
+
+    /// One prepare takes the program it proved current once: its own read of the same address is that read (no second verdict), for that
+    /// prepare only. Another address is not served by it, and once the prepare is over a change of the program's bytes is seen.
+    #[test]
+    fn a_program_proven_in_a_prepare_is_served_to_that_prepare_only() {
+        let (mem, registry) = (Mem::new(true), Arc::new(registered()));
+        let stage_mem = StageMem { arena: &mem, images: &NoImages, sub: None, shaders: None };
+        let mut stages = lane(&registry);
+        let proven = stages.program(&stage_mem, PROGRAM).unwrap();
+        stages.proven_now = Some((PROGRAM, proven.clone()));
+        let mut changed = READER;
+        changed[7] = 0x7e04_0209;
+        mem.put(PROGRAM, &changed);
+        let reads = mem.reads.get();
+        assert!(Arc::ptr_eq(&stages.program(&stage_mem, PROGRAM).unwrap(), &proven), "the prepare in progress keeps the code it proved");
+        assert_eq!(mem.reads.get(), reads, "and asks the arena for nothing");
+        // Another address is read for itself (here, none is registered there).
+        assert!(stages.program(&stage_mem, PROGRAM + 0x800).is_err());
+        // A prepare ends the proof: the next read sees the program's new bytes.
+        stages.proven_now = None;
+        let now = stages.program(&stage_mem, PROGRAM).unwrap();
+        assert_ne!(now.hash, proven.hash, "a change of the code after the prepare is detected");
+        assert!(mem.reads.get() > reads);
+    }
+
+    /// Whatever a prepare answers (here it refuses), no proof of its program outlives it.
+    #[test]
+    fn a_prepare_leaves_no_proven_program_behind() {
+        let (mem, registry) = (Mem::new(true), Arc::new(registered()));
+        let stage_mem = StageMem { arena: &mem, images: &NoImages, sub: None, shaders: None };
+        let mut stages = lane(&registry);
+        let proven = stages.program(&stage_mem, PROGRAM).unwrap();
+        stages.proven_now = Some((PROGRAM, proven));
+        let _ = stages.prepare_stages(&draw_regs(TABLE), &stage_mem);
+        assert!(stages.proven_now.is_none());
     }
 
     /// An arena whose table page the CPU rewrote between reads: the save holds version A for submissions 2 to 4 and B for 5 to 6.
@@ -6383,7 +7237,9 @@ pub(crate) mod r8_tests {
                             if matches!(f.rule, Rule::Words) {
                                 // The input words: taken at every value; the baseline reads no position and has no barycentrics, so only a
                                 // wrapped channel changes the outcome (no per-vertex values to interpolate from: refused by the device's name).
-                                if f.row == "ctx-0304" {
+                                if f.row == "ctx-0369" {
+                                    assert_eq!(got.err(), (x != 0).then_some(PS_IN_CONTROL_COUNT), "{note}: combined count on 32 vertex inputs");
+                                } else if f.row == "ctx-0304" {
                                     assert_eq!(got.err(), (x != 0).then_some(translate::CYL_WRAP_UNOFFERED), "{note}");
                                 } else if f.refusal == "ps_input_addr_bit" {
                                     // A layout bit (3, 7, 13, 15) is taken at every value: only the layout word of the spec changes (the translation refuses
@@ -6820,6 +7676,49 @@ pub(crate) mod r8_tests {
         }
     }
 
+    #[test]
+    fn covspips6_default_primitive_pixel_inputs_lower_to_the_existing_constants() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let lane = lane();
+        let mut regs = iface_baseline();
+        let count = ((SPI_PS_IN_CONTROL - 0x28000) / 4) as usize;
+        let first = ((SPI_PS_INPUT_CNTL_0 - 0x28000) / 4) as usize;
+        let vs_out = ((SPI_VS_OUT_CONFIG - 0x28000) / 4) as usize;
+        regs.ctx[((SPI_SHADER_COL_FORMAT - 0x28000) / 4) as usize] = 4;
+        let code = rdna::decode_program(&[0xc8160302, 0xf8001801, 5, 0xbf810000]).unwrap();
+        let plan = rdna::analysis::analyze(&code, 0, 0);
+        for value in 0..4 {
+            regs.ctx[count] = 1;
+            regs.ctx[first] = 0x20 | value << 8;
+            let regular = pixel(&lane, &regs).unwrap();
+            regs.ctx[count] = 1 << 9;
+            let primitive = pixel(&lane, &regs).unwrap();
+            assert_eq!(primitive.ps_inputs, [PsInput { param: 0, flat: false, default: Some(value as u8) }]);
+            assert_eq!(primitive.to_words(), regular.to_words());
+            assert_eq!(
+                translate::translate(&code, &plan, &primitive).unwrap().spirv,
+                translate::translate(&code, &plan, &regular).unwrap().spirv,
+            );
+        }
+        regs.ctx[count] = (31 << 9) | 1;
+        regs.ctx[first..first + 32].fill(0x320);
+        regs.ctx[first] = 7;
+        let bound = pixel(&lane, &regs).unwrap();
+        assert_eq!(bound.ps_inputs.len(), 32);
+        assert_eq!(bound.ps_inputs[0], PsInput { param: 7, flat: false, default: None });
+        assert_eq!(bound.ps_inputs[31].default, Some(3));
+        regs.ctx[count] += 1;
+        assert_eq!(pixel(&lane, &regs).err(), Some(PS_IN_CONTROL_COUNT));
+        regs.ctx[count] -= 1;
+        for word in [3, 0x420, 0x21, 0x320 | 1 << 17, 0x320 | 1 << 19 | 1 << 24] {
+            regs.ctx[first + 31] = word;
+            assert_eq!(pixel(&lane, &regs).err(), Some(PRIM_INTERP_PRODUCER_UNSUPPORTED), "{word:#x}");
+        }
+        regs.ctx[first + 31] = 0x320;
+        regs.ctx[vs_out] = 1 << 8;
+        assert_eq!(pixel(&lane, &regs).err(), Some(PRIM_INTERP_PRODUCER_UNSUPPORTED));
+    }
+
     /// An interpolant count above the 32 interpolant words there are was clamped to 32; it is refused now (ctx-0366 {33..63}), and
     /// a count of 32 reads the last word.
     #[test]
@@ -7238,11 +8137,11 @@ pub(crate) mod r8_tests {
         assert_eq!(vertex(&lane, &regs).unwrap(), want_vertex);
         assert_eq!(counted_nonzero(&regs), vec!["SPI_PS_IN_CONTROL.OFFCHIP_PARAM_EN"]);
         assert_ne!(PS_IN_CONTROL_NO_EFFECT & (1 << 7), 0, "a record never depends on it");
-        // NUM_PRIM_INTERP (ctx-0369) keeps its refusal beside it: no per-primitive producer stage (`src::NUMPRIM`).
+        // Adding a primitive input to the full 32-word array exceeds the combined limit.
         let g = FIELDS.iter().find(|f| f.row == "ctx-0369").unwrap();
         let mut regs = base.clone();
         iface_write(&mut regs, g, 0, 1);
-        assert_eq!(pixel(&lane, &regs).err(), Some("ps_in_control_bits"));
+        assert_eq!(pixel(&lane, &regs).err(), Some(PS_IN_CONTROL_COUNT));
     }
 
     /// The fields the round leaves refused keep their names: PRIV of both stages, the rest of SPI_PS_IN_CONTROL, and a draw that turns a legacy
@@ -7844,5 +8743,108 @@ mod psinputs_tests {
         regs.ctx[((SPI_PS_IN_CONTROL - 0x28000) / 4) as usize] = 32;
         regs.ctx[input_word(31)] = 0xF << 13;
         assert_eq!(pixel(offered, &regs).unwrap().ps_words.wrap_of(31), 0xF);
+    }
+}
+
+/// The merged ES+GS wave's user data address (RDNA 2 ISA 3.12.2, Geometry Shader (ES+GS): SGPRs 0 and 1 come from SPI_SHADER_USER_DATA_ADDR_LO/HI_GS): the stage's
+/// user words as the SGPR data holds them, and the registers that fill them.
+#[cfg(test)]
+mod esgs_user_tests {
+    use super::*;
+    use crate::gpu::native_frame::regs::Space;
+
+    /// `s_load_dwordx2 s[8:9], s[0:1], 0; s_load_dwordx4 s[12:15], s[8:9], 0x10; s_waitcnt; buffer_load_dword v1, v0, s[12:15]; s_endpgm`, and the same
+    /// program that loads through its own user words (`s[8:9]`) only.
+    const PAIR: [u32; 8] = [0xf404_0200, 0xfa00_0000, 0xf408_0304, 0xfa00_0010, 0xbf8c_c07f, 0xe030_1000, 0x8003_0100, 0xbf81_0000];
+    const OWN: [u32; 6] = [0xf408_0304, 0xfa00_0010, 0xbf8c_c07f, 0xe030_1000, 0x8003_0100, 0xbf81_0000];
+
+    fn plan(words: &[u32], count: u16, base: u16) -> Plan {
+        rdna::analysis::analyze_native(&rdna::decode_program(words).unwrap(), count, base, &Default::default())
+    }
+
+    #[test]
+    fn esgs_user_words_take_the_address_registers() {
+        let mut regs = Regs::unwritten();
+        regs.set(Space::Sh, GS_USER_DATA, 0x1111);
+        regs.set(Space::Sh, GS_USER_DATA + 1, 0x2222);
+        regs.set(Space::Sh, GS_USER_ADDR, 0xAAAA_0000);
+        regs.set(Space::Sh, GS_USER_ADDR + 1, 0xBBBB);
+        let with_pair = plan(&PAIR, 2, NGG_USER_BASE);
+        assert!(with_pair.user_addr, "{:?}", with_pair.errors);
+        let mut buf = [0xFFFF_FFFF; 32];
+        let user = stage_user_words(&regs, GS_USER_DATA, 2, &with_pair, &mut buf);
+        assert_eq!(user.len(), 32);
+        assert_eq!(&user[..2], &[0x1111, 0x2222]);
+        assert!(user[2..30].iter().all(|&w| w == 0), "the area is zero padded");
+        assert_eq!(&user[30..], &[0xAAAA_0000, 0xBBBB], "the pair is the address registers");
+        // No pair in the plan: the registers' own words, borrowed, no copy.
+        let own = plan(&OWN, 2, NGG_USER_BASE);
+        assert!(!own.user_addr);
+        let mut buf = [0xFFFF_FFFF; 32];
+        let user = stage_user_words(&regs, GS_USER_DATA, 2, &own, &mut buf);
+        assert_eq!(user, &[0x1111, 0x2222]);
+        assert_eq!(user.as_ptr(), regs.sh[GS_USER_DATA as usize..].as_ptr());
+        assert!(buf.iter().all(|&w| w == 0xFFFF_FFFF), "the buffer is not touched");
+        // The pixel and the compute stages never take the pair: their user data starts at s0.
+        for base in [PS_USER_DATA, compute::REG_USER_DATA] {
+            let mut buf = [0; 32];
+            assert_eq!(stage_user_words(&regs, base, 2, &with_pair, &mut buf).len(), 2, "base {base}");
+        }
+        // The registers: the two address dwords of the merged stage only.
+        let addr = u32::from(rdna::analysis::USER_ADDR);
+        assert_eq!((user_register(GS_USER_DATA, addr, true), user_register(GS_USER_DATA, addr + 1, true)), (GS_USER_ADDR, GS_USER_ADDR + 1));
+        assert_eq!((user_register(GS_USER_DATA, 0, true), user_register(GS_USER_DATA, addr - 1, true)), (GS_USER_DATA, GS_USER_DATA + addr - 1));
+        assert_eq!(user_register(GS_USER_DATA, addr + 2, true), GS_USER_DATA + addr + 2);
+        assert_eq!((user_register(PS_USER_DATA, addr, false), user_register(PS_USER_DATA, addr + 1, false)), (PS_USER_DATA + addr, PS_USER_DATA + addr + 1));
+        assert_eq!(GS_USER_DATA - GS_USER_ADDR, 10, "Mesa gfx103.json: ADDR_LO_GS 0xB208, USER_DATA_GS_0 0xB230, ten dwords later");
+    }
+
+    #[test]
+    fn esgs_full_user_allocation_uses_the_actual_user_data_registers() {
+        // s_load_dwordx4 s[12:15], s[38:39], 0x10; the pointer is real user words 30 and 31.
+        let mut words = OWN;
+        words[0] = 0xf408_0313;
+        let count = user_count(1 << 27);
+        assert_eq!(count, 32);
+        let plan = plan(&words, count, NGG_USER_BASE);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert!(!plan.user_addr);
+
+        let mut regs = Regs::unwritten();
+        let first = u32::from(rdna::analysis::USER_ADDR);
+        for index in first..32 {
+            let reg = user_register(GS_USER_DATA, index, plan.user_addr);
+            assert_eq!(reg, GS_USER_DATA + index);
+            regs.set(Space::Sh, reg, index);
+        }
+        regs.set(Space::Sh, GS_USER_ADDR, 0xAAAA);
+        regs.set(Space::Sh, GS_USER_ADDR + 1, 0xBBBB);
+        let mut buf = [0u32; 32];
+        let user = stage_user_words(&regs, GS_USER_DATA, count, &plan, &mut buf);
+        assert_eq!(&user[30..], &[30, 31]);
+        assert_eq!(user.as_ptr(), regs.sh[GS_USER_DATA as usize..].as_ptr());
+    }
+
+    /// The two registers' words are read raw as the hardware loads them: a draw that differs only in `SPI_SHADER_USER_DATA_ADDR_LO_GS` gets other words
+    /// (the memo key of the facts copies all 32), a plan with 30 user words keeps its words, and the address pair of a stage that names it is the last
+    /// two words however many user words it has.
+    #[test]
+    fn esgs_stage_user_words_follow_the_registers_at_every_count() {
+        let with_pair = plan(&PAIR, 0, NGG_USER_BASE);
+        let mut regs = Regs::unwritten();
+        for count in [0u16, 1, 2, 21, 30] {
+            for k in 0..u32::from(count) {
+                regs.set(Space::Sh, GS_USER_DATA + k, 100 + k);
+            }
+            for lo in [0u32, 0x1234_0000, u32::MAX] {
+                regs.set(Space::Sh, GS_USER_ADDR, lo);
+                regs.set(Space::Sh, GS_USER_ADDR + 1, 7);
+                let mut buf = [0; 32];
+                let user = stage_user_words(&regs, GS_USER_DATA, count, &with_pair, &mut buf);
+                assert_eq!(user.len(), 32);
+                assert!((0..u32::from(count)).all(|k| user[k as usize] == 100 + k));
+                assert_eq!((user[30], user[31]), (lo, 7), "count {count}");
+            }
+        }
     }
 }

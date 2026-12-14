@@ -30,6 +30,55 @@ pub static DECODE_UNPROVEN: AtomicU64 = AtomicU64::new(0);
 pub static HOOK_ABSENT: AtomicU64 = AtomicU64::new(0);
 /// Pure copies retired at a flip only because the source is absent (they would otherwise have been kept).
 pub static HOOK_ABSENT_RETIRED: AtomicU64 = AtomicU64::new(0);
+/// Events raised over other guest views of a chunk's direct memory ([`chunk_aliases_into`]).
+pub static ALIAS_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// The chunk at guest `[start, start + len)` was written through one view of its direct memory; a copy made through another guest view
+/// of the same physical bytes is as stale. One event per other view, read from the kernel's map under one lock (the table holds guest
+/// ranges, so without this a copy at an alias keeps the old bytes over the title's new ones). Returns the ranges raised.
+pub fn chunk_aliases_into(table: &Freshness, start: u64, len: u64) -> Vec<(u64, u64)> {
+    let views: Vec<(u64, u64, u64)> = {
+        let mem = crate::mem::MEM.lock();
+        mem.vmas.values().filter(|v| v.kind == crate::mem::VmaKind::Direct && v.size != 0).map(|v| (v.start, v.size, v.phys)).collect()
+    };
+    let spans = alias_spans(&views, start, len);
+    for &(s, l) in &spans {
+        table.invalidate(s, l, copyfresh::Event::StreamChunk);
+    }
+    ALIAS_EVENTS.fetch_add(spans.len() as u64, Relaxed);
+    spans
+}
+
+/// The guest ranges, `(start, len)` sorted and joined, outside `[start, start + len)` that `views` (`(guest start, size, physical)`, direct
+/// memory) map onto the physical bytes under `[start, start + len)`. Pure.
+pub fn alias_spans(views: &[(u64, u64, u64)], start: u64, len: u64) -> Vec<(u64, u64)> {
+    let Some(end) = start.checked_add(len) else { return Vec::new() };
+    let physical: Vec<(u64, u64)> = views
+        .iter()
+        .filter_map(|&(g, size, phys)| {
+            let (lo, hi) = (start.max(g), end.min(g.checked_add(size)?));
+            (lo < hi).then(|| (phys + (lo - g), phys + (hi - g)))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for &(g, size, phys) in views {
+        for &(plo, phi) in &physical {
+            let Some(pend) = phys.checked_add(size) else { continue };
+            let (lo, hi) = (plo.max(phys), phi.min(pend));
+            if lo >= hi {
+                continue;
+            }
+            let (glo, ghi) = (g + (lo - phys), g + (hi - phys));
+            // The written view itself is the chunk's own event.
+            for (a, b) in [(glo, ghi.min(start)), (glo.max(end), ghi)] {
+                if a < b {
+                    out.push((a, b));
+                }
+            }
+        }
+    }
+    crate::gpu::native_frame::live::merged(out).into_iter().map(|(a, b)| (a, b - a)).collect()
+}
 
 /// Whether the title's stream-chunk hook is installed (the install fact of `titlefix`).
 pub fn source_present() -> bool {

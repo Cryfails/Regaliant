@@ -1609,6 +1609,7 @@ fn native_sampler_inputs(cases: &mut Cases) {
         (Vec::new(), false),
         (
             vec![Bound::Image {
+                runtime_word: None,
                 res: 0,
                 binding: 1,
                 surface: view,

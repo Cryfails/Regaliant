@@ -386,6 +386,8 @@ fn capture_lowering(
         translate::Stage::Vertex => vk::ShaderStageFlags::VERTEX,
         translate::Stage::Fragment => vk::ShaderStageFlags::FRAGMENT,
         translate::Stage::Compute => vk::ShaderStageFlags::COMPUTE,
+        translate::Stage::MeshGs(_) => vk::ShaderStageFlags::MESH_EXT,
+        translate::Stage::TessEval => vk::ShaderStageFlags::TESSELLATION_EVALUATION,
     };
     let offer = modes.digest_bits();
     let frame = modes.frame(flags);
@@ -779,6 +781,7 @@ fn stopped(
 ) {
     let stage = request.stage();
     let origin = adopted_origin(scope, at, request);
+    let stage = origin.as_ref().map_or(stage, |record| record.stage);
     scope.translation_selections.stops.push(Stop { at, stage, name: Some(name), origin });
 }
 
@@ -790,7 +793,7 @@ fn selected(scope: &mut super::Scope, at: At, request: Lookup<'_>) {
     match origin {
         Ok(adopted) => {
             match selections.adopted_at.entry(std::sync::Arc::as_ptr(&adopted) as usize) {
-                Entry::Occupied(entry) => selections.reused.push((at, *entry.get(), stage, adopted.result)),
+                Entry::Occupied(entry) => selections.reused.push((at, *entry.get(), adopted.stage, adopted.result)),
                 Entry::Vacant(entry) => {
                     entry.insert(at);
                     selections.carried.push((at, adopted));

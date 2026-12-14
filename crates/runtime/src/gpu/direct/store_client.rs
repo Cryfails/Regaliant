@@ -605,7 +605,9 @@ pub(in crate::gpu::native_pass) trait SettleSource {
 #[cfg(test)]
 struct NoSettleSource;
 
-/// The `settle_source=` label of the production source in the `C2_WORDS` row.
+/// The C2_WORDS report describes only the source that evaluated its parts.
+/// The optional walk recorder's NativeOrder is a separate client. Its
+/// presence in this build does not settle a C2 input.
 pub(in crate::gpu::native_pass) const SETTLE_SOURCE: &str = "none";
 
 #[cfg(test)]
@@ -800,7 +802,7 @@ fn witnessed(
 
 /// The user word that holds the root pair: the stage's direct-slot table entry for semantic 1. Two
 /// checked reads, counted as slot reads.
-fn root_slot(cx: &mut Cx<'_>, user_data: u64, count: u8) -> Result<u8, Refusal> {
+pub(in crate::gpu::native_pass) fn root_slot(cx: &mut Cx<'_>, user_data: u64, count: u8) -> Result<u8, Refusal> {
     if user_data == 0 { return Err(Refusal::Root); }
     let mut table = [0u8; 8];
     cx.copy(user_data.checked_add(UD_DIRECT).ok_or(Refusal::BindRead)?, &mut table, true)?;
@@ -897,6 +899,13 @@ fn evaluate_run(
         evaluate_stage(cx, StageEval { stage, entry: header.entry, user }, values, index as u16, pixel)?;
     }
     Ok(placed)
+}
+
+/// The registered content hash of a stage (`store_id::content_hash`, the store id's stage half), under
+/// the same post-relocation header check as first sight. None: unregistered, or the header changed.
+pub(in crate::gpu::native_pass) fn registered_content(header: PacketHeader) -> Option<u64> {
+    let (_, stamp) = REGISTRATIONS.get()?.get(header.entry)?;
+    checked_stage(header, Some(stamp), Unformed::RegisteredBytes).ok().map(|stage| stage.content.get())
 }
 
 /// Producer lookup with the same post-relocation header check as first sight.
@@ -1463,6 +1472,41 @@ mod word_tests {
         let result = evaluate(&mut words, &[vertex_only(&lowered)], &[NO_SH], &[START], &mut |_, _, _| true,
             &mut Gone(memory(), 0), &mut Gate::new(&mut Proven, SpanKind::Packets), &mut tally);
         assert_eq!((result, tally.order_reread, tally.order_moved), (Err(Refusal::BindUnknown), 1, 0));
+    }
+
+    #[test]
+    fn the_native_order_proves_a_part_on_completed_timelines_and_refuses_a_pending_writer() {
+        use super::super::native_order::{NativeOrder, cause, tests::View};
+        let lowered = family::lowered();
+        let part = |view: &View| {
+            let mut order = NativeOrder::new(view);
+            let mut words = PartWords::default();
+            let mut tally = Tally::default();
+            let mut memory = memory();
+            let regs = Regs::new(registers());
+            let result = evaluate(&mut words, &[vertex_only(&lowered)], &[NO_SH], &[START],
+                &mut |space, index, want| regs.equals(space, index, want), &mut memory, &mut Gate::new(&mut order, SpanKind::Packets), &mut tally);
+            (result, words, tally, memory.copies)
+        };
+        // Nothing pending: proven, then every range is read again.
+        let (result, words, tally, copies) = part(&View::default());
+        assert_eq!(result, Ok(()));
+        assert_eq!(words.sgpr(0, false), Some(&expected_block()[..]));
+        assert_eq!((tally.order_gate, tally.settle_calls, tally.settle_ranges, copies), (0, 1, 9, 2 + 7 + 9));
+        // Another queue's writer of a word the part read, one batch short of done: refused, no reread.
+        let view = View::default();
+        {
+            let mut s = view.0.borrow_mut();
+            s.writers = vec![(USER, USER + 4, 1, 5)];
+            s.done[1] = 4;
+        }
+        let (result, words, tally, copies) = part(&view);
+        assert_eq!(result, Err(Refusal::BindUnknown));
+        assert_eq!((words.stage_count(), tally.order_gate, tally.settle_calls, copies), (0, 1, 0, 2 + 7));
+        assert_eq!(tally.gate_cause, Some(cause::WRITER_PENDING));
+        // The same writer once its batch is done.
+        view.0.borrow_mut().done[1] = 5;
+        assert_eq!(part(&view).0, Ok(()));
     }
 
     #[test]

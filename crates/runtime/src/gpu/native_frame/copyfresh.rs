@@ -379,6 +379,20 @@ impl Freshness {
         stamp < g.floor || stamp < g.prune.to || g.newer(ranges, stamp)
     }
 
+    /// Exact intersections with newer events, in address order. `None` means
+    /// that the table lost its history and the entire range is unproven.
+    pub(super) fn changed_parts(&self, lo: u64, hi: u64, stamp: u64) -> Option<Vec<(u64, u64)>> {
+        if lo >= hi { return Some(Vec::new()) }
+        let g = self.lock();
+        if stamp < g.floor || stamp < g.prune.to {
+            return None;
+        }
+        let first = g.map.range(..=lo).next_back().map_or(lo, |(&s, _)| s);
+        Some(g.map.range(first..hi).filter_map(|(&s, &(e, q))| {
+            (lo < e && q > stamp).then_some((lo.max(s), hi.min(e)))
+        }).collect())
+    }
+
     /// Records a copy made of `ranges` after `stamp` was taken.
     /// The copy is held: label-class CPU writes over it are events too (`hold_copy` says at once whether one already missed it).
     pub fn insert_copy(&self, ranges: &[(u64, u64)], stamp: u64, basis: Basis) -> CopyId {

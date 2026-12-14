@@ -86,8 +86,8 @@ fn depthslice9_d16_integer_round_trip_and_endpoint_fallback() {
     set(&mut regs, 0x2801c, ((H - 1) << 16) | (W - 1));
     let t = depth_target_spec(&regs).unwrap();
     let d = proof(&t, &regs);
-    let base = d.depth.range().base;
-    let layout = d.depth.raw_msaa_layout(DsPlane::Depth).unwrap().msaa.unwrap();
+    let base = d.dz().range().base;
+    let layout = d.dz().raw_msaa_layout(DsPlane::Depth).unwrap().msaa.unwrap();
     let mut arena = OneRun { base, bytes: vec![0; (2 * layout.slice_size) as usize], save_holes: Vec::new() };
     let value = |layer, x, y, s| if layer == 0 {
         if (x + y + s) % 2 == 0 { 0u16 } else { u16::MAX }
@@ -407,7 +407,7 @@ fn depthslice8_live_dense_partial_unmap_and_replacement() {
     }
     let t = depth_target_spec(&regs).unwrap();
     let d = proof(&t, &regs);
-    let ms = d.depth.raw_msaa_layout(DsPlane::Depth).unwrap().msaa.unwrap();
+    let ms = d.dz().raw_msaa_layout(DsPlane::Depth).unwrap().msaa.unwrap();
     let page = crate::mem::PAGE;
     let cut = mapping::alloc(page, 65536);
     mapping::map(BASE, page, cut);

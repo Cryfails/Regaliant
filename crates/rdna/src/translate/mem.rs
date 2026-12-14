@@ -95,6 +95,38 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                 }
             }
         }
+        Stage::TessEval => {
+            // The domain program of a tessellation draw, as the game's NGG form runs it (AMD RDNA 2 ISA 3.12.2, the ES+GS table, with the
+            // ES stage a domain shader; Mesa `ac_shader_args` for the VGPRs after the five NGG ones): s3 the merged wave info (the same
+            // word as the vertex stage), s4 the off-chip base of the patch's thread group, v5 and v6 the domain point (u, v as floats),
+            // v7 the patch's index in its thread group, v8 the patch id. The domain point is `TessCoord` x and y: the control stage
+            // declares the upper-left domain origin (`tess::tess_tcs`), where radv's own mapping is the identity
+            // (`radv_emit_tess_domain_origin_state`: the winding flips only for another origin). The patch id is `PrimitiveId`,
+            // which the generated control stage and the words it forwards make the patch's id in its instance.
+            let words = tr.tess_words.expect("a tessellation evaluation stage has its patch words");
+            let k = tr.u(NGG_WAVE_INFO);
+            tr.set_sreg(3, k)?;
+            tr.set_sreg(4, words[super::tess::W_OC_BASE])?;
+            let coord = tr.input(tr.t.v3f, Some(BuiltIn::TessCoord), None);
+            let c = e(tr.b.load(tr.t.v3f, None, coord, None, []))?;
+            for (reg, lane) in [(5u32, 0u32), (6, 1)] {
+                let f = e(tr.b.composite_extract(tr.t.f32, None, c, [lane]))?;
+                let bits = tr.to_u(f)?;
+                tr.set_vreg_raw(reg, bits)?;
+            }
+            tr.set_vreg_raw(super::tess::DOMAIN_REL_PATCH_VGPR as u32, words[super::tess::W_REL_PATCH])?;
+            tr.set_vreg_raw(8, words[super::tess::W_PATCH_ID])?;
+            tr.vertex_ids = Some((words[super::tess::W_REL_PATCH], words[super::tess::W_PATCH_ID]));
+            let zero_locations: Vec<u32> = tr.spec.out_semantics.iter().filter(|&&(p, _)| p == super::semantic::ZERO_PARAM).filter_map(|&(_, s)| super::semantic::semantic_location(s)).collect();
+            if !zero_locations.is_empty() {
+                let z = tr.f(0.0);
+                let zv = e(tr.b.composite_construct(tr.t.v4f, None, [z, z, z, z]))?;
+                for location in zero_locations {
+                    let var = tr.output(tr.t.v4f, None, Some(location));
+                    ok(tr.b.store(var, zv, None, []))?;
+                }
+            }
+        }
         Stage::Fragment => {
             let fc = tr.input(tr.t.v4f, Some(BuiltIn::FragCoord), None);
             tr.frag_coord = Some(fc);
@@ -327,6 +359,7 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                 }
             }
         }
+        Stage::MeshGs(_) => super::meshgs::inputs(tr)?,
         Stage::Compute => {
             let identity = tr.identity;
             let lid = if identity { None } else { Some(tr.input(tr.t.v3u, Some(BuiltIn::LocalInvocationId), None)) };
@@ -411,6 +444,10 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                 tg_sreg = Some(s);
             }
             tr.local_index = Some(idx);
+            // A hull pass's wave inputs are the front end's (`tess::hull_inputs`), over the compute ones above.
+            if tr.spec.cs_rsrc2 & super::tess::RSRC2_HULL != 0 {
+                super::tess::hull_inputs(tr, idx, w)?;
+            }
             // A padded group (`Spec::lane_pad`): an invocation past the group's threads is a lane with no work-item, which starts with its
             // EXEC bit 0 (RDNA 2 ISA, section 3.12.1, Table 6: EXEC is "workitem valid mask") and so writes nothing until the program turns
             // its bit on. In wave-mask mode the entry masks are the valid masks already (`translate`), the lane's own bit in them is 0.
@@ -641,18 +678,33 @@ fn addr_ref<H: EmissionHook>(tr: &mut T<'_, H>, r: usize, off: Word, ty: Word, b
     Ok((p, inr))
 }
 
+// Preserve this order even when several bits are set. With no gate each bit appends.
+// With a gate the original refusal function decides which calls name a new resource.
+const UNDECIDED_FIELDS: [(u32, u32); 3] = [
+    (super::ADDR_NOT_DECIDED_TYPE, super::ring::CODE_BUFFER_TYPE_NOT_BUFFER_EXECUTED),
+    (super::ADDR_NOT_DECIDED_WORDS, super::ring::CODE_BUFFER_WORDS_UNMAPPED_EXECUTED),
+    (super::ADDR_NOT_DECIDED_FORMAT, super::ring::CODE_BUFFER_FORMAT_UNSUPPORTED_EXECUTED),
+];
+
 /// A lane that runs an access through a V# whose kind word (`kind`, the address entry's dword 4) says the CPU left it undecided
 /// (`ADDR_NOT_DECIDED_TYPE`, `_WORDS` and `_FORMAT` of the `which` mask) names the refusal of that field (`ring::CODE_BUFFER_*_EXECUTED`: `at`
 /// the lane's byte offset, `r` the plan's resource). Called only for a lane out of the range the engine bound (an undecided V# binds none), inside
-/// the guard of an access the lane runs. Cost: one mask and compare per field of `which`, for a lane that is out of range only.
+/// the guard of an access the lane runs. Repeated sites share a function, at the cost of one extra call outside the range.
+/// The unchecked-extent test remains separate as its index predicate can differ from these fields' predicate.
 fn name_undecided<H: EmissionHook>(tr: &mut T<'_, H>, kind: Word, at: Word, r: usize, which: u32) -> R<()> {
-    use super::ring as rg;
-    for (bit, code) in [
-        (super::ADDR_NOT_DECIDED_TYPE, rg::CODE_BUFFER_TYPE_NOT_BUFFER_EXECUTED),
-        (super::ADDR_NOT_DECIDED_WORDS, rg::CODE_BUFFER_WORDS_UNMAPPED_EXECUTED),
-        (super::ADDR_NOT_DECIDED_FORMAT, rg::CODE_BUFFER_FORMAT_UNSUPPORTED_EXECUTED),
-    ] {
+    let mut shared = None;
+    for (bit, code) in UNDECIDED_FIELDS {
         if which & bit == 0 {
+            continue;
+        }
+        if tr.undecided_fn.is_some() {
+            // Each original field consumes its own ring decisions, including during a witnessed translation.
+            // Only identical push operands and the same gate function may share a call.
+            let target = ring_hole(tr)?;
+            if shared.is_some_and(|prior| prior != target) {
+                return Err("inconsistent refusal ring operands for a buffer access".into());
+            }
+            shared = Some(target);
             continue;
         }
         let k = tr.u(bit);
@@ -660,7 +712,167 @@ fn name_undecided<H: EmissionHook>(tr: &mut T<'_, H>, kind: Word, at: Word, r: u
         let set = e(tr.b.i_equal(tr.t.bool_, None, x, k))?;
         tr.guarded(set, &mut |tr| ring_hole_res(tr, code, at, r))?;
     }
+    if let (Some(f), Some((_, [seq, queue, ring, gate]))) = (tr.undecided_fn, shared) {
+        // A raw access must never name a format refusal, even if the descriptor carries that bit.
+        let mask = tr.u(which);
+        let fields = e(tr.b.bitwise_and(tr.t.u32, None, kind, mask))?;
+        let extra = tr.u(r as u32);
+        e(tr.b.function_call(tr.t.void, None, f, [seq, queue, ring, gate, fields, at, extra]))?;
+    }
     Ok(())
+}
+
+/// The same signature as the gate function, with the selected field bits in place of the refusal code.
+/// Keep the original lane predicates outside. Inside, every set bit calls the original gate with its own code.
+pub(super) fn undecided_function<H: EmissionHook>(tr: &mut T<'_, H>, target: Word) -> R<Word> {
+    let (u, q, void) = (tr.t.u32, tr.t.u64, tr.t.void);
+    let ty = tr.b.type_function(void, [u, u, q, q, u, u, u]);
+    let f = e(tr.b.begin_function(void, None, spirv::FunctionControl::DONT_INLINE, ty))?;
+    let seq = e(tr.b.function_parameter(u))?;
+    let queue = e(tr.b.function_parameter(u))?;
+    let ring = e(tr.b.function_parameter(q))?;
+    let gate = e(tr.b.function_parameter(q))?;
+    let fields = e(tr.b.function_parameter(u))?;
+    let at = e(tr.b.function_parameter(u))?;
+    let extra = e(tr.b.function_parameter(u))?;
+    let entry = e(tr.b.begin_block(None))?;
+    // Limit the extra loop work on out-of-range accesses to compute programs with many buffer sites.
+    const LOOP_MIN_BUFFER_PCS: usize = 32;
+    if tr.spec.stage == Stage::Compute && tr.plan.inst_res.values()
+        .filter(|&&(r, _)| tr.plan.resources.get(r).is_some_and(|res| res.kind == crate::analysis::ResKind::Buffer))
+        .nth(LOOP_MIN_BUFFER_PCS - 1).is_some()
+    {
+        // The known entry label needs neither of counted_loop's predecessor lookups or witness decisions.
+        // All lanes take all three iterations in order. Only a set bit enters the gate, as below.
+        const _: () = {
+            assert!(UNDECIDED_FIELDS[1].0 == UNDECIDED_FIELDS[0].0 << 1 && UNDECIDED_FIELDS[2].0 == UNDECIDED_FIELDS[0].0 << 2);
+            assert!(UNDECIDED_FIELDS[1].1 == UNDECIDED_FIELDS[0].1 + 1 && UNDECIDED_FIELDS[2].1 == UNDECIDED_FIELDS[0].1 + 2);
+        };
+        let (head, body, cont, merge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+        let (i, next) = (tr.b.id(), tr.b.id());
+        let (zero, one, count) = (tr.u(0), tr.u(1), tr.u(UNDECIDED_FIELDS.len() as u32));
+        ok(tr.b.branch(head))?;
+        e(tr.b.begin_block(Some(head)))?;
+        e(tr.b.phi(u, Some(i), [(zero, entry), (next, cont)]))?;
+        let more = e(tr.b.u_less_than(tr.t.bool_, None, i, count))?;
+        ok(tr.b.loop_merge(merge, cont, spirv::LoopControl::DONT_UNROLL, []))?;
+        ok(tr.b.branch_conditional(more, body, merge, []))?;
+        e(tr.b.begin_block(Some(body)))?;
+        let first = tr.u(UNDECIDED_FIELDS[0].0);
+        let k = e(tr.b.shift_left_logical(u, None, first, i))?;
+        let x = e(tr.b.bitwise_and(u, None, fields, k))?;
+        let set = e(tr.b.i_equal(tr.t.bool_, None, x, k))?;
+        tr.guarded(set, &mut |tr| {
+            let base = tr.u(UNDECIDED_FIELDS[0].1);
+            let code = e(tr.b.i_add(u, None, base, i))?;
+            e(tr.b.function_call(void, None, target, [seq, queue, ring, gate, code, at, extra]))?;
+            Ok(())
+        })?;
+        ok(tr.b.branch(cont))?;
+        e(tr.b.begin_block(Some(cont)))?;
+        e(tr.b.i_add(u, Some(next), i, one))?;
+        ok(tr.b.branch(head))?;
+        e(tr.b.begin_block(Some(merge)))?;
+    } else {
+        for (bit, code) in UNDECIDED_FIELDS {
+            let k = tr.u(bit);
+            let x = e(tr.b.bitwise_and(u, None, fields, k))?;
+            let set = e(tr.b.i_equal(tr.t.bool_, None, x, k))?;
+            tr.guarded(set, &mut |tr| {
+                let code = tr.u(code);
+                e(tr.b.function_call(void, None, target, [seq, queue, ring, gate, code, at, extra]))?;
+                Ok(())
+            })?;
+        }
+    }
+    ok(tr.b.ret())?;
+    ok(tr.b.end_function())?;
+    Ok(f)
+}
+
+#[test]
+fn busy_compute_buffer_refusal_loop_preserves_gate_calls_and_decisions() {
+    use super::{tests::cs_spec, translate_for_stage, SgFrame};
+    use spirv::Op;
+    for n in [31, 32] {
+        // Reuse the raw buffer instruction from shared_buffer_refusals_preserve_each_field_and_ring_decision.
+        let mut words = vec![0xBE87_03FF, 0x1000_5004, 0xBE86_0390, 0xBE84_0380, 0xBE85_0380];
+        for _ in 0..n {
+            words.extend([(0x38 << 26) | (12 << 18) | (1 << 12), 1 | 1 << 16 | 0x80 << 24]);
+        }
+        words.extend([0xBF8C_0F70, 0xBF81_0000]);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        assert!(plan.errors.is_empty());
+        assert_eq!(plan.inst_res.len(), n);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.bindless = true;
+        spec.addresses = true;
+        spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
+        let out = translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        let mut checks = Vec::new();
+        let observed = diagnostics::translate_memory_observed(
+            &code, &plan, &spec, SgFrame::Exact32, 32, false, &mut crate::seal::WitnessBatch::default(),
+            |name, _| {
+                if matches!(name, "translate.memory.ring_values" | "translate.memory.ring_function") {
+                    checks.push(name);
+                }
+                None
+            },
+        ).unwrap();
+        assert_eq!(out.spirv, observed.spirv);
+        let module = rspirv::dr::load_words(&out.spirv).unwrap();
+        let [.., gate, helper, main] = module.functions.as_slice() else { panic!("missing buffer helper") };
+        let sites = |id| main.blocks.iter().flat_map(|b| &b.instructions)
+            .filter(|x| x.class.opcode == Op::FunctionCall && x.operands[0] == Operand::IdRef(id)).count();
+        let direct = sites(gate.def.as_ref().unwrap().result_id.unwrap());
+        let grouped = sites(helper.def.as_ref().unwrap().result_id.unwrap());
+        assert!(grouped >= n);
+        assert_eq!(direct, grouped);
+        assert_eq!(checks, ["translate.memory.ring_values", "translate.memory.ring_function"].repeat(direct + 2 * grouped));
+        let ops = |op| helper.blocks.iter().flat_map(|b| &b.instructions).filter(move |x| x.class.opcode == op).collect::<Vec<_>>();
+        let calls = ops(Op::FunctionCall);
+        let loops = ops(Op::LoopMerge);
+        assert_eq!(calls.len(), if n == 31 { 3 } else { 1 });
+        for call in &calls {
+            assert_eq!(call.operands[0].unwrap_id_ref(), gate.def.as_ref().unwrap().result_id.unwrap());
+            for j in [0, 1, 2, 3, 5, 6] {
+                assert_eq!(call.operands[j + 1].unwrap_id_ref(), helper.parameters[j].result_id.unwrap());
+            }
+        }
+        if n == 31 {
+            assert!(loops.is_empty());
+            continue;
+        }
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].operands[2], Operand::LoopControl(spirv::LoopControl::DONT_UNROLL));
+        let literal = |id| module.types_global_values.iter().find(|x| x.result_id == Some(id)).unwrap().operands[0].unwrap_literal_bit32();
+        let phi = ops(Op::Phi)[0];
+        let i = phi.result_id.unwrap();
+        let limit = ops(Op::ULessThan)[0];
+        let shift = ops(Op::ShiftLeftLogical)[0];
+        assert_eq!(literal(phi.operands[0].unwrap_id_ref()), 0);
+        assert_eq!(limit.operands[0], Operand::IdRef(i));
+        assert_eq!(literal(limit.operands[1].unwrap_id_ref()), 3);
+        assert_eq!(literal(shift.operands[0].unwrap_id_ref()), 128);
+        assert_eq!(shift.operands[1], Operand::IdRef(i));
+        let and = ops(Op::BitwiseAnd)[0];
+        let eq = ops(Op::IEqual)[0];
+        assert_eq!(and.operands[0].unwrap_id_ref(), helper.parameters[4].result_id.unwrap());
+        assert_eq!(and.operands[1].unwrap_id_ref(), shift.result_id.unwrap());
+        assert_eq!(eq.operands[0].unwrap_id_ref(), and.result_id.unwrap());
+        assert_eq!(eq.operands[1], and.operands[1]);
+        assert_eq!(ops(Op::BranchConditional)[1].operands[0].unwrap_id_ref(), eq.result_id.unwrap());
+        let adds = ops(Op::IAdd);
+        assert_eq!(adds.len(), 2);
+        assert_eq!(calls[0].operands[5], Operand::IdRef(adds[0].result_id.unwrap()));
+        assert_eq!(literal(adds[0].operands[0].unwrap_id_ref()), 30);
+        assert_eq!(adds[0].operands[1], Operand::IdRef(i));
+        assert_eq!(phi.operands[2], Operand::IdRef(adds[1].result_id.unwrap()));
+        assert_eq!(adds[1].operands[0], Operand::IdRef(i));
+        assert_eq!(literal(adds[1].operands[1].unwrap_id_ref()), 1);
+    }
 }
 
 /// `name_undecided` for a formatted access (the texel view and the raw texel route): a lane the access runs (`act`) that is outside the range the
@@ -1946,12 +2158,37 @@ fn pack_component<H: EmissionHook>(tr: &mut T<'_, H>, v: Word, bits_: u32, num: 
     e(tr.b.bitwise_and(u, None, r, mask))
 }
 
-/// Packs `n` register values per format and stores the element.
-fn store_formatted<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, vals: &[Word], fmt: u16, pc: u32) -> R<()> {
+/// Source of one element channel. RDNA 2 ISA Tables 31 and 37 define the selector's source and encoding.
+/// Follow `store_sources` for gather direction and the native host's normalization of selectors 2 and 3 to 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoreSel {
+    Zero,
+    One,
+    Data(usize),
+}
+
+fn store_sel(dst_sel: u16, k: usize) -> StoreSel {
+    match (dst_sel >> (3 * k)) & 7 {
+        0 => StoreSel::Zero,
+        1..=3 => StoreSel::One,
+        s => StoreSel::Data(usize::from(s - 4)),
+    }
+}
+
+/// Only the element's channels matter when deciding whether the store is an identity.
+fn store_swizzle(dst_sel: u16, comps: usize) -> Option<u16> {
+    let mask = (1u16 << (3 * comps)) - 1;
+    ((dst_sel ^ super::FMT_IDENTITY_SEL as u16) & mask != 0).then_some(dst_sel)
+}
+
+/// Packs `n` register values per format and stores the element. `dst_sel`: the V#'s DST_SEL, None for an access that names its own format
+/// (MTBUF: the identity, RDNA 2 ISA Table 31, "TBUFFER_STORE_FORMAT_*  instruction  identity").
+fn store_formatted<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, vals: &[Word], fmt: u16, dst_sel: Option<u16>, pc: u32) -> R<()> {
     let Some(fm) = decisions::store_format(&mut tr.emission, None, fmt) else {
         tr.warn(format!("formatted store of format {fmt} unsupported"));
         return Ok(());
     };
+    let swizzle = dst_sel.and_then(|sel| store_swizzle(sel, fm.components()));
     let u = tr.t.u32;
     let size = fm.bytes();
     let ndw = size.div_ceil(4) as usize;
@@ -1959,10 +2196,21 @@ fn store_formatted<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, va
     let mut bo = 0u32;
     for (c, &bw) in fm.bits.iter().enumerate() {
         let bw = bw as u32;
-        if bw == 0 || c >= vals.len() {
+        if bw == 0 {
             break;
         }
-        let raw = pack_component(tr, vals[c], bw, fm.num, MemoryPoint { pc: Some(pc), component: Some(c as u8), variant: None })?;
+        let val = match swizzle {
+            Some(sel) => match store_sel(sel, c) {
+                StoreSel::Zero => tr.u(0),
+                StoreSel::One => tr.u(if fm.num.is_float() { 1.0f32.to_bits() } else { 1 }),
+                StoreSel::Data(k) => vals.get(k).copied().unwrap_or_else(|| tr.u(0)),
+            },
+            None => {
+                let Some(&val) = vals.get(c) else { break };
+                val
+            }
+        };
+        let raw = pack_component(tr, val, bw, fm.num, MemoryPoint { pc: Some(pc), component: Some(c as u8), variant: None })?;
         let sh = tr.u(bo % 32);
         let placed = e(tr.b.shift_left_logical(u, None, raw, sh))?;
         let k = (bo / 32) as usize;
@@ -2500,6 +2748,10 @@ fn swz_branch<H: EmissionHook>(tr: &mut T<'_, H>, r: usize, body: &mut dyn FnMut
 }
 
 pub fn buffer<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
+    // A tessellation program's access of the engine's ring (`Plan::rings`): no V#, the ring's base and the access's offsets.
+    if let Some(acc) = tr.plan.rings.get(&ins.pc).cloned() {
+        return super::tess::ring_access(tr, ins, &acc);
+    }
     let name = ins.name().unwrap_or("");
     let Some((r, _)) = decisions::buffer_resource(&mut tr.emission, Some(ins.pc), tr.plan, ins) else { return Err(format!("{:#x}: buffer op without resource", ins.pc)) };
     if !decisions::buffer_flags(&mut tr.emission, Some(ins.pc), ins) {
@@ -2697,28 +2949,68 @@ fn unit_attribute<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, acc:
 /// A formatted access of a texel buffer resource through a view of the bindless table (`texel_access`), in the variable of the
 /// class the resource's bind block names when the code gave none.
 fn native_texel<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> {
+    let row = tr.fmt_plan.as_ref().and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied();
     // A class the code does not say: the float, sint or uint variable by the class dword the draw wrote in the resource's bind
     // block (0, 1, 2; another value takes the float one). One uniform switch per instruction, the path that runs is the instruction
     // translated for that class, as a resource of that class would have it.
     if let Some([sint, uint]) = tr.texel_alts.get(&r).copied() {
         // (The plain form has no bind block; its class word is the resource's own info block's, never run.)
         let at = ir.bind.map_or(tr.res_info + super::RES_INFO_DWORDS * r as u32 + super::IMAGE_CLASS_INFO, |b| b + 1);
-        let class = tr.sgpr_data(at)?;
+        let word = tr.sgpr_data(at)?;
         // (Bits 0 to 2: the class code, bit 3 `FMT_RAW`; the word's upper bits are the V#'s swizzle, `FMT_SWIZZLE_SHIFT`.)
         let mask = tr.u(0x7);
-        let class = e(tr.b.bitwise_and(tr.t.u32, None, class, mask))?;
+        let class = e(tr.b.bitwise_and(tr.t.u32, None, word, mask))?;
+        // Only share work within one compute load. The three arrays of one V# use
+        // the same descriptor index and bind word. The raw path is outside this code.
+        let first = texel_info(tr, ins, ir, row)?;
+        let shared = match ir.bind {
+            Some(bind) if tr.spec.stage == Stage::Compute && !first.acc.store && sint.bind == ir.bind && uint.bind == ir.bind => {
+                let (coord, inr) = texel_coord(tr, ins, r, &first.acc, Some(word))?;
+                Some((coord, inr, tr.sgpr_data(bind)?))
+            }
+            _ => None,
+        };
         let (merge, b_float, b_sint, b_uint) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(tr.b.switch(class, b_float, [(Operand::LiteralBit32(1), b_sint), (Operand::LiteralBit32(2), b_uint)]))?;
-        for (block, variant) in [(b_float, ir), (b_sint, sint), (b_uint, uint)] {
+        let mut incoming = [(0, 0); 3];
+        for (slot, (block, variant)) in incoming.iter_mut().zip([(b_float, ir), (b_sint, sint), (b_uint, uint)]) {
             e(tr.b.begin_block(Some(block)))?;
-            texel_access(tr, ins, r, variant)?;
+            let info = if block == b_float { first } else { texel_info(tr, ins, variant, row)? };
+            if let Some((coord, _, idx)) = shared {
+                let image = texel_image(tr, variant, Some(idx))?;
+                let texel = texel_read(tr, variant, info.res_ty, image, coord)?;
+                let bits = if info.res_ty == tr.t.v4u { texel } else { e(tr.b.bitcast(tr.t.v4u, None, texel))? };
+                *slot = (bits, block);
+            } else {
+                texel_access(tr, ins, r, variant, info)?;
+            }
             ok(tr.b.branch(merge))?;
         }
         e(tr.b.begin_block(Some(merge)))?;
+        if let Some((_, inr, _)) = shared {
+            // No floating point conversions. The default arm, including unknown class
+            // codes, supplies float bits for SEL_1 even for an out-of-range read.
+            let texel = e(tr.b.phi(tr.t.v4u, None, incoming))?;
+            let (u, zero) = (tr.t.u32, tr.u(0));
+            let (swz, one) = if first.acc.own_format.is_none() {
+                let (f, i) = (tr.u(1.0f32.to_bits()), tr.u(1));
+                let one = e(tr.b.phi(u, None, [(f, b_float), (i, b_sint), (i, b_uint)]))?;
+                (Some(swizzle_of_word(tr, word)?), one)
+            } else {
+                (None, zero)
+            };
+            let mut bits = [zero; 4];
+            for (k, slot) in bits.iter_mut().enumerate() {
+                let c = e(tr.b.composite_extract(u, None, texel, [k as u32]))?;
+                *slot = e(tr.b.select(u, None, inr, c, zero))?;
+            }
+            return set_components(tr, ins.vdst() as u32, &bits, first.acc.comps as usize, swz, one, Some(inr), None);
+        }
         return Ok(());
     }
-    texel_access(tr, ins, r, ir)
+    let info = texel_info(tr, ins, ir, row)?;
+    texel_access(tr, ins, r, ir, info)
 }
 
 /// The load of one vertex attribute from its input variable `var` of type `vty`.
@@ -3664,33 +3956,43 @@ fn raw_access_in<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, word:
     let vd = ins.vdst() as u32;
     let zero = tr.u(0);
     if acc.store {
-        let RawLayout { comps, packed, plain_bits, kind, code } = raw_layout(tr, word)?;
+        let lay = raw_layout(tr, word)?;
+        let RawLayout { comps, packed, plain_bits, kind, .. } = lay;
         let act = tr.active()?;
         let go = e(tr.b.logical_and(b, None, act, inr))?;
-        // The element's bits as up to four dwords: component `k` is the field at its bit offset.
-        let mut d = [zero; 4];
-        for k in 0..4u32 {
-            if k >= u32::from(acc.comps) {
-                break;
-            }
-            let kk = tr.u(k);
-            let has = r_lt(tr, kk, comps)?;
-            let (off, width) = raw_field(tr, k, plain_bits, packed, code)?;
-            let v = tr.store_vreg(vd + k)?;
-            let field = raw_encode(tr, v, width, kind)?;
-            let k5 = tr.u(5);
-            let j = r_shr(tr, off, k5)?;
-            let k31 = tr.u(31);
-            let s = r_and(tr, off, k31)?;
-            let placed = r_shl(tr, field, s)?;
-            for jj in 0..=k {
-                let jc = tr.u(jj);
-                let at_j = r_eq(tr, j, jc)?;
-                let hit = e(tr.b.logical_and(b, None, at_j, has))?;
-                let part = r_sel(tr, hit, placed, zero)?;
-                d[jj as usize] = r_or(tr, d[jj as usize], part)?;
-            }
+        // The element's bits as up to four dwords: component `k` is the field at its bit offset. The V#'s DST_SEL (an access that names its own
+        // format has the identity, RDNA 2 ISA Table 31) is the loads' word of the bind block, applied as the loads apply it (`store_sources`): one
+        // uniform branch on the word; the plain side is the store as it was (the components the instruction supplies), the other side encodes
+        // the four channels the selection gives.
+        let mut src = [zero; 4];
+        for (k, s) in src.iter_mut().enumerate().take(acc.comps.min(4) as usize) {
+            *s = tr.store_vreg(vd + k as u32)?;
         }
+        let d = if acc.own_format.is_some() {
+            raw_store_fields(tr, &lay, &src, acc.comps as usize)?
+        } else {
+            let swz = swizzle_of_word(tr, word)?;
+            let any = e(tr.b.i_not_equal(b, None, swz, zero))?;
+            let (merge, b_swz, b_plain) = (tr.b.id(), tr.b.id(), tr.b.id());
+            ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+            ok(tr.b.branch_conditional(any, b_swz, b_plain, []))?;
+            e(tr.b.begin_block(Some(b_plain)))?;
+            let plain = raw_store_fields(tr, &lay, &src, acc.comps as usize)?;
+            let plain_end = tr.current_label()?;
+            ok(tr.b.branch(merge))?;
+            e(tr.b.begin_block(Some(b_swz)))?;
+            let one_bits = raw_one_bits(tr, kind)?;
+            let got = store_sources(tr, swz, src, one_bits)?;
+            let swizzled = raw_store_fields(tr, &lay, &got, 4)?;
+            let swz_end = tr.current_label()?;
+            ok(tr.b.branch(merge))?;
+            e(tr.b.begin_block(Some(merge)))?;
+            let mut d = [zero; 4];
+            for (j, o) in d.iter_mut().enumerate() {
+                *o = e(tr.b.phi(u, None, [(plain[j], plain_end), (swizzled[j], swz_end)]))?;
+            }
+            d
+        };
         // The element's size in bits (a packed one is one dword).
         let k32 = tr.u(32);
         let k31 = tr.u(31);
@@ -3784,7 +4086,137 @@ fn raw_access_in<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, word:
     set_components(tr, vd, &out, acc.comps as usize, swz, one_bits, Some(inr), None)
 }
 
+/// Share only the arithmetic of frequent raw store widths. Count distinct sites per width:
+/// a four-channel instruction uses the same body on both sides of its DST_SEL branch.
+pub(super) fn raw_pack_functions<H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst]) -> R<()> {
+    const MIN_SITES: usize = 8;
+    // The full format plan is built inside main. Its encoded access decoder already
+    // gives the width and own-format flag here, before any function calls are emitted.
+    let mut sites = [0usize; 5];
+    for a in code.iter().filter_map(super::export_class::encoded_fetch).filter(|a| a.store) {
+        let Some(&(r, _)) = tr.plan.inst_res.get(&a.pc) else { continue };
+        if matches!(tr.spec.resources.get(r), Some(ResSpec::Buffer { format: super::FORMAT_NATIVE, .. })) {
+            let n = a.comps.min(4) as usize;
+            sites[n] += 1;
+            if n != 4 && a.own_format.is_none() {
+                sites[4] += 1;
+            }
+        }
+    }
+    for (n, count) in sites.into_iter().enumerate().skip(1) {
+        if count < MIN_SITES {
+            continue;
+        }
+        // Pass the caller's decoded layout, including its packed flag. No second decode,
+        // address computation, memory access or lane predicate belongs in this function.
+        let (u, v) = (tr.t.u32, tr.t.v4u);
+        let types = [u, u, u, u, u, tr.t.bool_, u, u, u];
+        let ty = tr.b.type_function(v, types);
+        let f = e(tr.b.begin_function(v, None, spirv::FunctionControl::DONT_INLINE, ty))?;
+        let mut p = [0; 9];
+        for (param, ty) in p.iter_mut().zip(types) {
+            *param = e(tr.b.function_parameter(ty))?;
+        }
+        e(tr.b.begin_block(None))?;
+        let lay = RawLayout { comps: p[4], packed: p[5], plain_bits: p[6], kind: p[7], code: p[8] };
+        let out = raw_store_body(tr, &lay, &[p[0], p[1], p[2], p[3]], n)?;
+        let value = e(tr.b.composite_construct(v, None, out))?;
+        ok(tr.b.ret_value(value))?;
+        ok(tr.b.end_function())?;
+        tr.raw_pack[n] = Some(f);
+    }
+    Ok(())
+}
+
+fn raw_store_fields<H: EmissionHook>(tr: &mut T<'_, H>, lay: &RawLayout, src: &[Word; 4], n: usize) -> R<[Word; 4]> {
+    let Some(f) = tr.raw_pack[n.min(4)] else { return raw_store_body(tr, lay, src, n) };
+    let RawLayout { comps, packed, plain_bits, kind, code } = *lay;
+    let args = [src[0], src[1], src[2], src[3], comps, packed, plain_bits, kind, code];
+    let got = e(tr.b.function_call(tr.t.v4u, None, f, args))?;
+    let mut out = [0; 4];
+    for (k, x) in out.iter_mut().enumerate() {
+        *x = e(tr.b.composite_extract(tr.t.u32, None, got, [k as u32]))?;
+    }
+    Ok(out)
+}
+
+#[test]
+fn repeated_raw_stores_share_only_the_pack_arithmetic() {
+    use super::{tests::cs_spec, translate, FORMAT_NATIVE};
+    use spirv::Op;
+    for n in [7usize, 8] {
+        // buffer_store_format_x v4, v0, s[0:3] idxen. One plain component or four selected ones.
+        let mut words = [(0x38u32 << 26) | (4 << 18) | (1 << 13), (4 << 8) | (0x80 << 24)].repeat(n);
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.bindless = true;
+        spec.addresses = true;
+        spec.resources = plan.resources.iter().map(|r| match r.kind {
+            crate::analysis::ResKind::Global => ResSpec::Global,
+            _ if r.formatted => ResSpec::Buffer { format: FORMAT_NATIVE, dst_sel: 0xFAC },
+            _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+        }).collect();
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        let module = rspirv::dr::load_words(&out.spirv).unwrap();
+        let main = module.functions.last().unwrap();
+        let ops = || main.blocks.iter().flat_map(|b| &b.instructions);
+        for op in [Op::AtomicAnd, Op::AtomicOr] {
+            assert_eq!(ops().filter(|i| i.class.opcode == op).count(), 5 * n);
+        }
+        let helpers: Vec<_> = module.functions.iter().filter(|f| f.parameters.len() == 9).collect();
+        let inline = ops().filter(|i| i.class.opcode == Op::FOrdGreaterThanEqual).count();
+        if n == 7 {
+            assert!(helpers.is_empty());
+            assert_eq!(inline, 2 * (1 + 4) * n);
+            continue;
+        }
+        assert_eq!(inline, 0);
+        assert_eq!(helpers.len(), 2);
+        for (f, width) in helpers.iter().zip([1, 4]) {
+            let id = f.def.as_ref().unwrap().result_id.unwrap();
+            assert_eq!(ops().filter(|i| i.class.opcode == Op::FunctionCall && i.operands[0] == Operand::IdRef(id)).count(), n);
+            let body = || f.blocks.iter().flat_map(|b| &b.instructions);
+            assert_eq!(body().filter(|i| i.class.opcode == Op::FOrdGreaterThanEqual).count(), 2 * width);
+            assert!(!body().any(|i| matches!(i.class.opcode, Op::Load | Op::Store | Op::AtomicAnd | Op::AtomicOr | Op::FunctionCall)));
+        }
+    }
+}
+
+/// The element's bits of a raw store as up to four dwords, from the `n` first of the components `src` (register bits): component `k` is the
+/// field of the format at its bit offset in its dword, converted by the format's number kind (`raw_encode`); a component the format lacks has
+/// no field.
+fn raw_store_body<H: EmissionHook>(tr: &mut T<'_, H>, lay: &RawLayout, src: &[Word; 4], n: usize) -> R<[Word; 4]> {
+    let RawLayout { comps, packed, plain_bits, kind, code } = *lay;
+    let b = tr.t.bool_;
+    let zero = tr.u(0);
+    let mut d = [zero; 4];
+    for k in 0..n.min(4) as u32 {
+        let kk = tr.u(k);
+        let has = r_lt(tr, kk, comps)?;
+        let (off, width) = raw_field(tr, k, plain_bits, packed, code)?;
+        let field = raw_encode(tr, src[k as usize], width, kind)?;
+        let k5 = tr.u(5);
+        let j = r_shr(tr, off, k5)?;
+        let k31 = tr.u(31);
+        let s = r_and(tr, off, k31)?;
+        let placed = r_shl(tr, field, s)?;
+        for jj in 0..=k {
+            let jc = tr.u(jj);
+            let at_j = r_eq(tr, j, jc)?;
+            let hit = e(tr.b.logical_and(b, None, at_j, has))?;
+            let part = r_sel(tr, hit, placed, zero)?;
+            d[jj as usize] = r_or(tr, d[jj as usize], part)?;
+        }
+    }
+    Ok(d)
+}
+
 /// The fields of a raw layout word (`fmtplan::raw_word`, from `FMT_RAW_SHIFT` up in the bind word).
+#[derive(Clone, Copy)]
 struct RawLayout {
     comps: Word,
     packed: Word,
@@ -4185,28 +4617,34 @@ fn name_unchecked_attribute<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: u
     Ok(Some(past))
 }
 
-/// A formatted access of a texel buffer resource: an `OpImageFetch` (or `OpImageRead` of a storage view) or `OpImageWrite` of
-/// the table's texel buffer view, whose format unit converts. The view is the V#'s range with the V#'s format and the V#'s
-/// stride is the element size (the draw checks both and refuses by name otherwise), so the texel index is the instruction's
-/// index plus its constant byte offset over the stride, and an index at or past the range's texel count reads zero in every
-/// component and writes nothing, as a buffer access past NUM_RECORDS does (RDNA 2 ISA, Table 35).
-fn texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> {
-    let acc = decisions::texel_plan(&mut tr.emission, Some(ins.pc), tr.fmt_plan.as_ref().and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied()).ok_or("a texel access without its plan")?;
-    let (u, b) = (tr.t.u32, tr.t.bool_);
+#[derive(Clone, Copy)]
+struct TexelInfo {
+    acc: super::fmtplan::TexelAccess,
+    res_ty: Word,
+    comp_ty: Word,
+}
+
+/// Keep both translation decisions for each class, even when their GPU code shares a coordinate.
+fn texel_info<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, ir: super::ImageRes, row: Option<super::fmtplan::TexelAccess>) -> R<TexelInfo> {
+    let acc = decisions::texel_plan(&mut tr.emission, Some(ins.pc), row).ok_or("a texel access without its plan")?;
     let (res_ty, comp_ty) = match decisions::texel_class(
         &mut tr.emission, MemoryPoint { pc: Some(ins.pc), component: None, variant: Some(ir.class) }, ir.class,
     ) {
         NumClass::Float => (tr.t.v4f, tr.t.f32),
         NumClass::Sint => (tr.t.v4i, tr.t.i32),
-        NumClass::Uint => (tr.t.v4u, u),
+        NumClass::Uint => (tr.t.v4u, tr.t.u32),
         NumClass::Any => return Err("a texel buffer with no class".into()),
     };
-    // The bind block's word: the swizzle, and the elements the view starts before the V#'s range (`FMT_LEAD_SHIFT`).
-    let bind_word = match ir.bind {
-        Some(bind) => Some(tr.sgpr_data(bind + 1)?),
-        None => None,
-    };
-    let (at, inr, below, stride) = texel_position(tr, ins, r, &acc, bind_word)?;
+    Ok(TexelInfo { acc, res_ty, comp_ty })
+}
+
+/// The view is the V#'s range with the V#'s format and the V#'s
+/// stride is the element size (the draw checks both and refuses by name otherwise), so the texel index is the instruction's
+/// index plus its constant byte offset over the stride, and an index at or past the range's texel count reads zero in every
+/// component and writes nothing, as a buffer access past NUM_RECORDS does (RDNA 2 ISA, Table 35).
+fn texel_coord<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, acc: &super::fmtplan::TexelAccess, bind_word: Option<Word>) -> R<(Word, Word)> {
+    let u = tr.t.u32;
+    let (at, inr, below, stride) = texel_position(tr, ins, r, acc, bind_word)?;
     // A V# that does not check the byte offset (`FMT_UNCHECKED`): a lane the V#'s index check passes that is outside what the view holds names itself.
     if let Some(w) = bind_word {
         let bytes = e(tr.b.i_mul(u, None, at, stride))?;
@@ -4226,22 +4664,40 @@ fn texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, ir: su
     };
     let z = tr.u(0);
     let coord = e(tr.b.select(u, None, inr, at, z))?;
-    let p = match ir.bind {
-        Some(bind) => tr.bindless_element(ir.var, ir.img_ty, bind)?,
+    Ok((coord, inr))
+}
+
+fn texel_image<H: EmissionHook>(tr: &mut T<'_, H>, ir: super::ImageRes, index: Option<Word>) -> R<Word> {
+    let p = match index {
+        Some(idx) => tr.bindless_element_at_index(ir.var, ir.img_ty, idx)?,
         None => ir.var,
     };
     if ir.bind.is_some() && tr.spec.batched {
         tr.b.capability(if ir.storage { Capability::StorageTexelBufferArrayNonUniformIndexing } else { Capability::UniformTexelBufferArrayNonUniformIndexing });
     }
-    let image = e(tr.b.load(ir.img_ty, None, p, None, []))?;
+    e(tr.b.load(ir.img_ty, None, p, None, []))
+}
+
+fn texel_read<H: EmissionHook>(tr: &mut T<'_, H>, ir: super::ImageRes, res_ty: Word, image: Word, coord: Word) -> R<Word> {
+    if ir.storage {
+        tr.b.capability(Capability::StorageImageReadWithoutFormat);
+        e(tr.b.image_read(res_ty, None, image, coord, None, []))
+    } else {
+        e(tr.b.image_fetch(res_ty, None, image, coord, None, []))
+    }
+}
+
+/// Single-class access or a complete switch arm for a store or an unfactored load.
+fn texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, ir: super::ImageRes, info: TexelInfo) -> R<()> {
+    let TexelInfo { acc, res_ty, comp_ty } = info;
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let bind_word = ir.bind.map(|bind| tr.sgpr_data(bind + 1)).transpose()?;
+    let (coord, inr) = texel_coord(tr, ins, r, &acc, bind_word)?;
+    let index = ir.bind.map(|bind| tr.sgpr_data(bind)).transpose()?;
+    let image = texel_image(tr, ir, index)?;
     let vd = ins.vdst() as u32;
     if !acc.store {
-        let texel = if ir.storage {
-            tr.b.capability(Capability::StorageImageReadWithoutFormat);
-            e(tr.b.image_read(res_ty, None, image, coord, None, []))?
-        } else {
-            e(tr.b.image_fetch(res_ty, None, image, coord, None, []))?
-        };
+        let texel = texel_read(tr, ir, res_ty, image, coord)?;
         let zero = match ir.class {
             NumClass::Float => tr.f(0.0),
             NumClass::Sint => tr.i(0),
@@ -4266,10 +4722,13 @@ fn texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, ir: su
         return Err("a texel store through a sampled view".into());
     }
     tr.b.capability(Capability::StorageImageWriteWithoutFormat);
+    let zero_bits = tr.u(0);
+    let mut data = [zero_bits; 4];
     let mut comps = Vec::new();
     for k in 0..4u32 {
         comps.push(if k < acc.comps as u32 {
             let v = tr.store_vreg(vd + k)?;
+            data[k as usize] = v;
             e(tr.b.bitcast(comp_ty, None, v))?
         } else {
             match ir.class {
@@ -4282,7 +4741,68 @@ fn texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, ir: su
     let texel = e(tr.b.composite_construct(res_ty, None, comps))?;
     let act = tr.active()?;
     let go = e(tr.b.logical_and(b, None, act, inr))?;
-    tr.guarded(go, &mut |tr| ok(tr.b.image_write(image, coord, texel, None, [])))
+    // The V#'s DST_SEL (an access that names its own format has the identity, RDNA 2 ISA Table 31): the store takes the same word as the
+    // loads, from the bind block, and applies it as the loads do (`store_sources`). One uniform branch on the word; the plain side is the store as it was.
+    let swz = match (ir.bind, acc.own_format) {
+        (Some(_), None) => Some(swizzle_of_word(tr, bind_word.unwrap())?),
+        _ => None,
+    };
+    let Some(swz) = swz else {
+        return tr.guarded(go, &mut |tr| ok(tr.b.image_write(image, coord, texel, None, [])));
+    };
+    let one = if ir.class == NumClass::Float { tr.u(1.0f32.to_bits()) } else { tr.u(1) };
+    tr.guarded(go, &mut |tr| {
+        let zero = tr.u(0);
+        let any = e(tr.b.i_not_equal(b, None, swz, zero))?;
+        let (merge, b_swz, b_plain) = (tr.b.id(), tr.b.id(), tr.b.id());
+        ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+        ok(tr.b.branch_conditional(any, b_swz, b_plain, []))?;
+        e(tr.b.begin_block(Some(b_plain)))?;
+        ok(tr.b.image_write(image, coord, texel, None, []))?;
+        ok(tr.b.branch(merge))?;
+        e(tr.b.begin_block(Some(b_swz)))?;
+        let got = store_sources(tr, swz, data, one)?;
+        let mut cs = Vec::new();
+        for g in got {
+            cs.push(e(tr.b.bitcast(comp_ty, None, g))?);
+        }
+        let selected = e(tr.b.composite_construct(res_ty, None, cs))?;
+        ok(tr.b.image_write(image, coord, selected, None, []))?;
+        ok(tr.b.branch(merge))?;
+        e(tr.b.begin_block(Some(merge)))?;
+        Ok(())
+    })
+}
+
+/// The four components a formatted store writes to the element, from the `data` it takes (register bits; a component the instruction does not
+/// supply is 0) through the V#'s DST_SEL (`swz`, the word of the bind block: DST_SEL xor the identity, not 0). BUFFER_STORE_FORMAT_* takes
+/// the DST_SEL from the resource (RDNA 2 ISA 8.1.4, Table 31: "BUFFER_STORE_FORMAT_*  resource  resource"), and the field is a selector
+/// of what each component of the element takes (Table 37: 0 the constant 0, 1 the constant 1, 4 to 7 the data's R, G, B, A; a constant
+/// has meaning only as a value an output position takes), so the store takes the one gather the load does, by the element's position:
+/// channel `k` of the element is the source DST_SEL `k` names (best evidence, G391: no text says the direction of a store's DST_SEL; the
+/// radv code stores a BGRA texel buffer's logical RGBA through the format's swizzle in the descriptor with no swap of its own, which this
+/// reproduces). `one` is the constant 1 of the value's class. A channel past the format has nowhere to go: the unit writes only the
+/// format's own channels.
+fn store_sources<H: EmissionHook>(tr: &mut T<'_, H>, swz: Word, data: [Word; 4], one: Word) -> R<[Word; 4]> {
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let zero = tr.u(0);
+    let ident = tr.u(super::FMT_IDENTITY_SEL);
+    let sel = e(tr.b.bitwise_xor(u, None, swz, ident))?;
+    let v4 = e(tr.b.composite_construct(tr.t.v4u, None, data))?;
+    let (one_i, four, three, seven) = (tr.u(1), tr.u(4), tr.u(3), tr.u(7));
+    let mut out = [zero; 4];
+    for (k, o) in out.iter_mut().enumerate() {
+        let sh = tr.u(3 * k as u32);
+        let s = e(tr.b.shift_right_logical(u, None, sel, sh))?;
+        let s = e(tr.b.bitwise_and(u, None, s, seven))?;
+        let constant = e(tr.b.u_less_than(b, None, s, four))?;
+        let is_one = e(tr.b.i_equal(b, None, s, one_i))?;
+        let cv = e(tr.b.select(u, None, is_one, one, zero))?;
+        let at = e(tr.b.bitwise_and(u, None, s, three))?;
+        let dynv = e(tr.b.vector_extract_dynamic(u, None, v4, at))?;
+        *o = e(tr.b.select(u, None, constant, cv, dynv))?;
+    }
+    Ok(out)
 }
 
 /// GLOBAL instructions with an SGPR base: the base is a bound resource.
@@ -4822,8 +5342,15 @@ fn mem_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, r: usi
                 load_formatted_rt(tr, var, addr, n)?
             } else {
                 let v = load_formatted(tr, var, addr, fmt, ins.pc)?;
-                let float = format::gfx10(fmt).is_none_or(|f| f.num.is_float());
-                apply_dst_sel(tr, v, dst_sel, float)
+                let fm = format::gfx10(fmt);
+                // MTBUF loads also ignore the V# selectors. Table 31 gives X000, XY00, XYZ0 or XYZW.
+                let dst_sel = if ins.enc == Enc::Mtbuf {
+                    let channels = fm.map_or(0, |f| f.components());
+                    super::FMT_IDENTITY_SEL as u16 & ((1u16 << (3 * channels)) - 1)
+                } else {
+                    dst_sel
+                };
+                apply_dst_sel(tr, v, dst_sel, fm.is_none_or(|f| f.num.is_float()))
             };
             for (k, x) in v.iter().enumerate().take(n) {
                 tr.set_vreg(vd + k as u32, *x)?;
@@ -4849,8 +5376,9 @@ fn mem_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, r: usi
                 return tr.guarded(act, &mut |tr| store_formatted_rt(tr, var, addr, &vals, r));
             }
             let size = storage_buffer_format(fmt).map(|f| f.bytes());
+            let dst_sel = (ins.enc == Enc::Mubuf).then_some(dst_sel);
             return tr.guarded(act, &mut |tr| {
-                store_formatted(tr, var, addr, &vals, fmt, ins.pc)?;
+                store_formatted(tr, var, addr, &vals, fmt, dst_sel, ins.pc)?;
                 match size {
                     Some(sz) if sz >= 4 => {
                         let two = tr.u(2);
@@ -5761,11 +6289,11 @@ fn table_entry<const TABLE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins:
     } else {
         let far = e(tr.b.logical_not(bt, None, inr))?;
         let far = e(tr.b.logical_and(bt, None, far, act))?;
-        tr.guarded(far, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, raw, z))?;
+        tr.guarded(far, &mut |tr| emit_ring_hole(tr, super::ring::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, raw, z))?;
         let empty = e(tr.b.logical_not(bt, None, set))?;
         let empty = e(tr.b.logical_and(bt, None, inr, empty))?;
         let empty = e(tr.b.logical_and(bt, None, empty, act))?;
-        tr.guarded(empty, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_TABLE_ENTRY, z, raw))?;
+        tr.guarded(empty, &mut |tr| emit_ring_hole(tr, super::ring::CODE_IMAGE_TABLE_ENTRY, z, raw))?;
     }
     if let Some((probe, bits, sites)) = &mut tr.table_probe_address {
         let (probe, bits) = (*probe, *bits);
@@ -6002,6 +6530,13 @@ fn table_slot_class<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32, r: 
     Ok((slot, class))
 }
 
+/// Validate and adopt both operands of a refusal before emitting its call.
+fn ring_hole<H: EmissionHook>(tr: &mut T<'_, H>) -> R<(Word, [Word; 4])> {
+    let (seq, queue, ring, gate) = decisions::ring_values(&mut tr.emission, None, tr.ring_vals).ok_or("the refusal ring's push constants were not read")?;
+    let f = decisions::ring_function(&mut tr.emission, None, tr.ring_fn).ok_or("a refusal's call without the module's refusal function")?;
+    Ok((f, [seq, queue, ring, gate]))
+}
+
 /// Names a refusal in the GPU refusal ring (`super::ring`) once for each distinct refusal of a command, not once for each lane that hit it: a
 /// call of the module's one refusal function (`ring_name_function`, defined once before the program's own function and called by every
 /// site, so a program with many sites does not carry the gate once for each; the driver compiles it once). The call carries the command's
@@ -6009,9 +6544,8 @@ fn table_slot_class<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32, r: 
 /// `ring_load_push`), the code, and the site's two values: `addr` the lane's own address and `extra` the key (the entry, the resource, the
 /// layer count; for an out-of-range index `addr` is the key). A site costs a call and its argument words; a lane that names nothing costs
 /// nothing.
-fn ring_hole<H: EmissionHook>(tr: &mut T<'_, H>, code: u32, addr: Word, extra: Word) -> R<()> {
-    let (seq, queue, ring, gate) = decisions::ring_values(&mut tr.emission, None, tr.ring_vals).ok_or("the refusal ring's push constants were not read")?;
-    let f = decisions::ring_function(&mut tr.emission, None, tr.ring_fn).ok_or("a refusal's call without the module's refusal function")?;
+fn emit_ring_hole<H: EmissionHook>(tr: &mut T<'_, H>, code: u32, addr: Word, extra: Word) -> R<()> {
+    let (f, [seq, queue, ring, gate]) = ring_hole(tr)?;
     let code = tr.u(code);
     let void = tr.t.void;
     e(tr.b.function_call(void, None, f, [seq, queue, ring, gate, code, addr, extra]))?;
@@ -6022,7 +6556,7 @@ fn ring_hole<H: EmissionHook>(tr: &mut T<'_, H>, code: u32, addr: Word, extra: W
 /// offset, the key the plan's resource `r`.
 fn ring_hole_res<H: EmissionHook>(tr: &mut T<'_, H>, code: u32, addr: Word, r: usize) -> R<()> {
     let rc = tr.u(r as u32);
-    ring_hole(tr, code, addr, rc)
+    emit_ring_hole(tr, code, addr, rc)
 }
 
 /// Reads the push constants the refusal ring's sites share, once, in the function's entry block (which dominates every site): the command's
@@ -7879,15 +8413,23 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             }
         }
         ExportTarget::Depth => mrtz(tr, ins, &vals, act)?,
-        ExportTarget::NoData => {} // null; NGG primitive export
+        // null; NGG primitive export (the mesh form takes the primitive's indices and its null flag)
+        ExportTarget::NoData => {
+            if tgt == 20 && matches!(tr.spec.stage, Stage::MeshGs(_)) {
+                super::meshgs::primitive_export(tr, vals[0])?;
+            }
+        }
         ExportTarget::Position => {
             let var = match tr.out_pos {
                 Some(v) => v,
                 None => {
                     let v = tr.output(tr.t.v4f, Some(BuiltIn::Position), None);
                     // Passes that test depth EQUAL against a prepass need
-                    // bit-identical positions from separately built pipelines.
-                    tr.b.decorate(v, spirv::Decoration::Invariant, []);
+                    // bit-identical positions from separately built pipelines
+                    // (the mesh form's block member carries the decoration).
+                    if !matches!(tr.spec.stage, Stage::MeshGs(_)) {
+                        tr.b.decorate(v, spirv::Decoration::Invariant, []);
+                    }
                     tr.out_pos = Some(v);
                     v
                 }

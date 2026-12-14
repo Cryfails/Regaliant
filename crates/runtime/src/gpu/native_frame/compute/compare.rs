@@ -94,8 +94,15 @@ pub(super) fn unsupported(slots: &ComputeSlots, res: usize, pairs: &[(usize, usi
         Some(name) => return Some(name),
         None => {}
     }
-    if !paired && rows.any(is_compare_row) {
-        return Some(SLOT);
+    for row in rows {
+        if !paired && is_compare_row(row) {
+            return Some(SLOT);
+        }
+        // A stray alternate cannot turn a fixed declaration into a pair. Paired
+        // programs validate both rows against the actual declarations in run().
+        if row.unsupported == Some("image_alt") && first.spec != super::RUNTIME_IMAGE {
+            return Some("image_alt");
+        }
     }
     None
 }
@@ -257,6 +264,111 @@ pub(super) fn pair_row_shift(compare: bool, table: bool) -> usize {
     }
 }
 
+fn probe_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("DS_LIVE_COMPARE_PROBE").as_deref() == Ok("1"))
+}
+
+// The live wrapper forwards synchronously, unless maps are waiting. Capture only the first
+// failed store predicate, and print it after the image lock has been released. Never recheck
+// gpu_written or other changing state to infer why the call returned None.
+thread_local! {
+    static SNAPSHOT_REASON: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+}
+
+pub(in crate::gpu::native_frame) fn snapshot_blocked(reason: impl FnOnce() -> String) {
+    if let Some(current) = SNAPSHOT_REASON.take() {
+        SNAPSHOT_REASON.set(Some(if current.is_empty() { reason() } else { current }));
+    }
+}
+
+pub(super) fn with_snapshot_reason<T>(call: impl FnOnce() -> T) -> (T, String) {
+    let previous = SNAPSHOT_REASON.replace(Some(String::new()));
+    let result = call();
+    (result, SNAPSHOT_REASON.replace(previous).unwrap_or_default())
+}
+
+/// Do not freeze a resource while this dispatch could write the same bytes.
+/// Keep the first conflicting resource and its range or the original span error.
+pub(super) fn snapshot_conflict(
+    bound: &[Bound], images: &dyn ImageStore, range: GuestRange,
+) -> Option<(usize, &'static str, Result<GuestRange, &'static str>)> {
+    bound.iter().find_map(|b| {
+        let (res, kind, span) = match b {
+            Bound::Buffer { res, written: true, placed, .. } => (*res, "buffer", Ok(placed.range)),
+            Bound::Image { res, written: true, words, .. } | Bound::Mips { res, words, .. } =>
+                (*res, "image", super::super::images::texture_write_span(images, words)),
+            _ => return None,
+        };
+        span.map_or(true, |other| super::super::guest::overlaps(range, other)).then_some((res, kind, span))
+    })
+}
+
+/// Resolve only direct read-only comparison bindings that the device cannot sample in color.
+/// The normal view proof still validates the resulting view, sampler row, type and component.
+pub(super) fn prepare_snapshots(
+    pairs: &[(usize, usize)], slots: &ComputeSlots, bound: &mut [Bound], images: &mut dyn ImageStore, io: &mut super::super::issue::seam::Io<'_>,
+    mut live: Option<(&At, u64, Option<&mut super::pair_trace::Dispatch>)>,
+) -> Result<Vec<vk::ImageView>, Why> {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static LEFT: AtomicU32 = AtomicU32::new(16);
+    // Copies that worked have a budget of their own: the first 16 live attempts were all copies and used up the lines a later refused gate needs.
+    static COPIED_LEFT: AtomicU32 = AtomicU32::new(4);
+    let mut private = Vec::new();
+    for &(img, smp) in pairs {
+        if !has_compare_row(slots, smp) { continue; }
+        let Some(i) = bound.iter().position(|b| matches!(b, Bound::Image { res, written: false, .. } if *res == img)) else { continue };
+        let Bound::Image { surface, words, .. } = &bound[i] else { continue };
+        if surface.is_null() || surface.aspect != vk::ImageAspectFlags::COLOR || surface.format != vk::Format::R16_UNORM
+            || words[3] & 7 != 4 || images.depth_compare_format(surface.format)
+        {
+            continue;
+        }
+        let probe = live.as_ref().filter(|_| probe_enabled());
+        let report = |copied: bool, detail: std::fmt::Arguments<'_>| {
+            if let Some((at, program, _)) = probe
+                && (if copied { &COPIED_LEFT } else { &LEFT }).fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok()
+            {
+                crate::info!("NFRAME LIVE compare_snapshot {} cs={program:016x} base={:#x} img={img} smp={smp} {detail}",
+                    cmd_name(at.cmd()), surface.base);
+            }
+        };
+        let range = match super::super::images::texture_span(images, words, false) {
+            Ok(range) => range,
+            Err(why) => {
+                report(false, format_args!("gate=texture_span reason={why}"));
+                continue;
+            }
+        };
+        if let Some((res, kind, span)) = snapshot_conflict(bound, images, range) {
+            report(false, format_args!("gate=dispatch_write src={range:x?} writer={res} kind={kind} span={span:x?}"));
+            continue;
+        }
+        let mut take = || images.compare_snapshot(io, words, *surface);
+        let result = if probe.is_some() {
+            let (result, reason) = with_snapshot_reason(take);
+            match &result {
+                Ok(None) if reason.is_empty() => report(false, format_args!("gate=live_wrapper src={range:x?}")),
+                Ok(None) => report(false, format_args!("gate={reason} src={range:x?}")),
+                Ok(Some(copy)) => report(true, format_args!("gate=copy_recorded dst={:?} size={}x{}", copy.format, copy.extent.width, copy.extent.height)),
+                Err(why) => report(false, format_args!("gate=copy_error reason={why}")),
+            }
+            result
+        } else {
+            take()
+        };
+        let Some(copy) = result.map_err(|why| Why::at(why, surface.base))? else { continue };
+        if let Some(trace) = live.as_mut().and_then(|(_, _, trace)| trace.as_deref_mut()) {
+            trace.compare_snapshot(img, surface, &copy);
+        }
+        if let Bound::Image { surface, .. } = &mut bound[i] {
+            *surface = copy;
+            private.push(copy.view);
+        }
+    }
+    Ok(private)
+}
+
 /// The checks of one view a depth comparison reads (`draw.rs`, the compare pair checks of the draw): the T# type, the format
 /// feature of the view's format (`depth_compare_format`: the device's own answer for `SAMPLED_IMAGE_DEPTH_COMPARISON`), the DST_SEL.
 pub(super) fn check_view(t: &[u32; 8], surface: &Surface, images: &mut dyn ImageStore) -> Result<(), &'static str> {
@@ -314,4 +426,49 @@ pub(super) fn check_views(pairs: &[(usize, usize)], slots: &ComputeSlots, bound:
         }
     }
     Ok(())
+}
+
+/// Observe only a refused live dispatch. Repeat the cached format check on same-base candidates in
+/// check_views order, since even two entries of the same table can share a base and differ in format.
+#[cold]
+pub(super) fn probe_color(
+    why: &Why, at: &At, program: u64, pairs: &[(usize, usize)], slots: &ComputeSlots, bound: &[Bound], images: &mut dyn ImageStore,
+    run_all: bool, unrun_read: Option<(&'static str, u64, Option<u32>, Option<super::super::issue::seam::Span>)>,
+) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static LEFT: AtomicU32 = AtomicU32::new(16);
+    if !probe_enabled()
+        || LEFT.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_err()
+    {
+        return;
+    }
+    if let Some(detail) = color_detail(why, pairs, slots, bound, images) {
+        crate::info!("NFRAME LIVE compare_probe {} cs={program:016x} {detail} run_all={run_all} unrun_read={unrun_read:x?}", cmd_name(at.cmd()));
+    }
+}
+
+pub(super) fn color_detail(
+    why: &Why, pairs: &[(usize, usize)], slots: &ComputeSlots, bound: &[Bound], images: &mut dyn ImageStore,
+) -> Option<String> {
+    let base = why.addr?;
+    for &(img, smp) in pairs {
+        if !has_compare_row(slots, smp) { continue; }
+        let mut describe = |entry: Option<u32>, words: &[u32; 8], surface: &Surface| {
+            if surface.base != base || check_view(words, surface, images) != Err(draw_refusal::COMPARE_ON_COLOR_FORMAT) {
+                return None;
+            }
+            let recorded = images.written(base).is_some_and(|s| s.image == surface.image);
+            Some(format!("base={base:#x} img={img} smp={smp} entry={entry:?} view={:?} aspect={:?} size={}x{} recorded={recorded} t={words:08x?}",
+                surface.format, surface.aspect, surface.extent.width, surface.extent.height))
+        };
+        for b in bound {
+            let detail = match b {
+                Bound::Image { res, surface, words, written: false, .. } if *res == img && !surface.is_null() => describe(None, words, surface),
+                Bound::Table { res, entries, .. } if *res == img => entries.iter().find_map(|(k, t, s)| describe(Some(*k), t, s)),
+                _ => None,
+            };
+            if detail.is_some() { return detail; }
+        }
+    }
+    None
 }

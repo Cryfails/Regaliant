@@ -84,7 +84,7 @@ fn run(mailbox: Arc<Mailbox>) {
         }
     };
     vk::present::TIMED.store(true, std::sync::atomic::Ordering::Relaxed);
-    while let Some(flip) = mailbox.take() {
+    while let Some(mut flip) = mailbox.take() {
         // A flip with no display size to show (blank, unsized, oversized) is named, counted and logged once per kind; nothing is presented
         // for it, so the last picture stays (D200). One relaxed add on this thread.
         if present::refuse_unshowable(&flip) {
@@ -93,18 +93,26 @@ fn run(mailbox: Arc<Mailbox>) {
         // L4: a flip the live engine copied the display buffer for shows that native image; a flip it made no picture for (nothing wrote the
         // display surface, `present_not_written`) shows the last native picture again; with no native picture yet, and without a live engine,
         // the flip is the hue clear as before.
-        let ok = match flip.ticket.or(state.last) {
+        let fresh = flip.ticket.is_some();
+        // What this flip will show, for the counts: its own picture, the last one again, or the hue clear (no game image).
+        let kind = if fresh {
+            livepresent::Shown::NewPicture
+        } else if state.last.is_some() {
+            livepresent::Shown::RepeatPicture
+        } else {
+            livepresent::Shown::HueClear
+        };
+        let ok = match flip.ticket.take().or(state.last.take()) {
             Some(t) => {
-                state.last = Some(t);
                 let shown = state.show(&t);
-                if flip.ticket.is_some() {
-                    if let Some(path) = livepresent::nshot_due() {
-                        match super::lr::shot::shot_image(&t, &path) {
-                            Ok(()) => crate::info!("native frame: nshot flip {} -> {}", flip.ordinal, path.display()),
-                            Err(e) => crate::error!("native frame: nshot flip {}: {e}", flip.ordinal),
-                        }
+                if fresh && let Some(path) = livepresent::nshot_due() {
+                    match super::lr::shot::shot_image(&t, &path) {
+                        Ok(()) => crate::info!("native frame: nshot flip {} -> {}", flip.ordinal, path.display()),
+                        Err(e) => crate::error!("native frame: nshot flip {}: {e}", flip.ordinal),
                     }
                 }
+                // Repeating this picture may queue another read, so keep its slot leased until a fresh ticket replaces it.
+                state.last = Some(t);
                 shown
             }
             None => match state.clear_and_present(&flip) {
@@ -120,6 +128,7 @@ fn run(mailbox: Arc<Mailbox>) {
         super::flipstats::blocked(super::flipstats::SITE_PRESENT_ACQUIRE, u64::from(acquire_us) * 1000);
         super::flipstats::blocked(super::flipstats::SITE_PRESENT_QUEUE, u64::from(present_us) * 1000);
         present::note_present(ok, PresentTimes { acquire_us, present_us }, Instant::now());
+        livepresent::note_shown(kind, ok);
     }
     vk::present::TIMED.store(false, std::sync::atomic::Ordering::Relaxed);
     state.destroy();
@@ -142,7 +151,7 @@ struct Clearer {
     /// Images replaced by a size change, with the present count after which no present still reads them.
     retired: Vec<(Target, u64)>,
     presents: u64,
-    /// The last native picture shown (L4).
+    /// The last native picture taken (L4), kept for the repeated-picture path.
     last: Option<Ticket>,
 }
 

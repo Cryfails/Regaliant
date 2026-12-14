@@ -37,6 +37,13 @@ unsafe fn wr64(a: u64, v: u64) {
     unsafe { std::ptr::write_volatile(a as *mut u64, v) }
 }
 
+/// The old core's per-command-buffer, per-shader and per-submit bookkeeping (native_pass seals, clip stamps, handover books,
+/// capture stamps, order attempts) runs only when the native frame is not selected (`DS_NATIVE_FRAME=1`): no old-core code
+/// runs beside a native frame (G448). The writers' output, the grow callback and the registered shader table stay as they are.
+pub(crate) fn old_core_active() -> bool {
+    !crate::gpu::native_frame::selected()
+}
+
 /// Reserves `n` dwords at the command buffer's upward cursor (calling the
 /// title's grow callback when needed) and returns their address, or 0.
 pub fn alloc_dw(buf: u64, n: u32) -> u64 {
@@ -67,10 +74,13 @@ fn alloc_dw_inner<const OBSERVE: bool>(buf: u64, n: u32) -> (u64, bool) {
             }
             let reserved = rd32(buf + cb::RESERVED_DW) as u64;
             grew = OBSERVE;
-            crate::gpu::native_pass::order::invalidate(buf);
-            let stamp_epoch = crate::gpu::native_pass::clip::stamp::epoch();
+            let old_core = old_core_active();
+            if old_core {
+                crate::gpu::native_pass::order::invalidate(buf);
+            }
+            let stamp_epoch = if old_core { crate::gpu::native_pass::clip::stamp::epoch() } else { 0 };
             if stamp_epoch != 0 { crate::gpu::native_pass::clip::stamp::invalidate(stamp_epoch, buf); }
-            let tracked = crate::gpu::native_pass::handover::invalidate_grow(buf);
+            let tracked = old_core && crate::gpu::native_pass::handover::invalidate_grow(buf);
             let ok = crate::hle::call_guest(callback, &[buf, n as u64 + reserved, rd64(buf + cb::USER_DATA)]) & 0xFF != 0;
             // A failed callback can still change storage.
             if tracked {
@@ -553,7 +563,9 @@ sysv! {
             return ERR_INVALID_SHADER_PROGRAM;
         }
         use crate::gpu::native_pass::direct::{capture as a7_capture, store_client, store::startup};
-        let capture_session = a7_capture::registration_capture();
+        // (The capture session, proof epoch and origin book are the old core's; the stage stamp store below is shared.)
+        let old_core = old_core_active();
+        let capture_session = if old_core { a7_capture::registration_capture() } else { None };
         let capture = capture_session == Some(true);
         let stage = *((h + TYPE) as *const u8);
         let stamp_store = startup::stamp_enabled();
@@ -573,7 +585,7 @@ sysv! {
             for i in 0..4 { relocate(ud + UD_SHARP + 8 * i); }
         }
         wr64(h + CODE, code);
-        let proof_epoch = crate::gpu::native_pass::shader_proof_epoch();
+        let proof_epoch = if old_core { crate::gpu::native_pass::shader_proof_epoch() } else { 0 };
         let mut programmed_addr = publish_obs::U;
         if let Some(lo_reg) = program_register(stage) {
             let regs = rd64(h + SH_REGS);
@@ -655,7 +667,9 @@ sysv! {
                         let order = OBS_SHADER_INSERT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                         (order, previous.map_or(0, |entry| entry.number))
                     });
-                    crate::gpu::native_pass::record_shader_origin(addr, h);
+                    if old_core {
+                        crate::gpu::native_pass::record_shader_origin(addr, h);
+                    }
                     if stamped {
                         SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     }

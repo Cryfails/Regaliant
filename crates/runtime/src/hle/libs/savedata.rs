@@ -537,6 +537,9 @@ sysv! {
         let _w = crate::gpu::track::host_write(buf as u64, size);
         let what = || format!("save data memory read [{offset:#x}+{size:#x}] into {:#x}", buf as u64);
         let _ = crate::mem::kernel_io(&what, buf as u64, size, true, || f.seek_read(&mut out[..], offset as u64));
+        // The zero fill above wrote the whole buffer before the read; `kernel_io` notes only the bytes the read returned. The held-copy table
+        // learns of the whole range now, after the last write to it (a copy stamped between the fill and here must not pass as fresh).
+        crate::gpu::native_frame::wwprobe::note_port_write(buf as u64, size);
         0
     }
     // ---- PS5: Mount3 {i32 user, pad, dir_name* @8, u64 blocks @16,

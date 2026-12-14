@@ -466,7 +466,7 @@ pub fn read_archive_into(path: &str, a: &Archive, node: u32, buf: &mut [u8], off
     let base = buf.as_ptr() as u64;
     let len = buf.len() as u64;
     let _w = crate::gpu::track::host_write(base, len);
-    crate::gpu::exec::trace_writes(|| format!("archive read of '{path}' [{off:#x}]"), base, len);
+    crate::gpu::track::trace_host_write(|| format!("archive read of '{path}' [{off:#x}]"), base, len);
     let what = || format!("read of '{path}' [{off:#x}] into {base:#x} (archive)");
     let r = crate::mem::kernel_io(&what, base, len, true, || a.read_at(node, off, &mut *buf));
     if let Err(e) = &r {
@@ -539,7 +539,7 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
             let t0 = std::time::Instant::now();
             // The kernel writes the buffer: write-tracked pages cannot fault.
             let _w = crate::gpu::track::host_write(buf.as_ptr() as u64, buf.len() as u64);
-            crate::gpu::exec::trace_writes(|| format!("file read (fd {fd}) [{off:#x}]"), buf.as_ptr() as u64, buf.len() as u64);
+            crate::gpu::track::trace_host_write(|| format!("file read (fd {fd}) [{off:#x}]"), buf.as_ptr() as u64, buf.len() as u64);
             let mut done = 0;
             let base = buf.as_ptr() as u64;
             while done < buf.len() {

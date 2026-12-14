@@ -949,7 +949,7 @@ fn decide_check_indirect_writer<P: EvaluationPolicy>(
     unrun: &super::super::issue::seam::UnrunBook<'_>,
     range: GuestRange,
 ) -> bool {
-    if unrun.covers(range) {
+    if unrun.covers_indirect(range) {
         rdna::decide!(
             P,
             evaluation,

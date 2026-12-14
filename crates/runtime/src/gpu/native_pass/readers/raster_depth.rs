@@ -464,6 +464,9 @@ const STACK: [&str; 8] = [
     "dynamic.state.depth_stencil.stack7",
 ];
 const REFERENCE: &str = "dynamic.state.stencil.reference";
+/// The same references under face-free names: `Readers::field` finds only fields with no slot or face.
+const REFERENCE_FRONT: &str = "dynamic.state.stencil.reference.front";
+const REFERENCE_BACK: &str = "dynamic.state.stencil.reference.back";
 const ASPECTS: &str = "dynamic.state.depth_stencil.aspects";
 
 const fn field(name: &'static str, face: Option<Face>, next_rva: u32) -> Field {
@@ -493,6 +496,8 @@ pub(super) static FIELDS: &[Field] = &[
     field(STACK[7], None, 0x90245b),
     field(REFERENCE, Some(Face::Front), 0x911ab0),
     field(REFERENCE, Some(Face::Back), 0x911ab0),
+    field(REFERENCE_FRONT, None, 0x911ab0),
+    field(REFERENCE_BACK, None, 0x911ab0),
     field(ASPECTS, None, 0x912080),
     field(POLYGON_MODE, None, 0x902350),
     field(DEPTH_BOUNDS, None, 0x902450),
@@ -534,9 +539,10 @@ fn leaf(field: &Field, state: Option<&State>) -> FieldState<Value> {
         return read(Err(ASPECTS_OWNER), field);
     }
     let Some(state) = state else { return FieldState::Unseen };
-    if name == REFERENCE {
+    if [REFERENCE, REFERENCE_FRONT, REFERENCE_BACK].contains(&name) {
+        let back = name == REFERENCE_BACK || (name == REFERENCE && field.face == Some(Face::Back));
         return state.refs.map_or(FieldState::Unseen, |refs| {
-            let value = if field.face == Some(Face::Back) { refs.back } else { refs.front };
+            let value = if back { refs.back } else { refs.front };
             FieldState::Read(Value::U32(u32::from(value)))
         });
     }
@@ -561,6 +567,65 @@ fn raster_value(name: &str, raster: Raster) -> Joined<Value> {
         CULL => raster.recipe.map(|ctor| Value::U32(ctor.cull)),
         _ => raster.recipe.map(|ctor| Value::Bool(ctor.scene)),
     }
+}
+
+// ------------------------------------------------------- typed raw state
+
+/// The `+90245b` arguments a depth/stencil preset was built from, exactly as the title passed them
+/// (`EDX, ECX, R8D, R9D`, then the eight stack words, the seventh its byte). They have no decoded
+/// depth or stencil meaning yet, so they are carried as words and never as Vulkan state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct DepthStencilWords {
+    pub(in crate::gpu::native_pass) select: [u32; 4],
+    pub(in crate::gpu::native_pass) stack: [u32; 8],
+}
+
+type Lookup<'a> = &'a mut dyn FnMut(&'static str) -> Result<Value, TraceId>;
+
+fn word_of(value: Lookup<'_>, name: &'static str, unconverted: TraceId) -> Result<u32, TraceId> {
+    match value(name)? {
+        Value::U32(word) => Ok(word),
+        _ => Err(unconverted),
+    }
+}
+
+/// The constructor words from the members' agreed values. `value` is the caller's agreed lookup
+/// under the members' receipt; the first word that does not read keeps its trace, and a value of
+/// another form is `unconverted`.
+#[allow(dead_code)] // Taken by direct/members/state.rs when the lead wires the depth state.
+pub(in crate::gpu::native_pass) fn depth_stencil_words(
+    mut value: impl FnMut(&'static str) -> Result<Value, TraceId>, unconverted: TraceId,
+) -> Result<DepthStencilWords, TraceId> {
+    let mut words = DepthStencilWords { select: [0; 4], stack: [0; 8] };
+    for (out, name) in words.select.iter_mut().zip(SELECT).chain(words.stack.iter_mut().zip(STACK)) {
+        *out = word_of(&mut value, name, unconverted)?;
+    }
+    Ok(words)
+}
+
+/// The front and back stencil references the encoder last applied (`+911ab0` `DL`, or the
+/// `+a579f0` override), from their face-free fields.
+#[allow(dead_code)] // Taken by direct/members/state.rs when the lead wires the stencil state.
+pub(in crate::gpu::native_pass) fn stencil_references(
+    mut value: impl FnMut(&'static str) -> Result<Value, TraceId>, unconverted: TraceId,
+) -> Result<[u8; 2], TraceId> {
+    let mut reference = |name| word_of(&mut value, name, unconverted)
+        .and_then(|word| u8::try_from(word).map_err(|_| unconverted));
+    Ok([reference(REFERENCE_FRONT)?, reference(REFERENCE_BACK)?])
+}
+
+/// The two float words the raster setter read at preset `+8/+0xc`, sign kept. Which is the
+/// constant and which the slope is not decoded, and the title passes no clamp, so they never
+/// stand in for the record's three bias words.
+#[allow(dead_code)] // Taken by direct/members/state.rs when the lead wires the depth bias.
+pub(in crate::gpu::native_pass) fn depth_bias_floats(
+    mut value: impl FnMut(&'static str) -> Result<Value, TraceId>, unconverted: TraceId,
+) -> Result<[u32; 2], TraceId> {
+    let mut float = |name| match value(name)? {
+        Value::FloatBits(bits) => Ok(bits),
+        _ => Err(unconverted),
+    };
+    Ok([float(BIAS0)?, float(BIAS1)?])
 }
 
 #[cfg(test)]
@@ -753,5 +818,50 @@ mod tests {
         for (i, a) in FIELDS.iter().enumerate() {
             assert!(FIELDS[i + 1..].iter().all(|b| a.name != b.name || a.face != b.face), "{}", a.name);
         }
+    }
+
+    const UNCONVERTED: TraceId = TraceId { reason: "reader_value_unconverted", next_rva: 0 };
+    const UNSEEN: TraceId = TraceId { reason: "test_unseen", next_rva: 0 };
+
+    fn values(state: Option<&State>) -> impl Fn(&'static str) -> Result<Value, TraceId> + '_ {
+        move |name| match read_of(name, None, state) {
+            FieldState::Read(value) => Ok(value),
+            FieldState::Unreadable(trace) => Err(trace),
+            _ => Err(UNSEEN),
+        }
+    }
+
+    #[test]
+    fn typed_raw_state_carries_the_exact_title_words_and_face_free_references() {
+        let ctor = DepthCtor { select: [0x9, 0x2, 0x0, 0x7], stack: [1, 0, 3, 0xff, 2, 8, 0x7f, 0] };
+        let mut state = State::default();
+        depth_applied(&mut state, Ok(ctor), 0x40);
+        raster_applied(&mut state, [bits(-1.5), bits(2.0)], Err(NOT_SEEN));
+        assert_eq!(depth_stencil_words(values(Some(&state)), UNCONVERTED),
+            Ok(DepthStencilWords { select: ctor.select, stack: ctor.stack }));
+        assert_eq!(stencil_references(values(Some(&state)), UNCONVERTED), Ok([0x40, 0x40]));
+        // The floats read beside an unjoined recipe, sign kept.
+        assert_eq!(depth_bias_floats(values(Some(&state)), UNCONVERTED), Ok([bits(-1.5), bits(2.0)]));
+        reference_overridden(&mut state, 0x43);
+        assert_eq!(read_of(REFERENCE_FRONT, None, Some(&state)), FieldState::Read(Value::U32(0x43)));
+        assert_eq!(read_of(REFERENCE_BACK, None, Some(&state)), read_of(REFERENCE, Some(Face::Back), Some(&state)));
+        assert_eq!(stencil_references(values(Some(&state)), UNCONVERTED), Ok([0x43, 0x43]));
+    }
+
+    #[test]
+    fn typed_raw_state_keeps_each_refusal_and_never_converts_another_form() {
+        let mut copied = State::default();
+        depth_applied(&mut copied, Err(OUTPUT_COPIED), 0x40);
+        assert_eq!(depth_stencil_words(values(Some(&copied)), UNCONVERTED),
+            Err(TraceId { reason: OUTPUT_COPIED, next_rva: 0x90245b }));
+        // No raster setter yet: unseen, never zero floats.
+        assert_eq!(depth_bias_floats(values(Some(&copied)), UNCONVERTED), Err(UNSEEN));
+        assert_eq!(stencil_references(values(None), UNCONVERTED), Err(UNSEEN));
+        let float = |_: &'static str| Ok(Value::FloatBits(1));
+        assert_eq!(depth_stencil_words(float, UNCONVERTED), Err(UNCONVERTED));
+        let wide = |_: &'static str| Ok(Value::U32(0x100));
+        assert_eq!(stencil_references(wide, UNCONVERTED), Err(UNCONVERTED));
+        let word = |_: &'static str| Ok(Value::U32(1));
+        assert_eq!(depth_bias_floats(word, UNCONVERTED), Err(UNCONVERTED));
     }
 }

@@ -1320,6 +1320,25 @@ mod tests {
         assert_eq!(value(&ps, op::DRAW_INDIRECT_MULTI, "SOURCE_SELECT", 2), 1);
     }
 
+    /// DISPATCH_INDIRECT: the compute-queue form is [address lo, address hi, initiator] and the graphics-ring form [offset, initiator]
+    /// (`reader.rs` `decide_dispatch_packet`). The initiator is the last dword; reading index 1 of the compute form returned the address's high half
+    /// (0x10 for a 0x10_xxxx_xxxx address) and made 2,916 packets of the r10b scan look like dispatches with COMPUTE_SHADER_EN clear.
+    #[test]
+    fn indirect_dispatch_initiator_is_the_last_dword_of_each_form() {
+        let mut compute = PacketScan::default();
+        compute.scan_buffer(&[hdr(op::DISPATCH_INDIRECT, 3), 0x0210_0D04, 0x10, 0x41]);
+        assert_eq!(value(&compute, op::DISPATCH_INDIRECT, "dispatch_initiator", 0x41), 1);
+        assert_eq!(value(&compute, op::DISPATCH_INDIRECT, "dispatch_initiator", 0x10), 0, "the address high word is not the initiator");
+        assert_eq!(value(&compute, op::DISPATCH_INDIRECT, "initiator_bit0", 1), 1);
+        assert_eq!(value(&compute, op::DISPATCH_INDIRECT, "initiator_bit4", 1), 0);
+        assert_eq!(value(&compute, op::DISPATCH_INDIRECT, "initiator_bit6", 1), 1);
+        let mut graphics = PacketScan::default();
+        graphics.scan_buffer(&[hdr(op::DISPATCH_INDIRECT, 2), 16, 0x41 | 1 << 5]);
+        assert_eq!(value(&graphics, op::DISPATCH_INDIRECT, "dispatch_initiator", 0x61), 1);
+        assert_eq!(value(&graphics, op::DISPATCH_INDIRECT, "dispatch_initiator", 16), 0, "the offset is not the initiator");
+        assert_eq!(value(&graphics, op::DISPATCH_INDIRECT, "initiator_bit5", 1), 1);
+    }
+
     /// One real frame, only when `DS_CMDSCAN_SAVE` names a save: `DS_CMDSCAN_FRAME` (default 0), `DS_CMDSCAN_OUT` the raw text file.
     /// Ignored by default: it maps the frame's blocks into this process (up to 2 GB) and takes minutes.
     #[test]

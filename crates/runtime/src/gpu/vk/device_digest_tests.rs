@@ -95,7 +95,9 @@ fn every_structure(with: impl FnOnce(&mut vk::DeviceCreateInfo<'_>, Vec<i32>)) {
     let mut m8 = maintenance8::Features::new(true);
     let mut pb_feat = pbin::Features { s_type: pbin::ST_FEATURES, p_next: std::ptr::null_mut(), pipeline_binaries: 1 };
     let mut pb_cache = pbin::CacheControl { s_type: pbin::ST_CACHE_CONTROL, p_next: std::ptr::null(), disable_internal_cache: 1 };
-    let mut enabled = direct::Enable::from_report(|_| true, &core_all_on(), &limits(), direct::Report::all_on()).expect("a device that offers shader objects");
+    let mut report = direct::Report::all_on();
+    report.mesh = crate::gpu::offer_mesh::MeshOffer::everything();
+    let mut enabled = direct::Enable::from_report(|_| true, &core_all_on(), &limits(), report).expect("a device that offers shader objects");
     let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&[1.0])];
     let core = core_all_on();
     let dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_features(&core);
@@ -138,8 +140,16 @@ fn device_digest_states_every_structure_device_creation_chains() {
     every_structure(|dci, t| {
         // 3 core versions, mutable descriptor, robustness2, present id and wait, barycentric, maximal reconvergence and uniform control flow,
         // early/late fragment tests, pixel interlock, fault, min lod, sliced view of 3D, local read, non-seamless cube map, border colour swizzle, custom border colour, executable properties, maintenance5 (21 with the two
-        // pipeline binaries structures) and the 13 of the shader-object device (with the line rasterization features). A structure added to device creation changes this number.
-        assert_eq!(t.len(), 3 + 1 + 1 + 2 + 1 + 2 + 2 + 9 + 1 + 2 + 13, "chain: {t:?}");
+        // pipeline binaries structures) and the 19 of the shader-object device. The latter include the line rasterization, 8-bit index and mesh features,
+        // fragment shading rate, and the three structures of the attachment feedback loop (`Report::all_on` offers the GENERAL route).
+        assert_eq!(t.len(), 3 + 1 + 1 + 2 + 1 + 2 + 2 + 9 + 1 + 2 + 19, "chain: {t:?}");
+        assert!(t.contains(&vk::PhysicalDeviceMeshShaderFeaturesEXT::STRUCTURE_TYPE.as_raw()));
+        assert!(t.contains(&vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::STRUCTURE_TYPE.as_raw()));
+        assert!(t.contains(&vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT::STRUCTURE_TYPE.as_raw()));
+        assert!(t.contains(&<direct::UnifiedImageLayoutsFeatures as TaggedStructure>::STRUCTURE_TYPE.as_raw()));
+        assert!(t.contains(&vk::PhysicalDeviceIndexTypeUint8FeaturesKHR::STRUCTURE_TYPE.as_raw()));
+        // The fragment shading rate features (covdbz4: pipeline and attachment rates) are stated in the digest with a size.
+        assert!(t.contains(&vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::STRUCTURE_TYPE.as_raw()));
         // The two structures this piece found unsized: the list restart and depth bias control features.
         assert!(t.contains(&vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::STRUCTURE_TYPE.as_raw()));
         assert!(t.contains(&vk::PhysicalDeviceDepthBiasControlFeaturesEXT::STRUCTURE_TYPE.as_raw()));

@@ -1,9 +1,14 @@
 //! Lane L2W turn 2: the viewport the spot and cascade pass family sets, as a WITNESS EXPECTATION
 //! only (planner decision 20.3). Nothing consumes it as a source. The old core draws everything.
+//! `typed_viewport` and `typed_scissor` convert the view reader's own values for the native record
+//! and refuse until every input, the helper's Y scale and the final scissor included, is observed.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use ash::vk;
+
+use super::game::TraceId;
+use super::readers::Value;
 
 /// The traced constants of the spot and cascade pass viewport call.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -79,6 +84,105 @@ const fn bias_clamp_reset_value() -> u32 {
         i += 1;
     }
     panic!("agc_defaults has no PA_SU_POLY_OFFSET_CLAMP entry");
+}
+
+const SETTER: u32 = 0x911e70;
+const HELPER: u32 = 0x1d1f480;
+const CORNER_RANGE: TraceId = TraceId { reason: "viewport_corner_out_of_range", next_rva: SETTER };
+const VIEWPORT_EMPTY: TraceId = TraceId { reason: "viewport_corners_empty", next_rva: SETTER };
+const Y_SCALE_MISMATCH: TraceId = TraceId { reason: "viewport_y_scale_not_half_height", next_rva: HELPER };
+const DEPTH_OUTSIDE_UNIT: TraceId = TraceId { reason: "viewport_depth_outside_unit", next_rva: SETTER };
+const DEPTH_INEXACT: TraceId = TraceId { reason: "viewport_depth_range_inexact", next_rva: SETTER };
+const SCISSOR_INVERTED: TraceId = TraceId { reason: "scissor_edges_inverted", next_rva: SETTER };
+const SCISSOR_RANGE: TraceId = TraceId { reason: "scissor_edge_out_of_range", next_rva: SETTER };
+
+/// The view reader's names (`readers/view_clear.rs`), in the order their refusal is reported.
+pub(super) const VIEWPORT_CORNERS: [&str; 4] = [
+    "dynamic.state.viewport.x0", "dynamic.state.viewport.y0",
+    "dynamic.state.viewport.x1", "dynamic.state.viewport.y1",
+];
+pub(super) const VIEWPORT_Z: [&str; 2] = ["dynamic.state.viewport.z_scale", "dynamic.state.viewport.z_offset"];
+pub(super) const VIEWPORT_ORIENTATION: &str = "dynamic.state.viewport.orientation";
+pub(super) const SCISSOR_FINAL: &str = "dynamic.state.draw_rect";
+pub(super) const SCISSOR_EDGES: [&str; 4] = [
+    "dynamic.state.scissor.x0", "dynamic.state.scissor.y0",
+    "dynamic.state.scissor.x1", "dynamic.state.scissor.y1",
+];
+
+/// The title's viewport as the record's six words: x, y, width, height, min and max depth (f32 bits).
+///
+/// `+911e70` stores the corners and the Z scale and offset; `+1d1f480` forms the console transform
+/// `x = xo + xs * ndc`, `y = yo + ys * ndc`, `z = zo + zs * ndc`, with `xs`, `xo` and `yo` from the
+/// corners (TRACE-VIEWPORT section 1) and a signed `ys` that only its output shows. A Vulkan
+/// viewport applies the same transform with `x = xo - xs`, `w = 2 * xs`, `y = yo - ys`, `h = 2 * ys`
+/// (a negative `ys` is a negative height, Vulkan 1.1), `min = zo` and `max = zo + zs`.
+///
+/// `y_scale` is the helper's own word. Its magnitude must be exactly half the corner height; no sign
+/// is taken from anywhere else. Depths outside [0, 1], or a scale `max - min` does not give back,
+/// are refused, never clamped.
+pub(super) fn title_viewport(corners: [i32; 4], z: [u32; 2], y_scale: u32) -> Result<[u32; 6], TraceId> {
+    let [x0, y0, x1, y1] = corners;
+    if !corners.iter().all(|&v| (0..=MAX_EXTENT as i32).contains(&v)) { return Err(CORNER_RANGE); }
+    if x1 <= x0 || y1 <= y0 { return Err(VIEWPORT_EMPTY); }
+    let (w, h) = ((x1 - x0) as f32, (y1 - y0) as f32);
+    let ys = f32::from_bits(y_scale);
+    // NaN compares unequal and is refused here too.
+    if ys.abs() != h / 2.0 { return Err(Y_SCALE_MISMATCH); }
+    let (zs, zo) = (f32::from_bits(z[0]), f32::from_bits(z[1]));
+    let max = zo + zs;
+    let unit = |depth: f32| (0.0..=1.0).contains(&depth);
+    if !unit(zo) || !unit(max) { return Err(DEPTH_OUTSIDE_UNIT); }
+    if max - zo != zs { return Err(DEPTH_INEXACT); }
+    let yo = y0 as f32 + h / 2.0;
+    Ok([x0 as f32, yo - ys, w, 2.0 * ys, zo, max].map(f32::to_bits))
+}
+
+/// `title_viewport` from the members' agreed reader values. `value` is the caller's agreed lookup
+/// under the members' receipt; a refusal keeps the first blocking input's trace, and a value of
+/// another form is `unconverted`. The orientation must read as the helper's Y scale float bits.
+#[allow(dead_code)] // Taken by direct/members/state.rs when the lead wires the viewport.
+pub(super) fn typed_viewport(
+    mut value: impl FnMut(&'static str) -> Result<Value, TraceId>, unconverted: TraceId,
+) -> Result<[u32; 6], TraceId> {
+    let mut corners = [0; 4];
+    for (out, name) in corners.iter_mut().zip(VIEWPORT_CORNERS) {
+        let Value::I32(corner) = value(name)? else { return Err(unconverted) };
+        *out = corner;
+    }
+    let mut z = [0; 2];
+    for (out, name) in z.iter_mut().zip(VIEWPORT_Z) {
+        let Value::FloatBits(word) = value(name)? else { return Err(unconverted) };
+        *out = word;
+    }
+    let Value::FloatBits(y_scale) = value(VIEWPORT_ORIENTATION)? else { return Err(unconverted) };
+    title_viewport(corners, z, y_scale)
+}
+
+/// The local scissor (x0, y0, x1, y1, high edges exclusive) as a Vulkan rectangle.
+pub(super) fn scissor_rect(edges: [u32; 4]) -> Result<vk::Rect2D, TraceId> {
+    let [x0, y0, x1, y1] = edges;
+    if x1 < x0 || y1 < y0 { return Err(SCISSOR_INVERTED); }
+    if x1 > i32::MAX as u32 || y1 > i32::MAX as u32 { return Err(SCISSOR_RANGE); }
+    Ok(vk::Rect2D {
+        offset: vk::Offset2D { x: x0 as i32, y: y0 as i32 },
+        extent: vk::Extent2D { width: x1 - x0, height: y1 - y0 },
+    })
+}
+
+/// The walk's scissor. Only a final rectangle counts: `dynamic.state.draw_rect` must read
+/// `Bool(true)`, the view reader's proof that the local scissor is the intersection of every
+/// scissor at the draw. Until it does, its own refusal is returned and the edges are not taken.
+#[allow(dead_code)] // Taken by direct/members/state.rs when the lead wires the scissor.
+pub(super) fn typed_scissor(
+    mut value: impl FnMut(&'static str) -> Result<Value, TraceId>, unconverted: TraceId,
+) -> Result<vk::Rect2D, TraceId> {
+    let Value::Bool(true) = value(SCISSOR_FINAL)? else { return Err(unconverted) };
+    let mut edges = [0; 4];
+    for (out, name) in edges.iter_mut().zip(SCISSOR_EDGES) {
+        let Value::U32(edge) = value(name)? else { return Err(unconverted) };
+        *out = edge;
+    }
+    scissor_rect(edges)
 }
 
 pub(super) const EXPECTATION_NOTE: &str = "viewport_from_pass_witness_expectation_only";
@@ -221,6 +325,71 @@ mod tests {
         let mut text = String::new();
         rows.render(&mut text, "T");
         assert!(text.contains("viewport_console_differs=1 console_walks=2 console_unread=1 first_differs_xs=0 first_differs_xo=0 first_differs_ys=0 first_differs_yo=0 first_differs_zs=1 first_differs_zo=0"), "{text}");
+    }
+
+    const UNCONVERTED: TraceId = TraceId { reason: "reader_value_unconverted", next_rva: 0 };
+    const UNOBSERVED: TraceId = TraceId { reason: "viewport_helper_output_unobserved", next_rva: HELPER };
+
+    fn lookup<'a>(rows: &'a [(&'static str, Result<Value, TraceId>)]) -> impl FnMut(&'static str) -> Result<Value, TraceId> + 'a {
+        move |name| rows.iter().find(|(n, _)| *n == name).map_or(Err(UNCONVERTED), |(_, v)| *v)
+    }
+
+    fn viewport_rows(corners: [i32; 4], z: [f32; 2], y_scale: Result<Value, TraceId>) -> Vec<(&'static str, Result<Value, TraceId>)> {
+        let mut rows: Vec<_> = VIEWPORT_CORNERS.into_iter().zip(corners).map(|(n, c)| (n, Ok(Value::I32(c)))).collect();
+        rows.extend(VIEWPORT_Z.into_iter().zip(z).map(|(n, v)| (n, Ok(Value::FloatBits(v.to_bits())))));
+        rows.push((VIEWPORT_ORIENTATION, y_scale));
+        rows
+    }
+
+    #[test]
+    fn title_viewport_reproduces_the_console_transform_for_either_observed_sign() {
+        let extent = vk::Extent2D { width: 1024, height: 512 };
+        let flipped = title_viewport([0, 0, 1024, 512], [1.0f32.to_bits(), 0], (-256.0f32).to_bits()).unwrap();
+        assert_eq!(flipped, viewport_from_pass(extent, PASS_VIEWPORT));
+        let upright = title_viewport([16, 8, 80, 72], [0.5f32.to_bits(), 0.5f32.to_bits()], 32.0f32.to_bits()).unwrap();
+        assert_eq!(upright, bits([16.0, 8.0, 64.0, 64.0, 0.5, 1.0]));
+        // The same affine map: yo + ys * ndc at ndc -1 and 1 equals y and y + h.
+        let [_, y, _, h, ..] = flipped.map(f32::from_bits);
+        assert_eq!((y, y + h), (256.0 + 256.0, 256.0 - 256.0));
+        let rows = viewport_rows([0, 0, 1024, 512], [1.0, 0.0], Ok(Value::FloatBits((-256.0f32).to_bits())));
+        assert_eq!(typed_viewport(lookup(&rows), UNCONVERTED), Ok(flipped));
+    }
+
+    #[test]
+    fn title_viewport_never_supplies_a_sign_or_clamps() {
+        let one = [1.0f32.to_bits(), 0];
+        // The helper output is still unobserved: its own trace, never a default orientation.
+        let rows = viewport_rows([0, 0, 64, 64], [1.0, 0.0], Err(UNOBSERVED));
+        assert_eq!(typed_viewport(lookup(&rows), UNCONVERTED), Err(UNOBSERVED));
+        let rows = viewport_rows([0, 0, 64, 64], [1.0, 0.0], Ok(Value::U32(1)));
+        assert_eq!(typed_viewport(lookup(&rows), UNCONVERTED), Err(UNCONVERTED));
+        assert_eq!(title_viewport([0, 0, 64, 64], one, 31.0f32.to_bits()), Err(Y_SCALE_MISMATCH));
+        assert_eq!(title_viewport([0, 0, 64, 64], one, f32::NAN.to_bits()), Err(Y_SCALE_MISMATCH));
+        assert_eq!(title_viewport([0, 0, 0, 64], one, 32.0f32.to_bits()), Err(VIEWPORT_EMPTY));
+        assert_eq!(title_viewport([-1, 0, 64, 64], one, 32.0f32.to_bits()), Err(CORNER_RANGE));
+        assert_eq!(title_viewport([0, 0, 0x8000, 64], one, 32.0f32.to_bits()), Err(CORNER_RANGE));
+        let wide = [2.0f32.to_bits(), (-0.5f32).to_bits()];
+        assert_eq!(title_viewport([0, 0, 64, 64], wide, 32.0f32.to_bits()), Err(DEPTH_OUTSIDE_UNIT));
+        let fine = [1.0e-8f32.to_bits(), 0.75f32.to_bits()];
+        assert_eq!(title_viewport([0, 0, 64, 64], fine, 32.0f32.to_bits()), Err(DEPTH_INEXACT));
+    }
+
+    #[test]
+    fn typed_scissor_takes_edges_only_after_a_final_rectangle() {
+        let edges = SCISSOR_EDGES.into_iter().zip([8, 4, 72, 36]).map(|(n, e)| (n, Ok(Value::U32(e))));
+        let unproved = TraceId { reason: "final_intersection_unproved", next_rva: 0 };
+        let mut rows: Vec<_> = vec![(SCISSOR_FINAL, Err(unproved))];
+        rows.extend(edges);
+        assert_eq!(typed_scissor(lookup(&rows), UNCONVERTED), Err(unproved));
+        rows[0].1 = Ok(Value::Bool(false));
+        assert_eq!(typed_scissor(lookup(&rows), UNCONVERTED), Err(UNCONVERTED));
+        rows[0].1 = Ok(Value::Bool(true));
+        assert_eq!(typed_scissor(lookup(&rows), UNCONVERTED), Ok(vk::Rect2D {
+            offset: vk::Offset2D { x: 8, y: 4 }, extent: vk::Extent2D { width: 64, height: 32 },
+        }));
+        assert_eq!(scissor_rect([0, 0, 0x4000, 0x4000]).map(|r| r.extent), Ok(vk::Extent2D { width: 0x4000, height: 0x4000 }));
+        assert_eq!(scissor_rect([9, 0, 8, 4]), Err(SCISSOR_INVERTED));
+        assert_eq!(scissor_rect([0, 0, u32::MAX, 4]), Err(SCISSOR_RANGE));
     }
 
     #[test]

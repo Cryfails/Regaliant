@@ -8,6 +8,7 @@ use rspirv::spirv::{self, BuiltIn, Capability, Decoration, ExecutionMode, Execut
 pub mod depth_restore;
 pub mod plane_copy;
 pub mod plane_samples;
+pub mod word_map;
 
 /// Workgroup size of `shadow_merge`.
 pub const MERGE_LOCAL_SIZE: u32 = 64;
@@ -1774,13 +1775,42 @@ mod tests {
 
     #[test]
     fn msaa_image_kernels_assemble() {
-        for (name, w) in [("msaa_image_store", super::msaa_image_store()), ("msaa_image_load", super::msaa_image_load()), ("msaa_sample_gather", super::msaa_sample_gather())] {
+        for (name, w) in [("msaa_image_store", super::msaa_image_store()), ("msaa_image_load", super::msaa_image_load()), ("msaa_sample_gather", super::msaa_sample_gather()), ("msaa_sample_gather_masked", super::msaa_sample_gather_masked())] {
             assert_eq!(w[0], 0x0723_0203, "{name}");
             if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
                 let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
                 std::fs::write(std::path::Path::new(&dir).join(format!("{name}.spv")), bytes).unwrap();
             }
         }
+    }
+
+    /// covcb2m5: the masked sample gather parses, declares exactly the gather's capabilities (a read only storage buffer is core in SPIR-V 1.3: no new capability or extension), is a
+    /// compute kernel of local size 64, and binds the mask as binding 1 beside the image's binding 0 (the plain gather has the one binding); its push constants are the gather's nine words and three more.
+    #[test]
+    fn covcb2m5_the_masked_gather_declares_the_gathers_capabilities_and_a_mask_binding() {
+        use rspirv::spirv::{Capability as C, Decoration};
+        use super::{ExecutionMode, ExecutionModel, Operand};
+        let caps = |w: &[u32]| -> Vec<C> {
+            let m = rspirv::dr::load_words(w).expect("the kernel parses");
+            m.capabilities.iter().map(|i| match i.operands[0] { Operand::Capability(c) => c, ref o => panic!("{o:?}") }).collect()
+        };
+        let bindings = |w: &[u32]| -> Vec<u32> {
+            let m = rspirv::dr::load_words(w).expect("the kernel parses");
+            let mut v: Vec<u32> = m.annotations.iter().filter(|i| matches!(i.operands.get(1), Some(Operand::Decoration(Decoration::Binding))))
+                .map(|i| match i.operands[2] { Operand::LiteralBit32(n) => n, ref o => panic!("{o:?}") }).collect();
+            v.sort_unstable();
+            v
+        };
+        let (plain, masked) = (super::msaa_sample_gather(), super::msaa_sample_gather_masked());
+        assert_eq!(caps(&plain), caps(&masked), "no capability beyond the gather's");
+        assert_eq!((bindings(&plain), bindings(&masked)), (vec![0], vec![0, 1]));
+        let m = rspirv::dr::load_words(&masked[..]).unwrap();
+        assert_eq!(m.entry_points.len(), 1);
+        assert!(matches!(m.entry_points[0].operands[0], Operand::ExecutionModel(ExecutionModel::GLCompute)));
+        let local = m.execution_modes.iter().find(|i| matches!(i.operands.get(1), Some(Operand::ExecutionMode(ExecutionMode::LocalSize)))).expect("a local size");
+        assert!(matches!(local.operands[2], Operand::LiteralBit32(64)));
+        assert_eq!((super::MSAA_GATHER_PC_WORDS, super::MSAA_GATHER_MASKED_PC_WORDS), (9, 12));
+        assert!(super::MSAA_GATHER_MASKED_PC_WORDS <= super::MSAA_IMAGE_PC_WORDS);
     }
 
     /// The four fused multisample kernels parse, declare exactly the capabilities their route needs (the storage multisample ones only for the
@@ -3633,7 +3663,7 @@ pub const RESOLVE_PC_DWORDS: u32 = 14;
 /// Dwords of one run record `{guest start (low, high), guest end (low, high), device address (low, high), pad, pad}`.
 pub const RESOLVE_RUN_DWORDS: u32 = 8;
 /// Dwords of one key table entry (`bindless.rs`): `[0..8)` the key words, `[8]` tag, `[9]` index, `[10]` dim, `[11]` class,
-/// `[12]` binding, `[13]` layout_ok.
+/// `[12]` binding, `[13]` layout_ok, `[14]` independent sampled pair proof.
 pub const RESOLVE_KEY_DWORDS: u32 = 16;
 /// The tag's live bit (the low bits are the key's purpose).
 pub const RESOLVE_KEY_LIVE: u32 = 1 << 31;
@@ -3653,6 +3683,9 @@ pub static JOB_FLAG_BORDER_MAP: u32 = 8;
 /// Job flag (a sampler job): the view is an integer format, so the S#'s border colour takes its INT form when the S# addresses with its border
 /// (see `JOB_FLAG_BORDER_MAP`). (A `static`: see `RESOLVE_HEADER_DWORDS`.)
 pub static JOB_FLAG_BORDER_INT: u32 = 16;
+/// A single strict job for a D3-or-D2 image or its independent plain sampler.
+/// The image writes two adjacent dwords. Its second binding is in out2.
+pub static JOB_FLAG_RUNTIME_PAIR: u32 = 32;
 /// Chain op codes (the top two bits of an op dword; the low 30 bits are the operand).
 pub const OP_DEREF64: u32 = 0;
 pub const OP_DEREF32: u32 = 1;
@@ -3661,6 +3694,10 @@ pub const OP_HI: u32 = 3;
 /// Buffer-job flags distinct from bit 0 (formatted).
 pub const JOB_BUFFER_SCALAR: u32 = 2;
 pub const JOB_BUFFER_ACCESS: u32 = 4;
+/// MTBUF with an instruction-owned single dword format; job word 9 is the highest aligned instruction offset.
+pub const JOB_BUFFER_UNPACKED: u32 = 8;
+/// Invalid structured indices lower to this offset. The span must end at or before it.
+pub const UNPACKED_BUFFER_MAX_BYTES: u32 = 0xffff_fff0;
 /// The V# supplies no byte bound, and the job had no complete access proof.
 pub const CODE_DESC_GPU_BUFFER_UNBOUNDED: u32 = 45;
 /// The ring codes of a V# the kernel refuses for a field that makes it no buffer's or that no source lists (RDNA2 ISA 8.1.8, Table 37, and Mesa
@@ -6297,6 +6334,28 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
             let fmt_zero_or_undecided = k.or(fmt_zero, undecided)?;
             let unbound = k.and(fmt_zero_or_undecided, vector_read)?;
             let w2 = k.b.select(k.u32t, None, unbound, z, w2)?;
+            let unpack_bit = k.mask(flags, JOB_BUFFER_UNPACKED)?;
+            let unpack = k.ne(unpack_bit, z)?;
+            k.if_(unpack, |k| {
+                k.if_(scalar, |k| k.set_fail_first(CODE_DESC_GPU_REFUSED))?;
+                k.if_(und_type, |k| k.set_fail_first(CODE_DESC_GPU_TYPE_NOT_BUFFER))?;
+                k.if_(und_words, |k| k.set_fail_first(CODE_DESC_GPU_WORDS_UNMAPPED))?;
+                // The shader already has the format. The device must prove its dword address and the
+                // structured record's offset check. Other layouts still require a different proof.
+                let occupied = k.ne(w2, z)?;
+                k.if_(occupied, |k| {
+                    let base_low = k.mask(lo, 3)?;
+                    let stride_low = k.mask(stride, 3)?;
+                    let misaligned = k.b.bitwise_or(k.u32t, None, base_low, stride_low)?;
+                    let misaligned = k.ne(misaligned, z)?;
+                    let not_structured = k.ne(oob, z)?;
+                    let offset_past = k.b.u_greater_than_equal(k.bool_, None, ldoff, stride)?;
+                    let bad_layout = k.or(swz, not_structured)?;
+                    let bad_dword = k.or(misaligned, offset_past)?;
+                    let bad = k.or(bad_layout, bad_dword)?;
+                    k.if_(bad, |k| k.set_fail_first(CODE_DESC_GPU_REFUSED))
+                })
+            })?;
             // The spec the stored program was made for (the raw form is (0, 0)).
             let formatted = k.mask(flags, 1)?;
             let formatted = k.ne(formatted, z)?;
@@ -6398,9 +6457,14 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
             let vmax = k.b.select(k.u64t, None, is12, end64, vr3)?;
             let vmax = k.b.select(k.u64t, None, o0, v0, vmax)?;
             // swizzled: the last dword of the highest offset, `(vmax.max(1) - 1) / 4 * 4`
-            let vz = k.b.i_equal(k.bool_, None, vmax, z64s)?;
-            let vdec = k.b.i_sub(k.u64t, None, vmax, one64)?;
-            let vm1 = k.b.select(k.u64t, None, vz, z64s, vdec)?;
+            // Every arm of vmax is bounded by u32::MAX (proof_end, w2, or 14-bit stride + 15).
+            // Do the saturating decrement there. The 64-bit select/subtract can acquire spurious
+            // high bits on the device. Widen again before any address arithmetic.
+            let v32 = k.b.u_convert(k.u32t, None, vmax)?;
+            let vz = k.b.i_equal(k.bool_, None, v32, z)?;
+            let vdec = k.b.i_sub(k.u32t, None, v32, one)?;
+            let vm1 = k.b.select(k.u32t, None, vz, z, vdec)?;
+            let vm1 = k.b.u_convert(k.u64t, None, vm1)?;
             let k2 = k.k64(2);
             let v4 = k.b.shift_right_logical(k.u64t, None, vm1, k2)?;
             let v4 = k.b.shift_left_logical(k.u64t, None, v4, k2)?;
@@ -6466,6 +6530,8 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
             let mark = k.b.bitwise_or(k.u32t, None, mark, b_wd)?;
             k.put32(kind_v, mark)?;
             let max = k.k64(u64::from(u32::MAX));
+            let unpack_max = k.k64(u64::from(UNPACKED_BUFFER_MAX_BYTES));
+            let max = k.b.select(k.u64t, None, unpack, unpack_max, max)?;
             let too_big = k.b.u_greater_than(k.bool_, None, extent, max)?;
             k.if_(too_big, |k| k.set_fail_first(CODE_DESC_GPU_REFUSED))?;
             let ok = k.clean()?;
@@ -6474,6 +6540,12 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
             let bind = k.and(ok, occupied)?;
             k.if_(bind, |k| {
                 let d = k.b.function_call(k.u64t, None, k.f_dev, [base, extent])?;
+                k.if_(unpack, |k| {
+                    let low = k.lo(d)?;
+                    let low = k.mask(low, 3)?;
+                    let bad = k.ne(low, z)?;
+                    k.if_(bad, |k| k.set_fail_first(CODE_DESC_GPU_REFUSED))
+                })?;
                 let ok = k.clean()?;
                 k.if_(ok, |k| {
                     let sz = k.lo(extent)?;
@@ -6485,6 +6557,9 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
         // ---- a T# or an S#: the key table
         let ok = k.clean()?;
         let img_or_smp = k.or(is_img, is_smp)?;
+        let pair_flag = k.mask(flags, JOB_FLAG_RUNTIME_PAIR)?;
+        let pair_job = k.ne(pair_flag, zero)?;
+        let pair_image = k.and(is_img, pair_job)?;
         let do_key = k.and(img_or_smp, ok)?;
         k.if_(do_key, |k| {
             // An S# is 4 words: the key's other words are zero, except the border colour mapping word (`bindless::border_word`; the CPU's
@@ -6612,7 +6687,24 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
                     let fclass = k.mask(fclass, 1)?;
                     let classed = k.ne(fclass, zero)?;
                     let (vdim, vclass) = (k.ld_at(e, 40)?, k.ld_at(e, 44)?);
-                    let bad_bind = k.ne(binding, expect)?;
+                    // The proof belongs to this exact eight-word key. Never resolve two
+                    // independent table jobs: those suppress misses and mismatches.
+                    k.if_(pair_job, |k| {
+                        let proof = k.ld_at(e, 56)?;
+                        let one = k.c(1);
+                        let missing = k.ne(proof, one)?;
+                        let null = k.eq(index, zero)?;
+                        let invalid = k.or(missing, null)?;
+                        k.if_(invalid, |k| k.set_fail_first(CODE_DESC_GPU_SPEC_DIFFERS))
+                    })?;
+                    let three = k.c(3);
+                    let selector = k.w(three)?;
+                    let ty = k.shr(selector, 28)?;
+                    let nine = k.c(9);
+                    let d2 = k.eq(ty, nine)?;
+                    let use_alt = k.and(pair_image, d2)?;
+                    let expected = k.b.select(k.u32t, None, use_alt, out2, expect)?;
+                    let bad_bind = k.ne(binding, expected)?;
                     let bad_dim = k.ne(vdim, out2)?;
                     let wrong = k.b.select(k.bool_, None, classed, bad_dim, bad_bind)?;
                     let cshift = k.c(30);
@@ -6705,7 +6797,11 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
                 k.if_(img_or_smp, |k| {
                     let zero = k.c(0);
                     let a = k.dw(blk, out)?;
-                    k.st(a, zero)
+                    k.st(a, zero)?;
+                    k.if_(pair_image, |k| {
+                        let alt = k.at(a, 4)?;
+                        k.st(alt, zero)
+                    })
                 })?;
                 k.if_(is_load, |k| {
                     let z = k.c(0);
@@ -6773,7 +6869,19 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
                 k.if_(img_or_smp, |k| {
                     let slot = k.get32(slot_v)?;
                     let a = k.dw(blk, out)?;
-                    k.st(a, slot)?;
+                    k.if_else(pair_image, |k| {
+                        // Shader branch in translate/mem.rs uses this same TYPE.
+                        let three = k.c(3);
+                        let selector = k.w(three)?;
+                        let ty = k.shr(selector, 28)?;
+                        let ten = k.c(10);
+                        let d3 = k.eq(ty, ten)?;
+                        let main = k.b.select(k.u32t, None, d3, slot, zero)?;
+                        let other = k.b.select(k.u32t, None, d3, zero, slot)?;
+                        let alt = k.at(a, 4)?;
+                        k.st(a, main)?;
+                        k.st(alt, other)
+                    }, |k| k.st(a, slot))?;
                     k.if_(use_flag, |k| {
                         let bind = k.get32(bind_v)?;
                         let z = k.c(0);
@@ -6896,10 +7004,22 @@ pub static MSAA_GATHER_PC_WORDS: usize = 9;
 /// lane of an FMASK dword's four pixels that one byte of the word stands for, `metaclear::fmask_lane_maps`). The image is descriptor set 0,
 /// binding 0. Dispatch `count` invocations in groups of [`MSAA_IMAGE_LOCAL_SIZE`], `MSAA_IMAGE_ROW` pixels a row of groups.
 pub fn msaa_sample_gather() -> Vec<u32> {
-    build_msaa_gather().expect("multisampled sample gather kernel")
+    build_msaa_gather(false).expect("multisampled sample gather kernel")
 }
 
-fn build_msaa_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
+/// Push-constant dwords the masked sample gather uses: the gather's 9 and the cell grid of its mask.
+pub static MSAA_GATHER_MASKED_PC_WORDS: usize = 12;
+
+/// [`msaa_sample_gather`] over a region the engine decided: the same gather of every pixel `(x + i * step, y + j * step)` of the bounding rectangle, but an invocation whose pixel's cell is not set in the
+/// mask returns without reading or writing. The mask is the engine's own list of the cells (the regions of pixels the CPU decided from addrlib's tables, `metaclear`): a storage buffer of `u32` words, binding 1
+/// of descriptor set 0 (the image is binding 0), bit `cell_y * cols + cell_x` (word `bit >> 5`, bit `bit & 31`) of the cell `(pixel_x >> cell_w_log2, pixel_y >> cell_h_log2)` of the picture. One dispatch
+/// does what thousands of rectangle dispatches would. Push constants: the gather's {x, y, width, height, array layer, fragments, map, count, step} then {cell_w_log2, cell_h_log2, cols}.
+pub fn msaa_sample_gather_masked() -> Vec<u32> {
+    build_msaa_gather(true).expect("masked multisampled sample gather kernel")
+}
+
+fn build_msaa_gather(masked: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
+    let words = if masked { MSAA_GATHER_MASKED_PC_WORDS } else { MSAA_GATHER_PC_WORDS };
     use rspirv::spirv::{Dim, ImageFormat, ImageOperands};
     let lit = Operand::LiteralBit32;
     let mut b = Builder::new();
@@ -6919,9 +7039,9 @@ fn build_msaa_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let v4u = b.type_vector(u32t, 4);
     let img = b.type_image(u32t, Dim::Dim2D, 0, 1, 1, 2, ImageFormat::Unknown, None);
     let p_img = b.type_pointer(None, StorageClass::UniformConstant, img);
-    let pc = b.type_struct(vec![u32t; MSAA_GATHER_PC_WORDS]);
+    let pc = b.type_struct(vec![u32t; words]);
     b.decorate(pc, Decoration::Block, []);
-    for i in 0..MSAA_GATHER_PC_WORDS as u32 {
+    for i in 0..words as u32 {
         b.member_decorate(pc, i, Decoration::Offset, [lit(4 * i)]);
     }
     let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
@@ -6933,7 +7053,21 @@ fn build_msaa_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let image = global(&mut b, p_img, StorageClass::UniformConstant);
     b.decorate(image, Decoration::DescriptorSet, [lit(0)]);
     b.decorate(image, Decoration::Binding, [lit(0)]);
-    let k: Vec<Word> = (0..=8).map(|i| b.constant_bit32(u32t, i)).collect();
+    // The mask (binding 1): a read only storage buffer of u32 words (`StorageBuffer` is core in SPIR-V 1.3).
+    let mask_var = masked.then(|| {
+        let rt = b.type_runtime_array(u32t);
+        b.decorate(rt, Decoration::ArrayStride, [lit(4)]);
+        let block = b.type_struct(vec![rt]);
+        b.decorate(block, Decoration::Block, []);
+        b.member_decorate(block, 0, Decoration::Offset, [lit(0)]);
+        b.member_decorate(block, 0, Decoration::NonWritable, []);
+        let p_block = b.type_pointer(None, StorageClass::StorageBuffer, block);
+        let var = global(&mut b, p_block, StorageClass::StorageBuffer);
+        b.decorate(var, Decoration::DescriptorSet, [lit(0)]);
+        b.decorate(var, Decoration::Binding, [lit(1)]);
+        var
+    });
+    let k: Vec<Word> = (0..=if masked { 11 } else { 8 }).map(|i| b.constant_bit32(u32t, i)).collect();
     let k_row = b.constant_bit32(u32t, MSAA_IMAGE_ROW);
     let k_f = b.constant_bit32(u32t, 0xF);
     let k_four = b.constant_bit32(u32t, 4);
@@ -6944,8 +7078,8 @@ fn build_msaa_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
     b.begin_block(None)?;
     let held = b.variable(p_fn_arr, None, StorageClass::Function, None);
-    let mut pcw = Vec::with_capacity(MSAA_GATHER_PC_WORDS);
-    for i in 0..MSAA_GATHER_PC_WORDS {
+    let mut pcw = Vec::with_capacity(words);
+    for i in 0..words {
         let p = b.access_chain(p_pcu, None, pcv, [k[i]])?;
         pcw.push(b.load(u32t, None, p, None, [])?);
     }
@@ -6966,6 +7100,29 @@ fn build_msaa_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let sy = b.i_mul(u32t, None, py, step)?;
     let x = b.i_add(u32t, None, x0, sx)?;
     let y = b.i_add(u32t, None, y0, sy)?;
+    // The masked form: an invocation whose cell is not in the region does nothing.
+    let mut l_work_end = None;
+    if let Some(mask_var) = mask_var {
+        let (cwl, chl, cols) = (pcw[9], pcw[10], pcw[11]);
+        let k_31 = b.constant_bit32(u32t, 31);
+        let p_sb_u32 = b.type_pointer(None, StorageClass::StorageBuffer, u32t);
+        let cx = b.shift_right_logical(u32t, None, x, cwl)?;
+        let cy = b.shift_right_logical(u32t, None, y, chl)?;
+        let row_bits = b.i_mul(u32t, None, cy, cols)?;
+        let bit = b.i_add(u32t, None, row_bits, cx)?;
+        let word_ix = b.shift_right_logical(u32t, None, bit, k[5])?;
+        let p_word = b.access_chain(p_sb_u32, None, mask_var, [k[0], word_ix])?;
+        let word_v = b.load(u32t, None, p_word, None, [])?;
+        let sh = b.bitwise_and(u32t, None, bit, k_31)?;
+        let shifted = b.shift_right_logical(u32t, None, word_v, sh)?;
+        let set = b.bitwise_and(u32t, None, shifted, k[1])?;
+        let on = b.i_not_equal(bool_, None, set, k[0])?;
+        let (l_work, l_end2) = (b.id(), b.id());
+        b.selection_merge(l_end2, SelectionControl::NONE)?;
+        b.branch_conditional(on, l_work, l_end2, [])?;
+        b.begin_block(Some(l_work))?;
+        l_work_end = Some(l_end2);
+    }
     let xi = b.bitcast(i32t, None, x)?;
     let yi = b.bitcast(i32t, None, y)?;
     let li = b.bitcast(i32t, None, layer)?;
@@ -6999,6 +7156,10 @@ fn build_msaa_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
         b.image_write(img_v, coord, texel, Some(ImageOperands::SAMPLE), [Operand::IdRef(k[s])])?;
         b.branch(l_next)?;
         b.begin_block(Some(l_next))?;
+    }
+    if let Some(l_end2) = l_work_end {
+        b.branch(l_end2)?;
+        b.begin_block(Some(l_end2))?;
     }
     b.branch(l_end)?;
     b.begin_block(Some(l_end))?;

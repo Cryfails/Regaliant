@@ -46,6 +46,7 @@ pub mod dense;
 pub(super) mod depth_remap;
 pub mod feed;
 pub mod host;
+pub(in crate::gpu::native_frame::images) mod opening;
 mod pictures;
 pub mod remap;
 

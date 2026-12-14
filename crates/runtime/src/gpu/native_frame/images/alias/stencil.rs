@@ -39,7 +39,7 @@ pub(in crate::gpu::native_frame::images) fn plain_stencil(e: &Entry) -> Option<(
 
 /// The geometry rule of `plain_stencil`, for a plane with HTILE as well when `tiled` (ALIAS-09-tiled: the plane's own swizzle through the tile kernel, the
 /// bytes of the layers `NativeImages::stencil_plane` knows expanded). A plane with HTILE of a layer not known expanded never takes part.
-fn stencil_geometry(e: &Entry, tiled: bool) -> Option<(PlaneLayout, NativeLayout)> {
+pub(super) fn stencil_geometry(e: &Entry, tiled: bool) -> Option<(PlaneLayout, NativeLayout)> {
     let s = e.depth_layout?.stencil?;
     if (!tiled && !s.is_plain()) || e.samples != 1 || e.stencil_hole || e.pending.iter().any(|n| n == name::TARGET_STENCIL) {
         return None;
@@ -79,29 +79,45 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// partner at `partner` shares bytes. True when the partner's cells over them are owed the plane's bytes instead of being marked.
     /// Cost: a few comparisons and one `alias_owe`.
     pub(in crate::gpu::native_frame::images) fn stencil_owe(&mut self, base: u64, partner: u64, lo: u64, hi: u64) -> bool {
-        let caps = self.transfer_caps();
-        let (Some(p), Some(q)) = (self.active.surfaces.get(&base), self.active.surfaces.get(&partner)) else { return false };
-        if q.depth_layout.is_some() || q.range.is_none() || !q.device_value.is_empty() {
-            return false;
-        }
-        let Some((s0, _)) = stencil_geometry(p, true) else { return false };
-        let Some((first, end)) = layers_of(s0, lo, hi) else { return false };
-        let Some((s, layout)) = self.stencil_plane(base, p, first..end) else {
-            self.refills.refill.alias3.stencil_htile_state += 1;
-            return false;
-        };
-        let (Some(p), Some(q)) = (self.active.surfaces.get(&base), self.active.surfaces.get(&partner)) else { return false };
-        let Some(cells) = q.cells_meeting(&[(lo, hi)]).filter(|c| !c.is_empty()) else { return false };
-        if !partner_takes_bytes(q, &cells, caps) {
-            return false;
-        }
-        let from = Family { format: vk::Format::S8_UINT, width: p.width, height: p.height, volume_depth: None, levels: 1, sw_mode: s.sw_mode(), repack: false, samples: 1 };
-        if matches!(transfer_between(&from, &family_of(q), caps), Transfer::Refuse(_)) || layout.slice_size == 0 {
+        let Some(cells) = self.active.surfaces.get(&partner).and_then(|q| q.cells_meeting(&[(lo, hi)])) else { return false };
+        if let Err(why) = self.stencil_piece_can_owe(base, partner, (lo, hi), &cells) {
+            if why == name::TARGET_HTILE {
+                self.refills.refill.alias3.stencil_htile_state += 1;
+            }
             return false;
         }
         self.alias_owe(base, partner, &[(lo, hi)], cells);
         self.refills.refill.alias3.stencil_owed += 1;
         true
+    }
+
+    /// The write-time and creation-time handoffs use the same plane and destination checks. The
+    /// actual writeback rechecks the newest byte windows against the arena at the point of use.
+    pub(in crate::gpu::native_frame::images) fn stencil_piece_can_owe(&self, base: u64, partner: u64, (lo, hi): (u64, u64), cells: &BTreeSet<(u32, u32)>) -> Result<(), &'static str> {
+        let caps = self.transfer_caps();
+        let denied = name::IMAGE_GUEST_DEPTH_UNSERVED;
+        let (Some(p), Some(q)) = (self.active.surfaces.get(&base), self.active.surfaces.get(&partner)) else { return Err(denied) };
+        if q.depth_layout.is_some() || q.range.is_none() || !q.device_value.is_empty() {
+            return Err(denied);
+        }
+        // The plane of a depth writer of several samples (fixdwb1): the plane's multisample guest layout and the export route the aspect's bytes are written back by
+        // (`stencil_export_refusal`: the same facts a reader's write back needs); one sample keeps the rules below.
+        let s = p.depth_layout.and_then(|d| d.stencil).ok_or(denied)?;
+        let (first, end) = layers_of(s, lo, hi).ok_or(denied)?;
+        if self.stencil_serve_refusal(p).is_some() || !(first..end).all(|layer| self.stencil_owner_can_export(base, p, layer)) {
+            return Err(denied);
+        }
+        if p.samples == 1 && !s.is_plain() && !self.stencil_expanded(base, first..end) {
+            return Err(name::TARGET_HTILE);
+        }
+        if cells.is_empty() || !partner_takes_bytes(q, cells, caps) {
+            return Err(denied);
+        }
+        let from = Family { format: vk::Format::S8_UINT, width: p.width, height: p.height, volume_depth: None, levels: 1, sw_mode: s.sw_mode(), repack: false, samples: p.samples };
+        if matches!(transfer_between(&from, &family_of(q), caps), Transfer::Refuse(_)) {
+            return Err(denied);
+        }
+        Ok(())
     }
 
     /// ALIAS-09b: the layers of the depth partner `p` whose plain stencil bytes the write of the surface at `canon` (the exact `spans`) covers
@@ -204,37 +220,56 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// ALIAS-09a: before the refill of `base` is served, the stencil planes its alias spans name are written to the arena (`stencil_write_back`),
     /// for the layers that meet the cells of `plan`. Cost: one pass over the record's spans; nothing when none lies on a stencil plane.
-    pub(in crate::gpu::native_frame::images) fn stencil_serve_sources(&mut self, io: &mut Io<'_>, base: u64, spans: &[(u64, u64)]) -> Result<(), &'static str> {
-        let Some(rec) = self.refills.refill.stale.get(&base) else { return Ok(()) };
-        let mut work: Vec<(u64, u32, u32)> = Vec::new();
+    pub(in crate::gpu::native_frame::images) fn stencil_alias_sync_plan(&self, arena: &dyn Arena, base: u64, spans: &[(u64, u64)]) -> Result<Vec<super::stencil_home::StencilSync>, &'static str> {
+        let Some(rec) = self.refills.refill.stale.get(&base) else { return Ok(Vec::new()) };
+        let mut work: BTreeMap<u64, BTreeSet<u32>> = BTreeMap::new();
         for &(a, z, w) in rec.alias.iter() {
             if !spans.iter().any(|&(x, y)| x < z && a < y) || !self.is_stencil_span(w, a, z) {
                 continue;
             }
             let Some(s) = self.active.surfaces.get(&w).and_then(|e| e.depth_layout).and_then(|d| d.stencil) else { continue };
             if let Some((first, end)) = layers_of(s, a, z) {
-                work.push((w, first, end));
+                work.entry(w).or_default().extend(first..end);
             }
         }
-        for (w, first, end) in work {
-            self.stencil_write_back(io, w, first, end)?;
+        let mut plan = Vec::new();
+        for (writer, layers) in work {
+            let source = self.stencil_sync_layers(arena, writer, layers)?;
+            if !source.layers.is_empty() {
+                plan.push(source);
+            }
         }
-        Ok(())
+        Ok(plan)
+    }
+
+    pub(in crate::gpu::native_frame::images) fn stencil_serve_sources(&mut self, io: &mut Io<'_>, base: u64, spans: &[(u64, u64)]) -> Result<(), &'static str> {
+        let plan = self.stencil_alias_sync_plan(io.arena, base, spans)?;
+        self.stencil_sync_run(io, &plan)
     }
 
     /// The stencil aspect of layers `first..end` of the depth image at `base` written to the arena in the guest's layout (Vulkan,
     /// `vkCmdCopyImageToBuffer` with `VK_IMAGE_ASPECT_STENCIL_BIT`: tightly packed rows of `S8_UINT`; then the tile kernel, as `sync_to_arena_of`).
     /// The arena's bytes there are the device's now (`buffer_use` Write) and the homes table says so (`homes_memory_written`). Cost: see the module text.
+    #[cfg(test)]
     pub(in crate::gpu::native_frame::images) fn stencil_write_back(&mut self, io: &mut Io<'_>, base: u64, first: u32, end: u32) -> Result<(), &'static str> {
-        self.stencil_write_back_in(io, base, first, end, None)
+        self.stencil_write_back_with(io, base, first, end, None, false)
     }
 
-    /// `stencil_write_back` of the bytes of one layer outside the writer's spans only (`windows`: the guest byte ranges `[a, z)` of the layer to write; the
-    /// tile kernel's own byte window of the layer, `NativeLayout::device_words`' `lo` and `hi`): ALIAS-09-part, the depth's own bytes beside a part a
-    /// colour write overwrote. `windows` None: the whole layers.
-    pub(in crate::gpu::native_frame::images) fn stencil_write_back_in(&mut self, io: &mut Io<'_>, base: u64, first: u32, end: u32, windows: Option<&[(u64, u64)]>) -> Result<(), &'static str> {
+    /// `stencil_write_back_in`, for a reader of the plane's memory (`any_state`: `alias/stencil_home.rs`) a plane with HTILE is written back in any state (the
+    /// engine keeps no compression: the aspect is the plain stencil, the compressed-as-plain rule of the depth plane); the debts of ALIAS-09 ask `any_state` false
+    /// (a plane with HTILE only where its layers are known expanded). A whole-layer write back makes the layers' marks `Equal` (the aspect holds the arena's bytes).
+    pub(in crate::gpu::native_frame::images) fn stencil_write_back_with(&mut self, io: &mut Io<'_>, base: u64, first: u32, end: u32, windows: Option<&[(u64, u64)]>, any_state: bool) -> Result<(), &'static str> {
         let Some(e) = self.active.surfaces.get(&base) else { return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED) };
-        let Some((s, layout)) = self.stencil_plane(base, e, first..end) else { return Err(name::IMAGE_GUEST_DEPTH_UNSERVED) };
+        // Several samples: the export pass and the fused load (`stencil_home.rs`, `msaamove.rs`); the buffer copy takes one sample only.
+        if e.samples > 1 {
+            let layers: Vec<(u32, Option<Vec<(u64, u64)>>)> = (first..end).map(|y| (y, windows.map(<[(u64, u64)]>::to_vec))).collect();
+            return self.stencil_write_back_msaa(io, base, &layers);
+        }
+        let plane = if any_state { stencil_geometry(e, true) } else { self.stencil_plane(base, e, first..end) };
+        let Some((s, layout)) = plane else {
+            self.trace_depth_failure("stencil_writeback", false, || format!("owner={base:#x} layers={first}..{end} any_state={any_state}"));
+            return Err(name::IMAGE_GUEST_DEPTH_UNSERVED);
+        };
         let (image, aspect) = (e.image, e.aspect);
         if !super::super::gpudetile::tile_available() {
             return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
@@ -269,46 +304,57 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if layers.is_empty() {
             return Ok(());
         }
+        depthcopy::gate(&*io.rec)?;
         let c = ctx();
         let (staging, memory, addr) = c.device_buffer_addressed(staged, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| {
             crate::warn!("native images: stencil write back staging {staged} bytes: {e}");
             name::IMAGE_UPLOAD
         })?;
         self.hold(super::super::memstat::Kind::Upload, staging, memory, staged);
-        // The image's earlier writes are made visible to the copy; the arena ranges are declared written before the kernel writes them.
-        io.rec.image_use(image, aspect, Use::TransferSrc);
-        for (_, buf, ..) in &layers {
-            io.rec.buffer_use(*buf, Use::Write);
-        }
-        let regions: Vec<vk::BufferImageCopy> = layers.iter().map(|(_, _, r, _)| {
-            vk::BufferImageCopy::default()
-                .buffer_offset(r.buffer_offset)
-                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::STENCIL, mip_level: 0, base_array_layer: r.layer, layer_count: 1 })
-                .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: 1 })
-        }).collect();
-        let cmd = io.rec.cmd();
-        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
-            return Err(why);
-        }
-        unsafe { c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, staging, &regions) };
-        let jobs: Vec<super::super::gpudetile::Job> = layers.iter().flat_map(|(_, buf, r, ws)| ws.iter().map(move |w| super::super::gpudetile::Job {
-            src: addr + r.buffer_offset,
-            dst: c.buffer_address(buf.buffer).wrapping_add(buf.offset),
-            words: *w,
-        })).collect();
-        super::super::gpudetile::record_tile(io.rec.cmd(), &jobs)?;
-        if D::WHAT_IF && io.rec.failed().is_none() && let Some(mut log) = io.rec.writer_log().and_then(|w| w.recorded(None)) {
-            let source = log.prefix();
-            for (range, _, region, all) in &layers {
-                for words in all {
-                    if !log.active() {
-                        break;
-                    }
-                    super::super::writer_spans::scatter(&mut log, image, vk::ImageAspectFlags::STENCIL, &layout, 0, region.layer, *range,
-                        u64::from(words[9])..u64::from(words[10]), source);
+        depthcopy::scoped(io, |io| {
+            depthcopy::open(&mut *io.rec)?;
+            // The image's earlier writes are made visible to the copy; the arena ranges are declared written before the kernel writes them.
+            io.rec.image_use(image, aspect, Use::TransferSrc);
+            for (_, buf, _, words) in &layers {
+                for w in words {
+                    io.rec.buffer_use(BufRef {
+                        offset: buf.offset + u64::from(w[9]),
+                        len: u64::from(w[10] - w[9]),
+                        ..*buf
+                    }, Use::Write);
                 }
             }
-        }
+            let regions: Vec<vk::BufferImageCopy> = layers.iter().map(|(_, _, r, _)| {
+                vk::BufferImageCopy::default()
+                    .buffer_offset(r.buffer_offset)
+                    .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::STENCIL, mip_level: 0, base_array_layer: r.layer, layer_count: 1 })
+                    .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: 1 })
+            }).collect();
+            let cmd = io.rec.cmd();
+            if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
+                return Err(why);
+            }
+            unsafe { c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, staging, &regions) };
+            let jobs: Vec<super::super::gpudetile::Job> = layers.iter().flat_map(|(_, buf, r, ws)| ws.iter().map(move |w| super::super::gpudetile::Job {
+                src: addr + r.buffer_offset,
+                dst: c.buffer_address(buf.buffer).wrapping_add(buf.offset),
+                words: *w,
+            })).collect();
+            super::super::gpudetile::record_tile(io.rec.cmd(), &jobs)?;
+            if D::WHAT_IF && io.rec.failed().is_none() && let Some(mut log) = io.rec.writer_log().and_then(|w| w.recorded(None)) {
+                let source = log.prefix();
+                for (range, _, region, all) in &layers {
+                    for words in all {
+                        if !log.active() {
+                            break;
+                        }
+                        super::super::writer_spans::scatter(&mut log, image, vk::ImageAspectFlags::STENCIL, &layout, 0, region.layer, *range,
+                            u64::from(words[9])..u64::from(words[10]), source);
+                    }
+                }
+            }
+            io.rec.failed().map_or(Ok(()), Err)
+        })?;
         for (range, _, _, all) in &layers {
             for w in all {
                 self.homes_memory_written(GuestRange { base: range.base + u64::from(w[9]), len: u64::from(w[10] - w[9]) });
@@ -319,6 +365,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         self.refills.refill.alias3.stencil_written_back += layers.len() as u64;
         self.stand.epoch += 1;
+        if windows.is_none() {
+            for l in first..end {
+                self.stencil_mark_equal(base, l, false);
+            }
+        }
         Ok(())
     }
 
@@ -326,6 +377,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// writer's layers are written to the arena, then the layers are filled from it (`vkCmdCopyBufferToImage`, aspect STENCIL, through the detile
     /// kernel when the arena's bytes are the device's). The plane then holds the memory's bytes (`stencil_absorbed`). Cost: see the module text.
     pub(in crate::gpu::native_frame::images) fn stencil_refill(&mut self, io: &mut Io<'_>, base: u64) -> Result<(), &'static str> {
+        // A multisampled plane's debt is served by its own route at every use, not at a draw target's only (`refill_stencil_owed`, `stencil_msaa.rs`: the same debt
+        // record, the same scratch and copy), so a texture, storage or plane use of the image finds it paid (fixdwb1).
+        if self.active.surfaces.get(&base).is_some_and(|e| e.samples > 1) {
+            return self.refill_stencil_owed(io, base);
+        }
         let Some(rec) = self.refills.refill.stale.get(&base) else { return Ok(()) };
         let Some(e) = self.active.surfaces.get(&base) else { return Ok(()) };
         let Some(sr) = e.depth_layout.and_then(|d| d.stencil).map(|s| s.range()) else { return Ok(()) };
@@ -333,7 +389,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if owed.is_empty() {
             return Ok(());
         }
-        let Some((s0, _)) = stencil_geometry(e, true) else { return Err(name::IMAGE_GUEST_DEPTH_UNSERVED) };
+        let Some((s0, _)) = stencil_geometry(e, true) else {
+            self.trace_depth_failure("stencil_refill_geometry", false, || format!("owner={base:#x} range={sr:x?}"));
+            return Err(name::IMAGE_GUEST_DEPTH_UNSERVED);
+        };
         let mut layers: BTreeSet<u32> = BTreeSet::new();
         for &(a, z, _) in &owed {
             if let Some((first, end)) = layers_of(s0, a, z) {
@@ -343,36 +402,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // A plane with HTILE is filled only where every layer owed is still known expanded (`stencil_meta.rs`): the PS5's DB reads the plane's bytes there.
         let (lo_y, hi_y) = (layers.first().copied().unwrap_or(0), layers.last().map_or(0, |y| y + 1));
         let Some((s, layout)) = self.stencil_plane(base, e, lo_y..hi_y).filter(|_| (lo_y..hi_y).all(|y| s0.is_plain() || self.stencil_expanded(base, y..y + 1))) else {
+            self.trace_depth_failure("stencil_refill_htile", false, || format!("owner={base:#x} range={sr:x?} layers={lo_y}..{hi_y}"));
             self.refills.refill.alias3.stencil_htile_state += 1;
             return Err(name::IMAGE_GUEST_DEPTH_UNSERVED);
         };
         let (image, aspect) = (e.image, e.aspect);
         // ALIAS-09-part: a layer the owed spans cover in part only gets the depth's own bytes beside them first (the tile kernel's byte windows of the layer less
         // the spans), so the arena holds the memory's newest bytes of the whole layer when the layer is filled from it.
-        let mut partial: Vec<(u32, Vec<(u64, u64)>)> = Vec::new();
-        for &y in &layers {
-            let Some(r) = s.layers_range(y, 1) else { continue };
-            let (lo, hi) = (r.base, r.base + r.len);
-            let mut spans: Vec<(u64, u64)> = owed.iter().filter_map(|&(a, z, _)| (a.max(lo) < z.min(hi)).then_some((a.max(lo), z.min(hi)))).collect();
-            spans.sort_unstable();
-            let (mut at, mut windows) = (lo, Vec::new());
-            for (a, z) in spans {
-                if a > at {
-                    windows.push((at, a));
-                }
-                at = at.max(z);
-            }
-            if at < hi {
-                windows.push((at, hi));
-            }
-            if !windows.is_empty() {
-                partial.push((y, windows));
-            }
-        }
-        // 0. The depth's own bytes beside the part (ALIAS-09-part), before the writers' bytes: the windows lie outside the writers' spans, so no byte has two writers.
-        for (y, windows) in &partial {
-            self.stencil_write_back_in(io, base, *y, *y + 1, Some(windows))?;
-        }
+        let own = self.stencil_refill_sync_plan(io.arena, base, layers.iter().copied())?;
+        let partial_count = own.layers.iter().filter(|(_, windows)| windows.is_some()).count();
+        depthcopy::gate(&*io.rec)?;
+        self.stencil_sync_run(io, &[own])?;
         // 1. The writers' bytes to the arena, layer by layer (the refill's own order: `sync_to_arena_of`, the plan of `Refill::sync_for`).
         for &y in &layers {
             let r = s.layers_range(y, 1).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)?;
@@ -440,20 +480,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.hold(super::super::memstat::Kind::Upload, buffer, memory, staging.len() as u64);
             host_stage = Some((buffer, cpu_regions));
         }
-        io.rec.image_use(image, aspect, Use::TransferDst);
-        let cmd = io.rec.cmd();
-        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
-            return Err(why);
-        }
-        for (buffer, regions) in device_stage.into_iter().chain(host_stage) {
-            let copies: Vec<vk::BufferImageCopy> = regions.iter().map(|r| {
-                vk::BufferImageCopy::default()
-                    .buffer_offset(r.buffer_offset)
-                    .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::STENCIL, mip_level: 0, base_array_layer: r.layer, layer_count: 1 })
-                    .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: 1 })
-            }).collect();
-            unsafe { c.device.cmd_copy_buffer_to_image(cmd, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
-        }
+        depthcopy::scoped(io, |io| {
+            depthcopy::open(&mut *io.rec)?;
+            io.rec.image_use(image, aspect, Use::TransferDst);
+            let cmd = io.rec.cmd();
+            if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
+                return Err(why);
+            }
+            for (buffer, regions) in device_stage.into_iter().chain(host_stage) {
+                let copies: Vec<vk::BufferImageCopy> = regions.iter().map(|r| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(r.buffer_offset)
+                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::STENCIL, mip_level: 0, base_array_layer: r.layer, layer_count: 1 })
+                        .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: 1 })
+                }).collect();
+                unsafe { c.device.cmd_copy_buffer_to_image(cmd, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+            }
+            io.rec.failed().map_or(Ok(()), Err)
+        })?;
         // The layers are the memory's now: the debts over them are paid, and the plane holds the arena's bytes.
         for &y in &layers {
             if let Some(r) = s.layers_range(y, 1) {
@@ -466,9 +510,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Some(e) = self.active.surfaces.get_mut(&base) {
             e.stencil_absorbed = true;
         }
+        // The aspect holds the arena's bytes of these layers now (a fill from the arena heals a mark that was `Lost`).
+        for &y in &layers {
+            self.stencil_mark_equal(base, y, true);
+        }
         self.refills.refill.alias_counts[1] += layers.len() as u64;
         self.refills.refill.alias3.stencil_filled += layers.len() as u64;
-        self.refills.refill.alias3.stencil_part_filled += partial.len() as u64;
+        self.refills.refill.alias3.stencil_part_filled += partial_count as u64;
         self.contents.ledger.homes.forget_last();
         self.refills.refill.epoch += 1;
         self.stand.epoch += 1;

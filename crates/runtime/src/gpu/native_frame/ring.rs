@@ -166,6 +166,40 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
+/// A raw ring slot for strict resolver tests. Retain unexpected kinds
+/// and repeated refusals so they cannot be mistaken for a clean job.
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) struct RawRingEntry {
+    pub seq: u32,
+    pub code: u32,
+    pub addr: u64,
+    pub queue: u32,
+    pub kind: u32,
+    pub extra: u64,
+}
+
+#[cfg(test)]
+pub(super) fn raw_test_entries(b: &[u8]) -> Result<Vec<RawRingEntry>, &'static str> {
+    if b.len() < HEADER_BYTES {
+        return Err("missing refusal ring header");
+    }
+    let entries = &b[HEADER_BYTES..];
+    let (count, cap, overflow) = (u32_at(b, 0), u32_at(b, 4), u32_at(b, 8));
+    let slots = entries.chunks_exact(ENTRY_BYTES);
+    if !slots.remainder().is_empty() || overflows(count, cap.min(slots.len() as u32), overflow) {
+        return Err("incomplete refusal ring");
+    }
+    Ok(slots.take(count as usize).map(|slot| RawRingEntry {
+        seq: u32_at(slot, 0),
+        code: u32_at(slot, 4),
+        addr: u64_at(slot, 8),
+        queue: u32_at(slot, 16),
+        kind: u32_at(slot, 20),
+        extra: u64_at(slot, 24),
+    }).collect())
+}
+
 /// The holes a ring's bytes name, in slot order; `ring_overflow` (address 0) last when `overflow` is set or `count`
 /// is past what the ring holds.
 pub fn holes_from_bytes(b: &[u8]) -> Vec<Hole> {
@@ -1107,6 +1141,11 @@ pub(super) mod tests {
         assert!(h.iter().all(|h| !h.name.starts_with(RING_TAINTS_AFTER)));
         let u = uses_from_bytes(&b);
         assert_eq!(u, [UseEntry { seq: 71, queue: 0, code: 2, addr: 5, extra: 0 }, UseEntry { seq: 72, queue: 3, code: 1, addr: 0x10, extra: 0 }]);
+        let raw = raw_test_entries(&b).unwrap();
+        assert_eq!(raw.len(), 4);
+        assert_eq!((raw[0].queue, raw[0].seq, raw[0].addr, raw[0].kind), (1, 90, h[0].addr, KIND_HOLE));
+        assert_eq!((raw[2].kind, raw[2].code), (KIND_USE, u[0].code));
+        assert!(raw_test_entries(&b[..HEADER_BYTES + 3 * ENTRY_BYTES]).is_err());
     }
 
     #[test]

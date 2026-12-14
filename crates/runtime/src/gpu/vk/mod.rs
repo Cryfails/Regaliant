@@ -437,6 +437,27 @@ pub fn local_read() -> Option<&'static ash::khr::dynamic_rendering_local_read::D
     LOCAL_READ.get()
 }
 
+/// VK_KHR_fragment_shading_rate as enabled (covdbz4): its command and what the device offers of it (`offer::FsrCaps`). Set at device creation
+/// when `pipelineFragmentShadingRate` is enabled; absent otherwise, and then no command of it is ever recorded.
+static FSR: std::sync::OnceLock<(ash::khr::fragment_shading_rate::Device, crate::gpu::offer::FsrCaps)> = std::sync::OnceLock::new();
+
+/// The fragment shading rate command, when the device enabled `pipelineFragmentShadingRate`.
+pub fn fsr() -> Option<&'static (ash::khr::fragment_shading_rate::Device, crate::gpu::offer::FsrCaps)> {
+    FSR.get()
+}
+
+/// Records `vkCmdSetFragmentShadingRateKHR(size, ops)` into `cb` (a command buffer that is being recorded, not a deferred one: the deferred
+/// recorder calls this when it plays its list). Nothing is recorded where the device has no pipeline rate.
+///
+/// Vulkan, VUID-vkCmdDraw-pipelineFragmentShadingRate-09238: with `pipelineFragmentShadingRate` enabled and no pipeline bound (shader
+/// objects), the first graphics state sets the rate before drawing.
+pub(in crate::gpu) unsafe fn fsr_record(cb: vk::CommandBuffer, size: [u32; 2], ops: [vk::FragmentShadingRateCombinerOpKHR; 2]) {
+    if let Some((device, caps)) = FSR.get() && caps.pipeline {
+        let size = vk::Extent2D { width: size[0], height: size[1] };
+        unsafe { (device.fp().cmd_set_fragment_shading_rate_khr)(cb, &size, &ops) };
+    }
+}
+
 /// Whether a sampler may turn seamless cube filtering off (`VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT`, feature
 /// `nonSeamlessCubeMap` enabled).
 pub fn non_seamless_cube() -> bool {
@@ -814,6 +835,13 @@ unsafe fn device_digest(dci: &vk::DeviceCreateInfo<'_>) -> Option<Vec<u8>> {
             vk::PhysicalDeviceLineRasterizationFeaturesEXT<'static> => stippled_smooth_lines,
             vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static> => primitive_topology_patch_list_restart,
             vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static> => depth_bias_exact,
+            vk::PhysicalDeviceIndexTypeUint8FeaturesKHR<'static> => index_type_uint8,
+            vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT<'static> => attachment_feedback_loop_layout,
+            vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT<'static> => attachment_feedback_loop_dynamic_state,
+            direct::UnifiedImageLayoutsFeatures => unified_image_layouts_video,
+            // The geometry set's mesh stage (`offer_mesh`): a device that enables it has another digest than one that does not (a store never moves between them).
+            vk::PhysicalDeviceMeshShaderFeaturesEXT<'static> => mesh_shader_queries,
+            vk::PhysicalDeviceFragmentShadingRateFeaturesKHR<'static> => attachment_fragment_shading_rate,
         ).or_else(|| match s.as_raw() {
             // These local declarations each have one VkBool32 after the common header.
             1_000_582_000 => Some(BOOL),
@@ -846,6 +874,22 @@ fn local_layer_dir() -> Option<std::path::PathBuf> {
     let mut dirs: Vec<_> = std::fs::read_dir(data.join("research").join("vulkan-sdk")).ok()?.flatten().map(|e| e.path().join("Bin")).filter(|p| p.join("VkLayer_khronos_validation.json").is_file()).collect();
     dirs.sort();
     dirs.pop()
+}
+
+// Select the features of the native shader store before creating the device.
+// The tool and the live renderer share this contract even when the old
+// renderer and its debugger are both off. Device support is still required.
+fn request_sparse_buffers(native: bool, tool: bool, legacy: impl FnOnce() -> bool) -> bool {
+    native || tool || legacy()
+}
+
+#[test]
+fn native_sparse_buffers_are_independent_of_the_old_renderer() {
+    for (native, tool) in [(true, false), (false, true), (true, true)] {
+        assert!(request_sparse_buffers(native, tool, || panic!("native requested legacy state")));
+    }
+    assert!(!request_sparse_buffers(false, false, || false));
+    assert!(request_sparse_buffers(false, false, || true));
 }
 
 fn init_inner<P: rdna::seal::EvaluationPolicy>(
@@ -1419,15 +1463,23 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
             }
         }
         let first_instance = instance.get_physical_device_features(pdev).draw_indirect_first_instance != 0;
-        // Sparse buffers for the residency mirror (`DS_RESIDENT=1`): the
-        // device and the main queue's family must support them.
-        let sparse_buffers = (super::resident::wanted() || super::fe2::wanted()) && {
+        let tool = direct::tool_enabled();
+        // Isolate the real replay shader-object unit fixtures from the saved
+        // stores. The unit-test runner opts this process into the tool device.
+        #[cfg(test)]
+        let tool = tool || std::env::var_os("DS_TEST_TABLE_SHADER_OBJECTS").is_some_and(|value| value == "1");
+        let native = !tool && super::native_frame::selected();
+        let want_sparse = request_sparse_buffers(native, tool, || super::resident::wanted() || super::fe2::wanted());
+        let sparse_buffers = want_sparse && {
             let f = instance.get_physical_device_features(pdev);
             let fam = instance.get_physical_device_queue_family_properties(pdev)[qf as usize].queue_flags;
             f.sparse_binding != 0 && f.sparse_residency_buffer != 0 && fam.contains(vk::QueueFlags::SPARSE_BINDING)
         };
-        if (super::resident::wanted() || super::fe2::wanted()) && !sparse_buffers {
-            crate::warn!("front end 2 (the default), DS_RESIDENT or DS_RGM wanted but the device or the main queue family has no sparse buffers");
+        if want_sparse && !sparse_buffers {
+            crate::warn!("Vulkan: sparse buffers unavailable on this device or main queue family");
+        }
+        if native || tool {
+            crate::info!("Vulkan: native device features tool={tool} sparse_buffers={sparse_buffers}");
         }
         // Storage images bound one view per mip level are indexed per
         // invocation (image_store_mip / image_load_mip).
@@ -1436,6 +1488,8 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         {
             let missing: Vec<&str> = [
                 (core.geometry_shader, "geometryShader"),
+                // (tessellationShader is no entry here: a device without it reports `Capabilities::tessellation` off and a tessellated draw is stopped by name
+                // at the draw, `tess_stage_not_offered`; the features below enable it where reported.)
                 (core.independent_blend, "independentBlend"),
                 (core.dual_src_blend, "dualSrcBlend"),
                 (core.logic_op, "logicOp"),
@@ -1472,6 +1526,9 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
             .draw_indirect_first_instance(first_instance)
             .robust_buffer_access(true)
             .geometry_shader(core.geometry_shader != 0)
+            // Enabled where the device reports it: the tessellation set's control and evaluation stages (`Capabilities::tessellation`); a device
+            // without it refuses a tessellation draw by name (`tess_stage_not_offered`).
+            .tessellation_shader(core.tessellation_shader != 0)
             .independent_blend(core.independent_blend != 0)
             .dual_src_blend(core.dual_src_blend != 0)
             .logic_op(core.logic_op != 0)
@@ -1624,11 +1681,6 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         // format enumerant and the pipeline binary capture flag.
         let has_m5 = instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::maintenance5::NAME);
         let cache_id: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
-        let tool = direct::tool_enabled();
-        // Isolate the real replay shader-object unit fixtures from the saved
-        // stores. The unit-test runner opts this process into the tool device.
-        #[cfg(test)]
-        let tool = tool || std::env::var_os("DS_TEST_TABLE_SHADER_OBJECTS").is_some_and(|value| value == "1");
         // (The device's shader binary id, as the offer reports it; the old store's identity is keyed by it.)
         let binary_id: String = offer.report.shader_binary_uuid.map_or_else(|| "none".to_string(), |u| u.iter().map(|b| format!("{b:02x}")).collect());
         // (A native boot has no old pipeline store: no identity, no pipeline binaries, `native_frame::boot`.)
@@ -1729,6 +1781,10 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         // Its command functions go through deferred recording's (`defer`).
         if has_local_read {
             let _ = LOCAL_READ.set(ash::khr::dynamic_rendering_local_read::Device::new(&instance, &device));
+        }
+        // The shading rate command, where `direct::Enable` enabled the pipeline rate (its feature structure is in the creation chain).
+        if let Some(caps) = direct_features.as_ref().map(direct::Enable::fsr).filter(|c| c.pipeline || c.attachment) {
+            let _ = FSR.set((ash::khr::fragment_shading_rate::Device::new(&instance, &device), caps));
         }
         let device = defer::install(device);
         init_stage(4);
@@ -1944,6 +2000,11 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         }
         crate::info!("Vulkan memory heaps: {}", ctx_heaps());
         crate::info!("Vulkan memory types: {}", ctx_types());
+        // (The live native frame's device is published: its store starts loading now on its own thread, not at the first worker's install. The native
+        // boot never reaches `exec::enabled`, whose call is the same start again, a no-op. A tool's device and any other kind: nothing.)
+        if live_frame {
+            crate::gpu::native_frame::live::prefetch_store();
+        }
         Ok(())
     }
 }

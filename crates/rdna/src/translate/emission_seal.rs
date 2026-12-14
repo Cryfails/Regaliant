@@ -39,7 +39,8 @@ where
 {
     type Seal = On;
     const ACTIVE: bool = false;
-    const LOWERING: bool = true;
+    // Collect witnesses using the same lowering as a store reload.
+    const LOWERING: bool = false;
 
     fn visit(&mut self, visit: Visit) {
         (self.visit)(visit);

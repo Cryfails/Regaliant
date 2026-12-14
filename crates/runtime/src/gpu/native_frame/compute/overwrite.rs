@@ -234,6 +234,8 @@ pub(super) fn done_with<const WHAT_IF: bool>(
         } else {
             images.refill_overwritten(base, level, rects);
         }
+        // The same proof for the keys a store through a DCC T# rewrote (`images/dcckeys.rs`, live only; never at the bind).
+        images.store_proved_dcc_overwrite(words, base, level, rects);
     });
 }
 
@@ -250,6 +252,7 @@ pub(in crate::gpu::native_frame) mod tests {
         skip_rectangles: bool,
         armed: Vec<([u32; 8], Vec<(u32, CoverRect)>)>,
         done: Vec<(u64, u32, Vec<(u32, CoverRect)>)>,
+        keys: Vec<([u32; 8], u64, u32)>,
     }
 
     impl ImageStore for Note {
@@ -273,6 +276,10 @@ pub(in crate::gpu::native_frame) mod tests {
         }
         fn refill_overwritten(&mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
             self.done.push((base, level, if self.skip_rectangles { Vec::new() } else { rects() }));
+        }
+        // (The rectangles are not asked again: the audits count the visits of `refill_overwritten`.)
+        fn store_proved_dcc_overwrite(&mut self, words: &[u32; 8], base: u64, level: u32, _rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
+            self.keys.push((*words, base, level));
         }
     }
 
@@ -339,6 +346,22 @@ pub(in crate::gpu::native_frame) mod tests {
             done(&mut n, &r, Some(&stores), 1, 0, &W, 0, &launch(&[], true));
         }
         assert!(n.armed.is_empty() && n.done.is_empty(), "{:?} {:?}", n.armed, n.done);
+    }
+
+    #[test]
+    fn only_the_recorded_dispatch_hands_its_store_words_to_the_keys_and_the_bind_does_not() {
+        let stores: Result<Vec<StoreShape>, &'static str> = Ok(vec![plane(Level::Base, Slice::Plane)]);
+        let r = res(ResKind::Image, true, false, false);
+        let mut n = Note::default();
+        arm(&mut n, &r, Some(&stores), &W, 0, &launch(&[], true));
+        assert!(n.keys.is_empty(), "a bind retires nothing");
+        done(&mut n, &r, Some(&stores), 0x10_0000, 0, &W, 0, &launch(&[], true));
+        assert_eq!(n.keys, vec![(W, 0x10_0000, 0)]);
+        assert_eq!(n.done, vec![(0x10_0000, 0, vec![(0, (0, 0, 256, 256))])], "the same proven rectangles");
+        // No proof (not a whole origin launch, a resource that also reads): no call.
+        done(&mut n, &r, Some(&stores), 0x10_0000, 0, &W, 0, &launch(&[], false));
+        done(&mut n, &res(ResKind::Image, true, true, false), Some(&stores), 0x10_0000, 0, &W, 0, &launch(&[], true));
+        assert_eq!(n.keys.len(), 1);
     }
 
     pub(in crate::gpu::native_frame) fn overwrite_witnesses(

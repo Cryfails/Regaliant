@@ -497,6 +497,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         if let Some(s) = &slots {
             for r in &s.res {
+                if matches!(r.spec, ResSpec::Image { dim: ImageDim::D3OrD2, .. }) {
+                    if !runtime_rows(&analysed, prog.object.bindless, s, r.res as usize) {
+                        out.push(Reason::own(refusal::SPEC_DIFFERS));
+                    } else {
+                        // Both declarations are proven. The resource walk checks the actual T#.
+                        continue;
+                    }
+                }
                 if let Some(n) = r.unsupported {
                     // The comparing form of a sampler a depth-comparing sample reads is bound (`compare::unsupported`).
                     if n == super::compare::SLOT && analysed.compare_pairs.iter().any(|&(_, smp)| smp == r.res as usize) {
@@ -893,7 +901,25 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
                 ResKind::Image => {
                     let uses = crate::gpu::native_frame::issue::seam::ImageUses { reach: super::dispatch_reach(fetches.get(i), plan, |p| guest.prov(p, &user, code_base).ok()), ..image_uses.get(i).copied().unwrap_or_default() };
-                    survey_image::<OBSERVE>(cx, &w, res.written, res.read, uses, slot.map(|s| s.spec), out, evidence.as_deref_mut());
+                    // The complete program survey has already checked the pair and instruction
+                    // forms. Do not apply this to table entries or the range-only observer.
+                    let mut spec = slot.map(|s| s.spec);
+                    if spec == Some(RUNTIME_IMAGE) {
+                        let t = Tsharp::decode(&w);
+                        let actual = image_spec(&t).ok();
+                        if actual.and_then(|a| runtime_dimension(&w, &t, a)).is_some()
+                            && res.dwords.iter().all(|p| prov_registers_proved(p, regs))
+                            && plan.inst_res.values().filter(|&&(img, _)| img == i).all(|&(_, sampler)| {
+                                sampler.and_then(|s| plan.resources.get(s)).is_some_and(|s|
+                                    s.dwords.iter().all(|p| prov_registers_proved(p, regs)))
+                            })
+                        {
+                            spec = actual;
+                        } else {
+                            out.push(Reason::own(refusal::SPEC_DIFFERS));
+                        }
+                    }
+                    survey_image::<OBSERVE>(cx, &w, res.written, res.read, uses, spec, out, evidence.as_deref_mut());
                     // A mip-selecting storage image: what its stores write must be proven (`mipproof.rs`).
                     if slot.is_some_and(|s| s.mips) {
                         let t = Tsharp::decode(&w);
@@ -2564,7 +2590,7 @@ fn observe_table_rows<const OBSERVE: bool, const WHAT_IF: bool>(
     }
 }
 
-fn prov_registers_proved(prov: &rdna::analysis::Prov, regs: &Regs) -> bool {
+pub(super) fn prov_registers_proved(prov: &rdna::analysis::Prov, regs: &Regs) -> bool {
     use rdna::analysis::Prov;
     match prov {
         Prov::User(index) => regs.proven_addr(sh_address(REG_USER_DATA + u32::from(*index))),
@@ -2842,7 +2868,8 @@ fn survey_image<const OBSERVE: bool>(cx: &Ctx<'_>, w: &[u32; 8], written: bool, 
         Err(n) => out.push(Reason::own(n)),
         Ok(want) => {
             if let Some(spec) = spec {
-                if if OBSERVE { !super::spec_fits(spec, want) } else { want != spec } {
+                // The replay report and the observer share the dispatcher's image class and depth rules.
+                if !super::spec_fits(spec, want) {
                     out.push(Reason::own(refusal::SPEC_DIFFERS));
                 }
             }

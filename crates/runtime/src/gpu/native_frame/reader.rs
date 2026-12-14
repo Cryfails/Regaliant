@@ -16,6 +16,7 @@ pub(crate) mod fixtrreadb;
 use fixtrreadb::Guard as ReaderGuard;
 mod packet_opcode;
 mod packet_seal;
+pub(in crate::gpu) mod ownership;
 use packet_seal::{PacketPolicy, evaluate};
 use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff, On as SealOn, Run as SealRun};
 #[cfg(test)]
@@ -211,10 +212,6 @@ fn argument_base<P: EvaluationPolicy>(
         rdna::decide!(P, evaluation, "translation.reader.packet.base_args.no", false)
     }
 }
-
-/// The arguments of a private DRAW_INDEX_MULTI_INSTANCED packet: count, index address low and high, ids address low and high, instances,
-/// draw initiator (what `sceAgcDcbDrawIndexMultiInstanced` writes).
-const MULTI_INSTANCED_ARGS: u64 = 7;
 
 impl CpuPages {
     /// The pages of `vers` the gate lets through, with the submission numbering of the frame's trace. None when no page does.
@@ -457,6 +454,13 @@ pub struct Reader<D: ReplayDiagnostics = NoDiag> {
     /// The pages the CPU rewrote in a saved frame, as the submission of this reader sees them (`CpuPages`); None: the host's
     /// memory is read as it is (the live reader, a trace replay).
     pub cpu_pages: Option<Arc<CpuPages>>,
+    /// The direct walks' ownership claims this reader judges (`ownership`): the process's ledger for a live graphics reader
+    /// once a walk has claimed, else None (nothing judged). Evidence only: the reader records every draw itself.
+    pub(in crate::gpu::native_frame) owned: Option<&'static ownership::Ledger>,
+    owned_tracker: ownership::Tracker,
+    /// The live engine's arena this reader's consumers record through (`attach_order`). With the spine slot it is the native
+    /// ordering a claim this reader judges is kept with (`ownership::OrderAt`). None: no ordering is given (nothing assumed).
+    order_arena: Option<Arc<super::live::LiveArena>>,
 }
 
 impl Reader {
@@ -507,7 +511,17 @@ impl<D: ReplayDiagnostics> Reader<D> {
             in_wait_ns: 0,
             abandon: false,
             cpu_pages: None,
+            owned: None,
+            owned_tracker: ownership::Tracker::default(),
+            order_arena: None,
         }
+    }
+
+    /// The live engine's arena this reader's consumers record through (`live::install`, the same engine whose spine slot the
+    /// reader holds): a direct walk's claim this reader judges keeps this queue's ordering (`ownership::OrderAt`), so the walk
+    /// can be ordered on exactly the queue that owns its packets. Evidence only: nothing is withheld or recorded elsewhere.
+    pub(in crate::gpu::native_frame) fn attach_order(&mut self, arena: Arc<super::live::LiveArena>) {
+        self.order_arena = Some(arena);
     }
 
     /// The dword at `a` the command processor reads now: a page the CPU rewrote in this frame is read as this submission saw it.
@@ -607,12 +621,18 @@ impl<D: ReplayDiagnostics> Reader<D> {
         self.sub_stopped = false;
         if let Some(l) = &self.live {
             l.before_submission();
+            if self.owned.is_none() && !self.compute {
+                self.owned = ownership::installed();
+            }
         }
         if let Some(t) = self.trace.as_ref().filter(|t| t.active()) {
             t.record(self.queue, super::trace::KIND_SUBMISSION_START, self.counts.submits, &[]);
         }
         for &(addr, size) in bufs {
             self.walk_buffer(addr, size);
+        }
+        if let Some(ledger) = self.owned {
+            self.owned_tracker.end(ledger);
         }
         // The register census of the whole submission, once (R13 `reg_*`): the writes of every buffer above were only counted.
         regdisp::fold(&mut self.regs.pending, &mut self.skips);
@@ -1004,6 +1024,12 @@ impl<D: ReplayDiagnostics> Reader<D> {
     fn shadow_short_payload(&mut self, at: u64, opcode: u32, count: u64, fetched: &Fetched) {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             if matches!(opcode, op::LOAD_CONTEXT_REG_INDEX | op::LOAD_SH_REG_INDEX | op::LOAD_UCONFIG_REG) {
+                if count == 4 {
+                    self.what_if_reader(at, TranslationCheck::ReaderLoadLayout,
+                        WhatIfOutcome::Unresolved("load_register_run_operands_unavailable"),
+                        Some(count), name::LOAD_PACKET_LAYOUT_UNMODELLED);
+                    return;
+                }
                 // The header and its declared count are known. For missing
                 // AGC pair-layout operands, use only the proved fetch prefix.
                 // The low two address bits select the direct pair layout.
@@ -1211,6 +1237,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 }
                 fixtrreadb::Header::Undefined => {
                     if self.check_packet_extent(cur, None, end - cur) == PacketExtent::Unknown {
+                        super::lr::host::command_probe::bad_header(self.reader_at(cur), h, cur >= f.base && cur < fetched_end);
                         self.stop_range(name::STOP_BAD_HEADER, cur, cur, end - cur);
                         break;
                     }
@@ -1952,10 +1979,8 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 self.note_skip(selected);
                 self.regs.unprove(Space::Sh);
             }
-            // The three LOAD packets of the title's library (`sceAgcDcbSet{Cx,Sh,Uc}RegistersIndirect`): [address low, address high, pair count] and a table
-            // of {offset, value} pairs. PAL's layout of the same opcodes has four payload dwords (`PM4_PFP_LOAD_*_INDEX` ordinal2 index 1:0 and address, ordinal3
-            // address high, ordinal4 reg_offset and data_format, ordinal5 num_dwords): a packet of another payload length is named and not loaded, and so is an
-            // address word whose PAL `index` bits are not 0 (direct_addr). Cost: two compares per LOAD packet.
+            // The AGC layout supplies an address and a pair count. PAL's four-dword direct layout
+            // supplies an address, the first register offset and the number of contiguous values.
             op::LOAD_CONTEXT_REG_INDEX => {
                 let selected = {
                     let (mut evaluation, result) =
@@ -2310,6 +2335,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 }.0;
                 self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "draw", encodings: None }, Some(u64::from(opcode)), "-");
                 self.draw(opcode, h);
+                self.observe_owned(opcode, h, at, n, p);
                 self.notify(opcode, h, at, n, p);
             }
             op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {
@@ -2707,6 +2733,34 @@ impl<D: ReplayDiagnostics> Reader<D> {
         self.live.is_none() && (self.hook.is_some() || self.cs.as_ref().is_some_and(|c| c.sink.is_some()))
     }
 
+    /// A draw inside a direct walk's claimed packets is checked against that walk's own draws (`ownership`). Evidence only:
+    /// the draw still goes to the hook. One `Option` test when no ledger is installed. At its entry into a claim the reader
+    /// gives the queue it owns the packets on: its queue and, attached to the native timeline, its slot and the newest batch
+    /// recorded there (this draw is not recorded yet: `notify` follows), and, attached to a live engine (`attach_order`), that
+    /// queue's native ordering: its arena and the spine of that slot.
+    fn observe_owned(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) {
+        let Some(ledger) = self.owned else { return };
+        let visit = ownership::Visit {
+            at,
+            opcode,
+            offset: (n >= 1).then(|| p(0)),
+            base: self.draw_indirect_base,
+            predicated: h & 1 != 0 && self.pred.is_some(),
+        };
+        let (queue, spine, arena) = (self.queue, &self.spine, &self.order_arena);
+        let point = || ownership::QueuePoint {
+            queue,
+            timeline: spine.as_ref().map(|(s, slot)| (*slot, s.recorded_through(*slot))),
+        };
+        let order = || match (arena, spine) {
+            (Some(arena), Some((s, slot))) => Some(ownership::OrderAt { arena: arena.clone(), spine: s.clone(), slot: *slot }),
+            _ => None,
+        };
+        // Bit 0 of `bases_unknown`: an undecoded SET_BASE may have changed the draw base since the last one this reader decoded.
+        let base_known = self.bases_unknown & 1 == 0;
+        self.owned_tracker.draw_known(ledger, &*self.host, visit, base_known, &point, &order);
+    }
+
     /// Hands a draw or dispatch to the hook (one `Option` test when there is none).
     fn notify(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) {
         if self.hook.is_none() {
@@ -2744,9 +2798,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
     /// The private DRAW_INDEX_MULTI_INSTANCED packet (`sceAgcDcbDrawIndexMultiInstanced`: count, index address low and high, ids address
     /// low and high, instances, draw initiator): one indexed draw of `count` indices from the index address, `instances` times
     /// (Vulkan `vkCmdDrawIndexed`: `indexCount`, `instanceCount`), handed to the consumer that draws DRAW_INDEX_2 as a DRAW_INDEX_2
-    /// whose payload is the library's own DrawIndex packet for the same arguments (`max_size` = `count`, the index address, `count`, the
-    /// initiator) and whose instance count is the packet's. `instances` 0 is a draw of no instance: counted, nothing to hand over.
-    /// The ids table travels beside it (`CommandCtx::instance_ids`). A packet of another argument count has no defined field: named.
+    /// whose payload is the library's own DrawIndex packet for the same arguments (`max_size` as DrawIndex writes it, the index address,
+    /// `count`, the initiator) and whose instance count is the packet's. `instances` 0 is a draw of no instance: counted, nothing to hand
+    /// over. The ids table travels beside it (`CommandCtx::instance_ids`). The fields are the writer's own (`agc_cmd::multi_instanced`);
+    /// a packet of another argument count has no defined field: named.
     /// Cost: one hook call per packet, a 5-word payload; nothing when no hook is installed.
     fn draw_multi_instanced(&mut self, h: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) {
         self.note_unrun_writer();
@@ -2755,24 +2810,26 @@ impl<D: ReplayDiagnostics> Reader<D> {
         if h & 1 != 0 && self.pred.is_some() {
             self.note_skip(name::PREDICATION_NOT_APPLIED);
         }
-        if n != MULTI_INSTANCED_ARGS {
-            let detail = n.min(u64::from(u32::MAX - 1)) as u32;
-            self.skips.note_detail(name::DRAW_MULTI_INSTANCED_LAYOUT, detail);
-            if D::ENABLED {
-                self.replay_reader_skip(at, pop::DRAW_INDEX_MULTI_INSTANCED, Some((name::DRAW_MULTI_INSTANCED_LAYOUT, detail)));
+        let draw = match crate::hle::libs::agc_cmd::multi_instanced::MultiInstanced::read(n, a) {
+            Ok(draw) => draw,
+            Err(n) => {
+                let detail = n.min(u64::from(u32::MAX - 1)) as u32;
+                self.skips.note_detail(name::DRAW_MULTI_INSTANCED_LAYOUT, detail);
+                if D::ENABLED {
+                    self.replay_reader_skip(at, pop::DRAW_INDEX_MULTI_INSTANCED, Some((name::DRAW_MULTI_INSTANCED_LAYOUT, detail)));
+                }
+                return;
             }
-            return;
-        }
-        let (count, instances) = (a(0), a(5));
-        if instances == 0 {
+        };
+        if draw.instances == 0 {
             if D::ENABLED {
                 self.replay_reader_skip(at, pop::DRAW_INDEX_MULTI_INSTANCED, None);
             }
             return;
         }
-        let payload = [count, a(1), a(2), count, a(6)];
+        let payload = draw.draw_index_2();
         // (The packet carries its own instance count: the queue's NUM_INSTANCES is not read, so its being unset refuses nothing here.)
-        self.notify_with(op::DRAW_INDEX_2, h, at, &payload, instances, true, Some(addr64(a(3), a(4))));
+        self.notify_with(op::DRAW_INDEX_2, h, at, &payload, draw.instances, true, Some(draw.ids));
     }
 
     fn replay_reader_skip(&mut self, packet: u64, opcode: u32, reason: Option<(&'static str, u32)>) {
@@ -2895,8 +2952,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
         }
     }
 
-    /// Our indirect register packets: memory holds `n` {offset, value} pairs.
     fn load_packet(&mut self, space: Space, payload: u64, p: &dyn Fn(u64) -> u32) {
+        if payload == 4 && self.try_load_register_run(space, p) {
+            return;
+        }
         let at = self.cur_packet;
         let layout = self.sealed_guard(at, ReaderGuard::LoadLayout(payload));
         let layout = self.reader_check(at, sites::LOAD_SIZE, layout, payload, name::LOAD_PACKET_LAYOUT_UNMODELLED);
@@ -2917,6 +2976,58 @@ impl<D: ReplayDiagnostics> Reader<D> {
         self.load_pairs(space, addr64(p(0), p(1)), p(2));
     }
 
+    /// PAL's PFP LOAD_CONTEXT_REG_INDEX, LOAD_SH_REG_INDEX and LOAD_UCONFIG_REG:
+    /// direct address (low two bits zero), ordinal4's 16-bit register offset and
+    /// ordinal5's 14-bit count. An indexed load's data_format bit is zero for
+    /// offset_and_size. LOAD_SH_REG_INDEX has the same direct form in GFX103+ MEC.
+    #[cold]
+    fn try_load_register_run(&mut self, space: Space, p: &dyn Fn(u64) -> u32) -> bool {
+        let (low, high, first, count) = (p(0), p(1), p(2), p(3));
+        if low & 3 != 0 || first >> 16 != 0 || count == 0 || count >> 14 != 0
+            || self.compute && space != Space::Sh
+        {
+            return false;
+        }
+
+        let address = addr64(low, high);
+        let dwords = u64::from(count);
+        let bytes = 4 * dwords;
+        if !self.regs.run_fits(space, first, dwords) {
+            self.note_skip_detail(name::REG_BEYOND_FILE, 1);
+            return true;
+        }
+        if address.checked_add(bytes).is_none()
+            || !self.host.mapped(address, bytes)
+            || !self.before_cpu_read(address, bytes)
+        {
+            self.regs.unprove_range(space, first, count);
+            self.note_skip("load_register_run_unreadable");
+            return true;
+        }
+
+        let host = &self.host;
+        let pages = self.cpu_pages.as_deref().filter(|pages| pages.touches(address, bytes));
+        let (queue, submit) = (self.queue, self.counts.submits);
+        let view = if pages.is_none() { host.view(address, dwords) } else { None };
+        let read = |i| {
+            let index = i - 1;
+            if let Some(words) = view {
+                return words.get(index as usize);
+            }
+            let word = address + 4 * index;
+            pages
+                .and_then(|p| p.word(queue, submit, word))
+                .unwrap_or_else(|| host.rd32(word))
+        };
+        let written = self.regs.set_run(space, first, dwords + 1, &read);
+        debug_assert!(written, "the register run was checked before reading");
+        if space == Space::Sh && crate::heapprobe::on() {
+            crate::heapprobe::note_sh(first, count, self.cur_packet);
+        }
+        true
+    }
+
+    /// The AGC layout: guest memory holds `n` {offset, value} pairs.
     fn load_pairs(&mut self, space: Space, a: u64, n: u32) {
         let at = self.cur_packet;
         let empty = self.sealed_guard(at, ReaderGuard::LoadCount(n));

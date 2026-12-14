@@ -1128,16 +1128,34 @@ fn native_frame_selector_off_changes_nothing() {
     if std::env::var_os("DS_NATIVE_FRAME").is_none() {
         assert!(!super::selected());
     }
-    // gpu/mod.rs holds three calls into this module: the worker selector in `queue`, and in `submit` the
-    // selector and the intake it routes to. The old worker is the other branch of the first; the old
+    // gpu/mod.rs holds four calls into this module (comments aside), in file order: the memory manager's import
+    // lookup `imports_may_cover` (selector, native windows, old registry), the worker selector in `queue`, and in
+    // `submit` the selector and the intake it routes to. The old worker is the other branch of the second; the old
     // preparation in `submit` follows the selector's early return, untouched.
     let gpu_mod = include_str!("../mod.rs");
-    let calls: Vec<&str> = gpu_mod.lines().filter(|l| l.contains("native_frame::")).map(str::trim).collect();
-    assert_eq!(calls.len(), 3, "{calls:?}");
-    assert!(calls[0].contains("if native_frame::selected() { native_frame::worker(q, &name) } else { worker(q, &name) }"), "{}", calls[0]);
-    assert_eq!(calls[1], "if native_frame::selected() {");
-    assert_eq!(calls[2], "native_frame::intake(queue_id, buffers);");
+    let calls: Vec<&str> = gpu_mod.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains("native_frame::")).map(str::trim).collect();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    let routed = "import_coverage(native_frame::selected(), base, len, native_frame::live::windows_may_cover, exec::imports_may_cover)";
+    assert_eq!(calls[0], routed);
+    assert!(calls[1].contains("if native_frame::selected() { native_frame::worker(q, &name) } else { worker(q, &name) }"), "{}", calls[1]);
+    assert_eq!(calls[2], "if native_frame::selected() {");
+    assert_eq!(calls[3], "native_frame::intake(queue_id, buffers);");
     assert_eq!(gpu_mod.lines().filter(|l| l.contains("mod native_frame;")).count(), 1);
+    // The lookup's whole body is that one routed call: nothing before it, nothing combined with its answer.
+    let head = "pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {";
+    assert_eq!(gpu_mod.matches(head).count(), 1);
+    let body = gpu_mod[gpu_mod.find(head).unwrap() + head.len()..].split("\n}").next().unwrap().trim();
+    assert_eq!(body, routed);
+    // The router picks exactly one side by the selector, forwards base and len to it, and names neither backend.
+    let router = &gpu_mod[gpu_mod.find("fn import_coverage(").unwrap()..];
+    let router = &router[..router.find("\n}").unwrap()];
+    assert!(router.contains("if native { windows(base, len) } else { previous(base, len) }"), "{router}");
+    assert!(!router.contains("native_frame") && !router.contains("exec::"), "{router}");
+    // Each backend is named once in gpu/mod.rs code, as that argument: the old registry is not reached another way.
+    for needle in ["exec::imports_may_cover", "live::windows_may_cover"] {
+        let uses = gpu_mod.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains(needle)).count();
+        assert_eq!(uses, 1, "{needle}");
+    }
     let submit = &gpu_mod[gpu_mod.find("pub(crate) fn submit(").unwrap()..];
     let selector = submit.find("native_frame::selected()").unwrap();
     for old_prep in ["fe3_probe::note_submission", "native_pass::packet::prepare_submission", "native_pass::packet::whole::submit_cut",
@@ -1171,6 +1189,42 @@ fn native_frame_selector_off_changes_nothing() {
         let code: String = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
         for needle in ["native_pass::clip", "clip::stamp", "stamp::reach", "WriteFacts", "NativeFacts"] {
             assert!(!code.contains(needle), "{file} uses {needle}");
+        }
+    }
+}
+
+#[test]
+fn native_frame_import_lookup_routes_by_the_selector_and_never_asks_the_other_side() {
+    use std::cell::Cell;
+    // Selector off: the old registry alone answers, with the caller's base and len. Selector on: the native windows
+    // alone answer. Each side's answer is distinct from the other's, so a swap or a combined answer shows.
+    for native in [false, true] {
+        for (base, len) in [(0x10001u64, 0x40fffu64), (0, 0), (u64::MAX - 1, 1)] {
+            for (windows_says, previous_says) in [(false, false), (false, true), (true, false), (true, true)] {
+                let windows_calls: Cell<Vec<(u64, u64)>> = Cell::new(Vec::new());
+                let previous_calls: Cell<Vec<(u64, u64)>> = Cell::new(Vec::new());
+                let note = |cell: &Cell<Vec<(u64, u64)>>, args: (u64, u64)| {
+                    let mut v = cell.take();
+                    v.push(args);
+                    cell.set(v);
+                };
+                let got = crate::gpu::import_coverage(
+                    native, base, len,
+                    |b, l| { note(&windows_calls, (b, l)); windows_says },
+                    |b, l| { note(&previous_calls, (b, l)); previous_says },
+                );
+                let (windows_seen, previous_seen) = (windows_calls.take(), previous_calls.take());
+                let tag = format!("native={native} {base:#x}+{len:#x} windows={windows_says} previous={previous_says}");
+                if native {
+                    assert_eq!(got, windows_says, "{tag}");
+                    assert_eq!(windows_seen, vec![(base, len)], "{tag}");
+                    assert!(previous_seen.is_empty(), "native selector asked the old registry: {tag}");
+                } else {
+                    assert_eq!(got, previous_says, "{tag}");
+                    assert_eq!(previous_seen, vec![(base, len)], "{tag}");
+                    assert!(windows_seen.is_empty(), "old selector asked the native windows: {tag}");
+                }
+            }
         }
     }
 }
@@ -1532,8 +1586,17 @@ fn native_boot_reaches_no_old_machinery() {
     }
     // The readback hooks (cullread) do not ask the old executor's table in a native boot.
     let cull = code_only(include_str!("../../cullread.rs"));
-    let lw = cull.iter().position(|l| l.contains("fn live_wait(")).unwrap();
-    assert!(cull[lw..lw + 16].iter().any(|l| l.contains("None if crate::gpu::native_frame::selected()")), "live_wait does not stand in for the old table");
+    // Both the simple wrapper and the observing read must use the same native result.
+    let body_of = |name: &str| {
+        let start = cull.iter().position(|l| l.starts_with(name)).unwrap_or_else(|| panic!("lost {name}"));
+        let end = start + cull[start..].iter().position(|l| *l == "}").expect("read function end");
+        &cull[start..end]
+    };
+    let wrapper = body_of("fn live_wait(");
+    assert!(wrapper.iter().any(|l| l.trim() == "live_wait_observed(site, start, len, cached, |_| {})"), "live_wait must forward the observed result");
+    let observed = body_of("fn live_wait_observed(");
+    let arm = |text: &str| observed.iter().position(|l| l.trim() == text).unwrap_or_else(|| panic!("missing live_wait_observed arm {text}"));
+    assert!(arm("None if crate::gpu::native_frame::selected() => Some(vis::NO_PENDING),") < arm("None => None,"), "native reads must never reach the old table");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2171,15 +2234,17 @@ fn r12_the_walks_reads_of_unmapped_memory_and_a_rewind_that_never_turns_valid_ar
     assert_eq!(rig.counts().draws, 1);
 }
 
-/// Rows pm4-375 and pm4-376 (the three LOAD packets: layout, index and data_format): the library form (three payload dwords, direct address) loads its
-/// pairs into the space of its opcode; PAL's four-dword layout (any data_format) and an address word with a nonzero index are named by their payload
-/// length or index and load nothing; the must-change-nothing case is the same three packets in the library form with the same words as before.
+/// The AGC pair form and PAL direct, contiguous form share opcodes and use
+/// different word counts and source layouts.
 #[test]
-fn r12_the_load_packets_load_the_library_form_and_name_every_other_layout() {
+fn native_reader_loads_pal_register_runs_and_preserves_agc_register_pairs() {
     let table = BASE + 0xA_0000;
     for (opcode, space) in [(op::LOAD_CONTEXT_REG_INDEX, Space::Ctx), (op::LOAD_SH_REG_INDEX, Space::Sh), (op::LOAD_UCONFIG_REG, Space::Uc)] {
         let load = |words: &[u32]| {
             let mut rig = Rig::new();
+            // Rig starts with every register proven. This test needs a fresh
+            // destination and a neighboring register with no prior writer.
+            rig.reader.regs.unprove_range(space, 5, 3);
             rig.host.put(table, &[5, 0x111, 6, 0x222]);
             rig.run(&pkt(opcode, words));
             rig
@@ -2187,12 +2252,39 @@ fn r12_the_load_packets_load_the_library_form_and_name_every_other_layout() {
         let ok = load(&[lo(table), hi(table), 2]);
         assert_eq!((ok.reader.reg(space, 5), ok.reader.reg(space, 6)), (0x111, 0x222));
         assert!(ok.reader.skips.is_empty(), "{:?}", ok.reader.skips);
-        // PAL's layout: four payload dwords with data_format 0 (offset_and_size) and 1 (offset_and_data) in dword 3 bit 31.
-        for format in [0u32, 1] {
-            let rig = load(&[lo(table), hi(table), (format << 31) | 5, 2]);
+        let run = load(&[lo(table) + 4, hi(table), 5, 2]);
+        assert_eq!((run.reader.reg(space, 5), run.reader.reg(space, 6)), (0x111, 6));
+        assert!(run.reader.regs.proven(space, 5) && run.reader.regs.proven(space, 6));
+        assert!(!run.reader.regs.proven(space, 7));
+        assert!(run.reader.skips.is_empty(), "{:?}", run.reader.skips);
+
+        for malformed in [
+            [lo(table) | 1, hi(table), 5, 2], // Address-offset selector.
+            [lo(table) | 2, hi(table), 5, 2], // Indirect-address selector or reserved bit.
+            [lo(table), hi(table), (1 << 31) | 5, 2], // Other data format (reserved for UCONFIG).
+            [lo(table), hi(table), (1 << 16) | 5, 2],
+            [lo(table), hi(table), 5, 1 << 14],
+            [lo(table), hi(table), 5, 0],
+        ] {
+            let rig = load(&malformed);
             assert_eq!(rig.reader.reg(space, 5), 0);
             assert_eq!(named_skips(&rig), vec![("load_packet_layout_unmodelled:4".to_string(), 1)]);
         }
+
+        let mut unavailable = Rig::new();
+        for index in 4..=6 {
+            unavailable.reader.regs.set(space, index, 0xAAAA);
+        }
+        unavailable.run(&pkt(opcode, &[0xFFFF_FFFC, u32::MAX, 5, 2]));
+        assert_eq!(unavailable.skip("load_register_run_unreadable"), 1);
+        assert!(unavailable.reader.regs.proven(space, 4));
+        assert!(!unavailable.reader.regs.proven(space, 5));
+        assert!(!unavailable.reader.regs.proven(space, 6));
+        assert_eq!(unavailable.reader.reg(space, 5), 0xAAAA);
+
+        let out_of_range = load(&[lo(table), hi(table), 0xFFFF, 2]);
+        assert_eq!(out_of_range.skip(name::REG_BEYOND_FILE), 1);
+        assert!(!out_of_range.reader.regs.proven(space, 5));
         for payload in [1usize, 2, 5] {
             let mut words = vec![lo(table), hi(table), 2, 0, 0];
             words.truncate(payload);

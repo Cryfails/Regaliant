@@ -38,16 +38,17 @@ use crate::gpu::exec::open_pass::ReadKey;
 use crate::gpu::images::{self, DepthRegs, ImageKey, ProvenTarget};
 use crate::gpu::native_pass::clip::stamp::reach::DrawKey;
 use crate::gpu::native_pass::direct::{
-    bindings::{Guest, GuestWords, PartWords},
+    bindings::{Guest, GuestWords, PartWords, ReadLog},
     counts::C2Price,
     plan::{Kind, Lowered, LoweredResource},
-    depth_slots::{self, CloseDraw, LiveStore, PassForms, Refused, SlotArgs, SlotBound, SlotColour, SlotDraw,
+    depth_slots::{self, CloseDraw, LiveStore, PassForms, Refused, SlotArgs, SlotBound, SlotColour, SlotDraw, SlotEpoch,
         SlotPair, SlotPass, SlotRefusal, SlotRun, SlotStore, SlotWords, Witness},
     record::{Class, Field, VertexStream, Version},
     ring::Uploaded,
-    store_client::SealedPair,
+    store_client::{SealedPair, SettleEpoch, SettleSource, Settled, SpanKind},
     walk::PartRecorder,
 };
+use crate::gpu::native_pass::rres_settle::HeldEpoch;
 use crate::gpu::native_pass::packet::{
     depth_pass as dp,
     spot::{DepthBranch, DrawReceipt, PairSlice, SealWindow, SpotPassCapture},
@@ -371,6 +372,38 @@ fn pair_programs(record: &dp::Record, draw: &dp::Draw, pair: &SlotPair) -> Resul
 const WINDOW_OFFSET_UNPROVEN: &str = "window_offset_unproven";
 const WINDOW_OFFSET_NONZERO: &str = "window_offset_nonzero";
 
+/// An armed build that was given no source epoch (the backend has no settle source): the draws' reads could not be
+/// ordered against anything, so nothing is read.
+const EPOCH_UNOPENED: &str = "slot_epoch_unopened";
+
+/// The epoch the backend took from its settle source before the build (`Backend::settle_open`), handed to
+/// `SlotEpoch::open_armed` as the source of that one epoch. It takes no epoch of its own and settles nothing: only the
+/// close's adapter, resumed with the source's epoch behind this stamp, can answer for it.
+struct OpenedEpoch(SettleEpoch);
+
+impl SettleSource for OpenedEpoch {
+    fn settle_epoch(&mut self) -> SettleEpoch { self.0 }
+
+    fn settled(&mut self, _: &ReadLog, _: SpanKind, _: &SettleEpoch) -> Settled { Settled::Unknown("epoch_unopened") }
+}
+
+/// The pass's `SlotEpoch` over the source epoch the backend held: `slot_off` unarmed, `slot_epoch_unopened` with none.
+fn open_epoch(armed: bool, held: Option<HeldEpoch>) -> Result<(SlotEpoch, HeldEpoch), &'static str> {
+    if !armed { return Err(Refused { reason: SlotRefusal::Off, field: "" }.name()); }
+    let held = held.ok_or(EPOCH_UNOPENED)?;
+    let epoch = SlotEpoch::open_armed(armed, &mut OpenedEpoch(held.stamp())).map_err(refused_name)?;
+    Ok((epoch, held))
+}
+
+/// How a build's binds are ordered against the settle source.
+enum Order {
+    /// Every bind is stamped by an epoch opened over this source epoch before the first bind's read (`open_epoch`).
+    Held(Option<HeldEpoch>),
+    /// No epoch: the binds are unstamped and the close refuses them (`bind.epoch`). Only a test builds this way.
+    #[cfg(test)]
+    Unstamped,
+}
+
 const PAIR_PROGRAM_UNPROVEN: &str = "pair_program_unproven";
 const PAIR_PROGRAM_DIFFERS: &str = "pair_program_differs";
 
@@ -508,6 +541,11 @@ pub(in crate::gpu) struct LiveFacts {
     map_gen: u64,
     /// The block with the info words patched in, made by the close's resolve: what is staged and uploaded.
     resolved: OnceCell<Vec<u32>>,
+    /// The pass's settle epoch, taken before the first draw's bind read (`open_epoch`) and consumed by the close's settle
+    /// (`close_draws_ordered`). None: the build was unstamped (a test's), so the close refuses.
+    order: RefCell<Option<SlotEpoch>>,
+    /// The source's own epoch behind `order`, given up once to the close's walk (`Facts::settle_held`).
+    held: RefCell<Option<HeldEpoch>>,
     /// The T#s the resolve found, waiting for the commit.
     pending: RefCell<Vec<(Tsharp, u64)>>,
     /// The T#s the draws sample, filled after the commit (`slots_committed`).
@@ -561,11 +599,14 @@ impl LiveFacts {
     /// Builds the facts at the bind: the seal's capture (looked up once, the census counts it), the record from
     /// `inputs`, then the lowering of every draw and the evaluation of its guest words. Nothing is resolved here: the
     /// bindings are the close's. A refusal names the first thing that is missing or does not hold.
-    pub(in crate::gpu) fn live(win: &SealWindow, capture: Arc<SpotPassCapture>, inputs: BindInputs) -> Result<Self, &'static str> {
+    ///
+    /// `held` is the settle source's epoch the backend took before this call (`Backend::settle_open`): the draws' words
+    /// are read under it and the close answers for them against it. None refuses an armed build (`slot_epoch_unopened`).
+    pub(in crate::gpu) fn live(win: &SealWindow, capture: Arc<SpotPassCapture>, inputs: BindInputs, held: Option<HeldEpoch>) -> Result<Self, &'static str> {
         // (The mapping generation before the reader's own: a move between them only makes the close refuse.)
         let map_gen = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
         let mut guest = Guest::new();
-        let built = Self::build_over(depth_slots::armed(), win, Arc::clone(&inputs.record), capture, &LiveStore, &mut guest, map_gen);
+        let built = Self::build_ordered(depth_slots::armed(), win, Arc::clone(&inputs.record), capture, &LiveStore, &mut guest, map_gen, Order::Held(held));
         // (A refused build drops the credit with the inputs, and the registry's entry goes with it: after the credit is
         // withdrawn and 7B told, by the refusal's name.)
         match built {
@@ -577,11 +618,22 @@ impl LiveFacts {
         }
     }
 
-    /// The build over an explicit record, store and guest words (a test's); `map_gen` is the mapping generation the
-    /// guest words are read under.
+    /// The build over an explicit record, store and guest words (a test's), with unstamped binds: its close refuses
+    /// (`bind.epoch`). `map_gen` is the mapping generation the guest words are read under.
+    #[cfg(test)]
     pub(in crate::gpu) fn build_over<S: SlotStore>(
         armed: bool, win: &SealWindow, record: Arc<dp::Record>, capture: Arc<SpotPassCapture>, store: &S,
         guest: &mut dyn GuestWords, map_gen: u64,
+    ) -> Result<Self, &'static str> {
+        Self::build_ordered(armed, win, record, capture, store, guest, map_gen, Order::Unstamped)
+    }
+
+    /// The build with its binds ordered by `order` (see `Order`): the epoch is opened after the pass's shape checks and
+    /// before the first draw's bind, so no bind read can precede it.
+    #[allow(clippy::too_many_arguments)]
+    fn build_ordered<S: SlotStore>(
+        armed: bool, win: &SealWindow, record: Arc<dp::Record>, capture: Arc<SpotPassCapture>, store: &S,
+        guest: &mut dyn GuestWords, map_gen: u64, order: Order,
     ) -> Result<Self, &'static str> {
         // The record was built over this very capture (the join is by identity, not by lookup order).
         if !std::ptr::eq(record.capture(), &*capture) && !same_pass(record.capture(), &capture) { return Err(dp::Refusal::Identity.name()); }
@@ -632,6 +684,12 @@ impl LiveFacts {
         let pass = unchecked.check_armed(armed).map_err(|refused| pass_name(refused, &unchecked))?;
         let clear = capture.clear.outcome == Some(crate::gpu::native_pass::packet::spot::ClearOutcome::Fills) && !record.clear().is_empty();
 
+        // The pass's epoch, before the first draw's bind (and so before any guest word of the pass is read).
+        let (mut epoch, held) = match order {
+            Order::Held(held) => { let (epoch, held) = open_epoch(armed, held)?; (Some(epoch), Some(held)) }
+            #[cfg(test)]
+            Order::Unstamped => (None, None),
+        };
         let mut lowered = Vec::with_capacity(draws.len());
         let mut packed = Vec::new();
         let mut needs_source = Ok(false);
@@ -647,7 +705,10 @@ impl LiveFacts {
             };
             // The draw's own words, kept to the close (the bind only evaluates and checks the shape).
             let mut kept = PartWords::default();
-            let bound = slot.bind(&stored, guest, &mut kept, &mut packed).map_err(refused_name)?;
+            let bound = match epoch.as_mut() {
+                Some(epoch) => slot.bind_ordered(&stored, guest, &mut kept, &mut packed, epoch),
+                None => slot.bind(&stored, guest, &mut kept, &mut packed),
+            }.map_err(refused_name)?;
             let reads_unread = stored.lowered.pixel.as_ref().is_some_and(|(stage, _)| !stage.resources.is_empty());
             lowered.push(LiveDraw { packet: draw.key.packet, witness: slot.witness, draw: slot, handle: stored.handle, sealed: stored.sealed, words: kept,
                 bound, run: RefCell::new(None), reads_unread });
@@ -655,6 +716,7 @@ impl LiveFacts {
         Ok(Self {
             key: sw_feed::PassKey { epoch: win.epoch, producer: win.producer, bind_serial: win.bind_serial },
             capture, record, target, clear, draws: lowered, packed, map_gen, resolved: OnceCell::new(),
+            order: RefCell::new(epoch), held: RefCell::new(held),
             pending: RefCell::new(Vec::new()), sampled: OnceCell::new(), part: RefCell::new(None), started: Cell::new(false),
             credit: RefCell::new(None), closed_pairs: RefCell::new(Vec::new()), seals: RefCell::new(Vec::new()),
             recorded: RefCell::new(Vec::new()), needs_source,
@@ -861,6 +923,8 @@ impl Facts for LiveFacts {
 
     fn sampled(&self) -> &[(Tsharp, u64)] { self.sampled.get().map_or(&[], Vec::as_slice) }
 
+    fn settle_held(&self) -> Option<HeldEpoch> { self.held.borrow_mut().take() }
+
     /// The close's resolve: the draws' kept reads settled first (the mapping must be the one they were read under),
     /// then every draw resolved in packet order into its run, the info words patched into a copy of the bind's block.
     /// A refusal is the lowering's or the resolver's own name; the runs and the block are made only if all hold.
@@ -868,10 +932,14 @@ impl Facts for LiveFacts {
         let SlotClose { resolver, settle, guest, store, map_gen, written } = close;
         if map_gen != self.map_gen { return Err(SlotRefusal::WordsUnsettled.name()); }
         if self.resolved.get().is_some() { return Err(whole::name::UNSUPPRESSIBLE); }
+        // The epoch the binds were stamped under, spent here: a pass with none (an unstamped build, or one already closed)
+        // settles nothing and resolves nothing.
+        let epoch = self.order.borrow_mut().take().ok_or(SlotRefusal::WordsUnsettled.name())?;
         let items: Vec<CloseDraw<'_>> = self.draws.iter()
             .map(|d| CloseDraw { draw: &d.draw, bound: &d.bound, words: &d.words, handle: d.handle }).collect();
         let mut packed = self.packed.clone();
-        let (runs, sampled, pairs) = depth_slots::close_draws(&items, store, resolver, settle, guest, &mut packed, written).map_err(refused_name)?;
+        let (runs, sampled, pairs) = depth_slots::close_draws_ordered(&items, store, resolver, settle, guest, &mut packed, written, epoch)
+            .map_err(refused_name)?;
         for (draw, run) in self.draws.iter().zip(runs) { *draw.run.borrow_mut() = Some(run); }
         // (The pairs the close's lookups found: the pairs the runs are recorded under.)
         *self.closed_pairs.borrow_mut() = pairs;
@@ -1532,14 +1600,52 @@ mod tests {
         let key = sw_feed::PassKey { epoch: win.epoch, producer: win.producer, bind_serial: win.bind_serial };
         let _ = sw_feed::log::take();
         // A receipt near the packet, not at it: the build refuses by `spot_draw_unread`.
-        let refused = LiveFacts::live(&win, fx::capture_with(vec![receipt(DRAW_AT + 4, true)]), inputs).err();
+        let refused = LiveFacts::live(&win, fx::capture_with(vec![receipt(DRAW_AT + 4, true)]), inputs, None).err();
         assert_eq!(refused, Some("spot_draw_unread"));
         assert_eq!(*events.lock(), ["withdraw:spot_draw_unread", "drop"]);
         assert_eq!(sw_feed::log::take(), [Call::Retire(key, Some("spot_draw_unread"))]);
         // A pass with no credit (the key map off): nothing is told.
         let mut inputs = fx::walk(&fx::proved(), &memory, fx::MAP_GEN).expect("the proved pass walks");
         inputs.credit = None;
-        assert_eq!(LiveFacts::live(&win, fx::capture_with(vec![receipt(DRAW_AT + 4, true)]), inputs).err(), Some("spot_draw_unread"));
+        assert_eq!(LiveFacts::live(&win, fx::capture_with(vec![receipt(DRAW_AT + 4, true)]), inputs, None).err(), Some("spot_draw_unread"));
         assert_eq!(sw_feed::log::take(), Vec::<Call>::new());
+    }
+
+    // ----- the pass's settle epoch (taken before the first bind, spent by the close) -----
+
+    /// A source epoch held under a stamp, as `Backend::settle_open` hands it out (test: none behind the stamp).
+    fn held(stamp: u64) -> HeldEpoch { HeldEpoch::bare(SettleEpoch::new(stamp)) }
+
+    #[test]
+    fn the_epoch_is_opened_over_the_held_source_epoch_and_an_unarmed_or_unheld_build_opens_none() {
+        // Held: the epoch is opened and the source epoch rides along with the same stamp.
+        let (epoch, kept) = open_epoch(true, Some(held(7))).ok().expect("opened");
+        assert_eq!(epoch.binds(), 0);
+        assert_eq!(kept.stamp(), SettleEpoch::new(7));
+        // The opener hands out the held stamp and proves nothing itself.
+        let mut opened = OpenedEpoch(SettleEpoch::new(7));
+        assert_eq!(opened.settle_epoch(), SettleEpoch::new(7));
+        assert_eq!(opened.settled(&ReadLog::default(), SpanKind::Point, &SettleEpoch::new(7)), Settled::Unknown("epoch_unopened"));
+        // No source epoch (the backend has none): refused by name, never a default stamp.
+        assert_eq!(open_epoch(true, None).err(), Some("slot_epoch_unopened"));
+        // Unarmed: `slot_off` first, whether or not an epoch was held.
+        assert_eq!(open_epoch(false, Some(held(7))).err(), Some("slot_off"));
+        assert_eq!(open_epoch(false, None).err(), Some("slot_off"));
+    }
+
+    #[test]
+    fn a_build_with_a_held_epoch_goes_on_past_it_and_one_without_refuses_before_any_bind() {
+        let go = |order: Order| {
+            let memory = fx::Memory::with_root(&offset_pairs(0), &fx::DRAW);
+            let inputs = fx::walk(&fx::proved(), &memory, fx::MAP_GEN).expect("the proved pass walks");
+            let mut guest = Guest::new();
+            let mut capture = Arc::try_unwrap(fx::capture_with(vec![receipt(DRAW_AT, true)])).ok().expect("one owner");
+            depth_over(&mut capture, true, Some([1, 80, 1]), atlas_pairs());
+            LiveFacts::build_ordered(true, &fx::window(), Arc::clone(&inputs.record), Arc::new(capture), &LiveStore, &mut guest, 1, order).err()
+        };
+        // Shape checks refuse first, exactly as before: the epoch is opened only for a pass that reaches its binds.
+        assert_eq!(go(Order::Held(None)), Some("colour_slots_unread"));
+        assert_eq!(go(Order::Held(Some(held(3)))), Some("colour_slots_unread"));
+        assert_eq!(go(Order::Unstamped), Some("colour_slots_unread"));
     }
 }

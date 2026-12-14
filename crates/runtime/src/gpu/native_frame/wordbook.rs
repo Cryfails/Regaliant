@@ -29,6 +29,23 @@ struct Inner {
     overflow: u64,
 }
 
+/// One retained refusal's exact intersection with the CPU word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CpuWordNote {
+    pub start: u64,
+    pub end: u64,
+    pub rseq: u64,
+    pub slot: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct CpuWordWitness {
+    pub generation: u64,
+    pub overflow: u64,
+    /// The index's segments are disjoint, so at most four meet a four-byte word.
+    pub notes: [Option<CpuWordNote>; 4],
+}
+
 /// The index. Every call takes the leaf lock once. The readers (`look`, `covers`: a waiting reader every scan, a CP copy deciding
 /// whether it needs the world lock) share it; a note, a raise, a flip and a forget are the writers.
 #[derive(Default)]
@@ -187,14 +204,37 @@ impl WordBook {
 
     /// What the book says of `[addr, addr + len)`: the newest note over any of its bytes, and the unknown writers.
     pub fn look(&self, addr: u64, len: u64) -> Book {
-        let end = addr.saturating_add(len);
         let g = self.inner.read();
+        Self::look_locked(&g, addr, len, |_, _, _, _| {})
+    }
+
+    /// The CPU decision and all of its four-byte coverage from one take of the same lock.
+    pub(super) fn look_cpu_word(&self, addr: u64) -> (Book, CpuWordWitness) {
+        let g = self.inner.read();
+        let mut witness = CpuWordWitness {
+            generation: self.generation(),
+            overflow: g.overflow,
+            ..CpuWordWitness::default()
+        };
+        let mut next = 0;
+        let end = addr.saturating_add(4);
+        let book = Self::look_locked(&g, addr, 4, |s, e, rseq, slot| {
+            if let Some(note) = witness.notes.get_mut(next) {
+                *note = Some(CpuWordNote { start: s.max(addr), end: e.min(end), rseq, slot });
+                next += 1;
+            }
+        });
+        (book, witness)
+    }
+
+    fn look_locked(g: &Inner, addr: u64, len: u64, mut note: impl FnMut(u64, u64, u64, u8)) -> Book {
+        let end = addr.saturating_add(len);
         let mut refused: Option<(u64, usize)> = None;
-        for (_, &(e, rseq, slot)) in g.seg.range(..end).rev().take_while(|(_, v)| v.0 > addr) {
-            let _ = e;
+        for (&s, &(e, rseq, slot)) in g.seg.range(..end).rev().take_while(|(_, v)| v.0 > addr) {
             if refused.is_none_or(|(r, _)| rseq > r) {
                 refused = Some((rseq, slot as usize));
             }
+            note(s, e, rseq, slot);
         }
         Book { refused, unknown: g.unknown }
     }
@@ -235,6 +275,31 @@ mod tests {
         // A note with no length covers nothing.
         b.note(0x3000, 0x3000, 99, 0);
         assert_eq!(b.look(0x2ffc, 8).refused, None);
+    }
+
+    #[test]
+    fn mask_word_stop_reports_all_intersections_and_book_gaps() {
+        let b = WordBook::default();
+        b.note(0x1000, 0x1002, 7, 1);
+        b.note(0x1003, 0x1007, 9, 2);
+        b.raise(4, 11);
+        b.inner.write().overflow = 2;
+        let (book, witness) = b.look_cpu_word(0x1001);
+        assert_eq!(book, b.look(0x1001, 4));
+        assert_eq!(book.refused, Some((9, 2)));
+        assert_eq!(book.unknown[4], 11);
+        assert_eq!(witness.generation, b.generation());
+        assert_eq!(witness.overflow, 2);
+        assert_eq!(witness.notes, [
+            Some(CpuWordNote { start: 0x1003, end: 0x1005, rseq: 9, slot: 2 }),
+            Some(CpuWordNote { start: 0x1001, end: 0x1002, rseq: 7, slot: 1 }),
+            None,
+            None,
+        ]);
+        let (adjacent, uncovered) = b.look_cpu_word(0x1007);
+        assert_eq!(adjacent.refused, None);
+        assert_eq!(uncovered.notes, [None; 4]);
+        assert_eq!(uncovered.overflow, 2);
     }
 
     #[test]

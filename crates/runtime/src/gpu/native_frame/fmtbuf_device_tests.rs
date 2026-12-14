@@ -32,8 +32,12 @@ struct Buf {
 
 impl Buf {
     fn new(size: usize) -> Buf {
+        Self::with_usage(size, vk::BufferUsageFlags::STORAGE_BUFFER)
+    }
+
+    fn with_usage(size: usize, usage: vk::BufferUsageFlags) -> Buf {
         let c = gvk::ctx();
-        let (buf, mem, ptr) = c.host_buffer(size as u64, vk::BufferUsageFlags::STORAGE_BUFFER).expect("host buffer");
+        let (buf, mem, ptr) = c.host_buffer(size as u64, usage).expect("host buffer");
         let b = Buf { buf, mem, ptr, addr: c.buffer_address(buf), size };
         b.write(&vec![0u8; size]);
         b
@@ -255,7 +259,22 @@ fn run(c: &gvk::Ctx, r: &Run, vertex: bool) {
     run_with_recorder::<Off>(c, r, vertex, None);
 }
 
-fn run_with_recorder<P: PicturePolicy>(c: &gvk::Ctx, r: &Run, vertex: bool, mut rec: Option<&mut VkRecorder<P>>) {
+fn run_with_recorder<P: PicturePolicy>(c: &gvk::Ctx, r: &Run, vertex: bool, rec: Option<&mut VkRecorder<P>>) {
+    let table = bindless::table().expect("table");
+    run_with_table(c, r, vertex, rec, &table, 0, None);
+}
+
+struct RingPush<'a> {
+    ring: &'a Buf,
+    gate: Option<&'a Buf>,
+    seq: u32,
+    queue: u32,
+}
+
+fn run_with_table<P: PicturePolicy>(
+    c: &gvk::Ctx, r: &Run, vertex: bool, mut rec: Option<&mut VkRecorder<P>>, table: &bindless::Table, texel_index: u32,
+    refusal: Option<RingPush<'_>>,
+) {
     let plan = &r.prog.plan;
     // The SGPR data: the user SGPRs (unused by the formatted access), the resources' info blocks, the address block, the bind block.
     let dwords = tr::sgpr_data_dwords_bindless(plan) as usize + 64;
@@ -274,17 +293,27 @@ fn run_with_recorder<P: PicturePolicy>(c: &gvk::Ctx, r: &Run, vertex: bool, mut 
     d[entry(r.prog.fmt)..entry(r.prog.fmt) + 5].copy_from_slice(&[fa as u32, (fa >> 32) as u32, r.len as u32, u32::MAX, r.kind]);
     d[entry(r.prog.plain)..entry(r.prog.plain) + 5].copy_from_slice(&[pa as u32, (pa >> 32) as u32, r.plain.size as u32, u32::MAX, 0]);
     let bind = (tr::bind_info_offset(plan) + tr::BIND_INFO_DWORDS * r.prog.fmt as u32) as usize;
-    d[bind] = 0;
+    d[bind] = texel_index;
     d[bind + 1] = r.bind_word;
     let sgpr = Buf::new(dwords * 4);
     sgpr.write(&d.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
-    // The ring the translation may report holes in: zeroed memory (no lane of these programs names one).
-    let private_ring = rec.is_none().then(|| Buf::new(1 << 16));
-    let ring = rec.as_ref().map_or_else(|| private_ring.as_ref().unwrap().addr, |rec| rec.ring().address());
+    // Tests of refusal entries supply their own initialized ring. Other standalone runs have a zeroed scratch ring.
+    let private_ring = (rec.is_none() && refusal.is_none()).then(|| Buf::new(1 << 16));
+    let ring = match (refusal.as_ref(), rec.as_ref()) {
+        (Some(push), _) => push.ring.addr,
+        (None, Some(rec)) => rec.ring().address(),
+        (None, None) => private_ring.as_ref().unwrap().addr,
+    };
     let mut push = [0u8; bindless::PUSH_BYTES as usize];
     push[16..24].copy_from_slice(&ring.to_le_bytes());
     push[24..32].copy_from_slice(&sgpr.addr.to_le_bytes());
-    let table = bindless::table().expect("table");
+    if let Some(refusal) = refusal {
+        use tr::ring::{PUSH_GATE, PUSH_QUEUE, PUSH_SEQ};
+        let (seq, queue, gate) = (PUSH_SEQ as usize, PUSH_QUEUE as usize, PUSH_GATE as usize);
+        push[seq..seq + 4].copy_from_slice(&refusal.seq.to_le_bytes());
+        push[queue..queue + 4].copy_from_slice(&refusal.queue.to_le_bytes());
+        push[gate..gate + 8].copy_from_slice(&refusal.gate.map_or(0, |buf| buf.addr).to_le_bytes());
+    }
     unsafe {
         let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&r.prog.spirv), None, Site::Test).expect("shader module");
         let layouts = [table.layout];
@@ -359,6 +388,224 @@ fn run_with_recorder<P: PicturePolicy>(c: &gvk::Ctx, r: &Run, vertex: bool, mut 
         c.device.destroy_pipeline(pipe, None);
         c.device.destroy_pipeline_layout(layout, None);
         c.device.destroy_shader_module(module, None);
+    }
+}
+
+const FIELD_TRIAL_EXTRA_SITES: u32 = 28;
+const FIELD_TRIAL_SENTINEL: u32 = 0xabcd_0123;
+
+fn undecided_field_program(extra_sites: u32) -> Prog {
+    // Only lane zero appends, so ring order has no ambiguity between invocations.
+    let mut words = vec![0xbefe_03ff, 1]; // s_mov_b32 exec_lo, 1
+    words.extend([0x7e00_02ff | 7 << 17, FIELD_TRIAL_SENTINEL]); // v_mov_b32 v7, literal
+    let load = op("buffer_load_dword");
+    words.extend(mubuf(load, 0, 4, 0, 4, false, 128));
+    words.extend(mubuf(op("buffer_load_format_x"), 0, 5, 0, 16, false, 128));
+    for n in 0..extra_sites {
+        // Each real access has its own byte offset and can append its own refusals.
+        words.extend(mubuf(load, 0, 8, 0, 32 + 4 * n, false, 128));
+    }
+    words.extend(mubuf(load, 0, 6, 4, 16, false, 128));
+    words.extend(mubuf(op("buffer_store_dwordx4"), 0, 4, 4, 0, false, 128));
+    words.push(0xBF81_0000);
+
+    let code = rdna::decode_program(&words).expect("the field test program decodes");
+    let plan = analysis::analyze(&code, 10, 0);
+    let buffer_sites = plan.inst_res.values().filter(|&&(r, _)| plan.resources[r].kind == ResKind::Buffer).count();
+    assert_eq!(buffer_sites, (4 + extra_sites) as usize);
+    assert_eq!(plan.resources.len(), 2);
+    let fmt = plan.resources.iter().position(|r| r.formatted).expect("a formatted resource");
+    let plain = plan.resources.iter().position(|r| !r.formatted).expect("a plain resource");
+    let resources = plan.resources.iter().map(|r| ResSpec::Buffer {
+        format: if r.formatted { tr::FORMAT_NATIVE } else { 0 }, dst_sel: IDENTITY,
+    }).collect();
+    let spec = base_spec(false, resources);
+    assert!(tr::buffer_ring(&plan, &spec));
+    let out = tr::translate(&code, &plan, &spec).expect("the field test program translates");
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+
+    // Check the helper itself. The compute pass can also introduce loops in main.
+    let module = rspirv::dr::load_words(&out.spirv).expect("translated module parses");
+    let looped_helpers = module.functions.iter().filter(|f| {
+        f.parameters.len() == 7 && f.blocks.iter().flat_map(|b| &b.instructions)
+            .any(|i| i.class.opcode == rspirv::spirv::Op::LoopMerge)
+    }).count();
+    assert_eq!(looped_helpers, (buffer_sites >= 32) as usize);
+    Prog { spirv: out.spirv, plan, fmt, plain }
+}
+
+#[test]
+#[ignore = "run by name on a Vulkan device with the native bindless layout"]
+fn compute_undecided_field_loop_preserves_ring_and_output() {
+    use tr::ring::{ENTRY_BYTES, GATE_BYTES, HEADER_BYTES, KIND_HOLE};
+    use tr::{ADDR_NOT_DECIDED_FORMAT as FORMAT, ADDR_NOT_DECIDED_TYPE as TYPE, ADDR_NOT_DECIDED_WORDS as WORDS};
+
+    let control = undecided_field_program(0);
+    let candidate = undecided_field_program(FIELD_TRIAL_EXTRA_SITES);
+    let _device = crate::mem::test_state::DEVICE.lock();
+    gvk::init().expect("Vulkan compute device");
+    let c = gvk::ctx();
+    let table = bindless::table().expect("bindless table");
+    let data = Buf::new(160);
+    data.write(&[0xff; 160]);
+    let plain = Buf::new(32 * 16);
+    let ring_cap = 64u32;
+    let ring = Buf::new((HEADER_BYTES + ring_cap * ENTRY_BYTES) as usize);
+    let gate = Buf::new(GATE_BYTES as usize);
+    let queue = 2u32;
+    let mut seq = 0x401u32;
+    let mut dispatch = |prog: &Prog, kind, gated: bool, entries: &[(u32, u32)]| {
+        seq += 1;
+        let mut input = [0xee; 32 * 16];
+        input[16..20].copy_from_slice(&0x7856_3412u32.to_le_bytes());
+        plain.write(&input);
+        let mut ring_input = vec![0; ring.size];
+        ring_input[4..8].copy_from_slice(&ring_cap.to_le_bytes());
+        ring.write(&ring_input);
+        gate.write(&[0; GATE_BYTES as usize]);
+        let run = Run {
+            prog, data: &data, base: 0, len: 0, plain: &plain, info: [0, 4, 0, 1],
+            bind_word: 0, soff: 0, kind,
+        };
+        run_with_table::<Off>(c, &run, false, None, &table, 0, Some(RingPush {
+            ring: &ring, gate: gated.then_some(&gate), seq, queue,
+        }));
+
+        // Absent data reads zero. A valid load and a register sentinel show the active store ran.
+        // Every other lane retains its original bytes, including the valid input at byte 16.
+        let output = [0, 0, 0x7856_3412, FIELD_TRIAL_SENTINEL];
+        for (dst, w) in input[..16].chunks_exact_mut(4).zip(output) {
+            dst.copy_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(plain.read().as_slice(), &input, "output for kind {kind:#x}, gate {gated}");
+        assert!(data.read().iter().all(|&value| value == 0xff));
+
+        let bytes = ring.read();
+        ring_input[..4].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        assert_eq!(&bytes[..HEADER_BYTES as usize], &ring_input[..HEADER_BYTES as usize],
+            "ring header for kind {kind:#x}, gate {gated}");
+        let mut records = bytes[HEADER_BYTES as usize..].chunks_exact(ENTRY_BYTES as usize);
+        for (index, &(code, address)) in entries.iter().enumerate() {
+            let want = [seq, code, address, 0, queue, KIND_HOLE, prog.fmt as u32, 0];
+            let want = want.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+            assert_eq!(records.next().unwrap(), want.as_slice(), "entry {index}, kind {kind:#x}, gate {gated}");
+        }
+        assert!(records.flatten().all(|&value| value == 0), "unwritten ring records");
+        let mut gate_output = [0; GATE_BYTES as usize];
+        if gated && !entries.is_empty() {
+            gate_output[..4].copy_from_slice(&(1u32 << prog.fmt).to_le_bytes());
+        }
+        assert_eq!(gate.read().as_slice(), &gate_output, "gate for kind {kind:#x}, gate {gated}");
+    };
+
+    let with_extra_sites = |first: &[(u32, u32)], raw_codes: &[u32]| {
+        let mut entries = first.to_vec();
+        for n in 0..FIELD_TRIAL_EXTRA_SITES {
+            entries.extend(raw_codes.iter().map(|&code| (code, 32 + 4 * n)));
+        }
+        entries
+    };
+    // Format is tested only at the formatted site (byte 16). Raw sites name TYPE and WORDS.
+    let all = [(30, 4), (31, 4), (30, 16), (31, 16), (32, 16)];
+    dispatch(&control, TYPE | WORDS | FORMAT, false, &all);
+    dispatch(&candidate, TYPE | WORDS | FORMAT, false, &with_extra_sites(&all, &[30, 31]));
+    dispatch(&candidate, WORDS | FORMAT, false, &with_extra_sites(&[(31, 4), (31, 16), (32, 16)], &[31]));
+    // The gate shares one bit per resource across all three codes. The first applicable site wins.
+    dispatch(&candidate, TYPE | WORDS | FORMAT, true, &[(30, 4)]);
+    dispatch(&candidate, FORMAT, true, &[(32, 16)]);
+    dispatch(&candidate, 0, false, &[]);
+}
+
+/// One compute shader, three descriptor classes. Mask alternate lanes only during the
+/// load, so the same store reports both the loaded values and the preserved VGPRs.
+#[test]
+#[ignore = "requires a Vulkan device with the native bindless texel arrays"]
+fn compute_bindless_typed_load_preserves_class_bounds_and_exec() {
+    const SENTINEL: u32 = 0xa5a5_5a5a;
+    const DST_SEL: u16 = 5 | 1 << 3 | 4 << 6; // Y, one, X, zero
+    const RECORDS: u32 = 5;
+    const STRIDE: u32 = 8;
+    let mut words = Vec::new();
+    for reg in 4..8 {
+        words.extend([0x7e00_02ff | reg << 17, SENTINEL]); // v_mov_b32 v[reg], literal
+    }
+    words.extend([0xbefe_03ff, 0x5555_5555]); // s_mov_b32 exec_lo, even lanes
+    words.extend(mubuf(op("buffer_load_format_xyzw"), 0, 4, 0, STRIDE, false, 128));
+    words.push(0xbefe_04c1); // s_mov_b64 exec, -1
+    words.extend(mubuf(op("buffer_store_dwordx4"), 0, 4, 4, 0, false, 128));
+    words.push(0xbf81_0000); // s_endpgm
+
+    let code = rdna::decode_program(&words).expect("compute program");
+    let plan = analysis::analyze(&code, 10, 0);
+    let fmt = plan.resources.iter().position(|r| r.formatted).expect("formatted input");
+    let plain = plan.resources.iter().position(|r| r.written).expect("plain output");
+    assert_ne!(fmt, plain);
+    let formats = tr::fmtplan::format_plan(&code, &plan, false).expect("format plan");
+    assert_eq!(formats.texel_of(fmt), Some((NumClass::Any, false)));
+    let access = &formats.texels[0];
+    assert_eq!((formats.texels.len(), access.res, access.own_format), (1, fmt, None));
+    let mut resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0 }; plan.resources.len()];
+    resources[fmt] = ResSpec::Buffer { format: tr::FORMAT_NATIVE, dst_sel: 0 };
+    let out = tr::translate(&code, &plan, &base_spec(false, resources)).expect("translated compute");
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let binding = |class| tr::bindless_sampled_binding(tr::BINDLESS_DIM_TEXEL, class);
+    for class in [NumClass::Float, NumClass::Sint, NumClass::Uint] {
+        assert!(out.bindings.iter().any(|b| b.binding == binding(class)
+            && matches!(b.kind, tr::BindingKind::TexelBuffer(r) if r == fmt)));
+    }
+    let prog = Prog { spirv: out.spirv, plan, fmt, plain };
+
+    let _device = crate::mem::test_state::DEVICE.lock();
+    gvk::init().expect("Vulkan compute device");
+    let c = gvk::ctx();
+    let usage = vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER;
+    let len = u64::from(RECORDS * STRIDE);
+    let data = Buf::with_usage(len as usize, usage);
+    let plain = Buf::new(32 * 16);
+    let mut table = bindless::PrivateTestTable::create().expect("private native bindless table");
+    let limits = fmtbuf::device_limits();
+    let supports = |format, feature| bindless::what_if_texel_support(format, feature).expect("physical device");
+    for (id, class, vk_format, first, step, one) in [
+        (64, NumClass::Float, vk::Format::R32G32_SFLOAT, 0.25f32.to_bits(), 1 << 20, 1.0f32.to_bits()),
+        (63, NumClass::Sint, vk::Format::R32G32_SINT, (-128i32) as u32, 13, 1),
+        (62, NumClass::Uint, vk::Format::R32G32_UINT, 0x8123_0000, 17, 1),
+    ] {
+        let case = Case::new(id, STRIDE, STRIDE, 0, RECORDS).with_dst_sel(DST_SEL);
+        let v = case.vsharp();
+        assert_eq!(v.extent(), len);
+        let (bind, view_class, info) = fmtbuf::texel_view(
+            &limits, &supports, &v, &[access], NumClass::Any, false, STRIDE, len, 0,
+        ).expect("formatted input binding");
+        let TexelBind::View { format, range } = bind else {
+            panic!("{vk_format:?} needs a real texel view for this test");
+        };
+        assert_eq!((format, range, view_class), (vk_format, len, class));
+        let slot = table.0.texel(data.buf, 0, range, format, binding(class)).expect("texel descriptor");
+        assert_ne!(slot.index, 0);
+        let bind_word = fmtbuf::bind_word(Some(view_class.code()), info.swizzle, info.lead, v.unchecked());
+        assert_eq!(bind_word & tr::FMT_RAW, 0);
+        assert_ne!(info.swizzle, 0, "shader applies DST_SEL");
+
+        let record = |i| [first + 2 * i * step, first + (2 * i + 1) * step];
+        let bytes: Vec<_> = (0..RECORDS).flat_map(record).flat_map(u32::to_le_bytes).collect();
+        data.write(&bytes);
+        plain.write(&[0xee; 32 * 16]);
+        let run = Run { prog: &prog, data: &data, base: 0, len, plain: &plain, info: [info.bound, info.stride, info.count, info.index_scale],
+            bind_word, soff: 0, kind: 0 };
+        run_with_table::<Off>(c, &run, false, None, &table.0, slot.index, None);
+        for (lane, bytes) in plain.read().chunks_exact(16).enumerate() {
+            let lane = lane as u32;
+            let want = if lane % 2 == 1 {
+                [SENTINEL; 4]
+            } else if lane + 1 < RECORDS {
+                let [x, y] = record(lane + 1);
+                [y, one, x, 0]
+            } else {
+                [0, one, 0, 0]
+            };
+            let got: [u32; 4] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
+            assert_eq!(got, want, "{class:?}, lane {lane}");
+        }
     }
 }
 
@@ -447,6 +694,24 @@ fn encode(id: u16, regs: [u32; 4]) -> u128 {
         at += w;
     }
     bits
+}
+
+/// The registers a formatted store takes through the V#'s DST_SEL (a value of 2 or 3 reads as 1): channel `k` is the constant 0, the constant
+/// 1 of the format's class, or the register of the R, G, B or A the position selects. The identity is the registers.
+fn store_gather(id: u16, dst_sel: u16, regs: [u32; 4]) -> [u32; 4] {
+    let f = format::gfx10(id).expect("format");
+    let one = if matches!(f.num, Num::Uint | Num::Sint) { 1 } else { 1.0f32.to_bits() };
+    let eff = crate::gpu::desc::effective_dst_sel(dst_sel);
+    let mut out = [0u32; 4];
+    for (k, o) in out.iter_mut().enumerate() {
+        *o = match (eff >> (3 * k)) & 7 {
+            0 => 0,
+            1 => one,
+            s @ 4..=7 => regs[(s - 4) as usize],
+            _ => unreachable!("effective_dst_sel reads 2 and 3 as 1"),
+        };
+    }
+    out
 }
 
 /// One case: a format, a V#'s stride and a constant offset, where the V#'s range starts in the buffer and how many records it has.
@@ -628,7 +893,8 @@ fn check_store(c: &gvk::Ctx, case: Case, l: &Limits, supports: &dyn Fn(vk::Forma
     let mut want = before.clone();
     for lane in 0..32u32 {
         if let Some(ps) = case.positions(lane) {
-            let bits = encode(case.id, regs[lane as usize]);
+            // (The V#'s DST_SEL: channel k of the element is the source position k names, `rdna::translate` `store_sources`.)
+            let bits = encode(case.id, store_gather(case.id, case.dst_sel, regs[lane as usize]));
             for (i, p) in ps.iter().enumerate() {
                 want[case.base as usize + p] = (bits >> (8 * i)) as u8;
             }
@@ -637,6 +903,75 @@ fn check_store(c: &gvk::Ctx, case: Case, l: &Limits, supports: &dyn Fn(vk::Forma
     let got = data.read();
     for i in 0..got.len() {
         assert_eq!(got[i], want[i], "store: format {} stride {} offset {} base {}: byte {i} (V# range {}..{})", case.id, case.stride, case.offset, case.base, case.base, case.base + case.vsharp().extent());
+    }
+}
+
+/// Exercise repeated packing for both legal one-channel and four-channel stores.
+/// The final full-width site gives every returned dword distinct data. Leave a gap between
+/// elements, start off a dword boundary, and keep 13 lanes outside the descriptor.
+#[test]
+fn repeated_raw_store_packs_match_cpu_bytes() {
+    let _g = crate::mem::test_state::DEVICE.lock();
+    let Some(c) = device() else { return };
+    check_repeated_packs(c, true, &[(20, IDENTITY), (20, 1 | 5 << 3 | 6 << 6 | 7 << 9)]);
+    check_repeated_packs(c, false, &[(75, IDENTITY), (75, 7 | 4 << 3 | 1 << 6 | 6 << 9), (54, 4 | 1 << 3 | 6 << 6 | 5 << 9)]);
+}
+
+fn check_repeated_packs(c: &gvk::Ctx, narrow: bool, cases: &[(u16, u16)]) {
+    let mut words = Vec::from(mubuf(op("buffer_load_dwordx4"), 0, 4, 4, 0, false, 128));
+    for j in 0..9 {
+        let name = if narrow && j < 8 { "buffer_store_format_x" } else { "buffer_store_format_xyzw" };
+        words.extend(mubuf(op(name), 0, 4, 0, 1 + 20 * j, false, 128));
+    }
+    words.push(0xBF81_0000);
+    let code = rdna::decode_program(&words).unwrap();
+    let plan = analysis::analyze(&code, 10, 0);
+    let fmt = plan.resources.iter().position(|r| r.formatted).unwrap();
+    let plain = plan.resources.iter().position(|r| r.kind == ResKind::Buffer && !r.formatted).unwrap();
+    let fp = tr::fmtplan::format_plan(&code, &plan, false).unwrap();
+    let sites: Vec<_> = fp.texels.iter().filter(|a| a.res == fmt).collect();
+    assert_eq!(sites.len(), 9);
+    let resources = plan.resources.iter().map(|r| ResSpec::Buffer {
+        format: if r.formatted { tr::FORMAT_NATIVE } else { 0 }, dst_sel: 0xFAC,
+    }).collect();
+    let out = tr::translate(&code, &plan, &base_spec(false, resources)).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let prog = Prog { spirv: out.spirv, plan, fmt, plain };
+    let plain = Buf::new(32 * 16);
+    let data = Buf::new(32 * 192);
+    let before = pattern(32 * 192, 0xcafe);
+    for &(id, dst) in cases {
+        let case = Case::new(id, 192, 1, 0, 19).with_dst_sel(dst);
+        let len = case.range().unwrap();
+        let (bind, class, info) = fmtbuf::texel_view(
+            &Limits::GUARANTEED, &no_view, &case.vsharp(), &sites, case.class, true, case.stride, len, 0,
+        ).unwrap();
+        let TexelBind::Raw { layout, .. } = bind else { panic!("expected raw store") };
+        assert_eq!(info.swizzle == 0, dst == IDENTITY);
+        let bind_word = fmtbuf::bind_word_raw(Some(class.code()), info.swizzle, layout, false);
+        let info = [info.bound, info.stride, info.count, info.index_scale];
+        let mut want = before.clone();
+        let mut input = Vec::new();
+        for lane in 0..32u32 {
+            let v = 1 + lane * 7;
+            let regs = [v, v + 1, v + 2, v + 3];
+            input.extend(regs.into_iter().flat_map(u32::to_le_bytes));
+            for j in 0..9 {
+                let site = Case { offset: 1 + 20 * j, ..case };
+                let Some(ps) = site.positions(lane) else { continue };
+                let supplied = if narrow && j < 8 { [v, 0, 0, 0] } else { regs };
+                let bits = encode(id, store_gather(id, dst, supplied)).to_le_bytes();
+                for (p, byte) in ps.into_iter().zip(bits) {
+                    want[p] = byte;
+                }
+            }
+        }
+        plain.write(&input);
+        data.write(&before);
+        dispatch(c, &Run { prog: &prog, data: &data, base: 0, len, plain: &plain, info, bind_word, soff: 0, kind: fmtbuf::swizzle_kind(&case.vsharp()) });
+        for (i, (byte, expected)) in data.read().into_iter().zip(want).enumerate() {
+            assert_eq!(byte, expected, "format {id} DST_SEL {dst:#x} byte {i}");
+        }
     }
 }
 
@@ -1289,6 +1624,50 @@ fn a_formatted_store_of_the_isa_identity_writes_the_two_components() {
         Case::new(62, 256, 8, 0, 16).with_dst_sel(4 | 5 << 3 | 1 << 6 | 1 << 9),
     ] {
         check_store(c, case, &l, &no_view, None);
+    }
+}
+
+/// `fixlive7b`: the three DST_SEL shapes of a typed buffer store that `fixlive7` refused, by the raw route (a card with no view), on the linear
+/// layout and on AMD's swizzled one: a component the format has selecting a constant (FL7-R1), a permutation of the format's own channels other
+/// than the BGRA twin (FL7-R2), a selector for a component past the format (FL7-R3). The oracle is the one gather (`store_gather`); the bytes
+/// around the element are as they were. The BGRA twin and the identity (must change nothing) are in the list.
+#[test]
+fn a_formatted_store_gathers_its_channels_by_the_v_sharps_dst_sel() {
+    let _g = crate::mem::test_state::DEVICE.lock();
+    let Some(c) = device() else { return };
+    let l = Limits::GUARANTEED;
+    let (r, g, b, a) = (4u16, 5u16, 6u16, 7u16);
+    let word = |x: u16, y: u16, z: u16, w: u16| x | y << 3 | z << 6 | w << 9;
+    let two = [
+        word(r, g, 0, 0),            // the identity (X, Y, 0, 0)
+        word(r, 0, 0, 0),            // R1: Y constant 0
+        word(r, 1, 0, 0),            // R1: Y constant 1
+        word(0, g, 0, 0),            // R1: X constant 0
+        word(g, r, 0, 0),            // R2: swapped
+        word(g, r, 0, 1),            // R2 with the constant 1 past the format
+        word(r, g, r, a),            // past the format selecting channels: the identity
+        word(b, g, 0, 0),            // R3: X takes the component B the format has no channel for
+        word(a, 1, 0, 0),            // R3: X takes A, Y constant 1
+        word(2, 3, 0, 0),            // 2 and 3 read as the constant 1
+    ];
+    let four = [
+        word(r, g, b, a),            // the identity
+        word(g, b, r, a),            // R2: a 3-cycle
+        word(a, b, g, r),            // R2: reversed
+        word(r, g, 0, 1),            // R1: Z constant 0, W constant 1
+        word(r, 1, b, 0),            // R1: Y constant 1, W constant 0
+        word(b, g, r, a),            // the BGRA twin on an 8-bit format, a permutation otherwise
+    ];
+    for (format, words) in [(62u16, &two[..]), (75, &four[..]), (56, &four[..])] {
+        for &dst in words {
+            for case in [
+                Case::new(format, 64, 0, 0, 16).with_dst_sel(dst),
+                Case::new(format, 64, 0, 0, 16).with_dst_sel(dst).swizzled(0, false, 0),
+                Case::new(format, 64, 0, 0, 16).with_dst_sel(dst).swizzled(1, true, 0),
+            ] {
+                check_store(c, case, &l, &no_view, None);
+            }
+        }
     }
 }
 

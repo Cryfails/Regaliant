@@ -245,6 +245,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             MAP_WORK_ROW.prerequisite, |evaluation| take_pending_map_work(evaluation, pending.as_deref()),
             || take_pending_map_work(&mut Evaluation::<Off>::off(), pending.as_deref()));
         let Some(work) = work else { return Ok(()) };
+        self.invalidate_remapped_lends(&work.events, &work.changes);
         self.apply_map_phase(io, DENSE_PHASE_ROW, MapPhase::Dense(&work.events))?;
         self.apply_map_phase(io, SPARSE_PHASE_ROW, MapPhase::Sparse(&work.changes))
     }
@@ -261,7 +262,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 || take_sparse_incarnation(&mut Evaluation::<Off>::off(), ch, find, &self.sparse));
             let Some((base, e, rec)) = matched else { continue };
             let color = e.aspect == vk::ImageAspectFlags::COLOR;
-            let mapped = mapped_layers(&rec.fs, rec.levels, rec.layers, ch.mapped.iter().copied());
+            let mut mapped = mapped_layers(&rec.fs, rec.levels, rec.layers, ch.mapped.iter().copied());
+            // A layer of the shared tail whose own state moved has its tail levels read again from the arena, as a mapped unit's: the region stayed bound,
+            // so the texels the layer left in it (or the zero it now reads) are not the game's until they are copied.
+            add_tail_layers(&mut mapped, &rec.fs, rec.levels, rec.layers, &ch.tails);
             // Rebinding backing does not transfer texels into newly resident
             // units. Revoke the affected cells before a fallible upload.
             if color {
@@ -330,10 +334,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let all: BTreeSet<u32> = (0..layers).collect();
             let dv = device_value_layers(0, base, layers, &layout, view.as_ref(), &all, io.arena);
             if color {
-                for (layer, (first, last)) in mapped_layers(&fs, levels, layers, ch.unmapped.iter().copied()) {
-                    for level in (first..=last).filter(|&level| !mask.resident(layer, level)) {
-                        self.contents.ledger.initialize_cell((base, level, layer));
-                    }
+                let (cleared, revoked) = unbound_cells(&fs, levels, layers, ch.unmapped.iter().copied(), mask);
+                for (layer, level) in revoked {
+                    self.contents.ledger.unprove_cell(&(base, level, layer));
+                }
+                for (layer, level) in cleared {
+                    self.contents.ledger.initialize_cell((base, level, layer));
                 }
             }
             let per_layer = mapped;
@@ -456,6 +462,33 @@ fn mapped_layers(fs: &FormatSparse, levels: u32, layers: u32, mapped: impl IntoI
     per_layer
 }
 
+/// Adds to `per_layer` the tail levels of the layers of `tails` (`ImageChange::tails`: layers of a shared tail region whose own state moved, the region
+/// itself not rebound). A layer outside the image, or an image with no tail levels, adds nothing.
+fn add_tail_layers(per_layer: &mut MappedLayers, fs: &FormatSparse, levels: u32, layers: u32, tails: &[(u32, Residency)]) {
+    let (first, last) = units::part_levels(fs, levels, Part::Tail(super::Tail { layer: 0 }));
+    if tails.is_empty() || first >= levels {
+        return;
+    }
+    for &(layer, _) in tails.iter().filter(|t| t.0 < layers) {
+        let range = per_layer.entry(layer).or_insert((first, last));
+        range.0 = range.0.min(first);
+        range.1 = range.1.max(last);
+    }
+}
+
+/// The (layer, level) cells newly unbound units `unmapped` held, split by the mask after the change: a level with no resident unit left reads the
+/// device's value everywhere (`initialize_cell`, first list); a level that stays partly resident lost the texels of the unbound blocks, so what
+/// recorded writes covered of it no longer holds (`unprove_cell`, second list).
+fn unbound_cells(fs: &FormatSparse, levels: u32, layers: u32, unmapped: impl IntoIterator<Item = Part>, mask: &LevelMask) -> (Vec<(u32, u32)>, Vec<(u32, u32)>) {
+    let (mut cleared, mut revoked) = (Vec::new(), Vec::new());
+    for (layer, (first, last)) in mapped_layers(fs, levels, layers, unmapped) {
+        for level in first..=last {
+            if mask.resident(layer, level) { revoked.push((layer, level)) } else { cleared.push((layer, level)) }
+        }
+    }
+    (cleared, revoked)
+}
+
 fn stage_layers(
     per_layer: &MappedLayers, base: u64, layout: &NativeLayout, arena: &dyn Arena, mask: &LevelMask,
     bytes: &mut Vec<u8>, regions: &mut Vec<Region>, names: &mut BTreeSet<String>,
@@ -528,6 +561,22 @@ pub(crate) mod tests {
     use crate::gpu::native_frame::issue::seam::fakes::OneRun;
     use crate::gpu::native_frame::submit::family::graphics_for_slot;
 
+    #[test]
+    fn unbinding_a_block_of_a_still_resident_level_revokes_its_cover() {
+        let fs = FormatSparse { granularity: [128, 64, 1], flags: ash::vk::SparseImageFormatFlags::empty(), first_tail_lod: 1, tail_size: 0, tail_offset: 0, tail_stride: 0 };
+        let block = |bx| Part::Unit(Unit { layer: 0, level: 0, block: Some((bx, 0)), slab: 0 });
+        // One of two blocks unbound: the level stays resident (ANY unit), so its cover is revoked, never kept.
+        let units = [(block(0), Residency::Resident), (block(1), Residency::NonResident)];
+        let mask = LevelMask::of(&units, 1, 1, &fs);
+        assert_eq!(unbound_cells(&fs, 1, 1, [block(1)], &mask), (vec![], vec![(0, 0)]));
+        // Both unbound: the level reads the device's value.
+        let units = [(block(0), Residency::NonResident), (block(1), Residency::NonResident)];
+        let mask = LevelMask::of(&units, 1, 1, &fs);
+        assert_eq!(unbound_cells(&fs, 1, 1, [block(0), block(1)], &mask), (vec![(0, 0)], vec![]));
+        // Nothing unbound: nothing changes.
+        assert_eq!(unbound_cells(&fs, 1, 1, std::iter::empty::<Part>(), &mask), (vec![], vec![]));
+    }
+
     pub(in crate::gpu::native_frame) fn wifimg_fence_layout_proof_checks_the_held_layer_count_and_layout(witnesses: &mut wf::Witnesses) {
         let base = 0x20_0000;
         let desc = SurfaceDesc { sw_mode: 24, format: 56, width: 256, height: 128,
@@ -548,6 +597,257 @@ pub(crate) mod tests {
         assert_eq!(proof.check_map_layout(DsPlane::Depth, base + 256, &layout, 1, 3),
             Err(DsPlane::Depth.layout_error()));
         assert!(proof.check_map_layout(DsPlane::Depth, base, &layout, 1, 3).is_ok());
+    }
+
+    // Fake handles exercise ownership and ledger transitions only. Device copies are
+    // checked separately by the depth plane round-trip tests.
+    fn lent_plane_fixture(sparse_pair: bool, resident: bool)
+        -> (std::mem::ManuallyDrop<NativeImages>, TargetSpec, DepthLayout, DepthLayout)
+    {
+        use ash::vk::Handle;
+        use crate::gpu::native_frame::images::tests::refill::entry;
+        let base = 0x40_0000;
+        let mut regs = Regs::new();
+        for (addr, value) in [
+            (0x2801C, 127 | 127 << 16), (0x28040, 3 | 24 << 4 | 1 << 29),
+            (0x28044, 1 << 29), (0x28ABC, 1 << 18), (0x28014, 0x8000),
+            (0x28048, (base >> 8) as u32), (0x28050, (base >> 8) as u32),
+        ] {
+            regs.ctx[((addr - 0x28000) / 4) as usize] = value;
+        }
+        let t = depth_target_spec(&regs).unwrap();
+        let proof = DepthLayout::for_target(&t, Some(&htile_bind(&regs, &t)), None).unwrap();
+        regs.ctx[5] += 0x100;
+        let other = DepthLayout::for_target(&t, Some(&htile_bind(&regs, &t)), None).unwrap();
+        let layout = NativeLayout::for_game(&target_desc(&t, true).unwrap()).unwrap();
+        let mut store = std::mem::ManuallyDrop::new(NativeImages::new());
+        store.refills.transfer_caps = Some(TransferCaps::of_device(true));
+        let mut depth = entry(base, layout.clone(), t.format, Made::Depth, 1, 1);
+        depth.depth_layout = Some(proof);
+        let mut colour = entry(base, layout.clone(), vk::Format::R32_SFLOAT, Made::Texture, 1, 1);
+        colour.native_made = true;
+        for (handle, e) in [(1, &mut depth), (2, &mut colour)] {
+            e.image = vk::Image::from_raw(handle);
+            if !sparse_pair { continue; }
+            let fs = FormatSparse { granularity: [128, 128, 1], flags: vk::SparseImageFormatFlags::empty(),
+                first_tail_lod: 1, tail_size: 0, tail_offset: 0, tail_stride: 0 };
+            let state = if resident || handle == 1 { Residency::Resident } else { Residency::NonResident };
+            let parts = vec![(Part::Unit(Unit { level: 0, layer: 0, slab: 0, block: Some((0, 0)) }), state)];
+            let id = store.sparse.next_id();
+            e.sparse = Some(id);
+            store.sparse.insert(id, make::SparseRecord {
+                image: e.image, fs, block_bytes: 65536, memory_type_bits: 1, levels: 1, layers: 1,
+                compressed: false, block_mode: false, geom: units::LevelGeom::of(&layout), extra: Default::default(),
+                stencil: None, mask: LevelMask::of(&parts, 1, 1, &fs), units: parts, view: None,
+            });
+        }
+        store.surf_insert(base, colour);
+        store.lend_depth(base, depth);
+        (store, t, proof, other)
+    }
+
+    #[test]
+    fn sparse_depth_lend_rebind_preserves_taint_and_htile_identity() {
+        for sparse_pair in [false, true] {
+            let (mut s, t, proof, other) = lent_plane_fixture(sparse_pair, true);
+            s.contents.ledger.refuse_levels(t.base, 0, 0, (0, 1));
+            assert_eq!(s.preflight_imports(&t, other), Err(name::TARGET_DEPTH_STORAGE_CHANGED));
+            assert_eq!(s.preflight_imports(&t, proof), Ok(()));
+            let colour = s.take_surface(t.base).unwrap();
+            assert!(s.restore_lent(t.base));
+            assert_eq!(s.active.surfaces[&t.base].format, vk::Format::D32_SFLOAT);
+            assert!(s.contents.ledger.refused.contains(&(t.base, 0, 0)));
+            assert!(s.relend(t.base));
+            s.surf_insert(t.base, colour);
+            assert_eq!(s.preflight_imports(&t, proof), Ok(()));
+            assert!(s.contents.ledger.refused.contains(&(t.base, 0, 0)));
+        }
+        let (s, t, proof, _) = lent_plane_fixture(true, false);
+        assert_eq!(s.preflight_imports(&t, proof), Err(name::TARGET_DEPTH_STORAGE_CHANGED));
+    }
+
+    #[test]
+    fn sparse_depth_lend_drops_before_changed_pages_are_applied() {
+        use ash::vk::Handle;
+        for which in [0, 1, 2] {
+            let (mut s, t, proof, _) = lent_plane_fixture(true, true);
+            let pending = Arc::new(PendingMaps::default());
+            s.sparse.pending = Some(pending.clone());
+            let meta = proof.htile_range().unwrap();
+            let event = super::super::MapEvent { map_gen: 9, start: meta.base, end: meta.base + 4 };
+            let change = ImageChange {
+                id: super::super::SparseId(which), image: vk::Image::from_raw(u64::from(which) + 1),
+                mapped: vec![], unmapped: vec![Part::Unit(Unit { level: 0, layer: 0, slab: 0, block: Some((0, 0)) })],
+                tails: vec![], bind_value: 1, depth: vec![], generation: 9, depth_tracked: which == 0, refusal: None,
+            };
+            s.invalidate_remapped_lends(&[super::super::MapEvent {
+                start: meta.base + meta.len, end: meta.base + meta.len + 4, ..event
+            }], &[]);
+            assert_eq!(s.preflight_imports(&t, proof), Ok(()));
+            if which == 2 { pending.push(vec![event], vec![]); } else { pending.push(vec![], vec![change]); }
+            assert_eq!(s.preflight_imports(&t, proof), Err(name::TARGET_DEPTH_STORAGE_CHANGED));
+            let work = pending.take();
+            s.invalidate_remapped_lends(&work.events, &work.changes);
+            assert!(s.depth_bindings.lent.is_empty());
+            assert_eq!(s.preflight_imports(&t, proof), Err(name::TARGET_DEPTH_STORAGE_CHANGED));
+        }
+    }
+
+    // Fake handles exercise the admission and return path without creating GPU images.
+    fn sparse_stencil_lend_fixture(stencil_resident: bool)
+        -> (std::mem::ManuallyDrop<NativeImages>, TargetSpec, DepthLayout)
+    {
+        use ash::vk::Handle as _;
+        use crate::gpu::native_frame::images::tests::refill::entry;
+
+        let base = 0x40_0000;
+        let stencil_base = 0x44_0000;
+        let sinfo = 1 | 24 << 4 | 1 << 29;
+        let mut regs = Regs::new();
+        for (addr, value) in [
+            (0x2801c, 127 | 127 << 16), (0x28040, 3 | 24 << 4 | 1 << 29),
+            (0x28044, sinfo), (0x28abc, 1 << 18), (0x28014, 0x8000),
+            (0x28048, (base >> 8) as u32), (0x28050, (base >> 8) as u32),
+            (0x2804c, (stencil_base >> 8) as u32), (0x28054, (stencil_base >> 8) as u32),
+        ] {
+            regs.ctx[((addr - 0x28000) / 4) as usize] = value;
+        }
+        let t = depth_target_spec(&regs).unwrap();
+        let stencil_range = stencil_bytes(&t, sinfo, t.stencil_base).unwrap();
+        let proof = DepthLayout::for_target(&t, Some(&htile_bind(&regs, &t)), Some(stencil_range)).unwrap();
+        let layout = NativeLayout::for_game(&target_desc(&t, true).unwrap()).unwrap();
+        let stencil_layout = proof.stencil.unwrap().remap_reference_layout().unwrap();
+        let mut store = std::mem::ManuallyDrop::new(NativeImages::new());
+        store.refills.transfer_caps = Some(TransferCaps::of_device(true));
+        let mut depth = entry(base, layout.clone(), t.format, Made::Depth, 1, 1);
+        depth.aspect |= vk::ImageAspectFlags::STENCIL;
+        depth.depth_layout = Some(proof);
+        depth.stencil = Some((stencil_range.base, stencil_range.len));
+        depth.stencil_sw_mode = t.stencil_sw_mode;
+        let mut colour = entry(base, layout.clone(), vk::Format::R32_SFLOAT, Made::Texture, 1, 1);
+        colour.native_made = true;
+        let mut stencil = entry(stencil_base, stencil_layout.clone(), vk::Format::R8_UINT, Made::Texture, 1, 1);
+        stencil.native_made = true;
+        let depth_fs = FormatSparse { granularity: [128, 128, 1], flags: vk::SparseImageFormatFlags::empty(),
+            first_tail_lod: 1, tail_size: 0, tail_offset: 0, tail_stride: 0 };
+        let stencil_fs = FormatSparse { granularity: [256, 256, 1], ..depth_fs };
+        let registered = StencilGuest { layout: stencil_layout, base: stencil_base, split: Some(stencil_fs) };
+        for (handle, plane_base, e, fs, other) in [
+            (1, base, &mut depth, depth_fs, Some(&registered)),
+            (2, base, &mut colour, depth_fs, None),
+            (3, stencil_base, &mut stencil, stencil_fs, None),
+        ] {
+            e.image = vk::Image::from_raw(handle);
+            let layout = e.layout.as_ref().unwrap();
+            let stencil = other.map(|s| units::StencilIn { layout: &s.layout, base: s.base, split: s.split.as_ref() });
+            let mut parts = units::units_of_planes(layout, plane_base, 1, 1, &[], &fs, stencil, None).unwrap();
+            if handle == 3 && !stencil_resident {
+                parts[0].1 = Residency::NonResident;
+            }
+            let id = store.sparse.next_id();
+            e.sparse = Some(id);
+            store.sparse.insert(id, make::SparseRecord {
+                image: e.image, fs, block_bytes: 65536, memory_type_bits: 1, levels: 1, layers: 1,
+                compressed: false, block_mode: false, geom: units::LevelGeom::of(layout),
+                extra: Default::default(), stencil: other.cloned().map(Box::new),
+                mask: LevelMask::of(&parts, 1, 1, &fs), units: parts, view: None,
+            });
+        }
+        store.surf_insert(base, colour);
+        store.surf_insert(stencil_base, stencil);
+        store.lend_depth(base, depth);
+        (store, t, proof)
+    }
+
+    #[test]
+    fn sparse_depth_lend_keeps_combined_image_with_resident_plain_stencil_copy() {
+        let (mut s, t, proof) = sparse_stencil_lend_fixture(true);
+        assert_eq!(s.preflight_imports(&t, proof), Ok(()));
+        let colour = s.take_surface(t.base).unwrap();
+        assert!(s.restore_lent(t.base));
+        assert_eq!(s.active.surfaces[&t.base].format, vk::Format::D32_SFLOAT_S8_UINT);
+        assert!(s.relend(t.base));
+        s.surf_insert(t.base, colour);
+        assert_eq!(s.preflight_imports(&t, proof), Ok(()));
+
+        let (s, t, proof) = sparse_stencil_lend_fixture(false);
+        assert_eq!(s.preflight_imports(&t, proof), Err(name::TARGET_DEPTH_STORAGE_CHANGED));
+    }
+
+    #[test]
+    fn sparse_depth_lend_carries_only_unchanged_backing_between_frames() {
+        use crate::gpu::native_frame::images::ledger::homes::Home;
+
+        let clean = FrameStart { frame: 1, changed: Arc::default(), prev: PrevWrites::default(), memory: Arc::default() };
+        let (mut s, t, proof) = sparse_stencil_lend_fixture(true);
+        assert_eq!(s.preflight_imports(&t, proof), Ok(()));
+        s.carry_lends(&clean);
+        assert_eq!(s.preflight_imports(&t, proof), Ok(()));
+        let stencil = proof.stencil.unwrap().range();
+        let pending = Arc::new(PendingMaps::default());
+        s.sparse.pending = Some(pending.clone());
+        pending.push(vec![super::super::MapEvent {
+            map_gen: 9, start: stencil.base, end: stencil.base + 4,
+        }], vec![]);
+        assert_eq!(s.preflight_imports(&t, proof), Err(name::TARGET_DEPTH_STORAGE_CHANGED));
+        let work = pending.take();
+        s.invalidate_remapped_lends(&work.events, &work.changes);
+        assert!(s.depth_bindings.lent.is_empty());
+
+        for changed in [t.base, t.stencil_base, proof.htile_range().unwrap().base] {
+            let (mut s, t, proof) = sparse_stencil_lend_fixture(true);
+            let frame = FrameStart { changed: Arc::new([changed & !0xffff].into_iter().collect()), ..clean.clone() };
+            s.carry_lends(&frame);
+            assert_eq!(s.preflight_imports(&t, proof), Err(name::TARGET_DEPTH_STORAGE_CHANGED));
+        }
+
+        let (mut s, t, proof) = sparse_stencil_lend_fixture(true);
+        s.contents.ledger.homes.put(stencil.base, stencil.base + 4, Home::Unknown(hole::READ_BEFORE_WRITE), 4);
+        s.carry_lends(&clean);
+        assert_eq!(s.preflight_imports(&t, proof), Err(name::TARGET_DEPTH_STORAGE_CHANGED));
+    }
+
+    #[test]
+    fn sparse_depth_lend_direct_depth_map_notification_revokes_the_lend() {
+        use ash::vk::Handle as _;
+        use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder};
+
+        let (mut s, t, proof) = sparse_stencil_lend_fixture(true);
+        let borrowed = vk::Image::from_raw(1);
+        let id = *s.sparse.records.iter().find(|(_, record)| record.image == borrowed).unwrap().0;
+        let arena = OneRun { base: t.base, bytes: vec![], save_holes: vec![] };
+        let mut rec = NoteRecorder::default();
+        let mut holes = HoleList::default();
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        let other = ImageChange {
+            id: super::super::SparseId(u32::MAX), image: vk::Image::from_raw(100), mapped: vec![], unmapped: vec![], tails: vec![],
+            bind_value: 0, depth: vec![], generation: 9, depth_tracked: true, refusal: Some(name::PRT_BIND_GRANULARITY),
+        };
+        s.apply_sparse_depth(&mut io, &[other.clone()]);
+        assert_eq!(s.preflight_imports(&t, proof), Ok(()));
+        s.apply_sparse_depth(&mut io, &[ImageChange { id, image: borrowed, ..other }]);
+        assert!(s.depth_bindings.lent.is_empty());
+        assert_eq!(s.preflight_imports(&t, proof), Err(name::TARGET_DEPTH_STORAGE_CHANGED));
+    }
+
+    #[test]
+    fn sparse_depth_lend_combined_rejects_overwritten_or_remapped_stencil() {
+        use crate::gpu::native_frame::images::ledger::homes::Home;
+
+        let (mut s, t, proof) = sparse_stencil_lend_fixture(true);
+        let stencil = proof.stencil.unwrap().range();
+        s.contents.ledger.homes.put(stencil.base, stencil.base + 4, Home::Arena, 4);
+        assert_eq!(s.preflight_imports(&t, proof), Err(name::TARGET_DEPTH_STORAGE_CHANGED));
+
+        let (mut s, t, proof) = sparse_stencil_lend_fixture(true);
+        let entry = &s.active.surfaces[&t.stencil_base];
+        let change = ImageChange {
+            id: entry.sparse.unwrap(), image: entry.image, mapped: vec![], unmapped: vec![], tails: vec![],
+            bind_value: 1, depth: vec![], generation: 9, depth_tracked: false, refusal: None,
+        };
+        s.invalidate_remapped_lends(&[], &[change]);
+        assert!(s.depth_bindings.lent.is_empty());
+        assert_eq!(s.preflight_imports(&t, proof), Err(name::TARGET_DEPTH_STORAGE_CHANGED));
     }
 
     pub(crate) fn map_work_batch() -> rdna::seal::WitnessBatch {
@@ -583,7 +883,7 @@ pub(crate) mod tests {
         e.sparse = Some(id);
         e.image = image;
         let mut change = ImageChange {
-            id, image, mapped: vec![], unmapped: vec![], bind_value: 0, depth: vec![], generation: 7,
+            id, image, mapped: vec![], unmapped: vec![], tails: vec![], bind_value: 0, depth: vec![], generation: 7,
             depth_tracked: false, refusal: None,
         };
         let fs = FormatSparse { granularity: [128, 128, 1], flags: vk::SparseImageFormatFlags::empty(),
@@ -633,8 +933,9 @@ pub(crate) mod tests {
         e.format = vk::Format::D32_SFLOAT_S8_UINT;
         e.sparse = Some(id);
         e.depth_layout = Some(DepthLayout {
-            depth: depth_layout::PlaneLayout::from_native(base, desc, &layout, 1),
+            depth: Some(depth_layout::PlaneLayout::from_native(base, desc, &layout, 1)),
             stencil: Some(depth_layout::PlaneLayout::from_native(stencil_base, sten, &stencil, 1)),
+            conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact,
         });
         e.stencil = Some((stencil_base, stencil.slice_size));
         let fs = FormatSparse { granularity: [128, 128, 1], flags: vk::SparseImageFormatFlags::empty(),
@@ -646,7 +947,7 @@ pub(crate) mod tests {
         };
         let change = |image| ImageChange {
             id, image, mapped: vec![Part::Unit(Unit { layer: 0, level: 0, block: None, slab: 0 })],
-            unmapped: vec![], bind_value: 1, depth: vec![], generation: 7, depth_tracked: false, refusal: None,
+            unmapped: vec![], tails: vec![], bind_value: 1, depth: vec![], generation: 7, depth_tracked: false, refusal: None,
         };
         for (version, aspect, combined, held_image, present, expected) in [
             (0, color, false, image, false, Ok(())),
@@ -721,7 +1022,7 @@ pub(crate) mod tests {
             units: vec![(part, Residency::NonResident)], mask: units::LevelMask::of(&[], 1, 1, &fs), view: None,
         });
         let mut change = ImageChange {
-            id, image, mapped: vec![part], unmapped: vec![], bind_value: 7, depth: vec![], generation: 7,
+            id, image, mapped: vec![part], unmapped: vec![], tails: vec![], bind_value: 7, depth: vec![], generation: 7,
             depth_tracked: false, refusal: None,
         };
         pending.push(vec![event], vec![change.clone()]);

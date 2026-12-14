@@ -264,7 +264,16 @@ pub(super) fn exact_pixel_prefix(regs: &Regs) -> pixel_seal::Inputs {
     let slots = if count_prefix_proved(regs)
         && [SPI_PS_IN_CONTROL, SPI_SHADER_COL_FORMAT].into_iter().all(|addr| regs.proven_addr(addr))
     {
-        pixel_input_count(regs.by_addr(SPI_PS_IN_CONTROL))
+        let control = regs.by_addr(SPI_PS_IN_CONTROL);
+        if pixel_primitive_input_count(control) == 0 {
+            pixel_input_count(control)
+        } else if regs.proven_addr(SPI_VS_OUT_CONFIG) {
+            // The native preflight checks all primitive words before visiting the control prefix.
+            pixel_input_count(control).filter(|&count| (control & PS_VERTEX_INPUT_COUNT_MASK..count)
+                .all(|slot| regs.proven_addr(SPI_PS_INPUT_CNTL_0 + 4 * slot)))
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -418,12 +427,11 @@ pub(super) fn pixel_partitions(
             continue;
         }
 
-        // AMD gc_10_3_0_sh_mask.h defines six NUM_INTERP bits. The native
-        // guard splits them into 0..=32 and 33..=63. With an unknown count,
-        // 0 and 33 represent those branches. Later guards can vary the valid
-        // count again, using the shortest prefix that declares their slot.
-        let count = context(regs, SPI_PS_IN_CONTROL).map(|word| word & 63);
-        let control = prefix.trial.by_addr(SPI_PS_IN_CONTROL) & !63;
+        // The two GFX10.3 counts share a 32-word array. With an unknown control,
+        // 0 and 33 represent the two outcomes, then shorter vertex-only prefixes
+        // vary the declared control slot.
+        let count = context(regs, SPI_PS_IN_CONTROL).map(pixel_input_total);
+        let control = prefix.trial.by_addr(SPI_PS_IN_CONTROL) & !(PS_VERTEX_INPUT_COUNT_MASK | PS_PRIMITIVE_INPUT_COUNT_MASK);
         match count {
             Some(value) => visit(&prefix.trial, Guard::Count, if value <= 32 {
                 "held_num_interp_in_bounds"

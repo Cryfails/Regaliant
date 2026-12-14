@@ -42,6 +42,7 @@ use parking_lot::{Mutex, MutexGuard};
 use rdna::translate::{self as tr};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 /// The engine stops by this name when the device lacks what the table needs.
 pub const UNAVAILABLE: &str = "bindless_unavailable";
@@ -77,6 +78,44 @@ pub const PUSH_RANGE: [vk::PushConstantRange; 1] = [vk::PushConstantRange {
 const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw() | vk::ShaderStageFlags::COMPUTE.as_raw(),
 );
+
+/// Tessellation stages are legal in the fixed interface only where they are enabled.
+pub(in crate::gpu) fn tessellation_enabled() -> bool {
+    crate::gpu::vk::try_ctx().and_then(|ctx| ctx.direct.as_ref()).is_some_and(|direct| direct.capabilities.tessellation)
+}
+
+const TESS_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
+    vk::ShaderStageFlags::TESSELLATION_CONTROL.as_raw() | vk::ShaderStageFlags::TESSELLATION_EVALUATION.as_raw(),
+);
+
+/// The descriptor and push-constant visibility must describe the same enabled stages.
+fn stages() -> vk::ShaderStageFlags {
+    push_range()[0].stage_flags
+}
+
+const fn range_for(stages: vk::ShaderStageFlags) -> [vk::PushConstantRange; 1] {
+    [vk::PushConstantRange {
+        stage_flags: vk::ShaderStageFlags::from_raw(STAGES.as_raw() | stages.as_raw()),
+        offset: 0,
+        size: PUSH_BYTES,
+    }]
+}
+
+static PUSH_RANGE_BASE: [vk::PushConstantRange; 1] = PUSH_RANGE;
+static PUSH_RANGE_MESH: [vk::PushConstantRange; 1] = range_for(vk::ShaderStageFlags::MESH_EXT);
+static PUSH_RANGE_TESS: [vk::PushConstantRange; 1] = range_for(TESS_STAGES);
+static PUSH_RANGE_MESH_TESS: [vk::PushConstantRange; 1] =
+    range_for(vk::ShaderStageFlags::from_raw(vk::ShaderStageFlags::MESH_EXT.as_raw() | TESS_STAGES.as_raw()));
+
+/// The same fixed interface is used to create layouts and shader objects and to push their constants.
+pub fn push_range() -> &'static [vk::PushConstantRange; 1] {
+    match (crate::gpu::offer_mesh::is_enabled(), tessellation_enabled()) {
+        (false, false) => &PUSH_RANGE_BASE,
+        (true, false) => &PUSH_RANGE_MESH,
+        (false, true) => &PUSH_RANGE_TESS,
+        (true, true) => &PUSH_RANGE_MESH_TESS,
+    }
+}
 
 /// What kind of descriptor a binding of the table holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,7 +447,7 @@ pub struct Value {
 
 /// The hash table over a block of dwords (the table's shadow, or a vector in tests). An entry is 16 dwords:
 /// `[0..8)` the key words, `[8]` tag (live bit, or dead bit) | purpose, `[9]` index, `[10]` dim, `[11]` class,
-/// `[12]` binding, `[13]` layout_ok, the rest zero. The tag is written last, so a reader never takes a half-written entry for a live one.
+/// `[12]` binding, `[13]` layout_ok, `[14]` independent sampled pair proof, `[15]` reserved. The tag is written last, so a reader never takes a half-written entry for a live one.
 pub struct KeyIndex<'a> {
     pub mem: &'a mut [u32],
 }
@@ -482,7 +521,8 @@ impl KeyIndex<'_> {
         e[TAG] = 0;
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         e[..8].copy_from_slice(&key.words);
-        e[9..16].copy_from_slice(&[value.index, value.dim, value.class, value.binding, value.layout_ok, 0, 0]);
+        let pair = u32::from(super::compute::runtime_pair_key(key, value.binding));
+        e[9..16].copy_from_slice(&[value.index, value.dim, value.class, value.binding, value.layout_ok, pair, 0]);
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         e[TAG] = TAG_LIVE | key.purpose as u32;
         Ok(at)
@@ -552,16 +592,36 @@ fn layouts_match(slot: vk::ImageLayout, image: vk::ImageLayout, aspect: u32) -> 
                 || (aspect == vk::ImageAspectFlags::STENCIL.as_raw() && image == L::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL)))
 }
 
-static VIEWS: OnceLock<Mutex<HashMap<vk::ImageView, ViewInfo>>> = OnceLock::new();
+/// Every noted view, with the serial it was noted under (a handle Vulkan reuses for a new view is noted under a new serial).
+static VIEWS: OnceLock<Mutex<HashMap<vk::ImageView, (ViewInfo, u64)>>> = OnceLock::new();
 static LAYOUTS: OnceLock<Mutex<HashMap<vk::Image, vk::ImageLayout>>> = OnceLock::new();
+/// The last serial a view was noted under.
+static VIEW_SERIAL: AtomicU64 = AtomicU64::new(0);
+/// Bumped under the views lock whenever a noted view stops being the one its handle names: forgotten before `vkDestroyImageView`,
+/// or its handle noted again for a new view. A reader that took the count before a record trusts the record while the count is unchanged.
+static VIEWS_WITHDRAWN: AtomicU64 = AtomicU64::new(0);
 
 /// The image store made a view (every view, whether or not the table exists yet).
 pub fn note_view(view: vk::ImageView, info: ViewInfo) {
-    VIEWS.get_or_init(Default::default).lock().insert(view, info);
+    let mut views = VIEWS.get_or_init(Default::default).lock();
+    let serial = VIEW_SERIAL.fetch_add(1, SeqCst) + 1;
+    if views.insert(view, (info, serial)).is_some() {
+        VIEWS_WITHDRAWN.fetch_add(1, SeqCst);
+    }
 }
 
 pub(crate) fn view_info(view: vk::ImageView) -> Option<ViewInfo> {
+    view_record(view).map(|(info, _)| info)
+}
+
+/// The view's record while the store holds it, and the serial it was noted under (None: destroyed, or not made by the store).
+pub(crate) fn view_record(view: vk::ImageView) -> Option<(ViewInfo, u64)> {
     VIEWS.get_or_init(Default::default).lock().get(&view).copied()
+}
+
+/// How many noted views were withdrawn (forgotten, or their handle noted again) so far.
+pub(crate) fn views_withdrawn() -> u64 {
+    VIEWS_WITHDRAWN.load(SeqCst)
 }
 
 /// The recorder put `image` in `layout` (every layout change of every image, in the order recorded).
@@ -574,7 +634,10 @@ pub fn note_layout(image: vk::Image, layout: vk::ImageLayout) {
 
 fn forget_view(view: vk::ImageView) {
     if let Some(views) = VIEWS.get() {
-        views.lock().remove(&view);
+        let mut views = views.lock();
+        if views.remove(&view).is_some() {
+            VIEWS_WITHDRAWN.fetch_add(1, SeqCst);
+        }
     }
 }
 
@@ -1369,24 +1432,35 @@ fn texel_replay_reports_slot_before_conditional_view_verdict() {
 }
 
 #[cfg(test)]
+pub(super) struct PrivateTestTable(pub(super) Table);
+
+#[cfg(test)]
+impl PrivateTestTable {
+    pub(super) fn create() -> Result<Self, String> {
+        Table::create().map(Self)
+    }
+}
+
+#[cfg(test)]
+impl Drop for PrivateTestTable {
+    fn drop(&mut self) {
+        self.0.drop_texel_views();
+        let c = ctx();
+        unsafe {
+            c.device.destroy_descriptor_pool(self.0.pool, None);
+            c.device.destroy_descriptor_set_layout(self.0.layout, None);
+            c.device.destroy_sampler(self.0.null_sampler, None);
+            c.device.destroy_buffer(self.0.key_buffer, None);
+            c.device.free_memory(self.0.key_mem, None);
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn collect_texel_witnesses(batch: &mut rdna::seal::WitnessBatch) {
     use crate::gpu::vk::test_failure::{Call, with_failures};
     use super::issue::allwhy::what_if::wifrange::seal_fixtures::varied;
 
-    struct PrivateTable(Table);
-    impl Drop for PrivateTable {
-        fn drop(&mut self) {
-            self.0.drop_texel_views();
-            let c = ctx();
-            unsafe {
-                c.device.destroy_descriptor_pool(self.0.pool, None);
-                c.device.destroy_descriptor_set_layout(self.0.layout, None);
-                c.device.destroy_sampler(self.0.null_sampler, None);
-                c.device.destroy_buffer(self.0.key_buffer, None);
-                c.device.free_memory(self.0.key_mem, None);
-            }
-        }
-    }
     struct Buffer(vk::Buffer, vk::DeviceMemory);
     impl Drop for Buffer {
         fn drop(&mut self) {
@@ -1407,7 +1481,7 @@ pub(super) fn collect_texel_witnesses(batch: &mut rdna::seal::WitnessBatch) {
     let usage = vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER;
     let (buffer, memory) = c.device_buffer(bytes, usage).expect("private texel backing");
     let backing = Buffer(buffer, memory);
-    let mut private = PrivateTable(Table::create().expect("private bindless table"));
+    let mut private = PrivateTestTable::create().expect("private bindless table");
     let table = &mut private.0;
     let binding = tr::bindless_sampled_binding(tr::BINDLESS_DIM_TEXEL, tr::NumClass::Float);
     let format = vk::Format::R32G32B32A32_SFLOAT;
@@ -1502,7 +1576,7 @@ fn table_bindings(sizes: &[u32]) -> Vec<(u32, vk::DescriptorType, u32)> {
 /// each binding as (binding, descriptor type, count, stage flags, binding flags). Pure data: no device, no table.
 pub fn layout_shape() -> (u32, Vec<(u32, i32, u32, u32, u32)>) {
     let bindings = table_bindings(&layout_sizes()).into_iter()
-        .map(|(b, ty, n)| (b, ty.as_raw(), n, STAGES.as_raw(), TABLE_BINDING_FLAGS.as_raw()))
+        .map(|(b, ty, n)| (b, ty.as_raw(), n, stages().as_raw(), TABLE_BINDING_FLAGS.as_raw()))
         .collect();
     (TABLE_LAYOUT_FLAGS.as_raw(), bindings)
 }
@@ -1593,7 +1667,7 @@ impl Table {
         unsafe {
             let flags = TABLE_BINDING_FLAGS;
             let bindings: Vec<_> = table_bindings(&array_sizes).into_iter()
-                .map(|(b, ty, n)| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(n).stage_flags(STAGES))
+                .map(|(b, ty, n)| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(n).stage_flags(stages()))
                 .collect();
             let binding_flags = vec![flags; bindings.len()];
             let mut bf = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
@@ -2221,6 +2295,37 @@ mod destroy_audit;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A noted view is held under its serial until forgotten; its handle noted again for another view is a new record, and each
+    /// stop counts as a withdrawal. Other tests may note views concurrently, so counts are compared only as increases.
+    #[test]
+    fn a_forgotten_or_renoted_view_handle_is_withdrawn_and_renumbered() {
+        use ash::vk::Handle;
+        let (view, other) = (vk::ImageView::from_raw(0x0B87_0001), vk::ImageView::from_raw(0x0B87_0002));
+        let info = |base| ViewInfo { image: vk::Image::from_raw(0x0B87_1000), base, levels: (0, 1), layers: (0, 1), aspect: 1, volume: false };
+        assert_eq!(view_record(view), None);
+        note_view(view, info(0x4_0000));
+        note_view(other, info(0x6_0000));
+        let (first, serial) = view_record(view).unwrap();
+        assert_eq!((first.base, view_info(view).map(|v| v.base)), (0x4_0000, Some(0x4_0000)));
+        let count = views_withdrawn();
+        // The handle reused for a view over another surface: a new record and serial, and a withdrawal of the old one.
+        note_view(view, info(0x5_0000));
+        let (second, again) = view_record(view).unwrap();
+        assert_eq!(second.base, 0x5_0000);
+        assert!(again > serial);
+        assert!(views_withdrawn() > count);
+        let count = views_withdrawn();
+        forget_view(view);
+        assert_eq!(view_record(view), None);
+        assert!(views_withdrawn() > count);
+        // Control: forgetting a view never noted, or forgetting it twice, leaves the other view's record as it was.
+        let kept = view_record(other).unwrap();
+        forget_view(vk::ImageView::from_raw(0x0B87_0003));
+        forget_view(view);
+        assert_eq!(view_record(other), Some(kept));
+        forget_view(other);
+    }
 
     /// A descriptor made for a depth-stencil read-only layout stays valid while the image is in the split layout that keeps the
     /// viewed aspect read-only (Vulkan, "Image Layouts"); it is not valid for the other aspect's split layout or an attachment.

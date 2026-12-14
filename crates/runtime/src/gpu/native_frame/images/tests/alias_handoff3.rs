@@ -86,12 +86,12 @@ pub(super) fn done(mut s: NativeImages) {
 }
 
 pub(super) fn plane(proof: DepthLayout, layer: u32) -> (u64, u64) {
-    let r = proof.depth.layers_range(layer, 1).unwrap();
+    let r = proof.dz().layers_range(layer, 1).unwrap();
     (r.base, r.base + r.len)
 }
 
 pub(super) fn htile(proof: DepthLayout, layer: u32) -> (u64, u64) {
-    let r = proof.depth.htile_layers((layer, 1)).unwrap();
+    let r = proof.dz().htile_layers((layer, 1)).unwrap();
     (r.base, r.base + r.len)
 }
 

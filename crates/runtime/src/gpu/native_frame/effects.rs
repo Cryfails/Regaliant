@@ -1517,6 +1517,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             // Lane S: the label, the clock stamp and the interrupt are effects of the queue's next batch, written by the
             // completion thread once the queue's timeline passes it. Counted here as the step 1 path counts them.
             let mut effects = Vec::new();
+            let mut label = false;
             if write {
                 if !self.host.mapped(a, 8) {
                     self.note_skip(name::RELEASE_MEM_OUTSIDE_MEMORY);
@@ -1526,10 +1527,12 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                     1 => {
                         effects.push(Effect::Label { addr: a, value: data as u32 as u64, wide: false });
                         self.counts.labels += 1;
+                        label = true;
                     }
                     2 => {
                         effects.push(Effect::Label { addr: a, value: data, wide: true });
                         self.counts.labels += 1;
+                        label = true;
                     }
                     _ => {
                         // The device's timestamp at this place, written to the word when the batch is done (`gamestamp`).
@@ -1554,7 +1557,21 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                             crate::heapprobe::word_write(crate::heapprobe::WordStage::Booked, a, data, slot, batch);
                         }
                     }
-                    Err(Stop(n)) => self.stop(n, self.cur_packet),
+                    Err(Stop(n)) => {
+                        self.stop(n, self.cur_packet);
+                        return;
+                    }
+                }
+                // A live engine submits a memory label's batch at the packet, as the CP hands the work before an end-of-pipe
+                // label to the GPU when it reaches it: held to the end of the game submission, the label stays a pending CPU
+                // effect that every GPU read of its range on another queue refuses (`gpu_read_of_pending_cp_effect`). The
+                // label is still written only by the completion thread once the timeline passes the batch. The spine
+                // submits in value order and holds a batch whose foreign waits are not submitted. Stamps and interrupts keep
+                // their batch for the usual submit points. Cost: one device call per label release that has no other one.
+                if label && self.live.is_some() {
+                    if let Err(Stop(n)) = s.flush(slot) {
+                        self.stop(n, self.cur_packet);
+                    }
                 }
             }
             return;
@@ -1730,7 +1747,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
         let budget = host.wait_budget();
         let start = Instant::now();
         if let Some(f) = self.wait_flag {
-            f.store(true, Ordering::SeqCst);
+            crate::gpu::park_reader(f);
         }
         let mut spins = 0u32;
         let mut passed = false;
@@ -1958,6 +1975,14 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
 
     /// Lane S: WAIT_REG_MEM against guest memory, on the queue's timeline. A wait that cannot be met ends by name.
     fn wait_mem_spine(&mut self, s: &super::submit::Spine, slot: usize, req: WaitReq) -> Flow {
+        static LABEL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let label = LABEL.get_or_init(|| {
+            let text = std::env::var("DS_LR_WAIT_LABEL").ok()?;
+            u64::from_str_radix(text.trim_start_matches("0x"), 16).ok()
+        });
+        if *label == Some(req.addr) && !self.compute && !super::live::game_host() {
+            crate::info!("LR WAIT slot={slot} pc={:#x} label={:#x} reference={:#x}", self.cur_packet, req.addr, req.reference);
+        }
         let start = Instant::now();
         let end = s.wait_mem_for(slot, req, self.wait_flag, self.consumers_read_unguarded());
         let waited = start.elapsed().as_nanos() as u64;

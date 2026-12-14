@@ -175,8 +175,8 @@ pub fn note_scratch(buffer: ash::vk::Buffer, size: u64) {
 }
 
 /// A buffer is held until a submit completes (`slot`: the queue slot whose call recorded the work that reads it).
-pub fn note_held(buffer: ash::vk::Buffer, size: u64, what: &'static str, slot: usize) {
-    let va = address(buffer);
+pub(super) fn note_held(device: &crate::gpu::vk::Ctx, buffer: ash::vk::Buffer, size: u64, what: &'static str, slot: usize) {
+    let va = device.buffer_address(buffer);
     NAMES.lock().note_held(raw(buffer), va, size, what, slot);
 }
 

@@ -129,6 +129,120 @@ pub fn rect_of(state: &EmitState) -> Rect {
     state.scissor_bounds()
 }
 
+/// Why `viewport_reach` gives no box (census names, never a guess).
+pub mod reach_why {
+    /// Points, lines, line or point polygon mode, patches and anything else whose fragments Vulkan does not hold inside the viewport.
+    pub const PRIMITIVE: &str = "viewport_reach_primitive";
+    /// Overestimating conservative rasterization grows a primitive past the viewport edge.
+    pub const CONSERVATIVE: &str = "viewport_reach_conservative";
+    /// A viewport that is not a finite rectangle.
+    pub const VIEWPORT: &str = "viewport_reach_viewport";
+}
+
+/// The pixels a viewport rectangle can touch: every pixel that overlaps `[x, x + width] x [y, y + height]` (a negative height is Vulkan's flipped
+/// viewport), so a sample anywhere in the pixel, subpixel snapping included, is inside. `None` for a non-finite or absurd viewport.
+fn viewport_pixels(v: vk::Viewport) -> Option<Rect> {
+    let edge = |a: f32, len: f32| {
+        let (lo, hi) = (f64::from(a), f64::from(a) + f64::from(len));
+        (lo.is_finite() && hi.is_finite() && lo.abs() < 1e9 && hi.abs() < 1e9).then(|| (lo.min(hi).floor() as i64, lo.max(hi).ceil() as i64))
+    };
+    let ((x0, x1), (y0, y1)) = (edge(v.x, v.width)?, edge(v.y, v.height)?);
+    Some((x0.max(0), y0.max(0), x1, y1))
+}
+
+/// The box of pixels the draw's primitives can write, from what the recorded Vulkan draw itself holds: its viewports and scissors (the second value,
+/// `inside`, is always true: a bound, not a cover). Vulkan (Primitive Clipping, Controlling the Viewport): a triangle is clipped to the clip volume
+/// before the viewport transform, so each of its fragments lies inside its viewport, and the scissor then bounds it; the viewport index of a draw
+/// that writes one picks a pair, so the box of all pairs holds it. Points and lines are not held (a point has a size, a wide line a width), nor a
+/// polygon mode of either, a patch (its tessellation may output them), nor overestimating conservative rasterization. Pixels outside the box are
+/// not written by this draw, so a render area cut to it leaves them as they were, and only its own pixels need old contents
+/// (VkRenderingInfo: renderArea is the area "affected by the render pass instance"). Independent of the vertex data: it answers where
+/// `coverproof` cannot read the positions. Cost: a few float compares per viewport.
+pub fn viewport_reach(state: &EmitState) -> Result<(Rect, bool), &'static str> {
+    use vk::PrimitiveTopology as T;
+    if state.polygon_mode != vk::PolygonMode::FILL
+        || !matches!(state.topology, T::TRIANGLE_LIST | T::TRIANGLE_STRIP | T::TRIANGLE_FAN | T::TRIANGLE_LIST_WITH_ADJACENCY | T::TRIANGLE_STRIP_WITH_ADJACENCY)
+    {
+        return Err(reach_why::PRIMITIVE);
+    }
+    if state.pa.conservative == crate::gpu::native_pass::direct::part::Conservative::Over {
+        return Err(reach_why::CONSERVATIVE);
+    }
+    let pair = |viewport: vk::Viewport, scissor: &vk::Rect2D| -> Result<Rect, &'static str> {
+        let (vx0, vy0, vx1, vy1) = viewport_pixels(viewport).ok_or(reach_why::VIEWPORT)?;
+        let (sx0, sy0) = (i64::from(scissor.offset.x).max(0), i64::from(scissor.offset.y).max(0));
+        let (sx1, sy1) = (i64::from(scissor.offset.x) + i64::from(scissor.extent.width), i64::from(scissor.offset.y) + i64::from(scissor.extent.height));
+        Ok((vx0.max(sx0), vy0.max(sy0), vx1.min(sx1), vy1.min(sy1)))
+    };
+    let mut reach: Rect = (0, 0, 0, 0);
+    let pairs = std::iter::once((vk::Viewport::from(state.viewport), &state.scissor)).chain(state.extra.iter().map(|(v, s)| (vk::Viewport::from(*v), s)));
+    for (viewport, scissor) in pairs {
+        let r = pair(viewport, scissor)?;
+        if r.2 > r.0 && r.3 > r.1 {
+            reach = if reach.2 <= reach.0 || reach.3 <= reach.1 { r } else { (reach.0.min(r.0), reach.1.min(r.1), reach.2.max(r.2), reach.3.max(r.3)) };
+        }
+    }
+    Ok((reach, true))
+}
+
+#[cfg(test)]
+mod viewport_reach_tests {
+    use super::*;
+
+    fn draw(viewport: (f32, f32, f32, f32), scissor: (i32, i32, u32, u32)) -> EmitState {
+        let mut s = EmitState::default();
+        s.topology = vk::PrimitiveTopology::TRIANGLE_LIST;
+        s.viewport = vk::Viewport { x: viewport.0, y: viewport.1, width: viewport.2, height: viewport.3, min_depth: 0.0, max_depth: 1.0 }.into();
+        s.scissor = vk::Rect2D { offset: vk::Offset2D { x: scissor.0, y: scissor.1 }, extent: vk::Extent2D { width: scissor.2, height: scissor.3 } };
+        s
+    }
+
+    #[test]
+    fn a_triangle_draw_is_held_by_its_viewport_inside_its_scissor() {
+        let wide = (0, 0, 1920, 540);
+        assert_eq!(viewport_reach(&draw((0.0, 0.0, 534.0, 98.0), wide)), Ok(((0, 0, 534, 98), true)));
+        // A fractional edge reaches every pixel it overlaps; a flipped viewport and one hanging off the surface are clipped to the surface.
+        assert_eq!(viewport_reach(&draw((10.5, 3.25, 20.25, 4.0), wide)), Ok(((10, 3, 31, 8), true)));
+        assert_eq!(viewport_reach(&draw((0.0, 98.0, 534.0, -98.0), wide)), Ok(((0, 0, 534, 98), true)));
+        assert_eq!(viewport_reach(&draw((-40.0, -5.0, 100.0, 50.0), wide)), Ok(((0, 0, 60, 45), true)));
+        // The scissor bounds it when it is the smaller one.
+        assert_eq!(viewport_reach(&draw((0.0, 0.0, 1920.0, 540.0), (16, 8, 100, 50))), Ok(((16, 8, 116, 58), true)));
+        // Nothing inside the scissor: an empty box.
+        assert_eq!(viewport_reach(&draw((0.0, 0.0, 10.0, 10.0), (20, 20, 5, 5))).map(|(r, _)| r.2 <= r.0), Ok(true));
+    }
+
+    #[test]
+    fn a_draw_with_a_viewport_index_is_held_by_the_box_of_every_pair() {
+        let mut s = draw((0.0, 0.0, 100.0, 100.0), (0, 0, 1920, 540));
+        s.extra = vec![(vk::Viewport { x: 300.0, y: 200.0, width: 50.0, height: 40.0, min_depth: 0.0, max_depth: 1.0 }.into(),
+            vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 1920, height: 540 } })];
+        assert_eq!(viewport_reach(&s), Ok(((0, 0, 350, 240), true)));
+    }
+
+    #[test]
+    fn what_vulkan_does_not_hold_inside_the_viewport_gives_no_box() {
+        let wide = (0, 0, 1920, 540);
+        for topology in [vk::PrimitiveTopology::POINT_LIST, vk::PrimitiveTopology::LINE_LIST, vk::PrimitiveTopology::LINE_STRIP, vk::PrimitiveTopology::PATCH_LIST] {
+            let mut s = draw((0.0, 0.0, 534.0, 98.0), wide);
+            s.topology = topology;
+            assert_eq!(viewport_reach(&s), Err(reach_why::PRIMITIVE), "{topology:?}");
+        }
+        for mode in [vk::PolygonMode::LINE, vk::PolygonMode::POINT] {
+            let mut s = draw((0.0, 0.0, 534.0, 98.0), wide);
+            s.polygon_mode = mode;
+            assert_eq!(viewport_reach(&s), Err(reach_why::PRIMITIVE));
+        }
+        let mut s = draw((0.0, 0.0, 534.0, 98.0), wide);
+        s.pa.conservative = crate::gpu::native_pass::direct::part::Conservative::Over;
+        assert_eq!(viewport_reach(&s), Err(reach_why::CONSERVATIVE));
+        s.pa.conservative = crate::gpu::native_pass::direct::part::Conservative::Under;
+        assert!(viewport_reach(&s).is_ok());
+        for bad in [(f32::NAN, 0.0, 8.0, 8.0), (0.0, 0.0, f32::INFINITY, 8.0), (0.0, 0.0, 8.0, f32::NAN)] {
+            assert_eq!(viewport_reach(&draw(bad, wide)), Err(reach_why::VIEWPORT));
+        }
+    }
+}
+
 /// The register word that names which slices of a surface a target views (CB_COLORn_VIEW, DB_RENDER_VIEW): two draws
 /// share what they wrote only when they view the same slices.
 pub fn view_word(regs: &Regs, plane: Plane, slot: u32) -> u32 {

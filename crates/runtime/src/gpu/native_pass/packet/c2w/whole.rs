@@ -23,6 +23,7 @@ use super::span_own;
 pub(in crate::gpu) use super::whole_inputs::BindInputs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::direct::{bindings::GuestWords, depth_slots::{SlotResolver, SlotStore}, ring::Uploaded, store_client::SettleSource};
+use crate::gpu::native_pass::rres_settle::HeldEpoch;
 use crate::gpu::exec::open_pass::{DrawWitness, OpenPass, PassRefusal, ReadGen, ReadKey};
 use crate::gpu::exec::{Exec, open_pass, rres::{BackingHold, depth_pass::CloseInput, handback as hb}, settled::{Span, SpanPacket}};
 use crate::gpu::images::{ImageKey, ProvenTarget};
@@ -828,10 +829,16 @@ pub(in crate::gpu) trait Backend {
     /// mapping generation (every draw's bindings are resolved inside it), then ends it: the write set and the streamout
     /// proof (`end`), R-RES's `finish`, and its one commit (the settle of the copied ranges over `end`'s span, the
     /// re-read, the batch check). A refusal keeps R-RES's own name. A test backend with no executor runs nothing.
-    fn slot_walk(&mut self, end: &SlotEnd<'_>, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
-        let _ = (end, resolve);
+    /// `held` is the epoch `settle_open` gave at the bind, handed back for the draws' kept reads: the settle source of
+    /// `SlotClose` answers for it, and for no other.
+    fn slot_walk(&mut self, end: &SlotEnd<'_>, held: Option<HeldEpoch>, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        let _ = (end, held, resolve);
         Ok(())
     }
+    /// The settle source's epoch for the pass, taken at the bind before the pass's first guest read (the facts' build)
+    /// and held until the close (`slot_walk`). None: this backend has no source to take one from, and an armed pass built
+    /// without it refuses `slot_epoch_unopened`.
+    fn settle_open(&mut self) -> Option<HeldEpoch> { None }
     /// Uploads the pass's packed SGPR words into the recording batch's ring (the part's one upload). A test backend
     /// has no ring.
     fn stage_sgpr(&mut self, words: &[u32]) -> Result<Uploaded, &'static str> { let _ = words; Ok(Uploaded::default()) }
@@ -893,6 +900,9 @@ pub(in crate::gpu) trait Facts {
     /// The close's resolve (inside `Backend::slot_walk`): every draw's kept bind reads settled, then every draw's index
     /// and resources resolved and the info words patched into the SGPR words. The answers wait for the commit.
     fn resolve_slots(&self, close: SlotClose<'_>) -> Result<(), &'static str> { let _ = close; Ok(()) }
+    /// The source epoch the build was opened under, given up once for `Backend::slot_walk` (the close's settle source
+    /// resumes it). None: the facts hold none (or it was given up already).
+    fn settle_held(&self) -> Option<HeldEpoch> { None }
     /// After the one commit succeeded: fills `sampled` and makes the SGPR words final.
     fn slots_committed(&self) {}
     /// Makes the part from the staged upload: every draw's run pushed, before the draws are appended.
@@ -946,6 +956,14 @@ pub(in crate::gpu) trait FactsSource {
     /// `inputs` builds the bind's inputs from the seal's capture (called at most once).
     fn facts(&self, win: &SealWindow, inputs: &mut dyn FnMut(Arc<seal::SpotPassCapture>) -> Result<BindInputs, &'static str>)
         -> Result<Box<dyn Facts>, &'static str>;
+    /// `facts` with the settle source's epoch the backend took before the build's first guest read (`Backend::settle_open`).
+    /// A source that reads no ordered guest words ignores it.
+    fn facts_held(&self, win: &SealWindow, held: Option<HeldEpoch>, inputs: &mut dyn FnMut(Arc<seal::SpotPassCapture>) -> Result<BindInputs, &'static str>)
+        -> Result<Box<dyn Facts>, &'static str>
+    {
+        let _ = held;
+        self.facts(win, inputs)
+    }
 }
 
 /// The live source: the seal must be closed (named refusals from the capture, one lookup the census counts), the bind's
@@ -957,10 +975,16 @@ impl FactsSource for LiveSource {
     fn facts(&self, win: &SealWindow, inputs: &mut dyn FnMut(Arc<seal::SpotPassCapture>) -> Result<BindInputs, &'static str>)
         -> Result<Box<dyn Facts>, &'static str>
     {
+        self.facts_held(win, None, inputs)
+    }
+
+    fn facts_held(&self, win: &SealWindow, held: Option<HeldEpoch>, inputs: &mut dyn FnMut(Arc<seal::SpotPassCapture>) -> Result<BindInputs, &'static str>)
+        -> Result<Box<dyn Facts>, &'static str>
+    {
         let sealed = crate::gpu::native_pass::census::counted(win, seal::spot_pass(win.epoch, win.producer, win.bind_serial));
         let capture = sealed.map_err(seal::Refusal::name)?;
         let bound = inputs(Arc::clone(&capture))?;
-        Ok(Box::new(super::whole_facts::LiveFacts::live(win, capture, bound)?))
+        Ok(Box::new(super::whole_facts::LiveFacts::live(win, capture, bound, held)?))
     }
 }
 
@@ -1146,8 +1170,11 @@ impl<S> WholeCp<S> {
             // The inputs (F1) are built inside the facts, from the seal's one capture: the command words and every pair
             // table are copied here, at the bind, the record is built over the copies.
             let accepted = port.accepted(win.epoch);
+            // The source's epoch, taken here: before the facts' build reads the first guest word of any draw, and held to
+            // the close (`slot_walk`).
+            let held = port.backend().and_then(|be| be.settle_open());
             // (Kept outside this closure: a refusal after the facts exist withdraws their credit by name before it drops.)
-            let facts: &dyn Facts = &**kept.insert(source.facts(win, &mut |capture| {
+            let facts: &dyn Facts = &**kept.insert(source.facts_held(win, held, &mut |capture| {
                 let accepted = accepted.ok_or(name::INPUTS)?;
                 live_inputs(win, capture, accepted, read, crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire))
             })?);
@@ -1442,7 +1469,7 @@ fn close_inner<P: Port>(port: &mut P, walk: &mut Walk<P::State>, id: u64, timing
     // The slot bindings (fix 12), after the record and the backing recheck and before anything is uploaded or recorded:
     // one walk resolves every draw, one commit, the sampled list is filled, then the hazard check over it (F2).
     let t0 = tick(timing);
-    be.slot_walk(&end, &mut |close| facts_ref.resolve_slots(close))?;
+    be.slot_walk(&end, facts_ref.settle_held(), &mut |close| facts_ref.resolve_slots(close))?;
     facts_ref.slots_committed();
     be.hazards(facts_ref.sampled(), &mut keys).map_err(PassRefusal::name)?;
     note(timing, C2Phase::Bindings, t0);
@@ -1564,7 +1591,7 @@ fn to_handback(rec: prep::PassRecord<(), ()>, hold: BackingHold, target: ProvenT
 /// guest reader and the live store; then the walk ends (`close_resolver::finish`: the write set, the streamout proof,
 /// R-RES's `finish`) and its answers are committed once: the settle of the copied ranges over `end`'s span, the re-read
 /// of them, the batch check. Any refusal drops every answer and keeps R-RES's name.
-fn close_walk(exec: &Exec, end: &SlotEnd<'_>, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+fn close_walk(exec: &Exec, end: &SlotEnd<'_>, held: Option<HeldEpoch>, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
     use crate::gpu::native_pass::{direct::bindings::Guest, rres_settle::{CopySettle, CopySpan, RresSettle}, rres_slot};
     // No span could be listed (the record's veto, or an unprotected own packet): refused by that name before anything is
     // reserved or resolved.
@@ -1583,7 +1610,13 @@ fn close_walk(exec: &Exec, end: &SlotEnd<'_>, resolve: &mut dyn FnMut(SlotClose<
     let mut resolver = super::close_resolver::native(&mut arena, &mut resolver_guest, stamp);
     {
         let mut guest = Guest::new();
-        let mut settle = RresSettle::with_span(exec.settle_source(), span);
+        // The draws' kept reads are answered against the epoch the bind took before its first read (`Backend::settle_open`,
+        // held in the facts): the adapter resumes that epoch and takes no new one. None held: it holds nothing, and a
+        // settle against it refuses `epoch_stale`.
+        let mut settle = match held {
+            Some(held) => RresSettle::resume(exec.settle_source(), span, held),
+            None => RresSettle::with_span(exec.settle_source(), span),
+        };
         resolve(SlotClose {
             resolver: &mut resolver, settle: &mut settle, guest: &mut guest, store: &crate::gpu::native_pass::direct::depth_slots::LiveStore,
             map_gen: crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire),
@@ -1628,11 +1661,15 @@ impl Backend for Exec {
     }
     fn hazards(&self, sampled: &[(Tsharp, u64)], keys: &mut Vec<ImageKey>) -> Result<(), PassRefusal> { self.pass_close_hazards_sampled(sampled, keys) }
     fn slots_available(&self) -> Result<(), &'static str> { super::close_resolver::available().map_err(|refusal| refusal.0) }
-    fn slot_walk(&mut self, end: &SlotEnd<'_>, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+    fn settle_open(&mut self) -> Option<HeldEpoch> {
+        use crate::gpu::native_pass::rres_settle::RresSettle;
+        Some(RresSettle::new(self.settle_source()).hold())
+    }
+    fn slot_walk(&mut self, end: &SlotEnd<'_>, held: Option<HeldEpoch>, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
         // R-RES's resolver (`RresSlots`, behind `CloseSlots`) over this pass's upload arena and a guest reader: its names
         // pass through, and so does the arena's own refusal. It answers an index (the draw's own args) and a plain vertex
         // buffer; an image or sampler still refuses `rres_native_source_missing`.
-        close_walk(self, end, resolve)
+        close_walk(self, end, held, resolve)
     }
     fn stage_sgpr(&mut self, words: &[u32]) -> Result<Uploaded, &'static str> { self.stage_c2w_sgpr(words).map_err(|why| why.name()) }
     fn draw_end(&self) -> Option<(u64, u64)> { Some(self.pass_draw_end()) }
@@ -1930,7 +1967,7 @@ mod tests {
         fn private(&self) -> bool { self.private }
         fn record(&self, _: prep::PassRecord<(), ()>, _: Option<BackingHold>, _: ProvenTarget) -> Result<(), &'static str> { logged("record"); Ok(()) }
         fn slots_available(&self) -> Result<(), &'static str> { self.slots_gone.map_or(Ok(()), Err) }
-        fn slot_walk(&mut self, end: &SlotEnd<'_>, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        fn slot_walk(&mut self, end: &SlotEnd<'_>, _held: Option<HeldEpoch>, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
             logged("walk");
             ENDS.with_borrow_mut(|ends| ends.push((end.packets.to_vec(), end.members.to_vec(), end.written.clone(), end.streamout,
                 end.own.to_vec(), end.refused)));

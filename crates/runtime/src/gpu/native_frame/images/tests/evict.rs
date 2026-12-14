@@ -168,6 +168,8 @@ fn entry(base: u64, n: u64) -> Entry {
         stencil_hole: false,
         stencil_fill: None,
         stencil_absorbed: false,
+        carried: Vec::new(),
+        stencil_served: None,
         stencil_tiled: false,
         stencil_sw_mode: 0,
         depth_layout: None,
@@ -1036,6 +1038,25 @@ fn a_waiting_sparse_image_does_not_hold_the_plain_images_behind_it() {
 // fixm6dev: a store that made no device object never reaches the process device
 // ---------------------------------------------------------------------------------------------
 
+/// Check the lookup route without constructing a device or sending a fake handle to one.
+#[test]
+fn staging_fault_names_require_the_stores_device() {
+    let (_, hold) = include_str!("../../images.rs").split_once("fn hold_as(").unwrap();
+    let (hold, _) = hold.split_once("fn scratch_for(").unwrap();
+    let lines: Vec<_> = hold.lines().map(str::trim).collect();
+    assert_eq!(hold.matches("faultnames::note_held(").count(), 1);
+    assert!(lines.windows(3).any(|w| w == [
+        "if let Some(device) = self.owned_device() {",
+        "super::faultnames::note_held(device, buffer, bytes, kind.name(), self.contents.ledger.slot);",
+        "}",
+    ]));
+
+    let (_, note) = include_str!("../../faultnames.rs").split_once("fn note_held(device:").unwrap();
+    let (note, _) = note.split_once("pub fn forget(").unwrap();
+    assert!(note.contains("let va = device.buffer_address(buffer);"));
+    assert!(!note.contains("try_ctx(") && !note.contains("= address("));
+}
+
 /// A pure store (made-up handles; the process device, if any, is another test's) hands images to the reaper, releases staging, ends and drops:
 /// no Vulkan call is made for a handle no device made (Vulkan, vkDestroyImage: the image "must be a valid VkImage handle"; a parallel run
 /// destroyed made-up handles on the real device and lost it). The books are updated and the images counted in `NO_DEVICE_FREED`.
@@ -1065,8 +1086,9 @@ fn a_store_that_made_no_device_object_never_reaches_the_process_device() {
     assert!(s.active.placer.placed_of(&[img(1), img(2), img(3)]).iter().all(Option::is_none), "the placer's books gave their ranges back");
     // Staging a pure store holds is made-up too.
     s.hold(super::super::super::memstat::Kind::Upload, vk::Buffer::from_raw(7), vk::DeviceMemory::from_raw(7), 64);
+    assert_eq!((s.transfers.staging.len(), s.transfers.staging_bytes), (1, 64));
     s.release_staging();
-    assert!(s.transfers.staging.is_empty());
+    assert_eq!((s.transfers.staging.len(), s.transfers.staging_bytes), (0, 0));
     // And the store ends holding a surface with made-up handles: the drop makes no Vulkan call.
     s.surf_insert(base_of(9), entry(base_of(9), 9));
     assert!(s.owned_device().is_none());
@@ -1083,10 +1105,20 @@ fn a_store_that_made_a_device_object_owns_the_process_device_and_frees_as_before
     assert!(std::ptr::eq(c, hold.ctx), "one device per process");
     assert!(std::ptr::eq(s.owned_device().unwrap(), hold.ctx));
     let (buffer, memory, _) = c.host_buffer(4096, vk::BufferUsageFlags::TRANSFER_SRC).expect("a host buffer");
+    let va = c.buffer_address(buffer);
     s.hold(super::super::super::memstat::Kind::Upload, buffer, memory, 4096);
     assert_eq!(s.transfers.staging.len(), 1);
+    let named = || crate::gpu::native_frame::faultnames::describe(va, va, va)
+        .iter().any(|line| line.contains("native staging buffer (upload,"));
+    if c.device_addresses {
+        assert_ne!(va, 0, "the real staging buffer is addressable");
+        assert!(named(), "the real staging buffer was registered for device faults");
+    }
     s.release_staging();
     assert!(s.transfers.staging.is_empty(), "the device buffer was destroyed");
+    if c.device_addresses {
+        assert!(!named(), "the destroyed staging buffer was forgotten");
+    }
     // The reaper's free of a store with a device runs on the device (nothing to free here: the counter does not move).
     let before = super::super::evict::NO_DEVICE_FREED.load(Ordering::Relaxed);
     s.reap_evict(&Gate::open());

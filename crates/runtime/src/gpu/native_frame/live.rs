@@ -30,21 +30,25 @@ use super::live_ring::LiveRings;
 use super::lr::count;
 use super::issue::arena::{DevRun, DeviceRuns};
 use super::issue::barrier::{ClearEvidence, Hazards, Held as DepthPattern, ImageIntent, ImgStep, Initialize, Steps as ImageSteps, Subresources, Unbounded, note_layout, record_step, record_steps};
+use super::issue::seam::{FillPoint, FillStart, LiveTextureMemory, RangeMark, RecordedFill};
 use super::issue::seam::{Arena, BufRef, CompareFacts, Ctx, DispatchConsumer, DumpFacts, FrameStart, Hole, HoleSink, ImageStore, ImageUse, ImageUses, Io, LiveBook, Recorder, ShaderStore, Span, Surface, Unrun, UnrunBook, Use, hole};
 use super::lockstat::{self, Counts, Flight, InCall};
 use super::reader::{CommandCtx, CommandHook, Reader};
 use super::savefmt::RegSeed;
 use super::regs::Regs;
 use super::submit::{MAX_QUEUES, Spine, Stop};
+use super::submit::pending::{GPU_READ_OF_PENDING_CP_EFFECT, ReadRefusal};
 use ash::vk::{self, Handle};
 use parking_lot::Mutex;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+mod mask_word_stop;
+mod refusal_census;
 mod stream_row;
 
 /// Refusal and hole names of the live engine. Stable: the boot's scorer matches them.
@@ -83,7 +87,10 @@ pub mod name {
     /// A STOP's chain ended at a reader of a surface or range whose writer the live host never booked (no refused or skipped command
     /// is known to have fetched the surface for writing, or the book dropped it): a named gap, with the surface base.
     pub const WRITER_UNBOOKED: &str = "writer_unbooked";
-    /// A STOP's chain ended at a writer that left the refused-command ring (the ring keeps the newest `RING_CAP`).
+    pub const WRITER_INPUT_UNKNOWN: &str = "writer_input_unknown";
+    pub const WRITER_RANGE_UNBOOKED: &str = "writer_range_unbooked";
+    pub const WRITER_CANDIDATE: &str = "writer_candidate";
+    /// A STOP's chain ended at a writer that left the bounded refused-command ring.
     pub const WRITER_EVICTED: &str = "writer_evicted";
     /// A STOP's chain ended at a surface whose booked writer was replaced by a later command's (the book keeps the newest per surface).
     pub const WRITER_OVERWRITTEN: &str = "writer_overwritten";
@@ -123,12 +130,639 @@ struct CpWord {
     seq: u64,
 }
 
+// A home stamp identifies a ledger entry. A separate handle identifies the declaration
+// which survived until recording. Never infer one from the other or from queue progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipSource {
+    Cell { image: vk::Image, writer: u64, index: u32, view: vk::ImageView },
+    Buffer(BufRef),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClipBinding {
+    range: GuestRange,
+    source: ClipSource,
+    slot: usize,
+    batch: u64,
+    cb: vk::CommandBuffer,
+    map: u64,
+    events: u64,
+    cp: u64,
+    backing: crate::mem::DirectBacking,
+    // The CPU reset-ledger stamp: a writer-unproven backing holds only while
+    // write watching shows no CPU write after it (`mem::cell_watch`).
+    watch: u64,
+}
+
+impl ClipBinding {
+    fn capture(spine: &Spine, range: GuestRange, source: ClipSource, slot: usize, batch: u64, cb: vk::CommandBuffer) -> Option<Self> {
+        let end = range.base.checked_add(range.len)?;
+        if range.len == 0 || (range.base | end) & 3 != 0 || slot >= MAX_QUEUES || batch == 0
+            || cb == vk::CommandBuffer::null() || crate::mem::has_writable_import_alias(range.base, end)
+        { return None; }
+        let map = crate::mem::MAP_GEN.load(Ordering::Acquire);
+        let events = super::copyfresh::global().latest();
+        let watch = crate::mem::cell_watch::stamp();
+        let backing = crate::mem::direct_backing(range.base, end)?;
+        let cp = spine.clip_cp_stamp();
+        let binding = Self { range, source, slot, batch, cb, map, events, cp, backing, watch };
+        binding.current(spine, range).then_some(binding)
+    }
+
+    // An array view whose layers lie in separate direct allocations. Each
+    // layer keeps its own physical backing; the view range only names them.
+    fn capture_layers(spine: &Spine, range: GuestRange, count: u32, source: ClipSource, slot: usize, batch: u64,
+        cb: vk::CommandBuffer) -> Option<(Self, Vec<crate::mem::DirectBacking>)> {
+        let end = range.base.checked_add(range.len)?;
+        if count < 2 || range.len == 0 || range.len % u64::from(count) != 0 || (range.base | end) & 3 != 0
+            || slot >= MAX_QUEUES || batch == 0 || cb == vk::CommandBuffer::null()
+            || crate::mem::has_writable_import_alias(range.base, end)
+        { return None; }
+        let stride = range.len / u64::from(count);
+        if stride & 3 != 0 { return None; }
+        let map = crate::mem::MAP_GEN.load(Ordering::Acquire);
+        let events = super::copyfresh::global().latest();
+        let watch = crate::mem::cell_watch::stamp();
+        let runs = crate::mem::direct_backing_runs(map, &[(range.base, end)])?;
+        let pieces = (0..u64::from(count)).map(|i| {
+            let lo = range.base.checked_add(i.checked_mul(stride)?)?;
+            let hi = lo.checked_add(stride)?;
+            runs.iter().find(|run| run.guest <= lo && hi <= run.end())?.covering(lo, hi)
+        }).collect::<Option<Vec<_>>>()?;
+        let cp = spine.clip_cp_stamp();
+        let binding = Self { range, source, slot, batch, cb, map, events, cp, backing: pieces[0], watch };
+        pieces.iter().enumerate().all(|(i, &backing)| {
+            let r = GuestRange { base: range.base + i as u64 * stride, len: stride };
+            Self { range: r, backing, ..binding }.current(spine, r)
+        }).then_some((binding, pieces))
+    }
+
+    // An array view no single capture took, judged layer by layer. A layer
+    // without its own current direct backing is None: the command still
+    // writes it, so it is cut and books nothing.
+    fn capture_members(spine: &Spine, range: GuestRange, count: u32, source: ClipSource, slot: usize, batch: u64,
+        cb: vk::CommandBuffer) -> Option<(Self, Vec<Option<crate::mem::DirectBacking>>)> {
+        let end = range.base.checked_add(range.len)?;
+        if count < 2 || range.len == 0 || range.len % u64::from(count) != 0 || (range.base | end) & 3 != 0
+            || slot >= MAX_QUEUES || batch == 0 || cb == vk::CommandBuffer::null()
+        { return None; }
+        let stride = range.len / u64::from(count);
+        if stride & 3 != 0 { return None; }
+        let map = crate::mem::MAP_GEN.load(Ordering::Acquire);
+        let events = super::copyfresh::global().latest();
+        let watch = crate::mem::cell_watch::stamp();
+        let runs = crate::mem::direct_backing_runs(map, &[(range.base, end)])?;
+        let cp = spine.clip_cp_stamp();
+        let pieces: Vec<_> = (0..u64::from(count)).map(|i| {
+            let lo = range.base + i * stride;
+            runs.iter().find(|run| run.guest <= lo && lo + stride <= run.end())?.covering(lo, lo + stride)
+        }).collect();
+        let binding = Self { range, source, slot, batch, cb, map, events, cp, backing: pieces.iter().flatten().next().copied()?, watch };
+        let pieces = pieces.into_iter().enumerate().map(|(i, piece)| piece.filter(|&backing| {
+            let r = GuestRange { base: range.base + i as u64 * stride, len: stride };
+            Self { range: r, backing, ..binding }.current(spine, r)
+        })).collect();
+        Some((binding, pieces))
+    }
+
+    fn current(self, spine: &Spine, r: GuestRange) -> bool {
+        let Some(end) = r.base.checked_add(r.len) else { return false };
+        if r.len == 0 || r.base < self.range.base || end > self.range.base + self.range.len { return false; }
+        let Some(physical) = self.backing.physical.checked_add(r.base - self.range.base) else { return false };
+        let piece = crate::mem::DirectBacking { physical, len: r.len, ..self.backing };
+        let fresh = super::copyfresh::global();
+        // A CPU-writable or aliased exposure leaves the writer unproven. Only
+        // write watching that saw no CPU write since the stamp replaces it.
+        let unwritten = || crate::mem::cell_watch::unwritten_since((r.base, end), piece, self.watch, self.map).is_ok();
+        crate::mem::MAP_GEN.load(Ordering::Acquire) == self.map
+            && spine.clip_cp_current(r.base, end, self.cp)
+            && (crate::mem::direct_backing_current(piece) || unwritten())
+            && !crate::mem::has_writable_import_alias(r.base, end)
+            && (fresh.latest() == self.events || !fresh.changed_since(&[(r.base, r.len)], self.events))
+            && crate::mem::MAP_GEN.load(Ordering::Acquire) == self.map
+    }
+}
+
+/// An array view's reservation exit is reported on its own budget. Early
+/// single-layer misses must not hide it (their shared budget is eight).
+pub(super) fn array_reserve_trace(count: u32) -> bool {
+    static ARRAY_EXITS: AtomicU64 = AtomicU64::new(0);
+    count > 1 && ARRAY_EXITS.fetch_add(1, Ordering::Relaxed) < 16
+}
+
+/// How the kernel's direct runs divide `lo..hi` into `count` layers. A report
+/// of why no capture took the range; it gates nothing.
+fn backing_shape(lo: u64, hi: u64, count: u32, runs: &[crate::mem::BackingRun]) -> &'static str {
+    if lo >= hi { return "empty"; }
+    let mut at = lo;
+    for run in runs.iter().filter(|run| run.end() > lo && run.guest < hi) {
+        if run.guest > at { return "gap"; }
+        at = at.max(run.end());
+    }
+    if at < hi { return "gap"; }
+    if runs.iter().any(|run| run.guest <= lo && hi <= run.end()) { return "one_allocation"; }
+    let n = u64::from(count);
+    let held = |i: u64| {
+        let a = lo + i * ((hi - lo) / n);
+        runs.iter().any(|run| run.guest <= a && a + (hi - lo) / n <= run.end())
+    };
+    if count > 1 && (hi - lo) % n == 0 && (0..n).all(held) { "per_layer" } else { "split" }
+}
+
+/// The direct runs under a range no capture took: (shape, runs without a writer proof, writable import alias,
+/// what write watching says of the whole range now).
+fn cell_backing_report(r: GuestRange, count: u32) -> (&'static str, usize, bool, &'static str) {
+    let Some(end) = r.base.checked_add(r.len) else { return ("overflow", 0, false, "-") };
+    let alias = crate::mem::has_writable_import_alias(r.base, end);
+    let map = crate::mem::MAP_GEN.load(Ordering::Acquire);
+    let watch = crate::mem::direct_backing(r.base, end).map_or("no_backing", |b| {
+        crate::mem::cell_watch::unwritten_since((r.base, end), b, crate::mem::cell_watch::stamp(), map)
+            .map_or_else(|refusal| refusal.name(), |()| "unwritten")
+    });
+    match crate::mem::direct_backing_runs(map, &[(r.base, end)]) {
+        Some(runs) => (backing_shape(r.base, end, count, &runs), runs.iter().filter(|run| !run.writer_protected).count(), alias, watch),
+        None => ("map_moved", 0, alias, watch),
+    }
+}
+
+/// The caller index of `mem::WW_WHO_NAMES` a cell claim's take is counted under ("other").
+const CELL_TAKE_WHO: usize = 7;
+
+/// The reset-ledger stamp a claim may keep after its own take: the ledger moved by that take alone (one note when it
+/// reset a page, none when it found none). Any other move is another take, which may have reset a page written after
+/// this one, so the claim keeps nothing.
+fn sole_take_stamp(before: u64, after: u64, found: bool) -> Option<u64> {
+    (before.checked_add(u64::from(found)) == Some(after)).then_some(after)
+}
+
+/// A writer-unproven backing that write watching refused for want of a date. A native boot takes no CPU write marks
+/// (`wwprobe`: only the old core's start-up machinery does), so a page the CPU wrote once stays marked and no later write
+/// can be told from it (`cell_watch::Refusal::Marked`). One take of `r`'s marks through the shared take
+/// (`precache::take_written_for`: front end 2, texture tracking, the zero-known bits and the reset ledger are each told
+/// what it found) dates every such write before this claim's writer. The stamp just after it, if this take alone moved
+/// the ledger (`sole_take_stamp`). None: no write watching here, the probe owns the marks, a writable alias, or the take
+/// failed or raced. Nothing is proven here: the capture still asks `cell_watch` from this stamp on.
+fn take_cell_marks(r: GuestRange) -> Option<u64> {
+    let end = r.base.checked_add(r.len).filter(|&e| e > r.base)?;
+    if !crate::mem::write_watched() || crate::sections::on() || super::wwprobe::on()
+        || crate::mem::has_writable_import_alias(r.base, end)
+    { return None; }
+    let before = crate::mem::cell_watch::stamp();
+    let mut pages = Vec::new();
+    crate::gpu::precache::take_written_for(r.base, r.len, &mut pages, None, CELL_TAKE_WHO)?;
+    sole_take_stamp(before, crate::mem::cell_watch::stamp(), !pages.is_empty())
+}
+
+/// A cell view's captures: the whole view, its layers in separate allocations, each layer on its own.
+type CellCaptures = (Option<ClipBinding>, Option<(ClipBinding, Vec<crate::mem::DirectBacking>)>,
+    Option<(ClipBinding, Vec<Option<crate::mem::DirectBacking>>)>);
+
+/// Captures taken after a claim's own take hold only if each was stamped at that take (`take_cell_marks`) and one held:
+/// an older stamp sees the take's own reset, a newer one may miss another take's.
+fn captures_dated(c: &CellCaptures, stamp: u64) -> bool {
+    let (whole, split, members) = c;
+    let watches = [whole.map(|b| b.watch), split.as_ref().map(|s| s.0.watch), members.as_ref().map(|m| m.0.watch)];
+    let held = whole.is_some() || split.is_some() || members.as_ref().is_some_and(|m| m.1.iter().any(Option::is_some));
+    held && watches.iter().flatten().all(|&w| w == stamp)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClipTicket {
+    id: u64,
+    binding: ClipBinding,
+}
+
+impl ClipTicket {
+    // Only split a reservation that captured one contiguous, current
+    // physical allocation for the exact view. The stamp stays per layer.
+    fn member(self, layer: u32, count: u32) -> Option<Self> {
+        self.member_backed(layer, count, None)
+    }
+
+    // A layer's own booked backing replaces the slice of a contiguous view's.
+    fn member_backed(self, layer: u32, count: u32, own: Option<crate::mem::DirectBacking>) -> Option<Self> {
+        let mut b = self.binding;
+        let ClipSource::Cell { image, writer, index, view } = b.source else { return None };
+        let i = layer.checked_sub(index)?;
+        if i >= count || (own.is_none() && b.range.len != b.backing.len) || b.range.len % u64::from(count) != 0 { return None; }
+        let len = b.range.len / u64::from(count);
+        if len == 0 || len & 3 != 0 || own.is_some_and(|p| p.len != len) { return None; }
+        let offset = len.checked_mul(u64::from(i))?;
+        b.range = GuestRange { base: b.range.base.checked_add(offset)?, len };
+        b.backing = match own {
+            Some(p) => p,
+            None => crate::mem::DirectBacking { physical: b.backing.physical.checked_add(offset)?, len, ..b.backing },
+        };
+        b.source = ClipSource::Cell { image, writer, index: layer, view };
+        Some(Self { binding: b, ..self })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipProof {
+    Cell { layer: u64 },
+    Word(u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClipRow {
+    end: u64,
+    ticket: ClipTicket,
+    // A reservation vetoes older claims but cannot supply a single byte.
+    proof: Option<(u64, ClipProof)>,
+}
+
+#[derive(Default, Debug)]
+struct ImageClips {
+    // A claim blocks the entire image immediately. Only its own reservation
+    // can keep disjoint siblings, and only publication makes them usable.
+    pending: Option<u64>,
+    // A single recorded command may prove a separate rectangle for each
+    // selected layer. Only that command can finish the remaining receipts.
+    array: Option<u64>,
+    layers: BTreeMap<u32, ClipTicket>,
+}
+
+impl ClipBinding {
+    fn disjoint_sibling(self, other: Self) -> bool {
+        let ClipSource::Cell { image, writer, index, view } = self.source else { return false };
+        let ClipSource::Cell { image: img, writer: base, index: layer, view: old } = other.source else { return false };
+        // live_cell_range has already checked the exact storage view and
+        // slice against the held layout. A different VA alone is insufficient.
+        let separate = |a: u64, b: u64| match (a.checked_add(self.range.len), b.checked_add(other.range.len)) {
+            (Some(a_end), Some(b_end)) => a_end <= b || b_end <= a,
+            _ => false,
+        };
+        image == img && writer == base && index != layer && view != old
+            && view != vk::ImageView::null() && old != vk::ImageView::null()
+            && self.map == other.map && self.range.len == other.range.len
+            && self.range.len == self.backing.len && other.range.len == other.backing.len
+            && separate(self.range.base, other.range.base)
+            && separate(self.backing.physical, other.backing.physical)
+    }
+}
+
+/// The most events `Touched` holds. Past it the oldest leave and the floor rises: a mark older than the floor is unproven.
+const TOUCHED_CAP: usize = 16384;
+
+/// Every range a write event of the arena named, kept after its batch retires: a buffer write, a CP word, an arena-wide write
+/// (the whole range), and each change of the image ledger (a cut by any route, a reservation, a proof, a loss). A pending write
+/// is pruned once its batch is done (`Mem::prune`), so a proof across a wait cannot ask `gpu` whether a write came and went
+/// meanwhile (ABA). Stamps rise; `floor` is the oldest stamp still held.
+#[derive(Debug)]
+struct Touched {
+    next: u64,
+    floor: u64,
+    log: std::collections::VecDeque<(u64, u64, u64)>,
+}
+
+impl Default for Touched {
+    fn default() -> Self {
+        Self { next: 1, floor: 1, log: Default::default() }
+    }
+}
+
+impl Touched {
+    /// The stamp the next event takes: an event at or after it is newer than the mark.
+    fn mark(&self) -> u64 {
+        self.next
+    }
+
+    fn note(&mut self, start: u64, end: u64) {
+        if start >= end { return; }
+        let stamp = self.next;
+        self.next += 1;
+        // A repeat of the newest range, or one that holds it, only moves its stamp (a mark between them sees the newer).
+        if let Some(last) = self.log.back_mut() && start <= last.1 && last.2 <= end {
+            *last = (stamp, start, end);
+            return;
+        }
+        if self.log.len() >= TOUCHED_CAP && let Some((old, _, _)) = self.log.pop_front() {
+            self.floor = old + 1;
+        }
+        self.log.push_back((stamp, start, end));
+    }
+
+    /// Some(true): no event since `since` met `start..end`. None: the history no longer reaches back to `since`.
+    fn untouched(&self, start: u64, end: u64, since: u64) -> Option<bool> {
+        if start >= end || since < self.floor || since > self.next { return None; }
+        Some(self.log.iter().rev().take_while(|e| e.0 >= since).all(|&(_, a, b)| b <= start || end <= a))
+    }
+}
+
+/// What one image write did to guest memory, kept by its claim (`Clips::image_epoch` at the write).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageEffect {
+    /// No guest extent is named yet: an attachment, a transfer, or a storage write before its reservation.
+    Unresolved,
+    /// The write's own exact storage view, with a captured backing, at this guest range (also an event of `touched`).
+    Range(u64, u64),
+    /// The view's pages have another writable mapping: other addresses change too.
+    Alias,
+    /// The view's range had no captured backing.
+    Unmapped,
+    /// The reservation left before the extent was settled (another image, a failed queue, a side or closed batch).
+    Discarded,
+}
+
+/// The most image writes `ImageHistory` holds. Past it the oldest leave and a mark before them is unproven.
+const IMAGE_HISTORY_CAP: usize = 4096;
+
+/// Every image write since the oldest held, with the guest extent its own reservation settled. Only a settled, unaliased,
+/// backed range spares a disjoint range; any other effect, or a lost entry, refuses every range.
+#[derive(Debug, Default)]
+struct ImageHistory {
+    log: std::collections::VecDeque<(u64, ImageEffect)>,
+    /// The newest claim that left the log.
+    lost: u64,
+}
+
+impl ImageHistory {
+    fn note(&mut self, claim: u64) {
+        if self.log.len() >= IMAGE_HISTORY_CAP && let Some((old, _)) = self.log.pop_front() {
+            self.lost = old;
+        }
+        self.log.push_back((claim, ImageEffect::Unresolved));
+    }
+
+    /// Settles a claim once. A superseded or unknown claim, or a second answer, changes nothing.
+    fn resolve(&mut self, claim: u64, effect: ImageEffect) -> bool {
+        let Ok(at) = self.log.binary_search_by_key(&claim, |e| e.0) else { return false };
+        let held = &mut self.log[at].1;
+        if *held != ImageEffect::Unresolved || effect == ImageEffect::Unresolved { return false; }
+        *held = effect;
+        true
+    }
+
+    /// No image write after claim `since` (up to `now`) can have met `start..end`.
+    fn untouched(&self, start: u64, end: u64, since: u64, now: u64) -> bool {
+        if start >= end || since > now || self.lost > since { return false; }
+        self.log.iter().rev().take_while(|e| e.0 > since)
+            .all(|&(_, effect)| matches!(effect, ImageEffect::Range(a, b) if b <= start || end <= a))
+    }
+}
+
+#[derive(Default, Debug)]
+struct Clips {
+    epoch: u64,
+    // An image write may have no address row yet. Its memory range is unknown.
+    image_epoch: u64,
+    /// Each image write by its `image_epoch`, with the guest extent it settled.
+    image_history: ImageHistory,
+    /// The durable range history (`Touched`). Here, not in `Mem`, because every route cuts the ledger through `Clips`.
+    touched: Touched,
+    rows: BTreeMap<u64, ClipRow>,
+    // Writes to an existing VkImage need not declare a guest buffer.
+    images: BTreeMap<vk::Image, ImageClips>,
+    layer_count: usize,
+    // An image use is declared before the ledger names its guest extent. Hold a
+    // queue frontier for that gap, including ordinary draws and side transfers.
+    image_batches: [u64; MAX_QUEUES],
+}
+
+impl Clips {
+    fn lose_all(&mut self) {
+        self.epoch += 1;
+        self.touched.note(0, u64::MAX);
+        self.rows.clear();
+        self.images.clear();
+        self.layer_count = 0;
+    }
+
+    // An attachment always retires the previous image claim, just as the old
+    // non-storage write did. Only the declaration below may book this claim.
+    fn color_write(&mut self, image: vk::Image, slot: usize, batch: u64) -> u64 {
+        if let Some(old) = self.images.remove(&image) {
+            self.layer_count -= old.layers.len();
+        }
+        self.image_write(image, slot, batch, true)
+    }
+
+    fn image_write(&mut self, image: vk::Image, slot: usize, batch: u64, storage: bool) -> u64 {
+        self.image_batches[slot] = self.image_batches[slot].max(batch);
+        self.epoch += 1;
+        self.image_epoch = self.epoch;
+        self.image_history.note(self.image_epoch);
+        if let Some(group) = self.images.get_mut(&image) {
+            if storage && group.pending.is_none() {
+                group.pending = Some(self.epoch);
+                group.array = None;
+                return self.epoch;
+            }
+            // Whole-image writes and a second claim after an unproved
+            // write destroy every predecessor, even on the same batch.
+            self.layer_count -= group.layers.len();
+            self.images.remove(&image);
+        }
+        if storage {
+            // The claim belongs to its image. Other queues move the shared
+            // epoch between a bind and its reservation.
+            if self.images.len() >= DEVICE_WROTE_CAP {
+                // A group without layers holds a claim but no receipt.
+                self.images.retain(|_, group| !group.layers.is_empty());
+                if self.images.len() >= DEVICE_WROTE_CAP { self.lose_all(); }
+            }
+            self.images.insert(image, ImageClips { pending: Some(self.epoch), ..Default::default() });
+        }
+        self.epoch
+    }
+
+    /// Settles what claim `claim` wrote. A range is also an event on those bytes, whether or not the claim is still held.
+    fn resolve_image(&mut self, claim: u64, effect: ImageEffect) -> bool {
+        if let ImageEffect::Range(lo, hi) = effect { self.touched.note(lo, hi); }
+        self.image_history.resolve(claim, effect)
+    }
+
+    fn images_ordered(&self, covered: &impl Fn(usize, u64) -> bool) -> bool {
+        self.image_batches.iter().enumerate().all(|(s, &v)| v == 0 || covered(s, v))
+    }
+
+    fn cut(&mut self, lo: u64, hi: u64) {
+        // Every route that writes memory cuts here, with or without a row over it.
+        self.touched.note(lo, hi);
+        if self.rows.is_empty() || lo >= hi { return; }
+        while let Some((&a, &row)) = self.rows.range(..hi).next_back() {
+            if row.end <= lo { break; }
+            self.epoch += 1;
+            self.rows.remove(&a);
+            if a < lo { self.rows.insert(a, ClipRow { end: lo, ..row }); }
+            if row.end > hi { self.rows.insert(hi, row); }
+        }
+        if self.rows.len() >= DEVICE_WROTE_CAP { self.lose_all(); }
+    }
+
+    fn reserve(&mut self, binding: ClipBinding, claim: Option<u64>, count: u32, covered: &impl Fn(usize, u64) -> bool) -> Option<ClipTicket> {
+        self.reserve_backed(binding, claim, count, &[], covered)
+    }
+
+    // `pieces` holds each selected layer's own physical backing when the view's
+    // layers are not one allocation. Empty: the binding's backing is contiguous.
+    fn reserve_backed(&mut self, binding: ClipBinding, claim: Option<u64>, count: u32, pieces: &[crate::mem::DirectBacking],
+        covered: &impl Fn(usize, u64) -> bool) -> Option<ClipTicket> {
+        let r = binding.range;
+        let end = r.base.checked_add(r.len)?;
+        if count == 0 || count as usize > DEVICE_WROTE_CAP || r.len == 0 || r.len % u64::from(count) != 0 { return None; }
+        if let ClipSource::Cell { image, writer, index, view } = binding.source {
+            if count > 1 && (view == vk::ImageView::null() || index.checked_add(count).is_none()) { return None; }
+            // A failed split must not replace the image's pending claim.
+            let stride = r.len / u64::from(count);
+            if stride & 3 != 0 {
+                self.cut(r.base, end);
+                return None;
+            }
+            let offset = stride.checked_mul(u64::from(index))?;
+            // Only the image's own pending claim can reserve it.
+            let expected = self.images.get(&image).and_then(|group| group.pending);
+            let backed = if pieces.is_empty() {
+                binding.backing.len == r.len && binding.backing.physical.checked_add(r.len).is_some()
+            } else {
+                count > 1 && pieces.len() == count as usize && binding.backing == pieces[0]
+                    && pieces.iter().all(|p| p.len == stride && p.physical.checked_add(stride).is_some())
+            };
+            if claim.is_none() || claim != expected || writer.checked_add(offset)? != r.base || !backed
+            {
+                self.cut(r.base, end);
+                return None;
+            }
+        }
+        let from = self.rows.range(..=r.base).next_back().map_or(r.base, |(&a, _)| a);
+        let conflict = self.rows.range(from..end).any(|(_, row)| {
+            let b = row.ticket.binding;
+            row.end > r.base && !covered(b.slot, b.batch)
+        });
+        self.cut(r.base, end);
+        if conflict { return None; }
+        if self.layer_count + count as usize > DEVICE_WROTE_CAP
+            || self.rows.len() + count as usize > DEVICE_WROTE_CAP { self.lose_all(); }
+        self.epoch += 1;
+        let ticket = ClipTicket { id: self.epoch, binding };
+        if let ClipSource::Cell { image, index, .. } = binding.source {
+            let group = self.images.entry(image).or_default();
+            self.layer_count -= group.layers.len();
+            group.layers.retain(|_, old| count == 1 && binding.disjoint_sibling(old.binding)
+                && covered(old.binding.slot, old.binding.batch));
+            group.pending = Some(ticket.id);
+            group.array = (count > 1).then_some(ticket.id);
+            for i in 0..count {
+                let cell = ticket.member_backed(index + i, count, pieces.get(i as usize).copied())?;
+                let piece = cell.binding.range;
+                group.layers.insert(index + i, cell);
+                self.rows.insert(piece.base, ClipRow { ticket: cell, end: piece.base + piece.len, proof: None });
+            }
+            self.layer_count += group.layers.len();
+        } else {
+            if count != 1 || !pieces.is_empty() { return None; }
+            self.rows.insert(r.base, ClipRow { ticket, end, proof: None });
+        }
+        Some(ticket)
+    }
+
+    // The layers of one array view that each hold on their own range: the claim,
+    // the writer offset and the piece length as for the whole view, and only the
+    // rows over that layer. The command writes every layer, so every older row
+    // under the view is cut; a None member books nothing and stays unproven.
+    fn reserve_members(&mut self, binding: ClipBinding, claim: Option<u64>, count: u32,
+        members: &[Option<crate::mem::DirectBacking>], covered: &impl Fn(usize, u64) -> bool) -> Option<(ClipTicket, u32)> {
+        let r = binding.range;
+        let end = r.base.checked_add(r.len)?;
+        let ClipSource::Cell { image, writer, index, view } = binding.source else { return None };
+        if count < 2 || count as usize > DEVICE_WROTE_CAP || members.len() != count as usize || r.len == 0
+            || r.len % u64::from(count) != 0 || view == vk::ImageView::null() || index.checked_add(count).is_none()
+        { return None; }
+        let stride = r.len / u64::from(count);
+        let expected = self.images.get(&image).and_then(|group| group.pending);
+        if stride & 3 != 0 || claim.is_none() || claim != expected
+            || writer.checked_add(stride.checked_mul(u64::from(index))?)? != r.base
+            || members.iter().flatten().any(|p| p.len != stride || p.physical.checked_add(stride).is_none())
+        {
+            self.cut(r.base, end);
+            return None;
+        }
+        let held: Vec<_> = members.iter().enumerate().map(|(i, p)| {
+            let a = r.base + i as u64 * stride;
+            let z = a + stride;
+            let from = self.rows.range(..=a).next_back().map_or(a, |(&k, _)| k);
+            p.filter(|_| !self.rows.range(from..z).any(|(_, row)| {
+                let b = row.ticket.binding;
+                row.end > a && !covered(b.slot, b.batch)
+            }))
+        }).collect();
+        self.cut(r.base, end);
+        let booked = held.iter().flatten().count();
+        let first = held.iter().flatten().next().copied()?;
+        if self.layer_count + booked > DEVICE_WROTE_CAP || self.rows.len() + booked > DEVICE_WROTE_CAP { self.lose_all(); }
+        self.epoch += 1;
+        // The view's backing is its first booked layer's: never sliced, each member carries its own.
+        let ticket = ClipTicket { id: self.epoch, binding: ClipBinding { backing: first, ..binding } };
+        let group = self.images.entry(image).or_default();
+        self.layer_count -= group.layers.len();
+        group.layers.clear();
+        group.pending = Some(ticket.id);
+        group.array = Some(ticket.id);
+        for (i, piece) in held.iter().enumerate() {
+            let Some(own) = *piece else { continue };
+            let cell = ticket.member_backed(index + i as u32, count, Some(own))?;
+            let piece = cell.binding.range;
+            group.layers.insert(index + i as u32, cell);
+            self.rows.insert(piece.base, ClipRow { ticket: cell, end: piece.base + piece.len, proof: None });
+        }
+        self.layer_count += group.layers.len();
+        Some((ticket, booked as u32))
+    }
+
+    // The member the reservation booked, with its own layer's backing.
+    fn reserved_member(&self, view: ClipTicket, layer: u32, count: u32) -> Option<ClipTicket> {
+        let ClipSource::Cell { image, index, .. } = view.binding.source else { return None };
+        if layer.checked_sub(index)? >= count { return None; }
+        self.images.get(&image)?.layers.get(&layer).copied().filter(|t| t.id == view.id)
+    }
+
+    fn publish(&mut self, ticket: ClipTicket, r: GuestRange, home: u64, proof: ClipProof) -> bool {
+        let Some(end) = r.base.checked_add(r.len) else { return false };
+        let Some(row) = self.rows.get_mut(&r.base) else { return false };
+        if home == 0 || r.len == 0 || row.end < end || row.ticket != ticket || row.proof.is_some()
+            || ticket.binding.range.base != r.base
+        { return false; }
+        match (ticket.binding.source, proof) {
+            (ClipSource::Cell { image, index, .. }, ClipProof::Cell { layer }) if layer != 0 && r == ticket.binding.range => {
+                let Some(group) = self.images.get_mut(&image) else { return false };
+                if group.layers.get(&index) != Some(&ticket)
+                    || (group.pending != Some(ticket.id) && !(group.pending.is_none() && group.array == Some(ticket.id)))
+                { return false; }
+                group.pending = None;
+            }
+            (ClipSource::Buffer(_), ClipProof::Word(_)) if (r.base | end) & 3 == 0 => {}
+            _ => return false,
+        }
+        self.epoch += 1;
+        row.end = end;
+        row.proof = Some((home, proof));
+        self.touched.note(r.base, end);
+        true
+    }
+
+    fn lookup(&self, clip: GuestRange, home: u64) -> Option<(ClipTicket, ClipProof)> {
+        let end = clip.base.checked_add(clip.len)?;
+        let row = self.rows.range(..=clip.base).next_back()?.1;
+        let (stamp, proof) = row.proof?;
+        if clip.len == 0 || end > row.end || stamp != home { return None; }
+        if let ClipSource::Cell { image, index, .. } = row.ticket.binding.source {
+            let group = self.images.get(&image)?;
+            if group.pending.is_some() || group.layers.get(&index) != Some(&row.ticket) { return None; }
+        }
+        Some((row.ticket, proof))
+    }
+}
+
 /// What the arena knows of guest memory that the game's bytes do not show yet: the ranges recorded GPU work will write
 /// (the write table: range to queue slot and batch value, dropped when the queue's done count passes the value) and the CP
 /// words (WRITE_DATA and the like) whose completion effect has not run (the overlay).
 #[derive(Default, Debug)]
 pub struct Mem {
     seq: u64,
+    clips: Clips,
+    // Disjoint [start, end) -> (version, CP write cursor). Keep invalidation after batch completion.
+    filled: BTreeMap<u64, (u64, u64, u64)>,
     gpu: Vec<GpuWrite>,
     /// The writes that name no range (`note_gpu_arena`): each covers the whole arena, one entry for each (queue, batch). Kept apart so a
     /// repeat in a batch is found without a scan of `gpu`; every query below sees both tables.
@@ -143,6 +777,18 @@ pub struct Mem {
     device_wide: bool,
     /// How many times `device` overflowed (each one made `device_wide` true), for the named line.
     device_overflow: u64,
+    // Last fully mapped four-word probe only. Diagnostic addresses, never an authority for a read.
+    probe_copy: Option<(u64, [u64; 4])>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AliasArenaObservation {
+    ranged: usize,
+    /// start, end, slot, batch and reservation sequence. A reservation is not a recorded writer.
+    ranged_sample: Vec<(u64, u64, usize, u64, u64)>,
+    cp: usize,
+    cp_sample: Vec<(u64, usize, u64, u64)>,
+    device_wrote: bool,
 }
 
 /// The most ranges `Mem::device` holds. Past it the record collapses to "any word" (`device_wide`, counted in `device_overflow`): never a silent
@@ -150,13 +796,108 @@ pub struct Mem {
 pub const DEVICE_WROTE_CAP: usize = 4096;
 
 impl Mem {
+    // Capture predecessor coverage at declaration, never retrospectively after a prune.
+    // Every later competing write cuts the reservation and both retained edges survive.
+    fn reserve_clip(&mut self, b: ClipBinding, claim: Option<u64>, covered: &impl Fn(usize, u64) -> bool) -> Option<ClipTicket> {
+        self.reserve_clip_span(b, claim, 1, covered)
+    }
+    fn reserve_clip_span(&mut self, b: ClipBinding, claim: Option<u64>, count: u32, covered: &impl Fn(usize, u64) -> bool) -> Option<ClipTicket> {
+        self.reserve_clip_pieces(b, claim, count, &[], covered)
+    }
+    fn reserve_clip_pieces(&mut self, b: ClipBinding, claim: Option<u64>, count: u32, pieces: &[crate::mem::DirectBacking],
+        covered: &impl Fn(usize, u64) -> bool) -> Option<ClipTicket> {
+        let lo = b.range.base;
+        let hi = lo.checked_add(b.range.len)?;
+        if lo >= hi || !self.clips.images_ordered(covered) || !self.wide.is_empty() || self.cp.range(lo..hi).next().is_some()
+            || self.gpu.iter().any(|w| w.start < hi && lo < w.end && !covered(w.slot, w.value))
+        {
+            self.clips.cut(lo, hi);
+            return None;
+        }
+        self.clips.reserve_backed(b, claim, count, pieces, covered)
+    }
+
+    // A refused whole reservation invalidates all overlapping rows. If one
+    // of those rows still has an unordered writer, let the per-layer path
+    // inspect the original rows before doing any invalidation. The arena
+    // lock covers both the lookup and the reservation. Single-layer writes
+    // do not need a second lookup.
+    fn reserve_clip_view(&mut self, whole: Option<ClipBinding>, claim: Option<u64>, count: u32,
+        pieces: &[crate::mem::DirectBacking], members: Option<&(ClipBinding, Vec<Option<crate::mem::DirectBacking>>)>,
+        covered: &impl Fn(usize, u64) -> bool) -> (Option<ClipTicket>, Option<u32>) {
+        let conflict = whole.is_some_and(|b| {
+            if members.is_none() { return false; }
+            let lo = b.range.base;
+            let Some(end) = lo.checked_add(b.range.len) else { return true };
+            let first = self.clips.rows.range(..=lo).next_back().map_or(lo, |(&a, _)| a);
+            self.clips.rows.range(first..end).any(|(_, row)| {
+                let prev = row.ticket.binding;
+                row.end > lo && !covered(prev.slot, prev.batch)
+            })
+        });
+        if !conflict {
+            if let Some(ticket) = whole.and_then(|b| self.reserve_clip_pieces(b, claim, count, pieces, covered)) {
+                return (Some(ticket), None);
+            }
+        }
+        let booked = members.and_then(|(view, held)| self.reserve_clip_members(*view, claim, count, held, covered));
+        match booked {
+            Some((ticket, n)) => (Some(ticket), Some(n)),
+            None => (None, None),
+        }
+    }
+
+    // An array view whose whole reservation did not hold books each layer that
+    // holds on its own: the CP word and pending write tests of a single layer,
+    // over that layer only. The image frontier and an arena-wide write still
+    // refuse every layer.
+    fn reserve_clip_members(&mut self, b: ClipBinding, claim: Option<u64>, count: u32,
+        members: &[Option<crate::mem::DirectBacking>], covered: &impl Fn(usize, u64) -> bool) -> Option<(ClipTicket, u32)> {
+        let lo = b.range.base;
+        let hi = lo.checked_add(b.range.len)?;
+        if lo >= hi || count < 2 || members.len() != count as usize || b.range.len % u64::from(count) != 0 { return None; }
+        if !self.clips.images_ordered(covered) || !self.wide.is_empty() {
+            self.clips.cut(lo, hi);
+            return None;
+        }
+        let stride = b.range.len / u64::from(count);
+        let held: Vec<_> = members.iter().enumerate().map(|(i, p)| {
+            let a = lo + i as u64 * stride;
+            let z = a + stride;
+            p.filter(|_| self.cp.range(a..z).next().is_none()
+                && !self.gpu.iter().any(|w| w.start < z && a < w.end && !covered(w.slot, w.value)))
+        }).collect();
+        self.clips.reserve_members(b, claim, count, &held, covered)
+    }
+
+    // Keep unaffected edges. The bound also caps fragmentation from small overwrites.
+    fn cut_fill(&mut self, lo: u64, hi: u64) {
+        if self.filled.is_empty() || lo >= hi { return; }
+        while let Some((&a, &(b, version, cp))) = self.filled.range(..hi).next_back() {
+            if b <= lo { break; }
+            self.filled.remove(&a);
+            if a < lo { self.filled.insert(a, (lo, version, cp)); }
+            if b > hi { self.filled.insert(hi, (b, version, cp)); }
+        }
+        if self.filled.len() >= DEVICE_WROTE_CAP { self.filled.clear(); }
+    }
+
     /// Recorded GPU work (queue `slot`, batch `value`) will write `r`.
     pub fn note_gpu(&mut self, r: GuestRange, slot: usize, value: u64) {
+        self.note_buffer(r, slot, value, None, false);
+    }
+
+    fn note_buffer(&mut self, r: GuestRange, slot: usize, value: u64, fill_cp: Option<u64>, reserved: bool) {
         if r.len == 0 {
             return;
         }
         self.seq += 1;
         let (start, end) = (r.base, r.base.saturating_add(r.len));
+        if reserved { self.clips.touched.note(start, end) } else { self.clips.cut(start, end) }
+        self.cut_fill(start, end);
+        if let Some(cp) = fill_cp && start < end {
+            self.filled.insert(start, (end, self.seq, cp));
+        }
         self.note_device_range(start, end);
         // (The same range of the same batch again keeps one entry, newest.)
         if let Some(w) = self.gpu.iter_mut().rev().take(8).find(|w| w.slot == slot && w.value == value && w.start == start && w.end == end) {
@@ -173,6 +914,8 @@ impl Mem {
     /// One entry for each (queue, batch): a repeat in the batch only moves its stamp (a CP word noted after it still answers its own word).
     pub fn note_gpu_arena(&mut self, slot: usize, value: u64) {
         self.seq += 1;
+        self.clips.lose_all();
+        self.filled.clear();
         self.device_wide = true;
         if let Some(w) = self.wide.iter_mut().find(|w| w.slot == slot && w.value == value) {
             w.seq = self.seq;
@@ -211,6 +954,28 @@ impl Mem {
         self.device.get(at).is_some_and(|&(s, _)| s < end)
     }
 
+    // Look at the reservation tables without pruning any row. Keep device_wrote
+    // separate: it survives pruning but owns neither a range version nor a batch.
+    #[cold]
+    fn observe_alias_arena(&self, r: GuestRange) -> AliasArenaObservation {
+        let end = r.base.saturating_add(r.len);
+        let mut ranged = 0;
+        let ranged_sample = self.gpu.iter()
+            .filter(|w| w.start < end && r.base < w.end)
+            .map(|w| (w.start.max(r.base), w.end.min(end), w.slot, w.value, w.seq))
+            .enumerate()
+            .filter_map(|(index, w)| { ranged += 1; (index < 4).then_some(w) })
+            .collect();
+        let mut cp = 0;
+        let cp_sample = self.cp.range(r.base & !3..end).enumerate()
+            .filter_map(|(index, (&at, w))| {
+                cp += 1;
+                (index < 4).then_some((at, w.slot, w.batch, w.seq))
+            })
+            .collect();
+        AliasArenaObservation { ranged, ranged_sample, cp, cp_sample, device_wrote: self.device_wrote(r.base, end) }
+    }
+
     /// Every pending GPU write, ranged and arena-wide.
     fn writes(&self) -> impl Iterator<Item = &GpuWrite> {
         self.gpu.iter().chain(self.wide.iter())
@@ -220,6 +985,8 @@ impl Mem {
     pub fn note_cp(&mut self, words: &[(u64, u32)], slot: usize, batch: u64) {
         for &(addr, value) in words {
             self.seq += 1;
+            self.clips.cut(addr & !3, (addr & !3).saturating_add(4));
+            self.cut_fill(addr & !3, (addr & !3).saturating_add(4));
             self.cp.insert(addr & !3, CpWord { value, slot, batch, seq: self.seq });
         }
     }
@@ -239,6 +1006,30 @@ impl Mem {
 
     pub fn gpu_overlaps(&self, start: u64, end: u64) -> bool {
         self.writes().any(|w| w.start < end && start < w.end)
+    }
+
+    /// The next write sequence, so the stamp is nonzero even before any write.
+    fn stencil_copy_stamp(&self) -> u64 {
+        self.seq + 1
+    }
+
+    fn stencil_copy_current(&self, start: u64, end: u64, stamp: u64) -> bool {
+        self.wide.is_empty() && !self.gpu.iter().any(|w| w.seq >= stamp && w.start < end && start < w.end)
+    }
+
+    /// The durable history's verdict on `start..end` since `since` (`Touched::untouched`: retired writes still count), and no
+    /// image-ledger row over the range now: a row says its value may live in an image, which a write naming no guest extent
+    /// (`Clips::image_write`) can change. None: the history lost the mark.
+    fn range_untouched(&self, start: u64, end: u64, since: u64) -> Option<bool> {
+        let quiet = self.clips.touched.untouched(start, end, since)?;
+        Some(quiet && !self.clips.rows.range(..end).next_back().is_some_and(|(_, row)| row.end > start))
+    }
+
+    /// `range_untouched`, after every image write since claim `image` settled a range beside `start..end`. An unsettled,
+    /// aliased, unbacked or discarded write, or a lost entry, refuses.
+    fn range_quiet(&self, start: u64, end: u64, since: u64, image: u64) -> Option<bool> {
+        if !self.clips.image_history.untouched(start, end, image, self.clips.image_epoch) { return Some(false); }
+        self.range_untouched(start, end, since)
     }
 
     /// The newest pending write of each queue that meets [start, end): (slot, batch value).
@@ -311,6 +1102,8 @@ impl Progress for Spine {
 pub trait Windows: Send + Sync {
     /// A window that holds the whole range: its buffer and the range's offset in it (named refusal otherwise).
     fn window(&self, r: GuestRange) -> Result<BufRef, &'static str>;
+    /// Reuse a direct host-coherent import only. A snapshot would capture stale bytes.
+    fn imported_window(&self, _r: GuestRange) -> Option<BufRef> { None }
     fn buffer_size(&self, _buffer: vk::Buffer) -> Option<u64> { None }
     /// The guest address of byte 0 of a buffer this has handed out.
     fn guest_of(&self, buffer: vk::Buffer) -> Option<u64>;
@@ -347,6 +1140,7 @@ fn run_table(mut wins: Vec<(u64, u64, u64)>) -> Vec<DevRun> {
 
 /// The seam's arena over the game's memory in place (see the module's text).
 pub struct LiveArena {
+    content_id: Option<usize>,
     host: Arc<dyn Host>,
     win: Arc<dyn Windows>,
     progress: Arc<dyn Progress>,
@@ -386,7 +1180,11 @@ impl LiveArena {
             let p = progress.clone();
             crate::heapprobe::set_progress(Box::new(move |s| p.done(s)));
         }
+        // A new arena may reuse an old allocation. Never transfer a texture or stage stamp by address.
+        static NEXT_CONTENT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let content_id = NEXT_CONTENT_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| x.checked_add(1)).ok();
         LiveArena {
+            content_id,
             host,
             win,
             progress,
@@ -476,6 +1274,35 @@ impl LiveArena {
     /// The guest range a window buffer range is.
     pub fn guest_range(&self, b: &BufRef) -> Option<GuestRange> {
         self.win.guest_of(b.buffer).map(|g| GuestRange { base: g + b.offset, len: b.len })
+    }
+
+    // The exact declaration is returned to the recorder. This remains a veto until
+    // the matching successful direct dispatch reports its one proven output.
+    fn watch_fill(&self, b: BufRef, scope: FillStart, cb: vk::CommandBuffer, slot: usize, batch: u64, spine: &Spine) -> Option<FillHandle> {
+        let r = self.guest_range(&b)?;
+        let end = r.base.checked_add(r.len)?;
+        if r.len == 0 { return None; }
+        let binding = ClipBinding::capture(spine, r, ClipSource::Buffer(b), slot, batch, cb)
+            .filter(|c| c.map == scope.map);
+        crate::heapprobe::gpu_write(r.base, end, slot, crate::heapprobe::KIND_SHADER, batch);
+        // A delayed label can change a direct import even after a device wait.
+        // Retain its write cursor independently of the optional image clip ticket.
+        let cp = match binding {
+            Some(c) => Some(c.cp),
+            None => {
+                let stamp = spine.clip_cp_stamp();
+                spine.clip_cp_current(r.base, end, stamp).then_some(stamp)
+            }
+        };
+        let (version, ticket) = {
+            let mut m = self.mem.lock();
+            let ticket = binding.and_then(|c| m.reserve_clip(c, None, &|s, v| spine.covered(slot, s, v)));
+            m.note_buffer(r, slot, batch, cp, ticket.is_some());
+            (m.seq, ticket)
+        };
+        self.note_native(r.base, end);
+        self.host.device_wrote(r.base, end);
+        Some(FillHandle { scope: scope.before, b, cb, batch, version, ticket })
     }
 
     /// Recorded work (queue `slot`, batch `value`) writes the guest range `b` names.
@@ -575,6 +1402,37 @@ impl Arena for LiveArena {
         self.win.buffer_size(placed.buffer).is_some_and(|size| placed.offset.checked_add(range.len) == Some(size))
     }
 
+    // A dense PRT fallback can cross mapped and unmapped tiles. Keep the ordinary read
+    // (including its pending-write check) for every resident byte. Only the host's
+    // confirmed non-resident parts of this texture have the device's zero value.
+    fn read_texture(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        match self.read(r, out) {
+            Err(hole::ARENA_GAP) => {}
+            result => return result,
+        }
+        let end = r.base.checked_add(r.len).ok_or(hole::ARENA_GAP)?;
+        let spans = self.non_resident_spans(r);
+        if spans.is_empty() {
+            return Err(hole::ARENA_GAP);
+        }
+        let mut at = r.base;
+        for (lo, hi) in spans {
+            if lo < at || hi <= lo || hi > end {
+                return Err(hole::ARENA_GAP);
+            }
+            let first = (lo - r.base) as usize;
+            if at < lo {
+                self.read(GuestRange { base: at, len: lo - at }, &mut out[(at - r.base) as usize..first])?;
+            }
+            out[first..(hi - r.base) as usize].fill(0);
+            at = hi;
+        }
+        if at < end {
+            self.read(GuestRange { base: at, len: end - at }, &mut out[(at - r.base) as usize..])?;
+        }
+        Ok(())
+    }
+
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         if out.len() as u64 != r.len {
             return Err("arena_read_length");
@@ -633,6 +1491,26 @@ impl Arena for LiveArena {
         self.pruned().gpu_overlaps(r.base, r.base.saturating_add(r.len))
     }
 
+    fn stencil_copy_stamp(&self) -> u64 {
+        self.mem.lock().stencil_copy_stamp()
+    }
+
+    fn stencil_copy_current(&self, r: GuestRange, stamp: u64) -> bool {
+        self.pruned().stencil_copy_current(r.base, r.base.saturating_add(r.len), stamp)
+    }
+
+    fn gpu_pending_write_pieces(&self, r: GuestRange) -> Option<Vec<(u64, u64)>> {
+        let m = self.pruned();
+        if !m.wide.is_empty() {
+            return None;
+        }
+        let end = r.base.saturating_add(r.len);
+        Some(m.gpu.iter().filter_map(|w| {
+            let (lo, hi) = (w.start.max(r.base), w.end.min(end));
+            (lo < hi).then_some((lo, hi))
+        }).collect())
+    }
+
     /// ALIAS-07c: recorded device work wrote a word of `r` at any time since the arena was made, finished or not (`Mem::device`). Cost: one lock
     /// and one binary search.
     fn device_wrote(&self, r: GuestRange) -> bool {
@@ -651,36 +1529,133 @@ impl Arena for LiveArena {
 /// this queue's recorded work is not ordered after, is refused by name (`gpu_read_of_pending_cp_effect`, `submit/pending.rs`).
 /// A binding is a window the GPU may read, so one the shader also writes is refused the same. The CP's own stream writes
 /// (`LiveQueue::locate`) do not pass through here. Cost per range: one relaxed load when no CPU effect is pending (see
-/// `Spine::gpu_read_hits_cp_effect`).
+/// `Spine::gpu_read_cp_window`).
 pub struct QueueArena<'a> {
     inner: &'a LiveArena,
     spine: &'a Spine,
     slot: usize,
+    dispatch_cp_refusal: Option<&'a Cell<Option<ReadRefusal>>>,
+    copy_probe: Option<(u64, At)>,
+}
+
+// Diagnostic only. Watch a dword of a guest descriptor at its actual address, not the chain's base.
+// Also report words an ordinary CPU read already returned. Never fetch bytes for this probe.
+fn copy_probe_address() -> Option<u64> {
+    static ADDR: OnceLock<Option<u64>> = OnceLock::new();
+    *ADDR.get_or_init(|| {
+        let raw = std::env::var("DS_LIVE_COPY_PROBE").ok()?;
+        let addr = u64::from_str_radix(raw.trim().trim_start_matches("0x"), 16).ok()?;
+        (addr != 0 && addr & 3 == 0 && addr.checked_add(4).is_some()).then_some(addr)
+    })
 }
 
 impl<'a> QueueArena<'a> {
     pub fn new(inner: &'a LiveArena, spine: &'a Spine, slot: usize) -> QueueArena<'a> {
-        QueueArena { inner, spine, slot }
+        QueueArena { inner, spine, slot, dispatch_cp_refusal: None, copy_probe: None }
+    }
+
+    fn copy_hit(&self, r: GuestRange) -> Option<(u64, At)> {
+        let (word, at) = self.copy_probe?;
+        (r.base <= word && word + 4 <= r.base.saturating_add(r.len)).then_some((word, at))
+    }
+
+    // Address, ever device-written, pending CP stamp, and the number and newest stamp of pending GPU writes.
+    // A stamp is Mem.seq, not an epoch for CPU stores. A prune can remove earlier stamps.
+    fn probe_row(mem: &Mem, row: [u64; 4]) -> Option<[(u64, bool, Option<u64>, usize, u64); 4]> {
+        if mem.pending().0 > 256 { return None; }
+        Some(row.map(|a| {
+            let end = a.saturating_add(4);
+            let (count, newest) = mem.writes().filter(|w| w.start < end && a < w.end)
+                .fold((0, 0u64), |(n, last), w| (n + 1, last.max(w.seq)));
+            (a, mem.device_wrote(a, end), mem.cp.get(&a).map(|w| w.seq), count, newest)
+        }))
+    }
+
+    fn probe_sources(c: &super::copyproof::Copied, word: u64) -> Option<[u64; 4]> {
+        (c.dst.base <= word && word.checked_add(16)? <= c.dst.base.checked_add(c.dst.len)?)
+            .then(|| std::array::from_fn(|k| c.source_of(word + 4 * k as u64)))
+    }
+
+    fn current_clip(&self, clip: GuestRange, home: u64) -> Option<(ClipSource, ClipProof)> {
+        let (ticket, proof) = {
+            let m = self.inner.mem.lock();
+            if !m.clips.images_ordered(&|s, v| self.spine.covered(self.slot, s, v)) { return None; }
+            m.clips.lookup(clip, home)?
+        };
+        let b = ticket.binding;
+        if !self.spine.covered(self.slot, b.slot, b.batch)
+            || !b.current(self.spine, clip)
+        { return None; }
+        if let ClipSource::Buffer(buffer) = b.source {
+            let offset = buffer.offset.checked_add(clip.base - b.range.base)?;
+            if self.locate(clip).ok()? != (BufRef { offset, len: clip.len, ..buffer }) { return None; }
+        }
+        let m = self.inner.mem.lock();
+        (m.clips.images_ordered(&|s, v| self.spine.covered(self.slot, s, v))
+            && m.clips.lookup(clip, home) == Some((ticket, proof))
+            && crate::mem::MAP_GEN.load(Ordering::Acquire) == b.map).then_some((b.source, proof))
+    }
+
+    fn probe_writers(&self, mem: &Mem, word: u64) -> Vec<(GpuWrite, bool)> {
+        mem.writes().filter(|w| w.start < word + 4 && word < w.end).take(8)
+            .map(|w| (*w, self.spine.covered(self.slot, w.slot, w.value))).collect()
+    }
+}
+
+impl QueueArena<'_> {
+    fn locate_live(&self, r: GuestRange, receipt: Option<&Cell<Option<ReadRefusal>>>) -> Result<BufRef, &'static str> {
+        if let Some(end) = r.base.checked_add(r.len) {
+            match self.spine.gpu_read_cp_window(self.slot, r.base, end, || {
+                if !self.inner.host.mapped(r.base, r.len) { return None; }
+                self.inner.win.imported_window(r)
+            }) {
+                Ok(None) => {}
+                Ok(Some(window)) => return Ok(window),
+                Err(refusal) => {
+                    self.inner.note_cp_effect_read();
+                    if let Some(receipt) = receipt {
+                        receipt.set(Some(refusal));
+                    }
+                    return Err(GPU_READ_OF_PENDING_CP_EFFECT);
+                }
+            }
+        }
+        self.inner.locate(r)
     }
 }
 
 impl Arena for QueueArena<'_> {
     fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
-        if let Some(end) = r.base.checked_add(r.len) {
-            if self.spine.gpu_read_hits_cp_effect(self.slot, r.base, end) {
-                self.inner.note_cp_effect_read();
-                return Err(super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT);
-            }
-        }
-        self.inner.locate(r)
+        self.locate_live(r, None)
+    }
+
+    fn locate_dispatch_buffer(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+        self.locate_live(r, self.dispatch_cp_refusal)
+    }
+
+    fn before_dispatch_label(&self, r: GuestRange) -> Option<u64> {
+        self.dispatch_cp_refusal?.get()?.before_label(r.base, r.len)
     }
 
     fn buffer_ends_at(&self, range: GuestRange, placed: BufRef) -> bool {
         self.inner.buffer_ends_at(range, placed)
     }
 
+    fn read_texture(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.inner.read_texture(r, out)
+    }
+
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
-        self.inner.read(r, out)
+        self.inner.read(r, out)?;
+        static WORDS: AtomicU64 = AtomicU64::new(0);
+        if let Some((word, at)) = self.copy_probe && r.len == 4 && r.base & 3 == 0
+            && r.base >= word && r.base - word < 16 && WORDS.fetch_add(1, Ordering::Relaxed) < 16
+            && let Ok(bytes) = <[u8; 4]>::try_from(&*out)
+        {
+            crate::info!("LIVE COPY returned q{} #{} sub={} addr={:#x} value={:08x}",
+                at.queue, at.seq, at.submit, r.base, u32::from_le_bytes(bytes));
+        }
+        Ok(())
     }
 
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
@@ -700,7 +1675,175 @@ impl Arena for QueueArena<'_> {
     }
 
     fn gpu_written(&self, r: GuestRange) -> bool {
+        if let Some((word, at)) = self.copy_hit(r) {
+            static READS: AtomicU64 = AtomicU64::new(0);
+            if READS.fetch_add(1, Ordering::Relaxed) < 16 {
+                // Same lock and predicate as LiveArena::gpu_written. Report the covering writes from this exact query.
+                let dependency_cut = self.spine.copy_dependency_cut(self.slot, at, r);
+                let m = self.inner.pruned();
+                let hit = m.gpu_overlaps(r.base, r.base.saturating_add(r.len));
+                let writers = self.probe_writers(&m, word);
+                let seq = m.seq;
+                let map = crate::mem::MAP_GEN.load(Ordering::Acquire);
+                let dst = Self::probe_row(&m, std::array::from_fn(|k| word.saturating_add(4 * k as u64)));
+                let src = m.probe_copy.filter(|&(base, _)| base == word).and_then(|(_, row)| Self::probe_row(&m, row));
+                drop(m);
+                self.spine.log_copy_dependency_cut(dependency_cut, seq, map);
+                crate::info!("LIVE COPY read q{} #{} slot={} word={word:#x} range={:#x}+{:#x} pending={hit} writers_covered={writers:x?} sub={} mem={seq:x} map={map:x} dst_row={dst:x?} last_src_row={src:x?}",
+                    at.queue, at.seq, self.slot, r.base, r.len, at.submit);
+                return hit;
+            }
+        }
         self.inner.gpu_written(r)
+    }
+
+    fn set_forward(&self, c: &super::copyproof::Copied) {
+        static COPIES: AtomicU64 = AtomicU64::new(0);
+        if let Some((word, at)) = self.copy_hit(c.dst) && COPIES.fetch_add(1, Ordering::Relaxed) < 8 {
+            let sources = Self::probe_sources(c, word);
+            let first = sources.map_or_else(|| c.source_of(word), |row| row[0]);
+            let Some(mut m) = self.inner.mem.try_lock() else {
+                crate::info!("LIVE COPY proof busy q{} #{} word={word:#x}", at.queue, at.seq);
+                return;
+            };
+            m.probe_copy = sources.map(|row| (word, row));
+            let seq = m.seq;
+            let map = crate::mem::MAP_GEN.load(Ordering::Acquire);
+            let writers = self.probe_writers(&m, word);
+            let dst = Self::probe_row(&m, std::array::from_fn(|k| word.saturating_add(4 * k as u64)));
+            let src = sources.and_then(|row| Self::probe_row(&m, row));
+            drop(m);
+            crate::info!("LIVE COPY proof q{} #{} slot={} word={word:#x} from={:#x} dst={:#x}+{:#x} writers_covered={writers:x?} sub={} mem={seq:x} map={map:x} dst_row={dst:x?} src_row={src:x?}",
+                at.queue, at.seq, self.slot, first, c.dst.base, c.dst.len, at.submit);
+        }
+    }
+
+    fn clip_epoch(&self) -> Option<(u64, u64, u64)> {
+        let epoch = self.inner.mem.lock().clips.epoch;
+        Some((epoch.checked_add(self.spine.clip_cp_stamp())?, crate::mem::MAP_GEN.load(Ordering::Acquire), super::copyfresh::global().latest()))
+    }
+
+    fn content_stamp(&self) -> Option<u64> {
+        super::issue::arena::clock::live().stamp(self.inner.content_id?, self.range_mark())
+    }
+
+    fn unchanged_since(&self, ranges: &[(u64, u64)], stamp: u64) -> bool {
+        let Some(id) = self.inner.content_id else { return false };
+        super::issue::arena::clock::live().verdict(
+            id, ranges, stamp, &|r, m| self.range_unchanged(r, m), &super::issue::arena::clock::DirectMemory,
+        ).is_unchanged()
+    }
+
+    fn range_mark(&self) -> Option<RangeMark> {
+        let (touched, image) = {
+            let mem = self.inner.mem.lock();
+            (mem.clips.touched.mark(), mem.clips.image_epoch)
+        };
+        Some(RangeMark { touched, image, cp: self.spine.clip_cp_stamp(),
+            map: crate::mem::MAP_GEN.load(Ordering::Acquire), copies: super::copyfresh::global().latest() })
+    }
+
+    fn range_unchanged(&self, r: GuestRange, since: RangeMark) -> Option<bool> {
+        let end = r.base.checked_add(r.len).filter(|&e| e > r.base)?;
+        // Another writable view of the same pages writes them under other addresses: this range's history is not theirs.
+        if crate::mem::has_writable_import_alias(r.base, end) { return None; }
+        // Each history is durable and bounded. A lost one proves nothing; a remap elsewhere leaves these bytes alone.
+        let mapped = crate::mem::MAP_GEN.load(Ordering::Acquire) == since.map
+            || crate::mem::changes_since(since.map)?.1.iter().all(|&(_, lo, hi)| hi <= r.base || end <= lo);
+        let copies = super::copyfresh::global();
+        let cpu = copies.latest() == since.copies || !copies.changed_since(&[(r.base, r.len)], since.copies);
+        let quiet = self.inner.mem.lock().range_quiet(r.base, end, since.touched, since.image)?;
+        Some(quiet && mapped && cpu && self.spine.clip_cp_current(r.base, end, since.cp))
+    }
+
+    fn ordered_cell_clip(&self, clip: GuestRange, image: vk::Image, layer: u64, home: u64) -> bool {
+        let found = self.current_clip(clip, home);
+        let ok = matches!(found,
+            Some((ClipSource::Cell { image: held, .. }, ClipProof::Cell { layer: stamp })) if held == image && stamp == layer);
+        static MISSES: AtomicU64 = AtomicU64::new(0);
+        if !ok && MISSES.fetch_add(1, Ordering::Relaxed) < 8 {
+            let m = self.inner.mem.lock();
+            let ordered = m.clips.images_ordered(&|s, v| self.spine.covered(self.slot, s, v));
+            let row = m.clips.rows.range(..=clip.base).next_back().map(|(&a, r)| (a, *r));
+            let owner = row.and_then(|(_, r)| match r.ticket.binding.source {
+                ClipSource::Cell { image: held, index, .. } => m.clips.images.get(&held)
+                    .map(|g| (g.pending, g.array, g.layers.get(&index).map(|t| t.id))),
+                _ => None,
+            });
+            let group = m.clips.images.get(&image).map(|g| (g.pending, g.array, g.layers.len()));
+            let epoch = m.clips.epoch;
+            drop(m);
+            let row_order = row.map(|(_, r)| (self.spine.covered(self.slot, r.ticket.binding.slot, r.ticket.binding.batch),
+                r.ticket.binding.current(self.spine, clip)));
+            crate::info!("NFRAME LIVE cell_clip miss slot={} clip={:#x}+{:#x} image={image:?} layer={layer:#x} home={home:#x} found={found:x?} ordered={ordered} row={row:x?} row_order={row_order:?} owner={owner:x?} group={group:x?} epoch={epoch:#x} map={:x}",
+                self.slot, clip.base, clip.len, crate::mem::MAP_GEN.load(Ordering::Acquire));
+        }
+        ok
+    }
+
+    fn ordered_arena_word(&self, clip: GuestRange, home: u64) -> Option<u32> {
+        if (clip.base | clip.len) & 3 != 0 { return None; }
+        let (ClipSource::Buffer(_), ClipProof::Word(word)) = self.current_clip(clip, home)? else { return None };
+        Some(word)
+    }
+
+    fn ordered_fill(&self, fill: RecordedFill, part: GuestRange) -> bool {
+        let p = fill.point;
+        let Some(end) = part.base.checked_add(part.len) else { return false };
+        let Some(delta) = part.base.checked_sub(fill.range.base) else { return false };
+        let Some(offset) = p.buffer.offset.checked_add(delta) else { return false };
+        if part.len == 0 || p.version == 0 || p.batch == 0 || p.slot >= MAX_QUEUES
+            || !delta.checked_add(part.len).is_some_and(|n| n <= fill.range.len && n <= p.buffer.len)
+            || !self.spine.covered(self.slot, p.slot, p.batch)
+            || self.locate(part).ok() != Some(BufRef { offset, len: part.len, ..p.buffer })
+            || crate::mem::MAP_GEN.load(Ordering::Acquire) != p.start.map
+            || (super::copyfresh::global().latest() != p.start.events
+                && super::copyfresh::global().changed_since(&[(part.base, part.len)], p.start.events))
+        {
+            return false;
+        }
+        // Submission ordering can make a future GPU read safe. It cannot
+        // certify that a previously recorded fill still has the same value.
+        let row = self.inner.mem.lock().filled.range(..=part.base).next_back().map(|(_, &row)| row);
+        row.is_some_and(|(to, version, cp)| to >= end && version == p.version
+            && self.spine.clip_cp_current(part.base, end, cp))
+    }
+
+    fn stencil_copy_stamp(&self) -> u64 {
+        self.inner.stencil_copy_stamp()
+    }
+
+    fn stencil_copy_current(&self, r: GuestRange, stamp: u64) -> bool {
+        self.inner.stencil_copy_current(r, stamp)
+    }
+
+    #[cold]
+    fn trace_owned_alias_arena(&self, cmd: &str, layer: GuestRange, clip: GuestRange) {
+        let (sequence, wide, device_wide, overflow, layer_writes, clip_writes) = {
+            let mem = self.inner.mem.lock();
+            (mem.seq, mem.wide.len(), mem.device_wide, mem.device_overflow,
+                mem.observe_alias_arena(layer), mem.observe_alias_arena(clip))
+        };
+        let map = crate::mem::MAP_GEN.load(Ordering::Acquire);
+        let layer_end = layer.base + layer.len;
+        let clip_end = clip.base + clip.len;
+        let protected = crate::mem::direct_backing(clip.base, clip_end)
+            .is_some_and(crate::mem::direct_backing_current)
+            && !crate::mem::has_writable_import_alias(clip.base, clip_end);
+        let map_stable = crate::mem::MAP_GEN.load(Ordering::Acquire) == map;
+        let mapped = self.inner.host.mapped(clip.base, clip.len);
+        let still_current = self.inner.mem.lock().seq == sequence
+            && crate::mem::MAP_GEN.load(Ordering::Acquire) == map;
+        let verdict = |&(_, _, slot, batch, _): &(u64, u64, usize, u64, u64)| {
+            (self.spine.done_value(slot) >= batch, self.spine.covered(self.slot, slot, batch))
+        };
+        let clip_points: Vec<_> = clip_writes.ranged_sample.iter().map(verdict).collect();
+        crate::info!("NFRAME LIVE home_arena {cmd} slot={} owner={:#x}..{layer_end:#x} clip={:#x}..{clip_end:#x} sequence={sequence:x} wide={wide} device_wide={device_wide} overflow={overflow} layer_writes={layer_writes:x?} clip_writes={clip_writes:x?} clip_done_covered={clip_points:?} mapped={mapped} protected={protected} map={map:x} map_stable={map_stable} still_current={still_current}",
+            self.slot, layer.base, clip.base);
+    }
+
+    fn gpu_pending_write_pieces(&self, r: GuestRange) -> Option<Vec<(u64, u64)>> {
+        self.inner.gpu_pending_write_pieces(r)
     }
 
     fn device_wrote(&self, r: GuestRange) -> bool {
@@ -897,6 +2040,13 @@ pub struct SpineRecorder {
     /// The uses the command being recorded has declared since its last `cmd()` (a command declares its uses, then takes its command
     /// buffer): if a wait for another queue closes the batch between two of them, they are declared again in the new batch (`carry`).
     pending_images: Vec<ImageUse>,
+    fill_scope: Cell<Option<FillStart>>,
+    declared_fill: Cell<Option<FillHandle>>,
+    declared_cell: Option<(ClipTicket, u32)>,
+    pending_claim: Option<(vk::Image, u64)>,
+    command_image: Option<(vk::Image, u64)>,
+    command_color: Option<(vk::Image, u64)>,
+    reserved_attachment: bool,
     pending_bufs: Vec<(BufRef, Use, bool, u8)>,
     /// The device offers this queue graphics side batches (`Spine::side_offered`: its family cannot record depth or stencil copies, the main family can).
     side_ok: bool,
@@ -904,6 +2054,16 @@ pub struct SpineRecorder {
     side_scope: u32,
     /// The graphics side batch being recorded (`submit::side`): while it is open every command goes into its command buffer.
     side: Option<OpenSide>,
+}
+
+#[derive(Clone, Copy)]
+struct FillHandle {
+    scope: u64,
+    b: BufRef,
+    cb: vk::CommandBuffer,
+    batch: u64,
+    version: u64,
+    ticket: Option<ClipTicket>,
 }
 
 /// A graphics side batch being recorded (`SpineRecorder::open_side`): its command buffer and pool, the batch of the queue it follows, and the uses the
@@ -971,6 +2131,13 @@ impl SpineRecorder {
             unb: Unbounded::default(),
             leaf,
             pending_images: Vec::new(),
+            fill_scope: Cell::new(None),
+            declared_fill: Cell::new(None),
+            declared_cell: None,
+            pending_claim: None,
+            command_image: None,
+            command_color: None,
+            reserved_attachment: false,
             pending_bufs: Vec::new(),
             side_ok,
             side_scope: 0,
@@ -1102,9 +2269,30 @@ impl SpineRecorder {
         self.unb.count_use(u);
         // The game's CPU does not see what this writes until the batch is done: the arena refuses the range till then.
         if note_write && matches!(u, Use::Write | Use::TransferDst) {
-            self.arena.note_gpu_write(&b, self.slot, self.spine.open_value(self.slot), kind);
+            let batch = self.spine.open_value(self.slot);
+            if u == Use::Write && kind == crate::heapprobe::KIND_SHADER && let Some(scope) = self.fill_scope.get() {
+                // Multiple declarations (including re-declaration after a batch split)
+                // are ambiguous here. Keep all their hazards and publish none of them.
+                if self.declared_fill.get().is_none() && self.side.is_none() && batch == self.batch
+                    && let Some(handle) = self.arena.watch_fill(b, scope, cb, self.slot, batch, &self.spine)
+                {
+                    self.declared_fill.set(Some(handle));
+                    return Some(cb);
+                }
+                self.fill_scope.set(None);
+                self.declared_fill.set(None);
+            }
+            self.arena.note_gpu_write(&b, self.slot, batch, kind);
         }
         Some(cb)
+    }
+
+    fn current_ticket(&self, t: ClipTicket, cb: vk::CommandBuffer) -> bool {
+        let b = t.binding;
+        self.failed.get().is_none() && self.side.is_none() && self.cb == cb && b.cb == cb
+            && self.arena.mem.lock().clips.images_ordered(&|s, v| self.spine.covered(self.slot, s, v))
+            && self.slot == b.slot && self.batch == b.batch && self.spine.open_value(self.slot) == b.batch
+            && b.current(&self.spine, b.range)
     }
 
     /// A game GPU stamp (`LiveCp::stamp`) in the open batch's command buffer. No barrier and no end of a rendering instance: a timestamp
@@ -1142,7 +2330,14 @@ impl SpineRecorder {
     /// buffer (it was skipped or refused after declaring some), so they are dropped. A command's list is then its own uses and nothing
     /// else, however many it declares, and a carry is exact (one Vec clear per call).
     pub fn begin_call(&mut self) {
+        self.fill_scope.set(None);
+        self.declared_fill.set(None);
+        self.declared_cell = None;
+        self.pending_claim = None;
+        self.command_image = None;
         self.pending_images.clear();
+        self.command_color = None;
+        self.reserved_attachment = false;
         self.pending_bufs.clear();
     }
 
@@ -1195,7 +2390,17 @@ impl SpineRecorder {
     /// Err: another queue's use is not covered (nothing was claimed: `Refuse::Need`), or the image was replaced by a reshape (`Refuse::Buried`).
     fn claim_image(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use, intent: ImageIntent) -> Result<ImageSteps, Refuse> {
         let (spine, slot) = (&*self.spine, self.slot);
-        let step = self.arena.life().enter_steps(slot, image, aspect, u, spine.open_value(slot), &|s, v| spine.covered(slot, s, v), intent)?;
+        let batch = spine.open_value(slot);
+        let step = self.arena.life().enter_steps(slot, image, aspect, u, batch, &|s, v| spine.covered(slot, s, v), intent)?;
+        if super::issue::barrier::writes(u) {
+            let storage = u == Use::Write && aspect == vk::ImageAspectFlags::COLOR
+                && matches!(intent, ImageIntent::Preserve) && self.side.is_none();
+            let color = u == Use::Color && aspect == vk::ImageAspectFlags::COLOR && self.side.is_none()
+                && self.graphics_queue && matches!(intent, ImageIntent::ColorAttachment { level: 0, first: 0, count: 1, general: false });
+            let mut mem = self.arena.mem.lock();
+            let claim = if color { mem.clips.color_write(image, slot, batch) } else { mem.clips.image_write(image, slot, batch, storage) };
+            self.pending_claim = (storage || color).then_some((image, claim));
+        }
         self.hazards.note_image(u);
         Ok(step)
     }
@@ -1222,7 +2427,11 @@ impl SpineRecorder {
                         note_layout(image, intent.layout(usage, aspect));
                         step.append(&mut steps, image, aspect);
                     }
-                    Err(Refuse::Buried) => return self.refuse_buried(),
+                    Err(Refuse::Buried) => {
+                        // Earlier claims already advanced their tracked layouts.
+                        self.flush_image_steps(&mut steps);
+                        return self.refuse_buried();
+                    }
                     Err(Refuse::Need(need)) => {
                         // What is claimed so far is recorded before the wait closes the batch (its images then go home from the
                         // layouts recorded here).
@@ -1357,10 +2566,231 @@ impl SpineRecorder {
 
 impl Recorder for SpineRecorder {
     fn cmd(&mut self) -> vk::CommandBuffer {
+        let mut writes = self.pending_images.iter().filter(|i| super::issue::barrier::writes(i.usage));
+        let first = writes.next().copied();
+        let claim = self.pending_claim.take().filter(|&(image, _)|
+            first.is_some_and(|i| i.image == image) && writes.next().is_none());
+        self.command_image = claim.filter(|_| first.is_some_and(|i| i.usage == Use::Write));
+        self.command_color = claim.filter(|_| first.is_some_and(|i| i.usage == Use::Color));
+        self.reserved_attachment = false;
+        self.declared_cell = None;
         // The command has declared its uses; what it declares from here is the next command's.
         self.pending_images.clear();
         self.pending_bufs.clear();
         self.begin().unwrap_or_else(vk::CommandBuffer::null)
+    }
+
+    fn submit_pair_source(&mut self, r: GuestRange) -> Result<Option<u64>, &'static str> {
+        let Some(end) = r.base.checked_add(r.len) else { return Ok(None) };
+        if !matches!(r.len, 8 | 32) || r.base & 3 != 0 || self.failed.get().is_some()
+            || self.side.is_some() || self.side_scope != 0 || self.fill_scope.get().is_some()
+            || self.declared_cell.is_some() || self.declared_fill.get().is_some()
+            || !self.pending_images.is_empty() || !self.pending_bufs.is_empty()
+        { return Ok(None); }
+        let target = {
+            let mem = self.arena.pruned();
+            if mem.cp.range(r.base..end).next().is_some() { return Ok(None); }
+            let mut target = 0;
+            for w in mem.writes().filter(|w| w.start < end && r.base < w.end) {
+                if w.slot != self.slot { return Ok(None); }
+                target = target.max(w.value);
+            }
+            target
+        };
+        if target == 0 || !self.spine.clip_cp_current(r.base, end, self.spine.clip_cp_stamp()) {
+            return Ok(None);
+        }
+        // Never close a later recording to accelerate an already submitted
+        // batch. A new cmd() resets the hazard and binding state as usual.
+        let cmd = (self.batch == target && self.cb != vk::CommandBuffer::null()).then_some(self.cb.as_raw());
+        self.spine.submit_pair_source(self.slot, target, cmd).map_err(|Stop(n)| n)
+    }
+
+    fn poll_pair_source(&mut self, value: u64) -> Result<bool, &'static str> {
+        self.spine.poll_pair_source(self.slot, value).map_err(|Stop(n)| n)
+    }
+
+    fn finish_pair_observed(&mut self, value: u64) -> Result<(bool, &'static str), &'static str> {
+        self.spine.finish_pair_source(self.slot, value).map_err(|Stop(n)| n)
+    }
+
+    fn color_claim(&self) -> Option<vk::Image> {
+        self.command_color.map(|(image, _)| image)
+    }
+
+    fn reserve_color(&mut self, cb: vk::CommandBuffer, surface: Surface, r: GuestRange) {
+        if self.color_claim() != Some(surface.image) || self.command_image.is_some()
+            || surface.view == vk::ImageView::null() || r.base != surface.base || r.len == 0 { return; }
+        // One attachment, level and layer. Reuse the actual cell capture,
+        // queue waits, CPU write watch, physical backing and batch checks.
+        self.command_image = self.command_color.take();
+        self.reserve_cell(cb, surface, 0, r, 1);
+        self.reserved_attachment = self.reserved_view(surface, (0, 1));
+    }
+
+    fn reserved_color(&self, surface: Surface) -> bool {
+        self.reserved_attachment && self.reserved_view(surface, (0, 1))
+    }
+
+    fn reserve_cell(&mut self, cb: vk::CommandBuffer, surface: Surface, index: u32, r: GuestRange, count: u32) {
+        self.declared_cell = None;
+        let Some((image, claim)) = self.command_image.take() else {
+            // The command declared no single eligible image write (`cmd`).
+            if array_reserve_trace(count) {
+                crate::info!("NFRAME LIVE cell_reserve exit=command_image slot={} batch={:#x} image={:#x} range={:#x}+{:#x} count={count}",
+                    self.slot, self.batch, surface.base, r.base, r.len);
+            }
+            return;
+        };
+        let exit = if image != surface.image || image == vk::Image::null() { Some("other_image") }
+            else if self.failed.get().is_some() { Some("failed") }
+            else if self.side.is_some() { Some("side") }
+            else if self.cb != cb { Some("command_buffer") }
+            else if self.spine.open_value(self.slot) != self.batch { Some("batch_closed") }
+            else if self.arena.life().last_of(image)[self.slot] != self.batch { Some("image_batch") }
+            else { None };
+        if let Some(exit) = exit {
+            // The claim's write still happened or may: its extent is not this view's.
+            self.arena.mem.lock().clips.resolve_image(claim, ImageEffect::Discarded);
+            if array_reserve_trace(count) {
+                crate::info!("NFRAME LIVE cell_reserve exit={exit} slot={} batch={:#x} image={image:?} claim={claim:#x} range={:#x}+{:#x} count={count}",
+                    self.slot, self.batch, r.base, r.len);
+            }
+            return;
+        }
+        let source = ClipSource::Cell { image, writer: surface.base, index, view: surface.view };
+        // The selected layers need not share one physical allocation. Each
+        // receipt is a single layer, so book each layer's own backing.
+        let capture = || -> CellCaptures {
+            let whole = ClipBinding::capture(&self.spine, r, source, self.slot, self.batch, cb);
+            let split = if whole.is_none() && count > 1 {
+                ClipBinding::capture_layers(&self.spine, r, count, source, self.slot, self.batch, cb)
+            } else { None };
+            // Each layer of the view on its own, should the view as a whole not hold.
+            let stride = r.len / u64::from(count.max(1));
+            let members = if count < 2 { None } else if let Some(w) = whole {
+                Some((w, (0..u64::from(count)).map(|i| w.backing.physical.checked_add(i * stride)
+                    .map(|physical| crate::mem::DirectBacking { physical, len: stride, ..w.backing })).collect::<Vec<_>>()))
+            } else if let Some((s, pieces)) = &split {
+                Some((*s, pieces.iter().copied().map(Some).collect()))
+            } else {
+                ClipBinding::capture_members(&self.spine, r, count, source, self.slot, self.batch, cb)
+            };
+            (whole, split, members)
+        };
+        let mut captures = capture();
+        // A view some layer of which no capture took: its marks may be undated (`take_cell_marks`). Take them once, before
+        // the arena lock, and capture again from that take. Without a dated capture the first stays: each binding asks its
+        // own stamp again at publication and use (`current`), so one the take reset is refused there, never assumed.
+        let undated = captures.0.is_none() && captures.1.is_none()
+            && captures.2.as_ref().is_none_or(|m| m.1.iter().any(Option::is_none));
+        let marks = if undated { take_cell_marks(r) } else { None };
+        let dated = marks.map(|stamp| (stamp, capture())).filter(|(stamp, again)| captures_dated(again, *stamp));
+        let mut retook = None;
+        if let Some((stamp, again)) = dated {
+            captures = again;
+            retook = Some(stamp);
+        }
+        let (whole, split, members) = captures;
+        let b = whole.or(split.as_ref().map(|s| s.0));
+        static MISSES: AtomicU64 = AtomicU64::new(0);
+        let budget = || if count > 1 { array_reserve_trace(count) } else { MISSES.fetch_add(1, Ordering::Relaxed) < 8 };
+        // Read before the arena lock: the kernel map lock is never taken under it.
+        let uncaptured = (b.is_none() && budget()).then(|| cell_backing_report(r, count));
+        // The command declared exactly one written image view: its claim wrote these bytes and no others,
+        // held or refused below. Another writable mapping of them, or no captured backing, leaves the extent unproven.
+        let effect = match r.base.checked_add(r.len).filter(|&end| end > r.base) {
+            Some(end) if crate::mem::has_writable_import_alias(r.base, end) => ImageEffect::Alias,
+            Some(end) if b.is_some() => ImageEffect::Range(r.base, end),
+            _ => ImageEffect::Unmapped,
+        };
+        let pieces = split.as_ref().map_or(&[][..], |s| s.1.as_slice());
+        let mut mem = self.arena.pruned();
+        let (ticket, booked) = mem.reserve_clip_view(b, Some(claim), count, pieces, members.as_ref(),
+            &|s, v| self.spine.covered(self.slot, s, v));
+        mem.clips.resolve_image(claim, effect);
+        if let Some(n) = booked {
+            if array_reserve_trace(count) {
+                crate::info!("NFRAME LIVE cell_reserve members slot={} batch={:#x} image={image:?} claim={claim:#x} range={:#x}+{:#x} booked={n}/{count} captured={} dated={retook:x?}",
+                    self.slot, self.batch, r.base, r.len, b.is_some());
+            }
+        }
+        if ticket.is_none() && (uncaptured.is_some() || (b.is_some() && budget())) {
+            let group = mem.clips.images.get(&image).map(|g| (g.pending, g.array, g.layers.len()));
+            let ordered = mem.clips.images_ordered(&|s, v| self.spine.covered(self.slot, s, v));
+            let (backing, unproven, alias, watch) = uncaptured.unwrap_or(("captured", 0, false, "-"));
+            crate::info!("NFRAME LIVE cell_reserve miss slot={} batch={:#x} image={image:?} claim={claim:#x} range={:#x}+{:#x} count={count} captured={} split={} backing={backing} unproven_runs={unproven} alias={alias} watch={watch} take={undated}/{marks:x?}/{retook:x?} group={group:x?} epoch={:#x} ordered={ordered} wide={}",
+                self.slot, self.batch, r.base, r.len, b.is_some(), split.is_some(), mem.clips.epoch, !mem.wide.is_empty());
+        }
+        self.declared_cell = ticket.map(|t| (t, count));
+    }
+
+    fn reserved_view(&self, surface: Surface, (first, count): (u32, u32)) -> bool {
+        self.declared_cell.is_some_and(|(ticket, n)| n == count && ticket.binding.source == (ClipSource::Cell {
+            image: surface.image, writer: surface.base, index: first, view: surface.view,
+        }))
+    }
+
+    fn recorded_cell(&mut self, cb: vk::CommandBuffer, surface: Surface, index: u32, r: GuestRange, layer: u64, home: u64) {
+        let Some((view_ticket, count)) = self.declared_cell else { return };
+        if count == 1 { self.declared_cell = None; }
+        // The booked member carries its own layer's backing; never re-derive it from the view.
+        let Some(ticket) = self.arena.mem.lock().clips.reserved_member(view_ticket, index, count) else { return };
+        let source = ClipSource::Cell { image: surface.image, writer: surface.base, index, view: surface.view };
+        if ticket.binding.source == source && ticket.binding.range == r && self.current_ticket(ticket, cb) {
+            self.arena.mem.lock().clips.publish(ticket, r, home, ClipProof::Cell { layer });
+        }
+    }
+
+    fn publish_arena_word(&mut self, fill: RecordedFill, home: u64) {
+        let Some(handle) = self.declared_fill.get() else { return };
+        let Some(ticket) = handle.ticket else { return };
+        let p = fill.point;
+        if p.slot == self.slot && p.batch == handle.batch && p.version == handle.version && p.buffer == handle.b
+            && p.start.before == handle.scope && ticket.binding.source == ClipSource::Buffer(p.buffer)
+            && self.current_ticket(ticket, handle.cb)
+        {
+            self.arena.mem.lock().clips.publish(ticket, fill.range, home, ClipProof::Word(fill.word));
+        }
+    }
+
+    fn fill_start(&self) -> Option<FillStart> {
+        let start = FillStart {
+            before: super::issue::arena::write_stamp(),
+            map: crate::mem::MAP_GEN.load(Ordering::Acquire),
+            events: super::copyfresh::global().latest(),
+            memory: self.arena.mem.lock().seq,
+        };
+        self.fill_scope.set(Some(start));
+        self.declared_fill.set(None);
+        Some(start)
+    }
+
+    fn recorded_fill(&self, start: FillStart, cb: vk::CommandBuffer, buffer: BufRef, range: GuestRange) -> Option<FillPoint> {
+        let end = range.base.checked_add(range.len)?;
+        if cb == vk::CommandBuffer::null() || self.side.is_some() || self.cb != cb || self.failed.get().is_some()
+            || self.batch == 0 || self.spine.open_value(self.slot) != self.batch
+            || buffer.buffer == vk::Buffer::null() || range.len == 0 || range.len > buffer.len
+            || (range.base | end) & 3 != 0 || self.arena.guest_range(&buffer)?.base != range.base
+        {
+            return None;
+        }
+        let m = self.arena.pruned();
+        // A disjoint reservation on another queue is harmless. Even a retired
+        // overlapping one cuts the watch and can never restore its version.
+        let handle = self.declared_fill.get()?;
+        if handle.scope != start.before || handle.b != buffer || handle.cb != cb || handle.batch != self.batch {
+            return None;
+        }
+        let &(to, version, _) = m.filled.get(&range.base)?;
+        if version != handle.version || to < end || version <= start.memory || !m.wide.is_empty() || m.cp.range(range.base..end).next().is_some()
+            || !m.gpu.iter().any(|w| w.seq == version && w.start == range.base && w.end >= end
+                && w.slot == self.slot && w.value == self.batch)
+            || m.gpu.iter().any(|w| w.start < end && range.base < w.end && !self.spine.covered(self.slot, w.slot, w.value))
+        {
+            return None;
+        }
+        Some(FillPoint { start, slot: self.slot, batch: self.batch, version, buffer })
     }
 
     fn recording(&self) -> u64 {
@@ -1429,7 +2859,25 @@ impl Recorder for SpineRecorder {
         if self.graphics_queue || self.side.is_some() {
             return true;
         }
-        if self.side_scope == 0 || !self.side_ok || !aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+        if !aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+            return false;
+        }
+        self.graphics_work()
+    }
+
+    /// Graphics-only work (a depth or stencil clear, a multisample depth or stencil copy, a render pass) is offered on a graphics queue, while a
+    /// side batch is open, and on a queue whose device offers graphics side batches (`side_ok`). Opens nothing.
+    fn graphics_work_offered(&self) -> bool {
+        self.graphics_queue || self.side.is_some() || self.side_ok
+    }
+
+    /// Graphics-only work can be recorded now: a graphics queue or an open side batch, or (inside a scope, on a device that offers them) a side
+    /// batch opened by this call. The scope is the caller's: outside one the answer stays the queue's own.
+    fn graphics_work(&mut self) -> bool {
+        if self.graphics_queue || self.side.is_some() {
+            return true;
+        }
+        if self.side_scope == 0 || !self.side_ok {
             return false;
         }
         self.open_side()
@@ -1542,6 +2990,10 @@ impl Recorder for SpineRecorder {
         self.hazards.note_image(Use::Write);
         self.unb.write_unbounded();
         // (A write through a descriptor a shader wrote may reach any image's memory: the game side names every page it could hold.)
+        if self.arena.host.device_writes_wanted() {
+            super::lr::carry::source(3, || format!("arena slot={} follow={follow}", self.slot));
+        }
+        if !follow { self.arena.mem.lock().clips.lose_all(); }
         self.arena.device_wrote_unknown();
         if follow {
             self.arena.note_gpu_arena(self.slot, value);
@@ -1724,6 +3176,10 @@ impl CsGpu for LiveGpu {
         self.inner.slot_sampled(view, layout, binding, key)
     }
 
+    fn slot_snapshot(&mut self, view: vk::ImageView, layout: vk::ImageLayout, binding: u32) -> Result<super::bindless::Slot, &'static str> {
+        self.inner.slot_snapshot(view, layout, binding)
+    }
+
     fn slot_storage(&mut self, view: vk::ImageView, binding: u32, key: super::bindless::Key) -> Result<super::bindless::Slot, &'static str> {
         self.inner.slot_storage(view, binding, key)
     }
@@ -1797,6 +3253,7 @@ impl HoleTotals {
     /// `n` of a hole at once (nothing for 0).
     fn note_by(&self, name: &'static str, n: u64) {
         if n != 0 {
+            super::rejection_keys::observe("postcap", name, super::NO_DETAIL);
             *self.0.lock().entry(name).or_insert(0) += n;
         }
     }
@@ -1854,20 +3311,42 @@ impl RootLines {
 
 static ROOT_LINES: Mutex<RootLines> = Mutex::new(RootLines { seen: BTreeSet::new(), lines: 0 });
 
+/// Keep the existing root line intact. The walk starts at the reader and appends each followed writer.
+/// A record sequence links a refused booking. A detail fallback or an unknown write proves no overlap.
+fn trace_home_via(walk: &Walk) {
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    let [read, via, root] = walk.steps.as_slice() else { return };
+    if walk.end != End::Root || root.name != super::images::name::IMAGE_TWO_HOMES
+        || read.name != refusal::INDIRECT_ARGS_UNRUN_WRITER || LINES.load(Ordering::Relaxed) >= 64
+        || LINES.fetch_add(1, Ordering::Relaxed) >= 64 { return; }
+    let linked = |r: &Refused| match r.writer {
+        Some(Link::Read { seen, .. }) => seen.known && seen.detail_stamp.or(seen.first).is_some(),
+        Some(Link::Rseq(_)) => true,
+        _ => false,
+    };
+    if linked(read) && linked(via) {
+        crate::info!("NFRAME LIVE home_via q{} #{} args={:#x} link={:x?} via=q{} #{} {} input={:#x} would={:x?} ranges={} link={:x?} root=q{} #{} addr={:#x} program={:#x}",
+            read.queue, read.seq, read.addr, read.writer, via.queue, via.seq, via.name, via.addr, via.would, via.ranges,
+            via.writer, root.queue, root.seq, root.addr, root.program);
+    } else {
+        crate::info!("NFRAME LIVE home_via_unproven q{} #{} args={:#x} first={:x?} second={:x?}",
+            read.queue, read.seq, read.addr, read.writer, via.writer);
+    }
+}
+
 /// The line that names the root of a refused reader (FL6-13), from the chain the refused-command ring walks (`RefusedRing::walk`): the command
 /// that is refused for a reason of its own (its queue and command number, the refusal's rule name, the cause that made it a writer of unknown
-/// extent), or `never written` where no refused or skipped command is booked as the writer of what was read (`End::Unbooked`: the bytes are the
-/// arena's), or the named end of a chain the ring could not follow. Pure.
+/// extent), or the named end of a chain the ring could not establish. Pure.
 fn root_line(r: &Refused, w: &Walk) -> String {
     let who = |c: &Refused| {
         let q = if c.queue == CP_QUEUE { format!("slot{}", c.slot) } else { format!("q{} #{}", c.queue, c.seq) };
-        let d = c.detail.map_or(String::new(), |d| format!(" detail {d}"));
+        let d = c.detail.value().map_or(String::new(), |d| format!(" detail {d}"));
         let cause = c.cause.map_or(String::new(), |c| format!(" cause {c}"));
         format!("{q} {}{d}{cause}", c.name)
     };
     let root = match w.end {
         End::Root => w.steps.last().map_or("unknown".to_string(), who),
-        End::Unbooked(a) => format!("never written (no refused or skipped command is booked as the writer of {a:#x})"),
+        End::Unbooked(a) => format!("unknown (no refused or skipped command is booked as the writer of {a:#x})"),
         other => format!("unknown ({})", other.text()),
     };
     let at = if r.queue == CP_QUEUE { format!("slot{}", r.slot) } else { format!("q{} #{}", r.queue, r.seq) };
@@ -1919,6 +3398,7 @@ impl LiveHoles {
 impl HoleSink for LiveHoles {
     fn hole(&mut self, h: Hole) {
         let name = intern(&h.name);
+        super::rejection_keys::observe("consumer", name, h.detail.unwrap_or(super::NO_DETAIL));
         if hole_line_wanted(&HOLE_LINES, HOLE_LINES_MAX, &TOTALS, name) {
             crate::info!("NFRAME LIVE {h}");
         }
@@ -1926,6 +3406,10 @@ impl HoleSink for LiveHoles {
             self.1 = Some(First { name, detail: h.detail, span: h.span, addr: h.addr, surface: h.area.as_ref().map_or(h.addr, |a| a.surface) });
         }
         self.0.lock().note(name, 1);
+    }
+
+    fn observation(&mut self, h: Hole) {
+        count::note_observation(intern(&h.name));
     }
 
     /// The live engine keeps no report of a refused command's other reasons (`also` is dropped), so its commands are not surveyed.
@@ -1937,6 +3421,7 @@ impl HoleSink for LiveHoles {
 /// A hole a GPU refusal ring named (`live_ring`): logged as the first holes are, counted by name past the line cap (the flip's totals line).
 fn note_ring_hole(h: &Hole) {
     let name = intern(&h.name);
+    super::rejection_keys::observe("ring", name, h.detail.unwrap_or(super::NO_DETAIL));
     count::note_hole(name);
     if hole_line_wanted(&HOLE_LINES, HOLE_LINES_MAX, &TOTALS, name) {
         crate::info!("NFRAME LIVE {h}");
@@ -2039,6 +3524,12 @@ pub struct LiveShared {
     rings: OnceLock<Arc<LiveRings>>,
     /// The refused and skipped commands that made notes, by record sequence: what a STOP names (leaf lock, never held across a call).
     ring: Mutex<RefusedRing>,
+    refusal_census: bool,
+    display_trace: Option<Arc<Mutex<DisplayTrace>>>,
+    full_display_trace: bool,
+    dcc_probe: bool,
+    dcc_reads: [AtomicU64; 2],
+    dcc_writers: AtomicU64,
     /// The gfx queue's rendering-instance leaf (`live_draw`): shared with the draw lane's device and every queue's recorder.
     leaf: Arc<RenderLeaf>,
     /// Every draw is refused by this name before it reaches the lane (the queue families differ: `image_family_transfer_missing`).
@@ -2052,6 +3543,7 @@ pub struct LiveShared {
     staging: OnceLock<Arc<super::images::stagingretire::StagingBook>>,
     /// The change feed of the sparse images (`images/sparse/feed`): the game's map and unmap calls become their binds, at the start of a submission.
     sparse: Arc<super::images::sparse::feed::SparseLane>,
+    sparse_gate: Arc<super::images::sparse::feed::FeedGate>,
     /// The native graphics recorder can preserve depth before an ordered sparse bind.
     sparse_graphics: OnceLock<std::sync::Weak<Mutex<SpineRecorder>>>,
     /// What the polls of the change feed left for the image store (taken at a texture fetch).
@@ -2061,6 +3553,7 @@ pub struct LiveShared {
 /// What a feed that added a note or an unknown writer returns: its record sequence and the cause of the unknown writer it raised, if it raised one.
 #[derive(Clone, Copy)]
 struct Fed2 {
+    blocked_store: Option<(u64, Option<u64>)>,
     stamp: u64,
     cause: Option<&'static str>,
     /// The first range the call's commands would have written (start, end) and how many ranges the call added to the unrun book.
@@ -2068,20 +3561,62 @@ struct Fed2 {
     ranges: u32,
 }
 
-/// Where a refused reader's input came from: the command the live host's books name as the one that would have written it.
+/// The image booking selected at a refused read with incomplete input coverage information.
+/// One snapshot per image candidate, retained only as long as its reader booking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageOverlapCandidate {
+    base: u64,
+    id: u64,
+    slot: u32,
+    queue: u32,
+    seq: u64,
+    packet: u64,
+    program: u64,
+    flip: u64,
+}
+
+/// The live host's evidence about a refused reader's input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Link {
     /// A note on the word book (a refused or skipped command's would-write range): the record sequence of the note, a ring entry.
     Rseq(u64),
+    /// The first unknown writer observed with the refusal count. No range overlap implied.
+    Unknown(Option<u64>),
+    /// First live coverage at issue and newest WordBook stamp before publication.
+    Read { seen: super::issue::seam::LiveRead, latest: Option<u64> },
     /// The newest command that fetched the surface at `base` for writing without it being recorded (the book of surfaces), by its booking `id`.
     Image { base: u64, id: u64 },
+    /// A selected image booking when the read view is missing or only partly covered.
+    ImageOverlapCandidate(ImageOverlapCandidate),
+    /// An exact input interval with a late word-book observation only.
+    RangeCandidate { range: GuestRange, rseq: u64 },
+    /// The command named its packet or no address for this input.
+    InputUnknown,
+    /// An exact blocked interval with no retained range writer stamp.
+    RangeUnbooked(GuestRange),
     /// An input no refused or skipped command is known to have written (`name::WRITER_UNBOOKED`): the address the reader named.
     Unbooked { addr: u64 },
+}
+
+// Preserve the storage budget of the largest existing variant (the range read and its tag).
+const _: () = assert!(std::mem::size_of::<Link>()
+    <= std::mem::size_of::<(super::issue::seam::LiveRead, Option<u64>)>() + std::mem::align_of::<u64>());
+
+impl Link {
+    fn is_candidate(self) -> bool {
+        match self {
+            Self::Unknown(_) | Self::ImageOverlapCandidate(_) | Self::RangeCandidate { .. } => true,
+            Self::Read { seen, .. } => !seen.known,
+            _ => false,
+        }
+    }
 }
 
 /// One command the engine refused or skipped, with what a STOP line says of it.
 #[derive(Clone, Copy, Debug)]
 pub struct Refused {
+    /// Blocked store descriptor word and the latest refused stamp covering it just before publication.
+    pub blocked_store: Option<(u64, Option<u64>)>,
     /// The queue's spine slot, and the game queue id and packet counter of the command (`At`); a CP operation has no command
     /// (`Unrun::NO_CMD`), its queue id is `CP_QUEUE`.
     pub slot: usize,
@@ -2092,7 +3627,7 @@ pub struct Refused {
     pub program: u64,
     /// The refusal's name (the first hole the command raised), and its detail (the first command that noted a write of what it read).
     pub name: &'static str,
-    pub detail: Option<u32>,
+    detail: refusal_census::BookingDetail,
     /// A booking number, unique per booked command (0: not booked).
     pub id: u64,
     /// The address of the first hole (a surface base, a range base, or the packet), and the gfx flip count when the command was booked.
@@ -2140,6 +3675,9 @@ pub enum End {
     /// The last command is refused for a reason of its own (not a reader's name): the root.
     Root,
     Unbooked(u64),
+    InputUnknown,
+    RangeUnbooked(GuestRange),
+    Candidate,
     Evicted,
     Overwritten,
     Unlinked,
@@ -2152,6 +3690,9 @@ impl End {
         match self {
             End::Root => "root_refusal".to_string(),
             End::Unbooked(a) => format!("{} {a:#x}", name::WRITER_UNBOOKED),
+            End::InputUnknown => name::WRITER_INPUT_UNKNOWN.to_string(),
+            End::RangeUnbooked(r) => format!("{} {:#x}+{:#x}", name::WRITER_RANGE_UNBOOKED, r.base, r.len),
+            End::Candidate => name::WRITER_CANDIDATE.to_string(),
             End::Evicted => name::WRITER_EVICTED.to_string(),
             End::Overwritten => name::WRITER_OVERWRITTEN.to_string(),
             End::Unlinked => name::WRITER_UNLINKED.to_string(),
@@ -2170,32 +3711,189 @@ pub struct Walk {
 
 /// The queue id a CP operation's ring entry carries (not a game queue).
 const CP_QUEUE: u32 = u32::MAX - 1;
-/// Most refused commands kept; the oldest go first.
+/// Keep longer history only for the first-range probe. Neither cap reserves space.
 const RING_CAP: usize = 1 << 16;
+const PROBE_RING_CAP: usize = 1 << 19;
+/// Independent cap for texture-memory observations. Normal live runs leave it empty.
+const TEXTURE_MEMORY_CAP: usize = 1 << 12;
 
-/// The refused commands that made notes on the word book, by the record sequence of the note and by (queue slot, command number).
+#[derive(Clone, Copy)]
+struct TextureMemoryReceipt {
+    seen: LiveTextureMemory,
+    /// The latest refused WordBook stamp over any queried byte before publication.
+    /// May refer to an image write. Absence may reflect a cut, a forget or overflow.
+    prepublish_overlap: Option<u64>,
+}
+
+/// Most bytes of a memory read whose word-book owners a receipt scans (sixteen word looks).
+const OWNER_SCAN: u64 = 0x40;
+/// Independent cap for owner receipts, kept only where the newest stamp is another command than the followed one.
+const READ_OWNERS_CAP: usize = 1 << 12;
+/// Independent cap for the newest-writer receipts of reads (`RefusedRing::issue_latest`).
+const ISSUE_LATEST_CAP: usize = 1 << 12;
+/// Booking numbers named by a booked reader's image link, and the displaced bookings kept for them.
+const LINKED_CAP: usize = 1 << 12;
+const RETIRED_CAP: usize = 1 << 10;
+/// Reader denials whose image edge (`ImageEdge`) is kept, the oldest reader first out.
+const EDGES_CAP: usize = 1 << 12;
+
+/// What a refused image reader's link selected at the denial, copied while the booking was still the book's: the writer booking with its
+/// own refusal name, cause, first would-range and identity, the parts of the surface the booking and the read named, and whether the
+/// booking covered all of the read (`Link::Image`) or only met it (`Link::ImageOverlapCandidate`). Immutable: a later booking of the same
+/// part, a recorded write, a cap of the book of surfaces or of `retired` leave it. Evidence for the STOP line only; it selects no
+/// writer and `walk` still ends `writer_overwritten` when the booking is gone.
+#[derive(Clone, Copy, Debug)]
+struct ImageEdge {
+    writer: Refused,
+    booked: Span,
+    read: Option<Span>,
+    covers: bool,
+}
+
+/// Reader denials whose covering producer (`CoverKeep`) is kept, the oldest reader first out.
+const COVERS_CAP: usize = 1 << 12;
+
+/// The newest booking whose part covers ALL of a refused image reader's read, copied at the denial when the booking the link selected
+/// only met it (`ImageEdge::covers` false: a newer partial booking sits above it). Kept apart from the edge and the link, which stay the
+/// candidate: `selected` is the booking number of that candidate, `at` the booking generation the book had reached at the denial (the
+/// reader is booking `at + 1`), `writer.would` the byte range the producer would have written. Needs the read's own span: a read that
+/// named none is never covered. Immutable; a later booking, a recorded write or a cap of the book of surfaces leave it. Evidence for
+/// the STOP line only: it selects no writer and `walk` ends as before.
+#[derive(Clone, Copy, Debug)]
+struct CoverKeep {
+    writer: Refused,
+    booked: Span,
+    read: Span,
+    selected: u64,
+    at: u64,
+}
+
+fn part_text(s: &Span) -> String {
+    let any = |v: u32| if v == u32::MAX { "*".to_string() } else { v.to_string() };
+    format!("levels:{}-{},layers:{}+{}", any(s.lo), any(s.hi), any(s.first), any(s.count))
+}
+
+/// The word book's owners of a memory read's bytes just before the reader's publication. The book's notes are disjoint and the newest
+/// note over a byte owns it, so a followed stamp that owns no scanned byte was replaced or cut before publication; whether that happened
+/// before the read itself was issued is not recorded here. Only the first `OWNER_SCAN` bytes are scanned, the rest stays named as
+/// unscanned. Evidence only: the chain still follows the stamp it followed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ReadOwners {
+    len: u64,
+    scanned: u64,
+    /// Bytes of the scanned part some note owns.
+    owned: u64,
+    /// The first owner segments in address order, clipped to the read: (start, end, stamp).
+    segs: [Option<(u64, u64, u64)>; 4],
+    /// Owner segments past `segs`.
+    more: u32,
+    followed: Option<u64>,
+    followed_owns: bool,
+    /// Notes the book dropped for want of room, and whether a note was made or cut while the words were looked at.
+    overflow: bool,
+    changed: bool,
+}
+
+impl ReadOwners {
+    fn scan(words: &super::wordbook::WordBook, range: GuestRange, followed: Option<u64>) -> Self {
+        let end = range.base.saturating_add(range.len.min(OWNER_SCAN));
+        let mut o = ReadOwners { len: range.len, scanned: end - range.base, followed, ..Self::default() };
+        let (mut n, mut last, mut generation) = (0usize, None::<(u64, u64)>, None);
+        let mut addr = range.base;
+        while addr < end {
+            let (_, witness) = words.look_cpu_word(addr);
+            o.overflow |= witness.overflow > 0;
+            o.changed |= generation.is_some_and(|g| g != witness.generation);
+            generation = Some(witness.generation);
+            let mut notes = witness.notes;
+            notes.sort_by_key(|note| note.map_or(u64::MAX, |note| note.start));
+            for note in notes.into_iter().flatten() {
+                let (s, e) = (note.start.max(addr), note.end.min(end));
+                if s >= e {
+                    continue;
+                }
+                o.owned += e - s;
+                o.followed_owns |= followed == Some(note.rseq);
+                if last == Some((s, note.rseq)) {
+                    // (The same note continues across a word: the segment it began grows, when it is one of `segs`.)
+                    if let Some(seg) = o.segs[..n].last_mut().and_then(|seg| seg.as_mut()).filter(|seg| seg.1 == s && seg.2 == note.rseq) {
+                        seg.1 = e;
+                    }
+                } else if n < o.segs.len() {
+                    o.segs[n] = Some((s, e, note.rseq));
+                    n += 1;
+                } else {
+                    o.more += 1;
+                }
+                last = Some((e, note.rseq));
+            }
+            addr = addr.saturating_add(4);
+        }
+        o
+    }
+
+    /// What the scan says of the followed stamp: `owns` a byte, `overwritten` (every scanned byte another note's), `cut` (no note left
+    /// over a byte), `overwritten_or_cut` (both), or `unproven` (part unscanned, notes dropped, the book changed during the scan, or no
+    /// followed stamp).
+    fn followed_state(&self) -> &'static str {
+        if self.followed_owns {
+            "owns"
+        } else if self.followed.is_none() || self.scanned < self.len || self.overflow || self.changed {
+            "unproven"
+        } else if self.owned == self.scanned {
+            "overwritten"
+        } else if self.owned == 0 {
+            "cut"
+        } else {
+            "overwritten_or_cut"
+        }
+    }
+}
+
+fn writer_probe_enabled() -> bool {
+    static PROBE: OnceLock<bool> = OnceLock::new();
+    *PROBE.get_or_init(|| std::env::var("DS_LIVE_WRITER_PROBE").as_deref() == Ok("1"))
+}
+
+/// The refused commands that made notes on the word book, by record sequence.
 #[derive(Default)]
 pub struct RefusedRing {
     by_rseq: BTreeMap<u64, Refused>,
-    by_cmd: HashMap<(usize, u64), u64>,
+    texture_memory: BTreeMap<u64, TextureMemoryReceipt>,
     /// The newest command that fetched each part of a surface (by base, then by levels and layers) for writing, or would have written it,
     /// with no write recorded over it since: what a reader of the surface names as its writer. A recorded write that covers a booked part
     /// ends its booking (`clear_written`). Bounded by `IMG_CAP` surfaces and `IMG_SPANS` parts of each.
     img: BTreeMap<u64, Vec<(Span, Refused)>>,
+    /// Booking numbers a booked reader's image link names (bounded by `LINKED_CAP`, the oldest number goes first).
+    linked: BTreeSet<u64>,
+    /// Linked bookings that a newer booking of the same part or a cap of `img` displaced, by booking number: the writer the reader
+    /// selected when it was refused stays followable (bounded by `RETIRED_CAP`). A recorded write over the part retires nothing.
+    retired: BTreeMap<u64, Refused>,
+    /// The image edge of each refused image reader, by the reader's booking number (`ImageEdge`, bounded by `EDGES_CAP`).
+    edges: BTreeMap<u64, ImageEdge>,
+    /// The covering producer behind a partial image link, by the reader's booking number (`CoverKeep`, bounded by `COVERS_CAP`).
+    covers: BTreeMap<u64, CoverKeep>,
+    /// Owner receipts of memory reads, by the reader's booking number (`ReadOwners`).
+    read_owners: BTreeMap<u64, ReadOwners>,
+    /// The newest refused publication over a memory read's bytes as the read was issued (`LiveLatest`, which survives the flips the
+    /// issue-time log does not), by the reader's booking number. Kept only where it is another command than the one the chain follows, or
+    /// where the index lost track (`complete` false), so a gap stays visible. Evidence for the STOP line only (bounded by `ISSUE_LATEST_CAP`).
+    issue_latest: BTreeMap<u64, super::issue::seam::LiveLatest>,
     next_id: u64,
     img_dropped: u64,
+    census: Option<Box<refusal_census::Census>>,
 }
 
 impl RefusedRing {
     pub fn put(&mut self, rseq: u64, r: Refused) {
-        if self.by_rseq.len() >= RING_CAP {
-            if let Some((old, o)) = self.by_rseq.pop_first() {
-                if self.by_cmd.get(&(o.slot, o.seq)) == Some(&old) {
-                    self.by_cmd.remove(&(o.slot, o.seq));
-                }
-            }
+        self.put_for_probe(rseq, r, writer_probe_enabled());
+    }
+
+    fn put_for_probe(&mut self, rseq: u64, r: Refused, probe: bool) {
+        let cap = if probe { PROBE_RING_CAP } else { RING_CAP };
+        if self.by_rseq.len() >= cap {
+            self.by_rseq.pop_first();
         }
-        self.by_cmd.insert((r.slot, r.seq), rseq);
         self.by_rseq.insert(rseq, r);
     }
 
@@ -2214,19 +3912,23 @@ impl RefusedRing {
     fn book(&mut self, rseq: Option<u64>, mut r: Refused, spans: &[Span]) {
         self.next_id += 1;
         r.id = self.next_id;
+        // (Bookings this one displaces: kept when a reader's link names them, after the loop.)
+        let mut displaced: Vec<Refused> = Vec::new();
         for &s in spans {
             if self.img.len() >= IMG_CAP && !self.img.contains_key(&s.base) {
-                self.img.pop_first();
+                if let Some((_, list)) = self.img.pop_first() {
+                    displaced.extend(list.into_iter().map(|(_, e)| e));
+                }
                 self.img_dropped += 1;
             }
             let list = self.img.entry(s.base).or_default();
             match list.iter_mut().find(|(o, _)| *o == s) {
-                Some(e) => e.1 = r,
+                Some(e) => displaced.push(std::mem::replace(&mut e.1, r)),
                 None => {
                     if list.len() >= IMG_SPANS {
                         // (The oldest booking of the surface goes.)
                         if let Some(i) = list.iter().enumerate().min_by_key(|(_, e)| e.1.id).map(|(i, _)| i) {
-                            list.swap_remove(i);
+                            displaced.push(list.swap_remove(i).1);
                         }
                         self.img_dropped += 1;
                     }
@@ -2234,9 +3936,55 @@ impl RefusedRing {
                 }
             }
         }
+        for e in displaced {
+            self.retire(e);
+        }
+        if let Some(Link::Image { id, .. } | Link::ImageOverlapCandidate(ImageOverlapCandidate { id, .. })) = r.writer {
+            if self.linked.len() >= LINKED_CAP && !self.linked.contains(&id) {
+                self.linked.pop_first();
+            }
+            self.linked.insert(id);
+        }
         if let Some(rs) = rseq {
             self.put(rs, r);
         }
+    }
+
+    /// A booking left the book of surfaces for a newer booking or a cap: kept, by booking number, when a booked reader's link names it.
+    fn retire(&mut self, e: Refused) {
+        if self.linked.remove(&e.id) {
+            if self.retired.len() >= RETIRED_CAP {
+                self.retired.pop_first();
+            }
+            self.retired.insert(e.id, e);
+        }
+    }
+
+    /// The chain behind the booking an overwritten chain's last link named, from the copy kept when it was displaced (`retire`), with its
+    /// booking number. Evidence for the STOP line only: `walk` still ends `writer_overwritten` there, and the copy is the booking the
+    /// reader selected when it was refused, not a writer chosen afterwards.
+    fn retired_walk(&self, main: &Walk) -> Option<(u64, Walk)> {
+        if main.end != End::Overwritten {
+            return None;
+        }
+        let last = main.steps.last()?;
+        let Some(Link::Image { base, id } | Link::ImageOverlapCandidate(ImageOverlapCandidate { base, id, .. })) = last.writer else { return None };
+        if self.img.get(&base).is_some_and(|l| l.iter().any(|(_, e)| e.id == id)) {
+            return None;
+        }
+        // (The edge copied at the denial answers when `retired` lost the booking to its cap; only for the booking the link names.)
+        let old = self.retired.get(&id).or_else(|| self.edges.get(&last.id).map(|e| &e.writer).filter(|w| w.id == id));
+        old.map(|r| (id, self.walk(r)))
+    }
+
+    /// The edge copied at the denial of the reader `main` ends at, when that is an overwritten image link (`ImageEdge`).
+    fn edge_of(&self, main: &Walk) -> Option<&ImageEdge> {
+        if main.end != End::Overwritten {
+            return None;
+        }
+        let last = main.steps.last()?;
+        let Some(Link::Image { id, .. } | Link::ImageOverlapCandidate(ImageOverlapCandidate { id, .. })) = last.writer else { return None };
+        self.edges.get(&last.id).filter(|e| e.writer.id == id)
     }
 
     /// Work was recorded into `w` (levels and layers of a surface): the part of each booking it covers ends, since what that part left
@@ -2249,12 +3997,20 @@ impl RefusedRing {
                     list.extend(s.minus(w).into_iter().map(|p| (p, e)));
                 }
                 // (Past the cap the oldest bookings go, counted.)
+                let mut dropped: Vec<Refused> = Vec::new();
                 while list.len() > IMG_SPANS {
                     if let Some(i) = list.iter().enumerate().min_by_key(|(_, e)| e.1.id).map(|(i, _)| i) {
-                        list.swap_remove(i);
+                        dropped.push(list.swap_remove(i).1);
                         self.img_dropped += 1;
                     }
                 }
+                if list.is_empty() {
+                    self.img.remove(&w.base);
+                }
+                for e in dropped {
+                    self.retire(e);
+                }
+                return;
             }
             if list.is_empty() {
                 self.img.remove(&w.base);
@@ -2262,35 +4018,108 @@ impl RefusedRing {
         }
     }
 
-    /// The booked writer of the surface at `base` (or of the surface its hole's area names): the link a reader of it carries. `read`: the
-    /// levels and layers the reader read (a reader that names none matches any); the newest booking whose part intersects it.
-    fn image_link(&self, base: u64, surface: u64, read: Option<Span>) -> Option<Link> {
-        [base, surface].into_iter().find_map(|b| {
-            let list = self.img.get(&b)?;
-            list.iter().filter(|(s, _)| read.is_none_or(|r| s.intersects(&Span { base: b, ..r }))).max_by_key(|(_, e)| e.id).map(|(_, e)| Link::Image { base: b, id: e.id })
-        })
+    /// The newest booking meeting the exact input address and requested cells.
+    fn select_image(&self, base: u64, read: Option<Span>) -> Option<&(Span, Refused)> {
+        self.img.get(&base)?.iter()
+            .filter(|(span, _)| read.is_none_or(|r| span.intersects(&r)))
+            .max_by_key(|(_, writer)| writer.id)
+    }
+
+    /// The edge `image_link` selects for the same arguments, copied (`ImageEdge`): one scan of the surface's bounded parts.
+    fn image_edge(&self, base: u64, read: Option<Span>) -> Option<ImageEdge> {
+        let (span, writer) = self.select_image(base, read)?;
+        Some(ImageEdge { writer: *writer, booked: *span, read, covers: read.is_some_and(|r| span.covers(&r)) })
+    }
+
+    /// The newest booking covering all of `read`, when `select_image` chose a newer one that only meets it (`CoverKeep`). None: no read
+    /// span, the selection covers the read itself, or no remembered booking covers it.
+    fn image_cover(&self, base: u64, read: Option<Span>) -> Option<CoverKeep> {
+        let read = read?;
+        let (span, selected) = self.select_image(base, Some(read))?;
+        if span.covers(&read) {
+            return None;
+        }
+        let (booked, writer) = self.img.get(&base)?.iter().filter(|(s, _)| s.covers(&read)).max_by_key(|(_, w)| w.id)?;
+        Some(CoverKeep { writer: *writer, booked: *booked, read, selected: selected.id, at: self.next_id })
+    }
+
+    /// Keeps the covering producer of the reader just booked (`reader` is its booking number).
+    fn keep_cover(&mut self, reader: u64, cover: CoverKeep) {
+        if self.covers.len() >= COVERS_CAP {
+            self.covers.pop_first();
+        }
+        self.covers.insert(reader, cover);
+    }
+
+    /// The covering producer kept at the denial of the reader `main` ends at (a candidate link still in the book, or an overwritten one),
+    /// with its own chain. Only for the candidate the denial selected, so a reader whose link names another booking says nothing.
+    fn cover_of(&self, main: &Walk) -> Option<(u64, &CoverKeep, Walk)> {
+        let reader = match main.end {
+            End::Overwritten => main.steps.last()?,
+            End::Candidate => main.steps.get(main.steps.len().checked_sub(2)?)?,
+            _ => return None,
+        };
+        let Some(Link::ImageOverlapCandidate(candidate)) = reader.writer else { return None };
+        let cover = self.covers.get(&reader.id).filter(|c| c.selected == candidate.id && c.writer.id != candidate.id)?;
+        Some((reader.id, cover, self.walk(&cover.writer)))
+    }
+
+    /// Keeps the edge of the reader just booked (`reader` is its booking number).
+    fn keep_edge(&mut self, reader: u64, edge: ImageEdge) {
+        if self.edges.len() >= EDGES_CAP {
+            self.edges.pop_first();
+        }
+        self.edges.insert(reader, edge);
+    }
+
+    /// Pick the newest booking meeting the exact input address and requested cells.
+    /// A missing view or a partial intersection describes a candidate only.
+    fn image_link(&self, base: u64, read: Option<Span>) -> Option<Link> {
+        let (span, writer) = self.select_image(base, read)?;
+        if read.is_some_and(|r| span.covers(&r)) {
+            return Some(Link::Image { base, id: writer.id });
+        }
+        Some(Link::ImageOverlapCandidate(ImageOverlapCandidate {
+            base,
+            id: writer.id,
+            slot: writer.slot as u32,
+            queue: writer.queue,
+            seq: writer.seq,
+            packet: writer.packet,
+            program: writer.program,
+            flip: writer.flip,
+        }))
+    }
+
+    /// A candidate for a missing display, never proof of a write. Only the exact
+    /// address, mip zero and layer zero copied by the presenter count here.
+    fn display_refusal(&self, base: u64) -> Option<Walk> {
+        let cell = Span { base, lo: 0, hi: 0, first: 0, count: 1 };
+        let (_, writer) = self.img.get(&base)?.iter()
+            .filter(|(span, _)| span.intersects(&cell)).max_by_key(|(_, r)| r.id)?;
+        Some(self.walk(writer))
     }
 
     /// The command a reader's link leads to (a copy), or how the chain ends.
     fn follow(&self, cur: &Refused) -> Result<Refused, End> {
         match cur.writer {
             Some(Link::Unbooked { addr }) => Err(End::Unbooked(addr)),
-            Some(Link::Rseq(rs)) => self.by_rseq.get(&rs).copied().ok_or(End::Evicted),
-            Some(Link::Image { base, id }) => match self.img.get(&base).and_then(|l| l.iter().find(|(_, e)| e.id == id)) {
-                Some((_, e)) => Ok(*e),
-                None => Err(End::Overwritten),
-            },
-            // (No link: a reader that named no writer by address. The detail, when it names a command, is the first command that noted a
-            // write of the range; the live engine numbers a command by its queue's packet counter alone, so the same queue's command first,
-            // else any queue's.)
-            None => {
-                if cur.name != refusal::UNRUN_WRITER_READ {
-                    return Err(End::Unlinked);
-                }
-                let d = cur.detail.map(u64::from).ok_or(End::Unlinked)?;
-                let rs = self.by_cmd.get(&(cur.slot, d)).or_else(|| self.by_cmd.iter().find(|e| e.0.1 == d).map(|e| e.1)).ok_or(End::Unlinked)?;
-                self.by_rseq.get(rs).copied().ok_or(End::Evicted)
+            Some(Link::InputUnknown) => Err(End::InputUnknown),
+            Some(Link::RangeUnbooked(range)) => Err(End::RangeUnbooked(range)),
+            Some(Link::Unknown(None)) => Err(End::Unlinked),
+            Some(Link::Read { seen, .. }) => {
+                let rs = if seen.known { seen.detail_stamp.or(seen.first) } else { seen.unknown }.ok_or(End::Unlinked)?;
+                self.by_rseq.get(&rs).copied().ok_or(End::Evicted)
             }
+            Some(Link::Rseq(rs) | Link::Unknown(Some(rs)) | Link::RangeCandidate { rseq: rs, .. }) => self.by_rseq.get(&rs).copied().ok_or(End::Evicted),
+            Some(Link::Image { base, id } | Link::ImageOverlapCandidate(ImageOverlapCandidate { base, id, .. })) => {
+                // The retained candidate describes selection at refusal. Following a link still requires the original booking (a copy
+                // kept after it was displaced, `retired`, is evidence for the STOP line only).
+                self.img.get(&base).and_then(|l| l.iter().find(|(_, e)| e.id == id)).map(|(_, e)| *e).ok_or(End::Overwritten)
+            }
+            // The same packet number can occur on different queues. A detail without
+            // a range or publication stamp cannot identify the writer.
+            None => Err(End::Unlinked),
         }
     }
 
@@ -2309,12 +4138,64 @@ impl RefusedRing {
             }
             match self.follow(&cur) {
                 Ok(next) if steps.iter().any(|s| same(s, &next)) => break End::Cycle,
-                Ok(next) => steps.push(next),
+                Ok(next) => {
+                    steps.push(next);
+                    if matches!(cur.writer, Some(Link::ImageOverlapCandidate(_) | Link::RangeCandidate { .. })) {
+                        break End::Candidate;
+                    }
+                }
                 Err(e) => break e,
             }
         };
         Walk { steps, end }
     }
+
+    /// The chain behind the newest refused stamp over the bytes a memory read saw just before publication (`Link::Read::latest`), for the
+    /// nearest step of `main` whose stamp is another command than the one that step follows and than any step `main` already holds. Evidence
+    /// for the STOP line only: it selects no writer and is bounded as `walk` is.
+    fn latest_walk(&self, main: &Walk) -> Option<(u64, Walk)> {
+        let same = |a: &Refused, b: &Refused| a.id == b.id && a.slot == b.slot && a.queue == b.queue && a.seq == b.seq && a.packet == b.packet && a.name == b.name;
+        main.steps.iter().find_map(|cur| {
+            let Some(Link::Read { seen, latest: Some(rs) }) = cur.writer else { return None };
+            let followed = if seen.known { seen.detail_stamp.or(seen.first) } else { seen.unknown };
+            if followed == Some(rs) {
+                return None;
+            }
+            let r = self.by_rseq.get(&rs)?;
+            if main.steps.iter().any(|s| same(s, r)) {
+                return None;
+            }
+            Some((rs, self.walk(r)))
+        })
+    }
+
+    /// The chain behind the newest refused publication over a memory read's bytes as the read was issued (`issue_latest`), for the nearest
+    /// step of `main` whose receipt PROVES it: the index kept track (`complete`) and that one publication owns every byte of the read
+    /// (`whole`, so no byte is left to the writer the main chain follows). A partial owner, a lost index, an evicted or already shown
+    /// command name nothing here (the receipt itself still prints). Evidence for the STOP line only: it selects no writer, never
+    /// changes what blocks, and `main` (the earliest writer) stays as it is.
+    fn issue_latest_walk(&self, main: &Walk) -> Option<(u64, Walk)> {
+        let same = |a: &Refused, b: &Refused| a.id == b.id && a.slot == b.slot && a.queue == b.queue && a.seq == b.seq && a.packet == b.packet && a.name == b.name;
+        let shown = self.latest_walk(main).map(|(rs, _)| rs);
+        main.steps.iter().find_map(|cur| {
+            let Some(Link::Read { seen, .. }) = cur.writer else { return None };
+            let rs = self.issue_latest.get(&cur.id).filter(|l| l.complete && l.whole && l.range == seen.range).and_then(|l| l.stamp)?;
+            if Some(rs) == followed_stamp(&seen) || Some(rs) == shown {
+                return None;
+            }
+            let r = self.by_rseq.get(&rs)?;
+            if main.steps.iter().any(|s| same(s, r)) {
+                return None;
+            }
+            Some((rs, self.walk(r)))
+        })
+    }
+}
+
+/// The record sequence the chain follows from a memory read: the lowest-command stamp over its bytes at issue (or the first of the
+/// range), or for a read only an unknown writer blocked, that writer's.
+fn followed_stamp(seen: &super::issue::seam::LiveRead) -> Option<u64> {
+    if seen.known { seen.detail_stamp.or(seen.first) } else { seen.unknown }
 }
 
 /// Epochs of a live engine, the live form of the replay's frames for the bindless table (`bindless::Slots`): a slot a released surface
@@ -2359,7 +4240,8 @@ impl Epochs {
 static GONE: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static GONE_OVERFLOW: AtomicU64 = AtomicU64::new(0);
 static GONE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The most ranges kept between two flips; past it the rest are counted (`decommit_ranges_dropped`) and their surfaces stay (a named gap).
+/// The most ranges kept between two flips; past it the list is coalesced (`push_gone`), never dropped: `decommit_ranges_dropped` stays 0
+/// and `decommit_bytes_widened` counts the gap bytes the coalescing named gone too.
 const GONE_MAX: usize = 1 << 16;
 
 /// The game's memory manager gave back guest [base, base+len): a live engine retires the surfaces over it at its next flip
@@ -2369,11 +4251,46 @@ pub fn note_decommit(base: u64, len: u64) {
         return;
     }
     let mut g = GONE.lock();
-    if g.len() < GONE_MAX {
-        g.push((base, base.saturating_add(len)));
-    } else {
-        GONE_OVERFLOW.fetch_add(1, Ordering::Relaxed);
+    let widened = push_gone(&mut g, GONE_MAX, (base, base.saturating_add(len)));
+    if widened != 0 {
+        GONE_WIDENED.fetch_add(widened, Ordering::Relaxed);
     }
+}
+
+/// Bytes that were not given back but are named gone because a full list was coalesced over the gap between two ranges.
+static GONE_WIDENED: AtomicU64 = AtomicU64::new(0);
+
+/// Adds `range` to `list`, which holds at most `max` ranges. A full list is first merged exactly (sorted, overlapping and touching
+/// joined); if that is still more than half of `max`, the smallest gaps between neighbours are joined until it is half, so the sort is
+/// paid once per `max / 2` pushes. A range is never lost: joining only makes a range cover more (the surfaces over a gap are retired
+/// and rebuilt from memory, never kept as proof over bytes that may be gone). Returns the bytes of gap newly covered.
+pub(crate) fn push_gone(list: &mut Vec<(u64, u64)>, max: usize, range: (u64, u64)) -> u64 {
+    let mut widened = 0u64;
+    if list.len() >= max.max(2) {
+        let merged_list = merged(std::mem::take(list));
+        *list = merged_list;
+        let keep = (max / 2).max(1);
+        if list.len() > keep {
+            // The (len - keep) smallest gaps are joined (ties at the limit join too, so the result is never above `keep`).
+            let mut gaps: Vec<u64> = list.windows(2).map(|w| w[1].0 - w[0].1).collect();
+            let skip = list.len() - keep;
+            gaps.select_nth_unstable(skip - 1);
+            let limit = gaps[skip - 1];
+            let mut out: Vec<(u64, u64)> = Vec::with_capacity(max);
+            for &(s, e) in list.iter() {
+                match out.last_mut() {
+                    Some(last) if s - last.1 <= limit => {
+                        widened = widened.saturating_add(s - last.1);
+                        last.1 = e;
+                    }
+                    _ => out.push((s, e)),
+                }
+            }
+            *list = out;
+        }
+    }
+    list.push(range);
+    widened
 }
 
 /// `ranges` sorted by start with overlapping and touching ranges joined: what `ImageStore::retire_ranges` is given.
@@ -2418,6 +4335,9 @@ impl LiveShared {
         let mut images = images;
         images.set_live_flight(flight.clone());
         images.set_live_life(arena.life_arc());
+        let sparse = Arc::new(super::images::sparse::feed::SparseLane::new());
+        let sparse_gate = sparse.with(|feed, _| feed.gate());
+        let refusal_census = refusal_census::enabled();
         Arc::new(LiveShared {
             arena,
             shaders,
@@ -2428,13 +4348,28 @@ impl LiveShared {
             epochs: Mutex::new(Epochs::default()),
             words,
             rings: OnceLock::new(),
-            ring: Mutex::new(RefusedRing::default()),
+            full_display_trace: std::env::var("DS_LIVE_FULL_CHAINS").as_deref() == Ok("1"),
+            display_trace: (std::env::var("DS_LIVE_PRESENT_TRACE").as_deref() == Ok("1")).then(|| {
+                let later_input = std::env::var("DS_LIVE_PRESENT_INPUT").ok()
+                    .and_then(|v| u64::from_str_radix(v.strip_prefix("0x").unwrap_or(&v), 16).ok()).filter(|v| *v != 0);
+                let long = std::env::var("DS_LIVE_FULL_CHAINS").as_deref() == Ok("1");
+                Arc::new(Mutex::new(DisplayTrace { later_input, long, ..Default::default() }))
+            }),
+            dcc_probe: std::env::var("DS_LIVE_DCC_PROBE").as_deref() == Ok("1"),
+            dcc_reads: Default::default(),
+            dcc_writers: AtomicU64::new(0),
+            ring: Mutex::new(RefusedRing {
+                census: refusal_census.then(Box::default),
+                ..RefusedRing::default()
+            }),
+            refusal_census,
             leaf,
             draws_refused: Mutex::new(None),
             flight,
             counts: Counts::default(),
             staging: OnceLock::new(),
-            sparse: Arc::new(super::images::sparse::feed::SparseLane::new()),
+            sparse,
+            sparse_gate,
             sparse_graphics: OnceLock::new(),
             pending_maps: Arc::new(super::images::sparse::host::PendingMaps::default()),
         })
@@ -2493,6 +4428,10 @@ impl LiveShared {
         let host = &self.arena.host;
         let follow = host.sparse_follows_map_log();
         let replay = host.replay_map_changes();
+        if follow && replay.is_empty() && !self.sparse_gate.moved(&KernelLog) { return; }
+        // The poll advances the gate before it returns its pending work. Keep
+        // the image lock through publication so a copy cannot slip between.
+        let mut map_store;
         let nonres = |r| Arena::non_resident_spans(&*self.arena, r);
         let gfx = if follow && self.sparse.depth_changes_pending(&KernelLog) {
             self.sparse_graphics.get().and_then(std::sync::Weak::upgrade)
@@ -2502,7 +4441,8 @@ impl LiveShared {
             // The store remains locked until the destination writes are recorded.
             let mut recorder = gfx.lock();
             recorder.begin_call();
-            let mut store = self.lock_images();
+            map_store = self.lock_images();
+            let store = &mut map_store;
             let slot = recorder.slot;
             store.0.live_caller(slot);
             let arena = QueueArena::new(&self.arena, spine, slot);
@@ -2526,6 +4466,7 @@ impl LiveShared {
                 (out, notes)
             })
         } else {
+            if follow { map_store = self.lock_images(); }
             self.sparse.submission(&KernelLog, follow, replay, &nonres)
         };
         let Some((out, notes)) = result else { return };
@@ -2582,6 +4523,7 @@ impl LiveShared {
             let mut b = self.book.write();
             let had = b.unknown > 0;
             b.unknown = 0;
+            b.live_first_rseq = None;
             b.why.clear();
             b.first = None;
             b.clear_log();
@@ -2619,9 +4561,30 @@ impl LiveShared {
         if let (Some(stamp), false) = (stamp, fresh.is_empty()) {
             self.words.cut_written(fresh.iter().copied(), stamp);
         }
+        if delta.unknown > 0 && book.unknown == 0 {
+            book.live_first_rseq = stamp;
+        }
+        // Keep the first publication over a byte for exactly the lifetime of
+        // the shared ranges. Only refused notes pay for indexing in probe mode.
+        if let Some(stamp) = stamp && noted && (cfg!(test) || writer_probe_enabled()) {
+            let sources = book.live_sources.get_or_insert_with(Default::default);
+            for &(s, e, _, image) in &delta.log {
+                sources.first.note_source(s, e, stamp);
+                if !image {
+                    sources.first_buffer.note_source(s, e, stamp);
+                }
+                sources.stamps.push(stamp);
+            }
+        }
+        book.note_argument_refusals(slot, delta);
         book.absorb(delta);
         self.book.mark();
         let stamp = stamp.filter(|_| noted)?;
+        // A second dependency, separate from the dispatch arguments. Resolve it before
+        // note_all can cover the word with the current command's own refusal.
+        let blocked_store = delta.live_blocked_store.map(|addr| {
+            (addr, self.words.look(addr, 4).refused.map(|(rs, _)| rs))
+        });
         // The call's whole addition under one take of the word book's lock.
         self.words.note_all(delta.log.iter().map(|&(start, end, _, _)| (start, end)), stamp, slot);
         let mut cause = None;
@@ -2633,7 +4596,7 @@ impl LiveShared {
         // (What the call would have written: its first range and how many it added to the unrun book, for the host's book of commands.)
         let would = delta.log.first().map(|&(s, e, _, _)| (s, e));
         let ranges = delta.log.len().min(u32::MAX as usize) as u32;
-        Some(Fed2 { stamp, cause, would, ranges })
+        Some(Fed2 { stamp, cause, would, ranges, blocked_store })
     }
 
     /// Native writes made outside a consumer call (CP words, copies and fills the queue recorded) cut the notes they cover at once. A
@@ -2653,14 +4616,93 @@ impl LiveShared {
     /// that ran and made no note books nothing: the cost is `publish`'s compares. A refused call costs one lookup of the word book and one of
     /// the book of surfaces for a reader, and one insert per surface.
     #[allow(clippy::too_many_arguments)]
-    fn book_command(&self, attempts: &[Span], written: &[Span], delta: &Unrun, slot: usize, spine: &Spine, at: Option<&At>, program: u64, first: Option<First>, fallback: &'static str, skipped: bool) {
+    fn book_command(&self, attempts: &[Span], written: &[Span], delta: &Unrun, slot: usize, spine: &Spine, at: Option<&At>, command: refusal_census::Command, first: Option<First>, fallback: &'static str, skipped: bool, read: Option<DrawRead>) {
+        let first = first.map(|mut f| {
+            match read {
+                Some(DrawRead::Image(span)) => { f.addr = span.base; f.span = Some(span); }
+                Some(DrawRead::Memory(range)) => f.addr = range.base,
+                None => {}
+            }
+            f
+        });
         let refused = skipped || first.is_some();
+        if (delta.unknown > 0 || delta.ranged > 0) && self.arena.host.device_writes_wanted() {
+            let bucket = if delta.ranged > 0 { 2 } else if delta.unbounded > 0 || delta.reach.len() == 0 { 1 } else { 0 };
+            super::lr::carry::source(bucket, || {
+                let (q, seq, pc) = at.map_or((CP_QUEUE, Unrun::NO_CMD, 0), |a| (a.queue, a.seq, a.packet));
+                let mut reach = delta.reach.ranges();
+                reach.truncate(8);
+                format!("q={q} seq={seq} pc={pc:#x} program={:016x} first={:?} refusal={} unknown={} unbounded={} ranged={} spans={} reach={reach:x?}",
+                    command.program(), delta.first, first.map_or(fallback, |f| f.name), delta.unknown, delta.unbounded, delta.ranged, delta.reach.len())
+            });
+        }
+        if delta.unknown > 0 || delta.ranged > 0 {
+            self.arena.mem.lock().clips.lose_all();
+        } else if delta.ranges.len() != 0 || delta.images.len() != 0 {
+            let mut m = self.arena.mem.lock();
+            for (lo, hi) in delta.ranges.ranges().into_iter().chain(delta.images.ranges()) { m.clips.cut(lo, hi); }
+        }
         self.tell_host(written, delta);
         // A reader's input is looked up on the word book before this call's own notes go on it (`publish`): the call may write what it
         // read, and its own note must not be named as the writer of its input. (Leaf lock, one read.)
         let reader = refused && first.is_some_and(|f| is_reader(f.name));
         let t = reader.then(std::time::Instant::now);
-        let mem = if reader { first.and_then(|f| self.words.look(f.addr, 4).refused).map(|(rs, _)| rs) } else { None };
+        let input = first.filter(|_| reader).and_then(|f| {
+            if delta.live_count_detail && f.name == refusal::UNRUN_WRITER_READ {
+                // The hole address here is the packet, not a data read.
+                return Some(Link::Unknown(delta.live_first_rseq));
+            }
+            if let Some(DrawRead::Memory(range)) = read {
+                let latest = self.words.look(range.base, range.len).refused.map(|(rs, _)| rs);
+                if let Some(&seen) = delta.live_read.get().filter(|seen| seen.range == range) {
+                    let stamp = if seen.known { seen.detail_stamp.or(seen.first) } else { seen.unknown };
+                    return Some(if stamp.is_some() { Link::Read { seen, latest } } else { Link::RangeUnbooked(range) });
+                }
+                return Some(latest.map_or(Link::RangeUnbooked(range), |rseq| Link::RangeCandidate { range, rseq }));
+            }
+            // A screen area identifies the draw's output. It cannot identify the input
+            // of a packet-addressed hole, and a four-byte word lookup at the PC cannot either.
+            if read.is_none() && f.span.is_none_or(|s| s.base != f.addr) && (f.addr == 0 || at.is_some_and(|a| a.packet == f.addr)) {
+                return Some(Link::InputUnknown);
+            }
+            if !is_memory_reader(f.name) {
+                return None;
+            }
+            if is_memory_reader(f.name) && let Some(&seen) = delta.live_read.get()
+                && seen.range.base == f.addr
+            {
+                let latest = self.words.look(f.addr, seen.range.len).refused.map(|(rs, _)| rs);
+                return Some(Link::Read { seen, latest });
+            }
+            let args = delta.live_count_detail && f.name == refusal::INDIRECT_ARGS_UNRUN_WRITER;
+            self.words.look(f.addr, if args { 12 } else { 4 }).refused
+                .map(|(rs, _)| Link::Rseq(rs))
+                .or_else(|| args.then_some(Link::Unknown(delta.live_first_rseq)))
+        });
+        // This is an independent observation. A matching base does not establish
+        // that the image booking and the memory check name the same writer.
+        let texture_memory = delta.live_texture_memory.get().copied()
+            .filter(|seen| first.is_some_and(|f| refused && f.name == hole::READ_BEFORE_WRITE && f.addr == seen.range.base))
+            .map(|seen| TextureMemoryReceipt {
+                seen,
+                prepublish_overlap: self.words.look(seen.range.base, seen.range.len).refused.map(|(stamp, _)| stamp),
+            });
+        // Who owns the read's bytes on the word book before this call's notes go on it, only when the newest stamp over them is another
+        // command than the one the chain follows (an older writer may have been overwritten). At most sixteen word looks.
+        let owners = match input {
+            Some(Link::Read { seen, latest: Some(latest) }) => {
+                let followed = if seen.known { seen.detail_stamp.or(seen.first) } else { seen.unknown };
+                (followed != Some(latest)).then(|| ReadOwners::scan(&self.words, seen.range, followed))
+            }
+            _ => None,
+        };
+        // The newest refused publication over the same bytes as the read was issued (the issue-time `LiveLatest`, kept across flips): a
+        // receipt only where it is another command than the followed one, or where the index lost track. The read's own range only.
+        let issue_latest = match input {
+            Some(Link::Read { seen, .. }) => delta.live_latest.get().copied()
+                .filter(|l| l.range == seen.range && (!l.complete || l.stamp.is_some_and(|s| Some(s) != followed_stamp(&seen)))),
+            _ => None,
+        };
         let fed = self.publish(delta, slot, spine);
         if !written.is_empty() {
             // (Work this call recorded over a part a refused writer was booked for: that booking ends, before the call books its own.)
@@ -2669,7 +4711,7 @@ impl LiveShared {
                 ring.clear_written(w);
             }
         }
-        self.book_ring(fed, mem, t, attempts, slot, at, program, first, fallback, refused);
+        self.book_ring(fed, input, (texture_memory, owners, issue_latest), t, attempts, slot, at, command, first, fallback, refused);
     }
 
     /// Tells the game side what the call wrote or was booked to write: the ranges and images its skipped commands would have written, a write
@@ -2699,17 +4741,22 @@ impl LiveShared {
             for w in written {
                 match held.iter().find(|&&(s, len)| s <= w.base && w.base - s < len) {
                     Some(&(s, len)) => host.device_wrote(s, s.saturating_add(len)),
-                    None => host.device_wrote_unknown(),
+                    None => {
+                        super::lr::carry::source(4, || format!("lost surface={:#x}", w.base));
+                        host.device_wrote_unknown();
+                    }
                 }
             }
         }
     }
 
-    /// The booking of `book_command` once the call's notes are published (`mem`: the record sequence the word book named as the writer of
-    /// the reader's input, `t`: the clock of a reader's look).
+    /// The booking of `book_command` once the call's notes are published (`input`: a range lookup or a gap,
+    /// `t`: the clock of a reader's look).
     #[allow(clippy::too_many_arguments)]
-    fn book_ring(&self, fed: Option<Fed2>, mem: Option<u64>, t: Option<std::time::Instant>, attempts: &[Span], slot: usize, at: Option<&At>, program: u64, first: Option<First>, fallback: &'static str, refused: bool) {
-        if fed.is_none() && !(refused && !attempts.is_empty()) {
+    fn book_ring(&self, fed: Option<Fed2>, input: Option<Link>, (texture_memory, owners, issue_latest): (Option<TextureMemoryReceipt>, Option<ReadOwners>, Option<super::issue::seam::LiveLatest>), t: Option<std::time::Instant>, attempts: &[Span], slot: usize, at: Option<&At>, command: refusal_census::Command, first: Option<First>, fallback: &'static str, refused: bool) {
+        let booked = fed.is_some() || (refused && !attempts.is_empty());
+        let observe = refused && self.refusal_census;
+        if !booked && !observe {
             return;
         }
         let reader = t.is_some();
@@ -2717,13 +4764,14 @@ impl LiveShared {
         let (name, detail, addr) = first.map_or((fed.and_then(|f| f.cause).unwrap_or(fallback), None, 0), |f| (f.name, f.detail, f.addr));
         let (queue, seq, packet) = at.map_or((CP_QUEUE, Unrun::NO_CMD, 0), |a| (a.queue, a.seq, a.packet));
         let mut r = Refused {
+            blocked_store: fed.and_then(|f| f.blocked_store),
             slot,
             queue,
             seq,
             packet,
-            program,
+            program: command.program(),
             name,
-            detail,
+            detail: refusal_census::BookingDetail::new(detail),
             id: 0,
             addr,
             flip: crate::gpu::FRAMES.load(Ordering::Relaxed),
@@ -2734,31 +4782,75 @@ impl LiveShared {
         };
         let bases: &[Span] = if refused { attempts } else { &[] };
         let mut ring = self.ring.lock();
+        let mut edge = None;
+        let mut cover = None;
         if let (true, Some(f)) = (reader, first) {
-            r.writer = if is_image_reader(name) {
+            r.writer = if input.is_none() && is_image_reader(name) {
                 // (A reader of an image names the levels and layers it read, `Hole::span`; one that names only the first level nothing
                 // proved, `Hole::detail`, is matched on that level alone.)
-                let read = f.span.or_else(|| {
+                let read = f.span.filter(|s| s.base == f.addr).or_else(|| {
                     let l = if name == hole::READ_BEFORE_WRITE || name == hole::IMAGE_CONTENTS_UNPROVEN { f.detail } else { None };
                     l.map(|l| Span { base: f.addr, lo: l, hi: l, first: 0, count: u32::MAX })
                 });
-                ring.image_link(f.addr, f.surface, read).or(mem.map(Link::Rseq)).or(Some(Link::Unbooked { addr: f.addr }))
-            } else if is_memory_reader(name) {
-                mem.map(Link::Rseq)
+                // (The selection is copied here, under the lock that made it, so what the STOP line says of it does not rest on the book of
+                // surfaces still holding the booking later.)
+                edge = ring.image_edge(f.addr, read);
+                cover = ring.image_cover(f.addr, read);
+                ring.image_link(f.addr, read).or(Some(Link::Unbooked { addr: f.addr }))
             } else {
-                None
+                input
             };
+        }
+        if observe {
+            refusal_census::observe(&mut ring, booked, command, &mut r);
+        }
+        if !booked {
+            return;
         }
         // The root of a reader's hole, once per (name, address): the live line `hole ...` carries no root, so this names it (FL6-13).
         // Cost: for a refused reader only, one set lookup; the walk (at most `MAX_CHAIN` steps) runs for a new key alone.
         if reader && first.is_some() && is_reader(name) {
             match ROOT_LINES.lock().want(name, addr) {
-                RootWant::Print => crate::info!("NFRAME LIVE {}", root_line(&r, &ring.walk(&r))),
+                RootWant::Print => {
+                    let walk = ring.walk(&r);
+                    crate::info!("NFRAME LIVE {}", root_line(&r, &walk));
+                    if self.display_trace.is_some() { trace_home_via(&walk); }
+                }
                 RootWant::Capped(n) => TOTALS.note(n),
                 RootWant::Seen => {}
             }
         }
         ring.book(fed.map(|f| f.stamp), r, bases);
+        if let Some(edge) = edge {
+            let id = ring.next_id;
+            ring.keep_edge(id, edge);
+        }
+        if let Some(cover) = cover {
+            let id = ring.next_id;
+            ring.keep_cover(id, cover);
+        }
+        if let Some(receipt) = texture_memory {
+            if ring.texture_memory.len() >= TEXTURE_MEMORY_CAP {
+                ring.texture_memory.pop_first();
+            }
+            let id = ring.next_id;
+            ring.texture_memory.insert(id, receipt);
+        }
+        // (Under the same take of the lock as the booking: `next_id` is this reader's booking number.)
+        if let Some(o) = owners {
+            if ring.read_owners.len() >= READ_OWNERS_CAP {
+                ring.read_owners.pop_first();
+            }
+            let id = ring.next_id;
+            ring.read_owners.insert(id, o);
+        }
+        if let Some(l) = issue_latest {
+            if ring.issue_latest.len() >= ISSUE_LATEST_CAP {
+                ring.issue_latest.pop_first();
+            }
+            let id = ring.next_id;
+            ring.issue_latest.insert(id, l);
+        }
         if let Some(t) = t {
             LINKS.fetch_add(1, Ordering::Relaxed);
             LINK_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2831,7 +4923,7 @@ impl LiveShared {
     fn note_unrecorded(&self, r: GuestRange, slot: usize, spine: &Spine, why: &'static str) {
         let mut delta = Unrun { cmd: Unrun::NO_CMD, ..Unrun::default() };
         delta.note(r);
-        self.book_command(&[], &[], &delta, slot, spine, None, 0, None, why, true);
+        self.book_command(&[], &[], &delta, slot, spine, None, refusal_census::Command::Cp, None, why, true, None);
     }
 
     /// A CP copy of `src` to `dst` was recorded. A source that a refused or skipped command is known to have written holds
@@ -2855,7 +4947,7 @@ impl LiveShared {
         let mut delta = Unrun { cmd: Unrun::NO_CMD, ..Unrun::default() };
         delta.note(dst);
         let fed = self.publish_into(&mut b, &delta, slot, spine);
-        self.book_ring(fed, None, None, &[], slot, None, 0, None, "cp_copy_of_unrun_source", true);
+        self.book_ring(fed, None, (None, None, None), None, &[], slot, None, refusal_census::Command::Cp, None, refusal_census::COPY_OF_UNRUN_SOURCE, true);
     }
 
     /// The `NFRAME LIVE LOCKS` row: the short locks that replaced the world lock, what each queue's calls count, and what the engine refused
@@ -2925,6 +5017,29 @@ impl LockedImages {
         if let Some((t, rects)) = armed.take() {
             g.0.refill_overwrite(&t, &|| rects.clone());
         }
+    }
+
+    #[cold]
+    fn trace_sampler_address_refusal(&self, reason: &str, words: &[u32; 4], compare: bool) {
+        use crate::gpu::native_pass::rres_sampler;
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+        if self.cmd == Unrun::NO_CMD {
+            return;
+        }
+        let mirror_clamp_enabled = crate::gpu::vk::mirror_clamp();
+        let Some((field, mode)) = rres_sampler::refused_address_axis(reason, words[0], mirror_clamp_enabled) else {
+            return;
+        };
+        static EXAMPLES: AtomicU8 = AtomicU8::new(0);
+        if EXAMPLES.fetch_update(Relaxed, Relaxed, |count| (count < 16).then_some(count + 1)).is_err() {
+            return;
+        }
+        crate::info!(
+            "NFRAME LIVE sampler_address_refusal cmd={} field={field} mode={mode} mode_name={} mirror_clamp_enabled={mirror_clamp_enabled} compare={compare} words={words:08x?}",
+            super::compute::cmd_name(self.cmd),
+            rres_sampler::clamp_mode_name(mode),
+        );
     }
 
     /// Tells the store, which every queue shares, whose call it serves: the queue's slot (the spans a write books are listed for this
@@ -2997,6 +5112,10 @@ impl ImageStore for LockedImages {
             g.0.map_work(io);
         }
         let r = g.0.texture(io, tsharp, write);
+        if self.shared.dcc_probe && let Err(why) = r {
+            drop(g);
+            trace_dcc_draw_bind(why, tsharp, write, ImageUses::default());
+        }
         Self::fetched(&mut self.fetched, r)
     }
 
@@ -3009,6 +5128,10 @@ impl ImageStore for LockedImages {
             g.0.map_work(io);
         }
         let r = g.0.texture_used(io, tsharp, write, uses);
+        if self.shared.dcc_probe && let Err(why) = r {
+            drop(g);
+            trace_dcc_draw_bind(why, tsharp, write, uses);
+        }
         Self::fetched(&mut self.fetched, r)
     }
 
@@ -3061,6 +5184,10 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.claim_attachment_clears(colors, depth)
     }
 
+    fn take_attachment_clears(&mut self, colors: &[super::images::ColorClearJob], depth: Option<&super::images::DepthClearJob>) {
+        self.shared.lock_images().0.take_attachment_clears(colors, depth);
+    }
+
     fn begin_color_pass(
         &mut self, loads: &[Option<super::draw::color_pass::Read>], area: super::images::CoverRect,
         colors: &[super::images::ColorClearJob], depth: Option<&super::images::DepthClearJob>,
@@ -3081,6 +5208,37 @@ impl ImageStore for LockedImages {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);
         g.0.record_color_resolve(surface, level, layer, at);
+    }
+
+    fn fresh_rgb_target(&self, surface: &Surface) -> bool {
+        self.shared.lock_images().0.fresh_rgb_target(surface)
+    }
+
+    fn sampled_rgb_current(&self, surface: &Surface, uses: ImageUses) -> bool {
+        self.shared.lock_images().0.sampled_rgb_current(surface, uses)
+    }
+
+    fn record_draw_stores(&mut self, rec: &mut dyn Recorder, cb: vk::CommandBuffer,
+        writes: &[Option<super::draw::color_pass::Read>], end: &Arc<super::draw::color_pass::End>, at: At) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.record_color_stores(writes, end, at);
+        // The image ledger and the matched stamps must be observed under
+        // one lock. A partial draw may keep prior cover, never enlarge it here.
+        if at != end.first || end.rgb_image.is_some() { return; }
+        let mut enabled = writes.iter().flatten();
+        let Some(w) = enabled.next() else { return };
+        if enabled.next().is_some() || w.level != 0 || w.layers != (0, 1) || w.samples != 1
+            || !rec.reserved_color(w.surface) { return; }
+        let stamps = g.0.live_complete_stamps(w.surface, 0, w.layers);
+        if let Some((r, layer, home)) = stamps {
+            rec.recorded_cell(cb, w.surface, 0, r, layer, home);
+        }
+        static TRACED: AtomicU64 = AtomicU64::new(0);
+        if TRACED.fetch_add(1, Ordering::Relaxed) < 16 {
+            crate::info!("NFRAME LIVE color_cell cmd={} image={:#x} complete_stamps={stamps:x?}",
+                super::compute::cmd_name(at.cmd()), w.surface.base);
+        }
     }
 
     fn record_color_stores(&mut self, writes: &[Option<super::draw::color_pass::Read>], end: &Arc<super::draw::color_pass::End>, at: At) {
@@ -3116,15 +5274,27 @@ impl ImageStore for LockedImages {
     }
 
     fn sampler(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
-        self.shared.lock_images().0.sampler(ssharp)
+        let result = self.shared.lock_images().0.sampler(ssharp);
+        result.inspect_err(|reason| self.trace_sampler_address_refusal(reason, ssharp, false))
     }
 
     fn sampler_used(&mut self, ssharp: &[u32; 4], uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
-        self.shared.lock_images().0.sampler_used(ssharp, uses)
+        let result = self.shared.lock_images().0.sampler_used(ssharp, uses);
+        result.inspect_err(|reason| self.trace_sampler_address_refusal(reason, ssharp, false))
     }
 
     fn sampler_compare(&mut self, ssharp: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
-        self.shared.lock_images().0.sampler_compare(ssharp, compare, uses)
+        let result = self.shared.lock_images().0.sampler_compare(ssharp, compare, uses);
+        result.inspect_err(|reason| self.trace_sampler_address_refusal(reason, ssharp, compare))
+    }
+
+    fn compare_snapshot(&mut self, io: &mut Io<'_>, words: &[u32; 8], source: Surface) -> Result<Option<Surface>, &'static str> {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        if self.shared.maps_waiting() { return Ok(None); }
+        let answer = g.0.compare_snapshot(io, words, source)?;
+        self.fetched |= answer.is_some();
+        Ok(answer)
     }
 
     fn depth_compare_format(&mut self, _format: vk::Format) -> bool {
@@ -3158,23 +5328,32 @@ impl ImageStore for LockedImages {
     }
 
     fn memory_written(&mut self, r: GuestRange) {
+        self.shared.arena.mem.lock().clips.cut(r.base, r.base.saturating_add(r.len));
         self.shared.lock_images().0.memory_written(r)
     }
 
     fn skipped_wrote(&mut self, r: GuestRange, image: bool, over: &[(u64, u64)]) {
+        self.shared.arena.mem.lock().clips.cut(r.base, r.base.saturating_add(r.len));
         self.shared.lock_images().0.skipped_wrote(r, image, over)
     }
 
     fn memory_write_unknown(&mut self) {
+        self.shared.arena.mem.lock().clips.lose_all();
         self.shared.lock_images().0.memory_write_unknown()
     }
 
     fn memory_write_unknown_reach(&mut self, reach: &crate::gpu::native_frame::issue::arena::RangeSet) {
+        self.shared.arena.mem.lock().clips.lose_all();
         self.shared.lock_images().0.memory_write_unknown_reach(reach)
     }
 
     fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
-        self.shared.lock_images().0.unrun_texture_write(tsharp)
+        if self.shared.display_trace.is_some() { super::images::alias_probe::storage(self.cmd, tsharp); }
+        let mut images = self.shared.lock_images();
+        // Pass this queue wrapper's command through the trait call under
+        // the image lock. The shared ledger can still name a different queue.
+        let _skip = self.shared.dcc_probe.then(|| DccSkipScope::new(self.cmd));
+        images.0.unrun_texture_write(tsharp);
     }
 
     fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {
@@ -3211,6 +5390,13 @@ impl ImageStore for LockedImages {
 
     fn color_word_partner(&self, regs: &Regs) -> bool {
         self.shared.lock_images().0.color_word_partner(regs)
+    }
+
+    fn dispatch_fill(&mut self, io: &mut Io<'_>, r: GuestRange, word: u32, byte: Option<u8>, receipt: Option<RecordedFill>) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        let receipt = receipt.filter(|f| f.point.slot == self.slot && f.at.cmd() == self.cmd);
+        g.0.dispatch_fill(io, r, word, byte, receipt);
     }
 
     fn memory_filled(&mut self, io: &mut Io<'_>, r: GuestRange, byte: u8) {
@@ -3250,10 +5436,45 @@ impl ImageStore for LockedImages {
         g.0.mark_written_layers(base, layers)
     }
 
+    fn refused_color_target(&mut self, spec: &super::images::TargetSpec, regs: &Regs, slot: u32) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.refused_color_target(spec, regs, slot);
+        self.touched = true;
+    }
+
+    fn refused_storage_group(&mut self, t: &crate::gpu::desc::Tsharp, group: &super::issue::seam::SkippedStorageGroup) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.refused_storage_group(t, group);
+        self.touched = true;
+    }
+
+    fn refused_storage_with_colors(&mut self, t: &crate::gpu::desc::Tsharp, regs: &Regs) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.refused_storage_with_colors(t, regs);
+        self.touched = true;
+    }
+
+    fn refused_storage_write(&mut self, t: &crate::gpu::desc::Tsharp) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.refused_storage_write(t);
+        self.touched = true;
+    }
+
     fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);
         g.0.refused_write_levels(base, lo, hi, layers);
+        self.touched = true;
+    }
+
+    fn refused_depth_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), aspects: vk::ImageAspectFlags) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.refused_depth_levels(base, lo, hi, layers, aspects);
         self.touched = true;
     }
 
@@ -3314,6 +5535,26 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.depth_start_holes(base, layers, stencil)
     }
 
+    fn prt_fault_pieces(&self, arena: &dyn Arena, base: u64, layers: (u32, u32), ask: &super::images::PrtFaultAsk)
+        -> Result<Option<super::images::PrtFaultCut>, &'static str> {
+        self.shared.lock_images().0.prt_fault_pieces(arena, base, layers, ask)
+    }
+
+    /// covdbz6: the live host forwards the HTILE rate attachment too (the default answers `vrs_no_images`, so a live draw never had the rate; the
+    /// merged-tree test `colorload_live_image_store_forwards_attachment_proof` names every method the live host leaves to the default).
+    fn htile_rate_attachment(&mut self, io: &mut Io<'_>, source: super::images::RateSource, caps: &crate::gpu::offer::FsrCaps) -> Result<super::images::RateAttachment, &'static str> {
+        self.shared.lock_images().0.htile_rate_attachment(io, source, caps)
+    }
+
+    fn prt_fault_scratch_plan(&self, arena: &dyn Arena, base: u64, layers: (u32, u32), ask: &super::images::PrtScratchAsk)
+        -> Result<Option<super::images::PrtScratchPlan>, &'static str> {
+        self.shared.lock_images().0.prt_fault_scratch_plan(arena, base, layers, ask)
+    }
+
+    fn prt_fault_scratch(&mut self, base: u64, layers: (u32, u32), level: u32) -> Result<Surface, &'static str> {
+        self.shared.lock_images().0.prt_fault_scratch(base, layers, level)
+    }
+
     fn group_refill_owed(&self, uses: &[super::issue::seam::RefillUse], depth: Option<Surface>) -> bool {
         self.shared.lock_images().0.group_refill_owed(uses, depth)
     }
@@ -3371,6 +5612,9 @@ impl ImageStore for LockedImages {
     }
 
     fn guest_sync_refusal(&self, arena: &dyn Arena, r: GuestRange) -> Option<&'static str> {
+        if self.shared.display_trace.is_some() {
+            return super::images::with_sync_reader(self.cmd, || self.shared.lock_images().0.guest_sync_refusal(arena, r));
+        }
         self.shared.lock_images().0.guest_sync_refusal(arena, r)
     }
 
@@ -3378,6 +5622,9 @@ impl ImageStore for LockedImages {
         let mut g = self.shared.lock_images();
         // (The sync's staging is tied to this queue's timeline: `stagingretire`.)
         g.0.live_caller(self.slot);
+        if self.shared.display_trace.is_some() {
+            return super::images::with_sync_reader(self.cmd, || g.0.sync_to_arena(io, r));
+        }
         g.0.sync_to_arena(io, r)
     }
 
@@ -3403,6 +5650,86 @@ impl ImageStore for LockedImages {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);
         g.0.mark_depth_cover(base, level, layers, aspects, must);
+    }
+
+    fn live_cell_range(&self, surface: Surface, layer: u32) -> Option<GuestRange> {
+        self.shared.lock_images().0.live_cell_range(surface, layer)
+    }
+
+    fn live_cell_stamps(&self, surface: Surface, layer: u32, rect: super::images::CoverRect) -> Option<(GuestRange, u64, u64)> {
+        self.shared.lock_images().0.live_cell_stamps(surface, layer, rect)
+    }
+
+    // The store overrides these four with its own proofs (the exact storage view, the complete-cell stamps, the prior-cover check); the trait
+    // defaults answer `None`/`false` or only the single-layer case. The dispatch marks below hold the lock across their whole decision and call
+    // the store through that guard (the mutex is not re-entrant), so these forwards take the lock for a call made on the wrapper itself.
+    fn live_view_layer(&self, surface: Surface, layer: u32, layers: (u32, u32)) -> Option<GuestRange> {
+        self.shared.lock_images().0.live_view_layer(surface, layer, layers)
+    }
+
+    fn live_view_stamps(&self, surface: Surface, layer: u32, layers: (u32, u32), rect: super::images::CoverRect) -> Option<(GuestRange, u64, u64)> {
+        self.shared.lock_images().0.live_view_stamps(surface, layer, layers, rect)
+    }
+
+    fn live_complete_stamps(&self, surface: Surface, layer: u32, layers: (u32, u32)) -> Option<(GuestRange, u64, u64)> {
+        self.shared.lock_images().0.live_complete_stamps(surface, layer, layers)
+    }
+
+    fn live_dispatch_prior(&self, base: u64, image: vk::Image, layers: (u32, u32)) -> bool {
+        self.shared.lock_images().0.live_dispatch_prior(base, image, layers)
+    }
+
+    fn reserve_dispatch_cell(&mut self, io: &mut Io<'_>, cb: vk::CommandBuffer, surface: Surface, layers: (u32, u32)) {
+        if layers.1 == 0 || layers.1 as usize > DEVICE_WROTE_CAP { return; }
+        let g = self.shared.lock_images();
+        if let Some(first) = g.0.live_view_layer(surface, layers.0, layers)
+            && let Some(len) = first.len.checked_mul(u64::from(layers.1))
+        {
+            io.rec.reserve_cell(cb, surface, layers.0, GuestRange { base: first.base, len }, layers.1);
+        } else if array_reserve_trace(layers.1) {
+            // No exact storage view, plain metadata or ordered cell for the first layer: no range to reserve.
+            crate::info!("NFRAME LIVE cell_reserve exit=view_layer slot={} image={:#x} layers={layers:?}", self.slot, surface.base);
+        }
+    }
+
+    // A recorded storage update can preserve a complete cell without proving
+    // which subset it changed. Require every layer to be current on entry.
+    // Never increase cover here. The matching reservation still guards the
+    // physical mapping, command buffer, queue and any intervening writes.
+    fn mark_dispatch_update(&mut self, io: &mut Io<'_>, cb: vk::CommandBuffer, surface: Surface, layers: (u32, u32)) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        let prior = io.rec.reserved_view(surface, layers)
+            && g.0.live_dispatch_prior(surface.base, surface.image, layers);
+        g.0.mark_written_cover(surface.base, 0, 0, layers, super::images::Must::Nothing);
+        if !prior { return; }
+        for layer in layers.0..layers.0 + layers.1 {
+            if let Some((range, stamp, home)) = g.0.live_complete_stamps(surface, layer, layers) {
+                io.rec.recorded_cell(cb, surface, layer, range, stamp, home);
+            }
+        }
+    }
+
+    fn mark_dispatch_volume(&mut self, io: &mut Io<'_>, cb: vk::CommandBuffer, surface: Surface) {
+        // Only compute::volume's complete proof reaches this entry. The
+        // rectangle records XY after Z has independently been established.
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.mark_written_cover(surface.base, 0, 0, (0, 1), super::images::Must::Whole);
+        let rect = (0, 0, surface.extent.width, surface.extent.height);
+        if let Some((r, stamp, home)) = g.0.live_cell_stamps(surface, 0, rect) {
+            io.rec.recorded_cell(cb, surface, 0, r, stamp, home);
+        }
+    }
+
+    fn mark_dispatch_rect(&mut self, io: &mut Io<'_>, cb: vk::CommandBuffer, surface: Surface, level: u32,
+        layer: u32, layers: (u32, u32), rect: super::images::CoverRect) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.mark_written_cover(surface.base, level, level, (layer, 1), super::images::Must::Rect { rect, extent: (0, 0) });
+        if level == 0 && surface.extent.depth == 1 && let Some((r, stamp, home)) = g.0.live_view_stamps(surface, layer, layers, rect) {
+            io.rec.recorded_cell(cb, surface, layer, r, stamp, home);
+        }
     }
 
     fn mark_written_cover(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: crate::gpu::native_frame::images::Must) {
@@ -3529,6 +5856,10 @@ impl ImageStore for LockedImages {
         self.armed = None;
         self.shared.lock_images().0.refill_overwritten(base, level, rects)
     }
+
+    fn store_proved_dcc_overwrite(&mut self, words: &[u32; 8], base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, super::images::CoverRect)>) {
+        self.shared.lock_images().0.store_proved_dcc_overwrite(words, base, level, rects)
+    }
 }
 
 /// One game queue's live side: its recorder, its hole log and its CP operations (the reader's [`LiveCp`]).
@@ -3546,6 +5877,583 @@ pub struct LiveQueue {
     /// The reader's refusals as they stood at the last submission end (after the consumers' holes were merged into them): what is new at
     /// the next one is the reader's own stops (`lr::count`). Touched by the queue's reader at a submission end only.
     stops_seen: Mutex<super::Skips>,
+}
+
+// Separate from the refusal ring. A draw's final hole may carry the packet address.
+// Capture an input only where the check fails and keep it only for that same verdict.
+#[derive(Clone, Copy)]
+enum DisplayCheck {
+    Direct(&'static str),
+    // Only take_image wraps this exact failure with IMAGE_UNRESOLVED. An unrelated
+    // hole earlier in the dispatch or a failed slot refill is not a binding.
+    DispatchBind { index: usize, read: bool, written: bool },
+}
+
+#[derive(Clone, Copy)]
+struct DisplayRead {
+    why: &'static str,
+    site: DisplayCheck,
+    span: Span,
+    bytes: Option<GuestRange>,
+}
+
+impl DisplayRead {
+    fn matches(self, result: &str) -> bool {
+        match self.site {
+            DisplayCheck::Direct(_) => result == self.why,
+            DisplayCheck::DispatchBind { .. } => result == refusal::IMAGE_UNRESOLVED,
+        }
+    }
+
+    fn follows_input(self) -> bool {
+        match self.site {
+            DisplayCheck::Direct(_) => true,
+            // Failure to obtain texels still has a prior image writer. Capture
+            // that candidate at bind time, before this dispatch's writes.
+            // This trace grants neither access nor a queue-order guarantee.
+            DisplayCheck::DispatchBind { read, .. } => read && (is_image_reader(self.why) || matches!(
+                self.why, "image_guest_bytes_compressed" | "image_guest_depth_unserved"
+                    | "image_two_homes" | "dcc_carried_fill_stale" | "surface_alias_mismatch"
+            )),
+        }
+    }
+}
+
+const DCC_PROBE_FLIPS: u64 = 5;
+const DCC_DISPATCH_READER_CAP: u64 = 512;
+const DCC_DRAW_READER_CAP: u64 = 128;
+const DCC_WRITER_CAP: u64 = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DccCommandId {
+    pub(super) at: At,
+    pub(super) gfx: u64,
+    pub(super) kind: &'static str,
+    pub(super) program: Option<u64>,
+    pub(super) draw_shader_addrs: Option<(u64, u64)>,
+}
+
+struct DccCommandCapture {
+    id: DccCommandId,
+    shared: Arc<LiveShared>,
+    // Indices are in image-lock observation order. Other queues' events
+    // can lie between this command's first and last indices.
+    skips: Option<(usize, usize, usize)>,
+}
+
+thread_local! {
+    static DCC_COMMAND: RefCell<Option<DccCommandCapture>> = const { RefCell::new(None) };
+    static DCC_SKIP: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+struct DccCommandScope;
+
+impl DccCommandScope {
+    fn begin(shared: &Arc<LiveShared>, at: At, kind: &'static str, program: Option<u64>, draw_regs: Option<&Regs>) -> Option<Self> {
+        if !shared.dcc_probe {
+            return None;
+        }
+        let gfx = shared.counts.flips.load(Ordering::Relaxed);
+        if gfx >= DCC_PROBE_FLIPS {
+            return None;
+        }
+        let draw_shader_addrs = draw_regs.map(|regs| (super::stagedecode::vertex_addr(regs), super::stagedecode::pixel_addr(regs)));
+        let id = DccCommandId { at, gfx, kind, program, draw_shader_addrs };
+        DCC_COMMAND.replace(Some(DccCommandCapture { id, shared: shared.clone(), skips: None }));
+        Some(Self)
+    }
+
+    fn finish(self, result: &'static str, skipped: bool, first: Option<First>) {
+        DCC_COMMAND.with_borrow(|capture| {
+            let Some(capture) = capture else { return };
+            let Some((lo, hi, count)) = capture.skips else { return };
+            let row = capture.shared.dcc_writers.fetch_add(1, Ordering::Relaxed);
+            if row < DCC_WRITER_CAP {
+                let DccCommandId { at, gfx, kind, program, draw_shader_addrs } = capture.id;
+                let cmd = super::compute::cmd_name(at.cmd());
+                crate::info!("NFRAME LIVE dcc_probe skip_command {cmd} submit={} packet={:#x} gfx={} kind={kind} program={program:016x?} draw_addr={draw_shader_addrs:x?} first_event={lo:x} last_event={hi:x} count={count} skipped={skipped} result={result} first_hole={first:x?}",
+                    at.submit, at.packet, gfx + 1);
+            } else if row == DCC_WRITER_CAP {
+                crate::info!("NFRAME LIVE dcc_probe skip_command capped at {DCC_WRITER_CAP} lines");
+            }
+        });
+    }
+}
+
+impl Drop for DccCommandScope {
+    fn drop(&mut self) {
+        DCC_COMMAND.replace(None);
+    }
+}
+
+struct DccSkipScope(Option<u64>);
+
+impl DccSkipScope {
+    fn new(cmd: u64) -> Self {
+        Self(DCC_SKIP.replace(Some(cmd)))
+    }
+}
+
+impl Drop for DccSkipScope {
+    fn drop(&mut self) {
+        DCC_SKIP.set(self.0);
+    }
+}
+
+pub(super) fn dcc_probe_skip(index: usize) -> Option<DccCommandId> {
+    let cmd = DCC_SKIP.get()?;
+    DCC_COMMAND.with_borrow_mut(|capture| {
+        let capture = capture.as_mut().filter(|c| c.id.at.cmd() == cmd)?;
+        let skips = capture.skips.get_or_insert((index, index, 0));
+        skips.1 = index;
+        skips.2 += 1;
+        Some(capture.id)
+    })
+}
+
+pub(super) fn dcc_probe_reader() -> Option<DccCommandId> {
+    DCC_COMMAND.with_borrow(|capture| capture.as_ref().map(|c| c.id))
+}
+
+fn dcc_read_refusal(why: &'static str) -> bool {
+    is_image_reader(why) || why == "texture_dcc"
+}
+
+fn dcc_reader_reason(why: &'static str, words: &[u32; 8]) -> bool {
+    words[6] & super::images::DCC_ENABLE != 0 && dcc_read_refusal(why)
+}
+
+fn trace_dcc_draw_bind(why: &'static str, words: &[u32; 8], write: bool, uses: ImageUses) {
+    if !dcc_reader_reason(why, words) {
+        return;
+    }
+    let read = uses.sample || uses.gather || uses.fetch || uses.other
+        || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
+    if read {
+        let texture = crate::gpu::desc::Tsharp::decode(words);
+        let levels = super::images::read_levels(&texture, uses, write);
+        trace_dcc_reader("draw", "image_bind", why, None, words, levels, read, Some(write));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_dcc_reader(kind: &'static str, site: &'static str, why: &'static str, index: Option<usize>, words: &[u32; 8],
+    (lo, hi): (u32, u32), read: bool, written: Option<bool>,
+) {
+    DCC_COMMAND.with_borrow(|capture| {
+        let Some(capture) = capture.as_ref().filter(|c| c.id.kind == kind) else { return };
+        let (lane, cap) = if kind == "draw" { (0, DCC_DRAW_READER_CAP) } else { (1, DCC_DISPATCH_READER_CAP) };
+        let row = capture.shared.dcc_reads[lane].fetch_add(1, Ordering::Relaxed);
+        if row >= cap {
+            if row == cap {
+                crate::info!("NFRAME LIVE dcc_probe reader kind={kind} capped at {cap} lines");
+            }
+            return;
+        }
+        let DccCommandId { at, gfx, program, draw_shader_addrs, .. } = capture.id;
+        let cmd = super::compute::cmd_name(at.cmd());
+        let base = crate::gpu::desc::Tsharp::decode(words).base;
+        let (first, count) = super::images::texture_layers(words);
+        let span = Span { base, lo, hi, first, count };
+        // This is taken during bind failure, before the reader publishes its own attempts.
+        // The display history describes published host observations, with its drops explicit.
+        let writers = capture.shared.display_trace.as_ref().map(|trace| {
+            let trace = trace.lock();
+            let (_, attempted, recorded) = trace.prior_writers(span);
+            (trace.drops, attempted, recorded)
+        });
+        let mut prior = String::from("bind_prior=unavailable");
+        if let Some((drops, attempted, recorded)) = writers {
+            prior = format!("bind_history_drops={drops}");
+            for (label, writer) in [("bind_attempt", attempted), ("bind_recorded", recorded)] {
+                if let Some(writer) = writer {
+                    let cmd = super::compute::cmd_name(writer.at.cmd());
+                    prior.push_str(&format!(" {label}={{{cmd} submit={} packet={:#x} gfx={} program={:016x} result={} first_hole={:x?} span={:x?} view_cells_covered={}}}",
+                        writer.at.submit, writer.at.packet, writer.gfx + 1, writer.program, writer.result,
+                        writer.first, writer.output, writer.output.covers(&span)));
+                } else {
+                    prior.push_str(&format!(" {label}=unknown"));
+                }
+            }
+        }
+        let dcc = words[6] & super::images::DCC_ENABLE != 0;
+        crate::info!("NFRAME LIVE dcc_probe reader {cmd} submit={} packet={:#x} gfx={} kind={kind} program={program:016x?} draw_addr={draw_shader_addrs:x?} site={site} cause={why} index={index:?} read={read} written={written:?} dcc={dcc} view={span:x?} t={words:08x?} {prior}",
+            at.submit, at.packet, gfx + 1);
+    });
+}
+
+fn dispatch_image_read(first: First) -> Option<DisplayRead> {
+    let span = first.span?;
+    (is_image_reader(first.name) && span.base == first.addr).then_some(DisplayRead {
+        why: first.name, site: DisplayCheck::Direct("dispatch_image"), span, bytes: None,
+    })
+}
+
+thread_local! {
+    static DISPLAY_READ: Cell<Option<Option<DisplayRead>>> = const { Cell::new(None) };
+    static EARLY_DISPLAY_DISPATCH: Cell<Option<(Arc<Mutex<DisplayTrace>>, At)>> = const { Cell::new(None) };
+    static DRAW_ARGUMENT_READ: Cell<Option<(&'static str, GuestRange)>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+enum DrawRead {
+    Image(Span),
+    Memory(GuestRange),
+}
+
+fn draw_read(at: At, skipped: bool, why: &str, first: Option<First>, image: Option<DisplayRead>, argument: Option<(&str, GuestRange)>) -> Option<DrawRead> {
+    let f = first.filter(|f| skipped && f.name == why && f.addr == at.packet && f.span.is_none())?;
+    if let Some((_, range)) = argument.filter(|(reason, _)| *reason == f.name && is_memory_reader(f.name)) {
+        return Some(DrawRead::Memory(range));
+    }
+    let image = image.filter(|image| is_image_reader(f.name) && image.why == f.name)?;
+    match image.site {
+        DisplayCheck::Direct("sample_bind" | "sample_contents" | "storage_contents") => Some(DrawRead::Image(image.span)),
+        DisplayCheck::Direct("texture_bytes") => image.bytes.map(DrawRead::Memory),
+        _ => None,
+    }
+}
+
+pub(super) fn trace_draw_argument_read(why: &'static str, range: GuestRange) {
+    if DISPLAY_READ.get().is_some() {
+        DRAW_ARGUMENT_READ.set(Some((why, range)));
+    }
+}
+
+pub(super) fn trace_draw_sample_bind(why: &'static str, words: &[u32; 8], uses: ImageUses) {
+    if !matches!(DISPLAY_READ.get(), Some(None)) { return; }
+    let t = crate::gpu::desc::Tsharp::decode(words);
+    let (lo, hi) = super::images::read_levels(&t, uses, false);
+    let (first, count) = super::images::texture_layers(words);
+    let span = Span { base: t.base, lo, hi, first, count };
+    DISPLAY_READ.set(Some(Some(DisplayRead { why, site: DisplayCheck::Direct("sample_bind"), span, bytes: None })));
+}
+
+// Same view calculation as take_image, including fetch reach and one-level storage.
+// This is the requested descriptor. Its failure alone does not identify a producer.
+pub(super) fn trace_dispatch_bind(why: &'static str, index: usize, w: &[u32; 8], uses: ImageUses, read: bool, written: bool) {
+    let display = matches!(DISPLAY_READ.get(), Some(None));
+    // An uncompressed alias can fail on the same earlier DCC writer.
+    let dcc = read && dcc_read_refusal(why) && DCC_COMMAND.with_borrow(Option::is_some);
+    if !display && !dcc { return; }
+    let t = crate::gpu::desc::Tsharp::decode(w);
+    let (base, last) = super::images::view_range(&t);
+    let (lo, hi) = if written { (base, base) } else { uses.reach.levels(base, last, t.min_lod) };
+    if dcc {
+        trace_dcc_reader("dispatch", "dispatch_bind", why, Some(index), w, (lo, hi), read, Some(written));
+    }
+    if !display { return; }
+    let (first, count) = super::images::texture_layers(w);
+    let span = Span { base: t.base, lo, hi, first, count };
+    let site = DisplayCheck::DispatchBind { index, read, written };
+    let binding = DisplayRead { why, site, span, bytes: None };
+    DISPLAY_READ.set(Some(Some(binding)));
+    // Observe the host's prior trace here, before the dispatch books its own
+    // attempted outputs. Another queue may publish a write before call end.
+    if binding.follows_input() && let Some((trace, at)) = EARLY_DISPLAY_DISPATCH.take() {
+        trace.lock().snapshot_bind(at, span);
+    }
+}
+
+pub(super) fn trace_texture(why: &'static str, site: &'static str, t: &[u32; 8], level: Option<u32>, bytes: Option<GuestRange>) {
+    if let Some(level) = level
+        && matches!(site, "sample_contents" | "storage_contents")
+        && dcc_reader_reason(why, t)
+    {
+        trace_dcc_reader("draw", site, why, None, t, (level, level), true,
+            (site == "sample_contents").then_some(false));
+    }
+    if !matches!(DISPLAY_READ.get(), Some(None)) { return; }
+    let d = crate::gpu::desc::Tsharp::decode(t);
+    let (lo, hi) = level.map_or_else(|| super::images::view_range(&d), |l| (l, l));
+    let (first, count) = super::images::texture_layers(t);
+    let span = Span { base: d.base, lo, hi, first, count };
+    DISPLAY_READ.set(Some(Some(DisplayRead { why, site: DisplayCheck::Direct(site), span, bytes })));
+}
+
+pub(super) fn trace_attachment(why: &'static str, site: &'static str, base: u64, level: u32, (first, count): (u32, u32)) {
+    if matches!(DISPLAY_READ.get(), Some(None)) {
+        let span = Span { base, lo: level, hi: level, first, count };
+        DISPLAY_READ.set(Some(Some(DisplayRead { why, site: DisplayCheck::Direct(site), span, bytes: None })));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DisplayEvent {
+    at: At,
+    gfx: u64,
+    program: u64,
+    result: &'static str,
+    output: Span,
+    input: Option<DisplayRead>,
+    first: Option<(&'static str, u64)>,
+}
+
+type DisplayMemory = (u64, Option<(u32, u64, &'static str, u64)>);
+
+const EARLY_DISPLAY_FLIPS: u64 = 4;
+const EXTRA_DISPLAY_HOPS: usize = 8;
+// Frozen predecessor depth for retained flips that are neither early nor the selected input.
+const LATE_DISPLAY_HOPS: usize = 3;
+const DISPLAY_BIND_CAP: usize = 512;
+// Diagnostic only. Enough to retain multiple linked dispatches and draw writes.
+const LONG_DISPLAY_HOPS: usize = 16;
+
+struct DisplayBindPrior {
+    attempted: Option<DisplayEvent>,
+    recorded: Option<DisplayEvent>,
+    overlap: Option<DisplayEvent>,
+    upstream: Option<Arc<[DisplayEvent]>>,
+    history_drops: u64,
+}
+
+struct DisplayEntry {
+    event: DisplayEvent,
+    overlap: Option<DisplayEvent>,
+    // Initial flips and a selected later direct input keep EXTRA_DISPLAY_HOPS; every other retained flip keeps LATE_DISPLAY_HOPS. Copy the bounded prefix at refusal time.
+    // Looking up a prior input at flip time can substitute a later writer.
+    upstream: Option<Arc<[DisplayEvent]>>,
+    recorded: Option<DisplayEvent>,
+    memory: Option<DisplayMemory>,
+}
+
+impl DisplayEntry {
+    fn upstream_for(&self, input: Span, hops: usize) -> Option<Arc<[DisplayEvent]>> {
+        if !self.event.output.covers(&input) { return None; }
+        let parent = self.overlap?;
+        Some(std::iter::once(parent).chain(self.upstream.as_deref().unwrap_or_default().iter().copied())
+            .take(hops).collect())
+    }
+}
+
+#[derive(Default)]
+struct DisplayTrace {
+    // For a selected direct input, keep its previous writer's input at the
+    // time the reader was recorded. Does not confer any queue ordering.
+    later_input: Option<u64>,
+    // Keep the previous writer at the time of refusal, even if another command
+    // overwrites that cell before the flip. This is host observation order only.
+    by_base: BTreeMap<u64, Vec<DisplayEntry>>,
+    // The writer spans may be replaced before presentation. Keep only the
+    // bounded, first-four-flip observations for exact dispatch binding errors.
+    bind_priors: BTreeMap<At, DisplayBindPrior>,
+    long: bool,
+    drops: u64,
+}
+
+impl DisplayTrace {
+    fn later_direct(&self, gfx: u64, r: DisplayRead) -> bool {
+        (EARLY_DISPLAY_FLIPS..1024).contains(&gfx) && self.later_input == Some(r.span.base)
+            && matches!(r.site, DisplayCheck::Direct(_)) && r.follows_input()
+    }
+
+    fn latest(&self, span: Span, recorded_only: bool) -> Option<&DisplayEntry> {
+        self.by_base.get(&span.base)?.iter().rev().find(|e| (!recorded_only || e.event.result == "recorded") && e.event.output.intersects(&span))
+    }
+
+    fn prior_writers(&self, span: Span) -> (Option<&DisplayEntry>, Option<DisplayEvent>, Option<DisplayEvent>) {
+        let mut previous = None;
+        let mut attempted = None;
+        let mut recorded = None;
+        if let Some(history) = self.by_base.get(&span.base) {
+            for entry in history.iter().rev().filter(|entry| entry.event.output.intersects(&span)) {
+                previous.get_or_insert(entry);
+                if entry.event.result == "recorded" {
+                    recorded.get_or_insert(entry.event);
+                } else {
+                    attempted.get_or_insert(entry.event);
+                }
+                if attempted.is_some() && recorded.is_some() { break; }
+            }
+        }
+        (previous, attempted, recorded)
+    }
+
+    fn snapshot_bind(&mut self, at: At, span: Span) {
+        if self.bind_priors.len() >= DISPLAY_BIND_CAP { return; }
+        let (previous, attempted, recorded) = self.prior_writers(span);
+        let overlap = previous.map(|e| e.event);
+        let hops = if self.long { LONG_DISPLAY_HOPS } else { EXTRA_DISPLAY_HOPS };
+        let upstream = previous.and_then(|e| e.upstream_for(span, hops));
+        self.bind_priors.insert(at, DisplayBindPrior { attempted, recorded, overlap, upstream, history_drops: self.drops });
+    }
+
+    fn record(&mut self, event: DisplayEvent, spans: &[Span], memory: Option<DisplayMemory>) {
+        let input = event.input.filter(|r| r.follows_input());
+        let early = event.gfx < EARLY_DISPLAY_FLIPS;
+        let dispatch = input.is_some_and(|r| matches!(r.site, DisplayCheck::DispatchBind { .. }));
+        // For late events consume this command's at-bind evidence exactly once.
+        // The rendering thread can already have seen a newer alias by now.
+        let late = if self.long && !early { self.bind_priors.remove(&event.at) } else { None };
+        let bind_prior = if !dispatch { None } else if early { self.bind_priors.get(&event.at) } else { late.as_ref() };
+        let (overlap, recorded, upstream) = if let Some(prior) = bind_prior {
+            (prior.overlap, prior.recorded, prior.upstream.clone())
+        } else if self.long && dispatch {
+            // Truncation or a missing bind record cannot identify a prior writer.
+            (None, None, None)
+        } else {
+            let previous = |recorded| input.and_then(|r| self.latest(r.span, recorded));
+            let prior = previous(false);
+            let overlap = prior.map(|e| e.event);
+            let recorded = previous(true).map(|e| e.event);
+            let upstream = if self.long && event.gfx < 1024 {
+                prior.and_then(|e| e.upstream_for(input?.span, LONG_DISPLAY_HOPS))
+            } else if early {
+                prior.and_then(|e| e.upstream_for(input?.span, EXTRA_DISPLAY_HOPS))
+            } else if (EARLY_DISPLAY_FLIPS..1024).contains(&event.gfx) {
+                // The selected input keeps the full bounded chain. Any other retained flip freezes a
+                // short one now, so a refusal keeps its causes without a later lookup.
+                let hops = if input.is_some_and(|r| self.later_direct(event.gfx, r)) { EXTRA_DISPLAY_HOPS } else { LATE_DISPLAY_HOPS };
+                // A late dispatch has no at-bind snapshot. Do not invent a
+                // predecessor from a write observed after the bind failed.
+                prior.filter(|e| e.event.input.is_some_and(|r| matches!(r.site, DisplayCheck::Direct(_))))
+                    .and_then(|e| e.upstream_for(input?.span, hops))
+            } else { None };
+            (overlap, recorded, upstream)
+        };
+        for &output in spans {
+            if self.by_base.len() >= 4096 && !self.by_base.contains_key(&output.base) {
+                self.by_base.clear();
+                self.drops += 1;
+            }
+            let history = self.by_base.entry(output.base).or_default();
+            history.retain(|e| e.event.output != output || (e.event.result == "recorded") != (event.result == "recorded"));
+            if history.len() >= 8 {
+                history.remove(0);
+                self.drops += 1;
+            }
+            history.push(DisplayEntry { event: DisplayEvent { output, ..event }, overlap, recorded, memory, upstream: upstream.clone() });
+        }
+    }
+
+    fn line(&self, base: u64, gfx: u64, why: &str) -> String {
+        let cell = Span { base, lo: 0, hi: 0, first: 0, count: 1 };
+        let mut line = format!("NFRAME LIVE display_trace frame={} gfx={} display={base:#x} source={why} history_drops={}",
+            crate::gpu::FRAMES.load(Ordering::Relaxed), gfx + 1, self.drops);
+        let Some(DisplayEntry { event, overlap, recorded, memory, upstream }) = self.latest(cell, false) else { return line + " event=unknown" };
+        let describe = |e: &DisplayEvent| {
+            let mut text = format!("q{}#{} submit={} packet={:#x} gfx={} result={} program={:016x} span={:x?}",
+                e.at.queue, e.at.seq, e.at.submit, e.at.packet, e.gfx + 1, e.result, e.program, e.output);
+            if let Some(r) = e.input {
+                let site = match r.site {
+                    DisplayCheck::Direct(site) => site,
+                    DisplayCheck::DispatchBind { .. } => "dispatch_bind",
+                };
+                text.push_str(&format!(" check={site} resource={:#x} view={:x?}", r.span.base, r.span));
+                if let DisplayCheck::DispatchBind { index, read, written } = r.site {
+                    text.push_str(&format!(" cause={} index={index} read={read} written={written}", r.why));
+                    if gfx < EARLY_DISPLAY_FLIPS && r.follows_input() {
+                        if let Some(prior) = self.bind_priors.get(&e.at) {
+                            text.push_str(&format!(" bind_history_drops={}", prior.history_drops));
+                            for (label, writer) in [("bind_attempt", prior.attempted), ("bind_recorded", prior.recorded)] {
+                                if let Some(writer) = writer {
+                                    text.push_str(&format!(" {label}={{q{}#{} submit={} packet={:#x} gfx={} result={} program={:016x} span={:x?} view_cells_covered={}}}",
+                                        writer.at.queue, writer.at.seq, writer.at.submit, writer.at.packet, writer.gfx + 1,
+                                        writer.result, writer.program, writer.output, writer.output.covers(&r.span)));
+                                } else {
+                                    text.push_str(&format!(" {label}=unknown"));
+                                }
+                            }
+                        } else {
+                            text.push_str(" bind_prior=unavailable");
+                        }
+                    }
+                }
+            } else {
+                text.push_str(" resource=unknown");
+            }
+            text
+        };
+        line.push_str(&format!(" event=[{}]", describe(event)));
+        if let Some(r) = event.input {
+            if let Some(bytes) = r.bytes {
+                line.push_str(&format!(" bytes={:#x}+{:#x}", bytes.base, bytes.len));
+                match memory {
+                    Some((stamp, Some((q, seq, name, program)))) => line.push_str(&format!(" refused_bytes=stamp{stamp}:q{q}#{seq}:{name} program={program:016x}")),
+                    Some((stamp, None)) => line.push_str(&format!(" refused_bytes=stamp{stamp}:missing")),
+                    None => line.push_str(" refused_bytes=unknown"),
+                }
+            }
+            for (label, entry) in [("previous_overlap", overlap), ("last_recorded", recorded)] {
+                if let Some(p) = entry {
+                    line.push_str(&format!(" {label}=[{}] full_view={}", describe(p), p.output.covers(&r.span)));
+                } else {
+                    line.push_str(&format!(" {label}=unknown"));
+                }
+            }
+            let cap = if self.long { LONG_DISPLAY_HOPS } else if event.gfx < EARLY_DISPLAY_FLIPS || self.later_direct(event.gfx, r) { EXTRA_DISPLAY_HOPS } else { LATE_DISPLAY_HOPS };
+            if gfx < 1024 && let Some(mut p) = *overlap {
+                let mut full = p.output.covers(&r.span);
+                let mut ancestors = upstream.as_deref().unwrap_or_default().iter().enumerate();
+                let end = loop {
+                    if !full { break "partial_view"; }
+                    if p.result == "recorded" { break "recorded"; }
+                    let Some(input) = p.input else { break "input_unknown" };
+                    if !input.follows_input() { break "binding_only"; }
+                    let Some((i, next)) = ancestors.next() else {
+                        break if upstream.as_ref().is_some_and(|a| a.len() == cap) { "limit" } else { "overlap_unknown" };
+                    };
+                    full = next.output.covers(&input.span);
+                    line.push_str(&format!(" upstream{}=[{}] full_view={full}", i + 2, describe(next)));
+                    p = *next;
+                };
+                line.push_str(&format!(" overlap_end={end}"));
+            }
+        }
+        line
+    }
+}
+
+impl LiveShared {
+    fn trace_display_event(&self, images: &LockedImages, at: At, program: u64, why: &'static str, skipped: bool, read: Option<DisplayRead>, first: Option<First>) {
+        let Some(trace) = &self.display_trace else { return };
+        let gfx = self.counts.flips.load(Ordering::Relaxed);
+        let spans = if skipped { images.attempted() } else { images.written() };
+        let load = super::images::alias_probe::take_first_load(at, skipped, why);
+        let retain = gfx < 1024 && !spans.is_empty();
+        if !retain && self.full_display_trace && read.is_some_and(|r| matches!(r.site, DisplayCheck::DispatchBind { .. })) {
+            trace.lock().bind_priors.remove(&at);
+        }
+        if !retain && load.is_none() { return; }
+        let input = read.filter(|r| retain && skipped && r.matches(why));
+        // Before publishing the current command. A byte-range note and a
+        // matching image span are independent evidence, never interchangeable.
+        let memory = input.and_then(|r| r.bytes).and_then(|r| self.words.look(r.base, r.len).refused)
+            .map(|(stamp, _)| (stamp, self.ring.lock().by_rseq.get(&stamp).map(|m| (m.queue, m.seq, m.name, m.program))));
+        let mut trace = trace.lock();
+        // Snapshot before publishing the rejected draw. A previous observed writer is evidence,
+        // not a statement that it owned all texels or caused the coverage loss.
+        let prior = load.as_ref().map(|load| {
+            let detail = |recorded| trace.latest(load.span, recorded).map(|entry| {
+                let p = entry.event;
+                (p.at, p.result, p.output, p.first, p.input.map(|r| (r.why, r.span)))
+            });
+            (detail(false), detail(true), trace.drops)
+        });
+        if retain {
+            let event = DisplayEvent { at, gfx, program, result: if skipped { why } else { "recorded" }, output: spans[0], input, first: first.map(|h| (h.name, h.addr)) };
+            trace.record(event, spans, memory);
+        }
+        drop(trace);
+        if let (Some(load), Some((previous, recorded, drops))) = (load, prior) {
+            load.report(why, previous, recorded, drops);
+        }
+    }
+}
+
+/// Only the first four gfx flips emit the original refusal ring summary. The refusal
+/// book survives flips, so include the booking time and leave gaps explicit.
+fn present_probe_line(info: &FlipInfo, gfx: u64, why: &str, held: bool, booked: Option<Walk>) -> String {
+    let mut line = format!("NFRAME LIVE present_probe frame={} gfx={} display={:#x} size={}x{} source={why} held={held}",
+        crate::gpu::FRAMES.load(Ordering::Relaxed), gfx + 1, info.address, info.width, info.height);
+    if let Some(w) = booked && let Some(writer) = w.steps.first() && let Some(last) = w.steps.last() {
+        line.push_str(&format!(" booked=q{}#{} packet={:#x} booked_flip={} refusal={} input={:#x} steps={} last=q{}#{} last_name={} last_input={:#x} last_program={:016x} cause={} end={}",
+            writer.queue, writer.seq, writer.packet, writer.flip, writer.name, writer.addr,
+            w.steps.len() - 1, last.queue, last.seq, last.name, last.addr, last.program, last.cause.unwrap_or("none"), w.end.text()));
+    } else {
+        line.push_str(" booked=unknown");
+    }
+    line
 }
 
 /// Runs of adjacent ascending addresses of `words`: (address, values).
@@ -3574,6 +6482,7 @@ impl LiveQueue {
         }
         let mut g = self.shared.lock_images();
         for &r in ranges {
+            self.shared.arena.mem.lock().clips.cut(r.base, r.base.saturating_add(r.len));
             g.0.memory_written(r);
         }
     }
@@ -3660,6 +6569,7 @@ impl LiveCp for LiveQueue {
         let rs = runs(words);
         let spans: Vec<GuestRange> = rs.iter().map(|(a, v)| GuestRange { base: *a, len: 4 * v.len() as u64 }).collect();
         self.void_fills(&spans);
+        let mapping = crate::mem::MAP_GEN.load(Ordering::Acquire);
         for (addr, vals) in rs {
             let r = GuestRange { base: addr, len: 4 * vals.len() as u64 };
             let done = (|| {
@@ -3678,6 +6588,9 @@ impl LiveCp for LiveQueue {
         let taken = words[..recorded].to_vec();
         let batch = self.spine.book_stream_words(self.slot, taken, if recorded == words.len() { label } else { None })?;
         self.shared.arena.note_cp_words(&words[..recorded], self.slot, batch);
+        if recorded == words.len() {
+            self.shared.book.replace_arguments(self.slot, &spans, mapping);
+        }
         self.shared.cut_fresh(&self.spine);
         Ok(StreamWords { recorded, batch: Some(batch), refused })
     }
@@ -3691,6 +6604,7 @@ impl LiveCp for LiveQueue {
         if !stream {
             return Ok(());
         }
+        let mapping = crate::mem::MAP_GEN.load(Ordering::Acquire);
         for (addr, vals) in rs {
             let r = GuestRange { base: addr, len: 4 * vals.len() as u64 };
             let done = (|| {
@@ -3703,12 +6617,14 @@ impl LiveCp for LiveQueue {
         }
         // (The stream wrote them at their place: this queue's later GPU reads of them are ordered after that write.)
         self.spine.mark_streamed(self.slot, batch, words);
+        self.shared.book.replace_arguments(self.slot, &spans, mapping);
         Ok(())
     }
 
     fn copy(&self, dst: u64, src: u64, bytes: u64) -> Result<(), &'static str> {
         let (s, d) = (GuestRange { base: src, len: bytes }, GuestRange { base: dst, len: bytes });
         self.void_fills(&[d]);
+        let mapping = crate::mem::MAP_GEN.load(Ordering::Acquire);
         let done = (|| {
             let (sb, db) = (self.locate(s)?, self.locate(d)?);
             self.rec.lock().cp_copy(sb, db)
@@ -3716,6 +6632,8 @@ impl LiveCp for LiveQueue {
         if done.is_ok() {
             self.shared.cut_fresh(&self.spine);
             self.shared.note_copy(s, d, self.slot, &self.spine);
+            // The recorded copy wrote every destination byte in queue order: a replacement of older refused arguments from a clean source.
+            self.shared.book.replace_copied_arguments(self.slot, s, d, mapping);
         }
         done.map_err(|n| self.unrecorded(d, n))
     }
@@ -3723,6 +6641,7 @@ impl LiveCp for LiveQueue {
     fn fill(&self, dst: u64, value: u32, bytes: u64) -> Result<(), &'static str> {
         let d = GuestRange { base: dst, len: bytes };
         self.void_fills(&[d]);
+        let mapping = crate::mem::MAP_GEN.load(Ordering::Acquire);
         let done = (|| {
             let b = self.locate(d)?;
             self.rec.lock().cp_fill(b, value)
@@ -3732,6 +6651,7 @@ impl LiveCp for LiveQueue {
             // ALIAS-07b: the DMA fill's word over a depth target's HTILE (`void_fills` reported the write first).
             if bytes != 0 {
                 self.shared.lock_images().0.meta_filled(d, value);
+                self.shared.book.replace_arguments(self.slot, &[d], mapping);
             }
         }
         done.map_err(|n| self.unrecorded(d, n))
@@ -3750,9 +6670,36 @@ impl LiveCp for LiveQueue {
         let _call = InCall::new(&self.shared.flight, self.slot);
         let mut rec = self.rec.lock();
         self.shared.leaf.close();
-        let surface = match self.shared.lock_images().0.display_source(info.address) {
+        let gfx = self.shared.counts.flips.load(Ordering::Relaxed);
+        static PROBE: OnceLock<bool> = OnceLock::new();
+        let probe = gfx < 4 && *PROBE.get_or_init(|| std::env::var("DS_LIVE_PRESENT_PROBE").as_deref() == Ok("1"));
+        let trace = self.shared.display_trace.as_ref().filter(|_| gfx < 1024);
+        let (source, missing) = {
+            let g = self.shared.lock_images();
+            let source = g.0.display_source(info.address);
+            let missing = match source {
+                Ok(Some(_)) => None,
+                _ if probe || trace.is_some() => Some((source.err().unwrap_or(super::livepresent::name::PRESENT_NOT_WRITTEN), g.0.held(info.address).is_some())),
+                _ => None,
+            };
+            (source, missing)
+        };
+        if let Some((why, held)) = missing {
+            if probe {
+                let booked = self.shared.ring.lock().display_refusal(info.address);
+                crate::info!("{}", present_probe_line(info, gfx, why, held, booked));
+            }
+            if let Some(trace) = trace {
+                let line = trace.lock().line(info.address, gfx, why);
+                crate::info!("{}", line);
+            }
+        }
+        let surface = match source {
             Ok(surface) => surface,
             Err(why) => {
+                // A written surface whose contents are not proven (a color load hole): no copy, the last picture stays. Counted in the present
+                // row apart from `present_not_written`, which only `prepare` counts.
+                super::livepresent::note_display_unproven();
                 self.holes.lock().note(why, 1);
                 return None;
             }
@@ -3835,38 +6782,121 @@ pub struct LiveDispatch {
 // plain handles, and its image store is behind the shared mutex.
 unsafe impl Send for LiveDispatch {}
 
+impl LiveDispatch {
+    // Called only when an attachment source sample has already been selected.
+    // The WordBook lookup happens after the gate, before this call's own notes.
+    fn attachment_argument_source(&self, dispatch: &DispatchPacket, why: &str, delta: &Unrun) -> String {
+        if why != refusal::INDIRECT_ARGS_UNRUN_WRITER {
+            return String::new();
+        }
+        let Some(range) = dispatch.indirect else {
+            return String::new();
+        };
+        let seen = delta.live_read.get().filter(|seen| seen.range == range);
+        let latest = self.shared.words.look(range.base, range.len).refused;
+        let ring = self.shared.ring.lock();
+        let identify = |stamp: Option<u64>| stamp.and_then(|stamp| ring.get(stamp).map(|writer| {
+            (writer.queue, writer.seq, writer.packet, writer.program, writer.name, writer.addr, writer.would, writer.ranges)
+        }));
+        let first = seen.and_then(|seen| seen.first);
+        let detail = seen.and_then(|seen| seen.detail_stamp);
+        let unknown = seen.and_then(|seen| seen.unknown);
+        let issue_writer = identify(detail.or(first));
+        let unknown_writer = identify(unknown);
+        let latest_writer = identify(latest.map(|(stamp, _)| stamp));
+        drop(ring);
+        format!(
+            " args_source={range:x?} issue={seen:x?} issue_range_writer={issue_writer:x?} issue_unknown_writer={unknown_writer:x?} prepublish_refused={latest:x?} prepublish_writer={latest_writer:x?}"
+        )
+    }
+
+    #[inline]
+    fn probe_verdict(&self, at: &At, program: Option<u64>, outcome: &'static str, reason: &'static str, first: Option<First>, delta: &Unrun) {
+        use super::lr::host::command_probe::{self, Dispatch};
+        if !command_probe::active() { return }
+        let read = delta.live_read.get().copied();
+        let stamp = match read {
+            Some(r) if r.known => r.detail_stamp.or(r.first),
+            Some(r) => r.unknown,
+            None => delta.live_first_rseq,
+        };
+        let writer = stamp.and_then(|stamp| {
+            self.shared.ring.lock().get(stamp).map(|r| (r.queue, r.seq, r.packet, r.name))
+        });
+        command_probe::dispatch(Dispatch {
+            at: *at, program, outcome, reason, hole: first.map(|h| (h.name, h.addr)),
+            read, unknown: delta.live_first_rseq, writer,
+        });
+    }
+}
+
 impl DispatchSink for LiveDispatch {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
         let sh = self.shared.clone();
         let _call = InCall::new(&sh.flight, self.slot);
+        let dcc = DccCommandScope::begin(&sh, *at, "dispatch", Some(program), None);
         if self.gfx {
             // (L4: a dispatch on the gfx queue ends the open rendering instance and drops the draw lane's batch state first.)
             if let Some(SendDraw(draw)) = self.draw.lock().as_mut() {
                 draw.close();
             }
         }
-        let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
+        let mut delta = Unrun {
+            cmd: at.seq,
+            live_indirect_slot: d.indirect.map(|_| self.slot),
+            ..Unrun::default()
+        };
         self.images.set_command(at.cmd());
         let mut rec = self.rec.lock();
         rec.begin_call();
         sh.staging_pressure(&mut rec);
         let mut holes = LiveHoles::new(self.holes.clone());
+        let mut capture_bind = false;
+        if let Some(trace) = &sh.display_trace {
+            DISPLAY_READ.set(Some(None));
+            let limit = if sh.full_display_trace { 1024 } else { EARLY_DISPLAY_FLIPS };
+            capture_bind = sh.counts.flips.load(Ordering::Relaxed) < limit;
+            if capture_bind {
+                EARLY_DISPLAY_DISPATCH.set(Some((trace.clone(), *at)));
+            }
+        }
         // (A descriptor word a pending GPU write covers is refused by the arena, `desc_block_gpu_written`, and the dispatch is a
         // named hole; nothing is read back.)
+        // Exact buffer placement stops at its first failure. Extent lookups,
+        // including those made to account for unrecorded outputs, do not write this.
+        let cp_refusal = Cell::new(None);
         let verdict = {
-            let qa = QueueArena::new(&sh.arena, &self.spine, self.slot);
+            let mut qa = QueueArena::new(&sh.arena, &self.spine, self.slot);
+            qa.copy_probe = copy_probe_address().map(|word| (word, *at));
+            qa.dispatch_cp_refusal = Some(&cp_refusal);
             let mut cx = Ctx::live_call(Io { arena: &qa, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
             sh.arm(&mut cx);
             self.consumer.dispatch(at, d, program, regs, &mut cx)
         };
+        if capture_bind {
+            EARLY_DISPLAY_DISPATCH.set(None);
+        }
         self.images.finish();
         self.images.void_unknown(&delta);
         let (skipped, why) = match &verdict {
             Verdict::Done => (false, "dispatch_not_run"),
             Verdict::Skip(n) | Verdict::SkipDetail(n, _) => (true, *n),
         };
+        if skipped && why == refusal::BUFFER_UNRESOLVED && let Some(receipt) = cp_refusal.into_inner()
+            && holes.1.is_some_and(|h| h.name == GPU_READ_OF_PENDING_CP_EFFECT && h.addr == receipt.start)
+        {
+            receipt.report(*at, program);
+        }
         count_dispatch(&verdict);
-        sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(at), program, holes.1, why, skipped);
+        if let Some(dcc) = dcc { dcc.finish(why, skipped, holes.1); }
+        if sh.display_trace.is_some() {
+            super::images::alias_probe::finish(*at, None, Some(*d), program, skipped, why, holes.1, None,
+                || self.attachment_argument_source(d, why, &delta));
+            let read = DISPLAY_READ.take().flatten().or_else(|| holes.1.and_then(dispatch_image_read));
+            sh.trace_display_event(&self.images, *at, program, why, skipped, read, holes.1);
+        }
+        sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(at), refusal_census::Command::Dispatch(program), holes.1, why, skipped, None);
+        self.probe_verdict(at, Some(program), if skipped { "refused" } else { "clean" }, if skipped { why } else { "-" }, holes.1, &delta);
         sh.call_time(self.slot);
         verdict
     }
@@ -3876,6 +6906,7 @@ impl DispatchSink for LiveDispatch {
         let _call = InCall::new(&sh.flight, self.slot);
         let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
         self.images.set_command(at.cmd());
+        let dcc = DccCommandScope::begin(&sh, *at, "dispatch", None, None);
         let mut rec = self.rec.lock();
         rec.begin_call();
         sh.staging_pressure(&mut rec);
@@ -3894,7 +6925,13 @@ impl DispatchSink for LiveDispatch {
         }
         self.images.finish();
         self.images.void_unknown(&delta);
-        sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(at), 0, holes.1, why, true);
+        if let Some(dcc) = dcc { dcc.finish(why, true, holes.1); }
+        if sh.display_trace.is_some() {
+            super::images::alias_probe::finish(*at, None, None, 0, true, why, holes.1, None, String::new);
+            sh.trace_display_event(&self.images, *at, 0, why, true, None, holes.1);
+        }
+        sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(at), refusal_census::Command::Dispatch(0), holes.1, why, true, None);
+        self.probe_verdict(at, None, "skipped", why, holes.1, &delta);
         sh.call_time(self.slot);
     }
 }
@@ -3922,8 +6959,13 @@ pub struct LiveDraws {
 }
 
 /// Draws the live lane ran, and the ones it refused or skipped (by name: the holes of the status row), since the process began.
+/// `DRAWS_DONE` is the lane's verdict: the draw was accepted, and that includes accepted work that records no draw call (a zero count, an empty
+/// scissor, an inert state, a resolve). `DRAWS_RECORDED` is the part that recorded at least one Vulkan draw call (into the open batch: not
+/// submitted, not finished); `DRAWS_NO_DRAW_CALL` is the rest. Done = recorded + no draw call, where the device is the live one.
 static DRAWS_DONE: AtomicU64 = AtomicU64::new(0);
 static DRAWS_REFUSED: AtomicU64 = AtomicU64::new(0);
+static DRAWS_RECORDED: AtomicU64 = AtomicU64::new(0);
+static DRAWS_NO_DRAW_CALL: AtomicU64 = AtomicU64::new(0);
 
 // SAFETY: the hook is used by its queue's reader thread only (the reader owns it); its draw lane is made there, on the first draw, and
 // never leaves it (a lane `install` made first is handed over before any draw, the only move).
@@ -3938,8 +6980,9 @@ impl CommandHook for LiveDraws {
         let at = At { queue: c.queue, submit: c.submit, packet: c.at, seq: c.seq };
         let sh = self.shared.clone();
         let _call = InCall::new(&sh.flight, self.slot);
-        let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
+        let mut delta = Unrun { cmd: at.seq, live_indirect_slot: Some(self.slot), ..Unrun::default() };
         self.images.set_command(at.cmd());
+        let dcc = DccCommandScope::begin(&sh, at, "draw", None, Some(c.regs));
         let mut rec = self.rec.lock();
         rec.begin_call();
         sh.staging_pressure(&mut rec);
@@ -3956,6 +6999,7 @@ impl CommandHook for LiveDraws {
                 }
             }
         }
+        DISPLAY_READ.set(Some(None));
         let mut fallback = name::LIVE_DRAW_NOT_RUN;
         let mut skipped = true;
         if let Some(SendDraw(draw)) = lane.as_mut() {
@@ -3972,10 +7016,12 @@ impl CommandHook for LiveDraws {
             } else {
                 None
             };
+            let calls_before = live_draw::thread_calls_recorded();
             let (verdict, named) = match refused {
                 Some(n) => (draw.skip(&at, c, &mut cx, n), n),
                 None => (draw.run(&at, c, &mut cx), "draw_refused"),
             };
+            let recorded_call = live_draw::thread_calls_recorded() != calls_before;
             fallback = match verdict {
                 Verdict::Skip(n) | Verdict::SkipDetail(n, _) => n,
                 Verdict::Done => named,
@@ -3985,6 +7031,8 @@ impl CommandHook for LiveDraws {
                 DRAWS_REFUSED.fetch_add(1, Ordering::Relaxed);
             } else {
                 DRAWS_DONE.fetch_add(1, Ordering::Relaxed);
+                // Accepted is not recorded: only a draw that made a Vulkan draw call is counted as recorded.
+                (if recorded_call { &DRAWS_RECORDED } else { &DRAWS_NO_DRAW_CALL }).fetch_add(1, Ordering::Relaxed);
             }
         }
         // The census count (`lr::count`): a draw with no lane to run it is a refused draw too (`skipped` starts true).
@@ -3994,7 +7042,18 @@ impl CommandHook for LiveDraws {
         // the gfx queue, the flip), so no other queue makes one larger or replaces it under the group.
         self.images.finish();
         self.images.void_unknown(&delta);
-        sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(&at), 0, holes.1, fallback, skipped);
+        if let Some(dcc) = dcc { dcc.finish(fallback, skipped, holes.1); }
+        let read = DISPLAY_READ.take().flatten();
+        let input = draw_read(at, skipped, fallback, holes.1, read, DRAW_ARGUMENT_READ.take());
+        if sh.display_trace.is_some() {
+            super::images::alias_probe::finish(at, Some(c.regs), None, 0, skipped, fallback, holes.1,
+                read.filter(|r| skipped && r.matches(fallback)).and_then(|r| match r.site {
+                    DisplayCheck::Direct(site) => Some((site, r.span, r.bytes)),
+                    DisplayCheck::DispatchBind { .. } => None,
+                }), String::new);
+            sh.trace_display_event(&self.images, at, 0, fallback, skipped, read, holes.1);
+        }
+        sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(&at), refusal_census::Command::Draw, holes.1, fallback, skipped, input);
         sh.call_time(self.slot);
     }
 }
@@ -4220,6 +7279,7 @@ pub struct Hooks {
     /// The game's submissions so far (`native_frame::SUBMIT_TOTAL` in the engine): a cached verdict is keyed by it.
     submits: Box<dyn Fn() -> u64 + Send + Sync>,
     verdict: CachedVerdict,
+    mask_word_stop: bool,
     /// Checks made, those that found a pending writer and waited, their time, the cached verdicts that answered at once.
     calls: AtomicU64,
     waits: AtomicU64,
@@ -4247,6 +7307,7 @@ impl Hooks {
             catch_up: Box::new(|_| true),
             submits: Box::new(|| 0),
             verdict: CachedVerdict::default(),
+            mask_word_stop: std::env::var("DS_LIVE_CPU_WORD_STOP").as_deref() == Ok("1"),
             calls: AtomicU64::new(0),
             waits: AtomicU64::new(0),
             waited_us: AtomicU64::new(0),
@@ -4287,19 +7348,31 @@ impl Hooks {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let stall = self.spine.cfg().gpu_stall;
         let caught_fast = (self.catch_up)(Duration::ZERO);
-        let writers = self.arena.writers(GuestRange { base: start, len });
+        let mut pending_cp = (len == 4 && self.mask_word_stop).then(mask_word_stop::PendingCp::default);
+        let writers = self.hook_writers(start, len, &mut pending_cp);
         let quiet = self.arena.words.quiet();
         if caught_fast && writers.is_empty() && quiet {
             return Wait::NoWriter;
         }
         let t = std::time::Instant::now();
-        let done = self.slow_check(start, len, caught_fast, writers, stall, t);
+        let done = self.slow_check(start, len, caught_fast, writers, stall, t, &mut pending_cp);
         self.slow.fetch_add(1, Ordering::Relaxed);
         self.slow_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         done
     }
 
-    fn slow_check(&self, start: u64, len: u64, caught_fast: bool, mut writers: Vec<(usize, u64)>, stall: Duration, t: std::time::Instant) -> Wait {
+    fn hook_writers(&self, start: u64, len: u64, cp: &mut Option<mask_word_stop::PendingCp>) -> Vec<(usize, u64)> {
+        let Some(cp) = cp else {
+            return self.arena.writers(GuestRange { base: start, len });
+        };
+        let mem = self.arena.pruned();
+        let end = start.saturating_add(len);
+        *cp = mask_word_stop::pending_cp(&mem, start, end);
+        mem.writers(start, end)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn slow_check(&self, start: u64, len: u64, caught_fast: bool, mut writers: Vec<(usize, u64)>, stall: Duration, t: std::time::Instant, pending_cp: &mut Option<mask_word_stop::PendingCp>) -> Wait {
         // a) (The first catch-up asked for no waiting: this one waits.)
         if !caught_fast {
             let c = std::time::Instant::now();
@@ -4312,7 +7385,7 @@ impl Hooks {
                 return Wait::ReaderBehind;
             }
             // (What the readers took meanwhile may have recorded writers of the range.)
-            writers = self.arena.writers(GuestRange { base: start, len });
+            writers = self.hook_writers(start, len, pending_cp);
         }
         // b)
         let waited = !writers.is_empty();
@@ -4332,17 +7405,38 @@ impl Hooks {
         }
         // c), d)
         if !self.arena.words.quiet() {
-            let book = self.arena.words.look(start, len);
-            if let Some((rseq, slot)) = book.refused {
-                self.unrun.fetch_add(1, Ordering::Relaxed);
-                return Wait::UnrunWriter { rseq, slot };
-            }
-            if let Some(slot) = (0..MAX_QUEUES).max_by_key(|&q| book.unknown[q]).filter(|&q| book.unknown[q] != 0) {
-                self.unknown.fetch_add(1, Ordering::Relaxed);
-                return Wait::UnknownWriter { rseq: book.unknown[slot], slot };
+            let stop = if let Some(cp) = *pending_cp {
+                self.traced_word_stop(start, cp, &writers)
+            } else {
+                self.book_stop(&self.arena.words.look(start, len))
+            };
+            if let Some(stop) = stop {
+                return stop;
             }
         }
         if waited { Wait::Done } else { Wait::NoWriter }
+    }
+
+    fn book_stop(&self, book: &super::submit::waits::Book) -> Option<Wait> {
+        if let Some((rseq, slot)) = book.refused {
+            self.unrun.fetch_add(1, Ordering::Relaxed);
+            return Some(Wait::UnrunWriter { rseq, slot });
+        }
+        if let Some(slot) = (0..MAX_QUEUES).max_by_key(|&q| book.unknown[q]).filter(|&q| book.unknown[q] != 0) {
+            self.unknown.fetch_add(1, Ordering::Relaxed);
+            return Some(Wait::UnknownWriter { rseq: book.unknown[slot], slot });
+        }
+        None
+    }
+
+    #[cold]
+    fn traced_word_stop(&self, start: u64, cp: mask_word_stop::PendingCp, writers: &[(usize, u64)]) -> Option<Wait> {
+        let before = crate::mem::MAP_GEN.load(Ordering::Acquire);
+        let (book, word) = self.arena.words.look_cpu_word(start);
+        let after = crate::mem::MAP_GEN.load(Ordering::Acquire);
+        let stop = self.book_stop(&book)?;
+        mask_word_stop::save(start, stop, book, word, [before, after], writers, cp);
+        Some(stop)
     }
 
     /// `wait_for_writers` for a range a hook asks about at a high rate (the depth pre-pass's count array: about 3,400 reads a flip): a
@@ -4424,24 +7518,155 @@ pub fn stop_line(site: u64, start: u64, len: u64, wait: &Wait, ring: &RefusedRin
     let describe = |r: &Refused| {
         let program = if r.program == 0 { "none".to_string() } else { format!("{:016x}", r.program) };
         let q = if r.queue == CP_QUEUE { format!("slot{}", r.slot) } else { format!("q{} #{}", r.queue, r.seq) };
-        let d = r.detail.map_or(String::new(), |d| format!(" detail {d}"));
+        let d = r.detail.value().map_or(String::new(), |d| format!(" detail {d}"));
         (q, program, format!("{}{d}", r.name))
     };
     // One step of the chain: the command, the address of its hole, the flip it was booked at, the first range it would have written.
     let step = |r: &Refused| {
         let (q, program, refusal) = describe(r);
         let would = r.would.map_or(String::new(), |(s, e)| format!(" would {s:#x}+{:#x} x{}", e.saturating_sub(s), r.ranges));
-        format!("{q} program {program} {refusal} addr {:#x} flip {}{would}", r.addr, r.flip)
+        let mut text = format!("{q} program {program} {refusal} addr {:#x} flip {}{would}", r.addr, r.flip);
+        if let Some(Link::Unknown(rs)) = r.writer {
+            text.push_str(&format!(" first_unknown_rseq={rs:?}"));
+        }
+        let label = |stamp: Option<u64>| stamp.map_or_else(|| "none".to_string(), |rs| {
+            let who = ring.get(rs).map(|w| describe(w).0).unwrap_or_else(|| "evicted".to_string());
+            format!("{rs}({who})")
+        });
+        if let Some(Link::Read { seen, latest }) = r.writer {
+            text.push_str(&format!(" read={:#x}+{:#x} known={} first_range={} issue_min_cmd={} issue_unknown={} prepublish_latest={}",
+                seen.range.base, seen.range.len, seen.known, label(seen.first), label(seen.detail_stamp), label(seen.unknown), label(latest)));
+        }
+        match r.writer {
+            Some(Link::ImageOverlapCandidate(_)) => text.push_str(" writer_evidence=image_overlap_candidate"),
+            Some(Link::RangeCandidate { range, .. }) => text.push_str(&format!(" read={:#x}+{:#x} writer_evidence=range_candidate", range.base, range.len)),
+            _ => {}
+        }
+        if let Some(o) = ring.read_owners.get(&r.id) {
+            let segs = o.segs.iter().flatten().map(|&(s, e, rs)| format!("{s:#x}+{:#x}:{}", e - s, label(Some(rs)))).collect::<Vec<_>>();
+            text.push_str(&format!(
+                " prepublish_owners={} owners_more={} owned_scan={:#x}/{:#x}/{:#x} followed_prepublish={} book_overflow={} book_changed={}",
+                if segs.is_empty() { "none".to_string() } else { segs.join(",") }, o.more, o.owned, o.scanned, o.len, o.followed_state(), o.overflow, o.changed,
+            ));
+        }
+        if let Some(l) = ring.issue_latest.get(&r.id) {
+            // (The newest refused publication over the read's bytes as it was issued, across flips: `whole` when it owns every byte and no
+            // older writer's bytes remain in the range; `complete` false when the index lost track, and no stamp is then named.)
+            text.push_str(&format!(
+                " issue_latest={} issue_latest_range={:#x}+{:#x} issue_latest_whole={} issue_latest_complete={}",
+                label(l.stamp), l.range.base, l.range.len, l.whole, l.complete,
+            ));
+        }
+        if let Some(receipt) = ring.texture_memory.get(&r.id) {
+            let seen = receipt.seen;
+            text.push_str(&format!(
+                " texture_memory_issue={:#x}+{:#x} issue_buffer_overlap={} issue_first_buffer={} issue_unknown_writer={} issue_ranged_writer={} prepublish_wordbook_overlap={}",
+                seen.range.base, seen.range.len, seen.buffer_overlap, label(seen.first_buffer_stamp),
+                seen.unknown, seen.ranged, label(receipt.prepublish_overlap),
+            ));
+        }
+        if let Some((addr, stamp)) = r.blocked_store {
+            let who = stamp.and_then(|rs| ring.get(rs)).map(|w| describe(w).0).unwrap_or_else(|| "unresolved".into());
+            text.push_str(&format!(" store_word={addr:#x} prepublish_refused={who}"));
+        }
+        text
     };
-    let chain = |w: &Walk| format!("{} end {}", w.steps.iter().map(&step).collect::<Vec<_>>().join(" > "), w.end.text());
+    let chain = |w: &Walk| {
+        let mut text = w.steps.iter().map(&step).collect::<Vec<_>>().join(" > ");
+        if w.end == End::Overwritten
+            && let Some(Link::ImageOverlapCandidate(candidate)) = w.steps.last().and_then(|r| r.writer)
+        {
+            text.push_str(&format!(
+                " original_image_candidate=booking:{},base:{:#x},queue:{},slot:{},seq:{},packet:{:#x},program:{:016x},flip:{}",
+                candidate.id, candidate.base, candidate.queue, candidate.slot, candidate.seq, candidate.packet, candidate.program, candidate.flip,
+            ));
+        }
+        format!("{text} end {}", w.end.text())
+    };
+    // Where the chain of a displaced booking ends, named beside the unknown root of an overwritten chain and never in its place: `candidate`
+    // when the reader's link only met the booking, `covering_at_denial` when the booking covered all the read when it was selected.
+    let retired_root = |w: &Walk| {
+        let Some((id, old)) = ring.retired_walk(w) else { return String::new() };
+        let basis = if matches!(w.steps.last().and_then(|r| r.writer), Some(Link::ImageOverlapCandidate(_))) { "candidate" } else { "covering_at_denial" };
+        let n = old.steps.len().saturating_sub(1);
+        match old.steps.last() {
+            Some(last) if old.end == End::Root => {
+                let (rq, rprogram, rrefusal) = describe(last);
+                let cause = last.cause.map_or(String::new(), |c| format!(" cause {c}"));
+                format!(" retired_root={basis} booking:{id} {rq} program {rprogram} {rrefusal}{cause} (after {n} steps)")
+            }
+            _ => format!(" retired_root={basis} booking:{id} unknown ({}) (after {n} steps)", old.end.text()),
+        }
+    };
+    let root = |w: &Walk, default: &Refused| {
+        let n = w.steps.len().saturating_sub(1);
+        if matches!(w.end, End::Candidate | End::Overwritten) {
+            return format!("unknown ({}) (after {n} steps){}", w.end.text(), retired_root(w));
+        }
+        let (rq, rprogram, rrefusal) = describe(w.steps.last().unwrap_or(default));
+        format!("{rq} program {rprogram} {rrefusal} (after {n} steps)")
+    };
+    // The newest refused stamp over a memory read's bytes before publication (`prepublish_latest`) may be another command than the one the main
+    // chain follows. Its own chain follows the main one, only then, with the end detail moved ahead of `end <name>` so the line's tail still
+    // parses as before. Evidence only: the main chain, the root and the writer are not changed.
+    // An overwritten chain whose last link named a booking a newer booking or a cap displaced gets the chain of the copy kept for it
+    // (`RefusedRing::retired_walk`) the same way, after its end: `retired_chain` for the main chain, `latest_retired_chain` for the latest.
+    let tail = |tag: &str, key: String, alt: &Walk| {
+        let alt = chain(alt);
+        alt.rsplit_once(" end ").map_or(String::new(), |(body, end)| {
+            let (name, detail) = end.split_once(' ').map_or((end, String::new()), |(n, d)| (n, format!(" {tag}_end_detail {d}")));
+            format!(" {tag}_chain={key} {body}{detail} end {name}")
+        })
+    };
+    let with_latest = |w: &Walk| {
+        let mut text = chain(w);
+        if let Some((id, old)) = ring.retired_walk(w) {
+            text.push_str(&tail("retired", format!("booking:{id}"), &old));
+        }
+        if let Some(e) = ring.edge_of(w) {
+            let (q, program, refusal) = describe(&e.writer);
+            let part = |s: &Span| {
+                let any = |v: u32| if v == u32::MAX { "*".to_string() } else { v.to_string() };
+                format!("levels:{}-{},layers:{}+{}", any(s.lo), any(s.hi), any(s.first), any(s.count))
+            };
+            text.push_str(&format!(
+                " image_edge=reader:{},booking:{},link:{},base:{:#x},booked:{},read:{},writer:{q} program {program} {refusal}{}{} addr {:#x} flip {}",
+                w.steps.last().map_or(0, |r| r.id), e.writer.id, if e.covers { "covering" } else { "partial" }, e.booked.base, part(&e.booked),
+                e.read.as_ref().map_or("none".to_string(), part),
+                e.writer.cause.map_or(String::new(), |c| format!(" cause {c}")),
+                e.writer.would.map_or(String::new(), |(s, e2)| format!(" would {s:#x}+{:#x} x{}", e2.saturating_sub(s), e.writer.ranges)),
+                e.writer.addr, e.writer.flip,
+            ));
+        }
+        if let Some((reader, c, alt)) = ring.cover_of(w) {
+            // (The first producer that covered the whole read at the denial, beside the candidate and never in its place.)
+            let (q, program, refusal) = describe(&c.writer);
+            text.push_str(&format!(
+                " image_cover=reader:{},booking:{},generation:{},selected:{},link:covering,base:{:#x},booked:{},read:{},writer:{q} program {program} {refusal}{}{} addr {:#x} flip {}",
+                reader, c.writer.id, c.at, c.selected, c.booked.base, part_text(&c.booked), part_text(&c.read),
+                c.writer.cause.map_or(String::new(), |x| format!(" cause {x}")),
+                c.writer.would.map_or(String::new(), |(s, e)| format!(" would {s:#x}+{:#x} x{}", e.saturating_sub(s), c.writer.ranges)),
+                c.writer.addr, c.writer.flip,
+            ));
+            text.push_str(&tail("cover", format!("booking:{}", c.writer.id), &alt));
+        }
+        if let Some((rs, alt)) = ring.latest_walk(w) {
+            text.push_str(&tail("latest", rs.to_string(), &alt));
+            if let Some((id, old)) = ring.retired_walk(&alt) {
+                text.push_str(&tail("latest_retired", format!("booking:{id}"), &old));
+            }
+        }
+        if let Some((rs, alt)) = ring.issue_latest_walk(w) {
+            text.push_str(&tail("issue_latest", rs.to_string(), &alt));
+        }
+        text
+    };
     let (detail, writer, program, refusal, root, chain) = match *wait {
         Wait::UnrunWriter { rseq, slot } => match ring.get(rseq) {
             Some(r) => {
                 let (q, program, refusal) = describe(r);
                 let w = ring.walk(r);
-                let root = w.steps.last().unwrap_or(r);
-                let (rq, rprogram, rrefusal) = describe(root);
-                ("none".to_string(), q, program, refusal, format!("{rq} program {rprogram} {rrefusal} (after {} steps)", w.steps.len() - 1), chain(&w))
+                ("none".to_string(), q, program, refusal, root(&w, r), with_latest(&w))
             }
             None => ("none".to_string(), format!("slot{slot} rseq {rseq}"), "unknown".into(), "unknown (not in the ring)".into(), "unknown".into(), "none".into()),
         },
@@ -4451,10 +7676,8 @@ pub fn stop_line(site: u64, start: u64, len: u64, wait: &Wait, ring: &RefusedRin
                 // The root is where the chain ends, as for a refused writer; the command's own cause (why it may have written anywhere)
                 // follows it. Only a command the ring does not hold has an unknown root.
                 let w = ring.walk(r);
-                let root = w.steps.last().unwrap_or(r);
-                let (rq, rprogram, rrefusal) = describe(root);
                 let cause = r.cause.map_or(String::new(), |c| format!(" cause {c}"));
-                (name::UNKNOWN_WRITER.to_string(), q, program, refusal, format!("{rq} program {rprogram} {rrefusal} (after {} steps){cause}", w.steps.len().saturating_sub(1)), chain(&w))
+                (name::UNKNOWN_WRITER.to_string(), q, program, refusal, format!("{}{cause}", root(&w, r)), with_latest(&w))
             }
             None => (name::UNKNOWN_WRITER.to_string(), format!("slot{slot} rseq {rseq}"), "unknown".into(), "unknown (not in the ring)".into(), "unknown".into(), "none".into()),
         },
@@ -4468,16 +7691,64 @@ pub fn stop_line(site: u64, start: u64, len: u64, wait: &Wait, ring: &RefusedRin
     )
 }
 
+/// Last observed activity at a refused host read. Do not enter the ring, image or
+/// publication locks here. The worker may still progress after these relaxed loads.
+fn stop_activity(flip: u64) -> String {
+    format!(
+        "NFRAME LIVE ACTIVITY phase=cpu_stop flip={flip} draws_done={} draws_refused={} draws_recorded={} draws_done_no_draw_call={} {} {}",
+        DRAWS_DONE.load(Ordering::Relaxed),
+        DRAWS_REFUSED.load(Ordering::Relaxed),
+        DRAWS_RECORDED.load(Ordering::Relaxed),
+        DRAWS_NO_DRAW_CALL.load(Ordering::Relaxed),
+        live_draw::row(),
+        super::livepresent::row()
+    )
+}
+
 /// A CPU read of GPU output that the rule refuses (`Hooks::wait_for_writers`): the game is handed no value. Writes the STOP line and the
 /// heap watch's report, marks the native submit fatal, and ends the session through the process's fatal path; the calling thread never
 /// returns. Called by a hook on a game thread, with the outcome that is not `NoWriter` or `Done`.
 pub fn refuse_cpu_read(site: u64, start: u64, len: u64, wait: Wait) -> ! {
     let flip = crate::gpu::FRAMES.load(Ordering::Relaxed);
-    let line = match GLOBAL.get().and_then(|g| g.as_ref().ok()) {
-        Some(g) => stop_line(site, start, len, &wait, &g.shared.ring.lock(), flip),
-        None => stop_line(site, start, len, &wait, &RefusedRing::default(), flip),
+    let witness = mask_word_stop::take(start, len, wait);
+    let (line, writer, unknown_records, census) = match GLOBAL.get().and_then(|g| g.as_ref().ok()) {
+        Some(g) => {
+            let ring = g.shared.ring.lock();
+            let writer = match wait {
+                Wait::UnrunWriter { rseq, .. } => ring.get(rseq).copied(),
+                Wait::UnknownWriter { rseq, .. } if witness.is_some() => ring.get(rseq).copied(),
+                _ => None,
+            };
+            let unknown = witness.as_ref().map_or([None; MAX_QUEUES], |w| w.unknown_records(&ring));
+            (stop_line(site, start, len, &wait, &ring, flip), writer, unknown, refusal_census::Snapshot::take(&ring))
+        }
+        None => (stop_line(site, start, len, &wait, &RefusedRing::default(), flip), None, [None; MAX_QUEUES], None),
     };
-    let mut report = format!("{line}\n");
+    let mut report = format!("{line}\n{}\n", stop_activity(flip));
+    if let Some(witness) = witness {
+        report.push_str(&witness.line(site, writer.as_ref()));
+        report.push('\n');
+        if let Some(row) = witness.unknown_line(site, &unknown_records, writer.as_ref()) {
+            report.push_str(&row);
+            report.push('\n');
+        }
+    }
+    if matches!(wait, Wait::UnrunWriter { .. }) && let Some(extra) = writer.and_then(|r| super::draw::alias_draw::stop(&r, start, len)) {
+        report.push_str(&extra);
+        report.push('\n');
+    }
+    if let Some(snapshot) = census {
+        for row in snapshot.rows("cpu_stop") {
+            report.push_str(&row);
+            report.push('\n');
+        }
+    } else if refusal_census::enabled() {
+        report.push_str("NFRAME LIVE CENSUS phase=cpu_stop state=unavailable reason=no_live_ring\n");
+    }
+    for row in count::observation_rows("cpu_stop", false) {
+        report.push_str(&row);
+        report.push('\n');
+    }
     crate::heapwatch::report(&mut report);
     if let Some(h) = HOOKS.get() {
         h.spine.stop_session(wait.stop_name().unwrap_or(name::CPU_READ_OF_UNRUN_OUTPUT));
@@ -4497,8 +7768,15 @@ fn end_session(report: &str) -> ! {
     panic!("{report}")
 }
 
-/// The live store (its miss log counts go on the status row).
-static STORE: OnceLock<Arc<super::savedstore::SavedStore>> = OnceLock::new();
+/// The live store, loaded once per process (`load_store`): by the device-ready prefetch (`prefetch_store`, `DS_LIVE_STORE_PREFETCH=1`) or by
+/// the engine's build at the first worker's install, whichever asks first; the other waits for that one load and gets its result (the same
+/// `Arc`, or the same error, which the install turns into the boot's stop, `boot::store_stop_reason_at`). Its miss log counts go on the status row.
+static STORE: OnceLock<Result<Arc<super::savedstore::SavedStore>, String>> = OnceLock::new();
+
+/// The live store, once it loaded (None while it loads, when it did not, or before it is asked for).
+fn loaded_store() -> Option<&'static Arc<super::savedstore::SavedStore>> {
+    STORE.get().and_then(|r| r.as_ref().ok())
+}
 
 /// At the gfx queue's flip: the batches the device finished are read (`gputime::drain`, never a wait) and the flip's numbers go into the
 /// engine's statistics (`flipstats`). One leaf lock and about a microsecond (see `flipstats`).
@@ -4522,13 +7800,44 @@ pub fn locks_row() -> Option<String> {
     GLOBAL.get().and_then(|g| g.as_ref().ok()).map(|g| g.shared.locks_row())
 }
 
+/// Cumulative opt-in rows, outside the ordinary status and acceptance fields.
+pub(super) fn refusal_census_rows() -> Vec<String> {
+    let Some(g) = GLOBAL.get().and_then(|g| g.as_ref().ok()).filter(|g| g.shared.refusal_census) else {
+        return Vec::new();
+    };
+    let snapshot = refusal_census::Snapshot::take(&g.shared.ring.lock());
+    snapshot.map_or_else(Vec::new, |snapshot| snapshot.rows("status"))
+}
+
+/// Device loss can be raised while engine locks are held. Snapshot the ring only if immediately available.
+pub(super) fn report_gpu_refusal_census() {
+    for row in count::observation_rows("gpu_stop", true) {
+        crate::error!("{row}");
+    }
+    if !refusal_census::enabled() {
+        return;
+    }
+    let Some(g) = GLOBAL.get().and_then(|g| g.as_ref().ok()) else {
+        crate::error!("NFRAME LIVE CENSUS phase=gpu_stop state=unavailable reason=no_live_ring");
+        return;
+    };
+    let Some(snapshot) = g.shared.ring.try_lock().and_then(|ring| refusal_census::Snapshot::take(&ring)) else {
+        crate::error!("NFRAME LIVE CENSUS phase=gpu_stop state=unavailable reason=ring_busy");
+        return;
+    };
+    for row in snapshot.rows("gpu_stop") {
+        crate::error!("{row}");
+    }
+}
+
 /// The `NFRAME LIVE` status row, once the engine is installed.
 pub fn row() -> Option<String> {
-    let misses = STORE.get().and_then(|s| s.miss_counts()).map(|(g, c)| format!(" store_refused_graphics={g} store_refused_compute={c}")).unwrap_or_default();
+    let misses = loaded_store().and_then(|s| s.miss_counts()).map(|(g, c)| format!(" store_refused_graphics={g} store_refused_compute={c}")).unwrap_or_default();
     // The image store's retirement (surfaces retired, images freed, retired images waiting for their queues) and the bindless table's
     // arrays by use (size, in use, peak, requests refused for want of a slot): the numbers that say what filled an array.
     let (buried, freed, waiting) = super::images::retire_counts();
     let (by_decommit, dropped) = (super::images::decommit_retired(), GONE_OVERFLOW.load(Ordering::Relaxed));
+    let widened = GONE_WIDENED.load(Ordering::Relaxed);
     let staging = GLOBAL.get().and_then(|g| g.as_ref().ok()).and_then(|g| g.shared.staging.get().map(|b| format!(" {}", b.row()))).unwrap_or_default();
     let arrays = super::bindless::arrays_note().unwrap_or_else(|| "bindless arrays: none".into());
     let word_overflow = GLOBAL.get().and_then(|g| g.as_ref().ok()).map_or(0, |g| g.shared.words.overflow());
@@ -4539,7 +7848,7 @@ pub fn row() -> Option<String> {
     let writers = format!(" writer_links={} writer_link_ms={} refused_ring={ring_n} writer_book={img_n} writer_book_dropped={img_dropped}", LINKS.load(Ordering::Relaxed), LINK_NS.load(Ordering::Relaxed) / 1_000_000);
     let rings = GLOBAL.get().and_then(|g| g.as_ref().ok()).and_then(|g| g.shared.rings.get().map(|r| format!(" {}", r.row()))).unwrap_or_else(|| " live_rings none".to_string());
     let probe = if crate::heapprobe::on() { format!(" {} {}", crate::heapprobe::world_sites_text(), crate::heapprobe::uaf_summary()) } else { String::new() };
-    HOOKS.get().map(|h| h.row() + &misses + &images + &writers + &rings + &format!(" word_book_overflow={word_overflow} surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} images_freed={freed} images_waiting={waiting}{staging} {arrays}") + " " + &super::wwprobe::row() + &probe + &format!(" draws_done={} draws_refused={} ", DRAWS_DONE.load(Ordering::Relaxed), DRAWS_REFUSED.load(Ordering::Relaxed)) + &live_draw::row() + " " + &super::livepresent::row() + " " + &cost_row()).map(stream_row::join)
+    HOOKS.get().map(|h| h.row() + &misses + &images + &writers + &rings + &format!(" word_book_overflow={word_overflow} surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} decommit_bytes_widened={widened} images_freed={freed} images_waiting={waiting}{staging} {arrays}") + " " + &super::wwprobe::row() + &probe + &format!(" draws_done={} draws_refused={} draws_recorded={} draws_done_no_draw_call={} ", DRAWS_DONE.load(Ordering::Relaxed), DRAWS_REFUSED.load(Ordering::Relaxed), DRAWS_RECORDED.load(Ordering::Relaxed), DRAWS_NO_DRAW_CALL.load(Ordering::Relaxed)) + &live_draw::row() + &super::targets::db_reserved_seen_row() + &crate::gpu::native_pass::direct::part::fsr_row() + &super::images::prt_fault_row() + &super::images::prt_scratch_row() + " " + &super::livepresent::row() + " " + &cost_row()).map(stream_row::join)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4585,6 +7894,66 @@ pub fn before_device() {
         crate::gpu::native_pass::direct::device::enable_tool();
     }
 }
+
+/// Whether the store loads at device-ready (`prefetch_store`): asked for (`DS_LIVE_STORE_PREFETCH=1`, no other value), the native reader
+/// selected with a store asked for (`live_device`, the rule `before_device` gave the device its shader-object features by), and the device
+/// made with them (`shader_object`, `Ctx::direct`). Off otherwise: the store loads at the first worker's install, as before. Pure.
+fn prefetch_wanted_by(value: Option<&str>, live_device: bool, shader_object: bool) -> bool {
+    value == Some("1") && live_device && shader_object
+}
+
+/// Called once the Vulkan device is published (`gpu/vk/mod.rs` `init_inner`, right after `CTX` is set, for a live-frame device: the native boot
+/// never reaches `gpu/exec.rs` `enabled`, which asks again, a no-op): when `prefetch_wanted_by`, the live store
+/// starts loading now on a thread of its own (`nframe-store`), not at the first worker's install seconds later (pm11ci: device 0.55 s, first
+/// install 6.87 s, the load 21.8 s). The caller never waits; the first install waits only for what is left of the one load (`load_store`), and a
+/// load that failed stops the boot there with its own words, as without the prefetch. Whether a load started.
+pub fn prefetch_store() -> bool {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(root) = env_store() else { return false };
+    let shader_object = crate::gpu::vk::try_ctx().is_some_and(|c| c.direct.is_some());
+    if !prefetch_wanted_by(std::env::var("DS_LIVE_STORE_PREFETCH").ok().as_deref(), super::selected(), shader_object) {
+        return false;
+    }
+    let load = Box::new(move || {
+        crate::log::set_thread_name("nframe-store");
+        crate::info!("NFRAME LIVE store prefetch: started at device ready (DS_LIVE_STORE_PREFETCH=1)");
+        let t = std::time::Instant::now();
+        match load_store(&root) {
+            Ok(_) => crate::info!("NFRAME LIVE store prefetch: loaded in {} ms", t.elapsed().as_millis()),
+            Err(e) => crate::warn!("NFRAME LIVE store prefetch: failed in {} ms ({e}): the first install stops the boot with it", t.elapsed().as_millis()),
+        }
+    });
+    match start_once(&STARTED, |f| crate::thread::spawn_host("nframe-store", 8 << 20, f), load) {
+        Ok(started) => started,
+        Err(e) => {
+            crate::warn!("NFRAME LIVE store prefetch: no thread ({e}): the store loads at the first install");
+            false
+        }
+    }
+}
+
+/// Hands `load` to `spawn` once per `started`, never running it on the caller. Ok(false): started before (a second or racing call). Err: no
+/// thread was made, nothing loaded, and the first install loads the store itself, as with no prefetch.
+fn start_once(started: &std::sync::atomic::AtomicBool, spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>, load: Box<dyn FnOnce() + Send>) -> std::io::Result<bool> {
+    if started.swap(true, Ordering::AcqRel) {
+        return Ok(false);
+    }
+    spawn(load).map(|()| true)
+}
+
+/// The live store at `root` (`env_store`, one root per process): loaded on the caller's thread when no one asked before, else the result of
+/// the one load the first asker ran (waited for while it runs). The prefetch and the build both read it here.
+fn load_store(root: &std::path::Path) -> Result<Arc<super::savedstore::SavedStore>, String> {
+    load_once(&STORE, || super::savedstore::SavedStore::open_live(root))
+}
+
+/// One `open` per `cell`: every caller, at the same time or later, gets its `Arc` or its error.
+fn load_once<T>(cell: &OnceLock<Result<Arc<T>, String>>, open: impl FnOnce() -> Result<T, String>) -> Result<Arc<T>, String> {
+    cell.get_or_init(|| open().map(Arc::new)).clone()
+}
+
+#[cfg(test)]
+mod store_prefetch_tests;
 
 /// The game's side of the `Host` seam, when a no-game run installs one (`lr::host::ReplayHost`). The game never does: `LiveHost` is the game.
 static INSTALLED_HOST: OnceLock<Arc<dyn Host>> = OnceLock::new();
@@ -4641,15 +8010,20 @@ pub fn ensure_built() -> Result<(), String> {
     GLOBAL.get_or_init(|| build(&spine, &root)).clone().map(|_| ())
 }
 
+/// Only the saved player requests this list. Live game registrations come from the game.
+pub(super) fn replay_keys() -> Option<Vec<super::compute::ReplayKey>> {
+    loaded_store().map(|s| super::issue::seam::ShaderStore::headerless_compute(s.as_ref()))
+}
+
 /// Makes the live store's draws wait for their second forms (`true`, a replay) or hold back while they build (`false`, live play), once the
 /// store is loaded (`ensure_built`). False: no store is loaded yet. The no-game live replay sets it before its first draw.
 pub fn set_form_waits(waits: bool) -> bool {
-    STORE.get().map(|s| s.set_form_waits(waits)).is_some()
+    loaded_store().map(|s| s.set_form_waits(waits)).is_some()
 }
 
 fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, String> {
-    let store = Arc::new(super::savedstore::SavedStore::open_live(root)?);
-    let _ = STORE.set(store.clone());
+    // (The store a device-ready prefetch loaded or is loading, else loaded now: one load per process, `load_store`.)
+    let store = load_store(root)?;
     let host: Arc<dyn Host> = host();
     let windows = Arc::new(VkWindows::new());
     let _ = LIVE_WINDOWS.set(windows.clone());
@@ -4732,6 +8106,7 @@ pub fn install(reader: &mut Reader) -> Result<bool, String> {
     reader.hook = Some(Box::new(draws));
     reader.lod = Some(queue.clone());
     reader.live = Some(queue);
+    reader.attach_order(g.shared.arena.clone());
     Ok(true)
 }
 
@@ -4842,6 +8217,8 @@ mod tests {
         /// Whether the made-up device offers graphics side batches (`Backend::side_offered`), and what it was given: (queue slot, value it signals, batch it follows, command buffer).
         side: AtomicBool,
         sides: Mutex<Vec<(usize, u64, u64, CmdId)>>,
+        pair_signal: AtomicBool,
+        pair_waits: AtomicU64,
     }
 
     impl Backend for Fake {
@@ -4875,7 +8252,16 @@ mod tests {
         fn value(&self, slot: usize) -> Result<u64, BackendError> {
             Ok(self.vals[slot].load(Ordering::SeqCst))
         }
-        fn wait_any(&self, _targets: &[(usize, u64)], _timeout: Duration) -> Result<(), BackendError> {
+        fn wait_any(&self, targets: &[(usize, u64)], _timeout: Duration) -> Result<(), BackendError> {
+            if let &[(slot, value)] = targets {
+                self.pair_waits.fetch_add(1, Ordering::SeqCst);
+                if self.pair_signal.load(Ordering::SeqCst) {
+                    assert!(value <= self.top[slot].load(Ordering::SeqCst));
+                    self.run_device();
+                    self.vals[slot].fetch_max(value, Ordering::SeqCst);
+                }
+                return Ok(());
+            }
             std::thread::sleep(Duration::from_millis(1));
             Ok(())
         }
@@ -5245,6 +8631,21 @@ mod tests {
     // ---- a CP copy asks the word book, not the book or the image store, whether its source was written by a skipped command ----
 
     #[test]
+    fn stop_activity_keeps_calls_timeline_and_pictures_separate() {
+        let line = stop_activity(614);
+        assert!(line.starts_with("NFRAME LIVE ACTIVITY phase=cpu_stop flip=614 "));
+        assert_eq!(line.lines().count(), 1);
+        for name in ["draws_done", "draws_refused", "draws_recorded", "draws_done_no_draw_call",
+                     "draw_calls_recorded", "draw_calls_complete_seen", "present_ticketed", "presented",
+                     "presented_new_picture", "presented_hue_clear", "presented_repeat_picture"] {
+            let values: Vec<_> = line.split_whitespace().filter_map(|s| s.split_once('='))
+                .filter(|(key, _)| *key == name).collect();
+            assert_eq!(values.len(), 1, "{name} in {line}");
+            assert!(values[0].1.parse::<u64>().is_ok());
+        }
+    }
+
+    #[test]
     fn live_cp_copy_of_a_source_no_skipped_command_wrote_takes_no_book_lock() {
         let r = Rig::new(true);
         let a = BASE + 0x1000;
@@ -5283,6 +8684,105 @@ mod tests {
         // A copy from clean memory notes nothing.
         r.queue.copy(a + 0x5000, a + 0x4000, 0x20).unwrap();
         assert!(!r.queue.shared.words.covers(a + 0x5000, 0x20));
+    }
+
+    #[test]
+    fn live_ordered_args_require_exact_same_queue_replacement() {
+        let r = Rig::new(true);
+        let sh = &r.queue.shared;
+        let a = BASE + 0x1000;
+        let span = GuestRange { base: a, len: 12 };
+        let blocked = |slot| {
+            let mut delta = Unrun { live_indirect_slot: Some(slot), ..Unrun::default() };
+            UnrunBook::live_call(&sh.book, &mut delta).covers_indirect(span)
+        };
+        sh.note_unrecorded(span, r.slot, &r.spine, "refused_producer");
+        assert!(blocked(r.slot));
+
+        // A possible shader write cuts the WordBook, but it proves no byte was replaced.
+        r.queue.rec.lock().buffer_use(r.buf(a, 12), Use::Write);
+        sh.cut_fresh(&r.spine);
+        assert!(!sh.words.covers(a, 12));
+        assert!(blocked(r.slot));
+
+        assert_eq!(r.queue.fill(a + 1, 1, 4), Err(CP_UNALIGNED));
+        assert!(blocked(r.slot));
+        r.queue.fill(a, 1, 8).unwrap();
+        assert!(blocked(r.slot));
+        let words = r.queue.stream_words(&[(a + 8, 1)], None).unwrap();
+        assert_eq!(words.recorded, 1);
+        assert!(sh.book.book.read().covers(span), "the old all-writes predicate still refuses");
+        assert!(!blocked(r.slot));
+        assert!(blocked((r.slot + 1) % MAX_QUEUES));
+
+        // A refusal later in the same stream puts that byte back on the dependency.
+        sh.note_unrecorded(GuestRange { base: a + 8, len: 4 }, r.slot, &r.spine, "new_refusal");
+        assert!(blocked(r.slot));
+        r.queue.fill(a + 8, 1, 4).unwrap();
+        assert!(!blocked(r.slot));
+        sh.note_unrecorded(span, (r.slot + 1) % MAX_QUEUES, &r.spine, "foreign_refusal");
+        r.queue.fill(a, 1, 12).unwrap();
+        assert!(blocked(r.slot));
+    }
+
+    #[test]
+    fn live_ordered_args_keep_image_and_unknown_writer_refusals() {
+        let r = Rig::new(true);
+        let sh = &r.queue.shared;
+        let a = BASE + 0x1000;
+        let span = GuestRange { base: a, len: 12 };
+        let blocked = |span| {
+            let mut delta = Unrun { live_indirect_slot: Some(r.slot), ..Unrun::default() };
+            UnrunBook::live_call(&sh.book, &mut delta).covers_indirect(span)
+        };
+        sh.note_unrecorded(span, r.slot, &r.spine, "refused_producer");
+        r.queue.fill(a, 1, 12).unwrap();
+        assert!(!blocked(span));
+        assert!(!blocked(GuestRange { base: a + 12, len: 12 }));
+        let mut unknown = Unrun::default();
+        unknown.raise("unknown_producer");
+        sh.publish(&unknown, r.slot, &r.spine);
+        r.queue.fill(a, 1, 12).unwrap();
+        assert!(blocked(span));
+        sh.flip();
+        assert!(blocked(span));
+        r.queue.fill(a, 1, 12).unwrap();
+        assert!(!blocked(span));
+        let mut image = Unrun::default();
+        image.note_image(GuestRange { base: a, len: 4 });
+        sh.publish(&image, r.slot, &r.spine);
+        r.queue.fill(a, 1, 12).unwrap();
+        assert!(blocked(span));
+    }
+
+    #[test]
+    fn live_ordered_args_accept_recorded_copy_from_clean_source_only() {
+        let r = Rig::new(true);
+        let sh = &r.queue.shared;
+        let a = BASE + 0x1000;
+        let span = GuestRange { base: a, len: 12 };
+        let blocked = |slot| {
+            let mut delta = Unrun { live_indirect_slot: Some(slot), ..Unrun::default() };
+            UnrunBook::live_call(&sh.book, &mut delta).covers_indirect(span)
+        };
+        sh.note_unrecorded(span, r.slot, &r.spine, "refused_producer");
+        // A copy of bytes a refused command may have written carries its dependency.
+        sh.note_unrecorded(GuestRange { base: a + 0x40, len: 12 }, r.slot, &r.spine, "refused_source");
+        r.queue.copy(a, a + 0x40, 12).unwrap();
+        assert!(blocked(r.slot));
+        // A partial copy from clean memory leaves refused bytes unreplaced.
+        r.queue.copy(a, a + 0x4000, 8).unwrap();
+        assert!(blocked(r.slot));
+        r.queue.copy(a + 8, a + 0x4008, 4).unwrap();
+        assert!(!blocked(r.slot));
+        assert!(sh.book.book.read().covers(span), "the old all-writes predicate still refuses");
+        assert!(blocked((r.slot + 1) % MAX_QUEUES));
+        // An unknown writer forgets the replacement and vetoes a later copy.
+        let mut unknown = Unrun::default();
+        unknown.raise("unknown_producer");
+        sh.publish(&unknown, r.slot, &r.spine);
+        r.queue.copy(a, a + 0x4000, 12).unwrap();
+        assert!(blocked(r.slot));
     }
 
     // ---- the LOD_STATS packet (`lodfeed`): decided by its words, recorded only where the engine has its feedback buffer ----
@@ -5491,6 +8991,58 @@ mod tests {
     }
 
     #[test]
+    fn live_declared_global_extent_stops_before_a_pending_cp_effect() {
+        let r = Rig::new(true);
+        let word = BASE + 0x2000;
+        let reader = r.spine.attach(0x77, "acb").unwrap();
+        let receipt = Cell::new(None);
+        let mut qa = QueueArena::new(&r.arena, &r.spine, reader);
+        qa.dispatch_cp_refusal = Some(&receipt);
+        let full = GuestRange { base: word - 0x40, len: 0x100 };
+        assert!(qa.locate_dispatch_buffer(full).is_ok());
+        assert_eq!(qa.before_dispatch_label(full), None);
+        r.spine.release(r.slot, vec![Effect::Label { addr: word, value: 5, wide: false }]).unwrap();
+        assert_eq!(qa.locate_dispatch_buffer(full).err(), Some(GPU_READ_OF_PENDING_CP_EFFECT));
+        assert_eq!(qa.before_dispatch_label(full), Some(0x40));
+        assert_eq!(qa.before_dispatch_label(GuestRange { len: full.len - 4, ..full }), None);
+        assert_eq!(qa.before_dispatch_label(GuestRange { base: full.base + 4, ..full }), None);
+        let prefix = GuestRange { len: qa.before_dispatch_label(full).unwrap(), ..full };
+        assert!(qa.locate_dispatch_buffer(prefix).is_ok());
+        // A second effect before the original label invalidates the proposed prefix.
+        r.spine.release(r.slot, vec![Effect::Label { addr: word - 4, value: 7, wide: false }]).unwrap();
+        assert_eq!(qa.locate_dispatch_buffer(prefix).err(), Some(GPU_READ_OF_PENDING_CP_EFFECT));
+        let exact = GuestRange { base: word, len: 4 };
+        assert_eq!(qa.locate_dispatch_buffer(exact).err(), Some(GPU_READ_OF_PENDING_CP_EFFECT));
+        assert_eq!(qa.before_dispatch_label(exact), None);
+        let subword = GuestRange { base: word - 2, len: 4 };
+        assert_eq!(qa.locate_dispatch_buffer(subword).err(), Some(GPU_READ_OF_PENDING_CP_EFFECT));
+        assert_eq!(qa.before_dispatch_label(subword), None);
+    }
+
+    #[test]
+    fn live_pending_cp_dispatch_receipt_ignores_extent_locates() {
+        let r = Rig::new(true);
+        let word = BASE + 0x2000;
+        let receipt = Cell::new(None);
+        let mut qa = QueueArena::new(&r.arena, &r.spine, r.slot);
+        qa.dispatch_cp_refusal = Some(&receipt);
+        r.spine.release(r.slot, vec![Effect::Label { addr: word, value: 5, wide: false }]).unwrap();
+
+        let base = word - 0x40;
+        let overlap = GuestRange { base, len: 0x44 };
+        assert_eq!(qa.locate(overlap).err(), Some(GPU_READ_OF_PENDING_CP_EFFECT));
+        assert!(receipt.get().is_none());
+        assert!(qa.locate_dispatch_buffer(GuestRange { base, len: 0x40 }).is_ok());
+        assert!(receipt.get().is_none());
+
+        assert_eq!(qa.locate_dispatch_buffer(overlap).err(), Some(GPU_READ_OF_PENDING_CP_EFFECT));
+        let exact = receipt.get().expect("exact placement receipt");
+        assert_eq!(exact.start, base);
+        assert_eq!(qa.locate(GuestRange { base, len: 0x48 }).err(), Some(GPU_READ_OF_PENDING_CP_EFFECT));
+        assert_eq!(receipt.get(), Some(exact), "later probes cannot change the dispatch receipt");
+    }
+
+    #[test]
     fn live_cpu_words_the_stream_also_wrote_do_not_refuse_their_own_queue() {
         use super::super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT as NAME;
         let r = Rig::new(true);
@@ -5556,6 +9108,229 @@ mod tests {
     // ---- the write table and the overlay ----
 
     #[test]
+    fn live_copy_probe_maps_each_word_and_keeps_the_device_veto() {
+        let r = Rig::new(true);
+        let (other, _rec) = second_queue(&r);
+        let mut qa = QueueArena::new(&r.arena, &r.spine, other);
+        let word = BASE + 0x110;
+        qa.copy_probe = Some((word, at(7, 0xaa00, 9)));
+        let c = super::super::copyproof::Copied::plain(word, BASE, 16, Some(2));
+        let row = [BASE, BASE + 4, BASE, BASE + 4];
+        assert_eq!(QueueArena::probe_sources(&c, word), Some(row));
+        assert_eq!(QueueArena::probe_sources(&c, word + 4), None);
+        r.host.put(word, &[17, 18, 19, 20]);
+        let mut out = [0; 4];
+        qa.read(GuestRange { base: word + 12, len: 4 }, &mut out).unwrap();
+        assert_eq!(u32::from_le_bytes(out), 20);
+        {
+            let mut m = r.arena.mem.lock();
+            m.note_gpu(c.dst, r.slot, 1);
+            m.note_cp(&[(BASE, 33)], r.slot, 1);
+            m.note_gpu(GuestRange { base: BASE + 4, len: 4 }, other, 1);
+            let stamps = QueueArena::probe_row(&m, row).unwrap();
+            assert_eq!(stamps[0], (BASE, false, Some(2), 0, 0));
+            assert_eq!(stamps[3], (BASE + 4, true, None, 1, 3));
+        }
+        qa.set_forward(&c);
+        assert!(qa.gpu_written(c.dst));
+        assert!(qa.forward_source(word).is_none());
+        assert!(!qa.forwarded(c.dst));
+    }
+
+    #[test]
+    fn live_copy_probe_observes_without_forwarding() {
+        let r = Rig::new(true);
+        let (other, _rec) = second_queue(&r);
+        let mut qa = QueueArena::new(&r.arena, &r.spine, other);
+        let word = BASE + 0x110;
+        let dst = GuestRange { base: word, len: 4 };
+        let near = GuestRange { base: word - 4, len: 4 };
+        r.arena.mem.lock().note_gpu(dst, r.slot, 1);
+        assert!(qa.gpu_written(dst));
+        qa.copy_probe = Some((word, at(7, 0xaa00, 9)));
+        assert!(qa.copy_hit(near).is_none());
+        assert!(!qa.gpu_written(near));
+        qa.set_forward(&super::super::copyproof::Copied::plain(word, BASE, 4, None));
+        assert!(qa.gpu_written(dst));
+        assert!(qa.forward_source(word).is_none());
+        assert!(!qa.forwarded(dst));
+        let mut m = r.arena.mem.lock();
+        let pending = qa.probe_writers(&m, word);
+        assert_eq!(pending.len(), 1);
+        assert_eq!((pending[0].0.start, pending[0].1), (word, false));
+        m.note_gpu_arena(other, 1);
+        let both = qa.probe_writers(&m, word);
+        assert_eq!(both.len(), 2);
+        assert_eq!((both[1].0.end, both[1].1), (u64::MAX, true));
+    }
+
+    #[test]
+    fn live_clock_separates_arena_lifetimes_and_rejects_unmapped_bytes() {
+        let a = Rig::new(true);
+        let b = Rig::new(true);
+        let own = QueueArena::new(&a.arena, &a.spine, a.slot);
+        let other = QueueArena::new(&b.arena, &b.spine, b.slot);
+        let stamp = own.content_stamp().unwrap();
+        assert!(own.unchanged_since(&[], stamp));
+        assert!(!other.unchanged_since(&[], stamp));
+        assert!(!own.unchanged_since(&[(u64::MAX, 1)], stamp));
+        assert!(!own.unchanged_since(&[(0, 4)], stamp));
+        assert_eq!(a.arena.content_stamp(), None, "a standalone arena cannot see the CP history");
+    }
+
+    #[test]
+    fn live_range_history_keeps_retired_writes_and_ignores_unrelated_ones() {
+        let src = GuestRange { base: 0x1000, len: 8 };
+        let (lo, hi) = (src.base, src.base + src.len);
+        let mut m = Mem::default();
+        // The producer was recorded before the mark: its own write is not a change since.
+        m.note_gpu(src, 0, 4);
+        let mark = m.clips.touched.mark();
+        assert_eq!(m.range_untouched(lo, hi, mark), Some(true));
+        // Unrelated traffic during the wait: other ranges, a CP word elsewhere, a cut beside the source, the producer retiring.
+        m.note_gpu(GuestRange { base: 0x2000, len: 64 }, 1, 9);
+        m.note_cp(&[(0x3000, 7)], 1, 9);
+        m.clips.cut(hi, hi + 8);
+        m.prune(&|_| 9);
+        assert_eq!(m.range_untouched(lo, hi, mark), Some(true));
+        // ABA: a write to the source after the mark that retired before the check. The pruned table forgot it; the history did not.
+        let mut aba = Mem::default();
+        aba.note_gpu(src, 0, 4);
+        let (mark, stamp) = (aba.clips.touched.mark(), aba.stencil_copy_stamp());
+        aba.note_gpu(GuestRange { base: lo + 4, len: 4 }, 1, 5);
+        aba.prune(&|_| 5);
+        assert!(aba.stencil_copy_current(lo, hi, stamp), "the pending table cannot see a retired write");
+        assert_eq!(aba.range_untouched(lo, hi, mark), Some(false));
+        // A CP word, a reserved buffer write, an arena-wide write and a bare cut (a route with no pending entry) each count.
+        let mut cp = Mem::default();
+        let mark = cp.clips.touched.mark();
+        cp.note_cp(&[(lo + 4, 1)], 0, 2);
+        cp.prune(&|_| 2);
+        assert_eq!(cp.range_untouched(lo, hi, mark), Some(false));
+        let mut reserved = Mem::default();
+        let mark = reserved.clips.touched.mark();
+        reserved.note_buffer(src, 0, 2, None, true);
+        reserved.prune(&|_| 2);
+        assert_eq!(reserved.range_untouched(lo, hi, mark), Some(false));
+        let mut wide = Mem::default();
+        let mark = wide.clips.touched.mark();
+        wide.note_gpu_arena(0, 3);
+        wide.prune(&|_| 3);
+        assert_eq!(wide.range_untouched(lo, hi, mark), Some(false));
+        let mut cut = Mem::default();
+        let mark = cut.clips.touched.mark();
+        cut.clips.cut(lo, lo + 4);
+        assert_eq!(cut.range_untouched(lo, hi, mark), Some(false));
+        // A history that lost the mark proves nothing, though no event met the range. A newer mark is held again.
+        let mut lost = Mem::default();
+        let mark = lost.clips.touched.mark();
+        for k in 0..=TOUCHED_CAP as u64 { lost.clips.touched.note(0x10_0000 + 16 * k, 0x10_0004 + 16 * k); }
+        assert_eq!(lost.range_untouched(lo, hi, mark), None);
+        assert_eq!(lost.range_untouched(lo, hi, lost.clips.touched.mark()), Some(true));
+        // An empty range, and a mark the history never issued, prove nothing.
+        assert_eq!(m.range_untouched(lo, lo, mark), None);
+        assert_eq!(m.range_untouched(lo, hi, m.clips.touched.mark() + 1), None);
+    }
+
+    #[test]
+    fn live_range_history_tracks_an_image_claim_even_without_a_row() {
+        let mut m = Mem::default();
+        let stamp = m.clips.image_epoch;
+        m.clips.cut(0x1000, 0x2000);
+        assert_eq!(stamp, m.clips.image_epoch);
+        m.clips.image_write(vk::Image::from_raw(45), 0, 1, false);
+        assert!(m.clips.rows.is_empty());
+        assert_ne!(stamp, m.clips.image_epoch);
+    }
+
+    #[test]
+    fn live_range_history_refuses_a_range_an_image_row_holds() {
+        let image = vk::Image::from_raw(131);
+        let mut m = Mem::default();
+        let b = clip_layer(image, 0);
+        let claim = m.clips.image_write(image, 0, 1, true);
+        assert!(m.clips.reserve(b, Some(claim), 1, &|_, _| true).is_some());
+        let (lo, hi) = (b.range.base, b.range.base + b.range.len);
+        let mark = m.clips.touched.mark();
+        // A write to the image names no guest extent. Its row over the range refuses; a range beside it is unaffected.
+        m.clips.image_write(image, 0, 2, false);
+        assert_eq!(m.range_untouched(lo, hi, mark), Some(false));
+        assert_eq!(m.range_untouched(hi, hi + 8, mark), Some(true));
+        // The row's reservation after an earlier mark is itself an event on the range.
+        let mut later = Mem::default();
+        let mark = later.clips.touched.mark();
+        let claim = later.clips.image_write(image, 0, 1, true);
+        assert!(later.clips.reserve(b, Some(claim), 1, &|_, _| true).is_some());
+        later.clips.rows.clear();
+        assert_eq!(later.range_untouched(lo, hi, mark), Some(false));
+    }
+
+    #[test]
+    fn live_range_history_spares_only_a_settled_image_write_beside_the_range() {
+        let src = GuestRange { base: 0x1000, len: 8 };
+        let (lo, hi) = (src.base, src.base + src.len);
+        let image = vk::Image::from_raw(141);
+        let b = clip_layer(image, 0);
+        let (a, z) = (b.range.base, b.range.base + b.range.len);
+        assert!(z <= lo || hi <= a, "the view is beside the source");
+        let marks = |m: &Mem| (m.clips.touched.mark(), m.clips.image_epoch);
+        // An ordered storage write of another image, reserved and settled by its own view.
+        let write = |m: &mut Mem, effect: Option<ImageEffect>| {
+            let claim = m.clips.image_write(image, 0, 1, true);
+            assert!(m.clips.reserve(b, Some(claim), 1, &|_, _| true).is_some());
+            if let Some(effect) = effect { assert!(m.clips.resolve_image(claim, effect)); }
+        };
+        let mut m = Mem::default();
+        let (mark, since) = marks(&m);
+        write(&mut m, Some(ImageEffect::Range(a, z)));
+        // The shared epoch moved: the check before this history refused the untouched source here.
+        assert_ne!(since, m.clips.image_epoch);
+        assert_eq!(m.range_quiet(lo, hi, mark, since), Some(true));
+        assert_eq!(m.range_quiet(a, a + 8, mark, since), Some(false));
+        // A mark the history never issued proves nothing.
+        assert_eq!(m.range_quiet(lo, hi, mark, m.clips.image_epoch + 1), Some(false));
+        // Unsettled, aliased, unbacked and discarded writes refuse a disjoint range.
+        let mut open = Mem::default();
+        let (mark, since) = marks(&open);
+        write(&mut open, None);
+        assert_eq!(open.range_quiet(lo, hi, mark, since), Some(false));
+        for effect in [ImageEffect::Alias, ImageEffect::Unmapped, ImageEffect::Discarded] {
+            let mut m = Mem::default();
+            let (mark, since) = marks(&m);
+            write(&mut m, Some(effect));
+            assert_eq!(m.range_quiet(lo, hi, mark, since), Some(false), "{effect:?}");
+        }
+        // A write that names no extent (an attachment or a transfer) never settles.
+        let mut target = Mem::default();
+        let (mark, since) = marks(&target);
+        target.clips.image_write(vk::Image::from_raw(142), 0, 1, false);
+        assert_eq!(target.range_quiet(lo, hi, mark, since), Some(false));
+        // A superseded claim keeps its own entry: the newer claim's range does not settle it.
+        let mut sup = Mem::default();
+        let (mark, since) = marks(&sup);
+        let first = sup.clips.image_write(image, 0, 1, true);
+        let second = sup.clips.image_write(image, 1, 2, true);
+        assert!(sup.clips.resolve_image(second, ImageEffect::Range(a, z)));
+        assert_eq!(sup.range_quiet(lo, hi, mark, since), Some(false));
+        assert!(sup.clips.resolve_image(first, ImageEffect::Range(a, z)));
+        assert_eq!(sup.range_quiet(lo, hi, mark, since), Some(true));
+        // A claim settles once, and an unknown claim not at all. The refused answer's range is still an event on its bytes.
+        assert!(!sup.clips.resolve_image(second + 1, ImageEffect::Range(a, z)));
+        assert!(!sup.clips.resolve_image(first, ImageEffect::Range(lo, hi)));
+        assert_eq!(sup.range_quiet(lo, hi, mark, since), Some(false));
+        // A history that lost entries after the mark refuses; a newer mark is held again.
+        let mut lost = Mem::default();
+        let (mark, since) = marks(&lost);
+        for k in 0..=IMAGE_HISTORY_CAP as u64 {
+            let claim = lost.clips.image_write(vk::Image::from_raw(1000 + k), 0, 1, false);
+            assert!(lost.clips.resolve_image(claim, ImageEffect::Range(0x10_0000 + 16 * k, 0x10_0004 + 16 * k)));
+        }
+        assert_eq!(lost.range_quiet(lo, hi, mark, since), Some(false));
+        let (mark, since) = marks(&lost);
+        assert_eq!(lost.range_quiet(lo, hi, mark, since), Some(true));
+    }
+
+    #[test]
     fn live_mem_refuses_a_pending_gpu_write_and_forgets_it_when_done() {
         let mut m = Mem::default();
         let r = GuestRange { base: 0x1000, len: 16 };
@@ -5577,6 +9352,106 @@ mod tests {
         m.prune(&|_| 4);
         assert_eq!(m.pending(), (0, 0));
         assert_eq!(m.apply(GuestRange { base: 0x1000, len: 4 }, &mut [0u8; 4]), Ok(()));
+    }
+
+    #[test]
+    fn live_pair_source_finishes_only_a_confirmed_timeline_value() {
+        let r = Rig::new(true);
+        let mut rec = r.queue.rec.lock();
+        let range = GuestRange { base: BASE + 0x1000, len: 32 };
+        let qa = QueueArena::new(&r.arena, &r.spine, r.slot);
+        rec.buffer_use(r.buf(range.base, range.len), Use::Write);
+        rec.cmd();
+        rec.begin_call();
+        let value = rec.submit_pair_source(range).unwrap().unwrap();
+        assert_eq!(rec.poll_pair_source(value), Ok(false));
+        assert_eq!(rec.finish_pair_source(value + 1), Ok(false));
+        assert_eq!(r.fake.pair_waits.load(Ordering::SeqCst), 0);
+        assert_eq!(rec.finish_pair_source(value), Ok(false), "timeout cannot publish");
+        assert!(qa.gpu_written(range));
+        r.fake.pair_signal.store(true, Ordering::SeqCst);
+        assert_eq!(rec.finish_pair_source(value), Ok(true));
+        assert!(!qa.gpu_written(range));
+        assert_eq!(rec.finish_pair_source(value), Ok(true));
+        assert_eq!(r.fake.pair_waits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn live_pair_source_progress_distinguishes_guards_and_waits() {
+        let r = Rig::new(true);
+        let mut rec = r.queue.rec.lock();
+        let range = GuestRange { base: BASE + 0x1000, len: 32 };
+        rec.buffer_use(r.buf(range.base, range.len), Use::Write);
+        rec.cmd();
+        rec.begin_call();
+        let value = rec.submit_pair_source(range).unwrap().unwrap();
+        assert_eq!(rec.finish_pair_observed(0), Ok((false, "zero_target")));
+        assert_eq!(rec.finish_pair_observed(value + 1), Ok((false, "unsubmitted")));
+        assert_eq!(r.fake.pair_waits.load(Ordering::SeqCst), 0);
+        assert_eq!(rec.finish_pair_observed(value), Ok((false, "pending_after_wait")));
+        r.fake.pair_signal.store(true, Ordering::SeqCst);
+        assert_eq!(rec.finish_pair_observed(value), Ok((true, "retired_after_wait")));
+        assert_eq!(rec.finish_pair_observed(value), Ok((true, "retired")));
+        assert_eq!(r.fake.pair_waits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn live_pair_source_split_requires_publication_and_changes_recording() {
+        let r = Rig::new(true);
+        let mut rec = r.queue.rec.lock();
+        let range = GuestRange { base: BASE + 0x1000, len: 32 };
+        let qa = QueueArena::new(&r.arena, &r.spine, r.slot);
+        let b = r.buf(range.base, range.len);
+        rec.buffer_use(b, Use::Write);
+        assert_eq!(rec.submit_pair_source(range), Ok(None), "unconsumed declaration");
+        rec.cmd();
+        rec.begin_call();
+        let recording = rec.recording();
+        let epoch = rec.write_epoch();
+        assert_eq!(rec.submit_pair_source(GuestRange { base: range.base + 32, ..range }), Ok(None));
+        assert_eq!(r.spine.submitted_through(r.slot), 0);
+        let value = rec.submit_pair_source(range).unwrap().unwrap();
+        assert_eq!(r.spine.submitted_through(r.slot), value);
+        assert_eq!(rec.poll_pair_source(value), Ok(false));
+        assert!(qa.gpu_written(range));
+        r.fake.complete_all();
+        assert!(qa.gpu_written(range), "timeline alone cannot authorize a read");
+        assert_eq!(rec.poll_pair_source(value), Ok(true));
+        assert!(!qa.gpu_written(range));
+        assert_ne!(rec.cmd(), vk::CommandBuffer::null());
+        assert_eq!(rec.recording(), recording + 1);
+        assert_eq!(rec.write_epoch(), epoch);
+    }
+
+    #[test]
+    fn live_pair_source_poll_leaves_labels_and_other_queues_alone() {
+        let r = Rig::new(true);
+        let mut rec = r.queue.rec.lock();
+        let (other, mut foreign) = second_queue(&r);
+        let range = GuestRange { base: BASE + 0x1000, len: 8 };
+        let b = r.buf(range.base, range.len);
+        foreign.buffer_use(b, Use::Write);
+        foreign.cmd();
+        assert_eq!(rec.submit_pair_source(range), Ok(None));
+        assert_eq!(r.spine.submitted_through(other), 0);
+        rec.buffer_use(r.buf(range.base + 32, 8), Use::Write);
+        rec.cmd();
+        let value = r.spine.release(r.slot, vec![Effect::Label { addr: LABEL, value: 9, wide: false }]).unwrap();
+        rec.cmd();
+        let next = r.spine.open_value(r.slot);
+        assert_eq!(rec.submit_pair_source(GuestRange { base: range.base + 32, ..range }), Ok(Some(value)));
+        assert_eq!(r.spine.open_value(r.slot), next, "a later recording must not be flushed");
+        assert_eq!(r.spine.submitted_through(r.slot), value);
+        r.fake.pair_signal.store(true, Ordering::SeqCst);
+        assert_eq!(rec.finish_pair_source(value), Ok(false));
+        assert_eq!(rec.finish_pair_observed(value), Ok((false, "effects")));
+        assert_eq!(r.fake.pair_waits.load(Ordering::SeqCst), 0, "label blocks reader retirement");
+        r.fake.complete_all();
+        assert_eq!(rec.poll_pair_source(value), Ok(false));
+        assert_eq!(r.host.get(LABEL), 0);
+        r.spine.step(std::time::Instant::now());
+        assert_eq!(r.host.get(LABEL), 9);
+        assert_eq!(rec.poll_pair_source(value), Ok(true));
     }
 
     #[test]
@@ -5736,7 +9611,7 @@ mod tests {
             delta.note(*w);
         }
         let spans: Vec<Span> = bases.iter().map(|&b| Span::whole(b)).collect();
-        r.queue.shared.book_command(&spans, &[], &delta, slot, &r.spine, at, 0, first, fallback, skipped);
+        r.queue.shared.book_command(&spans, &[], &delta, slot, &r.spine, at, refusal_census::Command::Draw, first, fallback, skipped, None);
     }
 
     fn stop_of(r: &Rig, hooks: &Hooks, w: u64) -> String {
@@ -5745,8 +9620,320 @@ mod tests {
         stop_line(0xa1f560, w, 0x40, &wait, &r.queue.shared.ring.lock(), 5)
     }
 
+    #[test]
+    fn dcc_probe_skip_uses_the_locked_queue_command() {
+        let rig = Rig::new(true);
+        let shared = &rig.queue.shared;
+        let mut a = LockedImages::new(shared.clone(), 0);
+        let mut b = LockedImages::new(shared.clone(), 1);
+        let first = at(56, 0x1234, 61);
+        let other = at(40, 0x5678, 61);
+        a.set_command(first.cmd());
+        b.set_command(other.cmd());
+        let install = |at| {
+            let id = DccCommandId { at, gfx: 1, kind: "dispatch", program: Some(7), draw_shader_addrs: None };
+            DCC_COMMAND.replace(Some(DccCommandCapture { id, shared: shared.clone(), skips: None }));
+            DccCommandScope
+        };
+        let issue = |images: &LockedImages, index| {
+            let _images = images.shared.lock_images();
+            let _skip = DccSkipScope::new(images.cmd);
+            dcc_probe_skip(index)
+        };
+        {
+            let _call = install(first);
+            assert_eq!(dcc_probe_skip(0), None);
+            assert_eq!(issue(&a, 1).map(|id| id.at), Some(first));
+            assert_eq!(issue(&b, 2), None, "equal seq in another queue is a different command");
+        }
+        {
+            let _call = install(other);
+            assert_eq!(issue(&b, 3).map(|id| id.at), Some(other));
+        }
+        let _call = install(first);
+        assert_eq!(issue(&a, 4).map(|id| id.at), Some(first));
+    }
+
     fn at(queue: u32, packet: u64, seq: u64) -> At {
         At { queue, submit: 1, packet, seq }
+    }
+
+    #[test]
+    fn display_trace_snapshots_input_before_later_writes_and_ignores_other_cells() {
+        let mut trace = DisplayTrace::default();
+        let src = Span { base: 0x1000, lo: 0, hi: 0, first: 0, count: 1 };
+        let dst = Span { base: 0x2000, ..src };
+        let event = |seq, result, input| DisplayEvent { at: at(7, 0xff00, seq), gfx: 500, program: 0, result, output: src, input, first: None };
+        trace.record(event(1, "recorded", None), &[src], None);
+        trace.record(event(2, "texture_dcc", None), &[src], None);
+        trace.record(event(3, "recorded", None), &[Span { first: 1, ..src }], None);
+        let read = DisplayRead { why: hole::READ_BEFORE_WRITE, site: DisplayCheck::Direct("sample_contents"), span: src, bytes: None };
+        trace.record(event(4, read.why, Some(read)), &[dst], None);
+        trace.record(event(5, "recorded", None), &[src, Span { lo: 1, hi: 1, ..dst }], None);
+        let line = trace.line(dst.base, 500, "present_not_written");
+        for expected in ["event=[q7#4 ", "resource=0x1000", "previous_overlap=[q7#2 ", "last_recorded=[q7#1 "] {
+            assert!(line.contains(expected), "{line}");
+        }
+        assert!(trace.line(0x3000, 500, "present_not_written").ends_with("event=unknown"));
+    }
+
+    #[test]
+    fn display_trace_late_input_does_not_substitute_a_newer_writer() {
+        let src = Span { base: 0x1000, lo: 0, hi: 0, first: 0, count: 1 };
+        let mid = Span { base: 0x2000, ..src };
+        let dst = Span { base: 0x3000, ..src };
+        let event = |seq, result, input| DisplayEvent { at: at(7, 0xff00, seq), gfx: 500, program: 0, result, output: src, input, first: None };
+        let why = hole::READ_BEFORE_WRITE;
+        let read = |span| DisplayRead { why, site: DisplayCheck::Direct("sample_bind"), span, bytes: None };
+        for later_input in [None, Some(0x4000), Some(mid.base)] {
+            let mut trace = DisplayTrace { later_input, ..Default::default() };
+            trace.record(event(1, "texture_dcc", None), &[src], None);
+            trace.record(event(2, why, Some(read(src))), &[mid], None);
+            trace.record(event(3, "recorded", None), &[src], None);
+            trace.record(event(4, why, Some(read(mid))), &[dst], None);
+            trace.record(event(5, "recorded", None), &[mid], None);
+            let line = trace.line(dst.base, 500, "present_not_written");
+            assert!(line.contains("previous_overlap=[q7#2 "), "{line}");
+            assert!(line.contains("upstream2=[q7#1 "), "{line}");
+            assert!(!line.contains("upstream2=[q7#3 "), "{line}");
+            assert!(!trace.line(dst.base, 1024, "present_not_written").contains("upstream2="));
+        }
+    }
+
+    #[test]
+    fn display_trace_keeps_the_dispatch_input_at_refusal_and_stops_at_partial_views() {
+        let mut trace = DisplayTrace::default();
+        let src = Span { base: 0x1000, lo: 0, hi: 0, first: 0, count: 1 };
+        let mid = Span { base: 0x2000, ..src };
+        let dst = Span { base: 0x3000, ..src };
+        let event = |seq, result, input| DisplayEvent { at: at(7, 0xff00, seq), gfx: 1, program: 0, result, output: src, input, first: None };
+        let why = hole::READ_BEFORE_WRITE;
+        let mut hole = first(why, src.base).unwrap();
+        assert!(dispatch_image_read(hole).is_none());
+        hole.span = Some(src);
+        assert!(dispatch_image_read(First { addr: 0xff00, ..hole }).is_none());
+        trace.record(event(1, "texture_dcc", None), &[src], None);
+        trace.record(event(2, why, dispatch_image_read(hole)), &[mid], None);
+        trace.record(event(3, "recorded", None), &[src], None);
+        let read = DisplayRead { why, site: DisplayCheck::Direct("sample_bind"), span: mid, bytes: None };
+        trace.record(event(4, why, Some(read)), &[dst], None);
+        trace.record(event(5, "recorded", None), &[mid], None);
+        let line = trace.line(dst.base, 1, "present_not_written");
+        for expected in ["previous_overlap=[q7#2 ", "check=dispatch_image", "upstream2=[q7#1 ", "overlap_end=input_unknown"] {
+            assert!(line.contains(expected), "{line}");
+        }
+        trace.record(event(6, why, Some(DisplayRead { span: Span { count: 2, ..dst }, ..read })), &[src], None);
+        let partial = trace.line(src.base, 1, "present_not_written");
+        assert!(partial.ends_with("overlap_end=partial_view") && !partial.contains("upstream2="), "{partial}");
+    }
+
+    #[test]
+    fn display_trace_preserves_wrapped_dispatch_bind_without_inventing_a_reader() {
+        use super::super::issue::seam::LevelReach;
+        // 2D array, levels 1..3, layers 2..4. The sampler only reaches level 2.
+        let words = [0x10, 22 << 20, 4 | (15 << 14), (13 << 28) | (3 << 16) | (1 << 12) | 4, (2 << 16) | 4, 3 << 4, 0, 0];
+        let uses = ImageUses { reach: LevelReach::of_sampler(256, 256, false), ..ImageUses::default() };
+        let cause = hole::READ_BEFORE_WRITE;
+        let result = refusal::IMAGE_UNRESOLVED;
+        let src = Span { base: 0x1000, lo: 2, hi: 2, first: 2, count: 3 };
+        let dst = Span { base: 0x2000, lo: 0, hi: 0, first: 0, count: 1 };
+        let screen = Span { base: 0x3000, ..dst };
+        let event = |seq, result, input| DisplayEvent { at: at(7, 0xff00, seq), gfx: 0, program: 0, result, output: dst, input, first: None };
+        let mut trace = DisplayTrace::default();
+        trace_dispatch_bind(cause, 3, &words, uses, true, false);
+        assert!(DISPLAY_READ.take().is_none());
+        DISPLAY_READ.set(Some(None));
+        trace_dispatch_bind(cause, 3, &words, uses, true, false);
+        trace_dispatch_bind("texture_dcc", 4, &words, uses, false, true);
+        let bind = DISPLAY_READ.take().flatten().unwrap();
+        assert_eq!(bind.span, src);
+        assert!(bind.matches(result) && !bind.matches(cause));
+        let direct = DisplayRead { why: cause, site: DisplayCheck::Direct("sample_bind"), span: dst, bytes: None };
+        assert!(direct.matches(cause) && !direct.matches(result));
+        trace.record(event(1, "texture_dcc", None), &[src], None);
+        trace.record(event(2, result, Some(bind)), &[dst], None);
+        trace.record(event(3, "recorded", None), &[src], None);
+        trace.record(event(4, cause, Some(direct)), &[screen], None);
+        let line = trace.line(screen.base, 0, "present_not_written");
+        for expected in ["result=image_unresolved", "check=dispatch_bind resource=0x1000",
+            "cause=read_before_write index=3 read=true written=false", "upstream2=[q7#1 "]
+        {
+            assert!(line.contains(expected), "{line}");
+        }
+        for (why, read, written) in [(cause, false, true), ("texture_dcc", true, false)] {
+            DISPLAY_READ.set(Some(None));
+            trace_dispatch_bind(why, 4, &words, uses, read, written);
+            let other = DISPLAY_READ.take().flatten().unwrap();
+            if written { assert_eq!((other.span.lo, other.span.hi), (1, 1)); }
+            trace.record(event(5, "recorded", None), &[other.span], None);
+            trace.record(event(6, result, Some(other)), &[dst], None);
+            trace.record(event(7, cause, Some(direct)), &[screen], None);
+            let line = trace.line(screen.base, 0, "present_not_written");
+            assert!(line.ends_with("overlap_end=binding_only") && !line.contains("upstream2="), "{line}");
+        }
+    }
+
+    #[test]
+    fn display_trace_snapshots_prior_mip_writers_at_the_binding_failure() {
+        // The binding reads mip zero across layers 2 and 3. A write to mip
+        // one, or to layer 4, cannot explain this failure.
+        let words = [0x10, 22 << 20, 4 | (15 << 14), (13 << 28) | (3 << 16) | 4, (2 << 16) | 3, 3 << 4, 0, 0];
+        let uses = ImageUses {
+            reach: super::super::issue::seam::LevelReach::of_sampler(0, 0, false),
+            ..ImageUses::default()
+        };
+        let mip0 = Span { base: 0x1000, lo: 0, hi: 0, first: 2, count: 2 };
+        let tail = Span { lo: 1, hi: 3, ..mip0 };
+        let screen = Span { base: 0x2000, first: 0, count: 1, ..mip0 };
+        let event = |seq, result, input| DisplayEvent {
+            at: at(7, 0xff00, seq), gfx: 1, program: 0, result, output: mip0, input, first: None,
+        };
+        let trace = Arc::new(Mutex::new(DisplayTrace::default()));
+        {
+            let mut t = trace.lock();
+            t.record(event(1, "recorded", None), &[mip0], None);
+            t.record(event(2, "texture_dcc", None), &[Span { count: 1, ..mip0 }], None);
+            t.record(event(3, "texture_dcc", None), &[tail, Span { first: 4, ..mip0 }], None);
+        }
+        DISPLAY_READ.set(Some(None));
+        EARLY_DISPLAY_DISPATCH.set(Some((trace.clone(), at(7, 0xff00, 4))));
+        trace_dispatch_bind(hole::READ_BEFORE_WRITE, 0, &words, uses, true, false);
+        let binding = DISPLAY_READ.take().flatten().unwrap();
+        assert_eq!(binding.span, mip0);
+        assert!(EARLY_DISPLAY_DISPATCH.take().is_none());
+
+        // A different queue can publish before the current dispatch is booked.
+        let mut t = trace.lock();
+        t.record(event(5, "recorded", None), &[mip0], None);
+        t.record(event(6, "texture_dcc", None), &[mip0], None);
+        t.record(event(4, refusal::IMAGE_UNRESOLVED, Some(binding)), &[tail], None);
+        let dispatch = t.latest(tail, false).unwrap();
+        assert_eq!(dispatch.overlap.unwrap().at.seq, 2);
+        assert_eq!(dispatch.recorded.unwrap().at.seq, 1);
+        let read = DisplayRead { why: hole::READ_BEFORE_WRITE, site: DisplayCheck::Direct("sample_bind"),
+            span: Span { hi: 3, ..mip0 }, bytes: None };
+        t.record(event(7, read.why, Some(read)), &[screen], None);
+
+        let line = t.line(screen.base, 1, "present_not_written");
+        for expected in [
+            "previous_overlap=[q7#4 ", "index=0 read=true written=false",
+            "bind_attempt={q7#2 ", "bind_recorded={q7#1 ",
+            "view_cells_covered=false}", "view_cells_covered=true}",
+            "full_view=false", "overlap_end=partial_view",
+        ] {
+            assert!(line.contains(expected), "{line}");
+        }
+        assert!(!line.contains("upstream2="), "{line}");
+        assert!(!t.line(screen.base, EARLY_DISPLAY_FLIPS, "present_not_written").contains("bind_attempt="));
+    }
+
+    #[test]
+    fn display_trace_limits_same_image_history_and_leaves_later_flips_alone() {
+        let mut trace = DisplayTrace::default();
+        let span = Span { base: 0x1000, lo: 0, hi: 0, first: 0, count: 1 };
+        let read = DisplayRead { why: hole::READ_BEFORE_WRITE, site: DisplayCheck::Direct("sample_bind"), span, bytes: None };
+        let event = |seq, gfx| DisplayEvent { at: at(7, 0xff00, seq), gfx, program: 0, result: read.why, output: span, input: Some(read), first: None };
+        for seq in 1..=12 {
+            trace.record(event(seq, 0), &[span], None);
+        }
+        let line = trace.line(span.base, 0, "present_not_written");
+        assert_eq!(line.matches(" upstream").count(), EXTRA_DISPLAY_HOPS);
+        assert!(line.ends_with("overlap_end=limit"), "{line}");
+        trace.record(event(13, 4), &[span], None);
+        assert_eq!(trace.latest(span, false).unwrap().upstream.as_deref().map(<[DisplayEvent]>::len), Some(LATE_DISPLAY_HOPS));
+        let late = trace.line(span.base, 4, "present_not_written");
+        assert_eq!(late.matches(" upstream").count(), LATE_DISPLAY_HOPS);
+        assert!(late.ends_with("overlap_end=limit"), "{late}");
+        assert!(!trace.line(span.base, 1024, "present_not_written").contains("overlap_end="));
+    }
+
+    #[test]
+    fn display_trace_follows_data_failures_only_on_real_input_views() {
+        let span = Span { base: 0x1200, lo: 0, hi: 0, first: 0, count: 1 };
+        let view = |why, read| DisplayRead {
+            why, site: DisplayCheck::DispatchBind { index: 1, read, written: !read }, span, bytes: None,
+        };
+        for why in ["image_guest_bytes_compressed", "image_guest_depth_unserved",
+            "image_two_homes", "dcc_carried_fill_stale", "surface_alias_mismatch"] {
+            assert!(view(why, true).follows_input());
+            assert!(!view(why, false).follows_input());
+            assert!(!is_image_reader(why), "tracing does not confer writer proof");
+        }
+        assert!(!view("texture_dcc", true).follows_input());
+    }
+
+    #[test]
+    fn display_trace_long_keeps_the_late_dispatch_binding_instead_of_a_new_writer() {
+        let mut trace = DisplayTrace { long: true, ..Default::default() };
+        let cell = |base| Span { base, lo: 0, hi: 0, first: 0, count: 1 };
+        let why = hole::READ_BEFORE_WRITE;
+        let read = |base| DisplayRead { why, site: DisplayCheck::DispatchBind { index: 0, read: true, written: false }, span: cell(base), bytes: None };
+        let event = |seq, result, input| DisplayEvent { at: at(7, 0xff00, seq), gfx: 9, program: 0, result, output: cell(0x1000), input, first: None };
+        trace.record(event(1, "compression", None), &[cell(0x1000)], None);
+        trace.snapshot_bind(at(7, 0xff00, 2), cell(0x1000));
+        trace.record(event(3, "recorded", None), &[cell(0x1000)], None);
+        trace.record(event(2, why, Some(read(0x1000))), &[cell(0x2000)], None);
+        trace.snapshot_bind(at(7, 0xff00, 4), cell(0x2000));
+        trace.record(event(4, why, Some(read(0x2000))), &[cell(0x3000)], None);
+        let line = trace.line(0x3000, 9, "present_not_written");
+        assert!(trace.bind_priors.is_empty());
+        assert!(line.contains("previous_overlap=[q7#2 ") && line.contains("upstream2=[q7#1 "), "{line}");
+        assert!(!line.contains("q7#3"), "{line}");
+        trace.record(event(5, why, Some(read(0x2000))), &[cell(0x4000)], None);
+        let missing = trace.line(0x4000, 9, "present_not_written");
+        assert!(missing.contains("previous_overlap=unknown"), "{missing}");
+    }
+
+    #[test]
+    fn display_trace_keeps_a_bounded_frozen_chain_for_late_unselected_flips() {
+        let mut trace = DisplayTrace::default();
+        let cell = |base| Span { base, lo: 0, hi: 0, first: 0, count: 1 };
+        let why = hole::READ_BEFORE_WRITE;
+        let read = |base| DisplayRead { why, site: DisplayCheck::Direct("sample_bind"), span: cell(base), bytes: None };
+        let event = |seq, result, input| DisplayEvent { at: at(7, 0xff00, seq), gfx: 5, program: 0, result, output: cell(0x1000), input, first: None };
+        // 0x4000 (display) <- 0x3000 <- 0x2000 <- 0x1000, each refused command reads the one before it.
+        trace.record(event(1, "texture_dcc", None), &[cell(0x1000)], None);
+        trace.record(event(2, why, Some(read(0x1000))), &[cell(0x2000)], None);
+        trace.record(event(3, why, Some(read(0x2000))), &[cell(0x3000)], None);
+        trace.record(event(4, why, Some(read(0x3000))), &[cell(0x4000)], None);
+        // A newer writer of an earlier cell must not replace the links frozen at refusal time.
+        trace.record(event(5, "recorded", None), &[cell(0x2000)], None);
+        let line = trace.line(0x4000, 5, "present_not_written");
+        for expected in ["previous_overlap=[q7#3 ", "upstream2=[q7#2 ", "upstream3=[q7#1 ", "overlap_end=input_unknown"] {
+            assert!(line.contains(expected), "{line}");
+        }
+        assert!(!line.contains("q7#5"), "{line}");
+        assert!(!trace.line(0x4000, 1024, "present_not_written").contains("upstream2="));
+    }
+
+    #[test]
+    fn live_present_probe_names_the_skipped_display_writer_and_its_input() {
+        let r = Rig::new(true);
+        let (base, input) = (BASE + 0x8000, BASE + 0x1000);
+        call(&r, r.slot, Some(&at(7, 0x100, 4)), first("texture_dcc", input), "skip", true, &[input], &[]);
+        let read = first(hole::READ_BEFORE_WRITE, input).map(|f| First { span: Some(Span::whole(input)), ..f });
+        call(&r, r.slot, Some(&at(9, 0x200, 8)), read, "skip", true, &[base], &[]);
+        let info = FlipInfo { address: base, width: 64, height: 32, ..Default::default() };
+        let booked = r.queue.shared.ring.lock().display_refusal(base);
+        let line = present_probe_line(&info, 0, "present_not_written", false, booked);
+        assert!(line.contains(&format!("gfx=1 display={base:#x} size=64x32 source=present_not_written held=false booked=q9#8")), "{line}");
+        assert!(line.contains(&format!("refusal=read_before_write input={input:#x} steps=1 last=q7#4 last_name=texture_dcc")), "{line}");
+        assert!(line.ends_with("end=root_refusal"), "{line}");
+    }
+
+    #[test]
+    fn live_present_probe_ignores_other_subresources_and_cleared_bookings() {
+        let r = Rig::new(true);
+        let base = BASE + 0x8000;
+        call(&r, r.slot, Some(&at(7, 0x100, 4)), first("skip", base), "skip", true, &[base], &[]);
+        let mut ring = r.queue.shared.ring.lock();
+        assert!(ring.display_refusal(base + 1).is_none());
+        ring.clear_written(&Span { base, lo: 0, hi: 0, first: 0, count: 1 });
+        assert!(ring.img.contains_key(&base));
+        assert!(ring.display_refusal(base).is_none());
+        let info = FlipInfo { address: base, ..Default::default() };
+        let line = present_probe_line(&info, 1, "read_before_write", true, ring.display_refusal(base));
+        assert!(line.ends_with("source=read_before_write held=true booked=unknown"), "{line}");
     }
 
     #[test]
@@ -5756,7 +9943,7 @@ mod tests {
         let (b, w) = (BASE + 0x8000, BASE + 0x1000);
         // A skipped draw whose target is the surface B; then a dispatch that reads B (read_before_write) and would write W.
         call(&r, r.slot, Some(&at(crate::gpu::GFX, 0x100, 4)), first(name::LIVE_DRAW_NOT_RUN, 0x100), name::LIVE_DRAW_NOT_RUN, true, &[b], &[]);
-        call(&r, r.slot, Some(&at(crate::gpu::GFX, 0x200, 9)), first(hole::READ_BEFORE_WRITE, b), "dispatch_not_run", true, &[], &[GuestRange { base: w, len: 0x80 }]);
+        call(&r, r.slot, Some(&at(crate::gpu::GFX, 0x200, 9)), first(hole::READ_BEFORE_WRITE, b).map(|f| First { span: Some(Span::whole(b)), ..f }), "dispatch_not_run", true, &[], &[GuestRange { base: w, len: 0x80 }]);
         // The game's CPU reads W: the STOP names the dispatch, then the draw that wrote B, a command refused for its own reason.
         let line = stop_of(&r, &hooks, w);
         assert!(line.contains(&format!("writer q{} #9 program none refusal read_before_write", crate::gpu::GFX)), "{line}");
@@ -5771,7 +9958,7 @@ mod tests {
         let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
         let (b, w) = (BASE + 0x8000, BASE + 0x1000);
         call(&r, r.slot, Some(&at(crate::gpu::GFX, 0x300, 5)), first(hole::STORE_MISS, 0x300), "dispatch_not_run", true, &[b], &[]);
-        call(&r, r.slot, Some(&at(crate::gpu::GFX, 0x400, 11)), first(hole::IMAGE_CONTENTS_UNPROVEN, b), "dispatch_not_run", true, &[], &[GuestRange { base: w, len: 0x80 }]);
+        call(&r, r.slot, Some(&at(crate::gpu::GFX, 0x400, 11)), first(hole::IMAGE_CONTENTS_UNPROVEN, b).map(|f| First { span: Some(Span::whole(b)), ..f }), "dispatch_not_run", true, &[], &[GuestRange { base: w, len: 0x80 }]);
         let line = stop_of(&r, &hooks, w);
         assert!(line.contains(&format!("root q{} #5 program none store_miss (after 1 steps)", crate::gpu::GFX)), "{line}");
         assert!(line.contains("end root_refusal"), "{line}");
@@ -5783,34 +9970,374 @@ mod tests {
         let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
         let (b, w) = (BASE + 0x8000, BASE + 0x1000);
         // Nothing booked a writer of B (a later write cleared it, or the book never held it): not a guess, a named end with the base.
-        call(&r, r.slot, Some(&at(crate::gpu::GFX, 0x400, 11)), first(hole::READ_BEFORE_WRITE, b), "dispatch_not_run", true, &[], &[GuestRange { base: w, len: 0x80 }]);
+        call(&r, r.slot, Some(&at(crate::gpu::GFX, 0x400, 11)), first(hole::READ_BEFORE_WRITE, b).map(|f| First { span: Some(Span::whole(b)), ..f }), "dispatch_not_run", true, &[], &[GuestRange { base: w, len: 0x80 }]);
         let line = stop_of(&r, &hooks, w);
         assert!(line.contains("(after 0 steps) chain ") && line.contains(&format!("end writer_unbooked {b:#x}")), "{line}");
+    }
+
+    #[test]
+    fn live_dependency_draw_uses_the_refused_input_and_keeps_partial_mips_as_candidates() {
+        let r = Rig::new(true);
+        let sh = &r.queue.shared;
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let src = Span { base: BASE + 0x1000, lo: 0, hi: 3, first: 0, count: 1 };
+        let dst = BASE + 0x2000;
+        let cpu = BASE + 0x3000;
+        let why = hole::READ_BEFORE_WRITE;
+        let command = refusal_census::Command::Draw;
+        let source = at(7, 0x90, 3);
+        let prior = Unrun { cmd: source.seq, ..Unrun::default() };
+        sh.book_command(&[Span { lo: 1, ..src }], &[], &prior, r.slot, &r.spine, Some(&source), command,
+            first("source_refusal", source.packet), "skip", true, None);
+        call(&r, r.slot, Some(&at(7, 0x98, 4)), first("unrelated_output", dst), "skip", true, &[dst], &[]);
+        let reader = at(7, 0x100, 5);
+        let first = Some(First { name: why, detail: None, span: None, addr: reader.packet, surface: dst });
+        let image = DisplayRead { why, site: DisplayCheck::Direct("sample_bind"), span: src, bytes: None };
+        for (i, capture, expected) in [
+            (0, Some(image), "end writer_candidate"),
+            (1, Some(DisplayRead { span: Span { hi: 0, ..src }, ..image }), "end writer_unbooked"),
+            (2, Some(DisplayRead { why: hole::IMAGE_CONTENTS_UNPROVEN, ..image }), "end writer_input_unknown"),
+        ] {
+            let output = GuestRange { base: cpu + i * 4, len: 4 };
+            let mut delta = Unrun { cmd: reader.seq, ..Unrun::default() };
+            delta.note(output);
+            let input = draw_read(reader, true, why, first, capture, None);
+            sh.book_command(&[], &[], &delta, r.slot, &r.spine, Some(&reader), command, first, why, true, input);
+            let line = stop_of(&r, &hooks, output.base);
+            assert!(line.contains(expected) && !line.contains("unrelated_output"), "{line}");
+            assert_eq!(line.contains("source_refusal"), i == 0, "{line}");
+        }
+        assert!(draw_read(reader, false, why, first, Some(image), None).is_none());
+    }
+
+    #[test]
+    fn live_dependency_texture_memory_attributes_retained_buffer_bytes_after_wordbook_cut() {
+        let r = Rig::new(true);
+        let sh = &r.queue.shared;
+        let base = BASE + 0x1000;
+        let range = GuestRange { base, len: 8 };
+        let output = GuestRange { base: base + 0x100, len: 4 };
+        let span = Span { base, lo: 0, hi: 0, first: 0, count: 1 };
+        let why = hole::READ_BEFORE_WRITE;
+
+        let image = at(7, 0x80, 1);
+        let mut delta = Unrun { cmd: image.seq, ..Unrun::default() };
+        delta.note_image(range);
+        sh.book_command(&[span], &[], &delta, r.slot, &r.spine, Some(&image), refusal_census::Command::Draw,
+            first("image_source", base), "skip", true, None);
+        let mut clean = Unrun::default();
+        assert!(!UnrunBook::live_call(&sh.book, &mut clean).covers_memory(range));
+        assert!(clean.live_texture_memory.get().is_none());
+
+        let buffer = at(7, 0x90, 2);
+        let mut delta = Unrun { cmd: buffer.seq, ..Unrun::default() };
+        delta.note(GuestRange { base: base + 4, len: 4 });
+        sh.book_command(&[], &[], &delta, r.slot, &r.spine, Some(&buffer), refusal_census::Command::Dispatch(2),
+            first("buffer_source", base + 4), "skip", true, None);
+        let stamp = sh.words.look(base + 4, 4).refused.unwrap().0;
+        sh.flip();
+        sh.words.cut_written(std::iter::once((base, base + 8)), r.spine.next_rseq());
+
+        let mut adjacent = Unrun::default();
+        assert!(!UnrunBook::live_call(&sh.book, &mut adjacent).covers_memory(GuestRange { base: base + 8, len: 4 }));
+        assert!(adjacent.live_texture_memory.get().is_none());
+        let reader = at(7, 0xa0, 3);
+        let mut delta = Unrun { cmd: reader.seq, ..Unrun::default() };
+        assert!(UnrunBook::live_call(&sh.book, &mut delta).covers_memory(range));
+        delta.note(output);
+        let h = first(why, base).map(|f| First { span: Some(span), ..f });
+        sh.book_command(&[], &[], &delta, r.slot, &r.spine, Some(&reader), refusal_census::Command::Dispatch(3), h, "skip", true, None);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let line = stop_of(&r, &hooks, output.base);
+        assert!(line.contains(&format!("texture_memory_issue={base:#x}+0x8 issue_buffer_overlap=true issue_first_buffer={stamp}(q7 #2) issue_unknown_writer=false issue_ranged_writer=false prepublish_wordbook_overlap=none")), "{line}");
+        assert!(line.contains("root q7 #1 program none image_source"), "{line}");
+    }
+
+    #[test]
+    fn live_dependency_cpu_stop_keeps_the_original_overwritten_image_candidate() {
+        let mut ring = RefusedRing::default();
+        let booked = Span { base: BASE, lo: 1, hi: 2, first: 3, count: 4 };
+        let requested = Span { lo: 0, ..booked };
+        let original = Refused {
+            blocked_store: None,
+            slot: 2,
+            queue: 7,
+            seq: 3,
+            packet: 0x90,
+            program: 0x1234,
+            name: "original_refusal",
+            detail: refusal_census::BookingDetail::default(),
+            id: 0,
+            addr: BASE,
+            flip: 6,
+            writer: None,
+            would: None,
+            ranges: 0,
+            cause: None,
+        };
+        ring.book(None, original, &[booked]);
+        let reader = Refused {
+            slot: 3, queue: 8, seq: 4, name: hole::READ_BEFORE_WRITE,
+            writer: ring.image_link(booked.base, Some(requested)), ..original
+        };
+        ring.book(Some(12), reader, &[]);
+        ring.book(Some(13), Refused {
+            seq: 5, name: refusal::INDIRECT_ARGS_UNRUN_WRITER, writer: Some(Link::Rseq(12)), ..reader
+        }, &[]);
+        let wait = Wait::UnrunWriter { rseq: 13, slot: 3 };
+        let alive = stop_line(0, BASE + 0x100, 4, &wait, &ring, 6);
+        assert!(alive.contains("root unknown (writer_candidate) (after 2 steps)"), "{alive}");
+        assert!(alive.contains("q7 #3 program 0000000000001234 original_refusal"), "{alive}");
+        assert!(!alive.contains("original_image_candidate="), "{alive}");
+
+        ring.book(None, Refused {
+            queue: 9, packet: 0x98, name: "replacement_refusal", ..original
+        }, &[booked]);
+        let lost = stop_line(0, BASE + 0x100, 4, &wait, &ring, 8);
+        assert!(lost.contains("root unknown (writer_overwritten) (after 1 steps)"), "{lost}");
+        assert!(lost.contains(&format!(
+            "writer_evidence=image_overlap_candidate original_image_candidate=booking:1,base:{BASE:#x},queue:7,slot:2,seq:3,packet:0x90,program:0000000000001234,flip:6 end writer_overwritten"
+        )), "{lost}");
+        assert!(!lost.contains("replacement_refusal"), "{lost}");
+        ring.clear_written(&booked);
+        assert_eq!(stop_line(0, BASE + 0x100, 4, &wait, &ring, 8), lost);
+    }
+
+    /// The booking a reader's link named, displaced by a newer booking of the same part, keeps its own chain after the overwritten end:
+    /// the main chain, its end and the root are unchanged. A recorded write over the part keeps nothing, nor does a displaced booking that
+    /// no reader named.
+    #[test]
+    fn live_chain_keeps_a_displaced_linked_booking_as_evidence_after_the_overwritten_end() {
+        let part = Span { base: BASE, lo: 0, hi: 0, first: 0, count: 1 };
+        let writer = Refused { blocked_store: None, slot: 2, queue: 7, seq: 3, packet: 0x90, program: 0x1234, name: "original_refusal",
+            detail: refusal_census::BookingDetail::default(), id: 0, addr: BASE, flip: 6, writer: None, would: None, ranges: 0, cause: None };
+        let replacement = Refused { queue: 9, packet: 0x98, name: "replacement_refusal", ..writer };
+        let stop = |replace: bool| {
+            let mut ring = RefusedRing::default();
+            ring.book(None, writer, &[part]);
+            let reader = Refused { slot: 3, queue: 8, seq: 4, name: hole::READ_BEFORE_WRITE, writer: ring.image_link(part.base, Some(part)), ..writer };
+            ring.book(Some(12), reader, &[]);
+            if replace {
+                ring.book(None, replacement, &[part]);
+            } else {
+                ring.clear_written(&part);
+            }
+            (stop_line(0, BASE, 4, &Wait::UnrunWriter { rseq: 12, slot: 3 }, &ring, 8), ring.retired.len())
+        };
+        let (kept, n) = stop(true);
+        assert_eq!(n, 1);
+        assert!(kept.contains("root unknown (writer_overwritten) (after 0 steps)"), "{kept}");
+        assert!(kept.contains(" end writer_overwritten retired_chain=booking:1 q7 #3 program 0000000000001234 original_refusal"), "{kept}");
+        assert!(kept.ends_with("end root_refusal flip 8") && !kept.contains("replacement_refusal"), "{kept}");
+        let (cleared, n) = stop(false);
+        assert_eq!(n, 0);
+        assert!(cleared.contains("end writer_overwritten flip 8") && !cleared.contains("retired_chain="), "{cleared}");
+        // No reader named the first booking: its replacement keeps nothing.
+        let mut ring = RefusedRing::default();
+        ring.book(None, writer, &[part]);
+        ring.book(None, replacement, &[part]);
+        assert!(ring.retired.is_empty() && ring.linked.is_empty());
+    }
+
+    /// The edge a refused image reader selected is copied at its denial: after a newer booking replaced the writer and `retired` lost its
+    /// copy, the STOP line still names the writer's own refusal, cause, range, both spans and whether the booking covered the read, and
+    /// the root stays unknown (the retired root is named beside it, never in its place). An edge that names another booking, or none,
+    /// adds nothing, and a live (not overwritten) link adds nothing.
+    #[test]
+    fn live_cpu_stop_names_the_denial_edge_of_a_replaced_image_writer_without_the_retired_copy() {
+        let booked = Span { base: BASE, lo: 1, hi: 2, first: 3, count: 4 };
+        let original = Refused { blocked_store: None, slot: 2, queue: 7, seq: 3, packet: 0x90, program: 0x1234, name: "original_refusal",
+            detail: refusal_census::BookingDetail::default(), id: 0, addr: BASE, flip: 6, writer: None,
+            would: Some((BASE + 0x40, BASE + 0x240)), ranges: 2, cause: Some("target_msaa_extent") };
+        let replacement = Refused { queue: 9, packet: 0x98, name: "replacement_refusal", would: None, cause: None, ..original };
+        // `keep`: the booking number stamped on the kept edge's writer (1 is the booking the link names).
+        let stop = |read: Span, keep: Option<u64>, replace: bool, drop_retired: bool| {
+            let mut ring = RefusedRing::default();
+            ring.book(None, original, &[booked]);
+            let mut edge = ring.image_edge(booked.base, Some(read)).unwrap();
+            let reader = Refused { slot: 3, queue: 8, seq: 4, name: hole::READ_BEFORE_WRITE, writer: ring.image_link(booked.base, Some(read)), ..original };
+            ring.book(Some(12), reader, &[]);
+            if let Some(id) = keep {
+                edge.writer.id = id;
+                let reader_id = ring.next_id;
+                ring.keep_edge(reader_id, edge);
+            }
+            if replace {
+                ring.book(None, replacement, &[booked]);
+            }
+            if drop_retired {
+                ring.retired.clear();
+            }
+            stop_line(0, BASE, 4, &Wait::UnrunWriter { rseq: 12, slot: 3 }, &ring, 8)
+        };
+        let partial = Span { lo: 0, ..booked };
+        let line = stop(partial, Some(1), true, true);
+        assert!(line.contains("root unknown (writer_overwritten) (after 0 steps) retired_root=candidate booking:1 q7 #3 program 0000000000001234 original_refusal cause target_msaa_extent (after 0 steps)"), "{line}");
+        assert!(line.contains(" end writer_overwritten retired_chain=booking:1 q7 #3 program 0000000000001234 original_refusal"), "{line}");
+        assert!(line.contains(&format!(
+            " image_edge=reader:2,booking:1,link:partial,base:{BASE:#x},booked:levels:1-2,layers:3+4,read:levels:0-2,layers:3+4,writer:q7 #3 program 0000000000001234 original_refusal cause target_msaa_extent would {:#x}+0x200 x2 addr {BASE:#x} flip 6",
+            BASE + 0x40,
+        )), "{line}");
+        assert!(!line.contains("replacement_refusal"), "{line}");
+        // A booking that covered the whole read says so.
+        let line = stop(booked, Some(1), true, true);
+        assert!(line.contains(" retired_root=covering_at_denial booking:1 q7 #3"), "{line}");
+        assert!(line.contains(",link:covering,") && line.contains(",read:levels:1-2,layers:3+4,"), "{line}");
+        // No edge, or one that names another booking: nothing is said and nothing is guessed.
+        for keep in [None, Some(99)] {
+            let line = stop(partial, keep, true, true);
+            assert!(line.contains("root unknown (writer_overwritten) (after 0 steps) chain "), "{line}");
+            assert!(!line.contains("image_edge=") && !line.contains("retired_root=") && !line.contains("retired_chain="), "{line}");
+        }
+        // The booking still in the book of surfaces is a candidate chain: no edge text.
+        let line = stop(partial, Some(1), false, false);
+        assert!(line.contains("root unknown (writer_candidate) (after 1 steps) chain "), "{line}");
+        assert!(!line.contains("image_edge=") && !line.contains("retired_root="), "{line}");
+    }
+
+    #[test]
+    fn live_image_edges_are_bounded_and_keep_the_newest_readers() {
+        let mut ring = RefusedRing::default();
+        let writer = Refused { blocked_store: None, slot: 0, queue: 7, seq: 1, packet: 0, program: 0, name: "w", detail: refusal_census::BookingDetail::default(),
+            id: 1, addr: BASE, flip: 0, writer: None, would: None, ranges: 0, cause: None };
+        let edge = ImageEdge { writer, booked: Span::whole(BASE), read: None, covers: false };
+        for id in 1..=(EDGES_CAP as u64 + 1) {
+            ring.keep_edge(id, edge);
+        }
+        assert_eq!(ring.edges.len(), EDGES_CAP);
+        assert!(!ring.edges.contains_key(&1) && ring.edges.contains_key(&(EDGES_CAP as u64 + 1)));
+    }
+
+    /// A newer booking that only meets the read becomes the candidate link, and the older booking that covers all of the read would be lost
+    /// behind it. The denial keeps that first covering producer apart, with its byte range, booking number and the book's generation, and
+    /// its own chain, beside the candidate and for either end (a candidate still booked, or one a newer booking overwrote). Nothing is kept
+    /// for a read without a span, a selection that covers the read itself, a read nothing covers, a covering booking a recorded write
+    /// already ended, a cover that names another candidate, or a cover never kept; the cap keeps the newest readers.
+    #[test]
+    fn live_cpu_stop_keeps_the_first_covering_producer_beside_a_newer_partial_candidate() {
+        let full = Span { base: BASE, lo: 0, hi: 2, first: 0, count: 4 };
+        let part = Span { base: BASE, lo: 0, hi: 0, first: 0, count: 1 };
+        let covering = Refused { blocked_store: None, slot: 2, queue: 7, seq: 3, packet: 0x90, program: 0x1234, name: "covering_refusal",
+            detail: refusal_census::BookingDetail::default(), id: 0, addr: BASE, flip: 6, writer: None,
+            would: Some((BASE + 0x40, BASE + 0x240)), ranges: 2, cause: Some("target_msaa_extent") };
+        let partial = Refused { queue: 9, seq: 5, packet: 0x98, name: "partial_refusal", would: None, cause: None, ..covering };
+        let replacement = Refused { queue: 10, packet: 0x99, name: "replacement_refusal", ..partial };
+        // `cover_first`: the covering booking is made (booking 1) before the partial one. `selected`: the booking number the kept cover
+        // claims to be the candidate of (the partial booking is 2 when the covering one exists).
+        let stop = |read: Option<Span>, cover_first: bool, replace: bool, keep: bool, selected: Option<u64>| {
+            let mut ring = RefusedRing::default();
+            if cover_first {
+                ring.book(None, covering, &[full]);
+            }
+            ring.book(None, partial, &[part]);
+            let cover = ring.image_cover(BASE, read);
+            let reader = Refused { slot: 3, queue: 8, seq: 4, name: hole::READ_BEFORE_WRITE, writer: ring.image_link(BASE, read), ..covering };
+            ring.book(Some(12), reader, &[]);
+            if let (true, Some(mut c)) = (keep, cover) {
+                c.selected = selected.unwrap_or(c.selected);
+                let reader_id = ring.next_id;
+                ring.keep_cover(reader_id, c);
+            }
+            if replace {
+                ring.book(None, replacement, &[part]);
+            }
+            (stop_line(0, BASE, 4, &Wait::UnrunWriter { rseq: 12, slot: 3 }, &ring, 8), cover.is_some())
+        };
+        let cover_text = format!(
+            " image_cover=reader:3,booking:1,generation:2,selected:2,link:covering,base:{BASE:#x},booked:levels:0-2,layers:0+4,read:levels:0-2,layers:0+4,writer:q7 #3 program 0000000000001234 covering_refusal cause target_msaa_extent would {:#x}+0x200 x2 addr {BASE:#x} flip 6",
+            BASE + 0x40,
+        );
+        for replace in [false, true] {
+            let (line, found) = stop(Some(full), true, replace, true, None);
+            assert!(found, "{line}");
+            assert!(line.contains(&cover_text), "{replace}: {line}");
+            assert!(line.contains(" cover_chain=booking:1 q7 #3 program 0000000000001234 covering_refusal"), "{replace}: {line}");
+            // The candidate stays what the link selected: the newer partial booking, still unknown at its root.
+            assert!(line.contains(if replace { "root unknown (writer_overwritten)" } else { "root unknown (writer_candidate)" }), "{replace}: {line}");
+            assert!(line.contains("partial_refusal") && !line.contains("root q7 #3"), "{replace}: {line}");
+        }
+        // The kept cover is a copy: a recorded write that ends the covering booking afterwards leaves it.
+        let mut ring = RefusedRing::default();
+        ring.book(None, covering, &[full]);
+        ring.book(None, partial, &[part]);
+        let kept = ring.image_cover(BASE, Some(full)).unwrap();
+        assert_eq!((kept.writer.id, kept.selected, kept.at, kept.writer.would), (1, 2, 2, covering.would));
+        ring.clear_written(&full);
+        assert!(ring.img.is_empty() && kept.writer.id == 1);
+        assert!(ring.image_cover(BASE, Some(full)).is_none(), "an ended booking is no longer a cover");
+        // Negative controls: the read named no span, nothing covers it, the selection covers it itself, the cover was not kept, or it
+        // names another candidate.
+        for (read, cover_first, keep, selected) in [
+            (None, true, true, None),
+            (Some(full), false, true, None),
+            (Some(part), true, true, None),
+            (Some(full), true, false, None),
+            (Some(full), true, true, Some(99)),
+        ] {
+            let (line, _) = stop(read, cover_first, true, keep, selected);
+            assert!(!line.contains("image_cover=") && !line.contains("cover_chain="), "{read:?} {cover_first} {keep} {selected:?}: {line}");
+        }
+        assert!(stop(None, true, false, true, None).1 == false && stop(Some(full), false, false, true, None).1 == false && stop(Some(part), true, false, true, None).1 == false);
+    }
+
+    #[test]
+    fn live_covering_producers_are_bounded_and_keep_the_newest_readers() {
+        let mut ring = RefusedRing::default();
+        let writer = Refused { blocked_store: None, slot: 0, queue: 7, seq: 1, packet: 0, program: 0, name: "w", detail: refusal_census::BookingDetail::default(),
+            id: 1, addr: BASE, flip: 0, writer: None, would: None, ranges: 0, cause: None };
+        let cover = CoverKeep { writer, booked: Span::whole(BASE), read: Span::whole(BASE), selected: 2, at: 2 };
+        for id in 1..=(COVERS_CAP as u64 + 1) {
+            ring.keep_cover(id, cover);
+        }
+        assert_eq!(ring.covers.len(), COVERS_CAP);
+        assert!(!ring.covers.contains_key(&1) && ring.covers.contains_key(&(COVERS_CAP as u64 + 1)));
+    }
+
+    #[test]
+    fn live_dependency_draw_indirect_uses_the_checked_range_and_stamp() {
+        let r = Rig::new(true);
+        let sh = &r.queue.shared;
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let args = GuestRange { base: BASE + 0x2000, len: 0x20 };
+        let cpu = BASE + 0x3000;
+        let reader = at(7, 0x100, 5);
+        let why = refusal::INDIRECT_ARGS_UNRUN_WRITER;
+        let reader_hole = first(why, reader.packet);
+        call(&r, r.slot, Some(&at(8, 0x88, 3)), first("actual_argument_writer", 0x88), "skip", true, &[],
+            &[GuestRange { base: args.base + args.len - 4, len: 4 }]);
+        let mut delta = Unrun { cmd: reader.seq, ..Unrun::default() };
+        assert!(UnrunBook::live_call(&sh.book, &mut delta).covers(args));
+        delta.note(GuestRange { base: cpu, len: 4 });
+        let input = draw_read(reader, true, why, reader_hole, None, Some((why, args)));
+        sh.book_command(&[], &[], &delta, r.slot, &r.spine, Some(&reader), refusal_census::Command::Draw, reader_hole, why, true, input);
+        let line = stop_of(&r, &hooks, cpu);
+        assert!(line.contains("root q8 #3 program none actual_argument_writer") && line.contains("+0x20 known=true"), "{line}");
+        assert!(draw_read(reader, true, why, reader_hole, None, Some(("different_check", args))).is_none());
     }
 
     /// The book of writers keeps the levels and layers a writer was booked for: a reader that names a level is linked to the writer of that
     /// level, not to a later refusal of another level of the same surface; a recorded write that covers a booking ends it.
     #[test]
     fn live_chain_the_book_of_writers_carries_levels_and_layers_and_a_recorded_write_clears_its_link() {
-        let rf = |id: u64| Refused { slot: 0, queue: 7, seq: id, packet: id, program: 0, name: name::LIVE_DRAW_NOT_RUN, detail: None, id, addr: 0x1000, flip: 1, writer: None, would: None, ranges: 0, cause: None };
+        let rf = |id: u64| Refused { blocked_store: None, slot: 0, queue: 7, seq: id, packet: id, program: 0, name: name::LIVE_DRAW_NOT_RUN, detail: refusal_census::BookingDetail::default(), id, addr: 0x1000, flip: 1, writer: None, would: None, ranges: 0, cause: None };
         let mut ring = RefusedRing::default();
         let part = |lo: u32, hi: u32, first: u32, count: u32| Span { base: 0x7000, lo, hi, first, count };
-        let lvl = |l: u32| Span { base: 0x7000, lo: l, hi: l, first: 0, count: u32::MAX };
+        let lvl = |l: u32| Span { base: 0x7000, lo: l, hi: l, first: 0, count: 1 };
         ring.book(None, rf(0), &[part(0, 0, 0, 1)]); // booking 1: level 0, layer 0
         ring.book(None, rf(0), &[part(2, 2, 0, 1)]); // booking 2: level 2, layer 0
-        let link = |l: Option<u32>| ring.image_link(0x7000, 0x7000, l.map(|l| Span { base: 0x7000, lo: l, hi: l, first: 0, count: u32::MAX }));
+        let link = |l: Option<u32>| ring.image_link(0x7000, l.map(|l| Span { base: 0x7000, lo: l, hi: l, first: 0, count: 1 }));
         assert_eq!(link(Some(0)), Some(Link::Image { base: 0x7000, id: 1 }), "level 0 names the first writer, not the later refusal of level 2");
         assert_eq!(link(Some(2)), Some(Link::Image { base: 0x7000, id: 2 }));
         assert_eq!(link(Some(1)), None, "no booking holds level 1");
-        assert_eq!(link(None), Some(Link::Image { base: 0x7000, id: 2 }), "a reader that names no level gets the newest booking");
+        assert!(matches!(link(None), Some(Link::ImageOverlapCandidate(ImageOverlapCandidate { base: 0x7000, id: 2, .. }))), "a reader that names no level gets the newest booking");
         // A recorded write over level 0, layer 0 ends booking 1 and nothing else; one over level 2 of layer 1 covers neither.
         ring.clear_written(&part(2, 2, 1, 1));
-        assert_eq!(ring.image_link(0x7000, 0x7000, Some(lvl(2))), Some(Link::Image { base: 0x7000, id: 2 }));
+        assert_eq!(ring.image_link(0x7000, Some(lvl(2))), Some(Link::Image { base: 0x7000, id: 2 }));
         ring.clear_written(&part(0, 1, 0, 2));
-        assert_eq!(ring.image_link(0x7000, 0x7000, Some(lvl(0))), None, "booking 1 is cleared");
-        assert_eq!(ring.image_link(0x7000, 0x7000, Some(lvl(2))), Some(Link::Image { base: 0x7000, id: 2 }), "booking 2 stays: its level was not written");
+        assert_eq!(ring.image_link(0x7000, Some(lvl(0))), None, "booking 1 is cleared");
+        assert_eq!(ring.image_link(0x7000, Some(lvl(2))), Some(Link::Image { base: 0x7000, id: 2 }), "booking 2 stays: its level was not written");
         ring.clear_written(&Span::whole(0x7000));
-        assert_eq!(ring.image_link(0x7000, 0x7000, None), None);
+        assert_eq!(ring.image_link(0x7000, None), None);
         assert!(ring.img.is_empty());
     }
 
@@ -5818,19 +10345,19 @@ mod tests {
     /// only a level), and a recorded write clears only the part it covers: the rest of the booking still links.
     #[test]
     fn live_chain_a_reader_span_matches_layers_and_a_partial_write_clears_only_its_part() {
-        let rf = |id: u64| Refused { slot: 0, queue: 7, seq: id, packet: id, program: 0, name: name::LIVE_DRAW_NOT_RUN, detail: None, id, addr: 0x1000, flip: 1, writer: None, would: None, ranges: 0, cause: None };
+        let rf = |id: u64| Refused { blocked_store: None, slot: 0, queue: 7, seq: id, packet: id, program: 0, name: name::LIVE_DRAW_NOT_RUN, detail: refusal_census::BookingDetail::default(), id, addr: 0x1000, flip: 1, writer: None, would: None, ranges: 0, cause: None };
         let part = |lo: u32, hi: u32, first: u32, count: u32| Span { base: 0x7000, lo, hi, first, count };
         let mut ring = RefusedRing::default();
         ring.book(None, rf(0), &[part(0, 1, 0, 2)]); // booking 1: levels 0..1, layers 0 and 1
         ring.book(None, rf(0), &[part(0, 1, 2, 1)]); // booking 2: levels 0..1, layer 2
-        let read = |lo, hi, first, count| ring.image_link(0x7000, 0x7000, Some(part(lo, hi, first, count)));
+        let read = |lo, hi, first, count| ring.image_link(0x7000, Some(part(lo, hi, first, count)));
         assert_eq!(read(0, 0, 1, 1), Some(Link::Image { base: 0x7000, id: 1 }), "layer 1 is booking 1's, not the newer one's");
         assert_eq!(read(1, 1, 2, 1), Some(Link::Image { base: 0x7000, id: 2 }));
-        assert_eq!(read(0, 1, 0, 3), Some(Link::Image { base: 0x7000, id: 2 }), "a read of every layer meets both: the newest");
+        assert!(matches!(read(0, 1, 0, 3), Some(Link::ImageOverlapCandidate(ImageOverlapCandidate { base: 0x7000, id: 2, .. }))), "a read of every layer meets both: the newest");
         assert_eq!(read(2, 3, 0, 3), None, "no booking holds levels 2..3");
         // A recorded write over level 0 of layer 1 only: booking 1 keeps level 1 of layer 1 and every level of layer 0.
         ring.clear_written(&part(0, 0, 1, 1));
-        let read = |lo, hi, first, count| ring.image_link(0x7000, 0x7000, Some(part(lo, hi, first, count)));
+        let read = |lo, hi, first, count| ring.image_link(0x7000, Some(part(lo, hi, first, count)));
         assert_eq!(read(0, 0, 1, 1), None, "the written part no longer links");
         assert_eq!(read(1, 1, 1, 1), Some(Link::Image { base: 0x7000, id: 1 }));
         assert_eq!(read(0, 0, 0, 1), Some(Link::Image { base: 0x7000, id: 1 }));
@@ -5843,6 +10370,195 @@ mod tests {
         let n = ring.img.get(&0x7000).map_or(0, Vec::len);
         assert!(n <= IMG_SPANS, "{n}");
         assert!(ring.img_dropped > 0);
+    }
+
+    #[test]
+    fn live_chain_unknown_count_is_not_a_command_and_args_cover_all_three_words() {
+        let r = Rig::new(true);
+        let sh = &r.queue.shared;
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let (word, args, cpu) = (BASE + 0x1000, BASE + 0x2000, BASE + 0x3000);
+        // Same slot, command 38. This is the descriptor writer, not the cause of a count of 38.
+        call(&r, r.slot, Some(&at(64, 0x10, 38)), first("descriptor_writer", 0x10), "skip", true,
+            &[], &[GuestRange { base: word, len: 4 }]);
+        for seq in 100..138 {
+            let mut d = Unrun { cmd: seq, ..Unrun::default() };
+            d.raise("unknown_extent");
+            sh.book_command(&[], &[], &d, r.slot, &r.spine, Some(&at(64, 0x20, seq)), refusal_census::Command::Draw,
+                first("unknown_extent", 0x20), "skip", true, None);
+        }
+        let mut d = Unrun { cmd: 200, ..Unrun::default() };
+        let count = UnrunBook::live_call(&sh.book, &mut d).refusal_count(false);
+        assert_eq!(count, 38);
+        d.note(GuestRange { base: args + 8, len: 4 });
+        let read = First { name: refusal::UNRUN_WRITER_READ, detail: Some(count), addr: 0x30, surface: 0x30, span: None };
+        sh.book_command(&[], &[], &d, r.slot, &r.spine, Some(&at(64, 0x30, 200)), refusal_census::Command::Dispatch(1), Some(read), "skip", true, None);
+        let mut d = Unrun { cmd: 201, ..Unrun::default() };
+        let mut book = UnrunBook::live_call(&sh.book, &mut d);
+        let count = book.refusal_count(true);
+        book.blocked_store_word(word);
+        d.raise(refusal::UNRUN_WRITER_READ);
+        let indirect = First { name: refusal::INDIRECT_ARGS_UNRUN_WRITER, detail: Some(count), addr: args, surface: args, span: None };
+        sh.book_command(&[], &[], &d, r.slot, &r.spine, Some(&at(64, 0x40, 201)), refusal_census::Command::Dispatch(2), Some(indirect), "skip", true, None);
+        let wait = hooks.wait_for_writers(cpu, 4);
+        assert!(matches!(wait, Wait::UnknownWriter { .. }));
+        let line = stop_line(0, cpu, 4, &wait, &sh.ring.lock(), 1);
+        assert!(line.contains("root q64 #100 program none unknown_extent (after 2 steps)"), "{line}");
+        assert!(line.contains("prepublish_refused=q64 #38"), "{line}");
+        assert!(line.contains("first_unknown_rseq=Some("), "{line}");
+        assert!(sh.flip());
+        assert_eq!(hooks.wait_for_writers(cpu, 4), Wait::NoWriter);
+        assert!(matches!(hooks.wait_for_writers(args + 8, 4), Wait::UnrunWriter { .. }));
+    }
+
+    #[test]
+    fn live_chain_issue_range_survives_a_flip_a_cut_and_a_later_writer() {
+        let r = Rig::new(true);
+        let sh = &r.queue.shared;
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let (a, w) = (BASE + 0x2000, BASE + 0x1000);
+        let input = GuestRange { base: a, len: 0x40 };
+        // First overlap is away from the first word. Its stamp must remain
+        // available even after the current-flip entries and WordBook are gone.
+        call(&r, r.slot, Some(&at(7, 0x10, 9)), first("earlier", 0x10), "skip", true, &[],
+            &[GuestRange { base: a + 0x30, len: 4 }]);
+        sh.flip();
+        sh.words.cut_written([(a, a + 0x40)].into_iter(), u64::MAX);
+        assert_eq!(sh.words.look(a, 0x40).refused, None);
+        let mut d = Unrun { cmd: 12, ..Unrun::default() };
+        let b = UnrunBook::live_call(&sh.book, &mut d);
+        assert!(!b.covers(GuestRange { base: a, len: 4 }));
+        assert!(b.covers(input));
+        assert_eq!(b.writer(input), None);
+        call(&r, r.slot, Some(&at(8, 0x20, 11)), first("later", 0x20), "skip", true, &[], &[input]);
+        d.note(GuestRange { base: w, len: 0x40 });
+        sh.book_command(&[], &[], &d, r.slot, &r.spine, Some(&at(7, 0x30, 12)), refusal_census::Command::Dispatch(1),
+            first(refusal::UNRUN_WRITER_READ, a), "skip", true, None);
+        let line = stop_of(&r, &hooks, w);
+        assert!(line.contains("root q7 #9 program none earlier (after 1 steps)"), "{line}");
+        assert!(line.contains(&format!("read={a:#x}+0x40 known=true")), "{line}");
+        assert!(line.contains("(q8 #11)"), "{line}");
+    }
+
+    /// Two refused writers of a read's bytes, both published before the flip the read is issued after: the chain follows the first range
+    /// stamp, and the word book's owners before the reader's publication say whether that writer still owns a byte. All bytes re-noted
+    /// by the later writer: `overwritten`; part kept: `owns`; no later writer: no receipt.
+    #[test]
+    fn live_chain_prepublication_owners_name_an_overwritten_first_writer_and_keep_a_surviving_one() {
+        let line_for = |later: Option<GuestRange>| {
+            let r = Rig::new(true);
+            let sh = &r.queue.shared;
+            let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+            let (a, w) = (BASE + 0x2000, BASE + 0x1000);
+            let input = GuestRange { base: a, len: 0x10 };
+            call(&r, r.slot, Some(&at(7, 0x10, 9)), first("earlier", 0x10), "skip", true, &[], &[input]);
+            if let Some(later) = later {
+                call(&r, r.slot, Some(&at(8, 0x20, 11)), first("later", 0x20), "skip", true, &[], &[later]);
+            }
+            sh.flip();
+            let mut d = Unrun { cmd: 12, ..Unrun::default() };
+            assert!(UnrunBook::live_call(&sh.book, &mut d).covers(input));
+            d.note(GuestRange { base: w, len: 0x40 });
+            sh.book_command(&[], &[], &d, r.slot, &r.spine, Some(&at(7, 0x30, 12)), refusal_census::Command::Dispatch(1),
+                first(refusal::UNRUN_WRITER_READ, a), "skip", true, None);
+            stop_of(&r, &hooks, w)
+        };
+        let a = BASE + 0x2000;
+        let line = line_for(Some(GuestRange { base: a, len: 0x10 }));
+        assert!(line.contains("root q7 #9 program none earlier (after 1 steps)"), "{line}");
+        assert!(line.contains(&format!("prepublish_owners={a:#x}+0x10:")), "{line}");
+        assert!(line.contains("(q8 #11) owners_more=0 owned_scan=0x10/0x10/0x10 followed_prepublish=overwritten book_overflow=false book_changed=false"), "{line}");
+        let line = line_for(Some(GuestRange { base: a + 8, len: 8 }));
+        assert!(line.contains("root q7 #9 program none earlier (after 1 steps)"), "{line}");
+        assert!(line.contains(&format!("(q7 #9),{:#x}+0x8:", a + 8)), "{line}");
+        assert!(line.contains("(q8 #11) owners_more=0 owned_scan=0x10/0x10/0x10 followed_prepublish=owns"), "{line}");
+        let line = line_for(None);
+        assert!(line.contains("root q7 #9 program none earlier (after 1 steps)"), "{line}");
+        assert!(!line.contains("prepublish_owners="), "{line}");
+    }
+
+    /// The owner scan at the word book: one note across word looks of an unaligned read is one segment, cut bytes are no one's, a fifth
+    /// segment is counted past the four kept, and a read longer than the scan is never called overwritten.
+    #[test]
+    fn read_owners_scan_merges_words_names_cut_bytes_and_keeps_an_unscanned_tail_unproven() {
+        use super::super::wordbook::WordBook;
+        let read = GuestRange { base: BASE + 2, len: 0x10 };
+        let book = |later: &[(u64, u64, u64)], cut: Option<(u64, u64)>| {
+            let words = WordBook::default();
+            words.note(BASE, BASE + 0x20, 5, 0);
+            for &(s, e, rs) in later {
+                words.note(s, e, rs, 1);
+            }
+            if let Some(c) = cut {
+                words.cut_written([c].into_iter(), u64::MAX);
+            }
+            words
+        };
+        let o = ReadOwners::scan(&book(&[(BASE + 2, BASE + 0x12, 9)], None), read, Some(5));
+        assert_eq!((o.segs, o.owned, o.scanned, o.followed_state()), ([Some((BASE + 2, BASE + 0x12, 9)), None, None, None], 0x10, 0x10, "overwritten"));
+        let o = ReadOwners::scan(&book(&[(BASE + 8, BASE + 0xc, 9)], None), read, Some(5));
+        assert_eq!(o.segs, [Some((BASE + 2, BASE + 8, 5)), Some((BASE + 8, BASE + 0xc, 9)), Some((BASE + 0xc, BASE + 0x12, 5)), None]);
+        assert_eq!(o.followed_state(), "owns");
+        let o = ReadOwners::scan(&book(&[], Some((BASE, BASE + 0x20))), read, Some(5));
+        assert_eq!((o.owned, o.followed_state()), (0, "cut"));
+        let o = ReadOwners::scan(&book(&[(BASE + 2, BASE + 0x12, 9)], Some((BASE + 0xa, BASE + 0x12))), read, Some(5));
+        assert_eq!((o.owned, o.followed_state()), (8, "overwritten_or_cut"));
+        let five: Vec<(u64, u64, u64)> = (0..5).map(|k| (BASE + 2 + 4 * k, BASE + 6 + 4 * k, 10 + k)).collect();
+        let o = ReadOwners::scan(&book(&five, None), GuestRange { base: BASE + 2, len: 0x14 }, Some(5));
+        assert_eq!((o.segs.iter().flatten().count(), o.more, o.followed_state()), (4, 1, "overwritten"));
+        let o = ReadOwners::scan(&book(&[(BASE, BASE + 0x100, 9)], None), GuestRange { base: BASE, len: 0x100 }, Some(5));
+        assert_eq!((o.scanned, o.owned, o.followed_state()), (OWNER_SCAN, OWNER_SCAN, "unproven"));
+        assert_eq!(ReadOwners::scan(&book(&[], None), read, None).followed_state(), "unproven");
+    }
+
+    #[test]
+    fn live_chain_issue_indirect_distinguishes_three_writers() {
+        let r = Rig::new(true);
+        let sh = &r.queue.shared;
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let (a, w) = (BASE + 0x2000, BASE + 0x1000);
+        let args = GuestRange { base: a, len: 12 };
+        for (queue, seq, base) in [(7, 20, a), (8, 9, a + 8), (7, 21, a)] {
+            call(&r, r.slot, Some(&at(queue, 0x10, seq)), first("arg_writer", 0x10), "skip", true,
+                &[], &[GuestRange { base, len: 4 }]);
+        }
+        let mut d = Unrun { cmd: 22, ..Unrun::default() };
+        let mut b = UnrunBook::live_call(&sh.book, &mut d);
+        assert!(b.covers(args));
+        let count = b.refusal_count(true);
+        assert_eq!(count, 0);
+        d.note(GuestRange { base: w, len: 0x40 });
+        let f = First { name: refusal::INDIRECT_ARGS_UNRUN_WRITER, detail: Some(count), addr: a, surface: a, span: None };
+        sh.book_command(&[], &[], &d, r.slot, &r.spine, Some(&at(7, 0x30, 22)), refusal_census::Command::Dispatch(1), Some(f), "skip", true, None);
+        let line = stop_of(&r, &hooks, w);
+        assert!(line.contains("root q8 #9 program none arg_writer (after 1 steps)"), "{line}");
+        assert!(line.contains("(q7 #20) issue_min_cmd="), "{line}");
+        assert!(line.contains("(q8 #9) issue_unknown=none prepublish_latest="), "{line}");
+        assert!(line.contains("(q7 #21)"), "{line}");
+    }
+
+    #[test]
+    fn live_chain_issue_descriptor_unknown_is_captured_before_flip() {
+        let r = Rig::new(true);
+        let sh = &r.queue.shared;
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let input = GuestRange { base: BASE + 0x2000, len: 4 };
+        let w = BASE + 0x1000;
+        let mut d = Unrun { cmd: 9, ..Unrun::default() };
+        d.raise("unknown_extent");
+        sh.book_command(&[], &[], &d, r.slot, &r.spine, Some(&at(7, 0x10, 9)), refusal_census::Command::Draw,
+            first("unknown_extent", 0x10), "skip", true, None);
+        let mut d = Unrun { cmd: 12, ..Unrun::default() };
+        let b = UnrunBook::live_call(&sh.book, &mut d);
+        assert!(!b.book().unwrap().covers_known(input));
+        assert!(b.covers(input));
+        assert!(sh.flip());
+        d.note(GuestRange { base: w, len: 0x40 });
+        sh.book_command(&[], &[], &d, r.slot, &r.spine, Some(&at(7, 0x30, 12)), refusal_census::Command::Dispatch(1),
+            first(refusal::UNRUN_WRITER_READ, input.base), "skip", true, None);
+        let line = stop_of(&r, &hooks, w);
+        assert!(line.contains("root q7 #9 program none unknown_extent (after 1 steps)"), "{line}");
+        assert!(line.contains("known=false first_range=none issue_min_cmd=none issue_unknown="), "{line}");
     }
 
     #[test]
@@ -5862,7 +10578,7 @@ mod tests {
 
     #[test]
     fn live_chain_ends_are_named_for_an_evicted_writer_an_overwritten_one_a_cycle_a_long_chain_and_an_empty_ring() {
-        let rf = |n: &'static str, id: u64, writer: Option<Link>| Refused { slot: 0, queue: 7, seq: id, packet: id, program: 0, name: n, detail: None, id, addr: 0x1000, flip: 1, writer, would: None, ranges: 0, cause: None };
+        let rf = |n: &'static str, id: u64, writer: Option<Link>| Refused { blocked_store: None, slot: 0, queue: 7, seq: id, packet: id, program: 0, name: n, detail: refusal_census::BookingDetail::default(), id, addr: 0x1000, flip: 1, writer, would: None, ranges: 0, cause: None };
         let mut ring = RefusedRing::default();
         // A writer that left the ring.
         assert_eq!(ring.walk(&rf(hole::READ_BEFORE_WRITE, 1, Some(Link::Rseq(999)))).end, End::Evicted);
@@ -5889,9 +10605,155 @@ mod tests {
         // The ring forgets the oldest entry past its cap, with its index entry.
         let mut small = RefusedRing::default();
         for k in 0..(RING_CAP as u64 + 3) {
-            small.put(k, rf(name::LIVE_DRAW_NOT_RUN, k + 1, None));
+            small.put_for_probe(k, rf(name::LIVE_DRAW_NOT_RUN, k + 1, None), false);
         }
         assert_eq!((small.get(0).is_none(), small.get(RING_CAP as u64 + 2).is_some(), small.sizes().0), (true, true, RING_CAP));
+    }
+
+    #[test]
+    fn live_chain_probe_retains_the_first_range_past_normal_eviction() {
+        use super::super::issue::seam::LiveRead;
+        let seen = LiveRead { range: GuestRange { base: BASE, len: 4 }, first: Some(1), detail_stamp: None, unknown: None, known: true };
+        let first = Refused { blocked_store: None, slot: 0, queue: 7, seq: 1, packet: 1, program: 0, name: "earlier", detail: refusal_census::BookingDetail::default(),
+            id: 1, addr: BASE, flip: 1, writer: None, would: Some((BASE, BASE + 4)), ranges: 1, cause: None };
+        let latest = RING_CAP as u64 + 1;
+        let reader = Refused { id: latest + 1, seq: latest + 1, name: refusal::UNRUN_WRITER_READ, flip: 2,
+            writer: Some(Link::Read { seen, latest: Some(latest) }), ..first };
+        let mut ring = RefusedRing::default();
+        ring.put_for_probe(1, first, true);
+        for id in 2..=latest {
+            ring.put_for_probe(id, Refused { id, seq: id, name: "later", ..first }, true);
+        }
+        ring.put_for_probe(latest + 1, reader, true);
+        let line = stop_line(0, BASE, 4, &Wait::UnknownWriter { rseq: latest + 1, slot: 0 }, &ring, 2);
+        assert!(line.contains("root q7 #1 program none earlier (after 1 steps)"), "{line}");
+        assert!(line.contains(&format!("prepublish_latest={latest}(q7 #{latest})")), "{line}");
+        assert!(line.contains("end root_refusal"), "{line}");
+    }
+
+    /// The newest refused stamp before publication (`prepublish_latest`) can be another command than the one the main chain follows: its own
+    /// bounded chain is appended after the main one, only then, and the main chain and root stay as they were.
+    #[test]
+    fn live_chain_latest_stamp_gets_its_own_chain_only_when_it_is_another_command() {
+        use super::super::issue::seam::LiveRead;
+        let first = Refused { blocked_store: None, slot: 0, queue: 7, seq: 1, packet: 1, program: 0, name: "first_refusal", detail: refusal_census::BookingDetail::default(),
+            id: 1, addr: BASE, flip: 1, writer: None, would: Some((BASE, BASE + 4)), ranges: 1, cause: None };
+        let later = Refused { id: 2, seq: 2, packet: 2, queue: 8, name: "latest_refusal", flip: 3, ..first };
+        let line_for = |latest: Option<u64>, other: Refused| {
+            let seen = LiveRead { range: GuestRange { base: BASE, len: 4 }, first: Some(1), detail_stamp: None, unknown: None, known: true };
+            let reader = Refused { id: 3, seq: 3, packet: 3, queue: 9, name: refusal::UNRUN_WRITER_READ, flip: 4, writer: Some(Link::Read { seen, latest }), ..first };
+            let mut ring = RefusedRing::default();
+            ring.put_for_probe(1, first, false);
+            ring.put_for_probe(2, other, false);
+            ring.put_for_probe(3, reader, false);
+            stop_line(0, BASE, 4, &Wait::UnknownWriter { rseq: 3, slot: 0 }, &ring, 4)
+        };
+        // Two earlier refusals: the main chain still ends at the first range's refusal, the later stamp's chain follows it.
+        let line = line_for(Some(2), later);
+        assert!(line.contains("root q7 #1 program none first_refusal (after 1 steps)"), "{line}");
+        let alt = format!(" end root_refusal latest_chain=2 q8 #2 program none latest_refusal addr {BASE:#x} flip 3 would {BASE:#x}+0x4 x1 end root_refusal flip 4");
+        assert!(line.contains(&alt), "{line}");
+        assert_eq!(line.matches(" latest_chain=").count(), 1, "{line}");
+        // Controls: the same command as the followed writer, an evicted stamp and no stamp add nothing.
+        for latest in [Some(1), Some(99), None] {
+            let line = line_for(latest, later);
+            assert!(!line.contains("latest_chain="), "{line}");
+            assert!(line.contains("first_refusal") && line.contains("end root_refusal flip 4"), "{line}");
+        }
+        // A later stamp whose own chain ends unbooked keeps the tail readable: the address moves ahead of `end <name>`.
+        let unbooked = Refused { name: hole::READ_BEFORE_WRITE, writer: Some(Link::Unbooked { addr: 0x1234 }), ..later };
+        let line = line_for(Some(2), unbooked);
+        assert!(line.contains(" latest_chain=2 q8 #2 program none "), "{line}");
+        assert!(line.contains(" latest_end_detail 0x1234 end writer_unbooked flip 4"), "{line}");
+    }
+
+    /// Production-shaped: two refused writers of a read's bytes, a flip that clears the issue-time log, and a cut that empties the word
+    /// book, so neither `source_stamp` nor `prepublish_latest` can name the later writer. The issue-time receipt still does: it prints
+    /// beside the main chain, which keeps the earliest writer, and a chain of its own follows only when that one publication owns every byte.
+    #[test]
+    fn live_chain_issue_latest_names_the_newest_whole_writer_across_a_flip_and_keeps_the_earliest() {
+        let (a, w) = (BASE + 0x2000, BASE + 0x1000);
+        let input = GuestRange { base: a, len: 0x10 };
+        let line_for = |later: Option<GuestRange>| {
+            let r = Rig::new(true);
+            let sh = &r.queue.shared;
+            let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+            call(&r, r.slot, Some(&at(7, 0x10, 9)), first("earlier", 0x10), "skip", true, &[], &[input]);
+            if let Some(later) = later {
+                call(&r, r.slot, Some(&at(8, 0x20, 11)), first("later", 0x20), "skip", true, &[], &[later]);
+            }
+            sh.flip();
+            sh.words.cut_written([(a, a + 0x40)].into_iter(), u64::MAX);
+            assert_eq!(sh.words.look(a, 0x40).refused, None);
+            let mut d = Unrun { cmd: 12, ..Unrun::default() };
+            assert!(UnrunBook::live_call(&sh.book, &mut d).covers(input), "the read stays blocked");
+            d.note(GuestRange { base: w, len: 0x40 });
+            sh.book_command(&[], &[], &d, r.slot, &r.spine, Some(&at(7, 0x30, 12)), refusal_census::Command::Dispatch(1),
+                first(refusal::UNRUN_WRITER_READ, a), "skip", true, None);
+            stop_of(&r, &hooks, w)
+        };
+        // The later writer owns every byte: the receipt and its chain, the earliest writer still the root.
+        let line = line_for(Some(input));
+        assert!(line.contains("root q7 #9 program none earlier (after 1 steps)"), "{line}");
+        assert!(line.contains("prepublish_latest=none"), "{line}");
+        assert!(line.contains(&format!("(q8 #11) issue_latest_range={a:#x}+0x10 issue_latest_whole=true issue_latest_complete=true")), "{line}");
+        assert!(line.contains(" issue_latest_chain=") && line.contains(" q8 #11 program none later addr 0x20 "), "{line}");
+        assert!(!line.contains(" latest_chain="), "{line}");
+        // A later writer of part of the bytes: named, not whole, no chain of its own, the earliest writer still owns the rest.
+        let line = line_for(Some(GuestRange { base: a + 8, len: 8 }));
+        assert!(line.contains("root q7 #9 program none earlier (after 1 steps)"), "{line}");
+        assert!(line.contains(&format!("(q8 #11) issue_latest_range={a:#x}+0x10 issue_latest_whole=false issue_latest_complete=true")), "{line}");
+        assert!(!line.contains("issue_latest_chain="), "{line}");
+        // Negative control: no later writer. The followed writer is the newest, so there is no receipt and no chain.
+        let line = line_for(None);
+        assert!(line.contains("root q7 #9 program none earlier (after 1 steps)"), "{line}");
+        assert!(!line.contains("issue_latest"), "{line}");
+    }
+
+    /// The receipt names a writer's chain only when the record proves it: complete and whole, another command than the followed one or the
+    /// one `prepublish_latest` already chains, held by the ring, over the read's own range. Every other shape prints the receipt alone.
+    #[test]
+    fn live_chain_issue_latest_receipt_adds_a_chain_only_when_proven() {
+        use super::super::issue::seam::{LiveLatest, LiveRead};
+        let range = GuestRange { base: BASE, len: 4 };
+        let first = Refused { blocked_store: None, slot: 0, queue: 7, seq: 1, packet: 1, program: 0, name: "first_refusal", detail: refusal_census::BookingDetail::default(),
+            id: 1, addr: BASE, flip: 1, writer: None, would: Some((BASE, BASE + 4)), ranges: 1, cause: None };
+        let later = Refused { id: 2, seq: 2, packet: 2, queue: 8, name: "latest_refusal", flip: 3, ..first };
+        let line_for = |prepublish: Option<u64>, receipt: LiveLatest| {
+            let seen = LiveRead { range, first: Some(1), detail_stamp: None, unknown: None, known: true };
+            let reader = Refused { id: 3, seq: 3, packet: 3, queue: 9, name: refusal::UNRUN_WRITER_READ, flip: 4,
+                writer: Some(Link::Read { seen, latest: prepublish }), ..first };
+            let mut ring = RefusedRing::default();
+            ring.put_for_probe(1, first, false);
+            ring.put_for_probe(2, later, false);
+            ring.put_for_probe(3, reader, false);
+            ring.issue_latest.insert(3, receipt);
+            stop_line(0, BASE, 4, &Wait::UnknownWriter { rseq: 3, slot: 0 }, &ring, 4)
+        };
+        let proven = LiveLatest { range, stamp: Some(2), whole: true, complete: true };
+        let line = line_for(None, proven);
+        assert!(line.contains("root q7 #1 program none first_refusal (after 1 steps)"), "{line}");
+        assert!(line.contains(&format!("issue_latest=2(q8 #2) issue_latest_range={BASE:#x}+0x4 issue_latest_whole=true issue_latest_complete=true")), "{line}");
+        let alt = format!(" end root_refusal issue_latest_chain=2 q8 #2 program none latest_refusal addr {BASE:#x} flip 3 would {BASE:#x}+0x4 x1 end root_refusal flip 4");
+        assert!(line.contains(&alt), "{line}");
+        // The same command `prepublish_latest` already chains is shown once, under that name.
+        let line = line_for(Some(2), proven);
+        assert_eq!((line.matches(" latest_chain=").count(), line.matches("issue_latest_chain=").count()), (1, 0), "{line}");
+        // Receipts that prove nothing print themselves and add no chain: partial, index lost (with or without a stamp), the followed writer,
+        // a command the ring no longer holds, another range.
+        for (receipt, text) in [
+            (LiveLatest { whole: false, ..proven }, "issue_latest=2(q8 #2) "),
+            (LiveLatest { stamp: None, whole: false, complete: false, ..proven }, "issue_latest=none "),
+            (LiveLatest { complete: false, ..proven }, "issue_latest=2(q8 #2) "),
+            (LiveLatest { stamp: Some(1), ..proven }, "issue_latest=1(q7 #1) "),
+            (LiveLatest { stamp: Some(99), ..proven }, "issue_latest=99(evicted) "),
+            (LiveLatest { range: GuestRange { base: BASE + 0x40, len: 4 }, ..proven }, "issue_latest=2(q8 #2) "),
+        ] {
+            let line = line_for(None, receipt);
+            assert!(line.contains(text), "{line}");
+            assert!(!line.contains("issue_latest_chain="), "{line}");
+            assert!(line.contains("root q7 #1 program none first_refusal (after 1 steps)") && line.contains("end root_refusal flip 4"), "{line}");
+        }
     }
 
     #[test]
@@ -5906,21 +10768,21 @@ mod tests {
     }
 
     /// FL6-13: the live hole line of a reader names its root once a key: the refused command's queue, number and rule name, the cause of a
-    /// writer of unknown extent, or `never written` where no command is booked as the writer; a chain the ring cannot follow is named by its end.
+    /// writer of unknown extent, or an explicit gap where no command is booked as the writer; a chain the ring cannot follow is named by its end.
     #[test]
-    fn fixlive6b_the_root_line_names_the_refused_writer_its_rule_and_never_written() {
-        let rf = |n: &'static str, id: u64, writer: Option<Link>, cause: Option<&'static str>| Refused { slot: 0, queue: 7, seq: 1300 + id, packet: id, program: 0, name: n, detail: None, id, addr: 0x10f3d00000, flip: 1, writer, would: None, ranges: 0, cause };
+    fn fixlive6b_the_root_line_names_the_refused_writer_its_rule_and_an_unbooked_input() {
+        let rf = |n: &'static str, id: u64, writer: Option<Link>, cause: Option<&'static str>| Refused { blocked_store: None, slot: 0, queue: 7, seq: 1300 + id, packet: id, program: 0, name: n, detail: refusal_census::BookingDetail::default(), id, addr: 0x10f3d00000, flip: 1, writer, would: None, ranges: 0, cause };
         let mut ring = RefusedRing::default();
         // A writer refused for a rule of its own, with the cause that made it a writer of unknown extent; a reader of its surface links to it.
         ring.book(None, rf("buffer_swizzle_unsupported", 0, None, Some("stage_store_pointer")), &[Span::whole(0x10f3d00000)]);
         let mut reader = rf(hole::READ_BEFORE_WRITE, 9, None, None);
-        reader.writer = ring.image_link(0x10f3d00000, 0x10f3d00000, None);
+        reader.writer = ring.image_link(0x10f3d00000, Some(Span::whole(0x10f3d00000)));
         let line = root_line(&reader, &ring.walk(&reader));
         assert_eq!(line, "hole_root read_before_write 0x10f3d00000 q7 #1309 root q7 #1300 buffer_swizzle_unsupported cause stage_store_pointer steps 1");
-        // A reader no command is booked as the writer of: the bytes were never written by a command, they are the arena's.
+        // A reader no command is booked as the writer of: no earlier writer can be inferred from the missing booking.
         reader.writer = Some(Link::Unbooked { addr: 0x10f1a00000 });
         let line = root_line(&reader, &ring.walk(&reader));
-        assert!(line.contains("root never written (no refused or skipped command is booked as the writer of 0x10f1a00000) steps 0"), "{line}");
+        assert!(line.contains("root unknown (no refused or skipped command is booked as the writer of 0x10f1a00000) steps 0"), "{line}");
         // A chain the ring cannot follow names how it ended, never a guess.
         reader.writer = Some(Link::Rseq(999));
         assert!(root_line(&reader, &ring.walk(&reader)).contains("root unknown (writer_evicted) steps 0"));
@@ -5928,7 +10790,7 @@ mod tests {
         let mut cp = rf(name::LIVE_DRAW_NOT_RUN, 2, None, None);
         cp.queue = CP_QUEUE;
         ring.book(None, cp, &[Span::whole(0x5000)]);
-        reader.writer = ring.image_link(0x5000, 0x5000, None);
+        reader.writer = ring.image_link(0x5000, Some(Span::whole(0x5000)));
         assert!(root_line(&reader, &ring.walk(&reader)).contains("root slot0 live_draw_not_run steps 1"));
     }
 
@@ -6016,6 +10878,60 @@ mod tests {
         assert_eq!(w, Wait::ReaderBehind);
         assert_eq!(w.stop_name(), Some("readback_reader_behind"));
         assert!(stuck.row().contains("readback_reader_behind=1"));
+    }
+
+    #[test]
+    fn mask_word_stop_separates_the_cpu_word_and_the_blocked_store() {
+        let r = Rig::new(true);
+        let mut hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        hooks.mask_word_stop = true;
+        let cpu = BASE + 0x1000;
+        let store = cpu + 0x100;
+        let slot = r.slot;
+        r.arena.words.note(store, store + 4, 8, slot);
+        r.arena.words.raise(slot, 13);
+        r.arena.note_cp_words(&[(cpu, 0)], slot, 2);
+        let stop = hooks.wait_for_writers(cpu, 4);
+        assert_eq!(stop, Wait::UnknownWriter { rseq: 13, slot });
+        let witness = mask_word_stop::take(cpu, 4, stop).expect("exact STOP witness");
+        let writer = Refused {
+            blocked_store: Some((store, Some(8))), slot, queue: 7, seq: 13, packet: 4,
+            program: 7, name: refusal::UNRUN_WRITER_READ, detail: refusal_census::BookingDetail::default(), id: 13,
+            addr: store, flip: 1, writer: Some(Link::Read {
+                seen: super::super::issue::seam::LiveRead {
+                    range: GuestRange { base: store, len: 4 }, first: Some(6),
+                    detail_stamp: None, unknown: Some(7), known: true,
+                },
+                latest: Some(8),
+            }), would: None, ranges: 0, cause: None,
+        };
+        let line = witness.line(0, Some(&writer));
+        assert!(line.contains("notes=[]"), "{line}");
+        assert!(line.contains(&format!("completed_gpu_waits={:?}", [0; MAX_QUEUES])), "{line}");
+        assert!(line.contains("batch=2"), "{line}");
+        assert!(line.contains("input_first=Some(6) input_issue_detail=None input_issue_unknown=Some(7) input_prepublish_latest=Some(8)"), "{line}");
+        assert!(line.contains(&format!("store_word={store:#x} store_word_va=disjoint store_blocker=Some(8)")), "{line}");
+        assert!(mask_word_stop::take(cpu, 4, stop).is_none(), "witness leaves the thread once");
+    }
+
+    #[test]
+    fn mask_word_stop_preserves_disabled_and_bounded_verdicts() {
+        let r = Rig::new(true);
+        let mut hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        hooks.mask_word_stop = false;
+        let word = BASE + 0x1000;
+        let slot = r.slot;
+        r.arena.words.note(word + 3, word + 4, 8, slot);
+        r.arena.words.raise(slot, 13);
+        let bounded = Wait::UnrunWriter { rseq: 8, slot };
+        assert_eq!(hooks.wait_for_writers(word, 4), bounded);
+        assert!(mask_word_stop::take(word, 4, bounded).is_none());
+        hooks.mask_word_stop = true;
+        assert_eq!(hooks.wait_for_writers(word, 4), bounded, "the bounded refusal still wins");
+        let witness = mask_word_stop::take(word, 4, bounded).expect("bounded STOP witness");
+        assert!(witness.line(0, None).contains("refusal_stamp=bounded"));
+        r.arena.words.flip();
+        assert_eq!(hooks.wait_for_writers(word + 4, 4), Wait::NoWriter);
     }
 
     #[test]
@@ -6152,6 +11068,47 @@ mod tests {
         m.prune(&|_| 9);
         assert_eq!(m.pending(), (0, 0));
         assert_eq!(m.apply(GuestRange { base: 0x10, len: 4 }, &mut [0u8; 4]), Ok(()));
+    }
+
+    #[test]
+    fn live_alias_arena_observation_separates_reservations_from_persistent_writes() {
+        let mut mem = Mem::default();
+        let clip = GuestRange { base: 0x1003, len: 5 };
+        mem.note_gpu(GuestRange { base: 0x1000, len: 4 }, 0, 7);
+        mem.note_gpu(GuestRange { base: 0x1008, len: 4 }, 0, 7);
+        mem.note_cp(&[(0x1000, 0), (0x1008, 0)], 1, 9);
+
+        let obs = mem.observe_alias_arena(clip);
+        assert_eq!(obs.ranged, 1);
+        assert_eq!(obs.ranged_sample, [(0x1003, 0x1004, 0, 7, 1)]);
+        assert_eq!(obs.cp_sample, [(0x1000, 1, 9, 3)]);
+        assert_eq!(obs.cp, 1);
+        assert!(obs.device_wrote);
+
+        mem.prune(&|_| u64::MAX);
+        let retired = mem.observe_alias_arena(clip);
+        assert_eq!((retired.ranged, retired.cp), (0, 0));
+        assert!(retired.device_wrote);
+        assert!(!mem.observe_alias_arena(GuestRange { base: 0x1004, len: 4 }).device_wrote);
+    }
+
+    #[test]
+    fn live_arena_stencil_copy_rejects_newer_pending_writes() {
+        let mut m = Mem::default();
+        let (start, end) = (0x1000, 0x1100);
+        m.note_gpu(GuestRange { base: start, len: end - start }, 0, 4);
+        let copied = m.stencil_copy_stamp();
+        assert!(m.stencil_copy_current(start, end, copied));
+
+        m.note_gpu(GuestRange { base: end, len: 1 }, 0, 4);
+        assert!(m.stencil_copy_current(start, end, copied));
+        m.note_gpu(GuestRange { base: start + 8, len: 1 }, 0, 4);
+        assert!(!m.stencil_copy_current(start, end, copied));
+        let recopied = m.stencil_copy_stamp();
+        assert!(m.stencil_copy_current(start, end, recopied));
+
+        m.note_gpu_arena(1, 5);
+        assert!(!m.stencil_copy_current(start, end, m.stencil_copy_stamp()));
     }
 
     /// ALIAS-07c: a range device work wrote stays in the device-written record after its batch is done (the pending table drops it, and the CPU then
@@ -6385,6 +11342,676 @@ mod tests {
     fn ops_on(r: &Rig, slot: usize, value: u64) -> Vec<String> {
         let cmd = r.fake.submits.lock().iter().find(|s| s.0 == slot && s.1 == value).and_then(|s| s.2).expect("batch submitted with a command buffer");
         r.log.lock().iter().filter(|(cb, _)| *cb == cmd).map(|(_, w)| w.clone()).collect()
+    }
+
+    fn clip_binding(source: ClipSource, slot: usize) -> ClipBinding {
+        let range = GuestRange { base: BASE + 128, len: 64 };
+        ClipBinding {
+            range, source, slot, batch: 1, cb: vk::CommandBuffer::from_raw(7), map: 8, events: 9, cp: 0,
+            backing: crate::mem::DirectBacking { physical: 0, len: range.len, lifetime: 1, exposure: 0 }, watch: 0,
+        }
+    }
+
+    fn clip_layer(image: vk::Image, index: u32) -> ClipBinding {
+        let writer = BASE + 128;
+        let view = vk::ImageView::from_raw(100 + u64::from(index));
+        let mut b = clip_binding(ClipSource::Cell { image, writer, index, view }, 0);
+        let offset = u64::from(index) * b.range.len;
+        b.range.base += offset;
+        b.backing.physical += offset;
+        b
+    }
+
+    #[test]
+    fn live_clip_array_splits_one_view_into_only_its_proven_layers() {
+        let image = vk::Image::from_raw(121);
+        let mut m = Mem::default();
+        let mut b = clip_layer(image, 2);
+        let first = b.range;
+        b.range.len *= 4;
+        b.backing.len = b.range.len;
+        let claim = m.clips.image_write(image, 0, 1, true);
+        let view = m.reserve_clip_span(b, Some(claim), 4, &|_, _| true).unwrap();
+        assert!(view.member(1,4).is_none() && view.member(6,4).is_none());
+        let a = view.member(2,4).unwrap();
+        let last = view.member(5,4).unwrap();
+        assert_eq!(a.binding.range, first);
+        assert_eq!(last.binding.backing.physical, b.backing.physical + 3 * first.len);
+        let p = ClipProof::Cell { layer: 9 };
+        assert!(m.clips.publish(last, last.binding.range, 8, p));
+        assert_eq!(m.clips.lookup(last.binding.range,8), Some((last,p)));
+        assert_eq!(m.clips.lookup(first,8), None, "unproven sibling");
+        assert!(!m.clips.publish(a, b.range, 11, p), "not a whole-view proof");
+        assert!(m.clips.publish(a, first, 11, p));
+        assert_eq!(m.clips.lookup(first, 11), Some((a,p)));
+        assert!(!m.clips.publish(a, first, 12, p));
+        assert_eq!(m.clips.lookup(last.binding.range, 11), None, "different command stamp");
+        m.clips.image_write(image, 0, 2, true);
+        let stale = view.member(3,4).unwrap();
+        assert!(!m.clips.publish(stale, stale.binding.range, 13, p));
+        assert_eq!(m.clips.lookup(first, 11), None, "new write invalidates the old view");
+    }
+
+    #[test]
+    fn live_cell_backing_shape_names_the_runs_no_capture_took() {
+        let run = |guest: u64, len: u64| crate::mem::BackingRun {
+            guest, backing: crate::mem::DirectBacking { physical: guest + 0x1000_0000, len, lifetime: 1, exposure: 0 },
+            writer_protected: true,
+        };
+        let (lo, s) = (BASE, 0x4_0000);
+        let hi = lo + 3 * s;
+        // One allocation under the view, or each layer inside its own.
+        assert_eq!(backing_shape(lo, hi, 3, &[run(lo - s, 5 * s)]), "one_allocation");
+        assert_eq!(backing_shape(lo, hi, 3, &[run(lo, s), run(lo + s, 2 * s)]), "per_layer");
+        // An edge inside a layer, a hole, nothing direct, or a single layer over two allocations.
+        assert_eq!(backing_shape(lo, hi, 3, &[run(lo, s / 2), run(lo + s / 2, 3 * s)]), "split");
+        assert_eq!(backing_shape(lo, hi, 3, &[run(lo, s), run(lo + 2 * s, s)]), "gap");
+        assert_eq!(backing_shape(lo, hi, 3, &[]), "gap");
+        assert_eq!(backing_shape(lo, lo + s, 1, &[run(lo, s / 2), run(lo + s / 2, s)]), "split");
+        assert_eq!(backing_shape(lo, lo, 3, &[run(lo, s)]), "empty");
+        // A single layer never draws on the array budget.
+        assert!(!array_reserve_trace(1) && !array_reserve_trace(0));
+    }
+
+    #[test]
+    fn live_cell_take_dates_a_claim_only_from_its_own_take() {
+        // Positive: the claim's take alone moved the ledger, by one note when it reset a page and by none otherwise.
+        assert_eq!(sole_take_stamp(5, 6, true), Some(6));
+        assert_eq!(sole_take_stamp(5, 5, false), Some(5));
+        // Negative: another take noted pages meanwhile (it may have reset a write made after this take), or the ledger
+        // did not record this take's pages.
+        assert_eq!(sole_take_stamp(5, 7, true), None);
+        assert_eq!(sole_take_stamp(5, 6, false), None);
+        assert_eq!(sole_take_stamp(5, 5, true), None);
+        assert_eq!(sole_take_stamp(u64::MAX, 0, true), None);
+
+        let image = vk::Image::from_raw(131);
+        let at = |watch: u64| ClipBinding { watch, ..clip_layer(image, 0) };
+        let none: CellCaptures = (None, None, None);
+        // Positive: a whole view, or one held layer of a view, stamped at the take.
+        assert!(captures_dated(&(Some(at(6)), None, Some((at(6), vec![Some(at(6).backing), None]))), 6));
+        assert!(captures_dated(&(None, None, Some((at(6), vec![None, Some(at(6).backing)]))), 6));
+        // Negative: nothing held, a layer list with no layer, a stamp before the take (it sees the take's own reset)
+        // or after it (another take may be hidden), and a mix of stamps.
+        assert!(!captures_dated(&none, 6));
+        assert!(!captures_dated(&(None, None, Some((at(6), vec![None, None]))), 6));
+        assert!(!captures_dated(&(Some(at(5)), None, None), 6));
+        assert!(!captures_dated(&(Some(at(7)), None, None), 6));
+        assert!(!captures_dated(&(Some(at(6)), None, Some((at(5), vec![Some(at(5).backing)]))), 6));
+        assert!(!captures_dated(&(None, Some((at(6), vec![at(6).backing])), Some((at(7), vec![Some(at(7).backing)]))), 6));
+    }
+
+    #[test]
+    fn live_cell_take_dated_layer_publishes_the_receipt_an_undated_claim_never_had() {
+        let image = vk::Image::from_raw(132);
+        let mut b = clip_layer(image, 0);
+        let layer = b.range;
+        b.range.len *= 2;
+        b.backing.len = b.range.len;
+        // Negative control: the undated claim (L1835: every capture refused) books nothing. The group keeps only
+        // its claim, the reader finds no row (L1894: `row=None`, `group=(Some(a4), None, 0)`).
+        let mut m = Mem::default();
+        let claim = m.clips.image_write(image, 3, 6, true);
+        assert_eq!(m.reserve_clip_view(None, Some(claim), 2, &[], None, &|_, _| true), (None, None));
+        assert_eq!(m.clips.images.get(&image).map(|g| (g.pending, g.array, g.layers.len())), Some((Some(claim), None, 0)));
+        assert_eq!(m.clips.lookup(layer, 0x188), None);
+        // Positive: the same claim with a capture dated by its take books both layers; the recorded layer publishes its
+        // stamp under its home and the reader of the other queue finds exactly that receipt.
+        let mut m = Mem::default();
+        let claim = m.clips.image_write(image, 3, 6, true);
+        let dated = ClipBinding { slot: 3, batch: 6, watch: 6, ..b };
+        assert!(captures_dated(&(Some(dated), None, None), 6));
+        let (view, booked) = m.reserve_clip_view(Some(dated), Some(claim), 2, &[], None, &|_, _| true);
+        let view = view.expect("dated capture reserves");
+        assert_eq!(booked, None);
+        let first = m.clips.reserved_member(view, 0, 2).expect("layer booked");
+        assert_eq!(first.binding.range, layer);
+        let p = ClipProof::Cell { layer: 0x189 };
+        assert!(m.clips.publish(first, layer, 0x188, p));
+        assert_eq!(m.clips.lookup(layer, 0x188), Some((first, p)));
+        // The receipt is the writer queue's: a reader of another queue that has not covered its batch is refused at
+        // reservation, a later claim of the image retires it.
+        assert_eq!(m.clips.lookup(layer, 0x187), None, "another home");
+        let mut other = Mem::default();
+        let c = other.clips.image_write(image, 3, 6, true);
+        other.reserve_clip_view(Some(dated), Some(c), 2, &[], None, &|_, _| true).0.unwrap();
+        let again = other.clips.image_write(image, 0, 1, true);
+        let second = ClipBinding { slot: 0, batch: 1, ..dated };
+        assert_eq!(other.reserve_clip_view(Some(second), Some(again), 2, &[], None, &|s, _| s != 3).0, None,
+            "an uncovered writer on another queue vetoes the newer reservation");
+        assert!(other.reserve_clip_view(Some(second), Some(again), 2, &[], None, &|_, _| true).0.is_some(),
+            "once that queue's batch is covered the same claim reserves");
+        m.clips.image_write(image, 3, 7, true);
+        assert_eq!(m.clips.lookup(layer, 0x188), None, "a newer claim of the image retires the receipt");
+    }
+
+    #[test]
+    fn live_clip_array_books_each_layer_backing_when_layers_are_separate_allocations() {
+        let image = vk::Image::from_raw(124);
+        let mut m = Mem::default();
+        let mut b = clip_layer(image, 0);
+        let stride = b.range.len;
+        b.range.len *= 3;
+        // Three layers in three allocations, out of physical order.
+        let pieces: Vec<_> = [5u64, 1, 9].iter().enumerate().map(|(i, &k)| crate::mem::DirectBacking {
+            physical: k * 0x10000, len: stride, lifetime: 2 + i as u64, exposure: 0,
+        }).collect();
+        b.backing = pieces[0];
+        let claim = m.clips.image_write(image, 0, 1, true);
+        assert!(m.clips.reserve(b, Some(claim), 3, &|_, _| true).is_none(), "one layer's backing is not the whole view's");
+        let view = m.reserve_clip_pieces(b, Some(claim), 3, &pieces, &|_, _| true).unwrap();
+        for (i, p) in pieces.iter().enumerate() {
+            let cell = m.clips.reserved_member(view, i as u32, 3).unwrap();
+            assert_eq!(cell.binding.backing, *p);
+            assert_eq!(cell.binding.range, GuestRange { base: b.range.base + i as u64 * stride, len: stride });
+        }
+        assert!(view.member(1, 3).is_none(), "a view without one contiguous backing cannot be sliced");
+        assert!(m.clips.reserved_member(view, 3, 3).is_none());
+        let mid = m.clips.reserved_member(view, 1, 3).unwrap();
+        let proof = ClipProof::Cell { layer: 77 };
+        assert!(m.clips.publish(mid, mid.binding.range, 76, proof));
+        assert_eq!(m.clips.lookup(mid.binding.range, 76), Some((mid, proof)));
+        let mut short = pieces.clone();
+        short[2].len -= 4;
+        let next = m.clips.image_write(image, 0, 2, true);
+        assert!(m.reserve_clip_pieces(b, Some(next), 3, &short, &|_, _| true).is_none(), "a short piece is not a layer");
+        let again = m.clips.image_write(image, 0, 3, true);
+        assert!(m.reserve_clip_pieces(b, Some(again), 3, &pieces[..2], &|_, _| true).is_none(), "pieces must match the layers");
+    }
+
+    #[test]
+    fn live_clip_array_members_book_only_the_layers_that_hold_on_their_own() {
+        let image = vk::Image::from_raw(127);
+        let mut m = Mem::default();
+        let mut b = clip_layer(image, 0);
+        let stride = b.range.len;
+        b.range.len *= 4;
+        b.backing.len = b.range.len;
+        let layer = |i: u64| GuestRange { base: b.range.base + i * stride, len: stride };
+        let members: Vec<_> = (0..4u64).map(|i| Some(crate::mem::DirectBacking {
+            physical: b.backing.physical + i * stride, len: stride, ..b.backing })).collect();
+        let mine = |s: usize, _: u64| s == 0;
+        // An earlier command proved layer 1.
+        let first = m.clips.image_write(image, 0, 1, true);
+        let old = m.reserve_clip_span(b, Some(first), 4, &mine).unwrap();
+        let old1 = m.clips.reserved_member(old, 1, 4).unwrap();
+        let p = ClipProof::Cell { layer: 5 };
+        assert!(m.clips.publish(old1, layer(1), 4, p));
+        assert!(m.clips.lookup(layer(1), 4).is_some());
+        // The next write of the view meets a CP word in layer 1 and another queue's unordered write in layer 3.
+        let claim = m.clips.image_write(image, 0, 2, true);
+        m.cp.insert(layer(1).base + 8, CpWord { value: 1, slot: 1, batch: 3, seq: 1 });
+        m.gpu.push(GpuWrite { start: layer(3).base, end: layer(3).base + 4, slot: 1, value: 3, seq: 2 });
+        let (view, booked) = m.reserve_clip_members(b, Some(claim), 4, &members, &mine).unwrap();
+        assert_eq!(booked, 2);
+        assert!(m.clips.reserved_member(view, 1, 4).is_none() && m.clips.reserved_member(view, 3, 4).is_none());
+        // The command writes layer 1 too: its older receipt is gone, never carried.
+        assert_eq!(m.clips.lookup(layer(1), 4), None);
+        assert!(!m.clips.rows.contains_key(&layer(1).base) && !m.clips.rows.contains_key(&layer(3).base));
+        let two = m.clips.reserved_member(view, 2, 4).unwrap();
+        assert_eq!((two.binding.range, two.binding.backing), (layer(2), members[2].unwrap()));
+        assert_eq!(m.clips.lookup(layer(2), 9), None, "booked, not proven");
+        assert!(m.clips.publish(two, layer(2), 9, p));
+        assert_eq!(m.clips.lookup(layer(2), 9), Some((two, p)));
+        assert_eq!(m.clips.lookup(layer(0), 9), None, "a sibling's proof is its own");
+        let zero = m.clips.reserved_member(view, 0, 4).unwrap();
+        assert!(m.clips.publish(zero, layer(0), 9, p));
+        assert!(view.member(2, 4).is_none(), "a partial view is never sliced");
+        assert_eq!(m.clips.layer_count, 2);
+        // The whole view still refuses the same hazards.
+        let again = m.clips.image_write(image, 0, 3, true);
+        assert!(m.reserve_clip_pieces(b, Some(again), 4, &[], &mine).is_none());
+    }
+
+    #[test]
+    fn live_clip_array_fallback_checks_the_writer_before_cutting_its_row() {
+        let rig = Rig::new(true);
+        let image = vk::Image::from_raw(128);
+        for ordered in [false, true] {
+            let mut m = Mem::default();
+            let prior = clip_binding(ClipSource::Buffer(rig.buf(BASE + 128, 64)), 1);
+            m.reserve_clip(prior, None, &|_, _| true).expect("the earlier buffer write has its own row");
+            assert!(m.gpu.is_empty());
+            let mut view = clip_layer(image, 0);
+            let stride = view.range.len;
+            view.range.len = 2 * stride;
+            view.backing.len = 2 * stride;
+            let members = (view, (0..2u64).map(|i| Some(crate::mem::DirectBacking {
+                physical: view.backing.physical + i * stride, len: stride, ..view.backing
+            })).collect::<Vec<_>>());
+            let claim = m.clips.image_write(image, 0, 2, true);
+            let (ticket, partial) = m.reserve_clip_view(Some(view), Some(claim), 2, &[], Some(&members),
+                &|slot, _| slot == 0 || ordered);
+            let ticket = ticket.expect("the disjoint second layer is available");
+            assert_eq!(partial, if ordered { None } else { Some(1) });
+            assert_eq!(m.clips.reserved_member(ticket, 0, 2).is_some(), ordered);
+            assert!(m.clips.reserved_member(ticket, 1, 2).is_some());
+            assert_eq!(m.clips.rows.contains_key(&prior.range.base), ordered);
+        }
+    }
+
+    #[test]
+    fn live_clip_array_members_refuse_what_a_single_layer_would() {
+        let image = vk::Image::from_raw(128);
+        let mut m = Mem::default();
+        let mut b = clip_layer(image, 0);
+        let stride = b.range.len;
+        b.range.len *= 3;
+        b.backing.len = b.range.len;
+        let members: Vec<_> = (0..3u64).map(|i| Some(crate::mem::DirectBacking {
+            physical: b.backing.physical + i * stride, len: stride, ..b.backing })).collect();
+        let all = |_: usize, _: u64| true;
+        let claim = m.clips.image_write(image, 0, 1, true);
+        // Another queue's image write not ordered before this one has no known extent: no layer holds.
+        m.clips.image_write(vk::Image::from_raw(129), 1, 4, false);
+        assert!(m.reserve_clip_members(b, Some(claim), 3, &members, &|s, _| s == 0).is_none());
+        assert!(m.clips.rows.is_empty());
+        assert!(m.clips.images.get(&image).is_some_and(|g| g.pending == Some(claim) && g.layers.is_empty()),
+            "the claim still blocks the image");
+        assert!(m.reserve_clip_members(b, Some(claim + 1), 3, &members, &all).is_none(), "not the image's own claim");
+        assert!(m.reserve_clip_members(b, None, 3, &members, &all).is_none());
+        assert!(m.reserve_clip_members(b, Some(claim), 3, &[None, None, None], &all).is_none(), "no layer holds");
+        assert!(m.reserve_clip_members(b, Some(claim), 3, &members[..2], &all).is_none(), "one member per layer");
+        let mut short = members.clone();
+        short[1] = short[1].map(|p| crate::mem::DirectBacking { len: stride - 4, ..p });
+        assert!(m.reserve_clip_members(b, Some(claim), 3, &short, &all).is_none(), "a short piece is not a layer");
+        let mut moved = b;
+        moved.range.base += 4;
+        assert!(m.reserve_clip_members(moved, Some(claim), 3, &members, &all).is_none(), "not at the writer's layer");
+        assert!(m.clips.rows.is_empty() && m.clips.layer_count == 0);
+        // An arena-wide write refuses every layer.
+        m.wide.push(GpuWrite { start: 0, end: u64::MAX, slot: 1, value: 4, seq: 3 });
+        assert!(m.reserve_clip_members(b, Some(claim), 3, &members, &all).is_none());
+        m.wide.clear();
+        assert_eq!(m.reserve_clip_members(b, Some(claim), 3, &members, &all).map(|t| t.1), Some(3));
+    }
+
+    #[test]
+    fn live_clip_array_refuses_a_subword_stride_before_installing_an_image_claim() {
+        let image = vk::Image::from_raw(101);
+        let mut clips = Clips::default();
+        let b = clip_layer(image, 0);
+        let a = clips.image_write(image, 0, 1, true);
+        // The whole view is naturally aligned, but 32 layers would divide it into two-byte pieces.
+        assert!(clips.reserve(b, Some(a), 32, &|_, _| true).is_none());
+        assert!(clips.images.get(&image).is_some_and(|g| g.pending == Some(a) && g.array.is_none() && g.layers.is_empty()),
+            "failed split replaced the image's claim");
+        assert!(clips.rows.is_empty() && clips.layer_count == 0);
+        let next = clips.image_write(image, 0, 2, true);
+        assert!(clips.reserve(b, Some(next), 16, &|_, _| true).is_some());
+        assert_eq!(clips.layer_count, 16);
+        clips.image_write(image, 0, 3, false);
+        assert_eq!(clips.layer_count, 0);
+    }
+
+    #[test]
+    fn live_clip_array_requires_the_whole_current_binding() {
+        let image = vk::Image::from_raw(122);
+        for case in 0..4 {
+            let mut b = clip_layer(image, 1);
+            let mut m = Mem::default();
+            b.range.len *= 3;
+            b.backing.len = b.range.len;
+            let mut count = 3;
+            match case {
+                0 => b.backing.len -= 4,
+                1 => b.range.base += 4,
+                2 => count = 0,
+                _ => count = 5,
+            }
+            let claim = m.clips.image_write(image, 0, 1, true);
+            assert!(m.reserve_clip_span(b, Some(claim), count, &|_, _| true).is_none());
+            assert!(m.clips.rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn live_clip_layers_release_only_after_exact_publication() {
+        let image = vk::Image::from_raw(123);
+        let mut m = Mem::default();
+        let a = clip_layer(image, 2);
+        let b = clip_layer(image, 3);
+        let p = ClipProof::Cell { layer: 77 };
+        let claim = m.clips.image_write(image, 0, 1, true);
+        let first = m.reserve_clip(a, Some(claim), &|_, _| true).unwrap();
+        assert!(m.clips.publish(first, a.range, 75, p));
+        let next = m.clips.image_write(image, 0, 1, true);
+        assert!(m.clips.lookup(a.range, 75).is_none());
+        let second = m.reserve_clip(b, Some(next), &|_, _| true).unwrap();
+        assert!(!m.clips.publish(second, b.range, 76, ClipProof::Cell { layer: 0 }));
+        assert!(m.clips.lookup(a.range, 75).is_none());
+        assert!(m.clips.publish(second, b.range, 76, p));
+        assert_eq!(m.clips.lookup(a.range, 75), Some((first, p)));
+        assert_eq!(m.clips.lookup(b.range, 76), Some((second, p)));
+        let newer = m.clips.image_write(image, 0, 1, true);
+        let replacement = m.reserve_clip(a, Some(newer), &|_, _| true).unwrap();
+        assert!(m.clips.publish(replacement, a.range, 80, p));
+        assert!(m.clips.lookup(a.range, 75).is_none());
+        assert_eq!(m.clips.lookup(a.range, 80), Some((replacement, p)));
+        assert_eq!(m.clips.lookup(b.range, 76), Some((second, p)));
+        m.clips.image_write(image, 0, 2, false);
+        assert!(m.clips.lookup(a.range, 80).is_none());
+        assert!(m.clips.lookup(b.range, 76).is_none());
+    }
+
+    #[test]
+    fn live_clip_layers_reject_aliases_and_interrupted_claims() {
+        let image = vk::Image::from_raw(123);
+        let a = clip_layer(image, 0);
+        let b = clip_layer(image, 1);
+        let p = ClipProof::Cell { layer: 77 };
+        for case in 0..7 {
+            let mut m = Mem::default();
+            let claim = m.clips.image_write(image, 0, 1, true);
+            let first = m.reserve_clip(a, Some(claim), &|_, _| true).unwrap();
+            assert!(m.clips.publish(first, a.range, 75, p));
+            let mut next = m.clips.image_write(image, 0, 1, true);
+            let mut c = b;
+            match case {
+                0 => c.backing.physical -= 4,
+                1 => c.map += 1,
+                2 => next = m.clips.image_write(image, 0, 1, true),
+                3 => {
+                    c.backing.physical = u64::MAX - 4;
+                    assert!(m.reserve_clip(c, Some(next), &|_, _| true).is_none());
+                    assert!(m.clips.lookup(a.range, 75).is_none());
+                    continue;
+                }
+                4 => c.source = ClipSource::Cell { image, writer: BASE + 128, index: 1, view: vk::ImageView::from_raw(100) },
+                5 => {
+                    assert!(m.reserve_clip(c, Some(claim), &|_, _| true).is_none());
+                    assert!(m.clips.lookup(a.range, 75).is_none());
+                    continue;
+                }
+                _ => {
+                    m.clips.image_write(image, 1, 2, true);
+                    assert!(m.reserve_clip(c, Some(next), &|slot, _| slot == 0).is_none());
+                    assert!(m.clips.lookup(a.range, 75).is_none());
+                    continue;
+                }
+            }
+            let second = m.reserve_clip(c, Some(next), &|_, _| true).unwrap();
+            assert!(m.clips.publish(second, c.range, 76, p));
+            assert!(m.clips.lookup(a.range, 75).is_none());
+            assert_eq!(m.clips.lookup(b.range, 76), Some((second, p)));
+        }
+    }
+
+    #[test]
+    fn live_clip_color_requires_one_unshared_color_declaration() {
+        let rig = Rig::new(true);
+        let mut rec = rig.queue.rec.lock();
+        let a = vk::Image::from_raw(123);
+        let b = vk::Image::from_raw(124);
+        let color = ImageUse::color(a, (0, 1));
+        rec.image_uses(&[color, ImageUse::new(b, vk::ImageAspectFlags::COLOR, Use::Read)]);
+        rec.cmd();
+        assert_eq!(rec.color_claim(), Some(a));
+        assert!(rec.command_image.is_none());
+        rec.begin_call();
+        assert!(rec.color_claim().is_none());
+        for invalid in [
+            vec![color.shared()], vec![ImageUse::color_level(a, 1, (0, 1))],
+            vec![ImageUse::color(a, (1, 1))], vec![ImageUse::color(a, (0, 2))],
+            vec![color, ImageUse::color(b, (0, 1))],
+            vec![ImageUse::new(b, vk::ImageAspectFlags::COLOR, Use::Write), color],
+        ] {
+            rec.begin_call();
+            rec.image_uses(&invalid);
+            rec.cmd();
+            assert!(rec.color_claim().is_none());
+            assert!(rec.command_image.is_none());
+        }
+    }
+
+    #[test]
+    fn live_clip_color_retires_prior_layers_and_requires_a_fresh_complete_receipt() {
+        let image = vk::Image::from_raw(127);
+        let mut m = Mem::default();
+        let old = clip_layer(image, 1);
+        let previous = m.clips.image_write(image, 0, 1, true);
+        let ticket = m.reserve_clip(old, Some(previous), &|_, _| true).unwrap();
+        let p = ClipProof::Cell { layer: 12 };
+        assert!(m.clips.publish(ticket, old.range, 11, p));
+        let c = m.clips.color_write(image, 0, 1);
+        assert!(m.clips.lookup(old.range, 11).is_none());
+        let next = clip_layer(image, 0);
+        let booked = m.reserve_clip(next, Some(c), &|_, _| true).unwrap();
+        assert!(m.clips.lookup(next.range, 15).is_none());
+        let written = ClipProof::Cell { layer: 16 };
+        assert!(m.clips.publish(booked, next.range, 15, written));
+        let part = GuestRange { base: next.range.base + 8, len: 16 };
+        assert_eq!(m.clips.lookup(part, 15), Some((booked, written)));
+        assert!(m.clips.lookup(old.range, 11).is_none());
+        m.clips.image_write(image, 0, 2, false);
+        assert!(m.clips.lookup(part, 15).is_none());
+    }
+
+    #[test]
+    fn live_clip_layers_require_one_storage_declaration() {
+        let rig = Rig::new(true);
+        let mut rec = rig.queue.rec.lock();
+        let image = vk::Image::from_raw(123);
+        let color = vk::ImageAspectFlags::COLOR;
+        rec.image_use(image, color, Use::Write);
+        rec.cmd();
+        assert_eq!(rec.command_image.map(|c| c.0), Some(image));
+        rec.begin_call();
+        assert!(rec.command_image.is_none());
+        rec.image_use(image, color, Use::Write);
+        rec.image_use(vk::Image::from_raw(124), color, Use::TransferDst);
+        rec.cmd();
+        assert!(rec.command_image.is_none());
+    }
+
+    #[test]
+    fn live_clip_first_storage_claim_survives_another_queues_registration() {
+        let image = vk::Image::from_raw(125);
+        let other = vk::Image::from_raw(126);
+        let p = ClipProof::Cell { layer: 77 };
+        let mut m = Mem::default();
+        let a = clip_layer(image, 0);
+        let claim = m.clips.image_write(image, 0, 1, true);
+        // Queue 1 declares its own image uses between this bind and its reservation.
+        m.clips.image_write(other, 1, 1, true);
+        m.clips.image_write(other, 1, 1, false);
+        let t = m.reserve_clip(a, Some(claim), &|_, _| true).expect("a first claim belongs to its image");
+        assert!(m.clips.publish(t, a.range, 75, p));
+        assert_eq!(m.clips.lookup(a.range, 75), Some((t, p)));
+        // Another queue's claim on the same image still cancels the bind.
+        let next = m.clips.image_write(image, 0, 2, true);
+        m.clips.image_write(image, 1, 2, true);
+        assert!(m.reserve_clip(clip_layer(image, 1), Some(next), &|_, _| true).is_none());
+        assert!(m.clips.lookup(a.range, 75).is_none());
+        // A claim without a group of its own never reserves.
+        let gone = m.clips.image_write(other, 1, 3, false);
+        assert!(m.reserve_clip(clip_layer(other, 2), Some(gone), &|_, _| true).is_none());
+    }
+
+    #[test]
+    fn live_clip_claim_cap_drops_idle_claims_before_receipts() {
+        let image = vk::Image::from_raw(127);
+        let p = ClipProof::Cell { layer: 77 };
+        let mut m = Mem::default();
+        let b = clip_layer(image, 0);
+        let claim = m.clips.image_write(image, 0, 1, true);
+        let t = m.reserve_clip(b, Some(claim), &|_, _| true).unwrap();
+        assert!(m.clips.publish(t, b.range, 75, p));
+        let idle = vk::Image::from_raw(1 << 20);
+        let first_idle = m.clips.image_write(idle, 1, 1, true);
+        for i in 1..DEVICE_WROTE_CAP as u64 {
+            m.clips.image_write(vk::Image::from_raw((1 << 20) + i), 1, 1, true);
+        }
+        assert!(m.clips.images.len() <= DEVICE_WROTE_CAP);
+        assert_eq!(m.clips.lookup(b.range, 75), Some((t, p)));
+        assert!(m.reserve_clip(clip_layer(idle, 3), Some(first_idle), &|_, _| true).is_none(), "an evicted claim reserved");
+        assert_eq!(m.clips.lookup(b.range, 75), Some((t, p)));
+    }
+
+    #[test]
+    fn live_clip_receipts_survive_only_disjoint_writes_and_matching_launches() {
+        let mut m = Mem::default();
+        let image = vk::Image::from_raw(123);
+        let b = clip_layer(image, 0);
+        let r = b.range;
+        let claim = m.clips.image_write(image, b.slot, b.batch, true);
+        let t = m.reserve_clip(b, Some(claim), &|_, _| true).unwrap();
+        let proof = ClipProof::Cell { layer: 77 };
+        assert!(m.clips.lookup(r, 75).is_none());
+        let mut wrong = t;
+        wrong.binding.cb = vk::CommandBuffer::from_raw(8);
+        assert!(!m.clips.publish(wrong, r, 75, proof));
+        wrong = t;
+        wrong.binding.backing.lifetime += 1;
+        assert!(!m.clips.publish(wrong, r, 75, proof));
+        assert!(!m.clips.publish(t, GuestRange { len: 63, ..r }, 75, proof));
+        assert!(m.clips.publish(t, r, 75, proof));
+        assert!(m.clips.lookup(r, 77).is_none());
+        m.note_gpu(GuestRange { base: r.base + r.len, len: 4 }, 1, 3);
+        m.prune(&|_| 3);
+        assert_eq!(m.clips.lookup(r, 75), Some((t, proof)));
+        m.note_gpu(GuestRange { base: r.base + 21, len: 1 }, 0, 4);
+        m.note_cp(&[(r.base + 9, 0)], 1, 4);
+        m.prune(&|_| 4);
+        assert!(m.clips.lookup(r, 75).is_none());
+        assert!(m.clips.lookup(GuestRange { len: 9, ..r }, 75).is_none());
+        assert_eq!(m.clips.lookup(GuestRange { len: 8, ..r }, 75), Some((t, proof)));
+        assert_eq!(m.clips.lookup(GuestRange { base: r.base + 22, len: 42 }, 75), Some((t, proof)));
+        m.clips.image_write(image, 0, 5, false);
+        assert!(m.clips.lookup(GuestRange { len: 8, ..r }, 75).is_none());
+    }
+
+    #[test]
+    fn live_clip_word_requires_order_before_reservation_even_after_prune() {
+        let rig = Rig::new(true);
+        let (reader, _) = second_queue(&rig);
+        let b = clip_binding(ClipSource::Buffer(rig.buf(BASE + 128, 64)), reader);
+        let r = b.range;
+        let mut m = Mem::default();
+        let covered = |s, v| rig.spine.covered(reader, s, v);
+        m.note_gpu(r, rig.slot, 1);
+        assert!(m.reserve_clip(b, None, &covered).is_none());
+        m.prune(&|_| 1);
+        assert!(m.clips.lookup(r, 11).is_none());
+        m.clips.image_write(vk::Image::from_raw(5), rig.slot, 1, false);
+        assert!(m.reserve_clip(b, None, &covered).is_none());
+        rig.queue.rec.lock().buffer_use(rig.buf(r.base, r.len), Use::Write);
+        rig.spine.gpu_wait(reader, rig.slot, 1).unwrap();
+        let t = m.reserve_clip(b, None, &covered).unwrap();
+        let p = ClipProof::Word(0x12345678);
+        let prefix = GuestRange { len: 32, ..r };
+        assert!(m.clips.publish(t, prefix, 11, p));
+        assert_eq!(m.clips.lookup(prefix, 11), Some((t, p)));
+        assert!(m.clips.lookup(GuestRange { len: 33, ..r }, 11).is_none());
+        m.note_gpu_arena(reader, 2);
+        m.prune(&|_| 2);
+        assert!(m.clips.lookup(prefix, 11).is_none());
+        let late = m.reserve_clip(b, None, &covered).unwrap();
+        m.note_cp(&[(r.base, 3)], reader, 3);
+        m.prune(&|_| 3);
+        assert!(!m.clips.publish(late, prefix, 12, p));
+    }
+
+    #[test]
+    fn live_clip_rejects_ambiguous_or_stale_dispatch_declarations() {
+        let rig = Rig::new(true);
+        let mut rec = rig.queue.rec.lock();
+        let span = GuestRange { base: BASE + 16, len: 32 };
+        let buf = rig.buf(span.base, span.len);
+        let start = rec.fill_start().unwrap();
+        rec.buffer_use(buf, Use::Write);
+        rec.buffer_use(buf, Use::Write);
+        let cb = rec.cmd();
+        assert!(rec.recorded_fill(start, cb, buf, span).is_none());
+        rec.begin_call();
+        rec.buffer_use(buf, Use::Write);
+        let cb = rec.cmd();
+        assert!(rec.recorded_fill(start, cb, buf, span).is_none());
+        let qa = QueueArena::new(&rig.arena, &rig.spine, rig.slot);
+        assert!(!qa.ordered_arena_clip(span, 9));
+        assert!(!qa.ordered_cell_clip(span, vk::Image::from_raw(7), 10, 9));
+        assert_eq!(qa.gpu_written_newer_pieces(span, 0), None);
+    }
+
+    #[test]
+    fn live_dispatch_fill_does_not_survive_a_deferred_label_in_a_direct_window() {
+        struct Direct;
+        impl Windows for Direct {
+            fn window(&self, r: GuestRange) -> Result<BufRef, &'static str> { OneWindow.window(r) }
+            fn imported_window(&self, r: GuestRange) -> Option<BufRef> { self.window(r).ok() }
+            fn guest_of(&self, b: vk::Buffer) -> Option<u64> { OneWindow.guest_of(b) }
+        }
+        let r = Rig::build_over(true, false, Box::new(NoImages), Arc::new(Direct));
+        let (reader, _) = second_queue(&r);
+        let own = QueueArena::new(&r.arena, &r.spine, r.slot);
+        let other = QueueArena::new(&r.arena, &r.spine, reader);
+        let span = GuestRange { base: BASE + 0x400, len: 64 };
+        let adjacent = GuestRange { base: span.base + 4, len: 4 };
+        let buf = own.locate(span).unwrap();
+        let point = {
+            let mut rec = r.queue.rec.lock();
+            let start = rec.fill_start().unwrap();
+            rec.buffer_use(buf, Use::Write);
+            let cb = rec.cmd();
+            rec.recorded_fill(start, cb, buf, span).unwrap()
+        };
+        let fill = RecordedFill { at: At { queue: 0, submit: 1, packet: 4, seq: 1 }, range: span, word: 0, point };
+        assert!(own.ordered_fill(fill, span));
+        let batch = r.spine.release(r.slot, vec![Effect::Label { addr: span.base, value: 7, wide: false }]).unwrap();
+        r.spine.flush(r.slot).unwrap();
+        r.spine.gpu_wait(reader, r.slot, batch).unwrap();
+        assert!(other.locate(span).is_ok(), "the GPU can wait for publication");
+        assert!(!other.ordered_fill(fill, span), "the old word is not proven");
+        assert!(other.ordered_fill(fill, adjacent));
+        r.fake.complete_all();
+        r.spine.step(std::time::Instant::now());
+        assert_eq!(r.host.get(span.base), 7);
+        assert!(!other.ordered_fill(fill, span), "retirement cannot restore the old word");
+        assert!(other.ordered_fill(fill, adjacent));
+    }
+
+    #[test]
+    fn live_dispatch_fill_requires_recording_and_a_covered_unchanged_writer() {
+        let r = Rig::new(true);
+        let (reader, _) = second_queue(&r);
+        let own = QueueArena::new(&r.arena, &r.spine, r.slot);
+        let other = QueueArena::new(&r.arena, &r.spine, reader);
+        let span = GuestRange { base: BASE + 0x400, len: 64 };
+        let buf = own.locate(span).unwrap();
+        let point = {
+            let mut rec = r.queue.rec.lock();
+            let start = rec.fill_start().unwrap();
+            rec.buffer_use(buf, Use::Write);
+            assert!(rec.recorded_fill(start, vk::CommandBuffer::null(), buf, span).is_none());
+            r.arena.mem.lock().note_gpu(GuestRange { base: span.base + span.len, len: 4 }, reader, 1);
+            let cb = rec.cmd();
+            rec.recorded_fill(start, cb, buf, span).unwrap()
+        };
+        let fill = RecordedFill { at: At { queue: 0, submit: 1, packet: 4, seq: 1 }, range: span, word: 0, point };
+        assert!(own.ordered_fill(fill, span));
+        assert!(!other.ordered_fill(fill, span));
+        r.spine.gpu_wait(reader, r.slot, point.batch).unwrap();
+        assert!(other.ordered_fill(fill, span));
+        let mut changed = fill;
+        changed.point.buffer.offset += 4;
+        assert!(!other.ordered_fill(changed, span));
+        changed = fill;
+        changed.point.start.map ^= 1;
+        assert!(!other.ordered_fill(changed, span));
+        {
+            let mut m = r.arena.mem.lock();
+            m.note_gpu(GuestRange { base: span.base + 12, len: 1 }, r.slot, point.batch + 1);
+            m.prune(&|_| u64::MAX);
+        }
+        assert!(!other.ordered_fill(fill, span));
+        let prefix = GuestRange { len: 12, ..span };
+        assert!(other.ordered_fill(fill, prefix));
+        r.arena.mem.lock().note_cp(&[(span.base, 0)], r.slot, point.batch + 2);
+        assert!(!other.ordered_fill(fill, prefix));
+        let tail = GuestRange { base: span.base + 16, len: 48 };
+        assert!(other.ordered_fill(fill, tail));
+        r.arena.mem.lock().note_gpu_arena(reader, 1);
+        assert!(!own.ordered_fill(fill, tail));
     }
 
     #[test]
@@ -6796,6 +12423,37 @@ mod tests {
         assert_eq!(tests_seen::of(a).last(), Some(&L::GENERAL), "home at the end");
     }
 
+    #[test]
+    fn live_carry_records_earlier_claims_when_a_later_image_was_buried() {
+        let r = Rig::new(true);
+        let (slot2, mut rec2) = second_queue(&r);
+        let ready = vk::Image::from_raw(0x7d11);
+        let stale = vk::Image::from_raw(0x7d12);
+        let dependency = vk::Image::from_raw(0x7d13);
+        let color = vk::ImageAspectFlags::COLOR;
+
+        r.queue.rec.lock().image_use(dependency, color, Use::Write);
+        rec2.image_uses(&[ImageUse::color(ready, (0, 1)), ImageUse::new(stale, color, Use::Read)]);
+        let before = r.spine.open_value(slot2);
+        r.arena.life().bury(stale);
+
+        // Waiting on dependency splits the batch and redeclares the earlier uses.
+        rec2.image_use(dependency, color, Use::Read);
+        assert_eq!(rec2.failed(), Some(super::super::imagelife::USED_AFTER_RESHAPE));
+        let after = r.spine.open_value(slot2);
+        assert!(after > before);
+        assert_eq!(r.arena.life().last_of(stale)[slot2], before);
+        assert_eq!(r.arena.life().last_of(dependency)[slot2], 0);
+
+        // The new batch claimed ready. Its home barrier will start from COLOR_ATTACHMENT_OPTIMAL.
+        // Record the transition to that layout even though the draw was refused.
+        assert_eq!(r.arena.life().last_of(ready)[slot2], after);
+        let moves: Vec<_> = lines_on(&r.log, rec2.current_cb().as_raw()).into_iter()
+            .filter(|line| line.starts_with("images_move"))
+            .collect();
+        assert_eq!(moves, ["images_move 1"]);
+    }
+
     /// The layouts a list of steps leaves its images in are told in the order of the list (the moves before a command through a descriptor
     /// a shader wrote, a batch's return home).
     #[test]
@@ -6867,6 +12525,56 @@ mod tests {
         assert_eq!(merged(vec![]), vec![]);
         assert_eq!(merged(vec![(30, 40), (10, 20), (20, 25), (12, 14), (50, 60), (41, 42)]), vec![(10, 25), (30, 40), (41, 42), (50, 60)]);
         assert_eq!(merged(vec![(0, 100), (10, 20)]), vec![(0, 100)]);
+    }
+
+    /// More decommits than the list holds between two flips lose no range: every pushed range is still covered, the list stays bounded,
+    /// and only the smallest gaps are named gone too. Below the limit nothing is changed or widened.
+    #[test]
+    fn a_full_decommit_list_is_coalesced_not_dropped() {
+        // Regular case: under the limit, pushes are kept as given, in order, nothing widened.
+        let mut small = Vec::new();
+        for i in 0..8u64 {
+            assert_eq!(push_gone(&mut small, 16, (i * 0x2000, i * 0x2000 + 0x1000)), 0);
+        }
+        assert_eq!(small, (0..8u64).map(|i| (i * 0x2000, i * 0x2000 + 0x1000)).collect::<Vec<_>>());
+        // Overflow: 40 pages with 0x1000 holes, then one far page with a huge hole. Limit 16.
+        let mut list = Vec::new();
+        let mut pushed = Vec::new();
+        let mut widened = 0;
+        for i in 0..40u64 {
+            let r = (i * 0x2000, i * 0x2000 + 0x1000);
+            pushed.push(r);
+            widened += push_gone(&mut list, 16, r);
+            assert!(list.len() <= 16, "the list never grows past its limit");
+        }
+        let far = (0x4000_0000u64, 0x4000_1000u64);
+        pushed.push(far);
+        widened += push_gone(&mut list, 16, far);
+        let all = merged(list.clone());
+        for &(s, e) in &pushed {
+            assert!(all.iter().any(|&(a, b)| a <= s && e <= b), "{s:#x}..{e:#x} is still named gone");
+        }
+        assert!(widened > 0, "joining over gaps is counted");
+        // Negative control: the big hole between the packed pages and the far page is the largest gap, so it is not covered.
+        assert!(!all.iter().any(|&(a, b)| a <= 0x1000_0000 && 0x1000_0000 < b), "a far, untouched address is not named gone");
+        // Every byte covered beyond the pushed ranges is accounted by `widened`.
+        let covered: u64 = all.iter().map(|&(a, b)| b - a).sum();
+        let exact: u64 = merged(pushed).iter().map(|&(a, b)| b - a).sum();
+        assert_eq!(covered - exact, widened);
+    }
+
+    /// Ties and a limit of two still terminate within bounds and keep every range.
+    #[test]
+    fn coalescing_a_tiny_list_keeps_every_range() {
+        let mut list = Vec::new();
+        for i in 0..10u64 {
+            push_gone(&mut list, 2, (i * 0x100, i * 0x100 + 0x10));
+            assert!(list.len() <= 2);
+        }
+        let all = merged(list);
+        for i in 0..10u64 {
+            assert!(all.iter().any(|&(a, b)| a <= i * 0x100 && i * 0x100 + 0x10 <= b));
+        }
     }
 
     // ---- the world lock is gone: each queue records alone; the image store and the book are behind short locks ----
@@ -7139,6 +12847,24 @@ mod tests {
         fn track_writers(&mut self) {
             self.log.lock().push("track_writers".to_string());
         }
+        // The four live-cell proofs the store alone can give: each answers only the one view it is told about (so a forward that dropped or
+        // re-derived an argument, or fell to the trait default, shows in the answer).
+        fn live_view_layer(&self, surface: Surface, layer: u32, layers: (u32, u32)) -> Option<GuestRange> {
+            self.log.lock().push(format!("live_view_layer {:#x} {layer} {layers:?}", surface.base));
+            (layers == (0, 4) && layer == 2).then_some(GuestRange { base: surface.base + 0x200, len: 0x100 })
+        }
+        fn live_view_stamps(&self, surface: Surface, layer: u32, layers: (u32, u32), rect: super::super::images::CoverRect) -> Option<(GuestRange, u64, u64)> {
+            self.log.lock().push(format!("live_view_stamps {:#x} {layer} {layers:?} {rect:?}", surface.base));
+            (layers == (0, 4) && rect == (0, 0, 8, 8)).then_some((GuestRange { base: surface.base, len: 0x40 }, 11, 12))
+        }
+        fn live_complete_stamps(&self, surface: Surface, layer: u32, layers: (u32, u32)) -> Option<(GuestRange, u64, u64)> {
+            self.log.lock().push(format!("live_complete_stamps {:#x} {layer} {layers:?}", surface.base));
+            (layers == (0, 4)).then_some((GuestRange { base: surface.base, len: 0x40 }, 21, 22))
+        }
+        fn live_dispatch_prior(&self, base: u64, image: vk::Image, layers: (u32, u32)) -> bool {
+            self.log.lock().push(format!("live_dispatch_prior {base:#x} {} {layers:?}", image.as_raw()));
+            image.as_raw() == 7 && layers == (1, 2)
+        }
         fn set_live_flight(&mut self, _flight: Arc<super::super::lockstat::Flight>) {
             self.log.lock().push("set_live_flight".to_string());
         }
@@ -7348,6 +13074,33 @@ mod tests {
         a.live_caller(2);
         let got = log.lock().clone();
         assert_eq!(got, ["set_live_flight", "set_live_life", "live_caller 2"], "{got:?}");
+    }
+
+    /// The four live-cell proofs the store overrides reach it through the wrapper with their arguments whole: the answers are the store's (the trait
+    /// defaults would give `None`/`false`, or only the single-layer view), a view the store does not prove stays refused, and each call takes the
+    /// lock for its own length (a second call after the first would hang on the non-re-entrant mutex otherwise).
+    #[test]
+    fn live_locked_images_forward_the_live_cell_proofs_with_every_answer_and_refusal() {
+        let (a, log, _r) = rec_locked_with(RecStore::default());
+        let surface = Surface { base: 0x4000, image: vk::Image::from_raw(7), view: vk::ImageView::null(), format: vk::Format::R8G8B8A8_UNORM, extent: vk::Extent3D { width: 8, height: 8, depth: 1 }, aspect: vk::ImageAspectFlags::COLOR, image_aspect: vk::ImageAspectFlags::COLOR };
+        // The store's answers.
+        assert_eq!(a.live_view_layer(surface, 2, (0, 4)), Some(GuestRange { base: 0x4200, len: 0x100 }), "the array view is the store's, not the default's single-layer route");
+        assert_eq!(a.live_view_stamps(surface, 2, (0, 4), (0, 0, 8, 8)), Some((GuestRange { base: 0x4000, len: 0x40 }, 11, 12)));
+        assert_eq!(a.live_complete_stamps(surface, 1, (0, 4)), Some((GuestRange { base: 0x4000, len: 0x40 }, 21, 22)));
+        assert!(a.live_dispatch_prior(0x4000, vk::Image::from_raw(7), (1, 2)));
+        // The store's refusals: a different view, rectangle or image is not proved, and the wrapper does not answer for it.
+        assert_eq!(a.live_view_layer(surface, 2, (1, 3)), None);
+        assert_eq!(a.live_view_layer(surface, 3, (3, 1)), None, "even the single-layer shape the default would route is the store's to refuse");
+        assert_eq!(a.live_view_stamps(surface, 2, (0, 4), (0, 0, 4, 8)), None);
+        assert_eq!(a.live_complete_stamps(surface, 1, (1, 3)), None);
+        assert!(!a.live_dispatch_prior(0x4000, vk::Image::from_raw(8), (1, 2)));
+        assert!(!a.live_dispatch_prior(0x4000, vk::Image::from_raw(7), (0, 4)));
+        let got = log.lock().clone();
+        assert_eq!(got, [
+            "live_view_layer 0x4000 2 (0, 4)", "live_view_stamps 0x4000 2 (0, 4) (0, 0, 8, 8)", "live_complete_stamps 0x4000 1 (0, 4)", "live_dispatch_prior 0x4000 7 (1, 2)",
+            "live_view_layer 0x4000 2 (1, 3)", "live_view_layer 0x4000 3 (3, 1)", "live_view_stamps 0x4000 2 (0, 4) (0, 0, 4, 8)", "live_complete_stamps 0x4000 1 (1, 3)",
+            "live_dispatch_prior 0x4000 8 (1, 2)", "live_dispatch_prior 0x4000 7 (0, 4)",
+        ], "{got:?}");
     }
 
     /// The three trait methods the live store leaves to the default (`texture_used_range`, `refill_overwrite_sealed`, `refill_overwritten_sealed`) call the
@@ -7773,6 +13526,34 @@ mod tests {
     /// saved arena's tables do (`issue::arena::save_hole_of`, `save_hole_besides_of`, `gpu_hole_bases_of` with `first_at_or_above`,
     /// `non_resident_of`), for every form of hole; the arena adds nothing of its own.
     #[test]
+    fn live_texture_reads_split_only_confirmed_non_resident_spans() {
+        use super::super::lr::host::{ReplayHost, testing};
+        let (save, dir) = testing::save_with("lr-prt-live-read", "nonres.0.0=9000 a000\n", true);
+        let inner = Arc::new(SparseHost::new());
+        inner.wr32(0x8ffc, 0x1234_abcd);
+        inner.set_limits(0x11000, 0x9000);
+        let host: Arc<dyn Host> = Arc::new(ReplayHost::over(inner, save, 0).unwrap());
+        let rig = Rig::new(true);
+        let live = LiveArena::new(host, Arc::new(OneWindow), rig.spine.clone());
+        let queue = QueueArena::new(&live, &rig.spine, 0);
+        for arena in [&live as &dyn Arena, &queue] {
+            let r = GuestRange { base: 0x8ffc, len: 8 };
+            let mut out = [0xffu8; 8];
+            assert_eq!(arena.read(r, &mut out), Err(hole::ARENA_GAP));
+            arena.read_texture(r, &mut out).unwrap();
+            assert_eq!(out, [0xcd, 0xab, 0x34, 0x12, 0, 0, 0, 0]);
+            arena.read_texture(GuestRange { base: 0x9010, len: 8 }, &mut out).unwrap();
+            assert_eq!(out, [0; 8]);
+            for base in [0x9ffc, 0xa000, u64::MAX - 1] {
+                assert_eq!(arena.read_texture(GuestRange { base, len: 8 }, &mut out), Err(hole::ARENA_GAP));
+            }
+            assert_eq!(arena.read_texture(r, &mut out[..4]), Err("arena_read_length"));
+        }
+        drop(live);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn live_a_live_arena_over_a_replay_host_answers_the_saves_facts_as_the_saved_arenas_tables_do() {
         use super::super::issue::arena::{block_kind, first_at_or_above, gpu_hole_bases_of, non_resident_of, save_hole_besides_of, save_hole_of};
         use super::super::lr::host::{ReplayHost, testing};
@@ -7977,7 +13758,7 @@ mod tests {
         let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
         let stamp = r.spine.next_rseq();
         r.arena.words.raise(r.slot, stamp);
-        let rf = Refused { slot: r.slot, queue: u32::MAX, seq: 16516, packet: 16516, program: 0, name: "desc_gpu_resolver_no_ring", detail: None, id: 1, addr: 0x1016b006b4, flip: 12, writer: None, would: Some((0x115d100000, 0x115d100000 + 0x1560000)), ranges: 2, cause: Some("target_msaa_extent") };
+        let rf = Refused { blocked_store: None, slot: r.slot, queue: u32::MAX, seq: 16516, packet: 16516, program: 0, name: "desc_gpu_resolver_no_ring", detail: refusal_census::BookingDetail::default(), id: 1, addr: 0x1016b006b4, flip: 12, writer: None, would: Some((0x115d100000, 0x115d100000 + 0x1560000)), ranges: 2, cause: Some("target_msaa_extent") };
         r.queue.shared.ring.lock().put(stamp, rf);
         let w = hooks.wait_for_writers(BASE + 0x1000, 0x40);
         let line = stop_line(0x909970, BASE + 0x1000, 0x1008, &w, &r.queue.shared.ring.lock(), 12);
@@ -8213,6 +13994,38 @@ mod tests {
     // ---- the census counts (`lr::count`): every hole by name, every draw and dispatch by verdict ----
 
     #[test]
+    fn live_empty_color_export_is_counted_without_a_refused_writer() {
+        let rig = Rig::new(true);
+        let log = Arc::new(Mutex::new(HoleLog::default()));
+        let mut holes = LiveHoles::new(log.clone());
+        let export = super::super::drawstate::refusal::EXPORT_NO_WRITE;
+        let surface = BASE + 0x2000;
+        let draw = at(u32::MAX, 0x1000, 1);
+        let base = count::snapshot();
+
+        holes.observation(Hole::new(export, draw.packet));
+        assert!(holes.1.is_none());
+        assert!(log.lock().take().is_empty());
+        assert_eq!(count::snapshot().since(&base), count::Snapshot::default());
+        assert_eq!(
+            count::observation_rows("status", false),
+            vec![format!("NFRAME LIVE OBSERVATION phase=status name={export} count=1")]
+        );
+        call(&rig, rig.slot, Some(&draw), holes.1, "draw_refused", false, &[surface], &[]);
+        assert_eq!(rig.queue.shared.ring.lock().image_link(surface, None), None);
+
+        // A real surface failure still wins as the first hole and keeps its writer booking.
+        let failure = super::super::images::name::SURFACE_ALIAS;
+        holes.hole(Hole::new(failure, surface));
+        assert_eq!(holes.1.map(|first| first.name), Some(failure));
+        assert_eq!(log.lock().take().get(failure), Some(&1));
+        assert_eq!(count::snapshot().since(&base).holes.get(failure), Some(&1));
+        let refused = at(u32::MAX, 0x2000, 2);
+        call(&rig, rig.slot, Some(&refused), holes.1, failure, true, &[surface], &[]);
+        assert!(rig.queue.shared.ring.lock().image_link(surface, None).is_some());
+    }
+
+    #[test]
     fn live_count_a_consumer_hole_a_ring_hole_and_a_cp_hole_are_counted_by_name_and_none_is_lost_past_the_line_cap() {
         let base = count::snapshot();
         // (A call that names nothing counts nothing: must change nothing.)
@@ -8279,6 +14092,47 @@ mod tests {
         fn run(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>) -> Verdict {
             Verdict::Done
         }
+    }
+
+    /// A draw lane that accepts the draw and records one Vulkan draw call for it.
+    struct RecordingDraw;
+
+    impl DrawSkip for RecordingDraw {
+        fn skip(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>, name: &'static str) -> Verdict {
+            Verdict::Skip(name)
+        }
+        fn runs(&self) -> bool {
+            true
+        }
+        fn run(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>) -> Verdict {
+            live_draw::note_thread_call_for_test();
+            Verdict::Done
+        }
+    }
+
+    #[test]
+    fn live_draw_totals_count_a_recorded_draw_apart_from_an_accepted_draw_with_no_draw_call_and_a_refused_one() {
+        let regs = Regs::new();
+        let r = Rig::with(true, true);
+        let totals = || (DRAWS_DONE.load(Ordering::Relaxed), DRAWS_RECORDED.load(Ordering::Relaxed), DRAWS_NO_DRAW_CALL.load(Ordering::Relaxed), DRAWS_REFUSED.load(Ordering::Relaxed));
+        let at_start = totals();
+        // Accepted, no draw call recorded (a zero count, an empty scissor, an inert state or a resolve look like this to the hook).
+        *r.draws.lock().draw.lock() = Some(SendDraw(Box::new(DoneDraw)));
+        r.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 1));
+        let after_empty = totals();
+        assert!(after_empty.0 > at_start.0 && after_empty.2 > at_start.2, "accepted: counted done");
+        assert_eq!(after_empty.1, at_start.1, "an accepted draw that recorded no call is not counted recorded");
+        // Accepted with a draw call recorded.
+        *r.draws.lock().draw.lock() = Some(SendDraw(Box::new(RecordingDraw)));
+        r.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 2));
+        let after_drawn = totals();
+        assert!(after_drawn.0 > after_empty.0 && after_drawn.1 > after_empty.1, "recorded: counted done and recorded");
+        // A lane that does not run the draw: refused, neither recorded nor done.
+        let r2 = Rig::new(true);
+        let before_refused = totals();
+        r2.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 1));
+        let after_refused = totals();
+        assert!(after_refused.3 > before_refused.3, "refused");
     }
 
     #[test]
@@ -8415,7 +14269,7 @@ mod tests {
         // A host that wants nothing: nothing, even with the store locked (no lock is taken).
         {
             let _held = sh.images.lock();
-            sh.book_command(&[], &[inside, outside], &delta, r.slot, &r.spine, None, 0, None, "x", true);
+            sh.book_command(&[], &[inside, outside], &delta, r.slot, &r.spine, None, refusal_census::Command::Cp, None, "x", true, None);
         }
         assert_eq!(r.host.take_told(), (Vec::new(), 0));
         // A host that keeps: ranges, images, then the surfaces in order: held (its whole range), held at its last byte, not held (unknown).
@@ -8438,7 +14292,7 @@ mod tests {
         // A call that wrote nothing tells nothing; booking goes on to tell through `book_command`.
         sh.tell_host(&[], &Unrun::default());
         assert_eq!(r.host.take_told(), (Vec::new(), 0));
-        sh.book_command(&[], &[inside], &delta, r.slot, &r.spine, None, 0, None, "x", true);
+        sh.book_command(&[], &[inside], &delta, r.slot, &r.spine, None, refusal_census::Command::Cp, None, "x", true, None);
         assert_eq!(r.host.take_told().1, 0);
         assert!(!sh.words.covers(BASE + 0x9000, 4), "the booking itself is as before: the surface is not a word-book note");
     }
@@ -8821,5 +14675,85 @@ mod tests {
         p.side_scope_begin();
         assert!(p.graphics_for(DEPTH) && p.graphics_for(STENCIL));
         assert_eq!(p.side_scope_end(), Ok(()));
+        // The graphics-only work of the second pass (piece fixlive8b): the same default, and nothing opens.
+        assert!(p.graphics_work_offered());
+        assert!(p.graphics_work());
+    }
+
+    // ---- graphics-only work (clears, multisample depth copies, render passes) of a compute queue: piece fixlive8b ----
+
+    #[test]
+    fn side2_graphics_work_opens_one_side_batch_inside_a_scope_for_every_kind_of_work() {
+        let (fake, spine, slot, log, mut rec) = side_rig(true);
+        assert!(rec.graphics_work_offered(), "a made-up device report that offers side batches");
+        // Outside a scope the answer stays the queue's own: no batch opens.
+        assert!(!rec.graphics_work());
+        assert!(fake.sides.lock().is_empty());
+        let first = rec.cmd();
+        // Two producers (a clear, then a pass) in one scope share one side batch; the colour work between them goes into it too.
+        let outcome = crate::gpu::native_frame::issue::seam::graphics_scoped(&mut rec, |rec| {
+            assert!(rec.graphics_work());
+            let image = vk::Image::from_raw(0x7300);
+            rec.image_use(image, DEPTH, Use::TransferDst);
+            let cb = rec.cmd();
+            assert_ne!(cb, first, "the commands go into the side batch's command buffer");
+            assert!(rec.graphics_work(), "a second producer of the scope joins it");
+            rec.image_use(vk::Image::from_raw(0x7301), vk::ImageAspectFlags::COLOR, Use::Color);
+            assert_eq!(rec.cmd(), cb);
+            Ok(cb)
+        });
+        let cb = outcome.unwrap();
+        let sides = fake.sides.lock().clone();
+        assert_eq!(sides.len(), 1, "one batch split for the whole scope");
+        assert_eq!(sides[0], (slot, 1, 1, cb.as_raw()));
+        let on_side = log.lock().iter().filter(|(c, _)| *c == cb.as_raw()).count();
+        assert!(on_side > 0);
+        let next = rec.cmd();
+        assert_ne!(next, cb);
+        spine.flush(slot).unwrap();
+        let submits: Vec<u64> = fake.submits.lock().iter().filter(|s| s.0 == slot).map(|s| s.1).collect();
+        assert_eq!(submits, [1, 2], "the batch before and the batch after the side batch");
+    }
+
+    #[test]
+    fn side2_a_scope_with_no_graphics_work_changes_nothing() {
+        let (fake, spine, slot, _log, mut rec) = side_rig(true);
+        let first = rec.cmd();
+        // A scope whose work is a colour copy or nothing at all: no batch closes early, nothing is queued.
+        let r = crate::gpu::native_frame::issue::seam::graphics_scoped(&mut rec, |rec| {
+            rec.image_use(vk::Image::from_raw(0x7310), vk::ImageAspectFlags::COLOR, Use::TransferDst);
+            Ok(rec.cmd())
+        });
+        assert_eq!(r.unwrap(), first, "still the batch the work began in");
+        let r: Result<(), &'static str> = crate::gpu::native_frame::issue::seam::graphics_scoped(&mut rec, |_| Err("refused_before_recording"));
+        assert_eq!(r, Err("refused_before_recording"), "the work's refusal comes back unchanged");
+        assert!(fake.sides.lock().is_empty());
+        spine.flush(slot).unwrap();
+        let submits: Vec<u64> = fake.submits.lock().iter().filter(|s| s.0 == slot).map(|s| s.1).collect();
+        assert_eq!(submits, [1]);
+    }
+
+    #[test]
+    fn side2_graphics_work_where_the_device_offers_no_side_batch_keeps_the_refusal() {
+        let (fake, _spine, _slot, _log, mut rec) = side_rig(false);
+        assert!(!rec.graphics_work_offered(), "a made-up device report whose main family lacks GRAPHICS: the named refusal stays");
+        rec.side_scope_begin();
+        assert!(!rec.graphics_work());
+        rec.side_scope_end().unwrap();
+        assert!(fake.sides.lock().is_empty());
+    }
+
+    #[test]
+    fn side2_a_graphics_queue_records_graphics_work_itself() {
+        let (fake, spine, _slot, log, _rec) = side_rig(true);
+        let host = Arc::new(SparseHost::new());
+        let arena = Arc::new(LiveArena::new(host, Arc::new(OneWindow), spine.clone()));
+        let leaf = Arc::new(RenderLeaf::new(Box::new(|_| {})));
+        let mut rec = SpineRecorder::new(spine.clone(), 0, arena, Box::new(LogOps(log.clone(), fake.clone())), leaf);
+        assert!(rec.graphics_work_offered() && rec.graphics_work());
+        rec.side_scope_begin();
+        assert!(rec.graphics_work());
+        rec.side_scope_end().unwrap();
+        assert!(fake.sides.lock().is_empty());
     }
 }

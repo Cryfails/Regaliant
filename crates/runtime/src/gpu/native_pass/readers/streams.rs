@@ -14,7 +14,10 @@
 //! and is read here only as an exclusion check, never as a value source.
 //!
 //! The field stays `awaiting_g6_g7_proof` until the deciding G6 and G7
-//! counters of the proof lane print zero violations. Nothing here reads a
+//! counters of the proof lane print zero violations. `proof.rs` joins its
+//! printed checks into one report result (`note_walk_proof`) and marks a
+//! window whose live proof rows break a rule (`note_proof_broken`); the
+//! result only gates, it never supplies a value. Nothing here reads a
 //! command word, a register of the port, or the shader binary store.
 //!
 //! Row draws (the Spot function's consumer `+ab57d0`) have their own receipt,
@@ -103,16 +106,200 @@ pub(super) fn wants(rva: u64) -> bool {
     (rva == RETIRE_SITE || rva == BIND_SITE) && enabled()
 }
 
-/// The proof lane's G6 and G7 counters have no zero-violation print in this
-/// tree. The integration replaces this with the joined counter result.
+/// The walk's G6 and G7 result, joined from the proof lane's own counters (`WALK_PROOF`): see
+/// [`ProofLatch::refusal`].
 pub(super) fn g6_g7_proved() -> bool {
-    false
+    WALK_PROOF.refusal(ProofGate::now()).is_none()
 }
 
-/// The same for row draws. It is its own proof: a walk proof never credits rows, and the row G6r and G7r
-/// counters have no zero-violation print in this tree.
+/// The same for row draws. It is its own proof: a walk proof never credits rows. See [`row_refusal`].
 pub(super) fn g6_g7_rows_proved() -> bool {
-    false
+    row_refusal().is_none()
+}
+
+// ------------------------------------------------------------ G6 and G7 join
+
+/// What one proof report decided for the walk's deciding G6 and G7 checks. `proof.rs` joins the printed
+/// checks; this file only keeps the result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProofOutcome {
+    /// Every deciding check printed `observed` with zero violations, under the mapping it was armed with.
+    Proved,
+    /// At least one deciding check printed a nonzero violation count.
+    Violations,
+    /// A deciding check was missing, printed twice, undecided or without population, or the mapping moved.
+    Unavailable,
+}
+
+impl ProofOutcome {
+    const fn code(self) -> u64 {
+        match self {
+            Self::Proved => 1,
+            Self::Violations => 2,
+            Self::Unavailable => 3,
+        }
+    }
+}
+
+/// The window a credit is asked in.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ProofGate {
+    pub(super) tag: u64,
+    pub(super) generation: u64,
+    pub(super) mapping: u64,
+}
+
+impl ProofGate {
+    fn now() -> Self {
+        Self {
+            tag: TAG.load(Acquire),
+            generation: ROW_GEN.load(Acquire),
+            mapping: crate::mem::MAP_GEN.load(Acquire),
+        }
+    }
+}
+
+/// The latest proof report, behind a sequence word (even is stable), and the proof lane's live marks.
+pub(super) struct ProofLatch {
+    seq: AtomicU64,
+    outcome: AtomicU64,
+    epoch: AtomicU64,
+    generation: AtomicU64,
+    mapping: AtomicU64,
+    /// 1 + the mapping generation under which a report printed violations. A later report never clears it.
+    violated: AtomicU64,
+    /// The epoch the proof lane is armed for.
+    armed: AtomicU64,
+    /// The epoch whose live proof rows broke a deciding rule or left a hole.
+    broken: AtomicU64,
+}
+
+impl ProofLatch {
+    pub(super) const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            outcome: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+            mapping: AtomicU64::new(0),
+            violated: AtomicU64::new(0),
+            armed: AtomicU64::new(0),
+            broken: AtomicU64::new(0),
+        }
+    }
+
+    /// One report of `epoch`. `generation` is the row generation when it is noted, `mapping` the mapping
+    /// generation its window was armed and joined under. The latest report replaces the earlier one.
+    pub(super) fn note(&self, epoch: u64, outcome: ProofOutcome, generation: u64, mapping: u64) {
+        if outcome == ProofOutcome::Violations {
+            self.violated.store(mapping.wrapping_add(1), Release);
+        }
+        loop {
+            let seq = self.seq.load(Acquire);
+            if seq & 1 == 0 && self.seq.compare_exchange(seq, seq + 1, AcqRel, Relaxed).is_ok() {
+                std::sync::atomic::fence(Release);
+                self.outcome.store(outcome.code(), Relaxed);
+                self.epoch.store(epoch, Relaxed);
+                self.generation.store(generation, Relaxed);
+                self.mapping.store(mapping, Relaxed);
+                self.seq.store(seq + 2, Release);
+                return;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    pub(super) fn arm(&self, epoch: u64) {
+        self.armed.store(epoch, Release);
+    }
+
+    pub(super) fn breaks(&self, epoch: u64) {
+        if epoch != 0 {
+            self.broken.store(epoch, Release);
+        }
+    }
+
+    /// Whether `epoch`'s own live proof rows broke a deciding rule or left a hole (the latest mark only).
+    pub(super) fn broke(&self, epoch: u64) -> bool {
+        epoch != 0 && self.broken.load(Acquire) == epoch
+    }
+
+    fn snapshot(&self) -> Option<[u64; 4]> {
+        let before = self.seq.load(Acquire);
+        if before & 1 != 0 {
+            return None;
+        }
+        let words = [&self.outcome, &self.epoch, &self.generation, &self.mapping].map(|cell| cell.load(Relaxed));
+        std::sync::atomic::fence(Acquire);
+        (self.seq.load(Relaxed) == before).then_some(words)
+    }
+
+    /// `None` only when all hold: the latest report proved every deciding check under the mapping of now; no
+    /// report under this mapping printed violations; it came from an earlier window and a later arm; the proof
+    /// lane is armed for this window; and none of this window's live proof rows broke a rule or left a hole.
+    /// The report never lends a value: the receipt keeps its own read, lifetime and checks.
+    pub(super) fn refusal(&self, gate: ProofGate) -> Option<&'static str> {
+        let Some([outcome, epoch, generation, mapping]) = self.snapshot() else { return Some("proof_report_torn") };
+        if outcome == 0 {
+            return Some("proof_report_unseen");
+        }
+        if self.violated.load(Acquire) == gate.mapping.wrapping_add(1) {
+            return Some("proof_violations_under_mapping");
+        }
+        if outcome == ProofOutcome::Violations.code() {
+            return Some("proof_report_violations");
+        }
+        if outcome != ProofOutcome::Proved.code() {
+            return Some("proof_report_unavailable");
+        }
+        if mapping != gate.mapping {
+            return Some("proof_mapping_changed");
+        }
+        if gate.tag == 0 || gate.tag == epoch || gate.generation <= generation {
+            return Some("proof_window_not_earlier");
+        }
+        if self.armed.load(Acquire) != gate.tag {
+            return Some("proof_lane_unarmed");
+        }
+        if self.broken.load(Acquire) == gate.tag {
+            return Some("proof_live_violation_or_hole");
+        }
+        None
+    }
+}
+
+static WALK_PROOF: ProofLatch = ProofLatch::new();
+
+/// The proof lane's report of `epoch` for the walk. `mapping` is the generation the window was armed and
+/// joined under; the row generation of now marks which arms come after it.
+pub(super) fn note_walk_proof(epoch: u64, outcome: ProofOutcome, mapping: u64) {
+    WALK_PROOF.note(epoch, outcome, ROW_GEN.load(Acquire), mapping);
+}
+
+/// The proof lane armed for `epoch` (0 when it stops).
+pub(super) fn note_proof_armed(epoch: u64) {
+    WALK_PROOF.arm(epoch);
+}
+
+/// A live proof row of `epoch` broke a deciding rule, failed its reads or was dropped.
+pub(super) fn note_proof_broken(epoch: u64) {
+    WALK_PROOF.breaks(epoch);
+}
+
+/// The report join's check that its own window had no live break, even one outside its scored ticks.
+pub(super) fn proof_broken(epoch: u64) -> bool {
+    WALK_PROOF.broke(epoch)
+}
+
+/// The row proof: G6r-1 clean in the row counters, then G7r. G7r needs the row draw's own index bind
+/// against its table's slot 0 and the compacted range; no hook observes that bind, so G7r has no population
+/// and rows stay unproved under that name.
+fn row_refusal() -> Option<&'static str> {
+    match g6r1_state() {
+        "clean" => Some("g7r_row_index_bind_unobserved"),
+        "violations" => Some("g6r1_violations"),
+        _ => Some("g6r1_undecided"),
+    }
 }
 
 // ------------------------------------------------------------ descriptors
@@ -1752,6 +1939,12 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, epoch: 
     }
     let _ = write!(line, " unknown_vs=unavailable init_join=unavailable");
     let _ = writeln!(out, "{line}");
+    let walk = WALK_PROOF.refusal(ProofGate::now());
+    let rows = row_refusal();
+    let _ = writeln!(out,
+        "NPASS STREAM_PROOF label={label} field=stream.selection walk={} walk_reason={} rows={} rows_reason={}",
+        if walk.is_none() { "proved" } else { "refused" }, walk.unwrap_or("proved"),
+        if rows.is_none() { "proved" } else { "refused" }, rows.unwrap_or("proved"));
     for (name, example) in [("valid", &FIRST_VALID), ("failed", &FIRST_FAILED)] {
         if let Some([table, digest, position, index, counts, verdict]) = example.read() {
             let verdict = if name == "failed" {
@@ -1778,10 +1971,14 @@ fn render_rows(out: &mut String, label: &str) {
         let sum: u64 = ROW_COUNTS.iter().map(|stripe| stripe.0[index].load(Relaxed)).sum();
         let _ = write!(line, " {name}={sum}");
     }
+    let _ = writeln!(out, "{line} g6r1_state={}", g6r1_state());
+}
+
+fn g6r1_state() -> &'static str {
     let violations = row_sum(RowCount::G6r1PlainDiff) + row_sum(RowCount::G6r1Root0Diff);
     // A violation is decisive whatever else is missing. Clean needs a chain admitted, a root word compare done
     // and nothing unread; anything else is undecided.
-    let state = if violations != 0 {
+    if violations != 0 {
         "violations"
     } else if row_sum(RowCount::G6r1Admitted) == 0
         || row_sum(RowCount::G6r1Root0Compared) == 0
@@ -1790,8 +1987,7 @@ fn render_rows(out: &mut String, label: &str) {
         "undecided"
     } else {
         "clean"
-    };
-    let _ = writeln!(out, "{line} g6r1_state={state}");
+    }
 }
 
 /// The statics (switch, tag, row generation, counters) are shared by the tests that arm them, here and in the
@@ -3145,5 +3341,99 @@ mod tests {
         assert!(state().trim_end().ends_with("g6r1_state=undecided"), "{}", state());
         set_switch(false);
         arm(11);
+    }
+
+    fn proof_gate(tag: u64, generation: u64, mapping: u64) -> ProofGate {
+        ProofGate { tag, generation, mapping }
+    }
+
+    #[test]
+    fn a_walk_proof_credits_only_a_later_armed_clean_window_under_its_mapping() {
+        let latch = ProofLatch::new();
+        let gate = proof_gate(6, 11, 3);
+        assert_eq!(latch.refusal(gate), Some("proof_report_unseen"));
+        latch.arm(6);
+        // Undecided and violating reports never credit.
+        latch.note(5, ProofOutcome::Unavailable, 10, 3);
+        assert_eq!(latch.refusal(gate), Some("proof_report_unavailable"));
+        latch.note(5, ProofOutcome::Proved, 10, 3);
+        assert_eq!(latch.refusal(gate), None);
+        // The report's own window, an arm not after it, another mapping, an unarmed lane, a live break.
+        assert_eq!(latch.refusal(proof_gate(5, 11, 3)), Some("proof_window_not_earlier"));
+        assert_eq!(latch.refusal(proof_gate(6, 10, 3)), Some("proof_window_not_earlier"));
+        assert_eq!(latch.refusal(proof_gate(0, 11, 3)), Some("proof_window_not_earlier"));
+        assert_eq!(latch.refusal(proof_gate(6, 11, 4)), Some("proof_mapping_changed"));
+        assert_eq!(latch.refusal(proof_gate(7, 12, 3)), Some("proof_lane_unarmed"));
+        latch.breaks(7);
+        assert_eq!(latch.refusal(gate), None, "a break of another window does not refuse this one");
+        latch.breaks(6);
+        assert_eq!(latch.refusal(gate), Some("proof_live_violation_or_hole"));
+        // A violation under a mapping is never cleared by a later proved report under it.
+        let latch = ProofLatch::new();
+        latch.arm(8);
+        latch.note(5, ProofOutcome::Violations, 10, 3);
+        assert_eq!(latch.refusal(proof_gate(8, 13, 3)), Some("proof_violations_under_mapping"));
+        latch.note(7, ProofOutcome::Proved, 12, 3);
+        assert_eq!(latch.refusal(proof_gate(8, 13, 3)), Some("proof_violations_under_mapping"));
+        latch.note(7, ProofOutcome::Proved, 12, 4);
+        assert_eq!(latch.refusal(proof_gate(8, 13, 4)), None);
+    }
+
+    #[test]
+    fn a_valid_receipt_is_credited_only_through_a_holding_walk_proof() {
+        let (memory, _) = mesh();
+        let lives = Lives::<8>::new();
+        let store = Kept::<8>::new();
+        lives.install(TABLE);
+        let receipt = look_keep(&memory, &lives, &store, run());
+        let latch = ProofLatch::new();
+        latch.arm(6);
+        latch.note(5, ProofOutcome::Proved, 10, 3);
+        let credit = |gate| stream_table(Some(&receipt), lives.lookup(TABLE), &store, latch.refusal(gate).is_none());
+        let table = credit(proof_gate(6, 11, 3)).expect("proved walk, valid kept receipt");
+        assert_eq!(table.source(), TABLE);
+        // The table is the receipt's own read, not the proof's.
+        assert!(table.compare(&store.get(TABLE, receipt.born, receipt.digest).unwrap().bytes).is_ok());
+        assert_eq!(credit(proof_gate(5, 11, 3)).unwrap_err(), TableRefusal::AwaitingProof);
+        // The proof never lifts a structural refusal.
+        lives.retire(TABLE);
+        assert_eq!(credit(proof_gate(6, 11, 3)).unwrap_err(), TableRefusal::BindingUnproven);
+    }
+
+    #[test]
+    fn rows_stay_unproved_without_a_row_index_bind_population() {
+        let _serial = serial();
+        set_switch(true);
+        arm(EPOCH);
+        assert_eq!(row_refusal(), Some("g6r1_undecided"));
+        row_bump(EPOCH, RowCount::G6r1Admitted);
+        row_bump(EPOCH, RowCount::G6r1Root0Compared);
+        assert_eq!(g6r1_state(), "clean");
+        // G6r-1 clean alone is not the row proof: G7r has nothing that observes the row draw's index bind.
+        assert_eq!(row_refusal(), Some("g7r_row_index_bind_unobserved"));
+        assert!(!g6_g7_rows_proved());
+        row_bump(EPOCH, RowCount::G6r1PlainDiff);
+        assert_eq!(row_refusal(), Some("g6r1_violations"));
+        let mut out = String::new();
+        render(&mut out, "T", EPOCH);
+        let line = out.lines().find(|line| line.starts_with("NPASS STREAM_PROOF ")).expect("proof line");
+        assert!(line.ends_with(" rows=refused rows_reason=g6r1_violations"), "{line}");
+        assert!(line.contains(" walk=refused walk_reason="), "{line}");
+        set_switch(false);
+        arm(11);
+    }
+
+    #[test]
+    fn a_live_break_is_read_back_only_for_its_own_epoch() {
+        let latch = ProofLatch::new();
+        // Negative: nothing marked, and epoch 0 never reads as broken.
+        assert!(!latch.broke(6) && !latch.broke(0));
+        latch.breaks(0);
+        assert!(!latch.broke(0));
+        // Positive: the marked window reads broken; another window does not.
+        latch.breaks(6);
+        assert!(latch.broke(6) && !latch.broke(7));
+        latch.breaks(7);
+        assert!(latch.broke(7) && !latch.broke(6));
     }
 }

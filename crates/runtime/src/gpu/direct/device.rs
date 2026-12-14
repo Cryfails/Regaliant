@@ -1,6 +1,7 @@
 //! Device features for the native shader-object device.
 
 use ash::{ext, vk};
+use crate::gpu::offer_mesh::MeshOffer;
 use std::ffi::{CStr, c_char};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,10 +15,21 @@ pub(in crate::gpu) fn tool_enabled() -> bool {
     TOOL.load(Ordering::Relaxed)
 }
 
+/// The most stages one graphics bind names (`Capabilities::bind_slots`).
+pub(crate) const MAX_BIND_SLOTS: usize = 6;
+
 /// The Vulkan rules use enabled features, which can differ from support.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Capabilities {
     pub geometry_shader: bool,
+    /// The core feature `tessellationShader`, enabled where the device reports it (`vk/mod.rs`), with the two limits a tessellation draw is checked against
+    /// (`maxTessellationGenerationLevel`, `maxTessellationPatchSize`; 0 where the feature is off). With it enabled every draw binds the control and
+    /// evaluation stages (null for a draw that is not a tessellation draw; VUID-vkCmdDraw-None-08688 and -08689).
+    pub tessellation: bool,
+    pub tess_max_level: u32,
+    pub tess_max_patch: u32,
+    /// `maxComputeWorkGroupInvocations`: the most invocations of a thread group (the hull pass of a tessellation draw runs a group of whole patches).
+    pub compute_group_max: u32,
     pub depth_bounds: bool,
     pub depth_clamp: bool,
     pub depth_clip: bool,
@@ -114,9 +126,47 @@ pub(crate) struct Capabilities {
     /// attachment"), which no storage view names (a storage view of a loop image is refused there). With `unifiedImageLayouts` (false here) the image
     /// stays in GENERAL and the info structure turns the loop on.
     pub feedback_loop_optimal: bool,
+    /// What the device offers of the mesh stage (`VK_EXT_mesh_shader`, `offer_mesh`), as the device was created with it: `offered()` is true when the extension
+    /// and the `meshShader` feature are enabled, and then every graphics bind names the mesh stage (null for a draw that is not a mesh draw). The geometry
+    /// set of a draw runs as a mesh shader (`native_frame::draw::vgt_gs`).
+    pub mesh: MeshOffer,
+    /// VK_KHR_fragment_shading_rate as enabled (covdbz4): the pipeline rate command, the attachment, the limits and the sizes shaded at. Off
+    /// (`FsrCaps::OFF`) where the extension or the features are not offered: every draw then shades at full rate, a named fallback.
+    pub fsr: crate::gpu::offer::FsrCaps,
 }
 
 impl Capabilities {
+    /// The shader stages one graphics bind names: vertex and fragment, the geometry slot where the device enables geometryShader, and the control and
+    /// evaluation slots where it enables tessellationShader, and the mesh slot where it enables meshShader. Enabled stages may be bound null.
+    pub const fn bind_slots(&self) -> usize {
+        2 + self.geometry_shader as usize + 2 * self.tessellation as usize + self.mesh.offered() as usize
+    }
+
+    /// Builds one graphics bind. Optional stages follow vertex and fragment in this order: geometry, tessellation control and evaluation, then mesh.
+    pub fn bind_list(
+        &self, vertex: vk::ShaderEXT, fragment: vk::ShaderEXT, geometry: vk::ShaderEXT, tess: (vk::ShaderEXT, vk::ShaderEXT), mesh: vk::ShaderEXT,
+    ) -> ([vk::ShaderStageFlags; MAX_BIND_SLOTS], [vk::ShaderEXT; MAX_BIND_SLOTS], usize) {
+        let mut stages = [vk::ShaderStageFlags::empty(); MAX_BIND_SLOTS];
+        let mut handles = [vk::ShaderEXT::null(); MAX_BIND_SLOTS];
+        stages[..2].copy_from_slice(&[vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT]);
+        handles[..2].copy_from_slice(&[vertex, fragment]);
+        let mut len = 2;
+        if self.geometry_shader {
+            (stages[len], handles[len]) = (vk::ShaderStageFlags::GEOMETRY, geometry);
+            len += 1;
+        }
+        if self.tessellation {
+            (stages[len], handles[len]) = (vk::ShaderStageFlags::TESSELLATION_CONTROL, tess.0);
+            (stages[len + 1], handles[len + 1]) = (vk::ShaderStageFlags::TESSELLATION_EVALUATION, tess.1);
+            len += 2;
+        }
+        if self.mesh.offered() {
+            (stages[len], handles[len]) = (vk::ShaderStageFlags::MESH_EXT, mesh);
+            len += 1;
+        }
+        (stages, handles, len)
+    }
+
     /// Whether the device sets the line rasterization mode as dynamic state (one of the two modes beyond `DEFAULT` is offered).
     pub const fn line_modes(&self) -> bool {
         self.line_bresenham || self.line_rectangular
@@ -139,11 +189,12 @@ impl Capabilities {
 
     /// A device report that offers nothing optional and has no multisample counts: the base of the made-up reports of the tests (`..Capabilities::OFF`).
     pub const OFF: Capabilities = Capabilities {
-        geometry_shader: false, depth_bounds: false, depth_clamp: false, depth_bias_clamp: false, depth_clip: false, alpha_to_one: false, logic_op: false,
+        geometry_shader: false, tessellation: false, tess_max_level: 0, tess_max_patch: 0, compute_group_max: 0, depth_bounds: false, depth_clamp: false, depth_bias_clamp: false, depth_clip: false, alpha_to_one: false, logic_op: false,
         max_indirect_count: 1, draw_indirect_first_instance: false, fill_mode_non_solid: false, wide_lines: false, legacy_vertex_attributes: false,
         depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, index_uint8: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0], sample_rate_shading: false, attachment_feedback_loop: false, feedback_loop_optimal: false,
         line_stipple_rectangular: false, line_stipple_bresenham: false, max_discard_rectangles: 0, conservative_over: false, conservative_under: false,
-        conservative_degenerate_triangles: false, conservative_degenerate_lines: false, conservative_point_and_line: false,
+        conservative_degenerate_triangles: false, conservative_degenerate_lines: false, conservative_point_and_line: false, mesh: MeshOffer::NONE,
+        fsr: crate::gpu::offer::FsrCaps::OFF,
         color_sample_counts: vk::SampleCountFlags::empty(), depth_sample_counts: vk::SampleCountFlags::empty(), no_attachment_sample_counts: vk::SampleCountFlags::empty(),
         standard_sample_locations: false, sample_locations: false, sample_location_counts: vk::SampleCountFlags::empty(), sample_location_grid: [0, 0],
         sample_location_grids: [[0; 2]; 5], sample_location_range: [0.0; 2], sample_location_bits: 0, variable_sample_locations: false,
@@ -200,6 +251,13 @@ pub(in crate::gpu) fn set_depth_clamp_range() -> Option<SetDepthClampRange> {
     CLAMP_RANGE.get().copied()
 }
 
+static DRAW_MESH_TASKS: std::sync::OnceLock<vk::PFN_vkCmdDrawMeshTasksEXT> = std::sync::OnceLock::new();
+
+/// `vkCmdDrawMeshTasksEXT`, loaded when the device enables VK_EXT_mesh_shader.
+pub(in crate::gpu) fn draw_mesh_tasks() -> Option<vk::PFN_vkCmdDrawMeshTasksEXT> {
+    DRAW_MESH_TASKS.get().copied()
+}
+
 /// `vkCmdSetDepthBias2EXT(commandBuffer, pDepthBiasInfo)`, loaded when the device enables VK_EXT_depth_bias_control.
 pub(in crate::gpu) type SetDepthBias2 = unsafe extern "system" fn(vk::CommandBuffer, *const vk::DepthBiasInfoEXT<'_>);
 static DEPTH_BIAS2: std::sync::OnceLock<SetDepthBias2> = std::sync::OnceLock::new();
@@ -244,7 +302,7 @@ pub(crate) struct UnifiedImageLayoutsFeatures {
     s_type: vk::StructureType,
     p_next: *mut std::ffi::c_void,
     unified_image_layouts: vk::Bool32,
-    unified_image_layouts_video: vk::Bool32,
+    pub(in crate::gpu) unified_image_layouts_video: vk::Bool32,
 }
 
 impl Default for UnifiedImageLayoutsFeatures {
@@ -319,6 +377,10 @@ pub(in crate::gpu) struct Report {
     pub conservative_degenerate_triangles: bool,
     pub conservative_degenerate_lines: bool,
     pub conservative_point_and_line: bool,
+    /// What the device reports of the mesh stage (`offer_mesh`, read with the device report): None offered is `MeshOffer::NONE`.
+    pub mesh: MeshOffer,
+    /// What the device report says of fragment shading rates (`FsrCaps::of`; `FsrCaps::OFF` where the extension is not offered).
+    pub fsr: crate::gpu::offer::FsrCaps,
 }
 
 /// Feature structures are kept alive through vkCreateDevice.
@@ -344,7 +406,12 @@ pub(in crate::gpu) struct Enable {
     feedback_layout: vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT<'static>,
     feedback_dynamic: vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT<'static>,
     unified: UnifiedImageLayoutsFeatures,
+    /// VkPhysicalDeviceFragmentShadingRateFeaturesKHR as enabled: the pipeline and attachment rates where the report offers them, never the
+    /// primitive rate.
+    fsr_features: vk::PhysicalDeviceFragmentShadingRateFeaturesKHR<'static>,
     has_eds3: bool,
+    /// `meshShader` (and nothing of the task stage): the geometry set's mesh form.
+    mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT<'static>,
     /// VK_EXT_shader_stencil_export (no feature structure): a pixel shader's export to the Z target writes the stencil reference
     /// (`FragStencilRefEXT`, `rdna::translate::mem::mrtz`).
     stencil_export: bool,
@@ -480,7 +547,11 @@ impl Enable {
             conservative_degenerate_lines = props.degenerate_lines_rasterized != vk::FALSE;
             conservative_point_and_line = props.conservative_point_and_line_rasterization != vk::FALSE;
         }
-        Self::from_report(has, core, limits, Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, index_uint8, bias_control, line, feedback_layout, feedback_dynamic, unified, locs, loc_grids, max_discard_rectangles, conservative_underestimation, conservative_degenerate_triangles, conservative_degenerate_lines, conservative_point_and_line })
+        // (The mesh facts are the report's own, read once with it: `offer_mesh::MeshOffer::query`.)
+        let mesh = crate::gpu::offer::current().map_or(MeshOffer::NONE, |o| o.report.mesh);
+        // The shading rates the device reports (read once with the rest of the report, `offer::Report::query`).
+        let fsr = crate::gpu::offer::current().map_or(crate::gpu::offer::FsrCaps::OFF, |o| crate::gpu::offer::FsrCaps::of(&o.report));
+        Self::from_report(has, core, limits, Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, index_uint8, bias_control, line, feedback_layout, feedback_dynamic, unified, locs, loc_grids, max_discard_rectangles, conservative_underestimation, conservative_degenerate_triangles, conservative_degenerate_lines, conservative_point_and_line, mesh, fsr })
     }
 
     /// What the device enables, from what it reports: the queried feature structures (`Report`), the names of the extensions it offers
@@ -492,7 +563,9 @@ impl Enable {
         limits: &vk::PhysicalDeviceLimits,
         report: Report,
     ) -> Option<Self> {
-        let Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, index_uint8, bias_control, line, feedback_layout, feedback_dynamic, unified, locs, loc_grids, max_discard_rectangles, conservative_underestimation, conservative_degenerate_triangles, conservative_degenerate_lines, conservative_point_and_line } = report;
+        let Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, index_uint8, bias_control, line, feedback_layout, feedback_dynamic, unified, locs, loc_grids, max_discard_rectangles, conservative_underestimation, conservative_degenerate_triangles, conservative_degenerate_lines, conservative_point_and_line, mesh, fsr } = report;
+        // Fragment shading rates: the extension named by the device and the features the report holds, as enabled.
+        let fsr = if has(c"VK_KHR_fragment_shading_rate") { fsr } else { crate::gpu::offer::FsrCaps::OFF };
         let has_eds3 = has(ext::extended_dynamic_state3::NAME);
         let line_name: &'static CStr = if has(LINE_RASTERIZATION_EXT) { LINE_RASTERIZATION_EXT } else { LINE_RASTERIZATION_KHR };
         if object.shader_object == vk::FALSE {
@@ -522,6 +595,10 @@ impl Enable {
             sample_location_bits: locs.sample_location_sub_pixel_bits,
             variable_sample_locations: locs.variable_sample_locations != vk::FALSE,
             geometry_shader: core.geometry_shader != vk::FALSE,
+            tessellation: core.tessellation_shader != vk::FALSE,
+            tess_max_level: if core.tessellation_shader != vk::FALSE { limits.max_tessellation_generation_level } else { 0 },
+            tess_max_patch: if core.tessellation_shader != vk::FALSE { limits.max_tessellation_patch_size } else { 0 },
+            compute_group_max: limits.max_compute_work_group_invocations,
             depth_bounds: core.depth_bounds != vk::FALSE,
             depth_clamp: core.depth_clamp != vk::FALSE,
             depth_clip: clip.depth_clip_enable != vk::FALSE,
@@ -559,6 +636,9 @@ impl Enable {
             conservative_point_and_line: conservative_over && conservative_point_and_line,
             attachment_feedback_loop: loop_offered,
             feedback_loop_optimal: loop_offered && !unified_on,
+            // The mesh stage is enabled where the device offers its extension and feature (and the extension's name is among the names asked for).
+            mesh: if mesh.offered() && has(c"VK_EXT_mesh_shader") { mesh } else { MeshOffer::NONE },
+            fsr,
             max_indirect_count: if core.multi_draw_indirect != vk::FALSE { limits.max_draw_indirect_count } else { 1 },
         };
         // Rebuild the feature structs to drop query links and any bits the emitter does not use.
@@ -609,11 +689,20 @@ impl Enable {
             feedback_layout: vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::default().attachment_feedback_loop_layout(capabilities.attachment_feedback_loop),
             feedback_dynamic: vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT::default().attachment_feedback_loop_dynamic_state(capabilities.attachment_feedback_loop),
             unified: UnifiedImageLayoutsFeatures { unified_image_layouts: vk::Bool32::from(unified_on), ..Default::default() },
+            mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(capabilities.mesh.offered()),
+            fsr_features: vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default()
+                .pipeline_fragment_shading_rate(capabilities.fsr.pipeline)
+                .attachment_fragment_shading_rate(capabilities.fsr.attachment),
             capabilities,
             has_eds3,
             stencil_export: has(c"VK_EXT_shader_stencil_export"),
             post_depth_coverage: has(c"VK_EXT_post_depth_coverage"),
         })
+    }
+
+    /// The shading rate features as enabled by the device creation chain.
+    pub(in crate::gpu) fn fsr(&self) -> crate::gpu::offer::FsrCaps {
+        self.capabilities.fsr
     }
 
     fn names(&self) -> impl Iterator<Item = &'static CStr> {
@@ -641,6 +730,8 @@ impl Enable {
             (self.capabilities.attachment_feedback_loop, FEEDBACK_LOOP_LAYOUT),
             (self.capabilities.attachment_feedback_loop, FEEDBACK_LOOP_DYNAMIC_STATE),
             (self.capabilities.attachment_feedback_loop && !self.capabilities.feedback_loop_optimal, UNIFIED_IMAGE_LAYOUTS),
+            (self.capabilities.mesh.offered(), c"VK_EXT_mesh_shader"),
+            (self.capabilities.fsr.pipeline || self.capabilities.fsr.attachment, ash::khr::fragment_shading_rate::NAME),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
@@ -702,6 +793,12 @@ impl Enable {
             if !self.capabilities.feedback_loop_optimal {
                 info = info.push_next(&mut self.unified);
             }
+        }
+        if self.capabilities.mesh.offered() {
+            info = info.push_next(&mut self.mesh);
+        }
+        if self.capabilities.fsr.pipeline || self.capabilities.fsr.attachment {
+            info = info.push_next(&mut self.fsr_features);
         }
         info
     }
@@ -787,6 +884,18 @@ impl Enable {
                     }
                 }
             }
+            if features.capabilities.mesh.offered() {
+                // SAFETY: the name is the extension's command and the device enabled it; the signature is the specification's. A device that does not
+                // give the command offers no mesh draws.
+                let f = unsafe { instance.get_device_proc_addr(device.handle(), c"vkCmdDrawMeshTasksEXT".as_ptr()) };
+                match f {
+                    Some(f) => {
+                        let _ = DRAW_MESH_TASKS.set(unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkCmdDrawMeshTasksEXT>(f) });
+                        crate::gpu::offer_mesh::set_enabled(true);
+                    }
+                    None => features.capabilities.mesh = MeshOffer::NONE,
+                }
+            }
             let shaders = ext::shader_object::Device::new(instance, device);
             crate::gpu::vk::defer::register_shader_objects(&shaders);
             Device { shaders, capabilities: features.capabilities, cache: Default::default(), store: None }
@@ -833,6 +942,8 @@ impl Report {
             conservative_degenerate_triangles: true,
             conservative_degenerate_lines: true,
             conservative_point_and_line: true,
+            mesh: MeshOffer::NONE,
+            fsr: crate::gpu::offer::FsrCaps::of(&crate::gpu::offer::Report::everything()),
         };
         on(&mut report.object);
         on(&mut report.eds1);
@@ -890,6 +1001,68 @@ mod tests {
         out
     }
 
+    /// Rows COVVGT-0007, 0008, 0012: the device facts of the tessellation route come from the reported feature and limits only (made-up reports, no card):
+    /// `tessellationShader` on gives the feature and both limits; off gives no feature and limits of 0 (a limit of a feature the device lacks is not read).
+    #[test]
+    fn tess_device_facts_from_made_up_reports() {
+        for (feature, level, patch) in [(true, 64, 32), (true, 16, 3), (true, 0, 1), (false, 64, 32), (false, 0, 0)] {
+            let mut f = core();
+            f.tessellation_shader = vk::Bool32::from(feature);
+            let limits = vk::PhysicalDeviceLimits { max_tessellation_generation_level: level, max_tessellation_patch_size: patch, ..Default::default() };
+            let caps = Enable::from_report(|_| true, &f, &limits, Report::all_on()).unwrap().capabilities;
+            let want = if feature { (true, level, patch) } else { (false, 0, 0) };
+            assert_eq!((caps.tessellation, caps.tess_max_level, caps.tess_max_patch), want, "feature {feature}, limits {level} and {patch}");
+        }
+        // A device that offers nothing optional reports none (`Capabilities::OFF`), and one that is made up from `Default` too.
+        assert_eq!((Capabilities::OFF.tessellation, Capabilities::OFF.tess_max_level, Capabilities::OFF.tess_max_patch), (false, 0, 0));
+        assert!(!Capabilities::default().tessellation);
+    }
+
+    /// VUID-vkCmdDraw-None-08687, -08688 and -08689: the stages one bind names are the enabled features' stages, in one order, and the control and
+    /// evaluation handles are the caller's (null for every draw that is not a tessellation draw). With tessellation off the list is the old one.
+    #[test]
+    fn every_graphics_bind_adds_null_tess_stages_only_where_enabled() {
+        use vk::ShaderStageFlags as S;
+        let h = |n| <vk::ShaderEXT as ash::vk::Handle>::from_raw(n);
+        let (vs, fs, gs, tcs, tes) = (h(1), h(2), h(3), h(4), h(5));
+        let null = vk::ShaderEXT::null();
+        for geometry in [false, true] {
+            for tessellation in [false, true] {
+                let caps = Capabilities { geometry_shader: geometry, tessellation, ..Capabilities::OFF };
+                let (stages, handles, len) = caps.bind_list(vs, fs, gs, (null, null), null);
+                assert_eq!(len, caps.bind_slots());
+                assert_eq!(len, 2 + usize::from(geometry) + 2 * usize::from(tessellation));
+                let mut want_stages = vec![S::VERTEX, S::FRAGMENT];
+                let mut want_handles = vec![vs, fs];
+                if geometry {
+                    want_stages.push(S::GEOMETRY);
+                    want_handles.push(gs);
+                }
+                if tessellation {
+                    want_stages.extend([S::TESSELLATION_CONTROL, S::TESSELLATION_EVALUATION]);
+                    want_handles.extend([null, null]);
+                }
+                assert_eq!((&stages[..len], &handles[..len]), (&want_stages[..], &want_handles[..]), "geometry {geometry}, tessellation {tessellation}");
+                // A tessellation draw's own stages take the two slots.
+                let (_, handles, len) = caps.bind_list(vs, fs, gs, (tcs, tes), null);
+                if tessellation {
+                    assert_eq!(&handles[len - 2..len], &[tcs, tes]);
+                } else {
+                    assert!(!handles[..len].contains(&tcs) && !handles[..len].contains(&tes), "a device without tessellationShader binds neither");
+                }
+            }
+        }
+        let caps = Capabilities { geometry_shader: true, tessellation: true, mesh: MeshOffer::everything(), ..Capabilities::OFF };
+        let mesh = h(6);
+        let (stages, handles, len) = caps.bind_list(vs, fs, null, (tcs, tes), null);
+        assert_eq!(len, MAX_BIND_SLOTS);
+        assert_eq!(len, caps.bind_slots());
+        assert_eq!(&stages[..len], &[S::VERTEX, S::FRAGMENT, S::GEOMETRY, S::TESSELLATION_CONTROL, S::TESSELLATION_EVALUATION, S::MESH_EXT]);
+        assert_eq!(&handles[..len], &[vs, fs, null, tcs, tes, null]);
+        let (_, handles, len) = caps.bind_list(null, fs, null, (null, null), mesh);
+        assert_eq!(&handles[..len], &[null, fs, null, null, null, mesh]);
+    }
+
     #[test]
     fn msaa_sample_location_properties_survive_device_admission() {
         let limits = vk::PhysicalDeviceLimits { standard_sample_locations: vk::TRUE, ..Default::default() };
@@ -942,9 +1115,9 @@ mod tests {
         let core = core();
         let info = enable.chain(vk::DeviceCreateInfo::default().enabled_features(&core));
         let t = types(&info);
-        // (The shader object device's twelve, with the line rasterization features of a device that offers a line mode, the 8-bit index feature and the three
-        // structures of the attachment feedback loop.)
-        assert_eq!(t.len(), 17);
+        // The shader-object chain includes line rasterization, 8-bit indices, attachment feedback, and fragment shading rate.
+        assert_eq!(t.len(), 18);
+        assert!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR.as_raw()));
         assert!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT.as_raw()));
         assert!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT.as_raw()));
     }
@@ -959,7 +1132,9 @@ mod tests {
         let core = core();
         let info = enable.chain(vk::DeviceCreateInfo::default().enabled_features(&core));
         let t = types(&info);
-        assert_eq!(t.len(), 15);
+        // Disabling list restart and depth bias leaves the fragment shading rate node enabled.
+        assert_eq!(t.len(), 16);
+        assert!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR.as_raw()));
         assert!(!t.contains(&vk::StructureType::PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT.as_raw()));
         assert!(!t.contains(&vk::StructureType::PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT.as_raw()));
         // Reported off while offered: the same.
@@ -972,6 +1147,35 @@ mod tests {
         let mut none = Report::all_on();
         none.object = Default::default();
         assert!(Enable::from_report(|_| true, &core, &limits, none).is_none());
+    }
+
+    /// The mesh stage (the geometry set's route) is enabled from the device's own report, never from a card name (made-up reports): offered, it is
+    /// named and chained as one more feature structure; not offered, reported off, or offered without its extension name, nothing changes (the chain is
+    /// the one it was, the extension is not named, the capability is the empty offer).
+    #[test]
+    fn mesh_route_follows_the_device_report_and_a_device_without_it_chains_nothing_new() {
+        let limits = vk::PhysicalDeviceLimits::default();
+        let core = core();
+        let plain = |report: Report| {
+            let mut enable = Enable::from_report(|_| true, &core, &limits, report).expect("shader objects offered");
+            let named = enable.names().any(|n| n == c"VK_EXT_mesh_shader");
+            let chained = types(&enable.chain(vk::DeviceCreateInfo::default().enabled_features(&core))).len();
+            (enable.capabilities.mesh.offered(), named, chained)
+        };
+        let base = plain(Report::all_on());
+        assert_eq!(base, (false, false, base.2));
+        let mut on = Report::all_on();
+        on.mesh = MeshOffer::everything();
+        assert_eq!(plain(on), (true, true, base.2 + 1));
+        // The feature reported off while the extension is there: the empty offer, no structure.
+        let mut off = Report::all_on();
+        off.mesh = MeshOffer { mesh_shader: false, ..MeshOffer::everything() };
+        assert_eq!(plain(off), (false, false, base.2));
+        // Offered by the report but the extension's name is not among the device's: not enabled.
+        let mut unnamed = Report::all_on();
+        unnamed.mesh = MeshOffer::everything();
+        let mut enable = Enable::from_report(|n| n != c"VK_EXT_mesh_shader", &core, &limits, unnamed).expect("shader objects offered");
+        assert!(!enable.capabilities.mesh.offered() && !enable.names().any(|n| n == c"VK_EXT_mesh_shader"));
     }
 
     /// `Capabilities::index_uint8` is the device's own `indexTypeUint8` report under either extension name (made-up reports): offered under the KHR

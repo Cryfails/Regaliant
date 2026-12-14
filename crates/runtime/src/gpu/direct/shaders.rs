@@ -14,6 +14,14 @@ pub(crate) struct Interface<'a> {
     pub layout_generation: u64,
 }
 
+/// One stage object of `Device::create_stage_batch`: the inputs `create_stage_full` takes for one object, made from driver binary code.
+pub(crate) struct StageRequest<'a> {
+    pub interface: Interface<'a>,
+    pub code: &'a [u8],
+    pub required_subgroup_size: Option<u32>,
+    pub full: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Spirv<'a> {
     pub words: &'a [u32],
@@ -95,12 +103,35 @@ impl ShaderCache {
 /// so every compute object carries the flag and there is no second form of a program. The one function also decides the store's driver key
 /// (`store::reuse`), so a key and the object it names cannot disagree.
 pub(in crate::gpu) fn create_flags(stage: vk::ShaderStageFlags, full: bool) -> vk::ShaderCreateFlagsEXT {
+    create_flags_for(stage, full, crate::gpu::vk::fsr().is_some_and(|(_, caps)| caps.attachment))
+}
+
+/// `create_flags` with the one device fact it reads given (covdbz7 R6, checked in code against G254, one stored form per fragment program):
+/// `fsr_attachment` is `vk::fsr()`'s `caps.attachment`, which the process sets once at device creation (`vk/mod.rs`: `FSR.set` right after `vkCreateDevice`, from
+/// what `direct::Enable::fsr` enabled, `attachmentFragmentShadingRate`), so it is a device fact and never a per-draw or per-program one: FRAGMENT_SHADING_RATE_ATTACHMENT
+/// is on every FRAGMENT stage of a device that enabled the feature and on no stage of one that did not, so a fragment program has exactly one form per device.
+/// The store key (`store::reuse::dri`) reads the flags from this same function (with the device's context up, after `FSR.set`), so a store made on a device without
+/// the feature never matches an object of one with it, and no other stage (vertex, geometry, compute) is touched.
+pub(in crate::gpu) fn create_flags_for(stage: vk::ShaderStageFlags, full: bool, fsr_attachment: bool) -> vk::ShaderCreateFlagsEXT {
     let mut flags = vk::ShaderCreateFlagsEXT::empty();
     if full {
         flags |= vk::ShaderCreateFlagsEXT::REQUIRE_FULL_SUBGROUPS;
     }
     if stage == vk::ShaderStageFlags::COMPUTE {
         flags |= vk::ShaderCreateFlagsEXT::DISPATCH_BASE;
+    }
+    // VK_EXT_mesh_shader with shader objects: a mesh shader launched with no task shader bound is created with NO_TASK_SHADER (the geometry set's mesh
+    // form has no task stage, `native_frame::draw::vgt_gs`).
+    if stage == vk::ShaderStageFlags::MESH_EXT {
+        flags |= vk::ShaderCreateFlagsEXT::NO_TASK_SHADER;
+    }
+    // VK_EXT_shader_object: FRAGMENT_SHADING_RATE_ATTACHMENT "specifies that a fragment shader can be used with a fragment shading rate attachment"
+    // (VUID-vkCmdDraw-None-09535-class rule: a rendering instance with a shading rate attachment draws only fragment shaders created with it), and it
+    // needs the `attachmentFragmentShadingRate` feature. Every fragment shader of a device that enabled the feature carries it (covdbz4), so there
+    // is no second form of a fragment program and a pass may bind the rate of its HTILE (`images::vrsrate`). A device without the feature creates
+    // exactly the flags it always did. (Like the compute flag above, the one function also decides the store's driver key.)
+    if stage == vk::ShaderStageFlags::FRAGMENT && fsr_attachment {
+        flags |= vk::ShaderCreateFlagsEXT::FRAGMENT_SHADING_RATE_ATTACHMENT;
     }
     flags
 }
@@ -174,6 +205,63 @@ impl Device {
         }
     }
 
+    /// `create_stage_full` for several objects of `stage` made from driver BINARY code in ONE `vkCreateShadersEXT` call (the trusted compute load,
+    /// `DS_COMPUTE_LOAD_BATCH`). Each request keeps its own create info, set layouts, push ranges and required subgroup size. On success it returns one
+    /// handle per request in request order, each checked to be non-null and different from the others. On a driver error, or a null or repeated handle,
+    /// it destroys every distinct non-null handle and returns the driver's result (`ERROR_UNKNOWN` for a bad handle list), so the caller can make each
+    /// request with `create_stage_full` and get that object's own result. `Offer::module_missing` reads SPIR-V only, so it has no say over binary code.
+    /// Counted at `Site::Direct` as one call for `requests.len()` objects.
+    pub(super) unsafe fn create_stage_batch(&self, stage: vk::ShaderStageFlags, requests: &[StageRequest<'_>]) -> Result<Vec<vk::ShaderEXT>, vk::Result> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut subgroups: Vec<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'_>> = requests.iter().map(|request| {
+            let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
+            subgroup.required_subgroup_size = request.required_subgroup_size.unwrap_or(0);
+            subgroup
+        }).collect();
+        let mut infos = Vec::with_capacity(requests.len());
+        for (request, subgroup) in requests.iter().zip(subgroups.iter_mut()) {
+            let mut info = vk::ShaderCreateInfoEXT::default()
+                .stage(stage)
+                .next_stage(vk::ShaderStageFlags::empty())
+                .code_type(vk::ShaderCodeTypeEXT::BINARY)
+                .code(request.code)
+                .name(c"main")
+                .set_layouts(request.interface.set_layouts)
+                .push_constant_ranges(request.interface.push_ranges);
+            let flags = create_flags(stage, request.full);
+            if !flags.is_empty() {
+                info = info.flags(flags);
+            }
+            if request.required_subgroup_size.is_some() {
+                info = info.push_next(subgroup);
+            }
+            infos.push(info);
+        }
+        let shaders = match unsafe { work::shader_objects(&self.shaders, &infos, None, Site::Direct) } {
+            Ok(shaders) => shaders,
+            Err((shaders, reason)) => {
+                self.destroy_distinct(&shaders);
+                return Err(reason);
+            }
+        };
+        if shaders.len() != requests.len() || shaders.iter().enumerate().any(|(n, &shader)| shader == vk::ShaderEXT::null() || shaders[..n].contains(&shader)) {
+            self.destroy_distinct(&shaders);
+            return Err(vk::Result::ERROR_UNKNOWN);
+        }
+        Ok(shaders)
+    }
+
+    /// Destroys each non-null handle of `shaders` once (a repeated handle is one object).
+    fn destroy_distinct(&self, shaders: &[vk::ShaderEXT]) {
+        for (n, &shader) in shaders.iter().enumerate() {
+            if shader != vk::ShaderEXT::null() && !shaders[..n].contains(&shader) {
+                unsafe { self.shaders.destroy_shader(shader, None) };
+            }
+        }
+    }
+
     /// A fragment shader object from SPIR-V `words`, created against `interface` (the set layouts and push ranges of a stored program
     /// the object is to be bound next to: a second form of its pixel stage, `native_frame::forms`). Unlinked, like every stored
     /// stage object, so it binds beside the stored vertex object. `vkCreateShadersEXT` has no host synchronization requirement
@@ -190,6 +278,16 @@ impl Device {
     pub(crate) unsafe fn create_vertex_form(&self, interface: &Interface<'_>, words: &[u32], next_stage: vk::ShaderStageFlags, required_subgroup_size: Option<u32>) -> Result<vk::ShaderEXT, vk::Result> {
         let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words)) };
         unsafe { self.create_stage(interface, vk::ShaderStageFlags::VERTEX, next_stage, vk::ShaderCodeTypeEXT::SPIRV, bytes, required_subgroup_size) }
+    }
+
+    /// A shader object of `stage` from SPIR-V `words` against `interface` (the engine's own stages of a tessellation draw: the generated first and control
+    /// stages and the hull pass, `native_frame::draw::tess`), with `next_stage` the stage that may be bound after it. Unlinked, like every stage object here.
+    /// Made once for each (words, stage) by the caller, never per draw.
+    pub(crate) unsafe fn create_words_stage(
+        &self, interface: &Interface<'_>, stage: vk::ShaderStageFlags, next_stage: vk::ShaderStageFlags, words: &[u32], required_subgroup_size: Option<u32>,
+    ) -> Result<vk::ShaderEXT, vk::Result> {
+        let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words)) };
+        unsafe { self.create_stage(interface, stage, next_stage, vk::ShaderCodeTypeEXT::SPIRV, bytes, required_subgroup_size) }
     }
 
     /// Destroys a shader object `create_fragment_form` or `create_vertex_form` made (at teardown of the service that holds it).
@@ -295,5 +393,38 @@ impl Device {
             None => vk::ShaderEXT::null(),
         };
         Ok(GraphicsShaders { vertex, geometry, fragment })
+    }
+}
+
+#[cfg(test)]
+mod covdbz7_flags {
+    use super::*;
+
+    /// covdbz7 R6 (G254, one stored form per fragment program): `create_flags_for` over every stage, `full` and the one device fact. Only a FRAGMENT stage on a
+    /// device that enabled `attachmentFragmentShadingRate` carries FRAGMENT_SHADING_RATE_ATTACHMENT; no other stage does, whatever the fact; the compute and
+    /// full-subgroup flags are as they were; and the store's key input (the flags) differs exactly then. The process fact is a device fact: `create_flags`
+    /// is `create_flags_for` of it (no device is up here, so it is false).
+    #[test]
+    fn covdbz7_create_flags_one_form_per_device() {
+        let stages = [
+            vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::COMPUTE, vk::ShaderStageFlags::GEOMETRY,
+            vk::ShaderStageFlags::TESSELLATION_CONTROL, vk::ShaderStageFlags::TESSELLATION_EVALUATION,
+        ];
+        let bit = vk::ShaderCreateFlagsEXT::FRAGMENT_SHADING_RATE_ATTACHMENT;
+        for stage in stages {
+            for full in [false, true] {
+                let (without, with) = (create_flags_for(stage, full, false), create_flags_for(stage, full, true));
+                assert!(!without.contains(bit), "{stage:?} full {full}: a device without the feature creates the flags it always did");
+                assert_eq!(with.contains(bit), stage == vk::ShaderStageFlags::FRAGMENT, "{stage:?} full {full}");
+                // The key input differs exactly where the bit is set (the one function decides both).
+                assert_eq!(without != with, stage == vk::ShaderStageFlags::FRAGMENT, "{stage:?} full {full}");
+                assert_eq!(with & !bit, without, "{stage:?} full {full}: nothing else changes");
+                assert_eq!(without.contains(vk::ShaderCreateFlagsEXT::REQUIRE_FULL_SUBGROUPS), full);
+                assert_eq!(without.contains(vk::ShaderCreateFlagsEXT::DISPATCH_BASE), stage == vk::ShaderStageFlags::COMPUTE);
+            }
+        }
+        // The same device fact answers every program of the process: two calls agree.
+        assert_eq!(create_flags(vk::ShaderStageFlags::FRAGMENT, false), create_flags(vk::ShaderStageFlags::FRAGMENT, false));
+        assert_eq!(create_flags(vk::ShaderStageFlags::FRAGMENT, false), create_flags_for(vk::ShaderStageFlags::FRAGMENT, false, crate::gpu::vk::fsr().is_some_and(|(_, c)| c.attachment)));
     }
 }

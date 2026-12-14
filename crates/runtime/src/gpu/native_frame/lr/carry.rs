@@ -15,8 +15,8 @@
 //!   - not C, not G, saved bytes differ from `last(p)`'s: not written; named `carry_page_changed_unlisted` (nothing the save lists or
 //!     the engine did explains it).
 //!   - not C and G: native's own result stands, no name. Not C, not G, bytes equal: nothing.
-//! * Frame m's command buffer words (trace kinds 0 and 1) are written like C pages: words over a G page are not written and are counted
-//!   `carry_page_gpu_written` (the reader reads the engine's own bytes, as in a boot).
+//! * Command words on G pages remain withheld except for a unique direct buffer rebuilt in a strictly later CPU interval.
+//!   Only its verified trace bytes are restored. Ordinary reads still see the page hole and last(p) never advances for it.
 //! * A `cpuw` list missing, or with `failed_takes` > 0, for a frame in the window: C is unknown and the session stops
 //!   `carry_cpu_pages_unknown` before frame m.
 //! * A written page that meets a surface the live image store holds is written and counted `carry_cpu_write_under_image` (live does not see
@@ -63,6 +63,27 @@ pub(crate) const CPU_WRITE_UNDER_IMAGE: &str = "carry_cpu_write_under_image";
 /// Blocks inflated together while planning (the memory held at once is bounded by this).
 const CHUNK: usize = 128;
 
+// Replay diagnostics only. One sample per source per completed recording interval.
+fn probing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LR_CARRY_PROBE").as_deref() == Ok("1"))
+}
+
+static SOURCES: Mutex<[u64; 5]> = Mutex::new([0; 5]);
+
+pub(crate) fn source(bucket: usize, describe: impl FnOnce() -> String) {
+    if !probing() {
+        return;
+    }
+    let mut counts = SOURCES.lock();
+    counts[bucket] += 1;
+    if counts[bucket] == 1 {
+        let ordinal = counts.iter().sum::<u64>();
+        drop(counts);
+        crate::info!("LR SOURCE ordinal={ordinal} bucket={bucket} {}", describe());
+    }
+}
+
 /// What the engine's work wrote in one frame: the 4 KiB pages its told ranges meet, and whether it raised a write of unknown extent
 /// (`ReplayHost::take_written`).
 #[derive(Clone, Debug, Default)]
@@ -75,6 +96,10 @@ impl Written {
     /// What the host kept since its last take.
     pub fn take(host: &ReplayHost) -> Written {
         let (pages, unknown) = host.take_written();
+        if probing() {
+            let [bounded, unbounded, ranged, arena, lost] = std::mem::take(&mut *SOURCES.lock());
+            crate::info!("LR SOURCES frame={} unknown={unknown} bounded={bounded} unbounded={unbounded} ranged={ranged} arena={arena} lost={lost}", host.frame());
+        }
         Written { pages, unknown }
     }
 }
@@ -96,6 +121,8 @@ pub(crate) struct Plan {
     pub write: Vec<(u64, Vec<u8>)>,
     /// Command buffer words not over a G page: (address, bytes), in file order.
     pub words: Vec<(u64, Vec<u8>)>,
+    /// Mixed-page portions, grouped by verified direct record so a held image can veto the entire group.
+    rebuilt: Vec<Vec<(u64, Vec<u8>)>>,
     /// The pages named, (name, page address), in address order.
     pub holes: Vec<(&'static str, u64)>,
     /// What was named, by name: one per page for the hole names, one per block for a block the save lists and cannot give.
@@ -381,11 +408,17 @@ impl Carry {
         (from..=m).any(|k| self.cpuw[k].pages.as_ref().is_some_and(|s| s.contains(&p)))
     }
 
-    /// Frame m's command buffer words (kinds 0 and 1): written like C pages; words over a G page are not written and the page is named.
+    /// Frame m's command words. A GPU-touched page stays named even if a later direct submission is proven.
     /// Some(stop): words at an address no saved block maps.
     fn words_of(&self, m: usize, written: &[Written], plan: &mut Plan, holed: &mut BTreeMap<u64, &'static str>) -> Result<Option<Stop>, String> {
         let records = self.save.records(m)?;
-        for r in records.iter().filter(|r| r.kind == trace::KIND_SUBMISSION_BUFFER || r.kind == trace::KIND_INDIRECT_BUFFER) {
+        // Read extra evidence at most once per contributing frame, only on a candidate mixed page.
+        let mut conflicts = HashMap::new();
+        let mut budget = if probing() { 64 } else { 0 };
+        for (index, r) in records.iter().enumerate().filter(|(_, r)| r.kind == trace::KIND_SUBMISSION_BUFFER || r.kind == trace::KIND_INDIRECT_BUFFER) {
+            let mut mixed = Vec::new();
+            let mut eligible = r.kind == trace::KIND_SUBMISSION_BUFFER;
+            let mut earliest = m;
             let bytes: Vec<u8> = r.words.iter().flat_map(|w| w.to_le_bytes()).collect();
             let (start, end) = (r.base, r.base.saturating_add(bytes.len() as u64));
             let mut at = start;
@@ -400,13 +433,104 @@ impl Carry {
                 let l = held.last[((page - block) / PAGE) as usize] as usize;
                 if g_of(written, l, m, page) {
                     holed.entry(page).or_insert(CARRY_PAGE_GPU_WRITTEN);
+                    if budget > 0 && r.kind == trace::KIND_SUBMISSION_BUFFER && r.queue == crate::gpu::GFX && at == start {
+                        budget -= 1;
+                        let booked = (l..m).rev().find(|&k| written[k].pages.overlaps(page, page + PAGE));
+                        let unknown = (l..m).rev().find(|&k| written[k].unknown);
+                        let cpu = (l..=m).rev().find(|&k| self.c_of(k, k, page));
+                        crate::info!("LR DIRECT frame={m} record={index} start={start:#x} end={end:#x} last={l} booked={booked:?} unknown={unknown:?} cpu={cpu:?}");
+                    }
+                    if eligible {
+                        // The writer's own interval and the submission's interval have ambiguous ordering.
+                        // Demand a complete CPU interval strictly between the last known write and this submission.
+                        let last = (l..m).rev().find(|&k| written[k].pages.overlaps(page, page + PAGE));
+                        if let Some(g) = last.filter(|&g| {
+                            !written[l..m].iter().any(|w| w.unknown)
+                                && (l..=m).all(|k| self.cpu_pages_known(k))
+                                && (g + 1..m).any(|k| self.c_of(k, k, page))
+                        }) {
+                            earliest = earliest.min(g);
+                            mixed.push((at, to));
+                        } else {
+                            eligible = false;
+                        }
+                    }
                 } else {
                     plan.words.push((at, bytes[(at - start) as usize..(to - start) as usize].to_vec()));
                 }
                 at = to;
             }
+            if eligible && !mixed.is_empty() && self.direct_matches(m, earliest, &records, index, &bytes, &mut conflicts, plan) {
+                plan.rebuilt.push(mixed.into_iter().map(|(at, to)| (at, bytes[(at - start) as usize..(to - start) as usize].to_vec())).collect());
+            }
         }
         Ok(None)
+    }
+
+    /// A CPU page mark alone cannot identify a command. Require one direct fetch, its complete saved bytes,
+    /// and no GPU or indirect alias from the previous writer through the new submission. The saved block
+    /// includes the fetched overlay. It checks consistency, not authorship. Only the trace supplies bytes.
+    fn direct_matches(
+        &self,
+        m: usize,
+        earliest: usize,
+        records: &[trace::Record],
+        index: usize,
+        bytes: &[u8],
+        conflicts: &mut HashMap<usize, Option<RangeSet>>,
+        plan: &mut Plan,
+    ) -> bool {
+        use crate::gpu::native_frame::compute::GuestRange;
+        use crate::gpu::native_frame::issue::arena::save_hole_of;
+        let r = &records[index];
+        let start = r.base;
+        let Some(end) = start.checked_add(bytes.len() as u64) else { return false };
+        if start % 4 != 0 || !records[..index].iter().any(|s| s.kind == trace::KIND_SUBMISSION_START && s.queue == r.queue) {
+            return false;
+        }
+        if records.iter().enumerate().any(|(i, s)| {
+            i != index && !s.words.is_empty() && s.base < end && start < s.base.saturating_add(s.words.len() as u64 * 4)
+        }) {
+            return false;
+        }
+        let range = GuestRange { base: start, len: end - start };
+        if save_hole_of(&self.save.meta.holes[m], range).is_some()
+            || self.save.meta.nonres[m].iter().any(|&(a, b)| a < end && start < b)
+        {
+            return false;
+        }
+        for k in earliest..=m {
+            let excluded = conflicts.entry(k).or_insert_with(|| {
+                let mut set = RangeSet::default();
+                for (a, b) in self.save.gpu_writes(k).ok()?? {
+                    set.add(a, b);
+                }
+                if k != m {
+                    for s in self.save.records(k).ok()? {
+                        if s.kind == trace::KIND_INDIRECT_BUFFER {
+                            set.add(s.base, s.base.checked_add(s.words.len() as u64 * 4)?);
+                        }
+                    }
+                }
+                Some(set)
+            });
+            if excluded.as_ref().is_none_or(|set| set.overlaps(start, end)) {
+                return false;
+            }
+        }
+        let mut at = start;
+        while at < end {
+            let block = at & !(BLOCK_BYTES - 1);
+            let Some(&hash) = self.lists[m].get(&block) else { return false };
+            let Ok(saved) = self.save.inflate_block(hash) else { return false };
+            plan.inflated += 1;
+            let to = block.saturating_add(BLOCK_BYTES).min(end);
+            if saved.get((at - block) as usize..(to - block) as usize) != Some(&bytes[(at - start) as usize..(to - start) as usize]) {
+                return false;
+            }
+            at = to;
+        }
+        true
     }
 
     /// The pages of up to `CHUNK` held blocks: the versions they need inflated on worker threads, then each page decided.
@@ -536,6 +660,18 @@ impl Carry {
                 return Err(guest(format!("write of command buffer words at {a:#x}")));
             }
         }
+        let mut restored = 0;
+        for group in &plan.rebuilt {
+            if group.iter().any(|(a, _)| under(*a & !(PAGE - 1))) {
+                continue;
+            }
+            for (a, bytes) in group {
+                if !env.mem.write(*a, bytes) {
+                    return Err(guest(format!("write of rebuilt direct command words at {a:#x}")));
+                }
+                restored += 1;
+            }
+        }
         // The host answers for frame m, with the named pages.
         let extra: Vec<(String, u64)> = plan.holes.iter().map(|&(n, p)| (n.to_string(), p)).collect();
         env.host.set_frame(m, extra).map_err(guest)?;
@@ -550,6 +686,7 @@ impl Carry {
         let ms = plan.ms + t0.elapsed().as_secs_f64() * 1e3;
         let (pages_written, blocks_mapped) = (plan.write.len() as u64, plan.map.len() as u64);
         let line = format!("carry frame {m} ms {ms:.1} pages_written {pages_written} blocks_mapped {blocks_mapped} holes {holes} device_wrote_calls {}", env.device_wrote_calls);
+        let line = if restored == 0 { line } else { format!("{line} restored_direct_spans {restored}") };
         Ok(Applied { line, pages_written, blocks_mapped, counts })
     }
 }
@@ -955,6 +1092,92 @@ mod tests {
         assert_eq!(host.save_hole(GuestRange { base: pg(A, 6) + 100, len: 4 }), Some(CARRY_PAGE_GPU_WRITTEN));
         assert_eq!(host.save_hole(GuestRange { base: pg(A, 5), len: 4 }), None);
         done(dir);
+    }
+
+    /// A label in the old packet is a control word in the next packet. A separate GPU word shares the page.
+    fn mixed_command_case(case: &str) {
+        use crate::gpu::native_frame::savefmt::{write_cpuw_pages, write_gpuw_ranges};
+        let dir = temp_dir("mixed-command");
+        let at = A + 64;
+        let words = vec![0xc005_3c00, 0x13, B as u32, (B >> 32) as u32, 13, u32::MAX, 400];
+        let bytes = words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        let mut after = block(base(1, &[(0, 8)]));
+        after[64..64 + bytes.len()].copy_from_slice(&bytes);
+        if case == "mismatch" {
+            after[64] ^= 1;
+        }
+        let mut cmds = vec![(0, trace::KIND_SUBMISSION_START, 0, vec![]), (0, trace::KIND_SUBMISSION_BUFFER, at, words.clone())];
+        match case {
+            "duplicate" => cmds.push(cmds[1].clone()),
+            "alias" => cmds.push((0, trace::KIND_INDIRECT_BUFFER, at + 4, vec![words[1]])),
+            "indirect" => cmds[1].1 = trace::KIND_INDIRECT_BUFFER,
+            _ => {}
+        }
+        let interim = if case == "prior_indirect" { rec_bytes(&[(0, trace::KIND_INDIRECT_BUFFER, at, words)]) } else { rec_bytes(&[]) };
+        let frames = [
+            TestFrame { flip: 1, display: display(), trace: rec_bytes(&[]), blocks: vec![(A, block(base(1, &[])))] },
+            TestFrame { flip: 2, display: display(), trace: interim, blocks: vec![(A, block(base(1, &[])))] },
+            TestFrame { flip: 3, display: display(), trace: rec_bytes(&cmds), blocks: vec![(A, after)] },
+        ];
+        write(&dir, "mixed", &frames, Deflate::Zlib);
+        let mut meta = std::fs::read_to_string(dir.join("meta.txt")).unwrap();
+        for k in 0..3 {
+            let cpu = if k == 1 && case != "no_middle" || k == 2 && case == "no_middle" { vec![A] } else { vec![] };
+            write_cpuw_pages(&dir, k, &cpu).unwrap();
+            meta.push_str(&format!("frame.{k}.cpuw=cpuw-{k}.pages pages={} failed_takes=0\n", cpu.len()));
+            if k == 1 && case == "missing_gpu" {
+                continue;
+            }
+            let start = if (case == "gpu" && k == 2) || (case == "prior_gpu" && k == 1) { at + 4 } else { B };
+            write_gpuw_ranges(&dir, k, &[(start, start + 4)]).unwrap();
+            meta.push_str(&format!("frame.{k}.gpuw=gpuw-{k}.ranges ranges=1 bytes=4\n"));
+        }
+        if case == "hole" {
+            meta.push_str(&format!("hole.2.0=cmd_refetched_changed {at:x}\n"));
+        }
+        std::fs::write(dir.join("meta.txt"), meta).unwrap();
+        let save = Arc::new(Save::open(&dir).unwrap());
+        let host = replay_host(&save);
+        host.set_recording(true);
+        host.device_wrote(at + 4, at + 8);
+        host.device_wrote(A + 512, A + 516);
+        let w = Written::take(&host);
+        let mut carry = Carry::new(save).unwrap();
+        let first = carry.plan(1, std::slice::from_ref(&w)).unwrap();
+        assert!(first.stop.is_none() && first.write.is_empty());
+        let second = match case {
+            "unknown" => unknown(),
+            "late" => wrote(&[A]),
+            _ => none(),
+        };
+        let p = carry.plan(2, &[w, second]).unwrap();
+        assert_eq!(p.stop, None);
+        assert_eq!(p.holes, vec![(CARRY_PAGE_GPU_WRITTEN, A)]);
+        assert!(p.write.is_empty() && p.words.is_empty());
+        let mem = FakeMem::with(&[(A, base(1, &[]))]);
+        assert!(mem.write(at + 16, &11u32.to_le_bytes()));
+        assert!(mem.write(A + 512, &42u32.to_le_bytes()));
+        let old = mem.read(at, bytes.len());
+        let held = if case == "held" { vec![(at, 4)] } else { vec![] };
+        let env = Env { mem: &mem, host: &host, held: &held, note: &|_, _| {}, device_wrote_calls: 2 };
+        let applied = carry.apply(&p, &env).unwrap();
+        assert_eq!(applied.line.contains("restored_direct_spans 1"), case == "clean", "{case}");
+        assert_eq!(mem.read(at, bytes.len()), if case == "clean" { bytes } else { old }, "{case}");
+        assert_eq!(mem.read(A + 512, 4), 42u32.to_le_bytes().to_vec());
+        assert_eq!(host.save_hole_besides(GuestRange { base: at, len: 4 }, "cmd_refetched_changed"), Some(CARRY_PAGE_GPU_WRITTEN));
+        done(dir);
+    }
+
+    #[test]
+    fn mixed_command_restores_only_the_unique_rebuilt_direct_span() {
+        mixed_command_case("clean");
+    }
+
+    #[test]
+    fn mixed_command_preserves_ambiguous_native_bytes() {
+        for case in ["no_middle", "late", "unknown", "prior_indirect", "prior_gpu", "gpu", "missing_gpu", "alias", "indirect", "duplicate", "mismatch", "hole", "held"] {
+            mixed_command_case(case);
+        }
     }
 
     /// Words at an address no block maps stop the carry by the player's own name.

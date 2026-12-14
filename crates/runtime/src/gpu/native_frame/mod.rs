@@ -33,6 +33,7 @@ mod fold_scan;
 pub mod draw;
 mod pm4_min;
 pub mod fmtbuf;
+pub mod hull;
 pub mod vtxin;
 pub mod drawstate;
 pub mod pastate;
@@ -66,6 +67,7 @@ pub mod gputime;
 pub mod lockstat;
 pub mod images;
 pub mod gpudetile;
+pub mod gpuword;
 pub mod issue;
 pub mod live;
 pub mod live_draw;
@@ -83,6 +85,7 @@ pub mod storeproof;
 pub(crate) mod offscreen;
 pub mod reader;
 pub mod regs;
+mod rejection_keys;
 pub mod resolve;
 pub mod ring;
 pub(crate) mod saved_mem;
@@ -104,6 +107,7 @@ pub mod submit;
 pub mod wordbook;
 pub mod targets;
 pub mod msaa;
+pub(crate) mod shading_rate;
 pub mod targetstate;
 pub mod trace;
 pub(crate) mod worker;
@@ -127,12 +131,21 @@ pub use reader::{Flow, Reader};
 pub fn selected() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = hostlife::native_wanted(std::env::var("DS_NATIVE_FRAME").ok().as_deref(), hostlife::default_native(crate::gpu::exec::player_install()));
+        let setting = std::env::var("DS_NATIVE_FRAME").ok();
+        let explicit = setting.is_some();
+        let default = boot::noted_default_native(explicit);
+        let on = hostlife::native_wanted(setting.as_deref(), default);
         if on {
             crate::info!("native_frame: the native reader replaces the old command processor (DS_NATIVE_FRAME or a player install's default)");
         }
         on
     })
+}
+
+/// What an unset `DS_NATIVE_FRAME` means (`hostlife::default_native`). `player_install` is asked only when the variable is not
+/// set (`explicit` false). An explicit value decides alone.
+pub fn unset_default_by(explicit: bool, player_install: impl FnOnce() -> bool) -> bool {
+    !explicit && hostlife::default_native(player_install())
 }
 
 /// The selector's rule: only the value `1` selects the native reader.
@@ -333,7 +346,11 @@ impl Skips {
     }
 
     pub fn note_detail(&mut self, name: &'static str, detail: u32) {
-        *self.map.entry((name, detail)).or_insert(0) += 1;
+        let count = self.map.entry((name, detail)).or_insert(0);
+        if *count == 0 {
+            rejection_keys::observe("reader", name, detail);
+        }
+        *count += 1;
     }
 
     /// A census note, once per distinct (name, detail); true when it is new. One scan of a list that holds a few entries.
@@ -360,7 +377,11 @@ impl Skips {
     /// `n` refusals of `name` at once (the live consumers' holes, counted by name between two submissions).
     pub fn note_count(&mut self, name: &'static str, n: u64) {
         if n > 0 {
-            *self.map.entry((name, NO_DETAIL)).or_insert(0) += n;
+            let count = self.map.entry((name, NO_DETAIL)).or_insert(0);
+            if *count == 0 {
+                rejection_keys::observe("aggregate", name, NO_DETAIL);
+            }
+            *count += n;
         }
     }
 
@@ -895,6 +916,8 @@ pub fn status_rows() -> Vec<String> {
     if let Some(r) = live::row() {
         rows.push(r);
     }
+    rows.extend(live::refusal_census_rows());
+    rows.extend(lr::count::observation_rows("status", false));
     if let Some(r) = live::locks_row() {
         rows.push(r);
     }
@@ -1061,6 +1084,10 @@ mod source_wall;
 mod fmtbuf_device_tests;
 #[cfg(test)]
 mod forms_copy_device_tests;
+#[cfg(test)]
+mod hull_device_tests;
+#[cfg(test)]
+pub(crate) mod tess_draw_device_tests;
 #[cfg(test)]
 mod cp4refuse_tests;
 #[cfg(test)]

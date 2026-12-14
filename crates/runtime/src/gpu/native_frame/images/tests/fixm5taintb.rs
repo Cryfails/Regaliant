@@ -28,7 +28,7 @@ fn rig() -> (NativeImages, TargetSpec, DepthLayout, TextureSpec, GuestRange) {
     images.unprove_shared(t.base);
     images.mark_depth_cover(t.base, 0, (0, 2), vk::ImageAspectFlags::DEPTH, Must::Whole);
     let spec = texture_spec(&tsharp(24)).unwrap();
-    let htile = proof.depth.htile_layers((0, 1)).unwrap();
+    let htile = proof.dz().htile_layers((0, 1)).unwrap();
     (images, t, proof, spec, htile)
 }
 
@@ -110,7 +110,7 @@ fn a_remap_source_a_refused_writer_owes_is_a_run_all_taint_and_a_strict_refusal(
         let (mut images, t, proof, _, htile) = rig();
         images.set_run_all(run_all);
         images.skipped_wrote(htile, false, &[]);
-        let range = proof.depth.range();
+        let range = proof.dz().range();
         let e = &images.active.surfaces[&t.base];
         let got = images.held_depth_texels(e, t.base, range, (0, 1), (0, 1), images.stand.on);
         assert_eq!(got, if run_all { Ok(true) } else { Err(hole::READ_BEFORE_WRITE) }, "run_all {run_all}");
@@ -120,7 +120,7 @@ fn a_remap_source_a_refused_writer_owes_is_a_run_all_taint_and_a_strict_refusal(
     let (mut images, t, proof, _, _) = rig();
     images.set_run_all(true);
     let e = &images.active.surfaces[&t.base];
-    assert_eq!(images.held_depth_texels(e, t.base, proof.depth.range(), (0, 1), (0, 1), images.stand.on), Ok(false));
+    assert_eq!(images.held_depth_texels(e, t.base, proof.dz().range(), (0, 1), (0, 1), images.stand.on), Ok(false));
     images.active.surfaces.clear();
 }
 

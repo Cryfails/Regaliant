@@ -637,3 +637,112 @@ use crate::gpu::images as oracle;
     let capture = "fn texture() { crate::gpu::images::guest_view_extent(t); }\nfn replay() { crate::gpu::images::guest_view_extent(t); }";
     assert_eq!(format_wall_source("native_frame/save.rs", 2, capture), [(2, "guest_view_extent".to_string())]);
 }
+
+/// The old command processor (`gpu::cp`) and executor (`gpu::exec`): the native engine reads the game's command words and runs
+/// them itself (`reader`, `regs`, `effects`, `draw`, `compute`), so no native draw or dispatch path calls into either. Non-test
+/// native source only names the save collector's gate (`exec::enabled`, the old core's own
+/// capture, `replay.rs`; `OLD_CORE_SIDE`). The pure helpers other shared modules take from `cp` (`Space`, `valid`) are reached
+/// through `native_pass` and `direct`, never named here. The list may only shrink: the test fails when a listed path is gone
+/// (take it off) or another file or path joins.
+const OLD_CP_EXEC_SIDE: &[(&str, &str)] = &[("save.rs", "gpu::exec::enabled")];
+
+/// The old command processor's and executor's module names, as a path segment or an item of a `use` tree.
+fn is_old_cp_exec(id: &str) -> bool {
+    id == "cp" || id == "exec"
+}
+
+/// Paths into `gpu::cp` or `gpu::exec` in a file's code (as `code_of` gives it): (path from `gpu::` or `super::`, line). A path
+/// is `gpu::` or `super::` (not the tail of a longer identifier) followed by the whole word `cp` or `exec`, or by a `use` group
+/// whose item starts with one (`use crate::gpu::{desc, cp}`). A longer name (`cp_x`, `exec_x`), a local alias
+/// (`name as cp`), a method and a bare `cp::` after a glob import are not seen.
+fn old_cp_exec_paths(code: &str) -> Vec<(String, usize)> {
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let b = code.as_bytes();
+    let ident_end = |mut i: usize| {
+        while i < b.len() && ident(b[i]) {
+            i += 1;
+        }
+        i
+    };
+    let mut found = Vec::new();
+    for head in ["gpu::", "super::"] {
+        let mut from = 0;
+        while let Some(at) = code[from..].find(head) {
+            let at = from + at;
+            let start = at + head.len();
+            from = start;
+            if at > 0 && ident(b[at - 1]) {
+                continue;
+            }
+            let line = code[..at].matches('\n').count() + 1;
+            if b.get(start) == Some(&b'{') {
+                let mut depth = 0i32;
+                let mut item = start + 1;
+                for i in start..b.len() {
+                    match b[i] {
+                        b'{' => depth += 1,
+                        b'}' | b',' if depth == 1 => {
+                            let s = item + code[item..].bytes().take_while(|c| c.is_ascii_whitespace()).count();
+                            let id = &code[s..ident_end(s)];
+                            if is_old_cp_exec(id) {
+                                found.push((format!("{head}{{{id}}}"), line));
+                            }
+                            item = i + 1;
+                            if b[i] == b'}' {
+                                break;
+                            }
+                        }
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            let end = ident_end(start);
+            if is_old_cp_exec(&code[start..end]) {
+                let mut j = end;
+                while j < b.len() && (ident(b[j]) || b[j] == b':') {
+                    j += 1;
+                }
+                found.push((code[at..j].trim_end_matches(':').to_string(), line));
+            }
+        }
+    }
+    found.sort_by_key(|f| f.1);
+    found
+}
+
+#[test]
+fn native_frame_names_the_old_command_processor_and_executor_only_where_listed() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gpu").join("native_frame");
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    assert!(!files.is_empty(), "no source under {}", root.display());
+    let mut now: Vec<(String, String)> = Vec::new();
+    for p in files {
+        let rel = p.strip_prefix(&root).unwrap().to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+        for (path, _) in old_cp_exec_paths(&code_of(&std::fs::read_to_string(&p).unwrap())) {
+            now.push((rel.clone(), path));
+        }
+    }
+    now.sort();
+    now.dedup();
+    let mut listed: Vec<(String, String)> = OLD_CP_EXEC_SIDE.iter().map(|&(f, p)| (f.to_string(), p.to_string())).collect();
+    listed.sort();
+    assert_eq!(now, listed, "native_frame names gpu::cp / gpu::exec in these places; OLD_CP_EXEC_SIDE may only shrink");
+}
+
+#[test]
+fn the_cp_exec_wall_sees_what_it_should() {
+    // Positive: a path call, a `super::super` path and a `use` group item are seen. Negative: a comment, a test item, a longer
+    // name, the tail of a longer identifier, a local alias and another module of `gpu` are not.
+    let text = "use a::b;\n// crate::gpu::cp::valid(a, 1)\nlet x = crate::gpu::cp::guest_readable(a, 4);\nlet y = super::super::exec::enabled();\nuse crate::gpu::{desc,\n    cp, vk};\nuse super::super::{NO_DETAIL, name as cp};\nlet z = safe::gpu::cp_x::f() + gpu::exec_x::g() + thegpu::cp::h();\nlet w = 1;\n#[cfg(test)]\nuse crate::gpu::exec::M;\nlet v = crate::gpu::desc::Tsharp::decode(w);\nlet u = crate::gpu::exec::player_install();\n";
+    let found = old_cp_exec_paths(&code_of(text));
+    assert_eq!(found, vec![
+        ("gpu::cp::guest_readable".to_string(), 2),
+        ("super::exec::enabled".to_string(), 3),
+        ("gpu::{cp}".to_string(), 4),
+        ("gpu::exec::player_install".to_string(), 10),
+    ]);
+    assert!(old_cp_exec_paths("use crate::gpu::{desc, vk::{self, Handle}, images};\nlet t = crate::gpu::native_frame::selected();").is_empty());
+}

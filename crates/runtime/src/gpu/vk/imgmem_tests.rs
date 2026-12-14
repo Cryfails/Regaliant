@@ -112,21 +112,78 @@ fn read(rel: &str) -> String {
     code_of(&std::fs::read_to_string(gpu_root().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}")))
 }
 
+/// Resolve the test-only paths once for the entire source inventory.
+/// Scanning every source file once per allocation site would repeat the
+/// full pass for hundreds of files. Keep ordinary declarations in scope.
+fn test_module_paths(texts: &[(String, String)]) -> std::collections::BTreeSet<String> {
+    let mut excluded = std::collections::BTreeSet::new();
+    let mut ordinary = std::collections::BTreeSet::new();
+    for (declarer, text) in texts {
+        if !text.contains("#[path = ") { continue; }
+        let folder = declarer.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        for (at, line) in lines.iter().enumerate() {
+            let Some(path) = line.strip_prefix("#[path = \"").and_then(|l| l.strip_suffix("\"]")) else { continue };
+            let target = if folder.is_empty() { path.to_string() } else { format!("{folder}/{path}") };
+            let first = (0..at).rev().take_while(|&k| lines[k].starts_with("#[")).last().unwrap_or(at);
+            let last = (at + 1..lines.len()).take_while(|&k| lines[k].starts_with("#[")).last().unwrap_or(at);
+            if lines[first..=last].contains(&"#[cfg(test)]") {
+                excluded.insert(target);
+            } else {
+                ordinary.insert(target);
+            }
+        }
+    }
+    excluded.retain(|path| !ordinary.contains(path));
+    excluded
+}
+
+fn declared_under_cfg_test(rel: &str, texts: &[(String, String)]) -> bool {
+    test_module_paths(texts).contains(rel)
+}
+
+#[test]
+fn a_file_is_test_code_by_declaration_only_where_its_own_folder_declares_it_under_cfg_test() {
+    let make = |declarer: &str, text: &str| vec![(declarer.to_string(), text.to_string())];
+    let under = make("native_frame/images/create.rs", "mod a;\n#[cfg(test)]\n#[path = \"witness.rs\"]\nmod witness;\n");
+    // Positive: the declaring file's folder plus the path is the file, with the cfg(test) before or after the path.
+    assert!(declared_under_cfg_test("native_frame/images/witness.rs", &under));
+    let after = make("native_frame/images/create.rs", "#[path = \"witness.rs\"]\n#[cfg(test)]\nmod witness;\n");
+    assert!(declared_under_cfg_test("native_frame/images/witness.rs", &after));
+    // Negative: no cfg(test) in the block (a shipping module), another folder's file of the same name, a block cut off by a code line.
+    let shipping = make("native_frame/images/create.rs", "#[path = \"witness.rs\"]\nmod witness;\n");
+    assert!(!declared_under_cfg_test("native_frame/images/witness.rs", &shipping));
+    let both: Vec<_> = under.iter().chain(shipping.iter()).cloned().collect();
+    assert!(!declared_under_cfg_test("native_frame/images/witness.rs", &both));
+    assert!(!declared_under_cfg_test("native_frame/witness.rs", &under));
+    let cut = make("native_frame/images/create.rs", "#[cfg(test)]\nmod other;\n#[path = \"witness.rs\"]\nmod witness;\n");
+    assert!(!declared_under_cfg_test("native_frame/images/witness.rs", &cut));
+    // The file this exists for: its own source has the calls, and the gate is create.rs.
+    let create = std::fs::read_to_string(gpu_root().join("native_frame/images/create.rs")).unwrap();
+    let texts = vec![("native_frame/images/create.rs".to_string(), create)];
+    assert!(declared_under_cfg_test("native_frame/images/fiximga_witnesses.rs", &texts));
+    assert!(!declared_under_cfg_test("native_frame/images/memplace.rs", &texts), "the placer is shipping source");
+}
+
 #[test]
 fn every_allocate_memory_and_image_requirements_caller_is_listed_with_its_gate_or_its_placer() {
     let root = gpu_root();
     let mut files = Vec::new();
     rust_files(&root, &mut files);
     let mut found: Vec<(String, usize, usize)> = Vec::new();
-    for f in files {
-        let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-        if test_only(&rel) {
+    let texts: Vec<(String, String)> = files
+        .iter()
+        .map(|f| (f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read_to_string(f).unwrap()))
+        .collect();
+    let only_in_tests = test_module_paths(&texts);
+    for (rel, text) in &texts {
+        if test_only(rel) || only_in_tests.contains(rel) {
             continue;
         }
-        let code = code_of(&std::fs::read_to_string(&f).unwrap());
+        let code = code_of(text);
         let (a, i) = (code.matches("allocate_memory(").count(), code.matches("get_image_memory_requirements").count());
         if a + i > 0 {
-            found.push((rel, a, i));
+            found.push((rel.clone(), a, i));
         }
     }
     let listed: Vec<(String, usize, usize)> = SITES.iter().map(|&(f, a, i, _)| (f.to_string(), a, i)).collect();

@@ -416,3 +416,166 @@ fn image_atomic_forms_translate_or_are_named_refusals() {
         assert!(w.iter().any(|x| x.contains("image_atomic_form_unsupported")), "{name}: {w:?}");
     }
 }
+
+/// Check every possible selector word at each channel count, including selectors
+/// that name a channel beyond the end of the element.
+#[test]
+fn static_formatted_store_selector_table_and_identity() {
+    use super::{StoreSel::*, store_sel, store_swizzle};
+    let table = [Zero, One, One, One, Data(0), Data(1), Data(2), Data(3)];
+    for dst in 0..4096u16 {
+        for comps in 1..=4usize {
+            let mut identity = true;
+            for k in 0..comps {
+                let wanted = table[usize::from((dst >> (3 * k)) & 7)];
+                assert_eq!(store_sel(dst, k), wanted, "dst_sel {dst:#05x} channel {k}");
+                identity &= wanted == Data(k);
+            }
+            assert_eq!(store_swizzle(dst, comps), (!identity).then_some(dst), "dst_sel {dst:#05x} with {comps} channels");
+        }
+    }
+}
+
+/// The module of one program: `buffer_load_dwordx4 v[4:7]` from s[0:3], then `name` using `v[4:..]` and the V# in s[4:7] (resource format
+/// `fmt` and DST_SEL `dst_sel` in the spec; an MTBUF instruction names `mtbuf_fmt` itself).
+fn formatted_buffer_module(name: &str, fmt: u8, dst_sel: u16, mtbuf_fmt: u32) -> Output {
+    use crate::tables::*;
+    let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+    let mubuf = |opc: u32, vaddr: u32, vdata: u32, srsrc: u32| [(0x38 << 26) | (opc << 18) | (1 << 13), vaddr | vdata << 8 | (srsrc / 4) << 16 | 0x80 << 24];
+    let mut words = Vec::new();
+    words.extend(mubuf(op(MUBUF, "buffer_load_dwordx4"), 0, 4, 0));
+    if name.starts_with("tbuffer") {
+        let o = op(MTBUF, name);
+        words.extend([(0x3A << 26) | (mtbuf_fmt << 19) | ((o & 7) << 16) | (1 << 13), 4 << 8 | 1 << 16 | ((o >> 3) << 21) | 0x80 << 24]);
+    } else {
+        words.extend(mubuf(op(MUBUF, name), 0, 4, 4));
+    }
+    words.push(S_ENDPGM);
+    let mut spec = cs_spec([64, 1, 1]);
+    spec.user_sgprs = 8;
+    // Express register reads as indexed loads so the fixture can check their operands.
+    spec.reg_vars = false;
+    spec.lane_guards = false;
+    let code = crate::decode_program(&words).unwrap();
+    assert_eq!(code[1].base_name(), Some(name));
+    let plan = crate::analysis::analyze(&code, 8, 0);
+    assert_eq!(plan.resources.iter().filter(|r| r.formatted).count(), 1, "{name}: one formatted resource");
+    spec.resources = plan
+        .resources
+        .iter()
+        .map(|r| match r.kind {
+            ResKind::Global => ResSpec::Global,
+            _ if r.formatted => ResSpec::Buffer { format: fmt, dst_sel },
+            _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+        })
+        .collect();
+    let out = translate(&code, &plan, &spec).unwrap();
+    assert!(out.warnings.is_empty(), "{name} format {fmt} dst_sel {dst_sel:#05x}: {:?}", out.warnings);
+    out
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DwordSource {
+    Register(u32),
+    Literal(u32),
+}
+
+/// Follow each scalar storage-buffer store of this 32-bit-per-channel fixture
+/// back through the packing operators. The scalar path also exists for an
+/// element that uses a vector store when aligned.
+fn formatted_store_dword_sources(out: &Output) -> Vec<DwordSource> {
+    use spirv::Op;
+
+    let module = load(&out.spirv);
+    let ids = by_id(&module);
+    let literal = |id| {
+        let inst = ids[&id];
+        assert_eq!(inst.class.opcode, Op::Constant);
+        let Operand::LiteralBit32(bits) = inst.operands[0] else { panic!("expected a dword literal") };
+        bits
+    };
+    let operand = |id, op, index| {
+        let inst = ids[&id];
+        assert_eq!(inst.class.opcode, op);
+        id_of(inst, index)
+    };
+    let mut sources = Vec::new();
+    for inst in module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions) {
+        if inst.class.opcode != Op::Store {
+            continue;
+        }
+        let ptr = ids[&id_of(inst, 0)];
+        let ptr_ty = ids[&ptr.result_type.unwrap()];
+        if ptr_ty.operands[0] != Operand::StorageClass(spirv::StorageClass::StorageBuffer)
+            || ids[&id_of(ptr_ty, 1)].class.opcode != Op::TypeInt
+        {
+            continue;
+        }
+        let value = id_of(inst, 1);
+        if ids[&value].class.opcode == Op::Constant {
+            sources.push(DwordSource::Literal(literal(value)));
+            continue;
+        }
+        let placed = operand(value, Op::BitwiseOr, 1);
+        let masked = operand(placed, Op::ShiftLeftLogical, 0);
+        let value_id = operand(masked, Op::BitwiseAnd, 0);
+        sources.push(if ids[&value_id].class.opcode == Op::Load {
+            let reg_ptr = operand(value_id, Op::Load, 0);
+            DwordSource::Register(literal(operand(reg_ptr, Op::AccessChain, 1)))
+        } else {
+            DwordSource::Literal(literal(value_id))
+        });
+    }
+    sources
+}
+
+#[test]
+fn a_static_formatted_store_gathers_by_the_v_sharps_dst_sel() {
+    use DwordSource::{Literal, Register};
+
+    let store = "buffer_store_format_xyzw";
+    let base = formatted_buffer_module(store, 75, 0xFAC, 0);
+    assert_eq!(formatted_store_dword_sources(&base), [Register(4), Register(5), Register(6), Register(7)]);
+    // A four-channel cycle exposes an inverse permutation and adds no shader words.
+    let reordered = formatted_buffer_module(store, 75, 6 | 4 << 3 | 7 << 6 | 5 << 9, 0);
+    assert_eq!(formatted_store_dword_sources(&reordered), [Register(6), Register(4), Register(7), Register(5)]);
+    assert_eq!(base.spirv.len(), reordered.spirv.len());
+
+    // One selected source lives beyond the element's channels. Another is
+    // outside the instruction's supplied registers and supplies a zero.
+    let past_element = formatted_buffer_module(store, 62, 7 | 4 << 3, 0);
+    assert_eq!(formatted_store_dword_sources(&past_element), [Register(7), Register(4)]);
+    let past_instruction = formatted_buffer_module("buffer_store_format_x", 62, 1 | 7 << 3, 0);
+    assert_eq!(formatted_store_dword_sources(&past_instruction), [Literal(1), Literal(0)]);
+    let float = formatted_buffer_module("buffer_store_format_xy", 64, 2 | 3 << 3, 0);
+    assert_eq!(formatted_store_dword_sources(&float), [Literal(1.0f32.to_bits()), Literal(1.0f32.to_bits())]);
+
+    for fmt in [14, 62, 64] {
+        // X, Y are the whole element. Selectors Z and W are immaterial.
+        let base = formatted_buffer_module("buffer_store_format_xy", fmt, 0xFAC, 0);
+        let identity = formatted_buffer_module("buffer_store_format_xy", fmt, 4 | 5 << 3 | 1 << 6, 0);
+        assert_eq!(base.spirv, identity.spirv, "format {fmt}");
+    }
+}
+
+#[test]
+fn a_static_formatted_load_mtbuf_ignores_descriptor_selectors() {
+    // Both opcodes have bit 16 set. It is part of OP, not LDS.
+    for (name, fmt) in [("tbuffer_load_format_xy", 62), ("tbuffer_load_format_xyzw", 75)] {
+        let own = formatted_buffer_module(name, 75, 0xFAC, fmt);
+        let swapped = formatted_buffer_module(name, 75, 5 | 4 << 3, fmt);
+        assert_eq!(own.spirv, swapped.spirv, "{name}");
+    }
+}
+
+#[test]
+fn a_static_formatted_store_mtbuf_takes_the_instruction_format_and_identity() {
+    use DwordSource::Register;
+
+    // The instruction says 32_32_UINT even though the V# says 32_32_32_32_UINT.
+    let own = formatted_buffer_module("tbuffer_store_format_xy", 75, 0xFAC, 62);
+    assert_eq!(formatted_store_dword_sources(&own), [Register(4), Register(5)]);
+    for dst in [5u16 | 4 << 3, 4 | 0 << 3, 7 | 1 << 3, 0] {
+        assert_eq!(formatted_buffer_module("tbuffer_store_format_xy", 75, dst, 62).spirv, own.spirv, "MTBUF with V# dst_sel {dst:#05x}");
+    }
+}

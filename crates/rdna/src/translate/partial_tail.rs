@@ -32,6 +32,16 @@ use rspirv::spirv::{BuiltIn, Word};
 
 const COUNT_MASK: u32 = (1 << ring::CS_PARTIAL_BITS) - 1;
 
+/// Bound the number of raw/view pairs copied solely to specialize the whole launch.
+/// A measured 511-site module grew from 7 to 16 MB when duplicated. Use a conservative
+/// 128-site cutoff for that expansion. The plan counts instructions, excludes direct
+/// unpacks and is already available to both the store and normal translation.
+pub(super) const SHARE_TEXEL_SITES: usize = 128;
+
+pub(super) fn large_texel_body<H: EmissionHook>(tr: &T<'_, H>) -> bool {
+    tr.spec.addresses && tr.fmt_plan.as_ref().is_some_and(|p| p.texels.len() >= SHARE_TEXEL_SITES)
+}
+
 /// The counts of the word's three axes (0: the whole axis).
 pub fn counts_of(word: u32) -> [u32; 3] {
     [word & COUNT_MASK, (word >> ring::CS_PARTIAL_BITS) & COUNT_MASK, (word >> (2 * ring::CS_PARTIAL_BITS)) & COUNT_MASK]

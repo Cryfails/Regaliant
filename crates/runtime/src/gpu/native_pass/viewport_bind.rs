@@ -14,6 +14,7 @@ pub(in crate::gpu::native_pass) const BIND_SKIPPED: &str = "viewport_bind_skippe
 pub(in crate::gpu::native_pass) const BIND_UNSEEN: &str = "viewport_bind_unseen";
 pub(in crate::gpu::native_pass) const PASS_ENCODER_MISMATCH: &str = "viewport_pass_encoder_mismatch";
 pub(in crate::gpu::native_pass) const PASS_UNREAD: &str = "viewport_pass_unread";
+pub(in crate::gpu::native_pass) const BIND_OUTSIDE_FAMILY: &str = "viewport_bind_outside_family";
 
 const NO_VECTORS: Abi = Abi { xmm: 0, prologue_stack_bytes: 0 };
 
@@ -62,6 +63,23 @@ pub(in crate::gpu::native_pass) enum WalkBind {
     OutsideFamily,
     EncoderMismatch,
     PassUnread,
+}
+
+/// Whether the walk's own pass emitted the viewport its draws use, for the typed record. Unlike
+/// `Counts::check_walk` this counts nothing and admits only a bind that reached `EMIT` in the
+/// walk's pass on a matching image. A skipped emit (the title's cache hit) points at an earlier
+/// writer and stays a lead, and a walk outside the spot and cascade family has no bind to prove.
+#[allow(dead_code)] // Taken by direct/members/state.rs when the lead wires the viewport.
+pub(in crate::gpu::native_pass) fn in_force(image_matches: bool, bind: &WalkBind) -> Result<(), &'static str> {
+    if !image_matches { return Err(IMAGE_MISMATCH); }
+    match bind {
+        WalkBind::Reaching(Outcome::Emitted) => Ok(()),
+        WalkBind::Reaching(Outcome::Skipped) => Err(BIND_SKIPPED),
+        WalkBind::Reaching(Outcome::Unseen) => Err(BIND_UNSEEN),
+        WalkBind::EncoderMismatch => Err(PASS_ENCODER_MISMATCH),
+        WalkBind::PassUnread => Err(PASS_UNREAD),
+        WalkBind::OutsideFamily => Err(BIND_OUTSIDE_FAMILY),
+    }
 }
 
 const EVENT_FIELDS: usize = 12;
@@ -214,5 +232,28 @@ impl Counts {
         ] {
             render_refusal(out, label, reason, count);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_emitted_bind_on_a_matching_image_is_in_force() {
+        assert_eq!(in_force(true, &WalkBind::Reaching(Outcome::Emitted)), Ok(()));
+        assert_eq!(in_force(false, &WalkBind::Reaching(Outcome::Emitted)), Err(IMAGE_MISMATCH));
+        for (bind, reason) in [
+            (WalkBind::Reaching(Outcome::Skipped), BIND_SKIPPED),
+            (WalkBind::Reaching(Outcome::Unseen), BIND_UNSEEN),
+            (WalkBind::EncoderMismatch, PASS_ENCODER_MISMATCH),
+            (WalkBind::PassUnread, PASS_UNREAD),
+            (WalkBind::OutsideFamily, BIND_OUTSIDE_FAMILY),
+        ] {
+            assert_eq!(in_force(true, &bind), Err(reason));
+        }
+        // The census check still admits a walk outside the family; the typed proof does not.
+        let counts = Counts::default();
+        assert_eq!(counts.check_walk(true, WalkBind::OutsideFamily, 1), Ok(()));
     }
 }

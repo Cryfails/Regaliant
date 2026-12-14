@@ -17,6 +17,7 @@ struct Fake {
     vals: [AtomicU64; MAX_QUEUES],
     top: [AtomicU64; MAX_QUEUES],
     next_cmd: AtomicU64,
+    side_top: [AtomicU64; MAX_QUEUES],
     barriers: Mutex<Vec<CmdId>>,
 }
 
@@ -26,6 +27,16 @@ impl Backend for Fake {
     }
     fn begin_cmd(&self, _slot: usize, _pool: usize) -> Result<CmdId, BackendError> {
         Ok(self.next_cmd.fetch_add(1, Ordering::SeqCst) + 100)
+    }
+    fn side_value(&self, slot: usize) -> Result<u64, BackendError> {
+        Ok(self.side_top[slot].load(Ordering::SeqCst))
+    }
+    fn side_begin_cmd(&self, slot: usize, pool: usize) -> Result<CmdId, BackendError> {
+        self.begin_cmd(slot, pool)
+    }
+    fn side_submit(&self, slot: usize, side: &Side) -> Result<(), BackendError> {
+        self.side_top[slot].store(side.value, Ordering::SeqCst);
+        Ok(())
     }
     fn wait_barrier(&self, cmd: CmdId) {
         self.barriers.lock().push(cmd);
@@ -157,23 +168,168 @@ fn a_range_inside_the_span_but_between_effects_is_not_refused() {
     assert!(r.hits(c, BASE + 0x100000, BASE + 0x100004));
 }
 
-/// A read after a WAIT_REG_MEM on that word is not affected: the other queue's work waits for the batch that writes it.
+/// A device wait can be satisfied before the writer's pending CPU effect writes memory.
 #[test]
-fn a_read_after_a_wait_on_the_word_is_not_refused() {
+fn a_foreign_pending_cp_effect_requires_host_publication() {
     let r = Rig::new();
     let (g, c) = (r.gfx(), r.cs());
-    r.spine.release(g, vec![label(A, 7), label(FAR, 8)]).unwrap();
+    let batch = r.spine.release(g, vec![label(A, 7), label(FAR, 8)]).unwrap();
     assert!(r.hits(c, A, A + 4), "before the wait");
     let req = WaitReq { addr: A, wide: false, func: 3, mask: 0xFFFF_FFFF, reference: 7 };
     assert!(matches!(r.spine.wait_mem_for(c, req, None, false), WaitEnd::Ordered));
-    assert!(!r.hits(c, A, A + 4), "after the wait on the word");
-    // The wait orders against the batch: the batch's other label is covered the same way (one batch, one timeline value).
-    assert!(!r.hits(c, FAR, FAR + 4));
-    // Another queue that did not wait is still refused.
+    r.spine.open_cmd(c).unwrap();
+    r.spine.end_submission(g, 1, true).unwrap();
+    r.spine.end_submission(c, 1, true).unwrap();
+    assert_ne!(r.fake.top[c].load(Ordering::SeqCst), 0, "the reader batch can already submit");
+    r.fake.vals[g].store(batch, Ordering::SeqCst);
+    assert_eq!(r.host.get(A), 0, "a device signal leaves host bytes unchanged");
+    assert!(r.hits(c, A, A + 4), "the matching wait has no CPU publication proof yet");
+    assert!(r.hits(c, FAR, FAR + 4), "the other pending label is unproven too");
+    assert!(!r.hits(c, A + 4, A + 8), "the adjacent word has no pending effect");
     let c2 = r.spine.attach(0x78, "acb2").unwrap();
     assert!(r.hits(c2, A, A + 4));
-    // The writer's own queue did not wait either.
     assert!(r.hits(g, A, A + 4));
+    r.spine.step(Instant::now());
+    assert_eq!(r.host.get(A), 7);
+    assert_eq!(r.host.get(FAR), 8);
+    for reader in [g, c, c2] {
+        assert!(!r.hits(reader, A, A + 4) && !r.hits(reader, FAR, FAR + 4));
+    }
+}
+
+#[test]
+fn ordered_release_import_defers_both_device_families_until_published() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs());
+    let s = &r.spine;
+    s.open_cmd(c).unwrap();
+    let batch = s.release(g, vec![label(A, 7)]).unwrap();
+    let request = WaitReq { addr: A, wide: false, func: 3, mask: 0xFFFF_FFFF, reference: 7 };
+    assert!(matches!(s.wait_mem_for(c, request, None, false), WaitEnd::Ordered));
+    let locate = || s.gpu_read_cp_window(c, A, A + 4, || Some(42));
+    assert!(locate().is_err(), "unsubmitted writer");
+    s.flush(g).unwrap();
+    assert!(s.gpu_read_cp_window(c, A, A + 4, || None::<u32>).is_err(), "snapshot");
+    assert_eq!(s.gpu_read_cp_window(c, A + 4, A + 8, || Some(42)), Ok(None));
+    {
+        let q = s.q(c);
+        assert!(locate().is_err(), "no lock inversion");
+        assert!(q.publication.is_none());
+    }
+    assert_eq!(locate(), Ok(Some(42)));
+    assert!(r.hits(c, A, A + 4), "strict predicate remains conservative");
+    let after = s.side_split(c).unwrap();
+    let (cmd, pool) = s.side_cmd(c).unwrap();
+    s.queue_side(c, cmd, pool, after).unwrap();
+    s.open_cmd(c).unwrap();
+    let last = s.flush(c).unwrap();
+    assert_eq!(r.fake.top[c].load(Ordering::SeqCst), 1, "earlier work submits");
+    assert_eq!(r.fake.side_top[c].load(Ordering::SeqCst), 0);
+    r.fake.vals[g].store(batch, Ordering::SeqCst);
+    s.retry_closed();
+    assert_eq!(r.host.get(A), 0);
+    assert_eq!(r.fake.side_top[c].load(Ordering::SeqCst), 0, "device signal is insufficient");
+    s.step(Instant::now());
+    assert_eq!(r.host.get(A), 7);
+    assert_eq!(r.fake.side_top[c].load(Ordering::SeqCst), 1);
+    assert_eq!(r.fake.top[c].load(Ordering::SeqCst), last);
+    assert_eq!(locate(), Ok(None), "published word takes the usual path");
+}
+
+#[test]
+fn ordered_release_import_rechecks_every_overlap_and_the_game_batch() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs());
+    let s = &r.spine;
+    let b = s.release(g, vec![label(A, 7), Effect::Stamp { addr: A + 4, at: 0, wide: false }]).unwrap();
+    s.flush(g).unwrap();
+    let locate = |len: u64| s.gpu_read_cp_window(c, A, A + len, || Some(42));
+    assert!(locate(4).is_err(), "submission alone supplies no wait");
+    s.gpu_wait(c, g, b).unwrap();
+    assert!(locate(8).is_err(), "timestamp may be unavailable");
+    let later = s.release(g, vec![label(A - 4, 8)]).unwrap();
+    s.write_words(g, vec![(FAR, 9)], None).unwrap();
+    s.flush(g).unwrap();
+    assert!(s.gpu_read_cp_window(c, A - 4, A + 4, || Some(42)).is_err(), "later label beyond wait");
+    s.gpu_wait(c, g, later).unwrap();
+    assert!(s.gpu_read_cp_window(c, FAR, FAR + 4, || Some(42)).is_err(), "deferred word");
+    assert!(s.q(c).publication.is_none());
+    assert_eq!(locate(4), Ok(Some(42)));
+    s.open_cmd(c).unwrap();
+    let last = s.flush(c).unwrap();
+    assert_eq!(r.fake.top[c].load(Ordering::SeqCst), 0);
+    r.fake.vals[g].store(later, Ordering::SeqCst);
+    s.step(Instant::now());
+    assert_eq!(r.host.get(A), 7);
+    assert_eq!(r.fake.top[c].load(Ordering::SeqCst), last);
+}
+
+const SPAN: u64 = 0x1_0000;
+
+fn refused(r: &Rig, reader: usize) -> pending::ReadRefusal {
+    r.spine.gpu_read_cp_window(reader, BASE, BASE + SPAN, || None::<()>).unwrap_err()
+}
+
+/// A refused read is cut before the lowest blocked word of any queue, not before the first one booked, and the receipt says where
+/// the blocked run ends. The kept prefix is then clear for the retry.
+#[test]
+fn a_refused_read_is_cut_before_the_lowest_blocked_word_of_every_queue() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs());
+    // Booked high first, then two adjacent low labels: the first found is FAR, the lowest is A.
+    r.spine.release(g, vec![label(FAR, 1), label(A, 2), label(A + 4, 3)]).unwrap();
+    let hit = refused(&r, c);
+    assert_eq!(hit.before_label(BASE, SPAN), Some(A - BASE));
+    assert_eq!(hit.extent(), (A - BASE, 8, SPAN - (A - BASE) - 8), "the run is the two adjacent words; FAR lies beyond it");
+    assert!(!r.hits(c, BASE, A), "the kept prefix is clear");
+    // A foreign queue's label lower still wins, though its slot and booking are later.
+    let c2 = r.spine.attach(0x78, "acb2").unwrap();
+    r.spine.release(c2, vec![label(BASE + 0x400, 4)]).unwrap();
+    let hit = refused(&r, c);
+    assert_eq!(hit.before_label(BASE, SPAN), Some(0x400));
+    assert_eq!(hit.extent(), (0x400, 4, SPAN - 0x404));
+    assert!(!r.hits(c, BASE, BASE + 0x400));
+    // A different range than the refused one never borrows the cut.
+    assert_eq!(hit.before_label(BASE, SPAN / 2), None);
+    assert_eq!(hit.before_label(BASE + 4, SPAN), None);
+}
+
+/// Control: only a label is a boundary. A lowest word that is a deferred write, a published word and a word the reader's own queue
+/// already ordered are not.
+#[test]
+fn the_cut_skips_covered_words_and_refuses_other_kinds() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs());
+    r.spine.release(g, vec![label(A, 7)]).unwrap();
+    // Deferred behind the pending label: a CPU word, not a label.
+    r.spine.write_words(g, vec![(BASE + 0x100, 9)], None).unwrap().unwrap();
+    let hit = refused(&r, c);
+    assert_eq!(hit.extent().0, 0x100, "the deferred word is the lowest blocked word");
+    assert_eq!(hit.before_label(BASE, SPAN), None, "a deferred word gives no label boundary");
+
+    // A published label leaves the set: the cut is the pending one beyond it.
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs());
+    r.spine.release(g, vec![label(A, 7)]).unwrap();
+    r.spine.end_submission(g, 1, true).unwrap();
+    r.spine.release(g, vec![label(FAR, 8)]).unwrap();
+    r.spine.end_submission(g, 2, true).unwrap();
+    r.fake.vals[g].store(1, Ordering::SeqCst);
+    r.spine.step(Instant::now());
+    let hit = refused(&r, c);
+    assert_eq!(hit.before_label(BASE, SPAN), Some(FAR - BASE));
+    assert_eq!(hit.extent(), (FAR - BASE, 4, SPAN - (FAR - BASE) - 4));
+
+    // The writer's own queue after its same-queue wait covered the low label: only the later one blocks it.
+    let r = Rig::new();
+    let g = r.gfx();
+    r.spine.release(g, vec![label(A, 7)]).unwrap();
+    let req = WaitReq { addr: A, wide: false, func: 3, mask: 0xFFFF_FFFF, reference: 7 };
+    assert!(matches!(r.spine.wait_mem_for(g, req, None, false), WaitEnd::Ordered));
+    r.spine.write_words(g, vec![(FAR, 5)], None).unwrap().unwrap();
+    let hit = refused(&r, g);
+    assert_eq!(hit.extent(), (FAR - BASE, 4, SPAN - (FAR - BASE) - 4), "the covered label is not blocked");
+    assert!(!r.hits(g, A, A + 4));
 }
 
 /// The writer's own queue: refused until a same-queue wait covered the effect; a stream write of the word orders its own queue only.
@@ -265,4 +421,25 @@ fn a_stream_write_covers_earlier_effects_of_the_same_dword_only() {
     assert!(!r.hits(g, A, A + 4), "the label of batch 1 and the word: the stream holds the final value");
     assert!(r.hits(g, FAR, FAR + 4), "another dword stays refused");
     assert!(r.hits(c, A, A + 4), "another queue is not ordered by this queue's stream");
+}
+
+/// A stream write of one dword does not prove the other half of a wide CPU label or stamp.
+#[test]
+fn streamed_dwords_cover_only_their_half_of_a_wide_pending_effect() {
+    for effect in [Effect::Label { addr: A, value: 7, wide: true }, Effect::Stamp { addr: A, at: 0, wide: true }] {
+        for first in [A, A + 4] {
+            let other = if first == A { A + 4 } else { A };
+            let r = Rig::new();
+            let (g, c) = (r.gfx(), r.cs());
+            let batch = r.spine.release(g, vec![effect.clone()]).unwrap();
+            r.spine.mark_streamed(g, batch, &[(first, 9)]);
+            assert!(!r.hits(g, first, first + 4));
+            assert!(r.hits(g, other, other + 4));
+            assert!(r.hits(g, A + 3, A + 5));
+            assert!(r.hits(c, first, first + 4));
+            r.spine.mark_streamed(g, batch, &[(other, 10)]);
+            assert!(!r.hits(g, A, A + 8));
+            assert!(r.hits(c, A, A + 8));
+        }
+    }
 }

@@ -1,6 +1,6 @@
 use std::fmt::Write;
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
@@ -193,6 +193,7 @@ pub(crate) fn armed_window() -> Option<(u64, &'static str, usize)> {
 
 // The runner's control commands run outside the CP and display threads.
 pub(crate) fn reset() -> Result<(), &'static str> {
+    if super::shadow_requested() { return Err(SHADOW_ONLY); }
     require_measurement()?;
     let mut control = CONTROL.lock();
     hook_stack::stop();
@@ -505,6 +506,7 @@ fn boot_requests_oldcore() -> bool {
 pub(crate) fn arm<'a>(
     label: &str, intervals: &str, words: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), &'static str> {
+    if super::shadow_requested() { return Err(SHADOW_ONLY); }
     arm_window(label, intervals, words, || [
         tune::native_pass(), tune::core2_rcs(), tune::core2(), tune::native_pass_sample(),
     ], |options| {
@@ -630,6 +632,8 @@ fn arm_window<'a>(
         crate::info!("{rows}");
     });
     super::super::native_frame::present::arm_window(epoch);
+    // Walks closed before the window are not its own.
+    let _ = super::direct::members::take();
     control.active = Some(Window {
         shader_work,
         oldcore: counters.clone(),
@@ -741,6 +745,7 @@ fn arm_window<'a>(
 /// An arm control of a reader switch (`npass switch <name> <0|1>`). It changes
 /// only between windows and every switch defaults to 0.
 pub(crate) fn switch(name: &str, value: &str) -> Result<(), &'static str> {
+    if super::shadow_requested() { return Err(SHADOW_ONLY); }
     let on = match value {
         "0" => false,
         "1" => true,
@@ -858,22 +863,28 @@ pub(super) fn handover_epoch() -> Option<u64> {
 
 fn scored_epoch_for(handover: bool) -> Option<u64> {
     let epoch = EPOCH.load(Ordering::Acquire);
-    if epoch & EPOCH_NUMBER == 0 || (epoch & HANDOVER_WINDOW != 0) != handover {
+    if epoch & EPOCH_NUMBER == 0 {
         return None;
     }
     let last = LAST.load(Ordering::Acquire);
-    let completed = flightrec::accepted_sequence();
-    (last != 0
-        && completed >= FIRST.load(Ordering::Relaxed)
-        && completed < last
-        && EPOCH.load(Ordering::Acquire) == epoch)
+    scored_at(epoch, handover, FIRST.load(Ordering::Relaxed), last, window_clock())
+        .filter(|_| EPOCH.load(Ordering::Acquire) == epoch)
+}
+
+/// The scored rule on one reading: a numbered window of the asked kind whose clock is in `first..last`.
+fn scored_at(epoch: u64, handover: bool, first: u64, last: u64, completed: u64) -> Option<u64> {
+    (epoch & EPOCH_NUMBER != 0
+        && (epoch & HANDOVER_WINDOW != 0) == handover
+        && last != 0
+        && completed >= first
+        && completed < last)
         .then_some(epoch & EPOCH_NUMBER)
 }
 
 pub(super) fn header_observation_flip(epoch: u64) -> Option<usize> {
     let last = LAST.load(Ordering::Acquire);
     let first = FIRST.load(Ordering::Relaxed);
-    let sequence = flightrec::accepted_sequence();
+    let sequence = window_clock();
     let flip = sequence.checked_sub(first)? as usize;
     (last != 0 && sequence < last && flip < LONG_INTERVALS
         && EPOCH.load(Ordering::Acquire) == epoch).then_some(flip)
@@ -1344,6 +1355,7 @@ impl Window {
         }
         self.render_upper(first, last, entered, closed, walk_edges.as_ref(), &mut out);
         render_late(&mut out, self.label, self.epoch);
+        super::direct::members::render(&mut out, self.label);
         if self.seal_order { super::order::render(self.epoch, self.label, &mut out); }
         super::statefn::render(self.label, self.epoch, self.intervals, self.level, &mut out);
         let setter_census = super::setters::summary(self.options.setters, self.epoch, complete);
@@ -1498,6 +1510,698 @@ impl Window {
 
 fn consecutive_display(a: flightrec::PresentedFlip, b: flightrec::PresentedFlip) -> bool {
     a.generation == b.generation && a.ordinal.checked_add(1) == Some(b.ordinal) && a.shown < b.shown
+}
+
+// ---------------------------------------------------------------------------------------------
+// The native shadow window: `DS_NATIVE_SHADOW=1` in a native frame boot
+// ---------------------------------------------------------------------------------------------
+
+/// The native shadow's label in its rows.
+const SHADOW_LABEL: &str = "NS";
+/// Flips per native shadow window: the member sample slots hold one long window.
+const SHADOW_FLIPS: u64 = LONG_INTERVALS as u64;
+const SHADOW_ONLY: &str =
+    "npass arm, reset and switch are off in a native shadow boot (DS_NATIVE_SHADOW=1): its windows arm themselves";
+
+/// Set when a native shadow boot is ready. The window clock is then the native reader's finished graphics flips:
+/// the acceptance clock belongs to the old command processor and never advances without it.
+static SHADOW_CLOCK: AtomicBool = AtomicBool::new(false);
+
+fn window_clock() -> u64 {
+    clock_from(SHADOW_CLOCK.load(Ordering::Acquire), super::super::native_frame::flipstats::flip_no, flightrec::accepted_sequence)
+}
+
+fn clock_from(native: bool, native_flips: impl FnOnce() -> u64, accepted: impl FnOnce() -> u64) -> u64 {
+    if native { native_flips() } else { accepted() }
+}
+
+struct ShadowWindow {
+    epoch: u64,
+    first: u64,
+    last: u64,
+    sample: u64,
+    /// The walk book's counters when the window armed.
+    base: [u64; super::span::COUNTERS],
+}
+
+struct Shadow {
+    open: Option<ShadowWindow>,
+    /// A named gap ended the shadow for this boot.
+    stopped: bool,
+    /// The title's raw calls into the collector when the open window armed (`span::route_counts`).
+    route: Option<ShadowRoute>,
+}
+
+static SHADOW: Mutex<Shadow> = Mutex::new(Shadow { open: None, stopped: false, route: None });
+
+/// Taken before the window arms, so a call racing the arm counts in it: zero calls is a whole window without one.
+struct ShadowRoute {
+    base: [u64; super::span::ROUTES],
+    /// The window's first title call has been named (`SHADOW_ACTIVE`).
+    announced: bool,
+}
+
+/// Where the window's title calls went. Handling counts only: none is recorded, completed or presented GPU work.
+fn route_verdict(delta: &[u64; super::span::ROUTES]) -> &'static str {
+    use super::span as s;
+    match (delta[s::ROUTE_ENTRY], delta[s::ROUTE_ISSUE], delta[s::ROUTE_ENTRY_BOOK]) {
+        // The title never reached the installed walk or its issue return: no coverage, not a loss.
+        (0, 0, _) => "no_title_calls",
+        // The walk's own issue return ran without its entry: the entry was lost before the collector.
+        (0, _, _) => "issues_without_entry",
+        (_, _, 0) => "entries_stopped_before_book",
+        _ => "entries_reached_book",
+    }
+}
+
+fn route_moved(base: &[u64; super::span::ROUTES], now: &[u64; super::span::ROUTES]) -> bool {
+    use super::span as s;
+    [s::ROUTE_ENTRY, s::ROUTE_EXIT, s::ROUTE_ISSUE].into_iter().any(|i| now[i] > base[i])
+}
+
+/// `kind` SHADOW_ACTIVE is the window's first title call, named while the window is open; SHADOW_ROUTE is its close.
+fn shadow_route_row(
+    kind: &str, window: &ShadowWindow, flip: u64, base: &[u64; super::span::ROUTES], now: &[u64; super::span::ROUTES],
+) -> String {
+    let delta: [u64; super::span::ROUTES] = std::array::from_fn(|i| now[i].saturating_sub(base[i]));
+    let mut out = format!(
+        "NPASS {kind} label={SHADOW_LABEL} epoch={} clock=native_gfx_flips first={} last={} at={flip} verdict={}",
+        window.epoch, window.first, window.last, route_verdict(&delta),
+    );
+    for (name, n) in super::span::ROUTE_NAMES.iter().zip(delta) {
+        let _ = write!(out, " {name}={n}");
+    }
+    out.push_str(" scope=handling_only owner=none\n");
+    out
+}
+
+/// The open window's walks so far, for a row taken before its close: the direct input and typed walk counts are
+/// taken only at the close (`members::render`), and the bridge's close counts are the boot's, not the window's. So
+/// an open window never reports those as zero; it names them pending and gives its own walk tallies instead.
+fn shadow_open_counts(epoch: u64, tally: u64, order: u64) -> String {
+    let (entered, closed) = if tally >> 32 == epoch {
+        ((tally & WALK_COUNT_MASK).to_string(), ((tally >> WALK_COUNT_BITS) & WALK_COUNT_MASK).to_string())
+    } else {
+        ("unavailable".to_owned(), "unavailable".to_owned())
+    };
+    let (eligible, sampled) = if order >> 32 == epoch {
+        let eligible = order & ORDINAL_MASK;
+        (eligible.to_string(), sampled_count(eligible, (order >> ORDINAL_BITS) & RATE_MASK).to_string())
+    } else {
+        ("unavailable".to_owned(), "unavailable".to_owned())
+    };
+    format!(
+        "walks_entered={entered} walks_closed={closed} sample_eligible={eligible} sampled_walks={sampled} \
+         direct_input=pending_window_close typed_walks=pending_window_close direct_close=boot_cumulative"
+    )
+}
+
+/// A route row of a window still open (SHADOW_ACTIVE), with its own counts (`shadow_open_counts`) before its scope.
+fn shadow_open_row(
+    kind: &str, window: &ShadowWindow, flip: u64, base: &[u64; super::span::ROUTES], now: &[u64; super::span::ROUTES],
+    open: &str,
+) -> String {
+    const SCOPE: &str = " scope=handling_only owner=none";
+    let row = shadow_route_row(kind, window, flip, base, now);
+    let row = row.trim_end();
+    format!("{} {open}{SCOPE}", row.strip_suffix(SCOPE).unwrap_or(row))
+}
+
+/// One edge row (`span::EDGE_NAMES`) of window `epoch`, on the walk's own thread: no lock, so the title never waits
+/// on the host tick. `armed` is the epoch armed now; a walk of a window already closed is named so, never as the
+/// next one's.
+#[allow(clippy::too_many_arguments)]
+fn edge_row(
+    epoch: u64, edge: &str, detail: &str, flip: u64, armed: u64, first: u64, last: u64, tally: u64, order: u64,
+) -> String {
+    let state = if armed == epoch { "window_open" } else { "window_closed" };
+    let mut out = format!("NPASS SHADOW_EDGE label={SHADOW_LABEL} epoch={epoch} clock=native_gfx_flips ");
+    if armed == epoch {
+        let _ = write!(out, "first={first} last={last} ");
+    }
+    let _ = write!(out, "at={flip} state={state} edge={edge} ");
+    if !detail.is_empty() {
+        let _ = write!(out, "{detail} ");
+    }
+    let _ = write!(out, "{} scope=handling_only owner=none", shadow_open_counts(epoch, tally, order));
+    out
+}
+
+/// The first walk of window `epoch` at a typed input edge, as a row; `None` outside a native shadow boot.
+pub(super) fn shadow_edge_row(epoch: u64, edge: &str, detail: &str) -> Option<String> {
+    if !SHADOW_CLOCK.load(Ordering::Acquire) {
+        return None;
+    }
+    let armed = EPOCH.load(Ordering::Acquire) & EPOCH_NUMBER;
+    Some(edge_row(
+        epoch, edge, detail, window_clock(), armed, FIRST.load(Ordering::Relaxed), LAST.load(Ordering::Acquire),
+        WALK_BALANCE.load(Ordering::Relaxed), WALK_ORDER.load(Ordering::Relaxed),
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShadowStep {
+    /// Open a window over the clock's flips `first..last`.
+    Arm { first: u64, last: u64 },
+    Wait,
+    /// The clock passed the last flip, with one flip of slack for walks open at the edge.
+    Report,
+    /// The armed epoch is no longer the window's.
+    Lost,
+}
+
+fn shadow_step(open: Option<(u64, u64)>, armed: u64, flip: u64) -> ShadowStep {
+    match open {
+        None => ShadowStep::Arm { first: flip + 1, last: flip + 1 + SHADOW_FLIPS },
+        Some((epoch, _)) if armed != epoch => ShadowStep::Lost,
+        Some((_, last)) if flip > last => ShadowStep::Report,
+        Some(_) => ShadowStep::Wait,
+    }
+}
+
+/// Install's half (`install_ready`): the walk admission at level 1 with its witnesses, on the native clock. It sets
+/// no native_pass level and arms no packet, handover or old-core timing.
+pub(super) fn shadow_ready() {
+    if !super::super::native_frame::selected() {
+        crate::warn!("NPASS SHADOW_GAP label={SHADOW_LABEL} reason=native_frame_not_selected");
+        return;
+    }
+    let sample = tune::native_pass_sample();
+    if sample == 0 {
+        crate::warn!("NPASS SHADOW_GAP label={SHADOW_LABEL} reason=native_pass_sample_zero");
+        return;
+    }
+    members::prepare();
+    SHADOW_CLOCK.store(true, Ordering::Release);
+    super::span::admission(1);
+    crate::info!(
+        "NPASS SHADOW_READY label={SHADOW_LABEL} clock=native_gfx_flips flips={SHADOW_FLIPS} sample={sample} witnesses={} readers={} scope=checked_only owner=none",
+        u8::from(super::span::witnesses_active()), u8::from(readers::registry().is_some()),
+    );
+}
+
+/// The host loop's tick (`main.rs`, every 250 ms): reports a window whose flips passed, then arms the next one.
+/// No control command takes part.
+pub(crate) fn shadow_tick() {
+    if !SHADOW_CLOCK.load(Ordering::Acquire) {
+        return;
+    }
+    let flip = window_clock();
+    let mut shadow = SHADOW.lock();
+    if shadow.stopped {
+        return;
+    }
+    let open = shadow.open.as_ref().map(|window| (window.epoch, window.last));
+    match shadow_step(open, EPOCH.load(Ordering::Acquire) & EPOCH_NUMBER, flip) {
+        // A window the process does not outlive still names its first title call.
+        ShadowStep::Wait => {
+            let Shadow { open, route, .. } = &mut *shadow;
+            if let (Some(window), Some(route)) = (open.as_ref(), route.as_mut())
+                && !route.announced
+            {
+                let now = super::span::route_counts();
+                if route_moved(&route.base, &now) {
+                    route.announced = true;
+                    // The window is still open: its first walk may not have closed, and the bridge's close counts are the
+                    // boot's. Its own walk tallies stand in; the direct counts stay pending until the close.
+                    let counts = shadow_open_counts(
+                        window.epoch, WALK_BALANCE.load(Ordering::Relaxed), WALK_ORDER.load(Ordering::Relaxed),
+                    );
+                    crate::info!("{}", shadow_open_row("SHADOW_ACTIVE", window, flip, &route.base, &now, &counts));
+                }
+            }
+        }
+        ShadowStep::Arm { first, last } => {
+            let base = super::span::route_counts();
+            match shadow_arm(first, last) {
+                Ok(window) => {
+                    shadow.route = Some(ShadowRoute { base, announced: false });
+                    shadow.open = Some(window);
+                }
+                Err(reason) => {
+                    shadow.stopped = true;
+                    crate::warn!("NPASS SHADOW_GAP label={SHADOW_LABEL} reason={reason}");
+                }
+            }
+        }
+        ShadowStep::Report => if let Some(window) = shadow.open.take() {
+            let mut out = shadow_close(&window, flip);
+            if let Some(route) = shadow.route.take() {
+                out.push_str(&shadow_route_row("SHADOW_ROUTE", &window, flip, &route.base, &super::span::route_counts()));
+                out.push_str(&super::direct::bridge::close_line());
+                out.push('\n');
+            }
+            crate::info!("{}", out.trim_end());
+        },
+        ShadowStep::Lost => if let Some(window) = shadow.open.take() {
+            shadow.route = None;
+            crate::warn!("NPASS SHADOW_GAP label={SHADOW_LABEL} epoch={} reason=window_reset", window.epoch);
+        },
+    }
+}
+
+fn shadow_arm(first: u64, last: u64) -> Result<ShadowWindow, &'static str> {
+    if !super::span::available() {
+        return Err("walk_hooks_not_installed");
+    }
+    if readers::registry().is_none() {
+        return Err("reader_sites_not_installed");
+    }
+    if !super::span::witnesses_active() {
+        return Err("walk_witnesses_off");
+    }
+    let control = CONTROL.lock();
+    if control.active.is_some() {
+        return Err("npass_window_active");
+    }
+    let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+    if epoch > readers::MAX_EPOCH.min(EPOCH_NUMBER).min(super::packet::EPOCH_LIMIT) {
+        return Err("epoch_exhausted");
+    }
+    let sample = tune::native_pass_sample().clamp(1, super::MAX_SAMPLE_RATE);
+    // No old submission seals a closed walk here: the reset lets this window's walks replace the last one's.
+    super::span::reset();
+    readers::prepare_projection();
+    for cell in &LATE {
+        cell.store(epoch << 32, Ordering::Relaxed);
+    }
+    WALK_ORDER.store((epoch << 32) | (sample << ORDINAL_BITS), Ordering::Relaxed);
+    WALK_BALANCE.store(epoch << 32, Ordering::Relaxed);
+    // Walks closed before the window are not its own.
+    let _ = super::direct::members::take();
+    let base = super::span::capture_counts(false);
+    FIRST.store(first, Ordering::Relaxed);
+    LAST.store(last, Ordering::Release);
+    // Collect checked stream and index reads while this native window owns
+    // the reader sites. This selects the two optional sites before arm
+    // publishes their gates. It never certifies a stream or enables a draw.
+    readers::set_stream_switch(true);
+    // The proof lane observes the title's own hooks for this window, with no old-core input. It arms before the
+    // readers publish its gates, and its first cut is taken before any of its rows. Only its report, joined
+    // under `readers::proof`'s rules, can later credit a stream receipt; this window credits nothing itself.
+    readers::proof::arm(epoch);
+    readers::proof::shadow_cut(epoch, false, window_clock());
+    EPOCH.store(epoch | NO_LEGACY_TIMING, Ordering::Release);
+    readers::arm(epoch, true, true, readers::DEFAULT_OFF);
+    drop(control);
+    Ok(ShadowWindow { epoch, first, last, sample, base })
+}
+
+fn shadow_close(window: &ShadowWindow, flip: u64) -> String {
+    let control = CONTROL.lock();
+    // The proof lane's close cut, while it is still armed for this window.
+    readers::proof::shadow_cut(window.epoch, true, window_clock());
+    readers::stop();
+    let _ = EPOCH.compare_exchange(window.epoch | NO_LEGACY_TIMING, 0, Ordering::AcqRel, Ordering::Relaxed);
+    readers::set_stream_switch(false);
+    let order = WALK_ORDER.swap(0, Ordering::Relaxed);
+    let tally = WALK_BALANCE.swap(0, Ordering::Relaxed);
+    let now = super::span::capture_counts(false);
+    drop(control);
+    let mut out = shadow_window_row(window, flip, order, tally, &now, u8::from(super::span::witnesses_active()));
+    render_late(&mut out, SHADOW_LABEL, window.epoch);
+    super::direct::members::render(&mut out, SHADOW_LABEL);
+    // render_streams checks the captured epoch, not the current switch.
+    // A missing row must remain distinct from zero failures.
+    let before = out.len();
+    readers::render_streams(&mut out, SHADOW_LABEL, window.epoch);
+    if out.len() == before {
+        let _ = writeln!(out, "NPASS SHADOW_GAP label={SHADOW_LABEL} epoch={} reason=stream_epoch_missing", window.epoch);
+    }
+    // The window's G6 and G7 report, bounded by its own cuts; a missing cut leaves every check undecided.
+    readers::proof::render_shadow(&mut out, SHADOW_LABEL, window.epoch);
+    out
+}
+
+/// The window's walk counts. Every count is a handling result: the shadow records, submits and presents nothing.
+fn shadow_window_row(
+    window: &ShadowWindow, flip: u64, order: u64, tally: u64, now: &[u64; super::span::COUNTERS], witnesses: u8,
+) -> String {
+    shadow_window_fields("SHADOW_WINDOW", "closed_at", window, flip, order, tally, now, witnesses)
+}
+
+/// `shadow_window_row`'s fields under another row kind and flip name, for a window that did not close
+/// (`shadow_flush_open`): such a row never says `closed_at`.
+#[allow(clippy::too_many_arguments)]
+fn shadow_window_fields(
+    kind: &str, at: &str, window: &ShadowWindow, flip: u64, order: u64, tally: u64,
+    now: &[u64; super::span::COUNTERS], witnesses: u8,
+) -> String {
+    use super::span as s;
+    let unavailable = || "unavailable".to_owned();
+    let delta = |i: usize| now[i].saturating_sub(window.base[i]);
+    let own_tally = tally >> 32 == window.epoch;
+    let (entered, closed) = (tally & WALK_COUNT_MASK, (tally >> WALK_COUNT_BITS) & WALK_COUNT_MASK);
+    let saturated = own_tally && (entered == WALK_COUNT_MASK || closed == WALK_COUNT_MASK);
+    let (entered, closed) = if own_tally { (entered.to_string(), closed.to_string()) } else { (unavailable(), unavailable()) };
+    let (eligible, sampled) = if order >> 32 == window.epoch {
+        let eligible = order & ORDINAL_MASK;
+        (eligible.to_string(), sampled_count(eligible, window.sample).to_string())
+    } else {
+        (unavailable(), unavailable())
+    };
+    let mut out = format!(
+        "NPASS {kind} label={SHADOW_LABEL} epoch={} clock=native_gfx_flips first={} last={} {at}={flip} sample={} witnesses={witnesses} walks_entered={entered} walks_closed={closed} tally_saturated={} sample_eligible={eligible} sampled_walks={sampled} hits={} exits={} empty={} candidates={} visible={} wrong_kind={} eligibility_unreadable={} scope=checked_only owner=none",
+        window.epoch, window.first, window.last, window.sample, u8::from(saturated),
+        delta(s::HITS), delta(s::EXITS), delta(s::EMPTY), delta(s::CANDIDATES), delta(s::VISIBLE),
+        delta(s::WRONG_KIND), delta(s::ELIGIBILITY_UNREADABLE),
+    );
+    for (name, index) in s::rejected_rows() {
+        let n = delta(index);
+        if n != 0 { let _ = write!(out, " reject.{name}={n}"); }
+    }
+    for (name, index) in s::read_failure_rows() {
+        let n = delta(index);
+        if n != 0 { let _ = write!(out, " read_failure.{name}={n}"); }
+    }
+    out.push('\n');
+    out
+}
+
+/// The open window and its route base, taken out of the shadow for a flush. `None` when no window is open. The
+/// shadow stops either way: a flush is the boot's last word on the window, and the host tick must not close it again.
+fn shadow_take_open(shadow: &mut Shadow) -> Option<(ShadowWindow, Option<ShadowRoute>)> {
+    shadow.stopped = true;
+    let window = shadow.open.take()?;
+    Some((window, shadow.route.take()))
+}
+
+/// The rows of a window the process ends inside (`shadow_flush_open`). The window counts are its own so far, under
+/// `SHADOW_FLUSH` and `flushed_at`, never `SHADOW_WINDOW` and `closed_at`: the window did not close, its late
+/// writers are unsettled and its stream and proof rows are not drawn. Handling counts only.
+#[allow(clippy::too_many_arguments)]
+fn shadow_flush_rows(
+    window: &ShadowWindow, flip: u64, order: u64, tally: u64, now: &[u64; super::span::COUNTERS], witnesses: u8,
+    route: Option<(&[u64; super::span::ROUTES], &[u64; super::span::ROUTES])>,
+) -> String {
+    let row = shadow_window_fields("SHADOW_FLUSH", "flushed_at", window, flip, order, tally, now, witnesses);
+    let mut out = format!("{} window=incomplete reason=process_shutdown\n", row.trim_end());
+    if let Some((base, routes)) = route {
+        out.push_str(&shadow_route_row("SHADOW_FLUSH_ROUTE", window, flip, base, routes));
+    }
+    out
+}
+
+/// The process is ending. A window still open names its own tallies and flushes its direct counts, which the host
+/// tick otherwise draws only at the window's close: pm11wi window 4 (flips 403 to 531) ended at flip 529 and left
+/// `direct_input=pending_window_close` as its last word. Bounded: one pass, no wait on the host tick's lock (a tick
+/// holding it is arming or closing the window and names it itself), no control lock, and no row that needs the
+/// window's readers (the stream and proof rows stay undrawn). The direct counts are the walks closed since the
+/// window armed, checked reads only: nothing here is recorded, completed or presented GPU work. The caller is the
+/// process shutdown path, before it flushes the log.
+pub(crate) fn shadow_flush_open() {
+    if !SHADOW_CLOCK.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(mut shadow) = SHADOW.try_lock() else { return };
+    let taken = shadow_take_open(&mut shadow);
+    drop(shadow);
+    let Some((window, route)) = taken else { return };
+    let now = super::span::capture_counts(false);
+    let routes = super::span::route_counts();
+    let mut out = shadow_flush_rows(
+        &window, window_clock(), WALK_ORDER.load(Ordering::Relaxed), WALK_BALANCE.load(Ordering::Relaxed), &now,
+        u8::from(super::span::witnesses_active()), route.as_ref().map(|route| (&route.base, &routes)),
+    );
+    super::direct::members::render(&mut out, SHADOW_LABEL);
+    out.push_str(&super::direct::bridge::close_line());
+    crate::info!("{}", out.trim_end());
+}
+
+#[cfg(test)]
+mod shadow_tests {
+    use super::*;
+
+    #[test]
+    fn shadow_window_scores_on_the_native_clock_only() {
+        let epoch = 5 | NO_LEGACY_TIMING;
+        let last = 11 + SHADOW_FLIPS;
+        // Positive: the native reader's flips inside first..last score the window.
+        assert_eq!(scored_at(epoch, false, 11, last, 11), Some(5));
+        assert_eq!(scored_at(epoch, false, 11, last, last - 1), Some(5));
+        // Negative: the old acceptance clock stays at 0 in a native boot and never reaches the window.
+        assert_eq!(scored_at(epoch, false, 11, last, 0), None);
+        assert_eq!(scored_at(epoch, false, 11, last, last), None);
+        // A shadow window is never a handover (packet ownership) window, and an unnumbered word scores nothing.
+        assert_eq!(scored_at(epoch, true, 11, last, 11), None);
+        assert_eq!(scored_at(NO_LEGACY_TIMING, false, 11, last, 11), None);
+        assert_eq!(clock_from(true, || 42, || 0), 42);
+        assert_eq!(clock_from(false, || 42, || 7), 7);
+    }
+
+    #[test]
+    fn shadow_step_arms_waits_reports_and_names_a_lost_window() {
+        let last = 11 + SHADOW_FLIPS;
+        assert_eq!(shadow_step(None, 0, 10), ShadowStep::Arm { first: 11, last });
+        assert_eq!(shadow_step(Some((5, last)), 5, 12), ShadowStep::Wait);
+        // One flip of slack past the last for walks open at the edge.
+        assert_eq!(shadow_step(Some((5, last)), 5, last), ShadowStep::Wait);
+        assert_eq!(shadow_step(Some((5, last)), 5, last + 1), ShadowStep::Report);
+        // Negative: an epoch that is no longer armed is a named gap, not a report.
+        assert_eq!(shadow_step(Some((5, last)), 0, last + 1), ShadowStep::Lost);
+        assert_eq!(shadow_step(Some((5, last)), 6, 12), ShadowStep::Lost);
+        // Negative: a boot that never readied the shadow opens no window, whatever the clocks say.
+        shadow_tick();
+        assert!(SHADOW.lock().open.is_none());
+    }
+
+    #[test]
+    fn shadow_row_counts_its_own_epoch_and_names_missing_tallies() {
+        use super::super::span as s;
+        let mut base = [0; s::COUNTERS];
+        base[s::HITS] = 100;
+        let window = ShadowWindow { epoch: 5, first: 11, last: 139, sample: 8, base };
+        let mut now = base;
+        now[s::HITS] = 130;
+        now[s::EXITS] = 28;
+        now[s::VISIBLE] = 9;
+        let tally = (5 << 32) | (27 << WALK_COUNT_BITS) | 30;
+        let order = (5 << 32) | (8 << ORDINAL_BITS) | 17;
+        let row = shadow_window_row(&window, 140, order, tally, &now, 1);
+        for field in [
+            "label=NS", "epoch=5", "clock=native_gfx_flips", "first=11", "last=139", "closed_at=140", "walks_entered=30",
+            "walks_closed=27", "tally_saturated=0", "sample_eligible=17", "sampled_walks=3", "hits=30", "exits=28",
+            "visible=9", "scope=checked_only", "owner=none",
+        ] {
+            assert!(row.split_ascii_whitespace().any(|word| word == field), "{field}: {row}");
+        }
+        assert!(!row.contains(" reject.") && !row.contains(" read_failure."), "{row}");
+        // Negative: tallies another epoch wrote are unavailable, never counted as this window's.
+        let row = shadow_window_row(&window, 140, (6 << 32) | 17, (6 << 32) | 30, &now, 1);
+        assert!(row.contains("walks_entered=unavailable walks_closed=unavailable"), "{row}");
+        assert!(row.contains("sample_eligible=unavailable sampled_walks=unavailable"), "{row}");
+    }
+
+    #[test]
+    fn shadow_streams_open_before_site_selection_and_close_after_capture() {
+        let source = include_str!("report.rs");
+        let arm = source.split_once("fn shadow_arm(").unwrap().1.split_once("fn shadow_close(").unwrap().0;
+        assert!(arm.find("readers::set_stream_switch(true)").unwrap() < arm.find("readers::arm(").unwrap());
+        assert!(arm.find("return Err(").unwrap() < arm.find("readers::set_stream_switch(true)").unwrap());
+        let end = source.split_once("fn shadow_close(").unwrap().1.split_once("fn shadow_window_row(").unwrap().0;
+        assert!(end.find("readers::stop()").unwrap() < end.find("readers::set_stream_switch(false)").unwrap());
+        assert!(end.contains("readers::render_streams(&mut out, SHADOW_LABEL, window.epoch)"));
+        assert!(end.contains("reason=stream_epoch_missing"));
+        let before = &source[..source.find("fn shadow_arm(").unwrap()];
+        assert!(!before.contains("readers::set_stream_switch(true)"));
+    }
+
+    #[test]
+    fn shadow_window_reaches_no_old_core_or_packet_route() {
+        let source = include_str!("report.rs");
+        let start = source.find("// The native shadow window: `DS_NATIVE_SHADOW=1`").unwrap();
+        let end = start + source[start..].find("mod shadow_tests").unwrap();
+        let section = &source[start..end];
+        for needle in [
+            "packet::arm(", "packet::prepare(", "oldcore::", "handover::", "store_native_pass", "set_level(", "cp::",
+            "exec::", "statefn::arm", "cost::arm", "price::arm", "spotcap::arm", "order::arm", "control.active =",
+        ] {
+            assert!(!section.contains(needle), "the shadow reaches {needle}");
+        }
+        // Positive: it arms the walk admission and the readers' capture itself.
+        assert!(section.contains("super::span::admission(1)"));
+        assert!(section.contains("readers::arm(epoch, true, true, readers::DEFAULT_OFF)"));
+    }
+
+    #[test]
+    fn shadow_proof_lane_cuts_its_own_window_on_the_native_clock() {
+        let source = include_str!("report.rs");
+        let arm = source.split_once("fn shadow_arm(").unwrap().1.split_once("fn shadow_close(").unwrap().0;
+        let at = |text: &str, needle: &str| text.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
+        // Positive: the lane arms, then cuts, before the readers publish any gate, and after every refusal.
+        assert!(at(arm, "return Err(") < at(arm, "readers::proof::arm(epoch)"));
+        assert!(at(arm, "readers::proof::arm(epoch)") < at(arm, "readers::proof::shadow_cut(epoch, false, window_clock())"));
+        assert!(at(arm, "readers::proof::shadow_cut(epoch, false") < at(arm, "readers::arm(epoch, true, true"));
+        let end = source.split_once("fn shadow_close(").unwrap().1.split_once("fn shadow_window_row(").unwrap().0;
+        assert!(at(end, "readers::proof::shadow_cut(window.epoch, true, window_clock())") < at(end, "readers::stop()"));
+        assert!(at(end, "readers::render_streams(") < at(end, "readers::proof::render_shadow(&mut out, SHADOW_LABEL, window.epoch)"));
+        // Negative: the shadow never takes the acceptance clock's cut, report edges or seal (its flips come from
+        // `window_clock`, native once the shadow is ready: `shadow_window_scores_on_the_native_clock_only`).
+        let start = source.find("// The native shadow window: `DS_NATIVE_SHADOW=1`").unwrap();
+        let section = &source[start..start + source[start..].find("mod shadow_tests").unwrap()];
+        for needle in ["readers::proof::render(", "readers::proof::cut(", "capture_cut(", "seal_cost("] {
+            let code = section.lines().filter(|line| !line.trim_start().starts_with("//")).any(|line| line.contains(needle));
+            assert!(!code, "the shadow reaches {needle}");
+        }
+    }
+
+    #[test]
+    fn shadow_route_tells_a_lost_entry_from_a_title_that_made_no_call() {
+        use super::super::span as s;
+        let window = ShadowWindow { epoch: 4, first: 400, last: 528, sample: 8, base: [0; s::COUNTERS] };
+        let base = [7; s::ROUTES];
+        let with = |pairs: &[(usize, u64)]| {
+            let mut now = base;
+            for &(i, n) in pairs { now[i] += n; }
+            now
+        };
+        // Negative control (pm11si windows 1 to 3): no title call, so no coverage and no loss.
+        let idle = with(&[]);
+        assert!(!route_moved(&base, &idle));
+        let row = shadow_route_row("SHADOW_ROUTE", &window, 529, &base, &idle);
+        for field in ["label=NS", "epoch=4", "first=400", "last=528", "at=529", "verdict=no_title_calls", "entry_calls=0",
+            "issue_calls=0", "issue_unopened=0", "scope=handling_only", "owner=none"] {
+            assert!(row.split_ascii_whitespace().any(|word| word == field), "{field}: {row}");
+        }
+        // Positive: the walk's issue return ran without its entry, so the entry was lost before the collector.
+        let lost = with(&[(s::ROUTE_ISSUE, 5)]);
+        assert!(route_moved(&base, &lost));
+        let row = shadow_route_row("SHADOW_ACTIVE", &window, 447, &base, &lost);
+        assert!(row.starts_with("NPASS SHADOW_ACTIVE label=NS epoch=4 ") && row.contains(" at=447 "), "{row}");
+        assert!(row.contains("verdict=issues_without_entry") && row.contains(" issue_calls=5 "), "{row}");
+        // Entries that never reached the book and entries that did are told apart; the deltas are the window's own.
+        let stopped = with(&[(s::ROUTE_ENTRY, 3)]);
+        assert_eq!(route_verdict(&std::array::from_fn(|i| stopped[i] - base[i])), "entries_stopped_before_book");
+        let reached = with(&[(s::ROUTE_ENTRY, 3), (s::ROUTE_ENTRY_BOOK, 3), (s::ROUTE_ISSUE, 9)]);
+        let row = shadow_route_row("SHADOW_ROUTE", &window, 529, &base, &reached);
+        assert!(row.contains("verdict=entries_reached_book") && row.contains(" entry_calls=3 ") && row.contains(" entry_reached_book=3 "), "{row}");
+        // A count that ran backwards (another boot's base) never shows as calls.
+        let row = shadow_route_row("SHADOW_ROUTE", &window, 529, &reached, &base);
+        assert!(row.contains("verdict=no_title_calls") && row.contains(" entry_calls=0 "), "{row}");
+    }
+
+    #[test]
+    fn shadow_route_base_is_taken_before_the_window_arms_and_dropped_with_a_lost_window() {
+        let source = include_str!("report.rs");
+        let tick = source.split_once("pub(crate) fn shadow_tick() {").unwrap().1.split_once("fn shadow_arm(").unwrap().0;
+        let at = |needle: &str| tick.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
+        assert!(at("let base = super::span::route_counts();") < at("match shadow_arm(first, last)"));
+        assert!(at("ShadowStep::Wait =>") < at("\"SHADOW_ACTIVE\""));
+        assert!(at("let mut out = shadow_close(&window, flip);") < at("\"SHADOW_ROUTE\""));
+        assert!(at("ShadowStep::Lost =>") < at("shadow.route = None;"));
+    }
+
+    #[test]
+    fn an_open_window_names_its_edges_with_its_own_tallies_and_never_a_zero_direct_count() {
+        // pm11si window 4 (first 398, last 526): two walks entered at flip 447, none closed, the first sampled.
+        let tally = (4 << 32) | 2;
+        let order = (4 << 32) | (8 << ORDINAL_BITS) | 2;
+        let row = edge_row(4, "entry_inputs_read", "members=3 stamp_complete=1 readers=1", 447, 4, 398, 526, tally, order);
+        assert!(row.starts_with("NPASS SHADOW_EDGE label=NS epoch=4 clock=native_gfx_flips "), "{row}");
+        for field in [
+            "first=398", "last=526", "at=447", "state=window_open", "edge=entry_inputs_read", "members=3", "walks_entered=2",
+            "walks_closed=0", "sample_eligible=2", "sampled_walks=1", "direct_input=pending_window_close",
+            "typed_walks=pending_window_close", "direct_close=boot_cumulative",
+        ] {
+            assert!(row.split_ascii_whitespace().any(|word| word == field), "{field}: {row}");
+        }
+        assert!(row.ends_with(" scope=handling_only owner=none"), "{row}");
+        // Negative: a late walk of a window already closed is named closed, and the next window's tallies are never
+        // counted as its own.
+        let row = edge_row(4, "exit_refused", "reason=cancelled", 530, 5, 531, 659, (5 << 32) | 9, (5 << 32) | 9);
+        assert!(row.contains(" state=window_closed ") && !row.contains(" first=") && !row.contains(" last="), "{row}");
+        assert!(row.contains("walks_entered=unavailable walks_closed=unavailable"), "{row}");
+        assert!(row.contains("sample_eligible=unavailable sampled_walks=unavailable"), "{row}");
+        // A boot without the native shadow names no edge.
+        assert!(!SHADOW_CLOCK.load(Ordering::Acquire));
+        assert_eq!(shadow_edge_row(4, "entry_in_window", ""), None);
+    }
+
+    #[test]
+    fn shadow_active_carries_the_open_windows_counts_not_the_boots_direct_close() {
+        use super::super::span as s;
+        let window = ShadowWindow { epoch: 4, first: 398, last: 526, sample: 8, base: [0; s::COUNTERS] };
+        let base = [0; s::ROUTES];
+        let mut now = base;
+        now[s::ROUTE_ENTRY] = 1;
+        now[s::ROUTE_ENTRY_BOOK] = 1;
+        let open = shadow_open_counts(4, (4 << 32) | 1, (4 << 32) | (8 << ORDINAL_BITS) | 1);
+        let row = shadow_open_row("SHADOW_ACTIVE", &window, 447, &base, &now, &open);
+        assert!(row.starts_with("NPASS SHADOW_ACTIVE label=NS epoch=4 ") && row.contains(" verdict=entries_reached_book "), "{row}");
+        assert!(row.contains(" walks_entered=1 walks_closed=0 sample_eligible=1 sampled_walks=1 direct_input=pending_window_close "), "{row}");
+        assert!(row.ends_with(" scope=handling_only owner=none") && row.matches("scope=").count() == 1, "{row}");
+        // Negative: no direct count of the open window is printed as a number.
+        assert!(!row.contains("DIRECT_CLOSE") && !row.contains(" closed=") && !row.contains(" walks="), "{row}");
+        // The tick prints the bridge's boot counts only at the window's close, never while it is open.
+        let source = include_str!("report.rs").replace('\r', "");
+        let tick = source.split_once("pub(crate) fn shadow_tick() {").unwrap().1.split_once("fn shadow_arm(").unwrap().0;
+        let wait = tick.split_once("ShadowStep::Wait =>").unwrap().1.split_once("ShadowStep::Arm {").unwrap().0;
+        assert!(!wait.contains("close_line()") && wait.contains("shadow_open_row(\"SHADOW_ACTIVE\""));
+        let close = tick.split_once("ShadowStep::Report =>").unwrap().1;
+        assert!(close.contains("super::direct::bridge::close_line()"));
+    }
+
+    #[test]
+    fn an_incomplete_window_flushes_its_own_tallies_and_never_claims_a_close() {
+        use super::super::span as s;
+        // pm11wi window 4 (flips 403 to 531): 12 walks entered and closed, three of the wrong kind, at flip 529.
+        let window = ShadowWindow { epoch: 4, first: 403, last: 531, sample: 8, base: [0; s::COUNTERS] };
+        let mut now = [0; s::COUNTERS];
+        now[s::HITS] = 12;
+        now[s::EXITS] = 12;
+        now[s::WRONG_KIND] = 3;
+        let tally = (4 << 32) | (12 << WALK_COUNT_BITS) | 12;
+        let order = (4 << 32) | (8 << ORDINAL_BITS) | 11;
+        let base = [0; s::ROUTES];
+        let mut routes = base;
+        routes[s::ROUTE_ENTRY] = 15;
+        routes[s::ROUTE_ENTRY_BOOK] = 15;
+        let rows = shadow_flush_rows(&window, 529, order, tally, &now, 1, Some((&base, &routes)));
+        assert!(rows.starts_with("NPASS SHADOW_FLUSH label=NS epoch=4 "), "{rows}");
+        let first = rows.lines().next().unwrap();
+        for field in [
+            "first=403", "last=531", "flushed_at=529", "walks_entered=12", "walks_closed=12", "sample_eligible=11",
+            "wrong_kind=3", "window=incomplete", "reason=process_shutdown",
+        ] {
+            assert!(first.split_ascii_whitespace().any(|word| word == field), "{field}: {first}");
+        }
+        // Negative: the flushed window never says it closed.
+        assert!(!rows.contains("closed_at") && !rows.contains("SHADOW_WINDOW"), "{rows}");
+        let route = rows.lines().nth(1).unwrap();
+        assert!(route.starts_with("NPASS SHADOW_FLUSH_ROUTE ") && route.contains("verdict=entries_reached_book"), "{route}");
+        // Negative: another epoch's tallies stay unavailable, and a window without a route base names no route row.
+        let other = shadow_flush_rows(&window, 529, (5 << 32) | 1, (5 << 32) | 1, &now, 1, None);
+        assert!(other.contains("walks_entered=unavailable walks_closed=unavailable"), "{other}");
+        assert_eq!(other.lines().count(), 1, "{other}");
+        // The closed row keeps its own name and flip key.
+        let closed = shadow_window_row(&window, 532, order, tally, &now, 1);
+        assert!(closed.starts_with("NPASS SHADOW_WINDOW ") && closed.contains(" closed_at=532 "), "{closed}");
+    }
+
+    #[test]
+    fn a_flush_takes_only_an_open_window_and_stops_the_tick_either_way() {
+        use super::super::span as s;
+        let mut empty = Shadow { open: None, stopped: false, route: None };
+        assert!(shadow_take_open(&mut empty).is_none());
+        assert!(empty.stopped);
+        let window = ShadowWindow { epoch: 4, first: 403, last: 531, sample: 8, base: [0; s::COUNTERS] };
+        let mut shadow = Shadow {
+            open: Some(window), stopped: false, route: Some(ShadowRoute { base: [0; s::ROUTES], announced: true }),
+        };
+        let (taken, route) = shadow_take_open(&mut shadow).unwrap();
+        assert_eq!(taken.epoch, 4);
+        assert!(route.is_some());
+        // Positive: the host tick finds nothing left to close or report a second time.
+        assert!(shadow.open.is_none() && shadow.route.is_none() && shadow.stopped);
+        assert!(shadow_take_open(&mut shadow).is_none());
+        // Negative: a boot without the native shadow flushes nothing.
+        assert!(!SHADOW_CLOCK.load(Ordering::Acquire));
+        shadow_flush_open();
+        // The flush never waits on the host tick's lock or the window control.
+        let source = include_str!("report.rs");
+        let flush = source.split_once("pub(crate) fn shadow_flush_open() {").unwrap().1.split_once("#[cfg(test)]").unwrap().0;
+        assert!(flush.contains("SHADOW.try_lock()") && !flush.contains("SHADOW.lock()") && !flush.contains("CONTROL.lock()"));
+    }
 }
 
 #[cfg(test)]

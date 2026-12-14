@@ -329,6 +329,36 @@ fn a_volume_is_one_region_of_all_its_slices() {
     assert_eq!(z.bytes, 16 * 16 * u64::from(depth) * 4);
 }
 
+#[test]
+fn dense_volume_full_unmap_zeroes_each_odd_mip() {
+    let mut words = volume_of(0x1000_0000, (71, 45, 21), 56);
+    words[3] |= 3 << 16;
+    words[5] = 3 << 4;
+    let spec = texture_spec(&words).unwrap();
+    let layout = spec.layout.as_ref().unwrap();
+    let d = record(&spec, Vec::new());
+    let (start, end) = d.interval(0);
+    assert_eq!(d.mips, 0..4);
+    assert_eq!(dense::changes(&d, &[(start, end)]), [(0, Action::Zero)]);
+    assert_eq!(dense::changes(&d, &[(start, end - 1)]), [(0, Action::Refill)]);
+
+    let z = dense::zero_plan(layout, &d.mips, &[0]);
+    let expected = [
+        Region { mip: 0, layer: 0, buffer_offset: 0, width: 71, height: 45, depth: 21 },
+        Region { mip: 1, layer: 0, buffer_offset: 0, width: 35, height: 22, depth: 10 },
+        Region { mip: 2, layer: 0, buffer_offset: 0, width: 17, height: 11, depth: 5 },
+        Region { mip: 3, layer: 0, buffer_offset: 0, width: 8, height: 5, depth: 2 },
+    ];
+    assert_eq!(z.regions, expected);
+    assert_eq!(z.bytes, 71 * 45 * 21 * 4);
+    assert!(z.bytes < layout.slice_size, "packing must exclude guest padding");
+
+    let subset = dense::zero_plan(layout, &(1..99), &[0]);
+    assert_eq!(subset.regions, expected[1..]);
+    assert_eq!(subset.bytes, 35 * 22 * 10 * 4);
+    assert_eq!(dense::zero_plan(layout, &(0..0), &[0]), ZeroPlan::default());
+}
+
 /// A map reads the layer again through the upload path: only that layer, every covered level, the bytes the memory holds (zero under what is
 /// still unmapped); a layer the arena cannot give is left out and named.
 #[test]

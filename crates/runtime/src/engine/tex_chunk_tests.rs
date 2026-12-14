@@ -84,6 +84,74 @@ fn the_failures_keep_their_own_reason_codes() {
 }
 
 #[test]
+fn a_chunk_goes_to_the_native_ledger_or_to_the_old_core_never_both() {
+    use std::cell::Cell;
+    let c = decode(&good(), 3).ok().expect("decodes");
+    for native in [true, false] {
+        let (published, marked) = (Cell::new(None), Cell::new(None));
+        let r = route_tex_chunk(native, &c, |s| published.set(Some(s)), |s, n| marked.set(Some((s, n))));
+        assert_eq!(r, Some(native));
+        if native {
+            assert_eq!((published.get(), marked.get()), (Some(BASE + 0x4000), None), "native: published once, the old core untouched");
+        } else {
+            assert_eq!((published.get(), marked.get()), (None, Some((BASE + 0x4000, 0x2000))), "old core: marked as before, nothing published");
+        }
+    }
+}
+
+#[test]
+fn a_start_that_overflows_reaches_neither_consumer() {
+    let c = TextureChunk { object: OBJECT, chunk: 0, base: u64::MAX, offset: 1, size: 0x10 };
+    for native in [true, false] {
+        let r = route_tex_chunk(native, &c, |_| panic!("published an unnamed range"), |_, _| panic!("marked an unnamed range"));
+        assert_eq!(r, None);
+    }
+}
+
+#[test]
+fn a_native_publication_is_ordered_after_the_stamp_taken_before_its_event() {
+    use crate::gpu::native_frame::streamnote::publish::Publications;
+    let _g = COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (t, p) = (leak(), Publications::default());
+    let c = decode(&good(), 1).ok().expect("decodes");
+    // A copy over the chunk's memory was stamped now; then the hook runs: `before`, the event, the publication.
+    let stamp = t.latest();
+    let before = t.latest();
+    note_tex_chunk(t, &Ok(c));
+    route_tex_chunk(true, &c, |s| p.publish(c.base, s, c.size, before, None), |_, _| panic!("old core"));
+    assert!(t.changed_since(&[(BASE + 0x4000, 1)], stamp), "the event names the copy");
+    let claim = p.claim_since(&[(BASE, 0x8000)], stamp, &|_: &[crate::mem::DirectBacking]| -> Vec<bool> { Vec::new() });
+    assert_eq!((claim.current, claim.unproven), (0, 1), "claimed by the copy's next use; no snapshot here, so never current");
+}
+
+#[test]
+fn a_publication_entered_before_its_event_is_claimed_by_the_use_that_sees_the_event_and_is_ordered_exactly() {
+    use crate::gpu::native_frame::streamnote::publish::{event_number, Publications};
+    let _g = COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (t, p) = (leak(), Publications::default());
+    let c = decode(&good(), 1).ok().expect("decodes");
+    // A copy over the chunk's memory was stamped, then another writer's event raced in ahead of the chunk's own.
+    let stamp = t.latest();
+    let before = t.latest();
+    let none = |_: &[crate::mem::DirectBacking]| -> Vec<bool> { Vec::new() };
+    route_tex_chunk(true, &c, |s| p.publish_unsettled(c.base, s, c.size, before, None), |_, _| panic!("old core"));
+    // The hook's order: the publication exists before the event does, so no use can see the event and miss it.
+    assert!(!t.changed_since(&[(BASE + 0x4000, 1)], stamp), "no event yet");
+    t.invalidate(0x10, 0x10, crate::gpu::native_frame::copyfresh::Event::PortWrite);
+    note_tex_chunk(t, &Ok(c));
+    let start = BASE + 0x4000;
+    p.settle(start, c.size, before, event_number(t, before, start, c.size));
+    assert_eq!(p.counts().order_settled, 1);
+    assert!(t.changed_since(&[(start, 1)], stamp));
+    // A copy stamped between the other writer's event and the chunk's (stale: the chunk's event is above it) still claims it.
+    assert_eq!(p.claim_since(&[(start, 1)], stamp + 1, &none).unproven, 1);
+    // A copy stamped after the chunk's event holds its bytes: nothing to claim, a second use finds nothing.
+    p.publish_unsettled(c.base, start + 0x8000, c.size, before, None);
+    p.settle(start + 0x8000, c.size, before, Some(t.latest()));
+    assert_eq!(p.claim_since(&[(start + 0x8000, 1)], t.latest(), &none), Default::default());
+}
+
+#[test]
 fn a_decode_that_succeeds_raises_its_interval_and_drops_nothing() {
     let _g = COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for chunk in [0u32, 1, 3, 0x7fff_ffff] {

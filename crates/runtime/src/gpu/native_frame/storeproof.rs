@@ -20,6 +20,12 @@
 //!   result to EXEC), by any other `cmpx` (nothing known after it), and set again by `s_mov_b64 exec, -1` (every thread: the
 //!   64-bit inline constant -1 is sign extended to all ones), by `s_mov_b64 exec, <a mask the walk holds>` and by the restore of a
 //!   `s_and_saveexec_b64` (`s_or_b64 exec, exec, <the saved EXEC>`); any other write of EXEC ends the proof (nothing known after it);
+//! - the aligned subset of an axis: `v_cmpx_eq_u32 0, (grid & (2^k - 1))` followed by a store at `grid >> k`
+//!   writes every output coordinate through `(launch_extent - 1) >> k`. A mask and quotient must agree on axis, group
+//!   scale and k. A permutation of data lanes changes only its destination VGPR. A lane read into an SGPR or VCC
+//!   changes only its scalar destination. Neither changes EXEC;
+//! - a 2D store at two workgroup IDs can cover one texel per group. Its EXEC mask must select the unique local
+//!   origin of each group. The walk can prove this from the complemented comparison of a packed local index with zero;
 //! - a VGPR written while a thread was not known to be active holds the written value only for the threads that were active. Such
 //!   a register is marked, and every write of EXEC that is not a narrowing makes it unknown again (a thread active at a later store
 //!   may not have been active at the write);
@@ -27,17 +33,21 @@
 //!   its target is the join of the state the code before it falls through with and the state at each branch to it: a register
 //!   keeps its value when every path agrees, else it is unknown; EXEC keeps the bounds of the path that falls through only when
 //!   they include every bound at the branch (a thread that meets them all cannot be in a wave that took the branch), else nothing
-//!   is known. A target nothing falls into (code after `s_endpgm`) takes the state at its branches;
+//!   is known. A store inside the skipped region must itself imply every outstanding branch's bounds. No store after a
+//!   reachable `s_endpgm` is guaranteed;
 //! - a store of dimension 2D, 1D or 2D array, no packed address: it writes the whole texel (ISA, MIMG: for a write, "missing
 //!   components get 0"), so its DMASK narrows nothing of the cover. `image_store_mip` names its level after the coordinates
 //!   (ISA, MIMG: "2D x y lod"); a store whose level is a constant or a user SGPR proves the rectangle of that level.
+//!   A 2D array store whose slice is `(workgroup id << k) + thread id` of a third axis (`Slice::Grid`) covers the layers 0..the
+//!   extent of that axis, and the bounds the program names narrow it as they do a coordinate. A thread id alone or two axes
+//!   mixed proves nothing.
 //!
 //! A store that does not meet all of these proves nothing: it is still a write (the ledger records it), and a read of the
 //! texels it covers keeps the name it had. Nothing is guessed: a value the walk cannot name is unknown.
 //!
 //! [`dispatch_rects`] then answers, for one dispatch of a proved program, the rectangle of each layer and level its stores
-//! overwrite. Cost: compile time only for the proof (linear in the program: one pass, a state of 128 + 256 registers copied at each
-//! branch and join); per dispatch a few integer operations per proven store.
+//! overwrite. Cost: one analysis pass, a state of 128 + 256 registers copied at each branch and joined at its target,
+//! with outstanding branch guards checked at candidate stores. Per dispatch a few integer operations per proven store.
 
 use super::mipproof::{effect, Effect};
 use rdna::analysis::Plan;
@@ -47,16 +57,18 @@ use std::collections::BTreeMap;
 pub const BRANCH: &str = "store_proof_branch";
 pub const INDIRECT_JUMP: &str = "store_proof_indirect_jump";
 
-/// A bound the program compares a coordinate with.
+/// A limit on the threads representing consecutive output coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bound {
     Const(u32),
     /// User SGPR `n` (the dispatch's user data word `n`).
     User(u16),
+    /// Only multiples of 2^k, stored at the coordinate divided by 2^k.
+    Aligned(u32),
 }
 
 /// The coordinate `(workgroup id of `axis` << shift) + thread id of `axis`` of one image axis, and the bound that narrows its
-/// threads (`coordinate < bound`), if any.
+/// threads (an exclusive upper bound or an aligned subset), if any.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Grid {
     pub axis: u8,
@@ -74,6 +86,9 @@ pub enum Slice {
     User(u16),
     /// The workgroup id of this axis (an array store whose slice is the group's own): layer `g` for every group `g` of the launch.
     Group(u8),
+    /// The grid position `(workgroup id << shift) + thread id` of an axis the coordinates do not use: layer `j` for every `j` of
+    /// its extent. Its bound narrows the layers as a coordinate's does.
+    Grid(Grid),
 }
 
 /// The mip level a store writes, counted from the T#'s base level.
@@ -95,6 +110,29 @@ pub struct StoreShape {
     pub y: Option<Grid>,
     pub slice: Slice,
     pub level: Level,
+}
+
+/// A plain 2D store at two workgroup IDs by the unique local origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GroupStoreShape {
+    x: u8,
+    y: u8,
+    origin: LocalIndex,
+}
+
+impl GroupStoreShape {
+    pub(super) fn rect(
+        self, groups: [u32; 3], local: [u32; 3], wave64: bool, whole_groups: bool,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let (x, y) = (usize::from(self.x), usize::from(self.y));
+        let unused = 3 - x - y;
+        if !whole_groups || !wave64 || local.into_iter().try_fold(1u32, u32::checked_mul) != Some(64)
+            || groups.contains(&0) || groups[unused] != 1 || !self.origin.valid(local)
+        {
+            return None;
+        }
+        Some((0, 0, groups[x], groups[y]))
+    }
 }
 
 /// `tg * tg_mul + tid * tid_mul + add` of one axis's workgroup id and thread id (an absent term has a zero multiplier).
@@ -163,9 +201,34 @@ enum Sym {
     Unknown,
     User(u16),
     Aff(Aff),
+    LocalIndex(LocalIndex),
+    /// Low k bits of the exact (axis, group shift) grid.
+    Masked(u8, u32, u32),
+    /// Logical right shift of the same kind of grid.
+    Quotient(u8, u32, u32),
 }
 
-type Guard = (u8, u32, Bound);
+/// (local_id[outer] << shift) + local_id[inner], before any mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LocalIndex {
+    inner: u8,
+    outer: u8,
+    shift: u32,
+}
+
+impl LocalIndex {
+    fn valid(self, local: [u32; 3]) -> bool {
+        let (inner, outer) = (usize::from(self.inner), usize::from(self.outer));
+        // A complete packed 2D grid in one logical wave. Its only zero is the local origin.
+        local[3 - inner - outer] == 1 && 1u32.checked_shl(self.shift) == Some(local[inner])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Guard {
+    Grid(u8, u32, Bound),
+    LocalOrigin(LocalIndex),
+}
 
 /// The threads known to be active: those whose coordinates meet every bound of `Some(guards)` (the empty list: every thread), or
 /// None when no thread is known to be.
@@ -178,6 +241,8 @@ enum Pair {
     Mask(Vec<Guard>),
     /// The EXEC an `s_and_saveexec_b64` saved.
     Saved(Exec),
+    NonOrigin(LocalIndex),
+    Origin(LocalIndex),
 }
 
 fn constant(i: &Inst, code: u16) -> Option<u32> {
@@ -212,6 +277,7 @@ struct State {
     /// A VGPR written while EXEC was not known to be every thread: it holds the value only for the threads that were active.
     dirty: Vec<bool>,
     exec: Exec,
+    exact_origin: Option<LocalIndex>,
 }
 
 impl State {
@@ -234,7 +300,7 @@ impl State {
         for k in 0..=((rsrc2 >> 11) & 3).min(2) {
             vgpr[k as usize] = Sym::Aff(Aff::tid(k as u8));
         }
-        State { sgpr, vgpr, pairs: vec![None; 128], dirty: vec![false; 256], exec: Some(Vec::new()) }
+        State { sgpr, vgpr, pairs: vec![None; 128], dirty: vec![false; 256], exec: Some(Vec::new()), exact_origin: None }
     }
 
     fn forget_all(&mut self) {
@@ -243,6 +309,7 @@ impl State {
         self.pairs.iter_mut().for_each(|m| *m = None);
         self.dirty.iter_mut().for_each(|d| *d = false);
         self.exec = None;
+        self.exact_origin = None;
     }
 
     fn forget_sgprs(&mut self, lo: usize, n: usize) {
@@ -278,10 +345,12 @@ impl State {
             }
         }
         self.exec = exec;
+        self.exact_origin = None;
     }
 
     /// EXEC is narrowed by a mask whose bounds are `with` (None: by something not known).
     fn narrow(&mut self, with: Option<&[Guard]>) {
+        self.exact_origin = None;
         self.exec = match (self.exec.take(), with) {
             (Some(now), Some(w)) => Some(union(&now, w)),
             _ => None,
@@ -307,6 +376,7 @@ impl State {
     /// The join of the state a path falls through with (`self`) and the state at a branch to the same place (`taken`).
     fn join(&mut self, taken: &State) {
         self.join_regs(taken);
+        self.exact_origin = None;
         // A wave takes the branch only when no thread is active at it, so no thread that meets every bound there is in it; the
         // threads known active after the fall-through meet them all (and so are not in a wave that took it) only when the bounds
         // there include the bounds at the branch.
@@ -320,6 +390,7 @@ impl State {
     /// either.
     fn join_branches(&mut self, other: &State) {
         self.join_regs(other);
+        self.exact_origin = None;
         self.exec = match (self.exec.take(), &other.exec) {
             (Some(a), Some(b)) => Some(union(&a, b)),
             _ => None,
@@ -352,7 +423,7 @@ fn bound_of(s: Sym) -> Option<Bound> {
     match s {
         Sym::Aff(a) => a.as_const().map(Bound::Const),
         Sym::User(n) => Some(Bound::User(n)),
-        Sym::Unknown => None,
+        Sym::Unknown | Sym::LocalIndex(_) | Sym::Masked(..) | Sym::Quotient(..) => None,
     }
 }
 
@@ -437,6 +508,17 @@ pub(super) fn vgprs_written(i: &Inst, name: &str) -> usize {
 /// The stores of `insts` to image resource `res` of `plan` that overwrite a rectangle of the launch, for a program run with
 /// COMPUTE_PGM_RSRC2 `rsrc2`; an error when the code's control flow is not one the walk can follow at all.
 pub fn prove(insts: &[Inst], plan: &Plan, res: usize, rsrc2: u32) -> Result<Vec<StoreShape>, &'static str> {
+    prove_with_groups(insts, plan, res, rsrc2, None)
+}
+
+pub(super) fn may_select_local_origin(insts: &[Inst]) -> bool {
+    insts.iter().any(|i| i.enc == Enc::Vopc && origin_compare(i).is_some()
+        && i.base_name() == Some("v_cmp_lg_u32"))
+}
+
+pub(super) fn prove_with_groups(
+    insts: &[Inst], plan: &Plan, res: usize, rsrc2: u32, mut group_shapes: Option<&mut Vec<GroupStoreShape>>,
+) -> Result<Vec<StoreShape>, &'static str> {
     for i in insts {
         let name = i.name().unwrap_or("");
         if matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_call_b64" | "s_rfe_b64") {
@@ -450,25 +532,16 @@ pub fn prove(insts: &[Inst], plan: &Plan, res: usize, rsrc2: u32) -> Result<Vec<
     }
     let mut st = State::initial(rsrc2);
     let mut shapes: Vec<StoreShape> = Vec::new();
-    let mut dead = false;
     // The states at the branches to each forward target, joined.
     let mut pending: BTreeMap<u32, State> = BTreeMap::new();
     for i in insts {
         if let Some(taken) = pending.remove(&i.pc) {
-            if dead {
-                st = taken;
-                dead = false;
-            } else {
-                st.join(&taken);
-            }
-        }
-        if dead {
-            continue;
+            st.join(&taken);
         }
         let name = i.base_name().unwrap_or("");
         if i.is_endpgm() {
-            dead = true;
-            continue;
+            // A wave that fell through to this exit cannot reach a later restore.
+            break;
         }
         if let Some(t) = i.branch_target() {
             // The forward `s_cbranch_execz`: skips code only when no thread is active.
@@ -480,13 +553,28 @@ pub fn prove(insts: &[Inst], plan: &Plan, res: usize, rsrc2: u32) -> Result<Vec<
             }
             continue;
         }
-        if scalar_or_vector_rule(i, name, &mut st) {
+        if (group_shapes.is_some() && group_rule(i, name, &mut st))
+            || scalar_or_vector_rule(i, name, &mut st)
+        {
             continue;
         }
-        if i.enc == Enc::Mimg && matches!(name, "image_store" | "image_store_mip") && plan.inst_res.get(&i.pc).is_some_and(|&(r, _)| r == res) {
-            if let (Some(shape), Some(guards)) = (store_shape(i, name, &st), st.exec.as_ref()) {
-                if let Some(shape) = narrowed(shape, guards) {
+        if i.enc == Enc::Mimg && matches!(name, "image_store" | "image_store_mip")
+            && plan.inst_res.get(&i.pc).is_some_and(|&(r, _)| r == res)
+            && let Some(guards) = st.exec.as_deref()
+        {
+            // A restore inside a skipped region cannot reactivate a wave that jumped over the store.
+            // Each witness lane must have been active at every branch still spanning this store.
+            let reached = pending.values().all(|branch| {
+                branch.exec.as_ref().is_some_and(|bounds| bounds.iter().all(|g| guards.contains(g)))
+            });
+            if reached {
+                if let Some(shape) = store_shape(i, name, &st).and_then(|shape| narrowed(shape, guards)) {
                     shapes.push(shape);
+                }
+                if name == "image_store" && let Some(group_shapes) = group_shapes.as_deref_mut()
+                    && let Some(shape) = group_store_shape(i, &st, guards)
+                {
+                    group_shapes.push(shape);
                 }
             }
         }
@@ -537,6 +625,74 @@ pub(super) fn smem_width(name: &str) -> usize {
     }
 }
 
+/// Follow the local index and exact mask of a group-coordinate store.
+fn group_rule(i: &Inst, name: &str, st: &mut State) -> bool {
+    let d = usize::from(i.sdst());
+    let s = usize::from(i.ssrc0());
+    match (i.enc, name) {
+        (Enc::Vop3, "v_lshl_add_u32") if plain_vop3(i) => {
+            let local = |code| match st.aff(i, code)? {
+                Aff { tg: None, tid: Some(axis), tid_mul: 1, add: 0, .. } => Some(axis),
+                _ => None,
+            };
+            let (Some(outer), Some(inner), Some(shift)) = (
+                local(i.src(0)), local(i.src(2)), st.aff(i, i.src(1)).and_then(|a| a.as_const()),
+            ) else { return false };
+            if inner == outer || shift >= 32 {
+                return false;
+            }
+            st.set_vgpr(usize::from(i.vdst()), Sym::LocalIndex(LocalIndex { inner, outer, shift }));
+        }
+        (Enc::Vopc, "v_cmp_lg_u32") => {
+            let Some(dst) = origin_compare(i) else { return false };
+            if !st.exec.as_ref().is_some_and(Vec::is_empty) {
+                return false;
+            }
+            let Sym::LocalIndex(index) = st.value(i, i.src(1)) else { return false };
+            st.forget_sgprs(dst, 2);
+            st.pairs[dst] = Some(Pair::NonOrigin(index));
+        }
+        (Enc::Sop1, "s_not_b64") if d < 126 && d % 2 == 0 && s < 126 => {
+            let Some(Pair::NonOrigin(index)) = st.pairs[s] else { return false };
+            st.forget_sgprs(d, 2);
+            st.pairs[d] = Some(Pair::Origin(index));
+        }
+        (Enc::Sop1, "s_orn2_saveexec_b64") if s == usize::from(rdna::OP_EXEC_LO) && d < 126 && d % 2 == 0 => {
+            let saved = st.exec.clone();
+            st.forget_sgprs(d, 2);
+            st.pairs[d] = Some(Pair::Saved(saved));
+            // EXEC | !EXEC. Discard values written under a narrower mask.
+            st.set_exec(Some(Vec::new()));
+        }
+        (Enc::Vop2, "v_max_f32" | "v_cndmask_b32") => {
+            st.forget_vgprs(usize::from(i.vdst()), 1);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Whole dword sources without value modifiers: scalar inline zero and an unmodified VGPR.
+fn origin_compare(i: &Inst) -> Option<usize> {
+    let (Ext::Sdwa(modifier), Some(dst)) = (i.ext, i.sdwa_sdst()) else { return None };
+    (modifier & 0xffff_00ff == 0x0686_0080 && dst < 126 && dst % 2 == 0).then_some(usize::from(dst))
+}
+
+fn group_store_shape(i: &Inst, st: &State, guards: &[Guard]) -> Option<GroupStoreShape> {
+    let [Guard::LocalOrigin(origin)] = guards else { return None };
+    if st.exact_origin != Some(*origin) || i.mimg_dim() != 1 || i.mimg_a16() || i.mimg_d16()
+        || i.mimg_dmask() == 0 || rdna::bits(i.w0, 16, 2) != 0
+    {
+        return None;
+    }
+    let group = |k| match st.vgpr.get(addr(i, k))? {
+        Sym::Aff(a) if a.tid.is_none() && a.tg_mul == 1 && a.add == 0 => a.tg,
+        _ => None,
+    };
+    let (x, y) = (group(0)?, group(1)?);
+    (x != y).then_some(GroupStoreShape { x, y, origin: *origin })
+}
+
 /// The instructions the walk has a rule for (values, compares, EXEC). Returns whether it handled `i` (nothing more to forget).
 fn scalar_or_vector_rule(i: &Inst, name: &str, st: &mut State) -> bool {
     let vdst = i.vdst() as usize;
@@ -555,6 +711,32 @@ fn scalar_or_vector_rule(i: &Inst, name: &str, st: &mut State) -> bool {
         (Enc::Vop3, "v_add3_u32") if plain_vop3(i) => {
             let v = (|| st.aff(i, i.src(0))?.plus(st.aff(i, i.src(1))?)?.plus(st.aff(i, i.src(2))?))();
             st.set_vgpr(vdst, v.map_or(Sym::Unknown, Sym::Aff));
+            true
+        }
+        // Use only unmodified lanes and a constant first operand. Track the grid,
+        // never the register number, so a clobber or disagreement at a join loses it.
+        (Enc::Vop2, "v_and_b32" | "v_lshrrev_b32") if i.ext == Ext::None => {
+            let v = (|| {
+                let (axis, shift) = st.aff(i, i.src(1))?.grid()?;
+                let c = constant(i, i.src(0))?;
+                match name {
+                    "v_and_b32" if c != 0 && c.checked_add(1)?.is_power_of_two() => Some(Sym::Masked(axis, shift, c.trailing_ones())),
+                    "v_lshrrev_b32" if (1..32).contains(&c) => Some(Sym::Quotient(axis, shift, c)),
+                    _ => None,
+                }
+            })();
+            st.set_vgpr(vdst, v.unwrap_or(Sym::Unknown));
+            true
+        }
+        // Both lane permutes have a single VGPR destination and no scalar result.
+        // Its data is unknown. Preserve unrelated coordinates and the active mask.
+        (Enc::Vop3, "v_permlane16_b32" | "v_permlanex16_b32") => {
+            st.forget_vgprs(vdst, 1);
+            true
+        }
+        (Enc::Vop3, "v_readlane_b32") if i.vdst() <= rdna::OP_VCC_HI => {
+            // The scalar destination may be either half of a tracked mask.
+            st.forget_sgprs(vdst, 1);
             true
         }
         (e, "v_lshlrev_b32") if vop(e) && plain_vop3(i) && i.ext == Ext::None => {
@@ -615,13 +797,22 @@ fn scalar_or_vector_rule(i: &Inst, name: &str, st: &mut State) -> bool {
             let g = guard_of(i, name, st);
             let dst = if i.enc == Enc::Vopc { usize::from(rdna::OP_VCC_LO) } else { i.vdst() as usize };
             st.forget_sgprs(dst, 2);
-            if let (Some(g), Some(now), true) = (g, st.exec.clone(), dst < 126) {
+            if dst + 1 >= rdna::OP_EXEC_LO as usize {
+                st.set_exec(None);
+            } else if let (Some(g), Some(now)) = (g, st.exec.clone()) {
                 st.pairs[dst] = Some(Pair::Mask(union(&now, &[g])));
             }
             true
         }
         // The same compare, written to EXEC: it narrows what EXEC was by that mask. (`cmpx` writes EXEC, not the destination
         // of the compare: ISA, VOPC.) Any other `cmpx` narrows by something not known.
+        (Enc::Vopc, "v_cmpx_eq_u32") if i.ext == Ext::None && i.src(0) == 128 => {
+            match st.value(i, i.src(1)) {
+                Sym::Masked(axis, shift, bits) => st.narrow(Some(&[Guard::Grid(axis, shift, Bound::Aligned(bits))])),
+                _ => st.narrow(None),
+            }
+            true
+        }
         (Enc::Vopc | Enc::Vop3, n) if n.starts_with("v_cmpx_") => {
             let g = if matches!(n, "v_cmpx_lt_u32" | "v_cmpx_gt_u32") && plain_vop3(i) && i.ext == Ext::None { guard_of(i, n.replace("cmpx", "cmp").as_str(), st) } else { None };
             st.narrow(g.as_ref().map(std::slice::from_ref));
@@ -656,8 +847,21 @@ fn scalar_or_vector_rule(i: &Inst, name: &str, st: &mut State) -> bool {
             }
             true
         }
+        (Enc::Sop1, "s_not_b64") if i.sdst() == rdna::OP_EXEC_LO && i.ssrc0() == rdna::OP_EXEC_LO => {
+            // Inverting EXEC writes only EXEC and SCC. The complement of a lower bound gives no
+            // guaranteed lanes. Drop predicated values but keep coordinates computed for every lane.
+            st.forget_sgprs(rdna::OP_EXEC_LO as usize, 2);
+            st.set_exec(None);
+            true
+        }
         (Enc::Sop1, "s_mov_b64") if i.sdst() == rdna::OP_EXEC_LO => {
             let s = i.ssrc0();
+            // An inclusive lower bound from an OR or a merge is insufficient for a single-writer store.
+            if s < 126 && let Some(Pair::Origin(index)) = st.pairs[s as usize] {
+                st.set_exec(Some(vec![Guard::LocalOrigin(index)]));
+                st.exact_origin = Some(index);
+                return true;
+            }
             let exec = if s == 193 {
                 // The 64-bit inline constant -1 is all ones: every thread.
                 Some(Vec::new())
@@ -665,7 +869,7 @@ fn scalar_or_vector_rule(i: &Inst, name: &str, st: &mut State) -> bool {
                 match st.pairs[s as usize].clone() {
                     Some(Pair::Mask(g)) => Some(g),
                     Some(Pair::Saved(e)) => e,
-                    None => None,
+                    _ => None,
                 }
             } else {
                 None
@@ -699,6 +903,9 @@ fn scalar_set(st: &mut State, d: usize, v: Sym) {
     st.forget_sgprs(d, 1);
     if d < 106 {
         st.sgpr[d] = v;
+    } else if d >= rdna::OP_EXEC_LO as usize {
+        // A write of just one half cannot certify either wave size.
+        st.set_exec(None);
     }
 }
 
@@ -716,7 +923,7 @@ fn guard_of(i: &Inst, name: &str, st: &State) -> Option<Guard> {
     let (a, b) = (st.value(i, i.src(0)), st.value(i, i.src(1)));
     let (coord, bound) = if name == "v_cmp_lt_u32" { (a, b) } else { (b, a) };
     match (coord, bound_of(bound)) {
-        (Sym::Aff(c), Some(bound)) => c.grid().map(|(axis, shift)| (axis, shift, bound)),
+        (Sym::Aff(c), Some(bound)) => c.grid().map(|(axis, shift)| Guard::Grid(axis, shift, bound)),
         _ => None,
     }
 }
@@ -729,12 +936,13 @@ fn store_shape(i: &Inst, name: &str, st: &State) -> Option<StoreShape> {
     }
     let sym = |k: u32| st.vgpr.get(addr(i, k)).copied();
     let lin = |k: u32| match sym(k) {
-        Some(Sym::Aff(a)) => a.grid(),
+        Some(Sym::Aff(a)) => a.grid().map(|(axis, shift)| Grid { axis, shift, bound: None }),
+        Some(Sym::Quotient(axis, shift, k)) => Some(Grid { axis, shift, bound: Some(Bound::Aligned(k)) }),
         _ => None,
     };
-    let grid = |(axis, shift): (u8, u32)| Grid { axis, shift, bound: None };
     let slice_of = |k: u32| match sym(k) {
         Some(Sym::Aff(a)) if a.tg.is_some() && a.tid.is_none() && a.tg_mul == 1 && a.add == 0 => a.tg.map(Slice::Group),
+        Some(Sym::Aff(a)) if a.tg.is_some() && a.tid.is_some() => a.grid().map(|(axis, shift)| Slice::Grid(Grid { axis, shift, bound: None })),
         Some(Sym::Aff(a)) => a.as_const().map(Slice::Const),
         Some(Sym::User(n)) => Some(Slice::User(n)),
         _ => None,
@@ -753,18 +961,21 @@ fn store_shape(i: &Inst, name: &str, st: &State) -> Option<StoreShape> {
     };
     match i.mimg_dim() {
         // 1D
-        0 => Some(StoreShape { x: grid(lin(0)?), y: None, slice: Slice::Plane, level: level_of(1)? }),
+        0 => Some(StoreShape { x: lin(0)?, y: None, slice: Slice::Plane, level: level_of(1)? }),
         // 2D
         1 => {
             let (x, y) = (lin(0)?, lin(1)?);
-            (x.0 != y.0).then(|| level_of(2)).flatten().map(|level| StoreShape { x: grid(x), y: Some(grid(y)), slice: Slice::Plane, level })
+            (x.axis != y.axis).then(|| level_of(2)).flatten().map(|level| StoreShape { x, y: Some(y), slice: Slice::Plane, level })
         }
         // 2D array
         5 => {
             let (x, y, slice) = (lin(0)?, lin(1)?, slice_of(2)?);
             // A slice that is a group id of an axis the coordinates use is not independent of them.
-            let apart = !matches!(slice, Slice::Group(a) if a == x.0 || a == y.0);
-            (x.0 != y.0 && apart).then(|| level_of(3)).flatten().map(|level| StoreShape { x: grid(x), y: Some(grid(y)), slice, level })
+            let apart = match slice {
+                Slice::Group(a) | Slice::Grid(Grid { axis: a, .. }) => a != x.axis && a != y.axis,
+                _ => true,
+            };
+            (x.axis != y.axis && apart).then(|| level_of(3)).flatten().map(|level| StoreShape { x, y: Some(y), slice, level })
         }
         _ => None,
     }
@@ -772,15 +983,24 @@ fn store_shape(i: &Inst, name: &str, st: &State) -> Option<StoreShape> {
 
 /// The shape with the bounds the compares since the program began put on its coordinates, or None when a compare narrows the
 /// threads by something the store's coordinates are not (the narrowing is then not known to leave the rectangle).
-fn narrowed(mut shape: StoreShape, guards: &[(u8, u32, Bound)]) -> Option<StoreShape> {
+fn narrowed(mut shape: StoreShape, guards: &[Guard]) -> Option<StoreShape> {
     let mut used = vec![false; guards.len()];
     let mut bound_of = |g: &mut Grid| -> Option<()> {
-        for (k, &(axis, shift, b)) in guards.iter().enumerate() {
+        // A mask alone skips output coordinates. A quotient alone permits
+        // duplicate writers. Require exactly the corresponding pair.
+        if let Some(b @ Bound::Aligned(_)) = g.bound {
+            let k = guards.iter().position(|&guard| guard == Guard::Grid(g.axis, g.shift, b))?;
+            used[k] = true;
+            return Some(());
+        }
+        for (k, &guard) in guards.iter().enumerate() {
+            let Guard::Grid(axis, shift, b) = guard else { continue };
             if (axis, shift) != (g.axis, g.shift) {
                 continue;
             }
             used[k] = true;
             g.bound = match (g.bound, b) {
+                (_, Bound::Aligned(_)) => return None,
                 (None, b) => Some(b),
                 (Some(Bound::Const(a)), Bound::Const(c)) => Some(Bound::Const(a.min(c))),
                 // Two bounds the program names, one of them a user word: not ordered here.
@@ -792,6 +1012,9 @@ fn narrowed(mut shape: StoreShape, guards: &[(u8, u32, Bound)]) -> Option<StoreS
     bound_of(&mut shape.x)?;
     if let Some(y) = shape.y.as_mut() {
         bound_of(y)?;
+    }
+    if let Slice::Grid(layer) = &mut shape.slice {
+        bound_of(layer)?;
     }
     used.iter().all(|&u| u).then_some(shape)
 }
@@ -832,7 +1055,7 @@ pub(super) fn dispatch_rects_with<const OBSERVE: bool, F: FnMut(&'static str, bo
         }
         let launch_extent = u64::from(groups[axis]) * u64::from(l);
         let bound = match g.bound {
-            None => launch_extent,
+            None | Some(Bound::Aligned(_)) => launch_extent,
             Some(Bound::Const(c)) => u64::from(c),
             Some(Bound::User(k)) => {
                 let Some(&count) = user.get(k as usize) else {
@@ -855,7 +1078,12 @@ pub(super) fn dispatch_rects_with<const OBSERVE: bool, F: FnMut(&'static str, bo
         if OBSERVE {
             decide(if bound < launch_extent { "rect_grid_clamped" } else { "rect_grid_unclamped" }, true);
         }
-        Some(n as u32)
+        // Check the input extent above before shrinking it. Each output j
+        // has the active witness j << k, including an incomplete last block.
+        match g.bound {
+            Some(Bound::Aligned(k)) => Some(((n as u32 - 1).checked_shr(k)?) + 1),
+            _ => Some(n as u32),
+        }
     };
     let level_of = |level, decide: &mut F| match level {
         Level::Base => {
@@ -901,6 +1129,18 @@ pub(super) fn dispatch_rects_with<const OBSERVE: bool, F: FnMut(&'static str, bo
                 }
                 0..groups.min(count)
             }
+            Slice::Grid(g) => {
+                // An aligned bound is a coordinate's form; a slice never carries one.
+                if matches!(g.bound, Some(Bound::Aligned(_))) {
+                    if OBSERVE { decide("rect_slice_grid_aligned", false); }
+                    continue;
+                }
+                let Some(n) = extent_of(&g, &mut decide) else { continue };
+                if OBSERVE {
+                    decide(if n > count { "rect_slice_grid_clamped" } else { "rect_slice_grid_in_range" }, true);
+                }
+                0..n.min(count)
+            }
             Slice::Plane if layers.1 <= 1 => {
                 if OBSERVE { decide("rect_slice_plane", true); }
                 0..1
@@ -943,6 +1183,19 @@ pub(super) fn dispatch_rects_with<const OBSERVE: bool, F: FnMut(&'static str, bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_origin_requires_one_whole_logical_wave_and_two_group_axes() {
+        let shape = GroupStoreShape { x: 0, y: 1, origin: LocalIndex { inner: 0, outer: 1, shift: 3 } };
+        let groups = [480, 270, 1];
+        let local = [8, 8, 1];
+        assert_eq!(shape.rect(groups, local, true, true), Some((0, 0, 480, 270)));
+        assert_eq!(shape.rect(groups, local, false, true), None);
+        assert_eq!(shape.rect(groups, local, true, false), None);
+        assert_eq!(shape.rect(groups, [4, 16, 1], true, true), None);
+        assert_eq!(shape.rect(groups, [8, 4, 2], true, true), None);
+        assert_eq!(shape.rect([480, 270, 2], local, true, true), None);
+    }
     use rdna::tables::*;
 
     fn op(t: &[(u16, &str)], n: &str) -> u32 {
@@ -1239,6 +1492,89 @@ mod tests {
     }
 
     #[test]
+    fn two_unknown_narrowings_each_restored_before_a_two_channel_store_cover_the_whole_launch() {
+        // Coordinates computed in place (v0, v1) before any narrowing; EXEC from the complement of a float compare (`s_not_b64 vcc, vcc`,
+        // `s_mov_b64 exec, vcc`), skipped when empty, set to every thread; a float `cmpx`, skipped when empty, set to every thread; then a
+        // two-channel 2D store at v[0:1].
+        let program = |clobber: u32, second_restore: bool| {
+            let mut w = lshl_add(1, TGY, 128 + 3, TIDY);
+            w.extend(lshl_add(0, TGX, 128 + 3, TIDX));
+            w.extend(vopc("v_cmp_ge_f32", 128, 7));
+            let vcc = rdna::OP_VCC_LO as u32;
+            w.push(0xBE80_0000 | (vcc << 16) | (op(SOP1, "s_not_b64") << 8) | vcc);
+            w.extend(exec_from(vcc));
+            w.extend(execz(1));
+            w.extend(vop2("v_mul_f32", clobber, 9, 9));
+            w.extend(exec_from(FULL));
+            w.extend(vopc("v_cmpx_gt_f32", 242, 7));
+            w.extend(execz(1));
+            w.extend(vop2("v_mul_f32", 2, 9, 2));
+            if second_restore {
+                w.extend(exec_from(FULL));
+            }
+            let mut s = store(1, 0);
+            s[0] = (s[0] & !(0xF << 8)) | (0x3 << 8);
+            w.extend(s);
+            w.push(ENDPGM);
+            w
+        };
+        let got = prove_words(&program(9, true)).unwrap();
+        assert_eq!(got, vec![StoreShape { x: grid(0, None), y: Some(grid(1, None)), slice: Slice::Plane, level: Level::Base }]);
+        // 160 x 90 groups of 8 x 8: every texel of a 1280 x 720 level.
+        assert_eq!(dispatch_rects(&got, &[], [160, 90, 1], [8, 8, 1], true, (0, 1)), [(0, 0, (0, 0, 1280, 720))]);
+        assert!(dispatch_rects(&got, &[], [160, 90, 1], [8, 8, 1], false, (0, 1)).is_empty());
+        assert!(dispatch_rects(&got, &[], [320, 90, 1], [4, 8, 1], true, (0, 1)).is_empty());
+        // A coordinate written under the unknown mask, or a store still under the float cmpx: nothing.
+        assert_eq!(prove_words(&program(0, true)), Ok(Vec::new()));
+        assert_eq!(prove_words(&program(9, false)), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn inverted_exec_preserves_only_unconditional_grid_coordinates() {
+        let program = |dst, skip, restore| {
+            let mut w = coords();
+            w.extend(vopc("v_cmpx_gt_u32", 128 + 8, 5));
+            w.extend(execz(1));
+            w.extend(vmov(9, 128));
+            let exec = u32::from(rdna::OP_EXEC_LO);
+            w.push(0xBE80_0000 | (exec << 16) | (op(SOP1, "s_not_b64") << 8) | exec);
+            w.extend(execz(skip));
+            w.extend(vmov(dst, 128));
+            w.extend(exec_from(restore));
+            w.extend(store(1, 4));
+            w.push(ENDPGM);
+            w
+        };
+        let code = program(9, 1, FULL);
+        let insts = rdna::decode_native_program(&code).unwrap();
+        let local = [8, 8, 1];
+        let seeds = rdna::analysis::Seeds::of_launch(local, RSRC2);
+        let plan = rdna::analysis::analyze_native(&insts, 8, 0, &seeds);
+        assert!(plan.errors.is_empty());
+        let res = plan.resources.iter().position(|r| r.written).unwrap();
+        let shapes = prove(&insts, &plan, res, RSRC2).unwrap();
+        assert_eq!(shapes, [StoreShape { x: grid(0, None), y: Some(grid(1, None)), slice: Slice::Plane, level: Level::Base }]);
+        assert!(prove(&insts, &plan, res + 1, RSRC2).unwrap().is_empty());
+        let rects = |whole| dispatch_rects(&shapes, &[], [5, 3, 1], local, whole, (0, 1));
+        assert_eq!(rects(true), [(0, 0, (0, 0, 40, 24))]);
+        assert!(rects(false).is_empty());
+
+        for w in [
+            program(4, 1, FULL), // conditional clobber of X
+            program(9, 1, 129),  // lane zero only
+            program(9, 2, FULL), // jump straight to the store without restoring
+            program(9, 4, FULL), // jump past the store
+        ] {
+            assert!(prove_words(&w).unwrap().is_empty());
+        }
+        for half in [rdna::OP_EXEC_LO, rdna::OP_EXEC_HI] {
+            let mut w = code.clone();
+            w.insert(w.len() - 3, 0xBE80_0000 | (u32::from(half) << 16) | (op(SOP1, "s_mov_b32") << 8) | 128);
+            assert!(prove_words(&w).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn a_store_under_exec_nothing_is_known_of_proves_nothing() {
         // v_cmpx of something that is not a coordinate, then the store with no restore.
         let mut w = coords();
@@ -1346,6 +1682,102 @@ mod tests {
     /// `image_store_mip` of data v8 at v[vaddr..], dimension `dim`, through the T# at s[0:7].
     fn store_mip(dim: u32, vaddr: u32) -> Vec<u32> {
         vec![0xF000_0000 | (op(MIMG, "image_store_mip") << 18) | (dim << 3) | (0xF << 8), vaddr | (8 << 8)]
+    }
+
+    // Construct a small two-stage reduction following a normal grid store.
+    // The first branch skips five words to the EXEC restore. The second
+    // comparison uses the original grid after a data lane permutation.
+    fn reduced_stores(x_mask: u32, permute_dst: u32) -> Vec<StoreShape> {
+        let mut w = coords();
+        w.extend(store(1, 4));
+        for k in [1, 2] {
+            let mask = (1 << k) - 1;
+            w.extend(vop2("v_and_b32", 6, 128 + if k == 1 { x_mask } else { mask }, 4));
+            w.extend(vop2("v_and_b32", 7, 128 + mask, 5));
+            if k == 2 {
+                w.extend([0xD400_1000 | (op(VOP3, "v_permlanex16_b32") << 16) | permute_dst,
+                    264 | (128 << 9) | (128 << 18)]);
+            }
+            w.extend(vopc("v_cmpx_eq_u32", 128, 6));
+            w.extend(vopc("v_cmpx_eq_u32", 128, 7));
+            w.extend(execz(5));
+            w.extend(vop2("v_lshrrev_b32", 12, 128 + k, 4));
+            w.extend(vop2("v_lshrrev_b32", 13, 128 + k, 5));
+            w.extend(vmov(14, 128 + k));
+            w.extend(store_mip(1, 12));
+            w.extend(exec_from(FULL));
+        }
+        w.push(ENDPGM);
+        prove_words(&w).unwrap()
+    }
+
+    #[test]
+    fn aligned_mip_stores_cover_only_the_launched_texels() {
+        use crate::gpu::native_frame::images::covered_layers_of;
+        let shapes = reduced_stores(1, 8);
+        let rects = |groups| dispatch_rects(&shapes, &[], groups, [8, 8, 1], true, (0, 1));
+        let full = rects([120, 68, 1]);
+        assert_eq!(full, [(0, 0, (0, 0, 960, 544)), (0, 1, (0, 0, 480, 272)), (0, 2, (0, 0, 240, 136))]);
+        let short = rects([120, 67, 1]);
+        for (i, extent) in [(960, 540), (480, 270), (240, 135)].into_iter().enumerate() {
+            assert_eq!(covered_layers_of(extent, &[(0, full[i].2)]), [0]);
+            assert!(covered_layers_of(extent, &[(0, short[i].2)]).is_empty());
+        }
+        assert!(dispatch_rects(&shapes, &[], [120, 68, 1], [8, 8, 1], false, (0, 1)).is_empty());
+    }
+
+    #[test]
+    fn aligned_mip_stores_reject_holes_and_clobbered_coordinates() {
+        // x % 4 == 0 with x >> 1 misses every odd column. Other levels survive.
+        let levels = |mask, dst| reduced_stores(mask, dst).into_iter().map(|s| s.level).collect::<Vec<_>>();
+        assert_eq!(levels(3, 8), [Level::Base, Level::Const(2)]);
+        // A lane permutation into x itself invalidates the last store.
+        assert_eq!(levels(1, 4), [Level::Base, Level::Const(1)]);
+    }
+
+    #[test]
+    fn a_lane_read_preserves_grid_witnesses_and_invalidates_its_scalar_destination() {
+        let readlane = |dst: u16| [
+            0xD400_0000 | (op(VOP3, "v_readlane_b32_e64") << 16) | u32::from(dst),
+            (160 << 9) | 264,
+        ];
+        let reduced = |dst| {
+            let mut w = coords();
+            w.extend(vop2("v_and_b32", 6, 135, 4));
+            w.extend(vop2("v_and_b32", 7, 135, 5));
+            w.extend(vopc("v_cmpx_eq_u32", 128, 6));
+            w.extend(readlane(dst));
+            w.extend(vopc("v_cmpx_eq_u32", 128, 7));
+            w.extend(execz(5));
+            w.extend(vop2("v_lshrrev_b32", 12, 131, 4));
+            w.extend(vop2("v_lshrrev_b32", 13, 131, 5));
+            w.extend(vmov(14, 131));
+            w.extend(store_mip(1, 12));
+            w.push(ENDPGM);
+            prove_words(&w).unwrap()
+        };
+        for dst in [4, rdna::OP_VCC_LO, rdna::OP_VCC_HI] {
+            let shapes = reduced(dst);
+            let rects = dispatch_rects(&shapes, &[], [80, 45, 1], [8, 8, 1], true, (0, 1));
+            assert_eq!(rects, [(0, 3, (0, 0, 80, 45))]);
+        }
+        for dst in [rdna::OP_EXEC_LO, rdna::OP_EXEC_HI] {
+            assert!(reduced(dst).is_empty());
+        }
+
+        let saved_mask = |dst| {
+            let mut w = coords();
+            w.extend(vopc("v_cmp_gt_u32", 128 + 40, 4));
+            w.extend(readlane(dst));
+            w.extend(saveexec(10, u32::from(rdna::OP_VCC_LO)));
+            w.extend(store(1, 4));
+            w.push(ENDPGM);
+            prove_words(&w).unwrap()
+        };
+        assert_eq!(saved_mask(12)[0].x.bound, Some(Bound::Const(40)));
+        for dst in [rdna::OP_VCC_LO, rdna::OP_VCC_HI] {
+            assert!(saved_mask(dst).is_empty());
+        }
     }
 
     #[test]
@@ -1458,5 +1890,89 @@ mod tests {
         w.extend(store(5, 4));
         w.push(ENDPGM);
         assert_eq!(insts_of(&w), Ok(Vec::new()));
+    }
+
+    /// COMPUTE_PGM_RSRC2 of `RSRC2_Z` with the thread id z too (VGPR2, TIDIG_COMP_CNT 2).
+    const RSRC2_ZT: u32 = (RSRC2_Z & !(3 << 11)) | (2 << 11);
+    const TGZ: u32 = 10;
+    const TIDZ: u32 = 258;
+
+    fn prove_z(code: &[u32]) -> Result<Vec<StoreShape>, &'static str> {
+        let insts = rdna::decode_program(code).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+        let res = plan.resources.iter().position(|r| r.written).unwrap_or(0);
+        prove(&insts, &plan, res, RSRC2_ZT)
+    }
+
+    fn z_grid(bound: Option<Bound>) -> Grid {
+        Grid { axis: 2, shift: 2, bound }
+    }
+
+    /// x, y at the grid; the slice v6 = (tgid z << 2) + tid z; a 2D array store (dim 5) at v[4:6].
+    fn z_slice_words() -> Vec<u32> {
+        let mut w = coords();
+        w.extend(lshl_add(6, TGZ, 128 + 2, TIDZ));
+        w
+    }
+
+    #[test]
+    fn an_array_store_at_the_thread_grid_z_covers_every_layer_of_the_launch() {
+        let mut w = z_slice_words();
+        w.extend(store(5, 4));
+        w.push(ENDPGM);
+        let got = prove_z(&w).unwrap();
+        assert_eq!(got, vec![StoreShape { x: grid(0, None), y: Some(grid(1, None)), slice: Slice::Grid(z_grid(None)), level: Level::Base }]);
+        // 2 x 2 x 3 groups of 8 x 8 x 4: 12 layers of 16 x 16.
+        let all: Vec<_> = (0..12).map(|l| (l, 0, (0, 0, 16, 16))).collect();
+        assert_eq!(dispatch_rects(&got, &[], [2, 2, 3], [8, 8, 4], true, (0, 16)), all);
+        // A view of 8 layers from layer 5 holds the first 8.
+        let clipped = dispatch_rects(&got, &[], [2, 2, 3], [8, 8, 4], true, (5, 8));
+        assert_eq!(clipped.iter().map(|r| r.0).collect::<Vec<_>>(), (5..13).collect::<Vec<_>>());
+        // Not whole groups, a group depth that is not the shift's power of two, or an aligned slice bound: nothing.
+        assert!(dispatch_rects(&got, &[], [2, 2, 3], [8, 8, 4], false, (0, 16)).is_empty());
+        assert!(dispatch_rects(&got, &[], [2, 2, 3], [8, 8, 2], true, (0, 16)).is_empty());
+        assert!(dispatch_rects(&got, &[], [2, 2, 3], [8, 8, 1], true, (0, 16)).is_empty());
+        let aligned = StoreShape { slice: Slice::Grid(z_grid(Some(Bound::Aligned(1)))), ..got[0] };
+        assert!(dispatch_rects(&[aligned], &[], [2, 2, 3], [8, 8, 4], true, (0, 16)).is_empty());
+    }
+
+    #[test]
+    fn a_bound_on_the_slice_grid_narrows_its_layers() {
+        // vcc = (v6 < 9): v_cmp_gt_u32 vcc, 9, v6; EXEC &= vcc.
+        let mut w = z_slice_words();
+        w.extend(vopc("v_cmp_gt_u32", 128 + 9, 6));
+        w.extend(saveexec(10, rdna::OP_VCC_LO as u32));
+        w.extend(execz(2));
+        w.extend(store(5, 4));
+        w.push(ENDPGM);
+        let got = prove_z(&w).unwrap();
+        assert_eq!(got, vec![StoreShape { x: grid(0, None), y: Some(grid(1, None)), slice: Slice::Grid(z_grid(Some(Bound::Const(9)))), level: Level::Base }]);
+        let rects = dispatch_rects(&got, &[], [2, 2, 3], [8, 8, 4], true, (0, 16));
+        assert_eq!(rects.iter().map(|r| r.0).collect::<Vec<_>>(), (0..9).collect::<Vec<_>>());
+        // A bound the launch exceeds changes nothing: 12 layers under a bound of 100.
+        let wide = StoreShape { slice: Slice::Grid(z_grid(Some(Bound::Const(100)))), ..got[0] };
+        assert_eq!(dispatch_rects(&[wide], &[], [2, 2, 3], [8, 8, 4], true, (0, 16)).len(), 12);
+    }
+
+    #[test]
+    fn a_slice_that_is_not_the_grid_of_a_third_axis_proves_nothing() {
+        let none = |slice: Vec<u32>, rsrc2: u32| {
+            let mut w = coords();
+            w.extend(slice);
+            w.extend(store(5, 4));
+            w.push(ENDPGM);
+            let insts = rdna::decode_program(&w).unwrap();
+            let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+            let res = plan.resources.iter().position(|r| r.written).unwrap_or(0);
+            prove(&insts, &plan, res, rsrc2)
+        };
+        // The thread id alone: every group would write the same layers.
+        assert_eq!(none(vmov(6, TIDZ), RSRC2_ZT), Ok(Vec::new()));
+        // Two axes mixed.
+        assert_eq!(none(lshl_add(6, TGX, 128 + 3, TIDZ), RSRC2_ZT), Ok(Vec::new()));
+        // The grid of an axis the x coordinate already uses.
+        assert_eq!(none(lshl_add(6, TGX, 128 + 3, TIDX), RSRC2_ZT), Ok(Vec::new()));
+        // The thread id z is not enabled: VGPR2 holds nothing known.
+        assert_eq!(none(lshl_add(6, TGZ, 128 + 2, TIDZ), RSRC2_Z), Ok(Vec::new()));
     }
 }

@@ -87,6 +87,12 @@ fn fixrsparse2_replay_map_order_audit() {
 
 #[test]
 fn fixrsparse2_strict_keeps_dense_creation_and_proven_stays_sparse() {
+    // The image store reads the device context. Another test used to start it: with a narrow filter this one ran alone and panicked "Vulkan not
+    // initialized". It starts the context itself and, like the other device tests, is skipped on a machine with no Vulkan device.
+    if let Err(e) = crate::gpu::vk::init() {
+        eprintln!("fixrsparse2 device test skipped: no Vulkan device ({e})");
+        return;
+    }
     let unordered = SavedFrame::new("10000 14000 unmap");
     let untouched = SavedFrame::new("14000 18000 unmap");
     let offer = offer_of(&SparseReport {

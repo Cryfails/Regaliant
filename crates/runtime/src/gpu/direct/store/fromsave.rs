@@ -13,9 +13,9 @@
 //!   relocates it; the save holds it relocated. The pair is found by its own record id (`Program::id`, a hash
 //!   of header, code and spec), which the draw's own stages give again.
 //! - A stage with no header next to its code (the eboot-resident ones) gets the header record's 0x1e byte
-//!   prefix, all zero: no stage kind (1 pixel, 2 vertex), no register pairs, no semantic words. A vertex
-//!   stage's header is read by the build only for its semantic output words and its stage kind; with the kind
-//!   absent the pixel inputs come from the pixel stage's registered controls alone (`pixel_input_controls`).
+//!   prefix with no stage kind or semantic words. A native draw key can carry a proven vertex output layout
+//!   in that record. With the vertex kind absent the pixel inputs still come from the pixel stage's
+//!   registered controls alone (`pixel_input_controls`).
 //!   The instance-offset slot is read for draws whose arguments the GPU reads (indirect): the draw's vertex stage is
 //!   then prepared in the base-instance form (`shaders::with_base_instance`, the translator's `base_instance_sgpr`
 //!   = 8 + slot), and the record's spec says so. That record is a pair of its own (its id covers the spec), so a
@@ -29,8 +29,10 @@ use super::super::store_id::Unformed;
 use super::{Counts, Family, Manifest, NativeTag, NativeTags, PairRow, Program, StageRecord, words_hash};
 use crate::gpu::shaders::Prepared;
 use rdna::analysis::ResKind;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// SPI_SHADER_PGM_LO_ES (the NGG stage) and SPI_SHADER_PGM_LO_PS, as `agc::program_register` has them.
 const NGG_PGM_LO: u32 = 0xC8;
@@ -43,6 +45,36 @@ const RECT_LIST: u32 = 0x11;
 pub(crate) struct Stage<'a> {
     pub prepared: &'a dyn StageView,
     pub header: Option<u64>,
+}
+
+/// What a draw's own registers prove of a vertex stage with no shader object (the eboot's own): the command-proven vertex output layout
+/// (PA_CL_VS_OUT_CNTL, the one the stage's prepared spec carries) and that the stage exports no parameter (`no_params`). The live
+/// key (`stagedecode::Book::shared_key`) records both, so a saved-frame record of the same draw has to as well: without the layout
+/// the record of a stage that exports POS1 is refused `vs_out_layout_unrecorded` and the store build could never hold the variant
+/// the draw looks up. The default proves nothing (the record then has neither).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HeaderlessProof {
+    pub vs_out: Option<u32>,
+    pub no_params: bool,
+}
+
+impl HeaderlessProof {
+    /// The proofs the command's registers give for `vs` (none for a stage with a shader object, whose header says it all). A register
+    /// counts only when the command wrote it. `has_ps`: the draw has a pixel stage (its inputs are what `no_params` is about).
+    pub(crate) fn of(regs: &crate::gpu::native_frame::regs::Regs, vs: &Stage, has_ps: bool) -> Self {
+        if vs.header.is_some() {
+            return Self::default();
+        }
+        let written = |addr: u32| regs.proven_addr(addr).then(|| regs.by_addr(addr));
+        // PA_CL_VS_OUT_CNTL, SPI_VS_OUT_CONFIG, SPI_PS_IN_CONTROL and SPI_PS_INPUT_CNTL_0 by byte address.
+        let vs_out = vs.prepared.spec().vs_out
+            .filter(|&word| written(0x2881c).is_some_and(|raw| word == raw & rdna::translate::posexport::MASK));
+        let no_params = has_ps
+            && written(0x286c4).is_some_and(|raw| raw & 0x80 != 0)
+            && crate::gpu::native_frame::stagedecode::exports_no_parameter(vs.prepared.insts())
+            && written(0x286d8).is_some_and(|control| (0..pixel_input_total(control).min(32)).all(|i| written(0x28644 + 4 * i).is_some()));
+        Self { vs_out, no_params }
+    }
 }
 
 /// What a stage's record needs of a prepared stage: its decoded code, its translation's spec and output, and the plan
@@ -120,16 +152,103 @@ pub(crate) struct SavedInput {
     counts: BTreeMap<Family, Counts>,
 }
 
-/// The header record of a stage that has no shader object: its fixed prefix, empty.
-fn absent_header() -> Vec<u8> {
-    vec![0; 0x1e]
+/// A stage without a shader object has no semantic arrays. The native draw can record its
+/// proven PA_CL_VS_OUT_CNTL without claiming the stage has an object header.
+fn absent_header(draw_vs_out: Option<u32>) -> Vec<u8> {
+    let mut header = vec![0; 0x1e + 8 * usize::from(draw_vs_out.is_some())];
+    if let Some(word) = draw_vs_out {
+        header[0x1b] = 1;
+        header[0x1e..0x22].copy_from_slice(&PA_CL_VS_OUT_CNTL_PAIR.to_le_bytes());
+        header[0x22..0x26].copy_from_slice(&word.to_le_bytes());
+    }
+    header
+}
+
+/// A stage with no shader object (the eboot's own) that its draw proves exports no parameter has what the header of such a stage
+/// records: an empty semantic output array (no exported word names a semantic). The vertex kind and a zero count are all it takes.
+fn mark_exports_none(vs: &mut StageRecord) {
+    vs.header[0x1a] = 2;
+    vs.header[0x16..0x18].copy_from_slice(&0u16.to_le_bytes());
+}
+
+/// Whether the pixel stage's per-vertex inputs are the ones the game's own mapping gives a vertex stage that exports nothing: the
+/// header's semantic words and `SPI_PS_IN_CONTROL` agree on the count, the draw declares at least that many interpolants (an extra
+/// one is never read) with every other field of the control equal. Each draw control must actually select the
+/// default specified by the semantic word, including interpolation and half-width fields. No output slot can supply it.
+fn pixel_inputs_unproduced(ps: &StageRecord, ctx: &dyn Fn(u32) -> u32) -> bool {
+    use super::super::store_id::{recorded_ps_in_control, recorded_semantics};
+    let (Some(words), Some(header)) = (recorded_semantics(&ps.header), recorded_ps_in_control(&ps.header)) else { return false };
+    let declared = ctx(SPI_PS_IN_CONTROL);
+    if pixel_primitive_input_count(declared) != 0 || pixel_primitive_input_count(header) != 0 {
+        return false;
+    }
+    let count = (header & PS_VERTEX_INPUT_COUNT_MASK) as usize;
+    (header ^ declared) & !PS_VERTEX_INPUT_COUNT_MASK & !PS_IN_CONTROL_NO_EFFECT == 0
+        && words.len() == count
+        && (declared & PS_VERTEX_INPUT_COUNT_MASK) as usize >= count
+        && words.iter().enumerate().all(|(i, word)| {
+            let control = ctx(SPI_PS_INPUT_CNTL_0 + i as u32);
+            control == crate::hle::libs::agc::ps_input_cntl(*word, None)
+        })
+}
+
+/// `pixel_inputs_unproduced`, or the same interface where a draw control reads a parameter slot the vertex stage never writes (OFFSET
+/// below 0x20 under NO_PC_EXPORT, as the live overlay pair's controls 0 and 1): admitted only when the pixel code provably reads no such
+/// attribute (`read`, `stagedecode::pixel_attributes_read`; None is no proof). No instruction then sees the empty slot, and the program's
+/// result is the one the game's mapping gives (each input its DEFAULT_VAL). An attribute the code reads must still select its default
+/// exactly; an unread control may only name a slot, a default and flat shading (any other form stays refused), and the header checks are
+/// those of `pixel_inputs_unproduced`. Nothing here selects a default the draw did not ask for in an input the program consumes.
+fn pixel_inputs_unproduced_or_unread(ps: &StageRecord, ctx: &dyn Fn(u32) -> u32, read: Option<&BTreeSet<u32>>) -> bool {
+    pixel_inputs_unread_refusal(ps, ctx, read).is_none()
+}
+
+/// `pixel_inputs_unproduced_or_unread` as the name of the first clause that refuses the draw's pixel interface (None: admitted). The
+/// verdict is the same; the name says which proof the draw lacks, so a draw that keeps its registers' interface (and so a key that
+/// no default-form store entry holds) is told apart by cause: a header with no semantic words, an attribute the pixel code reads from
+/// a slot nothing writes, reads that cannot be proved, or a control or count the header does not agree with.
+fn pixel_inputs_unread_refusal(ps: &StageRecord, ctx: &dyn Fn(u32) -> u32, read: Option<&BTreeSet<u32>>) -> Option<&'static str> {
+    use super::super::store_id::{recorded_ps_in_control, recorded_semantics};
+    let (Some(words), Some(header)) = (recorded_semantics(&ps.header), recorded_ps_in_control(&ps.header)) else { return Some("ps_header_no_semantics") };
+    let declared = ctx(SPI_PS_IN_CONTROL);
+    // The exact-default shortcut proves only the semantic words present in the header.
+    // Even if that prefix matches, no consumed attribute may fall outside it. Extra
+    // controls need positive evidence that the program leaves them unused.
+    let supplied = (declared & PS_VERTEX_INPUT_COUNT_MASK) as usize;
+    if supplied > 32 {
+        return Some("ps_in_control_count_over_32");
+    }
+    if read.is_some_and(|attrs| attrs.iter().any(|&i| i as usize >= words.len())) {
+        return Some("attribute_read_beyond_header");
+    }
+    if supplied == words.len() && pixel_inputs_unproduced(ps, ctx) {
+        return None;
+    }
+    let Some(read) = read else { return Some("attribute_reads_unproven") };
+    if pixel_primitive_input_count(declared) != 0 || pixel_primitive_input_count(header) != 0 {
+        return Some("primitive_inputs");
+    }
+    let count = (header & PS_VERTEX_INPUT_COUNT_MASK) as usize;
+    if (header ^ declared) & !PS_VERTEX_INPUT_COUNT_MASK & !PS_IN_CONTROL_NO_EFFECT != 0 || words.len() != count || supplied < count {
+        return Some("ps_in_control_differs");
+    }
+    for i in 0..supplied {
+        let control = ctx(SPI_PS_INPUT_CNTL_0 + i as u32);
+        if read.contains(&(i as u32)) {
+            if !words.get(i).is_some_and(|word| control == crate::hle::libs::agc::ps_input_cntl(*word, None)) {
+                return Some("read_attribute_not_default");
+            }
+        } else if control & !0x73f != 0 {
+            return Some("unread_control_form");
+        }
+    }
+    None
 }
 
 /// Reads the header record of the shader object at an address for a stage whose program register is `program_lo`
 /// (`capture::saved_header`'s record): from the process's mapped frame, or from a saved frame's own memory.
 pub(crate) type HeaderRecords<'a> = &'a dyn Fn(u64, u32) -> Option<Vec<u8>>;
 
-fn stage_record(stage: &Stage, program_lo: u32, header_of: HeaderRecords) -> Result<(StageRecord, bool), &'static str> {
+fn stage_record(stage: &Stage, program_lo: u32, header_of: HeaderRecords, draw_vs_out: Option<u32>) -> Result<(StageRecord, bool), &'static str> {
     let p = stage.prepared;
     let code = capture::code_words(p.insts(), p.code_hash()).ok_or("code_words_unread")?;
     let spec = p.spec();
@@ -138,7 +257,7 @@ fn stage_record(stage: &Stage, program_lo: u32, header_of: HeaderRecords) -> Res
     }
     let (header, read) = match stage.header {
         Some(h) => (header_of(h, program_lo).ok_or("header_unreadable")?, true),
-        None => (absent_header(), false),
+        None => (absent_header(draw_vs_out), false),
     };
     Ok((StageRecord {
         header,
@@ -158,16 +277,20 @@ fn stage_record(stage: &Stage, program_lo: u32, header_of: HeaderRecords) -> Res
     }, read))
 }
 
-/// SPI_PS_IN_CONTROL and SPI_PS_INPUT_CNTL_0 (context register dword indices from 0x28000).
-use crate::gpu::native_frame::stagedecode::{PS_INPUT_CNTL_NO_EFFECT, PS_IN_CONTROL_NO_EFFECT};
+use crate::gpu::native_frame::stagedecode::{
+    native_ps_input_control_valid, pixel_fp16, pixel_input_dup_inert, pixel_input_passthrough, pixel_input_total, pixel_primitive_input_count,
+    primitive_export_count, primitive_input_default, PRIM_INTERP_CONTROL_UNRECORDED, PRIM_INTERP_PRODUCER_UNSUPPORTED,
+    PS_INPUT_CNTL_NO_EFFECT, PS_IN_CONTROL_COUNT, PS_IN_CONTROL_NO_EFFECT, PS_PRIMITIVE_INPUT_COUNT_MASK, PS_VERTEX_INPUT_COUNT_MASK,
+};
+/// Context register dword indices from 0x28000.
 const SPI_PS_IN_CONTROL: u32 = 0x1b6;
 const SPI_PS_INPUT_CNTL_0: u32 = 0x191;
+const SPI_VS_OUT_CONFIG: u32 = 0x1b1;
+const PA_CL_VS_OUT_CNTL_PAIR: u32 = 0x207;
 
-/// The vertex stage has no header, so the game's rule from the two stages' semantic words cannot give the
-/// pixel inputs. They come from the registers the draw ran with instead: SPI_PS_INPUT_CNTL_<i> for each
-/// declared interpolator the pixel header has no pair for, appended to the header's context pairs as the
-/// game's own `SetContextReg` of them is. The declared count must equal the registers'. A control with a
-/// bit the translator's `PsInput` cannot carry (FP16 halves) refuses, as the semantic path does.
+/// Keep the draw's controls for a headerless vertex stage or for an explicit per-primitive
+/// default. Append each missing SPI_PS_INPUT_CNTL_<i> to the pixel header from the draw's
+/// registers. The primitive tail must be present as raw words even with both semantic arrays.
 /// Returns how many pairs were added.
 fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32) -> Result<usize, &'static str> {
     let header = &mut ps.header;
@@ -178,37 +301,60 @@ fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32) -> Re
             .map(|p| u32::from_le_bytes(p[4..].try_into().unwrap()));
         (found.next(), found.next())
     };
-    // The registers are what the draw ran with. The header's word may differ in the interpolant count only
-    // (the game sets the count from the two stages' semantics); any other bit differing is refused.
+    // The registers are what the draw ran with. Counts can be set by the draw's interface
+    // (RADV emits NUM_PRIM_INTERP here on GFX10.3); unrelated bits must agree with the header.
     let declared = ctx(SPI_PS_IN_CONTROL);
+    let primitive_count = pixel_primitive_input_count(declared);
     let header_word = match value(SPI_PS_IN_CONTROL) {
         (Some(word), None) => word,
         _ => return Err("pixel_header"),
     };
     // LATE_PC_DEALLOC only paces the wave's parameter-cache release (native_frame::stagedecode, `Rule::Counted`): a record does not depend on it.
-    if (header_word ^ declared) & !0x3f & !PS_IN_CONTROL_NO_EFFECT != 0 {
+    let mut count_bits = PS_VERTEX_INPUT_COUNT_MASK;
+    if primitive_count != 0 {
+        count_bits |= PS_PRIMITIVE_INPUT_COUNT_MASK;
+    }
+    if (header_word ^ declared) & !count_bits & !PS_IN_CONTROL_NO_EFFECT != 0 {
         return Err("ps_in_control_differs");
     }
-    let count = declared & 0x3f;
+    let vertex_count = declared & PS_VERTEX_INPUT_COUNT_MASK;
+    let count = pixel_input_total(declared);
     if count > 32 {
-        return Err("ps_in_control_count");
+        return Err(PS_IN_CONTROL_COUNT);
     }
     let mut added = Vec::new();
     for index in 0..count {
         // The bits the decode takes without reading (ROTATE_PC_PTR and the second-attribute block) are not part of a record.
         // DUP of a 32-bit input is inert too (`pixel_input_dup_inert`).
-        let no_effect = PS_INPUT_CNTL_NO_EFFECT | crate::gpu::native_frame::stagedecode::pixel_input_dup_inert(ctx(SPI_PS_INPUT_CNTL_0 + index));
-        let reg = ctx(SPI_PS_INPUT_CNTL_0 + index) & !no_effect;
+        let raw = ctx(SPI_PS_INPUT_CNTL_0 + index);
+        if index >= vertex_count && !primitive_input_default(raw) {
+            return Err(PRIM_INTERP_PRODUCER_UNSUPPORTED);
+        }
+        let passthrough = pixel_input_passthrough(raw) != 0;
+        let mut no_effect = PS_INPUT_CNTL_NO_EFFECT | pixel_input_dup_inert(raw);
+        if primitive_count != 0 {
+            // In the raw per-vertex prefix, these bits are significant for their input forms.
+            if passthrough {
+                no_effect &= !(1 << 11);
+            }
+            if pixel_fp16(raw) != 0 {
+                no_effect &= !(0xf << 20);
+            }
+        }
+        let reg = raw & !no_effect;
         match value(SPI_PS_INPUT_CNTL_0 + index) {
             (Some(registered), None) if registered & !no_effect == reg => {}
             (Some(_), _) => return Err("ps_input_control_differs"),
             (None, _) => {
-                if reg & !0x73f != 0 {
+                if primitive_count == 0 {
+                    if reg & !0x73f != 0 {
+                        return Err("ps_input_control_bits");
+                    }
+                    if passthrough {
+                        return Err("ps_input_passthrough_unrecorded");
+                    }
+                } else if !native_ps_input_control_valid(raw) {
                     return Err("ps_input_control_bits");
-                }
-                // ROTATE_PC_PTR, which a record drops (`PS_INPUT_CNTL_NO_EFFECT`), orders the vertices of a passthrough input: no record holds one.
-                if crate::gpu::native_frame::stagedecode::pixel_input_passthrough(ctx(SPI_PS_INPUT_CNTL_0 + index)) != 0 {
-                    return Err("ps_input_passthrough_unrecorded");
                 }
                 added.extend_from_slice(&(SPI_PS_INPUT_CNTL_0 + index).to_le_bytes());
                 added.extend_from_slice(&reg.to_le_bytes());
@@ -216,14 +362,37 @@ fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32) -> Re
         }
     }
     let n = added.len() / 8;
+    let new_count = u8::try_from(cx + n).map_err(|_| "pixel_header")?;
     let at = 0x1e + 8 * cx;
     header.splice(at..at, added);
-    header[0x1b] = (cx + n) as u8;
+    header[0x1b] = new_count;
     // The interpolant count the draw ran with.
     if let Some(slot) = (0..cx).map(|i| 0x1e + 8 * i).find(|&at| u32::from_le_bytes(header[at..at + 4].try_into().unwrap()) == SPI_PS_IN_CONTROL) {
         header[slot + 4..slot + 8].copy_from_slice(&(declared & !PS_IN_CONTROL_NO_EFFECT | header_word & PS_IN_CONTROL_NO_EFFECT).to_le_bytes());
     }
     Ok(n)
+}
+
+/// Record the proven draw-time zero primitive export count when the vertex header lacks the
+/// register. Preserve a matching source pair and refuse an ambiguous or nonzero producer.
+fn record_primitive_producer(vs: &mut StageRecord, out_config: u32) -> Result<(), &'static str> {
+    if primitive_export_count(out_config) != 0 {
+        return Err(PRIM_INTERP_PRODUCER_UNSUPPORTED);
+    }
+    let header = &mut vs.header;
+    let cx = usize::from(*header.get(0x1b).ok_or("vertex_header")?);
+    let at = 0x1e + 8 * cx;
+    let pairs = header.get(0x1e..at).ok_or("vertex_header")?;
+    let mut matching = pairs.chunks_exact(8).filter(|p| u32::from_le_bytes(p[..4].try_into().unwrap()) == SPI_VS_OUT_CONFIG);
+    if let Some(pair) = matching.next() {
+        if primitive_export_count(u32::from_le_bytes(pair[4..].try_into().unwrap())) != 0 || matching.next().is_some() {
+            return Err(PRIM_INTERP_PRODUCER_UNSUPPORTED);
+        }
+        return Ok(());
+    }
+    header[0x1b] = u8::try_from(cx + 1).map_err(|_| "vertex_header")?;
+    header.splice(at..at, SPI_VS_OUT_CONFIG.to_le_bytes().into_iter().chain(out_config.to_le_bytes()));
+    Ok(())
 }
 
 /// What the build will find in the record: it is made canonical, then each stage is translated from its
@@ -292,17 +461,41 @@ impl SavedInput {
     /// stage names one (None: the plain form); the vertex stage must have been prepared in that form.
     /// Err: the pair has no native form the capture can carry, by name.
     pub(crate) fn add(&mut self, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<Made, &'static str> {
-        self.add_with(crate::gpu::exec::push_fits_out, at, prim, vs, ps, ctx, instance_slot)
+        self.add_with(crate::gpu::exec::push_fits_out, at, prim, vs, ps, ctx, instance_slot, HeaderlessProof::default())
     }
 
-    /// `add`, with whether the stages' descriptors fit a push layout asked of `push_fits` (the device's limit).
-    fn add_with(&mut self, push_fits: PushFits, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<Made, &'static str> {
-        self.add_family(push_fits, Family(at, 0), prim, vs, ps, ctx, instance_slot)
+    /// `add`, for a draw whose registers prove what its headerless vertex stage exports (`HeaderlessProof::of`): the record is the one
+    /// the live key makes of the same draw, so the build holds the entry the draw looks up.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_proven(&mut self, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>, proof: HeaderlessProof) -> Result<Made, &'static str> {
+        // This is storecap's native path. Use the same portable layout rule
+        // as live stage decoding and whole-store relayout, even on an
+        // adapter that can push more descriptors than the portable limit.
+        self.add_with(crate::gpu::native_frame::stagedecode::push_fits, at, prim, vs, ps, ctx, instance_slot, proof)
+    }
+
+    /// `add_proven`, with the stages' header records read by `header_of`: a stage whose header is the object the game's executable places
+    /// for its code (`PlacedObjects`) takes that object's record, as the live key (`stagedecode::Book::shared_key`) and the whole-game set do.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_proven_with(
+        &mut self, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>, proof: HeaderlessProof,
+        header_of: HeaderRecords,
+    ) -> Result<Made, &'static str> {
+        self.add_family(crate::gpu::native_frame::stagedecode::push_fits, Family(at, 0), prim, vs, ps, ctx, instance_slot, proof, header_of)
+    }
+
+    /// `add_proven`, with whether the stages' descriptors fit a push layout asked of `push_fits` (the device's limit).
+    #[allow(clippy::too_many_arguments)]
+    fn add_with(&mut self, push_fits: PushFits, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>, proof: HeaderlessProof) -> Result<Made, &'static str> {
+        self.add_family(push_fits, Family(at, 0), prim, vs, ps, ctx, instance_slot, proof, &capture::saved_header)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn add_family(&mut self, push_fits: PushFits, family: Family, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<Made, &'static str> {
-        let (program, vs_header, ps_header, controls, push) = record_of(push_fits, prim, &vs, ps.as_ref(), ctx, instance_slot, &capture::saved_header)?;
+    fn add_family(
+        &mut self, push_fits: PushFits, family: Family, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>,
+        proof: HeaderlessProof, header_of: HeaderRecords,
+    ) -> Result<Made, &'static str> {
+        let (program, vs_header, ps_header, controls, push) = record_of(push_fits, prim, &vs, ps.as_ref(), ctx, instance_slot, header_of, proof.vs_out, proof.no_params)?;
         let id = program.id();
         let row = PairRow {
             id, vs: program.vs.id(), ps: program.ps.as_ref().map(StageRecord::id), draws: 1, store_ids: program.store_ids.clone(),
@@ -380,8 +573,10 @@ impl SavedCompute {
 /// The record a draw's stages make (what `SavedInput::add` keeps): the program, whether each stage's header was read,
 /// how many pixel input controls came from the draw's registers, and whether the descriptors fit a push layout.
 /// Nothing is kept here. Err: the draw has no native record, by name.
+#[allow(clippy::too_many_arguments)]
 fn record_of(
     push_fits: PushFits, prim: u32, vs: &Stage, ps: Option<&Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>, header_of: HeaderRecords,
+    draw_vs_out: Option<u32>, no_params: bool,
 ) -> Result<(Program, bool, bool, usize, bool), &'static str> {
     if prim & 0x3F == RECT_LIST {
         return Err("rect_list_gs");
@@ -392,20 +587,54 @@ fn record_of(
     if ps.is_some_and(|ps| ps.prepared.output().bary_gs.is_some()) {
         return Err("bary_gs");
     }
-    let (vs_record, vs_header) = stage_record(vs, NGG_PGM_LO, header_of)?;
+    let (mut vs_record, vs_header) = stage_record(vs, NGG_PGM_LO, header_of, draw_vs_out)?;
     let (mut ps_record, ps_header) = match ps {
         Some(ps) => {
-            let (record, read) = stage_record(ps, PS_PGM_LO, header_of)?;
+            let (record, read) = stage_record(ps, PS_PGM_LO, header_of, None)?;
             (Some(record), read)
         }
         None => (None, false),
     };
     let mut controls = 0;
-    if let Some(record) = ps_record.as_mut().filter(|_| !vs_header && ps_header) {
+    let has_primitive_inputs = ps.is_some() && pixel_primitive_input_count(ctx(SPI_PS_IN_CONTROL)) != 0;
+    if !has_primitive_inputs && ps_record.as_ref().is_some_and(|record| {
+        super::super::store_id::recorded_ps_in_control(&record.header).is_some_and(|value| pixel_primitive_input_count(value) != 0)
+    }) {
+        return Err("ps_in_control_differs");
+    }
+    // A stage with no shader object that the draw proves exports no parameter (`Book::shared_key`) has the empty semantic output array of
+    // such a header; where the pixel stage's own semantic words and the draw's registers agree with the game's mapping for it (an input
+    // no vertex word has takes DEFAULT_VAL), that mapping decides the interface, as it does for a registered pair. A control that reads
+    // the never-written slot instead is admitted only for an attribute the pixel code provably never reads (`pixel_attributes_read`).
+    let unproduced = no_params && !vs_header && ps_header && !has_primitive_inputs
+        && ps_record.as_ref().is_some_and(|record| {
+            let read = ps.and_then(|ps| crate::gpu::native_frame::stagedecode::pixel_attributes_read(ps.prepared.insts()));
+            let refusal = pixel_inputs_unread_refusal(record, ctx, read.as_ref());
+            // The draw keeps its registers' interface: its key is then one no default-form entry holds. Say which proof it lacks.
+            if let Some(cause) = refusal && trace_key_refusal() {
+                let in_control = ctx(SPI_PS_IN_CONTROL);
+                let controls = (0..pixel_input_total(in_control).min(32)).map(|i| ctx(SPI_PS_INPUT_CNTL_0 + i)).collect::<Vec<_>>();
+                crate::info!(
+                    "NFRAME LIVE GRAPHICS_INTERFACE_KEPT cause={cause} vs={:016x} ps={:016x?} in_control={in_control:08x} controls={controls:08x?} reads={read:?}",
+                    vs.prepared.code_hash(), ps.map(|stage| stage.prepared.code_hash()),
+                );
+            }
+            refusal.is_none()
+        });
+    if unproduced {
+        mark_exports_none(&mut vs_record);
+    }
+    if let Some(record) = ps_record.as_mut().filter(|_| has_primitive_inputs || !vs_header && ps_header && !unproduced) {
+        if has_primitive_inputs {
+            if !ps_header {
+                return Err(PRIM_INTERP_CONTROL_UNRECORDED);
+            }
+            record_primitive_producer(&mut vs_record, ctx(SPI_VS_OUT_CONFIG))?;
+        }
         controls = controls_from_registers(record, ctx)?;
     }
     let push = push_fits(&[vs.prepared.output()].into_iter().chain(ps.map(|ps| ps.prepared.output())).collect::<Vec<_>>());
-    let (flags, sgpr_pc, bindings) = super::layout::layout_out((vs.prepared.output(), vs.prepared.spec().bindless), ps.map(|ps| (ps.prepared.output(), ps.prepared.spec().bindless)), push);
+    let (flags, sgpr_pc, bindings) = super::layout::layout_out_for(vs.prepared.spec().stage, (vs.prepared.output(), vs.prepared.spec().bindless), ps.map(|ps| (ps.prepared.output(), ps.prepared.spec().bindless)), push);
     let program = Program {
         vs: vs_record, ps: ps_record, push, sgpr_pc, flags, bindings,
         store_ids: NativeTags::from([NativeTag::Unformed(Unformed::SavedFrame)]),
@@ -433,6 +662,106 @@ pub(crate) fn semantic_presence_with(vs_header: Option<u64>, ps_header: Option<u
     }
 }
 
+/// A shader object of the game's executable that the game's own data places for code at a guest address (`ebootset`): where the
+/// object is, its stage byte (1 pixel, 2 vertex, 6 geometry), the hash of the code words a draw decodes (`wholeset::Stage::code_hash`),
+/// the object's header record (`wholeset::file_header`: the record the whole-game set builds the pair from) and the start-instance
+/// slot it names. Every field is read from the executable's file; nothing is made up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlacedObject {
+    pub at: u64,
+    pub kind: u8,
+    pub code_hash: u64,
+    pub record: Vec<u8>,
+    pub instance_slot: Option<u8>,
+}
+
+/// The executable's built-in graphics objects by the guest address of their code (the image's address plus the base it is loaded
+/// at). Such a stage has no object beside its code, so the draw finds none there; the whole-game set holds its pair under the object's
+/// record. A code address two objects claim answers `eboot_object_unresolved`, one whose object does not read its stage's own name.
+#[derive(Debug, Default)]
+pub(crate) struct PlacedObjects {
+    by_code: BTreeMap<u64, Result<PlacedObject, &'static str>>,
+    /// Why there are none: the executable was not read (`ebootset::EbootSet::unread`) or the live process names no game folder.
+    pub unread: Option<&'static str>,
+}
+
+impl PlacedObjects {
+    /// The graphics objects of `<game>/eboot.bin` (read as the whole-game set reads it), at the guest `base` its image is loaded at.
+    pub(crate) fn of_game(game: &Path, base: u64) -> Self {
+        Self::of_set(&super::ebootset::read(game), base)
+    }
+
+    fn of_set(set: &super::ebootset::EbootSet, base: u64) -> Self {
+        let mut by_code: BTreeMap<u64, Result<PlacedObject, &'static str>> = BTreeMap::new();
+        for g in &set.graphics {
+            let Some(code) = base.checked_add(g.code_at) else { continue };
+            let made = placed_object(g, base);
+            match by_code.get(&code) {
+                None => {
+                    by_code.insert(code, made);
+                }
+                Some(Ok(old)) if made.as_ref().is_ok_and(|new| new == old) => {}
+                Some(_) => {
+                    by_code.insert(code, Err(super::ebootset::UNRESOLVED));
+                }
+            }
+        }
+        Self { by_code, unread: set.unread }
+    }
+
+    /// Test fixtures: the objects by code address as given.
+    #[cfg(test)]
+    pub(crate) fn of_entries(entries: impl IntoIterator<Item = (u64, Result<PlacedObject, &'static str>)>) -> Self {
+        Self { by_code: entries.into_iter().collect(), unread: None }
+    }
+
+    /// The object placed for the code at guest address `code`, or the name of why the placement does not hold; None: none is placed.
+    pub(crate) fn get(&self, code: u64) -> Option<Result<&PlacedObject, &'static str>> {
+        self.by_code.get(&code).map(|found| found.as_ref().map_err(|name| *name))
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.by_code.len()
+    }
+}
+
+fn placed_object(g: &super::ebootset::EbootProgram, base: u64) -> Result<PlacedObject, &'static str> {
+    let stage = super::wholeset::Stage::from_raw(&g.raw)?;
+    Ok(PlacedObject {
+        at: base.checked_add(g.object_at).ok_or(super::ebootset::UNRESOLVED)?,
+        kind: g.raw.object[0x5a],
+        code_hash: stage.code_hash,
+        record: stage.view.header.clone(),
+        instance_slot: placed_form(&stage),
+    })
+}
+
+/// The start-instance slot of the one form the whole-game set builds an object's stage in (`wholeset::Entry::of`): the slot a vertex
+/// object names, None for the plain form (a pixel object, a domain program, or a vertex object that names no slot).
+fn placed_form(stage: &super::wholeset::Stage) -> Option<u8> {
+    stage.view.vertex().and_then(|v| v.instance_location).filter(|_| stage.kind == super::wholeset::BUNDLE_VERTEX && !stage.view.domain)
+}
+
+/// The live process's placed objects: the executable the game was loaded from (`/app0/eboot.bin` on the game folder's mount) at the
+/// main module's base, read once. A game on its archive, or no main module, leaves none, by name (the draw keeps its headerless key).
+pub(crate) fn live_placed_objects() -> std::sync::Arc<PlacedObjects> {
+    static LIVE: OnceLock<std::sync::Arc<PlacedObjects>> = OnceLock::new();
+    LIVE.get_or_init(|| {
+        let none = |why: &'static str| PlacedObjects { unread: Some(why), ..Default::default() };
+        let placed = match (crate::loader::main_module().map(|m| m.base), crate::hle::kernel::fs::resolve("/app0/eboot.bin")) {
+            (None, _) => none("eboot_module_unloaded"),
+            (_, None) => none("eboot_unmounted"),
+            (_, Some(found)) if found.zar.is_some() => none("eboot_on_archive"),
+            (Some(base), Some(found)) => match found.candidates.iter().find(|p| p.is_file()).and_then(|p| p.parent()) {
+                Some(game) => PlacedObjects::of_game(game, base),
+                None => none("eboot_missing"),
+            },
+        };
+        crate::info!("NFRAME LIVE placed_objects graphics={} unread={:?}", placed.len(), placed.unread);
+        std::sync::Arc::new(placed)
+    }).clone()
+}
+
 /// The shared store's key of the pair a draw's stages make (`shared::SharedKey`), for a lookup: the record `add`
 /// makes, made canonical as the build makes it, without keeping anything. Err is the name the lookup answers: a pair
 /// with no record is `store_miss` (as in a store built from the saved frame), a record the build cannot make
@@ -452,17 +781,36 @@ pub(crate) fn shared_key_with(
 pub(crate) fn shared_key_origin(
     push_fits: PushFits, prim: u32, vs: &Stage, ps: Option<&Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>, game_file: bool,
 ) -> Result<u64, &'static str> {
-    shared_key_origin_with(push_fits, prim, vs, ps, ctx, instance_slot, game_file, &capture::saved_header)
+    shared_key_origin_with(push_fits, prim, vs, ps, ctx, instance_slot, game_file, &capture::saved_header, None, false)
 }
 
-/// `shared_key_origin`, with the stages' header records read by `header_of`.
+/// `shared_key_origin`, with the stages' header records read by `header_of`. `draw_vs_out` is a
+/// command-proven layout for the prepared, headerless native vertex stage.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shared_key_origin_with(
     push_fits: PushFits, prim: u32, vs: &Stage, ps: Option<&Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>, game_file: bool,
-    header_of: HeaderRecords,
+    header_of: HeaderRecords, draw_vs_out: Option<u32>, no_params: bool,
 ) -> Result<u64, &'static str> {
-    let (program, ..) = record_of(push_fits, prim, vs, ps, ctx, instance_slot, header_of).map_err(|_| "store_miss")?;
-    let canon = super::tool::canonical_program(program).map_err(super::tool::canonical_refusal)?;
+    let (program, ..) = record_of(push_fits, prim, vs, ps, ctx, instance_slot, header_of, draw_vs_out, no_params).map_err(|name| match name {
+        PRIM_INTERP_CONTROL_UNRECORDED | PRIM_INTERP_PRODUCER_UNSUPPORTED => name,
+        _ => "store_miss",
+    })?;
+    let canon = super::tool::canonical_program(program).map_err(|reason| {
+        if trace_key_refusal() {
+            let in_control = ps.map(|_| ctx(SPI_PS_IN_CONTROL));
+            let controls = (0..in_control.map_or(0, pixel_input_total).min(32))
+                .map(|i| ctx(SPI_PS_INPUT_CNTL_0 + i))
+                .collect::<Vec<_>>();
+            crate::info!(
+                "NFRAME LIVE GRAPHICS_KEY_REFUSED cause={reason:?} vs={:016x} ps={:016x?} vs_header={:x?} ps_header={:x?} instance_slot={instance_slot:?} game_file={game_file} in_control={in_control:08x?} controls={controls:08x?}",
+                vs.prepared.code_hash(),
+                ps.map(|stage| stage.prepared.code_hash()),
+                vs.header,
+                ps.and_then(|stage| stage.header),
+            );
+        }
+        draw_canonical_refusal(reason)
+    })?;
     let origin = if game_file { super::shared::Origin::GameFile } else { super::shared::Origin::of(&canon) };
     // A bindless program's layout is the one fixed layout (`layout::native_layout`), whatever the stages the draw prepared hold.
     let mut canon = canon;
@@ -471,6 +819,28 @@ pub(crate) fn shared_key_origin_with(
         canon.push = true;
     }
     super::shared::SharedKey::of_origin(&canon, origin).map(|key| key.0).map_err(|_| "shader_control_differs")
+}
+
+/// Keep named draw-key failures distinct in the refusal census. The remaining validator
+/// errors can carry variable details, which belong in the bounded witness.
+fn draw_canonical_refusal(reason: String) -> &'static str {
+    match reason.as_str() {
+        super::tool::PIXEL_INPUT_DIFFERS => super::tool::PIXEL_INPUT_DIFFERS,
+        "image_type_not_dim" => "image_type_not_dim",
+        "plan_errors" => "plan_errors",
+        "vs_out_layout_unrecorded" => "vs_out_layout_unrecorded",
+        _ => super::tool::canonical_refusal(reason),
+    }
+}
+
+/// The stage book caches failed keys, so this runs on distinct failed inputs only.
+fn trace_key_refusal() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static ROWS: AtomicU32 = AtomicU32::new(0);
+    if !*ENABLED.get_or_init(|| std::env::var("DS_LIVE_REFUSAL_CENSUS").as_deref() == Ok("1")) {
+        return false;
+    }
+    ROWS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |rows| (rows < 64).then_some(rows + 1)).is_ok()
 }
 
 /// The pair record id of two stages the way a draw would give it, for a lookup: the same record
@@ -498,6 +868,53 @@ mod tests {
         stage
     }
 
+    #[test]
+    fn live_graphics_key_preserves_pixel_control_disagreement() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let mut program = sample();
+        program.vs.header[0x1a] = 2;
+        program.vs.header[0x16..0x18].copy_from_slice(&1u16.to_le_bytes());
+        program.vs.header.extend_from_slice(&0x0000_000cu32.to_le_bytes());
+        let build = |control| {
+            let mut record = program.clone();
+            let mut ps = pixel_stage(1, &[(0x1b4, 0), (0x1c4, 0), (0x1c5, 0), (SPI_PS_INPUT_CNTL_0, control)]);
+            ps.spec = ps.spec.replacen("s2 v ", "s2 f ", 1);
+            ps.header[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+            ps.header.extend_from_slice(&0x0040_000cu32.to_le_bytes());
+            record.ps = Some(ps);
+            super::super::tool::canonical_program(record).map_err(draw_canonical_refusal)
+        };
+        assert!(build(0x400).is_ok());
+        assert_eq!(build(0x401).unwrap_err(), super::super::tool::PIXEL_INPUT_DIFFERS);
+        assert_eq!(draw_canonical_refusal("pixel_header".into()), "pixel_header");
+        assert_eq!(draw_canonical_refusal("decode stored code: example".into()), "annotation_differs");
+    }
+
+    #[test]
+    fn covspips6_saved_inputs_record_the_proven_tail_and_producer() {
+        let count = 1 | 1 << 9;
+        let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 7)]);
+        let regs = [(SPI_PS_IN_CONTROL, count), (SPI_PS_INPUT_CNTL_0, 7), (SPI_PS_INPUT_CNTL_0 + 1, 0x220)];
+        assert_eq!(controls_from_registers(&mut ps, &registers(&regs)), Ok(1));
+        assert_eq!(recorded_ps_input_raw_controls(&ps.header), Ok(Some(vec![Some(7), Some(0x220)])));
+        assert_eq!(recorded_ps_input_controls(&ps.header).unwrap()[1].default, Some(2));
+
+        let mut vs = sample().vs;
+        assert_eq!(record_primitive_producer(&mut vs, 4), Ok(()));
+        let captured = vs.header.clone();
+        assert_eq!(record_primitive_producer(&mut vs, 0), Ok(()));
+        assert_eq!(vs.header, captured);
+        assert_eq!(record_primitive_producer(&mut vs, 1 << 8), Err(PRIM_INTERP_PRODUCER_UNSUPPORTED));
+
+        let mut ps = pixel_stage(count, &[]);
+        let original = ps.header.clone();
+        let regs = [(SPI_PS_IN_CONTROL, count), (SPI_PS_INPUT_CNTL_0 + 1, 3)];
+        assert_eq!(controls_from_registers(&mut ps, &registers(&regs)), Err(PRIM_INTERP_PRODUCER_UNSUPPORTED));
+        assert_eq!(ps.header, original);
+        let regs = [(SPI_PS_IN_CONTROL, 2 | 31 << 9)];
+        assert_eq!(controls_from_registers(&mut ps, &registers(&regs)), Err(PS_IN_CONTROL_COUNT));
+    }
+
     fn registers(values: &[(u32, u32)]) -> impl Fn(u32) -> u32 + '_ {
         move |index| values.iter().find(|(reg, _)| *reg == index).map_or(0, |(_, value)| *value)
     }
@@ -508,13 +925,19 @@ mod tests {
     /// A vertex stage that is only `s_endpgm`, translated in the plain form or with the start instance in user
     /// SGPR `base` (what `shaders::with_base_instance` makes of a real draw's stage).
     fn vertex(base: Option<u16>) -> Prepared {
-        use crate::gpu::shaders::{Found, Local};
         let program = sample();
-        let mut spec = program.vs.key_spec().unwrap();
+        vertex_with_code(&program.vs.code, base, None)
+    }
+
+    fn vertex_with_code(code: &[u32], base: Option<u16>, vs_out: Option<u32>) -> Prepared {
+        use crate::gpu::shaders::{Found, Local};
+        let mut spec = sample().vs.key_spec().unwrap();
         spec.user_base = 8;
         spec.base_instance_sgpr = base;
-        let translated = crate::gpu::shaders::translate_code_unkept(&program.vs.code, program.vs.code_hash, spec).unwrap();
-        let insts = std::sync::Arc::new(Local(std::sync::Arc::new(rdna::decode_program(&program.vs.code).unwrap())));
+        spec.vs_out = vs_out;
+        let code_hash = super::super::hash_words(code);
+        let translated = crate::gpu::shaders::translate_code_unkept(code, code_hash, spec).unwrap();
+        let insts = std::sync::Arc::new(Local(std::sync::Arc::new(rdna::decode_program(code).unwrap())));
         let found = std::sync::Arc::new(Found {
             insts, tr: std::sync::Arc::new(Local(std::sync::Arc::new(translated))), resources: Vec::new(), res_addrs: Vec::new(),
             reads: Vec::new(), words: Vec::new(), unread: Vec::new(), data_loads: Vec::new(),
@@ -522,8 +945,215 @@ mod tests {
         Prepared {
             stage: rdna::translate::Stage::Vertex, addr: 0x1000, found: found.into(), sgpr_data: Vec::new(),
             user: crate::gpu::shaders::UserData::new(&[]), map_gen: 0, images_gen: 0, cmp_images: 0, cmp_depth: 0,
-            code_hash: program.vs.code_hash, ahead: 0,
+            code_hash, ahead: 0,
         }
+    }
+
+    #[test]
+    fn a_headerless_draw_key_requires_a_proven_vertex_layout() {
+        use crate::gpu::native_frame::{regs::Regs, stagedecode::{Book, MappedObjects}};
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let layout = 1 << 21;
+        // POS0, POS1 (misc vector), s_endpgm.
+        let vs = vertex_with_code(&[0xf800_00cf, 0x0302_0100, 0xf800_08df, 0x0302_0100, 0xbf81_0000], None, Some(layout));
+        let registered = Stage { prepared: &vs, header: Some(0x2000) };
+        let mut unknown = Regs::unwritten();
+        let mut proven = Regs::new();
+        let index = PA_CL_VS_OUT_CNTL_PAIR as usize;
+        unknown.ctx[index] = layout;
+        proven.ctx[index] = layout | (1 << 27); // An unrelated bit is outside the recorded layout.
+        let objects = MappedObjects::default();
+        let mut book = Book::default();
+        for game_file in [false, true] {
+            let mut key = |regs| book.shared_key(&objects, NO_PUSH, regs, &vs, None, None, None, None, game_file);
+            assert_eq!(key(&unknown), Err("vs_out_layout_unrecorded"));
+            let recorded = |header: Option<Vec<u8>>| shared_key_origin_with(
+                NO_PUSH, 0, &registered, None, &|_| 0, None, game_file, &|_, _| header.clone(), Some(layout), false,
+            );
+            // The proof-bearing draw has the same canonical key as explicitly recorded metadata.
+            let expected = recorded(Some(absent_header(Some(layout)))).unwrap();
+            assert_eq!(key(&proven), Ok(expected));
+            // The earlier success (same shader and prepared layout) cannot lend proof to another draw.
+            assert_eq!(key(&unknown), Err("vs_out_layout_unrecorded"));
+            assert_eq!(recorded(Some(absent_header(None))), Err("vs_out_layout_unrecorded"));
+            assert_eq!(recorded(None), Err("store_miss"));
+        }
+        proven.ctx[index] = 1 << 22;
+        assert_eq!(
+            book.shared_key(&objects, NO_PUSH, &proven, &vs, None, None, None, None, true),
+            Err("vs_out_layout_unrecorded"),
+        );
+        let plain = vertex(None);
+        let plain_key = book.shared_key(&objects, NO_PUSH, &proven, &plain, None, None, None, None, true).unwrap();
+        assert_eq!(
+            book.shared_key(&objects, NO_PUSH, &unknown, &plain, None, None, None, None, true),
+            Ok(plain_key),
+        );
+    }
+
+    #[test]
+    fn a_saved_draw_records_what_its_registers_prove_of_a_headerless_vertex_stage() {
+        use crate::gpu::native_frame::regs::Regs;
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let layout = 1 << 21;
+        // POS0, POS1, s_endpgm: the headerless vertex stage of the live overlay pair.
+        let vs = vertex_with_code(&[0xf800_00cf, 0x0302_0100, 0xf800_08df, 0x0302_0100, 0xbf81_0000], None, Some(layout));
+        let stage = || Stage { prepared: &vs, header: None };
+        let mut regs = Regs::new();
+        regs.ctx[PA_CL_VS_OUT_CNTL_PAIR as usize] = layout;
+        regs.ctx[SPI_VS_OUT_CONFIG as usize] = 0x80;
+        let proof = HeaderlessProof::of(&regs, &stage(), true);
+        assert_eq!(proof, HeaderlessProof { vs_out: Some(layout), no_params: true });
+        // No pixel stage: nothing reads the exports. NO_PC_EXPORT clear, another layout than the prepared one, a stage with a shader
+        // object and registers the command never wrote prove nothing.
+        assert!(!HeaderlessProof::of(&regs, &stage(), false).no_params);
+        regs.ctx[SPI_VS_OUT_CONFIG as usize] = 0;
+        assert_eq!(HeaderlessProof::of(&regs, &stage(), true), HeaderlessProof { vs_out: Some(layout), no_params: false });
+        regs.ctx[PA_CL_VS_OUT_CNTL_PAIR as usize] = 1 << 22;
+        assert_eq!(HeaderlessProof::of(&regs, &stage(), true).vs_out, None);
+        assert_eq!(HeaderlessProof::of(&Regs::unwritten(), &stage(), true), HeaderlessProof::default());
+        assert_eq!(HeaderlessProof::of(&regs, &Stage { prepared: &vs, header: Some(0x2000) }, true), HeaderlessProof::default());
+        // The record: without the proven layout the headerless stage that exports POS1 has no canonical form (the saved-frame build
+        // could not hold the draw's variant); with it, it has the canonical form the live key makes.
+        let mut saved = SavedInput::default();
+        let add = |saved: &mut SavedInput, at, proof| saved.add_with(NO_PUSH, at, 0, stage(), None, &|_| 0, None, proof).unwrap();
+        let refused = add(&mut saved, 1, HeaderlessProof::default());
+        assert_eq!((refused.canonical.as_deref(), refused.built_id), (Some("vs_out_layout_unrecorded"), None));
+        let made = add(&mut saved, 2, proof);
+        assert_ne!(made.canonical.as_deref(), Some("vs_out_layout_unrecorded"));
+        assert!(made.built_id.is_some());
+        assert_ne!(made.id, refused.id, "the proven layout is part of the record");
+    }
+
+    #[test]
+    fn a_stage_exports_no_parameter_only_when_its_code_has_none() {
+        use crate::gpu::native_frame::stagedecode::exports_no_parameter;
+        // POS0, POS1, s_endpgm: the headerless vertex stage of the live pair.
+        let pos = rdna::decode_native_program(&[0xf800_00cf, 0x0302_0100, 0xf800_08df, 0x0302_0100, 0xbf81_0000]).unwrap();
+        assert!(exports_no_parameter(&pos));
+        // PARAM0 (target 32) after POS0.
+        let param = rdna::decode_native_program(&[0xf800_00cf, 0x0302_0100, 0xf800_020f, 0x0302_0100, 0xbf81_0000]).unwrap();
+        assert!(!exports_no_parameter(&param));
+    }
+
+    #[test]
+    fn the_pixel_inputs_of_a_stage_that_exports_nothing_are_the_mappings_defaults() {
+        use super::super::super::store_id::recorded_semantics;
+        // One per-vertex input of semantic 15 (DEFAULT_VAL 0), as the game-file header of the live pixel program.
+        let mut ps = pixel_stage(1, &[]);
+        ps.header[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+        ps.header.extend_from_slice(&0x0000_000fu32.to_le_bytes());
+        let draw = |count: u32, control: u32| move |reg: u32| match reg { SPI_PS_IN_CONTROL => count, SPI_PS_INPUT_CNTL_0 => control, _ => 0 };
+        assert!(pixel_inputs_unproduced(&ps, &draw(1, 0x20)));
+        // An extra unused interpolant is fine. Reading an unexported slot,
+        // even when its default field happens to match, is never a default.
+        assert!(pixel_inputs_unproduced(&ps, &draw(2, 0x20)));
+        assert!(!pixel_inputs_unproduced(&ps, &draw(1, 0)));
+        assert!(!pixel_inputs_unproduced(&ps, &draw(2, 0)));
+        assert!(!pixel_inputs_unproduced(&ps, &draw(1, 0x20 | 1 << 8)));
+        assert!(!pixel_inputs_unproduced(&ps, &draw(1, 0x20 | 1 << 10)));
+        assert!(!pixel_inputs_unproduced(&ps, &draw(1 | 1 << 9, 0x20)));
+        // Fewer than the program reads, another DEFAULT_VAL than the semantic word's, a primitive input, a header with no semantic word.
+        assert!(!pixel_inputs_unproduced(&ps, &draw(0, 0)));
+        assert!(!pixel_inputs_unproduced(&ps, &draw(1, 1 << 8)));
+        assert!(!pixel_inputs_unproduced(&ps, &draw(1 | 1 << 9, 0)));
+        assert!(!pixel_inputs_unproduced(&pixel_stage(1, &[]), &draw(1, 0)));
+        // The vertex record takes the empty array only by `mark_exports_none`.
+        let mut vs = sample().vs;
+        vs.header = absent_header(Some(1 << 21));
+        assert_eq!(recorded_semantics(&vs.header), None);
+        mark_exports_none(&mut vs);
+        assert_eq!(recorded_semantics(&vs.header), Some(Vec::new()));
+    }
+
+    #[test]
+    fn the_pixel_code_names_every_attribute_it_reads() {
+        use crate::gpu::native_frame::stagedecode::pixel_attributes_read;
+        const END: u32 = 0xbf81_0000;
+        // v_interp_p1_f32 v2, v0, attr1.x; v_interp_mov_f32 v3, p0, attr0.y; v_interp_p2_f16 v4, v0, attr2, v1.
+        let p1 = 0xc808_0400;
+        let mov = 0xc80e_0102;
+        let p2_f16 = [0xd75a_0004, 0x0406_0002];
+        let read = |code: &[u32]| pixel_attributes_read(&rdna::decode_native_program(code).unwrap());
+        assert_eq!(read(&[END]), Some(BTreeSet::new()));
+        assert_eq!(read(&[p1, END]), Some(BTreeSet::from([1])));
+        assert_eq!(read(&[p1, mov, p2_f16[0], p2_f16[1], END]), Some(BTreeSet::from([0, 1, 2])));
+        // v_mov_b32 v1, lds_direct reads LDS (the parameters) without naming an attribute: no proof.
+        assert_eq!(read(&[0x7e02_02fe, END]), None);
+        assert_eq!(read(&[p1, 0x7e02_02fe, END]), None);
+    }
+
+    #[test]
+    fn a_slot_control_of_a_stage_that_exports_nothing_needs_an_attribute_the_code_never_reads() {
+        // The live overlay pixel program's header: one per-vertex input of semantic 15 (DEFAULT_VAL 0).
+        let mut ps = pixel_stage(1, &[]);
+        ps.header[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+        ps.header.extend_from_slice(&0x0000_000fu32.to_le_bytes());
+        let draw = |count: u32, controls: &'static [u32]| move |reg: u32| match reg {
+            SPI_PS_IN_CONTROL => count,
+            r if (SPI_PS_INPUT_CNTL_0..SPI_PS_INPUT_CNTL_0 + 32).contains(&r) => controls.get((r - SPI_PS_INPUT_CNTL_0) as usize).copied().unwrap_or(0),
+            _ => 0,
+        };
+        let none = BTreeSet::new();
+        let reads = |attrs: &[u32]| attrs.iter().copied().collect::<BTreeSet<u32>>();
+        // The two live variants (SPI_PS_IN_CONTROL 2 with controls [0, 1], 1 with [0]) under a program that reads no attribute.
+        assert!(pixel_inputs_unproduced_or_unread(&ps, &draw(2, &[0, 1]), Some(&none)));
+        assert!(pixel_inputs_unproduced_or_unread(&ps, &draw(1, &[0]), Some(&none)));
+        // The same controls are still not a selected default by themselves.
+        assert!(!pixel_inputs_unproduced(&ps, &draw(2, &[0, 1])));
+        assert!(!pixel_inputs_unproduced(&ps, &draw(1, &[0])));
+        // A read attribute that names the empty slot, the extra declared one included, has no producer: refused.
+        assert!(!pixel_inputs_unproduced_or_unread(&ps, &draw(2, &[0, 1]), Some(&reads(&[0]))));
+        assert!(!pixel_inputs_unproduced_or_unread(&ps, &draw(2, &[0x20, 1]), Some(&reads(&[1]))));
+        assert!(!pixel_inputs_unproduced_or_unread(&ps, &draw(2, &[0x20, 1]), None));
+        assert!(!pixel_inputs_unproduced_or_unread(&ps, &draw(1, &[0x20]), Some(&reads(&[2]))));
+        assert!(!pixel_inputs_unproduced_or_unread(&ps, &draw(2, &[0, 1]), Some(&reads(&[2]))));
+        assert!(!pixel_inputs_unproduced_or_unread(&ps, &draw(33, &[0x20]), Some(&none)));
+        assert!(!pixel_inputs_unproduced_or_unread(&ps, &draw(1, &[0]), Some(&reads(&[0]))));
+        // A read attribute that selects its default exactly is the mapping's own interface.
+        assert!(pixel_inputs_unproduced_or_unread(&ps, &draw(2, &[0x20, 1]), Some(&reads(&[0]))));
+        assert!(pixel_inputs_unproduced_or_unread(&ps, &draw(1, &[0x20]), None));
+        // No proof of the reads, an unread control in another form, fewer declared than the header, a primitive input.
+        assert!(!pixel_inputs_unproduced_or_unread(&ps, &draw(2, &[0, 1]), None));
+        assert!(!pixel_inputs_unproduced_or_unread(&ps, &draw(1, &[1 << 17]), Some(&none)));
+        assert!(!pixel_inputs_unproduced_or_unread(&ps, &draw(1, &[1 << 19 | 1 << 24]), Some(&none)));
+        assert!(!pixel_inputs_unproduced_or_unread(&ps, &draw(0, &[]), Some(&none)));
+        assert!(!pixel_inputs_unproduced_or_unread(&ps, &draw(1 | 1 << 9, &[0]), Some(&none)));
+        // Another SPI_PS_IN_CONTROL field than the header's (PS_W32_EN), and a header with no semantic word.
+        assert!(!pixel_inputs_unproduced_or_unread(&ps, &draw(1 | 1 << 15, &[0]), Some(&none)));
+        assert!(!pixel_inputs_unproduced_or_unread(&pixel_stage(1, &[]), &draw(1, &[0]), Some(&none)));
+    }
+
+    #[test]
+    fn the_refused_pixel_interface_names_the_proof_it_lacks() {
+        let mut ps = pixel_stage(1, &[]);
+        ps.header[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+        ps.header.extend_from_slice(&0x0000_000fu32.to_le_bytes());
+        let draw = |count: u32, controls: &'static [u32]| move |reg: u32| match reg {
+            SPI_PS_IN_CONTROL => count,
+            r if (SPI_PS_INPUT_CNTL_0..SPI_PS_INPUT_CNTL_0 + 32).contains(&r) => controls.get((r - SPI_PS_INPUT_CNTL_0) as usize).copied().unwrap_or(0),
+            _ => 0,
+        };
+        let (none, read0, read1) = (BTreeSet::new(), BTreeSet::from([0u32]), BTreeSet::from([1u32]));
+        // Positive: the live variants under a program that reads no attribute, and a read attribute that selects its default.
+        assert_eq!(pixel_inputs_unread_refusal(&ps, &draw(2, &[0, 1]), Some(&none)), None);
+        assert_eq!(pixel_inputs_unread_refusal(&ps, &draw(2, &[0x20, 1]), Some(&read0)), None);
+        // Negative: each clause names itself, and none of them is admitted by `pixel_inputs_unproduced_or_unread`.
+        let cases: [(u32, &'static [u32], Option<&BTreeSet<u32>>, &str); 7] = [
+            (1, &[0], Some(&read0), "read_attribute_not_default"),
+            (2, &[0, 1], Some(&read1), "attribute_read_beyond_header"),
+            (2, &[0, 1], None, "attribute_reads_unproven"),
+            (33, &[0], Some(&none), "ps_in_control_count_over_32"),
+            (1 | 1 << 15, &[0], Some(&none), "ps_in_control_differs"),
+            (1, &[1 << 17], Some(&none), "unread_control_form"),
+            (1 | 1 << 9, &[0], Some(&none), "primitive_inputs"),
+        ];
+        for (count, controls, read, name) in cases {
+            assert_eq!(pixel_inputs_unread_refusal(&ps, &draw(count, controls), read), Some(name), "{name}");
+            assert!(!pixel_inputs_unproduced_or_unread(&ps, &draw(count, controls), read), "{name}");
+        }
+        // A header with no semantic word for the declared interpolant has fewer words than its count.
+        assert_eq!(pixel_inputs_unread_refusal(&pixel_stage(1, &[]), &draw(1, &[0]), Some(&none)), Some("ps_in_control_differs"));
     }
 
     #[test]
@@ -533,8 +1163,8 @@ mod tests {
         let stage = |prepared| Stage { prepared, header: None };
         let ctx = |_: u32| 0;
         let mut input = SavedInput::default();
-        let a = input.add_with(NO_PUSH, 0x10, 4, stage(&plain), None, &ctx, None).unwrap();
-        let b = input.add_with(NO_PUSH, 0x20, 4, stage(&based), None, &ctx, Some(2)).unwrap();
+        let a = input.add_with(NO_PUSH, 0x10, 4, stage(&plain), None, &ctx, None, HeaderlessProof::default()).unwrap();
+        let b = input.add_with(NO_PUSH, 0x20, 4, stage(&based), None, &ctx, Some(2), HeaderlessProof::default()).unwrap();
         // Same code, same registers: two records, told apart by the form their spec records.
         assert_ne!(a.id, b.id);
         assert_eq!((a.instance_slot, b.instance_slot), (None, Some(2)));
@@ -542,10 +1172,27 @@ mod tests {
         assert_eq!(input.programs[&a.id].vs.key_spec().unwrap().base_instance_sgpr, None);
         assert_eq!(input.programs[&b.id].vs.key_spec().unwrap().base_instance_sgpr, Some(10));
         // The same draw again gives the same pair, in either form.
-        assert_eq!(input.add_with(NO_PUSH, 0x30, 4, stage(&plain), None, &ctx, None).unwrap().id, a.id);
-        assert_eq!(input.add_with(NO_PUSH, 0x40, 4, stage(&based), None, &ctx, Some(2)).unwrap().id, b.id);
+        assert_eq!(input.add_with(NO_PUSH, 0x30, 4, stage(&plain), None, &ctx, None, HeaderlessProof::default()).unwrap().id, a.id);
+        assert_eq!(input.add_with(NO_PUSH, 0x40, 4, stage(&based), None, &ctx, Some(2), HeaderlessProof::default()).unwrap().id, b.id);
         assert_eq!(input.pair_count(), 2);
-        assert_eq!(input.add_with(NO_PUSH, 0, 4, stage(&plain), None, &ctx, None).map(|made| made.id), Ok(a.id));
+        assert_eq!(input.add_with(NO_PUSH, 0, 4, stage(&plain), None, &ctx, None, HeaderlessProof::default()).map(|made| made.id), Ok(a.id));
+    }
+
+    #[test]
+    fn native_store_capture_and_live_decoding_choose_the_same_descriptor_layout() {
+        use crate::gpu::native_frame::stagedecode;
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let plain = vertex(None);
+        let stage = || Stage { prepared: &plain, header: None };
+        let mut input = SavedInput::default();
+        let made = input.add_proven(0x10, 4, stage(), None, &|_| 0, None, HeaderlessProof::default()).unwrap();
+        let (program, ..) = record_of(stagedecode::push_fits, 4, &stage(), None, &|_| 0, None, &capture::saved_header, None, false).unwrap();
+        assert_eq!(made.push, stagedecode::push_fits(&[stage().prepared.output()]));
+        assert_eq!(made.id, program.id());
+        // An explicit no-push layout still differs for this ordinary stage.
+        let off = input.add_with(NO_PUSH, 0x20, 4, stage(), None, &|_| 0, None, HeaderlessProof::default()).unwrap();
+        assert!(!off.push);
+        assert_eq!(made.id != off.id, made.push);
     }
 
     #[test]
@@ -554,7 +1201,7 @@ mod tests {
         // Where it must change nothing: a plain draw's record is made of the stage's own spec, as before.
         let plain = vertex(None);
         let mut input = SavedInput::default();
-        let made = input.add_with(NO_PUSH, 0x10, 4, Stage { prepared: &plain, header: None }, None, &|_| 0, None).unwrap();
+        let made = input.add_with(NO_PUSH, 0x10, 4, Stage { prepared: &plain, header: None }, None, &|_| 0, None, HeaderlessProof::default()).unwrap();
         assert_eq!(input.programs[&made.id].vs.spec, plain.tr.spec.to_words());
         assert_eq!(made.instance_slot, None);
     }
@@ -564,9 +1211,9 @@ mod tests {
         let (plain, based) = (vertex(None), vertex(Some(instance_sgpr(2))));
         let mut input = SavedInput::default();
         let ctx = |_: u32| 0;
-        assert_eq!(input.add_with(NO_PUSH, 0x10, 4, Stage { prepared: &plain, header: None }, None, &ctx, Some(2)).err(), Some("instance_form_differs"));
-        assert_eq!(input.add_with(NO_PUSH, 0x10, 4, Stage { prepared: &based, header: None }, None, &ctx, None).err(), Some("instance_form_differs"));
-        assert_eq!(input.add_with(NO_PUSH, 0x10, 4, Stage { prepared: &based, header: None }, None, &ctx, Some(3)).err(), Some("instance_form_differs"));
+        assert_eq!(input.add_with(NO_PUSH, 0x10, 4, Stage { prepared: &plain, header: None }, None, &ctx, Some(2), HeaderlessProof::default()).err(), Some("instance_form_differs"));
+        assert_eq!(input.add_with(NO_PUSH, 0x10, 4, Stage { prepared: &based, header: None }, None, &ctx, None, HeaderlessProof::default()).err(), Some("instance_form_differs"));
+        assert_eq!(input.add_with(NO_PUSH, 0x10, 4, Stage { prepared: &based, header: None }, None, &ctx, Some(3), HeaderlessProof::default()).err(), Some("instance_form_differs"));
         assert_eq!(input.pair_count(), 0);
     }
 
@@ -644,5 +1291,157 @@ mod tests {
         assert_eq!(super::super::tool::read_program(&out, row).unwrap().store_ids, program.store_ids);
         assert_eq!(SavedInput::default().write(&dir.0.join("empty")), Err("no_pairs".to_string()));
         assert_eq!(format!("{}", NativeTag::Unformed(Unformed::SavedFrame)), "unformed:saved_frame");
+    }
+
+    /// A minimal vertex (NGG) object as the files lay it out (`wholeset`'s own test object): the registration prefix, the SH pairs of
+    /// the program address, RSRC1 and RSRC2 at 0x60, and the specials block at 0x80.
+    fn placed_vertex_object(code_bytes: u32) -> Vec<u8> {
+        let mut o = vec![0u8; 0xb0];
+        o[0..4].copy_from_slice(&0x3433_3231u32.to_le_bytes());
+        o[4..8].copy_from_slice(&0x18u32.to_le_bytes());
+        let len = o.len() as u32;
+        o[0x40..0x44].copy_from_slice(&len.to_le_bytes());
+        o[0x44..0x48].copy_from_slice(&code_bytes.to_le_bytes());
+        o[0x58] = 0x30;
+        o[0x5a] = 2;
+        o[0x5c] = 4;
+        o[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes());
+        o[0x28..0x30].copy_from_slice(&0x58u64.to_le_bytes());
+        for (i, (reg, value)) in [(NGG_PGM_LO, 0u32), (NGG_PGM_LO + 1, 0), (0x8a, 0x402c_0000), (0x8b, 0x1234)].into_iter().enumerate() {
+            o[0x60 + 8 * i..0x64 + 8 * i].copy_from_slice(&reg.to_le_bytes());
+            o[0x64 + 8 * i..0x68 + 8 * i].copy_from_slice(&value.to_le_bytes());
+        }
+        o[0x88..0x8c].copy_from_slice(&0x2d5u32.to_le_bytes());
+        o
+    }
+
+    /// The executable's built-in objects by the loaded address of their code: the record is the whole-game set's own
+    /// (`wholeset::Stage::from_raw`). The image address without the base, and a code address two objects claim, are never an object.
+    #[test]
+    fn a_placed_object_is_found_by_its_loaded_code_address_and_an_unplaced_or_twice_claimed_one_is_not() {
+        use super::super::ebootset::{EbootProgram, EbootSet, Proof, UNRESOLVED};
+        use super::super::wholeset::{BUNDLE_VERTEX, RawStage};
+        let code = |first: u32| [first, 0xBF81_0000u32].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let program = |object_at: u64, code_at: u64, first: u32| EbootProgram {
+            object_at, code_at, raw: RawStage { kind: BUNDLE_VERTEX, code: code(first), object: placed_vertex_object(8) }, proof: Proof::Slot,
+        };
+        let base = 0x8_0000_0000;
+        let set = EbootSet {
+            graphics: vec![program(0x1000, 0x9000, 0xBF80_0002), program(0x2000, 0xA000, 0xBF80_0003), program(0x3000, 0xA000, 0xBF80_0004)],
+            ..Default::default()
+        };
+        let placed = PlacedObjects::of_set(&set, base);
+        let stage = super::super::wholeset::Stage::from_raw(&set.graphics[0].raw).unwrap();
+        let found = placed.get(base + 0x9000).unwrap().unwrap();
+        assert_eq!((found.at, found.kind, found.code_hash, found.instance_slot), (base + 0x1000, 2, stage.code_hash, None));
+        assert_eq!(found.record, stage.view.header);
+        assert!(placed.get(0x9000).is_none());
+        assert_eq!(placed.get(base + 0xA000), Some(Err(UNRESOLVED)));
+        assert_eq!(PlacedObjects::of_set(&EbootSet { unread: Some("eboot_missing"), ..Default::default() }, base).unread, Some("eboot_missing"));
+    }
+
+    /// A stage with no object beside its code is keyed with the record placed for it (`Book::place`), exactly as that record keys it,
+    /// and not as the headerless stage; a record placed for the other program register is not the vertex stage's.
+    #[test]
+    fn a_placed_record_keys_a_headerless_stage_as_the_record_does_and_not_as_headerless() {
+        use crate::gpu::native_frame::{regs::Regs, stagedecode::{Book, MappedObjects}};
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        // The sample vertex shader has no layout. Its blank record equals absent_header(None).
+        // Prove a meaningful distinction using a second position export whose layout must be known.
+        let layout = 1 << 21;
+        let plain = vertex_with_code(&[0xf800_00cf, 0x0302_0100, 0xf800_08df, 0x0302_0100, 0xbf81_0000], None, Some(layout));
+        let mut record = absent_header(Some(layout));
+        record[0x1a] = 2;
+        let at = 0x8_0000_1000;
+        let objects = MappedObjects::default();
+        let regs = Regs::new();
+        let mut book = Book::default();
+        let headerless = book.shared_key(&objects, NO_PUSH, &regs, &plain, None, None, None, None, true);
+        assert_eq!(headerless, Err("vs_out_layout_unrecorded"));
+        book.place(at, PS_PGM_LO, record.clone());
+        assert!(book.placed_record(at, NGG_PGM_LO).is_none());
+        book.place(at, NGG_PGM_LO, record.clone());
+        let placed = book.shared_key(&objects, NO_PUSH, &regs, &plain, None, Some((at, 2)), None, None, true);
+        let expected = shared_key_origin_with(
+            NO_PUSH, 0, &Stage { prepared: &plain, header: Some(at) }, None, &|_| 0, None, true,
+            &|h, lo| (h == at && lo == NGG_PGM_LO).then(|| record.clone()), None, false,
+        );
+        assert!(placed.is_ok(), "{placed:?}");
+        assert_eq!(placed, expected);
+        assert_ne!(placed, headerless);
+        // A register proof supplies the layout, but no semantic array. The vertex object supplies
+        // a known empty array, which canonical_program maps to the padded semantic interface.
+        use super::super::super::store_id::recorded_semantics;
+        let layout_only = absent_header(Some(layout));
+        assert_eq!(recorded_semantics(&record), Some(Vec::new()));
+        assert_eq!(recorded_semantics(&layout_only), None);
+        let mut proven = Regs::new();
+        proven.ctx[PA_CL_VS_OUT_CNTL_PAIR as usize] = layout;
+        let by_regs = book.shared_key(&objects, NO_PUSH, &proven, &plain, None, None, None, None, true);
+        let layout_key = shared_key_origin_with(
+            NO_PUSH, 0, &Stage { prepared: &plain, header: None }, None, &|_| 0, None, true,
+            &|_, _| None, Some(layout), false,
+        ).unwrap();
+        assert_eq!(by_regs, Ok(layout_key));
+        assert_ne!(placed, by_regs);
+        assert_eq!(book.shared_key(&objects, NO_PUSH, &regs, &plain, None, None, None, None, true), headerless);
+    }
+
+    /// A placed vertex object's form is the one the whole-game set builds its stage in (`wholeset::Entry::of`): the start-instance slot its
+    /// specials' draw modifier names (the title's decode: bit 2 set, bit 4 clear, slot in bits 19..24), and the plain form for a modifier
+    /// that names none.
+    #[test]
+    fn a_placed_vertex_object_has_the_start_instance_form_the_whole_game_set_builds() {
+        use super::super::ebootset::{EbootProgram, EbootSet, Proof};
+        use super::super::wholeset::{BUNDLE_VERTEX, Entry, RawStage, Stage as FileStage};
+        let code = [0xBF80_0002u32, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let with_modifier = |modifier: u64| {
+            let mut object = placed_vertex_object(8);
+            object[0x98..0xa0].copy_from_slice(&modifier.to_le_bytes());
+            EbootProgram { object_at: 0x1000, code_at: 0x9000, raw: RawStage { kind: BUNDLE_VERTEX, code: code.clone(), object }, proof: Proof::Slot }
+        };
+        let base = 0x8_0000_0000;
+        for (modifier, form) in [(4 | 5 << 19, Some(5)), (0x14 | 5 << 19, None), (0, None)] {
+            let program = with_modifier(modifier);
+            let file = std::sync::Arc::new(FileStage::from_raw(&program.raw).unwrap());
+            let built = Entry::of(file).forms;
+            let placed = PlacedObjects::of_set(&EbootSet { graphics: vec![program], ..Default::default() }, base);
+            let found = placed.get(base + 0x9000).unwrap().unwrap();
+            assert_eq!(found.instance_slot, form, "modifier {modifier:#x}");
+            assert_eq!(built, vec![form], "modifier {modifier:#x}");
+        }
+    }
+
+    /// The capture takes a placed object's header from the record reader it is given (the executable's record), and a header no reader
+    /// holds is never recorded as headerless.
+    #[test]
+    fn a_saved_pair_reads_a_placed_header_from_the_given_records_and_refuses_an_unread_one() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        use super::super::wholeset::{BUNDLE_VERTEX, RawStage, Stage as FileStage};
+        // sample() has the exact blank header of a stage without an object. Use the parsed vertex
+        // record of the same program so that the saved pair can distinguish the two cases.
+        let plain = vertex(None);
+        let code = sample().vs.code.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        let object = placed_vertex_object(code.len() as u32);
+        let file = FileStage::from_raw(&RawStage { kind: BUNDLE_VERTEX, code, object }).unwrap();
+        assert_eq!(file.code_hash, plain.code_hash);
+        let record = file.view.header;
+        assert_ne!(record, absent_header(None));
+        let at = 0x8_0000_1000;
+        let mut input = SavedInput::default();
+        let made = input.add_proven_with(
+            0x40, 0, Stage { prepared: &plain, header: Some(at) }, None, &|_| 0, None, HeaderlessProof::default(),
+            &|h, lo| (h == at && lo == NGG_PGM_LO).then(|| record.clone()),
+        ).unwrap();
+        assert!(made.vs_header);
+        assert_eq!(input.programs[&made.id].vs.header, record);
+        let headerless = SavedInput::default().add_proven(0x40, 0, Stage { prepared: &plain, header: None }, None, &|_| 0, None, HeaderlessProof::default());
+        let headerless = headerless.unwrap();
+        assert!(!headerless.vs_header);
+        assert_ne!(headerless.id, made.id);
+        assert_eq!(
+            SavedInput::default().add_proven_with(0x40, 0, Stage { prepared: &plain, header: Some(at) }, None, &|_| 0, None, HeaderlessProof::default(), &|_, _| None).err(),
+            Some("header_unreadable"),
+        );
     }
 }

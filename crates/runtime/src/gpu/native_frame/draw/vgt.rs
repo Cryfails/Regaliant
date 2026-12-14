@@ -36,18 +36,32 @@ use super::super::targets::ctx;
 /// VS_STAGE_COPY_SHADER}; the engine's vertex stage is the merged NGG stage whose program is the ES program register, so a
 /// draw with a tessellation, geometry, export or copy-shader stage on, or with the hardware primitive generator off or not in
 /// passthrough, would run only the ES program and is refused.
+///
+/// The whole-game count of the stage sets the game builds (read from the game's own shader bundles with the reader of
+/// `direct/store/wholeset.rs`, test `covvgt2g_census_of_pre_raster_stages`): tessellation (LS+HS merged, then the domain program) 1 hull program and
+/// its 1 domain program, both in the game's `tesselationshadertest` folder; geometry (ES+GS under NGG) 2 programs, `geometryshadertest/gs_main` and
+/// the cube-render program `giprobediscard/gsmainscenetocuberender` of the tool shader list; GS instancing 0 programs (`VGT_GS_INSTANCE_CNT` is 0
+/// in both GS programs and in all 1273 NGG programs that carry it); mesh launch 0 programs (no program has an object stage other than vertex, pixel,
+/// compute, GS and HS); a separate LS program 0. No saved draw (113592 draws in 7 saves) turns on LS, HS, GS, DYNAMIC_HS or GS_FAST_LAUNCH.
+/// Geometry runs as a Vulkan mesh-shader workgroup (`rdna::translate::meshgs`, `draw::vgt_gs`). Tessellation runs the engine's hull pass followed by
+/// the generated vertex and control shaders and the domain program (`draw::tess`). Draws combining tessellation and geometry retain their named refusal.
 const STAGE_RULES: &[(u32, u32, &str)] = &[
+    // LS_EN (bits 1:0): 1 LS_STAGE_ON is the first half of a tessellation set (radv `radv_emit_vgt_shader_config_gfx` programs LS_STAGE_ON with HS_STAGE_ON,
+    // DYNAMIC_HS and ES_STAGE_DS for NGG tessellation); 2 CS_STAGE_ON and 3 RESERVED have no draw meaning on gfx10.3 in any source here.
     (0x0000_0003, 0, "vgt_stage_unsupported:ls_en"),
+    // HS_EN (bit 2): the hull stage of the tessellation set (1 hull program in the game).
     (0x0000_0004, 0, "vgt_stage_unsupported:hs_en"),
     // ES_EN (bits 4:3): 0 ES_STAGE_OFF and 2 ES_STAGE_REAL are the NGG stage itself (radv `radv_emit_vgt_shader_config_gfx` programs REAL for a plain NGG
     // vertex draw and radeonsi `si_state_shaders.cpp` does too; `stagedecode::VGT_STAGES_LEGACY`); 1 ES_STAGE_DS (a tessellation evaluation shader in
     // the ES slot) and the reserved 3 both have bit 3 set.
     (0x0000_0008, 0, "vgt_stage_unsupported:es_en"),
+    // GS_EN (bit 5): the geometry set (radv: ES_STAGE_REAL, GS_STAGE_ON, PRIMGEN_EN, no passthrough), 2 programs in the game, none in a saved draw.
     (0x0000_0020, 0, "vgt_stage_unsupported:gs_en"),
     // VS_EN (bits 7:6), census (`covvgt2a`, `wholeset_vgt2a_census.rs`, the whole game: 1277 distinct vertex objects of 6430 game files and the
     // executable): 0 in all 1277, so no game program or draw path uses a nonzero value. radv sets VS_EN only on the non-NGG path (VS_STAGE_DS,
     // COPY_SHADER; Mesa `radv_cmd_buffer.c` `radv_emit_vgt_shader_config`), which PRIMGEN_EN 1 already refuses; under PRIMGEN_EN 1 no driver text writes it.
     (0x0000_00C0, 0, "vgt_stage_unsupported:vs_en"),
+    // DYNAMIC_HS (bit 8): set with HS_EN for the tessellation set (radv); alone it names no stage, so it refuses on its own too.
     (0x0000_0100, 0, "vgt_stage_unsupported:dynamic_hs"),
     // DISPATCH_DRAW_EN (bit 9): census 0 of 1277 game vertex objects; it is set by no driver text here (PAL's ABI mapping `gfx9AbiToPipelineRegisters.h`
     // lists the stage fields it takes from the compiler and has none for it; neither radv nor radeonsi writes it).
@@ -60,6 +74,8 @@ const STAGE_RULES: &[(u32, u32, &str)] = &[
     // ORDERED_ID_MODE (bit 14): census 0 of 1277 game vertex objects. PAL takes it from the compiler's metadata (`gfx9AbiToPipelineRegisters.h`); same
     // reasoning as VS_WAVE_ID_EN.
     (0x0000_4000, 0, "vgt_stage_unsupported:ordered_id_mode"),
+    // GS_FAST_LAUNCH (bits 20:19): 1 is radv's gfx10.3 mesh launch (`radv_emit_vgt_shader_config_gfx6`) and 2 its gfx11 value; 3 has no source. The game has
+    // 0 mesh-launch programs (no program carries a mesh object stage), so the field refuses at every nonzero value with that count.
     (0x0018_0000, 0, "vgt_stage_unsupported:gs_fast_launch"),
     // NGG_WAVE_ID_EN (bit 24): census 0 of 1277 game vertex objects. radeonsi sets it only for stream-out or the mesh scratch ring (`si_state_shaders.cpp`),
     // PAL from the compiler's metadata; same reasoning as VS_WAVE_ID_EN.
@@ -156,11 +172,23 @@ mod predicate {
 }
 
 /// Whether the draw's registers describe what the engine draws (its refusal name when not). Pure, allocation-free.
-pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
-    if predicate::changed(ctx(regs, 0x28B54), STAGE_MASK, STAGE_OK) != 0 {
-        return Err(stage_name(ctx(regs, 0x28B54)));
+///
+/// Returns the stage set the draw runs: `Vertex` on the fast path (one compare of the stage word, as before), `Geometry` for the word of an NGG geometry
+/// shader (`StageSet::Geometry`, round covvgt3g). Every other set keeps the refusal name it had.
+pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<StageSet, &'static str> {
+    let word = ctx(regs, 0x28B54);
+    let mut set = StageSet::Vertex;
+    if predicate::changed(word, STAGE_MASK, STAGE_OK) != 0 {
+        match stage_set(word) {
+            Ok(StageSet::Geometry) => set = StageSet::Geometry,
+            _ => return Err(refused_stage(word)),
+        }
     }
-    if let Some(class) = out_prim_class(regs.get(Space::Uc, 0x242) & 0x3F) {
+    if set == StageSet::Geometry {
+        // The geometry shader sets its own output class (stream 0; the other streams are zero by VGT_STRMOUT_CONFIG): the class of the draw's
+        // input primitive is not asked (`vgt_gs::out_prim`).
+        super::vgt_gs::out_prim(ctx(regs, 0x28A6C))?;
+    } else if let Some(class) = out_prim_class(regs.get(Space::Uc, 0x242) & 0x3F) {
         if !predicate::output_primitive(ctx(regs, 0x28A6C), class) {
             return Err(OUT_PRIM_DIFFERS);
         }
@@ -181,7 +209,123 @@ pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
     if left != 0 {
         return Err(state_name(regs, unsupported_restart != 0));
     }
-    Ok(())
+    Ok(set)
+}
+
+/// The pre-raster stage set a `VGT_SHADER_STAGES_EN` word describes, by the words AMD's own Vulkan driver programs for each set on gfx10.3 with
+/// NGG (Mesa radv `radv_emit_vgt_shader_config_gfx6`: tessellation = LS_STAGE_ON, HS_EN, DYNAMIC_HS, and ES_STAGE_DS; geometry = ES_STAGE_REAL and
+/// GS_EN; tessellation with geometry = both; every NGG set also PRIMGEN_EN, and PRIMGEN_PASSTHRU_EN only for a draw whose primitives the hardware
+/// passes through, so never with a geometry stage). The game builds these sets in the counts of `STAGE_RULES`; the pre-raster routes of the
+/// tessellation and geometry sets are selected by the native draw route.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::gpu::native_frame) enum StageSet {
+    /// The merged NGG vertex stage in passthrough: the form every saved draw has.
+    Vertex,
+    /// ES_STAGE_REAL with GS_EN (radv, NGG geometry shader).
+    Geometry,
+    /// LS_STAGE_ON, HS_EN, DYNAMIC_HS and ES_STAGE_DS (radv, NGG tessellation), with or without passthrough.
+    Tess,
+    /// Tessellation followed by a geometry stage.
+    TessGeometry,
+}
+
+/// The `VGT_SHADER_STAGES_EN` bits that choose the set: LS_EN, HS_EN, ES_EN, GS_EN, DYNAMIC_HS and PRIMGEN_PASSTHRU_EN. Every other bit must satisfy
+/// `STAGE_RULES` in every set (so the fields of the other rules, the wave and ordering fields and the reserved bits keep their refusals).
+const SET_FIELDS: u32 = 0x0000_0003 | 0x0000_0004 | 0x0000_0018 | 0x0000_0020 | 0x0000_0100 | 0x0200_0000;
+
+/// The set `word` names, or the refusal name of its first failing rule. Fast path: the one compare of `gate` gives `Vertex`; the rest runs for a
+/// draw that is refused anyway.
+pub(in crate::gpu::native_frame) fn stage_set(word: u32) -> Result<StageSet, &'static str> {
+    if predicate::changed(word, STAGE_MASK, STAGE_OK) == 0 {
+        return Ok(StageSet::Vertex);
+    }
+    let field = |mask: u32| (word & mask) >> mask.trailing_zeros();
+    // Everything outside the set fields as the rules want it; PRIMGEN_PASSTHRU_NO_MSG (bit 26) only with PRIMGEN_PASSTHRU_EN (the same rule as above).
+    let others_ok = predicate::changed(word & !SET_FIELDS | STAGE_OK & SET_FIELDS, STAGE_MASK, STAGE_OK) == 0;
+    let no_msg_without_passthru = word & 1 << 26 != 0 && word & 1 << 25 == 0;
+    if !others_ok || no_msg_without_passthru {
+        return Err(stage_name(word));
+    }
+    match (field(0x3), field(0x4), field(0x18), field(0x20), field(0x100), field(1 << 25)) {
+        (0, 0, 2, 1, 0, 0) => Ok(StageSet::Geometry),
+        (1, 1, 1, 0, 1, _) => Ok(StageSet::Tess),
+        (1, 1, 1, 1, 1, 0) => Ok(StageSet::TessGeometry),
+        _ => Err(stage_name(word)),
+    }
+}
+
+/// Keep the first failing stage rule's name when a draw route refuses the stage combination.
+#[cold]
+fn refused_stage(word: u32) -> &'static str {
+    match stage_set(word) {
+        Ok(StageSet::Vertex | StageSet::Geometry | StageSet::Tess | StageSet::TessGeometry) => stage_name(word),
+        Err(name) => name,
+    }
+}
+
+/// `VGT_PRIMITIVE_TYPE` 9 `DI_PT_PATCH` (`gfx103.json` `VGT_DI_PRIM_TYPE`): the only primitive type of a tessellation draw (Mesa radv programs the
+/// patch size in `VGT_LS_HS_CONFIG.HS_NUM_INPUT_CP` with it, `radv_emit_ls_hs_config`).
+pub const TESS_NOT_PATCH: &str = "tess_primitive_not_patch";
+/// A tessellation draw with primitive restart on: no text gives a restart index a meaning in a patch list (Vulkan makes primitive restart for
+/// a patch list a feature of its own, `primitiveTopologyPatchListRestart` of VK_EXT_primitive_topology_list_restart, which the engine does not enable).
+pub const TESS_PATCH_RESTART: &str = "tess_patch_restart";
+
+/// The registers a tessellation set takes as the fields of its form (`tess_form::TessForm`), so they leave `ZERO_CTX` in that set only:
+/// `VGT_HOS_MAX_TESS_LEVEL`, `VGT_HOS_MIN_TESS_LEVEL`, `VGT_LS_HS_CONFIG`, `VGT_TF_PARAM` (the same names and bits `ZERO_CTX` holds).
+const TESS_TAKEN: [u32; 4] = [0x28A18, 0x28A1C, 0x28B58, 0x28B6C];
+
+/// The gate of a draw whose stage word names the tessellation set: the form its registers describe (`tess_form::TessForm`), or the refusal of the first
+/// register that is not what the route draws. It is the vertex gate's rules with the four registers of `TESS_TAKEN` taken instead of zero, the stage set
+/// required to be `Tess` with the hardware primitive generator in passthrough (the domain program is the NGG passthrough form), the primitive type
+/// `DI_PT_PATCH`, no primitive restart, `VGT_GS_OUT_PRIM_TYPE.OUTPRIM_TYPE` what the tessellator generates (Mesa `radv_shader_graphics.c`: POINTLIST in point
+/// mode, LINESTRIP for isolines, else TRISTRIP) and the device able to run the form (`TessDevice::check`). Pure and allocation-free; about thirty register
+/// loads, once per tessellation draw. The vertex path never calls it.
+pub(super) fn tess_gate(regs: &Regs, indexed: bool, device: &super::tess_form::TessDevice) -> Result<super::tess_form::TessForm, &'static str> {
+    use rdna::translate::tess::Output;
+    let word = ctx(regs, 0x28B54);
+    match stage_set(word)? {
+        StageSet::Tess => {}
+        _ => return Err(stage_name(word)),
+    }
+    if word & 1 << 25 == 0 {
+        return Err("vgt_stage_unsupported:primgen_passthru_off");
+    }
+    if regs.get(Space::Uc, 0x242) & 0x3F != 9 {
+        return Err(TESS_NOT_PATCH);
+    }
+    if indexed && restart_bits(regs, indexed) != 0 {
+        return Err("vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN");
+    }
+    if indexed && ctx(regs, 0x28A94) & 1 != 0 {
+        return Err(TESS_PATCH_RESTART);
+    }
+    let mut left = 0;
+    for &(a, want, _) in INDEX_IDENTITY {
+        left |= predicate::changed(ctx(regs, a), u32::MAX, want);
+    }
+    for &(a, m, _) in ZERO_CTX.iter().filter(|r| !TESS_TAKEN.contains(&r.0)) {
+        left |= predicate::changed(ctx(regs, a), m, 0);
+    }
+    for &(a, m, _) in ZERO_UC {
+        left |= predicate::changed(regs.get(Space::Uc, (a - 0x30000) / 4), m, 0);
+    }
+    if left != 0 {
+        let name = INDEX_IDENTITY.iter().find(|&&(a, want, _)| predicate::changed(ctx(regs, a), u32::MAX, want) != 0).map(|r| r.2)
+            .or_else(|| ZERO_CTX.iter().filter(|r| !TESS_TAKEN.contains(&r.0)).find(|&&(a, m, _)| predicate::changed(ctx(regs, a), m, 0) != 0).map(|r| r.2))
+            .or_else(|| ZERO_UC.iter().find(|&&(a, m, _)| predicate::changed(regs.get(Space::Uc, (a - 0x30000) / 4), m, 0) != 0).map(|r| r.2));
+        return Err(name.unwrap_or("vgt_state_unproven"));
+    }
+    let form = super::tess_form::TessForm::of(regs)?;
+    let want = match form.modes.output {
+        Output::Points => 0,
+        Output::Lines => 1,
+        Output::TrianglesCw | Output::TrianglesCcw => 2,
+    };
+    if predicate::changed(ctx(regs, 0x28A6C), 0x3F, want) != 0 {
+        return Err(OUT_PRIM_DIFFERS);
+    }
+    device.check(&form)?;
+    Ok(form)
 }
 
 #[inline]
@@ -201,10 +345,22 @@ pub(super) fn observe(regs: &Regs, indexed: bool, evidence: &mut super::allwhy::
             evidence.failure(name);
         }
     };
+    // A geometry word (`StageSet::Geometry`) is drawn: the two rules it differs in (GS_EN on, PRIMGEN_PASSTHRU_EN off) are not failures of it, and
+    // its output class is its own (`vgt_gs::out_prim`), not the input primitive's.
+    let geometry = regs.proven_addr(0x28b54) && matches!(stage_set(ctx(regs, 0x28b54)), Ok(StageSet::Geometry));
     for &(mask, want, name) in STAGE_RULES {
+        if geometry && (name == "vgt_stage_unsupported:gs_en" || name == "vgt_stage_unsupported:primgen_passthru_off") {
+            continue;
+        }
         check(0x28b54, name, &|word| word & mask != want);
     }
-    if regs.proven_addr(0x30908) {
+    if geometry {
+        if !regs.proven_addr(0x28a6c) {
+            evidence.unevaluated(super::vgt_gs::OUT_PRIM_RECT);
+        } else if let Err(name) = super::vgt_gs::out_prim(ctx(regs, 0x28a6c)) {
+            evidence.failure(name);
+        }
+    } else if regs.proven_addr(0x30908) {
         if let Some(class) = out_prim_class(regs.get(Space::Uc, 0x242) & 0x3f) {
             check(0x28a6c, OUT_PRIM_DIFFERS, &|word| !predicate::output_primitive(word, class));
         }
@@ -476,7 +632,7 @@ pub(in crate::gpu::native_frame) fn what_if_vgt_witnesses(record: &mut dyn FnMut
         what_if(at, regs, true, Some(word), &mut scope);
         record(&scope);
     };
-    assert_eq!(gate(&regs, true), Ok(()));
+    assert_eq!(gate(&regs, true), Ok(StageSet::Vertex));
     assert_eq!(initiator(0, 0), Ok(()));
     evaluate(&regs, 0, record);
     for &(mask, reason) in INITIATOR_FIELDS.iter().filter(|field| field.0 != NOT_EOP) {
@@ -516,12 +672,19 @@ const ZERO_CTX: &[(u32, u32, &str)] = &[
     (0x28A18, 0xFFFFFFFF, "vgt_state_unproven:VGT_HOS_MAX_TESS_LEVEL"),
     (0x28A1C, 0xFFFFFFFF, "vgt_state_unproven:VGT_HOS_MIN_TESS_LEVEL"),
     (0x28A40, 0x007FFFFF, "vgt_state_unproven:VGT_GS_MODE"),
-    // OUTPRIM_TYPE (bits 5:0, clear value TRISTRIP) is handled by out_prim_class. Every other bit is zero only: OUTPRIM_TYPE_1 to _3 and
-    // UNIQUE_TYPE_PER_STREAM are the per-stream types of a geometry stage (none runs, `STAGE_RULES`), and bits 6, 7, 14, 15 and 28 to 30 have no field.
-    (0x28A6C, 0xFFFF_FFC0, "vgt_state_unproven:VGT_GS_OUT_PRIM_TYPE"),
+    // OUTPRIM_TYPE (bits 5:0, clear value TRISTRIP) is handled by out_prim_class. OUTPRIM_TYPE_1 to _3 (bits 13:8, 21:16, 27:22) and UNIQUE_TYPE_PER_STREAM
+    // (bit 31) are the output types of streams 1 to 3 (PAL `pal-gfx9AbiToPipelineRegisters.h` fills them from the per-stream metadata; AMD
+    // `gc_10_3_0_sh_mask.h` names the fields). A stream's type is read only when that stream is rasterized or written out, and every draw the engine
+    // makes needs `VGT_STRMOUT_CONFIG` = 0 (`drawstate::assembly`, refusal `streamout_unsupported`): STREAMOUT_0..3_EN, RAST_STREAM and
+    // USE_RAST_STREAM_MASK are then all 0, so only stream 0 (OUTPRIM_TYPE) reaches the rasterizer and the other four fields take every value
+    // and change nothing. Best evidence (owner G391): radv, a conformant gfx10.3 driver with geometry streams, programs only OUTPRIM_TYPE
+    // (`radv_cmd_buffer.c`) and never the per-stream fields. Bits 6, 7, 14, 15 and 28 to 30 have no field in any source: zero only.
+    (0x28A6C, 0x7000_C0C0, "vgt_state_unproven:VGT_GS_OUT_PRIM_TYPE"),
     (0x28A84, 0x00000007, "vgt_state_unproven:VGT_PRIMITIVEID_EN"),
     (0x28A8C, 0xFFFFFFFF, "vgt_state_unproven:VGT_PRIMITIVEID_RESET"),
-    (0x28A98, 0x0000005A, "vgt_state_unproven:VGT_DRAW_PAYLOAD_CNTL"),
+    // Bit 6 (EN_VRS_RATE) is not a Zero field since covdbz4: it enables `GE_VRS_RATE`, the draw's own shading rate (`shading_rate.rs`), and every
+    // value of it is drawn (1x1 with the enable clear, the register's rate with it set).
+    (0x28A98, 0x0000001A, "vgt_state_unproven:VGT_DRAW_PAYLOAD_CNTL"),
     (0x28AA0, 0xFFFFFFFF, "vgt_state_unproven:VGT_INSTANCE_STEP_RATE"),
     (0x28AA4, 0xFFFFFFFF, "vgt_state_unproven:VGT_INSTANCE_STEP_RATE"),
     (0x28AB8, 0x00000001, "vgt_state_unproven:VGT_VTX_CNT_EN"),
@@ -544,6 +707,8 @@ const ZERO_CTX: &[(u32, u32, &str)] = &[
     (0x28B6C, 0x039FFFFF, "vgt_state_unproven:VGT_TF_PARAM"),
     (0x28B74, 0xFFFFFFFF, "vgt_state_unproven:VGT_DISPATCH_DRAW_INDEX"),
     // VGT_GS_INSTANCE_CNT (ENABLE, CNT, EN_MAX_VERT_OUT_PER_GS_INSTANCE: GS instancing, which needs the geometry stage): every bit, the undefined ones too.
+    // GS instancing is used by 0 of the game's 2 GS programs and 0 of its 1273 NGG programs that carry the register (the value is the program's own
+    // context pair; radv takes it from the shader, `shader->regs.vgt_gs_instance_cnt`), so the instancing route has nothing to draw and the field stays zero only.
     (0x28B90, 0xFFFF_FFFF, "vgt_state_unproven:VGT_GS_INSTANCE_CNT"),
     (0x28B98, 0x0000FFFF, "vgt_state_unproven:VGT_STRMOUT_BUFFER_CONFIG"),
 ];
@@ -665,8 +830,9 @@ mod tests {
         (u32::MAX >> (31 - (hi - lo))) << lo
     }
 
+    /// The vertex-set gate (every test but the geometry ones draws the vertex set): a draw that passes passes as `Vertex`.
     fn gate(r: &Regs) -> Result<(), &'static str> {
-        super::gate(r, false)
+        super::gate(r, false).map(|set| assert_eq!(set, StageSet::Vertex))
     }
 
     fn zero_name_of(space: Space, a: u32) -> &'static str {
@@ -753,7 +919,7 @@ mod tests {
                         let mut r = saved();
                         for indexed in [false, true] {
                             put(&mut r, space, a, want);
-                            assert_eq!(super::gate(&r, indexed), Ok(()), "{row}");
+                            assert_eq!(super::gate(&r, indexed).map(|_| ()), Ok(()), "{row}");
                             for v in (0..32).map(|bit| want ^ (1 << bit)).chain([!want, 0x10]) {
                                 put(&mut r, space, a, v);
                                 assert_eq!(super::gate(&r, indexed), Err(name), "{row} value {v:#x}");
@@ -924,7 +1090,7 @@ mod tests {
         set(&mut cleared, 0x28B54, stages | 1 << 25);
         cleared.set(Space::Uc, 0x242, 4);
         assert_eq!(gate(&cleared), Ok(()));
-        assert_eq!(super::gate(&cleared, true), Ok(()));
+        assert_eq!(super::gate(&cleared, true).map(|_| ()), Ok(()));
     }
 
     #[test]
@@ -992,11 +1158,17 @@ mod tests {
 
     #[test]
     fn gs_out_prim_reserved_bits_refuse_and_rect_needs_the_rect_class() {
-        // Rows ctx-733 to 737: OUTPRIM_TYPE is the class of the draw's primitive; every other bit is zero only, the undefined ones too.
-        for bit in (6..8).chain(14..16).chain(28..31).chain(8..14).chain(16..28).chain([31]) {
+        // Rows ctx-733 to 737: OUTPRIM_TYPE is the class of the draw's primitive; the bits no source defines (6, 7, 14, 15, 28 to 30) are zero only.
+        for bit in (6..8).chain(14..16).chain(28..31) {
             let mut r = saved();
             set(&mut r, 0x28A6C, 2 | 1 << bit);
             assert_eq!(gate(&r), Err("vgt_state_unproven:VGT_GS_OUT_PRIM_TYPE"), "bit {bit}");
+        }
+        // The per-stream fields (8 to 13, 16 to 27, 31) pass beside the saved class (their own test: `per_stream_output_types_...`).
+        for bit in (8..14).chain(16..28).chain([31]) {
+            let mut r = saved();
+            set(&mut r, 0x28A6C, 2 | 1 << bit);
+            assert_eq!(gate(&r), Ok(()), "bit {bit}");
         }
         // The rectangle types have a class of their own (PAL VGT_GS_OUTPRIM_TYPE: RECT_2D 3 for type 7, RECTLIST 4 for type 17).
         for (prim, class) in [(7u32, 3u32), (17, 4)] {
@@ -1019,6 +1191,219 @@ mod tests {
     }
 
     #[test]
+    fn per_stream_output_types_are_taken_while_no_stream_is_written_or_rasterized_from_them() {
+        // Rows COVVGT-0003 to 0006 (ctx-734 to 737): OUTPRIM_TYPE_1 [13:8], _2 [21:16], _3 [27:22] and UNIQUE_TYPE_PER_STREAM [31] take every value
+        // (the 6-bit fields at 0, 1, 2, 3 and 63) while only stream 0 can reach the rasterizer: every draw is made under VGT_STRMOUT_CONFIG = 0.
+        use super::super::super::drawstate::{assembly, refusal};
+        for (lo, bits) in [(8u32, 6u32), (16, 6), (22, 6), (31, 1)] {
+            let top = (1u32 << bits) - 1;
+            for v in [0, 1, 2, 3, top].into_iter().filter(|&v| v <= top) {
+                for class in [2u32, 3] {
+                    let mut r = saved();
+                    r.set(Space::Uc, 0x242, if class == 2 { 4 } else { 7 });
+                    set(&mut r, 0x28A6C, class | v << lo);
+                    assert_eq!(gate(&r), Ok(()), "field at {lo} = {v} class {class}");
+                    // A wrong stream-0 class still gives its own name.
+                    set(&mut r, 0x28A6C, (class ^ 1) | v << lo);
+                    assert_eq!(gate(&r), Err(OUT_PRIM_DIFFERS), "field at {lo} = {v} wrong class");
+                }
+            }
+        }
+        // All four per-stream fields at their all-ones value together, and the saved word (2) alone.
+        let mut all = saved();
+        set(&mut all, 0x28A6C, 2 | 0x3F << 8 | 0x3F << 16 | 0x3F << 22 | 1 << 31);
+        assert_eq!(gate(&all), Ok(()));
+        assert_eq!(gate(&saved()), Ok(()));
+        // The registers that would make a stream matter stay refused by the draw state, whatever the types hold: STREAMOUT_1_EN (bit 1), RAST_STREAM = 1
+        // (bits 6:4), RAST_STREAM_MASK (bits 11:8) and USE_RAST_STREAM_MASK (bit 31).
+        for strmout in [1u32 << 1, 1 << 4, 1 << 8, 1 << 31, 0xF] {
+            assert_eq!(assembly(0, 0, 0, strmout, 0xFFFF, false), Err(refusal::STREAMOUT), "VGT_STRMOUT_CONFIG {strmout:#x}");
+        }
+        assert_eq!(assembly(0, 0, 0, 0, 0xFFFF, false), Ok(()));
+    }
+
+    #[test]
+    fn stage_sets_are_named_and_refused_until_their_route_lands() {
+        // Rows COVVGT-0007, 0008, 0010, 0012 and 0017: the sets of radv `radv_emit_vgt_shader_config_gfx6`, built from the field values.
+        let (ls_on, hs_on, dyn_hs, es_ds, es_real, gs_on, primgen, passthru) = (1u32, 1u32 << 2, 1u32 << 8, 1u32 << 3, 2u32 << 3, 1u32 << 5, 1u32 << 13, 1u32 << 25);
+        let tess = ls_on | hs_on | dyn_hs | es_ds | primgen;
+        let sets = [
+            (0x0200_2000u32, StageSet::Vertex),
+            (primgen | es_real | passthru, StageSet::Vertex),
+            (primgen | es_real | gs_on, StageSet::Geometry),
+            (tess, StageSet::Tess),
+            (tess | passthru, StageSet::Tess),
+            (tess | gs_on, StageSet::TessGeometry),
+        ];
+        for (word, want) in sets {
+            assert_eq!(stage_set(word), Ok(want), "{word:#x}");
+            let mut r = saved();
+            set(&mut r, 0x28B54, word);
+            match want {
+                StageSet::Vertex | StageSet::Geometry => assert_eq!(super::gate(&r, false), Ok(want), "{word:#x}"),
+                _ => {
+                    // Same refusal as before the sets were named (the first failing rule of the word).
+                    assert_eq!(gate(&r), Err(stage_name(word)), "{word:#x}");
+                    assert!(gate(&r).unwrap_err().starts_with("vgt_stage_unsupported:"), "{word:#x}");
+                }
+            }
+        }
+        assert_eq!(stage_name(primgen | es_real | gs_on), "vgt_stage_unsupported:gs_en");
+        assert_eq!(stage_name(tess), "vgt_stage_unsupported:ls_en");
+        // Sets with a field the engine owns elsewhere or a bit no source defines are not sets: they keep the name of the first failing rule.
+        for (word, name) in [
+            (tess | 1 << 6, "vgt_stage_unsupported:ls_en"),
+            (primgen | es_real | gs_on | 1 << 14, "vgt_stage_unsupported:gs_en"),
+            (primgen | es_real | gs_on | 1 << 27, "vgt_stage_unsupported:gs_en"),
+            (primgen | es_real | gs_on | 1 << 26, "vgt_stage_unsupported:gs_en"),
+            (tess | gs_on | passthru, "vgt_stage_unsupported:ls_en"),
+            (primgen | es_ds | ls_on | hs_on, "vgt_stage_unsupported:ls_en"),
+        ] {
+            assert!(matches!(stage_set(word), Err(n) if n == name), "{word:#x}");
+            let mut r = saved();
+            set(&mut r, 0x28B54, word);
+            assert_eq!(gate(&r), Err(name), "{word:#x}");
+        }
+        // Every LS_EN, GS_FAST_LAUNCH value, and DYNAMIC_HS or HS_EN alone, keeps its name beside the saved word.
+        for v in 1..4u32 {
+            let mut r = saved();
+            set(&mut r, 0x28B54, 0x0200_2000 | v);
+            assert_eq!(gate(&r), Err("vgt_stage_unsupported:ls_en"), "LS_EN {v}");
+            assert!(stage_set(0x0200_2000 | v).is_err());
+            let mut r = saved();
+            set(&mut r, 0x28B54, 0x0200_2000 | v << 19);
+            assert_eq!(gate(&r), Err("vgt_stage_unsupported:gs_fast_launch"), "GS_FAST_LAUNCH {v}");
+        }
+        for (bit, name) in [(2u32, "hs_en"), (8, "dynamic_hs")] {
+            let mut r = saved();
+            set(&mut r, 0x28B54, 0x0200_2000 | 1 << bit);
+            assert_eq!(gate(&r), Err(match name { "hs_en" => "vgt_stage_unsupported:hs_en", _ => "vgt_stage_unsupported:dynamic_hs" }));
+            assert!(stage_set(0x0200_2000 | 1 << bit).is_err());
+        }
+    }
+
+    /// The registers of a tessellation draw: the saved ones with the game's hull program's values (`hs_main`: TF_PARAM 0x40069, LS_HS_CONFIG 0xC355, tess
+    /// levels 1 to 64; no ring register: the rings are the engine's), the stage word of the set with passthrough, a patch list and OUTPRIM_TYPE TRISTRIP.
+    fn tess_draw() -> Regs {
+        let mut r = saved();
+        for (a, v) in [(0x28B54, 0x0200_2000 | 1 | 1 << 2 | 1 << 3 | 1 << 8), (0x28B6C, 0x40069), (0x28B58, 0xC355), (0x28A18, 64f32.to_bits()), (0x28A1C, 1f32.to_bits()), (0x28A6C, 2)] {
+            set(&mut r, a, v);
+        }
+        r.set(Space::Uc, 0x242, 9);
+        r
+    }
+
+    fn device() -> super::super::tess_form::TessDevice {
+        super::super::tess_form::TessDevice { tessellation_shader: true, max_tessellation_generation_level: 64, max_tessellation_patch_size: 32 }
+    }
+
+    /// A vertex-only draw changes nothing: its route is the vertex form with or without a tessellation device, and records no chunk, no barrier, no
+    /// upload and no hull pass (`tess::Recorded::default()`); every other refusal keeps its name; the tessellation set is the route only when the caller
+    /// turned the route on.
+    #[test]
+    fn vertex_only_draw_records_what_it_did() {
+        use super::super::tess::{route, Recorded, Route};
+        let dev = device();
+        assert_eq!(route(&saved(), false, None), Ok(Route::Vertex));
+        assert_eq!(route(&saved(), false, Some(&dev)), Ok(Route::Vertex));
+        assert_eq!(Recorded::default(), Recorded { chunks: 0, barriers: 0, uploads: 0 });
+        // The tessellation set: the vertex gate's name with no device; the form with one.
+        assert_eq!(route(&tess_draw(), false, None), Err("vgt_stage_unsupported:ls_en"));
+        assert!(matches!(route(&tess_draw(), false, Some(&dev)), Ok(Route::Tess(_))));
+        // A refusal that is not the tessellation set keeps its name with a device too (a changed stage word of the vertex form, an indexed restart).
+        let mut other = saved();
+        set(&mut other, 0x28B54, 0x0200_2000 | 1 << 5);
+        assert_eq!(route(&other, false, Some(&dev)), route(&other, false, None));
+        assert!(route(&other, false, None).is_err());
+    }
+
+    /// Rows COVVGT-0007 (LS_EN), 0008 (HS_EN), 0012 (DYNAMIC_HS) and the registers the set takes (VGT_HOS_MAX_TESS_LEVEL, VGT_HOS_MIN_TESS_LEVEL,
+    /// VGT_LS_HS_CONFIG, VGT_TF_PARAM): the tessellation set's own gate gives its form, and every other word keeps its name.
+    #[test]
+    fn tess_set_gates_to_its_form_and_every_other_word_keeps_its_name() {
+        let form = tess_gate(&tess_draw(), false, &device()).expect("the game's hull program's registers are a tessellation draw");
+        assert_eq!((form.config.patches, form.config.input_cp, form.config.output_cp), (85, 3, 3));
+        // The vertex gate refuses the same registers under the name it always gave (the first failing rule of the stage word).
+        assert_eq!(gate(&tess_draw()), Err("vgt_stage_unsupported:ls_en"));
+        // The vertex form is no tessellation draw, and the saved word still gates as the vertex form.
+        assert_eq!(tess_gate(&saved(), false, &device()), Err(stage_name(0x0200_2000)));
+        assert_eq!(gate(&saved()), Ok(()));
+        // Every LS_EN, HS_EN, ES_EN, GS_EN, DYNAMIC_HS and PRIMGEN_PASSTHRU_EN value: exactly one combination is the tessellation set with passthrough.
+        for ls in 0..4u32 {
+            for hs in 0..2u32 {
+                for es in 0..4u32 {
+                    for gs in 0..2u32 {
+                        for dyn_hs in 0..2u32 {
+                            for passthru in 0..2u32 {
+                                let word = 0x0000_2000 | ls | hs << 2 | es << 3 | gs << 5 | dyn_hs << 8 | passthru << 25;
+                                let mut r = tess_draw();
+                                set(&mut r, 0x28B54, word);
+                                let got = tess_gate(&r, false, &device());
+                                let is_set = (ls, hs, es, gs, dyn_hs, passthru) == (1, 1, 1, 0, 1, 1);
+                                assert_eq!(got.is_ok(), is_set, "{word:#x}: {got:?}");
+                                if !is_set {
+                                    let name = got.unwrap_err();
+                                    // Names the stage rules give, the passthrough rule of this set, or the vertex set's (a vertex word is not a tessellation draw).
+                                    assert!(name.starts_with("vgt_stage_unsupported"), "{word:#x}: {name}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The other wave sizes and bits of the word: HS_W32_EN is read (a form field), GS_W32_EN and VS_W32_EN are not rules.
+        let mut r = tess_draw();
+        let with_w32 = ctx(&r, 0x28B54) | 1 << 21;
+        set(&mut r, 0x28B54, with_w32);
+        assert!(tess_gate(&r, false, &device()).unwrap().hull_wave32);
+        // The registers the set takes are no longer zero-only there, and every other register of the zero list still is.
+        for (a, name) in [(0x28A14, "vgt_state_unproven:VGT_HOS_CNTL"), (0x28A40, "vgt_state_unproven:VGT_GS_MODE"), (0x28B90, "vgt_state_unproven:VGT_GS_INSTANCE_CNT"), (0x28B98, "vgt_state_unproven:VGT_STRMOUT_BUFFER_CONFIG")] {
+            let mut r = tess_draw();
+            set(&mut r, a, 1);
+            assert_eq!(tess_gate(&r, false, &device()), Err(name));
+        }
+        for (a, name) in [(0x28400u32, "vgt_state_unproven:VGT_MAX_VTX_INDX")] {
+            let mut r = tess_draw();
+            set(&mut r, a, 7);
+            assert_eq!(tess_gate(&r, false, &device()), Err(name));
+        }
+        // A tessellation draw with another primitive type, or restart on an indexed draw, or an output class that is not what the tessellator makes.
+        let mut r = tess_draw();
+        r.set(Space::Uc, 0x242, 4);
+        assert_eq!(tess_gate(&r, false, &device()), Err(TESS_NOT_PATCH));
+        let mut r = tess_draw();
+        set(&mut r, 0x28A94, 1);
+        assert_eq!(tess_gate(&r, true, &device()), Err(TESS_PATCH_RESTART));
+        assert!(tess_gate(&r, false, &device()).is_ok(), "a draw that is not indexed compares no index");
+        set(&mut r, 0x28A94, 4);
+        assert_eq!(tess_gate(&r, true, &device()), Err("vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN"));
+        for (out, name) in [(0u32, Err(OUT_PRIM_DIFFERS)), (1, Err(OUT_PRIM_DIFFERS)), (3, Err(OUT_PRIM_DIFFERS)), (2, Ok(()))] {
+            let mut r = tess_draw();
+            set(&mut r, 0x28A6C, out);
+            assert_eq!(tess_gate(&r, false, &device()).map(|_| ()), name, "OUTPRIM_TYPE {out}");
+        }
+        // Point mode wants POINTLIST, isolines LINESTRIP (TF_PARAM: TYPE 0 with TOPOLOGY 1, or TOPOLOGY 0 with any type).
+        let mut r = tess_draw();
+        set(&mut r, 0x28B6C, 0x40069 & !(7 << 5));
+        assert_eq!(tess_gate(&r, false, &device()), Err(OUT_PRIM_DIFFERS));
+        set(&mut r, 0x28A6C, 0);
+        assert!(tess_gate(&r, false, &device()).is_ok());
+        let mut r = tess_draw();
+        set(&mut r, 0x28B6C, 0x40069 & !(3 | 7 << 5) | 1 << 5);
+        set(&mut r, 0x28A6C, 1);
+        assert!(tess_gate(&r, false, &device()).is_ok());
+        // The device: no tessellation shader, a level over its maximum, a patch size over it.
+        for (dev, name) in [
+            (super::super::tess_form::TessDevice { tessellation_shader: false, ..device() }, super::super::tess_form::STAGE_NOT_OFFERED),
+            (super::super::tess_form::TessDevice { max_tessellation_generation_level: 32, ..device() }, super::super::tess_form::LEVEL_OVER_DEVICE),
+            (super::super::tess_form::TessDevice { max_tessellation_patch_size: 2, ..device() }, super::super::tess_form::PATCH_OVER_DEVICE),
+        ] {
+            assert_eq!(tess_gate(&tess_draw(), false, &dev), Err(name));
+        }
+    }
+
+    #[test]
     fn stereo_viewport_and_slice_change_nothing_while_the_payload_is_off() {
         // Rows sh-652 to 654: RT_SLICE (2:0) and VIEWPORT (6:3) take every value with EN_STEREO clear and the draw payload enables off.
         for v in 0..8u32 {
@@ -1035,12 +1420,20 @@ mod tests {
             assert_eq!(gate(&r), Err("vgt_state_unproven:GE_STEREO_CNTL"), "bit {bit}");
         }
         // The payload enables that would bring the two values to a draw stay refused (VGT_DRAW_PAYLOAD_CNTL EN_REG_RT_INDEX and EN_DRAW_VP).
-        for bit in [1, 3, 4, 6] {
+        for bit in [1, 3, 4] {
             let mut r = saved();
             r.set(Space::Uc, (0x3097C - 0x30000) / 4, 5 | 3 << 3);
             set(&mut r, 0x28A98, 1 << bit);
             assert_eq!(gate(&r), Err("vgt_state_unproven:VGT_DRAW_PAYLOAD_CNTL"), "payload bit {bit}");
         }
+        // Bit 6 (EN_VRS_RATE) is not a payload value of the two: it enables the draw's own GE_VRS_RATE (`shading_rate.rs`, ctx-764 Acts), so this gate
+        // takes it, with or without the stereo values set, and the refused bits above still refuse beside it.
+        let mut r = saved();
+        r.set(Space::Uc, (0x3097C - 0x30000) / 4, 5 | 3 << 3);
+        set(&mut r, 0x28A98, 1 << 6);
+        assert_eq!(gate(&r), Ok(()), "EN_VRS_RATE alone is another rule's field");
+        set(&mut r, 0x28A98, 1 << 6 | 1 << 4);
+        assert_eq!(gate(&r), Err("vgt_state_unproven:VGT_DRAW_PAYLOAD_CNTL"), "EN_VRS_RATE does not admit EN_DRAW_VP");
     }
 
     #[test]
@@ -1066,8 +1459,8 @@ mod tests {
             r
         };
         for v in 0..4 {
-            assert_eq!(super::gate(&at(v), true), Ok(()), "word {v}");
-            assert_eq!(super::gate(&at(v), false), Ok(()), "word {v} without an index to compare");
+            assert_eq!(super::gate(&at(v), true).map(|_| ()), Ok(()), "word {v}");
+            assert_eq!(super::gate(&at(v), false).map(|_| ()), Ok(()), "word {v} without an index to compare");
         }
         for bit in 2..32 {
             assert_eq!(super::gate(&at(1 | 1 << bit), true), Err("vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN"), "bit {bit}");
@@ -1091,6 +1484,47 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_geometry_word_takes_its_own_output_class_and_keeps_instancing_refused() {
+        // Rows COVVGT-0010 (GS_EN), 0021 to 0023 (VGT_GS_INSTANCE_CNT) and the geometry stage set: the word of an NGG geometry shader is a drawn set;
+        // its output class is OUTPRIM_TYPE itself (points, lines, triangles), the rectangle classes and the reserved values keep a name each, and
+        // GS instancing (every bit of VGT_GS_INSTANCE_CNT) is refused by its own name whatever the stage set.
+        use super::super::vgt_gs::{OUT_PRIM_RECT, OUT_PRIM_RESERVED};
+        let (es_real, gs_on, primgen) = (2u32 << 3, 1u32 << 5, 1u32 << 13);
+        let word = primgen | es_real | gs_on;
+        let mut geometry = saved();
+        set(&mut geometry, 0x28B54, word);
+        for outprim in 0u32..64 {
+            let mut r = geometry.clone();
+            set(&mut r, 0x28A6C, outprim);
+            let want = match outprim {
+                0..=2 => Ok(StageSet::Geometry),
+                3 | 4 => Err(OUT_PRIM_RECT),
+                _ => Err(OUT_PRIM_RESERVED),
+            };
+            assert_eq!(super::gate(&r, false), want, "OUTPRIM_TYPE {outprim}");
+            assert_eq!(super::gate(&r, true), want, "OUTPRIM_TYPE {outprim} indexed");
+        }
+        for bit in 0..32 {
+            let mut r = geometry.clone();
+            set(&mut r, 0x28B90, 1 << bit);
+            assert_eq!(super::gate(&r, false), Err("vgt_state_unproven:VGT_GS_INSTANCE_CNT"), "instance bit {bit}");
+            let mut v = saved();
+            set(&mut v, 0x28B90, 1 << bit);
+            assert_eq!(gate(&v), Err("vgt_state_unproven:VGT_GS_INSTANCE_CNT"), "vertex set, instance bit {bit}");
+        }
+        // The zero fields of the vertex set stay zero fields of the geometry set (a tessellation register, a stream-out register).
+        for (addr, name) in [(0x28A14u32, "vgt_state_unproven:VGT_HOS_CNTL"), (0x28B58, "vgt_state_unproven:VGT_LS_HS_CONFIG")] {
+            let mut r = geometry.clone();
+            set(&mut r, addr, 1);
+            assert_eq!(super::gate(&r, false), Err(name));
+        }
+        // The vertex set is unchanged: a vertex word with a rectangle class is not a geometry output and keeps its own rule (class of the input primitive).
+        assert_eq!(super::gate(&saved(), false), Ok(StageSet::Vertex));
+        // The mesh route's own refusals are distinct from every vgt name.
+        assert!(!super::super::vgt_gs::INSTANCE_IDS.starts_with("vgt_"));
+    }
 }
 
 /// Every ctx and sh row of round R9 (the row id of the coverage list, the register, instances, the field's bits, what the draw does with it).
@@ -1108,10 +1542,10 @@ const ROWS: &[(&str, Space, u32, u32, u32, u32, u32, Class)] = &[
     ("ctx-696", Space::Ctx, 0x28A44, 1, 0x0, 11, 21, Class::Any),
     ("ctx-697", Space::Ctx, 0x28A44, 1, 0x0, 22, 31, Class::Any),
     ("ctx-733", Space::Ctx, 0x28A6C, 1, 0x0, 0, 5, Class::OutPrim),
-    ("ctx-734", Space::Ctx, 0x28A6C, 1, 0x0, 8, 13, Class::Zero),
-    ("ctx-735", Space::Ctx, 0x28A6C, 1, 0x0, 16, 21, Class::Zero),
-    ("ctx-736", Space::Ctx, 0x28A6C, 1, 0x0, 22, 27, Class::Zero),
-    ("ctx-737", Space::Ctx, 0x28A6C, 1, 0x0, 31, 31, Class::Zero),
+    ("ctx-734", Space::Ctx, 0x28A6C, 1, 0x0, 8, 13, Class::Any),
+    ("ctx-735", Space::Ctx, 0x28A6C, 1, 0x0, 16, 21, Class::Any),
+    ("ctx-736", Space::Ctx, 0x28A6C, 1, 0x0, 22, 27, Class::Any),
+    ("ctx-737", Space::Ctx, 0x28A6C, 1, 0x0, 31, 31, Class::Any),
     ("ctx-772", Space::Ctx, 0x28AAC, 1, 0x0, 0, 14, Class::Any),
     ("ctx-804", Space::Ctx, 0x28B38, 1, 0x0, 0, 10, Class::Any),
     ("ctx-805", Space::Ctx, 0x28B4C, 1, 0x0, 0, 8, Class::Any),
@@ -1238,7 +1672,7 @@ const ROWS: &[(&str, Space, u32, u32, u32, u32, u32, Class)] = &[
     ("ctx-761", Space::Ctx, 0x28A98, 1, 0x0, 1, 1, Class::Zero),
     ("ctx-762", Space::Ctx, 0x28A98, 1, 0x0, 3, 3, Class::Zero),
     ("ctx-763", Space::Ctx, 0x28A98, 1, 0x0, 4, 4, Class::Zero),
-    ("ctx-764", Space::Ctx, 0x28A98, 1, 0x0, 6, 6, Class::Zero),
+    ("ctx-764", Space::Ctx, 0x28A98, 1, 0x0, 6, 6, Class::Acts),
     ("ctx-765", Space::Ctx, 0x28AA0, 2, 0x4, 0, 31, Class::Zero),
     ("ctx-766", Space::Ctx, 0x28AA8, 1, 0x0, 0, 15, Class::Any),
     ("ctx-767", Space::Ctx, 0x28AA8, 1, 0x0, 16, 16, Class::Any),

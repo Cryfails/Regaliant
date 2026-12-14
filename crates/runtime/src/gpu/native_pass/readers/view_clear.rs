@@ -234,7 +234,9 @@ fn clip_depth(begin: u64, end: u64) -> Result<u32, &'static str> {
     }
 }
 
-fn alternate_extent(word: u32) -> (u32, u32) {
+/// The `+0x250` extent word as `+913f10` unpacks it. The pass reader checks
+/// the bound depth owner's rendering area against it.
+pub(super) fn alternate_extent(word: u32) -> (u32, u32) {
     ((word & 0x3fff) + 1, ((word >> 16) & 0x3fff) + 1)
 }
 

@@ -26,6 +26,11 @@
 //!   only while the memory map still shows the pages read-only, and it is made again after they turn writable.
 //! * `may_cover` holds the game's decommit while a `Writable` window may cover the range (`VkImportMemoryHostPointerInfoEXT`: the
 //!   application must ensure the imported memory range remains valid and accessible for the lifetime of the imported memory object).
+//!   The memory manager's question is also its request to give the range back (`WinMap::hold_is_release`; decommit, alias view release
+//!   and their retries): the windows over the range leave the lookup at once (`retire_over`), are freed when their epoch is complete
+//!   and the retry then lets the release run, so a window nothing evicts never holds a release for ever. An import already running
+//!   when the request came is dropped as it is made; one that began after it is kept. A busy list leaves the request for the next
+//!   lookup or pass (`settle`), never a wait.
 //! * The ceilings refuse by name: the window cap (`HostWindows::cap`: `WINDOWS_MAX` or half of
 //!   `VkPhysicalDeviceLimits.maxMemoryAllocationCount`, whichever is less, counting windows dropped and not yet freed and imports in
 //!   progress: `live_import_limit`) and `VkPhysicalDeviceLimits.maxStorageBufferRange` (a storage binding longer than it is
@@ -38,6 +43,8 @@
 //!   has completed on every queue (VUID-vkDestroyBuffer-buffer-00922, VUID-vkFreeMemory-memory-00677: "All submitted commands that
 //!   refer to" the object "must have completed execution"), on a reaper thread, never after the session stopped; after frees the
 //!   game's deferred decommits are retried (`WinMap::after_free`, `mem::retry_deferred`).
+//! * A direct walk's buffer home pins its window (`HostWindows::pin_home`): a pinned window is not evicted, and once dropped (a release
+//!   request) it stays counted by `may_cover` and is not freed until the pin, kept until the walk's submission completed, is dropped.
 //!
 //! Cost per frame: a command's lookup is one list lock, one hash probe of the tile index (a short list) and one `u64` store (no
 //! `BTreeMap` walk, no atomic). Per gfx flip: one list lock, one `vkGetPhysicalDeviceMemoryProperties2` (with the budget
@@ -132,6 +139,12 @@ pub trait WinMap: Send + Sync {
     /// Windows were freed: the game's decommits that waited for them are made now (`mem::retry_deferred`). Called outside the list
     /// lock (the memory manager asks `may_cover` meanwhile).
     fn after_free(&self);
+    /// Whether a `may_cover` question is the memory manager's request to give the range back (decommit, alias view release, or a retry of
+    /// either): then the windows over it are retired by that question (`HostCore::retire_over`), so the free that lets the deferred release
+    /// run is not left to memory pressure. False (the default): the question is a probe and changes nothing.
+    fn hold_is_release(&self) -> bool {
+        false
+    }
 }
 
 /// What the windows did, for the engine's row (`live::Hooks::row`) and for tests (one set per host).
@@ -153,6 +166,10 @@ pub struct WinCounts {
     pub freed_bytes: AtomicU64,
     pub narrow_retries: AtomicU64,
     pub budget_unreported: AtomicU64,
+    /// Windows retired because the memory manager asked to give back their range (`HostCore::retire_over`; also counted in `evicted`),
+    /// and the requests that found the list busy and were settled by the next lookup or pass.
+    pub released: AtomicU64,
+    pub release_late: AtomicU64,
 }
 
 impl WinCounts {
@@ -171,6 +188,8 @@ impl WinCounts {
             freed_bytes: AtomicU64::new(0),
             narrow_retries: AtomicU64::new(0),
             budget_unreported: AtomicU64::new(0),
+            released: AtomicU64::new(0),
+            release_late: AtomicU64::new(0),
         }
     }
 }
@@ -200,6 +219,9 @@ struct Win {
     last: u64,
     /// The heaps its import was made in (`WinDevice::import_heaps`; 0 for a copy).
     heaps: u32,
+    /// The import's number (`WinState::next_import`, taken when the import was listed, before the memory map was read): a request to
+    /// give the range back that came after it (`retire_over`) retires the window, one that came before it does not.
+    id: u64,
 }
 
 /// A window that left the lookup and the run table and is not freed yet: it is still the game's memory for `may_cover`, still named
@@ -214,12 +236,16 @@ struct Dropped {
     last: u64,
     /// Handed to the reaper (listed until the free returns).
     freeing: bool,
+    /// The window's import number (`Win::id`): its identity. The driver may hand a freed raw handle out again before the reaper
+    /// forgets it, so the reaper forgets by this, never by the handle alone.
+    id: u64,
 }
 
 #[derive(Default)]
 struct WinState {
     by_start: BTreeMap<u64, Win>,
-    by_buffer: HashMap<u64, u64>,
+    /// Raw buffer handle: (start, id) of the window that holds it now (a reused handle names the newest window made with it).
+    by_buffer: HashMap<u64, (u64, u64)>,
     /// The windows by the tiles they touch (the lookup).
     tiles: TileIndex,
     /// Windows (tile or narrow cut) the driver refused, with the refusal's name and when: answered from here while held
@@ -237,14 +263,20 @@ struct WinState {
     /// Imports in progress: (id, lo, hi), the range the import is cut inside, listed before the memory map is read.
     importing: Vec<(u64, u64, u64)>,
     next_import: u64,
+    /// Requests to give a range back (lo, hi, stamp) that an import in progress listed before the stamp may still meet: its window is
+    /// retired as it is made. Kept only while such an import runs.
+    wants: Vec<(u64, u64, u64)>,
     /// How many reaps freed something (a refusal is asked again after one: the room changed).
     freed_gen: u64,
+    /// Windows a direct walk's buffer home holds (`HostWindows::pin_home`), by buffer: how many pins. A pinned window is not evicted
+    /// and, once dropped, not freed until its last pin is let go.
+    pins: HashMap<u64, u32>,
 }
 
-/// Windows handed to the reaper: (buffer, memory, size).
+/// Windows handed to the reaper: (buffer, memory, size, id).
 #[derive(Default, Debug)]
 pub struct Reap {
-    items: Vec<(vk::Buffer, vk::DeviceMemory, u64)>,
+    items: Vec<(vk::Buffer, vk::DeviceMemory, u64, u64)>,
 }
 
 impl Reap {
@@ -264,6 +296,11 @@ pub struct HostCore<D: WinDevice + 'static, M: WinMap + 'static> {
     cap: usize,
     counts: &'static WinCounts,
     state: Mutex<WinState>,
+    /// Requests to give a range back that found the list busy (`may_cover` never waits for it): taken by the next lookup or pass. A leaf
+    /// lock, held for one push or one take and never across another call.
+    asked: Mutex<Vec<(u64, u64)>>,
+    /// `asked` is not empty (one load in a lookup).
+    asked_any: AtomicBool,
     /// Woken when an import in progress ends.
     cv: Condvar,
     /// The session stopped (device lost): nothing is dropped or freed any more.
@@ -315,8 +352,52 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostWindows<D, M> {
         // `VkPhysicalDeviceLimits.maxMemoryAllocationCount` is shared by everything the process allocates: windows take at most half.
         let max = dev.max_allocations() as usize;
         let cap = if max == 0 { WINDOWS_MAX } else { WINDOWS_MAX.min(max / 2).max(1) };
-        let core = HostCore { dev, map, align, cap, counts, state: Mutex::new(WinState::default()), cv: Condvar::new(), lost: AtomicBool::new(false) };
+        let core = HostCore { dev, map, align, cap, counts, state: Mutex::new(WinState::default()), asked: Mutex::new(Vec::new()), asked_any: AtomicBool::new(false), cv: Condvar::new(), lost: AtomicBool::new(false) };
         HostWindows { core: Arc::new(core), reaper: OnceLock::new() }
+    }
+
+    /// The window that holds guest [base, base + len) as a direct walk's buffer home (`direct::resident`): the window lookup itself
+    /// and pin acquisition share the list lock. The driver may reuse raw handles after a free, so keep the selected buffer and its
+    /// memory are not freed (VUID-vkDestroyBuffer-buffer-00922, VUID-vkFreeMemory-memory-00677) until the pin is dropped, also after
+    /// the window left the lookup. Returns the buffer, the range's offset in it, whether it is the game's pages in place (else a copy of
+    /// read-only pages, valid as of this lookup) and the pin. Refused by the lookup's own name, `window_home_range` for an empty or
+    /// overflowing range, `window_home_lost` after the session stopped.
+    pub fn pin_home(&self, base: u64, len: u64) -> Result<(vk::Buffer, u64, bool, HomePin<D, M>), &'static str> {
+        if len == 0 || base.checked_add(len).is_none() {
+            return Err(HOME_RANGE);
+        }
+        if self.lost.load(Ordering::Acquire) {
+            return Err(HOME_LOST);
+        }
+        let (r, class) = self.core.window_lookup::<true>(GuestRange { base, len })?;
+        Ok((r.buffer, r.offset, class == Class::Writable, HomePin { core: self.core.clone(), buffer: r.buffer }))
+    }
+}
+
+/// A range of a pinned window has no bytes or overflows.
+pub const HOME_RANGE: &str = "window_home_range";
+/// The session stopped: nothing is pinned (nothing is freed either).
+pub const HOME_LOST: &str = "window_home_lost";
+/// The window found was handed to the reaper meanwhile.
+pub const HOME_FREED: &str = "window_home_freed";
+
+/// A direct walk's hold on one window (`HostWindows::pin_home`). Kept with the walk's sealed homes until its submission completed (or
+/// dropped with them when the walk was not recorded); its drop lets the next pass free the window once dropped and its epoch complete.
+pub struct HomePin<D: WinDevice + 'static, M: WinMap + 'static> {
+    core: Arc<HostCore<D, M>>,
+    buffer: vk::Buffer,
+}
+
+impl<D: WinDevice + 'static, M: WinMap + 'static> Drop for HomePin<D, M> {
+    fn drop(&mut self) {
+        let raw = self.buffer.as_raw();
+        let mut st = self.core.state.lock();
+        if let Some(n) = st.pins.get_mut(&raw) {
+            *n -= 1;
+            if *n == 0 {
+                st.pins.remove(&raw);
+            }
+        }
     }
 }
 
@@ -355,6 +436,12 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
     #[cfg(test)]
     pub fn stamp(&self, start: u64) -> Option<u64> {
         self.state.lock().by_start.get(&start).map(|w| w.last)
+    }
+
+    /// How many pins hold the window of `buffer` (a test reads it).
+    #[cfg(test)]
+    pub fn pins(&self, buffer: vk::Buffer) -> u32 {
+        self.state.lock().pins.get(&buffer.as_raw()).copied().unwrap_or(0)
     }
 
     /// The starts of the windows kept, sorted.
@@ -452,12 +539,60 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
     /// then waits (`mem::retry_deferred` asks again after the frees), as under the old core's imports: VK_EXT_external_memory_host,
     /// VkImportMemoryHostPointerInfoEXT: "the application must ensure that the imported memory range remains valid and accessible for
     /// the lifetime of the imported memory object". A copy of read-only pages holds nothing of the game's memory: false over it.
+    ///
+    /// When the map says the question is the memory manager's request to give the range back (`WinMap::hold_is_release`), the windows
+    /// over the range are also retired here (`retire_over`): the hold ends when the dropped windows are freed, which their epoch's
+    /// completion allows, not when memory pressure happens to pick them (a window nobody evicts would hold the game's decommit, and a
+    /// view's release, for ever). No wait: the list is only tried, and a busy list leaves the request for the next lookup or pass.
     pub fn may_cover(&self, base: u64, len: u64) -> bool {
-        let Some(st) = self.state.try_lock() else { return true };
         let end = base.saturating_add(len);
-        st.importing.iter().any(|&(_, lo, hi)| base < hi && lo < end)
+        let release = self.map.hold_is_release();
+        let Some(mut st) = self.state.try_lock() else {
+            if release {
+                self.asked.lock().push((base, end));
+                self.asked_any.store(true, Ordering::Release);
+                self.counts.release_late.fetch_add(1, Ordering::Relaxed);
+            }
+            return true;
+        };
+        let covered = st.importing.iter().any(|&(_, lo, hi)| base < hi && lo < end)
             || st.by_start.range(..end).any(|(_, w)| base < w.end && w.class == Class::Writable)
-            || st.dropped.iter().any(|d| d.class == Class::Writable && base < d.end && d.start < end)
+            || st.dropped.iter().any(|d| d.class == Class::Writable && base < d.end && d.start < end);
+        if covered && release {
+            let stamp = st.next_import;
+            self.retire_over(&mut st, base, end, stamp);
+        }
+        covered
+    }
+
+    /// The game asked to give back guest [lo, hi): drops every writable window over it that was listed before `stamp` (a window of an
+    /// import that began after the request holds pages read after it: the map says what they are), and remembers the request for an
+    /// import in progress that began before `stamp`, whose window is dropped as it is made. A drop waits for the window's epoch
+    /// (`Dropped::last`): a command already recorded may still use it. A copy of read-only pages holds nothing of the game's memory.
+    fn retire_over(&self, st: &mut WinState, lo: u64, hi: u64, stamp: u64) {
+        let hit: Vec<u64> = st.by_start.range(..hi).filter(|(_, w)| lo < w.end && w.class == Class::Writable && w.id < stamp).map(|(&s, _)| s).collect();
+        for start in hit {
+            self.counts.evicted.fetch_add(1, Ordering::Relaxed);
+            self.counts.released.fetch_add(1, Ordering::Relaxed);
+            Self::drop_window(st, start);
+        }
+        if st.importing.iter().any(|&(id, l, h)| id < stamp && lo < h && l < hi) {
+            st.wants.push((lo, hi, stamp));
+        }
+    }
+
+    /// Takes the requests that found the list busy (`may_cover`) and retires the windows they name. Under the list lock. A request is
+    /// stamped as of now: every window listed before is retired, as the request began before it.
+    fn settle(&self, st: &mut WinState) {
+        // (A load first: a lookup pays one load, not a read-modify-write.)
+        if !self.asked_any.load(Ordering::Acquire) || !self.asked_any.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let asked = std::mem::take(&mut *self.asked.lock());
+        let stamp = st.next_import;
+        for (lo, hi) in asked {
+            self.retire_over(st, lo, hi, stamp);
+        }
     }
 
     /// Takes the window at `start` out of the lookup and the run table, to be freed when its epoch is complete (`end_pass`). Its
@@ -465,7 +600,7 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
     fn drop_window(st: &mut WinState, start: u64) {
         if let Some(w) = st.by_start.remove(&start) {
             st.tiles.remove(start, w.end);
-            st.dropped.push(Dropped { start, end: w.end, buffer: w.buffer, memory: w.memory, class: w.class, last: w.last, freeing: false });
+            st.dropped.push(Dropped { start, end: w.end, buffer: w.buffer, memory: w.memory, class: w.class, last: w.last, freeing: false, id: w.id });
             st.version += 1;
         }
     }
@@ -512,12 +647,19 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
     }
 
     fn window_impl(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+        self.window_lookup::<false>(r).map(|(view, _)| view)
+    }
+
+    // Hold the selected allocation before returning the raw handle. Dropping the lock first
+    // lets release + reaping + reuse associate the offset with an unrelated allocation.
+    fn window_lookup<const PIN: bool>(&self, r: GuestRange) -> Result<(BufRef, Class), &'static str> {
         let end = r.base + r.len;
         let tile = (r.base & !(WINDOW - 1), end.next_multiple_of(WINDOW));
         let nar = winlife::narrow_cut(r.base, end, self.align);
         let span = (tile.0.min(nar.0), tile.1.max(nar.1));
         let mut st = self.state.lock();
         loop {
+            self.settle(&mut st);
             if let Some(start) = st.tiles.holder(r.base, end) {
                 let epoch = st.epoch;
                 let (w_end, class) = {
@@ -528,7 +670,11 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
                 if class == Class::Writable || self.map.still_read_only(start, w_end) {
                     let w = st.by_start.get_mut(&start).unwrap();
                     w.last = epoch;
-                    return Ok(BufRef { buffer: w.buffer, offset: r.base - start, len: r.len });
+                    let buffer = w.buffer;
+                    if PIN {
+                        *st.pins.entry(buffer.as_raw()).or_insert(0) += 1;
+                    }
+                    return Ok((BufRef { buffer, offset: r.base - start, len: r.len }, class));
                 }
                 // (The stale copy is dropped, freed once its epoch is complete: a command already recorded may still read it.)
                 self.counts.evicted.fetch_add(1, Ordering::Relaxed);
@@ -555,12 +701,24 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
             let id = st.next_import;
             st.next_import += 1;
             st.importing.push((id, span.0, span.1));
+            // (A later request is stamped above `id`; the list lock is not held while the pages are read.)
             drop(st);
             let o = self.attempt(r.base, end, tile, nar, try_tile, try_narrow);
             let born = self.map.flip_now();
             let mut st = self.state.lock();
+            // Process a release that saw the table busy while our ticket
+            // is still visible. Until the insertion below there is no other
+            // record of these pages for retire_over to find.
+            self.settle(&mut st);
             st.importing.retain(|i| i.0 != id);
             self.cv.notify_all();
+            // A request to give the pages back that came while the import ran: the window serves this command (its epoch keeps it) and
+            // is dropped at once, never pinning pages the game gave back.
+            let released = o.made.is_some_and(|(s, e, ..)| st.wants.iter().any(|&(lo, hi, stamp)| id < stamp && lo < e && s < hi));
+            if !st.wants.is_empty() {
+                let running = st.importing.clone();
+                st.wants.retain(|&(lo, hi, stamp)| running.iter().any(|&(i, l, h)| i < stamp && lo < h && l < hi));
+            }
             // The driver's answers are held (the first refusal of each cut keeps its epoch): also when the narrow retry made a window,
             // the tile that was refused is not asked again meanwhile.
             let (epoch, freed) = (st.epoch, st.freed_gen);
@@ -576,11 +734,19 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
                     Self::drop_window(&mut st, start);
                 }
                 let last = st.epoch;
-                st.by_buffer.insert(buffer.as_raw(), start);
+                st.by_buffer.insert(buffer.as_raw(), (start, id));
                 st.tiles.insert(start, stop);
-                st.by_start.insert(start, Win { end: stop, buffer, memory, class, born, dev: o.dev, last, heaps });
+                st.by_start.insert(start, Win { end: stop, buffer, memory, class, born, dev: o.dev, last, heaps, id });
                 st.version += 1;
-                return Ok(BufRef { buffer, offset: r.base - start, len: r.len });
+                if released && class == Class::Writable {
+                    self.counts.evicted.fetch_add(1, Ordering::Relaxed);
+                    self.counts.released.fetch_add(1, Ordering::Relaxed);
+                    Self::drop_window(&mut st, start);
+                }
+                if PIN {
+                    *st.pins.entry(buffer.as_raw()).or_insert(0) += 1;
+                }
+                return Ok((BufRef { buffer, offset: r.base - start, len: r.len }, class));
             }
             if let Some(n) = o.other {
                 return Err(n);
@@ -604,6 +770,7 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
         // (A driver call outside the list lock.)
         let report = self.dev.heap_reports();
         let mut st = self.state.lock();
+        self.settle(&mut st);
         st.epoch = st.epoch.max(cur);
         if let Some(c) = complete {
             st.done = Some(st.done.map_or(c, |d| d.max(c)));
@@ -624,7 +791,7 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
         let pending: u64 = st.dropped.iter().map(|d| d.end - d.start).sum();
         p.bytes = p.bytes.saturating_sub(pending);
         if !p.none() {
-            let cands: Vec<Cand> = st.by_start.iter().filter(|(_, w)| w.last <= done).map(|(&start, w)| Cand { start, size: w.end - start, last: w.last, heaps: w.heaps }).collect();
+            let cands: Vec<Cand> = st.by_start.iter().filter(|(_, w)| w.last <= done && !st.pins.contains_key(&w.buffer.as_raw())).map(|(&start, w)| Cand { start, size: w.end - start, last: w.last, heaps: w.heaps }).collect();
             for start in winlife::pick_cold(cands, &p, winlife::EVICT_BYTES_PER_FLIP) {
                 let size = st.by_start[&start].end - start;
                 self.counts.evicted.fetch_add(1, Ordering::Relaxed);
@@ -633,33 +800,40 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
             }
         }
         let mut reap = Reap::default();
-        for d in st.dropped.iter_mut().filter(|d| !d.freeing && d.last <= done) {
+        // (A pinned window waits for its last pin: a direct walk's submission may still read it.)
+        let WinState { dropped, pins, .. } = &mut *st;
+        for d in dropped.iter_mut().filter(|d| !d.freeing && d.last <= done && !pins.contains_key(&d.buffer.as_raw())) {
             d.freeing = true;
-            reap.items.push((d.buffer, d.memory, d.end - d.start));
+            reap.items.push((d.buffer, d.memory, d.end - d.start, d.id));
         }
         reap
     }
 
     /// Frees the windows of `r` (`vkDestroyBuffer`, `vkFreeMemory`), then forgets them, then lets the game's deferred decommits run once.
     /// Not after the session stopped. Never called with the list lock held.
+    ///
+    /// The frees run off the list lock, so an import may be handed a freed raw handle again and list its window before the lock is
+    /// taken here: a window is forgotten by its import number (`Dropped::id`), and its handle's name only while it still names it.
     pub fn reap(&self, r: Reap) {
-        let mut gone: Vec<(u64, u64)> = Vec::with_capacity(r.items.len());
-        for &(buffer, memory, size) in &r.items {
+        let mut gone: Vec<(u64, u64, u64)> = Vec::with_capacity(r.items.len());
+        for &(buffer, memory, size, id) in &r.items {
             if self.lost.load(Ordering::Acquire) {
                 break;
             }
             self.dev.free(buffer, memory);
-            gone.push((buffer.as_raw(), size));
+            gone.push((buffer.as_raw(), size, id));
         }
         if gone.is_empty() {
             return;
         }
         {
             let mut st = self.state.lock();
-            for &(raw, _) in &gone {
-                st.by_buffer.remove(&raw);
+            for &(raw, _, id) in &gone {
+                if st.by_buffer.get(&raw).is_some_and(|&(_, named)| named == id) {
+                    st.by_buffer.remove(&raw);
+                }
             }
-            st.dropped.retain(|d| !gone.iter().any(|g| g.0 == d.buffer.as_raw()));
+            st.dropped.retain(|d| !gone.iter().any(|g| g.2 == d.id));
             st.freed_gen += 1;
         }
         self.counts.freed.fetch_add(gone.len() as u64, Ordering::Relaxed);
@@ -674,14 +848,27 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> Windows for HostWindows<D, M> 
         self.core.window_impl(r)
     }
 
+    fn imported_window(&self, r: GuestRange) -> Option<BufRef> {
+        let mut st = self.state.try_lock()?;
+        self.core.settle(&mut st);
+        let start = st.tiles.holder(r.base, r.base.checked_add(r.len)?)?;
+        let epoch = st.epoch;
+        let w = st.by_start.get_mut(&start)?;
+        if w.class != Class::Writable { return None; }
+        w.last = epoch;
+        Some(BufRef { buffer: w.buffer, offset: r.base - start, len: r.len })
+    }
+
     fn buffer_size(&self, buffer: vk::Buffer) -> Option<u64> {
         let state = self.state.lock();
-        let start = state.by_buffer.get(&buffer.as_raw())?;
-        Some(state.by_start.get(start)?.end - start)
+        let &(start, id) = state.by_buffer.get(&buffer.as_raw())?;
+        // (The window kept at `start` may be a replacement made with another buffer: only the buffer's own window answers.)
+        let w = state.by_start.get(&start).filter(|w| w.id == id)?;
+        Some(w.end - start)
     }
 
     fn guest_of(&self, buffer: vk::Buffer) -> Option<u64> {
-        self.state.lock().by_buffer.get(&buffer.as_raw()).copied()
+        self.state.lock().by_buffer.get(&buffer.as_raw()).map(|&(start, _)| start)
     }
 
     /// The windows that are the game's own pages in place (`Class::Writable`): a copy of read-only pages is the game's memory only while
@@ -871,6 +1058,12 @@ impl WinMap for VkMap {
     fn after_free(&self) {
         crate::mem::retry_deferred();
     }
+
+    /// The memory manager's questions (`gpu::imports_may_cover`: decommit, alias view release, their retries) are requests to give the
+    /// range back: it holds them only while a window pins the pages.
+    fn hold_is_release(&self) -> bool {
+        true
+    }
 }
 
 /// The live engine's windows: the game's memory imported in place on the process's device.
@@ -879,6 +1072,11 @@ pub type VkWindows = HostWindows<VkDevice, VkMap>;
 impl VkWindows {
     pub fn new() -> VkWindows {
         HostWindows::with_host(VkDevice, VkMap, &VK_COUNTS)
+    }
+
+    /// The live engine's windows (installed by `live::build`); None before the engine is installed.
+    pub fn live() -> Option<Arc<VkWindows>> {
+        super::LIVE_WINDOWS.get().cloned()
     }
 }
 

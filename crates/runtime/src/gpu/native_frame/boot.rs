@@ -27,10 +27,21 @@ pub enum Old {
     /// The old core's pipeline precompile threads (`gpu::precompile`: a translation and a pipeline per shader object the game
     /// creates, from eight threads, while the store loads): a native boot makes no pipeline in play.
     Precompile,
+    /// `particles::start` (the particle-scan thread: every particle bundle and engine shader file read at start, for the old
+    /// executor's background compiles and skip-safe groups and the old translator's names): nothing native reads its tables.
+    ParticleScan,
+    /// `hosted::run_host` (the host: this program relaunched as the debugger of the game's process, there to answer front end 2's
+    /// write faults on armed pages): a native boot arms none, and every thread start, exit and library load of a debuggee stops the
+    /// whole process until the debugger lets it go on.
+    Host,
+    /// `trcache::set_dir` (the old translator's store of translations: makes its folder, starts the `trcache-write` thread, and removes
+    /// the stores of other translator versions): only the old `shaders.rs` translation path reads or writes it, and a native boot
+    /// makes no old translation in play.
+    TranslationStore,
 }
 
 impl Old {
-    pub const ALL: [Old; 5] = [Old::PipelineCache, Old::StartupPreload, Old::Resident, Old::FrontEnd2, Old::Precompile];
+    pub const ALL: [Old; 8] = [Old::PipelineCache, Old::StartupPreload, Old::Resident, Old::FrontEnd2, Old::Precompile, Old::ParticleScan, Old::Host, Old::TranslationStore];
 
     /// The log line when a native boot leaves it down (named: what, and what stands in for it).
     pub fn line(self) -> &'static str {
@@ -40,6 +51,9 @@ impl Old {
             Old::Resident => "native_boot: the resident mirror (the old core's mirror start-up) is not started: DS_NATIVE_FRAME=1 uses the game's memory in place",
             Old::FrontEnd2 => "native_boot: front end 2 (the old core's front end 2 start-up) is not started: DS_NATIVE_FRAME=1 arms no pages (write-watch is a counted probe only, DS_LIVE_WW_PROBE=1, off by default)",
             Old::Precompile => "native_boot: the old pipeline precompile threads (gpu::precompile) do not start: DS_NATIVE_FRAME=1 loads the native store instead and makes no pipeline in play",
+            Old::ParticleScan => "native_boot: the old core's particle and engine shader scan (the particle-scan thread) does not start: DS_NATIVE_FRAME=1 compiles nothing in the background and leaves no dispatch out by group",
+            Old::Host => "native_boot: the old core's host (the debugger process that answers write faults on armed pages) is not started: DS_NATIVE_FRAME=1 arms no pages, so the game runs as its own process with no debugger attached",
+            Old::TranslationStore => "native_boot: the old translation store (trcache) is not opened: DS_NATIVE_FRAME=1 starts no writer or pruning thread and makes no old translation in play",
         }
     }
 
@@ -62,6 +76,81 @@ pub fn down(what: Old) -> bool {
         crate::info!("{}", what.line());
     }
     down
+}
+
+// ---------------------------------------------------------------------------------------------
+// The host is chosen before the log exists
+// ---------------------------------------------------------------------------------------------
+
+/// The selector's answer on `DS_NATIVE_FRAME` alone, for the host's choice (`main`), which comes before the log and the paths: it
+/// logs nothing and leaves `selected` unread. A set value decides as `selected` does; unset, a player install's default is not
+/// known yet and the boot is taken as the old core's (it is today, `hostlife::CUTOVER_DONE`). `host_line` names a disagreement.
+pub fn native_before_log(value: Option<&str>) -> bool {
+    native_before_log_by(value, noted_install().unwrap_or(false))
+}
+
+/// [`native_before_log`] for a known install kind: a set value decides alone; unset, a player install follows the owner's
+/// cutover word (`hostlife::default_native`). Pure.
+pub fn native_before_log_by(value: Option<&str>, player_install: bool) -> bool {
+    super::hostlife::native_wanted(value, super::hostlife::default_native(player_install))
+}
+
+/// The install kind `main` read from the layout: 0 not noted, 1 a development checkout, 2 a player install. The old core's own
+/// flag (`gpu::exec::player_install`) is set only when the GPU gate is reached, after the host's choice and the selector's first
+/// read, so a default read from it there would be the development answer for a player (the selector caches its first answer).
+static INSTALL: AtomicU8 = AtomicU8::new(0);
+
+/// Notes the install kind (`main`: early from the layout for the host's choice, again from the parsed paths before the selector's
+/// first read). Touches no old-core state.
+pub fn note_install(player: bool) {
+    INSTALL.store(if player { 2 } else { 1 }, Ordering::Release);
+}
+
+/// The noted install kind: None until `main` notes it (a test, a tool that never boots a game).
+pub fn noted_install() -> Option<bool> {
+    match INSTALL.load(Ordering::Acquire) {
+        0 => None,
+        n => Some(n == 2),
+    }
+}
+
+/// A player's install: not a development checkout (`Layout::Dev`) and not started with `--root` (which makes it one, `parse_args`).
+/// Pure.
+pub fn install_by(layout_dev: bool, root_argument: bool) -> bool {
+    !layout_dev && !root_argument
+}
+
+/// Notes the install kind from the process's own layout and arguments, before the host's choice (the log and the parsed paths
+/// do not exist yet).
+pub fn note_install_early() {
+    let dev = dsconfig::paths::Paths::current().layout == dsconfig::paths::Layout::Dev;
+    note_install(install_by(dev, std::env::args_os().any(|a| a == "--root")));
+}
+
+/// What an unset `DS_NATIVE_FRAME` means by the noted install kind (`selected`). False for an explicit value (it decides alone)
+/// and for an install kind not noted.
+pub fn noted_default_native(explicit: bool) -> bool {
+    super::unset_default_by(explicit, || noted_install().unwrap_or(false))
+}
+
+/// Whether this process becomes the host of the game's process: it would (`wants_host`) and the boot is not native. Pure.
+pub fn hosts_by(wants_host: bool, native: bool) -> bool {
+    wants_host && !down_by(native, Old::Host)
+}
+
+/// [`hosts_by`] on the process environment, before the log exists.
+pub fn hosts(wants_host: bool) -> bool {
+    hosts_by(wants_host, native_before_log(std::env::var("DS_NATIVE_FRAME").ok().as_deref()))
+}
+
+/// The host's line for a boot's log once it exists: None in the old core's boot; in a native boot, the gate's line when the game
+/// runs unhosted, else a named warning that this native boot was hosted after all (the host answers no fault of it). Pure.
+pub fn host_line(native: bool, hosted: bool) -> Option<&'static str> {
+    match (native, hosted) {
+        (false, _) => None,
+        (true, false) => Some(Old::Host.line()),
+        (true, true) => Some("native_boot: this native boot runs under the old core's host (its debugger) after all: the host was chosen before the native reader was selected; it arms nothing here and answers no fault"),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -139,6 +228,110 @@ mod tests {
         stop_boot(&store_stop_reason(Path::new("made-up-root"), "x", 0));
     }
 
+    /// The particle scan stays down in a native boot only: the old core's boot keeps it (its background compiles need the tables).
+    #[test]
+    fn boot_particle_scan_is_down_in_a_native_boot_and_up_in_the_old_one() {
+        assert!(down_by(true, Old::ParticleScan));
+        assert!(!down_by(false, Old::ParticleScan), "the old core's boot must still scan");
+        assert!(Old::ALL.contains(&Old::ParticleScan));
+        assert!(Old::ParticleScan.line().starts_with("native_boot: ") && Old::ParticleScan.line().contains("particle-scan"));
+        // Its once-only log bit is its own (the bits fit the u8 the log keeps).
+        let bits: Vec<u8> = Old::ALL.iter().map(|w| w.bit()).collect();
+        assert!(bits.iter().all(|b| bits.iter().filter(|c| *c == b).count() == 1), "{bits:?}");
+        // This test process never selected the native reader: the gate is up and the scan starts as before.
+        if std::env::var_os("DS_NATIVE_FRAME").is_none() {
+            assert!(!down(Old::ParticleScan));
+        }
+    }
+
+    /// main.rs starts the scan in one place, inside its gate's block, and nowhere else in the crate.
+    #[test]
+    fn boot_particle_scan_starts_only_behind_its_gate() {
+        let code: Vec<&str> = include_str!("../../main.rs").lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+        let starts: Vec<usize> = code.iter().enumerate().filter(|(_, l)| l.contains("particles::start(")).map(|(i, _)| i).collect();
+        assert_eq!(starts.len(), 1, "one start site in main.rs");
+        let s = starts[0];
+        assert_eq!(code[s - 1].trim(), "if !gpu::native_frame::boot::down(gpu::native_frame::boot::Old::ParticleScan) {", "the scan is not behind its gate");
+        assert_eq!(code[s + 1], "    }", "the gate's block holds only the start");
+        // Negative control: the gate's block is a plain `if`, no `else` starting the scan another way.
+        assert!(!code[s + 2].trim_start().starts_with("else"), "{}", code[s + 2]);
+        // No other file starts it.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![root.clone()];
+        let mut others = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let name = p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+                    if name == "main.rs" || name.ends_with("tests.rs") || name.contains("_tests.rs") || name == "gpu/native_frame/boot.rs" {
+                        continue;
+                    }
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    if text.lines().filter(|l| !l.trim_start().starts_with("//")).any(|l| l.contains("particles::start(")) {
+                        others.push(name);
+                    }
+                }
+            }
+        }
+        assert!(others.is_empty(), "the scan starts outside main.rs: {others:?}");
+    }
+
+    /// What the gate takes away: the scan's tables are read by the old executor and the old translator only, never by the native
+    /// engine (a native reader of them would need the scan, and this fails).
+    #[test]
+    fn boot_particle_scan_tables_have_only_old_core_readers() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let readers = ["particles::is_particle(", "particles::in_background(", "particles::safe_group(", "particles::origin", "particles::known("];
+        let mut stack = vec![root.clone()];
+        let mut found: Vec<String> = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let name = p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+                    if name.ends_with("tests.rs") || name.contains("_tests.rs") || name == "gpu/native_frame/boot.rs" || name == "gpu/particles.rs" {
+                        continue;
+                    }
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    if text.lines().filter(|l| !l.trim_start().starts_with("//")).any(|l| readers.iter().any(|r| l.contains(r))) {
+                        found.push(name);
+                    }
+                }
+            }
+        }
+        found.sort();
+        assert_eq!(found, ["gpu/exec.rs", "gpu/shaders.rs"], "a new reader of the particle tables: if native, the scan must not stay down");
+        assert!(found.iter().all(|f| !f.starts_with("gpu/native_frame/")));
+    }
+
+    /// The native shadow (`DS_NATIVE_SHADOW=1`) has one driver, the host loop, and its boot installs the reader sites the
+    /// typed walk inputs come from (a source check, as for the particle scan's gate).
+    #[test]
+    fn boot_native_shadow_ticks_from_the_host_loop_and_installs_its_readers() {
+        let main: Vec<&str> = include_str!("../../main.rs").lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+        let ticks: Vec<&&str> = main.iter().filter(|l| l.contains("shadow_tick")).collect();
+        assert_eq!(ticks.len(), 1, "one shadow tick in main.rs: {ticks:?}");
+        assert_eq!(ticks[0].trim(), "gpu::native_pass::report::shadow_tick();");
+        // Negative control: no control command reaches the shadow (the npass commands keep the legacy windows only).
+        let npass = main.iter().position(|l| l.trim() == "\"npass\" => {").expect("the npass command");
+        // The unrelated fault_shadow control changes fault reporting. Check
+        // the complete command arm for entries into the capture lifecycle.
+        let branch = main[npass..].iter().take_while(|l| l.trim() != "\"profile\" => {")
+            .copied().collect::<Vec<_>>().join("\n");
+        assert!(branch.contains("Err(npass::USAGE.into())"), "control arm truncated");
+        let controls_shadow = |arm: &str| arm.replace("\"fault_shadow\"", "\"\"").contains("shadow");
+        assert!(!controls_shadow(&branch), "a control command reaches the shadow");
+        assert!(controls_shadow("npass::shadow_tick()"));
+        assert!(controls_shadow("(Some(\"fault_shadow\"), _) => npass::shadow_ready()"));
+        let titlefix = include_str!("../../titlefix.rs");
+        assert!(titlefix.contains("install_native_pass(p, ranges, plan, stop_on_failure || crate::gpu::native_pass::shadow_requested())"));
+    }
+
     /// The worker's install result: an Err stops the boot before the reader loop (a source check of the start site, as
     /// `native_boot_reaches_no_old_machinery` does for the old machinery's gates).
     #[test]
@@ -147,5 +340,142 @@ mod tests {
         let at = src.find("live consumers not installed: {e}").expect("the install error arm");
         let arm = &src[at..src[at..].find("loop {").map_or(src.len(), |n| at + n)];
         assert!(arm.contains("boot::install_failure_stops(live::game_host())") && arm.contains("boot::stop_boot("), "{arm}");
+    }
+
+    /// A native boot is never hosted; the old core's boot is hosted exactly when it asks for the host (negative control).
+    #[test]
+    fn boot_host_is_down_in_a_native_boot_and_kept_in_the_old_one() {
+        assert!(!hosts_by(true, true), "a native boot must not start the host");
+        assert!(hosts_by(true, false), "the old core's boot keeps its host");
+        assert!(!hosts_by(false, false) && !hosts_by(false, true), "no host is made where none was wanted");
+        // The early answer is the selector's rule on a set value: only `1` is native.
+        assert!(native_before_log(Some("1")));
+        for v in [Some("0"), Some(""), Some("yes"), Some("11"), None] {
+            assert!(!native_before_log(v), "{v:?}");
+            assert_eq!(native_before_log(v), super::super::enabled_by(v), "{v:?}");
+        }
+        assert!(Old::ALL.contains(&Old::Host) && Old::Host.line().starts_with("native_boot: "));
+    }
+
+    /// The log says what happened: the gate's line only when the native boot really runs unhosted, a warning (not the gate's line)
+    /// when it was hosted anyway, nothing in the old core's boot.
+    #[test]
+    fn boot_host_line_names_what_happened() {
+        assert_eq!(host_line(true, false), Some(Old::Host.line()));
+        let hosted = host_line(true, true).expect("a hosted native boot is named");
+        assert_ne!(hosted, Old::Host.line());
+        assert!(hosted.starts_with("native_boot: ") && hosted.contains("after all"), "{hosted}");
+        assert_eq!(host_line(false, false), None);
+        assert_eq!(host_line(false, true), None);
+    }
+
+    /// main.rs starts the host in one place, behind the gate, and logs the host's line once the log and `selected` exist.
+    #[test]
+    fn boot_host_starts_only_behind_its_gate() {
+        let code: Vec<&str> = include_str!("../../main.rs").lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+        let starts: Vec<usize> = code.iter().enumerate().filter(|(_, l)| l.contains("hosted::run_host(")).map(|(i, _)| i).collect();
+        assert_eq!(starts.len(), 1, "one host start in main.rs");
+        let s = starts[0];
+        assert_eq!(code[s - 1].trim(), "if gpu::native_frame::boot::hosts(hosted::wants_host()) {", "the host is not behind its gate");
+        assert_eq!(code[s + 1], "    }");
+        // Negative control: the bare question no longer starts it anywhere in main.rs.
+        assert!(!code.iter().any(|l| l.trim() == "if hosted::wants_host() {"));
+        // The line is logged after the log exists and after `hosted::init` (whether the process is hosted is known then).
+        let at = |p: &str| code.iter().position(|l| l.contains(p)).unwrap_or_else(|| panic!("main.rs lost {p}"));
+        let line = at("boot::host_line(gpu::native_frame::selected(), hosted::on())");
+        assert!(line > at("log::init(") && line > at("hosted::init();") && line > at("Old::ParticleScan"), "the host line is logged too early");
+    }
+
+    /// The translation store is down in a native boot only (negative control: the old core's boot keeps it), with a line of its own.
+    #[test]
+    fn boot_translation_store_is_down_in_a_native_boot_and_up_in_the_old_one() {
+        assert!(down_by(true, Old::TranslationStore));
+        assert!(!down_by(false, Old::TranslationStore), "the old core's boot keeps its translation store");
+        assert!(Old::ALL.contains(&Old::TranslationStore));
+        assert!(Old::TranslationStore.line().starts_with("native_boot: ") && Old::TranslationStore.line().contains("trcache"));
+        let bits: Vec<u8> = Old::ALL.iter().map(|w| w.bit()).collect();
+        assert!(bits.iter().all(|b| bits.iter().filter(|c| *c == b).count() == 1), "{bits:?}");
+    }
+
+    /// main.rs opens the translation store in one place, behind the gate; the translation tools (which exit before the game) keep it.
+    #[test]
+    fn boot_translation_store_opens_only_behind_its_gate() {
+        let code: Vec<&str> = include_str!("../../main.rs").lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+        let opens: Vec<usize> = code.iter().enumerate().filter(|(_, l)| l.contains("trcache::set_dir(")).map(|(i, _)| i).collect();
+        assert_eq!(opens.len(), 1, "one open site in main.rs");
+        let gate = code[opens[0] - 1];
+        assert!(gate.contains("Old::TranslationStore") && gate.contains("pb_check") && gate.contains("translation_tool ||"), "{gate}");
+        assert_eq!(code[opens[0] + 1], "    }");
+        assert!(code.iter().any(|l| l.contains("let translation_tool = cfg.compile_bench.is_some() || cfg.precompile_all.is_some();")));
+    }
+
+    /// The default comes from the layout noted at startup. An explicit value must never query it.
+    #[test]
+    fn boot_selector_reads_the_native_layout_only_when_unset() {
+        use std::cell::Cell;
+        let asked = Cell::new(0);
+        let flag = |v: bool| { let asked = &asked; move || { asked.set(asked.get() + 1); v } };
+        assert!(!super::super::unset_default_by(true, flag(true)));
+        assert_eq!(asked.get(), 0, "an explicit value must not ask the old core");
+        // Unset: the flag is asked once and the default is `default_native` of it (false until the cutover word is given).
+        assert_eq!(super::super::unset_default_by(false, flag(true)), super::super::hostlife::default_native(true));
+        assert_eq!(super::super::unset_default_by(false, flag(false)), false);
+        assert_eq!(asked.get(), 2);
+        // Source check: `selected()` goes through the lazy helper and no longer evaluates the flag as an argument.
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let at = src.find("pub fn selected() -> bool {").expect("selected()");
+        let body = &src[at..src[at..].find("\n}\n").map_or(src.len(), |n| at + n)];
+        assert!(body.contains("boot::noted_default_native(explicit)"), "{body}");
+        assert!(!body.contains("exec::") && !body.contains("::player_install"), "{body}");
+        assert!(!body.contains("player_install()"), "{body}");
+    }
+
+    /// The install kind is a layout fact, not the old core's flag: a checkout or a `--root` start is a development run (negative
+    /// control), anything else a player's. The host's early choice follows it for an unset value and an explicit value wins.
+    #[test]
+    fn boot_install_kind_follows_the_layout_and_the_early_choice_follows_it() {
+        assert!(install_by(false, false));
+        assert!(!install_by(true, false), "a development checkout is not a player install");
+        assert!(!install_by(false, true), "`--root` makes a development run");
+        assert!(!install_by(true, true));
+        // Explicit values decide alone whatever the install is.
+        for player in [false, true] {
+            assert!(native_before_log_by(Some("1"), player));
+            for v in [Some("0"), Some(""), Some("11")] {
+                assert!(!native_before_log_by(v, player), "{v:?} {player}");
+            }
+        }
+        // Unset: a player install follows the cutover word (`default_native`), a development run is the old core's.
+        assert_eq!(native_before_log_by(None, true), super::super::hostlife::default_native(true));
+        assert!(!native_before_log_by(None, false));
+        // The word is what flips it: with it, a player's unset boot would be native and unhosted (`hosts_by`), without it the old core's.
+        assert_eq!(hosts_by(true, native_before_log_by(None, true)), !super::super::hostlife::CUTOVER_DONE);
+        assert!(hosts_by(true, native_before_log_by(None, false)), "a development run keeps its host");
+        // An explicit value never takes the noted kind's default (`selected`); an install not noted is no player.
+        assert!(!noted_default_native(true));
+        if noted_install().is_none() {
+            assert!(!noted_default_native(false));
+        }
+    }
+
+    /// `main` notes the install kind before the host's choice and again from the parsed paths before the first read of `selected`
+    /// (the old core's flag is set after both, at `default_on`), and the selector reads the noted kind.
+    #[test]
+    fn boot_install_kind_is_noted_before_the_host_and_the_first_selector_read() {
+        let code: Vec<&str> = include_str!("../../main.rs").lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+        let at = |p: &str| code.iter().position(|l| l.contains(p)).unwrap_or_else(|| panic!("main.rs lost {p}"));
+        let early = at("boot::note_install_early();");
+        let parsed = at("boot::note_install(cfg.paths.layout != dsconfig::paths::Layout::Dev);");
+        let host = at("boot::hosts(hosted::wants_host())");
+        let first_read = at("Old::ParticleScan");
+        let old_flag = at("gpu::exec::default_on();");
+        assert!(early < host, "the early note must come before the host's choice");
+        assert!(parsed < first_read && parsed > at("let mut cfg = parse_args(false);"), "the parsed note must come before the first read");
+        assert!(old_flag > first_read, "the old flag is set after the first read, so the selector cannot rely on it");
+        assert!(code.iter().filter(|l| l.contains("native_frame::boot::note_install")).count() == 2, "one early note and one parsed note");
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let sel = src.find("pub fn selected() -> bool {").expect("selected()");
+        let body = &src[sel..src[sel..].find("\n}\n").map_or(src.len(), |n| sel + n)];
+        assert!(body.contains("boot::noted_default_native(explicit)"), "{body}");
     }
 }

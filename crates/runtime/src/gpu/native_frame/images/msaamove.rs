@@ -10,7 +10,7 @@
 //!   srcImage and dstImage must match"). One scratch serves the layers of one call, retired with the frame's other scratch (`DepthMoves::retire_uint`).
 //!
 //! - `Route::StencilCopy(way)` (fixm6alias5m): the same, with an `R8_UINT` scratch and the stencil aspect of the image (`msaa_store_stencil_layers`; the stencil plane's own guest layout, `PlaneLayout::msaa_layout`).
-//!   Only the refill direction is wired: the engine proves no newest bytes for the stencil plane's memory when a reader asks for them (`guestsync::auxiliary_meeting`: `image_guest_depth_unserved`, the same for one sample), so the write back of the stencil aspect has no caller; `plane_load` serves the depth plane's.
+//!   The refill direction only: the write back of the stencil aspect is `msaa_load_stencil_layers` (fixdwb1), which exports every sample through the engine's own pass (`plane_msaa`, Dir::Export) and not through `vkCmdCopyImage` out of the stencil aspect; `plane_load` serves the depth plane's.
 //!
 //! Bytes are moved, never converted. Cost per (layer, sample): one dispatch (or one draw) of the plane; a depth plane adds one copy of the layer and one scratch
 //! image per call.
@@ -18,6 +18,7 @@
 use super::*;
 use super::msaaroute::{Move, Route, Way};
 use msaaimg::{Dir, Fill, GuestJob, Job};
+use crate::gpu::native_frame::issue::seam::graphics_scoped;
 
 /// What one layer of a read needs: where the guest layer's byte 0 is on the device and the layout's words for each (part, sample), part-major.
 #[derive(Clone, Debug)]
@@ -186,12 +187,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     let view = Self::view_recorded(e, base, attach_key(e.format, e.layers, *layer)?, &mut self.contents.ledger.diagnostics)?;
                     jobs.push(msaaattach::AttachJob { view, format, samples: g.frags, width: g.width, height: g.height, addr: *addr, step: *step, words: words.clone() });
                 }
-                io.rec.image_use(e.image, e.aspect, Use::Color);
-                let cmd = io.rec.graphics_utility_cmd();
-                if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
-                    return Err(why);
-                }
-                msaaattach::record_store(cmd, &jobs)
+                // A render pass needs a graphics pool (VUID-vkCmdBeginRendering-commandBuffer-cmdpool): on a graphics queue as before; on a live compute
+                // queue in a graphics side batch, or, where the device offers none, the named refusal (`image_msaa_move_graphics_queue`).
+                queue_gate(&*io.rec)?;
+                let (image, aspect) = (e.image, e.aspect);
+                graphics_scoped(&mut *io.rec, |rec| attach_pass(rec, image, aspect, &jobs))
             }
         }
     }
@@ -228,6 +228,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// scratch's colour aspect copied into the layer of that aspect.
     #[allow(clippy::too_many_arguments)]
     fn plane_store(&mut self, io: &mut Io<'_>, image: vk::Image, aspect: vk::ImageAspectFlags, plane: vk::ImageAspectFlags, g: Geo, way: Way, preps: &[Prep]) -> Result<(), &'static str> {
+        // The copy between the scratch and the depth or stencil aspect of a multisample image, and the attachment way's pass, are graphics-only work
+        // (VUID-vkCmdCopyImage-commandBuffer-12449, VUID-vkCmdBeginRendering-commandBuffer-cmdpool): the named refusal where a live compute queue's
+        // device offers no graphics side batch, before the scratch is made.
+        queue_gate(&*io.rec)?;
         let scratch = self.msaa_scratch(g, way)?;
         let result = (|| -> Result<(), &'static str> {
             let format = msaaimg::uint_format(1 << g.elem_log2).ok_or(name::IMAGE_MSAA_DEPTH)?;
@@ -239,7 +243,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         io.rec.image_use(scratch.image, vk::ImageAspectFlags::COLOR, Use::Write);
                         let job = Job { view: scratch.view(), addr: *addr, width: g.width, height: g.height, frags: g.frags, elem_log2: g.elem_log2, layer: 0, stride: g.stride };
                         msaaimg::record(io.rec.cmd(), &[job], false)?;
-                        copy_layer(io.rec, scratch.image, image, aspect, plane, *layer, g, true)?;
+                        graphics_scoped(&mut *io.rec, |rec| copy_layer(rec, scratch.image, image, aspect, plane, *layer, (g.width, g.height), true))?;
                         continue;
                     }
                     Prep::Planes { .. } => return Err(name::IMAGE_MSAA_DEPTH),
@@ -249,15 +253,71 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         io.rec.image_use(scratch.image, vk::ImageAspectFlags::COLOR, Use::Write);
                         let jobs: Vec<GuestJob> = words.iter().enumerate().map(|(s, w)| GuestJob { view: scratch.view(), addr: addr + s as u64 * step, words: *w, layer: 0, sample: s as u32 }).collect();
                         msaaimg::record_guest(io.rec.cmd(), &jobs, Dir::Store)?;
+                        graphics_scoped(&mut *io.rec, |rec| copy_layer(rec, scratch.image, image, aspect, plane, *layer, (g.width, g.height), true))?;
                     }
                     Way::Attachment => {
-                        io.rec.image_use(scratch.image, vk::ImageAspectFlags::COLOR, Use::Color);
-                        let cmd = io.rec.graphics_utility_cmd();
+                        // The pass and the copy of the layer share one scope: one graphics side batch on a compute queue.
                         let job = msaaattach::AttachJob { view: scratch.view(), format, samples: g.frags, width: g.width, height: g.height, addr: *addr, step: *step, words: words.clone() };
-                        msaaattach::record_store(cmd, &[job])?;
+                        graphics_scoped(&mut *io.rec, |rec| {
+                            attach_pass(rec, scratch.image, vk::ImageAspectFlags::COLOR, &[job])?;
+                            copy_layer(rec, scratch.image, image, aspect, plane, *layer, (g.width, g.height), true)
+                        })?;
                     }
                 }
-                copy_layer(io.rec, scratch.image, image, aspect, plane, *layer, g, true)?;
+            }
+            Ok(())
+        })();
+        self.depth_bindings.depth_moves.retire_uint(scratch);
+        result
+    }
+
+    /// The write back of the stencil plane of the multisampled depth-stencil image at `base` (fixdwb1): per layer of `items` every sample of the stencil aspect is
+    /// exported into an `R8_UINT` scratch of the image's extent and sample count by the engine's own pass (`plane_msaa::record_pass`: sample-rate draw, else one
+    /// sample-masked draw each; the stencil byte is exact through `R8_UINT`), and the fused guest kernel scatters the scratch into the guest layer in place
+    /// (`Dir::Fetch`, the words of `PlaneLayout::msaa_layout`: `plane_words_all`). Not `vkCmdCopyImage` out of the stencil aspect: the pass is the route
+    /// `plane_msaa::route` offers for the stencil plane (`plane_msaa.rs`, "The stencil copy"). The caller declared the guest ranges written (`buffer_use`) and proved the
+    /// route (`stencil_export_refusal`). Cost per layer: one export draw at sample rate (else one per sample) and one fetch dispatch per part; one scratch image per call.
+    pub(in crate::gpu::native_frame::images) fn msaa_load_stencil_layers(&mut self, io: &mut Io<'_>, base: u64, items: &[LoadItem]) -> Result<(), &'static str> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let offer = self.plane_msaa_offer();
+        let (image, aspect, format, samples, width, height, geo) = {
+            let e = self.active.surfaces.get(&base).ok_or(name::IMAGE_CREATE)?;
+            let ms = e.depth_layout.and_then(|d| d.stencil).and_then(|p| p.msaa_layout()).filter(|m| m.frags == e.samples && m.elem_log2 == 0).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?;
+            (e.image, e.aspect, e.format, e.samples, e.width, e.height, Geo::of(&ms))
+        };
+        let plane_msaa::Route::Pass { sample_rate, stencil_ref: _ } = plane_msaa::route(offer, plane_msaa::Dir::Export, DsPlane::Stencil, format, vk::Format::R8_UINT, samples)? else {
+            return Err(name::IMAGE_MSAA_COPY);
+        };
+        // One sampled view of the stencil aspect of each layer, through the entry's view cache (as `planes.rs::pass_views`).
+        let sources: Result<Vec<vk::ImageView>, &'static str> = {
+            let mut e = self.active.surfaces.remove(&base).ok_or(name::IMAGE_CREATE)?;
+            let views = items.iter().map(|it| {
+                let key = ViewKey {
+                    ty: vk::ImageViewType::TYPE_2D.as_raw(), format: format.as_raw(), aspect: vk::ImageAspectFlags::STENCIL.as_raw(), comps: [0; 4],
+                    levels: (0, 1), layers: (it.layer, 1), purpose: Purpose::Sampled, min_lod: 0, slices: (0, 0),
+                };
+                Self::view_recorded(&mut e, base, key, &mut self.contents.ledger.diagnostics)
+            }).collect();
+            self.active.surfaces.insert(base, e);
+            views
+        };
+        let sources = sources?;
+        let scratch = self.msaa_scratch(geo, Way::Attachment)?;
+        let result = (|| -> Result<(), &'static str> {
+            for (it, source) in items.iter().zip(sources) {
+                plane_msaa::record_pass(io.rec, &plane_msaa::Pass {
+                    dir: plane_msaa::Dir::Export, plane: DsPlane::Stencil,
+                    depth: plane_msaa::Side { image, aspect, width, height, layers: 1 },
+                    colour: plane_msaa::Side { image: scratch.image, aspect: vk::ImageAspectFlags::COLOR, width, height, layers: 1 },
+                    depth_format: format, colour_format: vk::Format::R8_UINT, samples, sample_rate, stencil_ref: false, float32_exact: offer.float32_exact,
+                    src_views: &[source], dst_views: &[scratch.view()], pattern: None,
+                })?;
+                io.rec.image_use(scratch.image, vk::ImageAspectFlags::COLOR, Use::Write);
+                let jobs: Vec<GuestJob> = it.words.iter().enumerate()
+                    .map(|(i, w)| GuestJob { view: scratch.view(), addr: it.dst, words: *w, layer: 0, sample: i as u32 % geo.frags }).collect();
+                msaaimg::record_guest(io.rec.cmd(), &jobs, Dir::Fetch)?;
             }
             Ok(())
         })();
@@ -302,10 +362,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// scratch read into the guest layer the colour image's own way.
     #[allow(clippy::too_many_arguments)]
     fn plane_load(&mut self, io: &mut Io<'_>, image: vk::Image, aspect: vk::ImageAspectFlags, plane: vk::ImageAspectFlags, geo: Geo, way: Way, items: &[LoadItem]) -> Result<(), &'static str> {
+        // Multisample plane copies use a graphics pool (VUID-vkCmdCopyImage-commandBuffer-12449).
+        queue_gate(&*io.rec)?;
         let scratch = self.msaa_scratch(geo, way)?;
         let result = (|| -> Result<(), &'static str> {
             for it in items {
-                copy_layer(io.rec, scratch.image, image, aspect, plane, it.layer, geo, false)?;
+                graphics_scoped(&mut *io.rec, |rec| copy_layer(rec, scratch.image, image, aspect, plane, it.layer, (geo.width, geo.height), false))?;
                 io.rec.image_use(scratch.image, vk::ImageAspectFlags::COLOR, Use::Write);
                 let jobs: Vec<GuestJob> = it.words.iter().enumerate()
                     .map(|(i, w)| GuestJob { view: scratch.view(), addr: it.dst, words: *w, layer: 0, sample: i as u32 % geo.frags }).collect();
@@ -318,22 +380,49 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 }
 
+/// Whether the graphics-only work of a multisample move (the attachment way's render pass, the depth plane's copy) can be recorded now or in a graphics side
+/// batch (`Recorder::graphics_work_offered`: a graphics queue, a replay, or a live compute queue on a device that offers side batches); else the named
+/// refusal `image_msaa_move_graphics_queue`, before anything of the move is recorded. Cost: one trait call.
+pub(in crate::gpu::native_frame::images) fn queue_gate(rec: &dyn Recorder) -> Result<(), &'static str> {
+    if rec.graphics_work_offered() { Ok(()) } else { Err(name::IMAGE_MSAA_MOVE_QUEUE) }
+}
+
+/// The sample-masked attachment pass of `jobs` on `image`, recorded inside a `graphics_scoped` scope: `graphics_work` opens the graphics side batch of a
+/// live compute queue before the image is used (nothing of the pass was recorded before it). Vulkan: a render pass needs a pool that supports
+/// VK_QUEUE_GRAPHICS_BIT (VUID-vkCmdBeginRendering-commandBuffer-cmdpool). A graphics queue and a replay recorder: the same calls as before, in the same order.
+pub(in crate::gpu::native_frame::images) fn attach_pass(rec: &mut dyn Recorder, image: vk::Image, aspect: vk::ImageAspectFlags, jobs: &[msaaattach::AttachJob]) -> Result<(), &'static str> {
+    if !rec.graphics_work() {
+        return Err(rec.failed().unwrap_or(name::IMAGE_MSAA_MOVE_QUEUE));
+    }
+    rec.image_use(image, aspect, Use::Color);
+    let cmd = rec.graphics_utility_cmd();
+    if let Some(why) = rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
+        return Err(why);
+    }
+    msaaattach::record_store(cmd, jobs)
+}
+
 /// `vkCmdCopyImage` of one layer between the scratch's colour aspect (layer 0) and the aspect `plane` (DEPTH or STENCIL, one bit) of `image`: scratch to the plane when
 /// `to_plane`, else the plane to the scratch. Vulkan Formats, "Compatible Formats for Depth-Stencil to/from Color Copies": with VK_KHR_maintenance8 a 16-bit depth aspect is
 /// copied bitwise with R16_UINT, a 32-bit one with R32_UINT and an 8-bit stencil aspect with R8_UINT; the images have the same sample count
 /// (VUID-vkCmdCopyImage-srcImage-00136), and the depth-stencil side names one aspect (VUID-vkCmdCopyImage-srcSubresource-10214, -10215).
 #[allow(clippy::too_many_arguments)]
-fn copy_layer(rec: &mut dyn Recorder, scratch: vk::Image, image: vk::Image, aspect: vk::ImageAspectFlags, plane: vk::ImageAspectFlags, layer: u32, g: Geo, to_plane: bool) -> Result<(), &'static str> {
+pub(in crate::gpu::native_frame::images) fn copy_layer(rec: &mut dyn Recorder, scratch: vk::Image, image: vk::Image, aspect: vk::ImageAspectFlags, plane: vk::ImageAspectFlags, layer: u32, (width, height): (u32, u32), to_plane: bool) -> Result<(), &'static str> {
     let colour = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-    let depth = vk::ImageSubresourceLayers::default().aspect_mask(plane).base_array_layer(layer).layer_count(1);
-    let (src, dst) = if to_plane { ((scratch, vk::ImageAspectFlags::COLOR, colour), (image, aspect, depth)) } else { ((image, aspect, depth), (scratch, vk::ImageAspectFlags::COLOR, colour)) };
+    let plane_layers = vk::ImageSubresourceLayers::default().aspect_mask(plane).base_array_layer(layer).layer_count(1);
+    let (src, dst) = if to_plane { ((scratch, vk::ImageAspectFlags::COLOR, colour), (image, aspect, plane_layers)) } else { ((image, aspect, plane_layers), (scratch, vk::ImageAspectFlags::COLOR, colour)) };
+    // The copy touches a multisample depth or stencil aspect: a pool that supports GRAPHICS (VUID-vkCmdCopyImage-commandBuffer-12449). The caller's scope opens the
+    // graphics side batch of a live compute queue here, before either image is used.
+    if !rec.graphics_work() {
+        return Err(rec.failed().unwrap_or(name::IMAGE_MSAA_MOVE_QUEUE));
+    }
     rec.image_use(src.0, src.1, Use::TransferSrc);
     rec.image_use(dst.0, dst.1, Use::TransferDst);
     let cmd = rec.cmd();
     if let Some(why) = rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
         return Err(why);
     }
-    let region = vk::ImageCopy::default().src_subresource(src.2).dst_subresource(dst.2).extent(vk::Extent3D { width: g.width, height: g.height, depth: 1 });
+    let region = vk::ImageCopy::default().src_subresource(src.2).dst_subresource(dst.2).extent(vk::Extent3D { width, height, depth: 1 });
     unsafe { ctx().device.cmd_copy_image(cmd, src.0, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst.0, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]) };
     Ok(())
 }

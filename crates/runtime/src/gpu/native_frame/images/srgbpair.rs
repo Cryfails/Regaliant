@@ -28,7 +28,7 @@ use rdna::seal::{Evaluation, EvaluationPolicy};
 type PairLimits = (u32, u32, u32);
 type PairShape = (u32, u32, u32, u32);
 
-type PairKey = (vk::Format, vk::ImageUsageFlags, bool);
+type PairKey = (vk::Format, vk::Format, vk::ImageUsageFlags, vk::ImageCreateFlags);
 type PairOffer = Result<Option<PairLimits>, vk::Result>;
 type PairOffers = HashMap<PairKey, PairOffer>;
 
@@ -52,13 +52,16 @@ fn srgb_offer_cache_preserves_the_driver_verdict() {
     let mut cache = PairOffers::new();
     let format = vk::Format::R8G8B8A8_UNORM;
     let usage = vk::ImageUsageFlags::SAMPLED;
-    for (cube, usage, returned, expected) in [
-        (false, usage, Ok((16, 6, 3)), Ok(Some((16, 6, 3)))),
-        (true, usage, Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED), Ok(None)),
-        (false, usage | vk::ImageUsageFlags::STORAGE, Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
+    let twin = vk::Format::R8G8B8A8_SRGB;
+    let plain = pair_flags(false);
+    let sparse = sparse::make::sparse_flags(plain);
+    for (flags, usage, returned, expected) in [
+        (plain, usage, Ok((16, 6, 3)), Ok(Some((16, 6, 3)))),
+        (sparse, usage, Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED), Ok(None)),
+        (plain, usage | vk::ImageUsageFlags::STORAGE, Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
             Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)),
     ] {
-        let key = (format, usage, cube);
+        let key = (format, twin, usage, flags);
         assert_eq!(cached_offer(&mut cache, key, || returned), expected);
         assert_eq!(cached_offer(&mut cache, key, || panic!("offer already queried")), expected);
     }
@@ -95,13 +98,53 @@ fn unorm_pair_candidate(format: vk::Format, volume: bool, lists: bool) -> Option
     unorm_couple_of(format).filter(|_| lists && !volume)
 }
 
+/// Keep each 8-bit channel in place between unsigned storage and normalized sampling.
+/// Class compatibility alone would also admit a different channel layout.
+/// Only declare this pair for the flat, single-subresource path whose read
+/// admission can prove the entire current writer. No integer conversion pass.
+pub(in crate::gpu::native_frame::images) fn byte_sample_format(format: vk::Format, volume: bool, layers: u32, levels: u32) -> Option<vk::Format> {
+    if volume || (layers, levels) != (1, 1) {
+        return None;
+    }
+    let sampled = match format {
+        vk::Format::R8_UINT => vk::Format::R8_UNORM,
+        vk::Format::R8G8_UINT => vk::Format::R8G8_UNORM,
+        _ => return None,
+    };
+    format_table::view_compatible(format, sampled).then_some(sampled)
+}
+
+#[test]
+fn byte_sample_pair_requires_a_compatible_single_surface() {
+    use vk::Format as F;
+    assert_eq!(byte_sample_format(F::R8_UINT, false, 1, 1), Some(F::R8_UNORM));
+    assert_eq!(byte_sample_format(F::R8_UINT, true, 1, 1), None);
+    assert_eq!(byte_sample_format(F::R8_UINT, false, 2, 1), None);
+    assert_eq!(byte_sample_format(F::R8_UINT, false, 1, 2), None);
+    assert_eq!(byte_sample_format(F::R8_UNORM, false, 1, 1), None);
+    assert_eq!(byte_sample_format(F::R8_SINT, false, 1, 1), None);
+    assert_eq!(byte_sample_format(F::R16_UINT, false, 1, 1), None);
+    assert_eq!(byte_sample_format(F::R8G8_UINT, false, 1, 1), Some(F::R8G8_UNORM));
+    assert_eq!(byte_sample_format(F::R8G8_UINT, true, 1, 1), None);
+    assert_eq!(byte_sample_format(F::R8G8_UINT, false, 2, 1), None);
+    assert_eq!(byte_sample_format(F::R8G8_UINT, false, 1, 2), None);
+    assert_eq!(byte_sample_format(F::R8G8_SINT, false, 1, 1), None);
+    assert_eq!(byte_sample_format(F::R8G8_UNORM, false, 1, 1), None);
+    assert_eq!(srgb_twin(F::R8G8_UINT), None);
+    assert_eq!(srgb_twin(F::R8_UINT), None);
+}
+
 fn pair_fits((width, height, layers, levels): PairShape, (extent, max_layers, mips): PairLimits) -> bool {
     width <= extent && height <= extent && layers <= max_layers && levels <= mips
 }
 
-fn pair_limits(c: &crate::gpu::vk::Ctx, format: vk::Format, twin: vk::Format,
-    usage: vk::ImageUsageFlags, cube_ok: bool,
-) -> Result<PairLimits, vk::Result> {
+fn pair_flags(cube_ok: bool) -> vk::ImageCreateFlags {
+    vk::ImageCreateFlags::MUTABLE_FORMAT
+        | if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() }
+}
+
+fn pair_limits(c: &crate::gpu::vk::Ctx, key: PairKey) -> Result<PairLimits, vk::Result> {
+    let (format, twin, usage, flags) = key;
     // Vulkan VkImageCreateInfo-pNext-06722:
     // each listed format must be compatible with the image format (or its
     // block-compatible class when permitted). The query tests the exact
@@ -113,12 +156,20 @@ fn pair_limits(c: &crate::gpu::vk::Ctx, format: vk::Format, twin: vk::Format,
         .ty(vk::ImageType::TYPE_2D)
         .tiling(vk::ImageTiling::OPTIMAL)
         .usage(usage)
-        .flags(vk::ImageCreateFlags::MUTABLE_FORMAT
-            | if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
+        .flags(flags)
         .push_next(&mut list);
     let mut out = vk::ImageFormatProperties2::default();
     unsafe { c.instance.get_physical_device_image_format_properties2(c.pdev, &info, &mut out).map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties2")) }?;
+    if flags.contains(vk::ImageCreateFlags::SPARSE_RESIDENCY) {
+        let properties = unsafe { c.instance.get_physical_device_format_properties(c.pdev, twin) };
+        if !properties.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+            return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+        }
+    }
     let p = out.image_format_properties;
+    if !p.sample_counts.contains(vk::SampleCountFlags::TYPE_1) {
+        return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+    }
     Ok((p.max_extent.width.min(p.max_extent.height), p.max_array_layers, p.max_mip_levels))
 }
 
@@ -340,12 +391,12 @@ pub(super) fn observe_pair(spec: &TextureSpec, store: Option<&dyn ImageStore>, w
             let context = crate::gpu::vk::try_ctx();
             plan_held_remake(held, || context.map(|_| crate::gpu::vk::image_format_list()), |format, cube| {
                 let usage = NativeImages::<NoDiag>::usage_of(format, false);
-                let key = (format, usage, cube);
+                let key = (format, twin, usage, pair_flags(cube));
                 let offer = native_offers.0.get(&key).copied().unwrap_or_else(|| {
                     static OFFERS: OnceLock<Mutex<PairOffers>> = OnceLock::new();
                     let mut offers = OFFERS.get_or_init(Default::default).lock().unwrap();
                     cached_offer(&mut offers, key, || {
-                        pair_limits(context.expect("format list offer needs a device"), format, twin, usage, cube)
+                        pair_limits(context.expect("format list offer needs a device"), key)
                     })
                 });
                 (offer, usage)
@@ -463,17 +514,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         cube_ok: bool, volume: bool, shape: PairShape, unorm: bool,
     ) -> Option<vk::Format> {
         let lists = crate::gpu::vk::image_format_list();
-        let twin = pair_candidate(format, volume, lists).or_else(|| unorm.then(|| unorm_pair_candidate(format, volume, lists)).flatten())?;
-        self.cached_pair_offer(format, twin, usage, cube_ok).ok().flatten()
-            .filter(|&limits| pair_fits(shape, limits)).map(|_| twin)
+        let twin = pair_candidate(format, volume, lists)
+            .or_else(|| unorm.then(|| unorm_pair_candidate(format, volume, lists)).flatten())
+            .or_else(|| lists.then(|| byte_sample_format(format, volume, shape.2, shape.3)).flatten())?;
+        self.offered_pair((format, twin, usage, pair_flags(cube_ok)), shape)
     }
 
-    fn cached_pair_offer(&mut self, format: vk::Format, twin: vk::Format,
-        usage: vk::ImageUsageFlags, cube_ok: bool,
-    ) -> PairOffer {
-        cached_offer(&mut self.srgb_views.srgb_limits, (format, usage, cube_ok), || {
-            pair_limits(ctx(), format, twin, usage, cube_ok)
-        })
+    pub(in crate::gpu::native_frame::images) fn sparse_byte_pair_for(&mut self, ask: &super::sparse::make::Ask) -> Option<vk::Format> {
+        let twin = byte_sample_format(ask.format, ask.volume, ask.layers, ask.levels)?;
+        if ask.samples != vk::SampleCountFlags::TYPE_1 || !crate::gpu::vk::image_format_list() {
+            return None;
+        }
+        let flags = ask.flags | vk::ImageCreateFlags::MUTABLE_FORMAT;
+        self.offered_pair((ask.format, twin, ask.usage, flags), (ask.width, ask.height, ask.layers, ask.levels))
+    }
+
+    fn offered_pair(&mut self, key: PairKey, shape: PairShape) -> Option<vk::Format> {
+        cached_offer(&mut self.srgb_views.srgb_limits, key, || pair_limits(ctx(), key))
+            .ok().flatten().filter(|&limits| pair_fits(shape, limits)).map(|_| key.1)
     }
 
     #[inline]
@@ -593,9 +651,8 @@ fn select_held_view<D: ImageDiagnostics, P: EvaluationPolicy>(
         let held = HeldSrgbImage::of(entry, entry.bound_writer == Some(writer()));
         plan_held_remake_evaluated(held, || Some(crate::gpu::vk::image_format_list()), |format, cube| {
             let usage = NativeImages::<D>::usage_of(format, false);
-            let offer = cached_offer(offers, (format, usage, cube), || {
-                pair_limits(ctx(), format, twin, usage, cube)
-            });
+            let key = (format, twin, usage, pair_flags(cube));
+            let offer = cached_offer(offers, key, || pair_limits(ctx(), key));
             (offer, usage)
         }, evaluation)
     }, (), evaluation);
@@ -647,6 +704,8 @@ fn twin_of(e: &Entry, image: vk::Image, memory: vk::DeviceMemory, twin: vk::Form
         stencil_hole: e.stencil_hole,
         stencil_fill: e.stencil_fill,
         stencil_absorbed: e.stencil_absorbed,
+        carried: e.carried.clone(),
+        stencil_served: e.stencil_served,
         stencil_tiled: e.stencil_tiled,
         stencil_sw_mode: e.stencil_sw_mode,
         depth_layout: e.depth_layout,

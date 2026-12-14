@@ -77,6 +77,7 @@ enum Made {
 #[derive(Default)]
 struct CmpStore {
     depth_formats: Vec<vk::Format>,
+    sampled_plane: Option<(vk::Format, vk::ImageAspectFlags)>,
     made: Vec<Made>,
     /// The whole `SampleUses` of each `sampler_compare` call, in order.
     uses: Vec<rs::SampleUses>,
@@ -127,14 +128,15 @@ impl CmpStore {
 
 impl ImageStore for CmpStore {
     fn texture(&mut self, _io: &mut Io<'_>, t: &[u32; 8], _write: bool) -> Result<Surface, &'static str> {
+        let (format, aspect) = self.sampled_plane.unwrap_or((vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH));
         Ok(Surface {
             base: u64::from(t[0]) << 8,
             image: vk::Image::from_raw(u64::from(t[0])),
             view: vk::ImageView::from_raw(u64::from(t[0]) + 0x100),
-            format: vk::Format::D32_SFLOAT,
+            format,
             extent: vk::Extent3D { width: 4, height: 4, depth: 1 },
-            aspect: vk::ImageAspectFlags::DEPTH,
-            image_aspect: vk::ImageAspectFlags::DEPTH,
+            aspect,
+            image_aspect: aspect,
         })
     }
     fn texture_used(&mut self, io: &mut Io<'_>, t: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
@@ -606,6 +608,31 @@ fn a_comparing_bindless_dispatch_writes_the_comparing_samplers_index_in_the_seco
 }
 
 #[test]
+fn bindless_r16_uses_the_layout_of_the_bound_image_plane() {
+    let source: [u32; 8] = [0x10092600, 0xc0700000, 0x0005c00b, 0x90900204, 0, 0x00700000, 0, 0];
+    let view = u64::from(source[0]) + 0x100;
+    for (compared, format, aspect, layout, purpose) in [
+        (true, vk::Format::D16_UNORM, vk::ImageAspectFlags::DEPTH, LAYOUT_DEPTH_READ, Purpose::DepthRead),
+        (false, vk::Format::R16_UNORM, vk::ImageAspectFlags::COLOR, LAYOUT_READ, Purpose::SampledReadOnly),
+    ] {
+        let prog = build(&[(0, compared)]);
+        let (mut t, r) = setup(&prog, true, ssharp(4));
+        put(&mut t.arena.bytes, DESC, &source);
+        let mut st = CmpStore {
+            depth_formats: vec![vk::Format::D16_UNORM],
+            sampled_plane: Some((format, aspect)),
+            ..Default::default()
+        };
+        assert_eq!(go(&mut t, &mut st, prog.p, &r, None), Verdict::Done, "{:?}", t.holes.0);
+        assert_eq!(st.reads, vec![(source, compared)]);
+        let g = t.gpu.lock();
+        let binding = tr::bindless_sampled_binding(0, class());
+        assert!(g.slots.contains_key(&(view, layout.as_raw(), binding)));
+        assert!(g.requests.contains(&(binding, layout.as_raw(), purpose)));
+    }
+}
+
+#[test]
 fn a_bindless_program_with_both_forms_fills_both_dwords_of_the_bind_row_and_a_plain_one_only_the_first() {
     let words = ssharp(4);
     let prog = build(&[(0, false), (0, true)]);
@@ -744,6 +771,12 @@ fn an_image_table_pair_row_has_the_comparing_sampler_in_the_second_half_for_each
         let mut reads = st.reads.clone();
         reads.sort();
         assert_eq!(reads, vec![(entry(0), true), (entry(1), true)]);
+        let binding = tr::bindless_sampled_binding(0, NumClass::Float);
+        for k in 0..2 {
+            let view = u64::from(entry(k)[0]) + 0x100;
+            assert!(g.slots.contains_key(&(view, LAYOUT_DEPTH_READ.as_raw(), binding)));
+        }
+        assert!(g.requests.contains(&(binding, LAYOUT_DEPTH_READ.as_raw(), Purpose::DepthRead)));
         assert!(g.requests.iter().any(|q| q.2 == Purpose::CompareSampler));
     }
     // Both forms through the one table: each half has its own sampler.

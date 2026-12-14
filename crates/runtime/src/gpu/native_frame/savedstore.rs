@@ -14,7 +14,7 @@
 
 use super::issue::allwhy::what_if::translation_seal::{Adopted, stored};
 use crate::gpu::native_pass::direct::store::receipts::{FlatStops, ReceiptFiles};
-use super::compute::{BindKind, ComputeId, ComputeLookup, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, LaxProgram, WhatIfComputeResources};
+use super::compute::{BindKind, ComputeId, ComputeLookup, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, LaxProgram, ReplayKey, WhatIfComputeResources};
 use super::issue::seam::{GfxStage, GraphicsKey, GraphicsProgram, ShaderStore};
 use crate::gpu::native_pass::direct::store::compute::{ComputeIndex, ComputeRegs, receipt_selector};
 use crate::gpu::native_pass::direct::store::startup::{self, BindingClass, GraphicsEntry, NativeStore, StoredBinding};
@@ -82,12 +82,18 @@ struct TranslationReceipts {
     forms: super::forms::FormOrigins,
 }
 
+#[derive(Eq, Hash, PartialEq)]
+enum MissKey {
+    Graphics(GraphicsKey, &'static str),
+    Compute { code: u64, wave64: bool, name: &'static str },
+}
+
 /// A program the live store has no entry for is refused by name and logged once, with its key, for the next store build:
-/// nothing compiles in play (owner D171, G181). One line per (program, refusal name); the lookup of a program the store
+/// nothing compiles in play (owner D171, G181). One line per (lookup key, refusal name); the lookup of a program the store
 /// holds never reaches it. Cost of a miss: one lock and one set probe (a miss is a refusal, the rare path); a hit, none.
 #[derive(Default)]
 pub struct MissLog {
-    seen: Mutex<HashSet<(u8, u64, u64, u64, u64, &'static str)>>,
+    seen: Mutex<HashSet<MissKey>>,
     graphics: std::sync::atomic::AtomicU64,
     compute: std::sync::atomic::AtomicU64,
     /// The write-back marks of the key spec this process asks with (`DeviceFacts::marks`): a miss with it true may be the
@@ -101,11 +107,21 @@ const MISS_LINES_MAX: u64 = 4000;
 impl MissLog {
     /// Notes a refused graphics lookup; the first of its (program, name) logs.
     fn graphics(&self, key: &GraphicsKey, name: &'static str) {
-        let id = (1, key.vertex, key.pixel.unwrap_or(0), key.key.unwrap_or(0), u64::from(key.instance_slot.map_or(0, |s| u16::from(s) + 1)) | u64::from(key.pixel.is_some()) << 16 | u64::from(key.key.is_some()) << 17 | u64::from(key.rt.is_some()) << 18, name);
+        self.graphics_held(key, name, None);
+    }
+
+    /// `graphics`, with the store's own keys for the same stages' code and form (`held_pair_keys`: the keys, and how many). `Some` with
+    /// none held is a pair the store lacks; with some held, the pair is in the store under another key (the draw's record differs from the
+    /// build's in a field the key reads). The lookup answer is not changed by it.
+    fn graphics_held(&self, key: &GraphicsKey, name: &'static str, held: Option<(&[u64], usize)>) {
+        let id = MissKey::Graphics(*key, name);
         if self.seen.lock().insert(id) && self.graphics.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < MISS_LINES_MAX {
             let opt = |v: Option<u64>| v.map_or("none".to_string(), |v| format!("{v:016x}"));
+            let held = held.map_or(String::new(), |(keys, total)| {
+                format!(" held_pair_keys={total}[{}]", keys.iter().map(|k| format!("{k:016x}")).collect::<Vec<_>>().join(","))
+            });
             crate::info!(
-                "NFRAME LIVE store_refused {name} graphics key={} vs={:016x} ps={} instance_slot={} rt={} spec_marks={}",
+                "NFRAME LIVE store_refused {name} graphics key={} vs={:016x} ps={} instance_slot={} rt={} spec_marks={}{held}",
                 opt(key.key), key.vertex, opt(key.pixel), key.instance_slot.map_or("none".to_string(), |s| s.to_string()),
                 match key.rt { None => "none".to_string(), Some(Ok(k)) => format!("{k:016x}"), Some(Err(n)) => n.to_string() }, self.marks
             );
@@ -114,7 +130,7 @@ impl MissLog {
 
     /// Notes a refused compute lookup; the first of its (program, name) logs.
     fn compute(&self, id: &ComputeId, name: &'static str) {
-        let at = (2, id.cs.get(), u64::from(id.spec.wave64), 0, 0, name);
+        let at = MissKey::Compute { code: id.cs.get(), wave64: id.spec.wave64, name };
         if self.seen.lock().insert(at) && self.compute.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < MISS_LINES_MAX {
             crate::info!("NFRAME LIVE store_refused {name} compute id={:016x} wave64={} spec_marks={}", id.cs.get(), id.spec.wave64, self.marks);
         }
@@ -345,15 +361,31 @@ impl SavedStore {
     ) -> Result<SavedStore, String> {
         let whole = note_whole_set(name);
         let c = crate::gpu::vk::ctx();
-        if whole {
-            let record = whole_record(c, root)?;
-            println!("whole-game set {:016x}: keys={} entries={} refused={} (completion record valid for this card and driver)", record.set, record.keys, record.entries, record.refused);
-        }
         // A store of bindless programs (`m1-store/bindless-*`): the draws' keys are of the bindless form.
         crate::gpu::native_pass::direct::store::tool::set_bindless_records(crate::gpu::native_pass::direct::store::shared::is_bindless_root(root));
-        let (store, keys) = NativeStore::load_shared(c, root, name)?;
-        let (compute, report) = startup::load_shared_compute_observing(c, root, &keys, whole, false, loaded)?;
-        println!("shared store {name}: {} graphics keys, {} compute programs loaded ({} with no lowering again), {} failed to load", keys.graphics.len(), report.loaded, report.trusted, report.failed.len());
+        let (store, keys, compute, report) = if whole {
+            let (reload, keys) = reload_whole(c, root, loaded)?;
+            (reload.graphics, keys, reload.compute, reload.report)
+        } else {
+            let (store, keys) = NativeStore::load_shared(c, root, name)?;
+            let (compute, report) = startup::load_shared_compute_observing(c, root, &keys, false, false, startup::load_threads(), loaded)?;
+            (store, keys, compute, report)
+        };
+        let failures = report.failure_count();
+        println!("shared store {name}: {} graphics keys, {} compute programs loaded ({} with no lowering again), {failures} failed to load", keys.graphics.len(), report.loaded, report.trusted);
+        if failures != 0 {
+            println!(
+                "shared store {name}: compute reload errors: record refusals {:?}, absent keys {}, object or index failures {}",
+                report.census.refused, report.absent.len(), report.failed.len()
+            );
+            if let Some(key) = report.absent.first() {
+                let reason = crate::gpu::native_pass::direct::store::shared::STORE_ENTRY_ABSENT;
+                println!("shared store {name}: first absent compute key {key:016x}: {reason}");
+            }
+            if let Some((key, reason)) = report.failed.first() {
+                println!("shared store {name}: first compute object or index failure {key:016x}: {reason}");
+            }
+        }
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let refusals = keys.dispatch.iter().map(|(p, n)| (*p, intern(n))).collect();
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
@@ -412,25 +444,26 @@ pub fn store_key_facts() -> super::stagedecode::DeviceFacts {
     super::stagedecode::DeviceFacts::of_device()
 }
 
-/// The whole-game set is loaded only on its completion record for this card and driver (`wholetool::trusted_record`): its
-/// programs were lowered, made and read back by the build, so the load does not lower them again; no record, or a stale or
-/// invalid one, is refused by name (the start builds the set then; nothing compiles in play).
-fn whole_record(c: &crate::gpu::vk::Ctx, root: &Path) -> Result<crate::gpu::native_pass::direct::store::wholetool::SetRecord, String> {
-    startup::whole_set_record(c, root).map_err(|why| format!("the whole-game set is not loaded: {why}"))
-}
-
-/// The live store's headerless compute programs (`ShaderStore::headerless_compute`), set when the live store is opened.
-static LIVE_HEADERLESS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-
-/// The content hashes of the programs the live store holds that were built from dispatch registers (sorted, without repeats), or None
-/// while no live store is open. The live replay's player asks it once the store is built.
-pub fn live_headerless_compute() -> Option<&'static [u64]> {
-    LIVE_HEADERLESS.get().map(Vec::as_slice)
+/// Preparation and startup use the same strict loader and the same sealed manifest.
+fn reload_whole(
+    c: &crate::gpu::vk::Ctx, root: &Path, loaded: impl FnMut(u64, ash::vk::ShaderEXT, &[u32]),
+) -> Result<(startup::WholeReload, crate::gpu::native_pass::direct::store::shared::KeyList), String> {
+    // The record and its sealed manifest are read before either half starts; their time is its own, not part of "other".
+    let record_at = std::time::Instant::now();
+    let (record, keys) = startup::whole_set_record(c, root)
+        .map_err(|why| format!("the whole-game set is not loaded: {why}"))?;
+    let record_ms = record_at.elapsed().as_millis();
+    let reload = startup::load_whole(c, root, &keys, loaded)?;
+    record.check_reload(reload.coverage)?;
+    let coverage = reload.coverage;
+    crate::info!("whole-game set {:016x}: verified inventory graphics_loaded={} graphics_refused={} compute_loaded={} compute_refused={} excluded={} record_and_manifest_ms={record_ms}",
+        record.set, coverage.graphics_loaded, coverage.graphics_refused, coverage.compute_loaded, record.compute_refused, record.excluded);
+    Ok((reload, keys))
 }
 
 impl SavedStore {
-    /// Load the shared store before the first frame. Shader objects whose binaries Vulkan rejects are rebuilt in
-    /// memory from the store's checked SPIR-V. The persistent store is read only.
+    /// Load the shared store before the first frame. The verified whole-game store requires its
+    /// driver binaries to load. Per-save startup can rebuild from checked SPIR-V in memory.
     pub fn open_live(root: &Path) -> Result<SavedStore, String> {
         let c = crate::gpu::vk::ctx();
         // A store of bindless programs (`m1-store/bindless-*`): the draws' keys are of the bindless form, as `open_shared` takes them.
@@ -438,20 +471,35 @@ impl SavedStore {
         // Every opener of a shared root says whether it is the whole-game set, before its first draw (`note_whole_set`); the whole set
         // loads on its completion record, with no lowering again, as `open_shared` takes it.
         let whole = note_live_root(root)?;
-        if whole {
-            let record = whole_record(c, root)?;
-            crate::info!("whole-game set {:016x}: keys={} entries={} refused={} (completion record valid for this card and driver)", record.set, record.keys, record.entries, record.refused);
-        }
+        // Keep both Vulkan heap queries outside the load timers.
+        let heaps_before = std::env::var_os("DS_COMPUTE_LOAD_TIMING").is_some_and(|value| value == "1")
+            .then(|| c.heap_report());
+        let private_before = crate::gpu::compbench::private_bytes() >> 20;
         let t = std::time::Instant::now();
-        let (store, keys) = NativeStore::load_shared_all(c, root)?;
-        let (compute, report) = startup::load_shared_compute(c, root, &keys, whole, true)?;
+        let (store, keys, compute, report) = if whole {
+            let (reload, keys) = reload_whole(c, root, |_, _, _| {})?;
+            (reload.graphics, keys, reload.compute, reload.report)
+        } else {
+            let (store, keys) = NativeStore::load_shared_all(c, root)?;
+            let (compute, report) = startup::load_shared_compute(c, root, &keys, false, true)?;
+            (store, keys, compute, report)
+        };
         crate::info!(
             "live store {}: {} graphics keys, {} compute programs loaded ({} with no lowering again), {} failed to load, {} ms (the whole store before the first flip; compute objects {} ms on {} threads, {} ms of work)",
             root.display(), keys.graphics.len(), report.loaded, report.trusted, report.failed.len(), t.elapsed().as_millis(),
-            report.wall_us / 1000, startup::load_threads(), report.create_us / 1000
+            report.wall_us / 1000, report.object_threads, report.create_us / 1000
         );
         // Every phase of the load on its own line (the sum over threads where a phase runs on several): a slow start names the phase.
         crate::info!("{}", live_phases_line(t.elapsed().as_millis() as u64, &report));
+        crate::info!("NFRAME LIVE store process memory private_before={private_before} MiB private_after={} MiB", crate::gpu::compbench::private_bytes() >> 20);
+        if let Some(heaps_before) = heaps_before {
+            // The driver reports estimated process usage, which can include concurrent allocations.
+            let heap_usage = if c.memory_budget { "process_estimate_mib" } else { "unavailable" };
+            crate::info!(
+                "NFRAME LIVE store memory heap_usage={heap_usage} before_load=[{heaps_before}] after_load=[{}]",
+                c.heap_report()
+            );
+        }
         // The key spec this process asks the store with (a store miss is named with it: the saved stores were built with the
         // write-back marks off, `replay_cli.rs`, and this process reads the old front end's switches for them, `stagedecode.rs`
         // DeviceFacts::of_device: a miss while `marks` is true may be that mismatch, not a coverage gap, until lane nsrc lands).
@@ -462,10 +510,6 @@ impl SavedStore {
         );
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
-        // The content hashes of the programs this store was built from dispatch registers (the eboot's own, no shader object): the live
-        // replay's player registers a headerless program of a saved frame only if the store holds it (`lr::hdrless`). One pass over the
-        // compute index, once per boot.
-        let _ = LIVE_HEADERLESS.set(compute.from_registers());
         Ok(SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: Some(MissLog::default()), forms: super::forms::FormService::vulkan(false), translation_receipts: None })
     }
 
@@ -481,9 +525,14 @@ fn live_phases_line(total_ms: u64, report: &crate::gpu::native_pass::direct::sto
     let (g, gwork) = startup::graphics_load_ms();
     let r = &report.records;
     let compute_ms = ((report.root_us + report.paths_us + r.wall_us + report.wall_us + report.index_us) / 1000) as u64;
-    let other = total_ms.saturating_sub(g[0] + g[5] + compute_ms);
+    let overlapped = startup::overlapped_halves();
+    let other = unattributed_ms(total_ms, g[0], g[5], compute_ms, overlapped.map(|(wall, _, _)| wall));
+    let halves = match overlapped {
+        Some((wall, gw, cw)) => format!("the halves overlapped for {wall} ms on {gw} graphics + {cw} compute workers, so their walls sum past it"),
+        None => "the halves ran one after the other".to_string(),
+    };
     format!(
-        "live store phases (ms): total {total_ms} = key lists {} + graphics half {} (store root and conflicts {}, threaded stage wall {} of {} work [record {} modules {} binaries {} objects {}], admission in order {}, P7 {}) + compute half {compute_ms} (root {}, paths {},          records wall {} on {} threads of {} work [read {} lowered again {} compared {}], objects wall {} of {} work [file {} recipe {} driver {}], index {}) + other {other}",
+        "live store phases (ms): total {total_ms} ({halves}) = key lists {} + graphics half {} (store root and conflicts {}, threaded stage wall {} of {} work [record {} modules {} binaries {} objects {}], admission in order {}, P7 {}) + compute half {compute_ms} (root {}, paths {},          records wall {} on {} threads of {} work [read {} lowered again {} compared {}], objects wall {} of {} work [file {} recipe {} driver {}], index {}) + other {other}",
         g[0], g[5], g[1], g[2], gwork[0] + gwork[1] + gwork[2] + gwork[3], gwork[0], gwork[1], gwork[2], gwork[3], g[3], g[4],
         report.root_us / 1000, report.paths_us / 1000, r.wall_us / 1000, r.threads, (r.read_us + r.lower_us + r.compare_us) / 1000,
         r.read_us / 1000, r.lower_us / 1000, r.compare_us / 1000, report.wall_us / 1000, report.create_us / 1000,
@@ -491,7 +540,25 @@ fn live_phases_line(total_ms: u64, report: &crate::gpu::native_pass::direct::sto
     )
 }
 
+/// The part of the load's wall that no phase names. Halves that ran one after the other add; halves that overlapped took
+/// `overlap_wall` together, and counting both walls would hide this part (it came out zero) instead of naming it.
+fn unattributed_ms(total: u64, key_lists: u64, graphics: u64, compute: u64, overlap_wall: Option<u64>) -> u64 {
+    total.saturating_sub(key_lists + overlap_wall.unwrap_or(graphics + compute))
+}
+
 impl ComputeStore for SavedStore {
+    fn selected_compute_store_key(
+        &self, id: &ComputeId, header: Option<&DispatchHeader>,
+        specs: Option<(&DispatchSpecs, bool)>, shader: ash::vk::ShaderEXT,
+    ) -> Option<u64> {
+        let lookup = match (specs, header) {
+            (Some((specs, addresses)), _) => ComputeLookup::Specs(specs, addresses),
+            (None, Some(header)) => ComputeLookup::Header(header),
+            (None, None) => ComputeLookup::Id,
+        };
+        self.compute.bound_facts(id, lookup, shader).map(|facts| facts.program_id)
+    }
+
     fn what_if_table_shader(&self, id: &ComputeId, shader: ash::vk::ShaderEXT, code: &[rdna::Inst]) -> Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str> {
         self.compute.what_if_table_shader(id, shader, code).or_else(|name| {
             if name == "table_probe_stored_spec_unavailable" && let Some(lax) = &self.lax {
@@ -544,6 +611,13 @@ impl ComputeSlotSource for Arc<SavedStore> {
 }
 
 impl ComputeStore for Arc<SavedStore> {
+    fn selected_compute_store_key(
+        &self, id: &ComputeId, header: Option<&DispatchHeader>,
+        specs: Option<(&DispatchSpecs, bool)>, shader: ash::vk::ShaderEXT,
+    ) -> Option<u64> {
+        (**self).selected_compute_store_key(id, header, specs, shader)
+    }
+
     fn what_if_table_shader(&self, id: &ComputeId, shader: ash::vk::ShaderEXT, code: &[rdna::Inst]) -> Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str> {
         (**self).what_if_table_shader(id, shader, code)
     }
@@ -636,7 +710,7 @@ impl ShaderStore for Arc<SavedStore> {
         (**self).graphics(key)
     }
 
-    fn headerless_compute(&self) -> Vec<u64> {
+    fn headerless_compute(&self) -> Vec<ReplayKey> {
         (**self).headerless_compute()
     }
 }
@@ -684,15 +758,16 @@ impl ShaderStore for SavedStore {
     ) -> Result<Arc<Adopted>, &'static str> {
         let (id, program, spec, module) =
             self.select_graphics(key, |shared| self.store.what_if_bound_stage(shared, key, stage, shader))?;
-        let expected = match stage {
-            GfxStage::Vertex => rdna::translate::Stage::Vertex,
-            GfxStage::Pixel => rdna::translate::Stage::Fragment,
-        };
-        if spec.stage != expected {
-            return Err("selected_graphics_specialization_invalid");
+        use rdna::translate::Stage;
+        // The store already matched the selected handle. Check that its exact specialization
+        // belongs to this slot, then read only that stage's receipt.
+        match (stage, spec.stage) {
+            (GfxStage::Vertex, Stage::Vertex | Stage::TessEval | Stage::MeshGs(_))
+            | (GfxStage::Pixel, Stage::Fragment) => {}
+            _ => return Err("selected_graphics_specialization_invalid"),
         }
         let files = &self.translation_receipts.as_ref().ok_or(stored::ABSENT)?.files;
-        files.read(id, program, expected, module, &spec.to_words())
+        files.read(id, program, spec.stage, module, &spec.to_words())
     }
 
     fn what_if_bound_compute(
@@ -717,7 +792,7 @@ impl ShaderStore for SavedStore {
         let shader = match stage {
             Stage::Vertex => program.vertex,
             Stage::Fragment => program.pixel.ok_or(MISSING)?,
-            Stage::Compute => return Err(MISSING),
+            Stage::Compute | Stage::MeshGs(_) | Stage::TessEval => return Err(MISSING),
         };
         if stage == Stage::Fragment && program.form.is_some() {
             let source = form.filter(|source| source.code.hash == code.hash).ok_or(MISSING)?;
@@ -788,8 +863,8 @@ impl ShaderStore for SavedStore {
         self.lax.as_ref()?.lookup(id, specs)
     }
 
-    fn headerless_compute(&self) -> Vec<u64> {
-        self.compute.from_registers()
+    fn headerless_compute(&self) -> Vec<ReplayKey> {
+        self.compute.replay_keys()
     }
 
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
@@ -828,7 +903,13 @@ impl SavedStore {
         });
         let made = entry.and_then(program_of).map(Arc::new);
         if let (Err(name), Some(log)) = (&made, &self.misses) {
-            log.graphics(key, name);
+            // Only the rare refusal path scans the store; a refusal that names another cause than a missing key keeps its own line.
+            if *name == "store_miss" && self.shared {
+                let (keys, total) = self.store.held_pair_keys(key.vertex, key.pixel, key.instance_slot, 4);
+                log.graphics_held(key, name, Some((&keys, total)));
+            } else {
+                log.graphics(key, name);
+            }
         }
         made
     }
@@ -861,6 +942,35 @@ impl SavedStore {
 mod tests {
     use super::*;
     use crate::gpu::native_frame::compute::{ComputeSpec, refusal};
+
+    #[test]
+    fn distinct_live_graphics_routes_get_distinct_miss_receipts() {
+        let log = MissLog::default();
+        let first = GraphicsKey { vertex: 4, pixel: Some(7), instance_slot: None, key: Some(1), rt: Some(Ok(2)) };
+        let next = GraphicsKey { rt: Some(Ok(3)), ..first };
+        log.graphics(&first, "store_miss");
+        log.graphics(&first, "store_miss");
+        assert_eq!(log.counts(), (1, 0));
+
+        log.graphics(&next, "store_miss");
+        log.graphics(&next, "store_miss");
+        assert_eq!(log.counts(), (2, 0));
+    }
+
+    #[test]
+    fn a_live_compute_miss_still_counts_code_wave_and_reason() {
+        let log = MissLog::default();
+        let id = |code, wave64| ComputeId {
+            cs: std::num::NonZeroU64::new(code).unwrap(),
+            spec: ComputeSpec { wave64 },
+        };
+        log.compute(&id(4, false), "store_miss");
+        log.compute(&id(4, false), "store_miss");
+        log.compute(&id(4, true), "store_miss");
+        log.compute(&id(4, true), "store_spec_ambiguous");
+        log.compute(&id(5, true), "store_miss");
+        assert_eq!(log.counts(), (0, 4));
+    }
 
     #[test]
     fn translation_seal_whole_graphics_reports_the_key_the_native_lookup_took() {
@@ -949,6 +1059,16 @@ mod tests {
         assert!(crate::gpu::native_frame::stagedecode::whole_rt());
         assert!(!note_whole_set("title-97268901"));
         assert!(!crate::gpu::native_frame::stagedecode::whole_rt());
+    }
+
+    /// Positive: a load whose halves overlapped names the time neither half accounts for against the overlapped wall. Negative: summing both
+    /// walls (the old arithmetic) would hide it, and halves one after the other still add.
+    #[test]
+    fn overlapped_halves_do_not_hide_unattributed_time() {
+        assert_eq!(unattributed_ms(14_000, 0, 9_000, 13_000, Some(12_500)), 1_500);
+        assert_eq!(14_000u64.saturating_sub(9_000 + 13_000), 0);
+        assert_eq!(unattributed_ms(23_000, 300, 9_000, 13_000, None), 700);
+        assert_eq!(unattributed_ms(100, 0, 9_000, 13_000, Some(12_500)), 0);
     }
 
     /// Not a check of the suite (needs the device and a store folder): the live store's load run OFF the game, so its phases have numbers

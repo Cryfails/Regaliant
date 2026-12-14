@@ -19,25 +19,31 @@ const RETURN_VIEW: u32 = 0x8ffa5a;
 const COLOR_INIT: u32 = 0x900568;
 const DEPTH_INIT: u32 = 0x900788;
 const RETIRE: u32 = 0x900bd0;
+const ALTERNATE_VIEWPORT: u32 = 0x913f10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Owner {
     address: u64,
     // Format, type, usage, AA and view flags, in title order.
     bytes: Option<[u8; 5]>,
+    // The owner's own width and height at +0x264/+0x268, read at the bind.
+    extent: Option<(u32, u32)>,
     view: ViewAtBind,
 }
 
 impl Owner {
     fn read(
-        address: u64, read: &impl Fn(u64) -> Option<[u8; 5]>, view: &impl Fn(u64) -> ViewAtBind,
+        address: u64, read: &impl Fn(u64) -> Option<[u8; 5]>, extent: &impl Fn(u64) -> Option<[u8; 8]>,
+        view: &impl Fn(u64) -> ViewAtBind,
     ) -> Self {
         let bytes = address.checked_add(0x60).filter(|_| address != 0).and_then(read);
+        let extent = address.checked_add(0x264).filter(|_| address != 0).and_then(extent)
+            .map(|bytes| (word(&bytes, 0), word(&bytes, 4)));
         let view = match bytes {
             None => ViewAtBind::Unknown,
             Some(bytes) => view(address).verify_owner(bytes),
         };
-        Self { address, bytes, view }
+        Self { address, bytes, extent, view }
     }
 
     fn accepted_color(&self) -> Result<bool, TraceId> {
@@ -55,14 +61,18 @@ struct Binding {
     depth: Owner,
     flags: u32,
     extent: FieldState<(u32, u32)>,
+    // The depth owner's +0x250 extent when +913f10 would take its alternate
+    // path (bit 5 of +0x1e3), `None` when it would not or no depth is bound.
+    depth_alternate: FieldState<Option<(u32, u32)>>,
 }
 
 impl Binding {
     fn read(
         set: &[u8; 80], read_owner: impl Fn(u64) -> Option<[u8; 5]>,
         read_extent: impl Fn(u64) -> Option<[u8; 8]>, read_view: impl Fn(u64) -> ViewAtBind,
+        read_alternate: impl Fn(u64) -> Option<Option<[u8; 4]>>,
     ) -> Self {
-        let depth = Owner::read(qword(set, 0x40), &read_owner, &read_view);
+        let depth = Owner::read(qword(set, 0x40), &read_owner, &read_extent, &read_view);
         let mut colors = [depth; 8];
         for i in 0..colors.len() {
             let address = qword(set, 8 * i);
@@ -72,9 +82,18 @@ impl Binding {
             } else if let Some(prior) = colors[..i].iter().find(|owner| owner.address == address) {
                 *prior
             } else {
-                Owner::read(address, &read_owner, &read_view)
+                Owner::read(address, &read_owner, &read_extent, &read_view)
             };
         }
+        let depth_alternate = match depth.address {
+            0 => FieldState::Read(None),
+            address => match read_alternate(address) {
+                Some(word) => FieldState::Read(word.map(|word| {
+                    super::view_clear::alternate_extent(u32::from_le_bytes(word))
+                })),
+                None => FieldState::Unreadable(trace("alternate_depth_owner_unreadable", ALTERNATE_VIEWPORT)),
+            },
+        };
         let extent = (|| {
             // The setter takes its dimensions from the first usable color,
             // then from depth. The requested viewport is not rendering area.
@@ -85,12 +104,68 @@ impl Binding {
                     break;
                 }
             }
-            let bytes = target.address.checked_add(0x264)
-                .filter(|_| target.address != 0).and_then(read_extent)
-                .ok_or(trace("attachment_extent_source", BIND))?;
-            Ok((word(&bytes, 0), word(&bytes, 4)))
+            target.extent.ok_or(trace("attachment_extent_source", BIND))
         })();
-        Self { colors, depth, flags: word(set, 0x48), extent: outcome(extent) }
+        Self { colors, depth, flags: word(set, 0x48), extent: outcome(extent), depth_alternate }
+    }
+
+    /// Visits every owner the setter binds: each color slot with usage 1 or 3
+    /// (a duplicate address once per slot) and a non-null depth.
+    fn each_attached(&self, mut visit: impl FnMut(&Owner) -> Result<(), TraceId>) -> Result<(), TraceId> {
+        for owner in &self.colors {
+            if owner.accepted_color()? {
+                visit(owner)?;
+            }
+        }
+        if self.depth.address != 0 {
+            visit(&self.depth)?;
+        }
+        Ok(())
+    }
+
+    /// One past the last color slot the setter binds.
+    fn color_count(&self) -> Result<u8, TraceId> {
+        let mut count = 0;
+        for (slot, owner) in self.colors.iter().enumerate() {
+            if owner.accepted_color()? {
+                count = slot as u8 + 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// The whole common extent of the bound owners. Vulkan needs one rendering
+    /// area inside every attachment, so owners of different sizes refuse.
+    fn area(&self) -> Result<(u32, u32), TraceId> {
+        let mut area = None;
+        self.each_attached(|owner| {
+            let extent = owner.extent.ok_or(trace("attachment_extent_unreadable", BIND))?;
+            match area {
+                Some(seen) if seen != extent => Err(trace("bound_attachment_extents_differ", BIND)),
+                _ => {
+                    area = Some(extent);
+                    Ok(())
+                }
+            }
+        })?;
+        match self.depth_alternate {
+            // +913f10 sizes the viewport from +0x250 on this path, so both
+            // title sources must name the same extent.
+            FieldState::Read(Some(alternate)) if Some(alternate) != self.depth.extent => {
+                return Err(trace("alternate_depth_extent_differs", ALTERNATE_VIEWPORT));
+            }
+            FieldState::Read(_) => {}
+            FieldState::Unreadable(why) => return Err(why),
+            FieldState::Unseen => return Err(trace("alternate_depth_owner_unreadable", ALTERNATE_VIEWPORT)),
+            // The bind needs a known area now. A submission-time value
+            // cannot establish that the alternate depth extent agrees.
+            FieldState::AtSubmission => return Err(trace("alternate_depth_pending_submission", ALTERNATE_VIEWPORT)),
+        }
+        match area {
+            None => Err(trace("no_bound_attachment_area", BIND)),
+            Some((0, _) | (_, 0)) => Err(trace("zero_attachment_extent", BIND)),
+            Some(extent) => Ok(extent),
+        }
     }
 
     fn owner(&self, slot: Option<u8>) -> &Owner {
@@ -221,6 +296,13 @@ fn bind(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFail
             VIEWS.get().map_or(ViewAtBind::Unknown, |views| {
                 views.bound(address, args.epoch, mapping)
             })
+        }, |owner| {
+            // One byte, and four more only when +913f10 would take that path.
+            let [flags] = capture.read::<1>(owner.checked_add(0x1e3)?)?;
+            if flags & 0x20 == 0 {
+                return Some(None);
+            }
+            capture.read::<4>(owner.checked_add(0x250)?).map(Some)
         })
     }).ok_or(trace("bound_attachment_copy_unreadable", BIND));
     capture.apply(args.gpr(7), |state, _| state.bind(outcome(binding)))
@@ -717,6 +799,8 @@ const SAMPLES: &str = "pass.attachments.samples";
 const RESOLVE: &str = "pass.attachments.resolve";
 const LOAD_STORE: &str = "pass.attachments.load_store";
 const CLEARS: &str = "pass.attachments.clears";
+const COLOR_COUNT: &str = "pass.attachments.color_count";
+const LAYERS: &str = "pass.attachments.layers";
 
 const OWNER_UNREADABLE: TraceId = trace("attachment_owner_unreadable", BIND);
 const NO_COLOR: u32 = u32::MAX;
@@ -851,6 +935,8 @@ const BASE_FIELDS: &[Field] = &[
     field(RESOLVE, None, LowerLeaf::Missing("no_resolve_receipt")),
     field(LOAD_STORE, None, LowerLeaf::Missing("no_load_store_receipt")),
     field(CLEARS, None, LowerLeaf::Missing("no_ordered_clear_receipt")),
+    field(COLOR_COUNT, None, LowerLeaf::Missing("no_color_count_receipt")),
+    field(LAYERS, None, LowerLeaf::Missing("no_rendering_layer_receipt")),
     Field { source: Source::CardData, ..field(BACKING, None, LowerLeaf::Missing("no_attachment_backing_receipt")) },
 ];
 
@@ -976,13 +1062,23 @@ fn project_binding(field: &Field, binding: &Binding) -> FieldState<Value> {
             Value::U32(aspects.as_raw())
         })),
         VIEW_PARENT | VIEW_MIPS | VIEW_LAYERS | VIEW_FACE => outcome(configured_view(field, binding)),
-        ATTACHMENTS if binding.depth.address == 0 => outcome(effective_colors(binding).map(|_| Value::U32(0))),
+        ATTACHMENTS if binding.depth.address == 0 => outcome(effective_colors(binding).map(|_| EMPTY_SET)),
         ATTACHMENTS => FieldState::Unreadable(trace("reaching_effective_attachments", DISPATCH)),
         BACKING => FieldState::Unreadable(trace("reaching_attachment_backing_version", RETURN_VIEW)),
-        AREA => FieldState::Unreadable(trace("effective_area_from_bound_subresources", BIND)),
-        SAMPLES => FieldState::Unreadable(trace("effective_attachment_sample_count", BIND)),
-        RESOLVE => FieldState::Unreadable(trace("reaching_attachment_resolve_operation", BIND)),
-        LOAD_STORE => FieldState::Unreadable(trace("rendering_boundary_and_load_store_order", BIND)),
+        AREA => outcome(binding.area().map(|(width, height)| Value::Extent(width, height))),
+        COLOR_COUNT => outcome(binding.color_count().map(|count| Value::U32(count.into()))),
+        SAMPLES => outcome(samples(binding)),
+        LAYERS => outcome(layers(binding)),
+        // The bound set has eight colors, depth and flags and no resolve
+        // member. A title resolve is its own later operation, not this pass.
+        RESOLVE => outcome(binding.color_count().map(|_| Value::Bool(false))),
+        // Title targets are plain memory that a pass neither discards nor
+        // replaces, so the native pass keeps prior contents and its writes.
+        // Clears stay ordered events inside the pass. The recorder still has
+        // to prove each image holds the real prior bytes before it loads.
+        LOAD_STORE => outcome(binding.color_count().map(|_| {
+            Value::U32(pack_load_store(ash::vk::AttachmentLoadOp::LOAD, ash::vk::AttachmentStoreOp::STORE))
+        })),
         CLEARS => FieldState::Unreadable(trace("reaching_ordered_clear_events", 0x9133f0)),
         _ => FieldState::Unreadable(trace("unknown_pass_field", BIND)),
     }
@@ -1043,6 +1139,128 @@ fn configured_view(field: &Field, binding: &Binding) -> Result<Value, TraceId> {
     })
 }
 
+fn samples(binding: &Binding) -> Result<Value, TraceId> {
+    let mut mode = None;
+    binding.each_attached(|owner| {
+        let aa = owner.bytes.ok_or(OWNER_UNREADABLE)?[3];
+        match mode {
+            Some(seen) if seen != aa => Err(trace("attachment_aa_modes_differ", BIND)),
+            _ => {
+                mode = Some(aa);
+                Ok(())
+            }
+        }
+    })?;
+    // The owner's anti-aliasing byte at +0x63 is read, but how the target
+    // constructors turn it into a sample count is not traced.
+    Err(match mode {
+        Some(_) => trace("owner_aa_sample_encoding", COLOR_INIT),
+        None => trace("no_bound_attachment_samples", BIND),
+    })
+}
+
+fn layers(binding: &Binding) -> Result<Value, TraceId> {
+    let mut derived = false;
+    binding.each_attached(|owner| {
+        owner.bytes.ok_or(OWNER_UNREADABLE)?;
+        match owner.view.read()?.derived {
+            None => Err(trace("base_view_title_range", 0x9000fd)),
+            Some(_) => {
+                derived = true;
+                Ok(())
+            }
+        }
+    })?;
+    // `view_layers` keeps both derived words. Whether the second is the last
+    // slice or a count is not traced, so no layer count is formed from them.
+    Err(match derived {
+        true => trace("derived_view_slice_word_semantics", RETURN_VIEW),
+        false => trace("no_bound_attachment_layers", BIND),
+    })
+}
+
+fn pack_load_store(load: ash::vk::AttachmentLoadOp, store: ash::vk::AttachmentStoreOp) -> u32 {
+    (load.as_raw() as u32 & 0xffff) | (store.as_raw() as u32) << 16
+}
+
+// Accessors for the direct PC caller. Each takes the value one member's
+// projection of the named field read, and returns `None` for any other shape.
+
+/// `pass.attachments.area`: the rendering area covering every bound owner.
+pub(in crate::gpu::native_pass) fn attachment_area(value: &Value) -> Option<ash::vk::Rect2D> {
+    match *value {
+        Value::Extent(width, height) if width != 0 && height != 0 => Some(ash::vk::Rect2D {
+            offset: ash::vk::Offset2D { x: 0, y: 0 },
+            extent: ash::vk::Extent2D { width, height },
+        }),
+        _ => None,
+    }
+}
+
+/// `pass.attachments.color_count`: one past the last bound color slot.
+pub(in crate::gpu::native_pass) fn attachment_color_count(value: &Value) -> Option<u8> {
+    match *value {
+        Value::U32(count) if count <= 8 => Some(count as u8),
+        _ => None,
+    }
+}
+
+/// `pass.attachments.load_store`: the load and store operations for every
+/// attachment of the pass.
+pub(in crate::gpu::native_pass) fn attachment_load_store(
+    value: &Value,
+) -> Option<(ash::vk::AttachmentLoadOp, ash::vk::AttachmentStoreOp)> {
+    let Value::U32(packed) = *value else { return None };
+    let load = ash::vk::AttachmentLoadOp::from_raw((packed & 0xffff) as i32);
+    let store = ash::vk::AttachmentStoreOp::from_raw((packed >> 16) as i32);
+    use ash::vk::{AttachmentLoadOp as Load, AttachmentStoreOp as Store};
+    let known = matches!(load, Load::LOAD | Load::CLEAR | Load::DONT_CARE)
+        && matches!(store, Store::STORE | Store::DONT_CARE);
+    known.then_some((load, store))
+}
+
+/// `pass.attachments.resolve`: whether the pass resolves at its end.
+pub(in crate::gpu::native_pass) fn attachment_resolve(value: &Value) -> Option<bool> {
+    match *value {
+        Value::Bool(resolve) => Some(resolve),
+        _ => None,
+    }
+}
+
+/// `pass.attachments`: the one set this reader encodes, a bind with neither a
+/// depth owner nor an accepted color. Any other set refuses at the reader.
+pub(in crate::gpu::native_pass) fn attachment_set_empty(value: &Value) -> bool {
+    *value == EMPTY_SET
+}
+
+const EMPTY_SET: Value = Value::U32(0);
+
+// The same decoders as methods, so the direct state reaches them through the
+// reader's value type and each field is decoded only beside its encoding.
+impl Value {
+    pub(in crate::gpu::native_pass) fn pass_area(&self) -> Option<ash::vk::Rect2D> {
+        attachment_area(self)
+    }
+
+    pub(in crate::gpu::native_pass) fn pass_color_count(&self) -> Option<u8> {
+        attachment_color_count(self)
+    }
+
+    pub(in crate::gpu::native_pass) fn pass_load_store(
+        &self,
+    ) -> Option<(ash::vk::AttachmentLoadOp, ash::vk::AttachmentStoreOp)> {
+        attachment_load_store(self)
+    }
+
+    pub(in crate::gpu::native_pass) fn pass_resolve(&self) -> Option<bool> {
+        attachment_resolve(self)
+    }
+
+    pub(in crate::gpu::native_pass) fn pass_attachments_empty(&self) -> bool {
+        attachment_set_empty(self)
+    }
+}
+
 const fn trace(reason: &'static str, next_rva: u32) -> TraceId {
     TraceId { reason, next_rva }
 }
@@ -1074,8 +1292,188 @@ mod tests {
         bytes[0x48..0x4c].copy_from_slice(&flags.to_le_bytes());
         Binding::read(
             &bytes, |at| (at != 0x360).then_some([8, 0, 2, 0, 0]), |_| Some([0; 8]),
-            |_| ViewAtBind::Unknown,
+            |_| ViewAtBind::Unknown, |_| Some(None),
         )
+    }
+
+    /// A bind whose owners all read, with each owner's extent, anti-aliasing
+    /// byte and view given per address. The depth owner takes `alternate`.
+    fn sized(
+        colors: [u64; 8], depth: u64, extent: impl Fn(u64) -> Option<(u32, u32)>, aa: impl Fn(u64) -> u8,
+        view: impl Fn(u64) -> ViewAtBind, alternate: Option<Option<u32>>,
+    ) -> Binding {
+        let mut bytes = [0; 80];
+        for (at, owner) in colors.into_iter().chain([depth]).enumerate() {
+            bytes[at * 8..at * 8 + 8].copy_from_slice(&owner.to_le_bytes());
+        }
+        Binding::read(
+            &bytes, |at| Some([28, 0, 1, aa(at - 0x60), 0]),
+            |at| extent(at - 0x264).map(|(w, h)| {
+                let mut out = [0; 8];
+                out[..4].copy_from_slice(&w.to_le_bytes());
+                out[4..].copy_from_slice(&h.to_le_bytes());
+                out
+            }),
+            view, |_| alternate.map(|word| word.map(u32::to_le_bytes)),
+        )
+    }
+
+    fn derived(layer: u32) -> ViewAtBind {
+        let normalized = NormalizedView { parent: 0x900, words: [0, layer, layer, 0, 0, 1, 0, 0] };
+        ViewAtBind::Read(View {
+            owner: [28, 0, 1, 0, 0], format: ViewFormat::Color(primary_inputs(28, false).unwrap()),
+            derived: Some(normalized),
+        })
+    }
+
+    fn reason(state: FieldState<Value>) -> &'static str {
+        match state {
+            FieldState::Unreadable(why) => why.reason,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn area_waits_for_a_deferred_depth_extent_before_accepting_it() {
+        let mut binding = sized([0; 8], 0x500, |_| Some((640, 360)), |_| 0, |_| ViewAtBind::Unknown, Some(None));
+        binding.depth_alternate = FieldState::AtSubmission;
+        assert_eq!(reason(leaf(AREA, None, &binding)), "alternate_depth_pending_submission");
+        binding.depth_alternate = FieldState::Read(Some((640, 360)));
+        assert_eq!(leaf(AREA, None, &binding), FieldState::Read(Value::Extent(640, 360)));
+    }
+
+    #[test]
+    fn area_is_the_common_extent_of_every_bound_owner() {
+        let same = |_| Some((1920, 1080));
+        let binding = sized([0x100, 0, 0x300, 0, 0, 0, 0, 0], 0x500, same, |_| 0, |_| ViewAtBind::Unknown, Some(None));
+        assert_eq!(leaf(AREA, None, &binding), FieldState::Read(Value::Extent(1920, 1080)));
+        assert_eq!(attachment_area(&Value::Extent(1920, 1080)), Some(ash::vk::Rect2D {
+            offset: ash::vk::Offset2D { x: 0, y: 0 }, extent: ash::vk::Extent2D { width: 1920, height: 1080 },
+        }));
+        // The alternate depth path agrees: (w - 1) | (h - 1) << 16.
+        let packed = 1919 | 1079 << 16;
+        let binding = sized([0; 8], 0x500, same, |_| 0, |_| ViewAtBind::Unknown, Some(Some(packed)));
+        assert_eq!(leaf(AREA, None, &binding), FieldState::Read(Value::Extent(1920, 1080)));
+        // The requested extent still comes from the first usable color alone.
+        let binding = sized([0x100, 0, 0, 0, 0, 0, 0, 0], 0x500,
+            |at| Some(if at == 0x100 { (640, 360) } else { (1920, 1080) }), |_| 0, |_| ViewAtBind::Unknown, Some(None));
+        assert_eq!(leaf(EXTENT, None, &binding), FieldState::Read(Value::Extent(640, 360)));
+    }
+
+    #[test]
+    fn area_refuses_differing_unreadable_zero_alternate_and_empty_binds() {
+        let unknown = |_| ViewAtBind::Unknown;
+        let binding = sized([0x100, 0, 0, 0, 0, 0, 0, 0], 0x500,
+            |at| Some(if at == 0x100 { (640, 360) } else { (1920, 1080) }), |_| 0, unknown, Some(None));
+        assert_eq!(reason(leaf(AREA, None, &binding)), "bound_attachment_extents_differ");
+        let binding = sized([0x100, 0, 0, 0, 0, 0, 0, 0], 0x500,
+            |at| (at == 0x100).then_some((640, 360)), |_| 0, unknown, Some(None));
+        assert_eq!(reason(leaf(AREA, None, &binding)), "attachment_extent_unreadable");
+        let binding = sized([0; 8], 0x500, |_| Some((0, 1080)), |_| 0, unknown, Some(None));
+        assert_eq!(reason(leaf(AREA, None, &binding)), "zero_attachment_extent");
+        let binding = sized([0; 8], 0x500, |_| Some((1920, 1080)), |_| 0, unknown, Some(Some(639 | 359 << 16)));
+        assert_eq!(leaf(AREA, None, &binding), FieldState::Unreadable(
+            trace("alternate_depth_extent_differs", ALTERNATE_VIEWPORT)));
+        let binding = sized([0; 8], 0x500, |_| Some((1920, 1080)), |_| 0, unknown, None);
+        assert_eq!(reason(leaf(AREA, None, &binding)), "alternate_depth_owner_unreadable");
+        let binding = sized([0; 8], 0, |_| Some((1920, 1080)), |_| 0, unknown, None);
+        assert_eq!(reason(leaf(AREA, None, &binding)), "no_bound_attachment_area");
+        // An owner the setter does not select as color is not an attachment.
+        let mut binding = sized([0x100, 0x200, 0, 0, 0, 0, 0, 0], 0,
+            |at| Some(if at == 0x100 { (640, 360) } else { (1920, 1080) }), |_| 0, unknown, Some(None));
+        binding.colors[1].bytes = Some([28, 0, 0, 0, 0]);
+        assert_eq!(leaf(AREA, None, &binding), FieldState::Read(Value::Extent(640, 360)));
+        binding.colors[1].bytes = None;
+        assert_eq!(leaf(AREA, None, &binding), FieldState::Unreadable(OWNER_UNREADABLE));
+        assert_eq!(attachment_area(&Value::Extent(0, 4)), None);
+        assert_eq!(attachment_area(&Value::U32(4)), None);
+    }
+
+    #[test]
+    fn color_count_load_store_and_resolve_follow_the_bound_set() {
+        let unknown = |_| ViewAtBind::Unknown;
+        let binding = sized([0x100, 0, 0x300, 0, 0, 0, 0, 0], 0x500, |_| Some((64, 64)), |_| 0, unknown, Some(None));
+        assert_eq!(leaf(COLOR_COUNT, None, &binding), FieldState::Read(Value::U32(3)));
+        let value = match leaf(LOAD_STORE, None, &binding) {
+            FieldState::Read(value) => value,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(attachment_load_store(&value), Some((
+            ash::vk::AttachmentLoadOp::LOAD, ash::vk::AttachmentStoreOp::STORE)));
+        assert_eq!(leaf(RESOLVE, None, &binding), FieldState::Read(Value::Bool(false)));
+        assert_eq!(attachment_color_count(&Value::U32(3)), Some(3));
+        assert_eq!(attachment_resolve(&Value::Bool(false)), Some(false));
+        let depth_only = sized([0; 8], 0x500, |_| Some((64, 64)), |_| 0, unknown, Some(None));
+        assert_eq!(leaf(COLOR_COUNT, None, &depth_only), FieldState::Read(Value::U32(0)));
+        // An unreadable color owner leaves the attachment set, and every
+        // choice that depends on it, unread.
+        let mut binding = binding;
+        binding.colors[2].bytes = None;
+        for name in [COLOR_COUNT, LOAD_STORE, RESOLVE] {
+            assert_eq!(leaf(name, None, &binding), FieldState::Unreadable(OWNER_UNREADABLE), "{name}");
+        }
+        assert_eq!(attachment_color_count(&Value::U32(9)), None);
+        assert_eq!(attachment_load_store(&Value::U32(7)), None);
+        assert_eq!(attachment_load_store(&Value::Bool(false)), None);
+        assert_eq!(attachment_resolve(&Value::U32(0)), None);
+    }
+
+    #[test]
+    fn samples_and_layers_stay_unread_by_name() {
+        let binding = sized([0x100, 0, 0, 0, 0, 0, 0, 0], 0, |_| Some((64, 64)), |_| 0, |_| derived(3), Some(None));
+        assert_eq!(leaf(SAMPLES, None, &binding), FieldState::Unreadable(trace("owner_aa_sample_encoding", COLOR_INIT)));
+        assert_eq!(leaf(LAYERS, None, &binding), FieldState::Unreadable(
+            trace("derived_view_slice_word_semantics", RETURN_VIEW)));
+        let binding = sized([0x100, 0x200, 0, 0, 0, 0, 0, 0], 0, |_| Some((64, 64)), |at| (at == 0x200) as u8,
+            |_| ViewAtBind::Unknown, Some(None));
+        assert_eq!(reason(leaf(SAMPLES, None, &binding)), "attachment_aa_modes_differ");
+        assert_eq!(leaf(LAYERS, None, &binding), FieldState::Unreadable(trace("unknown_since_enable", DERIVE)));
+        let base = |_| ViewAtBind::Read(View {
+            owner: [28, 0, 1, 0, 0], format: ViewFormat::Color(primary_inputs(28, false).unwrap()), derived: None,
+        });
+        let binding = sized([0x100, 0, 0, 0, 0, 0, 0, 0], 0, |_| Some((64, 64)), |_| 0, base, Some(None));
+        assert_eq!(reason(leaf(LAYERS, None, &binding)), "base_view_title_range");
+        let empty = sized([0; 8], 0, |_| None, |_| 0, |_| ViewAtBind::Unknown, None);
+        assert_eq!(reason(leaf(SAMPLES, None, &empty)), "no_bound_attachment_samples");
+        assert_eq!(reason(leaf(LAYERS, None, &empty)), "no_bound_attachment_layers");
+    }
+
+    #[test]
+    fn only_a_bind_with_no_depth_and_no_color_reads_as_the_empty_attachment_set() {
+        let unknown = |_| ViewAtBind::Unknown;
+        let empty = sized([0; 8], 0, |_| Some((64, 64)), |_| 0, unknown, Some(None));
+        let value = match leaf(ATTACHMENTS, None, &empty) {
+            FieldState::Read(value) => value,
+            other => panic!("{other:?}"),
+        };
+        assert!(value.pass_attachments_empty());
+        // A bound color or depth owner is a set this reader cannot name views for.
+        let color = sized([0x100, 0, 0, 0, 0, 0, 0, 0], 0, |_| Some((64, 64)), |_| 0, unknown, Some(None));
+        assert_eq!(reason(leaf(ATTACHMENTS, None, &color)), "reaching_color_write_and_export_masks");
+        let depth = sized([0; 8], 0x500, |_| Some((64, 64)), |_| 0, unknown, Some(None));
+        assert_eq!(reason(leaf(ATTACHMENTS, None, &depth)), "reaching_effective_attachments");
+        for other in [Value::U32(1), Value::Formats([None; 8]), Value::Address(0), Value::Bool(false)] {
+            assert!(!other.pass_attachments_empty(), "{other:?}");
+        }
+        // The methods the direct state calls are the free decoders.
+        let area = Value::Extent(64, 32);
+        assert_eq!(area.pass_area(), attachment_area(&area));
+        assert_eq!(Value::U32(8).pass_color_count(), Some(8));
+        assert_eq!(Value::U32(9).pass_color_count(), None);
+        let clear = Value::U32(pack_load_store(ash::vk::AttachmentLoadOp::CLEAR, ash::vk::AttachmentStoreOp::DONT_CARE));
+        assert_eq!(clear.pass_load_store(), Some((ash::vk::AttachmentLoadOp::CLEAR, ash::vk::AttachmentStoreOp::DONT_CARE)));
+        assert_eq!(Value::Bool(true).pass_resolve(), Some(true));
+        assert_eq!(Value::U32(1).pass_resolve(), None);
+    }
+
+    #[test]
+    fn every_pass_field_the_typed_state_names_is_a_pass_reader_field() {
+        for name in [AREA, SAMPLES, LOAD_STORE, LAYERS, RESOLVE, COLOR_COUNT, ATTACHMENTS, CONFIGURED] {
+            assert!(FIELDS.iter().any(|field| field.name == name), "{name}");
+        }
+        for (i, a) in FIELDS.iter().enumerate() {
+            assert!(FIELDS[..i].iter().all(|b| (a.name, a.slot) != (b.name, b.slot)), "{}", a.name);
+        }
     }
 
     fn leaf(name: &str, slot: Option<u8>, binding: &Binding) -> FieldState<Value> {

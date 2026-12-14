@@ -381,6 +381,8 @@ pub struct FormatPlan {
     pub attrs: Vec<AttrFetch>,
     pub texels: Vec<TexelAccess>,
     pub unpacked: Vec<UnpackFetch>,
+    /// Highest instruction byte offset for each resource that can use a device-resolved, aligned dword unpack.
+    pub device_unpack_offsets: Vec<(usize, u32)>,
 }
 
 impl FormatPlan {
@@ -392,6 +394,10 @@ impl FormatPlan {
     /// Whether a vertex attribute has no input variable under a device with `limit` vertex input Locations (`AttrFetch::past`).
     pub fn any_past(&self, limit: u32) -> bool {
         self.attrs.iter().any(|a| a.past(limit))
+    }
+
+    pub fn device_unpack_offset(&self, res: usize) -> Option<u32> {
+        self.device_unpack_offsets.iter().find_map(|&(r, offset)| (r == res).then_some(offset))
     }
 
     /// The number class the texel accesses of a resource share and whether any of them stores.
@@ -499,6 +505,19 @@ fn decide(
         let unpacked_by = |a: &Access| if a.store { None } else { a.own_format.and_then(unpack_of) };
         let (raw, rest): (Vec<&Access>, Vec<&Access>) = mine.iter().partition(|a| unpacked_by(a).is_some());
         if !raw.is_empty() {
+            if rest.is_empty() {
+                // The addressed unpack reads dwords. One aligned dword makes the formatted access all-or-nothing,
+                // and an out-of-range result has no implicit, potentially nonzero, component.
+                let highest_offset = raw.iter().try_fold(0, |highest, a| {
+                    let unpack = unpacked_by(a)?;
+                    (unpack.dwords() == 1 && u32::from(a.comps) <= unpack.comps()
+                        && !a.offen && a.soffset == 128 && a.offset % 4 == 0)
+                        .then_some(u32::max(highest, a.offset))
+                });
+                if let Some(offset) = highest_offset {
+                    out.device_unpack_offsets.push((i, offset));
+                }
+            }
             out.forms.push((i, Form::Unpacked));
             for a in raw {
                 out.unpacked.push(UnpackFetch { pc: a.pc, res: i, unpack: unpacked_by(a).unwrap(), comps: a.comps });
@@ -673,6 +692,29 @@ mod tests {
         d.own_format = Some(56);
         d.offen = true;
         assert_eq!(plan_of(&[d], false).unwrap().forms, vec![(0, Form::Unpacked)]);
+    }
+
+    #[test]
+    fn device_unpack_requires_aligned_complete_dwords_and_no_other_form() {
+        let mut a = access(2, F, IX_VERTEX);
+        a.own_format = Some(56);
+        a.offset = 4;
+        let mut b = a.clone();
+        b.pc = 4;
+        b.offset = 12;
+        assert_eq!(plan_of(&[a.clone(), b.clone()], true).unwrap().device_unpack_offset(0), Some(12));
+        assert_eq!(plan_of(&[a.clone()], false).unwrap().device_unpack_offset(0), Some(4));
+        for bad in [
+            Access { offset: 5, ..b.clone() },
+            Access { offen: true, ..b.clone() },
+            Access { soffset: 0, ..b.clone() },
+            Access { own_format: Some(77), ..b.clone() },
+            Access { own_format: Some(22), ..b.clone() },
+            Access { own_format: None, ..b.clone() },
+            Access { store: true, ..b.clone() },
+        ] {
+            assert_eq!(plan_of(&[a.clone(), bad], true).unwrap().device_unpack_offset(0), None);
+        }
     }
 
     #[test]

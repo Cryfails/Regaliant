@@ -12,6 +12,7 @@
 //! * 1_5_5_5 (134): `A1B5G5R5_UNORM_PACK16` (A bit 15, B 10..14, G 5..9, R 0..4; Vulkan 1.4 or `VK_KHR_maintenance5`); where the device
 //!   does not offer it, `A1R5G5B5_UNORM_PACK16` (A bit 15, R 10..14, G 5..9, B 0..4).
 //! * 5_5_5_1 (135): `R5G5B5A1_UNORM_PACK16` (R 11..15, G 6..10, B 1..5, A bit 0): stored channel 0 (the one bit) is its A.
+//! * 4_4 (137): `R4G4_UNORM_PACK8` (R in bits 4..7, G in bits 0..3; Vulkan Formats): the T# names its channels from the least significant bits up (`rdna::format`, `bits` [4, 4]), so stored channel 0 (x) is the low nibble, which is G, and stored channel 1 (y) is R: `chan` is `[1, 0, 2, 3]`. The device's reported features decide it like every format here; no Vulkan version or extension gate is involved.
 //!
 //! A format whose stored channels run the other way round than the Vulkan format's components carries `chan`: stored channel `i` is
 //! Vulkan component `chan[i]` (0 R, 1 G, 2 B, 3 A). The view's component mapping and the DCC clear value are put through it, so the
@@ -35,7 +36,7 @@
 //! A format here is taken only where the device reports its features (`VkFormatProperties::optimalTilingFeatures`): sampled, both
 //! transfer directions, and linear filtering for a normalized or float one (an integer format has none). A device that offers no
 //! candidate gets the named refusal `texture_format_not_offered`; the T# is a hole, never a near format.
-//! Cost: none per frame; a table lookup per T# use for the nine formats here and none for any other (one device query per format,
+//! Cost: none per frame; a table lookup per T# use for the ten formats here and none for any other (one device query per format,
 //! kept). The 10_10_10_2 repack is one rotate per texel in the CPU detile of an upload, for those textures only.
 
 #[cfg(test)]
@@ -93,6 +94,8 @@ fn candidates(id: u16) -> Option<(usize, &'static [Cand])> {
     const P_UINT: &[Cand] = &[Cand { format: F::A2B10G10R10_UINT_PACK32, chan: REPACKED }];
     const P_SINT: &[Cand] = &[Cand { format: F::A2B10G10R10_SINT_PACK32, chan: REPACKED }];
     const A4444: &[Cand] = &[Cand { format: F::A4B4G4R4_UNORM_PACK16, chan: IDENTITY_CHAN }, Cand { format: F::R4G4B4A4_UNORM_PACK16, chan: REVERSED }];
+    // 4_4: R4G4 holds R in bits 4..7 and G in bits 0..3; stored x is the low nibble (G) and stored y the high one (R) (the module doc).
+    const R4G4: &[Cand] = &[Cand { format: F::R4G4_UNORM_PACK8, chan: [1, 0, 2, 3] }];
     Some(match id {
         44 => (0, P_UNORM),
         45 => (1, P_SNORM),
@@ -103,6 +106,7 @@ fn candidates(id: u16) -> Option<(usize, &'static [Cand])> {
         134 => (6, A1555),
         135 => (7, A5551),
         136 => (8, A4444),
+        137 => (9, R4G4),
         _ => return None,
     })
 }
@@ -173,11 +177,11 @@ fn choose(candidates: &[Cand], offer: &DeviceOffer<'_>) -> Result<NativeFormat, 
 type SampledResult = Result<NativeFormat, &'static str>;
 
 /// Bounded cache owned by the logical device. Base formats bypass it.
-pub(crate) struct SampledFormatCache([std::sync::OnceLock<SampledResult>; 9]);
+pub(crate) struct SampledFormatCache([std::sync::OnceLock<SampledResult>; 10]);
 
 impl SampledFormatCache {
     pub(crate) const fn new() -> Self {
-        Self([const { std::sync::OnceLock::new() }; 9])
+        Self([const { std::sync::OnceLock::new() }; 10])
     }
 
     fn resolve(&self, index: usize, candidates: &[Cand], offer: &DeviceOffer<'_>) -> SampledResult {
@@ -414,9 +418,9 @@ mod tests {
     fn the_new_texture_formats_are_taken_only_where_the_device_offers_them() {
         use vk::Format as F;
         let none = offer(true, &[]);
-        let all = offer(true, &[F::A2B10G10R10_UNORM_PACK32, F::A2B10G10R10_UINT_PACK32, F::A2B10G10R10_SNORM_PACK32, F::A2B10G10R10_SINT_PACK32, F::A4B4G4R4_UNORM_PACK16, F::R4G4B4A4_UNORM_PACK16, F::A1B5G5R5_UNORM_PACK16_KHR, F::A1R5G5B5_UNORM_PACK16, F::R5G5B5A1_UNORM_PACK16]);
+        let all = offer(true, &[F::A2B10G10R10_UNORM_PACK32, F::A2B10G10R10_UINT_PACK32, F::A2B10G10R10_SNORM_PACK32, F::A2B10G10R10_SINT_PACK32, F::A4B4G4R4_UNORM_PACK16, F::R4G4B4A4_UNORM_PACK16, F::A1B5G5R5_UNORM_PACK16_KHR, F::A1R5G5B5_UNORM_PACK16, F::R5G5B5A1_UNORM_PACK16, F::R4G4_UNORM_PACK8]);
         // A device that reports nothing: every new format is the named refusal; the old table's formats still map (no question asked).
-        for id in [44u16, 45, 48, 49, 51, 55, 134, 135, 136] {
+        for id in [44u16, 45, 48, 49, 51, 55, 134, 135, 136, 137] {
             assert_eq!(resolve_in(id, &none), Err(name::TEXTURE_FORMAT_NOT_OFFERED), "id {id}");
         }
         for id in [1u16, 20, 56, 50, 54, 71, 133, 36, 130] {
@@ -430,6 +434,11 @@ mod tests {
         assert_eq!(r(136), NativeFormat { format: F::A4B4G4R4_UNORM_PACK16, chan: IDENTITY_CHAN });
         assert_eq!(r(134), NativeFormat { format: F::A1B5G5R5_UNORM_PACK16_KHR, chan: IDENTITY_CHAN });
         assert_eq!(r(135), NativeFormat { format: F::R5G5B5A1_UNORM_PACK16, chan: REVERSED });
+        assert_eq!(r(137), NativeFormat { format: F::R4G4_UNORM_PACK8, chan: [1, 0, 2, 3] });
+        // Bit level (Vulkan Formats: R4G4 has R in bits 4..7, G in bits 0..3): the byte 0xA5 holds stored x = 5 (low nibble) and y = 0xA, which are the components G and R.
+        let nibbles = [0xA5u8 >> 4, 0xA5 & 0xF];
+        let order = r(137).chan;
+        assert_eq!([5, 0xA], [0, 1].map(|i| nibbles[order[i] as usize]));
         // The fallbacks: no A4B4G4R4 (R4G4B4A4, the reverse order); no maintenance5 (A1R5G5B5); 5551 has no other candidate.
         let no4 = offer(true, &[F::R4G4B4A4_UNORM_PACK16, F::R5G5B5A1_UNORM_PACK16]);
         assert_eq!(resolve_in(136, &no4), Ok(NativeFormat { format: F::R4G4B4A4_UNORM_PACK16, chan: REVERSED }));
@@ -446,16 +455,25 @@ mod tests {
         assert_eq!(resolve_in(51, &weak), Err(name::TEXTURE_FORMAT_NOT_OFFERED));
         assert_eq!(resolve_in(55, &weak).unwrap().format, F::A2B10G10R10_SINT_PACK32);
         assert_eq!(resolve_in(136, &weak), Err(name::TEXTURE_FORMAT_NOT_OFFERED));
+        // 4_4 (R4G4, Vulkan 1.0: no maintenance5 or 4444 report involved): a device that lacks any one required feature has no 4_4, and one that offers only its neighbours gets no near format.
+        for missing in [Ff::SAMPLED_IMAGE, Ff::SAMPLED_IMAGE_FILTER_LINEAR, Ff::TRANSFER_SRC, Ff::TRANSFER_DST] {
+            let mut part = offer(true, &[]);
+            part.1.insert(F::R4G4_UNORM_PACK8, full() & !missing);
+            assert_eq!(resolve_in(137, &part), Err(name::TEXTURE_FORMAT_NOT_OFFERED), "without {missing:?}");
+        }
+        assert_eq!(resolve_in(137, &offer(false, &[F::R4G4_UNORM_PACK8])), Ok(NativeFormat { format: F::R4G4_UNORM_PACK8, chan: [1, 0, 2, 3] }));
+        assert_eq!(resolve_in(137, &offer(true, &[F::R8G8_UNORM, F::R8_UNORM, F::R4G4B4A4_UNORM_PACK16])), Err(name::TEXTURE_FORMAT_NOT_OFFERED));
         // The layouts no Vulkan format has stay unmapped (10_10_10_2 USCALED and SSCALED, 11_11_10 and the rest): not a device question.
         for id in [46u16, 47, 52, 53, 30, 31, 32, 33, 34, 35, 37, 38, 39, 40, 41, 42, 43] {
             assert_eq!(resolve_in(id, &all), Err(name::TEXTURE_FORMAT), "id {id}");
         }
         // The kind of a candidate is the kind of its T# format.
-        for id in [51u16, 55, 134, 135, 136, 44, 45, 48, 49] {
+        for id in [51u16, 55, 134, 135, 136, 137, 44, 45, 48, 49] {
             let f = kind_format(id).unwrap();
             assert_eq!(format!("{f:?}").contains("SINT"), id == 55 || id == 49);
         }
         assert_eq!(kind_format(56), Some(F::R8G8B8A8_UNORM));
+        assert_eq!(kind_format(137), Some(F::R4G4_UNORM_PACK8));
         assert_eq!(kind_format(46), None);
         assert_eq!(kind_format(47), None);
     }
@@ -566,12 +584,15 @@ mod tests {
         assert_eq!(view_dst_sel(&t(135, dst([4, 5, 6, 7]))), dst([7, 6, 5, 4]));
         assert_eq!(view_dst_sel(&t(135, dst([7, 1, 0, 4]))), dst([4, 1, 0, 7]));
         assert_eq!(view_dst_sel(&t(136, dst([4, 5, 6, 7]))), dst([4, 5, 6, 7]), "A4B4G4R4 is the identity order");
+        // 4_4 as R4G4: x and y name the components G and R (4 to 5, 5 to 4); z and w keep their own.
+        assert_eq!(view_dst_sel(&t(137, dst([4, 5, 6, 7]))), dst([5, 4, 6, 7]));
         // A device that offers only R4G4B4A4: the reversed order, so the key follows it.
         made_up_device(Some((true, [(vk::Format::R4G4B4A4_UNORM_PACK16, full())].into_iter().collect())));
         assert_eq!(view_dst_sel(&t(136, dst([4, 5, 6, 7]))), dst([7, 6, 5, 4]));
         // A device that offers none: the word is left as it is (the texture is refused).
         made_up_device(Some((true, HashMap::new())));
         assert_eq!(view_dst_sel(&t(136, dst([7, 6, 5, 4]))), dst([7, 6, 5, 4]));
+        assert_eq!(view_dst_sel(&t(137, dst([4, 5, 6, 7]))), dst([4, 5, 6, 7]));
         made_up_device(None);
     }
 }
@@ -617,10 +638,44 @@ mod cache_tests {
     }
 
     #[test]
+    fn the_four_four_format_is_queried_once_per_device_and_needs_no_version_or_extension() {
+        use vk::Format as F;
+        let (index, choices) = candidates(137).unwrap();
+        assert_eq!((index, choices.len()), (9, 1));
+        assert_eq!((choices[0].format, choices[0].chan), (F::R4G4_UNORM_PACK8, [1, 0, 2, 3]));
+        // Offered: one device query, kept; neither maintenance5 nor the 4444 report matters.
+        let calls = Cell::new(0);
+        let offered = |f: vk::Format| {
+            calls.set(calls.get() + 1);
+            assert_eq!(f, F::R4G4_UNORM_PACK8);
+            required(f)
+        };
+        let device = DeviceOffer { maintenance5: false, core_4444: false, features: &offered };
+        let cache = SampledFormatCache::new();
+        for _ in 0..3 {
+            assert_eq!(cache.resolve(index, choices, &device), Ok(NativeFormat { format: F::R4G4_UNORM_PACK8, chan: [1, 0, 2, 3] }));
+        }
+        assert_eq!(calls.get(), 1);
+        // Not offered: the named refusal, kept too (one query, no near format).
+        let asked = Cell::new(0);
+        let none = |f: vk::Format| {
+            asked.set(asked.get() + 1);
+            assert_eq!(f, F::R4G4_UNORM_PACK8);
+            vk::FormatFeatureFlags::empty()
+        };
+        let device = DeviceOffer { maintenance5: true, core_4444: true, features: &none };
+        let cache = SampledFormatCache::new();
+        for _ in 0..3 {
+            assert_eq!(cache.resolve(index, choices, &device), Err(name::TEXTURE_FORMAT_NOT_OFFERED));
+        }
+        assert_eq!(asked.get(), 1);
+    }
+
+    #[test]
     fn each_required_sampled_feature_is_checked() {
         use vk::Format as F;
         use vk::FormatFeatureFlags as B;
-        for (id, fmt) in [(44, F::A2B10G10R10_UNORM_PACK32), (48, F::A2B10G10R10_UINT_PACK32)] {
+        for (id, fmt) in [(44, F::A2B10G10R10_UNORM_PACK32), (48, F::A2B10G10R10_UINT_PACK32), (137, F::R4G4_UNORM_PACK8)] {
             for bit in [B::SAMPLED_IMAGE, B::TRANSFER_SRC, B::TRANSFER_DST, B::SAMPLED_IMAGE_FILTER_LINEAR] {
                 let full = required(fmt);
                 let without = |f| { assert_eq!(f, fmt); full & !bit };

@@ -100,8 +100,10 @@ pub struct PointerBind {
 
 /// The bytes an unproven pointer at `base` is bound as (see the module text). `device_cap`: the device's storage-range limit when the
 /// range is bound as a storage descriptor, None when it is read by address (the VkBuffer behind it, the arena run, is the limit).
+#[track_caller]
 pub fn pointer_extent(arena: &dyn Arena, images: &dyn ImageStore, base: u64, write: bool, device_cap: Option<u64>) -> Result<PointerBind, &'static str> {
-    let mut len = arena.pointer_extent(base, write)?;
+    let map_len = arena.pointer_extent(base, write)?;
+    let mut len = map_len;
     let mut cut = None;
     let mut cut_at = |len: &mut u64, at: u64, why: &'static str| {
         if at < *len {
@@ -123,42 +125,60 @@ pub fn pointer_extent(arena: &dyn Arena, images: &dyn ImageStore, base: u64, wri
     }
     cut_at(&mut len, SHADER_LEN_MAX, name::GLOBAL_EXTENT_OVER_4G);
     len &= !3;
-    let run = arena_run(arena, base, len);
+    let probe_len = len;
+    let (run, arena_refusal) = arena_run(arena, base, probe_len);
     cut_at(&mut len, run, name::ARENA_GAP);
-    if let Some(why) = cut {
-        note_cut(why);
+    if let Some(why) = cut && first_cut(why) {
+        let caller = std::panic::Location::caller();
+        let file = caller.file().rsplit(['/', '\\']).next().unwrap_or("<unknown>");
+        let line = caller.line();
+        let need = if write { "gpu_write" } else { "gpu_read" };
+        let (full_refusal, edge_refusal) = arena_refusal.map_or(("-", "-"), |r| (r.full, r.edge));
+        crate::warn!(
+            "native_frame: pointer extent cut by {why} (first of its kind) caller={file}:{line} base={base:#x} need={need} \
+             map_len={map_len:#x} probe_len={probe_len:#x} bound_len={len:#x} full_refusal={full_refusal} edge_refusal={edge_refusal}"
+        );
     }
     Ok(PointerBind { len, cut })
 }
 
-/// The longest whole-dword length up to `len` that the arena holds as one device run from `base`: `len` itself in one locate when it
-/// does, else a binary search over locate.
-fn arena_run(arena: &dyn Arena, base: u64, len: u64) -> u64 {
-    if len == 0 || arena.locate(GuestRange { base, len }).is_ok() {
-        return len;
+#[derive(Debug, PartialEq, Eq)]
+struct ArenaRefusal {
+    full: &'static str,
+    edge: &'static str,
+}
+
+/// The longest whole-dword length up to `len` that the arena holds as one device run from `base`. When cut, retain the
+/// locate answers for the full request and the smallest refused prefix, one dword longer than the returned length.
+fn arena_run(arena: &dyn Arena, base: u64, len: u64) -> (u64, Option<ArenaRefusal>) {
+    if len == 0 {
+        return (0, None);
     }
+    let Err(full) = arena.locate(GuestRange { base, len }) else {
+        return (len, None);
+    };
+    let mut edge = full;
     let (mut lo, mut hi) = (0u64, len / 4);
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        if arena.locate(GuestRange { base, len: mid * 4 }).is_ok() {
-            lo = mid;
-        } else {
-            hi = mid - 1;
+        match arena.locate(GuestRange { base, len: mid * 4 }) {
+            Ok(_) => lo = mid,
+            Err(why) => {
+                hi = mid - 1;
+                edge = why;
+            }
         }
     }
-    lo * 4
+    let bound = lo * 4;
+    (bound, (bound < len).then_some(ArenaRefusal { full, edge }))
 }
 
 /// The process's count of each cut (the report's named lines: a cut is never silent).
 static CUTS: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 const CUT_NAMES: [&str; 4] = [name::GLOBAL_EXTENT_IMAGE_CUT, name::GLOBAL_EXTENT_OVER_DEVICE_LIMIT, name::GLOBAL_EXTENT_OVER_4G, name::ARENA_GAP];
 
-fn note_cut(why: &'static str) {
-    if let Some(i) = CUT_NAMES.iter().position(|n| *n == why) {
-        if CUTS[i].fetch_add(1, Ordering::Relaxed) == 0 {
-            crate::warn!("native_frame: pointer extent cut by {why} (first of its kind; the shader names every lane past the bound length)");
-        }
-    }
+fn first_cut(why: &'static str) -> bool {
+    CUT_NAMES.iter().position(|n| *n == why).is_some_and(|i| CUTS[i].fetch_add(1, Ordering::Relaxed) == 0)
 }
 
 /// A replay's map table for the frame it answers for (`Save::maps`, `maps-<i>.bin`, sorted and checked by the reader), read once per
@@ -227,5 +247,45 @@ pub(crate) mod fixture {
                 None => Err(super::name::GLOBAL_EXTENT_NO_MAP_TABLE),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ArenaRefusal, arena_run, fixture::MapArena};
+    use crate::gpu::native_frame::{compute::GuestRange, issue::seam::{Arena, BufRef}};
+
+    #[test]
+    fn ptrext_preserves_full_and_first_refused_dword() {
+        struct RefusedTail(MapArena);
+
+        impl Arena for RefusedTail {
+            fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+                if r.len >= 0x40 {
+                    return Err("import_refused");
+                }
+                self.0.locate(r).map_err(|_| "pending_cp_effect")
+            }
+
+            fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+                self.0.read(r, out)
+            }
+
+            fn save_hole(&self, r: GuestRange) -> Option<&str> {
+                self.0.save_hole(r)
+            }
+        }
+
+        let base = 0x1000;
+        let arena = RefusedTail(MapArena { recs: None, run: (base, base + 0x10), image: None });
+        assert_eq!(
+            arena_run(&arena, base, 0x40),
+            (0x10, Some(ArenaRefusal { full: "import_refused", edge: "pending_cp_effect" }))
+        );
+        assert_eq!(arena_run(&arena, base, 0x10), (0x10, None));
+        assert_eq!(
+            arena_run(&arena, base + 0x10, 0x4),
+            (0, Some(ArenaRefusal { full: "pending_cp_effect", edge: "pending_cp_effect" }))
+        );
     }
 }

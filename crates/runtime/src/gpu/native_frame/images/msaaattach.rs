@@ -133,7 +133,8 @@ impl AttachJob {
 
 /// Records the passes of `jobs` into `cb` (outside a rendering instance; the image is in `COLOR_ATTACHMENT_OPTIMAL`, the caller's `image_use` of
 /// `Use::Color`): per job one rendering instance with LOAD and STORE (the samples a draw does not write keep their contents) and one draw of three
-/// vertices per sample under that sample's mask. Cost: see the module text.
+/// vertices per sample under that sample's mask. Cost: see the module text. Graphics-only work (VUID-vkCmdBeginRendering-commandBuffer-cmdpool): `cb` must be a
+/// graphics pool's, so the only caller, `msaamove::attach_pass`, records it inside a `graphics_scoped` scope (a graphics side batch on a live compute queue).
 pub(in crate::gpu::native_frame::images) fn record_store(cb: vk::CommandBuffer, jobs: &[AttachJob]) -> Result<(), &'static str> {
     let c = ctx();
     // Every pipeline is made before the first command is recorded: a refusal leaves nothing half recorded.

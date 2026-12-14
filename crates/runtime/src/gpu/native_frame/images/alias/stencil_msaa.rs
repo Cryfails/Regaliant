@@ -28,18 +28,26 @@ use super::Spans;
 /// What a write's spans give the stencil plane of a partner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::gpu::native_frame::images) struct StencilPart {
-    /// The layers of the stencil plane the spans cover whole.
+    /// The layers of the stencil plane the spans cover whole, and those covered in part that `stencil_split_with`'s `part_ok` accepted.
     pub layers: Vec<u32>,
-    /// The spans of those layers (the writer's bytes, as the debt's alias spans).
+    /// The spans of those layers (the writer's bytes, as the debt's alias spans: a layer covered in part has the write's own bytes only).
     pub spans: Vec<(u64, u64)>,
     /// The spans minus the whole stencil plane's memory: what the depth plane's rules decide.
     pub rest: Vec<(u64, u64)>,
 }
 
 /// The part of the write `spans` that lies on the stencil plane of the partner `p`, or None when it meets none (or `p` has no stencil plane). Err: it meets the
-/// plane and the engine cannot give the plane its bytes (a plane of one sample, HTILE on the image, no route for the device's report, a layout addrlib has no
+/// plane and the engine cannot give the plane its bytes (a plane of one sample, HTILE on the plane, no route for the device's report, a layout addrlib has no
 /// multisample form of, a layer covered in part): the caller keeps today's mark. Pure; a few comparisons.
 pub(in crate::gpu::native_frame::images) fn stencil_split(p: &Entry, spans: &[(u64, u64)], caps: TransferCaps) -> Result<Option<StencilPart>, &'static str> {
+    stencil_split_with(p, spans, caps, &|_| false)
+}
+
+/// [`stencil_split`] where `part_ok(y)` says a layer `y` the write covers in part can be served in three steps as a one-sample plane's (ALIAS-09-part, `refill_stencil_owed`):
+/// the aspect's own bytes beside the part are written back to the arena first, so the arena holds the memory's newest bytes of the whole layer when the layer is stored
+/// from it. Such a layer is in `layers` with only the write's own bytes in `spans`; any other layer covered in part is the refusal it always was. A partner with
+/// HTILE on the depth plane only (its stencil plane plain: the plane's bytes are texels) is served as an uncompressed one (the plane's own `is_plain`, not the image's).
+pub(in crate::gpu::native_frame::images) fn stencil_split_with(p: &Entry, spans: &[(u64, u64)], caps: TransferCaps, part_ok: &dyn Fn(u32) -> bool) -> Result<Option<StencilPart>, &'static str> {
     let Some(plane) = p.depth_layout.and_then(|d| d.stencil) else { return Ok(None) };
     let r = plane.range();
     let (lo, hi) = (r.base, r.base.saturating_add(r.len));
@@ -50,7 +58,7 @@ pub(in crate::gpu::native_frame::images) fn stencil_split(p: &Entry, spans: &[(u
     if inside.is_empty() {
         return Ok(None);
     }
-    if p.samples <= 1 || p.compressed() {
+    if p.samples <= 1 || !plane.is_plain() {
         return Err(name::IMAGE_GUEST_DEPTH_UNSERVED);
     }
     msaaroute::stencil_route_for(p, caps)?;
@@ -78,7 +86,12 @@ pub(in crate::gpu::native_frame::images) fn stencil_split(p: &Entry, spans: &[(u
                 layers.push(y);
                 layer_spans.push((a, z));
             }
-            // A layer covered in part: the rest of its bytes are not proven the memory's.
+            // A layer covered in part: served in three steps when the rest of its bytes are proven the memory's (`part_ok`), else not proven.
+            Some(_) if part_ok(y) => {
+                layers.push(y);
+                let mut on = merged[at..].iter().take_while(|s| s.0 < z).map(|s| (s.0.max(a), s.1.min(z))).filter(|s| s.0 < s.1).collect::<Vec<_>>();
+                layer_spans.append(&mut on);
+            }
             Some(_) => return Err(name::IMAGE_GUEST_DEPTH_UNSERVED),
         }
     }
@@ -147,6 +160,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             (plane, plane.msaa_layout().ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?)
         };
         let whole = plane.range();
+        let own = self.stencil_refill_sync_plan(io.arena, base, layers.iter().copied())?;
+        self.stencil_sync_run(io, &[own])?;
         // Nothing is recorded before every layer's source is known to be readable: the syncs first, then the sources, then the one store.
         let mut fills: Vec<msaaimg::Fill> = Vec::with_capacity(layers.len());
         let c = ctx();
@@ -187,6 +202,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if rec.cells.is_empty() && !rec.all && rec.stencil.is_empty() {
                 self.refills.refill.stale.remove(&base);
             }
+        }
+        // The aspect holds the arena's bytes of these layers now (a fill from the arena heals a mark that was `Lost`).
+        for &y in &layers {
+            self.stencil_mark_equal(base, y, true);
         }
         self.refills.refill.alias_counts[1] += layers.len() as u64;
         self.refills.refill.counts[1] += layers.len() as u64;

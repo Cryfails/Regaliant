@@ -1560,7 +1560,7 @@ A7 SPOTCAP_CALLER_READS view=6 reads="));
         use crate::gpu::native_frame::images::vkformat::made_up_device;
         made_up_device(None);
         let refusal = |format: u16, state: SpotTexture| texture_refusal(&tsharp(0x1000, format, 0, 9), state, Some(KB));
-        for format in [44u16, 45, 46, 47, 48, 49, 51, 52, 53, 55, 134, 135, 136, 0, 3, 30, 37] {
+        for format in [44u16, 45, 46, 47, 48, 49, 51, 52, 53, 55, 134, 135, 136, 137, 0, 3, 30, 37] {
             assert_eq!(refusal(format, SpotTexture::Unkeyed), Some(Refusal::FmtUnmapped), "format {format}");
             assert!(!old_core_holds_format(format), "format {format}");
         }

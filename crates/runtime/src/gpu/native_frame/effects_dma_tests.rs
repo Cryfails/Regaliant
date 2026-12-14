@@ -39,6 +39,8 @@ struct NoDevice {
     vals: [AtomicU64; MAX_QUEUES],
     top: [AtomicU64; MAX_QUEUES],
     next: AtomicU64,
+    /// Every device submit call: the queue and the batch values it carried, in call order.
+    calls: Mutex<Vec<(usize, Vec<u64>)>>,
 }
 
 impl NoDevice {
@@ -46,6 +48,10 @@ impl NoDevice {
         for s in 0..MAX_QUEUES {
             self.vals[s].fetch_max(self.top[s].load(Ordering::SeqCst), Ordering::SeqCst);
         }
+    }
+
+    fn calls(&self) -> Vec<(usize, Vec<u64>)> {
+        self.calls.lock().clone()
     }
 }
 
@@ -61,6 +67,7 @@ impl Backend for NoDevice {
         for i in items {
             self.top[slot].fetch_max(i.value, Ordering::SeqCst);
         }
+        self.calls.lock().push((slot, items.iter().map(|i| i.value).collect()));
         Ok(())
     }
     fn value(&self, slot: usize) -> Result<u64, BackendError> {
@@ -261,6 +268,61 @@ impl H {
         self.reader.skips.add_into(&mut m);
         m
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// RELEASE_MEM labels: the batch goes to the device at the packet; the word is written only when it is done
+// ---------------------------------------------------------------------------------------------
+
+/// A 32-bit label (RELEASE_MEM data_sel 1) of `value` at `a`.
+fn label_release_at(a: u64, value: u32) -> Vec<u32> {
+    pkt(op::RELEASE_MEM, &[0x28 | (5 << 8), 1 << 29, lo(a), hi(a), value, 0, 0])
+}
+
+/// RELEASE_MEM with an interrupt and no write (data_sel 0, int_sel 2): an effect with no word.
+fn interrupt_release() -> Vec<u32> {
+    pkt(op::RELEASE_MEM, &[0x28 | (5 << 8), 2 << 24, lo(LABEL), hi(LABEL), 0, 0, 0])
+}
+
+fn call_values(h: &H) -> Vec<Vec<u64>> {
+    h.dev.calls().into_iter().map(|c| c.1).collect()
+}
+
+#[test]
+fn release_label_batch_is_submitted_at_its_packet_and_written_only_when_done() {
+    let mut h = H::new(Mode::Recording);
+    let other = LABEL + 0x100;
+    h.submit(&cat_all(&[label_release(), label_release_at(other, 9)]));
+    assert!(h.reader.stops.is_empty(), "{:?}", h.reader.stops);
+    assert_eq!(call_values(&h), vec![vec![1], vec![2]], "each label's batch goes to the device at its own packet, in value order");
+    let writer = h.dev.calls()[0].0;
+    let foreign = (writer + 1) % MAX_QUEUES;
+    let s = h.spine.clone().unwrap();
+    // Submitted is not done: the CPU effect stays pending, memory keeps its bytes, a foreign GPU read of the word is refused.
+    assert_eq!((h.host.get(LABEL), h.host.get(other)), (0, 0));
+    assert!(s.gpu_read_hits_cp_effect(foreign, LABEL, LABEL + 4));
+    assert!(s.gpu_read_hits_cp_effect(foreign, other, other + 4));
+    h.finish();
+    assert_eq!((h.host.get(LABEL), h.host.get(other)), (7, 9));
+    assert!(!s.gpu_read_hits_cp_effect(foreign, LABEL, other + 4), "published once its batch is done");
+}
+
+#[test]
+fn release_without_a_label_keeps_its_batch_for_the_submission_end() {
+    let mut h = H::new(Mode::Recording);
+    h.submit(&cat_all(&[interrupt_release(), interrupt_release()]));
+    assert!(h.reader.stops.is_empty(), "{:?}", h.reader.stops);
+    assert_eq!(call_values(&h), vec![vec![1, 2]], "no word to publish: one device call at the end of the submission");
+}
+
+#[test]
+fn release_label_without_a_live_engine_keeps_its_batch_for_the_submission_end() {
+    let mut h = H::new(Mode::Idle);
+    h.reader.live = None;
+    h.submit(&cat_all(&[label_release(), label_release_at(LABEL + 0x100, 9)]));
+    assert!(h.reader.stops.is_empty(), "{:?}", h.reader.stops);
+    assert_eq!(call_values(&h), vec![vec![1, 2]]);
+    assert_eq!(h.host.get(LABEL), 0, "not written before its batch is done");
 }
 
 /// Runs `packets` behind a pending label in a recording rig, and the same without a live engine; returns both.

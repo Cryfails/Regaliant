@@ -551,6 +551,67 @@ fn a_store_through_a_dcc_t_sharp_voids_the_pending_metadata_fills_over_its_metad
 }
 
 #[test]
+fn an_unrun_store_voids_only_the_metadata_of_the_levels_and_layers_its_t_sharp_views() {
+    use metaclear::Found;
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let on = DCC_ENABLE | DCC_PIPE_ALIGNED;
+    let words = |width: u32, height: u32| {
+        let (width, height) = (width - 1, height - 1);
+        [0x0010_0000, (71 << 20) | ((width & 3) << 30), (width >> 2) | (height << 14), dst | (27 << 20) | (9 << 28), 0, 0, on | (0x80 << 24), 0x0010_ea7f]
+    };
+    let lo = 0x10ea_7f80_00u64;
+    let filled = |size: u64| {
+        let mut s = NativeImages::new();
+        s.meta_filled(GuestRange { base: lo, len: size }, 0x1234_5678);
+        s
+    };
+    let kept = |s: &metaclear::Pending, a: u64, b: u64| matches!(s.find(lo + a, lo + b), Found::Whole(_));
+    let gone = |s: &metaclear::Pending, a: u64, b: u64| s.find(lo + a, lo + b) == Found::None;
+    // The write voids `void` of a `size` byte extent, and the bytes on each side of it stay.
+    let run = |w: [u32; 8], size: u64, void: (u64, u64)| {
+        let mut s = filled(size);
+        ImageStore::unrun_texture_write(&mut s, &w);
+        assert!(gone(&s.refills.meta, void.0, void.1), "{void:x?}");
+        if void.0 > 0 {
+            assert!(kept(&s.refills.meta, 0, void.0), "{void:x?}");
+        }
+        if void.1 < size {
+            assert!(kept(&s.refills.meta, void.1, size), "{void:x?}");
+        }
+    };
+    // 1920x1080 RGBA16F of four levels: level 3 at 0..0x1000, level 2 to 0x3000, level 1 to 0x9000, level 0 to 0x1d000.
+    let mut chain = words(1920, 1080);
+    chain[5] = 3 << 4;
+    chain[3] |= 3 << 16;
+    let view = |first: u32, last: u32| {
+        let mut w = chain;
+        w[3] = (w[3] & !(0xff << 12)) | (first << 12) | (last << 16);
+        w
+    };
+    run(view(1, 1), 0x1d000, (0x3000, 0x9000));
+    run(view(0, 0), 0x1d000, (0x9000, 0x1d000));
+    run(view(1, 2), 0x1d000, (0x1000, 0x9000));
+    // A view of the whole chain, and a single level resource, void their whole extent as before.
+    run(view(0, 3), 0x1d000, (0, 0x1d000));
+    run(words(3840, 2160), 0x48000, (0, 0x48000));
+    // A 2D array of two slices: the view of the second slice leaves the first slice's metadata; both slices void both.
+    let mut array = words(3840, 2160);
+    array[3] = (array[3] & 0x0fff_ffff) | (13 << 28);
+    array[4] = 1;
+    let mut second = array;
+    second[4] = 1 | (1 << 16);
+    run(second, 0x90000, (0x48000, 0x90000));
+    run(array, 0x90000, (0, 0x90000));
+    // A chain the T# does not prove (MAX_MIP 0 under a LAST_LEVEL above 0) voids from its address on, as before.
+    let mut open = chain;
+    open[5] = 0;
+    let mut s = filled(0x1d000);
+    s.meta_filled(GuestRange { base: lo + 0x40000, len: 0x100 }, 0x1111_1111);
+    ImageStore::unrun_texture_write(&mut s, &open);
+    assert!(gone(&s.refills.meta, 0, 0x1d000) && gone(&s.refills.meta, 0x40000, 0x40100));
+}
+
+#[test]
 fn the_extent_of_a_texture_dcc_is_addrlibs_for_the_allocation_the_t_sharp_describes() {
     // RGBA16F in 64 KiB R_X (27) with the DCC fields of the T#: pipe aligned (w6 bit 19), compression enable (bit 21),
     // the metadata address 0x10ea7f8000 (address bits 47:8 = 0x10ea7f80: low byte in w6 bits 31:24, the rest in w7).
@@ -858,10 +919,10 @@ fn r5_resource_level_zero_is_counted_by_name_and_refuses_nothing() {
 /// sampled view and for a storage view, never given a stand-in format.
 #[test]
 fn r5_a_format_id_without_a_vulkan_format_is_refused_by_name_for_sampled_and_storage_views() {
-    // The ids the rows name (93 ids, the nine of the native map `vkformat` (44, 45, 48, 49, 51, 55, 134, 135, 136) aside; the storage rows add the sRGB and block formats, which refuse at the device: `image_create_failed`).
-    const NAMED: [u32; 93] = [
+    // The ids the rows name (92 ids, the ten of the native map `vkformat` (44, 45, 48, 49, 51, 55, 134, 135, 136, 137) aside; the storage rows add the sRGB and block formats, which refuse at the device: `image_create_failed`).
+    const NAMED: [u32; 92] = [
         0, 3, 4, 9, 10, 16, 17, 25, 26, 30, 31, 32, 33, 34, 35, 37, 38, 39, 40, 41, 42, 43, 46, 47, 52, 53, 58, 59, 67, 68, 72, 73, 74, 131,
-        137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 265, 266,
+        138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 265, 266,
         267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286, 287, 288, 289, 290, 291, 292,
     ];
     let undefined = (78..=127).chain([155]).chain(183..=264).chain(293..=511);
@@ -874,16 +935,19 @@ fn r5_a_format_id_without_a_vulkan_format_is_refused_by_name_for_sampled_and_sto
         let store = ImageUses { store: true, forms: envelope::F_STORE, ..Default::default() };
         assert_eq!(texture_spec_view(&w, false, store, true).unwrap_err(), name::TEXTURE_FORMAT, "storage, format {id}");
     }
-    assert_eq!(n, 93 + 352);
-    // The nine the native map has (`vkformat`: 2_10_10_10 SNORM and SINT, 1_5_5_5, 5_5_5_1, 4_4_4_4, 10_10_10_2 UNORM, SNORM, UINT and SINT) are still refused, by their
+    assert_eq!(n, 92 + 352);
+    // The ten the native map has (`vkformat`: 2_10_10_10 SNORM and SINT, 1_5_5_5, 5_5_5_1, 4_4_4_4, 4_4, 10_10_10_2 UNORM, SNORM, UINT and SINT) are still refused, by their
     // own name, on a device that reports none of their formats; a device that offers them maps them (`the_new_texture_formats_decode_and_clear_in_the_formats_own_order`).
     super::super::tsharp::vkformat::made_up_device(Some((true, std::collections::HashMap::new())));
-    for id in [44u32, 45, 48, 49, 51, 55, 134, 135, 136] {
+    for id in [44u32, 45, 48, 49, 51, 55, 134, 135, 136, 137] {
         let store = ImageUses { store: true, forms: envelope::F_STORE, ..Default::default() };
         assert_eq!(texture_spec(&with_format(id)).unwrap_err(), name::TEXTURE_FORMAT_NOT_OFFERED, "sampled, format {id}");
         assert_eq!(texture_spec_view(&with_format(id), false, store, true).unwrap_err(), name::TEXTURE_FORMAT_NOT_OFFERED, "storage, format {id}");
     }
     super::super::tsharp::vkformat::made_up_device(None);
+    // A device that offers R4G4 maps T# 4_4 as it: stored x is the low nibble, which is Vulkan G, so `chan` is [1, 0, 2, 3].
+    let r4g4 = texture_spec(&with_format(137)).unwrap();
+    assert_eq!((r4g4.format, r4g4.chan), (vk::Format::R4G4_UNORM_PACK8, [1, 0, 2, 3]));
     // Must change nothing: the formats the game uses still map (the title's T#s of `TITLE_ASSETS` decode to their Vulkan formats).
     assert_eq!(texture_spec(&with_format(56)).unwrap().format, vk::Format::R8G8B8A8_UNORM);
     assert!(texture_spec(&with_format(169)).is_ok());
@@ -1140,7 +1204,7 @@ fn r5_each_gap_and_reserved_bit_refuses_by_its_own_name() {
 fn a_storage_view_of_a_format_with_another_channel_order_is_refused_by_name() {
     use super::super::tsharp::vkformat::made_up_device;
     made_up_device(None);
-    for (id, order) in [(44u32, false), (45, false), (48, false), (49, false), (135, false), (136, true), (134, true), (51, true), (55, true), (56, true), (50, true), (54, true)] {
+    for (id, order) in [(44u32, false), (45, false), (48, false), (49, false), (135, false), (137, false), (136, true), (134, true), (51, true), (55, true), (56, true), (50, true), (54, true)] {
         let s = texture_spec(&with_format(id)).unwrap();
         assert_eq!(s.chan == [0, 1, 2, 3], order, "format {id}");
         assert_eq!(storage_view_refusal(&s, true), (!order).then_some(name::TEXTURE_STORAGE_CHANNEL_ORDER), "format {id}");

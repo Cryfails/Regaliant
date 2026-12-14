@@ -23,6 +23,8 @@ pub(super) struct DepthBindings {
     pub(super) stencil_of: HashMap<u64, u64>,
     /// Depth images lent to the colour image that holds their plane (`depth_lend.rs`).
     pub(super) lent: depth_lend::Lends,
+    /// The scratch depth images of the PRT fault round trip (covdbz6, `prtscratch.rs`).
+    pub(super) prt_scratch: super::prtscratch::PrtScratches,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -223,6 +225,32 @@ fn checked_range(base: u64, stride: u64, first: u32, count: u32) -> Option<Guest
     Some(GuestRange { base, len })
 }
 
+/// What a colour image written over a depth plane's memory cannot give the depth bind back: the plane's HTILE (a colour image holds
+/// none, so the guest's metadata describes tiles the texels do not carry) or the colour image's own texels (compressed bytes are the
+/// console's, not texels). `None`: the colour image's texels are the plane's bytes. Pure.
+fn storage_gap(plane_plain: bool, colour_compressed: bool) -> Option<&'static str> {
+    match (plane_plain, colour_compressed) {
+        (true, false) => None,
+        (false, false) => Some("plane_htile_backed"),
+        (true, true) => Some("colour_compressed"),
+        (false, true) => Some("plane_htile_backed_and_colour_compressed"),
+    }
+}
+
+/// One line for each of the first refusals of `colour_source`, naming the missing half of the proof with the facts the engine holds
+/// (cost: a relaxed counter load on a refusal, nothing on a pass).
+#[cold]
+fn trace_storage_gap(plane: DsPlane, base: u64, gap: &'static str, colour: &Entry, htile: Option<Htile>) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    const CAP: usize = 32;
+    if SEEN.load(Relaxed) >= CAP || SEEN.fetch_add(1, Relaxed) >= CAP {
+        return;
+    }
+    crate::info!("NFRAME LIVE depth_storage_gap plane={plane:?} base={base:#x} gap={gap} colour={:?} {}x{} layers={} levels={} range={:?} htile={htile:x?}",
+        colour.format, colour.width, colour.height, colour.layers, colour.levels, colour.range);
+}
+
 fn intersects(a: GuestRange, b: GuestRange) -> bool {
     a.base < b.base.saturating_add(b.len) && b.base < a.base.saturating_add(a.len)
 }
@@ -245,6 +273,12 @@ impl PlaneLayout {
         checked_range(self.base, self.stride, 0, self.layers).expect("checked plane layout")
     }
 
+    /// The detile layout of the plane's memory under the console's pipe input (`NativeLayout::for_game`), one slice repeated for each layer, as
+    /// `from_native` took it. Err: the layout does not exist for this description.
+    pub(super) fn native_layout(self) -> Result<NativeLayout, Refusal> {
+        NativeLayout::for_game(&SurfaceDesc { slices: self.layers, ..self.desc })
+    }
+
     pub(super) fn sw_mode(self) -> u32 {
         self.desc.sw_mode
     }
@@ -264,7 +298,10 @@ impl PlaneLayout {
     }
 
     pub(super) fn colour_source(self, plane: DsPlane, base: u64, colour: &Entry) -> Result<(), &'static str> {
-        if colour.compressed() || !self.is_plain() {
+        if let Some(gap) = storage_gap(self.is_plain(), colour.compressed()) {
+            // The refusal keeps its one name; the first few name which half of the storage proof the bind lacks (the live
+            // log of pm12ai showed the name alone, `target_depth_storage_changed`, for two different missing proofs).
+            trace_storage_gap(plane, base, gap, colour, self.htile);
             return Err(plane.storage_error());
         }
         let native = colour.layout.as_ref().map_err(|r| r.name())?;
@@ -281,6 +318,18 @@ impl PlaneLayout {
             return Err(plane.layout_error());
         }
         Ok(())
+    }
+
+    /// `colour_source` for a depth plane HTILE backs (depth-only layout, one sample) whose bind is followed by a recorded clear of
+    /// exactly `clear` layers (`planes.rs::whole_depth_clear`): the colour image's texels are overwritten by that clear, so the
+    /// storage proof does not owe their HTILE. Every other fact `colour_source` proves is asked unchanged: the colour image is not
+    /// compressed, holds the plane's own range, stride, swizzle mode, size, format class and sample count, and the clear names
+    /// every layer of the plane (a layer it leaves out keeps the colour bytes, which no HTILE here describes).
+    pub(super) fn colour_source_cleared(self, plane: DsPlane, base: u64, colour: &Entry, clear: (u32, u32)) -> Result<(), &'static str> {
+        if plane != DsPlane::Depth || self.samples != 1 || clear != (0, self.layers) || !self.htile.is_some_and(|h| !h.stencil) {
+            return Err(plane.storage_error());
+        }
+        Self { htile: None, ..self }.colour_source(plane, base, colour)
     }
 
     fn meta_plane(self) -> Option<Self> {
@@ -532,20 +581,54 @@ impl PlaneLayout {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DepthLayout {
-    pub(super) depth: PlaneLayout,
+    /// The depth plane; None only for a stencil-only guest (DB_Z_INFO.FORMAT 0 with DB_STENCIL_INFO.FORMAT 1, `S8_UINT`, covdbz4): it then
+    /// has no depth plane at all and `stencil` is the only plane. At least one of the two is Some.
+    pub(super) depth: Option<PlaneLayout>,
     pub(super) stencil: Option<PlaneLayout>,
+    /// How the device holds the guest's depth values (`depth_formats::DepthConv`): `Exact` where the held format is the guest's own. A
+    /// surface held in another format has no plain copy of its depth plane (the guest's bytes are not the image's); a 24 bit or 16 bit unorm
+    /// held as a float or a 24 bit unorm is converted word by word (`depth_formats::DepthConv::word_mapped`).
+    pub(super) conv: DepthConv,
 }
 
 impl DepthLayout {
+    /// Whether the image's depth texels are the guest's own bytes (a transfer of the plane to or from guest memory is a copy).
+    pub(super) fn guest_bytes_are_texels(self) -> bool {
+        self.conv == DepthConv::Exact && self.depth.is_some()
+    }
+
+    /// The plane that carries the HTILE (the depth plane, or for a stencil-only guest the stencil plane): the HTILE is one allocation
+    /// for the surface whichever plane names it.
+    pub(super) fn htile_plane(self) -> Option<PlaneLayout> {
+        self.depth.filter(|d| d.htile.is_some()).or(self.stencil.filter(|s| s.htile.is_some()))
+    }
+
+    /// The plane that fixes the surface's layer count and sample count: the depth plane, else the stencil plane.
+    pub(super) fn anchor(self) -> PlaneLayout {
+        self.depth.or(self.stencil).expect("a depth layout has a plane")
+    }
+
+    /// The depth plane of a layout asked only where the surface has one (the callers hold a depth aspect); a stencil-only layout names its
+    /// layout refusal.
+    pub(super) fn depth_plane(self) -> Result<PlaneLayout, &'static str> {
+        self.depth.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)
+    }
+
+    /// The depth plane of a layout known to have one (a test fixture's, or a twin texture's).
+    #[cfg(test)]
+    pub(crate) fn dz(self) -> PlaneLayout {
+        self.depth.expect("the layout has a depth plane")
+    }
+
     fn checked(self) -> Result<Self, &'static str> {
-        let z = checked_range(self.depth.base, self.depth.stride, 0, self.depth.layers).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?;
+        let z = self.depth.map(|d| checked_range(d.base, d.stride, 0, d.layers).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)).transpose()?;
         let s = self.stencil.map(|s| checked_range(s.base, s.stride, 0, s.layers).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)).transpose()?;
-        if s.is_some_and(|s| intersects(z, s)) {
+        if z.zip(s).is_some_and(|(z, s)| intersects(z, s)) {
             return Err(name::TARGET_STENCIL_LAYOUT_CHANGED);
         }
-        if self.depth.htile.is_some() {
-            let meta = self.depth.meta_range().ok_or(metaclear::name::EXTENT_UNPROVEN)?;
-            if intersects(z, meta) || s.is_some_and(|s| intersects(s, meta)) {
+        if let Some(plane) = self.htile_plane() {
+            let meta = plane.meta_range().ok_or(metaclear::name::EXTENT_UNPROVEN)?;
+            if z.is_some_and(|z| intersects(z, meta)) || s.is_some_and(|s| intersects(s, meta)) {
                 return Err(metaclear::name::EXTENT_UNPROVEN);
             }
         }
@@ -569,7 +652,8 @@ impl DepthLayout {
         } else {
             None
         };
-        let depth = target_bytes(t, true)?;
+        // A stencil-only guest (`TargetSpec::has_depth` false) has no depth plane: the extent of the depth plane is not asked.
+        let depth = t.has_depth().then(|| target_bytes(t, true)).transpose()?;
         let stride = |r: GuestRange, plane: DsPlane| {
             if t.layers == 0 || r.len % u64::from(t.layers) != 0 {
                 return Err(plane.layout_error());
@@ -586,10 +670,13 @@ impl DepthLayout {
         } else {
             None
         };
-        let layout = Self {
-            depth: PlaneLayout::new(depth.base, target_desc(t, true)?, stride(depth, DsPlane::Depth)?, t.samples, htile),
-            stencil: s,
-        }.checked()?;
+        let depth = match depth {
+            Some(depth) => Some(PlaneLayout::new(depth.base, target_desc(t, true)?, stride(depth, DsPlane::Depth)?, t.samples, htile)),
+            // Its one plane is the stencil's.
+            None if s.is_none() => return Err(name::TARGET_STENCIL_LAYOUT_CHANGED),
+            None => None,
+        };
+        let layout = Self { depth, stencil: s, conv: t.conv }.checked()?;
         layout.bind_view(t)?;
         Ok(layout)
     }
@@ -601,11 +688,13 @@ impl DepthLayout {
         let native = s.layout.as_ref().map_err(|r| r.name())?;
         let plane = PlaneLayout::from_native(s.t.base, s.desc, native, s.samples);
         plane.check(DsPlane::Depth, plane, (s.base_level, s.view_levels), (s.base_layer, s.view_layers))?;
-        Self { depth: plane, stencil: None }.checked()
+        Self { depth: Some(plane), stencil: None, conv: DepthConv::Exact }.checked()
     }
 
     fn bind_view(self, t: &TargetSpec) -> Result<(), &'static str> {
-        self.depth.check(DsPlane::Depth, self.depth, (0, 1), (t.slice, t.slice_count))?;
+        if let Some(d) = self.depth {
+            d.check(DsPlane::Depth, d, (0, 1), (t.slice, t.slice_count))?;
+        }
         if let Some(s) = self.stencil {
             s.check(DsPlane::Stencil, s, (0, 1), (t.slice, t.slice_count))?;
         }
@@ -620,8 +709,9 @@ impl DepthLayout {
             Ok(next)
         };
         Self {
-            depth: resize(self.depth, DsPlane::Depth)?,
+            depth: self.depth.map(|d| resize(d, DsPlane::Depth)).transpose()?,
             stencil: self.stencil.map(|s| resize(s, DsPlane::Stencil)).transpose()?,
+            conv: self.conv,
         }.checked()
     }
 
@@ -658,8 +748,16 @@ impl DepthLayout {
     fn check_depth_rebind<P: EvaluationPolicy>(self, evaluation: &mut Evaluation<'_, P>, next: Self)
         -> Result<(), &'static str>
     {
-        match self.depth.check(DsPlane::Depth, next.depth, (0, 1), (0, self.depth.layers.min(next.depth.layers))) {
-            Ok(_) => rdna::decide!(P, evaluation, "image.depth.rebind.depth.match", Ok(())),
+        // A stencil-only layout rebinds only to a stencil-only one (no depth plane on either side matches; one side only changed).
+        let checked = match (self.depth, next.depth) {
+            // Held in another format: the image is not the surface of the other holding (its values are another quantity).
+            _ if self.conv != next.conv => Err(name::TARGET_DEPTH_LAYOUT_CHANGED),
+            (Some(old), Some(new)) => old.check(DsPlane::Depth, new, (0, 1), (0, old.layers.min(new.layers))).map(|_| ()),
+            (None, None) => Ok(()),
+            _ => Err(name::TARGET_DEPTH_LAYOUT_CHANGED),
+        };
+        match checked {
+            Ok(()) => rdna::decide!(P, evaluation, "image.depth.rebind.depth.match", Ok(())),
             Err(why) => rdna::decide!(P, evaluation, "image.depth.rebind.depth.changed", Err(why)),
         }
     }
@@ -694,7 +792,7 @@ impl DepthLayout {
 
     pub(super) fn plane(self, which: DsPlane) -> Result<PlaneLayout, &'static str> {
         match which {
-            DsPlane::Depth => Ok(self.depth),
+            DsPlane::Depth => self.depth.ok_or(which.layout_error()),
             DsPlane::Stencil => self.stencil.ok_or(which.layout_error()),
         }
     }
@@ -703,8 +801,12 @@ impl DepthLayout {
         let matches_plane = |p: PlaneLayout, base, sw| {
             (p.base, p.desc.sw_mode, p.desc.width, p.desc.height, p.samples) == (base, sw, t.width, t.height, t.samples)
         };
-        let backing = self.depth.htile.map(|m| HtileLayout { base: m.base, pipe_aligned: m.pipe_aligned, stencil_disabled: !m.stencil, vrs_encoding: 0 });
-        matches_plane(self.depth, t.base, t.sw_mode) && h == backing && t.layers <= self.depth.layers
+        let backing = self.htile_plane().and_then(|p| p.htile).map(|m| HtileLayout { base: m.base, pipe_aligned: m.pipe_aligned, stencil_disabled: !m.stencil, vrs_encoding: 0 });
+        let depth_matches = match self.depth {
+            Some(p) => t.has_depth() && matches_plane(p, t.base, t.sw_mode),
+            None => !t.has_depth(),
+        };
+        depth_matches && self.conv == t.conv && h == backing && t.layers <= self.anchor().layers
             && match (self.stencil, t.stencil) {
                 (Some(p), true) => matches_plane(p, t.stencil_base, t.stencil_sw_mode) && p.htile.is_some() == t.stencil_tiled,
                 (None, false) => true,
@@ -720,21 +822,22 @@ impl DepthLayout {
         let range = |p: PlaneLayout| checked_range(p.base, p.stride, first, count);
         [
             self.stencil.filter(|_| stencil).and_then(range),
-            self.depth.meta_plane().filter(|_| depth || (stencil && self.stencil.is_some_and(|p| !p.is_plain()))).and_then(range),
+            self.htile_plane().and_then(|p| p.meta_plane()).filter(|_| depth || (stencil && self.stencil.is_some_and(|p| !p.is_plain()))).and_then(range),
         ]
     }
 
     pub(super) fn metadata_layers_meeting(self, write: GuestRange) -> Option<(u32, u32)> {
-        self.depth.meta_plane()?.layers_meeting(write)
+        self.htile_plane()?.meta_plane()?.layers_meeting(write)
     }
 
     pub(super) fn htile_range(self) -> Option<GuestRange> {
-        self.depth.meta_range()
+        self.htile_plane()?.meta_range()
     }
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn invalidate_unknown_depth_writes(&mut self) {
+        self.stencil_lose_all();
         let bases: Vec<_> = self.active.surfaces.iter().filter_map(|(b, e)| e.depth_layout.is_some().then_some(*b)).collect();
         for base in bases {
             self.take_from_partner(base, super::alias::Marks::Whole);
@@ -983,15 +1086,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let last_level = level + levels - 1;
         let proof = e.depth_layout.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?;
-        let meta = proof.depth.htile_layers(layers).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
+        let meta = proof.htile_plane().and_then(|p| p.htile_layers(layers)).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
+        // A raw read of cells their own recorded write homes is not owed by a write over their HTILE alone (`raw_depth_meta_only`).
+        let raw = || self.raw_depth_meta_only(base, (level, last_level), layers);
         if self.refills.meta.find(meta.base, meta.base + meta.len) != metaclear::Found::None
-            || self.refill_view_owed(base, (level, last_level), layers)
+            || (self.refill_view_owed(base, (level, last_level), layers) && !raw())
         {
             return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
         }
         let mut owed = false;
         if self.contents.ledger.homes.has_skipped_writer(range.base, range.base + range.len)
-            || self.contents.ledger.homes.has_skipped_writer(meta.base, meta.base + meta.len)
+            || (self.contents.ledger.homes.has_skipped_writer(meta.base, meta.base + meta.len) && !raw())
         {
             if !owed_ok {
                 return Err(hole::READ_BEFORE_WRITE);
@@ -1042,17 +1147,31 @@ pub(super) struct SavedPlane<'a> {
 pub(super) fn select_saved_plane<'a>(
     arena: &'a dyn Arena, p: &Plan, which: DsPlane, caps: &dyn Fn() -> TransferCaps, mask: Option<&sparse::units::LevelMask>,
 ) -> Result<Option<SavedPlane<'a>>, &'static str> {
+    select_saved_range(arena, p, which, caps, mask, None)
+}
+
+// Keep the complete producer shape, narrowing only the bytes to prove and compare.
+// The ordinary initial upload continues to require its original whole metadata.
+pub(super) fn select_saved_range<'a>(
+    arena: &'a dyn Arena, p: &Plan, which: DsPlane, caps: &dyn Fn() -> TransferCaps,
+    mask: Option<&sparse::units::LevelMask>, single: Option<u32>,
+) -> Result<Option<SavedPlane<'a>>, &'static str> {
     if p.samples != 1 || p.skip_layers >= p.layers {
         return Ok(None);
     }
+    let (first, end) = match single {
+        Some(layer) if (p.skip_layers..p.layers).contains(&layer) => (layer, layer + 1),
+        Some(_) => return Ok(None),
+        None => (p.skip_layers, p.layers),
+    };
     let layout = p.depth_layout.ok_or(which.layout_error())?.plane(which)?;
     let mips = p.view.as_ref().map_or((0, p.levels - 1), |v| (v.base_level, v.last_level));
-    let range = checked_range(layout.base, layout.stride, p.skip_layers, p.layers - p.skip_layers)
-        .ok_or(which.layout_error())?;
-    if arena.gpu_written(range) || layout.meta_range().is_some_and(|r| arena.gpu_written(r) || arena.gpu_image_dirty(r)) {
+    let range = checked_range(layout.base, layout.stride, first, end - first).ok_or(which.layout_error())?;
+    let meta = if single.is_some() { layout.htile_layers((first, 1)) } else { layout.meta_range() };
+    if arena.gpu_written(range) || meta.is_some_and(|r| arena.gpu_written(r) || arena.gpu_image_dirty(r)) {
         return Ok(None);
     }
-    if mask.is_some_and(|m| !(p.skip_layers..p.layers).any(|l| m.layer_any(l, mips.0, mips.1))) {
+    if mask.is_some_and(|m| !(first..end).any(|l| m.layer_any(l, mips.0, mips.1))) {
         return Ok(None);
     }
 
@@ -1083,13 +1202,13 @@ pub(super) fn select_saved_plane<'a>(
             if !fits {
                 return;
             }
-            if let Err(why) = layout.check_saved(which, record, proof, p.skip_layers) {
+            if let Err(why) = layout.check_saved(which, record, proof, first) {
                 refusals.insert(why);
                 return;
             }
         }
         if let Some(other) = selected {
-            if !packed_agrees(other.texels, record, (0, p.levels - 1), p.skip_layers..p.layers, mask) {
+            if !packed_agrees(other.texels, record, (0, p.levels - 1), first..end, mask) {
                 ambiguous = true;
             }
         }
@@ -1103,7 +1222,7 @@ pub(super) fn select_saved_plane<'a>(
     if let Some(selected) = selected {
         let record = selected.texels;
         if which == DsPlane::Depth && depth_aspect_texel(p.format) == Some(4) && !caps().depth_range_unrestricted
-            && !(p.skip_layers..p.layers).all(|layer| (0..p.levels).all(|mip| {
+            && !(first..end).all(|layer| (0..p.levels).all(|mip| {
                 mask.is_some_and(|m| !m.resident(layer, mip)) || packed_level(record, layer, mip).is_some_and(depth_floats_in_range)
             }))
         {
@@ -1122,7 +1241,7 @@ pub(super) fn select_saved_plane<'a>(
     }
 }
 
-fn packed_level(t: &SavedTexels, layer: u32, mip: u32) -> Option<&[u8]> {
+pub(super) fn packed_level(t: &SavedTexels, layer: u32, mip: u32) -> Option<&[u8]> {
     let (off, _, _) = t.region(mip, layer)?;
     let end = off.checked_add(t.level_len(mip)?)?;
     t.data.get(usize::try_from(off).ok()?..usize::try_from(end).ok()?)
@@ -1318,6 +1437,9 @@ pub(super) fn htile_stride(t: &TargetSpec, pipe_aligned: bool) -> Result<u64, &'
 pub(super) struct DepthContents {
     pub(super) depth: RangeSet,
     pub(super) stencil: RangeSet,
+    // True only when every pending arena gap came from a failed layer restore.
+    // depth and stencil above retain the missing layers until a real write.
+    pub(super) restore_gap_only: bool,
 }
 
 impl DepthContents {
@@ -1361,6 +1483,11 @@ impl DepthContents {
 }
 
 impl Entry {
+    pub(super) fn unscoped_arena_gap(&self) -> bool {
+        self.pending.iter().any(|n| n == hole::ARENA_GAP)
+            && !self.depth_contents.as_deref().is_some_and(|c| c.restore_gap_only)
+    }
+
     pub(super) fn backing_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.range.into_iter().chain(self.stencil).chain(self.metadata_range())
     }
@@ -1407,6 +1534,19 @@ impl Entry {
         self.checked_plane(DsPlane::Stencil, self.image, (0, self.levels), (0, self.layers)).is_ok_and(|p| p.is_plain())
     }
 
+    /// Zero is reserved by the write clock. Keep the need for a refill after the arena drops its write record.
+    const STALE_STENCIL_COPY: u64 = 0;
+
+    pub(super) fn invalidate_stencil_copy(&mut self) {
+        if self.stencil_served.is_some() {
+            self.stencil_served = Some(Self::STALE_STENCIL_COPY);
+        }
+    }
+
+    pub(super) fn forget_stencil_copy_proof(&mut self) {
+        self.stencil_served = self.stencil_served.filter(|&stamp| stamp == Self::STALE_STENCIL_COPY);
+    }
+
     pub(super) fn check_stencil_read(&self, arena: &dyn Arena, image: vk::Image, levels: (u32, u32), layers: (u32, u32)) -> Result<u64, &'static str> {
         self.take_stencil_read(&mut Evaluation::<SealOff>::off(), arena, image, levels, layers)
     }
@@ -1425,7 +1565,14 @@ impl Entry {
     ) -> Result<u64, &'static str> {
         let plane = self.checked_plane(DsPlane::Stencil, image, levels, layers)?;
         let r = plane.range();
-        if let Some(why) = stencil_plane_refusal(arena.gpu_written(r), plane.is_plain() && self.stencil_absorbed) {
+        // A copy is current only while no byte of the plane has a later buffer write. The stale marker also
+        // covers completed live writes and the previous replay frame's writes after the arena forgets them.
+        let stale = self.stencil_served == Some(Self::STALE_STENCIL_COPY);
+        let written = stale || arena.gpu_written(r);
+        let copied = written && !stale && self.stencil_served.is_some_and(|stamp| arena.stencil_copy_current(r, stamp));
+        // A plane HTILE carries is in the image only through the serve (`heldstencil.rs`, Tiled): the stamp is voided by every write that changes
+        // what the tile words say (`stencil_meta.rs`).
+        if let Some(why) = stencil_plane_refusal(written, (plane.is_plain() && self.stencil_absorbed) || copied) {
             return rdna::decide!(P, evaluation, "image.depth.texture_stencil_read.dirty", Err(why));
         }
         rdna::decide!(P, evaluation, "image.depth.texture_stencil_read.proved", Ok(r.base))
@@ -1438,7 +1585,7 @@ impl Entry {
     /// This read relies on native texels despite the descriptor's different
     /// guest storage mode. The caller still has to establish contents.
     pub(super) fn native_only_depth_read(&self, s: &TextureSpec, write: bool) -> bool {
-        !write && !tsharp::guest_compression_enabled(&s.t.raw) && self.depth_layout.is_some_and(|d| !d.depth.is_plain())
+        !write && !tsharp::guest_compression_enabled(&s.t.raw) && self.depth_layout.is_some_and(|d| d.depth.is_some_and(|p| !p.is_plain()))
     }
 
     /// Whether a CUBE or CUBE_ARRAY view of this depth image, as `s` asks, has the shape of a cube. Vulkan,
@@ -1556,7 +1703,7 @@ impl Entry {
         // `texture_surface_of`, `grow`). Cost: one compare per depth sample.
         let candidate = if plane == DsPlane::Depth && self.made == Made::Depth && ask.layers > p.layers {
             match self.depth_layout.ok_or(plane.layout_error()).and_then(|layout| layout.resized(ask.layers)) {
-                Ok(layout) => layout.depth,
+                Ok(layout) => layout.depth.unwrap_or(p),
                 Err(why) => return rdna::decide!(P, evaluation, "image.depth.texture_range.growth", Err(why)),
             }
         } else {
@@ -1572,6 +1719,24 @@ impl Entry {
                 };
                 rdna::decide!(P, evaluation, "image.depth.texture_range.mismatch", Err(why))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod storage_gap_tests {
+    use super::storage_gap;
+
+    /// Positive: each missing half of the storage proof is named; a plain plane over an uncompressed colour image is not a gap
+    /// (the existing route proves it again from the colour bytes). Negative: no case that lacks a proof passes as `None`.
+    #[test]
+    fn names_the_missing_half_of_the_proof() {
+        assert_eq!(storage_gap(true, false), None);
+        assert_eq!(storage_gap(false, false), Some("plane_htile_backed"));
+        assert_eq!(storage_gap(true, true), Some("colour_compressed"));
+        assert_eq!(storage_gap(false, true), Some("plane_htile_backed_and_colour_compressed"));
+        for (plain, compressed) in [(false, false), (true, true), (false, true)] {
+            assert!(storage_gap(plain, compressed).is_some(), "plain {plain} compressed {compressed}");
         }
     }
 }

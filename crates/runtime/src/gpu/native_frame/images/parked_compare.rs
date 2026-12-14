@@ -1,0 +1,353 @@
+//! A Dref descriptor names the color encoding of its depth aspect. When an
+//! alternate color view is active, look up the same format we would allocate.
+//! Never create another copy over a shadowed or refused depth incarnation.
+use super::*;
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    pub(in crate::gpu::native_frame::images) fn parked_compare_family(
+        &self,
+        s: &TextureSpec,
+        twin: Option<vk::Format>,
+    ) -> Result<Family, &'static str> {
+        let color = family_of_spec(s);
+        let Some(format) = twin else { return Ok(color) };
+        let base = s.t.base;
+        let Some(parked) = self.contents.parked.get(&base) else {
+            return Ok(color);
+        };
+        let Some(active) = self.active.surfaces.get(&base) else {
+            return Ok(color);
+        };
+        if active.aspect != vk::ImageAspectFlags::COLOR || family_of(active) == color {
+            return Ok(color);
+        }
+        let depth = Family { format, ..color };
+        let mut candidates = parked.iter().filter(|p| family_of(&p.e) == depth);
+        let Some(p) = candidates.next() else {
+            return Ok(color);
+        };
+        // Reshape itself rejects a held writer or a shadowed match. Do not
+        // change the lookup to a different format to get around that refusal.
+        if p.shadowed || self.wrote(base, active) {
+            return Ok(depth);
+        }
+        if candidates.next().is_some()
+            || parked.iter().any(|other| family_of(&other.e) == color)
+            || active.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd))
+            || any_layer(&self.contents.ledger.refused, base)
+            || any_layer(&self.contents.ledger.recorded, base)
+        {
+            return Err(name::SURFACE_ALIAS);
+        }
+        let e = &p.e;
+        // Two pristine reads have no native writer to preserve. Keep their
+        // ordinary upload and freshness checks rather than revive a CPU copy.
+        if !e.native_made
+            && !e.prior_shape_wrote
+            && p.rows.attempted.is_empty()
+            && p.rows.recorded.is_empty()
+            && p.rows.refused.is_empty()
+        {
+            return Ok(color);
+        }
+        // Preflight and refill ran against the active color, so require an
+        // exact plain depth layout, no pending transfers, and a current full
+        // write of every requested cell before switching images.
+        let view_supported = match s.dim {
+            Dim::D2 | Dim::D2Array => true,
+            // The normal sampled depth path supports cube targets. Reuse a
+            // parked cube only when its native backing already has the flag.
+            Dim::Cube | Dim::CubeArray => e.made == Made::Depth && e.cube_ok,
+            _ => false,
+        };
+        if s.view_layers == 0
+            || !view_supported
+            || s.samples != 1
+            || s.dcc
+            || e.aspect != vk::ImageAspectFlags::DEPTH
+            || e.stencil.is_some()
+            || e.touched != self.contents.frame_no
+            || e.layers != s.layers
+            || e.stale
+            || e.incomplete
+            || e.compressed()
+            || e.any_created_holes()
+            || e.prior_shape_wrote
+            || !e.pending.is_empty()
+            || !e.deferred.is_empty()
+            || e.sparse.is_some()
+            || e.dense.is_some()
+            || !e.device_value.is_empty()
+            || e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd))
+            || !p.rows.refused.is_empty()
+            || !p.rows.dropped.is_empty()
+            || self.refills.refill.stale.contains_key(&base)
+        {
+            return Err(name::SURFACE_ALIAS);
+        }
+        e.check_texture_plane(DsPlane::Depth, s, false)?;
+        for level in s.base_level..s.base_level + s.view_levels {
+            for layer in layer_span((s.base_layer, s.view_layers)) {
+                let key = (base, level, layer);
+                let full = p
+                    .rows
+                    .cover
+                    .binary_search_by_key(&key, |row| row.0)
+                    .is_ok_and(|i| p.rows.cover[i].1.is_full());
+                let owned = e.cell_span(level, layer).is_some_and(|(start, end)| {
+                    start < end
+                        && self.contents.ledger.homes.all_of(start, end, |home| {
+                            *home == Home::Cell { base, level, layer }
+                        })
+                });
+                if !full || !owned || p.rows.recorded.binary_search(&key).is_err() {
+                    return Err(name::SURFACE_ALIAS);
+                }
+            }
+        }
+        Ok(depth)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::native_frame::images::tests::refill::{entry, layout_of};
+    use std::mem::ManuallyDrop;
+
+    const BASE: u64 = 0x400000;
+    const TWIN: vk::Format = vk::Format::D32_SFLOAT;
+
+    fn request(family: Family) -> AskedShape {
+        AskedShape {
+            family,
+            stencil: false,
+            plane_of_held: false,
+            write: false,
+        }
+    }
+
+    fn switched(layers_written: u32) -> (ManuallyDrop<NativeImages>, TextureSpec) {
+        let words = [
+            (BASE >> 8) as u32,
+            (22 << 20) | (3 << 30),
+            15 | (63 << 14) | (1 << 31),
+            0xfac | (24 << 20) | (13 << 28),
+            3,
+            0,
+            0,
+            0,
+        ];
+        let spec = texture_spec(&words).unwrap();
+        (switched_spec(&spec, layers_written, false), spec)
+    }
+
+    fn switched_spec(
+        spec: &TextureSpec,
+        layers_written: u32,
+        cube_ok: bool,
+    ) -> ManuallyDrop<NativeImages> {
+        let mut store = ManuallyDrop::new(NativeImages::new());
+        let mut depth = entry(
+            BASE,
+            spec.layout.clone().unwrap(),
+            TWIN,
+            Made::Depth,
+            1,
+            spec.layers,
+        );
+        depth.cube_ok = cube_ok;
+        store.surf_insert(BASE, depth);
+        store.mark_written_levels(BASE, 0, 0, (0, layers_written));
+        let alternate = entry(
+            BASE,
+            layout_of(27, 56, 128, 128, 1, 1),
+            vk::Format::R8G8B8A8_UNORM,
+            Made::Texture,
+            1,
+            1,
+        );
+        let ask = AskedShape {
+            write: true,
+            ..request(family_of(&alternate))
+        };
+        assert_eq!(store.reshape(BASE, &ask), Ok(Some(true)));
+        store.surf_insert(BASE, alternate);
+        store
+    }
+
+    #[test]
+    fn parked_compare_restores_only_the_complete_current_array() {
+        let (mut store, spec) = switched(4);
+        let (held, parked) = store.reshape_facts(BASE).unwrap();
+        assert_eq!(
+            reshape_of(&held, &request(family_of_spec(&spec)), &parked),
+            Reshape::New { unproven: false }
+        );
+        assert_eq!(
+            store.parked_compare_family(&spec, None),
+            Ok(family_of_spec(&spec))
+        );
+        let selected = store.parked_compare_family(&spec, Some(TWIN)).unwrap();
+        assert_eq!(selected.format, TWIN);
+        assert_eq!(store.reshape(BASE, &request(selected)), Ok(None));
+        assert_eq!(store.active.surfaces[&BASE].format, TWIN);
+        assert!((0..4).all(|y| store.contents.ledger.cover_full(&(BASE, 0, y))));
+        store.active.surfaces.clear();
+        store.contents.parked.clear();
+        drop(ManuallyDrop::into_inner(store));
+    }
+
+    #[test]
+    fn parked_compare_restores_complete_native_cube_views() {
+        for (faces, dim) in [(6, Dim::Cube), (12, Dim::CubeArray)] {
+            let words = [
+                (BASE >> 8) as u32,
+                (22 << 20) | (3 << 30),
+                15 | (63 << 14) | (1 << 31),
+                0xfac | (24 << 20) | (11 << 28),
+                faces - 1,
+                0,
+                0,
+                0,
+            ];
+            let spec = texture_spec(&words).unwrap();
+            assert_eq!(spec.dim, dim);
+            assert_eq!((spec.base_layer, spec.view_layers), (0, faces));
+            for (count, cube_ok) in [(faces, false), (faces - 1, true), (faces, true)] {
+                let mut store = switched_spec(&spec, count, cube_ok);
+                let selected = store.parked_compare_family(&spec, Some(TWIN));
+                if count == faces && cube_ok {
+                    let selected = selected.unwrap();
+                    assert_eq!(selected.format, TWIN);
+                    assert_eq!(store.reshape(BASE, &request(selected)), Ok(None));
+                    let e = &store.active.surfaces[&BASE];
+                    assert!(e.cube_ok);
+                    assert_eq!(e.check_texture_plane(DsPlane::Depth, &spec, false), Ok(()));
+                    assert!(
+                        (0..faces).all(|face| store.contents.ledger.cover_full(&(BASE, 0, face)))
+                    );
+                } else {
+                    assert_eq!(selected, Err(name::SURFACE_ALIAS));
+                    assert_eq!(
+                        store.active.surfaces[&BASE].format,
+                        vk::Format::R8G8B8A8_UNORM
+                    );
+                }
+                store.active.surfaces.clear();
+                store.contents.parked.clear();
+                drop(ManuallyDrop::into_inner(store));
+            }
+        }
+    }
+
+    #[test]
+    fn parked_compare_refuses_the_shadowed_four_layer_comparison() {
+        // First live comparison view and alternate RGBA16F allocation.
+        let words = [
+            0x10c97b00, 0xc1600000, 0x00ffc0ff, 0xd1800924, 3, 0x00700000, 0, 0,
+        ];
+        let uses = ImageUses {
+            compared: true,
+            other: true,
+            forms: 2048,
+            ..Default::default()
+        };
+        let spec = texture_spec_for(&words, uses).unwrap();
+        let base = spec.t.base;
+        let color = texture_spec(&[
+            0x10c97b00, 0xc4700000, 0x00b3c13f, 0x91b00fac, 0, 0x00700000, 0, 0,
+        ])
+        .unwrap();
+        let mut store = ManuallyDrop::new(NativeImages::new());
+        let depth = entry(base, spec.layout.clone().unwrap(), TWIN, Made::Depth, 1, 4);
+        let alternate = entry(
+            base,
+            color.layout.clone().unwrap(),
+            color.format,
+            Made::Texture,
+            1,
+            1,
+        );
+        assert_eq!(depth.range, Some((base, 0x1000000)));
+        assert_eq!(alternate.range, Some((base, 0x780000)));
+        store.surf_insert(base, depth);
+        let other = AskedShape {
+            write: true,
+            ..request(family_of(&alternate))
+        };
+        assert_eq!(store.reshape(base, &other), Ok(Some(false)));
+        store.surf_insert(base, alternate);
+        store.mark_written_levels(base, 0, 0, (0, 1));
+        assert!(store.contents.ledger.cover_full(&(base, 0, 0)));
+        store.shadow_parked(base, base + 0x780000);
+        let p = &store.contents.parked[&base][0];
+        assert!(
+            p.shadowed
+                && p.rows.attempted.is_empty()
+                && p.rows.recorded.is_empty()
+                && p.rows.refused.is_empty()
+        );
+        let selected = store.parked_compare_family(&spec, Some(TWIN)).unwrap();
+        assert_eq!(selected.format, TWIN);
+        let (held, parked) = store.reshape_facts(base).unwrap();
+        assert_eq!(
+            reshape_of(&held, &request(selected), &parked),
+            Reshape::Refuse
+        );
+        assert_eq!(
+            store.active.surfaces[&base].format,
+            vk::Format::R16G16B16A16_SFLOAT
+        );
+        store.active.surfaces.clear();
+        store.contents.parked.clear();
+        drop(ManuallyDrop::into_inner(store));
+    }
+
+    #[test]
+    fn parked_compare_rejects_a_missing_layer_and_a_newer_home() {
+        for count in [3, 4] {
+            let (mut store, spec) = switched(count);
+            if count == 4 {
+                let (start, _) = store.contents.parked[&BASE][0].e.cell_span(0, 0).unwrap();
+                store
+                    .contents
+                    .ledger
+                    .homes
+                    .put(start, start + 1, Home::Arena, 99);
+            }
+            assert_eq!(
+                store.parked_compare_family(&spec, Some(TWIN)),
+                Err(name::SURFACE_ALIAS)
+            );
+            store.active.surfaces.clear();
+            store.contents.parked.clear();
+            drop(ManuallyDrop::into_inner(store));
+        }
+    }
+
+    #[test]
+    fn parked_compare_preserves_color_on_shadow_or_failed_writer() {
+        for shadow in [false, true] {
+            let (mut store, spec) = switched(4);
+            if shadow {
+                store.shadow_parked(BASE, BASE + 1);
+            } else {
+                store.contents.ledger.refuse_levels(BASE, 0, 0, (0, 1));
+            }
+            let selected = store.parked_compare_family(&spec, Some(TWIN)).unwrap();
+            let (held, parked) = store.reshape_facts(BASE).unwrap();
+            assert_eq!(
+                reshape_of(&held, &request(selected), &parked),
+                Reshape::Refuse
+            );
+            assert_eq!(
+                store.active.surfaces[&BASE].format,
+                vk::Format::R8G8B8A8_UNORM
+            );
+            store.active.surfaces.clear();
+            store.contents.parked.clear();
+            drop(ManuallyDrop::into_inner(store));
+        }
+    }
+}

@@ -46,7 +46,6 @@ use super::time::{self, Interval, Mark, Times};
 use crate::gpu::native_frame::file_host::{BLOCK_BYTES, HOLE_REGS_NOT_SAVED, Save};
 use crate::gpu::native_frame::issue::seam::hole::WAIT_WORD_UNFOUND;
 use crate::gpu::native_frame::live;
-use crate::gpu::native_frame::savedstore;
 use crate::gpu::native_frame::savefmt::CpuVer;
 use crate::gpu::native_frame::submit::{self, MAX_QUEUES, Spine};
 use crate::gpu::native_frame::trace::{self, Record};
@@ -409,6 +408,9 @@ impl Settle {
 
 /// What the player does to the engine, and sees of it (a fake in the tests).
 pub(crate) trait Engine {
+    fn version_host(&self) -> Option<&ReplayHost> {
+        None
+    }
     fn observe(&self) -> Obs;
     /// The game's `submit`: numbers the submission, queues it for the queue's reader and wakes it.
     fn intake(&self, queue: u32, bufs: Vec<(u64, u32)>);
@@ -468,13 +470,26 @@ pub(crate) fn wait_frame_end(e: &dyn Engine, flips_base: u64) -> Result<FrameEnd
 /// Feeds the frame: per submission one intake, in file order; before a submission a CPU page version is due at, the engine is waited idle and the
 /// page written. Then the end of the frame.
 pub(crate) fn play_frame(e: &dyn Engine, plan: &FeedPlan, versions: &[CpuVer], flips_base: u64) -> Result<FrameEnd, Stop> {
+    let host = if versions.is_empty() { None } else { e.version_host() };
     for (k, sub) in plan.subs.iter().enumerate() {
-        if !plan.due[k].is_empty() {
-            wait_idle(e);
+        let due = !plan.due[k].is_empty();
+        let blocked_queues = if due { wait_idle(e) } else { Vec::new() };
+        let blocked = !blocked_queues.is_empty();
+        if let Some(h) = host.filter(|h| h.watching_versions()) {
+            if blocked {
+                h.probe_blocked_versions(k, &blocked_queues);
+            }
+            let held = if due { live::held_ranges() } else { Vec::new() };
+            h.before_submission(k, blocked, &held);
+        }
+        if due {
             for &v in &plan.due[k] {
                 let ver = &versions[v];
                 if !e.write(ver.page, &ver.bytes) {
                     return Err(stop(STOP_CPUV_UNWRITABLE, format!("page {:#x} version of submissions {}..={} lies in no mapped block", ver.page, ver.first_sub, ver.last_sub)));
+                }
+                if let Some(h) = host && h.watching_versions() {
+                    h.installed(ver, versions[..v].last());
                 }
             }
         }
@@ -512,6 +527,9 @@ pub(crate) trait Steps {
     /// Feeds frame `m` and waits for its end.
     fn play(&mut self, m: usize) -> Result<FrameEnd, Failure>;
     fn stop_clock(&mut self) -> Times;
+    fn blocked_wait(&self, _queue: u32) -> Option<submit::WaitReq> {
+        None
+    }
     /// After frame `m`'s end: what the host kept is taken for the carry (a frame a later frame follows), the judged frame's picture is waited for.
     fn finish(&mut self, m: usize, judged: bool) -> Vec<String>;
     /// The save's hole lines of frame `m`.
@@ -563,6 +581,14 @@ pub(crate) fn run_session(steps: &mut dyn Steps, first: usize, last: usize, cold
         let times = steps.stop_clock().marked(mark_of(m, first, last, cold));
         let quiet = if let FrameEnd::Quiescent(blocked) = &end {
             count::note_holes(WAIT_WORD_UNFOUND, blocked.len() as u64);
+            for &queue in blocked {
+                if let Some(req) = steps.blocked_wait(queue) {
+                    emit(&format!(
+                        "frame {m}: blocked wait queue={queue:#x} label={:#x} wide={} func={} reference={:#x} mask={:#x}",
+                        req.addr, req.wide, req.func, req.reference, req.mask
+                    ));
+                }
+            }
             true
         } else {
             false
@@ -624,6 +650,10 @@ struct LiveEngine {
 }
 
 impl Engine for LiveEngine {
+    fn version_host(&self) -> Option<&ReplayHost> {
+        Some(&self.host)
+    }
+
     fn observe(&self) -> Obs {
         let queues = crate::gpu::QUEUES
             .lock()
@@ -711,6 +741,17 @@ impl<'a> LiveSteps<'a> {
         Ok(())
     }
 
+    /// Read the saved write footprint outside the frame clock, with the frame's carry holes in place.
+    fn watch_versions(&self, m: usize) -> Result<(), Failure> {
+        if !self.versions.is_empty() && !self.written.iter().any(|w| w.unknown) {
+            let gpu = self.save.gpu_writes(m)?;
+            self.host().watch_versions(&self.versions, gpu.as_deref(), &self.written);
+        } else if !self.versions.is_empty() {
+            self.host().probe_previous_unknown();
+        }
+        Ok(())
+    }
+
     /// The programs frame `m` runs that no earlier frame registered, registered with the HLE's own call (the frame's memory is mapped now).
     fn register(&mut self, m: usize) -> Result<String, Failure> {
         let found = hdrless::pre_pass(&self.save, m)?;
@@ -721,19 +762,19 @@ impl<'a> LiveSteps<'a> {
         Ok(line)
     }
 
-    /// The headerless programs of the frames waiting (`hdrless`), registered once the live store is open and so holds the programs it was
-    /// built from registers with. A frame found before it is open waits, and its line comes with the next call after it. A program the
-    /// store does not hold stays `cs_pgm_unregistered`; one whose words changed to words the store does not hold stops the session.
+    /// The first pre-pass can precede store installation. Feed it once the saved
+    /// registration keys are available, then use the same list for the session.
     fn register_headerless(&mut self) -> Result<String, Failure> {
         if self.headerless.is_none() {
-            let Some(store) = savedstore::live_headerless_compute() else { return Ok(String::new()) };
-            self.headerless = Some(hdrless::Feed::new(store));
+            let Some(store) = live::replay_keys() else { return Ok(String::new()) };
+            self.headerless = Some(hdrless::Feed::new(&store));
         }
         let feed = self.headerless.as_mut().expect("made above");
         let mut out = String::new();
         for (m, found) in std::mem::take(&mut self.headerless_waiting) {
             let report = feed.feed(&found).map_err(|c| {
-                stop(hdrless::refusal::CODE_CHANGED, format!("frame {m}: the program at {:#x} was registered with words {:016x} and has {:016x} now, which the store does not hold", c.code, c.was, c.now))
+                let now = c.now.map_or_else(|| "unreadable".to_string(), |hash| format!("{hash:016x}"));
+                stop(hdrless::refusal::CODE_CHANGED, format!("frame {m}: program at {:#x} was registered as {:016x}, now {now}, registration no longer proven", c.code, c.was))
             })?;
             out.push_str(&format!("; frame {m}: {}", report.line()));
         }
@@ -796,6 +837,7 @@ impl Steps for LiveSteps<'_> {
         let spine = submit::global().map_err(|n| format!("the spine could not be made ({n})"))?;
         self.engine = Some(LiveEngine { spine, host: host.clone(), mem: SavedMem });
         self.host = Some(host);
+        self.watch_versions(first)?;
         if !cold && last > first {
             self.carry = Some(Carry::new(self.save.clone())?);
         }
@@ -816,10 +858,12 @@ impl Steps for LiveSteps<'_> {
         let mut lines = vec![applied.line];
         lines.push(self.register(m)?);
         self.prepare(m)?;
+        self.watch_versions(m)?;
         Ok(lines)
     }
 
-    fn arm(&mut self, _m: usize, recording: bool, picture: Option<u64>) {
+    fn arm(&mut self, m: usize, recording: bool, picture: Option<u64>) {
+        super::host::command_probe::begin(m);
         self.host().set_recording(recording);
         if let Some(s) = &self.sink {
             s.set_frame(picture);
@@ -842,7 +886,12 @@ impl Steps for LiveSteps<'_> {
         self.interval.take().expect("the clock was started").end(&engine.spine)
     }
 
+    fn blocked_wait(&self, queue: u32) -> Option<submit::WaitReq> {
+        self.engine.as_ref()?.spine.blocked_wait(queue)
+    }
+
     fn finish(&mut self, m: usize, judged: bool) -> Vec<String> {
+        super::host::command_probe::finish(m);
         let mut lines = Vec::new();
         if self.plan.unused_versions > 0 {
             lines.push(format!("frame {m}: cpu page versions never due (first submission past the last): {}", self.plan.unused_versions));
@@ -1292,6 +1341,41 @@ mod tests {
     }
 
     #[test]
+    fn installed_versions_follow_the_player_store_and_expire_across_a_gap() {
+        use crate::gpu::native_frame::{compute::GuestRange, effects::{Host, SparseHost}, lr::host::testing::save_with};
+        struct Feed(Fake, ReplayHost, Arc<SparseHost>, RefCell<Vec<Option<u32>>>);
+        impl Engine for Feed {
+            fn version_host(&self) -> Option<&ReplayHost> { Some(&self.1) }
+            fn observe(&self) -> Obs { self.0.observe() }
+            fn pause(&self) { self.0.pause() }
+            fn intake(&self, queue: u32, bufs: Vec<(u64, u32)>) {
+                let read = GuestRange { base: 0x5020, len: 20 };
+                self.3.borrow_mut().push(self.1.save_hole(read).is_none().then(|| self.1.rd32(read.base)));
+                self.0.intake(queue, bufs);
+            }
+            fn write(&self, addr: u64, bytes: &[u8]) -> bool {
+                if !self.0.write(addr, bytes) { return false }
+                for (i, b) in bytes.chunks_exact(4).enumerate() {
+                    self.2.wr32(addr + i as u64 * 4, u32::from_le_bytes(b.try_into().unwrap()));
+                }
+                true
+            }
+        }
+        let g = crate::gpu::GFX;
+        let (save, dir) = save_with("lr-version-feed", "hole.0.0=cpu_rewrote_between_reads 5000\n", true);
+        let inner = Arc::new(SparseHost::new());
+        let h = ReplayHost::over(inner.clone(), save, 0).unwrap();
+        let versions = [ver(0x5000, 0, 0, 1), ver(0x5000, 2, 2, 2)];
+        h.watch_versions(&versions, Some(&[]), &[]);
+        let e = Feed(Fake::new(&[g]), h, inner, RefCell::new(Vec::new()));
+        let plan = plan_of(vec![sub(g, 0x1000), sub(g, 0x2000), sub(g, 0x3000)], vec![vec![0], vec![], vec![1]]);
+        assert_eq!(play_frame(&e, &plan, &versions, 0).unwrap(), FrameEnd::Flip);
+        assert_eq!(*e.3.borrow(), [Some(0x01010101), None, Some(0x02020202)]);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_player_feeds_one_intake_per_submission_in_order_and_writes_a_version_only_when_every_earlier_submission_is_done() {
         let g = crate::gpu::GFX;
         let e = Fake::new(&[g, 7]);
@@ -1457,6 +1541,9 @@ mod tests {
             count::note_hole("a_refusal");
             Ok(if self.quiet_at == Some(m) { FrameEnd::Quiescent(vec![3, 4]) } else { FrameEnd::Flip })
         }
+        fn blocked_wait(&self, queue: u32) -> Option<submit::WaitReq> {
+            (queue == 3).then_some(submit::WaitReq { addr: 0x1000, wide: false, func: 3, reference: 7, mask: 0xff })
+        }
         fn stop_clock(&mut self) -> Times {
             self.log.push("stop_clock".into());
             times()
@@ -1586,6 +1673,8 @@ mod tests {
         assert!(matches!(end, Ended::Stopped { frame: 1, ref stop } if stop.name == WAIT_WORD_UNFOUND), "{end:?}");
         let line = out.iter().find(|l| l.starts_with("frame 1: native issue")).unwrap();
         assert!(line.contains("wait_word_unfound 2"), "one name per blocked queue: {line}");
+        assert_eq!(out.iter().filter(|l| l.contains("blocked wait queue=")).count(), 1);
+        assert!(out.iter().any(|l| l == "frame 1: blocked wait queue=0x3 label=0x1000 wide=false func=3 reference=0x7 mask=0xff"));
         // At the last frame: the session is done, the names are in its census.
         let mut s = FakeSteps::new();
         s.quiet_at = Some(3);

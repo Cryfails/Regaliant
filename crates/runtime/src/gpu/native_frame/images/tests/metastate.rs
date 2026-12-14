@@ -8,6 +8,43 @@ use ash::vk::Handle;
 use crate::gpu::native_frame::images::refill as owed;
 use crate::gpu::native_frame::images::refill::metastate::{dcc_uncompressed, htile_uncompressed};
 
+/// depth73 (dsport L4184): a native depth cell its own recorded write homes, with a skipped writer and the mark over its HTILE
+/// alone, is served to a raw read and stays owed to every other use; an unrecorded cell or a data-plane write is refused as before.
+#[test]
+fn depth73_raw_read_of_native_depth_owes_nothing_for_a_metadata_only_write() {
+    use crate::gpu::native_frame::images::ledger::homes::Home;
+    for (case, recorded, data_write) in [("unrecorded", false, false), ("native", true, false), ("data_written", true, true)] {
+        let (t, d) = super::depthslice4::attachment(&super::depthslice4::db(3, false, true, true)).unwrap();
+        let mut images = super::depthslice4::store_for(t, d);
+        let base = t.base;
+        let frame = images.contents.frame_no;
+        let held = images.active.surfaces.get_mut(&base).unwrap();
+        held.touched = frame;
+        held.metadata = true;
+        images.retirement.live_retire = true;
+        ImageStore::track_writers(&mut images);
+        let range = d.dz().range();
+        let meta = d.dz().htile_layers((0, 1)).expect("an HTILE depth plane");
+        if recorded {
+            let (lo, hi) = images.active.surfaces[&base].cell_span(0, 0).expect("a depth cell span");
+            images.contents.ledger.record_plane_cover(base, (0, 0), (0, 1), &Must::Whole, true);
+            images.contents.ledger.homes.put(lo, hi, Home::Cell { base, level: 0, layer: 0 }, 1);
+        }
+        images.homes_skipped_wrote(meta);
+        images.refill_mark(meta);
+        if data_write {
+            images.homes_memory_written(range);
+        }
+        assert!(images.refill_view_owed(base, (0, 0), (0, 1)), "{case}: the mark stays for DB loads");
+        let receipt = recorded && !data_write;
+        assert_eq!(images.raw_depth_meta_only(base, (0, 0), (0, 1)), receipt, "{case}");
+        let e = &images.active.surfaces[&base];
+        let got = images.held_depth_texels(e, base, range, (0, 1), (0, 1), false);
+        assert_eq!(got, if receipt { Ok(false) } else { Err(name::IMAGE_GUEST_BYTES_COMPRESSED) }, "{case}");
+        images.active.surfaces.clear();
+    }
+}
+
 const BASE: u64 = 0x10_0000;
 /// The DCC bytes of the surface (a made-up place and size; the engine takes both from the target's registers).
 const META: u64 = 0x80_0000;

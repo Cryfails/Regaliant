@@ -3,6 +3,10 @@
 use std::num::NonZeroU64;
 use std::ops::Range;
 use rdna::translate::PsInput;
+use crate::gpu::native_frame::stagedecode::{
+    pixel_input_total, pixel_primitive_input_count, primitive_input_default, ps_input_of, PRIM_INTERP_CONTROL_UNRECORDED,
+    PRIM_INTERP_PRODUCER_UNSUPPORTED, PS_IN_CONTROL_COUNT, PS_VERTEX_INPUT_COUNT_MASK,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct Fnv(u64);
@@ -169,8 +173,10 @@ impl RegisteredStage {
             }
             read(address, dst)
         };
+        // Stage 2 is the vertex stage's object, 6 the geometry stage's (ES+GS merged, the same header layout: its VGT_SHADER_STAGES_EN pair, wave size and
+        // start-instance modifier; the geometry stage has no start-instance slot, which `wholeset` checks).
         let (inputs, ps_shader_control) = match prefix[0x5a] {
-            2 => {
+            2 | 6 => {
                 let mut specials = [0; 0x30];
                 if prefix[0x58..0x5a] != [0x30, 0]
                     || section(0x28, &mut specials).is_none()
@@ -220,6 +226,8 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 const DB_SHADER_CONTROL_PAIR: u32 = 0x203;
 /// PA_CL_VS_OUT_CNTL (0x2881C), as a pair id: (address - 0x28000) / 4.
 const PA_CL_VS_OUT_CNTL_PAIR: u32 = 0x207;
+/// SPI_VS_OUT_CONFIG (0x286C4), as a pair id: (address - 0x28000) / 4.
+const SPI_VS_OUT_CONFIG_PAIR: u32 = 0x1b1;
 const SPI_PS_IN_CONTROL_PAIR: u32 = 0x1b6;
 const SPI_BARYC_CNTL_PAIR: u32 = 0x1b8;
 const SPI_PS_INPUT_CNTL_0_PAIR: u32 = 0x191;
@@ -259,6 +267,13 @@ pub(super) fn recorded_vs_out(header: &[u8]) -> Option<u32> {
     unique_register(recorded_pairs(header)?, PA_CL_VS_OUT_CNTL_PAIR)
 }
 
+/// SPI_VS_OUT_CONFIG of a vertex header (pair 0x1b1): VS_EXPORT_COUNT bits 5:1 and PRIM_EXPORT_COUNT bits 12:8 (Mesa gfx103.json). `None`
+/// where the header has no such pair or two. Read by the whole-game census (`covscan3`) and by the store's one-form rule for the
+/// producer's per-primitive parameter count (`prim_export_count_of`); no draw path reads this record.
+pub(super) fn recorded_vs_out_config(header: &[u8]) -> Option<u32> {
+    unique_register(recorded_pairs(header)?, SPI_VS_OUT_CONFIG_PAIR)
+}
+
 pub(super) fn recorded_pixel_inputs(header: &[u8]) -> Option<PixelInputs> {
     recorded_pixel_inputs_with_control(header).map(|(inputs, _)| inputs)
 }
@@ -272,7 +287,7 @@ pub(super) fn recorded_pixel_inputs_with_control(header: &[u8]) -> Option<(Pixel
 /// Every interpolator declared by the shader header needs its own CX pair.
 pub(super) fn recorded_ps_input_controls(header: &[u8]) -> Option<Vec<PsInput>> {
     let pairs = recorded_pairs(header)?;
-    let count = unique_register(pairs, SPI_PS_IN_CONTROL_PAIR)? & 0x3f;
+    let count = pixel_input_total(unique_register(pairs, SPI_PS_IN_CONTROL_PAIR)?);
     if count > 32 {
         return None;
     }
@@ -308,11 +323,12 @@ pub(super) fn recorded_ps_input_raw_controls(header: &[u8]) -> Result<Option<Vec
         let mut values = pairs.chunks_exact(8).filter(|p| word(p, 0) == id).map(|p| word(p, 4));
         (values.next(), values.next())
     };
-    let count = match find(SPI_PS_IN_CONTROL_PAIR) {
+    let control = match find(SPI_PS_IN_CONTROL_PAIR) {
         (None, _) => return Ok(None),
         (Some(_), Some(_)) => return Err(()),
-        (Some(control), None) => control & 0x3f,
+        (Some(control), None) => control,
     };
+    let count = pixel_input_total(control);
     if count > 32 {
         return Err(());
     }
@@ -354,6 +370,28 @@ pub(super) fn recorded_ps_input_words(header: &[u8]) -> Vec<u32> {
     }
 }
 
+/// Validate the raw tail before it can contribute to a store recipe. An absent register
+/// pair is not proof of a default, even if the shader has semantic inputs.
+pub(super) fn recorded_primitive_input_defaults(header: &[u8]) -> Result<(), &'static str> {
+    let Some(control) = recorded_ps_in_control(header) else { return Ok(()) };
+    if pixel_primitive_input_count(control) == 0 {
+        return Ok(());
+    }
+    if pixel_input_total(control) > 32 {
+        return Err(PS_IN_CONTROL_COUNT);
+    }
+    let words = recorded_ps_input_raw_controls(header)
+        .map_err(|()| PRIM_INTERP_CONTROL_UNRECORDED)?
+        .ok_or(PRIM_INTERP_CONTROL_UNRECORDED)?;
+    let vertex_count = (control & PS_VERTEX_INPUT_COUNT_MASK) as usize;
+    for word in &words[vertex_count..] {
+        if !primitive_input_default(word.ok_or(PRIM_INTERP_CONTROL_UNRECORDED)?) {
+            return Err(PRIM_INTERP_PRODUCER_UNSUPPORTED);
+        }
+    }
+    Ok(())
+}
+
 /// PS input controls by the game's own interpolant-mapping rule (agc::input_control)
 /// over both saved arrays, with the raw 32-bit controls the rule gives. `None`: an array
 /// was not saved. `Some(None)`: the arrays were saved but the count disagrees with
@@ -363,11 +401,20 @@ pub(super) fn semantic_ps_input_controls(vs: &[u8], ps: &[u8]) -> Option<Option<
     let outputs = recorded_semantics(vs)?;
     let inputs = recorded_semantics(ps)?;
     Some((|| {
-        let declared = unique_register(recorded_pairs(ps)?, SPI_PS_IN_CONTROL_PAIR)? & 0x3f;
-        if declared as usize != inputs.len() || inputs.len() > 32 {
+        let control = recorded_ps_in_control(ps)?;
+        let count = pixel_input_total(control) as usize;
+        let vertex_count = (control & PS_VERTEX_INPUT_COUNT_MASK) as usize;
+        if count != inputs.len() || count > 32 {
             return None;
         }
-        inputs.iter().map(|&input| {
+        let tail = if vertex_count == count { None } else { Some(recorded_ps_input_raw_controls(ps).ok()??) };
+        inputs.iter().enumerate().map(|(index, &input)| {
+            // Only per-vertex inputs use the game's vertex semantic mapping. The command's raw
+            // per-primitive default has no corresponding vertex location.
+            if index >= vertex_count {
+                let control = tail.as_ref()?.get(index).copied().flatten()?;
+                return primitive_input_default(control).then(|| (ps_input_of(control).unwrap(), control));
+            }
             let control = crate::hle::libs::agc::input_control(input, outputs.iter().copied());
             // The game's own interpolant-mapping rule writes parameters and constants only; the translator's input of a word is the draw's
             // rule (`stagedecode::ps_input_of`), so a passthrough word would be read as the draw reads it.

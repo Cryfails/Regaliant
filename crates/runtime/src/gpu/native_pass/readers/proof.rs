@@ -1,4 +1,6 @@
-//! Observations for the round 10 deciding counters. No result feeds a FIELD.
+//! Observations for the round 10 deciding counters. No result feeds a FIELD. The deciding G6 and G7 checks of
+//! `stream.selection` are joined into one result for the stream gate (`super::streams`), which only refuses
+//! or admits a receipt that carries its own read.
 
 use std::cell::Cell;
 use std::fmt::Write;
@@ -54,6 +56,10 @@ struct Storage {
     next_page: AtomicU64,
     drops: AtomicU64,
     no_thread: AtomicU64,
+    /// A native shadow window's arm and close cuts, apart from the acceptance clock's ring, tagged by epoch.
+    shadow_cuts: [MeasurementSlot<{ MAX_PROBES * METRIC_WORDS }>; 2],
+    /// Each shadow cut's tick and native graphics flip.
+    shadow_marks: [MeasurementSlot<2>; 2],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -130,6 +136,8 @@ fn storage() -> &'static Storage {
         next_page: AtomicU64::new(0),
         drops: AtomicU64::new(0),
         no_thread: AtomicU64::new(0),
+        shadow_cuts: std::array::from_fn(|_| MeasurementSlot::new()),
+        shadow_marks: std::array::from_fn(|_| MeasurementSlot::new()),
     })
 }
 
@@ -147,7 +155,19 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64) {
             cell.store(epoch << 32, Relaxed);
         }
     }
+    let slot = &ARM_MAPS[epoch as usize % ARM_MAPS.len()];
+    slot[1].store(crate::mem::MAP_GEN.load(Acquire), Relaxed);
+    slot[0].store(epoch, Release);
+    super::streams::note_proof_armed(epoch);
     ACTIVE.store(epoch, Release);
+}
+
+/// The mapping generation each recent epoch was armed under, so a report is joined under its own mapping.
+static ARM_MAPS: [[AtomicU64; 2]; 8] = [const { [const { AtomicU64::new(0) }; 2] }; 8];
+
+fn armed_mapping(epoch: u64) -> Option<u64> {
+    let slot = &ARM_MAPS[epoch as usize % ARM_MAPS.len()];
+    (epoch != 0 && slot[0].load(Acquire) == epoch).then(|| slot[1].load(Relaxed))
 }
 
 pub(super) fn memory_usage() -> super::super::memory::Usage {
@@ -165,6 +185,7 @@ pub(crate) fn active() -> u64 {
 }
 
 pub(in crate::gpu::native_pass) fn stop() {
+    super::streams::note_proof_armed(0);
     ACTIVE.store(0, Release);
 }
 
@@ -410,6 +431,9 @@ impl Writer {
             kind,
             words,
         };
+        if stream_row_breaks(&row) {
+            super::streams::note_proof_broken(self.epoch);
+        }
         let ticket = publish(self.storage, self.shard, self.epoch, row);
         if ticket.is_none() {
             self.dropped.set(self.dropped.get() + 1);
@@ -497,9 +521,13 @@ fn measure(
     let start = now();
     let Some(storage) = STORAGE.get() else { return };
     let cursor = cursor(storage, epoch);
+    let stream_site = STREAM_SITES.contains(&PROBES[index].code.rva);
     let Some(shard) = cursor.shard.map(|index| &storage.shards[index]) else {
         storage.no_thread.fetch_add(1, Relaxed);
         storage.drops.fetch_max((epoch << 32) | 1, Relaxed);
+        if stream_site {
+            super::streams::note_proof_broken(epoch);
+        }
         return;
     };
     shard.metric_epoch.store(epoch, Relaxed);
@@ -542,12 +570,72 @@ fn measure(
         // This flag is conservative when bounds or metrics are incomplete.
         storage.drops.fetch_max((epoch << 32) | 1, Relaxed);
     }
+    // A stream probe that failed its reads or lost a row leaves a hole in this window's G6 and G7.
+    if stream_site && (outcome == 4 || !intact || drop_count != 0) {
+        super::streams::note_proof_broken(epoch);
+    }
+}
+
+/// The stream probes whose rows decide G6 and G7.
+const STREAM_SITES: [u64; 6] = [
+    streams::INIT.code.rva,
+    streams::ROOT_PUBLISHED.code.rva,
+    streams::RETIRE.code.rva,
+    streams::REPLACE.code.rva,
+    streams::ROOT_SETTER.code.rva,
+    streams::INDEX_BIND.code.rva,
+];
+
+/// One live stream row against the rule `streams::summarize` scores it with: the walk Init's buffered part
+/// or differing table, a plain published item whose rule differs, a root call that is not `VALID` (null, Init
+/// unseen, stale, ineligible) or has a differing alias or ordinary index, and an index bind in the compacted
+/// range, without its root, or with an ordinary base that differs. `the_live_stream_rule_matches_the_summary`
+/// holds the two to the same rows.
+fn stream_row_breaks(row: &Row) -> bool {
+    let [w0, w1, w2, w3, w4, _, w6, _] = row.words;
+    match row.site {
+        site if site == STREAM_SITES[0] => w2 != 0 || w1 != w3,
+        site if site == STREAM_SITES[1] => row.kind & 1 == 0 && (row.kind & 2 != 0 || w3 != w4),
+        site if site == STREAM_SITES[4] => row.kind != 0 || w6 & 1 != 0 || w6 & 6 == 6,
+        site if site == STREAM_SITES[5] => row.kind & 5 != 0 || (row.kind & 2 != 0 && w0 != w4),
+        _ => false,
+    }
 }
 
 pub(in crate::gpu::native_pass) fn cut(epoch: u64, sequence: u64) {
     let Some(storage) = STORAGE.get() else { return };
-    if storage.drops.load(Relaxed) >> 32 != epoch {
+    if let Some(fields) = metric_sums(storage, epoch) {
+        storage.cuts[sequence as usize % CUTS].write(sequence, fields);
+    }
+}
+
+/// A native shadow window's cut (`report::shadow_arm` once this lane is armed and before the readers publish
+/// their gates, `shadow_close` before they stop). It sums only this lane's title hook counters, stamps the tick
+/// and the native graphics flip given, and never reads or writes the acceptance clock's ring. A lane not armed
+/// for `epoch` writes nothing, so its window stays incomplete.
+pub(in crate::gpu::native_pass) fn shadow_cut(epoch: u64, close: bool, flip: u64) {
+    let Some(storage) = STORAGE.get() else { return };
+    if epoch == 0 || active() != epoch {
         return;
+    }
+    let tick = now();
+    if let Some(fields) = metric_sums(storage, epoch) {
+        let slot = usize::from(close);
+        storage.shadow_cuts[slot].write(epoch, fields);
+        storage.shadow_marks[slot].write(epoch, [tick, flip]);
+    }
+}
+
+/// The scored ticks and flips of a shadow window: both cuts of its own epoch, in order, over at least one flip.
+fn shadow_bounds(open: Option<[u64; 2]>, close: Option<[u64; 2]>) -> Option<((u64, u64), usize)> {
+    let ([first_tick, first_flip], [last_tick, last_flip]) = open.zip(close)?;
+    (first_tick < last_tick && first_flip < last_flip)
+        .then(|| ((first_tick, last_tick), (last_flip - first_flip) as usize))
+}
+
+fn metric_sums(storage: &Storage, epoch: u64) -> Option<[u64; MAX_PROBES * METRIC_WORDS]> {
+    if storage.drops.load(Relaxed) >> 32 != epoch {
+        return None;
     }
     let mut fields = [0; MAX_PROBES * METRIC_WORDS];
     for shard in &storage.shards {
@@ -563,7 +651,7 @@ pub(in crate::gpu::native_pass) fn cut(epoch: u64, sequence: u64) {
             }
         }
     }
-    storage.cuts[sequence as usize % CUTS].write(sequence, fields);
+    Some(fields)
 }
 
 struct Report<'a> {
@@ -574,6 +662,75 @@ struct Report<'a> {
     flips: usize,
     issues: [Option<&'static str>; MAX_PROBES],
     issue: Option<&'static str>,
+    stream: StreamJoin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expect {
+    /// A violation count: it passes only observed and zero.
+    Zero,
+    /// A census: it passes only observed.
+    Observed,
+}
+
+/// The deciding checks of `stream.selection`, as `streams::summarize` prints them. Each must print once.
+const STREAM_CHECKS: [(&str, &str, Expect); 14] = [
+    ("G6", "init_buffered_part", Expect::Zero),
+    ("G6", "init_table_differs", Expect::Zero),
+    ("G6", "ordinary_init_plain_rule_differs", Expect::Zero),
+    ("G6", "root_table_null", Expect::Zero),
+    ("G6", "root_init_unseen", Expect::Zero),
+    ("G6", "stale_geometry_table", Expect::Zero),
+    ("G6", "root_plain_rule_unproved", Expect::Zero),
+    ("G6", "position_alias_differs", Expect::Zero),
+    ("G6", "ordinary_index_descriptor_differs", Expect::Zero),
+    ("G7", "bind_in_compacted_range", Expect::Zero),
+    ("G7", "bind_root_unseen", Expect::Zero),
+    ("G7", "ordinary_bound_base_differs", Expect::Zero),
+    ("G7", "ordinary_binds", Expect::Observed),
+    ("G6", "table_retirements", Expect::Observed),
+];
+
+#[derive(Clone, Copy)]
+struct Printed {
+    numerator: u64,
+    observed: bool,
+}
+
+#[derive(Default)]
+struct StreamJoin {
+    printed: [Option<Printed>; STREAM_CHECKS.len()],
+    twice: bool,
+}
+
+impl StreamJoin {
+    fn record(&mut self, rule: &str, check: &str, numerator: u64, observed: bool) {
+        if let Some(at) = STREAM_CHECKS.iter().position(|&(r, c, _)| r == rule && c == check) {
+            self.twice |= self.printed[at].is_some();
+            self.printed[at] = Some(Printed { numerator, observed });
+        }
+    }
+
+    /// The report's result and the check that decided it. A violation counted by real rows decides even when
+    /// its check is undecided; proved needs every check printed once, observed, and every violation count zero.
+    fn outcome(&self) -> (super::streams::ProofOutcome, &'static str) {
+        use super::streams::ProofOutcome::{Proved, Unavailable, Violations};
+        let checks = STREAM_CHECKS.iter().zip(&self.printed);
+        for (&(_, check, expect), printed) in checks.clone() {
+            if expect == Expect::Zero && printed.is_some_and(|printed| printed.numerator != 0) {
+                return (Violations, check);
+            }
+        }
+        if self.twice {
+            return (Unavailable, "check_printed_twice");
+        }
+        for (&(_, check, _), printed) in checks {
+            if !printed.is_some_and(|printed| printed.observed) {
+                return (Unavailable, check);
+            }
+        }
+        (Proved, "none")
+    }
 }
 
 impl Report<'_> {
@@ -597,6 +754,7 @@ impl Report<'_> {
         } else {
             "undecided"
         };
+        self.stream.record(rule, check, numerator, status == "observed");
         let reason = problem.unwrap_or(reason);
         let label = self.label;
         let _ = writeln!(
@@ -666,6 +824,45 @@ pub(in crate::gpu::native_pass) fn render(
             .read(a)
             .zip(storage.cuts[b as usize % CUTS].read(b))
     });
+    let ticks = edges.map(|(_, _, first, last)| (first, last));
+    render_window(out, storage, label, epoch, flips, ticks, cuts, seal, true, report_start);
+}
+
+/// The proof report of a native shadow window (`report::shadow_close`), bounded by its own two cuts on the
+/// native graphics flips. The shadow arms no order book, so the accepted join is not taken: its order and arena
+/// inputs stay refused, never an unarmed book read as a complete one. A missing cut stays incomplete.
+pub(in crate::gpu::native_pass) fn render_shadow(out: &mut String, label: &str, epoch: u64) {
+    let report_start = now();
+    let Some(storage) = STORAGE.get() else {
+        let _ = writeln!(out, "NPASS PROOF_GAP label={label} epoch={epoch} lane=proof reason=proof_storage_missing");
+        return;
+    };
+    let marks = storage.shadow_marks.each_ref().map(|slot| slot.read(epoch));
+    let bounds = shadow_bounds(marks[0], marks[1]);
+    let cuts = bounds.and_then(|_| storage.shadow_cuts[0].read(epoch).zip(storage.shadow_cuts[1].read(epoch)));
+    let [open, close] = marks.map(|mark| mark.map_or_else(|| "missing".to_owned(), |[_, flip]| flip.to_string()));
+    let _ = writeln!(
+        out,
+        "NPASS PROOF_WINDOW label={label} epoch={epoch} clock=native_gfx_flips open_flip={open} close_flip={close} cuts={} accepted_join=refused reason=order_book_unarmed_in_shadow",
+        if cuts.is_some() { "complete" } else { "incomplete" },
+    );
+    let (ticks, flips) = bounds.map_or((None, 0), |(ticks, flips)| (Some(ticks), flips));
+    render_window(out, storage, label, epoch, flips, ticks, cuts, None, false, report_start);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_window(
+    out: &mut String,
+    storage: &Storage,
+    label: &str,
+    epoch: u64,
+    flips: usize,
+    ticks: Option<(u64, u64)>,
+    cuts: Option<([u64; MAX_PROBES * METRIC_WORDS], [u64; MAX_PROBES * METRIC_WORDS])>,
+    seal: Option<SealCost>,
+    accepted_join: bool,
+    report_start: u64,
+) {
     let mut complete = cuts.is_some();
     let hz = frequency_hz();
     let mut rows = Vec::new();
@@ -797,22 +994,26 @@ pub(in crate::gpu::native_pass) fn render(
             seal.ticks, seal.comparisons, seal.dropped_receipts
         );
     } else {
+        // A shadow window seals nothing, so its seal cost is absent rather than an incomplete cut.
+        let reason = if accepted_join { "incomplete_seal_cut" } else { "no_seal_in_shadow" };
         let _ = writeln!(
             out,
-            "NPASS COST label={label} group=reader_proof_seal status=unavailable ticks=unavailable per_flip_us=unavailable comparisons=unavailable dropped_receipts=unavailable reason=incomplete_seal_cut"
+            "NPASS COST label={label} group=reader_proof_seal status=unavailable ticks=unavailable per_flip_us=unavailable comparisons=unavailable dropped_receipts=unavailable reason={reason}"
         );
     }
     let report = &mut Report {
         out,
         label,
-        ticks: edges.map(|(_, _, first, last)| (first, last)),
+        ticks,
         complete,
         flips,
         issues,
         issue: None,
+        stream: StreamJoin::default(),
     };
-    let accepted = accepted::AcceptedRows::join(epoch, report, &rows);
-    summarize(report, &rows, accepted.inputs());
+    let accepted = accepted_join.then(|| accepted::AcceptedRows::join(epoch, report, &rows));
+    summarize(report, &rows, accepted.as_ref().map_or_else(AcceptedInputs::default, accepted::AcceptedRows::inputs));
+    join_streams(report, epoch, armed_mapping(epoch), crate::mem::MAP_GEN.load(Acquire));
     let ticks = now().saturating_sub(report_start);
     let _ = writeln!(
         report.out,
@@ -828,4 +1029,194 @@ fn summarize(report: &mut Report<'_>, rows: &[Row], inputs: AcceptedInputs<'_>) 
     textures::summarize(report, rows);
     streams::summarize(report, rows);
     vertex::summarize(report, rows);
+}
+
+/// The printed G6 and G7 checks of this report, joined into the stream gate's result. A proved report must
+/// have been armed and joined under the same mapping generation.
+fn join_streams(report: &mut Report<'_>, epoch: u64, armed: Option<u64>, mapping: u64) {
+    use super::streams::ProofOutcome::{Proved, Unavailable, Violations};
+    let decided = decide_streams(report.stream.outcome(), armed, mapping);
+    let (outcome, check) = refuse_live_break(decided, super::streams::proof_broken(epoch));
+    let status = match outcome {
+        Proved => "proved",
+        Violations => "violations",
+        Unavailable => "unavailable",
+    };
+    let label = report.label;
+    let _ = writeln!(
+        report.out,
+        "NPASS PROOF_JOIN label={label} field=stream.selection rules=G6,G7 status={status} check={check}"
+    );
+    super::streams::note_walk_proof(epoch, outcome, armed.unwrap_or(mapping));
+}
+
+fn decide_streams(
+    decided: (super::streams::ProofOutcome, &'static str), armed: Option<u64>, mapping: u64,
+) -> (super::streams::ProofOutcome, &'static str) {
+    use super::streams::ProofOutcome::{Proved, Unavailable};
+    match (decided, armed) {
+        ((Proved, _), None) => (Unavailable, "mapping_unrecorded"),
+        ((Proved, _), Some(at)) if at != mapping => (Unavailable, "mapping_changed"),
+        (decided, _) => decided,
+    }
+}
+
+/// A report never proves a window whose own live proof rows broke a rule or left a hole, even where the break
+/// fell outside its scored ticks (a shadow window's rows between its close cut and the readers' stop).
+fn refuse_live_break(
+    decided: (super::streams::ProofOutcome, &'static str), broken: bool,
+) -> (super::streams::ProofOutcome, &'static str) {
+    use super::streams::ProofOutcome::{Proved, Unavailable};
+    match decided {
+        (Proved, _) if broken => (Unavailable, "live_violation_or_hole"),
+        decided => decided,
+    }
+}
+
+#[cfg(test)]
+mod stream_join_tests {
+    use super::super::streams::ProofOutcome::{self, Proved, Unavailable, Violations};
+    use super::*;
+
+    fn report<'a>(out: &'a mut String, complete: bool) -> Report<'a> {
+        Report {
+            out,
+            label: "T",
+            ticks: Some((0, u64::MAX)),
+            complete,
+            flips: 4,
+            issues: [None; MAX_PROBES],
+            issue: None,
+            stream: StreamJoin::default(),
+        }
+    }
+
+    fn row(site: u64, kind: u64, words: [u64; 8]) -> Row {
+        Row { site, start: 1, end: 2, thread: 7, kind, words }
+    }
+
+    /// Rows that give every deciding check a population and no violation: a plain Init, an ordinary
+    /// published item, a retirement, a valid ordinary root call and its ordinary index bind on the original base.
+    fn clean_rows() -> Vec<Row> {
+        let [init, publish, retire, _, root, index] = STREAM_SITES;
+        vec![
+            row(init, 0, [0x10, 0x30, 0, 0x30, 0x40, 0x50, 0x60, 0x70]),
+            row(publish, 0, [0x80, 0x40, 0x50, 0x30, 0x30, 0, 1, 0x60]),
+            row(retire, 0, [0x90, 0x20, 0x30, 0xac3405, 0, 0, 0, 0]),
+            row(root, 0, [0x80, 0x30, 0x60, 1, 2, 3, 4, 0x8000]),
+            row(index, 2, [0x8000, 300, 0x1_0000_0000, 0x60, 0x8000, 3, 2, 0x55]),
+        ]
+    }
+
+    fn summarized(rows: &[Row], complete: bool) -> (ProofOutcome, &'static str) {
+        let mut out = String::new();
+        let mut report = report(&mut out, complete);
+        streams::summarize(&mut report, rows);
+        report.stream.outcome()
+    }
+
+    #[test]
+    fn a_clean_complete_stream_population_proves_and_each_break_refuses() {
+        let rows = clean_rows();
+        assert!(rows.iter().all(|row| !stream_row_breaks(row)));
+        assert_eq!(summarized(&rows, true), (Proved, "none"));
+        // The same rows from an incomplete capture decide nothing.
+        assert_eq!(summarized(&rows, false).0, Unavailable);
+        // A missing population (no index bind seen) is unavailable, never zero violations.
+        assert_eq!(summarized(&rows[..4], true), (Unavailable, "bind_in_compacted_range"));
+        // One break of each live rule: the summary counts a violation and the live rule marks the row.
+        let [init, publish, _, _, root, index] = STREAM_SITES;
+        for (at, broken) in [
+            (0, row(init, 0, [0x10, 0x30, 0x1000, 0x30, 0x40, 0x50, 0x60, 0x70])),
+            (0, row(init, 0, [0x10, 0x30, 0, 0x38, 0x40, 0x50, 0x60, 0x70])),
+            (1, row(publish, 2, [0x80, 0x40, 0x50, 0x30, 0x30, 0, 1, 0x60])),
+            (1, row(publish, 0, [0x80, 0x40, 0x50, 0x30, 0x38, 0, 1, 0x60])),
+            (3, row(root, 1, [0x80, 0, 0x60, 1, 2, 3, 0, 0])),
+            (3, row(root, 2, [0x80, 0x30, 0x60, 0, 2, 3, 0, 0])),
+            (3, row(root, 3, [0x80, 0x30, 0x60, 1, 2, 3, 0, 0])),
+            (3, row(root, 4, [0x80, 0x30, 0x60, 1, 2, 3, 0, 0])),
+            (3, row(root, 0, [0x80, 0x30, 0x60, 1, 2, 3, 5, 0x8000])),
+            (3, row(root, 0, [0x80, 0x30, 0x60, 1, 2, 3, 6, 0x8000])),
+            (4, row(index, 3, [0x1_0000_0010, 300, 0x1_0000_0000, 0x60, 0x8000, 3, 2, 0x55])),
+            (4, row(index, 4, [0x8000, 300, 0x1_0000_0000, 0x60, 0, 3, 2, 0x55])),
+            (4, row(index, 2, [0x9000, 300, 0x1_0000_0000, 0x60, 0x8000, 3, 2, 0x55])),
+        ] {
+            assert!(stream_row_breaks(&broken), "{broken:x?}");
+            let mut rows = clean_rows();
+            rows[at] = broken;
+            assert_eq!(summarized(&rows, true).0, Violations, "{broken:x?}");
+        }
+        // An alternate published item and a retirement are not violations of either rule.
+        let alternate = row(publish, 1, [0x80, 0x40, 0x50, 0x30, 0x38, 0, 1, 0x60]);
+        assert!(!stream_row_breaks(&alternate));
+    }
+
+    #[test]
+    fn a_check_printed_twice_or_a_moved_mapping_is_unavailable() {
+        let mut join = StreamJoin::default();
+        for &(rule, check, _) in &STREAM_CHECKS {
+            join.record(rule, check, 0, true);
+        }
+        assert_eq!(join.outcome(), (Proved, "none"));
+        // Another field's G6 check is not one of these.
+        join.record("G6", "vs_generations_joined", 5, true);
+        assert_eq!(join.outcome(), (Proved, "none"));
+        assert_eq!(decide_streams(join.outcome(), Some(3), 3), (Proved, "none"));
+        assert_eq!(decide_streams(join.outcome(), Some(3), 4), (Unavailable, "mapping_changed"));
+        assert_eq!(decide_streams(join.outcome(), None, 3), (Unavailable, "mapping_unrecorded"));
+        // A census may be any number; a violation count may not.
+        join.record("G7", "ordinary_binds", 9, true);
+        assert_eq!(join.outcome(), (Unavailable, "check_printed_twice"));
+        let mut join = StreamJoin::default();
+        for &(rule, check, _) in &STREAM_CHECKS {
+            join.record(rule, check, u64::from(check == "root_init_unseen"), check != "root_init_unseen");
+        }
+        // A counted violation decides even where its check is undecided, and violations survive any mapping.
+        assert_eq!(join.outcome(), (Violations, "root_init_unseen"));
+        assert_eq!(decide_streams(join.outcome(), None, 3), (Violations, "root_init_unseen"));
+    }
+
+    #[test]
+    fn a_shadow_window_scores_only_between_its_own_two_ordered_cuts() {
+        // Positive: both cuts, ticks and native flips advancing, bound the scored rows and give the flip count.
+        assert_eq!(shadow_bounds(Some([100, 11]), Some([900, 140])), Some(((100, 900), 129)));
+        // Negative: a missing cut, a tick or flip that did not advance, or a reversed pair scores nothing.
+        assert_eq!(shadow_bounds(None, Some([900, 140])), None);
+        assert_eq!(shadow_bounds(Some([100, 11]), None), None);
+        assert_eq!(shadow_bounds(Some([100, 11]), Some([100, 140])), None);
+        assert_eq!(shadow_bounds(Some([100, 11]), Some([900, 11])), None);
+        assert_eq!(shadow_bounds(Some([900, 140]), Some([100, 11])), None);
+        // A clean population inside the bounds proves; the same rows outside them are not this window's.
+        let mut out = String::new();
+        let mut inside = report(&mut out, true);
+        inside.ticks = Some((1, 3));
+        streams::summarize(&mut inside, &clean_rows());
+        assert_eq!(inside.stream.outcome(), (Proved, "none"));
+        let mut out = String::new();
+        let mut outside = report(&mut out, true);
+        outside.ticks = Some((2, 3));
+        streams::summarize(&mut outside, &clean_rows());
+        assert_eq!(outside.stream.outcome().0, Unavailable);
+    }
+
+    #[test]
+    fn a_live_break_of_its_own_window_refuses_a_proved_report() {
+        assert_eq!(refuse_live_break((Proved, "none"), false), (Proved, "none"));
+        assert_eq!(refuse_live_break((Proved, "none"), true), (Unavailable, "live_violation_or_hole"));
+        // A report that did not prove keeps its own result and check.
+        assert_eq!(refuse_live_break((Violations, "root_init_unseen"), true), (Violations, "root_init_unseen"));
+        assert_eq!(refuse_live_break((Unavailable, "mapping_changed"), false), (Unavailable, "mapping_changed"));
+    }
+
+    #[test]
+    fn the_shadow_report_takes_no_acceptance_clock_or_accepted_join() {
+        let source = include_str!("proof.rs");
+        let body = source.split_once("fn render_shadow(").unwrap().1.split_once("fn render_window(").unwrap().0;
+        for needle in ["storage.cuts[", "accepted_sequence", "seal_cost", "AcceptedRows", ", true, report_start"] {
+            assert!(!body.contains(needle), "the shadow report reaches {needle}");
+        }
+        // Positive: it reads its own epoch's shadow slots and refuses the accepted join by name.
+        assert!(body.contains("storage.shadow_marks") && body.contains("storage.shadow_cuts"));
+        assert!(body.contains("accepted_join=refused") && body.contains(", false, report_start"));
+    }
 }

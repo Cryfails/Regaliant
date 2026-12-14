@@ -500,7 +500,7 @@ pub struct Thick {
     /// Bytes of the whole mip chain of one slice (`sliceSize` of addrlib; a thick slab of `block_d` slices is `block_d` times it). For one level
     /// it is the pitch times the padded height times the element bytes.
     pub chain_slice: u64,
-    /// The depth in slices of each mip: `ShiftCeil(depth, mip)`.
+    /// The logical depth of each mip, excluding the guest allocation's padding.
     pub mip_depth: Vec<u32>,
 }
 
@@ -641,7 +641,8 @@ impl NativeLayout {
         let mut chain = 0u64;
         let mut mip_slice = vec![0u64; levels as usize];
         let mut mips: Vec<MipLayout> = Vec::with_capacity(levels as usize);
-        let mip_depth: Vec<u32> = (0..levels).map(|i| shift_ceil(desc.slices, i)).collect();
+        let logical = |i| super::savefmt::level_extent3(desc.width, desc.height, i, desc.slices);
+        let mip_depth: Vec<u32> = (0..levels).map(|i| logical(i).2).collect();
         let (tail_w, tail_h) = if levels > 1 {
             if !thick {
                 (bw >> 1, bh)
@@ -669,6 +670,8 @@ impl NativeLayout {
             let slice = (mp as u64 * mh as u64) << elem_log2;
             mip_slice[i as usize] = slice * bd as u64;
             chain += slice;
+            // AddrLib rounds the backing dimensions up. The native mip packs only logical texels.
+            let (w, h, _) = logical(i);
             mips.push(MipLayout { width: w, height: h, texel_w: w, texel_h: h, pitch: mp, padded_height: mh, offset: 0, tail: None });
         }
         let mut macro_off = if first_tail != levels { blk } else { 0 };
@@ -693,7 +696,7 @@ impl NativeLayout {
                 }
             }
             let (ew, eh) = if thick { b256_3d[elem_log2 as usize] } else { b256_2d[elem_log2 as usize] };
-            let (w, h) = (shift_ceil(desc.width, i), shift_ceil(desc.height, i));
+            let (w, h, _) = logical(i);
             mips.push(MipLayout { width: w, height: h, texel_w: w, texel_h: h, pitch: tp, padded_height: th, offset: 0, tail: Some((mx * ew, my * eh)) });
             tp = (tp >> 1).max(ew);
             th = (th >> 1).max(eh);
@@ -729,7 +732,7 @@ impl NativeLayout {
     }
 
     /// Mip `mip` of a volume from tiled `src` (the whole volume's bytes) as tightly packed texels of the mip's own size (x fastest, then y,
-    /// then z; `ShiftCeil(depth, mip)` slices). Elements beyond `src` are zeros.
+    /// then z, with the logical mip depth). Elements beyond `src` are zeros.
     pub fn detile_volume_mip_into(&self, src: &[u8], mip: usize, dst: &mut [u8]) {
         let t = self.thick.as_ref().expect("detile_volume_mip_into: a thick layout");
         let e = 1usize << self.elem_log2;
@@ -2554,7 +2557,7 @@ mod tests {
                     assert_eq!(tail_first, first, "{why}: firstMipIdInTail");
                     for (i, (m, (pitch, ph, macro_off, tail))) in l.mips.iter().zip(&want).enumerate() {
                         assert_eq!((m.pitch, m.padded_height, m.offset, m.tail), (*pitch, *ph, *macro_off, *tail), "{why} mip {i}");
-                        assert_eq!((m.texel_w, m.texel_h, t.mip_depth[i]), ((w + (1 << i) - 1) >> i, (h + (1 << i) - 1) >> i, (d + (1 << i) - 1) >> i), "{why} mip {i}: size");
+                        assert_eq!((m.texel_w, m.texel_h, t.mip_depth[i]), ((w >> i).max(1), (h >> i).max(1), (d >> i).max(1)), "{why} mip {i}: logical size");
                     }
                     // Every element of every mip: the library's address, distinct, inside the volume.
                     let mut seen = std::collections::HashSet::new();
@@ -2617,6 +2620,30 @@ mod tests {
         assert_eq!(l.offset_3d_mip(0, 0, 0, 16), 393_216 + 131_072);
         assert_eq!(l.offset_3d_mip(1, 0, 0, 0), 65_536);
         assert!((65_536..131_072).contains(&l.offset_3d_mip(1, 31, 31, 15)), "mip 1's one slab is the one block after the tail block");
+    }
+
+    #[test]
+    fn odd_volume_mip_packs_only_logical_texels_and_leaves_guest_padding() {
+        let layout = NativeLayout::for_game_3d(&SurfaceDesc {
+            sw_mode: 9, format: 56, width: 71, height: 45, levels: 7, slices: 21, linear_pitch: None,
+        }).unwrap();
+        let mip = 1;
+        let m = &layout.mips[mip];
+        let words = layout.device_words(mip, 0, 0, layout.slice_size).unwrap();
+        assert_eq!((m.pitch, m.padded_height), (64, 32));
+        assert_eq!((words[1], words[2], words[3], words[7]), (35, 22, 10, 35 * 22 * 10));
+        assert_eq!(u64::from(words[0]), m.offset);
+
+        let mut tiled = vec![0x3c; layout.slice_size as usize];
+        let packed = vec![0xa5; 35 * 22 * 10 * 4];
+        layout.tile_volume_mip(&packed, mip, &mut tiled).unwrap();
+        for (x, y, z) in [(35, 0, 0), (0, 22, 0), (0, 0, 10)] {
+            let offset = layout.offset_3d_mip(mip, x, y, z) as usize;
+            assert_eq!(tiled[offset..offset + 4], [0x3c; 4]);
+        }
+        let mut returned = vec![0; packed.len()];
+        layout.detile_volume_mip_into(&tiled, mip, &mut returned);
+        assert_eq!(returned, packed);
     }
 
     /// Must change nothing: a volume of one level is what `for_game_3d` made before it took several (the chain is its one mip).

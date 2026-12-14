@@ -88,7 +88,11 @@ impl ReceiptFiles {
                 Location::Saved(folder) => key.flat_path(folder),
             }.map_err(|_| stored::INVALID)?;
             let bytes = receipt_bytes(&path)?;
-            stored::decode_stop(&bytes, key.id(), program, key.stage(), name).map(Arc::new)
+            let stage = match key {
+                StopKey::Graphics(_, Stage::Vertex) => stored::pre_raster_stop_stage(&bytes)?,
+                _ => key.stage(),
+            };
+            stored::decode_stop(&bytes, key.id(), program, stage, name).map(Arc::new)
         }).clone()
     }
 
@@ -189,6 +193,8 @@ fn stage_name(stage: Stage) -> &'static str {
         Stage::Vertex => "vs",
         Stage::Fragment => "fs",
         Stage::Compute => "cs",
+        Stage::MeshGs(_) => "gs",
+        Stage::TessEval => "tes",
     }
 }
 
@@ -311,6 +317,83 @@ mod tests {
             location: Location::Saved(folder),
             compute_namespace: 0, found: Default::default(), stops: Default::default(),
         }
+    }
+
+    /// Use the whole builder's device and the actual packaged pre-raster programs.
+    #[test]
+    #[ignore = "reads packaged programs from DS_R4_GAME and needs Vulkan"]
+    fn translation_seal_publish_real_pre_raster_stages() {
+        use super::super::{tests::Temp, tool, vulkan::Sources, wholeset, wholetool};
+        crate::gpu::native_pass::direct::device::enable_tool();
+        crate::gpu::vk::init().unwrap();
+        let device = DeviceFacts::of_device();
+        let _bindless = tool::bindless_records();
+        struct Restore(bool);
+        impl Drop for Restore { fn drop(&mut self) { tool::set_bindless_records(self.0); } }
+        let _restore = Restore(_bindless);
+        tool::set_bindless_records(true);
+        let game = PathBuf::from(std::env::var_os("DS_R4_GAME").unwrap());
+        let set = wholetool::load_set(&game).unwrap();
+        let tmp = Temp::new();
+        let folder = Folder { dir: tmp.0.clone(), identity: "stage fixture".into() };
+        let mut counts = [0; 3];
+        let files = flat(Folder { dir: tmp.0.clone(), identity: folder.identity.clone() });
+        let sample: Vec<_> = set.all_pairs().into_iter().step_by(100).collect();
+        let mut paired = [0u32; 3];
+        for (index, st) in set.stages.iter().enumerate() {
+            if st.kind != wholeset::BUNDLE_VERTEX { continue; }
+            let (slot, expected) = match (st.view.mesh, st.view.domain) {
+                (Some(out), _) => (1, Stage::MeshGs(out)),
+                (_, true) => (2, Stage::TessEval),
+                (_, false) if counts[0] == 0 => (0, Stage::Vertex),
+                _ => continue,
+            };
+            let entry = wholeset::Entry::of(st.clone());
+            let plan = wholetool::PairPlan { vs: &entry, ps: None, mrt: Vec::new() };
+            let mut made = wholetool::make_programs(&plan, device);
+            assert!(!made.programs.is_empty(), "{expected:?} {:?} {:?}", made.refused, made.named);
+            for &(_, p) in sample.iter().filter(|&&(v, _)| v == index) {
+                let ps = wholeset::Entry::of(set.stages[p].clone());
+                let mrt = wholeset::mrt_variants(ps.stage.view.pixel().unwrap().export_formats, &ps.facts);
+                let plan = wholetool::PairPlan { vs: &entry, ps: Some(&ps), mrt };
+                let pairs = wholetool::make_programs(&plan, device);
+                if !pairs.refused.is_empty() {
+                    assert!(!wholeset::interface_accepts(st, &ps.stage), "{expected:?} {:?}", pairs.refused);
+                }
+                made.programs.extend(pairs.programs);
+            }
+            for (key, program) in made.programs {
+                if program.ps.is_some() { paired[slot] += 1; }
+                let source = Sources::check_for_store(&program, &mut [None, None]).unwrap().sources.unwrap();
+                let modules = source.modules();
+                let hash = modules.vs_hash;
+                let adopted = source.receipts[0].as_ref().unwrap();
+                assert_eq!(adopted.identity().1, expected);
+                let record = &program.vs;
+                assert_eq!(record.key_spec().unwrap().stage, expected);
+                if expected != Stage::Vertex {
+                    assert_eq!(folder.write_lowering_receipt(key, Stage::Vertex, record, hash, adopted).unwrap_err(), stored::DIFFERENT);
+                }
+                println!("PREPARED stage={expected:?} key={key:016x} code={:016x}", record.code_hash);
+                folder.publish_modules(key, &program, modules, &source).unwrap();
+                let origin = files.read(key, record.code_hash, expected, hash, &record.spec).unwrap();
+                // Published records use the canonical text digest. The in-memory
+                // specialization digest also includes transient lowering inputs.
+                assert_eq!(origin.identity(), (record.code_hash, expected, checksum(record.spec.as_bytes()), hash));
+                assert_eq!(files.read(key, record.code_hash, expected, hash ^ 1, &record.spec).err(), Some(stored::DIFFERENT));
+                if expected != Stage::Vertex {
+                    assert_eq!(files.read(key, record.code_hash, Stage::Vertex, hash, &record.spec).err(), Some(stored::ABSENT));
+                }
+                let name = "refused_after_lowering";
+                folder.write_graphics_stop(key, name, &source.receipts).unwrap();
+                let stopped = files.read_graphics_stop(key, Stage::Vertex, record.code_hash, Some(name)).unwrap();
+                assert_eq!(stopped.identity().1, expected);
+                assert_eq!(files.read_graphics_stop(key, Stage::Vertex, record.code_hash, Some("other")).err(), Some(stored::DIFFERENT));
+                counts[slot] += 1;
+            }
+        }
+        assert!(counts.into_iter().all(|n| n != 0), "{counts:?}");
+        assert!(paired[1] != 0 && paired[2] != 0, "{paired:?}");
     }
 
     #[test]

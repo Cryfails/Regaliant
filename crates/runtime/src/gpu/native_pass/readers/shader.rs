@@ -1,6 +1,6 @@
 //! Shader declarations from the title's successful bundle registration.
 
-use std::cell::{Cell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::super::cost::reader::{Phase, PhaseTimer};
@@ -119,12 +119,38 @@ impl Pair {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu::native_pass) struct ExportKinds {
-    depth: bool,
-    stencil_test: bool,
-    stencil_op: bool,
-    coverage_to_mask: bool,
-    sample_mask: bool,
-    z_format: u8,
+    pub(in crate::gpu::native_pass) depth: bool,
+    pub(in crate::gpu::native_pass) stencil_test: bool,
+    pub(in crate::gpu::native_pass) stencil_op: bool,
+    pub(in crate::gpu::native_pass) coverage_to_mask: bool,
+    pub(in crate::gpu::native_pass) sample_mask: bool,
+    pub(in crate::gpu::native_pass) z_format: u8,
+}
+
+impl ExportKinds {
+    /// The export kinds of a pixel header's export-control and Z-format pair values.
+    fn decode(flags: u32, z: u32) -> Option<Self> {
+        let z_format = (z & 0xf) as u8;
+        if z_format > 9 || (flags & 0x107 != 0 && z_format == 0) {
+            return None;
+        }
+        Some(Self {
+            depth: flags & 1 != 0,
+            stencil_test: flags & 2 != 0,
+            stencil_op: flags & 4 != 0,
+            coverage_to_mask: flags & (1 << 7) != 0,
+            sample_mask: flags & (1 << 8) != 0,
+            z_format,
+        })
+    }
+}
+
+#[cfg(test)]
+impl HeaderInput {
+    /// The early-tests input a pixel header's export-control and Z-format pair values decode to.
+    pub(in crate::gpu::native_pass) fn early_tests(flags: u32, z: u32) -> Option<Self> {
+        ExportKinds::decode(flags, z).map(|exports| Self::EarlyTests { enabled: flags & (1 << 12) != 0, exports })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -164,20 +190,7 @@ fn pixel_pairs(layout: Layout, list: u64, count: u8, read: &Read<'_>) -> HeaderP
             formats.iter().all(|&format| format <= 9).then_some(formats)
         }),
         early_tests: exports.map(|value| value & (1 << 12) != 0),
-        exports: exports.zip(z).and_then(|(flags, z)| {
-            let z_format = (z & 0xf) as u8;
-            if z_format > 9 || (flags & 0x107 != 0 && z_format == 0) {
-                return None;
-            }
-            Some(ExportKinds {
-                depth: flags & 1 != 0,
-                stencil_test: flags & 2 != 0,
-                stencil_op: flags & 4 != 0,
-                coverage_to_mask: flags & (1 << 7) != 0,
-                sample_mask: flags & (1 << 8) != 0,
-                z_format,
-            })
-        }),
+        exports: exports.zip(z).and_then(|(flags, z)| ExportKinds::decode(flags, z)),
     }
 }
 
@@ -652,6 +665,46 @@ impl<const N: usize> Registry<N> {
             return Err(GENERATION);
         }
         Ok(())
+    }
+
+    /// `current` without the hooks' stale and remap counts, for a reading outside a hook.
+    fn live(&self, ticket: Ticket, mapping: u64) -> Result<(), TraceId> {
+        if ticket.mapping != mapping {
+            return Err(REMAPPED);
+        }
+        if ticket.epoch != REGISTRATION_GENERATION
+            || self.bucket(ticket.header).live[usize::from(ticket.way)].load(Ordering::Acquire) != ticket.generation
+            || self.loss.load(Ordering::Acquire) != ticket.loss
+        {
+            return Err(GENERATION);
+        }
+        Ok(())
+    }
+
+    /// The registration of `header` with the wrapper the title registered it from, as `lookup`
+    /// checks it but without a hook's epoch or counts. `None` when the reader holds no entry.
+    fn identity(
+        &self, header: u64, mapping: u64,
+    ) -> Result<Option<(Ticket, u64, Declaration, ProgramOrigin)>, TraceId> {
+        self.bucket(header).update(|entries| {
+            let Some(entry) = entries.iter().flatten().find(|entry| entry.ticket.header == header) else {
+                return Ok(None);
+            };
+            if entry.ticket.epoch != REGISTRATION_GENERATION {
+                return Err(GENERATION);
+            }
+            if entry.ticket.mapping != mapping {
+                return Err(REMAPPED);
+            }
+            if entry.declaration == Some(Err(RETIRED)) {
+                return Err(RETIRED);
+            }
+            if entry.ticket.loss != self.loss.load(Ordering::Acquire) {
+                return Err(trace("shader_registry_observation_lost", CREATE));
+            }
+            let (declaration, origin) = entry.declaration.ok_or(trace("shader_create_incomplete", CREATED))??;
+            Ok(Some((entry.ticket, entry.creation.wrapper, declaration, origin)))
+        }).unwrap_or(Err(trace("shader_registry_lookup_busy", BIND)))
     }
 
     fn discard(
@@ -1183,6 +1236,101 @@ pub(super) fn project(
     }
 }
 
+/// A bound stage's registration: the wrapper the title registered its header from, that
+/// registration's origin, and the content identity stamped once for that header generation.
+pub(in crate::gpu::native_pass) type StageRegistration = (u64, ProgramOrigin, Result<u64, TraceId>);
+
+const ENTRY_DIFFERS: TraceId = trace("shader_entry_differs_from_registration", BIND);
+const KIND_DIFFERS: TraceId = trace("shader_stage_kind_mismatch", BIND);
+
+/// A content identity stamped for one live header generation.
+#[derive(Clone, Copy)]
+struct Stamp {
+    ticket: Ticket,
+    kind: u8,
+    entry: u64,
+    wrapper: u64,
+    origin: ProgramOrigin,
+    content: u64,
+}
+
+const STAMPS: usize = 64;
+
+struct Stamps {
+    held: Vec<Stamp>,
+    next: usize,
+}
+
+impl Stamps {
+    const fn new() -> Self {
+        Self { held: Vec::new(), next: 0 }
+    }
+
+    /// Keeps `stamp` in place of any earlier generation of its header, else in a free or the oldest slot.
+    fn keep(&mut self, stamp: Stamp) {
+        if let Some(prior) = self.held.iter_mut().find(|held| held.ticket.header == stamp.ticket.header) {
+            *prior = stamp;
+        } else if self.held.len() < STAMPS {
+            self.held.push(stamp);
+        } else {
+            self.held[self.next] = stamp;
+            self.next = (self.next + 1) % STAMPS;
+        }
+    }
+}
+
+thread_local! {
+    static STAMPED: RefCell<Stamps> = const { RefCell::new(Stamps::new()) };
+}
+
+/// The registration of a bound stage of `header` and `entry`. A stamp of a live generation is
+/// read without claiming its bucket; otherwise the registration is looked up once and `content`
+/// gives its content identity, which is kept only when read. `None` when the reader holds no
+/// registration of `header`.
+fn registered_in<const N: usize>(
+    registry: &Registry<N>, stamps: &mut Stamps, stage: ShaderStage, header: u64, entry: u64, mapping: u64,
+    content: impl FnOnce(u8) -> Result<u64, TraceId>,
+) -> Option<Result<StageRegistration, TraceId>> {
+    let kind = if stage == ShaderStage::Pixel { PIXEL } else { VERTEX };
+    if let Some(stamp) = stamps.held.iter().find(|stamp| stamp.ticket.header == header && stamp.kind == kind && stamp.entry == entry)
+        && registry.live(stamp.ticket, mapping).is_ok()
+    {
+        return Some(Ok((stamp.wrapper, stamp.origin, Ok(stamp.content))));
+    }
+    let (ticket, wrapper, declaration, origin) = match registry.identity(header, mapping) {
+        Ok(Some(found)) => found,
+        Ok(None) => return None,
+        Err(why) => return Some(Err(why)),
+    };
+    if declaration.layout.stage != kind {
+        return Some(Err(KIND_DIFFERS));
+    }
+    if declaration.layout.entry != entry {
+        return Some(Err(ENTRY_DIFFERS));
+    }
+    if let Err(why) = registry.live(ticket, mapping) {
+        return Some(Err(why));
+    }
+    let content = content(kind);
+    if let Ok(content) = content {
+        stamps.keep(Stamp { ticket, kind, entry, wrapper, origin, content });
+    }
+    Some(Ok((wrapper, origin, content)))
+}
+
+impl ShaderStage {
+    /// This stage's registration for the bound `header` and `entry` under the current mapping.
+    /// `content` reads the content identity for the registered stage kind on the first sight of
+    /// a header generation.
+    pub(in crate::gpu::native_pass) fn registration(
+        self, header: u64, entry: u64, content: impl FnOnce(u8) -> Result<u64, TraceId>,
+    ) -> Option<Result<StageRegistration, TraceId>> {
+        let registry = REGISTRY.get()?;
+        let mapping = crate::mem::MAP_GEN.load(Ordering::Acquire);
+        STAMPED.with_borrow_mut(|stamps| registered_in(registry, stamps, self, header, entry, mapping, content))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1575,5 +1723,63 @@ mod tests {
             assert_eq!(crate::titlefix::fnv1a(bytes), site.hash);
             assert_eq!(check(&mut bytes.to_vec(), site.len), Ok(()));
         }
+    }
+
+    #[test]
+    fn a_bound_stage_takes_its_registered_wrapper_and_one_content_stamp_per_generation() {
+        let book = Registry::<4>::new();
+        let first = creation(REGISTRATION_GENERATION);
+        let declaration = Header::new(VERTEX).decode().unwrap();
+        let entry = declaration.layout.entry;
+        let mut stamps = Stamps::new();
+        let mut read = |stage, entry, mapping, content: &dyn Fn(u8) -> Result<u64, TraceId>| {
+            registered_in(&book, &mut stamps, stage, H, entry, mapping, content)
+        };
+        // A header the reader never saw has no registration to give.
+        assert_eq!(registered_in(&book, &mut Stamps::new(), ShaderStage::Vertex, H, entry, 7, |_| Ok(1)), None);
+        let ticket = book.begin(first, || {}).unwrap();
+        assert_eq!(read(ShaderStage::Vertex, entry, 7, &|_| Ok(1)).unwrap().unwrap_err().reason, "shader_create_incomplete");
+        book.publish(ticket, Ok((declaration, ORIGIN)), || {}).unwrap();
+
+        // A store miss keeps its own reason and is not stamped.
+        let miss = trace("store_registration_absent", CREATE);
+        assert_eq!(read(ShaderStage::Vertex, entry, 7, &|_| Err(miss)), Some(Ok((first.wrapper, ORIGIN, Err(miss)))));
+        let calls = Cell::new(0);
+        let content = |kind: u8| {
+            calls.set(calls.get() + 1);
+            assert_eq!(kind, VERTEX);
+            Ok(0x51)
+        };
+        assert_eq!(read(ShaderStage::Vertex, entry, 7, &content), Some(Ok((first.wrapper, ORIGIN, Ok(0x51)))));
+        assert_eq!(read(ShaderStage::Vertex, entry, 7, &content), Some(Ok((first.wrapper, ORIGIN, Ok(0x51)))));
+        assert_eq!(calls.get(), 1);
+
+        // Another stage kind, another entry or another mapping is not this registration.
+        assert_eq!(read(ShaderStage::Pixel, entry, 7, &content), Some(Err(KIND_DIFFERS)));
+        assert_eq!(read(ShaderStage::Vertex, entry + 0x100, 7, &content), Some(Err(ENTRY_DIFFERS)));
+        assert_eq!(read(ShaderStage::Vertex, entry, 8, &content), Some(Err(REMAPPED)));
+        // A retired generation's stamp is not reused.
+        assert!(book.discard(H, REGISTRATION_GENERATION, |owner| owner.wrapper == first.wrapper, || {}).unwrap());
+        assert_eq!(read(ShaderStage::Vertex, entry, 7, &content), Some(Err(RETIRED)));
+        // A new generation of the header from another wrapper is stamped again.
+        let moved = Creation { wrapper: first.wrapper + 16, ..first };
+        let next = book.begin(moved, || {}).unwrap();
+        let origin = ProgramOrigin { from: 3, through: 4, ..ORIGIN };
+        book.publish(next, Ok((declaration, origin)), || {}).unwrap();
+        assert_eq!(read(ShaderStage::Vertex, entry, 7, &content), Some(Ok((moved.wrapper, origin, Ok(0x51)))));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(stamps.held.len(), 1);
+    }
+
+    #[test]
+    fn early_tests_decode_the_pixel_export_pairs_or_nothing() {
+        let Some(HeaderInput::EarlyTests { enabled, exports }) = HeaderInput::early_tests((1 << 12) | (1 << 8) | 1, 3) else {
+            panic!("a whole export pair decodes");
+        };
+        assert!(enabled && exports.depth && exports.sample_mask && !exports.stencil_test);
+        assert_eq!(exports.z_format, 3);
+        // A depth export with no Z format is not a pair the title can hold.
+        assert_eq!(HeaderInput::early_tests(1, 0), None);
+        assert_eq!(HeaderInput::early_tests(0, 10), None);
     }
 }

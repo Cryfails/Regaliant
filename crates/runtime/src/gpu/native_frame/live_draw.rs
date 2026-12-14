@@ -53,11 +53,14 @@ pub struct RenderLeaf {
     end: Box<dyn Fn(vk::CommandBuffer) + Send + Sync>,
     ended: AtomicU64,
     color: parking_lot::Mutex<Option<Arc<super::draw::color_pass::End>>>,
+    /// The fault window's rectangles of the open instance (covdbz5) and their layer count: cleared back to the value of a missing page by whoever
+    /// ends the instance, before it ends (`close_if`).
+    window: parking_lot::Mutex<(Vec<(bool, [u32; 4])>, u32)>,
 }
 
 impl RenderLeaf {
     pub fn new(end: Box<dyn Fn(vk::CommandBuffer) + Send + Sync>) -> RenderLeaf {
-        RenderLeaf { open: AtomicU64::new(0), end, ended: AtomicU64::new(0), color: parking_lot::Mutex::new(None) }
+        RenderLeaf { open: AtomicU64::new(0), end, ended: AtomicU64::new(0), color: parking_lot::Mutex::new(None), window: parking_lot::Mutex::new((Vec::new(), 1)) }
     }
 
     /// The leaf of the process's device (`vkCmdEndRendering`).
@@ -78,6 +81,10 @@ impl RenderLeaf {
     /// Ends the instance if it is open in `cb`. True: it was.
     pub fn close_if(&self, cb: vk::CommandBuffer) -> bool {
         if cb != vk::CommandBuffer::null() && self.open.compare_exchange(cb.as_raw(), 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            let (window, layers) = std::mem::take(&mut *self.window.lock());
+            if !window.is_empty() {
+                super::draw::record_fault_clear(cb, &window, layers, 0.0, 0);
+            }
             (self.end)(cb);
             if let Some(end) = self.color.lock().take() {
                 end.finish();
@@ -86,6 +93,18 @@ impl RenderLeaf {
             return true;
         }
         false
+    }
+
+    /// The window of the open instance holds `fills` more (cleared back when the instance ends).
+    pub fn window_add(&self, fills: &[(bool, [u32; 4])], layers: u32) {
+        let mut w = self.window.lock();
+        w.0.extend_from_slice(fills);
+        w.1 = layers;
+    }
+
+    /// `fills` left the window (they were cleared back by the caller).
+    pub fn window_remove(&self, fills: &[(bool, [u32; 4])]) {
+        self.window.lock().0.retain(|w| !fills.contains(w));
     }
 
     /// Ends whatever instance is open. True: there was one. (One atomic load when none is.)
@@ -156,10 +175,39 @@ pub const SEGMENTS: usize = 3;
 static ROTATIONS: AtomicU64 = AtomicU64::new(0);
 static ROTATE_WAITS: AtomicU64 = AtomicU64::new(0);
 static RING_FULL: AtomicU64 = AtomicU64::new(0);
+/// Vulkan draw calls (vkCmdDraw*) the device recorded: recorded into the open batch, not submitted and not finished.
+static CALLS_RECORDED: AtomicU64 = AtomicU64::new(0);
+/// Recorded draw calls whose batch the gfx timeline was seen to have passed, at a segment rotation (no wait is added for it).
+static CALLS_COMPLETE_SEEN: AtomicU64 = AtomicU64::new(0);
 
-/// The `NFRAME LIVE` row's draw device part: rotations, rotations that had to wait for the device, draws refused for want of a free segment.
+thread_local! {
+    /// This thread's running count of recorded draw calls: the reader's draw hook takes the difference across one command.
+    static THREAD_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Draw calls recorded on this thread so far. A draw command that records geometry raises it (one call, or several for split faces and
+/// tessellation chunks); one that is accepted without a call (zero count, empty scissor, inert state, a resolve) leaves it where it was.
+pub fn thread_calls_recorded() -> u64 {
+    THREAD_CALLS.with(|c| c.get())
+}
+
+/// A fake lane's stand-in for one recorded draw call (the hook's classification is tested without a device).
+#[cfg(test)]
+pub(super) fn note_thread_call_for_test() {
+    THREAD_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+/// The `NFRAME LIVE` row's draw device part: rotations, rotations that had to wait for the device, draws refused for want of a free segment,
+/// the Vulkan draw calls recorded, and those the timeline was seen to have finished (a lower bound: seen only when a segment is reused).
 pub fn row() -> String {
-    format!("draw_rotations={} draw_rotation_waits={} draw_ring_full={}", ROTATIONS.load(Ordering::Relaxed), ROTATE_WAITS.load(Ordering::Relaxed), RING_FULL.load(Ordering::Relaxed))
+    format!(
+        "draw_rotations={} draw_rotation_waits={} draw_ring_full={} draw_calls_recorded={} draw_calls_complete_seen={}",
+        ROTATIONS.load(Ordering::Relaxed),
+        ROTATE_WAITS.load(Ordering::Relaxed),
+        RING_FULL.load(Ordering::Relaxed),
+        CALLS_RECORDED.load(Ordering::Relaxed),
+        CALLS_COMPLETE_SEEN.load(Ordering::Relaxed)
+    )
 }
 
 /// The live draw device: [`Segment`]s in rotation, the leaf, and the gfx timeline. Every other call goes to the current segment.
@@ -167,6 +215,10 @@ pub struct LiveDrawDev<S: Segment> {
     segs: Vec<S>,
     /// The newest gfx batch value that used each segment (0: none).
     tags: Vec<u64>,
+    /// Draw calls recorded in each segment since it was started over: they finish with its tag.
+    calls: Vec<u64>,
+    /// Recorded draw calls this device has seen the timeline pass (tests).
+    complete_seen: u64,
     cur: usize,
     leaf: Arc<RenderLeaf>,
     clock: Box<dyn Timeline>,
@@ -178,7 +230,8 @@ impl<S: Segment> LiveDrawDev<S> {
     pub fn new(segs: Vec<S>, leaf: Arc<RenderLeaf>, clock: Box<dyn Timeline>) -> LiveDrawDev<S> {
         assert!(segs.len() >= 2, "frames in flight need two segments at least");
         let tags = vec![0; segs.len()];
-        LiveDrawDev { segs, tags, cur: 0, leaf, clock, blocked: false }
+        let calls = vec![0; segs.len()];
+        LiveDrawDev { segs, tags, calls, complete_seen: 0, cur: 0, leaf, clock, blocked: false }
     }
 
     /// The next segment, started over, once the device has finished its last use. Holds no command buffer.
@@ -191,6 +244,11 @@ impl<S: Segment> LiveDrawDev<S> {
                 return Err(name::DRAW_RING_FULL);
             }
         }
+        // The segment's last use is done (the done value passed its tag, or the wait that was needed anyway finished): the draw calls
+        // recorded in it have finished on the device. Nothing is polled for this.
+        let finished = std::mem::take(&mut self.calls[next]);
+        self.complete_seen += finished;
+        CALLS_COMPLETE_SEEN.fetch_add(finished, Ordering::Relaxed);
         self.cur = next;
         self.tags[next] = 0;
         self.segs[next].begin_frame();
@@ -202,6 +260,27 @@ impl<S: Segment> LiveDrawDev<S> {
     #[inline]
     fn touch(&mut self) {
         self.tags[self.cur] = self.tags[self.cur].max(self.clock.open_value());
+    }
+
+    /// A call that records a Vulkan draw call: `touch`, and the call is counted as recorded (and, later, as finished with its segment).
+    #[inline]
+    fn drew(&mut self) {
+        self.touch();
+        self.calls[self.cur] += 1;
+        CALLS_RECORDED.fetch_add(1, Ordering::Relaxed);
+        THREAD_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Draw calls recorded in any segment that the timeline has not been seen to pass (tests).
+    #[cfg(test)]
+    pub fn calls_pending(&self) -> u64 {
+        self.calls.iter().sum()
+    }
+
+    /// Draw calls this device has seen finish (tests).
+    #[allow(dead_code)]
+    pub fn calls_complete_seen(&self) -> u64 {
+        self.complete_seen
     }
 
     #[inline]
@@ -306,6 +385,20 @@ impl<S: Segment> DrawDevice for LiveDrawDev<S> {
     fn end_tracked_rendering(&mut self, cb: vk::CommandBuffer, _end: Option<&Arc<super::draw::color_pass::End>>) {
         self.end_rendering(cb);
     }
+    fn fault_window_fill(&mut self, cb: vk::CommandBuffer, fills: &[(bool, [u32; 4])], layers: u32) {
+        super::draw::record_fault_clear(cb, fills, layers, 1.0, 0xFF);
+        self.leaf.window_add(fills, layers);
+    }
+    fn fault_window_restore(&mut self, cb: vk::CommandBuffer, fills: &[(bool, [u32; 4])], layers: u32) {
+        super::draw::record_fault_clear(cb, fills, layers, 0.0, 0);
+        self.leaf.window_remove(fills);
+    }
+    fn ds_copy(&mut self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, copies: &[super::draw::DsCopy]) {
+        super::draw::record_ds_copy(cb, src, dst, copies);
+    }
+    fn fault_clear_values(&mut self, cb: vk::CommandBuffer, stencil: bool, depth: f32, stencil_value: u32, rects: &[(u32, [u32; 4])]) {
+        super::draw::record_fault_values(cb, stencil, depth, stencil_value, rects);
+    }
     fn rendering_open(&self, cb: vk::CommandBuffer) -> bool {
         self.leaf.is_open(cb)
     }
@@ -334,6 +427,34 @@ impl<S: Segment> DrawDevice for LiveDrawDev<S> {
     fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry: vk::ShaderEXT) {
         self.seg().bind_shaders(cb, vertex, pixel, geometry)
     }
+    fn bind_mesh_shaders(&mut self, cb: vk::CommandBuffer, mesh: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>) {
+        self.seg().bind_mesh_shaders(cb, mesh, pixel)
+    }
+    fn draw_mesh(&mut self, cb: vk::CommandBuffer, groups: u32, instances: u32) {
+        // Like indexed and direct draws, a mesh launch consumes its segment.
+        // Device creation drops the mesh capability without a usable entry point.
+        self.drew();
+        self.seg().draw_mesh(cb, groups, instances)
+    }
+    fn tess_rings(&mut self) -> Result<u64, &'static str> {
+        self.seg().tess_rings()
+    }
+    fn tess_object(&mut self, kind: super::draw::tess::ObjectKind, words: &[u32], wave64: bool) -> Result<vk::ShaderEXT, &'static str> {
+        self.seg().tess_object(kind, words, wave64)
+    }
+    fn bind_tess_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, control: vk::ShaderEXT, evaluation: vk::ShaderEXT) {
+        self.seg().bind_tess_shaders(cb, vertex, pixel, control, evaluation)
+    }
+    fn tess_state(&mut self, cb: vk::CommandBuffer) {
+        self.seg().tess_state(cb)
+    }
+    fn hull_dispatch(&mut self, cb: vk::CommandBuffer, shader: vk::ShaderEXT, layout: vk::PipelineLayout, groups: u32) {
+        self.touch();
+        self.seg().hull_dispatch(cb, shader, layout, groups)
+    }
+    fn tess_barrier(&mut self, cb: vk::CommandBuffer, barrier: super::draw::tess::Barrier) {
+        self.seg().tess_barrier(cb, barrier)
+    }
     fn push_descriptors(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]) {
         self.seg().push_descriptors(cb, layout, writes)
     }
@@ -354,15 +475,15 @@ impl<S: Segment> DrawDevice for LiveDrawDev<S> {
         self.seg().push_bindless_constants(cb, layout, bases, seq, queue, ring, gate, sgpr)
     }
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32) {
-        self.touch();
+        self.drew();
         self.seg().draw(cb, vertices, instances)
     }
     fn draw_first(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32, first_instance: u32) {
-        self.touch();
+        self.drew();
         self.seg().draw_first(cb, vertices, instances, first_instance)
     }
     fn draw_offset(&mut self, cb: vk::CommandBuffer, indexed: bool, count: u32, instances: u32, first_instance: u32, vertex_offset: i32) {
-        self.touch();
+        self.drew();
         self.seg().draw_offset(cb, indexed, count, instances, first_instance, vertex_offset)
     }
     fn sized_index_binding(&self) -> bool {
@@ -372,11 +493,11 @@ impl<S: Segment> DrawDevice for LiveDrawDev<S> {
         self.seg().bind_index(cb, range, ty)
     }
     fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32, instances: u32) {
-        self.touch();
+        self.drew();
         self.seg().draw_indexed(cb, count, instances)
     }
     fn draw_indexed_first(&mut self, cb: vk::CommandBuffer, count: u32, instances: u32, first_instance: u32) {
-        self.touch();
+        self.drew();
         self.seg().draw_indexed_first(cb, count, instances, first_instance)
     }
     fn set_attachment_locations(&mut self, cb: vk::CommandBuffer, locations: &[u32]) {
@@ -389,21 +510,21 @@ impl<S: Segment> DrawDevice for LiveDrawDev<S> {
         self.segr().dual_source_ok()
     }
     fn draw_indexed_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32) {
-        self.touch();
+        self.drew();
         self.seg().draw_indexed_indirect(cb, buffer, offset, count, stride)
     }
     fn draw_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32) {
-        self.touch();
+        self.drew();
         self.seg().draw_indirect(cb, buffer, offset, count, stride)
     }
     #[allow(clippy::too_many_arguments)]
     fn draw_indexed_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32) {
-        self.touch();
+        self.drew();
         self.seg().draw_indexed_indirect_count(cb, buffer, offset, count_buffer, count_offset, max, stride)
     }
     #[allow(clippy::too_many_arguments)]
     fn draw_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32) {
-        self.touch();
+        self.drew();
         self.seg().draw_indirect_count(cb, buffer, offset, count_buffer, count_offset, max, stride)
     }
     fn has_draw_indirect_count(&self) -> bool {
@@ -469,6 +590,9 @@ mod tests {
         fn bind_shaders(&mut self, _cb: vk::CommandBuffer, _v: vk::ShaderEXT, _p: Option<vk::ShaderEXT>, _g: vk::ShaderEXT) {}
         fn push_descriptors(&mut self, _cb: vk::CommandBuffer, _l: vk::PipelineLayout, _w: &[DescWrite]) {}
         fn push_sgpr_bases(&mut self, _cb: vk::CommandBuffer, _l: vk::PipelineLayout, _b: [u32; 2]) {}
+        fn draw_mesh(&mut self, _cb: vk::CommandBuffer, _groups: u32, _instances: u32) {
+            self.log.lock().push((self.id, "mesh".into()));
+        }
         fn draw(&mut self, _cb: vk::CommandBuffer, _v: u32, _i: u32) {
             self.log.lock().push((self.id, "draw".into()));
         }
@@ -583,6 +707,61 @@ mod tests {
     }
 
     #[test]
+    fn recorded_draw_calls_count_as_finished_only_when_the_timeline_passes_their_segment() {
+        let mut r = rig();
+        let cb = vk::CommandBuffer::from_raw(5);
+        let start = thread_calls_recorded();
+        // Frame 1 (batch 3): two draw calls, one indexed. Frame 2 (batch 4) and frame 3 (batch 5): one each.
+        r.open.store(3, Ordering::SeqCst);
+        r.dev.draw(cb, 3, 1);
+        r.dev.draw_indexed(cb, 3, 1);
+        assert_eq!(thread_calls_recorded() - start, 2, "each Vulkan draw call is counted when it is recorded");
+        r.dev.flipped();
+        r.open.store(4, Ordering::SeqCst);
+        r.dev.draw(cb, 3, 1);
+        r.dev.flipped();
+        r.open.store(5, Ordering::SeqCst);
+        r.dev.draw(cb, 3, 1);
+        assert_eq!(thread_calls_recorded() - start, 4);
+        // Recorded is not finished: the device has passed nothing, and the flip to the segment tagged 3 cannot start it over.
+        r.dev.flipped();
+        assert_eq!((r.dev.calls_pending(), r.dev.calls_complete_seen()), (4, 0), "nothing recorded is counted finished while the device has not passed it");
+        r.pressed[2].store(true, Ordering::SeqCst);
+        assert_eq!(r.dev.draw_start(), Err(name::DRAW_RING_FULL));
+        assert_eq!((r.dev.calls_pending(), r.dev.calls_complete_seen()), (4, 0), "a refused rotation finishes nothing");
+        // The device passes batch 3: the two calls recorded in that segment are seen finished, the later two are not.
+        r.settles_to.store(3, Ordering::SeqCst);
+        assert_eq!(r.dev.draw_start(), Ok(()));
+        assert_eq!((r.dev.calls_pending(), r.dev.calls_complete_seen()), (2, 2));
+    }
+
+    #[test]
+    fn a_mesh_launch_consumes_the_open_segment_once() {
+        let mut r = rig();
+        let start = thread_calls_recorded();
+        r.open.store(3, Ordering::SeqCst);
+        r.dev.draw_mesh(vk::CommandBuffer::from_raw(5), 3, 2);
+        assert_eq!(thread_calls_recorded() - start, 1);
+        assert_eq!(r.dev.tags[r.dev.cur], 3);
+        assert_eq!((r.dev.calls_pending(), r.dev.calls_complete_seen()), (1, 0));
+        assert_eq!(r.log.lock().iter().filter(|(_, op)| op == "mesh").count(), 1);
+    }
+
+    #[test]
+    fn work_that_records_no_draw_call_is_not_a_recorded_draw_call() {
+        let mut r = rig();
+        let cb = vk::CommandBuffer::from_raw(5);
+        let start = thread_calls_recorded();
+        // An upload, a pass begin and end, and a flip are recorded work (or none), but none of them is a draw call.
+        r.open.store(3, Ordering::SeqCst);
+        r.dev.upload(&[1, 2, 3, 4], 16).unwrap();
+        r.dev.end_rendering(cb);
+        r.dev.flipped();
+        assert_eq!(thread_calls_recorded() - start, 0);
+        assert_eq!((r.dev.calls_pending(), r.dev.calls_complete_seen()), (0, 0));
+    }
+
+    #[test]
     fn a_segment_the_device_has_finished_is_taken_without_a_wait() {
         let mut r = rig();
         let cb = vk::CommandBuffer::from_raw(5);
@@ -621,7 +800,7 @@ mod tests {
     fn the_leaf_ends_an_instance_once_whoever_asks() {
         let mut r = rig();
         let cb = vk::CommandBuffer::from_raw(5);
-        let views = PassViews { area: (0, 0, 4, 4), layers: 1, colors: vec![], general: [false; 8], feedback: [false; 8], depth_feedback: false, loop_optimal: false, resolves: vec![], depth: None, depth_load: Default::default(), depth_form: super::super::targets::DepthForm::Attachment };
+        let views = PassViews { area: (0, 0, 4, 4), layers: 1, colors: vec![], general: [false; 8], feedback: [false; 8], depth_feedback: false, loop_optimal: false, resolves: vec![], depth: None, depth_load: Default::default(), depth_form: super::super::targets::DepthForm::Attachment, vrs: None };
         let first = At { queue: 0, submit: 2, packet: 0, seq: 3 };
         let store = Arc::new(super::super::draw::color_pass::End::new(first, 7));
         r.dev.begin_tracked_rendering(cb, &views, Some(&store));

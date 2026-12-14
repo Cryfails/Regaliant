@@ -70,6 +70,19 @@ fn multi_instanced_with_no_instance_is_counted_and_draws_nothing() {
     assert_eq!(seen.lock().len(), 1);
 }
 
+/// The payload handed on is the one `sceAgcDcbDrawIndex` writes for the same arguments (`agc_cmd::multi_instanced::draw_index_2`): a
+/// count of 0 keeps that packet's max size of 1 and its index count of 0. The control: a count of 6 is handed on with max size 6.
+#[test]
+fn multi_instanced_of_no_index_hands_on_the_draw_index_packet() {
+    let (mut rig, seen) = rig_with_hook();
+    rig.run(&cat(&[multi(0, 0x1000, 0x2000, 2, 0x20), multi(6, 0x1000, 0x2000, 2, 0x20)]));
+    let s = seen.lock().clone();
+    assert_eq!(s.len(), 2);
+    assert_eq!(s[0], (op::DRAW_INDEX_2, vec![1, 0x1000, 0, 0, 0x20], 2, Some(0x2000), false));
+    assert_eq!(s[1], (op::DRAW_INDEX_2, vec![6, 0x1000, 0, 6, 0x20], 2, Some(0x2000), false));
+    assert_eq!(s[0].1, crate::hle::libs::agc_cmd::multi_instanced::draw_index_2(0, 0x1000, 0x20).to_vec());
+}
+
 /// A packet of another argument count (the six an older library wrote, or one with an extra dword) has no defined field: counted, named with
 /// its argument count, handed to nothing. The control: the seven are handed on. A packet with fewer than the six arguments the library always
 /// writes is `packet_payload_short` (the walk's rule of cp1refuse, `pm4_min::private_args_min`): not run, so not counted as a draw.

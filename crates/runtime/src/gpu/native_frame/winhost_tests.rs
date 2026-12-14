@@ -47,6 +47,9 @@ struct FakeDev {
     asked: Mutex<Vec<(u64, u64)>>,
     /// Imports of more than this many bytes are refused (0: none are): a driver that refuses a big window and takes a narrow one.
     fail_over: AtomicU64,
+    /// A test that holds a free open after the driver took the handles back: the free tells it, then waits to be let go.
+    freeing: Mutex<Option<mpsc::Sender<()>>>,
+    free_release: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl WinDevice for FakeDev {
@@ -115,6 +118,13 @@ impl WinDevice for FakeDev {
     fn free(&self, buffer: vk::Buffer, memory: vk::DeviceMemory) {
         self.freed.lock().push((buffer.as_raw(), memory.as_raw()));
         *self.free_thread.lock() = Some(std::thread::current().id());
+        if let Some(tx) = self.freeing.lock().take() {
+            let _ = tx.send(());
+        }
+        let rx = self.free_release.lock().take();
+        if let Some(rx) = rx {
+            let _ = rx.recv();
+        }
     }
 }
 
@@ -138,6 +148,8 @@ struct FakeMap {
     sec: Mutex<Sec>,
     /// How many times the game's deferred decommits were told to retry.
     after_free: AtomicU64,
+    /// `may_cover` is the memory manager's request to give the range back (`WinMap::hold_is_release`): off, it is a probe.
+    release: AtomicBool,
 }
 
 impl FakeMap {
@@ -195,6 +207,10 @@ impl WinMap for FakeMap {
 
     fn after_free(&self) {
         self.after_free.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn hold_is_release(&self) -> bool {
+        self.release.load(Ordering::SeqCst)
     }
 }
 
@@ -646,6 +662,136 @@ fn windows_may_cover_is_true_while_importing_true_over_a_writable_window_and_fal
     assert!(w.may_cover(BASE, 1));
 }
 
+/// The game's request to give a range back retires the writable window over it at once (it leaves the lookup and the table), the hold
+/// stays until the window's epoch is complete and it is freed, and then the game's decommit is told to run.
+#[test]
+fn a_release_request_retires_the_window_and_only_its_free_ends_the_hold() {
+    let w = host(4096, &[(BASE, BASE + 4 * MIB, Class::Writable)]);
+    w.map.release.store(true, Ordering::SeqCst);
+    w.end_pass(1, None, false);
+    let a = w.window(range(BASE + 0x10, 0x10)).unwrap();
+    let kept = w.window(range(BASE + 2 * MIB + 0x10, 0x10)).unwrap();
+    assert_eq!(w.len(), 2);
+    // A decommit of one page of the first window: held, and the window is out of the lookup, still named and counted until freed.
+    assert!(w.may_cover(BASE + 0x2000, 0x1000));
+    assert_eq!((w.len(), w.dropped_len(), w.counts.released.load(Ordering::SeqCst)), (1, 1, 1));
+    assert_eq!(w.guest_of(a.buffer), Some(BASE));
+    // Its epoch (1) is not complete: nothing is freed, the hold stays; asking again retires nothing more.
+    assert_eq!(w.end_pass(2, None, false).len(), 0);
+    assert!(w.may_cover(BASE + 0x2000, 0x1000));
+    assert_eq!((w.dev.freed.lock().len(), w.counts.released.load(Ordering::SeqCst)), (0, 1));
+    // Complete: freed (after the pass, off the list lock), the hold ends and the game's decommits are told to retry.
+    let r = w.end_pass(3, Some(1), false);
+    assert_eq!(r.len(), 1);
+    w.reap(r);
+    assert!(!w.may_cover(BASE + 0x2000, 0x1000));
+    assert_eq!((w.map.after_free.load(Ordering::SeqCst), w.guest_of(a.buffer)), (1, None));
+    // Must change nothing for a window the range does not touch: found again, no second import for it.
+    assert_eq!(w.window(range(BASE + 2 * MIB + 0x20, 0x10)).unwrap().buffer, kept.buffer);
+    // The range asked again is a new import (the map says what the pages are now).
+    let b = w.window(range(BASE + 0x10, 0x10)).unwrap();
+    assert_ne!(b.buffer, a.buffer);
+    assert_eq!(w.dev.imports.lock().len(), 3);
+}
+
+/// Negative controls: a probe (the map does not call the question a release) and a range over a copy of read-only pages retire nothing.
+#[test]
+fn a_probe_or_a_range_over_a_copy_retires_no_window() {
+    let w = host(4096, &[(BASE, BASE + MIB, Class::Writable), (BASE + MIB, BASE + 2 * MIB, Class::ReadOnly)]);
+    w.window(range(BASE + 0x10, 0x10)).unwrap();
+    w.window(range(BASE + MIB + 0x10, 0x10)).unwrap();
+    assert!(w.may_cover(BASE, 0x1000));
+    assert_eq!((w.len(), w.dropped_len(), w.counts.released.load(Ordering::SeqCst)), (2, 0, 0));
+    w.map.release.store(true, Ordering::SeqCst);
+    assert!(!w.may_cover(BASE + MIB, 0x1000));
+    assert_eq!((w.len(), w.dropped_len(), w.counts.released.load(Ordering::SeqCst)), (2, 0, 0));
+    // Past the window: free to release, and the window stays.
+    assert!(!w.may_cover(BASE + 3 * MIB, 0x1000));
+    assert_eq!((w.len(), w.counts.released.load(Ordering::SeqCst)), (2, 0));
+}
+
+/// An import in progress when the game asks to give the range back: the command that asked for it is served, the window is dropped as
+/// it is made, and a window imported after the request is not retired by it.
+#[test]
+fn a_request_during_an_import_drops_the_window_as_it_is_made_and_a_later_one_is_kept() {
+    let w = host(4096, &[(BASE, BASE + 4 * MIB, Class::Writable)]);
+    w.map.release.store(true, Ordering::SeqCst);
+    let w = Arc::new(w);
+    let (inside_tx, inside_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *w.dev.inside.lock() = Some(inside_tx);
+    *w.dev.release.lock() = Some(release_rx);
+    let h = {
+        let w = w.clone();
+        std::thread::spawn(move || w.window(range(BASE + 0x10, 0x10)).unwrap())
+    };
+    inside_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(w.may_cover(BASE, 0x1000));
+    release_tx.send(()).unwrap();
+    let served = h.join().unwrap();
+    assert_eq!((w.len(), w.dropped_len(), w.guest_of(served.buffer)), (0, 1, Some(BASE)));
+    assert!(w.may_cover(BASE, 0x1000));
+    // Nothing remembers the request once the import ended: the next window is kept.
+    let next = w.window(range(BASE + 0x10, 0x10)).unwrap();
+    assert_ne!(next.buffer, served.buffer);
+    assert_eq!((w.len(), w.dropped_len()), (1, 1));
+    assert_eq!(w.window(range(BASE + 0x20, 0x10)).unwrap().buffer, next.buffer);
+}
+
+#[test]
+fn a_queued_release_during_import_must_still_see_the_inflight_ticket() {
+    let w = host(4096, &[(BASE, BASE + 4 * MIB, Class::Writable)]);
+    w.map.release.store(true, Ordering::SeqCst);
+    let w = Arc::new(w);
+    let (inside_tx, inside_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *w.dev.inside.lock() = Some(inside_tx);
+    *w.dev.release.lock() = Some(release_rx);
+    let h = {
+        let w = w.clone();
+        std::thread::spawn(move || w.window(range(BASE + 0x10, 0x10)).unwrap())
+    };
+    inside_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    // Make the release take the queued path while the driver owns the import.
+    let guard = w.state.lock();
+    assert!(w.may_cover(BASE, 0x1000));
+    assert_eq!(w.counts.release_late.load(Ordering::SeqCst), 1);
+    drop(guard);
+    release_tx.send(()).unwrap();
+    let served = h.join().unwrap();
+    assert_eq!((w.len(), w.dropped_len(), w.guest_of(served.buffer)), (0, 1, Some(BASE)));
+    assert!(w.may_cover(BASE, 0x1000));
+    // Nothing remembers the request once the import ended: the next window is kept.
+    let next = w.window(range(BASE + 0x10, 0x10)).unwrap();
+    assert_ne!(next.buffer, served.buffer);
+    assert_eq!((w.len(), w.dropped_len()), (1, 1));
+    assert_eq!(w.window(range(BASE + 0x20, 0x10)).unwrap().buffer, next.buffer);
+}
+
+/// The list is busy when the game asks (the question never waits for it): the request is kept and the next lookup retires the window.
+#[test]
+fn a_request_that_found_the_list_busy_is_settled_by_the_next_lookup() {
+    let w = host(4096, &[(BASE, BASE + 4 * MIB, Class::Writable)]);
+    w.map.release.store(true, Ordering::SeqCst);
+    let old = w.window(range(BASE + 0x10, 0x10)).unwrap();
+    let held = w.state.lock();
+    assert!(w.may_cover(BASE, 0x1000), "busy: held, without waiting");
+    drop(held);
+    assert_eq!((w.len(), w.counts.release_late.load(Ordering::SeqCst)), (1, 1));
+    let new = w.window(range(BASE + 0x10, 0x10)).unwrap();
+    assert_ne!(new.buffer, old.buffer);
+    assert_eq!((w.len(), w.dropped_len(), w.counts.released.load(Ordering::SeqCst)), (1, 1, 1));
+    // The request is spent: the new window is found by the next lookup.
+    assert_eq!(w.window(range(BASE + 0x20, 0x10)).unwrap().buffer, new.buffer);
+    // A busy list with the map's question a probe leaves nothing to settle.
+    let p = host(4096, &[(BASE, BASE + MIB, Class::Writable)]);
+    let first = p.window(range(BASE + 0x10, 0x10)).unwrap();
+    let held = p.state.lock();
+    assert!(p.may_cover(BASE, 1));
+    drop(held);
+    assert_eq!(p.window(range(BASE + 0x20, 0x10)).unwrap().buffer, first.buffer);
+}
+
 #[test]
 fn the_run_table_follows_the_windows_and_a_zero_address_gives_none() {
     let w = host(4096, &[(BASE, BASE + 4 * MIB, Class::Writable), (BASE + 8 * MIB, BASE + 9 * MIB, Class::ReadOnly)]);
@@ -682,6 +828,154 @@ fn the_run_table_follows_the_windows_and_a_zero_address_gives_none() {
     w.dev.zero_address.store(true, Ordering::SeqCst);
     w.window(range(BASE + 0x10, 0x10)).unwrap();
     assert!(w.device_runs().is_none());
+}
+
+/// A direct walk's pin keeps a dropped window from the reaper until its last pin is let go; an unpinned window beside it is freed as
+/// before.
+#[test]
+fn a_pinned_window_is_freed_only_after_its_last_pin_is_dropped() {
+    let w = host(4096, &[(BASE, BASE + 4 * MIB, Class::Writable), (BASE + 8 * MIB, BASE + 9 * MIB, Class::ReadOnly)]);
+    w.map.release.store(true, Ordering::SeqCst);
+    w.end_pass(1, None, false);
+    let (buffer, offset, in_place, pin) = w.pin_home(BASE + 0x10, 0x10).unwrap();
+    assert_eq!((offset, in_place, w.pins(buffer), w.guest_of(buffer)), (0x10, true, 1, Some(BASE)));
+    // A second pin of the same window is one more hold on the same buffer; a copy of read-only pages is not in place.
+    let (again, _, _, pin2) = w.pin_home(BASE + 0x800, 0x10).unwrap();
+    assert_eq!((again, w.pins(buffer), w.dev.imports.lock().len()), (buffer, 2, 1));
+    let (copy, _, copy_in_place, copy_pin) = w.pin_home(BASE + 8 * MIB + 0x10, 0x10).unwrap();
+    assert!(!copy_in_place);
+    drop(copy_pin);
+    assert_eq!(w.pins(copy), 0);
+    let free = w.window(range(BASE + 2 * MIB + 0x10, 0x10)).unwrap();
+    // The game gives both writable ranges back: both leave the lookup, the pinned one still holds its pages.
+    assert!(w.may_cover(BASE + 0x2000, 0x1000));
+    assert!(w.may_cover(BASE + 2 * MIB, 0x1000));
+    assert_eq!(w.dropped_len(), 2);
+    // Their epoch is complete: only the unpinned one is handed to the reaper.
+    let r = w.end_pass(3, Some(1), false);
+    assert_eq!(r.len(), 1);
+    w.reap(r);
+    assert_eq!(*w.dev.freed.lock(), vec![(free.buffer.as_raw(), free.buffer.as_raw())]);
+    assert!(w.may_cover(BASE + 0x2000, 0x1000));
+    // One pin left: nothing more is freed.
+    drop(pin);
+    assert_eq!(w.end_pass(4, Some(1), false).len(), 0);
+    // The last pin let go: freed at the next pass, and the hold on the game's pages ends.
+    drop(pin2);
+    let r = w.end_pass(5, Some(1), false);
+    assert_eq!(r.len(), 1);
+    w.reap(r);
+    assert_eq!((w.pins(buffer), w.guest_of(buffer), w.dev.freed.lock().len()), (0, None, 2));
+    assert!(!w.may_cover(BASE + 0x2000, 0x1000));
+}
+
+#[test]
+fn a_pin_tracks_its_allocation_when_the_driver_reuses_a_freed_handle() {
+    let w = host(4096, &[(BASE, BASE + 4 * MIB, Class::Writable)]);
+    w.map.release.store(true, Ordering::SeqCst);
+    w.end_pass(1, None, false);
+    let (first, _, _, keep) = w.pin_home(BASE + 0x180, 0x10).unwrap();
+    assert!(w.may_cover(BASE + 0x1000, 0x1000));
+    assert_eq!(w.end_pass(2, Some(1), false).len(), 0);
+    assert_eq!(w.guest_of(first), Some(BASE));
+    drop(keep);
+    let ready = w.end_pass(3, Some(2), false);
+    assert_eq!(ready.len(), 1);
+    w.reap(ready);
+    w.dev.next.store(0, Ordering::SeqCst);
+    let other = BASE + 2 * MIB;
+    let (reused, offset, _, next) = w.pin_home(other + 0x20, 0x10).unwrap();
+    assert_eq!((reused, offset, w.pins(reused), w.guest_of(reused)), (first, 0x20, 1, Some(other)));
+    let regular = w.window(range(other + 0x80, 0x20)).unwrap();
+    assert_eq!((regular.buffer, w.pins(reused)), (reused, 1));
+    drop(next);
+    assert_eq!(w.pins(reused), 0);
+}
+
+#[test]
+fn a_pin_is_refused_by_name_and_takes_nothing() {
+    let w = writable();
+    assert_eq!(w.pin_home(BASE, 0).err(), Some(HOME_RANGE));
+    assert_eq!(w.pin_home(u64::MAX - 4, 0x10).err(), Some(HOME_RANGE));
+    assert_eq!(w.pin_home(FAR, 0x10).err(), Some(hole::ARENA_GAP));
+    assert_eq!((w.len(), w.dev.imports.lock().len()), (0, 0));
+    w.end_pass(1, None, true);
+    assert_eq!(w.pin_home(BASE + 0x10, 0x10).err(), Some(HOME_LOST));
+    assert_eq!(w.dev.imports.lock().len(), 0);
+}
+
+/// Reaps `r` on another thread and runs `between` once the driver has taken the handles back and before the reaper forgets them (the
+/// gap a driver that reuses a freed handle at once can hand it to an import in).
+fn reap_with_gap<T>(w: &Fake, r: Reap, between: impl FnOnce() -> T) -> T {
+    let (freeing_tx, freeing_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    *w.dev.freeing.lock() = Some(freeing_tx);
+    *w.dev.free_release.lock() = Some(go_rx);
+    std::thread::scope(|s| {
+        let reaper = s.spawn(move || w.reap(r));
+        freeing_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let out = between();
+        go_tx.send(()).unwrap();
+        reaper.join().unwrap();
+        out
+    })
+}
+
+/// A window given back at epoch 1 and handed to the reaper: (the host, the window's view, the reap).
+fn reaped_window() -> (Fake, BufRef, Reap) {
+    let w = host(4096, &[(BASE, BASE + 4 * MIB, Class::Writable)]);
+    w.map.release.store(true, Ordering::SeqCst);
+    w.end_pass(1, None, false);
+    let old = w.window(range(BASE + 0x10, 0x10)).unwrap();
+    assert!(w.may_cover(BASE, 0x1000));
+    let r = w.end_pass(2, Some(1), false);
+    assert_eq!(r.len(), 1);
+    (w, old, r)
+}
+
+/// The driver hands the freed raw handle to an import made before the reaper forgets the freed window: the reaper forgets only the
+/// window it freed (by its import number), the new window stays named and sized, and its own release and pass free it.
+#[test]
+fn a_reap_forgets_only_the_window_it_freed_when_the_driver_reuses_the_handle_first() {
+    let (w, old, r) = reaped_window();
+    let other = BASE + 2 * MIB;
+    let new = reap_with_gap(&w, r, || {
+        w.dev.next.store(0, Ordering::SeqCst);
+        w.window(range(other + 0x20, 0x10)).unwrap()
+    });
+    assert_eq!((new.buffer, new.offset), (old.buffer, 0x20));
+    // The freed window is forgotten (control); the one made with its handle is not.
+    assert_eq!((w.len(), w.dropped_len(), w.dev.freed.lock().len()), (1, 0, 1));
+    assert_eq!((w.guest_of(new.buffer), w.buffer_size(new.buffer)), (Some(other), Some(MIB)));
+    assert!(w.may_cover(other, 0x1000));
+    let r = w.end_pass(3, Some(2), false);
+    assert_eq!(r.len(), 1);
+    w.reap(r);
+    assert_eq!((w.guest_of(new.buffer), w.buffer_size(new.buffer), w.dropped_len()), (None, None, 0));
+    assert_eq!(*w.dev.freed.lock(), vec![(old.buffer.as_raw(), old.buffer.as_raw()); 2]);
+    assert!(!w.may_cover(other, 0x1000));
+}
+
+/// The window made with the reused handle is also given back before the reaper forgets the freed one: it stays dropped and counted
+/// over the game's pages (the decommit waits) until its own pass frees it, never forgotten unfreed with the other.
+#[test]
+fn a_window_given_back_with_a_reused_handle_stays_held_until_its_own_free() {
+    let (w, old, r) = reaped_window();
+    let other = BASE + 2 * MIB;
+    let new = reap_with_gap(&w, r, || {
+        w.dev.next.store(0, Ordering::SeqCst);
+        let new = w.window(range(other + 0x20, 0x10)).unwrap();
+        assert!(w.may_cover(other, 0x1000));
+        new
+    });
+    assert_eq!(new.buffer, old.buffer);
+    assert_eq!((w.len(), w.dropped_len(), w.guest_of(new.buffer), w.dev.freed.lock().len()), (0, 1, Some(other), 1));
+    assert!(w.may_cover(other, 0x1000));
+    let r = w.end_pass(3, Some(2), false);
+    assert_eq!(r.len(), 1);
+    w.reap(r);
+    assert_eq!((w.dropped_len(), w.guest_of(new.buffer), w.dev.freed.lock().len()), (0, None, 2));
+    assert!(!w.may_cover(other, 0x1000));
 }
 
 #[path = "live/winlife_tests.rs"]

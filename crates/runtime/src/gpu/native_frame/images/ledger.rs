@@ -1,5 +1,7 @@
+use ash::vk::Handle as _;
 use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff, RowKey};
 use super::*;
+use super::super::draw;
 
 #[path = "alias.rs"]
 pub(super) mod alias;
@@ -7,6 +9,7 @@ pub(super) mod alias;
 pub(super) mod cover;
 #[path = "attachment.rs"]
 pub(super) mod attachment;
+mod alias_binding;
 pub(super) mod homes;
 pub(super) use homes::{Home, WriteHomes, CELL_LIMIT};
 
@@ -28,20 +31,129 @@ pub(super) struct Contents<D: ImageDiagnostics> {
     /// The levels (bit per level; 32 or more is all) of each surface base that a command attempted, recorded or had refused in an earlier frame
     /// of the surface's life: what `refill::heldlevels` calls written. Only added to while a surface holds the base.
     pub(super) written_levels: HashMap<u64, u32>,
+    /// The same book kept for the stencil aspect only (fixlive6d, `heldstencil.rs`): the levels of each surface base whose attempted, recorded,
+    /// refused or dropped rows may have reached the STENCIL aspect. A subset of `written_levels`; a depth-only write is in the one and not the other.
+    pub(super) stencil_levels: HashMap<u64, u32>,
+    /// ALIAS-14 f: by (base, image handle) of a parked image, the guest spans of every write seen to shadow it since it was parked (`shadow_parked`:
+    /// buffer, CP, DMA, fill, CPU-page, skipped and metadata writes; `park_current`: a later shape's writer), any frame. A restore takes its own bytes only
+    /// outside these spans (`parked_tail`). An empty entry means no observed write. A missing entry cannot establish ownership.
+    pub(super) parked_shadow: HashMap<(u64, u64), Vec<(u64, u64)>>,
+    /// ALIAS-14 f: (base, image handle, cells) of the split cells whose own bytes outside the held range this read wrote back to the arena
+    /// (`sync_parked_tail`), taken by the restore (`owe_held_tail`).
+    pub(super) tail_synced: Option<(u64, u64, BTreeSet<(u32, u32)>)>,
+    /// Tail write-backs recorded and refused, and the latest refusal's name.
+    pub(super) tail_sync: [u64; 2],
+    pub(super) tail_why: Option<&'static str>,
+}
+
+/// Adds `spans` (`[lo, hi)`) to the shadow book of one parked image (`Contents::parked_shadow`): past 64 spans the book keeps their hull (more
+/// bytes, never fewer). Cost: one lookup and the push.
+pub(super) fn note_shadow(book: &mut HashMap<(u64, u64), Vec<(u64, u64)>>, key: (u64, u64), spans: &[(u64, u64)]) {
+    let v = book.entry(key).or_default();
+    v.extend(spans.iter().copied().filter(|&(a, b)| a < b));
+    if v.len() > 64 {
+        let hull = (v.iter().map(|s| s.0).min().unwrap_or(0), v.iter().map(|s| s.1).max().unwrap_or(u64::MAX));
+        *v = vec![hull];
+    }
 }
 
 /// [`NativeImages::two_homes`] on the other surfaces' (base, memory range), the ledger's recorded writes and the stamp of each
 /// surface's latest one (a surface with rows and no stamp counts as the newest), and `buffer_newer(start, end, stamp)`: whether buffer
 /// writes newer than `stamp` cover all of `start..end`. A write through another image counts when it meets `[lo, hi)` and buffer writes
 /// newer than it do not cover the memory it meets.
-pub(super) fn two_homes_among(surfaces: impl Iterator<Item = (u64, (u64, u64))>, recorded: &BTreeSet<(u64, u32, u32)>, latest: &BTreeMap<u64, u64>, buffer_newer: &dyn Fn(u64, u64, u64) -> bool, base: u64, lo: u64, hi: u64) -> bool {
-    surfaces.into_iter().any(|(b, (rb, rl))| {
+pub(super) fn first_two_home_conflict(surfaces: impl Iterator<Item = (u64, (u64, u64))>, recorded: &BTreeSet<(u64, u32, u32)>, latest: &BTreeMap<u64, u64>, buffer_newer: &dyn Fn(u64, u64, u64) -> bool, base: u64, lo: u64, hi: u64) -> Option<u64> {
+    surfaces.into_iter().find_map(|(b, (rb, rl))| {
         if b == base || rb >= hi || lo >= rb.saturating_add(rl) || !any_layer(recorded, b) {
-            return false;
+            return None;
         }
         let stamp = latest.get(&b).copied().unwrap_or(u64::MAX);
-        !buffer_newer(rb.max(lo), rb.saturating_add(rl).min(hi), stamp)
+        (!buffer_newer(rb.max(lo), rb.saturating_add(rl).min(hi), stamp)).then_some(b)
     })
+}
+
+#[cfg(test)]
+pub(super) fn two_homes_among(surfaces: impl Iterator<Item = (u64, (u64, u64))>, recorded: &BTreeSet<(u64, u32, u32)>, latest: &BTreeMap<u64, u64>, buffer_newer: &dyn Fn(u64, u64, u64) -> bool, base: u64, lo: u64, hi: u64) -> bool {
+    first_two_home_conflict(surfaces, recorded, latest, buffer_newer, base, lo, hi).is_some()
+}
+
+thread_local! {
+    // Buffer readers do not set the shared image ledger's command. A different queue may own its last value.
+    static SYNC_READER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+pub(in crate::gpu::native_frame) fn with_sync_reader<T>(cmd: u64, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) { SYNC_READER.set(self.0); }
+    }
+    let _restore = Restore(SYNC_READER.replace(Some(cmd)));
+    work()
+}
+
+static HOME_REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn trace_homes() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("DS_LIVE_PRESENT_TRACE").as_deref() == Ok("1"))
+        && HOME_REPORTS.load(std::sync::atomic::Ordering::Relaxed) < 96
+}
+
+impl<D: ImageDiagnostics> Ledger<D> {
+    pub(super) fn home_trace_active(&self) -> bool { self.track && trace_homes() }
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    /// Observe the existing refusal under the image lock. No arena queries here: live reads can prune pending writes.
+    #[cold]
+    pub(super) fn trace_home_conflict(&self, site: &'static str, target: Option<u64>, request: (u64, u64),
+        owner: u64, held: (u64, u64), layer: Option<u32>, stamp: Option<u64>) {
+        let l = &self.contents.ledger;
+        if !l.track || !trace_homes() || HOME_REPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 96 { return; }
+        let (a, b) = (request.0.max(held.0), request.1.min(held.1));
+        if a >= b { return; }
+        let cmd = super::compute::cmd_name(SYNC_READER.get().unwrap_or(l.cmd));
+        let e = self.active.surfaces.get(&owner);
+        let shape = e.map(|e| (e.width, e.height, e.format, e.levels, e.layers, e.samples, e.sw_mode, e.native_made, e.saved_gpu));
+        let bound = e.and_then(|e| e.bound_writer).map(|(frame, seq)| (frame, super::compute::cmd_name(seq)));
+        let writer = stamp.and_then(|s| l.home_writes.as_ref()?.iter().rev()
+            .find(|(st, _, span)| *st == s && span.base == owner)
+            .map(|(_, cmd, span)| (super::compute::cmd_name(*cmd), *span)));
+        let mut rows = l.recorded.range((owner, 0, 0)..=(owner, u32::MAX, u32::MAX));
+        let cells: Vec<_> = rows.by_ref().take(4).map(|&k| {
+            let span = e.and_then(|e| e.cell_span(k.1, k.2));
+            let color = l.last_color_store(k).and_then(ColorStore::at).map(|at| super::compute::cmd_name(at.cmd()));
+            (k.1, k.2, span, l.cover_full(&k), l.refused.contains(&k), l.dropped.contains(&k), color)
+        }).collect();
+        let more_cells = rows.next().is_some();
+        let (pieces, more_pieces) = l.homes.trace_sample(a, b);
+        crate::info!("NFRAME LIVE home_probe {cmd} site={site} target={target:x?} request={request:x?} owner={owner:#x} held={held:x?} layer={layer:?} overlap={a:#x}..{b:#x} stamp={stamp:x?} recorded_cmd_span={writer:x?} bound_only={bound:?} shape={shape:?} cells={cells:x?} more_cells={more_cells} homes={pieces:x?} more_homes={more_pieces}");
+    }
+
+
+    /// The ordinary home trace identifies an image owner. Inspect the live
+    /// arena separately while the image lock still pins the alias pieces.
+    #[cold]
+    pub(super) fn trace_owned_alias_arena(&self, arena: &dyn Arena, target: u64, owner: u64,
+        layer: u32, start: u64, size: u64, request: GuestRange) {
+        use self::homes::Home;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        static REPORTS: AtomicUsize = AtomicUsize::new(0);
+        if target == owner || REPORTS.load(Relaxed) >= 12 { return; }
+        let (Some(end), Some(stop)) = (start.checked_add(size), request.base.checked_add(request.len)) else { return };
+        let (lo, hi) = (start.max(request.base), end.min(stop));
+        let key = (owner, 0, layer);
+        let l = &self.contents.ledger;
+        if lo >= hi || !l.recorded.contains(&key) || l.refused.contains(&key) || l.dropped.contains(&key)
+            || !l.cover_full(&key)
+            || !l.homes.all_of(lo, hi, |h| *h == Home::Cell { base: owner, level: 0, layer })
+            || REPORTS.fetch_add(1, Relaxed) >= 12
+        {
+            return;
+        }
+        let cmd = super::compute::cmd_name(SYNC_READER.get().unwrap_or(l.cmd));
+        arena.trace_owned_alias_arena(&cmd, GuestRange { base: start, len: size }, GuestRange { base: lo, len: hi - lo });
+    }
 }
 
 /// Which surfaces the frame's recorded work wrote, apart from which ones a writer only tried to write. A target is
@@ -83,12 +195,26 @@ impl ColorStore {
 pub(super) struct Ledger<D: ImageDiagnostics> {
     /// A level a draw or dispatch fetched for writing, or one a refused or skipped draw would have written.
     pub(super) attempted: BTreeSet<(u64, u32)>,
+    /// The levels of `attempted`, `recorded`, `refused` and `dropped` whose write may have reached the STENCIL aspect of a depth image (fixlive6d, the
+    /// per-aspect ledger of `heldstencil.rs`): every row is a stencil row unless the one caller that knows the aspects says it is depth only
+    /// (`depth_only_of`, `Self::note_stencil`).
+    pub(super) stencil: BTreeSet<(u64, u32)>,
+    /// The surface whose rows are being made by a write that cannot reach its stencil aspect (a depth-only draw, bind or refused writer); set by the
+    /// caller for the span of its one call, None otherwise.
+    pub(super) depth_only_of: Option<u64>,
+    /// Set for the span of a depth target's bind whose draw writes no stencil (`DsRegs::facts`: no stencil write, no stencil clear): the bind's attempt
+    /// of the target (`NativeImages::remember`) is then a depth-only row. False outside such a bind.
+    pub(super) depth_bind_no_stencil: bool,
     /// A (level, layer) work was recorded to: an upper bound of what was written (the rules that need to know where a writer
     /// may have reached use it). It proves nothing about contents: `cover` does.
     pub(super) recorded: BTreeSet<(u64, u32, u32)>,
     /// A (level, layer) whose `recorded` row an alias write took (`unprove_cell`): the writer of it did reach it, and the row that said so
     /// is gone. `alias::reached_by_rows` reads it with the rows. Taken and put back with the rows of its base; one entry per row dropped.
     pub(super) dropped: BTreeSet<(u64, u32, u32)>,
+    /// At an alias cut, a previously proven cell still held texels of the surviving
+    /// Home::Cell pieces of this stamp. Only mixed_start copies those clipped pieces.
+    /// Never restores a row, whole-cell cover, or proof of padding.
+    pub(super) split_owners: BTreeMap<(u64, u32, u32), (vk::Image, u64)>,
     /// The texels of a (level, layer) recorded writes are proven to have overwritten (`images/cover.rs`): a read reaches the
     /// whole level, so a (level, layer) is proven by a write only when this is the whole level. Colour covers can
     /// outlive a frame for the same image. They do not count as writes of the new frame.
@@ -97,6 +223,12 @@ pub(super) struct Ledger<D: ImageDiagnostics> {
     /// The stamp (`arena::write_stamp`, one clock for buffer and image writes in the order recorded) of the latest recorded write of
     /// each surface, any level or layer. 16 bytes per surface written, one map insert per recorded write.
     pub(super) latest: BTreeMap<u64, u64>,
+    // Resident-to-resident remaps need no bind. Track the map since a live
+    // complete creation upload or level-zero overwrite, independently of residency.
+    pub(super) snapshot_maps: HashMap<u64, u64>,
+    // Present or CPU stop trace. Exact stamp matches only. A retired stamp stays unattributed.
+    home_writes: Option<Box<std::collections::VecDeque<(u64, u64, Span)>>>,
+    alias_writers: Option<Box<alias_binding::AliasWriters>>,
     /// The same stamp by (surface, array layer): the latest recorded write that reached the layer. A layer no write of this frame
     /// reached has none (0: older than every write of the frame). 16 bytes per layer written, one more map insert per layer written.
     pub(super) latest_layer: BTreeMap<(u64, u32), u64>,
@@ -172,13 +304,16 @@ pub(crate) struct Observed {
 impl<D: ImageDiagnostics> Ledger<D> {
     pub(super) fn assert_cold(&self) {
         let Self {
-            attempted, recorded, dropped, cover, color_stores, latest, latest_layer, homes,
-            refused, named, log_on, cmd, writers, first_refused, diagnostics, removals,
+            attempted, stencil, depth_only_of, depth_bind_no_stencil, recorded, dropped, split_owners, cover, color_stores, latest, latest_layer, homes,
+            refused, named, log_on, cmd, writers, first_refused, diagnostics, removals, home_writes, alias_writers, snapshot_maps,
             checks, prt_device, read_fields, named_by_image, reads, track, fresh, wrote, slot,
         } = self;
         assert!(attempted.is_empty() && recorded.is_empty() && dropped.is_empty() && cover.is_empty());
+        assert!(stencil.is_empty() && depth_only_of.is_none() && !depth_bind_no_stencil);
         assert!(color_stores.is_empty() && latest.is_empty() && latest_layer.is_empty());
+        assert!(split_owners.is_empty());
         homes.assert_cold();
+        assert!(home_writes.is_none() && alias_writers.is_none() && snapshot_maps.is_empty());
         assert!(refused.is_empty() && named.is_empty() && writers.is_empty() && first_refused.is_empty());
         assert!(!log_on && !track && removals.is_empty() && prt_device.is_empty() && reads.is_empty());
         assert!(checks.borrow().is_empty() && read_fields.borrow().is_empty() && named_by_image.borrow().is_empty());
@@ -609,6 +744,7 @@ pub(super) const ATTEMPTS_MAX: usize = 1024;
 #[derive(Default)]
 pub(super) struct Rows<D: ImageDiagnostics> {
     pub(super) attempted: Vec<(u64, u32)>,
+    pub(super) stencil: Vec<(u64, u32)>,
     pub(super) recorded: Vec<(u64, u32, u32)>,
     pub(super) refused: Vec<(u64, u32, u32)>,
     pub(super) named: bool,
@@ -616,6 +752,7 @@ pub(super) struct Rows<D: ImageDiagnostics> {
     pub(super) cover: Vec<((u64, u32, u32), Cover)>,
     color_stores: Vec<((u64, u32, u32), ColorStore)>,
     pub(super) dropped: Vec<(u64, u32, u32)>,
+    alias_writers: Option<Box<alias_binding::AliasWriters>>,
     diagnostics: D::Parked,
 }
 
@@ -663,8 +800,18 @@ impl<D: ImageDiagnostics> Ledger<D> {
     /// A surface fetched for writing, levels not known: level 0 stands for it.
     pub(super) fn attempt(&mut self, base: u64) {
         self.attempted.insert((base, 0));
+        self.note_stencil(base, 0);
         // (No level or layer is named: any of them may be written.)
         self.note_span(Span::whole(base), false);
+    }
+
+    /// The row of level `level` of `base` that was just made may be a write of the stencil aspect, unless the caller said the write is depth only
+    /// for this base (`depth_only_of`). One comparison and one set insert.
+    #[inline]
+    pub(super) fn note_stencil(&mut self, base: u64, level: u32) {
+        if self.depth_only_of != Some(base) {
+            self.stencil.insert((base, level));
+        }
     }
 
     /// Live host only (`track`): `base` was fetched for writing, or a refused or skipped writer would have written it, by the command the
@@ -683,7 +830,44 @@ impl<D: ImageDiagnostics> Ledger<D> {
         }
     }
 
+    // Diagnostic only. Observe one base under the existing image lock. Keep
+    // separate room for the compare even if earlier writes exhaust the cap.
+    #[inline]
+    #[track_caller]
+    pub(super) fn trace_snapshot_map(&self, base: u64, event: &str, write: Option<(Span, Must, bool)>, owner: Option<&Entry>) {
+        if self.traces_snapshot(base) { self.emit_snapshot_map(base, event, write, owner); }
+    }
+
+    #[inline]
+    pub(super) fn traces_snapshot(&self, base: u64) -> bool {
+        static BASE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        self.track && *BASE.get_or_init(|| {
+            if std::env::var("DS_LIVE_PRESENT_TRACE").as_deref() != Ok("1") { return None; }
+            let hex = std::env::var("DS_LIVE_SNAPSHOT_BASE").ok()?;
+            u64::from_str_radix(hex.strip_prefix("0x").unwrap_or(&hex), 16).ok().filter(|&b| b != 0)
+        }) == Some(base)
+    }
+
+    #[cold]
+    #[track_caller]
+    fn emit_snapshot_map(&self, base: u64, event: &str, write: Option<(Span, Must, bool)>, owner: Option<&Entry>) {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static EVENTS: AtomicUsize = AtomicUsize::new(0);
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        let (budget, limit) = if owner.is_some() { (&READS, 8) } else { (&EVENTS, 48) };
+        if budget.load(Relaxed) >= limit || budget.fetch_add(1, Relaxed) >= limit { return; }
+        let loc = std::panic::Location::caller();
+        let file = loc.file().rsplit(['/', '\\']).next().unwrap_or("?");
+        let key = (base, 0, 0);
+        let state = owner.map(|e| (e.made, e.saved_gpu, e.created_holes, e.incomplete, e.filled));
+        let current = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        crate::info!("NFRAME LIVE snapshot_map base={base:#x} cmd={} event={event} site={file}:{} write={write:?} recorded={} full={} refused={} stamp={:?} since={:?} observed={current} made_saved_holes_incomplete_filled={state:?}",
+            super::compute::cmd_name(self.cmd), loc.line(), self.recorded.contains(&key), self.cover_full(&key),
+            self.refused.contains(&key), self.latest.get(&base), self.snapshot_maps.get(&base));
+    }
+
     /// Work was recorded to levels `lo..=hi` and the layers `layers` (first, count) and overwrote all of them.
+    #[track_caller]
     pub(super) fn record_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
         self.record_levels_must(base, lo, hi, layers, &Must::Whole);
     }
@@ -692,6 +876,7 @@ impl<D: ImageDiagnostics> Ledger<D> {
     /// of each. The write is always recorded as having touched them; the cover grows by `must` only. A refused or skipped
     /// writer's mark clears only when the cover of its (level, layer) is the whole level: the texels it would have written are
     /// not known to be the texels this write overwrote.
+    #[track_caller]
     pub(super) fn record_levels_must(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: &Must) {
         self.record_plane_cover(base, (lo, hi), layers, must, true);
     }
@@ -699,6 +884,7 @@ impl<D: ImageDiagnostics> Ledger<D> {
     /// A draw or dispatch write whose strict result is decided at command finish.
     /// Creation and immediate CP fills can record cover outside that command boundary.
     #[inline(always)]
+    #[track_caller]
     pub(super) fn record_command_write(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: Must) {
         if D::ENABLED {
             self.diagnostics.record(|out| out.written(base, lo, hi, layers, must));
@@ -706,20 +892,46 @@ impl<D: ImageDiagnostics> Ledger<D> {
         self.record_levels_must(base, lo, hi, layers, &must);
     }
 
+    #[track_caller]
     pub(super) fn record_plane_cover(&mut self, base: u64, (lo, hi): (u32, u32), layers: (u32, u32), must: &Must, data_written: bool) {
         let span = Span { base, lo, hi: hi.max(lo), first: layers.0, count: layers.1.max(1) };
         self.note_span(span, true);
+        let trace_writer = data_written && alias_binding::writer_event(base, self.track);
+        static REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if crate::gpu::native_frame::draw::attachment_probe(base, &REPORTS) {
+            crate::info!("NFRAME LIVE attachment_probe write cmd={} span={span:x?} must={must:?} data_written={data_written}",
+                super::compute::cmd_name(self.cmd));
+        }
         if data_written {
             let stamp = super::issue::arena::write_stamp();
             self.latest.insert(base, stamp);
+            if self.track && lo == 0 && layers == (0, 1) && hi == 0 {
+                let whole = match *must {
+                    Must::Whole => true,
+                    // A dispatch can extend past the last texel. Use the same nonempty
+                    // intersection as Cover::add, solely for this write, never a union.
+                    Must::Rect { rect, extent: (w, h) } => cover::clip(rect, (w, h)) == Some((0, 0, w, h)),
+                    Must::Nothing => false,
+                };
+                if whole {
+                    self.snapshot_maps.insert(base, crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire));
+                }
+            }
+            if self.track && (trace_homes() || draw::alias_draw::stop_enabled()) {
+                let writes = self.home_writes.get_or_insert_with(|| Box::new(std::collections::VecDeque::with_capacity(256)));
+                if writes.len() == 256 { writes.pop_front(); }
+                writes.push_back((stamp, self.cmd, span));
+            }
             for y in layer_span(layers) {
                 self.latest_layer.insert((base, y), stamp);
             }
         }
         for l in lo..=hi.max(lo) {
             self.attempted.insert((base, l));
+            self.note_stencil(base, l);
             for y in layer_span(layers) {
                 let k = (base, l, y);
+                if D::SAVED_REPLAY && !self.split_owners.is_empty() { self.split_owners.remove(&k); }
                 self.recorded.insert(k);
                 if !matches!(must, Must::Nothing) {
                     if let Some(c) = Cover::with(self.cover.remove(&k), must) {
@@ -737,7 +949,15 @@ impl<D: ImageDiagnostics> Ledger<D> {
                     self.writers.entry((base, l, y)).or_default().insert(self.cmd);
                     self.first_refused.remove(&(base, l, y));
                 }
+                if trace_writer {
+                    let still_refused = self.refused.contains(&k);
+                    self.alias_writers.get_or_insert_with(|| Box::new(alias_binding::AliasWriters::new(base)))
+                        .record(k, self.cmd, span, *must, still_refused);
+                }
             }
+        }
+        if lo == 0 && layers.0 == 0 {
+            self.trace_snapshot_map(base, "recorded", Some((span, *must, data_written)), None);
         }
     }
 
@@ -750,17 +970,35 @@ impl<D: ImageDiagnostics> Ledger<D> {
     pub(super) fn refuse_span(&mut self, span: Span) {
         self.note_span(span, false);
         let base = span.base;
+        if self.track && span.lo == 0 && span.first == 0 { self.snapshot_maps.remove(&base); }
+        let loss = draw::attachment_loss_window(base, self.cmd);
+        let origin = !D::SAVED_REPLAY && alias_probe::refused_span_origin_selected(base);
+        let trace_writer = alias_binding::writer_event(base, self.track);
         for l in span.lo..=span.hi {
             self.attempted.insert((base, l));
+            self.note_stencil(base, l);
             for y in layer_span((span.first, span.count)) {
                 if self.log_on && !self.refused.contains(&(base, l, y)) {
                     self.log_removal(base, format!("refused or skipped writer made the refused row of level {l} layer {y}"));
                 }
                 // What was proven before the refused writer is no longer known to be what the level holds: the writer may have
                 // changed any texel of it. Later writes prove their own texels again, and the mark clears when they are all.
-                self.cover.remove(&(base, l, y));
-                self.color_stores.remove(&(base, l, y));
+                let key = (base, l, y);
+                if let Some(window) = loss {
+                    self.trace_cover_loss(key, window, "refused_span", None, false);
+                }
+                let lost_full_cover = self.cover.remove(&key).is_some_and(|cover| origin && cover.is_full());
+                if lost_full_cover {
+                    let prior = self.last_color_store(key).and_then(ColorStore::at);
+                    alias_probe::capture_refused_span_origin(self.cmd, span, (l, y), prior);
+                }
+                self.color_stores.remove(&key);
+                if D::SAVED_REPLAY { self.split_owners.remove(&(base, l, y)); }
                 self.refused.insert((base, l, y));
+                if trace_writer {
+                    self.alias_writers.get_or_insert_with(|| Box::new(alias_binding::AliasWriters::new(base)))
+                        .refuse(key, self.cmd, span);
+                }
                 if self.log_on {
                     self.first_refused.entry((base, l, y)).or_insert(self.cmd);
                 }
@@ -816,12 +1054,21 @@ impl<D: ImageDiagnostics> Ledger<D> {
     }
 
     /// Takes every row of `base` out (the image at `base` is being parked).
+    #[track_caller]
     pub(super) fn take_rows(&mut self, base: u64) -> Rows<D> {
+        self.trace_snapshot_map(base, "before_take", None, None);
+        self.snapshot_maps.remove(&base);
+        if D::SAVED_REPLAY { self.split_owners.retain(|k, _| k.0 != base); }
         let attempted: Vec<(u64, u32)> = self.attempted.range((base, 0)..=(base, u32::MAX)).copied().collect();
+        let stencil: Vec<(u64, u32)> = self.stencil.range((base, 0)..=(base, u32::MAX)).copied().collect();
         let recorded: Vec<(u64, u32, u32)> = self.recorded.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).copied().collect();
         let refused: Vec<(u64, u32, u32)> = self.refused.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).copied().collect();
         let writers: Vec<((u64, u32, u32), BTreeSet<u64>)> = self.writers.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).map(|(k, v)| (*k, v.clone())).collect();
         let cover: Vec<((u64, u32, u32), Cover)> = self.cover.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).map(|(k, v)| (*k, v.clone())).collect();
+        // A parked or reshaped image can never regain a partial channel proof.
+        if matches!(self.color_stores.get(&(base, 0, 0)), Some(ColorStore::Raster { end, .. }) if end.rgb_image.is_some()) {
+            self.color_stores.remove(&(base, 0, 0));
+        }
         let color_stores: Vec<_> = self.color_stores.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).map(|(k, v)| (*k, v.clone())).collect();
         for (k, _) in &color_stores {
             self.color_stores.remove(k);
@@ -836,6 +1083,9 @@ impl<D: ImageDiagnostics> Ledger<D> {
         for k in &attempted {
             self.attempted.remove(k);
         }
+        for k in &stencil {
+            self.stencil.remove(k);
+        }
         for k in &recorded {
             self.recorded.remove(k);
         }
@@ -846,7 +1096,10 @@ impl<D: ImageDiagnostics> Ledger<D> {
             self.writers.remove(k);
         }
         let diagnostics = self.diagnostics.park(base);
-        Rows { attempted, recorded, refused, named: self.named.remove(&base), writers, cover, color_stores, dropped, diagnostics }
+        let alias_writers = if self.alias_writers.as_ref().is_some_and(|w| w.base == base) {
+            self.alias_writers.take()
+        } else { None };
+        Rows { attempted, stencil, recorded, refused, named: self.named.remove(&base), writers, cover, color_stores, dropped, alias_writers, diagnostics }
     }
 
     #[inline]
@@ -875,6 +1128,7 @@ impl<D: ImageDiagnostics> Ledger<D> {
     }
 
     /// Puts the rows of a parked image back (it is the image at its base again).
+    #[track_caller]
     pub(super) fn put_rows(&mut self, base: u64, rows: Rows<D>) {
         let mut input = None;
         if D::WHAT_IF {
@@ -899,8 +1153,10 @@ impl<D: ImageDiagnostics> Ledger<D> {
         rdna::consume_decision!(P, evaluation, "image.ledger.restore.consume", applied)
     }
 
+    #[track_caller]
     fn restore_native_rows(&mut self, base: u64, r: Rows<D>) {
         self.attempted.extend(r.attempted);
+        self.stencil.extend(r.stencil);
         self.recorded.extend(r.recorded);
         self.refused.extend(r.refused);
         if r.named {
@@ -910,7 +1166,11 @@ impl<D: ImageDiagnostics> Ledger<D> {
         self.cover.extend(r.cover);
         self.color_stores.extend(r.color_stores);
         self.dropped.extend(r.dropped);
+        if let Some(writers) = r.alias_writers {
+            self.alias_writers = Some(writers);
+        }
         self.diagnostics.restore(r.diagnostics);
+        self.trace_snapshot_map(base, "restored", None, None);
     }
 
     /// Whether recorded writes are proven to have overwritten every texel of `level` of `base` in every layer of `layers`
@@ -931,18 +1191,34 @@ impl<D: ImageDiagnostics> Ledger<D> {
             self.cover.remove(&k);
         }
         self.cover.extend(kept);
+        if layers > 0 { self.trace_snapshot_map(base, "restored_cover", None, None); }
     }
 
     pub(super) fn refuse_color_area(&mut self, base: u64, level: u32, layers: (u32, u32), rect: CoverRect, extent: (u32, u32)) {
-        self.note_span(Span { base, lo: level, hi: level, first: layers.0, count: layers.1 }, false);
+        let span = Span { base, lo: level, hi: level, first: layers.0, count: layers.1 };
+        self.note_span(span, false);
+        let trace_writer = alias_binding::writer_event(base, self.track);
+        if self.track && level == 0 && layers.0 == 0 { self.snapshot_maps.remove(&base); }
         self.attempted.insert((base, level));
+        self.note_stencil(base, level);
+        let loss = draw::attachment_loss_window(base, self.cmd);
         for y in layer_span(layers) {
             let key = (base, level, y);
+            if let Some(window) = loss
+                && cover::clip(rect, extent).is_some()
+                && self.cover_full(&key)
+            {
+                self.trace_cover_loss(key, window, "refused_area", Some(rect), false);
+            }
             if let Some(cover) = self.cover.remove(&key).and_then(|cover| cover.subtract(rect, extent)) {
                 self.cover.insert(key, cover);
             }
             self.refused.insert(key);
             self.color_stores.remove(&key);
+            if trace_writer {
+                self.alias_writers.get_or_insert_with(|| Box::new(alias_binding::AliasWriters::new(base)))
+                    .refuse(key, self.cmd, span);
+            }
             if self.log_on {
                 self.first_refused.entry(key).or_insert(self.cmd);
             }
@@ -978,11 +1254,40 @@ impl<D: ImageDiagnostics> Ledger<D> {
         self.color_stores.get(&key)
     }
 
+    /// DONT_CARE discarded every old channel, including any proof acquired
+    /// between planning and recording. Keep the actual write and its stamp.
+    pub(super) fn unprove_rgb_start(&mut self, key: (u64, u32, u32)) {
+        if self.track && key.1 == 0 && key.2 == 0 { self.snapshot_maps.remove(&key.0); }
+        if let Some(window) = draw::attachment_loss_window(key.0, self.cmd) {
+            self.trace_cover_loss(key, window, "discard_rgb_start", None, false);
+        }
+        self.cover.remove(&key);
+        self.color_stores.remove(&key);
+    }
+
     /// An upload or ordered refill initializes a cell without being a game write this frame.
+    #[track_caller]
     pub(super) fn initialize_cell(&mut self, key: (u64, u32, u32)) {
+        self.initialize_created_cell(key, None);
+    }
+
+    #[track_caller]
+    pub(super) fn initialize_created_cell(&mut self, key: (u64, u32, u32), since: Option<u64>) {
+        // Never infer a generation from full coverage or inherit one from an old owner.
+        if self.track && key.1 == 0 && key.2 == 0 {
+            if let Some(g) = since {
+                self.snapshot_maps.insert(key.0, g);
+            } else {
+                self.snapshot_maps.remove(&key.0);
+            }
+        }
+        if D::SAVED_REPLAY && !self.split_owners.is_empty() { self.split_owners.remove(&key); }
         self.cover.insert(key, Cover::Full);
         self.color_stores.remove(&key);
         self.refused.remove(&key);
+        if key.1 == 0 && key.2 == 0 {
+            self.trace_snapshot_map(key.0, "initialized", None, None);
+        }
     }
 
     /// Whether recorded writes are proven to have overwritten every texel of the (level, layer) `k`.
@@ -991,9 +1296,17 @@ impl<D: ImageDiagnostics> Ledger<D> {
     }
 
     /// Discard the proof when an image leaves the store without its contents being copied or parked.
+    #[track_caller]
     pub(super) fn discard_cover(&mut self, base: u64) {
+        self.trace_snapshot_map(base, "before_discard", None, None);
+        self.snapshot_maps.remove(&base);
+        if D::SAVED_REPLAY { self.split_owners.retain(|k, _| k.0 != base); }
         let keys: Vec<_> = self.cover.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).map(|(&key, _)| key).collect();
+        let loss = draw::attachment_loss_window(base, self.cmd);
         for key in keys {
+            if let Some(window) = loss {
+                self.trace_cover_loss(key, window, "discard_cover", None, false);
+            }
             self.cover.remove(&key);
         }
         let stores: Vec<_> = self.color_stores.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).map(|(&key, _)| key).collect();
@@ -1032,11 +1345,37 @@ impl<D: ImageDiagnostics> Ledger<D> {
         }
     }
 
+    fn trace_cover_loss(&self, key: (u64, u32, u32), window: usize, path: &str, rect: Option<CoverRect>, drops_row: bool) {
+        static REPORTS: draw::AttachmentLossBudget = draw::AttachmentLossBudget::new();
+        let recorded = self.recorded.contains(&key);
+        let full = self.cover_full(&key);
+        if !full && !(recorded && (drops_row || self.cover.contains_key(&key) || self.color_stores.contains_key(&key))) {
+            return;
+        }
+        if !REPORTS.take(window, full) { return; }
+        let prior = self.last_color_store(key).and_then(ColorStore::at);
+        crate::info!("NFRAME LIVE attachment_probe secondary loss window={window} cmd={} cell={key:x?} path={path} rect={rect:?} prior={prior:x?} recorded={recorded} full={full} dropped={} refused={}",
+            super::compute::cmd_name(self.cmd), self.dropped.contains(&key), self.refused.contains(&key));
+    }
+
     /// A write through another alias, or a creation over written bytes, took the proof of the (level, layer) `k`: what recorded
     /// writes covered of it no longer holds.
+    #[track_caller]
     pub(super) fn unprove_cell(&mut self, k: &(u64, u32, u32)) {
+        if let Some(writers) = self.alias_writers.as_mut() {
+            writers.unprove(k);
+        }
+        if k.1 == 0 && k.2 == 0 {
+            self.trace_snapshot_map(k.0, "before_unprove", None, None);
+            self.snapshot_maps.remove(&k.0);
+        }
+        if let Some(window) = draw::attachment_loss_window(k.0, self.cmd) {
+            self.trace_cover_loss(*k, window, "unprove_cell", None, true);
+        }
+        if D::SAVED_REPLAY { self.split_owners.remove(k); }
         if self.recorded.remove(k) {
             self.dropped.insert(*k);
+            self.note_stencil(k.0, k.1);
         }
         self.cover.remove(k);
         self.color_stores.remove(k);
@@ -1182,6 +1521,73 @@ pub(super) struct HeldShape {
     /// A recorded command (this frame's or an earlier frame's) wrote it: its bytes are what that work left, held by the image.
     /// Not set when every writer of it was refused or skipped: then the memory holds what those writers left, which nothing holds.
     pub(super) recorded: bool,
+}
+
+/// Small copy of the facts available at an actual reshape refusal. A bind is
+/// not a recorded writer. Only the command of an exact write stamp is credited.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub(in crate::gpu::native_frame) struct AliasConflict {
+    site: &'static str,
+    ask: AskedShape,
+    owner: Family,
+    layers: u32,
+    range: Option<(u64, u64)>,
+    native_made: bool,
+    prior_shape_wrote: bool,
+    metadata: bool,
+    created_holes: bool,
+    incomplete: bool,
+    stale: bool,
+    bound_only: Option<(u64, u64)>,
+    held: Option<HeldShape>,
+    transfer: Option<Transfer>,
+    parked_shadow: Option<bool>,
+    parked_count: usize,
+    attempted: bool,
+    first_recorded: Option<Cell>,
+    first_refused: Option<Cell>,
+    first_recorded_full: Option<bool>,
+    first_recorded_color: Option<compute::At>,
+    stamp: Option<u64>,
+    recorded_cmd_span: Option<(u64, Span)>,
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    #[cold]
+    fn capture_reshape(&self, base: u64, ask: &AskedShape, owner: &Entry, site: &'static str,
+        decision: Option<(HeldShape, Transfer)>, shadow: Option<bool>, parked: Option<&Rows<D>>) {
+        let l = &self.contents.ledger;
+        let keys = (base, 0, 0)..=(base, u32::MAX, u32::MAX);
+        let (attempted, first_recorded, first_refused) = match parked {
+            Some(rows) => (!rows.attempted.is_empty(), rows.recorded.first().copied(), rows.refused.first().copied()),
+            None => (any_level(&l.attempted, base), l.recorded.range(keys.clone()).next().copied(), l.refused.range(keys).next().copied()),
+        };
+        // The active ledger cannot attribute a parked owner's bytes.
+        let active = first_recorded.filter(|_| parked.is_none());
+        let stamp = l.latest.get(&base).copied().filter(|_| parked.is_none());
+        let recorded_cmd_span = stamp.and_then(|s| l.home_writes.as_ref()?.iter().rev()
+            .find(|(st, _, span)| *st == s && span.base == base)
+            .map(|(_, cmd, span)| (*cmd, *span)));
+        draw::alias_draw::conflict(l.cmd, base, AliasConflict {
+            site, ask: *ask, owner: family_of(owner), layers: owner.layers, range: owner.range,
+            native_made: owner.native_made, prior_shape_wrote: owner.prior_shape_wrote, metadata: owner.metadata,
+            created_holes: owner.any_created_holes(), incomplete: owner.incomplete, stale: owner.stale,
+            parked_count: self.contents.parked.get(&base).map_or(0, Vec::len),
+            bound_only: owner.bound_writer, held: decision.map(|d| d.0), transfer: decision.map(|d| d.1),
+            parked_shadow: shadow, attempted, first_recorded, first_refused,
+            first_recorded_full: active.map(|key| l.cover_full(&key)),
+            first_recorded_color: active.and_then(|key| l.last_color_store(key).and_then(ColorStore::at)),
+            stamp, recorded_cmd_span,
+        });
+    }
+}
+
+
+impl AliasConflict {
+    pub(in crate::gpu::native_frame) fn recorded_cmd(&self) -> Option<String> {
+        self.recorded_cmd_span.map(|(cmd, _)| super::compute::cmd_name(cmd))
+    }
 }
 
 /// What a bind or a T# asks of a base.
@@ -1442,15 +1848,29 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Parks the image at `base` with its ledger rows. A writer of it overwrote the memory of every image parked before.
     fn park_current(&mut self, base: u64) {
         let wrote = self.active.surfaces.get(&base).is_some_and(|e| self.wrote(base, e));
+        // The memory that writer reached, for the shadow book (`parked_shadow`); a writer with no range reached bytes of unknown place.
+        let reach: Vec<(u64, u64)> = match self.active.surfaces.get(&base) {
+            Some(e) if wrote => e.backing_ranges().map(|(b, l)| (b, b.saturating_add(l))).collect(),
+            _ => Vec::new(),
+        };
+        let reach = if wrote && reach.is_empty() { vec![(0, u64::MAX)] } else { reach };
         let Some(cur) = self.surf_remove(&base) else { return };
         let rows = self.contents.ledger.park_rows(base);
-        let list = self.contents.parked.entry(base).or_default();
+        let image = cur.image.as_raw();
+        let Contents { parked, parked_shadow, .. } = &mut self.contents;
+        let list = parked.entry(base).or_default();
         if wrote {
             for p in list.iter_mut() {
                 p.shadowed = true;
+                note_shadow(parked_shadow, (base, p.e.image.as_raw()), &reach);
             }
         }
         list.push(Parked { e: cur, rows, shadowed: false });
+        // A new book for the image parked now (a null handle names no one image: its book only grows).
+        if image != 0 {
+            parked_shadow.insert((base, image), Vec::new());
+        }
+        parked_shadow.retain(|&(b, i), _| parked.get(&b).is_some_and(|l| l.iter().any(|p| p.e.image.as_raw() == i)));
     }
 
     /// Makes the base hold the image the request needs (see [`reshape_of`]): `Ok(Some(unproven))` when a new image is to be
@@ -1472,7 +1892,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         base: u64, ask: &AskedShape,
     ) -> Result<Option<bool>, &'static str> {
         let Some(e) = self.active.surfaces.get(&base) else {
-            if self.contents.parked.get(&base).is_some_and(|parked| parked.iter().any(|p| p.shadowed || p.e.native_made || p.e.prior_shape_wrote || !p.rows.attempted.is_empty())) {
+            if let Some(p) = self.contents.parked.get(&base).and_then(|parked| parked.iter().find(|p| p.shadowed || p.e.native_made || p.e.prior_shape_wrote || !p.rows.attempted.is_empty())) {
+                if self.contents.ledger.track && draw::alias_draw::stop_enabled() {
+                    self.capture_reshape(base, ask, &p.e, "parked_writer", None, Some(p.shadowed), Some(&p.rows));
+                }
                 return rdna::decide!(P, evaluation, "draw.target.reshape_alias.parked_writer", Err(name::SURFACE_ALIAS));
             }
             return rdna::decide!(P, evaluation, "draw.target.reshape_alias.new_base", Ok(None));
@@ -1482,21 +1905,54 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         // Two shapes bound for writing by one command would both report their writes to the same ledger row.
         if ask.write && e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd)) {
+            if self.contents.ledger.track && draw::alias_draw::stop_enabled() {
+                self.capture_reshape(base, ask, e, "bound_writer", None, None, None);
+            }
             return rdna::decide!(P, evaluation, "draw.target.reshape_alias.bound_writer", Err(name::SURFACE_ALIAS));
         }
         let Some((held, parked)) = self.reshape_facts(base) else { return Ok(None) };
-        let verdict = reshape_of(&held, ask, &parked);
+        // A read of another shape can create a fresh interpretation only
+        // after its original image has actually been written back. It has no
+        // parked slot to replace. Use the ordinary New path and its ledger.
+        let mut tail = None;
+        let verdict = match reshape_of(&held, ask, &parked) {
+            Reshape::Refuse if !ask.write && self.refills.refill.reshape_synced == Some(base)
+                && self.read_reshape_served_synced(base, ask) => match self.parked_tail(base, ask) {
+                    // ALIAS-14 f: a parked image of the shape holds the bytes past the held range; it comes back instead of a new image.
+                    Some(Ok(t)) => {
+                        let i = t.index;
+                        tail = Some(t);
+                        Reshape::Restore(i)
+                    }
+                    Some(Err(_)) => Reshape::Refuse,
+                    None => Reshape::New { unproven: true },
+                },
+            other => other,
+        };
         match verdict {
             Reshape::Keep => rdna::decide!(P, evaluation, "draw.target.reshape_alias.keep", Ok(None)),
             // reshape_of only returns Refuse for read-only shapes. Target
             // binding passes write = true on every reshape request.
-            Reshape::Refuse => Err(reshape_refusal(&held.family, &ask.family, self.transfer_caps())),
+            Reshape::Refuse => {
+                let caps = self.transfer_caps();
+                let why = reshape_refusal(&held.family, &ask.family, caps);
+                if why == name::SURFACE_ALIAS && self.contents.ledger.track && draw::alias_draw::stop_enabled() {
+                    // A missing match beyond the first 32 parked shapes is inconclusive.
+                    let shadow = parked.iter().take(32).find(|(f, _)| *f == ask.family).map(|(_, shadow)| *shadow);
+                    let route = transfer_between(&held.family, &ask.family, caps);
+                    self.capture_reshape(base, ask, e, "read_after_other_shape", Some((held, route)), shadow, None);
+                }
+                Err(why)
+            }
             Reshape::Restore(i) => {
                 let p = self.contents.parked.get_mut(&base).map(|v| v.remove(i)).ok_or(name::SURFACE_ALIAS)?;
                 self.contents.ledger.log_removal(base, "reshape Restore: park_current took the held image's rows, the parked image's rows put back".to_string());
                 self.park_current(base);
                 self.contents.ledger.put_rows(base, p.rows);
                 self.surf_insert(base, p.e);
+                if let Some(t) = tail {
+                    self.owe_held_tail(base, t);
+                }
                 rdna::decide!(P, evaluation, "draw.target.reshape_alias.restored", Ok(None))
             }
             Reshape::Replace(i) => {
@@ -1517,50 +1973,76 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// Create a new interpretation. If Vulkan creation fails, put back the image and write rows the reshape parked.
     pub(super) fn create_reshaped(&mut self, io: &mut Io<'_>, plan: Plan, reshaped: Option<bool>) -> Result<(), &'static str> {
-        self.admit_create_reshaped::<false, _>(&mut rdna::seal::Evaluation::off(), io, plan, reshaped, None)
+        self.admit_create_reshaped::<false, _>(&mut rdna::seal::Evaluation::off(), io, plan, reshaped, false, None)
     }
 
     #[inline(always)]
     pub(super) fn admit_create_reshaped<const MARK: bool, P: rdna::seal::EvaluationPolicy>(&mut self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
-        io: &mut Io<'_>, plan: Plan, reshaped: Option<bool>,
+        io: &mut Io<'_>, plan: Plan, reshaped: Option<bool>, plain_attachment: bool,
         target: Option<(u8, &mut super::super::issue::allwhy::what_if::wifdraw::Visit<'_>)>,
     ) -> Result<(), &'static str> {
-        let result = self.create_reshaped_predicate::<MARK, P>(evaluation, io, plan, reshaped, target);
+        let result = self.create_reshaped_predicate::<MARK, P>(evaluation, io, plan, reshaped, plain_attachment, target);
         rdna::consume_decision!(P, evaluation, "draw.target.create_reshape.admission", result)
     }
 
     fn create_reshaped_predicate<const MARK: bool, P: rdna::seal::EvaluationPolicy>(&mut self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
-        io: &mut Io<'_>, plan: Plan, reshaped: Option<bool>,
+        io: &mut Io<'_>, plan: Plan, reshaped: Option<bool>, plain_attachment: bool,
         target: Option<(u8, &mut super::super::issue::allwhy::what_if::wifdraw::Visit<'_>)>,
     ) -> Result<(), &'static str> {
         let base = plan.base;
-        if let Err(why) = self.create_with_target::<MARK>(io, plan, target) {
-            if reshaped.is_some() {
-                if let Some(p) = self.contents.parked.get_mut(&base).and_then(Vec::pop) {
-                    self.contents.ledger.put_rows(base, p.rows);
-                    self.surf_insert(base, p.e);
+        let why = 'creation: {
+            let mixed_eligible = plain_attachment && plan.made == Made::Color && plan.skip_layers == 0
+                && plan.start_hole.is_none() && plan.dcc_clear.is_none();
+            if let Err(why) = self.create_with_target::<MARK>(io, plan, target) {
+                if reshaped.is_some() {
+                    if let Some(p) = self.contents.parked.get_mut(&base).and_then(Vec::pop) {
+                        self.contents.ledger.put_rows(base, p.rows);
+                        self.surf_insert(base, p.e);
+                    }
                 }
+                break 'creation why;
             }
-            return rdna::decide!(P, evaluation, "draw.target.create_reshape.refused", Err(why));
-        }
-        let synced = self.refills.refill.reshape_synced.take() == Some(base);
-        if reshaped == Some(true) && !synced {
-            // A fill during creation cannot certify bytes after the preceding shape's writer (unless `reshape_sync` wrote the old shape back
-            // to the arena first: the fill then read the writer's own bytes, ALIAS-14 e).
-            self.contents.ledger.log_removal(base, "create_reshaped(Replace): take_rows after the creation, the new image unproven".to_string());
-            self.contents.ledger.take_rows(base);
-            self.unprove(base);
-        } else if !self.contents.ledger.is_recorded(base) {
-            // Made from the save over bytes another surface's writer wrote: the save does not hold them (the subresources those
-            // writers reached; every one where a writer's extent is not known).
-            if let Some(marks) = self.marks_at_creation(base) {
-                // ALIAS-14: bytes a held writer's image holds are owed to the new image, not marked (`alias/creation.rs`).
-                let marks = self.creation_handoff(base, marks);
-                self.apply_marks(base, marks);
+            if self.contents.ledger.log_on {
+                self.trace_mixed_htile(base, io.arena);
             }
-        }
-        self.early_readers_named(io, base);
-        rdna::decide!(P, evaluation, "draw.target.create_reshape.completed", Ok(()))
+            let synced = self.refills.refill.reshape_synced.take() == Some(base);
+            if reshaped == Some(true) && !synced {
+                if self.trace_mixed_start_of(base) {
+                    self.contents.ledger.log_removal(base, "mixed start not tried: replacement unsynced".to_string());
+                }
+                // A fill during creation cannot certify bytes after the preceding shape's writer (unless `reshape_sync` wrote the old shape back
+                // to the arena first: the fill then read the writer's own bytes, ALIAS-14 e).
+                self.contents.ledger.log_removal(base, "create_reshaped(Replace): take_rows after the creation, the new image unproven".to_string());
+                self.contents.ledger.take_rows(base);
+                self.unprove(base);
+            } else if !self.contents.ledger.is_recorded(base) {
+                // Made from the save over bytes another surface's writer wrote: the save does not hold them (the subresources those
+                // writers reached; every one where a writer's extent is not known).
+                let marks = self.marks_at_creation(base);
+                let whole = matches!(marks.as_ref(), Some(alias::Marks::Whole));
+                let reconstructed = if mixed_eligible && reshaped.is_none() && !whole {
+                    match self.try_mixed_start(io, base) {
+                        Ok(done) => done,
+                        Err(why) => break 'creation why,
+                    }
+                } else {
+                    if self.trace_mixed_start_of(base) {
+                        self.contents.ledger.log_removal(base, format!("mixed start not tried: plain attachment {plain_attachment} eligible {mixed_eligible} reshaped {reshaped:?} whole alias mark {whole}"));
+                    }
+                    false
+                };
+                if let Some(marks) = marks.filter(|_| !reconstructed) {
+                    // ALIAS-14: bytes a held writer's image holds are owed to the new image, not marked (`alias/creation.rs`).
+                    let marks = self.creation_handoff(base, marks);
+                    self.apply_marks(base, marks);
+                }
+            } else if self.trace_mixed_start_of(base) {
+                self.contents.ledger.log_removal(base, "mixed start not tried: attachment already recorded".to_string());
+            }
+            self.early_readers_named(io, base);
+            return rdna::decide!(P, evaluation, "draw.target.create_reshape.completed", Ok(()));
+        };
+        rdna::decide!(P, evaluation, "draw.target.create_reshape.refused", Err(why))
     }
 
     /// The image just made at `base` holds memory another shape's writer wrote: until a recorded write, its contents are
@@ -1583,9 +2065,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// A recorded write or fill of `lo..hi` happened: the memory of every parked image over it is no longer theirs.
     pub(super) fn shadow_parked(&mut self, lo: u64, hi: u64) {
-        for p in self.contents.parked.values_mut().flatten() {
-            if p.e.backing_ranges().any(|(b, l)| b < hi && lo < b.saturating_add(l)) {
-                p.shadowed = true;
+        let Contents { parked, parked_shadow, .. } = &mut self.contents;
+        for (&base, list) in parked.iter_mut() {
+            for p in list.iter_mut() {
+                if p.e.backing_ranges().any(|(b, l)| b < hi && lo < b.saturating_add(l)) {
+                    p.shadowed = true;
+                    note_shadow(parked_shadow, (base, p.e.image.as_raw()), &[(lo, hi)]);
+                }
             }
         }
     }
@@ -1614,8 +2100,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let color = |base| self.active.surfaces.get(&base).is_some_and(|e| e.aspect == vk::ImageAspectFlags::COLOR);
         self.contents.ledger.cover.retain(|(base, _, _), _| !color(*base));
         self.contents.ledger.color_stores.clear();
-        for p in self.contents.parked.values_mut().flatten().filter(|p| p.e.aspect == vk::ImageAspectFlags::COLOR) {
-            p.shadowed = true;
+        let Contents { parked, parked_shadow, .. } = &mut self.contents;
+        for (&base, list) in parked.iter_mut() {
+            for p in list.iter_mut().filter(|p| p.e.aspect == vk::ImageAspectFlags::COLOR) {
+                p.shadowed = true;
+                // Writes of unknown place: the whole of the image's memory is shadowed.
+                let whole: Vec<(u64, u64)> = p.e.backing_ranges().map(|(b, l)| (b, b.saturating_add(l))).collect();
+                note_shadow(parked_shadow, (base, p.e.image.as_raw()), &whole);
+            }
         }
     }
 
@@ -1650,6 +2142,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // The frame's fills end with it: the stencil aspect no longer holds a fill's byte as a proof.
             e.stencil_fill = None;
             e.stencil_absorbed = false;
+            if e.stencil_served.is_some() && e.stencil.is_some_and(|(b, l)| meets_block(&f.changed, b, l)) {
+                e.invalidate_stencil_copy();
+            }
             if self.contents.ledger.is_recorded(*base) {
                 e.native_made = true;
             }
@@ -1723,6 +2218,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             next.diagnostics = std::mem::take(&mut self.contents.ledger.diagnostics);
             next.diagnostics.carry_frame_rows(&self.active.surfaces);
         }
+        self.stencil_marks_new_frame(f, &mut next.homes);
         self.contents.ledger = next;
     }
 
@@ -1755,10 +2251,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 let frame_no = self.contents.frame_no;
                 let Some(e) = self.active.surfaces.get_mut(&base) else { return };
                 e.touched = frame_no;
+                // What the names `pending` held (and what an earlier carry held) is what `carry_incomplete` stands for (`heldlevels.rs`, `hole_owner`).
+                let carried = refill::heldlevels::carried_names(&e.pending, &e.carried);
                 e.pending.clear();
                 e.deferred.clear();
+                e.carried.clear();
                 if t == Touch::KeepNamed {
                     e.pending.push(name::CARRY_INCOMPLETE.to_string());
+                    e.carried = carried;
                 }
             }
         }
@@ -1768,6 +2268,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// surface that another shape's bytes lie in is not the base of those bytes' image. Cost: once per image made, one
     /// pass over the surfaces.
     pub(super) fn link_overlaps(&mut self, base: u64) {
+        // A new image at a base puts no home of its own (its initial clear or upload is the ledger's stamp only): the last write's key
+        // names the surface, not the image, so the next write of the same extent is no repeat (`alias_write_by`).
+        self.contents.ledger.homes.forget_last();
         if let Some(old) = self.aliases.overlap.remove(&base) {
             for b in old {
                 if let Some(v) = self.aliases.overlap.get_mut(&b) {

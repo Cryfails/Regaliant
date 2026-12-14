@@ -15,13 +15,13 @@
 //!   that depends on one is refused by name: `cover_vs_op:<name>`, `cover_vs_load` (a memory or scalar-memory load),
 //!   `cover_vs_instance` (the instance id), `cover_vs_modifier` (omod, clamp, opsel), `cover_vs_branch` (a branch the walk
 //!   cannot show is not taken, a call or a jump), `cover_vs_export` (a second or a partial position export).
-//!   One memory load is followed, in a strict replay only: a typed buffer fetch (`buffer_load_format_*`, `tbuffer_load_format_*`)
-//!   by the vertex id (plus or minus a constant) through a V# the user data gives (see [`Fetch`]); the bytes are the save's
-//!   ([`FetchMem`]), only where no command wrote them. Any other index form, a scalar load and the D16, TFE and LDS forms stay
+//!   One class of memory loads is followed: a typed buffer fetch (`buffer_load_format_*`, `tbuffer_load_format_*`)
+//!   by the vertex id (plus or minus a constant) through a V# the user data gives (see [`Fetch`]). [`FetchMem`] supplies saved
+//!   bytes or current CPU-owned bytes of a live binding. Other index forms, scalar loads and the D16, TFE and LDS forms stay
 //!   `cover_vs_load`; a data or number format the fetch does not define in the ISA text is `cover_vs_load_format:<format>`.
-//! * [`prove_pixel`] (once per pixel program): every export runs on every live lane. A write of EXEC is allowed only as
-//!   `s_wqm_b64 exec, exec` and the restore of a copy of EXEC (`s_mov_b64 exec, <copy>`, `s_and_b64 exec, exec, <copy>`), the only
-//!   branch is a forward `s_cbranch_execz` (taken only when no lane is live, so it skips nothing a live lane exports) and
+//! * [`prove_pixel`] (once per pixel program): every export runs on every live lane. EXEC can expand to whole quads and
+//!   return to a saved mask. A compare may narrow EXEC only inside [`restored_skip`], where a forward `s_cbranch_execz`
+//!   skips straight to the restore and neither path exports. Elsewhere a forward EXECZ skips nothing a live lane exports.
 //!   `s_endpgm` ends the program. Vulkan leaves an output a shader invocation does not write undefined, so a skipped export is
 //!   not an overwrite. `cover_ps_exec`, `cover_ps_branch`. The draw also needs DB_SHADER_CONTROL.KILL_ENABLE clear: without it
 //!   a valid-mask export drops no colour (`translate/mod.rs`), with it the kill may drop pixels (`cover_ps_kill_enable`).
@@ -36,17 +36,20 @@
 //! rounded to whole pixels: every vertex has `w` 1.0, every operation's result is exactly representable in f32 (the f64 result
 //! equals the f32 one) and the framebuffer coordinates are multiples of 1/16 below 2^20, so no division or snapping error
 //! (`subPixelPrecisionBits` is at least 4) exists. Otherwise a triangle's edges must clear the region by 1 pixel and the rounding
-//! error of the evaluation (tracked per node) and a quad is refused (`cover_quad_inexact`).
+//! error of the evaluation (tracked per node). The convex quad two such triangles make must clear the region the same way (`inexact_quad`: the
+//! four turns of its outline sure and alike, every corner of the region inside every outline edge by the margin, or on an edge that is one exact line: `edge_need`); it is refused
+//! (`cover_quad_inexact`) when the two triangles are not proved to share the endpoints of their diagonal. A refusal of a draw whose position is
+//! fetched from memory writes the vertices it saw in one bounded line (`report_coords`).
 //!
 //! Cost: per program, one pass over its code; per replayed draw of at most six vertices, at most six evaluations of at most
-//! 64 nodes and a few f64 operations (no allocation, no GPU work), plus for each fetch of the position at most one 16 byte read
-//! of the save per vertex (at most four fetches a program). The fetch needs [`Draw::mem`], which only strict replay gives.
+//! 64 nodes and a few f64 operations, with no GPU work. Typed position fetches use [`Draw::mem`] (at most four per vertex).
 
 use super::storeproof::{smem_width, vgprs_written};
 use crate::gpu::native_pass::direct::part::EmitState;
 use ash::vk;
 use rdna::{Enc, Ext, Inst};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// A pixel rectangle: x0, y0, x1, y1 (the far edges are outside), as `reads::Rect`.
 pub type Rect = (i64, i64, i64, i64);
@@ -432,9 +435,8 @@ impl VsPos {
 // The typed buffer fetch
 // ---------------------------------------------------------------------------------------------
 
-/// The memory a typed fetch reads: the bytes the save holds, where no command of the frame wrote them. Only a strict replay has
-/// one ([`SaveBytes`]): a strict replay's, and a live colour draw's with an HTILE partner (ALIAS-07c: the live arena refuses a byte a GPU write is
-/// pending on, and `gpu_written` bytes, so nothing is read back from the device). A draw with no such memory has a fetch that is `cover_vs_load`.
+/// The memory a typed fetch reads. The implementation must establish that these are the bytes used by the same draw.
+/// [`SaveBytes`] rejects bytes that may have been written by the device or a skipped command.
 pub trait FetchMem {
     /// `out.len()` bytes at guest address `addr`, or the refusal (`cover_vs_load`: the save does not hold them as the game had them).
     fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), &'static str>;
@@ -1354,9 +1356,10 @@ fn writes_exec(i: &Inst, name: &str) -> bool {
 /// The scalar registers `i` may write, as (first, count): what a saved copy of EXEC must not be overwritten by.
 fn scalar_dest(i: &Inst, name: &str) -> Option<(u16, u16)> {
     match i.enc {
+        Enc::Sop1 if name == "s_mov_b32" => Some((i.sdst(), 1)),
         Enc::Sop1 | Enc::Sop2 | Enc::Sopk => Some((i.sdst(), 2)),
-        Enc::Smem => Some((i.sdst(), 16)),
-        Enc::Vopc => Some((rdna::OP_VCC_LO, 2)),
+        Enc::Smem => Some((i.sdst(), smem_width(name) as u16)),
+        Enc::Vopc => Some((i.sdwa_sdst().unwrap_or(rdna::OP_VCC_LO), 2)),
         Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p => {
             if name.contains("readlane") || name.contains("readfirstlane") {
                 Some((i.vdst(), 1))
@@ -1380,14 +1383,62 @@ enum ExecIs {
     Quads,
 }
 
+type SavedExec = [Option<ExecIs>; 128];
+
+fn forget_copies(saved: &mut SavedExec, i: &Inst, name: &str) {
+    if let Some((d, n)) = scalar_dest(i, name) {
+        // A pair starting one register below the destination loses its high half.
+        for r in usize::from(d).saturating_sub(1)..(usize::from(d) + usize::from(n)).min(saved.len()) {
+            saved[r] = None;
+        }
+    }
+}
+
+/// After a plain VOPC CMPX (gfx10 writes EXEC only), require EXECZ straight to a full restore.
+/// The fallthrough may destroy old copies but cannot establish a new one on both paths. Consume
+/// only straight-line calculations and reads here, never an export, kill, second branch or EXEC write.
+fn restored_skip(code: &mut std::slice::Iter<'_, Inst>, saved: &mut SavedExec) -> Result<ExecIs, &'static str> {
+    let branch = code.next().ok_or(name::PS_EXEC)?;
+    let target = branch.branch_target().ok_or(name::PS_EXEC)?;
+    if branch.name() != Some("s_cbranch_execz") || target <= branch.pc {
+        return Err(name::PS_EXEC);
+    }
+    // Only ordinary SGPR pairs survive as evidence across this region.
+    saved[usize::from(rdna::OP_VCC_LO)..].fill(None);
+    for i in code {
+        let name = i.base_name().ok_or(name::PS_EXEC)?;
+        if i.pc >= target {
+            let src = i.ssrc0();
+            if i.pc != target || i.enc != Enc::Sop1 || name != "s_mov_b64" || i.sdst() != rdna::OP_EXEC_LO || src >= rdna::OP_VCC_LO || src % 2 != 0 {
+                return Err(name::PS_EXEC);
+            }
+            return saved[usize::from(src)].ok_or(name::PS_EXEC);
+        }
+        let allowed = match i.enc {
+            Enc::Sopp => matches!(name, "s_nop" | "s_waitcnt" | "s_waitcnt_depctr" | "s_clause"),
+            Enc::Sop1 => matches!(name, "s_mov_b32" | "s_mov_b64"),
+            Enc::Smem => name.starts_with("s_load_dword") || name.starts_with("s_buffer_load_dword"),
+            Enc::Mimg => name.starts_with("image_sample") || name.starts_with("image_load"),
+            Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc | Enc::Sop2 | Enc::Sopc => true,
+            _ => false,
+        };
+        if !allowed || writes_exec(i, name) {
+            return Err(name::PS_EXEC);
+        }
+        forget_copies(saved, i, name);
+    }
+    Err(name::PS_EXEC)
+}
+
 /// Whether the pixel program's exports run on every live lane: see the module documentation.
 pub fn prove_pixel(insts: &[Inst]) -> Result<Pixel, &'static str> {
     let mut exec = ExecIs::Live;
     let mut pixel = Pixel::default();
     // The pairs that hold a copy of EXEC, and what it was then.
-    let mut saved: [Option<ExecIs>; 128] = [None; 128];
+    let mut saved: SavedExec = [None; 128];
     let mut ended = false;
-    for i in insts {
+    let mut code = insts.iter();
+    while let Some(i) = code.next() {
         if ended {
             // After the program's end only padding (no instruction a lane could reach).
             if i.enc != Enc::Sopp || i.branch_target().is_some() {
@@ -1396,8 +1447,16 @@ pub fn prove_pixel(insts: &[Inst]) -> Result<Pixel, &'static str> {
             continue;
         }
         let name = i.base_name().ok_or(name::PS_BRANCH)?;
-        if matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_call_b64" | "s_rfe_b64") {
+        if matches!(
+            name,
+            "s_setpc_b64" | "s_swappc_b64" | "s_call_b64" | "s_rfe_b64" | "s_subvector_loop_begin" | "s_subvector_loop_end"
+                | "s_setkill" | "s_sethalt" | "s_sendmsghalt" | "s_trap" | "s_endpgm_saved" | "s_code_end"
+        ) {
             return Err(name::PS_BRANCH);
+        }
+        if matches!(name, "s_movreld_b32" | "s_movreld_b64" | "s_movrelsd_2_b32") {
+            // M0 can redirect the destination over EXEC or a saved pair.
+            return Err(name::PS_EXEC);
         }
         if let Some(t) = i.branch_target() {
             // A forward branch taken only when no lane is live skips nothing a live lane exports.
@@ -1414,6 +1473,7 @@ pub fn prove_pixel(insts: &[Inst]) -> Result<Pixel, &'static str> {
             let (d, s0, s1) = (i.sdst(), i.ssrc0(), i.ssrc1());
             let copy = |r: u16| if r < 126 && r % 2 == 0 { saved[usize::from(r)] } else { None };
             match (i.enc, name) {
+                (Enc::Vopc, n) if i.ext == Ext::None && n.starts_with("v_cmpx_") => exec = restored_skip(&mut code, &mut saved)?,
                 (Enc::Sop1, "s_wqm_b64") if d == rdna::OP_EXEC_LO && s0 == rdna::OP_EXEC_LO => exec = ExecIs::Quads,
                 (Enc::Sop1, "s_mov_b64") if d == rdna::OP_EXEC_LO && copy(s0).is_some() => exec = copy(s0).unwrap_or(exec),
                 (Enc::Sop2, "s_and_b64") if d == rdna::OP_EXEC_LO && (s0 == rdna::OP_EXEC_LO && copy(s1).is_some() || s1 == rdna::OP_EXEC_LO && copy(s0).is_some()) => {
@@ -1429,16 +1489,11 @@ pub fn prove_pixel(insts: &[Inst]) -> Result<Pixel, &'static str> {
         }
         pixel.export(i);
         // A copy of EXEC into a scalar pair.
-        if i.enc == Enc::Sop1 && name == "s_mov_b64" && s0_is_exec(i) && i.sdst() < 126 && i.sdst() % 2 == 0 {
+        if i.enc == Enc::Sop1 && name == "s_mov_b64" && s0_is_exec(i) && i.sdst() <= rdna::OP_VCC_LO && i.sdst() % 2 == 0 {
             saved[usize::from(i.sdst())] = Some(exec);
             continue;
         }
-        // Any other write over a saved copy ends it.
-        if let Some((d, n)) = scalar_dest(i, name) {
-            for r in usize::from(d).saturating_sub(1)..(usize::from(d) + usize::from(n)).min(128) {
-                saved[r] = None;
-            }
-        }
+        forget_copies(&mut saved, i, name);
     }
     if !ended {
         return Err(name::PS_BRANCH);
@@ -1499,17 +1554,19 @@ impl Raster {
     }
 }
 
-/// What `must_rect` is asked about: one draw, replayed.
+/// What `must_rect` is asked about: one draw.
 pub struct Draw<'a> {
     pub vs: &'a VsPos,
     /// The vertex stage's user data words (`stagedecode::vertex_user`).
     pub user: &'a [u32],
+    /// The initial Vulkan VertexIndex for an automatic draw.
+    pub first_vertex: u32,
     pub vertices: u32,
     pub instances: u32,
     pub raster: &'a Raster,
     /// DB_SHADER_CONTROL.KILL_ENABLE (bit 6).
     pub kill_enable: bool,
-    /// The memory a typed fetch of the position reads (a strict replay's [`SaveBytes`]); None: a fetch is `cover_vs_load`.
+    /// The memory a typed position fetch reads. None yields `cover_vs_load`.
     pub mem: Option<&'a dyn FetchMem>,
 }
 
@@ -1528,13 +1585,32 @@ fn region(r: &Raster) -> Option<Rect> {
     (out.0 < out.2 && out.1 < out.3).then_some(out)
 }
 
+/// Every pixel a draw can touch whatever its geometry: the scissor, the render area and the viewport's rectangle (Vulkan clips to the
+/// clip volume, w being 1 where this is used), each partly covered pixel counted. `region` is the same rectangle shrunk to whole pixels.
+fn clip_reach(r: &Raster) -> Rect {
+    let [vx, vy, vw, vh] = r.viewport.map(f64::from);
+    let (x0, x1) = (vx.min(vx + vw), vx.max(vx + vw));
+    let (y0, y1) = (vy.min(vy + vh), vy.max(vy + vh));
+    (
+        r.scissor.0.max(x0.floor() as i64).max(0),
+        r.scissor.1.max(y0.floor() as i64).max(0),
+        r.scissor.2.min(x1.ceil() as i64).min(i64::from(r.target.0)),
+        r.scissor.3.min(y1.ceil() as i64).min(i64::from(r.target.1)),
+    )
+}
+
 #[derive(Clone, Copy)]
 struct Fb {
     x: f64,
     y: f64,
     /// A bound of how far the card's framebuffer coordinates may be from these (0 when exact).
     err: f64,
+    /// The same bound for x and for y alone: 0 for an axis that is exact (every step exact, on the 1/16 grid below 2^20).
+    axes: [f64; 2],
     exact: bool,
+    /// The bits of the vertex's x and y when the card's values for them are exactly these (no error bound): two invocations that
+    /// have the same bits here compute the same position, so they are the same corner of a shared edge.
+    same: Option<[u32; 2]>,
 }
 
 /// One axis of the viewport transform, Vulkan: `(size / 2) * ndc + (origin + size / 2)`. The value, its error bound and whether
@@ -1565,8 +1641,36 @@ fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {
     ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt()
 }
 
-/// The rectangle of pixels the draw is proved to cover, or the name of why it is not.
+/// The rectangle of pixels the draw is proved to cover, or the name of why it is not. A refusal of a draw whose position is fetched
+/// from memory leaves the vertices the proof saw in one bounded line (`report_coords`).
 pub fn must_rect(d: &Draw<'_>) -> Result<Rect, &'static str> {
+    must_rect_reach(d).map(|(rect, _)| rect)
+}
+
+/// `must_rect`, and whether the draw can cover no sample outside the rectangle (then the rectangle is exactly the pixels it writes).
+/// Proved for the axis-aligned rectangle of two triangles only, for a caller whose samples lie strictly inside their pixels
+/// (`draw.rs::overwrite_samples_interior`): a pixel whose square misses the rectangle's interior has no covered sample, and a
+/// covered pixel is inside the scissor and the render area (the viewport only removes more). Any other shape answers false.
+pub fn must_rect_reach(d: &Draw<'_>) -> Result<(Rect, bool), &'static str> {
+    let (mut rows, mut seen, mut reach) = ([NO_ROW; 6], 0usize, None);
+    let proved = prove_rect_reach(d, &mut rows, &mut seen, &mut reach);
+    if let Err(why) = proved
+        && d.mem.is_some()
+        && seen > 0
+        && matches!(why, name::W | name::CLIP_Z | name::INEXACT | name::QUAD_INEXACT | name::SHAPE | name::CULL)
+    {
+        report_coords(why, d, &rows[..seen]);
+    }
+    proved.map(|rect| (rect, reach.is_some_and(|b: Rect| rect.0 <= b.0 && rect.1 <= b.1 && b.2 <= rect.2 && b.3 <= rect.3)))
+}
+
+#[cfg(test)]
+fn prove_rect(d: &Draw<'_>, rows: &mut [Row; 6], seen: &mut usize) -> Result<Rect, &'static str> {
+    prove_rect_reach(d, rows, seen, &mut None)
+}
+
+/// `prove_rect`, with `reach` set to a bound of every pixel the draw can cover where its shape gives one.
+fn prove_rect_reach(d: &Draw<'_>, rows: &mut [Row; 6], seen: &mut usize, reach: &mut Option<Rect>) -> Result<Rect, &'static str> {
     let r = d.raster;
     if d.kill_enable {
         return Err(name::PS_KILL);
@@ -1596,9 +1700,12 @@ pub fn must_rect(d: &Draw<'_>) -> Result<Rect, &'static str> {
     // The vertices: w is 1, z is inside the clip volume (so nothing is clipped), x and y are framebuffer coordinates.
     let [vx, vy, vw, vh] = r.viewport.map(f64::from);
     let (z_lo, z_hi) = if r.negative_one { (-1.0, 1.0) } else { (0.0, 1.0) };
-    let mut fb = [Fb { x: 0.0, y: 0.0, err: 0.0, exact: true }; 6];
+    let mut fb = [Fb { x: 0.0, y: 0.0, err: 0.0, axes: [0.0; 2], exact: true, same: None }; 6];
     for v in 0..d.vertices {
-        let p = d.vs.eval_with(v, d.user, d.mem)?;
+        let vid = d.first_vertex.wrapping_add(v);
+        let p = d.vs.eval_with(vid, d.user, d.mem)?;
+        rows[v as usize] = Row { vid, ndc: p.map(|c| c.bits), err: [p[0].err, p[1].err], fb: [f64::NAN; 3] };
+        *seen = v as usize + 1;
         if p[3].bits != 0x3F80_0000 || p[3].err != 0.0 {
             return Err(name::W);
         }
@@ -1610,7 +1717,8 @@ pub fn must_rect(d: &Draw<'_>) -> Result<Rect, &'static str> {
         fl(p[1])?;
         let (x, ex, xe) = axis(vx, vw, p[0]);
         let (y, ey, ye) = axis(vy, vh, p[1]);
-        fb[v as usize] = Fb { x, y, err: mix(ex, ey), exact: xe && ye };
+        fb[v as usize] = Fb { x, y, err: mix(ex, ey), axes: [ex, ey], exact: xe && ye, same: (p[0].err == 0.0 && p[1].err == 0.0).then_some([p[0].bits, p[1].bits]) };
+        rows[v as usize].fb = [x, y, mix(ex, ey)];
     }
     let n = d.vertices as usize;
     let exact = fb[..n].iter().all(|f| f.exact);
@@ -1664,11 +1772,20 @@ pub fn must_rect(d: &Draw<'_>) -> Result<Rect, &'static str> {
         }
         return Ok(region);
     }
-    // Two triangles: an exact axis-aligned rectangle split on a diagonal.
-    if !exact {
-        return Err(name::QUAD_INEXACT);
+    let centered = !exact && r.samples == vk::SampleCountFlags::TYPE_1 && centered_edges(&fb[..n]);
+    if !exact && !centered {
+        // The quad holds every corner of the region, so the draw covers the region whole; nothing the card rasterizes lies outside the
+        // scissor, the target or the clip volume (the viewport), whatever the vertex error is: those bound the reach, not the corners.
+        return inexact_quad(&fb[..n], [tris[0], tris[1]], eps, &corners).map(|()| {
+            *reach = Some(clip_reach(r));
+            region
+        });
     }
-    let pt = |k: usize| (fb[k].x, fb[k].y);
+    // Two triangles: an axis-aligned rectangle split on a diagonal.
+    let pt = |k: usize| {
+        let p = fb[k];
+        if centered { (p.x.round(), p.y.round()) } else { (p.x, p.y) }
+    };
     let mut distinct: Vec<(f64, f64)> = Vec::with_capacity(4);
     for t in &tris {
         for &k in t {
@@ -1689,7 +1806,153 @@ pub fn must_rect(d: &Draw<'_>) -> Result<Rect, &'static str> {
         return Err(name::SHAPE);
     }
     let out = (region.0.max(minx.ceil() as i64), region.1.max(miny.ceil() as i64), region.2.min(maxx.floor() as i64), region.3.min(maxy.floor() as i64));
+    // Every pixel the rectangle can reach: a covered (interior) sample is inside the rectangle, the scissor and the render area.
+    let s = r.scissor;
+    *reach = Some((s.0.max(0).max(minx.floor() as i64), s.1.max(0).max(miny.floor() as i64),
+        s.2.min(i64::from(r.target.0)).min(maxx.ceil() as i64), s.3.min(i64::from(r.target.1)).min(maxy.ceil() as i64)));
     if out.0 < out.2 && out.1 < out.3 { Ok(out) } else { Err(name::SHAPE) }
+}
+
+/// What `turn * cross(p, q, o)` must reach for the region corner `o` to be inside the outline edge from `a` to `b`. An end's `axes` bound is 0 on
+/// an exact axis (the card's value is this value). An edge whose ends have the same exact x (or the same exact y) is that line on the card whatever
+/// the other axis does, so the closed corner is inside as for the exact rectangle (0), provided the other axis' length exceeds its bound (its
+/// direction cannot flip). With a bound on every axis of both ends the margin is the triangle's. Otherwise it is 1 pixel and the bound of the cross
+/// product's change when each end moves by its own per-axis bound: with d = q - p, b = o - p and E the sums of both ends' bounds, at most
+/// |dx| ey_a + Ex |by| + Ex ey_a + |dy| ex_a + Ey |bx| + Ey ex_a (the expansion of (d + u)(b_y - w_a) - (d_y + w)(b_x - u_a), all terms kept).
+fn edge_need(a: &Fb, b: &Fb, o: (f64, f64), eps: f64) -> f64 {
+    let (p, q) = ((a.x, a.y), (b.x, b.y));
+    let (d, r) = ((q.0 - p.0, q.1 - p.1), (o.0 - p.0, o.1 - p.1));
+    let (sx, sy) = (a.axes[0] + b.axes[0], a.axes[1] + b.axes[1]);
+    if (d.0 == 0.0 && sx == 0.0 && d.1.abs() > sy) || (d.1 == 0.0 && sy == 0.0 && d.0.abs() > sx) {
+        return 0.0;
+    }
+    let len = dist(p, q);
+    if a.axes.iter().chain(&b.axes).all(|&e| e > 0.0) {
+        return len + eps * (2.0 * dist(p, o) + len) + 2.0 * eps * eps;
+    }
+    len + d.0.abs() * a.axes[1] + sx * r.1.abs() + sx * a.axes[1] + d.1.abs() * a.axes[0] + sy * r.0.abs() + sy * a.axes[0]
+}
+
+/// The standard one-sample position is the pixel center. Its validated
+/// raster state cannot have a custom pattern. For axis-aligned rectangles
+/// the viewport may land a few ulps either side of an integer. Accept an
+/// endpoint only in that integer's inner half of a 1/16 subpixel step and
+/// only if the full error interval stays well inside a half pixel. Every
+/// sample is then on the same side as for the integer rectangle. Never
+/// coalesce distinct NDC endpoints, even one ulp apart, on a shared edge.
+/// The caller still proves facing, all four corners and the true diagonal.
+fn centered_edges(fb: &[Fb]) -> bool {
+    for (i, p) in fb.iter().enumerate() {
+        let Some(bits) = p.same else { return false };
+        for (axis, x) in [p.x, p.y].into_iter().enumerate() {
+            let d = (x - x.round()).abs();
+            if !x.is_finite() || x.abs() >= 1_048_576.0 || d >= 1.0 / 32.0 || d + p.axes[axis] >= 0.25 {
+                return false;
+            }
+            for q in &fb[..i] {
+                if [q.x, q.y][axis].round() == x.round() && q.same.map(|v| v[axis]) != Some(bits[axis]) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether the convex quad of two triangles (`t`, indices of `fb`) holds the four corners of the region, with the margin of the single
+/// triangle (1 pixel and the displacement `eps` every vertex may have). The triangles make one quad only when they share the two
+/// endpoints of a diagonal: a vertex both have (one invocation), or two invocations whose x and y the card computes exactly and with the
+/// same bits (`Fb::same`); then the card gives both triangles the same snapped endpoints, and Vulkan (Basic Polygon Rasterization) covers
+/// each sample on the diagonal exactly once. The outline is the other corner of the first triangle, a diagonal end, the other corner of
+/// the second, the other diagonal end. A convex outline has every turn the same way, and each turn must be sure under `eps` (the
+/// refusal of a triangle's own area): the other corners lie on opposite sides of the diagonal and the union of the triangles is the quad.
+/// A convex quad holds the region when its corners are inside every outline edge, each by `edge_need` (as for a triangle, or nothing on a line of one exact axis). `cover_quad_inexact`:
+/// the triangles are about the same edge but not proved identical; `cover_shape`: no quad, or the region is not inside it.
+fn inexact_quad(fb: &[Fb], t: [[usize; 3]; 2], eps: f64, corners: &[(f64, f64); 4]) -> Result<(), &'static str> {
+    let pt = |k: usize| (fb[k].x, fb[k].y);
+    let same = |a: usize, b: usize| a == b || (fb[a].same.is_some() && fb[a].same == fb[b].same);
+    let near = |a: usize, b: usize| a == b || dist(pt(a), pt(b)) <= 2.0 * eps;
+    let shared: Vec<usize> = t[0].iter().copied().filter(|&a| t[1].iter().any(|&b| same(a, b))).collect();
+    let rest: Vec<usize> = t[1].iter().copied().filter(|&b| !shared.iter().any(|&a| same(a, b))).collect();
+    if shared.len() != 2 || rest.len() != 1 {
+        let close = t[0].iter().filter(|&&a| t[1].iter().any(|&b| near(a, b))).count();
+        return Err(if close >= 2 { name::QUAD_INEXACT } else { name::SHAPE });
+    }
+    let other = t[0].iter().copied().find(|k| !shared.contains(k)).ok_or(name::SHAPE)?;
+    let outline = [other, shared[0], rest[0], shared[1]];
+    let mut turn = 0.0f64;
+    for i in 0..4 {
+        let [a, b, c] = [0, 1, 2].map(|j| pt(outline[(i + j) % 4]));
+        let cr = cross(a, b, c);
+        if cr.abs() <= eps * (2.0 * dist(a, c) + dist(a, b)) + 2.0 * eps * eps || (turn != 0.0 && turn != cr.signum()) {
+            return Err(name::SHAPE);
+        }
+        turn = cr.signum();
+    }
+    for i in 0..4 {
+        let (p, q) = (pt(outline[i]), pt(outline[(i + 1) % 4]));
+        let (a, b) = (&fb[outline[i]], &fb[outline[(i + 1) % 4]]);
+        for &o in corners {
+            if turn * cross(p, q, o) < edge_need(a, b, o, eps) {
+                return Err(name::SHAPE);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One vertex as the proof saw it, for the line a refusal leaves ([`coords_line`]).
+#[derive(Clone, Copy)]
+struct Row {
+    vid: u32,
+    /// The bits of x, y, z and w as the evaluation gave them.
+    ndc: [u32; 4],
+    /// The error bounds of x and y.
+    err: [f64; 2],
+    /// The framebuffer x, y and their bound (NaN until the viewport transform ran).
+    fb: [f64; 3],
+}
+
+const NO_ROW: Row = Row { vid: 0, ndc: [0; 4], err: [0.0; 2], fb: [f64::NAN; 3] };
+
+/// The most coordinate lines a process writes; a draw whose vertices repeat the last line's is not written again.
+const COORD_LINES: usize = 24;
+static COORDS_SEEN: AtomicUsize = AtomicUsize::new(0);
+static COORDS_LAST: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the line with `key` is written: not a repeat of the last one and within `limit`.
+fn admit(count: &AtomicUsize, last: &AtomicU64, key: u64, limit: usize) -> bool {
+    last.swap(key, Relaxed) != key && count.fetch_add(1, Relaxed) < limit
+}
+
+fn coords_key(why: &str, d: &Draw<'_>, rows: &[Row]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    why.hash(&mut h);
+    (d.first_vertex, d.vertices, d.raster.viewport.map(f32::to_bits), d.raster.scissor, d.raster.target).hash(&mut h);
+    for r in rows {
+        (r.vid, r.ndc).hash(&mut h);
+    }
+    h.finish() | 1
+}
+
+/// The refusal, the draw's shape and, for each of at most six vertices, the position the shader gave and the framebuffer position and
+/// error bound the proof made of it.
+fn coords_line(why: &str, d: &Draw<'_>, rows: &[Row]) -> String {
+    use std::fmt::Write;
+    let r = d.raster;
+    let mut s = format!("why={why} topology={:?} first_vertex={} vertices={} viewport={:?} scissor={:?} target={:?}", r.topology, d.first_vertex, d.vertices, r.viewport, r.scissor, r.target);
+    for (k, v) in rows.iter().enumerate() {
+        let [x, y, z, w] = v.ndc.map(f32::from_bits);
+        let _ = write!(s, " v{k}[id={} ndc=({x:?},{y:?},{z:?},{w:?}) bits=({:08x},{:08x}) err=({:e},{:e}) fb=({:?},{:?}) fb_err={:?}]", v.vid, v.ndc[0], v.ndc[1], v.err[0], v.err[1], v.fb[0], v.fb[1], v.fb[2]);
+    }
+    s
+}
+
+fn report_coords(why: &'static str, d: &Draw<'_>, rows: &[Row]) {
+    if COORDS_SEEN.load(Relaxed) < COORD_LINES && admit(&COORDS_SEEN, &COORDS_LAST, coords_key(why, d, rows), COORD_LINES) {
+        crate::info!("NFRAME LIVE cover_coords {}", coords_line(why, d, rows));
+    }
 }
 
 #[cfg(test)]

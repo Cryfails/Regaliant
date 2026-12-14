@@ -211,6 +211,17 @@ pub fn primitive(prim: u32) -> Result<Prim, &'static str> {
     }
 }
 
+/// `primitive` for a draw of the tessellation set (`vgt::StageSet::Tess`): type 9 `DI_PT_PATCH` is Vulkan's `PATCH_LIST` there (the patch size is
+/// `VGT_LS_HS_CONFIG.HS_NUM_INPUT_CP`, which the engine's generated vertex stage turns into one control point per patch: `tess_form`), and every other
+/// type is what `primitive` says, so a patch type stays refused (`primitive_unsupported:patch`) in every other stage set and a tessellation
+/// draw of any other type is refused by `vgt::tess_gate` first. Cost: one compare.
+pub fn primitive_in(tess: bool, prim: u32) -> Result<Prim, &'static str> {
+    if tess && prim == 9 {
+        return Ok(Prim::Topology(vk::PrimitiveTopology::PATCH_LIST));
+    }
+    primitive(prim)
+}
+
 /// Primitive restart: GE_MULTI_PRIM_IB_RESET_EN.RESET_EN (bit 0) on an indexed draw (a draw that is not indexed has no index to compare).
 /// Vulkan's restart applies to the strip and fan topologies, and to the list topologies with `primitiveTopologyListRestart`
 /// (VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT: "list type primitives ... can use the primitive restart index value in index
@@ -1720,7 +1731,7 @@ pub enum Kind {
     /// PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES (a one-sample draw never reads them; a multisampled draw's are `msaa::decide`'s, each a value or a named
     /// refusal, and the draw's sample locations, centroid priorities and AA_CONFIG fields are there decided), the conservative rasterization parameters
     /// behind OVER_RAST_ENABLE and UNDER_RAST_ENABLE, the stereo state behind GE_STEREO_CNTL (`vgt_state_unproven`: PA_STEREO_CNTL's five fields), the geometry stage's cut flag (PA_CL_VS_OUT_CNTL.USE_VTX_GS_CUT_FLAG) behind the refused GS_EN, the shading rate combiners behind
-    /// the vertex shading rate output.
+    /// the vertex shading rate output, the HTILE rate combiner behind `targets.rs`'s own rule (`draw_fields_into`: reserved values, the HTILE rate).
     Gated,
     /// The field must hold this value (an enable or mode field of a hardware function Vulkan has no state for is 0, by the
     /// register database's field name; RADV's value for the others): any other value is refused by name.
@@ -1946,7 +1957,9 @@ pub static FIELDS: &[Field] = &[
     // PA_CL_VRS_CNTL
     f!(Kind::Is(0), Need::Always, "ctx-0640", "PA_CL_VRS_CNTL.VERTEX_RATE_COMBINER_MODE", 0x28848, 1, 0x0, 0, 3),
     f!(Kind::Is(0), Need::Always, "ctx-0641", "PA_CL_VRS_CNTL.PRIMITIVE_RATE_COMBINER_MODE", 0x28848, 1, 0x0, 3, 3),
-    f!(Kind::Is(0), Need::Always, "ctx-0642", "PA_CL_VRS_CNTL.HTILE_RATE_COMBINER_MODE", 0x28848, 1, 0x0, 6, 3),
+    // Read by `targets.rs` (`draw_fields_into`, covdbz3): 0 to 4 are named by Mesa, 5 to 7 are `vrs_htile_combiner_reserved`; with an HTILE rate present
+    // a value above 0 is `vrs_unsupported`; with none the draw's rate is the one it has.
+    f!(Kind::Gated, Need::Always, "ctx-0642", "PA_CL_VRS_CNTL.HTILE_RATE_COMBINER_MODE", 0x28848, 1, 0x0, 6, 3),
     f!(Kind::Is(0), Need::Always, "ctx-0643", "PA_CL_VRS_CNTL.SAMPLE_ITER_COMBINER_MODE", 0x28848, 1, 0x0, 9, 3),
     f!(Kind::Is(0), Need::Always, "ctx-0644", "PA_CL_VRS_CNTL.EXPOSE_VRS_PIXELS_MASK", 0x28848, 1, 0x0, 13, 1),
     f!(Kind::Free, Need::Always, "ctx-0645", "PA_CL_VRS_CNTL.CMASK_RATE_HINT_FORCE_ZERO", 0x28848, 1, 0x0, 14, 1),
@@ -2417,6 +2430,18 @@ mod tests {
             assert_eq!(primitive(p), Err(n), "type {p}");
         }
     }
+    #[test]
+    fn patch_primitive_is_taken_only_in_the_tess_set() {
+        use vk::PrimitiveTopology as P;
+        assert_eq!(primitive_in(true, 9), Ok(Prim::Topology(P::PATCH_LIST)));
+        // Every other set keeps the refusal, and every other type is `primitive`'s answer in both.
+        assert_eq!(primitive_in(false, 9), Err(refusal::PRIMITIVE_PATCH));
+        for p in (0..70).filter(|&p| p != 9) {
+            assert_eq!(primitive_in(true, p), primitive(p), "type {p}");
+            assert_eq!(primitive_in(false, p), primitive(p), "type {p}");
+        }
+    }
+
     #[test]
     fn restart_mode_is_the_compare_of_the_reset_word_at_each_index_width() {
         // Mesa radv_emit_primitive_restart: with MATCH_ALL_BITS clear only the index type's bytes are compared, set all 32 bits are.

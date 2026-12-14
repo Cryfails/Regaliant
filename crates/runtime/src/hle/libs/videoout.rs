@@ -557,7 +557,9 @@ pub fn commit_flip(ticket: u64) {
             p.pending[k].ready = true;
             note_ready(p);
             if crate::gpu::flightrec::on() {
-                crate::gpu::flightrec::flip_ready(p.count as u64 + k as u64 + 1, crate::gpu::cp::after_batch());
+                // (The old command processor's batch number: a native frame has none, so the mark carries 0.)
+                let batch = if old_core_hooks() { crate::gpu::cp::after_batch() } else { 0 };
+                crate::gpu::flightrec::flip_ready(p.count as u64 + k as u64 + 1, batch);
             }
             FLIP_READY.wake();
         }

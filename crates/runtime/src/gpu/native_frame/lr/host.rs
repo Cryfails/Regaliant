@@ -15,16 +15,104 @@
 
 use crate::gpu::native_frame::compute::GuestRange;
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LiveHost, Words};
-use crate::gpu::native_frame::file_host::{Meta, Save, flip_info};
-use crate::gpu::native_frame::issue::arena::{RangeSet, block_kind, first_at_or_above, gpu_hole_bases_of, non_resident_of, non_resident_spans_of, save_hole_besides_of, save_hole_of};
+use crate::gpu::native_frame::file_host::{BLOCK_BYTES, Meta, Save, flip_info};
+use crate::gpu::native_frame::issue::arena::{CARRY_PAGE_GPU_WRITTEN, RangeSet, block_kind, first_at_or_above, gpu_hole_bases_of, non_resident_of, non_resident_spans_of, save_hole_besides_of, save_hole_of};
 use parking_lot::{Mutex, RwLock};
-use std::collections::BTreeSet;
+use crate::gpu::native_frame::savefmt::CpuVer;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+/// An opt-in saved-frame observer. Collect the existing decisions in memory and
+/// emit them off the frame clock. No additional guest reads or writer decisions.
+pub(in crate::gpu::native_frame) mod command_probe {
+    use super::{AtomicBool, Mutex, Ordering};
+    use crate::gpu::native_frame::{compute::At, issue::seam::LiveRead};
+
+    const LIMIT: usize = 4096;
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static TRACE: Mutex<Trace> = Mutex::new(Trace { rows: Vec::new(), dropped: 0 });
+
+    struct Trace {
+        rows: Vec<Row>,
+        dropped: usize,
+    }
+
+    pub(in crate::gpu::native_frame) struct Dispatch {
+        pub at: At,
+        pub program: Option<u64>,
+        pub outcome: &'static str,
+        pub reason: &'static str,
+        pub hole: Option<(&'static str, u64)>,
+        pub read: Option<LiveRead>,
+        pub unknown: Option<u64>,
+        pub writer: Option<(u32, u64, u64, &'static str)>,
+    }
+
+    enum Row {
+        Dispatch(Dispatch),
+        Header { at: At, word: u32, fetched: bool },
+    }
+
+    #[inline]
+    pub(in crate::gpu::native_frame) fn active() -> bool {
+        ACTIVE.load(Ordering::Relaxed)
+    }
+
+    pub(in crate::gpu::native_frame) fn begin(frame: usize) {
+        if std::env::var("DS_LR_COMMAND_PROBE").ok().and_then(|s| s.parse::<usize>().ok()) == Some(frame) {
+            TRACE.lock().rows.reserve_exact(LIMIT);
+            ACTIVE.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn push(row: Row) {
+        let mut trace = TRACE.lock();
+        if trace.rows.len() < LIMIT {
+            trace.rows.push(row);
+        } else {
+            trace.dropped += 1;
+        }
+    }
+
+    pub(in crate::gpu::native_frame) fn dispatch(row: Dispatch) {
+        push(Row::Dispatch(row));
+    }
+
+    pub(in crate::gpu::native_frame) fn bad_header(at: At, word: u32, fetched: bool) {
+        if active() {
+            push(Row::Header { at, word, fetched });
+        }
+    }
+
+    pub(in crate::gpu::native_frame) fn finish(frame: usize) {
+        if !ACTIVE.swap(false, Ordering::Relaxed) { return }
+        let mut trace = TRACE.lock();
+        let count = trace.rows.len();
+        for row in trace.rows.drain(..) {
+            match row {
+                Row::Header { at, word, fetched } => {
+                    crate::info!("LR COMMAND HEADER frame={frame} q={} sub={} seq={} pc={:#x} word={word:08x} fetched={fetched}",
+                        at.queue, at.submit, at.seq, at.packet);
+                }
+                Row::Dispatch(d) => {
+                    let at = d.at;
+                    crate::info!("LR COMMAND DISPATCH frame={frame} q={} sub={} seq={} pc={:#x} program={:016x} outcome={} reason={} hole={:?} read={:?} unknown={:?} writer={:?}",
+                        at.queue, at.submit, at.seq, at.packet, d.program.unwrap_or(0), d.outcome,
+                        d.reason, d.hole, d.read, d.unknown, d.writer);
+                }
+            }
+        }
+        crate::info!("LR COMMAND END frame={frame} rows={count} dropped={}", trace.dropped);
+        trace.dropped = 0;
+    }
+}
+
 /// The page the engine's writes are told in and the carry names (the save's `cpuw` page).
 const PAGE: u64 = 4096;
+const REWRITE: &str = "cpu_rewrote_between_reads";
 
 /// A hole name as a `&'static str`: each distinct name is kept once for the life of the process (the names are the save's hole kinds and the
 /// carry's, a handful, never one per hole).
@@ -46,9 +134,8 @@ pub(crate) struct SaveFacts {
     holes: Vec<(String, u64)>,
     /// The sorted, distinct bases of the holes that name GPU-image memory.
     gpu_bases: Vec<u64>,
-    /// The surface-kind holes (not a 64 KiB block kind) as (base, index into `holes`), stable-sorted by base: the first in the save's
-    /// order at a base is the first of its run.
-    surfaces: Vec<(u64, usize)>,
+    /// All holes as (reported address, original index), stable-sorted by address.
+    by_address: Vec<(u64, usize)>,
     /// The non-resident spans, sorted by start.
     nonres: Vec<(u64, u64)>,
 }
@@ -57,9 +144,9 @@ impl SaveFacts {
     pub fn new(holes: Vec<(String, u64)>, mut nonres: Vec<(u64, u64)>) -> SaveFacts {
         nonres.sort_unstable();
         let gpu_bases = gpu_hole_bases_of(&holes);
-        let mut surfaces: Vec<(u64, usize)> = holes.iter().enumerate().filter(|(_, (n, _))| !block_kind(n)).map(|(i, (_, a))| (*a, i)).collect();
-        surfaces.sort_by_key(|s| s.0);
-        SaveFacts { holes, gpu_bases, surfaces, nonres }
+        let mut by_address: Vec<(u64, usize)> = holes.iter().enumerate().map(|(i, (_, a))| (*a, i)).collect();
+        by_address.sort_by_key(|s| s.0);
+        SaveFacts { holes, gpu_bases, by_address, nonres }
     }
 
     /// Frame `frame` of the save's meta.
@@ -69,17 +156,43 @@ impl SaveFacts {
     }
 
     // (The names come back as `&'static str` (`intern`): the host swaps its facts between frames under a lock, so an answer cannot borrow from them.)
+    // Every hole covers at most the aligned block containing its reported address. Search only blocks
+    // meeting r, then use the arena's exact test. The earliest index wins, even across multiple blocks.
+    fn first_hole(&self, r: GuestRange, except: Option<&str>) -> Option<&'static str> {
+        let mask = BLOCK_BYTES - 1;
+        let first = self.by_address.partition_point(|s| s.0 < (r.base & !mask));
+        let last = r.base.saturating_add(r.len).saturating_sub(1) | mask;
+        let mut best = self.holes.len();
+        for &(addr, i) in &self.by_address[first..] {
+            if addr > last || best == 0 {
+                break;
+            }
+            if i < best {
+                let one = std::slice::from_ref(&self.holes[i]);
+                let hit = match except {
+                    Some(kind) => save_hole_besides_of(one, r, kind),
+                    None => save_hole_of(one, r),
+                };
+                if hit.is_some() {
+                    best = i;
+                }
+            }
+        }
+        self.holes.get(best).map(|(name, _)| intern(name))
+    }
+
     pub fn save_hole(&self, r: GuestRange) -> Option<&'static str> {
-        save_hole_of(&self.holes, r).map(intern)
+        self.first_hole(r, None)
     }
 
     pub fn save_hole_at(&self, base: u64) -> Option<&'static str> {
-        let first = self.surfaces.partition_point(|s| s.0 < base);
-        self.surfaces.get(first).filter(|s| s.0 == base).map(|s| intern(self.holes[s.1].0.as_str()))
+        let first = self.by_address.partition_point(|s| s.0 < base);
+        self.by_address[first..].iter().take_while(|s| s.0 == base)
+            .map(|s| self.holes[s.1].0.as_str()).find(|name| !block_kind(name)).map(intern)
     }
 
     pub fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&'static str> {
-        save_hole_besides_of(&self.holes, r, kind).map(intern)
+        self.first_hole(r, Some(kind))
     }
 
     pub fn gpu_image_from(&self, base: u64) -> Option<u64> {
@@ -102,6 +215,80 @@ struct Current {
     facts: SaveFacts,
 }
 
+// Enabled for saved replay only. Remember recent refusals on the thread that made the
+// reads, then print them beside its unknown-write report rather than logging in every read.
+const PROBE_READS: usize = 8;
+const PROBE_REPORTS: usize = 4;
+const PROBE_PAGES: usize = 256;
+const WORD_PROBES: usize = 16;
+const WORD_SAMPLES: u64 = 4;
+
+struct WordProbe {
+    frame: usize,
+    addr: u64,
+    proofs: AtomicU64,
+    reads: AtomicU64,
+}
+
+fn word_probes(spec: &str) -> Option<Vec<WordProbe>> {
+    let mut probes = Vec::new();
+    for item in spec.split(',') {
+        if probes.len() == WORD_PROBES {
+            return None;
+        }
+        let (frame, addr) = item.split_once(':')?;
+        let frame = frame.parse().ok()?;
+        let addr = u64::from_str_radix(addr.trim_start_matches("0x"), 16).ok()?;
+        if addr.checked_add(4).is_none() {
+            return None;
+        }
+        probes.push(WordProbe { frame, addr, proofs: AtomicU64::new(0), reads: AtomicU64::new(0) });
+    }
+    probes.sort_unstable_by_key(|p| (p.addr, p.frame));
+    probes.dedup_by_key(|p| (p.addr, p.frame));
+    Some(probes)
+}
+
+#[derive(Clone, Copy)]
+struct CarryRead {
+    host: usize,
+    frame: usize,
+    range: GuestRange,
+    via: &'static str,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VersionRead {
+    host: usize,
+    frame: usize,
+    sub: usize,
+    base: u64,
+    len: u64,
+    reason: &'static str,
+    through: Option<u32>,
+    witness: Option<(u64, u64)>,
+}
+
+thread_local! {
+    static VERSION_READS: RefCell<[Option<VersionRead>; PROBE_READS]> = const { RefCell::new([None; PROBE_READS]) };
+    static CARRY_READ: Cell<Option<CarryRead>> = const { Cell::new(None) };
+}
+
+#[derive(Default)]
+struct VersionProbe {
+    unavailable: Option<&'static str>,
+    rejected: BTreeMap<u64, (&'static str, Option<(u64, u64)>)>,
+    reports: usize,
+}
+
+impl VersionProbe {
+    fn reject(&mut self, page: u64, why: &'static str, witness: Option<(u64, u64)>) {
+        if self.rejected.len() < PROBE_PAGES {
+            self.rejected.entry(page).or_insert((why, witness));
+        }
+    }
+}
+
 /// What the engine told the host its work wrote (`Host::device_wrote`), kept while recording is on.
 #[derive(Default)]
 struct Noted {
@@ -109,6 +296,33 @@ struct Noted {
     ranges: Vec<(u64, u64)>,
     /// A write of unknown extent was raised.
     unknown: bool,
+    /// Candidate pages only. A device write vetoes the whole page even if its batch later retires.
+    versions: BTreeMap<u64, Installed>,
+    sub: usize,
+    /// Once a queue can still read an older version, proofs can only shrink this frame.
+    blocked: bool,
+    probe: Option<Box<VersionProbe>>,
+}
+
+#[derive(Debug)]
+enum Installed {
+    Pending,
+    /// Stable byte offsets [0, prefix) and [suffix, PAGE) through this START inclusive.
+    Through { last: u32, prefix: u16, suffix: u16 },
+    Vetoed,
+}
+
+impl Noted {
+    fn veto(&mut self, start: u64, end: u64, reason: &'static str) {
+        if start < end && !self.versions.is_empty() {
+            for (&page, v) in self.versions.range_mut((start & !(PAGE - 1))..end) {
+                if let Some(probe) = &mut self.probe {
+                    probe.reject(page, reason, Some((start, end)));
+                }
+                *v = Installed::Vetoed;
+            }
+        }
+    }
 }
 
 /// The game's side for a no-game run of a saved frame, or of frames one after another (`set_frame`).
@@ -122,6 +336,9 @@ pub(crate) struct ReplayHost {
     eops: AtomicU64,
     /// Whether `device_wrote` and `device_wrote_unknown` keep what they are told (on for the frames a later frame follows).
     recording: AtomicBool,
+    watching: AtomicBool,
+    probing_versions: bool,
+    word_probes: Option<Vec<WordProbe>>,
     noted: Mutex<Noted>,
     /// The calls kept while recording was on (the carry's line prints them).
     wrote_calls: AtomicU64,
@@ -141,6 +358,7 @@ impl ReplayHost {
             return Err(format!("save has no frame {frame} (frames={})", save.meta.frames));
         }
         let facts = SaveFacts::of_meta(&save.meta, frame)?;
+        let probing_versions = std::env::var("DS_LR_CARRY_PROBE").as_deref() == Ok("1");
         Ok(ReplayHost {
             inner,
             save,
@@ -148,7 +366,10 @@ impl ReplayHost {
             flips: AtomicU64::new(0),
             eops: AtomicU64::new(0),
             recording: AtomicBool::new(false),
-            noted: Mutex::new(Noted::default()),
+            watching: AtomicBool::new(false),
+            probing_versions,
+            word_probes: std::env::var("DS_LR_WORD_PROBE").ok().and_then(|s| word_probes(&s)),
+            noted: Mutex::new(Noted { probe: probing_versions.then(Box::default), ..Noted::default() }),
             wrote_calls: AtomicU64::new(0),
             maps: Default::default(),
         })
@@ -164,8 +385,225 @@ impl ReplayHost {
         let mut holes = self.save.meta.holes.get(frame).cloned().ok_or_else(|| format!("save has no frame {frame} (frames={})", self.save.meta.frames))?;
         holes.extend(extra_holes);
         let facts = SaveFacts::new(holes, self.save.meta.nonres.get(frame).cloned().unwrap_or_default());
+        self.watching.store(false, Ordering::Release);
+        let mut n = self.noted.lock();
+        n.versions.clear();
+        n.probe = self.probing_versions.then(Box::default);
+        drop(n);
         *self.cur.write() = Current { frame, facts };
         Ok(())
+    }
+
+    /// Arm before the first intake. Nothing is proven by the file alone. The raw facts stay
+    /// intact for reporting. A missing GPU footprint, overlapping versions or a second hole
+    /// anywhere on the page leaves the refusal in place.
+    pub(super) fn watch_versions(&self, versions: &[CpuVer], gpu: Option<&[(u64, u64)]>, previous: &[super::carry::Written]) {
+        let Some(gpu) = gpu else {
+            if let Some(probe) = &mut self.noted.lock().probe {
+                probe.unavailable = Some("missing_saved_gpu_footprint");
+            }
+            return;
+        };
+        if versions.is_empty() || previous.iter().any(|w| w.unknown)
+            || versions.iter().any(|v| v.page % PAGE != 0 || v.page.checked_add(PAGE).is_none()
+                || v.bytes.len() != PAGE as usize || v.first_sub > v.last_sub)
+            || versions.windows(2).any(|v| v[0].page == v[1].page && v[0].last_sub >= v[1].first_sub)
+        {
+            if let Some(probe) = &mut self.noted.lock().probe {
+                probe.unavailable = Some("version_list_unusable");
+            }
+            return;
+        }
+        let cur = self.cur.read();
+        let mut n = self.noted.lock();
+        n.sub = 0;
+        n.blocked = false;
+        for v in versions {
+            let page = v.page;
+            if n.versions.contains_key(&page) {
+                continue;
+            }
+            let r = GuestRange { base: page, len: PAGE };
+            let end = page + PAGE;
+            let rejected = if cur.facts.save_hole(r) != Some(REWRITE) {
+                Some("first_hole_is_not_cpu_rewrite")
+            } else if let Some(hole) = cur.facts.save_hole_besides(r, REWRITE) {
+                Some(hole)
+            } else if cur.facts.non_resident(r) {
+                Some("non_resident")
+            } else if non_resident_of(gpu, r) {
+                Some("saved_gpu_write")
+            } else if previous.iter().any(|w| w.pages.overlaps(page, end)) {
+                Some("earlier_native_write")
+            } else if self.save.meta.mapchg[cur.frame].iter().any(|&(_, s, e)| s < end && page < e) {
+                Some("saved_mapping_change")
+            } else {
+                None
+            };
+            if let Some(reason) = rejected {
+                if let Some(probe) = &mut n.probe {
+                    probe.reject(page, reason, None);
+                }
+                continue;
+            }
+            n.versions.insert(page, Installed::Pending);
+        }
+        self.watching.store(!n.versions.is_empty(), Ordering::Release);
+    }
+
+    pub(super) fn probe_previous_unknown(&self) {
+        if self.probing_versions && let Some(probe) = &mut self.noted.lock().probe {
+            probe.unavailable = Some("previous_native_write_unknown");
+        }
+    }
+
+    pub(super) fn probe_blocked_versions(&self, sub: usize, queues: &[u32]) {
+        if self.probing_versions {
+            crate::info!("LR CPUV BLOCKED frame={} start={sub} queues={queues:x?}", self.frame());
+        }
+    }
+
+    fn probe_version_read(&self, n: &Noted, frame: usize, r: GuestRange, route: Option<&'static str>) {
+        let Some(probe) = &n.probe else { return };
+        let page = r.base & !(PAGE - 1);
+        let through = match n.versions.get(&page) {
+            Some(Installed::Through { last, .. }) => Some(*last),
+            _ => None,
+        };
+        let (why, witness) = probe.rejected.get(&page).copied().unwrap_or(("no_eligible_version", None));
+        let reason = route.or(probe.unavailable).unwrap_or_else(|| {
+            if r.len == 0 { "zero_length" }
+            else if r.len > PAGE - (r.base - page) { "cross_page" }
+            else if through.is_some_and(|last| n.sub <= last as usize) { "blocked_changed_range" }
+            else if through.is_some() { "expired" }
+            else if matches!(n.versions.get(&page), Some(Installed::Pending)) { "not_installed" }
+            else { why }
+        });
+        let read = VersionRead { host: self as *const Self as usize, frame, sub: n.sub,
+            base: r.base, len: r.len, reason, through, witness };
+        VERSION_READS.with(|recent| {
+            let mut recent = recent.borrow_mut();
+            if recent[0] != Some(read) {
+                recent.rotate_right(1);
+                recent[0] = Some(read);
+            }
+        });
+    }
+
+    // A carry refusal precedes the unknown notification on the issuing thread.
+    // Keep only the last fact and clear it when reporting. It is a candidate
+    // input, since the host does not receive the consumer's final verdict.
+    fn note_carry_read(&self, frame: usize, range: GuestRange, via: &'static str) {
+        if self.word_probes.is_some() && self.probing_versions {
+            CARRY_READ.set(Some(CarryRead { host: self as *const Self as usize, frame, range, via }));
+        }
+    }
+
+    fn probe_word_proof(&self, n: &Noted, frame: usize, r: GuestRange, admitted: bool) {
+        let Some(probes) = &self.word_probes else { return };
+        // Sample at the blocked boundary, after any offered new page version.
+        if !n.blocked {
+            return;
+        }
+        let page = r.base & !(PAGE - 1);
+        let first = probes.partition_point(|p| p.addr < r.base);
+        for p in probes[first..].iter().take_while(|p| p.addr < r.base.saturating_add(r.len)) {
+            if p.frame == frame && p.proofs.fetch_add(1, Ordering::Relaxed) < WORD_SAMPLES {
+                let installed = n.versions.get(&page);
+                crate::info!("LR WORD PROOF frame={frame} clock={} range={:#x}+{:#x} selected={:#x} admitted={admitted} installed={installed:?}",
+                    n.sub, r.base, r.len, p.addr);
+            }
+        }
+    }
+
+    fn probe_word_read(&self, addr: u64, word: u32) {
+        let Some(probes) = &self.word_probes else { return };
+        let first = probes.partition_point(|p| p.addr < addr);
+        let mut hits = probes[first..].iter().take_while(|p| p.addr == addr).peekable();
+        if hits.peek().is_none() {
+            return;
+        }
+        let frame = self.frame();
+        for p in hits {
+            if p.frame == frame && p.reads.fetch_add(1, Ordering::Relaxed) < WORD_SAMPLES {
+                crate::info!("LR WORD READ frame={frame} addr={addr:#x} value={word:08x}");
+            }
+        }
+    }
+
+    fn report_version_reads(&self, report: usize) {
+        let frame = self.frame();
+        let host = self as *const Self as usize;
+        if let Some(read) = CARRY_READ.take().filter(|r| r.host == host && r.frame == frame) {
+            crate::info!("LR CARRY READ frame={frame} unknown={report} range={:#x}+{:#x} via={}",
+                read.range.base, read.range.len, read.via);
+        }
+        VERSION_READS.with(|recent| {
+            let mut recent = recent.borrow_mut();
+            for read in recent.iter().rev().flatten().filter(|r| r.host == host && r.frame == frame) {
+                let VersionRead { sub, base, len, reason, through, witness, .. } = *read;
+                crate::info!("LR CPUV READ frame={frame} unknown={report} clock={sub} range={base:#x}+{len:#x} reason={reason} through={through:?} veto={witness:x?}");
+            }
+            recent.fill(None);
+        });
+    }
+
+    pub(super) fn watching_versions(&self) -> bool {
+        self.watching.load(Ordering::Acquire)
+    }
+
+    /// START order is the save's version clock. Expire before intake, including on an empty START.
+    /// An older reader may still wake from a wait. Freeze admission before any due stores.
+    pub(super) fn before_submission(&self, sub: usize, blocked: bool, held: &[(u64, u64)]) {
+        let mut n = self.noted.lock();
+        n.blocked |= blocked;
+        if sub < n.sub {
+            if let Some(probe) = &mut n.probe {
+                probe.unavailable = Some("start_reversed");
+            }
+            n.versions.clear();
+            self.watching.store(false, Ordering::Release);
+        }
+        n.sub = sub;
+        for &(base, len) in held {
+            n.veto(base, base.saturating_add(len), "held_image");
+        }
+    }
+
+    /// Called only after the player stored all bytes, before the first applicable intake.
+    pub(super) fn installed(&self, v: &CpuVer, previous: Option<&CpuVer>) {
+        let mut n = self.noted.lock();
+        let blocked = n.blocked;
+        if n.sub != v.first_sub as usize {
+            return;
+        }
+        let Some(state) = n.versions.get_mut(&v.page) else { return };
+        if !blocked {
+            if !matches!(state, Installed::Vetoed) {
+                *state = Installed::Through { last: v.last_sub, prefix: PAGE as u16, suffix: 0 };
+            }
+            return;
+        }
+        // The sorted save has one version per page at a START. Only its already
+        // installed, contiguous predecessor can vouch for an older reader.
+        let Installed::Through { last, prefix, suffix } = state else { return };
+        let Some(old) = previous else { return };
+        if old.page != v.page || old.last_sub != *last || last.checked_add(1) != Some(v.first_sub) {
+            return;
+        }
+        let mut pairs = old.bytes.iter().zip(&v.bytes);
+        if let Some(first) = pairs.position(|(a, b)| a != b) {
+            let end = PAGE as usize - pairs.rev().take_while(|(a, b)| a == b).count();
+            *prefix = (*prefix).min(first as u16);
+            *suffix = (*suffix).max(end as u16);
+        }
+        *last = v.last_sub;
+    }
+
+    fn veto_store(&self, addr: u64, bytes: u64) {
+        if self.watching.load(Ordering::Acquire) {
+            self.noted.lock().veto(addr, addr.saturating_add(bytes), "host_store");
+        }
     }
 
     /// The frame the host answers for.
@@ -173,8 +611,7 @@ impl ReplayHost {
         self.cur.read().frame
     }
 
-    /// Keeps (true) or drops (false) what the engine tells the host its work wrote. On for the frames a later frame follows, off for the
-    /// judged frame (a relaxed load and nothing else per told range).
+    /// Retain device writes for carry only if a later frame follows.
     pub fn set_recording(&self, on: bool) {
         self.recording.store(on, Ordering::Release);
     }
@@ -229,21 +666,27 @@ impl Host for ReplayHost {
         self.inner.check_read(a, len, hole)
     }
     fn rd32(&self, a: u64) -> u32 {
-        self.inner.rd32(a)
+        let word = self.inner.rd32(a);
+        self.probe_word_read(a, word);
+        word
     }
     fn rd64(&self, a: u64) -> u64 {
         self.inner.rd64(a)
     }
     fn wr32(&self, a: u64, v: u32) {
+        self.veto_store(a, 4);
         self.inner.wr32(a, v)
     }
     fn wr64(&self, a: u64, v: u64) {
+        self.veto_store(a, 8);
         self.inner.wr64(a, v)
     }
     fn fill32(&self, a: u64, v: u32, dwords: u64) {
+        self.veto_store(a, dwords.saturating_mul(4));
         self.inner.fill32(a, v, dwords)
     }
     fn copy(&self, dst: u64, src: u64, bytes: u64) {
+        self.veto_store(dst, bytes);
         self.inner.copy(dst, src, bytes)
     }
     fn frame_start_stale(&self, a: u64, len: u64) -> bool {
@@ -285,13 +728,57 @@ impl Host for ReplayHost {
         self.inner.wait_packet(at, label, reference, met)
     }
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
-        self.cur.read().facts.save_hole(r)
+        let (frame, hole) = {
+            let cur = self.cur.read();
+            (cur.frame, cur.facts.save_hole(r)?)
+        };
+        if hole == CARRY_PAGE_GPU_WRITTEN {
+            self.note_carry_read(frame, r, "range");
+        }
+        if hole == REWRITE {
+            let watching = r.len != 0 && self.watching.load(Ordering::Acquire);
+            if !watching && !self.probing_versions {
+                return Some(hole);
+            }
+            // Only a read contained by the installed page. Use the ordinary mapped memory
+            // path, so pending work, stale bytes and unrun writers still get their own checks.
+            let page = r.base & !(PAGE - 1);
+            let n = self.noted.lock();
+            let admitted = watching && r.len <= PAGE - (r.base - page)
+                && matches!(n.versions.get(&page), Some(&Installed::Through { last, prefix, suffix })
+                    if n.sub <= last as usize
+                        && (r.base - page + r.len <= u64::from(prefix) || r.base - page >= u64::from(suffix)));
+            self.probe_word_proof(&n, frame, r, admitted);
+            if admitted {
+                return None;
+            }
+            if self.probing_versions {
+                self.probe_version_read(&n, frame, r, None);
+            }
+        }
+        Some(hole)
     }
     fn save_hole_at(&self, base: u64) -> Option<&str> {
-        self.cur.read().facts.save_hole_at(base)
+        let cur = self.cur.read();
+        let hole = cur.facts.save_hole_at(base);
+        if hole == Some(CARRY_PAGE_GPU_WRITTEN) {
+            self.note_carry_read(cur.frame, GuestRange { base, len: 0 }, "base");
+        }
+        if self.probing_versions && hole == Some(REWRITE) {
+            self.probe_version_read(&self.noted.lock(), cur.frame, GuestRange { base, len: 0 }, Some("raw_base_query"));
+        }
+        hole
     }
     fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
-        self.cur.read().facts.save_hole_besides(r, kind)
+        let cur = self.cur.read();
+        let hole = cur.facts.save_hole_besides(r, kind);
+        if hole == Some(CARRY_PAGE_GPU_WRITTEN) {
+            self.note_carry_read(cur.frame, r, "except");
+        }
+        if self.probing_versions && hole == Some(REWRITE) {
+            self.probe_version_read(&self.noted.lock(), cur.frame, r, Some("raw_exclusion_query"));
+        }
+        hole
     }
     fn gpu_image_from(&self, base: u64) -> Option<u64> {
         self.cur.read().facts.gpu_image_from(base)
@@ -299,27 +786,52 @@ impl Host for ReplayHost {
     fn non_resident(&self, r: GuestRange) -> bool {
         self.cur.read().facts.non_resident(r)
     }
-    /// Kept while recording is on (a frame a later frame follows): one relaxed load otherwise.
+    /// A versioned page also needs invalidation on the judged frame. Only carry recording retains the ranges.
     fn device_wrote(&self, start: u64, end: u64) {
-        if start >= end || !self.recording.load(Ordering::Relaxed) {
+        if start >= end {
+            return;
+        }
+        if !self.recording.load(Ordering::Relaxed) {
+            if self.watching.load(Ordering::Acquire) {
+                self.noted.lock().veto(start, end, "device_write");
+            }
             return;
         }
         self.wrote_calls.fetch_add(1, Ordering::Relaxed);
         let mut n = self.noted.lock();
+        n.veto(start, end, "device_write");
         match n.ranges.last_mut() {
             Some(last) if last.1 == start => last.1 = end,
             _ => n.ranges.push((start, end)),
         }
     }
     fn device_wrote_unknown(&self) {
-        if !self.recording.load(Ordering::Relaxed) {
-            return;
+        if self.device_writes_wanted() {
+            let mut n = self.noted.lock();
+            let report = n.probe.as_mut().and_then(|probe| {
+                if probe.unavailable.is_none() {
+                    probe.unavailable = Some("native_write_unknown");
+                }
+                if probe.reports == PROBE_REPORTS {
+                    return None;
+                }
+                probe.reports += 1;
+                Some(probe.reports)
+            });
+            n.versions.clear();
+            self.watching.store(false, Ordering::Release);
+            if self.recording.load(Ordering::Relaxed) {
+                self.wrote_calls.fetch_add(1, Ordering::Relaxed);
+                n.unknown = true;
+            }
+            drop(n);
+            if let Some(report) = report {
+                self.report_version_reads(report);
+            }
         }
-        self.wrote_calls.fetch_add(1, Ordering::Relaxed);
-        self.noted.lock().unknown = true;
     }
     fn device_writes_wanted(&self) -> bool {
-        self.recording.load(Ordering::Relaxed)
+        self.recording.load(Ordering::Relaxed) || self.watching.load(Ordering::Acquire)
     }
     fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
         self.cur.read().facts.non_resident_spans(r)
@@ -413,6 +925,29 @@ mod tests {
         v.sort_unstable();
         v.dedup();
         v
+    }
+
+    #[test]
+    fn indexed_holes_preserve_save_order_across_blocks_and_carry_pages() {
+        let holes = vec![
+            ("gpu_write_not_undone".to_string(), 0x2fff0),
+            ("target_contents".to_string(), 0x2fff0),
+            ("carry_page_gpu_written".to_string(), 0x1f000),
+            ("cpu_rewrote_between_reads".to_string(), 0x1f005),
+            ("carry_page_changed_unlisted".to_string(), 0x1e000),
+        ];
+        let facts = SaveFacts::new(holes.clone(), vec![]);
+        assert_eq!(facts.save_hole_at(0x2fff0), Some("target_contents"));
+        assert_eq!(facts.save_hole(r(0x1ffff, 2)), Some("gpu_write_not_undone"));
+        for a in probes(&holes) {
+            for len in [0, 1, 4, 4096, BLOCK_BYTES, u64::MAX] {
+                let range = r(a, len);
+                assert_eq!(facts.save_hole(range), save_hole_of(&holes, range));
+                for (kind, _) in &holes {
+                    assert_eq!(facts.save_hole_besides(range, kind), save_hole_besides_of(&holes, range, kind));
+                }
+            }
+        }
     }
 
     /// `SaveFacts` answers every one of the five facts as the saved arena's own tables do (`issue::arena`), for every form of hole.
@@ -634,6 +1169,123 @@ mapchg.0.1=4 2000020000 2000030000
         text.push_str(extra);
         std::fs::write(&meta, text).unwrap();
         (Arc::new(Save::open(&dir).expect("the test save opens")), dir)
+    }
+
+    #[test]
+    fn installed_versions_expire_and_only_clear_a_single_proven_page() {
+        let (save, dir) = save_with("lr-installed", "hole.0.0=cpu_rewrote_between_reads 5000
+hole.0.1=cpu_rewrote_between_reads 6000
+hole.0.2=read_after_cpu_wait 6ffc
+hole.0.3=cpu_rewrote_between_reads 7000
+hole.0.4=cpu_rewrote_between_reads 8000
+", true);
+        let h = ReplayHost::over(Arc::new(SparseHost::new()), save, 0).unwrap();
+        let versions = [0x5000, 0x6000, 0x7000, 0x8000].map(|page| CpuVer { page, first_sub: 1, last_sub: 2, bytes: vec![1; PAGE as usize] });
+        let read = r(0x5020, 4);
+        h.watch_versions(&versions, Some(&[(0x7001, 0x7002)]), &[]);
+        assert!(h.device_writes_wanted(), "even the judged frame tracks overlapping writers");
+        h.before_submission(0, false, &[]);
+        h.installed(&versions[0], None);
+        assert_eq!(h.save_hole(read), Some(REWRITE), "wrong submission");
+        h.before_submission(1, false, &[(0x8fff, 1)]);
+        assert_eq!(h.save_hole(read), Some(REWRITE), "due but not installed");
+        for v in &versions {
+            h.installed(v, None);
+        }
+        assert_eq!(h.save_hole(read), None);
+        assert_eq!(h.save_hole(r(0x5ffc, 8)), Some(REWRITE), "straddles pages");
+        for v in &versions[1..] {
+            assert_eq!(h.save_hole(r(v.page, 4)), Some(REWRITE), "second hole, declared GPU write, held image");
+        }
+        h.before_submission(2, false, &[]);
+        assert_eq!(h.save_hole(read), None);
+        h.before_submission(3, false, &[]);
+        assert_eq!(h.save_hole(read), Some(REWRITE), "expired without replacement");
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn word_probe_selectors_are_sorted_frame_scoped_and_bounded() {
+        let probes = word_probes("3:0x8000,1:5020,1:5020,1:8000").unwrap();
+        let keys: Vec<_> = probes.iter().map(|p| (p.addr, p.frame)).collect();
+        assert_eq!(keys, [(0x5020, 1), (0x8000, 1), (0x8000, 3)]);
+        assert!(word_probes("3:8000,1:unknown").is_none());
+        assert!(word_probes("3:ffffffffffffffff").is_none());
+        assert!(word_probes(&["1:5020"; WORD_PROBES + 1].join(",")).is_none());
+    }
+
+    #[test]
+    fn installed_versions_preserve_only_contiguous_stable_bytes_across_blocked_starts() {
+        let (save, dir) = save_with("lr-installed-stable", "hole.0.0=cpu_rewrote_between_reads 5000
+hole.0.1=cpu_rewrote_between_reads 6000
+hole.0.2=cpu_rewrote_between_reads 7000
+hole.0.3=cpu_rewrote_between_reads 8000
+", true);
+        let h = ReplayHost::over(Arc::new(SparseHost::new()), save, 0).unwrap();
+        let ver = |page, first_sub, last_sub| CpuVer { page, first_sub, last_sub, bytes: vec![1; PAGE as usize] };
+        let mut vs = [
+            ver(0x5000, 0, 0), ver(0x5000, 1, 1), ver(0x5000, 2, 2),
+            ver(0x6000, 0, 2), ver(0x7000, 0, 0), ver(0x7000, 2, 2), ver(0x8000, 1, 2),
+        ];
+        vs[1].bytes[32] = 2;
+        vs[2].bytes[64] = 3;
+        h.watch_versions(&vs, Some(&[]), &[]);
+        h.before_submission(0, false, &[]);
+        for i in [0, 3, 4] {
+            h.installed(&vs[i], None);
+        }
+        h.before_submission(1, true, &[]);
+        assert_eq!(h.save_hole(r(0x5000, 4)), Some(REWRITE), "no store yet");
+        h.installed(&vs[1], Some(&vs[0]));
+        h.installed(&vs[6], Some(&vs[5]));
+        assert_eq!(h.save_hole(r(0x5000, 32)), None);
+        assert_eq!(h.save_hole(r(0x5021, PAGE - 33)), None);
+        assert_eq!(h.save_hole(r(0x5020, 1)), Some(REWRITE));
+        assert_eq!(h.save_hole(r(0x501f, 4)), Some(REWRITE));
+        assert_eq!(h.save_hole(r(0x5000, PAGE)), Some(REWRITE));
+        assert_eq!(h.save_hole(r(0x5fff, 2)), Some(REWRITE));
+        assert_eq!(h.save_hole(r(0x6000, PAGE)), None, "still covered by the original install");
+        assert_eq!(h.save_hole(r(0x8000, 4)), Some(REWRITE), "never installed before the wait");
+        h.before_submission(2, true, &[]);
+        h.installed(&vs[2], Some(&vs[1]));
+        h.installed(&vs[5], Some(&vs[4]));
+        assert_eq!(h.save_hole(r(0x5020, 1)), Some(REWRITE), "changed back");
+        assert_eq!(h.save_hole(r(0x5040, 1)), Some(REWRITE));
+        assert_eq!(h.save_hole(r(0x5041, 4)), None);
+        assert_eq!(h.save_hole(r(0x7000, 4)), Some(REWRITE), "equal bytes across a gap");
+        h.device_wrote(0x5000, 0x5001);
+        assert_eq!(h.save_hole(r(0x5041, 4)), Some(REWRITE));
+        h.before_submission(3, false, &[]);
+        assert_eq!(h.save_hole(r(0x6000, 4)), Some(REWRITE), "expired");
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installed_versions_stay_refused_after_a_native_write_or_held_image() {
+        let (save, dir) = save_with("lr-installed-veto", "hole.0.0=cpu_rewrote_between_reads 5000\n", true);
+        let v = CpuVer { page: 0x5000, first_sub: 0, last_sub: 4, bytes: vec![1; PAGE as usize] };
+        for i in 0..5 {
+            let h = ReplayHost::over(Arc::new(SparseHost::new()), save.clone(), 0).unwrap();
+            h.set_recording(i % 2 == 0);
+            h.watch_versions(std::slice::from_ref(&v), Some(&[]), &[]);
+            h.before_submission(0, false, &[]);
+            h.installed(&v, None);
+            let read = r(0x5020, 4);
+            h.device_wrote(0x4ff0, 0x5000);
+            assert_eq!(h.save_hole(read), None);
+            match i {
+                0 | 1 => h.device_wrote(0x5fff, 0x6001),
+                2 => h.device_wrote_unknown(),
+                3 => h.before_submission(1, true, &[(0x5fff, 1)]),
+                _ => h.wr32(0x5010, 0),
+            }
+            h.installed(&v, None);
+            assert_eq!(h.save_hole(read), Some(REWRITE), "case {i}");
+        }
+        drop(save);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `device_wrote` and `device_wrote_unknown` are kept only while recording is on; `take_written` gives the 4 KiB pages the told ranges

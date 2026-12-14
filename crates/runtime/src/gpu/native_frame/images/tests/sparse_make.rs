@@ -112,7 +112,7 @@ fn a_layer_with_some_levels_resident_copies_only_those_levels() {
     let (off1, len1) = layout.level_bytes(1).unwrap();
     let nonres = vec![(BASE + ss + off1, BASE + ss + off1 + len1)];
     let arena = Mapped { run: OneRun { base: BASE, bytes, save_holes: Vec::new() }, nonres };
-    let fs = FormatSparse { granularity: [64, 64, 1], flags: vk::SparseImageFormatFlags::empty(), first_tail_lod: 3, tail_size: 0x1_0000, tail_offset: 0, tail_stride: 0x1_0000 };
+    let fs = FormatSparse { granularity: [256, 256, 1], flags: vk::SparseImageFormatFlags::empty(), first_tail_lod: 3, tail_size: 0x1_0000, tail_offset: 0, tail_stride: 0x1_0000 };
     let units = units_of(&layout, BASE, 2, 11, &arena.nonres, &fs).unwrap();
     let mask = LevelMask::of(&units, 2, 11, &fs);
     assert!(mask.resident(0, 1) && !mask.resident(1, 1) && mask.resident(1, 0) && mask.resident(1, 2) && mask.resident(1, 10));

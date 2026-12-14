@@ -6,6 +6,12 @@
 //! `<out>/dump-<what>-f<N>.txt` beside it. `<what>` is `display` or the guest base in lower-case hex, then `_l<level>` and
 //! `_a<layer>` when they are not 0.
 //!
+//! A strict replay with one `--frame` can also set `RPERF_REPLAY_DUMP_FP16=hexbase[:level][@layer]`
+//! to an exact, once-requested `--dump-image` subresource. It writes the same copy to `<stem>.rgba16f.raw`
+//! (up to 16 MiB, fails if that file already exists). Use the dimensions in the adjacent text file.
+//! The bytes are little-endian binary16 in R, G, B, A order, eight bytes per pixel, tightly packed in rows.
+//! In Python, `struct.iter_unpack("<eeee", raw)` yields one four-channel pixel at a time.
+//!
 //! The pixel rules (Vulkan spec, "Numeric representation and computation", "Floating-point format conversion" and
 //! "Packed formats"):
 //! * 8-bit UNORM and SRGB colour formats are written as stored (an sRGB-coded value is not decoded); a one-channel format
@@ -24,7 +30,9 @@ use super::file_host::Display;
 use super::issue::barrier::VkRecorder;
 use super::issue::seam::{DumpFacts, ImageStore, Unrun};
 use ash::vk;
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
 /// One `--dump-image` argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +88,43 @@ impl DumpWhat {
 pub struct DumpPlan {
     pub out: PathBuf,
     pub what: Vec<DumpWhat>,
+    /// A single-frame ledger query can omit the post-frame origin graph and its reports.
+    pub no_all_reasons: bool,
+    /// One explicit subresource whose existing dump readback also goes to a raw file.
+    pub raw_fp16: Option<DumpWhat>,
+}
+
+pub(super) fn raw_fp16_selection(value: &OsStr, frame: Option<usize>, what: &[DumpWhat]) -> Result<DumpWhat, String> {
+    let value = value.to_str().ok_or("RPERF_REPLAY_DUMP_FP16 requires an ASCII image selector")?;
+    let selected = DumpWhat::parse(value).map_err(|e| format!("RPERF_REPLAY_DUMP_FP16: {e}"))?;
+    if frame.is_none() || selected == DumpWhat::Display || what.iter().filter(|&&item| item == selected).take(2).count() != 1 {
+        return Err("RPERF_REPLAY_DUMP_FP16 requires one --frame and exactly one matching --dump-image hexbase[:level][@layer]".into());
+    }
+    Ok(selected)
+}
+
+const RAW_FP16_LIMIT: u64 = 16 * 1024 * 1024;
+
+fn raw_fp16_bytes(format: vk::Format, volume_depth: u32, width: u32, height: u32) -> Result<u64, &'static str> {
+    if format != vk::Format::R16G16B16A16_SFLOAT || volume_depth != 0 {
+        return Err("raw FP16 dump requires a 2D RGBA16F image");
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0 || pixels > RAW_FP16_LIMIT / 8 {
+        return Err("raw FP16 dump requires a nonempty subresource at most 16 MiB");
+    }
+    Ok(pixels * 8)
+}
+
+fn write_raw_fp16(path: &Path, raw: &[u8]) -> Result<(), String> {
+    let fail = |e| format!("raw FP16 dump {}: {e}", path.display());
+    let mut file = std::fs::File::create_new(path).map_err(fail)?;
+    if let Err(e) = file.write_all(raw) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(fail(e));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -291,13 +336,24 @@ pub fn run<P: super::prtpics::policy::Policy, F: crate::gpu::native_frame::issue
             txt.push_str(&format!("image base {b:#x} level {level} layer {layer}\n"));
         }
         let facts = base.and_then(|b| images.dump_facts(b, level, layer));
+        let stem = plan.out.join(format!("dump-{}-f{frame}", what.tag()));
+        let raw_path = if plan.raw_fp16 == Some(*what) {
+            if facts.is_none() {
+                return Err(format!("raw FP16 dump {}: image was not built", what.tag()));
+            }
+            Some(stem.with_extension("rgba16f.raw"))
+        } else {
+            None
+        };
         let mut png = None;
         match (&facts, base) {
             (None, _) => txt.push_str("result dump_image_not_built (the engine built no image for this base in this session)\n"),
-            (Some(f), Some(b)) => png = one(&mut txt, f, b, level, layer, images, rec, unrun)?,
+            (Some(f), Some(b)) => png = one(&mut txt, f, b, level, layer, raw_path.as_deref(), rec, unrun)?,
             _ => {}
         }
-        let stem = plan.out.join(format!("dump-{}-f{frame}", what.tag()));
+        if let Some(path) = raw_path {
+            written.push(path);
+        }
         if let Some(bytes) = png {
             let p = stem.with_extension("png");
             std::fs::write(&p, bytes).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -312,7 +368,7 @@ pub fn run<P: super::prtpics::policy::Policy, F: crate::gpu::native_frame::issue
 
 /// The facts, the ledger's state and (when the format is drawn) the copy and conversion of one image. Returns the PNG.
 #[allow(clippy::too_many_arguments)]
-fn one<P: super::prtpics::policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(txt: &mut String, f: &DumpFacts, base: u64, level: u32, layer: u32, _images: &dyn ImageStore, rec: &mut VkRecorder<P, F>, unrun: &Unrun) -> Result<Option<Vec<u8>>, String> {
+fn one<P: super::prtpics::policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(txt: &mut String, f: &DumpFacts, base: u64, level: u32, layer: u32, raw_path: Option<&Path>, rec: &mut VkRecorder<P, F>, unrun: &Unrun) -> Result<Option<Vec<u8>>, String> {
     let (lw, lh) = ((f.width >> level.min(31)).max(1), (f.height >> level.min(31)).max(1));
     txt.push_str(&format!("format {:?}\nsize {lw}x{lh} (level {level} of {}x{}; {} levels, {} layers{})\n", f.format, f.width, f.height, f.levels, f.layers, if f.volume_depth > 0 { format!(", volume of {} slices: slice 0 copied", f.volume_depth) } else { String::new() }));
     // The ledger's state of the level and layer.
@@ -379,15 +435,24 @@ fn one<P: super::prtpics::policy::Policy, F: crate::gpu::native_frame::issue::al
         txt.push_str("run-all: off (no taint book)\n");
     }
     if level >= f.levels || layer >= f.layers.max(1) {
+        if raw_path.is_some() {
+            return Err(format!("raw FP16 dump {base:#x}: level {level}, layer {layer} was not built"));
+        }
         txt.push_str(&format!("result dump_subresource_not_built (the image has {} levels and {} layers)\n", f.levels, f.layers));
         return Ok(None);
     }
+    let fp16_bytes = raw_path.map(|_| raw_fp16_bytes(f.format, f.volume_depth, lw, lh)).transpose()?;
     let Some((size, kind)) = kind_of(f.format) else {
         txt.push_str(&format!("result dump_format_unsupported:{:?}\n", f.format));
         return Ok(None);
     };
     let copy_aspect = if matches!(kind, Kind::DepthU16 | Kind::DepthF32) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
-    let raw = rec.read_image_sub(f.image, f.aspect, copy_aspect, level, layer, lw, lh, lw as u64 * lh as u64 * size as u64).map_err(|e| format!("dump {base:#x}: read back: {e}"))?;
+    let bytes = fp16_bytes.unwrap_or(lw as u64 * lh as u64 * size as u64);
+    let raw = rec.read_image_sub(f.image, f.aspect, copy_aspect, level, layer, lw, lh, bytes).map_err(|e| format!("dump {base:#x}: read back: {e}"))?;
+    if let Some(path) = raw_path {
+        write_raw_fp16(path, &raw)?;
+        txt.push_str(&format!("raw_fp16 {lw}x{lh} RGBA binary16 little-endian bytes={bytes}\n"));
+    }
     match convert(f.format, &raw, lw, lh) {
         Ok(c) => {
             txt.push_str(&format!("conversion {}\nresult png written\n", c.note));
@@ -412,6 +477,24 @@ mod tests {
         assert_eq!(DumpWhat::parse("1f00@1").unwrap().tag(), "1f00_a1");
         assert!(DumpWhat::parse("zz").is_err());
         assert!(DumpWhat::parse("10:x").is_err());
+    }
+
+    #[test]
+    fn raw_fp16_selects_one_exact_subresource_and_checks_its_size() {
+        let value = OsStr::new("0x1f00:2@3");
+        let picked = DumpWhat::Image { base: 0x1f00, level: 2, layer: 3 };
+        let other = DumpWhat::Image { base: 0x1f00, level: 0, layer: 3 };
+        assert_eq!(raw_fp16_selection(value, Some(3), &[picked, other]), Ok(picked));
+        assert!(raw_fp16_selection(value, Some(3), &[other]).is_err());
+        assert!(raw_fp16_selection(value, Some(3), &[picked, picked]).is_err());
+        assert!(raw_fp16_selection(value, None, &[picked]).is_err());
+        assert!(raw_fp16_selection(OsStr::new("display"), Some(3), &[DumpWhat::Display]).is_err());
+
+        let rgba16f = vk::Format::R16G16B16A16_SFLOAT;
+        assert_eq!(raw_fp16_bytes(rgba16f, 0, 1920, 540), Ok(8_294_400));
+        assert!(raw_fp16_bytes(rgba16f, 0, 3840, 2160).is_err());
+        assert!(raw_fp16_bytes(rgba16f, 4, 1, 1).is_err());
+        assert!(raw_fp16_bytes(vk::Format::R8G8B8A8_UNORM, 0, 1, 1).is_err());
     }
 
     #[test]

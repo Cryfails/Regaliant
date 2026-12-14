@@ -165,6 +165,9 @@ impl Sink for HostSink {
     }
 
     fn end(&self, code: u32, reason: &str, after: Duration) {
+        if code == crate::EXIT_DEVICE_LOST {
+            super::live::report_gpu_refusal_census();
+        }
         let reason = reason.to_string();
         if after.is_zero() {
             end_now(code, &reason);

@@ -392,11 +392,7 @@ fn file_stage(all: &[Entry], set: &GameSet, hash: u64) -> bool {
 /// What the linked pair of a vertex and a pixel stage needs of the interface (`rdna::translate::semantic`): the pair the translator's
 /// Location matching accepts.
 fn interface_ok(v: &Entry, p: &Entry) -> bool {
-    use rdna::translate::semantic as sem;
-    use super::super::store_id::recorded_semantics;
-    let (vh, ph) = (&v.stage.view.header, &p.stage.view.header);
-    let (Some(outputs), Some(inputs)) = (recorded_semantics(vh), recorded_semantics(ph)) else { return false };
-    sem::check(&outputs, &inputs).and_then(|()| sem::ps_inputs(&inputs)).is_ok()
+    super::wholeset::interface_accepts(&v.stage, &p.stage)
 }
 
 pub(super) fn run(game: &Path, list: &Path, device: DeviceFacts) -> Result<(), String> {

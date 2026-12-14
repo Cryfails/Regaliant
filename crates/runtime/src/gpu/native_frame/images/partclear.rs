@@ -10,12 +10,16 @@
 //! plane the registers cannot size, a state that has no value, or a fill that is no clear of this image is the named hole, whole, as before: nothing
 //! is recorded unless every piece of the fill has its answer.
 //!
-//! Cost: nothing unless a fill is pending over a bound target's metadata and it is partial. Then one pass over the fill's pieces and blocks (at most
-//! [`metaclear::AREA_RECT_CAP`] rectangles), and one rendering instance with the rectangles' clears for each array slice the fill reaches.
+//! A DCC fill that starts or ends inside a block is placed by the key byte map (`metaclear::dcc_cells_in`, `GFX10_DCC_64K_R_X_PATIDX` and `GFX10_DCC_64K_R_X_SW_PATTERN`): exactly the cells
+//! of the bytes it holds are cleared. A plane whose base carries the surface's pipe xor is placed with it (`metaclear::plane_origin`). There is no cap on the rectangles.
+//!
+//! Cost: nothing unless a fill is pending over a bound target's metadata and it is partial. Then one pass over the fill's pieces and blocks (the rectangles are not capped:
+//! `vkCmdClearAttachments` takes any `rectCount`), and one rendering instance with one clear call for each array slice the fill reaches.
 
 use super::*;
 use super::planes::SampleGather;
-use super::target_spec::{COLOR_CLEAR_CHANGED, MetaBind, target_fill_placement, MetaKind, TargetSpec, cmask_geometry_of, dcc_geometry_of, proven_clear_words};
+use crate::gpu::native_frame::issue::seam::graphics_scoped;
+use super::target_spec::{COLOR_CLEAR_CHANGED, COLOR_CLEAR_QUEUE, MetaBind, target_fill_placement, MetaKind, TargetSpec, cmask_geometry_of, dcc_geometry_of, proven_clear_words};
 
 /// One piece of a partial fill, decided.
 pub(super) struct PartialPiece {
@@ -45,18 +49,16 @@ impl PartialPiece {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_partial(pieces: &[metaclear::MetaFill], m: &MetaBind, geometry: &metaclear::MetaGeometry, t: &TargetSpec, words: Option<[u32; 2]>) -> Result<Vec<PartialPiece>, &'static str> {
     let mut plan = Vec::with_capacity(pieces.len());
-    let mut total = 0usize;
+    // The plane's blocks start at its origin, its pipe xor in the base's low bits (`metaclear::plane_origin`).
+    // A base no xor makes is named where a piece is placed (so a fill that needs no placement keeps its own name first).
+    let placed = metaclear::plane_origin(m.base, geometry, false);
     for &fill in pieces {
         let (code, comp_swap) = match m.kind {
             // Every nibble of the word is a tile's state, placed by addrlib's CMASK pattern table (`metaclear::cmask_plan`): the tiles in the registers' clear state are cleared to
             // their colour, the tiles whose FMASK reads sample 0 are gathered, the tiles in the colours-expanded states change nothing.
             MetaKind::Cmask { comp_swap, samples, .. } => {
-                let origin_aligned = metaclear::plane_origin_aligned(m.base, geometry);
-                let tiles = metaclear::cmask_plan(&Ok(*geometry), t.layers, t.width, t.height, samples, fill.lo - m.base, fill.hi - m.base, fill.word, false, origin_aligned)?;
-                total += tiles.clear.len() + tiles.gather0.len();
-                if total > metaclear::TILE_RECT_CAP {
-                    return Err(metaclear::name::FILL_PARTIAL);
-                }
+                let (origin, xor_bytes) = placed?;
+                let tiles = metaclear::cmask_plan(&Ok(*geometry), t.layers, t.width, t.height, samples, fill.lo - origin, fill.hi - origin, fill.word, false, xor_bytes)?;
                 let clear = if tiles.clear.is_empty() {
                     None
                 } else {
@@ -79,50 +81,77 @@ pub(super) fn plan_partial(pieces: &[metaclear::MetaFill], m: &MetaBind, geometr
             continue;
         };
         let value = metaclear::dcc_clear(code, t.format, comp_swap, words)?;
-        let rects = metaclear::blocks_area(geometry, t.layers, t.width, t.height, fill.lo - m.base, fill.hi - m.base)?;
-        total += rects.len();
-        if total > metaclear::AREA_RECT_CAP {
+        let (origin, xor_bytes) = placed?;
+        let (lo, hi) = (fill.lo - origin, fill.hi - origin);
+        let rects = if lo % geometry.block_bytes == 0 && hi % geometry.block_bytes == 0 {
+            metaclear::blocks_area(geometry, t.layers, t.width, t.height, lo, hi)?
+        } else if t.samples == 1 {
+            // A fill inside a block: the key bytes it holds, each on the cells addrlib puts it on. Only a one sample 2D surface has DCC addresses (`HwlSupportComputeDccAddrFromCoord`).
+            let Some(elem) = format_table::color(t.format).map(|c| c.block.bytes).filter(|b| b.is_power_of_two() && *b <= 16).map(|b| b.trailing_zeros()) else {
+                return Err(metaclear::name::EXTENT_UNPROVEN);
+            };
+            metaclear::dcc_cells_in(geometry, t.layers, t.width, t.height, elem, m.pipe_aligned, lo, hi, xor_bytes)?
+        } else {
             return Err(metaclear::name::FILL_PARTIAL);
-        }
+        };
         plan.push(PartialPiece { fill, clear: Some(PartialClear { value, rects, register: code == metaclear::DccCode::Register }), gather: Vec::new() });
     }
     Ok(plan)
+}
+
+pub(super) enum PartialClearError {
+    Unproved(&'static str),
+    Recording(&'static str),
+}
+
+impl PartialClearError {
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::Unproved(why) | Self::Recording(why) => why,
+        }
+    }
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// A fill that holds part of a bound target's metadata (CMASK or DCC): the pixels of the blocks it holds are cleared, the states that leave the
     /// colours alone are taken as no change, and the caller takes the fill. `Err` names why the fill is no clear of this image (it is a hole, whole;
     /// nothing was recorded). See the module text.
-    pub(super) fn partial_meta_clear(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, t: &TargetSpec, m: MetaBind) -> Result<(), &'static str> {
+    pub(super) fn partial_meta_clear(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, t: &TargetSpec, m: MetaBind) -> Result<(), PartialClearError> {
         let (geometry, words) = match m.kind {
-            MetaKind::Cmask { words, .. } => (cmask_geometry_of(regs, slot, t)?, words),
-            MetaKind::Dcc { words, .. } => (dcc_geometry_of(regs, slot, t)?, words),
-            MetaKind::Htile { .. } => return Err(metaclear::name::FILL_PARTIAL),
+            MetaKind::Cmask { words, .. } => (cmask_geometry_of(regs, slot, t).map_err(PartialClearError::Unproved)?, words),
+            MetaKind::Dcc { words, .. } => (dcc_geometry_of(regs, slot, t).map_err(PartialClearError::Unproved)?, words),
+            MetaKind::Htile { .. } => return Err(PartialClearError::Unproved(metaclear::name::FILL_PARTIAL)),
         };
-        let size = m.size?;
+        let size = m.size.map_err(PartialClearError::Unproved)?;
         if geometry.slice_bytes().checked_mul(t.layers.max(1) as u64) != Some(size) {
-            return Err(metaclear::name::EXTENT_UNPROVEN);
+            return Err(PartialClearError::Unproved(metaclear::name::EXTENT_UNPROVEN));
         }
-        let (lo, hi) = (m.base, m.base.saturating_add(size));
+        let (lo, hi) = m.void_range();
         let pieces = self.refills.meta.runs(lo, hi);
         if pieces.is_empty() {
             return Ok(());
         }
         match self.active.surfaces.get(&t.base) {
             Some(e) if e.layers == t.layers && e.aspect.contains(vk::ImageAspectFlags::COLOR) => {}
-            _ => return Err(metaclear::name::EXTENT_UNPROVEN),
+            _ => return Err(PartialClearError::Unproved(metaclear::name::EXTENT_UNPROVEN)),
         }
-        let plan = plan_partial(&pieces, &m, &geometry, t, proven_clear_words(regs, slot, t.format, words))?;
+        let plan = plan_partial(&pieces, &m, &geometry, t, proven_clear_words(regs, slot, t.format, words)).map_err(PartialClearError::Unproved)?;
         let word0 = 0x28C8C + 0x3C * slot;
+        let needs_clear = plan.iter().any(|p| p.clear.is_some());
+        // A render pass and vkCmdClearAttachments require a graphics pool. A live compute queue uses a graphics side batch.
+        if needs_clear && !io.rec.graphics_work_offered() {
+            return Err(PartialClearError::Recording(COLOR_CLEAR_QUEUE));
+        }
         // The fill is a recorded guest buffer producer, as for the whole fill's clear: the recorder attaches its submission dependency before the clear.
         for piece in &plan {
             if piece.clear.is_some() {
-                let source = target_fill_placement::<false>(io.arena, GuestRange { base: piece.fill.lo, len: piece.fill.hi - piece.fill.lo }, slot as u8, None)?;
+                let source = target_fill_placement::<false>(io.arena, GuestRange { base: piece.fill.lo, len: piece.fill.hi - piece.fill.lo }, slot as u8, None).map_err(PartialClearError::Recording)?;
                 io.rec.buffer_use(source, Use::Read);
             }
         }
         // The views and the command first: nothing is changed unless every instance can be recorded.
         let mut views = Vec::new();
+        let (image, aspect);
         {
             let e = self.active.surfaces.get_mut(&t.base).expect("held colour target");
             for piece in &plan {
@@ -135,43 +164,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     last = Some(r.layer);
                     let key = ViewKey { ty: vk::ImageViewType::TYPE_2D.as_raw(), format: e.format.as_raw(), aspect: vk::ImageAspectFlags::COLOR.as_raw(),
                         comps: [0; 4], levels: (0, 1), layers: (r.layer, 1), min_lod: 0, slices: (0, 0), purpose: Purpose::Color };
-                    views.push((r.layer, Self::view_in(e, t.base, key)?));
+                    views.push((r.layer, Self::view_in(e, t.base, key).map_err(PartialClearError::Recording)?));
                 }
             }
-            io.rec.image_use(e.image, e.aspect, Use::Color);
-        }
-        let cmd = io.rec.graphics_utility_cmd();
-        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(COLOR_CLEAR_CHANGED)) {
-            return Err(why);
+            (image, aspect) = (e.image, e.aspect);
         }
         let (width, height) = {
             let e = &self.active.surfaces[&t.base];
             (e.width, e.height)
         };
-        let d = &ctx().device;
-        for piece in &plan {
-            let Some(clear) = &piece.clear else { continue };
-            let mut at = 0;
-            while at < clear.rects.len() {
-                let layer = clear.rects[at].layer;
-                let end = clear.rects[at..].iter().position(|r| r.layer != layer).map_or(clear.rects.len(), |n| at + n);
-                let view = views.iter().find(|(l, _)| *l == layer).map(|(_, v)| *v).expect("a view was made for each layer");
-                let attachment = [vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
-                let info = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width, height } })
-                    .layer_count(1).color_attachments(&attachment);
-                let clear_attachment = [vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::COLOR, color_attachment: 0, clear_value: vk::ClearValue { color: clear.value } }];
-                let rects: Vec<vk::ClearRect> = clear.rects[at..end].iter().map(|r| vk::ClearRect {
-                    rect: vk::Rect2D { offset: vk::Offset2D { x: r.x as i32, y: r.y as i32 }, extent: vk::Extent2D { width: r.w, height: r.h } },
-                    base_array_layer: 0, layer_count: 1 }).collect();
-                // Vulkan Clear Commands: vkCmdClearAttachments clears all samples in the named rectangle; LOAD and STORE keep the rest of the image.
-                unsafe {
-                    d.cmd_begin_rendering(cmd, &info);
-                    d.cmd_clear_attachments(cmd, &clear_attachment, &rects);
-                    d.cmd_end_rendering(cmd);
-                }
-                at = end;
-            }
+        if needs_clear {
+            graphics_scoped(&mut *io.rec, |rec| {
+                record_partial_clears(rec, image, aspect, (width, height), &plan, &views, || {
+                    if matches!(m.kind, MetaKind::Dcc { .. }) {
+                        self.refresh_carried_meta();
+                        self.stale_carried_meta(lo, hi)?;
+                        self.stale_held_meta(t.base)?;
+                    }
+                    Ok(())
+                })
+            }).map_err(PartialClearError::Recording)?;
         }
         // The tiles whose samples are gathered from sample 0 (`samplemap.rs`), recorded with the clears, before the pass that draws into the target.
         let samples = match m.kind {
@@ -203,7 +215,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 ImageStore::mark_written_cover(self, t.base, 0, 0, (r.layer, 1), Must::Rect { rect: (r.x, r.y, r.x + r.w, r.y + r.h), extent: (width, height) });
             }
             if clear.register {
-                self.active.register_clear_words.insert(t.base, [ctx_reg(regs, word0), ctx_reg(regs, word0 + 4)]);
+                let comp_swap = match m.kind { MetaKind::Cmask { comp_swap, .. } | MetaKind::Dcc { comp_swap, .. } => comp_swap, MetaKind::Htile { .. } => 0 };
+                self.active.register_clear_words.insert(t.base, create::RegisterClear { words: [ctx_reg(regs, word0), ctx_reg(regs, word0 + 4)], format: t.format, comp_swap });
             }
             let bits = unsafe { clear.value.uint32 };
             self.fill_line(format!("meta fill #{} {:#x}+{:#x} word {:#010x}: target {:#x} {:?} cleared to {bits:08x?} in {} rectangles of the blocks it holds",
@@ -212,6 +225,49 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.record_sample_gathers(io, slot, t, gathers);
         Ok(())
     }
+}
+
+/// The partial fill's clears of `plan`, recorded inside the caller's `graphics_scoped` scope: `graphics_work` opens the side batch of a live compute queue
+/// before the image is used (nothing of the fill was recorded before it). A graphics queue and a replay recorder: the same calls, in the same order.
+/// Cost: one rendering instance and one `vkCmdClearAttachments` per layer run of each clearing piece; on a live compute queue one batch split for the fill.
+pub(in crate::gpu::native_frame::images) fn record_partial_clears(rec: &mut dyn Recorder, image: vk::Image, aspect: vk::ImageAspectFlags, (width, height): (u32, u32), plan: &[PartialPiece], views: &[(u32, vk::ImageView)],
+    still_current: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if !rec.graphics_work() {
+        return Err(rec.failed().unwrap_or(COLOR_CLEAR_QUEUE));
+    }
+    rec.image_use(image, aspect, Use::Color);
+    let cmd = rec.graphics_utility_cmd();
+    if let Some(why) = rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(COLOR_CLEAR_CHANGED)) {
+        return Err(why);
+    }
+    still_current()?;
+    let d = &ctx().device;
+    for piece in plan {
+        let Some(clear) = &piece.clear else { continue };
+        let mut at = 0;
+        while at < clear.rects.len() {
+            let layer = clear.rects[at].layer;
+            let end = clear.rects[at..].iter().position(|r| r.layer != layer).map_or(clear.rects.len(), |n| at + n);
+            let view = views.iter().find(|(l, _)| *l == layer).map(|(_, v)| *v).expect("a view was made for each layer");
+            let attachment = [vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
+            let info = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width, height } })
+                .layer_count(1).color_attachments(&attachment);
+            let clear_attachment = [vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::COLOR, color_attachment: 0, clear_value: vk::ClearValue { color: clear.value } }];
+            let rects: Vec<vk::ClearRect> = clear.rects[at..end].iter().map(|r| vk::ClearRect {
+                rect: vk::Rect2D { offset: vk::Offset2D { x: r.x as i32, y: r.y as i32 }, extent: vk::Extent2D { width: r.w, height: r.h } },
+                base_array_layer: 0, layer_count: 1 }).collect();
+            // Vulkan Clear Commands: vkCmdClearAttachments clears all samples in the named rectangle; LOAD and STORE keep the rest of the image.
+            unsafe {
+                d.cmd_begin_rendering(cmd, &info);
+                d.cmd_clear_attachments(cmd, &clear_attachment, &rects);
+                d.cmd_end_rendering(cmd);
+            }
+            at = end;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -223,7 +279,7 @@ mod tests {
 
     fn target(width: u32, height: u32, layers: u32, samples: u32, sw_mode: u32) -> TargetSpec {
         TargetSpec { base: 0x2000, format: vk::Format::R8G8B8A8_UNORM, width, height, layers, slice: 0, slice_count: 1, sw_mode, compressed: true,
-            stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples, mip: 0, levels: 1, form: super::target_spec::ColorForm::Plain }
+            stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples, mip: 0, levels: 1, form: super::target_spec::ColorForm::Plain, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact }
     }
 
     fn cmask(size: u64, samples: u32) -> MetaBind {
@@ -321,19 +377,19 @@ mod tests {
         let whole = plan_partial(&[fill(0x2000, 0x3000, 0xC0C0_C0C0)], &m, &g, &t, words).unwrap();
         assert_eq!(pixels(&split[0].gather) + pixels(&split[1].gather), pixels(&whole[0].gather));
         // Beside DCC (`cmask_plan` with the DCC clear beside it): the clear state is illegal; reads sample 0 and expanded change nothing, no gather.
-        let beside = |word| metaclear::cmask_plan(&Ok(g), 1, t.width, t.height, 4, 0x2000, 0x3000, word, true, true);
+        let beside = |word| metaclear::cmask_plan(&Ok(g), 1, t.width, t.height, 4, 0x2000, 0x3000, word, true, 0);
         assert_eq!(beside(0xC0C0_C0C0).err(), Some(name::CMASK_FMASK_FILL_UNMODELED));
         let plan = beside(0xCECE_CECE).unwrap();
         assert!(plan.clear.is_empty() && plan.gather0.is_empty() && plan.unchanged);
         // One sample: 0 clears, 0xF is expanded, anything else is named.
-        let one = metaclear::cmask_plan(&Ok(g), 1, t.width, t.height, 1, 0, 0x1000, 0xFFFF_0000, false, true).unwrap();
+        let one = metaclear::cmask_plan(&Ok(g), 1, t.width, t.height, 1, 0, 0x1000, 0xFFFF_0000, false, 0).unwrap();
         assert_eq!(pixels(&one.clear), block / 2);
-        assert_eq!(metaclear::cmask_plan(&Ok(g), 1, t.width, t.height, 1, 0, 0x1000, 0xFFFF_000C, false, true).err(), Some(name::CMASK_CODE_UNNAMED));
+        assert_eq!(metaclear::cmask_plan(&Ok(g), 1, t.width, t.height, 1, 0, 0x1000, 0xFFFF_000C, false, 0).err(), Some(name::CMASK_CODE_UNNAMED));
         // No geometry: a piece that changes no tile still has its answer; one that does has the geometry's name.
         let none: Result<metaclear::MetaGeometry, &'static str> = Err(name::EXTENT_UNPROVEN);
-        assert!(metaclear::cmask_plan(&none, 1, t.width, t.height, 4, 0, 0x1000, 0xEEEE_EEEE, false, true).unwrap().unchanged);
-        assert_eq!(metaclear::cmask_plan(&none, 1, t.width, t.height, 4, 0, 0x1000, 0xEEEE_EEE0, false, true).err(), Some(name::EXTENT_UNPROVEN));
-        assert_eq!(metaclear::cmask_plan(&none, 1, t.width, t.height, 4, 0, 0x1000, 0xEEEE_EEE1, false, true).err(), Some(name::CMASK_CODE_UNNAMED));
+        assert!(metaclear::cmask_plan(&none, 1, t.width, t.height, 4, 0, 0x1000, 0xEEEE_EEEE, false, 0).unwrap().unchanged);
+        assert_eq!(metaclear::cmask_plan(&none, 1, t.width, t.height, 4, 0, 0x1000, 0xEEEE_EEE0, false, 0).err(), Some(name::EXTENT_UNPROVEN));
+        assert_eq!(metaclear::cmask_plan(&none, 1, t.width, t.height, 4, 0, 0x1000, 0xEEEE_EEE1, false, 0).err(), Some(name::CMASK_CODE_UNNAMED));
     }
 
     /// covcb2m3: a partial DCC fill clears the pixels of its blocks with the code's value (the code table is the whole fill's: 0xFF uncompressed and a
@@ -358,9 +414,80 @@ mod tests {
         assert_eq!(plan_partial(&[fill(0, b, word(0x10))], &m, &g, &t, None).err(), Some(name::DCC_COMP_TO_SINGLE));
         assert_eq!(plan_partial(&[fill(0, b, word(0x33))], &m, &g, &t, None).err(), Some(name::DCC_CODE_UNKNOWN));
         assert_eq!(plan_partial(&[fill(0, b, 0)], &dcc(true), &g, &t, None).err(), Some(name::DCC_SHARED_UNRESOLVED));
-        assert_eq!(plan_partial(&[fill(0, b / 2, 0)], &m, &g, &t, None).err(), Some(name::FILL_PARTIAL));
+        // covcb2m5: half a block of keys (and an odd byte run) is placed: a key byte of 4 byte pixels is 64 pixels, so the pixels are 64 for each byte.
+        let half = plan_partial(&[fill(0, b / 2, 0)], &m, &g, &t, None).unwrap();
+        assert_eq!(pixels(&half[0].clear.as_ref().unwrap().rects), u64::from(w) * u64::from(h) / 2);
+        let odd = plan_partial(&[fill(3, 8, 0)], &m, &g, &t, None).unwrap();
+        assert_eq!(pixels(&odd[0].clear.as_ref().unwrap().rects), 5 * 64);
+        // Only a one sample surface has DCC addresses (`HwlSupportComputeDccAddrFromCoord`): a fill inside a block of a multisampled target stays named.
+        let t4 = target(1920, 1080, 1, 4, 27);
+        assert_eq!(plan_partial(&[fill(0, b / 2, 0)], &m, &g, &t4, None).err(), Some(name::FILL_PARTIAL));
+        // Past the plane is named.
+        assert_eq!(plan_partial(&[fill(g.slice_bytes() - 2, g.slice_bytes() + 6, 0)], &m, &g, &t, None).err(), Some(name::FILL_PARTIAL));
         // The register clear code with proven words is the registers' colour.
         let plan = plan_partial(&[fill(0, b, word(0x20))], &m, &g, &t, Some([0x0403_0201, 0])).unwrap();
         assert!(plan[0].clear.as_ref().unwrap().register);
+    }
+
+    /// covcb2m5: a DCC fill that starts or ends inside a block clears exactly the pixels whose key bytes it holds: the run's pixels and a neighbouring run's are disjoint and together
+    /// the block's, a run of whole blocks gives the block rectangles as before (must change nothing), and a plane whose base carries the pipe xor is placed from its block origin.
+    #[test]
+    fn covcb2m5_partial_dcc_fill_inside_a_block() {
+        let t = target(1920, 1080, 1, 1, 27);
+        let g = metaclear::dcc_geometry(t.width, t.height, 4, 27, true, 1, false).unwrap();
+        let m = MetaBind { base: BASE, size: Ok(g.slice_bytes()), pipe_aligned: true, kind: MetaKind::Dcc { comp_swap: 0, words: [0, 0], shared: false } };
+        let b = g.block_bytes;
+        let cells = |p: &PartialPiece| -> std::collections::BTreeSet<(u32, u32, u32)> {
+            let mut set = std::collections::BTreeSet::new();
+            for r in p.clear.as_ref().unwrap().rects.iter() {
+                for y in r.y..r.y + r.h {
+                    for x in r.x..r.x + r.w {
+                        assert!(set.insert((r.layer, x, y)), "a pixel cleared twice");
+                    }
+                }
+            }
+            set
+        };
+        // Three runs that partition the first block: their pixels are disjoint and together the block's rectangle.
+        let plan = plan_partial(&[fill(0, 0x123, 0), fill(0x123, 0xC01, 0), fill(0xC01, b, 0)], &m, &g, &t, None).unwrap();
+        let sets: Vec<_> = plan.iter().map(cells).collect();
+        let mut all = std::collections::BTreeSet::new();
+        for s in &sets {
+            assert!(s.is_disjoint(&all));
+            all.extend(s.iter().copied());
+        }
+        let whole = plan_partial(&[fill(0, b, 0)], &m, &g, &t, None).unwrap();
+        assert_eq!(all, cells(&whole[0]));
+        assert_eq!(sets.iter().map(|s| s.len() as u64).collect::<Vec<_>>(), vec![0x123 * 64, 0xC01 * 64 - 0x123 * 64, (b - 0xC01) * 64]);
+        // Whole blocks are `blocks_area`'s rectangles, as before.
+        assert_eq!(whole[0].rects(), Some(&[AreaRect { layer: 0, x: 0, y: 0, w: g.block_w, h: g.block_h }][..]));
+        // A base carrying the pipe xor (0x500 here) has its blocks from the origin under it: the same pixels for the same bytes from the origin, whole blocks included.
+        let mx = MetaBind { base: BASE + 0x500, ..m };
+        let fx = |lo: u64, hi: u64| MetaFill { lo: BASE + lo, hi: BASE + hi, word: 0, index: 0 };
+        let whole_x = plan_partial(&[fx(0, b)], &mx, &g, &t, None).unwrap();
+        assert_eq!(whole_x[0].rects(), whole[0].rects());
+        let inside = plan_partial(&[fx(0, 0x100)], &mx, &g, &t, None).unwrap();
+        assert_eq!(cells(&inside[0]).len(), 0x100 * 64);
+        // A base whose low bits are no pipe xor addrlib can make is named.
+        let bad = MetaBind { base: BASE + 0x40, ..m };
+        assert_eq!(plan_partial(&[fx(0, b)], &bad, &g, &t, None).err(), Some(name::FILL_PARTIAL));
+    }
+
+    /// covcb2m5: no cap: a mixed CMASK word over a 4K plane is more than the old 4096 rectangles, and its pixels are all there.
+    #[test]
+    fn covcb2m5_runs_over_the_old_cap_are_cleared() {
+        let t = target(3840, 2048, 1, 4, 24);
+        let g = metaclear::cmask_geometry(t.width, t.height, 24, true, 1, false).unwrap();
+        let m = cmask(g.slice_bytes(), 4);
+        let words = Some([0x0403_0201, 0]);
+        // The four bytes of a dword differ (their tiles are 16 pixels apart in y and 64 in x: no neighbours merge): nibbles 0 (clear), 0xC (gathered) and 0xE (expanded, no change) over the
+        // whole plane, so the pieces are far more than the old 4096 rectangles, and the three sets tile the plane's pixels exactly.
+        let plan = plan_partial(&[fill(0, g.slice_bytes(), 0x0ECE_0CE0)], &m, &g, &t, words).unwrap();
+        let (clear, gather) = (plan[0].clear.as_ref().unwrap(), &plan[0].gather);
+        assert!(clear.rects.len() + gather.len() > 4096, "{} + {}", clear.rects.len(), gather.len());
+        // The picture is whole blocks of 64 by 16 pixel lane cells, so each of the 8 nibbles has an eighth of the tiles: the bytes 0xE0 (0, E), 0x0C (C, 0), 0xCE (E, C), 0x0E (E, 0) clear 3 of 8
+        // and gather 2 of 8; the other 3 change nothing.
+        let tiles = u64::from(t.width / 8) * u64::from(t.height / 8);
+        assert_eq!(pixels(&clear.rects) + pixels(gather), tiles * 5 / 8 * 64);
     }
 }

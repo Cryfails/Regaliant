@@ -54,10 +54,22 @@ pub(in crate::gpu::native_frame::images) struct Overlaps {
     pub(in crate::gpu::native_frame::images) cover_why: Option<&'static str>,
     /// The layers of a depth image (by base) whose stencil plane has HTILE and is known expanded (smem 3 read at a bind, no write since), `alias/stencil_meta.rs`.
     pub(in crate::gpu::native_frame::images) stencil_expanded: HashMap<u64, BTreeSet<u32>>,
+    /// Where the newest bytes of each stencil layer of the depth images are, the aspect's or the arena's (`alias/stencil_home.rs`, fixdwb1).
+    pub(in crate::gpu::native_frame::images) stencil_marks: stencil_home::StencilMarks,
 }
 
 /// Guest byte spans `[start, end)`, sorted and disjoint.
 pub(in crate::gpu::native_frame::images) type Spans = Vec<(u64, u64)>;
+
+/// What one write puts in the homes table (`home_plan`): each piece with its home, the spans it reached (sorted, may touch), whether
+/// those are the bytes of the cells its extent names, one span per cell, and whether a cell keeps the arena pieces under its padding.
+#[derive(Default)]
+struct HomePlan {
+    pieces: Vec<(u64, u64, Home)>,
+    spans: Spans,
+    exact: bool,
+    keep_padding: bool,
+}
 
 /// What another surface's write took from this image: the (level, layer) subresources whose bytes it reached. Reads of
 /// those, not of the others, are of unproven contents until a recorded write of their own. The whole image is
@@ -110,6 +122,14 @@ pub(in crate::gpu::native_frame::images) struct CreatedHoles<'a> {
 }
 
 /// Whether `layer` lies in the sorted disjoint runs `[first, end)` of `Entry::device_value`.
+/// The parts of the owed spans `owed` (`Record::alias`: lo, hi, source image) that meet `spans`, clipped to them.
+fn debts_meeting(owed: &[(u64, u64, u64)], spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    owed.iter().flat_map(|&(a, z, _)| spans.iter().filter_map(move |&(u, v)| {
+        let (lo, hi) = (a.max(u), z.min(v));
+        (lo < hi).then_some((lo, hi))
+    })).collect()
+}
+
 pub(in crate::gpu::native_frame::images) fn in_device_runs(runs: &[(u32, u32)], layer: u32) -> bool {
     runs.iter().any(|&(a, b)| a <= layer && layer < b)
 }
@@ -170,7 +190,10 @@ impl Entry {
     pub(in crate::gpu::native_frame::images) fn holes_for_plane(&self, plane: DsPlane, layers: (u32, u32)) -> CreatedHoles<'_> {
         let mut holes = self.holes();
         if let Some(contents) = &self.depth_contents {
-            if self.samples > 1 || (!self.pending.is_empty() && self.pending.iter().all(|n| matches!(n.as_str(), name::TARGET_HTILE | "target_depth" | name::TARGET_STENCIL))) {
+            if self.samples > 1 || (!self.pending.is_empty() && self.pending.iter().all(|n| {
+                matches!(n.as_str(), name::TARGET_HTILE | "target_depth" | name::TARGET_STENCIL)
+                    || (contents.restore_gap_only && n == hole::ARENA_GAP)
+            })) {
                 holes.whole = contents.missing(plane, layers);
             }
         }
@@ -326,6 +349,11 @@ pub(super) fn mark_alias_pending<D: ImageDiagnostics>(diagnostics: &D, e: &mut E
 
 #[path = "alias/creation.rs"]
 mod creation;
+#[path = "alias/reshape_colour.rs"]
+mod reshape_colour;
+#[path = "alias/mixed_start.rs"]
+mod mixed_start;
+pub(in crate::gpu::native_frame::images) use mixed_start::OrderedAliasTransfer;
 #[path = "alias/handoff.rs"]
 pub(in crate::gpu::native_frame::images) mod handoff;
 #[path = "alias/partial.rs"]
@@ -342,6 +370,10 @@ mod psword;
 mod stencil_meta;
 #[path = "alias/htile_part.rs"]
 mod htile_part;
+#[path = "alias/prt_fill.rs"]
+pub(in crate::gpu::native_frame::images) mod prt_fill;
+#[path = "alias/resident_reach.rs"]
+mod resident_reach;
 
 /// The names `alias_htile_partial_<why>` counts (`alias/htile_part.rs`).
 pub(in crate::gpu::native_frame::images) fn htile_partial_refusals() -> &'static [&'static str; 8] {
@@ -354,6 +386,8 @@ pub(in crate::gpu::native_frame::images) fn ps_word_refusals() -> &'static [&'st
 }
 #[path = "alias/stencil_msaa.rs"]
 pub(in crate::gpu::native_frame::images) mod stencil_msaa;
+#[path = "alias/stencil_home.rs"]
+pub(in crate::gpu::native_frame::images) mod stencil_home;
 
 #[cfg(test)]
 #[path = "alias/fiximgc_witnesses.rs"]
@@ -420,7 +454,666 @@ fn take_alias_cells<'a, P: EvaluationPolicy>(
     rdna::consume_decision!(P, evaluation, "image.alias.cells.consume", result)
 }
 
+/// Two independent guest allocations. The retained image can be from a different use of the same pool.
+#[derive(Clone, Copy, Debug)]
+struct StorageBounds {
+    held_end: u64,
+    data: (u64, u64),
+    meta: Option<(u64, u64)>,
+}
+
+impl StorageBounds {
+    fn clear_of(self, (lo, hi): (u64, u64)) -> bool {
+        let away = |(a, b)| b <= lo || hi <= a;
+        lo != 0 && lo < hi && hi != u64::MAX && away(self.data) && self.meta.is_none_or(away)
+    }
+}
+
+/// Valid only during this skipped write under the live image lock.
+struct SparseExclusions {
+    generation: u64,
+    partners: Vec<u64>,
+}
+
+type StorageRange = (u64, u64);
+type StorageFailure = (&'static str, Option<StorageRange>);
+
+/// Direct offsets answer only whether this writer can touch the other image.
+/// writer_protected concerns attribution of prior CPU/alias writes. We neither
+/// import bytes nor certify any writer. Compare physical offsets even across
+/// different lifetimes, and reject any missing or non-direct byte.
+fn storage_separate(
+    writer: [Option<StorageRange>; 4], partner: [Option<StorageRange>; 3],
+    generation: u64, log: &dyn sparse::feed::MapLog,
+) -> Result<(), StorageFailure> {
+    // The descriptor DCC may be a subrange of the held target's DCC.
+    // Coalesce same-side overlaps before asking for one map snapshot.
+    let mut spans: Vec<_> = writer.into_iter().flatten().map(|r| (r, 0usize))
+        .chain(partner.into_iter().flatten().map(|r| (r, 1usize))).collect();
+    spans.sort_unstable();
+    let mut ranges = Spans::new();
+    let mut sides = Vec::new();
+    for ((lo, hi), side) in spans {
+        if lo == 0 || hi <= lo || hi == u64::MAX || hi - lo > 256 << 20 { return Err(("invalid_guest_range", Some((lo, hi)))); }
+        if let Some((_, end)) = ranges.last_mut() && lo < *end {
+            if sides.last() != Some(&side) { return Err(("guest_overlap", Some((lo, hi.min(*end))))); }
+            *end = (*end).max(hi);
+        } else {
+            ranges.push((lo, hi));
+            sides.push(side);
+        }
+    }
+    if !sides.contains(&0) || !sides.contains(&1) { return Err(("missing_range", None)); }
+    let runs = log.direct_runs(generation, &ranges).ok_or(("direct_snapshot_missing", None))?;
+    if runs.len() > 1024 { return Err(("direct_run_limit", None)); }
+    let mut physical = Vec::with_capacity(runs.len());
+    let mut runs = runs.into_iter();
+    for ((mut next, end), side) in ranges.into_iter().zip(sides) {
+        while next < end {
+            let gap = if side == 0 { "writer_direct_gap" } else { "partner_direct_gap" };
+            let run = runs.next().ok_or((gap, Some((next, end))))?;
+            if run.guest > next { return Err((gap, Some((next, end.min(run.guest))))); }
+            let b = run.backing;
+            if run.guest != next || b.lifetime == 0 || b.len == 0 || b.len > end - next {
+                return Err(("invalid_direct_run", Some((next, end))));
+            }
+            let hi = b.physical.checked_add(b.len).ok_or(("physical_overflow", Some((next, end))))?;
+            physical.push((b.physical, hi, side));
+            next += b.len;
+        }
+    }
+    if runs.next().is_some() { return Err(("unexpected_direct_run", None)); }
+    physical.sort_unstable();
+    let mut high = [0; 2];
+    for (lo, hi, side) in physical {
+        if lo < high[1 - side] { return Err(("physical_overlap", Some((lo, hi.min(high[1 - side]))))); }
+        high[side] = high[side].max(hi);
+    }
+    if log.generation() != generation { return Err(("map_changed", None)); }
+    Ok(())
+}
+
+type OutputSpans = [Option<StorageRange>; 4];
+type GroupOutput = (usize, u64, OutputSpans);
+
+/// Match the register-only writer census, which conservatively includes every
+/// enabled slot even when the pixel shader's export mask omits one.
+fn skipped_draw_color_output(regs: &Regs) -> Result<Option<GroupOutput>, &'static str> {
+    if [0x28808, 0x28BE0, 0x28238, 0x2823C, 0x28714, 0x28800, 0x2800C]
+        .into_iter().any(|addr| !regs.proven_addr(addr))
+    { return Err("unproven_color_selector"); }
+    if targets::cb_mode(regs) != 1 || targets::ctx(regs, 0x28BE0) & 7 != 0 {
+        return Err("color_mode_or_msaa");
+    }
+    let selected = targets::ColorSelect::of(regs, 0xff);
+    let mut slots = (0..8).filter(|&slot| selected.mask(slot) != 0);
+    let slot = slots.next().ok_or("missing_color_output")?;
+    if slots.next().is_some() { return Err("multiple_color_outputs"); }
+    skipped_slot_color_output(regs, slot)
+}
+
+/// The census of one selected slot of a skipped draw, whatever its other slots: what the colour route (`alias_refused_color_target`)
+/// books for that slot. A draw with several outputs books each slot alone, so its census is this, not `multiple_color_outputs`.
+fn skipped_slot_color_output(regs: &Regs, slot: usize) -> Result<Option<GroupOutput>, &'static str> {
+    if [0x28808, 0x28BE0, 0x28238, 0x2823C, 0x28714, 0x28800, 0x2800C]
+        .into_iter().any(|addr| !regs.proven_addr(addr))
+    { return Err("unproven_color_selector"); }
+    if targets::cb_mode(regs) != 1 || targets::ctx(regs, 0x28BE0) & 7 != 0 {
+        return Err("color_mode_or_msaa");
+    }
+    if slot >= 8 || targets::ColorSelect::of(regs, 0xff).mask(slot) == 0 { return Err("missing_color_output"); }
+    let i = slot as u32;
+    skipped_color_plane_registers(regs, i)?;
+    // Selection alone does not bind a target. Match draw's skipped-write
+    // census only after the selector and the selected plane registers are
+    // proven. A bad or unavailable descriptor is still an unknown write.
+    let spec = match color_target_spec(regs, i) {
+        Ok(spec) => spec,
+        Err(name::TARGET_UNBOUND) => return Ok(None),
+        Err(why) => return Err(why),
+    };
+    Ok(Some((slot, spec.base, skipped_color_planes(regs, i, &spec)?)))
+}
+
+fn skipped_color_plane_registers(regs: &Regs, i: u32) -> Result<(), &'static str> {
+    let info_addr = color_info_addr(i);
+    let info = targets::ctx(regs, info_addr);
+    if color_view_inputs(i).into_iter().chain([info_addr, 0x28C74 + 0x3C * i, 0x28EC0 + 4 * i])
+        .any(|addr| !regs.proven_addr(addr))
+        || info & (1 << 28) != 0 && color_dcc_inputs(i).into_iter().any(|addr| !regs.proven_addr(addr))
+        || info & (3 << 13) != 0 && [0x28C7C + 0x3C * i, 0x28E60 + 4 * i].into_iter().any(|addr| !regs.proven_addr(addr))
+        || info & (1 << 14) != 0 && [0x28C84 + 0x3C * i, 0x28E80 + 4 * i].into_iter().any(|addr| !regs.proven_addr(addr))
+    { return Err("unproven_color_plane_register"); }
+    Ok(())
+}
+
+fn skipped_color_planes(regs: &Regs, i: u32, spec: &TargetSpec) -> Result<OutputSpans, &'static str> {
+    if spec.samples != 1 || spec.form != ColorForm::Plain { return Err("color_target_shape"); }
+    let bytes = target_bytes(spec, false)?;
+    let end = bytes.base.checked_add(bytes.len).ok_or("color_target_extent")?;
+    let [cmask, fmask] = color_aux_write_void(regs, i);
+    let spans = [Some((bytes.base, end)), color_meta_write_void(regs, i), cmask, fmask];
+    if spans.iter().flatten().any(|&(lo, hi)| lo == 0 || lo >= hi || hi == u64::MAX) {
+        return Err("unbounded_color_plane");
+    }
+    Ok(spans)
+}
+
+fn draw_color_separate(
+    target: OutputSpans, extra: OutputSpans, partner: [Option<StorageRange>; 3],
+    generation: u64, log: &dyn sparse::feed::MapLog,
+) -> bool {
+    storage_separate(target, partner, generation, log).is_ok()
+        && (extra[1..].iter().flatten().all(|span| target.contains(&Some(*span)))
+            || storage_separate(extra, partner, generation, log).is_ok())
+}
+
+#[derive(Default)]
+struct StorageGroupProbe {
+    slot: Option<usize>,
+    failure: Option<StorageFailure>,
+    writer_spans: Option<OutputSpans>,
+    partner_spans: [Option<StorageRange>; 3],
+}
+
+impl StorageGroupProbe {
+    fn note(&mut self, slot: usize, failure: StorageFailure, writer: OutputSpans, partner: [Option<StorageRange>; 3]) {
+        *self = Self { slot: Some(slot), failure: Some(failure), writer_spans: Some(writer), partner_spans: partner };
+    }
+}
+
+/// A strict, single-slice storage view. Use the full padded mip chain and DCC
+/// allocation as bounds even when the view selects just one of its levels.
+fn group_descriptor(t: &Tsharp) -> Result<(StorageRange, Option<StorageRange>), &'static str> {
+    if t.ty != 9 || t.base_level > t.last_level || t.last_level > t.max_mip
+        || t.base_array != 0 || t.depth != 1 || t.sw_mode == 0
+        || is_unbound(&t.raw) || is_unbound_base(t.base) || is_null_stand_in(t.base)
+    { return Err("descriptor_shape"); }
+    let spec = texture_spec_view(&t.raw, false, ImageUses::default(), true)?;
+    let layout = spec.layout.as_ref().map_err(|_| "layout")?;
+    let block = 1u64.checked_shl(layout.block_log2).ok_or("block")?;
+    let bytes = texture_write_bytes(&t.raw)?;
+    // The normal view decode can clamp a malformed mip range. Excluding a
+    // partner requires the declared chain itself to have a proven extent.
+    // The storage decoder binds BASE_LEVEL even when the original descriptor
+    // names a range. Check the decoded view without shrinking either allocation.
+    let storage = Tsharp { last_level: t.base_level, ..*t };
+    if spec.t != storage || spec.levels != t.max_mip + 1 || (spec.view_levels, spec.layers, spec.samples) != (1, 1, 1)
+        || layout.mips.len() != spec.levels as usize
+        || t.base == 0 || t.base % block != 0 || bytes.base != t.base || bytes.len != layout.slice_size || bytes.len == 0
+    { return Err("descriptor_span"); }
+    let data = (t.base, t.base.checked_add(bytes.len).ok_or("data_overflow")?);
+    let dcc = if spec.dcc {
+        let (base, size) = texture_dcc_meta(&spec)?;
+        let end = base.checked_add(size).ok_or("dcc_overflow")?;
+        if base == 0 || size == 0 || base % 4096 != 0 || (base < data.1 && data.0 < end) { return Err("dcc_span"); }
+        Some((base, end))
+    } else { None };
+    Ok((data, dcc))
+}
+
+fn group_separate(outputs: &[GroupOutput], partner: [Option<StorageRange>; 3],
+    generation: u64, log: &dyn sparse::feed::MapLog, probe: Option<&mut StorageGroupProbe>,
+) -> Result<(), &'static str> {
+    if !(2..=4).contains(&outputs.len()) || partner[0].is_none() { return Err("incomplete"); }
+    for &(slot, _, spans) in outputs {
+        let result = if spans[0].is_some() {
+            storage_separate(spans, partner, generation, log)
+        } else {
+            Err(("missing_output_data", None))
+        };
+        if let Err(error) = result {
+            if let Some(probe) = probe { probe.note(slot, error, spans, partner); }
+            return Err("overlap_or_unmapped");
+        }
+    }
+    Ok(())
+}
+
+/// A mask bit alone means at least one tile. Require the entire published
+/// binding, including tails and opaque metadata. Bound work on skipped writes.
+fn storage_bound(e: &Entry, base: u64, rec: &sparse::make::SparseRecord) -> bool {
+    storage_bound_chain(e, base, rec, 1).is_some()
+}
+
+fn storage_bound_chain(e: &Entry, base: u64, rec: &sparse::make::SparseRecord, levels: u32) -> Option<StorageRange> {
+    let layout = e.layout.as_ref().ok()?;
+    let held_end = base.checked_add(layout.slice_size)?;
+    if !(1..=16).contains(&levels) || (e.levels, e.layers, e.samples) != (levels, 1, 1)
+        || e.image == vk::Image::null() || (rec.image, rec.layers, rec.levels) != (e.image, 1, levels)
+        || rec.compressed || rec.stencil.is_some() || rec.extra.stencil.is_some()
+        || e.stencil.is_some() || e.depth_layout.is_some() || layout.mips.len() != levels as usize
+        || layout.thick.is_some() || layout.msaa.is_some() || layout.repack
+        || rec.geom.len() != levels as usize || (rec.geom[0].texel_w, rec.geom[0].texel_h, rec.geom[0].depth) != (e.width, e.height, 1)
+        || rec.block_mode != sparse::units::block_mode(layout, &rec.fs)
+        || rec.units.is_empty() || rec.units.len() > 4096 || !rec.mask.resident(0, 0)
+        || layout.slice_size == 0 || layout.slice_size > 256 << 20 || e.slice != Some(layout.slice_size)
+        || e.range != Some((base, layout.slice_size))
+    { return None; }
+    if levels > 1 {
+        storage_chain_cells(e, base, layout, rec)?;
+    }
+    let expected = sparse::units::units_of_planes(layout, base, 1, levels, &[], &rec.fs, None, rec.extra.meta.as_ref()).ok()?;
+    (expected == rec.units && rec.units.iter().all(|&(part, _)| rec.place(part).is_some_and(|p| p.bytes() > 0)))
+        .then_some((base, held_end))
+}
+
+/// Use the held image's padded mip bytes and device extents. Guest tail mips
+/// may share the first block, but no other overlap or gap proves a whole slice.
+fn storage_chain_cells(e: &Entry, base: u64, layout: &NativeLayout, rec: &sparse::make::SparseRecord) -> Option<()> {
+    let block = 1u64.checked_shl(layout.block_log2)?;
+    if layout.linear || layout.sw != e.sw_mode || base % block != 0 || e.width == 0 || e.height == 0 || e.depth != 1 {
+        return None;
+    }
+    let mut next = layout.slice_size;
+    for (level, (mip, geom)) in layout.mips.iter().zip(&rec.geom).enumerate() {
+        let level = level as u32;
+        let [w, h, d] = sparse::bindcheck::level_extent([e.width, e.height, 1], level);
+        if (geom.texel_w, geom.texel_h, geom.depth, geom.width, geom.height) != (w, h, d, w, h)
+            || (mip.texel_w, mip.texel_h, mip.width, mip.height) != (w, h, w, h)
+            || !rec.mask.resident(0, level)
+        { return None; }
+        let (offset, bytes) = sparse::units::level_range(layout, level)?;
+        let end = offset.checked_add(bytes)?;
+        if bytes == 0 || end > layout.slice_size
+            || (end != next && !(mip.tail.is_some() && offset == 0 && next == 0))
+            || e.cell_span(level, 0) != Some((base.checked_add(offset)?, base.checked_add(end)?))
+        { return None; }
+        next = offset;
+    }
+    (next == 0).then_some(())
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
+    fn smaller_storage(&self, t: &Tsharp) -> Option<(StorageBounds, Option<SparseExclusions>)> {
+        let held = self.active.surfaces.get(&t.base)?;
+        if t.ty != 9 || t.base_level | t.last_level | t.max_mip | t.base_array != 0 || t.depth != 1
+            || self.canon(t.base) != t.base || !self.aliases.overlap.contains_key(&t.base)
+            || held.aspect != vk::ImageAspectFlags::COLOR || held.volume || held.dense.is_some()
+            || !held.device_value.is_empty() || (held.levels, held.layers, held.samples) != (1, 1, 1)
+            || held.sw_mode != t.sw_mode || t.sw_mode == 0 || t.width > held.width || t.height > held.height
+            || (held.width, held.height) == (t.width, t.height) {
+            return None;
+        }
+        let partners = self.aliases.overlap.get(&t.base)?;
+        if held.sparse.is_some() {
+            let ledger = &self.contents.ledger;
+            if !self.retirement.live_retire || !self.sparse.attached() || !partners.iter().any(|&b| {
+                let key = (b, 0, 0);
+                ledger.recorded.contains(&key) && !ledger.refused.contains(&key) && ledger.cover_full(&key)
+            }) { return None; }
+        }
+        // The strict storage decode and the same one-slice tiled extent used by texture_write_span.
+        let spec = texture_spec_view(&t.raw, false, ImageUses::default(), true).ok()?;
+        let layout = spec.layout.as_ref().ok()?;
+        let block = 1u64.checked_shl(layout.block_log2)?;
+        let len = layout.slice_size;
+        let old = held.layout.as_ref().ok()?.slice_size;
+        if spec.t != *t || spec.format != held.format || (spec.levels, spec.layers, spec.samples) != (1, 1, 1)
+            || t.base % block != 0 || len == 0 || len >= old || held.range != Some((t.base, old))
+            || held.cell_span(0, 0) != Some((t.base, t.base.checked_add(old)?)) {
+            return None;
+        }
+        let data = (t.base, t.base.checked_add(len)?);
+        let meta = if spec.dcc {
+            let (base, size) = texture_dcc_meta(&spec).ok()?;
+            let end = base.checked_add(size)?;
+            if size == 0 || base % 4096 != 0 || (base < data.1 && data.0 < end) { return None; }
+            Some((base, end))
+        } else { None };
+        let bound = StorageBounds { held_end: t.base.checked_add(old)?, data, meta };
+        let Some(id) = held.sparse else {
+            return partners.iter().any(|&b| self.storage_misses(bound, b, false)).then_some((bound, None));
+        };
+        let owner_meta = self.meta_span(t.base, held);
+        if held.compressed() && owner_meta.is_none() { return None; }
+        let writer = [Some(data), meta, owner_meta, self.aliases.color_meta.get(&t.base).copied()];
+        let proof = self.sparse_exclusions(t.base, held, id, bound, |p, generation, log| {
+            storage_separate(writer, p, generation, log).is_ok()
+        })?;
+        Some((bound, Some(proof)))
+    }
+
+    fn sparse_exclusions(
+        &self, base: u64, held: &Entry, id: sparse::SparseId, bound: StorageBounds,
+        separate: impl Fn([Option<StorageRange>; 3], u64, &dyn sparse::feed::MapLog) -> bool,
+    ) -> Option<SparseExclusions> {
+        // Poll and pending-work publication both take the image lock before the feed lock.
+        let partners = self.aliases.overlap.get(&base)?;
+        if !partners.iter().any(|&b| self.storage_misses(bound, b, true)) { return None; }
+        let pending = self.sparse.pending.as_ref()?;
+        let lane = self.sparse.lane.as_ref()?;
+        let log = &sparse::feed::KernelLog;
+        let generation = sparse::feed::MapLog::generation(log);
+        if pending.waiting() || lane.with(|feed, binder| binder.is_none() || feed.image_count() < 2 || feed.gate().moved(log))
+            || !storage_bound(held, base, self.sparse.record(id)?) { return None; }
+        let kept = self.separate_sparse_partners(partners, held, bound, generation, log, separate);
+        if kept.is_empty() || pending.waiting() || sparse::feed::MapLog::generation(log) != generation { return None; }
+        Some(SparseExclusions { generation, partners: kept })
+    }
+
+    fn separate_sparse_partners(
+        &self, partners: &[u64], held: &Entry, bound: StorageBounds, generation: u64, log: &dyn sparse::feed::MapLog,
+        separate: impl Fn([Option<StorageRange>; 3], u64, &dyn sparse::feed::MapLog) -> bool,
+    ) -> Vec<u64> {
+        let mut kept = Vec::new();
+        for &b in partners.iter().filter(|&&b| self.storage_misses(bound, b, true)).take(8) {
+            let p = &self.active.surfaces[&b];
+            if p.image == held.image || self.canon(b) != b
+                || !p.sparse.and_then(|id| self.sparse.record(id)).is_some_and(|r| storage_bound(p, b, r))
+            { continue; }
+            let partner = [p.cell_span(0, 0), self.meta_span(b, p), self.aliases.color_meta.get(&b).copied()];
+            if partner[0].is_some() && separate(partner, generation, log) {
+                kept.push(b);
+            }
+        }
+        kept
+    }
+
+    fn storage_misses(&self, bounds: StorageBounds, b: u64, sparse: bool) -> bool {
+        let Some(p) = self.active.surfaces.get(&b) else { return false };
+        let key = (b, 0, 0);
+        let ledger = &self.contents.ledger;
+        if !ledger.recorded.contains(&key) || ledger.refused.contains(&key) || !ledger.cover_full(&key) { return false; }
+        // No partial cell exceptions. Keep the old marks for complex backing or uncertain compression state.
+        if p.aspect != vk::ImageAspectFlags::COLOR || p.volume || (p.levels, p.layers, p.samples) != (1, 1, 1) || p.sparse.is_some() != sparse
+            || p.dense.is_some() || p.stencil.is_some() || p.depth_layout.is_some() || p.layout.is_err()
+            || p.slice.is_none_or(|n| n == 0) || !p.device_value.is_empty() {
+            return false;
+        }
+        let Some((lo, len)) = p.range else { return false };
+        if lo != b || p.slice != Some(len) || !lo.checked_add(len).is_some_and(|hi| bounds.clear_of((lo, hi))) { return false; }
+        let meta = self.meta_span(b, p);
+        (!p.compressed() || meta.is_some()) && meta.is_none_or(|m| bounds.clear_of(m))
+            && self.aliases.color_meta.get(&b).is_none_or(|&m| bounds.clear_of(m))
+    }
+
+    /// Rebuild every output under this call's image lock. Do not reuse any
+    /// Entry or exclusions from a previous owner's refusal.
+    fn group_ranges(&self, owner: &Tsharp, group: &issue::seam::SkippedStorageGroup)
+        -> Result<Vec<GroupOutput>, (&'static str, Option<usize>)>
+    {
+        if let Some(why) = group.veto { return Err((why, None)); }
+        if !(2..=4).contains(&group.outputs.len()) || !group.outputs.iter().any(|(_, raw)| raw.as_ref() == Some(&owner.raw)) {
+            return Err(("incomplete", None));
+        }
+        let color = self.active.surfaces.get(&owner.base).ok_or(("owner_absent", None))?;
+        if color.aspect != vk::ImageAspectFlags::COLOR { return Err(("owner_aspect", None)); }
+        let mut outputs = Vec::with_capacity(group.outputs.len());
+        for &(slot, raw) in &group.outputs {
+            let at_slot = |why| (why, Some(slot));
+            let t = Tsharp::decode(&raw.ok_or_else(|| at_slot("missing_descriptor"))?);
+            let (mut data, dcc) = group_descriptor(&t).map_err(at_slot)?;
+            if self.canon(t.base) != t.base || outputs.iter().any(|&(_, base, _)| base == t.base) {
+                return Err(at_slot("ambiguous_owner"));
+            }
+            // meta_span for COLOR looks up the last bound DCC by base. Keep
+            // this lookup even for an unheld output, just like alias metadata.
+            let held_meta = self.meta_span(t.base, color);
+            let held = self.active.surfaces.get(&t.base);
+            // A parked sibling may have a different layout and no current
+            // binding proof. Its presence vetoes the group's exclusion.
+            if t.base != owner.base && self.contents.parked.get(&t.base).is_some_and(|v| !v.is_empty()) {
+                return Err(at_slot("parked_output"));
+            }
+            if let Some(e) = held {
+                if e.aspect != vk::ImageAspectFlags::COLOR || e.volume || e.dense.is_some() || !e.device_value.is_empty()
+                { return Err(at_slot("output_backing_shape")); }
+                if !(1..=16).contains(&e.levels) || (e.layers, e.samples) != (1, 1) {
+                    return Err(at_slot("output_backing_subresources"));
+                }
+                if e.compressed() && held_meta.is_none() {
+                    return Err(at_slot("output_missing_bound_dcc"));
+                }
+                let rec = e.sparse.and_then(|id| self.sparse.record(id)).ok_or_else(|| at_slot("output_missing_sparse_record"))?;
+                let actual = storage_bound_chain(e, t.base, rec, e.levels)
+                    .ok_or_else(|| at_slot("output_inexact_sparse_binding"))?;
+                if e.levels > 1 {
+                    // The last metadata span is keyed by base. An unrelated
+                    // shape's span cannot certify this held compressed chain.
+                    if e.compressed() && (actual != data || held_meta != dcc
+                        || (e.width, e.height, e.levels, e.sw_mode) != (t.width, t.height, t.max_mip + 1, t.sw_mode)
+                        || !vkformat::resolve(t.format).is_ok_and(|f| f.format == e.format))
+                    { return Err(at_slot("output_inexact_bound_dcc")); }
+                    // Both allocations start at t.base. Include any bytes the
+                    // complete held chain adds to the descriptor's allocation.
+                    data.1 = data.1.max(actual.1);
+                }
+            }
+            outputs.push((slot, t.base, [Some(data), dcc, held_meta, self.aliases.color_meta.get(&t.base).copied()]));
+        }
+        Ok(outputs)
+    }
+
+    fn group_bounds(&self, t: &Tsharp, group: &issue::seam::SkippedStorageGroup,
+        probe_partner: Option<u64>, probe: &mut StorageGroupProbe,
+    ) -> Result<(StorageBounds, SparseExclusions), &'static str>
+    {
+        if let Some(why) = group.veto { return Err(why); }
+        let log = &sparse::feed::KernelLog;
+        if !self.retirement.live_retire || sparse::feed::MapLog::generation(log) != group.generation { return Err("map_changed"); }
+        let pending = self.sparse.pending.as_ref().ok_or("no_feed")?;
+        if pending.waiting() { return Err("pending"); }
+        // The owner's normal sparse proof already requires complete binding,
+        // current feed, a smaller view and recorded, full, unrefused partners.
+        let Some((bound, Some(mut proof))) = self.smaller_storage(t) else { return Err("owner_or_partner"); };
+        if proof.generation != group.generation { return Err("map_changed"); }
+        let outputs = self.group_ranges(t, group).map_err(|(why, slot)| {
+            probe.slot = slot;
+            why
+        })?;
+        proof.partners.retain(|&b| {
+            let p = &self.active.surfaces[&b];
+            let partner = [p.cell_span(0, 0), self.meta_span(b, p), self.aliases.color_meta.get(&b).copied()];
+            let selected = probe_partner == Some(b);
+            if let Some(&(slot, _, spans)) = outputs.iter().find(|&&(_, base, _)| {
+                base == b || self.active.surfaces.get(&base).is_some_and(|e| e.image == p.image)
+            }) {
+                if selected { probe.note(slot, ("shared_output_image", None), spans, partner); }
+                return false;
+            }
+            group_separate(&outputs, partner, group.generation, log, selected.then_some(&mut *probe)).is_ok()
+        });
+        if proof.partners.is_empty() { return Err("group_overlap_or_unmapped"); }
+        if pending.waiting() || sparse::feed::MapLog::generation(log) != group.generation { return Err("map_changed"); }
+        Ok((bound, proof))
+    }
+
+    pub(in crate::gpu::native_frame::images) fn alias_refused_group(
+        &mut self, t: &Tsharp, extent: Extent, group: &issue::seam::SkippedStorageGroup,
+    ) {
+        static REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let probe_partner = if self.retirement.live_retire {
+            self.aliases.overlap.get(&t.base).and_then(|partners| {
+                partners.iter().copied().find(|&b| crate::gpu::native_frame::draw::attachment_probe(b, &REPORTS))
+            })
+        } else { None };
+        let mut probe = StorageGroupProbe::default();
+        let result = self.group_bounds(t, group, probe_partner, &mut probe);
+        if let Some(b) = probe_partner {
+            let reason = match &result {
+                Ok((_, proof)) if proof.partners.contains(&b) => "candidate",
+                Ok(_) => "partner_excluded",
+                Err(why) => *why,
+            };
+            crate::info!("NFRAME LIVE attachment_probe storage_group cmd={} writer={:#x} partner={b:#x} decision={reason} generation={}->{} slots_raw={:x?} failed_slot={:?} backing_failure={:x?} writer_data_dcc_bound_alias={:x?} partner_data_bound_alias={:x?}",
+                compute::cmd_name(self.contents.ledger.cmd), t.base, group.generation,
+                crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire), group.outputs,
+                probe.slot, probe.failure, probe.writer_spans, probe.partner_spans);
+        }
+        let bounds = result.ok().map(|(bound, proof)| (bound, Some(proof)));
+        let path = if bounds.is_some() { "direct_storage" } else { "direct" };
+        self.alias_write_unrun(t.base, extent, path, bounds);
+    }
+
+    pub(in crate::gpu::native_frame::images) fn alias_refused_storage(&mut self, t: &Tsharp, extent: Extent) {
+        let bounds = self.smaller_storage(t);
+        self.alias_write_unrun(t.base, extent, "direct_storage", bounds);
+    }
+
+    /// A skipped or refused command would have written `extent` of the surface at `base`: its partners are marked as by any write,
+    /// and the bytes it reached are nobody's the engine proves (`Home::Unknown`, homes.rs). The writer's image never received them,
+    /// so the homes table never names its cell for them (a refill would otherwise copy the image's older texels over the skipped bytes).
+    pub(in crate::gpu::native_frame::images) fn alias_refused_extent(&mut self, base: u64, extent: Extent) {
+        self.alias_write_unrun(base, extent, "direct", None);
+    }
+
+    fn alias_write_unrun(&mut self, base: u64, extent: Extent, path: &'static str,
+        bounds: Option<(StorageBounds, Option<SparseExclusions>)>,
+    ) {
+        self.alias_write_by(base, extent, false, false, path, bounds, true);
+    }
+
+    /// Keep a sparse partner only with independent proof it misses every plane
+    /// of the skipped color write. The caller still refuses the target itself.
+    pub(in crate::gpu::native_frame::images) fn alias_refused_color_target(
+        &mut self, spec: &TargetSpec, regs: &Regs, slot: u32,
+    ) {
+        let extent = Some((spec.mip, spec.mip, spec.store_layers()));
+        let bounds = self.skipped_color_bounds(spec, regs, slot).map(|(bound, proof)| (bound, Some(proof)));
+        if bounds.is_none() { self.trace_refused_outputs(spec.base, regs, "color", "no_color_exclusion", Some(slot)); }
+        let path = if bounds.is_some() { "direct_color" } else { "direct" };
+        self.alias_write_unrun(spec.base, extent, path, bounds);
+    }
+
+    fn skipped_color_bounds(&self, spec: &TargetSpec, regs: &Regs, slot: u32) -> Option<(StorageBounds, SparseExclusions)> {
+        let base = spec.base;
+        if !self.retirement.live_retire || !self.sparse.attached() || self.canon(base) != base
+            || !self.aliases.overlap.contains_key(&base)
+        { return None; }
+        let held = self.active.surfaces.get(&base)?;
+        let id = held.sparse?;
+        let (bound, target, extra) = self.skipped_color_spans(spec, regs, slot, held)?;
+        let proof = self.sparse_exclusions(base, held, id, bound, |p, generation, log| {
+            draw_color_separate(target, extra, p, generation, log)
+        })?;
+        Some((bound, proof))
+    }
+
+    fn skipped_color_spans(
+        &self, spec: &TargetSpec, regs: &Regs, slot: u32, held: &Entry,
+    ) -> Option<(StorageBounds, OutputSpans, OutputSpans)> {
+        if held.aspect != vk::ImageAspectFlags::COLOR || held.volume || held.dense.is_some()
+            || !held.device_value.is_empty() || (held.levels, held.layers, held.samples) != (1, 1, 1)
+            || (spec.levels, spec.layers, spec.samples, spec.mip, spec.slice, spec.slice_count) != (1, 1, 1, 0, 0, 1)
+            || spec.format != held.format || spec.sw_mode != held.sw_mode || spec.sw_mode == 0
+            || spec.width > held.width || spec.height > held.height
+            || (spec.width, spec.height) == (held.width, held.height)
+            || !regs.proven_addr(0x28808) || !regs.proven_addr(0x28BE0)
+            || targets::cb_mode(regs) != 1 || targets::ctx(regs, 0x28BE0) & 7 != 0
+        { return None; }
+        let layout = held.layout.as_ref().ok()?;
+        let held_end = spec.base.checked_add(layout.slice_size)?;
+        if held.range != Some((spec.base, layout.slice_size))
+            || held.cell_span(0, 0) != Some((spec.base, held_end))
+        { return None; }
+        skipped_color_plane_registers(regs, slot).ok()?;
+        let target = skipped_color_planes(regs, slot, spec).ok()?;
+        let data = target[0]?;
+        if data.0 != spec.base || data.1 >= held_end { return None; }
+        let owner_meta = self.meta_span(spec.base, held);
+        if held.compressed() && owner_meta.is_none() { return None; }
+        let bound = StorageBounds { held_end, data, meta: target[1] };
+        let extra = [Some(data), owner_meta, self.aliases.color_meta.get(&spec.base).copied(), None];
+        Some((bound, target, extra))
+    }
+
+    /// Prove all outputs of the skipped draw against each retained partner at
+    /// the same sparse map generation. Color writes are still booked normally.
+    pub(in crate::gpu::native_frame::images) fn alias_refused_storage_with_colors(
+        &mut self, t: &Tsharp, extent: Extent, regs: &Regs,
+    ) {
+        let result = self.draw_storage_color_bounds(t, regs);
+        if let Err(why) = result.as_ref() {
+            self.trace_refused_outputs(t.base, regs, "storage_color", why, None);
+        }
+        if let Ok((bound, proof)) = result {
+            self.alias_write_unrun(t.base, extent, "direct_storage", Some((bound, Some(proof))));
+        } else {
+            self.alias_refused_extent(t.base, extent);
+        }
+    }
+
+    /// `slot`: the colour route books that slot alone (its census), the storage route every colour output of the draw.
+    fn trace_refused_outputs(&self, base: u64, regs: &Regs, route: &'static str, why: &'static str, slot: Option<u32>) {
+        if !self.retirement.live_retire { return; }
+        static REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let Some(partner) = self.aliases.overlap.get(&base).and_then(|list| list.iter().copied().find(|&p|
+            self.contents.ledger.cover_full(&(p, 0, 0)) && crate::gpu::native_frame::draw::attachment_probe(p, &REPORTS)))
+        else { return };
+        let target = match slot {
+            Some(slot) => skipped_slot_color_output(regs, slot as usize),
+            None => skipped_draw_color_output(regs),
+        };
+        let shape = target.as_ref().ok().and_then(Option::as_ref).map(|(_, addr, _)| {
+            let held = self.active.surfaces.get(addr).map(|e|
+                (e.width, e.height, e.levels, e.layers, e.samples, e.aspect.as_raw(), e.range, e.sparse, e.dense.is_some(), e.device_value.len()));
+            (self.canon(*addr), self.contents.parked.get(addr).map_or(0, |p| p.len()), held)
+        });
+        crate::info!("NFRAME LIVE attachment_probe skipped_outputs cmd={} route={route} writer={base:#x} partner={partner:#x} reason={why} slot={slot:?} color={target:x?} held={shape:x?} pending={:?} generation={}",
+            compute::cmd_name(self.contents.ledger.cmd), self.sparse.pending.as_ref().map(|p| p.waiting()),
+            crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    // A skipped mixed draw and a skipped colour-only draw must describe the same
+    // traffic for the same small view. Retain both chains of metadata even when
+    // the registered data view is strictly shorter than the held allocation.
+    fn draw_color_footprint(&self, target: u64, slot: u32, regs: &Regs, mut planes: OutputSpans,
+        held: &Entry, held_end: u64) -> Result<(OutputSpans, OutputSpans), &'static str>
+    {
+        let (lo, descriptor_end) = planes[0].ok_or("color_data_missing")?;
+        if lo != target { return Err("color_base_changed"); }
+        if descriptor_end < held_end && self.aliases.overlap.contains_key(&target) {
+            let spec = color_target_spec(regs, slot)?;
+            if spec.base == target && let Some((bound, actual, extra)) = self.skipped_color_spans(&spec, regs, slot, held)
+                && bound.held_end == held_end && actual == planes
+            {
+                return Ok((actual, extra));
+            }
+        }
+        let meta = self.meta_span(target, held);
+        if held.compressed() && meta.is_none() { return Err("color_meta_unknown"); }
+        planes[0] = Some((lo, descriptor_end.max(held_end)));
+        let extra = [planes[0], meta, self.aliases.color_meta.get(&target).copied(), None];
+        Ok((planes, extra))
+    }
+
+    fn draw_storage_color_bounds(&self, t: &Tsharp, regs: &Regs) -> Result<(StorageBounds, SparseExclusions), &'static str> {
+        let (bound, Some(mut proof)) = self.smaller_storage(t).ok_or("storage_bound")? else { return Err("storage_not_sparse") };
+        let Some((slot, target, planes)) = skipped_draw_color_output(regs)? else {
+            // No colour writer. The verified storage view, its metadata and
+            // every retained partner already passed smaller_storage above.
+            return Ok((bound, proof));
+        };
+        if self.canon(target) != target { return Err("color_canonical_alias"); }
+        if self.contents.parked.get(&target).is_some_and(|rows| !rows.is_empty()) { return Err("color_parked"); }
+        let color = self.active.surfaces.get(&target);
+        let (target_spans, extra) = if let Some(e) = color {
+            if e.aspect != vk::ImageAspectFlags::COLOR || e.volume || e.dense.is_some()
+                || !e.device_value.is_empty() { return Err("color_held_shape"); }
+            let rec = self.sparse.record(e.sparse.ok_or("color_not_sparse")?).ok_or("color_missing_record")?;
+            let (_, end) = storage_bound_chain(e, target, rec, e.levels).ok_or("color_binding")?;
+            self.draw_color_footprint(target, slot as u32, regs, planes, e, end)?
+        } else {
+            let owner = &self.active.surfaces[&t.base];
+            (planes, [planes[0], self.meta_span(target, owner), self.aliases.color_meta.get(&target).copied(), None])
+        };
+        let pending = self.sparse.pending.as_ref().ok_or("pending_missing")?;
+        let log = &sparse::feed::KernelLog;
+        let generation = proof.generation;
+        let mut failure = "target_alias";
+        proof.partners.retain(|&b| {
+            let p = &self.active.surfaces[&b];
+            if b == target || color.is_some_and(|e| e.image == p.image) { return false; }
+            let partner = [p.cell_span(0, 0), self.meta_span(b, p), self.aliases.color_meta.get(&b).copied()];
+            failure = "color_plane_overlap_or_missing";
+            draw_color_separate(target_spans, extra, partner, generation, log)
+        });
+        if proof.partners.is_empty() { return Err(failure); }
+        if pending.waiting() || sparse::feed::MapLog::generation(log) != generation { return Err("color_map_changed"); }
+        Ok((bound, proof))
+    }
+
     /// A write (recorded, or one a refused or skipped command would have made) of the surface at `base`, of `extent`: the bytes it
     /// reached are no longer those of the surfaces that share them at another base. Those subresources' contents are unproven
     /// until a write of their own is recorded, and what was recorded to them before no longer proves them. The one native rule
@@ -429,7 +1122,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// of a stencil plane's write, of a write that names no level and of any surface whose layout does not give its
     /// bytes is unknown: the whole partner image, as before. Cost: see the module text.
     pub(in crate::gpu::native_frame::images) fn alias_write_extent(&mut self, base: u64, extent: Extent) {
-        self.alias_write(base, extent, false, false);
+        self.alias_write(base, extent, false, false, None);
     }
 
     /// A write of the surface at `base` that was recorded (a draw, clear, copy or dispatch that ran): the bytes it reached are in the
@@ -437,7 +1130,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// keeps today's mark where it does not. Cost: see the module text; per partner of a distinct write a few comparisons and one
     /// record insert.
     pub(in crate::gpu::native_frame::images) fn alias_wrote(&mut self, base: u64, extent: Extent) {
-        self.alias_write(base, extent, true, true);
+        self.alias_write(base, extent, true, true, None);
     }
 
     /// A write of the surface at `base` that ran and wrote only part of the cells it names (a rectangle, a store of unproven extent, a
@@ -446,10 +1139,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// writer's image equals the memory after the write; any other cell keeps today's mark. Cost: `alias_wrote`'s, plus one ledger lookup
     /// and one owed lookup per cell named, only while the surface has partners.
     pub(in crate::gpu::native_frame::images) fn alias_wrote_part(&mut self, base: u64, extent: Extent) {
-        self.alias_write(base, extent, true, false);
+        self.alias_write(base, extent, true, false, None);
     }
 
-    fn alias_write(&mut self, base: u64, extent: Extent, ran: bool, whole: bool) {
+    fn alias_write(&mut self, base: u64, extent: Extent, ran: bool, whole: bool, storage: Option<&Tsharp>) {
+        let bounds = storage.and_then(|t| self.smaller_storage(t));
+        let path = if storage.is_some() { "direct_storage" } else { "direct" };
+        self.alias_write_bound(base, extent, ran, whole, path, bounds);
+    }
+
+    fn alias_write_bound(&mut self, base: u64, extent: Extent, ran: bool, whole: bool, path: &'static str,
+        bounds: Option<(StorageBounds, Option<SparseExclusions>)>,
+    ) {
+        self.alias_write_by(base, extent, ran, whole, path, bounds, false);
+    }
+
+    /// `unrun`: the command was skipped or refused, so the spans it reached go to `Home::Unknown` (`put_homes`) and it is never
+    /// a repeat: a skip after a recorded write of the same extent still loses those bytes, and the next recorded write puts them back.
+    #[allow(clippy::too_many_arguments)]
+    fn alias_write_by(&mut self, base: u64, extent: Extent, ran: bool, whole: bool, path: &'static str,
+        bounds: Option<(StorageBounds, Option<SparseExclusions>)>, unrun: bool,
+    ) {
         let canon = self.canon(base);
         // A write of the surface (or its refusal) ends what the engine knew of its metadata: the console may compress it again (ALIAS-12).
         self.meta_reset_image(canon);
@@ -461,21 +1171,53 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // A repeat is skipped only when the homes table says it is a repeat of this frame's last write with nothing put since:
         // `alias_last` outlives the frame, and the first write of a frame by the surface that wrote last in the one before
         // was skipped though the partners made since hold the save's bytes (COVERAGE mem-0016).
-        if std::mem::replace(&mut self.aliases.alias_last, key) == key && self.contents.ledger.homes.is_repeat(key) {
+        // The table must still name this write over every byte it reaches (`repeat_holds`): a key alone does not see a write that put
+        // nothing (its surface not held) or a new image made at the base since, and a skip then leaves the ledger's stamp without a home.
+        if std::mem::replace(&mut self.aliases.alias_last, key) == key && bounds.is_none() && !unrun && self.contents.ledger.homes.is_repeat(key)
+            && self.repeat_holds(canon, extent, canon != base, plane_layers)
+        {
             return;
         }
-        let Some((spans, exact)) = self.put_homes(canon, extent, canon != base, plane_layers) else {
-            // The surface's layout gives no bytes: the write reached bytes nobody can place (COVERAGE mem-0014).
-            self.contents.ledger.homes.set_last(key);
-            self.unplaced_write(canon);
-            return;
+        let (spans, exact) = if let Some((bound, _)) = &bounds {
+            // No ownership or repeat credit for the held cell. put clears the repeat key, which lacks the
+            // descriptor shape. Keep conservative parked-image, DCC and owner-debt handling below.
+            let (a, b) = bound.data;
+            self.contents.ledger.homes.put(a, b, Home::Unknown(hole::READ_BEFORE_WRITE), issue::arena::write_stamp());
+            (vec![(a, bound.held_end)], false)
+        } else {
+            let result = self.put_homes(canon, extent, canon != base, plane_layers, unrun);
+            // Only a write that put its spans can be repeated: one whose surface is not held put none and left no home to keep. A surface
+            // whose layout gives no bytes stays a repeat (`unplaced_write` already unproved every other surface; a new image ends it).
+            if unrun || result.as_ref().is_some_and(|(spans, _)| spans.is_empty()) {
+                self.contents.ledger.homes.forget_last();
+            } else {
+                self.contents.ledger.homes.set_last(key);
+            }
+            let Some(placed) = result else {
+                // The surface's layout gives no bytes: the write reached bytes nobody can place (COVERAGE mem-0014).
+                self.unplaced_write(canon);
+                return;
+            };
+            placed
         };
-        self.contents.ledger.homes.set_last(key);
+        // The bytes a writer that did not run left nobody's (`Home::Unknown` above): the held bound's data where one bounds it, else the spans put.
+        let unknown: Vec<(u64, u64)> = match (&bounds, unrun) {
+            (_, false) => Vec::new(),
+            (Some((bound, _)), true) => vec![bound.data],
+            (None, true) => spans.clone(),
+        };
         self.shadow_parked_by(canon, &spans);
         self.dcc_overwritten(canon, &spans);
+        // A write through the plane's own T# changes the stencil aspect by a route that proves nothing about the memory: the layers it names are `Lost`
+        // (`alias/stencil_home.rs`), as the plane's reader was always refused.
+        if canon != base {
+            let layers = self.active.surfaces.get(&canon).map_or(0, |e| e.layers);
+            self.stencil_lose_layers(canon, plane_layers.map_or(0..layers, |(first, count)| first..first.saturating_add(count.max(1))));
+        }
         let Some(partners) = self.aliases.overlap.get(&canon).cloned() else { return };
         // The bytes the write reached, cell by cell, when the extent names them (a handoff gives a partner these and no others).
-        let exact = (ran && exact && canon == base).then(|| spans.clone());
+        let placed = ran && exact && canon == base;
+        let exact = placed.then(|| spans.clone());
         let reach = self.active.surfaces.get(&canon).map_or(Reach::Unknown, |e| {
             if e.depth_layout.is_some() {
                 Reach::Spans(spans)
@@ -492,6 +1234,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // writer's image is the one whose bytes the memory then holds, whole cell by whole cell).
         let exact = exact.filter(|_| whole || self.writer_cells_hold_memory(canon, extent));
         for b in partners {
+            if let Some((bound, sparse)) = &bounds && self.storage_misses(*bound, b, sparse.is_some())
+                && sparse.as_ref().is_none_or(|proof| proof.partners.contains(&b)
+                    && crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) == proof.generation)
+            {
+                static KEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                if self.retirement.live_retire && crate::gpu::native_frame::draw::attachment_probe(b, &KEPT) {
+                    let ledger = &self.contents.ledger;
+                    let p = &self.active.surfaces[&b];
+                    let probe = if path == "direct_color" { "color_disjoint" } else { "storage_disjoint" };
+                    crate::info!("NFRAME LIVE attachment_probe {probe} cmd={} writer={canon:#x} bounds={bound:x?} partner={b:#x} range={:x?} meta={:x?} full={} sparse_generation={:?}",
+                        crate::gpu::native_frame::compute::cmd_name(ledger.cmd), p.range, self.meta_span(b, p), ledger.cover_full(&(b, 0, 0)),
+                        sparse.as_ref().map(|proof| proof.generation));
+                }
+                continue;
+            }
             let reached = exact.as_deref().or(match &reach { Reach::Spans(s) => Some(s.as_slice()), Reach::Unknown => None });
             let mut htile_only = BTreeSet::new();
             if let Some(spans) = reached {
@@ -501,9 +1258,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             if let Some(spans) = &exact && let Some(rest) = self.alias_handoff(canon, b, spans) {
                 if !rest.is_empty() {
-                    self.take_from_partner(b, Marks::Cells(rest));
+                    let marks = Marks::Cells(rest);
+                    alias_probe::watch(self, b, &marks, canon, extent, ran, whole, "handoff_remainder");
+                    self.take_from_partner(b, marks);
                 }
                 self.htile_owed_add(b, htile_only);
+                // The stencil layers the write met keep their mark only where the aspect is owed the write's bytes (`alias/stencil_home.rs`).
+                self.stencil_foreign_write(b, canon, Some(spans.as_slice()));
                 continue;
             }
             // Today's mark of everything the write met, the stencil plane too: counted.
@@ -511,24 +1272,44 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.count_stencil_kept(b, spans);
             }
             let Some(p) = self.active.surfaces.get(&b) else { continue };
+            // A sparse partner keeps the cells whose resident blocks the write does not reach (`alias/resident_reach.rs`); every other
+            // partner, and every cell the record cannot account for, is marked as it was.
             let marks = match &reach {
                 Reach::Unknown => Marks::Whole,
-                Reach::Spans(spans) => p.cells_meeting(spans).map_or(Marks::Whole, Marks::Cells),
+                Reach::Spans(spans) => match p.cells_meeting(spans) {
+                    Some(cells) => Marks::Cells(self.resident_reached(b, p, spans, cells)),
+                    None => Marks::Whole,
+                },
             };
-            self.take_from_partner(b, marks);
+            alias_probe::watch(self, b, &marks, canon, extent, ran, whole, path);
+            self.invalidate_partner(b, marks, placed.then_some(canon));
+            // No image holds what the unrun writer left: a debt of the partner over those bytes would refill them from older texels.
+            self.forfeit_unrun_debts(Some(b), &unknown);
             self.htile_owed_add(b, htile_only);
+            self.stencil_foreign_write(b, canon, reached);
         }
     }
 
     pub(in crate::gpu::native_frame::images) fn alias_depth_dependencies(&mut self, base: u64, layers: (u32, u32), aspects: vk::ImageAspectFlags) {
+        self.alias_depth_dependencies_with(base, layers, aspects, false);
+    }
+
+    /// The DB wrote `aspects` of `layers` of the depth image at `base`. `whole`: a clear of the stencil aspect over them (every byte of the layers is the clear's).
+    pub(in crate::gpu::native_frame::images) fn alias_depth_dependencies_with(&mut self, base: u64, layers: (u32, u32), aspects: vk::ImageAspectFlags, whole: bool) {
         let Some(layout) = self.active.surfaces.get(&base).and_then(|e| e.depth_layout) else { return };
         // `written_dependencies` is [the stencil plane, the HTILE words]: ALIAS-13 counts the HTILE words (index 1) a partner is met by.
         for (index, r) in layout.written_dependencies(layers, aspects).into_iter().enumerate().filter_map(|(i, r)| r.map(|r| (i, r))) {
             let end = r.base + r.len;
-            self.contents.ledger.homes.put(r.base, end, Home::Unknown(name::IMAGE_GUEST_DEPTH_UNSERVED), crate::gpu::native_frame::images::issue::arena::write_stamp());
+            // The stencil plane's newest bytes: the aspect's from now (`alias/stencil_home.rs`), a layer whose aspect is not proven to hold the memory stays refused.
+            if index == 0 {
+                self.stencil_db_written(base, layers, whole);
+            } else {
+                self.contents.ledger.homes.put(r.base, end, Home::Unknown(name::IMAGE_GUEST_DEPTH_UNSERVED), crate::gpu::native_frame::images::issue::arena::write_stamp());
+            }
             self.shadow_parked(r.base, end);
             self.fills_subtract(r.base, end);
             self.refills.meta.subtract(r.base, end);
+            self.refills.meta_writes.probe_note(r.base, end, "depth-dependency", None);
             self.meta_writes_note(r.base, end);
             // The DB's words (the stencil plane's bytes or the HTILE words) over a colour target's DCC words (ALIAS-08b).
             self.dcc_overwritten(base, &[(r.base, end)]);
@@ -555,6 +1336,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// What a write that reached `marks` of the surface at `b` takes from it: the recorded rows and covers of those subresources (the whole
     /// image: of every one) no longer prove them, and a read of one is `image_contents_unproven` until a write of its own is recorded.
     pub(in crate::gpu::native_frame::images) fn take_from_partner(&mut self, b: u64, marks: Marks) {
+        self.invalidate_partner(b, marks, None);
+    }
+
+    fn trace_attachment_cut(&self, key: (u64, u32, u32), placed: Option<u64>, whole: bool) {
+        static REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if !self.retirement.live_retire || !crate::gpu::native_frame::draw::attachment_probe(key.0, &REPORTS) { return; }
+        let ledger = &self.contents.ledger;
+        let prior = ledger.last_color_store(key).and_then(super::ColorStore::at);
+        let span = self.active.surfaces.get(&key.0).and_then(|e| e.cell_span(key.1, key.2));
+        let pieces = span.map(|(a, b)| ledger.homes.pieces(a, b)).unwrap_or_default();
+        crate::info!("NFRAME LIVE attachment_probe alias cmd={} cell={key:x?} whole_mark={whole} placed={placed:x?} last_alias={:x?} prior={prior:x?} recorded={} refused={} cover={:?} span={span:x?} pieces={} first={:x?}",
+            crate::gpu::native_frame::compute::cmd_name(ledger.cmd), self.aliases.alias_last,
+            ledger.recorded.contains(&key), ledger.refused.contains(&key), ledger.cover.get(&key), pieces.len(), &pieces[..pieces.len().min(4)]);
+    }
+
+    fn invalidate_partner(&mut self, b: u64, marks: Marks, placed_writer: Option<u64>) {
         use crate::gpu::native_frame::issue::allwhy::what_if::wifimg as w;
         // A write through another alias cannot change what a non-resident layer of the partner gives: the memory is not mapped (Vulkan, a sparse
         // image's non-resident region reads "as if the resource was populated with 0"; the write is discarded), so those cells keep the device's value.
@@ -574,11 +1371,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             || take_alias_extent(&mut Evaluation::<Off>::off(), &marks));
         if let Some(cells) = cells {
             for k in cells {
-                self.contents.ledger.unprove_cell(&(b, k.0, k.1));
+                let key = (b, k.0, k.1);
+                let split = placed_writer.and_then(|writer| self.split_owner_before_cut(key, writer));
+                self.trace_attachment_cut(key, placed_writer, false);
+                self.contents.ledger.unprove_cell(&key);
+                if let Some(owner) = split {
+                    self.contents.ledger.split_owners.insert(key, owner);
+                    if self.contents.ledger.log_on {
+                        self.contents.ledger.log_removal(b, format!("alias cut by {placed_writer:x?} level {} layer {} retained stamp {:#x} windows only", k.0, k.1, owner.1));
+                    }
+                }
             }
         } else {
             let rows: Vec<(u64, u32, u32)> = self.contents.ledger.recorded.range((b, 0, 0)..=(b, u32::MAX, u32::MAX)).copied().collect();
             for k in rows {
+                self.trace_attachment_cut(k, placed_writer, true);
                 self.contents.ledger.unprove_cell(&k);
             }
             self.contents.ledger.discard_cover(b);
@@ -594,6 +1401,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// write of such a surface (a repeat with nothing put since is skipped); none while no surface lacks a layout.
     fn unplaced_write(&mut self, canon: u64) {
         self.contents.ledger.homes.unplaced += 1;
+        self.stencil_lose_all();
         self.contents.ledger.log_removal(canon, "homes: a write through a surface whose layout gives no bytes reached bytes of unknown place: every other surface is unproven whole (COVERAGE mem-0014; the dump counts them)".to_string());
         let others: Vec<u64> = self.active.surfaces.keys().copied().filter(|b| *b != canon).collect();
         for b in others {
@@ -606,52 +1414,81 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// whole range as one piece. None: the surface's layout gives no bytes (no range or layer stride), so the write has no span to
     /// put (`unplaced_write`). Returns the spans put (sorted, may touch). Cost: one map cut and insert per cell, one per write of a
     /// surface not written just before.
-    fn put_homes(&mut self, canon: u64, extent: Extent, plane: bool, plane_layers: Option<(u32, u32)>) -> Option<(Spans, bool)> {
+    fn put_homes(&mut self, canon: u64, extent: Extent, plane: bool, plane_layers: Option<(u32, u32)>, unrun: bool) -> Option<(Spans, bool)> {
         let stamp = crate::gpu::native_frame::images::issue::arena::write_stamp();
-        let Some(e) = self.active.surfaces.get(&canon) else { return Some((Vec::new(), false)) };
-        // Whether the spans are the bytes of the cells the extent names, one span per cell.
-        let mut exact = false;
+        let plan = self.home_plan(canon, extent, plane, plane_layers, unrun)?;
+        let homes = &mut self.contents.ledger.homes;
+        for &(a, b, home) in &plan.pieces {
+            if plan.keep_padding {
+                homes.put_cell(a, b, home, stamp);
+            } else {
+                homes.put(a, b, home, stamp);
+            }
+        }
+        Some((plan.spans, plan.exact))
+    }
+
+    /// Whether the homes table still names the write of `canon` of `extent` the one home of every byte it would put (`home_plan`): only
+    /// then does a repeat of it change no home. A write that would put nothing (its surface not held), a new image made at the base
+    /// since (`link_overlaps`), or any other home over part of those bytes is no repeat, whatever the table's last key says. A surface
+    /// whose layout gives no bytes has nothing to hold (`unplaced_write`). Cost: one table walk per piece, only for a candidate repeat.
+    fn repeat_holds(&self, canon: u64, extent: Extent, plane: bool, plane_layers: Option<(u32, u32)>) -> bool {
+        let Some(plan) = self.home_plan(canon, extent, plane, plane_layers, false) else { return true };
+        let homes = &self.contents.ledger.homes;
+        !plan.pieces.is_empty() && plan.pieces.iter().all(|&(a, b, home)| homes.all_of(a, b, |h| *h == home))
+    }
+
+    /// The pieces a write of `canon` of `extent` puts (`put_homes`, `repeat_holds`). Empty: the surface is not held. None: its layout
+    /// gives no bytes (no range or layer stride).
+    fn home_plan(&self, canon: u64, extent: Extent, plane: bool, plane_layers: Option<(u32, u32)>, unrun: bool) -> Option<HomePlan> {
+        let Some(e) = self.active.surfaces.get(&canon) else { return Some(HomePlan::default()) };
         let (Some((lo, len)), Some(slice)) = (e.range, e.slice) else { return None };
-        let whole = |h: &mut WriteHomes, a: u64, b: u64| h.put(a, b, Home::Surface { base: canon }, stamp);
-        let mut spans: Spans = Vec::new();
+        // A skipped or refused writer's bytes never reached its image: nobody the engine proves holds them (`homes_skipped_wrote`'s name).
+        let home_of = |home: Home| if unrun { Home::Unknown(hole::READ_BEFORE_WRITE) } else { home };
+        let mut plan = HomePlan::default();
         match extent {
             Some((l0, l1, (first, count))) if slice > 0 && l1.max(l0) < e.levels && first.saturating_add(count.max(1)) <= e.layers => {
                 let (l1, last) = (l1.max(l0), first + count.max(1));
                 if ((l1 - l0 + 1) as usize).saturating_mul((last - first) as usize) <= CELL_LIMIT {
-                    exact = true;
+                    // Ordered alias scatter can preserve padding in one-level color images.
+                    // No extra history for full tiles, replay, depth, or MSAA.
+                    plan.keep_padding = !unrun && self.retirement.live_retire && !plane && e.levels == 1 && e.samples == 1
+                        && e.aspect == vk::ImageAspectFlags::COLOR && e.layout.as_ref().is_ok_and(|layout| {
+                            !layout.linear && layout.mips.first().is_some_and(|m| m.width < m.pitch || m.height < m.padded_height
+                                || layout.thick.as_ref().is_some_and(|t| t.depth < t.padded_depth))
+                        });
+                    plan.exact = true;
                     for y in first..last {
                         for l in l0..=l1 {
                             if let Some((a, b)) = e.cell_span(l, y) {
-                                self.contents.ledger.homes.put(a, b, Home::Cell { base: canon, level: l, layer: y }, stamp);
-                                spans.push((a, b));
+                                plan.pieces.push((a, b, home_of(Home::Cell { base: canon, level: l, layer: y })));
+                                plan.spans.push((a, b));
                             } else {
-                                exact = false;
+                                plan.exact = false;
                             }
                         }
                     }
                 } else {
                     // Past the cell limit the homes table gets the merged spans, not one piece a cell; the handoff still gets every cell's
                     // span (one pass over the cells, the order `cells_meeting` already pays), so a big write is exact too (ALIAS-11).
-                    exact = true;
+                    plan.exact = true;
                     let mut cells: Vec<(u64, u64)> = Vec::new();
                     for y in first..last {
                         for l in l0..=l1 {
                             match e.cell_span(l, y) {
                                 Some(c) => cells.push(c),
-                                None => exact = false,
+                                None => plan.exact = false,
                             }
                         }
                     }
                     cells.sort_unstable();
                     for (a, b) in cells {
-                        match spans.last_mut() {
+                        match plan.spans.last_mut() {
                             Some(last) if last.1 >= a => last.1 = last.1.max(b),
-                            _ => spans.push((a, b)),
+                            _ => plan.spans.push((a, b)),
                         }
                     }
-                    for &(a, b) in &spans {
-                        whole(&mut self.contents.ledger.homes, a, b);
-                    }
+                    plan.pieces = plan.spans.iter().map(|&(a, b)| (a, b, home_of(Home::Surface { base: canon }))).collect();
                 }
             }
             _ => {
@@ -665,11 +1502,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 } else {
                     (lo, lo + len)
                 };
-                whole(&mut self.contents.ledger.homes, a, b);
-                spans.push((a, b));
+                plan.pieces.push((a, b, home_of(Home::Surface { base: canon })));
+                plan.spans.push((a, b));
             }
         }
-        Some((spans, exact))
+        Some(plan)
     }
 
     /// A recorded buffer, CP, DMA or fill write of `r`: the arena is the newest home of those bytes. The hook is
@@ -677,14 +1514,40 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn homes_memory_written(&mut self, r: GuestRange) {
         let stamp = crate::gpu::native_frame::images::issue::arena::write_stamp();
         self.contents.ledger.homes.put(r.base, r.base.saturating_add(r.len), Home::Arena, stamp);
+        if self.refills.meta_writes.probing_dcc() && self.contents.ledger.home_trace_active() {
+            self.refills.meta_writes.probe_arena_declaration(stamp, r);
+        }
     }
 
     /// A skipped command would have written `r` (through an image's own binding or as a buffer store): nobody the engine can prove
     /// holds those bytes, and an image made over them is named by the writer that did not run (`read_before_write`). The hook is
     /// `ImageStore::skipped_wrote` (images.rs; one call after R5 has merged). Cost: as `homes_memory_written`.
     pub(in crate::gpu::native_frame::images) fn homes_skipped_wrote(&mut self, r: GuestRange) {
+        // A stencil plane the skipped command would have written holds bytes nobody proves (`alias/stencil_home.rs`).
+        self.stencil_lose_range(r);
         let stamp = crate::gpu::native_frame::images::issue::arena::write_stamp();
         self.contents.ledger.homes.put(r.base, r.base.saturating_add(r.len), Home::Unknown(hole::READ_BEFORE_WRITE), stamp);
+        self.forfeit_unrun_debts(None, &[(r.base, r.base.saturating_add(r.len))]);
+    }
+
+    /// A writer that did not run left `unknown` nobody's (`Home::Unknown`): no image holds those bytes, so a debt over them owed from any image
+    /// (`Record::alias`, which a refill pays from that image's older texels) is given up (`alias_forfeit`: the cells keep today's mark and a
+    /// read is refused by their unproven contents). `only`: the one partner to look at, else every record. Debts outside `unknown` stay.
+    /// Cost: one pass over the spans of the records looked at; none while nothing is owed.
+    fn forfeit_unrun_debts(&mut self, only: Option<u64>, unknown: &[(u64, u64)]) {
+        if unknown.is_empty() || self.refills.refill.stale.is_empty() {
+            return;
+        }
+        let bases: Vec<u64> = match only {
+            Some(b) => vec![b],
+            None => self.refills.refill.stale.keys().copied().collect(),
+        };
+        for b in bases {
+            let met = self.alias_record(b).map(|rec| debts_meeting(&rec.alias, unknown)).unwrap_or_default();
+            if !met.is_empty() {
+                self.alias_forfeit(b, &met);
+            }
+        }
     }
 
     /// A write through the surface at `canon` reached `spans`: the parked images (of other bases) whose memory meets them hold
@@ -695,13 +1558,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if self.contents.parked.is_empty() || spans.is_empty() {
             return;
         }
-        for (b, list) in self.contents.parked.iter_mut() {
+        use ash::vk::Handle as _;
+        let ledger::Contents { parked, parked_shadow, .. } = &mut self.contents;
+        for (b, list) in parked.iter_mut() {
             if *b == canon {
                 continue;
             }
             for p in list.iter_mut() {
                 if p.e.backing_ranges().any(|(pb, pl)| spans.iter().any(|&(a, e)| pb < e && a < pb.saturating_add(pl))) {
                     p.shadowed = true;
+                    ledger::note_shadow(parked_shadow, (*b, p.e.image.as_raw()), spans);
                 }
             }
         }
@@ -715,7 +1581,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.aliases.htile_owed.remove(&base);
         // The layers a mark names are no longer known expanded (ALIAS-09-tiled): another surface's write reached their bytes and kept today's mark.
         match &marks {
-            Marks::Whole => self.stencil_meta_forget(Some(base)),
+            Marks::Whole => {
+                self.stencil_meta_forget(Some(base));
+                // A write of an extent nobody names reached the plane too.
+                let layers = self.active.surfaces.get(&base).map_or(0, |e| e.layers);
+                self.stencil_lose_layers(base, 0..layers);
+            }
             Marks::Cells(cells) => self.stencil_meta_forget_layers(base, cells.iter().map(|c| c.1)),
         }
         match marks {
@@ -800,7 +1671,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // holds them as `Unknown`; an image made over them cannot say what they hold. Only what the table holds this frame.
         if let Some((rb, rl)) = me.range {
             for (a, b, h, _) in self.contents.ledger.homes.pieces(rb, rb.saturating_add(rl)) {
-                if !matches!(h, Home::Unknown(_)) {
+                if !matches!(h, Home::Unknown(_) | Home::Stencil { .. }) {
                     continue;
                 }
                 any = true;
@@ -879,6 +1750,8 @@ pub(crate) mod tests {
             stencil_hole: false,
             stencil_fill: None,
             stencil_absorbed: false,
+            carried: Vec::new(),
+            stencil_served: None,
             stencil_tiled: false,
             stencil_sw_mode: 0,
             depth_layout: None,
@@ -1065,7 +1938,7 @@ pub(crate) mod tests {
         let lo = A + 0x1000_0000;
         let target = TargetSpec { base: A, format: vk::Format::R8G8B8A8_UINT, width: 512, height: 512, layers: 4,
             slice: 1, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0,
-            stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain };
+            stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact };
         let meta = MetaBind { base: lo, size: Ok(0x400), pipe_aligned: true,
             kind: MetaKind::Dcc { comp_swap: 0, words: [0x0403_0201, 0], shared: false } };
         let mut regs = Regs::unwritten();
@@ -1099,7 +1972,7 @@ pub(crate) mod tests {
         let lo = A + 0x1000_0000;
         let target = TargetSpec { base: A, format: vk::Format::R8G8B8A8_UINT, width: 512, height: 512, layers: 4,
             slice: 0, slice_count: 4, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0,
-            stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 1, levels: 3, form: ColorForm::Plain };
+            stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 1, levels: 3, form: ColorForm::Plain, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact };
         let meta = MetaBind { base: lo, size: Ok(0x400), pipe_aligned: true,
             kind: MetaKind::Dcc { comp_swap: 0, words: [0x0403_0201, 0], shared: false } };
         let regs = Regs::unwritten();
@@ -1120,7 +1993,7 @@ pub(crate) mod tests {
         let lo = A + 0x1000_0000;
         let target = TargetSpec { base: A, format: vk::Format::R8G8B8A8_UINT, width: 512, height: 512, layers: 4,
             slice: 1, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0,
-            stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain };
+            stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact };
         let meta = MetaBind { base: lo, size: Ok(0x400), pipe_aligned: true,
             kind: MetaKind::Dcc { comp_swap: 0, words: [0x0403_0201, 0], shared: false } };
         let mut regs = Regs::unwritten();
@@ -1175,7 +2048,7 @@ pub(crate) mod tests {
         let lo = A + 0x1000_0000;
         let target = |samples| TargetSpec { base: A, format: vk::Format::R8G8B8A8_UINT, width: 512, height: 512, layers: 4,
             slice: 1, slice_count: 1, sw_mode: 24, compressed: true, stencil: false, stencil_base: 0,
-            stencil_tiled: false, stencil_sw_mode: 0, samples, mip: 0, levels: 1, form: ColorForm::Plain };
+            stencil_tiled: false, stencil_sw_mode: 0, samples, mip: 0, levels: 1, form: ColorForm::Plain, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact };
         let meta = |samples| MetaBind { base: lo, size: Ok(0x400), pipe_aligned: true,
             kind: MetaKind::Cmask { comp_swap: 0, words: [0x0403_0201, 0], samples } };
         let mut regs = Regs::unwritten();
@@ -1231,7 +2104,7 @@ pub(crate) mod tests {
         images.active.surfaces.insert(A, held);
         let target = TargetSpec { base: A, format: vk::Format::R8G8B8A8_UINT, width: 512, height: 512, layers: 2,
             slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0,
-            stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain };
+            stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact };
         let meta = |base| MetaBind { base, size: Ok(0x200), pipe_aligned: true,
             kind: MetaKind::Dcc { comp_swap: 0, words: [0, 0], shared: false } };
         let mut clear = |base| {
@@ -1275,6 +2148,48 @@ pub(crate) mod tests {
 
     fn done(mut s: NativeImages) {
         s.active.surfaces.clear();
+    }
+
+    fn owed(s: &NativeImages, b: u64) -> Vec<(u64, u64)> {
+        s.alias_record(b).map(|r| r.alias.iter().map(|x| (x.0, x.1)).collect()).unwrap_or_default()
+    }
+
+    /// The partner owes level 0 of both its layers from the writer's image. A writer that did not run over the writer's layer 1 (the
+    /// partner's layer 0) left those bytes in no image: that debt is given up and the cell is unproven; the debt of layer 1 stays.
+    #[test]
+    fn an_unrun_write_gives_up_the_partner_debt_over_its_bytes_only() {
+        let (mut s, a, b) = pair();
+        let (on0, on1) = (s.active.surfaces[&b].cell_span(0, 0).unwrap(), s.active.surfaces[&b].cell_span(0, 1).unwrap());
+        assert_eq!(s.active.surfaces[&a].cell_span(0, 1), Some(on0), "the writer's layer 1 is the partner's layer 0");
+        s.alias_owe(a, b, &[on0, on1], BTreeSet::from([(0, 0), (0, 1)]));
+        assert_eq!(owed(&s, b), vec![on0, on1]);
+        s.alias_refused_extent(a, Some((0, 0, (1, 1))));
+        assert_eq!(owed(&s, b), vec![on1], "only the bytes the unrun writer reached are given up");
+        assert!(unproven(&s, b, 0, 0).is_some());
+        // A skipped buffer store over the other cell gives that debt up too.
+        s.homes_skipped_wrote(GuestRange { base: on1.0, len: on1.1 - on1.0 });
+        assert!(owed(&s, b).is_empty());
+        done(s);
+    }
+
+    /// Negative controls: an unrun write of bytes the partner does not own, and a skipped store beside the debt, keep every debt; a write
+    /// that ran is not an unrun write (its handoff decides the partner, as before).
+    #[test]
+    fn an_unrun_write_elsewhere_keeps_the_partner_debts() {
+        let (mut s, a, b) = pair();
+        let (on0, on1) = (s.active.surfaces[&b].cell_span(0, 0).unwrap(), s.active.surfaces[&b].cell_span(0, 1).unwrap());
+        s.alias_owe(a, b, &[on0, on1], BTreeSet::from([(0, 0), (0, 1)]));
+        // The writer's layer 0 lies before the partner.
+        s.alias_refused_extent(a, Some((0, 0, (0, 1))));
+        assert_eq!(owed(&s, b), vec![on0, on1]);
+        // The partner's level 1 of layer 0 lies outside both debts.
+        let l1 = s.active.surfaces[&b].cell_span(1, 0).unwrap();
+        s.homes_skipped_wrote(GuestRange { base: l1.0, len: l1.1 - l1.0 });
+        assert_eq!(owed(&s, b), vec![on0, on1]);
+        assert_eq!(unproven(&s, b, 0, 1), None);
+        assert!(debts_meeting(&[(0x10, 0x20, a)], &[(0x20, 0x30), (0, 0x10)]).is_empty(), "touching spans do not meet");
+        assert_eq!(debts_meeting(&[(0x10, 0x20, a)], &[(0x18, 0x30)]), vec![(0x18, 0x20)]);
+        done(s);
     }
 
     #[test]
@@ -1334,6 +2249,669 @@ pub(crate) mod tests {
         assert_eq!(s.unproven_contents(b, 0, 3, (1, 1)), Some((hole::IMAGE_CONTENTS_UNPROVEN, 1)));
         assert_eq!(s.unproven_contents(b, 0, 3, (0, 1)), None);
         done(s);
+    }
+
+    #[test]
+    fn retained_dispatch_needs_every_prior_cell_and_an_unchanged_image() {
+        use ash::vk::Handle;
+        let mut s = std::mem::ManuallyDrop::new(NativeImages::new());
+        let img = vk::Image::from_raw(812);
+        let mut e = entry(A, layout_of(27, 512, 512, 1, 4), 1, 4, Made::Texture);
+        e.image = img;
+        s.surf_insert(A, e);
+        s.retirement.live_retire = true;
+        // Match the live store at device publication, including the per-layer history.
+        assert!(!s.contents.ledger.track);
+        ImageStore::track_writers(&mut *s);
+        assert!(!s.live_dispatch_prior(A, img, (0, 4)));
+        s.old_levels(A, 0, 0, (1, 2));
+        assert!(s.live_dispatch_prior(A, img, (1, 2)));
+        assert!(!s.live_dispatch_prior(A, img, (0, 4)));
+        assert!(!s.live_dispatch_prior(A, vk::Image::from_raw(813), (1, 2)));
+        assert!(!s.live_dispatch_prior(A, img, (u32::MAX, 2)));
+        s.mark_written_cover(A, 0, 0, (1, 2), Must::Nothing);
+        assert!(s.live_dispatch_prior(A, img, (1, 2)), "an update preserves its inputs");
+        s.contents.ledger.refused.insert((A, 0, 2));
+        assert!(s.live_dispatch_prior(A, img, (1, 1)));
+        assert!(!s.live_dispatch_prior(A, img, (1, 2)));
+        s.active.surfaces.clear();
+    }
+
+    fn skipped_draw_color_regs() -> Regs {
+        let mut regs = Regs::unwritten();
+        for (addr, word) in [
+            (0x28808, 1 << 4), (0x28BE0, 0), (0x28238, 0xf), (0x2823C, 0xf),
+            (0x28714, 4), (0x28800, 0), (0x2800C, 0), (0x28C60, (A >> 8) as u32),
+            (0x28E40, 0), (0x28C6C, 0), (0x28C70, (12 << 2) | (7 << 8) | (1 << 28)), (0x28C74, 0),
+            (0x28EC0, (3839 << 14) | 2159), (0x28EE0, (27 << 14) | (1 << 24) | (1 << 30)),
+            (0x28C94, ((A + 0x10000000) >> 8) as u32), (0x28EA0, 0),
+        ] {
+            regs.set(crate::gpu::native_frame::regs::Space::Ctx, (addr - 0x28000) / 4, word);
+        }
+        regs
+    }
+
+    #[test]
+    fn skipped_draw_storage_color_output_requires_registers_and_every_backing_plane() {
+        use crate::mem::{BackingRun, DirectBacking};
+        struct Log { collide: Option<u64>, hole: Option<u64>, generation: u64, partner: u64 }
+        impl sparse::feed::MapLog for Log {
+            fn generation(&self) -> u64 { self.generation }
+            fn changes_since(&self, _: u64) -> Option<(u64, Vec<sparse::MapEvent>)> { None }
+            fn direct_runs(&self, _: u64, ranges: &[StorageRange]) -> Option<Vec<BackingRun>> {
+                Some(ranges.iter().filter_map(|&(guest, end)| {
+                    if Some(guest) == self.hole { return None; }
+                    let physical = if Some(guest) == self.collide { self.partner } else { guest };
+                    Some(BackingRun { guest, writer_protected: false,
+                        backing: DirectBacking { physical, len: end - guest, lifetime: guest, exposure: 0 } })
+                }).collect())
+            }
+        }
+        let mut regs = skipped_draw_color_regs();
+        let (slot, base, target) = skipped_draw_color_output(&regs).unwrap().unwrap();
+        let meta = A + 0x10000000;
+        let layout = NativeLayout::for_game(&SurfaceDesc { sw_mode: 27, format: 71, width: 3840, height: 2160,
+            levels: 1, slices: 1, linear_pitch: None }).unwrap();
+        let spec = color_target_spec(&regs, 0).unwrap();
+        let dcc_len = target_spec::dcc_bind(&regs, 0, &spec).size.unwrap();
+        assert_eq!((slot, base), (0, A));
+        assert_eq!(target, [Some((A, A + layout.slice_size)), Some((meta, meta + dcc_len)), None, None]);
+        let held_meta = A + 0x20000000;
+        let alias_meta = A + 0x21000000;
+        let partner_base = A + 0x22000000;
+        let page = |base| Some((base, base + 0x1000));
+        let extra = [target[0], page(held_meta), page(alias_meta), None];
+        let partner = [page(partner_base), None, None];
+        let log = Log { collide: None, hole: None, generation: 9, partner: partner_base };
+        assert!(draw_color_separate(target, extra, partner, 9, &log));
+        assert!(!draw_color_separate(target, extra, partner, 8, &log));
+        for plane in [A, meta, held_meta, alias_meta] {
+            assert!(!draw_color_separate(target, extra, partner, 9, &Log { collide: Some(plane), ..log }));
+            assert!(!draw_color_separate(target, extra, partner, 9, &Log { hole: Some(plane), ..log }));
+        }
+        assert!(!draw_color_separate(target, extra, [page(meta), None, None], 9, &log));
+
+        use crate::gpu::native_frame::regs::Space;
+        regs.set(Space::Ctx, (0x28BE0 - 0x28000) / 4, 1);
+        assert_eq!(skipped_draw_color_output(&regs), Err("color_mode_or_msaa"));
+        regs.set(Space::Ctx, (0x28BE0 - 0x28000) / 4, 0);
+        regs.set(Space::Ctx, (0x28C70 - 0x28000) / 4, (12 << 2) | (7 << 8) | (1 << 14));
+        assert_eq!(skipped_draw_color_output(&regs), Err("unproven_color_plane_register"));
+    }
+
+    /// multicolor86 (L4313): a skipped draw with two colour outputs. The whole-draw census used by the storage route stays
+    /// `multiple_color_outputs`; the colour route's census of each slot is that slot's own target, and an unselected slot is none.
+    #[test]
+    fn a_skipped_draw_with_two_color_outputs_has_a_census_per_slot() {
+        let mut regs = skipped_draw_color_regs();
+        let ctx = |regs: &Regs, addr: u32| targets::ctx(regs, addr);
+        let put = |regs: &mut Regs, addr: u32, word: u32| regs.set(crate::gpu::native_frame::regs::Space::Ctx, (addr - 0x28000) / 4, word);
+        // Slot 1: slot 0's registers at a base of its own (the `bind_slots` fixture of draw/tests.rs).
+        for k in (0..0x3C).step_by(4) {
+            let v = ctx(&regs, 0x28C60 + k) + if k == 0 { 0x1000 } else { 0 };
+            put(&mut regs, 0x28C60 + 0x3C + k, v);
+        }
+        for ext in [0x28E40, 0x28E60, 0x28E80, 0x28EA0, 0x28EC0, 0x28EE0] {
+            let v = ctx(&regs, ext);
+            put(&mut regs, ext + 4, v);
+        }
+        for addr in [0x28238, 0x2823C, 0x28714] {
+            let v = ctx(&regs, addr) & 0xF;
+            put(&mut regs, addr, v | v << 4);
+        }
+        assert_eq!(skipped_draw_color_output(&regs), Err("multiple_color_outputs"));
+        assert!(matches!(skipped_slot_color_output(&regs, 0), Ok(Some((0, A, _)))));
+        let second = A + 0x100000;
+        assert!(matches!(skipped_slot_color_output(&regs, 1), Ok(Some((1, b, _))) if b == second));
+        assert_eq!(skipped_slot_color_output(&regs, 2), Err("missing_color_output"));
+        assert_eq!(skipped_slot_color_output(&regs, 8), Err("missing_color_output"));
+        assert_eq!(skipped_slot_color_output(&Regs::unwritten(), 0), Err("unproven_color_selector"));
+        // Slot 1 deselected: one output again, and slot 1 has no census.
+        for addr in [0x28238, 0x2823C, 0x28714] {
+            let v = ctx(&regs, addr) & 0xF;
+            put(&mut regs, addr, v);
+        }
+        assert!(matches!(skipped_draw_color_output(&regs), Ok(Some((0, A, _)))));
+        assert_eq!(skipped_slot_color_output(&regs, 1), Err("missing_color_output"));
+    }
+
+    #[test]
+    fn skipped_draw_storage_requires_a_proven_empty_color_slot() {
+        use crate::gpu::native_frame::regs::Space;
+        let mut regs = skipped_draw_color_regs();
+        assert!(matches!(skipped_draw_color_output(&regs), Ok(Some((0, A, _)))));
+        // Same nonzero masks and base, but CB_COLOR0_INFO.FORMAT is invalid.
+        regs.set(Space::Ctx, (0x28C70 - 0x28000) / 4, 0);
+        assert!(matches!(color_target_spec(&regs, 0), Err(name::TARGET_UNBOUND)));
+        assert_eq!(skipped_draw_color_output(&regs), Ok(None));
+        assert_eq!(skipped_draw_color_output(&Regs::unwritten()), Err("unproven_color_selector"));
+        regs.set(Space::Ctx, (0x28BE0 - 0x28000) / 4, 1);
+        assert_eq!(skipped_draw_color_output(&regs), Err("color_mode_or_msaa"));
+    }
+
+    #[test]
+    fn skipped_color_target_keeps_only_a_proven_disjoint_partner() {
+        use ash::vk::Handle;
+        use crate::gpu::native_frame::regs::Space;
+        use crate::mem::{BackingRun, DirectBacking, MAP_GEN};
+        use sparse::{FormatSparse, Residency, bindcheck, make::SparseRecord, units};
+        use std::sync::atomic::Ordering::Acquire;
+
+        struct Direct { generation: u64, overlap: Option<u64>, gap: Option<u64> }
+        impl sparse::feed::MapLog for Direct {
+            fn generation(&self) -> u64 { self.generation }
+            fn changes_since(&self, _: u64) -> Option<(u64, Vec<sparse::MapEvent>)> { None }
+            fn direct_runs(&self, generation: u64, ranges: &[StorageRange]) -> Option<Vec<BackingRun>> {
+                if generation != self.generation { return None; }
+                Some(ranges.iter().filter_map(|&(guest, end)| {
+                    if self.gap == Some(guest) { return None; }
+                    let physical = if self.overlap == Some(guest) { B } else { guest };
+                    Some(BackingRun { guest, writer_protected: false,
+                        backing: DirectBacking { physical, len: end - guest, lifetime: guest, exposure: 0 } })
+                }).collect())
+            }
+        }
+
+        const B: u64 = A + 0x630000;
+        const TARGET_DCC: u64 = A + 0x10000000;
+        const HELD_DCC: u64 = A + 0x11000000;
+        const ALIAS_DCC: u64 = A + 0x12000000;
+        let mut regs = skipped_draw_color_regs();
+        let dimensions = |regs: &mut Regs, w: u32, h: u32| regs.set(Space::Ctx, (0x28EC0 - 0x28000) / 4, ((w - 1) << 14) | (h - 1));
+        dimensions(&mut regs, 1152, 648);
+        let spec = color_target_spec(&regs, 0).unwrap();
+        let make_entry = |base, w, h, image| {
+            let layout = NativeLayout::for_game(&SurfaceDesc {
+                sw_mode: 27, format: 71, width: w, height: h, levels: 1, slices: 1, linear_pitch: None,
+            }).unwrap();
+            let mut e = entry(base, layout, 1, 1, Made::Color);
+            e.width = w;
+            e.height = h;
+            e.format = spec.format;
+            e.image = vk::Image::from_raw(image);
+            e
+        };
+        let mut images = std::mem::ManuallyDrop::new(NativeImages::new());
+        let mut held = make_entry(A, 2560, 1440, 1);
+        held.dcc = true;
+        let mut partner = make_entry(B, 1920, 540, 2);
+        let id = images.sparse.next_id();
+        partner.sparse = Some(id);
+        let layout = partner.layout.as_ref().unwrap();
+        let fs = FormatSparse { granularity: [layout.block_w, layout.block_h, 1], flags: vk::SparseImageFormatFlags::empty(),
+            first_tail_lod: 1, tail_size: 0, tail_offset: 0, tail_stride: 0 };
+        let parts = units::units_of_planes(layout, B, 1, 1, &[], &fs, None, None).unwrap();
+        images.sparse.insert(id, SparseRecord { image: partner.image, fs,
+            block_bytes: 65536, memory_type_bits: 1, levels: 1, layers: 1,
+            compressed: false, block_mode: units::block_mode(layout, &fs),
+            geom: bindcheck::levels_of_image([partner.width, partner.height, 1], 1, false),
+            mask: units::LevelMask::of(&parts, 1, 1, &fs), units: parts, extra: units::Aspects::default(),
+            stencil: None, view: None,
+        });
+        images.surf_insert(A, held);
+        images.surf_insert(B, partner);
+        images.link_overlaps(A);
+        images.old_levels(A, 0, 0, (0, 1));
+        images.old_levels(B, 0, 0, (0, 1));
+        let key = (B, 0, 0);
+        assert!(images.contents.ledger.cover_full(&key));
+        assert!(images.skipped_color_spans(&spec, &regs, 0, &images.active.surfaces[&A]).is_none());
+        images.meta_note_dcc(A, HELD_DCC, 0x4000);
+        images.aliases.color_meta.insert(A, (ALIAS_DCC, ALIAS_DCC + 0x8000));
+
+        let prove = |images: &NativeImages, regs, log: &Direct| {
+            let spec = color_target_spec(regs, 0).unwrap();
+            let held = &images.active.surfaces[&A];
+            let (bound, target, extra) = images.skipped_color_spans(&spec, regs, 0, held).unwrap();
+            let generation = log.generation;
+            let partners = images.separate_sparse_partners(&[B], held, bound, generation, log,
+                |p, map_generation, map| draw_color_separate(target, extra, p, map_generation, map));
+            (bound, partners)
+        };
+        let generation = MAP_GEN.load(Acquire);
+        let log = Direct { generation, overlap: None, gap: None };
+        let (bound, partners) = prove(&images, &regs, &log);
+        assert_eq!(bound.data, (A, B));
+        assert_eq!(bound.meta.unwrap().0, TARGET_DCC);
+        assert_eq!(partners, [B]);
+        // The same register view is also a colour output beside a storage image.
+        // Its held 2560-wide chain reaches B, while this draw ends exactly at B.
+        let (_, _, raw) = skipped_draw_color_output(&regs).unwrap().unwrap();
+        let held = &images.active.surfaces[&A];
+        let (target, extra) = images.draw_color_footprint(A, 0, &regs, raw, held, bound.held_end).unwrap();
+        let attachment = [images.active.surfaces[&B].cell_span(0, 0), None, None];
+        let mut oversized = target;
+        oversized[0] = Some((A, bound.held_end));
+        assert!(!draw_color_separate(oversized, extra, attachment, generation, &log));
+        assert!(draw_color_separate(target, extra, attachment, generation, &log));
+        assert!(!draw_color_separate(target, extra, attachment, generation, &Direct { overlap: Some(HELD_DCC), ..log }));
+        assert!(!draw_color_separate(target, extra, attachment, generation, &Direct { gap: Some(TARGET_DCC), ..log }));
+        assert!(!draw_color_separate(target, extra, attachment, generation, &Direct { overlap: Some(ALIAS_DCC), ..log }));
+
+        for plane in [A, TARGET_DCC, HELD_DCC, ALIAS_DCC] {
+            assert!(prove(&images, &regs, &Direct { overlap: Some(plane), ..log }).1.is_empty());
+            assert!(prove(&images, &regs, &Direct { gap: Some(plane), ..log }).1.is_empty());
+        }
+        let mut wider = skipped_draw_color_regs();
+        dimensions(&mut wider, 1280, 720);
+        let (larger, partners_wider) = prove(&images, &wider, &log);
+        assert!(larger.data.1 > B && partners_wider.is_empty());
+        images.sparse.records.get_mut(&id).unwrap().units[0].1 = Residency::NonResident;
+        assert!(prove(&images, &regs, &log).1.is_empty());
+        images.sparse.records.get_mut(&id).unwrap().units[0].1 = Residency::Resident;
+
+        let extent = Some((0, 0, (0, 1)));
+        images.alias_write_bound(A, extent, false, false, "direct_color",
+            Some((bound, Some(SparseExclusions { generation, partners }))));
+        images.refuse_view(A, 0, 0, (0, 1));
+        assert!(images.contents.ledger.cover_full(&key));
+        assert!(images.contents.ledger.recorded.contains(&key));
+        assert!(images.contents.ledger.refused.contains(&(A, 0, 0)));
+
+        // Without a live current feed the same call uses the original large-cell refusal.
+        images.refused_color_target(&spec, &regs, 0);
+        assert!(!images.contents.ledger.cover_full(&key));
+        assert!(!images.contents.ledger.recorded.contains(&key));
+        images.active.surfaces.clear();
+        images.sparse.take(id);
+    }
+
+    #[test]
+    fn skipped_draw_storage_color_without_sparse_proof_keeps_conservative_refusal() {
+        let words = [(A >> 8) as u32, 0xc4700000, 0x00a1c11f, 0x91b00fac, 0, 0x00700000,
+            0x007b0000, ((A + 0x4000000) >> 16) as u32];
+        let t = Tsharp::decode(&words);
+        let b = A + 0x630000;
+        let mut s = std::mem::ManuallyDrop::new(NativeImages::new());
+        let layout = NativeLayout::for_game(&SurfaceDesc { sw_mode: 27, format: 71, width: 2560, height: 1440,
+            levels: 1, slices: 1, linear_pitch: None }).unwrap();
+        let mut owner = entry(A, layout, 1, 1, Made::Color);
+        owner.width = 2560;
+        owner.height = 1440;
+        owner.format = vk::Format::R16G16B16A16_SFLOAT;
+        s.surf_insert(A, owner);
+        s.surf_insert(b, entry(b, layout_of(27, 512, 512, 1, 1), 1, 1, Made::Color));
+        s.link_overlaps(A);
+        s.old_levels(b, 0, 0, (0, 1));
+        let key = (b, 0, 0);
+        assert!(s.contents.ledger.cover_full(&key));
+        assert!(matches!(s.smaller_storage(&t), Some((_, None))));
+        s.alias_refused_storage_with_colors(&t, Some((0, 0, (0, 1))), &skipped_draw_color_regs());
+        assert!(!s.contents.ledger.cover_full(&key));
+        assert!(!s.contents.ledger.recorded.contains(&key));
+        s.active.surfaces.clear();
+    }
+
+    #[test]
+    fn skipped_storage_group_checks_each_sibling_against_every_partner_plane() {
+        use crate::mem::{BackingRun, DirectBacking};
+        struct Log { collide: Option<(u64, u64)>, hole: Option<u64>, generation: u64 }
+        impl sparse::feed::MapLog for Log {
+            fn generation(&self) -> u64 { self.generation }
+            fn changes_since(&self, _: u64) -> Option<(u64, Vec<sparse::MapEvent>)> { None }
+            fn direct_runs(&self, _: u64, ranges: &[StorageRange]) -> Option<Vec<BackingRun>> {
+                Some(ranges.iter().filter_map(|&(guest, end)| {
+                    if Some(guest) == self.hole { return None; }
+                    let physical = self.collide.filter(|&(at, _)| at == guest).map_or(guest, |(_, p)| p);
+                    Some(BackingRun { guest, writer_protected: false,
+                        backing: DirectBacking { physical, len: end - guest, lifetime: guest, exposure: 0 } })
+                }).collect())
+            }
+        }
+        let span = |base| Some((base, base + 16));
+        let writers = [(10, 16, [span(16), None, None, None]), (11, 64, [span(64), span(96), span(128), span(160)])];
+        let partner = [span(200), span(240), span(280)];
+        let log = Log { collide: None, hole: None, generation: 9 };
+        assert!(group_separate(&writers, partner, 9, &log, None).is_ok());
+        assert!(group_separate(&writers[..1], partner, 9, &log, None).is_err());
+        assert!(group_separate(&writers, partner, 8, &log, None).is_err());
+        let mut probe = StorageGroupProbe::default();
+        assert!(group_separate(&writers, partner, 9, &log, Some(&mut probe)).is_ok());
+        assert_eq!(probe.slot, None);
+        for (index, start) in [64, 96, 128, 160].into_iter().enumerate() {
+            let hole = Log { hole: Some(start), ..log };
+            assert!(group_separate(&writers, partner, 9, &hole, Some(&mut probe)).is_err());
+            assert_eq!(probe.slot, Some(11));
+            assert_eq!(probe.failure, Some(("writer_direct_gap", span(start))));
+            assert_eq!(probe.writer_spans, Some(writers[1].2));
+            assert_eq!(probe.partner_spans, partner);
+            for base in [200, 240, 280] {
+                let mut overlap = writers;
+                overlap[1].2[index] = span(base - 15);
+                assert!(group_separate(&overlap, partner, 9, &log, Some(&mut probe)).is_err());
+                assert_eq!(probe.failure, Some(("guest_overlap", Some((base, base + 1)))));
+                let physical = Log { collide: Some((start, base - 15)), ..log };
+                assert!(group_separate(&writers, partner, 9, &physical, Some(&mut probe)).is_err());
+                assert_eq!(probe.failure, Some(("physical_overlap", Some((base, base + 1)))));
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_storage_group_mip_sibling_uses_whole_data_and_dcc() {
+        let meta = A + 0x4000000;
+        // One storage view at level 3 of a 576x324 RGBA16F resource.
+        let words = [
+            (A >> 8) as u32, 0xc4700000, 0x0050c08f, 0x91b33fac,
+            0, 0x00700030, 0x007b0000, (meta >> 16) as u32,
+        ];
+        let t = Tsharp::decode(&words);
+        assert_eq!((t.width, t.height, t.base_level, t.last_level, t.max_mip), (576, 324, 3, 3, 3));
+        assert_eq!(group_descriptor(&t), Ok(((A, A + 0x2c0000), Some((meta, meta + 0x7000)))));
+
+        let mut range = words;
+        range[3] &= !(0xf << 12); // A level 0 store, original descriptor names levels 0 through 3.
+        let first = Tsharp::decode(&range);
+        assert_eq!(group_descriptor(&first), group_descriptor(&t));
+        let mut invalid = words;
+        invalid[3] -= 1 << 16; // Reversed interval.
+        assert_eq!(group_descriptor(&Tsharp::decode(&invalid)), Err("descriptor_shape"));
+        invalid = range;
+        invalid[3] += 1 << 16; // Last level is beyond the declared chain.
+        assert_eq!(group_descriptor(&Tsharp::decode(&invalid)), Err("descriptor_shape"));
+        invalid = words;
+        invalid[5] &= !0xf0; // A level above the declared mip chain.
+        assert!(group_descriptor(&Tsharp::decode(&invalid)).is_err());
+        invalid = words;
+        invalid[2] = 0;
+        invalid[1] &= !(3 << 30); // A clamped four-level chain on an actual 1x1 resource.
+        assert!(group_descriptor(&Tsharp::decode(&invalid)).is_err());
+        invalid = words;
+        invalid[7] = (A >> 16) as u32; // DCC hits the resource's own data.
+        assert_eq!(group_descriptor(&Tsharp::decode(&invalid)), Err("dcc_span"));
+    }
+
+    #[test]
+    fn skipped_storage_group_bounds_a_storage_view_over_the_declared_chain() {
+        let mut words = [0x10c4da00, 0xc4700000, 0x0050c08f, 0x91b30fac,
+                         0, 0x00700030, 0x707b0000, 0x0010ea81];
+        let want = Ok(((0x10c4da0000, 0x10c5060000), Some((0x10ea817000, 0x10ea81e000))));
+        for base_level in 0..=3 {
+            words[3] = 0x91b30fac | (base_level << 12);
+            let t = Tsharp::decode(&words);
+            let view = texture_spec_view(&words, false, ImageUses::default(), true).unwrap();
+            assert_eq!((view.base_level, view.view_levels, view.levels), (base_level, 1, 4));
+            assert_eq!(group_descriptor(&t), want);
+        }
+        // A known level never justifies losing metadata or accepting a data overlap.
+        words[3] = 0x91b30fac;
+        words[7] = words[0] >> 8;
+        assert_eq!(group_descriptor(&Tsharp::decode(&words)), Err("dcc_span"));
+    }
+
+    #[test]
+    fn skipped_storage_group_incomplete_or_unproven_keeps_original_refusals() {
+        let mut words = [(A >> 8) as u32, 0xc4700000, 0x00a1c11f, 0x91b00fac, 0, 0x00700000,
+            0x007b0000, ((A + 0x4000000) >> 16) as u32];
+        let t = Tsharp::decode(&words);
+        let (data, dcc) = group_descriptor(&t).unwrap();
+        assert_eq!(data, (A, A + 0x630000));
+        assert!(dcc.is_some());
+        words[7] = 0;
+        assert!(group_descriptor(&Tsharp::decode(&words)).is_err());
+        let mut s = std::mem::ManuallyDrop::new(NativeImages::new());
+        let b = A + 0x10000;
+        for base in [A, b] {
+            s.surf_insert(base, entry(base, layout_of(27, 512, 512, 1, 1), 1, 1, Made::Color));
+        }
+        s.link_overlaps(A);
+        s.old_levels(b, 0, 0, (0, 1));
+        assert!(s.contents.ledger.cover_full(&(b, 0, 0)));
+        let group = issue::seam::SkippedStorageGroup { generation: 9, outputs: vec![(16, Some(t.raw)), (17, None)],
+            veto: Some("missing_descriptor") };
+        s.refused_storage_group(&t, &group);
+        assert!(s.contents.ledger.refused.contains(&(A, 0, 0)));
+        assert!(!s.contents.ledger.cover_full(&(b, 0, 0)));
+        s.active.surfaces.clear();
+    }
+
+    #[test]
+    fn skipped_storage_sparse_separation_needs_complete_stable_physical_runs() {
+        use crate::mem::{BackingRun, DirectBacking};
+        struct Log(u64, Option<Vec<BackingRun>>);
+        impl sparse::feed::MapLog for Log {
+            fn generation(&self) -> u64 { self.0 }
+            fn changes_since(&self, _: u64) -> Option<(u64, Vec<sparse::MapEvent>)> { None }
+            fn direct_runs(&self, generation: u64, ranges: &[StorageRange]) -> Option<Vec<BackingRun>> {
+                assert_eq!(generation, 9);
+                assert_eq!(ranges, &[(16, 48), (64, 80), (96, 128), (144, 160), (176, 192), (208, 224)]);
+                self.1.clone()
+            }
+        }
+        let run = |guest, physical| BackingRun {
+            guest, writer_protected: false,
+            backing: DirectBacking { physical, len: 16, lifetime: 1, exposure: 0 },
+        };
+        let writer = [Some((16, 48)), Some((112, 128)), Some((96, 128)), Some((176, 192))];
+        let partner = [Some((64, 80)), Some((144, 160)), Some((208, 224))];
+        let proof = |log: Log| storage_separate(writer, partner, 9, &log).is_ok();
+        let runs = vec![run(16, 320), run(32, 112), run(64, 128), run(96, 256),
+            run(112, 512), run(144, 640), run(176, 800), run(208, 912)];
+        assert!(proof(Log(9, Some(runs.clone()))));
+        assert!(!proof(Log(10, Some(runs.clone()))));
+        assert!(!proof(Log(9, None)));
+        for w in [0, 1, 3, 4, 6] {
+            for p in [2, 5, 7] {
+                let mut bad = runs.clone();
+                bad[p].backing.physical = runs[w].backing.physical + 15;
+                bad[p].backing.lifetime = 2;
+                assert!(!proof(Log(9, Some(bad))));
+            }
+        }
+        for bad in [run(33, 112), run(31, 112), run(32, u64::MAX)] {
+            let mut broken = runs.clone();
+            broken[1] = bad;
+            assert!(!proof(Log(9, Some(broken))));
+        }
+        let mut gap = runs;
+        gap.remove(3);
+        assert!(!proof(Log(9, Some(gap))));
+    }
+
+    #[test]
+    fn skipped_storage_sparse_checks_the_whole_bound_image() {
+        use ash::vk::Handle;
+        use sparse::{FormatSparse, Residency, bindcheck, make::SparseRecord, units};
+        let mut e = entry(A, layout_of(27, 512, 512, 1, 1), 1, 1, Made::Color);
+        e.image = vk::Image::from_raw(7);
+        let l = e.layout.as_ref().ok().unwrap();
+        let fs = FormatSparse { granularity: [l.block_w, l.block_h, 1], flags: vk::SparseImageFormatFlags::empty(),
+            first_tail_lod: 1, tail_size: 0, tail_offset: 0, tail_stride: 0 };
+        let parts = units::units_of_planes(l, A, 1, 1, &[], &fs, None, None).unwrap();
+        let mut rec = SparseRecord {
+            image: e.image, fs, block_bytes: 65536, memory_type_bits: 1, levels: 1, layers: 1,
+            compressed: false, block_mode: units::block_mode(l, &fs),
+            geom: bindcheck::levels_of_image([512, 512, 1], 1, false),
+            extra: units::Aspects::default(), stencil: None,
+            mask: units::LevelMask::of(&parts, 1, 1, &fs), units: parts, view: None,
+        };
+        assert!(storage_bound(&e, A, &rec));
+        rec.image = vk::Image::from_raw(8);
+        assert!(!storage_bound(&e, A, &rec));
+        rec.image = e.image;
+        rec.units[0].1 = Residency::NonResident;
+        assert!(!storage_bound(&e, A, &rec));
+        rec.units.remove(0);
+        assert!(!storage_bound(&e, A, &rec));
+    }
+
+    #[test]
+    fn skipped_storage_group_proves_complete_held_mips_and_their_actual_extent() {
+        use ash::vk::Handle;
+        use crate::mem::{BackingRun, DirectBacking};
+        use sparse::{FormatSparse, Residency, bindcheck, make::SparseRecord, units};
+
+        struct DirectMap;
+        impl sparse::feed::MapLog for DirectMap {
+            fn generation(&self) -> u64 { 9 }
+            fn changes_since(&self, _: u64) -> Option<(u64, Vec<sparse::MapEvent>)> { None }
+            fn direct_runs(&self, _: u64, ranges: &[StorageRange]) -> Option<Vec<BackingRun>> {
+                Some(ranges.iter().map(|&(guest, end)| BackingRun {
+                    guest, writer_protected: false,
+                    backing: DirectBacking { physical: guest, len: end - guest, lifetime: 1, exposure: 0 },
+                }).collect())
+            }
+        }
+
+        const B: u64 = A + 0x8000000;
+        const DESCRIPTOR_DCC: u64 = B + 0x1000000;
+        const HELD_DCC: u64 = B + 0x2000000;
+        const ALIAS_META: u64 = B + 0x3000000;
+        let owner = Tsharp::decode(&[(A >> 8) as u32, 0xc4700000, 0x00a1c11f, 0x91b00fac,
+            0, 0x00700000, 0x007b0000, ((A + 0x4000000) >> 16) as u32]);
+        let sibling = Tsharp::decode(&[(B >> 8) as u32, 0xc4700000, 0x0050c08f, 0x91b30fac,
+            0, 0x00700030, 0x007b0000, (DESCRIPTOR_DCC >> 16) as u32]);
+        let group = issue::seam::SkippedStorageGroup {
+            generation: 9, outputs: vec![(10, Some(owner.raw)), (17, Some(sibling.raw))], veto: None,
+        };
+        let held = |base, width, height, levels, raw_image, id| {
+            let layout = NativeLayout::for_game(&SurfaceDesc {
+                sw_mode: 27, format: 71, width, height, levels, slices: 1, linear_pitch: None,
+            }).unwrap();
+            let mut e = entry(base, layout, levels, 1, Made::Texture);
+            e.width = width;
+            e.height = height;
+            e.format = vk::Format::R16G16B16A16_SFLOAT;
+            e.image = vk::Image::from_raw(raw_image);
+            e.sparse = Some(id);
+            let layout = e.layout.as_ref().unwrap();
+            let fs = FormatSparse {
+                granularity: [layout.block_w, layout.block_h, 1], flags: vk::SparseImageFormatFlags::empty(),
+                first_tail_lod: if levels == 1 { 1 } else { 2 }, tail_size: if levels == 1 { 0 } else { 0x10000 },
+                tail_offset: 0x1000000, tail_stride: 0,
+            };
+            let extra = units::Aspects { stencil: None, meta: (levels > 1).then_some(FormatSparse {
+                tail_size: 0x10000, tail_offset: 0x2000000, ..fs
+            }) };
+            let parts = units::units_of_planes(layout, base, 1, levels, &[], &fs, None, extra.meta.as_ref()).unwrap();
+            let rec = SparseRecord {
+                image: e.image, fs, block_bytes: 65536, memory_type_bits: 1, levels, layers: 1,
+                compressed: false, block_mode: units::block_mode(layout, &fs),
+                geom: bindcheck::levels_of_image([width, height, 1], levels, false),
+                mask: units::LevelMask::of(&parts, 1, levels, &fs), units: parts, extra, stencil: None, view: None,
+            };
+            (e, rec)
+        };
+        let mut s = std::mem::ManuallyDrop::new(NativeImages::new());
+        let root_id = s.sparse.next_id();
+        let (root, root_record) = held(A, 2560, 1440, 1, 1, root_id);
+        s.sparse.insert(root_id, root_record);
+        s.surf_insert(A, root);
+        let unheld = s.group_ranges(&owner, &group).unwrap();
+        let sibling_id = s.sparse.next_id();
+        let (mut e, rec) = held(B, 768, 432, 4, 2, sibling_id);
+        e.dcc = true;
+        let end = B + e.slice.unwrap();
+        s.sparse.insert(sibling_id, rec);
+        s.surf_insert(B, e);
+        assert_eq!(s.group_ranges(&owner, &group), Err(("output_missing_bound_dcc", Some(17))));
+        s.meta_note_dcc(B, HELD_DCC, 0x3000);
+        assert_eq!(s.group_ranges(&owner, &group), Err(("output_inexact_bound_dcc", Some(17))));
+        s.active.surfaces.get_mut(&B).unwrap().dcc = false;
+        s.aliases.color_meta.insert(B, (ALIAS_META, ALIAS_META + 0x4000));
+        let outputs = s.group_ranges(&owner, &group).unwrap();
+        assert_eq!(outputs[0], unheld[0]);
+        assert_eq!(unheld[1].2[0], Some((B, B + 0x2c0000)));
+        assert!(end > B + 0x2c0000);
+        assert_eq!(outputs[1].2, [
+            Some((B, end)), Some((DESCRIPTOR_DCC, DESCRIPTOR_DCC + 0x7000)),
+            Some((HELD_DCC, HELD_DCC + 0x3000)), Some((ALIAS_META, ALIAS_META + 0x4000)),
+        ]);
+
+        let just_outside = [Some((end, end + 16)), None, None];
+        assert!(group_separate(&outputs, just_outside, 9, &DirectMap, None).is_ok());
+        let in_extension = [Some((end - 16, end)), None, None];
+        assert!(group_separate(&unheld, in_extension, 9, &DirectMap, None).is_ok());
+        assert_eq!(group_separate(&outputs, in_extension, 9, &DirectMap, None), Err("overlap_or_unmapped"));
+
+        let incomplete = Err(("output_inexact_sparse_binding", Some(17)));
+        let recorded = &s.sparse.records[&sibling_id];
+        let tail = recorded.units.iter().position(|(part, _)| matches!(part, sparse::Part::Tail(_))).unwrap();
+        let meta = recorded.units.iter().position(|(part, _)| matches!(part, sparse::Part::Meta(_))).unwrap();
+        for index in [tail, meta] {
+            s.sparse.records.get_mut(&sibling_id).unwrap().units[index].1 = Residency::NonResident;
+            assert_eq!(s.group_ranges(&owner, &group), incomplete);
+            s.sparse.records.get_mut(&sibling_id).unwrap().units[index].1 = Residency::Resident;
+        }
+        s.sparse.records.get_mut(&sibling_id).unwrap().geom[3].texel_h -= 1;
+        assert_eq!(s.group_ranges(&owner, &group), incomplete);
+        s.sparse.records.get_mut(&sibling_id).unwrap().geom[3].texel_h += 1;
+        s.active.surfaces.get_mut(&B).unwrap().range = Some((B, end - B - 1));
+        assert_eq!(s.group_ranges(&owner, &group), incomplete);
+        s.active.surfaces.get_mut(&B).unwrap().range = Some((B, end - B));
+        let parked = entry(B, layout_of(27, 512, 512, 1, 1), 1, 1, Made::Texture);
+        s.contents.parked.entry(B).or_default().push(Parked { e: parked, rows: Rows::default(), shadowed: false });
+        assert_eq!(s.group_ranges(&owner, &group), Err(("parked_output", Some(17))));
+        s.contents.parked.clear();
+        assert_eq!(s.group_ranges(&owner, &group), Ok(outputs));
+
+        // A held compressed chain can be excluded with the matching shape
+        // and bound DCC. The smaller descriptor alone cannot attest either.
+        let (mut matching, rec) = held(B, 576, 324, 4, 3, sibling_id);
+        matching.dcc = true;
+        s.sparse.records.insert(sibling_id, rec);
+        s.surf_insert(B, matching);
+        assert_eq!(s.group_ranges(&owner, &group), Err(("output_inexact_bound_dcc", Some(17))));
+        s.meta_note_dcc(B, DESCRIPTOR_DCC, 0x7000);
+        let compressed = s.group_ranges(&owner, &group).unwrap();
+        assert_eq!(compressed[1].2[..3], [
+            Some((B, B + 0x2c0000)), Some((DESCRIPTOR_DCC, DESCRIPTOR_DCC + 0x7000)),
+            Some((DESCRIPTOR_DCC, DESCRIPTOR_DCC + 0x7000)),
+        ]);
+    }
+
+    #[test]
+    fn skipped_storage_uses_tiled_data_and_dcc_but_still_refuses_the_owner() {
+        // One dense RGBA16F slice. Only the descriptor's geometry and flags come from the capture.
+        const META: u64 = A + 0x4000000;
+        let words = [(A >> 8) as u32, 0xc4700000, 0x00a1c11f, 0x91b00fac, 0, 0x00700000,
+            0x007b0000, (META >> 16) as u32];
+        let t = Tsharp::decode(&words);
+        assert_eq!(texture_write_bytes(&words).unwrap().len, 0x630000);
+        let boundary = A + 0x630000;
+        for (partner, compressed, meta, expected) in [
+            (boundary, false, None, true),
+            (boundary - 0x10000, false, None, false), // Last padded tile, beyond tight width * height.
+            (boundary, true, Some(META + 0x9000), true),
+            (boundary, true, Some(META + 0x8000), false),
+            (boundary, true, Some(A + 0x620000), false),
+            (boundary, true, None, false),
+        ] {
+            let mut s = std::mem::ManuallyDrop::new(NativeImages::new());
+            let layout = NativeLayout::for_game(&SurfaceDesc { sw_mode: 27, format: 71, width: 2560, height: 1440,
+                levels: 1, slices: 1, linear_pitch: None }).unwrap();
+            let mut owner = entry(A, layout, 1, 1, Made::Color);
+            owner.width = 2560;
+            owner.height = 1440;
+            owner.format = vk::Format::R16G16B16A16_SFLOAT;
+            owner.dcc = true;
+            s.surf_insert(A, owner);
+            let mut p = entry(partner, layout_of(27, 512, 512, 1, 1), 1, 1, Made::Color);
+            p.dcc = compressed;
+            s.surf_insert(partner, p);
+            s.link_overlaps(A);
+            if let Some(m) = meta { s.meta_note_dcc(partner, m, 0x1000); }
+            s.old_levels(partner, 0, 0, (0, 1));
+            let key = (partner, 0, 0);
+            let before = s.contents.ledger.homes.pieces(partner, partner + 0x10000);
+            assert!(!before.is_empty() && s.contents.ledger.cover_full(&key));
+            s.refused_storage_write(&t);
+            assert!(s.contents.ledger.refused.contains(&(A, 0, 0)));
+            assert_eq!(s.contents.ledger.cover_full(&key), expected, "{partner:x} {meta:x?}");
+            assert_eq!(s.contents.ledger.recorded.contains(&key), expected);
+            if expected {
+                assert_eq!(s.contents.ledger.homes.pieces(partner, partner + 0x10000), before);
+                assert!(s.contents.ledger.homes.all_of(A, boundary, |h| matches!(h, Home::Unknown(_))));
+                s.refused_storage_write(&t);
+                assert!(s.contents.ledger.cover_full(&key));
+                // The level/layer key is identical. A descriptor with unproven DCC must take the original cut.
+                let mut bad = words;
+                bad[7] = 0;
+                s.refused_storage_write(&Tsharp::decode(&bad));
+                assert!(!s.contents.ledger.cover_full(&key));
+            }
+            s.active.surfaces.clear();
+        }
     }
 
     #[test]
@@ -1916,6 +3494,60 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn public_refusals_never_let_a_skipped_surface_supply_a_later_read() {
+        for kind in 0..4 {
+            let (mut s, a, _) = pair();
+            let (lo, hi) = s.active.surfaces[&a].cell_span(0, 2).unwrap();
+            let own = Home::Cell { base: a, level: 0, layer: 2 };
+            s.old_levels(a, 0, 0, (2, 1));
+            let first = homes_over(&s, lo, hi);
+            assert_eq!((first.len(), first[0].2), (1, own));
+            match kind {
+                0 => s.refused_write(a),
+                1 => s.refused_write_levels(a, 0, 0, (2, 1)),
+                2 => s.refuse_color_area(a, 0, (2, 1), (0, 0, 1, 1)),
+                _ => s.refused_depth_levels(a, 0, 0, (2, 1), vk::ImageAspectFlags::DEPTH),
+            }
+            let lost = homes_over(&s, lo, hi);
+            assert_eq!((lost.len(), lost[0].2), (1, Home::Unknown(hole::READ_BEFORE_WRITE)), "route {kind}");
+            assert!(lost[0].3 > first[0].3);
+            s.old_levels(a, 0, 0, (2, 1));
+            let replacement = homes_over(&s, lo, hi);
+            assert_eq!((replacement.len(), replacement[0].2), (1, own));
+            assert!(replacement[0].3 > lost[0].3);
+            done(s);
+        }
+    }
+
+    #[test]
+    fn a_skipped_write_never_names_its_own_cell_as_the_home_and_is_never_a_repeat() {
+        let (mut s, a, b) = pair();
+        let ea = s.active.surfaces[&a].cell_span(0, 2).unwrap();
+        let own = Home::Cell { base: a, level: 0, layer: 2 };
+        let extent = Some((0, 0, (2, 1)));
+        // Negative: the skipped writer's bytes are nobody's, and the partner over them is unproven as by any write.
+        s.alias_refused_extent(a, extent);
+        let skipped = homes_over(&s, ea.0, ea.1);
+        assert_eq!((skipped.len(), skipped[0].2), (1, Home::Unknown(hole::READ_BEFORE_WRITE)));
+        assert!(homes_over(&s, 0, u64::MAX).iter().all(|p| p.2 != own));
+        assert_eq!(unproven(&s, b, 0, 1), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        // Positive control: a write of the same extent through the non-skip path names the writer's cell, later in the clock.
+        s.old_levels(a, 0, 0, (2, 1));
+        let written = homes_over(&s, ea.0, ea.1);
+        assert_eq!((written.len(), written[0].2), (1, own));
+        assert!(written[0].3 > skipped[0].3);
+        // A skip right after that write of the same extent is not a repeat: the bytes are lost again, at a newer stamp.
+        s.alias_refused_extent(a, extent);
+        let again = homes_over(&s, ea.0, ea.1);
+        assert_eq!(again[0].2, Home::Unknown(hole::READ_BEFORE_WRITE));
+        assert!(again[0].3 > written[0].3);
+        // And the next write of it is not skipped as a repeat of the earlier one: its cell is the home again.
+        s.old_levels(a, 0, 0, (2, 1));
+        assert_eq!(homes_over(&s, ea.0, ea.1)[0].2, own);
+        done(s);
+    }
+
+    #[test]
     fn a_write_that_names_no_level_puts_the_whole_range_and_a_long_chain_puts_spans() {
         let mut s = NativeImages::new();
         s.surf_insert(A, entry(A, chain(), 4, 3, Made::Texture));
@@ -2060,6 +3692,57 @@ pub(crate) mod tests {
         done(s);
     }
 
+    /// gfx#1395 (pm11si L1892-1893): the ledger stamped a recorded write of every layer while the table kept the fill's Arena home. A write
+    /// of a surface not held puts nothing and is no key to repeat, and a new image made at the base is no repeat either: the next write of
+    /// the same extent puts its own cells. Negative controls: the not-held write leaves the fill the home, a true repeat puts nothing.
+    #[test]
+    fn a_write_that_put_nothing_or_a_new_image_since_is_no_repeat_and_puts_its_cells() {
+        let mut s = NativeImages::new();
+        let ext = Some((0, 0, (0, 2)));
+        let key = (A, ext);
+        let held = entry(A, chain(), 4, 2, Made::Texture);
+        let cells = [held.cell_span(0, 0).unwrap(), held.cell_span(0, 1).unwrap()];
+        let span = GuestRange { base: cells[0].0, len: cells[1].1 - cells[0].0 };
+        ImageStore::memory_written(&mut s, span);
+        // Recorded while the surface is not held: no span the table can put.
+        s.alias_wrote(A, ext);
+        assert!(!s.contents.ledger.homes.is_repeat(key), "a write that put nothing is no key to repeat");
+        assert!(homes_over(&s, span.base, span.base + span.len).iter().all(|p| p.2 == Home::Arena), "nothing put: the fill stays the home");
+        // Held again with no home of its own put between: the same write puts its cells.
+        s.surf_insert(A, held);
+        s.alias_wrote(A, ext);
+        for (y, &(a, b)) in cells.iter().enumerate() {
+            assert_eq!(homes_over(&s, a, b).iter().map(|p| (p.0, p.1, p.2)).collect::<Vec<_>>(), vec![(a, b, Home::Cell { base: A, level: 0, layer: y as u32 })]);
+        }
+        let puts = s.contents.ledger.homes.puts;
+        s.alias_wrote(A, ext);
+        assert_eq!(s.contents.ledger.homes.puts, puts, "the same image, nothing between: a repeat puts nothing");
+        // `link_overlaps` runs for every image made: the write after it is no repeat.
+        s.link_overlaps(A);
+        s.alias_wrote(A, ext);
+        assert!(s.contents.ledger.homes.puts > puts, "a new image at the base: its write puts its cells again");
+        done(s);
+    }
+
+    /// The last key names a surface, not its image: an entry replaced at the base by another shape (nothing put between, no link) is no
+    /// repeat, since the table does not name the cells the write now reaches.
+    #[test]
+    fn a_repeat_needs_the_table_to_still_name_the_cells_the_write_reaches() {
+        let mut s = NativeImages::new();
+        let ext = Some((0, 0, (1, 1)));
+        s.surf_insert(A, entry(A, chain(), 4, 2, Made::Texture));
+        s.alias_wrote(A, ext);
+        let old = s.active.surfaces[&A].cell_span(0, 1).unwrap();
+        let wide = entry(A, layout_of(27, 1024, 1024, 4, 1), 4, 2, Made::Texture);
+        let new = wide.cell_span(0, 1).unwrap();
+        assert_ne!(old, new);
+        s.surf_insert(A, wide);
+        assert!(s.contents.ledger.homes.is_repeat((A, ext)), "the key alone still says repeat");
+        s.alias_wrote(A, ext);
+        assert_eq!(homes_over(&s, new.0, new.1).iter().map(|p| (p.0, p.1, p.2)).collect::<Vec<_>>(), vec![(new.0, new.1, Home::Cell { base: A, level: 0, layer: 1 })]);
+        done(s);
+    }
+
     #[test]
     fn a_write_through_another_surface_over_a_parked_image_stops_it_coming_back() {
         let ask = family_of(&entry(A, chain(), 4, 1, Made::Texture));
@@ -2186,6 +3869,100 @@ pub(crate) mod tests {
             s.contents.parked.clear();
             done(s);
         }
+    }
+
+    /// A read of a recorded colour image's memory through another shape is served by the arena transfer (`read_reshape_served`: the held image is
+    /// written back by `reshape_sync`, parked by `reshape`, and the new image is made from the arena's bytes) only where the transfer exists. A
+    /// refused transfer, a write, a depth-plane or stencil ask, the held shape itself, an image nothing wrote and an image made over an earlier
+    /// shape's bytes keep the refusal they had.
+    #[test]
+    fn a_read_of_a_recorded_colour_image_through_another_shape_is_served_only_where_a_transfer_exists() {
+        let (without, with) = (TransferCaps::of_device(false), TransferCaps::of_device(true));
+        for (caps, served, refusal) in [(without, false, IMAGE_REFILL_DEPTH_RANGE), (with, true, name::SURFACE_ALIAS)] {
+            let mut s = NativeImages::new();
+            s.refills.transfer_caps = Some(caps);
+            s.surf_insert(A, entry(A, chain(), 4, 1, Made::Texture));
+            s.contents.ledger.record_levels(A, 0, 3, (0, 1));
+            let held = family_of(&s.active.surfaces[&A]);
+            let ask = AskedShape { family: Family { format: vk::Format::D32_SFLOAT, ..held }, stencil: false, plane_of_held: false, write: false };
+            assert_eq!(s.read_reshape_served(A, &ask), served, "the device's transfer decides");
+            assert!(!s.read_reshape_served(A, &AskedShape { write: true, ..ask }), "a write is not a read");
+            assert!(!s.read_reshape_served(A, &AskedShape { plane_of_held: true, ..ask }));
+            assert!(!s.read_reshape_served(A, &AskedShape { stencil: true, ..ask }));
+            assert!(!s.read_reshape_served(A, &AskedShape { family: held, ..ask }), "the held shape needs no transfer");
+            // Without the write-back (`reshape_synced`) the act refuses as before, whatever the survey says.
+            assert_eq!(s.reshape(A, &ask), Err(refusal));
+            if served {
+                s.active.surfaces.get_mut(&A).unwrap().prior_shape_wrote = true;
+                assert!(!s.read_reshape_served(A, &ask), "an image made over an earlier shape's bytes is not written back");
+                s.active.surfaces.get_mut(&A).unwrap().prior_shape_wrote = false;
+                s.refills.refill.reshape_synced = Some(A);
+                assert_eq!(s.reshape(A, &ask), Ok(Some(true)));
+                assert!(!s.active.surfaces.contains_key(&A), "the held image is parked for the new one");
+                assert_eq!(s.contents.parked[&A].len(), 1);
+            }
+            s.contents.parked.clear();
+            done(s);
+        }
+        // Nothing wrote the held image: the memory is the save's and the read is a new image, not a transfer.
+        let mut s = NativeImages::new();
+        s.refills.transfer_caps = Some(with);
+        s.surf_insert(A, entry(A, chain(), 4, 1, Made::Texture));
+        let held = family_of(&s.active.surfaces[&A]);
+        let ask = AskedShape { family: Family { format: vk::Format::D32_SFLOAT, ..held }, stencil: false, plane_of_held: false, write: false };
+        assert!(!s.read_reshape_served(A, &ask));
+        done(s);
+    }
+
+    /// A depth-compared read of a recorded colour image's memory as a float T# (the title's 1024x1024 R32 read over a written scene target) is
+    /// served as the depth twin made from the written-back bytes where the device can move them into a depth image, and as the colour image the
+    /// shader compares where it cannot (`compare_twin_unfed`). A read without a comparison, a format with no depth twin, a write, a depth-plane or
+    /// stencil ask, an image made over an earlier shape's bytes and an image nothing wrote keep the refusal they had.
+    #[test]
+    fn a_compared_read_of_a_recorded_colour_image_is_served_as_its_depth_twin_or_as_a_colour_the_shader_compares() {
+        let (without, with) = (TransferCaps::of_device(false), TransferCaps::of_device(true));
+        for (caps, twin_served) in [(without, false), (with, true)] {
+            let mut s = NativeImages::new();
+            s.refills.transfer_caps = Some(caps);
+            s.surf_insert(A, entry(A, chain(), 4, 1, Made::Texture));
+            s.contents.ledger.record_levels(A, 0, 3, (0, 1));
+            let held = family_of(&s.active.surfaces[&A]);
+            let r32 = Family { format: vk::Format::R32_SFLOAT, ..held };
+            let ask = AskedShape { family: r32, stencil: false, plane_of_held: false, write: false };
+            let (r32f, d32) = (vk::Format::R32_SFLOAT, vk::Format::D32_SFLOAT);
+            // The read without a comparison is a colour read of another shape: the declared view checks decide it, not this transfer.
+            assert!(!s.read_reshape_served(A, &ask));
+            assert!(!s.read_reshape_served_for(A, &ask, r32f, false));
+            // The comparison: the depth twin where the transfer into it is defined, the colour image the shader compares always.
+            assert_eq!(s.read_reshape_served_for(A, &ask, d32, true), twin_served, "the device's transfer into the depth image decides");
+            assert!(s.read_reshape_served_for(A, &ask, r32f, true));
+            assert_eq!(s.compare_twin_unfed(A, &r32, d32), !twin_served);
+            // A format with no depth twin is no compared read; a write, a depth-plane and a stencil ask are not reads of a transfer.
+            let rg = AskedShape { family: Family { format: vk::Format::R16G16_SFLOAT, ..held }, ..ask };
+            assert!(!s.read_reshape_served_for(A, &rg, rg.family.format, true));
+            for other in [AskedShape { write: true, ..ask }, AskedShape { plane_of_held: true, ..ask }, AskedShape { stencil: true, ..ask }] {
+                assert!(!s.read_reshape_served_for(A, &other, d32, true) && !s.read_reshape_served_for(A, &other, r32f, true));
+            }
+            assert!(!s.read_reshape_served_for(A, &AskedShape { family: held, ..ask }, d32, true), "the held shape needs no transfer");
+            // Without the write-back the act refuses as before; with it, the held image is parked for the new one.
+            assert_eq!(s.reshape(A, &ask), Err(name::SURFACE_ALIAS));
+            s.active.surfaces.get_mut(&A).unwrap().prior_shape_wrote = true;
+            assert!(!s.read_reshape_served_for(A, &ask, d32, true) && !s.read_reshape_served_for(A, &ask, r32f, true));
+            s.active.surfaces.get_mut(&A).unwrap().prior_shape_wrote = false;
+            s.refills.refill.reshape_synced = Some(A);
+            assert_eq!(s.reshape(A, &ask), Ok(Some(true)));
+            assert_eq!(s.contents.parked[&A].len(), 1);
+            s.contents.parked.clear();
+            done(s);
+        }
+        // Nothing wrote the held image: the memory is the save's and the read is a new image, not a transfer.
+        let mut s = NativeImages::new();
+        s.refills.transfer_caps = Some(with);
+        s.surf_insert(A, entry(A, chain(), 4, 1, Made::Texture));
+        let held = family_of(&s.active.surfaces[&A]);
+        let ask = AskedShape { family: Family { format: vk::Format::R32_SFLOAT, ..held }, stencil: false, plane_of_held: false, write: false };
+        assert!(!s.read_reshape_served_for(A, &ask, vk::Format::D32_SFLOAT, true) && !s.compare_twin_unfed(A, &ask.family, vk::Format::D32_SFLOAT));
+        done(s);
     }
 
     /// R18b item 4: `keep_rows` and `restore_rows` (a plane image's creation, and the same two steps `grow` does inline) put back the

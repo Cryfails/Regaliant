@@ -541,7 +541,7 @@ mod tests {
 
     fn pool_layout() -> (NativeLayout, FormatSparse) {
         let l = NativeLayout::new_evidence(&SurfaceDesc { sw_mode: 9, format: 174, width: 1024, height: 1024, levels: 11, slices: 256, linear_pitch: None }, Pipes::NonRbPlus { pipes_log2: 4 }).unwrap();
-        (l, FormatSparse { granularity: [64, 64, 1], flags: vk::SparseImageFormatFlags::empty(), first_tail_lod: 3, tail_size: 0x1_0000, tail_offset: 0x1000_0000, tail_stride: 0x1_0000 })
+        (l, FormatSparse { granularity: [256, 256, 1], flags: vk::SparseImageFormatFlags::empty(), first_tail_lod: 3, tail_size: 0x1_0000, tail_offset: 0x1000_0000, tail_stride: 0x1_0000 })
     }
 
     #[test]

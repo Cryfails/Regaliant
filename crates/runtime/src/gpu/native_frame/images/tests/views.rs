@@ -178,11 +178,11 @@ fn views_of(store: &NativeImages, base: u64) -> Vec<ViewKey> {
 }
 
 fn colour_target(base: u64, layers: u32, slice: u32, slice_count: u32) -> TargetSpec {
-    TargetSpec { base, format: vk::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers, slice, slice_count, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain }
+    TargetSpec { base, format: vk::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers, slice, slice_count, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact }
 }
 
 fn depth_target(base: u64, format: vk::Format) -> TargetSpec {
-    TargetSpec { base, format, width: 64, height: 64, layers: 1, slice: 0, slice_count: 1, sw_mode: 24, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain }
+    TargetSpec { base, format, width: 64, height: 64, layers: 1, slice: 0, slice_count: 1, sw_mode: 24, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact }
 }
 
 /// The usage the Vulkan spec's VkImageViewUsageCreateInfo lets a view of this purpose ask for.
@@ -508,6 +508,57 @@ fn plane_round_trip(what: &str, depth: vk::Format, colour: vk::Format, code: u32
 #[test]
 fn the_depth_plane_copy_round_trips_a_d32_pattern() {
     plane_round_trip("the_depth_plane_copy_round_trips_a_d32_pattern", vk::Format::D32_SFLOAT, vk::Format::R32_SFLOAT, 22, 4, false);
+}
+
+#[test]
+fn compare_snapshot_preserves_color_owner_and_refreshes_d16_bytes() {
+    let what = "compare_snapshot_preserves_color_owner_and_refreshes_d16_bytes";
+    let Some(mut rig) = rig(what) else { return };
+    let mut store = NativeImages::new();
+    if !store.depth_compare_format(vk::Format::D16_UNORM) {
+        eprintln!("{what} skipped: D16 comparison unavailable");
+        return;
+    }
+    let mut sink = Sink;
+    let color = vk::ImageAspectFlags::COLOR;
+    let depth = vk::ImageAspectFlags::DEPTH;
+    let words = plane_words(B, 7);
+    let source = store.texture(&mut rig.io(&mut sink), &words, false).unwrap();
+    assert_eq!((source.aspect, source.format), (color, vk::Format::R16_UNORM));
+    let mut bytes = pattern(2);
+    put_plane(&mut rig, &mut store, source.image, color, color, &bytes);
+    // A recorded touch without a complete cover must not authorize any copy.
+    store.contents.ledger.unprove_cell(&(B, 0, 0));
+    store.contents.ledger.record_levels_must(B, 0, 0, (0, 1), &Must::Rect { rect: (0, 0, 63, 64), extent: (64, 64) });
+    assert!(store.compare_snapshot(&mut rig.io(&mut sink), &words, source).unwrap().is_none());
+    store.contents.ledger.record_levels(B, 0, 0, (0, 1));
+    let wrong = Surface { image: vk::Image::null(), ..source };
+    assert!(store.compare_snapshot(&mut rig.io(&mut sink), &words, wrong).unwrap().is_none());
+    assert!(store.compare_snapshot(&mut rig.io(&mut sink), &plane_words(B, 22), source).unwrap().is_none());
+    assert!(store.stand.side.is_empty());
+    let copy = store.compare_snapshot(&mut rig.io(&mut sink), &words, source).unwrap().unwrap();
+    assert_ne!(copy.image, source.image);
+    assert_eq!((copy.aspect, copy.format), (depth, vk::Format::D16_UNORM));
+    assert_eq!(read_plane(&mut rig, copy.image, depth, depth, 2), bytes);
+    assert_eq!(store.written(B), Some(source));
+    next_command(&mut store);
+    for b in &mut bytes { *b = !*b; }
+    put_plane(&mut rig, &mut store, source.image, color, color, &bytes);
+    store.contents.ledger.record_levels(B, 0, 0, (0, 1));
+    let again = store.compare_snapshot(&mut rig.io(&mut sink), &words, source).unwrap().unwrap();
+    assert_eq!(again, copy);
+    assert_eq!(read_plane(&mut rig, again.image, depth, depth, 2), bytes);
+    assert_eq!(store.texture(&mut rig.io(&mut sink), &words, false).unwrap(), source);
+    assert_eq!(read_plane(&mut rig, source.image, color, color, 2), bytes);
+    rig.flush(&mut store);
+    store.contents.ledger.slot += 1;
+    let second_queue = store.compare_snapshot(&mut rig.io(&mut sink), &words, source).unwrap().unwrap();
+    assert_ne!(second_queue.image, again.image);
+    assert_eq!(read_plane(&mut rig, second_queue.image, depth, depth, 2), bytes);
+    rig.flush(&mut store);
+    store.retire(B);
+    assert!(store.stand.side.is_empty());
+    ran(what, "two D16 snapshots, another queue and the original R16 owner");
 }
 
 #[test]

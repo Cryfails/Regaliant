@@ -212,10 +212,19 @@ fn plane_aspect(plane: DsPlane) -> vk::ImageAspectFlags {
 
 /// The COPY route: one `vkCmdCopyImage` of the plane, every layer, mip 0 (Vulkan, "Copying Data Between Images": with `VK_KHR_maintenance8` a
 /// depth or stencil aspect and a colour image of a listed format copy bit-wise; each side's aspect mask names one aspect). The caller
-/// declared nothing: the images are used here. The graphics queue is required (VUID-vkCmdCopyImage-commandBuffer-12449).
+/// declared nothing: the images are used here. The graphics queue is required (VUID-vkCmdCopyImage-commandBuffer-12449): a live compute queue on a
+/// device that offers graphics side batches (`submit::side`) records it in one (`graphics_scoped`, one batch split per copy); where the device
+/// offers none the refusal is `image_msaa_copy_unserved`, as before.
 pub(in crate::gpu::native_frame::images) fn record_copy(rec: &mut dyn Recorder, dir: Dir, plane: DsPlane, depth: &Side, colour: &Side) -> Result<(), &'static str> {
-    if !rec.graphics_queue() {
+    if !rec.graphics_work_offered() {
         return Err(name::IMAGE_MSAA_COPY);
+    }
+    crate::gpu::native_frame::issue::seam::graphics_scoped(rec, |rec| record_copy_in(rec, dir, plane, depth, colour))
+}
+
+fn record_copy_in(rec: &mut dyn Recorder, dir: Dir, plane: DsPlane, depth: &Side, colour: &Side) -> Result<(), &'static str> {
+    if !rec.graphics_work() {
+        return Err(rec.failed().unwrap_or(name::IMAGE_MSAA_COPY));
     }
     let (src, dst) = if dir == Dir::Export { (depth, colour) } else { (colour, depth) };
     rec.image_use(src.image, src.aspect, Use::TransferSrc);
@@ -409,11 +418,17 @@ pub(in crate::gpu::native_frame::images) struct Pass<'a> {
     pub pattern: Option<(Held, bool)>,
 }
 
-/// The PASS route: see the module text. Every layer, every sample, every bit of the plane is written; the caller proved the route.
+/// The PASS route: see the module text. Every layer, every sample, every bit of the plane is written; the caller proved the route. A render pass
+/// needs a graphics pool (VUID-vkCmdBeginRendering-commandBuffer-cmdpool): a live compute queue on a device that offers graphics side batches
+/// (`submit::side`) records it in one (`graphics_scoped`, one batch split per pass); where the device offers none the refusal stays.
 pub(in crate::gpu::native_frame::images) fn record_pass(rec: &mut dyn Recorder, p: &Pass<'_>) -> Result<(), &'static str> {
-    if !rec.graphics_queue() {
+    if !rec.graphics_work_offered() {
         return Err(name::IMAGE_MSAA_COPY);
     }
+    crate::gpu::native_frame::issue::seam::graphics_scoped(rec, |rec| record_pass_in(rec, p))
+}
+
+fn record_pass_in(rec: &mut dyn Recorder, p: &Pass<'_>) -> Result<(), &'static str> {
     let (source, output) = pass_shape(p.dir, p.plane, p.colour_format, p.stencil_ref)?;
     let layers = p.depth.layers.min(p.colour.layers);
     if p.src_views.len() != layers as usize || p.dst_views.len() != layers as usize {
@@ -430,6 +445,9 @@ pub(in crate::gpu::native_frame::images) fn record_pass(rec: &mut dyn Recorder, 
     }
     let shared = shared()?;
     let (src, dst) = if into_depth { (&p.colour, &p.depth) } else { (&p.depth, &p.colour) };
+    if !rec.graphics_work() {
+        return Err(rec.failed().unwrap_or(name::IMAGE_MSAA_COPY));
+    }
     rec.image_use(src.image, src.aspect, Use::Read);
     if into_depth {
         rec.image_use(dst.image, dst.aspect, Use::Depth { write: true });

@@ -171,6 +171,56 @@ struct Totals {
 pub(in crate::gpu::native_pass) struct Summary {
     armed: bool,
     totals: Option<Totals>,
+    /// What one title walk proved of its own setter state. The window's counts above are unchanged.
+    walk: Option<WalkFacts>,
+}
+
+/// Setter state one title walk proved from its own issue calls, beside the window census. A fact
+/// is the title's value of a reset row with its proof, or the reason the walk has none; it is never
+/// taken from the census, the reset table or another walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct WalkFacts {
+    /// DX_RASTERIZATION_KILL (PA_CL_CLIP_CNTL bit 22) of the one clip word every issue call of the
+    /// walk read, under the clip writers' image and window proof and the walk's receipt.
+    discard: Result<bool, &'static str>,
+    /// RESET_EN (GE_MULTI_PRIM_IB_RESET_EN bit 0) of the walk's own restart evidence. `None`: no
+    /// evidence was routed to the walk and the census decides; once routed, the walk always answers.
+    restart: Option<Result<bool, &'static str>>,
+}
+
+/// GE_MULTI_PRIM_IB_RESET_EN fields: RESET_EN (bit 0) and MATCH_ALL_BITS (bit 1, `drawstate::restart_mode`).
+const RESET_EN_FIELDS: u32 = 3;
+pub(in crate::gpu::native_pass) const RESTART_WORD_UNCONVERTED: &str = "primitive_restart_word_unconverted";
+
+impl WalkFacts {
+    /// `word`: the walk's proved PA_CL_CLIP_CNTL, or why it has none.
+    pub(in crate::gpu::native_pass) fn clip_word(word: Result<u32, &'static str>) -> Self {
+        Self { discard: word.map(|word| word & (1 << 22) != 0), restart: None }
+    }
+
+    /// `word`: the walk's proved GE_MULTI_PRIM_IB_RESET_EN, or why it has none. With RESET_EN clear
+    /// no index is compared (`drawstate::restart_mode`), whatever MATCH_ALL_BITS holds. A word with
+    /// any other bit set has no meaning here and stays unconverted.
+    pub(in crate::gpu::native_pass) fn with_restart(self, word: Result<u32, &'static str>) -> Self {
+        let restart = word.and_then(|word| match word & !RESET_EN_FIELDS {
+            0 => Ok(word & 1 != 0),
+            _ => Err(RESTART_WORD_UNCONVERTED),
+        });
+        Self { restart: Some(restart), ..self }
+    }
+
+    /// The walk's own answer for `field`. `None`: the walk proved nothing of it and the census decides.
+    fn allow(self, field: Field) -> Option<Result<(), &'static str>> {
+        match (field, self.discard, self.restart) {
+            (Field::Discard, Ok(false), _) => Some(Ok(())),
+            (Field::Discard, Ok(true), _) => Some(Err("console_reset_title_differs")),
+            // The reset row carries restart off; a title that restarts is not that row.
+            (Field::Restart, _, Some(Ok(false))) => Some(Ok(())),
+            (Field::Restart, _, Some(Ok(true))) => Some(Err("console_reset_title_differs")),
+            (Field::Restart, _, Some(Err(reason))) => Some(Err(reason)),
+            _ => None,
+        }
+    }
 }
 
 impl Summary {
@@ -183,10 +233,18 @@ impl Summary {
             Some(field) => counts.violating[field as usize].store(1, Relaxed),
             None => {}
         }
-        Self { armed: true, totals: Some(counts.read()) }
+        Self { armed: true, totals: Some(counts.read()), walk: None }
+    }
+
+    /// The census with what one title walk proved of its own state.
+    pub(in crate::gpu::native_pass) fn with_walk(self, facts: WalkFacts) -> Self {
+        Self { walk: Some(facts), ..self }
     }
 
     pub(super) fn allow(self, field: Field) -> Result<(), &'static str> {
+        if let Some(answer) = self.walk.and_then(|facts| facts.allow(field)) {
+            return answer;
+        }
         match (self.armed, self.totals) {
             (false, _) => Err("console_reset_census_off"),
             (true, None) => Err("console_reset_census_unavailable"),
@@ -512,7 +570,7 @@ pub(super) fn summary(armed: bool, epoch: u64, complete: bool) -> Summary {
     let totals = (armed && complete && FINISHED.load(Acquire) == epoch
         && SETTLED.load(Relaxed) && OPEN_AT.load(Relaxed) < CLOSE_AT.load(Relaxed))
         .then(|| COUNTS.read());
-    Summary { armed, totals }
+    Summary { armed, totals, walk: None }
 }
 
 pub(in crate::gpu) struct Packet;
@@ -648,17 +706,17 @@ mod tests {
         let counts = Counts::new();
         for (register, reset) in RAW_RESETS.into_iter().chain([(0x282, LINE_WIDTH_RESET)]) {
             assert_eq!(Summary::default().raw_reset(register), None);
-            assert_eq!(Summary { armed: true, totals: None }.raw_reset(register), None);
-            assert_eq!(Summary { armed: true, totals: Some(counts.read()) }.raw_reset(register), Some(reset));
+            assert_eq!(Summary { armed: true, totals: None, walk: None }.raw_reset(register), None);
+            assert_eq!(Summary { armed: true, totals: Some(counts.read()), walk: None }.raw_reset(register), Some(reset));
             counts.write(Space::Ctx, register, reset);
-            assert_eq!(Summary { armed: true, totals: Some(counts.read()) }.raw_reset(register), None);
+            assert_eq!(Summary { armed: true, totals: Some(counts.read()), walk: None }.raw_reset(register), None);
         }
     }
 
     #[test]
     fn counts_each_violating_setter_and_guards_reset_values() {
         let counts = Counts::new();
-        let summary = |armed| Summary { armed, totals: Some(counts.read()) };
+        let summary = |armed| Summary { armed, totals: Some(counts.read()), walk: None };
         for (field, space, reg, value) in [
             (Field::Restart, Space::Uc, 0x24b, 0),
             (Field::SampleMask, Space::Ctx, 0x30f, u32::MAX),
@@ -682,5 +740,65 @@ mod tests {
         assert_eq!(counts.read().violating, [1, 1, 1, 1, 1, 1, 0, 0]);
         assert_eq!(counts.read().writes[Field::LogicOp as usize], [2, 0]);
         assert_eq!(counts.read().writes[Field::Restart as usize], [1, 0]);
+    }
+
+    #[test]
+    fn a_walk_types_only_the_discard_row_and_only_from_its_proved_clip_word() {
+        // The title's closed-window word and an open one, both with DX_RASTERIZATION_KILL clear.
+        for word in [0x0408_0000, 0x0008_0000] {
+            let walk = WalkFacts::clip_word(Ok(word));
+            // Positive: the walk's own word proves the discard reset holds with the census off.
+            assert_eq!(Summary::default().with_walk(walk).allow(Field::Discard), Ok(()));
+            // The census is not reset or rewritten by the walk: its other rows keep their answers.
+            assert_eq!(Summary::default().with_walk(walk).allow(Field::Restart), Err("console_reset_census_off"));
+            assert_eq!(Summary::fixture(Some(Field::SampleMask)).with_walk(walk).allow(Field::SampleMask),
+                Err("console_reset_setter_seen"));
+            for field in [Field::Restart, Field::SampleMask, Field::AlphaToCoverage, Field::DepthClamp, Field::LogicOp] {
+                assert_eq!(walk.allow(field), None, "{field:?} has no walk source");
+            }
+        }
+        // Negative: a set kill bit refuses even beside a clean census.
+        let killed = WalkFacts::clip_word(Ok(0x0448_0000));
+        assert_eq!(Summary::fixture(None).with_walk(killed).allow(Field::Discard), Err("console_reset_title_differs"));
+        // An unproved word proves nothing: the census answers exactly as without the walk.
+        let unproved = WalkFacts::clip_word(Err("depth_clip_window_unrouted"));
+        for census in [Summary::default(), Summary::fixture(None), Summary::fixture(Some(Field::Discard))] {
+            assert_eq!(census.with_walk(unproved).allow(Field::Discard), census.allow(Field::Discard));
+        }
+        assert_eq!(Summary::default().with_walk(unproved).allow(Field::Discard), Err("console_reset_census_off"));
+    }
+
+    #[test]
+    fn a_walks_routed_restart_word_answers_the_restart_row_without_the_census() {
+        let clip = WalkFacts::clip_word(Err("depth_clip_window_unrouted"));
+        // Positive: RESET_EN clear, with and without MATCH_ALL_BITS, holds the reset row whatever
+        // the census says, a census that saw a setter included.
+        for word in [0, 2] {
+            let walk = clip.with_restart(Ok(word));
+            for census in [Summary::default(), Summary::fixture(None), Summary::fixture(Some(Field::Restart))] {
+                assert_eq!(census.with_walk(walk).allow(Field::Restart), Ok(()), "{word:#x}");
+            }
+            // Only the restart row gains an answer; discard keeps the clip word's.
+            assert_eq!(walk.allow(Field::Discard), None);
+            for field in [Field::SampleMask, Field::AlphaToCoverage, Field::DepthClamp, Field::LogicOp] {
+                assert_eq!(walk.allow(field), None, "{field:?}");
+            }
+        }
+        // Negative: a title that restarts is not the reset row, even beside a clean census.
+        for word in [1, 3] {
+            assert_eq!(Summary::fixture(None).with_walk(clip.with_restart(Ok(word))).allow(Field::Restart),
+                Err("console_reset_title_differs"));
+        }
+        // Bits outside the two fields, or no proved word, refuse by the walk's own name, never by the census.
+        assert_eq!(Summary::fixture(None).with_walk(clip.with_restart(Ok(4))).allow(Field::Restart),
+            Err(RESTART_WORD_UNCONVERTED));
+        assert_eq!(Summary::fixture(None).with_walk(clip.with_restart(Err("primitive_restart_window_unrouted")))
+            .allow(Field::Restart), Err("primitive_restart_window_unrouted"));
+        // Control: no routed evidence leaves the census in charge exactly as before.
+        assert_eq!(Summary::default().with_walk(clip).allow(Field::Restart), Err("console_reset_census_off"));
+        assert_eq!(Summary::fixture(None).with_walk(clip).allow(Field::Restart), Ok(()));
+        // The discard fact is unchanged by a restart word.
+        let both = WalkFacts::clip_word(Ok(0x0408_0000)).with_restart(Ok(1));
+        assert_eq!(Summary::default().with_walk(both).allow(Field::Discard), Ok(()));
     }
 }

@@ -48,6 +48,7 @@ mod game;
 mod dispmode;
 mod display;
 mod displayclock;
+mod window_ram;
 mod jitter;
 mod engine;
 mod thread;
@@ -2452,6 +2453,12 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
     let summary = if reason == "fatal exception" { thread_summary_ex(true) } else { thread_summary() };
     crate::log::write(crate::log::Level::Error, format_args!("terminating: {reason}\n{summary}"));
     crate::log::try_flush();
+    // A live-engine stop ends here, not in `shutdown` (pm11wi): a native shadow window still open names its own
+    // counts after the reason. Not after a fault: that thread's state and stack are not trusted to start a thread.
+    if reason != "fatal exception" {
+        gpu::native_pass::flush_at_process_end();
+        crate::log::try_flush();
+    }
     // The player is told (the game's window out of the way of the message).
     if let Some(w) = gpu::vk::window::get() {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(w.hwnd as _, windows_sys::Win32::UI::WindowsAndMessaging::SW_MINIMIZE) };
@@ -2517,6 +2524,8 @@ pub fn shutdown(code: i32) -> ! {
     pspad::motors_off();
     display::restore_on_exit();
     session_ended();
+    // (A native shadow window still open names its own counts before the GPU teardown; a no-op otherwise.)
+    gpu::native_pass::flush_at_process_end();
     hle::libs::videoout::wait_shots();
     gpu::shutdown();
     gpu::native_pass::direct::capture::finish();
@@ -2745,9 +2754,14 @@ fn main() {
     // The player's diagnostic switches, before anything reads one (the host's choice included;
     // the hosted game inherits them).
     let diagnostics = apply_diagnostics();
+    // (The install kind the host's choice and the native selector follow for an unset `DS_NATIVE_FRAME`, noted before either:
+    // `native_frame::boot::note_install`.)
+    gpu::native_frame::boot::note_install_early();
     // Under front end 2 (the default) and with `--host` this process only
-    // hosts dsport (its debugger; `hosted::wants_host`).
-    if hosted::wants_host() {
+    // hosts dsport (its debugger; `hosted::wants_host`). A native boot
+    // (`DS_NATIVE_FRAME=1`) arms no page for the host to answer: it runs
+    // unhosted (`native_frame::boot::Old::Host`).
+    if gpu::native_frame::boot::hosts(hosted::wants_host()) {
         hosted::run_host();
     }
     // The guest address range must be reserved before the process grows
@@ -2780,12 +2794,24 @@ This happens when other software takes that range. Restart the PC and try again.
         prepplay::setup(stage, &mut cfg);
     }
     PATHS.set(cfg.paths.clone()).ok();
+    // (The parsed layout is the one `default_on` follows below; it decides the selector's first read.)
+    gpu::native_frame::boot::note_install(cfg.paths.layout != dsconfig::paths::Layout::Dev);
     HEADLESS.store(cfg.headless, std::sync::atomic::Ordering::Relaxed);
     // (The run's own logs folder: the self-play's log is among the player's.)
     prune_runs(cfg.run_dir.parent().unwrap_or(&cfg.paths.logs()), cfg.paths.logs_kept());
     if let Err(e) = std::fs::create_dir_all(&cfg.run_dir).and_then(|_| log::init(&cfg.run_dir.join("dsport.log"))) {
         player_error(&format!("The game could not write its log in {}.\n\n{e}", cfg.run_dir.display()));
         std::process::exit(1);
+    }
+    let live_window = !cfg.headless && cfg.prepare_play.is_none()
+        && std::env::var_os("DS_NATIVE_FRAME").as_deref() == Some(std::ffi::OsStr::new("1"));
+    match window_ram::apply(live_window) {
+        Ok(Some(bytes)) => info!("live window RAM hard limit active, working set maximum {bytes} bytes"),
+        Ok(None) => {}
+        Err(e) => {
+            error!("live window RAM limit failed, stopping before game startup: {e}");
+            std::process::exit(1);
+        }
     }
     // `DS_STORE_READONLY=1`: a session that only reads the prepared store (many live windows at
     // once on one store root, `gpu::storero`): no write, no prune, no temporary file in the
@@ -2942,7 +2968,15 @@ This happens when other software takes that range. Restart the PC and try again.
     // The test menu (Home): its saved choices applied before the device and the title read the
     // switches (`testmenu`).
     testmenu::init(&cfg.paths, cfg.headless, cfg.safe_mode);
-    gpu::particles::start(game::source().clone());
+    // (The particle-scan thread feeds only the old executor's background compiles and skip-safe groups: a native boot,
+    // `DS_NATIVE_FRAME=1`, leaves it down, `native_frame::boot`.)
+    if !gpu::native_frame::boot::down(gpu::native_frame::boot::Old::ParticleScan) {
+        gpu::particles::start(game::source().clone());
+    }
+    // (The host's choice at the start, `native_frame::boot::hosts`, in the log now that it exists.)
+    if let Some(line) = gpu::native_frame::boot::host_line(gpu::native_frame::selected(), hosted::on()) {
+        if hosted::on() { warn!("{line}") } else { info!("{line}") }
+    }
     gpu::capture::init_from_env();
     gpu::start_profiler();
     guestprof::start();
@@ -3045,7 +3079,10 @@ This happens when other software takes that range. Restart the PC and try again.
     // Translations kept across runs (`gpu::trcache`). (Not by the launcher's probe, which translates
     // nothing: the store's pruning would delete another process's translations in progress; the
     // review of 2026-11-21.)
-    if cfg.pb_check.as_deref() != Some("probe") {
+    // (A native boot, `DS_NATIVE_FRAME=1`, makes no old translation in play: the store, its writer thread and its pruning stay down,
+    // `native_frame::boot`. The translation tools that exit before the game keep it.)
+    let translation_tool = cfg.compile_bench.is_some() || cfg.precompile_all.is_some();
+    if cfg.pb_check.as_deref() != Some("probe") && (translation_tool || !gpu::native_frame::boot::down(gpu::native_frame::boot::Old::TranslationStore)) {
         gpu::trcache::set_dir(cache_root.join("translations"));
     }
     // DS_SPECS=<file name under the cache, or a path>: where the shader
@@ -3257,6 +3294,8 @@ This happens when other software takes that range. Restart the PC and try again.
         if ticks % 4 == 0 {
             titlemem::tick(start.elapsed().as_secs());
         }
+        // A native shadow boot's windows (`DS_NATIVE_SHADOW=1`) arm and report on the native reader's flips.
+        gpu::native_pass::report::shadow_tick();
         crate::log::try_flush();
         if let Some((path, state)) = control.as_mut() {
             poll_control(path, state);

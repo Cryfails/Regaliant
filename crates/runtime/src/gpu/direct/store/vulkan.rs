@@ -4,6 +4,7 @@ use crate::gpu::native_frame::issue::allwhy::what_if::translation_seal::{Adopted
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::{BinaryHeader, Program, PsFacts, MAX_BINARY_BYTES, bindings_hash, words_hash};
 use super::recipe::{self, Recipes};
+use super::timer::{self, Phase};
 use crate::gpu::native_pass::direct::device::Device;
 use crate::gpu::native_pass::direct::shaders::{GraphicsShaders, Interface};
 use crate::gpu::native_pass::direct::store_id::MrtClass;
@@ -117,7 +118,7 @@ impl PreparedObjects {
     pub(crate) fn interface<'a>(&'a self) -> Interface<'a> {
         Interface {
             set_layouts: if self.bindless { &self.layouts[..1] } else { &self.layouts[1..] },
-            push_ranges: if self.bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(self.sgpr_pc) },
+            push_ranges: if self.bindless { crate::gpu::native_frame::bindless::push_range() } else { ranges(self.sgpr_pc) },
             layout_generation: self.layout_generation,
         }
     }
@@ -155,21 +156,43 @@ impl Drop for Objects<'_> {
 
 type StageFlags = vk::ShaderStageFlags;
 
+/// Reject a stored stage before trying to create an object for a disabled feature.
+fn unoffered(first: StageFlags, mesh: bool, tessellation: bool) -> Option<&'static str> {
+    if !mesh && first == StageFlags::MESH_EXT {
+        Some(crate::gpu::offer_mesh::NO_FEATURE)
+    } else if !tessellation && first == StageFlags::TESSELLATION_EVALUATION {
+        Some(crate::gpu::native_frame::draw::tess_form::STAGE_NOT_OFFERED)
+    } else {
+        None
+    }
+}
+
 fn ranges(sgpr_pc: bool) -> &'static [vk::PushConstantRange] {
     super::layout::push_ranges(sgpr_pc)
+}
+
+/// The first slot holds the stored vertex, mesh, or tessellation evaluation stage.
+fn first_stage(program: &Program) -> StageFlags {
+    use rdna::translate::Stage;
+    match program.vs.key_spec().map(|spec| spec.stage) {
+        Ok(Stage::MeshGs(_)) => StageFlags::MESH_EXT,
+        Ok(Stage::TessEval) => StageFlags::TESSELLATION_EVALUATION,
+        _ => StageFlags::VERTEX,
+    }
 }
 
 fn create_layout(c: &runtime_vk::Ctx, program: &Program) -> Result<PreparedObjects, vk::Result> {
     let mut slots = std::collections::BTreeSet::new();
     let mut total = 0u32;
     let mut bindings = Vec::with_capacity(program.bindings.len());
+    let first = first_stage(program);
     for b in &program.bindings {
         let kind = vk::DescriptorType::from_raw(b.kind as i32);
         let stages = StageFlags::from_raw(b.stages);
         if b.count == 0 || !slots.insert(b.slot)
             || !matches!(kind, vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::UNIFORM_BUFFER
                 | vk::DescriptorType::SAMPLED_IMAGE | vk::DescriptorType::STORAGE_IMAGE | vk::DescriptorType::SAMPLER)
-            || !(stages == StageFlags::VERTEX || (stages == StageFlags::FRAGMENT && program.ps.is_some()))
+            || !(stages == first || (stages == StageFlags::FRAGMENT && program.ps.is_some()))
         {
             return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
         }
@@ -199,7 +222,7 @@ fn create_layout(c: &runtime_vk::Ctx, program: &Program) -> Result<PreparedObjec
     let own = [set_layout];
     let info = vk::PipelineLayoutCreateInfo::default()
         .set_layouts(if bindless { &both[..1] } else { &own })
-        .push_constant_ranges(if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(program.sgpr_pc) });
+        .push_constant_ranges(if bindless { crate::gpu::native_frame::bindless::push_range() } else { ranges(program.sgpr_pc) });
     let pipeline_layout = match unsafe { c.device.create_pipeline_layout(&info, None).map_err(vk_lost("vkCreatePipelineLayout")) } {
         Ok(layout) => layout,
         Err(e) => {
@@ -231,7 +254,7 @@ fn set_shapes(program: &Program) -> Vec<super::reuse::SetShape> {
 /// stage fields are `headers`', the layouts and push ranges are those of `create_layout`.
 pub(super) fn driver_inputs(c: &runtime_vk::Ctx, program: &Program, headers: Headers) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let sets = set_shapes(program);
-    let push: &[vk::PushConstantRange] = if program.bindless() { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(program.sgpr_pc) };
+    let push: &[vk::PushConstantRange] = if program.bindless() { crate::gpu::native_frame::bindless::push_range() } else { ranges(program.sgpr_pc) };
     let one = |head: BinaryHeader| super::reuse::dri(c, &super::reuse::StageInput {
         stage: head.stage, next_stage: head.next_stage, full: false,
         subgroup: (head.subgroup_size != 0).then_some(head.subgroup_size), sets: &sets, push,
@@ -269,10 +292,22 @@ impl Headers {
         };
         let ps = program.ps.as_ref();
         let next = if ps.is_some() { StageFlags::FRAGMENT } else { StageFlags::empty() };
+        let first = first_stage(program);
         Self {
-            vs: header(StageFlags::VERTEX, next, modules.vs_hash, PsFacts::default()),
+            vs: header(first, next, modules.vs_hash, PsFacts::default()),
             fs: modules.fs.map(|(hash, facts)| header(StageFlags::FRAGMENT, StageFlags::empty(), hash, facts)),
         }
+    }
+}
+
+fn create_stage(
+    d: &Device, interface: &Interface<'_>, head: BinaryHeader, code_type: vk::ShaderCodeTypeEXT, bytes: &[u8],
+) -> Result<vk::ShaderEXT, vk::Result> {
+    unsafe {
+        d.create_stage(
+            interface, StageFlags::from_raw(head.stage), StageFlags::from_raw(head.next_stage),
+            code_type, bytes, (head.subgroup_size != 0).then_some(head.subgroup_size),
+        )
     }
 }
 
@@ -280,25 +315,30 @@ fn create_objects<'a>(
     c: &'a runtime_vk::Ctx, d: &'a Device, program: &Program, headers: Headers,
     code_type: vk::ShaderCodeTypeEXT, vs: &[u8], fs: Option<&[u8]>,
 ) -> Result<(Objects<'a>, u128), (vk::Result, u128)> {
+    create_objects_with(c, d, program, headers, vs, fs,
+        |interface, head, _, bytes| create_stage(d, interface, head, code_type, bytes))
+}
+
+fn create_objects_with<'a>(
+    c: &'a runtime_vk::Ctx, d: &'a Device, program: &Program, headers: Headers, vs: &[u8], fs: Option<&[u8]>,
+    mut create: impl FnMut(&Interface<'_>, BinaryHeader, bool, &[u8]) -> Result<vk::ShaderEXT, vk::Result>,
+) -> Result<(Objects<'a>, u128), (vk::Result, u128)> {
+    if unoffered(StageFlags::from_raw(headers.vs.stage), d.capabilities.mesh.offered(), d.capabilities.tessellation).is_some() {
+        return Err((vk::Result::ERROR_FEATURE_NOT_PRESENT, 0));
+    }
     let prepared = create_layout(c, program).map_err(|error| (error, 0))?;
     let mut objects = Objects { ctx: c, direct: d, prepared };
     let (layouts, bindless) = (objects.prepared.layouts, objects.prepared.bindless);
     let interface = Interface {
         set_layouts: if bindless { &layouts[..1] } else { &layouts[1..] },
-        push_ranges: if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(program.sgpr_pc) },
+        push_ranges: if bindless { crate::gpu::native_frame::bindless::push_range() } else { ranges(program.sgpr_pc) },
         layout_generation: 0,
-    };
-    let create = |head: BinaryHeader, bytes| unsafe {
-        d.create_stage(
-            &interface, StageFlags::from_raw(head.stage), StageFlags::from_raw(head.next_stage),
-            code_type, bytes, (head.subgroup_size != 0).then_some(head.subgroup_size),
-        )
     };
     let start = Instant::now();
     let timed_error = |error| (error, start.elapsed().as_micros());
-    objects.prepared.shaders.vertex = create(headers.vs, vs).map_err(timed_error)?;
+    objects.prepared.shaders.vertex = create(&interface, headers.vs, false, vs).map_err(timed_error)?;
     if let Some((head, bytes)) = headers.fs.zip(fs) {
-        objects.prepared.shaders.fragment = create(head, bytes).map_err(timed_error)?;
+        objects.prepared.shaders.fragment = create(&interface, head, true, bytes).map_err(timed_error)?;
     }
     Ok((objects, start.elapsed().as_micros()))
 }
@@ -346,11 +386,63 @@ pub(in crate::gpu::native_pass::direct) fn load<'a>(
 pub(super) fn create_spirv<'a>(
     c: &'a runtime_vk::Ctx, d: &'a Device, program: &Program, headers: Headers, vs: &[u32], fs: Option<&[u32]>,
 ) -> Result<(Objects<'a>, u128), vk::Result> {
-    fn bytes(words: &[u32]) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), std::mem::size_of_val(words)) }
-    }
-    create_objects(c, d, program, headers, vk::ShaderCodeTypeEXT::SPIRV, bytes(vs), fs.map(bytes))
+    create_objects(c, d, program, headers, vk::ShaderCodeTypeEXT::SPIRV, word_bytes(vs), fs.map(word_bytes))
         .map_err(|(error, _)| error)
+}
+
+fn word_bytes(words: &[u32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), std::mem::size_of_val(words)) }
+}
+
+fn build_stage<T>(
+    donor: &mut Option<Vec<u8>>, load: impl FnOnce(&[u8]) -> Result<T, vk::Result>,
+    compile: impl FnOnce() -> Result<T, vk::Result>,
+) -> Result<T, vk::Result> {
+    if let Some(bytes) = donor {
+        match load(bytes) {
+            Err(vk::Result::INCOMPATIBLE_SHADER_BINARY_EXT) => *donor = None,
+            result => return result,
+        }
+    }
+    compile()
+}
+
+/// Each graphics stage is an unlinked object. Load a matching payload with the recipient's exact
+/// layout and stage flags, then retry that stage from its own SPIR-V on binary incompatibility.
+pub(super) fn prepare_reused(
+    c: &runtime_vk::Ctx, d: &Device, program: &Program, headers: Headers, source: &Sources,
+    mut vs: Option<Vec<u8>>, mut fs: Option<Vec<u8>>,
+) -> Result<(Binaries, u128), String> {
+    let id = program.id();
+    let (objects, create_us) = create_objects_with(c, d, program, headers, word_bytes(&source.vs),
+        source.fs.as_deref().map(word_bytes), |interface, head, fragment, spirv| {
+            let donor = if fragment { &mut fs } else { &mut vs };
+            build_stage(donor, |binary| {
+                let binary = Aligned::from_bytes(binary);
+                timer::time(Phase::GfxVerify,
+                    || create_stage(d, interface, head, vk::ShaderCodeTypeEXT::BINARY, binary.bytes()))
+            }, || timer::time(Phase::GfxDriver,
+                || create_stage(d, interface, head, vk::ShaderCodeTypeEXT::SPIRV, spirv)))
+        }).map_err(|(e, _)| format!("shader create {id:016x}: {e}"))?;
+    let hits = u64::from(vs.is_some()) + u64::from(fs.is_some());
+    let payload = |donor: Option<Vec<u8>>, shader| {
+        if let Some(bytes) = donor {
+            return Ok(bytes);
+        }
+        let span = timer::begin();
+        let result = objects.binary(shader);
+        span.end_more(Phase::GfxDriver);
+        result
+    };
+    let binaries = (|| {
+        let vs = payload(vs, objects.prepared.shaders.vertex)?;
+        let fs = if headers.fs.is_some() { Some(payload(fs, objects.prepared.shaders.fragment)?) } else { None };
+        Ok::<_, vk::Result>(Binaries { vs, fs, recipes: source.recipes.clone() })
+    })().map_err(|e| format!("shader binary {id:016x}: {e}"))?;
+    let stages = 1 + u64::from(binaries.fs.is_some());
+    timer::note_payloads(false, true, hits);
+    timer::note_payloads(false, false, stages - hits);
+    Ok((binaries, create_us))
 }
 
 pub(in crate::gpu::native_pass::direct) struct Sources {
@@ -520,6 +612,10 @@ pub(in crate::gpu::native_pass::direct) struct Binaries {
 
 impl Binaries {
     pub(super) fn validate(&self, program: &Program) -> Result<(), String> {
+        let tessellation = crate::gpu::native_frame::bindless::tessellation_enabled();
+        if let Some(name) = unoffered(first_stage(program), crate::gpu::offer_mesh::is_enabled(), tessellation) {
+            return Err(name.into());
+        }
         let vs = program.vs.key_spec()?;
         recipe::validate(&self.recipes.vs, &vs, &program.vs, &program.bindings)?;
         match (&self.recipes.fs, &program.ps) {
@@ -566,6 +662,36 @@ impl Objects<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn one_stage_reuses_or_retries_its_binary_and_device_loss_is_terminal() {
+        let counts = std::cell::Cell::new((0, 0));
+        let calls = &counts;
+        let compile = || {
+            let (loads, compiles) = calls.get();
+            calls.set((loads, compiles + 1));
+            Ok(2)
+        };
+        let load = |result| move |bytes: &[u8]| {
+            let (loads, compiles) = calls.get();
+            calls.set((loads + 1, compiles));
+            assert_eq!(bytes, [7]);
+            result
+        };
+
+        let mut donor = Some(vec![7]);
+        assert_eq!(build_stage(&mut donor, load(Ok(1)), compile), Ok(1));
+        assert_eq!(calls.get(), (1, 0));
+        assert_eq!(donor, Some(vec![7]));
+        assert_eq!(build_stage(&mut donor, load(Err(vk::Result::INCOMPATIBLE_SHADER_BINARY_EXT)), compile), Ok(2));
+        assert_eq!(calls.get(), (2, 1));
+        assert_eq!(donor, None);
+        let mut donor = Some(vec![7]);
+        assert_eq!(build_stage(&mut donor, load(Err(vk::Result::ERROR_DEVICE_LOST)), compile), Err(vk::Result::ERROR_DEVICE_LOST));
+        assert_eq!(calls.get(), (3, 1));
+        assert_eq!(build_stage(&mut None, load(Ok(1)), compile), Ok(2));
+        assert_eq!(calls.get(), (3, 2));
+    }
+
     pub(super) fn identity() -> Identity {
         Identity {
             uuid: [0xab; 16], binary_version: 27, pipeline_cache_uuid: [0; 16], modes: 0,
@@ -582,6 +708,28 @@ mod tests {
         let (without, with) = (b"digest without maintenance8".as_slice(), b"digest with maintenance8".as_slice());
         assert_eq!(folder(with), folder(with));
         assert_ne!(folder(with), folder(without));
+    }
+
+    /// A stored program whose first stage is the geometry set's mesh form on a device that does not enable the mesh stage is stopped by name before any shader
+    /// object is made (`ngg_gs_mesh_shader_unoffered`, the device's own report: a made-up one here), in the store's validation too; the same program on a device
+    /// that offers it, and a vertex program on either, are not stopped.
+    #[test]
+    fn a_stored_mesh_program_on_a_device_without_it_is_named() {
+        let mut program = super::super::tests::sample();
+        use rdna::translate::{MeshOut, Stage};
+        let mut spec = program.vs.key_spec().unwrap();
+        for (stage, flags, stop) in [
+            (Stage::Vertex, StageFlags::VERTEX, None),
+            (Stage::MeshGs(MeshOut::Triangles), StageFlags::MESH_EXT, Some(crate::gpu::offer_mesh::NO_FEATURE)),
+            (Stage::TessEval, StageFlags::TESSELLATION_EVALUATION, Some(crate::gpu::native_frame::draw::tess_form::STAGE_NOT_OFFERED)),
+        ] {
+            spec.stage = stage;
+            program.vs.spec = spec.to_words();
+            assert_eq!(first_stage(&program), flags);
+            assert_eq!(unoffered(flags, false, false), stop);
+            assert_eq!(unoffered(flags, true, true), None);
+        }
+        assert_eq!(crate::gpu::offer_mesh::NO_FEATURE, "ngg_gs_mesh_shader_unoffered");
     }
 
     #[test]

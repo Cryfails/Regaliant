@@ -251,12 +251,7 @@ pub(super) fn pixel_register_tags(s: &wholeset::Stage) -> BTreeSet<String> {
     t.insert("ps_reg:pixel_stage".into());
     let header = &s.view.header;
     if let Some(c) = super::super::store_id::recorded_ps_in_control(header) {
-        if c >> 9 & 0x1f != 0 {
-            t.insert("ps_reg:num_prim_interp_nonzero".into());
-        }
-        if c >> 7 & 1 != 0 {
-            t.insert("ps_reg:offchip_param_en".into());
-        }
+        t.extend(ps_in_control_tags(c));
     } else {
         t.insert("ps_reg:ps_in_control_not_one_pair".into());
     }
@@ -280,6 +275,51 @@ pub(super) fn pixel_register_tags(s: &wholeset::Stage) -> BTreeSet<String> {
     }
     if px.input_addr >> 7 & 1 != 0 {
         t.insert("ps_reg:addr_line_stipple_tex".into());
+    }
+    t
+}
+
+/// The tags of one SPI_PS_IN_CONTROL value (covspips4, covspips6): NUM_PRIM_INTERP (bits 13:9, Mesa gfx103.json) as `ps_reg:num_prim_interp_<n>` for
+/// every program (the count per value) and `ps_reg:num_prim_interp_nonzero`, and OFFCHIP_PARAM_EN (bit 7). Test-side.
+pub(super) fn ps_in_control_tags(c: u32) -> BTreeSet<String> {
+    let mut t = BTreeSet::new();
+    let n = c >> 9 & 0x1f;
+    t.insert(format!("ps_reg:num_prim_interp_{n}"));
+    if n != 0 {
+        t.insert("ps_reg:num_prim_interp_nonzero".into());
+    }
+    if c >> 7 & 1 != 0 {
+        t.insert("ps_reg:offchip_param_en".into());
+    }
+    t
+}
+
+/// The tags of one SPI_VS_OUT_CONFIG value (covspips6): PRIM_EXPORT_COUNT (bits 12:8, Mesa gfx103.json) as `vs_reg:prim_export_count_<n>` and
+/// `vs_reg:prim_export_count_nonzero`: the per-primitive parameter exports the producer's primitive threads make (RADV `radv_precompute_registers_hw_vs`).
+pub(super) fn vs_out_config_tags(c: u32) -> BTreeSet<String> {
+    let mut t = BTreeSet::new();
+    let m = c >> 8 & 0x1f;
+    t.insert(format!("vs_reg:prim_export_count_{m}"));
+    if m != 0 {
+        t.insert("vs_reg:prim_export_count_nonzero".into());
+    }
+    t
+}
+
+/// The register words a vertex (NGG) stage's own header carries (covspips6 census): `vs_reg:ngg_stage` for every vertex stage, SPI_VS_OUT_CONFIG's
+/// PRIM_EXPORT_COUNT per value, and `vs_reg:vs_out_config_absent` where the header records no such pair (or two). Test-side and CPU-only: one
+/// header read per program; nothing runs in a frame.
+pub(super) fn vertex_register_tags(s: &wholeset::Stage) -> BTreeSet<String> {
+    let mut t = BTreeSet::new();
+    if s.view.vertex().is_none() {
+        return t;
+    }
+    t.insert("vs_reg:ngg_stage".into());
+    match super::super::store_id::recorded_vs_out_config(&s.view.header) {
+        Some(c) => t.extend(vs_out_config_tags(c)),
+        None => {
+            t.insert("vs_reg:vs_out_config_absent".into());
+        }
     }
     t
 }
@@ -374,7 +414,7 @@ fn pair_tags(
     device: &DeviceFacts, vs_idx: usize, vs: &Entry, ps: Option<(usize, &Entry)>, mrt: &[MrtClasses],
 ) -> Vec<(usize, String)> {
     use super::{Program, StageRecord};
-    use crate::gpu::native_frame::stagedecode::{file_pixel_spec, file_vertex_spec};
+    use crate::gpu::native_frame::stagedecode::{file_mesh_spec, file_pixel_spec, file_vertex_spec};
     let mut out: Vec<(usize, String)> = Vec::new();
     let none: Vec<Vec<rdna::translate::ResSpec>> = vec![Vec::new()];
     let zero: Vec<MrtClasses> = vec![[0u8; 8]];
@@ -388,7 +428,10 @@ fn pair_tags(
         for vr in vres {
             for classes in mrt {
                 for pr in pres {
-                    let mut vspec = file_vertex_spec(device, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64, form);
+                    let mut vspec = match (vs.stage.view.mesh, form) {
+                        (Some(out), _) => file_mesh_spec(device, out, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64, form.map(u16::from)),
+                        (None, _) => file_vertex_spec(device, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64, form),
+                    };
                     vspec.clip_planes = true;
                     vspec.resources = vr.to_vec();
                     let record = |stage: &wholeset::Stage, spec: &rdna::translate::Spec| StageRecord {
@@ -499,6 +542,7 @@ fn run(game: &Path, out_dir: &Path) -> Result<String, String> {
                     x.insert("stage_wave64".to_string());
                 }
                 x.extend(pixel_register_tags(s));
+                x.extend(vertex_register_tags(s));
                 (s.code.clone(), x)
             }
             Unit::Compute(cap) => (cap.code.clone(), BTreeSet::new()),

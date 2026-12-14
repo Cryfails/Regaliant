@@ -1656,9 +1656,33 @@ fn cs_the_selector_off_path_keeps_the_old_core_untouched() {
     assert_eq!(m.matches("compute::ComputeBook::live()").count(), 1);
     let worker = &m[m.find("pub(super) fn worker(").unwrap()..];
     assert!(worker.contains("compute::ComputeBook::live()"));
-    // gpu/mod.rs gained nothing for this lane (its three selector lines are checked beside the reader).
-    assert_eq!(include_str!("../mod.rs").lines().filter(|l| l.contains("native_frame::")).count(), 3);
-    assert!(!include_str!("../mod.rs").contains("native_frame::compute"));
+    // gpu/mod.rs gained nothing for this lane. Its `native_frame::` lines are the selector's own, each named here: the queue thread's
+    // worker choice, the import-lifetime router (`imports_may_cover`, which sends a native boot to the live windows and every other boot to the
+    // old registry), and the submit gate with its intake. A fifth line, or one of these in another shape, fails.
+    let gpu_mod = include_str!("../mod.rs");
+    let lines: Vec<&str> = gpu_mod.lines().map(str::trim).filter(|l| l.contains("native_frame::")).collect();
+    let selector_lines = [
+        "import_coverage(native_frame::selected(), base, len, native_frame::live::windows_may_cover, exec::imports_may_cover)",
+        "crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || if native_frame::selected() { native_frame::worker(q, &name) } else { worker(q, &name) })).expect(\"gpu queue thread\");",
+        "if native_frame::selected() {",
+        "native_frame::intake(queue_id, buffers);",
+    ];
+    assert_eq!(lines, selector_lines, "gpu/mod.rs names native_frame beyond the selector");
+    assert!(!gpu_mod.contains("native_frame::compute"));
+    // Negative control: the router's selector-off arm is the old registry alone, and the native arm never asks it.
+    assert!(gpu_mod.contains("if native { windows(base, len) } else { previous(base, len) }"));
+    // The old registry's one reach into the native lane is the live windows, which are empty until the native worker installs them.
+    let exec = include_str!("../exec.rs").replace("\r\n", "\n");
+    let exec = &exec[exec.find("pub(crate) fn imports_may_cover(").unwrap()..];
+    assert!(exec[..exec.find("\n}\n").unwrap()].contains("super::native_frame::live::windows_may_cover(base, len)"));
+    let live = include_str!("live.rs").replace("\r\n", "\n");
+    let live = &live[live.find("pub fn windows_may_cover(").unwrap()..];
+    assert!(live[..live.find("\n}\n").unwrap()].contains("LIVE_WINDOWS.get().is_some_and("));
+    // Selector values: only `1` selects; the empty string, `0` and an unset variable leave the old core in charge.
+    assert!(super::enabled_by(Some("1")));
+    for off in [None, Some(""), Some("0"), Some("true"), Some("11")] {
+        assert!(!super::enabled_by(off), "{off:?}");
+    }
 }
 
 #[test]
@@ -3646,6 +3670,37 @@ pub(super) mod seam_consumer {
     }
 
     #[test]
+    fn bindless_plain_image_uses_the_declared_row_of_the_bound_class() {
+        use rdna::translate as tr;
+        let words = image_program();
+        let p = hash_of(&words);
+        let plan = rdna::analysis::analyze_opts(&rdna::decode_program(&words).unwrap(), 12, 0, false);
+        let class_at = (tr::res_info_offset(&plan) + tr::IMAGE_CLASS_INFO) as usize;
+        let any = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Any, depth: false };
+        let classes = [NumClass::Float, NumClass::Sint, NumClass::Uint];
+        for (format, class) in [(20, NumClass::Uint), (21, NumClass::Sint), (22, NumClass::Float)] {
+            let (mut r, _) = image_regs(&words);
+            r.set(Space::Sh, REG_USER_DATA + 1, format << 20);
+            let mut rows: Vec<_> = classes.iter().map(|&c| slot(0, tr::bindless_sampled_binding(0, c), any)).collect();
+            rows.push(slot(1, 2, raw_buffer()));
+            let rig = |rows| bindless_rig(&words, p, (12 << 1) | (1 << 7),
+                vec![CsBinding { res: 0, kind: BindKind::Image, writes: false }, buffer(1, true)], rows, 2);
+            let mut t = rig(rows.clone());
+            assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done, "{:?}", t.holes.0);
+            let g = t.gpu.lock();
+            assert_eq!(g.requests[0].0, tr::bindless_sampled_binding(0, class));
+            assert_eq!(g.blocks[0][class_at], class.code());
+            drop(g);
+            // A different dimension is not the missing row, even for the same class.
+            rows[class.code() as usize].binding = tr::bindless_sampled_binding(1, class);
+            let mut t = rig(rows);
+            assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r),
+                Verdict::Skip(crate::gpu::native_frame::bindless::BINDING_DIFFERS));
+            assert!(t.gpu.lock().requests.is_empty());
+        }
+    }
+
+    #[test]
     fn a_bindless_dispatch_binds_its_image_through_the_table_and_writes_no_descriptor_for_it() {
         use crate::gpu::native_frame::bindless::Purpose;
         let words = image_program();
@@ -3774,6 +3829,128 @@ pub(super) mod seam_consumer {
             0xbf8c_c07f,
             0xBF81_0000,
         ]
+    }
+
+    // Two DIM 2 images and a shared sampler. The first T# is supplied directly,
+    // the other through s_load_dwordx8 s[16:23], s[12:13], 128.
+    fn runtime_pair_rig(first: [u32; 8], second: [u32; 8], edit: impl FnOnce(&mut Vec<ResSlot>)) -> (Rig, Regs, u64, rdna::analysis::Plan) {
+        let mut words = sample_program("image_sample_lz");
+        words[0] = (words[0] & !(7 << 3)) | (2 << 3);
+        let next = [0xf40c_0406, 0xfa00_0080, 0xbf8c_c07f, words[0], words[1] | (4 << 16)];
+        words.splice(2..2, next);
+        let p = hash_of(&words);
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 16, 0, false);
+        assert_eq!(runtime_sampled_images(&insts, &plan), [0, 2]);
+        assert_eq!(tr::sampler_pairs(&plan), [(0, 1), (2, 1)]);
+        let spec = ResSpec::Image { dim: ImageDim::D3OrD2, class: NumClass::Float, depth: false };
+        let row = |i, dim| slot(i, tr::bindless_sampled_binding(tr::bindless_dim(dim), NumClass::Float), spec);
+        let alt = |i| ResSlot { unsupported: Some("image_alt"), ..row(i, ImageDim::D2) };
+        let mut rows = vec![row(0, ImageDim::D3), alt(0), slot(1, tr::BINDLESS_SAMPLERS, ResSpec::Sampler),
+            row(2, ImageDim::D3), alt(2), slot(3, 3, raw_buffer())];
+        edit(&mut rows);
+        let bindings = vec![
+            CsBinding { res: 0, kind: BindKind::Image, writes: false },
+            CsBinding { res: 1, kind: BindKind::Sampler, writes: false },
+            CsBinding { res: 2, kind: BindKind::Image, writes: false },
+            buffer(3, true),
+        ];
+        let rsrc2 = (16 << 1) | (1 << 7);
+        let mut t = bindless_rig(&words, p, rsrc2, bindings, rows, 0);
+        put(&mut t.arena.bytes, BUFFER + 128, &second);
+        let mut regs = regs_for(MEM + 0x800, 0);
+        regs.set(Space::Sh, REG_RSRC2, rsrc2);
+        let sampler = [1, 0, 0, 0];
+        for (k, &w) in first.iter().chain(&sampler).chain(&vsharp(BUFFER, 256)).enumerate() {
+            regs.set(Space::Sh, REG_USER_DATA + k as u32, w);
+        }
+        (t, regs, p, plan)
+    }
+
+    #[test]
+    fn runtime_pair_images_write_only_the_selected_words_and_keep_shared_sampler_rows() {
+        let d2 = [0x1000, (56 << 20) | (3 << 30), 3 << 14, (9 << 28) | (9 << 20) | 0xfac, 0, 0x0070_0000, 0, 0];
+        let d3 = [0x2000, 56 << 20, 0, 10 << 28, 3, 0, 0, 0];
+        for (first, second) in [(d2, d3), (d3, d2), (d2, d2)] {
+            let (mut t, r, p, plan) = runtime_pair_rig(first, second, |_| {});
+            assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done, "{:?}", t.holes.0);
+            assert_eq!(t.images.textures, [(first, false), (second, false)]);
+            let g = t.gpu.lock();
+            let block = &g.blocks[0];
+            let at = tr::bind_info_offset(&plan) as usize;
+            let pairs = tr::sampler_pairs(&plan);
+            for (k, words) in [first, second].into_iter().enumerate() {
+                let (dim, active) = if words == d2 { (ImageDim::D2, 1) } else { (ImageDim::D3, 0) };
+                let binding = tr::bindless_sampled_binding(tr::bindless_dim(dim), NumClass::Float);
+                let index = g.slots[&(80, LAYOUT_READ.as_raw(), binding)];
+                let row = at + tr::BIND_INFO_DWORDS as usize * (2 * k);
+                assert_ne!(index, 0);
+                assert_eq!((block[row + active], block[row + 1 - active]), (index, 0));
+                let pair = tr::pair_row_offset(&plan, &pairs, k) as usize;
+                assert_eq!(&block[pair..pair + 2], &[g.slots[&(90, -1, tr::BINDLESS_SAMPLERS)], 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_pair_images_refuse_incomplete_rows_wrong_types_and_nulls() {
+        let d2 = [0x1000, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
+        for case in 0..12 {
+            let mut first = d2;
+            match case {
+                0 => first[0] = 0,
+                1 => first[1] = 0,
+                2 => first[1] = 20 << 20,
+                3 => first[3] = 13 << 28,
+                4 => first[3] = 0,
+                _ => {}
+            }
+            let (mut t, r, p, _) = runtime_pair_rig(first, d2, |rows| match case {
+                5 => { rows.remove(1); }
+                6 => rows[1].unsupported = None,
+                7 => rows[1].binding = rows[0].binding,
+                8 => rows[0].binding = rows[1].binding,
+                9 => rows[1].mips = true,
+                10 => rows.push(rows[1]),
+                11 => rows[1].spec = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false },
+                _ => {}
+            });
+            assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::SPEC_DIFFERS), "case {case}");
+            assert!(t.gpu.lock().runs.is_empty());
+            assert!(t.images.textures.is_empty());
+        }
+    }
+
+    #[test]
+    fn runtime_pair_images_refuse_unproven_shared_sampler() {
+        let d2 = [0x1000, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
+        let (mut t, mut r, p, _) = runtime_pair_rig(d2, d2, |_| {});
+        r.unprove_range(Space::Sh, REG_USER_DATA + 8, 1);
+        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::SPEC_DIFFERS));
+        assert!(t.gpu.lock().runs.is_empty());
+    }
+
+    #[test]
+    fn runtime_pair_images_preserve_fixed_d3_refusal_and_ordinary_d3_binding() {
+        for ty in [9, 10] {
+            let first = [0x1000, 56 << 20, 0, ty << 28, 0, 0, 0, 0];
+            let (mut t, r, p, plan) = runtime_pair_rig(first, first, |rows| {
+                rows.retain(|s| s.unsupported.is_none());
+                for row in rows.iter_mut().filter(|s| s.res == 0 || s.res == 2) {
+                    row.spec = ResSpec::Image { dim: ImageDim::D3, class: NumClass::Float, depth: false };
+                }
+            });
+            let v = t.dispatch(&direct_packet([2, 1, 1], 0), p, &r);
+            if ty == 9 {
+                assert_eq!(v, Verdict::Skip(refusal::SPEC_DIFFERS));
+            } else {
+                assert_eq!(v, Verdict::Done, "{:?}", t.holes.0);
+                let g = t.gpu.lock();
+                let at = tr::bind_info_offset(&plan) as usize;
+                assert_ne!(g.blocks[0][at], 0);
+                assert_eq!(g.blocks[0][at + 1], 0);
+            }
+        }
     }
 
     /// The dispatch of `sample_program(form)` through a bindless rig whose stored program has the LOD feedback (`lod_stats`) or not, and the

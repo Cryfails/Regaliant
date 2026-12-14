@@ -307,7 +307,7 @@ impl Failure {
         }
     }
 
-    fn trace(self) -> TraceId {
+    pub(super) fn trace(self) -> TraceId {
         TraceId { reason: self.name(), next_rva: RANGE_RVA as u32 }
     }
 }

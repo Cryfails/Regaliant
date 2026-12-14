@@ -2,6 +2,11 @@
 //! checked by `--native-replay <save> --frame i --textures`, which makes the real surfaces and reads them back.)
 
 use super::*;
+use crate::gpu::native_frame::images::refill::heldlevels::Reader;
+
+/// The reader the tests of the never-held rule before fixlive6d model: a texture read through a T# that enables compression (the strictest reader:
+/// every hole name keeps its owner of fixlive6c).
+pub(super) const META_TEXTURE: Reader = Reader::Texture { meta: true };
 
 mod dense;
 mod alias_handoff;
@@ -12,7 +17,7 @@ mod alias_handoff3m;
 mod devalias3m;
 mod devalias4m;
 mod msaaguest4m;
-mod stencil5m;
+pub(super) mod stencil5m;
 mod alias_handoff3;
 mod alias_handoff4;
 mod alias_handoff5;
@@ -26,7 +31,17 @@ mod fixm5cube;
 mod side;
 mod fixm6dimp;
 mod fixm6dimp4;
+mod zreal80;
 mod zd16;
+mod covdbz;
+mod covdbz3;
+mod covdbz4;
+mod covdbz4prt;
+mod covdbz5prt;
+mod covdbz5c;
+mod covdbz6;
+mod covdbz7;
+mod covdbz7_dev;
 mod tsharp;
 mod target_spec;
 pub(super) mod planes;
@@ -44,6 +59,8 @@ mod covcb2t2r2b;
 pub(super) mod refill;
 mod fixlive6;
 mod fixlive6b;
+mod fixlive6c;
+mod fixlive6d;
 #[path = "../../issue/allwhy/what_if/wifdraw/witness_targets.rs"]
 pub(in crate::gpu::native_frame) mod witness_targets;
 mod fills;
@@ -125,10 +142,10 @@ fn with_level(mut w: [u32; 8], level: u32) -> [u32; 8] {
     w
 }
 
-const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, degamma: false, no_degamma: false, skip: false, no_skip: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
-const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, degamma: false, no_degamma: false, skip: false, no_skip: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
-const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, degamma: false, no_degamma: false, skip: false, no_skip: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
-const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, degamma: false, no_degamma: false, skip: false, no_skip: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, sample_mask: 0, degamma: false, no_degamma: false, skip: false, no_skip: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, sample_mask: 0, degamma: false, no_degamma: false, skip: false, no_skip: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, sample_mask: 0, degamma: false, no_degamma: false, skip: false, no_skip: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, sample_mask: 0, degamma: false, no_degamma: false, skip: false, no_skip: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
 
 /// A T# of type `ty` and format code `fmt`, `w` x `h`, views level `base`..=`last` of a chain of `max_mip + 1` levels
 /// (`max_mip` 0: the view's last level is the chain), DCC on or off, resource level `level`; identity selectors, 64 KiB S.
@@ -533,6 +550,7 @@ fn title_depth() -> TargetSpec {
         stencil_sw_mode: 24,
         samples: 1, mip: 0, levels: 1,
         form: ColorForm::Plain,
+        conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact,
     }
 }
 

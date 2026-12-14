@@ -243,7 +243,7 @@ fn texture_guards(batch: &mut WitnessBatch) {
         let native = vkformat::preferred(encoding);
         let class = match (native.is_ok(), encoding) {
             (false, _) => "unmapped",
-            (true, 44 | 45 | 48 | 49 | 51 | 55 | 134..=136) => "optional",
+            (true, 44 | 45 | 48 | 49 | 51 | 55 | 134..=137) => "optional",
             (true, _) => "base",
         };
         let mut evaluation = exercise(batch, "images/tsharp.rs::texture_spec_mapped", "descriptor.tsharp.format_encoding",

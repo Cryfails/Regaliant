@@ -145,8 +145,10 @@ pub struct TargetSpec {
     pub mip: u32,
     /// The levels of the image's chain (CB_COLORn_ATTRIB2.MAX_MIP + 1 or DB_Z_INFO.MAXMIP + 1). `width` and `height` are level 0's.
     pub levels: u32,
-    /// What the target's image is (`ColorForm`): a plain 2D (array) image for every depth target and every colour target the game makes as one.
     pub form: ColorForm,
+    /// Depth only (covdbz4): how the guest depth or stencil is held in `format`, which is the Vulkan format the device holds it as
+    /// (`depth_formats::held_with`): `Exact` when `format` is the guest's own format. `Exact` for a colour target.
+    pub conv: DepthConv,
 }
 
 /// What a colour target's registers make of the image it renders to. PAL `gfx9ColorTargetView.cpp`, `Gfx10ColorTargetView::InitRegisters`:
@@ -182,6 +184,18 @@ impl TargetSpec {
     /// The extent of the level the draw renders to: Vulkan "Conventional Images", level n is `max(floor(extent / 2^n), 1)` per axis.
     pub fn level_extent(&self) -> (u32, u32) {
         mip_extent(self.width, self.height, self.mip)
+    }
+
+    /// Whether the guest surface has a depth plane: false only for a stencil-only guest (DB_Z_INFO.FORMAT 0 with stencil, `S8_UINT`), held as
+    /// `S8_UINT` or as a combined format whose depth aspect is unused. A stencil-only target's `base` is its stencil plane's, `sw_mode` is the
+    /// stencil plane's own.
+    pub fn has_depth(&self) -> bool {
+        self.format != vk::Format::S8_UINT && self.conv != DepthConv::StencilInCombined
+    }
+
+    /// The guest depth format of a depth target (`format` itself unless the device holds it in another).
+    pub fn guest_format(&self) -> vk::Format {
+        depth_formats::guest_of(self.format, self.conv)
     }
 
     pub(super) fn stencil_fill(&self, fills: &[(u64, u64, u8)], plane: Option<GuestRange>, image_layers: u32) -> Option<u8> {
@@ -910,6 +924,13 @@ fn mapped_depth_format(format: u32, stencil: bool) -> Result<vk::Format, &'stati
     mapped_depth_format_with::<false>(format, stencil, None, None)
 }
 
+/// The bind's two format questions for one (DB_Z_INFO.FORMAT, stencil) pair, asked as the bind asks them: `None` when no surface is bound (the
+/// format is never asked), else the format decision. The branch proof `covdbz3_depth_only_unmapped_unreachable` walks every pair through it.
+#[cfg(test)]
+pub(in crate::gpu::native_frame::images) fn depth_pair_decision(format: u32, stencil: bool) -> Option<Result<vk::Format, &'static str>> {
+    admit_target_bound(&mut rdna::seal::Evaluation::off(), format, stencil).then(|| mapped_depth_format(format, stencil))
+}
+
 #[inline]
 fn mapped_depth_format_with<const MARK: bool>(format: u32, stencil: bool,
     visit: Option<&mut Visit<'_>>, raw: Option<u64>) -> Result<vk::Format, &'static str> {
@@ -941,8 +962,12 @@ fn admit_color_target_format<P: rdna::seal::EvaluationPolicy>(
 fn depth_target_format_predicate<P: rdna::seal::EvaluationPolicy>(
     evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, stencil: bool,
 ) -> Result<vk::Format, &'static str> {
-    match format_table::depth_target(format, stencil) {
-        Ok(f @ (vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT)) => {
+    match format_table::depth_target_pc(format, stencil) {
+        // The formats a target's planes are laid out for: the depth plane is a 2 or 4 byte element (D16, D24 as a 32-bit word, D32) and the
+        // stencil plane is its own memory. S8_UINT alone (DB_Z_INFO.FORMAT 0 with stencil, covdbz4) has no depth plane: its one plane is the stencil's
+        // and it maps (`depth_formats::held_with` holds it as S8_UINT or in a combined format).
+        Ok(f @ (vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT | vk::Format::X8_D24_UNORM_PACK32 | vk::Format::D24_UNORM_S8_UINT
+            | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::S8_UINT)) => {
             rdna::decide!(P, evaluation, "draw.depth.bind_format.mapped", Ok(f))
         }
         _ if stencil => rdna::decide!(P, evaluation, "draw.depth.bind_format.unmapped_combined", Err(name::TARGET_ZS_FORMAT)),
@@ -1067,7 +1092,7 @@ fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks
         ColorForm::LinearRow => 1,
     };
     let height = if shape.form == ColorForm::LinearRow { 1 } else { (a2 & 0x3FFF) + 1 };
-    let spec = TargetSpec { base: shape.base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height, layers, slice: first, slice_count: last - first + 1, sw_mode, compressed, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 << log_frags, mip, levels, form: shape.form };
+    let spec = TargetSpec { base: shape.base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height, layers, slice: first, slice_count: last - first + 1, sw_mode, compressed, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 << log_frags, mip, levels, form: shape.form, conv: DepthConv::Exact };
     // The colour plane's base and the slot's planes (colour, CMASK, FMASK, DCC) are proven as the depth target's are (`colorproof.rs`).
     if OBSERVE {
         colorproof::observe_overlaps(regs, slot, checks, base, dcc, Some(&spec))?;
@@ -1099,8 +1124,19 @@ fn depth_target_spec_checked<const OBSERVE: bool>(regs: &Regs, checks: &mut Targ
     let base = if zinfo & 3 != 0 { ((ctx_reg(regs, 0x28048) as u64) << 8) | ((ctx_reg(regs, 0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
     let size = ctx_reg(regs, 0x2801C);
     let view_fields = depth_target_view_checked(ctx_reg(regs, 0x28008), zinfo, size, checks)?;
-    let sw_mode = (zinfo >> 4) & 0x1F;
     let stencil_sw_mode = (sinfo >> 4) & 0x1F;
+    // A stencil-only guest has no depth plane: its one plane is the stencil's and the surface's swizzle mode is the stencil's (the DB_Z_INFO
+    // swizzle field of an unbound depth plane names no surface; addrlib `HwlComputeHtileInfo` takes the ds surface's own swizzle).
+    let sw_mode = if zfmt != 0 { (zinfo >> 4) & 0x1F } else { stencil_sw_mode };
+    // The format the device holds the guest as (`depth_formats::held`): the guest's own where it offers it. A guest no device format holds keeps
+    // the guest format, and the bind stops by name (`depth_format_unoffered`, `materialize_target`).
+    let (format, conv) = match format {
+        Some(guest) => {
+            let held = depth_formats::held(guest).unwrap_or(depth_formats::Held { format: guest, conv: DepthConv::Exact });
+            (Some(held.format), held.conv)
+        }
+        None => (None, DepthConv::Exact),
+    };
     if OBSERVE {
         depthproof::observe_bases(checks, (zfmt != 0).then_some((base, sw_mode)), stencil.then_some((stencil_base, stencil_sw_mode)))?;
     }
@@ -1136,6 +1172,7 @@ fn depth_target_spec_checked<const OBSERVE: bool>(regs: &Regs, checks: &mut Targ
         mip,
         levels,
         form: ColorForm::Plain,
+        conv,
     };
     // Rows L1-im1-0299, 0314 and 0327: every bound plane has a base (non-zero, on its swizzle block), and the planes and the HTILE are
     // disjoint memory (`depthproof.rs`).
@@ -1165,10 +1202,10 @@ fn htile_stencil_disabled(sinfo: u32) -> bool {
 /// base, PIPE_ALIGNED and TILE_STENCIL_DISABLE separately from the depth and stencil data bases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu::native_frame) struct HtileLayout {
-    pub(super) base: u64,
+    pub(in crate::gpu::native_frame) base: u64,
     pub(super) pipe_aligned: bool,
     pub(super) stencil_disabled: bool,
-    pub(super) vrs_encoding: u8,
+    pub(in crate::gpu::native_frame) vrs_encoding: u8,
 }
 
 pub(in crate::gpu::native_frame) fn htile_layout(regs: &Regs, sinfo: u32) -> HtileLayout {
@@ -1213,7 +1250,7 @@ impl MetaBind {
         let size = self.size.ok()?;
         let (metaclear::Found::Whole(fill), slices) = super::planes::find_fill(pending, self.base, size, target.layers, target.slice, target.slice_count) else { return None };
         let MetaKind::Htile { depth_bits, stencil_clear, tile_stencil_disabled } = self.kind else { return None };
-        let value = metaclear::htile_clear(fill.word, depth_bits, stencil_clear, tile_stencil_disabled, target.format).ok()?;
+        let value = metaclear::htile_clear(fill.word, depth_bits, stencil_clear, tile_stencil_disabled, target.guest_format()).ok()?;
         Some((fill, slices.unwrap_or((0, target.layers)), value))
     }
 
@@ -1221,7 +1258,17 @@ impl MetaBind {
     /// fill goes when its size is not proven. One rule for a target that binds (`meta_clear`) and one that was only noted from
     /// its registers (`ImageStore::unrun_target_write`).
     pub(super) fn void_range(&self) -> (u64, u64) {
-        (self.base, self.size.map_or(u64::MAX, |size| self.base.saturating_add(size)))
+        let origin = self.origin();
+        (origin, self.size.map_or(u64::MAX, |size| origin.saturating_add(size)))
+    }
+
+    /// Where the plane's bytes start: the base of an HTILE, and for a CMASK or a DCC the block start under the base (the surface's pipe xor is in the low bits of the base register,
+    /// `metaclear::plane_origin`; `COLOR_META_BLOCK` is the 4096 byte block of both planes). An aligned base is its own origin.
+    pub(super) fn origin(&self) -> u64 {
+        match self.kind {
+            MetaKind::Htile { .. } => self.base,
+            MetaKind::Dcc { .. } | MetaKind::Cmask { .. } => self.base & !(metaclear::COLOR_META_BLOCK - 1),
+        }
     }
 }
 
@@ -1817,7 +1864,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     #[inline(always)]
-    fn create_target<const MARK: bool>(&mut self, io: &mut Io<'_>, plan: Plan, unproven: Option<bool>, mut shadow: Option<&mut Visit<'_>>, part: u8)
+    fn create_target<const MARK: bool>(&mut self, io: &mut Io<'_>, plan: Plan, unproven: Option<bool>, plain_attachment: bool, mut shadow: Option<&mut Visit<'_>>, part: u8)
         -> Result<(), &'static str> {
         const MAKE: DrawRule = DrawRule::new("draw.target.create_or_restore", "-", TARGET_VK);
         let base = plan.base;
@@ -1827,12 +1874,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let result = visit.with_target_evaluation(row, target_slot(part), "create_target",
                 Provenance::Exact { facts: "actual target allocation plan and any parked predecessor" }, 0, 0,
                 (self, io, plan),
-                |evaluation, visit, (images, io, plan)| images.admit_create_reshaped::<MARK, _>(evaluation, io, plan, unproven, Some((part, visit))),
-                |visit, (images, io, plan)| images.admit_create_reshaped::<MARK, _>(&mut Evaluation::off(), io, plan, unproven, Some((part, visit))));
+                |evaluation, visit, (images, io, plan)| images.admit_create_reshaped::<MARK, _>(evaluation, io, plan, unproven, plain_attachment, Some((part, visit))),
+                |visit, (images, io, plan)| images.admit_create_reshaped::<MARK, _>(&mut Evaluation::off(), io, plan, unproven, plain_attachment, Some((part, visit))));
             visit.named(MAKE, part, Outcome::Exact(result.is_ok()), Some(base), result.err().unwrap_or("-"));
             return result;
         }
-        self.create_reshaped(io, plan, unproven)
+        self.admit_create_reshaped::<false, _>(&mut Evaluation::off(), io, plan, unproven, plain_attachment, None)
     }
 }
 
@@ -1880,7 +1927,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                             None => stop.refuse(evidence, name::TARGET_DEPTH_LAYOUT_CHANGED, None),
                         }
                         path_proved &= stop.at().is_none();
-                        for plane in [Some(DsPlane::Depth), t.stencil.then_some(DsPlane::Stencil)].into_iter().flatten() {
+                        for plane in [t.has_depth().then_some(DsPlane::Depth), t.stencil.then_some(DsPlane::Stencil)].into_iter().flatten() {
                             let visit = if path_proved { shadow.as_deref_mut() } else { None };
                             let bound = target_bound_plane::<true>(e, plane, t.base, visit);
                             if let Err(n) = bound {
@@ -1986,6 +2033,8 @@ pub struct ColorClearJob {
     bits: [u32; 4],
     /// CB_COLORn_CLEAR_WORD0/1 in force at the bind when the fill is a register clear (DCC code 0x20): what the colour was taken from.
     register_words: Option<[u32; 2]>,
+    /// CB_COLORn_INFO's component swap (with the DCC bits as `MetaKind::Dcc` carries it) the words were packed for (`RegisterClear`).
+    comp_swap: u32,
 }
 
 impl ColorClearJob {
@@ -2048,7 +2097,43 @@ fn admit_saved_target_color<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_,
     rdna::consume_decision!(P, evaluation, "draw.target.saved_color.admission", saved)
 }
 
+/// The family of the image a bind of `t` asks for (`target_with_clear`, `reshape_of`).
+fn bind_family(t: &TargetSpec) -> Family {
+    let volume = t.form == ColorForm::Volume;
+    Family { format: t.format, width: t.width, height: t.height, volume_depth: volume.then_some(t.layers), levels: t.levels, sw_mode: t.sw_mode, repack: false, samples: t.samples }
+}
+
+/// A stale held image is never a source. A differently sized color write
+/// can proceed only by constructing a new, initially unproven image.
+fn replaces_held_view(held: &HeldShape, asked: Family, parked: &[(Family, bool)]) -> bool {
+    let shape = AskedShape { family: asked, stencil: false, plane_of_held: false, write: true };
+    matches!(reshape_of(held, &shape, parked), Reshape::Replace(_) | Reshape::New { .. })
+}
+
+#[cfg(test)]
+mod reshape_meta_tests {
+    use super::*;
+
+    #[test]
+    fn smaller_dynamic_resolution_bind_replaces_held_view_and_same_family_keeps_it() {
+        let family = Family { format: vk::Format::R16G16B16A16_SFLOAT, width: 2560, height: 1440,
+            volume_depth: None, levels: 1, sw_mode: 27, repack: false, samples: 1 };
+        let smaller = Family { width: 1152, height: 648, ..family };
+        let mut held = HeldShape { family, stencil: false, wrote: true, recorded: true };
+        assert!(replaces_held_view(&held, smaller, &[]));
+        assert!(replaces_held_view(&held, smaller, &[(smaller, true)]));
+        assert!(!replaces_held_view(&held, family, &[]));
+        held.wrote = false;
+        assert!(!replaces_held_view(&held, smaller, &[(smaller, false)]));
+        held.stencil = true;
+        assert!(!replaces_held_view(&held, smaller, &[]));
+    }
+}
+
 pub(super) const COLOR_CLEAR_CHANGED: &str = "color_attachment_clear_changed_before_recording";
+/// A partial metadata fill's clear (a render pass and `vkCmdClearAttachments`: VUID-vkCmdBeginRendering-commandBuffer-cmdpool, VUID-vkCmdClearAttachments-commandBuffer-cmdpool)
+/// on a live compute queue whose device offers no graphics side batch (`Recorder::graphics_work_offered`): the fill stays the named hole.
+pub(super) const COLOR_CLEAR_QUEUE: &str = "color_attachment_clear_graphics_queue";
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn bind_color(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
@@ -2076,6 +2161,56 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         rdna::consume_decision!(P, evaluation, "draw.target.color_bind.consume", result)
     }
 
+    fn prepare_color_metadata(&mut self, regs: &Regs, slot: u32, target: &TargetSpec, clearing: Option<MetaBind>) -> Result<Option<MetaBind>, &'static str> {
+        self.refresh_carried_meta();
+        if self.has_stale_carried_meta() {
+            let stale = self.stale_held_meta(target.base).err();
+            if let Some(why) = stale {
+                let can_replace = target.compressed
+                    && self.active.surfaces.get(&target.base).is_some_and(|e| e.aspect == vk::ImageAspectFlags::COLOR)
+                    && self.reshape_facts(target.base).is_some_and(|(held, parked)| {
+                        replaces_held_view(&held, bind_family(target), &parked)
+                    });
+                if !can_replace {
+                    self.probe_stale_color(regs, target, slot, clearing.as_ref().map(MetaBind::void_range), "held");
+                    return Err(why);
+                }
+            }
+            if let Some(meta) = clearing {
+                let (lo, hi) = meta.void_range();
+                if let Err(why) = self.stale_carried_meta(lo, hi) {
+                    self.probe_stale_color(regs, target, slot, Some((lo, hi)), "incoming");
+                    return Err(why);
+                }
+            }
+            if let Some(why) = stale {
+                let meta = dcc_bind(regs, slot, target);
+                // Hold the original association until the new image exists.
+                // Unbounded incoming metadata cannot establish independence.
+                if !matches!(meta.size, Ok(size) if size > 0 && meta.base.checked_add(size).is_some()) {
+                    return Err(why);
+                }
+                let (lo, hi) = meta.void_range();
+                self.stale_carried_meta(lo, hi)?;
+                self.refills.meta_writes.probe_note(lo, hi, "color-bind", Some(target.base));
+                self.meta_writes_note(lo, hi);
+                return Ok(Some(meta));
+            }
+        }
+        // The surface does not keep where its DCC lies: the engine's knowledge of its metadata (`metastate.rs`, ALIAS-12) learns it here.
+        if target.compressed {
+            let meta = dcc_bind(regs, slot, target);
+            if let Ok(size) = meta.size {
+                self.meta_note_dcc(target.base, meta.base, size);
+            }
+            // The draws through the bind change the keys: the game's memory no longer holds them (`images/dcckeys.rs`).
+            let (first, end) = meta.void_range();
+            self.refills.meta_writes.probe_note(first, end, "color-bind", Some(target.base));
+            self.meta_writes_note(first, end);
+        }
+        Ok(None)
+    }
+
     fn finish_color_bind<const WHAT_IF: bool, P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>,
         io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>, mut shadow: Option<&mut Visit<'_>>,
     ) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
@@ -2089,17 +2224,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // fill gives the target's first contents, so the contents question asks no producer under it. WhatIf only.
         let clearing = color_clear_meta(regs, slot, &target);
         let colour_clear = clearing.filter(|_| WHAT_IF);
-        // The surface does not keep where its DCC lies: the engine's knowledge of its metadata (`metastate.rs`, ALIAS-12) learns it here.
-        if target.compressed {
-            let meta = dcc_bind(regs, slot, &target);
-            if let Ok(size) = meta.size {
-                self.meta_note_dcc(target.base, meta.base, size);
+        let contents = self.prepare_color_metadata(regs, slot, &target, clearing).and_then(|replacement| {
+            let base = target.base;
+            let result = self.target_with_clear::<WHAT_IF>(io, target, Made::Color, None, None, false,
+                shadow.as_deref_mut(), slot as u8, colour_clear, replacement.is_some())?;
+            if let Some(meta) = replacement && let Ok(size) = meta.size {
+                self.meta_note_dcc(base, meta.base, size);
             }
-            // The draws through the bind change the keys: the game's memory no longer holds them (`images/dcckeys.rs`).
-            let (first, end) = meta.void_range();
-            self.meta_writes_note(first, end);
-        }
-        let (surface, _) = match self.target_with_clear::<WHAT_IF>(io, target, Made::Color, None, None, false, shadow.as_deref_mut(), slot as u8, colour_clear) {
+            Ok(result)
+        });
+        let (surface, _) = match contents {
             Ok(target) => target,
             Err(why) => return rdna::decide!(P, evaluation, "draw.target.color_bind.contents_refused", Err(why)),
         };
@@ -2125,93 +2259,138 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     visit.check(CLEAR_JOB, 8 + slot as u8, Outcome::Selector { taken: job.is_some(), route: "dcc_metadata_clear_available" }, Some(target.base));
                 }
             }
-            match job {
-                Ok(Some(clear)) => {
-                    // The fill is a recorded guest buffer producer. On live queues the
-                    // recorder attaches its submission dependency before the native clear.
-                    let bytes = GuestRange { base: clear.range.0, len: clear.range.1 - clear.range.0 };
-                    let source = match target_fill_placement::<WHAT_IF>(io.arena, bytes, slot as u8, shadow.as_deref_mut()) {
-                        Ok(source) => source,
-                        Err(why) => return rdna::decide!(P, evaluation, "draw.target.color_bind.fill_refused", Err(why)),
-                    };
-                    io.rec.buffer_use(source, Use::Read);
-                    // The replay recorder inherits Recorder::failed = None.
-                    // A live submission failure still stops the native bind here.
-                    if let Some(why) = io.rec.failed() {
-                        return Err(why);
-                    }
-                    // The DCC fill clears every level of the chain (`dcc_size_chain`); a loadOp CLEAR of the one bound level would clear only
-                    // that level, so a chain is cleared by the transfer below, whole (`e.levels`).
-                    let begin = begin.filter(|_| target.levels == 1);
-                    let full = (0, 0, target.width, target.height);
-                    let refill_owed = || self.refill_view_owed(target.base, (target.mip, target.mip), clear.layers);
-                    const DEFER: DrawRule = DrawRule::new("draw.target.color_clear_deferred", "-", TARGET_VK);
-                    let defer = if WHAT_IF && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
-                        visit.exact_guard_evaluation(DEFER.id(), 0, COLOR_CLEAR_SLOTS.get(slot as usize).copied())
-                    }) {
-                        admit_color_clear_deferral(&mut evaluation, begin, full, target.slice, clear.layers, refill_owed)
-                    } else {
-                        admit_color_clear_deferral(&mut rdna::seal::Evaluation::off(), begin, full, target.slice, clear.layers, refill_owed)
-                    };
-                    if WHAT_IF && let Some(visit) = &mut shadow {
-                        visit.check(DEFER, slot as u8, Outcome::Selector {
-                            taken: defer, route: "full_area_clear_without_refill",
-                        }, Some(target.base));
-                    }
-                    if defer {
-                        deferred = Some(clear);
-                    } else {
-                        let e = &self.active.surfaces[&target.base];
-                        let range = vk::ImageSubresourceRange { aspect_mask: e.aspect, base_mip_level: 0, level_count: e.levels,
-                            base_array_layer: clear.layers.0, layer_count: clear.layers.1 };
-                        io.rec.image_use(e.image, e.aspect, Use::TransferDst);
-                        let cmd = io.rec.cmd();
-                        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(COLOR_CLEAR_CHANGED)) {
-                            return rdna::decide!(P, evaluation, "draw.target.color_bind.clear_refused", Err(why));
+            let failure = 'record: {
+                match job {
+                    Ok(Some(clear)) => {
+                        // The fill is a recorded guest buffer producer. On live queues the
+                        // recorder attaches its submission dependency before the native clear.
+                        let bytes = GuestRange { base: clear.range.0, len: clear.range.1 - clear.range.0 };
+                        let source = match target_fill_placement::<WHAT_IF>(io.arena, bytes, slot as u8, shadow.as_deref_mut()) {
+                            Ok(source) => source,
+                            Err(why) => return rdna::decide!(P, evaluation, "draw.target.color_bind.fill_refused", Err(why)),
+                        };
+                        io.rec.buffer_use(source, Use::Read);
+                        // The replay recorder inherits Recorder::failed = None.
+                        // A live submission failure still stops the native bind here.
+                        if let Some(why) = io.rec.failed() {
+                            return Err(why);
                         }
-                        // Vulkan Clear Commands: “the same value is written to all samples”.
-                        let value = vk::ClearColorValue { uint32: clear.bits };
-                        unsafe { self.device().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
-                        if D::WHAT_IF && let Some(mut log) = io.rec.writer_log().and_then(|w| w.recorded(None)) {
-                            self.publish_color_clear(&mut log, &clear, None);
+                        // The DCC fill clears every level of the chain (`dcc_size_chain`); a loadOp CLEAR of the one bound level would clear only
+                        // that level, so a chain is cleared by the transfer below, whole (`e.levels`).
+                        let begin = begin.filter(|_| target.levels == 1);
+                        let full = (0, 0, target.width, target.height);
+                        let refill_owed = || self.refill_view_owed(target.base, (target.mip, target.mip), clear.layers);
+                        const DEFER: DrawRule = DrawRule::new("draw.target.color_clear_deferred", "-", TARGET_VK);
+                        let defer = if WHAT_IF && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                            visit.exact_guard_evaluation(DEFER.id(), 0, COLOR_CLEAR_SLOTS.get(slot as usize).copied())
+                        }) {
+                            admit_color_clear_deferral(&mut evaluation, begin, full, target.slice, clear.layers, refill_owed)
+                        } else {
+                            admit_color_clear_deferral(&mut rdna::seal::Evaluation::off(), begin, full, target.slice, clear.layers, refill_owed)
+                        };
+                        if WHAT_IF && let Some(visit) = &mut shadow {
+                            visit.check(DEFER, slot as u8, Outcome::Selector {
+                                taken: defer, route: "full_area_clear_without_refill",
+                            }, Some(target.base));
                         }
-                        self.take_color_clear(&clear);
-                        self.complete_color_clear(clear, None);
+                        if defer {
+                            deferred = Some(clear);
+                        } else {
+                            let e = &self.active.surfaces[&target.base];
+                            let range = vk::ImageSubresourceRange { aspect_mask: e.aspect, base_mip_level: 0, level_count: e.levels,
+                                base_array_layer: clear.layers.0, layer_count: clear.layers.1 };
+                            let value = vk::ClearColorValue { uint32: clear.bits };
+                            if let Err(why) = self.record_target_color_clear(io, target.base, e.image, range, value, clear.range, clear.fill) {
+                                break 'record Some(why);
+                            }
+                            if D::WHAT_IF && let Some(mut log) = io.rec.writer_log().and_then(|w| w.recorded(None)) {
+                                self.publish_color_clear(&mut log, &clear, None);
+                            }
+                            self.take_color_clear(&clear);
+                            self.complete_color_clear(clear, None);
+                        }
+                    }
+                    Ok(None) => {}
+                    // A fill of some of the metadata's blocks clears the pixels of those blocks (`partclear.rs`); what it cannot place is the named hole.
+                    Err(why) => {
+                        let why = if why == metaclear::name::FILL_PARTIAL {
+                            match self.partial_meta_clear(io, regs, slot, &target, meta) {
+                                Ok(()) => None,
+                                Err(super::partclear::PartialClearError::Recording(why)) if matches!(meta.kind, MetaKind::Dcc { .. }) => {
+                                    break 'record Some(why);
+                                }
+                                Err(error) => Some(error.reason()),
+                            }
+                        } else {
+                            Some(why)
+                        };
+                        let (lo, hi) = meta.void_range();
+                        self.refills.meta.take(lo, hi);
+                        if let Some(why) = why {
+                            let e = self.active.surfaces.get_mut(&target.base).expect("bound colour target");
+                            e.created_holes = true;
+                            if !e.pending.iter().any(|n| n == why) {
+                                e.pending.push(why.to_string());
+                            }
+                            self.contents.ledger.discard_cover(target.base);
+                        }
                     }
                 }
-                Ok(None) => {}
-                // A fill of some of the metadata's blocks clears the pixels of those blocks (`partclear.rs`); what it cannot place is the named hole.
-                Err(why) => {
-                    let why = if why == metaclear::name::FILL_PARTIAL {
-                        match self.partial_meta_clear(io, regs, slot, &target, meta) {
-                            Ok(()) => None,
-                            Err(why) => Some(why),
-                        }
-                    } else {
-                        Some(why)
-                    };
-                    let (lo, hi) = meta.void_range();
-                    self.refills.meta.take(lo, hi);
-                    if let Some(why) = why {
-                        let e = self.active.surfaces.get_mut(&target.base).expect("bound colour target");
-                        e.created_holes = true;
-                        if !e.pending.iter().any(|n| n == why) {
-                            e.pending.push(why.to_string());
-                        }
-                        self.contents.ledger.discard_cover(target.base);
-                    }
-                }
+                None
+            };
+            if let Some(why) = failure {
+                return rdna::decide!(P, evaluation, "draw.target.color_bind.clear_refused", Err(why));
             }
         } else if WHAT_IF && let Some(visit) = &mut shadow {
             visit.check(CLEAR_JOB, slot as u8, Outcome::NotApplicable("color_target_uncompressed"), Some(target.base));
         }
         if let Err(why) = self.target_refill::<WHAT_IF>(io, surface.base, target.mip, layers, slot as u8, shadow) {
+            if why == name::IMAGE_TWO_HOMES && self.refills.meta_writes.probing_dcc() && self.contents.ledger.home_trace_active() {
+                use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+                static REPORTS: AtomicUsize = AtomicUsize::new(0);
+                if REPORTS.load(Relaxed) < 24 && REPORTS.fetch_add(1, Relaxed) < 24 {
+                    // A render area and MRT masks alone cannot prove full overwrite.
+                    let cmd = crate::gpu::native_frame::compute::cmd_name(self.contents.ledger.cmd);
+                    let raw = |addr| (ctx_reg(regs, addr), regs.proven_addr(addr));
+                    let db_render = raw(0x28000);
+                    let db_depth = raw(0x28800);
+                    let db_shader = raw(0x2880c);
+                    let col_format = raw(0x28714);
+                    let clip = raw(0x28810);
+                    let vs_out = raw(0x2881c);
+                    crate::info!("NFRAME LIVE home_color {cmd} base={:#x} slot={slot} extent={}x{} mip={} layers={layers:?} begin={begin:?} target_mask={:08x} shader_mask={:08x} blend={:08x} control={:08x} db_render_word_proven={db_render:x?} db_depth_word_proven={db_depth:x?} db_shader_word_proven={db_shader:x?} col_format_word_proven={col_format:x?} clip_word_proven={clip:x?} vs_out_word_proven={vs_out:x?}",
+                        surface.base, target.width, target.height, target.mip, ctx_reg(regs, 0x28238), ctx_reg(regs, 0x2823c),
+                        ctx_reg(regs, 0x28780 + 4 * slot), ctx_reg(regs, 0x28808));
+                }
+            }
             return rdna::decide!(P, evaluation, "draw.target.color_bind.refill_refused", Err(why));
         }
         if D::ENABLED {
             self.note_bind(stand_before, || true, || super::super::issue::allwhy::ImageWork::Target(Some(slot)));
         }
         rdna::decide!(P, evaluation, "draw.target.color_bind.bound", Ok((surface, deferred)))
+    }
+
+    /// The recorder may split or fail while establishing the source dependency and destination layout.
+    pub(super) fn record_target_color_clear(&mut self, io: &mut Io<'_>, base: u64, image: vk::Image, range: vk::ImageSubresourceRange,
+        value: vk::ClearColorValue, bytes: (u64, u64), fill: metaclear::MetaFill,
+    ) -> Result<(), &'static str> {
+        io.rec.image_use(image, range.aspect_mask, Use::TransferDst);
+        let cmd = io.rec.cmd();
+        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(COLOR_CLEAR_CHANGED)) {
+            return Err(why);
+        }
+        self.refresh_carried_meta();
+        if self.has_stale_carried_meta() {
+            self.stale_carried_meta(bytes.0, bytes.1)?;
+            self.stale_held_meta(base)?;
+        }
+        if self.refills.meta.find(bytes.0, bytes.1) != metaclear::Found::Whole(fill) {
+            return Err(COLOR_CLEAR_CHANGED);
+        }
+        // Vulkan Clear Commands: the same value is written to all samples.
+        io.rec.clear_color_image(cmd, image, range, value);
+        Ok(())
     }
 
     pub(super) fn color_clear_job(&self, regs: &Regs, slot: u32, target: TargetSpec, image: vk::Image, meta: MetaBind) -> Result<Option<ColorClearJob>, &'static str> {
@@ -2308,7 +2487,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 None => return Err(metaclear::name::EXTENT_UNPROVEN),
             }
         };
-        rdna::decide!(P, evaluation, "draw.target.color_clear_job.selected", Ok(Some(ColorClearJob { image, target, range, fill, layers, bits: unsafe { value.uint32 },
+        rdna::decide!(P, evaluation, "draw.target.color_clear_job.selected", Ok(Some(ColorClearJob { image, target, range, fill, layers, bits: unsafe { value.uint32 }, comp_swap,
             register_words: (code == metaclear::DccCode::Register).then(|| [ctx_reg(regs, word0), ctx_reg(regs, word0 + 4)]) })))
     }
 
@@ -2396,7 +2575,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn color_clear_claim_predicate<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>, clear: &ColorClearJob, kind: ColorClearCheck) -> bool {
         let valid = match kind {
             ColorClearCheck::Incarnation => self.active.surfaces.get(&clear.target.base).is_some_and(|e| e.image == clear.image),
-            ColorClearCheck::Fill => self.refills.meta.find(clear.range.0, clear.range.1) == metaclear::Found::Whole(clear.fill),
+            ColorClearCheck::Fill => (!self.has_stale_carried_meta() || (self.stale_carried_meta(clear.range.0, clear.range.1).is_ok()
+                && self.stale_held_meta(clear.target.base).is_ok()))
+                && self.refills.meta.find(clear.range.0, clear.range.1) == metaclear::Found::Whole(clear.fill),
             ColorClearCheck::Refill => !self.refill_view_owed(clear.target.base, (0, 0), clear.layers),
             ColorClearCheck::ColorOverlap((lo, hi)) | ColorClearCheck::DepthOverlap((lo, hi)) => !clear.overlaps(lo, hi),
         };
@@ -2517,8 +2698,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 return false;
             }
             let base = ((ctx_reg(regs, 0x28C60 + 0x3C * slot) as u64) << 8) | ((ctx_reg(regs, 0x28E40 + 4 * slot) as u64 & 0xFF) << 40);
-            self.active.register_clear_words.get(&base).is_some_and(|words| {
-                *words != [ctx_reg(regs, 0x28C8C + 0x3C * slot), ctx_reg(regs, 0x28C90 + 0x3C * slot)]
+            self.active.register_clear_words.get(&base).is_some_and(|rec| {
+                rec.words != [ctx_reg(regs, 0x28C8C + 0x3C * slot), ctx_reg(regs, 0x28C90 + 0x3C * slot)]
             })
         })
     }
@@ -2530,7 +2711,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn complete_color_clear(&mut self, clear: ColorClearJob, end: Option<&Arc<super::super::draw::color_pass::End>>) {
         let base = clear.target.base;
         match clear.register_words {
-            Some(words) => { self.active.register_clear_words.insert(base, words); }
+            Some(words) => { self.active.register_clear_words.insert(base, create::RegisterClear { words, format: clear.target.format, comp_swap: clear.comp_swap }); }
             None => { self.active.register_clear_words.remove(&base); }
         }
         let Some(e) = self.active.surfaces.get_mut(&base).filter(|e| e.image == clear.image) else { return };
@@ -2611,7 +2792,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         surface
     }
 
-    pub(super) fn bind_depth_with<const WHAT_IF: bool, const INERT: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool, mut shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
+    pub(super) fn bind_depth_with<const WHAT_IF: bool, const INERT: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool, shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
+        // The draw's own depth and stencil decision (`DsRegs::facts`, the one the draw and its cover use): a draw that writes no stencil and clears none
+        // leaves the STENCIL aspect's rows alone, so its bind's attempt is a depth-only row. About ten register words, once per depth bind.
+        let saved = std::mem::replace(&mut self.contents.ledger.depth_bind_no_stencil, writes_no_stencil(regs));
+        let result = self.bind_depth_checked::<WHAT_IF, INERT>(io, regs, defer, shadow);
+        self.contents.ledger.depth_bind_no_stencil = saved;
+        result
+    }
+
+    fn bind_depth_checked<const WHAT_IF: bool, const INERT: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool, mut shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
         let mut off = Evaluation::off();
         let result = if WHAT_IF && !INERT && let Some(visit) = &mut shadow {
             visit.with_target_evaluation(DEPTH_BIND_ROW, "target_bind", "depth",
@@ -2663,12 +2853,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Some(m) = meta.as_ref() {
             // The draws through the bind change the HTILE (`images/dcckeys.rs`).
             let (first, end) = m.void_range();
+            self.refills.meta_writes.probe_note(first, end, "depth-bind", Some(t.base));
             self.meta_writes_note(first, end);
         }
         // Inert setup has its own admission at the completed bind below. It
         // supplies no target selected for rendering and no draw-bind credit.
         let bind_visit = if INERT { None } else { shadow.as_deref_mut() };
-        let (surface, clear) = match self.target_with_clear::<WHAT_IF>(io, t, Made::Depth, meta, stencil, defer, bind_visit, 8, None) {
+        // The PRT fault behaviour of a plane is the draw's (covdbz4, `images/prtfault.rs`): the draw is cut over the pages that are not resident, so the
+        // bind admits every value of the field and asks nothing of the image's route.
+        let made = self.target_with_clear::<WHAT_IF>(io, t, Made::Depth, meta, stencil, defer, bind_visit, 8, None, false);
+        let (surface, clear) = match made {
             Ok(target) => target,
             Err(why) => return rdna::decide!(P, evaluation, "draw.target.depth_bind.contents_refused", Err(why)),
         };
@@ -2689,6 +2883,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 }
 
 type CompletedDepthBind = (Surface, Option<DepthClearJob>);
+
+/// Whether a bound plane's PRT state is `PARTIALLY_RESIDENT` (bit 12 of DB_Z_INFO or DB_STENCIL_INFO) with a `FAULT_BEHAVIOR` (bits 10:9) of 1 FAULT_ONE,
+/// 2 FAULT_FAIL or 3 FAULT_PASS (Mesa `gfx103.json` enum DbPRTFaultBehavior). The plane is bound when the format field (Z) or the stencil format bit is set.
+pub(crate) fn prt_fault_asked(zinfo: u32, sinfo: u32) -> bool {
+    let asks = |info: u32| info & (1 << 12) != 0 && (info >> 9) & 3 != 0;
+    (zinfo & 3 != 0 && asks(zinfo)) || (sinfo & 1 != 0 && asks(sinfo))
+}
+
+/// Whether an image holds no non-resident byte: it has no sparse record (route B), no dense record (route C) and no layer that holds the device's
+/// value for a non-resident region (`Entry::device_value`). The one creation makes every image so that has nothing missing (`images/create.rs`).
+pub(in crate::gpu::native_frame::images) fn holds_no_nonresident_byte(sparse: bool, dense: bool, device_value: bool) -> bool {
+    !sparse && !dense && !device_value
+}
 
 const COLOR_CLEAR_SLOTS: [&str; 8] = ["slot0", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7"];
 
@@ -2840,7 +3047,7 @@ pub fn color_meta_write_void(regs: &Regs, slot: u32) -> Option<(u64, u64)> {
     }
     Some(match color_target_spec(regs, slot) {
         Ok(t) => dcc_bind(regs, slot, &t).void_range(),
-        Err(_) => (color_dcc_base(regs, slot), u64::MAX),
+        Err(_) => (color_dcc_base(regs, slot) & !(metaclear::COLOR_META_BLOCK - 1), u64::MAX),
     })
 }
 
@@ -2926,8 +3133,12 @@ pub(super) fn htile_bind(regs: &Regs, t: &TargetSpec) -> MetaBind {
 
 /// The surface description a target's layout is made from (the one `NativeImages::target` uses).
 pub(super) fn target_desc(t: &TargetSpec, depth: bool) -> Result<SurfaceDesc, &'static str> {
+    // A stencil-only guest's one plane is the stencil's: one byte a texel, its own swizzle mode (`stencil_desc`).
+    if depth && !t.has_depth() {
+        return Ok(stencil_desc(t));
+    }
     let bytes = if depth {
-        format_table::guest_depth_bytes(t.format)
+        format_table::target_depth_bytes(t.guest_format())
     } else {
         format_table::color(t.format).filter(|c| !c.compressed()).map(|c| c.block.bytes)
     };
@@ -3068,6 +3279,15 @@ pub(super) fn stencil_desc(t: &TargetSpec) -> SurfaceDesc {
     }
 }
 
+/// Whether the draw whose depth and stencil registers are `regs` writes no stencil and clears none: the draw's own decision (`DsRegs::facts`, the one the
+/// draw and its cover use: DB_DEPTH_CONTROL STENCIL_ENABLE with a nonzero stencil write mask and a stencil operation other than KEEP, and
+/// DB_RENDER_CONTROL STENCIL_CLEAR_ENABLE; Mesa `gfx103.json`). A bind of such a draw makes a depth-only attempt (`heldstencil.rs`, the per-aspect
+/// ledger). About ten register words.
+pub(in crate::gpu::native_frame::images) fn writes_no_stencil(regs: &Regs) -> bool {
+    let facts = super::super::targets::ds_regs(regs, ctx_reg(regs, 0x28040) & 3 != 0, ctx_reg(regs, 0x28044) & 1 != 0).facts();
+    !(facts.s_write || facts.clear_s)
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn remember(&mut self, s: Surface, written: bool) -> Surface {
         if let Some(e) = self.active.surfaces.get_mut(&s.base) {
@@ -3076,7 +3296,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 if self.contents.ledger.cmd != Unrun::NO_CMD {
                     e.bound_writer = Some((self.contents.frame_no, self.contents.ledger.cmd));
                 }
+                // A depth target's bind of a draw that writes no stencil is a depth-only attempt (`heldstencil.rs`, the per-aspect ledger).
+                let saved = self.contents.ledger.depth_only_of;
+                if self.contents.ledger.depth_bind_no_stencil {
+                    self.contents.ledger.depth_only_of = Some(s.base);
+                }
                 self.contents.ledger.attempt(s.base);
+                self.contents.ledger.depth_only_of = saved;
             }
             if written || e.last.is_none() {
                 e.last = Some(s);
@@ -3087,7 +3313,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     #[cfg(test)]
     pub(super) fn target(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>) -> Result<Surface, &'static str> {
-        self.target_with_clear::<false>(io, t, made, meta, stencil, false, None, 0, None).map(|(surface, _)| surface)
+        self.target_with_clear::<false>(io, t, made, meta, stencil, false, None, 0, None, false).map(|(surface, _)| surface)
     }
 
     #[inline(always)]
@@ -3183,7 +3409,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let end = first.saturating_add(count).min(e.layers);
         // The planes the target binds are its format's aspects (DB_Z_INFO.FORMAT and DB_STENCIL_INFO.FORMAT make
         // `t.format`, `depth_target_spec`); a colour target binds the held image's one colour aspect.
-        let bound = super::vkformat::image_aspects(t.format);
+        // (A guest the device holds in another format binds the guest's planes: a stencil-only one has no depth plane though its held
+        // combined format has a depth aspect.)
+        let bound = if t.stencil || t.has_depth() && t.conv != DepthConv::Exact { super::vkformat::image_aspects(t.guest_format()) } else { super::vkformat::image_aspects(t.format) };
         let mut planes: Vec<(&'static str, vk::ImageAspectFlags)> = Vec::with_capacity(2);
         if bound.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
             if bound.contains(vk::ImageAspectFlags::DEPTH) {
@@ -3259,7 +3487,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         planes_writer(view, &self.target_contents_planes(t), game)
     }
 
-    fn target_with_clear<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>, defer_clear: bool, mut shadow: Option<&mut Visit<'_>>, part: u8, colour_clear: Option<MetaBind>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
+    fn target_with_clear<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>, defer_clear: bool, mut shadow: Option<&mut Visit<'_>>, part: u8, colour_clear: Option<MetaBind>, replace_stale: bool) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
+        if made == Made::Depth { self.refresh_carried_meta(); }
+        if self.has_stale_carried_meta() {
+            if !replace_stale { self.stale_held_meta(t.base)?; }
+            if let Some(meta) = &meta {
+                let (lo, hi) = meta.void_range();
+                self.stale_carried_meta(lo, hi)?;
+            }
+        }
         if WHAT_IF && let Some(visit) = shadow.as_deref_mut() {
             let generation = self.active.surfaces.get(&t.base).map_or(0, |entry| entry.image.as_raw());
             let clear = meta.as_ref().or(colour_clear.as_ref());
@@ -3280,42 +3516,68 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let result = visit.with_target_evaluation(CONTENTS_ROW, scenario, class, provenance,
                 generation, 0, (self, io, meta),
                 |evaluation, visit, (images, io, meta)| images.admit_target_contents::<WHAT_IF, _>(
-                    evaluation, io, t, made, meta, stencil, defer_clear, Some(visit), part),
+                    evaluation, io, t, made, meta, stencil, defer_clear, Some(visit), part, replace_stale),
                 |visit, (images, io, meta)| images.admit_target_contents::<WHAT_IF, _>(
-                    &mut Evaluation::off(), io, t, made, meta, stencil, defer_clear, Some(visit), part));
+                    &mut Evaluation::off(), io, t, made, meta, stencil, defer_clear, Some(visit), part, replace_stale));
             visit.named(INITIAL_CONTENTS, part, Outcome::Exact(result.is_ok()), Some(t.base), result.as_ref().err().copied().unwrap_or("-"));
             return result;
         }
-        self.admit_target_contents::<WHAT_IF, _>(&mut Evaluation::off(), io, t, made, meta, stencil, defer_clear, shadow, part)
+        self.admit_target_contents::<WHAT_IF, _>(&mut Evaluation::off(), io, t, made, meta, stencil, defer_clear, shadow, part, replace_stale)
     }
 
     #[inline(always)]
     fn admit_target_contents<const WHAT_IF: bool, P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>,
         io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>, defer_clear: bool,
-        shadow: Option<&mut Visit<'_>>, part: u8,
+        shadow: Option<&mut Visit<'_>>, part: u8, replace_stale: bool,
     ) -> Result<CompletedDepthBind, &'static str> {
-        let contents = self.materialize_target::<WHAT_IF, P>(evaluation, io, t, made, meta, stencil, defer_clear, shadow, part);
+        let contents = self.materialize_target::<WHAT_IF, P>(evaluation, io, t, made, meta, stencil, defer_clear, shadow, part, replace_stale);
         rdna::consume_decision!(P, evaluation, "draw.target.initial_contents.consume", contents)
+    }
+
+    #[cold]
+    fn trace_depth_target_storage(&self, site: &'static str, why: &'static str, t: &TargetSpec,
+        asked: Option<DepthLayout>, meta: Option<&MetaBind>,
+    ) {
+        if why != name::TARGET_DEPTH_STORAGE_CHANGED { return; }
+        self.trace_depth_failure(site, true, || {
+            let held = self.active.surfaces.get(&t.base).map(|entry| {
+                (entry.made, entry.format, entry.range, entry.compressed(), entry.depth_layout)
+            });
+            let htile = meta.and_then(MetaBind::htile_layout);
+            format!("owner={:#x} bind={t:?} asked={asked:x?} held={held:x?} htile={htile:x?}", t.base)
+        });
     }
 
     fn materialize_target<const WHAT_IF: bool, P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>,
         io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>, defer_clear: bool,
-        mut shadow: Option<&mut Visit<'_>>, part: u8,
+        mut shadow: Option<&mut Visit<'_>>, part: u8, replace_stale: bool,
     ) -> Result<CompletedDepthBind, &'static str> {
         const ALIAS: DrawRule = DrawRule::new("draw.target.reshape_alias", "-", TARGET_VK);
         let depth = made == Made::Depth;
-        let mut depth_layout = depth.then(|| target_depth_layout::<false>(&t, meta.as_ref(), Ok(stencil), None)).transpose()?;
+        // The depth format the device is asked to hold (covdbz2): an optional one it does not offer is a named stop before any image is touched.
+        if depth {
+            depth_formats::held(t.guest_format())?;
+        }
+        let mut depth_layout = depth.then(|| target_depth_layout::<false>(&t, meta.as_ref(), Ok(stencil), None)
+            .inspect_err(|&why| self.trace_depth_target_storage("target_storage_layout", why, &t, None, meta.as_ref()))).transpose()?;
         if let Some(asked) = depth_layout {
             if let Some(e) = self.active.surfaces.get(&t.base).filter(|e| e.made == Made::Depth) {
-                target_rebind_layout::<false>(e, asked, t.base, None, &self.contents.ledger.diagnostics)?;
-                target_bound_plane::<false>(e, DsPlane::Depth, t.base, None)?;
+                target_rebind_layout::<false>(e, asked, t.base, None, &self.contents.ledger.diagnostics)
+                    .inspect_err(|&why| self.trace_depth_target_storage("target_storage_rebind", why, &t, Some(asked), meta.as_ref()))?;
+                if t.has_depth() {
+                    target_bound_plane::<false>(e, DsPlane::Depth, t.base, None)
+                        .inspect_err(|&why| self.trace_depth_target_storage("target_storage_plane", why, &t, Some(asked), meta.as_ref()))?;
+                }
                 if t.stencil {
                     target_bound_plane::<false>(e, DsPlane::Stencil, t.base, None)?;
                 }
             }
             let layers = self.facts(t.base).filter(|f| holds_depth_plane(f, &t)).map_or(t.layers, |f| t.layers.max(f.layers));
             depth_layout = Some(target_import_layout::<false>(asked, layers, None)?);
-            self.preflight_imports_for_target::<WHAT_IF>(&t, depth_layout.expect("target proof"), shadow.as_deref_mut())?;
+            let proof = depth_layout.expect("target proof");
+            let clear = self.whole_depth_clear(&*io.rec, &t, meta.as_ref(), proof);
+            self.preflight_imports_for_bind::<WHAT_IF>(&t, proof, shadow.as_deref_mut(), clear)
+                .inspect_err(|&why| self.trace_depth_target_storage("target_storage_import", why, &t, depth_layout, meta.as_ref()))?;
             if let Some(e) = self.active.surfaces.get(&t.base).filter(|e| e.made == Made::Depth) {
                 let remake = self.depth_bindings.depth_pattern.is_some_and(|(_, custom)| custom) && e.samples > 1 && !e.locations;
                 // An image a draw asked to feed back is made again with the loop's usage bit at the bind below (`regrow`): its preflight is asked here as a growth's is.
@@ -3368,15 +3630,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         let volume = t.form == ColorForm::Volume;
-        let family = Family { format: t.format, width: t.width, height: t.height, volume_depth: volume.then_some(t.layers), levels: t.levels, sw_mode: t.sw_mode, repack: false, samples: t.samples };
+        let family = bind_family(&t);
         // The layers an image of this bind has (1 for a volume, whose slices are its depth), what the held image's layers are compared with.
         let held_layers = t.image_layers();
         // The planes the bind covers were taken above. A bind of a depth-and-stencil format is a shape like any other here
         // (the AskedShape `stencil` flag is for a texture read of a stencil format); a held depth-and-stencil image of
         // another shape stays with the checks below, which refuse it by name.
         let shape = AskedShape { family, stencil: false, plane_of_held: false, write: true };
-        // A written image of another shape is written back to the arena before it is parked, so the new shape is made from its bytes (ALIAS-14 e).
-        self.reshape_sync(io, t.base, &shape);
+        // Never write back a stale interpretation, even if the incoming range is current.
+        if replace_stale {
+            self.refills.refill.reshape_synced = None;
+        } else {
+            self.reshape_sync(io, t.base, &shape);
+        }
         let mut off = Evaluation::off();
         let reshape = if WHAT_IF && let Some(visit) = &mut shadow {
             let generation = self.active.surfaces.get(&t.base).map_or(0, |entry| entry.image.as_raw());
@@ -3393,6 +3659,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.admit_reshape(&mut off, t.base, &shape)
         };
         let unproven = match reshape {
+            Ok(Some(_)) if replace_stale => {
+                // A stale view cannot be restored later through the new view's keys.
+                if let Some(prior) = self.contents.parked.get_mut(&t.base).and_then(|v| v.last_mut()) {
+                    prior.shadowed = true;
+                    // The metadata invalidated this interpretation as a whole. No tail may survive.
+                    prior.e.stale = true;
+                }
+                Some(true)
+            }
+            Ok(None) if replace_stale => return Err(self.put_back_planes(planes, name::SURFACE_ALIAS)),
             Ok(u) => u,
             Err(why) => return rdna::decide!(P, evaluation, "draw.target.initial_contents.reshape_refused", Err(self.put_back_planes(planes, why))),
         };
@@ -3520,7 +3796,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // The rows the ledger kept for the imported depth plane (what the read image's writers did) outlive the new image's
             // own creation records, as `grow` keeps them.
             let kept = planes.iter().find(|p| p.1 == PlaneOf::Depth && self.wrote(p.0, &p.2)).map(|p| self.keep_rows(t.base, p.2.layers));
-            if let Err(why) = self.create_target::<WHAT_IF>(io, plan, unproven, shadow.as_deref_mut(), part) {
+            if let Err(why) = self.create_target::<WHAT_IF>(io, plan, unproven, !depth && !t.compressed, shadow.as_deref_mut(), part) {
                 return rdna::decide!(P, evaluation, "draw.target.initial_contents.create_refused", Err(self.put_back_planes(planes, why)));
             }
             if let Some(kept) = kept {
@@ -3535,10 +3811,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         self.lend_done(t.base);
         // The stencil plane of a depth image is the image's stencil aspect: the T# at its base reads through it.
-        if depth && t.stencil {
+        // (A stencil-only target's stencil plane is the surface itself: its base is the image's base, nothing to alias.)
+        if depth && t.stencil && t.has_depth() {
             self.depth_bindings.stencil_of.insert(t.stencil_base, t.base);
         }
-        let clear = meta.filter(|_| !self.refills.meta.is_empty()).and_then(|m| {
+        let mut clear = None;
+        if let Some(m) = meta.filter(|_| !self.refills.meta.is_empty()) {
             let e = &self.active.surfaces[&t.base];
             if defer_clear && e.samples > 1 && e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
                 if let Some((fill, slices, value)) = m.depth_clear(&self.refills.meta, &t, e.layers).filter(|(_, slices, value)| {
@@ -3546,13 +3824,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         && e.check_htile_clear(m, &t, *slices, *value).is_ok()
                         && !self.refill_view_owed(t.base, (0, 0), *slices)
                 }) {
-                    return Some(DepthClearJob { image: e.image, target: t, meta: m, fill, slices, value });
+                    clear = Some(DepthClearJob { image: e.image, target: t, meta: m, fill, slices, value });
                 }
             }
-            self.meta_clear(io, &t, m);
-            None
-        });
-        let aspect = self.active.surfaces[&t.base].aspect;
+            if clear.is_none() {
+                self.meta_clear(io, &t, m)?;
+            }
+        }
+        let image_aspect = self.active.surfaces[&t.base].aspect;
+        // A combined host format can back a stencil-only guest. Only the stencil aspect is attached.
+        let aspect = if depth && !t.has_depth() { vk::ImageAspectFlags::STENCIL } else { image_aspect };
         let ty = if t.slice_count == 1 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY };
         let view = match self.target_view::<WHAT_IF>(
             t.base,
@@ -3563,7 +3844,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Err(why) => return rdna::decide!(P, evaluation, "draw.target.initial_contents.view_refused", Err(why)),
         };
         let image = self.active.surfaces[&t.base].image;
-        let surface = self.remember(Surface { base: t.base, image, view, format: t.format, extent: { let (width, height) = t.level_extent(); vk::Extent3D { width, height, depth: 1 } }, aspect, image_aspect: aspect }, true);
+        let surface = self.remember(Surface { base: t.base, image, view, format: t.format, extent: { let (width, height) = t.level_extent(); vk::Extent3D { width, height, depth: 1 } }, aspect, image_aspect }, true);
         rdna::decide!(P, evaluation, "draw.target.initial_contents.ready", Ok((surface, clear)))
     }
 

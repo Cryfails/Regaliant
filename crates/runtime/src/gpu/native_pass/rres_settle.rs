@@ -30,6 +30,53 @@ impl<'a, S: settled::SettleSource> RresSettle<'a, S> {
     }
 }
 
+/// An epoch the source gave before a pass's first guest read, kept by the caller until the pass closes (`RresSettle::hold`)
+/// and answered then by an adapter over the same source (`RresSettle::resume`). The stamp is the adapter's own; the source's
+/// epoch rides with it unread. Holding it takes nothing from the source and proves nothing.
+pub(in crate::gpu::native_pass) struct HeldEpoch {
+    stamp: SettleEpoch,
+    source: Option<Box<dyn std::any::Any>>,
+}
+
+impl HeldEpoch {
+    /// The stamp the pass's reads are bound under (`SlotEpoch::open`).
+    pub(in crate::gpu::native_pass) fn stamp(&self) -> SettleEpoch {
+        self.stamp
+    }
+
+    /// A stamp with no source epoch behind it: any adapter resumed from it refuses `epoch_stale`.
+    #[cfg(test)]
+    pub(in crate::gpu::native_pass) fn bare(stamp: SettleEpoch) -> Self {
+        Self { stamp, source: None }
+    }
+}
+
+impl<S: settled::SettleSource> RresSettle<'_, S>
+where
+    S::Epoch: 'static,
+{
+    /// Takes the source's epoch now and hands it out to be answered at the close. This adapter holds nothing afterwards.
+    pub(in crate::gpu::native_pass) fn hold(&mut self) -> HeldEpoch {
+        let stamp = SettleSource::settle_epoch(self);
+        let source = self.held.take().map(|(_, epoch)| Box::new(epoch) as Box<dyn std::any::Any>);
+        HeldEpoch { stamp, source }
+    }
+}
+
+impl<'a, S: settled::SettleSource> RresSettle<'a, S>
+where
+    S::Epoch: 'static,
+{
+    /// An adapter over `src` that answers for an epoch `hold` took from a source of the same kind. A held epoch of another
+    /// kind (or none) leaves the adapter holding nothing: every `settled` refuses `epoch_stale`. `src` itself decides whether
+    /// the epoch is still its own (`foreign`) and whether anything moved after it.
+    pub(in crate::gpu::native_pass) fn resume(src: S, span: Span<'a>, held: HeldEpoch) -> Self {
+        let stamp = held.stamp;
+        let held = held.source.and_then(|epoch| epoch.downcast::<S::Epoch>().ok()).map(|epoch| (stamp, *epoch));
+        Self { src, span, held }
+    }
+}
+
 impl<S: settled::SettleSource> SettleSource for RresSettle<'_, S> {
     fn settle_epoch(&mut self) -> SettleEpoch {
         // Unique across adapters: one adapter never accepts another's epoch.
@@ -381,6 +428,47 @@ mod tests {
     fn rres293_adapter_refuses_without_an_epoch() {
         let mut adapter = adapter(1);
         assert_eq!(adapter.settled(&read_log(1), SpanKind::Point, &SettleEpoch::new(1)), Settled::Unknown("epoch_stale"));
+    }
+
+    #[test]
+    fn a_held_epoch_is_answered_by_a_resumed_adapter_once_and_the_holder_keeps_nothing() {
+        let mut holder = adapter(1);
+        let held = holder.hold();
+        let stamp = held.stamp();
+        // The holder no longer has it.
+        assert_eq!(holder.settled(&read_log(1), SpanKind::Point, &stamp), Settled::Unknown("epoch_stale"));
+        let mut later = RresSettle::resume(TickSource { tick: 5, mapped: true, expected_ranges: 1 }, Span::Unread, held);
+        // A stamp that is not the held one refuses.
+        assert_eq!(later.settled(&read_log(1), SpanKind::Point, &SettleEpoch::new(0)), Settled::Unknown("epoch_stale"));
+    }
+
+    #[test]
+    fn a_resumed_adapter_proves_only_when_its_source_still_owns_the_epoch_and_the_mapping_held() {
+        let resumed = |tick: u64, mapped: bool| {
+            let held = adapter(1).hold();
+            let stamp = held.stamp();
+            (RresSettle::resume(TickSource { tick, mapped, expected_ranges: 1 }, Span::Unread, held), stamp)
+        };
+        let (mut same, stamp) = resumed(5, true);
+        assert_eq!(same.settled(&read_log(1), SpanKind::Point, &stamp), Settled::Proven);
+        // Answered once: the epoch is spent.
+        assert_eq!(same.settled(&read_log(1), SpanKind::Point, &stamp), Settled::Unknown("epoch_stale"));
+        // The source moved on after the epoch (a later tick), or the mapping moved: not proven.
+        let (mut moved, stamp) = resumed(6, true);
+        assert!(matches!(moved.settled(&read_log(1), SpanKind::Point, &stamp), Settled::Unknown(_)));
+        let (mut unmapped, stamp) = resumed(5, false);
+        assert!(matches!(unmapped.settled(&read_log(1), SpanKind::Point, &stamp), Settled::Unknown(_)));
+    }
+
+    #[test]
+    fn a_held_epoch_with_no_source_epoch_or_of_another_kind_refuses_epoch_stale() {
+        let bare = HeldEpoch::bare(SettleEpoch::new(9));
+        let stamp = bare.stamp();
+        let mut none = RresSettle::resume(TickSource { tick: 5, mapped: true, expected_ranges: 1 }, Span::Unread, bare);
+        assert_eq!(none.settled(&read_log(1), SpanKind::Point, &stamp), Settled::Unknown("epoch_stale"));
+        let other = HeldEpoch { stamp: SettleEpoch::new(9), source: Some(Box::new("not a u64")) };
+        let mut kind = RresSettle::resume(TickSource { tick: 5, mapped: true, expected_ranges: 1 }, Span::Unread, other);
+        assert_eq!(kind.settled(&read_log(1), SpanKind::Point, &stamp), Settled::Unknown("epoch_stale"));
     }
 
     #[test]

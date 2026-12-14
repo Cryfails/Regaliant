@@ -171,7 +171,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // stencil aspect; the rest of the write is what the rules below decide. A stencil plane the engine cannot serve is today's mark, as before.
         // (A one-sample partner's stencil plane is the one-sample pass's, below: `stencil_split` names every one-sample plane it meets as a refusal, so it is asked of multisampled partners only.)
         let msaa = if p.samples > 1 {
-            let Ok(part) = super::stencil_msaa::stencil_split(p, spans, caps) else { return None };
+            // A layer covered in part is served in three steps where the aspect's own bytes beside the part are proven the memory's (`stencil_part_ok`).
+            let Ok(part) = super::stencil_msaa::stencil_split_with(p, spans, caps, &|y| self.stencil_part_ok(b, p, y)) else { return None };
             part
         } else {
             None

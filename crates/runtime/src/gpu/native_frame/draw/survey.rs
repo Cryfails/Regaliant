@@ -2559,7 +2559,7 @@ pub(super) fn observe_draw_state(
     let polygon_rule = state_rule("draw.state.polygon");
     let decision = state_predicate::polygon_mode::<true>(mode, false);
     let polygon = decision.value;
-    let separate_faces = ds::faces_differ(regs, mode, t.depth.map(|d| d.format));
+    let separate_faces = ds::faces_differ(regs, mode, t.depth.and_then(|d| d.bias_format()));
     if let Some(visit) = &mut shadow {
         if matches!(polygon, Err(ds::refusal::POLYGON_FACES)) && separate_faces {
             visit.check(polygon_rule, 0, Outcome::Unresolved("face_order_and_stage_writes_required"), None);
@@ -2649,7 +2649,7 @@ pub(super) fn observe_draw_state(
     }
     let dctl = ctx(regs, 0x28800);
     record!("draw.state.depth_bounds", 0, state_predicate::depth_bounds::<true>(dctl, ctx(regs, 0x28020), ctx(regs, 0x28024)));
-    record!("draw.state.depth_bias", 0, state_predicate::depth_bias::<true>(regs, mode, false, t.depth.map(|d| d.format)));
+    record!("draw.state.depth_bias", 0, state_predicate::depth_bias::<true>(regs, mode, false, t.depth.and_then(|d| d.bias_format())));
     let stencil_dctl = (dctl & !8) | (u32::from(targets::tests_can_reject(dctl, t).bounds) << 3);
     record!("draw.state.stencil", 0, state_predicate::stencil::<true>(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test));
     record!("draw.state.sample_mask", 0, state_predicate::sample_mask::<true>(ctx(regs, 0x28c38), ctx(regs, 0x28c3c), t.raster.samples));
@@ -2658,7 +2658,7 @@ pub(super) fn observe_draw_state(
     use super::super::pastate as pa;
     // The state the sealed predicates see after the second pass's rules (`pastate`, covpa2v), as the draw path hands it (`state_of_faces_inner`).
     let area = t.area().unwrap_or((0, 0));
-    let range_free = t.depth.is_none_or(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
+    let range_free = t.depth.is_none_or(|d| !d.has_depth || matches!(d.guest, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
     let fixed_point = !range_free;
     let clip = pa::clip_normal(ctx(regs, 0x28810), polygon.is_none_or(|p| p == vk::PolygonMode::FILL));
     let view = |n| {

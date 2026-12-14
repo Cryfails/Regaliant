@@ -50,8 +50,7 @@ use std::sync::Arc;
 /// unit is `units::place_of` (the one geometry rule of the mechanism: prtb2make's), not a second one here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageGeom {
-    /// The size of each level: texels, and elements (texels, or 4x4 compressed blocks, which `imageGranularity` counts in). The engine fills it from
-    /// the image's own extent (`bindcheck::levels_of_image`), never the guest layout.
+    /// The size of each level, derived from the image's own extent (`bindcheck::levels_of_image`), never the guest layout.
     pub levels: Vec<LevelGeom>,
     pub mip_levels: u32,
     pub array_layers: u32,
@@ -62,7 +61,7 @@ pub struct ImageGeom {
     pub block_bytes: u64,
     /// The memory type of the pool the pages come from (`pool::pick_memory_type` over the image's `memoryTypeBits`).
     pub memory_type: u32,
-    /// The layout's elements are 4x4 texel blocks (a block-compressed format): `imageGranularity` is then in those.
+    /// The layout's elements are 4x4 texel blocks (a block-compressed format).
     pub compressed: bool,
     /// The layout's 64 KiB tiles are the device's blocks (`units::block_mode`): a block unit exists.
     pub block_mode: bool,
@@ -101,15 +100,15 @@ impl ImageGeom {
         if self.block_bytes == 0 {
             return bad;
         }
-        // The entry the part belongs to: its requirements, and whether its elements are 4x4 blocks.
-        let (fs, compressed) = match part {
-            Part::Unit(_) | Part::Tail(_) => (&self.fs, self.compressed),
+        // Each aspect retains the texel dimensions reported by its own entry.
+        let fs = match part {
+            Part::Unit(_) | Part::Tail(_) => &self.fs,
             Part::Stencil(_) | Part::StencilTail(_) => match &self.extra.stencil {
-                Some(s) => (&s.fs, false),
+                Some(s) => &s.fs,
                 None => return bad,
             },
             Part::Meta(_) => match &self.extra.meta {
-                Some(m) => (m, false),
+                Some(m) => m,
                 None => return bad,
             },
         };
@@ -123,9 +122,7 @@ impl ImageGeom {
                 if layer >= self.array_layers || level >= self.mip_levels || level >= fs.first_tail_lod {
                     return bad;
                 }
-                // The block's size in texels: `imageGranularity` counts elements (x and y are 4x4 blocks of a compressed layout, z is slices).
-                let tex = if compressed { 4 } else { 1 };
-                let (bw, bh, bd) = (g[0].saturating_mul(tex), g[1].saturating_mul(tex), g[2]);
+                let [bw, bh, bd] = g;
                 let mut regions = Vec::new();
                 // z, then y, then x: for a 2D image (`extent[2]` 1, `imageGranularity.depth` 1) one z step, the order it always had.
                 let mut z = 0;
@@ -235,6 +232,11 @@ impl<S: BindSink> Binder<S> {
     /// The parts of `image` that hold pages now.
     pub fn resident(&self, image: vk::Image) -> Vec<Part> {
         self.images.get(&image.as_raw()).map_or_else(Vec::new, |i| i.resident.keys().copied().collect())
+    }
+
+    /// Part `part` of `image` holds pages now: its bind is queued (later work on the image waits its bind value). False for an image not registered.
+    pub fn holds(&self, image: vk::Image, part: Part) -> bool {
+        self.images.get(&image.as_raw()).is_some_and(|i| i.resident.contains_key(&part))
     }
 
     pub fn pools(&self) -> &Pools {
@@ -544,6 +546,74 @@ mod tests {
         assert_eq!(regions.iter().map(|r| r.1[0]).collect::<Vec<_>>(), vec![256, 44, 256, 44], "offset + extent reaches the edge of the level");
         let Shape::Blocks { regions, .. } = small.shape(unit(0, 1, None)).unwrap() else { panic!() };
         assert_eq!(regions, vec![([0, 0, 0], [150, 150, 1])]);
+    }
+
+    #[test]
+    fn sparse_bc_reported_texel_granularity_binds_all_pages_before_the_mip_tail() {
+        use crate::gpu::native_frame::detile::{NativeLayout, SurfaceDesc};
+        use std::collections::BTreeSet;
+
+        let extent = [2048, 2048, 1];
+        let fs = FormatSparse {
+            granularity: [512, 256, 1], flags: vk::SparseImageFormatFlags::empty(),
+            first_tail_lod: 3, tail_offset: 0x2a_0000, tail_size: PAGE, tail_stride: 0x2a_b400,
+        };
+        let layout = NativeLayout::for_game(&SurfaceDesc {
+            sw_mode: 9, format: 170, width: extent[0], height: extent[1], levels: 12, slices: 1, linear_pitch: None,
+        }).unwrap();
+        assert!(units::block_mode(&layout, &fs));
+        let g = ImageGeom {
+            levels: bindcheck::levels_of_image(extent, 12, true), mip_levels: 12, array_layers: 1, fs,
+            compressed: true, block_mode: true,
+            vk: VkFacts { extent, flags: 3, size: 0x2b_0000, memory_type_bits: 3, ..geom(false).vk },
+            ..geom(false)
+        };
+        for block_mode in [true, false] {
+            let units = units::units_of_with(&layout, 0, 1, 12, &[], &fs, block_mode).unwrap();
+            let place = |part| units::place_of(part, &fs, &g.levels, PAGE, true, block_mode);
+            let parts = super::super::make::initial_parts(&units, &place);
+            assert_eq!(parts.len(), if block_mode { 43 } else { 4 });
+            assert_eq!(parts.iter().map(|&(part, _)| place(part).unwrap().bytes()).sum::<u64>(), 43 * PAGE);
+            let rec = Rec::new(1);
+            let mut binder = Binder::new(&rec);
+            binder.register(image(), ImageGeom { block_mode, ..g.clone() });
+            assert_eq!(binder.set_residency(image(), &parts), Ok(1));
+            let ops = rec.ops.borrow();
+            assert_eq!(ops.len(), 1);
+            let op = &ops[0];
+            let mut pages = BTreeSet::new();
+            for (level, expected) in [(0, 32), (1, 8), (2, 2)] {
+                let mut offsets = BTreeSet::new();
+                for block in op.blocks.iter().filter(|b| b.level == level) {
+                    assert_eq!((block.aspect, block.layer, block.extent), (ASPECT, 0, fs.granularity));
+                    assert!(offsets.insert(block.offset));
+                    let mem = block.memory.unwrap();
+                    assert_eq!(mem.offset % PAGE, 0);
+                    assert!(pages.insert((mem.chunk, mem.offset)));
+                }
+                assert_eq!(offsets.len(), expected);
+            }
+            assert_eq!(op.blocks.len(), 42);
+            assert_eq!(op.opaque.len(), 1);
+            assert_eq!((op.opaque[0].resource_offset, op.opaque[0].size), (0x2a_0000, PAGE));
+            let mem = op.opaque[0].memory.unwrap();
+            assert!(pages.insert((mem.chunk, mem.offset)));
+            assert_eq!(pages, (0..43).map(|i| (0, i * PAGE)).collect());
+        }
+
+        // The oversized bind from the retained batch needs sixteen pages, not one.
+        let old = BlockBind { aspect: ASPECT, level: 0, layer: 0, offset: [0; 3], extent: [2048, 1024, 1], memory: Some(ChunkRef { chunk: 0, offset: 0 }) };
+        let one_page = |_| Some(bindcheck::ChunkFacts { size: PAGE, memory_type: 1 });
+        assert_eq!(bindcheck::check_block(&g, &old, &one_page), Err(name::PRT_BIND_MEMORY_RANGE));
+
+        // A non-aligned compressed mip clips the edge in texels and still uses a full page.
+        let odd = [2051, 1031, 1];
+        let edge = ImageGeom { levels: bindcheck::levels_of_image(odd, 12, true), vk: VkFacts { extent: odd, ..g.vk }, ..g.clone() };
+        let expected = [([1024, 512, 0], [1, 3, 1])];
+        let Shape::Blocks { regions, .. } = edge.shape(unit(0, 1, Some((2, 2)))).unwrap() else { panic!() };
+        assert_eq!(regions, expected);
+        let block = BlockBind { level: 1, offset: expected[0].0, extent: expected[0].1, ..old };
+        assert_eq!(bindcheck::check_block(&edge, &block, &one_page), Ok(()));
     }
 
     #[test]

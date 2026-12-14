@@ -98,6 +98,13 @@ impl ImageStore for Device {
     fn depth_compare_format(&mut self, format: vk::Format) -> bool {
         self.depth_formats.contains(&format)
     }
+    fn compare_snapshot(&mut self, _io: &mut Io<'_>, _words: &[u32; 8], source: Surface) -> Result<Option<Surface>, &'static str> {
+        let depth = vk::ImageAspectFlags::DEPTH;
+        Ok(self.depth_formats.contains(&vk::Format::D16_UNORM).then_some(Surface {
+            format: vk::Format::D16_UNORM, aspect: depth, image_aspect: depth,
+            image: vk::Image::from_raw(3), view: vk::ImageView::from_raw(4), ..source
+        }))
+    }
     fn written(&self, _base: u64) -> Option<Surface> {
         None
     }
@@ -220,11 +227,63 @@ fn tsharp(ty: u32, x: u32) -> [u32; 8] {
 }
 
 fn image(res: usize, t: [u32; 8], s: Surface, written: bool) -> Bound {
-    Bound::Image { res, binding: 1, surface: s, written, words: t }
+    Bound::Image { runtime_word: None, res, binding: 1, surface: s, written, words: t }
 }
 
 fn name_of(r: Result<(), Why>) -> Option<&'static str> {
     r.err().map(|w| w.verdict)
+}
+
+#[test]
+fn compare_snapshot_only_replaces_an_unsupported_direct_compare_view() {
+    use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder, OneRun};
+    let arena = OneRun { base: 0, bytes: vec![], save_holes: vec![] };
+    let mut rec = NoteRecorder::default();
+    let mut holes = HoleList::default();
+    let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+    let pairs = [(0, 2)];
+    let slots = slots(vec![row(2, 5, Some(SLOT))]);
+    let mut dev = Device { depth_formats: vec![vk::Format::D16_UNORM], ..Default::default() };
+    let color = surface(vk::Format::R16_UNORM, vk::ImageAspectFlags::COLOR);
+    let t = [0x40, 0xc0700000, 0x0005c00b, 0x90900204, 0, 0x00700000, 0, 0];
+    let mut bound = [image(0, t, color, false), image(1, t, color, false)];
+    assert_eq!(name_of(check_views(&pairs, &slots, &bound, &mut dev)), Some(dref::COMPARE_ON_COLOR_FORMAT));
+    let private = prepare_snapshots(&pairs, &slots, &mut bound, &mut dev, &mut io, None).ok().unwrap();
+    assert_eq!(private, [vk::ImageView::from_raw(4)]);
+    assert_eq!(name_of(check_views(&pairs, &slots, &bound, &mut dev)), None);
+    assert!(matches!(&bound[1], Bound::Image { surface, .. } if *surface == color));
+    dev.depth_formats.push(vk::Format::R16_UNORM);
+    bound[0] = image(0, t, color, false);
+    assert!(prepare_snapshots(&pairs, &slots, &mut bound, &mut dev, &mut io, None).ok().unwrap().is_empty());
+}
+
+#[test]
+fn compare_snapshot_refuses_writers_of_the_same_range_and_keeps_adjacent_buffers() {
+    let resource = GuestRange { base: 4096, len: 256 };
+    let binding = |base, written| Bound::Buffer {
+        res: 2, binding: 3, placed: Placed { buf: None, range: GuestRange { base, len: 16 }, offset: 0, vk_range: 16, bias: 0 },
+        stride: 0, limit: 0, count: 0, back: 0, written, texel: None,
+    };
+    let dev = Device::default();
+    assert_eq!(snapshot_conflict(&[binding(4351, true)], &dev, resource),
+        Some((2, "buffer", Ok(GuestRange { base: 4351, len: 16 }))));
+    assert_eq!(snapshot_conflict(&[binding(4352, true), binding(4096, false)], &dev, resource), None);
+    let writer = image(8, [0; 8], surface(vk::Format::R16_UNORM, vk::ImageAspectFlags::COLOR), true);
+    assert!(matches!(snapshot_conflict(&[writer], &dev, resource), Some((8, "image", Err(_)))));
+}
+
+#[test]
+fn compare_snapshot_reason_is_local_to_one_attempt_and_keeps_the_first_failure() {
+    snapshot_blocked(|| panic!("inactive trace must not format"));
+    let (result, reason) = with_snapshot_reason(|| {
+        snapshot_blocked(|| "coverage".to_owned());
+        snapshot_blocked(|| panic!("first cause wins"));
+        None::<Surface>
+    });
+    assert!(result.is_none());
+    assert_eq!(reason, "coverage");
+    assert_eq!(with_snapshot_reason(|| 7), (7, String::new()));
+    snapshot_blocked(|| panic!("trace leaked after the call"));
 }
 
 #[test]
@@ -347,7 +406,7 @@ fn a_dispatch_gives_the_bind_row_of_a_paired_sampler_a_perf_mod_and_reads_force_
     plan.inst_res.insert(0, (0, Some(5)));
     plan.inst_res.insert(2, (1, Some(5)));
     plan.inst_res.insert(4, (2, Some(5)));
-    let image = |res: usize, t: [u32; 8]| Bound::Image { res, binding: 0, surface: bare_surface(), written: false, words: t };
+    let image = |res: usize, t: [u32; 8]| Bound::Image { runtime_word: None, res, binding: 0, surface: bare_surface(), written: false, words: t };
     let table = |res: usize, ts: &[[u32; 8]]| Bound::Table {
         res, binding: 0, spec: ResSpec::Buffer { format: 0, dst_sel: 0 },
         entries: ts.iter().enumerate().map(|(k, t)| (k as u32, *t, bare_surface())).collect(), failed: Vec::new(), len: ts.len() as u32, classed: None,
@@ -422,7 +481,7 @@ fn a_dispatch_proves_non_volume_views_and_the_perf_mod_of_the_images_a_sampler_s
     plan.inst_res.insert(0, (0, Some(5)));
     plan.inst_res.insert(2, (1, Some(5)));
     plan.inst_res.insert(4, (2, Some(6)));
-    let image = |res: usize, t: [u32; 8]| Bound::Image { res, binding: 0, surface: bare_surface(), written: false, words: t };
+    let image = |res: usize, t: [u32; 8]| Bound::Image { runtime_word: None, res, binding: 0, surface: bare_surface(), written: false, words: t };
     let table = |res: usize, ts: &[[u32; 8]]| Bound::Table {
         res,
         binding: 0,
@@ -462,4 +521,28 @@ fn a_dispatch_proves_non_volume_views_and_the_perf_mod_of_the_images_a_sampler_s
     assert_eq!(sampler_uses(&tplan, &tmimg, &[], &[table(0, &[])], 5, sec, |_| false), SampleUses::default());
     // An image whose instructions name no dimension proves nothing.
     assert!(!sampler_uses(&tplan, &BTreeMap::new(), &[], &[image(0, t_of(9, 7))], 5, plain, |_| false).non_volume);
+}
+
+#[test]
+fn compare_probe_identifies_the_refused_table_entry_even_when_views_share_a_base() {
+    let slots = slots(vec![row(2, 5, Some(SLOT))]);
+    let pairs = [(0, 2)];
+    let depth = surface(vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH);
+    let color = surface(vk::Format::R32_SFLOAT, vk::ImageAspectFlags::COLOR);
+    let words = tsharp(9, 4);
+    let mut device = Device { depth_formats: vec![depth.format], ..Default::default() };
+    let bound = [
+        image(1, words, color, false),
+        Bound::Table { res: 0, binding: 3, spec: ResSpec::Buffer { format: 0, dst_sel: 0 },
+            entries: vec![(1, words, depth), (7, words, color)], failed: vec![], len: 8, classed: None },
+    ];
+    let why = check_views(&pairs, &slots, &bound, &mut device).unwrap_err();
+    let row = color_detail(&why, &pairs, &slots, &bound, &mut device).unwrap();
+    assert!(row.contains("img=0 smp=2 entry=Some(7) view=R32_SFLOAT"), "{row}");
+    assert_eq!(name_of(check_views(&pairs, &slots, &bound, &mut device)), Some(dref::COMPARE_ON_COLOR_FORMAT));
+    let plain = [image(0, words, color, false)];
+    assert!(color_detail(&why, &pairs, &slots, &plain, &mut device).unwrap().contains("entry=None"));
+    device.depth_formats.push(color.format);
+    assert!(check_views(&pairs, &slots, &bound, &mut device).is_ok());
+    assert!(color_detail(&why, &pairs, &slots, &bound, &mut device).is_none());
 }

@@ -14,6 +14,7 @@ use crate::hle::{Registry, cstr};
 use crate::{reg, sysv};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 const MAX_NAME: u32 = 127;
@@ -49,18 +50,22 @@ fn observe_resource_registration(op: u64, handle: u32, sequence: u64, owner: u32
     }
 }
 
-static EQ_EVENTS: Mutex<Vec<(u64, i32, u64)>> = Mutex::new(Vec::new());
+use crate::hle::kernel::equeue::{self, EVFILT_GRAPHICS, Equeue};
+
+static EQ_EVENTS: Mutex<Vec<(u64, i32, Arc<Equeue>)>> = Mutex::new(Vec::new());
 const ERR_EINVAL: i32 = 0x8002_0016u32 as i32;
 const ERR_EBADF: i32 = 0x8002_0009u32 as i32;
 
 /// Called by the command processor for RELEASE_MEM interrupts.
 pub fn raise_eop(ctx: u32) {
-    let list = EQ_EVENTS.lock().clone();
-    for (eq, id, _) in list {
-        if let Some(q) = unsafe { crate::hle::kernel::equeue::from_handle(eq) } {
-            q.trigger(id as u64, crate::hle::kernel::equeue::EVFILT_GRAPHICS, Some(ctx as u64), None);
-        }
+    // The graphics filter and its registration change under this same lock.
+    for (_, id, queue) in EQ_EVENTS.lock().iter() {
+        queue.trigger(*id as u64, EVFILT_GRAPHICS, Some(ctx as u64), None);
     }
+}
+
+pub(crate) fn forget_eq(handle: u64) {
+    EQ_EVENTS.lock().retain(|(eq, _, _)| *eq != handle);
 }
 
 /// Name of the registered resource containing `addr`, if any (diagnostics).
@@ -245,8 +250,11 @@ sysv! {
     // ---- submission. Packet = {u32* addr, u32 size in dwords, u8 flags}.
     fn sceAgcDriverSubmitDcb(packet: *const u64) -> i32 {
         if packet.is_null() {
-            obs::lower::empty_submit(crate::gpu::GFX, obs::code::submit::DCB, obs::code::disposition::REJECTED);
-            crate::gpu::native_pass::clip::stamp::submit_failed();
+            // (A native frame notes no refusal to the old core's observation or clip stamp; the title still gets the error.)
+            if crate::hle::libs::agc::old_core_active() {
+                obs::lower::empty_submit(crate::gpu::GFX, obs::code::submit::DCB, obs::code::disposition::REJECTED);
+                crate::gpu::native_pass::clip::stamp::submit_failed();
+            }
             return ERR_EINVAL;
         }
         let addr = *packet;
@@ -259,7 +267,9 @@ sysv! {
     }
     fn sceAgcDriverSubmitAcb(queue: u32, packet: *const u64) -> i32 {
         if packet.is_null() {
-            obs::lower::empty_submit(queue, obs::code::submit::ACB, obs::code::disposition::REJECTED);
+            if crate::hle::libs::agc::old_core_active() {
+                obs::lower::empty_submit(queue, obs::code::submit::ACB, obs::code::disposition::REJECTED);
+            }
             return ERR_EINVAL;
         }
         let addr = *packet;
@@ -273,18 +283,20 @@ sysv! {
 
     // ---- GPU events
     fn sceAgcDriverAddEqEvent(eq: u64, id: i32, udata: u64) -> i32 {
-        let Some(q) = crate::hle::kernel::equeue::from_handle(eq) else { return ERR_EBADF };
-        q.add(id as u64, crate::hle::kernel::equeue::EVFILT_GRAPHICS, crate::hle::kernel::equeue::EV_CLEAR, udata);
         let mut g = EQ_EVENTS.lock();
+        let Some(q) = equeue::from_handle(eq) else { return ERR_EBADF };
+        if !q.add(id as u64, EVFILT_GRAPHICS, equeue::EV_CLEAR, udata) { return ERR_EBADF; }
         g.retain(|(e, i, _)| !(*e == eq && *i == id));
-        g.push((eq, id, udata));
+        g.push((eq, id, Arc::clone(&q)));
+        drop(g);
         crate::info!("sceAgcDriverAddEqEvent(equeue '{}', id {id:#x})", q.name);
         0
     }
     fn sceAgcDriverDeleteEqEvent(eq: u64, id: i32) -> i32 {
-        let Some(q) = crate::hle::kernel::equeue::from_handle(eq) else { return ERR_EBADF };
-        q.remove(id as u64, crate::hle::kernel::equeue::EVFILT_GRAPHICS);
-        EQ_EVENTS.lock().retain(|(e, i, _)| !(*e == eq && *i == id));
+        let mut g = EQ_EVENTS.lock();
+        let Some(q) = equeue::from_handle(eq) else { return ERR_EBADF };
+        q.remove(id as u64, EVFILT_GRAPHICS);
+        g.retain(|(e, i, _)| !(*e == eq && *i == id));
         0
     }
     /// Kevent {u64 ident, i16 filter, u16 flags, u32 fflags, u64 data, u64 udata}.
@@ -303,6 +315,9 @@ sysv! {
     fn sceAgcDriverRegisterWorkloadStream(id: u32, stream: u64) -> i32 { 0 }
     fn sceAgcDriverUnregisterWorkloadStream(id: u32) -> i32 { 0 }
 }
+
+#[cfg(test)]
+mod native_wall_tests;
 
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceAgcDriver", [

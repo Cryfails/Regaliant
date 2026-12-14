@@ -1303,6 +1303,23 @@ fn address_mode(value: u32, mirror_once: bool) -> Option<Addr> {
     }
 }
 
+/// Recover the first failing axis after the production decode returned ADDR_MODE.
+pub(in crate::gpu) fn refused_address_axis(
+    reason: &str,
+    word0: u32,
+    mirror_once: bool,
+) -> Option<(&'static str, u32)> {
+    if reason != ADDR_MODE {
+        return None;
+    }
+    [(0, "clamp_x"), (3, "clamp_y"), (6, "clamp_z")]
+        .into_iter()
+        .find_map(|(shift, axis)| {
+            let mode = field(word0, shift, 3);
+            address_mode(mode, mirror_once).is_none().then_some((axis, mode))
+        })
+}
+
 fn border_mode(value: u32) -> Option<Border> {
     match value {
         0 => Some(Border::TransparentBlack),
@@ -1997,6 +2014,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rres_sampler_refused_address_axis_matches_the_failed_decode() {
+        let no_feature = SamplerCaps { mirror_once: false, ..CAPS };
+        for (word0, caps, axis, mode) in [
+            (4 | (5 << 3) | (7 << 6), CAPS, "clamp_x", 4),
+            (2 | (5 << 3) | (7 << 6), CAPS, "clamp_y", 5),
+            (2 | (3 << 3) | (7 << 6), CAPS, "clamp_z", 7),
+            (2 | (3 << 3) | (7 << 6), no_feature, "clamp_y", 3),
+        ] {
+            let refusal = decode(with(plain(), 0, word0), false, caps).unwrap_err();
+            assert_eq!(refusal.field, axis);
+            assert_eq!(refused_address_axis(refusal.name, word0, caps.mirror_once), Some((axis, mode)));
+        }
+
+        let word0 = 4 | (1 << 28);
+        let refusal = decode(with(plain(), 0, word0), false, CAPS).unwrap_err();
+        assert_eq!(refusal.field, "disable_cube_wrap");
+        assert_eq!(refused_address_axis(refusal.name, word0, CAPS.mirror_once), None);
+        assert_eq!(refused_address_axis(ADDR_MODE, 2 | (3 << 3) | (6 << 6), CAPS.mirror_once), None);
     }
 
     #[test]

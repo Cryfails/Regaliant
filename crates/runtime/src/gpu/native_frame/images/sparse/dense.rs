@@ -163,7 +163,7 @@ pub struct Dense {
     pub hi: u64,
     /// The view interval of the upload, kept so a refill reads what the creation read.
     pub view: Option<ViewFill>,
-    /// The levels the upload covered (a volume has one).
+    /// The mip levels the upload covered.
     pub mips: Range<usize>,
     /// The non-resident spans of the whole image the layers match now: sorted, disjoint.
     pub spans: Vec<(u64, u64)>,
@@ -277,22 +277,18 @@ pub struct ZeroPlan {
     pub bytes: u64,
 }
 
-/// The zero copies of `layers` over the levels `mips` of an image of `layout`. A volume (`layout.thick`) is one layer and one region, mip 0 with
-/// all its slices, as the upload makes it. The bytes of a region are the rows the upload stages: `width x height` elements of the layout.
+/// A volume is one array layer with one region per requested mip, including all of that mip's logical slices.
+/// The copy extent is in texels. The zero buffer stores tightly packed elements (blocks for a compressed 2D image).
 pub fn zero_plan(layout: &NativeLayout, mips: &Range<usize>, layers: &[u32]) -> ZeroPlan {
     let mut plan = ZeroPlan::default();
     let elem = 1u64 << layout.elem_log2;
+    let mips = mips.start..mips.end.min(layout.mips.len());
     for &layer in layers {
-        if let Some(thick) = &layout.thick {
-            let m = &layout.mips[0];
-            plan.regions.push(Region { mip: 0, layer, buffer_offset: 0, width: m.texel_w, height: m.texel_h, depth: thick.depth });
-            plan.bytes = plan.bytes.max(u64::from(m.texel_w) * u64::from(m.texel_h) * u64::from(thick.depth) * elem);
-            continue;
-        }
-        for mip in mips.clone().filter(|m| *m < layout.mips.len()) {
+        for mip in mips.clone() {
             let m = &layout.mips[mip];
-            plan.regions.push(Region { mip: mip as u32, layer, buffer_offset: 0, width: m.texel_w, height: m.texel_h, depth: 1 });
-            plan.bytes = plan.bytes.max(u64::from(m.width) * u64::from(m.height) * elem);
+            let depth = layout.thick.as_ref().map_or(1, |thick| thick.mip_depth[mip]);
+            plan.regions.push(Region { mip: mip as u32, layer, buffer_offset: 0, width: m.texel_w, height: m.texel_h, depth });
+            plan.bytes = plan.bytes.max(u64::from(m.width) * u64::from(m.height) * u64::from(depth) * elem);
         }
     }
     plan
@@ -902,7 +898,7 @@ pub(crate) mod fiximgk_witnesses {
         assert_eq!(take_dense_plane(&mut Evaluation::<Off>::off(), &entry, &dense, dense.base, &layout, vk::ImageAspectFlags::COLOR), Ok(()));
 
         let depth = depth_layout::PlaneLayout::from_native(dense.base, desc, &layout, 1);
-        entry.depth_layout = Some(DepthLayout { depth, stencil: None });
+        entry.depth_layout = Some(DepthLayout { depth: Some(depth), stencil: None, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact });
         let end = dense.range().base + dense.range().len;
         for (start, stop, expected) in [(lo - 4096, lo, false), (lo - 4096, lo + 1, true), (lo + 1, hi, true), (end, end + 4096, false)] {
             let events = [MapEvent { map_gen: 3, start, end: stop }];

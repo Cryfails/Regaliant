@@ -12,20 +12,28 @@
 //! 1. `SlotPass::check` (pass inventory forms, inherited state) gives a `CheckedPass`.
 //! 2. `SlotDraw::from_words(&checked, &words)` gives the draw, or a `Refused`.
 //! 3. `SlotDraw::lookup(&store)` gives the `Stored` pair, or `slot_pair_unstored`.
-//! 4. `SlotDraw::bind(..)` (at the bind) evaluates the guest words, keeps them and what it read (`PartWords`) and checks
-//!    the shape: no resolver, no handle. It gives a `SlotBound`.
-//! 5. `close_draws(..)` (at the close, after the dp record and the backing recheck, before the SGPR upload) settles every
-//!    draw's kept reads (`slot_words_unsettled`), then resolves each draw's index and resources through a `SlotResolver`
-//!    into a `SlotRun`, patching the info words into the part's block. The store handle is looked up again there.
+//! 4. `SlotEpoch::open(source)` (once per pass, before the first draw's bind and so before the pass's first source read)
+//!    takes the settle source's epoch. `SlotDraw::bind_ordered(..)` (at the bind) evaluates the guest words, keeps them
+//!    and what it read (`PartWords`) and checks the shape: no resolver, no handle. It gives a `SlotBound` stamped with
+//!    that epoch. (`SlotDraw::bind` is the unstamped form: its draws are refused by `close_draws_ordered`.)
+//! 5. `close_draws_ordered(..)` (at the close, after the dp record and the backing recheck, before the SGPR upload) checks
+//!    every draw was bound under the epoch, refuses a kept read inside the pass's write set, asks the source once for
+//!    every draw's kept reads against the epoch (`slot_words_unsettled`, the source's cause in the field), rereads them,
+//!    then resolves each draw's index and resources through a `SlotResolver` into a `SlotRun`, patching the info words
+//!    into the part's block. The store handle is looked up again there. Nothing waits: a pending writer, the reader's
+//!    own queue's included, is a refusal. `close_draws` is the older form, whose epoch comes after the reads (a lost
+//!    epoch: events between the bind and the close are not seen); it is kept for fixtures.
 //! 6. `SlotRun::push` adds the run to the part's `PartRecorder` after its `start`; `append` records one draw.
 //!
 //! Nothing here runs unless `native_pass::boot_request().prepare` is set (`armed`): `from_words`, `check` and the
 //! recorder entry points return `slot_off` first, before reading a field, a guest word or the store.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ash::vk;
 use rdna::translate::ResSpec;
 
-use super::bindings::{Cx, Descriptor, Descriptors, GuestWords, INFO_DWORDS, PartWords, StageEval, Tally, UserWords, evaluate_stage};
+use super::bindings::{Cx, Descriptor, Descriptors, GuestWords, INFO_DWORDS, PartWords, ReadLog, StageEval, Tally, UserWords, evaluate_stage};
 use super::counts::C2Price;
 use super::derive::Index;
 use super::device::{Capabilities, Device};
@@ -35,9 +43,11 @@ use super::plan::{Kind, Lowered, LoweredResource, LoweredStage, SgprIface, Src, 
 use super::record::{Class, Field, VertexStream, Version};
 use super::ring::{self, RING_BYTES};
 use super::store::{Binding, PreparedObjects};
-use super::store_client::{self, SealedPair, SettleSource, Settled, SpanKind};
+use super::store_client::{self, SealedPair, SettleEpoch, SettleSource, Settled, SpanKind};
 use super::walk::{IndexBinding, PartRecorder, PreparedRun};
 use crate::gpu::desc::Tsharp;
+use crate::gpu::forward::PacketWord;
+use crate::mem::GuestCopyError;
 use crate::gpu::native_pass::rres_slot::IndexArgs;
 use super::super::{readers::PacketHeader, tables};
 
@@ -770,6 +780,36 @@ fn pack(packed: &mut Vec<u32>, stage: &LoweredStage, words: &[u32], ubo_align: u
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::gpu::native_pass) struct SlotBound {
     stages: [Option<(u32, usize)>; 2],
+    /// The serial of the `SlotEpoch` the draw was bound under (`bind_ordered`); 0 for the unstamped `bind`.
+    order: u64,
+}
+
+static EPOCH_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+/// A pass's settle epoch, taken from the source before the pass's first source read: every `bind_ordered` of the pass
+/// borrows it, so no bind read can precede it. The close consumes it and asks the source once for all the draws' reads;
+/// any event the source's history saw after the epoch refuses them. It is `!Send` (`SettleEpoch`), and only the source
+/// that gave it can answer for it: another source, or the same one after a newer epoch, refuses as stale.
+pub(in crate::gpu::native_pass) struct SlotEpoch {
+    epoch: SettleEpoch,
+    serial: u64,
+    binds: usize,
+}
+
+impl SlotEpoch {
+    /// `slot_off` when the native pass is not armed: the source is not asked.
+    #[allow(dead_code)]
+    pub(in crate::gpu::native_pass) fn open(source: &mut dyn SettleSource) -> Check<Self> { Self::open_armed(armed(), source) }
+
+    /// `open` with the pass's armed flag given (the build's own, which has already refused an unarmed pass by name).
+    pub(in crate::gpu::native_pass) fn open_armed(armed: bool, source: &mut dyn SettleSource) -> Check<Self> {
+        if !armed { return Err(Refused::new(SlotRefusal::Off, "")); }
+        let serial = EPOCH_SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(Self { epoch: source.settle_epoch(), serial, binds: 0 })
+    }
+
+    /// The draws bound under this epoch so far.
+    pub(in crate::gpu::native_pass) fn binds(&self) -> usize { self.binds }
 }
 
 impl SlotBound {
@@ -794,6 +834,17 @@ impl SlotDraw {
             packed.truncate(before);
         }
         result
+    }
+
+    /// `bind`, under the pass's epoch (`SlotEpoch::open`, taken before this call's first read): the bound draw is stamped
+    /// with it and the epoch counts it. The close (`close_draws_ordered`) takes only draws stamped by its own epoch.
+    pub(in crate::gpu::native_pass) fn bind_ordered(
+        &self, stored: &Stored, mem: &mut dyn GuestWords, words: &mut PartWords, packed: &mut Vec<u32>, epoch: &mut SlotEpoch,
+    ) -> Check<SlotBound> {
+        let mut bound = self.bind(stored, mem, words, packed)?;
+        bound.order = epoch.serial;
+        epoch.binds += 1;
+        Ok(bound)
     }
 
     /// The stage's SH user words at its root slot and the next are the root table address the draw was lowered with
@@ -953,6 +1004,10 @@ impl SlotDraw {
 /// re-read cannot see them: a read that overlaps one would be proven on the bytes from before the pass's writes.
 /// Overlap is `slot_words_pass_written`; a write set that is not proven (`Err`) is `slot_write_set_unproven`. One check
 /// covers the draws and the fills, because every in-pass guest write lies inside the write set.
+///
+/// The epoch is taken here, after the bind's reads: the source's history cannot see an event between them and this call
+/// (the lost epoch). The production close is `close_draws_ordered`; this form is for fixtures and unstamped binds.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::gpu::native_pass) fn settle_words(
     words: &PartWords, mem: &mut dyn GuestWords, source: &mut dyn SettleSource, written: Result<&[(u64, u64)], &'static str>,
 ) -> Check<()> {
@@ -996,11 +1051,19 @@ pub(in crate::gpu::native_pass) struct CloseDraw<'a> {
 /// patched in. Gives the runs in draw order, the T#s the draws sample and each draw's sealed pair as this close's lookup
 /// found it (`Stored::sealed`: the pair the run is recorded under, which the key map compares with the bind's).
 /// `written` is the pass's write set, which no kept read may overlap (`settle_words`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::gpu::native_pass) fn close_draws(
     draws: &[CloseDraw<'_>], store: &(impl SlotStore + ?Sized), resolver: &mut dyn SlotResolver,
     settle: &mut dyn SettleSource, mem: &mut dyn GuestWords, packed: &mut [u32], written: Result<&[(u64, u64)], &'static str>,
 ) -> Check<(Vec<SlotRun>, Vec<Tsharp>, Vec<SealedPair>)> {
     for draw in draws { settle_words(draw.words, mem, settle, written)?; }
+    resolve_all(draws, store, resolver, packed)
+}
+
+/// Every draw looked up again and resolved, in packet order (the part of the close after the settle).
+fn resolve_all(
+    draws: &[CloseDraw<'_>], store: &(impl SlotStore + ?Sized), resolver: &mut dyn SlotResolver, packed: &mut [u32],
+) -> Check<(Vec<SlotRun>, Vec<Tsharp>, Vec<SealedPair>)> {
     let mut runs = Vec::with_capacity(draws.len());
     let mut sampled = Vec::new();
     let mut pairs = Vec::with_capacity(draws.len());
@@ -1011,6 +1074,86 @@ pub(in crate::gpu::native_pass) fn close_draws(
         pairs.push(stored.sealed);
     }
     Ok((runs, sampled, pairs))
+}
+
+/// One kept read handed back through a `Cx`, to copy it into the pass's merged log. Nothing is read from the guest.
+struct Kept<'a>(&'a [u8]);
+
+impl GuestWords for Kept<'_> {
+    fn copy(&mut self, _address: u64, out: &mut [u8]) -> Result<(), GuestCopyError> {
+        if out.len() != self.0.len() { return Err(GuestCopyError::Fault); }
+        out.copy_from_slice(self.0);
+        Ok(())
+    }
+
+    fn forwarded(&mut self, _address: u64, _guest: u32) -> PacketWord { PacketWord::Unknown }
+}
+
+/// Every kept read of every draw in one log, in draw order, bytes as each bind saw them. None: a read the log cannot hold.
+fn merged_reads(draws: &[CloseDraw<'_>]) -> Option<ReadLog> {
+    let mut log = ReadLog::default();
+    let mut tally = Tally::default();
+    for draw in draws {
+        for (address, bytes) in draw.words.reads.ranges() {
+            let mut copy = [0u8; 64];
+            let copy = copy.get_mut(..bytes.len())?;
+            Cx { mem: &mut Kept(bytes), log: &mut log, tally: &mut tally }.copy(address, copy, true).ok()?;
+        }
+    }
+    Some(log)
+}
+
+/// The settle step of a whole pass under its epoch. In order: the epoch covers exactly these draws, each bound under it
+/// (`slot_words_unsettled`, field `bind.epoch`: a count or stamp that differs, or a draw with no stage block); no kept read
+/// lies in the pass's write set (`slot_words_pass_written`; an unproven write set, `slot_write_set_unproven`); the source
+/// is asked once for all the draws' reads against the epoch taken before the first of them (anything else than `Proven` is
+/// `slot_words_unsettled` with the source's cause as the field); every range is read again and must hold the bytes the
+/// bind saw. The source is never waited on. Draws that read nothing leave nothing to settle, and the source is not asked.
+fn settle_pass(
+    draws: &[CloseDraw<'_>], mem: &mut dyn GuestWords, source: &mut dyn SettleSource, written: Result<&[(u64, u64)], &'static str>,
+    epoch: SlotEpoch,
+) -> Check<()> {
+    let unsettled = |field| Refused::new(SlotRefusal::WordsUnsettled, field);
+    if epoch.binds != draws.len()
+        || draws.iter().any(|draw| draw.bound.order != epoch.serial || draw.bound.first_word().is_none())
+    {
+        return Err(unsettled("bind.epoch"));
+    }
+    if draws.iter().all(|draw| draw.words.reads.len() == 0) { return Ok(()); }
+    let written = written.map_err(|_| Refused::new(SlotRefusal::WriteSetUnproven, "bind.words"))?;
+    for draw in draws {
+        for (address, bytes) in draw.words.reads.ranges() {
+            if written.iter().any(|&range| overlaps((address, bytes.len() as u64), range)) {
+                return Err(Refused::new(SlotRefusal::WordsPassWritten, "bind.words"));
+            }
+        }
+    }
+    let log = merged_reads(draws).ok_or_else(|| unsettled("bind.words"))?;
+    if let Settled::Unknown(cause) = source.settled(&log, SpanKind::Point, &epoch.epoch) { return Err(unsettled(cause)); }
+    // The largest read is one group of loads.
+    let mut again = [0u8; 64];
+    for draw in draws {
+        for (address, first) in draw.words.reads.ranges() {
+            let again = again.get_mut(..first.len()).ok_or_else(|| unsettled("bind.words"))?;
+            mem.copy(address, again).map_err(|_| unsettled("bind.words"))?;
+            if again != first { return Err(unsettled("bind.words")); }
+        }
+    }
+    Ok(())
+}
+
+/// `close_draws` under the pass's epoch (`SlotEpoch`, taken before the first bind and consumed here): `settle_pass`
+/// settles every draw's kept reads at once, and only then is any draw looked up or resolved, in packet order. `draws` must
+/// be exactly the draws bound with `bind_ordered` under `epoch`, each with the `words` it bound into. Gives the runs,
+/// the sampled T#s and each draw's sealed pair, as `close_draws` does.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::gpu::native_pass) fn close_draws_ordered(
+    draws: &[CloseDraw<'_>], store: &(impl SlotStore + ?Sized), resolver: &mut dyn SlotResolver,
+    settle: &mut dyn SettleSource, mem: &mut dyn GuestWords, packed: &mut [u32], written: Result<&[(u64, u64)], &'static str>,
+    epoch: SlotEpoch,
+) -> Check<(Vec<SlotRun>, Vec<Tsharp>, Vec<SealedPair>)> {
+    settle_pass(draws, mem, settle, written, epoch)?;
+    resolve_all(draws, store, resolver, packed)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1848,5 +1991,242 @@ mod tests {
         assert!(!unsafe { append_armed(true, &mut recorder, cb, &device, &direct, 1, &second, &mut price) });
         assert_eq!(defer::native_snapshot().unwrap(), before);
         let _ = defer::release();
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The pass epoch
+
+    use super::super::native_order::{NativeOrder, OrderView};
+    use crate::gpu::native_frame::compute::GuestRange;
+    use crate::gpu::native_frame::issue::seam::RangeMark;
+    use crate::gpu::native_frame::submit::MAX_QUEUES;
+    use std::cell::{Cell, RefCell};
+
+    /// A native engine's range history with a clock: each event carries the sequence number the next mark is taken at.
+    #[derive(Default)]
+    struct Clock {
+        slot: usize,
+        seq: Cell<u64>,
+        events: RefCell<Vec<(u64, u64, u64)>>,
+        /// (lo, hi, queue, batch) pending native writes.
+        writers: Vec<(u64, u64, usize, u64)>,
+        done: [u64; MAX_QUEUES],
+    }
+
+    impl Clock {
+        fn touch(&self, lo: u64, hi: u64) {
+            self.seq.set(self.seq.get() + 1);
+            self.events.borrow_mut().push((self.seq.get(), lo, hi));
+        }
+    }
+
+    impl OrderView for Clock {
+        fn slot(&self) -> usize { self.slot }
+
+        fn mark(&self) -> Option<RangeMark> { Some(RangeMark { touched: self.seq.get(), image: 0, cp: 0, map: 1, copies: 0 }) }
+
+        fn unchanged(&self, r: GuestRange, since: RangeMark) -> Option<bool> {
+            Some(!self.events.borrow().iter().any(|&(seq, lo, hi)| seq > since.touched && lo < r.base + r.len && r.base < hi))
+        }
+
+        fn writers(&self, r: GuestRange) -> Vec<(usize, u64)> {
+            self.writers.iter().filter(|w| w.0 < r.base + r.len && r.base < w.1).map(|w| (w.2, w.3)).collect()
+        }
+
+        fn done(&self, slot: usize) -> u64 { self.done[slot] }
+
+        fn effect_pending(&self, _: GuestRange, _: &[u8]) -> bool { false }
+
+        fn book(&self, _: GuestRange) -> Option<&'static str> { None }
+    }
+
+    /// A source that answers as scripted and counts its epochs and the size of each log it was asked about.
+    struct Scripted {
+        answer: Settled,
+        epochs: u64,
+        asked: Vec<usize>,
+    }
+
+    impl Scripted {
+        fn new(answer: Settled) -> Self { Self { answer, epochs: 0, asked: Vec::new() } }
+    }
+
+    impl SettleSource for Scripted {
+        fn settle_epoch(&mut self) -> SettleEpoch {
+            self.epochs += 1;
+            SettleEpoch::new(self.epochs)
+        }
+
+        fn settled(&mut self, log: &ReadLog, span: SpanKind, epoch: &SettleEpoch) -> Settled {
+            assert_eq!(span, SpanKind::Point);
+            assert_eq!(*epoch, SettleEpoch::new(self.epochs), "the epoch handed out last");
+            self.asked.push(log.len());
+            self.answer
+        }
+    }
+
+    /// Two draws bound with `bind_ordered` under an epoch the source gave first; `between` runs after the epoch and
+    /// before the first bind read (another queue's write landing in that window).
+    fn ordered_pass(source: &mut dyn SettleSource, between: impl FnOnce()) -> (Pass, SlotEpoch) {
+        let mut epoch = SlotEpoch::open_armed(true, source).unwrap();
+        between();
+        let mut second_words = words();
+        second_words.draw_range = title([36, 12]);
+        let draws = vec![draw(&words()).unwrap(), draw(&second_words).unwrap()];
+        let stored = draws[0].lookup(&Store::new()).unwrap();
+        let (mut bound, mut kept, mut packed, mut memory) = (Vec::new(), Vec::new(), Vec::new(), memory());
+        for draw in &draws {
+            let mut words = PartWords::default();
+            bound.push(draw.bind_ordered(&stored, &mut memory, &mut words, &mut packed, &mut epoch).unwrap());
+            kept.push(words);
+        }
+        assert_eq!(epoch.binds(), 2);
+        (Pass { draws, bound, words: kept, packed, memory }, epoch)
+    }
+
+    /// The close of the first `count` draws: (runs, pairs).
+    fn close_ordered(
+        pass: &mut Pass, count: usize, epoch: SlotEpoch, resolver: &mut Resolver, source: &mut dyn SettleSource,
+        written: Result<&[(u64, u64)], &'static str>,
+    ) -> Check<(usize, usize)> {
+        let items: Vec<CloseDraw<'_>> = pass.draws.iter().zip(&pass.bound).zip(&pass.words).take(count)
+            .map(|((draw, bound), words)| CloseDraw { draw, bound, words, handle: 3 }).collect();
+        close_draws_ordered(&items, &Store::new(), resolver, source, &mut pass.memory, &mut pass.packed, written, epoch)
+            .map(|(runs, _, pairs)| (runs.len(), pairs.len()))
+    }
+
+    fn name_and_field(result: Check<(usize, usize)>) -> (&'static str, &'static str) {
+        let refused = result.err().expect("the close was not refused");
+        (refused.name(), refused.field)
+    }
+
+    #[test]
+    fn an_event_after_the_epoch_and_before_the_first_read_refuses_and_one_before_it_does_not() {
+        let table = (SLOT_TABLE, SLOT_TABLE + 8);
+        // Another queue writes the root slot table after the epoch, before the bind's first read: the history sees it
+        // after the mark, whatever the bind read afterwards.
+        let clock = Clock::default();
+        let mut order = NativeOrder::new(&clock);
+        let (mut pass, epoch) = ordered_pass(&mut order, || clock.touch(table.0, table.1));
+        let mut resolver = Resolver::new();
+        let refused = close_ordered(&mut pass, 2, epoch, &mut resolver, &mut order, Ok(&[]));
+        assert_eq!(name_and_field(refused), ("slot_words_unsettled", "order_range_moved"));
+        assert_eq!((resolver.indexes.len(), resolver.resolved), (0, 0), "no draw is resolved");
+        // The same write before the epoch is in the bytes the bind read: the source proves, and both draws resolve.
+        let clock = Clock::default();
+        clock.touch(table.0, table.1);
+        let mut order = NativeOrder::new(&clock);
+        let (mut pass, epoch) = ordered_pass(&mut order, || {});
+        let mut resolver = Resolver::new();
+        let done = close_ordered(&mut pass, 2, epoch, &mut resolver, &mut order, Ok(&[]));
+        assert_eq!(done, Ok((2, 2)));
+        assert_eq!((resolver.indexes.len(), resolver.resolved), (2, 4));
+        // A write elsewhere, after the epoch, is not these draws' business.
+        let clock = Clock::default();
+        let mut order = NativeOrder::new(&clock);
+        let (mut pass, epoch) = ordered_pass(&mut order, || clock.touch(0x9000, 0x9100));
+        let done = close_ordered(&mut pass, 2, epoch, &mut Resolver::new(), &mut order, Ok(&[]));
+        assert_eq!(done, Ok((2, 2)));
+    }
+
+    #[test]
+    fn a_pending_writer_is_a_refusal_never_a_wait_on_any_queue_including_the_readers_own() {
+        let queued = |slot: usize, value: u64| {
+            let mut done = [0u64; MAX_QUEUES];
+            done[slot] = value;
+            Clock { slot: 0, writers: vec![(USER_DATA, USER_DATA + 8, slot, 5)], done, ..Clock::default() }
+        };
+        for (slot, cause) in [(0, "order_own_queue_pending"), (3, "order_writer_pending")] {
+            let clock = queued(slot, 4);
+            let mut order = NativeOrder::new(&clock);
+            let (mut pass, epoch) = ordered_pass(&mut order, || {});
+            let mut resolver = Resolver::new();
+            let refused = close_ordered(&mut pass, 2, epoch, &mut resolver, &mut order, Ok(&[]));
+            assert_eq!(name_and_field(refused), ("slot_words_unsettled", cause));
+            assert_eq!(resolver.resolved, 0);
+            // The batch done on its queue's completed timeline: the same pass settles.
+            let clock = queued(slot, 5);
+            let mut order = NativeOrder::new(&clock);
+            let (mut pass, epoch) = ordered_pass(&mut order, || {});
+            assert_eq!(close_ordered(&mut pass, 2, epoch, &mut Resolver::new(), &mut order, Ok(&[])), Ok((2, 2)));
+        }
+    }
+
+    #[test]
+    fn the_close_asks_the_source_once_for_every_draws_reads_and_names_its_cause() {
+        let mut source = Scripted::new(Settled::Proven);
+        let (mut pass, epoch) = ordered_pass(&mut source, || {});
+        assert_eq!(source.epochs, 1, "one epoch for the pass, before its draws bound");
+        let mut resolver = Resolver::new();
+        assert_eq!(close_ordered(&mut pass, 2, epoch, &mut resolver, &mut source, Ok(&[])), Ok((2, 2)));
+        assert_eq!((source.asked.clone(), resolver.resolved), (vec![18], 4), "both draws' nine reads in one answer");
+        // The source's cause is the refusal's field, and nothing resolves.
+        let mut source = Scripted::new(Settled::Unknown("gpu_write_pending"));
+        let (mut pass, epoch) = ordered_pass(&mut source, || {});
+        let mut resolver = Resolver::new();
+        let refused = close_ordered(&mut pass, 2, epoch, &mut resolver, &mut source, Ok(&[]));
+        assert_eq!(name_and_field(refused), ("slot_words_unsettled", "gpu_write_pending"));
+        assert_eq!((source.asked.len(), resolver.indexes.len(), resolver.resolved), (1, 0, 0));
+    }
+
+    #[test]
+    fn draws_bound_under_another_epoch_or_none_or_not_all_of_them_are_not_settled() {
+        let mut source = Scripted::new(Settled::Proven);
+        // The epoch of another pass: both draws counted, no stamp matches.
+        let (mut pass, _) = ordered_pass(&mut source, || {});
+        let (_, other) = ordered_pass(&mut source, || {});
+        let refused = close_ordered(&mut pass, 2, other, &mut Resolver::new(), &mut source, Ok(&[]));
+        assert_eq!(name_and_field(refused), ("slot_words_unsettled", "bind.epoch"));
+        // Draws bound without an epoch (`bind`): none are stamped, and an epoch opened after them counts none.
+        let mut unstamped = pass_of_two();
+        let late = SlotEpoch::open_armed(true, &mut source).unwrap();
+        let refused = close_ordered(&mut unstamped, 2, late, &mut Resolver::new(), &mut source, Ok(&[]));
+        assert_eq!(name_and_field(refused), ("slot_words_unsettled", "bind.epoch"));
+        // A close that leaves a bound draw out (or adds one) differs from the epoch's count.
+        let (mut pass, epoch) = ordered_pass(&mut source, || {});
+        let mut resolver = Resolver::new();
+        let refused = close_ordered(&mut pass, 1, epoch, &mut resolver, &mut source, Ok(&[]));
+        assert_eq!(name_and_field(refused), ("slot_words_unsettled", "bind.epoch"));
+        assert_eq!(resolver.resolved, 0);
+        assert!(source.asked.is_empty(), "the source is not asked about draws that are not the epoch's");
+        // The matching count and stamps settle.
+        let (mut pass, epoch) = ordered_pass(&mut source, || {});
+        assert_eq!(close_ordered(&mut pass, 2, epoch, &mut Resolver::new(), &mut source, Ok(&[])), Ok((2, 2)));
+    }
+
+    #[test]
+    fn an_epoch_only_answers_for_the_source_that_gave_it() {
+        let clock = Clock::default();
+        let mut first = NativeOrder::new(&clock);
+        let (mut pass, epoch) = ordered_pass(&mut first, || {});
+        // Another source (no open epoch) cannot prove what the first one's mark covers.
+        let mut second = NativeOrder::new(&clock);
+        let refused = close_ordered(&mut pass, 2, epoch, &mut Resolver::new(), &mut second, Ok(&[]));
+        assert_eq!(name_and_field(refused), ("slot_words_unsettled", "order_epoch_stale"));
+    }
+
+    #[test]
+    fn the_ordered_close_keeps_the_write_set_and_reread_checks_and_off_takes_no_epoch() {
+        // A changed byte after a proven answer: the reread refuses.
+        let mut source = Scripted::new(Settled::Proven);
+        let (mut pass, epoch) = ordered_pass(&mut source, || {});
+        pass.memory.put16(SLOT_TABLE + 2, 7);
+        let mut resolver = Resolver::new();
+        let refused = close_ordered(&mut pass, 2, epoch, &mut resolver, &mut source, Ok(&[]));
+        assert_eq!(name_and_field(refused), ("slot_words_unsettled", "bind.words"));
+        assert_eq!((source.asked.len(), resolver.resolved), (1, 0));
+        // A kept read in the pass's write set, and a write set that is not proven: refused before the source is asked.
+        let mut source = Scripted::new(Settled::Proven);
+        let (mut pass, epoch) = ordered_pass(&mut source, || {});
+        let refused = close_ordered(&mut pass, 2, epoch, &mut Resolver::new(), &mut source, Ok(&[(SLOT_TABLE, 64)]));
+        assert_eq!(name_and_field(refused), ("slot_words_pass_written", "bind.words"));
+        let (mut pass, epoch) = ordered_pass(&mut source, || {});
+        let refused = close_ordered(&mut pass, 2, epoch, &mut Resolver::new(), &mut source, Err("slot_write_set_unproven"));
+        assert_eq!(name_and_field(refused), ("slot_write_set_unproven", "bind.words"));
+        assert!(source.asked.is_empty());
+        // Off: no epoch is taken from the source.
+        let mut source = Scripted::new(Settled::Proven);
+        assert_eq!(SlotEpoch::open_armed(false, &mut source).err().map(Refused::name), Some("slot_off"));
+        assert_eq!(source.epochs, 0);
     }
 }

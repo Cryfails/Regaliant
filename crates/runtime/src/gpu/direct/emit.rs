@@ -42,6 +42,109 @@ impl BlendSlot {
     }
 }
 
+/// The fragment shading rate of a draw (covdbz4): the draw's own rate A (`GE_VRS_RATE` when `VGT_DRAW_PAYLOAD_CNTL.EN_VRS_RATE`, else 1x1), the
+/// HTILE rate combiner (`PA_CL_VRS_CNTL.HTILE_RATE_COMBINER_MODE`, a `VkFragmentShadingRateCombinerOpKHR` value) and whether the draw has an
+/// HTILE rate (a shading rate attachment of the pass). The default is full rate: 1x1 with no combiner, what every draw is without the extension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct Fsr {
+    /// log2 of the draw's rate: 0 is 1, 1 is 2, 2 is 4, 3 is 8 (the game's 2-bit code, `GE_VRS_RATE.RATE_X` and `RATE_Y`).
+    pub log2: [u8; 2],
+    /// The HTILE rate combiner, 0 to 4 (PASSTHRU/KEEP, OVERRIDE/REPLACE, MIN, MAX, SATURATE/MUL).
+    pub op: u8,
+    /// The draw has an HTILE rate the pass's attachment holds: the combiner then reads it. Without one the HTILE rate is 1x1.
+    pub htile: bool,
+}
+
+/// The census of the shading rates the device could not give (named fallbacks, owner G375 b): draws and passes counted once each.
+pub(crate) static FSR_FULL_RATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static FSR_CLAMPED_FINER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static FSR_HTILE_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static FSR_MUL_NOT_STRICT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The census row of the shading-rate fallbacks: `vrs_rate_full=n vrs_rate_clamped_finer=n vrs_htile_rate_full=n vrs_htile_mul_not_strict=n`.
+pub(crate) fn fsr_row() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!(
+        " vrs_rate_full={} vrs_rate_clamped_finer={} vrs_htile_rate_full={} vrs_htile_mul_not_strict={}",
+        FSR_FULL_RATE.load(Relaxed), FSR_CLAMPED_FINER.load(Relaxed), FSR_HTILE_FULL.load(Relaxed), FSR_MUL_NOT_STRICT.load(Relaxed)
+    )
+}
+
+/// One stage of the combiner chain on log2 rates (Vulkan, Primitive Order and Fragment Shading Rates: `combine(A, B)` is A for KEEP, B for
+/// REPLACE, the componentwise min for MIN and max for MAX, and the product (the sum of the log2s, at most 4x) for MUL).
+pub(crate) fn combine_log2(op: u8, a: [u8; 2], b: [u8; 2]) -> [u8; 2] {
+    let per = |a: u8, b: u8| match op {
+        0 => a,
+        1 => b,
+        2 => a.min(b),
+        3 => a.max(b),
+        _ => (a + b).min(2),
+    };
+    [per(a[0], b[0]), per(a[1], b[1])]
+}
+
+/// The attachment texel size (8 x 8 pixels, the HTILE rate's own tile: one HTILE dword) a device takes a shading rate attachment of, from its
+/// limits (Vulkan, VkPhysicalDeviceFragmentShadingRatePropertiesKHR `minFragmentShadingRateAttachmentTexelSize` and
+/// `maxFragmentShadingRateAttachmentTexelSize`); None where the feature is off or 8 is outside [min, max] (`vrs_htile_rate_full`).
+pub(crate) fn attachment_texel(caps: &crate::gpu::offer::FsrCaps) -> Option<u32> {
+    let l = caps.limits;
+    (caps.attachment && l.min_attachment_texel_size[0] <= 8 && l.min_attachment_texel_size[1] <= 8 && l.max_attachment_texel_size[0] >= 8 && l.max_attachment_texel_size[1] >= 8)
+        .then_some(8)
+}
+
+/// A draw's HTILE rate could not be given by an attachment (no attachment on the device, a texel size other than 8, an HTILE layout no source
+/// gives, a failed build): counted once, the draw shades at the HTILE rate 1x1 (`vrs_htile_rate_full`).
+pub(crate) fn note_htile_full() {
+    FSR_HTILE_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+impl Fsr {
+    /// The attachment is usable for the combiner: the device offers it with a texel size, and the non-trivial ops where the op needs them.
+    pub(crate) fn attachment_ok(&self, caps: &crate::gpu::offer::FsrCaps) -> bool {
+        attachment_texel(caps).is_some() && (self.op <= 1 || caps.limits.non_trivial_combiner_ops)
+    }
+
+    /// What the device is told for this draw (`vkCmdSetFragmentShadingRateKHR`): None where it has no pipeline rate (every draw shades at
+    /// full rate, named `vrs_rate_full` when the game asked for more), else the fragment size and the two combiner ops.
+    ///
+    /// Combiner 0 of Vulkan (pipeline with primitive) is KEEP: the game's vertex and primitive combiners are PASSTHRU (rows ctx-0640 and
+    /// 0641) and its stages export no rate. Combiner 1 (with the attachment) is the game's HTILE combiner where the draw has an HTILE rate
+    /// and the pass holds the attachment. A draw without an HTILE rate has H = 1x1 (RADV `radv_emit_fragment_shading_rate`: "the VRS rates
+    /// are expected to be 1x1" with no attachment), so the combiner is folded into the size here and the ops are KEEP. A size the device does
+    /// not shade at is the nearest finer one (`vrs_rate_clamped_finer`).
+    pub(crate) fn resolve(&self, caps: &crate::gpu::offer::FsrCaps) -> Option<([u32; 2], [vk::FragmentShadingRateCombinerOpKHR; 2])> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let keep = vk::FragmentShadingRateCombinerOpKHR::KEEP;
+        let a = [1u32 << self.log2[0], 1u32 << self.log2[1]];
+        if !caps.pipeline {
+            if a != [1, 1] || (self.htile && self.op != 0) {
+                FSR_FULL_RATE.fetch_add(1, Relaxed);
+            }
+            return None;
+        }
+        let (log2, op) = if self.htile && self.op != 0 {
+            if !self.attachment_ok(caps) {
+                FSR_HTILE_FULL.fetch_add(1, Relaxed);
+                return Some(([1, 1], [keep; 2]));
+            }
+            if self.op == 4 && !caps.limits.strict_multiply_combiner {
+                FSR_MUL_NOT_STRICT.fetch_add(1, Relaxed);
+            }
+            (self.log2, vk::FragmentShadingRateCombinerOpKHR::from_raw(i32::from(self.op)))
+        } else if self.htile {
+            (self.log2, keep)
+        } else {
+            (combine_log2(self.op, self.log2, [0, 0]), keep)
+        };
+        let want = [1u32 << log2[0], 1u32 << log2[1]];
+        let size = caps.nearest_not_coarser(want);
+        if size != want {
+            FSR_CLAMPED_FINER.fetch_add(1, Relaxed);
+        }
+        Some((size, [keep, op]))
+    }
+}
+
 /// The unit r of a draw's depth bias as the registers give it (PA_SU_POLY_OFFSET_DB_FMT_CNTL), against Vulkan's own r for the bound depth
 /// attachment (Vulkan, Depth Bias Computation: the bias is `m * depthBiasSlopeFactor + r * depthBiasConstantFactor`, r the "minimum resolvable
 /// difference" of the format). `resolve` makes the constant factor and the representation that give the same bias.
@@ -221,6 +324,8 @@ pub(crate) struct State {
     /// as non-attachments in the render pass"): `COLOR` for a draw in an instance whose colour attachment is fed back, else empty. Recorded
     /// only where the device offers the feedback loop (`Capabilities::attachment_feedback_loop`); the first draw of a command buffer records it.
     pub feedback: vk::ImageAspectFlags,
+    /// The draw's fragment shading rate (`Fsr`); full rate for every draw that sets nothing.
+    pub fsr: Fsr,
     pub stencil_test: bool,
     /// Front, then back.
     pub stencil: [StencilFace; 2],
@@ -301,7 +406,7 @@ impl State {
             bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX),
             depth_test: state.depth_test, depth_write: state.depth_write, depth_compare: state.depth_compare,
             depth_bounds_test: fixed.depth_bounds_test, depth_bounds: state.depth_bounds,
-            depth_clamp: fixed.depth_clamp, depth_clip: fixed.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, pa: PaEmit::default(), feedback: vk::ImageAspectFlags::empty(),
+            depth_clamp: fixed.depth_clamp, depth_clip: fixed.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, pa: PaEmit::default(), feedback: vk::ImageAspectFlags::empty(), fsr: Fsr::default(),
             stencil_test: state.stencil_test, stencil: state.stencil,
             samples: state.samples, sample_locations: Locations::Standard, depth_attached: false, sample_mask: fixed.sample_mask,
             alpha_to_coverage: fixed.alpha_to_coverage, alpha_to_one: fixed.alpha_to_one,
@@ -326,7 +431,7 @@ impl State {
             bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX),
             depth_test: ds.z_test, depth_write: ds.z_write, depth_compare: raster.zop,
             depth_bounds_test: seven.depth_bounds_test, depth_bounds: seven.depth_bounds,
-            depth_clamp, depth_clip: seven.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, pa: PaEmit::default(), feedback: vk::ImageAspectFlags::empty(),
+            depth_clamp, depth_clip: seven.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, pa: PaEmit::default(), feedback: vk::ImageAspectFlags::empty(), fsr: Fsr::default(),
             stencil_test: ds.s_test,
             stencil: raster.stencil.map(|face| StencilFace {
                 ops: face.ops, compare_mask: face.compare_mask, write_mask: face.write_mask, reference: face.reference,
@@ -354,6 +459,211 @@ impl State {
     pub(in crate::gpu) fn scissors_empty(&self) -> bool {
         let empty = |r: &vk::Rect2D| r.extent.width == 0 || r.extent.height == 0;
         empty(&self.scissor) && self.extra.iter().all(|e| empty(&e.1))
+    }
+
+    /// The draw cut to the pixel rectangle `[x0, y0, x1, y1)` (covdbz4, a piece of a draw over a partially resident depth surface): every scissor of the
+    /// draw intersected with it (an empty intersection is a scissor of no pixel). Vulkan Fragment Operations, Scissor Test: a fragment outside the
+    /// scissor is discarded.
+    pub(in crate::gpu) fn cut_to(&self, rect: [u32; 4]) -> State {
+        let cut = |r: &vk::Rect2D| {
+            let x0 = i64::from(r.offset.x).max(i64::from(rect[0]));
+            let y0 = i64::from(r.offset.y).max(i64::from(rect[1]));
+            let x1 = (i64::from(r.offset.x) + i64::from(r.extent.width)).min(i64::from(rect[2]));
+            let y1 = (i64::from(r.offset.y) + i64::from(r.extent.height)).min(i64::from(rect[3]));
+            if x1 <= x0 || y1 <= y0 {
+                vk::Rect2D { offset: vk::Offset2D { x: x0.clamp(0, i64::from(i32::MAX)) as i32, y: y0.clamp(0, i64::from(i32::MAX)) as i32 }, extent: vk::Extent2D { width: 0, height: 0 } }
+            } else {
+                vk::Rect2D { offset: vk::Offset2D { x: x0 as i32, y: y0 as i32 }, extent: vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 } }
+            }
+        };
+        let mut out = self.clone();
+        out.scissor = cut(&self.scissor);
+        for e in &mut out.extra {
+            e.1 = cut(&e.1);
+        }
+        out
+    }
+
+    /// The draw with the depth test (`z`) and the stencil test (`s`) forced to pass and their writes off (covdbz4, a piece over a plane whose
+    /// FAULT_BEHAVIOR is FAULT_PASS: the test passes and a write to a page that is not resident is dropped). The compare op ALWAYS passes every
+    /// fragment (Vulkan Fragment Operations, Depth Comparison and Stencil Comparison Operators); a depth write off and a stencil write mask of 0 write nothing.
+    pub(in crate::gpu) fn forced_pass(&self, z: bool, s: bool) -> State {
+        let mut out = self.clone();
+        if z {
+            out.depth_compare = vk::CompareOp::ALWAYS;
+            out.depth_write = false;
+        }
+        if s {
+            for f in &mut out.stencil {
+                f.ops.3 = vk::CompareOp::ALWAYS;
+                f.write_mask = 0;
+            }
+        }
+        out
+    }
+
+    /// The closed range `[lo, hi]` the fragment depth zf lies in (covdbz7 R1; Vulkan Fragment Operations, Depth Clamping and Range Adjustment): with depth
+    /// clamp enabled and a user clamp range (`VK_EXT_depth_clamp_control`), that range sorted; else the hull of `[min(n, f), max(n, f)]` over every viewport
+    /// of the draw (n and f are the viewport's minDepth and maxDepth: with clamp on zf is clamped to them, with clamp off a zf outside them is poison, and
+    /// the clip volume keeps the fragments inside). A non-finite end is returned as it is (the caller widens it).
+    pub(in crate::gpu) fn depth_span(&self) -> (f32, f32) {
+        if self.depth_clamp && let Some([a, b]) = self.clamp_range {
+            let (a, b) = (f32::from_bits(a), f32::from_bits(b));
+            return (a.min(b), a.max(b));
+        }
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for v in std::iter::once(&self.viewport).chain(self.extra.iter().map(|e| &e.0)) {
+            let (n, f) = (f32::from_bits(v.0[4]), f32::from_bits(v.0[5]));
+            lo = lo.min(n.min(f));
+            hi = hi.max(n.max(f));
+        }
+        (lo, hi)
+    }
+
+    /// The draw with the depth test (`z`) and the stencil test (`s`) forced to fail and their writes off (covdbz7 R5, a piece over a plane whose
+    /// FAULT_BEHAVIOR is FAULT_FAIL where the failing fragment still has an effect: a stencil op that writes, or a pixel stage that stores). The compare op
+    /// NEVER fails every fragment (Vulkan Fragment Operations, Depth Comparison and Stencil Comparison Operators); the failing fragment runs the stencil
+    /// ops of the draw's own state (Stencil Test: `failOp` when the stencil test fails, `depthFailOp` when the depth test fails), and a fragment shader
+    /// without early tests runs before a failing test. A depth write off writes no depth; a stencil write mask of 0 writes no bit (a write to a page that
+    /// is not resident is dropped), which is the stencil plane's own when `s` is set (the `failOp` lands on the missing page).
+    pub(in crate::gpu) fn forced_fail(&self, z: bool, s: bool) -> State {
+        let mut out = self.clone();
+        if z {
+            out.depth_compare = vk::CompareOp::NEVER;
+            out.depth_write = false;
+        }
+        if s {
+            for f in &mut out.stencil {
+                f.ops.3 = vk::CompareOp::NEVER;
+                f.write_mask = 0;
+            }
+        }
+        out
+    }
+
+    /// The draw with its depth compare op `z_op` and its two stencil faces' compare `s_faces` replaced, where the scratch plane holds a resident value `r`
+    /// and a hole value `h` and only the compare reads the plane (covdbz7 R1c; Vulkan Fragment Operations, Depth Comparison and Stencil Comparison
+    /// Operators). A face is `(op, reference, compare mask)`; the stencil reference and mask are the draw's own for a face that is not replaced.
+    pub(in crate::gpu) fn substituted(&self, z_op: Option<vk::CompareOp>, s_faces: Option<[(vk::CompareOp, u32, u32); 2]>) -> State {
+        let mut out = self.clone();
+        if let Some(op) = z_op {
+            out.depth_compare = op;
+        }
+        if let Some(faces) = s_faces {
+            for (f, (op, reference, mask)) in out.stencil.iter_mut().zip(faces) {
+                f.ops.3 = op;
+                f.reference = reference;
+                f.compare_mask = mask;
+            }
+        }
+        out
+    }
+
+    /// The draw with the writes of the plane (`z`: depth, `s`: stencil) off and its compare kept (covdbz5, a piece over a plane that reads the fault
+    /// window's value one: the test is the hardware's own against the one, and a write to a page that is not resident is dropped). Vulkan Fragment
+    /// Operations, Depth Attachment Writes: a depth value is written only when depth writes are enabled; a stencil write mask of 0 writes no bit.
+    pub(in crate::gpu) fn kept(&self, z: bool, s: bool) -> State {
+        let mut out = self.clone();
+        if z {
+            out.depth_write = false;
+        }
+        if s {
+            for f in &mut out.stencil {
+                f.write_mask = 0;
+            }
+        }
+        out
+    }
+
+    /// The draw with the depth compare mirrored against the stored zero (covdbz5, a piece over a depth plane that reads the one, on a sparse image whose
+    /// missing page reads zero, Vulkan Sparse Resources `residencyNonResidentStrict`). The console tests `z <op> 1.0`. Vulkan, Controlling the Viewport:
+    /// the fragment depth is `z_f = (maxDepth - minDepth) * z_c + minDepth`, and `minDepth` may be greater than `maxDepth`. With `minDepth' = 1 - minDepth` and
+    /// `maxDepth' = 1 - maxDepth` it is `z' = 1 - z_f` (exact in real arithmetic: `(1 - maxDepth) - (1 - minDepth) = -(maxDepth - minDepth)`; the device's
+    /// rounding of the transform near 1 is not defined by Vulkan, and on a unorm attachment the conversion "should round to nearest", for which
+    /// `q(1 - z) = N - q(z)` except at a tie: that residual is the price, named). The compare op is mirrored (LESS and GREATER_OR_EQUAL swap with GREATER and
+    /// LESS_OR_EQUAL, EQUAL and NOT_EQUAL stay), so `z <op> 1.0` is `z' <op'> 0.0` against the stored zero. The depth write is off (a write to a page that is
+    /// not resident is dropped).
+    ///
+    /// What else reads the depth, each kept exact (R2, R3):
+    /// - The depth bounds test (Vulkan Depth Bounds Test) tests the stored value, which on the console is 1.0 on these pixels: it is a constant. With
+    ///   `minDepthBounds <= 1.0 <= maxDepthBounds` it passes and the test is off in the piece; otherwise every fragment of the piece fails, so the piece has no
+    ///   coverage and no stencil operation runs: `None` (the caller drops the piece).
+    /// - The depth clamp range (VK_EXT_depth_clamp_control, `[minDepthClamp, maxDepthClamp]`, clamping `z_f`) is mirrored with the depth: clamping is symmetric
+    ///   about the middle, so the range becomes `[1 - maxDepthClamp, 1 - minDepthClamp]`.
+    /// - The depth bias (Vulkan Depth Bias: `o = dbclamp(m * depthBiasSlopeFactor + r * depthBiasConstantFactor)`, `z_f + o`, `m` a magnitude, `dbclamp`
+    ///   limiting `o` to `depthBiasClamp` from above where it is positive and from below where it is negative) adds the same `o` to the mirrored value as
+    ///   `z' - o`: the two factors and the clamp change sign and `o` is negated exactly (`m` does not change, `dbclamp` is odd). That holds only where
+    ///   `r` does not depend on the depth (`mirror_bias_exact`): the caller checks it.
+    /// The caller also checks that the pixel stage exports no depth (an exported depth is not transformed by the viewport).
+    ///
+    /// Sources, read as web text from docs.vulkan.org (the Vulkan specification, current): chapter "Fixed-Function Vertex Post-Processing", Controlling the
+    /// Viewport: "zf = pz × zd + oz" with "pz = maxDepth - minDepth" and "oz = minDepth", and "Despite their names, minDepth can be less than, equal to,
+    /// or greater than maxDepth". Chapter "Rasterization", Depth Bias Computation: `depthBiasSlopeFactor` scales the maximum depth slope m,
+    /// `depthBiasConstantFactor` scales r, "the scaled terms are summed to produce a value which is then clamped" by `depthBiasClamp` ("the maximum (or
+    /// minimum) depth bias of a fragment"); for a fixed-point attachment "r is constant throughout the range of the entire depth attachment", and "Otherwise
+    /// for floating-point depth attachment, there is no single minimum resolvable difference" (r follows the maximum exponent of the primitive's depths); with
+    /// `VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT` r is 1. The magnitude of m (a maximum of slopes) does not change under `z' = 1 - z`; best evidence (owner G391)
+    /// for the sign of the clamp: it limits `o` from above for a positive `depthBiasClamp` and from below for a negative one, which is why all three words
+    /// change sign together.
+    pub(in crate::gpu) fn mirrored_depth(&self) -> Option<State> {
+        let mut out = self.clone();
+        if self.depth_bounds_test {
+            let [lo, hi] = self.depth_bounds.map(f32::from_bits);
+            if !(lo <= 1.0 && 1.0 <= hi) {
+                return None;
+            }
+            out.depth_bounds_test = false;
+        }
+        out.depth_write = false;
+        out.depth_compare = match self.depth_compare {
+            vk::CompareOp::LESS => vk::CompareOp::GREATER,
+            vk::CompareOp::GREATER => vk::CompareOp::LESS,
+            vk::CompareOp::LESS_OR_EQUAL => vk::CompareOp::GREATER_OR_EQUAL,
+            vk::CompareOp::GREATER_OR_EQUAL => vk::CompareOp::LESS_OR_EQUAL,
+            other => other,
+        };
+        let mirror = |v: &mut Viewport| {
+            for at in [4, 5] {
+                v.0[at] = (1.0 - f32::from_bits(v.0[at])).to_bits();
+            }
+        };
+        mirror(&mut out.viewport);
+        for e in &mut out.extra {
+            mirror(&mut e.0);
+        }
+        if let Some([lo, hi]) = self.clamp_range {
+            out.clamp_range = Some([(1.0 - f32::from_bits(hi)).to_bits(), (1.0 - f32::from_bits(lo)).to_bits()]);
+        }
+        if self.depth_bias_enable {
+            out.depth_bias = self.depth_bias.map(|b| b ^ 0x8000_0000);
+        }
+        Some(out)
+    }
+
+    /// Whether the depth bias of the draw is exact under `mirrored_depth` (R3): `r` of the bias formula must not depend on the depth. That is so with no bias
+    /// or a constant factor of zero (the slope term has no `r`), on a fixed-point attachment (`r = 2^-n`, Vulkan Depth Bias), and where the unit resolves to the
+    /// FLOAT representation (`r = 1`, `VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT`: "a factor of constant r equal to 1"). On a floating-point attachment under
+    /// `BiasUnit::Format` or `Mantissa`, `r = 2^(e - 23)` follows the largest exponent `e` of the primitive's depths, which the mirror changes: not exact.
+    pub(in crate::gpu) fn mirror_bias_exact(&self, caps: Capabilities, float_attachment: bool) -> bool {
+        if !self.depth_bias_enable || f32::from_bits(self.depth_bias[0]) == 0.0 {
+            return true;
+        }
+        match self.bias_unit.resolve(caps, self.depth_bias[0]) {
+            Ok((_, float_repr)) => float_repr || !float_attachment,
+            Err(_) => false,
+        }
+    }
+
+    /// The draw with each stencil face's compare op a constant (covdbz5, a piece over a stencil plane that reads 0xFF, where the two faces get different
+    /// results): ALWAYS for a face whose result is true, NEVER for one whose is false, and the stencil write mask 0 on both (a write to a page that is
+    /// not resident is dropped). Faces are [front, back] as `stencil_values`. Vulkan Fragment Operations, Stencil Comparison Operators.
+    pub(in crate::gpu) fn faces_const(&self, front: bool, back: bool) -> State {
+        let mut out = self.clone();
+        for (f, pass) in out.stencil.iter_mut().zip([front, back]) {
+            f.ops.3 = if pass { vk::CompareOp::ALWAYS } else { vk::CompareOp::NEVER };
+            f.write_mask = 0;
+        }
+        out
     }
 
     /// The pixel rectangle of every non-empty scissor of the draw together (x0, y0, x1, y1, the far edges outside): viewport 0's scissor
@@ -671,6 +981,23 @@ impl State {
         if caps.attachment_feedback_loop {
             change!(feedback => C::Extension(S::AttachmentFeedbackLoop(self.feedback)));
         }
+        // A first graphics state must set the rate even at 1x1. A generic command buffer
+        // may belong to a transfer-only or compute-only queue and cannot set graphics state.
+        let single_sample = self.samples == vk::SampleCountFlags::TYPE_1;
+        let changed_rate = old.is_none_or(|p| self.fsr != p.fsr);
+        let changed_sample_mode = self.fsr != Fsr::default()
+            && old.is_some_and(|p| (p.samples == vk::SampleCountFlags::TYPE_1) != single_sample);
+        if changed_rate || changed_sample_mode {
+            // The listed sizes are for one sample per pixel. A multisampled draw uses full rate without the HTILE rate.
+            let (mut fsr, mut fcaps) = (self.fsr, caps.fsr);
+            if !single_sample {
+                fsr.htile = false;
+                fcaps.rates = 1;
+            }
+            if let Some((size, ops)) = fsr.resolve(&fcaps) {
+                change!(false, C::Extension(S::FragmentShadingRate(size, ops)));
+            }
+        }
         change!(stencil_test => C::StencilTest(self.stencil_test));
         for (i, face) in [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK].into_iter().enumerate() {
             let s = self.stencil[i];
@@ -781,7 +1108,7 @@ mod line_mode_tests {
             topology: vk::PrimitiveTopology::LINE_LIST, primitive_restart: false, rasterizer_discard: false, polygon_mode: vk::PolygonMode::FILL,
             cull: vk::CullModeFlags::NONE, front: vk::FrontFace::COUNTER_CLOCKWISE, line_width: 1f32.to_bits(), depth_bias_enable: false, depth_bias: [0; 3],
             depth_test: false, depth_write: false, depth_compare: vk::CompareOp::ALWAYS, depth_bounds_test: false, depth_bounds: [0; 2],
-            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode, clamp_range: None, pa: PaEmit::default(), feedback: vk::ImageAspectFlags::empty(),
+            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode, clamp_range: None, pa: PaEmit::default(), feedback: vk::ImageAspectFlags::empty(), fsr: Fsr::default(),
             stencil_test: false, stencil: [face; 2], samples: vk::SampleCountFlags::TYPE_1, sample_locations: Locations::Standard, depth_attached: false, sample_mask: [!0; 2], alpha_to_coverage: false,
             alpha_to_one: false, colors: [BlendSlot::default(); 8], color_count: 0, blend_constants: None, logic_enable: false, logic_op: None,
             bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX), extra: Vec::new(),
@@ -867,7 +1194,7 @@ mod ms_tests {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST, primitive_restart: false, rasterizer_discard: false, polygon_mode: vk::PolygonMode::FILL,
             cull: vk::CullModeFlags::NONE, front: vk::FrontFace::CLOCKWISE, line_width: 1f32.to_bits(), depth_bias_enable: false, depth_bias: [0; 3],
             depth_test: false, depth_write: false, depth_compare: vk::CompareOp::ALWAYS, depth_bounds_test: false, depth_bounds: [0; 2],
-            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, pa: PaEmit::default(), feedback: vk::ImageAspectFlags::empty(), stencil_test: false, stencil: [face(), face()],
+            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, pa: PaEmit::default(), feedback: vk::ImageAspectFlags::empty(), fsr: Fsr::default(), stencil_test: false, stencil: [face(), face()],
             samples: vk::SampleCountFlags::TYPE_1, sample_locations: Locations::Standard, depth_attached: false, sample_mask: [!0; 2],
             alpha_to_coverage: false, alpha_to_one: false, colors: [BlendSlot::default(); 8], color_count: 1, blend_constants: None, logic_enable: false, logic_op: None,
             bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX), extra: Vec::new(),
@@ -1275,6 +1602,305 @@ mod tests {
         assert_eq!(d16.validate(caps(), shaders()), Ok(()));
         assert_eq!(commands(&d16, None, caps()), ["bias [1.0, 0.0, 0.0]"]);
     }
+
+    /// The shading-rate commands a state records (the size and the two ops), in order.
+    fn rates(state: &State, old: Option<&State>, caps: Capabilities) -> Vec<([u32; 2], [i32; 2])> {
+        let mut out = Vec::new();
+        state.visit(old, caps, |c| {
+            if let Command::Extension(ShaderState::FragmentShadingRate(size, ops)) = c {
+                out.push((size, [ops[0].as_raw(), ops[1].as_raw()]));
+            }
+        });
+        out
+    }
+
+    fn with_rate(fsr: Fsr) -> State {
+        State { fsr, ..plain() }
+    }
+
+    fn fsr_caps(report: &crate::gpu::offer::Report) -> Capabilities {
+        Capabilities { fsr: crate::gpu::offer::FsrCaps::of(report), ..caps() }
+    }
+
+    /// Set the first rate on devices with pipeline shading rate, then only when it changes.
+    #[test]
+    fn covdbz4_the_draws_rate_is_set_once_per_change_on_every_device() {
+        const KEEP: i32 = 0;
+        let everything = crate::gpu::offer::Report::everything();
+        let on = fsr_caps(&everything);
+        let none = with_rate(Fsr::default());
+        // Graphics state starts unknown. The next identical draw reuses it.
+        assert_eq!(rates(&none, None, on), [([1, 1], [KEEP, KEEP])]);
+        assert!(rates(&none, Some(&none), on).is_empty());
+        assert!(rates(&none, None, caps()).is_empty());
+        // 2x2 is set at its first draw and not again; back to full rate is a command, as the draw before it was not full.
+        let two = with_rate(Fsr { log2: [1, 1], ..Fsr::default() });
+        assert_eq!(rates(&two, None, on), [([2, 2], [KEEP, KEEP])]);
+        assert!(rates(&two, Some(&two), on).is_empty());
+        assert_eq!(rates(&none, Some(&two), on), [([1, 1], [KEEP, KEEP])]);
+        let mut multi = two.clone();
+        multi.samples = vk::SampleCountFlags::TYPE_4;
+        assert_eq!(rates(&multi, Some(&two), on), [([1, 1], [KEEP, KEEP])]);
+        assert_eq!(rates(&two, Some(&multi), on), [([2, 2], [KEEP, KEEP])]);
+        assert!(rates(&multi, Some(&multi), on).is_empty());
+        // Every code of both fields on the device that offers every size to 4: the size the game's code names (1 << code, 8 held at 4).
+        for x in 0..4u8 {
+            for y in 0..4u8 {
+                let s = with_rate(Fsr { log2: [x, y], ..Fsr::default() });
+                let asked = [1u32 << x, 1u32 << y];
+                let want = on.fsr.nearest_not_coarser(asked);
+                assert!(on.fsr.shades_at(want) && want[0] <= asked[0] && want[1] <= asked[1], "codes {x} {y}: {want:?}");
+                assert_eq!(rates(&s, None, on), [(want, [KEEP, KEEP])], "rate codes {x} {y}");
+            }
+        }
+        // A device that shades only at 1x1, 1x2, 2x1 and 2x2: 4x4 is the 2x2 (not coarser than asked), 4x1 the 2x1.
+        let mut small = crate::gpu::offer::Report::everything();
+        small.fragment_shading_rates.retain(|r| r.size[0] <= 2 && r.size[1] <= 2);
+        let small = fsr_caps(&small);
+        let four = with_rate(Fsr { log2: [2, 2], ..Fsr::default() });
+        assert_eq!(rates(&four, None, small), [([2, 2], [KEEP, KEEP])]);
+        assert_eq!(rates(&with_rate(Fsr { log2: [2, 0], ..Fsr::default() }), None, small), [([2, 1], [KEEP, KEEP])]);
+        // A device that lists 1x1 alone shades full rate whatever is asked.
+        let mut one = crate::gpu::offer::Report::everything();
+        one.fragment_shading_rates.retain(|r| r.size == [1, 1]);
+        assert_eq!(rates(&four, None, fsr_caps(&one)), [([1, 1], [KEEP, KEEP])]);
+        // Without the extension in the report: nothing recorded (and the draw is counted as shaded at full rate).
+        let mut absent = crate::gpu::offer::Report::everything();
+        absent.extensions.remove("VK_KHR_fragment_shading_rate");
+        assert!(rates(&four, None, fsr_caps(&absent)).is_empty());
+        // The attachment is not offered, the pipeline rate is: the pass's attachment is not built, the HTILE combiner leaves the draw's rate whole.
+        let mut no_att = crate::gpu::offer::Report::everything();
+        no_att.features.attachment_fragment_shading_rate = false;
+        let htile_max = with_rate(Fsr { log2: [1, 1], op: 3, htile: true });
+        assert_eq!(rates(&htile_max, None, fsr_caps(&no_att)), [([1, 1], [KEEP, KEEP])]);
+    }
+
+    /// covdbz4, the HTILE rate combiner: the Vulkan op of the attachment stage is the register's value, the draw's own rate is the pipeline size; a
+    /// draw with no HTILE rate has H = 1x1, folded into the size (MIN and REPLACE give 1x1, MAX and KEEP the draw's own rate, MUL the draw's rate).
+    #[test]
+    fn covdbz4_every_htile_combiner_with_and_without_a_rate() {
+        let on = fsr_caps(&crate::gpu::offer::Report::everything());
+        for op in 0..=4u8 {
+            for (x, y) in [(0u8, 0u8), (1, 0), (0, 1), (1, 1), (2, 2)] {
+                let a = [1u32 << x, 1u32 << y];
+                // With an HTILE rate on a device that holds the attachment: the op is Vulkan's op of that value, the size the draw's.
+                let s = with_rate(Fsr { log2: [x, y], op, htile: true });
+                let got = rates(&s, None, on);
+                if op == 0 && (x, y) == (0, 0) {
+                    // (The draw decode never sets `htile` with the combiner at KEEP: `shading_rate::fsr_of`.)
+                    assert_eq!(got, [([1, 1], [0, 0])]);
+                } else {
+                    assert_eq!(got, [(a, [0, i32::from(op)])], "op {op} A {a:?} with an HTILE rate");
+                }
+                // Without: the fold of the op with 1x1, ops KEEP.
+                let s = with_rate(Fsr { log2: [x, y], op, htile: false });
+                let folded = match op {
+                    1 | 2 => [1, 1],
+                    _ => a,
+                };
+                let got = rates(&s, None, on);
+                if folded == [1, 1] {
+                    assert_eq!(got, [([1, 1], [0, 0])]);
+                } else {
+                    assert_eq!(got, [(folded, [0, 0])], "op {op} A {a:?} without an HTILE rate");
+                }
+            }
+        }
+        // Combiner values above 1 need the device's non-trivial ops; a device without them gets the draw at full rate.
+        let mut trivial = crate::gpu::offer::Report::everything();
+        trivial.limits.fsr.non_trivial_combiner_ops = false;
+        let s = with_rate(Fsr { log2: [1, 1], op: 2, htile: true });
+        assert_eq!(rates(&s, None, fsr_caps(&trivial)), [([1, 1], [0, 0])]);
+        let s = with_rate(Fsr { log2: [1, 1], op: 1, htile: true });
+        assert_eq!(rates(&s, None, fsr_caps(&trivial)), [([2, 2], [0, 1])]);
+    }
+
+    /// covdbz4, a piece of a draw over a partially resident depth surface: the scissors are cut to the piece (every viewport's), an empty cut is a scissor
+    /// of no pixel, and the passing planes' tests are forced to pass with their writes off; a piece that forces nothing changes nothing else.
+    #[test]
+    fn covdbz4_a_piece_cuts_every_scissor_and_forces_the_tests_that_pass() {
+        let rect = |x, y, w, h| vk::Rect2D { offset: vk::Offset2D { x, y }, extent: vk::Extent2D { width: w, height: h } };
+        let face = StencilFace { ops: (vk::StencilOp::KEEP, vk::StencilOp::REPLACE, vk::StencilOp::KEEP, vk::CompareOp::LESS), compare_mask: 0xFF, write_mask: 0xFF, reference: 7 };
+        let mut s = plain();
+        s.scissor = rect(10, 20, 100, 50);
+        s.extra = vec![(Viewport::default(), rect(0, 0, 30, 30)), (Viewport::default(), rect(200, 200, 5, 5))];
+        s.depth_test = true;
+        s.depth_write = true;
+        s.depth_compare = vk::CompareOp::LESS;
+        s.stencil_test = true;
+        s.stencil = [face; 2];
+        // The piece [40, 30, 90, 60): inside viewport 0's scissor wholly on x, cut on y (the scissor ends at 70, the piece at 60); viewport 1's has no pixel there, viewport 2's is outside.
+        let cut = s.cut_to([40, 30, 90, 60]);
+        assert_eq!(cut.scissor, rect(40, 30, 50, 30));
+        assert_eq!((cut.extra[0].1.extent.width, cut.extra[0].1.extent.height), (0, 0));
+        assert_eq!((cut.extra[1].1.extent.width, cut.extra[1].1.extent.height), (0, 0));
+        assert!(!cut.scissors_empty() && cut.scissor_bounds() == (40, 30, 90, 60));
+        assert!(s.cut_to([0, 0, 0, 0]).scissors_empty());
+        // The whole-surface piece leaves the scissors as they are.
+        assert_eq!(s.cut_to([0, 0, 1 << 20, 1 << 20]).scissor, s.scissor);
+        // Everything else is untouched by a cut.
+        let mut same = cut.clone();
+        same.scissor = s.scissor;
+        same.extra = s.extra.clone();
+        assert_eq!(same, s);
+        // Forcing: depth only, stencil only, both, neither.
+        let z = s.forced_pass(true, false);
+        assert_eq!((z.depth_compare, z.depth_write, z.stencil), (vk::CompareOp::ALWAYS, false, s.stencil));
+        let st = s.forced_pass(false, true);
+        assert_eq!((st.depth_compare, st.depth_write), (vk::CompareOp::LESS, true));
+        for f in &st.stencil {
+            assert_eq!((f.ops.3, f.write_mask, f.ops.0, f.ops.1, f.reference), (vk::CompareOp::ALWAYS, 0, vk::StencilOp::KEEP, vk::StencilOp::REPLACE, 7));
+        }
+        let both = s.forced_pass(true, true);
+        assert_eq!((both.depth_compare, both.depth_write, both.stencil), (vk::CompareOp::ALWAYS, false, st.stencil));
+        assert_eq!(s.forced_pass(false, false), s);
+        // A forced piece is another state than the draw (the state diff then records the compare op and the write enable).
+        assert_ne!(both, s);
+        // Keeping (covdbz5): the compare stays, only the writes go: depth only, stencil only, both, neither.
+        let kz = s.kept(true, false);
+        assert_eq!((kz.depth_compare, kz.depth_write, kz.stencil), (vk::CompareOp::LESS, false, s.stencil));
+        let ks = s.kept(false, true);
+        assert_eq!((ks.depth_compare, ks.depth_write), (vk::CompareOp::LESS, true));
+        for f in &ks.stencil {
+            assert_eq!((f.ops.3, f.write_mask, f.ops.1, f.compare_mask, f.reference), (vk::CompareOp::LESS, 0, vk::StencilOp::REPLACE, 0xFF, 7));
+        }
+        let kb = s.kept(true, true);
+        assert_eq!((kb.depth_compare, kb.depth_write, kb.stencil), (vk::CompareOp::LESS, false, ks.stencil));
+        assert_eq!(s.kept(false, false), s);
+        // Mirroring (covdbz5): the viewport's depth range, every extra viewport's too, the compare op and the write.
+        let mut m = s.clone();
+        m.viewport = Viewport::from(vk::Viewport { x: 0.0, y: 0.0, width: 10.0, height: 10.0, min_depth: 0.25, max_depth: 1.0 });
+        m.extra = vec![(Viewport::from(vk::Viewport { x: 0.0, y: 0.0, width: 5.0, height: 5.0, min_depth: 0.0, max_depth: 0.5 }), rect(0, 0, 5, 5))];
+        for (op, want) in [(vk::CompareOp::LESS, vk::CompareOp::GREATER), (vk::CompareOp::GREATER_OR_EQUAL, vk::CompareOp::LESS_OR_EQUAL), (vk::CompareOp::EQUAL, vk::CompareOp::EQUAL),
+            (vk::CompareOp::NOT_EQUAL, vk::CompareOp::NOT_EQUAL), (vk::CompareOp::GREATER, vk::CompareOp::LESS), (vk::CompareOp::LESS_OR_EQUAL, vk::CompareOp::GREATER_OR_EQUAL)] {
+            m.depth_compare = op;
+            let mirrored = m.mirrored_depth().unwrap();
+            assert_eq!((mirrored.depth_compare, mirrored.depth_write, mirrored.depth_test), (want, false, true), "{op:?}");
+            let (v, e) = (vk::Viewport::from(mirrored.viewport), vk::Viewport::from(mirrored.extra[0].0));
+            assert_eq!((v.min_depth, v.max_depth, e.min_depth, e.max_depth), (0.75, 0.0, 1.0, 0.5));
+            assert_eq!((v.x, v.width, e.width, mirrored.scissor, mirrored.stencil), (0.0, 10.0, 5.0, m.scissor, m.stencil));
+            // Mirroring twice is the draw's compare and range again (the write stays off).
+            let twice = mirrored.mirrored_depth().unwrap();
+            assert_eq!((twice.depth_compare, twice.viewport, twice.extra[0].0), (op, m.viewport, m.extra[0].0));
+        }
+        // The depth bounds test, the clamp range and the bias under the mirror (covdbz5c, R2 and R3): see `covdbz5c_mirror_matches_a_per_pixel_model`.
+        // Constant faces: front true and back false, back true and front false; the face ops and masks other than compare and write mask stay.
+        let fc = s.faces_const(true, false);
+        assert_eq!((fc.stencil[0].ops.3, fc.stencil[1].ops.3, fc.stencil[0].write_mask, fc.stencil[1].write_mask), (vk::CompareOp::ALWAYS, vk::CompareOp::NEVER, 0, 0));
+        assert_eq!((fc.stencil[1].ops.1, fc.stencil[1].compare_mask, fc.stencil[0].reference, fc.depth_compare), (vk::StencilOp::REPLACE, 0xFF, 7, vk::CompareOp::LESS));
+        let fc = s.faces_const(false, true);
+        assert_eq!((fc.stencil[0].ops.3, fc.stencil[1].ops.3), (vk::CompareOp::NEVER, vk::CompareOp::ALWAYS));
+        // One plane kept and the other forced is one piece's state, in either order.
+        assert_eq!(s.forced_pass(true, false).kept(false, true), s.kept(false, true).forced_pass(true, false));
+    }
+
+    /// Vulkan, Depth Bias: `o = dbclamp(m * slope + r * constant)` with `dbclamp(x)` = `min(x, clamp)` for a clamp above zero, `max(x, clamp)` for one below,
+    /// else `x`; Controlling the Viewport: `z_f = (maxDepth - minDepth) * z_c + minDepth` (clamped to the depth clamp range where there is one);
+    /// the depth bounds test passes where the stored value is in `[minDepthBounds, maxDepthBounds]`. The console's draw on a pixel that reads one tests
+    /// `compare(clamp01(z_f + o), 1.0)` and the bounds against 1.0. The mirrored state tests `compare'(clamp01(z_f' + o'), 0.0)` with no bounds test (or
+    /// no coverage). Real arithmetic over a grid of z_c, `m` and `r`: every op, viewport ranges with min > max, clamp ranges, bounds that hold 1.0 and that
+    /// do not, biases of both signs and a clamp of both signs.
+    #[test]
+    fn covdbz5c_mirror_matches_a_per_pixel_model() {
+        use vk::CompareOp as Op;
+        let cmp = |op: Op, a: f64, b: f64| match op {
+            Op::NEVER => false, Op::LESS => a < b, Op::EQUAL => a == b, Op::LESS_OR_EQUAL => a <= b,
+            Op::GREATER => a > b, Op::NOT_EQUAL => a != b, Op::GREATER_OR_EQUAL => a >= b, _ => true,
+        };
+        let dbclamp = |x: f64, c: f64| if c > 0.0 { x.min(c) } else if c < 0.0 { x.max(c) } else { x };
+        let ops = [Op::NEVER, Op::LESS, Op::EQUAL, Op::LESS_OR_EQUAL, Op::GREATER, Op::NOT_EQUAL, Op::GREATER_OR_EQUAL, Op::ALWAYS];
+        let ranges = [(0.0f32, 1.0f32), (0.25, 0.75), (1.0, 0.0), (0.75, 0.25), (0.5, 0.5), (0.0, 0.5)];
+        let clamps: [Option<[f32; 2]>; 3] = [None, Some([0.0, 1.0]), Some([0.125, 0.875])];
+        let bounds: [Option<[f32; 2]>; 4] = [None, Some([0.0, 1.0]), Some([0.5, 0.75]), Some([0.25, 1.0])];
+        let bias: [(f32, f32, f32); 5] = [(0.0, 0.0, 0.0), (0.001, 0.0, 0.002), (-0.001, 0.0, -0.002), (0.01, 0.003, 0.0), (-0.01, -0.003, 0.5)];
+        let (mut checked, mut dropped) = (0u32, 0u32);
+        for op in ops {
+            for (lo, hi) in ranges {
+                for clamp in clamps {
+                    for bnd in bounds {
+                        for (constant, limit, slope) in bias {
+                            let mut s = plain();
+                            s.depth_test = true;
+                            s.depth_write = true;
+                            s.depth_compare = op;
+                            s.viewport = Viewport::from(vk::Viewport { x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: lo, max_depth: hi });
+                            s.clamp_range = clamp.map(|c| c.map(f32::to_bits));
+                            s.depth_bounds_test = bnd.is_some();
+                            s.depth_bounds = bnd.unwrap_or([0.0, 1.0]).map(f32::to_bits);
+                            s.depth_bias_enable = constant != 0.0 || slope != 0.0;
+                            s.depth_bias = [constant, limit, slope].map(f32::to_bits);
+                            let console = |zc: f64, m: f64, r: f64| {
+                                let mut zf = (f64::from(hi) - f64::from(lo)) * zc + f64::from(lo);
+                                if let Some([a, b]) = clamp {
+                                    zf = zf.clamp(f64::from(a), f64::from(b));
+                                }
+                                let o = if s.depth_bias_enable { dbclamp(m * f64::from(slope) + r * f64::from(constant), f64::from(limit)) } else { 0.0 };
+                                let in_bounds = bnd.is_none_or(|[a, b]| f64::from(a) <= 1.0 && 1.0 <= f64::from(b));
+                                in_bounds && cmp(op, (zf + o).clamp(0.0, 1.0), 1.0)
+                            };
+                            let mirrored = s.mirrored_depth();
+                            let Some(mir) = mirrored else {
+                                // Dropped only by a bounds test that fails for the stored one: the console passes no fragment there.
+                                dropped += 1;
+                                assert!(bnd.is_some_and(|[a, b]| !(a <= 1.0 && 1.0 <= b)));
+                                continue;
+                            };
+                            assert!(!mir.depth_bounds_test && !mir.depth_write);
+                            let (v, c) = (vk::Viewport::from(mir.viewport), mir.clamp_range.map(|c| c.map(|b| f64::from(f32::from_bits(b)))));
+                            let b = mir.depth_bias.map(|w| f64::from(f32::from_bits(w)));
+                            for zc in [0.0, 0.1, 0.25, 0.5, 0.9, 1.0] {
+                                for (m, r) in [(0.0, 1e-7), (0.01, 6e-8), (0.5, 1.0)] {
+                                    let mut zf = (f64::from(v.max_depth) - f64::from(v.min_depth)) * zc + f64::from(v.min_depth);
+                                    if let Some([a, bb]) = c {
+                                        zf = zf.clamp(a, bb);
+                                    }
+                                    let o = if mir.depth_bias_enable { dbclamp(m * b[2] + r * b[0], b[1]) } else { 0.0 };
+                                    let got = cmp(mir.depth_compare, (zf + o).clamp(0.0, 1.0), 0.0);
+                                    assert_eq!(got, console(zc, m, r), "{op:?} range {lo}..{hi} clamp {clamp:?} bounds {bnd:?} bias {constant} {limit} {slope} zc {zc} m {m} r {r}");
+                                    checked += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000 && dropped > 0, "{checked} {dropped}");
+    }
+
+    /// `mirror_bias_exact` (R3): no bias, a zero constant factor, a fixed-point attachment, or the FLOAT representation are exact; a float attachment under
+    /// Vulkan's own unit or a mantissa unit with a constant factor is not (r follows the exponent); an unresolvable unit is not.
+    #[test]
+    fn covdbz5c_the_bias_unit_decides_whether_the_mirror_is_exact() {
+        let float_caps = Capabilities { depth_bias_float: true, ..caps() };
+        let mut s = plain();
+        for float_attachment in [false, true] {
+            for c in [caps(), float_caps] {
+                assert!(s.mirror_bias_exact(c, float_attachment), "no bias");
+            }
+        }
+        s.depth_bias_enable = true;
+        s.depth_bias = [0f32, 0.0, 0.5].map(f32::to_bits);
+        assert!(s.mirror_bias_exact(caps(), true), "slope only: no r");
+        s.depth_bias = [2f32, 0.0, 0.5].map(f32::to_bits);
+        for (unit, float_attachment, c, want) in [
+            (BiasUnit::Format, false, caps(), true),
+            (BiasUnit::Format, true, caps(), false),
+            (BiasUnit::Mantissa { exp: -20 }, true, caps(), false),
+            (BiasUnit::Constant { exp: -24, bits: 16 }, false, caps(), true),
+            (BiasUnit::Constant { exp: -24, bits: 0 }, true, float_caps, true),
+            (BiasUnit::Constant { exp: -24, bits: 0 }, true, caps(), false),
+            (BiasUnit::Constant { exp: 127, bits: 24 }, false, caps(), false),
+        ] {
+            s.bias_unit = unit;
+            assert_eq!(s.mirror_bias_exact(c, float_attachment), want, "{unit:?} float {float_attachment}");
+        }
+        // Must change nothing: a mirror of a draw without bias, bounds or clamp keeps all three as they were.
+        let mut plain = plain();
+        plain.depth_test = true;
+        let m = plain.mirrored_depth().unwrap();
+        assert_eq!((m.depth_bias, m.depth_bias_enable, m.depth_bounds_test, m.clamp_range), (plain.depth_bias, false, false, None));
+    }
 }
 
 #[cfg(test)]
@@ -1444,7 +2070,7 @@ mod feedback_tests {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST, primitive_restart: false, rasterizer_discard: false, polygon_mode: vk::PolygonMode::FILL,
             cull: vk::CullModeFlags::NONE, front: vk::FrontFace::COUNTER_CLOCKWISE, line_width: 1f32.to_bits(), depth_bias_enable: false, depth_bias: [0; 3],
             depth_test: false, depth_write: false, depth_compare: vk::CompareOp::ALWAYS, depth_bounds_test: false, depth_bounds: [0; 2],
-            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, pa: PaEmit::default(), feedback,
+            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, pa: PaEmit::default(), feedback, fsr: Fsr::default(),
             stencil_test: false, stencil: [face; 2], samples: vk::SampleCountFlags::TYPE_1, sample_locations: Locations::Standard, depth_attached: false, sample_mask: [!0; 2], alpha_to_coverage: false,
             alpha_to_one: false, colors: [BlendSlot::default(); 8], color_count: 0, blend_constants: None, logic_enable: false, logic_op: None,
             bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX), extra: Vec::new(),

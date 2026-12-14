@@ -124,7 +124,7 @@ pub(crate) fn attempt_batch() -> WitnessBatch {
     let layout = NativeLayout::for_game(&desc).unwrap();
     let base = 0x20_0000;
     let depth = PlaneLayout::from_native(base, desc, &layout, 1);
-    let proof = DepthLayout { depth, stencil: None };
+    let proof = DepthLayout { depth: Some(depth), stencil: None, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact };
     for (supplied, layers, stencil, expected) in [
         (None, 2, StencilPlane::Absent, Err(DsPlane::Depth.layout_error())),
         (Some(proof), 3, StencilPlane::Absent, Err(DsPlane::Depth.layout_error())),
@@ -443,13 +443,14 @@ pub(crate) fn sparse_device_batch() -> WitnessBatch {
         .tiling(vk::ImageTiling::OPTIMAL).usage(ask.usage).initial_layout(vk::ImageLayout::UNDEFINED);
     {
         let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(SPARSE_CREATE_ROW, "vk_create", 0));
-        assert_eq!(with_failures(&[Call::CreateImage], || take_sparse_creation(&mut evaluation, &c.device, &info)),
+        assert_eq!(with_failures(&[Call::CreateImage], || take_sparse_creation(&mut evaluation, &c.device, &info, None)),
             Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
     }
-    let image = {
+    let (image, made_mutable) = {
         let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(SPARSE_CREATE_ROW, "vk_create", 1));
-        take_sparse_creation(&mut evaluation, &c.device, &info).unwrap()
+        take_sparse_creation(&mut evaluation, &c.device, &info, None).unwrap()
     };
+    assert!(!made_mutable);
     {
         let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(SPARSE_PROPERTIES_ROW, "format_offer", 1));
         let props = take_sparse_properties(&mut evaluation, &mut state.probe(), &ask).unwrap();

@@ -16,12 +16,17 @@
 //!   helper, `planes::dcc_code_value`);
 //! * fixlive5b, keys that differ (`dcckeymap.rs`, addrlib's `HwlComputeDccAddrFromCoord`): the key of every tile of the image is found at its place and
 //!   classed. 0xFF tiles keep the data bytes, a clear code's tiles are written as the code's colour, 0x10 (comp to single) tiles take the colour of the
-//!   first texel of their block (Mesa radv: the clear writes the colour into the data and the key says "single"), all in the PC way: the plain upload
-//!   first, then `vkCmdClearColorImage` of a small patch image and one `vkCmdCopyImage` of every clear rectangle (`dcccompose.rs`), and for 0x10 a
-//!   gather and doubling of copies through one scratch image. No per-texel CPU loop: the CPU walks tiles (8x8, 8x4 or 4x4 texels), never texels;
-//! * 0x20 (the colour is in the writer's `CB_COLORn_CLEAR_WORD0/1`): `texture_dcc_register_clear_unread`, a T# has no clear colour field (RDNA2 ISA
-//!   Table 45) and radv runs a fast clear eliminate before a texture reads such an image (`radv_cmd_buffer.c`), so what the PS5 returns for the block read
-//!   through a T# is given by no source; the target bind (`partclear.rs`) takes the registers when it binds the metadata;
+//!   first texel of the 256 byte block they lie in (fixlive5c, every texel size: Mesa radv `radv_meta_clear.c` stores the clear value at the first texel of
+//!   every block of addrlib's `Block256_2d`, `dcckeymap::block_dims`), all in the PC way: the plain upload
+//!   first, then for 0x10 a gather and doubling of copies through one scratch image, then `vkCmdClearColorImage` of a small patch image and one
+//!   `vkCmdCopyImage` of every clear rectangle (`dcccompose.rs`). No per-texel CPU loop: the CPU walks tiles (8x8, 8x4 or 4x4 texels), never texels;
+//! * fixlive5c, 0x20 (the colour is in the writer's `CB_COLORn_CLEAR_WORD0/1`): a T# has no clear colour field (RDNA2 ISA Table 45), so the colour
+//!   is the registers' the writer set. The engine records them with the writer's format and swap when it applies a register clear to a target
+//!   (`ActiveImages::register_clear_words`, by the target's base); the 0x20 tiles of a texture at that base are cleared to the colour those words make
+//!   (`register_value`: the target's own `metaclear::dcc_clear`, bit for bit through Vulkan), best evidence named (the fast clear eliminate pass expands such
+//!   a block with those registers, `radv_cmd_buffer.c`; no source gives a T# read of an uneliminated block any other value). A texture with no writer
+//!   recorded stays `texture_dcc_register_clear_unread`; a writer of another format `texture_dcc_register_writer_format`; the target bind
+//!   (`partclear.rs`) is unchanged;
 //! * a byte that is no code and not 0xFF (a compressed block): `texture_dcc_block_encoded`. Checked against the local texts of Mesa (`mesa-addrlib`,
 //!   `mesa-addrlib-mem`, `mesa-rsrc`, `mesa-registers`, `mesa-sid`, `mesa-shadow`, `r6c`, `r8m`) and PAL (`pal-gfx10`, `pal-gfx9-pm4`): they give the place, size,
 //!   clear codes and init values of DCC, and decompress with the hardware's own pass (`radv_decompress_dcc`); no text gives the bits of a compressed block.
@@ -52,27 +57,571 @@ pub(in crate::gpu::native_frame::images) mod why {
     pub const COMPOSE_UNOFFERED: &str = "texture_dcc_keys_compose_unoffered";
     /// A key that is no clear code and not uncompressed: a compressed block, whose encoding no public source gives.
     pub const BLOCK_ENCODED: &str = "texture_dcc_block_encoded";
+    /// 0x20 keys whose writer's registers were recorded for another format than the texture's image (the words are packed for the writer's format).
+    pub const REGISTER_WRITER_FORMAT: &str = "texture_dcc_register_writer_format";
+    /// The backing was exposed to a host CPU writer or the mapping changed.
+    pub const FILL_CPU_WRITABLE: &str = "dcc_carried_fill_cpu_writable";
+    /// The range under a carried fill is not one mapped direct allocation run (flexible memory, several allocations, unmapped, discontinuous): the memory
+    /// manager keeps its CPU-writer fact only for direct allocations (`mem::DmemBlock`).
+    pub const FILL_BACKING_UNKNOWN: &str = "dcc_carried_fill_backing_unknown";
+    /// A live image asks for metadata from a fill whose carry proof ended.
+    pub const FILL_STALE: &str = "dcc_carried_fill_stale";
+}
+
+/// What the engine knows of a carried fill's memory against the title's own CPU code (fixlive5d).
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_frame::images) enum Proof {
+    /// The direct allocation under the fill has had no CPU-writable map or alias (`mem::direct_backing_current`): the title's CPU code cannot store there
+    /// (the PS5 mapping has no CPU write bit), so no event is owed. Re-judged at a flip when the memory manager's map generation moved.
+    Protected(crate::mem::DirectBacking),
+    /// No proof for carrying this fill past the flip.
+    Unproven(&'static str),
+}
+
+/// One carried metadata fill: the range, the held-copy table's event number when it was last judged fresh, and its proof.
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_frame::images) struct Carried {
+    pub lo: u64,
+    pub hi: u64,
+    pub stamp: u64,
+    pub proof: Proof,
+    generation: u64,
+    /// A CPU-writable fill's write-watch claim (`mem::cell_watch`): its direct backing and the ledger stamp taken before the backing was looked up.
+    /// It carries the fill past a flip only while the watch proves the CPU left the bytes alone since (`carried_watch`). None: no claim, dropped at a flip.
+    watch: Option<(crate::mem::DirectBacking, u64)>,
+}
+
+impl Carried {
+    fn piece(self, lo: u64, hi: u64) -> Self {
+        let cut = |b: crate::mem::DirectBacking| crate::mem::DirectBacking { physical: b.physical + (lo - self.lo), len: hi - lo, ..b };
+        let proof = match self.proof {
+            Proof::Protected(b) => Proof::Protected(cut(b)),
+            other => other,
+        };
+        Self { lo, hi, proof, watch: self.watch.map(|(b, s)| (cut(b), s)), ..self }
+    }
+
+    fn split_backing(self, writers: &dyn WriterProof, watch: Option<u64>) -> Option<Vec<Self>> {
+        // A full backing can fail solely because one direct allocation has
+        // different exposure records. Each run then needs its own proof.
+        let runs = writers.backing_runs(self.lo, self.hi, self.generation)?;
+        if !(2..=CARRIED_CAP).contains(&runs.len()) || writers.writable_import_alias(self.lo, self.hi) {
+            return None;
+        }
+        let first = runs[0].backing;
+        let mut parts = Vec::with_capacity(runs.len());
+        let mut at = self.lo;
+        let mut protected = false;
+        for run in runs {
+            let hi = run.guest.checked_add(run.backing.len)?;
+            if run.guest != at || hi <= at || hi > self.hi || hi & 3 != 0
+                || run.backing.lifetime != first.lifetime
+                || run.backing.physical != first.physical.checked_add(at - self.lo)?
+            {
+                return None;
+            }
+            let (proof, claim) = if run.writer_protected {
+                protected = true;
+                (Proof::Protected(run.backing), None)
+            } else {
+                (Proof::Unproven(why::FILL_CPU_WRITABLE), watch.map(|s| (run.backing, s)))
+            };
+            parts.push(Self { lo: at, hi, proof, watch: claim, ..self });
+            at = hi;
+        }
+        if !(at == self.hi && protected && self.generation == writers.generation()) {
+            return None;
+        }
+        // A CPU-writable part takes its claim as a whole fill's does (`meta_carry_note`): the CPU's writes from before the fill dated by one take of
+        // its own range, only once the parts are accepted. No date: the part keeps the undated stamp and a mark from before refuses it.
+        for part in &mut parts {
+            if let Some((backing, since)) = part.watch {
+                part.watch = Some((backing, writers.date_marks_since(part.lo, part.hi, since).unwrap_or(since)));
+            }
+        }
+        Some(parts)
+    }
+}
+
+/// What the memory manager says of the allocations under carried fills (the seam of the tests: a made-up kernel report; `KernelWriters` asks the real one).
+pub(in crate::gpu::native_frame::images) trait WriterProof {
+    /// `mem::MAP_GEN` now (every map, unmap and protect bumps it).
+    fn generation(&self) -> u64;
+    /// `mem::direct_backing`: the one direct allocation run under `[lo, hi)`, if there is one.
+    fn backing(&self, lo: u64, hi: u64) -> Option<crate::mem::DirectBacking>;
+    /// The split direct runs for the same map generation, in guest address order.
+    fn backing_runs(&self, _lo: u64, _hi: u64, _generation: u64) -> Option<Vec<crate::mem::BackingRun>> { None }
+    /// `mem::direct_backings_current`: for each backing, whether no CPU writer was exposed to it since (one lock for all).
+    fn current(&self, backings: &[crate::mem::DirectBacking]) -> Vec<bool>;
+    /// Host import views may have independent writable permissions.
+    fn writable_import_alias(&self, _lo: u64, _hi: u64) -> bool { false }
+    /// Preserve proven subranges when a backing was only partially exposed.
+    fn protected_parts(&self, _backing: crate::mem::DirectBacking) -> Vec<(u64, u64)> { Vec::new() }
+    /// `mem::cell_watch::stamp` where write watching can answer. None: no watch, a CPU-writable fill keeps no claim.
+    fn watch_stamp(&self) -> Option<u64> { None }
+    /// Date the CPU's earlier writes over guest `[lo, hi)`: one take of its write marks (they are reset, every other reader of them is told), then the
+    /// watch stamp just after that take alone. A page the CPU wrote before the fill (a title's own clear of the allocation) stays marked for good in a
+    /// native boot, so without this take a CPU-writable fill is refused at its first flip for a write that came before it (`cell_watch::Refusal::Marked`).
+    /// None: the take cannot be made or raced another take, and the caller keeps its undated stamp (the mark then refuses as before).
+    fn date_marks(&self, _lo: u64, _hi: u64) -> Option<u64> { None }
+    /// `date_marks` for a claim whose undated stamp is `since` (`watch_stamp`, read when the claim began). Another consumer's take over the range
+    /// numbered after `since` has already reset a page the CPU wrote at an unknown time, perhaps after the claim's writer; the stamp after this take
+    /// would hide it, so then None and the claim keeps `since` (its check sees that reset). The default is `date_marks`, which knows no `since`.
+    fn date_marks_since(&self, lo: u64, hi: u64, _since: u64) -> Option<u64> { self.date_marks(lo, hi) }
+    /// `mem::cell_watch::unwritten_since`: the CPU left guest `view` (its only view of `backing`) unwritten since `stamp`. No watch refuses.
+    fn unwritten_since(&self, _view: (u64, u64), _backing: crate::mem::DirectBacking, _stamp: u64, _map: u64)
+        -> Result<(), crate::mem::cell_watch::Refusal> { Err(crate::mem::cell_watch::Refusal::Unwatched) }
+}
+
+/// The process's own memory manager.
+pub(in crate::gpu::native_frame::images) struct KernelWriters;
+
+impl WriterProof for KernelWriters {
+    fn generation(&self) -> u64 {
+        crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn backing(&self, lo: u64, hi: u64) -> Option<crate::mem::DirectBacking> {
+        crate::mem::direct_backing(lo, hi)
+    }
+
+    fn backing_runs(&self, lo: u64, hi: u64, generation: u64) -> Option<Vec<crate::mem::BackingRun>> {
+        crate::mem::direct_backing_runs(generation, &[(lo, hi)])
+    }
+
+    fn current(&self, backings: &[crate::mem::DirectBacking]) -> Vec<bool> {
+        crate::mem::direct_backings_current(backings)
+    }
+    fn writable_import_alias(&self, lo: u64, hi: u64) -> bool {
+        crate::mem::has_writable_import_alias(lo, hi)
+    }
+    fn protected_parts(&self, backing: crate::mem::DirectBacking) -> Vec<(u64, u64)> {
+        crate::mem::direct_backing_protected_parts(backing)
+    }
+    fn watch_stamp(&self) -> Option<u64> {
+        (crate::mem::write_watched() && !crate::sections::on()).then(crate::mem::cell_watch::stamp)
+    }
+    fn date_marks(&self, lo: u64, hi: u64) -> Option<u64> {
+        // No undated stamp to order against: the ledger's number now (no earlier take is then after it).
+        self.date_marks_since(lo, hi, crate::mem::cell_watch::stamp())
+    }
+    fn date_marks_since(&self, lo: u64, hi: u64, since: u64) -> Option<u64> {
+        // The shared take of a live cell claim (`live.rs::take_cell_marks`): not while the probe owns the marks, never over a writable import alias.
+        if hi <= lo || !crate::mem::write_watched() || crate::sections::on() || crate::gpu::native_frame::wwprobe::on()
+            || crate::mem::has_writable_import_alias(lo, hi)
+        { return None; }
+        // Caller 7 is the "other" bucket of `mem::WW_WHO_NAMES`, as the cell claims'. The ledger decides the date (`cell_watch::dated_stamp`): this
+        // take alone moved it, and no earlier take after `since` hid a write over the range.
+        crate::mem::cell_watch::dated_stamp(lo, hi, since, |pages| crate::gpu::precache::take_written_for(lo, hi - lo, pages, None, 7))
+    }
+    fn unwritten_since(&self, view: (u64, u64), backing: crate::mem::DirectBacking, stamp: u64, map: u64)
+        -> Result<(), crate::mem::cell_watch::Refusal> {
+        crate::mem::cell_watch::unwritten_since(view, backing, stamp, map)
+    }
 }
 
 /// The most lines this rule prints in a session.
 pub(in crate::gpu::native_frame::images) const LINE_CAP: u32 = 64;
 
+/// The most carried fills tracked between two flips (a fill is one entry; a game's metadata clear is a handful a frame). Over it, at the flip, every fill
+/// the engine holds is dropped, as a replay frame start drops them (named in a line and `carried_dropped.1`): never a fill carried with no record.
+pub(in crate::gpu::native_frame::images) const CARRIED_CAP: usize = 1 << 12;
+
 /// Guest ranges GPU commands wrote since boot (live only, never reset by a frame), and whether a write of unknown extent ran.
 #[derive(Default)]
 pub(in crate::gpu::native_frame::images) struct MetaWrites {
+    probe: Option<Box<DccProbe>>,
     touched: RangeSet,
     unknown: u32,
     first_unknown_frame: Option<u64>,
     /// The (texture base, reason) pairs a line was printed for.
     pub(in crate::gpu::native_frame::images) said: BTreeSet<(u64, &'static str)>,
     lines: u32,
+    /// The metadata fills the engine holds (`refills.meta`) and the held-copy table's event number when each was noted (`meta_carry_note`): live only.
+    /// A fill carried across frames is dropped when an event of that table (the port's own CP write, a map change, the title's stream chunk) names its
+    /// range after its number (`meta_carried_flip`). Entries are (lo, hi, event number, proof of the memory's CPU writers).
+    pub(in crate::gpu::native_frame::images) carried: Vec<Carried>,
+    /// Fill spans dropped by a stale decision, and by the cap, since boot.
+    pub(in crate::gpu::native_frame::images) carried_dropped: (u64, u64),
+    /// Separate lifetime counts of lost host-writer proof and unknown backing.
+    pub(in crate::gpu::native_frame::images) unproven_dropped: [u64; 2],
+    /// CPU-writable fill spans a write-watch claim carried past a flip, and the ones it refused (both in `unproven_dropped[0]`'s family), since boot.
+    pub(in crate::gpu::native_frame::images) watch_kept: u64,
+    pub(in crate::gpu::native_frame::images) watch_refused: u64,
+    /// Expired fill bytes. A newer proved fill removes precisely its own span.
+    stale: RangeSet,
+    /// Last sampled map and event generations for the pre-bind fast path.
+    pub(in crate::gpu::native_frame::images) map_gen_seen: u64,
+    event_seen: u64,
+    pub(in crate::gpu::native_frame::images) proven_checks: u64,
+    /// The reasons (`FILL_CPU_WRITABLE`, `FILL_BACKING_UNKNOWN`) a line was printed for.
+    said_fill: [bool; 2],
+    /// Why each carried CPU-writable fill span ended (`drop_carried`'s cause: a `cell_watch::Refusal` name, `flip_unproven`, `writer_exposed`) and how many
+    /// spans each cause ended since boot, in the order first seen. The stream row counts the refusals (`watch_refused`) without a cause; a cause a
+    /// refusal never named cannot be told from a log of it.
+    drop_causes: Vec<(&'static str, u64)>,
+    /// The memory manager's answers; None: the process's own (`KernelWriters`). Set by tests with a made-up kernel report.
+    pub(in crate::gpu::native_frame::images) writers: Option<Box<dyn WriterProof + Send + Sync>>,
+    /// The cells whole stores through an image's DCC T# covered since a fill last named its metadata (`store_proved_dcc_overwrite`): live only, by image base.
+    superseding: std::collections::BTreeMap<u64, Superseding>,
+    /// Carried fill pieces a proven store retired (no stale mark) since boot.
+    pub(in crate::gpu::native_frame::images) superseded: u64,
+    /// Stale spans (a fill whose proof already ended) a later proven store rewrote whole and retired, since boot.
+    pub(in crate::gpu::native_frame::images) stale_retired: u64,
+}
+
+/// The most images `superseding` tracks; over it every partial record is forgotten (a cover is then counted again, never assumed).
+const SUPERSEDING_CAP: usize = 256;
+
+/// One image's covered cells: its metadata `[lo, hi)` and (levels, layers) when the first was covered (another extent starts over), and the (level, layer)s.
+/// path86: `since` is the held-copy table's event number before the first cell was covered, the oldest version of any cell's keys in the record. A
+/// stale span retires only when no CPU event named its bytes after it (`stale_superseded`), and a carried fill that lost its CPU-writer proof at an
+/// unknown time resets every record over its bytes (`drop_carried`): a cover older than the loss never counts.
+struct Superseding {
+    span: (u64, u64),
+    shape: (u32, u32),
+    cells: BTreeSet<(u32, u32)>,
+    since: u64,
+}
+
+/// The metadata of `cells` of the image `s` describes, inside `[lo, hi)` (`texture_dcc_view_parts`: each level's bytes of slice 0, moved to each layer).
+/// A part other levels share (the tail block) only once every one of them is covered in that layer. None where a level's bytes are not proven.
+fn superseded_parts(s: &TextureSpec, (levels, layers): (u32, u32), cells: &BTreeSet<(u32, u32)>, lo: u64, hi: u64) -> Option<Vec<(u64, u64)>> {
+    let slice = (hi - lo) / u64::from(layers.max(1));
+    let rel = (0..levels).map(|level| match texture_dcc_view_parts(s, (level, level), (0, 1))?.as_slice() {
+        &[(a, b)] if lo <= a && a < b && b <= lo + slice => Some((a - lo, b - lo)),
+        _ => None,
+    }).collect::<Option<Vec<_>>>()?;
+    let mut parts: Vec<(u64, u64)> = cells.iter().filter(|&&(level, layer)| {
+        let (a, b) = rel[level as usize];
+        (0..levels).all(|other| {
+            let (c, d) = rel[other as usize];
+            d <= a || b <= c || cells.contains(&(other, layer))
+        })
+    }).map(|&(level, layer)| {
+        let (a, b) = rel[level as usize];
+        let at = lo + u64::from(layer) * slice;
+        (at + a, at + b)
+    }).collect();
+    parts.sort_unstable();
+    parts.dedup();
+    Some(parts)
+}
+
+// Diagnostic history only. The image lock serializes the events. They describe
+// the store's observations, not GPU completion or a proof of any key's value.
+const DCC_EVENT_CAP: usize = 8192;
+type DccEvent = (u64, u64, &'static str, Option<u64>);
+
+#[derive(Debug)]
+struct DccSkip {
+    index: usize,
+    cmd: super::super::super::live::DccCommandId,
+    words: [u32; 8],
+    view: Option<Span>,
+    slices: Option<(u32, u32)>,
+}
+
+// This range watch keeps the latest observations after the broad capture caps out.
+// It reports event order only, not the queue or completion of a write.
+const DCC_WATCH_EVENTS: usize = 8;
+const DCC_WATCH_LINES: usize = 8;
+
+struct DccWatch {
+    image: u64,
+    range: (u64, u64),
+    first_frame: u64,
+    events: std::collections::VecDeque<DccEvent>,
+    last_fill: Option<DccEvent>,
+    // Skipped storage writes over the range and the newest one's frame and
+    // command. None: the skip scope was not the captured command.
+    skips: u64,
+    last_skip: Option<(DccEvent, u64, Option<super::super::super::live::DccCommandId>)>,
+    lines: std::sync::atomic::AtomicUsize,
+}
+
+impl DccWatch {
+    fn parse(value: &str) -> Option<Self> {
+        let mut fields = value.split(',');
+        let hex = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+        let image = hex(fields.next()?)?;
+        let lo = hex(fields.next()?)?;
+        let hi = hex(fields.next()?)?;
+        let first_frame = fields.next()?.parse().ok()?;
+        if image == 0 || lo >= hi || fields.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            image, range: (lo, hi), first_frame,
+            events: std::collections::VecDeque::with_capacity(DCC_WATCH_EVENTS),
+            last_fill: None,
+            skips: 0,
+            last_skip: None,
+            lines: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn note(&mut self, event: DccEvent) {
+        let (lo, hi, source, _) = event;
+        if lo >= hi || lo >= self.range.1 || hi <= self.range.0 {
+            return;
+        }
+        if source == "fill" {
+            self.last_fill = Some(event);
+        }
+        if self.events.len() == DCC_WATCH_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+
+    fn note_skip(&mut self, event: DccEvent, frame: u64, cmd: Option<super::super::super::live::DccCommandId>) {
+        let (lo, hi, _, _) = event;
+        if lo >= hi || lo >= self.range.1 || hi <= self.range.0 {
+            return;
+        }
+        self.skips += 1;
+        self.last_skip = Some((event, frame, cmd));
+    }
+
+    // Live flips reap images without calling the replay store's begin_frame.
+    // Use the same frame clock as display_trace even after the early command cap.
+    fn selected_frame(&self, image: u64, frames: &std::sync::atomic::AtomicU64) -> Option<u64> {
+        if image != self.image { return None; }
+        let frame = frames.load(std::sync::atomic::Ordering::Relaxed);
+        self.selects(image, frame).then_some(frame)
+    }
+
+    fn selects(&self, image: u64, frame: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        image == self.image && frame >= self.first_frame
+            && self.lines.load(Relaxed) < DCC_WATCH_LINES
+            && self.lines.fetch_add(1, Relaxed) < DCC_WATCH_LINES
+    }
+}
+
+// Why a span became stale (`drop_carried`): "cap", "flip_unproven" (no CPU-writer
+// proof at a flip), "history_lost" (the held-copy table lost its log),
+// "event_after_stamp" (a table event named the span after the fill's stamp) or
+// "writer_exposed" (a map change exposed the backing to a CPU writer). Observation
+// order only: `reader` is the command in scope, None at a flip.
+const DCC_STALE_ORIGINS: usize = 1024;
+const DCC_STALE_REPORTS: usize = 32;
+
+#[derive(Debug)]
+struct DccStaleOrigin {
+    serial: u64,
+    lo: u64,
+    hi: u64,
+    cause: &'static str,
+    reason: Option<&'static str>,
+    stamp: Option<u64>,
+    now: u64,
+    frame: u64,
+    history: Option<usize>,
+    reader: Option<super::super::super::live::DccCommandId>,
+}
+
+#[derive(Default)]
+struct DccProbe {
+    watch: Option<DccWatch>,
+    refill_watch: Option<DccWatch>,
+    events: Vec<DccEvent>,
+    // Stamps are observation order only. A CP reservation can precede a failed
+    // copy and a shader reservation may name more bytes than it stored.
+    arena: std::collections::VecDeque<(u64, GuestRange, Option<super::super::super::live::DccCommandId>)>,
+    home_reports: std::sync::atomic::AtomicUsize,
+    bind_reports: std::sync::atomic::AtomicUsize,
+    // The same cap as events. Store descriptor provenance only for the
+    // skip-storage subset, ordered by its primary history index.
+    skips: Vec<DccSkip>,
+    truncated: bool,
+    reported: std::sync::atomic::AtomicUsize,
+    clear_checks: std::sync::atomic::AtomicUsize,
+    stale_origins: std::collections::VecDeque<DccStaleOrigin>,
+    stale_serial: u64,
+    // One refusal sample per (origin, site), DCC_STALE_REPORTS a session.
+    stale_reports: std::sync::atomic::AtomicUsize,
+    stale_said: std::sync::Mutex<BTreeSet<(u64, &'static str, u32)>>,
+}
+
+impl DccProbe {
+    fn stale_origin(&mut self, lo: u64, hi: u64, cause: &'static str, reason: Option<&'static str>, stamp: Option<u64>, now: u64) {
+        if self.stale_origins.len() == DCC_STALE_ORIGINS {
+            self.stale_origins.pop_front();
+        }
+        self.stale_serial += 1;
+        // The drop-carried event was just pushed unless the history is capped.
+        let history = (!self.truncated).then(|| self.events.len().wrapping_sub(1));
+        self.stale_origins.push_back(DccStaleOrigin {
+            serial: self.stale_serial, lo, hi, cause, reason, stamp, now,
+            frame: crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed),
+            history, reader: super::super::super::live::dcc_probe_reader(),
+        });
+    }
+
+    fn note_watchers(&mut self, event: DccEvent) {
+        if let Some(watch) = &mut self.watch {
+            watch.note(event);
+        }
+        if let Some(watch) = &mut self.refill_watch {
+            watch.note(event);
+        }
+    }
+
+    fn history(&self, lo: u64, hi: u64) -> String {
+        let mut hits = self.events.iter().enumerate().filter(|(_, e)| e.0 < e.1 && e.0 < hi && lo < e.1);
+        let last = hits.clone().next_back();
+        let first = hits.find(|(_, e)| !e.2.starts_with("take-") && !e.2.starts_with("store-only-")
+            && !e.2.ends_with("-reset-all") && e.2 != "drop-carried");
+        let fill = self.events.iter().enumerate().rev().find(|(_, e)| e.0 < hi && lo < e.1 && e.2 == "fill");
+        format!("first={first:x?} last={last:x?} fill={fill:x?} truncated={}", self.truncated)
+    }
+
+    fn invalidators(&self, lo: u64, hi: u64) -> String {
+        let invalidators = self.events.iter().enumerate().filter(|(_, e)| {
+            e.0 < e.1 && e.0 < hi && lo < e.1 && matches!(e.2,
+                "buffer" | "skip-buffer" | "skip-storage" | "skip-target" | "skip-aux" |
+                "fill" | "bounded-reach" | "storage" | "color-bind" | "depth-bind" | "depth-dependency")
+        });
+        let skipped = invalidators.clone().filter(|(_, e)| e.2 == "skip-storage");
+        let describe = |hit: Option<(usize, &DccEvent)>| {
+            let Some((index, (lo, hi, source, word))) = hit else { return String::from("none") };
+            let mut out = format!("{{index={index:x} range={lo:#x}..{hi:#x} source={source} word_or_base={word:x?}");
+            if *source == "skip-storage" {
+                if let Ok(i) = self.skips.binary_search_by_key(&index, |s| s.index) {
+                    let skip = &self.skips[i];
+                    let cmd = crate::gpu::native_frame::compute::cmd_name(skip.cmd.at.cmd());
+                    let extent = if *hi == u64::MAX { "conservative" } else { "bounded" };
+                    out.push_str(&format!(" cmd={cmd} submit={} packet={:#x} gfx={} kind={} program={:016x?} draw_addr={:x?} t={:08x?} view={:x?} slices={:x?} extent={extent}",
+                        skip.cmd.at.submit, skip.cmd.at.packet, skip.cmd.gfx + 1, skip.cmd.kind, skip.cmd.program,
+                        skip.cmd.draw_shader_addrs, skip.words, skip.view, skip.slices));
+                } else {
+                    out.push_str(" cmd=unavailable");
+                }
+            }
+            out.push('}');
+            out
+        };
+        format!("first_invalidator={} last_invalidator={} first_skip_storage={} last_skip_storage={}",
+            describe(invalidators.clone().next()), describe(invalidators.rev().next()),
+            describe(skipped.clone().next()), describe(skipped.rev().next()))
+    }
 }
 
 impl MetaWrites {
+    #[cold]
+    pub(in crate::gpu::native_frame::images) fn probe_arena_declaration(&mut self, stamp: u64, r: GuestRange) {
+        let Some(p) = &mut self.probe else { return };
+        if p.arena.len() == 512 { p.arena.pop_front(); }
+        // Never attribute a CP reservation by the shared ledger's last command.
+        p.arena.push_back((stamp, r, super::super::super::live::dcc_probe_reader()));
+    }
+
+    pub(in crate::gpu::native_frame::images) fn enable_dcc_probe(&mut self) {
+        if std::env::var("DS_LIVE_DCC_PROBE").as_deref() == Ok("1") && self.probe.is_none() {
+            let watch = std::env::var("DS_LIVE_DCC_WATCH").ok().and_then(|value| DccWatch::parse(&value));
+            let refill_watch = std::env::var("DS_LIVE_DCC_REFILL_WATCH").ok().and_then(|value| DccWatch::parse(&value));
+            self.probe = Some(Box::new(DccProbe { watch, refill_watch, ..DccProbe::default() }));
+            crate::info!("NFRAME LIVE dcc_probe enabled (hex events: index, lo, hi, source, word_or_texture_base)");
+        }
+    }
+
+    #[inline]
+    pub(in crate::gpu::native_frame::images) fn probe_note(&mut self, lo: u64, hi: u64, source: &'static str, word: Option<u64>) {
+        if let Some(p) = self.probe.as_mut() {
+            p.note_watchers((lo, hi, source, word));
+            if p.events.len() < DCC_EVENT_CAP {
+                p.events.push((lo, hi, source, word));
+            } else {
+                p.truncated = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub(in crate::gpu::native_frame::images) fn probe_skip_storage(&mut self, lo: u64, hi: u64,
+        words: &[u32; 8], spec: Option<&TextureSpec>,
+    ) {
+        let Some(probe) = &mut self.probe else { return };
+        let event = (lo, hi, "skip-storage", spec.map(|s| s.t.base));
+        probe.note_watchers(event);
+        let index = probe.events.len();
+        let kept = index < DCC_EVENT_CAP;
+        if kept {
+            probe.events.push(event);
+        } else {
+            probe.truncated = true;
+        }
+        // Past the history cap the watches still name the skipped command. Its
+        // skip_command row then has no history index (usize::MAX), never a false one.
+        let cmd = super::super::super::live::dcc_probe_skip(if kept { index } else { usize::MAX });
+        let frame = crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        for watch in [&mut probe.watch, &mut probe.refill_watch].into_iter().flatten() {
+            watch.note_skip(event, frame, cmd);
+        }
+        let (true, Some(cmd)) = (kept, cmd) else { return };
+        let view = spec.map(|s| Span {
+            base: s.t.base,
+            lo: s.base_level,
+            hi: s.base_level.saturating_add(s.view_levels.saturating_sub(1)),
+            first: s.base_layer,
+            count: s.view_layers,
+        });
+        probe.skips.push(DccSkip { index, cmd, words: *words, view, slices: spec.map(|s| s.slices) });
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame::images) fn probe_for_test(&mut self) {
+        self.probe = Some(Box::default());
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame::images) fn probe_history_for_test(&self, lo: u64, hi: u64) -> String {
+        let probe = self.probe.as_ref().unwrap();
+        format!("{} {}", probe.history(lo, hi), probe.invalidators(lo, hi))
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame::images) fn probe_stale_origin_for_test(&self, lo: u64, hi: u64) -> Option<String> {
+        let probe = self.probe.as_ref().unwrap();
+        probe.stale_origins.iter().rev().find(|o| o.lo < hi && lo < o.hi).map(|o| format!("{o:x?}"))
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame::images) fn probe_stale_reports_for_test(&self) -> usize {
+        self.probe.as_ref().unwrap().stale_reports.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(in crate::gpu::native_frame::images) fn probing_dcc(&self) -> bool {
+        self.probe.is_some()
+    }
+
+    /// The carried fills held now by proof: (protected, cpu writable, backing unknown).
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame::images) fn proof_counts_of(carried: &[Carried]) -> [u64; 3] {
+        let n = |f: &dyn Fn(&Proof) -> bool| carried.iter().filter(|c| f(&c.proof)).count() as u64;
+        [
+            n(&|p| matches!(p, Proof::Protected(_))),
+            n(&|p| matches!(p, Proof::Unproven(r) if *r == why::FILL_CPU_WRITABLE)),
+            n(&|p| matches!(p, Proof::Unproven(r) if *r == why::FILL_BACKING_UNKNOWN)),
+        ]
+    }
+
+    /// The reasons a fill line was said for.
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame::images) fn said_fill_count(&self) -> usize {
+        self.said_fill.iter().filter(|&&b| b).count()
+    }
+
     /// Whether nothing is recorded (what a replay run must keep).
     #[cfg(test)]
     pub(in crate::gpu::native_frame::images) fn is_empty(&self) -> bool {
-        self.touched.len() == 0 && self.unknown == 0 && self.said.is_empty() && self.lines == 0
+        self.touched.len() == 0 && self.unknown == 0 && self.said.is_empty() && self.lines == 0 && self.carried.is_empty() && self.carried_dropped == (0, 0)
+            && self.unproven_dropped == [0; 2] && self.stale.len() == 0
+            && self.watch_kept == 0 && self.watch_refused == 0
+            && self.map_gen_seen == 0 && self.event_seen == 0
+            && self.proven_checks == 0 && self.said_fill == [false; 2] && self.drop_causes.is_empty()
+            && self.superseding.is_empty() && self.superseded == 0 && self.stale_retired == 0
     }
 }
 
@@ -95,6 +644,8 @@ pub(in crate::gpu::native_frame::images) struct Compose {
     pub clears: Vec<(vk::ClearColorValue, Vec<Rect>)>,
     /// The tiles of comp to single keys, each a rectangle of one tile of `tile` texels.
     pub singles: Vec<Rect>,
+    /// The first texel of the 256 byte block each of `singles` lies in (`dcckeymap::block_origin`), in the texel's own level and layer: where the colour is.
+    pub origins: Vec<(u32, u32)>,
     /// The tile size in texels.
     pub tile: (u32, u32),
 }
@@ -104,14 +655,402 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// the next frame (`RefillState::meta`), as a live game's fill of an earlier frame is the metadata the PS5 holds when a later frame reads it
     /// (Vulkan has no notion of a frame for memory's contents). Every void stays: a write over the bytes (`void_memory`), a write of unknown
     /// extent, a shader store through a DCC T#, a refused or skipped target or texture write, a bind that takes it. A saved-frame run starts each
-    /// frame from its save, which already holds the fill's bytes, so it drops them (as before: its frame start is the save's). Named limit: a CPU
-    /// store over carried metadata between frames is not seen (the live host keeps no watch); AMD's drivers write DCC metadata only on the GPU (Mesa
-    /// radv initialises DCC with a GPU fill, radeonsi with a clear dispatch), so a game's CPU does not write keys after a GPU fill (owner G391, best
-    /// evidence). Cost: one bool test per frame; a carried fill costs what a fill costs (a pass over the fills held when a write voids).
+    /// frame from its save, which already holds the fill's bytes, so it drops them (as before: its frame start is the save's). A CPU store over carried
+    /// metadata between frames (fixlive5c): the game's CPU writes are seen where the engine already sees them, as events of the held-copy table
+    /// (`copyfresh.rs`: the CP executor's bulk writes, the port's reads into the guest, the memory manager's map changes, the title's stream chunks),
+    /// not by a watch of pages; `meta_carry_note` stamps each fill and `meta_carried_flip` (at the flip, `fresh_flip`) drops a fill an event named after
+    /// its stamp. A plain CPU store the game makes with none of those events is not seen (the same limit every held copy of the engine has,
+    /// `copyfresh::UNPROVEN`; a per-flip page watch is not shipped, owner D173); AMD's drivers write DCC metadata only on the GPU (Mesa radv initialises DCC
+    /// with a GPU fill, radeonsi with a clear dispatch, `radv_cmd_buffer.c`), so that is not where a game's keys come from (owner G391, best evidence).
+    /// Only fills protected against host CPU writes may cross a live flip. A
+    /// mapping's actual host access and its aliases determine the writer proof.
     pub(in crate::gpu::native_frame::images) fn frame_start_meta(&mut self) {
         if !self.retirement.live_retire {
             self.refills.meta = metaclear::Pending::default();
         }
+    }
+
+    /// A proven metadata fill of `[lo, hi)` was taken (live only): the held-copy table's event number now is its stamp. The table's events are the points where
+    /// the game's CPU writes into guest memory are already seen without any watch (`copyfresh.rs`: the CP executor's own bulk writes, the port's reads into
+    /// the guest, the memory manager's map changes, the title's stream chunks), the same record the held images are retired by (`fresh.rs`). A fill made
+    /// later over the same range replaces the older entry. A failed whole backing lookup can split a continuous allocation
+    /// into its writer protection runs. The usual capture pays no split lookup.
+    pub(in crate::gpu::native_frame::images) fn meta_carry_note(&mut self, lo: u64, hi: u64) {
+        if !self.retirement.live_retire || hi <= lo || (lo | hi) & 3 != 0 {
+            return;
+        }
+        // (The store is a holder of the table before the stamp is taken, as for a copy: `fresh_use`.)
+        self.freshness.fresh.hold();
+        let stamp = self.freshness.fresh.stamp();
+        let w = &mut self.refills.meta_writes;
+        let kernel = KernelWriters;
+        let writers: &dyn WriterProof = match w.writers.as_deref() {
+            Some(b) => b,
+            None => &kernel,
+        };
+        // The generation is read before the backing: a map change between them only makes the next flip judge again.
+        let generation = writers.generation();
+        // The write-watch stamp is taken before the backing, as a live clip's (`live::ClipBinding::capture`): a CPU write from here on is a mark or a
+        // recorded reset the flip's check sees; a mark already there refuses the claim (its time is unknown).
+        let watch = writers.watch_stamp();
+        let backing = writers.backing(lo, hi);
+        let alias = backing.is_some() && writers.writable_import_alias(lo, hi);
+        let proof = match backing {
+            Some(b) if !alias && writers.current(&[b]).first() == Some(&true) => Proof::Protected(b),
+            Some(_) => Proof::Unproven(why::FILL_CPU_WRITABLE),
+            None => Proof::Unproven(why::FILL_BACKING_UNKNOWN),
+        };
+        // Only a CPU-writable direct backing with no import alias keeps a claim: an import view's writers set no mark here.
+        // The claim's stamp follows one take of the range's marks (`WriterProof::date_marks`): the CPU's writes from before the fill are dated before
+        // it, so only a store after the take marks the claim. No take: the stamp above stands and a mark from before refuses it, never assumed clean.
+        let claim = match (proof, backing) {
+            (Proof::Unproven(why::FILL_CPU_WRITABLE), Some(b)) if !alias => watch.map(|s| (b, writers.date_marks_since(lo, hi, s).unwrap_or(s))),
+            _ => None,
+        };
+        let carried = Carried { lo, hi, stamp, proof, generation, watch: claim };
+        let parts = match proof {
+            Proof::Unproven(why::FILL_BACKING_UNKNOWN) => carried.split_backing(writers, watch),
+            _ => None,
+        };
+        if w.carried.is_empty() {
+            w.event_seen = stamp;
+            w.map_gen_seen = generation;
+        }
+        w.stale.remove(lo, hi);
+        // The fill is newer than every store counted over its span: those cells start over.
+        w.superseding.retain(|_, s| s.span.1 <= lo || hi <= s.span.0);
+        // Match Pending::add: an older record owns only its portions outside
+        // the newer fill. A split keeps the original stamp and physical basis.
+        let mut tail = None;
+        w.carried.retain_mut(|c| {
+            if c.hi <= lo || c.lo >= hi { return true }
+            if c.lo < lo {
+                if c.hi > hi { tail = Some(c.piece(hi, c.hi)); }
+                *c = c.piece(c.lo, lo);
+                true
+            } else if c.hi > hi {
+                *c = c.piece(hi, c.hi);
+                true
+            } else {
+                false
+            }
+        });
+        w.carried.extend(tail);
+        // Splitting a record cannot consume the budget of unrelated fills.
+        let budget = CARRIED_CAP.saturating_sub(w.carried.len());
+        if let Some(parts) = parts.filter(|parts| parts.len() <= budget) {
+            w.carried.extend(parts);
+        } else {
+            w.carried.push(carried);
+        }
+    }
+
+    /// One line per reason a carried fill is unproven (a session), under the same cap as the key lines (`LINE_CAP`; nothing is dropped silently).
+    fn carried_fill_line(&mut self, reason: &'static str, lo: u64, hi: u64) {
+        let w = &mut self.refills.meta_writes;
+        let at = usize::from(reason == why::FILL_BACKING_UNKNOWN);
+        if std::mem::replace(&mut w.said_fill[at], true) {
+            return;
+        }
+        if w.lines >= LINE_CAP {
+            if w.lines == LINE_CAP {
+                w.lines += 1;
+                crate::info!("NFRAME LIVE dcc keys: {LINE_CAP} lines printed, later ones are not (cap)");
+            }
+            return;
+        }
+        w.lines += 1;
+        crate::info!("NFRAME LIVE dcc fills: first carried fill {lo:#x}+{:#x} dropped: {reason}", hi - lo);
+    }
+
+    /// A CPU-writable fill span's carry ended for `cause`: counted by cause, and the first span of each cause is named in a line (same cap as the others).
+    /// Only the unproven-writer reason is judged here: a protected fill's or a cap's drop names no CPU writer.
+    fn drop_cause_note(&mut self, reason: Option<&'static str>, cause: &'static str, lo: u64, hi: u64) {
+        if reason != Some(why::FILL_CPU_WRITABLE) {
+            return;
+        }
+        let w = &mut self.refills.meta_writes;
+        if let Some(entry) = w.drop_causes.iter_mut().find(|e| e.0 == cause) {
+            entry.1 += 1;
+            return;
+        }
+        w.drop_causes.push((cause, 1));
+        if w.lines >= LINE_CAP {
+            return;
+        }
+        w.lines += 1;
+        crate::info!("NFRAME LIVE dcc fills: first CPU-writable fill span {lo:#x}+{:#x} dropped by cause {cause}", hi - lo);
+    }
+
+    /// The stream row's current protected and cumulative dropped span counts.
+    fn fill_counts(carried: &[Carried], [writable, unknown]: [u64; 2], [kept, refused]: [u64; 2]) {
+        use crate::gpu::native_frame::streamnote::{
+            DCC_CARRIED_BACKING_UNKNOWN, DCC_CARRIED_CPU_WRITABLE, DCC_CARRIED_PROTECTED, DCC_CARRIED_WATCHED, DCC_CARRIED_WATCH_KEPT, DCC_CARRIED_WATCH_REFUSED,
+        };
+        let protected = carried.iter().filter(|c| matches!(c.proof, Proof::Protected(_))).count() as u64;
+        let watched = carried.iter().filter(|c| c.watch.is_some()).count() as u64;
+        let store = |a: &std::sync::atomic::AtomicU64, v: u64| a.store(v, std::sync::atomic::Ordering::Relaxed);
+        store(&DCC_CARRIED_PROTECTED, protected);
+        store(&DCC_CARRIED_CPU_WRITABLE, writable);
+        store(&DCC_CARRIED_BACKING_UNKNOWN, unknown);
+        store(&DCC_CARRIED_WATCHED, watched);
+        store(&DCC_CARRIED_WATCH_KEPT, kept);
+        store(&DCC_CARRIED_WATCH_REFUSED, refused);
+    }
+
+    /// A CPU-writable fill's claim at a flip (G445): the write watch proves the CPU left its only guest view unwritten since the claim's stamp, with the
+    /// backing's lifetime and exposure unchanged and no import alias (`mem::cell_watch::unwritten_since`). Ok: the claim renewed with a stamp taken before
+    /// the check (a reset after the check is numbered above it, a write after it stays a mark). Err: the drop's cause. Nothing is read from guest memory.
+    fn carried_watch(&self, c: &Carried) -> Result<(crate::mem::DirectBacking, u64), &'static str> {
+        let Some((backing, stamp)) = c.watch else { return Err("flip_unproven") };
+        let kernel = KernelWriters;
+        let writers: &dyn WriterProof = match self.refills.meta_writes.writers.as_deref() {
+            Some(writers) => writers,
+            None => &kernel,
+        };
+        let Some(next) = writers.watch_stamp() else { return Err(crate::mem::cell_watch::Refusal::Unwatched.name()) };
+        // The map is the one the check runs under: the backing's lifetime and exposure (every map of its bytes bumps it) and its single view are
+        // judged again against it, and a map change during the check refuses.
+        let map = writers.generation();
+        if writers.writable_import_alias(c.lo, c.hi) { return Err(crate::mem::cell_watch::Refusal::Aliased.name()) }
+        writers.unwritten_since((c.lo, c.hi), backing, stamp, map).map(|()| (backing, next)).map_err(|r| r.name())
+    }
+
+    /// A held image may still depend on a fill after a bind consumes its record.
+    /// The probe keeps the decision that made the span stale (`DccStaleOrigin`).
+    fn drop_carried(&mut self, lo: u64, hi: u64, reason: Option<&'static str>, cause: &'static str, stamp: Option<u64>, now: u64) {
+        self.refills.meta_writes.probe_note(lo, hi, "drop-carried", None);
+        if let Some(probe) = self.refills.meta_writes.probe.as_mut() {
+            if let Some(reason) = reason {
+                probe.note_watchers((lo, hi, reason, None));
+            }
+            probe.stale_origin(lo, hi, cause, reason, stamp, now);
+        }
+        self.refills.meta.subtract(lo, hi);
+        self.meta_reset_over(lo, hi);
+        self.refills.meta_writes.stale.add(lo, hi);
+        // path86: a cut names its event, and `since` orders the covers against it (`stale_superseded`). Every other drop (lost or unproven CPU-writer
+        // proof, a refused watch, lost history, the cap) has no time for the CPU's write: the cells covered before it start over.
+        if cause != "event_after_stamp" {
+            self.refills.meta_writes.superseding.retain(|_, s| s.span.1 <= lo || hi <= s.span.0);
+        }
+        if let Some(reason) = reason {
+            let index = usize::from(reason == why::FILL_BACKING_UNKNOWN);
+            self.refills.meta_writes.unproven_dropped[index] += 1;
+            self.carried_fill_line(reason, lo, hi);
+            self.drop_cause_note(Some(reason), cause, lo, hi);
+        }
+    }
+
+    /// The stale test alone, for observations and gates that refuse nothing by it.
+    fn carried_stale_overlap(&self, lo: u64, hi: u64) -> Result<(), &'static str> {
+        if self.refills.meta_writes.stale.overlaps(lo, hi) { Err(why::FILL_STALE) } else { Ok(()) }
+    }
+
+    /// A refusal by a stale span. With DS_LIVE_DCC_PROBE=1 the caller's site is the sample's.
+    #[track_caller]
+    pub(in crate::gpu::native_frame::images) fn stale_carried_meta(&self, lo: u64, hi: u64) -> Result<(), &'static str> {
+        let stale = self.carried_stale_overlap(lo, hi);
+        if stale.is_err() && self.refills.meta_writes.probing_dcc() {
+            self.probe_stale_refusal(lo, hi, std::panic::Location::caller());
+        }
+        stale
+    }
+
+    // The refused span, the stale pieces over it, the newest decision that made one
+    // of them and the history and invalidators over both. Never a refill proof.
+    #[cold]
+    fn probe_stale_refusal(&self, lo: u64, hi: u64, site: &'static std::panic::Location<'static>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let w = &self.refills.meta_writes;
+        let Some(probe) = &w.probe else { return };
+        if probe.stale_reports.load(Relaxed) >= DCC_STALE_REPORTS { return }
+        let spans: Vec<_> = w.stale.spans().filter(|&(a, z)| a < hi && lo < z).collect();
+        let origin = probe.stale_origins.iter().rev()
+            .find(|o| o.lo < hi && lo < o.hi && spans.iter().any(|&(a, z)| o.lo < z && a < o.hi));
+        let key = (origin.map_or(0, |o| o.serial), site.file(), site.line());
+        if !probe.stale_said.lock().is_ok_and(|mut said| said.insert(key))
+            || probe.stale_reports.fetch_add(1, Relaxed) >= DCC_STALE_REPORTS {
+            return;
+        }
+        let cmd = crate::gpu::native_frame::compute::cmd_name(self.contents.ledger.cmd);
+        let reader = super::super::super::live::dcc_probe_reader();
+        let frame = crate::gpu::FRAMES.load(Relaxed);
+        let (a, z) = origin.map_or((lo, hi), |o| (o.lo.min(lo), o.hi.max(hi)));
+        crate::info!("NFRAME LIVE dcc_probe stale_refusal {cmd} frame={frame} site={}:{} reader={reader:x?} query={lo:#x}..{hi:#x} stale={:x?} origin={origin:x?} pending={:x?} {} {}",
+            site.file(), site.line(), &spans[..spans.len().min(4)], self.refills.meta.find(lo, hi), probe.history(a, z), probe.invalidators(a, z));
+    }
+
+    #[cold]
+    pub(in crate::gpu::native_frame::images) fn probe_stale_color(
+        &self, regs: &Regs, target: &TargetSpec, slot: u32, incoming: Option<(u64, u64)>, failed: &'static str,
+    ) {
+        let writes = &self.refills.meta_writes;
+        let Some(watch) = writes.probe.as_ref().and_then(|probe| probe.watch.as_ref()) else { return };
+        let base = target.base;
+        let Some(frame) = watch.selected_frame(base, &crate::gpu::FRAMES) else { return };
+        let active = self.active.surfaces.get(&base);
+        let held = active.and_then(|entry| self.meta_span(base, entry));
+        let pending = |(lo, hi)| self.refills.meta.find(lo, hi);
+        let is_stale = |(lo, hi)| writes.stale.overlaps(lo, hi);
+        let data = active.and_then(|entry| entry.range);
+        let shader = (
+            crate::gpu::native_frame::stagedecode::vertex_addr(regs),
+            crate::gpu::native_frame::stagedecode::pixel_addr(regs),
+        );
+        let masks = (ctx_reg(regs, 0x28238), ctx_reg(regs, 0x2823c));
+        let blend = ctx_reg(regs, 0x28780 + 4 * slot);
+        let control = ctx_reg(regs, 0x28808);
+        let cmd = crate::gpu::native_frame::compute::cmd_name(self.contents.ledger.cmd);
+        crate::info!(
+            "NFRAME LIVE dcc_watch color_bind {cmd} frame={frame} slot={slot} failed={failed} target={target:x?} held={held:x?} held_pending={:x?} held_stale={:?} incoming={incoming:x?} incoming_pending={:x?} incoming_stale={:?} data={data:x?} shader={shader:x?} masks={masks:x?} blend={blend:#x} control={control:#x} event_seen={:x} map_seen={:x} watch={:x?} last_fill={:x?} events={:x?} skips={} last_skip={:x?}",
+            held.map(pending), held.map(is_stale), incoming.map(pending), incoming.map(is_stale),
+            writes.event_seen, writes.map_gen_seen, watch.range, watch.last_fill, watch.events, watch.skips, watch.last_skip,
+        );
+    }
+
+    pub(in crate::gpu::native_frame::images) fn has_stale_carried_meta(&self) -> bool {
+        self.refills.meta_writes.stale.len() != 0
+    }
+
+    /// A bind may follow a map or write event after a fill in this or an earlier frame.
+    /// Quiet binds with pending or consumed fills only compare event and map generations.
+    pub(in crate::gpu::native_frame::images) fn refresh_carried_meta(&mut self) {
+        let w = &self.refills.meta_writes;
+        if w.carried.is_empty() {
+            return;
+        }
+        let kernel = KernelWriters;
+        let writers: &dyn WriterProof = match w.writers.as_deref() {
+            Some(writers) => writers,
+            None => &kernel,
+        };
+        let now = self.freshness.fresh.stamp();
+        if now != w.event_seen || writers.generation() != w.map_gen_seen {
+            self.judge_carried_meta(now, false);
+        }
+    }
+
+    /// Expire the spans named by events and the spans that lost host CPU write
+    /// exclusion. Mapping changes recheck protected entries under one lock.
+    pub(in crate::gpu::native_frame::images) fn meta_carried_flip(&mut self, now: u64) -> u64 {
+        self.judge_carried_meta(now, true)
+    }
+
+    fn judge_carried_meta(&mut self, now: u64, flip: bool) -> u64 {
+        if self.refills.meta_writes.carried.is_empty() {
+            return 0;
+        }
+        let kernel = KernelWriters;
+        let generation = match self.refills.meta_writes.writers.as_deref() {
+            Some(writers) => writers.generation(),
+            None => kernel.generation(),
+        };
+        let carried = std::mem::take(&mut self.refills.meta_writes.carried);
+        if carried.len() > CARRIED_CAP {
+            for c in &carried {
+                self.drop_carried(c.lo, c.hi, None, "cap", Some(c.stamp), now);
+            }
+            let w = &self.refills.meta_writes;
+            Self::fill_counts(&[], w.unproven_dropped, [w.watch_kept, w.watch_refused]);
+            self.refills.meta_writes.carried_dropped.1 += carried.len() as u64;
+            crate::info!("NFRAME LIVE dcc fills: {} carried fills are over the {CARRIED_CAP} cap, all dropped", carried.len());
+            return carried.len() as u64;
+        }
+        let (mut kept, mut dropped) = (Vec::with_capacity(carried.len()), 0u64);
+        let mut dependencies = None;
+        for mut c in carried {
+            if !flip && c.stamp == now && c.generation == generation {
+                kept.push(c);
+                continue;
+            }
+            let (lo, hi) = (c.lo, c.hi);
+            if matches!(self.refills.meta.find(lo, hi), metaclear::Found::None)
+                && !dependencies.get_or_insert_with(|| self.meta_held_ranges()).overlaps(lo, hi)
+            {
+                continue;
+            }
+            // An observed write invalidates a new fill too. Lack of CPU-writer
+            // exclusion alone still ends its proof at the flip, unless its write-watch claim proves the CPU left it alone (`carried_watch`); the
+            // event cuts below still apply to a fill the watch kept.
+            if flip && let Proof::Unproven(reason) = c.proof {
+                match self.carried_watch(&c) {
+                    Ok(claim) => {
+                        c.watch = Some(claim);
+                        self.refills.meta_writes.watch_kept += 1;
+                    }
+                    Err(cause) => {
+                        if c.watch.is_some() { self.refills.meta_writes.watch_refused += 1 }
+                        self.drop_carried(lo, hi, Some(reason), cause, Some(c.stamp), now);
+                        dropped += 1;
+                        continue;
+                    }
+                }
+            }
+            let Some(cuts) = self.freshness.fresh.changed_parts(lo, hi, c.stamp) else {
+                self.drop_carried(lo, hi, None, "history_lost", Some(c.stamp), now);
+                dropped += 1;
+                continue;
+            };
+            let taken = c.stamp;
+            let c = Carried { stamp: c.stamp.max(now), ..c };
+            let mut at = lo;
+            for (start, end) in cuts {
+                if at < start { kept.push(c.piece(at, start)); }
+                self.drop_carried(start, end, None, "event_after_stamp", Some(taken), now);
+                dropped += 1;
+                at = end;
+            }
+            if at < hi { kept.push(c.piece(at, hi)); }
+        }
+        let w = &self.refills.meta_writes;
+        let writers: &dyn WriterProof = match w.writers.as_deref() {
+            Some(writers) => writers,
+            None => &kernel,
+        };
+        let recheck = |c: &Carried| match c.proof {
+            Proof::Protected(b) if c.generation != generation => Some(b),
+            _ => None,
+        };
+        let backs: Vec<_> = kept.iter().filter_map(recheck).collect();
+        if !backs.is_empty() {
+            let mut current = writers.current(&backs).into_iter();
+            let mut lost = Vec::new();
+            let mut retained = Vec::with_capacity(kept.len());
+            for mut c in kept {
+                let Some(b) = recheck(&c) else {
+                    retained.push(c);
+                    continue;
+                };
+                c.generation = generation;
+                if current.next() == Some(true) {
+                    retained.push(c);
+                    continue;
+                }
+                let mut at = c.lo;
+                for (lo, hi) in writers.protected_parts(b) {
+                    let start = c.lo + (lo - b.physical);
+                    let end = c.lo + (hi - b.physical);
+                    if at < start { lost.push((at, start)); }
+                    retained.push(c.piece(start, end));
+                    at = end;
+                }
+                if at < c.hi { lost.push((at, c.hi)); }
+            }
+            kept = retained;
+            self.refills.meta_writes.proven_checks += 1;
+            for (lo, hi) in lost {
+                self.drop_carried(lo, hi, Some(why::FILL_CPU_WRITABLE), "writer_exposed", None, now);
+                dropped += 1;
+            }
+        }
+        let w = &mut self.refills.meta_writes;
+        w.map_gen_seen = generation;
+        w.event_seen = now;
+        Self::fill_counts(&kept, w.unproven_dropped, [w.watch_kept, w.watch_refused]);
+        w.carried = kept;
+        w.carried_dropped.0 += dropped;
+        dropped
     }
 
     /// A GPU command wrote, or was booked to write (refused or skipped), the guest range `[lo, hi)`. Live engine only: a replay run keeps nothing.
@@ -119,6 +1058,317 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if self.retirement.live_retire {
             self.refills.meta_writes.touched.add(lo, hi);
         }
+    }
+
+    /// fixlive5e: a recorded dispatch's stores, proven by `compute/overwrite.rs::done_with` (the store proof's rectangles of level `level` of the image at
+    /// `base`, the ones `refill_overwritten` takes), went through the DCC T# `words`. A store through a DCC T# rewrites the keys of the blocks it writes
+    /// (the bind already books it a writer of the keys, `meta_writes_note`), so a carried fill no longer says what the keys of a cell it covers whole
+    /// are: the carried record over that cell's metadata is retired, not left for a flip to make stale (pm11gi second L1794-1795, L1986). Retired: the
+    /// whole metadata once every level and layer was covered since a fill last named it, before that each covered cell's own bytes
+    /// (`superseded_parts`). The fill outside stays carried and judged. Nothing retires for a cell covered in part, compression off, a span the T# does
+    /// not bound or that is not the image's held one, a write of unknown cells or alias debt on the image, metadata another held image shares, a fill
+    /// still pending over the span, or a carried fill a CPU event named since its stamp (`meta_superseded`). Cost: one emptiness test while no fill is
+    /// carried; else one T# decode, one record lookup, a walk of the held images, one cover walk and per level one DCC chain until the image is whole.
+    pub(in crate::gpu::native_frame::images) fn store_proved_dcc_overwrite(&mut self, words: &[u32; 8], base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
+        if !self.retirement.live_retire || words[6] & DCC_ENABLE == 0
+            || (self.refills.meta_writes.carried.is_empty() && self.refills.meta_writes.stale.len() == 0)
+        {
+            return;
+        }
+        let Ok(s) = texture_spec(words) else { return };
+        let Some((lo, hi)) = texture_dcc_meta(&s).ok().and_then(|(lo, len)| Some((lo, lo.checked_add(len)?))) else { return };
+        if s.t.base != base || s.base_level != level || lo >= hi
+            || !(self.refills.meta_writes.carried.iter().any(|c| c.lo < hi && lo < c.hi) || self.refills.meta_writes.stale.overlaps(lo, hi))
+        {
+            return;
+        }
+        let Some(e) = self.active.surfaces.get(&base) else { return };
+        let shape = (e.levels.max(1), e.layers.max(1));
+        if e.volume || !e.aspect.contains(vk::ImageAspectFlags::COLOR) || !e.dcc || e.stale || e.incomplete || e.prior_shape_wrote
+            || shape != (s.levels.max(1), s.layers.max(1))
+            || self.meta_span(base, e).is_some_and(|held| held != (lo, hi))
+            || e.range.is_some_and(|(data, len)| data < hi && lo < data.saturating_add(len))
+            || self.refills.refill.stale.get(&base).is_some_and(|rec| rec.all || !rec.alias.is_empty() || !rec.alias_only.is_empty())
+            || !matches!(self.refills.meta.find(lo, hi), metaclear::Found::None)
+        {
+            return;
+        }
+        // Keys another held image (active, or parked at any base) reads still depend on the fill.
+        let parked = self.contents.parked.iter().flat_map(|(&b, images)| images.iter().map(move |image| (b, &image.e)));
+        let mut others = self.active.surfaces.iter().filter(|&(&b, _)| b != base).map(|(&b, image)| (b, image)).chain(parked);
+        if others.any(|(b, other)| self.meta_span(b, other).is_some_and(|(a, z)| a < hi && lo < z)) {
+            return;
+        }
+        let Some(extent) = self.refill_overwrite_extent_with::<false>(base, level, &mut |_, _| {}) else { return };
+        let (first, count) = (s.base_layer, s.view_layers.max(1));
+        let covered: Vec<u32> = super::refill_overwrite::covered_layers(extent, &rects()).into_iter()
+            .filter(|&y| y >= first && y - first < count && y < shape.1)
+            .collect();
+        if covered.is_empty() {
+            return;
+        }
+        // (Held before the stamp, as a fill's: `meta_carry_note`.)
+        self.freshness.fresh.hold();
+        let since = self.freshness.fresh.stamp();
+        let w = &mut self.refills.meta_writes;
+        if w.superseding.len() >= SUPERSEDING_CAP && !w.superseding.contains_key(&base) {
+            w.superseding.clear();
+        }
+        let start = || Superseding { span: (lo, hi), shape, cells: BTreeSet::new(), since };
+        let record = w.superseding.entry(base).or_insert_with(start);
+        if record.span != (lo, hi) || record.shape != shape {
+            *record = start();
+        }
+        record.cells.extend(covered.into_iter().map(|y| (level, y)));
+        let since = record.since;
+        let parts = if record.cells.len() as u64 == u64::from(shape.0) * u64::from(shape.1) {
+            w.superseding.remove(&base);
+            vec![(lo, hi)]
+        } else {
+            match superseded_parts(&s, shape, &record.cells, lo, hi) {
+                Some(parts) if !parts.is_empty() => parts,
+                _ => return,
+            }
+        };
+        let first_retirement = self.refills.meta_writes.superseded == 0;
+        if self.meta_superseded(&parts, base) != 0 && first_retirement {
+            crate::info!("NFRAME LIVE dcc fills: first carried fill over {lo:#x}..{hi:#x} retired by a whole store of {base:#x} level {level} ({} parts)", parts.len());
+        }
+        let first_stale = self.refills.meta_writes.stale_retired == 0;
+        if self.stale_superseded(&parts, base, since) != 0 && first_stale {
+            crate::info!("NFRAME LIVE dcc fills: first stale span over {lo:#x}..{hi:#x} rewritten by a whole store of {base:#x} level {level} ({} parts)", parts.len());
+        }
+    }
+
+    /// fill82: the raster form of `store_proved_dcc_overwrite`. The opening draw of a recorded colour pass proved every texel of the target's cell
+    /// `(level, layer)` (`record_color_stores`: `color_pass::End::first_cover` kept as a rectangle over the level's whole extent, a DONT_CARE load with
+    /// every channel written, the proof the ledger's cover takes). The CB writes the keys of every block it writes, so a carried fill no longer says
+    /// what that cell's keys are. Before this a raster overwrite never retired a fill or a stale span, only a compute store did: a held target on
+    /// CPU-writable memory went stale at the flip and every later bind of it was refused (pm11li-first L4307, 10c1250000, origin frame 42 at frame 444).
+    /// The cells go in the stores' record (`superseding`); the metadata the bind gave the target retires once every level and layer was covered since a
+    /// fill last named it (never in part: a target has no T# to place one level's keys). The store's refusals hold: no metadata span, compression off,
+    /// data over the keys, alias debt, a pending fill, another held image on the keys, a CPU event since a carried fill's stamp (`meta_superseded`).
+    /// A refused or skipped draw never reaches here; HTILE is not touched. Cost: one emptiness test while no fill is carried and nothing is stale.
+    pub(in crate::gpu::native_frame::images) fn target_proved_dcc_overwrite(&mut self, base: u64, level: u32, layer: u32) {
+        if !self.retirement.live_retire
+            || (self.refills.meta_writes.carried.is_empty() && self.refills.meta_writes.stale.len() == 0)
+        {
+            return;
+        }
+        let Some(e) = self.active.surfaces.get(&base) else { return };
+        let Some((lo, hi)) = self.meta_span(base, e) else { return };
+        let shape = (e.levels.max(1), e.layers.max(1));
+        if lo >= hi || level >= shape.0 || layer >= shape.1
+            || e.volume || !e.aspect.contains(vk::ImageAspectFlags::COLOR) || !e.dcc || e.stale || e.incomplete || e.prior_shape_wrote
+            || !(self.refills.meta_writes.carried.iter().any(|c| c.lo < hi && lo < c.hi) || self.refills.meta_writes.stale.overlaps(lo, hi))
+            || e.range.is_some_and(|(data, len)| data < hi && lo < data.saturating_add(len))
+            || self.refills.refill.stale.get(&base).is_some_and(|rec| rec.all || !rec.alias.is_empty() || !rec.alias_only.is_empty())
+            || !matches!(self.refills.meta.find(lo, hi), metaclear::Found::None)
+        {
+            return;
+        }
+        let parked = self.contents.parked.iter().flat_map(|(&b, images)| images.iter().map(move |image| (b, &image.e)));
+        let mut others = self.active.surfaces.iter().filter(|&(&b, _)| b != base).map(|(&b, image)| (b, image)).chain(parked);
+        if others.any(|(b, other)| self.meta_span(b, other).is_some_and(|(a, z)| a < hi && lo < z)) {
+            return;
+        }
+        self.freshness.fresh.hold();
+        let since = self.freshness.fresh.stamp();
+        let w = &mut self.refills.meta_writes;
+        if w.superseding.len() >= SUPERSEDING_CAP && !w.superseding.contains_key(&base) {
+            w.superseding.clear();
+        }
+        let start = || Superseding { span: (lo, hi), shape, cells: BTreeSet::new(), since };
+        let record = w.superseding.entry(base).or_insert_with(start);
+        if record.span != (lo, hi) || record.shape != shape {
+            *record = start();
+        }
+        record.cells.insert((level, layer));
+        if record.cells.len() as u64 != u64::from(shape.0) * u64::from(shape.1) {
+            return;
+        }
+        let since = record.since;
+        w.superseding.remove(&base);
+        let parts = [(lo, hi)];
+        let first_retirement = self.refills.meta_writes.superseded == 0;
+        if self.meta_superseded(&parts, base) != 0 && first_retirement {
+            crate::info!("NFRAME LIVE dcc fills: first carried fill over {lo:#x}..{hi:#x} retired by whole raster passes over {base:#x}");
+        }
+        let first_stale = self.refills.meta_writes.stale_retired == 0;
+        if self.stale_superseded(&parts, base, since) != 0 && first_stale {
+            crate::info!("NFRAME LIVE dcc fills: first stale span over {lo:#x}..{hi:#x} rewritten by whole raster passes over {base:#x}");
+        }
+    }
+
+    /// The same covered keys `meta_superseded` retires, for spans whose carried fill was already dropped: a store through the image's DCC T# that rewrote
+    /// every key of a part after the drop leaves the part's keys the store's own, so the dropped fill's contents no longer are what a read of them waits
+    /// on, and the stale mark over the part ends (never over bytes the store did not cover). The held image is the store's recorded result; the proof is
+    /// the one `store_proved_dcc_overwrite` already took (every cell whole, same held keys, no alias debt, no fill pending, no other image on the keys).
+    /// path86: the covers are versioned. `since` is the record's oldest cover: a CPU event over a part after it (or a table that lost that history)
+    /// may have rewritten keys a cover already wrote, so nothing retires and the record over the span starts over (a new whole cover after the event
+    /// retires it). Returns the parts retired.
+    fn stale_superseded(&mut self, parts: &[(u64, u64)], base: u64, since: u64) -> u64 {
+        if !parts.iter().any(|&(a, b)| self.refills.meta_writes.stale.overlaps(a, b)) {
+            return 0;
+        }
+        let fresh = &self.freshness.fresh;
+        if !parts.iter().all(|&(a, b)| fresh.changed_parts(a, b, since).is_some_and(|cuts| cuts.is_empty())) {
+            self.refills.meta_writes.superseding.remove(&base);
+            self.refills.meta_writes.probe_note(parts[0].0, parts[parts.len() - 1].1, "stale-cover-outdated", Some(base));
+            return 0;
+        }
+        let w = &mut self.refills.meta_writes;
+        let mut retired = 0u64;
+        for &(a, b) in parts {
+            if w.stale.overlaps(a, b) {
+                w.stale.remove(a, b);
+                retired += 1;
+            }
+        }
+        if retired != 0 {
+            w.stale_retired += retired;
+            for &(a, b) in parts {
+                w.probe_note(a, b, "stale-superseded", Some(base));
+            }
+        }
+        retired
+    }
+
+    /// Retire the carried fills over `parts` (metadata a proven store rewrote) with no stale mark; the fill outside each part stays carried and judged.
+    /// Nothing retires when a CPU event named a carried fill over a part since its stamp or the table lost that history (the flip judges it then), or
+    /// when the pieces would pass `CARRIED_CAP`. Returns the carried pieces retired.
+    fn meta_superseded(&mut self, parts: &[(u64, u64)], base: u64) -> u64 {
+        let over = |c: &Carried, &(a, b): &(u64, u64)| c.lo < b && a < c.hi;
+        let fresh = &self.freshness.fresh;
+        let w = &self.refills.meta_writes;
+        let written = w.carried.iter().any(|c| parts.iter().filter(|p| over(c, *p)).any(|&(a, b)| {
+            fresh.changed_parts(c.lo.max(a), c.hi.min(b), c.stamp).is_none_or(|cuts| !cuts.is_empty())
+        }));
+        if written {
+            return 0;
+        }
+        let (mut kept, mut retired) = (Vec::with_capacity(w.carried.len() + 2), 0u64);
+        for &c in &w.carried {
+            let mut pieces = vec![c];
+            for p in parts {
+                let (a, b) = *p;
+                if !pieces.iter().any(|q| over(q, p)) {
+                    continue;
+                }
+                pieces = pieces.into_iter().flat_map(|q| {
+                    if !over(&q, p) {
+                        return vec![q];
+                    }
+                    retired += 1;
+                    let mut out = Vec::with_capacity(2);
+                    if q.lo < a { out.push(q.piece(q.lo, a)); }
+                    if b < q.hi { out.push(q.piece(b, q.hi)); }
+                    out
+                }).collect();
+            }
+            kept.extend(pieces);
+        }
+        if retired == 0 || kept.len() > CARRIED_CAP {
+            return 0;
+        }
+        for &(a, b) in parts {
+            self.refills.meta_writes.probe_note(a, b, "superseded", Some(base));
+            self.meta_reset_over(a, b);
+        }
+        let w = &mut self.refills.meta_writes;
+        Self::fill_counts(&kept, w.unproven_dropped, [w.watch_kept, w.watch_refused]);
+        w.carried = kept;
+        w.superseded += retired;
+        retired
+    }
+
+    // Snapshot the cells the failed plan would actually refill. No new arena
+    // queries: a live read can prune in-flight writes. No re-evaluation of the
+    // decision. A fill observation does not prove an ordered, completed write.
+    #[cold]
+    pub(super) fn probe_unordered_plan(&self, base: u64, e: &Entry, rec: &super::Record,
+        plan: &super::Plan, failed: u32, lo: u64, stride: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(p) = &self.refills.meta_writes.probe else { return };
+        if p.home_reports.load(Relaxed) >= 24 || p.home_reports.fetch_add(1, Relaxed) >= 24 { return; }
+        let l = &self.contents.ledger;
+        let cmd = crate::gpu::native_frame::compute::cmd_name(l.cmd);
+        let reader = super::super::super::live::dcc_probe_reader();
+        let map = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        for c in plan.cells.iter().take(4) {
+            let start = lo + u64::from(c.layer) * stride;
+            let (a, z) = (start + c.window.0, start + c.window.1);
+            if a >= z { continue; }
+            let (homes, more) = l.homes.trace_sample(a, z);
+            let declarations: Vec<_> = homes.iter().filter_map(|&(_, _, h, stamp)| {
+                if h != crate::gpu::native_frame::images::ledger::Home::Arena { return None; }
+                let decl = p.arena.iter().rev().find(|r| r.0 == stamp);
+                Some((stamp, decl))
+            }).collect();
+            let key = (base, c.level, c.layer);
+            let stamp = if e.volume { l.latest.get(&base) } else { l.latest_layer.get(&(base, c.layer)) };
+            let alias = rec.alias.get(rec.alias.partition_point(|s| s.1 <= a)).filter(|s| s.0 < z);
+            let byte = self.fill_over(a, z);
+            let word = self.refills.meta.find(a, z);
+            let events = p.history(a, z);
+            crate::info!("NFRAME LIVE home_plan {cmd} reader={reader:x?} base={base:#x} format={:?} failed_layer={failed} cells={} cell=({}, {}) window={a:#x}..{z:#x} route={:?} stamp={stamp:x?} recorded={} full={} refused={} dropped={} voided={} alias={alias:x?} alias_only={} map={map:x} homes={homes:x?} more_homes={more} declarations={declarations:x?} byte_fill={byte:x?} word_fill={word:x?} events={events}",
+                e.format, plan.cells.len(), c.level, c.layer, c.route, l.recorded.contains(&key), l.cover_full(&key),
+                l.refused.contains(&key), l.dropped.contains(&key), self.refills.voided.overlaps(a, z), rec.alias_only.contains(&(c.level, c.layer)));
+        }
+    }
+
+    #[cold]
+    pub(super) fn probe_unordered_texture(&self, base: u64, t: &[u32; 8], write: bool, uses: ImageUses) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(p) = &self.refills.meta_writes.probe else { return };
+        if p.bind_reports.load(Relaxed) >= 24 || p.bind_reports.fetch_add(1, Relaxed) >= 24 { return; }
+        let cmd = crate::gpu::native_frame::compute::cmd_name(self.contents.ledger.cmd);
+        crate::info!("NFRAME LIVE home_texture {cmd} base={base:#x} write={write} uses={uses:x?} t={t:08x?}");
+    }
+
+    #[cold]
+    pub(in crate::gpu::native_frame::images) fn probe_compressed(
+        &self, arena: &dyn Arena, base: u64, e: &Entry, rec: &super::Record, want: &[(u32, u32)], write: bool,
+    ) {
+        let Some(probe) = &self.refills.meta_writes.probe else { return };
+        use std::sync::atomic::Ordering::Relaxed;
+        let watch = probe.refill_watch.as_ref().and_then(|w| w.selected_frame(base, &crate::gpu::FRAMES).map(|frame| (w, frame)));
+        if watch.is_none() && (probe.reported.load(Relaxed) >= 64 || probe.reported.fetch_add(1, Relaxed) >= 64) { return; }
+        let cmd = crate::gpu::native_frame::compute::cmd_name(self.contents.ledger.cmd);
+        let cell = want.iter().copied().find(|c| !rec.alias_only.contains(c)).or_else(|| want.first().copied());
+        let span = cell.and_then(|(l, y)| e.cell_span(l, y));
+        if let Some((watch, frame)) = watch {
+            let alias = span.and_then(|(lo, hi)| rec.alias.iter().find(|a| a.0 < hi && lo < a.1));
+            let ledger = &self.contents.ledger;
+            let data_homes = span.map(|(lo, hi)| ledger.homes.trace_sample(lo, hi));
+            let layer = cell.map(|(mip, layer)| {
+                let key = (base, mip, layer);
+                (ledger.latest_layer.get(&(base, layer)), ledger.recorded.contains(&key),
+                    ledger.cover_full(&key), ledger.pending_color_store(key))
+            });
+            let metadata = self.meta_span(base, e);
+            let meta_home = metadata.map(|(lo, hi)| ledger.homes.trace_sample(lo, hi));
+            // Only a current receipt for the entire metadata span can report a
+            // uniform ordered word. This is observation, never a refill proof.
+            let ordered_word = metadata.and_then(|(lo, hi)| {
+                let epoch = arena.clip_epoch()?;
+                let stamp = ledger.homes.single_arena_stamp(lo, hi)?;
+                let word = arena.ordered_arena_word(GuestRange { base: lo, len: hi.checked_sub(lo)? }, stamp)?;
+                (arena.clip_epoch() == Some(epoch)).then_some((stamp, word))
+            });
+            crate::info!("NFRAME LIVE dcc_watch compressed {cmd} frame={frame} base={base:#x} image={:?} write={write} cell={cell:?} span={span:x?} wanted={} all={} alias={alias:x?} alias_only={} never={} layer_stamp_recorded_full_pending={layer:x?} data_homes={data_homes:x?} metadata={metadata:x?} meta_home={meta_home:x?} pending={:x?} stale={:?} plain={} cleared={} watch={:x?} ordered_word={ordered_word:x?} last_fill={:x?} events={:x?} skips={} last_skip={:x?}",
+                e.image, want.len(), rec.all, cell.is_some_and(|c| rec.alias_only.contains(&c)),
+                cell.is_some_and(|c| rec.never.contains(&c)), metadata.map(|(lo, hi)| self.refills.meta.find(lo, hi)),
+                metadata.map(|(lo, hi)| self.carried_stale_overlap(lo, hi)), self.meta_plain_of(base, e),
+                self.meta_cleared(base), watch.range, watch.last_fill, watch.events, watch.skips, watch.last_skip);
+            return;
+        }
+        let data = span.map(|(lo, hi)| probe.history(lo, hi));
+        let meta = self.meta_span(base, e).map(|(lo, hi)| (lo, hi, self.refills.meta.find(lo, hi), probe.history(lo, hi)));
+        let alias = span.and_then(|(lo, hi)| rec.alias.iter().find(|a| a.0 < hi && lo < a.1));
+        crate::info!("NFRAME LIVE dcc_probe compressed {cmd} base={base:#x} {}x{} {:?} write={write} cell={cell:?} span={span:x?} wanted={} all={} alias={alias:x?} alias_only={} never={} plain={} cleared={} data={data:?} meta={meta:x?}",
+            e.width, e.height, e.format, want.len(), rec.all, cell.is_some_and(|c| rec.alias_only.contains(&c)),
+            cell.is_some_and(|c| rec.never.contains(&c)), self.meta_plain_of(base, e), self.meta_cleared(base));
     }
 
     /// A GPU command of unknown extent ran (it may have written anywhere). Live engine only.
@@ -136,15 +1386,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// is the record the keys read by: a bounded reach puts its spans in the written ranges, so only a texture whose keys lie in them loses its read;
     /// an unbounded one turns key reads off for the session (`WRITER_UNKNOWN`). Cost: the spans' inserts (a live engine), nothing for a replay.
     pub(in crate::gpu::native_frame::images) fn void_unknown_writes(&mut self, reach: Option<&RangeSet>) {
-        self.stencil_meta_forget(None);
         for e in self.active.surfaces.values_mut() {
             e.stencil_absorbed = false;
+            if e.stencil.is_some_and(|(lo, len)| reach.is_none_or(|spans| spans.overlaps(lo, lo.saturating_add(len)))) {
+                e.invalidate_stencil_copy();
+            }
         }
+        self.stencil_meta_forget(None);
         self.refills.fills.clear();
+        self.refills.meta_writes.probe_note(0, u64::MAX, if reach.is_some() { "bounded-reset-all" } else { "unbounded-reset-all" }, None);
         self.refills.meta = metaclear::Pending::default();
         self.meta_reset_all();
         match reach {
-            Some(spans) => spans.spans().for_each(|(lo, hi)| self.meta_writes_note(lo, hi)),
+            Some(spans) => spans.spans().for_each(|(lo, hi)| {
+                self.refills.meta_writes.probe_note(lo, hi, "bounded-reach", None);
+                self.meta_writes_note(lo, hi);
+            }),
             None => self.meta_writes_unknown(),
         }
         self.invalidate_unknown_depth_writes();
@@ -167,8 +1424,128 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return;
         }
         w.lines += 1;
+        if let (Some(probe), Some((lo, size))) = (&w.probe, meta) {
+            let hi = lo.saturating_add(size);
+            let reader = super::super::super::live::dcc_probe_reader();
+            let cmd = reader.map_or_else(|| "unavailable".to_string(), |r| {
+                crate::gpu::native_frame::compute::cmd_name(r.at.cmd())
+            });
+            let first = dcckeymap::aligned_base(lo).min(lo);
+            crate::info!("NFRAME LIVE dcc_probe keys {cmd} tex={:#x} meta={lo:#x}..{hi:#x} pending={:x?} {} {} reader={reader:x?}",
+                s.t.base, self.refills.meta.find(lo, hi), probe.history(first, hi), probe.invalidators(first, hi));
+        }
         let at = meta.map_or(String::new(), |(lo, size)| format!(" meta {lo:#x}+{size:#x}"));
         crate::info!("NFRAME LIVE dcc keys {:#x} {:?} {}x{} lv{} sw {}{at}: {reason}{detail}", s.t.base, s.format, s.t.width, s.t.height, s.levels, s.t.sw_mode);
+    }
+
+    /// A DCC read whose value comes entirely from the pending metadata. The ordinary
+    /// resolver can apply the clear to this exact image, or create it from the same
+    /// fill if first touch retires the old copy. Neither case uses the data bytes.
+    /// Pending is ordered by the store: a later metadata writer subtracts its range,
+    /// including skipped targets and storage writes. A data-only write cannot change
+    /// the clear code (metastate.rs). A competing image handoff keeps its own path.
+    pub(in crate::gpu::native_frame::images) fn held_dcc_clear(&self, s: &TextureSpec) -> Result<(), &'static str> {
+        let base = s.t.base;
+        let e = self.active.surfaces.get(&base).ok_or("missing_image")?;
+        let rec = self.refills.refill.stale.get(&base).ok_or("missing_mark")?;
+        if !e.compressed() || e.aspect != vk::ImageAspectFlags::COLOR || e.stencil.is_some()
+            || e.volume || e.depth != s.depth || e.samples != 1 || e.layers != s.layers
+            || family_of(e) != family_of_spec(s) {
+            return Err("image_shape");
+        }
+        if rec.all || rec.cells.is_empty() || !rec.alias.is_empty() || !rec.alias_only.is_empty()
+            || !rec.never.is_empty() || !rec.stencil.is_empty() {
+            return Err("other_debt");
+        }
+        let (lo, size) = texture_dcc_meta(s)?;
+        let hi = lo.checked_add(size).ok_or("metadata_overflow")?;
+        if self.meta_span(base, e) != Some((lo, hi)) || dcckeymap::aligned_base(lo) != lo {
+            return Err("metadata_mismatch");
+        }
+        let metaclear::Found::Whole(f) = self.refills.meta.find(lo, hi) else { return Err("no_whole_fill") };
+        self.stale_carried_meta(lo, hi)?;
+        let code = metaclear::dcc_code(f.word)?;
+        planes::dcc_code_value(s, code)?;
+        let layout = s.layout.as_ref().map_err(|_| "data_layout")?;
+        let bytes = layout.slice_size.checked_mul(u64::from(s.layers)).ok_or("data_overflow")?;
+        let end = base.checked_add(bytes).ok_or("data_overflow")?;
+        if bytes == 0 || e.range != Some((base, bytes)) || (base < hi && lo < end)
+            || self.fill_over(base, end).is_some() {
+            return Err("data_extent_or_fill");
+        }
+        if (f.lo, f.hi) != (lo, hi) {
+            // A single dispatch can initialize several adjacent metadata planes.
+            // Only split complete blocks of a live, already placed 2D image. Require
+            // the held span above and the one-level DCC block grid to agree with the
+            // descriptor. A new image cannot infer its placement from a wider fill.
+            let element = format_table::aspect_bytes(s.format, vk::ImageAspectFlags::COLOR).ok_or("data_layout")?;
+            if !self.retirement.live_retire || s.dim != Dim::D2 || (s.levels, s.layers) != (1, 1)
+                || s.t.raw[6] & DCC_PIPE_ALIGNED == 0 || layout.repack || layout.mips.len() != 1
+                || (f.lo | f.hi | lo | hi) & (metaclear::COLOR_META_BLOCK - 1) != 0
+                || (base < f.hi && f.lo < end) || !self.refill_will_serve(base)
+                || e.cell_span(0, 0) != Some((base, end)) || e.sparse.is_some() || e.dense.is_some()
+                || !e.device_value.is_empty() || e.stale
+                || metaclear::dcc_size(e.width, e.height, 1, element, e.sw_mode, true, 1, false) != Ok(size) {
+                return Err("fill_extent");
+            }
+        }
+        Ok(())
+    }
+
+    // Separate cap from the general compression probe. It can fill before the first
+    // relevant sample. Only log held metadata with a pending whole clear code.
+    #[cold]
+    pub(super) fn probe_held_clear(&self, base: u64, s: Option<&TextureSpec>, decision: Result<(), &'static str>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(probe) = &self.refills.meta_writes.probe else { return };
+        if probe.clear_checks.load(Relaxed) >= 64 { return }
+        let Some(e) = self.active.surfaces.get(&base) else { return };
+        let Some((lo, hi)) = self.meta_span(base, e) else { return };
+        let metaclear::Found::Whole(f) = self.refills.meta.find(lo, hi) else { return };
+        if metaclear::dcc_code(f.word).is_err() || probe.clear_checks.fetch_add(1, Relaxed) >= 64 { return }
+        let cmd = crate::gpu::native_frame::compute::cmd_name(self.contents.ledger.cmd);
+        let reader = s.map(texture_dcc_meta);
+        crate::info!("NFRAME LIVE dcc_probe held_clear {cmd} base={base:#x} held={lo:#x}..{hi:#x} reader_base_size={reader:x?} range={:x?} fill={f:x?} decision={decision:?}", e.range);
+    }
+
+    /// A uniform comp-to-single fill supplies *keys*, never texels. The data upload still has to
+    /// succeed and the existing compose gathers a different first texel for each 256-byte block.
+    /// Only one complete 2D cell here: composing an unuploaded level would read undefined texels.
+    pub(super) fn pending_single(&self, arena: &dyn Arena, s: &TextureSpec) -> Option<Box<Compose>> {
+        if !self.retirement.live_retire || self.refills.meta_writes.unknown != 0 || s.dim != Dim::D2 || (s.levels, s.layers, s.samples) != (1, 1, 1) {
+            return None;
+        }
+        let (lo, size) = texture_dcc_meta(s).ok()?;
+        let hi = lo.checked_add(size)?;
+        let metaclear::Found::Whole(f) = self.refills.meta.find(lo, hi) else { return None };
+        if (f.lo, f.hi, f.word) != (lo, hi, 0x1010_1010) || dcckeymap::aligned_base(lo) != lo
+            || self.carried_stale_overlap(lo, hi).is_err() {
+            return None;
+        }
+        let layout = s.layout.as_ref().ok()?;
+        let base = s.t.base;
+        let data = GuestRange { base, len: layout.slice_size };
+        let end = base.checked_add(data.len)?;
+        if data.len == 0 || (base < hi && lo < end) || layout.repack || arena.non_resident(data)
+            || arena.save_hole(data).is_some() || self.refills.voided.overlaps(base, end)
+            || self.contents.ledger.homes.has_skipped_writer(base, end) || self.fill_over(base, end).is_some()
+            || !self.refills.meta_writes.touched.covers(base, end) || !arena.device_wrote(data)
+            || self.two_homes(arena, base, base, end) {
+            return None;
+        }
+        // Live buffers have no per-write ordering stamps. Require the device's own complete
+        // pending span or an already retired write (ordinary upload then checks the host read).
+        let pending = arena.gpu_pending_write_pieces(data)?;
+        if !pending.is_empty() && !pending.contains(&(base, end)) {
+            return None;
+        }
+        let shape = dcc_shape(s)?;
+        let keys = vec![0x10; usize::try_from(size).ok()?];
+        let walked = dcckeymap::walk(&shape, &keys, 0).ok()?;
+        match keys_decide(s, &shape, &walked, &Err(metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD)).ok()? {
+            KeysMade::Compose(c) => Some(c),
+            _ => None,
+        }
     }
 
     /// The contents of the DCC texture `s` (a T# with `Compression Enable` that no fill of this engine proved) from the keys the game's memory holds
@@ -190,6 +1567,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let base = dcckeymap::aligned_base(lo).min(lo);
         let hi = lo.saturating_add(size);
         let meta = Some((lo, size));
+        if let Err(why) = self.stale_carried_meta(base, hi) {
+            self.keys_line(s, meta, why, String::new());
+            return KeysMade::Hole;
+        }
+        // A fresh exact fill supersedes earlier writes to the keys without reading GPU
+        // metadata on the CPU. Pending invalidation still owns every later overlapping write.
+        if let Some(c) = self.pending_single(arena, s) {
+            return KeysMade::Compose(c);
+        }
         if self.refills.meta_writes.unknown > 0 {
             let frame = self.refills.meta_writes.first_unknown_frame.unwrap_or(0);
             self.keys_line(s, meta, why::WRITER_UNKNOWN, format!(" (first at frame {frame})"));
@@ -205,19 +1591,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.keys_line(s, meta, read, String::new());
             return KeysMade::Hole;
         }
+        let register = self.register_value(s);
         let made = match dcc_shape(s) {
             Some(shape) => match dcckeymap::walk(&shape, &keys, dcckeymap::pipe_xor(lo)) {
-                Ok(walked) => keys_decide(s, &shape, &walked),
+                Ok(walked) => keys_decide(s, &shape, &walked, &register),
                 // The layout of this mode has no table: keys that are one byte throughout are read as before; others are the named refusal.
                 Err(dcckeymap::MODE_UNADDRESSED) => match keys.first() {
-                    Some(&first) if keys.iter().all(|&b| b == first) => uniform_rule(s, first),
+                    Some(&first) if keys.iter().all(|&b| b == first) => uniform_rule(s, first, &register),
                     _ => Err((dcckeymap::MODE_UNADDRESSED, String::new())),
                 },
                 Err(refusal) => Err((refusal, String::new())),
             },
             // The texel layout is not proven: only keys that are one byte throughout say anything.
             None => match keys.first() {
-                Some(&first) if keys.iter().all(|&b| b == first) => uniform_rule(s, first),
+                Some(&first) if keys.iter().all(|&b| b == first) => uniform_rule(s, first, &register),
                 Some(_) => Err((dcckeymap::MODE_UNADDRESSED, String::new())),
                 None => return KeysMade::Hole,
             },
@@ -229,6 +1616,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 KeysMade::Hole
             }
         }
+    }
+
+    /// The colour of a texture's 0x20 keys (DCC code `Register`: the colour is in the writer's `CB_COLORn_CLEAR_WORD0/1`, which the metadata does not hold), from
+    /// the engine's record of the register clear it applied to the target at this base (`ActiveImages::register_clear_words`, `complete_color_clear`).
+    /// Best evidence, named (owner G391, no PS5): the PS5 returns the writer's clear colour for a texel whose key says the colour is in the registers (the
+    /// fast clear eliminate pass of Mesa `si_clear.c`/`radv_cmd_buffer.c` expands such a block with those registers, so the colour a read sees is theirs; no source
+    /// gives a T# read of an uneliminated block any other value), the value `metaclear::dcc_clear(Register)` makes of the words with the writer's format and
+    /// swap, bit for bit through Vulkan's conversion. Refusals, each named: no register clear of this base was applied here
+    /// (`texture_dcc_register_clear_unread`: no writer is recorded, so there are no words), the writer's format is not the texture's image format
+    /// (`texture_dcc_register_writer_format`: the words' packing is the writer's, the image is read in another), and whatever `dcc_clear` refuses for the
+    /// words (`target_clear_word_unproven`, `target_clear_inexact`). Cost: one map lookup and a few shifts, once per texture made from keys.
+    fn register_value(&self, s: &TextureSpec) -> Result<vk::ClearColorValue, &'static str> {
+        let rec = self.active.register_clear_words.get(&s.t.base).ok_or(metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD)?;
+        if rec.format != s.format {
+            return Err(why::REGISTER_WRITER_FORMAT);
+        }
+        metaclear::dcc_clear(metaclear::DccCode::Register, rec.format, rec.comp_swap, Some(rec.words))
     }
 
     /// Before the image of a texture whose keys compose is made: the scratch images the compose needs (`dcccompose.rs`). A device that does not offer the copies, or a full
@@ -303,41 +1707,39 @@ fn dcc_shape(s: &TextureSpec) -> Option<dcckeymap::Shape> {
 
 /// Every key one byte (the rule of fixlive5): 0xFF is plain, a clear code is its colour, any other is the refusal `metaclear::dcc_code` names (key printed
 /// for an unknown byte).
-fn uniform_rule(s: &TextureSpec, first: u8) -> Result<KeysMade, (&'static str, String)> {
+fn uniform_rule(s: &TextureSpec, first: u8, register: &Result<vk::ClearColorValue, &'static str>) -> Result<KeysMade, (&'static str, String)> {
     match metaclear::dcc_code(u32::from_ne_bytes([first; 4])) {
         Err(refusal) if refusal == metaclear::name::DCC_UNCOMPRESSED => Ok(KeysMade::Plain),
         Err(refusal) => Err((refusal, if refusal == metaclear::name::DCC_CODE_UNKNOWN { format!(" (key {first:#04x})") } else { String::new() })),
+        Ok(metaclear::DccCode::Register) => register.map(KeysMade::Clear).map_err(|refusal| (refusal, String::new())),
         Ok(code) => planes::dcc_code_value(s, code).map(KeysMade::Clear).map_err(|refusal| (refusal, String::new())),
     }
 }
 
 /// The answer for the keys of every tile of the image (`dcckeymap::Walked`).
-fn keys_decide(s: &TextureSpec, shape: &dcckeymap::Shape, w: &dcckeymap::Walked) -> Result<KeysMade, (&'static str, String)> {
+fn keys_decide(s: &TextureSpec, shape: &dcckeymap::Shape, w: &dcckeymap::Walked, register: &Result<vk::ClearColorValue, &'static str>) -> Result<KeysMade, (&'static str, String)> {
     let distinct: Vec<u8> = (0..=255u8).filter(|&b| w.seen[b as usize]).collect();
     let Some(&first) = distinct.first() else { return Err((metaclear::name::EXTENT_UNPROVEN, String::new())) };
     // Tiles of one key that is not comp to single: the rule of fixlive5 on that key (padding keys no tile reads do not count).
     if distinct.len() == 1 && first != 0x10 {
-        return uniform_rule(s, first);
+        return uniform_rule(s, first, register);
     }
     if let Some((key, at)) = w.first_bad {
         return Err((why::BLOCK_ENCODED, format!(" (key {key:#04x} at +{at:#x})")));
     }
-    if w.seen[0x20] {
-        return planes::dcc_code_value(s, metaclear::DccCode::Register).map(|_| unreachable!("register keys have no value")).map_err(|refusal| (refusal, String::new()));
-    }
     let (tw, th) = w.tile;
-    let mut singles = Vec::new();
+    let elem_log2 = shape.bytes.trailing_zeros();
+    let (mut singles, mut origins) = (Vec::new(), Vec::new());
     if w.seen[0x10] {
-        // The first texel of a block is the block's tile origin only when the key's footprint is one tile (256 bytes of texels).
-        if u64::from(tw) * u64::from(th) * u64::from(shape.bytes) != 256 {
-            return Err((dcckeymap::SINGLE_FOOTPRINT, format!(" ({tw}x{th} tiles of {} byte texels)", shape.bytes)));
-        }
         for r in w.rects.get(&0x10).map(Vec::as_slice).unwrap_or_default() {
             if r.level >= shape.first_tail {
                 return Err((dcckeymap::TAIL_UNADDRESSED, " (comp to single in a mip tail level)".to_string()));
             }
             let mut x = r.x;
             while x < r.x + r.w {
+                // The colour is in the first texel of the 256 byte block the tile lies in (`dcckeymap::block_origin`): the tile itself for 4, 8 and 16 byte
+                // texels, the block's corner for 1 and 2 byte texels (their tiles are parts of a block).
+                origins.push(dcckeymap::block_origin(elem_log2, x, r.y).ok_or((metaclear::name::EXTENT_UNPROVEN, String::new()))?);
                 singles.push(Rect { x, w: tw.min(r.x + r.w - x), ..*r });
                 x += tw;
             }
@@ -352,5 +1754,156 @@ fn keys_decide(s: &TextureSpec, shape: &dcckeymap::Shape, w: &dcckeymap::Walked)
         let value = planes::dcc_code_value(s, code).map_err(|refusal| (refusal, String::new()))?;
         clears.push((value, w.rects.get(&key).cloned().unwrap_or_default()));
     }
-    Ok(KeysMade::Compose(Box::new(Compose { clears, singles, tile: (tw, th) })))
+    if w.seen[0x20] {
+        // The colour is the writer's clear registers' (`register_value`): the tiles are written as it, as a clear code's are.
+        let value = register.map_err(|refusal| (refusal, String::new()))?;
+        clears.push((value, w.rects.get(&0x20).cloned().unwrap_or_default()));
+    }
+    Ok(KeysMade::Compose(Box::new(Compose { clears, singles, origins, tile: (tw, th) })))
+}
+
+#[cfg(test)]
+#[path = "dcckeys_claim_tests.rs"]
+mod claim_tests;
+
+#[cfg(test)]
+#[path = "dcckeys_cover_tests.rs"]
+mod cover_tests;
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+    use crate::mem::{BackingRun, DirectBacking};
+    use std::sync::{Arc, Mutex};
+
+    const LO: u64 = 0x10_bf93_0000;
+    const HI: u64 = LO + 0x8000;
+
+    /// A made-up memory manager over `[LO, HI)`: one CPU-writable allocation (`whole`) or two runs, the first protected and the second CPU-writable.
+    /// `date_marks_since` answers `since + 7` unless `refuse`, and records what it was asked.
+    struct Fake { whole: bool, watching: bool, refuse: bool, asks: Mutex<Vec<(u64, u64, u64)>> }
+
+    struct Writers(Arc<Fake>);
+
+    impl Fake {
+        fn up(whole: bool, watching: bool, refuse: bool) -> Arc<Self> { Arc::new(Self { whole, watching, refuse, asks: Mutex::new(Vec::new()) }) }
+    }
+
+    impl WriterProof for Writers {
+        fn generation(&self) -> u64 { 5 }
+        fn backing(&self, lo: u64, hi: u64) -> Option<DirectBacking> {
+            self.0.whole.then(|| DirectBacking { physical: 0x1000_0000, len: hi - lo, lifetime: 1, exposure: 0 })
+        }
+        fn backing_runs(&self, lo: u64, hi: u64, generation: u64) -> Option<Vec<BackingRun>> {
+            (generation == 5).then(|| vec![
+                BackingRun { guest: lo, writer_protected: true, backing: DirectBacking { physical: 0x1000_0000, len: 0x4000, lifetime: 1, exposure: 0 } },
+                BackingRun { guest: lo + 0x4000, writer_protected: false,
+                    backing: DirectBacking { physical: 0x1000_4000, len: hi - lo - 0x4000, lifetime: 1, exposure: 0 } },
+            ])
+        }
+        fn current(&self, backings: &[DirectBacking]) -> Vec<bool> { vec![false; backings.len()] }
+        fn watch_stamp(&self) -> Option<u64> { self.0.watching.then_some(10) }
+        fn date_marks_since(&self, lo: u64, hi: u64, since: u64) -> Option<u64> {
+            self.0.asks.lock().unwrap().push((lo, hi, since));
+            (!self.0.refuse).then_some(since + 7)
+        }
+    }
+
+    fn filled(f: &Arc<Fake>) -> NativeImages<ImageCensusOnly> {
+        let t: &'static crate::gpu::native_frame::copyfresh::Freshness = Box::leak(Box::new(crate::gpu::native_frame::copyfresh::Freshness::new()));
+        let mut im = NativeImages::<ImageCensusOnly>::with_diagnostics();
+        im.retirement.live_retire = true;
+        im.freshness.fresh = crate::gpu::native_frame::streamnote::Cursor::over(t);
+        im.refills.meta_writes.writers = Some(Box::new(Writers(f.clone())));
+        crate::gpu::native_frame::issue::seam::ImageStore::meta_filled(&mut im, GuestRange { base: LO, len: HI - LO }, 0xFFFF_FFFF);
+        im
+    }
+
+    fn stamps(im: &NativeImages<ImageCensusOnly>) -> Vec<Option<u64>> {
+        im.refills.meta_writes.carried.iter().map(|c| c.watch.map(|w| w.1)).collect()
+    }
+
+    /// The claim's undated stamp goes to the take that dates it, for a whole fill and for each CPU-writable part of a split one, so the take can refuse a
+    /// date over a reset it did not see. Negative controls: a protected part is not asked; no write watching asks nothing; no date keeps the undated stamp.
+    #[test]
+    fn a_claim_asks_its_dating_take_for_the_undated_stamp_it_began_at() {
+        let whole = Fake::up(true, true, false);
+        assert_eq!(stamps(&filled(&whole)), vec![Some(17)]);
+        assert_eq!(*whole.asks.lock().unwrap(), vec![(LO, HI, 10)], "the stamp read before the backing, not the ledger's later number");
+
+        let split = Fake::up(false, true, false);
+        let im = filled(&split);
+        assert_eq!(stamps(&im), vec![None, Some(17)], "the protected part keeps no claim; the writable part is dated like a whole fill");
+        assert_eq!(*split.asks.lock().unwrap(), vec![(LO + 0x4000, HI, 10)], "one take, of the writable part only");
+        assert_eq!(im.refills.meta_writes.carried[1].lo, LO + 0x4000);
+
+        for whole_fill in [true, false] {
+            let refused = Fake::up(whole_fill, true, true);
+            let writable = *stamps(&filled(&refused)).last().unwrap();
+            assert_eq!(writable, Some(10), "no date: the undated stamp stands, a mark from before refuses it");
+            let unwatched = Fake::up(whole_fill, false, false);
+            assert!(stamps(&filled(&unwatched)).iter().all(Option::is_none), "no write watching, no claim");
+            assert!(unwatched.asks.lock().unwrap().is_empty(), "and no take");
+        }
+    }
+
+    #[test]
+    fn dcc_watch_uses_live_frames_after_the_early_command_cap() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let frames = AtomicU64::new(289);
+        let color = DccWatch::parse("10,20,30,290").unwrap();
+        let refill = DccWatch::parse("40,50,60,321").unwrap();
+        assert_eq!(color.selected_frame(0x10, &frames), None);
+        frames.store(290, Relaxed);
+        assert_eq!(color.selected_frame(0x10, &frames), Some(290));
+        assert_eq!(refill.selected_frame(0x40, &frames), None);
+        frames.store(357, Relaxed);
+        assert_eq!(color.selected_frame(0x40, &frames), None);
+        assert_eq!(refill.selected_frame(0x40, &frames), Some(357));
+        assert_eq!(color.lines.load(Relaxed), 1);
+        assert_eq!(refill.lines.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn dcc_watch_retains_late_overlaps_and_filters_other_images() {
+        assert!(DccWatch::parse("10,20,20,50").is_none());
+        assert!(DccWatch::parse("10,20,30,50,extra").is_none());
+        let mut watch = DccWatch::parse("0x10,20,30,50").unwrap();
+        let fill = (0x20, 0x30, "fill", Some(0x1010_1010));
+        watch.note(fill);
+        for i in 0..12 {
+            watch.note((0x20 + i, 0x21 + i, "buffer", None));
+        }
+        watch.note((0x30, 0x40, "right neighbour", None));
+        watch.note((0x10, 0x20, "left neighbour", None));
+        assert_eq!(watch.events.len(), DCC_WATCH_EVENTS);
+        assert_eq!(watch.events[0], (0x24, 0x25, "buffer", None));
+        assert_eq!(watch.last_fill, Some(fill));
+        assert!(!watch.selects(0x11, 50));
+        assert!(!watch.selects(0x10, 49));
+        for _ in 0..DCC_WATCH_LINES {
+            assert!(watch.selects(0x10, 50));
+        }
+        assert!(!watch.selects(0x10, 51));
+
+        let mut writes = MetaWrites {
+            probe: Some(Box::new(DccProbe {
+                watch: Some(watch),
+                refill_watch: DccWatch::parse("40,50,60,90"),
+                events: vec![(0, 0, "unrelated", None); DCC_EVENT_CAP],
+                ..DccProbe::default()
+            })),
+            ..MetaWrites::default()
+        };
+        writes.probe_note(0x2f, 0x30, "drop-carried", None);
+        writes.probe_note(0x50, 0x60, "fill", Some(0xFFFF_FFFF));
+        let probe = writes.probe.unwrap();
+        assert!(probe.truncated);
+        assert_eq!(probe.watch.unwrap().events.back(), Some(&(0x2f, 0x30, "drop-carried", None)));
+        let refill = probe.refill_watch.unwrap();
+        assert_eq!(refill.events.as_slices().0, [(0x50, 0x60, "fill", Some(0xFFFF_FFFF))]);
+        assert!(!refill.selects(0x40, 89));
+        assert!(!refill.selects(0x10, 90));
+        assert!(refill.selects(0x40, 90));
+    }
 }

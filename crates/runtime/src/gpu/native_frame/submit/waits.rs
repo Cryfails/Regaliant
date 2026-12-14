@@ -80,14 +80,13 @@ pub enum Resolve {
     Poll,
 }
 
-/// Order: a cycle ends the wait; a pending native write is waited for; a refused write noted after the newest native
-/// write ends it as `wait_writer_refused`; an unknown writer raised after it, as `wait_writer_unknown`; else poll.
+/// Wait for a pending native write before deciding from the refusal book or the wait graph.
 pub fn resolve(f: Facts) -> Resolve {
-    if f.cycle {
-        return Resolve::Fail(name::WAIT_CYCLE);
-    }
     if f.pending {
         return Resolve::WaitPending;
+    }
+    if f.cycle {
+        return Resolve::Fail(name::WAIT_CYCLE);
     }
     if f.newer.refused.is_some() {
         return Resolve::Fail(name::WAIT_WRITER_REFUSED);
@@ -100,10 +99,9 @@ pub fn resolve(f: Facts) -> Resolve {
 
 /// The wait-for graph. `edges[i]` is `Some(mask)` for a reader that waits and whose awaited word has no pending
 /// native write: the mask holds the queues (other than i) that have written the word before. A reader with no
-/// edges, or that is not waiting, is `None`. A waiter is stuck when every queue that could write for it is itself
-/// a stuck waiter; the result is the mask of stuck waiters. Fewer than two stuck waiters is no cycle (a reader
-/// waiting on its own past writes alone is `wait_unknown_writer` or `wait_never_signalled`, not a cycle).
-pub fn stuck(edges: &[Option<u8>; MAX_QUEUES]) -> u8 {
+/// edges, or that is not waiting, is `None`. Remove every waiter with an available producer, then identify only
+/// waiters that can reach themselves through another queue. A dependent of a cycle can resume when the cycle breaks.
+pub fn cycle_members(edges: &[Option<u8>; MAX_QUEUES]) -> u8 {
     let mut set = 0u8;
     for (i, e) in edges.iter().enumerate() {
         if e.is_some_and(|m| m & !(1 << i) != 0) {
@@ -126,5 +124,19 @@ pub fn stuck(edges: &[Option<u8>; MAX_QUEUES]) -> u8 {
         }
         set = next;
     }
-    if set.count_ones() >= 2 { set } else { 0 }
+    if set.count_ones() < 2 {
+        return 0;
+    }
+    let mut reach: [u8; MAX_QUEUES] = std::array::from_fn(|i| {
+        if set & (1 << i) != 0 { edges[i].unwrap_or(0) & set & !(1 << i) } else { 0 }
+    });
+    for via in 0..MAX_QUEUES {
+        let next = reach[via];
+        for path in &mut reach {
+            if *path & (1 << via) != 0 {
+                *path |= next;
+            }
+        }
+    }
+    reach.iter().enumerate().fold(0, |mask, (i, path)| mask | (path & (1 << i)))
 }

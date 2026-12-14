@@ -500,7 +500,7 @@ fn depth_map_copy(sparse: bool) {
     let t = TargetSpec {
         base, width: w, height: h, layers, slice: 0, slice_count: layers,
         format: vk::Format::D32_SFLOAT, sw_mode: 24, compressed: false,
-        stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain,
+        stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact,
     };
     let desc = target_desc(&t, true).unwrap();
     let layout = NativeLayout::for_game(&desc).unwrap();

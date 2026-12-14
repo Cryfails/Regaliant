@@ -472,6 +472,8 @@ fn vgpr_writes(ins: &Inst) -> Writes {
         Enc::Vopc => Writes::None,
         Enc::Vop3 if name.starts_with("v_cmp") || matches!(name, "v_readlane_b32" | "v_readfirstlane_b32") => Writes::None,
         Enc::Vop1 if name == "v_readfirstlane_b32" => Writes::None,
+        // RDNA2 ISA 12.8. M0 indexes the source only. The destination is explicit.
+        Enc::Vop1 if name == "v_movrels_b32" && ins.ext == Ext::None => Writes::Range(ins.vdst(), 1),
         Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vintrp => {
             if name.starts_with("v_swap") || name.starts_with("v_movrel") {
                 return Writes::Unknown;
@@ -1598,6 +1600,23 @@ mod tests {
             DPP_WRITER, DPP_EXTENSION, CND_WRITER, CND_MODIFIERS, CND_MASK_OPERAND,
             CND_EXEC, CND_SAVED, CND_CONTAINED,
         ]);
+    }
+
+    #[test]
+    fn a_source_relative_move_between_permutation_and_join_checks_its_destination() {
+        // The reduction permutes v17 into v16, then ORs both back to v17.
+        let prove = |word: u32| {
+            let mut words = REDUCTION.to_vec();
+            words.insert(13, word);
+            let code = crate::decode_native_program(&words).unwrap();
+            let read = code.iter().find(|i| matches!(i.const_lane_op(), Some((false, _, 31)))).unwrap();
+            or_reads(&code).get(&read.pc).copied()
+        };
+        assert_eq!(prove(0xbf80_0000), Some(OrRead::Low)); // s_nop
+        assert_eq!(prove(0x7e44_8704), Some(OrRead::Low)); // v_movrels_b32 v34, v4
+        assert_eq!(prove(0x7e22_8704), None); // v_movrels_b32 v17, v4
+        assert_eq!(prove(0x7e20_8704), None); // v_movrels_b32 v16, v4
+        assert_eq!(prove(0x7e44_8504), None); // v_movreld_b32 v34, v4
     }
 
     #[test]

@@ -1019,8 +1019,10 @@ impl Drop for Probe {
 fn probe_stage(stage: Stage) -> vk::PipelineStageFlags2 {
     match stage {
         Stage::Vertex => vk::PipelineStageFlags2::VERTEX_SHADER,
+        Stage::TessEval => vk::PipelineStageFlags2::TESSELLATION_EVALUATION_SHADER,
         Stage::Fragment => vk::PipelineStageFlags2::FRAGMENT_SHADER,
         Stage::Compute => vk::PipelineStageFlags2::COMPUTE_SHADER,
+        Stage::MeshGs(_) => vk::PipelineStageFlags2::MESH_SHADER_EXT,
     }
 }
 
@@ -1057,8 +1059,9 @@ impl FencedSelection {
         let run = if fixture { Run::Fixture } else { Run::Replay { capture } };
         let (scenario, specialization) = match stage {
             Stage::Compute => ("native", "compute"),
-            Stage::Vertex => ("graphics-vertex", "vertex"),
+            Stage::Vertex | Stage::TessEval => ("graphics-vertex", "vertex"),
             Stage::Fragment => ("graphics-pixel", "pixel"),
+            Stage::MeshGs(_) => ("graphics-mesh", "mesh"),
         };
         let compute = stage == Stage::Compute;
         if compute {
@@ -1536,7 +1539,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        let key = |&(seq, launch, stage, _): &(u64, u64, Stage, &str)| (seq, launch, stage as u8);
+        let key = |&(seq, launch, stage, _): &(u64, u64, Stage, &str)| (seq, launch, stage.index());
         gaps.sort_unstable_by_key(key);
         expected.sort_unstable_by_key(key);
         assert_eq!(gaps, expected);

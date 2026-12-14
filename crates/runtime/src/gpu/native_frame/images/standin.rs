@@ -82,6 +82,8 @@ pub(in crate::gpu::native_frame::images) struct SideKey {
     volume: bool,
     depth: u32,
     cube: bool,
+    // Two queues can be sampling copies of the same image at once.
+    snapshot_queue: Option<usize>,
     proven_source: Option<vk::Image>,
     plane_swizzle: Option<u32>,
 }
@@ -132,7 +134,101 @@ fn plane(format: vk::Format, stencil: bool) -> (vk::ImageAspectFlags, u32) {
     (aspect, bytes.unwrap_or(0))
 }
 
+/// A comparison copy is queue-private device storage. It has no guest mapping
+/// or change feed of its own. Fail any accidental read instead of sourcing data
+/// from the owner's address. The plan skips every layer and copy_plane fills it.
+struct SnapshotStorage;
+
+impl Arena for SnapshotStorage {
+    fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { Err(hole::ARENA_GAP) }
+    fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { Err(hole::ARENA_GAP) }
+    fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+}
+
+/// A level mask only proves that *some* tile is resident. Compare the actual
+/// binds, including opaque tails and metadata, to the entire mapped layout.
+/// Sparse creation queues these places before publishing a record. Remapping
+/// updates the units in place, and revokes color coverage before a refill.
+fn snapshot_units(
+    rec: &sparse::make::SparseRecord, image: vk::Image, layout: &NativeLayout, base: u64,
+) -> Result<(), &'static str> {
+    if rec.image != image || (rec.layers, rec.levels) != (1, 1) || rec.compressed
+        || rec.stencil.is_some() || rec.extra.stencil.is_some()
+    {
+        return Err("sparse_owner");
+    }
+    if rec.units.is_empty() || !rec.mask.resident(0, 0) || rec.resident_count() != rec.units.len() {
+        return Err("sparse_nonresident");
+    }
+    let expected = sparse::units::units_of_planes(layout, base, 1, 1, &[], &rec.fs, None, rec.extra.meta.as_ref())?;
+    if expected != rec.units || rec.units.iter().any(|&(part, _)| rec.place(part).is_none_or(|p| p.bytes() == 0)) {
+        return Err("sparse_bind");
+    }
+    Ok(())
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// PRT is selected for an aperture even with no missing pages. Require
+    /// current guest mapping *and* fully bound device storage on every use.
+    fn snapshot_prt(&self, arena: &dyn Arena, e: &Entry, spec: &TextureSpec, range: GuestRange) -> Result<(), &'static str> {
+        let GuestRange { base, len } = range;
+        let (Ok(held), Ok(asked)) = (&e.layout, &spec.layout) else { return Err("prt_layout") };
+        if len == 0 || base.checked_add(len).is_none() || e.slice != Some(len) || held.slice_size != len
+            || asked.slice_size != len || held.elem_log2 != 1 || held.sw != asked.sw || held.repack
+            || held.msaa.is_some() || held.thick.is_some() || held.mips.len() != 1 || asked.mips.len() != 1
+        {
+            return Err("prt_layout");
+        }
+        let mip = |l: &NativeLayout| {
+            let m = &l.mips[0];
+            (m.width, m.height, m.pitch, m.padded_height, m.offset, m.tail)
+        };
+        if mip(held) != mip(asked) { return Err("prt_mip"); }
+        if e.compressed() || e.stencil.is_some() || e.depth_layout.is_some()
+            || self.aliases.overlap.get(&base).is_some_and(|others| !others.is_empty())
+            || self.aliases.color_meta.values().any(|&(lo, hi)| base < hi && lo < base + len)
+        {
+            return Err("prt_alias");
+        }
+        let k = (base, 0, 0);
+        let ledger = &self.contents.ledger;
+        if !ledger.recorded.contains(&k) || ledger.refused.contains(&k) || !ledger.cover_full(&k) {
+            return Err("prt_cover");
+        }
+        let written_since = if ledger.track {
+            ledger.trace_snapshot_map(base, "compare", None, Some(e));
+            Some(*ledger.snapshot_maps.get(&base).ok_or("prt_write_map_unknown")?)
+        } else {
+            None
+        };
+        if arena.save_hole(range).is_some() || arena.unordered_sparse_map(range, false) {
+            return Err("prt_hole_or_unordered");
+        }
+        if arena.non_resident(range) || !arena.non_resident_spans(range).is_empty() || arena.locate(range).is_err() {
+            return Err("prt_unmapped");
+        }
+        match (e.sparse, &e.dense) {
+            (Some(id), None) if self.sparse.host.is_some() => {
+                let rec = self.sparse.record(id).ok_or("sparse_missing")?;
+                snapshot_units(rec, e.image, held, base)?;
+            }
+            (None, Some(d)) if d.base == base && d.layers == 1 && d.slice == len && d.spans.is_empty() => {}
+            _ => return Err("prt_backing"),
+        }
+        let Some(lane) = &self.sparse.lane else { return Err("prt_no_feed") };
+        let log = arena.saved_sparse_log().unwrap_or(&sparse::feed::KernelLog);
+        // Creation registers the image before publishing the record and
+        // retirement removes it under the same image lock.
+        if self.sparse.pending.as_ref().is_none_or(|p| p.waiting()) {
+            return Err("prt_remap");
+        }
+        lane.with(|feed, binder| {
+            if e.sparse.is_some() && binder.is_none() {
+                return Err("prt_remap");
+            }
+            feed.snapshot_map_ready(log, (base, base + len), e.sparse.map(|id| (id, e.image)), written_since)
+        })
+    }
     /// A stand-in was made: `stand_in:<name>` and the hole it covers, both about `addr`.
     pub(in crate::gpu::native_frame::images) fn stand_note(&mut self, name: &str, addr: u64, hole: &str) {
         self.push_stand_note(format!("stand_in:{name}"), addr);
@@ -271,11 +367,96 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(surface)
     }
 
+    /// A written color image stays the owner. Reuse only the allocation of a private sampling
+    /// image, never its contents. The complete one-level, one-layer R16 plane can pass through a
+    /// buffer as D16 without conversion or float-range assumptions. No arena data may fill it.
+    pub(in crate::gpu::native_frame::images) fn d16_snapshot(
+        &mut self, io: &mut Io<'_>, words: &[u32; 8], source: Surface,
+    ) -> Result<Option<Surface>, &'static str> {
+        macro_rules! blocked {
+            ($($detail:tt)*) => {{
+                crate::gpu::native_frame::compute::compare::snapshot_blocked(|| format!($($detail)*));
+                return Ok(None);
+            }};
+        }
+        let base = source.base;
+        let depth = vk::Format::D16_UNORM;
+        if self.stand.on { blocked!("stand_in"); }
+        if source.format != vk::Format::R16_UNORM || source.aspect != vk::ImageAspectFlags::COLOR {
+            blocked!("source format={:?} aspect={:?}", source.format, source.aspect);
+        }
+        if !self.depth_compare_format(depth) { blocked!("d16_comparison"); }
+        let canonical = self.canon(base);
+        if canonical != base { blocked!("alias canonical={canonical:#x}"); }
+        let mut spec = match texture_spec(words) {
+            Ok(spec) => spec,
+            Err(why) => blocked!("texture_spec reason={why}"),
+        };
+        if spec.t.base != base || spec.format != source.format || spec.dcc || spec.dim != Dim::D2
+            || (spec.samples, spec.layers, spec.levels) != (1, 1, 1)
+            || (spec.base_level, spec.view_levels, spec.base_layer, spec.view_layers) != (0, 1, 0, 1)
+            || words[3] & 7 != 4 || spec.layout.is_err()
+        {
+            blocked!("spec base={:#x} format={:?} dcc={} dim={:?} samples={} layers={} levels={} view={:?} x={} layout_ok={}",
+                spec.t.base, spec.format, spec.dcc, spec.dim, spec.samples, spec.layers, spec.levels,
+                (spec.base_level, spec.view_levels, spec.base_layer, spec.view_layers), words[3] & 7, spec.layout.is_ok());
+        }
+        let Some(e) = self.active.surfaces.get(&base) else { blocked!("owner_absent") };
+        if e.image != source.image { blocked!("owner_changed"); }
+        if e.aspect != source.aspect || e.layers != 1 || family_of(e) != family_of_spec(&spec) {
+            blocked!("family aspect={:?} layers={} held={:?} asked={:?}", e.aspect, e.layers, family_of(e), family_of_spec(&spec));
+        }
+        if e.stale { blocked!("stale"); }
+        if !e.device_value.is_empty() { blocked!("device_value"); }
+        if !self.contents.ledger.is_recorded(base) { blocked!("unrecorded"); }
+        if self.refill_view_owed(base, (0, 0), (0, 1)) { blocked!("refill_owed"); }
+        if let Some((why, level, refused)) = self.unproven_view(base, base, 0, 0, (0, 1)) {
+            blocked!("coverage reason={why} level={level} refused={refused} incomplete={}", e.incomplete);
+        }
+        let Some((start, len)) = e.range else { blocked!("missing_range") };
+        if start != base { blocked!("range_base start={start:#x} len={len:#x}"); }
+        if io.arena.gpu_written(GuestRange { base, len }) { blocked!("gpu_written len={len:#x}"); }
+        if (e.sparse.is_some() || e.dense.is_some())
+            && let Err(why) = self.snapshot_prt(io.arena, e, &spec, GuestRange { base, len })
+        {
+            blocked!("{why} sparse={} dense={} len={len:#x}", e.sparse.is_some(), e.dense.is_some());
+        }
+        // The shader may have promoted the same descriptor to a one-layer array.
+        let Some((key, _)) = e.views.iter().find(|(_, view)| **view == source.view) else { blocked!("missing_view") };
+        if key.purpose != Purpose::Sampled || key.format != source.format.as_raw() || key.min_lod != 0
+            || key.levels != (0, 1) || key.layers != (0, 1)
+        {
+            blocked!("view key={key:?}");
+        }
+        if key.ty == vk::ImageViewType::TYPE_2D_ARRAY.as_raw() {
+            spec.dim = Dim::D2Array;
+        } else if key.ty != vk::ImageViewType::TYPE_2D.as_raw() {
+            blocked!("view_type ty={}", key.ty);
+        }
+        let transfer = vk::FormatFeatureFlags::TRANSFER_DST | vk::FormatFeatureFlags::TRANSFER_SRC;
+        if !vkformat::format_features(depth).contains(transfer | vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+            blocked!("d16_transfer_or_sample");
+        }
+        if !vkformat::format_features(source.format).contains(vk::FormatFeatureFlags::TRANSFER_SRC) {
+            blocked!("r16_transfer_src");
+        }
+        let src = Img::of(e);
+        depthcopy::gate(&*io.rec)?;
+        spec.format = depth;
+        let (surface, copied) = self.side_image_from(io, &spec, true, Some(src))?;
+        if !copied { return Err(io.rec.failed().unwrap_or("compare_snapshot_copy_failed")); }
+        Ok(Some(surface))
+    }
+
     /// Copies one plane of `src` over one plane of `dst` through a buffer (Vulkan spec, `vkCmdCopyImageToBuffer` and
     /// `vkCmdCopyBufferToImage`: the texels are written to the buffer in the source plane's format and read from it in the
     /// destination's, so the planes need the same texel size). Levels and layers both hold, over the part of each level
     /// both have. False: nothing was copied (the texel sizes differ, or no plane can be copied).
     fn copy_plane(&mut self, io: &mut Io<'_>, src: Img, src_plane: (vk::ImageAspectFlags, u32), dst: Img, dst_plane: (vk::ImageAspectFlags, u32)) -> bool {
+        depthcopy::scoped(io, |io| Ok(self.copy_plane_in(io, src, src_plane, dst, dst_plane))).unwrap_or(false)
+    }
+
+    fn copy_plane_in(&mut self, io: &mut Io<'_>, src: Img, src_plane: (vk::ImageAspectFlags, u32), dst: Img, dst_plane: (vk::ImageAspectFlags, u32)) -> bool {
         let bytes = u64::from(src_plane.1);
         // A multisampled image takes no buffer copy (Vulkan: `vkCmdCopyImageToBuffer` and `vkCmdCopyBufferToImage` need a one-sample image).
         if bytes == 0 || src_plane.1 != dst_plane.1 || src.samples > 1 || dst.samples > 1 {
@@ -298,11 +479,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if at == 0 {
             return false;
         }
+        // A depth or stencil plane's buffer copy is graphics-only work (VUID-vkCmdCopyBufferToImage-commandBuffer-07739, VUID-vkCmdCopyImageToBuffer-commandBuffer-10216):
+        // where a live compute queue's device offers no side batch nothing is copied (the caller's named arena fallback).
+        let plane_copy = depthcopy::is_plane(src_plane.0) || depthcopy::is_plane(dst_plane.0);
+        if plane_copy && depthcopy::gate(&*io.rec).is_err() {
+            return false;
+        }
         let c = self.device();
-        let Ok(buffer) = self.scratch_for(io, at) else { return false };
+        let Ok(scratch) = self.scratch_for(at) else { return false };
+        if plane_copy && depthcopy::open(&mut *io.rec).is_err() {
+            return false;
+        }
         io.rec.image_use(src.image, src.aspect, Use::TransferSrc);
         io.rec.image_use(dst.image, dst.aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
+        let buffer = scratch.begin(&c.device, cmd);
         unsafe {
             c.device.cmd_copy_image_to_buffer(cmd, src.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer, &from);
             let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
@@ -386,7 +577,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         if which == DsPlane::Stencil {
             e.check_stencil_read(arena, e.image, (0, s.levels), (0, s.layers))?;
-        } else if e.depth_layout.is_some_and(|d| arena.gpu_written(d.depth.range())) {
+        } else if e.depth_layout.is_some_and(|d| d.depth.is_some_and(|z| arena.gpu_written(z.range()))) {
             return Err(name::IMAGE_PLANE_BUFFER_WRITE);
         }
         match self.contents.ledger.unproven_of(owner, s.t.base, 0, s.levels - 1, (0, s.layers), e.holes_for_plane(which, (0, s.layers)), e.incomplete) {
@@ -406,15 +597,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// The image `side_texture` hands out and whether it holds a copy of the surface's plane (else the arena's bytes), with no note.
     fn side_image(&mut self, io: &mut Io<'_>, s: &TextureSpec, strict: bool) -> Result<(Surface, bool), &'static str> {
+        self.side_image_from(io, s, strict, None)
+    }
+
+    fn side_image_from(&mut self, io: &mut Io<'_>, s: &TextureSpec, strict: bool, color: Option<Img>) -> Result<(Surface, bool), &'static str> {
         if s.samples > 1 {
             return Err(name::IMAGE_MSAA_COPY);
         }
         let t = &s.t;
         let image_base = self.canon(t.base);
-        let strict_source = strict.then(|| self.preflight_side_plane(io.arena, s)).transpose()?;
+        let strict_source = match color {
+            Some(src) => Some((src, plane(src.format, false))),
+            None => strict.then(|| self.preflight_side_plane(io.arena, s)).transpose()?,
+        };
         let key = SideKey {
             base: t.base, format: s.format.as_raw(), width: t.width, height: t.height, levels: s.levels,
             layers: s.layers, volume: s.dim == Dim::D3, depth: s.depth, cube: matches!(s.dim, Dim::Cube | Dim::CubeArray),
+            snapshot_queue: color.map(|_| self.contents.ledger.slot),
             proven_source: strict_source.map(|s| s.0.image), plane_swizzle: strict_source.map(|_| t.sw_mode),
         };
         let epoch = self.stand.epoch;
@@ -451,7 +650,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 samples: s.samples,
                 locations: false,
             };
-            let (entry, _, names, _) = self.build(io, &plan, false)?;
+            let (entry, _, names, _) = if color.is_some() {
+                let mut private = Io { arena: &SnapshotStorage, rec: &mut *io.rec, holes: &mut *io.holes };
+                self.build(&mut private, &plan, false)?
+            } else {
+                self.build(io, &plan, false)?
+            };
+            if color.is_some() && (!names.is_empty() || entry.sparse.is_some() || entry.dense.is_some() || !entry.device_value.is_empty()) {
+                self.bury(entry);
+                return Err("compare_snapshot_backing_unproven");
+            }
             for n in names {
                 self.push_stand_note(n, t.base);
             }
@@ -459,7 +667,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let dst = self.stand.side.get(&key).map(|sd| (Img::of(&sd.entry), sd.epoch));
         let Some((dst, at)) = dst else { return Err(name::IMAGE_CREATE) };
-        if at != epoch {
+        if color.is_some() || at != epoch {
             let copied = match src {
                 Some((o, p)) => self.copy_plane(io, o, p, dst, plane(dst.format, false)),
                 None => false,
@@ -496,6 +704,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok((Surface { base: t.base, image, view, format: s.format, extent, aspect, image_aspect: aspect }, copied))
     }
 
+    /// The owning image is leaving the store. Retire its snapshots on the same lifetime rules.
+    pub(in crate::gpu::native_frame::images) fn retire_snapshots(&mut self, owner: vk::Image) {
+        let keys: Vec<_> = self.stand.side.keys()
+            .filter(|k| k.snapshot_queue.is_some() && k.proven_source == Some(owner)).copied().collect();
+        for key in keys {
+            if let Some(copy) = self.stand.side.remove(&key) {
+                self.bury(copy.entry);
+            }
+        }
+    }
+
     /// A new frame: the images readers were given are of the last frame's memory; they are retired with the other images the
     /// recorder still knows.
     pub(in crate::gpu::native_frame::images) fn stand_begin_frame(&mut self) {
@@ -511,6 +730,135 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compare_snapshot_sparse_needs_complete_current_binds() {
+        use ash::vk::Handle;
+        use sparse::{FormatSparse, Residency, bindcheck, make::SparseRecord, units};
+        let words = [0x10000, 0xc0700000, 0x0005c00b, 0x90900204, 0, 0x00700000, 0, 0];
+        let spec = texture_spec(&words).ok().unwrap();
+        let base = spec.t.base;
+        let layout = spec.layout.as_ref().ok().unwrap();
+        assert_eq!((spec.t.width, spec.t.height, spec.t.sw_mode, layout.slice_size), (48, 24, 9, 65536));
+        let image = vk::Image::from_raw(77);
+        let mut fs = FormatSparse {
+            granularity: [256, 128, 1], flags: vk::SparseImageFormatFlags::empty(),
+            first_tail_lod: 0, tail_size: 65536, tail_offset: 0, tail_stride: 65536,
+        };
+        for tail in [true, false] {
+            if !tail { fs.first_tail_lod = 1; fs.tail_size = 0; }
+            let extra = units::Aspects::default();
+            let parts = units::units_of_planes(layout, base, 1, 1, &[], &fs, None, None).unwrap();
+            let mut rec = SparseRecord {
+                image, fs, block_bytes: 65536, memory_type_bits: 1, levels: 1, layers: 1,
+                compressed: false, block_mode: units::block_mode(layout, &fs),
+                geom: bindcheck::levels_of_image([48, 24, 1], 1, false),
+                extra, stencil: None, mask: units::LevelMask::of(&parts, 1, 1, &fs), units: parts, view: None,
+            };
+            assert_eq!(snapshot_units(&rec, image, layout, base), Ok(()));
+            assert_eq!(snapshot_units(&rec, vk::Image::from_raw(78), layout, base), Err("sparse_owner"));
+            // The level mask alone remains true even with an unbound or missing part.
+            rec.units[0].1 = Residency::NonResident;
+            assert_eq!(snapshot_units(&rec, image, layout, base), Err("sparse_nonresident"));
+            rec.units[0].1 = Residency::Resident;
+            let duplicate = rec.units[0];
+            rec.units.push(duplicate);
+            assert_eq!(snapshot_units(&rec, image, layout, base), Err("sparse_bind"));
+            rec.units.clear();
+            assert_eq!(snapshot_units(&rec, image, layout, base), Err("sparse_nonresident"));
+        }
+    }
+
+    #[test]
+    fn compare_snapshot_private_storage_has_no_guest_mapping_or_data() {
+        let range = GuestRange { base: 65536, len: 65536 };
+        assert!(!SnapshotStorage.prt_region(range));
+        assert!(SnapshotStorage.non_resident_spans(range).is_empty());
+        assert!(SnapshotStorage.locate(range).is_err());
+        assert!(SnapshotStorage.read(GuestRange { base: range.base, len: 1 }, &mut [0]).is_err());
+    }
+
+    #[test]
+    fn compare_snapshot_tracks_one_clipped_overwrite_but_never_a_late_observation() {
+        let mut store = NativeImages::new();
+        let ledger = &mut store.contents.ledger;
+        ledger.track = true;
+        let base = 0x20000;
+        let k = (base, 0, 0);
+        let rect = |x, end| Must::Rect { rect: (x, 0, end, 32), extent: (48, 24) };
+        // Compute records a touch first, then the proven launch rectangle.
+        ledger.record_command_write(base, 0, 0, (0, 1), Must::Nothing);
+        ledger.record_command_write(base, 0, 0, (0, 1), rect(0, 48));
+        assert!(ledger.cover_full(&k) && ledger.snapshot_maps.contains_key(&base));
+        let rows = ledger.take_rows(base);
+        ledger.put_rows(base, rows);
+        assert!(ledger.cover_full(&k) && !ledger.snapshot_maps.contains_key(&base));
+        ledger.unprove_cell(&k);
+        ledger.record_command_write(base, 0, 0, (0, 1), rect(0, 47));
+        assert!(!ledger.cover_full(&k) && !ledger.snapshot_maps.contains_key(&base));
+        ledger.record_command_write(base, 0, 0, (0, 1), rect(47, 64));
+        assert!(ledger.cover_full(&k) && !ledger.snapshot_maps.contains_key(&base));
+        ledger.unprove_cell(&k);
+        ledger.initialize_cell(k);
+        ledger.record_command_write(base, 0, 0, (0, 1), Must::Nothing);
+        assert!(ledger.recorded.contains(&k) && ledger.cover_full(&k));
+        assert!(!ledger.snapshot_maps.contains_key(&base));
+    }
+
+    #[test]
+    fn compare_snapshot_rechecks_dense_residency_and_cover_after_restart() {
+        use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+        use std::sync::Arc;
+        let spec = texture_spec(&[0x10000, 0xc0700000, 0x0005c00b, 0x90900204, 0, 0x00700000, 0, 0]).unwrap();
+        let base = spec.t.base;
+        let layout = spec.layout.as_ref().unwrap();
+        let len = layout.slice_size;
+        let r = GuestRange { base, len };
+        let mut arena = OneRun { base, bytes: vec![0; len as usize], save_holes: vec![] };
+        let mut e = alias::tests::entry(base, layout.clone(), 1, 1, Made::Color);
+        e.format = spec.format;
+        e.width = spec.t.width;
+        e.height = spec.t.height;
+        e.dense = Some(sparse::dense::Dense {
+            fallback: "test", base, slice: len, layers: 1, lo: 0, hi: len, view: None,
+            mips: 0..1, spans: Vec::new(), depth_runs: None,
+        });
+        let mut store = NativeImages::new();
+        let pending = Arc::new(sparse::host::PendingMaps::default());
+        store.sparse.pending = Some(pending.clone());
+        let mut feed = sparse::feed::Feed::new();
+        feed.register_dense(base, crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire));
+        store.sparse.lane = Some(Arc::new(sparse::feed::SparseLane::from_feed(feed)));
+        assert_eq!(store.snapshot_prt(&arena, &e, &spec, r), Err("prt_cover"));
+        store.contents.ledger.record_levels(base, 0, 0, (0, 1));
+        assert_eq!(store.snapshot_prt(&arena, &e, &spec, r), Ok(()));
+        store.contents.ledger.track = true;
+        assert_eq!(store.snapshot_prt(&arena, &e, &spec, r), Err("prt_write_map_unknown"));
+        let rect = |width| Must::Rect { rect: (0, 0, width, 32), extent: (48, 24) };
+        store.contents.ledger.record_command_write(base, 0, 0, (0, 1), rect(47));
+        assert_eq!(store.snapshot_prt(&arena, &e, &spec, r), Err("prt_write_map_unknown"));
+        store.contents.ledger.record_command_write(base, 0, 0, (0, 1), rect(64));
+        assert_eq!(store.snapshot_prt(&arena, &e, &spec, r), Ok(()));
+        store.contents.ledger.snapshot_maps.insert(base, u64::MAX);
+        store.contents.ledger.record_command_write(base, 0, 0, (0, 1), rect(47));
+        assert_eq!(store.snapshot_prt(&arena, &e, &spec, r), Err("prt_write_remapped"));
+        store.contents.ledger.record_levels(base, 0, 0, (0, 1));
+        pending.push(vec![sparse::MapEvent { map_gen: 1, start: base, end: base + len }], vec![]);
+        assert_eq!(store.snapshot_prt(&arena, &e, &spec, r), Err("prt_remap"));
+        let _ = pending.take();
+        e.dense.as_mut().unwrap().spans.push((base, base + 1));
+        assert_eq!(store.snapshot_prt(&arena, &e, &spec, r), Err("prt_backing"));
+        e.dense.as_mut().unwrap().spans.clear();
+        store.aliases.overlap.insert(base, vec![base + 1]);
+        assert_eq!(store.snapshot_prt(&arena, &e, &spec, r), Err("prt_alias"));
+        store.aliases.overlap.clear();
+        arena.save_holes.push((r, "hole".into()));
+        assert_eq!(store.snapshot_prt(&arena, &e, &spec, r), Err("prt_hole_or_unordered"));
+        arena.save_holes.clear();
+        assert_eq!(store.snapshot_prt(&arena, &e, &spec, r), Ok(()));
+        arena.bytes.pop();
+        assert_eq!(store.snapshot_prt(&arena, &e, &spec, r), Err("prt_unmapped"));
+    }
 
     #[test]
     fn a_plane_copy_needs_equal_texel_sizes() {

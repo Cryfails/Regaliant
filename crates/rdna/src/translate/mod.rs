@@ -73,9 +73,12 @@ pub mod floatmode;
 pub mod fmtplan;
 pub mod preflight;
 pub mod gs;
+pub mod tess;
 mod mem;
 mod psinput;
+mod roll;
 pub mod partial_tail;
+pub mod meshgs;
 pub mod lodfeed;
 pub mod emission_seal;
 pub mod sgframe;
@@ -112,6 +115,56 @@ pub enum Stage {
     Vertex,
     Fragment,
     Compute,
+    /// NGG primitive shader with a geometry stage (ES+GS, `VGT_SHADER_STAGES_EN.GS_EN`) run as one Vulkan mesh shader workgroup of one wave
+    /// (`meshgs`): its exports are the mesh outputs, its allocation request the mesh output counts. Appended after `Compute` so the stages
+    /// that exist keep their identity.
+    MeshGs(MeshOut),
+    /// The domain program of a tessellation draw (the game's NGG passthrough form of a domain shader, `OC_LDS_EN` 1) run as a Vulkan
+    /// tessellation evaluation shader (`translate::tess`): its work is the vertex stage's (positions and parameter exports), its inputs
+    /// are the tessellator's coordinates, the patch id and the words the control stage forwards (`tess::PATCH_WORDS`).
+    TessEval,
+}
+
+/// The primitive class a geometry program emits (`VGT_GS_OUT_PRIM_TYPE.OUTPRIM_TYPE` 0, 1 and 2): the mesh shader's output primitive mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MeshOut {
+    Points,
+    Lines,
+    Triangles,
+}
+
+impl MeshOut {
+    /// The vertex indices of one output primitive.
+    pub const fn indices(self) -> u32 {
+        match self {
+            MeshOut::Points => 1,
+            MeshOut::Lines => 2,
+            MeshOut::Triangles => 3,
+        }
+    }
+}
+
+impl Stage {
+    /// A stage that runs as a workgroup of invocations with workgroup memory and barriers: compute and the mesh form of the geometry stage.
+    #[inline]
+    pub const fn is_group(self) -> bool {
+        matches!(self, Stage::Compute | Stage::MeshGs(_))
+    }
+
+    /// A small number of the stage that is the same one the enum's discriminant gave before the mesh form had a payload (Vertex 0, Fragment 1,
+    /// Compute 2); the mesh forms follow (3 points, 4 lines, 5 triangles); the tessellation evaluation stage follows (6).
+    #[inline]
+    pub const fn index(self) -> u8 {
+        match self {
+            Stage::Vertex => 0,
+            Stage::Fragment => 1,
+            Stage::Compute => 2,
+            Stage::MeshGs(MeshOut::Points) => 3,
+            Stage::MeshGs(MeshOut::Lines) => 4,
+            Stage::MeshGs(MeshOut::Triangles) => 5,
+            Stage::TessEval => 6,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1616,8 +1669,39 @@ pub const VARYING_LOCATIONS: u32 = 31;
 pub fn sgpr_pc_offset(stage: Stage) -> u32 {
     match stage {
         Stage::Fragment => 4,
-        Stage::Vertex | Stage::Compute => 0,
+        Stage::Vertex | Stage::Compute | Stage::MeshGs(_) | Stage::TessEval => 0,
     }
+}
+
+/// The analysis seeds of a stage's program as the engine runs it: a tessellation evaluation program's wave starts with the off-chip LDS base in s4 (AMD
+/// RDNA 2 ISA 3.12.2, "Primitive Shader (GS)" SGPR 4), the base of the engine's own ring (`tess::ring_plan`), so a buffer access at that SOFFSET names no
+/// resource (`analysis::Plan::rings`). Every other stage has the default seeds (the analysis as it was). Cost: nothing per frame; one match at plan time.
+pub fn stage_seeds(stage: Stage) -> crate::analysis::Seeds {
+    match stage {
+        Stage::TessEval => crate::analysis::Seeds {
+            rings: [Some(tess::DOMAIN_OFFCHIP_SGPR), None],
+            front_vgpr: Some((tess::DOMAIN_REL_PATCH_VGPR, tess::REL_PATCH_MAX)),
+            ..Default::default()
+        },
+        Stage::Vertex | Stage::Fragment | Stage::Compute | Stage::MeshGs(_) => crate::analysis::Seeds::default(),
+    }
+}
+
+/// The analysis seeds of a spec's program as the engine runs it: `stage_seeds`, and for the hull pass (`Stage::Compute` with `tess::RSRC2_HULL`) the
+/// front-end wave state (`Seeds::hull_user`, the HS's user words are the spec's user words less the prefix and the block), the largest thread id of
+/// its group (`cs_local_size`) and the two rings of the hull wave (s2 off-chip, s4 factor). One function for every site that analyses a spec's program,
+/// so the plan the translation uses and the plan the draw binds descriptors from are one. Cost: a match and a few compares at plan time.
+pub fn spec_seeds(spec: &Spec) -> crate::analysis::Seeds {
+    if spec.stage == Stage::Compute && spec.cs_rsrc2 & tess::RSRC2_HULL != 0 {
+        let user = u32::from(spec.user_sgprs).saturating_sub(tess::HULL_PREFIX_DWORDS + tess::HULL_BLOCK_DWORDS);
+        return crate::analysis::Seeds {
+            tid_max: [Some(spec.cs_local_size[0].saturating_sub(1)), None, None],
+            hull_user: Some(user.min(255) as u8),
+            rings: [Some(tess::HULL_OFFCHIP_SGPR), Some(tess::HULL_FACTOR_SGPR)],
+            front_vgpr: None,
+        };
+    }
+    stage_seeds(spec.stage)
 }
 
 /// As derived, except that `base_instance_sgpr`, `sgpr_pc` and the later
@@ -3053,6 +3137,8 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     pub ring_vals: Option<(Word, Word, Word, Word)>,
     /// The module's one refusal function (`mem::ring_name_function`), made before the program's own function when the translation carries the ring.
     pub ring_fn: Option<Word>,
+    /// Repeated buffer accesses can share the three ordered field tests that call the refusal function.
+    pub undecided_fn: Option<Word>,
     /// The refusal function uses subgroup operations: the capabilities are declared after the check of the program's own cross-lane code.
     pub ring_caps: bool,
     /// The member of the push constant block holding the command's queue (the fixed layout's pad word), written to a HOLE's `detail`.
@@ -3143,6 +3229,10 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     pub lane_id: Option<Word>,
     /// LocalInvocationIndex (compute).
     pub local_index: Option<Word>,
+    /// The mesh form of a geometry stage (`meshgs`): its outputs, scratch and the entry-block instructions queued for it.
+    pub(super) mesh: Option<meshgs::State>,
+    /// `Function` variables the mesh form needs, placed with the entry block's variables when the function is complete.
+    pub(super) mesh_cells: Vec<rspirv::dr::Instruction>,
     /// Workgroup array for wave64 lane exchanges (created on first use).
     pub xchg: Option<Word>,
     /// Workgroup array for wave64 first-lane reads: values, then flags.
@@ -3242,7 +3332,7 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     pub cs_partial_on: bool,
     /// The partial-group entry is in the early-exit form (`partial_tail::early_exit_ok`): an invocation with no work-item returns.
     pub cs_early_exit: bool,
-    /// The partial-group entry is in the two-body form (covcomp4, `partial_tail::bodies`): a module that needs the whole group and still has
+    /// The partial-group entry is in the two-body form (covcomp4, `partial_tail::bodies`): when the duplication fits the budget, a module with
     /// `known_active` pcs in a whole launch is built twice inside its one function, behind the uniform test of the push word: word 0 the body with
     /// the entry shortcut, word not 0 the tail body (the packed group's EXEC, no shortcut).
     pub cs_two_bodies: bool,
@@ -3258,6 +3348,8 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     /// The module's one function that converts a raw formatted element (`mem::raw_load_function`), made before the program's own function
     /// when the program has formatted buffers and the raw side (bindless, addresses).
     pub raw_fn: Option<Word>,
+    /// Raw store packing helpers indexed by number of source components (1..=4).
+    pub raw_pack: [Option<Word>; 5],
     pub attr_vars: HashMap<u32, (Word, Word)>,
     /// A vertex attribute of `NumClass::Any`: its sint and uint inputs (`attr_vars` holds the float one).
     pub attr_alts: HashMap<u32, [(Word, Word); 2]>,
@@ -3309,6 +3401,11 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     pub wg_id: Option<Word>,
     /// VertexIndex and InstanceIndex (vertex stage; register dumps).
     pub vertex_ids: Option<(Word, Word)>,
+    /// A tessellation evaluation stage: the ids of the words its patch inputs carry (`tess::patch_words`).
+    pub tess_words: Option<[Word; tess::PATCH_WORD_COUNT]>,
+    /// A tessellation stage's rings (`tess::ring_access`): the u64 base of the off-chip ring and of the factor ring as the engine placed them
+    /// (`Plan::rings`: the accesses whose SOFFSET is the ring's base SGPR). None where the stage has no ring.
+    pub ring_bases: [Option<Word>; 2],
     pub sb_struct: Option<Word>,
     /// Binding of each raw buffer variable, and its uvec2/uvec4 views
     /// (aliases of the same binding for aligned 8/16-byte accesses).
@@ -3440,7 +3537,7 @@ impl<'a, H: EmissionHook> T<'a, H> {
         }
         // An NGG stage with OC_LDS_EN has the off-chip LDS base in SGPR 4 (`RSRC2_NGG_OC_LDS_EN`): no stage of this engine writes an off-chip LDS, so a read of it
         // is refused by name. (A stage with the bit clear, every stage of the saves, takes one compare of a stage and a bit per scalar read at translation.)
-        if idx == 4 && self.spec.stage == Stage::Vertex && self.spec.cs_rsrc2 & RSRC2_NGG_OC_LDS_EN != 0 {
+        if idx == 4 && matches!(self.spec.stage, Stage::Vertex | Stage::MeshGs(_)) && self.spec.cs_rsrc2 & RSRC2_NGG_OC_LDS_EN != 0 {
             self.warn(format!("{:#x}: {NGG_OFFCHIP_LDS_BASE_READ}: SGPR 4 holds the off-chip LDS base", self.cur_pc));
         }
         let p = self.sreg_ptr(idx)?;
@@ -4046,6 +4143,11 @@ impl<'a, H: EmissionHook> T<'a, H> {
     /// commands in one dispatch), where it is non-uniform.
     pub(crate) fn bindless_element(&mut self, var: Word, elem: Word, at: u32) -> R<Word> {
         let idx = self.sgpr_data(at)?;
+        self.bindless_element_at_index(var, elem, idx)
+    }
+
+    /// As above, with the descriptor index already read before choosing a typed array.
+    fn bindless_element_at_index(&mut self, var: Word, elem: Word, idx: Word) -> R<Word> {
         let pt = self.b.type_pointer(None, StorageClass::UniformConstant, elem);
         let p = e(self.b.access_chain(pt, None, var, [idx]))?;
         if self.spec.batched {
@@ -4167,7 +4269,7 @@ impl<'a, H: EmissionHook> T<'a, H> {
     /// their registers. Reported for compute (a warning is a refusal in the native store).
     pub fn exchange_site(&mut self, ins: &Inst, what: &str) {
         self.frame_site(ins.pc, what);
-        if self.spec.stage == Stage::Compute && !emit::LANE_EXCHANGE.native_guard(ins.pc, &mut self.emission, |evaluation| emission_seal::lane_exchange(evaluation, &self.uniformity, ins.pc)) {
+        if self.spec.stage.is_group() && !emit::LANE_EXCHANGE.native_guard(ins.pc, &mut self.emission, |evaluation| emission_seal::lane_exchange(evaluation, &self.uniformity, ins.pc)) {
             self.warn(format!("{:#x}: {what} in divergent code reads lanes that may not be executing it", ins.pc));
         }
     }
@@ -4222,7 +4324,7 @@ impl<'a, H: EmissionHook> T<'a, H> {
         let threads: u32 = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
         let wave: u32 = if self.spec.wave64 { 64 } else { 32 };
         let Some(li) = self.local_index else { return Ok(r) };
-        if self.spec.stage != Stage::Compute || self.sg_waves || threads % wave == 0 || ins.const_lane_op().is_some() {
+        if !self.spec.stage.is_group() || self.sg_waves || threads % wave == 0 || ins.const_lane_op().is_some() {
             return Ok(r);
         }
         let u = self.t.u32;
@@ -4248,7 +4350,7 @@ impl<'a, H: EmissionHook> T<'a, H> {
             let src = self.in_window(k, l)?;
             return Ok(self.lane_fetch(v, src)?.0);
         }
-        let exchange = !self.sg_waves && self.spec.wave64 && self.spec.stage == Stage::Compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some();
+        let exchange = !self.sg_waves && self.spec.wave64 && self.spec.stage.is_group() && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some();
         if exchange {
             self.lds_state = 0;
         }
@@ -4348,7 +4450,7 @@ impl<'a, H: EmissionHook> T<'a, H> {
         let first = e(self.b.select(u, None, any, lsb, z))?;
         let (val, _) = self.lane_fetch(v, first)?;
         let threads: u32 = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
-        let compute = self.spec.stage == Stage::Compute;
+        let compute = self.spec.stage.is_group();
         if !self.spec.wave64 || (compute && threads <= 32) {
             self.first_lane.push((ins.pc, FirstLane::OneSubgroup));
             return Ok(val);
@@ -4431,6 +4533,9 @@ impl<'a, H: EmissionHook> T<'a, H> {
     }
 
     fn output(&mut self, ty: Word, builtin: Option<BuiltIn>, location: Option<u32>) -> Word {
+        if matches!(self.spec.stage, Stage::MeshGs(_)) {
+            return meshgs::output(self, ty, builtin, location);
+        }
         let pt = self.b.type_pointer(None, StorageClass::Output, ty);
         let v = self.global_var(pt, StorageClass::Output);
         if let Some(bi) = builtin {
@@ -4464,7 +4569,7 @@ impl<'a, H: EmissionHook> T<'a, H> {
     /// hardware lanes are: a barrier before a read that follows writes, or a
     /// write that follows any access, since the last barrier.
     pub fn lds_order(&mut self, pc: u32, write: bool) -> R<()> {
-        if self.spec.stage != Stage::Compute {
+        if !self.spec.stage.is_group() {
             return Ok(());
         }
         if !emit::LDS_ORDER.native_guard(pc, &mut self.emission, |evaluation| emission_seal::lds_order(evaluation, &self.uniformity, pc)) {
@@ -4693,7 +4798,7 @@ fn lane0_elections_for(code: &[Inst], stage: Stage, wave64: bool, local: [u32; 3
     let mut out = HashMap::default();
     let wave = if wave64 { 64 } else { 32 };
     let [sx, sy, sz] = local.map(|x| x.max(1));
-    if stage != Stage::Compute || sx * sy * sz != wave {
+    if !stage.is_group() || sx * sy * sz != wave {
         return out;
     }
     // Writes of VGPR v anywhere in the program (pcs).
@@ -5277,6 +5382,9 @@ fn pops_begin<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
 /// Ends it on every path that leaves the entry function: before each return and before the kill of an inactive lane's valid-mask export
 /// (`mem::export`), so the second instruction too runs exactly once whatever the path. One instruction per such path.
 pub(crate) fn pops_end<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
+    if matches!(tr.spec.stage, Stage::MeshGs(_)) {
+        meshgs::epilogue(tr)?;
+    }
     if tr.spec.stage == Stage::Fragment && tr.spec.pops_interlock && tr.pops_region.is_none() {
         ok(tr.b.end_invocation_interlock_ext())?;
     }
@@ -5639,8 +5747,12 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     let lowered = pops_region.map(|r| r.body(code));
     let code = lowered.as_deref().unwrap_or(code);
     let mut b = Builder::new();
-    b.set_version(1, 3);
+    // The mesh form needs SPIR-V 1.4 (SPV_EXT_mesh_shader; VK_EXT_mesh_shader requires VK_KHR_spirv_1_4).
+    b.set_version(1, if matches!(spec.stage, Stage::MeshGs(_)) { 4 } else { 3 });
     b.capability(Capability::Shader);
+    if spec.stage == Stage::TessEval {
+        b.capability(Capability::Tessellation);
+    }
     b.capability(Capability::ImageQuery);
     b.capability(Capability::StorageImageWriteWithoutFormat);
     b.capability(Capability::StorageImageReadWithoutFormat);
@@ -5874,6 +5986,8 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         marks: None,
         lane_id: None,
         local_index: None,
+        mesh: None,
+        mesh_cells: Vec::new(),
         xchg: None,
         xchg_first: None,
         uniformity: crate::uniform::analyze(code),
@@ -5881,9 +5995,11 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         fmt_table: None,
         fmt_plan: None,
         raw_fn: None,
+        raw_pack: [None; 5],
         ring_gate: None,
         ring_vals: None,
         ring_fn: None,
+        undecided_fn: None,
         ring_caps: false,
         attr_vars: HashMap::default(),
         attr_alts: HashMap::default(),
@@ -5958,6 +6074,8 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         helper_var: None,
         wg_id: None,
         vertex_ids: None,
+        tess_words: None,
+        ring_bases: [None; 2],
         sb_struct: None,
         buffer_binding: HashMap::default(),
         buffer_views: HashMap::default(),
@@ -6336,10 +6454,22 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     }
     if tr.spec.addresses && tr.spec.bindless && tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_NATIVE, .. })) {
         tr.raw_fn = Some(mem::raw_load_function(&mut tr)?);
+        if tr.spec.stage == Stage::Compute {
+            mem::raw_pack_functions(&mut tr, code)?;
+        }
     }
     // The refusal ring's one function (a program with sites calls it from each).
     if ring_writes {
-        tr.ring_fn = Some(mem::ring_name_function(&mut tr)?);
+        let ring = mem::ring_name_function(&mut tr)?;
+        tr.ring_fn = Some(ring);
+        // Three buffer instructions amortize the shared body even for two-field accesses.
+        // Count distinct instruction PCs in the existing plan, independent of device or instrumentation.
+        if spec.addresses && plan.inst_res.values()
+            .filter(|&&(r, _)| plan.resources.get(r).is_some_and(|res| res.kind == ResKind::Buffer))
+            .nth(2).is_some()
+        {
+            tr.undecided_fn = Some(mem::undecided_function(&mut tr, ring)?);
+        }
     }
     // The program's float mode: the refusals its value and code give (`floatmode`).
     floatmode::check_program(&mut tr, code);
@@ -6399,22 +6529,6 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         && !spec.batched
         && spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>() > 1;
     tr.cs_early_exit = tr.cs_partial_on && partial_tail::early_exit_ok(&tr, code);
-    if spec.known_active && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
-        // A whole launch starts every invocation with EXEC bit 0 set (`pad_threads == 0`). A partial-group module that needs the whole group
-        // (not the early-exit form) cannot keep that in the one body: it is built twice (covcomp4), so the whole launch's body keeps
-        // `known_active` and the tail launch's has none. Only for the plain production translation: a what-if, replay or probe builder
-        // visits every site once, and a second body would visit each twice (named fallback: the one body of covcomp3, without the shortcut).
-        let plain = !REPLAY && !TABLE_PROBE && !PRIVATE_PROBE && !H::ACTIVE && !H::LOWERING && !H::SHADOW && !H::SEALED_DECISIONS && !H::MEMORY_DECISIONS;
-        let whole = active::known_active(code, spec.wave64, &tr.sg, tr.pad_threads == 0);
-        if tr.cs_partial_on && !tr.cs_early_exit && plain && tr.pad_threads == 0 && !whole.is_empty() {
-            tr.cs_two_bodies = true;
-            tr.known_active = whole;
-        } else if !tr.cs_partial_on || tr.cs_early_exit {
-            tr.known_active = whole;
-        } else {
-            tr.known_active = active::known_active(code, spec.wave64, &tr.sg, false);
-        }
-    }
     if tr.lockstep {
         // (Subgroup waves vote nowhere: no workgroup memory.)
         if !tr.sg_waves {
@@ -6553,6 +6667,17 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         }
         tr.fmt_plan = Some(fp);
     }
+    if spec.known_active && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
+        // Wait for the format plan so we can bound duplication before emitting either body.
+        // A shared body must allow EXEC 0 on entry, even for a whole launch. Keep every
+        // shortcut proved independently of that bit, e.g. after the shader sets all lanes.
+        let plain = !REPLAY && !TABLE_PROBE && !PRIVATE_PROBE && !H::ACTIVE && !H::LOWERING && !H::SHADOW && !H::SEALED_DECISIONS && !H::MEMORY_DECISIONS;
+        let needs_group = tr.cs_partial_on && !tr.cs_early_exit;
+        let split = needs_group && plain && tr.pad_threads == 0 && !partial_tail::large_texel_body(&tr);
+        let entry_set = tr.pad_threads == 0 && (!needs_group || split);
+        tr.known_active = active::known_active(code, spec.wave64, &tr.sg, entry_set);
+        tr.cs_two_bodies = split && !tr.known_active.is_empty();
+    }
     for ins in code {
         if let Some((true, vgpr, lane)) = ins.const_lane_op() {
             if !tr.lane_slots.contains_key(&(vgpr as u32, lane)) {
@@ -6638,6 +6763,30 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         tr.sgpr_base = Some(own);
         let out = tr.output(tr.t.u32, None, Some(BATCH_VARYING));
         ok(tr.b.store(out, ps, None, []))?;
+    } else if spec.stage == Stage::TessEval {
+        // The generated vertex stage reads push constants and the control stage forwards the domain program's SGPR block
+        // and ring addresses in tess::PATCH_WORDS. A domain program that needs the refusal ring cannot use those words to log
+        // a refusal, so it returns tess_eval_table_access. The domain program uses the fixed bindless layout.
+        if spec.batched || !spec.bindless {
+            return Err(tess::TESS_EVAL_LAYOUT.into());
+        }
+        if ring_writes {
+            return Err(tess::TESS_EVAL_TABLE_ACCESS.into());
+        }
+        let words = tess::patch_words(&mut tr)?;
+        if spec.sgpr_pc.is_some() {
+            tr.sgpr_base = Some(words[tess::W_SGPR_BASE]);
+        }
+        let lo = e(tr.b.u_convert(tr.t.u64, None, words[tess::W_SGPR_ADDR_LO]))?;
+        let hi = e(tr.b.u_convert(tr.t.u64, None, words[tess::W_SGPR_ADDR_HI]))?;
+        let thirty_two = tr.u(32);
+        let hi = e(tr.b.shift_left_logical(tr.t.u64, None, hi, thirty_two))?;
+        let address = e(tr.b.bitwise_or(tr.t.u64, None, lo, hi))?;
+        tr.sgpr_addr = Some(address);
+        let (ring_lo, ring_hi) = (e(tr.b.u_convert(tr.t.u64, None, words[tess::W_OC_RING_LO]))?, e(tr.b.u_convert(tr.t.u64, None, words[tess::W_OC_RING_HI]))?);
+        let ring_hi = e(tr.b.shift_left_logical(tr.t.u64, None, ring_hi, thirty_two))?;
+        tr.ring_bases[0] = Some(e(tr.b.bitwise_or(tr.t.u64, None, ring_lo, ring_hi))?);
+        tr.tess_words = Some(words);
     } else if spec.batched && spec.stage == Stage::Fragment {
         // A batched draw's pixel stage: its SGPR data offset from the
         // vertex stage (not when one of its own inputs is that location:
@@ -6849,6 +6998,23 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         };
         tr.set_sreg(spec.user_base as u32 + i, v)?;
     }
+    // A merged ES+GS wave's SGPRs 0 and 1 are its user data address (`analysis::USER_ADDR`): the last two dwords of the SGPR data's user area,
+    // which the runtime fills from SPI_SHADER_USER_DATA_ADDR_LO/HI_GS. Read once here, so every later read of the incoming pair is exact.
+    if tr.plan.user_addr && spec.user_base == crate::analysis::MERGED_USER_BASE {
+        for k in 0..2u32 {
+            let at = u32::from(crate::analysis::USER_ADDR) + k;
+            let v = match dep {
+                Some(d) => {
+                    let k = tr.u(at);
+                    let k = e(tr.b.i_add(tr.t.u32, None, k, d))?;
+                    let k = tr.sgpr_index(k)?;
+                    tr.sgpr_raw(k)?
+                }
+                None => tr.sgpr_data(at)?,
+            };
+            tr.set_sreg(k, v)?;
+        }
+    }
     if spec.addresses {
         mem::preload_addresses(&mut tr)?;
     }
@@ -6931,6 +7097,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     }
     ok(tr.b.end_function())?;
     tr.place_sgpr_hoist()?;
+    meshgs::place_entry(&mut tr)?;
     if H::SHADOW {
         emit::shadow_partial_subgroup(tr.identity_unproven, tr.uses_subgroup_ops(), &mut tr.emission);
         if spec.bindless {
@@ -6947,8 +7114,14 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         Stage::Vertex => ExecutionModel::Vertex,
         Stage::Fragment => ExecutionModel::Fragment,
         Stage::Compute => ExecutionModel::GLCompute,
+        Stage::MeshGs(_) => ExecutionModel::MeshEXT,
+        Stage::TessEval => ExecutionModel::TessellationEvaluation,
     };
-    let iface = tr.interface.clone();
+    let mut iface = tr.interface.clone();
+    if let Stage::MeshGs(_) = spec.stage {
+        // SPIR-V 1.4: the interface lists every global variable the entry point uses, of any storage class but Function.
+        iface = meshgs::interface(&tr, iface);
+    }
     tr.b.entry_point(model, func, "main", iface);
     floatmode::declare(&mut tr, func);
     // Hardware rounds every float multiply and add (v_mad_f32 / v_mac_f32
@@ -7038,12 +7211,21 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
             };
             tr.b.execution_mode(func, ExecutionMode::LocalSize, size);
         }
-        Stage::Vertex => {}
+        Stage::MeshGs(out) => meshgs::execution_modes(&mut tr, func, out),
+        // The tessellation modes (domain, spacing, winding, point mode) are declared by the generated control stage (`tess::tess_tcs`), which
+        // is made for the draw's own VGT_TF_PARAM: the program's form carries none, so one form serves every value (owner G254).
+        Stage::Vertex | Stage::TessEval => {}
     }
     // A group that is not a whole number of 32-lane subgroups, with no padding (`Spec::lane_pad`): Vulkan does not say which invocations
     // its partial subgroup holds. A program of it that uses subgroup operations is not proven that way: it is said to need the padding (the
     // runtime translates it again with `lane_pad`, where the subgroups are whole), and a caller that does not pad gets the warning. A
     // program with no subgroup operation (a lane read by the workgroup exchange included) is as it was.
+    // Subgroup operations in a tessellation evaluation stage need the device to offer them there (`subgroupSupportedStages` has
+    // TESSELLATION_EVALUATION, Vulkan, Subgroup Operations): the offers of `lodfeed::LodOffer` name the vertex, pixel and compute stages
+    // only, so the program is refused by name.
+    if spec.stage == Stage::TessEval && tr.uses_subgroup_ops() {
+        return Err(tess::TESS_EVAL_SUBGROUP.into());
+    }
     let pad_needed = emit::partial_subgroup(tr.identity_unproven, tr.identity_unproven && tr.uses_subgroup_ops(), &mut tr.emission);
     if pad_needed {
         tr.warn(format!(
@@ -7064,7 +7246,10 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         tr.emission.mark_ordered(tr.b.module_mut(), observer)?;
     }
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
-    let module = tr.b.module();
+    let mut module = tr.b.module();
+    if spec.stage == Stage::Compute {
+        roll::compute(&mut module, func, tr.t.u32, tr.t.bool_, tr.glsl, [tr.raw_fn, tr.ring_fn, tr.undecided_fn]);
+    }
     if let Some((variable, storage, location, limit)) = draw_varying {
         table_probe_iface::check(&module, &tr.interface, variable, storage, location, limit)?;
     }
@@ -7162,7 +7347,7 @@ fn lockstep_mode<const REPLAY: bool>(spec: &Spec, code: &[Inst], sg_ballots: &cr
     // LDS (the title's batch culling stores one compare ballot per 32 items);
     // the ballots of appends done per subgroup do not count.
     // (`DS_MASK_VALUES=0`: not for such programs, diagnosis.)
-    let mask_values = spec.stage == Stage::Compute
+    let mask_values = spec.stage.is_group()
         && one_wave
         && !uses_lds
         && (REPLAY || std::env::var("DS_MASK_VALUES").ok().as_deref() != Some("0"))
@@ -7170,8 +7355,8 @@ fn lockstep_mode<const REPLAY: bool>(spec: &Spec, code: &[Inst], sg_ballots: &cr
     // A single wave whose cross-lane operations sit in code its invocations
     // may not all run (since 2026-11-02, when the mask analysis stopped
     // reading unused source fields: such programs left lockstep then).
-    let divergent_lanes = spec.stage == Stage::Compute && one_wave && !uses_lds && !mask_values && !divergent_lane_ops(code).is_empty();
-    let lockstep = spec.stage == Stage::Compute
+    let divergent_lanes = spec.stage.is_group() && one_wave && !uses_lds && !mask_values && !divergent_lane_ops(code).is_empty();
+    let lockstep = spec.stage.is_group()
         && (uses_lds || mask_values || divergent_lanes)
         && (one_wave || !wave_scalars)
         && (REPLAY || std::env::var("DS_LOCKSTEP").ok().as_deref() != Some("0"))
@@ -7393,7 +7578,7 @@ fn branch_cond<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, before: &[Inst]) 
 /// uniform blocks with an instruction that may place a workgroup barrier
 /// (s_barrier, an LDS access, a wave64 v_readlane / v_readfirstlane).
 fn sync_starts<H: EmissionHook>(tr: &T<'_, H>, code: &[Inst]) -> Vec<u32> {
-    if tr.spec.stage != Stage::Compute || tr.lockstep {
+    if !tr.spec.stage.is_group() || tr.lockstep {
         return Vec::new();
     }
     let starts: Vec<u32> = block_starts(code).into_iter().collect();
@@ -8199,10 +8384,12 @@ fn reserve_private_probe_slot<H: EmissionHook>(tr: &mut T<'_, H>, probe: Private
                     let id = e(tr.b.load(tr.t.v3u, None, input, None, []))?;
                     [0, 1, 2].map(|axis| e(tr.b.composite_extract(u, None, id, [axis])))
                 }
-                Stage::Vertex => {
+                Stage::Vertex | Stage::TessEval => {
                     let (vertex, instance) = tr.vertex_ids.unwrap();
                     [Ok(vertex), Ok(instance), Ok(z)]
                 }
+                // (The private probe is an experiment of the plain stages; the mesh form of a geometry stage never runs it.)
+                Stage::MeshGs(_) => [Ok(z), Ok(z), Ok(z)],
                 Stage::Fragment => {
                     let coord = tr.frag_coord.unwrap();
                     let coord = e(tr.b.load(tr.t.v4f, None, coord, None, []))?;
@@ -8563,6 +8750,10 @@ impl Spec {
                 Stage::Vertex => "v",
                 Stage::Fragment => "f",
                 Stage::Compute => "c",
+                Stage::MeshGs(MeshOut::Points) => "g0",
+                Stage::MeshGs(MeshOut::Lines) => "g1",
+                Stage::MeshGs(MeshOut::Triangles) => "g2",
+                Stage::TessEval => "t",
             }
             .into(),
             user_sgprs.to_string(),
@@ -8688,6 +8879,10 @@ impl Spec {
             "v" => Stage::Vertex,
             "f" => Stage::Fragment,
             "c" => Stage::Compute,
+            "g0" => Stage::MeshGs(MeshOut::Points),
+            "g1" => Stage::MeshGs(MeshOut::Lines),
+            "g2" => Stage::MeshGs(MeshOut::Triangles),
+            "t" => Stage::TessEval,
             _ => return None,
         };
         let user_sgprs: u16 = t.next()?.parse().ok()?;
@@ -9963,6 +10158,123 @@ mod tests {
         }
     }
 
+    /// Decode the actual emitted masks, branches and gate arguments. A CPU model of the descriptor alone would miss a
+    /// wrong SPIR-V operand, a changed call order or the loss of a call when more than one bit is set.
+    #[test]
+    fn shared_buffer_refusals_preserve_each_field_and_ring_decision() {
+        use rspirv::spirv::Op;
+        let is = |w: &[u32], op: Op| w[0] & 0xffff == op as u32;
+        for formatted in [false, true] {
+            // Three independent accesses through the same V#. The formatted instruction has a raw and a view path.
+            let mut words = Vec::new();
+            if formatted {
+                let op = crate::tables::MUBUF.iter().find(|(_, n)| n.split('/').next() == Some("buffer_load_format_xyz")).unwrap().0;
+                for _ in 0..3 {
+                    words.extend([(0x38 << 26) | (u32::from(op) << 18) | (1 << 13), (4 << 8) | (0x80 << 24)]);
+                }
+            } else {
+                words.extend([0xBE87_03FF, 0x1000_5004, 0xBE86_0390, 0xBE84_0380, 0xBE85_0380]);
+                for _ in 0..3 {
+                    words.extend([(0x38 << 26) | (12 << 18) | (1 << 12), 1 | 1 << 16 | 0x80 << 24]);
+                }
+            }
+            words.extend([0xBF8C_0F70, 0xBF81_0000]);
+            let code = crate::decode_program(&words).unwrap();
+            let users = if formatted { 8 } else { 2 };
+            let plan = crate::analysis::analyze(&code, users, 0);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = users;
+            spec.bindless = true;
+            spec.addresses = true;
+            spec.resources = vec![ResSpec::Buffer { format: if formatted { FORMAT_NATIVE } else { 0 }, dst_sel: 0xFAC }];
+            let out = translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            rspirv::dr::load_words(&out.spirv).unwrap();
+            let mut checks = Vec::new();
+            let mut classes = Vec::new();
+            let mut plans = 0;
+            let observed = mem::diagnostics::translate_memory_observed(
+                &code, &plan, &spec, SgFrame::Exact32, 32, false, &mut crate::seal::WitnessBatch::default(),
+                |name, point| {
+                    if name == "translate.memory.texel_class" { classes.push(point.variant.unwrap()); }
+                    if name == "translate.memory.texel_plan" { plans += 1; }
+                    if matches!(name, "translate.memory.ring_values" | "translate.memory.ring_function") {
+                        checks.push(name);
+                    }
+                    None
+                },
+            ).unwrap();
+            assert_eq!(out.spirv, observed.spirv);
+
+            let mut ins = Vec::new();
+            let mut rest = &out.spirv[5..];
+            while !rest.is_empty() {
+                let n = (rest[0] >> 16) as usize;
+                assert!(n > 0);
+                ins.push(&rest[..n]);
+                rest = &rest[n..];
+            }
+            let literal = |id| ins.iter().find(|w| is(w, Op::Constant) && w[2] == id).unwrap()[3];
+            let funcs: Vec<_> = ins.iter().enumerate().filter_map(|(i, w)| is(w, Op::Function).then_some(i)).collect();
+            let [.., gate, helper, main] = funcs[..] else { panic!("missing buffer refusal function") };
+            let body = &ins[helper..main];
+            assert_eq!(body[0][3], spirv::FunctionControl::DONT_INLINE.bits());
+            let params: Vec<_> = body[1..8].iter().map(|w| {
+                assert!(is(w, Op::FunctionParameter));
+                w[2]
+            }).collect();
+            assert!(is(body[8], Op::Label));
+            let mut fields = Vec::new();
+            for part in body[9..].chunks_exact(8) {
+                let &[and, eq, merge, branch, label, call, end, next] = part else { unreachable!() };
+                assert!(is(and, Op::BitwiseAnd) && is(eq, Op::IEqual) && is(merge, Op::SelectionMerge));
+                assert!(is(branch, Op::BranchConditional) && is(label, Op::Label) && is(call, Op::FunctionCall));
+                assert!(is(end, Op::Branch) && is(next, Op::Label));
+                assert_eq!((and[3], eq[3], eq[4]), (params[4], and[2], and[4]));
+                assert_eq!((branch[1], branch[2], branch[3]), (eq[2], label[1], next[1]));
+                assert_eq!((merge[1], end[1]), (next[1], next[1]));
+                assert_eq!(call[3], ins[gate][2]);
+                assert_eq!(&call[4..8], &params[..4]);
+                assert_eq!(&call[9..], &params[5..]);
+                fields.push((literal(and[4]), literal(call[8])));
+            }
+            assert_eq!(fields.len(), 3);
+            assert_eq!(body.len(), 9 + 3 * 8 + 2);
+            assert!(is(body[body.len() - 2], Op::Return));
+            let (mut direct, mut grouped) = (0, 0);
+            for pair in ins[main..].windows(2) {
+                let (mask, call) = (pair[0], pair[1]);
+                if !is(call, Op::FunctionCall) { continue; }
+                if call[3] == ins[gate][2] {
+                    assert_eq!(literal(call[8]), 28, "the unchecked-extent predicate stays separate");
+                    direct += 1;
+                }
+                if call[3] != body[0][2] { continue; }
+                grouped += 1;
+                assert!(is(mask, Op::BitwiseAnd) && mask[2] == call[8]);
+                for kind in 0..1024 {
+                    let selected = kind & literal(mask[4]);
+                    let emitted: Vec<_> = fields.iter().filter_map(|&(bit, code)| (selected & bit == bit).then_some(code)).collect();
+                    let mut expected = Vec::new();
+                    if kind & 128 != 0 { expected.push(30); }
+                    if kind & 256 != 0 { expected.push(31); }
+                    if formatted && kind & 512 != 0 { expected.push(32); }
+                    assert_eq!(emitted, expected, "formatted={formatted}, kind={kind:#x}");
+                }
+            }
+            assert!(grouped >= 3);
+            assert_eq!(direct, grouped);
+            if formatted {
+                assert_eq!(grouped, 6, "one raw and one view site per instruction");
+                assert_eq!(classes, [NumClass::Float, NumClass::Sint, NumClass::Uint].repeat(3));
+                assert_eq!(plans, classes.len());
+            }
+            let sites = direct + grouped * if formatted { 3 } else { 2 };
+            assert_eq!(checks, ["translate.memory.ring_values", "translate.memory.ring_function"].repeat(sites));
+        }
+    }
+
     /// A bindless translation with the refusal ring (a V# that checks no offset) names a refusal through the gate: a call of the module's one
     /// refusal function at each site, which holds the subgroup operations and the atomics, no loop and no barrier; the plain layout has no ring.
     #[test]
@@ -10177,6 +10489,92 @@ mod tests {
         }
     }
 
+    /// Inspect the emitted instructions. Each class has its own typed descriptor,
+    /// but the address, in-range predicate and masked component writes are shared.
+    #[test]
+    fn typed_texel_load_shares_only_the_class_independent_work() {
+        use rspirv::spirv::Op;
+        for (load, store) in [(true, false), (true, true), (false, true)] {
+            let mut words = Vec::new();
+            for (enabled, name) in [(load, "buffer_load_format_xyz"), (store, "buffer_store_format_xyz")] {
+                if enabled {
+                    let op = crate::tables::MUBUF.iter().find(|(_, n)| n.split('/').next() == Some(name)).unwrap().0;
+                    words.extend([(0x38 << 26) | (u32::from(op) << 18) | (1 << 13) | 12, (4 << 8) | (0x80 << 24)]);
+                }
+            }
+            words.push(0xBF81_0000);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 8, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 8;
+            spec.bindless = true;
+            spec.addresses = true;
+            spec.resources = vec![ResSpec::Buffer { format: FORMAT_NATIVE, dst_sel: 0xFAC }];
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let count = |op| m.all_inst_iter().filter(|i| i.class.opcode == op).count();
+            assert_eq!(count(Op::ImageWrite), if store { 6 } else { 0 }); // plain and swizzled for each store class
+            assert_eq!(count(Op::ImageRead), if load && store { 3 } else { 0 });
+            assert_eq!(count(Op::ImageFetch), if load && !store { 3 } else { 0 });
+            let blocks = &m.functions.last().unwrap().blocks;
+            let label = |b: &rspirv::dr::Block| b.label.as_ref().unwrap().result_id.unwrap();
+            let block = |id| blocks.iter().find(|b| label(b) == id).unwrap();
+            let literal = |id| m.types_global_values.iter().find(|i| i.result_id == Some(id)).unwrap().operands[0].unwrap_literal_bit32();
+            let id = |i: &rspirv::dr::Instruction, n: usize| i.operands[n].unwrap_id_ref();
+            let switches: Vec<_> = blocks.iter().filter(|b| b.instructions.last().is_some_and(|i| i.class.opcode == Op::Switch)).collect();
+            assert_eq!(switches.len(), usize::from(load) + usize::from(store));
+            if store {
+                let ops = &switches.last().unwrap().instructions;
+                let merge = block(id(&ops[ops.len() - 2], 0));
+                assert!(!merge.instructions.iter().any(|i| i.class.opcode == Op::Phi));
+            }
+            if !load { continue; }
+            let head = &switches[0].instructions;
+            let switch = head.last().unwrap();
+            assert_eq!((switch.operands[2].unwrap_literal_bit32(), switch.operands[4].unwrap_literal_bit32()), (1, 2));
+            let merge = block(id(&head[head.len() - 2], 0));
+            let (bits, one) = (&merge.instructions[0], &merge.instructions[1]);
+            assert_eq!((bits.class.opcode, one.class.opcode), (Op::Phi, Op::Phi));
+            let mut inputs = std::collections::BTreeSet::new();
+            let mut arrays = std::collections::BTreeSet::new();
+            for k in 0..3 {
+                let from = id(switch, k * 2 + 1);
+                let arm = &block(from).instructions;
+                assert_eq!(arm.len(), if k == 2 { 4 } else { 5 });
+                assert_eq!(arm[0].class.opcode, Op::AccessChain);
+                assert_eq!(arm[1].class.opcode, Op::Load);
+                assert_eq!(arm[2].class.opcode, if store { Op::ImageRead } else { Op::ImageFetch });
+                assert_eq!(Some(id(&arm[1], 0)), arm[0].result_id);
+                assert_eq!(Some(id(&arm[2], 0)), arm[1].result_id);
+                arrays.insert(id(&arm[0], 0));
+                inputs.insert((id(&arm[0], 1), id(&arm[2], 1)));
+                if k != 2 {
+                    assert_eq!(arm[3].class.opcode, Op::Bitcast);
+                    assert_eq!(Some(id(&arm[3], 0)), arm[2].result_id);
+                }
+                assert_eq!(id(arm.last().unwrap(), 0), label(merge));
+                assert_eq!(Some(id(bits, k * 2)), arm[arm.len() - 2].result_id);
+                assert_eq!((id(bits, k * 2 + 1), id(one, k * 2 + 1)), (from, from));
+                assert_eq!(literal(id(one, k * 2)), if k == 0 { 1.0f32.to_bits() } else { 1 });
+            }
+            assert_eq!((arrays.len(), inputs.len()), (3, 1));
+            let coord = inputs.first().unwrap().1;
+            let guarded = head.iter().find(|i| i.result_id == Some(coord)).unwrap();
+            assert_eq!(guarded.class.opcode, Op::Select);
+            assert_eq!(literal(id(guarded, 2)), 0);
+            let masks: Vec<_> = merge.instructions.windows(2).filter(|w| w[0].class.opcode == Op::CompositeExtract).collect();
+            assert_eq!(masks.len(), 4);
+            for pair in masks {
+                assert_eq!(Some(id(&pair[0], 0)), bits.result_id);
+                assert_eq!(pair[1].class.opcode, Op::Select);
+                assert_eq!(id(&pair[1], 0), id(guarded, 0));
+                assert_eq!(Some(id(&pair[1], 1)), pair[0].result_id);
+                assert_eq!(literal(id(&pair[1], 2)), 0);
+            }
+        }
+    }
+
     /// A formatted buffer (`FORMAT_NATIVE`) read and stored through, bindless with addresses: the texel access has the raw side
     /// (`mem::raw_texel_access`, the bind word's `FMT_RAW` bit) beside the view of the table; no warning, the table's texel arrays
     /// (storage, as it is stored through) and the address entry, a module that parses. The first row a resource has in the bindings is its
@@ -10304,7 +10702,9 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(conversions, comps, "{name}: one branch of the scaled conversion for each component stored");
+            // (A store that takes the V#'s DST_SEL has the plain side, one branch for each component it supplies, and the side that gathers
+            // the four channels by the word, one for each of the four: `mem::raw_store_fields` on both sides of one uniform branch.)
+            assert_eq!(conversions, comps + 4, "{name}: one branch of the scaled conversion for each component stored, and four for the gathered side");
         }
         // A load has none of them.
         let m = build("buffer_load_format_xyz");

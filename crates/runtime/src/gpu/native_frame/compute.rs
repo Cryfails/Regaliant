@@ -559,6 +559,8 @@ use allwhy::what_if::{Outcome as ShadowOutcome, Scope as ShadowScope, wifcomp::{
 use allwhy::what_if::table_readback as shader_probe;
 
 mod dispatch_seal;
+mod shape_probe;
+mod pair_trace;
 pub(super) mod indirect_seal;
 pub(crate) mod reguse;
 
@@ -1455,7 +1457,10 @@ impl CsCounts {
     pub fn note(&mut self, id: Result<u64, &'static str>, indirect: bool) {
         let slot = match id {
             Ok(h) => self.programs.entry(h).or_insert((0, 0)),
-            Err(n) => self.unhashed.entry(n).or_insert((0, 0)),
+            Err(n) => {
+                super::rejection_keys::observe("identification", n, NO_DETAIL);
+                self.unhashed.entry(n).or_insert((0, 0))
+            }
         };
         if indirect {
             slot.1 += 1;
@@ -1467,8 +1472,14 @@ impl CsCounts {
     pub fn verdict(&mut self, v: Verdict) {
         match v {
             Verdict::Done => self.recorded += 1,
-            Verdict::Skip(n) => *self.refused.entry((n, NO_DETAIL)).or_insert(0) += 1,
-            Verdict::SkipDetail(n, d) => *self.refused.entry((n, d)).or_insert(0) += 1,
+            Verdict::Skip(n) => {
+                super::rejection_keys::observe("dispatch", n, NO_DETAIL);
+                *self.refused.entry((n, NO_DETAIL)).or_insert(0) += 1;
+            }
+            Verdict::SkipDetail(n, d) => {
+                super::rejection_keys::observe("dispatch", n, d);
+                *self.refused.entry((n, d)).or_insert(0) += 1;
+            }
         }
     }
 
@@ -1888,6 +1899,14 @@ pub trait Completion: Send + Sync {
     fn complete_through(&self, q: u32) -> u64;
 }
 
+/// Evidence available to a saved replay when no header follows the code. Neither form
+/// supplies a dispatch key. Wave, registers and resource checks still use the actual packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReplayKey {
+    Registers(u64),
+    ReadOnlyModule { hash: u64, bytes: usize },
+}
+
 /// Contracts section 5: a compute program's key. Until lanes M and D land, the spec is the wave size only
 /// (DRAFT-S2-COMPUTE-STORE section 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2014,6 +2033,14 @@ impl SelectedComputeReceipt {
 
 pub trait ComputeStore: Send + Sync {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str>;
+
+    /// Diagnostic identity of the selected in-memory object, verified against its handle.
+    fn selected_compute_store_key(
+        &self, _id: &ComputeId, _header: Option<&DispatchHeader>,
+        _specs: Option<(&DispatchSpecs, bool)>, _shader: vk::ShaderEXT,
+    ) -> Option<u64> {
+        None
+    }
 
     /// Request an ephemeral diagnostic form of the already selected store variant.
     fn what_if_table_shader(&self, _id: &ComputeId, _shader: vk::ShaderEXT, _code: &[rdna::Inst]) -> Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str> {
@@ -2305,7 +2332,7 @@ impl ComputeConsumer {
 // with) comes through `ComputeSlotSource`, which lane F's store implements next to `ComputeStore`.
 
 use super::issue::arena::RangeSet;
-use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, ImageStore, Surface, Unrun, Use, hole};
+use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, ImageStore, RangeMark, Surface, Unrun, Use, hole};
 use crate::gpu::desc::{Tsharp, Vsharp};
 use compare::SampleUses;
 use rdna::analysis::{Plan, ResKind};
@@ -2317,6 +2344,19 @@ pub const LAYOUT_READ: vk::ImageLayout = vk::ImageLayout::SHADER_READ_ONLY_OPTIM
 /// The layout a read of a depth or stencil image is in (`issue/barrier.rs` `layout_of`).
 pub const LAYOUT_DEPTH_READ: vk::ImageLayout = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 pub const LAYOUT_WRITE: vk::ImageLayout = vk::ImageLayout::GENERAL;
+
+/// Match the recorder's image use, including depth or stencil reads.
+fn sampled_descriptor_layout(surface: &Surface, written: bool) -> (vk::ImageLayout, Purpose) {
+    let usage = if written { Use::Write } else { Use::Read };
+    let layout = super::issue::barrier::layout_of(usage, surface.image_aspect);
+    let purpose = match layout {
+        LAYOUT_WRITE => Purpose::Sampled,
+        LAYOUT_DEPTH_READ => Purpose::DepthRead,
+        LAYOUT_READ => Purpose::SampledReadOnly,
+        _ => unreachable!("compute image reads and writes use only the sampled or storage layouts"),
+    };
+    (layout, purpose)
+}
 
 /// An unknown writer taints this conservative window for hazard tracking.
 pub const UNBOUNDED_MAX: u64 = 256 << 20;
@@ -2347,6 +2387,39 @@ pub(super) fn serve_images(cx: &mut Ctx<'_>, r: GuestRange) -> Result<(), &'stat
 /// The span from the global base that contains every access of it.
 pub(super) fn global_extent(res: &rdna::analysis::Resource) -> Option<u64> {
     res.proven_extent.map(u64::from)
+}
+
+/// Which global's placement, refused at a pending dispatch label, may stop before the label (the per-lane ring names any
+/// lane past the shorter length): only an unproven, read-only, unformatted global no table folds. `declared` when the
+/// binding gave its length, `mapped` when only the mapping holding its base bounds it (`ptrext::pointer_extent`).
+pub(super) fn label_prefix_global(res: &rdna::analysis::Resource, tabled: bool, declared: bool) -> Option<&'static str> {
+    (!tabled && res.table.is_none() && res.read && !res.written && !res.atomic && !res.formatted && tr::unproven_global(res))
+        .then_some(if declared { "declared" } else { "mapped" })
+}
+
+#[cfg(test)]
+#[test]
+fn label_prefix_takes_only_an_unproven_read_only_untabled_global() {
+    use rdna::analysis::{Prov, Resource};
+    let global = Resource { kind: ResKind::Global, dwords: (0..2).map(Prov::User).collect(), scalar: true,
+        read: true, written: false, formatted: false, atomic: false, table: None, extent: None,
+        proven_extent: None, proven_index: 0, proven_voffset: 0, proven_soffset: 0 };
+    assert_eq!(label_prefix_global(&global, false, true), Some("declared"));
+    assert_eq!(label_prefix_global(&global, false, false), Some("mapped"));
+    assert_eq!(label_prefix_global(&global, true, true), None);
+    assert_eq!(label_prefix_global(&global, true, false), None);
+    for refused in [
+        Resource { written: true, ..global.clone() },
+        Resource { formatted: true, ..global.clone() },
+        Resource { atomic: true, ..global.clone() },
+        Resource { table: Some(1), ..global.clone() },
+        Resource { read: false, ..global.clone() },
+        Resource { proven_extent: Some(64), ..global.clone() },
+        Resource { kind: ResKind::Buffer, ..global.clone() },
+    ] {
+        assert_eq!(label_prefix_global(&refused, false, false), None);
+        assert_eq!(label_prefix_global(&refused, false, true), None);
+    }
 }
 
 /// Size of a validated V# in the layout the selected translation implements.
@@ -2501,7 +2574,7 @@ fn compute_shader_length<P: rdna::seal::EvaluationPolicy>(len: u64, evaluation: 
 fn compute_locate<P: rdna::seal::EvaluationPolicy>(
     arena: &dyn Arena, range: GuestRange, evaluation: &mut rdna::seal::Evaluation<'_, P>,
 ) -> Result<BufRef, &'static str> {
-    match arena.locate(range) {
+    match arena.locate_dispatch_buffer(range) {
         Ok(buf) => rdna::decide!(P, evaluation, "range.compute_place.arena.accept", Ok(buf)),
         Err(name) => rdna::decide!(P, evaluation, "range.compute_place.arena.refuse", Err(name)),
     }
@@ -2811,6 +2884,10 @@ pub trait CsGpu {
         let _ = (view, layout, binding, key);
         Err(super::bindless::UNAVAILABLE)
     }
+    /// A private read-only copy must never replace the GPU resolver's ordinary T# entry.
+    fn slot_snapshot(&mut self, _view: vk::ImageView, _layout: vk::ImageLayout, _binding: u32) -> Result<super::bindless::Slot, &'static str> {
+        Err(super::bindless::UNAVAILABLE)
+    }
     fn slot_storage(&mut self, view: vk::ImageView, binding: u32, key: super::bindless::Key) -> Result<super::bindless::Slot, &'static str> {
         let _ = (view, binding, key);
         Err(super::bindless::UNAVAILABLE)
@@ -2944,6 +3021,56 @@ fn dispatch_descriptor<const OBSERVE: bool>(
 }
 
 type DescriptorWords = ([u32; 8], Vec<Src>, bool);
+
+// Only name a word location we can recover from the dispatch itself. Never walk a pointer through guest memory for a log.
+fn spec_word_location(source: &rdna::analysis::Prov, user: &[u32], code_base: u64) -> Option<u64> {
+    use rdna::analysis::{Prov, Ptr};
+    let Prov::Mem(ptr, offset) = source else { return None };
+    let raw = match ptr {
+        Ptr::User(i) => u64::from(*user.get(*i as usize)?) | (u64::from(*user.get(*i as usize + 1)?) << 32),
+        Ptr::Pc(pc) => code_base.checked_add(*pc)?,
+        Ptr::Mem(..) | Ptr::Buffer(..) => return None,
+    };
+    rdna::kernels::pointer_decode(raw)?.0.checked_add(u64::from(*offset))
+}
+
+#[cfg(test)]
+#[test]
+fn spec_word_location_never_follows_memory_or_invents_a_descriptor_address() {
+    use rdna::analysis::{Prov, Ptr};
+    let source = Prov::Mem(Ptr::User(1), 32);
+    assert_eq!(spec_word_location(&source, &[0, 0x1000, 1], 0), Some(0x100001020));
+    assert_eq!(spec_word_location(&source, &[0, 0x1000], 0), None);
+    assert_eq!(spec_word_location(&Prov::Mem(Ptr::Pc(16), 4), &[], 0x800), Some(0x814));
+    assert_eq!(spec_word_location(&Prov::Mem(Ptr::Mem(Box::new(Ptr::User(0)), 8), 4), &[0x1000, 0], 0), None);
+    assert_eq!(spec_word_location(&Prov::User(0), &[0x1000], 0), None);
+}
+
+/// A binding refused with the bare SPEC_DIFFERS hole. The address names a resource base or a device chain.
+/// Use only the already resolved words. Never print placeholders for device words.
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn spec_refusal(
+    at: &At, program: u64, code_base: u64, analysed: &Analysed, slot: &ResSlot, user: &[u32],
+    raw: Option<&[u32; 8]>, base: u64, check: &'static str, actual: ResSpec, bound: Option<[u32; 8]>,
+) -> Why {
+    use std::sync::{OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}};
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    if *ENABLED.get_or_init(|| std::env::var("DS_LIVE_WRITER_PROBE").as_deref() == Ok("1"))
+        && LINES.load(Relaxed) < 64 && LINES.fetch_add(1, Relaxed) < 64
+    {
+        let i = slot.res as usize;
+        let res = &analysed.plan.resources[i];
+        let first_pc = analysed.plan.inst_res.iter().filter_map(|(&pc, &(r, _))| (r == i).then_some(pc)).min();
+        let word0 = res.dwords.first().and_then(|p| spec_word_location(p, user, code_base));
+        crate::info!(
+            "NFRAME LIVE compute_spec q{} #{} packet={:#x} program={program:016x} code_base={code_base:#x} first_pc={first_pc:x?} resource={i} binding={} check={check} addr={base:#x} stored={:?} actual={actual:?} mimg={:?} word0_addr={word0:x?} origin={:?} raw={raw:08x?} bound={bound:08x?}",
+            at.queue, at.seq, at.packet, slot.binding, slot.spec, analysed.mimg.get(&i), res.dwords
+        );
+    }
+    Why::at(refusal::SPEC_DIFFERS, base)
+}
 
 #[inline]
 fn read_compute_binding<const WHAT_IF: bool>(
@@ -3335,7 +3462,8 @@ pub(super) enum Bound {
     /// `texel`: a formatted buffer read or written through a texel buffer view of the bindless table (its Vulkan format and the
     /// view's range in bytes); it has no descriptor and no address entry.
     Buffer { res: usize, binding: u32, placed: Placed, stride: u32, limit: u32, count: u32, back: u64, written: bool, texel: Option<(Option<(vk::Format, u64)>, u32)> },
-    Image { res: usize, binding: u32, surface: Surface, written: bool, words: [u32; 8] },
+    /// A paired image writes only its active bind dword. Other images always use dword zero.
+    Image { res: usize, binding: u32, surface: Surface, written: bool, words: [u32; 8], runtime_word: Option<u8> },
     /// A storage image bound one view per level from the T#'s base: the view of each level (the last repeats past the T#'s
     /// last level) and the levels, counted from the base, the program's stores are proven to write.
     Mips { res: usize, binding: u32, surfaces: Vec<Surface>, levels: Vec<u32>, words: [u32; 8] },
@@ -4538,6 +4666,747 @@ pub(super) fn witness_checks(watch: impl Watch) {
     }
 }
 
+/// Shared by offline enumeration and the cached dispatch analysis. The store separately checks
+/// the original 3D float spec. Every use must be a plain, unpacked, non-comparing level-zero
+/// sample. A mixed use of one image does not disqualify a different image in the same program.
+pub(crate) fn runtime_sampled_images(insts: &[rdna::Inst], plan: &Plan) -> Vec<usize> {
+    use rdna::analysis::Prov;
+    let known = |p: &Prov| !matches!(p, Prov::Unknown | Prov::Table(..));
+    let candidate = |r: &rdna::analysis::Resource| {
+        r.kind == ResKind::Image && r.read && !r.written && !r.atomic && r.table.is_none()
+            && r.dwords.len() == 8 && r.dwords.iter().all(known)
+            && matches!(r.dwords[3], Prov::User(_) | Prov::Mem(..) | Prov::Const(_))
+    };
+    if !plan.errors.is_empty() || !plan.resources.iter().any(candidate) {
+        return Vec::new();
+    }
+    let mut reads = vec![None::<bool>; plan.resources.len()];
+    for ins in insts.iter().filter(|ins| ins.enc == rdna::Enc::Mimg) {
+        let Some(&(i, sampler)) = plan.inst_res.get(&ins.pc) else { return Vec::new() };
+        let Some(state) = reads.get_mut(i) else { return Vec::new() };
+        let valid = ins.name() == Some("image_sample_lz") && ins.mimg_dim() == 2
+            && !ins.mimg_a16() && !ins.mimg_d16()
+            && sampler.and_then(|s| plan.resources.get(s)).is_some_and(|s| {
+                s.kind == ResKind::Sampler && !s.written && s.dwords.len() == 4 && s.dwords.iter().all(known)
+            });
+        *state = Some(valid && state.unwrap_or(true));
+    }
+    plan.resources.iter().enumerate().filter_map(|(i, r)| (reads[i] == Some(true) && candidate(r)).then_some(i)).collect()
+}
+
+const RUNTIME_IMAGE: ResSpec = ResSpec::Image { dim: ImageDim::D3OrD2, class: NumClass::Float, depth: false };
+
+fn sampled_array(dim: ImageDim) -> u32 {
+    tr::bindless_sampled_binding(tr::bindless_dim(dim), NumClass::Float)
+}
+
+/// Exactly the two declarations emitted by the bindless translator, in its order. The
+/// alternate marker is retained by recipe::dispatch_slots. Neither row works by itself.
+fn runtime_rows(analysed: &Analysed, bindless: bool, slots: &ComputeSlots, i: usize) -> bool {
+    if !bindless || analysed.runtime_images.binary_search(&i).is_err() {
+        return false;
+    }
+    let main = ResSlot {
+        res: i as u32, binding: sampled_array(ImageDim::D3), spec: RUNTIME_IMAGE,
+        unsupported: None, address: false, mips: false,
+    };
+    let alternate = ResSlot { binding: sampled_array(ImageDim::D2), unsupported: Some("image_alt"), ..main };
+    slots.res.iter().filter(|s| s.res as usize == i).copied().eq([main, alternate])
+}
+
+/// The shader sees the original SGPR TYPE. Never let an unbound substitute or a
+/// descriptor of another class/dimension choose the index of a different variable.
+fn runtime_dimension(raw: &[u32; 8], t: &Tsharp, actual: ResSpec) -> Option<ImageDim> {
+    if raw != &t.raw || t.base == 0 || super::images::is_unbound(raw)
+        || super::images::is_unbound_base(t.base) || super::images::is_null_stand_in(t.base)
+    {
+        return None;
+    }
+    let dim = match raw[3] >> 28 {
+        9 => ImageDim::D2,
+        10 => ImageDim::D3,
+        _ => return None,
+    };
+    let expected = ResSpec::Image { dim, class: NumClass::Float, depth: false };
+    (actual == expected).then_some(dim)
+}
+
+/// Only this subset can be bound without an image-specific sampler object.
+/// The image half of the same contract excludes a nonidentity border mapping,
+/// nonzero sampler floor and LOD counters. Test once per key insertion.
+fn independent_sampler(s: [u32; 4]) -> bool {
+    !compare::reads_uses(s) && !super::images::uses_border(&s) && s[3] >> 30 != 3
+}
+
+pub(super) fn runtime_pair_key(key: &Key, binding: u32) -> bool {
+    match key.purpose {
+        Purpose::Sampler => binding == tr::BINDLESS_SAMPLERS
+            && key.words[4..] == [0; 4]
+            && independent_sampler(key.words[..4].try_into().unwrap()),
+        Purpose::Sampled | Purpose::SampledReadOnly => {
+            let w = &key.words;
+            if !matches!(w[3] >> 28, 9 | 10) || super::images::lod_counter(w).is_some() {
+                return false;
+            }
+            let t = Tsharp::decode(w);
+            image_spec(&t).ok().and_then(|want| runtime_dimension(w, &t, want))
+                .is_some_and(|dim| sampled_array(dim) == binding)
+                && super::images::sampler_lod_floor(w) == 0
+                && super::images::vkformat::view_dst_sel(&t) == 0xfac
+        }
+        _ => false,
+    }
+}
+
+/// A scalar job can become unnecessary while earlier resources are being bound.
+/// Give the ordered reader one opportunity to supply *all* scalar data. Recheck
+/// the known portion too, so a changed pointer or payload cannot splice versions.
+/// No device waits, raw host reads, or reindexing of other resource jobs.
+fn published_pair_loads(
+    guest: &super::guest::GuestReader<'_, false, impl Watch>, plan: &Plan, user: &[u32],
+    code_base: u64, block: &mut [u32], jobs: &mut Vec<Job>,
+) -> bool {
+    published_pair_loads_why(guest, plan, user, code_base, block, jobs).is_ok()
+}
+
+/// The step a scalar-load publication or a pair retry stopped at, and the index it stopped on (a load, a word or a job).
+/// Nothing is accepted or relaxed by naming it: it only says which proof was missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PairStop {
+    step: &'static str,
+    at: u32,
+}
+
+fn pair_stop(step: &'static str, at: usize) -> PairStop {
+    PairStop { step, at: u32::try_from(at).unwrap_or(u32::MAX) }
+}
+
+/// `published_pair_loads`, naming the first proof that was missing. The block and the jobs change only on `Ok`.
+fn published_pair_loads_why(
+    guest: &super::guest::GuestReader<'_, false, impl Watch>, plan: &Plan, user: &[u32],
+    code_base: u64, block: &mut [u32], jobs: &mut Vec<Job>,
+) -> Result<(), PairStop> {
+    use super::resolve::Kind;
+    if jobs.is_empty() { return Err(pair_stop("published_no_jobs", 0)); }
+    if let Some(i) = jobs.iter().position(|j| j.kind != Kind::Load) { return Err(pair_stop("published_job_not_load", i)); }
+    if guest.lax.is_some() { return Err(pair_stop("published_lax_reader", 0)); }
+    let mut pending = jobs.iter().peekable();
+    let mut values = Vec::new();
+    let first = tr::SGPR_DATA_USER as usize;
+    for (n, l) in plan.loads.iter().enumerate() {
+        let Ok(Addr::Known(ptr)) = guest.chain_ptr(&l.ptr, user, code_base) else {
+            return Err(pair_stop("published_load_ptr_unresolved", n));
+        };
+        let Some(base) = ptr.checked_add(u64::from(l.offset)) else { return Err(pair_stop("published_load_addr_overflow", n)) };
+        let start = first + values.len();
+        let queued = pending.next_if(|j| j.out as usize == start);
+        if queued.is_some_and(|j| j.out2 != l.dwords || j.load_off != l.offset) {
+            return Err(pair_stop("published_load_job_shape", n));
+        }
+        if guest.gpu_written(base, 4 * u64::from(l.dwords)) { return Err(pair_stop("published_load_gpu_written", n)); }
+        for i in 0..l.dwords {
+            let Some(at) = base.checked_add(4 * u64::from(i)) else { return Err(pair_stop("published_load_addr_overflow", n)) };
+            let Ok(word) = guest.word(at) else { return Err(pair_stop("published_load_word_unreadable", n)) };
+            if queued.is_none() && block.get(first + values.len()) != Some(&word) {
+                return Err(pair_stop("published_load_block_differs", n));
+            }
+            values.push(word);
+        }
+    }
+    let left = pending.count();
+    if left > 0 { return Err(pair_stop("published_job_unmatched", left)); }
+    let Some(dst) = block.get_mut(first..first + values.len()) else { return Err(pair_stop("published_block_short", values.len())) };
+    dst.copy_from_slice(&values);
+    jobs.clear();
+    Ok(())
+}
+
+/// A late retry belongs to this call alone. Live clip epochs cover deferred CP
+/// effects, mapping and CPU changes. The arena sequence also counts ordinary
+/// and arena-wide GPU writes, even if they retire during the retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PairReadEpoch {
+    recording: u64,
+    writes: u64,
+    arena: u64,
+    clip: (u64, u64, u64),
+}
+
+impl PairReadEpoch {
+    fn read(cx: &Ctx<'_>, start: u64) -> Option<Self> {
+        let writes = cx.io.rec.write_epoch();
+        if writes != start { return None; }
+        Some(Self { recording: cx.io.rec.recording(), writes,
+            arena: cx.io.arena.stencil_copy_stamp(), clip: cx.io.arena.clip_epoch()? })
+    }
+}
+
+/// Submitting a producer may start another command buffer. Its source
+/// memory must still be from the same issue, even after a real GPU wait.
+fn pair_source_same_memory(start: PairReadEpoch, now: PairReadEpoch) -> bool {
+    now.writes == start.writes && now.arena == start.arena && now.clip == start.clip
+}
+
+#[test]
+fn pair_source_allows_command_buffer_rollover_but_no_memory_version_change() {
+    let before = PairReadEpoch { recording: 4, writes: 3, arena: 2, clip: (5, 6, 7) };
+    let next = PairReadEpoch { recording: 5, ..before };
+    assert!(pair_source_same_memory(before, next));
+    for changed in [PairReadEpoch { arena: 9, ..next }, PairReadEpoch { writes: 4, ..next },
+        PairReadEpoch { clip: (8, 6, 7), ..next }, PairReadEpoch { clip: (5, 8, 7), ..next },
+        PairReadEpoch { clip: (5, 6, 8), ..next }]
+    {
+        assert!(!pair_source_same_memory(before, changed));
+    }
+}
+
+/// Whether the memory of a pending pair source is still the producer's across a wait on it. The recorder wrote nothing meanwhile,
+/// and the durable range history proves that no event of any route touched the source bytes, retired or not
+/// (`Arena::range_unchanged`): traffic elsewhere in the guest does not count. Without that proof (no history, or one that lost
+/// the mark) only an unchanged whole-guest version is accepted (`pair_source_same_memory`).
+fn pair_source_stable(start: PairReadEpoch, now: PairReadEpoch, ranged: Option<bool>) -> bool {
+    match ranged {
+        Some(unchanged) => now.writes == start.writes && unchanged,
+        None => pair_source_same_memory(start, now),
+    }
+}
+
+/// The durable range proof of a pending pair source. None: no mark was taken, or a history lost it.
+fn pair_range_unchanged(arena: &dyn Arena, range: GuestRange, mark: Option<RangeMark>) -> Option<bool> {
+    arena.range_unchanged(range, mark?)
+}
+
+/// The last thing observed of a pending pair source (the producer of the scalar-loaded T#). Attempts are not successes: only
+/// `Published` means the producer retired with the source bytes still its alone and the descriptor words read after it agreed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairLast {
+    /// A producer was submitted (or none was) and no wait observed it.
+    Unobserved,
+    /// The wait observed the producer still unretired or its effects unpublished (the path says which).
+    Pending(&'static str),
+    /// The producer retired, then an event touched the source bytes.
+    Changed,
+    /// The producer retired and the bytes held, but the words read after it do not match the selectors the shader branches on.
+    Mismatch,
+    Published,
+}
+
+/// The refusal of a pair whose descriptor could not be read from published data. A producer that is not published is the pending
+/// effect of another job (`gpu_read_of_pending_cp_effect`), not a spec of the stored binding that differs.
+fn pair_refusal(last: PairLast, base: Option<u64>) -> Why {
+    let (verdict, hole) = match last {
+        PairLast::Pending(path) => (super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT, format!("pair_producer_unpublished:{path}")),
+        PairLast::Unobserved => (refusal::SPEC_DIFFERS, "pair_producer_unobserved".to_string()),
+        PairLast::Changed => (refusal::SPEC_DIFFERS, "pair_source_changed_after_publication".to_string()),
+        PairLast::Mismatch => (refusal::SPEC_DIFFERS, "pair_words_differ_after_publication".to_string()),
+        PairLast::Published => return Why::new(refusal::SPEC_DIFFERS),
+    };
+    match base {
+        Some(base) => Why::named(verdict, hole, base),
+        None => Why { verdict, detail: None, hole, addr: None, span: None },
+    }
+}
+
+/// A pair source still unpublished at its last observation can only be published later while its bytes and the recorder stay as
+/// they were: the poll of the late retry is refused otherwise (`unstable_no_poll`). Say so before the next binding creates more
+/// images for a command that cannot be read: None while the wait may still pay off, else the name of what moved.
+fn pair_pending_moved(start: PairReadEpoch, now: Option<PairReadEpoch>, ranged: Option<bool>) -> Option<&'static str> {
+    match now {
+        None => Some("recorder_moved"),
+        Some(now) if !pair_source_stable(start, now, ranged) => Some("source_moved"),
+        Some(_) => None,
+    }
+}
+
+#[test]
+fn pair_unpublished_producer_is_not_reported_as_a_spec_difference() {
+    let pending = pair_refusal(PairLast::Pending("effects"), Some(0x1000));
+    assert_eq!(pending.verdict, super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT);
+    assert_eq!(pending.hole, "pair_producer_unpublished:effects");
+    assert_eq!(pending.addr, Some(0x1000));
+    // Every other end state keeps the spec verdict but names its own cause; none is a success.
+    for last in [PairLast::Unobserved, PairLast::Changed, PairLast::Mismatch] {
+        let why = pair_refusal(last, None);
+        assert_eq!(why.verdict, refusal::SPEC_DIFFERS);
+        assert_ne!(why.hole, refusal::SPEC_DIFFERS);
+    }
+    assert_ne!(PairLast::Pending("effects"), PairLast::Published);
+}
+
+#[test]
+fn pending_pair_source_is_refused_early_only_when_it_can_no_longer_be_polled() {
+    let start = PairReadEpoch { recording: 1, writes: 2, arena: 3, clip: (4, 5, 6) };
+    // Untouched source bytes, traffic elsewhere: the late poll may still succeed.
+    let busy = PairReadEpoch { recording: 2, arena: 90, clip: (40, 50, 60), ..start };
+    assert_eq!(pair_pending_moved(start, Some(start), Some(true)), None);
+    assert_eq!(pair_pending_moved(start, Some(busy), Some(true)), None);
+    // An image claim by an earlier binding moved the guest-wide epoch (no ranged proof): never polled.
+    assert_eq!(pair_pending_moved(start, Some(busy), None), Some("source_moved"));
+    assert_eq!(pair_pending_moved(start, Some(start), Some(false)), Some("source_moved"));
+    // The recorder wrote since: the producer is not known to be the last writer.
+    assert_eq!(pair_pending_moved(start, None, Some(true)), Some("recorder_moved"));
+}
+
+#[test]
+fn pair_source_wait_ignores_unrelated_traffic_and_refuses_source_events() {
+    let start = PairReadEpoch { recording: 1, writes: 2, arena: 3, clip: (4, 5, 6) };
+    // Traffic elsewhere moved every whole-guest version; the source bytes were proven untouched: the wait may proceed.
+    let busy = PairReadEpoch { recording: 2, writes: 2, arena: 90, clip: (40, 50, 60) };
+    assert!(pair_source_stable(start, busy, Some(true)));
+    // An event on the source bytes refuses, however quiet the rest of the guest is.
+    assert!(!pair_source_stable(start, start, Some(false)));
+    assert!(!pair_source_stable(start, busy, Some(false)));
+    // The recorder wrote since the producer was submitted: the producer is not known to be the last writer.
+    assert!(!pair_source_stable(start, PairReadEpoch { writes: 3, ..busy }, Some(true)));
+    // No history: only the unchanged whole-guest version is accepted, as before.
+    assert!(!pair_source_stable(start, busy, None));
+    assert!(pair_source_stable(start, PairReadEpoch { recording: 9, ..start }, None));
+    // An arena without a durable history gives no mark and so no proof.
+    use super::issue::allwhy::what_if::wifrange::witnesses::{Memory, WORDS};
+    let memory = Memory::new();
+    let r = GuestRange { base: WORDS, len: 8 };
+    assert!(memory.range_mark().is_none());
+    assert_eq!(pair_range_unchanged(&memory, r, None), None);
+    assert_eq!(pair_range_unchanged(&memory, r, Some(RangeMark { touched: 1, image: 1, cp: 1, map: 1, copies: 1 })), None);
+}
+
+/// Which cursors of a pending pair source's mark are unchanged at `now`, by the names the pair trace gives them. Diagnostic only:
+/// a moved range-log, CP, map or CPU cursor need not be an event on the source bytes (those are asked per range), but a moved image
+/// epoch refuses guest-wide (`Arena::range_unchanged`: an image write may have no address row yet).
+fn pair_mark_same(mark: RangeMark, now: RangeMark) -> [(&'static str, bool); 5] {
+    [
+        ("pair_source_mark_touched_same", mark.touched == now.touched),
+        ("pair_source_mark_image_same", mark.image == now.image),
+        ("pair_source_mark_cp_same", mark.cp == now.cp),
+        ("pair_source_mark_map_same", mark.map == now.map),
+        ("pair_source_mark_copies_same", mark.copies == now.copies),
+    ]
+}
+
+#[test]
+fn pair_mark_names_only_the_cursor_that_moved() {
+    let mark = RangeMark { touched: 1, image: 2, cp: 3, map: 4, copies: 5 };
+    // Nothing moved: every cursor is reported the same.
+    assert!(pair_mark_same(mark, mark).iter().all(|&(_, same)| same));
+    // Only an image claim elsewhere: the guest-wide image epoch alone is named.
+    let image = pair_mark_same(mark, RangeMark { image: 9, ..mark });
+    assert_eq!(image.iter().filter(|(_, same)| !same).map(|(n, _)| *n).collect::<Vec<_>>(), ["pair_source_mark_image_same"]);
+    // A range-log event is not mistaken for an image claim.
+    let touched = pair_mark_same(mark, RangeMark { touched: 7, ..mark });
+    assert_eq!(touched.iter().filter(|(_, same)| !same).map(|(n, _)| *n).collect::<Vec<_>>(), ["pair_source_mark_touched_same"]);
+}
+
+/// Find the pending scalar load of the complete paired image. Only the
+/// first unresolved hop has an address. Do not infer the table from host bytes.
+fn pair_source_range(plan: &Plan, sources: &[rdna::analysis::Prov], jobs: &[Job]) -> Option<GuestRange> {
+    use rdna::analysis::Prov;
+    use super::resolve::{Kind, Op};
+    let Prov::Mem(ptr, first) = sources.first()? else { return None };
+    if sources.len() != 8 || !sources.iter().enumerate().all(|(i, src)| {
+        matches!(src, Prov::Mem(p, off) if p == ptr && first.checked_add(4 * i as u32) == Some(*off))
+    }) { return None; }
+    let (_, out) = plan.loads.iter().zip(tr::load_offsets(plan))
+        .find(|(l, _)| l.ptr == *ptr && l.offset == *first && l.dwords == 8)?;
+    let job = jobs.iter().find(|j| j.kind == Kind::Load && j.out == out && j.out2 == 8 && j.load_off == *first)?;
+    let [Src::Chain(chain)] = job.words.as_slice() else { return None };
+    let (offset, len) = match chain.ops.first() {
+        None => (*first, 32),
+        Some(Op::Deref64(at)) => (*at, 8),
+        _ => return None,
+    };
+    let base = chain.base.checked_add(u64::from(offset))?;
+    base.checked_add(len)?;
+    Some(GuestRange { base, len })
+}
+
+/// The GPU chain starts at the first unresolved hop, not necessarily at the
+/// user's pointer. Strip the exact suffix and re-read its known prefix.
+fn pair_chain_matches(
+    guest: &super::guest::GuestReader<'_, false, impl Watch>, mut ptr: &rdna::analysis::Ptr,
+    user: &[u32], code_base: u64, base: u64, ops: &[super::resolve::Op],
+) -> bool {
+    for op in ops.iter().rev() {
+        let rdna::analysis::Ptr::Mem(inner, offset) = ptr else { return false };
+        if *op != super::resolve::Op::Deref64(*offset) { return false; }
+        ptr = inner;
+    }
+    matches!(guest.chain_ptr(ptr, user, code_base), Ok(Addr::Known(a)) if a == base)
+}
+
+/// A producer can retire while the descriptor is being read, after the
+/// ordinary scalar retry. Only a complete ordered CPU snapshot can replace
+/// the jobs. No resolver, probe receipt or previous dispatch supplies data.
+#[cfg(test)]
+fn retry_pair_writer(
+    guest: &super::guest::GuestReader<'_, false, impl Watch>, plan: &Plan, user: &[u32], code_base: u64,
+    sources: &[rdna::analysis::Prov], prior: &[Src], block: &mut [u32], jobs: &mut Vec<Job>,
+    start: PairReadEpoch, current: impl FnOnce() -> Option<PairReadEpoch>,
+) -> Option<[u32; 8]> {
+    retry_pair_writer_why(guest, plan, user, code_base, sources, prior, block, jobs, start, current).ok()
+}
+
+/// `retry_pair_writer`, naming the first proof that was missing. The block and the jobs change only on `Ok`.
+#[cold]
+fn retry_pair_writer_why(
+    guest: &super::guest::GuestReader<'_, false, impl Watch>, plan: &Plan, user: &[u32], code_base: u64,
+    sources: &[rdna::analysis::Prov], prior: &[Src], block: &mut [u32], jobs: &mut Vec<Job>,
+    start: PairReadEpoch, current: impl FnOnce() -> Option<PairReadEpoch>,
+) -> Result<[u32; 8], PairStop> {
+    use super::resolve::{Kind, Op};
+    if guest.lax.is_some() || !guest.blanket || guest.log.is_some() { return Err(pair_stop("retry_reader_unordered", 0)); }
+    if jobs.is_empty() { return Err(pair_stop("retry_no_jobs", 0)); }
+    if let Some(i) = jobs.iter().position(|j| j.kind != Kind::Load) { return Err(pair_stop("retry_job_not_load", i)); }
+    if sources.len() != prior.len() || !matches!(sources.len(), 4 | 8) { return Err(pair_stop("retry_word_count", sources.len())); }
+    let mut words = [0; 8];
+    for (i, ((src, old), dst)) in sources.iter().zip(prior).zip(&mut words).enumerate() {
+        let word = match guest.chain_prov(src, user, code_base) {
+            Ok(Val::Known(word)) => word,
+            Ok(_) => return Err(pair_stop("retry_word_gpu_written", i)),
+            Err(_) => return Err(pair_stop("retry_word_unreadable", i)),
+        };
+        match old {
+            Src::Known(v) if *v == word => {}
+            Src::Known(_) => return Err(pair_stop("retry_word_changed", i)),
+            Src::Chain(chain) => {
+                let rdna::analysis::Prov::Mem(ptr, offset) = src else { return Err(pair_stop("retry_chain_not_memory", i)) };
+                let Some((last, ops)) = chain.ops.split_last() else { return Err(pair_stop("retry_chain_empty", i)) };
+                if *last != Op::Deref32(*offset) { return Err(pair_stop("retry_chain_other_word", i)); }
+                if !pair_chain_matches(guest, ptr, user, code_base, chain.base, ops) { return Err(pair_stop("retry_chain_moved", i)); }
+            }
+            _ => return Err(pair_stop("retry_word_source_kind", i)),
+        }
+        *dst = word;
+    }
+    let mut pending = jobs.iter().peekable();
+    for (n, (load, out)) in plan.loads.iter().zip(tr::load_offsets(plan)).enumerate() {
+        if let Some(job) = pending.next_if(|j| j.out == out) {
+            let [Src::Chain(chain)] = job.words.as_slice() else { return Err(pair_stop("retry_job_not_chain", n)) };
+            if !pair_chain_matches(guest, &load.ptr, user, code_base, chain.base, &chain.ops) {
+                return Err(pair_stop("retry_job_chain_moved", n));
+            }
+        }
+    }
+    let left = pending.count();
+    if left > 0 { return Err(pair_stop("retry_job_unmatched", left)); }
+    let mut scratch = block.to_vec();
+    let mut queued = jobs.clone();
+    published_pair_loads_why(guest, plan, user, code_base, &mut scratch, &mut queued)?;
+    if let Some(i) = sources.iter().zip(words).position(|(src, w)| !selector_matches(plan, src, w, &scratch, &queued)) {
+        return Err(pair_stop("retry_selector_unproven", i));
+    }
+    if current() != Some(start) { return Err(pair_stop("retry_epoch_moved", 0)); }
+    block.copy_from_slice(&scratch);
+    jobs.clear();
+    Ok(words)
+}
+
+/// Each word must be supplied by the very same full-width scalar load, with
+/// no overlapping load that could install a different selector in the shader.
+/// The jobs run in the same resolver batch, reading the same memory epoch.
+fn paired_device_load(plan: &Plan, sources: &[rdna::analysis::Prov], words: &[Src], jobs: &[Job]) -> bool {
+    use rdna::analysis::Prov;
+    use super::resolve::{Kind, Op};
+    let Some(Prov::Mem(ptr, off)) = sources.first() else { return false };
+    if !matches!(sources.len(), 4 | 8) || words.len() != sources.len() { return false; }
+    let mut found = false;
+    let mut start = tr::SGPR_DATA_USER;
+    for l in &plan.loads {
+        let n = sources.len() as u32;
+        if l.ptr == *ptr && u64::from(*off) < u64::from(l.offset) + 4 * u64::from(l.dwords)
+            && u64::from(l.offset) < u64::from(*off) + 4 * u64::from(n)
+        {
+            if l.offset != *off || l.dwords != n { return false; }
+            let Some(job) = jobs.iter().find(|j| j.kind == Kind::Load && j.out == start) else { return false };
+            let [Src::Chain(prefix)] = job.words.as_slice() else { return false };
+            if job.load_off != *off || job.out2 != n { return false; }
+            for (i, (source, word)) in sources.iter().zip(words).enumerate() {
+                let Some(at) = off.checked_add(i as u32 * 4) else { return false };
+                let Src::Chain(chain) = word else { return false };
+                if !matches!(source, Prov::Mem(p, o) if p == ptr && *o == at)
+                    || chain.base != prefix.base
+                    || chain.ops.split_last() != Some((&Op::Deref32(at), prefix.ops.as_slice()))
+                {
+                    return false;
+                }
+            }
+            found = true;
+        }
+        start += l.dwords;
+    }
+    found
+}
+
+/// Word 3 of the T# also controls the shader's branch. For a scalar load, compare
+/// every possible copy in the block, including overlapping loads. A queued GPU
+/// load cannot prove this value even if the CPU's copy happens to agree.
+fn selector_matches(plan: &Plan, source: &rdna::analysis::Prov, word: u32, block: &[u32], jobs: &[Job]) -> bool {
+    use rdna::analysis::Prov;
+    match source {
+        Prov::User(n) => block.get(usize::from(*n)) == Some(&word),
+        Prov::Const(x) => *x == word,
+        Prov::Mem(ptr, offset) => {
+            let mut start = tr::SGPR_DATA_USER;
+            let mut found = false;
+            for load in &plan.loads {
+                if let Some(bytes) = offset.checked_sub(load.offset)
+                    && bytes % 4 == 0 && bytes / 4 < load.dwords && load.ptr == *ptr
+                {
+                    if block.get((start + bytes / 4) as usize) != Some(&word)
+                        || jobs.iter().any(|j| j.kind == super::resolve::Kind::Load && j.out == start)
+                    {
+                        return false;
+                    }
+                    found = true;
+                }
+                start += load.dwords;
+            }
+            found
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn runtime_pair_key_requires_the_exact_view_and_plain_sampler() {
+    let mut t = [0x1000, 56 << 20, 0, 9 << 28 | 0xfac, 0, 0, 0, 0];
+    let d2 = sampled_array(ImageDim::D2);
+    let d3 = sampled_array(ImageDim::D3);
+    let ok = |t, binding| runtime_pair_key(&Key::tsharp(&t, Purpose::Sampled), binding);
+    assert!(ok(t, d2));
+    assert!(!ok(t, d3));
+    t[3] = 10 << 28 | 0xfac;
+    assert!(ok(t, d3));
+    assert!(!ok(t, d2));
+    assert!(!runtime_pair_key(&Key::tsharp(&t, Purpose::DepthRead), d3));
+    for (i, bad) in [(0, 0), (1, 0), (3, 8 << 28 | 0xfac), (3, 10 << 28 | 0x1a4), (5, 1 << 25)] {
+        let mut s = t;
+        s[i] = bad;
+        assert!(!ok(s, d3));
+    }
+    let s = [0x08007492, 0x00fff000, 0x0af00000, 0x40000000];
+    let plain = |s| runtime_pair_key(&Key::ssharp(&s, false, None), tr::BINDLESS_SAMPLERS);
+    assert!(plain(s));
+    assert!(!plain([s[0] | 4, s[1], s[2], s[3]]));
+    assert!(!plain([s[0] | 1 << 20, s[1], s[2], s[3]]));
+    assert!(!runtime_pair_key(&Key::ssharp(&s, true, None), tr::BINDLESS_SAMPLERS));
+}
+
+#[test]
+fn runtime_pair_device_selector_needs_the_same_scalar_chain_and_load() {
+    use rdna::analysis::{Prov, Ptr, ScalarLoad};
+    use super::resolve::Op;
+    let mut plan = Plan::default();
+    let ptr = Ptr::Mem(Box::new(Ptr::User(0)), 16);
+    plan.loads.push(ScalarLoad { ptr: ptr.clone(), offset: 128, dwords: 8 });
+    let sources: Vec<_> = (0..8).map(|i| Prov::Mem(ptr.clone(), 128 + 4 * i)).collect();
+    let mut words: Vec<_> = (0..8).map(|i| Src::Chain(Chain { base: 4096, ops: vec![Op::Deref64(16), Op::Deref32(128 + 4 * i)] })).collect();
+    let jobs = [Job::load(Src::Chain(Chain { base: 4096, ops: vec![Op::Deref64(16)] }), 128, tr::SGPR_DATA_USER, 8)];
+    assert!(paired_device_load(&plan, &sources, &words, &jobs));
+    assert!(!paired_device_load(&plan, &sources, &words, &[]));
+    words.swap(3, 4);
+    assert!(!paired_device_load(&plan, &sources, &words, &jobs));
+    words.swap(3, 4);
+    plan.loads.push(ScalarLoad { ptr, offset: 140, dwords: 1 });
+    assert!(!paired_device_load(&plan, &sources, &words, &jobs));
+}
+
+#[test]
+fn runtime_pair_published_loads_commit_all_or_nothing() {
+    use rdna::analysis::{Ptr, ScalarLoad};
+    use super::issue::{allwhy::what_if::wifrange::witnesses::{Memory, WORDS}, arena::RangeSet};
+    let mut memory = Memory::new();
+    memory.put(WORDS, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    let mut stale = RangeSet::default();
+    stale.add(WORDS + 28, WORDS + 32);
+    let mut plan = Plan::default();
+    plan.loads.push(ScalarLoad { ptr: Ptr::User(0), offset: 0, dwords: 8 });
+    let offset = tr::SGPR_DATA_USER;
+    let mut jobs = vec![Job::load(Src::Chain(Chain { base: WORDS, ops: vec![] }), 0, offset, 8)];
+    let mut block = vec![0; offset as usize + 8];
+    let guest = super::guest::GuestReader::<false, _> { arena: &memory, stale: &stale, unrun: None, blanket: true,
+        log: None, sub: None, lax: None, watch: () };
+    let user = [WORDS as u32, 0];
+    assert!(!published_pair_loads(&guest, &plan, &user, 0, &mut block, &mut jobs));
+    assert_eq!(jobs.len(), 1);
+    assert!(block.iter().all(|&w| w == 0));
+    let clear = RangeSet::default();
+    let guest = super::guest::GuestReader::<false, _> { stale: &clear, ..guest };
+    assert!(published_pair_loads(&guest, &plan, &user, 0, &mut block, &mut jobs));
+    assert!(jobs.is_empty());
+    assert_eq!(&block[offset as usize..], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(!published_pair_loads(&guest, &plan, &user, 0, &mut block, &mut jobs));
+}
+
+#[test]
+fn runtime_pair_writer_source_names_only_the_pending_hop() {
+    use rdna::analysis::{Prov, Ptr, ScalarLoad};
+    use super::resolve::Op;
+    let ptr = Ptr::Mem(Box::new(Ptr::User(0)), 16);
+    let mut plan = Plan::default();
+    plan.loads.push(ScalarLoad { ptr: ptr.clone(), offset: 64, dwords: 8 });
+    let mut sources: Vec<_> = (0..8).map(|i| Prov::Mem(ptr.clone(), 64 + 4 * i)).collect();
+    let job = |base, ops| Job::load(Src::Chain(Chain { base, ops }), 64, tr::SGPR_DATA_USER, 8);
+    assert_eq!(pair_source_range(&plan, &sources, &[job(4096, vec![Op::Deref64(16)])]),
+        Some(GuestRange { base: 4112, len: 8 }));
+    assert_eq!(pair_source_range(&plan, &sources, &[job(8192, vec![])]),
+        Some(GuestRange { base: 8256, len: 32 }));
+    assert_eq!(pair_source_range(&plan, &sources, &[]), None);
+    assert_eq!(pair_source_range(&plan, &sources, &[job(u64::MAX - 64, vec![])]), None);
+    assert_eq!(pair_source_range(&plan, &sources, &[job(4096, vec![Op::Deref32(16)])]), None);
+    sources.swap(2, 3);
+    assert_eq!(pair_source_range(&plan, &sources, &[job(8192, vec![])]), None);
+}
+
+#[test]
+fn runtime_pair_writer_retry_requires_complete_unchanged_issue() {
+    use rdna::analysis::{Prov, Ptr, ScalarLoad};
+    use super::issue::{allwhy::what_if::wifrange::witnesses::{Memory, WORDS}, arena::RangeSet};
+    use super::resolve::Op;
+    let mut memory = Memory::new();
+    let data = [1, 2, 3, 9 << 28, 5, 6, 7, 8];
+    memory.put(WORDS, &data);
+    let root = WORDS + 256;
+    memory.put(root + 16, &[WORDS as u32, 0]);
+    let user = [root as u32, 0];
+    let ptr = Ptr::Mem(Box::new(Ptr::User(0)), 16);
+    let mut plan = Plan::default();
+    plan.loads.push(ScalarLoad { ptr: ptr.clone(), offset: 0, dwords: 8 });
+    let sources: Vec<_> = (0..8).map(|i| Prov::Mem(ptr.clone(), 4 * i)).collect();
+    let offset = tr::SGPR_DATA_USER;
+    let job = Job::load(Src::Chain(Chain { base: root, ops: vec![Op::Deref64(16)] }), 0, offset, 8);
+    let epoch = PairReadEpoch { recording: 1, writes: 2, arena: 3, clip: (4, 5, 6) };
+    let clear = RangeSet::default();
+    let mut blocked = RangeSet::default();
+    blocked.add(WORDS, WORDS + 12);
+    let guest = super::guest::GuestReader::<false, _> { arena: &memory, stale: &blocked, unrun: None,
+        blanket: true, log: None, sub: None, lax: None, watch: () };
+    let mut jobs = vec![job.clone()];
+    let mut block = vec![0; offset as usize + 8];
+    assert!(!published_pair_loads(&guest, &plan, &user, 0, &mut block, &mut jobs));
+    let prior: Vec<_> = sources.iter().map(|p| guest.chain_prov(p, &user, 0).unwrap().src()).collect();
+    assert!(matches!(prior[0], Src::Chain(_)) && matches!(prior[3], Src::Known(_)));
+    assert!(!selector_matches(&plan, &sources[3], data[3], &block, &jobs));
+    let attempt = |stale: &RangeSet, prior: &[Src], mut jobs: Vec<Job>, end: Option<PairReadEpoch>| {
+        let guest = super::guest::GuestReader::<false, _> { arena: &memory, stale, unrun: None,
+            blanket: true, log: None, sub: None, lax: None, watch: () };
+        let before = jobs.clone();
+        let mut block = vec![0; offset as usize + 8];
+        let result = retry_pair_writer(&guest, &plan, &user, 0, &sources, prior,
+            &mut block, &mut jobs, epoch, || end);
+        if result.is_none() {
+            assert_eq!(jobs, before);
+            assert!(block.iter().all(|&w| w == 0));
+        } else {
+            assert!(jobs.is_empty());
+            assert_eq!(&block[offset as usize..], &data);
+            assert!(selector_matches(&plan, &sources[3], data[3], &block, &jobs));
+        }
+        result
+    };
+    assert_eq!(attempt(&clear, &prior, jobs.clone(), Some(epoch)), Some(data));
+    assert_eq!(attempt(&clear, &data.map(Src::Known), jobs.clone(), Some(epoch)), Some(data));
+    assert!(attempt(&blocked, &prior, jobs.clone(), Some(epoch)).is_none());
+    for end in [None, Some(PairReadEpoch { recording: 2, ..epoch }), Some(PairReadEpoch { writes: 3, ..epoch }),
+        Some(PairReadEpoch { arena: 4, ..epoch }), Some(PairReadEpoch { clip: (4, 5, 7), ..epoch })]
+    {
+        assert!(attempt(&clear, &prior, jobs.clone(), end).is_none());
+    }
+    let mut altered = prior.clone();
+    altered.swap(0, 1);
+    assert!(attempt(&clear, &altered, jobs.clone(), Some(epoch)).is_none());
+    altered = prior.clone();
+    altered[3] = Src::Known(10 << 28);
+    assert!(attempt(&clear, &altered, jobs.clone(), Some(epoch)).is_none());
+    let mut other = job;
+    other.words = vec![Src::Chain(Chain { base: root + 4, ops: vec![Op::Deref64(16)] })];
+    assert!(attempt(&clear, &prior, vec![other], Some(epoch)).is_none());
+    jobs.push(Job::sampler(vec![Src::Known(0); 4], 64, 1));
+    assert!(attempt(&clear, &prior, jobs, Some(epoch)).is_none());
+}
+
+#[test]
+fn runtime_pair_writer_retry_names_the_missing_proof_and_changes_nothing_on_refusal() {
+    use rdna::analysis::{Prov, Ptr, ScalarLoad};
+    use super::issue::{allwhy::what_if::wifrange::witnesses::{Memory, WORDS}, arena::RangeSet};
+    use super::resolve::Op;
+    let mut memory = Memory::new();
+    let data = [1, 2, 3, 9 << 28, 5, 6, 7, 8];
+    memory.put(WORDS, &data);
+    let root = WORDS + 256;
+    memory.put(root + 16, &[WORDS as u32, 0]);
+    let user = [root as u32, 0];
+    let ptr = Ptr::Mem(Box::new(Ptr::User(0)), 16);
+    let mut plan = Plan::default();
+    plan.loads.push(ScalarLoad { ptr: ptr.clone(), offset: 0, dwords: 8 });
+    let sources: Vec<_> = (0..8).map(|i| Prov::Mem(ptr.clone(), 4 * i)).collect();
+    let offset = tr::SGPR_DATA_USER;
+    let job = Job::load(Src::Chain(Chain { base: root, ops: vec![Op::Deref64(16)] }), 0, offset, 8);
+    let epoch = PairReadEpoch { recording: 1, writes: 2, arena: 3, clip: (4, 5, 6) };
+    let clear = RangeSet::default();
+    let mut blocked = RangeSet::default();
+    blocked.add(WORDS + 12, WORDS + 16);
+    fn reader<'a>(arena: &'a Memory, stale: &'a RangeSet) -> super::guest::GuestReader<'a, false, ()> {
+        super::guest::GuestReader::<false, _> { arena, stale, unrun: None, blanket: true, log: None, sub: None, lax: None, watch: () }
+    }
+    let guest = reader(&memory, &clear);
+    let prior: Vec<_> = sources.iter().map(|p| guest.chain_prov(p, &user, 0).unwrap().src()).collect();
+    let attempt = |stale: &RangeSet, prior: &[Src], jobs: Vec<Job>, end: Option<PairReadEpoch>| {
+        let guest = reader(&memory, stale);
+        let mut jobs = jobs;
+        let before = jobs.clone();
+        let mut block = vec![0; offset as usize + 8];
+        let result = retry_pair_writer_why(&guest, &plan, &user, 0, &sources, prior, &mut block, &mut jobs, epoch, || end);
+        if result.is_err() {
+            assert_eq!(jobs, before);
+            assert!(block.iter().all(|&w| w == 0));
+        }
+        result
+    };
+    // Positive: every proof holds.
+    assert_eq!(attempt(&clear, &prior, vec![job.clone()], Some(epoch)), Ok(data));
+    // Negative controls: each missing proof is named and nothing is accepted.
+    assert_eq!(attempt(&blocked, &prior, vec![job.clone()], Some(epoch)), Err(pair_stop("retry_word_gpu_written", 3)));
+    assert_eq!(attempt(&clear, &prior, vec![job.clone()], None), Err(pair_stop("retry_epoch_moved", 0)));
+    let mut altered = prior.clone();
+    altered[3] = Src::Known(10 << 28);
+    assert_eq!(attempt(&clear, &altered, vec![job.clone()], Some(epoch)), Err(pair_stop("retry_word_changed", 3)));
+    assert_eq!(attempt(&clear, &prior, Vec::new(), Some(epoch)), Err(pair_stop("retry_no_jobs", 0)));
+    let sampler = Job::sampler(vec![Src::Known(0); 4], 64, 1);
+    assert_eq!(attempt(&clear, &prior, vec![job.clone(), sampler], Some(epoch)), Err(pair_stop("retry_job_not_load", 1)));
+    let mut other = job.clone();
+    other.words = vec![Src::Chain(Chain { base: root + 4, ops: vec![Op::Deref64(16)] })];
+    assert_eq!(attempt(&clear, &prior, vec![other], Some(epoch)), Err(pair_stop("retry_job_chain_moved", 0)));
+    // The publication step names the load whose bytes the device still owns, and leaves the block alone.
+    let mut jobs = vec![job];
+    let mut block = vec![0; offset as usize + 8];
+    let stale = { let mut s = RangeSet::default(); s.add(WORDS + 28, WORDS + 32); s };
+    let held = reader(&memory, &stale);
+    assert_eq!(published_pair_loads_why(&held, &plan, &user, 0, &mut block, &mut jobs), Err(pair_stop("published_load_gpu_written", 0)));
+    assert!(block.iter().all(|&w| w == 0) && jobs.len() == 1);
+}
+
+#[test]
+fn runtime_pair_images_reject_changed_descriptor_and_device_selector() {
+    use rdna::analysis::{Prov, Ptr, ScalarLoad};
+    let mut raw = [0x1000, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
+    let t = Tsharp::decode(&raw);
+    let spec = image_spec(&t).unwrap();
+    assert_eq!(runtime_dimension(&raw, &t, spec), Some(ImageDim::D2));
+    raw[3] = 10 << 28;
+    assert_eq!(runtime_dimension(&raw, &t, spec), None);
+
+    let mut plan = Plan::default();
+    plan.loads.push(ScalarLoad { ptr: Ptr::User(0), offset: 128, dwords: 8 });
+    let source = Prov::Mem(Ptr::User(0), 140);
+    let start = tr::SGPR_DATA_USER;
+    let mut block = vec![0; start as usize + 8];
+    block[start as usize + 3] = raw[3];
+    assert!(selector_matches(&plan, &source, raw[3], &block, &[]));
+    assert!(!selector_matches(&plan, &source, t.raw[3], &block, &[]));
+    let pending = Job::load(Src::Known(0), 128, start, 8);
+    assert!(!selector_matches(&plan, &source, raw[3], &block, &[pending]));
+}
+
 /// Whether an image of spec `have` (the T#'s own, `image_spec`) is one the stored translation's spec `want` takes: the same spec, or a
 /// spec of no one class (`NumClass::Any`) of the same dimension (the shader picks the variable of the view's class).
 pub fn spec_fits(want: ResSpec, have: ResSpec) -> bool {
@@ -4818,6 +5687,9 @@ pub struct Analysed {
     /// For each image resource the program writes: the stores that overwrite a rectangle of the launch (`storeproof.rs`), or why
     /// the control flow could not be followed. The ledger proves only these texels written.
     pub stores: Vec<Result<Vec<super::storeproof::StoreShape>, &'static str>>,
+    /// Resource and exact single-lane stores at workgroup coordinates.
+    group_stores: Vec<(usize, super::storeproof::GroupStoreShape)>,
+    volume: Option<volume::Proof>,
     /// How the program's formatted buffers reach the card's own units (`rdna::translate::fmtplan`), or the name of why they cannot.
     pub fmt: Result<rdna::translate::fmtplan::FormatPlan, &'static str>,
     /// What the program's image instructions say of each image resource (`rdna::translate::mimg_facts`): the dimensions they name and
@@ -4825,6 +5697,8 @@ pub struct Analysed {
     pub mimg: std::collections::BTreeMap<usize, rdna::translate::MimgFacts>,
     /// The plain image resources that take the class of their bound T# (`rdna::translate::class_agnostic_images`), ascending.
     pub class_agnostic: Vec<usize>,
+    /// Eligible resources for a stored bindless pair, in resource order.
+    runtime_images: Vec<usize>,
     /// What the program's sampling instructions do with each plan resource, for the LOD feedback (`lodfeed::forms_by_resource`): one entry per
     /// resource, made once for the program.
     pub lod_forms: Vec<super::lodfeed::ResForm>,
@@ -4840,11 +5714,117 @@ pub struct Analysed {
 /// The most jobs of one command (one for each of its resources and loads).
 const MAX_JOBS: usize = super::resolve::MAX_JOBS;
 
+/// Selected driver-store keys for one strict replay frame. The loader supplies
+/// the key of each installed object, so a dispatch can name the exact selected
+/// record even when multiple stored forms have the same guest program hash.
+pub(super) struct ReplayKeyTrace {
+    frame: usize,
+    keys: Vec<u64>,
+    shaders: Vec<(vk::ShaderEXT, u64)>,
+}
+
+#[derive(Clone, Copy)]
+struct TracedDispatch {
+    key: u64,
+    recorded: bool,
+}
+
+impl ReplayKeyTrace {
+    pub(super) const ENV: &str = "RPERF_REPLAY_TRACE_COMPUTE_KEYS";
+
+    pub(super) fn parse(value: &std::ffi::OsStr, frame: Option<usize>) -> Result<Self, &'static str> {
+        const FORMAT: &str = "RPERF_REPLAY_TRACE_COMPUTE_KEYS expects 1 to 16 distinct, comma-separated 16-digit hex store keys";
+        let frame = frame.ok_or("RPERF_REPLAY_TRACE_COMPUTE_KEYS requires --frame")?;
+        let mut keys = Vec::new();
+        for text in value.to_str().ok_or(FORMAT)?.split(',') {
+            if keys.len() >= 16 || text.len() != 16 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(FORMAT);
+            }
+            let key = u64::from_str_radix(text, 16).map_err(|_| FORMAT)?;
+            if keys.contains(&key) {
+                return Err(FORMAT);
+            }
+            keys.push(key);
+        }
+        Ok(Self { frame, keys, shaders: Vec::new() })
+    }
+
+    pub(super) fn loaded(&mut self, key: u64, shader: vk::ShaderEXT) {
+        // The strict loader creates a separate live object per record and
+        // calls this once after that object is installed in the compute index.
+        if self.keys.contains(&key) {
+            self.shaders.push((shader, key));
+        }
+    }
+
+    pub(super) fn report_load(&self) {
+        for key in &self.keys {
+            let loaded = self.shaders.iter().any(|&(_, id)| id == *key);
+            println!("compute-key-trace frame={} key={key:016x} loaded={loaded}", self.frame);
+        }
+    }
+
+    fn select(&self, shader: vk::ShaderEXT) -> Option<TracedDispatch> {
+        self.shaders.iter().find_map(|&(handle, key)| {
+            (handle == shader).then_some(TracedDispatch { key, recorded: false })
+        })
+    }
+
+    fn report(&self, at: &At, program: u64, selected: TracedDispatch, result: &Result<(), Why>) {
+        let (recorded, outcome) = match result {
+            Ok(()) if selected.recorded => ("true", "recorded"),
+            Ok(()) => ("false", "no_work"),
+            Err(why) => (if selected.recorded { "true" } else { "false" }, why.verdict),
+        };
+        println!(
+            "compute-key-dispatch frame={} key={:016x} command={} queue={} seq={} submit={} packet={:#x} cs={program:016x} recorded={recorded} outcome={outcome}",
+            self.frame, selected.key, cmd_name(at.cmd()), at.queue, at.seq, at.submit, at.packet,
+        );
+    }
+}
+
+#[cfg(test)]
+mod replay_key_trace_tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    #[test]
+    fn replay_compute_keys_require_exact_bounded_selection_and_one_frame() {
+        let parse = |value: &str| ReplayKeyTrace::parse(std::ffi::OsStr::new(value), Some(2));
+        let first = "257f11ab6b560913";
+        let second = "6D69DC19B9386B03";
+        assert_eq!(parse(&format!("{first},{second}")).unwrap().keys,
+            [0x257f11ab6b560913, 0x6d69dc19b9386b03]);
+        for invalid in ["", "garbage", "0x00000000000000", "000000000000000g", " 257f11ab6b560913"] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+        assert!(parse(&format!("{first},")).is_err());
+        assert!(parse(&format!("{first},{first}")).is_err());
+        let too_many = (0..17).map(|n| format!("{n:016x}")).collect::<Vec<_>>().join(",");
+        assert!(parse(&too_many).is_err());
+        assert!(ReplayKeyTrace::parse(std::ffi::OsStr::new(first), None).is_err());
+    }
+
+    #[test]
+    fn replay_compute_keys_follow_the_loaded_object() {
+        let mut trace = ReplayKeyTrace::parse(std::ffi::OsStr::new("257f11ab6b560913"), Some(2)).unwrap();
+        let wanted = vk::ShaderEXT::from_raw(11);
+        let other = vk::ShaderEXT::from_raw(12);
+        trace.loaded(0x257f11ab6b560913, wanted);
+        trace.loaded(0x6d69dc19b9386b03, other);
+        let selected = trace.select(wanted).unwrap();
+        assert_eq!(selected.key, 0x257f11ab6b560913);
+        assert!(!selected.recorded);
+        assert!(trace.select(other).is_none());
+    }
+}
+
 /// The consumer lane G adds to the M1 walk: one per frame replay, on the walk's thread.
 pub struct SeamCompute<C: allwhy::Census = super::images::NoDiag, P: PicturePolicy = PicturesOff, W: allwhy::what_if::Policy = allwhy::what_if::Off> {
     picture_policy: std::marker::PhantomData<(P, W)>,
     table_census: C::Tables,
     store_vgprs: W::StoreVgprs,
+    replay_keys: Option<Box<ReplayKeyTrace>>,
     slots: Arc<dyn ComputeSlotSource>,
     gpu: Box<dyn CsGpu>,
     facts: HashMap<(u64, u64, u32, rdna::analysis::Seeds), Facts>,
@@ -4864,6 +5844,7 @@ pub struct SeamCompute<C: allwhy::Census = super::images::NoDiag, P: PicturePoli
     /// A live engine's consumer (`live.rs`): the arena is the guard of what a dispatch wrote (its pending-write table), so
     /// the written and stale sets of a replay are not kept.
     live: bool,
+    live_pair_trace: Option<&'static pair_trace::Config>,
 }
 
 /// What the dispatch's own registers give the program's entry state: the largest thread id of each axis its launch initialises (the
@@ -4893,19 +5874,21 @@ impl SeamCompute {
 
     /// A live engine's consumer: as [`SeamCompute::new`], with the arena as the guard of dispatch writes.
     pub fn new_live(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> SeamCompute {
-        SeamCompute { live: true, ..Self::new(slots, gpu) }
+        SeamCompute { live: true, live_pair_trace: pair_trace::Config::current(), ..Self::new(slots, gpu) }
     }
 
 }
 
 impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamCompute<C, P, W> {
     pub(super) fn with_census(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> Self {
-        Self { picture_policy: std::marker::PhantomData, table_census: Default::default(), store_vgprs: Default::default(), slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(any(test, feature = "loop-watchdog"))] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()), texel_log: Default::default(), live: false }
+        Self { picture_policy: std::marker::PhantomData, table_census: Default::default(), store_vgprs: Default::default(), replay_keys: None, slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(any(test, feature = "loop-watchdog"))] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()), texel_log: Default::default(), live: false, live_pair_trace: None }
     }
 
     /// On the process's Vulkan device.
-    pub(super) fn on_device(slots: Arc<dyn ComputeSlotSource>, store_vgprs: W::StoreVgprs) -> Self {
-        Self { store_vgprs, ..Self::with_census(slots, Box::new(VkGpu::new())) }
+    pub(super) fn on_device(
+        slots: Arc<dyn ComputeSlotSource>, store_vgprs: W::StoreVgprs, replay_keys: Option<ReplayKeyTrace>,
+    ) -> Self {
+        Self { store_vgprs, replay_keys: replay_keys.map(Box::new), ..Self::with_census(slots, Box::new(VkGpu::new())) }
     }
 
     /// A new frame: nothing was written yet; the SGPR ring starts over.
@@ -5034,16 +6017,30 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let store_levels = plan.resources.iter().enumerate().map(|(i, r)| {
             if r.kind == ResKind::Image && r.written { super::mipproof::written_levels(&insts, &plan, i) } else { Ok(Vec::new()) }
         }).collect();
+        let volume = volume::prove(&insts, &plan, rsrc2);
+        let mut group_stores = Vec::new();
+        let group_candidate = plan.resources.iter().any(|r| r.kind == ResKind::Image && r.written)
+            && super::storeproof::may_select_local_origin(&insts);
         let stores = plan.resources.iter().enumerate().map(|(i, r)| {
-            if r.kind == ResKind::Image && r.written { super::storeproof::prove(&insts, &plan, i, rsrc2) } else { Ok(Vec::new()) }
+            if r.kind != ResKind::Image || !r.written {
+                return Ok(Vec::new());
+            }
+            if group_candidate {
+                let mut shapes = Vec::new();
+                if super::storeproof::prove_with_groups(&insts, &plan, i, rsrc2, Some(&mut shapes)).is_ok() {
+                    group_stores.extend(shapes.into_iter().map(|shape| (i, shape)));
+                }
+            }
+            super::storeproof::prove(&insts, &plan, i, rsrc2)
         }).collect();
         let fmt = rdna::translate::fmtplan::format_plan(&insts, &plan, false);
         let mimg = rdna::translate::mimg_facts(&insts, &plan);
         let class_agnostic = rdna::translate::class_agnostic_images(&insts, &plan);
+        let runtime_images = runtime_sampled_images(&insts, &plan);
         let lod_forms = super::lodfeed::forms_by_resource(&insts, &plan, rdna::translate::Stage::Compute);
         let compare_pairs = compare::compare_pairs(&insts, &plan);
         let sample_forms = compare::sample_forms(&insts, &plan);
-        Ok(Arc::new(Analysed { plan, image_uses, fetches, order, fill, image_fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, lod_forms, lod_feed_slot: std::sync::OnceLock::new(), compare_pairs, sample_forms }))
+        Ok(Arc::new(Analysed { plan, image_uses, fetches, order, fill, image_fill, copy, unbounded_store, store_levels, stores, group_stores, volume, fmt, mimg, class_agnostic, runtime_images, lod_forms, lod_feed_slot: std::sync::OnceLock::new(), compare_pairs, sample_forms }))
     }
 
     pub(super) fn place(&self, arena: &dyn Arena, range: GuestRange, storage: bool) -> Result<Placed, Why> {
@@ -5294,7 +6291,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         ))
     }
 
-    fn run_observation<const ALL_WHY: bool, const WHAT_IF: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>, mut evidence: Option<&mut allwhy::Evidence>, trace: &mut ShadowTrace<'_, WHAT_IF>, watch: impl Watch) -> Result<(), Why> {
+    fn run_observation<const ALL_WHY: bool, const WHAT_IF: bool>(
+        &mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>,
+        notes: &mut Vec<Hole>, mut evidence: Option<&mut allwhy::Evidence>, trace: &mut ShadowTrace<'_, WHAT_IF>,
+        watch: impl Watch, key_use: &mut Option<TracedDispatch>, pair_trace: &mut Option<Box<pair_trace::Dispatch>>,
+    ) -> Result<(), Why> {
         // (`DS_HEAP_PROBE`: names the program of the command whose writes follow; one relaxed flag read when off.)
         crate::heapprobe::set_program(program);
         // The recorder's write epoch before this command declares anything (`resolve::Stamp`).
@@ -5444,6 +6445,19 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 },
             }
         };
+        if C::ENABLED && !ALL_WHY && !WHAT_IF && let Some(trace_keys) = &self.replay_keys {
+            *key_use = trace_keys.select(prog.object.shader);
+        }
+        let trace_store = cx.shaders;
+        let selected_for_pair_trace = |pair: &mut pair_trace::Dispatch| {
+            let specs = specs.as_ref().map(|(specs, addresses)| (specs.as_slice(), *addresses));
+            let lookup = if specs.is_some() { "specs" } else if by_header.is_some() { "header" } else { "id" };
+            let key = trace_store.selected_compute_store_key(&id, by_header.as_ref(), specs, prog.object.shader);
+            pair.selected(lookup, prog.object.shader, key);
+        };
+        if let Some(pair) = pair_trace.as_deref_mut() {
+            selected_for_pair_trace(pair);
+        }
         if WHAT_IF && let Some(scope) = trace.scope() {
             scope.translation_compute = Some(SelectedComputeReceipt {
                 id, shader: prog.object.shader, header: by_header, specs: specs.clone(),
@@ -5536,7 +6550,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 // The arguments a skipped command may have written are not what the device holds.
                 if compute_decision!(trace, epoch0, INDIRECT_WRITER, check_indirect_writer(&cx.unrun, r)) {
                     if !run_all {
-                        return Err(Why { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Why::at(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base) });
+                        return Err(Why { detail: Some(cx.unrun.refusal_count(true)), ..Why::at(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base) });
                     }
                     // `--run-all`: the device reads them as they stand, and the args job checks the counts it launches by.
                     let roots = cx.unrun.roots_or_unknown(r);
@@ -5653,6 +6667,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             &id,
         ));
         let slots = slots.map_err(Why::new)?;
+        if pair_trace.is_none() && !ALL_WHY && !WHAT_IF && !run_all && let Some(config) = self.live_pair_trace {
+            *pair_trace = config.paired(&slots);
+            if let Some(pair) = pair_trace.as_deref_mut() {
+                selected_for_pair_trace(pair);
+            }
+        }
+        if let Some(pair) = pair_trace.as_deref_mut() {
+            pair.resources(&slots, &analysed.fetches, &analysed.runtime_images);
+            pair.compare_resources(plan, &slots, &analysed.compare_pairs);
+        }
         let addressed = prog.object.addresses;
         // A bindless program's block also has the bind block (the bindless index of each image and sampler) and the table
         // block (the index of each entry of each image table): after the block the plain form ends with.
@@ -5747,6 +6771,77 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 block[off as usize + k as usize] = compute_decision!(trace, epoch0, SCALAR_WORD, read_scalar_word(&guest, base + 4 * k))?;
             }
         }
+        // Finish a dependent scalar upload before preparing unrelated bindings.
+        // These can themselves record transfers and invalidate the input epoch.
+        // Publish only after a real completion and the same all-word proof used
+        // by the late path. The work is still refused if either check fails.
+        let mut early_pair = false;
+        let mut pair_source = None;
+        let mut pair_finish_attempted = false;
+        let mut pair_last = PairLast::Unobserved;
+        if self.live && !jobs.is_empty() && !run_all && !WHAT_IF && !ALL_WHY && !has_table
+            && d.groups.is_some() && d.indirect.is_none() && !d.predicated
+            && analysed.unbounded_store.is_none() && !analysed.runtime_images.is_empty()
+            && cx.unrun.is_live() && !cx.unrun.tainted_now() && plan.resources.iter().any(|r| r.written)
+        {
+            for &i in &analysed.runtime_images {
+                let Some(res) = plan.resources.get(i) else { continue };
+                // Taken before the producer is chosen: a later event on the source bytes refuses, retired or not.
+                let mark = cx.io.arena.range_mark();
+                if runtime_rows(&analysed, bindless, &slots, i)
+                    && res.dwords.iter().all(|p| survey::prov_registers_proved(p, regs))
+                    && let Some(range) = pair_source_range(plan, &res.dwords, &jobs)
+                    && let Some(start) = PairReadEpoch::read(cx, epoch0)
+                    && let Some(batch) = cx.io.rec.submit_pair_source(range).map_err(Why::new)?
+                {
+                    pair_source = Some((batch, start, range, mark));
+                    if let Some(pair) = pair_trace.as_deref_mut() {
+                        pair.decision("pair_source_target", true);
+                    }
+                    if let Some(issued) = PairReadEpoch::read(cx, epoch0)
+                        && pair_source_stable(start, issued, pair_range_unchanged(cx.io.arena, range, mark))
+                        && let Ok((_, prior, _)) =
+                            read_compute_binding(&guest, &res.dwords, &user, code_base, trace, epoch0, watch)
+                    {
+                        pair_finish_attempted = true;
+                        let (complete, path) = cx.io.rec.finish_pair_observed(batch).map_err(Why::new)?;
+                        // The read window starts at this version. The producer retired, perhaps long after the mark: the source
+                        // bytes must still be its alone, by the history that keeps retired writes.
+                        let settled = PairReadEpoch::read(cx, epoch0);
+                        let unchanged = pair_range_unchanged(cx.io.arena, range, mark);
+                        let held = settled.is_some_and(|v| pair_source_stable(start, v, unchanged));
+                        pair_last = if !complete { PairLast::Pending(path) } else if !held { PairLast::Changed } else { PairLast::Mismatch };
+                        if let Some(pair) = pair_trace.as_deref_mut() {
+                            pair.producer(batch, path, complete);
+                            pair.decision("pair_before_bind_complete", complete);
+                            pair.decision("pair_before_bind_range_history", unchanged.is_some());
+                            pair.decision("pair_before_bind_memory", held);
+                            if !held && let (Some(mark), Some(now)) = (mark, cx.io.arena.range_mark()) {
+                                for (name, same) in pair_mark_same(mark, now) { pair.decision(name, same); }
+                            }
+                        }
+                        if complete && held && let Some(fresh) = settled {
+                            match retry_pair_writer_why(&guest, plan, &user, code_base, &res.dwords, &prior,
+                                &mut block, &mut jobs, fresh, || PairReadEpoch::read(cx, epoch0)
+                                    .filter(|_| pair_range_unchanged(cx.io.arena, range, mark) != Some(false)))
+                            {
+                                Ok(_) => {
+                                    early_pair = true;
+                                    pair_last = PairLast::Published;
+                                }
+                                Err(stop) => if let Some(pair) = pair_trace.as_deref_mut() {
+                                    pair.retry_stopped("before_bind", stop.step, stop.at);
+                                },
+                            }
+                        }
+                    }
+                    if let Some(pair) = pair_trace.as_deref_mut() {
+                        pair.decision("pair_before_bind_verified", early_pair);
+                    }
+                    break;
+                }
+            }
+        }
         let cb_at = tr::code_base_offset(&plan) as usize;
         block[cb_at] = code_base as u32;
         block[cb_at + 1] = (code_base >> 32) as u32;
@@ -5773,6 +6868,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let mut unorm_res = vec![false; plan.resources.len()];
         // The sampler resources the device reads that have pair rows (`sampler_pairs`).
         // The pair rows of the samplers the device reads: (the job's place in `jobs`, the S# resource, the image resource, the pair).
+        let mut device_images = Vec::new();
+        let mut device_samplers = Vec::new();
+        let mut retried_pair = early_pair;
+        let mut published_pair = early_pair;
+        let mut writer_epoch = None;
+        let mut late_writer = early_pair;
         let mut gpu_pair_jobs: Vec<(usize, usize, usize, usize)> = Vec::new();
         // The bind rows of the samplers the device reads that have one: (the job's place in `jobs`, the S# resource).
         let mut gpu_bind_jobs: Vec<(usize, usize)> = Vec::new();
@@ -5789,7 +6890,29 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // The resources bound by their map extent (`ptrext`), for the census row `buffer_unbounded_arena_run`.
         let mut map_bound = 0u32;
         for (i, res) in plan.resources.iter().enumerate() {
+            if let Some(pair) = pair_trace.as_deref_mut() {
+                pair.resource(i, "descriptor");
+            }
             watch.resource(i);
+            // A producer still unpublished at the pre-bind wait can be published later only while its source bytes and the recorder
+            // stay as they were. Binding an earlier resource may claim an image (a guest-wide epoch the source range cannot be
+            // proved against): once that happened, the late poll is refused (`unstable_no_poll`) and the dependent descriptor can
+            // never be read from published data. Stop here, before more images are made for it, naming the unpublished producer.
+            if let PairLast::Pending(path) = pair_last
+                && !early_pair
+                && let Some((_, start, range, mark)) = pair_source
+                && let Some(moved) = pair_pending_moved(start, PairReadEpoch::read(cx, epoch0), pair_range_unchanged(cx.io.arena, range, mark))
+            {
+                if let Some(pair) = pair_trace.as_deref_mut() {
+                    pair.decision("pair_pending_source_stable_at_bind", false);
+                    if let (Some(mark), Some(now)) = (mark, cx.io.arena.range_mark()) {
+                        for (name, same) in pair_mark_same(mark, now) { pair.decision(name, same); }
+                    }
+                }
+                let mut why = pair_refusal(PairLast::Pending(path), Some(range.base));
+                why.hole.push_str(&format!(":{moved}"));
+                return Err(why);
+            }
             #[cfg(feature = "live5-timing")]
             super::live5time::mark(super::live5time::Part::DResDesc);
             let slot = super::issue::allwhy::what_if::wifrange::evaluate_range!(
@@ -5806,14 +6929,174 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 // Only empty table pairs read this sampler. The null rows below take care of them.
                 continue;
             }
-            let (w, gpu_words, any_gpu) = if !matches!(res.kind, ResKind::Global | ResKind::ImageTable) {
+            let runtime_sampler = res.kind == ResKind::Sampler && !analysed.runtime_images.is_empty()
+                && plan.inst_res.values().any(|&(image, sampler)| sampler == Some(i)
+                    && slots.res.iter().any(|s| s.res as usize == image && s.spec == RUNTIME_IMAGE));
+            if self.live && !run_all && !WHAT_IF && !ALL_WHY && !retried_pair
+                && (slot.spec == RUNTIME_IMAGE || runtime_sampler) && !jobs.is_empty()
+            {
+                retried_pair = true;
+                if !has_table && d.groups.is_some() && d.indirect.is_none() && !d.predicated
+                    && analysed.unbounded_store.is_none() && plan.resources.iter().any(|r| r.written)
+                    && jobs.iter().all(|j| j.kind == super::resolve::Kind::Load)
+                {
+                    writer_epoch = PairReadEpoch::read(cx, epoch0);
+                }
+                if pair_source.is_none() {
+                    published_pair = published_pair_loads(&guest, plan, &user, code_base, &mut block, &mut jobs);
+                }
+                // With a pair source the ordered retry owns the publication: this decision names a call that was never made.
+                if pair_source.is_none() && let Some(pair) = pair_trace.as_deref_mut() {
+                    pair.decision("published_pair_loads", published_pair);
+                }
+            }
+            let (mut w, gpu_words, mut any_gpu) = if !matches!(res.kind, ResKind::Global | ResKind::ImageTable) {
                 let words = read_compute_binding(&guest, &res.dwords, &user, code_base, trace, epoch0, watch);
                 compute_decision!(trace, epoch0, DESCRIPTOR_BIND, adopt_descriptor_binding(words))?
             } else {
                 ([0; 8], Vec::new(), false)
             };
+            // One last ordered read on the refusal path only. A completed
+            // descriptor can still have a pending SGPR selector from earlier.
+            if (slot.spec == RUNTIME_IMAGE || runtime_sampler)
+                && let Some(epoch) = writer_epoch
+                && !published_pair && !cx.unrun.tainted_now()
+                && (pair_source.is_some() || any_gpu || (slot.spec == RUNTIME_IMAGE && res.dwords.get(3)
+                    .is_some_and(|p| !selector_matches(plan, p, w[3], &block, &jobs))))
+                && res.dwords.iter().all(|p| survey::prov_registers_proved(p, regs))
+            {
+                writer_epoch = None;
+                let mut retry_epoch = Some(epoch);
+                let can_retry = if let Some((batch, start, range, mark)) = pair_source {
+                    // Recording can advance at the split. The source bytes
+                    // cannot. retry_pair_writer separately pins this recording.
+                    let stable = pair_source_stable(start, epoch, pair_range_unchanged(cx.io.arena, range, mark));
+                    let (ready, path) = if !stable { (false, "unstable_no_poll") } else if pair_finish_attempted {
+                        (cx.io.rec.poll_pair_source(batch).map_err(Why::new)?, "recheck")
+                    } else {
+                        pair_finish_attempted = true;
+                        cx.io.rec.finish_pair_observed(batch).map_err(Why::new)?
+                    };
+                    // Traffic elsewhere during the wait does not stale the read: its window starts at a version taken after
+                    // the wait. The source bytes are checked again, retired writes included.
+                    let settled = if ready { PairReadEpoch::read(cx, epoch0) } else { None };
+                    let unchanged = pair_range_unchanged(cx.io.arena, range, mark);
+                    let held = settled.is_some_and(|v| pair_source_stable(start, v, unchanged));
+                    retry_epoch = settled;
+                    // An unpolled source says nothing new of the producer: the last real observation (if any) stands.
+                    if stable {
+                        pair_last = if !ready { PairLast::Pending(path) } else if !held { PairLast::Changed } else { PairLast::Mismatch };
+                    }
+                    if let Some(pair) = pair_trace.as_deref_mut() {
+                        pair.producer(batch, path, ready);
+                        pair.decision("pair_source_epoch_stable", stable);
+                        // (An unstable source is never polled: its `complete` is no observation of the producer.)
+                        pair.decision("pair_source_polled", stable);
+                        pair.decision("pair_source_complete", ready);
+                        pair.decision("pair_source_range_history", unchanged.is_some());
+                        pair.decision("pair_source_range_unchanged", held);
+                        if !held && let (Some(mark), Some(now)) = (mark, cx.io.arena.range_mark()) {
+                            for (name, same) in pair_mark_same(mark, now) { pair.decision(name, same); }
+                        }
+                    }
+                    ready && held
+                } else { true };
+                let source = pair_source.map(|(_, _, range, mark)| (range, mark));
+                if can_retry && let Some(epoch) = retry_epoch {
+                    match retry_pair_writer_why(&guest, plan, &user, code_base,
+                        &res.dwords, &gpu_words, &mut block, &mut jobs, epoch, || PairReadEpoch::read(cx, epoch0)
+                            .filter(|_| source.is_none_or(|(range, mark)| pair_range_unchanged(cx.io.arena, range, mark) != Some(false))))
+                    {
+                        Ok(ready) => {
+                            w = ready;
+                            any_gpu = false;
+                            published_pair = true;
+                            late_writer = true;
+                            pair_last = PairLast::Published;
+                        }
+                        Err(stop) => if let Some(pair) = pair_trace.as_deref_mut() {
+                            pair.retry_stopped("late", stop.step, stop.at);
+                        },
+                    }
+                }
+                if let Some(pair) = pair_trace.as_deref_mut() {
+                    pair.decision("ordered_pair_writer", late_writer);
+                }
+            }
+            if !any_gpu && pair_source.is_some() && (slot.spec == RUNTIME_IMAGE || runtime_sampler) && !late_writer {
+                // Neither attempt published the producer's data. What the last attempt saw names the refusal.
+                return Err(pair_refusal(pair_last, pair_source.map(|(_, _, range, _)| range.base)));
+            }
+            if let Some(pair) = pair_trace.as_deref_mut() {
+                pair.descriptor(i, &w, any_gpu);
+            }
             #[cfg(feature = "live5-timing")]
             super::live5time::mark(super::live5time::Part::DResRest);
+            let differs = |base, check, actual, bound| spec_refusal(
+                at, program, code_base, &analysed, slot, &user, (!any_gpu).then_some(&w), base, check, actual, bound,
+            );
+            if matches!(slot.spec, ResSpec::Image { dim: ImageDim::D3OrD2, .. })
+                && (!pair_trace::decision(pair_trace, "image_no_lax_words", !guest.lax.is_some_and(|log| !log.borrow().is_empty()))
+                    || !pair_trace::decision(pair_trace, "image_resource", res.kind == ResKind::Image)
+                    || !pair_trace::decision(pair_trace, "image_float_pair_spec", slot.spec == RUNTIME_IMAGE)
+                    || !pair_trace::decision(pair_trace, "typed_rows", runtime_rows(&analysed, bindless, &slots, i)))
+            {
+                return Err(Why::new(refusal::SPEC_DIFFERS));
+            }
+            if published_pair && !any_gpu && (slot.spec == RUNTIME_IMAGE || runtime_sampler)
+                && !pair_trace::decision(pair_trace, "published_pair_words", res.dwords.iter().zip(w)
+                    .all(|(source, value)| selector_matches(plan, source, value, &block, &jobs)))
+            {
+                return Err(Why::new(refusal::SPEC_DIFFERS));
+            }
+            if any_gpu && (slot.spec == RUNTIME_IMAGE || runtime_sampler) {
+                if let Some(pair) = pair_trace.as_deref_mut() {
+                    pair.device_sources(i, &gpu_words);
+                }
+                if run_all || WHAT_IF || ALL_WHY
+                    || !pair_trace::decision(pair_trace, "paired_device_registers",
+                        res.dwords.iter().all(|p| survey::prov_registers_proved(p, regs)))
+                {
+                    return Err(Why::new(refusal::SPEC_DIFFERS));
+                }
+                // Live reports resolver failures only after this command's outputs
+                // would already have been booked. A trace may resolve the T# alone
+                // into private scratch. It never launches or publishes the writer.
+                if self.live && (analysed.unbounded_store.is_some() || plan.resources.iter().any(|r| r.written)) {
+                    if !runtime_sampler && pair_trace.is_some() && cx.ring != 0 && pair_trace::reserve_resolve() {
+                        let probe = (|| -> Result<bool, &'static str> {
+                            let runs = cx.io.arena.device_runs().ok_or(super::resolve::refusal::NO_RING)?;
+                            let cb = cx.io.rec.cmd();
+                            let mut probe = Job::runtime_image(gpu_words, 0, slot.binding, sampled_array(ImageDim::D2));
+                            probe.block = self.gpu.upload_resolved(cb, &[0; 2])?;
+                            let stamp = super::resolve::Stamp { recording: cx.io.rec.recording(),
+                                start: epoch0, now: cx.io.rec.write_epoch() };
+                            let result = self.gpu.resolve(cb, &[probe], stamp, at.seq as u32, at.queue, cx.ring, &runs, true)?;
+                            cx.io.rec.read_unbounded();
+                            Ok(result)
+                        })();
+                        crate::info!("NFRAME LIVE pair_resolve queue={} seq={} code={program:016x} resource={i} resolver_new_batch={probe:?} writer_recorded=false",
+                            at.queue, at.seq);
+                    }
+                    if let Some(pair) = pair_trace.as_deref_mut() {
+                        pair.decision("paired_live_writer_proof", false);
+                    }
+                    return Err(Why::new(refusal::SPEC_DIFFERS));
+                }
+                if !pair_trace::decision(pair_trace, "paired_device_load",
+                    paired_device_load(plan, &res.dwords, &gpu_words, &jobs)) {
+                    return Err(Why::new(refusal::SPEC_DIFFERS));
+                }
+                if runtime_sampler { device_samplers.push(i); } else { device_images.push(i); }
+            }
+            if runtime_sampler && (guest.lax.is_some_and(|log| !log.borrow().is_empty())
+                    || !res.dwords.iter().all(|p| survey::prov_registers_proved(p, regs)))
+            {
+                if let Some(pair) = pair_trace.as_deref_mut() {
+                    pair.decision("paired_sampler_cpu_proof", false);
+                }
+                return Err(Why::new(refusal::SPEC_DIFFERS));
+            }
             if any_gpu {
                 // A descriptor a shader of the frame wrote: the device resolves it before the dispatch, and the CPU knows no more
                 // of it than the chain. A store through it runs: the device writes where the descriptor says (a buffer by its
@@ -5829,16 +7112,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         return Err(Why::named(refusal::BINDING_UNSUPPORTED, n, first));
                     }
                 }
-                // A formatted access through it: the card's unit needs the format on the CPU, and the device-resolved V# has none.
-                if res.formatted {
-                    return Err(Why::at(refusal::DESC_GPU_FORMATTED_BUFFER_WRITTEN, first));
-                }
+                let unpacked_offset = if res.formatted {
+                    let offset = analysed.fmt.as_ref().ok().and_then(|fmt| fmt.device_unpack_offset(i));
+                    if offset.is_none() {
+                        return Err(Why::at(refusal::DESC_GPU_FORMATTED_BUFFER_WRITTEN, first));
+                    }
+                    offset
+                } else {
+                    None
+                };
                 device_ranged |= res.written;
                 {
                     let form = analysed.lod_forms.get(i).copied().unwrap_or_default();
                     match res.kind {
                         ResKind::Image => super::lodfeed::compute_gpu_resolved(false, &form, &lod, &mut |why| self.gpu.lod_note(why, lod_at)),
-                        ResKind::Sampler => super::lodfeed::compute_gpu_resolved(true, &form, &lod, &mut |why| self.gpu.lod_note(why, lod_at)),
                         _ => {}
                     }
                 }
@@ -5846,13 +7133,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     ResKind::Buffer => {
                         // The fixed layout reads every buffer by address (`Spec::addresses`).
                         if !addressed {
-                            return Err(Why::at(refusal::SPEC_DIFFERS, first));
+                            return Err(differs(first, "device_buffer_not_addressed", buffer_spec_of_form(res.formatted), None));
                         }
-                        let ResSpec::Buffer { format, dst_sel } = slot.spec else { return Err(Why::at(refusal::SPEC_DIFFERS, first)) };
+                        let ResSpec::Buffer { format, dst_sel } = slot.spec else { return Err(differs(first, "device_buffer_slot", buffer_spec_of_form(res.formatted), None)) };
                         let info = ri + tr::RES_INFO_DWORDS as usize * i;
                         let entry = (tr::addr_info_offset(plan) + tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * i as u32) as u32;
-                        jobs.push(Job::buffer(gpu_words, info as u32, entry, (format, dst_sel), res.formatted)
-                            .with_buffer_proof(super::resolve::BufferProof { scalar: res.scalar, access: super::ranges::vector_access(res) }));
+                        let job = Job::addressed_buffer(gpu_words, info as u32, entry, (format, dst_sel), res.formatted, unpacked_offset)
+                            .map_err(|name| Why::at(name, first))?;
+                        jobs.push(job.with_buffer_proof(super::resolve::BufferProof { scalar: res.scalar, access: super::ranges::vector_access(res) }));
                     }
                     ResKind::Image | ResKind::Sampler => {
                         if !bindless {
@@ -5883,6 +7171,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                         jobs.push(match (res.kind, res.written) {
                             (ResKind::Image, true) => Job::storage_image(gpu_words, out, slot.binding),
+                            (ResKind::Image, false) if slot.spec == RUNTIME_IMAGE =>
+                                Job::runtime_image(gpu_words, out, slot.binding, sampled_array(ImageDim::D2)),
+                            (ResKind::Sampler, _) if runtime_sampler => {
+                                let mut job = Job::sampler(gpu_words, out, slot.binding);
+                                job.runtime_sampler();
+                                job
+                            }
                             (ResKind::Image, false) => Job::image(gpu_words, out, slot.binding),
                             _ => Job::sampler(gpu_words, out, slot.binding),
                         });
@@ -5894,6 +7189,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             match res.kind {
                 ResKind::Buffer | ResKind::Global => {
                     let mut vsharp = None;
+                    let mut label_prefix = None;
                     let (base, size, stride, limit) = if res.kind == ResKind::Buffer {
                         // (FORMAT 0 is an unbound resource for the vector accesses: `Vsharp::decode_bound`.)
                         let v = if res.scalar { Vsharp::decode(&w) } else { Vsharp::decode_bound(&w) };
@@ -5903,7 +7199,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             "the buffer form of the selected translation and its stored resource spec",
                             adopt_buffer_spec, || compute_decision!(trace, epoch0, BUFFER_SPEC, buffer_spec_matches(res.formatted, &v, slot.spec)));
                         if !spec_matches {
-                            return Err(Why::at(refusal::SPEC_DIFFERS, v.base));
+                            return Err(differs(v.base, "buffer", buffer_spec_of_form(res.formatted), None));
                         }
                         let size = if let Some((at, scope)) = trace.seal_scope() {
                             let mut evaluation = scope.compute_evaluation(at, epoch0, dispatch_seal::VSHARP_RANGE);
@@ -5925,6 +7221,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     } else {
                         let table_bytes = compute_decision!(trace, epoch0, RESOURCE_BACKING, require_resource_backing_with(|| table_backings.bytes_with(i, watch))).map_err(Why::new)?;
                         let (base, bytes) = bindings.global_range(&guest, res, &user, code_base, table_bytes)?;
+                        label_prefix = label_prefix_global(res, table_bytes.is_some(), bytes.is_some());
                         (base, bytes, 0, u32::MAX)
                     };
                     // A pointer (or a V# that checks no offset) whose extent no proof gives, read by address in a stage translated with the
@@ -5962,6 +7259,34 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         self.place_sealed_with::<WHAT_IF>(cx.io.arena, range, true, pointer, (), window, watch)
                     } else {
                         self.place_sealed_with::<WHAT_IF>(cx.io.arena, range, !addressed, pointer, (), (), watch)
+                    };
+                    // A binding's unused tail is not proof of a shader access. Only
+                    // a live, read-only, address-based global with the per-lane
+                    // GLOBAL_OUT_OF_EXTENT ring may stop at a pending label, whether
+                    // the binding declared its length or only its mapping bounds it
+                    // (`ptrext`). Keep proven, folded-table and writable extents
+                    // exact. A second placement checks the entire prefix, including
+                    // other labels.
+                    let placed = match placed {
+                        Err(ref why) if label_prefix.is_some() && addressed && bindless && cx.ring != 0
+                            && why.hole == super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT =>
+                        {
+                            if let Some(prefix) = cx.io.arena.before_dispatch_label(range).filter(|&n| n > 0 && n < len) {
+                                let retry = GuestRange { base, len: prefix };
+                                let pointer = WHAT_IF.then_some((&mut *trace, i as u64, true, Some(epoch0)));
+                                let placed = self.place_sealed_with::<WHAT_IF>(cx.io.arena, retry, false, pointer, (), (), watch);
+                                if placed.is_ok() {
+                                    static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                    if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                                        crate::info!("NFRAME LIVE declared_global_prefix queue={} seq={} program={program:016x} resource={i} base={base:#x} declared={len:#x} bound={prefix:#x} extent={}", at.queue, at.seq, label_prefix.unwrap_or("-"));
+                                    }
+                                }
+                                placed
+                            } else {
+                                placed
+                            }
+                        }
+                        _ => placed,
                     };
                     let placed = match placed {
                         Ok(placed) => placed,
@@ -6029,6 +7354,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             Some(b) => (self.gpu.address_of(b.buffer).map_err(Why::new)?.checked_add(b.offset).ok_or_else(|| Why::at("buffer_device_address_overflow", base))?, placed.range.len),
                             None => (zero_page, 0),
                         };
+                        if let Some(pair) = pair_trace.as_deref_mut() {
+                            if res.kind == ResKind::Global {
+                                pair.global_range(i, va, len, res.proven_extent);
+                            }
+                        }
                         block[ai] = va as u32;
                         block[ai + 1] = (va >> 32) as u32;
                         block[ai + 2] = len as u32;
@@ -6051,10 +7381,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         (_, _, false) => None,
                         (Err(n), _, true) => return Err(Why::at(n, base)),
                         (Ok(f), Some(v), true) if f.has_form(i, rdna::translate::fmtplan::Form::Texel) => {
-                            let (class, _) = f.texel_of(i).ok_or(Why::at(refusal::SPEC_DIFFERS, base))?;
+                            let (class, _) = f.texel_of(i).ok_or_else(|| differs(base, "missing_texel", buffer_spec_of_form(res.formatted), None))?;
                             // (Storage when the code stores through the resource: the translator's rule, `fmtplan::FormatPlan::texel_of`; every row
                             // of the resource is of that kind, which the row of the view's class is checked against below.)
-                            let (_, storage) = f.texel_of(i).ok_or(Why::at(refusal::SPEC_DIFFERS, base))?;
+                            let (_, storage) = f.texel_of(i).ok_or_else(|| differs(base, "missing_texel", buffer_spec_of_form(res.formatted), None))?;
                             // (An empty range has no buffer: no view is made, the table's null slot is bound, `texel_view`.)
                             let buf_offset = placed.buf.map_or(0, |b| b.offset);
                             let mine: Vec<_> = f.texels.iter().filter(|t| t.res == i).collect();
@@ -6142,7 +7472,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
                 ResKind::Image => {
                     // An unbound T# (FORMAT INVALID or in no AMD table) is bound as its zero stand-in image (covdesc2t2 R3, R4).
-                    let w = super::stagedecode::bound_image_words(w, analysed.mimg.get(&i), res.written, res.read);
+                    let raw = w;
+                    let w = super::stagedecode::bound_image_words(raw, analysed.mimg.get(&i), res.written, res.read);
                     let t = Tsharp::decode(&w);
                     let lod_form = analysed.lod_forms.get(i).copied().unwrap_or_default();
                     let info = super::lodfeed::compute_image_info(&t, &lod_form, &lod, &mut |why| self.gpu.lod_note(why, lod_at));
@@ -6152,18 +7483,60 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     // The store builds its image specs by this rule (`image_spec`): the T#'s own type and format.
                     let want = image_spec(&t).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))?;
                     let mut uses = analysed.image_uses.get(i).copied().unwrap_or_default();
-                    match plain_image_fit(slot.spec, want, analysed.mimg.get(&i)) {
+                    let mut image_binding = slot.binding;
+                    let mut runtime_word = None;
+                    let fit = if slot.spec == RUNTIME_IMAGE {
+                        let dimension = runtime_dimension(&raw, &t, want);
+                        if let Some(pair) = pair_trace.as_deref_mut() {
+                            pair.image_decision(i, t.base, want, dimension);
+                        }
+                        let dim = dimension
+                            .filter(|_| pair_trace::decision(pair_trace, "image_register_proof",
+                                    res.dwords.iter().all(|p| survey::prov_registers_proved(p, regs)))
+                                && pair_trace::decision(pair_trace, "sgpr_selector_proof",
+                                    selector_matches(plan, &res.dwords[3], raw[3], &block, &jobs)))
+                            .ok_or_else(|| differs(t.base, "image", want, Some(w)))?;
+                        image_binding = sampled_array(dim);
+                        let word = u8::from(dim == ImageDim::D2);
+                        runtime_word = Some(word);
+                        if let Some(pair) = pair_trace.as_deref_mut() {
+                            pair.image_selected(i, image_binding, dim, word);
+                        }
+                        PlainFit::Fits
+                    } else {
+                        let fit = plain_image_fit(slot.spec, want, analysed.mimg.get(&i));
+                        if let Some(pair) = pair_trace.as_deref_mut() {
+                            pair.plain_fit(i, want, fit);
+                        }
+                        fit
+                    };
+                    match fit {
                         PlainFit::Fits => {}
                         PlainFit::ArrayOf2D if slot.mips => return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base)),
                         PlainFit::ArrayOf2D => uses.array_form = true,
                         PlainFit::Unguarded => return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base)),
-                        PlainFit::No => return Err(Why::at(refusal::SPEC_DIFFERS, t.base)),
+                        PlainFit::No => {
+                            if self.live && !ALL_WHY && !WHAT_IF && !run_all && cx.unrun.is_live() && !cx.unrun.tainted_now() {
+                                shape_probe::observe(at, &id, &prog, regs, plan, slot, &guest, &user, w, want);
+                            }
+                            return Err(differs(t.base, "image", want, Some(w)));
+                        }
                     }
                     // A program of no one class for this image (`NumClass::Any`) reads the class of the bound T# from the resource's info block
                     // (`tr::IMAGE_CLASS_INFO`, as a draw writes it, `draw::put_image_class`): one dword per such image.
-                    if matches!(slot.spec, ResSpec::Image { class: NumClass::Any, .. }) && analysed.class_agnostic.binary_search(&i).is_ok() {
-                        if let ResSpec::Image { class, .. } = want {
-                            block[ri + tr::RES_INFO_DWORDS as usize * i + tr::IMAGE_CLASS_INFO as usize] = class.code();
+                    if let ResSpec::Image { dim, class: NumClass::Any, .. } = slot.spec
+                        && analysed.class_agnostic.binary_search(&i).is_ok()
+                        && let ResSpec::Image { class, .. } = want
+                    {
+                        block[ri + tr::RES_INFO_DWORDS as usize * i + tr::IMAGE_CLASS_INFO as usize] = class.code();
+                        // Bindless translations declare a separate array for each class. Use the stored dimension
+                        // (a 2D view may be promoted to an array) and exactly the row for the class sent above.
+                        if bindless {
+                            let dim = tr::bindless_dim(dim);
+                            image_binding = if res.written { tr::bindless_storage_binding(dim, class) } else { tr::bindless_sampled_binding(dim, class) };
+                            if image_binding != slot.binding && !slots.res.contains(&ResSlot { binding: image_binding, ..*slot }) {
+                                return Err(Why::new(super::bindless::BINDING_DIFFERS));
+                            }
                         }
                     }
                     uses.reach = dispatch_reach(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });
@@ -6191,9 +7564,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             if levels.contains(&(level - t.base_level)) && !super::images::is_null_stand_in(t.base) {
                                 overwrite::arm_with(&mut *cx.images, res, analysed.stores.get(i), &wk, level - t.base_level, &ovw, i, Some(&mut *trace));
                             }
-                            surfaces.push(take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &wk, true, false, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?);
+                            surfaces.push(take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &wk, true, false, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?);
                         }
-                        bound.push(Bound::Mips { res: i, binding: slot.binding, surfaces, levels, words: w });
+                        bound.push(Bound::Mips { res: i, binding: image_binding, surfaces, levels, words: w });
                     } else {
                         if res.read {
                             // (Replay test tool: the fields behind the levels this read asks; nothing is built unless the dump is on.)
@@ -6219,8 +7592,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         if !super::images::is_null_stand_in(t.base) {
                             overwrite::arm_with(&mut *cx.images, res, analysed.stores.get(i), &w, 0, &ovw, i, Some(&mut *trace));
                         }
-                        let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &w, res.written, res.read, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?;
-                        bound.push(Bound::Image { res: i, binding: slot.binding, surface, written: res.written, words: w });
+                        if let Some(pair) = pair_trace.as_deref_mut() {
+                            pair.resource(i, "image_surface");
+                        }
+                        let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, res.written, res.read, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?;
+                        if runtime_word.is_some() && !pair_trace::decision(pair_trace, "non_null_view",
+                            !surface.is_null() && surface.view != vk::ImageView::null())
+                        {
+                            return Err(Why::new(super::bindless::BINDING_DIFFERS));
+                        }
+                        bound.push(Bound::Image { res: i, binding: image_binding, surface, written: res.written, words: w, runtime_word });
                     }
                 }
                 ResKind::Sampler => {
@@ -6345,6 +7726,51 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
             }
         }
+        // The late publication covers the whole scalar batch only. Never
+        // launch its writer with an additional unconfirmed resolver job.
+        if late_writer && (!jobs.is_empty() || device_ranged || cx.unrun.tainted_now()) {
+            return Err(Why::new(refusal::SPEC_DIFFERS));
+        }
+        if !device_images.is_empty() || !device_samplers.is_empty() {
+            for &(img, smp) in plan.inst_res.values() {
+                let Some(smp) = smp else { continue };
+                if device_samplers.contains(&smp) {
+                    if !device_images.contains(&img) { return Err(Why::new(refusal::SPEC_DIFFERS)); }
+                } else if device_images.contains(&img) && !bound.iter().any(|b| matches!(b,
+                    Bound::Sampler { res, words, compare: false, .. } if *res == smp && independent_sampler(*words)))
+                {
+                    return Err(Why::new(refusal::SPEC_DIFFERS));
+                }
+            }
+        }
+        if lod.translated {
+            // All CPU image descriptors are now bound. A device-resolved image
+            // has no Bound row, so its sampler retains the original refusal.
+            let mut previous = None;
+            for sampler in gpu_pair_jobs.iter().map(|&(_, sampler, _, _)| sampler)
+                .chain(gpu_bind_jobs.iter().map(|&(_, sampler)| sampler))
+            {
+                // Pair jobs are grouped by sampler; bind rows are disjoint.
+                if previous.replace(sampler) == Some(sampler) {
+                    continue;
+                }
+                let form = analysed.lod_forms.get(sampler).copied().unwrap_or_default();
+                if !form.chain {
+                    continue;
+                }
+                let images = plan.inst_res.values().filter_map(|&(img, smp)| (smp == Some(sampler)).then_some(img));
+                if run_all || super::lodfeed::gpu_sampler_needs_lod(images, |img| {
+                    bound.iter().any(|b| match b {
+                        Bound::Image { res, words, .. } if *res == img => super::images::lod_counter(words).is_none(),
+                        Bound::Table { res, entries, len, .. } if *res == img => entries.len() == *len as usize
+                            && entries.iter().all(|(_, words, _)| super::images::lod_counter(words).is_none()),
+                        _ => false,
+                    })
+                }) {
+                    super::lodfeed::compute_gpu_resolved(true, &form, &lod, &mut |why| self.gpu.lod_note(why, lod_at));
+                }
+            }
+        }
         if map_bound > 0 {
             cx.images.note_arena_runs(map_bound);
         }
@@ -6356,6 +7782,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // (`rdna::translate::sampler_pairs`). One S# resource with one image resource has its bind row's sampler made with that image's
         // mapping; a pair's row holds the sampler of its own image (an image table: of each entry's T#). A use whose T# the device
         // reads is a mapping nothing here can choose: the named refusal when the S# border is opaque black.
+        if let Some(pair) = pair_trace.as_deref_mut() {
+            pair.phase("sampler_views");
+        }
         let mut pair_samplers: Vec<(u32, vk::Sampler, Key)> = Vec::new();
         let mut pair_fills: Vec<(usize, usize)> = Vec::new();
         {
@@ -6388,6 +7817,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             // S# whose border colour is opaque black). A pair row of an image table takes one job for each entry (an entry with no T# none);
             // an image, or a table, whose T# the device reads has no mapping to give.
             for (ji, _res, img, pk) in gpu_pair_jobs.iter().copied() {
+                if device_samplers.contains(&_res) {
+                    jobs[ji].runtime_sampler();
+                    continue;
+                }
                 let (words, binding, row) = (jobs[ji].words.clone(), jobs[ji].expect, jobs[ji].out as usize);
                 if plan.resources.get(img).is_some_and(|r| r.kind == ResKind::ImageTable) {
                     let Some(entries) = bound.iter().find_map(|b| match b {
@@ -6418,6 +7851,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
             }
             for (ji, res) in gpu_bind_jobs.iter().copied() {
+                if device_samplers.contains(&res) { continue; }
                 let imgs: Vec<usize> = plan.inst_res.values().filter(|(_, smp)| *smp == Some(res)).map(|(img, _)| *img).collect();
                 let t = super::resolve::sampler_view(imgs, |img| image_t(&bound, img)).map_err(|n| Why::at(n, at.packet))?;
                 if t.as_ref().is_some_and(super::images::has_n_bc_1) {
@@ -6485,7 +7919,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         if !floors.contains(&f) {
                             floors.push(f);
                         }
-                        let m = unresolved(t)?;
+                        let m = if device_images.contains(&img) { None } else { unresolved(t)? };
                         if !maps.contains(&m) {
                             maps.push(m);
                         }
@@ -6575,15 +8009,31 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                     } else {
                         let t = image_t(&bound, img);
-                        let key = (unresolved(t)?, perf_of(t.as_ref()), floor_of(t.as_ref()));
+                        let map = if device_images.contains(&img) { None } else { unresolved(t)? };
+                        let key = (map, perf_of(t.as_ref()), floor_of(t.as_ref()));
                         let s = sampler_for(&mut *cx.images, key, &mut pair_samplers)?;
                         pair_fills.push((row, s));
                     }
                 }
             }
         }
+        let snapshots = if !analysed.compare_pairs.is_empty() && !run_all && unrun_read.is_none() {
+            compare::prepare_snapshots(&analysed.compare_pairs, &slots, &mut bound, &mut *cx.images, &mut cx.io,
+                cx.unrun.is_live().then_some((at, program, pair_trace.as_deref_mut())))?
+        } else { Vec::new() };
         // The views a depth-comparing sample reads (`compare.rs`): the draw lane's checks, per dispatch a few compares for each pair.
-        compute_decision!(trace, epoch0, SAMPLER_VIEW, prove_sampler_view(&analysed.compare_pairs, &slots, &bound, &mut *cx.images))?;
+        compute_decision!(trace, epoch0, SAMPLER_VIEW, prove_sampler_view(&analysed.compare_pairs, &slots, &bound, &mut *cx.images))
+            .map_err(|why| {
+                if why.verdict == super::draw::refusal::COMPARE_ON_COLOR_FORMAT && cx.unrun.is_live() {
+                    compare::probe_color(&why, at, program, &analysed.compare_pairs, &slots, &bound, &mut *cx.images, run_all, unrun_read);
+                    // The pending writer barred snapshot recording. Keep the writer edge
+                    // when that dispatch still carries the original color binding.
+                    if !run_all && let Some((name, addr, level, span)) = unrun_read {
+                        return Why { detail: level, span, ..Why::at(name, addr) };
+                    }
+                }
+                why
+            })?;
         // A default build binds no watchdog: a program whose translation has one is refused by name.
         #[cfg(not(feature = "loop-watchdog"))]
         if slots.watchdog.is_some() {
@@ -6596,6 +8046,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // The fixed layout has no descriptor for the SGPR block either (its device address is a push constant).
         if usize::from(!bindless) + pushed + usize::from(slots.watchdog.is_some()) != slots.bindings as usize {
             return Err(Why::at(refusal::BINDING_UNFILLED, at.packet));
+        }
+        if let Some(pair) = pair_trace.as_deref_mut() {
+            pair.phase("writer_proof");
         }
         let empty_table_substitute = WHAT_IF && !empty_tables.is_empty();
         if run_all {
@@ -6629,9 +8082,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 cx.unrun.taint_note(refusal::UNRUN_WRITER_READ, at.packet, &roots);
             }
         } else {
-            if cx.unrun.unknown() > 0 {
+            let unknown_count = cx.unrun.refusal_count(false);
+            if unknown_count > 0 {
                 // A command whose writes are not known precedes this one: nothing it reads is proven.
-                return Err(Why { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Why::new(refusal::UNRUN_WRITER_READ) });
+                return Err(Why { detail: Some(unknown_count), ..Why::new(refusal::UNRUN_WRITER_READ) });
             }
             if let Some((name, addr, level, span)) = unrun_read {
                 return Err(Why { detail: level, span, ..Why::at(name, addr) });
@@ -6651,6 +8105,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             swaps.dedup();
             super::guest::swap_pages(cx.io.arena, cx.io.rec, sub, &swaps).map_err(Why::new)?;
         }
+        // Snapshot before buffer_use reserves any range. Only a successful launch can certify it.
+        let fill_start = if self.live && !run_all && !WHAT_IF && !ALL_WHY && !d.predicated && whole_groups
+            && analysed.fill.is_ok() && analysed.unbounded_store.is_none() && !device_ranged
+        {
+            cx.io.rec.fill_start()
+        } else {
+            None
+        };
         // Every use is declared before the first command of the dispatch; an image bound twice is declared once,
         // as a write if any of its bindings writes.
         let mut images: Vec<(Surface, bool)> = Vec::new();
@@ -6687,6 +8149,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 Bound::Sampler { .. } => {}
             }
         }
+        if let Some(pair) = pair_trace.as_deref_mut() {
+            pair.phase("descriptor_slots");
+        }
         // A bindless program: the index of each view and sampler goes in the SGPR block's bind block (and each table entry's in
         // its table block); no descriptor of the program's own set is written for them. A view already in the table is no
         // descriptor write at all. A resource that cannot have its slot refuses the dispatch by the table's name; an entry of
@@ -6707,22 +8172,44 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             }
             let write_of = |image: vk::Image| images.iter().any(|(s, w)| s.image == image && *w);
             let sampled = |gpu: &mut dyn CsGpu, surface: &Surface, binding: u32, words: &[u32; 8], srgb: bool, unorm: bool| {
-                let (layout, purpose) = if write_of(surface.image) { (LAYOUT_WRITE, Purpose::Sampled) } else { (LAYOUT_READ, Purpose::SampledReadOnly) };
+                let (layout, purpose) = sampled_descriptor_layout(surface, write_of(surface.image));
                 // The sRGB view of a force-degamma use and the UNORM view of a skip-degamma use are views of their own, so keys of their own.
-                gpu.slot_sampled(surface.view, layout, binding, Key::tsharp(words, if unorm { purpose.unorm_of() } else if srgb { purpose.srgb_of() } else { purpose }))
+                if !snapshots.is_empty() && snapshots.contains(&surface.view) {
+                    return (gpu.slot_snapshot(surface.view, LAYOUT_DEPTH_READ, binding), Some(LAYOUT_DEPTH_READ));
+                }
+                (gpu.slot_sampled(surface.view, layout, binding, Key::tsharp(words, if unorm { purpose.unorm_of() } else if srgb { purpose.srgb_of() } else { purpose })), Some(layout))
             };
             for b in &bound {
                 match b {
-                    Bound::Image { res, binding, surface, written, words } => {
+                    Bound::Image { res, binding, surface, written, words, runtime_word } => {
+                        if let Some(pair) = pair_trace.as_deref_mut() {
+                            pair.resource(*res, "image_slot");
+                        }
                         // A NULL stand-in is element 0 of the array, the table's null descriptor (reads 0, stores and atomics are discarded; covdesc2t4).
-                        let slot = if surface.is_null() { Ok(super::bindless::Slot { binding: *binding, index: 0 }) }
-                            else if *written { self.gpu.slot_storage(surface.view, *binding, Key::tsharp(words, Purpose::Storage)) } else { sampled(&mut *self.gpu, surface, *binding, words, srgb_res[*res], unorm_res[*res]) }.map_err(Why::new)?;
-                        if slot.binding != *binding {
+                        let (slot, layout) = if surface.is_null() {
+                            (Ok(super::bindless::Slot { binding: *binding, index: 0 }), None)
+                        } else if *written {
+                            (self.gpu.slot_storage(surface.view, *binding, Key::tsharp(words, Purpose::Storage)), Some(LAYOUT_WRITE))
+                        } else {
+                            sampled(&mut *self.gpu, surface, *binding, words, srgb_res[*res], unorm_res[*res])
+                        };
+                        let slot = slot.map_err(Why::new)?;
+                        if slot.binding != *binding || (runtime_word.is_some() && slot.index == 0) {
                             return Err(Why::new(super::bindless::BINDING_DIFFERS));
                         }
-                        block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
+                        let offset = usize::from(runtime_word.unwrap_or(0));
+                        let row = bind_at + tr::BIND_INFO_DWORDS as usize * res;
+                        block[row + offset] = slot.index;
+                        if let Some(pair) = pair_trace.as_deref_mut() {
+                            pair.image_index(*res, surface, slot.binding, *runtime_word, row,
+                                &block[row..row + tr::BIND_INFO_DWORDS as usize]);
+                            pair.compare_image_binding(*res, surface, slot.binding, layout, Some((row + offset, slot.index)));
+                        }
                     }
                     Bound::Sampler { res, binding, sampler, words, border, compare, perf_mod, table, lod_floor } => {
+                        if let Some(pair) = pair_trace.as_deref_mut() {
+                            pair.resource(*res, "sampler_slot");
+                        }
                         let slot = self.gpu.slot_sampler(*sampler, Key::ssharp_full(words, *compare, *border, *perf_mod, *table, *lod_floor)).map_err(Why::new)?;
                         if slot.binding != *binding {
                             return Err(Why::new(super::bindless::BINDING_DIFFERS));
@@ -6736,7 +8223,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         let known: Vec<super::bindless::TableEntry> = entries
                             .iter()
                             .map(|(k, words, surface)| {
-                                let (layout, purpose) = if write_of(surface.image) { (LAYOUT_WRITE, Purpose::Sampled) } else { (LAYOUT_READ, Purpose::SampledReadOnly) };
+                                let (layout, purpose) = sampled_descriptor_layout(surface, write_of(surface.image));
                                 super::bindless::TableEntry { index: *k, words: *words, view: surface.view, layout, purpose: if unorm_res[*res] { purpose.unorm_of() } else if srgb_res[*res] { purpose.srgb_of() } else { purpose }, base: surface.base }
                             })
                             .collect();
@@ -6797,6 +8284,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     Bound::Buffer { .. } => {}
                 }
             }
+            if let Some(pair) = pair_trace.as_deref_mut() {
+                pair.sampler_slots(plan, &pairs, &block, &bound, &pair_fills, &pair_samplers);
+            }
+        }
+        if let Some(pair) = pair_trace.as_deref_mut() {
+            pair.phase("record_preparation");
         }
         // An image whose descriptor a shader wrote is reached with no use declared: the images written before are made visible and the
         // images a descriptor can name are put in the layout it names (`Recorder::sync_unbounded_images`), before this command's own
@@ -6850,6 +8343,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     job: jobs.len(), range, limits: job.limits, local: thread_dims.then_some(local), writers,
                 });
             }
+            if let Some(pair) = pair_trace.as_deref_mut() {
+                pair.compare_indirect_arguments(a, &job);
+            }
             jobs.push(Job::args(job, (rb, ro)));
             launch_args = Some((rb, ro));
         }
@@ -6867,6 +8363,32 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             Some(cx.io.arena.device_runs().ok_or(Why::at(super::resolve::refusal::NO_RING, jobs[0].first_addr()))?)
         };
         let mut cb = cx.io.rec.cmd();
+        // One explicit storage output, no competing storage bindings or unknown writes.
+        // Only the successful direct launch and its own whole-cell rectangle can publish it.
+        if self.live && !run_all && !WHAT_IF && !ALL_WHY {
+            let gate = [
+                ("predicated", !d.predicated), ("partial_groups", whole_groups), ("indirect", launch_args.is_none()),
+                ("start", start == [0; 3]), ("tail", regs.tail.counts == [0; 3]), ("empty_axis", !groups.contains(&0)),
+                ("device_ranged", !device_ranged), ("unbounded_store", analysed.unbounded_store.is_none()), ("jobs", jobs.is_empty()),
+            ];
+            let mut outputs = bound.iter().filter(|b| matches!(b, Bound::Image { written: true, .. }
+                | Bound::Mips { .. } | Bound::Buffer { written: true, .. }));
+            let (first, more) = (outputs.next(), outputs.count());
+            let exit = gate.iter().find(|g| !g.1).map(|g| g.0).or((more != 0).then_some("outputs"));
+            if let (None, Some(Bound::Image { surface, words, .. })) = (exit, first) && !surface.is_null() {
+                cx.images.reserve_dispatch_cell(&mut cx.io, cb, *surface, super::images::texture_layers(words));
+            } else if let Some(exit) = exit {
+                // An array output left unreserved misses every layer's receipt downstream: name the gate.
+                for b in &bound {
+                    let Bound::Image { written: true, surface, words, .. } = b else { continue };
+                    let layers = super::images::texture_layers(words);
+                    if !surface.is_null() && super::live::array_reserve_trace(layers.1) {
+                        crate::info!("NFRAME LIVE cell_reserve exit={exit} cmd={} image={:#x} layers={layers:?} outputs={}",
+                            cmd_name(at.cmd()), surface.base, usize::from(first.is_some()) + more);
+                    }
+                }
+            }
+        }
         if ALL_WHY {
             evidence.as_deref_mut().expect("run-all evidence").evaluated("dispatch_recording:command_buffer");
         }
@@ -6908,6 +8430,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             None if start != [0, 0, 0] => Launch::Base { start, count },
             None => Launch::Direct(groups),
         };
+        if let Some(pair) = pair_trace.as_deref_mut() {
+            pair.launch(launch);
+        }
         let (mut probe_ticket, probe_shader, shader_gap, resolver_output_gap) = if WHAT_IF && run_all
             && (indirect_probe.is_some() || has_table || !device_probe_requests.is_empty()) && let Some(scope) = trace.scope()
         {
@@ -7063,12 +8588,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 // Their indices are in the SGPR block.
                 Bound::Image { .. } | Bound::Sampler { .. } | Bound::Table { .. } if bindless => continue,
                 Bound::Table { .. } => continue,
-                Bound::Image { binding, surface, written, .. } => {
+                Bound::Image { res, binding, surface, written, .. } => {
                     let write = images.iter().any(|(s, w)| s.image == surface.image && *w);
                     if *written {
                         Desc::StorageImage { binding: *binding, view: surface.view }
                     } else {
-                        Desc::Sampled { binding: *binding, view: surface.view, layout: if write { LAYOUT_WRITE } else if surface.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) { LAYOUT_DEPTH_READ } else { LAYOUT_READ } }
+                        let (layout, _) = sampled_descriptor_layout(surface, write);
+                        if let Some(pair) = pair_trace.as_deref_mut() {
+                            pair.compare_image_binding(*res, surface, *binding, Some(layout), None);
+                        }
+                        Desc::Sampled { binding: *binding, view: surface.view, layout }
                     }
                 }
                 // Their indices are in the SGPR block's mip block.
@@ -7081,7 +8610,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     }
                     Desc::StorageMips { binding: *binding, views }
                 }
-                Bound::Sampler { binding, sampler, .. } => Desc::Sampler { binding: *binding, sampler: *sampler },
+                Bound::Sampler { res, binding, sampler, compare, .. } => {
+                    if *compare && let Some(pair) = pair_trace.as_deref_mut() {
+                        pair.compare_sampler_descriptor(*res, *binding, *sampler);
+                    }
+                    Desc::Sampler { binding: *binding, sampler: *sampler }
+                }
             });
         }
         #[cfg(feature = "loop-watchdog")]
@@ -7106,6 +8640,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         } else {
             prog.object
         };
+        if let Some(pair) = pair_trace.as_deref_mut() {
+            pair.phase("record_launch");
+            pair.compare_recording(cb, cx.io.rec.recording());
+        }
         let recorded = if let Some((at, scope)) = trace.seal_scope() {
             let mut evaluation = scope.compute_device_evaluation(at, epoch0, dispatch_seal::RECORD_LAUNCH);
             dispatch_seal::record_dispatch_launch(&mut evaluation, &mut *self.gpu, cb, &object, &descs, launch)
@@ -7124,6 +8662,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             }
         }
         recorded.map_err(Why::new)?;
+        if let Some(pair) = pair_trace.as_deref_mut() {
+            pair.recorded();
+        }
+        if C::ENABLED && !ALL_WHY && !WHAT_IF && let Some(selected) = key_use {
+            selected.recorded = true;
+        }
         if WHAT_IF && let Some(scope) = trace.scope() {
             if let Some(selected) = scope.translation_compute.take() {
                 let substitute = selected.substitute.or_else(|| cx.unrun.tainted_now().then_some("compute_resource_substitute"));
@@ -7206,18 +8750,57 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
             }
         }
+        // Only the recorded launch can publish a full volume. Never use a
+        // rectangle as evidence for Z, or assume a pending load is zero.
+        let whole_volume = analysed.volume.as_ref().is_some_and(|proof| {
+            clean && !run_all && !WHAT_IF && !ALL_WHY && !d.predicated && jobs.is_empty()
+                && d.indirect.is_none() && regs.tail.counts == [0; 3] && analysed.unbounded_store.is_none()
+                && [REG_PGM_LO, REG_PGM_LO + 1, REG_RSRC1, REG_RSRC2, REG_NUM_THREAD_X,
+                    REG_NUM_THREAD_X + 1, REG_NUM_THREAD_X + 2].into_iter().all(|r| regs.proven(Space::Sh, r))
+                && (d.initiator & INITIATOR_FORCE_START_AT_000 != 0
+                    || (0..3).all(|axis| regs.proven(Space::Sh, REG_START_X + axis)))
+                && (0..user_sgprs).all(|k| regs.proven(Space::Sh, REG_USER_DATA + k))
+                && proof.covers(launch, local, whole_groups, &block, &bound, plan)
+        });
+        let group_rectangles = !analysed.group_stores.is_empty() && direct && clean && !run_all
+            && regs.tail.counts == [0; 3]
+            && (d.initiator & INITIATOR_FORCE_START_AT_000 != 0
+                || (0..3).all(|axis| regs.proven(Space::Sh, REG_START_X + axis)));
         for b in &bound {
             if let Bound::Image { res, written: true, words, surface, .. } = b && !surface.is_null() {
-                let (level, layers) = (super::images::view_base_level(&Tsharp::decode(words)), super::images::texture_layers(words));
+                let t = Tsharp::decode(words);
+                let (level, layers) = (super::images::view_base_level(&t), super::images::texture_layers(words));
                 // The level and layers are recorded as touched; the texels the stores are proven to overwrite (`storeproof.rs`,
                 // for a direct launch of whole groups) are the ones the write proves.
-                cx.images.mark_written_cover(surface.base, level, level, layers, super::images::Must::Nothing);
-                if direct && clean {
-                    if let Some(Ok(shapes)) = analysed.stores.get(*res) {
-                        // A plain storage view is the T#'s base level: a store at a mip level of it is not through this view.
-                        for (layer, _, rect) in super::storeproof::dispatch_rects(shapes, &user, groups, local, whole_groups, layers).into_iter().filter(|r| r.1 == 0) {
-                            cx.images.mark_written_cover(surface.base, level, level, (layer, 1), super::images::Must::Rect { rect, extent: (0, 0) });
+                let rects = if direct && clean {
+                    analysed.stores.get(*res).and_then(|s| s.as_ref().ok())
+                        .map(|shapes| super::storeproof::dispatch_rects(shapes, &user, groups, local, whole_groups, layers))
+                        .unwrap_or_default()
+                } else { Vec::new() };
+                if whole_volume && level == 0 && layers == (0, 1) && t.ty == 10 {
+                    cx.images.mark_dispatch_volume(&mut cx.io, cb, *surface);
+                } else if self.live && direct && clean && !whole_volume && level == 0
+                    && !run_all && !WHAT_IF && !ALL_WHY && !d.predicated && !device_ranged
+                    && !(group_rectangles && layers.1 == 1 && t.ty == 9)
+                    && !rects.iter().any(|r| r.1 == 0)
+                {
+                    cx.images.mark_dispatch_update(&mut cx.io, cb, *surface, layers);
+                } else {
+                    let cover = if whole_volume { super::images::Must::Whole } else { super::images::Must::Nothing };
+                    cx.images.mark_written_cover(surface.base, level, level, layers, cover);
+                }
+                // T# TYPE 9 is a plain 2D view. Each group writes one whole texel of its base level.
+                if group_rectangles && layers.1 == 1 && t.ty == 9 {
+                    for &(_, shape) in analysed.group_stores.iter().filter(|(i, _)| i == res) {
+                        if let Some(rect) = shape.rect(groups, local, wave64, whole_groups) {
+                            cx.images.mark_dispatch_rect(&mut cx.io, cb, *surface, level, layers.0, layers, rect);
                         }
+                    }
+                }
+                if direct && clean {
+                    // A plain storage view is the base level. No mip write travels through it.
+                    for (layer, _, rect) in rects.into_iter().filter(|r| r.1 == 0) {
+                        cx.images.mark_dispatch_rect(&mut cx.io, cb, *surface, level, layer, layers, rect);
                     }
                     overwrite::done_with(&mut *cx.images, &plan.resources[*res], analysed.stores.get(*res), surface.base, level, words, 0, &ovw, *res, Some(&mut *trace));
                 }
@@ -7266,6 +8849,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             }
             _ => None,
         };
+        // The proof has one destination. Keep other writes and failed proofs on the ordinary path.
+        let destination = filled.as_ref().filter(|_| self.live).and_then(|f| f.as_ref().ok()).and_then(|f| {
+            let mut outputs = bound.iter().filter_map(|b| match b {
+                Bound::Buffer { placed, written: true, .. } if placed.range.len != 0 => Some(placed),
+                _ => None,
+            });
+            let p = outputs.next()?;
+            (outputs.next().is_none() && p.range.base == f.range.base && f.range.len != 0
+                && f.range.len <= p.range.len && p.range.base.checked_add(p.range.len).is_some()).then_some(p)
+        });
         for b in &bound {
             if let Bound::Buffer { placed, written: true, .. } = b {
                 if placed.range.len > 0 {
@@ -7276,7 +8869,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     }
                     // A fill proven earlier no longer holds where this dispatch wrote. The bytes a proven fill dispatch wrote are
                     // its range, not the whole of its descriptor's range: an earlier proven fill of the rest stands.
-                    cx.images.memory_written(bytes_written(placed.range, filled.as_ref().and_then(|f| f.as_ref().ok()).map(|f| f.range)));
+                    if destination.is_none() {
+                        cx.images.memory_written(bytes_written(placed.range, filled.as_ref().and_then(|f| f.as_ref().ok()).map(|f| f.range)));
+                    }
                 }
             }
         }
@@ -7336,16 +8931,33 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 Ok(f) => {
                     // A target that binds this memory as its DCC or HTILE may be cleared by the word (`metaclear.rs`); the
                     // word need not be one repeated byte for that (an HTILE clear word is not).
-                    cx.images.meta_filled(f.range, f.word);
                     let uniform = if let Some((at, scope)) = trace.seal_scope() {
                         let mut fill = scope.fixcompc_trace(Some(at));
                         super::fillproof::uniform_byte_with(f.word, &mut fill.entry(&super::fixcompc::UNIFORM_BYTE, || epoch0))
                     } else {
                         super::fillproof::uniform_byte(f.word)
                     };
-                    match uniform {
-                        Some(byte) => cx.images.memory_filled(&mut cx.io, f.range, byte),
-                        None => cx.images.note_fill(format!("fill {:#x}+{:#x} word {:#010x}: {}", f.range.base, f.range.len, f.word, super::images::name::FILL_VALUE_UNPROVEN)),
+                    if let Some(p) = destination {
+                        let receipt = fill_start.zip(p.buf).and_then(|(start, buf)| {
+                            if !matches!(launch, Launch::Direct(groups) if !groups.contains(&0)) || buf.len != p.range.len {
+                                return None;
+                            }
+                            let point = cx.io.rec.recorded_fill(start, cb, buf, f.range)?;
+                            Some(super::issue::seam::RecordedFill { at: *at, range: f.range, word: f.word, point })
+                        });
+                        if fill_start.is_some() && receipt.is_none() {
+                            // The launch was recorded, but the recorder could not isolate its
+                            // version. Invalidate older copies without granting clear contents.
+                            cx.images.memory_written(f.range);
+                        } else {
+                            cx.images.dispatch_fill(&mut cx.io, f.range, f.word, uniform, receipt);
+                        }
+                    } else if !self.live {
+                        cx.images.meta_filled(f.range, f.word);
+                        if let Some(byte) = uniform { cx.images.memory_filled(&mut cx.io, f.range, byte); }
+                    }
+                    if uniform.is_none() {
+                        cx.images.note_fill(format!("fill {:#x}+{:#x} word {:#010x}: {}", f.range.base, f.range.len, f.word, super::images::name::FILL_VALUE_UNPROVEN));
                     }
                 }
                 Err(why) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: {why}")),
@@ -7439,7 +9051,7 @@ fn writer_log_dispatch_bound_mips_null_views_and_launch_proofs() {
     let words = [0, 0, 0, (9 << 28) | (3 << 16) | (1 << 12), 0, 0, 0, 0];
     let bound = [
         buffer(0x1000, true, 1), buffer(0x1000, true, 1), buffer(0x2000, false, 1), buffer(0x2100, true, 0),
-        Bound::Image { res: 1, binding: 1, surface: same_image(7), written: false, words },
+        Bound::Image { res: 1, binding: 1, surface: same_image(7), written: false, words, runtime_word: None },
         Bound::Mips { res: 2, binding: 2, surfaces: vec![same_image(10), same_image(0), same_image(12)], levels: vec![0, 1, 2, 3], words },
     ];
     let at = |seq| WriterOwner { at: At { queue: 1, submit: 2, packet: 4 * seq, seq }, opcode: 0x15 };
@@ -7508,12 +9120,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         enum Store {
             Buffer(GuestRange),
-            Image([u32; 8]),
+            Image([u32; 8], bool),
             Unknown(&'static str),
             /// A store whose base is known and whose extent no proof gives (a pointer, an unchecked V#): fixlive5b bounds its reach by the game's own mapping.
             UnknownAt(&'static str, u64),
         }
+        // Capture the map before reading any descriptor word. No second read of a
+        // descriptor after another queue (or this command's first note) may change it.
+        let group_generation = cx.unrun.is_live().then(|| crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire));
         let mut stores: Vec<Store> = Vec::new();
+        let mut blocked_store = None;
         {
             let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: () };
             let bindings = super::ranges::RecordedBindings::new(plan);
@@ -7530,7 +9146,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         Err(e) if matches!(e.verdict, refusal::DESC_GPU_WRITTEN_LOAD | refusal::DESC_GPU_GLOBAL_POINTER) => {
                             Store::Unknown(refusal::DESC_GPU_WRITTEN_STORE)
                         }
-                        Err(e) => Store::Unknown(e.verdict),
+                        Err(e) => {
+                            if e.verdict == refusal::UNRUN_WRITER_READ {
+                                blocked_store = blocked_store.or(e.addr);
+                            }
+                            Store::Unknown(e.verdict)
+                        }
                     };
                     stores.push(store);
                     continue;
@@ -7541,6 +9162,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     match guest.prov(p, &user, addr) {
                         Ok(v) => w[k] = v,
                         Err(e) => {
+                            if e.verdict == refusal::UNRUN_WRITER_READ {
+                                blocked_store = blocked_store.or(e.addr);
+                            }
                             // The cause by its own name (the descriptor words the program names are not readable).
                             // A word the save does not prove is named by the save's own kind of hole.
                             // A store's descriptor word a shader of the frame wrote: the write goes where the device resolves, which the CPU cannot bound.
@@ -7571,23 +9195,62 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                     }
                     ResKind::Global => unreachable!("global stores use the resolved pointer range"),
-                    ResKind::Image => Store::Image(w),
+                    ResKind::Image => Store::Image(w, res.dwords.len() == w.len()),
                     ResKind::ImageTable => Store::Unknown("dispatch_store_image_table"),
                     ResKind::Sampler => continue,
                 });
             }
+        }
+        if let Some(addr) = blocked_store {
+            cx.unrun.blocked_store_word(addr);
         }
         // A flat, scratch, global-by-VGPR or GDS write has no descriptor in the plan: nothing bounds it.
         let mut unknown = super::issue::seam::Unknowns::default();
         if let Some(why) = analysed.unbounded_store {
             unknown.get_or_insert(why);
         }
+        // Only a single, completely resolved output can bound the skipped dispatch on its own.
+        let sole = stores.len() == 1 && analysed.unbounded_store.is_none();
+        // Count the original plan too: a dropped V#, implicit store, or missing
+        // descriptor must never turn the remaining images into a complete group.
+        let group = group_generation.filter(|_| (2..=4).contains(&stores.len())
+            && stores.iter().any(|s| matches!(s, Store::Image(..)))).map(|generation| {
+            let mut veto = analysed.unbounded_store.or_else(|| cx.unrun.storage_group_veto());
+            if program == 0 || !plan.errors.is_empty() || [REG_PGM_LO, REG_PGM_LO + 1, REG_RSRC1, REG_RSRC2,
+                REG_NUM_THREAD_X, REG_NUM_THREAD_X + 1, REG_NUM_THREAD_X + 2].into_iter().any(|r| !regs.proven(Space::Sh, r))
+            { veto.get_or_insert("program_or_registers"); }
+            let mask = (0..user_sgprs).fold(0u32, |mask, i| mask | ((regs.proven(Space::Sh, REG_USER_DATA + i) as u32) << i));
+            let written = plan.resources.iter().enumerate().filter(|(_, r)| r.written);
+            let complete = written.clone().count() == stores.len();
+            if !complete { veto.get_or_insert("omitted_store"); }
+            let outputs = written.take(4).enumerate().map(|(index, (slot, res))| {
+                if !complete { return (slot, None); }
+                let words = match &stores[index] {
+                    Store::Image(w, true) if res.kind == ResKind::Image && res.dwords.len() == 8 => {
+                        if !res.dwords.iter().all(|p| descriptor_user_proved(p, mask)) {
+                            veto.get_or_insert("unproven_descriptor_input");
+                        }
+                        Some(*w)
+                    }
+                    Store::Unknown(why) | Store::UnknownAt(why, _) => { veto.get_or_insert(*why); None }
+                    _ => { veto.get_or_insert("not_complete_image"); None }
+                };
+                (slot, words)
+            }).collect();
+            super::issue::seam::SkippedStorageGroup { generation, outputs, veto }
+        });
         for s in stores {
             match s {
                 Store::Buffer(r) => cx.unrun.note(r),
-                Store::Image(w) => {
+                Store::Image(w, complete) => {
                     let t = Tsharp::decode(&w);
-                    cx.images.refused_write_levels(t.base, super::images::view_range(&t).0, super::images::view_range(&t).1, super::images::texture_layers(&w));
+                    if sole && complete {
+                        cx.images.refused_storage_write(&t);
+                    } else if let Some(group) = &group {
+                        cx.images.refused_storage_group(&t, group);
+                    } else {
+                        cx.images.refused_write_levels(t.base, super::images::view_range(&t).0, super::images::view_range(&t).1, super::images::texture_layers(&w));
+                    }
                     cx.images.unrun_texture_write(&w);
                     cx.unrun.taint_image(t.base, super::issue::taint::ALL);
                     match super::images::texture_write_span(&*cx.images, &w) {
@@ -7621,7 +9284,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         let mut notes = Vec::new();
         cx.unrun.taint_begin();
-        let result = self.run_observation::<ALL_WHY, WHAT_IF>(at, d, program, regs, cx, &mut notes, evidence.as_deref_mut(), &mut trace, watch);
+        let mut key_use = None;
+        let mut pair_trace = if !ALL_WHY && !WHAT_IF {
+            self.live_pair_trace.filter(|_| !cx.unrun.run_all()).and_then(|config| config.explicit(at, program))
+        } else {
+            None
+        };
+        let result = self.run_observation::<ALL_WHY, WHAT_IF>(
+            at, d, program, regs, cx, &mut notes, evidence.as_deref_mut(), &mut trace, watch, &mut key_use, &mut pair_trace,
+        );
+        if let Some(pair) = pair_trace {
+            pair.report(at, d, program, &result);
+        }
+        if C::ENABLED && !ALL_WHY && !WHAT_IF && let (Some(selected), Some(trace_keys)) = (key_use, &self.replay_keys) {
+            trace_keys.report(at, program, selected, &result);
+        }
         if WHAT_IF {
             if let Some(scope) = trace.scope() && let Some(selected) = scope.translation_compute.take() {
                 let substitute = selected.substitute.or_else(|| cx.unrun.tainted_now().then_some("compute_resource_substitute"));
@@ -8048,7 +9725,7 @@ unsafe fn record_vulkan_launch(device: &ash::Device, cb: vk::CommandBuffer, layo
                 let mut current = 0u32;
                 for (base, n, word) in tail_split(start, count, partial) {
                     if word != current {
-                        device.cmd_push_constants(cb, layout, super::bindless::PUSH_RANGE[0].stage_flags, rc::PUSH_CS_PARTIAL, &word.to_le_bytes());
+                        device.cmd_push_constants(cb, layout, super::bindless::push_range()[0].stage_flags, rc::PUSH_CS_PARTIAL, &word.to_le_bytes());
                         current = word;
                     }
                     device.cmd_dispatch_base(cb, base[0], base[1], base[2], n[0], n[1], n[2]);
@@ -8056,7 +9733,7 @@ unsafe fn record_vulkan_launch(device: &ash::Device, cb: vk::CommandBuffer, layo
             }
             Launch::Indirect { buffer, offset, word } => {
                 if word != 0 {
-                    device.cmd_push_constants(cb, layout, super::bindless::PUSH_RANGE[0].stage_flags, rc::PUSH_CS_PARTIAL, &word.to_le_bytes());
+                    device.cmd_push_constants(cb, layout, super::bindless::push_range()[0].stage_flags, rc::PUSH_CS_PARTIAL, &word.to_le_bytes());
                 }
                 device.cmd_dispatch_indirect(cb, buffer, offset)
             }
@@ -8279,18 +9956,22 @@ impl CsGpu for VkGpu {
         bytes[24..32].copy_from_slice(&sgpr.to_le_bytes());
         bytes[40..48].copy_from_slice(&gate.to_le_bytes());
         // Every stage of the range (Vulkan, vkCmdPushConstants: stageFlags names all stages of each range the bytes meet).
-        unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, object.pipeline_layout, super::bindless::PUSH_RANGE[0].stage_flags, 0, &bytes) };
+        unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, object.pipeline_layout, super::bindless::push_range()[0].stage_flags, 0, &bytes) };
     }
 
     fn push_table_probe(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, address: u64) {
         unsafe {
             crate::gpu::vk::ctx().device.cmd_push_constants(cb, object.pipeline_layout,
-                super::bindless::PUSH_RANGE[0].stage_flags, 32, &address.to_le_bytes());
+                super::bindless::push_range()[0].stage_flags, 32, &address.to_le_bytes());
         }
     }
 
     fn slot_sampled(&mut self, view: vk::ImageView, layout: vk::ImageLayout, binding: u32, key: Key) -> Result<super::bindless::Slot, &'static str> {
         super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?.sampled(view, layout, binding, Some(key))
+    }
+
+    fn slot_snapshot(&mut self, view: vk::ImageView, layout: vk::ImageLayout, binding: u32) -> Result<super::bindless::Slot, &'static str> {
+        super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?.sampled(view, layout, binding, None)
     }
 
     fn slot_storage(&mut self, view: vk::ImageView, binding: u32, key: Key) -> Result<super::bindless::Slot, &'static str> {
@@ -8338,11 +10019,12 @@ impl CsGpu for VkGpu {
 /// image reads nothing).
 #[allow(clippy::too_many_arguments)]
 fn take_image(
-    images: &mut dyn super::issue::seam::ImageStore, io: &mut super::issue::seam::Io<'_>, unrun: &super::issue::seam::UnrunBook<'_>, w: &[u32; 8], written: bool, read: bool, uses: super::issue::seam::ImageUses, run_all: bool, grown: &mut u64,
+    images: &mut dyn super::issue::seam::ImageStore, io: &mut super::issue::seam::Io<'_>, unrun: &super::issue::seam::UnrunBook<'_>, index: usize, w: &[u32; 8], written: bool, read: bool, uses: super::issue::seam::ImageUses, run_all: bool, grown: &mut u64,
     bound: &[Bound], unrun_read: &mut Option<(&'static str, u64, Option<u32>, Option<super::issue::seam::Span>)>, taints: &mut Vec<(&'static str, u64, Vec<u64>)>, watch: impl Watch,
 ) -> Result<Surface, Why> {
     let t = Tsharp::decode(w);
     let surface = super::images::texture_used_watched(images, io, w, written, uses, watch)
+        .inspect_err(|&why| super::live::trace_dispatch_bind(why, index, w, uses, read, written))
         .map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
     // A NULL stand-in of an unbound resource names no image: it has no contents to prove, no growth, no writer and no reader (covdesc2t4).
     if surface.is_null() {
@@ -8353,6 +10035,7 @@ fn take_image(
     if images.grown() != *grown {
         *grown = images.grown();
         if bound.iter().any(|b| b.surfaces().iter().any(|s| s.base == surface.base)) {
+            super::live::trace_dispatch_bind(super::images::name::SURFACE_GROWN_IN_FETCH, index, w, uses, read, written);
             return Err(Why::named(refusal::IMAGE_UNRESOLVED, super::images::name::SURFACE_GROWN_IN_FETCH, t.base));
         }
     }
@@ -8452,5 +10135,6 @@ pub(super) mod compare;
 #[cfg(test)]
 mod compare_tests;
 pub(super) mod overwrite;
+mod volume;
 pub(super) mod survey;
 mod teardown;

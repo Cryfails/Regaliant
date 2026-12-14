@@ -20,6 +20,7 @@ use crate::gpu::native_frame::streamnote::{chunk_done_into, Cursor};
 use crate::gpu::native_frame::submit::MAX_QUEUES;
 
 mod map_events;
+mod stream_publish;
 
 const A: u64 = 0x10_0000;
 const B: u64 = 0x20_0000;
@@ -84,6 +85,8 @@ fn entry(base: u64, raw: u64) -> Entry {
         stencil_hole: false,
         stencil_fill: None,
         stencil_absorbed: false,
+        carried: Vec::new(),
+        stencil_served: None,
         stencil_tiled: false,
         stencil_sw_mode: 0,
         depth_layout: None,

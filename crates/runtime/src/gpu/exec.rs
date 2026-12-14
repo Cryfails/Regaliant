@@ -1140,6 +1140,9 @@ pub fn enabled() -> bool {
                 crate::info!("gpu: executing the GPU work on Vulkan");
                 super::reconv::check();
                 super::reconv::nan_check();
+                // (DS_LIVE_STORE_PREFETCH=1 with the live engine asked for: the store starts loading now on its own thread, not at the first
+                // worker's install, `native_frame::live::prefetch_store`. Unset, nothing.)
+                super::native_frame::live::prefetch_store();
                 // (A native boot starts none of the old memory machinery: the live arena uses the game's memory in place,
                 // `native_frame::boot`.)
                 let resident_down = super::native_frame::boot::down(super::native_frame::boot::Old::Resident);
@@ -18210,6 +18213,7 @@ fn replay_census(p: &Prepared, deferred: bool) {
         rdna::translate::Stage::Vertex => 0u8,
         rdna::translate::Stage::Fragment => 1,
         rdna::translate::Stage::Compute => 2,
+        rdna::translate::Stage::MeshGs(_) | rdna::translate::Stage::TessEval => return,
     };
     let fnv = |h: u64, x: u64| (h ^ x).wrapping_mul(0x100_0000_01b3);
     let mut hu = fnv(0xcbf2_9ce4_8422_2325, p.addr);

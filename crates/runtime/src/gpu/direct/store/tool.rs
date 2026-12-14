@@ -1,7 +1,7 @@
 //! The no-game native shader object tool.
 
 use super::vulkan::{self, Binaries, Headers, Identity, Modules, Sources};
-use super::{BinaryReadError, Family, MAX_BINARY_BYTES, Manifest, NativeTag, PairRow, Program, PsFacts, atomic_write, child, checksum, independent_path, read_binary, read_limited, reparse, write_binary};
+use super::{BinaryReadError, Family, MAX_BINARY_BYTES, Manifest, NativeTag, PairRow, Program, PsFacts, atomic_write, child, checksum, independent_path, read_limited, read_store_binary, read_store_leaf, reparse, write_binary};
 use super::kinds::{self, StoreKinds};
 use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
@@ -16,6 +16,11 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
+
+fn words_as_bytes(words: &[u32]) -> &[u8] {
+    // SAFETY: u32 has no padding and the byte slice borrows only the initialized words.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), std::mem::size_of_val(words)) }
+}
 
 pub(super) const PIXEL_INPUT_CONTROL: &str = "pixel_input_control";
 /// The saved semantic arrays and the registered input controls disagree. Stops a build.
@@ -114,13 +119,16 @@ impl Folder {
     }
 
     pub(super) fn binary_path(&self, id: u64, stage: &str) -> Result<PathBuf, String> {
-        let driver = checksum(self.identity.as_bytes());
-        child(&self.dir, format!("{id:016x}-{stage}-{driver:016x}.bin"))
+        child(&self.dir, self.stage_file(id, stage, "bin"))
     }
 
     pub(super) fn module_path(&self, id: u64, stage: &str) -> Result<PathBuf, String> {
+        child(&self.dir, self.stage_file(id, stage, "spv"))
+    }
+
+    pub(super) fn stage_file(&self, id: u64, stage: &str, extension: &str) -> String {
         let driver = checksum(self.identity.as_bytes());
-        child(&self.dir, format!("{id:016x}-{stage}-{driver:016x}.spv"))
+        format!("{id:016x}-{stage}-{driver:016x}.{extension}")
     }
 
     /// Check the SPIR-V identified by the binary's sealed header before submitting its opaque payload.
@@ -133,8 +141,8 @@ impl Folder {
     fn checked_module(
         &self, id: u64, stage: &str, hash: u64, offer: &crate::gpu::offer::Offer,
     ) -> Result<Vec<u8>, &'static str> {
-        let path = self.module_path(id, stage).map_err(|_| "shader_store_spirv_unreadable")?;
-        let bytes = read_limited(&path, MAX_BINARY_BYTES).map_err(|_| "shader_store_spirv_unreadable")?;
+        let leaf = self.stage_file(id, stage, "spv");
+        let bytes = read_store_leaf(&self.dir, &leaf, MAX_BINARY_BYTES).map_err(|_| "shader_store_spirv_unreadable")?;
         if bytes.len() % 4 != 0 || bytes.len() < 20 || !bytes.starts_with(&0x0723_0203u32.to_le_bytes()) || checksum(&bytes) != hash {
             return Err("shader_store_spirv_differs");
         }
@@ -165,21 +173,33 @@ impl Folder {
     }
 
     pub(super) fn index_path(&self, id: u64) -> Result<PathBuf, String> {
+        child(&self.dir, self.index_file(id))
+    }
+
+    fn index_file(&self, id: u64) -> String {
         let driver = checksum(self.identity.as_bytes());
-        child(&self.dir, format!("{id:016x}-{driver:016x}.index"))
+        format!("{id:016x}-{driver:016x}.index")
     }
 
     pub(super) fn publish_modules(&self, id: u64, program: &Program, modules: Modules, source: &Sources) -> Result<(), String> {
         let save = |stage, words: &[u32]| {
-            let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-            atomic_write(&self.module_path(id, stage)?, &bytes).map_err(|e| e.to_string())
+            let path = self.module_path(id, stage)?;
+            #[cfg(target_endian = "little")]
+            let written = atomic_write(&path, words_as_bytes(words));
+            #[cfg(target_endian = "big")]
+            let written = {
+                let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                atomic_write(&path, &bytes)
+            };
+            written.map_err(|e| e.to_string())
         };
         save("vs", &source.vs)?;
         if let Some(words) = &source.fs {
             save("fs", words)?;
         }
         for (stage, record, hash, receipt) in [
-            (rdna::translate::Stage::Vertex, Some(&program.vs), Some(modules.vs_hash), &source.receipts[0]),
+            // The "vs" module occupies the pre-raster slot. Its receipt identifies the actual stage.
+            (program.vs.key_spec()?.stage, Some(&program.vs), Some(modules.vs_hash), &source.receipts[0]),
             (rdna::translate::Stage::Fragment, program.ps.as_ref(), modules.fs.map(|(hash, _)| hash), &source.receipts[1]),
         ] {
             if let (Some(record), Some(hash), Some(receipt)) = (record, hash, receipt) {
@@ -194,8 +214,8 @@ impl Folder {
 
     pub(super) fn modules(&self, id: u64, captures: &[u64], has_pixel: bool) -> Result<ModuleIndex, ReloadError> {
         let invalid = || ReloadError::Failed("invalid shader module index".into());
-        let path = self.index_path(id).map_err(ReloadError::Failed)?;
-        let bytes = match read_limited(&path, super::native::MAX_NATIVE_BYTES + 128) {
+        let leaf = self.index_file(id);
+        let bytes = match read_store_leaf(&self.dir, &leaf, super::native::MAX_NATIVE_BYTES + 128) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 for pair in std::iter::once(id).chain(captures.iter().copied()) {
@@ -233,15 +253,12 @@ impl Folder {
 
     pub(super) fn read(&self, id: u64, headers: Headers) -> Result<Binaries, ReloadError> {
         let read = |stage, header| {
-            let path = self.binary_path(id, stage).map_err(ReloadError::Failed)?;
-            match fs::symlink_metadata(&path) {
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Err(ReloadError::Missing),
-                Err(err) => Err(ReloadError::Failed(err.to_string())),
-                Ok(_) => read_binary(&path, &self.identity, header, id).map_err(|error| match error {
-                    BinaryReadError::Version => ReloadError::Version(super::older_magic(&path)),
-                    BinaryReadError::Record(reason) => ReloadError::Failed(reason),
-                }),
-            }
+            let leaf = self.stage_file(id, stage, "bin");
+            read_store_binary(&self.dir, &leaf, &self.identity, header, id).map_err(|error| match error {
+                BinaryReadError::Missing(_) => ReloadError::Missing,
+                BinaryReadError::Version(found) => ReloadError::Version(found),
+                BinaryReadError::Record(reason) => ReloadError::Failed(reason),
+            })
         };
         let vs = read("vs", headers.vs);
         if let Err(ReloadError::Version(found)) = &vs {
@@ -446,7 +463,15 @@ const CYL_WRAP_BITS: u32 = 0xF << 13;
 /// an absent pair is not compared, a malformed set (duplicated pairs, a pair past the count, more
 /// than 32) refuses as differing. Without the arrays,
 /// the registered pairs alone are used; neither refuses by name.
-fn pixel_input_controls(vs: &[u8], ps: &[u8]) -> Result<Vec<rdna::translate::PsInput>, String> {
+pub(super) fn pixel_input_controls(vs: &[u8], ps: &[u8]) -> Result<Vec<rdna::translate::PsInput>, String> {
+    use super::super::store_id::{recorded_primitive_input_defaults, recorded_ps_in_control, recorded_vs_out_config};
+    use crate::gpu::native_frame::stagedecode::{pixel_primitive_input_count, primitive_export_count, PRIM_INTERP_PRODUCER_UNSUPPORTED};
+    recorded_primitive_input_defaults(ps)?;
+    if recorded_ps_in_control(ps).is_some_and(|control| pixel_primitive_input_count(control) != 0)
+        && recorded_vs_out_config(vs).is_none_or(|out| primitive_export_count(out) != 0)
+    {
+        return Err(PRIM_INTERP_PRODUCER_UNSUPPORTED.into());
+    }
     match semantic_ps_input_controls(vs, ps) {
         Some(None) => Err(PIXEL_INPUT_CONTROL.into()),
         Some(Some((inputs, raw))) => match recorded_ps_input_raw_controls(ps) {
@@ -519,7 +544,11 @@ pub(super) fn pixel_order_refusal(reason: &str) -> Option<&'static str> {
 
 /// Preserve register and capability refusals in both the whole-game build and the live lookup.
 pub(super) fn canonical_refusal(reason: String) -> &'static str {
+    use crate::gpu::native_frame::stagedecode::{PRIM_INTERP_CONTROL_UNRECORDED, PRIM_INTERP_PRODUCER_UNSUPPORTED, PS_IN_CONTROL_COUNT};
     match reason.as_str() {
+        PRIM_INTERP_CONTROL_UNRECORDED => PRIM_INTERP_CONTROL_UNRECORDED,
+        PRIM_INTERP_PRODUCER_UNSUPPORTED => PRIM_INTERP_PRODUCER_UNSUPPORTED,
+        PS_IN_CONTROL_COUNT => PS_IN_CONTROL_COUNT,
         PIXEL_INPUT_CONTROL => PIXEL_INPUT_CONTROL,
         rdna::translate::semantic::ABSENT => rdna::translate::semantic::ABSENT,
         rdna::translate::semantic::OVER_LOCATIONS => rdna::translate::semantic::OVER_LOCATIONS,
@@ -557,8 +586,18 @@ fn canonical_plain(mut program: Program, modes: &crate::gpu::offer_modes::Modes)
         match (&program.ps, outputs) {
             (Some(ps), Some(outputs)) => match recorded_semantics(&ps.header) {
                 Some(inputs) => {
-                    sem::check(&outputs, &inputs)?;
-                    (sem::out_semantics(&outputs), Some(sem::ps_inputs(&inputs)?))
+                    use super::super::store_id::recorded_ps_in_control;
+                    use crate::gpu::native_frame::stagedecode::pixel_primitive_input_count;
+                    // The prefix still uses semantic locations. A primitive default must remain
+                    // an unconditional constant even when a vertex semantic has the same number.
+                    let primitive_count = recorded_ps_in_control(&ps.header).map_or(0, pixel_primitive_input_count) as usize;
+                    let vertex_count = inputs.len() - primitive_count;
+                    sem::check(&outputs, &inputs[..vertex_count])?;
+                    let mut selected = sem::ps_inputs(&inputs[..vertex_count])?;
+                    if primitive_count != 0 {
+                        selected.extend_from_slice(&ps_inputs.as_ref().ok_or(PIXEL_INPUT_CONTROL)?[vertex_count..]);
+                    }
+                    (sem::out_semantics(&outputs), Some(selected))
                 }
                 None => (Vec::new(), ps_inputs),
             },
@@ -875,6 +914,32 @@ pub(super) fn compile_sink(
     programs: &[(PairRow, Program)], measure: bool,
     out: &mut dyn FnMut(&str), err: &mut dyn FnMut(&str), id_of: &dyn Fn(&Program) -> u64,
 ) -> Result<(), String> {
+    compile_sink_with_marker(c, d, folder, programs, measure, out, err, id_of, IdentityMarker::Write)
+}
+
+enum IdentityMarker {
+    Write,
+    Omit,
+}
+
+/// Build into a fresh private whole-store stage. The shared namespace owns its identity;
+/// the caller publishes the finished entry with the create-only directory rename.
+pub(super) fn compile_staged_pair(
+    c: &runtime_vk::Ctx, d: &Device, folder: &Folder, pair: &(PairRow, Program),
+    err: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    compile_sink_with_marker(c, d, folder, std::slice::from_ref(pair), false, &mut |_| {},
+        err, &|_| pair.0.id, IdentityMarker::Omit)
+}
+
+fn compile_sink_with_marker(
+    c: &runtime_vk::Ctx, d: &Device, folder: &Folder,
+    programs: &[(PairRow, Program)], measure: bool,
+    out: &mut dyn FnMut(&str), err: &mut dyn FnMut(&str), id_of: &dyn Fn(&Program) -> u64,
+    marker: IdentityMarker,
+) -> Result<(), String> {
+    let cache = if !measure && programs.len() == 1 { super::reuse::build_stages(c, folder) } else { None };
+    let mut staged = None;
     let mut first = |source: &Sources, program: &Program, modules: Modules| {
         let id = program.id();
         let headers = Headers::new(c, program, modules);
@@ -888,14 +953,21 @@ pub(super) fn compile_sink(
                 folder.write_dri(file_id, "fs", fs)?;
             }
         }
+        let local = cache.zip(inputs.as_ref()).and_then(|(cache, (vs_dri, fs_dri))| {
+            let vs = super::reuse::BuildStage::new(vs_dri, headers.vs)?;
+            let fs = match (fs_dri, headers.fs, &source.fs) {
+                (Some(dri), Some(head), Some(words)) => Some((super::reuse::BuildStage::new(dri, head)?, dri, words)),
+                (None, None, None) => None,
+                _ => return None,
+            };
+            staged = Some((file_id, [Some(vs), fs.as_ref().map(|(key, _, _)| *key)]));
+            Some((cache, (vs, vs_dri), fs))
+        });
         if let (Some(reuse), Some((vs_dri, fs_dri))) = (super::reuse::source(), &inputs) {
             let span = super::timer::begin();
-            fn words(w: &[u32]) -> &[u8] {
-                unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), std::mem::size_of_val(w)) }
-            }
-            let vs = reuse.payload(vs_dri, words(&source.vs));
+            let vs = reuse.graphics_payload(vs_dri, words_as_bytes(&source.vs), file_id, "vs", headers.vs);
             let fs = match (fs_dri, &source.fs) {
-                (Some(dri), Some(w)) => reuse.payload(dri, words(w)).map(Some),
+                (Some(dri), Some(w)) => headers.fs.and_then(|h| reuse.graphics_payload(dri, words_as_bytes(w), file_id, "fs", h)).map(Some),
                 _ => Some(None),
             };
             span.end(super::timer::Phase::Reused);
@@ -911,6 +983,17 @@ pub(super) fn compile_sink(
                 }
             }
         }
+        if let Some((cache, (vs, dri), fs)) = local {
+            let (vs, fs) = super::timer::time(super::timer::Phase::Reused, || {
+                let vs = cache.payload(vs, dri, &source.vs);
+                let fs = fs.and_then(|(stage, dri, words)| cache.payload(stage, dri, words));
+                (vs, fs)
+            });
+            if vs.is_some() || fs.is_some() {
+                let (binaries, create_us) = vulkan::prepare_reused(c, d, program, headers, source, vs, fs)?;
+                return Ok((headers, binaries, create_us));
+            }
+        }
         let span = super::timer::begin();
         let (objects, create_us) = source.create(c, d, program, headers).map_err(|e| format!("shader create {id:016x}: {e}"))?;
         span.end(super::timer::Phase::GfxDriver);
@@ -923,12 +1006,15 @@ pub(super) fn compile_sink(
     let mut again = |source: &Sources, program: &Program| {
         source.create(c, d, program, Headers::new(c, program, source.modules())).map(|(_, create_us)| create_us)
     };
-    compile_with(folder, programs, measure, crate::gpu::offer::shader_current(), out, err, &mut first, &mut again, id_of)
+    let result = compile_with_marker(folder, programs, measure, crate::gpu::offer::shader_current(),
+        out, err, &mut first, &mut again, id_of, marker);
+    if result.is_ok() && let Some((key, inputs)) = staged {
+        super::reuse::stage_built(&folder.dir, key, inputs);
+    }
+    result
 }
 
-/// The compile pass with the two device calls handed in: `create` makes a pair's objects from its SPIR-V
-/// and reads their binaries, `recreate` makes them again from the nonce-marked SPIR-V. Only `measure` runs
-/// the second pass, so only it adds a second set of SPIR-V objects.
+#[cfg(test)]
 pub(super) fn compile_with(
     folder: &Folder, programs: &[(PairRow, Program)], measure: bool,
     offer: Option<&crate::gpu::offer::Offer>,
@@ -936,6 +1022,21 @@ pub(super) fn compile_with(
     create: &mut dyn FnMut(&Sources, &Program, Modules) -> Result<(Headers, Binaries, u128), String>,
     recreate: &mut dyn FnMut(&Sources, &Program) -> Result<u128, vk::Result>,
     id_of: &dyn Fn(&Program) -> u64,
+) -> Result<(), String> {
+    compile_with_marker(folder, programs, measure, offer, out, err, create, recreate, id_of,
+        IdentityMarker::Write)
+}
+
+/// The compile pass with the two device calls handed in: `create` makes a pair's objects from its SPIR-V
+/// and reads their binaries, `recreate` makes them again from the nonce-marked SPIR-V. Only `measure` runs
+/// the second pass, so only it adds a second set of SPIR-V objects.
+fn compile_with_marker(
+    folder: &Folder, programs: &[(PairRow, Program)], measure: bool,
+    offer: Option<&crate::gpu::offer::Offer>,
+    out: &mut dyn FnMut(&str), err: &mut dyn FnMut(&str),
+    create: &mut dyn FnMut(&Sources, &Program, Modules) -> Result<(Headers, Binaries, u128), String>,
+    recreate: &mut dyn FnMut(&Sources, &Program) -> Result<u128, vk::Result>,
+    id_of: &dyn Fn(&Program) -> u64, marker: IdentityMarker,
 ) -> Result<(), String> {
     let sources = check_sources(programs, |line| out(line), |line| err(line),
         |program, name, receipts| folder.write_graphics_stop(id_of(program), name, receipts))?;
@@ -975,7 +1076,9 @@ pub(super) fn compile_with(
         folder.write_pair(id, headers, binaries)?;
         folder.publish_modules(id, program, modules, source)?;
     }
-    folder.publish_identity()?;
+    if let IdentityMarker::Write = marker {
+        folder.publish_identity()?;
+    }
     if let Some(nonce) = nonce {
         for ((row, program), mut source) in programs.iter().zip(sources) {
             source.nonce(nonce);
@@ -1471,6 +1574,27 @@ mod tests {
     }
 
     #[test]
+    fn shader_leaf_accepts_exact_length_and_refuses_oversize_and_non_files() {
+        let root = Temp::new();
+        let bytes = vec![0xa5; 20 * 1024];
+        fs::write(root.0.join("data"), &bytes).unwrap();
+        assert_eq!(read_store_leaf(&root.0, "data", bytes.len()).unwrap(), bytes);
+        assert_eq!(read_store_leaf(&root.0, "data", bytes.len() - 1).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(read_store_leaf(&root.0, "missing", bytes.len()).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(read_store_leaf(&root.0, "sub/data", bytes.len()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        fs::create_dir(root.0.join("directory")).unwrap();
+        assert!(read_store_leaf(&root.0, "directory", bytes.len()).is_err());
+
+        use std::os::windows::fs::symlink_file;
+        use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+        match symlink_file("data", root.0.join("link")) {
+            Ok(()) => assert_eq!(read_store_leaf(&root.0, "link", bytes.len()).unwrap_err().kind(), io::ErrorKind::InvalidData),
+            Err(e) if e.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32) => {}
+            Err(e) => panic!("create test symlink: {e}"),
+        }
+    }
+
+    #[test]
     fn live_graphics_load_rebuilds_rejected_binaries_from_the_witnesses() {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let root = Temp::new();
@@ -1567,6 +1691,54 @@ mod tests {
         assert!(rows.iter().any(|row| row.starts_with("A7 COLD total programs=1 ")), "{rows:?}");
         assert_eq!(rows.iter().filter(|row| row.starts_with("A7 COLD total")).count(), 1);
         assert!(folder.read(programs[0].1.id(), Headers { vs: BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32, ps_facts: PsFacts::default() }, fs: None }).is_ok());
+    }
+
+    #[test]
+    fn whole_stage_omits_only_the_per_save_identity_marker() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let root = Temp::new();
+        let ordinary = Folder::new(&root.0.join("store"), &identity()).unwrap();
+        let stage = Folder::new(&root.0.join("stage"), &identity()).unwrap();
+        let programs = [buildable()];
+        let id = programs[0].1.id();
+        let compile = |folder: &Folder, marker| {
+            compile_with_marker(folder, &programs, false, None, &mut |_| {}, &mut |_| {},
+                &mut |_, _, modules| {
+                    let head = BinaryHeader {
+                        stage: 1, next_stage: 0, spirv_hash: modules.vs_hash, bindings_hash: 9,
+                        subgroup_size: 32, ps_facts: PsFacts::default(),
+                    };
+                    Ok((Headers { vs: head, fs: None }, binary(7), 5))
+                },
+                &mut |_, _| panic!("an ordinary build does not recreate objects"), &Program::id, marker)
+        };
+
+        for folder in [&ordinary, &stage] {
+            fs::create_dir_all(&folder.dir).unwrap();
+            fs::write(folder.dir.join(super::super::ready::RECORD_FILE), "an old claim").unwrap();
+        }
+        compile(&ordinary, IdentityMarker::Write).unwrap();
+        compile(&stage, IdentityMarker::Omit).unwrap();
+        assert_eq!(fs::read(ordinary.dir.join("identity.txt")).unwrap(), ordinary.identity.as_bytes());
+        assert!(!stage.dir.join("identity.txt").exists());
+        for folder in [&ordinary, &stage] {
+            assert!(!folder.dir.join(super::super::ready::RECORD_FILE).exists());
+        }
+
+        let files = [
+            ordinary.stage_file(id, "vs", "bin"),
+            ordinary.stage_file(id, "vs", "spv"),
+            ordinary.index_file(id),
+        ];
+        for file in files {
+            assert_eq!(fs::read(ordinary.dir.join(&file)).unwrap(), fs::read(stage.dir.join(file)).unwrap());
+        }
+
+        let blocked = Folder::new(&root.0.join("blocked"), &identity()).unwrap();
+        fs::create_dir_all(blocked.binary_path(id, "vs").unwrap()).unwrap();
+        assert!(compile(&blocked, IdentityMarker::Omit).is_err());
+        assert!(!blocked.module_path(id, "vs").unwrap().exists());
+        assert!(!blocked.dir.join("identity.txt").exists());
     }
 
     #[test]
@@ -2008,6 +2180,53 @@ mod tests {
         assert_eq!(first.ps.as_ref().unwrap().key_spec().unwrap().ps_inputs,
             [PsInput { param: 3, flat: true, default: None }]);
         assert_eq!(canonical_program(missing).unwrap_err(), "pixel_input_control");
+    }
+
+    #[test]
+    fn covspips6_whole_store_keys_keep_the_primitive_default_even_with_a_matching_vertex_semantic() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        use crate::gpu::native_frame::stagedecode::{DeviceFacts, PRIM_INTERP_CONTROL_UNRECORDED, PRIM_INTERP_PRODUCER_UNSUPPORTED};
+        use rdna::translate::PsInput;
+
+        let mut capture = captured_ps(vec![0xc8160302, 0xf8001801, 5, 0xbf810000], 0, 4, false, 0);
+        capture.vs.header[0x1a] = 2;
+        capture.vs.header[0x1b] = 1;
+        capture.vs.header[0x16..0x18].copy_from_slice(&1u16.to_le_bytes());
+        capture.vs.header.extend_from_slice(&0x1b1u32.to_le_bytes());
+        capture.vs.header.extend_from_slice(&0u32.to_le_bytes());
+        // A VS output of semantic 12 exists. The fragment attribute is nevertheless a constant.
+        capture.vs.header.extend_from_slice(&12u32.to_le_bytes());
+
+        let ps = capture.ps.as_mut().unwrap();
+        ps.header[0x1a] = 1;
+        ps.header[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+        ps.header[0x1e + 12..0x1e + 16].copy_from_slice(&(1u32 << 15 | 1 << 9).to_le_bytes());
+        let raw_pair = ps.header.len();
+        ps.header[0x1b] += 1;
+        ps.header.extend_from_slice(&0x191u32.to_le_bytes());
+        ps.header.extend_from_slice(&0x320u32.to_le_bytes());
+        ps.header.extend_from_slice(&12u32.to_le_bytes());
+
+        let canon = canonical_program(capture.clone()).unwrap();
+        let ps = canon.ps.as_ref().unwrap();
+        let spec = ps.key_spec().unwrap();
+        assert_eq!(spec.ps_inputs, [PsInput { param: 0, flat: false, default: Some(3) }]);
+        assert_eq!(super::super::wholeset::file_ps_words(&DeviceFacts::default(), &ps.header, 0), Ok(spec.ps_words));
+        let key = super::super::shared::SharedKey::of(&canon).unwrap();
+
+        let mut other = capture.clone();
+        other.ps.as_mut().unwrap().header[raw_pair + 4..raw_pair + 8].copy_from_slice(&0x220u32.to_le_bytes());
+        let other = canonical_program(other).unwrap();
+        assert!(key != super::super::shared::SharedKey::of(&other).unwrap());
+
+        let mut unsupported = capture.clone();
+        unsupported.ps.as_mut().unwrap().header[raw_pair + 4..raw_pair + 8].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(canonical_program(unsupported).unwrap_err(), PRIM_INTERP_PRODUCER_UNSUPPORTED);
+        let mut missing = capture;
+        let header = &mut missing.ps.as_mut().unwrap().header;
+        header[0x1b] -= 1;
+        header.drain(raw_pair..raw_pair + 8);
+        assert_eq!(canonical_program(missing).unwrap_err(), PRIM_INTERP_CONTROL_UNRECORDED);
     }
 
     #[test]

@@ -18,6 +18,7 @@ use crate::gpu::vk::ctx;
 use ash::vk;
 
 mod display_word;
+pub(super) mod rgb10_probe;
 pub use display_word::{count as count_notes, note_counts, decide, decide_noted, decode, decode_sdk32, note_tokens, Decision, Decoded, Field, Notes, Transfer, Word};
 
 /// The channel order of a display buffer's pixels as the device holds them.

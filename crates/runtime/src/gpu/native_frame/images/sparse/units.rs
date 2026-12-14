@@ -2,7 +2,7 @@
 //!
 //! What a unit is, and where it comes from (Vulkan, Sparse Resources; each quote is from the specification):
 //! - A sparse image is bound in sparse image blocks of `VkSparseImageFormatProperties::imageGranularity` ("the width, height, and depth of the
-//!   sparse image block in texels or compressed texel blocks"), and its mip tail is bound as an opaque region ("Binding the mip tail for any
+//!   sparse image block in texels"), and its mip tail is bound as an opaque region ("Binding the mip tail for any
 //!   aspect must only be performed using VkSparseImageOpaqueMemoryBindInfo"). `imageMipTailFirstLod` is "the first mip level at which image
 //!   subresources are included in the mip tail region"; with `SINGLE_MIPTAIL` "the image uses a single mip tail region for all array layers",
 //!   without it the tail is per layer at `imageMipTailOffset + layer * imageMipTailStride`.
@@ -18,8 +18,8 @@
 //! - Level in layer: level `m` of layer `y`, bound as one region from offset 0 to the level's edge.
 //! - 64 KiB block: where the layout is a 64 KiB swizzle (`NativeLayout::block_log2` 16: every address bit of the in-tile offset lies below
 //!   bit 16, so the 64 KiB tile `t` of a level holds exactly the elements of the tile's own `block_w` x `block_h` rectangle, only permuted
-//!   inside it), and the device's `imageGranularity` is that same rectangle (`NativeLayout::block_w`, `block_h`, in elements, the unit the
-//!   layout counts in: texels, or 4x4 compressed blocks), the tile and the device block cover the same texels and a map edge on a tile edge is a
+//!   inside it), and the device's `imageGranularity` is that same rectangle after converting `NativeLayout::block_w` and `block_h` from guest
+//!   elements (texels or 4x4 compressed blocks) to texels, a map edge on a tile edge is a
 //!   block edge. The tiles of a level are in row-major order (`NativeLayout::offset`: `block_base`). Any other combination keeps the level as
 //!   its unit.
 //!
@@ -86,7 +86,23 @@ pub fn block_mode(layout: &NativeLayout, fs: &FormatSparse) -> bool {
         return false;
     }
     match &layout.thick {
-        None => fs.granularity == [layout.block_w, layout.block_h, 1],
+        None => {
+            let Some(base) = layout.mips.first() else { return false };
+            // Only the guest layout counts BC elements. A 1x1 image needs no tile subdivision.
+            let texels_per_element = if base.width < base.texel_w || base.height < base.texel_h { 4 } else { 1 };
+            let [gx, gy, _] = fs.granularity;
+            let same_tile = fs.granularity == [layout.block_w * texels_per_element, layout.block_h * texels_per_element, 1];
+            if !same_tile || texels_per_element == 1 || (base.texel_w.is_power_of_two() && base.texel_h.is_power_of_two()) {
+                return same_tile;
+            }
+            // Guest mip padding can include a tile beyond the Vulkan mip's floor-sized extent.
+            // In that case track whole levels so the map feed never generates a bind outside the image.
+            (0..tail_first(fs, layout.mips.len() as u32)).all(|level| {
+                let m = &layout.mips[level as usize];
+                let [w, h, _] = super::bindcheck::level_extent([base.texel_w, base.texel_h, 1], level);
+                m.tail.is_some() || (m.pitch / layout.block_w == w.div_ceil(gx) && m.padded_height / layout.block_h == h.div_ceil(gy))
+            })
+        },
         Some(t) => fs.granularity == [layout.block_w, layout.block_h, t.block_d] && (u64::from(layout.block_w) * u64::from(layout.block_h) * u64::from(t.block_d)) << layout.elem_log2 == 1u64 << layout.block_log2,
     }
 }
@@ -98,7 +114,7 @@ pub fn block_mode(layout: &NativeLayout, fs: &FormatSparse) -> bool {
 /// A multisampled surface's 64 KiB tiles are the units' blocks as a 2D layout's are (`msaa.rs` rule 4: `blkIdx = yb * (pitch / blockWidth) + xb`, the
 /// block `blkIdx << 16` bytes in, row-major from the slice's first byte, a tile holding every fragment of its own `block_w` x `block_h` pixels), and the
 /// device's block is a rectangle of texels (Vulkan, `VkSparseImageFormatProperties::imageGranularity`: "the width, height, and depth of the sparse image
-/// block in texels or compressed texel blocks"; a texel of a multisampled image is all of its samples). So where the device's block for the image's sample
+/// block in texels"; a texel of a multisampled image is all of its samples). So where the device's block for the image's sample
 /// count is exactly the tile's pixel rectangle (`block_mode`, from the device's own entry for the count) a map edge on a tile edge is a block edge, and
 /// `tile_start` applies to it unchanged; any other block shape keeps the whole level as the one unit, as for a 2D image.
 pub fn level_range(layout: &NativeLayout, level: u32) -> Option<(u64, u64)> {
@@ -205,7 +221,8 @@ pub(in crate::gpu::native_frame) fn evaluate_state_of<P: rdna::seal::EvaluationP
 /// Errors, each a named dense route (never a refusal of a read):
 /// - `prt_bind_granularity`: a unit (or a layer's tail) is part mapped, part not; or the layout does not say what bytes a level holds (a thick
 ///   volume), so no unit can be formed.
-/// - `prt_sparse_single_miptail`: the format has `SINGLE_MIPTAIL` and the layers' tails differ in residency (one tail cannot be per layer).
+///
+/// The default plan has no per-layer uploads. It requires every layer of a shared region to agree.
 ///
 /// Cost: one binary search over `spans` for each layer; a layer wholly mapped or wholly unmapped needs no more; a cut layer one per unit.
 pub fn units_of(layout: &NativeLayout, base: u64, layers: u32, levels: u32, spans: &[(u64, u64)], fs: &FormatSparse) -> Result<Vec<(Part, Residency)>, &'static str> {
@@ -274,6 +291,61 @@ pub fn units_of_with(layout: &NativeLayout, base: u64, layers: u32, levels: u32,
         out.push((Part::Tail(Tail { layer: 0 }), tails[0]));
     }
     Ok(out)
+}
+
+/// One physical region, only for an explicitly tracked, read-only array wholly in the tail.
+/// A layer must be wholly present or wholly absent. Its texels are refreshed by sparse_remap.
+pub(super) fn followed_tail(layers: &[Residency]) -> (Part, Residency) {
+    let state = if layers.contains(&Residency::Resident) { Residency::Resident } else { Residency::NonResident };
+    (Part::Tail(Tail { layer: 0 }), state)
+}
+
+/// The units of an image whose shared tail follows its layers (`Feed::register_tail_layers`), from `generic`, what the evaluated generic route
+/// ([`take_units_of_planes`] over the same spans) gave. The generic result stays authoritative: the tracked region replaces only the one refusal it exists
+/// to lift, and only where the feed can serve it.
+/// - `generic` refused with `prt_sparse_single_miptail` and `states` (one per layer, from the same spans) really differ: the one region, [`followed_tail`].
+/// - `generic` formed exactly that region (the layers agree): the same units.
+/// - Any other refusal is kept as it is (a part-mapped layer stays `prt_bind_granularity`).
+/// - The feed follows a singleton, `img.state.len() == 1` in `requery`: a stencil plane, or a metadata aspect that has parts ([`meta_parts`]), would be a
+///   second part it cannot follow, so the image keeps the named dense route. A metadata entry with no part (a tail of no bytes) adds nothing and does not
+///   refuse.
+///
+/// Cost: a comparison of the layers' states.
+pub(super) fn follow_shared_tail(
+    generic: Result<Vec<(Part, Residency)>, &'static str>, states: &[Residency], stencil: bool, meta: Option<&FormatSparse>, layers: u32,
+) -> Result<Vec<(Part, Residency)>, &'static str> {
+    let region = followed_tail(states);
+    let singleton = !stencil && !meta.is_some_and(|m| !meta_parts(m, layers).is_empty());
+    match generic {
+        Ok(units) if singleton && units == [region] => Ok(units),
+        Ok(_) => Err(name::PRT_SPARSE_SINGLE_MIPTAIL),
+        Err(why) if why == name::PRT_SPARSE_SINGLE_MIPTAIL => {
+            if singleton && states.len() == layers as usize && shared_tail_differs(states) { Ok(vec![region]) } else { Err(why) }
+        }
+        Err(why) => Err(why),
+    }
+}
+
+/// The residency of each layer's tail in the one tail region of a `SINGLE_MIPTAIL` image (the layers' guest tails lie in their own slices, the device
+/// region is shared): `layers` states from the same `spans` as [`units_of`]. None when the image has no shared tail to follow (no `SINGLE_MIPTAIL`, one
+/// layer, no tail, or a layout that does not size its levels). Cost: one binary search per layer and tail run.
+pub fn shared_tail_layers(layout: &NativeLayout, base: u64, layers: u32, levels: u32, spans: &[(u64, u64)], fs: &FormatSparse) -> Option<Vec<Residency>> {
+    let tf = tail_first(fs, levels);
+    if !fs.single_miptail() || layers < 2 || tf >= levels {
+        return None;
+    }
+    let ranges = tail_ranges(layout, tf, levels)?;
+    (0..layers).map(|layer| state_of(spans, base + u64::from(layer) * layout.slice_size, &ranges)).collect()
+}
+
+/// Whether the layers of a shared tail are not all in one state: one region cannot give them one residency, so their texels need the per-layer follow.
+pub fn shared_tail_differs(states: &[Residency]) -> bool {
+    states.windows(2).any(|w| w[0] != w[1])
+}
+
+/// The layers whose shared-tail state `now` differs from `before`, with the new state; every layer of `now` when `before` is not the same length.
+pub fn shared_tail_changes(before: &[Residency], now: &[Residency]) -> Vec<(u32, Residency)> {
+    now.iter().enumerate().filter(|(i, r)| before.len() != now.len() || before[*i] != **r).map(|(i, r)| (i as u32, *r)).collect()
 }
 
 /// The guest bytes of `part` as one contiguous `[start, end)` (a level of a layer; a 64 KiB tile of one in `block_mode`; the hull of a layer's mip tail
@@ -392,7 +464,7 @@ pub struct LevelGeom {
     /// The level's size in texels (`MipLayout::texel_w`, `texel_h`).
     pub texel_w: u32,
     pub texel_h: u32,
-    /// The level's size in the layout's elements (texels, or 4x4 compressed blocks): `imageGranularity` counts in these.
+    /// The level's size in the layout's elements (texels or 4x4 compressed blocks).
     pub width: u32,
     pub height: u32,
     /// The level's depth in slices: 1 for a 2D image's level, the volume's depth for a 3D image's one level (`Thick::depth`).
@@ -421,32 +493,35 @@ pub enum Place {
     Meta { resource_offset: u64, bytes: u64 },
 }
 
-/// Where `part` goes, for `fs`, `geom` (the layout's levels), `block_bytes` (the sparse block size in bytes) and `compressed` (the layout's elements are
-/// 4x4 texel blocks). None for a part outside the image or whose tail offset overflows.
-pub fn place_of(part: Part, fs: &FormatSparse, geom: &[LevelGeom], block_bytes: u64, compressed: bool, block_mode: bool) -> Option<Place> {
-    let tex = if compressed { 4u32 } else { 1u32 };
+/// Where `part` goes in the image. The level extent and the sparse block shape are both in texels.
+pub fn place_of(part: Part, fs: &FormatSparse, geom: &[LevelGeom], block_bytes: u64, _compressed: bool, block_mode: bool) -> Option<Place> {
     match part {
         Part::Tail(t) => Some(Place::Opaque { resource_offset: fs.tail_offset_of(t.layer)?, bytes: fs.tail_size }),
         // Another aspect's parts are placed by `place_of_in`.
         Part::Stencil(_) | Part::StencilTail(_) | Part::Meta(_) => None,
         Part::Unit(u) => {
             let g = geom.get(u.level as usize)?;
-            let (gx, gy, gz) = (fs.granularity[0].max(1), fs.granularity[1].max(1), fs.granularity[2].max(1));
+            let [gx, gy, gz] = fs.granularity;
+            if fs.granularity.contains(&0) {
+                return None;
+            }
             match u.block {
                 Some((bx, by)) if block_mode => {
-                    // The block's corner and size in texels (`imageGranularity` counts elements; only x and y are 4x4 blocks of a compressed layout).
-                    let (ox, oy, oz) = (bx.checked_mul(gx)?.checked_mul(tex)?, by.checked_mul(gy)?.checked_mul(tex)?, u.slab.checked_mul(gz)?);
+                    let (ox, oy, oz) = (bx.checked_mul(gx)?, by.checked_mul(gy)?, u.slab.checked_mul(gz)?);
                     if ox >= g.texel_w || oy >= g.texel_h || oz >= g.depth.max(1) {
                         return None;
                     }
-                    let (ex, ey, ez) = ((gx * tex).min(g.texel_w - ox), (gy * tex).min(g.texel_h - oy), gz.min(g.depth.max(1) - oz));
+                    let (ex, ey, ez) = (gx.min(g.texel_w - ox), gy.min(g.texel_h - oy), gz.min(g.depth.max(1) - oz));
                     Some(Place::Blocks { mip_level: u.level, array_layer: u.layer, offset: [ox, oy, oz], extent: [ex, ey, ez], bytes: block_bytes })
                 }
                 Some(_) => None,
                 // A whole level (of a volume: every z slice of it) is every device block that covers it.
                 None if u.slab == 0 => {
-                    let n = u64::from(g.width.div_ceil(gx)) * u64::from(g.height.div_ceil(gy)) * u64::from(g.depth.max(1).div_ceil(gz));
-                    Some(Place::Blocks { mip_level: u.level, array_layer: u.layer, offset: [0, 0, 0], extent: [g.texel_w, g.texel_h, g.depth.max(1)], bytes: n * block_bytes })
+                    let bytes = u64::from(g.texel_w.div_ceil(gx))
+                        .checked_mul(u64::from(g.texel_h.div_ceil(gy)))?
+                        .checked_mul(u64::from(g.depth.max(1).div_ceil(gz)))?
+                        .checked_mul(block_bytes)?;
+                    Some(Place::Blocks { mip_level: u.level, array_layer: u.layer, offset: [0, 0, 0], extent: [g.texel_w, g.texel_h, g.depth.max(1)], bytes })
                 }
                 None => None,
             }
@@ -475,8 +550,7 @@ pub struct Aspects {
     pub meta: Option<FormatSparse>,
 }
 
-/// [`place_of`] for every kind of part: the first entry's parts as `place_of`, the stencil entry's parts by its own requirements and levels (a block is
-/// one byte a texel, never `compressed`), the metadata region as an opaque range of its own entry. None for a part the image does not have (no stencil
+/// [`place_of`] for every kind of part: the first entry's parts as `place_of`, the stencil entry's parts by its own requirements and levels, the metadata region as an opaque range of its own entry. None for a part the image does not have (no stencil
 /// entry, no metadata), outside the image, or whose tail offset overflows.
 pub fn place_of_in(part: Part, fs: &FormatSparse, geom: &[LevelGeom], block_bytes: u64, compressed: bool, block_mode: bool, extra: &Aspects) -> Option<Place> {
     match part {
@@ -700,11 +774,11 @@ mod tests {
         u.iter().filter(|x| x.1 == r).count()
     }
 
-    /// The BC3 1024 pool of the games' texture pools (11 levels, slice 0x160000, 256 layers, 64 KiB swizzle): the device blocks are 64x64 elements, the tail from level 3.
+    /// The BC3 1024 pool of the games' texture pools (11 levels, slice 0x160000, 256 layers, 64 KiB swizzle): the device blocks are 256x256 texels, the tail from level 3.
     fn bc3_1024() -> (NativeLayout, FormatSparse) {
         let l = layout(9, BC3, 1024, 1024, 11, 256);
         assert_eq!(l.slice_size, 0x16_0000);
-        (l, fs([64, 64], NONE, 3, 0x1_0000, 0x1_0000))
+        (l, fs([256, 256], NONE, 3, 0x1_0000, 0x1_0000))
     }
 
     #[test]
@@ -757,7 +831,7 @@ mod tests {
         // BC3 128: the whole slice (0x10000) is the layout's tail block and the device's tail (first level 0).
         let l = layout(9, BC3, 128, 128, 8, 256);
         assert_eq!(l.slice_size, 0x1_0000);
-        let f = fs([64, 64], NONE, 0, 0x1_0000, 0x1_0000);
+        let f = fs([256, 256], NONE, 0, 0x1_0000, 0x1_0000);
         let u = units_of(&l, BASE, 256, 8, &spans_from(24, 256, l.slice_size), &f).unwrap();
         assert_eq!(u.len(), 256);
         assert!(u.iter().all(|x| matches!(x.0, Part::Tail(_))));
@@ -772,7 +846,7 @@ mod tests {
     #[test]
     fn a_pool_with_no_resident_layer_has_every_unit_non_resident() {
         let l = layout(9, BC3, 128, 128, 8, 64);
-        let f = fs([64, 64], NONE, 0, 0x1_0000, 0x1_0000);
+        let f = fs([256, 256], NONE, 0, 0x1_0000, 0x1_0000);
         let u = units_of(&l, BASE, 64, 8, &spans_from(0, 64, l.slice_size), &f).unwrap();
         assert_eq!((u.len(), count(&u, Residency::NonResident)), (64, 64));
         let m = LevelMask::of(&u, 64, 8, &f);
@@ -800,8 +874,8 @@ mod tests {
     #[test]
     fn without_a_matching_block_shape_the_level_is_the_unit() {
         let (l, _) = bc3_1024();
-        // A device whose block is not the layout's tile (here 32x64 elements) keeps whole levels as units; a cut inside a level is then a cut.
-        let f = fs([32, 64], NONE, 3, 0x1_0000, 0x1_0000);
+        // A device whose block is not the layout's tile (here 128x256 texels) keeps whole levels as units; a cut inside a level is then a cut.
+        let f = fs([128, 256], NONE, 3, 0x1_0000, 0x1_0000);
         assert!(!block_mode(&l, &f));
         let u = units_of(&l, BASE, 4, 11, &[], &f).unwrap();
         assert_eq!(u.len(), 4 * (3 + 1));
@@ -810,14 +884,26 @@ mod tests {
         let cut = BASE + off + 0x1_0000;
         assert_eq!(units_of(&l, BASE, 4, 11, &[(cut, cut + 0x1_0000)], &f), Err("prt_bind_granularity"));
         // The same device with the nonstandard flag is never block mode even on the layout's own rectangle.
-        assert!(!block_mode(&l, &fs([64, 64], vk::SparseImageFormatFlags::NONSTANDARD_BLOCK_SIZE, 3, 0x1_0000, 0x1_0000)));
-        assert!(block_mode(&l, &fs([64, 64], NONE, 3, 0x1_0000, 0x1_0000)));
+        assert!(!block_mode(&l, &fs([256, 256], vk::SparseImageFormatFlags::NONSTANDARD_BLOCK_SIZE, 3, 0x1_0000, 0x1_0000)));
+        assert!(block_mode(&l, &fs([256, 256], NONE, 3, 0x1_0000, 0x1_0000)));
+    }
+
+    #[test]
+    fn compressed_level_padding_cannot_create_a_bind_past_the_device_mip() {
+        let l = layout(9, BC1, 1025, 1024, 5, 1);
+        let f = fs([512, 256], NONE, 3, 0x1_0000, 0x1_0000);
+        // Guest L1 retains the tile containing the 513th texel. Vulkan L1 is 512 texels wide.
+        assert_eq!(tile_counts(&l, 1), Some((2, 2, 1)));
+        assert!(!block_mode(&l, &f));
+        let u = units_of(&l, BASE, 1, 5, &[], &f).unwrap();
+        assert_eq!(u.len(), 4);
+        assert!(u.iter().all(|(part, _)| !matches!(part, Part::Unit(Unit { block: Some(_), .. }))));
     }
 
     #[test]
     fn a_single_miptail_with_layers_that_differ_is_named() {
         let l = layout(9, BC3, 128, 128, 8, 8);
-        let f = fs([64, 64], vk::SparseImageFormatFlags::SINGLE_MIPTAIL, 0, 0x1_0000, 0);
+        let f = fs([256, 256], vk::SparseImageFormatFlags::SINGLE_MIPTAIL, 0, 0x1_0000, 0);
         // Layers 0..4 mapped, 4..8 not: one tail cannot be both.
         assert_eq!(units_of(&l, BASE, 8, 8, &spans_from(4, 8, l.slice_size), &f), Err("prt_sparse_single_miptail"));
         // All mapped: one tail, layer 0, resident. All unmapped: one tail, non-resident.
@@ -830,12 +916,95 @@ mod tests {
         assert!((0..8).all(|y| (0..8).all(|v| m.resident(y, v))));
         // Layers that differ below the tail but agree in the tail are not the single-tail case: the units differ, the one tail does not.
         let l2 = layout(9, BC3, 1024, 1024, 11, 4);
-        let f2 = fs([64, 64], vk::SparseImageFormatFlags::SINGLE_MIPTAIL, 3, 0x1_0000, 0);
+        let f2 = fs([256, 256], vk::SparseImageFormatFlags::SINGLE_MIPTAIL, 3, 0x1_0000, 0);
         let (off0, _) = l2.level_bytes(0).unwrap();
         let s = BASE + 2 * l2.slice_size + off0;
         let u = units_of(&l2, BASE, 4, 11, &[(s, s + 0x1_0000)], &f2).unwrap();
         assert!(u.iter().any(|x| x.1 == Residency::NonResident && matches!(x.0, Part::Unit(v) if v.layer == 2)));
         assert_eq!(u.iter().filter(|x| matches!(x.0, Part::Tail(_))).count(), 1);
+    }
+
+    #[test]
+    fn a_shared_tail_follows_each_layer_from_the_real_spans() {
+        let l = layout(9, BC3, 128, 128, 8, 8);
+        let f = fs([256, 256], vk::SparseImageFormatFlags::SINGLE_MIPTAIL, 0, 0x1_0000, 0);
+        let s = l.slice_size;
+        let (res, non) = (Residency::Resident, Residency::NonResident);
+        // Only layer 5 mapped: the region needs memory, and layer 5 is the only layer that holds a mapped byte.
+        let only5 = vec![(BASE, BASE + 5 * s), (BASE + 6 * s, BASE + 8 * s)];
+        assert_eq!(units_of(&l, BASE, 8, 8, &only5, &f), Err(name::PRT_SPARSE_SINGLE_MIPTAIL));
+        assert_eq!(shared_tail_layers(&l, BASE, 8, 8, &only5, &f), Some((0..8).map(|y| if y == 5 { res } else { non }).collect()));
+        // Losing even one page of a layer cannot be represented by a single residency bit.
+        let part = vec![(BASE + 2 * s + 0x100, BASE + 3 * s)];
+        assert_eq!(shared_tail_layers(&l, BASE, 8, 8, &part, &f), None);
+        assert_eq!(units_of(&l, BASE, 8, 8, &part, &f), Err(name::PRT_BIND_GRANULARITY));
+        assert_eq!(units_of(&l, BASE, 1, 8, &[(BASE + 0x100, BASE + s)], &f), Err(name::PRT_BIND_GRANULARITY));
+        let tracked = shared_tail_layers(&l, BASE, 8, 8, &only5, &f).unwrap();
+        assert_eq!(followed_tail(&tracked), (Part::Tail(Tail { layer: 0 }), res));
+        let whole = vec![(BASE + 2 * s, BASE + 3 * s)];
+        let layers = shared_tail_layers(&l, BASE, 8, 8, &whole, &f).unwrap();
+        assert_eq!((layers[1], layers[2], layers[3]), (res, non, res));
+        // Every layer unmapped: one non-resident region, and the layers agree.
+        let all = spans_from(0, 8, s);
+        assert_eq!(units_of(&l, BASE, 8, 8, &all, &f), Ok(vec![(Part::Tail(Tail { layer: 0 }), non)]));
+        assert!(!shared_tail_differs(&shared_tail_layers(&l, BASE, 8, 8, &all, &f).unwrap()));
+        assert!(!shared_tail_differs(&shared_tail_layers(&l, BASE, 8, 8, &[], &f).unwrap()));
+        // What a later map call changes: the layers whose own state moved, with the state they moved to.
+        let before = shared_tail_layers(&l, BASE, 8, 8, &only5, &f).unwrap();
+        let after = shared_tail_layers(&l, BASE, 8, 8, &spans_from(4, 8, s), &f).unwrap();
+        assert_eq!(shared_tail_changes(&before, &after), vec![(0, res), (1, res), (2, res), (3, res), (5, non)]);
+        assert_eq!(shared_tail_changes(&before, &before), Vec::<(u32, Residency)>::new());
+        assert_eq!(shared_tail_changes(&[], &after).len(), 8, "no earlier state: every layer is a change");
+        // Not a shared tail: a tail of each layer's own, one layer, no tail, or a tail that starts below the last level's lie outside the follow.
+        let own = FormatSparse { flags: NONE, tail_stride: 0x1_0000, ..f };
+        assert_eq!(shared_tail_layers(&l, BASE, 8, 8, &only5, &own), None);
+        assert_eq!(shared_tail_layers(&l, BASE, 1, 8, &only5, &f), None);
+        assert_eq!(shared_tail_layers(&l, BASE, 8, 8, &only5, &FormatSparse { tail_size: 0, ..f }), None);
+        assert_eq!(shared_tail_layers(&l, BASE, 8, 8, &only5, &FormatSparse { first_tail_lod: 8, ..f }), None);
+    }
+
+    #[test]
+    fn a_followed_shared_tail_lifts_only_the_refusal_the_generic_route_gave() {
+        let l = layout(9, BC3, 128, 128, 8, 8);
+        let f = fs([256, 256], vk::SparseImageFormatFlags::SINGLE_MIPTAIL, 0, 0x1_0000, 0);
+        let s = l.slice_size;
+        let region = |state| vec![(Part::Tail(Tail { layer: 0 }), state)];
+        let (res, non) = (Residency::Resident, Residency::NonResident);
+        let generic = |spans: &[(u64, u64)], meta: Option<&FormatSparse>| units_of_planes(&l, BASE, 8, 8, spans, &f, None, meta);
+        let follow = |spans: &[(u64, u64)], stencil: bool, meta: Option<&FormatSparse>| {
+            let states = shared_tail_layers(&l, BASE, 8, 8, spans, &f).unwrap();
+            follow_shared_tail(generic(spans, meta), &states, stencil, meta, 8)
+        };
+        // Positive: layers that differ were refused by the generic route; the one region holds memory while any layer's tail does.
+        let only5 = vec![(BASE, BASE + 5 * s), (BASE + 6 * s, BASE + 8 * s)];
+        assert_eq!(generic(&only5, None), Err(name::PRT_SPARSE_SINGLE_MIPTAIL));
+        assert_eq!(follow(&only5, false, None), Ok(region(res)));
+        let none_mapped_but_one = spans_from(1, 8, s);
+        assert_eq!(follow(&none_mapped_but_one, false, None), Ok(region(res)));
+        // Layers that agree: the generic units are the region already, whichever state.
+        assert_eq!(follow(&[], false, None), Ok(region(res)));
+        assert_eq!(follow(&spans_from(0, 8, s), false, None), Ok(region(non)));
+        // Negative: a refusal the layers' tracking does not answer is kept (a part-mapped layer), as is a refusal for states that do not differ.
+        let part = vec![(BASE + 2 * s + 0x100, BASE + 3 * s)];
+        let tracked = shared_tail_layers(&l, BASE, 8, 8, &only5, &f).unwrap();
+        assert_eq!(follow_shared_tail(generic(&part, None), &tracked, false, None, 8), Err(name::PRT_BIND_GRANULARITY));
+        assert_eq!(follow_shared_tail(Err(name::PRT_SPARSE_SINGLE_MIPTAIL), &[res; 8], false, None, 8), Err(name::PRT_SPARSE_SINGLE_MIPTAIL));
+        assert_eq!(follow_shared_tail(Err(name::PRT_SPARSE_SINGLE_MIPTAIL), &tracked[..4], false, None, 8), Err(name::PRT_SPARSE_SINGLE_MIPTAIL),
+            "one state for each layer");
+        // The generic route's units must be the region itself: any other formed units, or a region of another state, are not admitted.
+        assert_eq!(follow_shared_tail(generic(&[], None), &[non; 8], false, None, 8), Err(name::PRT_SPARSE_SINGLE_MIPTAIL));
+        assert_eq!(follow_shared_tail(Ok(vec![(Part::Tail(Tail { layer: 0 }), res), (Part::Unit(Unit { layer: 0, level: 0, block: None, slab: 0 }), res)]),
+            &[res; 8], false, None, 8), Err(name::PRT_SPARSE_SINGLE_MIPTAIL));
+        // The feed follows one part: a stencil plane, or a metadata aspect with parts, keeps the refusal for layers that differ and for layers that agree.
+        let meta = fs([256, 256], vk::SparseImageFormatFlags::SINGLE_MIPTAIL, 0, 0x4_0000, 0);
+        assert!(!meta_parts(&meta, 8).is_empty());
+        assert_eq!(follow(&only5, true, None), Err(name::PRT_SPARSE_SINGLE_MIPTAIL));
+        assert_eq!(follow(&only5, false, Some(&meta)), Err(name::PRT_SPARSE_SINGLE_MIPTAIL));
+        assert_eq!(follow(&[], false, Some(&meta)), Err(name::PRT_SPARSE_SINGLE_MIPTAIL), "the generic units hold a metadata part too");
+        // A metadata entry with no part has nothing the feed could miss: it is provable, and admitted.
+        let empty_meta = FormatSparse { tail_size: 0, ..meta };
+        assert!(meta_parts(&empty_meta, 8).is_empty());
+        assert_eq!(follow(&only5, false, Some(&empty_meta)), Ok(region(res)));
     }
 
     #[test]
@@ -857,7 +1026,7 @@ mod tests {
         // BC1 128 with 8 levels: 192 layers of 0x10000 (a whole-tail image), 12 mapped.
         let l = layout(9, BC1, 128, 128, 8, 192);
         assert_eq!(l.slice_size, 0x1_0000);
-        let f = fs([128, 64], NONE, 0, 0x1_0000, 0x1_0000);
+        let f = fs([512, 256], NONE, 0, 0x1_0000, 0x1_0000);
         let u = units_of(&l, BASE, 192, 8, &spans_from(12, 192, l.slice_size), &f).unwrap();
         assert_eq!((u.len(), count(&u, Residency::Resident)), (192, 12));
     }
@@ -891,7 +1060,7 @@ mod tests {
         let (l, f) = bc3_1024();
         let g = LevelGeom::of(&l);
         let bb = 0x1_0000;
-        // Level 0, block (2, 1): offset in texels (compressed blocks of 4), a whole block.
+        // Level 0, block (2, 1): the device block's texel stride and extent.
         let p = place_of(Part::Unit(Unit { layer: 5, level: 0, block: Some((2, 1)), slab: 0 }), &f, &g, bb, true, true).unwrap();
         assert_eq!(p, Place::Blocks { mip_level: 0, array_layer: 5, offset: [512, 256, 0], extent: [256, 256, 1], bytes: bb });
         // Level 1 (128x128 blocks wide... 512 texels): the whole level is 4 blocks of memory.
@@ -910,8 +1079,8 @@ mod tests {
 
     #[test]
     fn an_edge_block_ends_at_the_level_edge() {
-        // 192x192 BC3 level 0 is 48x48 blocks; the device blocks of 32x32 blocks cut the right and bottom blocks at the edge.
-        let f = fs([32, 32], NONE, 1, 0x1_0000, 0x1_0000);
+        // The 128x128 texel block ends at the 192x192 BC3 mip's edge.
+        let f = fs([128, 128], NONE, 1, 0x1_0000, 0x1_0000);
         let g = [LevelGeom { texel_w: 192, texel_h: 192, width: 48, height: 48, depth: 1 }];
         let p = place_of(Part::Unit(Unit { layer: 0, level: 0, block: Some((1, 1)), slab: 0 }), &f, &g, 0x1_0000, true, true).unwrap();
         assert_eq!(p, Place::Blocks { mip_level: 0, array_layer: 0, offset: [128, 128, 0], extent: [64, 64, 1], bytes: 0x1_0000 });
@@ -925,9 +1094,9 @@ mod tests {
 
     #[test]
     fn the_tail_starts_where_the_device_says_and_never_past_the_chain() {
-        assert_eq!(tail_first(&fs([64, 64], NONE, 3, 0x1_0000, 0), 11), 3);
-        assert_eq!(tail_first(&fs([64, 64], NONE, 3, 0, 0), 11), 11, "a tail of no bytes is no tail");
-        assert_eq!(tail_first(&fs([64, 64], NONE, 11, 0x1_0000, 0), 11), 11);
+        assert_eq!(tail_first(&fs([256, 256], NONE, 3, 0x1_0000, 0), 11), 3);
+        assert_eq!(tail_first(&fs([256, 256], NONE, 3, 0, 0), 11), 11, "a tail of no bytes is no tail");
+        assert_eq!(tail_first(&fs([256, 256], NONE, 11, 0x1_0000, 0), 11), 11);
     }
 }
 

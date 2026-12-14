@@ -53,16 +53,33 @@ pub(crate) use fixm3b1_attachments::{AttachmentRig as Fixm3b1AttachmentRig, carr
 #[cfg(test)]
 pub(crate) use fixm3b1_attachments::{absent_span_input as fixm3b1b_absent_span_input, other_cell_input as fixm3b1b_other_cell_input,
     attachment_view as fixm3b1b_attachment_view};
+mod depthcopy;
 mod diagnostics;
+pub(crate) mod depth_formats;
+#[cfg(test)]
+pub(crate) use target_spec::prt_fault_asked as prt_fault_asked_for_tests;
+#[cfg(test)]
+pub(crate) mod depth_format_proof;
 pub(super) mod depth_layout;
 mod evict;
 mod guestsync;
 mod ledger;
+pub(super) mod alias_probe;
+mod rgb;
 mod msaaattach;
 mod msaamove;
 mod msaaroute;
+mod prtfault;
+mod prtscratch;
+pub use prtscratch::{census_row as prt_scratch_row, note_draw as prt_scratch_note_draw};
+pub use prtfault::name as prt_fault_name;
+pub use prtfault::{census_row as prt_fault_row, EXTRA_DRAWS as PRT_FAULT_EXTRA_DRAWS};
+pub use prtfault::{AskMore as PrtAskMore, ScratchAsk as PrtScratchAsk, ScratchPlan as PrtScratchPlan, Stored as PrtStored, ZRange as PrtZRange};
+pub use prtfault::{Ask as PrtFaultAsk, Cut as PrtFaultCut, Fault as PrtFault, Fill as PrtFaultFill, Piece as PrtFaultPiece, Px as PrtFaultPx};
 mod refill;
 mod samplercap;
+/// The samplers the store holds for S# words alone, for the owners of the direct walk's sampler homes (`direct::resident::owners`).
+pub(crate) use samplercap::LIVE_SAMPLERS;
 pub mod sparse;
 #[cfg(test)]
 pub(crate) use ledger::alias::fiximgc_witnesses as fiximgc_alias_witnesses;
@@ -73,6 +90,8 @@ mod stagingpool;
 mod partclear;
 mod samplemap;
 mod target_spec;
+mod vrsrate;
+pub use vrsrate::{RateAttachment, RateSource};
 #[cfg(test)]
 pub(in crate::gpu::native_frame) use target_spec::{seal_target_fields_fixture, what_if_target_extent_witnesses};
 #[cfg(test)]
@@ -121,6 +140,7 @@ use super::dccextent;
 use super::{bindless, compute, detile, file_host, gpudetile, imagelife, issue, memstat, savefmt, targets};
 
 use depth_layout::{DepthContents, DepthLayout, DsPlane};
+use depth_formats::DepthConv;
 use alias::{in_device_runs, AliasHoles, CreatedHoles, Extent, Reach};
 use cover::Cover;
 use createinfo::*;
@@ -449,6 +469,14 @@ pub mod name {
     /// signed or normalised value is not proven exact (`plane_msaa.rs`); the maintenance8 copy is.
     pub const IMAGE_MSAA_PLANE_CONVERSION: &str = "image_msaa_plane_conversion_unproven";
     pub const IMAGE_MSAA_STENCIL_CLEAR_QUEUE: &str = "image_msaa_stencil_clear_queue";
+    /// Graphics-only work of a multisample move on a live compute queue whose device offers no graphics side batch (`Recorder::graphics_work_offered`): the
+    /// sample-masked attachment pass (a render pass: VUID-vkCmdBeginRendering-commandBuffer-cmdpool) and the copy between a depth plane's scratch and the depth
+    /// aspect of a multisample image (VUID-vkCmdCopyImage-commandBuffer-12449) need a pool that supports GRAPHICS (`msaamove.rs`).
+    pub const IMAGE_MSAA_MOVE_QUEUE: &str = "image_msaa_move_graphics_queue";
+    /// A copy between a buffer and a depth or stencil plane of a one-sample image (VUID-vkCmdCopyBufferToImage-commandBuffer-07739,
+    /// VUID-vkCmdCopyImageToBuffer-commandBuffer-10216: the pool needs GRAPHICS) on a live compute queue whose device offers no graphics side batch
+    /// (`Recorder::graphics_work_offered`): the plane regrow's buffer copies, the refill and the write back of a depth image (`depthcopy.rs`).
+    pub const IMAGE_PLANE_BUFFER_QUEUE: &str = "image_depth_plane_buffer_copy_graphics_queue";
     pub const IMAGE_STENCIL_CLEAR_QUEUE: &str = "image_stencil_clear_queue";
     pub const IMAGE_DEPTH_CLEAR_QUEUE: &str = "image_depth_clear_queue";
     /// A PRT depth/stencil upload needs the graphics capability of its recording family.
@@ -833,6 +861,10 @@ struct Entry {
     bound_writer: Option<(u64, u64)>,
     /// A target's frame-start holes (names), not yet named: see the module doc.
     pending: Vec<String>,
+    /// The hole names a later frame's first touch carried instead of `pending` (fixlive6d, `heldlevels.rs`): when `touch` replaces the pending names by
+    /// `carry_incomplete`, the names it replaced (and the names an earlier carry held), so the owner of `carry_incomplete` is the owner of what it
+    /// carried. Empty for a surface that was never carried, or carried with nothing pending.
+    carried: Vec<String>,
     /// A texture made by a store-only view: the frame-start hole names of its old bytes, not yet named (`defer_start_holes`).
     /// The first read that reaches a (level, layer) the ledger finds unproven names them (`NativeImages::name_deferred_holes`).
     deferred: Vec<String>,
@@ -882,6 +914,11 @@ struct Entry {
     /// writes by draws are writes of the image itself and keep it. Else a read of the plane as a texture is
     /// `image_plane_buffer_write` when a buffer write covered the plane (Vulkan does not mirror a buffer write into an image).
     stencil_absorbed: bool,
+    /// The arena's write stamp at which the stencil plane's never-held bytes were copied into the stencil aspect
+    /// (`heldstencil.rs`, fixlive6c): the aspect holds the memory's bytes as of that stamp, so a buffer write over the plane that is not newer than it is
+    /// in the image (`check_stencil_read`). None means no such copy. Zero marks a copy invalidated by a write,
+    /// so the plane still owes a refill after the arena drops its write record.
+    stencil_served: Option<u64>,
     /// The bind's HTILE carries stencil ([`TargetSpec::stencil_tiled`]).
     stencil_tiled: bool,
     /// The swizzle mode of the stencil plane's memory (DB_STENCIL_INFO, [`TargetSpec::stencil_sw_mode`]): what an image that
@@ -1265,6 +1302,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn owned_device(&self) -> Option<&'static crate::gpu::vk::Ctx> {
         self.device.get().copied()
     }
+
+    /// What the store holds at a flip's display address, as `livepresent::Absence::classify` takes it (read only, nothing is chosen or
+    /// replaced): an image bound at exactly this base; another base's backing range that holds the address (an overlap is named, never taken);
+    /// whether a command fetched it for writing this frame (`attempted`); and authority of an earlier frame or shape, or of a saved block
+    /// that differs. Cost: three ledger lookups, and one pass over the surfaces only when none is at the address.
+    pub(super) fn display_facts(&self, base: u64) -> super::livepresent::DisplayFacts {
+        let entry = self.active.surfaces.get(&base);
+        let image = entry.is_some_and(|e| e.last.is_some());
+        super::livepresent::DisplayFacts {
+            address: base,
+            image,
+            inside_other: !image && self.active.surfaces.iter().any(|(&other, e)| other != base && e.range.is_some_and(|(at, len)| base >= at && base - at < len)),
+            attempted: self.contents.ledger.attempted.range((base, 0)..=(base, u32::MAX)).next().is_some(),
+            earlier_authority: entry.is_some_and(|e| e.native_made || e.prior_shape_wrote || e.stale),
+        }
+    }
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
@@ -1294,6 +1347,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // A clear or a fill of exactly these cells wrote every texel: the arena's older bytes are not owed them.
         if must == Must::Whole {
             self.refill_cleared(base, lo, hi, layers);
+        }
+        // A full depth-only or colour rectangle also supersedes earlier CPU texel
+        // writes. It says nothing about padding, a stencil plane or refill debt. The
+        // watch dates only eligible layers, after validating the actual extent.
+        if must == Must::Whole || (matches!(must, Must::Rect { .. }) && self.rect_may_date(base)) {
+            self.date_whole_write(base, lo, hi, layers, must);
         }
         // The same rule as `mark_written`, over the bytes of the levels and layers recorded.
         self.fills_subtract_written(base, Some((lo, hi, layers)));
@@ -1341,6 +1400,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.contents.ledger.diagnostics.record(|out| out.refuse(span, self.contents.ledger.cmd, image));
         }
         self.contents.ledger.refuse_span(span);
+        // The refused or skipped writer is newer than any bytes a buffer write left the arena over those cells (`refill_refused`).
+        self.refill_refused(base, lo, hi.max(lo), (layers.0, layers.1.max(1)));
     }
 
 
@@ -1363,6 +1424,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// keys) out (a slot is handed out again only after the last frame that used it is finished, `bindless::Slots`) and frees the
     /// image in `reap` once every queue has finished its last use.
     fn bury(&mut self, e: Entry) {
+        self.withdraw_image_home(e.image);
+        if !self.stand.side.is_empty() && e.format == vk::Format::R16_UNORM {
+            self.retire_snapshots(e.image);
+        }
         self.contents.ledger.diagnostics.record(|out| { out.deferred_contents.remove(&e.image); });
         // The change feed stops following it (a sparse image's units, a dense image's layers).
         self.sparse_unfollow(&e);
@@ -1508,35 +1573,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     fn hold_as(&mut self, kind: super::memstat::Kind, buffer: vk::Buffer, memory: vk::DeviceMemory, bytes: u64, pooled: Option<u64>) {
         super::memstat::held(kind, bytes);
-        // (Named in a device fault report: `faultnames`; forgotten where the buffer is destroyed.)
-        super::faultnames::note_held(buffer, bytes, kind.name(), self.contents.ledger.slot);
+        // Fault names query Vulkan only for staging on this store's device.
+        if let Some(device) = self.owned_device() {
+            super::faultnames::note_held(device, buffer, bytes, kind.name(), self.contents.ledger.slot);
+        }
         self.transfers.staging_bytes += bytes;
         self.transfers.staging.push(Staging { buffer, memory, bytes, slot: self.contents.ledger.slot, pooled });
     }
 
-    /// A device buffer of at least `bytes` for a copy that goes through a buffer (a depth plane to a colour image and back: the
-    /// texel layouts differ, so Vulkan has no image to image copy for it). One buffer serves every such copy of the frame, as
-    /// large as the largest so far: a copy waits for the earlier one that read it (the barrier below), where a buffer a copy was
-    /// held until the frame's end made a frame of many copies as large as all of them together. A larger one replaces it and the
-    /// old one goes with the other buffers held until a submit has completed.
-    fn scratch_for(&mut self, io: &mut Io<'_>, bytes: u64) -> Result<vk::Buffer, String> {
+    /// Allocate before opening any graphics side batch. The reuse barrier belongs in the command buffer that actually copies.
+    fn scratch_for(&mut self, bytes: u64) -> Result<stagingretire::PlaneUse, String> {
         let c = self.device();
-        if let Some((buffer, _, size)) = self.transfers.scratch {
-            if size >= bytes {
-                // Vulkan spec, "Synchronization": a write after a read needs an execution dependency; the earlier copy out of the
-                // buffer is a transfer read, this one a transfer write.
-                let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-                unsafe { c.device.cmd_pipeline_barrier(io.rec.cmd(), vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[barrier], &[], &[]) };
-                return Ok(buffer);
-            }
-        }
-        let size = bytes.next_multiple_of(16 << 20);
-        let (buffer, memory) = c.device_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)?;
-        super::faultnames::note_scratch(buffer, size);
-        if let Some((b, m, old)) = self.transfers.scratch.replace((buffer, memory, size)) {
-            self.hold(super::memstat::Kind::PlaneCopy, b, m, old);
-        }
-        Ok(buffer)
+        self.scratch_with(bytes, |size| {
+            let pair = c.device_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)?;
+            super::faultnames::note_scratch(pair.0, size);
+            Ok(pair)
+        })
     }
 
     /// The image behind a guest base (read back, copies).
@@ -1610,6 +1662,34 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    // Failure-only. Pair source candidates with the failed bind by command and
+    // range. Rejecting one candidate does not prove which branch propagated.
+    #[cold]
+    fn trace_depth_failure(&self, site: &'static str, reader: bool, details: impl FnOnce() -> String) {
+        use std::sync::{OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}};
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        static SOURCES: AtomicUsize = AtomicUsize::new(0);
+        static READERS: AtomicUsize = AtomicUsize::new(0);
+        if !self.retirement.live_retire || !*ENABLED.get_or_init(|| std::env::var("DS_LIVE_DEPTH_TRACE").as_deref() == Ok("1")) {
+            return;
+        }
+        let (counter, cap) = if reader { (&READERS, 16) } else { (&SOURCES, 64) };
+        if counter.load(Relaxed) >= cap || counter.fetch_add(1, Relaxed) >= cap { return; }
+        crate::info!("NFRAME LIVE depth_probe cmd={} site={site} {}", super::compute::cmd_name(self.contents.ledger.cmd), details());
+    }
+
+    fn trace_depth_reader(&self, words: &[u32; 8], write: bool, uses: ImageUses, site: &'static str, why: &'static str) {
+        if why == name::SURFACE_ALIAS { self.trace_alias_binding(words, write, uses, site); }
+        if why != name::IMAGE_GUEST_DEPTH_UNSERVED { return; }
+        self.trace_depth_failure(site, true, || {
+            let t = Tsharp::decode(words);
+            let owner = self.canon(t.base);
+            let held = self.active.surfaces.get(&owner).map(|e| (e.format, e.width, e.height, e.samples, e.range, e.stencil));
+            format!("texture={:#x} write={write} dims={}x{} format={} words={words:x?} owner={owner:#x} held={held:x?}",
+                t.base, t.width, t.height, t.format)
+        });
+    }
+
     /// A recorded or skipped command wrote the guest memory `r`: a fill proven earlier no longer holds where `r` lies. A buffer
     /// write (`buffer`) over a stencil plane that is not a fill (a fill is taken by `memory_filled` right after) is not in the
     /// stencil aspect; a write of the image itself (a skipped draw's target) is. Cost: a pass over the depth images with a
@@ -1617,11 +1697,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn void_memory(&mut self, r: GuestRange, buffer: bool) {
         self.stand.epoch += 1;
         let end = r.base.saturating_add(r.len);
-        if buffer {
+        if buffer && r.base < end {
             for db in self.depth_bindings.stencil_of.values() {
                 if let Some(e) = self.active.surfaces.get_mut(db) {
                     if e.stencil.is_some_and(|(b, l)| b < end && r.base < b.saturating_add(l)) {
                         e.stencil_absorbed = false;
+                        e.invalidate_stencil_copy();
                     }
                 }
             }
@@ -1716,12 +1797,32 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             reasons.extend(proof.err());
             return reasons;
         }
-        if family_of(e) != family_of_spec(&s) {
+        if family_of(e) != family_of_spec(&s)
+            && self.declared_texture_alias(&s, write, uses).is_none()
+            && !self.may_remake_texture_alias(&s, write, uses)
+        {
+            // The other format of the held image's sRGB pair over a refused writer's cells: that writer names it (`twin_view_refusal`).
+            if let Some(why) = self.twin_view_refusal(&s, write, uses) {
+                reasons.push(why);
+                return reasons;
+            }
             // Another shape of the memory: the reshape rule decides (a refusal is the only thing it can say before it acts).
             let Some((held, parked)) = self.reshape_facts(t.base) else { return reasons };
-            let ask = AskedShape { family: family_of_spec(&s), stencil: vkformat::has_stencil(s.format), plane_of_held, write };
+            let twin = if uses.compared && !write && !parked.is_empty() && self.owned_device().is_some() {
+                Some(self.observed_texture_format(&s, write, uses)).filter(|&format| format != s.format)
+            } else { None };
+            let family = match self.parked_compare_family(&s, twin) {
+                Ok(family) => family,
+                Err(why) => {
+                    reasons.push(why);
+                    return reasons;
+                }
+            };
+            let ask = AskedShape { family, stencil: vkformat::has_stencil(s.format), plane_of_held, write };
             match reshape_of(&held, &ask, &parked) {
-                Reshape::Refuse => reasons.push(reshape_refusal(&held.family, &ask.family, self.transfer_caps())),
+                // A read the arena transfer serves (`read_reshape_served`) is not a refusal; the act still refuses where the write-back does.
+                Reshape::Refuse if !self.read_reshape_served_for(t.base, &ask, self.observed_texture_format(&s, write, uses), uses.compared) => reasons.push(reshape_refusal(&held.family, &ask.family, self.transfer_caps())),
+                Reshape::Refuse => {}
                 Reshape::Keep => reasons.push(name::SURFACE_ALIAS),
                 _ => {},
             }
@@ -1735,7 +1836,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // Only the levels a fetch of the program reaches; a level of them nothing ever wrote into the image is the arena's and the act serves it
         // (`serve_never_held`, fixlive6), so the survey names neither check for it.
         let (lo, hi) = tsharp::read_levels(&s.t, uses, write);
-        let served = reads && self.serves_never_held(t.base, (lo, hi), layers);
+        let reader = refill::heldlevels::Reader::of_tsharp(&s.t.raw);
+        let served = reads && self.serves_never_held(t.base, (lo, hi), layers, reader);
         // A kind the device has no refill route for is refused by that route's own name (`never_held_refusal`), as the act does.
         if let Some(why) = served.then(|| self.never_held_refusal(e)).flatten() {
             reasons.push(why);
@@ -1748,7 +1850,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         if reads {
-            let runs = if served { refill::heldlevels::runs_without(lo, hi, |l| self.level_never_held(t.base, e, l)) } else { vec![(lo, hi)] };
+            let runs = if served { refill::heldlevels::runs_without(lo, hi, |l| self.level_never_held(t.base, e, l, reader)) } else { vec![(lo, hi)] };
             if let Some((why, _, _)) = runs.into_iter().find_map(|(a, b)| self.unproven_view(t.base, t.base, a, b, layers)) {
                 reasons.push(why);
             }
@@ -1867,7 +1969,8 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         let stand_before = if D::ENABLED { self.stand.notes.len() } else { 0 };
         // The T#'s compression flag is set before the first check of the use (`dccflag.rs`), then the cells a buffer write left the arena
         // newer bytes of are served before it (outside any rendering instance).
-        let checked = self.preflight_texture_planes(io.arena, tsharp, write, uses)?;
+        let checked = self.preflight_texture_planes(io.arena, tsharp, write, uses)
+            .inspect_err(|&why| self.trace_depth_reader(tsharp, write, uses, "preflight", why))?;
         // A distinct colour shape's compression state belongs to the image
         // selected by reshape, not the depth image that may be parked there.
         if checked.is_some() || tsharp[6] & DCC_ENABLE == 0
@@ -1875,8 +1978,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         {
             self.note_texture_compression(tsharp)?;
         }
-        self.refill_for_texture(io, tsharp, write, uses, checked.as_ref())?;
-        let s = self.texture_surface(io, tsharp, write, uses, checked, window)?;
+        self.refill_for_texture(io, tsharp, write, uses, checked.as_ref())
+            .inspect_err(|&why| self.trace_depth_reader(tsharp, write, uses, "refill", why))?;
+        let s = self.texture_surface(io, tsharp, write, uses, checked, window)
+            .inspect_err(|&why| self.trace_depth_reader(tsharp, write, uses, "surface", why))?;
         self.note_compression(s.base, tsharp[6] & DCC_ENABLE != 0);
         // A read of a surface only refused or skipped writers touched: the frame did not produce its contents. A depth
         // image's two planes are read by their own bases (the stencil plane's base is not the image's), each named once.
@@ -1910,8 +2015,13 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         {
             let v = Tsharp::decode(tsharp);
             let (lo, hi) = tsharp::read_levels(&v, uses, write);
-            if let Some((why, _, _)) = self.unproven_view(image, s.base, lo, hi, texture_layers(tsharp)) {
-                return Err(why);
+            if let Some((why, _, refused)) = self.unproven_view(image, s.base, lo, hi, texture_layers(tsharp)) {
+                if write || refused || image != s.base || (lo, hi) != (0, 0) || texture_layers(tsharp) != (0, 1)
+                    || !matches!(why, hole::IMAGE_CONTENTS_UNPROVEN | hole::READ_BEFORE_WRITE)
+                    || !self.rgb_sample(&s, uses)
+                {
+                    return Err(why);
+                }
             }
         }
         if !write && self.contents.ledger.read_needs_name_of(image, s.base) {
@@ -1949,6 +2059,9 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn claim_attachment_clears(&mut self, colors: &[ColorClearJob], depth: Option<&DepthClearJob>) -> Result<super::targets::DepthLoad, &'static str> {
+        if !colors.is_empty() {
+            self.refresh_carried_meta();
+        }
         let validate = self.validate_color_clears(colors).and_then(|()| {
             if let Some(clear) = depth {
                 let (lo, hi) = clear.meta.void_range();
@@ -1959,11 +2072,22 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         });
         if D::ENABLED && validate.is_err() { self.observe_clear_claims(colors, depth); }
         validate?;
-        let depth = depth.map_or(Ok(Default::default()), |clear| self.claim_depth_clear(clear))?;
+        depth.map_or(Ok(Default::default()), |clear| {
+            let result = self.validate_depth_clear_claim(clear);
+            self.observe_image_result(issue::allwhy::ImageStage::DepthClearClaim, &result, || Some(clear.region()));
+            result.map(|()| clear.load())
+        })
+    }
+
+    fn take_attachment_clears(&mut self, colors: &[ColorClearJob], depth: Option<&DepthClearJob>) {
+        // LiveImages holds the image lock across the begin and the consumption.
         for clear in colors {
             self.take_color_clear(clear);
         }
-        Ok(depth)
+        if let Some(clear) = depth {
+            let (lo, hi) = clear.meta.void_range();
+            self.refills.meta.take(lo, hi);
+        }
     }
 
     fn finish_color_clears(&mut self, clears: &[ColorClearJob], end: Option<&Arc<super::draw::color_pass::End>>) {
@@ -1978,7 +2102,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         // The area is texels of the one level, in that level's extent (Vulkan "Conventional Images").
         let extent = target_spec::mip_extent(e.width, e.height, level);
         let Some(area) = cover::clip(area, extent) else { return };
-        self.alias_write_extent(base, Some((level, level, layers)));
+        self.alias_refused_extent(base, Some((level, level, layers)));
         self.contents.ledger.refuse_color_area(base, level, layers, area, extent);
         if D::ENABLED {
             let image = self.active.surfaces[&base].image;
@@ -1993,14 +2117,76 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         }
     }
 
+    fn fresh_rgb_target(&self, surface: &Surface) -> bool {
+        self.rgb_start(surface)
+    }
+
+    fn sampled_rgb_current(&self, surface: &Surface, uses: ImageUses) -> bool {
+        self.rgb_sample(surface, uses)
+    }
+
     fn record_color_stores(&mut self, writes: &[Option<super::draw::color_pass::Read>], end: &Arc<super::draw::color_pass::End>, at: compute::At) {
         for write in writes.iter().flatten() {
             let base = write.surface.base;
             if self.active.surfaces.get(&base).is_some_and(|e| e.image == write.surface.image) {
-                self.mark_written_cover(base, write.level, write.level, write.layers, Must::Nothing);
-                self.contents.ledger.color_store(base, write.level, write.layers, end, at);
+                if end.rgb_image.is_some() {
+                    // Invalidate overlapping cells, never lend, alias-copy,
+                    // or publish the backing bytes of an RGB-only result.
+                    let eligible = writes.len() == 1 && end.rgb_image == Some(write.surface.image)
+                        && write.level == 0 && write.layers == (0, 1) && write.samples == 1
+                        && self.rgb_start(&write.surface);
+                    self.mark_written_cover_with(base, write.level, write.level, write.layers, Must::Nothing, false);
+                    let ledger = &mut self.contents.ledger;
+                    let cell = (base, write.level, write.layers.0);
+                    ledger.unprove_rgb_start(cell);
+                    if let Some((a, b)) = self.active.surfaces[&base].cell_span(0, 0) {
+                        let stamp = ledger.latest.get(&base).copied().unwrap_or(0);
+                        ledger.homes.put(a, b, ledger::Home::Unknown(hole::IMAGE_CONTENTS_UNPROVEN), stamp);
+                        if eligible && stamp != 0 {
+                            ledger.color_store(base, write.level, write.layers, end, at);
+                        }
+                    }
+                } else {
+                    let mut must = end.first_cover(at, write);
+                    if let Must::Rect { rect, extent } = must {
+                        let e = &self.active.surfaces[&base];
+                        // A write to an unbound sparse block is discarded: the rectangle is kept only where every block under it is bound.
+                        let unbacked = e.sparse.and_then(|_| self.sparse_opening_unbacked(e, write.level, write.layers.0, rect, extent));
+                        if e.sparse.is_some() && self.retirement.live_retire {
+                            static REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                            if crate::gpu::native_frame::draw::attachment_probe(base, &REPORTS) {
+                                crate::info!("NFRAME LIVE sparse_opening cell={:x?} rect={rect:?} extent={extent:?} image={:?} refused={unbacked:?}",
+                                    (base, write.level, write.layers.0), e.image);
+                            }
+                        }
+                        if self.stand.on || self.canon(base) != base || e.volume
+                            || write.samples != 1 || e.samples != write.samples
+                            || write.layers.1 != 1 || write.layers.0 >= e.layers || write.level >= e.levels
+                            || target_spec::mip_extent(e.width, e.height, write.level) != extent
+                            || e.format != write.surface.format || e.aspect != vk::ImageAspectFlags::COLOR
+                            || write.surface.aspect != e.aspect || write.surface.image_aspect != e.aspect
+                            // A sparse layer with unmapped bytes elsewhere is settled block by block by `unbacked`.
+                            || unbacked.is_some() || e.dense.is_some() || (e.sparse.is_none() && !e.device_value.is_empty())
+                            || e.stale || e.incomplete || e.replay_map_order_unproven()
+                            || self.refill_view_owed(base, (write.level, write.level), write.layers)
+                        {
+                            must = Must::Nothing;
+                        }
+                    }
+                    // A kept opening proof over the level's whole extent also rewrote the cell's DCC keys (`dcckeys::target_proved_dcc_overwrite`).
+                    let whole = matches!(must, Must::Rect { rect, extent } if rect == (0, 0, extent.0, extent.1));
+                    self.mark_written_cover(base, write.level, write.level, write.layers, must);
+                    self.contents.ledger.color_store(base, write.level, write.layers, end, at);
+                    if whole {
+                        self.target_proved_dcc_overwrite(base, write.level, write.layers.0);
+                    }
+                }
             }
         }
+    }
+
+    fn htile_rate_attachment(&mut self, io: &mut Io<'_>, source: RateSource, caps: &crate::gpu::offer::FsrCaps) -> Result<RateAttachment, &'static str> {
+        self.build_htile_rate(io, source, caps)
     }
 
     fn depth_preflight(&self, rec: &dyn Recorder, regs: &Regs, range: super::issue::barrier::Subresources, pattern: super::issue::barrier::Held, custom: bool, caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> {
@@ -2080,6 +2266,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.refill_overwritten_evaluated::<false, _>(base, level, rects, &mut |_, _| {}, evaluation);
     }
 
+    fn store_proved_dcc_overwrite(&mut self, words: &[u32; 8], base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
+        NativeImages::store_proved_dcc_overwrite(self, words, base, level, rects)
+    }
+
     fn refill_for_slots(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {
         NativeImages::refill_for_slots(self, io)
     }
@@ -2089,7 +2279,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         if let Some(contents) = self.active.surfaces.get(&base).and_then(|e| e.depth_contents.as_deref()) {
             let plane = if stencil { DsPlane::Stencil } else { DsPlane::Depth };
             if !contents.missing(plane, layers) {
-                holes.retain(|h| if stencil { h.name != name::TARGET_STENCIL } else { !matches!(h.name.as_str(), name::TARGET_HTILE | "target_depth") });
+                holes.retain(|h| {
+                    if contents.restore_gap_only && h.name == hole::ARENA_GAP { return false }
+                    if stencil { h.name != name::TARGET_STENCIL } else { !matches!(h.name.as_str(), name::TARGET_HTILE | "target_depth") }
+                });
             }
         }
         holes
@@ -2151,6 +2344,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.sampler_inner_with::<true>(words, compare, uses, Some(visit))
     }
 
+    fn compare_snapshot(&mut self, io: &mut Io<'_>, words: &[u32; 8], source: Surface) -> Result<Option<Surface>, &'static str> {
+        self.d16_snapshot(io, words, source)
+    }
+
     fn depth_compare_format(&mut self, format: vk::Format) -> bool {
         *self.sampler_cache.compare_formats.entry(format).or_insert_with(|| Self::depth_compare_offer(format))
     }
@@ -2204,6 +2401,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             self.refills.voided.add(a, b);
         }
         // A skipped draw's target write is the image's own write, not a buffer write over its memory.
+        self.refills.meta_writes.probe_note(r.base, r.base.saturating_add(r.len), if image { "skip-image" } else { "skip-buffer" }, None);
         self.void_memory(r, !image);
         self.homes_skipped_wrote(r);
         // A skipped draw's target write is the image's own: only a command that is not an image write puts words over a DCC range.
@@ -2212,11 +2410,16 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         }
     }
 
+    fn dispatch_fill(&mut self, io: &mut Io<'_>, r: GuestRange, word: u32, byte: Option<u8>, receipt: Option<issue::seam::RecordedFill>) {
+        self.publish_fill(io, r, word, byte, receipt);
+    }
+
     fn memory_written(&mut self, r: GuestRange) {
-        self.stencil_meta_memory_written(r.base, r.base.saturating_add(r.len));
         // A recorded write after a skipped one makes the bytes its own.
         self.refills.voided.remove(r.base, r.base.saturating_add(r.len));
+        self.refills.meta_writes.probe_note(r.base, r.base.saturating_add(r.len), "buffer", None);
         self.void_memory(r, true);
+        self.stencil_meta_memory_written(r.base, r.base.saturating_add(r.len));
         self.homes_memory_written(r);
         self.count_dcc_buffer_write(r, false);
         // The cells of the images over those bytes hold older ones: refilled from the arena where they are read or written next.
@@ -2224,10 +2427,12 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn memory_write_unknown(&mut self) {
+        self.forget_dispatch_fills();
         self.void_unknown_writes(None);
     }
 
     fn memory_write_unknown_reach(&mut self, reach: &RangeSet) {
+        self.forget_dispatch_fills();
         self.void_unknown_writes(Some(reach));
     }
 
@@ -2238,8 +2443,22 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         }
         // The decode is the lax one (the geometry the metadata size needs), as for the extent of the write itself.
         let spec = texture_spec_view(tsharp, true, ImageUses::default(), true).ok();
-        if let Some((first, end)) = texture_dcc_write_void(tsharp, spec.as_ref()) {
+        let Some(whole) = texture_dcc_write_void(tsharp, spec.as_ref()) else { return };
+        // The store may reach the levels and layers its T# views (the ones `refused_storage_write` refuses), so only their metadata is voided; a
+        // shape whose per-subresource place is not proven keeps the whole range from the T#'s address.
+        if spec.as_ref().is_none_or(|s| s.levels == 1 && s.layers == 1) {
+            let (first, end) = whole;
             self.refills.meta.take(first, end);
+            self.refills.meta_writes.probe_skip_storage(first, end, tsharp, spec.as_ref());
+            self.meta_writes_note(first, end);
+            return;
+        }
+        let parts = spec.as_ref()
+            .and_then(|s| texture_dcc_view_parts(s, view_range(&Tsharp::decode(tsharp)), texture_layers(tsharp)))
+            .unwrap_or_else(|| vec![whole]);
+        for (first, end) in parts {
+            self.refills.meta.take(first, end);
+            self.refills.meta_writes.probe_skip_storage(first, end, tsharp, spec.as_ref());
             self.meta_writes_note(first, end);
         }
     }
@@ -2292,12 +2511,14 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         };
         if let Some((first, end)) = range {
             self.refills.meta.take(first, end);
+            self.refills.meta_writes.probe_note(first, end, "skip-target", None);
             self.meta_writes_note(first, end);
         }
         // The CMASK and FMASK planes of a colour target the draw would have written (covcb2m).
         if let Some(slot) = color_slot {
             for (first, end) in color_aux_write_void(regs, slot).into_iter().flatten() {
                 self.refills.meta.take(first, end);
+                self.refills.meta_writes.probe_note(first, end, "skip-aux", None);
                 self.meta_writes_note(first, end);
             }
         }
@@ -2305,6 +2526,8 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn meta_filled(&mut self, r: GuestRange, word: u32) {
         self.refills.meta.add(r.base, r.base.saturating_add(r.len), word);
+        self.refills.meta_writes.probe_note(r.base, r.base.saturating_add(r.len), "fill", Some(u64::from(word)));
+        self.meta_carry_note(r.base, r.base.saturating_add(r.len));
         // The fill is a GPU write of those bytes: the game's memory does not hold them (`images/dcckeys.rs`).
         self.meta_writes_note(r.base, r.base.saturating_add(r.len));
         // A whole fill of a compressed surface's metadata with an uncompressed word makes its data bytes plain (`images/metastate.rs`, ALIAS-12).
@@ -2495,8 +2718,20 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         NativeImages::start_holes(self, base)
     }
 
+    fn prt_fault_pieces(&self, arena: &dyn Arena, base: u64, layers: (u32, u32), ask: &PrtFaultAsk) -> Result<Option<PrtFaultCut>, &'static str> {
+        NativeImages::prt_fault_pieces(self, arena, base, layers, ask)
+    }
+
+    fn prt_fault_scratch_plan(&self, arena: &dyn Arena, base: u64, layers: (u32, u32), ask: &PrtScratchAsk) -> Result<Option<PrtScratchPlan>, &'static str> {
+        NativeImages::prt_fault_scratch_plan(self, arena, base, layers, ask)
+    }
+
+    fn prt_fault_scratch(&mut self, base: u64, layers: (u32, u32), level: u32) -> Result<Surface, &'static str> {
+        NativeImages::prt_fault_scratch(self, base, layers, level)
+    }
+
     fn refused_write(&mut self, base: u64) {
-        self.alias_write_extent(base, None);
+        self.alias_refused_extent(base, None);
         let base = self.canon(base);
         let layers = self.whole_layers(base);
         self.refuse_view(base, 0, 0, layers);
@@ -2528,18 +2763,57 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn mark_depth_cover(&mut self, base: u64, level: u32, layers: (u32, u32), aspects: vk::ImageAspectFlags, must: Must) {
         self.alias_depth_dependencies(base, layers, aspects);
+        // The write's own aspects say whether its row may have reached the STENCIL aspect (`heldstencil.rs`, the per-aspect ledger).
+        let saved = self.contents.ledger.depth_only_of;
+        self.contents.ledger.depth_only_of = (!aspects.contains(vk::ImageAspectFlags::STENCIL)).then_some(base);
         if aspects.contains(vk::ImageAspectFlags::DEPTH) {
             self.mark_written_cover(base, level, level, layers, must);
         } else {
             self.stand.epoch += 1;
             self.contents.ledger.record_plane_cover(base, (level, level), layers, &Must::Nothing, false);
         }
+        self.contents.ledger.depth_only_of = saved;
+    }
+
+    fn refused_color_target(&mut self, spec: &TargetSpec, regs: &Regs, slot: u32) {
+        self.alias_refused_color_target(spec, regs, slot);
+        self.refuse_view(self.canon(spec.base), spec.mip, spec.mip, spec.store_layers());
+    }
+
+    fn refused_storage_group(&mut self, t: &Tsharp, group: &issue::seam::SkippedStorageGroup) {
+        let (lo, hi) = view_range(t);
+        let layers = texture_layers(&t.raw);
+        self.alias_refused_group(t, Some((lo, hi, layers)), group);
+        self.refuse_view(self.canon(t.base), lo, hi, layers);
+    }
+
+    fn refused_storage_with_colors(&mut self, t: &Tsharp, regs: &Regs) {
+        let (lo, hi) = view_range(t);
+        let layers = texture_layers(&t.raw);
+        self.alias_refused_storage_with_colors(t, Some((lo, hi, layers)), regs);
+        self.refuse_view(self.canon(t.base), lo, hi, layers);
+    }
+
+    fn refused_storage_write(&mut self, t: &Tsharp) {
+        let (lo, hi) = view_range(t);
+        let layers = texture_layers(&t.raw);
+        self.alias_refused_storage(t, Some((lo, hi, layers)));
+        self.refuse_view(self.canon(t.base), lo, hi, layers);
     }
 
     fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
-        self.alias_write_extent(base, Some((lo, hi, layers)));
+        self.alias_refused_extent(base, Some((lo, hi, layers)));
         let base = self.canon(base);
         self.refuse_view(base, lo, hi, layers);
+    }
+
+    fn refused_depth_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), aspects: vk::ImageAspectFlags) {
+        let saved = self.contents.ledger.depth_only_of;
+        // The canonical base is the one the row is made under (`refused_write_levels`).
+        let canon = self.canon(base);
+        self.contents.ledger.depth_only_of = (!aspects.contains(vk::ImageAspectFlags::STENCIL)).then_some(canon);
+        self.refused_write_levels(base, lo, hi, layers);
+        self.contents.ledger.depth_only_of = saved;
     }
 
     fn set_command(&mut self, seq: u64) {
@@ -2942,7 +3216,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn display_source(&self, base: u64) -> Result<Option<Surface>, &'static str> {
-        let Some(surface) = self.written(base) else { return Ok(None) };
+        let Some(surface) = self.written(base) else {
+            super::livepresent::note_absence(super::livepresent::Absence::classify(self.display_facts(base)));
+            return Ok(None);
+        };
         if surface.aspect == vk::ImageAspectFlags::COLOR {
             let area = (0, 0, surface.extent.width, surface.extent.height);
             if let Some(hole) = self.color_load_holes(&surface, (0, 1), area).first() {
@@ -3016,7 +3293,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
                         return Err("probe_held_image_depth_plane_unproved");
                     }
                     self.check_sampled_depth(entry, spec)?;
-                    if entry.depth_layout.is_some_and(|layout| arena.gpu_written(layout.depth.range())) {
+                    if entry.depth_layout.is_some_and(|layout| layout.depth.is_some_and(|z| arena.gpu_written(z.range()))) {
                         return Err(name::IMAGE_PLANE_BUFFER_WRITE);
                     }
                 } else {
@@ -3044,10 +3321,85 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn set_live_retire(&mut self) {
         self.retirement.live_retire = true;
+        self.refills.meta_writes.enable_dcc_probe();
     }
 
     fn set_live_flight(&mut self, flight: Arc<super::lockstat::Flight>) {
         self.retirement.flight = Some(flight);
+    }
+
+    fn live_cell_range(&self, surface: Surface, layer: u32) -> Option<GuestRange> {
+        self.live_view_layer(surface, layer, (layer, 1))
+    }
+
+    fn live_view_layer(&self, surface: Surface, layer: u32, layers: (u32, u32)) -> Option<GuestRange> {
+        let e = self.active.surfaces.get(&surface.base)?;
+        let end = layers.0.checked_add(layers.1)?;
+        if layers.0 > layer || layer >= end || end > e.layers { return None; }
+        if !self.contents.ledger.track || D::SAVED_REPLAY || e.image != surface.image
+            || e.levels != 1 || layer >= e.layers || e.samples != 1
+            || (e.volume && (e.depth != surface.extent.depth || e.layers != 1 || e.levels != 1))
+            || e.aspect != vk::ImageAspectFlags::COLOR || surface.image_aspect != e.aspect || surface.aspect != e.aspect
+            || (surface.extent.width, surface.extent.height) != (e.width, e.height)
+        { return None; }
+        if e.layers > 1 {
+            // The command must name this exact view. Being in the same
+            // image, or in some larger view, does not establish a write.
+            let key = ViewKey {
+                ty: vk::ImageViewType::TYPE_2D_ARRAY.as_raw(), format: surface.format.as_raw(), aspect: e.aspect.as_raw(),
+                comps: [0; 4], levels: (0, 1), layers, min_lod: 0, slices: (0, 0), purpose: Purpose::Storage,
+            };
+            if surface.view == vk::ImageView::null() || e.views.get(&key) != Some(&surface.view) { return None; }
+        }
+        if e.layers > 1 || e.volume || e.sparse.is_some() || e.dense.is_some() {
+            let range = if e.compressed() {
+                if !self.meta_plain_of(surface.base, e) { return None; }
+                e.ordered_source_shape(surface.base, layer)?
+            } else { e.ordered_source_layer(surface.base, layer)? };
+            return self.ordered_bound_cell(e, surface.base, 0, layer, range).then_some(range);
+        }
+        let (base, end) = e.cell_span(0, 0)?;
+        (base == surface.base && base < end).then(|| GuestRange { base, len: end - base })
+    }
+
+    fn live_cell_stamps(&self, surface: Surface, layer: u32, rect: CoverRect) -> Option<(GuestRange, u64, u64)> {
+        self.live_view_stamps(surface, layer, (layer, 1), rect)
+    }
+
+    fn live_view_stamps(&self, surface: Surface, layer: u32, layers: (u32, u32), rect: CoverRect) -> Option<(GuestRange, u64, u64)> {
+        let (w, h) = (surface.extent.width, surface.extent.height);
+        if cover::clip(rect, (w, h)) != Some((0, 0, w, h)) { return None; }
+        self.live_complete_stamps(surface, layer, layers)
+    }
+
+    fn live_dispatch_prior(&self, base: u64, image: vk::Image, layers: (u32, u32)) -> bool {
+        if !self.retirement.live_retire || !self.contents.ledger.track || D::SAVED_REPLAY || layers.1 == 0 { return false; }
+        let Some(end) = layers.0.checked_add(layers.1) else { return false };
+        let Some(e) = self.active.surfaces.get(&base) else { return false };
+        if end > e.layers || e.image != image || image == vk::Image::null() || e.levels != 1 || e.samples != 1
+            || e.aspect != vk::ImageAspectFlags::COLOR || e.stale || e.incomplete || e.prior_shape_wrote
+            || !e.pending.is_empty() || !e.carried.is_empty() || !e.deferred.is_empty()
+            || (e.compressed() && !self.meta_plain_of(base, e))
+        { return false; }
+        let ledger = &self.contents.ledger;
+        (layers.0..end).all(|layer| {
+            let k = (base, 0, layer);
+            ledger.recorded.contains(&k) && ledger.cover_full(&k)
+                && !ledger.dropped.contains(&k) && !ledger.refused.contains(&k) && !ledger.pending_color_store(k)
+                && self.writer_cell_proven(base, e, 0, layer)
+        })
+    }
+
+    fn live_complete_stamps(&self, surface: Surface, layer: u32, layers: (u32, u32)) -> Option<(GuestRange, u64, u64)> {
+        let r = self.live_view_layer(surface, layer, layers)?;
+        let ledger = &self.contents.ledger;
+        let key = (surface.base, 0, layer);
+        if !ledger.recorded.contains(&key) || !ledger.cover_full(&key) || ledger.refused.contains(&key)
+        { return None; }
+        let stamp = *ledger.latest_layer.get(&(surface.base, layer))?;
+        let (rows, more) = ledger.homes.trace_sample(r.base, r.base + r.len);
+        let &[(lo, hi, ledger::homes::Home::Cell { base, level: 0, layer: owner }, home)] = rows.as_slice() else { return None };
+        (!more && base == surface.base && owner == layer && (lo, hi) == (r.base, r.base + r.len)).then_some((r, stamp, home))
     }
 
     fn live_caller(&mut self, slot: usize) {
@@ -3081,6 +3433,8 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn apply_sparse_depth(&mut self, io: &mut Io<'_>, changes: &[sparse::feed::ImageChange]) {
+        // The live feed delivers depth changes here without going through queued map work.
+        self.invalidate_remapped_lends(&[], changes);
         if let Err(why) = self.sparse_remap(io, changes) {
             io.holes.hole(Hole::new(why, 0));
         }
@@ -3106,6 +3460,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn reap(&mut self, gate: &dyn super::issue::seam::RetireGate) {
+        self.forget_dispatch_fills();
         self.stamp_staging();
         self.depth_bindings.depth_moves.reap(gate, &self.active.placer);
         // Surfaces over memory an event rewrote (`streamnote`) are retired first; the gate frees them once every queue is done with them.
@@ -3114,6 +3469,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn retire_ranges(&mut self, gone: &[(u64, u64)]) {
+        self.forget_dispatch_fills();
         self.retire_gone(gone);
     }
 
@@ -3157,6 +3513,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.frame_start_meta();
         self.frame_census.fill_lines.clear();
         self.frame_census.target_lines.clear();
+        self.forget_dispatch_fills();
         self.guest_reads.syncs = [0; 3];
         self.guest_reads.readers.get_mut().clear();
         if D::CENSUS {
@@ -3204,7 +3561,7 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
         {
             crate::warn!("native images: replay sparse binds at teardown: {why}");
         }
-        if self.transfers.scratch.is_none() && self.depth_bindings.depth_moves.is_empty() && self.sparse.discarded.is_empty() && self.active.surfaces.is_empty() && self.contents.parked.is_empty() && self.retirement.graveyard.is_empty() && self.retirement.doomed.is_empty() && self.depth_bindings.lent.is_empty() && self.sampler_cache.samplers.is_empty() && self.sampler_cache.sampler_states.is_empty() && self.transfers.staging.is_empty() && self.stand.side.is_empty() && self.active.placer.is_empty() {
+        if self.transfers.scratch.is_none() && self.depth_bindings.depth_moves.is_empty() && self.depth_bindings.prt_scratch.is_empty() && self.sparse.discarded.is_empty() && self.active.surfaces.is_empty() && self.contents.parked.is_empty() && self.retirement.graveyard.is_empty() && self.retirement.doomed.is_empty() && self.depth_bindings.lent.is_empty() && self.sampler_cache.samplers.is_empty() && self.sampler_cache.sampler_states.is_empty() && self.transfers.staging.is_empty() && self.stand.side.is_empty() && self.active.placer.is_empty() {
             return;
         }
         // Device objects exist only in a store that made one (`device`): a store that holds entries and made none holds handles no device
@@ -3217,6 +3574,7 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
         unsafe {
             c.wait_idle();
             self.depth_bindings.depth_moves.free(&self.active.placer);
+            self.depth_bindings.prt_scratch.free(&self.active.placer);
             let mut sides: Vec<Entry> = self.stand.side.drain().map(|(_, sd)| sd.entry).collect();
             sides.extend(self.depth_bindings.lent.entries());
             for e in self.retirement.graveyard.drain(..).chain(self.retirement.doomed.drain(..).map(|d| d.0)).chain(self.contents.parked.drain().flat_map(|(_, v)| v.into_iter().map(|p| p.e))).chain(sides).chain(self.active.surfaces.drain().map(|(_, e)| e)) {
@@ -3243,7 +3601,8 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
             }
         }
         self.release_staging();
-        if let Some((buffer, memory, _)) = self.transfers.scratch.take() {
+        let Some(slots) = self.transfers.scratch.take() else { return };
+        for (buffer, memory, _) in (*slots).into_iter().flatten() {
             super::faultnames::forget(buffer);
             unsafe {
                 c.device.destroy_buffer(buffer, None);

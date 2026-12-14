@@ -11,12 +11,12 @@ use crate::gpu::native_frame::images::alias::stencil_msaa::{stencil_split, Stenc
 use crate::gpu::native_frame::images::depth_layout::{DepthLayout, PlaneLayout};
 use crate::gpu::native_frame::images::msaaroute::{Counts, MsaaCaps};
 
-const DEPTH: u64 = 0x100_0000;
-const STENCIL: u64 = 0x300_0000;
-const LAYERS: u32 = 2;
+pub(super) const DEPTH: u64 = 0x100_0000;
+pub(super) const STENCIL: u64 = 0x300_0000;
+pub(super) const LAYERS: u32 = 2;
 
 /// A made-up device report: the fused kernels, the bitwise copy and a scratch of every size at 2, 4 and 8 samples (or none of them).
-fn caps(route: bool) -> TransferCaps {
+pub(super) fn caps(route: bool) -> TransferCaps {
     let all = [vk::SampleCountFlags::TYPE_2 | vk::SampleCountFlags::TYPE_4 | vk::SampleCountFlags::TYPE_8; 5] as Counts;
     TransferCaps {
         msaa_kernels: route,
@@ -26,26 +26,61 @@ fn caps(route: bool) -> TransferCaps {
     }
 }
 
-fn ms_layout(format: u16, samples: u32) -> NativeLayout {
+pub(super) fn ms_layout(format: u16, samples: u32) -> NativeLayout {
     let desc = SurfaceDesc { sw_mode: 27, format, width: 64, height: 64, levels: 1, slices: LAYERS, linear_pitch: None };
     // A plane of one sample is an ordinary layout (the multisample form models 2, 4 and 8 fragments only).
     if samples <= 1 { NativeLayout::for_game(&desc).unwrap() } else { NativeLayout::for_game_msaa(&desc, samples).unwrap() }
 }
 
 /// A depth-stencil image at `DEPTH` (D32 plane, 4 bytes) with its stencil plane at `STENCIL` (one byte an element), `LAYERS` layers.
-fn partner(format: vk::Format, samples: u32) -> Entry {
+pub(super) fn partner(format: vk::Format, samples: u32) -> Entry {
     let (dl, sl) = (ms_layout(56, samples), ms_layout(1, samples));
     let mut e = entry(DEPTH, dl.clone(), format, Made::Depth, 1, LAYERS);
     e.samples = samples;
     let desc = |format| SurfaceDesc { sw_mode: 27, format, width: 64, height: 64, levels: 1, slices: LAYERS, linear_pitch: None };
-    e.depth_layout = Some(DepthLayout { depth: PlaneLayout::from_native(DEPTH, desc(56), &dl, samples), stencil: Some(PlaneLayout::from_native(STENCIL, desc(1), &sl, samples)) });
+    e.depth_layout = Some(DepthLayout { depth: Some(PlaneLayout::from_native(DEPTH, desc(56), &dl, samples)), stencil: Some(PlaneLayout::from_native(STENCIL, desc(1), &sl, samples)), conv: depth_formats::DepthConv::Exact });
     e.aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
     e.stencil = Some((STENCIL, sl.slice_size * u64::from(LAYERS)));
     e
 }
 
-fn stride() -> u64 {
+pub(super) fn stride() -> u64 {
     ms_layout(1, 4).slice_size
+}
+
+#[test]
+fn fixdwb1_stencil_export_windows_preserve_the_buffer_word_at_every_sample_count() {
+    use super::refill::Arn;
+    use crate::gpu::native_frame::images::alias::stencil_home::StencilLayer;
+    use crate::gpu::native_frame::images::plane_msaa::PlaneMsaaOffer;
+
+    for samples in [1, 2, 4, 8] {
+        let mut s = NativeImages::new();
+        let mut offer = caps(true);
+        offer.msaa_route.attachment_kernels = true;
+        offer.msaa_route.scratch_attach = offer.msaa_route.scratch_storage;
+        s.refills.transfer_caps = Some(offer);
+        s.refills.plane_msaa = Some(PlaneMsaaOffer { push_descriptor: true, attachment: true, ..PlaneMsaaOffer::NONE });
+        let e = partner(vk::Format::D32_SFLOAT_S8_UINT, samples);
+        let p = e.depth_layout.unwrap().stencil.unwrap();
+        let r = p.layer_range(0).unwrap();
+        s.surf_insert(DEPTH, e);
+        let arena = Arn::new(r.base, r.len as usize);
+        s.stencil_db_written(DEPTH, (0, 1), true);
+        let over = GuestRange { base: r.base + 8, len: 4 };
+        arena.record_device_write(over);
+        s.homes_memory_written(over);
+        let newest = s.stencil_layer_state(&arena, DEPTH, &s.active.surfaces[&DEPTH], 0);
+        let windows = vec![(r.base, over.base), (over.base + over.len, r.base + r.len)];
+        assert_eq!(newest, StencilLayer::Image(Some(windows.clone())), "{samples} samples");
+        if let Some(ms) = p.msaa_layout() {
+            for (lo, hi) in windows {
+                let words = ms.plane_words_all(0, lo - r.base, hi - r.base).unwrap();
+                assert_eq!((words[9] as u64, words[10] as u64), (lo - r.base, hi - r.base));
+            }
+        }
+        done(s);
+    }
 }
 
 /// The memory of the stencil layers `a..z`.

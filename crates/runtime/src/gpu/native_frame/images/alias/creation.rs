@@ -32,6 +32,19 @@
 //!   layers back into the arena (`sync_to_arena_of`, before the old image is parked) and the new image's creation fill reads them from there. A write-back
 //!   that refuses (a compressed, repacked or partly unproven old image, a layer a newer buffer write holds in places without order) keeps today's unproven
 //!   image and is counted by its refusal name (`alias_reshape_unsynced`).
+//! * A read of a parked shape whose memory reaches past the held image's range (ALIAS-14 f, `parked_tail`): the write-back gives the arena the held
+//!   range only, and past it the newest bytes are the parked image's own, which the arena never got. The parked image comes back and keeps them; its
+//!   cells inside the held range are owed from the arena. A cell the range meets in part has its own bytes outside the range written back to the
+//!   arena first (`split_tail.rs`), then is owed from the arena whole; where that write-back refuses, the cell is unproven (no whole-cell refill
+//!   holds both homes). A write of any frame that shadowed the parked image outside the held range (`Contents::parked_shadow`) refuses the restore,
+//!   and so does a cell outside it (kept or split) whose level a writer was fetched for and no recorded row names, or whose recorded proof was dropped.
+//!   The CPU proof (`stale`) is the gate's first fact and hides the rest: the live note of a refusal for it also names what the gate says once that proof
+//!   held (`parked_tail_after`, a note only) and the surfaces and homes in the tail that decide it (`tail_holders`, `tail_foreign_homes`).
+//!
+//! * A colour read of another shape of a compressed image (pm12ai L2204, gfx#3511: RGBA8 held, RGBA16F asked at 0x10cf700000): served only where the
+//!   engine proved the image's metadata uncompressed (`MetaState::Plain`: the data bytes are texels; a fast-cleared or unknown state is not, as a raw
+//!   reader of the memory sees the data bytes) and `reshape_colour::route` says `Reimport` (recorded, clean, the asked image's tail the arena's). The
+//!   write-back, the park and the creation fill are then the existing ones. Every other colour read keeps its refusal (`colour_reimport_held`).
 //!
 //! A piece that fails, a piece of another home (an unknown or skipped writer, the image's own cells, a surface that is not held, the writer's
 //! stencil or HTILE bytes) and a cell that is not already one of today's marks keep today's mark for every cell they meet.
@@ -41,11 +54,16 @@
 //! one owed lookup; for a whole mark one pass over the partners and the gaps of the table inside each writer's range. The GPU work is the
 //! existing refill route of a served debt (about 2 times the layer bytes of write-back, 3 times the cell bytes of detile and copy).
 
+use ash::vk::Handle as _;
 use crate::gpu::native_frame::images::*;
 use super::{Marks, Reach};
+use super::reshape_colour::{asked_min_len, route, Facts, Route};
 use super::handoff::{partner_takes_bytes, writer_gives_bytes};
-use super::super::upload::{Transfer, transfer_between};
+use super::super::upload::{Transfer, transfer_between, IMAGE_REFILL_DEPTH_RANGE};
 use super::super::ledger::{family_of, reshape_of, AskedShape, Reshape};
+
+#[path = "split_tail.rs"]
+pub(in crate::gpu::native_frame::images) mod split_tail;
 
 /// One piece of the homes table over the new image that a writer's cell (or the arena) holds, with the cells of the new image it meets.
 struct Piece {
@@ -55,22 +73,184 @@ struct Piece {
     cells: BTreeSet<(u32, u32)>,
 }
 
+/// The parked image a served read takes back where its memory reaches past the held image's range (`parked_tail`), and what its cells are owed.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) struct HeldTail {
+    /// Its place in the base's parked list: the first of the asked shape, as `reshape_of` finds it.
+    pub(in crate::gpu::native_frame::images) index: usize,
+    /// Its cells wholly inside the held range: refilled from the arena the held image was written back to.
+    pub(in crate::gpu::native_frame::images) owed: BTreeSet<(u32, u32)>,
+    /// Its cells the held range meets in part: the held image's bytes and its own in one cell, which no whole-cell refill gives (unproven).
+    pub(in crate::gpu::native_frame::images) split: BTreeSet<(u32, u32)>,
+}
+
+/// The first fact that keeps a parked image from coming back whole under a read past the held range (`parked_tail` names all of them `"parked"`),
+/// in the order the gate tests them; None: the image itself is plain and proven. `stale` is the mark of `judge_parked_tails` (`fresh.rs`: no proof
+/// the CPU left the memory past the held range alone since the park; its cause is the image's `parked_tail_unproven` row). Pure.
+fn parked_unproven_field<D: ImageDiagnostics>(p: &Parked<D>) -> Option<&'static str> {
+    parked_unproven_field_with(p, false)
+}
+
+/// [`parked_unproven_field`] where `cpu_proven` says the CPU proof (`stale`) is taken as given. Only the live note asks it so, to name the facts
+/// that remain once that one holds (`parked_tail_after`); the gate never does. Pure.
+fn parked_unproven_field_with<D: ImageDiagnostics>(p: &Parked<D>, cpu_proven: bool) -> Option<&'static str> {
+    let e = &p.e;
+    Some(if e.stale && !cpu_proven {
+        "stale"
+    } else if e.incomplete {
+        "incomplete"
+    } else if e.any_created_holes() {
+        "created_holes"
+    } else if e.prior_shape_wrote {
+        "prior_shape_wrote"
+    } else if e.compressed() {
+        "compressed"
+    } else if e.stencil.is_some() {
+        "stencil"
+    } else if e.sparse.is_some() {
+        "sparse"
+    } else if e.dense.is_some() {
+        "dense"
+    } else if e.volume {
+        "volume"
+    } else if e.samples != 1 {
+        "samples"
+    } else if !e.pending.is_empty() {
+        "pending"
+    } else if !e.deferred.is_empty() {
+        "deferred"
+    } else if !e.carried.is_empty() {
+        "carried"
+    } else if !p.rows.refused.is_empty() {
+        "refused_rows"
+    } else {
+        return None;
+    })
+}
+
+/// The parts of a parked image's range `(plo, phi)` outside the held range `(hlo, hhi)`, in address order. Pure.
+fn tail_outside((hlo, hhi): (u64, u64), (plo, phi): (u64, u64)) -> Vec<(u64, u64)> {
+    [(plo, hlo.min(phi)), (hhi.max(plo), phi)].into_iter().filter(|(a, b)| a < b).collect()
+}
+
+/// A surface other than the base's whose memory lies in the part of a parked image past the held range (what the `overlap` fact of `parked_tail`
+/// names): its first backing range there, whether it parked, was written (`wrote`) or written in an earlier frame (`session_written`), and whether
+/// its bytes are compressed (no texel to write back or compose). A fact for the live note; nothing is decided on it.
+#[derive(Debug, PartialEq, Eq)]
+struct TailHolder {
+    base: u64,
+    range: (u64, u64),
+    parked: bool,
+    wrote: bool,
+    session: bool,
+    compressed: bool,
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// The part of the parked image of the asked shape outside the held range (`tail_outside`); empty where there is no held image, no such parked
+    /// image or no range to place. Cost: two map lookups and one list scan.
+    fn tail_range_outside(&self, base: u64, ask: &AskedShape) -> Vec<(u64, u64)> {
+        let span = |r: Option<(u64, u64)>| r.and_then(|(lo, len)| Some((lo, lo.checked_add(len)?)));
+        let held = self.active.surfaces.get(&base).and_then(|e| span(e.range));
+        let parked = self.contents.parked.get(&base).and_then(|v| v.iter().find(|p| family_of(&p.e) == ask.family)).and_then(|p| span(p.e.range));
+        match (held, parked) {
+            (Some(h), Some(p)) => tail_outside(h, p),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The surfaces, held and parked, of other bases that have memory in the tail of the parked image of the asked shape (`TailHolder`), by base,
+    /// at most 8. Cost: one pass over the surfaces and the parked lists.
+    fn tail_holders(&self, base: u64, ask: &AskedShape) -> Vec<TailHolder> {
+        let outside = self.tail_range_outside(base, ask);
+        let meeting = |e: &Entry| e.backing_ranges().find(|&(b, l)| outside.iter().any(|&(lo, hi)| b < hi && lo < b.saturating_add(l)));
+        let session = |b: u64| self.contents.session_written.contains(&b);
+        let mut out = Vec::new();
+        for (&b, e) in self.active.surfaces.iter() {
+            if let (true, Some((lo, len))) = (b != base, meeting(e)) {
+                out.push(TailHolder { base: b, range: (lo, lo.saturating_add(len)), parked: false, wrote: self.wrote(b, e), session: session(b), compressed: e.compressed() });
+            }
+        }
+        for (&b, list) in self.contents.parked.iter().filter(|&(&b, _)| b != base) {
+            for q in list {
+                if let Some((lo, len)) = meeting(&q.e) {
+                    let wrote = q.e.native_made || q.e.prior_shape_wrote || !q.rows.attempted.is_empty();
+                    out.push(TailHolder { base: b, range: (lo, lo.saturating_add(len)), parked: true, wrote, session: session(b), compressed: q.e.compressed() });
+                }
+            }
+        }
+        out.sort_unstable_by_key(|h| (h.base, h.parked));
+        out.truncate(8);
+        out
+    }
+
+    /// The first pieces of the homes table in the tail that are no home of the base's own (what the `home` fact of `parked_tail` names), at most 4.
+    fn tail_foreign_homes(&self, base: u64, ask: &AskedShape) -> Vec<(u64, u64, Home)> {
+        let own = |h: &Home| matches!(*h, Home::Cell { base: b, .. } | Home::Surface { base: b } | Home::Stencil { base: b, .. } if b == base);
+        self.tail_range_outside(base, ask).into_iter()
+            .flat_map(|(lo, hi)| self.contents.ledger.homes.pieces(lo, hi))
+            .filter(|piece| !own(&piece.2))
+            .map(|piece| (piece.0, piece.1, piece.2))
+            .take(4)
+            .collect()
+    }
+
+    /// The live note of the gate that kept a served read from taking its parked image back (`read_reshape_served_for`, `parked_tail` said `why`):
+    /// base, image, the first fact (`parked_unproven_field` for `"parked"`, else `why` itself, which already names one check) and both ranges, so a
+    /// `surface_alias_mismatch` over a parked tail says which proof was missing. One line per base, image and first fact, at most 16; a note, never
+    /// GPU work. Cost: one comparison unless live; else one parked-list scan and one lock.
+    #[cold]
+    fn note_parked_tail_refusal(&self, base: u64, ask: &AskedShape, why: &'static str) {
+        use std::sync::Mutex;
+        static SEEN: Mutex<Vec<(u64, u64, &'static str)>> = Mutex::new(Vec::new());
+        if !self.retirement.live_retire {
+            return;
+        }
+        let Some(p) = self.contents.parked.get(&base).and_then(|v| v.iter().find(|p| family_of(&p.e) == ask.family)) else { return };
+        let first = if why == "parked" { parked_unproven_field(p).unwrap_or(why) } else { why };
+        let image = p.e.image.as_raw();
+        let Ok(mut seen) = SEEN.lock() else { return };
+        if seen.len() >= 16 || seen.contains(&(base, image, first)) {
+            return;
+        }
+        seen.push((base, image, first));
+        let held = self.active.surfaces.get(&base).and_then(|e| e.range);
+        // The CPU proof (`stale`) is the first fact in the gate's order and hides every later one: name what the gate says once it held (never an
+        // admission), and the memory of other surfaces and homes that decides it where it still refuses (`overlap`, `home`, `shadow`).
+        let after = if first == "stale" { self.parked_tail_after(base, ask, true) } else { None };
+        let (after, holders, homes) = match &after {
+            Some(Ok(t)) => (format!("Ok(owed={:?} split={:?})", t.owed, t.split), Vec::new(), Vec::new()),
+            Some(Err(w)) => (format!("Err({w})"), self.tail_holders(base, ask), self.tail_foreign_homes(base, ask)),
+            None => ("-".to_string(), Vec::new(), Vec::new()),
+        };
+        crate::info!("NFRAME LIVE parked_tail_refused cmd={} base={base:#x} image={image:#x} why={why} first={first} after_cpu_proof={after} tail_holders={holders:x?} tail_homes={homes:x?} held_range={held:x?} parked_range={:x?} ask={:?}",
+            crate::gpu::native_frame::compute::cmd_name(self.contents.ledger.cmd), p.e.range, ask.family);
+    }
+
     /// ALIAS-14 e: before a request of another shape parks the written image held at `base` (`reshape`), its layers are written back to the arena so the
     /// image made over the bytes next reads them (`create_reshaped`, which then makes no unproven mark). Only a held image all of whose writers ran (recorded,
     /// no created hole, not itself made over an earlier shape's bytes) is written back; any refusal of the write-back is counted by its name and today's
     /// unproven image follows. Cost: nothing unless a written image is reshaped; then the existing write-back (about 2 times the layer bytes of GPU work).
     pub(in crate::gpu::native_frame::images) fn reshape_sync(&mut self, io: &mut Io<'_>, base: u64, ask: &AskedShape) {
+        self.reshape_sync_for(io, base, ask, ask.family.format, false)
+    }
+
+    /// [`Self::reshape_sync`] for a read the caller knows the image of: `made` is the format the new image is made as (the depth twin of a colour
+    /// format a depth comparison samples, else the asked format) and `compared` whether a depth comparison samples it (`read_reshape_served_for`).
+    pub(in crate::gpu::native_frame::images) fn reshape_sync_for(&mut self, io: &mut Io<'_>, base: u64, ask: &AskedShape, made: vk::Format, compared: bool) {
         self.refills.refill.reshape_synced = None;
+        self.contents.tail_synced = None;
         let Some(e) = self.active.surfaces.get(&base) else { return };
-        if !ask.write || family_of(e) == ask.family || e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd)) {
+        if family_of(e) == ask.family || e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd)) {
             return;
         }
         let Some((held, parked)) = self.reshape_facts(base) else { return };
         let parks = match reshape_of(&held, ask, &parked) {
-            Reshape::Replace(_) => true,
-            Reshape::New { unproven } => unproven,
-            Reshape::Keep | Reshape::Restore(_) | Reshape::Refuse => false,
+            Reshape::Replace(_) => ask.write,
+            Reshape::New { unproven } => ask.write && unproven,
+            // A read of the bytes a recorded colour image holds, through another shape the device can transfer to (`read_reshape_served`).
+            Reshape::Refuse => self.read_reshape_served_for(base, ask, made, compared),
+            Reshape::Keep | Reshape::Restore(_) => false,
         };
         if !parks || !held.recorded || e.any_created_holes() || e.prior_shape_wrote {
             return;
@@ -80,12 +260,274 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Ok(_) => {
                 self.refills.refill.alias_reshape[0] += 1;
                 self.refills.refill.reshape_synced = Some(base);
+                if !ask.write {
+                    self.sync_held_tail(io, base, ask, (lo, lo.saturating_add(len)));
+                }
             }
             Err(why) => {
                 self.refills.refill.alias_reshape[1] += 1;
                 self.refills.refill.reshape_why = Some(why);
             }
         }
+    }
+
+    /// ALIAS-14 f, after the held image's write-back over `held`: the split cells of the parked image the read takes back (`parked_tail`) have their
+    /// own bytes outside the held range written back to the arena (`sync_parked_tail`), so the restore owes them the arena's bytes whole
+    /// (`owe_held_tail`). A refusal is counted by its name and the cells stay unproven. Cost: nothing without a split cell.
+    fn sync_held_tail(&mut self, io: &mut Io<'_>, base: u64, ask: &AskedShape, held: (u64, u64)) {
+        let Some(Ok(t)) = self.parked_tail(base, ask) else { return };
+        if t.split.is_empty() {
+            return;
+        }
+        let found = self.contents.parked.get(&base).and_then(|v| v.get(t.index))
+            .map(|p| (p.e.image.as_raw(), split_tail::tail_parts(&p.e, held, &t.split)));
+        let result = match found {
+            Some((image, Some(parts))) => self.sync_parked_tail(io, base, t.index, &parts).map(|cells| (image, cells)),
+            Some((_, None)) => Err(name::IMAGE_GPU_WRITTEN_RANGE),
+            None => Err(name::SURFACE_ALIAS),
+        };
+        match result {
+            Ok((image, cells)) => {
+                self.contents.tail_sync[0] += 1;
+                self.contents.tail_synced = Some((base, image, cells));
+            }
+            Err(why) => {
+                self.contents.tail_sync[1] += 1;
+                self.contents.tail_why = Some(why);
+            }
+        }
+    }
+
+    /// Whether a read of another shape of the memory at `base` is served by the transfer instead of refused as `surface_alias_mismatch`: the held
+    /// image is a recorded colour image (all its writers ran, no created hole, not made over an earlier shape's bytes, not compressed, not bound for
+    /// writing by this command), `reshape_of` refuses the read only because a writer of the held shape ran, and `transfer_between` decides a
+    /// direct copy or a write-back and refill through the arena (a transfer Vulkan leaves undefined keeps its own refusal name). Vulkan, "Memory
+    /// Aliasing": another image's bytes are defined only where written in consistent ways, so the PC engine moves them: `reshape_sync` writes the held
+    /// image back, `reshape` parks it, and the new image's creation fill reads the bytes from the arena. The survey and the act both ask this; the act
+    /// still refuses when the write-back does. Cost: a few comparisons and one fact collection per read of another shape.
+    pub(in crate::gpu::native_frame::images) fn read_reshape_served(&self, base: u64, ask: &AskedShape) -> bool {
+        self.read_reshape_served_for(base, ask, ask.family.format, false)
+    }
+
+    /// [`Self::read_reshape_served`] for a read whose new image is not the asked colour format: `made` is the format the image is made as and
+    /// `compared` whether a depth comparison samples it. The read is served where the new image is
+    /// * a depth image (an ask of a depth family, or `made` the depth twin of the compared colour format, `depth_twin`: the image Vulkan's `Dref`
+    ///   sample needs, made from the arena's bytes, so the transfer decided is the one into that depth image, `IMAGE_REFILL_DEPTH_RANGE` included), or
+    /// * a colour image of a format a depth comparison samples (R32 float, R16 unorm), which the shader compares itself (`cmp_emulate`: a colour view
+    ///   emulates the comparison), so its bytes need only the colour transfer.
+    ///
+    /// Any other colour read stays with the declared byte and sRGB view checks (`declared_texture_alias`), which compare nothing here. Cost: as
+    /// `read_reshape_served`.
+    pub(in crate::gpu::native_frame::images) fn read_reshape_served_for(&self, base: u64, ask: &AskedShape, made: vk::Format, compared: bool) -> bool {
+        let made = if matches!(ask.family.format, vk::Format::D32_SFLOAT | vk::Format::D16_UNORM) { ask.family.format } else { made };
+        // A colour view must match a declared compatible format. A native
+        // depth import (or a compare of a format with a depth twin) is a
+        // separate operation backed by a real transfer.
+        let depth_made = matches!(made, vk::Format::D32_SFLOAT | vk::Format::D16_UNORM);
+        // A colour read of a compressed image whose metadata the engine proved uncompressed (`MetaState::Plain`): its data bytes are texels, so
+        // the memory is moved as plain texels (`colour_reimport_held`). Any other colour read of another colour shape stays refused.
+        let colour_plain = !ask.write && !ask.plane_of_held && !ask.stencil && !compared && !depth_made && made == ask.family.format
+            && self.active.surfaces.get(&base).is_some_and(|e| e.compressed() && self.meta_plain_of(base, e));
+        if !colour_plain && (ask.write || ask.plane_of_held || ask.stencil || !(depth_made || (compared && depth_twin(made).is_some()))) {
+            // A colour read of another colour shape stays refused; the note names the proof it lacks (`reshape_colour.rs`).
+            self.note_colour_reshape(base, ask, made);
+            return false;
+        }
+        let Some(e) = self.active.surfaces.get(&base) else { return false };
+        if e.aspect != vk::ImageAspectFlags::COLOR
+            || e.stencil.is_some()
+            || (e.compressed() && !colour_plain)
+            || e.any_created_holes()
+            || e.prior_shape_wrote
+            || e.range.is_none()
+            || family_of(e) == ask.family
+            || e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd))
+        {
+            return false;
+        }
+        let Some((held, parked)) = self.reshape_facts(base) else { return false };
+        let caps = self.transfer_caps();
+        held.recorded
+            && reshape_of(&held, ask, &parked) == Reshape::Refuse
+            && (!colour_plain || self.colour_reimport_held(base, e, ask))
+            && !matches!(transfer_between(&held.family, &Family { format: made, ..ask.family }, caps), Transfer::Refuse(_))
+            // A parked image of the shape whose memory reaches past the held range comes back as itself (`parked_tail`): the transfer is into
+            // its own format; one whose bytes there are not proven its own is no transfer of the memory.
+            && match self.parked_tail(base, ask) {
+                None => true,
+                Some(Ok(_)) => !matches!(transfer_between(&held.family, &ask.family, caps), Transfer::Refuse(_)),
+                Some(Err(why)) => {
+                    self.note_parked_tail_refusal(base, ask, why);
+                    false
+                }
+            }
+    }
+
+    /// A colour read of another shape of a compressed image whose metadata is proven uncompressed (`meta_plain_of`, the caller's test): the held
+    /// bytes are texels, so they are written back and read again through the new layout. The rest is `reshape_colour::route`'s decision from facts
+    /// of the store: nothing is defaulted. The asked image reaching past the held range needs every byte there to be one the arena holds (no
+    /// home but the arena's, no other written surface or parked image of another shape). Cost: one homes walk and one pass over the surfaces.
+    fn colour_reimport_held(&self, base: u64, e: &Entry, ask: &AskedShape) -> bool {
+        let Some((lo, len)) = e.range else { return false };
+        let Some(held_end) = lo.checked_add(len) else { return false };
+        let asked_min = asked_min_len(&ask.family);
+        let tail = match asked_min.and_then(|n| lo.checked_add(n)) {
+            Some(end) if end > held_end => (held_end, end),
+            _ => (held_end, held_end),
+        };
+        let meets = |(b, l): (u64, u64)| b < tail.1 && tail.0 < b.saturating_add(l);
+        let tail_in_arena = tail.0 >= tail.1 || {
+            let homes_arena = self.contents.ledger.homes.pieces(tail.0, tail.1).iter().all(|p| matches!(p.2, Home::Arena));
+            let held_elsewhere = self.active.surfaces.iter().any(|(&b, o)| b != base && o.backing_ranges().any(meets) && (self.wrote(b, o) || self.contents.session_written.contains(&b)))
+                || self.contents.parked.iter().any(|(&b, l)| l.iter().any(|q| q.e.backing_ranges().any(meets) && (b != base || family_of(&q.e) != ask.family)));
+            homes_arena && !held_elsewhere
+        };
+        let facts = Facts {
+            restore: None,
+            compressed: e.compressed() && !self.meta_plain_of(base, e),
+            recorded: true,
+            clean: !e.any_created_holes() && !e.prior_shape_wrote && !e.incomplete && !e.stale,
+            held_len: len,
+            asked_min,
+            tail_in_arena,
+        };
+        route(&facts) == Route::Reimport
+    }
+
+    /// ALIAS-14 f: a read the arena transfer serves (`read_reshape_served_for`) of a shape a parked image of the base has, whose memory reaches past
+    /// the held image's range (pm11ni first L1919 and L1920, q48#92: a 1024x1024 four-layer D32 array of 0x1000000 bytes parked under a 1280x720
+    /// RGBA16F image of 0x780000). The held image's write-back (`reshape_sync_for`) gives the arena its own range only. Past it, the newest bytes are
+    /// still the parked image's where no write since put another home there, and the arena does not hold them (they are the parked image's GPU
+    /// contents): an image made from the arena would take stale bytes as proven. So the parked image comes back (`Reshape::Restore`) and keeps them;
+    /// its cells inside the held range are owed from the arena, and a cell the range meets in part is marked unproven (`owe_held_tail`).
+    /// * None: no parked image of the asked shape reaches past the held range (the arena holds every byte a new image takes);
+    /// * Some(Ok): that restore;
+    /// * Some(Err(why)): the parked image's bytes outside the held range are not proven its own, so the read is not served (`unrun`: a cell
+    ///   outside it of a level a writer was fetched for with no recorded row; `dropped`: a cell outside it whose proof was taken).
+    ///
+    /// Cost: nothing without a parked image of the shape; else one walk of the homes table outside the held range, one pass over the surfaces
+    /// and one span and one pass over the parked rows per cell of the parked image.
+    pub(in crate::gpu::native_frame::images) fn parked_tail(&self, base: u64, ask: &AskedShape) -> Option<Result<HeldTail, &'static str>> {
+        self.parked_tail_after(base, ask, false)
+    }
+
+    /// [`Self::parked_tail`] with the CPU proof of the parked image (`stale`, `judge_parked_tails`) optionally taken as given: what the gate would say
+    /// about every other fact once that proof held. `cpu_proven` is only for the live note of a refusal (`note_parked_tail_refusal`); nothing admits a
+    /// read on its answer (`parked_tail` passes false), and no other fact is relaxed. Cost: as `parked_tail`.
+    fn parked_tail_after(&self, base: u64, ask: &AskedShape, cpu_proven: bool) -> Option<Result<HeldTail, &'static str>> {
+        let held = self.active.surfaces.get(&base)?;
+        let (hlo, hhi) = held.range.and_then(|(lo, len)| Some((lo, lo.checked_add(len)?)))?;
+        let list = self.contents.parked.get(&base)?;
+        let index = list.iter().position(|p| family_of(&p.e) == ask.family)?;
+        let p = &list[index];
+        let Some((plo, phi)) = p.e.range.and_then(|(lo, len)| Some((lo, lo.checked_add(len)?))) else { return Some(Err("range")) };
+        if hlo <= plo && phi <= hhi {
+            return None;
+        }
+        // Only a plain image whose whole contents were proven when it was parked, with no stencil plane the cell refill does not move.
+        if parked_unproven_field_with(p, cpu_proven).is_some() {
+            return Some(Err("parked"));
+        }
+        let outside = tail_outside((hlo, hhi), (plo, phi));
+        let meets = |(b, l): (u64, u64)| outside.iter().any(|&(lo, hi)| b < hi && lo < b.saturating_add(l));
+        // No write of any frame seen to shadow it since it was parked (a buffer, CP, DMA, fill, CPU-page, skipped or metadata write, a later
+        // shape's writer: `Contents::parked_shadow`) reached its memory there: its bytes there would be stale.
+        let image = p.e.image.as_raw();
+        let Some(writes) = self.contents.parked_shadow.get(&(base, image)) else {
+            return Some(Err("shadow_untracked"));
+        };
+        if image == 0 {
+            return Some(Err("shadow_untracked"));
+        }
+        if writes.iter().any(|&(a, b)| b <= a || meets((a, b - a))) {
+            return Some(Err("shadow"));
+        }
+        // No write of this frame put another home there: only the base's own cells (the parked image's writes while it held the base).
+        let own = |h: &Home| matches!(*h, Home::Cell { base: b, .. } | Home::Surface { base: b } | Home::Stencil { base: b, .. } if b == base);
+        if outside.iter().any(|&(lo, hi)| self.contents.ledger.homes.pieces(lo, hi).iter().any(|piece| !own(&piece.2))) {
+            return Some(Err("home"));
+        }
+        // No other shape of the base, no plane of the held image and no surface of another base written this frame or an earlier one (held or
+        // parked: `session_written`) holds memory there.
+        let session = |b: u64| self.contents.session_written.contains(&b);
+        if list.iter().enumerate().any(|(j, q)| j != index && q.e.backing_ranges().any(meets))
+            || held.stencil.into_iter().chain(held.metadata_range()).any(meets)
+            || self.active.surfaces.iter().any(|(&b, e)| b != base && e.backing_ranges().any(meets) && (self.wrote(b, e) || session(b)))
+            || self.contents.parked.iter().any(|(&b, l)| b != base && session(b) && l.iter().any(|q| q.e.backing_ranges().any(meets)))
+        {
+            return Some(Err("overlap"));
+        }
+        // Every cell with bytes outside the held range keeps (or, split, writes back) the parked image's own bytes, so they must be proven its own:
+        // * a level a writer fetched for writing (`Rows::attempted`: a bind, `attempt`, names no layer) that no recorded row of the image names did
+        //   not run here, and any layer of that level may hold its texels in neither the image nor the arena (`unrun`, as `split_tail` and the
+        //   layer sync refuse such a level);
+        // * a cell whose recorded proof a write through another alias or a creation over it took (`Rows::dropped`) holds bytes nothing proves.
+        // A cell wholly inside the held range takes the held image's bytes from the arena, so neither touches it.
+        let rows = &p.rows;
+        let unrun = |l: u32| rows.attempted.iter().any(|&(_, a)| a == l) && !rows.recorded.iter().any(|&(_, r, _)| r == l);
+        let (mut owed, mut split) = (BTreeSet::new(), BTreeSet::new());
+        for y in 0..p.e.layers {
+            for l in 0..p.e.levels {
+                let Some((a, b)) = p.e.cell_span(l, y) else { return Some(Err("cell")) };
+                if hlo <= a && b <= hhi {
+                    owed.insert((l, y));
+                    continue;
+                }
+                if unrun(l) {
+                    return Some(Err("unrun"));
+                }
+                if rows.dropped.iter().any(|&(_, dl, dy)| (dl, dy) == (l, y)) {
+                    return Some(Err("dropped"));
+                }
+                if a < hhi && hlo < b {
+                    split.insert((l, y));
+                }
+            }
+        }
+        Some(Ok(HeldTail { index, owed, split }))
+    }
+
+    /// ALIAS-14 f, the act: `reshape` restored the parked image `parked_tail` named. Its cells inside the held range take the held image's bytes
+    /// from the arena at their first use (`refill_mark_cells`: the detile kernel and `vkCmdCopyBufferToImage`). A cell the range meets in part whose
+    /// own bytes outside the range this read wrote back to the arena (`tail_synced`, of this base and this image) is owed the arena's bytes whole the
+    /// same way; any other is unproven (`apply_marks`). The rest keep the parked image's own bytes. The write-backs were this read's, so no later
+    /// creation takes them. Cost: one refill mark and one alias mark.
+    pub(in crate::gpu::native_frame::images) fn owe_held_tail(&mut self, base: u64, tail: HeldTail) {
+        self.refills.refill.reshape_synced = None;
+        let image = self.active.surfaces.get(&base).map(|e| e.image.as_raw());
+        let synced = match self.contents.tail_synced.take() {
+            Some((b, i, cells)) if b == base && Some(i) == image => cells,
+            _ => BTreeSet::new(),
+        };
+        let (whole, part): (BTreeSet<(u32, u32)>, BTreeSet<(u32, u32)>) = tail.split.into_iter().partition(|c| synced.contains(c));
+        let owed: BTreeSet<(u32, u32)> = tail.owed.into_iter().chain(whole).collect();
+        if !owed.is_empty() {
+            self.refill_mark_cells(base, &owed);
+        }
+        if !part.is_empty() {
+            self.apply_marks(base, Marks::Cells(part));
+        }
+    }
+
+    /// After `reshape_sync_for` wrote the held image back (`reshape_synced`): whether the read it served is one of the forms
+    /// `read_reshape_served_for` takes, as `reshape` has no more than the ask (the survey and the act asked with the use). Cost: three comparisons.
+    pub(in crate::gpu::native_frame::images) fn read_reshape_served_synced(&self, base: u64, ask: &AskedShape) -> bool {
+        let colour = ask.family.format;
+        self.read_reshape_served(base, ask)
+            || depth_twin(colour).is_some_and(|twin| self.read_reshape_served_for(base, ask, twin, true))
+            || self.read_reshape_served_for(base, ask, colour, true)
+    }
+
+    /// Whether the depth twin `twin` of the compared colour shape `colour` cannot be made from the recorded colour image held at `base` (the transfer
+    /// into the depth image is refused, `IMAGE_REFILL_DEPTH_RANGE`: Vulkan writes poison where a copy into a 32-bit depth aspect carries values
+    /// outside [0,1], and a float T# holds any bits) while the colour image of `colour` can (`read_reshape_served_for`). The compared read then
+    /// takes the colour image and the shader's own comparison instead of a refusal; no depth image is made from bytes it cannot hold. Cost: two
+    /// transfer decisions, only where another shape of a written image is read with a comparison.
+    pub(in crate::gpu::native_frame::images) fn compare_twin_unfed(&self, base: u64, colour: &Family, twin: vk::Format) -> bool {
+        let Some(e) = self.active.surfaces.get(&base) else { return false };
+        let ask = AskedShape { family: *colour, stencil: false, plane_of_held: false, write: false };
+        matches!(transfer_between(&family_of(e), &Family { format: twin, ..*colour }, self.transfer_caps()), Transfer::Refuse(why) if why == IMAGE_REFILL_DEPTH_RANGE)
+            && self.read_reshape_served_for(base, &ask, colour.format, true)
     }
 
     /// The marks the image just made at `base` takes from the writers over its bytes, `marks` being what `marks_at_creation` found: the cells of
@@ -168,7 +610,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         if let Some((rb, rl)) = me.range {
             for (a, z, h, _) in self.contents.ledger.homes.pieces(rb, rb.saturating_add(rl)) {
-                if matches!(h, Home::Unknown(_)) {
+                if matches!(h, Home::Unknown(_) | Home::Stencil { .. }) {
                     cells.extend(me.cells_meeting(&[(a, z)])?);
                 }
             }
@@ -197,6 +639,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         for &(a, z, home, _) in &table {
             let cells = me.cells_meeting(&[(a, z)])?;
             match home {
+                Home::Stencil { base: w, .. } if w != base => {
+                    if self.stencil_piece_can_owe(w, base, (a, z), &cells).is_ok() {
+                        good.push(Piece { span: (a, z), writer: Some(w), cells });
+                    } else {
+                        blocked.extend(cells);
+                    }
+                }
                 Home::Cell { base: w, .. } | Home::Surface { base: w } if w != base => {
                     if self.creation_piece_holds(base, me, caps, w, home, (a, z), &cells, false) {
                         good.push(Piece { span: (a, z), writer: Some(w), cells });
@@ -266,18 +715,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// `earlier`: a writer of an earlier frame (`native_made`), whose cells need no row of this frame.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::gpu::native_frame::images) fn creation_piece_holds(&self, base: u64, me: &Entry, caps: TransferCaps, w: u64, home: Home, span: (u64, u64), cells: &BTreeSet<(u32, u32)>, earlier: bool) -> bool {
+        self.creation_piece_for(base, me, caps, w, home, span, cells, earlier, None)
+    }
+
+    /// Only the mixed transfer supplies a stamp. Its scatter is bounded to the exact
+    /// home interval, whereas ordinary write-back consumes a whole image layer.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn creation_piece_for(&self, base: u64, me: &Entry, caps: TransferCaps, w: u64, home: Home, span: (u64, u64), cells: &BTreeSet<(u32, u32)>, earlier: bool, clipped_stamp: Option<u64>) -> bool {
         let Some(writer) = self.active.surfaces.get(&w) else { return false };
-        let linked = self.aliases.overlap.get(&base).is_some_and(|v| v.contains(&w));
-        if !linked || cells.is_empty() || !writer_gives_bytes(writer, caps) || !partner_takes_bytes(me, cells, caps) {
-            return false;
-        }
-        if earlier && !writer.native_made {
-            return false;
-        }
-        if matches!(transfer_between(&family_of(writer), &family_of(me), caps), Transfer::Refuse(_)) {
-            return false;
-        }
-        if me.compressed() && !self.alias_plain_cells(base, cells) {
+        if (earlier && !writer.native_made) || !self.creation_transfer_allowed(base, me, caps, w, writer, cells) {
             return false;
         }
         // The writer's cells under the piece: the one cell of a cell's home, else the cells the span meets, and the span lies on the writer's plane
@@ -295,7 +741,40 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
         };
+        if let (Some(stamp), Home::Cell { base: owner, level, layer }) = (clipped_stamp, home) {
+            let key = (w, level, layer);
+            let ledger = &self.contents.ledger;
+            if owner == w && !ledger.recorded.contains(&key) && ledger.dropped.contains(&key)
+                && !ledger.refused.contains(&key) && ledger.split_owners.get(&key) == Some(&(writer.image, stamp))
+            {
+                return self.writer_piece_ordered(w, writer, level, layer, span);
+            }
+        }
         !writer_cells.is_empty() && writer_cells.iter().all(|&(l, y)| (earlier || self.contents.ledger.recorded.contains(&(w, l, y))) && self.writer_cell_holds_piece(w, writer, l, y, span))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn creation_transfer_allowed(&self, base: u64, me: &Entry, caps: TransferCaps, w: u64, writer: &Entry, cells: &BTreeSet<(u32, u32)>) -> bool {
+        self.aliases.overlap.get(&base).is_some_and(|v| v.contains(&w))
+            && !cells.is_empty() && writer_gives_bytes(writer, caps) && partner_takes_bytes(me, cells, caps)
+            && !matches!(transfer_between(&family_of(writer), &family_of(me), caps), Transfer::Refuse(_))
+            && (!me.compressed() || self.alias_plain_cells(base, cells))
+    }
+
+    /// Use only for a private scatter backed by an exact current receipt.
+    /// The source can owe newer bytes elsewhere in its layer. The scatter
+    /// leaves them alone, and the plan must prove their own homes separately.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ordered_creation_piece(&self, base: u64, me: &Entry, caps: TransferCaps, w: u64, writer: &Entry,
+        layer: u32, span: (u64, u64), cells: &BTreeSet<(u32, u32)>,
+    ) -> bool {
+        self.creation_transfer_allowed(base, me, caps, w, writer, cells)
+            && self.contents.ledger.unproven(w, 0, 0, (layer, 1), writer.holes(), writer.incomplete).is_none()
+            && self.writer_alias_clear(w, span)
+    }
+
+    fn writer_alias_clear(&self, w: u64, span: (u64, u64)) -> bool {
+        self.alias_record(w).is_none_or(|r| !r.owes_every_cell() && !r.alias_meets_span(span.0, span.1))
     }
 
     /// Whether the cell (`l`, `y`) of the writer `e` at `w` holds the memory's newest bytes of the piece `span`: nothing refused or skipped reached
@@ -308,8 +787,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if self.contents.ledger.unproven(w, l, l, (y, 1), e.holes(), e.incomplete).is_some() {
             return false;
         }
-        let rec = self.alias_record(w);
-        if rec.is_some_and(|r| r.owes_every_cell() || r.alias_meets_span(span.0, span.1)) {
+        self.writer_piece_ordered(w, e, l, y, span)
+    }
+
+    fn writer_piece_ordered(&self, w: u64, e: &Entry, l: u32, y: u32, span: (u64, u64)) -> bool {
+        if !self.writer_alias_clear(w, span) {
             return false;
         }
         if !self.refill_view_owed(w, (l, l), (y, 1)) {
@@ -317,5 +799,365 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let Some((a, z)) = e.cell_span(l, y) else { return false };
         !self.contents.ledger.homes.pieces(a, z).iter().any(|p| matches!(p.2, Home::Arena | Home::Unknown(_)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::tests::entry;
+    use crate::gpu::native_frame::detile::{GAME_PIPES, SurfaceDesc};
+
+    const A: u64 = 0x1000_0000;
+
+    fn layout(height: u32, slices: u32) -> NativeLayout {
+        NativeLayout::new_evidence(&SurfaceDesc { sw_mode: 27, format: 56, width: 512, height, levels: 1, slices, linear_pitch: None }, GAME_PIPES).expect("layout")
+    }
+
+    /// pm11ni first q48#92 in small: a four-layer D32 array parked at `A` and shadowed, under a recorded colour image of another shape whose range
+    /// ends inside the array's layer 1. Returns the store, the compared read of the parked shape and the parked layer stride.
+    fn fixture(caps: TransferCaps) -> (NativeImages, AskedShape, u64) {
+        let mut s = NativeImages::new();
+        s.refills.transfer_caps = Some(caps);
+        let mut parked = entry(A, layout(512, 4), 1, 4, Made::Depth);
+        parked.format = vk::Format::D32_SFLOAT;
+        parked.aspect = vk::ImageAspectFlags::DEPTH;
+        let ss = parked.slice.expect("stride");
+        let mut held = entry(A, layout(256, 3), 1, 3, Made::Texture);
+        held.format = vk::Format::R16G16B16A16_SFLOAT;
+        held.height = 256;
+        let (_, len) = held.range.expect("range");
+        assert!(ss < len && len < 2 * ss, "the held range ends inside the parked layer 1");
+        let ask = AskedShape { family: family_of(&parked), stencil: false, plane_of_held: false, write: false };
+        s.surf_insert(A, held);
+        s.contents.ledger.record_levels(A, 0, 0, (0, 3));
+        // A real parked image starts a fresh per-handle book at park_current.
+        parked.image = vk::Image::from_raw(0x8d);
+        s.contents.parked_shadow.insert((A, parked.image.as_raw()), Vec::new());
+        s.contents.parked.entry(A).or_default().push(Parked { e: parked, rows: Rows::default(), shadowed: true });
+        (s, ask, ss)
+    }
+
+    #[test]
+    fn parked_tails_require_their_own_tracking_and_keep_foreign_and_forfeited_ranges() {
+        let (mut s, ask, ss) = fixture(TransferCaps::of_device(true));
+        let last = A + 3 * ss;
+        assert!(matches!(s.parked_tail(A, &ask), Some(Ok(_))));
+        s.shadow_parked_by(A + ss, &[(A, A + 4)]);
+        assert!(matches!(s.parked_tail(A, &ask), Some(Ok(_))));
+        s.shadow_parked_by(A + ss, &[(last, last + 4)]);
+        assert_eq!(s.parked_tail(A, &ask), Some(Err("shadow")));
+        s.contents.parked_shadow.clear();
+        assert_eq!(s.parked_tail(A, &ask), Some(Err("shadow_untracked")));
+        done(s);
+
+        let (mut s, ask, ss) = fixture(TransferCaps::of_device(true));
+        let held = s.surf_remove(&A).unwrap();
+        s.alias_forfeit(A, &[(A + 3 * ss, A + 3 * ss + 4)]);
+        s.surf_insert(A, held);
+        assert_eq!(s.parked_tail(A, &ask), Some(Err("shadow")));
+        done(s);
+    }
+
+    fn done(mut s: NativeImages) {
+        s.contents.parked.clear();
+        s.active.surfaces.clear();
+    }
+
+    /// pm12ai L2204 (gfx#3511) in small: a compressed, recorded RGBA8 image at `A` read as an RGBA16F image whose memory reaches past the held
+    /// range, nothing parked. Returns the store and the ask.
+    fn compressed_rgba8_under_rgba16f() -> (NativeImages, AskedShape) {
+        let mut s = NativeImages::new();
+        s.refills.transfer_caps = Some(TransferCaps::of_device(true));
+        let mut held = entry(A, layout(256, 1), 1, 1, Made::Texture);
+        held.format = vk::Format::R8G8B8A8_UNORM;
+        held.height = 256;
+        held.dcc = true;
+        held.image = vk::Image::from_raw(0x51);
+        s.surf_insert(A, held);
+        s.contents.ledger.record_levels(A, 0, 0, (0, 1));
+        let family = Family { format: vk::Format::R16G16B16A16_SFLOAT, ..family_of(&s.active.surfaces[&A]) };
+        (s, AskedShape { family, stencil: false, plane_of_held: false, write: false })
+    }
+
+    /// Positive: the held image's metadata is proven uncompressed, so its bytes are texels and the colour read is served by the write-back. The
+    /// controls: no metadata state, a fast clear (the data bytes are not the contents, a raw reader of the memory sees older bytes), a write of the
+    /// image after the state, an unrecorded writer, a tail past the held range another home holds, an image nothing marked compressed (the
+    /// refusal it had) and a write through the other shape all keep the refusal.
+    #[test]
+    fn a_colour_read_of_a_compressed_image_is_served_only_under_proven_plain_metadata() {
+        use crate::gpu::native_frame::images::refill::metastate::MetaState;
+        let plain = |s: &mut NativeImages, state: MetaState| s.meta_set_state(A, 0x2000_0000, 0x2000_1000, state);
+
+        let (mut s, ask) = compressed_rgba8_under_rgba16f();
+        assert!(!s.read_reshape_served(A, &ask), "no metadata state: the bytes are the console's compressed bytes");
+        plain(&mut s, MetaState::Cleared);
+        assert!(!s.read_reshape_served(A, &ask), "a cleared image's data bytes are not its contents");
+        plain(&mut s, MetaState::Plain);
+        assert!(s.read_reshape_served(A, &ask), "plain metadata: the held texels are written back and read through the new layout");
+        assert!(s.read_reshape_served_synced(A, &ask));
+        assert!(!s.read_reshape_served(A, &AskedShape { write: true, ..ask }), "a write is not a read");
+        assert!(!s.read_reshape_served(A, &AskedShape { stencil: true, ..ask }));
+        assert!(!s.read_reshape_served(A, &AskedShape { plane_of_held: true, ..ask }));
+        assert!(!s.read_reshape_served_for(A, &ask, vk::Format::R16G16B16A16_SFLOAT, true), "a compared read keeps its own route");
+        assert!(!s.read_reshape_served(A, &AskedShape { family: family_of(&s.active.surfaces[&A]), ..ask }), "the held shape needs no transfer");
+
+        s.meta_reset_image(A);
+        assert!(!s.read_reshape_served(A, &ask), "a write of the image ends the plain state");
+        plain(&mut s, MetaState::Plain);
+        assert!(s.read_reshape_served(A, &ask));
+
+        let (_, len) = s.active.surfaces[&A].range.expect("range");
+        s.contents.ledger.homes.put(A + len, A + len + 0x100, Home::Surface { base: A + 0x4000_0000 }, 1);
+        assert!(!s.read_reshape_served(A, &ask), "bytes past the held range that another surface holds are not the arena's");
+        done(s);
+
+        let (mut s, ask) = compressed_rgba8_under_rgba16f();
+        plain(&mut s, MetaState::Plain);
+        s.active.surfaces.get_mut(&A).unwrap().stale = true;
+        assert!(!s.read_reshape_served(A, &ask), "a stale held image is not written back");
+        s.active.surfaces.get_mut(&A).unwrap().stale = false;
+        s.active.surfaces.get_mut(&A).unwrap().prior_shape_wrote = true;
+        assert!(!s.read_reshape_served(A, &ask), "an image made over an earlier shape's bytes is not written back");
+        done(s);
+
+        let (mut s, ask) = compressed_rgba8_under_rgba16f();
+        s.refills.transfer_caps = Some(TransferCaps::of_device(true));
+        s.active.surfaces.get_mut(&A).unwrap().dcc = false;
+        assert!(!s.read_reshape_served(A, &ask), "an uncompressed colour read of another colour shape stays refused (declared view checks)");
+        done(s);
+    }
+
+    /// ALIAS-14 f: after the held image's write-back the parked array comes back as the base's image, not a new image from the arena. Layer 0
+    /// (inside the held range) is owed the written-back bytes, layer 1 (met in part) is unproven, layers 2 and 3 keep the parked bytes, and the
+    /// held image is parked, not dropped. Without the write-back the act still refuses.
+    #[test]
+    fn a_parked_shape_past_the_held_range_comes_back_with_only_the_overlap_owed() {
+        let (mut s, ask, _) = fixture(TransferCaps::of_device(true));
+        let tail = s.parked_tail(A, &ask).expect("a parked image past the held range").expect("its tail is its own");
+        assert_eq!(tail, HeldTail { index: 0, owed: [(0, 0)].into(), split: [(0, 1)].into() });
+        assert!(s.read_reshape_served(A, &ask), "the survey serves the read");
+        assert_eq!(s.reshape(A, &ask), Err(name::SURFACE_ALIAS), "no write-back: the act refuses as before");
+        assert_eq!(s.active.surfaces[&A].format, vk::Format::R16G16B16A16_SFLOAT);
+        s.refills.refill.reshape_synced = Some(A);
+        assert_eq!(s.reshape(A, &ask), Ok(None), "restored: nothing is made");
+        let e = &s.active.surfaces[&A];
+        assert_eq!((e.format, e.layers), (vk::Format::D32_SFLOAT, 4));
+        assert!(e.alias_holes.cells.contains(&(0, 1)) && !e.alias_holes.cells.contains(&(0, 0)) && !e.alias_holes.cells.contains(&(0, 2)));
+        assert!(s.refill_view_owed(A, (0, 0), (0, 1)), "layer 0 takes the held image's bytes from the arena");
+        assert!(!s.refill_view_owed(A, (0, 0), (1, 3)), "the tail keeps the parked bytes");
+        assert_eq!(s.refills.refill.reshape_synced, None, "the write-back was this read's");
+        assert_eq!(s.contents.parked[&A].len(), 1);
+        assert_eq!(s.contents.parked[&A][0].e.format, vk::Format::R16G16B16A16_SFLOAT, "the held image is parked");
+        done(s);
+    }
+
+    /// The controls: another home past the held range, a refused writer of the parked image and a device that cannot move the bytes into depth
+    /// keep the refusal and the parked image; a parked image inside the held range is the arena's new image as before.
+    #[test]
+    fn a_parked_tail_that_is_not_its_own_keeps_the_refusal() {
+        let (mut s, ask, ss) = fixture(TransferCaps::of_device(true));
+        s.contents.ledger.homes.put(A + 3 * ss, A + 3 * ss + 0x100, Home::Arena, 1);
+        assert_eq!(s.parked_tail(A, &ask), Some(Err("home")));
+        assert!(!s.read_reshape_served(A, &ask));
+        s.refills.refill.reshape_synced = Some(A);
+        assert_eq!(s.reshape(A, &ask), Err(name::SURFACE_ALIAS));
+        assert_eq!((s.active.surfaces[&A].format, s.contents.parked[&A][0].e.format), (vk::Format::R16G16B16A16_SFLOAT, vk::Format::D32_SFLOAT));
+        done(s);
+
+        let (mut s, ask, _) = fixture(TransferCaps::of_device(true));
+        s.contents.parked.get_mut(&A).expect("parked")[0].rows.refused.push((A, 0, 2));
+        assert_eq!(s.parked_tail(A, &ask), Some(Err("parked")));
+        assert!(!s.read_reshape_served(A, &ask));
+        done(s);
+
+        let (mut s, ask, _) = fixture(TransferCaps::of_device(false));
+        assert!(!s.read_reshape_served(A, &ask));
+        s.refills.refill.reshape_synced = Some(A);
+        assert_eq!(s.reshape(A, &ask), Err(IMAGE_REFILL_DEPTH_RANGE));
+        assert_eq!(s.contents.parked[&A][0].e.format, vk::Format::D32_SFLOAT);
+        done(s);
+
+        let (mut s, ask, _) = fixture(TransferCaps::of_device(true));
+        let held = s.active.surfaces[&A].range;
+        s.contents.parked.get_mut(&A).expect("parked")[0].e.range = held;
+        assert_eq!(s.parked_tail(A, &ask), None, "inside the held range: the arena holds every byte");
+        s.refills.refill.reshape_synced = Some(A);
+        assert_eq!(s.reshape(A, &ask), Ok(Some(true)));
+        done(s);
+    }
+
+    /// pm11vi first L1872 and L1916 (q48#92): the parked D32 array's tail was marked stale (`parked_tail_cpu_writable`), so `parked_tail` said `parked`
+    /// and the read stayed `surface_alias_mismatch` with no `parked_tail_sync` row. The gate names the first fact of the parked image itself, in the
+    /// gate's order, and a plain proven image names none (the read is served).
+    #[test]
+    fn a_parked_image_the_tail_gate_refuses_names_its_first_fact() {
+        let (mut s, ask, _) = fixture(TransferCaps::of_device(true));
+        s.retirement.live_retire = true;
+        assert_eq!(parked_unproven_field(&s.contents.parked[&A][0]), None);
+        assert!(s.read_reshape_served(A, &ask), "a plain proven parked image is taken back");
+        s.contents.parked.get_mut(&A).expect("parked")[0].rows.refused.push((A, 0, 2));
+        assert_eq!(parked_unproven_field(&s.contents.parked[&A][0]), Some("refused_rows"));
+        s.contents.parked.get_mut(&A).expect("parked")[0].e.stale = true;
+        assert_eq!(parked_unproven_field(&s.contents.parked[&A][0]), Some("stale"), "the CPU proof is the first fact");
+        assert_eq!(s.parked_tail(A, &ask), Some(Err("parked")));
+        assert!(!s.read_reshape_served(A, &ask), "no byte of an unproven tail is served");
+        s.contents.parked.get_mut(&A).expect("parked")[0].e.stale = false;
+        s.contents.parked.get_mut(&A).expect("parked")[0].rows.refused.clear();
+        s.contents.parked.get_mut(&A).expect("parked")[0].e.samples = 4;
+        assert_eq!(parked_unproven_field(&s.contents.parked[&A][0]), Some("samples"));
+        // `samples` is part of the shape (`Family::samples`): a four-sample parked image is not the one-sample shape asked, so `parked_tail` does not
+        // find a candidate at all and never reaches its gate. The read is then the arena's, a new image of the asked shape from the held image's
+        // write-back, not a refused tail: the tail gate neither served nor refused it, and that other path is proven by its own checks.
+        assert_eq!(s.parked_tail(A, &ask), None, "a parked image of another sample count is no candidate of this ask");
+        assert!(s.read_reshape_served(A, &ask), "the asked shape is served from the arena, not from the unproven parked image");
+        // The refusal of an unproven tail is a candidate's: the same four-sample image asked for as its own shape is found, and the gate names its
+        // first fact. No byte of it is served, whatever the transfer decides.
+        let ask4 = AskedShape { family: family_of(&s.contents.parked[&A][0].e), stencil: false, plane_of_held: false, write: false };
+        assert_eq!(ask4.family.samples, 4);
+        assert_eq!(s.parked_tail(A, &ask4), Some(Err("parked")), "a candidate whose own fact is unproven keeps the refusal");
+        assert!(!s.read_reshape_served(A, &ask4), "no byte of an unproven four-sample tail is served");
+        // The control reversed: once the parked image is one-sample again it is the candidate of the first ask and is taken back.
+        s.contents.parked.get_mut(&A).expect("parked")[0].e.samples = 1;
+        assert_eq!(parked_unproven_field(&s.contents.parked[&A][0]), None);
+        assert!(matches!(s.parked_tail(A, &ask), Some(Ok(_))));
+        assert!(s.read_reshape_served(A, &ask));
+        done(s);
+    }
+
+    /// ALIAS-14 f, the split cell (q48#92 layer 1): its parts past the held range are the parked image's own bytes, layer-relative. Once they were
+    /// written back (`tail_synced` of this base and image), the restore owes the whole cell the arena's bytes and leaves nothing unproven; the
+    /// cells past it keep the parked bytes. A write-back of another base is not this cell's: it stays unproven and is owed nothing.
+    #[test]
+    fn a_split_cell_whose_own_tail_was_written_back_is_owed_whole() {
+        let (mut s, ask, ss) = fixture(TransferCaps::of_device(true));
+        let (_, len) = s.active.surfaces[&A].range.expect("range");
+        let tail = s.parked_tail(A, &ask).expect("a parked image past the held range").expect("its tail is its own");
+        let p = &s.contents.parked[&A][0].e;
+        let (_, b) = p.cell_span(0, 1).expect("span");
+        let parts = split_tail::tail_parts(p, (A, A + len), &tail.split).expect("parts");
+        assert_eq!(parts, vec![((0, 1), vec![(len - ss, b - (A + ss))])], "only the bytes past the held range");
+        assert!(len - ss < b - (A + ss));
+        s.contents.tail_synced = Some((A, p.image.as_raw(), [(0, 1)].into()));
+        s.refills.refill.reshape_synced = Some(A);
+        assert_eq!(s.reshape(A, &ask), Ok(None), "restored");
+        let e = &s.active.surfaces[&A];
+        assert_eq!(e.format, vk::Format::D32_SFLOAT);
+        assert!(!e.alias_holes.cells.contains(&(0, 1)), "the split cell is not unproven");
+        assert!(s.refill_view_owed(A, (0, 0), (0, 1)) && s.refill_view_owed(A, (0, 0), (1, 1)), "layers 0 and 1 take the arena's bytes");
+        assert!(!s.refill_view_owed(A, (0, 0), (2, 2)), "the tail keeps the parked bytes");
+        assert_eq!(s.contents.tail_synced, None, "the write-back was this read's");
+        done(s);
+
+        let (mut s, ask, _) = fixture(TransferCaps::of_device(true));
+        s.contents.tail_synced = Some((A + 0x1000, 0, [(0, 1)].into()));
+        s.refills.refill.reshape_synced = Some(A);
+        assert_eq!(s.reshape(A, &ask), Ok(None));
+        assert!(s.active.surfaces[&A].alias_holes.cells.contains(&(0, 1)), "another base's write-back gives this cell nothing");
+        assert!(!s.refill_view_owed(A, (0, 0), (1, 1)));
+        done(s);
+    }
+
+    /// The shadow book: a write of the held range (the held image's own fill) does not stop the restore; a write of any frame past it (a CPU-page
+    /// or buffer write, `shadow_parked`) does, and so does an earlier frame's surface of another base over the tail. The stale image stays parked.
+    #[test]
+    fn a_parked_tail_any_writer_shadowed_is_not_restored() {
+        let (mut s, ask, ss) = fixture(TransferCaps::of_device(true));
+        let (_, len) = s.active.surfaces[&A].range.expect("range");
+        s.shadow_parked(A, A + len);
+        assert!(matches!(s.parked_tail(A, &ask), Some(Ok(_))), "the held range is the held image's");
+        s.shadow_parked(A + 3 * ss, A + 3 * ss + 4);
+        assert_eq!(s.parked_tail(A, &ask), Some(Err("shadow")));
+        assert!(!s.read_reshape_served(A, &ask));
+        s.refills.refill.reshape_synced = Some(A);
+        assert_eq!(s.reshape(A, &ask), Err(name::SURFACE_ALIAS));
+        assert_eq!(s.contents.parked[&A][0].e.format, vk::Format::D32_SFLOAT, "the stale image stays parked");
+        done(s);
+
+        let (mut s, ask, ss) = fixture(TransferCaps::of_device(true));
+        s.surf_insert(A + 3 * ss, entry(A + 3 * ss, layout(64, 1), 1, 1, Made::Texture));
+        assert!(matches!(s.parked_tail(A, &ask), Some(Ok(_))), "a surface nothing wrote holds no other bytes");
+        s.contents.session_written.insert(A + 3 * ss);
+        assert_eq!(s.parked_tail(A, &ask), Some(Err("overlap")), "an earlier frame's write of another surface");
+        done(s);
+    }
+
+    /// A writer of the parked array that was fetched for writing (`attempt`: level 0, no layer named) and left no recorded row may hold its
+    /// texels in any layer, so layers 2 and 3, which the held image's head never touched, are not the parked image's own: the restore refuses
+    /// and the image stays parked. The positive case: the same attempt with its recorded row (a layer the writer ran) restores as before.
+    /// A dropped proof refuses only for a cell with bytes outside the held range; layer 0 takes the held image's bytes either way.
+    #[test]
+    fn a_parked_tail_an_unrecorded_attempt_reached_is_not_restored() {
+        let (mut s, ask, _) = fixture(TransferCaps::of_device(true));
+        s.contents.parked.get_mut(&A).expect("parked")[0].rows.attempted.push((A, 0));
+        assert_eq!(s.parked_tail(A, &ask), Some(Err("unrun")));
+        assert!(!s.read_reshape_served(A, &ask));
+        s.refills.refill.reshape_synced = Some(A);
+        assert_eq!(s.reshape(A, &ask), Err(name::SURFACE_ALIAS));
+        assert_eq!(s.contents.parked[&A][0].e.format, vk::Format::D32_SFLOAT, "the unproven image stays parked");
+        done(s);
+
+        let (mut s, ask, _) = fixture(TransferCaps::of_device(true));
+        let rows = &mut s.contents.parked.get_mut(&A).expect("parked")[0].rows;
+        rows.attempted.push((A, 0));
+        rows.recorded.push((A, 0, 2));
+        let tail = s.parked_tail(A, &ask).expect("a parked image past the held range").expect("the writer's row was recorded");
+        assert_eq!(tail, HeldTail { index: 0, owed: [(0, 0)].into(), split: [(0, 1)].into() });
+        assert!(s.read_reshape_served(A, &ask));
+        done(s);
+
+        let (mut s, ask, _) = fixture(TransferCaps::of_device(true));
+        s.contents.parked.get_mut(&A).expect("parked")[0].rows.dropped.push((A, 0, 0));
+        assert!(matches!(s.parked_tail(A, &ask), Some(Ok(_))), "inside the held range: the arena's bytes");
+        s.contents.parked.get_mut(&A).expect("parked")[0].rows.dropped.push((A, 0, 3));
+        assert_eq!(s.parked_tail(A, &ask), Some(Err("dropped")), "a cell past the head whose proof was taken");
+        assert!(!s.read_reshape_served(A, &ask));
+        done(s);
+    }
+
+    /// pm11wi first q48#92 (L1867, L1912): the parked array's tail was marked stale (`parked_tail_cpu_writable`), the first fact in the gate's order, and
+    /// the later facts were never reached. The note asks the gate once more with that one proof given (`parked_tail_after`): the positive case is a tail
+    /// nothing else holds, which passes every other fact (the restore the unmarked image gets, nothing admitted: the gate itself still refuses). The
+    /// negatives are the surfaces and homes that decide it afterwards, each still refused: a surface compressed (no texel to compose) and written in an
+    /// earlier frame over layer 3's last bytes (`overlap`), and an arena write there (`home`). The CPU proof is not relaxed by any of it.
+    #[test]
+    fn a_stale_parked_tail_names_what_remains_once_the_cpu_proof_holds() {
+        let (mut s, ask, ss) = fixture(TransferCaps::of_device(true));
+        s.contents.parked.get_mut(&A).expect("parked")[0].e.stale = true;
+        assert_eq!(s.parked_tail(A, &ask), Some(Err("parked")), "the gate keeps the CPU proof");
+        assert!(!s.read_reshape_served(A, &ask), "nothing is admitted on the note's question");
+        let want = HeldTail { index: 0, owed: [(0, 0)].into(), split: [(0, 1)].into() };
+        assert_eq!(s.parked_tail_after(A, &ask, true), Some(Ok(want)), "every other fact passes");
+        assert_eq!(s.parked_tail_after(A, &ask, false), Some(Err("parked")));
+        assert!(s.tail_holders(A, &ask).is_empty() && s.tail_foreign_homes(A, &ask).is_empty());
+
+        // Another unproven fact of the image is not the CPU proof: the note's question does not skip it.
+        s.contents.parked.get_mut(&A).expect("parked")[0].e.incomplete = true;
+        assert_eq!(s.parked_tail_after(A, &ask, true), Some(Err("parked")));
+        s.contents.parked.get_mut(&A).expect("parked")[0].e.incomplete = false;
+
+        let at = A + 3 * ss;
+        let mut foreign = entry(at, layout(64, 1), 1, 1, Made::Texture);
+        foreign.dcc = true;
+        let (_, len) = foreign.range.expect("range");
+        s.surf_insert(at, foreign);
+        assert_eq!(s.parked_tail_after(A, &ask, true), Some(Ok(HeldTail { index: 0, owed: [(0, 0)].into(), split: [(0, 1)].into() })), "a surface nothing wrote");
+        s.contents.session_written.insert(at);
+        assert_eq!(s.parked_tail_after(A, &ask, true), Some(Err("overlap")));
+        assert_eq!(s.tail_holders(A, &ask), vec![TailHolder { base: at, range: (at, at + len), parked: false, wrote: false, session: true, compressed: true }]);
+        assert_eq!(s.parked_tail(A, &ask), Some(Err("parked")));
+
+        let held = s.surf_remove(&at).expect("foreign");
+        s.contents.session_written.clear();
+        assert!(s.tail_holders(A, &ask).is_empty());
+        s.contents.ledger.homes.put(at, at + 0x100, Home::Arena, 1);
+        assert_eq!(s.parked_tail_after(A, &ask, true), Some(Err("home")));
+        assert_eq!(s.tail_foreign_homes(A, &ask), vec![(at, at + 0x100, Home::Arena)]);
+        // A piece the base's own cell holds is no foreign home: the gate passes again and the note lists nothing.
+        s.contents.ledger.homes.put(at, at + 0x100, Home::Cell { base: A, level: 0, layer: 3 }, 2);
+        assert_eq!(s.parked_tail_after(A, &ask, true).map(|r| r.is_ok()), Some(true));
+        assert!(s.tail_foreign_homes(A, &ask).is_empty());
+        drop(held);
+        done(s);
     }
 }

@@ -322,7 +322,7 @@ fn cs_user_name(i: u32) -> &'static str {
     CS_SH.iter().find(|e| e.gate == Gate::CsUser(i as u8)).unwrap().name
 }
 
-/// The interpolant words: SPI_PS_INPUT_CNTL_i for i below SPI_PS_IN_CONTROL.NUM_INTERP (bits 5:0, at most 32), when the pixel stage runs.
+/// The interpolant words are those below NUM_INTERP + NUM_PRIM_INTERP (up to 32), when the pixel stage runs.
 #[test]
 fn the_interpolant_count_gates_exactly_its_registers() {
     for n in 0..=63u32 {
@@ -338,6 +338,17 @@ fn the_interpolant_count_gates_exactly_its_registers() {
             assert_eq!(draw(&r, AUTO), want, "count {n} register {i}");
         }
     }
+}
+
+#[test]
+fn covspips6_register_proof_includes_the_last_declared_primitive_control() {
+    let mut regs = all_applied();
+    put(&mut regs, 0xB020, 0x40);
+    put(&mut regs, 0x286D8, 1 | 31 << 9);
+    unprove(&mut regs, 0x286c0);
+    assert_eq!(draw(&regs, AUTO), Err("register_unwritten:SPI_PS_INPUT_CNTL_31"));
+    put(&mut regs, 0x286D8, 1 | 30 << 9);
+    assert_eq!(draw(&regs, AUTO), Ok(()));
 }
 
 /// The line and point registers are asked for only by a line or point draw, for every VGT_PRIMITIVE_TYPE value and every polygon mode;

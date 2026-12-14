@@ -163,9 +163,14 @@ fn fault_names_are_wired_to_every_native_owner_and_every_free() {
         assert!(arena.contains(want), "arena.rs: {want}");
     }
     let images = src("src/gpu/native_frame/images.rs");
-    for want in ["faultnames::note_held(buffer, bytes, kind.name()", "faultnames::note_scratch(buffer, size)", "faultnames::forget(buffer)"] {
+    for want in ["faultnames::note_held(device, buffer, bytes, kind.name()", "faultnames::note_scratch(pair.0, size)", "faultnames::forget(buffer)"] {
         assert!(images.contains(want), "images.rs: {want}");
     }
+    // `pair` is the scratch buffer the closure has just made: its first member is the buffer, and the name is noted before the pair is handed back.
+    let made = images.find("let pair = c.device_buffer(size,").expect("images.rs: the scratch closure makes its buffer as `pair`");
+    let noted = images.find("faultnames::note_scratch(pair.0, size)").unwrap();
+    assert!(made < noted, "images.rs: the scratch buffer is named after its making");
+    assert!(images[noted..].contains("Ok(pair)"), "images.rs: the closure returns the pair it named");
     let retire = src("src/gpu/native_frame/images/stagingretire.rs");
     assert!(retire.contains("faultnames::forget(h.buffer)"), "the live staging line's one free names it forgotten");
     // The report reads the registry for every address and the sink gets the lines before the end.
@@ -174,4 +179,67 @@ fn fault_names_are_wired_to_every_native_owner_and_every_free() {
     let host = src("src/gpu/native_frame/hostlife.rs");
     let rep = &host[host.find("pub fn report_device_lost").unwrap()..host.find("pub fn stop_when_lost").unwrap()];
     assert!(rep.find("sink.fault_report()").unwrap() < rep.find("sink.end(").unwrap(), "the fault report is logged before the game ends: {rep}");
+}
+
+/// The `faultnames` notes (`note_*`) and forgets (`forget(`) in a source text: comment lines out (a mention is not a call).
+fn name_call_counts(text: &str) -> (usize, usize) {
+    let code: String = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    (code.matches("faultnames::note_").count(), code.matches("faultnames::forget(").count())
+}
+
+/// Every file under `src/gpu` that is shipping source (not a test folder, a `*tests.rs`, a probe or the fault names' own module).
+fn shipping_sources(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+    let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            shipping_sources(&p, root, out);
+            continue;
+        }
+        let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+        let test_only = rel == "native_frame/source_wall.rs" || rel.contains("_probe") || rel.contains("/tests/") || rel.starts_with("tests/") || rel.ends_with("tests.rs");
+        if p.extension().is_some_and(|e| e == "rs") && !test_only && rel != "native_frame/faultnames.rs" {
+            out.push((rel, std::fs::read_to_string(&p).unwrap()));
+        }
+    }
+}
+
+#[test]
+fn name_call_counts_skip_comments_and_count_each_kind() {
+    let text = "// faultnames::note_scratch(b, 1) is only mentioned here\n    super::faultnames::note_held(d, b, 1, \"x\", 0);\n    faultnames::note_arena_run(b, 0, 1);\n    super::faultnames::forget(b);\n";
+    assert_eq!(name_call_counts(text), (2, 1));
+    assert_eq!(name_call_counts("// faultnames::forget(b)\nlet x = 1;"), (0, 0));
+    assert_eq!(name_call_counts(""), (0, 0));
+}
+
+#[test]
+fn every_note_and_forget_of_a_fault_name_in_shipping_source_is_listed_with_its_file() {
+    // (file under `gpu`, notes, forgets). The buffers named are the arena's runs and frame-space blocks, the image store's plane scratch
+    // and its held staging. A file that is not listed has none. A new note, or a note whose forget is gone, fails here until it is listed:
+    // a buffer destroyed with its name still registered leaves the fault report naming an address the device may have handed to
+    // something else. Native device-address buffers of other owners (rings, the bindless table's blocks, resolver and lod-feed
+    // buffers) are not named yet; they are not a call of these functions and must be added here when they are.
+    const LISTED: &[(&str, usize, usize)] = &[
+        ("native_frame/images.rs", 2, 1),
+        ("native_frame/images/stagingretire.rs", 0, 1),
+        ("native_frame/issue/arena.rs", 2, 2),
+    ];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gpu");
+    let mut files = Vec::new();
+    shipping_sources(&root, &root, &mut files);
+    let mut found: Vec<(String, usize, usize)> = files
+        .iter()
+        .map(|(rel, text)| (rel.clone(), name_call_counts(text)))
+        .filter(|(_, (n, f))| n + f > 0)
+        .map(|(rel, (n, f))| (rel, n, f))
+        .collect();
+    found.sort();
+    let mut listed: Vec<(String, usize, usize)> = LISTED.iter().map(|&(f, n, g)| (f.to_string(), n, g)).collect();
+    listed.sort();
+    assert_eq!(found, listed, "a call of faultnames note or forget is new, gone or changed: list it with the owner it names");
+    // Every owner that is noted has its free that forgets it: the notes (4 in the store and the arena) are matched by forgets on both sides.
+    for (rel, text) in files.iter().filter(|(rel, _)| rel.ends_with("images.rs") || rel.ends_with("arena.rs")) {
+        let (notes, forgets) = name_call_counts(text);
+        assert!(notes == 0 || forgets > 0, "{rel} names buffers and never forgets one");
+    }
 }

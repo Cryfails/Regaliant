@@ -97,11 +97,11 @@ fn fixm5depth_a_depth_array_view_grows_the_plane_on_the_plain_and_the_htile_rout
         let (t, d) = attachment(&db(3, false, htile));
         assert_eq!((t.layers, d.htile_range().is_some()), (1, htile));
         let e = retained(t, d);
-        let one = d.depth.range();
+        let one = d.dz().range();
         let array = words(DEPTH, 24, Some(8));
         let grown = d.resized(8).unwrap();
-        assert_eq!(range(&e, &array, false), Ok(grown.depth.range()), "htile {htile}");
-        assert_eq!(grown.depth.range(), GuestRange { base: one.base, len: 8 * one.len });
+        assert_eq!(range(&e, &array, false), Ok(grown.dz().range()), "htile {htile}");
+        assert_eq!(grown.dz().range(), GuestRange { base: one.base, len: 8 * one.len });
         assert_eq!(grown.htile_range().map(|m| m.len), d.htile_range().map(|m| 8 * m.len));
         // Must change nothing: a view of the layer the plane has is the plane's own range, no growth.
         assert_eq!(range(&e, &words(DEPTH, 24, None), false), Ok(one));
@@ -117,7 +117,7 @@ fn fixm5depth_growth_over_the_stencil_plane_or_the_htile_refuses() {
     for (stencil, htile, next) in [(true, false, STENCIL), (false, true, META), (true, true, STENCIL)] {
         let (t, d) = attachment(&db(3, stencil, htile));
         let e = retained(t, d);
-        let gap = ((next - DEPTH) / d.depth.slice_stride()) as u32;
+        let gap = ((next - DEPTH) / d.dz().slice_stride()) as u32;
         let over = (2..=gap + 1).find(|&n| d.resized(n).is_err()).expect("growth into the next plane refuses");
         let fits = over - 1;
         assert!(fits >= 2, "{stencil} {htile}: room for a growth");
@@ -161,7 +161,7 @@ fn fixm5depth_view_refusals_are_named_by_the_field() {
     assert_eq!(range(&e, &two_levels, false), Err(name::TEXTURE_DEPTH_VIEW_LEVELS));
     e.made = Made::Texture;
     assert_eq!(range(&e, &words(DEPTH, 24, Some(2)), false), Err(name::TEXTURE_DEPTH_VIEW_LAYERS));
-    assert_eq!(range(&e, &words(DEPTH, 24, Some(1)), false), Ok(d.depth.range()));
+    assert_eq!(range(&e, &words(DEPTH, 24, Some(1)), false), Ok(d.dz().range()));
 
     // Every value of `view_field` on planes made directly.
     let desc = SurfaceDesc { sw_mode: 24, format: 22, width: 64, height: 64, levels: 1, slices: 2, linear_pitch: None };

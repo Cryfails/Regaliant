@@ -20,9 +20,11 @@
 //! Order (Vulkan, vkCmdPipelineBarrier2: the scopes are "applied to operations that occurred earlier in submission order", and
 //! queue submissions to one VkQueue start in order): the copy is in a batch the spine submits on the main queue before the sink is
 //! called (`Spine::at_flip` waits for the submit), and the worker's present is submitted to the same VkQueue after it; its barrier makes the copy's
-//! writes visible to the blit. A later copy into the same image waits for the earlier blit by the barrier before it.
+//! writes visible to the blit. A ticket keeps its ring slot leased until the consumer has queued its last read. The barrier before the
+//! next copy then orders it after that read, even if the present worker took the ticket and waited a long time to acquire a swapchain image.
 //!
 //! Refusals, by name and counted: `present_not_written` (no command wrote the display surface: the worker shows the last picture again),
+//! Every `present_not_written` flip is also counted under one `display_absent_*` reason (`Absence`: no address, no image, an image of another base only, no writer, a writer that recorded nothing, authority of an earlier frame), told by the image store's own state; none is answered with another image.
 //! `display_transfer` (a format not in `DisplayLayout`, a size that differs, or a word the live present cannot carry: named by the field, `display_transfer:<field>`, as
 //! `offscreen/display_word.rs` has it; a word outside the twelve public ones is not a refusal: it is drawn by the image's own format and counted `display_word_unlisted`), `present_ring_failed` (the images could not be made, or the sizes changed too often), `present_no_command_buffer`.
 
@@ -35,6 +37,7 @@ pub mod spaces;
 use ash::vk::{self, Handle};
 use parking_lot::Mutex;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Refusal names of the live present.
@@ -43,6 +46,11 @@ pub mod name {
     pub const DISPLAY_TRANSFER: &str = super::super::issue::seam::hole::DISPLAY_TRANSFER;
     pub const PRESENT_RING_FAILED: &str = "present_ring_failed";
     pub const PRESENT_NO_COMMAND_BUFFER: &str = "present_no_command_buffer";
+    /// A flip whose display surface a command wrote, but whose contents the image store does not prove (`ImageStore::display_source` named why: a
+    /// color load hole). No copy is recorded and the worker shows the last picture again. Apart from `present_not_written` (no command wrote it).
+    pub const PRESENT_DISPLAY_UNPROVEN: &str = "present_display_unproven";
+    /// A new copy would replace the picture of a ticket a consumer still holds.
+    pub const PRESENT_RING_BUSY: &str = "present_ring_busy";
     /// A flip a newer one replaced in the latest-wins mailbox before the worker took it.
     pub const PRESENT_FLIP_REPLACED: &str = "present_flip_replaced";
     /// A flip with no display buffer (index -1): nothing is presented, the last picture stays.
@@ -54,7 +62,7 @@ pub mod name {
 }
 
 /// A present image the flip's batch copied the display buffer into: what the worker blits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ticket {
     /// The raw `VkImage` of the ring's image, left in GENERAL.
     pub image: u64,
@@ -67,6 +75,8 @@ pub struct Ticket {
     /// How the worker shows the image: the swapchain colour space and the output pass the display word's decision asks for
     /// (`offscreen::Decision`). `Output::SDR` (the saved word's) is the image as it is, with no pass.
     pub output: crate::gpu::vk::present::Output,
+    // Each slot has one owner in the ring. A ticket pins it while a consumer may still queue reads.
+    pub(super) lease: Option<Arc<()>>,
 }
 
 /// Images in the ring: the worker may still blit one while the next flip's copy fills another and a third waits.
@@ -79,19 +89,145 @@ static NOT_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static TRANSFER: AtomicU64 = AtomicU64::new(0);
 static RING_FAILED: AtomicU64 = AtomicU64::new(0);
 static NO_CB: AtomicU64 = AtomicU64::new(0);
+static RING_BUSY: AtomicU64 = AtomicU64::new(0);
+static UNPROVEN: AtomicU64 = AtomicU64::new(0);
+
+/// Why the image store holds no surface to copy at a flip's display address (`ImageStore::display_source` answered `Ok(None)`: the flips
+/// `present_not_written` counts). The store's own state tells them apart; every one shows the last picture again and none is ever
+/// replaced by another image (an image of another base, another size or an earlier frame is not this flip's display buffer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Absence {
+    /// The flip names address 0: there is no display address to look up.
+    NoAddress,
+    /// No image of the store is at the address, and none holds it inside its backing: nothing made it.
+    NoImage,
+    /// No image is at the address, but one of another base holds it inside its backing. Not an identical backing, so never the picture.
+    OtherBase,
+    /// An image is at the address and nothing fetched it for writing, in this frame or an earlier one.
+    NoWriter,
+    /// An image is at the address and a command fetched it for writing this frame, but no recorded work wrote it (the writer was refused or skipped).
+    WriterUnrecorded,
+    /// An image is at the address, no command of this frame recorded a write, and what it holds comes from an earlier frame or a shape that
+    /// wrote its bytes before (or the save's bytes differ from the ones it was filled from): authority of another time, not of this flip.
+    StaleAuthority,
+}
+
+/// What the image store knows about a flip's display address when it has no recorded surface there (`Absence::classify`'s input).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayFacts {
+    pub address: u64,
+    /// An image is at exactly this base and has a bound surface.
+    pub image: bool,
+    /// An image of another base has this address inside its backing range.
+    pub inside_other: bool,
+    /// A command fetched the image for writing this frame, or a refused or skipped one would have written it.
+    pub attempted: bool,
+    /// The image was written by recorded work of an earlier frame or shape, or its saved bytes differ from the ones it was filled from.
+    pub earlier_authority: bool,
+}
+
+impl Absence {
+    pub const ALL: [Absence; 6] = [Absence::NoAddress, Absence::NoImage, Absence::OtherBase, Absence::NoWriter, Absence::WriterUnrecorded, Absence::StaleAuthority];
+
+    /// The one reason the facts give. A writer of this frame outranks an older authority, which outranks no writer at all.
+    pub fn classify(f: DisplayFacts) -> Absence {
+        if f.address == 0 {
+            Absence::NoAddress
+        } else if !f.image {
+            if f.inside_other { Absence::OtherBase } else { Absence::NoImage }
+        } else if f.attempted {
+            Absence::WriterUnrecorded
+        } else if f.earlier_authority {
+            Absence::StaleAuthority
+        } else {
+            Absence::NoWriter
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Absence::NoAddress => "display_absent_no_address",
+            Absence::NoImage => "display_absent_no_image",
+            Absence::OtherBase => "display_absent_other_base",
+            Absence::NoWriter => "display_absent_no_writer",
+            Absence::WriterUnrecorded => "display_absent_writer_unrecorded",
+            Absence::StaleAuthority => "display_absent_stale_authority",
+        }
+    }
+}
+
+static ABSENT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// A flip whose display address has no recorded surface, counted under its reason (one relaxed add, on the absence path only). Told by the
+/// image store as it answers; the ticket path is not entered, so nothing is recorded and no picture is made.
+pub fn note_absence(a: Absence) {
+    ABSENT[a as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The flips counted under each [`Absence`], in the order of `Absence::ALL`.
+pub fn absence_counts() -> [u64; 6] {
+    std::array::from_fn(|i| ABSENT[i].load(Ordering::Relaxed))
+}
+
+fn absence_tokens() -> String {
+    let counts = absence_counts();
+    Absence::ALL.iter().zip(counts).map(|(a, n)| format!("{}={n}", a.name())).collect::<Vec<_>>().join(" ")
+}
+
+/// What the present worker handed to the swapchain for one flip. `presented` counts every flip the swapchain took, whatever it showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    /// The picture a ticket carried: the copy of this flip's display buffer, recorded by the live engine.
+    NewPicture,
+    /// The last native picture again (a flip nothing wrote the display surface for): no new picture, no new game data.
+    RepeatPicture,
+    /// The hue clear: no native picture existed yet, so the worker made one. Not a game image.
+    HueClear,
+}
+
+static SHOWN_NEW: AtomicU64 = AtomicU64::new(0);
+static SHOWN_REPEAT: AtomicU64 = AtomicU64::new(0);
+static SHOWN_CLEAR: AtomicU64 = AtomicU64::new(0);
+static SHOWN_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// The present worker's flip ended: `ok` is that the swapchain took the frame (its present was queued; no wait for the display). Counted by
+/// what was shown, so `presented` can be read against the pictures that came from the game.
+pub fn note_shown(kind: Shown, ok: bool) {
+    let counter = if !ok {
+        &SHOWN_FAILED
+    } else {
+        match kind {
+            Shown::NewPicture => &SHOWN_NEW,
+            Shown::RepeatPicture => &SHOWN_REPEAT,
+            Shown::HueClear => &SHOWN_CLEAR,
+        }
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The flips of each kind the swapchain took, and the ones it did not: (new picture, repeated picture, hue clear, failed).
+pub fn shown_counts() -> (u64, u64, u64, u64) {
+    (SHOWN_NEW.load(Ordering::Relaxed), SHOWN_REPEAT.load(Ordering::Relaxed), SHOWN_CLEAR.load(Ordering::Relaxed), SHOWN_FAILED.load(Ordering::Relaxed))
+}
 
 /// The `NFRAME LIVE` row's present part: copies ticketed, flips shown again (nothing wrote the display surface), refused transfers, the
 /// ring's failures, the swapchain's own count of flips lost (`present_dropped`), and the flips the display does not show by name
 /// (`present_flip_replaced`, `present_flip_blank`, `present_flip_unsized`, `present_flip_oversized`; `present::Lost`).
 pub fn row() -> String {
     let (presented, dropped) = (*super::present::totals())();
+    let (new_picture, repeat, clear, failed) = shown_counts();
     format!(
-        "present_ticketed={} present_not_written={} display_transfer={} present_ring_failed={} present_no_command_buffer={} presented={presented} {} present_dropped={dropped} {}",
+        "present_ticketed={} present_not_written={} display_transfer={} present_ring_failed={} present_no_command_buffer={} presented={presented} presented_new_picture={new_picture} presented_repeat_picture={repeat} presented_hue_clear={clear} present_attempt_failed={failed} {}={} {}={} {} {} present_dropped={dropped} {}",
         TICKETED.load(Ordering::Relaxed),
         NOT_WRITTEN.load(Ordering::Relaxed),
         TRANSFER.load(Ordering::Relaxed),
         RING_FAILED.load(Ordering::Relaxed),
         NO_CB.load(Ordering::Relaxed),
+        name::PRESENT_RING_BUSY,
+        RING_BUSY.load(Ordering::Relaxed),
+        name::PRESENT_DISPLAY_UNPROVEN,
+        UNPROVEN.load(Ordering::Relaxed),
+        absence_tokens(),
         offscreen::note_tokens(),
         super::present::lost_tokens(super::present::lost_counts())
     )
@@ -99,6 +235,12 @@ pub fn row() -> String {
 
 /// Format words refused `display_transfer:<field>`: (word, flips refused), the first `REFUSED_WORDS_MAX` distinct ones.
 static REFUSED_WORDS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// The reader's flip whose display surface was written but not proven (`ImageStore::display_source` refused it by name): counted under
+/// `present_display_unproven`, so every flip without a ticket is in one of the row's counters. One relaxed add, on the refusal path only.
+pub fn note_display_unproven() {
+    UNPROVEN.fetch_add(1, Ordering::Relaxed);
+}
 const REFUSED_WORDS_MAX: usize = 8;
 
 /// A flip under a format word that was refused by field `field`: counted under its own word, the first time logged by word and field.
@@ -210,6 +352,7 @@ struct Ring {
     images: Vec<vk::Image>,
     /// Which images have been copied into (the first copy leaves UNDEFINED).
     used: [bool; RING],
+    leases: [Arc<()>; RING],
 }
 
 /// The gfx queue's present: the ring and the rule that decides what a flip shows.
@@ -240,7 +383,7 @@ impl Presenter {
         }
         match self.ops.make(format, w, h) {
             Ok(images) if images.len() == RING => {
-                self.rings.push(Ring { format, w, h, images, used: [false; RING] });
+                self.rings.push(Ring { format, w, h, images, used: [false; RING], leases: std::array::from_fn(|_| Arc::new(())) });
                 self.cur = Some(self.rings.len() - 1);
                 Ok(self.rings.len() - 1)
             }
@@ -286,7 +429,13 @@ impl Presenter {
         }
         offscreen::count_notes(notes);
         let ring = self.ring_for(s.format, info.width, info.height)?;
-        let idx = self.next % RING;
+        let r = &mut self.rings[ring];
+        // The producer is the only owner that can issue the first ticket for a slot. Other threads can only
+        // clone tickets they already hold. With the ring as sole owner it can reuse the image without waiting.
+        let Some(idx) = (0..RING).map(|offset| (self.next + offset) % RING).find(|&idx| Arc::strong_count(&r.leases[idx]) == 1) else {
+            RING_BUSY.fetch_add(1, Ordering::Relaxed);
+            return Err(name::PRESENT_RING_BUSY);
+        };
         // The surface goes to the layout a copy reads (a barrier from its writes, outside a rendering instance), and then the copy.
         rec.image_use(s.image, s.image_aspect, Use::TransferSrc);
         let cb = rec.cmd();
@@ -295,14 +444,13 @@ impl Presenter {
             return Err(name::PRESENT_NO_COMMAND_BUFFER);
         }
         leaf.close_if(cb);
-        self.next += 1;
-        let r = &mut self.rings[ring];
+        self.next = (idx + 1) % RING;
         let first = !r.used[idx];
         r.used[idx] = true;
         self.ops.copy(cb, s.image, r.images[idx], info.width, info.height, first);
         TICKETED.fetch_add(1, Ordering::Relaxed);
         let output = decided.map_or(crate::gpu::vk::present::Output::SDR, |d| crate::gpu::vk::present::Output { space: d.space, encode_srgb: d.encode_srgb, swap_rb: d.swap_rb });
-        Ok(Ticket { image: r.images[idx].as_raw(), format: r.format.as_raw(), width: info.width, height: info.height, index: idx as u8, output })
+        Ok(Ticket { image: r.images[idx].as_raw(), format: r.format.as_raw(), width: info.width, height: info.height, index: idx as u8, output, lease: Some(r.leases[idx].clone()) })
     }
 }
 
@@ -405,14 +553,13 @@ mod tests {
         let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
         let mut rec = Rec(log.clone(), false);
         let s = surface(vk::Format::A2B10G10R10_UNORM_PACK32, 1920, 1080);
-        let mut tickets = Vec::new();
+        let mut copies = Vec::new();
         for _ in 0..4 {
-            tickets.push(p.prepare(Some(s), &info(1920, 1080, SDR), &mut rec, &leaf()).unwrap());
+            let ticket = p.prepare(Some(s), &info(1920, 1080, SDR), &mut rec, &leaf()).unwrap();
+            copies.push((ticket.index, ticket.image));
         }
-        // Three images in turn, the fourth flip is the first one's again (not the first copy any more).
-        assert_eq!(tickets.iter().map(|t| t.index).collect::<Vec<_>>(), vec![0, 1, 2, 0]);
-        assert_eq!(tickets[0].image, tickets[3].image);
-        assert_ne!(tickets[0].image, tickets[1].image);
+        // Each consumer releases the ticket before the next flip. The three slots rotate unchanged.
+        assert_eq!(copies, [(0, 1001), (1, 1002), (2, 1003), (0, 1001)]);
         let l = log.0.lock().clone();
         assert_eq!(l[0], "make A2B10G10R10_UNORM_PACK32 1920x1080");
         assert_eq!(l[1], "use 5 TransferSrc");
@@ -422,12 +569,51 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_consumer_keeps_its_picture_when_the_copy_ring_wraps() {
+        let log = Arc::new(Log::default());
+        let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        let mut rec = Rec(log.clone(), false);
+        let s = surface(vk::Format::A2B10G10R10_UNORM_PACK32, 1920, 1080);
+        let leaf = leaf();
+        let info = info(1920, 1080, SDR);
+        let mut copy = || p.prepare(Some(s), &info, &mut rec, &leaf);
+        let delayed = copy().unwrap();
+        let replaced = copy().unwrap();
+        let pending = copy().unwrap();
+        let commands = log.0.lock().len();
+        assert_eq!(copy(), Err(name::PRESENT_RING_BUSY));
+        assert_eq!(log.0.lock().len(), commands, "no read or copy without a free slot");
+        drop(replaced);
+        let newer = copy().unwrap();
+        assert_eq!((delayed.index, newer.index, pending.index), (0, 1, 2));
+        assert!(log.0.lock().last().unwrap().contains("->1002 "), "the pending read of slot 0 still has its own picture");
+        drop(delayed);
+        assert_eq!(copy().unwrap().index, 0, "slot 0 can be written after the consumer releases it");
+    }
+
+    #[test]
     fn a_surface_no_command_wrote_is_present_not_written_and_records_nothing() {
         let log = Arc::new(Log::default());
         let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
         let mut rec = Rec(log.clone(), false);
         assert_eq!(p.prepare(None, &info(1920, 1080, SDR), &mut rec, &leaf()), Err(name::PRESENT_NOT_WRITTEN));
         assert!(log.0.lock().is_empty());
+    }
+
+    #[test]
+    fn a_written_but_unproven_display_surface_is_counted_apart_from_not_written() {
+        let token = |key: &str| row().split(' ').find_map(|t| t.strip_prefix(key)?.strip_prefix('=')?.parse::<u64>().ok()).unwrap();
+        let before = token(name::PRESENT_DISPLAY_UNPROVEN);
+        note_display_unproven();
+        assert_eq!(token(name::PRESENT_DISPLAY_UNPROVEN), before + 1);
+        // A surface no command wrote, a refused transfer and a copy leave this counter alone (only the reader's refusal of a written surface adds).
+        let log = Arc::new(Log::default());
+        let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        let mut rec = Rec(log.clone(), false);
+        assert_eq!(p.prepare(None, &info(64, 32, SDR), &mut rec, &leaf()), Err(name::PRESENT_NOT_WRITTEN));
+        assert_eq!(p.prepare(Some(surface(vk::Format::R32_SFLOAT, 64, 32)), &info(64, 32, SDR), &mut rec, &leaf()), Err("display_transfer:image_format"));
+        assert!(p.prepare(Some(surface(vk::Format::A2B10G10R10_UNORM_PACK32, 64, 32)), &info(64, 32, SDR), &mut rec, &leaf()).is_ok());
+        assert_eq!(token(name::PRESENT_DISPLAY_UNPROVEN), before + 1);
     }
 
     #[test]
@@ -674,6 +860,23 @@ mod tests {
     }
 
     #[test]
+    fn a_flip_the_swapchain_took_is_counted_by_what_it_showed_and_a_failed_present_is_no_picture() {
+        let before = shown_counts();
+        note_shown(Shown::NewPicture, true);
+        note_shown(Shown::RepeatPicture, true);
+        note_shown(Shown::RepeatPicture, true);
+        note_shown(Shown::HueClear, true);
+        // A failed present of a new picture counts as a failure, under no kind of picture.
+        note_shown(Shown::NewPicture, false);
+        let after = shown_counts();
+        assert_eq!((after.0 - before.0, after.1 - before.1, after.2 - before.2, after.3 - before.3), (1, 2, 1, 1));
+        let row = row();
+        for token in ["presented_new_picture", "presented_repeat_picture", "presented_hue_clear", "present_attempt_failed"] {
+            assert!(row.split(' ').any(|t| t.split('=').next() == Some(token)), "{token} in {row}");
+        }
+    }
+
+    #[test]
     fn the_row_names_each_lost_flip_after_the_swapchain_count_in_order() {
         let row = row();
         let names: Vec<&str> = row.split(' ').map(|t| t.split('=').next().unwrap()).collect();
@@ -681,5 +884,60 @@ mod tests {
         assert_eq!(&names[names.len() - 5..], &tail, "{row}");
         assert_eq!(&names[..6], ["present_ticketed", "present_not_written", "display_transfer", "present_ring_failed", "present_no_command_buffer", "presented"], "the earlier tokens keep their place: {row}");
         assert!(row.split(' ').all(|t| t.split_once('=').is_some_and(|(_, v)| v.parse::<u64>().is_ok())), "{row}");
+    }
+
+    fn facts(address: u64, image: bool, inside_other: bool, attempted: bool, earlier_authority: bool) -> DisplayFacts {
+        DisplayFacts { address, image, inside_other, attempted, earlier_authority }
+    }
+
+    #[test]
+    fn the_store_state_at_a_display_address_names_one_reason_and_never_another_image() {
+        const A: u64 = 0x1019f00000;
+        let cases = [
+            // The pm11wi flips: an image is at the display base, a draw fetched it for writing and none recorded.
+            (facts(A, true, false, true, false), Absence::WriterUnrecorded),
+            (facts(A, true, false, false, false), Absence::NoWriter),
+            (facts(A, true, false, false, true), Absence::StaleAuthority),
+            // A writer of this frame outranks authority from before: the picture would be this frame's, not the old one.
+            (facts(A, true, false, true, true), Absence::WriterUnrecorded),
+            (facts(A, false, false, false, false), Absence::NoImage),
+            // An image of another base holding the address is named, never taken for the display buffer.
+            (facts(A, false, true, false, false), Absence::OtherBase),
+            // Facts of an image that is not at the address do not leak into its reason.
+            (facts(A, false, false, true, true), Absence::NoImage),
+            (facts(A, false, true, true, true), Absence::OtherBase),
+            // An overlap does not matter once an image is at the address itself.
+            (facts(A, true, true, false, false), Absence::NoWriter),
+            (facts(0, true, true, true, true), Absence::NoAddress),
+            (DisplayFacts::default(), Absence::NoAddress),
+        ];
+        for (f, want) in cases {
+            assert_eq!(Absence::classify(f), want, "{f:?}");
+        }
+        let names: std::collections::BTreeSet<_> = Absence::ALL.iter().map(|a| a.name()).collect();
+        assert_eq!(names.len(), Absence::ALL.len(), "each reason has its own name");
+        assert!(Absence::ALL.iter().enumerate().all(|(i, a)| *a as usize == i), "the counters follow `ALL`");
+    }
+
+    #[test]
+    fn an_absent_display_is_counted_under_its_reason_in_the_row_and_the_ticket_path_leaves_the_counters_alone() {
+        let token = |key: &str| row().split(' ').find_map(|t| t.strip_prefix(key)?.strip_prefix('=')?.parse::<u64>().ok()).unwrap();
+        let before: Vec<u64> = Absence::ALL.iter().map(|a| token(a.name())).collect();
+        note_absence(Absence::WriterUnrecorded);
+        note_absence(Absence::WriterUnrecorded);
+        note_absence(Absence::StaleAuthority);
+        let after: Vec<u64> = Absence::ALL.iter().map(|a| token(a.name())).collect();
+        let rise: Vec<u64> = after.iter().zip(&before).map(|(a, b)| a - b).collect();
+        // The counters are process-wide and other tests may count too: each told reason rose by at least what was told.
+        assert!(rise[Absence::WriterUnrecorded as usize] >= 2 && rise[Absence::StaleAuthority as usize] >= 1, "{rise:?}");
+        // The present's own copy and refusal do not count an absence (only the image store's answer does): no counter falls, and the tokens stay in the row.
+        let mid = absence_counts();
+        let log = Arc::new(Log::default());
+        let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        let mut rec = Rec(log.clone(), false);
+        assert!(p.prepare(Some(surface(vk::Format::A2B10G10R10_UNORM_PACK32, 64, 32)), &info(64, 32, SDR), &mut rec, &leaf()).is_ok());
+        assert_eq!(p.prepare(Some(surface(vk::Format::R32_SFLOAT, 64, 32)), &info(64, 32, SDR), &mut rec, &leaf()), Err("display_transfer:image_format"));
+        assert!(mid.iter().zip(absence_counts()).all(|(m, n)| n >= *m));
+        assert!(Absence::ALL.iter().all(|a| row().contains(&format!("{}=", a.name()))), "{}", row());
     }
 }

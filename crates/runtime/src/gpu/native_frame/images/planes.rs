@@ -1,5 +1,6 @@
 use crate::gpu::native_frame::images::*;
 use ash::vk::Handle as _;
+use super::target_spec::target_fill_placement;
 use super::super::issue::allwhy::what_if::{Outcome, wifimg as wi, wifdraw::{DrawRule, Visit}};
 use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff};
 
@@ -12,6 +13,7 @@ pub(in crate::gpu::native_frame::images) const PLANE_IMPORT_ROW: rdna::seal::Row
 
 /// One piece of a plane's pending fill whose map is no identity: the pixels of the metadata it holds (`rects`, as `step` apart: the pixels `(x + i * step, y + j * step)` of each
 /// rectangle, `step` 1 the plain rectangle, 2 one lane of the 2 by 2 pixel quads of FMASK byte elements) are gathered through `map` (`samplemap.rs`).
+#[derive(Clone)]
 pub(in crate::gpu::native_frame::images) struct SampleGather {
     pub fill: metaclear::MetaFill,
     pub plane: &'static str,
@@ -190,6 +192,7 @@ pub(in crate::gpu::native_frame::images) fn holds_depth_plane(e: &SurfaceFacts, 
         && !e.volume
         && e.samples == t.samples
         && e.format != t.format
+        && t.conv == DepthConv::Exact
         && vkformat::depth_family(e.format).contains(&t.format)
         && (e.width, e.height, e.levels, e.sw_mode) == (t.width, t.height, 1, t.sw_mode)
 }
@@ -282,6 +285,14 @@ pub(in crate::gpu::native_frame::images) fn plane_holes(pending: &[String], sten
     })
 }
 
+/// An exact pending metadata fill with a clear value in the held image's format.
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_frame::images) struct TextureDccClear {
+    pub(in crate::gpu::native_frame::images) value: vk::ClearColorValue,
+    fill: metaclear::MetaFill,
+    code: metaclear::DccCode,
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// Takes the image at `base` out of the store for good (its handles stay known to the recorder; the caller owns the
     /// entry): like [`NativeImages::retire`], which sends it to the graveyard, but the caller still needs it.
@@ -336,20 +347,54 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Copies"). Cost: once per plane when the depth image is first bound over a written plane image, one device-local
     /// buffer of the plane's bytes and two transfer commands; a carried frame pays nothing.
     pub(in crate::gpu::native_frame::images) fn preflight_imports(&self, t: &TargetSpec, proof: DepthLayout) -> Result<(), &'static str> {
-        self.preflight_imports_with::<false>(t, proof, None, false, |_, _, _| {})
+        self.preflight_imports_with::<false>(t, proof, None, false, None, |_, _, _| {})
     }
 
     #[inline(always)]
     pub(in crate::gpu::native_frame::images) fn preflight_imports_for_target<const MARK: bool>(
         &self, t: &TargetSpec, proof: DepthLayout, shadow: Option<&mut Visit<'_>>,
     ) -> Result<(), &'static str> {
-        self.preflight_imports_with::<MARK>(t, proof, shadow, false, |_, _, _| {})
+        self.preflight_imports_for_bind::<MARK>(t, proof, shadow, None)
+    }
+
+    /// The import preflight of a bind that proved the clear its `meta_clear` will record (`whole_depth_clear`): the layers of the
+    /// depth plane that clear writes, which lets a written colour copy of an HTILE-backed plane give way to it (`colour_source_cleared`).
+    #[inline(always)]
+    pub(in crate::gpu::native_frame::images) fn preflight_imports_for_bind<const MARK: bool>(
+        &self, t: &TargetSpec, proof: DepthLayout, shadow: Option<&mut Visit<'_>>, clear: Option<(u32, u32)>,
+    ) -> Result<(), &'static str> {
+        self.preflight_imports_with::<MARK>(t, proof, shadow, false, clear, |_, _, _| {})
+    }
+
+    /// The depth layers a bind's recorded HTILE clear will write over the whole plane, proved before the colour copy of the plane is
+    /// given up: the exact conditions `meta_clear` and `htile_record_clear` ask, read without recording. A pending fill of the whole
+    /// metadata (`MetaBind::depth_clear`), whose word is the fast-clear word of the depth clear the registers hold now (`htile_clear`:
+    /// a word that is not that one, an interior D16 value, a stencil layout or a partial or absent fill proves nothing), over the
+    /// layout this bind proved (`matches_target`, the metadata extent of the bound layers), a depth-only one-sample target (a
+    /// multisample bind may defer its clear to a job), and graphics work that can record the clear. Pure reads.
+    pub(in crate::gpu::native_frame::images) fn whole_depth_clear(&self, rec: &dyn Recorder, t: &TargetSpec, meta: Option<&MetaBind>, proof: DepthLayout) -> Option<(u32, u32)> {
+        let m = meta?;
+        if !t.compressed || t.stencil || !t.has_depth() || t.samples != 1 || !rec.graphics_work_offered() || self.refills.meta.is_empty() {
+            return None;
+        }
+        let (_, slices, value) = m.depth_clear(&self.refills.meta, t, t.layers)?;
+        let prefix = GuestRange { base: m.base, len: m.size.ok()? };
+        let plane = proof.depth?;
+        if value.stencil.is_some() || !proof.matches_target(t, m.htile_layout())
+            || proof.htile_plane().and_then(|p| p.htile_layers((0, t.layers))) != Some(prefix)
+            || slices.0.checked_add(slices.1).is_none_or(|end| end > t.layers)
+            || proof.htile_plane().and_then(|p| p.htile_layers(slices)).is_none()
+            || plane.check(DsPlane::Depth, plane, (0, 1), slices).is_err()
+        {
+            return None;
+        }
+        Some(slices)
     }
 
     #[inline(always)]
     fn preflight_imports_with<const MARK: bool>(
         &self, t: &TargetSpec, proof: DepthLayout, mut shadow: Option<&mut Visit<'_>>, conditional: bool,
-        mut record: impl FnMut(DsPlane, u64, Result<(), &'static str>),
+        clear: Option<(u32, u32)>, mut record: impl FnMut(DsPlane, u64, Result<(), &'static str>),
     ) -> Result<(), &'static str> {
         use rdna::seal::{Evaluation, Provenance, RowKey};
         let mut check = |base, which| {
@@ -369,19 +414,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     .or_else(|| crate::gpu::vk::try_ctx().map(|ctx| ctx.direct.as_ref().is_some_and(|d| d.capabilities.depth_range_unrestricted)));
                 let offer = offered.map_or(0, |available| u64::from(available) + 1);
                 let result = if let Some(mut evaluation) = visit.resource_evaluation(row, scenario, class, provenance, generation, offer, "depth_plane_import") {
-                    self.take_import(&mut evaluation, t, proof, base, which).result
+                    self.take_import(&mut evaluation, t, proof, base, which, clear).result
                 } else if conditional {
-                    self.decide_import(&mut Evaluation::<SealOff>::off(), t, proof, base, which).result
+                    self.decide_import(&mut Evaluation::<SealOff>::off(), t, proof, base, which, clear).result
                 } else {
-                    self.preflight_import(t, proof, base, which)
+                    self.preflight_import_with(t, proof, base, which, clear)
                 };
                 let part = u8::from(which == DsPlane::Stencil);
                 visit.named(IMPORT_PREFLIGHT, part, Outcome::Exact(result.is_ok()), Some(base), result.err().unwrap_or("-"));
                 result
             } else if conditional {
-                self.decide_import(&mut Evaluation::<SealOff>::off(), t, proof, base, which).result
+                self.decide_import(&mut Evaluation::<SealOff>::off(), t, proof, base, which, clear).result
             } else {
-                self.preflight_import(t, proof, base, which)
+                self.preflight_import_with(t, proof, base, which, clear)
             };
             if MARK { record(which, base, result); }
             result
@@ -395,25 +440,32 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     #[inline(always)]
     pub(in crate::gpu::native_frame::images) fn preflight_import(&self, t: &TargetSpec, proof: DepthLayout, base: u64, which: DsPlane) -> Result<(), &'static str> {
+        self.preflight_import_with(t, proof, base, which, None)
+    }
+
+    #[inline(always)]
+    fn preflight_import_with(&self, t: &TargetSpec, proof: DepthLayout, base: u64, which: DsPlane, clear: Option<(u32, u32)>) -> Result<(), &'static str> {
         wi::with_image_evaluation_in(
             &self.contents.ledger.diagnostics, PLANE_IMPORT_ROW, PLANE_IMPORT_ROW.prerequisite,
             match which { DsPlane::Depth => "depth import", DsPlane::Stencil => "stencil import" },
-            |eval| self.take_import(eval, t, proof, base, which),
-            || self.take_import(&mut Evaluation::<SealOff>::off(), t, proof, base, which),
+            |eval| self.take_import(eval, t, proof, base, which, clear),
+            || self.take_import(&mut Evaluation::<SealOff>::off(), t, proof, base, which, clear),
         ).result
     }
 
     #[inline(always)]
     fn take_import<P: EvaluationPolicy>(
         &self, evaluation: &mut Evaluation<'_, P>, t: &TargetSpec, proof: DepthLayout, base: u64, which: DsPlane,
+        clear: Option<(u32, u32)>,
     ) -> ImportDecision {
-        let import = self.decide_import(evaluation, t, proof, base, which);
+        let import = self.decide_import(evaluation, t, proof, base, which, clear);
         rdna::consume_decision!(P, evaluation, "image.depth.import.consume", import)
     }
 
     #[inline(always)]
     fn decide_import<P: EvaluationPolicy>(
         &self, evaluation: &mut Evaluation<'_, P>, t: &TargetSpec, proof: DepthLayout, base: u64, which: DsPlane,
+        clear: Option<(u32, u32)>,
     ) -> ImportDecision {
         let Some(f) = self.facts(base) else {
             return rdna::decide!(P, evaluation, "image.depth.import.source_absent", ImportDecision::pass("source_absent"));
@@ -424,7 +476,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         if !matches {
             if which == DsPlane::Stencil {
-                if self.depth_bindings.stencil_of.get(&base) != Some(&t.base) {
+                let owner = self.depth_bindings.stencil_of.get(&base);
+                // A stencil-only target directly owns its plane at its image base.
+                // The alias map tracks only a stencil plane at a separate base.
+                let owns_own_base = owner.is_none() && base == t.base && !t.has_depth()
+                    && f.made == Made::Depth && f.format == t.format
+                    && self.active.surfaces[&base].depth_layout.is_some_and(|d| {
+                        d.depth.is_none() && d.stencil.is_some_and(|s| s.range().base == base)
+                    });
+                if owner != Some(&t.base) && !owns_own_base {
                     return rdna::decide!(P, evaluation, "image.depth.import.foreign_stencil",
                         ImportDecision::refuse("foreign_stencil_incarnation", name::SURFACE_ALIAS));
                 }
@@ -464,14 +524,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // goes back into that image (`depth_lend.rs`), so no storage is proved again.
         // The stencil plane HTILE tiles is lent with the depth image (`StencilLend`): the depth image's own stencil aspect is the plane.
         let lent = match which {
-            DsPlane::Depth => self.lend_matches(t, proof, base, e),
+            DsPlane::Depth => self.depth_import_matches(t, proof, base, e),
             DsPlane::Stencil => t.stencil_tiled && self.active.surfaces.get(&t.base).is_some_and(|c| self.lend_matches(t, proof, t.base, c)) && self.lend_stencil_matches(t),
         };
         if lent {
             return rdna::decide!(P, evaluation, "image.depth.import.written_plane_lent_back", ImportDecision::pass("written_plane_lent_back"));
         }
-        match plane.colour_source(which, base, e) {
-            Ok(()) => rdna::decide!(P, evaluation, "image.depth.import.written_compatible", ImportDecision::pass("written_plane_layout_proved")),
+        // A depth plane HTILE backs, written through a colour image, is not proved by its storage alone (the colour image holds no
+        // HTILE). It is when the bind proved (`whole_depth_clear`) that the clear its `meta_clear` records writes every layer of the
+        // plane after this import: the copy is made first, in command order, and the clear overwrites it. Every other case, a stencil
+        // plane included, keeps the storage proof and its refusal.
+        let proved = match clear.filter(|_| which == DsPlane::Depth && !plane.is_plain()) {
+            Some(layers) => plane.colour_source_cleared(which, base, e, layers).map(|()| "written_plane_overwritten_by_recorded_htile_clear"),
+            None => plane.colour_source(which, base, e).map(|()| "written_plane_layout_proved"),
+        };
+        match proved {
+            Ok(label) => rdna::decide!(P, evaluation, "image.depth.import.written_compatible", ImportDecision::pass(label)),
             Err(why) => rdna::decide!(P, evaluation, "image.depth.import.written_incompatible", ImportDecision::refuse(why, why)),
         }
     }
@@ -483,7 +551,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.contents.ledger.diagnostics.what_if(|v| v.check(w::DEPTH_IMPORT, DsPlane::Stencil as u8,
                 Outcome::NotApplicable("target_has_no_stencil"), Some(t.stencil_base), None));
         }
-        let _ = self.preflight_imports_with::<true>(t, proof, shadow, true, |which, base, result| {
+        let _ = self.preflight_imports_with::<true>(t, proof, shadow, true, None, |which, base, result| {
             self.contents.ledger.diagnostics.what_if(|v| v.result(w::DEPTH_IMPORT, which as u8, &result, Some(base)));
             if let Err(why) = result {
                 evidence.failure(why);
@@ -550,6 +618,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     // The aspect now holds the plane image's bytes, not the byte a whole-plane fill cleared it to.
                     new.stencil_fill = None;
                     new.stencil_absorbed = false;
+                    new.stencil_served = None;
                 }
                 if !old.any_created_holes() && !old.incomplete && !old.stale {
                     if let Some(contents) = &mut new.depth_contents {
@@ -607,6 +676,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let base = s.t.base;
         let Some(e) = self.active.surfaces.get(&base) else { return Err(name::SURFACE_ALIAS) };
         let Some(texel) = depth_aspect_texel(e.format) else { return Err(name::SURFACE_ALIAS) };
+        // (An image held in another format than the guest's does not hand its texels to a colour image as the guest's bytes.)
+        if e.depth_layout.is_some_and(|d| d.conv != DepthConv::Exact) {
+            return Err(name::SURFACE_ALIAS);
+        }
         // Levels: every level of the depth image goes to the same level of the colour image (one copy region per level, `export_plane`),
         // so the T# must name them all from the base (Vulkan spec, VkBufferImageCopy: one `imageSubresource.mipLevel` a region).
         if e.made != Made::Depth
@@ -753,6 +826,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             new.stale = old_entry.stale;
             new.incomplete |= old_entry.incomplete;
             new.pending = old_entry.pending.clone();
+            new.carried = old_entry.carried.clone();
             new.touched = self.contents.frame_no;
         }
         if let Some(sbase) = stencil_at {
@@ -762,6 +836,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let hole = old_entry.any_created_holes() || old_entry.stencil_hole || old_entry.pending.iter().any(|n| n == name::TARGET_STENCIL);
             if refused {
                 self.contents.ledger.refused.insert((sbase, 0, 0));
+                self.contents.ledger.note_stencil(sbase, 0);
             }
             if let Some(new) = self.active.surfaces.get_mut(&sbase) {
                 new.created_holes = hole;
@@ -793,6 +868,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// The copy of [`NativeImages::depth_plane_to_colour`]: the `aspect` (depth or stencil) of `old` into the colour image now held
     /// at `base`.
     fn export_plane(&mut self, io: &mut Io<'_>, old: &mut Entry, base: u64, aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
+        depthcopy::scoped(io, |io| self.export_plane_in(io, old, base, aspect))
+    }
+
+    fn export_plane_in(&mut self, io: &mut Io<'_>, old: &mut Entry, base: u64, aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
         let Some(new) = self.active.surfaces.get(&base) else { return Err(name::IMAGE_CREATE) };
         // The plane goes through a buffer: Vulkan's buffer copies take a one-sample image only. A multisampled plane moves sample for
         // sample instead (`plane_msaa.rs`).
@@ -813,11 +892,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         // One region per level; every layer of the plane, the stencil plane's too (one stencil layer per depth layer).
         let (spans, bytes) = level_plane_regions(old.width, old.height, old.levels, old.layers, texel);
+        // The copy of the depth or stencil plane into the buffer is graphics-only work (VUID-vkCmdCopyImageToBuffer-commandBuffer-10216, and the copy back
+        // VUID-vkCmdCopyBufferToImage-commandBuffer-07739): the offer first, the side batch right before the first use of the images.
+        depthcopy::gate(&*io.rec)?;
         let c = self.device();
-        let buffer = self.scratch_for(io, bytes).map_err(|e| {
+        let scratch = self.scratch_for(bytes).map_err(|e| {
             crate::warn!("native images: plane copy buffer {bytes} bytes: {e}");
             name::IMAGE_UPLOAD
         })?;
+        depthcopy::open(&mut *io.rec)?;
         io.rec.image_use(old.image, old.aspect, Use::TransferSrc);
         io.rec.image_use(new_image, new_aspect, Use::TransferDst);
         let regions = |aspect_mask| -> Vec<vk::BufferImageCopy> { spans.iter().map(|&(level, offset, extent)| vk::BufferImageCopy::default()
@@ -826,6 +909,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             .image_extent(extent)).collect() };
         let (out, back) = (regions(aspect), regions(vk::ImageAspectFlags::COLOR));
         let cmd = io.rec.cmd();
+        let buffer = scratch.begin(&c.device, cmd);
         let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
         unsafe {
             c.device.cmd_copy_image_to_buffer(cmd, old.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer, &out);
@@ -836,11 +920,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     fn import_plane(&mut self, io: &mut Io<'_>, t: &TargetSpec, plane: PlaneOf, old: &mut Entry) -> Result<(), &'static str> {
+        depthcopy::scoped(io, |io| self.import_plane_in(io, t, plane, old))
+    }
+
+    fn import_plane_in(&mut self, io: &mut Io<'_>, t: &TargetSpec, plane: PlaneOf, old: &mut Entry) -> Result<(), &'static str> {
         let aspect = match plane {
             PlaneOf::Depth => vk::ImageAspectFlags::DEPTH,
             PlaneOf::Stencil => vk::ImageAspectFlags::STENCIL,
             PlaneOf::StencilKept => return Err(name::SURFACE_ALIAS),
         };
+        if aspect == vk::ImageAspectFlags::DEPTH && t.conv != DepthConv::Exact {
+            return Err(name::SURFACE_ALIAS);
+        }
         let texel = format_table::aspect_bytes(t.format, aspect).ok_or(name::SURFACE_ALIAS)?;
         if format_table::aspect_bytes(old.format, vk::ImageAspectFlags::COLOR) != Some(texel) {
             return Err(name::SURFACE_ALIAS);
@@ -859,10 +950,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let (new_image, new_aspect) = (new.image, new.aspect);
         let (spans, bytes) = level_plane_regions(old.width, old.height, old.levels, old.layers, texel);
         let c = self.device();
-        let buffer = self.scratch_for(io, bytes).map_err(|e| {
+        depthcopy::gate(&*io.rec)?;
+        let scratch = self.scratch_for(bytes).map_err(|e| {
             crate::warn!("native images: plane copy buffer {bytes} bytes: {e}");
             name::IMAGE_UPLOAD
         })?;
+        depthcopy::open(&mut *io.rec)?;
         io.rec.image_use(old.image, vk::ImageAspectFlags::COLOR, Use::TransferSrc);
         io.rec.image_use(new_image, new_aspect, Use::TransferDst);
         let regions = |aspect_mask| -> Vec<vk::BufferImageCopy> { spans.iter().map(|&(level, offset, extent)| vk::BufferImageCopy::default()
@@ -871,6 +964,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             .image_extent(extent)).collect() };
         let (out, back) = (regions(vk::ImageAspectFlags::COLOR), regions(aspect));
         let cmd = io.rec.cmd();
+        let buffer = scratch.begin(&c.device, cmd);
         let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
         unsafe {
             c.device.cmd_copy_image_to_buffer(cmd, old.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer, &out);
@@ -1032,14 +1126,29 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.regrow_with(io, base, 1, false, true)
     }
 
+    /// `regrow_inner` with the copy of a multisample depth image as one scope of graphics-only work: on a live compute queue it is recorded in a
+    /// graphics side batch (`submit::side`) that closes here. Any other regrow opens no scope.
     fn regrow_with(&mut self, io: &mut Io<'_>, base: u64, layers: u32, locations: bool, volume_target: bool) -> Result<(), &'static str> {
+        let scoped = self.active.surfaces.get(&base).is_some_and(|e| e.samples > 1 && e.aspect.contains(vk::ImageAspectFlags::DEPTH));
+        if !scoped {
+            return self.regrow_inner(io, base, layers, locations, volume_target);
+        }
+        io.rec.side_scope_begin();
+        let grown = self.regrow_inner(io, base, layers, locations, volume_target);
+        let closed = io.rec.side_scope_end();
+        grown.and(closed)
+    }
+
+    fn regrow_inner(&mut self, io: &mut Io<'_>, base: u64, layers: u32, locations: bool, volume_target: bool) -> Result<(), &'static str> {
         if self.active.surfaces.get(&base).is_some_and(|e| e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd))) {
             return Err(name::SURFACE_ALIAS);
         }
         let multisampled_depth = self.active.surfaces.get(&base).is_some_and(|e| e.samples > 1 && e.aspect.contains(vk::ImageAspectFlags::DEPTH));
         // VUID-vkCmdCopyImage-commandBuffer-12449: a depth/stencil copy on a queue without
         // graphics support requires both images to have VK_SAMPLE_COUNT_1_BIT.
-        if multisampled_depth && !io.rec.graphics_queue() {
+        // A live compute queue on a device that offers graphics side batches records it in one (below, `graphics_work`); the refusal stays where
+        // the device offers none.
+        if multisampled_depth && !io.rec.graphics_work_offered() {
             return Err(name::IMAGE_MSAA_COPY);
         }
         // (Another live queue's call may hold the old image: the copy below is recorded through `image_use`, which makes this queue wait on
@@ -1110,6 +1219,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let Some(new) = self.active.surfaces.get(&base) else { return Err(name::IMAGE_CREATE) };
         let image = new.image;
         let copied = issue::barrier::Subresources { mip: 0, levels: old.levels, layer: 0, layers: old.layers };
+        // The multisample depth copy is graphics-only work: the side batch (if the queue needs one) opens before the images are used, and closes below.
+        let graphics = !multisampled_depth || io.rec.graphics_work();
         io.rec.image_use(old.image, old.aspect, Use::TransferSrc);
         if multisampled_depth {
             io.rec.image_initialize(image, new.aspect, issue::barrier::Initialize { range: copied, aspects: old.aspect });
@@ -1118,7 +1229,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let regions = if old.volume { volume_copy_regions(old.aspect, old.levels, old.width, old.height, old.depth) } else { grow_copy_regions(old.aspect, old.levels, old.layers, old.width, old.height) };
         let cmd = io.rec.cmd();
-        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MSAA_COPY)) {
+        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null() || !graphics).then_some(name::IMAGE_MSAA_COPY)) {
             if let Some(failed) = self.surf_insert(base, old) {
                 self.bury(failed);
             }
@@ -1133,9 +1244,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.restore_rows(base, kept);
         let new = self.active.surfaces.get_mut(&base).expect("created image is still held");
         new.prior_shape_wrote = old.prior_shape_wrote;
+        let global_gap = old.unscoped_arena_gap() || new.unscoped_arena_gap();
         for n in &old.pending {
             if !new.pending.contains(n) {
                 new.pending.push(n.clone());
+            }
+        }
+        for n in &old.carried {
+            if !new.carried.contains(n) {
+                new.carried.push(n.clone());
             }
         }
         // The image grown keeps the holes of its old bytes not yet named (they are the same bytes' holes).
@@ -1157,10 +1274,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Some(prior) = old.depth_contents.as_deref() {
             new.depth_contents.get_or_insert_with(Default::default).extend(prior);
         }
+        if let Some(contents) = &mut new.depth_contents {
+            contents.restore_gap_only = !global_gap && new.pending.iter().any(|n| n == hole::ARENA_GAP);
+        }
         if layers == old_layers {
             new.stencil_hole = old.stencil_hole;
             new.stencil_fill = old.stencil_fill;
             new.stencil_absorbed = old.stencil_absorbed;
+            new.stencil_served = old.stencil_served;
         }
         new.touched = self.contents.frame_no;
         let image = new.image;
@@ -1236,7 +1357,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn aux_plane_fill(&mut self, t: &TargetSpec, plane: AuxPlane, base: u64, size: Result<u64, &'static str>, geometry: Result<metaclear::MetaGeometry, &'static str>,
         gathers: &mut Vec<SampleGather>) {
         let what = if matches!(plane, AuxPlane::Fmask) { "fmask" } else { "cmask" };
-        let (lo, hi) = (base, size.map_or(u64::MAX, |size| base.saturating_add(size)));
+        // The plane's blocks start at its origin; the pipe xor of its base is in the low bits (`metaclear::plane_origin`). A base whose low bits are no xor addrlib can make is named for each piece.
+        let (origin, xor_bytes, origin_why) = match &geometry {
+            Ok(g) => match metaclear::plane_origin(base, g, matches!(plane, AuxPlane::Fmask)) {
+                Ok((origin, xor)) => (origin, xor, None),
+                Err(why) => (base, 0, Some(why)),
+            },
+            Err(_) => (base, 0, None),
+        };
+        let (lo, hi) = (origin, size.map_or(u64::MAX, |size| origin.saturating_add(size)));
         let pieces = self.refills.meta.runs(lo, hi);
         let Some(first) = pieces.first().copied() else { return };
         self.refills.meta.take(lo, hi);
@@ -1249,13 +1378,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.meta_unresolved(t.base, why);
             return;
         }
-        // Tile by tile placement (addrlib's pattern tables) needs the plane to start at a block start (`metaclear::plane_origin_aligned`).
-        let origin_aligned = geometry.as_ref().map_or(true, |g| metaclear::plane_origin_aligned(base, g));
         for f in pieces {
-            let (rlo, rhi) = (f.lo - base, f.hi - base);
-            let verdict: Result<PieceVerdict, &'static str> = match plane {
+            let (rlo, rhi) = (f.lo - origin, f.hi - origin);
+            let verdict: Result<PieceVerdict, &'static str> = if let Some(why) = origin_why { Err(why) } else { match plane {
                 // Every byte of the word is its own map (`fmask_lane_maps`), placed on its pixels by the FMASK's own swizzle pattern.
-                AuxPlane::Fmask => metaclear::fmask_gathers(&geometry, t.layers, t.width, t.height, t.samples, rlo, rhi, f.word, origin_aligned).map(|gs| {
+                AuxPlane::Fmask => metaclear::fmask_gathers(&geometry, t.layers, t.width, t.height, t.samples, rlo, rhi, f.word, xor_bytes).map(|gs| {
                     if gs.is_empty() {
                         // Every lane is the identity map, or no pixel of the picture lies on the bytes the piece covers (the block's padding).
                         let identity = metaclear::fmask_lane_maps(f.word, t.samples).is_ok_and(|lanes| lanes.iter().all(|m| m.is_identity()));
@@ -1266,14 +1393,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }),
                 // Every nibble of the word is a tile's state (`cmask_plan`): the clear registers' fast clear is illegal beside DCC (Mesa `ac_descriptors.h`), "FMASK cleared to 0" is a
                 // gather from sample 0 without a DCC clear beside it.
-                AuxPlane::Cmask { beside_dcc } => metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, t.samples, rlo, rhi, f.word, beside_dcc, origin_aligned).map(|plan| {
+                AuxPlane::Cmask { beside_dcc } => metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, t.samples, rlo, rhi, f.word, beside_dcc, xor_bytes).map(|plan| {
                     if plan.gather0.is_empty() {
                         PieceVerdict::Unchanged(cmask_unchanged_means(f.word, t.samples, beside_dcc))
                     } else {
                         PieceVerdict::Gather(vec![(metaclear::SampleMap::zero(t.samples), 1, plan.gather0)])
                     }
                 }),
-            };
+            } };
             match verdict {
                 Ok(PieceVerdict::Unchanged(means)) => self.fill_line(format!("meta fill #{} {what} {:#x}+{:#x} word {:#010x}: target {:#x} {:?} unchanged ({means})", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format)),
                 Ok(PieceVerdict::Gather(parts)) => {
@@ -1298,13 +1425,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let MetaKind::Cmask { samples, .. } = m.kind else { return gathers };
         let (lo, hi) = m.void_range();
         let geometry = cmask_geometry_of(regs, slot, t);
-        let origin_aligned = geometry.as_ref().map_or(true, |g| metaclear::plane_origin_aligned(m.base, g));
+        // The blocks start at the origin of the base; its pipe xor is in the low bits (`metaclear::plane_origin`). A base no xor makes is named by the clear job (the piece is left to it).
+        let Ok((origin, xor_bytes)) = geometry.as_ref().map_or(Ok((m.origin(), 0)), |g| metaclear::plane_origin(m.base, g, false)) else { return gathers };
         for f in self.refills.meta.runs(lo, hi) {
             let state = metaclear::cmask_state(f.word, samples);
             let uniform = !matches!(state, Err(metaclear::name::CMASK_FMASK_FILL_UNMODELED));
             // A word whose nibbles differ is judged tile by tile: the piece is taken here only when none of its tiles is a clear (the clear job takes the others).
             let mixed = if uniform { None } else {
-                match metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, samples, f.lo - m.base, f.hi - m.base, f.word, false, origin_aligned) {
+                match metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, samples, f.lo - origin, f.hi - origin, f.word, false, xor_bytes) {
                     Ok(plan) if plan.clear.is_empty() => Some(plan),
                     _ => continue,
                 }
@@ -1316,7 +1444,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // The geometry the tiles are placed with; a piece it cannot place keeps its name and the image is named.
             let placed = match mixed {
                 Some(plan) => Ok(plan.gather0),
-                None if gather => metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, samples, f.lo - m.base, f.hi - m.base, f.word, false, origin_aligned).map(|p| p.gather0),
+                None if gather => metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, samples, f.lo - origin, f.hi - origin, f.word, false, xor_bytes).map(|p| p.gather0),
                 None => Ok(Vec::new()),
             };
             self.refills.meta.take(f.lo, f.hi);
@@ -1340,7 +1468,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// is a clear of the whole image to the value its word means (`metaclear.rs`), recorded before the draw as a Vulkan
     /// clear of this image. The target's start hole for the metadata is gone and the surface counts as written. Any
     /// refusal is a line of the frame's text and leaves the surface as it was.
-    pub(in crate::gpu::native_frame::images) fn meta_clear(&mut self, io: &mut Io<'_>, t: &TargetSpec, m: MetaBind) {
+    pub(in crate::gpu::native_frame::images) fn meta_clear(&mut self, io: &mut Io<'_>, t: &TargetSpec, m: MetaBind) -> Result<(), &'static str> {
         let what = match m.kind {
             MetaKind::Dcc { .. } => "dcc",
             MetaKind::Cmask { .. } => "cmask",
@@ -1355,14 +1483,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.fill_line(format!("meta fill #{} {what} {:#x}: target {:#x} {:?} {}x{} sw_mode {} pipe_aligned {} not cleared ({why})", f.index, m.base, t.base, t.format, t.width, t.height, t.sw_mode, m.pipe_aligned as u8));
                 self.meta_unresolved(t.base, why);
             }
-            return;
+            return Ok(());
         };
-        let lo = m.base;
+        let lo = m.origin();
         // A target bound to some slices of an array (a shadow map's faces are cleared and drawn one slice at a time) has the
         // metadata of those slices cleared: choose between the bound run and the described prefix. HTILE can belong to a
         // larger held image, so search for a fill first and leave it pending until the overlapping layers are proved.
         let htile = matches!(m.kind, MetaKind::Htile { .. });
-        let (found, slices) = if htile {
+        let dcc = matches!(m.kind, MetaKind::Dcc { .. });
+        if dcc {
+            self.refresh_carried_meta();
+            self.stale_carried_meta(lo, lo.checked_add(size).ok_or(metaclear::name::EXTENT_UNPROVEN)?)?;
+        }
+        let (found, slices) = if dcc || htile {
             find_fill(&self.refills.meta, lo, size, t.layers, t.slice, t.slice_count)
         } else {
             fill_pick(&mut self.refills.meta, lo, size, t.layers, t.slice, t.slice_count)
@@ -1373,28 +1506,25 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 // ALIAS-07b: part of each layer's HTILE words filled by a known word: the tiles it names (`alias/htile_part.rs`); any other state
                 // keeps the refusal below, counted by the reason.
                 if htile && self.htile_partial(io, t, m, slices, lo, size).is_ok() {
-                    return;
+                    return Ok(());
                 }
                 self.fill_line(format!("meta fill #{} {what} {lo:#x}+{size:#x}: target {:#x} {:?} not cleared ({})", f.index, t.base, t.format, metaclear::name::FILL_PARTIAL));
                 self.meta_unresolved(t.base, metaclear::name::FILL_PARTIAL);
-                return;
+                return Ok(());
             }
-            metaclear::Found::None => return,
+            metaclear::Found::None => return Ok(()),
         };
         let head = format!("meta fill #{} {what} {lo:#x}+{size:#x} word {:#010x}: target {:#x} {:?}", f.index, f.word, t.base, t.format);
-        // The device is only the colour clear's (a DCC word); an HTILE word is recorded through the recorder, so it asks for none (ALIAS-07b).
-        let device = matches!(m.kind, MetaKind::Dcc { .. }).then(|| self.device());
-        let Some(e) = self.active.surfaces.get_mut(&t.base) else { return };
+        let Some(e) = self.active.surfaces.get(&t.base) else { return Ok(()) };
         match m.kind {
-            MetaKind::Dcc { comp_swap, words, shared } => {
-                let Some(device) = device else { return };
+            MetaKind::Dcc { comp_swap, shared, .. } => {
                 if e.layers != t.layers || !e.aspect.contains(vk::ImageAspectFlags::COLOR) {
                     self.fill_line(format!("{head} not cleared ({})", metaclear::name::EXTENT_UNPROVEN));
                     self.meta_unresolved(t.base, metaclear::name::EXTENT_UNPROVEN);
-                    return;
+                    return Ok(());
                 }
                 let range = layers_range(full_range(e.aspect, e.levels, e.layers), slices);
-                let value = if shared { Err(metaclear::name::DCC_SHARED_UNRESOLVED) } else { metaclear::dcc_code(f.word).and_then(|code| metaclear::dcc_clear(code, t.format, comp_swap, Some(words))) };
+                let value = if shared { Err(metaclear::name::DCC_SHARED_UNRESOLVED) } else { metaclear::dcc_code(f.word).and_then(|code| metaclear::dcc_clear(code, t.format, comp_swap, None)) };
                 let value = match value {
                     Ok(v) => v,
                     Err(why) => {
@@ -1402,20 +1532,30 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         self.fill_line(line);
                         // An uncompressed word is no clear but it says the data bytes are plain texels (`images/metastate.rs`, ALIAS-12).
                         if why == metaclear::name::DCC_UNCOMPRESSED && slices.is_none() {
-                            self.meta_set_plain(t.base, lo, lo.saturating_add(size));
+                            self.refills.meta.take(lo, lo + size);
+                            self.meta_set_plain(t.base, lo, lo + size);
                         }
                         self.meta_unresolved(t.base, why);
-                        return;
+                        return Ok(());
                     }
                 };
-                io.rec.image_use(e.image, e.aspect, Use::TransferDst);
-                let cmd = io.rec.cmd();
-                unsafe { device.device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
-                if D::WHAT_IF && cmd != vk::CommandBuffer::null() {
-                    writer_spans::transfer_clear(io.rec, e, range, Some((f.lo, f.hi)));
+                let bytes = match slices {
+                    None => (lo, lo + size),
+                    Some((first, count)) => slice_run(lo, size, t.layers, first, count)
+                        .ok_or(metaclear::name::EXTENT_UNPROVEN)?,
+                };
+                let source = target_fill_placement::<false>(io.arena, GuestRange { base: bytes.0, len: bytes.1 - bytes.0 }, 0, None)?;
+                io.rec.buffer_use(source, Use::Read);
+                self.record_target_color_clear(io, t.base, e.image, range, value, bytes, f)?;
+                let e = self.active.surfaces.get_mut(&t.base).expect("the recorded image is still held");
+                if D::WHAT_IF {
+                    writer_spans::transfer_clear(io.rec, e, range, Some(bytes));
                 }
+                self.refills.meta.take(bytes.0, bytes.1);
                 // The colour plane is the image's only aspect: the clear covers the whole image, or the bound slices of it.
-                e.pending = pending_after_meta_clear(&e.pending, &[name::TARGET_DCC], slices.is_none());
+                if slices.is_none() {
+                    e.pending = pending_after_meta_clear(&e.pending, &[name::TARGET_DCC], true);
+                }
                 let bits = unsafe { value.uint32 };
                 let line = format!("{head} cleared to {bits:08x?}{}", slices.map_or(String::new(), |s| format!(" (slices {}..{})", s.0, s.0 + s.1)));
                 self.after_meta_clear(t.base, Some(slices.unwrap_or((0, 0))));
@@ -1428,10 +1568,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.meta_unresolved(t.base, metaclear::name::CMASK_FMASK_FILL_UNMODELED);
             }
             MetaKind::Htile { depth_bits, stencil_clear, tile_stencil_disabled } => {
-                let c2 = match metaclear::htile_clear(f.word, depth_bits, stencil_clear, tile_stencil_disabled, t.format) {
+                let c2 = match metaclear::htile_clear(f.word, depth_bits, stencil_clear, tile_stencil_disabled, t.guest_format()) {
                     Ok(c2) => c2,
                     // ALIAS-07b: a word that is not the whole fast-clear word may still be Mesa's clear or uncompressed word for one aspect.
-                    Err(metaclear::name::HTILE_WORD) => return self.htile_by_parts(io, t, m, f, slices, &head),
+                    Err(metaclear::name::HTILE_WORD) => {
+                        self.htile_by_parts(io, t, m, f, slices, &head);
+                        return Ok(());
+                    }
                     Err(why) => {
                         // An uncompressed word is no clear but it says the data bytes are plain texels (`images/metastate.rs`, ALIAS-12).
                         if slices.is_none() && crate::gpu::native_frame::images::refill::metastate::htile_uncompressed(f.word, !tile_stencil_disabled) {
@@ -1440,12 +1583,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         let line = format!("{head} not cleared ({why})");
                         self.fill_line(line);
                         self.meta_unresolved(t.base, why);
-                        return;
+                        return Ok(());
                     }
                 };
                 self.htile_record_clear(io, t, m, f, c2, slices, &head);
             }
         }
+        Ok(())
     }
 
     /// Records the clear an HTILE fill asks for (`c2`) over the bound layers and takes the fill: the part of `meta_clear` every HTILE word that
@@ -1463,7 +1607,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let aspect = if c2.stencil.is_some() { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
         let value = vk::ClearDepthStencilValue { depth: c2.depth, stencil: c2.stencil.unwrap_or(0) };
         let range = layers_range(full_range(aspect, e.levels, e.layers), slices);
-        if !io.rec.graphics_queue() {
+        // A live compute queue may record this graphics-only clear in a side batch (`record_depth_clear`).
+        if !io.rec.graphics_work_offered() {
             let why = name::IMAGE_DEPTH_CLEAR_QUEUE;
             io.holes.hole(Hole::new(why, t.base));
             self.fill_line(format!("{head} not cleared ({why})"));
@@ -1493,6 +1638,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             aspects |= vk::ImageAspectFlags::STENCIL;
             e.stencil_fill = None;
             e.stencil_absorbed = false;
+            e.stencil_served = None;
             if slices.is_none() {
                 e.stencil_hole = false;
             }
@@ -1504,7 +1650,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             e.pending = pending_after_meta_clear(&e.pending, dropped, whole);
         }
         self.stand.epoch += 1;
-        self.alias_depth_dependencies(base, clear_layers, aspects);
+        self.alias_depth_dependencies_with(base, clear_layers, aspects, clear.stencil.is_some());
         self.alias_write_extent(base, Some((0, 0, clear_layers)));
         self.fills_subtract_written(base, Some((0, 0, clear_layers)));
         self.refill_cleared(base, 0, 0, clear_layers);
@@ -1526,9 +1672,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return;
         }
         // VUID-vkCmdClearDepthStencilImage-commandBuffer-cmdpool: the command pool
-        // "must support VK_QUEUE_GRAPHICS_BIT operations" at every sample count.
-        if !io.rec.graphics_queue() {
+        // "must support VK_QUEUE_GRAPHICS_BIT operations" at every sample count. A live compute queue on a device that offers graphics side batches
+        // records the clear in one (`record_depth_clear`, `submit::side`); the refusal stays where the device offers none.
+        if !io.rec.graphics_work_offered() {
             e.stencil_absorbed = false;
+            e.stencil_served = None;
             e.stencil_hole = true;
             e.created_holes = true;
             e.depth_contents.get_or_insert_with(Default::default).stencil.add(0, u64::from(e.layers));
@@ -1549,25 +1697,44 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             writer_spans::transfer_clear(io.rec, e, range, source);
         }
         e.note_stencil_fill(byte);
+        let layers = e.layers;
+        for y in 0..layers {
+            self.stencil_mark_equal(base, y, true);
+        }
         self.fill_line(format!("fill byte {byte:#04x}: depth image {base:#x} stencil plane made by a stencil-aspect clear"));
     }
 
-    pub(in crate::gpu::native_frame::images) fn clear_texture_dcc(&mut self, io: &mut Io<'_>, base: u64, value: vk::ClearColorValue, spec: &TextureSpec) {
-        let device = self.device();
-        let e = self.active.surfaces.get_mut(&base).expect("texture DCC clear needs a matching image");
+    /// Record the clear before consuming its fill or publishing whole-image coverage.
+    pub(in crate::gpu::native_frame::images) fn clear_texture_dcc(&mut self, io: &mut Io<'_>, base: u64, clear: TextureDccClear, spec: &TextureSpec) -> Result<(), &'static str> {
+        let e = self.active.surfaces.get(&base).expect("texture DCC clear needs a matching image");
         io.rec.image_use(e.image, e.aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
-        let range = full_range(e.aspect, e.levels, e.layers);
-        unsafe { device.device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
-        if D::WHAT_IF && cmd != vk::CommandBuffer::null() {
-            let source = texture_dcc_meta(spec).ok().and_then(|(base, len)| Some((base, base.checked_add(len)?)));
-            writer_spans::transfer_clear(io.rec, e, range, source);
+        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_UPLOAD)) {
+            return Err(why);
         }
+        let range = full_range(e.aspect, e.levels, e.layers);
+        unsafe { self.device().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &clear.value, &[range]) };
+        if D::WHAT_IF {
+            writer_spans::transfer_clear(io.rec, e, range, Some((clear.fill.lo, clear.fill.hi)));
+        }
+        let e = self.active.surfaces.get_mut(&base).expect("the recorded image is still held");
         e.pending = pending_after_meta_clear(&e.pending, &[name::TEXTURE_DCC, name::TARGET_DCC], true);
+        self.consume_texture_dcc_clear(spec, clear);
         self.after_meta_clear(base, Some((0, 0)));
+        Ok(())
     }
 
+    /// `record_depth_clear_in` as one scope of graphics-only work (`Recorder::graphics_work`): on a live compute queue the clear (and the
+    /// image's use before it) is recorded in a graphics side batch that closes here. False: nothing was recorded (a failure of the queue is
+    /// in `failed`). Cost on a graphics queue: two trait calls; on a compute queue, one batch split per clear.
     fn record_depth_clear(io: &mut Io<'_>, e: &Entry, range: vk::ImageSubresourceRange, value: vk::ClearDepthStencilValue) -> bool {
+        io.rec.side_scope_begin();
+        let recorded = io.rec.graphics_work() && Self::record_depth_clear_in(io, e, range, value);
+        let closed = io.rec.side_scope_end();
+        recorded && closed.is_ok()
+    }
+
+    fn record_depth_clear_in(io: &mut Io<'_>, e: &Entry, range: vk::ImageSubresourceRange, value: vk::ClearDepthStencilValue) -> bool {
         use issue::barrier::{Initialize, Subresources};
         let init = Initialize { range: Subresources::of(range), aspects: range.aspect_mask };
         if e.samples > 1 {
@@ -1646,7 +1813,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// A texture whose T# has `Compression Enable` and whose metadata a proven fill of the frame cleared whole: the value the
     /// image holds. The fill is the dispatch the dataflow proved (`fillproof.rs`) writing one word over the T#'s own metadata
-    /// range, exactly its extent (`texture_dcc_meta`); the word is a DCC clear code (`metaclear::dcc_code`). Codes 0x00, 0x40,
+    /// range (`texture_dcc_meta`). A wider fill needs an independently placed held image (`held_dcc_clear`).
+    /// The word is a DCC clear code (`metaclear::dcc_code`). Codes 0x00, 0x40,
     /// 0x80 and 0xC0 are taken, in the T#'s own format and number kind for every colour format the T# table names
     /// (`metaclear::dcc_clear_view`; the texture is the first user of the image, so no writing target names another format),
     /// the alpha of a mixed code on the T#'s own `Alpha is on MSB` bit (word 6 bit 22: a reversed swap is the named refusal
@@ -1654,8 +1822,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// read) stays refused as `texture_dcc_register_clear_unread`. A fill that does not match, or a code with no value in the
     /// T#'s format, stays pending for a target that binds it, and the texture keeps `texture_dcc`, the frame's text naming why;
     /// a fill that covers the metadata in part only is `texture_dcc_fill_partial`, counted once per range and frame for the
-    /// census. Cost: once per DCC texture made, a few comparisons, a table lookup and one clear; nothing per draw.
-    pub(in crate::gpu::native_frame::images) fn texture_dcc_clear(&mut self, s: &TextureSpec) -> Option<vk::ClearColorValue> {
+    /// census. Even an exact clear stays pending until a recorder supplies the image's new contents.
+    pub(in crate::gpu::native_frame::images) fn texture_dcc_clear_candidate(&mut self, s: &TextureSpec) -> Option<TextureDccClear> {
         let t = &s.t;
         let (lo, size) = match texture_dcc_meta(s) {
             Ok(m) => m,
@@ -1674,6 +1842,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let f = match self.refills.meta.find(lo, hi) {
             metaclear::Found::None => return None,
             metaclear::Found::Whole(f) if f.lo == lo && f.hi == hi => f,
+            // Pending::find already proved the same word over every byte. Clip the
+            // receipt, not Pending. A failed recording must leave every plane intact.
+            metaclear::Found::Whole(f) if self.held_dcc_clear(s).is_ok() => metaclear::MetaFill { lo, hi, ..f },
             metaclear::Found::Partial(f) => {
                 // A fill that covers the range in part only: refused by its own name, pending for a target that binds the image, counted.
                 if self.census_on() {
@@ -1687,41 +1858,51 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 return None;
             }
         };
-        let head = format!("meta fill #{} dcc {lo:#x}+{size:#x} word {:#010x}: texture {:#x} {:?}", f.index, f.word, t.base, s.format);
-        match metaclear::dcc_code(f.word) {
-            Ok(code) => match metaclear::dcc_clear_view(code, t.format, t.raw[6] & DCC_ALPHA_ON_MSB != 0) {
-                Ok(value) => {
-                    self.refills.meta.take(lo, hi);
-                    if code == metaclear::DccCode::C0000 {
-                        self.fill_line(format!("{head} cleared to zero"));
-                    } else {
-                        // The code's "1" is read in the T#'s own format (`metaclear::dcc_clear_view`): counted for the census only. A mixed code
-                        // whose swap bit is clear took its alpha from stored channel 0 (`metaclear::mixed_alpha_channel`): counted apart.
-                        let reversed = t.raw[6] & DCC_ALPHA_ON_MSB == 0 && !matches!(code, metaclear::DccCode::C1111);
-                        if self.census_on() {
-                            self.frame_census.dcc_view_clears += 1;
-                            self.frame_census.dcc_reversed_clears += u64::from(reversed);
-                        }
-                        let how = if reversed { format!("{}; {}: alpha on channel 0 of a reversed swap", name::TEXTURE_DCC_CLEAR_VIEW_FORMAT, name::TEXTURE_DCC_CLEAR_REVERSED_SWAP) } else { name::TEXTURE_DCC_CLEAR_VIEW_FORMAT.to_string() };
-                        self.fill_line(format!("{head} cleared to code {:#04x} in the T# format ({how})", f.word & 0xFF));
-                    }
-                    Some(dcc_value_in_image_order(s, value))
-                }
-                Err(why) => {
-                    self.fill_line(format!("{head} not cleared ({why})"));
-                    None
-                }
-            },
+        let decoded = metaclear::dcc_code(f.word)
+            .and_then(|code| dcc_code_value(s, code).map(|value| TextureDccClear { value, fill: f, code }));
+        match decoded {
+            Ok(clear) => Some(clear),
             Err(why) => {
-                self.fill_line(format!("{head} not cleared ({why})"));
+                self.fill_line(format!("{} not cleared ({why})", texture_dcc_fill_line(s, f)));
                 None
             }
         }
     }
+
+    /// The bind recorded the clear, so a later bind must not use its initial fill again.
+    pub(in crate::gpu::native_frame::images) fn consume_texture_dcc_clear(&mut self, s: &TextureSpec, clear: TextureDccClear) {
+        let TextureDccClear { fill, code, .. } = clear;
+        self.refills.meta.take(fill.lo, fill.hi);
+        let head = texture_dcc_fill_line(s, fill);
+        if code == metaclear::DccCode::C0000 {
+            self.fill_line(format!("{head} cleared to zero"));
+        } else {
+            // A mixed code whose swap bit is clear took its alpha from stored channel 0.
+            let reversed = s.t.raw[6] & DCC_ALPHA_ON_MSB == 0 && !matches!(code, metaclear::DccCode::C1111);
+            if self.census_on() {
+                self.frame_census.dcc_view_clears += 1;
+                self.frame_census.dcc_reversed_clears += u64::from(reversed);
+            }
+            let how = if reversed { format!("{}; {}: alpha on channel 0 of a reversed swap", name::TEXTURE_DCC_CLEAR_VIEW_FORMAT, name::TEXTURE_DCC_CLEAR_REVERSED_SWAP) } else { name::TEXTURE_DCC_CLEAR_VIEW_FORMAT.to_string() };
+            self.fill_line(format!("{head} cleared to code {:#04x} in the T# format ({how})", fill.word & 0xFF));
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame::images) fn texture_dcc_clear(&mut self, s: &TextureSpec) -> Option<vk::ClearColorValue> {
+        let clear = self.texture_dcc_clear_candidate(s)?;
+        self.consume_texture_dcc_clear(s, clear);
+        Some(clear.value)
+    }
+}
+
+fn texture_dcc_fill_line(s: &TextureSpec, fill: metaclear::MetaFill) -> String {
+    format!("meta fill #{} dcc {:#x}+{:#x} word {:#010x}: texture {:#x} {:?}",
+        fill.index, fill.lo, fill.hi - fill.lo, fill.word, s.t.base, s.format)
 }
 
 /// The clear value a DCC code means for the texture `s`, in the T#'s own format and number kind (`metaclear::dcc_clear_view`; the alpha of a mixed code on
-/// the T#'s own `Alpha is on MSB` bit), in the image's channel order. The one rule of a code's value: a proven fill (`texture_dcc_clear`) and the keys
+/// the T#'s own `Alpha is on MSB` bit), in the image's channel order. The one rule of a code's value: a proven fill (`texture_dcc_clear_candidate`) and the keys
 /// the game's memory holds (`dcckeys.rs`) both take it here.
 pub(in crate::gpu::native_frame::images) fn dcc_code_value(s: &TextureSpec, code: metaclear::DccCode) -> Result<vk::ClearColorValue, &'static str> {
     metaclear::dcc_clear_view(code, s.t.format, s.t.raw[6] & DCC_ALPHA_ON_MSB != 0).map(|value| dcc_value_in_image_order(s, value))
@@ -1759,9 +1940,9 @@ impl Entry {
         // AddrLib's slice stride belongs to the held layout. The shorter bind
         // can name its prefix, and Vulkan clears only the selected subresources.
         if self.format != target.format || !proof.matches_target(target, meta.htile_layout())
-            || proof.depth.htile_layers((0, target.layers)) != Some(prefix)
+            || proof.htile_plane().and_then(|p| p.htile_layers((0, target.layers))) != Some(prefix)
             || layers.0.checked_add(layers.1).is_none_or(|end| end > target.layers)
-            || proof.depth.htile_layers(layers).is_none()
+            || proof.htile_plane().and_then(|p| p.htile_layers(layers)).is_none()
         {
             return Err(metaclear::name::EXTENT_UNPROVEN);
         }
@@ -1779,6 +1960,7 @@ impl Entry {
     pub(in crate::gpu::native_frame::images) fn note_stencil_fill(&mut self, byte: u8) {
         self.stencil_fill = Some(byte);
         self.stencil_absorbed = true;
+        self.stencil_served = None;
         self.stencil_hole = false;
         if let Some(contents) = &mut self.depth_contents {
             contents.clear((0, self.layers), vk::ImageAspectFlags::STENCIL);

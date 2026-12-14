@@ -18,6 +18,7 @@
 use crate::gpu::native_observe as obs;
 use crate::gpu::native_observe::code::publication;
 pub mod kernel_fill;
+pub(crate) mod cell_watch;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use windows_sys::Win32::System::Memory::*;
@@ -311,6 +312,23 @@ pub(crate) fn direct_backing_current(backing: DirectBacking) -> bool {
     MEM.lock().direct_lifetime(backing.physical, backing.len) == Some((backing.lifetime, backing.exposure, true))
 }
 
+/// A section has a writable import alias, even if its guest view is
+/// read-only. A bridge can add another alias without changing MAP_GEN.
+/// Mixed mappings create such aliases only for their view windows.
+pub(crate) fn has_writable_import_alias(lo: u64, hi: u64) -> bool {
+    crate::sections::on() || views_on() && window_pieces(lo, hi).any(|(a, _)| view_window(a))
+}
+
+/// `direct_backing_current` of every entry under ONE `MEM` lock (fixlive5d: the DCC fills a live store carries are re-judged together at a flip).
+pub(crate) fn direct_backings_current(backings: &[DirectBacking]) -> Vec<bool> {
+    MEM.lock().backings_current(backings)
+}
+
+/// Parts of one previously proven backing that kept their writer proof.
+pub(crate) fn direct_backing_protected_parts(backing: DirectBacking) -> Vec<(u64, u64)> {
+    MEM.lock().backing_protected_parts(backing)
+}
+
 pub(crate) fn direct_backing_survived(backing: DirectBacking) -> bool {
     MEM.lock().direct_lifetime(backing.physical, backing.len).is_some_and(|(lifetime, exposure, exclusive)| {
         exclusive && lifetime == backing.lifetime
@@ -323,6 +341,7 @@ pub struct MemState {
     pub dmem: BTreeMap<u64, DmemBlock>,
     pub flexible_used: u64,
     internal_cursor: u64,
+    mapped_without_direct_alloc: bool,
 }
 
 /// Direct-memory mappings whose contents live with the physical pages on the
@@ -658,33 +677,49 @@ impl MapChange {
 
 fn changes_since_in<T>(
     log: &std::collections::VecDeque<MapChange>, now: u64, generation: u64,
-    project: impl Fn(MapChange) -> T,
+    keep: usize, project: impl Fn(MapChange) -> T,
 ) -> Option<Vec<T>> {
-    if now == generation {
-        return Some(Vec::new());
-    }
-    if now < generation || log.front().is_none_or(|entry| entry.generation > generation + 1) {
+    // The caller reads the generation under CHANGES, and each bump stores one
+    // entry. Index the contiguous suffix to avoid scanning its older prefix.
+    let count = usize::try_from(now.checked_sub(generation)?).ok()?;
+    if count > keep {
         return None;
     }
-    Some(log.iter().filter(|entry| entry.generation > generation).copied().map(project).collect())
+    let start = log.len().checked_sub(count)?;
+    let mut out = Vec::with_capacity(count);
+    for (index, entry) in log.range(start..).enumerate() {
+        // A recreated or discontinuous map history must fail closed, even if
+        // its retained length happens to match the requested interval.
+        if entry.generation != generation + index as u64 + 1 {
+            return None;
+        }
+        out.push(project(*entry));
+    }
+    Some(out)
 }
 
-/// The range-only view used by the live feed and its existing callers.
+/// The short range-only view for checking an existing image snapshot.
 pub fn changes_since(generation: u64) -> Option<(u64, Vec<(u64, u64, u64)>)> {
-    changes_since_with(generation, MapChange::range)
+    changes_since_with(generation, CHANGES_KEEP, MapChange::range)
+}
+
+/// The longer, exact history for sparse submission polls. A missed poll
+/// otherwise refreshes every followed image, including dense depth images.
+pub(crate) fn sparse_poll_changes_since(generation: u64) -> Option<(u64, Vec<(u64, u64, u64)>)> {
+    changes_since_with(generation, SPARSE_CHANGES_KEEP, MapChange::range)
 }
 
 /// The save holds the guest here. Taking MEM before CHANGES also guarantees
 /// that an in-flight protect writer has published its final prefix.
 pub fn map_changes_since(generation: u64) -> Option<(u64, Vec<MapChange>)> {
     let _mem = MEM.lock();
-    changes_since_with(generation, |entry| entry)
+    changes_since_with(generation, CHANGES_KEEP, |entry| entry)
 }
 
-fn changes_since_with<T>(generation: u64, project: impl Fn(MapChange) -> T) -> Option<(u64, Vec<T>)> {
+fn changes_since_with<T>(generation: u64, keep: usize, project: impl Fn(MapChange) -> T) -> Option<(u64, Vec<T>)> {
     let c = CHANGES.read();
     let now = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
-    changes_since_in(&c, now, generation, project).map(|v| (now, v))
+    changes_since_in(&c, now, generation, keep, project).map(|v| (now, v))
 }
 
 /// The memory type the title allocated the direct memory under `a` with
@@ -787,7 +822,13 @@ pub static MAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// every command processor's cache (`readable_span` was ~12% of the
 /// graphics thread's busy samples, run 20261011-111123).
 static CHANGES: parking_lot::RwLock<std::collections::VecDeque<MapChange>> = parking_lot::RwLock::new(std::collections::VecDeque::new());
+// Keep the CPU caches, snapshot proofs and save format at their original lookback.
 const CHANGES_KEEP: usize = 256;
+const SPARSE_CHANGES_KEEP: usize = 8192;
+
+fn oldest_short_change(log: &std::collections::VecDeque<MapChange>) -> Option<&MapChange> {
+    log.get(log.len().saturating_sub(CHANGES_KEEP))
+}
 
 fn observe_memory_lifetime(op: u64, generation: u64, base: u64, bytes: u64, backing: u64) {
     obs::emit(obs::Tag::Lifetime, 0, [op, obs::U, generation, base, bytes, obs::U, backing, obs::U]);
@@ -797,7 +838,7 @@ fn observe_memory_lifetime(op: u64, generation: u64, base: u64, bytes: u64, back
 fn bump_gen(start: u64, end: u64, operation: MapOperation) -> (u64, bool) {
     let mut c = CHANGES.write();
     let generation = MAP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    if c.len() >= CHANGES_KEEP {
+    if c.len() >= SPARSE_CHANGES_KEEP {
         c.pop_front();
     }
     c.push_back(MapChange { generation, start, end, operation: Some(operation) });
@@ -810,7 +851,7 @@ fn bump_gen(start: u64, end: u64, operation: MapOperation) -> (u64, bool) {
     if observed {
         observe_memory_lifetime(publication::MAPPING_CHANGE, generation, start, end - start, obs::U);
     }
-    if let Some(p) = crate::gpu::fe2::traced(start, end) {
+    if let Some(p) = (!crate::gpu::native_frame::selected()).then(|| crate::gpu::fe2::traced(start, end)).flatten() {
         crate::gpu::fe2::trace_event(p, &format!("a mapping change over it: {start:#x}..{end:#x} (generation {generation})"));
     }
     (generation, observed)
@@ -826,7 +867,7 @@ fn revalidate(runs: &mut Vec<(u64, u64, bool)>, from: u64, to: u64) -> bool {
     // (Read by every recording thread after each change: shared, and only
     // the entries after `from`, newest first: generations rise along it.)
     let c = CHANGES.read();
-    if c.front().is_none_or(|entry| entry.generation > from + 1) {
+    if oldest_short_change(&c).is_none_or(|entry| entry.generation > from + 1) {
         return false;
     }
     for entry in c.iter().rev() {
@@ -1488,6 +1529,7 @@ pub static MEM: Mutex<MemState> = Mutex::new(MemState {
     dmem: BTreeMap::new(),
     flexible_used: 0,
     internal_cursor: INTERNAL_BASE,
+    mapped_without_direct_alloc: false,
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1505,11 +1547,17 @@ pub fn align_down(v: u64, a: u64) -> u64 {
     if a <= 1 { v } else { v & !(a - 1) }
 }
 
+// GPU-accessible guest memory can be written through the host mirror even
+// without the guest CPU-write bit. Use the same rule for its writer proof.
+fn host_cpu_writable(prot: u32) -> bool {
+    prot & (PROT_CPU_WRITE | PROT_GPU_READ | PROT_GPU_WRITE) != 0
+}
+
 pub fn win_prot(prot: u32) -> u32 {
     let cpu = prot & 7;
     let gpu_rw = prot & (PROT_GPU_READ | PROT_GPU_WRITE) != 0;
     let exec = cpu & PROT_CPU_EXEC != 0;
-    let write = cpu & PROT_CPU_WRITE != 0 || gpu_rw;
+    let write = host_cpu_writable(prot);
     let read = cpu != 0 || gpu_rw;
     match (read, write, exec) {
         (_, true, true) => PAGE_EXECUTE_READWRITE,
@@ -1957,7 +2005,7 @@ fn mixed_make(a: u64, e: u64) -> Result<(), u32> {
                 let i = ((w - GUEST_BASE) >> mixed_shift()) as usize;
                 MIXED_MADE[i / 64].fetch_or(1 << (i % 64), Ordering::AcqRel);
                 MIXED_STATS[0].fetch_add(1, Ordering::Relaxed);
-                if let Some(p) = crate::gpu::fe2::traced(w, w + win) {
+                if let Some(p) = (!crate::gpu::native_frame::selected()).then(|| crate::gpu::fe2::traced(w, w + win)).flatten() {
                     crate::gpu::fe2::trace_event(p, &format!("its mixed window {w:#x} made"));
                 }
             }
@@ -2184,7 +2232,7 @@ fn mixed_view_release(w: u64) {
 fn mixed_view_privatize(w: u64, prot: u32) {
     use std::sync::atomic::Ordering;
     let win = mixed_window();
-    if let Some(seq) = crate::gpu::exec::pending_writes(w, win) {
+    if let Some(seq) = pending_gpu_writes(w, win) {
         if !crate::gpu::exec::wait_done_for(seq, std::time::Duration::from_secs(2)) {
             crate::warn!("mem: view window {w:#x} made private while batch {seq} may still write it");
         }
@@ -2631,8 +2679,14 @@ fn save_take_pieces(pieces: &[(u64, u64)], out: &mut Vec<u64>) -> bool {
 /// (`WW_NOTES`).
 fn save_take_in(pieces: &[(u64, u64)], out: &mut Vec<u64>) -> bool {
     let first = out.len();
+    let resets = cell_watch::reset_guard();
     let mut notes = WW_NOTES.lock();
     let ok = save_take_pieces(pieces, out);
+    cell_watch::taken(&out[first..]);
+    if !ok {
+        for &(a, e) in pieces { cell_watch::lost(a, e) }
+    }
+    drop(resets);
     debt_add(&out[first..]);
     out.extend(notes.drain(..));
     let lost = WW_NOTES_LOST.swap(false, std::sync::atomic::Ordering::SeqCst);
@@ -2654,7 +2708,15 @@ pub fn save_take(out: &mut Vec<u64>) -> Option<()> {
 
 pub fn take_written(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Option<()> {
     let first = out.len();
+    // (The pages a take resets are recorded before a cell claim's check can look: `cell_watch`.)
+    let resets = cell_watch::reset_guard();
     let r = take_written_census(base, size, out, who);
+    match r {
+        Some(()) => cell_watch::taken(&out[first..]),
+        None if write_watched() && !crate::sections::on() => cell_watch::lost(base, base.saturating_add(size)),
+        None => {}
+    }
+    drop(resets);
     if ww_census_on() && out.len() > first {
         ww_census(&out[first..]);
     }
@@ -3184,7 +3246,7 @@ fn commit_retry(a: u64, n: u64, prot: u32) -> bool {
     crate::fatal_exit(crate::EXIT_MEMORY, "out of memory")
 }
 
-fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
+fn host_commit(addr: u64, size: u64, prot: u32, reused: &mut Vec<(u64, u64)>) -> Result<(), MemError> {
     let t0 = std::time::Instant::now();
     crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_COMMIT);
     repaged(addr, size);
@@ -3214,7 +3276,9 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     }
     // (Front end 4's held pages there released first: a commit resets their
     // protection.)
-    crate::gpu::fe2::c4_release_sync(addr, size, false);
+    if !crate::gpu::native_frame::selected() {
+        crate::gpu::fe2::c4_release_sync(addr, size, false);
+    }
     let t = std::time::Instant::now();
     let _arm = crate::gpu::resident::remap_guard();
     note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x} waiting for armings"));
@@ -3238,6 +3302,7 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     crate::gpu::resident::settled(addr, size);
     note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x}: its pages' states reset"));
     note_host_call(0, t0);
+    *reused = stale;
     if !ok { Err(MemError::HostFailure(last_error())) } else { Ok(()) }
 }
 
@@ -3359,7 +3424,7 @@ pub fn table_view_held_for(g0: u64, start: u64, end: u64) -> bool {
     }
     let c = CHANGES.read();
     // (Every change after g0 still listed: generations rise by one along the list.)
-    if c.front().is_none_or(|entry| entry.generation > g0 + 1) {
+    if oldest_short_change(&c).is_none_or(|entry| entry.generation > g0 + 1) {
         return false;
     }
     !c.iter().rev().take_while(|entry| entry.generation > g0).any(|entry| entry.start < end && start < entry.end)
@@ -4392,10 +4457,12 @@ pub static KERNEL_IO: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::at
 pub fn kernel_io<T: kernel_fill::GuestFill>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: bool, mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     use std::sync::atomic::Ordering::Relaxed;
     // Mirror mode: no-access pages with GPU-written dwords first.
-    crate::gpu::resident::release_range(base, len);
+    if !crate::gpu::native_frame::selected() {
+        crate::gpu::resident::release_range(base, len);
+    }
     const TRIES: u32 = 8;
     let mut tries = 0;
-    let traced = crate::gpu::fe2::traced(base & !4095, base.saturating_add(len));
+    let traced = (!crate::gpu::native_frame::selected()).then(|| crate::gpu::fe2::traced(base & !4095, base.saturating_add(len))).flatten();
     loop {
         if let Some(p) = traced {
             crate::gpu::fe2::trace_event(p, &format!("kernel I/O over it begins (try {tries}, into guest {into_guest}): {} ({base:#x}+{len:#x})", what()));
@@ -4421,7 +4488,9 @@ pub fn kernel_io<T: kernel_fill::GuestFill>(what: &dyn Fn() -> String, base: u64
                 // no-access pages fail too); front end 4's held pages
                 // released first.
                 crate::hostcensus::release(base, len);
-                crate::gpu::fe2::c4_release_sync(base, len, false);
+                if !crate::gpu::native_frame::selected() {
+                    crate::gpu::fe2::c4_release_sync(base, len, false);
+                }
                 crate::hosted::disarm(base, len);
                 std::thread::sleep(std::time::Duration::from_millis(1 << tries.min(5)));
                 continue;
@@ -4470,7 +4539,9 @@ pub fn describe_host(base: u64, len: u64) -> String {
 fn host_decommit(addr: u64, size: u64) {
     let t0 = std::time::Instant::now();
     // (Front end 4's held pages there: dropped, their pending words dead.)
-    crate::gpu::fe2::c4_drop_sync(addr, size);
+    if !crate::gpu::native_frame::selected() {
+        crate::gpu::fe2::c4_drop_sync(addr, size);
+    }
     crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_DECOMMIT);
     repaged(addr, size);
     // View windows go now (their guest views: imports are of their aliases),
@@ -4519,8 +4590,10 @@ pub fn host_protect(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     // Mirror mode: GPU-written dwords reach guest memory before its
     // protection changes (their pages' protections are restored first);
     // front end 4's held pages likewise (released first).
-    crate::gpu::resident::release_range(addr, size);
-    crate::gpu::fe2::c4_release_sync(addr, size, false);
+    if !crate::gpu::native_frame::selected() {
+        crate::gpu::resident::release_range(addr, size);
+        crate::gpu::fe2::c4_release_sync(addr, size, false);
+    }
     crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_PROTECT);
     let mut old = 0u32;
     let _readers_out = GUEST_READERS.write();
@@ -4721,9 +4794,19 @@ fn phys_wait() -> bool {
     *ON.get_or_init(|| env_is("DS_PHYS_WAIT", "1"))
 }
 
+/// Only the previous engine's batch log. Native imports are pinned separately
+/// (gpu::imports_may_cover), and decommit notices schedule image retirement.
+/// Neither proves that copying a view or reusing a page waits for its writers.
+fn pending_gpu_writes(base: u64, size: u64) -> Option<u64> {
+    if crate::gpu::native_frame::selected() {
+        return None;
+    }
+    crate::gpu::exec::pending_writes(base, size)
+}
+
 fn unmapped_with_gpu_writes(v: &Vma) {
     use std::sync::atomic::Ordering::Relaxed;
-    let Some(seq) = crate::gpu::exec::pending_writes(v.start, v.size) else { return };
+    let Some(seq) = pending_gpu_writes(v.start, v.size) else { return };
     let direct = v.kind == VmaKind::Direct;
     let n = PENDING_STATS[0].fetch_add(1, Relaxed);
     if direct {
@@ -4755,6 +4838,10 @@ fn unmapped_with_gpu_writes(v: &Vma) {
 /// is counted, and waited for with `DS_PHYS_WAIT=1` (at most 250 ms).
 fn mapped_over_gpu_writes(addr: u64, size: u64, direct: bool, off: u64) {
     use std::sync::atomic::Ordering::Relaxed;
+    // Only unmapped_with_gpu_writes adds old batches to PENDING_REUSE.
+    if crate::gpu::native_frame::selected() {
+        return;
+    }
     let hit = {
         let mut g = PENDING_REUSE.lock();
         if g.is_empty() {
@@ -4849,7 +4936,7 @@ impl MemState {
     /// An empty map (tests of the memory trail).
     #[cfg(test)]
     pub fn for_test() -> MemState {
-        MemState { vmas: BTreeMap::new(), dmem: BTreeMap::new(), flexible_used: 0, internal_cursor: INTERNAL_BASE }
+        MemState { vmas: BTreeMap::new(), dmem: BTreeMap::new(), flexible_used: 0, internal_cursor: INTERNAL_BASE, mapped_without_direct_alloc: false }
     }
 
     /// Finds a free, aligned range of `size` bytes at or above `hint`.
@@ -5024,6 +5111,7 @@ impl MemState {
             self.unmap_range_for(addr, addr + size, crate::sections::SPLIT_MAP_OVER);
         }
         let (mut slots, mut off) = (0u8, 0);
+        let mut reused = Vec::new();
         if kind == VmaKind::Direct && size >= 64 << 20 {
             // (What `DS_MIXED_VIEWS` rules name.)
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5037,7 +5125,7 @@ impl MemState {
         if kind != VmaKind::Reserved {
             if crate::sections::on() {
                 (slots, off) = section_commit(addr, size, kind, prot, phys)?;
-            } else if let Err(e) = host_commit(addr, size, prot) {
+            } else if let Err(e) = host_commit(addr, size, prot, &mut reused) {
                 if views_on() {
                     let win = mixed_window();
                     let mut w = addr & !(win - 1);
@@ -5066,6 +5154,7 @@ impl MemState {
             // (with sections it shows whatever those pages hold).
             let covered: u64 = self.dmem.range(..phys + size).filter(|(s, b)| **s + b.size > phys).map(|(s, b)| (s + b.size).min(phys + size) - (*s).max(phys)).sum();
             if covered < size {
+                self.mapped_without_direct_alloc = true;
                 static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
                     crate::warn!("mem: direct {addr:#x}+{size:#x} maps phys {phys:#x} of which {:#x} bytes are not allocated '{name}'", size - covered);
@@ -5082,7 +5171,14 @@ impl MemState {
                     "direct memory aliasing: phys {phys:#x}+{size:#x} already mapped at {old:#x} (new va {addr:#x}); contents are NOT shared",
                 );
             }
-            self.expose_image_writer(phys, phys + size, alias.is_some() || prot & PROT_CPU_WRITE != 0);
+            self.expose_image_mapping(phys, phys + size, prot, alias.is_some());
+            // A deferred decommit reuses committed host pages. Recommitting with
+            // read-only flags does not prove the earlier write access ended.
+            if !host_cpu_writable(prot) {
+                for (lo, hi) in reused {
+                    self.expose_image_writer(phys + (lo - addr), phys + (hi - addr), true);
+                }
+            }
         }
         if kind == VmaKind::Flexible {
             self.flexible_used += size;
@@ -5121,7 +5217,7 @@ impl MemState {
         }
         self.split_at(start, crate::sections::SPLIT_PROTECT);
         self.split_at(end, crate::sections::SPLIT_PROTECT);
-        if prot & PROT_CPU_WRITE != 0 {
+        if host_cpu_writable(prot) {
             let writable: Vec<_> = self.vmas.range(start..end).filter_map(|(_, v)| {
                 (v.kind == VmaKind::Direct).then_some((v.phys, v.phys + v.size))
             }).collect();
@@ -5222,19 +5318,65 @@ impl MemState {
         if given != -1 { given } else { self.dmem_type_at(phys).unwrap_or(0) }
     }
 
+    fn expose_image_mapping(&mut self, start: u64, end: u64, prot: u32, alias: bool) {
+        let writable = host_cpu_writable(prot);
+        if writable || !alias {
+            self.expose_image_writer(start, end, writable);
+            return;
+        }
+        let mut aliases: Vec<_> = self.vmas.values().filter(|v| v.kind == VmaKind::Direct)
+            .filter_map(|v| {
+                let lo = start.max(v.phys);
+                let hi = end.min(v.phys + v.size);
+                (lo < hi).then_some((lo, hi))
+            }).collect();
+        aliases.sort_unstable();
+        let mut at = start;
+        for (lo, hi) in aliases {
+            self.expose_image_writer(at, lo, false);
+            self.expose_image_writer(at.max(lo), hi, true);
+            at = at.max(hi);
+        }
+        self.expose_image_writer(at, end, false);
+    }
+
     fn expose_image_writer(&mut self, start: u64, end: u64, unproved: bool) {
-        let first = self.dmem.range(..=start).next_back().map_or(start, |(&s, _)| s);
-        for (&base, block) in self.dmem.range_mut(first..end) {
-            if base + block.size > start {
-                block.image_writer_unproven |= unproved;
-                block.image_exposure = block.image_exposure.saturating_add(1);
+        if start >= end { return }
+        for at in [start, end] {
+            if let Some((&base, &block)) = self.dmem.range(..at).next_back() {
+                let block_end = base + block.size;
+                if at < block_end {
+                    self.dmem.insert(base, DmemBlock { size: at - base, ..block });
+                    self.dmem.insert(at, DmemBlock { size: block_end - at, ..block });
+                }
             }
+        }
+        for (_, block) in self.dmem.range_mut(start..end) {
+            block.image_writer_unproven |= unproved;
+            block.image_exposure = block.image_exposure.saturating_add(1);
         }
     }
 
     fn direct_lifetime(&self, physical: u64, len: u64) -> Option<(u64, u64, bool)> {
         let end = physical.checked_add(len)?;
         self.direct_lifetime_until(physical, end)
+    }
+
+    /// Each backing's `direct_backing_current` answer against this table.
+    fn backings_current(&self, backings: &[DirectBacking]) -> Vec<bool> {
+        backings.iter().map(|b| self.direct_lifetime(b.physical, b.len) == Some((b.lifetime, b.exposure, true))).collect()
+    }
+
+    fn backing_protected_parts(&self, backing: DirectBacking) -> Vec<(u64, u64)> {
+        let start = backing.physical;
+        let Some(end) = start.checked_add(backing.len) else { return Vec::new() };
+        let first = self.dmem.range(..=start).next_back().map_or(start, |(&base, _)| base);
+        self.dmem.range(first..end).filter_map(|(&base, block)| {
+            let lo = start.max(base);
+            let hi = end.min(base + block.size);
+            (lo < hi && block.lifetime == backing.lifetime && block.image_exposure == backing.exposure
+                && !block.image_writer_unproven).then_some((lo, hi))
+        }).collect()
     }
 
     fn direct_lifetime_until(&self, physical: u64, end: u64) -> Option<(u64, u64, bool)> {
@@ -5329,6 +5471,20 @@ impl MemState {
         static NEXT_LIFETIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let lifetime = NEXT_LIFETIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.dmem.insert(cand, DmemBlock { size: len, mtype, lifetime, ..Default::default() });
+        // Some modes permit direct mappings before there is an allocation.
+        // Their prior host-writer history is unknown, restricted to the mapped parts.
+        if self.mapped_without_direct_alloc {
+            let end = cand + len;
+            let mapped: Vec<_> = self.vmas.values().filter(|v| v.kind == VmaKind::Direct)
+                .filter_map(|v| {
+                    let lo = cand.max(v.phys);
+                    let hi = end.min(v.phys + v.size);
+                    (lo < hi).then_some((lo, hi))
+                }).collect();
+            for (lo, hi) in mapped {
+                self.expose_image_writer(lo, hi, true);
+            }
+        }
         if crate::sections::on() || (mixed() && crate::sections::ready()) {
             crate::sections::dmem_allocated(cand, len);
         }
@@ -5521,6 +5677,64 @@ mod tests {
         assert_eq!(*blocks(&st).last().unwrap(), (0x14000, 0x4000, 1));
     }
 
+    /// fixlive5d: whether a CPU writer was ever exposed to a direct allocation follows the CPU-write maps, the aliases and the protects
+    /// (`expose_image_writer`); `backings_current` answers each backing of one call on its own, a new lifetime or a different exposure is not current.
+    #[test]
+    fn writer_exposure_follows_cpu_write_maps_aliases_and_protects() {
+        let mut st = MemState::for_test();
+        st.dmem.insert(0, DmemBlock::test_image_allocation(0x4000, 11, 0));
+        st.dmem.insert(0x4000, DmemBlock::test_image_allocation(0x4000, 12, 0));
+        let backing = |st: &MemState, a: u64, b: u64| {
+            let (lifetime, exposure, _) = st.direct_lifetime(a, b - a).expect("allocated");
+            DirectBacking { physical: a, len: b - a, lifetime, exposure }
+        };
+        let (a, b) = (backing(&st, 0, 0x4000), backing(&st, 0x4000, 0x8000));
+        // No CPU writer exposed: both are current.
+        assert_eq!(st.backings_current(&[a, b]), vec![true, true]);
+        // A new map of the allocation that is not CPU writable and not an alias leaves the writer fact proven but moves the exposure count: the backing
+        // taken before is no longer current (judged again, the safe side), one taken after is.
+        st.expose_image_writer(0, 0x4000, false);
+        assert_eq!(st.direct_lifetime(0, 0x4000).map(|l| l.2), Some(true), "no CPU writer: still protected");
+        assert_eq!(st.backings_current(&[a, b]), vec![false, true]);
+        let a = backing(&st, 0, 0x4000);
+        assert_eq!(st.backings_current(&[a]), vec![true]);
+        // A CPU-writable map (or an alias) of the first allocation exposes a writer: it is no longer current, the second is, in the same call.
+        st.expose_image_writer(0, 0x4000, true);
+        assert_eq!(st.direct_lifetime(0, 0x4000).map(|l| l.2), Some(false));
+        assert_eq!(st.backings_current(&[a, b]), vec![false, true]);
+        // A backing taken after the exposure is judged with the writer in it: never current again, and the other allocation is untouched.
+        let again = backing(&st, 0, 0x4000);
+        assert_eq!(st.backings_current(&[again, b]), vec![false, true]);
+        // A range over both allocations is not one lifetime: not current. Memory that is not allocated has no answer: not current.
+        let both = DirectBacking { physical: 0, len: 0x8000, lifetime: 11, exposure: 0 };
+        let gap = DirectBacking { physical: 0x10000, len: 0x1000, lifetime: 1, exposure: 0 };
+        assert_eq!(st.backings_current(&[both, gap]), vec![false, false]);
+        // The empty list asks nothing.
+        assert!(st.backings_current(&[]).is_empty());
+    }
+
+    #[test]
+    fn gpu_only_host_mapping_and_alias_expose_only_their_physical_spans() {
+        for prot in [PROT_GPU_READ, PROT_GPU_WRITE, PROT_CPU_WRITE, PROT_CPU_READ] {
+            let mut st = MemState::for_test();
+            st.dmem.insert(0, DmemBlock::test_image_allocation(0xc000, 1, 0));
+            let whole = DirectBacking { physical: 0, len: 0xc000, lifetime: 1, exposure: 0 };
+            assert!(st.backings_current(&[whole])[0]);
+            assert_eq!(host_cpu_writable(prot), matches!(win_prot(prot), PAGE_READWRITE | PAGE_EXECUTE_READWRITE));
+            st.expose_image_mapping(0x4000, 0x8000, prot, false);
+            assert_eq!(st.direct_lifetime(0x4000, 0x4000), Some((1, 1, prot == PROT_CPU_READ)));
+            assert_eq!(st.backing_protected_parts(whole), [(0, 0x4000), (0x8000, 0xc000)]);
+        }
+
+        let mut st = MemState::for_test();
+        st.dmem.insert(0, DmemBlock::test_image_allocation(0xc000, 1, 0));
+        st.vmas.insert(GUEST_BASE, vma_of(GUEST_BASE, 0x4000, VmaKind::Direct, PROT_CPU_READ, 0x4000, 0, "test alias"));
+        st.expose_image_mapping(0, 0x8000, PROT_CPU_READ, true);
+        assert_eq!(st.direct_lifetime(0, 0x4000), Some((1, 1, true)));
+        assert_eq!(st.direct_lifetime(0x4000, 0x4000), Some((1, 1, false)));
+        assert_eq!(st.direct_lifetime(0x8000, 0x4000), Some((1, 0, true)));
+    }
+
     /// `dmem_type_run`: touching blocks of one type are one run, a different type or a gap ends it, an unallocated address has none;
     /// `dmem_type_at` and `direct_map_type` agree (a type given wins, -1 gives the allocation's, a gap gives 0); `dmem_set_type`
     /// sets the type of every direct mapping of the range and no other.
@@ -5638,14 +5852,50 @@ mod tests {
             generation, start: generation * 0x1000, end: generation * 0x1000 + 0x1000,
             operation: Some(MapOperation::Unmap),
         }).collect();
-        let ranges = |now, from| changes_since_in(&log, now, from, MapChange::range);
+        let ranges = |now, from| changes_since_in(&log, now, from, CHANGES_KEEP, MapChange::range);
         assert_eq!(ranges(14, 14), Some(vec![]), "nothing changed");
         assert_eq!(ranges(14, 12), Some(vec![(13, 0xd000, 0xe000), (14, 0xe000, 0xf000)]));
         assert_eq!(ranges(14, 10), Some(log.iter().copied().map(MapChange::range).collect()), "the oldest kept entry is the next generation");
-        assert_eq!(changes_since_in(&log, 14, 12, |entry| entry), Some(log.iter().skip(2).copied().collect()));
+        assert_eq!(changes_since_in(&log, 14, 12, CHANGES_KEEP, |entry| entry), Some(log.iter().skip(2).copied().collect()));
         assert_eq!(ranges(14, 9), None, "the ring no longer reaches back");
-        assert_eq!(changes_since_in(&VecDeque::new(), 5, 3, MapChange::range), None, "an empty log after changes");
+        assert_eq!(changes_since_in(&VecDeque::new(), 5, 3, CHANGES_KEEP, MapChange::range), None, "an empty log after changes");
         assert_eq!(ranges(14, 15), None, "a generation from the future");
+    }
+
+    #[test]
+    fn sparse_poll_history_keeps_exact_changes_across_ring_wrap() {
+        use std::collections::VecDeque;
+        let mut log = VecDeque::with_capacity(SPARSE_CHANGES_KEEP);
+        let now = SPARSE_CHANGES_KEEP as u64 + 17;
+        for generation in 1..=now {
+            let operation = match generation % 3 {
+                0 => MapOperation::Unmap,
+                1 => MapOperation::Map { kind: VmaKind::Direct, prot: PROT_GPU_READ, physical: Some(0x20000) },
+                _ => MapOperation::Map { kind: VmaKind::Direct, prot: PROT_GPU_READ, physical: Some(0x40000) },
+            };
+            if log.len() == SPARSE_CHANGES_KEEP {
+                log.pop_front();
+            }
+            log.push_back(MapChange { generation, start: 0x10000, end: 0x20000, operation: Some(operation) });
+        }
+        let burst = CHANGES_KEEP + 1;
+        assert_eq!(changes_since_in(&log, now, now - burst as u64, SPARSE_CHANGES_KEEP, MapChange::range).unwrap().len(), burst);
+        let first = now - SPARSE_CHANGES_KEEP as u64;
+        let long = changes_since_in(&log, now, first, SPARSE_CHANGES_KEEP, |entry| entry).unwrap();
+        let ranges = changes_since_in(&log, now, first, SPARSE_CHANGES_KEEP, MapChange::range).unwrap();
+        assert_eq!(long, log.iter().copied().collect::<Vec<_>>());
+        assert_eq!(ranges, long.iter().copied().map(MapChange::range).collect::<Vec<_>>());
+        assert_eq!(changes_since_in(&log, now, first - 1, SPARSE_CHANGES_KEEP, MapChange::range), None);
+        let short_first = now - CHANGES_KEEP as u64 + 1;
+        assert_eq!(oldest_short_change(&log).unwrap().generation, short_first);
+        assert_eq!(changes_since_in(&log, now, short_first - 1, CHANGES_KEEP, MapChange::range).unwrap().len(), CHANGES_KEEP);
+        assert_eq!(changes_since_in(&log, now, short_first - 2, CHANGES_KEEP, MapChange::range), None);
+        assert_eq!(changes_since_in(&log, now + 1, now - 1, CHANGES_KEEP, MapChange::range), None);
+        assert_eq!(changes_since_in(&log, now - 1, now - 2, CHANGES_KEEP, MapChange::range), None);
+        let middle = log.len() - 2;
+        log[middle].generation -= 1;
+        assert_eq!(changes_since_in(&log, now, now - 3, CHANGES_KEEP, MapChange::range), None);
+        assert_eq!(changes_since_in(&log, now, now, CHANGES_KEEP, MapChange::range), Some(Vec::new()));
     }
 
     /// `vma_bounds` answers as the mapping table does, and a mapping change

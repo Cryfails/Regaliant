@@ -17,6 +17,7 @@ use super::{handover, report};
 use crate::mem::{MAP_GEN, copy_checked_walk, copy_checked_walk_measured};
 
 pub(super) mod fam2;
+pub(in crate::gpu::native_pass) mod writer;
 
 pub(crate) const ADMISSION: u32 = 1;
 const LIFETIMES: u32 = 2;
@@ -590,6 +591,10 @@ struct Open {
     _instance_active: Option<InstanceActive>,
     instance_binding: InstanceBinding,
     instance_locations: Vec<(u16, GameField<u32>)>,
+    /// The title's own arguments at each issue, in issue order.
+    calls: Vec<super::direct::members::IssueCall>,
+    /// The title encoder's clip word at each issue, beside `calls`.
+    clip_words: Vec<Result<u32, TraceId>>,
     issues_full: bool,
     sample: Option<Sample>,
     _active: Active,
@@ -739,6 +744,104 @@ pub(super) const VISIBLE: usize = READ_FAILURE_BASE + READ_FAILURES.len();
 // The second family's counters follow. They are cut with the others.
 pub(super) const FAM2_BASE: usize = VISIBLE + 1;
 pub(super) const COUNTERS: usize = FAM2_BASE + fam2::FIELDS;
+
+/// The title's raw calls into this collector, counted on entry before any gate, window, producer or sample, and
+/// each early return named. They tell a call lost between an installed entry point and the book from a title that
+/// made no call. Handling counts only: none is a recorded, completed, transferred or presented draw.
+pub(super) const ROUTE_NAMES: [&str; 11] = [
+    "entry_calls", "entry_packet_only", "entry_oldcore_unsampled", "entry_no_book", "entry_reached_book",
+    "entry_outside_window", "entry_no_producer", "exit_calls", "issue_calls", "issue_no_producer", "issue_unopened",
+];
+pub(super) const ROUTES: usize = ROUTE_NAMES.len();
+pub(super) const ROUTE_ENTRY: usize = 0;
+const ROUTE_ENTRY_PACKET_ONLY: usize = 1;
+const ROUTE_ENTRY_OLDCORE_UNSAMPLED: usize = 2;
+const ROUTE_ENTRY_NO_BOOK: usize = 3;
+pub(super) const ROUTE_ENTRY_BOOK: usize = 4;
+const ROUTE_ENTRY_OUTSIDE_WINDOW: usize = 5;
+const ROUTE_ENTRY_NO_PRODUCER: usize = 6;
+pub(super) const ROUTE_EXIT: usize = 7;
+pub(super) const ROUTE_ISSUE: usize = 8;
+const ROUTE_ISSUE_NO_PRODUCER: usize = 9;
+const ROUTE_ISSUE_UNOPENED: usize = 10;
+
+// One line each: the title's job workers call these hooks at once.
+#[repr(align(64))]
+struct RouteCell(AtomicU64);
+static ROUTE: [RouteCell; ROUTES] = [const { RouteCell(AtomicU64::new(0)) }; ROUTES];
+
+#[inline(always)]
+fn route(index: usize) {
+    ROUTE[index].0.fetch_add(1, Relaxed);
+}
+
+/// The raw route counts since boot. A window takes its own deltas.
+pub(super) fn route_counts() -> [u64; ROUTES] {
+    std::array::from_fn(|i| ROUTE[i].0.load(Relaxed))
+}
+
+/// Each edge of a window walk's typed input path: the entry that reached the book in a window, then where its inputs
+/// stopped or how far they went at entry and at close. A window's first walk at each edge is named once, from the
+/// title's own thread as it happens (`report::shadow_edge_row`), so a window the process does not outlive still names
+/// how far its typed inputs got: pm11si window 4 had its first walks at flip 447 and the CPU stop at 448, inside one
+/// host tick. Handling results only: no edge is recorded, completed, transferred or presented GPU work, and none feeds
+/// a gate, a walk, a sample or a receipt.
+pub(super) const EDGE_NAMES: [&str; 21] = [
+    "entry_in_window", "entry_scope_unread", "entry_section_refused", "entry_no_producer", "entry_refused",
+    "entry_not_visible", "entry_visibility_unread", "entry_eligible", "entry_readers_unarmed", "entry_unsampled",
+    "entry_inputs_read", "entry_slots_full", "exit_refused", "exit_empty_span", "exit_unsampled",
+    "exit_inputs_dropped", "exit_versions_missing", "exit_observed", "exit_typed", "exit_bridge",
+    "exit_writer_order",
+];
+pub(super) const EDGES: usize = EDGE_NAMES.len();
+const EDGE_IN_WINDOW: usize = 0;
+const EDGE_SCOPE_UNREAD: usize = 1;
+const EDGE_SECTION_REFUSED: usize = 2;
+const EDGE_NO_PRODUCER: usize = 3;
+const EDGE_ENTRY_REFUSED: usize = 4;
+const EDGE_NOT_VISIBLE: usize = 5;
+const EDGE_VISIBILITY_UNREAD: usize = 6;
+const EDGE_ELIGIBLE: usize = 7;
+const EDGE_READERS_UNARMED: usize = 8;
+const EDGE_UNSAMPLED: usize = 9;
+const EDGE_INPUTS_READ: usize = 10;
+const EDGE_SLOTS_FULL: usize = 11;
+const EDGE_EXIT_REFUSED: usize = 12;
+const EDGE_EXIT_EMPTY: usize = 13;
+const EDGE_EXIT_UNSAMPLED: usize = 14;
+const EDGE_INPUTS_DROPPED: usize = 15;
+const EDGE_VERSIONS_MISSING: usize = 16;
+const EDGE_OBSERVED: usize = 17;
+const EDGE_TYPED: usize = 18;
+const EDGE_BRIDGE: usize = 19;
+/// The window's producer-order tally and first refusal (`writer::render`), named by the first closing walk with inputs
+/// once the window has a refusal or a proved handoff to name.
+const EDGE_WRITER_ORDER: usize = 20;
+
+/// The newest epoch each edge was named for. Epochs only grow, so a late walk of a closed window never names an edge
+/// again for the window after it.
+#[repr(align(64))]
+struct EdgeCell(AtomicU64);
+static EDGE: [EdgeCell; EDGES] = [const { EdgeCell(AtomicU64::new(0)) }; EDGES];
+
+/// Whether `epoch` is the first to reach edge `index`. Once named, an edge costs its walks one relaxed load.
+fn edge_first(epoch: u64, index: usize) -> bool {
+    epoch != 0 && EDGE[index].0.load(Relaxed) < epoch && EDGE[index].0.fetch_max(epoch, Relaxed) < epoch
+}
+
+/// Names edge `index` for window `epoch` once. `detail` is formatted only for that first walk.
+#[inline]
+fn edge(epoch: u64, index: usize, detail: impl FnOnce() -> String) {
+    if edge_first(epoch, index)
+        && let Some(row) = report::shadow_edge_row(epoch, EDGE_NAMES[index], &detail())
+    {
+        crate::info!("{row}");
+    }
+}
+
+fn not_owned(reason: &super::direct::record::NotOwned) -> String {
+    format!("result=refused field={} trace={} next_rva={:#x}", reason.field, reason.trace, reason.next_rva)
+}
 
 struct OpenSlot {
     mailbox: Mailbox<Open>,
@@ -1132,6 +1235,56 @@ fn cursor(ctx: u64, reader: &WalkMemory<'_>) -> Option<Cursor> {
     )
 }
 
+/// Why `Book::section_seen` refused a readable section: the first sighting of its address is the requirement of two
+/// sightings working as designed, a change since the last one is a new definition, and a full table keeps neither.
+fn section_refusal_cause(reason: Reject) -> &'static str {
+    match reason {
+        Reject::Section => "first_sight",
+        Reject::SectionChanged => "words_or_mapping_changed",
+        _ => "table_full",
+    }
+}
+
+/// The draw descriptor's kind and index words (`+0x20`), the pair `GameScope::single_mask_kind_zero` reads.
+fn draw_words(memory: &GameMemory<'_>, draw: u64) -> Option<(i32, i32)> {
+    let words = memory.scalar::<8>(draw, 0x20)?;
+    Some((
+        i32::from_le_bytes(words[..4].try_into().unwrap()),
+        i32::from_le_bytes(words[4..].try_into().unwrap()),
+    ))
+}
+
+/// The guest ranges an unsampled window walk reads at entry and compares again at exit: its section words, the
+/// descriptor's kind and index words, and the context, encoder and command buffer words that make its cursor. A walk
+/// that kept no typed inputs depends on nothing else it read at entry. `None` where a range overflows the address
+/// space.
+fn unsampled_reads(section: u64, draw: u64, ctx: u64, cursor: &Cursor) -> Option<[Range<u64>; 5]> {
+    let span = |start: u64, len: u64| Some(start..start.checked_add(len)?);
+    Some([
+        span(section, 0x66)?,
+        span(draw.checked_add(0x20)?, 8)?,
+        span(ctx, 8)?,
+        span(cursor.encoder, 8)?,
+        span(cursor.object, 32)?,
+    ])
+}
+
+/// A window walk that kept no typed inputs: not a handover, not an old-core capture, not sampled.
+fn unsampled_window_walk(handover: bool, oldcore: bool, sampled: bool) -> bool {
+    !handover && !oldcore && !sampled
+}
+
+/// Whether a mapping change since the walk's entry left every guest range an unsampled window walk read untouched.
+/// The generation counter is global: any remap anywhere advances it. The change log names the ranges, and a log that
+/// no longer reaches back to the walk's entry cannot say, so it answers no. A walk with typed inputs (its later issue
+/// reads, stamp, attachments and blend sources are bound to its own generation), a handover or an old-core walk keep
+/// the exact generation requirement.
+fn unsampled_reads_unchanged(book: &Book, open: &Open, now: u64) -> bool {
+    unsampled_window_walk(open.handover, open.oldcore_capture.is_some(), open.inputs.is_some())
+        && unsampled_reads(open.section.address, open.draw, open.ctx, &open.cursor)
+            .is_some_and(|reads| book.mappings_unchanged(open.mapping, now, &reads))
+}
+
 pub(super) fn read_failure_rows() -> impl Iterator<Item = (&'static str, usize)> {
     READ_FAILURES.into_iter().enumerate().map(|(index, name)| (name, READ_FAILURE_BASE + index))
 }
@@ -1179,6 +1332,8 @@ pub(super) fn sampled_walk_active(epoch: u64) -> bool {
 
 pub(crate) fn cancel_fiber(producer: u64) {
     if producer != 0 {
+        // First, so an observer that finds this producer named in an encoder generation also finds it retired.
+        writer::note_retired(producer);
         super::packet::retire_producer(producer);
         let order_epoch = super::order::epoch();
         if order_epoch != 0 { super::order::cancel_walks(order_epoch, producer); }
@@ -1356,6 +1511,8 @@ pub(super) fn note_indirect_range(epoch: u64, section: u64, draw: super::readers
 /// Called by the existing indexed-indirect import only for the selected
 /// child. The title's r12 identifies the bit without using the draw operand.
 pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64, guest_rbp: u64, offset: u32, modifier: u64) {
+    // The import routes here only from the walk's own issue return, so a count with no entry names a lost entry.
+    route(ROUTE_ISSUE);
     let gate = GATE.load(Relaxed);
     if gate & OLDCORE_WALKS != 0 {
         oldcore_issue(cb, packet, guest_rbp);
@@ -1367,10 +1524,14 @@ pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64, guest_rbp: u64, offs
     }
     let Some(book) = BOOK.get() else { return };
     let Ok(bit) = u16::try_from(bit) else { return };
-    let Some(producer) = producer() else { return };
+    let Some(producer) = producer() else {
+        route(ROUTE_ISSUE_NO_PRODUCER);
+        return;
+    };
     let order_epoch = super::order::epoch();
     let order = if order_epoch == 0 { None } else { super::order::draw(order_epoch, cb, producer, packet, bit) };
     let _cost = TickPair::start(Group::IssueReceipt);
+    let mut opened = false;
     for slot in book.open_slots(producer) {
         if slot.mailbox.update(|open| {
             if open.id.producer != producer || open.cursor.object != cb {
@@ -1383,6 +1544,7 @@ pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64, guest_rbp: u64, offs
             if open.inputs.is_some() && within {
                 if open.issues.len() < open.issues.capacity() {
                     open.issues.push(Issue { bit, packet, order });
+                    open.calls.push(super::direct::members::IssueCall { bit, offset, modifier });
                     if let Some(versions) = &mut open.reader_versions {
                         versions.issue(open.id.epoch, open.cursor.encoder, cb, open.mapping, producer, bit);
                     }
@@ -1390,6 +1552,12 @@ pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64, guest_rbp: u64, offs
                     let meter = _reader_cost.is_some().then(|| ReadMeter::new(Group::InstanceIssue));
                     let reader = WalkMemory::new(book, open.mapping, meter);
                     let read = |at, bytes: &mut [u8]| reader.copy(at, bytes);
+                    // The clip word the title's encoder holds at this draw's issue.
+                    let mut word = [0; 4];
+                    open.clip_words.push(open.cursor.encoder.checked_add(super::direct::members::CLIP_WORD_OFFSET)
+                        .and_then(|at| read(at, &mut word))
+                        .map(|()| u32::from_le_bytes(word))
+                        .ok_or(super::direct::members::CLIP_WORD_UNREAD));
                     reader.prediction(false, || {
                         let location = open.instance_binding.at_issue(
                             &GameMemory::new(&read), cb, crate::hle::libs::agc::shader_registrations,
@@ -1402,9 +1570,27 @@ pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64, guest_rbp: u64, offs
             }
             true
         }) {
+            opened = true;
             break;
         }
     }
+    if !opened {
+        route(ROUTE_ISSUE_UNOPENED);
+    }
+}
+
+/// The walk's own primitive restart state for its close. The title has no restart call and states
+/// GE_MULTI_PRIM_IB_RESET_EN (uconfig 0x24b) only through register writers. No such writer is
+/// known in the title image: the pm11vi walks hold no encoder field for it (the clip word's
+/// `[encoder+0xfc]` has no restart counterpart), `readers::registry()` carries no restart image
+/// check, no hook window reaches the direct walk, and the command scans never write 0x24b. So the
+/// walk has no issue word, no image proof and no coverage of the queue's start. A register the
+/// title never wrote has no proved value, so the walk's restart row refuses by its real reason
+/// and is never answered by the console reset census or by a restart-off default.
+fn restart_evidence() -> super::direct::members::RestartEvidence {
+    super::direct::members::RestartEvidence::unwritten(
+        None, Err(super::direct::members::RESTART_WINDOW_UNROUTED),
+    )
 }
 
 fn oldcore_issue(cb: u64, packet: u64, guest_rbp: u64) {
@@ -1434,12 +1620,16 @@ fn oldcore_issue(cb: u64, packet: u64, guest_rbp: u64) {
 }
 
 pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
+    route(ROUTE_ENTRY);
     if GATE.load(Relaxed) & PACKET_WALKS != 0 {
         if let Some(rsp) = saved(regs, 4).checked_add(SAVED_RSP_BIAS) {
             super::packet::walk_open(saved(regs, 7), saved(regs, 2), saved(regs, 1), rsp,
                 || saved(regs, 6));
         }
-        if super::packet::only() { return; }
+        if super::packet::only() {
+            route(ROUTE_ENTRY_PACKET_ONLY);
+            return;
+        }
     }
     let proof_epoch = super::readers::proof::active();
     if proof_epoch != 0 && let Some(stack) = saved(regs, 4).checked_add(SAVED_RSP_BIAS) {
@@ -1447,14 +1637,21 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     }
     let handover = handover_active();
     let _cost = (!handover).then(|| TickPair::start(Group::WalkEntry)).flatten();
-    let Some(book) = BOOK.get() else { return };
+    let Some(book) = BOOK.get() else {
+        route(ROUTE_ENTRY_NO_BOOK);
+        return;
+    };
     let reset = OPEN_RESET.load(Acquire);
     let epoch = if handover { report::handover_epoch() } else { report::scored_epoch() }.unwrap_or(0);
     let oldcore_only = GATE.load(Relaxed) & OLDCORE_WALKS != 0;
     let oldcore_sample = if oldcore_only {
-        let Some(sample) = report::oldcore_sample(epoch) else { return; };
+        let Some(sample) = report::oldcore_sample(epoch) else {
+            route(ROUTE_ENTRY_OLDCORE_UNSAMPLED);
+            return;
+        };
         Some(sample)
     } else { None };
+    route(ROUTE_ENTRY_BOOK);
     book.count(HITS, 1);
     let (section, mask, draw, ctx) = (
         saved(regs, 7),
@@ -1478,9 +1675,22 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
             super::order::enter_walk(order_epoch, rsp, section, ctx, game.is_some());
         }
     }
+    let window = !handover && !oldcore_only;
     let Some(game) = game else {
         if !reader.failed.get() {
             book.count(WRONG_KIND, 1);
+        }
+        if window {
+            let failed = reader.failed.get();
+            edge(epoch, EDGE_SCOPE_UNREAD, || {
+                // The descriptor's own kind and index words, as the scope read them. A kind this walk does not own
+                // keeps its value visible: nothing here maps it onto the kind-zero layout.
+                let words = if failed { None } else { draw_words(&memory, draw) };
+                format!("reason={} draw_kind={} draw_index={} section={section:#x} draw={draw:#x} ctx={ctx:#x}",
+                    if failed { "read_failed" } else { "wrong_kind" },
+                    words.map_or_else(|| "unread".to_owned(), |(kind, _)| kind.to_string()),
+                    words.map_or_else(|| "unread".to_owned(), |(_, index)| index.to_string()))
+            });
         }
         return;
     };
@@ -1489,36 +1699,53 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     } else {
         let Some(section) = SectionWords::read(section, &reader) else {
             book.reject(Reject::Section, 0, 0);
+            edge(epoch, EDGE_SECTION_REFUSED, || {
+                format!("reason={} cause=unreadable section={section:#x}", Reject::Section.name())
+            });
             return;
         };
         if let Err(reason) = book.section_seen(section, mapping) {
             book.reject(reason, 0, 0);
+            edge(epoch, EDGE_SECTION_REFUSED, || {
+                format!("reason={} cause={} section={:#x}", reason.name(), section_refusal_cause(reason), section.address)
+            });
             return;
         }
         // Keep identifying first-family spans for pictures taken after the score cut.
         if epoch == 0 && !super::fault::armed() {
+            route(ROUTE_ENTRY_OUTSIDE_WINDOW);
             return;
         }
         section
     };
+    if window {
+        edge(epoch, EDGE_IN_WINDOW, || format!("section={:#x} draw={draw:#x} ctx={ctx:#x}", section.address));
+    }
+    let refused = |reason: Reject| if window { edge(epoch, EDGE_ENTRY_REFUSED, || format!("reason={}", reason.name())) };
     let attempt = handover.then(|| handover::Attempt::begin(epoch)).flatten();
     let Some(producer) = (if handover { handover_producer } else { producer() }) else {
+        // Outside a handover no reject names this return: a title walk without a fiber or thread lifetime.
+        route(ROUTE_ENTRY_NO_PRODUCER);
+        if window { edge(epoch, EDGE_NO_PRODUCER, String::new); }
         preseal(&attempt, Reject::Unmatched);
         return;
     };
     let Some(rsp) = saved(regs, 4).checked_add(SAVED_RSP_BIAS) else {
         preseal(&attempt, Reject::Cursor);
+        refused(Reject::Cursor);
         return;
     };
     let writer_start = book.writer_next.load(Acquire);
     let Some(cursor) = cursor(ctx, &reader) else {
         preseal(&attempt, Reject::Cursor);
         book.reject(Reject::Cursor, 0, 0);
+        refused(Reject::Cursor);
         return;
     };
     let construction = handover.then(|| handover::confirm(cursor.object, cursor.bottom..cursor.top, reset)).flatten();
     if reset != OPEN_RESET.load(Acquire) {
         book.reject(Reject::Cancelled, 0, 0);
+        refused(Reject::Cancelled);
         return;
     }
     if handover {
@@ -1532,6 +1759,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     if !admit(handover) {
         preseal(&attempt, Reject::Full);
         book.reject(Reject::Full, 0, 0);
+        refused(Reject::Full);
         return;
     }
     let active = Active;
@@ -1540,6 +1768,12 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         if visible.is_none() {
             book.count(ELIGIBILITY_UNREADABLE, 1);
         }
+        let at = match visible {
+            None => EDGE_VISIBILITY_UNREAD,
+            Some(false) => EDGE_NOT_VISIBLE,
+            Some(true) => EDGE_ELIGIBLE,
+        };
+        edge(epoch, at, || format!("draw_index={}", game.draw_index));
         visible == Some(true)
     } else {
         false
@@ -1552,7 +1786,13 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     } else {
         None
     };
+    if eligible && reader_versions.is_none() {
+        edge(epoch, EDGE_READERS_UNARMED, String::new);
+    }
     let (sampled, sample) = if handover { (false, None) } else { report::select_walk(epoch, eligible) };
+    if eligible && !sampled {
+        edge(epoch, EDGE_UNSAMPLED, || format!("sample_rate={}", crate::gpu::tune::native_pass_sample()));
+    }
     let id = WalkId {
         epoch,
         producer,
@@ -1586,9 +1826,18 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     } else {
         (None, None, TitleStamp::default(), None, AttachmentInputs::UNREADABLE)
     };
+    if let Some(inputs) = &inputs {
+        edge(epoch, EDGE_INPUTS_READ, || {
+            let members = inputs.members.get()
+                .map_or_else(|trace| format!("members=unread trace={}", trace.reason), |m| format!("members={}", m.len()));
+            format!("{members} stamp_complete={} readers={}", u8::from(stamp.complete), u8::from(reader_versions.is_some()))
+        });
+    }
     let issues = inputs.as_ref().and_then(|inputs| inputs.members.get().ok())
         .map_or_else(Vec::new, |members| Vec::with_capacity(members.len()));
     let instance_locations = Vec::with_capacity(issues.capacity());
+    let calls = Vec::with_capacity(issues.capacity());
+    let clip_words = Vec::with_capacity(issues.capacity());
     let oldcore_capture = oldcore_sample.map(|(sample, counters)| OldcoreCapture {
         counters,
         sample, addresses: Vec::with_capacity(super::oldcore::ISSUE_CAP),
@@ -1619,6 +1868,8 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         _instance_active: sampled.then(InstanceActive::begin),
         instance_binding: InstanceBinding::new(),
         instance_locations,
+        calls,
+        clip_words,
         issues_full: false,
         sample,
         _active: active,
@@ -1635,9 +1886,11 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     preseal(&opening.attempt, Reject::Full);
     if let Some(sample) = sample { sample.reject(Reject::Full); }
     book.reject(Reject::Full, 0, 0);
+    if window { edge(epoch, EDGE_SLOTS_FULL, || format!("sampled={}", u8::from(sampled))); }
 }
 
 pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
+    route(ROUTE_EXIT);
     if GATE.load(Relaxed) & PACKET_WALKS != 0 {
         super::packet::walk_exit(saved(regs, 5));
         if super::packet::only() { return; }
@@ -1665,8 +1918,11 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
     let Some(mut open) = open else { return };
     if !open.handover && open.id.epoch != 0 { report::note_walk(open.id.epoch, true); }
     let meter = _cost.is_some().then(|| ReadMeter::new(Group::WalkExit));
+    // Handover and old-core walks are not a window's typed input.
+    let window = if !open.handover && open.oldcore_capture.is_none() { open.id.epoch } else { 0 };
     match close_walk(book, &mut open, meter) {
         Ok(None) => {
+            edge(window, EDGE_EXIT_EMPTY, || format!("sampled={}", u8::from(open.inputs.is_some())));
             if let Some(sample) = open.sample { sample.mark(Stage::EmptySpan); }
         }
         Ok(Some(mut closed)) => {
@@ -1693,6 +1949,10 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
             );
         }
         Err(reason) => {
+            edge(window, EDGE_EXIT_REFUSED, || {
+                format!("reason={} sampled={} mapping={}->{}", reason.name(), u8::from(open.inputs.is_some()),
+                    open.mapping, MAP_GEN.load(Acquire))
+            });
             if reason != Reject::Cancelled { preseal(&open.attempt, reason); }
             if let Some(sample) = open.sample { sample.reject(reason); }
             book.reject(reason, 0, 0);
@@ -1707,12 +1967,17 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
         return Err(Reject::Cancelled);
     }
     let mapping = MAP_GEN.load(Acquire);
-    if mapping != open.mapping {
+    if mapping != open.mapping && !unsampled_reads_unchanged(book, open, mapping) {
         return Err(Reject::Mapping);
     }
     let reader = WalkMemory::new(book, mapping, meter);
     let end = cursor(open.ctx, &reader).ok_or(Reject::Cursor)?;
     let bytes = open.cursor.span_to(end)?;
+    // The command bytes the walk wrote must be untouched since its entry too. The closed span keeps the entry
+    // generation (`Closed::mapping`), so sealing and settlement judge the whole interval, not only the part after exit.
+    if mapping != open.mapping && !book.mappings_unchanged(open.mapping, mapping, std::slice::from_ref(&bytes)) {
+        return Err(Reject::Mapping);
+    }
     if let Some(capture) = &mut open.oldcore_capture {
         capture.counters.issue_peak(capture.addresses.len());
         capture.addresses.sort_unstable();
@@ -1791,6 +2056,18 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
         return Ok(None);
     }
     let inputs = open.inputs.as_ref().filter(|_| witnesses_active());
+    // Where a closing window walk's typed inputs stop before the direct observer, each named once per window.
+    let epoch = open.id.epoch;
+    match (open.inputs.is_some(), inputs.is_some()) {
+        (false, _) => edge(epoch, EDGE_EXIT_UNSAMPLED, || {
+            format!("members={members} bytes={} mapping={}->{mapping}", bytes.end - bytes.start, open.mapping)
+        }),
+        (true, false) => edge(epoch, EDGE_INPUTS_DROPPED, || "reason=witnesses_off".to_owned()),
+        (true, true) if open.reader_versions.is_none() => edge(epoch, EDGE_VERSIONS_MISSING, String::new),
+        (true, true) => if writer::seen(epoch) {
+            edge(epoch, EDGE_WRITER_ORDER, || writer::render(epoch).unwrap_or_default());
+        },
+    }
     let mut edited = false;
     let mut data = DataRanges::default();
     let mut writer_start = open.writer_start;
@@ -1831,6 +2108,60 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
             predicted
         })
     });
+    // The direct member and run input, from the title's own issue and root calls, the reaching
+    // index and A10's frozen records. It is checked and counted only; the walk's packets keep
+    // their existing owner.
+    if let (Some(inputs), Some(versions)) = (inputs, open.reader_versions.as_ref()) {
+        let listed = inputs.members.get().ok();
+        let observed = super::direct::members::observe(
+            versions.title(), versions.issue_readings(), versions.rows_dropped(), open.issues_full,
+            &open.calls, &open.instance_locations,
+            |bit| listed?.iter().find(|member| member.visible.bit == bit).map(|member| member.run),
+            versions.issue_runs(), mapping,
+            |run| inputs.runs.get(usize::from(run))?.material.get().ok().map(|material| material.ordinal),
+            // Each run's root slot bytes and material, read at the title's root call and read again
+            // here. The prepared walk becomes the typed walk with the members' reader projections
+            // and is checked as the recorder will; it still records nothing.
+            versions.issue_records(), super::readers::take_root_record, &read,
+            |prepared| {
+                let technique = open.ctx.checked_add(0x138).and_then(|at| {
+                    let mut bytes = [0; 4];
+                    read(at, &mut bytes).map(|_| i32::from_le_bytes(bytes) as u32)
+                }).ok_or(TraceId { reason: "technique", next_rva: 0xa84dea });
+                // The issue calls' clip words, under the title image check of the clip writers. The
+                // writer hooks' window proof has no route to this walk yet, so they stay unproved.
+                let clip = super::direct::members::ClipEvidence::from_issues(
+                    &open.clip_words, super::readers::registry().and_then(|registry| registry.clip_image),
+                    Err(super::direct::members::CLIP_WINDOW_UNROUTED),
+                );
+                let close = super::direct::members::WalkClose::shadow(
+                    versions.title(), open.mask, game.draw_index, versions.receipt(), technique,
+                ).with_clip(clip).with_restart(restart_evidence());
+                let readers = ClosedReaders::new(predicted.as_ref());
+                let typed = if super::shadow_requested() && crate::gpu::native_frame::selected() {
+                    // Use only this walk's checked, still-live byte range. No packet is consumed
+                    // by the observer. The reader independently judges the claim when it arrives.
+                    super::direct::members::typed_walk_with(prepared, close, &readers, |walk| {
+                        let bridged = super::direct::bridge::close_walk(walk, bytes.clone(), &read);
+                        edge(epoch, EDGE_BRIDGE, || match &bridged {
+                            Ok(()) => format!("result=claimed members={}", walk.members.len()),
+                            Err(reason) => not_owned(reason),
+                        });
+                    })
+                } else {
+                    super::direct::members::typed_walk(prepared, close, &readers)
+                };
+                edge(epoch, EDGE_TYPED, || match &typed {
+                    Ok(members) => format!("result=derived members={members} checked={}", u8::from(prepared.checked)),
+                    Err(reason) => format!("{} checked={}", not_owned(reason), u8::from(prepared.checked)),
+                });
+            },
+        );
+        edge(epoch, EDGE_OBSERVED, || match &observed {
+            Ok(members) => format!("result=members_checked members={members}"),
+            Err(reason) => not_owned(reason),
+        });
+    }
     // This is title identity for the witness summary. It never goes into
     // prediction. The technique is the walk context's material selector.
     let run_members = inputs.and_then(|inputs| {
@@ -1854,10 +2185,48 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
         edited,
         data,
         writer_start,
-        mapping,
+        // The entry generation: equal to `mapping` unless an unsampled walk proved the change unrelated.
+        mapping: open.mapping,
         reset: open.reset,
         fam2: None,
     }))
+}
+
+/// The walk's reader projections at its close, by member bit, for the typed walk.
+struct ClosedReaders<'p> {
+    by_bit: Vec<Option<&'p Projection>>,
+}
+
+fn reader_fields() -> &'static [&'static super::readers::Field] {
+    static FIELDS: OnceLock<Vec<&'static super::readers::Field>> = OnceLock::new();
+    FIELDS.get_or_init(|| super::readers::fields().collect())
+}
+
+impl<'p> ClosedReaders<'p> {
+    fn new(predicted: Option<&'p PredictedWalk<Option<Projection>>>) -> Self {
+        let members = predicted.and_then(|walk| walk.members().get().ok()).map_or(&[][..], Vec::as_slice);
+        let mut by_bit = vec![None; members.iter().map(|m| usize::from(m.bit()) + 1).max().unwrap_or(0)];
+        for m in members {
+            by_bit[usize::from(m.bit())] = m.reader.as_ref();
+        }
+        Self { by_bit }
+    }
+}
+
+impl super::direct::members::Readers for ClosedReaders<'_> {
+    fn field(&self, name: &'static str) -> Option<usize> {
+        reader_fields().iter().position(|field| field.name == name && field.slot.is_none() && field.face.is_none())
+    }
+
+    fn value(&self, bit: u16, field: usize) -> GameField<super::readers::Value> {
+        let Some(&at) = reader_fields().get(field) else {
+            return GameField::Unreadable(TraceId { reason: "reader_field_absent", next_rva: 0xad8bc0 });
+        };
+        match self.by_bit.get(usize::from(bit)).copied().flatten() {
+            Some(projection) => projection.value(field, at),
+            None => GameField::Unreadable(TraceId { reason: "no_reader_snapshot", next_rva: at.next_rva }),
+        }
+    }
 }
 
 fn intersects(a: &Range<u64>, b: &Range<u64>) -> bool {
@@ -2510,6 +2879,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_closing_walk_routes_restart_evidence_that_proves_nothing_it_never_saw() {
+        use super::super::direct::members::{RestartEvidence, RESTART_WINDOW_UNROUTED};
+        // Positive: the production close carries restart evidence, and it is the unwritten,
+        // unrouted state: no image check and no hook window, so no word is read from it.
+        assert_eq!(restart_evidence(), RestartEvidence::unwritten(None, Err(RESTART_WINDOW_UNROUTED)));
+        // Negative: it is neither a proved word nor a proved unwritten queue, and an image check
+        // alone (still without a window) would not make it one.
+        assert_ne!(restart_evidence(), RestartEvidence::from_issues(&[Ok(0)], Some(true), Ok(())));
+        assert_ne!(restart_evidence(), RestartEvidence::unwritten(Some(true), Ok(())));
+        // Source control: the close attaches it beside the clip word, and no word is invented.
+        let source = include_str!("span.rs").replace('\r', "");
+        let production = source.split_once("\nmod tests {").unwrap().0;
+        assert!(production.contains(".with_clip(clip).with_restart(restart_evidence())"));
+        assert!(!production.contains("RestartEvidence::from_issues(&["));
+    }
+
+    #[test]
     fn title_stamp_rechecks_the_exact_captured_bytes() {
         let mut stamp = TitleStamp::begin();
         stamp.append(0x100, &[1, 2]);
@@ -2568,6 +2954,73 @@ mod tests {
         assert_eq!(counts.agrees(counts), Ok(()));
         assert_eq!(book.section_seen(counts, 1), Err(Reject::SectionChanged));
         assert_eq!(book.section_seen(counts, 1), Ok(()));
+    }
+
+    fn seed_map(book: &Book, generation: u64, range: Range<u64>) {
+        assert!(book.maps[generation as usize & (MAP_CAP - 1)].store(0, [generation, range.start, range.end]));
+    }
+
+    #[test]
+    fn an_unsampled_walk_survives_a_remap_elsewhere_but_not_one_under_what_it_read() {
+        let cursor = Cursor::checked(0x5000, 0x6000, [0x7000, 0x8000, 0x7800, 0x7900]).unwrap();
+        let reads = unsampled_reads(0x1000, 0x2000, 0x3000, &cursor).unwrap();
+        assert_eq!(reads[0], 0x1000..0x1066);
+        assert_eq!(reads[1], 0x2020..0x2028);
+        assert_eq!(reads[4], 0x6000..0x6020);
+        // Positive: generation 11 remapped a range none of the walk's reads touch.
+        let book = Book::new();
+        seed_map(&book, 11, 0x9_0000..0x9_1000);
+        assert!(book.mappings_unchanged(10, 11, &reads));
+        assert!(book.mappings_unchanged(11, 11, &reads));
+        // Negative: a remap inside any one read range refuses.
+        for (i, range) in reads.iter().enumerate() {
+            let book = Book::new();
+            seed_map(&book, 11, range.start + 1..range.start + 2);
+            assert!(!book.mappings_unchanged(10, 11, &reads), "read {i}");
+        }
+        // Negative: a change log that does not reach back to the entry cannot say the range was left alone.
+        assert!(!Book::new().mappings_unchanged(10, 11, &reads));
+        // Negative: a range past the address space names no reads.
+        assert!(unsampled_reads(u64::MAX - 8, 0x2000, 0x3000, &cursor).is_none());
+        assert!(unsampled_reads(0x1000, u64::MAX - 0x20, 0x3000, &cursor).is_none());
+    }
+
+    #[test]
+    fn only_a_window_walk_without_typed_inputs_may_cross_a_generation() {
+        assert!(unsampled_window_walk(false, false, false));
+        assert!(!unsampled_window_walk(false, false, true));
+        assert!(!unsampled_window_walk(true, false, false));
+        assert!(!unsampled_window_walk(false, true, false));
+    }
+
+    #[test]
+    fn a_section_refusal_names_first_sight_apart_from_a_change() {
+        let book = Book::new();
+        let words = SectionWords { address: 0x1000, metadata: 0x2000, counts: 4 };
+        let first = book.section_seen(words, 1).unwrap_err();
+        assert_eq!(section_refusal_cause(first), "first_sight");
+        let changed = book.section_seen(SectionWords { counts: 5, ..words }, 1).unwrap_err();
+        assert_eq!(section_refusal_cause(changed), "words_or_mapping_changed");
+        assert_eq!(section_refusal_cause(Reject::Full), "table_full");
+    }
+
+    #[test]
+    fn draw_words_name_the_descriptor_kind_and_index_or_nothing() {
+        const BASE: u64 = 0x4000;
+        let mut guest = [0u8; 0x30];
+        guest[0x20..0x24].copy_from_slice(&6i32.to_le_bytes());
+        guest[0x24..0x28].copy_from_slice(&3i32.to_le_bytes());
+        let read = |at: u64, out: &mut [u8]| {
+            let start = usize::try_from(at.checked_sub(BASE)?).ok()?;
+            out.copy_from_slice(guest.get(start..start.checked_add(out.len())?)?);
+            Some(())
+        };
+        let memory = GameMemory::new(&read);
+        assert_eq!(draw_words(&memory, BASE), Some((6, 3)));
+        // Negative: an unreadable descriptor yields no kind, never a default of zero.
+        assert_eq!(draw_words(&memory, 0), None);
+        assert_eq!(draw_words(&memory, BASE + 0x10), None);
+        assert_eq!(draw_words(&memory, u64::MAX - 0x10), None);
     }
 
     #[test]
@@ -2632,5 +3085,132 @@ mod tests {
     fn intervals_do_not_match_a_touching_boundary() {
         assert!(!intersects(&(0x1000..0x1080), &(0x1080..0x2000)));
         assert!(intersects(&(0x1000..0x1080), &(0x107c..0x2000)));
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    fn body<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+        source.split_once(start).unwrap().1.split_once(end).unwrap().0
+    }
+
+    /// Every `return` in `segment` is preceded by its own named route.
+    fn returns_named(segment: &str) -> usize {
+        let lines: Vec<&str> = segment.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+        let mut named = 0;
+        for (i, line) in lines.iter().enumerate() {
+            if line.starts_with("return") || line.contains(" return;") || line.contains("{ return") {
+                assert!(i > 0 && lines[i - 1].starts_with("route(ROUTE_"), "unnamed return: {line}");
+                named += 1;
+            }
+        }
+        named
+    }
+
+    #[test]
+    fn each_title_call_is_counted_before_any_gate_and_each_loss_before_the_book_is_named() {
+        let source = include_str!("span.rs").replace('\r', "");
+        let source = source.as_str();
+        // Positive: the first statement of each title entry point counts the raw call.
+        for (start, first) in [
+            ("extern \"sysv64\" fn walk_entry_hook(regs: *const u64, _: u32) {", "route(ROUTE_ENTRY);"),
+            ("extern \"sysv64\" fn walk_exit_hook(regs: *const u64, _: u32) {", "route(ROUTE_EXIT);"),
+            ("fn indexed_issue(cb: u64, packet: u64, bit: u64, guest_rbp: u64, offset: u32, modifier: u64) {", "route(ROUTE_ISSUE);"),
+        ] {
+            let code = body(source, start, "\n}\n").lines().map(str::trim)
+                .find(|line| !line.is_empty() && !line.starts_with("//")).unwrap();
+            assert_eq!(code, first, "{start}");
+        }
+        // Every return between the entry and the book hit names its route; the book hit itself is counted.
+        let entry = body(source, "fn walk_entry_hook(", "book.count(HITS, 1);");
+        assert_eq!(returns_named(entry), 3);
+        assert!(entry.trim_end().ends_with("route(ROUTE_ENTRY_BOOK);"));
+        // The two silent returns after the hit (no window, no producer lifetime) are named too.
+        let after = body(source, "book.count(HITS, 1);", "let Some(rsp) = saved(regs, 4).checked_add(SAVED_RSP_BIAS) else {");
+        assert!(after.contains("route(ROUTE_ENTRY_OUTSIDE_WINDOW);\n            return;"));
+        assert!(after.contains("route(ROUTE_ENTRY_NO_PRODUCER);"));
+        // An issue that finds no open walk is named, and only when no slot took it.
+        let issue = body(source, "fn indexed_issue(", "fn oldcore_issue(");
+        assert!(issue.contains("opened = true;\n            break;"));
+        assert!(issue.contains("if !opened {\n        route(ROUTE_ISSUE_UNOPENED);"));
+        // Negative: the counts never feed a gate, a walk or a receipt.
+        let production = source.split_once("mod route_tests").unwrap().0;
+        assert_eq!(production.matches("ROUTE[").count(), 2, "only route() and route_counts() touch the cells");
+    }
+
+    #[test]
+    fn route_cells_count_their_own_call_on_separate_lines() {
+        assert_eq!(std::mem::size_of::<RouteCell>(), 64);
+        assert_eq!(ROUTE_NAMES.len(), ROUTES);
+        assert_eq!(ROUTE_NAMES[ROUTE_ENTRY], "entry_calls");
+        assert_eq!(ROUTE_NAMES[ROUTE_ENTRY_BOOK], "entry_reached_book");
+        assert_eq!(ROUTE_NAMES[ROUTE_ISSUE], "issue_calls");
+        assert_eq!(ROUTE_NAMES[ROUTE_ISSUE_UNOPENED], "issue_unopened");
+        let before = route_counts();
+        route(ROUTE_ENTRY_OUTSIDE_WINDOW);
+        route(ROUTE_ENTRY_OUTSIDE_WINDOW);
+        let after = route_counts();
+        // Positive: the counted cell moves by at least its own calls (another test may also count).
+        assert!(after[ROUTE_ENTRY_OUTSIDE_WINDOW] >= before[ROUTE_ENTRY_OUTSIDE_WINDOW] + 2);
+        // Negative: no count runs backwards.
+        assert!(before.iter().zip(&after).all(|(b, a)| a >= b));
+    }
+
+    #[test]
+    fn an_edge_is_named_once_per_window_and_never_for_an_older_or_unnumbered_one() {
+        assert_eq!(std::mem::size_of::<EdgeCell>(), 64);
+        assert_eq!(EDGE_NAMES.len(), EDGES);
+        // Far past any epoch another test arms, so the cell is this test's own.
+        let epoch = EDGE[EDGE_BRIDGE].0.load(Relaxed) + 1_000_000;
+        // Positive: the window's first walk at the edge names it.
+        assert!(edge_first(epoch, EDGE_BRIDGE));
+        // Negative: the same window's later walks, a closed window's late walk and an unnumbered walk name nothing.
+        assert!(!edge_first(epoch, EDGE_BRIDGE));
+        assert!(!edge_first(epoch - 1, EDGE_BRIDGE));
+        assert!(!edge_first(0, EDGE_BRIDGE));
+        // The next window names it again; other edges are untouched by it.
+        assert!(edge_first(epoch + 1, EDGE_BRIDGE));
+        assert!(EDGE[EDGE_TYPED].0.load(Relaxed) < epoch);
+    }
+
+    #[test]
+    fn each_typed_input_edge_is_named_where_its_walk_stops_and_feeds_nothing() {
+        let source = include_str!("span.rs").replace('\r', "");
+        let source = source.as_str();
+        let production = source.split_once("mod route_tests").unwrap().0;
+        // Only edge_first touches the cells: an edge is never a gate, a walk or a receipt.
+        assert_eq!(production.matches("EDGE[").count(), 2);
+        for (index, name) in [
+            ("EDGE_IN_WINDOW", "entry_in_window"), ("EDGE_SCOPE_UNREAD", "entry_scope_unread"),
+            ("EDGE_SECTION_REFUSED", "entry_section_refused"), ("EDGE_NO_PRODUCER", "entry_no_producer"),
+            ("EDGE_ENTRY_REFUSED", "entry_refused"), ("EDGE_NOT_VISIBLE", "entry_not_visible"),
+            ("EDGE_VISIBILITY_UNREAD", "entry_visibility_unread"), ("EDGE_ELIGIBLE", "entry_eligible"),
+            ("EDGE_READERS_UNARMED", "entry_readers_unarmed"), ("EDGE_UNSAMPLED", "entry_unsampled"),
+            ("EDGE_INPUTS_READ", "entry_inputs_read"), ("EDGE_SLOTS_FULL", "entry_slots_full"),
+            ("EDGE_EXIT_REFUSED", "exit_refused"), ("EDGE_EXIT_EMPTY", "exit_empty_span"),
+            ("EDGE_EXIT_UNSAMPLED", "exit_unsampled"), ("EDGE_INPUTS_DROPPED", "exit_inputs_dropped"),
+            ("EDGE_VERSIONS_MISSING", "exit_versions_missing"), ("EDGE_OBSERVED", "exit_observed"),
+            ("EDGE_TYPED", "exit_typed"), ("EDGE_BRIDGE", "exit_bridge"),
+        ] {
+            let at: usize = production.split_once(&format!("const {index}: usize = ")).unwrap().1
+                .split_once(';').unwrap().0.parse().unwrap();
+            assert_eq!(EDGE_NAMES[at], name, "{index}");
+            // Its definition and at least one naming site.
+            assert!(production.matches(index).count() >= 2, "{index} is never named");
+        }
+        // The entry names its inputs before the walk waits in a slot, so a walk the process does not outlive still
+        // shows them; the pre-book routes are unchanged.
+        let entry = body(source, "fn walk_entry_hook(", "\n}\n");
+        let at = |needle: &str| entry.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
+        assert!(at("book.count(HITS, 1);") < at("edge(epoch, EDGE_IN_WINDOW"));
+        assert!(at("edge(epoch, EDGE_INPUTS_READ") < at("for slot in book.open_slots(producer)"));
+        assert!(at("let (sampled, sample) =") < at("edge(epoch, EDGE_UNSAMPLED"));
+        // The close keeps the typed walk observer and claims nothing beyond the bridge's own judgement.
+        let close = body(source, "fn close_walk(book: &Book", "\n}\n");
+        assert!(close.contains("typed_walk_with(prepared, close, &readers, |walk| {"));
+        assert!(close.contains("let bridged = super::direct::bridge::close_walk(walk, bytes.clone(), &read);"));
+        assert!(close.find("edge(epoch, EDGE_VERSIONS_MISSING").unwrap() < close.find("members::observe(").unwrap());
     }
 }

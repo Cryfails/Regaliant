@@ -294,7 +294,7 @@ thread_local! {
 /// its size is not proven.
 fn spans_of(t: &TargetSpec, htile: u64, pipe_aligned: bool) -> [Option<(u64, u64)>; 3] {
     let end = |r: GuestRange| Some((r.base, r.base.saturating_add(r.len)));
-    let depth = target_bytes(t, true).ok().and_then(end);
+    let depth = if t.has_depth() { target_bytes(t, true).ok().and_then(end) } else { None };
     // The stencil plane's mode is its own (DB_STENCIL_INFO bits 8:4); `stencil_bytes` reads it from the register word's shape.
     let stencil = if t.stencil { stencil_bytes(t, (t.stencil_sw_mode << 4) | 1, t.stencil_base).ok().and_then(end) } else { None };
     let htile = if t.compressed {

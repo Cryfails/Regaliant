@@ -41,7 +41,7 @@ struct Fake {
     resets: Mutex<Vec<(usize, usize)>>,
     next_cmd: AtomicU64,
     lost: AtomicBool,
-    /// The Backend call that returns DeviceLost ("reset_pool", "begin_cmd", "submit", "wait_any"); empty: none.
+    /// The fake call that returns a device error. Empty means all calls succeed.
     lose_at: Mutex<&'static str>,
     fail_submit: AtomicBool,
     script: Mutex<VecDeque<u64>>,
@@ -79,8 +79,13 @@ impl Backend for Fake {
     }
 
     fn begin_cmd(&self, _slot: usize, _pool: usize) -> Result<CmdId, BackendError> {
-        if *self.lose_at.lock() == "begin_cmd" {
-            return Err(BackendError::DeviceLost);
+        let api = match *self.lose_at.lock() {
+            "begin_cmd" => Some("vkBeginCommandBuffer"),
+            "alloc_cmd" => Some("vkAllocateCommandBuffers"),
+            _ => None,
+        };
+        if let Some(api) = api {
+            return Err(BackendError::Vulkan { api, result: ash::vk::Result::ERROR_DEVICE_LOST, item: None });
         }
         Ok(self.next_cmd.fetch_add(1, Ordering::SeqCst) + 100)
     }
@@ -90,8 +95,18 @@ impl Backend for Fake {
     }
 
     fn submit(&self, slot: usize, items: &[SubmitItem]) -> Result<(), BackendError> {
-        if *self.lose_at.lock() == "submit" {
-            return Err(BackendError::DeviceLost);
+        match *self.lose_at.lock() {
+            "end_cmd" => {
+                let item = items.iter().rev().find(|it| it.cmd.is_some()).expect("fake command buffer").value;
+                return Err(BackendError::Vulkan { api: "vkEndCommandBuffer", result: ash::vk::Result::ERROR_DEVICE_LOST, item: Some(item) });
+            }
+            "submit" => {
+                return Err(BackendError::Vulkan { api: "vkQueueSubmit2", result: ash::vk::Result::ERROR_DEVICE_LOST, item: None });
+            }
+            "submit_refused" => {
+                return Err(BackendError::Vulkan { api: "vkQueueSubmit2", result: ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, item: None });
+            }
+            _ => {}
         }
         if self.fail_submit.load(Ordering::SeqCst) {
             return Err(BackendError::Failed("vkQueueSubmit2"));
@@ -249,6 +264,70 @@ fn submit_label_is_written_only_after_the_queue_timeline_passes() {
     let s = r.stats(g);
     assert_eq!((s.label_writes, s.eop, s.label_before_complete, s.batches, s.empty_batches, s.vk_submits), (1, 1, 0, 1, 1, 1));
     assert_eq!(r.spine.complete_through(g), Ok(1));
+}
+
+/// Stream words are already in memory and only booked: the issuing reader may retire them once the timeline passes,
+/// never before. A CPU-written label or an interrupt in the prefix still waits for the completion pass.
+#[test]
+fn submit_pair_source_retires_book_only_words_and_leaves_cpu_effects() {
+    let r = Rig::new();
+    let g = r.gfx();
+    let words = || Effect::Words { words: vec![(A, 5)], label: None, gpu: true, note: false };
+    let v = r.spine.release(g, vec![words()]).unwrap();
+    r.spine.end_submission(g, 1, true).unwrap();
+    assert_eq!(r.spine.finish_pair_source(g, v), Ok((false, "pending_after_wait")), "the timeline has not passed the batch");
+    assert_eq!(r.spine.done_value(g), 0);
+    r.fake.complete(g, v);
+    assert_eq!(r.spine.finish_pair_source(g, v), Ok((true, "retired")));
+    assert_eq!(r.spine.done_value(g), v);
+    assert!(r.spine.hist.lock().contains_key(&A), "the words are booked");
+    assert_eq!(r.host.get(A), 0, "book-only words write nothing");
+
+    let w = r.spine.release(g, vec![label(B, 9)]).unwrap();
+    r.spine.end_submission(g, 2, true).unwrap();
+    r.fake.complete(g, w);
+    assert_eq!(r.spine.finish_pair_source(g, w), Ok((false, "effects")));
+    assert_eq!(r.spine.poll_pair_source(g, w), Ok(false));
+    assert_eq!(r.host.get(B), 0, "the reader never writes a label");
+    r.step();
+    assert_eq!(r.host.get(B), 9);
+    assert_eq!(r.spine.finish_pair_source(g, w), Ok((true, "retired")));
+
+    let e = r.spine.release(g, vec![words(), Effect::Eop { ctx: 2 }]).unwrap();
+    r.spine.end_submission(g, 3, true).unwrap();
+    r.fake.complete(g, e);
+    assert_eq!(r.spine.finish_pair_source(g, e), Ok((false, "effects")), "an interrupt beside the words is a callback");
+    assert_eq!(r.host.eops.load(Ordering::Relaxed), 0);
+    r.step();
+    assert_eq!(r.host.eops.load(Ordering::Relaxed), 1);
+    assert_eq!(r.spine.done_value(g), e);
+}
+
+/// The waiting reader holds no queue lock, writes no word and only returns success after the
+/// ordinary completion pass has made both the label and the timeline visible.
+#[test]
+fn submitted_pair_observes_normal_publication_before_binding() {
+    let r = Rig::new();
+    let g = r.gfx();
+    let target = r.spine.release(g, vec![label(A, 71), Effect::Eop { ctx: 2 }]).unwrap();
+    r.spine.end_submission(g, 1, true).unwrap();
+    r.fake.complete(g, target);
+    // Inject a longer scheduling budget to avoid depending on the scheduler's 2 ms timing.
+    let baseline = r.spine.wait_n[SITE_DONE].load(Ordering::Relaxed);
+    let spine = r.spine.clone();
+    let reader = std::thread::spawn(move || spine.finish_pair_with_budget(g, target, Duration::from_secs(2)));
+    while r.spine.wait_n[SITE_DONE].load(Ordering::Relaxed) == baseline && !reader.is_finished() {
+        std::thread::yield_now();
+    }
+    assert_eq!(r.host.get(A), 0);
+    assert_eq!(r.host.eops.load(Ordering::Relaxed), 0);
+    assert!(r.spine.done_value(g) < target);
+    r.step();
+    assert_eq!(reader.join().unwrap(), Ok((true, "retired_by_worker")));
+    assert_eq!(r.host.get(A), 71);
+    assert_eq!(r.host.eops.load(Ordering::Relaxed), 1);
+    assert_eq!(r.spine.finish_pair_source(g, target), Ok((true, "retired")));
+    assert_eq!(r.host.eops.load(Ordering::Relaxed), 1);
 }
 
 /// A stamp booked with no device book (`gamestamp`): its batch completes and the word is not written with a made-up value.
@@ -956,6 +1035,32 @@ fn submit_two_readers_waiting_on_words_only_each_other_wrote_end_as_wait_cycle()
 }
 
 #[test]
+fn submit_cycle_checks_wide_pending_words_and_live_memory() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(CS0));
+    r.spine.write_words(g, vec![(X, 1)], Some((X, 1, false))).unwrap();
+    r.spine.write_words(c, vec![(Y, 1)], Some((Y, 1, false))).unwrap();
+    let wide = WaitReq { wide: true, mask: u64::MAX, ..eq_req(Y, 5) };
+    r.spine.q(g).waiting = Some(wide);
+    r.spine.q(c).waiting = Some(eq_req(X, 5));
+    assert!(r.spine.wait_cycle(g).is_some());
+
+    // Overlap with just the upper half releases this edge while the batch is pending.
+    r.spine.release(c, vec![label(Y + 4, 7)]).unwrap();
+    let pending = r.spine.pending_for(&wide);
+    assert_eq!(pending.mask, 1 << c);
+    assert!(pending.matching.is_none());
+    assert!(r.spine.wait_cycle(g).is_none());
+    r.spine.end_submission(c, 1, true).unwrap();
+    r.finish_all();
+    assert!(r.spine.wait_cycle(g).is_some());
+
+    // A comparison that has met can release its reader even before its thread wakes.
+    r.host.wr32(X, 5);
+    assert!(r.spine.wait_cycle(g).is_none());
+}
+
+#[test]
 fn submit_wait_sets_and_clears_the_waiting_flag() {
     let r = Rig::new();
     let g = r.gfx();
@@ -1020,6 +1125,34 @@ fn submit_a_native_write_newer_than_the_refused_note_is_met() {
 }
 
 #[test]
+fn submit_immediate_label_proves_its_value_after_an_older_refusal() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(CS0));
+    let book = with_book(&r);
+    book.note(A, A + 8, r.spine.next_rseq(), c);
+    r.spine.write_words(g, vec![(A, 2), (A + 4, 3)], Some((A, 0x3_0000_0002, true))).unwrap();
+    let wide = WaitReq { wide: true, reference: 0x3_0000_0002, mask: u64::MAX, ..eq_req(A, 2) };
+    assert_eq!(r.spine.wait_mem(c, wide, None), WaitEnd::Met { polled: false });
+    assert_eq!(r.spine.wait_mem(c, eq_req(A + 4, 3), None), WaitEnd::Met { polled: false });
+}
+
+#[test]
+fn submit_history_cannot_prove_a_word_if_a_newer_writer_was_refused() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(CS0));
+    let book = with_book(&r);
+    r.spine.release(g, vec![label(A, 2)]).unwrap();
+    r.spine.end_submission(g, 1, true).unwrap();
+    r.finish_all();
+    let req = eq_req(A, 2);
+    assert_eq!(r.spine.wait_mem(c, req, None), WaitEnd::Ordered);
+    book.note(A, A + 4, r.spine.next_rseq(), g);
+    assert_eq!(r.spine.wait_mem(c, req, None), WaitEnd::Timeout(name::WAIT_WORD_UNPROVEN));
+    assert_eq!(r.spine.met_after_read(c, &req, 2, true, false), WaitEnd::Timeout(name::WAIT_WORD_UNPROVEN));
+    assert_eq!(r.stats(c).t_word_unproven, 2);
+}
+
+#[test]
 fn submit_a_word_that_meets_but_has_a_newer_refused_note_is_unproven_and_the_queue_goes_on_ordered() {
     let r = Rig::new();
     let (g, c) = (r.gfx(), r.cs(CS0));
@@ -1071,9 +1204,10 @@ fn submit_resolve_decides_by_who_can_still_write_the_word_never_by_age() {
     let newer = waits::newer(&book, 5);
     assert_eq!(waits::resolve(Facts { newer, ..none }), Resolve::Fail(name::WAIT_WRITER_REFUSED));
     assert_eq!(waits::resolve(Facts { newer: Newer { refused: None, ..newer }, ..none }), Resolve::Fail(name::WAIT_WRITER_UNKNOWN));
-    // A pending native write is waited for before any book fact decides; a cycle ends the wait before both.
+    // A pending native write is waited for even when the wait graph was built from an earlier snapshot.
     assert_eq!(waits::resolve(Facts { pending: true, newer, cycle: false }), Resolve::WaitPending);
-    assert_eq!(waits::resolve(Facts { pending: true, newer, cycle: true }), Resolve::Fail(name::WAIT_CYCLE));
+    assert_eq!(waits::resolve(Facts { pending: true, newer, cycle: true }), Resolve::WaitPending);
+    assert_eq!(waits::resolve(Facts { pending: false, newer: Newer::default(), cycle: true }), Resolve::Fail(name::WAIT_CYCLE));
 }
 
 #[test]
@@ -1099,22 +1233,26 @@ fn submit_stuck_waiters_are_a_cycle_only_when_every_writer_is_stuck_too() {
     // 0 waits for 1's word, 1 waits for 0's.
     e[0] = Some(0b10);
     e[1] = Some(0b01);
-    assert_eq!(waits::stuck(&e), 0b11);
+    assert_eq!(waits::cycle_members(&e), 0b11);
     // A third reader that is not waiting could still write for 0: no cycle.
     e[0] = Some(0b110);
-    assert_eq!(waits::stuck(&e), 0);
+    assert_eq!(waits::cycle_members(&e), 0);
     // ... unless that reader is stuck as well, on the first two.
     e[2] = Some(0b011);
-    assert_eq!(waits::stuck(&e), 0b111);
+    assert_eq!(waits::cycle_members(&e), 0b111);
+    // 2 still depends on 0, but nothing depends on 2. Only 0 and 1 belong to the cycle.
+    e[0] = Some(0b010);
+    e[2] = Some(0b001);
+    assert_eq!(waits::cycle_members(&e), 0b011);
     // A reader waiting only on its own past writes is not a cycle.
     let mut s: [Option<u8>; MAX_QUEUES] = [None; MAX_QUEUES];
     s[0] = Some(0b01);
-    assert_eq!(waits::stuck(&s), 0);
+    assert_eq!(waits::cycle_members(&s), 0);
     // A chain that ends at a reader with no waiting writer is not stuck.
     let mut ch: [Option<u8>; MAX_QUEUES] = [None; MAX_QUEUES];
     ch[0] = Some(0b10);
     ch[1] = Some(0b100);
-    assert_eq!(waits::stuck(&ch), 0);
+    assert_eq!(waits::cycle_members(&ch), 0);
 }
 
 #[test]
@@ -1864,6 +2002,68 @@ fn submit_device_lost_reports_to_hostlife() {
 }
 
 #[test]
+fn submit_rejected_prefix_reports_api_slot_and_prior_progress() {
+    let cases = [
+        ("end_cmd", "vkEndCommandBuffer", Some(4), "ERROR_DEVICE_LOST", name::STOP_DEVICE_LOST),
+        ("submit", "vkQueueSubmit2", None, "ERROR_DEVICE_LOST", name::STOP_DEVICE_LOST),
+        ("submit_refused", "vkQueueSubmit2", None, "ERROR_OUT_OF_DEVICE_MEMORY", name::STOP_SUBMIT_FAILED),
+    ];
+    for (injected, api, item, result, stop) in cases {
+        let r = Rig::new();
+        let slot = r.cs(CS0);
+        r.spine.release(slot, vec![label(A, 1)]).unwrap();
+        r.spine.flush(slot).unwrap();
+        r.fake.complete(slot, 1);
+        r.step();
+        r.spine.release(slot, vec![label(A, 2)]).unwrap();
+        r.spine.flush(slot).unwrap();
+        r.step();
+        assert_eq!((r.spine.submitted_through(slot), r.spine.done_value(slot)), (2, 1));
+        assert!(r.spine.failure_line.get().is_none());
+        assert_eq!(r.host.get(A), 1);
+        for value in 3..=4 {
+            r.spine.open_cmd(slot).unwrap();
+            assert_eq!(r.spine.release(slot, vec![label(B, value)]), Ok(value));
+        }
+
+        *r.fake.lose_at.lock() = injected;
+        assert_eq!(r.spine.flush(slot), Err(Stop(stop)));
+        assert_eq!(r.spine.fatal(), Some(stop));
+        assert_eq!((r.spine.submitted_through(slot), r.spine.done_value(slot)), (2, 1));
+        assert_eq!(r.fake.submitted(), vec![(slot, vec![1]), (slot, vec![2])]);
+        assert_eq!(r.host.get(B), 0);
+        assert_eq!(r.spine.q(slot).closed.iter().map(|b| b.value).collect::<Vec<_>>(), [3, 4]);
+
+        let line = r.spine.failure_line.get().unwrap();
+        assert!(line.starts_with(&format!("native_frame submit: {api}:")), "{line}");
+        let prefix = format!("slot={slot} timeline=game first_attempted=3 last_attempted=4 prior_accepted=2 prior_done=1");
+        assert!(line.contains(&prefix), "{line}");
+        assert!(line.contains(&format!("result={result}")), "{line}");
+        if let Some(item) = item {
+            assert!(line.contains(&format!(" item={item}")), "{line}");
+        } else {
+            assert!(!line.contains(" item="), "{line}");
+        }
+        assert!(line.ends_with(&format!("NFRAME STOP name={stop}")), "{line}");
+        assert_eq!(r.spine.flush(slot), Err(Stop(stop)));
+    }
+}
+
+#[test]
+fn submit_allocate_and_begin_refusals_name_the_current_batch() {
+    for (injected, api) in [("alloc_cmd", "vkAllocateCommandBuffers"), ("begin_cmd", "vkBeginCommandBuffer")] {
+        let r = Rig::new();
+        let slot = r.gfx();
+        *r.fake.lose_at.lock() = injected;
+        assert_eq!(r.spine.open_cmd(slot), Err(Stop(name::STOP_DEVICE_LOST)));
+        let line = r.spine.failure_line.get().unwrap();
+        assert!(line.starts_with(&format!("native_frame submit: {api}:")), "{line}");
+        assert!(line.contains("slot=0 timeline=game first_attempted=1 last_attempted=1 prior_accepted=0 prior_done=0 item=1"), "{line}");
+        assert!(r.fake.submitted().is_empty());
+    }
+}
+
+#[test]
 fn submit_device_lost_at_the_submit_call_reaches_hostlife() {
     // vkQueueSubmit2 returns DEVICE_LOST (submit/device.rs `map`): the spine's fail path reports it to hostlife and the session stops by name.
     let before = crate::gpu::native_frame::hostlife::test_reports();
@@ -1916,6 +2116,9 @@ fn submit_working_device_never_reports_to_hostlife() {
     r.spine.end_submission(g, 1, true).unwrap();
     r.finish_all();
     assert_eq!(r.spine.fatal(), None);
+    assert!(r.spine.failure_line.get().is_none());
+    assert_eq!((r.spine.submitted_through(g), r.spine.done_value(g)), (1, 1));
+    assert_eq!(r.host.get(A), 1);
 }
 
 /// The live engine's batch-begin hook runs once for every command buffer a batch gets, whoever opens it (the recorder's first command, or a

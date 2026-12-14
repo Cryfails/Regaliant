@@ -121,6 +121,19 @@ struct Control {
     alpha: Equation,
 }
 
+impl Control {
+    /// The slot's CB_BLENDn_CONTROL fields (Mesa register database, gfx10): COLOR_SRCBLEND 4:0, COLOR_COMB_FCN 7:5,
+    /// COLOR_DESTBLEND 12:8, ALPHA_SRCBLEND 20:16, ALPHA_COMB_FCN 23:21, ALPHA_DESTBLEND 28:24, SEPARATE_ALPHA_BLEND 29 and
+    /// ENABLE 30. The title's selectors are already in these field encodings (`Equation::new` takes the combine function at
+    /// bits 7:5), so each field holds its selector unchanged and the word decodes back to exactly this control. The alpha
+    /// fields always hold the alpha selectors; SEPARATE is set only where they differ from the colour ones, and either value
+    /// decodes to the same equation where they agree. DISABLE_ROP3 (bit 31) has no title source and is not carried.
+    fn word(self) -> u32 {
+        let fields = |e: Equation| u32::from(e.src) | (u32::from(e.op) << 5) | (u32::from(e.dst) << 8);
+        fields(self.rgb) | (fields(self.alpha) << 16) | (u32::from(self.alpha != self.rgb) << 29) | (u32::from(self.enabled) << 30)
+    }
+}
+
 type SlotControl = Result<Control, Gap>;
 
 fn control(rgb: [u32; 3], alpha: [u32; 3], force_enable: bool) -> SlotControl {
@@ -725,8 +738,14 @@ const fn field(name: &'static str, slot: Option<u8>, lower: LowerLeaf, next_rva:
     Field { name, source: Source::Title, slot, face: None, lower, next_rva, resolve: None }
 }
 
-const fn fields() -> [Field; 64] {
-    let mut fields = [field("blend.record", None, LowerLeaf::Missing("blend_record_receipt_missing"), 0x9113a0); 64];
+/// Each slot's whole control word, slotless so a walk-level reader can name it (`Control::word`).
+pub(super) const CONTROLS: [&str; 8] = [
+    "blend.control.0", "blend.control.1", "blend.control.2", "blend.control.3",
+    "blend.control.4", "blend.control.5", "blend.control.6", "blend.control.7",
+];
+
+const fn fields() -> [Field; 72] {
+    let mut fields = [field("blend.record", None, LowerLeaf::Missing("blend_record_receipt_missing"), 0x9113a0); 72];
     fields[1] = field("write.masks", None, LowerLeaf::WriteMasks, 0x9113a0);
     let mut slot = 0;
     while slot < 8 {
@@ -746,6 +765,11 @@ const fn fields() -> [Field; 64] {
     fields[61] = field("blend.constant.a", None, LowerLeaf::Missing("blend_constants_receipt_missing"), 0x9113a0);
     fields[62] = field("blend.logic.enable", None, LowerLeaf::Missing("logic_op_receipt_missing"), 0x9113a0);
     fields[63] = field("blend.logic.op", None, LowerLeaf::Missing("logic_op_receipt_missing"), 0x9113a0);
+    let mut slot = 0;
+    while slot < 8 {
+        fields[64 + slot] = field(CONTROLS[slot], None, LowerLeaf::Missing("blend_control_witness_leaf_missing"), 0x9113a0);
+        slot += 1;
+    }
     fields
 }
 
@@ -764,6 +788,10 @@ fn project_state(field: &Field, state: Option<&State>) -> FieldState<Value> {
         field.next_rva
     };
     let Some(slot) = field.slot else {
+        if let Some(slot) = CONTROLS.iter().position(|name| *name == field.name) {
+            return state.slots[slot].map_or_else(|gap| FieldState::Unreadable(gap.trace(next_rva)),
+                |control| FieldState::Read(Value::U32(control.word())));
+        }
         return match field.name {
             "write.masks" => state.mask.map_or_else(
                 || FieldState::Unreadable(Gap::SetterMask.trace(next_rva)), |mask| FieldState::Read(Value::U32(mask)),
@@ -912,6 +940,34 @@ mod tests {
                 FieldState::Unreadable(Gap::MissingTail.trace(FIVE_SET as u32)));
         }
         assert_eq!(project_state(leaf("blend.enable", Some(4)), Some(&state)), FieldState::Read(Value::Bool(false)));
+    }
+
+    #[test]
+    fn slot_control_word_decodes_to_the_slots_own_equation_and_keeps_its_gap() {
+        use ash::vk::{BlendFactor as B, BlendOp as O};
+        let mut state = State::default();
+        let five = multi(&[[0, 1, 0, 0x80, 4, 5], [0x20, 4, 5, 0x20, 4, 5]], 0xff);
+        state.apply(true, Ok(five), Some(0xff), selected(true));
+        let word = |slot: usize| match project_state(leaf(CONTROLS[slot], None), Some(&state)) {
+            FieldState::Read(Value::U32(word)) => word,
+            other => panic!("slot {slot}: {other:?}"),
+        };
+        // Separate alpha: its own fields, SEPARATE and ENABLE set (the alpha equation makes the slot blend).
+        assert_eq!(word(0), 0x6584_0001);
+        let e = tables::blend_equation(word(0)).unwrap();
+        assert_eq!((e.src_color, e.color_op, e.dst_color), (B::ONE, O::ADD, B::ZERO));
+        assert_eq!((e.src_alpha, e.alpha_op, e.dst_alpha), (B::SRC_ALPHA, O::REVERSE_SUBTRACT, B::ONE_MINUS_SRC_ALPHA));
+        // Shared alpha: SEPARATE clear, the same equation either way.
+        assert_eq!(word(1) & (1 << 29), 0);
+        let e = tables::blend_equation(word(1)).unwrap();
+        assert_eq!(tables::blend_equation(word(1) | (1 << 29)).unwrap(), e);
+        assert_eq!((e.src_color, e.color_op, e.dst_color), (B::SRC_ALPHA, O::SUBTRACT, B::ONE_MINUS_SRC_ALPHA));
+        assert_eq!((word(1) >> 30) & 1, 1);
+        // The title repeats its last row through slot 4; slots 5 to 7 have no writer and keep the gap.
+        assert_eq!(word(4), word(1));
+        assert_eq!(project_state(leaf(CONTROLS[5], None), Some(&state)),
+            FieldState::Unreadable(Gap::MissingTail.trace(FIVE_SET as u32)));
+        assert_eq!(project_state(leaf(CONTROLS[0], None), None), FieldState::Unseen);
     }
 
     #[test]

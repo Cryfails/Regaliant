@@ -33,7 +33,7 @@ use super::trace;
 use crate::gpu::native_pass::direct::capture as a7_capture;
 use crate::gpu::native_pass::direct::store::compute::{ComputeCapture, ComputeRegs, ComputeShape, resource_specs};
 use crate::gpu::native_pass::direct::store::lax::{self, forms as lax_forms};
-use crate::gpu::native_pass::direct::store::fromsave::{Made, SavedCompute, SavedInput, Stage};
+use crate::gpu::native_pass::direct::store::fromsave::{HeaderlessProof, Made, SavedCompute, SavedInput, Stage};
 use crate::hle::libs::agc_cmd::op;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -236,7 +236,13 @@ impl State {
         let vs_stage = Stage { prepared: vs, header: eh };
         let ps_stage = ps.map(|prepared| Stage { prepared, header: ph });
         let ctx = |index: u32| c.regs.ctx.get(index as usize).copied().unwrap_or(0);
-        self.input.add(c.at, prim, vs_stage, ps_stage, &ctx, slot).map_err(str::to_string)
+        // A stage with no shader object is recorded with what this draw's registers prove of its exports, as the live key records it.
+        let proof = HeaderlessProof::of(c.regs, &vs_stage, ps_stage.is_some());
+        // A placed object's header is its record from the executable's file (`Book::place`), the record the live key and the whole-game
+        // set read; an object beside the code is read from the frame's memory.
+        let stages = &self.stages;
+        let records = |h: u64, program_lo: u32| stages.placed_record(h, program_lo).or_else(|| a7_capture::saved_header(h, program_lo));
+        self.input.add_proven_with(c.at, prim, vs_stage, ps_stage, &ctx, slot, proof, &records).map_err(str::to_string)
     }
 
     fn on_draw(&mut self, queue: &str, index: u64, c: &CommandCtx) {
@@ -254,12 +260,23 @@ impl State {
                 return Err("no_vertex_stage".into());
             }
             let eh = self.header(es);
-            es_header = eh.map(|(h, _)| h);
             // A shader object of another stage kind next to the code would be a different program.
             if eh.is_some_and(|(_, kind)| kind != 2) {
+                es_header = eh.map(|(h, _)| h);
                 return Err("es_header_kind".into());
             }
-            if indirect {
+            // No object beside the code (the executable's built-in programs): the object the game's own data places for that code, in the one
+            // form the whole-game set builds it in, as the live key takes it (`NativeStages::placed_vertex_object`). A placement that does
+            // not hold for this code is the draw's refusal by name, never the headerless record.
+            let placed_es = match eh {
+                None => self.stages.placed_vertex_object(&STAGE_MEM, es).map_err(|why| format!("placed_es: {why}"))?,
+                Some(_) => None,
+            };
+            let eh = eh.or(placed_es.map(|(h, _)| h));
+            es_header = eh.map(|(h, _)| h);
+            if let Some((_, form)) = placed_es {
+                slot = form;
+            } else if indirect {
                 slot = indirect_slot(es, eh.map(|(h, _)| h))?;
             } else {
                 // The one form: a direct draw's vertex stage is the base-instance form too, with the slot its header names (the
@@ -280,6 +297,11 @@ impl State {
                 if ph.is_some_and(|(_, kind)| kind != 1) {
                     return Err("ps_header_kind".into());
                 }
+                let ph = match ph {
+                    None => self.stages.placed_pixel_object(&STAGE_MEM, ps).map_err(|why| format!("placed_ps: {why}"))?,
+                    found => found,
+                };
+                ps_header = ph.map(|(h, _)| h);
                 (self.stages.pixel_stage(&clean.0, &STAGE_MEM).map_err(|e| format!("stage_ps: {}", self.named(e)))?, ph)
             };
             // A draw that writes nothing the native frame holds (HTILE decompress, resummarize) gets no record, as the
@@ -295,6 +317,10 @@ impl State {
             // form when the header names a slot; an indirect draw always has the plain one. A form the capture cannot make is
             // named in the variant rows, never guessed.
             let other = (|| -> Result<(), String> {
+                // A placed object that names no slot has the plain form only (its header is not beside the code to be read again).
+                if placed_es.is_some() && slot.is_none() {
+                    return Ok(());
+                }
                 let other_slot = if slot.is_some() { None } else { indirect_slot(es, eh.map(|(h, _)| h))? };
                 if slot.is_none() && other_slot.is_none() {
                     return Ok(());
@@ -509,6 +535,9 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path, lax
     for p in &problems {
         let _ = writeln!(text, "map_problem {p}");
     }
+    // The executable's placed objects the headerless stages were recorded with: none, by name, when this process has no game image.
+    let (placed, unread) = state.stages.placed_objects_state();
+    let _ = writeln!(text, "placed_objects {placed} unread {}", unread.unwrap_or("-"));
     let mut pairs: BTreeMap<u64, (Made, Vec<u64>, u64, u64)> = BTreeMap::new();
     for r in &state.rows {
         let hdr = |h: Option<u64>| h.map_or("none".to_string(), |h| format!("{h:#x}"));

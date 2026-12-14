@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 
 use super::super::game::TraceId;
+use super::super::span::writer::{self, Seen, Site, Witness, judge, note_order, note_refused};
 use super::super::span::{self, Mailbox};
 use super::{GroupStates, pool::{DemandZero, Handle, Pool}, sites};
 use crate::mem::{MAP_GEN, copy_checked_walk};
@@ -222,6 +223,8 @@ impl Lifetime {
 
 struct Encoder<T> {
     seen: Observation,
+    // The OS thread of the last accepted observation: the proof that a later producer followed it in program order.
+    thread: u64,
     loss_serial: u32,
     mark_index: usize,
     mark_at_begin: u64,
@@ -451,7 +454,7 @@ impl<T: Clone + Default> Book<T> {
         let generation = self.sequence.fetch_add(1, Relaxed);
         let unset = if started { NO_SETTER } else { UNKNOWN_SINCE_ENABLE };
         Ok(Encoder {
-            seen: now, loss_serial: self.unknown_loss(now.epoch), mark_index,
+            seen: now, thread: 0, loss_serial: self.unknown_loss(now.epoch), mark_index,
             mark_at_begin: if started { mark } else { 0 }, invalid: None,
             state: Snapshot { generation, sequence: generation, unset, data: T::default() },
         })
@@ -499,8 +502,18 @@ impl<T: Clone + Default> Book<T> {
         }).ok_or_else(|| Loss::Busy.into())
     }
 
+    /// An observation that names its producer only. With no thread and no retirement to show, a producer change is
+    /// the unordered case it always was.
     fn observe<R>(
         &self, now: Observation, mapping_valid: impl FnOnce(u64) -> bool,
+        f: impl FnOnce(&mut Snapshot<T>) -> Result<R, Loss>,
+    ) -> Result<R, Failure> {
+        let witness = Witness { thread: 0, site: Site::Reader, retired: &|_| false };
+        self.observe_on(now, &witness, mapping_valid, f)
+    }
+
+    fn observe_on<R>(
+        &self, now: Observation, witness: &Witness<'_>, mapping_valid: impl FnOnce(u64) -> bool,
         f: impl FnOnce(&mut Snapshot<T>) -> Result<R, Loss>,
     ) -> Result<R, Failure> {
         if now.encoder == 0 {
@@ -530,11 +543,25 @@ impl<T: Clone + Default> Book<T> {
                 Err(Loss::Mapping.into())
             } else if now.cb == 0 || (entry.seen.cb != 0 && entry.seen.cb != now.cb) {
                 Err(Loss::Encoder.into())
-            } else if now.producer == 0 || (entry.seen.producer != 0 && entry.seen.producer != now.producer) {
-                Err(Loss::Writer.into())
             } else {
-                entry.seen = now;
-                f(&mut entry.state).map_err(Failure::from)
+                // The same producer, or a change of producer the port can show was ordered. The generation then
+                // names the newer producer, so the older one coming back is a change again and is judged again.
+                let prior = Seen { producer: entry.seen.producer, thread: entry.thread };
+                let here = Seen { producer: now.producer, thread: witness.thread };
+                match judge(prior, here, witness.retired) {
+                    Ok(order) => {
+                        note_order(now.epoch, order);
+                        entry.seen = now;
+                        entry.thread = witness.thread;
+                        f(&mut entry.state).map_err(Failure::from)
+                    }
+                    Err(why) => {
+                        note_refused(
+                            now.epoch, witness.site, now.encoder, prior, here, why, (witness.retired)(prior.producer),
+                        );
+                        Err(Loss::Writer.into())
+                    }
+                }
             };
             if let Err(failure) = result {
                 entry.invalid = Some(failure.why);
@@ -548,7 +575,15 @@ impl<T: Clone + Default> Book<T> {
         &self, now: Observation, mapping_valid: impl FnOnce(u64) -> bool,
         event: impl FnOnce(&mut T, u64) -> Result<bool, Loss>,
     ) -> Result<(), Failure> {
-        self.observe(now, mapping_valid, |snapshot| {
+        let witness = Witness { thread: 0, site: Site::Setter, retired: &|_| false };
+        self.apply_on(now, &witness, mapping_valid, event)
+    }
+
+    fn apply_on(
+        &self, now: Observation, witness: &Witness<'_>, mapping_valid: impl FnOnce(u64) -> bool,
+        event: impl FnOnce(&mut T, u64) -> Result<bool, Loss>,
+    ) -> Result<(), Failure> {
+        self.observe_on(now, witness, mapping_valid, |snapshot| {
             let sequence = self.sequence.fetch_add(1, Relaxed);
             let changed = event(&mut snapshot.data, sequence)?;
             if changed { UPDATES.fetch_add(1, Relaxed); } else { NOOPS.fetch_add(1, Relaxed); }
@@ -670,7 +705,8 @@ pub(super) fn apply<S: super::types::GroupState>(
     let cb = read_cb(encoder, mapping).unwrap_or_default();
     let producer = span::producer().unwrap_or_default();
     let now = Observation { epoch, encoder, cb, mapping, producer };
-    book.apply(now, |old| span::reader_mapping_unchanged(old, mapping, encoder, cb), |states, sequence| {
+    let witness = Witness { thread: writer::thread(), site: Site::Setter, retired: &writer::retired };
+    book.apply_on(now, &witness, |old| span::reader_mapping_unchanged(old, mapping, encoder, cb), |states, sequence| {
         let versions = S::versions_mut(states);
         let mut value = S::read(versions).unwrap_or_default();
         event(&mut value, sequence);
@@ -686,7 +722,8 @@ pub(super) fn snapshot(
     if sites::epoch() != epoch || MAP_GEN.load(Acquire) != mapping {
         return Err(Loss::Generation.into());
     }
-    book.observe(now, |old| span::reader_mapping_unchanged(old, mapping, encoder, cb),
+    let witness = Witness { thread: writer::thread(), site: Site::Reader, retired: &writer::retired };
+    book.observe_on(now, &witness, |old| span::reader_mapping_unchanged(old, mapping, encoder, cb),
         |snapshot| Ok(snapshot.clone()))
 }
 
@@ -966,6 +1003,15 @@ mod lifetime_tests {
     }
 
     #[test]
+    fn a_book_call_without_a_witness_judges_a_producer_change_as_it_always_did() {
+        let book = Book::<()>::new();
+        capture(&book, FIRST).unwrap();
+        let other = Observation { producer: 8, ..FIRST };
+        assert_eq!(capture(&book, other).unwrap_err().why, Loss::Writer);
+        assert_eq!(capture(&book, FIRST).unwrap_err().why, Loss::Writer);
+    }
+
+    #[test]
     fn known_loss_leaves_the_other_encoders_readable() {
         let book = Book::new();
         let peers = peers();
@@ -978,5 +1024,105 @@ mod lifetime_tests {
             assert!(!failure.first);
             assert_eq!(capture(&book, peers[1]).unwrap(), other);
         }
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    const A: Observation = Observation { epoch: 41, encoder: 0x10, cb: 0x20, mapping: 3, producer: 4 };
+    const B: Observation = Observation { producer: 8, ..A };
+    fn nobody_retired(_: u64) -> bool { false }
+    const NOT_RETIRED: &dyn Fn(u64) -> bool = &nobody_retired;
+
+    fn set(book: &Book<u32>, at: Observation, thread: u64, retired: &dyn Fn(u64) -> bool, value: u32) -> Result<(), Loss> {
+        let witness = Witness { thread, site: Site::Setter, retired };
+        book.apply_on(at, &witness, |_| true, |data, _| { *data = value; Ok(true) }).map_err(|failure| failure.why)
+    }
+
+    fn read(book: &Book<u32>, at: Observation, thread: u64, retired: &dyn Fn(u64) -> bool) -> Result<u32, Loss> {
+        let witness = Witness { thread, site: Site::Reader, retired };
+        book.observe_on(at, &witness, |_| true, |snapshot| Ok(*snapshot.values())).map_err(|failure| failure.why)
+    }
+
+    #[test]
+    fn a_producer_that_follows_on_the_same_thread_inherits_the_state_and_the_old_one_may_return_there() {
+        let book = Book::<u32>::new();
+        set(&book, A, 10, NOT_RETIRED, 3).unwrap();
+        // Positive: the next producer on that thread sees what the first one set, and may set on top of it.
+        assert_eq!(read(&book, B, 10, NOT_RETIRED), Ok(3));
+        set(&book, B, 10, NOT_RETIRED, 5).unwrap();
+        assert_eq!(read(&book, B, 10, NOT_RETIRED), Ok(5));
+        // Same thread again: the first producer's return is ordered too, and it sees the newer value.
+        assert_eq!(read(&book, A, 10, NOT_RETIRED), Ok(5));
+    }
+
+    #[test]
+    fn a_producer_on_another_thread_stays_refused_and_the_generation_stays_lost() {
+        let book = Book::<u32>::new();
+        set(&book, A, 10, NOT_RETIRED, 3).unwrap();
+        assert_eq!(read(&book, B, 11, NOT_RETIRED), Err(Loss::Writer));
+        // Sticky, as before: neither producer repairs it, on any thread, until a new generation begins.
+        assert_eq!(read(&book, A, 10, NOT_RETIRED), Err(Loss::Writer));
+        assert_eq!(read(&book, B, 10, NOT_RETIRED), Err(Loss::Writer));
+        book.begin_generation(A).unwrap();
+        assert_eq!(read(&book, B, 11, NOT_RETIRED), Ok(0));
+    }
+
+    #[test]
+    fn a_return_from_another_thread_after_a_handoff_is_refused() {
+        let book = Book::<u32>::new();
+        set(&book, A, 10, NOT_RETIRED, 3).unwrap();
+        assert_eq!(read(&book, B, 10, NOT_RETIRED), Ok(3));
+        // The first producer resumed elsewhere: the generation names the second one now and nothing orders them.
+        assert_eq!(set(&book, A, 12, NOT_RETIRED, 7), Err(Loss::Writer));
+        assert_eq!(read(&book, B, 10, NOT_RETIRED), Err(Loss::Writer));
+    }
+
+    #[test]
+    fn a_retired_predecessor_proves_a_handoff_across_threads_and_only_that_one() {
+        let book = Book::<u32>::new();
+        set(&book, A, 10, NOT_RETIRED, 3).unwrap();
+        // Another producer's retirement says nothing about this encoder's.
+        assert_eq!(read(&book, B, 11, &|who| who == 5 || who == 8), Err(Loss::Writer));
+
+        let book = Book::<u32>::new();
+        set(&book, A, 10, NOT_RETIRED, 3).unwrap();
+        assert_eq!(read(&book, B, 11, &|who| who == A.producer), Ok(3));
+        // The retired producer cannot come back: the generation names the later one, which is not retired and is
+        // on another thread.
+        assert_eq!(set(&book, A, 10, &|who| who == A.producer, 9), Err(Loss::Writer));
+    }
+
+    #[test]
+    fn an_unknown_thread_or_no_producer_is_never_ordered() {
+        let book = Book::<u32>::new();
+        set(&book, A, 0, NOT_RETIRED, 3).unwrap();
+        // Two unknown threads are not one thread.
+        assert_eq!(read(&book, B, 0, NOT_RETIRED), Err(Loss::Writer));
+
+        let book = Book::<u32>::new();
+        set(&book, A, 10, NOT_RETIRED, 3).unwrap();
+        // No producer is refused even on the proved thread and with every producer retired.
+        let nobody = Observation { producer: 0, ..A };
+        assert_eq!(read(&book, nobody, 10, &|_| true), Err(Loss::Writer));
+        assert_eq!(read(&book, A, 10, &|_| true), Err(Loss::Writer));
+    }
+
+    #[test]
+    fn a_handoff_still_needs_the_same_command_buffer_and_unmoved_bytes() {
+        let book = Book::<u32>::new();
+        set(&book, A, 10, NOT_RETIRED, 3).unwrap();
+        // Another command buffer or none: the encoder check comes first, as for a single producer.
+        let other_cb = Observation { cb: 0x28, ..B };
+        assert_eq!(read(&book, other_cb, 10, NOT_RETIRED), Err(Loss::Encoder));
+
+        let book = Book::<u32>::new();
+        set(&book, A, 10, NOT_RETIRED, 3).unwrap();
+        // The encoder and command buffer bytes the state was read from must be unmoved for the later producer too.
+        let witness = Witness { thread: 10, site: Site::Reader, retired: NOT_RETIRED };
+        let moved = book.observe_on(B, &witness, |_| false, |snapshot| Ok(*snapshot.values()));
+        assert_eq!(moved.unwrap_err().why, Loss::Mapping);
     }
 }

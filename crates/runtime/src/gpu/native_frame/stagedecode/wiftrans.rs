@@ -489,7 +489,7 @@ fn pixel_registers(regs: &Regs, barycentric: bool, at: At, scope: &mut Scope) {
         visit_source(scope, at, sites::PS_EXPORT_EXIT, 0, Outcome::StageSpecDomain { passes, fails }, None,
             "spi_col_format_word_partition");
     }
-    let count = surveyed_context(regs, SPI_PS_IN_CONTROL, at, scope).map(|word| word & 63);
+    let count = surveyed_context(regs, SPI_PS_IN_CONTROL, at, scope).map(pixel_input_total);
     if let Some(count) = count {
         let pass = field_seal::native_field(Field::InputCount(count));
         record_site(
@@ -498,7 +498,15 @@ fn pixel_registers(regs: &Regs, barycentric: bool, at: At, scope: &mut Scope) {
             "ps_in_control_count",
         );
     } else {
-        let outcome = field_values(64, |field| field_seal::native_field(Field::InputCount(field)));
+        // The combined count has 95 possible totals, more than a Finite bit mask can hold.
+        let mut passes = false;
+        let mut fails = false;
+        for total in 0..=pixel_input_total(u32::MAX) {
+            let pass = field_seal::native_field(Field::InputCount(total));
+            passes |= pass;
+            fails |= !pass;
+        }
+        let outcome = Outcome::StageSpecDomain { passes, fails };
         for site in [sites::SURVEY_INPUT_COUNT, sites::SURVEY_COUNT_EXIT] {
             visit_source(scope, at, site, 1, outcome, None, "ps_in_control_count");
         }
@@ -545,7 +553,7 @@ fn pixel_registers(regs: &Regs, barycentric: bool, at: At, scope: &mut Scope) {
                 }
             }
         }
-        None => scope.guarded(at, "slot < NUM_INTERP && NUM_INTERP <= 32", |scope| {
+        None => scope.guarded(at, "slot < NUM_INTERP + NUM_PRIM_INTERP && count <= 32", |scope| {
             for slot in 0..32 {
                 interpolant(regs, !survey_wrap, at, slot, scope);
             }
@@ -968,10 +976,7 @@ pub(super) mod tests {
                     if proved {
                         Outcome::Exact(true)
                     } else {
-                        Outcome::Finite {
-                            encodings: 64,
-                            pass_bits: (1 << 33) - 1,
-                        }
+                        Outcome::StageSpecDomain { passes: true, fails: true }
                     }
                 );
                 let rows = scope
@@ -1986,8 +1991,10 @@ impl Visit<'_, '_> {
             && regs.proven(Space::Sh, stage.rsrc2)
             && regs.proven(Space::Sh, stage.rsrc2 - 1);
         let pixel_slots_proved = || {
-            pixel_input_count(targets::ctx(regs, SPI_PS_IN_CONTROL)).is_none_or(|count| {
-                (0..count).all(|slot| regs.proven_addr(SPI_PS_INPUT_CNTL_0 + 4 * slot))
+            let control = targets::ctx(regs, SPI_PS_IN_CONTROL);
+            pixel_input_count(control).is_none_or(|count| {
+                (pixel_primitive_input_count(control) == 0 || regs.proven_addr(SPI_VS_OUT_CONFIG))
+                    && (0..count).all(|slot| regs.proven_addr(SPI_PS_INPUT_CNTL_0 + 4 * slot))
             }) && (0..8).all(|slot| regs.proven_addr(CB_COLOR0_INFO + CB_COLOR_STRIDE * slot))
         };
         let exact = proved_except_color && (vertex || regs.proven_addr(SPI_SHADER_COL_FORMAT) && pixel_slots_proved());

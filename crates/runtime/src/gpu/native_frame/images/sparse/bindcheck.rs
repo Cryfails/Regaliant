@@ -7,7 +7,7 @@
 //!   (VkSparseImageFormatProperties::imageGranularity.width) of the image" (likewise y with the height and z with the depth); "extent.width must either
 //!   be a multiple of the sparse image block width of the image, or else (extent.width + offset.x) must equal the width of the image subresource"
 //!   (likewise height and depth). A level's size is the image's extent at that level: "max(1, floor(width / 2^level))" (Image Mip Level Sizing), and
-//!   `imageGranularity` is "in texels or compressed texel blocks" (a block-compressed element is 4x4 texels). [`check_block`]; `prt_bind_outside_subresource`
+//!   `imageGranularity` and bind offsets and extents are in texels. [`check_block`]; `prt_bind_outside_subresource`
 //!   (a subresource the image has not, a level in the mip tail, a region past the level's edge, an aspect no requirements entry names) and
 //!   `prt_bind_granularity` (an offset or extent off the block grid).
 //! - Memory of both kinds of bind: "memory and memoryOffset must match the memory requirements of the resource" (`VkMemoryRequirements::memoryTypeBits`
@@ -81,7 +81,7 @@ pub fn level_extent(extent: [u32; 3], level: u32) -> [u32; 3] {
 }
 
 /// The levels of an image of `extent` with `mip_levels` levels as a bind sees them: texels from the image's own extent, elements in texels or 4x4
-/// compressed blocks (`imageGranularity` counts in these). This, not the guest layout, sizes every bind (piece fixm5bind rule 2).
+/// compressed blocks. Bind geometry uses the texel dimensions of the created image (piece fixm5bind rule 2).
 pub fn levels_of_image(extent: [u32; 3], mip_levels: u32, compressed: bool) -> Vec<LevelGeom> {
     let tex = if compressed { 4 } else { 1 };
     (0..mip_levels)
@@ -92,12 +92,12 @@ pub fn levels_of_image(extent: [u32; 3], mip_levels: u32, compressed: bool) -> V
         .collect()
 }
 
-/// The requirements entry whose `aspectMask` is `aspect`: its format facts and whether its elements are 4x4 texel blocks.
-fn entry_of(geom: &ImageGeom, aspect: u32) -> Option<(&FormatSparse, bool)> {
+/// The requirements entry whose `aspectMask` is `aspect`.
+fn entry_of(geom: &ImageGeom, aspect: u32) -> Option<&FormatSparse> {
     if aspect == geom.aspect {
-        return Some((&geom.fs, geom.compressed));
+        return Some(&geom.fs);
     }
-    geom.extra.stencil.as_ref().filter(|s| s.aspect == aspect).map(|s| (&s.fs, false))
+    geom.extra.stencil.as_ref().filter(|s| s.aspect == aspect).map(|s| &s.fs)
 }
 
 /// The memory of a bind of `bytes` at `m`: the chunk is known, its type is one of the image's `memoryTypeBits`, the offset a multiple of the
@@ -116,13 +116,12 @@ pub fn check_memory(geom: &ImageGeom, m: ChunkRef, bytes: u64, chunk: &dyn Fn(u3
 /// One `VkSparseImageMemoryBind` against the image's subresources, its level's size and its entry's block shape.
 pub fn check_block(geom: &ImageGeom, b: &BlockBind, chunk: &dyn Fn(u32) -> Option<ChunkFacts>) -> Result<(), &'static str> {
     let outside = Err(name::PRT_BIND_OUTSIDE_SUBRESOURCE);
-    let Some((fs, compressed)) = entry_of(geom, b.aspect) else { return outside };
+    let Some(fs) = entry_of(geom, b.aspect) else { return outside };
     if b.layer >= geom.array_layers || b.level >= geom.mip_levels || b.level >= units::tail_first(fs, geom.mip_levels) {
         return outside;
     }
     let lv = level_extent(geom.vk.extent, b.level);
-    let tex = if compressed { 4u32 } else { 1 };
-    let blk = [fs.granularity[0].saturating_mul(tex), fs.granularity[1].saturating_mul(tex), fs.granularity[2]];
+    let blk = fs.granularity;
     if blk.contains(&0) {
         return Err(name::PRT_BIND_GRANULARITY);
     }

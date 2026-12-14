@@ -2,7 +2,9 @@
 
 use super::{At, ColorLoad, Ctx, Hole, ImageUse, Surface, Targets, color_cover::Overwrite, refusal};
 use super::{DrawVisit, allwhy::what_if::{Outcome, wifdraw::DrawRule}};
-use crate::gpu::native_frame::images::CoverRect;
+use crate::gpu::native_frame::images::{CoverRect, alias_probe};
+use super::{ColorSelect, EmitState, Group, Issue, Regs, StagePair, color_cover::Proof};
+use super::super::issue::seam::Span;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,7 +16,7 @@ const HOLE_NAME: DrawRule = DrawRule::new("draw.color_pass.hole_dedup", "-", "dr
 const USE: DrawRule = DrawRule::new("draw.color_pass.attachment_use", "-", ATTACHMENT);
 const DIAGNOSTIC: DrawRule = DrawRule::new("draw.color_pass.diagnostic_load", "-", ATTACHMENT);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::gpu::native_frame) struct Read {
     pub surface: Surface,
     /// The level of the surface's image the draw renders to (CB_COLORn_VIEW.MIP_LEVEL): `surface.extent` is that level's.
@@ -101,11 +103,53 @@ pub(in crate::gpu::native_frame) struct End {
     pub first: At,
     pub recording: u64,
     ended: AtomicBool,
+    /// Exact render area initialized by the opening draw in these attachments.
+    /// Later draws can touch the same cells without proving any additional texels.
+    pub(in crate::gpu::native_frame) opening_area: CoverRect,
+    pub(in crate::gpu::native_frame) opening_reads: Vec<Read>,
+    /// Only this single-attachment pass may publish an RGB-only store.
+    pub(in crate::gpu::native_frame) rgb_image: Option<ash::vk::Image>,
 }
 
 impl End {
     pub(in crate::gpu::native_frame) fn new(first: At, recording: u64) -> Self {
-        Self { first, recording, ended: AtomicBool::new(false) }
+        Self { first, recording, ended: AtomicBool::new(false), opening_area: (0, 0, 0, 0),
+            opening_reads: Vec::new(), rgb_image: None }
+    }
+
+    pub(super) fn retain_opening_covers(&mut self, reads: &[Option<Read>], targets: &Targets,
+        plan: &Plan, overwrite: Overwrite,
+    ) {
+        let area = plan.area;
+        if self.rgb_image.is_some() || !overwrite.holds(area) || area.0 >= area.2 || area.1 >= area.3 {
+            return;
+        }
+        self.opening_area = area;
+        for (i, read) in reads.iter().enumerate() {
+            let (Some(read), Some(target)) = (read, targets.colors[i]) else { continue };
+            if !overwrite.has(i) || plan.colors[i] != Some((read.surface.view, ColorLoad::DontCare))
+                || target.volume || target.swz != 0 || target.format != read.surface.format
+                || read.surface.view == ash::vk::ImageView::null() || read.samples != 1 || read.layers.1 != 1
+                || area.2 > read.surface.extent.width || area.3 > read.surface.extent.height
+                || reads.iter().enumerate().any(|(j, other)| j != i && other.is_some_and(|other| {
+                    other.surface.base == read.surface.base || other.surface.image == read.surface.image
+                }))
+            {
+                continue;
+            }
+            self.opening_reads.push(*read);
+        }
+    }
+
+    pub(in crate::gpu::native_frame) fn first_cover(&self, at: At, write: &Read) -> super::super::images::Must {
+        use super::super::images::Must;
+        if self.first != at || self.rgb_image.is_some() || !self.opening_reads.contains(write) {
+            return Must::Nothing;
+        }
+        // A texel proof only. Keep the ordinary partial-write handling of
+        // aliases, byte ownership, padding and refill debt.
+        let extent = (write.surface.extent.width, write.surface.extent.height);
+        Must::Rect { rect: self.opening_area, extent }
     }
 
     pub(in crate::gpu::native_frame) fn finish(&self) {
@@ -115,6 +159,153 @@ impl End {
     pub(in crate::gpu::native_frame) fn finished(&self) -> bool {
         self.ended.load(Ordering::Acquire)
     }
+}
+
+/// A selected live attachment's final plan, kept separate from speculative area queries.
+pub(super) struct OpeningTrace<'a> {
+    base: u64,
+    pair: &'a StagePair,
+    regs: &'a Regs,
+    issue: &'a Issue,
+    instances: u32,
+    select: ColorSelect,
+    pub coverage: Option<(Proof, bool)>,
+    /// The draw's geometric reach as the proof asked for it. `None` is not "no geometry": it means nothing asked
+    /// (see `geometry_note`).
+    pub geometry: Option<Result<super::reads::Rect, &'static str>>,
+    /// The render-area narrowing outcome (`reach_area`), when the draw was refused its overwrite proof before geometry
+    /// and a load was owed over its scissors' area.
+    pub reach: Option<Result<CoverRect, &'static str>>,
+    rejection: Option<(usize, Span, CoverRect, String)>,
+}
+
+/// Census names of the render-area narrowing to a draw's geometric reach (`reach_area`, `Group::color_overwrite`).
+pub(super) mod reach_name {
+    pub const NARROWED: &str = "color_reach_narrowed";
+    pub const NOT_EXACT: &str = "color_reach_not_exact";
+    pub const NO_SMALLER: &str = "color_reach_no_smaller_area";
+    pub const NO_GAIN: &str = "color_reach_no_load_gain";
+}
+
+/// The render area a draw's geometry alone gives its instance. `rect` is the pixel rectangle `coverproof::must_rect_reach` found and
+/// `inside` its answer that the draw can cover no sample outside it, so every cell of `area` (the scissors' box) outside `rect`
+/// is untouched by the draw and keeps its bytes (VkRenderingInfo: renderArea is the area "affected by the render pass instance").
+/// Where `rect` sticks out of `area` only the part inside `area` is reached. Any other shape answers by name, never a guess.
+pub(super) fn reach_area(rect: super::reads::Rect, inside: bool, area: CoverRect) -> Result<CoverRect, &'static str> {
+    if !inside {
+        return Err(reach_name::NOT_EXACT);
+    }
+    let clipped = (rect.0.max(i64::from(area.0)), rect.1.max(i64::from(area.1)), rect.2.min(i64::from(area.2)), rect.3.min(i64::from(area.3)));
+    super::narrowed_area(clipped, area).ok_or(reach_name::NO_SMALLER)
+}
+
+/// `reach_area` for the box the draw's own viewports and scissors hold (`reads::viewport_reach`): the render area a triangle draw gives its
+/// instance where the vertex data cannot be read. Only the part of `area` the box reaches is opened; every pixel of `area` outside it is
+/// written by nothing of this draw and keeps its bytes. Where the draw's primitives are not held by the viewport the answer is its name.
+pub(super) fn viewport_area(state: &EmitState, area: CoverRect) -> Result<CoverRect, &'static str> {
+    let (rect, inside) = super::reads::viewport_reach(state)?;
+    reach_area(rect, inside, area)
+}
+
+#[cfg(test)]
+#[test]
+fn the_viewport_area_is_the_box_inside_the_render_area_and_a_named_refusal_otherwise() {
+    let mut state = EmitState::default();
+    state.topology = ash::vk::PrimitiveTopology::TRIANGLE_LIST;
+    state.viewport = ash::vk::Viewport { x: 0.0, y: 0.0, width: 534.0, height: 98.0, min_depth: 0.0, max_depth: 1.0 }.into();
+    state.scissor = ash::vk::Rect2D { offset: ash::vk::Offset2D { x: 0, y: 0 }, extent: ash::vk::Extent2D { width: 1920, height: 540 } };
+    assert_eq!(viewport_area(&state, (0, 0, 1920, 540)), Ok((0, 0, 534, 98)));
+    // The viewport already is the whole area: nothing smaller to open.
+    assert_eq!(viewport_area(&state, (0, 0, 534, 98)), Err(reach_name::NO_SMALLER));
+    // The same draw as a point list is not held by its viewport.
+    state.topology = ash::vk::PrimitiveTopology::POINT_LIST;
+    assert_eq!(viewport_area(&state, (0, 0, 1920, 540)), Err(super::reads::reach_why::PRIMITIVE));
+}
+
+/// Whether narrowing removed a refusal: some slot had holes over the wide area and has none over the narrow one.
+/// A slot that still has holes keeps its refusal (`Plan::open` checks the narrow area again); nothing is hidden here.
+pub(super) fn reach_gain(wide: &[Vec<Hole>], narrow: &[Vec<Hole>]) -> bool {
+    wide.iter().zip(narrow).any(|(wide, narrow)| !wide.is_empty() && narrow.is_empty())
+}
+
+impl<'a> OpeningTrace<'a> {
+    pub(super) fn new(cx: &Ctx<'_>, group: Option<&Group>, pair: &'a StagePair, regs: &'a Regs, issue: &'a Issue, instances: u32, select: ColorSelect) -> Option<Self> {
+        if !cx.unrun.is_live() { return None; }
+        let base = alias_probe::first_load_target()?;
+        if !group?.colors.iter().flatten().any(|surface| surface.base == base) { return None; }
+        Some(Self { base, pair, regs, issue, instances, select, coverage: None, geometry: None, reach: None, rejection: None })
+    }
+
+    /// What the log says of the geometry. The overwrite proof asks for it only after its register facts passed, so an
+    /// unasked geometry is named with the proof's own refusal instead of looking like a failed geometry.
+    fn geometry_note(&self) -> String {
+        geometry_text(&self.geometry, self.coverage.as_ref().map(|(proof, _)| proof.draw))
+    }
+
+    pub(super) fn selects(&self, base: u64) -> bool {
+        base == self.base
+    }
+
+    fn refuse(&mut self, slot: usize, read: Read, needed: CoverRect, preferred: CoverRect, area: CoverRect, holes: &[Hole]) {
+        let Some(first) = holes.first() else { return };
+        let extent = (read.surface.extent.width, read.surface.extent.height);
+        // The whole attachment, or the exact reach the draw's geometry narrowed its render area to (`reach_area`): both are a load
+        // the draw itself needs. Any other area is a speculative query.
+        let narrowed = read.surface.base == self.base && matches!(self.reach, Some(Ok(reach)) if reach == area);
+        if self.rejection.is_some() || !(selected_full_load(self.base, read.surface.base, extent, area) || narrowed) { return; }
+        let request = Span { base: read.surface.base, lo: read.level, hi: read.level, first: read.layers.0, count: read.layers.1 };
+        let affected = first.span.unwrap_or(request);
+        let reasons: Vec<_> = holes.iter().take(4).map(|h| (h.name.as_str(), h.span, h.at)).collect();
+        let facts = format!("request={request:x?} op=Load needed={needed:?} preferred={preferred:?} area={area:?} samples={} format={:?} reasons={reasons:x?} holes={}",
+            read.samples, read.surface.format, holes.len());
+        self.rejection = Some((slot, affected, area, facts));
+    }
+
+    pub(super) fn finish(&mut self, at: At, group: &Group, state: Option<&EmitState>, overwrite: Overwrite, rgb: bool, publish_cover: bool) {
+        let Some((slot, affected, area, load)) = self.rejection.take() else { return };
+        let kind = match self.issue {
+            Issue::Auto(n) => ("auto", *n),
+            Issue::Indexed { count, .. } => ("indexed", *count),
+            Issue::Indirect { count, .. } => ("indirect", *count),
+            Issue::Generated { count, .. } => ("generated", *count),
+        };
+        let blend_addr = 0x28780 + 4 * slot as u32;
+        let blend_reg = self.regs.proven_addr(blend_addr).then(|| self.regs.ctx[((blend_addr - 0x28000) / 4) as usize]);
+        let blend = state.map(|s| (s.colors[slot].enable, s.colors[slot].write_mask.as_raw()));
+        let coverage = self.coverage.as_ref().map(|(proof, late)| (proof.draw, proof.slots[slot], proof.overwrite, proof.rgb, late));
+        // These are prepared descriptor candidates. The refused draw never executes a shader invocation.
+        let textures: Vec<_> = group.textures.iter().take(8).map(|((desc, array), surface)| (surface.base, array, desc)).collect();
+        let buffers: Vec<_> = group.buffers.iter().take(8).map(|(range, _)| range).collect();
+        let (vs, ps, presence) = (self.pair.vertex.code_hash, self.pair.pixel.as_ref().map(|p| p.code_hash), self.pair.presence);
+        // The draw's own viewport and scissor and the render area they alone would give (`viewport_area`): the control for a load refused over
+        // the whole scissors' box while the draw's pixels lie in a smaller proved part of it.
+        let bounds = state.map(|s| (ash::vk::Viewport::from(s.viewport), s.scissor, s.topology, s.polygon_mode, viewport_area(s, area)));
+        let facts = format!("{load} slot={slot} kind={kind:?} instances={} vs={vs:016x} ps={ps:016x?} pixel_input_presence={presence:#x} resolved_textures={textures:x?}/{} resolved_buffers={buffers:x?}/{} blend={blend:x?} blend_reg={blend_reg:x?} target_mask={:x} proof={coverage:?} geometry={} reach={:?} viewport_bounds={bounds:?} effective_overwrite={overwrite:?} rgb_allowed={rgb} publish_cover={publish_cover}",
+            self.instances, group.textures.len(), group.buffers.len(), self.select.mask(slot), self.geometry_note(), self.reach);
+        alias_probe::capture_first_load(at, affected, area, facts);
+    }
+}
+
+fn geometry_text(geometry: &Option<Result<super::reads::Rect, &'static str>>, proof_draw: Option<&'static str>) -> String {
+    match (geometry, proof_draw) {
+        (Some(geometry), _) => format!("{geometry:?}"),
+        (None, Some(draw)) => format!("not_asked_after_{draw}"),
+        (None, None) => "not_evaluated".to_owned(),
+    }
+}
+
+fn selected_full_load(selected: u64, base: u64, (width, height): (u32, u32), area: CoverRect) -> bool {
+    base == selected && width != 0 && height != 0 && area == (0, 0, width, height)
+}
+
+#[cfg(test)]
+#[test]
+fn selected_full_load_requires_the_exact_attachment_area_and_base() {
+    assert!(selected_full_load(0x1000, 0x1000, (3840, 2160), (0, 0, 3840, 2160)));
+    assert!(!selected_full_load(0x1000, 0x2000, (3840, 2160), (0, 0, 3840, 2160)));
+    assert!(!selected_full_load(0x1000, 0x1000, (3840, 2160), (0, 0, 3840, 1080)));
+    assert!(!selected_full_load(0x1000, 0x1000, (3840, 2160), (1, 0, 3840, 2160)));
+    assert!(!selected_full_load(0x1000, 0x1000, (0, 0), (0, 0, 0, 0)));
 }
 
 pub(super) struct Plan {
@@ -141,10 +332,10 @@ impl Plan {
         cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, reads: &[Option<Read>],
         clears: &[Option<[u32; 4]>], needed: CoverRect, preferred: CoverRect, overwrite: Overwrite,
         evidence: Option<&mut super::allwhy::Evidence>,
-        shadow: Option<&mut DrawVisit<'_>>,
+        shadow: Option<&mut DrawVisit<'_>>, trace: Option<&mut OpeningTrace<'_>>,
     ) -> Result<Self, &'static str> {
         Self::open_with_overwrite::<OBSERVE>(cx, named, reads, clears, needed, preferred, overwrite, evidence, shadow,
-            diagnostic_load::<OBSERVE>)
+            diagnostic_load::<OBSERVE>, trace)
     }
 
     pub(super) fn open_with_load_check<const OBSERVE: bool>(
@@ -154,7 +345,7 @@ impl Plan {
         shadow: Option<&mut DrawVisit<'_>>,
         check_load: impl FnMut(bool, bool, &[Hole], u8, u64, Option<&AttachmentRead>, Option<&mut DrawVisit<'_>>) -> bool,
     ) -> Result<Self, &'static str> {
-        Self::open_with_overwrite::<OBSERVE>(cx, named, reads, clears, needed, preferred, Overwrite::NONE, evidence, shadow, check_load)
+        Self::open_with_overwrite::<OBSERVE>(cx, named, reads, clears, needed, preferred, Overwrite::NONE, evidence, shadow, check_load, None)
     }
 
     fn open_with_overwrite<const OBSERVE: bool>(
@@ -163,6 +354,7 @@ impl Plan {
         mut evidence: Option<&mut super::allwhy::Evidence>,
         mut shadow: Option<&mut DrawVisit<'_>>,
         mut check_load: impl FnMut(bool, bool, &[Hole], u8, u64, Option<&AttachmentRead>, Option<&mut DrawVisit<'_>>) -> bool,
+        mut trace: Option<&mut OpeningTrace<'_>>,
     ) -> Result<Self, &'static str> {
         // A slot the draw is proved to overwrite whole, with no game clear (a clear always wins), whose area lies inside the
         // proved cover: it reads nothing, so it has no load to prove. Any other slot keeps today's decision.
@@ -269,6 +461,9 @@ impl Plan {
             let load = if check_load(clear.is_some(), unknown, &holes, slot as u8,
                 read.surface.base, writer.as_ref(), shadow.as_deref_mut())
             {
+                if !unknown && let Some(trace) = trace.as_deref_mut() {
+                    trace.refuse(slot, *read, needed, preferred, area, &holes);
+                }
                 if unknown {
                     let base = read.surface.base;
                     if cx.unrun.run_all() {
@@ -288,6 +483,8 @@ impl Plan {
                 if !color_load_proved::<false>(&holes, 0, None, None) {
                     name_holes::<OBSERVE>(cx, named, *read, holes, evidence.as_deref_mut(), shadow.as_deref_mut().map(|visit| (visit, slot as u8)));
                 }
+                super::super::live::trace_attachment(if unknown { refusal::UNRUN_WRITER_READ } else { refusal::COLOR_LOAD_UNPROVEN }, "attachment_load",
+                    read.surface.base, read.level, read.layers);
                 refused = true;
                 ColorLoad::Diagnostic
             } else {
@@ -615,6 +812,87 @@ pub(in crate::gpu::native_frame) fn seal_color_load_fixtures() -> rdna::seal::Wi
 mod tests {
     use super::*;
     use ash::vk::{self, Handle};
+
+    #[test]
+    fn colorload_opening_certificate_is_for_the_exact_slot_view_and_draw() {
+        use super::super::super::images::Must;
+        use super::super::targets::ColorTarget;
+        let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+        let area = (4, 2, 12, 10);
+        let surface = |base, handle| Surface {
+            base,
+            image: vk::Image::from_raw(handle),
+            view: vk::ImageView::from_raw(handle + 1),
+            format: vk::Format::R8_UNORM,
+            extent: vk::Extent3D { width: 16, height: 16, depth: 1 },
+            aspect: vk::ImageAspectFlags::COLOR,
+            image_aspect: vk::ImageAspectFlags::COLOR,
+        };
+        let make_read = |base, handle| Read { surface: surface(base, handle), level: 1, layers: (2, 1), samples: 1 };
+        let a = make_read(0x1000, 4);
+        let b = make_read(0x2000, 6);
+        let mut targets = Targets::default();
+        for (i, r) in [a, b].iter().enumerate() {
+            targets.colors[i] = Some(ColorTarget { slot: i as u8, base: r.surface.base,
+                width: 16, height: 16, format: r.surface.format, swz: 0, sw_mode: 0,
+                slices: (2, 2), mip: 1, volume: false });
+        }
+        let rect = Must::Rect { rect: area, extent: (16, 16) };
+        for (ops, slots, written) in [
+            ([ColorLoad::DontCare, ColorLoad::DontCare], 3, [rect, rect]),
+            ([ColorLoad::DontCare, ColorLoad::Load], 3, [rect, Must::Nothing]),
+            ([ColorLoad::Clear([0; 4]), ColorLoad::DontCare], 3, [Must::Nothing, rect]),
+            ([ColorLoad::DontCare, ColorLoad::DontCare], 2, [Must::Nothing, rect]),
+        ] {
+            let plan = Plan { area, colors: vec![Some((a.surface.view, ops[0])), Some((b.surface.view, ops[1]))] };
+            let mut end = End::new(at, 9);
+            end.retain_opening_covers(&[Some(a), Some(b)], &targets, &plan, Overwrite { slots, cover: area });
+            assert_eq!([end.first_cover(at, &a), end.first_cover(at, &b)], written);
+            assert_eq!(end.first_cover(At { seq: 3, ..at }, &b), Must::Nothing);
+            assert_eq!(end.first_cover(at, &Read { level: 0, ..b }), Must::Nothing);
+            assert_eq!(end.first_cover(at, &Read { layers: (1, 1), ..b }), Must::Nothing);
+            assert_eq!(end.first_cover(at, &Read { samples: 4, ..b }), Must::Nothing);
+            let wrong_view = Surface { view: a.surface.view, ..b.surface };
+            assert_eq!(end.first_cover(at, &Read { surface: wrong_view, ..b }), Must::Nothing);
+        }
+    }
+
+    #[test]
+    fn reach_area_is_the_geometry_clipped_to_the_scissors_and_only_when_exact() {
+        let area = (0, 0, 1920, 540);
+        // Positive: an exact rectangle inside the box, and one sticking out of it (only the part inside is reached).
+        assert_eq!(reach_area((0, 0, 515, 73), true, area), Ok((0, 0, 515, 73)));
+        assert_eq!(reach_area((-40, 10, 100, 80), true, area), Ok((0, 10, 100, 80)));
+        assert_eq!(reach_area((1900, 500, 2400, 900), true, area), Ok((1900, 500, 1920, 540)));
+        // Negative: a bound that is not exact never narrows, however small it looks.
+        assert_eq!(reach_area((0, 0, 515, 73), false, area), Err(reach_name::NOT_EXACT));
+        // The whole box, a rectangle covering more than the box, and a rectangle outside it leave nothing smaller.
+        assert_eq!(reach_area((0, 0, 1920, 540), true, area), Err(reach_name::NO_SMALLER));
+        assert_eq!(reach_area((-5, -5, 4000, 4000), true, area), Err(reach_name::NO_SMALLER));
+        assert_eq!(reach_area((2000, 0, 2100, 10), true, area), Err(reach_name::NO_SMALLER));
+        assert_eq!(reach_area((10, 10, 10, 50), true, area), Err(reach_name::NO_SMALLER));
+    }
+
+    #[test]
+    fn reach_gain_needs_a_slot_whose_holes_the_narrow_area_removes() {
+        let hole = || vec![Hole::new(super::super::hole::READ_BEFORE_WRITE, 0x4000)];
+        // Positive: the only owed slot is proved over the narrow area.
+        assert!(reach_gain(&[hole()], &[Vec::new()]));
+        // Positive: one of two owed slots is enough to take the narrow area (the other keeps its refusal in `Plan::open`).
+        assert!(reach_gain(&[hole(), hole()], &[hole(), Vec::new()]));
+        // Negative: the holes are inside the reach, a slot with no hole owes nothing, and an empty request gains nothing.
+        assert!(!reach_gain(&[hole()], &[hole()]));
+        assert!(!reach_gain(&[Vec::new()], &[Vec::new()]));
+        assert!(!reach_gain(&[], &[]));
+    }
+
+    #[test]
+    fn an_unasked_geometry_is_named_by_the_refusal_that_came_first() {
+        assert_eq!(geometry_text(&None, Some("color_cover_export")), "not_asked_after_color_cover_export");
+        assert_eq!(geometry_text(&None, None), "not_evaluated");
+        assert_eq!(geometry_text(&Some(Ok((0, 0, 4, 4))), Some("color_cover_export")), "Ok((0, 0, 4, 4))");
+        assert_eq!(geometry_text(&Some(Err("cover_shape")), None), "Err(\"cover_shape\")");
+    }
 
     #[test]
     fn colour_attachment_ops_encode_load_and_the_exact_clear_union() {

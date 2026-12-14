@@ -13,13 +13,14 @@
 //!   submission); the game sees completion only through the engine's labels, so an unmap after a label wait comes after the reads it waited for.
 //! - One atomic load per submission when the map did not change (`FeedGate::moved`: `MAP_GEN` against the generation last seen; no lock, no
 //!   allocation). With no sparse image registered a moved map is ignored (no lock either).
-//! - When it moved: one read lock of the change log (`mem::changes_since`), the ranges merged, and for each sparse image a range meets (a
+//! - When it moved: one read lock of the change log (`mem::sparse_poll_changes_since`), the ranges merged, and for each sparse image a range meets (a
 //!   `BTreeMap` by base; aliased images may share a base and spans may overlap) one query of the image's non-resident spans and one diff of its
 //!   units against the residency last bound. A map makes a unit resident (a page of the pool, [`Pages::place`], bound; its texels come by the
 //!   upload path at the next read, which is told by [`ImageChange::mapped`]); an unmap makes it non-resident (an unbind, first in the list; the
 //!   pool takes its pages back after the unbind's value has passed: prtb3bind).
 //! - The change log is a ring (`mem::CHANGES_KEEP`); when it no longer reaches back, every sparse image is queried again in full and the note
-//!   `prt_change_log_overflow` is counted ([`FeedNotes::overflow`]).
+//!   `prt_change_log_overflow` is counted ([`FeedNotes::overflow`]). A resident depth part keeps its existing contents when the snapshot proves
+//!   the same writer-protected backing for its data and metadata.
 //! - A query that gives a unit no bind can have (a map edge that cuts a unit, `prt_bind_granularity`) or a pool that is full
 //!   (`prt_page_pool_full`) leaves the image's recorded residency as it was and names it in [`FeedOut::refused`]: its fallback is the caller's
 //!   (route C), never a guess here, and the next change that meets the image asks again.
@@ -57,6 +58,10 @@ pub trait MapLog {
     fn generation(&self) -> u64;
     /// The generation the changes end at and the changes after `generation`, oldest first (`mem::changes_since`); None when the ring no longer reaches back.
     fn changes_since(&self, generation: u64) -> Option<(u64, Vec<MapEvent>)>;
+    /// The submission poll may have been idle through a larger burst than a snapshot.
+    fn poll_changes_since(&self, generation: u64) -> Option<(u64, Vec<MapEvent>)> {
+        self.changes_since(generation)
+    }
     fn direct_backing(&self, _range: (u64, u64)) -> Option<crate::mem::DirectBacking> { None }
     fn direct_runs(&self, _generation: u64, _ranges: &[(u64, u64)]) -> Option<Vec<crate::mem::BackingRun>> { None }
 }
@@ -86,6 +91,9 @@ impl MapLog for KernelLog {
     fn changes_since(&self, generation: u64) -> Option<(u64, Vec<MapEvent>)> {
         crate::mem::changes_since(generation).map(|(now, v)| (now, v.into_iter().map(|(map_gen, start, end)| MapEvent { map_gen, start, end }).collect()))
     }
+    fn poll_changes_since(&self, generation: u64) -> Option<(u64, Vec<MapEvent>)> {
+        crate::mem::sparse_poll_changes_since(generation).map(|(now, v)| (now, v.into_iter().map(|(map_gen, start, end)| MapEvent { map_gen, start, end }).collect()))
+    }
     fn direct_backing(&self, (start, end): (u64, u64)) -> Option<crate::mem::DirectBacking> {
         crate::mem::direct_backing(start, end)
     }
@@ -107,6 +115,15 @@ pub trait UnitMap {
     /// stencil plane's bytes of the unit). None for every other part.
     fn second_extent(&self, _part: Part) -> Option<(u64, u64)> {
         None
+    }
+    /// The residency of each array layer's tail inside the image's one shared tail region (`SINGLE_MIPTAIL`), from the same spans as [`UnitMap::units`]; None
+    /// for an image with no shared tail. The region's own part is bound whole, so a layer's map change that leaves the region as it was is only here.
+    fn tail_layers(&self, _nonres: &[(u64, u64)]) -> Option<Vec<Residency>> {
+        None
+    }
+    /// Whether the layers' tails in a shared tail region (of any plane the image has) are not all in one state under `nonres`.
+    fn tail_layers_split(&self, nonres: &[(u64, u64)]) -> bool {
+        self.tail_layers(nonres).as_deref().is_some_and(super::units::shared_tail_differs)
     }
 }
 
@@ -148,8 +165,21 @@ struct FeedImage {
     planes: Vec<(u64, u64)>,
     map: Box<dyn UnitMap + Send>,
     state: BTreeMap<Part, Residency>,
+    /// The state of each layer's tail in a shared tail region that the engine follows per layer (`Feed::register_tail_layers`); None: not followed, so a
+    /// map change that makes the layers' tails differ is refused (`prt_sparse_single_miptail`) as the one region cannot give them one state.
+    tails: Option<Vec<Residency>>,
     depth: Option<BTreeMap<Part, UnitBacking>>,
     htile: Option<(u64, u64)>,
+    /// What the polls proved of the planes since registration (`snapshot_map_ready`).
+    witness: MapWitness,
+}
+
+/// Every change after `known_from` up to the gate's `seen` was read by a complete poll; `last_met` is the latest one that met a plane (0: none).
+/// A registration starts it at `gen_before_query`, an overflowed poll at its generation: its size does not depend on unrelated publications.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MapWitness {
+    known_from: u64,
+    last_met: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -167,6 +197,18 @@ impl UnitBacking {
             htile,
         }
     }
+
+    fn protected(
+        runs: &[crate::mem::BackingRun], map: &dyn UnitMap, part: Part, htile: Option<crate::mem::DirectBacking>,
+    ) -> Option<Self> {
+        let backing = |(lo, hi)| find_protected_backing(runs, lo, hi);
+        let primary = Some(backing(map.extent(part)?)?);
+        let stencil = match map.second_extent(part) {
+            Some(range) => Some(backing(range)?),
+            None => None,
+        };
+        Some(Self { primary, stencil, htile })
+    }
 }
 
 pub(super) fn find_backing(runs: &[crate::mem::BackingRun], lo: u64, hi: u64) -> Option<crate::mem::DirectBacking> {
@@ -182,6 +224,18 @@ pub(super) fn find_backing(runs: &[crate::mem::BackingRun], lo: u64, hi: u64) ->
         end = run.end();
     }
     (end >= hi).then_some(crate::mem::DirectBacking { len: hi - lo, ..start })
+}
+
+/// A complete direct backing whose current map has exposed no external writer.
+pub(super) fn find_protected_backing(runs: &[crate::mem::BackingRun], lo: u64, hi: u64) -> Option<crate::mem::DirectBacking> {
+    let first = runs.partition_point(|run| run.end() <= lo);
+    let candidates = &runs[first..];
+    if lo >= hi || crate::mem::has_writable_import_alias(lo, hi)
+        || candidates.iter().take_while(|r| r.guest < hi).any(|r| !r.writer_protected)
+    {
+        return None;
+    }
+    find_backing(candidates, lo, hi)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +255,9 @@ pub struct ImageChange {
     pub mapped: Vec<Part>,
     /// Units that became non-resident (unbound): their pages return to the pool after `bind_value` has passed.
     pub unmapped: Vec<Part>,
+    /// The layers of a followed shared tail region (`Feed::register_tail_layers`) whose own tail state moved, with the new state. No bind: the region is
+    /// bound as it was, so these layers' tail texels are read again from the arena (zero under what the game unmapped), as for a mapped unit.
+    pub tails: Vec<(u32, Residency)>,
     /// The value `SparseBinds::queue` gave for this image's list.
     pub bind_value: u64,
     pub(super) depth: Vec<DepthChange>,
@@ -305,6 +362,63 @@ impl Feed {
         self.images.len()
     }
 
+    /// Compare only the map changes that can affect a source already proved complete.
+    /// Live calls hold the image lock across the proof and copy, and the feed
+    /// publishes queued bind/refill work under that same lock.
+    pub(in crate::gpu::native_frame::images) fn snapshot_map_ready(
+        &self, log: &dyn MapLog, range: (u64, u64), owner: Option<(SparseId, vk::Image)>,
+        written_since: Option<u64>,
+    ) -> Result<(), &'static str> {
+        let (base, end) = range;
+        let registered = match owner {
+            Some((id, image)) => self.images.get(&(base, id)).is_some_and(|entry| {
+                entry.image == image && entry.planes.as_slice() == [range]
+            }),
+            None => self.dense.contains_key(&base),
+        };
+        if !registered {
+            return Err("prt_feed_owner");
+        }
+        let Some(since) = written_since else {
+            return if self.gate.moved(log) { Err("prt_remap") } else { Ok(()) };
+        };
+        let seen = self.gate.seen.load(Ordering::Relaxed);
+        let now = log.generation();
+        if since > now {
+            return Err("prt_write_remapped");
+        }
+        let from = since.min(seen);
+        if from == now {
+            return Ok(());
+        }
+        // A followed image's witness answers (since, seen] whatever the number of unrelated publications; only changes after `seen` come from the log.
+        let witness = owner.and_then(|(id, _)| self.images.get(&(base, id))).map(|entry| entry.witness);
+        if let Some(w) = witness.filter(|w| since <= seen && seen <= now && w.known_from <= since) {
+            if w.last_met > since {
+                return Err("prt_write_remapped");
+            }
+            if seen == now {
+                return Ok(());
+            }
+            let (through, events) = log.poll_changes_since(seen).ok_or("prt_map_history")?;
+            // Every change after `seen` is after `since` too.
+            if events.iter().any(|event| event.start < end && base < event.end) {
+                return Err("prt_write_remapped");
+            }
+            return if log.generation() != through { Err("prt_remap") } else { Ok(()) };
+        }
+        // The submission poll's exact history: a source older than the short window is still answered, and a lost history is not a remap.
+        let unknown = if since <= seen { "prt_map_history" } else { "prt_remap" };
+        let (through, events) = log.poll_changes_since(from).ok_or(unknown)?;
+        let latest = events.iter().rev().find(|event| event.start < end && base < event.end);
+        match latest {
+            Some(event) if event.map_gen > since => Err("prt_write_remapped"),
+            Some(_) => Err("prt_remap"),
+            None if log.generation() != through => Err("prt_remap"),
+            None => Ok(()),
+        }
+    }
+
     /// Follows a sparse image made with the residency `state` (the units as the creation bound them) over the guest bytes `base..end`.
     /// `gen_before_query` is `log.generation()` read BEFORE the creation asked for the non-resident spans: a change after it is applied by the
     /// next poll (a change the query already saw gives no diff).
@@ -329,9 +443,20 @@ impl Feed {
         self.max_len = self.max_len.max(end.saturating_sub(base));
         let mut sorted = planes.to_vec();
         sorted.sort_unstable();
-        self.images.insert(key, FeedImage { id, image, base, end, planes: sorted, map, state: state.into_iter().collect(), depth: None, htile: None });
+        self.images.insert(key, FeedImage { id, image, base, end, planes: sorted, map, state: state.into_iter().collect(), tails: None, depth: None, htile: None, witness: MapWitness { known_from: gen_before_query, last_met: 0 } });
         self.epoch += 1;
         self.store_count();
+    }
+
+    /// Has the feed follow the layers of a shared tail region (`SINGLE_MIPTAIL`) of the image registered at `base`: `tails` is each layer's tail state as
+    /// the creation read it (`units::shared_tail_layers`, the same spans and generation as the registration). A later change of one layer's state, with
+    /// the region itself unchanged, is an [`ImageChange::tails`] entry; without this the image refuses such a change. Only an image whose texels come
+    /// from the arena alone should be followed: a layer the game unmaps keeps its place in the bound region, so a write of the GPU into it would not be
+    /// discarded as the game's is.
+    pub fn register_tail_layers(&mut self, base: u64, id: SparseId, tails: Vec<Residency>) {
+        if let Some(img) = self.images.get_mut(&(base, id)) {
+            img.tails = Some(tails);
+        }
     }
 
     pub(super) fn register_depth(&mut self, log: &dyn MapLog, base: u64, id: SparseId, generation: u64, htile: Option<(u64, u64)>) {
@@ -432,10 +557,20 @@ impl Feed {
             self.gate.seen.store(now, Ordering::Relaxed);
             return out;
         }
-        let (to, keys, ranges, complete) = match log.changes_since(self.gate.seen.load(Ordering::Relaxed)) {
+        let (to, keys, ranges, complete) = match log.poll_changes_since(self.gate.seen.load(Ordering::Relaxed)) {
             Some((to, events)) => {
                 let ranges = merged_ranges(events.iter().map(|e| (e.start, e.end)));
                 let keys = self.meeting(&ranges);
+                for k in &keys {
+                    let img = self.images.get_mut(k).expect("a key just found");
+                    // The latest change that meets a plane: the reverse walk stops at it. An empty range changes no byte.
+                    let met = events.iter().rev()
+                        .find(|e| e.start < e.end && img.planes.iter().any(|&(lo, hi)| e.start < hi && lo < e.end))
+                        .map(|e| e.map_gen);
+                    if let Some(generation) = met {
+                        img.witness.last_met = img.witness.last_met.max(generation);
+                    }
+                }
                 if !self.dense.is_empty() {
                     out.events = events;
                 }
@@ -444,6 +579,10 @@ impl Feed {
             None => {
                 // The ring no longer reaches back: nothing is known of what changed, so every image is asked again in full.
                 self.notes.overflow += 1;
+                // No change before `now` is witnessed any more.
+                for img in self.images.values_mut() {
+                    img.witness = MapWitness { known_from: now, last_met: 0 };
+                }
                 if !self.dense.is_empty() {
                     out.events = vec![MapEvent { map_gen: now, start: 0, end: u64::MAX }];
                 }
@@ -631,7 +770,21 @@ fn requery(
     for &(b, e) in &img.planes {
         spans.extend(nonres(GuestRange { base: b, len: e - b }));
     }
-    let units = match img.map.units(&spans) {
+    let tails_now = img.tails.as_ref().and_then(|_| img.map.tail_layers(&spans));
+    let plan = if let Some(before) = &img.tails {
+        match &tails_now {
+            Some(now) if now.len() == before.len() && !now.is_empty() && img.state.len() == 1 => {
+                let region = super::units::followed_tail(now);
+                if img.state.contains_key(&region.0) { Ok(vec![region]) } else { Err(name::PRT_BIND_GRANULARITY) }
+            }
+            _ => Err(name::PRT_BIND_GRANULARITY),
+        }
+    } else if img.map.tail_layers_split(&spans) {
+        Err(name::PRT_SPARSE_SINGLE_MIPTAIL)
+    } else {
+        img.map.units(&spans)
+    };
+    let units = match plan {
         Ok(u) => u,
         Err(n) => {
             out.refused.push((img.id, n));
@@ -639,7 +792,7 @@ fn requery(
                 depth.clear();
                 // The guest change cut an indivisible Vulkan unit. Report
                 // this as an unserved change even though no bind took place.
-                return Some(ImageChange { id: img.id, image: img.image, mapped: Vec::new(), unmapped: Vec::new(),
+                return Some(ImageChange { id: img.id, image: img.image, mapped: Vec::new(), unmapped: Vec::new(), tails: Vec::new(),
                     bind_value: 0, depth: Vec::new(), generation, depth_tracked: true, refusal: Some(n) });
             }
             return None;
@@ -656,6 +809,12 @@ fn requery(
         None => log.direct_backing((lo, hi)),
     };
     let htile = img.htile.and_then(backing);
+    let protected_htile = if complete {
+        None
+    } else {
+        img.htile.zip(runs.as_deref()).and_then(|((lo, hi), runs)| find_protected_backing(runs, lo, hi))
+    };
+    let metadata_proven = img.htile.is_none() || protected_htile.is_some();
     for (part, state) in units {
         let old_state = img.state.get(&part).copied();
         let residency = old_state != Some(state);
@@ -665,11 +824,19 @@ fn requery(
             if !residency && (state != Residency::Resident || !(meta_touched || img.map.extent(part).is_some_and(touched) || img.map.second_extent(part).is_some_and(touched))) {
                 continue;
             }
-            let old = if complete { depth.get(&part).copied().unwrap_or_default() } else { UnitBacking::default() };
+            let previous = depth.get(&part).copied();
             let mut incoming = if state == Residency::Resident { UnitBacking::of(&backing, img.map.as_ref(), part, htile) } else { UnitBacking::default() };
+            let retained = !complete && !residency && metadata_proven && previous.is_some()
+                && runs.as_deref().and_then(|runs| UnitBacking::protected(runs, img.map.as_ref(), part, protected_htile)) == previous;
             if log.generation() != generation {
                 incoming = UnitBacking::default();
+            } else if retained {
+                // The sparse page and its guest backing survived. Keep the
+                // current native contents and the existing ledger state.
+                continue;
             }
+            // Lost map events cannot prove the order of a departing writer.
+            let old = if complete { previous.unwrap_or_default() } else { UnitBacking::default() };
             // Even with both ends resident, the original bytes need not
             // belong to the direct allocation currently behind this address.
             let metadata_replaced = meta_touched && (old.htile != incoming.htile || old.htile.is_none());
@@ -679,7 +846,13 @@ fn requery(
             }
         }
     }
-    if changed.is_empty() && replaced.is_empty() {
+    // The layers of a followed shared tail whose own state moved: no bind, their texels are read again (a registration with no earlier state of the
+    // layers' count names every layer).
+    let tail_moves = match (&img.tails, &tails_now) {
+        (Some(before), Some(now)) => super::units::shared_tail_changes(before, now),
+        _ => Vec::new(),
+    };
+    if changed.is_empty() && replaced.is_empty() && tail_moves.is_empty() {
         return None;
     }
     changed.sort_unstable_by_key(|c| c.0);
@@ -702,13 +875,17 @@ fn requery(
             }
         }
     }
-    if list.is_empty() && replaced.is_empty() && (img.depth.is_none() || allocation_refusal.is_none()) {
+    // An unallocated shared region cannot accept layer uploads or advance their receipts.
+    if img.tails.is_some() && allocation_refusal.is_some() {
+        return None;
+    }
+    if list.is_empty() && replaced.is_empty() && tail_moves.is_empty() && (img.depth.is_none() || allocation_refusal.is_none()) {
         return None;
     }
     mapped.extend(replaced);
     depth_changed.retain(|c| mapped.contains(&c.part) || unmapped.contains(&c.part));
     let refusal = img.depth.as_ref().and(allocation_refusal);
-    let mut change = ImageChange { id: img.id, image: img.image, mapped, unmapped, bind_value: 0, depth: depth_changed,
+    let mut change = ImageChange { id: img.id, image: img.image, mapped, unmapped, tails: tail_moves, bind_value: 0, depth: depth_changed,
         generation, depth_tracked: img.depth.is_some(), refusal };
     if !change.depth.is_empty() && change.refusal.is_none() {
         before(&change);
@@ -723,6 +900,9 @@ fn requery(
             }
             for &p in &change.mapped {
                 img.state.insert(p, Residency::Resident);
+            }
+            if img.tails.is_some() {
+                img.tails = tails_now;
             }
             if let Some(depth) = &mut img.depth {
                 for c in &change.depth {
@@ -1066,6 +1246,12 @@ pub(crate) mod tests {
     #[test]
     fn wifimg_fiximgk_feed_domains() {
         use crate::seal_audit::{AuditMode, Proofs, catalogues, verify};
+        // The census fixture reads the device context, which another test used to start: with a narrow filter this one ran alone and panicked
+        // "Vulkan not initialized". It starts the context itself and is skipped on a machine with no Vulkan device (as `fixrsparse2_strict_keeps...`).
+        if let Err(e) = crate::gpu::vk::init() {
+            eprintln!("wifimg_fiximgk_feed_domains skipped: no Vulkan device ({e})");
+            return;
+        }
         let catalogue = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wifimg").unwrap();
         let keys = [CENSUS_EMPTY_ROW, CENSUS_DEDUP_ROW, CENSUS_PRIMARY_ROW, CENSUS_SECONDARY_ROW];
         let rows: Vec<_> = catalogue.catalogue_rows().unwrap().into_iter()
@@ -1129,6 +1315,99 @@ pub(crate) mod tests {
         state[2].1 = Residency::NonResident;
         f.register(SparseId(1), vk::Image::from_raw(img), BASE, BASE + 4 * SLOT, Box::new(Slots { base: BASE, n: 4 }), state, 0);
         (f, Log::new(8), Mem::new(&[slot(2)]), Rec::default())
+    }
+
+    #[test]
+    fn compare_snapshot_maps_only_block_the_current_source() {
+        let (mut feed, log, mem, mut io) = pool(7);
+        let range = (BASE, BASE + 4 * SLOT);
+        let owner = Some((SparseId(1), vk::Image::from_raw(7)));
+        let check = |feed: &Feed, since| feed.snapshot_map_ready(&log, range, owner, since);
+
+        assert_eq!(check(&feed, Some(0)), Ok(()));
+        assert_eq!(log.since_calls.get(), 0);
+        log.change(range.1, range.1 + SLOT);
+        assert!(feed.gate().moved(&log), "the old global gate refuses an adjacent map");
+        assert_eq!(check(&feed, Some(0)), Ok(()));
+        assert_eq!(check(&feed, None), Err("prt_remap"));
+        assert_eq!(feed.snapshot_map_ready(&log, range, Some((SparseId(1), vk::Image::from_raw(8))), Some(0)), Err("prt_feed_owner"));
+
+        log.change(range.1 - 1, range.1 + SLOT);
+        assert_eq!(check(&feed, Some(0)), Err("prt_write_remapped"));
+        assert_eq!(check(&feed, Some(2)), Err("prt_remap"));
+        feed.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(check(&feed, Some(0)), Err("prt_write_remapped"));
+        assert_eq!(check(&feed, Some(2)), Ok(()));
+
+        for _ in 0..9 {
+            log.change(range.1, range.1 + SLOT);
+        }
+        assert_eq!(check(&feed, Some(2)), Err("prt_map_history"));
+        assert_eq!(check(&feed, Some(11)), Err("prt_remap"));
+    }
+
+    #[test]
+    fn compare_snapshot_maps_read_the_exact_poll_history_past_the_short_window() {
+        // The kernel keeps a short window for `changes_since` and a longer exact one for the poll.
+        struct Short<'a>(&'a Log);
+        impl MapLog for Short<'_> {
+            fn generation(&self) -> u64 { self.0.generation() }
+            fn changes_since(&self, _: u64) -> Option<(u64, Vec<MapEvent>)> { None }
+            fn poll_changes_since(&self, g: u64) -> Option<(u64, Vec<MapEvent>)> { self.0.changes_since(g) }
+        }
+        let (feed, log, _, _) = pool(7);
+        let range = (BASE, BASE + 4 * SLOT);
+        let owner = Some((SparseId(1), vk::Image::from_raw(7)));
+        let short = Short(&log);
+        for _ in 0..3 {
+            log.change(range.1, range.1 + SLOT);
+        }
+        assert_eq!(feed.snapshot_map_ready(&short, range, owner, Some(0)), Ok(()));
+        log.change(range.1 - 1, range.1 + SLOT);
+        assert_eq!(feed.snapshot_map_ready(&short, range, owner, Some(0)), Err("prt_write_remapped"));
+        for _ in 0..8 {
+            log.change(range.1, range.1 + SLOT);
+        }
+        assert_eq!(feed.snapshot_map_ready(&short, range, owner, Some(0)), Err("prt_map_history"));
+    }
+
+    #[test]
+    fn compare_snapshot_witness_outlasts_unrelated_publications_and_fails_closed_on_gaps() {
+        let (mut feed, log, mem, mut io) = pool(7);
+        let range = (BASE, BASE + 4 * SLOT);
+        let owner = Some((SparseId(1), vk::Image::from_raw(7)));
+        let check = |feed: &Feed, since| feed.snapshot_map_ready(&log, range, owner, Some(since));
+        let far = |feed: &mut Feed, io: &mut Rec, n: usize, poll: bool| {
+            for _ in 0..n {
+                log.change(BASE + 10 * SLOT, BASE + 11 * SLOT);
+                if poll {
+                    feed.poll(&log, &mem.answer(), io);
+                }
+            }
+        };
+        // Twenty unrelated publications, each polled, outlast the eight-entry ring.
+        far(&mut feed, &mut io, 20, true);
+        assert_eq!(check(&feed, 0), Ok(()));
+        // A change of the source is refused while pending and after the ring forgot it.
+        log.change(slot(3).0, slot(3).1);
+        assert_eq!(check(&feed, 0), Err("prt_write_remapped"));
+        feed.poll(&log, &mem.answer(), &mut io);
+        far(&mut feed, &mut io, 20, true);
+        assert_eq!(check(&feed, 0), Err("prt_write_remapped"));
+        assert_eq!(check(&feed, 21), Ok(()));
+        // A poll that lost the log restarts the witness.
+        far(&mut feed, &mut io, 9, false);
+        feed.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(feed.take_notes().overflow, 1);
+        assert_eq!(check(&feed, 21), Err("prt_map_history"));
+        assert_eq!(check(&feed, 50), Ok(()));
+        // A registration again (a reused allocation) starts a witness of its own.
+        let mut state = all_resident(4);
+        state[2].1 = Residency::NonResident;
+        feed.register(SparseId(1), vk::Image::from_raw(7), BASE, BASE + 4 * SLOT, Box::new(Slots { base: BASE, n: 4 }), state, 50);
+        far(&mut feed, &mut io, 20, true);
+        assert_eq!(check(&feed, 49), Err("prt_map_history"));
+        assert_eq!(check(&feed, 50), Ok(()));
     }
 
     /// The game maps a slot and then unmaps it: a bind list, then an unbind list; a poll that holds both kinds puts the unbinds first.
@@ -1232,6 +1511,80 @@ pub(crate) mod tests {
 
     /// Must change nothing: the generation did not move, so one `generation()` call and nothing else; a gate with no image ignores a moved map.
     #[test]
+    fn sparse_overflow_keeps_only_protected_resident_depth_backing() {
+        use crate::mem::{BackingRun, DirectBacking};
+
+        struct SnapshotLog(Log, RefCell<Vec<BackingRun>>);
+        impl MapLog for SnapshotLog {
+            fn generation(&self) -> u64 {
+                self.0.generation()
+            }
+
+            fn changes_since(&self, generation: u64) -> Option<(u64, Vec<MapEvent>)> {
+                self.0.changes_since(generation)
+            }
+
+            fn direct_runs(&self, generation: u64, _: &[(u64, u64)]) -> Option<Vec<BackingRun>> {
+                (generation == self.generation()).then(|| self.1.borrow().clone())
+            }
+        }
+
+        let runs = (0..4).map(|layer| {
+            let (guest, _) = slot(layer);
+            BackingRun {
+                guest,
+                writer_protected: true,
+                backing: DirectBacking { physical: SLOT * layer, len: SLOT, lifetime: layer + 1, exposure: 1 },
+            }
+        }).collect();
+        let log = SnapshotLog(Log::new(1), RefCell::new(runs));
+        let mut feed = Feed::new();
+        let id = SparseId(1);
+        feed.register(id, vk::Image::from_raw(7), BASE, slot(3).1, Box::new(Slots { base: BASE, n: 4 }), all_resident(4), 0);
+        feed.register_depth(&log, BASE, id, 0, None);
+        let original = log.1.borrow()[0].backing;
+        {
+            let mut runs = log.1.borrow_mut();
+            runs[1].backing.lifetime += 4;
+            runs[2].writer_protected = false;
+            runs.pop();
+        }
+        log.0.change(slot(1).0, slot(3).1);
+        log.0.change(0x1000, 0x2000); // drops the first event
+        let mem = Mem::new(&[slot(3)]);
+        let mut io = Rec::default();
+        let out = feed.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(feed.take_notes().overflow, 1);
+        assert_eq!(out.changes.len(), 1);
+        let change = &out.changes[0];
+        assert_eq!(change.mapped, [unit(1), unit(2)]);
+        assert_eq!(change.unmapped, [unit(3)]);
+        assert!(change.depth.iter().all(|change| change.old == UnitBacking::default()));
+        assert_eq!(feed.images[&(BASE, id)].depth.as_ref().unwrap()[&unit(0)].primary, Some(original));
+        assert_eq!(io.lists[0].1.0, [(unit(3), None)]);
+        assert!(feed.poll(&log, &mem.answer(), &mut io).changes.is_empty());
+    }
+
+    #[test]
+    fn sparse_overflow_proof_requires_every_backing_fragment() {
+        use crate::mem::{BackingRun, DirectBacking};
+        let run = BackingRun {
+            guest: BASE,
+            backing: DirectBacking { physical: SLOT, len: SLOT, lifetime: 1, exposure: 2 },
+            writer_protected: true,
+        };
+        let next = BackingRun {
+            guest: BASE + SLOT,
+            backing: DirectBacking { physical: 2 * SLOT, ..run.backing },
+            ..run
+        };
+        let end = BASE + 2 * SLOT;
+        assert_eq!(find_protected_backing(&[run, next], BASE, end), Some(DirectBacking { len: 2 * SLOT, ..run.backing }));
+        assert_eq!(find_protected_backing(&[run, BackingRun { writer_protected: false, ..next }], BASE, end), None);
+        assert_eq!(find_protected_backing(&[run], BASE, end), None);
+    }
+
+    #[test]
     fn an_unmoved_map_costs_one_load_and_no_lock() {
         let (mut f, log, mem, mut io) = pool(7);
         let out = f.poll(&log, &mem.answer(), &mut io);
@@ -1286,6 +1639,99 @@ pub(crate) mod tests {
         log.change(BASE, BASE + 4 * SLOT);
         let out = f.poll(&log, &mem.answer(), &mut io);
         assert_eq!(out.changes[0].mapped, vec![unit(0), unit(1), unit(3)]);
+    }
+
+    /// An image of `n` layers whose tails share one `SINGLE_MIPTAIL` region: one part, `Tail(0)`, resident while any layer's slot (at `base + layer * SLOT`)
+    /// holds a mapped byte; the layers' own states are `tail_layers`.
+    struct SharedTail {
+        base: u64,
+        n: u32,
+    }
+    impl SharedTail {
+        fn layers(&self, nonres: &[(u64, u64)]) -> Vec<Residency> {
+            (0..self.n).map(|l| {
+                let (s, e) = (self.base + l as u64 * SLOT, self.base + (l as u64 + 1) * SLOT);
+                let covered: u64 = nonres.iter().map(|&(a, b)| b.min(e).saturating_sub(a.max(s))).sum();
+                if covered == SLOT { Residency::NonResident } else { Residency::Resident }
+            }).collect()
+        }
+    }
+    impl UnitMap for SharedTail {
+        fn units(&self, nonres: &[(u64, u64)]) -> Result<Vec<(Part, Residency)>, &'static str> {
+            let held = if self.layers(nonres).contains(&Residency::Resident) { Residency::Resident } else { Residency::NonResident };
+            Ok(vec![(Part::Tail(Tail { layer: 0 }), held)])
+        }
+        fn extent(&self, part: Part) -> Option<(u64, u64)> {
+            matches!(part, Part::Tail(_)).then_some((self.base, self.base + self.n as u64 * SLOT))
+        }
+        fn tail_layers(&self, nonres: &[(u64, u64)]) -> Option<Vec<Residency>> {
+            Some(self.layers(nonres))
+        }
+    }
+
+    fn shared_tail(n: u32, followed: bool) -> (Feed, Log, Mem, Rec) {
+        let mut f = Feed::new();
+        let region = vec![(Part::Tail(Tail { layer: 0 }), Residency::Resident)];
+        f.register(SparseId(1), vk::Image::from_raw(1), BASE, BASE + n as u64 * SLOT, Box::new(SharedTail { base: BASE, n }), region, 0);
+        if followed {
+            f.register_tail_layers(BASE, SparseId(1), vec![Residency::Resident; n as usize]);
+        }
+        (f, Log::new(8), Mem::new(&[]), Rec::default())
+    }
+
+    /// A shared tail region is bound whole: a layer's map change that leaves the region as it was is no bind, but the layer is reported (its texels are read
+    /// again), and the region's own change is a bind and a report of every layer that moved.
+    #[test]
+    fn a_followed_shared_tail_reports_each_layer_that_moves_without_a_bind() {
+        let (res, non) = (Residency::Resident, Residency::NonResident);
+        let region = Part::Tail(Tail { layer: 0 });
+        let (mut f, log, mem, mut io) = shared_tail(4, true);
+        // Nothing moved: still every layer mapped.
+        log.change(BASE, BASE + 4 * SLOT);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!((out.changes.len(), out.refused.len(), io.lists.len()), (0, 0, 0));
+        // Layers 2 and 3 unmapped: the region keeps memory for layers 0 and 1, so there is no bind, and the two layers are named.
+        *mem.0.borrow_mut() = vec![(slot(2).0, slot(3).1)];
+        log.change(slot(2).0, slot(3).1);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!((out.changes.len(), out.refused.len(), io.lists.len()), (1, 0, 0));
+        let c = &out.changes[0];
+        assert_eq!((c.mapped.clone(), c.unmapped.clone(), c.tails.clone(), c.bind_value), (vec![], vec![], vec![(2, non), (3, non)], 0));
+        // The same map seen again is no change.
+        log.change(slot(2).0, slot(3).1);
+        assert_eq!(f.poll(&log, &mem.answer(), &mut io).changes.len(), 0);
+        // Layer 3 mapped again: only it moves.
+        *mem.0.borrow_mut() = vec![slot(2)];
+        log.change(slot(3).0, slot(3).1);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!((out.changes[0].tails.clone(), io.lists.len()), (vec![(3, res)], 0));
+        // Every layer unmapped: the region is unbound and every layer that held a mapped byte moves.
+        *mem.0.borrow_mut() = vec![(BASE, BASE + 4 * SLOT)];
+        log.change(BASE, BASE + 4 * SLOT);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        let c = &out.changes[0];
+        assert_eq!((c.unmapped.clone(), c.tails.clone(), io.lists.len()), (vec![region], vec![(0, non), (1, non), (3, non)], 1));
+        // One layer mapped again: the region is bound again, and the layer is named with it.
+        *mem.0.borrow_mut() = vec![(BASE, BASE + SLOT), (slot(2).0, slot(3).1)];
+        log.change(BASE, BASE + 4 * SLOT);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        let c = &out.changes[0];
+        assert_eq!((c.mapped.clone(), c.tails.clone(), io.lists.len(), out.refused.len()), (vec![region], vec![(1, res)], 2, 0));
+    }
+
+    /// An image whose shared tail layers are not followed cannot hold layers in different states: the change is refused by name and nothing is bound.
+    #[test]
+    fn an_unfollowed_shared_tail_refuses_layers_that_differ() {
+        let (mut f, log, mem, mut io) = shared_tail(4, false);
+        *mem.0.borrow_mut() = vec![(slot(2).0, slot(3).1)];
+        log.change(slot(2).0, slot(3).1);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!((out.changes.len(), out.refused.clone(), io.lists.len()), (0, vec![(SparseId(1), name::PRT_SPARSE_SINGLE_MIPTAIL)], 0));
+        // The layers that agree are no refusal: every layer unmapped is the region's own unbind.
+        *mem.0.borrow_mut() = vec![(BASE, BASE + 4 * SLOT)];
+        log.change(BASE, BASE + 4 * SLOT);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!((out.changes[0].unmapped.clone(), out.changes[0].tails.clone(), out.refused.len(), io.lists.len()), (vec![Part::Tail(Tail { layer: 0 })], vec![], 0, 1));
     }
 
     /// Replay: the units a `mapchg` range meets are counted once and never bound; a range outside, an empty list and a second call count nothing; a

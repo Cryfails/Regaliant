@@ -85,16 +85,26 @@ pub(super) fn empty() -> OneRun {
 fn depthslice4_target_pair_swizzle_samples_and_extent_table() {
     for z in 0..4 {
         for s in [false, true] {
-            let picked = depth_target_spec(&db(z, s, false, false)).map(|t| t.format);
+            // A parallel Vulkan test can initialize a device without D16+S8. The exact
+            // storage table describes an adapter that exposes every listed format.
+            let regs = db(z, s, false, false);
+            let picked = depth_formats::with_made_up_offer(depth_formats::DepthOffer::ALL, || {
+                depth_target_spec(&regs).map(|t| t.format)
+            });
             let expect = match (z, s) {
                 (0, false) => Err(name::TARGET_UNBOUND),
                 (1, false) => Ok(vk::Format::D16_UNORM),
-                (2, false) => Err(name::TARGET_FORMAT),
+                (2, false) => Ok(vk::Format::X8_D24_UNORM_PACK32),
+                (1, true) => Ok(vk::Format::D16_UNORM_S8_UINT),
+                (2, true) => Ok(vk::Format::D24_UNORM_S8_UINT),
                 (3, false) => Ok(vk::Format::D32_SFLOAT),
                 (3, true) => Ok(vk::Format::D32_SFLOAT_S8_UINT),
+                (0, true) => Ok(vk::Format::S8_UINT),
                 _ => Err(name::TARGET_ZS_FORMAT),
             };
             assert_eq!(picked, expect);
+            // The source representation must stay identical on the process's actual device.
+            assert_eq!(depth_target_spec(&regs).map(|t| t.guest_format()), expect);
         }
     }
     for log in 0..4 {
@@ -122,9 +132,24 @@ fn depthslice4_target_pair_swizzle_samples_and_extent_table() {
     set(&mut r, 0x28008, 0xc0ff_ffff);
     let (t, d) = attachment(&r).unwrap();
     assert_eq!((t.base, t.slice, t.layers), (DEPTH | 1 << 40, 8191, 8192));
-    assert_eq!(d.depth.range().len, 8192 * d.depth.slice_stride());
+    assert_eq!(d.dz().range().len, 8192 * d.dz().slice_stride());
     set(&mut r, 0x28008, 1);
     assert_eq!(attachment(&r), Err(name::TARGET_VIEW));
+}
+
+#[test]
+fn depthslice4_target_pair_uses_wider_storage_only_when_required() {
+    use depth_formats::{with_made_up_offer, DepthConv, DepthOffer};
+    let regs = db(1, true, false, false);
+    for (d16_s8, held, conv) in [
+        (false, vk::Format::D32_SFLOAT_S8_UINT, DepthConv::Unorm16InF32),
+        (true, vk::Format::D16_UNORM_S8_UINT, DepthConv::Exact),
+    ] {
+        let offer = DepthOffer { d16_s8, ..DepthOffer::ALL };
+        let t = with_made_up_offer(offer, || depth_target_spec(&regs)).unwrap();
+        assert_eq!((t.guest_format(), t.format, t.conv), (vk::Format::D16_UNORM_S8_UINT, held, conv));
+        assert!(t.stencil && t.has_depth());
+    }
 }
 
 #[test]
@@ -149,7 +174,7 @@ fn depthslice4_target_rebind_d16_control_and_depth_only_htile() {
         for stencil_plain in [false, true] {
             let valid = db(3, true, enabled, stencil_plain);
             let (_, d) = attachment(&valid).unwrap();
-            assert_eq!(d.depth.is_plain(), !enabled);
+            assert_eq!(d.dz().is_plain(), !enabled);
             assert_eq!(d.stencil.unwrap().is_plain(), !enabled || stencil_plain);
             let mut bad = valid.clone();
             set(&mut bad, 0x28ABC, 0);
@@ -211,13 +236,42 @@ fn depthslice4_msaa_htile_clear_requires_layout_before_claiming_the_fill() {
 }
 
 #[test]
+fn htile_growth_compares_only_untouched_layers_and_never_picks_a_conflict() {
+    let mut regs = db(3, false, true, true);
+    set(&mut regs, 0x28008, 2 | (2 << 13));
+    let (t, proof) = attachment(&regs).unwrap();
+    let mut plan = target_plan(t, proof);
+    plan.skip_layers = 1;
+    let plane = proof.plane(DsPlane::Depth).unwrap();
+    let meta = |layer| plane.htile_layers((layer, 1)).unwrap();
+    let saved = packed(DEPTH, vk::Format::R32_SFLOAT, &0.5f32.to_le_bytes(), 3);
+    let mut other = saved.clone();
+    other.data[64 * 64 * 4] ^= 1;
+    let legacy = SavedPlaneLayouts { allow_consumer_layout: true, ..Default::default() };
+    let mut arena = Packed { records: vec![(saved, legacy), (other, legacy)], rewrites: vec![meta(0)] };
+    let choose = |a: &Packed, layer| depth_layout::select_saved_range(a, &plan, DsPlane::Depth,
+        &TransferCaps::default, None, Some(layer)).map(|s| s.is_some());
+    for _ in 0..2 {
+        assert_eq!(choose(&arena, 0), Ok(false));
+        assert_eq!(choose(&arena, 1), Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
+        assert_eq!(choose(&arena, 2), Ok(true));
+        arena.records.reverse();
+    }
+    for r in [meta(2), plane.layer_range(2).unwrap()] {
+        arena.rewrites.push(r);
+        assert_eq!(choose(&arena, 2), Ok(false));
+        arena.rewrites.pop();
+    }
+}
+
+#[test]
 fn depthslice4_growth_checks_prefix_and_all_destination_ranges() {
     let rec = NoteRecorder::default();
     for (stencil, htile) in [(false, false), (true, false), (true, true)] {
         let (t, d) = attachment(&db(3, stencil, htile, false)).unwrap();
         let mut images = store_for(t, d);
         let bigger = images.preflight_growth(t.base, 3, false, &rec).unwrap().unwrap();
-        assert_eq!(bigger.depth.range().len, 3 * d.depth.range().len);
+        assert_eq!(bigger.dz().range().len, 3 * d.dz().range().len);
         assert_eq!(bigger.stencil.map(|s| s.range().len), d.stencil.map(|s| 3 * s.range().len));
         assert_eq!(bigger.htile_range().map(|m| m.len), d.htile_range().map(|m| 3 * m.len));
         assert!(d.check_rebind(bigger).is_ok());
@@ -331,7 +385,7 @@ fn depthslice4_bindless_checks_second_slot_before_consuming_the_first() {
 fn depthslice4_depth_refill_cannot_consume_a_mark_for_an_unproved_view() {
     let (t, d) = attachment(&db(1, false, false, false)).unwrap();
     let mut im = store_for(t, d);
-    let r = d.depth.range();
+    let r = d.dz().range();
     im.refill_mark(r);
     let arena = empty();
     let caps = TransferCaps::default();
@@ -368,11 +422,49 @@ fn packed(base: u64, f: vk::Format, texel: &[u8], layers: u32) -> SavedTexels {
 }
 
 #[test]
+fn htile_growth_restores_gap_only_on_unproven_layers() {
+    let mut regs = db(3, false, true, true);
+    set(&mut regs, 0x28008, 2 | (2 << 13));
+    set(&mut regs, 0x2802C, 0.375f32.to_bits());
+    let (t, proof) = attachment(&regs).unwrap();
+    let meta = htile_bind(&regs, &t);
+    let stride = meta.size.unwrap() / u64::from(t.layers);
+    let mut plan = target_plan(t, proof);
+    plan.skip_layers = 1;
+    for global in [false, true] {
+        let mut images = NativeImages::new();
+        images.refills.transfer_caps = Some(TransferCaps::default());
+        let mut entry = retained(t, proof);
+        entry.depth_contents = DepthContents::initial(&plan, true, false);
+        entry.pending = vec![name::TARGET_HTILE.into()];
+        if global { entry.pending.push(hole::ARENA_GAP.into()); }
+        images.refills.meta.add(meta.base + 2 * stride, meta.base + 3 * stride, metaclear::htile_word(0.375, false));
+        let arena = Packed { records: Vec::new(), rewrites: Vec::new() };
+        let mut rec = NoteRecorder::default();
+        let mut holes = HoleList::default();
+        images.restore_single_sample_htile(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &plan, &mut entry);
+        assert!(entry.pending.iter().any(|n| n == hole::ARENA_GAP));
+        images.surf_insert(t.base, entry);
+        assert!(!images.depth_start_holes(t.base, (2, 1), false).is_empty());
+        let (fill, slices, value) = meta.depth_clear(&images.refills.meta, &t, 3).unwrap();
+        assert_eq!(slices, (2, 1));
+        let job = DepthClearJob { image: vk::Image::null(), target: t, meta, fill, slices, value };
+        images.claim_depth_clear(&job).unwrap();
+        images.finish_depth_clear(job);
+        assert_eq!(images.depth_start_holes(t.base, (2, 1), false).is_empty(), !global);
+        for layers in [(1, 1), (1, 2)] {
+            assert!(images.depth_start_holes(t.base, layers, false).iter().any(|h| h.name == hole::ARENA_GAP));
+        }
+        images.active.surfaces.clear();
+    }
+}
+
+#[test]
 fn depthslice4_saved_depth_selection_fallback_ambiguity_and_restricted_range() {
     let (t, d) = attachment(&db(3, false, false, false)).unwrap();
     let mut p = target_plan(t, d);
     let record = packed(DEPTH, vk::Format::R32_SFLOAT, &0.5f32.to_le_bytes(), 2);
-    let proof = SavedDepthLayout { sw_mode: 24, bytes: 2 * d.depth.range().len, linear_pitch: None, htile: None };
+    let proof = SavedDepthLayout { sw_mode: 24, bytes: 2 * d.dz().range().len, linear_pitch: None, htile: None };
     let exact = SavedPlaneLayouts { depth: Some(proof), ..Default::default() };
     let wrong = SavedPlaneLayouts { depth: Some(SavedDepthLayout { sw_mode: 27, ..proof }), ..Default::default() };
     let mut a = Packed { records: vec![(record.clone(), wrong), (record.clone(), exact)], rewrites: Vec::new() };
@@ -400,9 +492,9 @@ fn depthslice4_saved_depth_selection_fallback_ambiguity_and_restricted_range() {
     p.layers = 2;
     p.skip_layers = 1;
     a.records = vec![(record, exact)];
-    a.rewrites.push(d.depth.range());
+    a.rewrites.push(d.dz().range());
     assert!(pick(&a, &p, DsPlane::Depth, &range, None).unwrap().is_some());
-    a.rewrites.push(GuestRange { base: DEPTH + d.depth.range().len, len: 1 });
+    a.rewrites.push(GuestRange { base: DEPTH + d.dz().range().len, len: 1 });
     assert_eq!(pick(&a, &p, DsPlane::Depth, &range, None), Ok(None));
 }
 
@@ -563,7 +655,7 @@ fn depthslice4_plane_handoff_matches_the_written_layout_and_the_destination() {
     im.refills.transfer_caps = Some(TransferCaps::default());
     im.surf_insert(DEPTH, source);
     assert_eq!(im.preflight_imports(&t, d), Ok(()));
-    im.active.surfaces.get_mut(&DEPTH).unwrap().slice = Some(d.depth.slice_stride() / 2);
+    im.active.surfaces.get_mut(&DEPTH).unwrap().slice = Some(d.dz().slice_stride() / 2);
     assert_eq!(im.preflight_imports(&t, d), Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
     im.active.surfaces.clear();
 }
@@ -618,7 +710,7 @@ fn depthfix_plain_htile_view_requires_the_latest_texels_of_each_requested_layer(
             let storage = images.survey_texture(&whole, true, uses);
             let wrong_meta = images.survey_texture(&wrong_meta, false, uses);
 
-            let range = proof.depth.htile_layers((0, 1)).unwrap();
+            let range = proof.dz().htile_layers((0, 1)).unwrap();
             images.skipped_wrote(range, false, &[]);
             let skipped_full = images.survey_texture(&whole, false, uses);
             let skipped_outside_view = images.survey_texture(&last, false, uses);
@@ -697,9 +789,10 @@ fn depthslice4_auxiliary_buffers_and_neighboring_ranges() {
     let stencil = GuestRange { base: STENCIL + 2, len: 1 };
     let neighbor = GuestRange { base: META + d.htile_range().unwrap().len, len: 1 };
     assert_eq!(im.guest_sync_refusal_of(&arena, meta), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
-    assert_eq!(im.guest_sync_refusal_of(&arena, stencil), Some(name::IMAGE_GUEST_DEPTH_UNSERVED));
+    assert_eq!(im.guest_sync_refusal_of(&arena, stencil), None, "no stencil writer yet");
     assert_eq!(im.guest_sync_refusal_of(&arena, neighbor), None);
     im.mark_depth_cover(DEPTH, 0, (0, 1), vk::ImageAspectFlags::STENCIL, Must::Nothing);
+    assert_eq!(im.guest_sync_refusal_of(&arena, stencil), Some(name::IMAGE_GUEST_DEPTH_UNSERVED), "the written HTILE layer is not known expanded");
     assert!(!im.contents.ledger.latest_layer.contains_key(&(DEPTH, 0)));
     assert_eq!(im.active.surfaces[&DEPTH].cells_meeting(&[(meta.base, meta.base + meta.len)]).unwrap(), BTreeSet::from([(0, 0)]));
     im.refill_mark(neighbor);
@@ -765,7 +858,7 @@ fn depthslice6_saved_depth_accepts_supported_consumer_swizzles_and_leaves_explic
             };
             let p = target_plan(t, layout);
             let proof = SavedDepthLayout {
-                sw_mode: mode, bytes: layout.depth.range().len,
+                sw_mode: mode, bytes: layout.dz().range().len,
                 linear_pitch: None, htile: None,
             };
             let mut arena = Packed { records: vec![(record.clone(), legacy)], rewrites: Vec::new() };

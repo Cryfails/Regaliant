@@ -334,7 +334,7 @@ impl FlipSink for ShotSink {
             self.shared.counts.lock().unwanted += 1;
             return;
         }
-        let Some(ticket) = ticket else {
+        let Some(mut ticket) = ticket else {
             self.shared.counts.lock().no_ticket += 1;
             return;
         };
@@ -342,6 +342,8 @@ impl FlipSink for ShotSink {
         self.shared.counts.lock().ticketed += 1;
         match submit_with(&*self.ops, &ticket) {
             Ok((layout, finish)) => {
+                // The read is already queued. Only the host buffer and the output metadata are needed on the shot thread.
+                ticket.lease = None;
                 *self.shared.open.lock() += 1;
                 let sent = self.tx.lock().as_ref().map(|tx| tx.send(Job { layout, finish, ticket, path: path.clone() }).is_ok()).unwrap_or(false);
                 if !sent {
@@ -386,7 +388,7 @@ mod tests {
     }
 
     fn ticket(format: avk::Format, w: u32, h: u32) -> Ticket {
-        Ticket { image: 0, format: format.as_raw(), width: w, height: h, index: 0, output: crate::gpu::vk::present::Output::SDR }
+        Ticket { image: 0, format: format.as_raw(), width: w, height: h, index: 0, output: crate::gpu::vk::present::Output::SDR, lease: None }
     }
 
     fn word(a: u32, r: u32, g: u32, b: u32, r_low: bool) -> [u8; 4] {

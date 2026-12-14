@@ -23,6 +23,8 @@ pub(in crate::gpu::native_frame::images) enum Home {
     Arena,
     /// One (level, layer) of the image of the surface at `base`.
     Cell { base: u64, level: u32, layer: u32 },
+    /// The stencil aspect of a depth image at `base`, in the guest layout of this layer.
+    Stencil { base: u64, layer: u32 },
     /// Some cell of the surface at `base` (a write that named no level, or more cells than `CELL_LIMIT`): the whole span of the
     /// surface's range.
     Surface { base: u64 },
@@ -46,13 +48,19 @@ pub(in crate::gpu::native_frame::images) struct WriteHomes {
     /// Test and census only: spans put, and writes through a surface whose layout gives no bytes (no span to put).
     pub(in crate::gpu::native_frame::images) puts: u64,
     pub(in crate::gpu::native_frame::images) unplaced: u64,
+    /// (cell stamp, cell start) to (cell end, the older arena pieces the cell was put over): `put_cell`, `under`.
+    under: BTreeMap<(u64, u64), (u64, Vec<(u64, u64, u64)>)>,
 }
+
+/// The most arena pieces kept under one cell, and the most cells kept with them (the oldest stamp goes first).
+const UNDER_PIECES: usize = 8;
+const UNDER_LIMIT: usize = 4096;
 
 impl WriteHomes {
     #[cfg(test)]
     pub(in crate::gpu::native_frame::images) fn assert_cold(&self) {
-        let Self { map, last, puts, unplaced } = self;
-        assert!(map.is_empty() && last.is_none());
+        let Self { map, last, puts, unplaced, under } = self;
+        assert!(map.is_empty() && last.is_none() && under.is_empty());
         assert_eq!((*puts, *unplaced), (0, 0));
     }
 
@@ -79,6 +87,10 @@ impl WriteHomes {
     /// Puts `home` as the newest holder of `[start, end)` at `stamp`, over whatever held pieces of it before (a piece that
     /// straddles an edge is cut). A write of another home than the last recorded image write forgets that write.
     pub(in crate::gpu::native_frame::images) fn put(&mut self, start: u64, end: u64, home: Home, stamp: u64) {
+        self.put_with_padding(start, end, home, stamp, false);
+    }
+
+    fn put_with_padding(&mut self, start: u64, end: u64, home: Home, stamp: u64, remember: bool) {
         if start >= end {
             return;
         }
@@ -86,6 +98,27 @@ impl WriteHomes {
         self.puts += 1;
         let from = self.map.range(..=start).next_back().map_or(0, |(&k, _)| k);
         let hit: Vec<(u64, (u64, Home, u64))> = self.map.range(from..end).filter(|(_, v)| v.0 > start).map(|(s, v)| (*s, *v)).collect();
+        // The interval walk already has the exact overwritten rows. Keep
+        // only older arena ranges for a padded cell. Never retain a prefix
+        // of a fragmented set as if it were complete.
+        if remember && stamp != 0 {
+            let mut below = Vec::new();
+            for &(s, (e, h, st)) in &hit {
+                if h == Home::Arena && st != 0 && st < stamp {
+                    if below.len() == UNDER_PIECES {
+                        below.clear();
+                        break;
+                    }
+                    below.push((s.max(start), e.min(end), st));
+                }
+            }
+            if !below.is_empty() {
+                if self.under.len() >= UNDER_LIMIT {
+                    self.under.pop_first();
+                }
+                self.under.insert((stamp, start), (end, below));
+            }
+        }
         for (s, (e, h, st)) in hit {
             self.map.remove(&s);
             if s < start {
@@ -96,6 +129,36 @@ impl WriteHomes {
             }
         }
         self.map.insert(start, (end, home, stamp));
+    }
+
+    /// Record the previous arena pieces for a padded cell without a second
+    /// walk. Only the current mapped fill can supply the untouched bytes.
+    pub(in crate::gpu::native_frame::images) fn put_cell(&mut self, start: u64, end: u64, home: Home, stamp: u64) {
+        self.put_with_padding(start, end, home, stamp, true);
+    }
+
+    /// The arena pieces `put_cell` kept under the cell put at `stamp`, cut to `[start, end)`, while that cell is the one home
+    /// of every byte of it. None: no such cell, or a later write took part of the span.
+    pub(in crate::gpu::native_frame::images) fn under(&self, start: u64, end: u64, stamp: u64) -> Option<Vec<(u64, u64, u64)>> {
+        let pieces = self.pieces(start, end);
+        let [(a, b, Home::Cell { .. }, s)] = pieces[..] else { return None };
+        let (_, (stop, below)) = self.under.range((stamp, 0)..=(stamp, start)).next_back()?;
+        if (a, b, s) != (start, end, stamp) || *stop < end {
+            return None;
+        }
+        Some(below.iter().filter_map(|&(lo, hi, at)| {
+            let (lo, hi) = (lo.max(start), hi.min(end));
+            (lo < hi).then_some((lo, hi, at))
+        }).collect())
+    }
+
+    /// First four clipped ownership intervals only, with explicit truncation.
+    pub(in crate::gpu::native_frame::images) fn trace_sample(&self, start: u64, end: u64) -> (Vec<Piece>, bool) {
+        let from = self.map.range(..=start).next_back().map_or(start, |(&k, _)| k);
+        let mut rows = self.map.range(from..end).filter(|(_, v)| v.0 > start)
+            .map(|(&s, &(e, h, st))| (s.max(start), e.min(end), h, st));
+        let sample = rows.by_ref().take(4).collect();
+        (sample, rows.next().is_some())
     }
 
     /// The pieces of the table inside `[start, end)`, cut to it, in address order. Bytes no home was put on are not listed.
@@ -141,6 +204,28 @@ impl WriteHomes {
         at >= end
     }
 
+    /// The RGB store deliberately leaves an unknown byte home. The same
+    /// unsplit interval and stamp must still be present. Any later write,
+    /// even another unknown or an alias covering one byte, breaks this test.
+    pub(in crate::gpu::native_frame::images) fn holds_rgb_marker(&self, start: u64, end: u64, stamp: u64) -> bool {
+        start < end && self.map.get(&start) == Some(&(end, Home::Unknown(hole::IMAGE_CONTENTS_UNPROVEN), stamp))
+    }
+
+    /// A single, still intact arena write predates the image stamp. This does
+    /// not prove the image copied that fill or that the arena has no pending work.
+    pub(in crate::gpu::native_frame::images) fn intact_arena_before(&self, start: u64, end: u64, stamp: u64) -> bool {
+        self.single_arena_stamp(start, end).is_some_and(|at| at < stamp)
+    }
+
+    /// The exact write still owns every byte in this clip.
+    pub(in crate::gpu::native_frame::images) fn single_arena_stamp(&self, start: u64, end: u64) -> Option<u64> {
+        if start >= end {
+            return None;
+        }
+        let (_, &(stop, home, stamp)) = self.map.range(..=start).next_back()?;
+        (stop >= end && home == Home::Arena && stamp != 0).then_some(stamp)
+    }
+
     /// The greatest stamp of a piece inside `[start, end)` (the newest write that met it), None when no home was put there.
     pub(in crate::gpu::native_frame::images) fn newest_stamp(&self, start: u64, end: u64) -> Option<u64> {
         self.pieces(start, end).into_iter().map(|p| p.3).max()
@@ -166,6 +251,20 @@ mod tests {
         // A piece that wholly covers older ones takes them all.
         h.put(0x0800, 0x4000, Home::Unknown("read_before_write"), 4);
         assert_eq!(h.pieces(0x0, 0x5000), vec![(0x0800, 0x4000, Home::Unknown("read_before_write"), 4)]);
+    }
+
+    #[test]
+    fn intact_arena_before_requires_one_older_home_without_a_cut() {
+        let mut h = WriteHomes::default();
+        h.put(8, 80, Home::Arena, 4);
+        assert!(h.intact_arena_before(16, 64, 5));
+        assert!(!h.intact_arena_before(16, 64, 4));
+        assert!(!h.intact_arena_before(8, 81, 5));
+        h.put(63, 64, Home::Unknown("skipped"), 6);
+        assert!(!h.intact_arena_before(16, 64, 7));
+        h.put(63, 64, Home::Arena, 8);
+        assert!(!h.intact_arena_before(16, 64, 9));
+        assert!(h.intact_arena_before(16, 63, 9));
     }
 
     #[test]
@@ -256,5 +355,38 @@ mod tests {
         h.put(0x3000, 0x2000, Home::Arena, 2);
         assert!(h.is_empty() && h.puts == 0);
         assert!(h.pieces(0x3000, 0x2000).is_empty());
+    }
+
+    #[test]
+    fn fragmented_padding_requires_the_entire_history() {
+        let mut homes = WriteHomes::default();
+        for i in 0..=(UNDER_PIECES as u64) {
+            homes.put(i * 4, i * 4 + 4, Home::Arena, i + 1);
+        }
+        let end = 4 * (UNDER_PIECES as u64 + 1);
+        homes.put_cell(0, end, C0, 100);
+        assert!(homes.under(0, end, 100).is_none());
+        assert_eq!(homes.pieces(0, end), vec![(0, end, C0, 100)]);
+    }
+
+    #[test]
+    fn a_cell_put_keeps_only_the_older_arena_pieces_under_it() {
+        let mut h = WriteHomes::default();
+        h.put(0x1000, 0x1800, Home::Arena, 1);
+        h.put(0x1800, 0x1c00, C1, 2);
+        h.put(0x1c00, 0x2000, Home::Arena, 3);
+        h.put_cell(0x1000, 0x2000, C0, 4);
+        assert_eq!(h.pieces(0x1000, 0x2000), vec![(0x1000, 0x2000, C0, 4)]);
+        assert_eq!(h.under(0x1000, 0x2000, 4), Some(vec![(0x1000, 0x1800, 1), (0x1c00, 0x2000, 3)]));
+        assert_eq!(h.under(0x1400, 0x1c00, 4), Some(vec![(0x1400, 0x1800, 1)]));
+        assert_eq!(h.under(0x1000, 0x2000, 3), None, "only the cell put at that stamp");
+        h.put(0x1f00, 0x2000, Home::Arena, 5);
+        assert_eq!(h.under(0x1000, 0x2000, 4), None, "a later write took part of the cell");
+        assert_eq!(h.under(0x1000, 0x1f00, 4), Some(vec![(0x1000, 0x1800, 1), (0x1c00, 0x1f00, 3)]));
+        h.put_cell(0x1000, 0x1f00, C0, 6);
+        assert_eq!(h.under(0x1000, 0x1f00, 6), None, "a rewrite of the cell keeps no older arena piece");
+        assert_eq!(h.under(0x1000, 0x1f00, 4), None);
+        h.put_cell(0x4000, 0x5000, C0, 7);
+        assert_eq!(h.under(0x4000, 0x5000, 7), None, "bytes no write reached prove no padding");
     }
 }

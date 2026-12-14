@@ -50,23 +50,61 @@ pub(super) struct GuestReads {
     pub(super) syncs: [u64; 3],
 }
 
+#[derive(Clone, Copy)]
+struct ArenaMirror {
+    image: vk::Image,
+    image_stamp: u64,
+    fill_stamp: u64,
+    /// The recording of the fill's own derived clear of an existing image (`publish_fill`): the one colour producer the cell may name.
+    /// None: a creation clear, which names none.
+    transfer: Option<u64>,
+    /// The map generation the cell was proven bound and mapped under (`mapped_cell_epoch`), for a sparse or dense owner; None for a plain one.
+    mapped: Option<u64>,
+}
+
 /// The sorted index of the surfaces' guest ranges.
 #[derive(Default)]
 pub(super) struct Homes {
+    // Receipts keyed by the shared image/arena write clock. Rebuilding the
+    // geometry index leaves these alone. A flip or unknown writer drops them.
+    fills: BTreeMap<u64, issue::seam::RecordedFill>,
+    mirrors: BTreeMap<(u64, u32), ArenaMirror>,
+    reset: u64,
     epoch: u64,
     built: bool,
     /// (first byte, end, base of the surface), sorted.
     spans: Vec<(u64, u64, u64)>,
     /// The greatest end among `spans[..=i]`: a backward scan from a position stops when it reaches no further than the query.
     reach: Vec<u64>,
-    aux: Vec<(u64, u64, bool)>,
+    /// (first byte, end, whether it is metadata, base of the owning surface), sorted: a stencil plane (not metadata) or an HTILE buffer.
+    aux: Vec<(u64, u64, bool, u64)>,
     aux_reach: Vec<u64>,
+}
+
+impl Homes {
+    pub(super) fn recorded_fill(&self, stamp: u64) -> Option<issue::seam::RecordedFill> {
+        self.fills.get(&stamp).copied()
+    }
+
+    pub(super) fn remember_fill(&mut self, stamp: u64, fill: issue::seam::RecordedFill) {
+        if self.fills.len() >= 4096 { self.fills.pop_first(); }
+        self.fills.insert(stamp, fill);
+    }
+
+    fn forget_mirrors(&mut self, base: u64) {
+        if self.mirrors.is_empty() { return; }
+        // At most CELL_LIMIT individual origins and one whole-array entry.
+        while let Some((&key, _)) = self.mirrors.range((base, 0)..=(base, u32::MAX)).next() {
+            self.mirrors.remove(&key);
+        }
+    }
 }
 
 #[cfg(test)]
 impl Homes {
     pub(super) fn assert_cold(&self) {
-        let Self { epoch, built, spans, reach, aux, aux_reach } = self;
+        let Self { fills, mirrors, reset, epoch, built, spans, reach, aux, aux_reach } = self;
+        assert!(fills.is_empty() && mirrors.is_empty() && *reset == 0);
         assert_eq!(*epoch, 0);
         assert!(!built);
         assert_eq!((spans.capacity(), reach.capacity(), aux.capacity(), aux_reach.capacity()), (0, 0, 0, 0));
@@ -175,9 +213,80 @@ pub(super) enum Verdict {
     Refuse(&'static str),
 }
 
+/// Context for the layer sync of an image refill, apart from stencil write-back.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RefillSync {
+    pub(super) target: u64,
+    pub(super) alias_only: bool,
+}
+
+/// A valid alias debt limits foreign write-back sources to the bytes the refill is owed.
+#[derive(Clone, Copy)]
+struct RefillWriters<'a> {
+    target: u64,
+    spans: &'a [(u64, u64, u64)],
+}
+
+impl RefillWriters<'_> {
+    fn includes(self, source: u64, start: u64, end: u64) -> bool {
+        source == self.target || self.spans.iter().any(|&(a, z, writer)| writer == source && a < end && start < z)
+    }
+}
+
+/// The destination's logical byte positions that an image write-back can supply, and
+/// those that lie in its guest padding. Diagnostic only. This says nothing about the
+/// provenance of any covered texel or the value of padding.
+fn refill_writeback_coverage(writer: &Entry, dst: &Entry, mip: u32, layer: u32, clip: GuestRange) -> Option<(usize, usize)> {
+    let writer_cells = writer.cells_meeting(&[(clip.base, clip.base.checked_add(clip.len)?)])?;
+    let writer_bytes = diagnostic_logical_bytes(writer, writer_cells, clip)?;
+    let dst_bytes = diagnostic_logical_bytes(dst, [(mip, layer)], clip)?;
+    let (mut supplied, mut padding) = (0, 0);
+    for (src, dst) in writer_bytes.into_iter().zip(dst_bytes) {
+        if dst {
+            supplied += usize::from(src);
+            padding += usize::from(!src);
+        }
+    }
+    Some((supplied, padding))
+}
+
+/// Visit only the texels (or compressed storage elements) that a Vulkan image
+/// copy returns. The bounded work runs only after a dump-enabled refusal.
+fn diagnostic_logical_bytes(e: &Entry, cells: impl IntoIterator<Item = (u32, u32)>, clip: GuestRange) -> Option<Vec<bool>> {
+    if e.aspect != vk::ImageAspectFlags::COLOR || e.samples != 1 || e.volume || clip.len > 4 << 20 {
+        return None;
+    }
+    let layout = e.layout.as_ref().ok()?;
+    if layout.msaa.is_some() || layout.thick.is_some() {
+        return None;
+    }
+    let (base, _) = e.range?;
+    let end = clip.base.checked_add(clip.len)?;
+    let mut mask = vec![false; usize::try_from(clip.len).ok()?];
+    let elem_bytes = 1u64 << layout.elem_log2;
+    let mut elements = 0u64;
+    for (mip, layer) in cells {
+        let m = layout.mips.get(mip as usize)?;
+        elements = elements.checked_add(u64::from(m.width) * u64::from(m.height))?;
+        if elements > 4 << 20 {
+            return None;
+        }
+        for y in 0..m.height {
+            for x in 0..m.width {
+                let at = base.checked_add(layout.offset(mip as usize, layer, x, y))?;
+                let (a, z) = (at.max(clip.base), at.checked_add(elem_bytes)?.min(end));
+                if a < z {
+                    mask[(a - clip.base) as usize..(z - clip.base) as usize].fill(true);
+                }
+            }
+        }
+    }
+    Some(mask)
+}
+
 /// The parts of the layer `range` (offsets in it) that buffer writes newer than the image's own did not touch: `theirs` are those writes'
 /// parts, sorted, merged and cut to the layer. The whole layer when there are none.
-fn owned_parts(range: GuestRange, theirs: &[(u64, u64)]) -> Vec<(u64, u64)> {
+pub(super) fn owned_parts(range: GuestRange, theirs: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut mine = Vec::new();
     let mut at = range.base;
     for &(a, b) in theirs {
@@ -207,6 +316,16 @@ pub(super) fn guest_plane(e: &Entry) -> Option<(vk::ImageAspectFlags, u32)> {
     if !e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
         return None;
     }
+    // An image held in another format than the guest's (`DepthLayout::conv`: a 24 bit or 16 bit unorm in a float or a 24 bit unorm, a stencil-only
+    // surface in a combined format) is not the guest's bytes. A unorm held as another, of one sample, is given as the guest's words (the held texels
+    // copied to the staging and converted there by the word-map kernel, `sync_to_arena_of`; Vulkan Fundamentals, fixed-point conversion): its guest
+    // texel is the conversion's (2 or 4 bytes); every other is no guest plane (`image_guest_depth_unserved`, the name a 24 bit guest has always had).
+    if e.depth_layout.is_some_and(|d| !d.guest_bytes_are_texels() && !(d.conv.word_mapped() && d.depth.is_some() && e.samples == 1)) {
+        return None;
+    }
+    if let Some(bytes) = e.depth_layout.and_then(|d| d.conv.guest_texel_bytes()) {
+        return Some((vk::ImageAspectFlags::DEPTH, bytes));
+    }
     match e.format {
         vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => Some((vk::ImageAspectFlags::DEPTH, 2)),
         vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => Some((vk::ImageAspectFlags::DEPTH, 4)),
@@ -226,6 +345,7 @@ pub(super) fn geometry(e: &Entry) -> Option<(u64, u64, u32)> {
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// `HashMap::insert` of a surface, noted for the registry's index.
     pub(super) fn surf_insert(&mut self, base: u64, e: Entry) -> Option<Entry> {
+        self.arm_alias_writer(base, &e);
         self.guest_reads.surf_epoch += 1;
         // The census row `detile_pipes_chip_wide`: one flag test a surface when the census tool did not ask.
         if self.census_on() && e.layout.as_ref().is_ok_and(|l| crate::gpu::native_frame::detile::pipes_chip_wide(l.sw, l.elem_log2)) {
@@ -236,6 +356,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let image = e.image;
         let old = self.active.surfaces.insert(base, e);
+        if old.is_some() {
+            self.guest_reads.homes.get_mut().forget_mirrors(base);
+        }
         // Another image holds the bytes the surfaces over this one were left by its writes now: they keep today's mark.
         if old.as_ref().is_some_and(|o| o.image != image) {
             self.alias_source_left(base);
@@ -251,6 +374,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let old = self.active.surfaces.remove(base);
         if old.is_some() {
+            self.guest_reads.homes.get_mut().forget_mirrors(*base);
             self.alias_source_left(*base);
         }
         old
@@ -269,13 +393,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 m
             }).collect();
             h.spans = spans;
-            let mut aux: Vec<_> = self.active.surfaces.values().flat_map(|e| {
-                e.stencil.map(|(b, l)| (b, b.saturating_add(l), false))
-                    .into_iter().chain(e.metadata_range().map(|(b, l)| (b, b.saturating_add(l), true)))
+            let mut aux: Vec<_> = self.active.surfaces.iter().flat_map(|(owner, e)| {
+                e.stencil.map(|(b, l)| (b, b.saturating_add(l), false, *owner))
+                    .into_iter().chain(e.metadata_range().map(|(b, l)| (b, b.saturating_add(l), true, *owner)))
             }).collect();
             aux.sort_unstable();
             let mut end = 0;
-            h.aux_reach = aux.iter().map(|&(_, hi, _)| {
+            h.aux_reach = aux.iter().map(|&(_, hi, _, _)| {
                 end = end.max(hi);
                 end
             }).collect();
@@ -308,19 +432,474 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         (r.base >= s.base && r.base.saturating_add(r.len) <= s.base.saturating_add(s.len)).then_some(s)
     }
 
-    fn auxiliary_meeting(&self, r: GuestRange) -> Option<(u64, &'static str)> {
-        let h = self.index();
-        let first = h.aux_reach.partition_point(|&end| end <= r.base);
+    /// A refill can write back its own current colour texels across a lost stencil layer.
+    /// Alias-only refills already clip competing writers by debt. A regular refill must
+    /// also prove that no other held image can write over those bytes in the same sync.
+    /// The lost stencil aspect itself is never copied or healed by this decision.
+    fn refill_owns_stencil_overlap(
+        &self, arena: &dyn Arena, r: GuestRange, owner: u64, refill: RefillSync,
+        other_stencil_meets: impl FnOnce(u64, u64) -> bool,
+    ) -> bool {
+        use ash::vk::Handle as _;
+        use super::ledger::homes::Home;
+
+        let target = refill.target;
+        let Some(e) = self.active.surfaces.get(&owner) else { return false };
+        let Some(plane) = e.depth_layout.and_then(|d| d.stencil) else { return false };
+        let Some((first, end)) = plane.layers_meeting(r) else { return false };
+        if owner == target || e.samples != 1 || !plane.is_plain() || e.saved_gpu || e.stencil_hole
+            || e.stencil != Some((plane.range().base, plane.range().len)) || end != first + 1
+            || !self.aliases.stencil_marks.lost(owner, first, e.image.as_raw())
+        {
+            return false;
+        }
+        let Some(lr) = plane.layer_range(first) else { return false };
+        let lo = r.base.max(lr.base);
+        let hi = r.base.saturating_add(r.len).min(lr.base.saturating_add(lr.len));
+        let debts = self.alias_record(target).map_or(&[][..], |rec| rec.alias.as_slice());
+        if lo >= hi || (refill.alias_only && debts.is_empty()) || debts.iter().any(|&(a, z, _)| a < hi && lo < z) {
+            return false;
+        }
+        let Some(dst) = self.active.surfaces.get(&target) else { return false };
+        if dst.aspect != vk::ImageAspectFlags::COLOR || dst.volume || dst.samples != 1 || dst.levels != 1
+            || dst.sparse.is_some() || dst.layout.is_err() || !dst.device_value.is_empty()
+        {
+            return false;
+        }
+        let Some((base, stride, layers)) = geometry(dst) else { return false };
+        if stride != r.len || stride == 0 || r.base < base || (r.base - base) % stride != 0 {
+            return false;
+        }
+        let layer = (r.base - base) / stride;
+        if layer >= u64::from(layers.min(dst.layers)) { return false; }
+        let layer = layer as u32;
+        let ledger = &self.contents.ledger;
+        let Some(&stamp) = ledger.latest_layer.get(&(target, layer)) else { return false };
+        if dst.cell_span(0, layer) != Some((r.base, r.base.saturating_add(r.len)))
+            || !ledger.is_recorded(target) || !ledger.level_recorded(target, 0, (layer, 1))
+            || !arena.gpu_written_none_newer(GuestRange { base: lo, len: hi - lo }, stamp)
+            || !ledger.homes.all_of(lo, hi, |h| *h == (Home::Cell { base: target, level: 0, layer }))
+        {
+            return false;
+        }
+        refill.alias_only || (!dst.compressed()
+            && !self.over(lo, hi).into_iter().any(|base| base != target)
+            && !other_stencil_meets(lo, hi)
+            && self.layer_verdict_of(arena, target, dst, layer) == Verdict::Image)
+    }
+
+    /// The auxiliary memory of a surface that meets `r` and cannot be given, with the first byte it is named at: the metadata ranges (DCC and HTILE words,
+    /// `image_guest_bytes_compressed`) always; a stencil plane by its layers' newest bytes (`alias/stencil_home.rs`, `image_guest_depth_unserved` where neither the
+    /// arena's nor the aspect's can be given).
+    fn auxiliary_meeting(&self, arena: &dyn Arena, r: GuestRange, refill: Option<RefillSync>) -> Option<(u64, &'static str)> {
         let stop = r.base.saturating_add(r.len);
         let own = self.own_stencil_of(r);
         let exempt = self.refills.refill.aux_exempt;
-        h.aux[first..].iter().take_while(|&&(a, _, _)| a < stop).find_map(|&(a, b, meta)| {
+        // The index lock is not held while the planes are judged (the judging asks no index, but a lock held over it is a lock to forget).
+        let hits: Vec<(u64, u64, bool, u64)> = {
+            let h = self.index();
+            let first = h.aux_reach.partition_point(|&end| end <= r.base);
+            h.aux[first..].iter().take_while(|&&(a, ..)| a < stop).copied().collect()
+        };
+        hits.iter().copied().find_map(|(a, b, meta, owner)| {
             // The stencil plane being given the bytes of the layers that cover it (`images/alias/stencil.rs`, `images/alias/stencil_msaa.rs`) is not a refusal of that write back.
             if !meta && (own.is_some_and(|s| a == s.base && b == s.base.saturating_add(s.len)) || exempt == Some((a, b))) {
                 return None;
             }
-            (b > r.base).then_some((a.max(r.base), if meta { name::IMAGE_GUEST_BYTES_COMPRESSED } else { name::IMAGE_GUEST_DEPTH_UNSERVED }))
+            if b <= r.base {
+                return None;
+            }
+            if meta {
+                Some((a.max(r.base), name::IMAGE_GUEST_BYTES_COMPRESSED))
+            } else {
+                if refill.is_some_and(|ctx| self.refill_owns_stencil_overlap(arena, r, owner, ctx, |lo, hi| {
+                    hits.iter().any(|&(x, z, is_meta, base)| !is_meta && base != owner && x < hi && lo < z)
+                })) {
+                    return None;
+                }
+                let refusal = self.stencil_aux_refusal(arena, owner, r);
+                if let Some((_, name::IMAGE_GUEST_DEPTH_UNSERVED)) = refusal && let Some(ctx) = refill {
+                    self.trace_depth_failure("stencil_refill_range", false, || {
+                        let (lo, hi) = (a.max(r.base), b.min(stop));
+                        let homes = self.contents.ledger.homes.pieces(lo, hi);
+                        let spans = self.alias_record(ctx.target).map_or(&[][..], |rec| rec.alias.as_slice());
+                        let debts: Vec<_> = spans.iter().filter(|&&(x, z, _)| x < hi && lo < z).take(4).collect();
+                        format!("target={:#x} owner={owner:#x} alias_only={} overlap={lo:#x}..{hi:#x} debts={debts:x?} total_debts={} homes={:x?} total_homes={}",
+                            ctx.target, ctx.alias_only, spans.len(), &homes[..homes.len().min(4)], homes.len())
+                    });
+                }
+                refusal
+            }
         })
+    }
+
+    /// Private color composition needs no auxiliary write or stencil source.
+    pub(super) fn alias_transfer_aux_clear(&self, arena: &dyn Arena, r: GuestRange) -> bool {
+        self.auxiliary_meeting(arena, r, None).is_none() && self.stencil_planes_meeting(r, false).is_empty()
+    }
+
+    /// The depth images (by base) whose stencil plane meets `r`, in the plane index's order. `skip_served`: less the plane being served by its own refill
+    /// (`own_stencil_of`, `Refill::aux_exempt`: the sync there writes the bytes the fill is about to take). One lookup of the plane index.
+    pub(super) fn stencil_planes_meeting(&self, r: GuestRange, skip_served: bool) -> Vec<u64> {
+        let stop = r.base.saturating_add(r.len);
+        let own = self.own_stencil_of(r);
+        let exempt = self.refills.refill.aux_exempt;
+        let h = self.index();
+        let first = h.aux_reach.partition_point(|&end| end <= r.base);
+        let mut out: Vec<u64> = Vec::new();
+        for &(a, b, meta, owner) in h.aux[first..].iter().take_while(|&&(a, ..)| a < stop) {
+            if meta || b <= r.base {
+                continue;
+            }
+            if skip_served && (own.is_some_and(|s| a == s.base && b == s.base.saturating_add(s.len)) || exempt == Some((a, b))) {
+                continue;
+            }
+            if !out.contains(&owner) {
+                out.push(owner);
+            }
+        }
+        out
+    }
+
+    pub(super) fn forget_dispatch_fills(&mut self) {
+        if self.contents.ledger.track && !D::SAVED_REPLAY {
+            let h = self.guest_reads.homes.get_mut();
+            h.fills.clear();
+            h.mirrors.clear();
+            h.reset = issue::arena::write_stamp();
+        }
+    }
+
+    pub(super) fn publish_fill(
+        &mut self, io: &mut Io<'_>, r: GuestRange, word: u32, byte: Option<u8>, receipt: Option<issue::seam::RecordedFill>,
+    ) {
+        let end = r.base.saturating_add(r.len);
+        let receipt = receipt.filter(|_| self.contents.ledger.track && !D::SAVED_REPLAY);
+        // An intervening writer makes the order ambiguous. Invalidate the old
+        // fill, but never replace that writer's home with a stale receipt.
+        if let Some(f) = receipt {
+            let start = f.point.start.before;
+            if f.at.cmd() != self.contents.ledger.cmd || f.range != r || f.word != word
+                || byte.is_some_and(|b| u32::from_le_bytes([b; 4]) != word)
+                || start <= self.guest_reads.homes.get_mut().reset
+                || self.contents.ledger.homes.newest_stamp(r.base, end).is_some_and(|s| s >= start)
+                || !io.arena.ordered_fill(f, r)
+            {
+                self.skipped_wrote(r, false, &[]);
+                self.refill_mark(r);
+                return;
+            }
+        }
+        self.memory_written(r);
+        let mut published = None;
+        if let Some(f) = receipt
+            && let Some(stamp) = self.contents.ledger.homes.single_arena_stamp(r.base, end)
+            && stamp > f.point.start.before
+        {
+            let h = self.guest_reads.homes.get_mut();
+            h.remember_fill(stamp, f);
+            published = Some(stamp);
+            // A derived image clear may change recordings. Publish this buffer
+            // write while its original reservation still names the open batch.
+            io.rec.publish_arena_word(f, stamp);
+        }
+        self.meta_filled(r, word);
+        if let Some(byte) = byte {
+            self.memory_filled(io, r, byte);
+            // The clear stamps an existing image after the fill, yet both hold the fill's bytes. Keep the ordered origin, as creation does.
+            if let Some(stamp) = published {
+                let recording = io.rec.recording();
+                self.remember_filled_arena_mirrors(io.arena, r, byte, stamp, recording);
+            }
+        }
+    }
+
+    /// `memory_filled` cleared existing images over `r` with the receipted fill put at `fill_stamp`. Each image whose newest write is
+    /// that clear (stamped after the fill, its cell's producer the clear's own `Transfer`) mirrors the fill, cell by cell. An image the
+    /// clear refused, a cell another producer wrote, or a fill short of the cell keeps the two-homes refusal. Cost: one index walk
+    /// over `r` per receipted byte fill, one lookup per cell met.
+    fn remember_filled_arena_mirrors(&mut self, arena: &dyn Arena, r: GuestRange, byte: u8, fill_stamp: u64, recording: u64) {
+        if !self.contents.ledger.track || D::SAVED_REPLAY { return; }
+        let end = r.base.saturating_add(r.len);
+        for base in self.over(r.base, end) {
+            self.remember_arena_mirror(arena, base, byte, Some((fill_stamp, recording)));
+        }
+    }
+
+    // Covers only the reader's intersection with this layer. A clipped
+    // success never marks a layer synchronized or exports the rest of it.
+    // Names the first failed predicate, in evaluation order; the queries are the same ones the boolean form made.
+    fn fill_cover_why(&self, arena: &dyn Arena, lo: u64, hi: u64, image: u64) -> Result<(), &'static str> {
+        if lo >= hi { return Err("empty"); }
+        if self.guest_reads.homes.lock().fills.is_empty() { return Err("no_fills"); }
+        let mut next = lo;
+        for (a, b, home, stamp) in self.contents.ledger.homes.pieces(lo, hi) {
+            if a != next { return Err("gap"); }
+            if home != ledger::homes::Home::Arena { return Err("not_arena"); }
+            if stamp <= image { return Err("older_than_image"); }
+            let Some(f) = self.guest_reads.homes.lock().fills.get(&stamp).copied() else { return Err("no_receipt") };
+            let part = GuestRange { base: a, len: b - a };
+            if f.point.start.before <= image { return Err("fill_before_image"); }
+            if a < f.range.base || !f.range.base.checked_add(f.range.len).is_some_and(|z| b <= z) { return Err("outside_fill"); }
+            if !matches!(self.refills.meta.find(a, b), metaclear::Found::Whole(m) if m.word == f.word) { return Err("meta_word"); }
+            // PRT memory: only a zero word is the same bytes mapped or unmapped (`alias::prt_fill`). The order below pins the map generation.
+            alias::prt_fill::fill_backing(arena, f, part)?;
+            if !arena.ordered_fill(f, part) { return Err("unordered"); }
+            next = b;
+        }
+        if next == hi { Ok(()) } else { Err("short") }
+    }
+
+    #[cold]
+    fn trace_fill_cover(&self, base: u64, layer: u32, clip: (u64, u64), image: u64, why: &'static str, mirror: Option<&'static str>) {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static REPORTS: AtomicUsize = AtomicUsize::new(0);
+        if REPORTS.fetch_add(1, Relaxed) >= 24 { return; }
+        let ledger = &self.contents.ledger;
+        let key = (base, 0, layer);
+        let bound = self.active.surfaces.get(&base).and_then(|e| e.bound_writer);
+        let (homes, more) = ledger.homes.trace_sample(clip.0, clip.1);
+        let cache = self.guest_reads.homes.lock();
+        let fills: Vec<_> = homes.iter().filter(|h| h.2 == ledger::homes::Home::Arena).map(|&(_, _, _, stamp)| {
+            (stamp, cache.fills.get(&stamp).map(|f| (f.point.start.before, f.point.start.map, f.point.slot, f.point.batch, f.point.version, f.range.base, f.range.len, f.word)))
+        }).collect();
+        let (held, reset) = (cache.fills.len(), cache.reset);
+        drop(cache);
+        let reader = super::super::live::dcc_probe_reader();
+        crate::info!("NFRAME LIVE fill_cover owner={base:#x} layer={layer} clip={clip:x?} image={image:#x} why={why} mirror={mirror:?} reader={reader:x?} bound={bound:?} refused={} full={} homes={homes:x?} more_homes={more} fills={fills:x?} held={held} reset={reset:#x}", ledger.refused.contains(&key), ledger.cover_full(&key));
+    }
+
+    /// Creation cleared this image from an exact recorded byte fill. The
+    /// clear advances the image's bookkeeping stamp but cannot supersede the
+    /// bytes the fill left in Arena. Capture the actual origin, including its
+    /// ordering, while the new incarnation and the fill are both current.
+    pub(super) fn remember_created_arena_mirror(&mut self, arena: &dyn Arena, base: u64, byte: u8) {
+        self.remember_arena_mirror(arena, base, byte, None);
+    }
+
+    /// `derived`: (the fill's stamp, the recording of its clear) for an existing image `publish_fill` cleared; None for a creation clear.
+    fn remember_arena_mirror(&mut self, arena: &dyn Arena, base: u64, byte: u8, derived: Option<(u64, u64)>) {
+        let why = self.remember_arena_mirror_why(arena, base, byte, derived);
+        if derived.is_some() && let Err(why) = why && why != "shape" && why != "no_surface" {
+            self.trace_mirror_refused(base, why);
+        }
+    }
+
+    /// `remember_arena_mirror`, naming the first reason no origin was kept for an existing image a receipted fill cleared (Ok: every origin
+    /// tried was kept; a layered image tries each whole cell and names the first refusal even where another cell kept its origin).
+    /// "shape" and "no_surface" are not images
+    /// the clear could mirror (another aspect, level count, sample count or a surface this store does not hold).
+    fn remember_arena_mirror_why(&mut self, arena: &dyn Arena, base: u64, byte: u8, derived: Option<(u64, u64)>) -> Result<(), &'static str> {
+        if !self.contents.ledger.track || D::SAVED_REPLAY { return Err("not_tracking"); }
+        if self.guest_reads.homes.get_mut().fills.is_empty() { return Err("no_fills"); }
+        let Some(e) = self.active.surfaces.get(&base) else { return Err("no_surface") };
+        if e.image == vk::Image::null() || e.levels != 1 || e.samples != 1 || e.aspect != vk::ImageAspectFlags::COLOR || e.volume {
+            return Err("shape");
+        }
+        if e.compressed() { return Err("compressed"); }
+        if e.layout.is_err() { return Err("layout"); }
+        let Some((start, len)) = e.range else { return Err("no_range") };
+        let Some(end) = start.checked_add(len) else { return Err("range_end") };
+        if start != base || start >= end { return Err("range_base"); }
+        // A sparse or dense owner is no one plain run of the memory: each whole cell must be proven bound and mapped now (`mapped_cell_epoch`),
+        // judged before the homes are borrowed. A layer with no cell, an unmapped or partly resident one, a device-valued one or a pending map
+        // names its refusal, and every cell the entry would stand for must pass.
+        let mapped: Vec<Result<Option<u64>, &'static str>> = if e.sparse.is_none() && e.dense.is_none() { Vec::new() } else {
+            if tsharp::is_unbound_base(base) { return Err("unbound_base"); }
+            if !e.alias_holes.is_empty() { return Err("alias_holes"); }
+            if e.layers == 0 || e.layers as usize > ledger::homes::CELL_LIMIT { return Err("layers"); }
+            (0..e.layers).map(|y| match e.cell_span(0, y) {
+                Some((lo, hi)) if lo < hi => self.mapped_cell_epoch(arena, e, base, y, GuestRange { base: lo, len: hi - lo }, None)
+                    .and_then(|g| g.ok_or("cell_unbound")).map(Some),
+                _ => Err("cell_span"),
+            }).collect()
+        };
+        let ledger = &self.contents.ledger;
+        let homes = self.guest_reads.homes.get_mut();
+        // A derived clear proves a cell only while that clear is the cell's one producer (every layer, for the whole-array entry).
+        let produced = |y: u32| derived.is_none_or(|(_, recording)| matches!(ledger.last_color_store((base, 0, y)),
+            Some(ledger::ColorStore::Transfer { recording: r }) if *r == recording));
+        let mut remember = |layer: u32, lo: u64, hi: u64, image_stamp: u64, fill_stamp: u64| -> Result<(), &'static str> {
+            let Some(fill) = homes.fills.get(&fill_stamp).copied() else { return Err("no_receipt") };
+            if fill_stamp >= image_stamp { return Err("fill_not_older"); }
+            if fill.word != u32::from_le_bytes([byte; 4]) { return Err("fill_word"); }
+            if derived.is_some_and(|(stamp, _)| stamp != fill_stamp) { return Err("other_fill"); }
+            if !(if layer == u32::MAX { (0..e.layers).all(|y| produced(y)) } else { produced(layer) }) { return Err("other_producer"); }
+            if lo < fill.range.base || !fill.range.base.checked_add(fill.range.len).is_some_and(|end| hi <= end) { return Err("outside_fill"); }
+            if !arena.ordered_fill(fill, GuestRange { base: lo, len: hi - lo }) { return Err("unordered"); }
+            let proven = if mapped.is_empty() { None } else if layer == u32::MAX {
+                mapped.iter().copied().collect::<Result<Vec<_>, _>>()?.first().copied().flatten()
+            } else {
+                mapped.get(layer as usize).copied().ok_or("cell_span")??
+            };
+            if homes.mirrors.len() == 4096 { homes.mirrors.pop_first(); }
+            homes.mirrors.insert((base, layer), ArenaMirror { image: e.image, image_stamp, fill_stamp, transfer: derived.map(|d| d.1), mapped: proven });
+            Ok(())
+        };
+        let stamp = |layer| ledger.latest_layer.get(&(base, layer)).copied().unwrap_or(0);
+        // The usual single dispatch is still one lookup and one origin, regardless of layer count.
+        if let Some(fill_stamp) = ledger.homes.single_arena_stamp(start, end) {
+            return remember(u32::MAX, start, end, stamp(0), fill_stamp);
+        }
+        // Creation can coalesce identical byte values from several dispatches. The stamps
+        // and queue dependencies remain distinct. Keep only individually proven whole cells.
+        if e.layers < 2 || e.layers as usize > ledger::homes::CELL_LIMIT { return Err("no_single_fill"); }
+        let mut first = Ok(());
+        for layer in 0..e.layers {
+            let Some((lo, hi)) = e.cell_span(0, layer) else { continue };
+            if lo < start || hi > end || lo >= hi { continue; }
+            let Some(fill_stamp) = ledger.homes.single_arena_stamp(lo, hi) else { continue };
+            first = first.and(remember(layer, lo, hi, stamp(layer), fill_stamp));
+        }
+        first
+    }
+
+    /// The live note of an existing image a receipted fill cleared yet no origin was kept for, at most 24 owners, once each: the first
+    /// predicate that failed (`remember_arena_mirror_why`). A decision only: the image keeps whatever verdict it had.
+    #[cold]
+    fn trace_mirror_refused(&self, base: u64, why: &'static str) {
+        static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+        if !self.contents.ledger.home_trace_active() { return; }
+        let Ok(mut seen) = SEEN.lock() else { return };
+        if seen.len() >= 24 || seen.contains(&base) { return; }
+        seen.push(base);
+        let ledger = &self.contents.ledger;
+        let e = self.active.surfaces.get(&base);
+        crate::info!("NFRAME LIVE mirror_refused owner={base:#x} why={why} image_stamp={:#x} homes={:x?} frame={}",
+            ledger.latest_layer.get(&(base, 0)).copied().unwrap_or(0),
+            e.and_then(|e| e.range).map(|(a, n)| ledger.homes.trace_sample(a, a.saturating_add(n))),
+            self.contents.frame_no);
+    }
+
+    /// Whether the clear that is `base`'s newest write of `layer` (`image_stamp`) is the clear of a receipted fill that still holds the layer's
+    /// bytes in the arena: the first predicate that fails, in evaluation order, else Ok. The proof is the clear's own, taken when
+    /// `remember_arena_mirror` ran: the same fill bytes, the clear the cell's one producer, the fill ordered. It stands only while nothing
+    /// wrote the range since (the image's stamp, the homes, the producer and the metadata word are all re-read here). `(lo, hi)` is the part
+    /// of the layer `(start, end)` the reader needs; the whole layer when called for the layer's verdict.
+    fn arena_mirror_why(&self, arena: &dyn Arena, base: u64, e: &Entry, layer: u32,
+        (start, end): (u64, u64), (lo, hi): (u64, u64), image_stamp: u64,
+    ) -> Result<(), &'static str> {
+        let (mirror, fill) = {
+            let homes = self.guest_reads.homes.lock();
+            let Some(mirror) = [layer, u32::MAX].into_iter()
+                .filter_map(|i| homes.mirrors.get(&(base, i)))
+                .find(|m| m.image_stamp == image_stamp && m.image == e.image).copied()
+            else { return Err("no_mirror") };
+            let Some(fill) = homes.fills.get(&mirror.fill_stamp).copied() else { return Err("no_receipt") };
+            (mirror, fill)
+        };
+        let ledger = &self.contents.ledger;
+        let key = (base, 0, layer);
+        if e.image != mirror.image || image_stamp != mirror.image_stamp { return Err("image"); }
+        if ledger.homes.unplaced != 0 { return Err("unplaced"); }
+        if e.stale || e.incomplete { return Err("stale_or_incomplete"); }
+        if e.prior_shape_wrote || e.created_holes { return Err("prior_shape_or_holes"); }
+        if !e.pending.is_empty() || !e.deferred.is_empty() { return Err("pending"); }
+        if e.cell_span(0, layer) != Some((start, end)) { return Err("cell_span"); }
+        // A sparse or dense owner's proof stands only while the same map generation still binds and maps the whole cell, with no map pending
+        // and no alias write marked over the image; the owner's kind and the mirror's must agree. Judged again here, not trusted from the proof.
+        if (e.sparse.is_some() || e.dense.is_some()) != mirror.mapped.is_some() { return Err("mapping_changed"); }
+        if mirror.mapped.is_some() {
+            if tsharp::is_unbound_base(base) { return Err("unbound_base"); }
+            if !e.alias_holes.is_empty() { return Err("alias_holes"); }
+            self.mapped_cell_epoch(arena, e, base, layer, GuestRange { base: start, len: end.saturating_sub(start) }, mirror.mapped)?;
+        }
+        if !ledger.recorded.contains(&key) { return Err("not_recorded"); }
+        if !ledger.cover_full(&key) { return Err("cover_partial"); }
+        if ledger.refused.contains(&key) { return Err("refused_cell"); }
+        if ledger.dropped.contains(&key) { return Err("dropped_cell"); }
+        if !match ledger.last_color_store(key) {
+            None => true,
+            Some(ledger::ColorStore::Transfer { recording }) => mirror.transfer == Some(*recording),
+            Some(_) => false,
+        } {
+            return Err("other_producer");
+        }
+        if ledger.pending_color_store(key) { return Err("pending_producer"); }
+        if self.refills.voided.overlaps(lo, hi) { return Err("voided"); }
+        if ledger.homes.single_arena_stamp(lo, hi) != Some(mirror.fill_stamp) { return Err("newer_or_other_home"); }
+        let part = GuestRange { base: lo, len: hi - lo };
+        if !matches!(self.refills.meta.find(lo, hi), metaclear::Found::Whole(m) if m.word == fill.word) { return Err("meta_word"); }
+        if arena.save_hole(part).is_some() || arena.non_resident(part) || arena.prt_region(part) { return Err("backing"); }
+        if !arena.ordered_fill(fill, part) { return Err("unordered"); }
+        Ok(())
+    }
+
+    /// What bars the cover and mirror proofs for this owner before any is tried: the owner's own kinds of memory (a sparse, dense or device-valued
+    /// image is not one plain run of the memory), or the unbound stand-in.
+    fn cover_barred(&self, base: u64, e: &Entry) -> Option<&'static str> {
+        if e.sparse.is_some() { Some("sparse") }
+        else if e.dense.is_some() { Some("dense") }
+        else if !e.device_value.is_empty() { Some("device_value") }
+        else if tsharp::is_unbound_base(base) { Some("unbound_base") }
+        else { None }
+    }
+
+    /// `cover_barred` for the one layer a verdict or read consumes. A sparse, dense or unbound owner stays barred whole (its memory is no one plain
+    /// run, whichever layer is read). `Entry::device_value` names exact layer runs: only a layer inside a run holds the device's value for a
+    /// non-resident region, so the bar applies to that layer alone and every other layer of the image is judged by the proof's own per-piece checks
+    /// (receipt, order, metadata word, `non_resident`, `prt_region`, `save_hole`). Cost: one comparison of a short run list.
+    fn cover_barred_layer(&self, base: u64, e: &Entry, layer: u32) -> Option<&'static str> {
+        match self.cover_barred(base, e) {
+            // `cover_barred` tests sparse and dense before the device runs, so this answer means the runs barred it; the unbound stand-in,
+            // tested after them, still bars the layer.
+            Some("device_value") if !alias::in_device_runs(&e.device_value, layer) => tsharp::is_unbound_base(base).then_some("unbound_base"),
+            barred => barred,
+        }
+    }
+
+    /// `cover_barred_layer` for a reader that has the arena: a sparse or dense owner is no longer barred for a layer whose whole cell is bound and
+    /// mapped now (`mapped_cell_epoch`), so the receipt, order, metadata and backing proofs are tried on it. Any other bar, an unmapped,
+    /// partly resident, device-valued or missing layer, no map generation (a replay arena) and a pending map keep the original name.
+    /// Residency admits nothing by itself. Cost: `cover_barred_layer`'s, plus one cell's mapping lookups for a sparse or dense owner.
+    fn cover_barred_live(&self, arena: &dyn Arena, base: u64, e: &Entry, layer: u32) -> Option<&'static str> {
+        match self.cover_barred_layer(base, e, layer) {
+            Some(why @ ("sparse" | "dense")) => {
+                if tsharp::is_unbound_base(base) || !e.alias_holes.is_empty() { return Some(why); }
+                let range = e.cell_span(0, layer).filter(|&(lo, hi)| lo < hi).map(|(lo, hi)| GuestRange { base: lo, len: hi - lo });
+                match range.map(|r| self.mapped_cell_epoch(arena, e, base, layer, r, None)) {
+                    Some(Ok(Some(_))) => None,
+                    _ => Some(why),
+                }
+            }
+            barred => barred,
+        }
+    }
+
+    /// The live note of a first overlap a fill proof was never tried on (`cover_barred`), at most 16 owners, once each. A decision only.
+    #[cold]
+    fn trace_cover_bypass(&self, base: u64, layer: u32, stamp: u64, why: &'static str) {
+        static SEEN: std::sync::Mutex<Vec<(u64, u32)>> = std::sync::Mutex::new(Vec::new());
+        if !self.contents.ledger.home_trace_active() { return; }
+        let Ok(mut seen) = SEEN.lock() else { return };
+        if seen.len() >= 16 || seen.contains(&(base, layer)) { return; }
+        seen.push((base, layer));
+        crate::info!("NFRAME LIVE fill_cover_bypass owner={base:#x} layer={layer} why={why} stamp={stamp:#x} frame={}", self.contents.frame_no);
+    }
+
+    fn read_verdict(&self, arena: &dyn Arena, base: u64, e: &Entry, layer: u32, start: u64, size: u64, r: GuestRange) -> Verdict {
+        let v = self.layer_verdict(arena, base, e, layer);
+        // A compressed owner is the engine's plain image (`layer_verdict_with`), and the whole-layer receipted cover there already
+        // accepts it. The reader's clip is a subset of that proof with the same per-piece checks (receipt, order, metadata word, backing),
+        // so the compression flag is no reason to skip it: the receipted bytes are the valid subset, the rest of the layer stays unexported.
+        if v == Verdict::Refuse(name::IMAGE_TWO_HOMES) && self.contents.ledger.track && !D::SAVED_REPLAY {
+            if let Some(why) = self.cover_barred_live(arena, base, e, layer) {
+                self.trace_cover_bypass(base, layer, self.layer_stamp(base, e, layer), why);
+            } else if let (Some(end), Some(stop)) = (start.checked_add(size), r.base.checked_add(r.len)) {
+                let (lo, hi) = (start.max(r.base), end.min(stop));
+                let stamp = self.layer_stamp(base, e, layer);
+                if lo < hi {
+                    let fill = self.fill_cover_why(arena, lo, hi, stamp);
+                    if fill.is_ok() { return Verdict::Arena; }
+                    let mirror = self.arena_mirror_why(arena, base, e, layer, (start, end), (lo, hi), stamp);
+                    if mirror.is_ok() { return Verdict::Arena; }
+                    if let Err(why) = fill && self.contents.ledger.home_trace_active() {
+                        self.trace_fill_cover(base, layer, (lo, hi), stamp, why, mirror.err());
+                    }
+                }
+            }
+        }
+        v
     }
 
     /// The stamp of the latest recorded write of layer `layer` of the surface at `base` (0: none this frame; a volume is one layer).
@@ -330,6 +909,77 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         } else {
             self.contents.ledger.latest_layer.get(&(base, layer)).copied().unwrap_or(0)
         }
+    }
+
+    /// The live note of a layer the arena holds by a whole-cell debt (`arena_holds_layer`), at most 16 lines: the image is not written back
+    /// there. A decision only: no command is recorded by it, and the refill's own copy says nothing of GPU completion.
+    #[cold]
+    fn trace_arena_held_layer(&self, base: u64, e: &Entry, layer: u32) {
+        use ash::vk::Handle as _;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+        if !self.retirement.live_retire || SEEN.load(Relaxed) >= 16 || SEEN.fetch_add(1, Relaxed) >= 16 {
+            return;
+        }
+        crate::info!("NFRAME LIVE arena_held_layer cmd={} base={base:#x} image={:#x} layer={layer} stamp={:#x} frame={}",
+            crate::gpu::native_frame::compute::cmd_name(self.contents.ledger.cmd), e.image.as_raw(), self.layer_stamp(base, e, layer), self.contents.frame_no);
+    }
+
+    /// The parts of `lr` (a layer of the surface at `base`, last written at `stamp`) that recorded buffer writes newer than that write hold,
+    /// ordered by the homes table where the arena keeps no write stamps (the live arena: `gpu_written_none_newer` is false and
+    /// `gpu_written_newer_pieces` None). The table puts every recorded buffer, CP, DMA and fill write at the next stamp of the clock the
+    /// image's own writes use (`homes_memory_written`), so the image's bytes are the layer's newest wherever no Arena home is newer than its
+    /// write. Sorted and merged, as `Arena::gpu_written_newer_pieces`. None, and the refusal stands: not a tracking live store; no write stamp
+    /// of this frame for the layer (its order against earlier writes is unknown); a write the table could not place (`unplaced`); a write of
+    /// unknown extent since the layer's (`Homes::reset`) or one the arena holds pending without a known reach; or a newer home that is not
+    /// the arena's (another surface's bytes or a writer that did not run: neither is this image's to write back or to cut around).
+    /// A CPU store the table never saw is not in this order: the engine has no write mark dated by this clock. Cost: one table walk over the layer.
+    fn homes_newer_pieces(&self, arena: &dyn Arena, base: u64, lr: GuestRange, stamp: u64) -> Option<Vec<(u64, u64)>> {
+        let ledger = &self.contents.ledger;
+        if !self.retirement.live_retire || !ledger.track || D::SAVED_REPLAY || stamp == 0 || ledger.homes.unplaced != 0 {
+            return None;
+        }
+        let end = lr.base.checked_add(lr.len).filter(|&e| e > lr.base)?;
+        // The arena's pending pieces carry no stamp, so they are used here only as the known-reach guard: None is a pending write of unknown
+        // extent (`LiveArena`: a wide write), and the order is then unprovable. The reach is not needed to place a known piece: the table
+        // already holds every recorded write of the frame at its own stamp, so a pending write newer than the layer's is a newer piece in
+        // the walk below (an Arena one is cut around, any other home refuses), and a pending write the walk shows older than the layer's
+        // write, or that no piece of this frame's table names (an earlier frame's), is recorded before the write-back this sync records.
+        // An unplaced write and a write of unknown extent since the layer's (`reset`) are the only ways the table can lack a newer write,
+        // and both refuse here.
+        arena.gpu_pending_write_pieces(lr)?;
+        if self.guest_reads.homes.lock().reset >= stamp {
+            return None;
+        }
+        let mut parts: Vec<(u64, u64)> = Vec::new();
+        for (a, b, home, at) in ledger.homes.pieces(lr.base, end) {
+            if at <= stamp {
+                continue;
+            }
+            match home {
+                ledger::homes::Home::Arena => match parts.last_mut() {
+                    Some(p) if p.1 == a => p.1 = b,
+                    _ => parts.push((a, b)),
+                },
+                ledger::homes::Home::Cell { base: w, .. } | ledger::homes::Home::Surface { base: w } if w == base => {}
+                _ => return None,
+            }
+        }
+        Some(parts)
+    }
+
+    /// The live note of a layer whose newer buffer writes the homes table ordered (`homes_newer_pieces`), at most 16 lines. A decision only:
+    /// the write-back it allows is recorded, and completed, by the sync that runs it.
+    #[cold]
+    fn trace_homes_ordered_layer(&self, base: u64, e: &Entry, layer: u32, parts: &[(u64, u64)]) {
+        use ash::vk::Handle as _;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+        if !self.retirement.live_retire || SEEN.load(Relaxed) >= 16 || SEEN.fetch_add(1, Relaxed) >= 16 {
+            return;
+        }
+        crate::info!("NFRAME LIVE homes_ordered_layer cmd={} base={base:#x} image={:#x} layer={layer} stamp={:#x} newer_parts={parts:x?} frame={}",
+            crate::gpu::native_frame::compute::cmd_name(self.contents.ledger.cmd), e.image.as_raw(), self.layer_stamp(base, e, layer), self.contents.frame_no);
     }
 
     /// Where the newest bytes of layer `layer` of the surface at `base` are, and whether the image's can be given. See the module doc.
@@ -349,6 +999,57 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.layer_verdict_with(arena, base, e, layer, msaaimg::available)
     }
 
+    /// Creation can materialize a proven buffer fill by clearing a new image.
+    /// This gives the image a stamp, but the fill still owns all guest bytes,
+    /// including padding. Never export a newer-looking copy over that memory.
+    /// A placed write cuts the fill, an unknown write clears the fills, and a
+    /// real image store cuts its home. Require the original proof on every layer.
+    fn intact_arena_clear(&self, arena: &dyn Arena, base: u64, e: &Entry, stamp: u64) -> Result<(), &'static str> {
+        let ledger = &self.contents.ledger;
+        if e.levels != 1 || e.layers == 0 || e.layers as usize > ledger::homes::CELL_LIMIT || e.samples != 1
+            || e.aspect != vk::ImageAspectFlags::COLOR || e.volume || e.compressed() || e.sparse.is_some()
+            || e.dense.is_some() || !e.device_value.is_empty() || e.saved_gpu || e.native_made || e.prior_shape_wrote
+            || e.bound_writer.is_some() || e.stale || e.incomplete || e.created_holes || !e.alias_holes.is_empty()
+            || !e.pending.is_empty() || !e.deferred.is_empty() || e.filled != (0, 0) || self.alias_record(base).is_some()
+            || tsharp::is_unbound_base(base)
+        {
+            return Err("surface");
+        }
+        let layout = e.layout.as_ref().map_err(|_| "layout")?;
+        let stride = layout.slice_size;
+        let len = stride.checked_mul(u64::from(e.layers)).ok_or("length")?;
+        let end = base.checked_add(len).ok_or("end")?;
+        if stride == 0 || e.range != Some((base, len)) || e.slice != Some(stride) || layout.mips.len() != 1
+            || layout.msaa.is_some() || layout.thick.is_some() || layout.repack
+            || guest_plane(e) != Some((vk::ImageAspectFlags::COLOR, 1u32.checked_shl(layout.elem_log2).ok_or("element")?))
+        {
+            return Err("layout");
+        }
+        let byte = self.fill_over(base, end).ok_or("no_whole_fill")?;
+        fill_clear_value(e.format, byte).map_err(|_| "inexact")?;
+        if !ledger.homes.intact_arena_before(base, end, stamp) { return Err("home"); }
+        for y in 0..e.layers {
+            let key = (base, 0, y);
+            let lo = base + stride * u64::from(y);
+            if e.cell_span(0, y) != Some((lo, lo + stride)) || ledger.latest_layer.get(&(base, y)) != Some(&stamp)
+                || !ledger.recorded.contains(&key) || !ledger.cover_full(&key) || ledger.refused.contains(&key)
+                || ledger.dropped.contains(&key) || ledger.last_color_store(key).is_some()
+            {
+                return Err("cell");
+            }
+        }
+        if self.unproven_view(base, base, 0, 0, (0, e.layers)).is_some() { return Err("contents"); }
+        let all = GuestRange { base, len };
+        if arena.save_hole(all).is_some() || arena.non_resident(all) || arena.prt_region(all) || !arena.device_wrote(all) {
+            return Err("backing");
+        }
+        match arena.gpu_pending_write_pieces(all) {
+            Some(writes) if writes.is_empty() => Ok(()),
+            Some(_) => Err("pending"),
+            None => Err("unknown"),
+        }
+    }
+
     fn layer_verdict_with(&self, arena: &dyn Arena, base: u64, e: &Entry, layer: u32, msaa_available: impl FnOnce() -> bool) -> Verdict {
         let Some((lo, ss, layers)) = geometry(e) else { return Verdict::Arena };
         if layer >= layers {
@@ -360,6 +1061,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !(self.contents.ledger.is_recorded(base) || e.saved_gpu || e.native_made) {
             return Verdict::Arena;
         }
+        // Every cell of the layer is owed the arena's bytes whole by a debt made where the arena held their newest bytes, and the image was
+        // not written since (`arena_holds_layer`: an image made from them, or a parked image restored after its read wrote the held image's
+        // range and its own tail to the arena, `owe_held_tail`). The image's copy is older at every byte: written back, it would put older
+        // words over the held image's and the tail's newest ones, so the arena's are the layer's (the refill then reads them, ordered after
+        // both write-backs by their recorded buffer writes). The live stamp-less arena would otherwise refuse it as `image_two_homes`.
+        if self.arena_holds_layer(base, e, layer) {
+            self.trace_arena_held_layer(base, e, layer);
+            return Verdict::Arena;
+        }
         let lr = GuestRange { base: lo + u64::from(layer) * ss, len: ss };
         let stamp = self.layer_stamp(base, e, layer);
         if arena.gpu_written_newer(lr, stamp) {
@@ -369,7 +1079,54 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // and the buffer's are inside them (`sync_to_arena_of` writes only the first). Writes of unknown extent give no parts: the order
         // of the two homes cannot be proven.
         if !arena.gpu_written_none_newer(lr, stamp) && arena.gpu_written_newer_pieces(lr, stamp).is_none() {
-            return Verdict::Refuse(name::IMAGE_TWO_HOMES);
+            // The homes table's order stands in for the arena's missing stamps (`homes_newer_pieces`): the layer is then the image's outside the
+            // arena's newer parts, as for a stamped arena, and the checks below decide it. Else the refusal stands.
+            let mut ordered = false;
+            if self.contents.ledger.track && !D::SAVED_REPLAY {
+                // The live arena keeps no write stamps (`QueueArena`: the queries above say nothing). The homes table orders the recorded
+                // writes by the same clock, and a dispatch fill's receipt proves its bytes and their order for this reader (`fill_cover_why`,
+                // `Arena::ordered_fill`). Receipted fills newer than the layer's write over every byte of it: the arena holds the layer's
+                // newest bytes, as a buffer write over the whole layer does in the replay (`gpu_written_newer` above), whatever the layer's
+                // own writer was (one that never ran included). A home with no receipt, a skipped writer, an unordered fill, or any write of
+                // unknown extent since (it forgets every receipt) keeps the refusal. Cost: one walk of the layer's homes.
+                let cover = self.fill_cover_why(arena, lr.base, lr.base.saturating_add(lr.len), stamp);
+                if cover.is_ok() {
+                    return Verdict::Arena;
+                }
+                if stamp != 0 {
+                    let proof = self.intact_arena_clear(arena, base, e, stamp);
+                    // The clear of a receipted fill is stamped after that fill (`publish_fill`), yet the bytes are the fill's and the fill is
+                    // the arena's: the mirror kept when the clear ran (`remember_arena_mirror`) proves them equal, and is re-read against every
+                    // later write (`arena_mirror_why`), so a later image write, producer or home over the layer is the older proof refused.
+                    // Whole layer only here: a reader's clip is `read_verdict`'s. Tried before the homes table, which would else make the
+                    // clear the layer's newest bytes and owe a write-back of an image holding only what the arena already holds.
+                    let mirror = if proof.is_ok() { Ok(()) } else if let Some(why) = self.cover_barred_live(arena, base, e, layer) { Err(why) } else {
+                        match lr.base.checked_add(lr.len) {
+                            Some(end) => self.arena_mirror_why(arena, base, e, layer, (lr.base, end), (lr.base, end), stamp),
+                            None => Err("end"),
+                        }
+                    };
+                    if self.contents.ledger.home_trace_active() {
+                        use std::sync::atomic::{AtomicUsize, Ordering};
+                        static REPORTS: AtomicUsize = AtomicUsize::new(0);
+                        if REPORTS.fetch_add(1, Ordering::Relaxed) < 24 {
+                            crate::info!("NFRAME LIVE home_clear owner={base:#x} layer={layer} stamp={stamp:#x} proof={proof:?} cover={cover:?} mirror={mirror:?}");
+                        }
+                    }
+                    if proof.is_ok() || mirror.is_ok() { return Verdict::Arena; }
+                }
+                if let Some(parts) = self.homes_newer_pieces(arena, base, lr, stamp) {
+                    self.trace_homes_ordered_layer(base, e, layer, &parts);
+                    // Recorded buffer writes newer than the image's own cover every byte of the layer: the arena's bytes are the layer's.
+                    if parts == [(lr.base, lr.base.saturating_add(lr.len))] {
+                        return Verdict::Arena;
+                    }
+                    ordered = true;
+                }
+            }
+            if !ordered {
+                return Verdict::Refuse(name::IMAGE_TWO_HOMES);
+            }
         }
         // A compressed surface (`Entry::compressed`: DCC or HTILE, by the frame-start hole or by a use) is the engine's own plain image: the engine
         // keeps no DCC or HTILE (a proven fast clear is a Vulkan clear of the image, `metaclear.rs`; draws and dispatches write texels), so the
@@ -384,7 +1141,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // `image_guest_bytes_compressed_merged`. Best evidence, G391: the buffer's bytes are the game's own writes over the memory, the newest by
         // the stamps, and the engine never writes them; the image's plain bytes are what a raw reader of the rest means to see (as above).
         // A depth surface (HTILE or not) gives the depth plane's plain texels by the same rule (`guest_plane`); a stencil plane is not one of them.
-        let Some((aspect, plane_bytes)) = guest_plane(e) else { return Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED) };
+        let Some((aspect, plane_bytes)) = guest_plane(e) else {
+            self.trace_depth_failure("guest_plane", false, || format!("owner={base:#x} layer={layer} range={lr:x?} format={:?} samples={} conversion={:?}", e.format, e.samples, e.depth_layout.map(|d| d.conv)));
+            return Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED);
+        };
         if aspect == vk::ImageAspectFlags::DEPTH {
             if let Err(why) = e.checked_plane(DsPlane::Depth, e.image, (0, e.levels), (layer, 1)) {
                 return Verdict::Refuse(why);
@@ -414,7 +1174,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         // A level nothing ever wrote into the image is not the image's (`heldlevels.rs`): its bytes are the memory's, the arena holds them, and
         // the sync below does not copy it. It is no reason to refuse the layer; a layer none of whose levels the image holds is the arena's.
-        let never = self.never_held_mask(base, e);
+        let never = self.never_held_mask(base, e, heldlevels::Reader::Buffer);
         let levels = e.levels.saturating_sub(1);
         if never != 0 && (0..=levels).all(|l| heldlevels::in_mask(never, l)) {
             return Verdict::Arena;
@@ -437,15 +1197,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     /// The first layer of the surface at `base` that overlaps `r` and is not the arena's, with its verdict.
-    fn first_owed(&self, arena: &dyn Arena, base: u64, r: GuestRange) -> Option<(u32, Verdict)> {
+    fn first_owed(&self, arena: &dyn Arena, base: u64, r: GuestRange, writers: Option<RefillWriters<'_>>) -> Option<(u32, Verdict)> {
         let e = self.active.surfaces.get(&base)?;
         let (lo, ss, layers) = geometry(e)?;
         let end = r.base.saturating_add(r.len);
         let first = (r.base.max(lo) - lo) / ss;
         let last = ((end.min(lo + ss * u64::from(layers)).saturating_sub(1)).saturating_sub(lo) / ss).min(u64::from(layers) - 1);
-        (first..=last).map(|l| l as u32).find_map(|l| match self.layer_verdict(arena, base, e, l) {
-            Verdict::Arena => None,
-            v => Some((l, v)),
+        (first..=last).map(|l| l as u32).find_map(|l| {
+            let start = lo + u64::from(l) * ss;
+            if writers.is_some_and(|w| !w.includes(base, start, start + ss)) {
+                return None;
+            }
+            match self.read_verdict(arena, base, e, l, start, ss, r) {
+                Verdict::Arena => None,
+                v => Some((l, v)),
+            }
         })
     }
 
@@ -463,6 +1229,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 from = s.base.saturating_add(s.len);
                 continue;
             }
+            // The stencil plane of a depth image the store holds is memory of that image: its layers' newest bytes are `auxiliary_meeting`'s to give or refuse.
+            if let Some(plane_end) = self.held_stencil_plane_end(b) {
+                from = plane_end;
+                continue;
+            }
             if self.over(b, b + 1).is_empty() {
                 return Some(self.uncovered_name(arena, b));
             }
@@ -471,13 +1242,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         None
     }
 
+    /// The end of the stencil plane of a surface the store holds that contains `b` (None: no held surface has a stencil plane there). One pass over the plane index.
+    fn held_stencil_plane_end(&self, b: u64) -> Option<u64> {
+        self.index().aux.iter().find(|&&(a, z, meta, _)| !meta && a <= b && b < z).map(|&(_, z, _, _)| z)
+    }
+
     /// The refusal for the GPU-image memory at `b` that no surface of the store covers. The base of a depth image's stencil plane (`stencil_of`)
     /// is not covered by the depth plane's range: the plane has its layout (R8 in `stencil_sw_mode`) but its newest bytes are not proven (see
     /// `guest_plane`), so it is named `image_guest_depth_unserved`, not a layout nobody knows.
     fn uncovered_name(&self, arena: &dyn Arena, b: u64) -> &'static str {
         match arena.save_hole_at(b) {
             Some("target_dcc" | "target_htile") => name::IMAGE_GUEST_BYTES_COMPRESSED,
-            _ if self.depth_bindings.stencil_of.contains_key(&b) => name::IMAGE_GUEST_DEPTH_UNSERVED,
+            _ if self.depth_bindings.stencil_of.contains_key(&b) => {
+                self.trace_depth_failure("uncovered_stencil", false, || format!("owner={:x?} address={b:#x}", self.depth_bindings.stencil_of.get(&b)));
+                name::IMAGE_GUEST_DEPTH_UNSERVED
+            }
             _ => name::IMAGE_GUEST_LAYOUT_UNKNOWN,
         }
     }
@@ -487,7 +1266,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let end = base.saturating_add(super::super::compute::UNBOUNDED_MAX);
         // The surfaces that reach above `base` inside the window a pointer can be bound to: the first of their layers above `base` whose
         // newest bytes are an image's is where the arena's bytes stop being the memory's.
-        let mut best = self.auxiliary_meeting(GuestRange { base, len: end - base }).map(|(at, _)| at);
+        let window = GuestRange { base, len: end - base };
+        let mut best = self.auxiliary_meeting(arena, window, None).map(|(at, _)| at);
+        // The first stencil layer above `base` whose newest bytes are the aspect's (a reader's sync gives them): the arena's bytes stop being the memory's there.
+        if let Some(at) = self.stencil_cut(arena, base, window) {
+            best = Some(best.map_or(at, |b| b.min(at)));
+        }
         for b in self.over(base.saturating_add(1), end) {
             let Some(e) = self.active.surfaces.get(&b) else { continue };
             let Some((elo, ss, layers)) = geometry(e) else { continue };
@@ -514,7 +1298,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if best.is_some_and(|c| b >= c) {
                 break;
             }
-            let served = b == base && self.over(b, b + 1).into_iter().any(|s| self.first_owed(arena, s, GuestRange { base: b, len: 1 }).is_some_and(|(_, v)| v == Verdict::Image));
+            let served = b == base && self.over(b, b + 1).into_iter().any(|s| self.first_owed(arena, s, GuestRange { base: b, len: 1 }, None).is_some_and(|(_, v)| v == Verdict::Image));
             if !served {
                 best = Some(b);
                 break;
@@ -529,20 +1313,31 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     #[inline]
     pub(super) fn guest_sync_state(&self, arena: &dyn Arena, r: GuestRange) -> (bool, bool) {
+        self.guest_sync_state_for(arena, r, None)
+    }
+
+    #[inline]
+    fn guest_sync_state_for(&self, arena: &dyn Arena, r: GuestRange, refill: Option<RefillSync>) -> (bool, bool) {
         if r.len == 0 {
             return (false, false);
         }
         let end = r.base.saturating_add(r.len);
         let over = self.over(r.base, end);
         let met = !over.is_empty();
-        let owed = over.into_iter().any(|b| self.first_owed(arena, b, r).is_some()) || self.auxiliary_meeting(r).is_some() || self.uncovered_hole(arena, r).is_some();
+        let writers = self.refill_writers(refill);
+        let owed = over.into_iter().any(|b| self.first_owed(arena, b, r, writers).is_some()) || self.auxiliary_meeting(arena, r, refill).is_some() || self.uncovered_hole(arena, r).is_some()
+            || !self.stencil_sync_plan(arena, r).is_empty();
         (met, owed)
     }
 
     /// See [`ImageStore::guest_sync_owed`].
     pub(super) fn guest_sync_owed_of(&self, arena: &dyn Arena, r: GuestRange) -> bool {
+        self.guest_sync_owed_for(arena, r, None)
+    }
+
+    pub(super) fn guest_sync_owed_for(&self, arena: &dyn Arena, r: GuestRange, refill: Option<RefillSync>) -> bool {
         if r.len == 0 { return false; }
-        let (met, owed) = self.guest_sync_state(arena, r);
+        let (met, owed) = self.guest_sync_state_for(arena, r, refill);
         let end = r.base.saturating_add(r.len);
         // A reader that met no surface and read memory no recorded write covered read the arena's bytes of memory some image the store does not
         // hold yet may own: kept for when one is made (`early_readers_named`).
@@ -582,9 +1377,187 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
+    fn refill_writers(&self, refill: Option<RefillSync>) -> Option<RefillWriters<'_>> {
+        let RefillSync { target, alias_only: true } = refill? else { return None };
+        let rec = self.alias_record(target).filter(|rec| !rec.alias.is_empty())?;
+        Some(RefillWriters { target, spans: &rec.alias })
+    }
+
+    /// First layer refusal per command and destination, in the existing replay image dump.
+    #[cold]
+    fn log_refill_sync_stop(&self, refill: RefillSync, r: GuestRange, base: u64, layer: u32, reason: &'static str) {
+        use std::fmt::Write;
+
+        let ledger = &self.contents.ledger;
+        let target = refill.target;
+        let cmd = super::super::compute::cmd_name(ledger.cmd);
+        let prefix = format!("{cmd}: refill sync rejected ");
+        let mut checks = ledger.checks.borrow_mut();
+        let rows = checks.entry(target).or_default();
+        if rows.len() >= 64 || rows.iter().any(|line| line.starts_with(&prefix)) {
+            return;
+        }
+        let end = r.base.saturating_add(r.len);
+        let writers = self.refill_writers(Some(refill));
+        let mut line = format!("{prefix}target={target:#x} range={:#x}..{end:#x} source={base:#x} layer={layer}: {reason}", r.base);
+        if let Some(rec) = self.alias_record(target) {
+            let spans = rec.alias.iter().filter(|&&(a, z, _)| a < end && r.base < z);
+            let _ = write!(line, " alias spans (first 16):");
+            for &(a, z, writer) in spans.take(16) {
+                let _ = write!(line, " {a:#x}..{z:#x}->{writer:#x}");
+            }
+        }
+        let homes = ledger.homes.pieces(r.base, end);
+        let _ = write!(line, " homes={:x?}", &homes[..homes.len().min(16)]);
+        // Always include the actual refusal source, even if the range has many overlapping candidates.
+        for source in std::iter::once(base).chain(self.over(r.base, end).into_iter().filter(|&source| source != base)).take(8) {
+            let Some(e) = self.active.surfaces.get(&source) else { continue };
+            let Some((lo, stride, _)) = geometry(e) else { continue };
+            let y = if source == base { layer } else { ((r.base.max(lo) - lo) / stride) as u32 };
+            let start = lo + u64::from(y) * stride;
+            let selected = writers.is_none_or(|w| w.includes(source, start, start + stride));
+            let stamp = self.layer_stamp(source, e, y);
+            let _ = write!(line, " candidate={source:#x} layer={y} selected={selected} stamp={stamp} saved={} native={}", e.saved_gpu, e.native_made);
+            for mip in (0..e.levels).take(16) {
+                let key = (source, mip, y);
+                let proof = self.unproven_view(source, source, mip, mip, (y, 1));
+                let recorded = ledger.recorded.contains(&key);
+                let cover = ledger.cover_full(&key);
+                let _ = write!(line, " L{mip}:{proof:?}(recorded={recorded},full={cover}");
+                if let Some(writes) = ledger.writers.get(&key) {
+                    let names: Vec<_> = writes.iter().take(8).map(|&cmd| super::super::compute::cmd_name(cmd)).collect();
+                    let _ = write!(line, ",writers={names:?}");
+                }
+                line.push(')');
+            }
+        }
+        rows.push(line);
+    }
+
+    /// The first failed arena placement of a refill. Dump logging only. Inspect layout
+    /// coverage separately from ownership: image transfers cannot supply tile padding.
+    #[cold]
+    fn log_refill_writeback_range(
+        &self, arena: &dyn Arena, refill: RefillSync, requested: GuestRange, source: u64, layer: u32,
+        range: GuestRange, why: &'static str,
+    ) {
+        use std::fmt::Write;
+        use super::super::file_host::BLOCK_BYTES;
+
+        let ledger = &self.contents.ledger;
+        let cmd = super::super::compute::cmd_name(ledger.cmd);
+        let prefix = format!("{cmd}: refill write-back rejected ");
+        let mut checks = ledger.checks.borrow_mut();
+        let rows = checks.entry(refill.target).or_default();
+        if rows.len() >= 64 || rows.iter().any(|line| line.starts_with(&prefix)) {
+            return;
+        }
+        let end = range.base.saturating_add(range.len);
+        let requested_end = requested.base.saturating_add(requested.len);
+        let mut line = format!(
+            "{prefix}target={:#x} requested={:#x}..{requested_end:#x} source={source:#x} layer={layer} locate={:#x}..{end:#x} reason={why} alias_only={}",
+            refill.target, requested.base, range.base, refill.alias_only
+        );
+        let mut at = range.base;
+        let (mut located, mut missing, mut first_missing) = (0, 0, None);
+        // Image layers can be much larger than the replay's individual arena blocks.
+        while at < end && located + missing < 1024 {
+            let stop = ((at | (BLOCK_BYTES - 1)).saturating_add(1)).min(end);
+            match arena.locate(GuestRange { base: at, len: stop - at }) {
+                Ok(_) => located += 1,
+                Err(reason) => {
+                    missing += 1;
+                    first_missing.get_or_insert((at, reason));
+                }
+            }
+            at = stop;
+        }
+        let _ = write!(line, " blocks_located={located} blocks_missing={missing} first_missing={first_missing:x?} checked_to={at:#x}");
+        if let (Some(dst), Some(rec)) = (self.active.surfaces.get(&refill.target), self.alias_record(refill.target)) {
+            for &(start, stop, writer) in rec.alias.iter().filter(|&&(a, z, _)| a < requested_end && requested.base < z).take(4) {
+                let _ = write!(line, " debt={start:#x}..{stop:#x}->{writer:#x}");
+                let Some(held) = self.active.surfaces.get(&writer) else { continue };
+                for &(mip, y) in rec.cells.iter().take(16) {
+                    let Some((a, z)) = dst.cell_span(mip, y) else { continue };
+                    let (lo, hi) = (a.max(start).max(requested.base), z.min(stop).min(requested_end));
+                    if lo >= hi {
+                        continue;
+                    }
+                    let homes = ledger.homes.pieces(lo, hi);
+                    let target_proof = self.unproven_view(refill.target, refill.target, mip, mip, (y, 1));
+                    let clip = GuestRange { base: lo, len: hi - lo };
+                    let coverage = refill_writeback_coverage(held, dst, mip, y, clip);
+                    let _ = write!(line,
+                        " L{mip}A{y}={lo:#x}..{hi:#x} retained_target_proof={target_proof:?} homes={:x?} (dest_bytes_from_texels,dest_bytes_in_padding)={coverage:?}",
+                        &homes[..homes.len().min(8)]
+                    );
+                    if let Some(cells) = held.cells_meeting(&[(lo, hi)]) {
+                        for (ml, al) in cells.into_iter().take(8) {
+                            let key = (writer, ml, al);
+                            let proof = self.unproven_view(writer, writer, ml, ml, (al, 1));
+                            let writes: Vec<_> = ledger.writers.get(&key).into_iter().flatten().take(8)
+                                .map(|&seq| super::super::compute::cmd_name(seq)).collect();
+                            let _ = write!(line, " writer_L{ml}A{al}_proof={proof:?} writer_commands={writes:?}");
+                        }
+                    }
+                }
+            }
+        }
+        rows.push(line);
+    }
+
+    /// Record the ledger at a mixed color refill seam. An alias debt only
+    /// describes its own interval. Other bytes need their own origin.
+    #[cold]
+    fn trace_mixed_color_seam(&self, target: u64, request: (u64, u64), owner: u64, held: (u64, u64)) {
+        use self::ledger::homes::Home;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        static REPORTS: AtomicUsize = AtomicUsize::new(0);
+        if REPORTS.load(Relaxed) >= 12 || target == owner {
+            return;
+        }
+        let Some(dst) = self.active.surfaces.get(&target) else { return };
+        if dst.aspect != vk::ImageAspectFlags::COLOR {
+            return;
+        }
+        let Some(rec) = self.alias_record(target) else { return };
+        let (lo, hi) = (request.0.max(held.0), request.1.min(held.1));
+        let index = rec.alias.partition_point(|span| span.1 <= lo);
+        let Some(&(start, seam, source)) = index.checked_sub(1).and_then(|i| rec.alias.get(i)) else { return };
+        if start >= seam || seam <= request.0 || seam >= lo || lo >= hi
+            || rec.alias.get(index).is_some_and(|span| span.0 < lo)
+            || REPORTS.fetch_add(1, Relaxed) >= 12
+        {
+            return;
+        }
+        let ledger = &self.contents.ledger;
+        let (seam_homes, more_seam) = ledger.homes.trace_sample(seam, lo);
+        let (overlap_homes, more_overlap) = ledger.homes.trace_sample(lo, hi);
+        let cache = self.guest_reads.homes.lock();
+        let fills: Vec<_> = seam_homes.iter().chain(&overlap_homes)
+            .filter_map(|&(_, _, home, stamp)| {
+                (home == Home::Arena).then(|| (stamp, cache.fills.get(&stamp).copied()))
+            })
+            .collect();
+        let mirror = cache.mirrors.get(&(owner, 0)).or_else(|| cache.mirrors.get(&(owner, u32::MAX)))
+            .map(|p| (p.image_stamp, p.fill_stamp));
+        drop(cache);
+
+        let src = self.active.surfaces.get(&source).map(|e| {
+            (e.width, e.height, e.format, e.layers, e.sw_mode, e.slice, e.range)
+        });
+        let reader = super::super::live::dcc_probe_reader();
+        let cmd = super::super::compute::cmd_name(ledger.cmd);
+        crate::info!(
+            "NFRAME LIVE home_mixed_seam {cmd} reader={reader:x?} target={target:#x} request={request:x?} owner={owner:#x} alias=[{start:#x},{seam:#x})->{source:#x} source={src:x?} seam=({seam:#x},{lo:#x}) homes={seam_homes:x?} more_seam={more_seam} overlap=({lo:#x},{hi:#x}) overlap_homes={overlap_homes:x?} more_overlap={more_overlap} fills={fills:x?} mirror={mirror:x?}"
+        );
+    }
+
     fn guest_sync_layers<const COLLECT: bool>(
-        &self, arena: &dyn Arena, r: GuestRange,
+        &self, arena: &dyn Arena, r: GuestRange, refill: Option<RefillSync>,
     ) -> Result<Vec<(u64, Vec<u32>)>, &'static str> {
+        let writers = self.refill_writers(refill);
         let end = r.base.saturating_add(r.len);
         // The layers owed, by surface: every layer of a surface that meets `r` and whose newest bytes are the image's (a layer the arena
         // holds newest is left alone). A layer that cannot be given refuses the reader by its reason.
@@ -596,11 +1569,32 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let last = ((end.min(lo + ss * u64::from(layers)).saturating_sub(1)).saturating_sub(lo) / ss).min(u64::from(layers) - 1);
             let mut owed = Vec::new();
             for l in (first..=last).map(|l| l as u32) {
-                match self.layer_verdict(arena, base, e, l) {
+                let start = lo + u64::from(l) * ss;
+                if writers.is_some_and(|w| !w.includes(base, start, start + ss)) {
+                    continue;
+                }
+                match self.read_verdict(arena, base, e, l, start, ss, r) {
                     Verdict::Arena => {}
                     Verdict::Image if COLLECT => owed.push(l),
                     Verdict::Image => {}
-                    Verdict::Refuse(n) => return Err(n),
+                    Verdict::Refuse(n) => {
+                        if n == name::IMAGE_TWO_HOMES && self.contents.ledger.home_trace_active() {
+                            let site = if COLLECT { "sync_unordered" } else { "preflight_unordered" };
+                            self.trace_home_conflict(site, refill.map(|f| f.target), (r.base, end), base,
+                                (start, start + ss), Some(l), Some(self.layer_stamp(base, e, l)));
+                            if let Some(refill) = refill {
+                                if refill.alias_only {
+                                    self.trace_owned_alias_arena(arena, refill.target, base, l, start, ss, r);
+                                } else {
+                                    self.trace_mixed_color_seam(refill.target, (r.base, end), base, (start, start + ss));
+                                }
+                            }
+                        }
+                        if let Some(refill) = refill && self.contents.ledger.log_on {
+                            self.log_refill_sync_stop(refill, r, base, l, n);
+                        }
+                        return Err(n);
+                    }
                 }
             }
             if !owed.is_empty() {
@@ -618,10 +1612,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     ) -> Result<Vec<(u64, Vec<u32>)>, &'static str> {
         if r.len == 0 {
             rdna::decide!(P, evaluation, "draw.stage.buffer_image_sync.empty", Ok(Vec::new()))
-        } else if let Some(reason) = self.auxiliary_meeting(r).map(|(_, why)| why).or_else(|| self.uncovered_hole(arena, r)) {
+        } else if let Some(reason) = self.auxiliary_meeting(arena, r, self.refills.refill.refill_sync).map(|(_, why)| why).or_else(|| self.uncovered_hole(arena, r)) {
             rdna::decide!(P, evaluation, "draw.stage.buffer_image_sync.range_refused", Err(reason))
         } else {
-            let layers = self.guest_sync_layers::<COLLECT>(arena, r);
+            let layers = self.guest_sync_layers::<COLLECT>(arena, r, self.refills.refill.refill_sync);
             if layers.is_ok() {
                 rdna::decide!(P, evaluation, "draw.stage.buffer_image_sync.layers_given", layers)
             } else {
@@ -654,17 +1648,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// See [`ImageStore::guest_sync_refusal`].
     pub(super) fn guest_sync_refusal_of(&self, arena: &dyn Arena, r: GuestRange) -> Option<&'static str> {
+        self.guest_sync_refusal_for(arena, r, None)
+    }
+
+    pub(super) fn guest_sync_refusal_for(&self, arena: &dyn Arena, r: GuestRange, refill: Option<RefillSync>) -> Option<&'static str> {
         if r.len == 0 {
             return None;
         }
         // Other observers retain their historical layer-first reporting order.
-        self.guest_sync_layers::<false>(arena, r).err()
-            .or_else(|| self.auxiliary_meeting(r).map(|(_, why)| why))
+        self.guest_sync_layers::<false>(arena, r, refill).err()
+            .or_else(|| self.auxiliary_meeting(arena, r, refill).map(|(_, why)| why))
             .or_else(|| self.uncovered_hole(arena, r))
     }
 
     pub(super) fn observe_guest_sync(&self, arena: &dyn Arena, r: GuestRange, evidence: &mut super::super::issue::allwhy::Evidence) {
-        self.observe_guest_sync_with::<false>(arena, r, evidence);
+        self.observe_guest_sync_with::<false>(arena, r, evidence, None);
     }
 
     /// The guest sync decision of `r` as the native path makes it, and the reasons after it as research lines. The native stop is the
@@ -674,12 +1672,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// that stop is a failing rule (`Evidence::failure`); every other refusal the walk finds is a research line (`Evidence::research`,
     /// "after native stop at <stop>"), never a failing rule, a root or a sealed outcome. Returns the stop. Cost: run-all only, the walk
     /// it already made plus one small vector of the refused layers.
-    pub(super) fn observe_guest_sync_with<const REFILL: bool>(&self, arena: &dyn Arena, r: GuestRange, evidence: &mut super::super::issue::allwhy::Evidence) -> Option<&'static str> {
+    pub(super) fn observe_guest_sync_with<const REFILL: bool>(&self, arena: &dyn Arena, r: GuestRange, evidence: &mut super::super::issue::allwhy::Evidence, refill: Option<RefillSync>) -> Option<&'static str> {
         use super::super::issue::allwhy::what_if::wifimg::fence::{self as wf, Predicate};
         if r.len == 0 {
             return None;
         }
         let mut refused_layers: Vec<(&'static str, String)> = Vec::new();
+        let writers = self.refill_writers(refill);
         let end = r.base.saturating_add(r.len);
         for base in self.over(r.base, end) {
             let Some(e) = self.active.surfaces.get(&base) else { continue };
@@ -687,6 +1686,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let first = (r.base.max(lo) - lo) / ss;
             let last = ((end.min(lo + ss * u64::from(layers)).saturating_sub(1)).saturating_sub(lo) / ss).min(u64::from(layers) - 1);
             for layer in (first..=last).map(|l| l as u32) {
+                let start = lo + u64::from(layer) * ss;
+                if writers.is_some_and(|w| !w.includes(base, start, start + ss)) {
+                    continue;
+                }
                 let mut needs_pipeline = false;
                 let answer = self.layer_verdict_with(arena, base, e, layer, || {
                     needs_pipeline = true;
@@ -696,11 +1699,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     evidence.unevaluated("image_guest_sync:msaa_copy_pipeline");
                 }
                 if let Verdict::Refuse(name) = answer {
+                    if REFILL && refused_layers.is_empty() && let Some(refill) = refill && self.contents.ledger.log_on {
+                        self.log_refill_sync_stop(refill, r, base, layer, name);
+                    }
                     refused_layers.push((name, format!("guest_sync:{base:#x}:layer:{layer}")));
                 }
             }
         }
-        let auxiliary = self.auxiliary_meeting(r).map(|(_, why)| why);
+        let auxiliary = self.auxiliary_meeting(arena, r, refill).map(|(_, why)| why);
         let uncovered = self.uncovered_hole(arena, r);
         let range = [auxiliary, uncovered].into_iter().flatten().map(|why| (why, None));
         let layers = refused_layers.into_iter().map(|(why, at)| (why, Some(at)));
@@ -723,9 +1729,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// See [`ImageStore::sync_to_arena`].
     pub(super) fn sync_to_arena_of(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {
+        depthcopy::scoped(io, |io| self.sync_to_arena_in(io, r))
+    }
+
+    fn sync_to_arena_in(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {
         let plan = self.guest_sync_check::<true, false>(io.arena, r).value?;
-        if plan.is_empty() {
+        // The stencil planes the range meets whose newest bytes are the aspect's (`alias/stencil_home.rs`): disjoint bytes from the colour and depth layers'.
+        let stencil = self.stencil_sync_plan(io.arena, r);
+        if plan.is_empty() && stencil.is_empty() {
             return Ok(0);
+        }
+        if plan.is_empty() {
+            self.stencil_sync_run(io, &stencil)?;
+            self.note_stencil_synced(&stencil);
+            return Ok(stencil.len() as u32);
         }
         if !super::super::gpudetile::tile_available() {
             return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
@@ -739,6 +1756,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             first_layer: bool,
             /// The aspect whose texels the guest layout describes (`guest_plane`): the copy's aspect.
             plane: vk::ImageAspectFlags,
+            /// How the image holds the guest's depth words: a held 24 bit unorm is converted to the guest's words in the staging after the copy.
+            conv: DepthConv,
             /// The layers given in part only (newer buffer writes hold the rest) of a compressed surface.
             merged: u64,
             /// The fragment count of a multisampled image (its layers are read by the fused kernels of `msaaimg` by its route, `msaamove`: one dispatch per
@@ -759,19 +1778,40 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // `DETILE_NATIVE_ROTATE`, the rotate left of `unpack_texel`, which `tile_mip` applies on the CPU), so the guest bytes are the
             // guest's own, never the rotated ones. (A multisampled repacked layout carries the same rotate bit in the words of `MsaaLayout::plane_words`.)
             let plane = guest_plane(e).map_or(vk::ImageAspectFlags::COLOR, |p| p.0);
+            let conv = e.depth_layout.map_or(DepthConv::Exact, |d| d.conv);
+            if depth_formats::transfer_refusal(conv, true).is_some() {
+                self.trace_depth_failure("guest_transfer", false, || format!("owner={base:#x} request={r:x?} format={:?} conversion={conv:?}", e.format));
+                return Err(name::IMAGE_GUEST_DEPTH_UNSERVED);
+            }
             let mut merged = 0u64;
+            let mut first_layer = false;
             let mut layers = Vec::new();
             for &l in owed {
                 let range = GuestRange { base: lo + u64::from(l) * ss, len: ss };
                 if io.arena.non_resident(range) {
                     return Err(name::IMAGE_GPU_WRITTEN_NONRESIDENT);
                 }
-                let buf = io.arena.locate(range).map_err(|_| name::IMAGE_GPU_WRITTEN_RANGE)?;
+                let buf = match io.arena.locate(range) {
+                    Ok(buf) => buf,
+                    Err(why) => {
+                        if let Some(refill) = self.refills.refill.refill_sync && self.contents.ledger.log_on {
+                            self.log_refill_writeback_range(io.arena, refill, r, *base, l, range, why);
+                        }
+                        return Err(name::IMAGE_GPU_WRITTEN_RANGE);
+                    }
+                };
                 let mips = layout.mips.len();
                 // The parts of the layer the image owns: the layer less what buffer writes newer than the image's own wrote (a layer none
                 // wrote over is one part). Ordered writes only: `layer_verdict` refused the layer otherwise.
                 let stamp = self.layer_stamp(*base, e, l);
-                let theirs = if io.arena.gpu_written_none_newer(range, stamp) { Vec::new() } else { io.arena.gpu_written_newer_pieces(range, stamp).ok_or(name::IMAGE_TWO_HOMES)? };
+                // An arena with no write stamps is ordered by the homes table, the same answer `layer_verdict_with` was given.
+                let theirs = if io.arena.gpu_written_none_newer(range, stamp) {
+                    Vec::new()
+                } else if let Some(pieces) = io.arena.gpu_written_newer_pieces(range, stamp) {
+                    pieces
+                } else {
+                    self.homes_newer_pieces(io.arena, *base, range, stamp).ok_or(name::IMAGE_TWO_HOMES)?
+                };
                 // The bytes another surface's write left over this image's (`images/alias/handoff.rs`) are that surface's image's: it writes
                 // them back, this image's own older copy never does, so no byte has two images writing it in an unproven order.
                 let theirs = self.alias_spans_into(*base, range, theirs);
@@ -779,6 +1819,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 if mine.is_empty() {
                     continue;
                 }
+                // A clipped refill cannot clear the save's whole source-layer hole.
+                first_layer |= l == 0 && (self.refills.refill.refill_sync.is_none_or(|refill| !refill.alias_only) || theirs.is_empty());
                 merged += u64::from(!theirs.is_empty() && e.compressed());
                 let mut each = Vec::new();
                 if let Some(ms) = layout.msaa.as_deref() {
@@ -793,7 +1835,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     continue;
                 }
                 // A level nothing ever wrote into the image is the memory's already (`heldlevels.rs`): it is not copied back.
-                let never = self.never_held_mask(*base, e);
+                let never = self.never_held_mask(*base, e, heldlevels::Reader::Buffer);
                 for mip in 0..mips {
                     if heldlevels::in_mask(never, mip as u32) {
                         continue;
@@ -802,13 +1844,29 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     let words: Vec<[u32; 28]> = mine.iter().map(|&(lo, hi)| layout.device_words(mip, l, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)).collect::<Result<_, _>>()?;
                     let depth = layout.thick.as_ref().map_or(1, |t| t.mip_depth[mip]);
                     let region = Region { mip: mip as u32, layer: l, buffer_offset: staged, width: m.texel_w, height: m.texel_h, depth };
-                    staged += super::super::gpudetile::slot_bytes(words[0][7]);
+                    // (A held 16-bit depth has the held texels first, the guest's texels after them: `depth_formats::guest_offset`.)
+                    staged += depth_formats::extra_bytes(conv, &region) + super::super::gpudetile::slot_bytes(words[0][7]);
                     each.push((region, words));
                 }
                 layers.push((range, buf, each));
             }
-            let msaa = layout.msaa.as_deref().map(|ms| ms.frags);
-            copies.push(ToSync { image: e.image, aspect: e.aspect, base: *base, first_layer: owed.first() == Some(&0), plane, merged, msaa, layers });
+            if !layers.is_empty() {
+                let msaa = layout.msaa.as_deref().map(|ms| ms.frags);
+                copies.push(ToSync { image: e.image, aspect: e.aspect, base: *base, first_layer, plane, conv, merged, msaa, layers });
+            }
+        }
+        if copies.is_empty() {
+            if !stencil.is_empty() {
+                self.stencil_sync_run(io, &stencil)?;
+                self.note_stencil_synced(&stencil);
+            }
+            return Ok(stencil.len() as u32);
+        }
+        // A depth or stencil plane read into the staging buffer is graphics-only work (VUID-vkCmdCopyImageToBuffer-commandBuffer-10216: the pool needs GRAPHICS): the
+        // offer before anything is recorded (a multisampled image's layers go by `msaamove`, which asks it itself).
+        let plane_copy = copies.iter().any(|cp| cp.msaa.is_none() && depthcopy::is_plane(cp.plane));
+        if plane_copy {
+            depthcopy::gate(&*io.rec)?;
         }
         let c = self.device();
         // The multisampled layers are written in place by the fused kernel and stage nothing: a plan of them alone allocates no staging. Any other layer's
@@ -828,6 +1886,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // (`image_use`); the arena ranges are declared written before the kernel writes them, so earlier readers and writers of the guest
         // memory are ordered before it and later readers after it (`buffer_use`), as every writing command declares its ranges.
         let mut jobs = Vec::new();
+        if plane_copy {
+            depthcopy::open(&mut *io.rec)?;
+        }
         for cp in &copies {
             // (A multisampled image is moved to the layout its route needs where it is read, `msaamove`.)
             if cp.msaa.is_none() {
@@ -868,11 +1929,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 })
                 .collect();
             unsafe { c.device.cmd_copy_image_to_buffer(io.rec.cmd(), cp.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, staging, &regions) };
+            // The held texels of a depth held as another become the guest's words (24 bit: in place; 16 bit: into the guest part of the region) before
+            // the tile kernel scatters them (one barrier pair around the dispatches).
+            let held: Vec<Region> = cp.layers.iter().flat_map(|(_, _, each)| each.iter().map(|(r, _)| *r)).collect();
+            super::super::gpuword::record(io.rec.cmd(), &depth_formats::word_jobs(cp.conv, depth_formats::Way::ToGuest, addr, &held))?;
             for (_, buf, each) in &cp.layers {
                 let dst = c.buffer_address(buf.buffer).wrapping_add(buf.offset);
                 for (r, ws) in each {
                     for w in ws {
-                        jobs.push(super::super::gpudetile::Job { src: addr + r.buffer_offset, dst, words: *w });
+                        jobs.push(super::super::gpudetile::Job { src: addr + depth_formats::guest_offset(cp.conv, r), dst, words: *w });
                     }
                 }
             }
@@ -911,7 +1976,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.guest_reads.syncs[0] += copies.len() as u64;
         self.guest_reads.syncs[1] += n_layers;
         self.guest_reads.syncs[2] += bytes;
-        Ok(copies.len() as u32)
+        if !stencil.is_empty() {
+            self.stencil_sync_run(io, &stencil)?;
+            self.note_stencil_synced(&stencil);
+        }
+        Ok((copies.len() + stencil.len()) as u32)
+    }
+
+    /// The stencil layers of `plan` went out as guest bytes: this frame's sync counts, and the census row `image_guest_bytes_compressed_as_plain` for a plane with HTILE
+    /// (the engine keeps no compression: its aspect is the plain stencil, as for the depth plane). Cost: one pass over the plan; nothing when it is empty.
+    fn note_stencil_synced(&mut self, plan: &[alias::stencil_home::StencilSync]) {
+        for s in plan {
+            let Some(plane) = self.active.surfaces.get(&s.base).and_then(|e| e.depth_layout).and_then(|d| d.stencil) else { continue };
+            let layers = s.layers.len() as u64;
+            self.guest_reads.syncs[0] += 1;
+            self.guest_reads.syncs[1] += layers;
+            self.guest_reads.syncs[2] += layers * plane.slice_stride();
+            if self.census_on() && !plane.is_plain() {
+                let plain = &self.recorders.counts.plain;
+                plain.set(plain.get() + layers);
+            }
+        }
     }
 
     /// `layers` layers of the surface at `base` went out as guest bytes, `merged` of them in part only (newer buffer writes hold the rest): a
@@ -1050,6 +2135,8 @@ mod tests {
             stencil_hole: false,
             stencil_fill: None,
             stencil_absorbed: false,
+            carried: Vec::new(),
+            stencil_served: None,
             stencil_tiled: false,
             stencil_sw_mode: 0,
             depth_layout: None,
@@ -1083,6 +2170,54 @@ mod tests {
     /// Without any device (the surfaces are made of null handles), a store drops without freeing.
     fn done(mut s: CensusImages) {
         s.active.surfaces.clear();
+    }
+
+    #[test]
+    fn refill_writeback_probe_distinguishes_image_texels_from_padding() {
+        let source_base = 0x10e1830000;
+        let target = 0x10e1fb0000;
+        let mut writer = entry(source_base, layout_of(27, 56, 1920, 1080, 1, 1), 1, 1);
+        writer.dcc = true;
+        writer.width = 1920;
+        writer.height = 1080;
+        let mut dst = entry(target, layout_of(9, 71, 1920, 1080, 6, 1), 6, 1);
+        dst.format = vk::Format::R16G16B16A16_SFLOAT;
+        dst.width = 1920;
+        dst.height = 1080;
+        let (source_lo, source_len) = writer.range.unwrap();
+        let source_end = source_lo + source_len;
+        assert_eq!(source_end, 0x10e20a0000);
+        let (l2, l2end) = dst.cell_span(2, 0).unwrap();
+        let (l3, l3end) = dst.cell_span(3, 0).unwrap();
+        assert_eq!((l2, l2end, l3, l3end), (0x10e2040000, 0x10e2180000, 0x10e1fe0000, 0x10e2040000));
+        let l3_clip = GuestRange { base: l3, len: l3end - l3 };
+        assert_eq!(refill_writeback_coverage(&writer, &dst, 2, 0, GuestRange { base: l2, len: source_end - l2 }),
+            Some((20_608 * 8, 26_496 * 8)));
+        // Across identical layouts every read position is supplied, including at the edge.
+        assert_eq!(refill_writeback_coverage(&dst, &dst, 3, 0, l3_clip), Some((240 * 135 * 8, 0)));
+
+        let mut s = CensusImages::with_diagnostics();
+        let requested = GuestRange { base: target, len: dst.slice.unwrap() };
+        s.surf_insert(source_base, writer);
+        s.surf_insert(target, dst);
+        s.alias_owe(source_base, target, &[(l3, l3end)], [(3, 0)].into());
+        let arena = Stamped::new(source_base, 0, Vec::new());
+        let refill = RefillSync { target, alias_only: true };
+        let range = GuestRange { base: source_base, len: source_len };
+        s.log_writers();
+        for _ in 0..2 {
+            s.log_refill_writeback_range(&arena, refill, requested, source_base, 0, range, hole::ARENA_GAP);
+        }
+        {
+            let notes = s.contents.ledger.checks.borrow();
+            let rows = &notes[&target];
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].contains("locate=0x10e1830000..0x10e20a0000 reason=arena_gap"));
+            assert!(rows[0].contains("blocks_located=0 blocks_missing=135"));
+            assert!(rows[0].contains("L3A0=0x10e1fe0000..0x10e2040000"));
+            assert!(rows[0].contains(&format!("(dest_bytes_from_texels,dest_bytes_in_padding)=Some(({}, {}))", 15_120 * 8, 17_280 * 8)));
+        }
+        done(s);
     }
 
     #[test]
@@ -1204,7 +2339,7 @@ mod tests {
             let t = TargetSpec {
                 base: BASE, format, width: 64, height: 64, layers: 2, slice: 0, slice_count: 2,
                 sw_mode: 24, compressed: htile, stencil, stencil_base: if stencil { BASE + 0x40000 } else { 0 },
-                stencil_sw_mode: if stencil { 24 } else { 0 }, stencil_tiled: htile && stencil, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain,
+                stencil_sw_mode: if stencil { 24 } else { 0 }, stencil_tiled: htile && stencil, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact,
             };
             let stencil_range = stencil.then(|| stencil_bytes(&t, t.stencil_sw_mode << 4, t.stencil_base).unwrap());
             let meta = htile.then(|| MetaBind {
@@ -1228,6 +2363,221 @@ mod tests {
             let mut s = Self(CensusImages::with_diagnostics());
             s.surf_insert(BASE, e);
             (s, Stamped::new(BASE, 2 * ss as usize, Vec::new()), ss)
+        }
+    }
+
+    #[test]
+    fn alias_refill_keeps_its_proven_colour_over_a_lost_stencil() {
+        use super::super::ledger::homes::Home;
+        let (mut s, arena, _) = GuestDepthFixture::target(vk::Format::D32_SFLOAT_S8_UINT, true, false);
+        let stencil = s.own_stencil_plane(BASE).unwrap().base;
+        let target = stencil - 0x10000;
+        let layout = layout_of(0, 56, 256, 128, 1, 1);
+        let r = GuestRange { base: target, len: layout.slice_size };
+        assert_eq!(r.len, 0x20000);
+        let mut dst = entry(target, layout, 1, 1);
+        (dst.width, dst.height) = (256, 128);
+        s.surf_insert(target, dst);
+        let writer = target + 0x4000;
+        s.surf_insert(writer, entry(writer, layout_of(0, 56, 64, 64, 1, 1), 1, 1));
+        s.contents.ledger.record_levels(target, 0, 0, (0, 1));
+        s.contents.ledger.record_levels(writer, 0, 0, (0, 1));
+        s.stencil_lose_layers(BASE, 0..2);
+        let own = Home::Cell { base: target, level: 0, layer: 0 };
+        s.contents.ledger.homes.put(target, target + r.len, own, 1);
+        s.contents.ledger.homes.put(writer, writer + 0x4000, Home::Cell { base: writer, level: 0, layer: 0 }, 2);
+        s.alias_owe(writer, target, &[(writer, writer + 0x4000)], [(0, 0)].into());
+        let refill = RefillSync { target, alias_only: true };
+        let denied = Some(name::IMAGE_GUEST_DEPTH_UNSERVED);
+        assert_eq!(s.guest_sync_refusal_of(&arena, r), denied);
+        assert_eq!(s.guest_sync_refusal_for(&arena, r, Some(refill)), None);
+        assert!(s.guest_sync_owed_for(&arena, r, Some(refill)));
+        let mut evidence = crate::gpu::native_frame::issue::allwhy::Evidence::default();
+        assert_eq!(s.observe_guest_sync_with::<true>(&arena, r, &mut evidence, Some(refill)), None);
+        s.refills.refill.sync_for = Some(target);
+        s.refills.refill.refill_sync = Some(refill);
+        let plan = s.guest_sync_check::<true, false>(&arena, r).value.unwrap();
+        assert!(plan.iter().any(|(b, _)| *b == target));
+        assert!(plan.iter().any(|(b, _)| *b == writer));
+        assert!(s.stencil_sync_plan(&arena, r).is_empty());
+        s.refills.refill.refill_sync = None;
+        s.refills.refill.sync_for = None;
+        // A later buffer write, one unknown byte or an actual stencil debt retains the refusal.
+        let later = Stamped::new(target, r.len as usize, Vec::new());
+        later.w.add(stencil, stencil + 1);
+        assert_eq!(s.guest_sync_refusal_for(&later, r, Some(refill)), denied);
+        s.contents.ledger.homes.put(stencil, stencil + 1, Home::Unknown(hole::READ_BEFORE_WRITE), 3);
+        assert_eq!(s.guest_sync_refusal_for(&arena, r, Some(refill)), denied);
+        s.contents.ledger.homes.put(stencil, stencil + 1, own, 4);
+        s.alias_owe(BASE, target, &[(stencil, stencil + 1)], [(0, 0)].into());
+        assert_eq!(s.guest_sync_refusal_for(&arena, r, Some(refill)), denied);
+    }
+
+    #[test]
+    fn ordinary_refill_exports_its_colour_over_a_lost_stencil() {
+        use super::super::ledger::homes::Home;
+        let (mut s, arena, _) = GuestDepthFixture::target(vk::Format::D32_SFLOAT_S8_UINT, true, false);
+        let stencil = s.own_stencil_plane(BASE).unwrap().base;
+        let target = stencil - 0x10000;
+        let layout = layout_of(0, 56, 256, 128, 1, 1);
+        let range = GuestRange { base: target, len: layout.slice_size };
+        let mut dst = entry(target, layout, 1, 1);
+        (dst.width, dst.height) = (256, 128);
+        s.surf_insert(target, dst);
+        s.contents.ledger.record_levels(target, 0, 0, (0, 1));
+        s.stencil_lose_layers(BASE, 0..2);
+        let home = Home::Cell { base: target, level: 0, layer: 0 };
+        s.contents.ledger.homes.put(target, target + range.len, home, 1);
+        let denied = Some(name::IMAGE_GUEST_DEPTH_UNSERVED);
+        let refill = RefillSync { target, alias_only: false };
+        // The aspect lost the layer and this recorded colour cell wrote every byte of it since (the homes name it), with no debt owed over them
+        // (the alias test above keeps the loss for a debt). No reader is refused by the aspect: the cell's own verdict is the sync's export, so
+        // the colour is carried to the arena rather than dropped, and the aspect copies nothing. A plain reader and the refill give the same plan.
+        assert_eq!(s.guest_sync_refusal_of(&arena, range), None);
+        assert!(s.guest_sync_owed_of(&arena, range));
+        assert_eq!(s.guest_sync_check::<true, false>(&arena, range).value, Ok(vec![(target, vec![0])]));
+        assert!(s.stencil_sync_plan(&arena, range).is_empty());
+        assert_eq!(s.guest_sync_refusal_for(&arena, range, Some(refill)), None);
+        assert!(s.guest_sync_owed_for(&arena, range, Some(refill)));
+        s.refills.refill.sync_for = Some(target);
+        s.refills.refill.refill_sync = Some(refill);
+        assert_eq!(s.guest_sync_check::<true, false>(&arena, range).value, Ok(vec![(target, vec![0])]));
+        assert!(s.stencil_sync_plan(&arena, range).is_empty());
+        s.refills.refill.refill_sync = None;
+        s.refills.refill.sync_for = None;
+
+        // Negative: one byte of the layer no cell wrote is not the cell's colour: the loss stands for the reader and the refill alike.
+        s.contents.ledger.homes.put(stencil, stencil + 1, Home::Unknown(hole::READ_BEFORE_WRITE), 2);
+        assert_eq!(s.guest_sync_refusal_of(&arena, range), denied);
+        assert_eq!(s.guest_sync_refusal_for(&arena, range, Some(refill)), denied);
+        s.contents.ledger.homes.put(stencil, stencil + 1, home, 3);
+        assert_eq!(s.guest_sync_refusal_of(&arena, range), None);
+        assert_eq!(s.guest_sync_refusal_for(&arena, range, Some(refill)), None);
+
+        // The refill's own ownership gate wants no other held image over the bytes. An image nothing recorded holds only the arena's older bytes
+        // and claims none of them (the homes' order), so it changes no verdict; the gate itself still refuses it.
+        assert!(s.refill_owns_stencil_overlap(&arena, range, BASE, refill, |_, _| false));
+        s.surf_insert(stencil, entry(stencil, layout_of(0, 56, 64, 64, 1, 1), 1, 1));
+        assert!(!s.refill_owns_stencil_overlap(&arena, range, BASE, refill, |_, _| false));
+        assert_eq!(s.guest_sync_refusal_for(&arena, range, Some(refill)), None);
+        assert_eq!(s.guest_sync_check::<true, false>(&arena, range).value, Ok(vec![(target, vec![0])]));
+
+        // Negative: that image holds the newest home of the byte, but no command of it ran: no producer is proven, the loss stands.
+        s.contents.ledger.homes.put(stencil, stencil + 1, Home::Cell { base: stencil, level: 0, layer: 0 }, 4);
+        assert_eq!(s.guest_sync_refusal_of(&arena, range), denied);
+        assert_eq!(s.guest_sync_refusal_for(&arena, range, Some(refill)), denied);
+
+        // Negative: the colour cell's proof was taken by a later write (dropped): it is no producer of the bytes either.
+        s.contents.ledger.homes.put(stencil, stencil + 1, home, 5);
+        s.contents.ledger.unprove_cell(&(target, 0, 0));
+        assert!(s.guest_sync_refusal_of(&arena, range).is_some());
+        assert!(s.guest_sync_refusal_for(&arena, range, Some(refill)).is_some());
+    }
+
+    /// A cell home names where a writer reached, not what it left: with every writer of the cell refused (`recorded` unset, live
+    /// pm11ci gfx#887247) the refill holds no current colour over the lost stencil layer, so the overlap stays refused. Recorded, it is owned.
+    #[test]
+    fn refill_over_a_lost_stencil_needs_its_recorded_colour() {
+        use super::super::ledger::homes::Home;
+        let (mut s, arena, _) = GuestDepthFixture::target(vk::Format::D32_SFLOAT_S8_UINT, true, false);
+        let stencil = s.own_stencil_plane(BASE).unwrap().base;
+        let target = stencil - 0x10000;
+        let layout = layout_of(0, 56, 256, 128, 1, 1);
+        let range = GuestRange { base: target, len: layout.slice_size };
+        let mut dst = entry(target, layout, 1, 1);
+        (dst.width, dst.height) = (256, 128);
+        s.surf_insert(target, dst);
+        s.stencil_lose_layers(BASE, 0..2);
+        s.contents.ledger.homes.put(target, target + range.len, Home::Cell { base: target, level: 0, layer: 0 }, 1);
+        let refill = RefillSync { target, alias_only: false };
+        assert!(!s.refill_owns_stencil_overlap(&arena, range, BASE, refill, |_, _| false));
+        assert!(s.guest_sync_refusal_for(&arena, range, Some(refill)).is_some());
+        s.contents.ledger.record_levels(target, 0, 0, (0, 1));
+        assert!(s.refill_owns_stencil_overlap(&arena, range, BASE, refill, |_, _| false));
+        assert_eq!(s.guest_sync_refusal_for(&arena, range, Some(refill)), None);
+    }
+
+    /// A lost stencil layer whose every byte a recorded colour cell of another held surface wrote since (pm11gi-layers77 gfx#890347: the
+    /// R16G16B16A16 cell 0x10c0170000 over the D32S8 plane of 0x10c0560000) has no byte in the aspect: the cell's own verdict decides. A
+    /// refused cell names its own writer; an arena piece or a cell nothing recorded keeps the loss.
+    #[test]
+    fn lost_stencil_layer_homed_in_a_foreign_cell_defers_to_the_cell() {
+        use crate::gpu::native_frame::images::alias::stencil_home::StencilLayer;
+        use super::super::ledger::homes::Home;
+        for case in ["recorded", "refused", "arena", "unrecorded"] {
+            let (mut s, arena, _) = GuestDepthFixture::target(vk::Format::D32_SFLOAT_S8_UINT, true, false);
+            let lr = s.active.surfaces[&BASE].depth_layout.and_then(|d| d.stencil).and_then(|p| p.layer_range(0)).unwrap();
+            let target = s.own_stencil_plane(BASE).unwrap().base - 0x10000;
+            let mut dst = entry(target, layout_of(0, 56, 256, 128, 1, 1), 1, 1);
+            (dst.width, dst.height) = (256, 128);
+            s.surf_insert(target, dst);
+            s.stencil_lose_layers(BASE, 0..2);
+            s.contents.ledger.homes.put(lr.base, lr.base + lr.len, Home::Cell { base: target, level: 0, layer: 0 }, 1);
+            match case {
+                "recorded" => s.contents.ledger.record_levels(target, 0, 0, (0, 1)),
+                "refused" => {
+                    s.contents.ledger.record_levels(target, 0, 0, (0, 1));
+                    s.contents.ledger.refuse_levels(target, 0, 0, (0, 1));
+                }
+                "arena" => {
+                    s.contents.ledger.record_levels(target, 0, 0, (0, 1));
+                    s.contents.ledger.homes.put(lr.base, lr.base + lr.len / 2, Home::Arena, 2);
+                }
+                _ => {}
+            }
+            let state = s.stencil_layer_state(&arena, BASE, &s.active.surfaces[&BASE], 0);
+            let aux = s.stencil_aux_refusal(&arena, BASE, lr).map(|(_, why)| why);
+            match case {
+                "recorded" => {
+                    assert_eq!(state, StencilLayer::Elsewhere, "{case}");
+                    assert_eq!(aux, None, "{case}");
+                }
+                "refused" => {
+                    let StencilLayer::Refuse(named) = state else { panic!("{case}: {state:?}") };
+                    assert_ne!(named, name::IMAGE_GUEST_DEPTH_UNSERVED, "{case}");
+                    assert_eq!(aux, Some(named), "{case}");
+                }
+                _ => {
+                    assert_eq!(state, StencilLayer::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED), "{case}");
+                    assert_eq!(aux, Some(name::IMAGE_GUEST_DEPTH_UNSERVED), "{case}");
+                }
+            }
+        }
+    }
+
+    /// The probe of a lost stencil layer names how the ledger stands on the colour cell that homes it (stencil80, pm11ii gfx#898419: cell
+    /// 0x10c0170000 home stamp 0x40e16 over a latest recorded store of 0x40a8b), so a refusal tells a producer that ran from one that did not.
+    /// Only a cell a command that ran wrote is a producer; a dropped, refused or never recorded cell keeps the refusal.
+    #[test]
+    fn lost_stencil_probe_names_the_standing_of_the_homing_cell() {
+        use crate::gpu::native_frame::images::alias::stencil_home::StencilLayer;
+        use super::super::ledger::homes::Home;
+        for case in ["recorded", "refused", "dropped", "unrecorded"] {
+            let (mut s, arena, _) = GuestDepthFixture::target(vk::Format::D32_SFLOAT_S8_UINT, true, false);
+            let lr = s.active.surfaces[&BASE].depth_layout.and_then(|d| d.stencil).and_then(|p| p.layer_range(0)).unwrap();
+            let target = s.own_stencil_plane(BASE).unwrap().base - 0x10000;
+            let mut dst = entry(target, layout_of(0, 56, 256, 128, 1, 1), 1, 1);
+            (dst.width, dst.height) = (256, 128);
+            s.surf_insert(target, dst);
+            s.stencil_lose_layers(BASE, 0..2);
+            s.contents.ledger.homes.put(lr.base, lr.base + lr.len, Home::Cell { base: target, level: 0, layer: 0 }, 1);
+            match case {
+                "recorded" => s.contents.ledger.record_levels(target, 0, 0, (0, 1)),
+                "refused" => {
+                    s.contents.ledger.record_levels(target, 0, 0, (0, 1));
+                    s.contents.ledger.refuse_levels(target, 0, 0, (0, 1));
+                }
+                "dropped" => {
+                    s.contents.ledger.record_levels(target, 0, 0, (0, 1));
+                    s.contents.ledger.unprove_cell(&(target, 0, 0));
+                }
+                _ => {}
+            }
+            assert_eq!(s.stencil_cell_standing((target, 0, 0)), case);
+            let trace = s.trace_stencil_layer_homes(&s.active.surfaces[&BASE], 0, Some(lr));
+            assert!(trace.contains(&format!("\"{case}\"")), "{case}: {trace}");
+            let state = s.stencil_layer_state(&arena, BASE, &s.active.surfaces[&BASE], 0);
+            assert_eq!(state == StencilLayer::Elsewhere, case == "recorded", "{case}: {state:?}");
         }
     }
 
@@ -1487,6 +2837,1024 @@ mod tests {
         done(s);
     }
 
+    #[test]
+    fn dispatch_fill_two_homes_needs_exact_ordered_pieces() {
+        use issue::seam::{FillPoint, FillStart, RecordedFill};
+        use ash::vk::Handle;
+        struct Reader(u64);
+        impl Arena for Reader {
+            fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { panic!("no transfer") }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { panic!("no host read") }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+            fn ordered_fill(&self, f: RecordedFill, _: GuestRange) -> bool { f.point.version <= self.0 }
+        }
+        let mut s = CensusImages::with_diagnostics();
+        s.track_writers();
+        let base = 0x10cc3f0000;
+        let layout = layout_of(27, 71, 1280, 720, 1, 1);
+        let mut e = entry(base, layout, 1, 1);
+        // The plan uses the owner's real layer stride and the two adjacent writer ranges.
+        let owner = GuestRange { base, len: 0x780000 };
+        e.width = 1280;
+        e.height = 720;
+        e.format = vk::Format::R16G16B16A16_SFLOAT;
+        assert_eq!(e.range, Some((base, owner.len)));
+        e.bound_writer = Some((0, 2073));
+        s.surf_insert(base, e);
+        s.contents.ledger.record_levels_must(base, 0, 0, (0, 1), &Must::Nothing);
+        s.contents.ledger.refused.insert((base, 0, 0));
+        let a = GuestRange { base: 0x10cbb00000, len: 0xf00000 };
+        let b = GuestRange { base: a.base + a.len, len: a.len };
+        let left = GuestRange { base, len: b.base - base };
+        let right = GuestRange { base: b.base, len: owner.len - left.len };
+        let refusal = Some(name::IMAGE_TWO_HOMES);
+        let mut rec = NoteRecorder::default();
+        let mut io = Io { arena: &Reader(2), rec: &mut rec, holes: &mut Sink };
+        // Reproduce the original split notification path. Matching fill tables
+        // and two Arena declarations do not supply recorded batch receipts.
+        for r in [a, b] {
+            s.memory_written(r);
+            s.meta_filled(r, 0);
+            s.memory_filled(&mut io, r, 0);
+        }
+        assert_eq!(s.guest_sync_refusal_of(&Reader(2), owner), refusal);
+        let make = |seq, range: GuestRange, word, version| RecordedFill {
+            at: At { queue: 0, submit: 14, packet: seq * 4, seq }, range, word,
+            point: FillPoint {
+                start: FillStart { before: issue::arena::write_stamp(), map: 1, events: 0, memory: 0 },
+                slot: 0, batch: 7, version,
+                buffer: BufRef { buffer: vk::Buffer::from_raw(11), offset: 0, len: range.len },
+            },
+        };
+        let first = make(2635, a, 0, 1);
+        s.set_command(first.at.cmd());
+        s.dispatch_fill(&mut io, a, 0, Some(0), Some(first));
+        assert_eq!(s.guest_sync_refusal_of(&Reader(1), left), None);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(1), a), None);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(1), owner), refusal);
+        let second = make(2647, b, 0x1122_3344, 2);
+        s.set_command(second.at.cmd());
+        s.dispatch_fill(&mut io, b, second.word, None, Some(second));
+        assert_eq!(s.guest_sync_refusal_of(&Reader(1), owner), refusal);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(2), owner), None);
+        assert!(!s.guest_sync_owed_of(&Reader(2), owner));
+        assert!(s.guest_sync_layers::<true>(&Reader(2), owner, None).unwrap().is_empty());
+        assert!(s.contents.ledger.refused.contains(&(base, 0, 0)));
+        let cut = GuestRange { base: b.base - 1, len: 1 };
+        s.memory_written(cut);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(2), owner), refusal);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(2), right), None);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(2), GuestRange { len: left.len - 1, ..left }), None);
+        let stale = make(2648, b, 0, 2);
+        s.set_command(stale.at.cmd());
+        s.memory_written(GuestRange { base: b.base, len: 1 });
+        s.dispatch_fill(&mut io, b, 0, Some(0), Some(stale));
+        assert_eq!(s.guest_sync_refusal_of(&Reader(2), right), refusal);
+        assert!(rec.0.is_empty());
+        s.memory_write_unknown();
+        assert_eq!(s.guest_sync_refusal_of(&Reader(2), GuestRange { len: left.len - 1, ..left }), refusal);
+        done(s);
+    }
+
+    #[test]
+    fn dispatch_fill_publishes_before_a_derived_image_clear_changes_batch() {
+        use issue::seam::{FillPoint, FillStart, RecordedFill};
+
+        struct Ordered(bool);
+        impl Arena for Ordered {
+            fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { panic!("no transfer") }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { panic!("no host read") }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+            fn ordered_fill(&self, _: RecordedFill, _: GuestRange) -> bool { self.0 }
+        }
+
+        struct RecorderThatSplits {
+            batch: u64,
+            word: Option<(GuestRange, u32, u64)>,
+        }
+        impl Recorder for RecorderThatSplits {
+            fn cmd(&mut self) -> vk::CommandBuffer { vk::CommandBuffer::null() }
+            fn image_use(&mut self, _: vk::Image, _: vk::ImageAspectFlags, _: Use) { self.batch += 1; }
+            fn publish_arena_word(&mut self, fill: RecordedFill, home: u64) {
+                assert_eq!(self.batch, fill.point.batch, "the fill's batch is still open");
+                assert!(self.word.replace((fill.range, fill.word, home)).is_none());
+            }
+            fn buffer_use(&mut self, _: BufRef, _: Use) { panic!("no buffer commands") }
+            fn cp_write(&mut self, _: BufRef, _: &[u32]) -> Result<(), &'static str> { panic!("no CP writes") }
+            fn cp_copy(&mut self, _: BufRef, _: BufRef) -> Result<(), &'static str> { panic!("no CP copies") }
+            fn cp_fill(&mut self, _: BufRef, _: u32) -> Result<(), &'static str> { panic!("no CP fills") }
+            fn read_back(&mut self, _: BufRef, _: &mut [u8]) -> Result<(), &'static str> { panic!("no readback") }
+        }
+
+        for (ordered, with_receipt, want_clear) in [(true, true, true), (false, true, false), (true, false, true)] {
+            let mut s = CensusImages::with_diagnostics();
+            s.track_writers();
+            let layout = layout_of(27, 56, 64, 64, 1, 1);
+            let range = GuestRange { base: BASE, len: layout.slice_size };
+            let mut e = entry(BASE, layout, 1, 1);
+            e.touched = s.contents.frame_no;
+            s.surf_insert(BASE, e);
+            let at = At { queue: 0, submit: 1, packet: 4, seq: 1 };
+            let mut rec = RecorderThatSplits { batch: 7, word: None };
+            let fill = RecordedFill {
+                at, range, word: 0,
+                point: FillPoint {
+                    start: FillStart { before: issue::arena::write_stamp(), map: 1, events: 0, memory: 0 },
+                    slot: 0, batch: rec.batch, version: 1,
+                    buffer: BufRef { buffer: vk::Buffer::null(), offset: 0, len: range.len },
+                },
+            };
+            s.set_command(at.cmd());
+            let mut io = Io { arena: &Ordered(ordered), rec: &mut rec, holes: &mut Sink };
+            s.dispatch_fill(&mut io, range, 0, Some(0), with_receipt.then_some(fill));
+            assert_eq!(rec.batch, 7 + u64::from(want_clear));
+            if ordered && with_receipt {
+                let stamp = s.contents.ledger.homes.single_arena_stamp(range.base, range.base + range.len).unwrap();
+                assert_eq!(rec.word, Some((range, 0, stamp)));
+            } else {
+                assert_eq!(rec.word, None);
+            }
+            done(s);
+        }
+    }
+
+    #[test]
+    fn fill_cover_names_the_first_failed_predicate_for_a_bound_refused_owner() {
+        use issue::seam::{FillPoint, FillStart, RecordedFill};
+        use ash::vk::Handle;
+        struct Reader(u64);
+        impl Arena for Reader {
+            fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { panic!("no transfer") }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { panic!("no host read") }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+            fn ordered_fill(&self, f: RecordedFill, _: GuestRange) -> bool { f.point.version <= self.0 }
+        }
+        let mut s = CensusImages::with_diagnostics();
+        s.track_writers();
+        let base = 0x10cc3f0000;
+        let layout = layout_of(27, 71, 1280, 720, 1, 1);
+        let mut e = entry(base, layout, 1, 1);
+        e.width = 1280;
+        e.height = 720;
+        e.format = vk::Format::R16G16B16A16_SFLOAT;
+        e.bound_writer = Some((0, 2073));
+        s.surf_insert(base, e);
+        s.contents.ledger.record_levels_must(base, 0, 0, (0, 1), &Must::Nothing);
+        s.contents.ledger.refused.insert((base, 0, 0));
+        let owner = GuestRange { base, len: 0x780000 };
+        let a = GuestRange { base: 0x10cbb00000, len: 0xf00000 };
+        let b = GuestRange { base: a.base + a.len, len: a.len };
+        let mut rec = NoteRecorder::default();
+        let mut io = Io { arena: &Reader(2), rec: &mut rec, holes: &mut Sink };
+        for r in [a, b] {
+            s.memory_written(r);
+            s.meta_filled(r, 0);
+            s.memory_filled(&mut io, r, 0);
+        }
+        let first = RecordedFill {
+            at: At { queue: 0, submit: 14, packet: 2635 * 4, seq: 2635 }, range: a, word: 0,
+            point: FillPoint {
+                start: FillStart { before: issue::arena::write_stamp(), map: 1, events: 0, memory: 0 },
+                slot: 0, batch: 7, version: 1,
+                buffer: BufRef { buffer: vk::Buffer::from_raw(11), offset: 0, len: a.len },
+            },
+        };
+        let stamp = { let e = s.active.surfaces.get(&base).unwrap(); s.layer_stamp(base, e, 0) };
+        // Control: Arena homes without a recorded receipt are not a proof, bound or refused owner or not.
+        assert_eq!(s.fill_cover_why(&Reader(2), base, b.base, stamp), Err("no_fills"));
+        s.set_command(first.at.cmd());
+        s.dispatch_fill(&mut io, a, 0, Some(0), Some(first));
+        // The bound, refused owner does not obstruct the exact ordered clip.
+        assert_eq!(s.fill_cover_why(&Reader(1), base, b.base, stamp), Ok(()));
+        // Unordered receipt, and a clip that reaches bytes the receipt does not cover, stay refused.
+        assert_eq!(s.fill_cover_why(&Reader(0), base, b.base, stamp), Err("unordered"));
+        assert!(s.fill_cover_why(&Reader(1), base, b.base + 0x1000, stamp).is_err());
+        // The whole layer still has no proof: the refusal is not suppressed.
+        assert_eq!(s.guest_sync_refusal_of(&Reader(1), owner), Some(name::IMAGE_TWO_HOMES));
+        // A true missing writer: an unknown write forgets every receipt.
+        s.memory_write_unknown();
+        assert_eq!(s.fill_cover_why(&Reader(1), base, b.base, stamp), Err("no_fills"));
+        done(s);
+    }
+
+    /// The live gfx#5017 owner (refill of 0x10cbb00000 layer 0): the refused 1280x720 image at 0x10cc3f0000 sits in a PRT aperture, and
+    /// two newer receipted zero fills (homes 0x65d, 0x660) cover its whole layer, which named `cover=Err("backing")`. Zero fills are the
+    /// memory's bytes mapped or not. A non-zero word, a save hole, and an unordered receipt keep the refusal.
+    #[test]
+    fn fill_cover_over_prt_memory_accepts_only_ordered_zero_fills() {
+        use issue::seam::{FillPoint, FillStart, RecordedFill};
+        use ash::vk::Handle;
+        use crate::gpu::native_frame::images::alias::prt_fill::{PRT_WORD, SAVE_HOLE};
+        struct Prt { hole: bool, order: u64 }
+        impl Arena for Prt {
+            fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { panic!("no transfer") }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { panic!("no host read") }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { self.hole.then_some("gpu_image_contents") }
+            fn prt_region(&self, _: GuestRange) -> bool { true }
+            fn ordered_fill(&self, f: RecordedFill, _: GuestRange) -> bool { f.point.version <= self.order }
+        }
+        let cases = [
+            (0, false, 1, Ok(())),
+            (0x3c3c_3c3c, false, 1, Err(PRT_WORD)),
+            (0, true, 1, Err(SAVE_HOLE)),
+            (0, false, 0, Err("unordered")),
+        ];
+        for (word_b, hole, order, want) in cases {
+            let mut s = CensusImages::with_diagnostics();
+            s.track_writers();
+            let base = 0x10cc3f0000;
+            let layout = layout_of(27, 71, 1280, 720, 1, 1);
+            let mut e = entry(base, layout, 1, 1);
+            e.width = 1280;
+            e.height = 720;
+            e.format = vk::Format::R16G16B16A16_SFLOAT;
+            e.bound_writer = Some((0, 2073));
+            s.surf_insert(base, e);
+            s.contents.ledger.record_levels_must(base, 0, 0, (0, 1), &Must::Nothing);
+            s.contents.ledger.refused.insert((base, 0, 0));
+            let a = GuestRange { base: 0x10cbb00000, len: 0xf00000 };
+            let b = GuestRange { base: a.base + a.len, len: a.len };
+            let fills = [(a, 0u32), (b, word_b)];
+            let ordered = Prt { hole: false, order: 1 };
+            let mut rec = NoteRecorder::default();
+            let mut io = Io { arena: &ordered, rec: &mut rec, holes: &mut Sink };
+            for (r, word) in fills {
+                s.memory_written(r);
+                s.meta_filled(r, word);
+                s.memory_filled(&mut io, r, word.to_le_bytes()[0]);
+            }
+            let stamp = { let e = s.active.surfaces.get(&base).unwrap(); s.layer_stamp(base, e, 0) };
+            for (i, (r, word)) in fills.into_iter().enumerate() {
+                let seq = 0x10f9 + 12 * i as u64;
+                let fill = RecordedFill {
+                    at: At { queue: 0, submit: 16, packet: seq * 4, seq }, range: r, word,
+                    point: FillPoint {
+                        start: FillStart { before: issue::arena::write_stamp(), map: 1, events: 0, memory: 0 },
+                        slot: 0, batch: 7, version: 1,
+                        buffer: BufRef { buffer: vk::Buffer::from_raw(11 + i as u64), offset: 0, len: r.len },
+                    },
+                };
+                s.set_command(fill.at.cmd());
+                s.dispatch_fill(&mut io, r, word, Some(word.to_le_bytes()[0]), Some(fill));
+            }
+            // The owner's whole layer, as `layer_verdict_with` asks: the first piece (fill a, zero) and the second (fill b).
+            let query = Prt { hole, order };
+            assert_eq!(s.fill_cover_why(&query, base, base + 0x780000, stamp), want, "word {word_b:#x} hole {hole} order {order}");
+            done(s);
+        }
+    }
+
+    /// The live arena keeps no write stamps (`QueueArena`): the layer verdict itself gives the arena a layer every byte of which receipted
+    /// dispatch fills newer than the layer's write hold (the two halves over the RGBA16F owner whose bound writer never ran), a compressed
+    /// surface's too, which the reader's clip route does not take. No receipt, an unordered receipt, one byte no receipt holds, and a write
+    /// of unknown extent keep the refusal.
+    #[test]
+    fn receipted_fills_over_every_byte_give_the_live_arena_the_layer() {
+        use issue::seam::{FillPoint, FillStart, RecordedFill};
+        use ash::vk::Handle;
+        struct Reader(u64);
+        impl Arena for Reader {
+            fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { panic!("no transfer") }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { panic!("no host read") }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+            fn ordered_fill(&self, f: RecordedFill, _: GuestRange) -> bool { f.point.version <= self.0 }
+        }
+        fn verdict(s: &CensusImages, arena: &dyn Arena, base: u64) -> Verdict {
+            s.layer_verdict(arena, base, &s.active.surfaces[&base], 0)
+        }
+        let mut s = CensusImages::with_diagnostics();
+        s.track_writers();
+        let base = 0x10cc3f0000;
+        let layout = layout_of(27, 71, 1280, 720, 1, 1);
+        let mut e = entry(base, layout, 1, 1);
+        (e.width, e.height) = (1280, 720);
+        e.format = vk::Format::R16G16B16A16_SFLOAT;
+        e.bound_writer = Some((0, 2073));
+        s.surf_insert(base, e);
+        s.contents.ledger.record_levels_must(base, 0, 0, (0, 1), &Must::Nothing);
+        s.contents.ledger.refused.insert((base, 0, 0));
+        let a = GuestRange { base: 0x10cbb00000, len: 0xf00000 };
+        let b = GuestRange { base: a.base + a.len, len: a.len };
+        let make = |seq, range: GuestRange, version| RecordedFill {
+            at: At { queue: 0, submit: 14, packet: seq * 4, seq }, range, word: 0,
+            point: FillPoint {
+                start: FillStart { before: issue::arena::write_stamp(), map: 1, events: 0, memory: 0 },
+                slot: 0, batch: 7, version,
+                buffer: BufRef { buffer: vk::Buffer::from_raw(11), offset: 0, len: range.len },
+            },
+        };
+        let two = Verdict::Refuse(name::IMAGE_TWO_HOMES);
+        let mut rec = NoteRecorder::default();
+        let mut io = Io { arena: &Reader(2), rec: &mut rec, holes: &mut Sink };
+        // Control: Arena homes of the same writes without receipts prove nothing.
+        for r in [a, b] {
+            s.memory_written(r);
+            s.meta_filled(r, 0);
+        }
+        assert_eq!(verdict(&s, &Reader(2), base), two);
+        for (seq, r, version) in [(0xa4b, a, 1), (0xa57, b, 2)] {
+            let f = make(seq, r, version);
+            s.set_command(f.at.cmd());
+            s.dispatch_fill(&mut io, r, 0, Some(0), Some(f));
+        }
+        assert_eq!(verdict(&s, &Reader(2), base), Verdict::Arena);
+        // Compressed: the clip route is off, the whole-layer cover is not.
+        s.active.surfaces.get_mut(&base).unwrap().dcc = true;
+        assert_eq!(verdict(&s, &Reader(2), base), Verdict::Arena);
+        // A reader not ordered after the second fill.
+        assert_eq!(verdict(&s, &Reader(1), base), two);
+        s.active.surfaces.get_mut(&base).unwrap().dcc = false;
+        // One byte of the layer a write with no receipt holds.
+        let end = base + 0x780000;
+        s.memory_written(GuestRange { base: end - 1, len: 1 });
+        assert_eq!(verdict(&s, &Reader(2), base), two);
+        // A write of unknown extent forgets every receipt.
+        s.memory_write_unknown();
+        assert_eq!(verdict(&s, &Reader(2), base), two);
+        done(s);
+    }
+
+    /// pm11ii gfx#6271: the compressed RGBA16F owner 0x10cc3f0000 (bound writer never ran, cell refused) meets a reader of the array
+    /// cell 0x10cbb00000. Only the first of the two receipted dispatch fills is known. The reader's clip is exactly that fill's bytes, so
+    /// it is the arena's for a compressed owner as for a plain one. The rest of the layer has no receipt and keeps the refusal, an
+    /// unordered receipt grants nothing, and a clip that leaves the receipt stays refused.
+    #[test]
+    fn a_compressed_refused_owner_gives_a_receipted_clip_and_keeps_the_rest_refused() {
+        use issue::seam::{FillPoint, FillStart, RecordedFill};
+        use ash::vk::Handle;
+        struct Reader(u64);
+        impl Arena for Reader {
+            fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { panic!("no transfer") }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { panic!("no host read") }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+            fn ordered_fill(&self, f: RecordedFill, _: GuestRange) -> bool { f.point.version <= self.0 }
+        }
+        for dcc in [false, true] {
+            let mut s = CensusImages::with_diagnostics();
+            s.track_writers();
+            let base = 0x10cc3f0000;
+            let layout = layout_of(27, 71, 1280, 720, 1, 1);
+            let mut e = entry(base, layout, 1, 1);
+            (e.width, e.height) = (1280, 720);
+            e.format = vk::Format::R16G16B16A16_SFLOAT;
+            e.bound_writer = Some((0, 2073));
+            e.dcc = dcc;
+            s.surf_insert(base, e);
+            s.contents.ledger.record_levels_must(base, 0, 0, (0, 1), &Must::Nothing);
+            s.contents.ledger.refused.insert((base, 0, 0));
+            let owner = GuestRange { base, len: 0x780000 };
+            let a = GuestRange { base: 0x10cbb00000, len: 0xf00000 };
+            let b = GuestRange { base: a.base + a.len, len: a.len };
+            let left = GuestRange { base, len: b.base - base };
+            let mut rec = NoteRecorder::default();
+            let mut io = Io { arena: &Reader(2), rec: &mut rec, holes: &mut Sink };
+            for r in [a, b] {
+                s.memory_written(r);
+                s.meta_filled(r, 0);
+                s.memory_filled(&mut io, r, 0);
+            }
+            let refusal = Some(name::IMAGE_TWO_HOMES);
+            // Control: Arena homes with no receipt prove nothing, compressed or not.
+            assert_eq!(s.guest_sync_refusal_of(&Reader(2), left), refusal, "dcc {dcc}");
+            let first = RecordedFill {
+                at: At { queue: 0, submit: 14, packet: 2635 * 4, seq: 2635 }, range: a, word: 0,
+                point: FillPoint {
+                    start: FillStart { before: issue::arena::write_stamp(), map: 1, events: 0, memory: 0 },
+                    slot: 0, batch: 7, version: 1,
+                    buffer: BufRef { buffer: vk::Buffer::from_raw(11), offset: 0, len: a.len },
+                },
+            };
+            s.set_command(first.at.cmd());
+            s.dispatch_fill(&mut io, a, 0, Some(0), Some(first));
+            assert_eq!(s.guest_sync_refusal_of(&Reader(1), left), None, "dcc {dcc}");
+            assert_eq!(s.guest_sync_refusal_of(&Reader(1), a), None, "dcc {dcc}");
+            assert!(s.guest_sync_layers::<true>(&Reader(1), left, None).unwrap().is_empty(), "dcc {dcc}: nothing is exported");
+            // The unreceipted rest of the layer, a clip leaving the receipt, and an unordered receipt keep the refusal.
+            assert_eq!(s.guest_sync_refusal_of(&Reader(1), owner), refusal, "dcc {dcc}");
+            assert_eq!(s.guest_sync_refusal_of(&Reader(1), GuestRange { len: left.len + 1, ..left }), refusal, "dcc {dcc}");
+            assert_eq!(s.guest_sync_refusal_of(&Reader(0), left), refusal, "dcc {dcc}");
+            // A write of unknown extent forgets the receipt.
+            s.memory_write_unknown();
+            assert_eq!(s.guest_sync_refusal_of(&Reader(1), left), refusal, "dcc {dcc}");
+            done(s);
+        }
+    }
+
+    #[test]
+    fn intact_arena_clear_needs_every_layer_and_an_idle_known_writer_set() {
+        struct LiveFill(Option<Vec<(u64, u64)>>);
+        impl Arena for LiveFill {
+            fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { panic!("no transfer") }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { panic!("no host read") }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+            fn device_wrote(&self, _: GuestRange) -> bool { true }
+            fn gpu_pending_write_pieces(&self, _: GuestRange) -> Option<Vec<(u64, u64)>> { self.0.clone() }
+        }
+        let layout = layout_of(27, 56, 64, 64, 1, 4);
+        let ss = layout.slice_size;
+        let all = GuestRange { base: BASE, len: 4 * ss };
+        let end = BASE + all.len;
+        let mut s = CensusImages::with_diagnostics();
+        s.contents.ledger.track = true;
+        s.homes_memory_written(all);
+        s.fills_add(BASE, end, 0);
+        s.surf_insert(BASE, entry(BASE, layout, 1, 4));
+        s.contents.ledger.record_levels(BASE, 0, 0, (0, 4));
+        let idle = LiveFill(Some(Vec::new()));
+        let clip = GuestRange { base: BASE, len: 16 };
+        let refusal = Some(name::IMAGE_TWO_HOMES);
+        assert_eq!(s.guest_sync_refusal_of(&LiveFill(None), clip), refusal);
+        assert_eq!(s.guest_sync_refusal_of(&LiveFill(Some(vec![(end - 1, end)])), clip), refusal);
+        assert_eq!(s.guest_sync_refusal_of(&idle, clip), None);
+        assert!(s.guest_sync_layers::<true>(&idle, all, None).unwrap().is_empty());
+        s.contents.ledger.refused.insert((BASE, 0, 3));
+        assert_eq!(s.guest_sync_refusal_of(&idle, clip), refusal);
+        s.contents.ledger.refused.remove(&(BASE, 0, 3));
+        s.fills_subtract(end - 1, end);
+        assert_eq!(s.guest_sync_refusal_of(&idle, clip), refusal);
+        s.fills_add(end - 1, end, 0);
+        assert_eq!(s.guest_sync_refusal_of(&idle, clip), None);
+        s.homes_memory_written(GuestRange { base: end - 1, len: 1 });
+        assert_eq!(s.guest_sync_refusal_of(&idle, clip), refusal);
+        done(s);
+    }
+
+    #[test]
+    fn layer_clear_mirror_keeps_distinct_ordered_origins_for_equal_fills() {
+        use ash::vk::Handle;
+        use issue::seam::{FillPoint, FillStart, RecordedFill};
+        struct Reader(u64);
+        impl Arena for Reader {
+            fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { panic!("no transfer") }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { panic!("no host read") }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+            fn ordered_fill(&self, f: RecordedFill, _: GuestRange) -> bool { f.point.version <= self.0 }
+        }
+        let base = 0x10cbb00000;
+        let layout = layout_of(27, 20, 2560, 1440, 1, 4);
+        let stride = layout.slice_size;
+        let mut s = CensusImages::with_diagnostics();
+        s.track_writers();
+        let mut rec = NoteRecorder::default();
+        let mut io = Io { arena: &Reader(4), rec: &mut rec, holes: &mut Sink };
+        for i in 0..4u64 {
+            let range = GuestRange { base: base + i * stride, len: stride };
+            let fill = RecordedFill {
+                at: At { queue: 0, submit: 8, packet: 4 + i * 4, seq: i + 1 }, range, word: 0,
+                point: FillPoint {
+                    start: FillStart { before: issue::arena::write_stamp(), map: 1, events: 0, memory: 0 },
+                    slot: 0, batch: 7, version: i + 1,
+                    buffer: BufRef { buffer: vk::Buffer::from_raw(11), offset: i * stride, len: stride },
+                },
+            };
+            s.set_command(fill.at.cmd());
+            s.dispatch_fill(&mut io, range, 0, Some(0), Some(fill));
+        }
+        let end = base + 4 * stride;
+        assert_eq!(s.fill_over(base, end), Some(0));
+        assert_eq!(s.contents.ledger.homes.single_arena_stamp(base, end), None);
+        let mut e = entry(base, layout, 1, 4);
+        e.image = vk::Image::from_raw(12);
+        e.format = vk::Format::R32_UINT;
+        (e.width, e.height) = (2560, 1440);
+        s.surf_insert(base, e);
+        s.contents.ledger.record_levels(base, 0, 0, (0, 4));
+        let first = GuestRange { base, len: 0x170000 };
+        let both = GuestRange { base: base + stride - 4, len: 8 };
+        let second = GuestRange { base: base + stride, len: 4 };
+        let refused = Some(name::IMAGE_TWO_HOMES);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(4), first), refused);
+        s.remember_created_arena_mirror(&Reader(1), base, 0);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(1), first), None);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(4), second), refused, "creation did not order the second fill");
+        s.remember_created_arena_mirror(&Reader(4), base, 0);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(1), both), refused, "a reader must order both layers");
+        assert_eq!(s.guest_sync_refusal_of(&Reader(2), both), None);
+        s.contents.ledger.record_levels(base, 0, 0, (1, 1));
+        assert_eq!(s.guest_sync_refusal_of(&Reader(4), second), refused, "a later layer write breaks its origin");
+        assert_eq!(s.guest_sync_refusal_of(&Reader(4), first), None);
+        assert!(rec.0.is_empty());
+        let removed = s.surf_remove(&base).unwrap();
+        assert!(s.guest_reads.homes.lock().mirrors.is_empty());
+        s.surf_insert(base, removed);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(4), first), refused);
+        done(s);
+    }
+
+    #[test]
+    fn creation_clear_mirror_serves_only_the_current_ordered_fill_clip() {
+        use ash::vk::Handle;
+        use issue::seam::{FillPoint, FillStart, RecordedFill};
+
+        struct Reader(bool);
+        impl Arena for Reader {
+            fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { panic!("no transfer") }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { panic!("no host read") }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+            fn ordered_fill(&self, _: RecordedFill, _: GuestRange) -> bool { self.0 }
+        }
+
+        let base = 0x10cbb00000;
+        let layout = layout_of(27, 20, 2560, 1440, 1, 4);
+        let stride = layout.slice_size;
+        assert_eq!(stride, 0xf00000);
+        let range = GuestRange { base, len: 4 * stride };
+        let clip = GuestRange { base, len: 0x170000 };
+        let mut s = CensusImages::with_diagnostics();
+        s.track_writers();
+        let ordered = Reader(true);
+        let at = At { queue: 0, submit: 8, packet: 4, seq: 1 };
+        let empty = Some(name::IMAGE_TWO_HOMES);
+        let mut rec = NoteRecorder::default();
+        let mut io = Io { arena: &ordered, rec: &mut rec, holes: &mut Sink };
+        let fill = RecordedFill {
+            at, range, word: 0,
+            point: FillPoint {
+                start: FillStart { before: issue::arena::write_stamp(), map: 1, events: 0, memory: 0 },
+                slot: 0, batch: 1, version: 1,
+                buffer: BufRef { buffer: vk::Buffer::from_raw(11), offset: 0, len: range.len },
+            },
+        };
+        s.set_command(at.cmd());
+        s.dispatch_fill(&mut io, range, 0, Some(0), Some(fill));
+        let mut e = entry(base, layout, 1, 4);
+        e.image = vk::Image::from_raw(12);
+        e.format = vk::Format::R32_UINT;
+        (e.width, e.height) = (2560, 1440);
+        s.surf_insert(base, e);
+        s.contents.ledger.record_levels(base, 0, 0, (0, 4));
+
+        assert_eq!(s.guest_sync_refusal_of(&ordered, clip), empty, "the older receipt alone cannot replace an image");
+        s.remember_created_arena_mirror(&ordered, base, 1);
+        assert_eq!(s.guest_sync_refusal_of(&ordered, clip), empty, "a different fill word does not prove the clear");
+        s.remember_created_arena_mirror(&Reader(false), base, 0);
+        assert_eq!(s.guest_sync_refusal_of(&ordered, clip), empty, "creation must have observed the fill in order");
+        s.remember_created_arena_mirror(&ordered, base, 0);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(false), clip), empty, "another queue still needs to order the fill");
+        assert_eq!(s.guest_sync_refusal_of(&ordered, clip), None);
+        assert!(s.guest_sync_layers::<true>(&ordered, clip, None).unwrap().is_empty());
+
+        let missed = GuestRange { base: base + clip.len, len: 1 };
+        s.skipped_wrote(missed, true, &[(missed.base, missed.base + 1)]);
+        assert_eq!(s.guest_sync_refusal_of(&ordered, GuestRange { len: clip.len + 1, ..clip }), empty);
+        assert_eq!(s.guest_sync_refusal_of(&ordered, clip), None, "the neighbouring unknown byte is outside the read");
+        s.contents.ledger.refused.insert((base, 0, 0));
+        assert_eq!(s.guest_sync_refusal_of(&ordered, clip), empty, "a refused image cell grants no origin");
+        s.contents.ledger.refused.remove(&(base, 0, 0));
+        s.contents.ledger.record_levels(base, 0, 0, (0, 1));
+        assert_eq!(s.guest_sync_refusal_of(&ordered, clip), empty, "a subsequent image write invalidates the mirror");
+        assert!(rec.0.is_empty());
+        done(s);
+    }
+
+    /// pm11ni q48#92 (L1918 to L1920): gfx#1998 drew the RGBA16F owner 0x10c97b0000, then the receipted dispatch fill gfx#2102 covered
+    /// it (Arena home 0x35e) and cleared the image to the same bytes (image stamp 0x35f): `cover=Err("older_than_image")`. The clear's
+    /// ordered origin leaves the layer the arena's, nothing exported. Another producer, another byte, a fill unordered when cleared or
+    /// for the reader, a later byte or image write, and a fill over part of the layer keep `image_two_homes`.
+    #[test]
+    fn a_derived_fill_clear_of_a_drawn_image_leaves_the_ordered_fill_the_newest_home() {
+        use ash::vk::Handle;
+        use issue::seam::{FillPoint, FillStart, RecordedFill};
+        use crate::gpu::native_frame::images::ledger::ColorStore;
+        struct Reader(u64);
+        impl Arena for Reader {
+            fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { panic!("no transfer") }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { panic!("no host read") }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+            fn ordered_fill(&self, f: RecordedFill, _: GuestRange) -> bool { f.point.version <= self.0 }
+        }
+        const CLEAR: u64 = 0x51;
+        let base = 0x10c97b0000;
+        let owner = GuestRange { base, len: 0x780000 };
+        let end = base + owner.len;
+        let refusal = Some(name::IMAGE_TWO_HOMES);
+        // The drawn owner, the fill over `fill`, then the clear `memory_filled` records (its rows and producer: no device here).
+        let rig = |fill: GuestRange| {
+            let mut s = CensusImages::with_diagnostics();
+            s.track_writers();
+            let mut e = entry(base, layout_of(27, 71, 1280, 720, 1, 1), 1, 1);
+            e.image = vk::Image::from_raw(13);
+            (e.width, e.height) = (1280, 720);
+            e.format = vk::Format::R16G16B16A16_SFLOAT;
+            e.bound_writer = Some((0, 1998));
+            assert_eq!(e.range, Some((base, owner.len)));
+            s.surf_insert(base, e);
+            s.contents.ledger.record_levels(base, 0, 0, (0, 1));
+            let f = RecordedFill {
+                at: At { queue: 0, submit: 8, packet: 2102 * 4, seq: 2102 }, range: fill, word: 0,
+                point: FillPoint {
+                    start: FillStart { before: issue::arena::write_stamp(), map: 1, events: 0, memory: 0 },
+                    slot: 0, batch: 7, version: 1,
+                    buffer: BufRef { buffer: vk::Buffer::from_raw(11), offset: 0, len: fill.len },
+                },
+            };
+            let mut rec = NoteRecorder::default();
+            let mut io = Io { arena: &Reader(1), rec: &mut rec, holes: &mut Sink };
+            s.set_command(f.at.cmd());
+            s.dispatch_fill(&mut io, fill, 0, Some(0), Some(f));
+            let stamp = s.contents.ledger.homes.single_arena_stamp(fill.base, fill.base + fill.len).unwrap();
+            if fill == owner {
+                assert_eq!(s.guest_sync_refusal_of(&Reader(1), owner), None, "a fill newer than the draw alone is the arena's");
+            }
+            s.contents.ledger.record_levels(base, 0, 0, (0, 1));
+            s.contents.ledger.color_producer(base, (0, 0), (0, 1), ColorStore::Transfer { recording: CLEAR });
+            (s, stamp)
+        };
+
+        let (mut s, stamp) = rig(owner);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(1), owner), refusal, "the live order: the clear is stamped after the fill");
+        s.remember_filled_arena_mirrors(&Reader(1), owner, 0, stamp, CLEAR + 1);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(1), owner), refusal, "a producer other than the fill's clear");
+        s.remember_filled_arena_mirrors(&Reader(1), owner, 0x3c, stamp, CLEAR);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(1), owner), refusal, "a byte other than the fill's");
+        s.remember_filled_arena_mirrors(&Reader(0), owner, 0, stamp, CLEAR);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(1), owner), refusal, "the fill was not ordered when the clear was recorded");
+        s.remember_filled_arena_mirrors(&Reader(1), owner, 0, stamp, CLEAR);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(1), owner), None);
+        assert!(s.guest_sync_layers::<true>(&Reader(1), owner, None).unwrap().is_empty(), "the arena holds the bytes: nothing exported");
+        assert_eq!(s.guest_sync_refusal_of(&Reader(0), owner), refusal, "a reader not ordered after the fill");
+        s.memory_written(GuestRange { base: end - 1, len: 1 });
+        assert_eq!(s.guest_sync_refusal_of(&Reader(1), owner), refusal, "a later byte write without a receipt");
+        done(s);
+
+        let (mut s, stamp) = rig(owner);
+        s.remember_filled_arena_mirrors(&Reader(1), owner, 0, stamp, CLEAR);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(1), owner), None);
+        s.contents.ledger.record_levels(base, 0, 0, (0, 1));
+        assert_eq!(s.guest_sync_refusal_of(&Reader(1), owner), refusal, "a later image write");
+        done(s);
+
+        let half = GuestRange { base, len: owner.len / 2 };
+        let (mut s, stamp) = rig(half);
+        s.remember_filled_arena_mirrors(&Reader(1), half, 0, stamp, CLEAR);
+        assert_eq!(s.guest_sync_refusal_of(&Reader(1), owner), refusal, "a fill of half the layer proves no whole cell");
+        done(s);
+    }
+
+    /// pm11wi gfx#4744 (L2213 to L2231): the RGBA16F owner 0x10cbc70000 inside layer 0 of the R32 array 0x10cbb00000 was cleared (image stamp
+    /// 0x66e) by the same dispatch that filled the layer (Arena home 0x66d): `cover=Err("older_than_image")`. With the live arena's pending
+    /// writes of a known reach the homes table alone would make the clear the layer's newest bytes and owe a write-back of an image that holds
+    /// only what the arena holds. The clear's mirror proves the equal bytes, so the layer is the arena's and nothing is exported. A later
+    /// image write, a later unreceipted buffer write, a producer other than the clear, another fill byte and a fill the reader is not
+    /// ordered after each leave the layer not the arena's, and the first failed predicate is named.
+    #[test]
+    fn a_receipted_fills_clear_proves_the_layer_the_arenas_where_the_homes_table_would_owe_the_image() {
+        use ash::vk::Handle;
+        use issue::seam::{FillPoint, FillStart, RecordedFill};
+        use crate::gpu::native_frame::images::ledger::ColorStore;
+        /// The live arena's view: no write stamps, pending writes of a known (empty) reach.
+        struct Live(u64);
+        impl Arena for Live {
+            fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { panic!("no transfer") }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { panic!("no host read") }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+            fn gpu_pending_write_pieces(&self, _: GuestRange) -> Option<Vec<(u64, u64)>> { Some(Vec::new()) }
+            fn ordered_fill(&self, f: RecordedFill, _: GuestRange) -> bool { f.point.version <= self.0 }
+        }
+        const CLEAR: u64 = 0x51;
+        let base = 0x10cbc70000;
+        let owner = GuestRange { base, len: 0x780000 };
+        let end = base + owner.len;
+        let rig = || {
+            let mut s = CensusImages::with_diagnostics();
+            s.track_writers();
+            s.retirement.live_retire = true;
+            let mut e = entry(base, layout_of(27, 71, 1280, 720, 1, 1), 1, 1);
+            e.image = vk::Image::from_raw(13);
+            (e.width, e.height) = (1280, 720);
+            e.format = vk::Format::R16G16B16A16_SFLOAT;
+            e.bound_writer = Some((0, 4345));
+            s.surf_insert(base, e);
+            s.contents.ledger.record_levels(base, 0, 0, (0, 1));
+            let f = RecordedFill {
+                at: At { queue: 0, submit: 8, packet: 4345 * 4, seq: 4345 }, range: owner, word: 0,
+                point: FillPoint {
+                    start: FillStart { before: issue::arena::write_stamp(), map: 1, events: 0, memory: 0 },
+                    slot: 0, batch: 7, version: 1,
+                    buffer: BufRef { buffer: vk::Buffer::from_raw(11), offset: 0, len: owner.len },
+                },
+            };
+            let mut rec = NoteRecorder::default();
+            let mut io = Io { arena: &Live(1), rec: &mut rec, holes: &mut Sink };
+            s.set_command(f.at.cmd());
+            s.dispatch_fill(&mut io, owner, 0, Some(0), Some(f));
+            let stamp = s.contents.ledger.homes.single_arena_stamp(base, end).unwrap();
+            // The clear `memory_filled` records, stamped after the fill (its rows and producer: no device here).
+            s.contents.ledger.record_levels(base, 0, 0, (0, 1));
+            s.contents.ledger.color_producer(base, (0, 0), (0, 1), ColorStore::Transfer { recording: CLEAR });
+            (s, stamp)
+        };
+        let verdict = |s: &CensusImages, arena: &Live| s.layer_verdict(arena, base, &s.active.surfaces[&base], 0);
+        let why = |s: &CensusImages, arena: &Live| {
+            let stamp = s.layer_stamp(base, &s.active.surfaces[&base], 0);
+            s.arena_mirror_why(arena, base, &s.active.surfaces[&base], 0, (base, end), (base, end), stamp)
+        };
+
+        let (mut s, stamp) = rig();
+        assert_ne!(verdict(&s, &Live(1)), Verdict::Arena, "the older receipt alone cannot replace the newer image");
+        assert_eq!(why(&s, &Live(1)), Err("no_mirror"));
+        // Nothing is kept for another byte, another producer, or a fill the clear was not ordered after.
+        assert_eq!(s.remember_arena_mirror_why(&Live(1), base, 0x3c, Some((stamp, CLEAR))), Err("fill_word"));
+        assert_eq!(s.remember_arena_mirror_why(&Live(1), base, 0, Some((stamp, CLEAR + 1))), Err("other_producer"));
+        assert_eq!(s.remember_arena_mirror_why(&Live(0), base, 0, Some((stamp, CLEAR))), Err("unordered"));
+        assert_ne!(verdict(&s, &Live(1)), Verdict::Arena);
+        // Positive: the clear's own mirror proves the bytes equal and ordered; the layer is the arena's and nothing is exported.
+        assert_eq!(s.remember_arena_mirror_why(&Live(1), base, 0, Some((stamp, CLEAR))), Ok(()));
+        assert_eq!(why(&s, &Live(1)), Ok(()));
+        assert_eq!(verdict(&s, &Live(1)), Verdict::Arena);
+        assert!(s.guest_sync_layers::<true>(&Live(1), owner, None).unwrap().is_empty());
+        // A reader not ordered after the fill has no proof.
+        assert_eq!(why(&s, &Live(0)), Err("unordered"));
+        assert_ne!(verdict(&s, &Live(0)), Verdict::Arena);
+        // Negative: a later unreceipted buffer write over the layer ends the proof.
+        s.memory_written(GuestRange { base: end - 1, len: 1 });
+        assert_ne!(verdict(&s, &Live(1)), Verdict::Arena, "a later buffer write");
+        done(s);
+
+        // Negative: a later image write is a newer stamp the mirror was not made for.
+        let (mut s, stamp) = rig();
+        assert_eq!(s.remember_arena_mirror_why(&Live(1), base, 0, Some((stamp, CLEAR))), Ok(()));
+        assert_eq!(verdict(&s, &Live(1)), Verdict::Arena);
+        s.contents.ledger.record_levels(base, 0, 0, (0, 1));
+        assert_eq!(why(&s, &Live(1)), Err("no_mirror"));
+        assert_ne!(verdict(&s, &Live(1)), Verdict::Arena, "a later image write");
+        done(s);
+
+        // Negative: another producer of the cell after the clear.
+        let (mut s, stamp) = rig();
+        assert_eq!(s.remember_arena_mirror_why(&Live(1), base, 0, Some((stamp, CLEAR))), Ok(()));
+        s.contents.ledger.color_producer(base, (0, 0), (0, 1), ColorStore::Transfer { recording: CLEAR + 1 });
+        assert_eq!(why(&s, &Live(1)), Err("other_producer"));
+        assert_ne!(verdict(&s, &Live(1)), Verdict::Arena, "a producer other than the clear");
+        done(s);
+
+        // A device-valued owner is no one plain run of the memory: the proof is not tried and the bar is named.
+        let (mut s, stamp) = rig();
+        assert_eq!(s.remember_arena_mirror_why(&Live(1), base, 0, Some((stamp, CLEAR))), Ok(()));
+        s.active.surfaces.get_mut(&base).unwrap().device_value = vec![(0, 1)];
+        assert_eq!(s.cover_barred(base, &s.active.surfaces[&base]), Some("device_value"));
+        done(s);
+    }
+
+    /// `Entry::device_value` names exact layers: the bar on the fill and mirror proofs is the consumed layer's, not the image's. A layer outside
+    /// the runs is proven by the clear's mirror as before (positive); a layer inside them, a sparse, dense or unbound owner stays barred, and a
+    /// later buffer write still ends the proof of the unbarred layer (negatives).
+    #[test]
+    fn the_device_value_bar_is_the_consumed_layers_only() {
+        use ash::vk::Handle;
+        use issue::seam::{FillPoint, FillStart, RecordedFill};
+        use crate::gpu::native_frame::images::ledger::ColorStore;
+        struct Live(u64);
+        impl Arena for Live {
+            fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { panic!("no transfer") }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { panic!("no host read") }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+            fn gpu_pending_write_pieces(&self, _: GuestRange) -> Option<Vec<(u64, u64)>> { Some(Vec::new()) }
+            fn ordered_fill(&self, f: RecordedFill, _: GuestRange) -> bool { f.point.version <= self.0 }
+        }
+        const CLEAR: u64 = 0x51;
+        let base = 0x10cbc70000;
+        let owner = GuestRange { base, len: 0x780000 };
+        let end = base + owner.len;
+        let rig = |runs: Vec<(u32, u32)>| {
+            let mut s = CensusImages::with_diagnostics();
+            s.track_writers();
+            s.retirement.live_retire = true;
+            let mut e = entry(base, layout_of(27, 71, 1280, 720, 1, 1), 1, 1);
+            e.image = vk::Image::from_raw(13);
+            (e.width, e.height) = (1280, 720);
+            e.format = vk::Format::R16G16B16A16_SFLOAT;
+            e.bound_writer = Some((0, 4345));
+            e.device_value = runs;
+            s.surf_insert(base, e);
+            s.contents.ledger.record_levels(base, 0, 0, (0, 1));
+            let f = RecordedFill {
+                at: At { queue: 0, submit: 8, packet: 4345 * 4, seq: 4345 }, range: owner, word: 0,
+                point: FillPoint {
+                    start: FillStart { before: issue::arena::write_stamp(), map: 1, events: 0, memory: 0 },
+                    slot: 0, batch: 7, version: 1,
+                    buffer: BufRef { buffer: vk::Buffer::from_raw(11), offset: 0, len: owner.len },
+                },
+            };
+            let mut rec = NoteRecorder::default();
+            let mut io = Io { arena: &Live(1), rec: &mut rec, holes: &mut Sink };
+            s.set_command(f.at.cmd());
+            s.dispatch_fill(&mut io, owner, 0, Some(0), Some(f));
+            let stamp = s.contents.ledger.homes.single_arena_stamp(base, end).unwrap();
+            s.contents.ledger.record_levels(base, 0, 0, (0, 1));
+            s.contents.ledger.color_producer(base, (0, 0), (0, 1), ColorStore::Transfer { recording: CLEAR });
+            (s, stamp)
+        };
+        let verdict = |s: &CensusImages| s.layer_verdict(&Live(1), base, &s.active.surfaces[&base], 0);
+
+        // Positive: the device runs name another layer, so layer 0 is a plain run of memory and the clear's mirror proves it the arena's.
+        let (mut s, stamp) = rig(vec![(1, 2)]);
+        assert_eq!(s.cover_barred(base, &s.active.surfaces[&base]), Some("device_value"));
+        assert_eq!(s.cover_barred_layer(base, &s.active.surfaces[&base], 0), None);
+        assert_eq!(s.remember_arena_mirror_why(&Live(1), base, 0, Some((stamp, CLEAR))), Ok(()));
+        assert_eq!(verdict(&s), Verdict::Arena);
+        assert!(s.guest_sync_layers::<true>(&Live(1), owner, None).unwrap().is_empty());
+        // Negative: a later buffer write over the unbarred layer still ends the proof.
+        s.memory_written(GuestRange { base: end - 1, len: 1 });
+        assert_ne!(verdict(&s), Verdict::Arena, "a later buffer write");
+        done(s);
+
+        // Negative: the layer is inside a device run, so it holds the device's value and the proof is not tried.
+        let (mut s, stamp) = rig(vec![(0, 1)]);
+        assert_eq!(s.cover_barred_layer(base, &s.active.surfaces[&base], 0), Some("device_value"));
+        assert_eq!(s.remember_arena_mirror_why(&Live(1), base, 0, Some((stamp, CLEAR))), Ok(()));
+        assert_ne!(verdict(&s), Verdict::Arena, "a device-valued layer");
+        done(s);
+
+        // Negative: an unbound owner stays barred whatever the device runs name.
+        let (s, _) = rig(vec![(1, 2)]);
+        assert_eq!(s.cover_barred_layer(0x7e00_0000_0000, &s.active.surfaces[&base], 0), Some("unbound_base"));
+        done(s);
+    }
+
+    /// pm11zi L1991 (`mirror_refused why=sparse`) and L2253 (`fill_cover_bypass why=sparse`): a sparse or dense owner whose whole layer cell is bound
+    /// and mapped now takes the same receipted mirror as a plain one, and the proof is judged again at acceptance. Positive: a mapped dense cell
+    /// is kept and served as the arena's with nothing exported. Negatives: a new map generation, an unmapped cell, a pending map, a missing byte
+    /// or layer, no map generation, a plain owner claiming a mapping, an owner turned plain, and a later buffer write each refuse it.
+    #[test]
+    fn a_mapped_sparse_or_dense_cell_takes_the_receipted_mirror_only_while_mapped() {
+        use crate::gpu::native_frame::images::sparse::{MapEvent, dense::Dense, host::PendingMaps};
+        use ash::vk::Handle;
+        use issue::seam::{FillPoint, FillStart, RecordedFill};
+        use crate::gpu::native_frame::images::ledger::ColorStore;
+        struct Live { epoch: std::cell::Cell<Option<u64>>, unmapped: std::cell::Cell<bool> }
+        impl Arena for Live {
+            fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { panic!("no transfer") }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { panic!("no host read") }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+            fn gpu_pending_write_pieces(&self, _: GuestRange) -> Option<Vec<(u64, u64)>> { Some(Vec::new()) }
+            fn ordered_fill(&self, f: RecordedFill, _: GuestRange) -> bool { f.point.version <= 1 }
+            fn clip_epoch(&self) -> Option<(u64, u64, u64)> { self.epoch.get().map(|g| (1, g, 0)) }
+            fn non_resident(&self, _: GuestRange) -> bool { self.unmapped.get() }
+        }
+        const CLEAR: u64 = 0x51;
+        let base = 0x10cbc70000;
+        let owner = GuestRange { base, len: 0x780000 };
+        let end = base + owner.len;
+        let live = || Live { epoch: std::cell::Cell::new(Some(7)), unmapped: std::cell::Cell::new(false) };
+        let rig = |arena: &Live, dense: bool, pending: &Arc<PendingMaps>| {
+            let mut s = CensusImages::with_diagnostics();
+            s.track_writers();
+            s.retirement.live_retire = true;
+            let mut e = entry(base, layout_of(27, 71, 1280, 720, 1, 1), 1, 1);
+            e.image = vk::Image::from_raw(13);
+            (e.width, e.height) = (1280, 720);
+            e.format = vk::Format::R16G16B16A16_SFLOAT;
+            e.bound_writer = Some((0, 4345));
+            if dense {
+                let slice = e.slice.unwrap();
+                e.dense = Some(Dense {
+                    fallback: "test_dense_image", base, slice, layers: 1, lo: 0, hi: slice,
+                    view: None, mips: 0..1, spans: Vec::new(), depth_runs: None,
+                });
+            }
+            s.sparse.pending = Some(pending.clone());
+            s.surf_insert(base, e);
+            s.contents.ledger.record_levels(base, 0, 0, (0, 1));
+            let f = RecordedFill {
+                at: At { queue: 0, submit: 8, packet: 4345 * 4, seq: 4345 }, range: owner, word: 0,
+                point: FillPoint {
+                    start: FillStart { before: issue::arena::write_stamp(), map: 1, events: 0, memory: 0 },
+                    slot: 0, batch: 7, version: 1,
+                    buffer: BufRef { buffer: vk::Buffer::from_raw(11), offset: 0, len: owner.len },
+                },
+            };
+            let mut rec = NoteRecorder::default();
+            let mut io = Io { arena, rec: &mut rec, holes: &mut Sink };
+            s.set_command(f.at.cmd());
+            s.dispatch_fill(&mut io, owner, 0, Some(0), Some(f));
+            let stamp = s.contents.ledger.homes.single_arena_stamp(base, end).unwrap();
+            s.contents.ledger.record_levels(base, 0, 0, (0, 1));
+            s.contents.ledger.color_producer(base, (0, 0), (0, 1), ColorStore::Transfer { recording: CLEAR });
+            (s, stamp)
+        };
+        let verdict = |s: &CensusImages, a: &Live| s.layer_verdict(a, base, &s.active.surfaces[&base], 0);
+        let why = |s: &CensusImages, a: &Live| {
+            let stamp = s.layer_stamp(base, &s.active.surfaces[&base], 0);
+            s.arena_mirror_why(a, base, &s.active.surfaces[&base], 0, (base, end), (base, end), stamp)
+        };
+
+        // Positive: bound and mapped, so the clear's mirror is kept and the layer is the arena's.
+        let (arena, pending) = (live(), Arc::new(PendingMaps::default()));
+        let (mut s, stamp) = rig(&arena, true, &pending);
+        assert_eq!(s.cover_barred_live(&arena, base, &s.active.surfaces[&base], 0), None);
+        assert_eq!(s.cover_barred_layer(base, &s.active.surfaces[&base], 0), Some("dense"), "the whole-owner bar is unchanged");
+        assert_ne!(verdict(&s, &arena), Verdict::Arena, "no mirror yet");
+        assert_eq!(s.remember_arena_mirror_why(&arena, base, 0, Some((stamp, CLEAR))), Ok(()));
+        assert_eq!(why(&s, &arena), Ok(()));
+        assert_eq!(verdict(&s, &arena), Verdict::Arena);
+        assert!(s.guest_sync_layers::<true>(&arena, owner, None).unwrap().is_empty());
+        // Negative: a new map generation is a new proof.
+        arena.epoch.set(Some(8));
+        assert_eq!(why(&s, &arena), Err("cell_epoch"));
+        assert_ne!(verdict(&s, &arena), Verdict::Arena, "a new map generation");
+        // Negative: no map generation at all (a replay arena) proves nothing.
+        arena.epoch.set(None);
+        assert_eq!(why(&s, &arena), Err("cell_epoch"));
+        arena.epoch.set(Some(7));
+        assert_eq!(why(&s, &arena), Ok(()));
+        // Negative: the cell is no longer mapped.
+        arena.unmapped.set(true);
+        assert_eq!(why(&s, &arena), Err("cell_mapping"));
+        assert_ne!(verdict(&s, &arena), Verdict::Arena, "an unmapped cell");
+        assert_eq!(s.cover_barred_live(&arena, base, &s.active.surfaces[&base], 0), Some("dense"));
+        arena.unmapped.set(false);
+        // Negative: a map update is pending.
+        pending.push(vec![MapEvent { map_gen: 1, start: base, end: base + 1 }], Vec::new());
+        assert_eq!(why(&s, &arena), Err("cell_unbound"));
+        assert_ne!(verdict(&s, &arena), Verdict::Arena, "a pending map");
+        let _ = pending.take();
+        assert_eq!(why(&s, &arena), Ok(()));
+        // Negative: a layer the image does not have, or a span that is not the cell.
+        let e = &s.active.surfaces[&base];
+        assert_eq!(s.mapped_cell_epoch(&arena, e, base, 1, GuestRange { base: end, len: owner.len }, None), Err("cell_unbound"));
+        assert_eq!(s.mapped_cell_epoch(&arena, e, base, 0, GuestRange { base, len: owner.len - 1 }, None), Err("cell_unbound"));
+        // Negative: a plain owner claims no mapping, and a mirror made for a mapped owner is not the plain one's.
+        s.active.surfaces.get_mut(&base).unwrap().dense = None;
+        assert_eq!(s.mapped_cell_epoch(&arena, &s.active.surfaces[&base], base, 0, owner, Some(7)), Err("cell_unbound"));
+        assert_eq!(why(&s, &arena), Err("mapping_changed"));
+        assert_ne!(verdict(&s, &arena), Verdict::Arena, "an owner turned plain");
+        done(s);
+
+        // Negative: a later buffer write (an alias write over the cell) is a newer home than the fill, whatever the mapping says.
+        let (mut s, stamp) = rig(&arena, true, &pending);
+        assert_eq!(s.remember_arena_mirror_why(&arena, base, 0, Some((stamp, CLEAR))), Ok(()));
+        assert_eq!(verdict(&s, &arena), Verdict::Arena);
+        s.memory_written(GuestRange { base: end - 1, len: 1 });
+        assert_eq!(why(&s, &arena), Err("newer_or_other_home"));
+        assert_ne!(verdict(&s, &arena), Verdict::Arena, "an alias write");
+        done(s);
+
+        // Negative: a byte the dense image lacks, or an unmapped cell at creation, keeps no origin and names why.
+        let (mut s, stamp) = rig(&arena, true, &pending);
+        let slice = s.active.surfaces[&base].slice.unwrap();
+        s.active.surfaces.get_mut(&base).unwrap().dense.as_mut().unwrap().spans.push((base, base + 1));
+        assert_eq!(s.remember_arena_mirror_why(&arena, base, 0, Some((stamp, CLEAR))), Err("cell_unbound"));
+        assert_eq!(s.cover_barred_live(&arena, base, &s.active.surfaces[&base], 0), Some("dense"));
+        assert_ne!(verdict(&s, &arena), Verdict::Arena, "a missing byte");
+        s.active.surfaces.get_mut(&base).unwrap().dense.as_mut().unwrap().spans.clear();
+        arena.unmapped.set(true);
+        assert_eq!(s.remember_arena_mirror_why(&arena, base, 0, Some((stamp, CLEAR))), Err("cell_mapping"));
+        arena.unmapped.set(false);
+        assert_eq!(slice, owner.len);
+        // A device-valued layer holds the device's value, not memory.
+        s.active.surfaces.get_mut(&base).unwrap().device_value = vec![(0, 1)];
+        assert_eq!(s.remember_arena_mirror_why(&arena, base, 0, Some((stamp, CLEAR))), Err("cell_unbound"));
+        assert_eq!(s.cover_barred_live(&arena, base, &s.active.surfaces[&base], 0), Some("dense"));
+        done(s);
+
+        // A plain owner is judged as before.
+        let (mut s, stamp) = rig(&arena, false, &pending);
+        assert_eq!(s.remember_arena_mirror_why(&arena, base, 0, Some((stamp, CLEAR))), Ok(()));
+        assert_eq!(verdict(&s, &arena), Verdict::Arena);
+        done(s);
+    }
+
+    /// `homes_newer_pieces` takes the live arena's pending write pieces only as a known-reach guard (they carry no stamps): the order is the
+    /// homes table's. A pending write over a home older than the layer's write changes nothing (the write-back is recorded after it), one over
+    /// a newer Arena home is cut around as that home, one over a newer foreign home refuses, and a pending write of unknown reach refuses.
+    #[test]
+    fn pending_arena_writes_never_stand_in_for_the_homes_tables_order() {
+        use crate::gpu::native_frame::images::ledger::homes::Home;
+        struct Pending(Stamped, Option<Vec<(u64, u64)>>);
+        impl Arena for Pending {
+            fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> { self.0.run.locate(r) }
+            fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> { self.0.run.read(r, out) }
+            fn save_hole(&self, r: GuestRange) -> Option<&str> { self.0.run.save_hole(r) }
+            fn gpu_pending_write_pieces(&self, _: GuestRange) -> Option<Vec<(u64, u64)>> { self.1.clone() }
+        }
+        let (mut s, a, ss) = store(|_| {});
+        s.track_writers();
+        s.retirement.live_retire = true;
+        let layer = GuestRange { base: BASE, len: ss };
+        let whole = vec![(BASE, BASE + ss)];
+        let arena = Pending(a, Some(whole.clone()));
+        let unknown = Pending(Stamped::new(BASE, 4 * ss as usize, Vec::new()), None);
+        let fill = issue::arena::write_stamp();
+        s.contents.ledger.homes.put(BASE, BASE + ss, Home::Arena, fill);
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
+        let stamp = s.layer_stamp(BASE, &s.active.surfaces[&BASE], 0);
+        assert!(stamp > fill);
+        // Positive: the pending fill under the image's write is older, so no newer part.
+        assert_eq!(s.homes_newer_pieces(&arena, BASE, layer, stamp), Some(vec![]));
+        // Negative: pending writes of unknown reach give no order.
+        assert_eq!(s.homes_newer_pieces(&unknown, BASE, layer, stamp), None);
+        // A newer Arena home is the part cut around, whatever the pending reach reports.
+        let half = (BASE, BASE + ss / 2);
+        s.contents.ledger.homes.put(half.0, half.1, Home::Arena, issue::arena::write_stamp());
+        assert_eq!(s.homes_newer_pieces(&arena, BASE, layer, stamp), Some(vec![half]));
+        assert_eq!(s.homes_newer_pieces(&Pending(Stamped::new(BASE, 4 * ss as usize, Vec::new()), Some(Vec::new())), BASE, layer, stamp), Some(vec![half]));
+        // Negative: a newer foreign home over the pending bytes refuses.
+        s.contents.ledger.homes.put(half.0, half.1, Home::Cell { base: BASE + 0x40_0000, level: 0, layer: 0 }, issue::arena::write_stamp());
+        assert_eq!(s.homes_newer_pieces(&arena, BASE, layer, stamp), None);
+        done(s);
+    }
+
     /// The order decides: an image newer than the buffer writes over it is synced, a buffer write newer than the image's is the arena's
     /// bytes (no sync), a write over part of it, in either order, has no order (`image_two_homes`), and the contents the save holds count
     /// as older than any buffer write.
@@ -1498,7 +3866,7 @@ mod tests {
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
         assert!(s.guest_sync_owed_of(&a, all));
         // A read of the second layer alone owes the second layer.
-        assert_eq!(s.first_owed(&a, BASE, GuestRange { base: BASE + ss + 8, len: 8 }), Some((1, Verdict::Image)));
+        assert_eq!(s.first_owed(&a, BASE, GuestRange { base: BASE + ss + 8, len: 8 }, None), Some((1, Verdict::Image)));
         // The arena newer: a buffer write over layer 0 only: layer 0 is the arena's, layer 1 still the image's.
         a.w.add(BASE, BASE + ss);
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Arena, Verdict::Image]);
@@ -1530,6 +3898,158 @@ mod tests {
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
         a.w.add(BASE, BASE + 2 * ss);
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Arena; 2]);
+        done(s);
+    }
+
+    /// pm11si first q48#92: a parked image restored after its read wrote the held image's range and its own tail back to the arena owes those
+    /// cells the arena's bytes whole (`owe_held_tail`, `refill_mark_cells`). Its own copy is older at every byte there, so the layer sync gives
+    /// the arena's and never writes the image back over the newest words. A layer owed in part, a served cell, a refused or skipped writer,
+    /// another frame or a recorded write since keeps the image's own verdict (negatives).
+    #[test]
+    fn a_layer_owed_whole_from_the_arena_is_never_written_back_over_it() {
+        use std::collections::BTreeSet as Set;
+        let (mut s, a, ss) = store(|e| e.native_made = true);
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
+        let layer1 = GuestRange { base: BASE + ss, len: ss };
+        // Negative control: nothing owed, the image's copy is the newest and its layer is written back.
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
+        assert!(s.guest_sync_owed_of(&a, layer1));
+        // Positive: every level of layer 1 owed the arena's bytes whole: the arena's, no sync owed, nothing refused; layer 0 is still the image's.
+        let whole: Set<(u32, u32)> = (0..3).map(|l| (l, 1)).collect();
+        s.refill_mark_cells(BASE, &whole);
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image, Verdict::Arena]);
+        assert!(!s.guest_sync_owed_of(&a, layer1));
+        assert_eq!(s.guest_sync_refusal_of(&a, layer1), None);
+        // A layer owed in part (two of its three levels): the image's level 2 bytes are still the newest, the layer is the image's.
+        s.refill_mark_cells(BASE, &Set::from([(0, 0), (1, 0)]));
+        assert_eq!(verdicts(&s, &a, ss)[0], Verdict::Image);
+        // A served cell no longer pins the layer; owed again, it does.
+        s.refills.refill.stale.get_mut(&BASE).expect("record").cells.remove(&(2, 1));
+        assert_eq!(verdicts(&s, &a, ss)[1], Verdict::Image);
+        s.refill_mark_cells(BASE, &whole);
+        assert_eq!(verdicts(&s, &a, ss)[1], Verdict::Arena);
+        // A refused writer of the layer since: not the arena's by the debt.
+        s.contents.ledger.refused.insert((BASE, 1, 1));
+        assert_ne!(verdicts(&s, &a, ss)[1], Verdict::Arena);
+        s.contents.ledger.refused.remove(&(BASE, 1, 1));
+        assert_eq!(verdicts(&s, &a, ss)[1], Verdict::Arena);
+        // Another frame: the pin is of the frame it was made in.
+        s.contents.frame_no += 1;
+        assert_ne!(verdicts(&s, &a, ss)[1], Verdict::Arena);
+        s.contents.frame_no -= 1;
+        assert_eq!(verdicts(&s, &a, ss)[1], Verdict::Arena);
+        // A recorded write of the layer after the mark: the image's bytes are newer again and are written back.
+        s.contents.ledger.record_levels(BASE, 0, 2, (1, 1));
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
+        assert!(s.guest_sync_owed_of(&a, layer1));
+        done(s);
+        // A writer fetched level 2 for writing and recorded no row of it (skipped): its bytes are in neither copy, the verdict is unchanged.
+        let (mut s, a, ss) = store(|e| e.native_made = true);
+        s.contents.ledger.record_levels(BASE, 0, 1, (0, 2));
+        s.contents.ledger.attempted.insert((BASE, 2));
+        let before = verdicts(&s, &a, ss)[1];
+        assert_ne!(before, Verdict::Arena);
+        s.refill_mark_cells(BASE, &(0..3).map(|l| (l, 1)).collect::<Set<(u32, u32)>>());
+        assert_eq!(verdicts(&s, &a, ss)[1], before);
+        done(s);
+    }
+
+    /// pm11vi gfx#2064: the four-layer R32 image 0x10cbb00000, written by a compute dispatch after the fill under it, was the one layer the
+    /// refill's sync refused (`image_two_homes`): the live arena keeps no write stamps. The homes table orders the same writes by the same
+    /// clock, so a layer no Arena home is newer than is the image's and is written back, in the parts the newer Arena homes leave it, and a
+    /// layer they cover whole is the arena's. Without a known reach for the arena's pending writes, a store not tracking the live
+    /// writes, a layer with no write stamp, a write unplaced or of unknown extent since, or a newer home that is another surface's or
+    /// a writer that did not run, the refusal stands (negatives).
+    #[test]
+    fn the_homes_table_orders_the_buffer_writes_a_stamp_less_live_arena_cannot() {
+        use crate::gpu::native_frame::images::ledger::homes::Home;
+        /// The live arena's view: no write stamps; pending writes of a known reach (none here) when `known`.
+        struct Live(Stamped, bool);
+        impl Arena for Live {
+            fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> { self.0.run.locate(r) }
+            fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> { self.0.run.read(r, out) }
+            fn save_hole(&self, r: GuestRange) -> Option<&str> { self.0.run.save_hole(r) }
+            fn gpu_pending_write_pieces(&self, _: GuestRange) -> Option<Vec<(u64, u64)>> { self.1.then(Vec::new) }
+        }
+        let two = Verdict::Refuse(name::IMAGE_TWO_HOMES);
+        let (mut s, a, ss) = store(|_| {});
+        let (known, unknown) = (Live(a, true), Live(Stamped::new(BASE, 4 * ss as usize, Vec::new()), false));
+        s.track_writers();
+        s.retirement.live_retire = true;
+        let verdicts = |s: &CensusImages, arena: &Live| -> Vec<Verdict> {
+            let e = &s.active.surfaces[&BASE];
+            (0..2).map(|l| s.layer_verdict(arena, BASE, e, l)).collect()
+        };
+        let layer = |l: u64| GuestRange { base: BASE + l * ss, len: ss };
+        let stamp_of = |s: &CensusImages, l: u32| s.layer_stamp(BASE, &s.active.surfaces[&BASE], l);
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
+        // Control: the arena holds writes of unknown reach, so nothing is ordered and both layers stay refused.
+        assert_eq!(verdicts(&s, &unknown), vec![two; 2]);
+        assert_eq!(s.homes_newer_pieces(&unknown, BASE, layer(1), stamp_of(&s, 1)), None);
+        // Positive: no home newer than the image's write, so the image's bytes are the newest and both layers are written back.
+        assert_eq!(s.homes_newer_pieces(&known, BASE, layer(1), stamp_of(&s, 1)), Some(vec![]));
+        assert_eq!(verdicts(&s, &known), vec![Verdict::Image; 2]);
+        assert!(s.guest_sync_owed_of(&known, GuestRange { base: BASE, len: 2 * ss }));
+        // An Arena home older than the image's write (a fill under it) leaves the image the newest.
+        let fill = issue::arena::write_stamp();
+        s.contents.ledger.homes.put(BASE, BASE + 2 * ss, Home::Arena, fill);
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
+        assert!(stamp_of(&s, 0) > fill && stamp_of(&s, 1) > fill);
+        assert_eq!(verdicts(&s, &known), vec![Verdict::Image; 2]);
+        // A buffer write after the image's, over half of layer 1: layer 1 is written back in the other half only.
+        let half = (BASE + ss, BASE + ss + ss / 2);
+        s.contents.ledger.homes.put(half.0, half.1, Home::Arena, issue::arena::write_stamp());
+        assert_eq!(s.homes_newer_pieces(&known, BASE, layer(1), stamp_of(&s, 1)), Some(vec![half]));
+        assert_eq!(s.homes_newer_pieces(&known, BASE, layer(0), stamp_of(&s, 0)), Some(vec![]));
+        assert_eq!(verdicts(&s, &known), vec![Verdict::Image; 2]);
+        // Two adjacent newer writes are one part; the writes covering the layer whole make it the arena's.
+        s.contents.ledger.homes.put(half.1, BASE + 2 * ss, Home::Arena, issue::arena::write_stamp());
+        assert_eq!(s.homes_newer_pieces(&known, BASE, layer(1), stamp_of(&s, 1)), Some(vec![(BASE + ss, BASE + 2 * ss)]));
+        assert_eq!(verdicts(&s, &known), vec![Verdict::Image, Verdict::Arena]);
+        // The image newer again than every write: the image's.
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
+        assert_eq!(verdicts(&s, &known), vec![Verdict::Image; 2]);
+        // Negatives: a newer home that is not the arena's or this image's keeps the refusal.
+        s.contents.ledger.homes.put(half.0, half.1, Home::Cell { base: BASE + 0x40_0000, level: 0, layer: 0 }, issue::arena::write_stamp());
+        assert_eq!(verdicts(&s, &known), vec![Verdict::Image, two]);
+        s.contents.ledger.homes.put(half.0, half.1, Home::Unknown(hole::READ_BEFORE_WRITE), issue::arena::write_stamp());
+        assert_eq!(verdicts(&s, &known), vec![Verdict::Image, two]);
+        // The image's own newer home is its own.
+        s.contents.ledger.homes.put(half.0, half.1, Home::Cell { base: BASE, level: 0, layer: 1 }, issue::arena::write_stamp());
+        assert_eq!(verdicts(&s, &known), vec![Verdict::Image; 2]);
+        // A write the table could not place, a write of unknown extent since the layer's write, and a store that does not track the live
+        // writes each keep the refusal.
+        s.contents.ledger.homes.unplaced += 1;
+        assert_eq!(verdicts(&s, &known), vec![two; 2]);
+        s.contents.ledger.homes.unplaced -= 1;
+        assert_eq!(verdicts(&s, &known), vec![Verdict::Image; 2]);
+        s.retirement.live_retire = false;
+        assert_eq!(verdicts(&s, &known), vec![two; 2]);
+        s.retirement.live_retire = true;
+        s.memory_write_unknown();
+        for l in 0..2 {
+            assert_eq!(s.homes_newer_pieces(&known, BASE, layer(l.into()), stamp_of(&s, l)), None);
+        }
+        assert_eq!(verdicts(&s, &known), vec![two; 2]);
+        // The image written again after that unknown write is ordered against the table's writes once more.
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
+        for l in 0..2 {
+            assert_eq!(s.homes_newer_pieces(&known, BASE, layer(l.into()), stamp_of(&s, l)), Some(vec![]));
+        }
+        done(s);
+        // A layer with no write stamp of this frame (the contents the save holds of it) has no order against the writes of the table.
+        let (mut s, a, ss) = store(|e| e.saved_gpu = true);
+        s.track_writers();
+        s.retirement.live_retire = true;
+        for level in 0..s.active.surfaces[&BASE].levels {
+            for layer in 0..2 {
+                s.contents.ledger.initialize_cell((BASE, level, layer));
+            }
+        }
+        let known = Live(a, true);
+        assert_eq!(s.layer_stamp(BASE, &s.active.surfaces[&BASE], 0), 0);
+        assert_eq!(s.homes_newer_pieces(&known, BASE, GuestRange { base: BASE, len: ss }, 0), None);
+        assert_eq!(s.layer_verdict(&known, BASE, &s.active.surfaces[&BASE], 0), two);
         done(s);
     }
 
@@ -1642,15 +4162,32 @@ mod tests {
         });
         s.contents.ledger.record_levels(BASE, 0, 1, (0, 2));
         assert!(matches!(verdicts(&s, &a, ss)[0], Verdict::Refuse(n) if n != name::IMAGE_GUEST_BYTES_COMPRESSED));
-        // Levels never filled.
+        // Levels never filled. A compressed surface is asked by a buffer reader (`heldlevels::asked_by`, fixlive6d: no metadata field in a buffer
+        // descriptor), so a level no upload, row or attempt ever reached is the memory's as stored: the arena's, not a refusal, exactly as for the
+        // plain surface (`what_cannot_be_given_exactly_is_refused_by_name`). The proof is present: the layer is the image's, level 0 being given.
         let (mut s2, a2, ss2) = store(|e| {
             e.dcc = true;
             e.filled = (0, 0);
         });
         s2.contents.ledger.record_levels(BASE, 0, 0, (0, 2));
+        let held = |s: &CensusImages, r: heldlevels::Reader| s.never_held_mask(BASE, &s.active.surfaces[&BASE], r);
+        assert_eq!(held(&s2, heldlevels::Reader::Buffer), 0b110);
+        assert_eq!(verdicts(&s2, &a2, ss2), vec![Verdict::Image; 2]);
+        // The proof absent, same surface: a T# that enables compression is not asked (the TA decompresses by keys the plain copy does not model).
+        assert_eq!(held(&s2, heldlevels::Reader::Texture { meta: true }), 0);
+        // Negative: a writer attempted level 1 and nothing proved it, so it is not never held (it may hold some of the writer's texels) and the
+        // level nobody filled is refused by name; level 2 stays never held and is not the reason.
+        s2.contents.ledger.attempted.insert((BASE, 1));
+        assert_eq!(held(&s2, heldlevels::Reader::Buffer), 0b100);
         assert_eq!(verdicts(&s2, &a2, ss2), vec![Verdict::Refuse(name::TEXTURE_VIEW_UNFILLED); 2]);
+        // The same attempt on a surface with no compression flag gives the same refusal: the flag neither admits nor adds a refusal here.
+        let (mut s3, a3, ss3) = store(|e| e.filled = (0, 0));
+        s3.contents.ledger.record_levels(BASE, 0, 0, (0, 2));
+        s3.contents.ledger.attempted.insert((BASE, 1));
+        assert_eq!(verdicts(&s3, &a3, ss3), verdicts(&s2, &a2, ss2));
         done(s);
         done(s2);
+        done(s3);
         // A buffer write newer than the image's over part of layer 0 (the write's extent known): the compressed surface is given in the parts the
         // image owns, exactly as the plain one is (the verdicts are the same whatever the flag says; must change nothing for the plain one).
         for flag in [0, 1, 2] {
@@ -1795,6 +4332,38 @@ mod tests {
             });
             assert_eq!(guest_plane(&s.active.surfaces[&BASE]).map(|p| (p.0, p.1)), want.map(|b| (vk::ImageAspectFlags::DEPTH, b)), "{format:?} {aspect:?} {made:?}");
             done(s);
+        }
+    }
+
+    /// Rows COVDBZ-0002 (covdbz4, covdbz5): a 24 bit unorm guest held as a float of one sample gives the guest's words (the held floats are converted to
+    /// them in the sync's staging), and so does a 16 bit guest held as a float or a 24 bit unorm (2 bytes a texel in the guest, converted in the guest
+    /// part of the staging); a multisampled image held so stays `image_guest_depth_unserved`; an image held as the guest's own format is as before
+    /// (must change nothing).
+    #[test]
+    fn covdbz4_a_held_24_bit_depth_gives_the_guest_words() {
+        use crate::gpu::native_frame::images::depth_formats::DepthConv;
+        let (d32, d16) = (vk::Format::D32_SFLOAT, vk::Format::D16_UNORM);
+        for (conv, samples, format, want) in [
+            (DepthConv::Exact, 1, d32, Some(4)),
+            (DepthConv::Unorm24InF32, 1, d32, Some(4)),
+            (DepthConv::Unorm24InF32, 2, d32, None),
+            (DepthConv::Unorm16InF32, 1, d16, Some(2)),
+            (DepthConv::Unorm16InUnorm24, 1, d16, Some(2)),
+            (DepthConv::Unorm16InF32, 2, d16, None),
+            (DepthConv::Unorm16InUnorm24, 2, d16, None),
+        ] {
+            let (mut s, a, ss) = GuestDepthFixture::target(format, false, false);
+            let e = s.active.surfaces.get_mut(&BASE).unwrap();
+            e.depth_layout.as_mut().unwrap().conv = conv;
+            e.samples = samples;
+            assert_eq!(guest_plane(&s.active.surfaces[&BASE]).map(|p| (p.0, p.1)), want.map(|b| (vk::ImageAspectFlags::DEPTH, b)), "{conv:?} x{samples}");
+            if samples == 1 {
+                s.contents.ledger.record_levels(BASE, 0, 0, (0, 2));
+                let want = if want.is_some() { vec![Verdict::Image; 2] } else { vec![Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED); 2] };
+                assert_eq!(verdicts(&s, &a, ss), want, "{conv:?}");
+                let all = GuestRange { base: BASE, len: 2 * ss };
+                assert_eq!(s.guest_sync_refusal_of(&a, all), None, "{conv:?}");
+            }
         }
     }
 

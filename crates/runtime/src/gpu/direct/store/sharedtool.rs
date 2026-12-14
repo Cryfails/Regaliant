@@ -11,6 +11,7 @@
 //! The save's key list (`saves/<name>.keys`) is written last: the keys this save uses, whatever became of them. The
 //! whole-store `complete.txt` and `driver-key.txt` of `ready` are not used: completeness is per entry.
 
+use super::compute::ComputeShape;
 use super::shared::{self, Added, KeyList, Kind, SharedKey, SharedRoot};
 use super::tool::{self, Folder};
 use super::vulkan::Identity;
@@ -298,6 +299,34 @@ fn compute_threads() -> usize {
     std::env::var("DS_SHARED_COMPUTE_THREADS").ok().and_then(|v| v.parse().ok()).filter(|&n| n >= 1).unwrap_or(1)
 }
 
+/// Only translation overlaps. Consume in file order, with at most eight shapes per worker
+/// ahead of the caller. A single worker stays on the calling thread and allocates no batch.
+fn ordered_shapes<R: Send>(
+    shapes: Vec<ComputeShape>, workers: usize, mut note: impl FnMut(&ComputeShape),
+    lower: impl Fn(&ComputeShape) -> R + Sync,
+) -> impl Iterator<Item = (ComputeShape, R)> {
+    let workers = workers.clamp(1, 8);
+    let mut shapes = shapes.into_iter();
+    let mut ready = Vec::new().into_iter();
+    // The device modes are process-wide except for the unit tests' no-device scope.
+    #[cfg(test)]
+    let no_device = !crate::gpu::offer_modes::known();
+    std::iter::from_fn(move || {
+        if workers > 1 && ready.len() == 0 && !shapes.as_slice().is_empty() {
+            let group = &shapes.as_slice()[..shapes.len().min(8 * workers)];
+            ready = super::wholetool::parallel(group, workers.min(group.len()), |shape| {
+                #[cfg(test)]
+                let _scope = no_device.then(crate::gpu::offer_modes::test_scope::without_device);
+                lower(shape)
+            }).into_iter();
+        }
+        let shape = shapes.next()?;
+        note(&shape);
+        let row = if workers == 1 { lower(&shape) } else { ready.next().expect("one result per compute shape") };
+        Some((shape, row))
+    })
+}
+
 /// The input's compute shapes: each lowered program is keyed by its own id (a content id), built into a stage
 /// and committed like a graphics entry. A shape the lowering refuses has no program and no key: counted by name.
 fn compute_entries(
@@ -312,10 +341,14 @@ fn compute_entries(
     for _ in 0..old_token {
         tally.refuse(rdna::translate::OLD_TOKEN_NAME);
     }
-    for shape in shapes {
+    let workers = std::env::var("DS_SHARED_LOWER_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 8);
+    let start = (workers > 1).then(Instant::now);
+    let note = |shape: &ComputeShape| {
         super::floatcensus::note_compute(&shape.capture.header);
         super::lanescensus::note_compute(&shape.capture.code);
-        let (lowered, receipt) = super::timer::time(super::timer::Phase::CmpTranslate, || shape.lower_for_store());
+    };
+    let lower = |shape: &ComputeShape| super::timer::time(super::timer::Phase::CmpTranslate, || shape.lower_for_store());
+    for (shape, (lowered, receipt)) in ordered_shapes(shapes, workers, note, lower) {
         let lowered = match lowered {
             Ok(lowered) => lowered,
             Err(refusal) => {
@@ -344,6 +377,10 @@ fn compute_entries(
             continue;
         }
         todo.push((k, lowered, receipt));
+    }
+    if let Some(start) = start {
+        // STORE_TIMER's cmp_translate still sums individual spans, including overlapped work.
+        println!("A7 SHARED_LOWER workers={workers} wall_s={:.3}", start.elapsed().as_secs_f64());
     }
     // One path for the per-save tool and the whole tool (`publish_compute`), on `compute_threads` threads (the driver creates the
     // objects side by side, as the whole tool's build does). A driver or layout failure is not stored: the key is not listed, and the
@@ -492,4 +529,48 @@ fn output_locations(program: &super::Program) -> u32 {
     let Some(ps) = &program.ps else { return 0 };
     let (Ok(spec), Ok(code)) = (ps.key_spec(), rdna::decode_program(&ps.code)) else { return 0 };
     rdna::translate::mrt_location_count(&spec.mrt, rdna::translate::mrt_exports_written(&code))
+}
+
+#[test]
+fn shared_lower_preserves_order_programs_receipts_and_refusals() {
+    use super::compute::{ComputeCapture, refusal};
+    use crate::gpu::native_frame::issue::allwhy::what_if::translation_seal::stored;
+    let _scope = crate::gpu::offer_modes::test_scope::without_device();
+    let shape = |words: &[u32], x| ComputeShape {
+        capture: ComputeCapture::from_dispatch_registers(words, 0x402c_0000, 0x84, [x, 1, 1]).unwrap(),
+        wave64: true, resources: Vec::new(), addresses: false,
+    };
+    let end = [0xbf81_0000];
+    let mut warning = crate::gpu::lane_probe::asm::sopk("s_getreg_b32", 0, 2);
+    warning.extend(end);
+    // Same code, changed group size, an early refusal, a translator stop and duplicates across a batch boundary.
+    let cases = [shape(&end, 64), shape(&end, 32), shape(&end, 0), shape(&warning, 64)];
+    let inputs: Vec<_> = cases.iter().cycle().take(19).cloned().collect();
+    let run = |workers| {
+        let mut noted = Vec::new();
+        let rows = ordered_shapes(inputs.clone(), workers, |s| noted.push(s.id()), ComputeShape::lower_for_store)
+            .map(|(shape, (result, receipt))| match result {
+                Ok(lowered) => {
+                    let p = lowered.program;
+                    let id = stored::Identity::new(p.id(), p.cs.code_hash, rdna::translate::Stage::Compute, &p.cs.spec, p.cs.spirv_hash);
+                    Ok((p.encode().unwrap(), lowered.spirv, stored::encode(id, &receipt.unwrap()).unwrap()))
+                }
+                Err(reason) => {
+                    let stop = receipt.map(|r| stored::encode_stop(shape.id(), &reason.name, &r).unwrap());
+                    Err((reason, stop))
+                }
+            }).collect::<Vec<_>>();
+        assert_eq!(noted, inputs.iter().map(ComputeShape::id).collect::<Vec<_>>());
+        rows
+    };
+    let serial = run(1);
+    assert!(serial[0].is_ok() && serial[1].is_ok());
+    assert_ne!(serial[0], serial[1]);
+    let (early, receipt) = serial[2].as_ref().unwrap_err();
+    assert_eq!(early.name, refusal::WORKGROUP_OVER_LIMIT);
+    assert!(receipt.is_none());
+    let (warning, receipt) = serial[3].as_ref().unwrap_err();
+    assert_eq!(warning.name, refusal::TRANSLATOR_WARNING);
+    assert!(receipt.is_some());
+    assert_eq!(serial, run(2));
 }

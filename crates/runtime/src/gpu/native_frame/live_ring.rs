@@ -26,11 +26,18 @@
 //! shader that refuses something.
 
 use super::issue::seam::Hole;
-use super::ring::{Gates, Notes, ENTRY_BYTES, GATE_BYTES, HEADER_BYTES, holes_from_bytes_with};
+use super::ring::{
+    code_name, holes_from_bytes_with, Gates, Notes, CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, CODE_GLOBAL_OUT_OF_EXTENT, ENTRY_BYTES, GATE_BYTES, HEADER_BYTES, KIND_HOLE,
+};
 use ash::vk;
 use parking_lot::{Mutex, RwLock};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(super) fn pair_probe_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("DS_LIVE_PAIR_RESOLVE").as_deref() == Ok("1"))
+}
 
 /// Rings in the pool: the current one, those waiting for their epoch (one or two with the queues keeping up), and room for the queues to lag.
 pub const RINGS: usize = 6;
@@ -71,6 +78,8 @@ struct Stats {
     gates_taken: AtomicU64,
     gates_missed: AtomicU64,
     recycle_us: AtomicU64,
+    /// Distinct (queue, command, code, resource) extent refusals read from drained rings (`extent_lanes`).
+    extent_keys: AtomicU64,
 }
 
 struct Pool {
@@ -127,13 +136,32 @@ impl LiveRings {
         let mut out = Vec::new();
         let mut p = self.pool.lock();
         while p.retired.front().is_some_and(|(_, e)| *e <= complete) {
-            let (mut ring, _) = p.retired.pop_front().expect("checked");
+            let (mut ring, epoch) = p.retired.pop_front().expect("checked");
             let bytes = ring.bytes();
             let count = u32::from_le_bytes(bytes[..4].try_into().expect("16 bytes of header"));
             let gates = ring.gates();
             self.stats.gates_taken.fetch_add(u64::from(gates.taken()), Ordering::Relaxed);
             self.stats.gates_missed.fetch_add(u64::from(gates.missed()), Ordering::Relaxed);
+            if count != 0 && pair_probe_enabled() {
+                // Normal live resolution never requests USE entries. A probe
+                // requests them for one image, identified by queue and seq.
+                for u in super::ring::uses_from_bytes(&bytes).into_iter().filter(|u|
+                    matches!(u.code, super::ring::USE_KEYMISS_WORDS | rdna::translate::ring::USE_IMAGE)
+                ).take(24) {
+                    crate::info!("NFRAME LIVE pair_resolve_use queue={} seq={} code={} addr={:#x} extra={:#x}",
+                        u.queue, u.seq, u.code, u.addr, u.extra);
+                }
+            }
             let holes = holes_from_bytes_with(&bytes, &ring.notes().take());
+            if count != 0 {
+                // A lane past an extent keeps its command and resource here, on a budget of its own (`EXTENT_LINES_MAX`): the hole lines are
+                // spent by the first flips of a boot, and the hole itself does not carry the resource.
+                for lane in extent_lanes(&bytes) {
+                    if extent_line_wanted(self.stats.extent_keys.fetch_add(1, Ordering::Relaxed)) {
+                        crate::info!("{}", extent_line(&lane, epoch));
+                    }
+                }
+            }
             self.stats.entries.fetch_add(u64::from(count), Ordering::Relaxed);
             self.stats.holes.fetch_add(holes.len() as u64, Ordering::Relaxed);
             out.extend(holes);
@@ -155,7 +183,7 @@ impl LiveRings {
             (p.retired.len(), p.free.len())
         };
         format!(
-            "live_rings rotations={} drained={} entries={} holes={} pool_empty={} waiting={retired} free={free} gates_taken={} gates_missed={} recycle_ms={}",
+            "live_rings rotations={} drained={} entries={} holes={} pool_empty={} waiting={retired} free={free} gates_taken={} gates_missed={} recycle_ms={} extent_keys={} extent_unlogged={}",
             s.rotations.load(Ordering::Relaxed),
             s.drained.load(Ordering::Relaxed),
             s.entries.load(Ordering::Relaxed),
@@ -163,9 +191,68 @@ impl LiveRings {
             s.pool_empty.load(Ordering::Relaxed),
             s.gates_taken.load(Ordering::Relaxed),
             s.gates_missed.load(Ordering::Relaxed),
-            s.recycle_us.load(Ordering::Relaxed) / 1000
+            s.recycle_us.load(Ordering::Relaxed) / 1000,
+            s.extent_keys.load(Ordering::Relaxed),
+            s.extent_keys.load(Ordering::Relaxed).saturating_sub(EXTENT_LINES_MAX)
         )
     }
+}
+
+/// The most `ring_extent` lines a pool writes. A lane past an extent is a hole too, but a hole line is one of the first `HOLE_LINES_MAX`
+/// of the process (`live.rs`), which a boot spends in its first flips, and the hole does not hold the resource. What is past this budget is
+/// counted on the status row (`extent_unlogged`).
+const EXTENT_LINES_MAX: u64 = 64;
+
+/// Whether the `taken`th extent refusal (0 for the first) of the pool gets a line.
+fn extent_line_wanted(taken: u64) -> bool {
+    taken < EXTENT_LINES_MAX
+}
+
+/// One command's refusal past the extent the CPU bound for a global pointer (`CODE_GLOBAL_OUT_OF_EXTENT`) or an unchecked buffer
+/// (`CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`): the queue and sequence number the shader recorded, the plan's resource index (the entry's `extra`)
+/// and the lowest byte offset any lane named. The ring holds no program: a command that ran is not booked as a refused one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExtentLane {
+    queue: u32,
+    seq: u32,
+    code: u32,
+    resource: u64,
+    offset: u64,
+}
+
+/// The extent refusals of a ring's bytes (`read_bytes`), one for each (queue, command, code, resource) at its lowest offset, as the reader
+/// folds them (`ring::read_holes`), in key order. A count past the capacity or the bytes read as what is there.
+fn extent_lanes(b: &[u8]) -> Vec<ExtentLane> {
+    if b.len() < HEADER_BYTES {
+        return Vec::new();
+    }
+    let word = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().expect("4 bytes"));
+    let quad = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().expect("8 bytes"));
+    let (count, cap) = (word(0), word(4));
+    let room = ((b.len() - HEADER_BYTES) / ENTRY_BYTES) as u32;
+    let mut lowest: std::collections::BTreeMap<(u32, u32, u32, u64), u64> = std::collections::BTreeMap::new();
+    for i in 0..count.min(cap).min(room) as usize {
+        let o = HEADER_BYTES + i * ENTRY_BYTES;
+        let code = word(o + 4);
+        if word(o + 20) != KIND_HOLE || (code != CODE_GLOBAL_OUT_OF_EXTENT && code != CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT) {
+            continue;
+        }
+        let at = lowest.entry((word(o + 16), word(o), code, quad(o + 24))).or_insert(u64::MAX);
+        *at = (*at).min(quad(o + 8));
+    }
+    lowest.into_iter().map(|((queue, seq, code, resource), offset)| ExtentLane { queue, seq, code, resource, offset }).collect()
+}
+
+/// The log line of an extent refusal read from the ring of epoch `epoch`.
+fn extent_line(l: &ExtentLane, epoch: u64) -> String {
+    format!(
+        "NFRAME LIVE ring_extent {} q{} #{} resource {} offset {:#x} epoch {epoch}",
+        code_name(l.code).unwrap_or("ring_code_unknown"),
+        l.queue,
+        l.seq,
+        l.resource,
+        l.offset
+    )
 }
 
 /// The bytes of a ring as `ring::holes_from_bytes_with` reads them: the header, then the entries the shaders took (a count past the
@@ -267,6 +354,7 @@ impl RingMem for HostRing {
         read_bytes(self.ptr, self.cap)
     }
 
+
     fn recycle(&mut self) {
         // (Only the blocks that were handed out can hold a refusal's mark: zeroed, then handed out again.)
         let used = u64::from(self.gates.taken());
@@ -333,6 +421,11 @@ pub mod tests_support {
 
         /// What a refusing shader leaves: one HOLE entry of `code` for command `seq` of queue `queue`, at `addr`.
         pub fn refuse(&self, seq: u32, code: u32, queue: u32, addr: u64) {
+            self.refuse_with(seq, code, queue, addr, 0);
+        }
+
+        /// As `refuse`, with the entry's `extra` word (the plan's resource index of an extent entry).
+        pub fn refuse_with(&self, seq: u32, code: u32, queue: u32, addr: u64, extra: u64) {
             let mut m = self.mem.lock();
             let count = u32::from_le_bytes(m[0..4].try_into().unwrap());
             m[0..4].copy_from_slice(&(count + 1).to_le_bytes());
@@ -342,6 +435,7 @@ pub mod tests_support {
             e[8..16].copy_from_slice(&addr.to_le_bytes());
             e[16..20].copy_from_slice(&queue.to_le_bytes());
             e[20..24].copy_from_slice(&KIND_HOLE.to_le_bytes());
+            e[24..32].copy_from_slice(&extra.to_le_bytes());
             m.extend(e);
         }
     }
@@ -458,6 +552,49 @@ mod tests {
         p.rotate(0);
         let names: Vec<String> = p.drain(0).into_iter().map(|h| h.name).collect();
         assert!(names.contains(&"ring_overflow".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn a_lane_past_an_extent_is_named_by_command_and_resource_apart_from_the_hole_lines() {
+        let a = FakeRing::new(0x10_0000);
+        // Two lanes of resource 3 of command 9 (queue 2), resource 5 of the same command, a buffer extent, and a refusal that is no extent.
+        a.refuse_with(9, CODE_GLOBAL_OUT_OF_EXTENT, 2, 0x900, 3);
+        a.refuse_with(9, CODE_GLOBAL_OUT_OF_EXTENT, 2, 0x100, 3);
+        a.refuse_with(9, CODE_GLOBAL_OUT_OF_EXTENT, 2, 0x40, 5);
+        a.refuse_with(11, CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, 4, 0x20, 1);
+        a.refuse(12, CODE_DESC_GPU_UNMAPPED, 2, 0x5000);
+        let bytes = a.mem().lock().clone();
+        let lane = |queue, seq, code, resource, offset| ExtentLane { queue, seq, code, resource, offset };
+        assert_eq!(
+            extent_lanes(&bytes),
+            [
+                lane(2, 9, CODE_GLOBAL_OUT_OF_EXTENT, 3, 0x100),
+                lane(2, 9, CODE_GLOBAL_OUT_OF_EXTENT, 5, 0x40),
+                lane(4, 11, CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, 1, 0x20),
+            ]
+        );
+        assert_eq!(
+            extent_line(&lane(2, 9, CODE_GLOBAL_OUT_OF_EXTENT, 3, 0x100), 7),
+            "NFRAME LIVE ring_extent global_out_of_extent q2 #9 resource 3 offset 0x100 epoch 7"
+        );
+        // No extent entry, a short slice: nothing named.
+        let other = FakeRing::new(0x30_0000);
+        other.refuse(1, CODE_DESC_GPU_UNMAPPED, 1, 8);
+        let other_bytes = other.mem().lock().clone();
+        assert!(extent_lanes(&other_bytes).is_empty() && extent_lanes(&[]).is_empty());
+        let p = LiveRings::new(vec![Box::new(a), Box::new(FakeRing::new(0x20_0000))]).unwrap();
+        p.rotate(7);
+        assert!(p.row().contains("waiting=1"), "{}", p.row());
+        let holes = p.drain(7);
+        assert_eq!(holes.iter().filter(|h| h.name == "global_out_of_extent").count(), 2);
+        let row = p.row();
+        assert!(row.contains("extent_keys=3 extent_unlogged=0"), "{row}");
+    }
+
+    #[test]
+    fn extent_lines_have_their_own_budget() {
+        assert!(extent_line_wanted(0) && extent_line_wanted(EXTENT_LINES_MAX - 1));
+        assert!(!extent_line_wanted(EXTENT_LINES_MAX) && !extent_line_wanted(u64::MAX));
     }
 
     /// Needs a device: `cargo test ... a_host_ring_on_the_device -- --ignored`. The real memory of a ring: made, its header holds its capacity,

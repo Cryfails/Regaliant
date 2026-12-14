@@ -39,7 +39,7 @@ impl Case {
         let read = self.read();
         let images = self.rig.images();
         let mut cx = Ctx::replay(Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images, &NoShaders, &mut self.unrun);
-        color_pass::Plan::open_proved::<false>(&mut cx, &mut BTreeSet::new(), &[Some(read)], &[clear], NEEDED, PREFERRED, overwrite, None, None).unwrap()
+        color_pass::Plan::open_proved::<false>(&mut cx, &mut BTreeSet::new(), &[Some(read)], &[clear], NEEDED, PREFERRED, overwrite, None, None, None).unwrap()
     }
 
     /// The same observed, with the WhatIf visit of the command: the slot's diagnostic row is reported.
@@ -50,7 +50,7 @@ impl Case {
         let images = self.rig.images();
         let mut cx = Ctx::replay(Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, images, &NoShaders, &mut self.unrun);
         let plan = color_pass::Plan::open_proved::<true>(&mut cx, &mut BTreeSet::new(), &[Some(read)], &[None], NEEDED, PREFERRED, overwrite,
-            Some(&mut allwhy::Evidence::default()), Some(&mut visit)).unwrap();
+            Some(&mut allwhy::Evidence::default()), Some(&mut visit), None).unwrap();
         plan.colors[0].unwrap().1
     }
 }

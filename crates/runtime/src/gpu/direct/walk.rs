@@ -3,35 +3,29 @@
 use ash::vk;
 
 use super::bindings::*;
-#[cfg(test)]
 use super::plan::SgprIface;
 use super::counts::{C2Phase, C2Price};
-#[cfg(test)]
 use super::counts::*;
-#[cfg(test)]
 use super::derive::{DerivedMember, DerivedRun, DerivedState, derive};
 use super::device::{Capabilities, Device};
 use super::draw::Draw;
-#[cfg(test)]
 use super::draw::draws;
 use super::emit::{Command, State};
 use super::record::*;
 use super::ring::Uploaded;
-#[cfg(test)]
 use super::ring::{RING_BYTES, Upload};
 use super::shaders::GraphicsShaders;
+use super::walk_live::{SavedInput, SavedRun};
 use crate::gpu::vk::defer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[cfg(test)]
 pub enum Mode {
     CardRead = 1,
     Expanded = 2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(test)]
 pub enum Outcome {
     OtherFamily,
     NotOwned(NotOwned),
@@ -56,7 +50,6 @@ pub struct Rendering {
     pub load_store: LoadStore,
 }
 
-#[cfg(test)]
 fn rendering(state: &DerivedState, resolver: &impl ResourceResolver) -> Result<Rendering, NotOwned> {
     if state.resolve
         || state.layers == 0
@@ -99,8 +92,157 @@ fn rendering(state: &DerivedState, resolver: &impl ResourceResolver) -> Result<R
     })
 }
 
+/// How a recorded command uses an image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) enum ImageRole {
+    /// A `Descriptor::Image` the stages sample.
+    Sampled,
+    ColorAttachment,
+    DepthStencilAttachment,
+}
+
+/// One use of the image behind `view`, as the command about to be recorded names it: `layout` is what the
+/// descriptor or the rendering attachment info will say, so the claim has to leave the image in exactly it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct ImageRequest {
+    pub view: vk::ImageView,
+    pub layout: vk::ImageLayout,
+    pub role: ImageRole,
+}
+
+/// A granted use. `layout` is the layout the image holds when the next command recorded after the claim runs
+/// on the device; `ticket` is the claimer's own name for the grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct ImageClaim {
+    pub request: ImageRequest,
+    pub layout: vk::ImageLayout,
+    pub ticket: u64,
+}
+
+/// The recording queue's claim of the images a walk or part names. The implementor is the engine that owns the
+/// images' lifetime and layouts on this queue (the live engine's `claim_image`/`enter_steps`); the recorder never
+/// picks a layout, a queue or a lifetime itself.
+///
+/// `claim` pins the image behind the view through the completion of the batch being recorded (so eviction cannot
+/// free it before the device is done), records the wait on another queue's last use of it when that use is not
+/// already covered, and records the barrier that takes it from the layout it is in to `request.layout`. That
+/// barrier is a command, so it is only valid outside a rendering instance: `look` says beforehand whether a claim
+/// would record one, and the recorder ends the open rendering first. `look` records nothing and pins nothing.
+/// `commit` says the recorded commands now use the claim; `release` says no command was recorded with it. A
+/// barrier a `release`d claim already recorded stays recorded (it is a valid transition the next claim starts
+/// from); only the claimer's pending state is given back.
+pub(in crate::gpu::native_pass) trait ImageClaims {
+    /// Whether claiming `request` would record a barrier or a wait. Err: the image cannot be claimed here.
+    fn look(&mut self, request: ImageRequest) -> Result<bool, NotOwned>;
+    fn claim(&mut self, request: ImageRequest) -> Result<ImageClaim, NotOwned>;
+    fn commit(&mut self, claim: ImageClaim);
+    fn release(&mut self, claim: ImageClaim);
+}
+
+/// The claimer of a recorder that has none: every image is refused by name, so a walk that samples one never
+/// records its descriptors.
+pub(in crate::gpu::native_pass) struct NoClaims;
+
+impl ImageClaims for NoClaims {
+    fn look(&mut self, _: ImageRequest) -> Result<bool, NotOwned> { Err(NotOwned::reason("image_claim_missing")) }
+    fn claim(&mut self, _: ImageRequest) -> Result<ImageClaim, NotOwned> { Err(NotOwned::reason("image_claim_missing")) }
+    fn commit(&mut self, _: ImageClaim) {}
+    fn release(&mut self, _: ImageClaim) {}
+}
+
+/// The most distinct image uses a walk or a part claims. The lists are reserved at this size, so claiming never
+/// allocates; a walk over more is refused.
+pub(in crate::gpu::native_pass) const MAX_CLAIMS: usize = 64;
+
+/// Proof that every image a walk's descriptors name is pinned (or that it names none). Only `stage` (no image in
+/// the walk) and `stage_claimed` (every image claimed) make one, and `Ready`, the only input of the emission,
+/// holds it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Pinned(());
+
+fn add_request(out: &mut Vec<ImageRequest>, request: ImageRequest) -> Result<(), NotOwned> {
+    if request.view == vk::ImageView::null() || request.layout == vk::ImageLayout::UNDEFINED {
+        return Err(NotOwned::reason("image_request_unnamed"));
+    }
+    if let Some(seen) = out.iter().find(|seen| seen.view == request.view) {
+        // One view named in two layouts or roles in a walk is a feedback loop the walk has no layout for.
+        return if *seen == request { Ok(()) } else { Err(NotOwned::reason("image_layout_conflict")) };
+    }
+    if out.len() >= MAX_CLAIMS {
+        return Err(NotOwned::reason("image_claim_capacity"));
+    }
+    out.push(request);
+    Ok(())
+}
+
+fn sampled_requests(prepared: &[PreparedRun], out: &mut Vec<ImageRequest>) -> Result<(), NotOwned> {
+    for view in prepared.iter().flat_map(PreparedRun::images) {
+        add_request(out, ImageRequest { view: view.handle, layout: view.layout, role: ImageRole::Sampled })?;
+    }
+    Ok(())
+}
+
+fn attachment_requests(rendering: &Rendering, out: &mut Vec<ImageRequest>) -> Result<(), NotOwned> {
+    let colors = rendering.colors[..usize::from(rendering.color_count)].iter().flatten();
+    for view in colors {
+        add_request(out, ImageRequest { view: view.handle, layout: view.layout, role: ImageRole::ColorAttachment })?;
+    }
+    if let Some((view, _)) = rendering.depth_stencil {
+        add_request(out, ImageRequest { view: view.handle, layout: view.layout, role: ImageRole::DepthStencilAttachment })?;
+    }
+    Ok(())
+}
+
+/// Whether claiming `requests` would record a barrier or a wait. Nothing is pinned.
+fn look_all(claims: &mut impl ImageClaims, requests: &[ImageRequest]) -> Result<bool, NotOwned> {
+    let mut barrier = false;
+    for &request in requests {
+        barrier |= claims.look(request)?;
+    }
+    Ok(barrier)
+}
+
+/// Gives back every claim of `pins`, newest first.
+fn unwind(claims: &mut impl ImageClaims, pins: &mut Vec<ImageClaim>) {
+    while let Some(claim) = pins.pop() {
+        claims.release(claim);
+    }
+}
+
+/// Claims every request in order into `pins` (empty on entry). A grant that is not for the request, or that leaves
+/// the image in another layout than the command will name, is released with the rest and refused: the recorder
+/// never writes a layout the claim did not establish.
+fn pin_all(claims: &mut impl ImageClaims, requests: &[ImageRequest], pins: &mut Vec<ImageClaim>) -> Result<(), NotOwned> {
+    debug_assert!(pins.is_empty());
+    for &request in requests {
+        match claims.claim(request) {
+            Ok(claim) => {
+                let exact = claim.request == request && claim.layout == request.layout;
+                pins.push(claim);
+                if !exact {
+                    unwind(claims, pins);
+                    return Err(NotOwned::reason("image_layout_mismatch"));
+                }
+            }
+            Err(reason) => {
+                unwind(claims, pins);
+                return Err(reason);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn commit_all(claims: &mut impl ImageClaims, pins: &mut Vec<ImageClaim>) {
+    for claim in pins.drain(..) {
+        claims.commit(claim);
+    }
+}
+
 pub(super) trait Sink {
     fn open_rendering(&self) -> Option<Rendering>;
+    /// Ends the open rendering instance so a barrier can be recorded: false when this sink cannot.
+    fn end_rendering(&mut self) -> bool { false }
     fn room(&self, ops: usize, words: usize) -> Result<(), NotOwned>;
     fn begin_rendering(&mut self, rendering: Rendering);
     fn bind(&mut self, shaders: GraphicsShaders);
@@ -145,6 +287,16 @@ impl<'a, F: FnOnce()> DeferSink<'a, F> {
 impl<F: FnOnce()> Sink for DeferSink<'_, F> {
     fn open_rendering(&self) -> Option<Rendering> {
         *self.open
+    }
+
+    fn end_rendering(&mut self) -> bool {
+        if self.invalidate.is_none() {
+            return false;
+        }
+        if self.open.take().is_some() {
+            unsafe { self.device.cmd_end_rendering(self.cb) };
+        }
+        true
     }
 
     fn room(&self, ops: usize, words: usize) -> Result<(), NotOwned> {
@@ -194,10 +346,8 @@ impl<F: FnOnce()> Sink for DeferSink<'_, F> {
     }
 
     fn bind(&mut self, shaders: GraphicsShaders) {
-        use vk::ShaderStageFlags as Stage;
-        let stages = [Stage::VERTEX, Stage::FRAGMENT, Stage::GEOMETRY];
-        let handles = [shaders.vertex, shaders.fragment, shaders.geometry];
-        let len = 2 + usize::from(self.direct.capabilities.geometry_shader);
+        let null = vk::ShaderEXT::null();
+        let (stages, handles, len) = self.direct.capabilities.bind_list(shaders.vertex, shaders.fragment, shaders.geometry, (null, null), null);
         unsafe {
             defer::bind_shaders(self.cb, self.direct.shaders.fp(), &stages[..len], &handles[..len]);
         }
@@ -311,6 +461,18 @@ impl PreparedRun {
         Self { shaders, layout, descriptors, relative_bases, push, index }
     }
 
+    /// The image views the run's push descriptors name.
+    pub(super) fn images(&self) -> impl Iterator<Item = ResolvedView> + '_ {
+        self.descriptors.items().iter().filter_map(|descriptor| match *descriptor {
+            Descriptor::Image(_, view) => Some(view),
+            _ => None,
+        })
+    }
+
+    pub(super) fn has_images(&self) -> bool {
+        self.images().next().is_some()
+    }
+
     /// The same run as a uniform pair binds it.
     #[cfg(test)]
     pub(super) fn without_push(mut self) -> Self {
@@ -390,6 +552,8 @@ pub(in crate::gpu::native_pass) struct RunBudget {
 struct PartRun {
     state: State,
     run: PreparedRun,
+    /// The run samples an image: it records only once the part's images are pinned (`claim_images`).
+    images: bool,
 }
 
 /// The emission of one native part, owned by the recorder: the emitter, the part's runs in order and the SGPR
@@ -400,29 +564,83 @@ pub(in crate::gpu::native_pass) struct PartRecorder {
     emitter: PartEmitter,
     runs: Vec<PartRun>,
     uploaded: Uploaded,
+    requests: Vec<ImageRequest>,
+    /// The part's claims, held from `claim_images` to `release_images`.
+    pins: Vec<ImageClaim>,
+    pinned: bool,
 }
 
 impl PartRecorder {
     pub(in crate::gpu::native_pass) fn new(caps: Capabilities) -> Self {
-        Self { emitter: PartEmitter::new(caps), runs: Vec::new(), uploaded: Uploaded::default() }
+        Self {
+            emitter: PartEmitter::new(caps),
+            runs: Vec::new(),
+            uploaded: Uploaded::default(),
+            requests: Vec::with_capacity(MAX_CLAIMS),
+            pins: Vec::with_capacity(MAX_CLAIMS),
+            pinned: false,
+        }
     }
 
-    /// A new part over the SGPR block `uploaded`: no runs, nothing bound. The run list keeps its capacity.
+    /// A new part over the SGPR block `uploaded`: no runs, nothing bound. The run list keeps its capacity. The
+    /// previous part's claims were given back by `release_images`; one still held is dropped unreleased.
     pub(in crate::gpu::native_pass) fn start(&mut self, uploaded: Uploaded) {
+        debug_assert!(self.pins.is_empty(), "release the part's image claims before a new part");
         self.runs.clear();
+        self.pins.clear();
+        self.requests.clear();
+        self.pinned = false;
         self.uploaded = uploaded;
         self.emitter.reset();
     }
 
     /// The next run of the part, with the graphics state its first member binds.
-    pub(in crate::gpu::native_pass) fn push(&mut self, state: State, run: PreparedRun) { self.runs.push(PartRun { state, run }); }
+    pub(in crate::gpu::native_pass) fn push(&mut self, state: State, run: PreparedRun) {
+        let images = run.has_images();
+        self.runs.push(PartRun { state, run, images });
+    }
+
+    /// Pins every image the part's runs sample, once, before the part's first command: each is claimed on the
+    /// recording queue (lifetime through the batch, other queues' last uses waited for, barrier recorded) in the
+    /// layout its descriptor names. Claims record barriers, so none may be made while a rendering instance is
+    /// open: `rendering_open` says whether one is, and a part that would need a barrier then is refused with
+    /// nothing claimed. Until this succeeds, `issue` refuses the part's runs that sample an image. A part without
+    /// images claims nothing.
+    pub(in crate::gpu::native_pass) fn claim_images(&mut self, claims: &mut impl ImageClaims, rendering_open: bool) -> Result<(), NotOwned> {
+        if self.pinned {
+            return Ok(());
+        }
+        self.requests.clear();
+        for part in self.runs.iter().filter(|part| part.images) {
+            for view in part.run.images() {
+                add_request(&mut self.requests, ImageRequest { view: view.handle, layout: view.layout, role: ImageRole::Sampled })?;
+            }
+        }
+        if look_all(claims, &self.requests)? && rendering_open {
+            return Err(NotOwned::reason("image_transition_in_rendering"));
+        }
+        pin_all(claims, &self.requests, &mut self.pins)?;
+        self.pinned = true;
+        Ok(())
+    }
+
+    /// The part's recording is over: its claims are committed when commands were recorded with them
+    /// (`recorded`), else given back. Idempotent.
+    pub(in crate::gpu::native_pass) fn release_images(&mut self, claims: &mut impl ImageClaims, recorded: bool) {
+        if recorded {
+            commit_all(claims, &mut self.pins);
+        } else {
+            unwind(claims, &mut self.pins);
+        }
+        self.pinned = false;
+    }
 
     /// Bind, descriptors, push bases and index, followed by the actual state delta.
     /// Price a cold cut from the same absolute run even if its first draw was skipped.
     pub(in crate::gpu::native_pass) fn budget(&self, out: &mut Vec<RunBudget>) {
         out.clear();
         let caps = self.emitter.caps;
-        let slots = 2 + usize::from(caps.geometry_shader);
+        let slots = caps.bind_slots();
         let mut previous = None;
         for part in &self.runs {
             let bindings = super::plan::run_words(slots, part.run.descriptors.items().len(), part.run.push);
@@ -447,6 +665,10 @@ impl PartRecorder {
         draw: Draw, price: &mut C2Price,
     ) -> bool {
         let Some(part) = self.runs.get(run) else { return false };
+        // A run that samples an image records nothing until the part's images are pinned.
+        if part.images && !self.pinned {
+            return false;
+        }
         let mut open = None;
         let mut sink = unsafe { DeferSink::new(cb, device, direct, &mut open, || {}) };
         self.emitter.issue(&mut sink, run, &part.state, &part.run, self.uploaded, draw, price);
@@ -458,15 +680,18 @@ impl PartRecorder {
 }
 
 /// Construct once per recorder, before any measured work.
-#[cfg(test)]
 pub struct Scratch {
     runs: Box<[DerivedRun]>,
     members: Box<[DerivedMember]>,
     pub(super) prepared: Vec<PreparedRun>,
     pub(super) sgpr: Vec<u32>,
+    /// A store-backed run's saved recipe values (`walk_live`), reused across runs.
+    saved: SavedRun,
+    /// The image uses of the walk being staged and the claims granted for them, reserved at `MAX_CLAIMS`.
+    pub(super) requests: Vec<ImageRequest>,
+    pub(super) pins: Vec<ImageClaim>,
 }
 
-#[cfg(test)]
 impl Scratch {
     pub fn new() -> Self {
         Self {
@@ -474,12 +699,14 @@ impl Scratch {
             members: vec![DerivedMember::default(); MAX_MEMBERS].into_boxed_slice(),
             prepared: Vec::with_capacity(MAX_MEMBERS),
             sgpr: Vec::with_capacity(RING_BYTES / 4),
+            saved: SavedRun::default(),
+            requests: Vec::with_capacity(MAX_CLAIMS),
+            pins: Vec::with_capacity(MAX_CLAIMS),
         }
     }
 }
 
 #[derive(Clone, Copy)]
-#[cfg(test)]
 pub struct Window {
     pub flip: u64,
     pub priced: bool,
@@ -488,7 +715,6 @@ pub struct Window {
     pub ubo_align: u32,
 }
 
-#[cfg(test)]
 pub(super) fn record_selected(
     walk: &NativeWalk<'_>,
     table: &[DefaultRow; 10],
@@ -534,14 +760,115 @@ pub(super) fn record_selected(
     }
 }
 
-#[cfg(test)]
+/// `record_selected` for a walk that may sample images: the images and attachments it names are claimed on
+/// the recording queue (`ImageClaims`) before any command or upload, and the claims are committed once the walk's
+/// commands are recorded, released when they are not.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_selected_claimed(
+    walk: &NativeWalk<'_>,
+    table: &[DefaultRow; 10],
+    window: Window,
+    mode: Mode,
+    caps: Capabilities,
+    store: &impl ProgramSource,
+    resolver: &impl ResourceResolver,
+    sink: &mut impl Sink,
+    claims: &mut impl ImageClaims,
+    scratch: &mut Scratch,
+    upload: &mut impl Upload,
+    counts: &mut ThreadCounts,
+) -> Outcome {
+    if !walk.family.fits() {
+        return Outcome::OtherFamily;
+    }
+    let mut price = Price::new(window.priced);
+    let mut missed = None;
+    let selected = select(walk, table, window, mode, caps, store, resolver, sink.open_rendering(), scratch, &mut price, &mut missed);
+    match selected {
+        Ok(selected) => record_prepared_claimed(walk, selected, window, mode, caps, sink, claims, scratch, upload, counts, price),
+        Err(reason) => {
+            counts.returned(reason, missed);
+            Outcome::NotOwned(reason)
+        }
+    }
+}
+
+/// `record_prepared` with the walk's images claimed (see `record_selected_claimed`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_prepared_claimed(
+    walk: &NativeWalk<'_>,
+    selected: Selected,
+    window: Window,
+    mode: Mode,
+    caps: Capabilities,
+    sink: &mut impl Sink,
+    claims: &mut impl ImageClaims,
+    scratch: &mut Scratch,
+    upload: &mut impl Upload,
+    counts: &mut ThreadCounts,
+    mut price: Price,
+) -> Outcome {
+    match stage_claimed(walk, selected, window, mode, sink, claims, scratch, upload, &mut price) {
+        Ok(ready) => {
+            let walked = WalkEmitter::new(sink, caps).emit(walk, scratch, ready, mode, &mut price);
+            commit_all(claims, &mut scratch.pins);
+            counts.owned(walk.family, walked, price);
+            Outcome::Owned
+        }
+        Err(reason) => {
+            counts.returned(reason, None);
+            Outcome::NotOwned(reason)
+        }
+    }
+}
+
+/// Records a walk `select` prepared, on the recorder that owns its packets (`bridge::Handed`).
+///
+/// This entry claims no image: a walk that samples one is refused as `image_claim_missing` (use
+/// `record_prepared_claimed`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_prepared(
+    walk: &NativeWalk<'_>,
+    selected: Selected,
+    window: Window,
+    mode: Mode,
+    caps: Capabilities,
+    sink: &mut impl Sink,
+    scratch: &mut Scratch,
+    upload: &mut impl Upload,
+    counts: &mut ThreadCounts,
+    mut price: Price,
+) -> Outcome {
+    match stage(walk, selected, window, mode, sink, scratch, upload, &mut price) {
+        Ok(ready) => {
+            let walked = WalkEmitter::new(sink, caps).emit(walk, scratch, ready, mode, &mut price);
+            counts.owned(walk.family, walked, price);
+            Outcome::Owned
+        }
+        Err(reason) => {
+            counts.returned(reason, None);
+            Outcome::NotOwned(reason)
+        }
+    }
+}
+
 pub(super) struct Ready {
     pub(super) state: State,
     begin: Option<Rendering>,
     pub(super) uploaded: Uploaded,
+    /// No descriptor of the walk is recorded without it: the walk's images are pinned or it has none.
+    #[allow(dead_code)]
+    pinned: Pinned,
 }
 
-#[cfg(test)]
+/// A walk's selected input before any command or upload: its state, its resolved rendering and, in
+/// `Scratch`, each run's prepared bindings and SGPR words. Nothing is recorded or staged yet.
+pub(super) struct Selected {
+    pub(super) state: State,
+    pub(super) rendering: Rendering,
+    begin: Option<Rendering>,
+}
+
 pub(super) fn prepare(
     walk: &NativeWalk<'_>,
     table: &[DefaultRow; 10],
@@ -556,8 +883,27 @@ pub(super) fn prepare(
     price: &mut Price,
     missed: &mut Option<super::derive::ProgramShape>,
 ) -> Result<Ready, NotOwned> {
+    let selected = select(walk, table, window, mode, caps, store, resolver, sink.open_rendering(), scratch, price, missed)?;
+    stage(walk, selected, window, mode, sink, scratch, upload, price)
+}
+
+/// Derives the walk, resolves its rendering against `open` (the rendering the recorder has open) and
+/// selects and prepares every run's program and bindings. No sink or upload is touched.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select(
+    walk: &NativeWalk<'_>,
+    table: &[DefaultRow; 10],
+    window: Window,
+    mode: Mode,
+    caps: Capabilities,
+    store: &impl ProgramSource,
+    resolver: &impl ResourceResolver,
+    open: Option<Rendering>,
+    scratch: &mut Scratch,
+    price: &mut Price,
+    missed: &mut Option<super::derive::ProgramShape>,
+) -> Result<Selected, NotOwned> {
     let state = price.phase(DERIVE, || derive(walk, table, &mut scratch.runs, &mut scratch.members))?;
-    let members = &scratch.members[..walk.members.len()];
     if mode != Mode::Expanded && !caps.draw_indirect_first_instance {
         return Err(NotOwned::at(
             "first_instance",
@@ -565,7 +911,6 @@ pub(super) fn prepare(
             0,
         ));
     }
-    let open = sink.open_rendering();
     let rendering = price.phase(BINDINGS, || rendering(&state, resolver))?;
     let begin = (Some(rendering) != open).then_some(rendering);
     if begin.is_some()
@@ -597,34 +942,123 @@ pub(super) fn prepare(
             found = Some((input.material, program));
             program
         };
+        let run_members = &scratch.members[usize::from(run.start)..usize::from(run.end)];
         let prepared = price.phase(BINDINGS, || {
-            prepare_run(input, run, program, resolver, &mut scratch.sgpr, window.max_push, window.ubo_align)
+            prepare_run(input, run, run_members, program, store, resolver, &mut scratch.sgpr, &mut scratch.saved,
+                window.max_push, window.ubo_align)
         })?;
         scratch.prepared.push(prepared);
     }
-    price.phase(DERIVE, || {
-        // Reserve room for the complete walk, including both rendering
-        // commands, base state, and two changed raster commands per material.
-        let ops = 72 + 3 * walk.materials.len() + 3 * walk.runs.len() + members.len();
-        let base_words = 16 + (COLOR_SLOTS + 2) * std::mem::size_of::<vk::RenderingAttachmentInfo<'_>>().div_ceil(8);
-        let descriptor_words = std::mem::size_of::<vk::WriteDescriptorSet<'_>>().div_ceil(8)
-            + std::mem::size_of::<vk::DescriptorBufferInfo>()
-                .max(std::mem::size_of::<vk::DescriptorImageInfo>())
-                .div_ceil(8);
-        let descriptors = scratch
-            .prepared
-            .iter()
-            .map(|r| r.descriptors.items().len())
-            .sum::<usize>();
-        let words = base_words + 5 * walk.materials.len() + walk.runs.len() + descriptor_words * descriptors;
-        sink.room(ops, words)
-    })?;
-    let card = (mode != Mode::Expanded).then_some(members);
-    let uploaded = upload.stage(window.flip, &scratch.sgpr, card, price)?;
-    Ok(Ready { state, begin, uploaded })
+    Ok(Selected { state, rendering, begin })
 }
 
-#[cfg(test)]
+/// Reserves the walk's room in the sink and stages its SGPR words (and card records) for the selected
+/// walk. `open` changed since `select` only to the selected rendering itself, or the walk begins it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage(
+    walk: &NativeWalk<'_>,
+    selected: Selected,
+    window: Window,
+    mode: Mode,
+    sink: &impl Sink,
+    scratch: &mut Scratch,
+    upload: &mut impl Upload,
+    price: &mut Price,
+) -> Result<Ready, NotOwned> {
+    let Selected { state, rendering, begin } = selected;
+    // This path claims nothing: a descriptor naming an image is never recorded through it.
+    if scratch.prepared.iter().any(PreparedRun::has_images) {
+        return Err(NotOwned::reason("image_claim_missing"));
+    }
+    let begin = resolve_begin(sink.open_rendering(), rendering, begin)?;
+    price.phase(DERIVE, || reserve_room(walk, scratch, sink, 0))?;
+    let members = &scratch.members[..walk.members.len()];
+    let card = (mode != Mode::Expanded).then_some(members);
+    let uploaded = upload.stage(window.flip, &scratch.sgpr, card, price)?;
+    Ok(Ready { state, begin, uploaded, pinned: Pinned(()) })
+}
+
+/// A begin was checked for LOAD/STORE at selection; one the sink no longer needs is reused.
+fn resolve_begin(open: Option<Rendering>, rendering: Rendering, begin: Option<Rendering>) -> Result<Option<Rendering>, NotOwned> {
+    if open == Some(rendering) {
+        Ok(None)
+    } else if begin.is_some() {
+        Ok(begin)
+    } else {
+        Err(NotOwned::reason("pass.rendering_changed"))
+    }
+}
+
+/// Reserve room for the complete walk, including both rendering commands, base state, and two changed raster
+/// commands per material; `extra_ops` is what the walk's image claims may record (barriers and the rendering end).
+fn reserve_room(walk: &NativeWalk<'_>, scratch: &Scratch, sink: &impl Sink, extra_ops: usize) -> Result<(), NotOwned> {
+    let ops = 72 + 3 * walk.materials.len() + 3 * walk.runs.len() + walk.members.len() + extra_ops;
+    let base_words = 16 + (COLOR_SLOTS + 2) * std::mem::size_of::<vk::RenderingAttachmentInfo<'_>>().div_ceil(8);
+    let descriptor_words = std::mem::size_of::<vk::WriteDescriptorSet<'_>>().div_ceil(8)
+        + std::mem::size_of::<vk::DescriptorBufferInfo>()
+            .max(std::mem::size_of::<vk::DescriptorImageInfo>())
+            .div_ceil(8);
+    let descriptors = scratch
+        .prepared
+        .iter()
+        .map(|r| r.descriptors.items().len())
+        .sum::<usize>();
+    let words = base_words + 5 * walk.materials.len() + walk.runs.len() + descriptor_words * descriptors;
+    sink.room(ops, words)
+}
+
+/// `stage` for a walk whose images are claimed first: every sampled view and every attachment the walk names is
+/// claimed on the recording queue in the layout its command names, with the barriers outside any rendering
+/// instance, before the room is reserved and the words are staged. The refusals leave nothing claimed. A claim
+/// that needs a barrier while a rendering is open ends that rendering (`Sink::end_rendering`) and the walk begins
+/// its own, which needs LOAD/STORE like any begin; a sink that cannot end it refuses the walk.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage_claimed(
+    walk: &NativeWalk<'_>,
+    selected: Selected,
+    window: Window,
+    mode: Mode,
+    sink: &mut impl Sink,
+    claims: &mut impl ImageClaims,
+    scratch: &mut Scratch,
+    upload: &mut impl Upload,
+    price: &mut Price,
+) -> Result<Ready, NotOwned> {
+    let Selected { state, rendering, begin } = selected;
+    let mut open = sink.open_rendering();
+    scratch.requests.clear();
+    sampled_requests(&scratch.prepared, &mut scratch.requests)?;
+    attachment_requests(&rendering, &mut scratch.requests)?;
+    let barrier = look_all(claims, &scratch.requests)?;
+    let mut begin = resolve_begin(open, rendering, begin)?;
+    if barrier && open.is_some() {
+        let operations = rendering.load_store;
+        if operations.load != vk::AttachmentLoadOp::LOAD || operations.store != vk::AttachmentStoreOp::STORE {
+            return Err(NotOwned::reason("pass.attachments.load_store"));
+        }
+        if !sink.end_rendering() {
+            return Err(NotOwned::reason("image_transition_in_rendering"));
+        }
+        // The walk begins its own rendering after the barriers.
+        open = None;
+        begin = Some(rendering);
+    }
+    debug_assert!(open.is_none() || !barrier);
+    price.phase(BINDINGS, || pin_all(claims, &scratch.requests, &mut scratch.pins))?;
+    let staged = price.phase(DERIVE, || reserve_room(walk, &*scratch, &*sink, scratch.requests.len() + 1)).and_then(|()| {
+        let members = &scratch.members[..walk.members.len()];
+        let card = (mode != Mode::Expanded).then_some(members);
+        upload.stage(window.flip, &scratch.sgpr, card, price)
+    });
+    match staged {
+        Ok(uploaded) => Ok(Ready { state, begin, uploaded, pinned: Pinned(()) }),
+        Err(reason) => {
+            unwind(claims, &mut scratch.pins);
+            Err(reason)
+        }
+    }
+}
+
 fn validate_program(program: Program<'_>, has_pixel: bool) -> Result<(), NotOwned> {
     if program.shaders.vertex == vk::ShaderEXT::null()
         || program.shaders.geometry != vk::ShaderEXT::null()
@@ -642,13 +1076,16 @@ fn validate_program(program: Program<'_>, has_pixel: bool) -> Result<(), NotOwne
     Ok(())
 }
 
-#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn prepare_run(
     input: &StateRun<'_>,
     run: DerivedRun,
+    members: &[DerivedMember],
     program: Program<'_>,
+    store: &impl ProgramSource,
     resolver: &impl ResourceResolver,
     sgpr: &mut Vec<u32>,
+    saved: &mut SavedRun,
     max_push: usize,
     ubo_align: u32,
 ) -> Result<PreparedRun, NotOwned> {
@@ -669,6 +1106,19 @@ fn prepare_run(
             vk::IndexType::UINT16
         },
     };
+    // A store that keeps saved recipes values the run's words itself, from the run's root and its
+    // members' own start instances (card data proved by `derive`).
+    let mut starts = members.iter().map(|member| DrawWords(member.words).expanded().4);
+    let first = starts.next();
+    let starts_vary = first.is_some_and(|start| starts.any(|other| other != start));
+    let saved_input = SavedInput { root: run.root, start: first.unwrap_or_default(), starts_vary };
+    if let Some(result) = store.saved_run(run.key, saved_input, saved) {
+        result?;
+        if first.is_none() {
+            return Err(NotOwned::reason("run_members"));
+        }
+        return super::walk_live::prepare_saved(saved, program, resolver, sgpr, max_push, ubo_align, index);
+    }
     let mut descriptors = Descriptors::new();
     let mut relative_bases = [0; 2];
     // The pair has one pipeline layout: its stages share an interface.
@@ -713,7 +1163,6 @@ fn prepare_run(
     Ok(PreparedRun::new(program.shaders, program.pipeline_layout, descriptors, relative_bases, !uniform, index))
 }
 
-#[cfg(test)]
 struct WalkEmitter<'a, S> {
     sink: &'a mut S,
     caps: Capabilities,
@@ -723,7 +1172,6 @@ struct WalkEmitter<'a, S> {
     index: Option<IndexBinding>,
 }
 
-#[cfg(test)]
 impl<'a, S: Sink> WalkEmitter<'a, S> {
     fn new(sink: &'a mut S, caps: Capabilities) -> Self {
         Self {
@@ -1048,9 +1496,10 @@ mod part_tests {
                 | ShaderState::AlphaToOne(_) | ShaderState::LogicOpEnable(_) | ShaderState::LogicOp(_)
                 | ShaderState::BlendEnable(..) | ShaderState::BlendEquation(..) | ShaderState::ColorWriteMask(..)
                 | ShaderState::DepthClipNegativeOneToOne(_) | ShaderState::ProvokingVertex(_) | ShaderState::DepthClampRange(_) | ShaderState::LineRasterizationMode(_) | ShaderState::AttachmentFeedbackLoop(_)
-                | ShaderState::SampleLocationsEnable(_) | ShaderState::SampleLocations { .. } | ShaderState::DepthBiasFloat(_)
+                | ShaderState::SampleLocationsEnable(_) | ShaderState::SampleLocations { .. } | ShaderState::DepthBiasFloat(_) | ShaderState::FragmentShadingRate(..)
                 | ShaderState::LineStippleEnable(_) | ShaderState::LineStipple { .. } | ShaderState::DiscardEnable(_) | ShaderState::DiscardMode(_)
-                | ShaderState::DiscardRectangles { .. } | ShaderState::ConservativeMode(_) | ShaderState::ExtraOverestimation(_) => false,
+                | ShaderState::DiscardRectangles { .. } | ShaderState::ConservativeMode(_) | ShaderState::ExtraOverestimation(_)
+                | ShaderState::DrawMesh(_) | ShaderState::PatchControlPoints(_) | ShaderState::TessellationDomainOrigin(_) => false,
             },
         }
     }
@@ -1181,5 +1630,64 @@ mod part_tests {
         // A uniform block: the walk's base plus the stage's byte offset, and its own range.
         let (ty, info) = sgpr_buffer(SgprBlock { uniform: true, offset: 4 * 64, range: 288 }, uploaded);
         assert_eq!((ty, info.buffer, info.offset, info.range), (vk::DescriptorType::UNIFORM_BUFFER, uploaded.sgpr, 256 + 256, 288));
+    }
+
+    /// One run that binds the SGPR block and samples `view`.
+    fn image_part(view: u64) -> PartRecorder {
+        let f = Fixture::new(1);
+        let mut scratch = Scratch::new();
+        let ready = prepare(&f.walk(), &resolved_defaults(), WINDOW, Mode::Expanded, CAPS, &Store, &Resources, &NoSink,
+            &mut scratch, &mut Staged, &mut Price::new(false), &mut None).unwrap();
+        let mut descriptors = Descriptors::new();
+        descriptors.push(Descriptor::Sgpr(0, SgprBlock::STORAGE), 8).unwrap();
+        let sampled = ResolvedView { handle: vk::ImageView::from_raw(view), layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL };
+        descriptors.push(Descriptor::Image(2, sampled), 8).unwrap();
+        let shaders = GraphicsShaders { vertex: vk::ShaderEXT::from_raw(0x31), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() };
+        let index = IndexBinding { buffer: vk::Buffer::from_raw(12), offset: 32, format: vk::IndexType::UINT16 };
+        let mut recorder = PartRecorder::new(CAPS);
+        recorder.start(ready.uploaded);
+        recorder.push(ready.state.clone(), PreparedRun::new(shaders, vk::PipelineLayout::from_raw(101), descriptors, [0, 0], true, index));
+        recorder
+    }
+
+    #[test]
+    fn a_part_run_that_samples_an_image_records_only_while_its_claims_are_held() {
+        use super::super::walk_tests::FakeClaims;
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::a_part_run_that_samples_an_image_records_only_while_its_claims_are_held")) {
+            return;
+        }
+        let device = defer::test_device();
+        let direct = direct_device(&device);
+        let draw = Draw::Expanded(6, 2, 0, -5, 0x20011);
+        let mut rec = image_part(0x7777_0001);
+        let cb = claim();
+        // Unpinned: nothing is recorded.
+        let before = fill();
+        assert!(!unsafe { rec.issue(cb, &device, &direct, 0, draw, &mut C2Price::new(false)) });
+        assert_eq!(fill(), before);
+        // A claim that needs a barrier cannot be made in an open rendering: refused with nothing claimed.
+        let mut claims = FakeClaims { barrier: true, ..Default::default() };
+        assert_eq!(rec.claim_images(&mut claims, true), Err(NotOwned::reason("image_transition_in_rendering")));
+        assert!(claims.claimed.is_empty());
+        // A grant in another layout than the descriptor names is given back.
+        let mut wrong = FakeClaims { leave: Some(vk::ImageLayout::GENERAL), ..Default::default() };
+        assert_eq!(rec.claim_images(&mut wrong, false), Err(NotOwned::reason("image_layout_mismatch")));
+        assert_eq!((wrong.claimed.len(), wrong.released.len()), (1, 1));
+        assert!(!unsafe { rec.issue(cb, &device, &direct, 0, draw, &mut C2Price::new(false)) });
+        assert_eq!(fill(), before);
+        // Claimed outside a rendering: the run records, and the claim is committed when the part is released.
+        let mut held = FakeClaims::default();
+        assert_eq!(rec.claim_images(&mut held, false), Ok(()));
+        assert_eq!(held.claimed.len(), 1);
+        assert_eq!(held.claimed[0].layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert!(unsafe { rec.issue(cb, &device, &direct, 0, draw, &mut C2Price::new(false)) });
+        assert!(fill().words_len > before.words_len);
+        rec.release_images(&mut held, true);
+        assert_eq!((held.committed.len(), held.released.len()), (1, 0));
+        // Released: the gate is shut again.
+        let after = fill();
+        assert!(!unsafe { rec.issue(cb, &device, &direct, 0, draw, &mut C2Price::new(false)) });
+        assert_eq!(fill(), after);
+        let _ = defer::release();
     }
 }

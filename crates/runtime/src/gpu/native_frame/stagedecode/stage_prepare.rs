@@ -54,10 +54,11 @@ pub(super) fn pre<O: Operands>(
 ) -> Result<Pre<O::Facts>, Refuse> {
     let mut spec = ops.spec(kind, regs, instance)?;
     let user_base = if kind == StageKind::Vertex { GS_USER_DATA } else { PS_USER_DATA };
-    let user = stage_user(regs, user_base, spec.user_sgprs);
     let code = ops.program(kind, mem, addr)?;
     ops.declaration(regs, &code, &mut spec);
     let planned = ops.plan(&code, &spec).map_err(|reason| ops.pops_precedence(&code, &spec, reason))?;
+    let mut words = [0u32; 32];
+    let user = stage_user_words(regs, user_base, spec.user_sgprs, &planned.plan, &mut words);
     let facts = ops.facts(regs, mem, &code, &planned, user, addr, &spec)
         .map_err(|reason| ops.pops_precedence(&code, &spec, reason))?;
     let decoded = facts.as_ref();
@@ -150,16 +151,18 @@ impl<C: Census, W: Watch, L: FnMut(&Code, &Plan, &Spec, bool) -> Result<translat
 
     #[inline]
     fn plan(&mut self, code: &Code, spec: &Spec) -> Result<Arc<Planned>, Refuse> {
+        let base = plan_base(spec, self.stages.tess_domain);
         super::super::issue::allwhy::what_if::wifrange::evaluate_range!(
             self.watch, "stagedecode/stage_prepare.rs::Native::plan", "binding.plan",
             "registered graphics program and adopted user SGPR allocation",
-            NativeStages::<C>::plan_evaluated, &mut *self.stages, code, spec.user_sgprs, spec.user_base)
+            NativeStages::<C>::plan_evaluated, &mut *self.stages, code, spec.user_sgprs, base)
     }
 
     #[inline]
     fn facts(&mut self, _: &Regs, mem: &StageMem<'_>, code: &Code, planned: &Planned, user: &[u32], addr: u64, spec: &Spec) -> Result<Self::Facts, Refuse> {
         use super::super::issue::allwhy::what_if::wiftrans_stage as site;
-        let facts = self.stages.facts_with(mem, code, planned, user, addr, (spec.user_sgprs, spec.user_base), self.watch);
+        let base = plan_base(spec, self.stages.tess_domain);
+        let facts = self.stages.facts_with(mem, code, planned, user, addr, (spec.user_sgprs, base), self.watch);
         let facts = predicate::result(translation_decision!(Resources, facts, Result::is_ok), site::PRE_FACTS).0?;
         self.stages.stand_now.extend(facts.stood.iter().copied());
         Ok(facts)
@@ -181,7 +184,12 @@ impl<C: Census, W: Watch, L: FnMut(&Code, &Plan, &Spec, bool) -> Result<translat
     }
 
     #[inline]
-    fn lower(&mut self, code: &Code, plan: &Arc<Plan>, spec: Spec, facts: &Self::Facts) -> Result<Self::Lowered, Refuse> {
+    fn lower(&mut self, code: &Code, plan: &Arc<Plan>, mut spec: Spec, facts: &Self::Facts) -> Result<Self::Lowered, Refuse> {
+        // A tessellation draw's domain program is stored as the tessellation evaluation stage only (`file_tess_eval_spec`): the vertex form with the stage changed.
+        if self.stages.tess_domain && spec.stage == StageKind::Vertex {
+            spec.stage = StageKind::TessEval;
+            spec.bindless = true;
+        }
         translation_input!(Lowered, translation_decision!(PostTranslation,
             self.stages.translation_with(code, plan, spec, facts.stood.is_empty(), self.lower), Result::is_ok), |_| {
                 Some(translation_checks::Input::Premise(translation_checks::LOWERING_PREMISE))
@@ -284,9 +292,14 @@ pub(super) fn study_binding_ranges<C: Census>(
             }
         };
         watch.assumed(R::ResourcePlan, 0, true, "stage_program_and_user_sgpr_count_are_proven", Some(count.into()), None);
-        let mask = (0..u32::from(count)).filter(|&i| regs.proven(Space::Sh, data + i)).fold(0, |mask, i| mask | (1 << i));
+        // A plan that names the user data address reads the two address registers as the stage's last user words (`stage_user_words`).
+        let user_addr = planned.plan.user_addr;
+        let words = if user_addr { 32 } else { u32::from(count) };
+        let mask = (0..words).filter(|&i| i < u32::from(count) || i >= u32::from(rdna::analysis::USER_ADDR))
+            .filter(|&i| regs.proven(Space::Sh, user_register(data, i, user_addr))).fold(0, |mask, i| mask | (1 << i));
         watch.user_mask(mask);
-        let user = stage_user(regs, data, count);
+        let mut buf = [0u32; 32];
+        let user = stage_user_words(regs, data, count, &planned.plan, &mut buf);
         let guest = super::super::guest::GuestReader::<false, _> {
             arena: mem.arena, stale: &Default::default(), unrun, blanket: false, log: None, sub: mem.sub, lax: None, watch,
         };

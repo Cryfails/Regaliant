@@ -569,7 +569,7 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
     }
     // The kernel writes the buffer: write-tracked pages cannot fault.
     let _w = crate::gpu::track::host_write(dest, size);
-    crate::gpu::exec::trace_writes(|| format!("apr read of {} [{offset:#x}]", f.path), dest, size);
+    crate::gpu::track::trace_host_write(|| format!("apr read of {} [{offset:#x}]", f.path), dest, size);
     let buf = unsafe { std::slice::from_raw_parts_mut(dest as *mut u8, size as usize) };
     let mut done = 0usize;
     while done < buf.len() {
@@ -742,7 +742,7 @@ fn execute(s: &Submission) -> (i32, u32) {
                     let eq = u64::from_le_bytes(rec[8..16].try_into().unwrap());
                     let id = i32::from_le_bytes(rec[16..20].try_into().unwrap());
                     let data = u64::from_le_bytes(rec[24..32].try_into().unwrap());
-                    match unsafe { crate::hle::kernel::equeue::from_handle(eq) } {
+                    match crate::hle::kernel::equeue::from_handle(eq) {
                         Some(q) => {
                             if !q.trigger(id as u64, crate::hle::kernel::equeue::EVFILT_USER, Some(data), None) {
                                 crate::warn!("apr: event queue {eq:#x} has no user event {id}");

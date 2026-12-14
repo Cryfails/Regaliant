@@ -694,6 +694,17 @@ pub(super) fn draw_gpu_resolved_image(form: ResForm, translated: bool, offered: 
     Some(if translated { name::TSHARP_GPU_RESOLVED } else if offered { name::FORM_NOT_FIXED } else { name::SUBGROUP_NOT_OFFERED })
 }
 
+/// Can a chain sample need the unavailable sampler LOD words? Treat missing image
+/// references and incomplete descriptor ownership as unknown. The caller supplies
+/// every image the sampler may read. Checking additional, non-chain uses is safe.
+pub(super) fn gpu_sampler_needs_lod(
+    mut images: impl Iterator<Item = usize>,
+    mut is_uncounted: impl FnMut(usize) -> bool,
+) -> bool {
+    let Some(first) = images.next() else { return true };
+    !is_uncounted(first) || !images.all(is_uncounted)
+}
+
 /// An image or a sampler the device resolves (a shader of the frame wrote its T# or S#): whether it counts, and with what sampler, is not known
 /// on the CPU. Named for a program with the feedback when a recognized image form uses it (as `put_lod_stage` does for a draw); a
 /// program without it keeps what it had (nothing).
@@ -1503,6 +1514,30 @@ mod tests {
         for k in [0usize, 63, 64] {
             assert_eq!(entry(k, &plain, &counted).1, vec![name::FORM_NOT_FIXED], "entry {k}");
             assert_eq!(entry(k, &plain, &t(0, 3, 0, 5, 0)).1, Vec::<&str>::new());
+        }
+    }
+
+    #[test]
+    fn gpu_sampler_lod_does_not_refuse_a_report_when_its_images_are_proven_uncounted() {
+        let writes = |images: &[usize], counters: &[Option<bool>]| {
+            let mut interval = Interval::default();
+            if gpu_sampler_needs_lod(images.iter().copied(), |img| counters.get(img) == Some(&Some(false))) {
+                interval.note(name::SSHARP_GPU_RESOLVED);
+            }
+            super::plan_packet(&mut interval, 0x4000, lf::GAME_BYTES as u32, FLAGS_REPORT_AND_RESET, 0, &|_| 0)
+                .unwrap().unwrap()
+        };
+        let uncounted = writes(&[0, 1], &[Some(false), Some(false), Some(true)]);
+        assert!(uncounted.write && uncounted.reset);
+        for (images, counters) in [
+            (&[0, 2][..], &[Some(false), Some(false), Some(true)][..]),
+            (&[0, 1][..], &[Some(false), None][..]),
+            (&[1][..], &[Some(false)][..]),
+            (&[][..], &[Some(false)][..]),
+        ] {
+            let unresolved = writes(images, counters);
+            assert!(!unresolved.write && unresolved.reset);
+            assert_eq!(unresolved.taints, [name::SSHARP_GPU_RESOLVED]);
         }
     }
 

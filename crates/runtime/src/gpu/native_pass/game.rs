@@ -69,7 +69,7 @@ impl<'a> GameMemory<'a> {
         (self.read_bytes)(start, bytes)
     }
 
-    fn scalar<const N: usize>(&self, base: u64, offset: u64) -> Option<[u8; N]> {
+    pub(super) fn scalar<const N: usize>(&self, base: u64, offset: u64) -> Option<[u8; N]> {
         if base == 0 {
             return None;
         }

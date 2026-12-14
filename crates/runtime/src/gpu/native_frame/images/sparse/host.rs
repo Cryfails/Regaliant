@@ -45,6 +45,8 @@ pub trait StoreBinder: Send {
     fn place(&mut self, id: SparseId, part: Part) -> Result<PageRef, &'static str>;
     /// The game's own change set of an image: binds and unbinds with pages `place` gave (`SparseBinds::try_queue`, ordered against the game's work).
     fn queue(&mut self, image: vk::Image, list: BindList) -> Result<u64, &'static str>;
+    /// Part `part` of the image `id`, registered as `image`, holds pages now (its bind is queued). A binder that cannot say proves nothing: false.
+    fn holds(&self, _id: SparseId, _image: vk::Image, _part: Part) -> bool { false }
 }
 
 /// The one binder of the process, behind a lock: the image store and the change feed's lane both hold it.
@@ -181,6 +183,10 @@ impl<S: BindSink + Send> StoreBinder for HostBinder<S> {
         self.binder.take_pages(image, part)
     }
 
+    fn holds(&self, id: SparseId, image: vk::Image, part: Part) -> bool {
+        self.ids.get(&id) == Some(&image) && self.binder.holds(image, part)
+    }
+
     fn queue(&mut self, image: vk::Image, list: BindList) -> Result<u64, &'static str> {
         SparseBinds::try_queue(&mut self.binder, image, list)
     }
@@ -222,6 +228,10 @@ impl UnitMap for ImageUnits {
 
     fn extent(&self, part: Part) -> Option<(u64, u64)> {
         extent_of_plane(&self.layout, self.base, self.layers, self.levels, &self.fs, units::block_mode(&self.layout, &self.fs), part)
+    }
+
+    fn tail_layers(&self, nonres: &[(u64, u64)]) -> Option<Vec<Residency>> {
+        units::shared_tail_layers(&self.layout, self.base, self.layers, self.levels, nonres, &self.fs)
     }
 }
 
@@ -269,6 +279,18 @@ impl UnitMap for ImagePlanes {
             (Part::Stencil(_) | Part::StencilTail(_) | Part::Meta(_), _) => None,
             _ => self.primary.extent(part),
         }
+    }
+
+    fn tail_layers(&self, nonres: &[(u64, u64)]) -> Option<Vec<Residency>> {
+        // The layers of a depth and stencil image are not followed per layer: the stencil plane's texels have no per-layer read of their own.
+        if self.stencil.is_some() { None } else { self.primary.tail_layers(nonres) }
+    }
+
+    fn tail_layers_split(&self, nonres: &[(u64, u64)]) -> bool {
+        let differs = |layers: Option<Vec<Residency>>| layers.as_deref().is_some_and(units::shared_tail_differs);
+        let p = &self.primary;
+        differs(self.primary.tail_layers(nonres))
+            || self.stencil.as_ref().is_some_and(|s| differs(units::shared_tail_layers(&s.layout, s.base, p.layers, p.levels, nonres, s.split.as_ref().unwrap_or(&p.fs))))
     }
 
     fn second_extent(&self, part: Part) -> Option<(u64, u64)> {
@@ -341,6 +363,11 @@ impl PendingMaps {
     /// Whether work waits: one relaxed atomic load, no lock.
     pub fn waiting(&self) -> bool {
         self.flag.load(Ordering::Relaxed)
+    }
+
+    /// Whether the waiting work changes sparse image `id` (one lock).
+    pub fn touches(&self, id: SparseId) -> bool {
+        self.work.lock().changes.iter().any(|ch| ch.id == id)
     }
 
     /// The work, and nothing left.

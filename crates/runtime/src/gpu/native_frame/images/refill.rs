@@ -61,6 +61,9 @@ pub(super) mod refill_slots;
 pub(super) mod dccflag;
 #[path = "metastate.rs"]
 pub(super) mod metastate;
+#[cfg(test)]
+#[path = "tests/held_dcc_clear.rs"]
+mod held_dcc_clear;
 #[path = "dcckeys.rs"]
 pub(super) mod dcckeys;
 #[path = "dcckeymap.rs"]
@@ -71,6 +74,8 @@ pub(super) mod dcccompose;
 mod refill_msaa;
 #[path = "heldlevels.rs"]
 pub(super) mod heldlevels;
+#[path = "heldstencil.rs"]
+pub(super) mod heldstencil;
 pub(super) use refill_msaa::msaa_window;
 
 #[derive(Default)]
@@ -121,11 +126,17 @@ pub(super) struct Record {
     /// The layers of a multisampled depth-stencil image's stencil plane that are owed the bytes another surface's write left over them, whole layers only
     /// (`images/alias/stencil.rs`, fixm6alias5m): served at the next use of the image as a draw target; the writer's spans over them are in `alias`.
     pub(super) stencil: BTreeSet<u32>,
+    /// The cells `refill_mark_cells` owed the arena's bytes whole (the arena held the newest bytes of every byte of the cell when marked: an image
+    /// made from them, or a parked image restored after its read wrote back the held image's range and the image's own tail, `owe_held_tail`),
+    /// with the frame and the layer's write stamp then (`Ledger::latest_layer`). While the cell is still owed and neither changed, the image's own
+    /// copy is older at every byte, so the layer sync never writes it back over the arena (`arena_holds_layer`).
+    pub(super) arena_whole: BTreeMap<(u32, u32), (u64, u64)>,
 }
 
 impl Record {
     pub(super) fn new(image: u64, grown: u64) -> Record {
-        Record { image, grown, all: false, cells: BTreeSet::new(), alias: Vec::new(), alias_only: BTreeSet::new(), never: BTreeSet::new(), stencil: BTreeSet::new() }
+        Record { image, grown, all: false, cells: BTreeSet::new(), alias: Vec::new(), alias_only: BTreeSet::new(), never: BTreeSet::new(), stencil: BTreeSet::new(),
+            arena_whole: BTreeMap::new() }
     }
 
     /// Whether the volume rule of the stride check (`decide_stride`: a volume's refill takes level 0 only) stands for `want`: it does unless every
@@ -275,6 +286,8 @@ pub(super) struct Refill {
     /// The image whose refill the layer syncs of `refill_run` serve (set around them): the sync writes back only the bytes of the other surfaces
     /// that this image is owed from them (`alias_spans_into`).
     pub(super) sync_for: Option<u64>,
+    /// Layer sync context for the refill plan. Stencil write-backs use `sync_for` separately.
+    pub(super) refill_sync: Option<guestsync::RefillSync>,
     /// While the owed stencil layers of a partner are served (`images/alias/stencil.rs`): the memory of that image's stencil plane (first byte, end), which the
     /// buffer readers' check of auxiliary ranges (`guestsync::auxiliary_meeting`) does not name, because the write back of the writer's layers is what gives the plane its bytes.
     pub(super) aux_exempt: Option<(u64, u64)>,
@@ -472,12 +485,12 @@ impl Refill {
     #[cfg(test)]
     pub(super) fn assert_cold(&self) {
         let Self { stale, index: Index { epoch: index_epoch, spans, reach },
-            counts, alias_counts, alias_part_unproven, alias_compressed_plain, alias_layout_refused, aux_exempt, alias_reshape, reshape_synced, reshape_why, alias3, sync_for, watch, stencil, epoch, slots, armed, skip } = self;
+            counts, alias_counts, alias_part_unproven, alias_compressed_plain, alias_layout_refused, aux_exempt, alias_reshape, reshape_synced, reshape_why, alias3, sync_for, refill_sync, watch, stencil, epoch, slots, armed, skip } = self;
         assert_eq!(*alias_counts, [0; 3]);
         assert_eq!(*alias_part_unproven, 0);
         assert_eq!((*alias_compressed_plain, *alias_layout_refused), (0, 0));
         assert_eq!(*alias3, Alias3::default());
-        assert!(sync_for.is_none() && reshape_synced.is_none() && aux_exempt.is_none());
+        assert!(sync_for.is_none() && refill_sync.is_none() && reshape_synced.is_none() && aux_exempt.is_none());
         assert_eq!(*alias_reshape, [0; 2]);
         assert_eq!((stale.capacity(), spans.capacity(), reach.capacity()), (0, 0, 0));
         assert_eq!(*counts, [0; 5]);
@@ -566,6 +579,8 @@ pub(super) struct Cell {
 /// What a use of an image view owes: the layers whose own newer bytes go to the arena first, and the cells to refill.
 #[derive(Debug, Default)]
 pub(super) struct Plan {
+    alias_only_sync: bool,
+    ordered_alias: Option<Box<super::alias::OrderedAliasTransfer>>,
     pub(super) sync: Vec<GuestRange>,
     pub(super) cells: Vec<Cell>,
 }
@@ -1103,6 +1118,23 @@ impl RefillAsk for ObservedAsk<'_> {
     }
 }
 
+/// The refusal of a refill of an image the device holds in another format than the guest's depth (`DepthLayout::conv`): the packing refusal where the
+/// word-map kernel is wanted and absent (`depth_formats::transfer_refusal`).
+fn held_refusal(e: &Entry) -> Option<&'static str> {
+    e.depth_layout.and_then(|d| depth_formats::transfer_refusal(d.conv, false))
+}
+
+/// The transfer caps a refill of `e` is planned with. An image held as a float from the guest's 24-bit or 16-bit words (covdbz4, covdbz5) is given
+/// floats in [0, 1] by the conversion, so the copy needs no `VK_EXT_depth_range_unrestricted`.
+fn plan_caps(e: &Entry, caps: TransferCaps) -> TransferCaps {
+    if e.depth_layout.is_some_and(|d| d.conv.word_mapped()) { TransferCaps { depth_range_unrestricted: true, ..caps } } else { caps }
+}
+
+/// The format a refill of `e` is planned against: its own, or the guest's where the held texels are wider than the guest's (`depth_formats::plan_format`).
+fn plan_format(e: &Entry) -> vk::Format {
+    depth_formats::plan_format(e.format, e.depth_layout.map_or(DepthConv::Exact, |d| d.conv))
+}
+
 /// The refusal for refilling a cell of an image of `format`, whose layout's element is `1 << elem_log2` bytes, on a device that
 /// offers `caps`: Vulkan, "Copying Data Between Buffers and Images": "If any region accesses a depth aspect in dstImage and the
 /// VK_EXT_depth_range_unrestricted extension is not enabled, values copied from srcBuffer outside of the range [0,1] will be written as
@@ -1258,6 +1290,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if rec.cells.is_empty() && rec.stencil.is_empty() && !rec.owes_stencil(plane) {
             self.refills.refill.stale.remove(&base);
         }
+    }
+
+    /// A writer of the levels `lo..=hi` and `layers` of the colour surface at `base` was refused or skipped (`refuse_view`). It is newer
+    /// than any bytes a buffer, CP, DMA or fill write left the arena over those cells, so the arena no longer owes them: a refill would give
+    /// texels from before that writer, and `refill_served` would clear the refused row the read is named by. For a DCC surface the refill
+    /// was refused `image_guest_bytes_compressed`, naming the bytes instead of the writer (pm11gi-meta77 L2378, L2383). The refused row
+    /// names the read (`read_before_write`) until recorded writes prove the texels again; a later buffer write owes the cells again
+    /// (`refill_mark`). A depth or stencil plane keeps its debt (its raw reads and stencil rows are the plane rules'). Cost: one lookup.
+    pub(super) fn refill_refused(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        if !self.refills.refill.stale.contains_key(&base)
+            || self.active.surfaces.get(&base).is_none_or(|e| e.aspect != vk::ImageAspectFlags::COLOR) {
+            return;
+        }
+        self.refill_cleared(base, lo, hi, layers);
     }
 
     /// The whole image at `base` was cleared: nothing is owed it.
@@ -1420,7 +1466,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         &self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), caps: TransferCaps,
         detile_ok: &dyn Fn() -> bool, write: bool, recorder: Option<&dyn Recorder>,
     ) -> Result<Option<Plan>, &'static str> {
-        let plan = self.refill_plan_with::<true, SealOff, _>(&mut Evaluation::off(), arena, base, levels, layers, caps, detile_ok, &mut NativeAsk, write, recorder);
+        let plan = self.refill_plan_with::<true, SealOff, _>(&mut Evaluation::off(), arena, base, levels, layers, caps, detile_ok, &mut NativeAsk, write, recorder, None);
         self.adopt_image_refill_plan(plan)
     }
 
@@ -1444,7 +1490,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), caps: TransferCaps, detile_ok: &dyn Fn() -> bool,
         recorder: Option<&dyn Recorder>,
     ) -> Result<Option<Plan>, &'static str> {
-        let plan = self.refill_plan_with::<true, P, _>(evaluation, arena, base, levels, layers, caps, detile_ok, &mut NativeAsk, false, recorder);
+        let plan = self.refill_plan_with::<true, P, _>(evaluation, arena, base, levels, layers, caps, detile_ok, &mut NativeAsk, false, recorder, None);
         let plan = rdna::consume_decision!(P, evaluation, "draw.target.refill_plan.admission", plan);
         self.adopt_image_refill_plan(plan)
     }
@@ -1479,7 +1525,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // (no device work). The rules after a stop are the research pass's (`refill_research`): no effect on the result.
         let mut ask = ObservedAsk { evidence, offer: std::cell::OnceCell::new(), stop: None, pending: false };
         let result = self.refill_plan_with::<false, SealOff, _>(&mut Evaluation::off(), arena, base, levels, layers,
-            caps, &|| false, &mut ask, write, None);
+            caps, &|| false, &mut ask, write, None, None);
         let ObservedAsk { evidence, stop, pending, .. } = ask;
         if let Some((visit, part)) = shadow {
             visit.check(REFILL_PREFLIGHT, part, Outcome::Unresolved("target_refill_requires_recording"), Some(base));
@@ -1508,6 +1554,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     pub(super) fn observe_texture_refill(&self, arena: &dyn Arena, s: &TextureSpec, write: bool, evidence: &mut Evidence) {
         match self.refill_use_of_spec(s, write) {
+            TextureUse::Cells(_, _, _) if self.retirement.live_retire && s.dcc
+                && !self.refills.meta.is_empty() && self.refill_will_serve(s.t.base)
+                && storage_view_refusal(s, write).is_none() && self.held_dcc_clear(s).is_ok() => {}
             TextureUse::Cells(base, levels, layers) => self.observe_refill_view(arena, base, levels, layers, write, evidence),
             TextureUse::Plane(base) => {
                 if self.refills.refill.is_idle() {
@@ -1515,8 +1564,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
                 let result = self.depth_bindings.stencil_of.get(&base).and_then(|depth| self.active.surfaces.get(depth)).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)
                     .and_then(|e| e.check_stencil_read(arena, e.image, (0, 1), (0, 1)));
+                // The act copies a never-held plane's bytes in first (`serve_never_held_stencil`): the survey agrees (`serves_never_held_stencil`).
+                let served = result == Err(name::IMAGE_PLANE_BUFFER_WRITE)
+                    && self.depth_bindings.stencil_of.get(&base).is_some_and(|depth| self.serves_never_held_stencil(arena, *depth));
                 if let Err(name) = result {
-                    evidence.failure(name);
+                    if !served {
+                        evidence.failure(name);
+                    }
                 }
             }
         }
@@ -1567,7 +1621,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if after(RULE_STRIDE) && !stride {
                 research(evidence, name::IMAGE_MEMORY_WRITE_NOT_APPLIED, None);
             }
-            if after(RULE_DEPTH_FORMAT) && let Some(name) = take_depth_format(&mut off(), e.format, layout.elem_log2, caps) {
+            if after(RULE_DEPTH_FORMAT) && let Some(name) = take_depth_format(&mut off(), plan_format(e), layout.elem_log2, plan_caps(e, caps)).or_else(|| held_refusal(e)) {
                 research(evidence, name, None);
             }
             if after(RULE_COLOR_FORMAT) && !take_color_format(&mut off(), e.format, layout.elem_log2) {
@@ -1600,7 +1654,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// layer syncs (`NativeAsk`: the device; `ObservedAsk`: what run-all observed) and learns where the plan stopped.
     fn refill_plan_with<const SEAL: bool, P: rdna::seal::EvaluationPolicy, A: RefillAsk>(&self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
         arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), caps: TransferCaps,
-        detile_ok: &dyn Fn() -> bool, ask: &mut A, write: bool, recorder: Option<&dyn Recorder>) -> Result<Option<Plan>, &'static str> {
+        detile_ok: &dyn Fn() -> bool, ask: &mut A, write: bool, recorder: Option<&dyn Recorder>, composing: Option<&dcckeys::Compose>) -> Result<Option<Plan>, &'static str> {
         use crate::gpu::native_frame::issue::allwhy::what_if::wifimg as w;
         let Some((rec, e)) = with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, CELL_LEDGER_ROW, CELL_LEDGER_ROW.prerequisite,
             |evaluation| take_ledger(evaluation, self.refills.refill.stale.get(&base), self.active.surfaces.get(&base)),
@@ -1646,9 +1700,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // This is the write direction (the game's bytes into the image), which stays refused by name: bytes the game wrote over compressed memory
         // are of unknown provenance and the DCC encoding is not public. The read direction (the image's bytes to a buffer reader) is given as plain
         // bytes (`guestsync.rs`, `image_guest_bytes_compressed_as_plain`).
-        if !with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, CELL_COMPRESSION_ROW, CELL_COMPRESSION_ROW.prerequisite,
+        if composing.is_none() && !with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, CELL_COMPRESSION_ROW, CELL_COMPRESSION_ROW.prerequisite,
             |evaluation| take_guest_compression(evaluation, e, e.compressed() && (rec.alias_plain(&want) || self.meta_plain_of(base, e))),
             || take_guest_compression(&mut Evaluation::<SealOff>::off(), e, e.compressed() && (rec.alias_plain(&want) || self.meta_plain_of(base, e)))) {
+            self.probe_compressed(arena, base, e, rec, &want, write);
             ask.stopped(RULE_COMPRESSED, StopAt::Plan);
             return rdna::decide!(P, evaluation, "draw.target.refill_plan.compressed", Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
         }
@@ -1665,8 +1720,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return rdna::decide!(P, evaluation, "draw.target.refill_plan.slice_invalid", Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED));
         }
         let depth_check = with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, CELL_DEPTH_FORMAT_ROW, CELL_DEPTH_FORMAT_ROW.prerequisite,
-            |evaluation| take_depth_format(evaluation, e.format, layout.elem_log2, caps),
-            || take_depth_format(&mut Evaluation::<SealOff>::off(), e.format, layout.elem_log2, caps));
+            |evaluation| take_depth_format(evaluation, plan_format(e), layout.elem_log2, plan_caps(e, caps)),
+            || take_depth_format(&mut Evaluation::<SealOff>::off(), plan_format(e), layout.elem_log2, plan_caps(e, caps)));
+        // An image held in a format other than the guest's has no guest bytes to copy in as they are: the unorm guest held as a float or another unorm
+        // is converted in the staging (host bytes, or the word-map kernel on the device); a device without the kernel is the packing refusal a 24 bit guest
+        // has always had (`depth_formats::transfer_refusal`).
+        let depth_check = depth_check.or_else(|| held_refusal(e));
         if let Some(n) = depth_check {
             ask.stopped(RULE_DEPTH_FORMAT, StopAt::Plan);
             return rdna::decide!(P, evaluation, "draw.target.refill_plan.depth_range", Err(n));
@@ -1677,7 +1736,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             ask.stopped(RULE_COLOR_FORMAT, StopAt::Plan);
             return rdna::decide!(P, evaluation, "draw.target.refill_plan.format", Err(name::IMAGE_GUEST_FORMAT));
         }
-        let mut plan = Plan::default();
+        // Only an alias-only refill may narrow the ordinary write-back's writer list.
+        let alias_only_sync = !rec.alias.is_empty() && rec.alias_plain(&want);
+        let mut plan = Plan { alias_only_sync, ..Plan::default() };
+        let refill = guestsync::RefillSync { target: base, alias_only: alias_only_sync };
         let mut sync_layers: BTreeSet<u32> = BTreeSet::new();
         for (level, layer) in want {
             let layer_base = lo + u64::from(layer) * slice;
@@ -1735,21 +1797,31 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let r = GuestRange { base: lo + u64::from(layer) * slice, len: slice };
             let sync = if let Some(evidence) = ask.observed_sync() {
                 // Run-all: the guest sync observer records the layer's reasons (no device work); the plan stops at the first layer it refuses.
-                self.observe_guest_sync_with::<true>(arena, r, evidence).map_or(Ok(None), Err)
+                self.observe_guest_sync_with::<true>(arena, r, evidence, Some(refill)).map_or(Ok(None), Err)
             } else if SEAL && D::WHAT_IF && recorder.is_some() && e.levels == 1 {
                 let image = ImageVersion { incarnation: e.image.as_raw(), aspect: held_aspect(e).as_raw(), mip: 0, layer, home: Home::Resident };
                 w::with_image_writer(&self.contents.ledger.diagnostics, recorder, REFILL_SYNC_ROW, r,
                     ReadVersion::Ordered(Resource::Image(image)), |evaluation| match evaluation {
-                        Some(evaluation) => self.take_sync_requirement(evaluation, arena, r),
-                        None => self.take_sync_requirement(&mut Evaluation::<SealOff>::off(), arena, r),
+                        Some(evaluation) => self.take_sync_requirement(evaluation, arena, r, refill),
+                        None => self.take_sync_requirement(&mut Evaluation::<SealOff>::off(), arena, r, refill),
                     })
             } else {
-                self.take_sync_requirement(&mut Evaluation::<SealOff>::off(), arena, r)
+                self.take_sync_requirement(&mut Evaluation::<SealOff>::off(), arena, r, refill)
             };
             match sync {
                 Ok(Some(range)) => plan.sync.push(range),
                 Ok(None) => {}
                 Err(why) => {
+                    if why == name::IMAGE_TWO_HOMES && SEAL && composing.is_none() && !rec.alias.is_empty()
+                        && let Some(ordered) = self.plan_ordered_alias_refill(arena, base, &plan.cells, caps)
+                    {
+                        plan.sync.clear();
+                        plan.ordered_alias = Some(Box::new(ordered));
+                        break;
+                    }
+                    if why == name::IMAGE_TWO_HOMES && self.contents.ledger.home_trace_active() {
+                        self.probe_unordered_plan(base, e, rec, &plan, layer, lo, slice);
+                    }
                     ask.stopped(RULE_SYNC, StopAt::Layer(layer));
                     return rdna::decide!(P, evaluation, "draw.target.refill_plan.sync_refused", Err(why));
                 }
@@ -1760,12 +1832,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     #[inline(always)]
     fn decide_sync_requirement<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
-        arena: &dyn Arena, range: GuestRange,
+        arena: &dyn Arena, range: GuestRange, refill: guestsync::RefillSync,
     ) -> Result<Option<GuestRange>, &'static str> {
-        if let Some(why) = self.guest_sync_refusal_of(arena, range) {
+        if let Some(why) = self.guest_sync_refusal_for(arena, range, Some(refill)) {
             return rdna::decide!(P, evaluation, "image.refill.sync_requirement.refused", Err(why));
         }
-        if self.guest_sync_owed_of(arena, range) {
+        if self.guest_sync_owed_for(arena, range, Some(refill)) {
             rdna::decide!(P, evaluation, "image.refill.sync_requirement.owed", Ok(Some(range)))
         } else {
             rdna::decide!(P, evaluation, "image.refill.sync_requirement.current", Ok(None))
@@ -1774,16 +1846,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     #[inline(always)]
     fn take_sync_requirement<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
-        arena: &dyn Arena, range: GuestRange,
+        arena: &dyn Arena, range: GuestRange, refill: guestsync::RefillSync,
     ) -> Result<Option<GuestRange>, &'static str> {
-        let sync = self.decide_sync_requirement(evaluation, arena, range);
+        let sync = self.decide_sync_requirement(evaluation, arena, range, refill);
         rdna::consume_decision!(P, evaluation, "image.refill.sync_requirement.consume", sync)
     }
 
     /// Records a plan: the owed syncs, the detile dispatches of the cells the device holds (one list, one barrier pair), the CPU detile
     /// of the others, one layout use of the image and one buffer-to-image copy per source buffer. Nothing is recorded before every cell's
     /// source is known to be readable, so a refusal leaves no half-served image.
-    pub(super) fn refill_run(&mut self, io: &mut Io<'_>, base: u64, plan: Plan) -> Result<(), &'static str> {
+    pub(super) fn refill_run(&mut self, io: &mut Io<'_>, base: u64, mut plan: Plan) -> Result<(), &'static str> {
+        if let Some(work) = plan.ordered_alias.take() {
+            let bytes = self.record_ordered_alias_refill(io, *work)?;
+            return self.refill_served(io, base, plan, bytes);
+        }
         // The stencil planes whose bytes the cells are owed are written to the arena first (ALIAS-09a, `alias/stencil.rs`).
         if self.refills.refill.stale.get(&base).is_some_and(|r| !r.alias.is_empty()) {
             let spans: Vec<(u64, u64)> = self.active.surfaces.get(&base).map(|e| plan.cells.iter().filter_map(|c| e.cell_span(c.level, c.layer)).collect()).unwrap_or_default();
@@ -1791,7 +1867,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         for r in &plan.sync {
             self.refills.refill.sync_for = Some(base);
+            self.refills.refill.refill_sync = Some(guestsync::RefillSync { target: base, alias_only: plan.alias_only_sync });
             let synced = self.sync_to_arena_of(io, *r);
+            self.refills.refill.refill_sync = None;
             self.refills.refill.sync_for = None;
             self.observe_image_result(ImageStage::RefillSync, &synced, || None);
             synced?;
@@ -1805,9 +1883,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // The sources, as the arena stands now (a sync may have made a cell device-written).
         let mut device: Vec<DeviceLayer> = Vec::new();
         let (mut staging, mut cpu_regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
+        let conv;
         let (image, aspect, copy_aspect) = {
             let Some(e) = self.active.surfaces.get(&base) else { return Ok(()) };
             let Ok(layout) = &e.layout else { return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED) };
+            conv = e.depth_layout.map_or(DepthConv::Exact, |d| d.conv);
             let Some((lo, _)) = e.range else { return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED) };
             let copy_aspect = if e.aspect.contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { e.aspect };
             for c in &plan.cells {
@@ -1816,6 +1896,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 let region = || ImageRegion { base, image: e.image, aspect: copy_aspect.as_raw(), levels: (c.level, 1),
                     layers: (c.layer, 1), rect: None, samples: None };
                 if io.arena.gpu_written(abs) {
+                    if let Some(why) = depth_formats::transfer_refusal(conv, true) {
+                        return Err(why);
+                    }
                     if !super::gpudetile::available() {
                         self.contents.ledger.diagnostics.record(|out| out.image_finding(ImageStage::RefillDetile, Some(region()), ImageResult::Failed(name::IMAGE_GPU_DETILE_UNAVAILABLE)));
                         return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
@@ -1844,14 +1927,33 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             (e.image, e.aspect, copy_aspect)
         };
+        let bytes = self.refill_record(io, base, image, aspect, copy_aspect, conv, device, staging, cpu_regions)?;
+        self.refill_served(io, base, plan, bytes)
+    }
+
+    /// The recording half of a refill, shared by the cell refill (`refill_run`) and the stencil plane's (`heldstencil.rs`): the device detile
+    /// dispatches of the layers the device holds (one list, one barrier pair), the host staging of the others, one layout use of the image and
+    /// one buffer-to-image copy per source buffer, every copy of the aspect `copy_aspect`. Returns the staged bytes. Nothing but the recording
+    /// is done here (the caller marks what was served).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn refill_record(&mut self, io: &mut Io<'_>, base: u64, image: vk::Image, aspect: vk::ImageAspectFlags, copy_aspect: vk::ImageAspectFlags,
+        conv: DepthConv, mut device: Vec<DeviceLayer>, mut staging: Vec<u8>, mut cpu_regions: Vec<Region>,
+    ) -> Result<u64, &'static str> {
+        // The copies into a depth or stencil plane are graphics-only work (VUID-vkCmdCopyBufferToImage-commandBuffer-07739): the offer before anything is recorded,
+        // the side batch right before the image is used.
+        let graphics_only = depthcopy::is_plane(copy_aspect);
+        if graphics_only {
+            depthcopy::gate(&*io.rec)?;
+        }
         let c = self.device();
         let (mut device_stage, mut bytes) = (None, 0u64);
         if !device.is_empty() {
             let mut at = 0u64;
             for l in &mut device {
                 for (r, w) in &mut l.mips {
+                    // (A held 16-bit depth has its held texels first, then the detiled guest texels: `depth_formats::guest_offset`.)
                     r.buffer_offset = at;
-                    at += super::gpudetile::slot_bytes(w[7]);
+                    at += depth_formats::extra_bytes(conv, r) + super::gpudetile::slot_bytes(w[7]);
                 }
             }
             // A buffer of the staging list (`images/stagingpool.rs`): the detile kernel's output and the copy's source, given back when the batch is done.
@@ -1869,11 +1971,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 io.rec.buffer_use(l.src, Use::Read);
                 let src = c.buffer_address(l.src.buffer).wrapping_add(l.src.offset).wrapping_sub(l.lo);
                 for (r, w) in &l.mips {
-                    jobs.push(super::gpudetile::Job { src, dst: addr + r.buffer_offset, words: *w });
+                    jobs.push(super::gpudetile::Job { src, dst: addr + depth_formats::guest_offset(conv, r), words: *w });
                     regions.push(*r);
                 }
             }
-            let recorded = super::gpudetile::record(io.rec.cmd(), &jobs);
+            let recorded = super::gpudetile::record(io.rec.cmd(), &jobs)
+                .and_then(|()| super::super::gpuword::record(io.rec.cmd(), &depth_formats::word_jobs(conv, depth_formats::Way::ToHeld, addr, &regions)));
             self.observe_image_result(ImageStage::RefillDetile, &recorded, || None);
             recorded?;
             self.contents.ledger.diagnostics.record(|out| {
@@ -1884,6 +1987,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let mut host_stage = None;
         if !cpu_regions.is_empty() {
+            // The guest's 24-bit words of a held depth become the held floats (covdbz4); other images are not touched.
+            if !depth_formats::convert_regions(conv, depth_formats::Way::ToHeld, &mut staging, &mut cpu_regions) {
+                return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED);
+            }
             let staged = c.host_buffer(staging.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
                 crate::warn!("native images: refill staging {} bytes: {e}", staging.len());
                 name::IMAGE_UPLOAD
@@ -1895,26 +2002,38 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             bytes += staging.len() as u64;
             host_stage = Some((buffer, cpu_regions));
         }
-        // The image is written by the copies below: one use, after the kernel's barrier (`super::gpudetile::record`).
-        io.rec.image_use(image, aspect, Use::TransferDst);
-        let cmd = io.rec.cmd();
-        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
-            self.contents.ledger.diagnostics.record(|out| out.image_finding(ImageStage::RefillRecord, None, ImageResult::Failed(why)));
-            return Err(why);
+        // Both normal and stencil callers close any graphics side batch before marking the refill served.
+        let record_copy = |io: &mut Io<'_>| {
+            // The image is written by the copies below: one use, after the kernel's barrier (`super::gpudetile::record`).
+            if graphics_only {
+                depthcopy::open(&mut *io.rec)?;
+            }
+            io.rec.image_use(image, aspect, Use::TransferDst);
+            let cmd = io.rec.cmd();
+            if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
+                self.contents.ledger.diagnostics.record(|out| out.image_finding(ImageStage::RefillRecord, None, ImageResult::Failed(why)));
+                return Err(why);
+            }
+            for (buffer, regions) in device_stage.into_iter().chain(host_stage) {
+                let copies: Vec<vk::BufferImageCopy> = regions
+                    .iter()
+                    .map(|r| {
+                        vk::BufferImageCopy::default()
+                            .buffer_offset(r.buffer_offset)
+                            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: copy_aspect, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
+                            .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
+                    })
+                    .collect();
+                unsafe { c.device.cmd_copy_buffer_to_image(cmd, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+            }
+            Ok(())
+        };
+        if graphics_only {
+            depthcopy::scoped(io, record_copy)?;
+        } else {
+            record_copy(io)?;
         }
-        for (buffer, regions) in device_stage.into_iter().chain(host_stage) {
-            let copies: Vec<vk::BufferImageCopy> = regions
-                .iter()
-                .map(|r| {
-                    vk::BufferImageCopy::default()
-                        .buffer_offset(r.buffer_offset)
-                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: copy_aspect, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
-                        .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
-                })
-                .collect();
-            unsafe { c.device.cmd_copy_buffer_to_image(cmd, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
-        }
-        self.refill_served(io, base, plan, bytes)
+        Ok(bytes)
     }
 
     /// What follows a served plan, shared by every route (the copies, the multisample store): the cells are initialised and their producer is
@@ -2005,6 +2124,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         served
     }
 
+    // A read-only texture made from the arena has no competing image writer. Match the
+    // actual held cell and its metadata before allowing raw data into the compose. No
+    // target, alias handoff, saved image, stale writer or previously refused cell qualifies.
+    pub(super) fn held_single(&self, arena: &dyn Arena, s: &TextureSpec) -> Option<Box<dcckeys::Compose>> {
+        let base = s.t.base;
+        let e = self.active.surfaces.get(&base)?;
+        let rec = self.refills.refill.stale.get(&base)?;
+        let (lo, size) = texture_dcc_meta(s).ok()?;
+        if e.made != Made::Texture || !e.compressed() || e.aspect != vk::ImageAspectFlags::COLOR
+            || family_of(e) != family_of_spec(s) || e.layers != 1 || e.saved_gpu || e.native_made
+            || e.stale || e.incomplete || e.any_created_holes() || self.contents.ledger.is_recorded(base)
+            || self.contents.ledger.refused.contains(&(base, 0, 0)) || rec.all || !rec.cells.contains(&(0, 0))
+            || !rec.alias.is_empty() || !rec.alias_only.is_empty() || !rec.never.is_empty()
+            || self.meta_span(base, e) != Some((lo, lo.checked_add(size)?))
+            || e.range != Some((base, s.layout.as_ref().ok()?.slice_size)) {
+            return None;
+        }
+        self.pending_single(arena, s)
+    }
+
     fn refill_for_texture_view(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<&TextureSpec>) -> Result<(), &'static str> {
         let requested = checked.map(|s| self.refill_use_of_spec(s, write)).or_else(|| self.refill_texture_view(tsharp, write, uses));
         match requested {
@@ -2017,14 +2156,69 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         return Ok(());
                     }
                 }
-                self.refill_view_for_use(io, base, levels, layers, write)
+                if self.retirement.live_retire && tsharp[6] & DCC_ENABLE != 0
+                    && !self.refills.meta.is_empty() && self.refill_current(base) {
+                    self.refresh_carried_meta();
+                    let decoded;
+                    let s = match checked {
+                        Some(s) => s,
+                        None => {
+                            let uses = if write { ImageUses { store: true, ..uses } } else { uses };
+                            decoded = texture_spec_view(tsharp, self.texture_decode.lax_unread, uses, write)?;
+                            &decoded
+                        }
+                    };
+                    // A storage view can leave texels untouched. An exact current clear
+                    // supplies those texels too. The bind records it before discharging debt.
+                    let clear = storage_view_refusal(s, write).map_or_else(|| self.held_dcc_clear(s), Err);
+                    if self.refills.meta_writes.probing_dcc() {
+                        self.probe_held_clear(base, Some(s), clear);
+                    }
+                    if clear.is_ok() {
+                        return Ok(());
+                    }
+                    if !write && let Some(c) = self.held_single(io.arena, s) {
+                        let caps = self.transfer_caps();
+                        let Some(plan) = self.refill_plan_with::<true, SealOff, _>(&mut Evaluation::off(), io.arena,
+                            base, levels, layers, caps, &super::gpudetile::available, &mut NativeAsk, false, Some(&*io.rec), Some(&c))?
+                            else { return Ok(()) };
+                        // Never write a competing image back into the block origins.
+                        if !plan.sync.is_empty() { return Err(name::IMAGE_GUEST_BYTES_COMPRESSED); }
+                        let scratches = self.dcc_compose_prepare(s, &c)?;
+                        if let Err(why) = self.refill_run(io, base, plan) {
+                            self.dcc_compose_abandon(scratches);
+                            return Err(why);
+                        }
+                        return self.texture_dcc_compose_apply(io, base, &dcckeys::KeysMade::Compose(c), Some(scratches));
+                    }
+                }
+                // A raw depth read does not consult HTILE. Keep the mark for later compressed views.
+                if !write && tsharp[6] & DCC_ENABLE == 0
+                    && self.refills.refill.stale.contains_key(&base)
+                    && self.active.surfaces.get(&base).is_some_and(|e| e.aspect.contains(vk::ImageAspectFlags::DEPTH))
+                    && self.refill_view_owed(base, levels, layers) && self.raw_depth_meta_only(base, levels, layers) {
+                    return Ok(());
+                }
+                let served = self.refill_view_for_use(io, base, levels, layers, write);
+                if served == Err(name::IMAGE_TWO_HOMES) && self.contents.ledger.home_trace_active() {
+                    self.probe_unordered_texture(base, tsharp, write, uses);
+                }
+                if served == Err(name::IMAGE_GUEST_BYTES_COMPRESSED) && !write
+                    && tsharp[6] & DCC_ENABLE == 0 && self.refills.meta_writes.probing_dcc() {
+                    self.probe_held_clear(base, None, Err("reader_dcc_disabled"));
+                }
+                served
             }
             Some(TextureUse::Plane(base)) => {
-                if let Some(depth) = self.depth_bindings.stencil_of.get(&base).copied() {
-                    self.stencil_refill(io, depth)?;
+                let depth = *self.depth_bindings.stencil_of.get(&base).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?;
+                self.stencil_refill(io, depth)?;
+                let check = |me: &Self, arena: &dyn Arena| me.active.surfaces.get(&depth).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)
+                    .and_then(|e| e.check_stencil_read(arena, e.image, (0, 1), (0, 1)));
+                // A buffer write over a stencil plane that nothing ever wrote is the arena's to give: copied into the aspect first (`heldstencil.rs`).
+                if check(self, io.arena) == Err(name::IMAGE_PLANE_BUFFER_WRITE) {
+                    self.serve_never_held_stencil(io, depth)?;
                 }
-                let e = self.depth_bindings.stencil_of.get(&base).and_then(|d| self.active.surfaces.get(d)).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?;
-                e.check_stencil_read(io.arena, e.image, (0, 1), (0, 1))?;
+                check(self, io.arena)?;
                 self.refills.refill.stencil.remove(&base);
                 Ok(())
             }
@@ -2119,7 +2313,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// compressed image only where its metadata says plain (`decide_guest_compression`). Cost: one record lookup.
     pub(super) fn refill_mark_cells(&mut self, base: u64, cells: &BTreeSet<(u32, u32)>) {
         let Some(e) = self.active.surfaces.get(&base) else { return };
-        let (image, grown) = (e.image.as_raw(), self.contents.grown);
+        let (image, grown, volume) = (e.image.as_raw(), self.contents.grown, e.volume);
         let rec = self.refills.refill.stale.entry(base).or_insert_with(|| Record::new(image, grown));
         if rec.image != image {
             *rec = Record::new(image, grown);
@@ -2130,7 +2324,40 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !rec.all {
             rec.cells.extend(cells.iter().copied());
         }
+        // The arena holds every byte of these cells newest now: the frame and the layer's write stamp pin that until the image is written again.
+        // (A volume's layers share one stamp, `Ledger::latest`: not pinned, its sync keeps the stamp rules.)
+        if !volume {
+            let (frame, latest) = (self.contents.frame_no, &self.contents.ledger.latest_layer);
+            for &(l, y) in cells {
+                rec.arena_whole.insert((l, y), (frame, latest.get(&(base, y)).copied().unwrap_or(0)));
+            }
+        }
         self.refills.refill.epoch += 1;
+    }
+
+    /// Whether the arena holds the newest bytes of every byte of layer `layer` of the image `e` at `base` by the debt `refill_mark_cells` made
+    /// (`Record::arena_whole`): every level's cell of the layer is still owed, pinned in this frame at the layer's current write stamp, and no
+    /// writer of it since was refused, dropped, left a store pending or fetched a level for writing without recording any row of it (a skipped
+    /// writer's bytes are in neither copy: the layer keeps its own refusal). The image's copy is then older at every byte, and the layer sync
+    /// must not write it back over the arena (pm11si first q48#92: the restored D32 array's layers 0 and 1 hold older bytes than the held
+    /// image's write-back and the array's own tail write-back gave the arena). Cost: one record lookup and a few set tests a level.
+    pub(super) fn arena_holds_layer(&self, base: u64, e: &Entry, layer: u32) -> bool {
+        let Some(rec) = self.alias_record(base) else { return false };
+        let ledger = &self.contents.ledger;
+        if rec.arena_whole.is_empty() || e.volume || e.levels == 0 || layer >= e.layers.max(1)
+            || self.active.surfaces.get(&base).is_none_or(|held| held.image != e.image)
+            || !e.pending.is_empty() || !e.deferred.is_empty()
+            || e.bound_writer == Some((self.contents.frame_no, ledger.cmd))
+        {
+            return false;
+        }
+        let now = (self.contents.frame_no, ledger.latest_layer.get(&(base, layer)).copied().unwrap_or(0));
+        (0..e.levels).all(|l| {
+            let key = (base, l, layer);
+            let unrun = ledger.attempted.contains(&(base, l)) && ledger.recorded.range((base, l, 0)..=(base, l, u32::MAX)).next().is_none();
+            rec.cells.contains(&(l, layer)) && rec.arena_whole.get(&(l, layer)) == Some(&now)
+                && !unrun && !ledger.refused.contains(&key) && !ledger.dropped.contains(&key) && !ledger.pending_color_store(key)
+        })
     }
 
     /// The surface at `writer` wrote `spans` (cell by cell, whole cells) over the partner at `b`, whose `cells` meet them: those cells are
@@ -2211,9 +2438,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             // A parked image over those bytes cannot come back by `Restore`: its record was made of a writer that is gone.
             None => {
-                if let Some(list) = self.contents.parked.get_mut(&base) {
+                use ash::vk::Handle as _;
+                let ledger::Contents { parked, parked_shadow, .. } = &mut self.contents;
+                if let Some(list) = parked.get_mut(&base) {
                     for p in list.iter_mut() {
                         p.shadowed = true;
+                        ledger::note_shadow(parked_shadow, (base, p.e.image.as_raw()), spans);
                     }
                 }
             }

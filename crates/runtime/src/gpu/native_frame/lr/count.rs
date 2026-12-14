@@ -1,5 +1,6 @@
 //! Piece rcount: live census counts by name and by verdict for the live replay.
 //!
+//! Completed-command observations have their own counts.
 //! One process-wide count, by name, of every live hole (the consumers' holes, the refusal rings' holes, the reader's stops) and of every
 //! draw and dispatch verdict, so a run of the live engine can print the two census lines the saved-frame replay prints
 //! (`replay_cli`: `draws ran clean .., ran tainted .., refused ..; dispatches ...` and `issue::IssueRun::summary`: `native issue: N holes
@@ -19,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The counts of one process: holes by name, and the verdicts of the draws and the dispatches.
 pub struct Counts {
     by_name: Mutex<BTreeMap<&'static str, u64>>,
+    observations: Mutex<BTreeMap<&'static str, u64>>,
     draws_clean: AtomicU64,
     draws_refused: AtomicU64,
     disp_clean: AtomicU64,
@@ -37,7 +39,14 @@ pub struct Snapshot {
 
 impl Counts {
     pub const fn new() -> Counts {
-        Counts { by_name: Mutex::new(BTreeMap::new()), draws_clean: AtomicU64::new(0), draws_refused: AtomicU64::new(0), disp_clean: AtomicU64::new(0), disp_refused: AtomicU64::new(0) }
+        Counts {
+            by_name: Mutex::new(BTreeMap::new()),
+            observations: Mutex::new(BTreeMap::new()),
+            draws_clean: AtomicU64::new(0),
+            draws_refused: AtomicU64::new(0),
+            disp_clean: AtomicU64::new(0),
+            disp_refused: AtomicU64::new(0),
+        }
     }
 
     /// `n` holes of `name` (every name is counted, whatever the log's line cap says).
@@ -131,6 +140,29 @@ pub fn note_hole(name: &'static str) {
 
 pub fn note_holes(name: &'static str, n: u64) {
     global().note_holes(name, n);
+}
+
+pub fn note_observation(name: &'static str) {
+    let mut observations = global().observations.lock();
+    let count = observations.entry(name).or_insert(0);
+    *count = count.saturating_add(1);
+}
+
+/// Cumulative observations by name. Device loss reporting must never wait on this statistics lock.
+pub fn observation_rows(phase: &str, nonblocking: bool) -> Vec<String> {
+    let observations = &global().observations;
+    let counts = if nonblocking {
+        let Some(counts) = observations.try_lock() else {
+            return vec![format!("NFRAME LIVE OBSERVATIONS phase={phase} state=unavailable reason=counts_busy")];
+        };
+        counts
+    } else {
+        observations.lock()
+    };
+    counts
+        .iter()
+        .map(|(name, count)| format!("NFRAME LIVE OBSERVATION phase={phase} name={name} count={count}"))
+        .collect()
 }
 
 pub fn note_draw(ok: bool) {

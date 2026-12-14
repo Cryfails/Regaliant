@@ -16,6 +16,7 @@ pub mod arena;
 pub mod barrier;
 pub mod gputime;
 pub mod report;
+mod replay_instance_counter;
 pub mod sched;
 #[cfg(test)]
 mod sched_tests;
@@ -25,7 +26,7 @@ pub mod taint;
 use super::prtpics::policy::{Off as PicturesOff, Policy as PicturePolicy};
 use super::compute::{At, ComputeId, ComputeStore, CsProgram, DispatchPacket, NoComputeStore, Verdict};
 use super::file_host::{Display, FileHost, HOLE_REGS_NOT_SAVED};
-use super::offscreen::{self, DisplayLayout};
+use super::offscreen::{self, DisplayLayout, rgb10_probe::Readback as Rgb10Readback};
 use super::reader::CommandCtx;
 use super::regs::Regs;
 use super::trace;
@@ -144,6 +145,7 @@ pub struct IssueRun {
     pub(super) pixel_census: String,
     /// `native-<i>.png` (None: the save names no display for the frame).
     pub native_png: Option<Vec<u8>>,
+    pub(super) rgb10_readback: Option<Rgb10Readback>,
     /// `holes-<i>.png`.
     pub holes_png: Option<Vec<u8>>,
     /// One line for the replay's text.
@@ -172,7 +174,9 @@ pub fn hole_counts(holes: &[Hole]) -> BTreeMap<&str, usize> {
 
 /// The final copy: the display buffer's surface from the image store, read back and converted by the display format
 /// word; else, or when the transfer is not proven, the hole pattern (read back the same way) and the named hole.
-fn final_copy<D: ReplayDiagnostics, P: PicturePolicy>(w: &mut World<D, P>, d: Display) -> Result<(Vec<u8>, bool), String> {
+fn final_copy<D: ReplayDiagnostics, P: PicturePolicy>(
+    w: &mut World<D, P>, d: Display, compare_rgb10: bool,
+) -> Result<(Vec<u8>, bool, Option<Rgb10Readback>), String> {
     let all = Area { surface: d.address, x: 0, y: 0, w: d.width, h: d.height };
     let named = |w: &mut World<D, P>, name: &str| {
         let mut h = Hole::new(name, d.address);
@@ -189,7 +193,9 @@ fn final_copy<D: ReplayDiagnostics, P: PicturePolicy>(w: &mut World<D, P>, d: Di
             offscreen::count_notes(notes);
             let bytes = dec.layout.bytes_per_pixel() * d.width as u64 * d.height as u64;
             let raw = w.rec.read_image(s.image, s.aspect, s.extent, bytes).map_err(|e| format!("display read back: {e}"))?;
-            return Ok((offscreen::display_rgba8_with(dec.layout, &raw, d.width, d.height, dec.encode_srgb, dec.swap_rb), true));
+            let rgba = offscreen::display_rgba8_with(dec.layout, &raw, d.width, d.height, dec.encode_srgb, dec.swap_rb);
+            let rgb10 = if compare_rgb10 { Rgb10Readback::from_display(d, dec, raw) } else { None };
+            return Ok((rgba, true, rgb10));
         }
         // A surface written, but its size is not the display's (the hole `display_transfer`), or the word cannot be shown for it (the hole
         // `display_transfer:<field>`: an image format with no layout, an HDR word).
@@ -203,7 +209,7 @@ fn final_copy<D: ReplayDiagnostics, P: PicturePolicy>(w: &mut World<D, P>, d: Di
     }
     let layout = DisplayLayout::A2B10G10R10;
     let raw = offscreen::pattern_picture(&mut w.rec, d.width, d.height, layout)?;
-    Ok((offscreen::display_rgba8(layout, &raw, d.width, d.height), false))
+    Ok((offscreen::display_rgba8(layout, &raw, d.width, d.height), false, None))
 }
 
 /// Issues frame `frame` of the save on the device: the arena, the walk over every queue, the final copy. The holes
@@ -247,6 +253,7 @@ pub struct Session<D: ReplayDiagnostics = NoDiag, const RUN_ALL: bool = false, P
     dump: Option<super::dump::DumpPlan>,
     /// `--compare-gimg` (the replay's test side): the saved images compared after each frame's final submit.
     compare: Option<super::gimgcmp::ComparePlan>,
+    compare_rgb10: bool,
     prt_pictures: P::Output,
     /// The shader objects of the saved frame, for the dispatch and the draw lanes alike (one for the whole replay; each
     /// frame starts it on its own blocks).
@@ -280,7 +287,7 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         } else {
             VkRecorder::<P, D::WriterFence>::with_writer_fences(arena.buffers(), arena.written.clone())
         }?;
-        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), prev_writers: None, allwhy: D::Totals::default(), report_spill: None, device_seal: Default::default(), dump: None, compare: None, prt_pictures, registry, sparse_replay: None })
+        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), prev_writers: None, allwhy: D::Totals::default(), report_spill: None, device_seal: Default::default(), dump: None, compare: None, compare_rgb10: false, prt_pictures, registry, sparse_replay: None })
     }
 
     pub(super) fn attach_sparse_replay(&mut self, host: &FileHost) {
@@ -307,6 +314,10 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         self.compare = Some(plan);
     }
 
+    pub(super) fn enable_rgb10_compare(&mut self) {
+        self.compare_rgb10 = !RUN_ALL;
+    }
+
     /// `--gpu-time` (the replay's test side): every submission of the frame is stamped (`gputime.rs`). Set before the first frame.
     pub fn set_gpu_time(&mut self) -> Result<(), String> {
         self.parts.as_mut().ok_or("session: an earlier frame failed")?.rec.enable_gpu_time()
@@ -316,9 +327,14 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         self.device_seal = batch;
     }
 
-    /// The guest ranges the last frame's recorded work wrote (the device bytes there are not the save's).
+    // Never omit the first frame's origins in a session where a later frame might use them.
+    fn omit_all_reasons(&self) -> bool {
+        RUN_ALL && !<D::WhatIf as allwhy::what_if::Policy>::ENABLED && self.frames.len() == 1
+            && self.dump.as_ref().is_some_and(|plan| plan.no_all_reasons && !plan.what.is_empty())
+    }
+
     pub(crate) fn all_reasons(&self) -> Option<String> {
-        D::text(&self.allwhy)
+        if self.omit_all_reasons() { None } else { D::text(&self.allwhy) }
     }
 
     /// The file the next frame's what-if report text is written to as it is produced (chunks of one MiB, in order),
@@ -338,11 +354,27 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         }
         let first = self.done == 0;
         let Parts { mut consumers, mut rec, mut arena } = self.parts.take().ok_or("session: an earlier frame failed")?;
+        let mut trace_indirect = false;
+        if first && !RUN_ALL && !D::ENABLED && <D::Census as Census>::ENABLED
+            && let Ok(windows) = std::env::var("RPERF_REPLAY_INDIRECT_GFX")
+        {
+            if self.frames.len() == 1 && consumers.draw.select_indirect_trace(&windows) {
+                trace_indirect = true;
+            } else {
+                println!("INDIRECT_GFX unsupported=need_single_frame_and_sorted_inclusive_gfx_windows");
+            }
+        }
         let submits_before = rec.submits;
         let t0 = std::time::Instant::now();
         let save = host.save().clone();
         let records = save.records(frame)?;
         let seeds = save.regs(frame)?;
+        let instance_counter = replay_instance_counter::Probe::request(
+            first && self.frames.len() == 1 && !RUN_ALL && !D::ENABLED && <D::Census as Census>::ENABLED,
+            frame,
+            save.meta.flip.get(frame).copied(),
+            &records,
+        );
         let mut diagnostics = D::start(&self.allwhy, frame);
         if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
             use std::sync::atomic::{AtomicU64, Ordering};
@@ -397,6 +429,7 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         }
         let mut world = World::<D, P>::with_diagnostics(arena, rec, consumers, diagnostics, pictures);
         world.unrun.run_all = RUN_ALL;
+        world.instance_counter = instance_counter;
         let capture = if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
             D::what_if(&mut world.allwhy).native_seal_capture.expect("compute replay capture")
         } else {
@@ -430,6 +463,7 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         let display = save.meta.display[frame];
         let mut picture = None;
         let mut display_written = false;
+        let mut rgb10_readback = None;
         {
             let mut w = sh.world();
             w.flush_pending();
@@ -439,21 +473,42 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
                 D::what_if(&mut w.allwhy).shader_probe.record_copies(|| seam::Recorder::cmd(&mut w.rec));
             }
             if let Some(d) = display {
-                let copied = final_copy(&mut w, d);
+                let copied = final_copy(&mut w, d, self.compare_rgb10);
                 w.cp_readback_fence(copied.as_ref().map(|_| ()).map_err(|_| "cp_display_readback_fence_unobserved"));
-                let (rgba, real) = copied?;
+                if copied.is_err() && let Some(probe) = &w.instance_counter {
+                    probe.frame_gap(frame, "display_readback_failed");
+                }
+                let (rgba, real, rgb10) = copied?;
                 picture = Some(rgba);
                 display_written = real;
+                rgb10_readback = rgb10;
             }
             w.finish_dispatches();
+            // Rendering is closed. Copy the immutable resolver ranges into this
+            // final command buffer, without inserting a submission or wait.
+            let indirect = if trace_indirect {
+                w.with_ctx(|cx, draw, _| draw.copy_indirect_trace(cx.io.rec))
+            } else { None };
             // Everything recorded is on the card before the arena goes.
-            w.submit_wait().map_err(|e| format!("final submit: {e}"))?;
+            let completed = w.submit_wait();
+            if completed.is_err() && let Some(probe) = &w.instance_counter {
+                probe.frame_gap(frame, "final_fence_failed");
+            }
+            completed.map_err(|e| format!("final submit: {e}"))?;
+            if let Some(pending) = indirect {
+                // The successful final wait above covers the transfer and host barrier.
+                unsafe { pending.after_fence(frame) };
+            }
             if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
                 let planes = w.images.picture_what_if_visits().map(|v| std::mem::take(&mut v.replay_planes)).unwrap_or_default();
                 let lane = self.sparse_replay.as_ref().map(|sparse| &*sparse.lane);
                 super::images::sparse::feed::observe_saved_map_changes(host, frame, &planes, lane, D::what_if(&mut w.allwhy));
             }
+            let gpu_holes_start = w.holes.holes().len();
             w.holes_after_fence();
+            if let Some(probe) = &w.instance_counter {
+                probe.after_fence(&w.holes.holes()[gpu_holes_start..]);
+            }
             if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
                 use allwhy::writer_log::WriterFence as _;
                 // Every write of the frame has completed (the final submit waited): hold its view for the next frame start.
@@ -521,7 +576,14 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
             .map(|path| crate::seal_audit::spill::Spill::create(path).map_err(|error| format!("report_spill_failed={error}")));
         let spill_error = spill.as_ref().and_then(|spill| spill.as_ref().err().cloned());
         let spill_in_use = spill.as_ref().is_some_and(|spill| spill.is_ok());
-        let mut allreasons_txt = D::finish_spilled(collected, &mut self.allwhy, spill.as_mut().and_then(|spill| spill.as_mut().ok()));
+        // Keep the collector, final fence, image histories and census identical through this point.
+        let mut allreasons_txt = if self.omit_all_reasons() {
+            drop(collected);
+            println!("frame {frame}: diagnostic replay, allreasons and allwhy omitted, no acceptance verdict");
+            None
+        } else {
+            D::finish_spilled(collected, &mut self.allwhy, spill.as_mut().and_then(|spill| spill.as_mut().ok()))
+        };
         // A spool that could not be made or written is a named line in the report, never a silent loss.
         let spill_error = spill_error.or_else(|| match spill.take() {
             Some(Ok(spill)) => spill.finish().err(),
@@ -614,7 +676,7 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         let summary = format!("native issue: {} holes ({}), {} draws and {} dispatches", holes.len(), named.join(", "), draws.total(), dispatches.total());
         // The display pixels that depend on tainted or refused work: a buffer no recorded command wrote is all of them.
         let taint_map = display.map(|d| if display_written { unrun.taint.map(d.address, d.width, d.height) } else { vec![1u8; d.width as usize * d.height as usize] });
-        Ok(IssueRun { holes, holes_txt: txt, allreasons_txt, allreasons_spill, census_holes, census_only, cover_census, pixel_census, native_png, holes_png, summary, draws, dispatches, taint_map, display_written, dumped, gpu_time })
+        Ok(IssueRun { holes, holes_txt: txt, allreasons_txt, allreasons_spill, census_holes, census_only, cover_census, pixel_census, native_png, rgb10_readback, holes_png, summary, draws, dispatches, taint_map, display_written, dumped, gpu_time })
     }
 }
 

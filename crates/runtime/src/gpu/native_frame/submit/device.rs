@@ -8,6 +8,7 @@
 //! family's queue when the device has one, else to the main VkQueue. Several game queues share a VkQueue; their
 //! timelines stay separate. A VkQueue's lock is taken only around vkQueueSubmit2.
 
+use super::copy_deps::{CopyDependencyHistory, Event as DepEvent, QueueId};
 use super::family::{self, FALLBACK_NAME, SIDE_ON_MAIN_NAME, SideQueue};
 use super::binds::{BindBatch, ChunkRef};
 use crate::gpu::native_frame::hostlife::vk_lost;
@@ -16,6 +17,7 @@ use crate::gpu::vk::{Ctx, try_ctx};
 use ash::vk::{self, Handle};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -64,15 +66,22 @@ pub struct VkBackend {
     /// `VkPhysicalDeviceTimelineSemaphoreProperties::maxTimelineSemaphoreValueDifference`, read once here: every bind batch's values are checked against
     /// it (`bindcheck::check_timeline`).
     max_timeline_diff: u64,
+    copy_dependencies: Option<Arc<CopyDependencyHistory>>,
 }
 
 fn map(e: vk::Result, what: &'static str) -> BackendError {
-    if e == vk::Result::ERROR_DEVICE_LOST {
-        BackendError::DeviceLost
-    } else {
+    if e != vk::Result::ERROR_DEVICE_LOST {
         crate::error!("native_frame submit: {what}: {e}");
-        BackendError::Failed(what)
     }
+    BackendError::Vulkan { api: what, result: e, item: None }
+}
+
+fn map_end(e: vk::Result, value: u64) -> BackendError {
+    const API: &str = "vkEndCommandBuffer";
+    if e != vk::Result::ERROR_DEVICE_LOST {
+        crate::error!("native_frame submit: {API}: {e}");
+    }
+    BackendError::Vulkan { api: API, result: e, item: Some(value) }
 }
 
 impl VkBackend {
@@ -121,7 +130,15 @@ impl VkBackend {
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut tl);
         unsafe { ctx.instance.get_physical_device_properties2(ctx.pdev, &mut p2) };
         let max_timeline_diff = tl.max_timeline_semaphore_value_difference;
-        Ok(VkBackend { ctx, sems, pools, side_sems, side_pools, side_queue, bind_sem, chunks: Mutex::new(HashMap::new()), max_timeline_diff })
+        let copy_dependencies = CopyDependencyHistory::from_env(|| {
+            let main = ctx.queue.lock().as_raw();
+            let compute = ctx.compute.as_ref().map(|c| c.queue.lock().as_raw());
+            std::array::from_fn(|slot| QueueId {
+                family: Some(Self::family(ctx, slot)),
+                handle: if Self::on_compute(ctx, slot) { compute.expect("compute queue") } else { main },
+            })
+        });
+        Ok(VkBackend { ctx, sems, pools, side_sems, side_pools, side_queue, bind_sem, chunks: Mutex::new(HashMap::new()), max_timeline_diff, copy_dependencies })
     }
 
     fn on_compute(ctx: &Ctx, slot: usize) -> bool {
@@ -134,6 +151,10 @@ impl VkBackend {
 }
 
 impl Backend for VkBackend {
+    fn copy_dependency_history(&self) -> Option<Arc<CopyDependencyHistory>> {
+        self.copy_dependencies.clone()
+    }
+
     fn reset_pool(&self, slot: usize, pool: usize) -> Result<(), BackendError> {
         let mut p = self.pools[slot][pool].lock();
         unsafe { self.ctx.device.reset_command_pool(p.pool, vk::CommandPoolResetFlags::empty()) }.map_err(|e| map(e, "vkResetCommandPool"))?;
@@ -179,7 +200,7 @@ impl Backend for VkBackend {
                         let info = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
                         unsafe { self.ctx.device.cmd_pipeline_barrier2(cb, &info) };
                     }
-                    unsafe { self.ctx.device.end_command_buffer(cb) }.map_err(|e| map(e, "vkEndCommandBuffer"))?;
+                    unsafe { self.ctx.device.end_command_buffer(cb) }.map_err(|e| map_end(e, it.value))?;
                     cbs.push(vec![vk::CommandBufferSubmitInfo::default().command_buffer(cb)]);
                 }
                 None => cbs.push(Vec::new()),
@@ -210,12 +231,24 @@ impl Backend for VkBackend {
             let waits = waits.get(k).map_or(&[][..], Vec::as_slice);
             vk::SubmitInfo2::default().command_buffer_infos(&cbs[k]).wait_semaphore_infos(waits).signal_semaphore_infos(&sigs[k])
         }).collect();
+        let submit = |q| {
+            let receipt = self.copy_dependencies.as_ref().and_then(|history| history.reserve(items.len()));
+            let result = unsafe { self.ctx.device.queue_submit2(q, &infos, vk::Fence::null()) };
+            if let Some(receipt) = receipt {
+                let queue = QueueId { family: Some(Self::family(self.ctx, slot)), handle: q.as_raw() };
+                receipt.finish_batch(|index| match result {
+                    Ok(()) => DepEvent::Game { queue, slot, item: items[index], item_count: items.len(), item_index: index },
+                    Err(_) => DepEvent::Failed,
+                });
+            }
+            result
+        };
         let r = if Self::on_compute(self.ctx, slot) {
             let q = self.ctx.compute.as_ref().expect("compute queue").queue.lock();
-            unsafe { self.ctx.device.queue_submit2(*q, &infos, vk::Fence::null()) }
+            submit(*q)
         } else {
             let q = self.ctx.queue.lock();
-            unsafe { self.ctx.device.queue_submit2(*q, &infos, vk::Fence::null()) }
+            submit(*q)
         };
         r.map_err(|e| map(e, "vkQueueSubmit2"))
     }
@@ -252,7 +285,7 @@ impl Backend for VkBackend {
             let info = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
             unsafe { self.ctx.device.cmd_pipeline_barrier2(cb, &info) };
         }
-        unsafe { self.ctx.device.end_command_buffer(cb) }.map_err(|e| map(e, "vkEndCommandBuffer"))?;
+        unsafe { self.ctx.device.end_command_buffer(cb) }.map_err(|e| map_end(e, side.value))?;
         let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
         // After the slot's batch `after`, the other queues' values the side batch's uses need, and the sparse bind.
         let mut waits: Vec<vk::SemaphoreSubmitInfo> = Vec::new();
@@ -267,14 +300,26 @@ impl Backend for VkBackend {
         }
         let sigs = [vk::SemaphoreSubmitInfo::default().semaphore(self.side_sems[slot]).value(side.value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         let info = [vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&waits).signal_semaphore_infos(&sigs)];
+        let submit = |q| {
+            let receipt = self.copy_dependencies.as_ref().and_then(|history| history.reserve(1));
+            let result = unsafe { self.ctx.device.queue_submit2(q, &info, vk::Fence::null()) };
+            if let Some(receipt) = receipt {
+                let queue = QueueId { family: Some(self.ctx.queue_family), handle: q.as_raw() };
+                receipt.finish(match result {
+                    Ok(()) => DepEvent::Side { queue, slot, side: *side },
+                    Err(_) => DepEvent::Failed,
+                });
+            }
+            result
+        };
         let r = match (self.side_queue, self.ctx.present_queue.as_ref()) {
             (SideQueue::Second, Some(pq)) => {
                 let q = pq.lock();
-                unsafe { self.ctx.device.queue_submit2(*q, &info, vk::Fence::null()) }
+                submit(*q)
             }
             _ => {
                 let q = self.ctx.queue.lock();
-                unsafe { self.ctx.device.queue_submit2(*q, &info, vk::Fence::null()) }
+                submit(*q)
             }
         };
         r.map_err(|e| map(e, "vkQueueSubmit2"))
@@ -355,7 +400,18 @@ impl Backend for VkBackend {
         // The queue the device report chose (`SparseOffer::queue_family`, `Ctx::with_sparse_queue`): a queue of a family with `VK_QUEUE_SPARSE_BINDING_BIT`
         // ("queues in this queue family support sparse memory management operations"), called under that queue's lock. None: the offer is not usable.
         self.ctx
-            .with_sparse_queue(|q| unsafe { self.ctx.device.queue_bind_sparse(q, std::slice::from_ref(&info), vk::Fence::null()) })
+            .with_sparse_queue(|q| {
+                let receipt = self.copy_dependencies.as_ref().and_then(|history| history.reserve(1));
+                let result = unsafe { self.ctx.device.queue_bind_sparse(q, std::slice::from_ref(&info), vk::Fence::null()) };
+                if let Some(receipt) = receipt {
+                    let queue = QueueId { family: self.ctx.sparse.queue_family, handle: q.as_raw() };
+                    receipt.finish(match result {
+                        Ok(()) => DepEvent::Bind { queue, value: batch.value, waits: batch.waits, side_waits: batch.side_waits },
+                        Err(_) => DepEvent::Failed,
+                    });
+                }
+                result
+            })
             .ok_or(BackendError::Failed("no queue binds sparse memory"))?
             .map_err(|e| map(e, "vkQueueBindSparse"))
     }
@@ -399,12 +455,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn device_map_lost_is_device_lost_every_other_result_is_failed() {
-        // Vulkan spec: VK_ERROR_DEVICE_LOST is the lost logical device (every later call may return it); the spine's `fail` reports it to hostlife.
-        assert_eq!(map(vk::Result::ERROR_DEVICE_LOST, "x"), BackendError::DeviceLost);
-        for r in [vk::Result::ERROR_OUT_OF_HOST_MEMORY, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, vk::Result::ERROR_INITIALIZATION_FAILED, vk::Result::ERROR_UNKNOWN, vk::Result::TIMEOUT, vk::Result::NOT_READY] {
-            assert_eq!(map(r, "x"), BackendError::Failed("x"), "{r:?}");
-        }
+    fn device_map_preserves_api_result_and_exact_item() {
+        let result = vk::Result::ERROR_DEVICE_LOST;
+        assert_eq!(
+            map_end(result, 4),
+            BackendError::Vulkan { api: "vkEndCommandBuffer", result, item: Some(4) },
+        );
+        assert_eq!(
+            map(result, "vkQueueSubmit2"),
+            BackendError::Vulkan { api: "vkQueueSubmit2", result, item: None },
+        );
+        let result = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+        assert_eq!(
+            map(result, "vkAllocateCommandBuffers"),
+            BackendError::Vulkan { api: "vkAllocateCommandBuffers", result, item: None },
+        );
     }
 
     #[test]
@@ -418,8 +483,8 @@ mod tests {
         let body = &src[start..end];
         for call in ["reset_command_pool", "allocate_command_buffers", "begin_command_buffer", "end_command_buffer", "get_semaphore_counter_value", "wait_semaphores", "queue_submit2", "queue_bind_sparse"] {
             let at = body.find(call).unwrap_or_else(|| panic!("{call}"));
-            let line = body[at..].lines().find(|l| l.contains("map(") ).unwrap_or_else(|| panic!("{call} has no map"));
-            assert!(line.contains("map(e, \"") || line.contains("map(e,"), "{call}: {line}");
+            let line = body[at..].lines().find(|l| l.contains("map(") || l.contains("map_end(")).unwrap_or_else(|| panic!("{call} has no map"));
+            assert!(line.contains("map(e,") || line.contains("map_end(e,"), "{call}: {line}");
         }
     }
 }

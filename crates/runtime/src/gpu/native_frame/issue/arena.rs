@@ -31,6 +31,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// The live content clock over range marks (`Arena::content_stamp` of the live engine).
+pub mod clock;
+
 /// The longest run in one buffer.
 pub const RUN_CAP: u64 = 2 << 30;
 /// Bytes staged per upload submission.
@@ -1674,6 +1677,11 @@ impl Arena for GpuArena {
     fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
         let synced = self.synced.lock();
         self.save_holes.iter().find(|(n, a)| n != kind && !is_synced(&synced, n, *a) && hole_overlaps(n, *a, r)).map(|(n, _)| n.as_str())
+    }
+
+    fn save_hole_matching(&self, r: GuestRange, accept: &dyn Fn(&str, u64) -> bool) -> Option<&str> {
+        let synced = self.synced.lock();
+        self.save_holes.iter().find(|(n, a)| !is_synced(&synced, n, *a) && hole_overlaps(n, *a, r) && accept(n, *a)).map(|(n, _)| n.as_str())
     }
 
     fn gpu_written_none_newer(&self, r: GuestRange, stamp: u64) -> bool {

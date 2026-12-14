@@ -20,9 +20,9 @@
 //! says the hardware computes it another way; named here and in the report).
 //!
 //! What a key byte says (the sources `dcckeys.rs` cites: Mesa `si_pipe.h` `DCC_CODE`, PAL `Gfx9DccClearColor`): 0xFF the data bytes are the texels;
-//! 0x00 0x40 0x80 0xC0 a fast cleared block (the colour of the code); 0x10 comp to single (the colour is in the first texel of the block's data, Mesa
-//! radv `radv_cmd_buffer.c`: "the hardware gets the value from the image directly"); 0x20 the colour is in the writer's clear registers; any other
-//! byte is a block the hardware compressed.
+//! 0x00 0x40 0x80 0xC0 a fast cleared block (the colour of the code); 0x10 comp to single (the colour is in the first texel of the 256 byte block of data,
+//! `block_origin`: Mesa radv `radv_meta_clear.c` stores it there, `radv_cmd_buffer.c`: "the hardware gets the value from the image directly"); 0x20 the colour
+//! is in the writer's clear registers (`dcckeys.rs::register_value`); any other byte is a block the hardware compressed.
 //!
 //! Cost: once per DCC texture made from keys, one pass over the texture's tiles (a tile is the pixel group no entry of the row splits: 8x8, 8x4 or 4x4):
 //! three table lookups and two xors a tile (`parity` is linear over xor, so the offset of a tile is `fx[x] ^ fy[y] ^ fz[z]`); 3840x2160 RGBA16F is
@@ -65,8 +65,24 @@ const ROWS: [Row; 10] = [
 pub const MODE_UNADDRESSED: &str = "texture_dcc_keys_mode_unaddressed";
 /// The refusal name of a mip tail whose block is not one byte throughout.
 pub const TAIL_UNADDRESSED: &str = "texture_dcc_keys_tail_unaddressed";
-/// The refusal name of a comp to single key in a layout where the key's footprint is not one tile (no source gives the first texel of such a block).
-pub const SINGLE_FOOTPRINT: &str = "texture_dcc_single_footprint_unrectangular";
+
+/// The width and height in texels of the 256 byte block of data one DCC key stands for, by element size (`elem_log2` 0 to 4): addrlib's `Block256_2d`
+/// (`{16, 16}, {16, 8}, {8, 8}, {8, 4}, {4, 4}`, AMD, MIT; `Lib::Block256_2d` in `addrlib2.cpp`), which `Gfx10Lib::HwlComputeDccInfo` returns as
+/// `compressBlkWidth` and `compressBlkHeight` for a thin surface. Mesa radv's comp to single clear (`radv_meta_clear.c`,
+/// `build_clear_dcc_comp_to_single_shader`: "storing the clear value at the beginning of every 256B block", the texel at `block id * dcc block size`,
+/// with `dcc_block_width` and `dcc_block_height` the library's) puts the colour in the first texel of this rectangle, so the first texel of a key's
+/// block is `(x - x % w, y - y % h)` of any texel of the block, whatever the key's own pixel group (`tile_of`) is (a 1 or 2 byte element's keys are of
+/// 8x8 pixel groups that are not rectangular blocks: their footprint is several groups, and each group takes the colour of the block it lies in).
+pub fn block_dims(elem_log2: u32) -> Option<(u32, u32)> {
+    const BLOCK256_2D: [(u32, u32); 5] = [(16, 16), (16, 8), (8, 8), (8, 4), (4, 4)];
+    BLOCK256_2D.get(elem_log2 as usize).copied()
+}
+
+/// The first texel of the 256 byte block that holds the texel `(x, y)`: where comp to single keeps its colour (`block_dims`).
+pub fn block_origin(elem_log2: u32, x: u32, y: u32) -> Option<(u32, u32)> {
+    let (w, h) = block_dims(elem_log2)?;
+    Some((x - x % w, y - y % h))
+}
 
 /// The pattern row of an element size (`elem_log2` 0 to 4) and pipe alignment.
 fn row_of(elem_log2: u32, pipe_aligned: bool) -> Option<&'static Row> {

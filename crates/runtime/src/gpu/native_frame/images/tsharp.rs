@@ -6,6 +6,10 @@ use rdna::seal::{Evaluation, EvaluationPolicy};
 
 #[path = "envelope.rs"]
 pub(super) mod envelope;
+#[path = "declared_alias.rs"]
+mod declared_alias;
+#[path = "parked_compare.rs"]
+mod parked_compare;
 #[path = "srgbpair.rs"]
 pub(in crate::gpu::native_frame) mod srgbpair;
 
@@ -487,7 +491,7 @@ pub const DCC_PIPE_ALIGNED: u32 = 1 << 19;
 /// or a chain whose size the T# does not prove (MAX_MIP 0 with a view above level 0) is `target_meta_extent_unproven`. A view that starts above level 0 names the
 /// same metadata: WIDTH and HEIGHT are of mip 0 (ISA Table 45) and the Meta Data Address is the allocation's, whatever BASE_LEVEL is (Mesa `ac_descriptors.c`
 /// `ac_set_mutable_tex_desc_fields`: `meta_va = va + meta_offset`, and only for gfx6..8 `+ dcc_level[base_level].dcc_offset`; covdesc2t2 R24). The T# has no
-/// META_LINEAR bit (a colour target's register has), so the caller asks that a recorded fill has exactly this size.
+/// META_LINEAR bit. A new texture needs an exact fill. A held one may also match a previously placed plane and its block grid.
 pub fn texture_dcc_meta(s: &TextureSpec) -> Result<(u64, u64), &'static str> {
     let t = &s.t;
     if !s.dcc || s.dim == Dim::D3 || is_compressed(s.format) || vkformat::is_depth_stencil(s.format) {
@@ -542,6 +546,57 @@ pub fn texture_dcc_write_void(words: &[u32; 8], spec: Option<&TextureSpec>) -> O
     let first = ((u64::from(words[6] >> 24)) | (u64::from(words[7]) << 8)) << 8;
     let end = spec.and_then(|s| texture_dcc_meta(s).ok()).map_or(u64::MAX, |(lo, size)| lo + size);
     Some((first, end))
+}
+
+/// The metadata bytes of exactly the subresources a write can reach: `levels` (first, last) of `layers` (first, count), as addrlib places them
+/// (`dccextent::dcc_chain`, the layout `dcckeymap` maps texels by): a level before the tail is its own blocks of the slice's chain, a tail level
+/// is the tail block, and slice s starts `s * slice_bytes` on. None where the extent or shape is not proven (`texture_dcc_meta`, one sample, the
+/// layout's tail agreeing with the levels), so the caller keeps `texture_dcc_write_void`'s whole range. Cost: one chain per call.
+pub fn texture_dcc_view_parts(s: &TextureSpec, levels: (u32, u32), layers: (u32, u32)) -> Option<Vec<(u64, u64)>> {
+    const MAX_PARTS: usize = 256;
+    let (base, size) = texture_dcc_meta(s).ok()?;
+    base.checked_add(size)?;
+    let (n, first_tail) = dcc_tail(s.layout.as_ref().ok()?);
+    if s.samples != 1 || n != s.levels {
+        return None;
+    }
+    let first_tail = if s.levels > 1 { first_tail } else { 1 };
+    let bytes = format_table::aspect_bytes(s.format, vk::ImageAspectFlags::COLOR)?;
+    let t = &s.t;
+    let chain = dccextent::dcc_chain(t.width, t.height, bytes, t.sw_mode, t.raw[6] & DCC_PIPE_ALIGNED != 0, s.levels, first_tail).ok()?;
+    if chain.slice_bytes.checked_mul(u64::from(s.layers)) != Some(size) {
+        return None;
+    }
+    let ((first, last), (layer, count)) = (levels, layers);
+    if first > last || last >= s.levels || count == 0 || layer.checked_add(count)? > s.layers {
+        return None;
+    }
+    let block = 1u64 << chain.block_log2;
+    let (mut lo, mut hi) = (u64::MAX, 0u64);
+    for level in first..=last {
+        let (a, b) = if level >= first_tail {
+            (0, block)
+        } else {
+            let end = if level == 0 { chain.slice_bytes } else { chain.mips[level as usize - 1].offset };
+            (chain.mips[level as usize].offset, end)
+        };
+        lo = lo.min(a);
+        hi = hi.max(b);
+    }
+    if lo >= hi || hi > chain.slice_bytes {
+        return None;
+    }
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for slice in layer..layer + count {
+        let at = base + u64::from(slice) * chain.slice_bytes;
+        let full = out.len() >= MAX_PARTS;
+        match out.last_mut() {
+            Some(last) if last.1 == at + lo => last.1 = at + hi,
+            _ if full => return None,
+            _ => out.push((at + lo, at + hi)),
+        }
+    }
+    Some(out)
 }
 
 /// The resource's view type.
@@ -1952,6 +2007,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn observed_texture_format(&self, s: &TextureSpec, write: bool, uses: ImageUses) -> vk::Format {
         Self::texture_compare_candidate(s, write, uses)
             .filter(|format| self.sampler_cache.compare_formats.get(format).copied().unwrap_or_else(|| Self::depth_compare_offer(*format)))
+            .filter(|format| !self.compare_twin_unfed(s.t.base, &family_of_spec(s), *format))
             .unwrap_or(s.format)
     }
 
@@ -2259,6 +2315,43 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(self.volume_uav_record(&t, write)?.map(|(depth, levels)| volume_level_words(tsharp, &t, depth, levels)))
     }
 
+    /// Resolve a pending exact clear before dropping an earlier metadata value for a storage view.
+    /// A store-only view can leave pixels untouched, so it also keeps a proved initialization.
+    pub(in crate::gpu::native_frame::images) fn texture_dcc_bind_clear(&mut self, s: &TextureSpec, may_clear: bool, storage_reads: Option<bool>) -> Result<Option<super::planes::TextureDccClear>, &'static str> {
+        if !s.dcc || self.refills.meta.is_empty() {
+            return Ok(None);
+        }
+        let storage = storage_reads.and_then(|reads| texture_dcc_write_void(&s.t.raw, Some(s)).map(|(first, end)| (reads, first, end)));
+        if may_clear && storage.is_none_or(|(_, lo, hi)| {
+            // The candidate checks the placement before accepting a wider fill.
+            matches!(self.refills.meta.find(lo, hi), metaclear::Found::Whole(_))
+        }) && let Some(clear) = self.texture_dcc_clear_candidate(s) {
+            // A store-only bind can already have deferred its refill to this clear.
+            // If the proof expired since then, refuse the bind and keep the debt.
+            if let Some((false, first, end)) = storage {
+                self.refresh_carried_meta();
+                self.stale_held_meta(s.t.base)?;
+                self.stale_carried_meta(first, end)?;
+            }
+            return Ok(Some(clear));
+        }
+        if let Some((reads, first, end)) = storage {
+            if self.refills.meta_writes.probing_dcc() {
+                let before = match self.refills.meta.find(first, end) {
+                    metaclear::Found::Whole(f) => ("take-whole", Some(u64::from(f.word))),
+                    metaclear::Found::Partial(f) => ("take-partial", Some(u64::from(f.word))),
+                    metaclear::Found::None => ("take-none", None),
+                };
+                let source = if reads { before.0 } else { match before.0 {
+                    "take-whole" => "store-only-whole", "take-partial" => "store-only-partial", _ => "store-only-none",
+                }};
+                self.refills.meta_writes.probe_note(first, end, source, before.1);
+            }
+            self.refills.meta.take(first, end);
+        }
+        Ok(None)
+    }
+
     /// The surface of a T# (made at its first use), without the read check of [`ImageStore::texture`].
     pub(super) fn texture_surface(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<TextureSpec>, window: Option<(u32, u32)>) -> Result<Surface, &'static str> {
         match self.texture_surface_of(io, tsharp, write, uses, checked, window) {
@@ -2278,6 +2371,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // The view reads when its uses say so; no declared use is taken as a read.
         let reads = uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
         let declared = uses;
+        let dcc_storage_reads = write.then_some(reads);
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let mut s = match checked {
             Some(s) => s,
@@ -2293,6 +2387,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Err(why);
         }
         let t = &s.t;
+        if reads { self.refresh_carried_meta(); }
+        if reads && self.has_stale_carried_meta() {
+            // Stale HTILE still blocks compressed and target access. A sample of
+            // an existing native plane can prove the data cells independently.
+            let native = self.active.surfaces.get(&t.base).is_some_and(|e| e.native_only_depth_read(&s, write))
+                && s.view_levels > 0 && s.base_level.checked_add(s.view_levels - 1).is_some_and(|last|
+                    self.raw_depth_meta_only(t.base, (s.base_level, last), (s.base_layer, s.view_layers)));
+            if !native { self.stale_held_meta(t.base)?; }
+            if let Some((lo, hi)) = texture_dcc_write_void(&t.raw, Some(&s)) {
+                self.stale_carried_meta(lo, hi)?;
+            }
+        }
         // The scratch stand-in of an unbound resource takes stores only (the console drops them): a read of it would see what a store wrote (covdesc2t2 R3).
         // (An integer stand-in is bound only for atomics that return no value: a use of it that reads no texel reads nothing, `StandIn::scratch_read`.)
         if is_unbound_scratch(t.base) && StandIn::of_base(t.base).is_some_and(|kind| kind.scratch_read(declared)) {
@@ -2349,8 +2455,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // DCC and a colour format with a depth twin only; a T# a storage view writes (a depth format has no storage use, so one
         // image cannot be written as colour and read as depth: Vulkan leaves aliased images of different formats undefined), a
         // 3D one, one with DCC and any other format stay colour images and the draw's named refusal.
+        // A twin the held image's bytes cannot be moved into (`compare_twin_unfed`) leaves the colour image, whose comparison the shader makes.
         let twin = Self::texture_compare_candidate(&s, write, uses)
-            .filter(|f| self.depth_compare_format(*f));
+            .filter(|f| self.depth_compare_format(*f))
+            .filter(|f| !self.compare_twin_unfed(t.base, &family_of_spec(&s), *f));
         // A colour image of this shape an earlier read of the frame made from the save, which nothing wrote: its bytes are the
         // save's, so the depth image made from the same save replaces it (the earlier reads used the old image, still alive).
         if twin.is_some()
@@ -2362,13 +2470,30 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // A held copy of bytes an event rewrote since is not used again (`streamnote`): it is retired and made again below.
         self.fresh_use(t.base);
         // A T# of another format or size over memory an image of this base holds: see `reshape_of`.
-        let family = family_of_spec(&s);
-        let plane_of_held = self.facts(t.base).is_some_and(|f| reads_depth_plane(&f, &s));
+        let held = self.facts(t.base);
+        let plane_of_held = held.as_ref().is_some_and(|f| reads_depth_plane(f, &s));
+        // A read in the other format declared on this same image only needs a view.
+        let declared = held.filter(|f| !plane_of_held && (f.format != s.format || f.levels != s.levels))
+            .and_then(|_| self.resolve_texture_alias(io, &s, write, uses));
+        // The other format of the held image's sRGB pair over a refused writer's cells: that writer names the read, and the held
+        // image keeps the base (`twin_view_refusal`).
+        if declared.is_none() && !plane_of_held {
+            if let Some(why) = self.twin_view_refusal(&s, write, uses) {
+                return Err(why);
+            }
+        }
+        let family = match declared {
+            Some(family) => family,
+            None => self.parked_compare_family(&s, twin)?,
+        };
         let stencil = vkformat::image_aspects(s.format).contains(vk::ImageAspectFlags::STENCIL);
         let ask = AskedShape { family, stencil, plane_of_held, write };
         // A written image of another shape is written back to the arena before it is parked, so the new shape is made from its bytes (ALIAS-14 e).
-        self.reshape_sync(io, t.base, &ask);
+        self.reshape_sync_for(io, t.base, &ask, twin.unwrap_or(family.format), uses.compared);
         let unproven = self.reshape(t.base, &ask)?;
+        if reads && self.has_stale_carried_meta() {
+            self.stale_held_meta(t.base)?;
+        }
         let same = self.active.surfaces.get(&t.base).is_some_and(|e| {
             if plane_of_held {
                 e.levels >= s.levels && (e.layers >= s.layers || e.made == Made::Depth)
@@ -2415,22 +2540,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // image already made with this T#'s shape is cleared by the whole fill that followed it. Cost: only when a fill is held.
         // The place of its metadata is the engine's knowledge of the surface's metadata state (`metastate.rs`, ALIAS-12): a T# without DCC has none
         // (`texture_dcc_meta` answers at its first test). Cost: one extent and one map insert per DCC texture bind, a comparison otherwise.
+        // Check a grouped fill against the prior placement before publishing this
+        // descriptor's range. A descriptor cannot witness its own placement.
+        let mut held_clear = None;
+        if s.dcc && !self.refills.meta.is_empty() {
+            if let Some(e) = self.active.surfaces.get(&t.base) {
+                let matching_image = e.aspect == vk::ImageAspectFlags::COLOR
+                    && (e.volume, e.depth) == (s.dim == Dim::D3, s.depth)
+                    && (e.format, e.width, e.height, e.levels, e.layers) == (s.format, t.width, t.height, s.levels, s.layers)
+                    && family_of(e).repack == family_of_spec(&s).repack;
+                held_clear = self.texture_dcc_bind_clear(&s, matching_image, dcc_storage_reads)?;
+            }
+        }
         if let Ok((lo, size)) = texture_dcc_meta(&s) {
             self.meta_note_dcc(t.base, lo, size);
         }
-        if s.dcc && !self.refills.meta.is_empty() {
-            if write {
-                if let Some((first, end)) = texture_dcc_write_void(&t.raw, Some(&s)) {
-                    self.refills.meta.take(first, end);
-                }
-            } else if self.active.surfaces.get(&t.base).is_some_and(|e| {
-                e.aspect == vk::ImageAspectFlags::COLOR && (e.volume, e.depth) == (s.dim == Dim::D3, s.depth) && (e.format, e.width, e.height, e.levels, e.layers) == (s.format, t.width, t.height, s.levels, s.layers)
-                    && family_of(e).repack == family_of_spec(&s).repack
-            }) {
-                if let Some(value) = self.texture_dcc_clear(&s) {
-                    self.clear_texture_dcc(io, t.base, value, &s);
-                }
-            }
+        if let Some(clear) = held_clear {
+            self.clear_texture_dcc(io, t.base, clear, &s)?;
         }
         // A store through a float T# into the depth plane of the depth image held at the base (a compute pass writing the depth
         // buffer): the depth image becomes the colour image of the T#, which holds its bytes (`depth_plane_to_colour`).
@@ -2465,12 +2591,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // arena's, and is served before the command (`serve_never_held`, fixlive6); else the view stays refused as it was.
             let levels = read_levels(&s.t, uses, write);
             let check = |me: &Self, e: &Entry| view_levels_check(e.filled, levels.0, levels.1, write, reads, |l| me.contents.ledger.level_recorded(t.base, l, layers), |l| layer_span(layers).any(|y| me.contents.ledger.refused.contains(&(t.base, l, y))));
-            let mut refusal = check(self, e);
-            if refusal == Some(name::TEXTURE_VIEW_UNFILLED) && reads && self.serve_never_held(io, t.base, levels, layers)? {
-                refusal = self.active.surfaces.get(&t.base).and_then(|e| check(self, e));
-            }
-            if let Some(refusal) = refusal {
-                self.unfilled_view_or_taint(t.base, refusal)?;
+            if let Some(initial) = check(self, e) {
+                use refill::heldlevels::{NeverHeldProbe, Reader};
+                let probe = NeverHeldProbe::begin(self, t.base, &t.raw, levels, layers, write, reads, initial);
+                let mut refusal = Some(initial);
+                if initial == name::TEXTURE_VIEW_UNFILLED && reads {
+                    if self.serve_never_held(io, t.base, levels, layers, Reader::of_tsharp(&t.raw), probe.as_ref())? {
+                        refusal = self.active.surfaces.get(&t.base).and_then(|e| check(self, e));
+                        if let Some(probe) = &probe {
+                            probe.view_refused(self, t.base, levels, layers, "after_refill", refusal);
+                        }
+                    }
+                } else if let Some(probe) = &probe {
+                    probe.view_refused(self, t.base, levels, layers, "before_refill", Some(initial));
+                }
+                if let Some(refusal) = refusal {
+                    self.unfilled_view_or_taint(t.base, refusal)?;
+                }
             }
         } else {
             // A DCC texture whose old-core image the save holds whole: the native image is plain and takes the saved values.
@@ -2486,11 +2623,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // record's contents too, so the record is not taken either (`dcc_meta_touched`).
             let no_data_fill = s.dcc && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none());
             // An unbound resource's stand-in is made by a zero clear: nothing of the save is in it (covdesc2t2 R3).
-            let dcc_clear = if is_unbound_base(t.base) { Some(vk::ClearColorValue { float32: [0.0; 4] }) }
-                else if no_data_fill { self.texture_dcc_clear(&s) } else { None };
+            let unbound = is_unbound_base(t.base);
+            let dcc_meta_touched = no_data_fill && self.dcc_meta_touched(&s);
+            let pending_clear = self.texture_dcc_bind_clear(&s, no_data_fill && !unbound, dcc_storage_reads)?;
+            let dcc_clear = if unbound { Some(vk::ClearColorValue { float32: [0.0; 4] }) } else { pending_clear.map(|clear| clear.value) };
             // Metadata a whole proven fill says is uncompressed: the data bytes are plain texels, no start hole (covdesc2t3 R24, `texture_dcc_plain`).
             let dcc_plain = no_data_fill && dcc_clear.is_none() && self.texture_dcc_plain(&s);
-            let dcc_saved = no_data_fill && dcc_clear.is_none() && !self.dcc_meta_touched(&s) && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, view_levels).is_some();
+            let dcc_saved = no_data_fill && dcc_clear.is_none() && !dcc_meta_touched && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, view_levels).is_some();
             // fixlive5: the keys the game's own memory holds (live engine only, `dcckeys.rs`) prove the contents of a texture no fill of this engine did.
             let keys = if self.retirement.live_retire && no_data_fill && dcc_clear.is_none() && !dcc_plain && !dcc_saved && !gpu_produced(io.arena.save_hole_at(t.base)) {
                 self.texture_dcc_from_keys(io.arena, &s)
@@ -2539,6 +2678,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
                 return Err(why);
             }
+            if let Some(clear) = pending_clear {
+                self.consume_texture_dcc_clear(&s, clear);
+            }
             self.texture_dcc_keys_made(&s, &keys);
             self.texture_dcc_compose_apply(io, t.base, &keys, compose_scratches)?;
             if D::WHAT_IF && dcc_clear.is_some() {
@@ -2560,6 +2702,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // metadata is (`dcckeys.rs`). Noted after the image decision, so the store's own creation was judged on the keys before the store.
         if write {
             if let Some((first, end)) = texture_dcc_write_void(&t.raw, Some(&s)) {
+                self.refills.meta_writes.probe_note(first, end, "storage", Some(t.base));
                 self.meta_writes_note(first, end);
             }
         }
@@ -2598,10 +2741,25 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let view = self.view(t.base, key)?;
         let image = self.active.surfaces[&t.base].image;
+        // The direct walk's home of this T# (`stagingretire::LIVE_IMAGES`): the T#'s own sampled view of an image whose content is its tied
+        // guest upload. A storage view may write the image, so it withdraws the upload and every home over it.
+        if write {
+            self.image_home_written(image);
+        } else if self.facts(t.base).is_some_and(|f| f.written) {
+            // Recorded work of the frame wrote the image: what it holds is not its upload alone.
+            self.image_home_written(image);
+        } else if view_format == s.format && declared.is_none() && !s.dcc {
+            // The words name the view alone only when no part of its key comes from the call: a T# MIN_LOD at or below BASE_LEVEL gives every
+            // use the same clamp (none, `view_min_lod`), and no slice window was given. Two views of one image for the same words are caught
+            // where they are published (`ImageHomes::publish`).
+            let keyed = window.is_none() && t.min_lod <= t.base_level * 256;
+            let class = if keyed { super::super::compute::image_num_class(t.format).map(|c| c.code()) } else { Err(super::stagingretire::home_refusal::VIEW_KEY) };
+            self.publish_image_home(tsharp, image, view, class);
+        }
         let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: s.depth };
         let surface = Surface { base: t.base, image, view, format: s.format, extent, aspect, image_aspect: aspect };
         // (The sRGB view of a force-degamma use is no image's representative view: `remember` keeps the first plain one.)
-        if view_format != s.format {
+        if view_format != s.format || declared.is_some() {
             return Ok(surface);
         }
         Ok(self.remember(surface, write))
@@ -2690,6 +2848,79 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let extent = vk::Extent3D { width: s.t.width, height: s.t.height, depth: 1 };
         Ok(Surface { base: s.t.base, image, view, format, extent, aspect: vk::ImageAspectFlags::STENCIL, image_aspect })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn current_texture_dcc_clear_survives_storage_binding() {
+    // RGBA16F 2560x1440, one level, with an exact DCC metadata fill.
+    let words = [0x10bf9000, 0xc4700000, 0x0167c27f, 0x91b00fac, 0, 0x00700000, 0x207b0000, 0x0010ea82];
+    let spec = texture_spec(&words).unwrap();
+    let meta = GuestRange { base: 0x10ea822000, len: 0x1e000 };
+    assert_eq!(texture_dcc_meta(&spec), Ok((meta.base, meta.len)));
+    for reads in [None, Some(true), Some(false)] {
+        let mut images = NativeImages::new();
+        ImageStore::meta_filled(&mut images, meta, 0);
+        let clear = images.texture_dcc_bind_clear(&spec, true, reads).unwrap().expect("the exact clear supplies initial texels");
+        // SAFETY: the descriptor is RGBA16F.
+        assert_eq!(unsafe { clear.value.float32 }, [0.0; 4]);
+        assert!(images.texture_dcc_bind_clear(&spec, true, reads).unwrap().is_some(), "no clear was recorded yet");
+        images.consume_texture_dcc_clear(&spec, clear);
+        assert!(images.texture_dcc_bind_clear(&spec, true, reads).unwrap().is_none());
+
+        ImageStore::meta_filled(&mut images, meta, 0);
+        ImageStore::unrun_texture_write(&mut images, &words);
+        assert!(images.texture_dcc_bind_clear(&spec, true, reads).unwrap().is_none());
+
+        ImageStore::meta_filled(&mut images, GuestRange { len: meta.len - 4, ..meta }, 0);
+        assert!(images.texture_dcc_bind_clear(&spec, true, reads).unwrap().is_none());
+
+        ImageStore::meta_filled(&mut images, meta, 0x1010_1010);
+        assert!(images.texture_dcc_bind_clear(&spec, true, reads).unwrap().is_none());
+    }
+    let mut images = NativeImages::new();
+    ImageStore::meta_filled(&mut images, meta, 0);
+    assert!(images.texture_dcc_bind_clear(&spec, false, Some(true)).unwrap().is_none());
+    assert!(images.texture_dcc_bind_clear(&spec, true, None).unwrap().is_none());
+    ImageStore::meta_filled(&mut images, meta, 0xc0c0_c0c0);
+    let clear = images.texture_dcc_bind_clear(&spec, true, Some(false)).unwrap().unwrap();
+    assert_eq!(unsafe { clear.value.float32 }, [1.0; 4]);
+}
+
+#[cfg(test)]
+#[test]
+fn store_only_clear_refuses_expiry_between_refill_and_bind() {
+    use std::sync::{Arc, atomic::{AtomicU64, Ordering::Relaxed}};
+    use super::refill::dcckeys::{WriterProof, why};
+
+    struct MapWriters(Arc<AtomicU64>);
+
+    impl WriterProof for MapWriters {
+        fn generation(&self) -> u64 { self.0.load(Relaxed) }
+        fn backing(&self, lo: u64, hi: u64) -> Option<crate::mem::DirectBacking> {
+            Some(crate::mem::DirectBacking { physical: lo, len: hi - lo, lifetime: 1, exposure: 0 })
+        }
+        fn current(&self, backings: &[crate::mem::DirectBacking]) -> Vec<bool> {
+            vec![self.generation() == 1; backings.len()]
+        }
+    }
+
+    let words = [0x10bf9000, 0xc4700000, 0x0167c27f, 0x91b00fac, 0, 0x00700000, 0x207b0000, 0x0010ea82];
+    let spec = texture_spec(&words).unwrap();
+    let (lo, len) = texture_dcc_meta(&spec).unwrap();
+    let generation = Arc::new(AtomicU64::new(1));
+    let mut images = NativeImages::new();
+    images.retirement.live_retire = true;
+    let table = Box::leak(Box::new(crate::gpu::native_frame::copyfresh::Freshness::new()));
+    images.freshness.fresh = crate::gpu::native_frame::streamnote::Cursor::over(table);
+    images.refills.meta_writes.writers = Some(Box::new(MapWriters(generation.clone())));
+    ImageStore::meta_filled(&mut images, GuestRange { base: lo, len }, 0);
+    images.meta_carried_flip(images.freshness.fresh.stamp());
+    assert!(images.texture_dcc_bind_clear(&spec, true, Some(false)).unwrap().is_some());
+
+    generation.store(2, Relaxed);
+    assert!(matches!(images.texture_dcc_bind_clear(&spec, true, Some(false)), Err(why::FILL_STALE)));
+    assert!(images.texture_dcc_clear_candidate(&spec).is_none());
 }
 
 #[cfg(test)]

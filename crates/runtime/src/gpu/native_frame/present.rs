@@ -49,7 +49,7 @@ pub(crate) fn clear_colour(ordinal: u64) -> [f32; 4] {
 }
 
 /// One game flip, as the reader reported it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Flip {
     pub ordinal: u64,
     pub address: u64,

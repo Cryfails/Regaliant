@@ -184,7 +184,12 @@ fn owns_or_empty(root: &Path) -> bool {
         let Ok(inner) = fs::read_dir(entry.path()) else { return false };
         for tail in inner {
             let Ok(tail) = tail else { return false };
-            if tail.file_name().to_string_lossy() != mine || !tail.file_type().is_ok_and(|k| k.is_dir()) {
+            let Ok(kind) = tail.file_type() else { return false };
+            let name = tail.file_name();
+            if name == super::wholetool::SET_RECORD && kind.is_file() {
+                continue;
+            }
+            if name.to_string_lossy() != mine || !kind.is_dir() {
                 return false;
             }
         }
@@ -206,12 +211,16 @@ fn hex(k: u64) -> String {
     format!("{k:016x}")
 }
 
+pub(super) fn namespace(root: &Path, identity: &Identity) -> Result<PathBuf, String> {
+    let hash = rdna::SOURCE_HASH;
+    let tail = format!("{}-{}", binary_magic_name(), &hash[..hash.len().min(16)]);
+    child(&child(root, identity.folder_name())?, tail)
+}
+
 impl SharedRoot {
     /// The folder of this driver and translator under `root` (made if absent when `create`).
     pub(super) fn open(root: &Path, identity: &Identity, create: bool) -> Result<Self, String> {
-        let hash = rdna::SOURCE_HASH;
-        let tail = format!("{}-{}", binary_magic_name(), &hash[..hash.len().min(16)]);
-        let dir = child(&child(root, identity.folder_name())?, tail)?;
+        let dir = namespace(root, identity)?;
         let shared = Self { dir, identity: identity.text() };
         if create {
             for sub in ["entries", "refused", "conflicts", "tmp"] {
@@ -439,7 +448,12 @@ fn first_difference(a: &Facts, b: &Facts) -> Option<&'static str> {
 pub(super) fn publish_entry(root: &SharedRoot, k: u64, stage: &Path, kind: Kind) -> Result<Added, String> {
     let target = root.entry_dir(k)?;
     match move_new(stage, &target) {
-        Ok(()) => Ok(Added::New),
+        Ok(()) => {
+            if kind == Kind::Graphics {
+                super::reuse::stages_published(stage, &target, k);
+            }
+            Ok(Added::New)
+        }
         Err(moved) => {
             if fs::symlink_metadata(&target).is_err() {
                 return Err(format!("publish {}: {moved}", hex(k)));

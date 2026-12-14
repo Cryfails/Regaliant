@@ -355,6 +355,25 @@ mod tests {
         target_bytes(&color_target_spec(&slot_regs(1, 27, COLOUR, 0), 1).unwrap(), false).unwrap().len
     }
 
+    /// CB_COLOR1_INFO of a DCC colour target whose ENDIAN no CB plan admits: 8_8_8_8 UNORM (a 4 byte element) under 8IN64 (an 8 byte unit
+    /// spans more than one element). `color_endian_ok` refuses it, as `saved_planes` does for the same FORMAT/ENDIAN. RGBA16F (8 byte
+    /// element) is not such a target: its ENDIAN 1 is admitted through the packed plan (`format_table::color_plan_endian`, cbpack).
+    const ENDIAN_REFUSED_INFO: u32 = (10 << 2) | (1 << 28) | 3;
+
+    /// Slot 1 of the game's layout with `ENDIAN_REFUSED_INFO`, its DCC at `dcc`.
+    fn endian_refused_regs(dcc: u64) -> Regs {
+        let mut r = slot_regs(1, 27, COLOUR, dcc);
+        set(&mut r, 0x28C70 + 0x3C, ENDIAN_REFUSED_INFO);
+        r
+    }
+
+    /// The colour plane of `ENDIAN_REFUSED_INFO`'s format as the decode makes it once the ENDIAN is none (the plane the research pass sizes).
+    fn endian_refused_len() -> u64 {
+        let mut r = slot_regs(1, 27, COLOUR, 0);
+        set(&mut r, 0x28C70 + 0x3C, ENDIAN_REFUSED_INFO & !(1 << 28) & !3);
+        target_bytes(&color_target_spec(&r, 1).unwrap(), false).unwrap().len
+    }
+
     /// Every value of the swizzle-mode field: a zero base refuses, a base off the mode's block refuses, a base on it is accepted
     /// (a mode with no block size here, the linear and variable modes, takes any non-zero base as the depth plane does).
     #[test]
@@ -523,8 +542,7 @@ mod tests {
         assert!(failures[0].starts_with(&format!("failure {TARGET_BASE_UNPROVEN_COLOUR} ")), "{failures:#?}");
         assert_eq!(research, [format!("research {TARGET_BASE_UNPROVEN_DCC}: color slot 1: DCC base: after native stop at {TARGET_BASE_UNPROVEN_COLOUR}")]);
         // The stop before it: ENDIAN, then the DCC over the colour plane.
-        let mut r = slot_regs(1, 27, COLOUR, COLOUR + len - 0x1000);
-        set(&mut r, 0x28C70 + 0x3C, (12 << 2) | (7 << 8) | (1 << 28) | 1);
+        let r = endian_refused_regs(COLOUR + endian_refused_len() - 0x1000);
         assert_eq!(color_target_spec(&r, 1), Err(name::TARGET_ENDIAN));
         let (result, failures, research) = observe_slot1(&r);
         assert_eq!(result, Err(name::TARGET_ENDIAN));
@@ -553,10 +571,11 @@ mod tests {
     fn fixm4tgt_survey_rows_after_the_native_stop_are_unresolved() {
         use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::test_checks;
         let at = crate::gpu::native_frame::compute::At { queue: 0, submit: 0, seq: 1, packet: 0 };
-        let len = colour_len();
         let after = Outcome::Unresolved("earlier_target_predicate_refused");
-        let mut r = slot_regs(1, 27, COLOUR, COLOUR + len - 0x1000);
-        set(&mut r, 0x28C70 + 0x3C, (12 << 2) | (7 << 8) | (1 << 28) | 1);
+        // The refused ENDIAN must be one the CB plan really refuses: RGBA16F under 8IN16 is admitted, so its row is `Exact(true)`.
+        assert!(format_table::color_plan_endian(10, 0, 0, 3).is_err() && format_table::color_plan_endian(12, 7, 0, 1).is_ok());
+        let r = endian_refused_regs(COLOUR + endian_refused_len() - 0x1000);
+        assert_eq!(color_target_spec(&r, 1), Err(name::TARGET_ENDIAN));
         let mut scope = Scope::default();
         what_if_target_spec(&r, Some(1), &mut Visit { at, scope: &mut scope });
         let endian = test_checks(&scope, at, "draw.color.endian");
@@ -572,6 +591,44 @@ mod tests {
         for id in ["draw.color.endian", "draw.color.sample_fragment_match", "target_ranges_overlap:colour+dcc"] {
             let rows = test_checks(&scope, at, id);
             assert!(!rows.is_empty() && rows.iter().all(|(_, outcome, _)| *outcome == Outcome::Exact(true)), "{id}: {rows:?}");
+        }
+    }
+
+    /// fixm4tgt: the survey's ENDIAN row is the decode's own answer on the proved INFO word, not a fixed refusal. RGBA16F under 8IN16 is a
+    /// channel-aligned unit of an 8 byte element, admitted through the packed plan: strict does not stop at ENDIAN and the row is `Exact(true)`
+    /// with the word as its operand (the failure this fixture produced when it was taken for a refusal). 8_8_8_8 under 8IN64 is refused by
+    /// both plans: strict stops at ENDIAN and the row is `Exact(false)` on the same operand. Every unit of every format agrees with strict.
+    #[test]
+    fn fixm4tgt_endian_row_follows_the_plan_for_admitted_and_refused_words() {
+        use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::test_checks;
+        let at = crate::gpu::native_frame::compute::At { queue: 0, submit: 0, seq: 1, packet: 0 };
+        let row = |r: &Regs| {
+            let mut scope = Scope::default();
+            what_if_target_spec(r, Some(1), &mut Visit { at, scope: &mut scope });
+            test_checks(&scope, at, "draw.color.endian")
+        };
+        // Admitted: 8IN16 on 16_16_16_16 FLOAT.
+        let mut admitted = slot_regs(1, 27, COLOUR, DCC);
+        let word = (12 << 2) | (7 << 8) | (1 << 28) | 1;
+        set(&mut admitted, 0x28C70 + 0x3C, word);
+        assert_ne!(color_target_spec(&admitted, 1), Err(name::TARGET_ENDIAN));
+        assert_eq!(row(&admitted), [(1, Outcome::Exact(true), Some(u64::from(word)))]);
+        // Refused: 8IN64 on 8_8_8_8 UNORM.
+        let refused = endian_refused_regs(DCC);
+        assert_eq!(color_target_spec(&refused, 1), Err(name::TARGET_ENDIAN));
+        assert_eq!(row(&refused), [(1, Outcome::Exact(false), Some(u64::from(ENDIAN_REFUSED_INFO)))]);
+        // The row is the plan's answer for every FORMAT and ENDIAN of a UNORM, RGBA-ordered target.
+        for format in 1..32u32 {
+            for endian in 0..4u32 {
+                let mut r = slot_regs(1, 27, COLOUR, DCC);
+                let word = (format << 2) | (1 << 28) | endian;
+                set(&mut r, 0x28C70 + 0x3C, word);
+                let ok = endian == 0 || format_table::color_plan_endian(format, 0, 0, endian).is_ok();
+                if let [(1, Outcome::Exact(pass), Some(_))] = row(&r)[..] {
+                    assert_eq!(pass, ok, "format {format} endian {endian}");
+                    assert_eq!(color_target_spec(&r, 1) == Err(name::TARGET_ENDIAN), !ok, "format {format} endian {endian}");
+                }
+            }
         }
     }
 

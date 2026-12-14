@@ -15,7 +15,7 @@ fn need<T: Copy>(field: Field<T>, name: &'static str, accepts: impl FnOnce(Class
     }
 }
 
-fn title<T: Copy>(field: Field<T>, name: &'static str) -> Result<T, NotOwned> {
+pub(super) fn title<T: Copy>(field: Field<T>, name: &'static str) -> Result<T, NotOwned> {
     need(field, name, |class, version| class == Class::Title && matches!(version, Version::Receipt(_)))
 }
 
@@ -98,7 +98,7 @@ pub struct Index {
     pub width: u8,
 }
 
-fn index(words: [u32; 4]) -> Index {
+pub(super) fn index(words: [u32; 4]) -> Index {
     Index {
         base: u64::from(words[0]) | (u64::from(words[1] & 0xffff) << 32),
         width: if words[1] & 0x3fff0000 == 0x40000 { 4 } else { 2 },
@@ -332,7 +332,12 @@ pub(super) struct DerivedMember {
     pub words: [u32; 5],
 }
 
-fn member(m: &NativeMember, index: Index) -> Result<(DerivedMember, u32, (u64, Version)), NotOwned> {
+/// The member checks short of the run's index bounds, for a walk whose index is not yet read.
+pub(super) fn member_input(m: &NativeMember) -> Result<(DerivedMember, u32, (u64, Version)), NotOwned> {
+    member(m, None)
+}
+
+fn member(m: &NativeMember, index: Option<Index>) -> Result<(DerivedMember, u32, (u64, Version)), NotOwned> {
     let offset = title(m.offset, "argument.offset")?;
     if offset != u32::from(m.bit) * RECORD_BYTES as u32 || usize::from(m.bit) >= MAX_MEMBERS {
         return Err(NotOwned::reason("argument.offset"));
@@ -341,7 +346,7 @@ fn member(m: &NativeMember, index: Index) -> Result<(DerivedMember, u32, (u64, V
     let draw = need(m.draw, "argument.words", proof)?;
     let Field::Read { version, .. } = m.draw else { unreachable!("read above") };
     let (count, _, first, _, _) = draw.words.expanded();
-    if first.checked_add(count).is_none_or(|end| end > index.count) {
+    if index.is_some_and(|index| first.checked_add(count).is_none_or(|end| end > index.count)) {
         return Err(NotOwned::reason("bounds"));
     }
     let modifier = title(m.modifier, "argument.modifier")?;
@@ -351,6 +356,34 @@ fn member(m: &NativeMember, index: Index) -> Result<(DerivedMember, u32, (u64, V
         return Err(NotOwned::reason("argument.instance_location"));
     }
     Ok((DerivedMember { bit: m.bit, words: draw.words.0 }, location, (draw.base, version)))
+}
+
+/// One run's own fields as `derive` checks them: the state record, the root, the stream and its
+/// index V#, in that order.
+fn run_fields(run: &StateRun<'_>) -> Result<(u64, VertexStream, Index), NotOwned> {
+    let address = title(run.state_address, "state.address")?;
+    let root = title(run.root, "bindings.root")?;
+    if address == 0 || root == 0 {
+        return Err(NotOwned::reason(if address == 0 { "state.address" } else { "bindings.root" }));
+    }
+    let stream = card(run.stream, "stream.selection")?;
+    let inline = title_or_card(run.index_descriptor, "index.descriptor")?;
+    check_stream(stream, inline, title(run.ordinary, "stream.ordinary")?)?;
+    let index = index(inline);
+    if index.base == 0 || index.base % u64::from(index.width) != 0 {
+        return Err(NotOwned::reason("index.base"));
+    }
+    Ok((root, stream, index))
+}
+
+/// The run checks of `derive` with each member's index bounds, short of the material and the
+/// pass state. The members are the run's own, already joined to it.
+pub(super) fn run_input(run: &StateRun<'_>, members: &[NativeMember]) -> Result<Index, NotOwned> {
+    let (_, _, index) = run_fields(run)?;
+    for m in members {
+        member(m, Some(index))?;
+    }
+    Ok(index)
 }
 
 pub(super) fn derive(
@@ -377,25 +410,14 @@ pub(super) fn derive(
     let mut a10 = None;
     let mut material_shape: Option<(u16, ProgramShape, vk::CullModeFlags, vk::FrontFace)> = None;
     for (i, (run, out)) in walk.runs.iter().zip(runs).enumerate() {
-        let address = title(run.state_address, "state.address")?;
-        let root = title(run.root, "bindings.root")?;
-        if address == 0 || root == 0 {
-            return Err(NotOwned::reason(if address == 0 { "state.address" } else { "bindings.root" }));
-        }
-        let stream = card(run.stream, "stream.selection")?;
-        let inline = title_or_card(run.index_descriptor, "index.descriptor")?;
-        check_stream(stream, inline, title(run.ordinary, "stream.ordinary")?)?;
-        let index = index(inline);
-        if index.base == 0 || index.base % u64::from(index.width) != 0 {
-            return Err(NotOwned::reason("index.base"));
-        }
+        let (root, stream, index) = run_fields(run)?;
         let start = next;
         let mut location = None;
         while let Some(m) = walk.members.get(next).filter(|m| usize::from(m.run) == i) {
             if m.walk != identity {
                 return Err(NotOwned::reason("member.walk_identity"));
             }
-            let (derived, loc, proof) = member(m, index)?;
+            let (derived, loc, proof) = member(m, Some(index))?;
             if last_bit.is_some_and(|bit| bit >= derived.bit) || a10.is_some_and(|old| old != proof) {
                 return Err(NotOwned::reason("argument.order_or_version"));
             }

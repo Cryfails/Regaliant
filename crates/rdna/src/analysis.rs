@@ -178,7 +178,53 @@ pub struct Plan {
     /// Validated table-entry origins by scalar producer PC. The residual
     /// dword offset is added once at binding and subtracted in the index.
     pub table_grids: HashMap<u32, u8>,
+    /// A tessellation program's accesses of the engine's rings (`Seeds::rings`): the buffer accesses whose SOFFSET is the ring's base SGPR as the
+    /// wave started with it, by pc. They have no resource: the engine's ring is their buffer (`translate::tess`), and the V# the program
+    /// loaded for them is never read.
+    pub rings: HashMap<u32, RingAccess>,
+    /// The first ring access the lowering cannot take, by name (`RING_ACCESS_UNPROVEN`), and per ring (off-chip, factor) the bytes past the
+    /// SOFFSET term that any access reaches, with whether one access had no proof.
+    pub ring_refusal: Option<&'static str>,
+    pub ring_reach: [u64; 2],
+    pub ring_unproven: [bool; 2],
+    /// The plan names the stage's user data address (`USER_ADDR`): a pointer chain, descriptor dword or table load reads the SGPR pair 0:1 of a
+    /// merged ES+GS wave (`MERGED_USER_BASE`) as the hardware fills it. Only the native analysis seeds the pair.
+    pub user_addr: bool,
 }
+
+/// The first SGPR number of the user data of a merged (NGG ES+GS) wave: SGPR 0 to 7 are fixed, then the user data registers (RDNA 2 ISA 3.12.2
+/// "SGPR Initialization", Geometry Shader (ES+GS)).
+pub const MERGED_USER_BASE: u16 = 8;
+/// The plan's name for the user data address of a merged wave: the stage's user area dwords `USER_ADDR` (low) and `USER_ADDR + 1` (high), the
+/// last two of the 32 the SGPR data holds. RDNA 2 ISA 3.12.2, Geometry Shader (ES+GS): "0 GS User Data Address Low ([31:0]) comes from:
+/// SPI_SHADER_USER_DATA_LO_GS", "1 GS User Data Address High ([47:32]) comes from: SPI_SHADER_USER_DATA_HI_GS" (Mesa's `gfx10.json`:
+/// SPI_SHADER_USER_DATA_ADDR_LO_GS 0xB208, SPI_SHADER_USER_DATA_ADDR_HI_GS 0xB20C). A merged stage whose user words reach `USER_ADDR` has no
+/// free word for the pair: it keeps the unresolved-address error.
+pub const USER_ADDR: u16 = 30;
+
+/// Whether a merged ES+GS wave has room for the address pair in its user data area.
+pub const fn has_merged_user_addr(user_base: u16, user_sgprs: u16) -> bool {
+    user_base == MERGED_USER_BASE && user_sgprs <= USER_ADDR
+}
+
+/// The ring a buffer access takes its SOFFSET from, and what it moves.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RingAccess {
+    /// 0 the off-chip ring, 1 the factor ring (`Seeds::rings`).
+    pub ring: u8,
+    pub store: bool,
+    /// Dwords moved (1 to 4).
+    pub dwords: u8,
+    /// The V# dwords the program named (dead: kept to find a V# also read by a non-ring access).
+    pub vsharp: Vec<Prov>,
+}
+
+/// A ring SGPR (hull: the off-chip base s2 and the factor ring base s4; domain: the off-chip base s4) as the analysis's `Prov::User(RING_USER + ring)`
+/// at the wave's start. No program has this many user data words (at most 32).
+pub const RING_USER: u16 = 0xFFF0;
+/// A ring access the lowering does not take: an index, a swizzle or format, a sub-dword or atomic access, the LDS form, or a V# that a non-ring
+/// access also reads.
+pub const RING_ACCESS_UNPROVEN: &str = "tess_ring_access_unproven";
 
 /// The joined shader interval of a backing's non-table accesses, measured from its own base.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,6 +452,68 @@ fn first_lane_range(st: &State, ins: &Inst) -> Option<(u32, u32, u8)> {
     st.lm.first_lane_range(src - crate::OP_VGPR0)
 }
 
+/// The ring (0 off-chip, 1 factor) whose base SGPR, as the wave started with it, is the SOFFSET of a MUBUF or MTBUF access.
+fn ring_of(st: &State, ins: &Inst) -> Option<u8> {
+    match st.s.get(usize::from(ins.buf_soffset()))? {
+        Prov::User(u) if (RING_USER..RING_USER + 2).contains(u) => Some((*u - RING_USER) as u8),
+        _ => None,
+    }
+}
+
+/// Records a ring access (`Plan::rings`): the unformatted dword loads and stores with no index and no LDS form, whose address is
+/// the ring's base plus SOFFSET plus the VGPR offset plus the instruction's offset (RDNA 2 ISA 8.1.5, Buffer Addressing, linear addressing:
+/// "Final Address = const_base + sgpr_offset + buffer_offset" with `buffer_offset` the VGPR offset plus the instruction offset and a stride of
+/// 0 with no index). Anything else is `RING_ACCESS_UNPROVEN`. The reach is the VGPR offset's proven top, the instruction offset and the bytes moved.
+/// `voffset_range` is the VGPR offset's interval read BEFORE the instruction's own result is written (a load can write over its address register: the
+/// game's domain program loads `buffer_load_dwordx4 v0, v0, ...`, the result registers are written after the address is read).
+fn ring_access(st: &State, ins: &Inst, plan: &mut Plan, voffset_range: Option<(u32, u32)>) {
+    let Some(ring) = ring_of(st, ins) else { return };
+    let name = ins.base_name().unwrap_or("");
+    let (store, dwords) = match name {
+        "buffer_load_dword" => (false, 1),
+        "buffer_load_dwordx2" => (false, 2),
+        "buffer_load_dwordx3" => (false, 3),
+        "buffer_load_dwordx4" => (false, 4),
+        "buffer_store_dword" => (true, 1),
+        "buffer_store_dwordx2" => (true, 2),
+        "buffer_store_dwordx3" => (true, 3),
+        "buffer_store_dwordx4" => (true, 4),
+        _ => (false, 0),
+    };
+    // (Bit 16 of a MUBUF is its LDS bit: the data goes to LDS.)
+    let lds = ins.enc == Enc::Mubuf && crate::bits(ins.w0, 16, 1) != 0;
+    if ins.enc != Enc::Mubuf || dwords == 0 || ins.buf_idxen() || lds {
+        plan.ring_refusal.get_or_insert(RING_ACCESS_UNPROVEN);
+        return;
+    }
+    let bytes = u64::from(dwords) * 4;
+    let voffset = if ins.buf_offen() { voffset_range } else { Some((0, 0)) };
+    match voffset {
+        Some((_, hi)) => {
+            let reach = u64::from(hi) + u64::from(ins.buf_offset()) + bytes;
+            let r = &mut plan.ring_reach[usize::from(ring)];
+            *r = (*r).max(reach);
+        }
+        None => {
+            plan.ring_unproven[usize::from(ring)] = true
+        }
+    }
+    let vsharp = (0..4).map(|k| st.get(ins.mem_srsrc() + k)).collect();
+    plan.rings.insert(ins.pc, RingAccess { ring, store, dwords, vsharp });
+}
+
+/// After the final pass: a V# that a ring access and a non-ring access both name is a ring read through a changed offset (or a game buffer read
+/// with the ring's base): the ring base the engine gives is not what that access means, so the plan is refused by name.
+fn ring_check(plan: &mut Plan) {
+    if plan.rings.is_empty() {
+        return;
+    }
+    let mixed = plan.resources.iter().any(|r| r.kind == ResKind::Buffer && plan.rings.values().any(|a| a.vsharp == r.dwords));
+    if mixed {
+        plan.ring_refusal.get_or_insert(RING_ACCESS_UNPROVEN);
+    }
+}
+
 /// What a MUBUF or MTBUF access can reach from the base of its buffer V#: `(bytes, index)`, the reach being `bytes + index * stride` with the
 /// V#'s stride (RDNA 2 ISA 8.1.5, "Buffer Addressing": the byte address is the V#'s base plus `stride * index` plus the offset, which is the
 /// SGPR `SOFFSET` plus the instruction's 12-bit `OFFSET` plus, with `OFFEN`, the VGPR offset; Table 30 gives the address VGPRs: with `IDXEN`
@@ -616,6 +724,7 @@ fn native_plan<const REPLAY: bool>(
     let mut lane_reads = HashMap::default();
     let (mut plan, _) = run_with(code, user_sgprs, user_base, &HashSet::new(), seeds, None, Some(&mut lane_reads), observer, recorder);
     plan.native_table_offsets = true;
+    plan.user_addr = has_merged_user_addr(user_base, user_sgprs) && names_user_addr(&plan);
     plan.load_data = data_only_loads(&plan);
     table_extents(&mut plan);
     table_proven_extents_with_lane_reads(&mut plan, code, &lane_reads);
@@ -844,6 +953,28 @@ pub(crate) fn table_proven_extents_for_test(code: &[Inst], res: Resource) -> Opt
     plan.resources[0].proven_extent
 }
 
+/// Whether the plan's provenance names the user data address pair (`USER_ADDR`): a load's pointer chain, a descriptor dword or a table load.
+fn names_user_addr(plan: &Plan) -> bool {
+    fn ptr(p: &Ptr) -> bool {
+        match p {
+            Ptr::User(i) => *i == USER_ADDR,
+            Ptr::Mem(inner, _) => ptr(inner),
+            Ptr::Buffer(vsharp, _) => vsharp.iter().any(prov),
+            Ptr::Pc(_) => false,
+        }
+    }
+    fn prov(p: &Prov) -> bool {
+        match p {
+            Prov::User(i) => *i == USER_ADDR || *i == USER_ADDR + 1,
+            Prov::Mem(p, _) | Prov::PtrLo(p, _) | Prov::PtrHi(p, _) => ptr(p),
+            Prov::Const(_) | Prov::Unknown | Prov::Table(..) => false,
+        }
+    }
+    plan.resources.iter().any(|r| r.dwords.iter().any(prov))
+        || plan.loads.iter().any(|l| ptr(&l.ptr))
+        || plan.table_loads.values().any(|v| v.iter().any(prov))
+}
+
 /// Which scalar loads only produce data: no dword they read is a descriptor
 /// dword (of a resource or an s_buffer_load table) or a pointer that a load
 /// or descriptor goes through.
@@ -903,8 +1034,23 @@ fn run_with<const REPLAY: bool>(
     // The handle the final pass's sinks write to (every state clone shares it).
     let probe = taint_run.then(|| init.lm.clone());
     for i in 0..user_sgprs.min(32) {
+        // The hull pass's words that are the engine's own per-group values are not user data (`Seeds::hull_user`).
+        if seeds.hull_user.is_some_and(|n| !(i < 2 || (8..8 + u16::from(n)).contains(&i))) {
+            continue;
+        }
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
+        }
+    }
+    // The merged ES+GS wave's SGPRs 0 and 1 are the stage's user data address (`USER_ADDR`).
+    if native && has_merged_user_addr(user_base, user_sgprs) {
+        init.s[0] = Prov::User(USER_ADDR);
+        init.s[1] = Prov::User(USER_ADDR + 1);
+    }
+    // (After the user data: a ring SGPR is the engine's base, whatever a program's user data would have put there.)
+    for (k, reg) in seeds.rings.iter().enumerate() {
+        if let Some(s) = reg.and_then(|r| init.s.get_mut(usize::from(r))) {
+            *s = Prov::User(RING_USER + k as u16);
         }
     }
     let n = code.len();
@@ -1145,6 +1291,7 @@ fn run_with<const REPLAY: bool>(
             r.proven_extent = None;
         }
     }
+    ring_check(&mut plan);
     if native {
         backing::collect(&mut plan, native_accesses, range_proof);
     }
@@ -1281,6 +1428,7 @@ fn step<const REPLAY: bool>(
     // (it can be written over its address register).
     let extent = if last && ins.enc == Enc::Global { global_access_extent(&st.lm, ins) } else { None };
     let buffer_extent = if last && matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf) { buffer_access_extent(st, ins) } else { None };
+    let ring_voffset = if last && matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf) && ins.buf_offen() { st.lm.reg_range(ins.buf_vaddr()) } else { None };
     if last && ins.enc == Enc::Mimg && ins.mimg_dim() == 5 {
         let proven = mimg_slice_zero(&st.lm, ins);
         plan.slice_zero.entry(ins.pc).and_modify(|b| *b &= proven).or_insert(proven);
@@ -1290,7 +1438,8 @@ fn step<const REPLAY: bool>(
         let mut sr = [None; 3];
         if matches!(ins.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc) {
             for (i, r) in sr.iter_mut().enumerate() {
-                if let Some(op) = lanes::operand_code(ins, i).filter(|&op| op < crate::OP_VGPR0) {
+                // (An SDWA instruction's scalar source is named by its SDWA word: `operand_code_selected`, the code `Lanes::alu_range` reads it by.)
+                if let Some(op) = lanes::operand_code_selected(ins, i).map(|(op, _)| op).filter(|&op| op < crate::OP_VGPR0) {
                     *r = operand_range(st, ins, op);
                 }
             }
@@ -1678,6 +1827,11 @@ fn step<const REPLAY: bool>(
                 for k in 0..n {
                     st.set(d + k as u16, Prov::Unknown);
                 }
+            }
+        }
+        Enc::Mubuf | Enc::Mtbuf if ring_of(st, ins).is_some() => {
+            if last {
+                ring_access(st, ins, plan, ring_voffset);
             }
         }
         Enc::Mubuf | Enc::Mtbuf => {
@@ -2378,5 +2532,75 @@ mod tests {
         // SOFFSET s9 (unset): none. SOFFSET null (0x7d): offset 0, 4 bytes.
         assert_eq!(sbl(9), None);
         assert_eq!(sbl(0x7d), Some(4));
+    }
+
+    /// The merged ES+GS wave's SGPRs 0 and 1 are the stage's user data address (RDNA 2 ISA 3.12.2, Geometry Shader (ES+GS): "GS User Data Address
+    /// Low/High comes from SPI_SHADER_USER_DATA_LO/HI_GS"): the game's geometry program loads its pointer table through `s[0:1]`.
+    /// `s_load_dwordx2 s[8:9], s[0:1], 0; s_load_dwordx4 s[12:15], s[8:9], 0x10; s_waitcnt; buffer_load_dword v1, v0, s[12:15]; s_endpgm`.
+    const PAIR_PROGRAM: [u32; 8] = [0xf404_0200, 0xfa00_0000, 0xf408_0300 | 4, 0xfa00_0010, 0xbf8c_c07f, 0xe030_1000, 0x8003_0100, 0xbf81_0000];
+
+    #[test]
+    fn merged_wave_s0_s1_are_the_user_data_address() {
+        let code = crate::decode_program(&PAIR_PROGRAM).unwrap();
+        assert_eq!(code[0].name(), Some("s_load_dwordx2"));
+        let plan = analyze_native(&code, 2, MERGED_USER_BASE, &Default::default());
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert!(plan.user_addr);
+        assert_eq!(plan.loads[0].ptr, Ptr::User(USER_ADDR));
+        assert_eq!(plan.resources[0].kind, ResKind::Buffer);
+        // Every user count below the pair's words seeds it; at 31 and 32 no word is free: the named error stays (the cap).
+        for count in [0, 2, 21, USER_ADDR] {
+            let plan = analyze_native(&code, count, MERGED_USER_BASE, &Default::default());
+            assert!(plan.errors.is_empty() && plan.user_addr, "{count}: {:?}", plan.errors);
+        }
+        for count in [USER_ADDR + 1, USER_ADDR + 2] {
+            let plan = analyze_native(&code, count, MERGED_USER_BASE, &Default::default());
+            assert!(plan.errors.iter().any(|e| e.contains("s_load with unresolvable address")), "{count}: {:?}", plan.errors);
+            assert!(!plan.user_addr);
+        }
+        // A wave that is not merged starts its user data at s0: SGPRs 0 and 1 are user words 0 and 1 there, never the pair.
+        let other = analyze_native(&code, 2, 0, &Default::default());
+        assert!(!other.user_addr && other.errors.is_empty(), "{:?}", other.errors);
+        assert_eq!(other.loads[0].ptr, Ptr::User(0));
+        let none = analyze_native(&code, 0, 0, &Default::default());
+        assert!(!none.user_addr && none.errors.iter().any(|e| e.contains("s_load with unresolvable address")), "{:?}", none.errors);
+        // The old core's analysis is unchanged.
+        for old in [analyze(&code, 2, MERGED_USER_BASE), analyze_opts(&code, 2, MERGED_USER_BASE, false)] {
+            assert!(!old.user_addr && old.errors.iter().any(|e| e.contains("s_load with unresolvable address")), "{:?}", old.errors);
+        }
+    }
+
+    /// A merged wave that does not read SGPRs 0 and 1 as its address plans as it did: the loads through its own user words, and the game's pattern of
+    /// writing `s[0:1]` (a compare's lane mask) and reading the new value.
+    #[test]
+    fn a_merged_wave_that_does_not_read_s0_s1_plans_as_before() {
+        // `s_load_dwordx4 s[12:15], s[8:9], 0x10; s_waitcnt; buffer_load_dword v1, v0, s[12:15]; s_endpgm`.
+        let own = [0xf408_0300 | 4, 0xfa00_0010, 0xbf8c_c07f, 0xe030_1000, 0x8003_0100, 0xbf81_0000];
+        // The same with `s_mov_b64 s[0:1], 0` first and `s_mov_b64 exec, s[0:1]` before the end.
+        let mut written = vec![0xbe80_0480];
+        written.extend(own);
+        written.splice(written.len() - 1..written.len() - 1, [0xbefe_0400]);
+        for words in [own.to_vec(), written] {
+            let code = crate::decode_program(&words).unwrap();
+            let plan = analyze_native(&code, 2, MERGED_USER_BASE, &Default::default());
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            assert!(!plan.user_addr);
+            assert_eq!(plan.loads[0].ptr, Ptr::User(0));
+            assert_eq!(plan.resources.len(), 1);
+        }
+    }
+
+    #[test]
+    fn actual_user_words_at_30_and_31_are_not_the_merged_wave_address() {
+        // s_load_dwordx4 s[12:15], s[38:39] (merged) or s[30:31] (other), 0x10;
+        // s_waitcnt; buffer_load_dword v1, v0, s[12:15]; s_endpgm.
+        for (base, pair) in [(MERGED_USER_BASE, 19), (0, 15)] {
+            let words = [0xf408_0300 | pair, 0xfa00_0010, 0xbf8c_c07f, 0xe030_1000, 0x8003_0100, 0xbf81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = analyze_native(&code, 32, base, &Default::default());
+            assert!(plan.errors.is_empty(), "{base}: {:?}", plan.errors);
+            assert_eq!(plan.loads[0].ptr, Ptr::User(USER_ADDR));
+            assert!(!plan.user_addr, "base {base}");
+        }
     }
 }

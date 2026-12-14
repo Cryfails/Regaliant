@@ -78,7 +78,8 @@ impl SavedImages {
         // (RDNA2 ISA 3.12.2 and AMD gc_10_3_0 register headers).
         let mut legacy = None;
         let (pgm, rsrc2, data, base) = match stage {
-            StageKind::Vertex => {
+            // (A tessellation evaluation stage is the same NGG ES program of the draw's registers.)
+            StageKind::Vertex | StageKind::TessEval => {
                 // AMD gfx103.json VGT_SHADER_STAGES_EN selects the guest
                 // register bank. Inactive ES/GS registers can hold old words.
                 if !regs.proven_addr(VGT_SHADER_STAGES_EN) {
@@ -94,6 +95,8 @@ impl SavedImages {
                 (ES_PGM_LO, GS_RSRC2, GS_USER_DATA, NGG_USER_BASE)
             }
             StageKind::Fragment => (PS_PGM_LO, PS_RSRC2, PS_USER_DATA, 0),
+            // (A saved frame's stage roles are vertex, pixel and compute: the geometry program's mesh form is not one of them.)
+            StageKind::MeshGs(_) => return Err(SavedImageGap::StageSelect),
             StageKind::Compute => (compute::REG_PGM_LO, compute::REG_RSRC2, compute::REG_USER_DATA, 0),
         };
         let sh_word = |reg| regs.proven(Space::Sh, reg).then(|| sh(regs, reg))
@@ -117,12 +120,13 @@ impl SavedImages {
         let plan = self.plans.entry((code.hash, count, base))
             .or_insert_with(|| SavedPlan::analyze(&code.insts, count, base))
             .as_ref().ok_or(SavedImageGap::Program(addr, "stage_code_leaves"))?;
-        let user = stage_user(regs, data, count);
+        let mut words = [0u32; 32];
+        let user = stage_user_words(regs, data, count, &plan.plan, &mut words);
         let guest = Guest {
             arena: mem.arena, stale: &Default::default(), unrun: None,
             blanket: false, log: None, sub: mem.sub, lax: None, watch: (),
         };
-        read_descriptors(plan, user, addr, &guest, covered, |i| sh_word(data + u32::from(i)), &mut observe);
+        read_descriptors(plan, user, addr, &guest, covered, |i| sh_word(user_register(data, u32::from(i), plan.plan.user_addr)), &mut observe);
         if !plan.plan.errors.is_empty() { return Err(SavedImageGap::Plan(addr)); }
         legacy.map_or(Ok(()), Err)
     }

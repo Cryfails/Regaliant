@@ -625,6 +625,10 @@ fn unprotect_page(t: &mut Tracker, page: u64, why: Why) -> bool {
 /// Exception handler hook: a CPU write to a watched page. Returns true when
 /// the write may be retried.
 pub fn on_write_fault(addr: u64) -> bool {
+    // A native boot registers no region and arms no page (`native_frame::boot`), so no fault is the tracker's: the handler goes on.
+    if super::native_frame::selected() {
+        return false;
+    }
     let mut g = TRACK.lock();
     let Some(t) = g.as_mut() else { return false };
     let ok = unprotect_page(t, addr & !(PAGE - 1), Why::Fault(addr));
@@ -634,12 +638,36 @@ pub fn on_write_fault(addr: u64) -> bool {
     ok
 }
 
+/// The old core's write trace of a host write (`exec::trace_writes`: its watch range and `DS_TRACE_WRITES`). A native boot does not
+/// run it: its own writes are named by the held-copy table's events, not by the old core's watch.
+pub fn trace_host_write(what: impl FnOnce() -> String, base: u64, size: u64) {
+    if !super::native_frame::selected() {
+        super::exec::trace_writes(what, base, size);
+    }
+}
+
 /// A write that cannot fault is in progress (see `host_write`).
 /// (busy-range id, written range: homes copy it in when the write is done).
 pub struct HostWrite(Option<u64>, u64, u64);
 
+impl HostWrite {
+    /// The guard of a native boot: no old end work (a zero length is what each of the old end calls already ignores).
+    fn native(base: u64) -> HostWrite {
+        HostWrite(None, base, 0)
+    }
+
+    /// Whether dropping this guard runs the old core's end work (homes, resident mirror, front end 2).
+    #[cfg(test)]
+    fn has_old_end_work(&self) -> bool {
+        self.2 != 0
+    }
+}
+
 impl Drop for HostWrite {
     fn drop(&mut self) {
+        if self.2 == 0 {
+            return;
+        }
         super::homes::cpu_written(self.1, self.2);
         super::resident::host_write_end(self.1, self.2);
         super::fe2::host_write_end(self.1, self.2);
@@ -656,6 +684,17 @@ impl Drop for HostWrite {
 /// pages in the range become writable, their regions dirty, and they stay
 /// writable while the returned guard lives.
 pub fn host_write(base: u64, len: u64) -> HostWrite {
+    host_write_in(super::native_frame::selected(), base, len)
+}
+
+/// `host_write` with the engine given. A native boot has nothing to announce to the old tracker, the copy cache, the resident mirror, front end 2
+/// or the old homes: it arms no page and keeps none of them (`native_frame::boot`), and the writer's own bytes reach the engine's held copies as
+/// `copyfresh` port-write events AFTER the write (`mem::kernel_io` notes exactly what it filled, `kernel_fill::note`): an event before the write
+/// would let a copy stamped in between pass as fresh over half-written bytes.
+fn host_write_in(native: bool, base: u64, len: u64) -> HostWrite {
+    if native {
+        return HostWrite::native(base);
+    }
     note_event("host write", base, len);
     super::precache::invalidate(base, len);
     super::resident::host_write_begin(base, len);
@@ -781,6 +820,19 @@ pub const REMAP_PROTECT: u8 = 2;
 /// base+len) (`op`: `REMAP_*`): its page states are forgotten (re-registered
 /// on re-arming) and overlapping regions are dirty.
 pub fn remapped(base: u64, len: u64, op: u8) {
+    remapped_in(super::native_frame::selected(), base, len, op);
+}
+
+/// `remapped` with the engine given. A native boot keeps no old page state: the surfaces over memory the game gave back are retired by the live
+/// engine (below, the one native effect of a decommit), and every map, unmap and protect already reaches the held-copy table once, through
+/// `mem::bump_gen` (`copyfresh::note_protection_change`). The old import list, copy cache, homes and tracker are not touched.
+fn remapped_in(native: bool, base: u64, len: u64, op: u8) {
+    if native {
+        if op == REMAP_DECOMMIT {
+            super::native_frame::live::note_decommit(base, len);
+        }
+        return;
+    }
     note_event(["commit", "decommit", "protection"][(op as usize).min(2)], base, len);
     // A live native engine retires the surfaces over memory the game gave back (a leaf-lock push; the engine acts at its next flip).
     if op == REMAP_DECOMMIT {
@@ -836,6 +888,9 @@ pub fn status() -> String {
         GPU_WRITTEN[2].load(Ordering::Relaxed) / 1_000_000
     )
 }
+
+#[cfg(test)]
+mod native_tests;
 
 #[cfg(test)]
 mod tests {

@@ -74,12 +74,76 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     /// The metadata bytes of the compressed surface `e` at `base`: its HTILE, or its DCC as the last bind of the target gave it.
-    fn meta_span(&self, base: u64, e: &Entry) -> Option<(u64, u64)> {
+    pub(in crate::gpu::native_frame::images) fn meta_span(&self, base: u64, e: &Entry) -> Option<(u64, u64)> {
         if e.aspect.contains(vk::ImageAspectFlags::COLOR) {
             self.refills.meta_states.colour_meta.get(&base).copied()
         } else {
             e.metadata_range().map(|(b, l)| (b, b.saturating_add(l)))
         }
+    }
+
+    /// Metadata in use by active or parked images, even after taking a fill.
+    pub(in crate::gpu::native_frame::images) fn meta_held_ranges(&self) -> RangeSet {
+        let mut ranges = RangeSet::default();
+        let parked = self.contents.parked.iter().flat_map(|(&base, images)| images.iter().map(move |image| (base, &image.e)));
+        for (base, image) in self.active.surfaces.iter().map(|(&base, image)| (base, image)).chain(parked) {
+            if let Some((lo, hi)) = self.meta_span(base, image) {
+                ranges.add(lo, hi);
+            }
+        }
+        ranges
+    }
+
+    #[track_caller]
+    pub(in crate::gpu::native_frame::images) fn stale_held_meta(&self, base: u64) -> Result<(), &'static str> {
+        let span = self.active.surfaces.get(&base).and_then(|e| self.meta_span(base, e));
+        match span {
+            Some((lo, hi)) => self.stale_carried_meta(lo, hi),
+            None => Ok(()),
+        }
+    }
+
+    /// The receipt of a raw read (texture compression off: `Entry::native_only_depth_read`, or a raw depth copy source) of the native
+    /// depth cells `levels` (first, last) x `layers` (first, count) of the image at `base` when only its HTILE was written since the
+    /// image wrote them (depth73, dsport L4184). Every byte of each cell's data span is homed to that cell (no recorded buffer, CP,
+    /// DMA, fill, CPU-page or skipped writer met it since), the cell's write is recorded with no store pending, and no write of unknown
+    /// extent, alias or stencil debt marks the image. A raw read does not consult HTILE, so a mark made through the metadata owes it
+    /// no bytes. The mark stays for a DB load or a compression-on read, which do consult it. Cost: per cell one home walk and two set lookups.
+    pub(in crate::gpu::native_frame::images) fn raw_depth_meta_only(&self, base: u64, levels: (u32, u32), layers: (u32, u32)) -> bool {
+        use crate::gpu::native_frame::images::ledger::homes::Home;
+        let Some(e) = self.active.surfaces.get(&base) else { return false };
+        if !self.retirement.live_retire || D::SAVED_REPLAY || !self.contents.ledger.track
+            || !e.aspect.contains(vk::ImageAspectFlags::DEPTH) || !e.compressed() || e.volume
+            || e.touched != self.contents.frame_no || e.stale || e.incomplete || e.prior_shape_wrote
+            || layers.1 == 0
+            || !e.depth_layout.is_some_and(|d| d.depth.is_some_and(|p| !p.is_plain()))
+        {
+            return false;
+        }
+        let (Some((data, len)), Some((meta_lo, meta_hi))) = (e.range, self.meta_span(base, e)) else { return false };
+        let Some(data_hi) = data.checked_add(len) else { return false };
+        if meta_lo >= meta_hi || (meta_lo < data_hi && data < meta_hi)
+            || self.refills.meta.find(meta_lo, meta_hi) != metaclear::Found::None {
+            return false;
+        }
+        if let Some(rec) = self.refills.refill.stale.get(&base)
+            && (rec.all || !rec.alias.is_empty() || !rec.alias_only.is_empty() || !rec.stencil.is_empty())
+        {
+            return false;
+        }
+        let (first, count) = (layers.0, layers.1.max(1));
+        if levels.0 > levels.1 || levels.1 >= e.levels.max(1) || first.checked_add(count).is_none_or(|end| end > e.layers.max(1)) {
+            return false;
+        }
+        let ledger = &self.contents.ledger;
+        (first..first + count).all(|layer| (levels.0..=levels.1).all(|level| {
+            let key = (base, level, layer);
+            e.cell_span(level, layer).is_some_and(|(lo, hi)| data <= lo && hi <= data_hi && lo < hi
+                && ledger.recorded.contains(&key) && ledger.cover_full(&key)
+                && !ledger.refused.contains(&key) && !ledger.dropped.contains(&key)
+                && !ledger.pending_color_store(key)
+                && ledger.homes.all_of(lo, hi, |h| *h == (Home::Cell { base, level, layer })))
+        }))
     }
 
     /// A proven fill of `r` with `word` (a dispatch the dataflow proved: `meta_filled`): a surface whose whole metadata it covers with an

@@ -180,9 +180,51 @@ pub(in crate::gpu::native_frame::images) fn depth_meets(e: &Entry, events: &[sup
 }
 
 pub(super) fn depth_runs(layout: DepthLayout, generation: u64) -> Option<Vec<BackingRun>> {
-    let ranges = [Some(layout.depth.range()), layout.stencil.map(|p| p.range()), layout.htile_range()];
+    let ranges = [layout.depth.map(|p| p.range()), layout.stencil.map(|p| p.range()), layout.htile_range()];
     let ranges: Vec<_> = ranges.into_iter().flatten().map(|r| (r.base, r.base + r.len)).collect();
     crate::mem::direct_backing_runs(generation, &ranges)
+}
+
+/// How far the guest map a feed change was derived at still stands at the moment of use.
+#[derive(Debug, PartialEq, Eq)]
+enum MapHold {
+    /// Every change after the stamp lies outside the image's own memory.
+    Held,
+    /// A change over the image's planes or HTILE: the preflight read bytes that may no longer belong to it.
+    Touched { generation: u64, start: u64, end: u64 },
+    /// The exact change log no longer reaches back to the stamp (overflow or a gap): nothing is known of what moved.
+    LogLost,
+    /// The image names no guest memory, so a moved map cannot be called unrelated.
+    Unbounded,
+    /// The map kept moving through every look.
+    Racing,
+}
+
+const MAP_HOLD_LOOKS: usize = 4;
+
+/// Whether the map generation `stamp` (where the feed derived the change's backings) still describes `ranges` ((start, len) of the
+/// image's depth, stencil and HTILE memory). Each change published since is read from the exact log (`changes`: the changes after a
+/// generation and the generation that read reached; None on overflow or a gap) and must miss every range. A generation that moved
+/// during a look is looked at again from where that look reached, so the answer is of the generation `now` named last. An unmoved
+/// generation needs no log.
+fn map_hold(
+    stamp: u64, ranges: &[(u64, u64)],
+    changes: impl Fn(u64) -> Option<(u64, Vec<(u64, u64, u64)>)>, mut now: impl FnMut() -> u64,
+) -> MapHold {
+    if now() == stamp { return MapHold::Held }
+    if ranges.is_empty() { return MapHold::Unbounded }
+    let mut from = stamp;
+    for _ in 0..MAP_HOLD_LOOKS {
+        let Some((through, events)) = changes(from) else { return MapHold::LogLost };
+        for (generation, start, end) in events {
+            if ranges.iter().any(|&(lo, len)| start < lo.saturating_add(len) && lo < end) {
+                return MapHold::Touched { generation, start, end };
+            }
+        }
+        if now() == through { return MapHold::Held }
+        from = through;
+    }
+    MapHold::Racing
 }
 
 fn plane_aspect(plane: DsPlane) -> vk::ImageAspectFlags {
@@ -244,6 +286,35 @@ fn sample_address(layout: &NativeLayout, base: u64, level: usize, layer: u32, x:
         _ => return None,
     };
     base.checked_add(offset)
+}
+
+// Losing the event list widens the search to every image. Exact protected
+// identities still prove that a layer was never replaced or exposed again.
+fn unchanged_dense_backing(old: &[BackingRun], now: &[BackingRun], data: GuestRange, htile: Option<GuestRange>) -> bool {
+    std::iter::once(data).chain(htile).all(|range| {
+        let Some(end) = range.base.checked_add(range.len) else { return false };
+        range.base < end && !crate::mem::has_writable_import_alias(range.base, end)
+            && same_protected_runs(old, now, range.base, end)
+    })
+}
+
+// A dense layer may contain several allocations. Compare the identity of
+// each byte interval at the union of the old and current run boundaries.
+fn same_protected_runs(mut old: &[BackingRun], mut now: &[BackingRun], mut start: u64, end: u64) -> bool {
+    old = &old[old.partition_point(|run| run.end() <= start)..];
+    now = &now[now.partition_point(|run| run.end() <= start)..];
+    while start < end {
+        let Some((a, b)) = old.first().zip(now.first()) else { return false };
+        let next = end.min(a.end()).min(b.end());
+        let source = a.covering(start, next);
+        if !a.writer_protected || !b.writer_protected || source.is_none() || source != b.covering(start, next) {
+            return false;
+        }
+        if next == a.end() { old = &old[1..]; }
+        if next == b.end() { now = &now[1..]; }
+        start = next;
+    }
+    true
 }
 
 fn dense_regions(
@@ -402,9 +473,10 @@ fn stage_constant(
 }
 
 fn gather_rectangle(
-    images: &NativeImages<impl crate::gpu::native_frame::images::ImageDiagnostics>, arena: &dyn Arena, layout: &NativeLayout, base: u64, r: Rectangle, samples: u32,
+    images: &NativeImages<impl crate::gpu::native_frame::images::ImageDiagnostics>, arena: &dyn Arena, layout: &NativeLayout, base: u64, r: Rectangle, e: &Entry,
     mask: u32, staged: &mut Vec<u8>,
 ) -> Result<depth_restore::Samples, &'static str> {
+    let samples = e.samples;
     let job = reserve_samples(layout, r, samples, mask, staged)?;
     let elem = 1usize << layout.elem_log2;
     let (x0, y0) = (r.rect.offset.x as u32, r.rect.offset.y as u32);
@@ -429,7 +501,21 @@ fn gather_rectangle(
         for run in offsets.chunk_by(|a, b| a.0 + elem as u64 == b.0) {
             let len = run.len() * elem;
             let range = GuestRange { base: run[0].0, len: len as u64 };
-            images.raw_source_check(arena, range).map_err(|_| SOURCE_UNPROVEN)?;
+            images.raw_source_check(arena, range).map_err(|why| {
+                images.trace_depth_failure("map_raw_source", false, || {
+                    let end = range.base + range.len;
+                    let ledger = &images.contents.ledger;
+                    let homes = ledger.homes.trace_sample(range.base, end);
+                    let skipped_home = ledger.homes.has_skipped_writer(range.base, end);
+                    let voided = images.refills.voided.overlaps(range.base, end);
+                    let session_image = images.contents.session_written_ranges.overlaps(range.base, end);
+                    let generation = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+                    let attachment = e.range.map(|(lo, _)| lo);
+                    format!("owner={base:#x} region={r:?} range={range:x?} source={why} attachment={attachment:x?} map_gen_now={generation} homes={homes:x?} skipped_home={skipped_home} voided={voided} session_image={session_image} device_write={} image_dirty={} nonresident={} saved_hole={}",
+                        arena.gpu_written(range), arena.gpu_image_dirty(range), arena.non_resident(range), arena.save_hole(range).is_some())
+                });
+                SOURCE_UNPROVEN
+            })?;
             input.resize(len, 0);
             arena.read(range, &mut input)?;
             for ((_, destination), bytes) in run.iter().zip(input.chunks_exact(elem)) {
@@ -917,6 +1003,9 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
             {
                 let proven = (s.word, s.value);
                 if payload.is_some_and(|before| before != proven) {
+                    self.trace_depth_failure("map_htile_conflicting_clear", false, || {
+                        format!("owner={:#x} plane={which:?} layer={layer} metadata={range:x?} generation={generation}", p.range().base)
+                    });
                     return Err(CLEAR_VALUE_UNPROVEN);
                 }
                 payload = Some(proven);
@@ -942,6 +1031,34 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         classify_regions(bytes.as_ref().map_err(|&e| e)?, which, tiled_stencil, size, samples, layer, rect)
     }
 
+    // A growth can copy a current prefix and still need captured depth in the suffix.
+    // Consult packed texels only for a whole missing layer, never to replace a newer
+    // write, an unreadable partial region or a pending guest metadata clear.
+    fn saved_growth_depth<'a>(&self, arena: &'a dyn Arena, p: &Plan, e: &Entry, layer: u32)
+        -> Option<(&'a [u8], bool)>
+    {
+        if p.skip_layers == 0 || p.made != Made::Depth || p.levels != 1 || p.samples != 1
+            || e.sparse.is_some() || e.dense.is_some() || !upload::saved_kind_ok(arena.save_hole_at(p.base), &["target_depth"])
+        {
+            return None;
+        }
+        let plane = p.depth_layout?.plane(DsPlane::Depth).ok()?;
+        let data = plane.layer_range(layer)?;
+        let meta = plane.htile_layers((layer, 1))?;
+        for range in [data, meta] {
+            let end = range.base.checked_add(range.len)?;
+            if self.contents.ledger.homes.has_skipped_writer(range.base, end)
+                || self.refills.voided.overlaps(range.base, end)
+                || self.contents.session_written_ranges.overlaps(range.base, end)
+                || arena.gpu_image_dirty(range) || arena.non_resident(range)
+                || self.fill_over(range.base, end).is_some()
+            { return None; }
+        }
+        let choice = depth_layout::select_saved_range(arena, p, DsPlane::Depth,
+            &|| self.transfer_caps(), None, Some(layer)).ok()??;
+        Some((depth_layout::packed_level(choice.texels, layer, 0)?, choice.from_consumer))
+    }
+
     pub(in crate::gpu::native_frame::images) fn restore_single_sample_htile(&mut self, io: &mut Io<'_>, p: &Plan, e: &mut Entry) {
         use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
         let state = w::with_image_evaluation(&self.contents.ledger.diagnostics, SINGLE_STATE, SINGLE_STATE.prerequisite,
@@ -952,6 +1069,8 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         let mut upload = Incoming::default();
         let mut cache = MetadataCache::default();
         let mut completed = Vec::new();
+        let mut saved_consumer = false;
+        let mut previous_saved: Option<usize> = None;
         let rect = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: e.width, height: e.height } };
         for which in [DsPlane::Depth, DsPlane::Stencil] {
             let Ok(plane) = proof.plane(which) else { continue };
@@ -972,8 +1091,35 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                         }
                     }
                     let before = upload.refused.len();
+                    let jobs = (upload.transfers.len(), upload.clears.len());
                     self.ingest_incoming(io.arena, &mut cache, &mut upload, e, plane, &layout, r,
                         (e.width, e.height), 1, Some(&*io.rec))?;
+                    if which == DsPlane::Depth && upload.refused.len() == before + 1
+                        && upload.refused[before].1 == hole::ARENA_GAP && upload.refused[before].0.rect == rect
+                        && jobs == (upload.transfers.len(), upload.clears.len())
+                        && let Some((bytes, consumer)) = self.saved_growth_depth(io.arena, p, e, layer)
+                        && io.rec.graphics_for(e.aspect)
+                    {
+                        // Identical layers may read the same staging bytes. The destinations
+                        // remain distinct and are committed only after the batch succeeds.
+                        let at = if let Some(at) = previous_saved.filter(|&at| upload.staged[at..].starts_with(bytes)) {
+                            at
+                        } else {
+                            let start = upload.staged.len();
+                            let at = start.checked_next_multiple_of(upload::STAGE_ALIGN).ok_or(name::IMAGE_UPLOAD)?;
+                            let end = at.checked_add(bytes.len()).ok_or(name::IMAGE_UPLOAD)?;
+                            upload.staged.try_reserve(end - start).map_err(|_| name::IMAGE_UPLOAD)?;
+                            upload.staged.resize(at, 0);
+                            upload.staged.extend_from_slice(bytes);
+                            at
+                        };
+                        let copy = r.copy(false);
+                        upload.transfers.push(vk::BufferImageCopy::default().buffer_offset(at as u64)
+                            .image_subresource(copy.dst_subresource).image_offset(copy.dst_offset).image_extent(copy.extent));
+                        previous_saved = Some(at);
+                        saved_consumer |= consumer;
+                        upload.refused.pop();
+                    }
                     let complete = select_single_completion(&self.contents.ledger.diagnostics, &*io.rec,
                         plane.layer_range(layer), &upload, before);
                     if complete {
@@ -1018,6 +1164,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
             e.pending.push(why.into());
             return;
         }
+        if saved_consumer && self.census_on() { self.frame_census.saved_layout_from_consumer += 1; }
         let contents = e.depth_contents.as_mut().unwrap();
         for (layer, aspect) in completed { contents.clear((layer, 1), aspect); }
         let layers = (p.skip_layers, p.layers - p.skip_layers);
@@ -1030,7 +1177,12 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         if !e.stencil_hole { e.pending.retain(|n| n != name::TARGET_STENCIL); }
         e.created_holes = depth_missing || e.stencil_hole || !e.pending.is_empty();
         for (_, why) in upload.refused {
-            if !e.pending.iter().any(|n| n == why) { e.pending.push(why.into()); }
+            if !e.pending.iter().any(|n| n == why) {
+                // Preserve the original reason and the per-region findings. A pre-existing
+                // whole-image gap must keep its scope even if a layer also failed here.
+                if why == hole::ARENA_GAP { contents.restore_gap_only = true; }
+                e.pending.push(why.into());
+            }
         }
     }
 
@@ -1172,6 +1324,19 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
     }
 
     pub(super) fn remap_depth(&mut self, io: &mut Io<'_>, base: u64, change: &ImageChange) -> Result<(), &'static str> {
+        let result = self.remap_depth_parts(io, base, change);
+        if result == Err(SOURCE_UNPROVEN) {
+            self.trace_depth_failure("map_remap_unproven", false, || {
+                let held = self.active.surfaces.get(&base).map(|e| (e.image == change.image, e.samples, e.sparse.is_some()));
+                format!("owner={base:#x} generation={} map_gen_now={} mapped={} unmapped={} deltas={} record={} held_same_image_samples_sparse={held:?}",
+                    change.generation, crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire),
+                    change.mapped.len(), change.unmapped.len(), change.depth.len(), self.sparse.records.get(&change.id).is_some())
+            });
+        }
+        result
+    }
+
+    fn remap_depth_parts(&mut self, io: &mut Io<'_>, base: u64, change: &ImageChange) -> Result<(), &'static str> {
         if let Some(why) = change.refusal {
             return Err(why);
         }
@@ -1220,8 +1385,17 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                     (mip.texel_w, mip.texel_h), all_samples(e.samples), None)?;
             }
         }
-        // A concurrent mutation invalidates the preflight before any write.
-        if crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) != change.generation {
+        // A concurrent mutation of this image's own memory invalidates the preflight before any write. The map clock is global: a
+        // change elsewhere leaves the feed's backings and the bytes read as they were, so every change since the stamp is read from the
+        // exact log and must miss the planes and HTILE.
+        let ranges: Vec<(u64, u64)> = e.backing_ranges().collect();
+        let hold = map_hold(change.generation, &ranges, crate::mem::sparse_poll_changes_since,
+            || crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire));
+        if hold != MapHold::Held {
+            self.trace_depth_failure("map_remap_moved", false, || {
+                format!("owner={base:#x} stamp={} map_gen_now={} ranges={ranges:x?} hold={hold:x?}", change.generation,
+                    crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire))
+            });
             return Err(SOURCE_UNPROVEN);
         }
         let (image, aspects) = (e.image, e.aspect);
@@ -1265,11 +1439,17 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
             if !direct_backing_current(data) || io.arena.gpu_written(range)
                 || self.contents.ledger.homes.has_skipped_writer(range.base, range.base + range.len)
             {
+                self.trace_depth_failure("map_preserved_writer", false, || {
+                    format!("owner={:#x} region={r:?} range={range:x?} source={data:x?}", addressing.plane_base)
+                });
                 return Err(SOURCE_UNPROVEN);
             }
             return Ok(Some(i));
         }
         if exists || self.depth_bindings.depth_moves.lost.iter().any(|&(p, old)| p == r.plane && same_allocation(old, data)) {
+            self.trace_depth_failure("map_preserved_incompatible", false, || {
+                format!("owner={:#x} region={r:?} source={data:x?} htile={htile:x?} candidate={exists}", addressing.plane_base)
+            });
             return Err(SOURCE_UNPROVEN);
         }
         Ok(None)
@@ -1331,12 +1511,28 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
     /// A dense image is updated only at samples corresponding to changed
     /// guest components. Padding never becomes a Vulkan write.
     pub(super) fn dense_depth_remap(&mut self, io: &mut Io<'_>, base: u64, events: &[super::MapEvent]) -> Result<(u32, u32), &'static str> {
+        let result = self.dense_depth_parts(io, base, events);
+        if result == Err(SOURCE_UNPROVEN) {
+            self.trace_depth_failure("map_dense_unproven", false, || {
+                let held = self.active.surfaces.get(&base).map(|e| (e.dense.is_some(), e.depth_layout.is_some(), e.samples));
+                format!("owner={base:#x} events={} last_generation={:?} map_gen_now={} held_dense_layout_samples={held:?}",
+                    events.len(), events.last().map(|e| e.map_gen), crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire))
+            });
+        }
+        result
+    }
+
+    fn dense_depth_parts(&mut self, io: &mut Io<'_>, base: u64, events: &[super::MapEvent]) -> Result<(u32, u32), &'static str> {
         let e = self.active.surfaces.get(&base).ok_or(SOURCE_UNPROVEN)?;
         let d = e.dense.as_ref().ok_or(SOURCE_UNPROVEN)?;
         let proof = e.depth_layout.ok_or(SOURCE_UNPROVEN)?;
         if e.volume { return Err(DsPlane::Depth.layout_error()) }
         let generation = events.last().map(|e| e.map_gen).ok_or(SOURCE_UNPROVEN)?;
-        let incoming = depth_runs(proof, generation).ok_or(SOURCE_UNPROVEN)?;
+        let incoming = depth_runs(proof, generation).ok_or_else(|| {
+            self.trace_depth_failure("map_dense_snapshot", false, || format!("owner={base:#x} generation={generation} layout={proof:x?}"));
+            SOURCE_UNPROVEN
+        })?;
+        let old = d.depth_runs.as_deref().unwrap_or(&[]);
         let mut changed = RangeSet::default();
         for event in events { changed.add(event.start, event.end) }
         let log_lost = events.iter().any(|e| e.start == 0 && e.end == u64::MAX);
@@ -1353,6 +1549,24 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
             for (lo, hi) in io.arena.non_resident_spans(plane) { absent.add(lo, hi) }
             for layer in 0..e.layers {
                 let range = p.layer_range(layer).ok_or(which.layout_error())?;
+                if log_lost {
+                    let sub = (layer, 1);
+                    let levels = (0, e.levels.saturating_sub(1));
+                    let metadata = p.htile_layers(sub);
+                    let ordered = |r: GuestRange| !io.arena.gpu_written(r)
+                        && !self.contents.ledger.homes.has_skipped_writer(r.base, r.base + r.len);
+                    if p.is_plain() == metadata.is_none()
+                        && unchanged_dense_backing(old, &incoming, range, metadata)
+                        && !absent.overlaps(range.base, range.base + range.len)
+                        && !e.stale && !self.refill_view_owed(base, levels, sub) && ordered(range)
+                        && metadata.is_none_or(|r| ordered(r) && !io.arena.non_resident(r)
+                            && self.refills.meta.find(r.base, r.base + r.len) == metaclear::Found::None)
+                        && self.contents.ledger.unproven_of(base, range.base, levels.0, levels.1,
+                            sub, e.holes_for_plane(which, sub), e.incomplete).is_none()
+                    {
+                        continue;
+                    }
+                }
                 let htile = p.raw_metadata(layer)?;
                 if !changed.overlaps(range.base, range.base + range.len)
                     && htile.is_none_or(|(r, _)| !changed.overlaps(r.base, r.base + r.len)) { continue }
@@ -1360,9 +1574,12 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                     let m = native.mips.get(level).ok_or(which.layout_error())?;
                     let extent = (m.texel_w, m.texel_h);
                     let selected = dense_regions(&native, plane.base, which, layer, level, e.samples, &changed,
-                        htile.map(|(r, _)| r), &absent, d.depth_runs.as_deref().unwrap_or(&[]), &incoming, log_lost)?;
+                        htile.map(|(r, _)| r), &absent, old, &incoming, log_lost)?;
                     for (region, action) in selected {
                         if action.unknown {
+                            self.trace_depth_failure("map_dense_components", false, || {
+                                format!("owner={base:#x} region={region:?} generation={generation} overflow={log_lost} data={range:x?} htile={htile:x?} old_runs={} new_runs={}", old.len(), incoming.len())
+                            });
                             upload.refused.push((region, SOURCE_UNPROVEN));
                         }
                         if action.zero != 0 {
@@ -1440,7 +1657,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
             match source {
                 SingleIngest::Raw => {
                     let staged = upload.staged.len();
-                    let result = gather_rectangle(self, arena, layout, plane.range().base, r, e.samples, mask, &mut upload.staged)
+                    let result = gather_rectangle(self, arena, layout, plane.range().base, r, e, mask, &mut upload.staged)
                         .and_then(|job| {
                             let data = &upload.staged[job.offset as usize..];
                             if e.samples == 1 {
@@ -1476,7 +1693,18 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                     let job = stage_constant(layout, r, e.samples, mask, &bytes, &mut upload.staged)?;
                     upload.push_samples(r, job, e.samples);
                 }
-                SingleIngest::Refuse(why) => upload.refused.push((r, why)),
+                SingleIngest::Refuse(why) => {
+                    if why == CLEAR_VALUE_UNPROVEN {
+                        self.trace_depth_failure("map_htile_missing_clear", false, || {
+                            let producers = &self.depth_bindings.depth_moves.clear_producers;
+                            let alike = producers.iter().filter(|s| s.plane == r.plane && s.format == e.format && s.layer == r.layer && s.layout == plane).count();
+                            format!("owner={:#x} region={r:?} metadata={:x?} epoch={} producers={} alike={alike} producer_writer={:?} map_gen={}",
+                                plane.range().base, plane.htile_layers((r.layer, 1)), self.stand.epoch, producers.len(),
+                                producers.first().map(|s| s.writer), crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire))
+                        });
+                    }
+                    upload.refused.push((r, why));
+                }
             }
         }
         Ok(())
@@ -1730,8 +1958,8 @@ pub(super) mod tests {
         assert_eq!(target.samples, 1);
         let bind = htile_bind(&regs, &target);
         let proof = DepthLayout::for_target(&target, Some(&bind), None).unwrap();
-        let layout = proof.depth.raw_db_layout(DsPlane::Depth, false).unwrap();
-        let (htile, _tiled_stencil) = proof.depth.raw_metadata(0).unwrap().unwrap();
+        let layout = proof.dz().raw_db_layout(DsPlane::Depth, false).unwrap();
+        let (htile, _tiled_stencil) = proof.dz().raw_metadata(0).unwrap().unwrap();
         let off = (htile.base - target.base) as usize;
         let mut arena = OneRun { base: target.base, bytes: vec![0; off + htile.len as usize], save_holes: Vec::new() };
         for word in arena.bytes[off..].chunks_exact_mut(4) { word.copy_from_slice(&0xfu32.to_le_bytes()); }
@@ -1744,11 +1972,65 @@ pub(super) mod tests {
                 arena.bytes[late..late + 4].copy_from_slice(&0x10u32.to_le_bytes());
             }
             let mut upload = Incoming::default();
-            let result = store.ingest_incoming(&arena, &mut MetadataCache::default(), &mut upload, &e, proof.depth, &layout, r, (target.width, target.height), 1, None);
+            let result = store.ingest_incoming(&arena, &mut MetadataCache::default(), &mut upload, &e, proof.dz(), &layout, r, (target.width, target.height), 1, None);
             assert!(result.is_ok());
             assert!(!upload.transfers.is_empty());
             assert_eq!(!upload.refused.is_empty(), damaged);
         }
+    }
+
+    fn far(g: u64) -> (u64, u64, u64) { (g, 0x40_0000 + g * 0x1_0000, 0x41_0000 + g * 0x1_0000) }
+
+    fn log_of(through: u64, events: &[(u64, u64, u64)]) -> impl Fn(u64) -> Option<(u64, Vec<(u64, u64, u64)>)> + '_ {
+        move |from| Some((through, events.iter().copied().filter(|e| e.0 > from).collect()))
+    }
+
+    #[test]
+    fn depthmap66_changes_outside_the_image_leave_the_stamp_standing() {
+        let ranges = [(0x1000, 0x1000), (0x8000, 0x400)];
+        let mut events: Vec<_> = (11..=19).map(far).collect();
+        events.extend([(20, 0x800, 0x1000), (21, 0x2000, 0x8000), (22, 0x8400, 0x9000)]);
+        assert_eq!(map_hold(10, &ranges, log_of(22, &events), || 22), MapHold::Held);
+        let nolog = |_: u64| -> Option<(u64, Vec<(u64, u64, u64)>)> { panic!("the log was read") };
+        assert_eq!(map_hold(10, &[], nolog, || 10), MapHold::Held);
+    }
+
+    #[test]
+    fn depthmap66_a_change_over_a_plane_or_htile_refuses() {
+        let ranges = [(0x1000, 0x1000), (0x8000, 0x400)];
+        for hit in [(15, 0x1ff0, 0x2010), (15, 0xfff, 0x1001), (15, 0x83ff, 0x9000), (15, 0, u64::MAX)] {
+            let mut events: Vec<_> = (11..15).map(far).collect();
+            events.push(hit);
+            events.extend((16..=18).map(far));
+            assert_eq!(map_hold(10, &ranges, log_of(18, &events), || 18),
+                MapHold::Touched { generation: 15, start: hit.1, end: hit.2 }, "{hit:x?}");
+        }
+    }
+
+    #[test]
+    fn depthmap66_a_lost_log_or_missing_ranges_refuse() {
+        let lost = |_: u64| -> Option<(u64, Vec<(u64, u64, u64)>)> { None };
+        assert_eq!(map_hold(10, &[(0x1000, 0x1000)], lost, || 11), MapHold::LogLost);
+        let events = [far(11)];
+        assert_eq!(map_hold(10, &[], log_of(11, &events), || 11), MapHold::Unbounded);
+    }
+
+    #[test]
+    fn depthmap66_a_change_published_during_the_look_is_checked_too() {
+        let ranges = [(0x1000, 0x1000)];
+        let log = |events: Vec<(u64, u64, u64)>| move |from: u64| {
+            let through = if from < 12 { 12 } else { 13 };
+            Some((through, events.iter().copied().filter(|e| e.0 > from && e.0 <= through).collect::<Vec<_>>()))
+        };
+        let mut clock = [12u64, 13, 13].into_iter();
+        assert_eq!(map_hold(10, &ranges, log((11..=13).map(far).collect()), || clock.next().unwrap()), MapHold::Held);
+        let mut clock = [12u64, 13].into_iter();
+        let mut late: Vec<_> = (11..=12).map(far).collect();
+        late.push((13, 0x1800, 0x1900));
+        assert_eq!(map_hold(10, &ranges, log(late), || clock.next().unwrap()),
+            MapHold::Touched { generation: 13, start: 0x1800, end: 0x1900 });
+        let churn = |from: u64| Some((from + 1, vec![far(from + 1)]));
+        assert_eq!(map_hold(10, &ranges, churn, || u64::MAX), MapHold::Racing);
     }
 
     #[test]
@@ -1781,6 +2063,51 @@ pub(super) mod tests {
         assert_eq!(tiles.iter().map(|(r, state)| (r.offset.x, r.extent.width, r.extent.height, *state)).collect::<Vec<_>>(),
             vec![(6, 2, 4, TileSource::Expanded), (8, 8, 4, TileSource::Unproven(CLEAR_VALUE_UNPROVEN)),
                 (16, 3, 4, TileSource::Unproven(name::IMAGE_GUEST_BYTES_COMPRESSED))]);
+    }
+
+    #[test]
+    fn depthslice8_dense_overflow_requires_unchanged_protected_backing() {
+        let data = GuestRange { base: 0x100000, len: 0x10000 };
+        let htile = GuestRange { base: 0x200000, len: 0x4000 };
+        let run = |range: GuestRange, physical| BackingRun {
+            guest: range.base, writer_protected: true,
+            backing: DirectBacking { physical, len: range.len, lifetime: 1, exposure: 2 },
+        };
+        let old = [run(data, 0x400000), run(htile, 0x500000)];
+        assert!(unchanged_dense_backing(&old, &old, data, Some(htile)));
+        let mut now = old;
+        now[1].backing.exposure += 1;
+        assert!(unchanged_dense_backing(&old, &now, data, None));
+        assert!(!unchanged_dense_backing(&old, &now, data, Some(htile)));
+        now = old;
+        now[0].backing.lifetime += 1;
+        assert!(!unchanged_dense_backing(&old, &now, data, Some(htile)));
+        now = old;
+        now[0].writer_protected = false;
+        assert!(!unchanged_dense_backing(&old, &now, data, Some(htile)));
+        assert!(!unchanged_dense_backing(&old, &old[1..], data, Some(htile)));
+    }
+
+    #[test]
+    fn depthslice8_dense_overflow_compares_split_protected_backings() {
+        let start = 0x100000;
+        let run = |guest, physical, len, lifetime| BackingRun {
+            guest, writer_protected: true,
+            backing: DirectBacking { physical, len, lifetime, exposure: 2 },
+        };
+        let old = [run(start, 0x400000, 0x2000, 1), run(start + 0x2000, 0x600000, 0x2000, 2)];
+        let now = [run(start, 0x400000, 0x1000, 1), run(start + 0x1000, 0x401000, 0x1000, 1), old[1]];
+        let data = GuestRange { base: start, len: 0x4000 };
+        assert!(super::super::feed::find_protected_backing(&old, start, start + data.len).is_none());
+        assert!(unchanged_dense_backing(&old, &old, data, None));
+        assert!(unchanged_dense_backing(&old, &now, data, None));
+        assert!(unchanged_dense_backing(&now, &old, data, None));
+        let mut moved = now;
+        moved[2].backing.physical += 0x1000;
+        assert!(!unchanged_dense_backing(&old, &moved, data, None));
+        let mut gap = now;
+        gap[1].guest += 0x100;
+        assert!(!unchanged_dense_backing(&old, &gap, data, None));
     }
 
     #[test]
@@ -1904,6 +2231,40 @@ pub(in crate::gpu::native_frame::images) fn htile_offset(width: u32, samples: u3
     usize::try_from(block.checked_mul(BLOCK_BYTES)?.checked_add(byte)?).ok()
 }
 
+/// The words `gpudetile::Job` gathers the HTILE dwords of one array slice with, in tight rows of one dword a tile (covdbz4, the shading rate
+/// attachment of a pass): the kernel's address is the same XOR-linear rule `htile_offset` is, in tile units (a tile is the 8 x 8 pixels one HTILE
+/// dword covers, so a pattern mask of the table is its pixel mask shifted right by 3, and the block is 128 x 64 tiles of 4 bytes, 32 KiB).
+/// `src` is byte 0 of the slice (the base plus `layer` slices), and the layer index enters only through the slice word (the parity of
+/// `layer & zm` of each table row, as `htile_offset`). None for a sample count the table does not have. Words: [src_off, w, h, tx, ty,
+/// pitch_blocks, shifts (block_log2 15, lw 7, lh 6, elem_log2 2), count, slice word, lo, hi, slab, masks x | y << 16 of address bits 0 to 15].
+pub(in crate::gpu::native_frame::images) fn htile_rate_gather(width: u32, height: u32, samples: u32, layer: u32) -> Option<[u32; 28]> {
+    let table = match samples {
+        1 | 2 | 4 => &HTILE_1_2_4,
+        8 => &HTILE_8,
+        _ => return None,
+    };
+    let (tw, th) = (width.div_ceil(TILE_WIDTH), height.div_ceil(TILE_WIDTH));
+    if tw == 0 || th == 0 {
+        return None;
+    }
+    let pitch = width.div_ceil(BLOCK_WIDTH);
+    let bytes = u64::from(pitch) * u64::from(height.div_ceil(BLOCK_HEIGHT)) * BLOCK_BYTES;
+    let mut words = [0u32; 28];
+    words[1] = tw;
+    words[2] = th;
+    words[5] = pitch;
+    // Elements of 4 bytes (log2 2) in blocks of 2^15 bytes: 128 x 64 tiles.
+    words[6] = 15 | 7 << 8 | 6 << 16 | 2 << 24;
+    words[7] = tw.checked_mul(th)?;
+    words[10] = u32::try_from(bytes).ok()?;
+    for (bit, &(xm, ym, zm)) in table.iter().enumerate() {
+        let at = bit + 2;
+        words[8] |= ((layer & zm).count_ones() & 1) << at;
+        words[12 + at] = (xm >> 3) | ((ym >> 3) << 16);
+    }
+    Some(words)
+}
+
 fn expanded(word: u32, plane: DsPlane, tiled_stencil: bool) -> bool {
     // AMD PAL Gfx9Htile::GetInitialValue: ZMask=0xf means "No Z
     // compression", SMem=0x3 "No stencil compression" in the Z/S layout.
@@ -2015,4 +2376,48 @@ fn prove_expanded(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    /// The kernel's address arithmetic for a thin layout (the one `gpudetile` tests as `emulate`), on the words `htile_rate_gather` gives.
+    fn gathered(w: &[u32; 28], el: u32) -> u64 {
+        let (src_off, ww, pitch, shifts, zxor) = (w[0], w[1], w[5], w[6], w[8]);
+        let (bl, lw, lh) = (shifts & 0xff, (shifts >> 8) & 0xff, (shifts >> 16) & 0xff);
+        let (x, y) = (el % ww, el / ww);
+        let mut inner = 0u32;
+        for i in 0..16 {
+            let m = w[12 + i];
+            inner |= (((x & (m & 0xffff)).count_ones() + (y & (m >> 16)).count_ones()) & 1) << i;
+        }
+        u64::from(src_off) + ((u64::from(y >> lh) * u64::from(pitch) + u64::from(x >> lw)) << bl) + u64::from(inner ^ zxor)
+    }
+
+    /// The gather words reproduce `htile_offset` for every tile, in every table (1, 2, 4 and 8 samples) and slice index of a few extents, among
+    /// them sizes that are not a whole block and a width of more than one block row.
+    #[test]
+    fn covdbz4_the_htile_gather_words_reproduce_the_htile_offset_of_every_tile() {
+        let mut checked = 0u64;
+        for (width, height) in [(64u32, 64u32), (130, 77), (1032, 100), (1920, 1080), (2048, 600), (7, 5)] {
+            for samples in [1u32, 2, 4, 8] {
+                for layer in [0u32, 1, 3, 6, 15] {
+                    let w = htile_rate_gather(width, height, samples, layer).expect("words");
+                    let (tw, th) = (w[1], w[2]);
+                    assert_eq!(w[7], tw * th);
+                    for el in 0..tw * th {
+                        let (x, y) = (el % tw, el / tw);
+                        let want = htile_offset(width, samples, layer, x * TILE_WIDTH, y * TILE_WIDTH).expect("offset") as u64;
+                        assert_eq!(gathered(&w, el), want, "{width}x{height} samples {samples} layer {layer} tile {x},{y}");
+                        assert!(gathered(&w, el) < u64::from(w[10]), "inside the slice bytes");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 100_000, "{checked}");
+        assert!(htile_rate_gather(64, 64, 3, 0).is_none());
+        assert!(htile_rate_gather(0, 64, 1, 0).is_none());
+    }
 }

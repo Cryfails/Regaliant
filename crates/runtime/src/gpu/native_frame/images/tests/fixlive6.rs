@@ -99,20 +99,20 @@ fn fixlive6_plain_load_reaches_base_level() {
 #[test]
 fn fixlive6_never_held_level_is_not_filled_not_written_never() {
     let (mut s, _a) = store((0, 0));
-    assert!(!s.level_never_held(BASE, entry_of(&s), 0), "the creating view filled it");
-    assert!(s.level_never_held(BASE, entry_of(&s), 1));
-    assert!(s.level_never_held(BASE, entry_of(&s), 2));
-    assert!(!s.level_never_held(BASE, entry_of(&s), 3), "past the chain");
-    assert_eq!(s.never_held_mask(BASE, entry_of(&s)), 0b110);
+    assert!(!s.level_never_held(BASE, entry_of(&s), 0, META_TEXTURE), "the creating view filled it");
+    assert!(s.level_never_held(BASE, entry_of(&s), 1, META_TEXTURE));
+    assert!(s.level_never_held(BASE, entry_of(&s), 2, META_TEXTURE));
+    assert!(!s.level_never_held(BASE, entry_of(&s), 3, META_TEXTURE), "past the chain");
+    assert_eq!(s.never_held_mask(BASE, entry_of(&s), META_TEXTURE), 0b110);
     // A writer of this frame, recorded or refused, takes the level out.
     s.contents.ledger.refuse_levels(BASE, 1, 1, (0, 2));
-    assert_eq!(s.never_held_mask(BASE, entry_of(&s)), 0b100);
+    assert_eq!(s.never_held_mask(BASE, entry_of(&s), META_TEXTURE), 0b100);
     s.contents.ledger.record_levels(BASE, 2, 2, (0, 2));
-    assert_eq!(s.never_held_mask(BASE, entry_of(&s)), 0);
+    assert_eq!(s.never_held_mask(BASE, entry_of(&s), META_TEXTURE), 0);
     // The frame's rows expire at the frame's end, the levels they named stay written (the book).
     s.fold_written_levels();
     s.contents.ledger = Default::default();
-    assert_eq!(s.never_held_mask(BASE, entry_of(&s)), 0);
+    assert_eq!(s.never_held_mask(BASE, entry_of(&s), META_TEXTURE), 0);
     assert_eq!(s.contents.written_levels.get(&BASE), Some(&0b110));
     // The book is added to only while a surface holds the base: a surface made fresh over the memory starts a new book.
     s.active.surfaces.remove(&BASE);
@@ -134,9 +134,9 @@ fn fixlive6_a_surface_the_engine_cannot_vouch_for_is_never_asked() {
             1 => e.metadata = true,
             _ => e.incomplete = true,
         }
-        assert_eq!(s.never_held_mask(BASE, entry_of(&s)), 0, "{what}");
-        assert!(s.never_held_cells(&a, BASE, (0, 2), (0, 2)).is_none(), "{what}");
-        assert!(!s.serves_never_held(BASE, (1, 2), (0, 2)), "{what}");
+        assert_eq!(s.never_held_mask(BASE, entry_of(&s), META_TEXTURE), 0, "{what}");
+        assert!(s.never_held_cells(&a, BASE, (0, 2), (0, 2), META_TEXTURE).is_none(), "{what}");
+        assert!(!s.serves_never_held(BASE, (1, 2), (0, 2), META_TEXTURE), "{what}");
         done(s);
     }
 }
@@ -144,18 +144,18 @@ fn fixlive6_a_surface_the_engine_cannot_vouch_for_is_never_asked() {
 #[test]
 fn fixlive6_the_view_is_served_only_when_every_unproven_level_is_never_held() {
     let (mut s, a) = store((0, 0));
-    assert!(s.serves_never_held(BASE, (0, 2), (0, 2)));
-    assert!(s.serves_never_held(BASE, (1, 1), (0, 2)));
-    assert!(!s.serves_never_held(BASE, (0, 0), (0, 2)), "nothing of level 0 is never held");
+    assert!(s.serves_never_held(BASE, (0, 2), (0, 2), META_TEXTURE));
+    assert!(s.serves_never_held(BASE, (1, 1), (0, 2), META_TEXTURE));
+    assert!(!s.serves_never_held(BASE, (0, 0), (0, 2), META_TEXTURE), "nothing of level 0 is never held");
     // A level a recorded write covered is proven: the view serves the one that is left.
     s.contents.ledger.record_levels(BASE, 1, 1, (0, 2));
-    assert!(s.serves_never_held(BASE, (0, 2), (0, 2)));
-    assert!(!s.serves_never_held(BASE, (1, 1), (0, 2)));
-    assert_eq!(s.never_held_cells(&a, BASE, (0, 2), (0, 2)), Some(vec![(2, 0), (2, 1)]));
+    assert!(s.serves_never_held(BASE, (0, 2), (0, 2), META_TEXTURE));
+    assert!(!s.serves_never_held(BASE, (1, 1), (0, 2), META_TEXTURE));
+    assert_eq!(s.never_held_cells(&a, BASE, (0, 2), (0, 2), META_TEXTURE), Some(vec![(2, 0), (2, 1)]));
     // A level a refused writer would have written is written: read_before_write keeps its root, nothing is served.
     s.contents.ledger.refuse_levels(BASE, 2, 2, (0, 2));
-    assert!(!s.serves_never_held(BASE, (0, 2), (0, 2)));
-    assert!(!s.serves_never_held(BASE, (2, 2), (0, 2)));
+    assert!(!s.serves_never_held(BASE, (0, 2), (0, 2), META_TEXTURE));
+    assert!(!s.serves_never_held(BASE, (2, 2), (0, 2), META_TEXTURE));
     assert_eq!(view_levels_check((0, 0), 2, 2, false, true, |l| s.contents.ledger.level_recorded(BASE, l, (0, 2)), |l| s.contents.ledger.refused.contains(&(BASE, l, 0))), Some(hole::READ_BEFORE_WRITE));
     done(s);
 }
@@ -165,7 +165,7 @@ fn fixlive6_never_held_level_is_served_from_the_arena() {
     let (mut s, a) = store((0, 0));
     s.refills.transfer_caps = Some(TransferCaps::default());
     // The pass reaches levels 1 and 2 of both layers: four cells, nothing written them.
-    let cells = s.never_held_cells(&a, BASE, (1, 2), (0, 2)).expect("the arena's cells");
+    let cells = s.never_held_cells(&a, BASE, (1, 2), (0, 2), META_TEXTURE).expect("the arena's cells");
     assert_eq!(cells, vec![(1, 0), (1, 1), (2, 0), (2, 1)]);
     assert!(s.refills.refill.record(BASE).is_none());
     let added = s.owe_never_held(BASE, cells.clone());
@@ -192,7 +192,7 @@ fn fixlive6_gpu_written_level_routes_device_and_a_device_without_detile_refuses_
     // A recorded command wrote the memory of level 1, layer 0 (a buffer write): the arena's device copy holds it.
     let (lo, hi) = span(&s, 1, 0);
     a.record_device_write(range(lo, hi));
-    let cells = s.never_held_cells(&a, BASE, (1, 2), (0, 2)).expect("cells");
+    let cells = s.never_held_cells(&a, BASE, (1, 2), (0, 2), META_TEXTURE).expect("cells");
     s.owe_never_held(BASE, cells);
     let routes = |s: &NativeImages, detile: bool| s.refill_plan(&a, BASE, (1, 2), (0, 2), TransferCaps::default(), &move || detile);
     let plan = routes(&s, true).unwrap().expect("plan");
@@ -210,18 +210,18 @@ fn fixlive6_an_arena_that_cannot_vouch_for_the_bytes_serves_nothing() {
     let (s, a) = store((0, 0));
     let (lo, hi) = span(&s, 1, 0);
     let held = a.with_save_hole(range(lo, hi), "image_contents");
-    assert!(s.never_held_cells(&held, BASE, (1, 1), (0, 2)).is_none());
-    assert!(s.never_held_cells(&held, BASE, (2, 2), (0, 2)).is_some(), "the other level is the arena's");
+    assert!(s.never_held_cells(&held, BASE, (1, 1), (0, 2), META_TEXTURE).is_none());
+    assert!(s.never_held_cells(&held, BASE, (2, 2), (0, 2), META_TEXTURE).is_some(), "the other level is the arena's");
     // The save's hole at the base itself.
     let (s2, a2) = store((0, 0));
     let held2 = a2.with_save_hole(range(BASE, BASE + 1), "target_dcc");
-    assert!(s2.never_held_cells(&held2, BASE, (1, 2), (0, 2)).is_none());
+    assert!(s2.never_held_cells(&held2, BASE, (1, 2), (0, 2), META_TEXTURE).is_none());
     // A skipped command wrote the memory after a recorded write (`refills.voided`).
     let (mut s3, a3) = store((0, 0));
     let (lo3, hi3) = span(&s3, 1, 1);
     s3.refills.voided.add(lo3, hi3);
-    assert!(s3.never_held_cells(&a3, BASE, (1, 1), (0, 2)).is_none());
-    assert!(s3.never_held_cells(&a3, BASE, (1, 1), (0, 1)).is_some(), "layer 0 of the level is not over the voided bytes");
+    assert!(s3.never_held_cells(&a3, BASE, (1, 1), (0, 2), META_TEXTURE).is_none());
+    assert!(s3.never_held_cells(&a3, BASE, (1, 1), (0, 1), META_TEXTURE).is_some(), "layer 0 of the level is not over the voided bytes");
     done(s);
     done(s2);
     done(s3);
@@ -234,8 +234,8 @@ fn fixlive6_written_level_keeps_its_refusal() {
     s.contents.ledger.record_levels(BASE, 1, 1, (0, 2));
     s.fold_written_levels();
     s.contents.ledger = Default::default();
-    assert!(!s.serves_never_held(BASE, (0, 2), (0, 2)));
-    assert!(s.never_held_cells(&a, BASE, (1, 2), (0, 2)).is_none());
+    assert!(!s.serves_never_held(BASE, (0, 2), (0, 2), META_TEXTURE));
+    assert!(s.never_held_cells(&a, BASE, (1, 2), (0, 2), META_TEXTURE).is_none());
     assert_eq!(view_levels_check((0, 0), 1, 1, false, true, |_| false, |_| false), Some(name::TEXTURE_VIEW_UNFILLED));
     done(s);
 }
@@ -255,7 +255,7 @@ fn fixlive6_sync_skips_never_held_levels() {
     // A layer with no level the image holds is the arena's: nothing is refused and nothing is owed.
     let (mut s2, a2) = store((1, 0));
     s2.active.surfaces.get_mut(&BASE).unwrap().native_made = true;
-    assert_eq!(s2.never_held_mask(BASE, entry_of(&s2)), 0b111);
+    assert_eq!(s2.never_held_mask(BASE, entry_of(&s2), META_TEXTURE), 0b111);
     assert_eq!(s2.guest_sync_refusal_of(&a2, layer0), None);
     assert!(!s2.guest_sync_owed_of(&a2, layer0));
     // A whole chain nothing of which is never held: today's answer (level 1 and 2 unproven, filled by nothing).
@@ -284,9 +284,9 @@ fn fixlive6_nothing_changes_for_a_whole_chain() {
     // An image whose creating view filled every level: no level is never held, no cell is owed, the sync is asked as it was.
     let (mut s, a) = store((0, 2));
     s.active.surfaces.get_mut(&BASE).unwrap().native_made = true;
-    assert_eq!(s.never_held_mask(BASE, entry_of(&s)), 0);
-    assert!(!s.serves_never_held(BASE, (0, 2), (0, 2)));
-    assert!(s.never_held_cells(&a, BASE, (0, 2), (0, 2)).is_none());
+    assert_eq!(s.never_held_mask(BASE, entry_of(&s), META_TEXTURE), 0);
+    assert!(!s.serves_never_held(BASE, (0, 2), (0, 2), META_TEXTURE));
+    assert!(s.never_held_cells(&a, BASE, (0, 2), (0, 2), META_TEXTURE).is_none());
     assert!(s.refill_plan(&a, BASE, (0, 2), (0, 2), TransferCaps::default(), &|| true).unwrap().is_none());
     assert!(s.refills.refill.is_idle());
     done(s);
@@ -299,17 +299,17 @@ fn fixlive6_pyramid_chain_follow_on() {
     let (mut s, _a) = store((0, 0));
     // Before the first pass stored it, level 1 is unproven (texture_view_unfilled) and is the arena's.
     assert_eq!(check(&s, 1), Some(name::TEXTURE_VIEW_UNFILLED));
-    assert!(s.serves_never_held(BASE, (1, 1), (0, 2)));
+    assert!(s.serves_never_held(BASE, (1, 1), (0, 2), META_TEXTURE));
     // The first pass ran and recorded its store: the second pass's read of level 1 needs nothing.
     s.contents.ledger.record_levels(BASE, 1, 1, (0, 2));
     assert_eq!(check(&s, 1), None);
-    assert!(!s.serves_never_held(BASE, (1, 1), (0, 2)));
+    assert!(!s.serves_never_held(BASE, (1, 1), (0, 2), META_TEXTURE));
     // The first pass was refused instead: the second pass names read_before_write, and nothing is served over the refused writer.
     let (mut r, ra) = store((0, 0));
     r.contents.ledger.refuse_levels(BASE, 1, 1, (0, 2));
     assert_eq!(check(&r, 1), Some(hole::READ_BEFORE_WRITE));
-    assert!(!r.serves_never_held(BASE, (1, 1), (0, 2)));
-    assert!(r.never_held_cells(&ra, BASE, (1, 1), (0, 2)).is_none());
+    assert!(!r.serves_never_held(BASE, (1, 1), (0, 2), META_TEXTURE));
+    assert!(r.never_held_cells(&ra, BASE, (1, 1), (0, 2), META_TEXTURE).is_none());
     done(s);
     done(r);
 }

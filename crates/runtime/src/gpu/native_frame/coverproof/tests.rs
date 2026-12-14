@@ -149,7 +149,7 @@ fn raster() -> Raster {
 }
 
 fn run(vs: &VsPos, user: &[u32; 32], vertices: u32, r: &Raster) -> Result<Rect, &'static str> {
-    must_rect(&Draw { vs, user, vertices, instances: 1, raster: r, kill_enable: false, mem: None })
+    must_rect(&Draw { vs, user, first_vertex: 0, vertices, instances: 1, raster: r, kill_enable: false, mem: None })
 }
 
 const USER: [u32; 32] = [0; 32];
@@ -184,6 +184,30 @@ fn the_title_quad_as_a_strip_covers_the_whole_level_and_a_scissor_narrows_it() {
     let mut r = raster();
     r.target = (50, 60);
     assert_eq!(run(&vs, &USER, 4, &r), Ok((0, 0, 50, 60)));
+}
+
+fn run_reach(vs: &VsPos, vertices: u32, r: &Raster) -> Result<(Rect, bool), &'static str> {
+    must_rect_reach(&Draw { vs, user: &USER, first_vertex: 0, vertices, instances: 1, raster: r, kill_enable: false, mem: None })
+}
+
+#[test]
+fn an_integer_rectangle_reaches_only_its_cover_and_a_half_pixel_edge_or_one_triangle_does_not() {
+    let vs = quad();
+    // The quad on a 32 x 32 viewport of a 64 x 64 target: exactly pixels 0..32 and nothing beyond.
+    let mut r = raster();
+    r.viewport = [0.0, 0.0, 32.0, 32.0];
+    assert_eq!(run_reach(&vs, 4, &r), Ok(((0, 0, 32, 32), true)));
+    assert_eq!(run(&vs, &USER, 4, &r), Ok((0, 0, 32, 32)));
+    r.scissor = (4, 2, 20, 30);
+    assert_eq!(run_reach(&vs, 4, &r), Ok(((4, 2, 20, 30), true)));
+    // Edges on half pixels: the cover is the whole pixels, the edge pixels may have covered samples too.
+    let mut r = raster();
+    r.viewport = [0.5, 0.0, 32.0, 32.0];
+    assert_eq!(run_reach(&vs, 4, &r), Ok(((1, 0, 32, 32), false)));
+    // One triangle proves its region only, never its reach.
+    let mut r = raster();
+    r.topology = vk::PrimitiveTopology::TRIANGLE_LIST;
+    assert_eq!(run_reach(&big_triangle(), 3, &r), Ok(((0, 0, 64, 64), false)));
 }
 
 #[test]
@@ -243,10 +267,21 @@ fn an_interior_quad_with_fractional_edges_covers_the_pixels_inside_it() {
 
 #[test]
 fn a_quad_with_an_inexact_corner_is_refused_and_a_triangle_needs_a_pixel_of_margin() {
-    // x1 = 0.5 + 2^-12 puts 32 * x1 + 32 off the 1/16 grid: not exact.
     let vs = vertex(&user_quad_program()).expect("a quad of user words");
+    // The edge at 48.0078125 has left every sample center on its original side.
     let u = words(-0.5, 0.5 + 2f32.powi(-12), -0.5, 0.5);
-    assert_eq!(run(&vs, &u, 4, &raster()), Err(name::QUAD_INEXACT));
+    assert_eq!(run(&vs, &u, 4, &raster()), Ok((16, 16, 48, 48)));
+    let mut r = raster();
+    r.scissor = (17, 17, 40, 40);
+    assert_eq!(run(&vs, &u, 4, &r), Ok((17, 17, 40, 40)));
+    // A displacement beyond half a grid step needs the general margin
+    // on the uncertain right edge. The full draw cannot be inferred.
+    let u = words(-0.5, 0.5 + 5.0 * 2f32.powi(-12), -0.5, 0.5);
+    assert_eq!(run(&vs, &u, 4, &raster()), Err(name::SHAPE));
+    r.scissor = (20, 20, 40, 40);
+    assert_eq!(run(&vs, &u, 4, &r), Ok((20, 20, 40, 40)));
+    r.scissor = (20, 20, 47, 40);
+    assert_eq!(run(&vs, &u, 4, &r), Err(name::SHAPE));
     // The big triangle with a scale just over 4: its far vertices are off the grid, so its hypotenuse through the viewport
     // corner is not enough. A sub-scissor well inside the hypotenuse is proved.
     let vs = vertex(&triangle_program(0x4080_0001, ONE, ONE)).expect("the triangle");
@@ -312,9 +347,9 @@ fn draws_that_must_stay_unproven_do_stay_unproven() {
     assert_eq!(one(&raster(), &vs, 5), Err(name::PRIMS));
     assert_eq!(one(&raster(), &vs, 7), Err(name::DRAW_KIND));
     assert_eq!(one(&raster(), &vs, 2), Err(name::DRAW_KIND));
-    assert_eq!(must_rect(&Draw { vs: &vs, user: &USER, vertices: 4, instances: 0, raster: &raster(), kill_enable: false, mem: None }), Err(name::DRAW_KIND));
+    assert_eq!(must_rect(&Draw { vs: &vs, user: &USER, first_vertex: 0, vertices: 4, instances: 0, raster: &raster(), kill_enable: false, mem: None }), Err(name::DRAW_KIND));
     // KILL_ENABLE.
-    assert_eq!(must_rect(&Draw { vs: &vs, user: &USER, vertices: 4, instances: 1, raster: &raster(), kill_enable: true, mem: None }), Err(name::PS_KILL));
+    assert_eq!(must_rect(&Draw { vs: &vs, user: &USER, first_vertex: 0, vertices: 4, instances: 1, raster: &raster(), kill_enable: true, mem: None }), Err(name::PS_KILL));
     // A viewport that holds no pixel of the scissor.
     let mut r = raster();
     r.scissor = (70, 70, 80, 80);
@@ -426,6 +461,99 @@ fn pixel(parts: &[Vec<u32>]) -> Result<(), &'static str> {
 
 fn colour() -> Vec<Vec<u32>> {
     vec![vop1("v_mov_b32", 0, ONE), exp(0, [0, 0, 0, 0]), vec![ENDPGM]]
+}
+
+// Reduced from the shared RGB pass. Keep the two saved pairs, the actual compare,
+// branch to the first restore, successive restores and packed valid-mask export.
+fn rgb_skip(body: &[Vec<u32>]) -> Vec<Vec<u32>> {
+    let mut code = vec![
+        sop1("s_mov_b64", 26, 126),
+        sop1("s_mov_b64", 24, 126),
+        vopc("v_cmpx_lt_f32", k(0), 0),
+        sopp("s_cbranch_execz", body.iter().map(|part| part.len() as u32).sum()),
+    ];
+    code.extend_from_slice(body);
+    code.extend([
+        sop1("s_mov_b64", 126, 24),
+        vop2("v_cvt_pkrtz_f16_f32", 0, v(0), 1),
+        sop1("s_mov_b64", 126, 26),
+        vec![0xf800_1c0f, 0x0000_0100],
+        vec![ENDPGM],
+    ]);
+    code
+}
+
+#[test]
+fn pixel_exec_restore_proves_the_rgb_export_after_both_paths_rejoin() {
+    // Recorded scalar load widths and destinations, including x16 directly above the outer pair.
+    let body = [
+        vec![0xf40c_000a, 0xfa00_0370],
+        sopp("s_waitcnt", 0xc07f),
+        vec![0xf09c_0208, 0x0080_0d0b],
+        vec![0xf410_070a, 0xfa00_03b0],
+        vec![0xf400_1a8a, 0xfa00_0014],
+        sopp("s_waitcnt", 0xc07f),
+        vec![0x101a_1cf9, 0x0606_260d],
+    ];
+    let program = insts(&rgb_skip(&body));
+    assert_eq!(program[3].branch_target(), Some(program[4 + body.len()].pc));
+    let proved = prove_pixel(&program).unwrap();
+    assert!(proved.covers_color(0, 4, 7, 7));
+    assert!(!proved.covers_color(0, 4, 7, 15));
+    assert_eq!(pixel(&rgb_skip(&[sop1("s_mov_b32", 23, k(0))])), Ok(()));
+}
+
+#[test]
+fn pixel_exec_restore_requires_intact_pairs_on_both_paths() {
+    let mut sdwa = vopc("v_cmp_lt_f32", 249, 0);
+    sdwa.push(0x0606_9800); // SD = 1, SDST = s24
+    for op in [
+        sop1("s_mov_b32", 24, k(0)),
+        sop1("s_mov_b32", 25, k(0)),
+        sop1("s_mov_b32", 27, k(0)),
+        sop1("s_mov_b64", 24, 126), // A new copy from narrowed EXEC cannot count.
+        sop1("s_movreld_b32", 0, k(0)),
+        vec![0xf410_040a, 0xfa00_03b0], // s[16:31]
+        vop1("v_readfirstlane_b32", 25, v(0)),
+        vop3("v_add_co_u32_e64", 26 << 8, v(0), v(1), 0),
+        sdwa,
+    ] {
+        assert_eq!(pixel(&rgb_skip(std::slice::from_ref(&op))), Err(name::PS_EXEC), "{op:x?}");
+    }
+    let mut program = rgb_skip(&[s_load(0, 20)]);
+    program[1] = sopp("s_nop", 0); // Inner save missing.
+    assert_eq!(pixel(&program), Err(name::PS_EXEC));
+    let mut program = rgb_skip(&[s_load(0, 20)]);
+    program.insert(2, sop1("s_mov_b32", 25, k(0))); // Clobber before CMPX.
+    assert_eq!(pixel(&program), Err(name::PS_EXEC));
+}
+
+#[test]
+fn pixel_exec_restore_refuses_partial_exports_kills_and_escapes() {
+    for op in [
+        exp(0, [0; 4]),
+        exp(8, [0; 4]),
+        sopp("s_setkill", 1),
+        sopp("s_cbranch_execz", 2),
+        sopp("s_branch", 1),
+        sop1("s_setpc_b64", 0, 0),
+        sop1("s_mov_b32", 126, k(0)),
+        vopc("v_cmpx_lt_f32", k(0), 0),
+        vec![ENDPGM],
+    ] {
+        assert_eq!(pixel(&rgb_skip(std::slice::from_ref(&op))), Err(name::PS_EXEC), "{op:x?}");
+    }
+    let program = rgb_skip(&[s_load(0, 20)]);
+    for offset in [1, 3, 0xffff, 0x7fff] { // Mid-load, past restore, self, outside the program.
+        let mut bad = program.clone();
+        bad[3] = sopp("s_cbranch_execz", offset);
+        assert_eq!(pixel(&bad), Err(name::PS_EXEC));
+    }
+    for restore in [sopp("s_nop", 0), sop2("s_and_b64", 126, 126, 24), sop1("s_mov_b32", 126, 24)] {
+        let mut bad = program.clone();
+        bad[5] = restore;
+        assert_eq!(pixel(&bad), Err(name::PS_EXEC));
+    }
 }
 
 #[test]
@@ -634,7 +762,7 @@ fn fetch_quad(load: Vec<u32>) -> Vec<Vec<u32>> {
     vec![all_lanes(), load, vop1("v_mov_b32", 3, ONE), exp(12, [0, 1, 2, 3]), vec![ENDPGM]]
 }
 
-fn fetch_vs() -> VsPos {
+pub(in crate::gpu::native_frame) fn fetch_vs() -> VsPos {
     vertex(&fetch_quad(mubuf("buffer_load_format_xyz", 0, 5, 8, k(0), true, false, 0))).expect("a fetched position")
 }
 
@@ -647,7 +775,7 @@ fn screen() -> Raster {
 }
 
 fn run_mem(vs: &VsPos, user: &[u32; 32], mem: &dyn FetchMem, r: &Raster) -> Result<Rect, &'static str> {
-    must_rect(&Draw { vs, user, vertices: 4, instances: 1, raster: r, kill_enable: false, mem: Some(mem) })
+    must_rect(&Draw { vs, user, first_vertex: 0, vertices: 4, instances: 1, raster: r, kill_enable: false, mem: Some(mem) })
 }
 
 #[test]
@@ -669,6 +797,154 @@ fn a_quad_fetched_from_a_float_buffer_covers_what_its_corners_cover() {
     assert_eq!(run_mem(&vs, &user, &full, &r), Ok((100, 0, 200, 540)));
 }
 
+/// A rectangle as the list of two triangles (a b c) and (a c d): the diagonal is fetched twice, x and y are ndc, z is 0.
+fn rect_list(x0: f32, x1: f32, y0: f32, y1: f32) -> Vec<f32> {
+    let (a, b, c, d) = ((x0, y0), (x1, y0), (x1, y1), (x0, y1));
+    [a, b, c, a, c, d].iter().flat_map(|&(x, y)| [x, y, 0.0]).collect()
+}
+
+fn list_draw<'a>(vs: &'a VsPos, user: &'a [u32; 32], mem: &'a dyn FetchMem, r: &'a Raster) -> Draw<'a> {
+    Draw { vs, user, first_vertex: 0, vertices: 6, instances: 1, raster: r, kill_enable: false, mem: Some(mem) }
+}
+
+fn run_list(floats: &[f32]) -> Result<Rect, &'static str> {
+    let mut r = screen();
+    r.topology = vk::PrimitiveTopology::TRIANGLE_LIST;
+    let user = user_of(vsharp(BASE, 12, 6, XYZ1, 74));
+    let mem = Mem::floats(BASE, floats);
+    must_rect(&list_draw(&fetch_vs(), &user, &mem, &r))
+}
+
+fn reach_list(floats: &[f32], r: &Raster) -> Result<(Rect, bool), &'static str> {
+    let user = user_of(vsharp(BASE, 12, 6, XYZ1, 74));
+    let mem = Mem::floats(BASE, floats);
+    must_rect_reach(&list_draw(&fetch_vs(), &user, &mem, r))
+}
+
+#[test]
+fn an_inexact_quad_that_holds_the_region_reaches_only_the_scissor_and_the_whole_pixel_viewport() {
+    let mut r = screen();
+    r.topology = vk::PrimitiveTopology::TRIANGLE_LIST;
+    // Off-grid corners well outside the target: the quad is the inexact path's, the region is the scissor and nothing lies beyond it.
+    let wide = rect_list(-1.01, 1.01, -1.05, 1.05);
+    assert_eq!(reach_list(&wide, &r), Ok(((0, 0, 1920, 540), true)));
+    r.scissor = (0, 0, 515, 73);
+    assert_eq!(reach_list(&wide, &r), Ok(((0, 0, 515, 73), true)));
+    // A viewport edge inside a pixel: the region drops the partial pixel, the reach keeps it, so the cover is not exact.
+    let mut r = screen();
+    r.topology = vk::PrimitiveTopology::TRIANGLE_LIST;
+    r.viewport = [0.5, 0.0, 1919.0, 540.0];
+    assert_eq!(reach_list(&wide, &r), Ok(((1, 0, 1919, 540), false)));
+    // A quad that does not hold the region has no cover and so no reach.
+    let mut r = screen();
+    r.topology = vk::PrimitiveTopology::TRIANGLE_LIST;
+    assert_eq!(reach_list(&rect_list(-1.01, 0.99, -1.05, 1.05), &r), Err(name::SHAPE));
+}
+
+#[test]
+fn two_fetched_triangles_with_off_grid_corners_cover_a_region_that_is_well_inside_their_quad() {
+    // ndc -1.01 and 1.01 are -9.6 and 1929.6 pixels (off the 1/16 grid) and -1.05 and 1.05 are -13.5 and 553.5: every corner of the target
+    // is more than 9 pixels inside the quad.
+    assert_eq!(run_list(&rect_list(-1.01, 1.01, -1.05, 1.05)), Ok((0, 0, 1920, 540)));
+    // The exact rectangle as the same list is still the exact path's.
+    assert_eq!(run_list(&rect_list(-1.0, 1.0, -1.0, 1.0)), Ok((0, 0, 1920, 540)));
+}
+
+#[test]
+fn a_fullscreen_rectangle_with_one_exact_axis_keeps_its_exact_edges_and_the_margin_on_the_other() {
+    // x = -1 and 1 are the pixels 0 and 1920 (exact); y = -1.05 and 1.05 are -13.5 and 553.5 (off the 1/16 grid). The left and right edges are
+    // exact lines through the target's corners; only the top and bottom edges need the margin, and they have 13.5 pixels.
+    assert_eq!(run_list(&rect_list(-1.0, 1.0, -1.05, 1.05)), Ok((0, 0, 1920, 540)));
+    // The same as the strip of the title's quads.
+    let user = user_of(vsharp(BASE, 12, 4, XYZ1, 74));
+    let mem = Mem::floats(BASE, &corners(-1.0, 1.0, -1.05, 1.05));
+    assert_eq!(run_mem(&fetch_vs(), &user, &mem, &screen()), Ok((0, 0, 1920, 540)));
+    // The inexact axis keeps its margin: 1 pixel and three bounds of 0.0625 along the 1920 pixel edge are 1.19 pixels. y = -1.0046 is 1.24 out,
+    // -1.0042 is 1.13 and -1.0018 is 0.49: those are refused.
+    assert_eq!(run_list(&rect_list(-1.0, 1.0, -1.0046, 1.0046)), Ok((0, 0, 1920, 540)));
+    assert_eq!(run_list(&rect_list(-1.0, 1.0, -1.0042, 1.0042)), Err(name::SHAPE));
+    assert_eq!(run_list(&rect_list(-1.0, 1.0, -1.0018, 1.0018)), Err(name::SHAPE));
+    // An exact side inside the region is not one the target is inside: x = 0.5 is the pixel 1440.
+    assert_eq!(run_list(&rect_list(-1.0, 0.5, -1.05, 1.05)), Err(name::SHAPE));
+    // The repeated diagonal corner one ulp off its twin is not proved to be the same corner.
+    let mut f = rect_list(-1.0, 1.0, -1.05, 1.05);
+    f[12] = f32::from_bits(f[12].to_bits() + 1);
+    assert_eq!(run_list(&f), Err(name::QUAD_INEXACT));
+    // With both axes inexact the old margin holds: the corner on or just inside the side is not a pixel inside.
+    assert_eq!(run_list(&rect_list(-1.0001, 1.0001, -1.05, 1.05)), Err(name::SHAPE));
+}
+
+#[test]
+fn single_sample_rounding_covers_only_the_axis_aligned_pixel_centers() {
+    let mut r = screen();
+    r.viewport = [0.0, 2160.0, 3840.0, -2160.0];
+    r.scissor = (0, 0, 3840, 2160);
+    r.target = (3840, 2160);
+    let user = user_of(vsharp(BASE, 12, 4, XYZ1, 74));
+    let x1 = f32::from_bits(0x3f800001);
+    let y1 = f32::from_bits(0xbf7fffff);
+    let strip = Mem::floats(BASE, &corners(-1.0, x1, 1.0, y1));
+    assert_eq!(run_mem(&fetch_vs(), &user, &strip, &r), Ok(r.scissor));
+    r.samples = vk::SampleCountFlags::TYPE_4;
+    assert_eq!(run_mem(&fetch_vs(), &user, &strip, &r), Err(name::SHAPE));
+    let mut r = screen();
+    r.viewport = [0.0, 540.0, 1920.0, -540.0];
+    r.topology = vk::PrimitiveTopology::TRIANGLE_LIST;
+    let user = user_of(vsharp(BASE, 12, 6, XYZ1, 74));
+    let vs = fetch_vs();
+    let check = |v: &[f32]| {
+        let mem = Mem::floats(BASE, v);
+        must_rect(&list_draw(&vs, &user, &mem, &r))
+    };
+    let mut list = rect_list(-1.0, f32::from_bits(0xbf091111), f32::from_bits(0x3f2314dc), 1.0);
+    assert_eq!(check(&list), Ok((0, 0, 446, 98)));
+    list[12] = f32::from_bits(list[12].to_bits() + 1);
+    assert!(check(&list).is_err(), "the diagonal must still agree exactly");
+    assert!(check(&rect_list(-1.0, 0.9995, -1.0, 1.0)).is_err(), "uncertain center coverage");
+}
+
+#[test]
+fn an_inexact_quad_is_refused_for_a_thin_margin_a_short_side_an_unproved_diagonal_or_no_quad() {
+    // The left edge is at -0.4992 pixels: the target's corner is inside by half a pixel, less than the pixel of margin.
+    assert_eq!(run_list(&rect_list(-1.000_52, 1.01, -1.05, 1.05)), Err(name::SHAPE));
+    // Short on the right (1910.4) and at the top (513).
+    assert_eq!(run_list(&rect_list(-1.01, 0.99, -1.05, 1.05)), Err(name::SHAPE));
+    assert_eq!(run_list(&rect_list(-1.01, 1.01, -1.05, 0.9)), Err(name::SHAPE));
+    // The second copy of a diagonal corner is one ulp away: the triangles are not proved to share the edge.
+    let mut f = rect_list(-1.01, 1.01, -1.05, 1.05);
+    f[12] = f32::from_bits(f[12].to_bits() + 1);
+    assert_eq!(run_list(&f), Err(name::QUAD_INEXACT));
+    // Two triangles on one side of their shared edge are not a convex quad.
+    let pts = [(-1.01, -1.05), (1.01, -1.05), (1.01, 1.05), (-1.01, -1.05), (1.01, 1.05), (1.0, -0.5)];
+    let f: Vec<f32> = pts.iter().flat_map(|&(x, y)| [x, y, 0.0]).collect();
+    assert_eq!(run_list(&f), Err(name::SHAPE));
+}
+
+#[test]
+fn a_refused_fetched_draw_keeps_its_coordinates_in_one_bounded_line_written_once_per_distinct_draw() {
+    let mut r = screen();
+    r.topology = vk::PrimitiveTopology::TRIANGLE_LIST;
+    let user = user_of(vsharp(BASE, 12, 6, XYZ1, 74));
+    let mem = Mem::floats(BASE, &rect_list(-1.01, 1.01, -1.05, 0.9));
+    let vs = fetch_vs();
+    let d = list_draw(&vs, &user, &mem, &r);
+    let (mut rows, mut seen) = ([NO_ROW; 6], 0usize);
+    assert_eq!(prove_rect(&d, &mut rows, &mut seen), Err(name::SHAPE));
+    assert_eq!(seen, 6);
+    assert_eq!(rows[1].ndc[0], 1.01f32.to_bits());
+    assert!((rows[0].fb[0] - (960.0 * f64::from(-1.01f32) + 960.0)).abs() < 1e-9);
+    let line = coords_line(name::SHAPE, &d, &rows[..seen]);
+    assert!(line.contains("why=cover_shape") && line.contains("v5[") && !line.contains("v6["));
+    assert!(line.len() < 2000);
+    // A repeat of the last line is not written, and no more than the limit of distinct ones.
+    let (count, last) = (AtomicUsize::new(0), AtomicU64::new(0));
+    let key = coords_key(name::SHAPE, &d, &rows[..seen]);
+    assert!(admit(&count, &last, key, 2));
+    assert!(!admit(&count, &last, key, 2));
+    assert!(admit(&count, &last, key + 2, 2));
+    assert!(!admit(&count, &last, key + 4, 2));
+}
+
 #[test]
 fn a_fetch_over_bytes_a_command_wrote_or_with_no_memory_stays_cover_vs_load() {
     let vs = fetch_vs();
@@ -676,9 +952,9 @@ fn a_fetch_over_bytes_a_command_wrote_or_with_no_memory_stays_cover_vs_load() {
     let mut written = Mem::floats(BASE, &corners(-1.0, 1.0, -1.0, 1.0));
     written.written = true;
     assert_eq!(run_mem(&vs, &user, &written, &screen()), Err(name::VS_LOAD));
-    // A live draw (or a replay with no book) gives no memory.
+    // A draw without an eligible CPU byte source cannot prove a position fetch.
     let raster = screen();
-    let d = Draw { vs: &vs, user: &user, vertices: 4, instances: 1, raster: &raster, kill_enable: false, mem: None };
+    let d = Draw { vs: &vs, user: &user, first_vertex: 0, vertices: 4, instances: 1, raster: &raster, kill_enable: false, mem: None };
     assert_eq!(must_rect(&d), Err(name::VS_LOAD));
     assert_eq!(vs.eval(0, &user), Err(name::VS_LOAD));
     // Bytes outside the memory the walk holds.
@@ -691,7 +967,7 @@ fn a_fetch_over_bytes_a_command_wrote_or_with_no_memory_stays_cover_vs_load() {
 fn a_constant_position_program_is_proved_as_before_with_or_without_memory() {
     let vs = quad();
     let raster = raster();
-    let none = Draw { vs: &vs, user: &USER, vertices: 4, instances: 1, raster: &raster, kill_enable: false, mem: None };
+    let none = Draw { vs: &vs, user: &USER, first_vertex: 0, vertices: 4, instances: 1, raster: &raster, kill_enable: false, mem: None };
     assert_eq!(must_rect(&none), Ok((0, 0, 64, 64)));
     let mem = Mem::floats(BASE, &[]);
     let some = Draw { mem: Some(&mem), ..none };
@@ -943,7 +1219,7 @@ fn a_float16_and_a_normalized_position_are_proved_with_their_rounding_bound() {
     assert_eq!(run_mem(&vs, &user_of(vsharp(BASE, 4, 4, XYZ1, 57)), &mem, &screen()), Ok((0, 0, 1920, 540)));
     let data: Vec<u8> = [rec(-64, -127), rec(127, -127), rec(-64, 127), rec(127, 127)].concat();
     let mem = Mem::bytes(BASE, data);
-    assert_eq!(run_mem(&vs, &user_of(vsharp(BASE, 4, 4, XYZ1, 57)), &mem, &screen()), Err(name::QUAD_INEXACT));
+    assert_eq!(run_mem(&vs, &user_of(vsharp(BASE, 4, 4, XYZ1, 57)), &mem, &screen()), Err(name::SHAPE));
 }
 
 /// A test arena for [`SaveBytes`]: the frame-start bytes, a hole and a device write the test sets.

@@ -295,6 +295,44 @@ const SPI_PS_INPUT_CNTL_0: u32 = 0x191;
 const SPI_VS_OUT_CONFIG: u32 = 0x1b1;
 const PA_CL_VS_OUT_CNTL_PAIR: u32 = 0x207;
 
+/// The bits of an SPI_PS_INPUT_CNTL_n word that a record of a registered pair holds (L13f, L13g). Dropped: the bits the decode takes without reading
+/// (`PS_INPUT_CNTL_NO_EFFECT`: ROTATE_PC_PTR, the second-attribute block), DUP of a 32-bit input (`pixel_input_dup_inert`), and ATTR0_VALID and ATTR1_VALID of a
+/// 32-bit input (FP16_INTERP_MODE clear). The sources set the two valid bits only with FP16_INTERP_MODE (Mesa `radv_ps_input_type_bits` and radeonsi
+/// `si_emit_spi_map`: "this must be set if FP16_INTERP_MODE is set", "must be set even if only the high 16 bits are used"), so for a 32-bit input they are no
+/// source's way to say anything; this is the best evidence, not a definition (an interpolant of a 32-bit input is the parameter's 32-bit value, which is
+/// what the PC way computes, `rdna::translate` widens a half exactly and interpolates in f32). Kept: for a 16-bit input (FP16_INTERP_MODE) the whole second-attribute
+/// block, which names its second half, and ROTATE_PC_PTR of a passthrough input (the strict vertex order).
+fn record_control(raw: u32) -> u32 {
+    let mut inert = PS_INPUT_CNTL_NO_EFFECT | pixel_input_dup_inert(raw);
+    if pixel_fp16(raw) != 0 {
+        inert &= !(0xf << 20);
+    } else {
+        inert |= 3 << 24;
+    }
+    if pixel_input_passthrough(raw) != 0 {
+        inert &= !(1 << 11);
+    }
+    raw & !inert
+}
+
+/// Whether a record can hold the word `reg` (`record_control` of a register): a word the decode makes a form of (`native_ps_input_control_valid`: the FP16 forms
+/// need ATTR0_VALID and go with no passthrough or wrapped channel, since no source gives that combination a meaning), with the fields a record carries.
+/// A per-vertex record (`primitive`: the draw has per-primitive inputs) takes the decode's validity alone; the others also name the fields they carry, so a
+/// wrapped channel (CYL_WRAP, bits 13 to 16) and a point sprite word (PT_SPRITE_TEX, bit 17) stay refused (`ps_input_control_bits`): their words need the draw's
+/// primitive type and the per-vertex route, which a pair record does not hold. OFFSET 0x20 with FLAT_SHADE and a DEFAULT_VAL of 1 to 3 is the constant of
+/// that DEFAULT_VAL (L13g): RADV writes `OFFSET(0x20) | DEFAULT_VAL(v)` for an input whose slot is a constant and `FLAT_SHADE` on top of it for a flat input
+/// (`radv_precompute_vgt_ps_inputs`, `radv_ps_input_type_bits`), and radeonsi reads OFFSET 0x20 as the default form before it reads FLAT_SHADE
+/// (`si_emit_spi_map`); so the check reads it as the constant (FLAT_SHADE of a constant changes nothing). The record keeps the word as it is.
+fn record_control_valid(reg: u32, primitive: bool) -> bool {
+    const CARRIED: u32 = 0x73f | 1 << 11 | 1 << 19 | 0xf << 20 | 3 << 24;
+    // The point sprite channel of the high half (PT_SPRITE_TEX_ATTR1, bit 23 of a 16-bit input with ATTR1_VALID) reads the draw's primitive type as bit 17 does.
+    if !primitive && (reg & !CARRIED != 0 || pixel_fp16(reg) & rdna::translate::FP16_SPRITE1 != 0) {
+        return false;
+    }
+    let flat_constant = reg & 0x3f == 0x20 && reg & (1 << 10) != 0 && (reg >> 8) & 3 != 0;
+    native_ps_input_control_valid(if flat_constant { reg & !(1 << 10) } else { reg })
+}
+
 /// Keep the draw's controls for a headerless vertex stage or for an explicit per-primitive
 /// default. Append each missing SPI_PS_INPUT_CNTL_<i> to the pixel header from the draw's
 /// registers. The primitive tail must be present as raw words even with both semantic arrays.
@@ -336,36 +374,17 @@ fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32, cover
     }
     let mut added = Vec::new();
     for index in 0..count {
-        // The bits the decode takes without reading (ROTATE_PC_PTR and the second-attribute block) are not part of a record.
-        // DUP of a 32-bit input is inert too (`pixel_input_dup_inert`).
         let raw = ctx(SPI_PS_INPUT_CNTL_0 + index);
         if index >= vertex_count && !primitive_input_default(raw) {
             return Err(PRIM_INTERP_PRODUCER_UNSUPPORTED);
         }
-        let passthrough = pixel_input_passthrough(raw) != 0;
-        let mut no_effect = PS_INPUT_CNTL_NO_EFFECT | pixel_input_dup_inert(raw);
-        if primitive_count != 0 {
-            // In the raw per-vertex prefix, these bits are significant for their input forms.
-            if passthrough {
-                no_effect &= !(1 << 11);
-            }
-            if pixel_fp16(raw) != 0 {
-                no_effect &= !(0xf << 20);
-            }
-        }
-        let reg = raw & !no_effect;
+        // The word a record holds (`record_control`): the bits the decode takes without reading are not part of it.
+        let reg = record_control(raw);
         match value(SPI_PS_INPUT_CNTL_0 + index) {
-            (Some(registered), None) if registered & !no_effect == reg => {}
+            (Some(registered), None) if record_control(registered) == reg => {}
             (Some(_), _) => return Err("ps_input_control_differs"),
             (None, _) => {
-                if primitive_count == 0 {
-                    if reg & !0x73f != 0 {
-                        return Err("ps_input_control_bits");
-                    }
-                    if passthrough {
-                        return Err("ps_input_passthrough_unrecorded");
-                    }
-                } else if !native_ps_input_control_valid(raw) {
+                if !record_control_valid(reg, primitive_count != 0) {
                     return Err("ps_input_control_bits");
                 }
                 added.extend_from_slice(&(SPI_PS_INPUT_CNTL_0 + index).to_le_bytes());
@@ -1366,8 +1385,10 @@ mod tests {
         assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1 | 1 << 15)]), 0), Err("ps_in_control_differs"));
         let mut ps = pixel_stage(1, &[]);
         assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 1 << 19)]), 0), Err("ps_input_control_bits"), "FP16_INTERP_MODE has no form");
+        // ATTR1_VALID of a 32-bit input is inert (`record_control`): the record is the word without it. With FP16_INTERP_MODE it is the high half.
         let mut ps = pixel_stage(1, &[]);
-        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 1 << 25)]), 0), Err("ps_input_control_bits"), "ATTR1_VALID has no form");
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 1 << 25)]), 0), Ok(1), "ATTR1_VALID of a 32-bit input");
+        assert_eq!(recorded_ps_input_raw_controls(&ps.header), Ok(Some(vec![Some(0)])));
         let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 2)]);
         assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3)]), 0), Err("ps_input_control_differs"));
         let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 2)]);
@@ -1377,12 +1398,12 @@ mod tests {
     #[test]
     fn the_bits_the_decode_takes_without_reading_are_not_part_of_a_record() {
         // ROTATE_PC_PTR, the second-attribute block and LATE_PC_DEALLOC (stagedecode `Rule::Counted`): the draw's registers carry them, the record
-        // does not, and a header pair that differs only in them is the same pair. Where it must change nothing: FP16 and ATTR1_VALID still refuse.
+        // does not, and a header pair that differs only in them is the same pair. (ATTR0_VALID and ATTR1_VALID of a 32-bit input are inert too, L13g.)
         let noise = PS_INPUT_CNTL_NO_EFFECT;
         let mut ps = pixel_stage(1, &[]);
         assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1 | PS_IN_CONTROL_NO_EFFECT), (SPI_PS_INPUT_CNTL_0, 3 | 1 << 10 | noise)]), 0), Ok(1));
         let mut clean = pixel_stage(1, &[]);
-        assert_eq!(controls_from_registers(&mut clean, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3 | 1 << 10)])), Ok(1));
+        assert_eq!(controls_from_registers(&mut clean, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3 | 1 << 10)]), 0), Ok(1));
         assert_eq!(recorded_ps_input_raw_controls(&ps.header), recorded_ps_input_raw_controls(&clean.header), "the pair holds no no-effect bit");
         let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 2)]);
         assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 2 | noise)]), 0), Ok(0));
@@ -1390,10 +1411,108 @@ mod tests {
         assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 2)]), 0), Ok(0));
         let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 2)]);
         assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3 | noise)]), 0), Err("ps_input_control_differs"));
-        // A passthrough input (OFFSET bit 5 with a parameter) depends on ROTATE_PC_PTR, which a record drops: refused by name, with or without it.
-        for word in [0x21 | 1 << 10, 0x21 | 1 << 10 | 1 << 11, 0x3f, 0x20 | 1 << 10] {
+        // A passthrough input (OFFSET bit 5 with a parameter) depends on ROTATE_PC_PTR: the record keeps the word whole, with or without it (L13g).
+        for word in [0x21 | 1 << 10, 0x21 | 1 << 10 | 1 << 11, 0x3f, 0x20 | 1 << 10, 0x3f | 1 << 11] {
             let mut ps = pixel_stage(1, &[]);
-            assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, word)]), 0), Err("ps_input_passthrough_unrecorded"), "{word:#x}");
+            assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, word)]), 0), Ok(1), "{word:#x}");
+            assert_eq!(recorded_ps_input_raw_controls(&ps.header), Ok(Some(vec![Some(word)])), "{word:#x}");
+            // A header pair that differs only in ROTATE_PC_PTR is another word for a passthrough input.
+            let mut other = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, word ^ 1 << 11)]);
+            assert_eq!(controls_from_registers(&mut other, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, word)]), 0), Err("ps_input_control_differs"), "{word:#x}");
+        }
+    }
+    }
+
+    /// L13g, `record_control`: every bit of the word, for a 32-bit input and for a 16-bit one (FP16_INTERP_MODE with ATTR0_VALID). Dropped from a 32-bit input:
+    /// ROTATE_PC_PTR (11) of a non-passthrough input, DUP (18), the second-attribute block (20 to 23), ATTR0_VALID and ATTR1_VALID (24, 25); kept: every other bit.
+    /// From a 16-bit input only ROTATE_PC_PTR of a non-passthrough input is dropped. Must change nothing: a word with none of those bits is its own record.
+    #[test]
+    fn a_record_holds_the_bits_of_a_word_that_mean_something_for_its_input() {
+        const DROPPED_32: [u32; 8] = [11, 18, 20, 21, 22, 23, 24, 25];
+        for bit in 6..32u32 {
+            let word = 3 | 1 << bit;
+            let expected = if DROPPED_32.contains(&bit) { 3 } else { word };
+            assert_eq!(record_control(word), expected, "32-bit input, bit {bit}");
+        }
+        // Passthrough keeps ROTATE_PC_PTR, any offset 0x21 to 0x3f; offset 0x20 with FLAT_SHADE and DEFAULT_VAL 0 too.
+        for word in [0x21u32, 0x3f, 0x20 | 1 << 10] {
+            assert_eq!(record_control(word | 1 << 11), word | 1 << 11);
+            assert_eq!(record_control(word), word);
+        }
+        // A constant (OFFSET 0x20, no FLAT_SHADE) is not a passthrough: ROTATE_PC_PTR is dropped.
+        assert_eq!(record_control(0x20 | 2 << 8 | 1 << 11), 0x20 | 2 << 8);
+        // A 16-bit input keeps its second-attribute block and both valid bits; DUP stays (and the word is refused, below).
+        let fp16 = 3 | 1 << 19 | 1 << 24;
+        for bit in 6..32u32 {
+            let word = fp16 | 1 << bit;
+            let expected = if bit == 11 { fp16 } else { word };
+            assert_eq!(record_control(word), expected, "16-bit input, bit {bit}");
+        }
+        assert_eq!(record_control(0), 0);
+        assert_eq!(record_control(3 | 1 << 10 | 2 << 8), 3 | 1 << 10 | 2 << 8);
+    }
+
+    /// L13g, items 1 and 2 of the pixel input forms: the 16-bit interpolation modes and the valid bits record as the word (the translator widens a half
+    /// exactly and interpolates in f32), ATTR0_VALID and ATTR1_VALID of a 32-bit input are inert, OFFSET 0x20 with FLAT_SHADE and a DEFAULT_VAL of 1 to 3 records,
+    /// and every combination no source gives a meaning (FP16 without ATTR0_VALID, ATTR1_VALID of a 16-bit input without ATTR0_VALID, FP16 with DUP, a passthrough
+    /// or a wrapped channel, a point sprite channel) stays refused by name. Must change nothing: the words the record took before.
+    #[test]
+    fn a_record_takes_the_16_bit_modes_and_the_flat_constant_and_refuses_what_no_source_defines() {
+        const FP16: u32 = 1 << 19;
+        const A0: u32 = 1 << 24;
+        const A1: u32 = 1 << 25;
+        let add = |word: u32| {
+            let mut ps = pixel_stage(1, &[]);
+            let result = controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, word)]), 0);
+            (result, recorded_ps_input_raw_controls(&ps.header))
+        };
+        // The 16-bit forms: the low half, the high half, both, with the second half's own constant, flat, every parameter and DEFAULT_VAL.
+        for word in [
+            3 | FP16 | A0, 3 | FP16 | A0 | A1, 3 | FP16 | A0 | A1 | 1 << 20 | 2 << 21, 3 | FP16 | A0 | A1 | 3 << 21 | 1 << 20, 3 | 1 << 10 | FP16 | A0,
+            31 | FP16 | A0, FP16 | A0 | 3 << 8, 0x20 | FP16 | A0 | 1 << 8, 0x20 | 2 << 8 | FP16 | A0 | A1,
+        ] {
+            assert_eq!(add(word), (Ok(1), Ok(Some(vec![Some(word)]))), "{word:#x}");
+        }
+        // ATTR0_VALID and ATTR1_VALID of a 32-bit input: the word without them, and a header pair that has them is the draw's pair without them.
+        for bits in [A0, A1, A0 | A1] {
+            assert_eq!(add(3 | bits), (Ok(1), Ok(Some(vec![Some(3)]))), "{bits:#x}");
+            let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 3 | bits)]);
+            assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3)]), 0), Ok(0));
+            let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 3)]);
+            assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3 | bits)]), 0), Ok(0));
+        }
+        // A 16-bit pair is not a 32-bit one: the pair of the same register without FP16_INTERP_MODE differs.
+        let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 3 | FP16 | A0)]);
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3)]), 0), Err("ps_input_control_differs"));
+        let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 3 | FP16 | A0)]);
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3 | FP16 | A0 | A1)]), 0), Err("ps_input_control_differs"));
+        // OFFSET 0x20 with FLAT_SHADE and DEFAULT_VAL 1, 2, 3: the constant (the record keeps the word); DEFAULT_VAL 0 is the passthrough of parameter 0.
+        for default in 0..4u32 {
+            let word = 0x20 | 1 << 10 | default << 8;
+            assert_eq!(add(word), (Ok(1), Ok(Some(vec![Some(word)]))), "{word:#x}");
+            // Without FLAT_SHADE: the constant, as before.
+            let word = 0x20 | default << 8;
+            assert_eq!(add(word), (Ok(1), Ok(Some(vec![Some(word)]))), "{word:#x}");
+        }
+        // What no source defines.
+        for word in [
+            3 | FP16,                       // FP16_INTERP_MODE without ATTR0_VALID
+            3 | FP16 | A1,                  // the high half without the low
+            3 | FP16 | A0 | 1 << 18,        // DUP of a 16-bit input
+            0x21 | FP16 | A0,               // a passthrough input in 16 bits
+            0x20 | 1 << 10 | FP16 | A0,     // the passthrough of parameter 0 in 16 bits
+            3 | FP16 | A0 | 1 << 13,        // a wrapped channel in 16 bits
+            3 | FP16 | A0 | 1 << 17,        // a point sprite channel of the low half
+            3 | FP16 | A0 | A1 | 1 << 23,   // a point sprite channel of the high half
+            3 | 1 << 17,                    // a point sprite channel of a 32-bit input
+            3 | 1 << 13, 3 | 0xf << 13,     // wrapped channels of a 32-bit input
+            3 | 1 << 6, 3 | 1 << 7, 3 | 1 << 12, 3 | 1 << 26, 3 | 1 << 31, // reserved bits
+        ] {
+            assert_eq!(add(word).0, Err("ps_input_control_bits"), "{word:#x}");
+        }
+        // Must change nothing: the words that were recorded before are recorded as they were.
+        for word in [0u32, 3, 3 | 1 << 10, 31 | 3 << 8, 0x20 | 3 << 8, 5 | 1 << 8 | 1 << 10] {
+            assert_eq!(add(word), (Ok(1), Ok(Some(vec![Some(word)]))), "{word:#x}");
         }
     }
 

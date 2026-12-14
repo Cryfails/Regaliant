@@ -66,6 +66,9 @@ fn covpa2v2_pa_form_default_is_byte_identical() {
         PaForm { ucp: 0b101, prog_near: true, ..PaForm::default() },
         PaForm { xform: true, xy_clip: true, ..PaForm::default() },
         PaForm { persp_off: true, ..PaForm::default() },
+        PaForm { stencil_bit: Some(7), ..PaForm::default() },
+        PaForm { stencil_class: Some((0x05, 0x0F)), ..PaForm::default() },
+        PaForm { persp_off: true, stencil_class: Some((0xFF, 0xFF)), ..PaForm::default() },
     ];
     for form in forms {
         let mut spec = stored.clone();
@@ -77,7 +80,12 @@ fn covpa2v2_pa_form_default_is_byte_identical() {
         assert_eq!(PaForm::from_bits(form.bits()), Some(form));
     }
     assert_eq!(PaForm::from_bits(0x40), None);
+    // A class value without a mask, a value outside its mask, a mask of 0, and a class beside a stencil bit are words `bits` never writes.
     assert_eq!(PaForm::from_bits(1 << 16), None);
+    assert_eq!(PaForm::from_bits(1 << 24 | 2 << 16), None);
+    assert_eq!(PaForm::from_bits(1 << 24 | 1 << 12), None);
+    assert_eq!(PaForm::from_bits(1 << 24 | 1 << 16), Some(PaForm { stencil_class: Some((1, 1)), ..PaForm::default() }));
+    assert_eq!(PaForm::from_bits(0xFF << 24 | 0xFF << 16 | 0xFBF), Some(PaForm { ucp: 0xBF, prog_near: true, xform: true, xy_clip: true, persp_off: true, stencil_bit: None, stencil_class: Some((0xFF, 0xFF)) }));
     assert_eq!(PaForm::from_bits(9 << 12), None);
     assert_eq!(PaForm::from_bits(1 << 12), Some(PaForm { stencil_bit: Some(0), ..PaForm::default() }));
     // (A word that names the default form is not one a stored spec writes.)

@@ -561,9 +561,13 @@ pub(crate) fn linked_pixel_controls(
     let (mut inputs, words) = pixel_input_controls_with_words(vs, ps)?;
     let read = pixel_attributes_read(pixel);
     // The constant of an input whose parameter the vertex stage does not export: DEFAULT_VAL of the input's own control word (the
-    // game's value for it), for a plain parameter input of any semantic. Another form of control (the passthrough) names none.
+    // game's value for it), for a plain parameter input of any semantic and for a passthrough input (L13g: the passthrough form reads the parameter's
+    // per-vertex values, and a parameter nothing writes holds none, so the input is the constant its DEFAULT_VAL says, as a parameter input's is; RADV
+    // writes the passthrough of an unwritten slot as `OFFSET(0x20) | DEFAULT_VAL` the same way, `radv_precompute_vgt_ps_inputs`). A constant form
+    // names its own and is never absent.
     let absent: Vec<Option<u8>> = words.iter()
-        .map(|word| word.filter(|&control| pixel_input_form(control) == Some(InputForm::Parameter)).map(|control| ((control >> 8) & 3) as u8))
+        .map(|word| word.filter(|&control| matches!(pixel_input_form(control), Some(InputForm::Parameter | InputForm::Passthrough { .. })))
+            .map(|control| ((control >> 8) & 3) as u8))
         .collect();
     let linked = if let (Some(outputs), Some(_)) = (pre_raster_semantics(vs), recorded_semantics(ps)) {
         let declared = outputs.iter().fold(0, |mask, word| mask | (1 << ((word >> 8) & 31)));
@@ -623,7 +627,8 @@ pub(crate) fn check_draw_interface(
         // parameter no word of the vertex stage declares has the same constant: the parameter holds no value the game's vertex
         // stage wrote, and the one field that differs is OFFSET. DEFAULT_VAL, FLAT_SHADE and the rest still must agree.
         let undeclared = i < vertex_inputs && input.constant().is_some() && rdna::translate::semantic::reads_undeclared_parameter(actual, written);
-        let ignore = CYL_WRAP_BITS | PS_INPUT_CNTL_NO_EFFECT | pixel_input_dup_inert(actual)
+        // ATTR0_VALID and ATTR1_VALID of a word where neither is a 16-bit input are inert (`fromsave::record_control`).
+        let ignore = CYL_WRAP_BITS | PS_INPUT_CNTL_NO_EFFECT | pixel_input_dup_inert(actual) | if (actual | expected) >> 19 & 1 == 0 { 3 << 24 } else { 0 }
             | if input.constant().is_none() { 3 << 8 } else { 0 }
             | if undeclared { 0x3f } else { 0 };
         if (actual ^ expected) & !ignore != 0 {
@@ -2609,7 +2614,33 @@ mod tests {
         assert_eq!(register_interface(&mut program.vs, program.ps.as_mut().unwrap(), &ctx, None), Ok(5));
         assert_eq!(canonical_program(program).unwrap().ps.unwrap().key_spec().unwrap().ps_inputs.len(), 5);
 
-        // A control the translator has no input form for (FP16 bits) is refused by the registers' interface, and the caller keeps the mapping's name.
+        // L13g: the passthrough form and the 16-bit forms. An input the registers read as a passthrough of a parameter no export writes is the constant
+        // of its register's DEFAULT_VAL (the flat bit kept), for every value of the field; with a 16-bit form (FP16_INTERP_MODE with ATTR0_VALID,
+        // ATTR1_VALID) the input is the same parameter or constant the 32-bit word names.
+        for default in 0..4u32 {
+            let draw = regs(5, &[0x21 | 1 << 10 | default << 8, 1, 0x3f | default << 8, 3, 4]);
+            let ctx = |index: u32| value(&draw, index);
+            let mut program = build(&[0x0000_0007]);
+            assert_eq!(register_interface(&mut program.vs, program.ps.as_mut().unwrap(), &ctx, Some(&read)), Ok(5), "passthrough {default}");
+            let canon = canonical_program(program).unwrap();
+            let inputs = canon.ps.as_ref().unwrap().key_spec().unwrap().ps_inputs;
+            assert_eq!(inputs[0], PsInput { param: 0, flat: true, default: Some(default as u8) }, "{default}");
+            assert_eq!(inputs[2], PsInput { param: 0, flat: false, default: Some(default as u8) }, "{default}");
+        }
+        for control in [2u32 | 1 << 19 | 1 << 24, 2 | 1 << 19 | 1 << 24 | 1 << 25, 2 | 1 << 10 | 1 << 19 | 1 << 24 | 1 << 25 | 1 << 20 | 1 << 21] {
+            let draw = regs(5, &[0, 1, control, 3, 4]);
+            let ctx = |index: u32| value(&draw, index);
+            let mut program = build(&[0x0000_0007]);
+            assert_eq!(register_interface(&mut program.vs, program.ps.as_mut().unwrap(), &ctx, Some(&read)), Ok(5), "{control:#x}");
+            let header = &program.ps.as_ref().unwrap().header;
+            let words = super::super::super::store_id::recorded_ps_input_words(header);
+            assert_eq!(words[2], control, "the record holds the 16-bit word whole");
+            // The input of a parameter nothing writes is the constant of its DEFAULT_VAL (0 here), whatever its width.
+            let canon = canonical_program(program).unwrap();
+            let inputs = canon.ps.as_ref().unwrap().key_spec().unwrap().ps_inputs;
+            assert_eq!(inputs[2], PsInput { param: 0, flat: control & 1 << 10 != 0, default: Some(0) }, "{control:#x}");
+        }
+        // A control the translator has no input form for (FP16 without ATTR0_VALID) is refused by the registers' interface, and the caller keeps the mapping's name.
         let draw = regs(5, &[0, 1 << 19, 2, 3, 4]);
         let ctx = |index: u32| value(&draw, index);
         let mut program = build(&[0x0000_0007]);
@@ -2618,6 +2649,17 @@ mod tests {
         let program = build(&[0x0000_0014]);
         let draw = regs(5, &[0, 1, 2 | 1 << 10, 3 | 1 << 10, 4 | 1 << 10]);
         assert_eq!(super::check_draw_interface(&program.vs.header, &program.ps.as_ref().unwrap().header, Some(&read), 5, |i| value(&draw, 0x191 + i)), Ok(()));
+        // ATTR0_VALID and ATTR1_VALID of a 32-bit input mean nothing (the 16-bit forms are the only ones that read them): the same draw with them set is the same
+        // draw; with FP16_INTERP_MODE they are bits of another form, which the mapping's control does not have.
+        let check = |control: u32| {
+            let draw = regs(5, &[0, 1, control, 3 | 1 << 10, 4 | 1 << 10]);
+            super::check_draw_interface(&program.vs.header, &program.ps.as_ref().unwrap().header, Some(&read), 5, |i| value(&draw, 0x191 + i))
+        };
+        for bits in [1u32 << 24, 1 << 25, 3 << 24] {
+            assert_eq!(check(2 | 1 << 10 | bits), Ok(()), "{bits:#x}");
+        }
+        assert_eq!(check(2 | 1 << 10 | 1 << 19 | 1 << 24), Err(PIXEL_INPUT_DIFFERS));
+        assert_eq!(check(2 | 1 << 10 | 1 << 19), Err(PIXEL_INPUT_DIFFERS));
     }
 
     fn recorded_semantics_len(header: &[u8]) -> Option<usize> {

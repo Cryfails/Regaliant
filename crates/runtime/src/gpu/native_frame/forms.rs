@@ -141,6 +141,11 @@ pub mod kind {
     pub const POST_DEPTH_COV: u8 = 4;
     /// The Z export's stencil channel is left out (`Spec::stencil_dropped`): no reachable consumer reads the exported reference.
     pub const STENCIL_DROP: u8 = 8;
+    /// One pass of a stencil export drawn as passes (`targets::StencilBitPlan`, `targets::StencilClassPlan`; a device without VK_EXT_shader_stencil_export): the
+    /// module has no stencil export (`Spec::stencil_dropped`, as `STENCIL_DROP`) and discards the fragments outside the pass. Which pass is in the key's `pa`
+    /// (`PaForm::stencil_bit`, `PaForm::stencil_class`: exactly one is set), so every pass of every draw is its own key; `FormKey::with_stencil_pass` builds it.
+    /// The clearing pass of a bit plan and a class pass of every fragment (mask 0) are the stored module and carry no kind.
+    pub const STENCIL_PASS: u8 = 16;
 }
 
 /// Sets the `Spec` fields of the depth-block kinds of `key` on a form's spec (the one line `stagedecode::second_form_spec` adds).
@@ -150,6 +155,12 @@ pub fn db_kinds(spec: &mut translate::Spec, key: &FormKey) {
     spec.post_depth_coverage = key.kinds & kind::POST_DEPTH_COV != 0;
     if key.kinds & kind::STENCIL_DROP != 0 {
         spec.stencil_dropped = true;
+    }
+    if key.kinds & kind::STENCIL_PASS != 0 {
+        // The pass module: no export (the discard reads the value), and the pass the key names. `second_form_spec` gave the form's `pa_form` its linear interpolation only.
+        spec.stencil_dropped = true;
+        spec.pa_form.stencil_bit = key.pa.stencil_bit;
+        spec.pa_form.stencil_class = key.pa.stencil_class;
     }
 }
 
@@ -163,7 +174,25 @@ impl FormKey {
     /// field another kind adds) that is not the vertex part or the identity of the program.
     pub fn pixel_part(&self) -> bool {
         let identity = FormKey { vertex: self.vertex, pixel: self.pixel, instance_slot: self.instance_slot, shared: self.shared, rt: self.rt, ..FormKey::default() };
-        self.pa.persp_off || FormKey { pa: PaForm::default(), ..*self } != identity
+        self.pa.persp_off || self.pa.stencil_bit.is_some() || self.pa.stencil_class.is_some() || FormKey { pa: PaForm::default(), ..*self } != identity
+    }
+
+    /// The key of one pass of a stencil export (`targets::StencilBitPass::pa_form`, `targets::StencilClassPass::pa_form`) of the draw whose key is `self`: the same key
+    /// with the pass's pixel module (`kind::STENCIL_PASS`, `pa.stencil_bit` or `pa.stencil_class`). A form with neither field (the clearing pass, a class pass of every
+    /// fragment) is the stored module: `self` unchanged. Refused as `second_form_translate_failed` for a form no plan makes (both fields; a bit above 7; a class of mask 0
+    /// or with a bit outside its mask), the same words `PaForm::from_bits` refuses.
+    pub fn with_stencil_pass(self, form: PaForm) -> Result<FormKey, &'static str> {
+        let valid = match (form.stencil_bit, form.stencil_class) {
+            (None, None) => return Ok(self),
+            (Some(bit), None) => bit <= 7,
+            (None, Some((value, mask))) => mask != 0 && value & !mask == 0,
+            (Some(_), Some(_)) => false,
+        };
+        if !valid {
+            return Err(refusal::TRANSLATE);
+        }
+        let pa = PaForm { stencil_bit: form.stencil_bit, stencil_class: form.stencil_class, ..self.pa };
+        Ok(FormKey { pa, kinds: self.kinds | kind::STENCIL_PASS, ..self })
     }
 
     /// The class (0 float, 1 signed, 2 unsigned) the key gives slot `n`, None where it keeps the stored form's.
@@ -1816,5 +1845,63 @@ pub(crate) mod tests {
         assert!(matches!(svc.lookup_rect(&RectRequest { vertex: &src, ps_in_mask: 0, bary: None, provoking_last: true, base: &base }), Form::Refused(refusal::BUDGET)));
         assert!(matches!(svc.lookup(&FormRequest { key: key(5000), src: &src, base: &base, vertex: None, stored: None }), Form::Ready(_)));
         assert!(matches!(svc.lookup(&FormRequest { key: key(5001), src: &src, base: &base, vertex: None, stored: None }), Form::Refused(refusal::BUDGET)));
+    }
+
+    /// The key of a stencil-export pass (L13a): `with_stencil_pass` of the draw's key names the pass in `pa` and `kind::STENCIL_PASS`; each of the eight bit passes
+    /// and each class is its own key (so its own form); the clearing pass and a class of every fragment are the stored module (the key unchanged); a form no plan makes
+    /// is refused; the key is a pixel form (`pixel_part`) and no vertex form; the spec of the form (`db_kinds`) has no stencil export and the pass in `pa_form`; a key with
+    /// no pass sets neither (must change nothing).
+    #[test]
+    fn a_stencil_pass_is_its_own_pixel_form_with_the_pass_in_the_key_and_the_spec() {
+        let base_key = key(7);
+        assert!(!base_key.pixel_part() || base_key.classes != 0);
+        let mut seen = vec![base_key];
+        for bit in 0..8u8 {
+            let pass = base_key.with_stencil_pass(PaForm { stencil_bit: Some(bit), ..PaForm::default() }).unwrap();
+            assert_eq!((pass.kinds, pass.pa.stencil_bit, pass.pa.stencil_class), (kind::STENCIL_PASS, Some(bit), None));
+            assert!(pass.pixel_part() && !pass.vertex_part());
+            assert!(!seen.contains(&pass), "bit {bit}");
+            seen.push(pass);
+        }
+        for (value, mask) in [(0u8, 1u8), (1, 1), (0x80, 0x81), (0xFF, 0xFF), (0x05, 0x0F)] {
+            let pass = base_key.with_stencil_pass(PaForm { stencil_class: Some((value, mask)), ..PaForm::default() }).unwrap();
+            assert_eq!((pass.kinds, pass.pa.stencil_bit, pass.pa.stencil_class), (kind::STENCIL_PASS, None, Some((value, mask))));
+            assert!(pass.pixel_part() && !pass.vertex_part());
+            assert!(!seen.contains(&pass), "class {value:#x}/{mask:#x}");
+            seen.push(pass);
+        }
+        // The pass keeps what the draw's key has (linear interpolation, other kinds) and adds its own.
+        let drawn = FormKey { pa: PaForm { persp_off: true, ..PaForm::default() }, kinds: kind::MASK_DROP, ..base_key };
+        let pass = drawn.with_stencil_pass(PaForm { stencil_bit: Some(3), ..PaForm::default() }).unwrap();
+        assert_eq!((pass.pa.persp_off, pass.kinds), (true, kind::MASK_DROP | kind::STENCIL_PASS));
+        // No pass: the stored module, the key unchanged.
+        assert_eq!(base_key.with_stencil_pass(PaForm::default()), Ok(base_key));
+        // A form no plan makes.
+        for bad in [
+            PaForm { stencil_bit: Some(8), ..PaForm::default() },
+            PaForm { stencil_bit: Some(0), stencil_class: Some((0, 1)), ..PaForm::default() },
+            PaForm { stencil_class: Some((0, 0)), ..PaForm::default() },
+            PaForm { stencil_class: Some((2, 1)), ..PaForm::default() },
+        ] {
+            assert_eq!(base_key.with_stencil_pass(bad), Err(refusal::TRANSLATE), "{bad:?}");
+        }
+        // The spec: the pass key sets the export dropped and the pass in the form; a key without sets neither.
+        let facts = super::super::stagedecode::DeviceFacts::default();
+        let plain = || super::super::stagedecode::common_spec_of(&facts, translate::Stage::Fragment);
+        let mut spec = plain();
+        db_kinds(&mut spec, &base_key);
+        assert_eq!((spec.stencil_dropped, spec.pa_form), (false, PaForm::default()));
+        for pass_key in &seen[1..] {
+            let mut spec = plain();
+            db_kinds(&mut spec, pass_key);
+            assert!(spec.stencil_dropped);
+            assert_eq!((spec.pa_form.stencil_bit, spec.pa_form.stencil_class), (pass_key.pa.stencil_bit, pass_key.pa.stencil_class));
+            // The spec's word holds the pass and reads back.
+            assert_eq!(PaForm::from_bits(spec.pa_form.bits()), Some(spec.pa_form));
+        }
+        // STENCIL_DROP alone (the export dropped, no pass): the export is dropped and no pass is named.
+        let mut spec = plain();
+        db_kinds(&mut spec, &FormKey { kinds: kind::STENCIL_DROP, ..base_key });
+        assert_eq!((spec.stencil_dropped, spec.pa_form.stencil_bit, spec.pa_form.stencil_class), (true, None, None));
     }
 }

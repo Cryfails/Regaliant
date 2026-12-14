@@ -11,6 +11,11 @@
 //!   (decided with the targets).
 //! * `STENCIL_DROP` (rows 70 and 71): the registers' readers of the exported stencil value are none (`targets::stencil_export_form`); the form leaves the
 //!   export out of the module where the device offers the extension (a device without it has no export in any module).
+//! * `STENCIL_PASS` (L13a, a device without VK_EXT_shader_stencil_export): not decided here, since it is not one of the draw's own kinds. It is the module of
+//!   one pass of a stencil export's plan (`targets::stencil_export_plan`: `StencilBitPass`, `StencilClassPass`), built by the recorder, once for each pass, as
+//!   `FormKey::with_stencil_pass` of the draw's key with the pass's `pa_form()`. The module has no export (`Spec::stencil_dropped`) and discards the fragments
+//!   outside the pass (`PaForm::stencil_bit`, `PaForm::stencil_class`); `kinds` of the draw says nothing of it (the draw's own kinds stay as they are, and the
+//!   pass key keeps them). The clearing pass of a bit plan and the class pass of every fragment are the stored module and need no key.
 //! * `MRTZ_ALPHA_L0` (row 73): COVERAGE_TO_MASK_ENABLE (bit 7) with alpha to coverage on selects the Z export's alpha for the coverage. Vulkan's alpha to
 //!   coverage reads the alpha of the Location 0 output alone, so the form writes the Z export's alpha there; that is the draw the registers ask for
 //!   exactly when nothing else reads the colour output's alpha: the program exports colour target 0 as one float class and an alpha through the Z

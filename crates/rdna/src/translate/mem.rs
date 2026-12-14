@@ -7914,14 +7914,18 @@ pub(super) fn export_target(target: u32) -> ExportTarget {
 /// export is noted in `T::stencil_dropped` for the early-fragment-test decision. The depth and the mask are emitted as before.
 ///
 /// With `PaForm::stencil_bit` (one bit pass of a stencil export, a device without the extension) the stencil value is kept as a value and not
-/// an output, and the fragment is discarded (`OpKill`) where bit `b` of it is clear, for the active lanes. The export has a stencil channel
-/// or the form changes nothing (the runtime builds it only for a program whose registers export one).
+/// an output, and the fragment is discarded (`OpKill`) where bit `b` of it is clear, for the active lanes. With `PaForm::stencil_class` `(value, mask)`
+/// (one class pass of a stencil export, the same devices) the stencil value is likewise no output and the fragment is discarded where
+/// `exported & mask != value`. Vulkan (Fragment Operations, Shader Termination and Demotion): a fragment shader terminated by `OpKill` has "samples covered by
+/// that shader invocation have their coverage mask bits set to 0", so a discarded fragment's depth, stencil and colour writes do not happen. The export has a
+/// stencil channel or the form changes nothing (the runtime builds it only for a program whose registers export one).
 fn mrtz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
     let en = ins.exp_en();
     let (u, f) = (tr.t.u32, tr.t.f32);
     let (mut depth, mut stencil, mut mask): (Option<Word>, Option<Word>, Option<Word>) = (None, None, None);
-    // `PaForm::stencil_bit`: the stencil value is read for the discard below and is no output of the module (the export counts as present).
-    let bit_pass = tr.spec.pa_form.stencil_bit;
+    // `PaForm::stencil_bit` and `stencil_class`: the stencil value is read for the discard below and is no output of the module (the export counts as present).
+    let (bit_pass, class_pass) = (tr.spec.pa_form.stencil_bit, tr.spec.pa_form.stencil_class);
+    let pass = bit_pass.is_some() || class_pass.is_some();
     if ins.exp_compr() {
         // Valid EN for a compressed export: 0x0, 0x3, 0xC, 0xF (guide, Table 56): [0] enables VSRC0, [2] enables VSRC1.
         if !decisions::packed_export(&mut tr.emission, Some(ins.pc), en) {
@@ -7929,7 +7933,7 @@ fn mrtz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, vals: &[Word], act: Word
             return Ok(());
         }
         if en & 3 != 0 {
-            if tr.spec.stencil_dropped && bit_pass.is_none() {
+            if tr.spec.stencil_dropped && !pass {
                 tr.stencil_dropped = true;
             } else {
                 let x = tr.to_u(vals[0])?;
@@ -7950,7 +7954,7 @@ fn mrtz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, vals: &[Word], act: Word
             depth = Some(tr.to_f(vals[0])?);
         }
         if en & 2 != 0 {
-            if tr.spec.stencil_dropped && bit_pass.is_none() {
+            if tr.spec.stencil_dropped && !pass {
                 tr.stencil_dropped = true;
             } else {
                 stencil = Some(tr.to_u(vals[1])?);
@@ -7978,17 +7982,28 @@ fn mrtz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, vals: &[Word], act: Word
             })?;
         }
     }
-    if let (Some(bit), Some(value)) = (bit_pass, stencil) {
-        // One bit pass of a stencil export (`PaForm::stencil_bit`): the fragment whose exported value has the bit clear is discarded, so the
-        // pass's fixed-function REPLACE under the write mask of that bit stores 1 only for the fragments that export 1 there. The export itself
-        // is no output (no capability, no extension, no `FragStencilRefEXT`): the module is the dropped module plus this discard.
+    if let (true, Some(value)) = (pass, stencil) {
+        // One pass of a stencil export (`PaForm::stencil_bit`, `stencil_class`): the fragment whose exported value is not the pass's is discarded, so the
+        // pass's fixed-function stencil operations (a REPLACE of 0xFF under the write mask of one bit, or the game's own operations with the reference
+        // register set to the class value) reach only the fragments the pass is for. The export itself is no output (no capability, no extension, no
+        // `FragStencilRefEXT`): the module is the dropped module plus this discard.
         tr.stencil_dropped = true;
         stencil = None;
-        let bit_mask = tr.u(1u32 << (bit & 7));
-        let and = e(tr.b.bitwise_and(u, None, value, bit_mask))?;
         let zero = tr.u(0);
-        let clear = e(tr.b.i_equal(tr.t.bool_, None, and, zero))?;
-        let kill_if = e(tr.b.logical_and(tr.t.bool_, None, act, clear))?;
+        let off_pass = match (bit_pass, class_pass) {
+            (Some(bit), _) => {
+                let bit_mask = tr.u(1u32 << (bit & 7));
+                let and = e(tr.b.bitwise_and(u, None, value, bit_mask))?;
+                e(tr.b.i_equal(tr.t.bool_, None, and, zero))?
+            }
+            (None, Some((class, mask))) => {
+                let (class, mask) = (tr.u(u32::from(class & mask)), tr.u(u32::from(mask)));
+                let and = e(tr.b.bitwise_and(u, None, value, mask))?;
+                e(tr.b.i_not_equal(tr.t.bool_, None, and, class))?
+            }
+            (None, None) => unreachable!("`pass` is set by one of the two forms"),
+        };
+        let kill_if = e(tr.b.logical_and(tr.t.bool_, None, act, off_pass))?;
         let (merge, kill) = (tr.b.id(), tr.b.id());
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(tr.b.branch_conditional(kill_if, kill, merge, []))?;
@@ -8066,6 +8081,47 @@ pub fn compressed_param_en(en: u32) -> u32 {
 /// `mrtz_alpha_ignored` for it (`mrtz`: no DB field of this hardware reads it).
 pub fn mrtz_alpha(insts: &[Inst]) -> bool {
     insts.iter().any(|i| i.enc == Enc::Exp && i.exp_target() == 8 && !i.exp_compr() && i.exp_en() & 8 != 0)
+}
+
+/// Whether every fragment of a draw exports the same stencil value from this pixel program (`StencilExportShape::value_uniform` of the runtime's stencil
+/// export plan). Proven only for the one shape of program that makes it plain: the program's instructions are scalar loads, constant moves into
+/// vector registers, exports and non-branching SOPP instructions, so no vector register holds anything but a constant move of an SGPR or an inline or
+/// literal constant (the SGPRs of a pixel stage are its user data and its scalar loads: the same for every fragment of the draw), and every Z export that
+/// has a stencil channel (EN bit 1 of an uncompressed export; a compressed export packs it and is not proven) reads a vector register that exactly one
+/// constant move writes. A program with an interpolation, a texture or buffer access, a branch, a vector ALU instruction other than the constant
+/// move, a scalar ALU instruction, or no Z export with a stencil channel is not proven (false: the plan then orders the passes by primitive, which is exact
+/// and dearer). The SGPR operands that count as uniform are 0 to 105, the inline constants 128 to 208 and 240 to 248 and the literal (255): a special
+/// register (VCC, M0, EXEC, SCC) is lane or wave state.
+/// Cost: one pass over the program, once per distinct draw key.
+pub fn stencil_export_uniform(insts: &[Inst]) -> bool {
+    let uniform_source = |src: u16| src < 106 || (128..=208).contains(&src) || (240..=248).contains(&src) || src == crate::OP_LITERAL;
+    // The VGPRs the constant moves seen so far wrote, in program order (the program has no branch: it runs once, in this order).
+    let mut movers: Vec<u16> = Vec::new();
+    let mut proven = false;
+    for i in insts {
+        match i.enc {
+            Enc::Exp => {
+                if i.exp_target() == 8 {
+                    if i.exp_compr() {
+                        if i.exp_en() & 3 != 0 {
+                            return false;
+                        }
+                    } else if i.exp_en() & 2 != 0 {
+                        let src = i.exp_src(1);
+                        if movers.iter().filter(|&&m| m == src).count() != 1 {
+                            return false;
+                        }
+                        proven = true;
+                    }
+                }
+            }
+            Enc::Sopp if i.branch_target().is_none() => {}
+            Enc::Smem if i.base_name().is_some_and(|n| n.starts_with("s_load") || n.starts_with("s_buffer_load")) => {}
+            Enc::Vop1 if i.base_name() == Some("v_mov_b32") && uniform_source(i.src(0)) => movers.push(i.vdst()),
+            _ => return false,
+        }
+    }
+    proven
 }
 
 /// The rule for an export with EN=0 to a colour target (MRT0-7) or MRTZ, named `export_enable_empty_color_no_write`. Best evidence (owner

@@ -218,6 +218,23 @@ impl Providers {
         runs: &[Backing],
         gate: &HostGate<'_>,
     ) -> Result<Dependency, &'static str> {
+        let answer = self.check_covered(order, access, request, runs, gate);
+        if answer != Err(MISSING_BACKING) || !carries_gpu_read(access) {
+            return answer;
+        }
+        check_gpu_read_over_holes(request, runs, |part, run| {
+            self.check_covered(order, access, part, std::slice::from_ref(run), gate)
+        })
+    }
+
+    fn check_covered(
+        &self,
+        order: &dyn QueueOrder,
+        access: Access,
+        request: Region,
+        runs: &[Backing],
+        gate: &HostGate<'_>,
+    ) -> Result<Dependency, &'static str> {
         match self.check_versions(order, access, request, runs) {
             Err(why) if host_answerable(why) && host_read(access, request, runs) => {
                 if self.adopt_host_bytes(access, request, runs, gate) > 0 {
@@ -539,6 +556,70 @@ fn reader_named(access: Access, is_bytes: bool) -> bool {
         Access::CpuRead { .. } | Access::CpuWrite { .. } => false,
     }
 }
+
+const MISSING_BACKING: &str = "resource_missing_backing";
+
+fn carries_gpu_read(access: Access) -> bool {
+    match access {
+        Access::Gpu { usage, .. } => match usage {
+            Use::Read | Use::Indirect | Use::TransferSrc | Use::Color | Use::Depth { .. } | Use::DepthSplit { .. } => true,
+            Use::Write | Use::TransferDst => false,
+        },
+        Access::CpuRead { .. } | Access::CpuWrite { .. } => false,
+    }
+}
+
+/// Reach each resident piece through the same version check as a covered read. A missing proof on one piece
+/// cannot hide a dependency on another. Queue progress and revalidation stay with the caller.
+fn check_gpu_read_over_holes(
+    request: Region, runs: &[Backing], mut check: impl FnMut(Region, &Backing) -> Result<Dependency, &'static str>,
+) -> Result<Dependency, &'static str> {
+    checked_end(request.bytes)?;
+    let mut gaps = Vec::new();
+    if runs.is_empty() {
+        gaps.push(request.bytes);
+    } else {
+        super::write_claims::covered_backing_over(request.bytes, runs, &mut |gap| {
+            gaps.push(gap);
+            Ok(true)
+        })?;
+    }
+    if gaps.is_empty() {
+        return Err(MISSING_BACKING);
+    }
+    for gap in gaps {
+        super::super::images::sparse::host::note_range_gap_carried("visibility.gpu_read", "run_gap", gap);
+    }
+
+    let mut dependency = None;
+    let mut failure = None;
+    for run in runs {
+        let bytes = super::write_claims::backing_bytes(*run);
+        let mut part = Region { bytes, ..request };
+        if let Resource::Buffer(buffer) | Resource::Metadata(buffer) = &mut part.resource {
+            let offset = bytes.base - request.bytes.base;
+            let limit = offset.checked_add(bytes.len).ok_or(PHYSICAL_OVERFLOW)?;
+            if limit > buffer.len {
+                return Err(MISSING_BACKING);
+            }
+            buffer.offset.checked_add(limit).ok_or(PHYSICAL_OVERFLOW)?;
+            buffer.offset += offset;
+            buffer.len = bytes.len;
+        }
+        match check(part, run) {
+            Ok(Dependency::Ready) => {}
+            Ok(step) => { dependency.get_or_insert(step); }
+            Err(why) => { failure.get_or_insert(why); }
+        }
+    }
+    match (dependency, failure) {
+        (Some(step), _) => Ok(step),
+        (None, Some(why)) => Err(why),
+        (None, None) => Ok(Dependency::Ready),
+    }
+}
+
+const PHYSICAL_OVERFLOW: &str = "resource_physical_overflow";
 
 struct ReadPiece {
     version: VersionId,
@@ -1674,6 +1755,83 @@ mod h1_host_bytes_tests {
 
     fn adopt(history: &mut dyn ResourceHistory, request: Region, runs: &[Backing], replaces: bool) -> usize {
         adopt_host_bytes(history, reader(), request, runs, None, &|_| replaces).len()
+    }
+
+    #[test]
+    fn n23kc3_gpu_read_orders_the_resident_pieces_of_a_gapped_buffer() {
+        let (mut images, cpu) = rig();
+        let history = images.resource_history();
+        let whole = range(0x8000, 0x50);
+        let a = direct(0x8010, 16, cpu.now());
+        let b = direct(0x8030, 16, cpu.now());
+        let runs = [a, b];
+        let mut request = buffer(whole);
+        let Resource::Buffer(ref mut buf) = request.resource else { unreachable!() };
+        buf.offset = 0x200;
+        let host = Region { resource: Resource::Host, ..request };
+        for run in runs {
+            assert_eq!(adopt(history, Region { bytes: run.guest_range(), ..host }, &[run], false), 1);
+        }
+
+        let before = super::super::super::images::sparse::host::arena_gap_carried();
+        let mut visited = Vec::new();
+        let dependency = Batch { timeline: Timeline::Queue(1), value: 3 };
+        assert_eq!(check_gpu_read_over_holes(request, &runs, |part, run| {
+            let Resource::Buffer(buf) = part.resource else { unreachable!() };
+            visited.push((part.bytes, buf.offset, buf.len));
+            let proof = inspect(&*history, reader(), part, std::slice::from_ref(run))?;
+            assert_eq!(proof.iter().next().unwrap().region, part);
+            if part.bytes.base == a.guest_range().base {
+                Err("cpu_write_clip_changed")
+            } else {
+                Ok(Dependency::Wait(dependency))
+            }
+        }), Ok(Dependency::Wait(dependency)), "one missing proof does not hide another piece's edge");
+        assert_eq!(visited, [(a.guest_range(), 0x210, 16), (b.guest_range(), 0x230, 16)]);
+        assert!(super::super::super::images::sparse::host::arena_gap_carried() >= before + 3);
+
+        let metadata = Region { resource: Resource::Metadata(BufRef { buffer: vk::Buffer::from_raw(3),
+            offset: 0x200, len: whole.len }), ..request };
+        assert_eq!(check_gpu_read_over_holes(metadata, &[b], |part, _| {
+            let Resource::Metadata(buf) = part.resource else { unreachable!() };
+            assert_eq!((buf.offset, buf.len), (0x230, 16));
+            Ok(Dependency::Ready)
+        }), Ok(Dependency::Ready));
+        assert_eq!(check_gpu_read_over_holes(request, &[], |_, _| unreachable!()), Ok(Dependency::Ready));
+
+        let covered = [direct(whole.base, whole.len, cpu.now())];
+        assert_eq!(check_gpu_read_over_holes(request, &covered, |_, _| unreachable!()), Err(MISSING_BACKING),
+            "a failure after whole-range coverage keeps its original answer");
+        let invalid = [
+            [b, a],
+            [a, Backing { allocation: 0, ..b }],
+            [a, Backing { mark: RangeMark { map: MARK.map + 1, ..MARK }, ..b }],
+            [a, direct(0x8050, 16, cpu.now())],
+        ];
+        for runs in invalid {
+            assert_eq!(check_gpu_read_over_holes(request, &runs, |_, _| unreachable!()), Err(MISSING_BACKING));
+        }
+        let overflow = Region { resource: Resource::Buffer(BufRef { buffer: vk::Buffer::from_raw(1),
+            offset: u64::MAX - 16, len: whole.len }), ..request };
+        assert_eq!(check_gpu_read_over_holes(overflow, &[b], |_, _| unreachable!()), Err(PHYSICAL_OVERFLOW));
+        let short = Region { resource: Resource::Buffer(BufRef { buffer: vk::Buffer::from_raw(1),
+            offset: 0, len: 1 }), ..request };
+        assert_eq!(check_gpu_read_over_holes(short, &[b], |_, _| unreachable!()), Err(MISSING_BACKING));
+    }
+
+    #[test]
+    fn n23kc3_only_gpu_input_uses_take_gapped_visibility() {
+        let op = operation(1, 1);
+        for usage in [Use::Read, Use::Indirect, Use::TransferSrc, Use::Color,
+            Use::Depth { write: false }, Use::Depth { write: true },
+            Use::DepthSplit { depth_writes: false }, Use::DepthSplit { depth_writes: true }] {
+            assert!(carries_gpu_read(Access::Gpu { op, usage }));
+        }
+        for usage in [Use::Write, Use::TransferDst] {
+            assert!(!carries_gpu_read(Access::Gpu { op, usage }));
+        }
+        assert!(!carries_gpu_read(Access::CpuRead { slot: None }));
+        assert!(!carries_gpu_read(Access::CpuWrite { slot: Some(0) }));
     }
 
     /// N22-KC2 (was `arena_gap` in `cpu_runs`): a CPU read of a range with bytes no mapping holds is judged over the runs that exist. The hole is found as

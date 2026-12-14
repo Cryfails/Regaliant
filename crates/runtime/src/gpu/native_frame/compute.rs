@@ -2015,6 +2015,15 @@ fn note_carried(
 /// roots for every word).
 const LIVE_LAX_ROOTS: usize = 16;
 
+type LiveWordLog = std::cell::RefCell<Vec<(u64, &'static str)>>;
+
+/// Extra readers opt in only for a live call. Giving a log to a replay reader would enable its stand-ins.
+fn live_word_log<'a>(
+    unrun: &super::issue::seam::UnrunBook<'_>, log: &'a LiveWordLog,
+) -> Option<&'a LiveWordLog> {
+    unrun.is_live().then_some(log)
+}
+
 /// What the lax store gives a dispatch the strict store has no program for (`--run-all` only, `ShaderStore::lax_compute`): the
 /// program and slots as the strict store gives them, and the forms the program was translated with taken one stated way
 /// (`direct/store/lax.rs`). The dispatch is tainted `stand_in:lax_<form>` for each.
@@ -3818,24 +3827,24 @@ fn preserve_dispatch_stores(
 /// The refusal of runs on two maps, as `resolve::resident_runs` names it (the one name, kept as a constant so this file adds no second inventory row).
 const MAP_CHANGED: &str = "resource_map_changed";
 
-/// What the backing of a compute image store is: every byte of the reach has a run, some bytes are blocks of a sparse image with no memory bound
-/// (the device's value, `AliasInvalidation::device_value`) and the rest have runs, or every byte is the device's value.
+/// The backing of a compute image store can cover the whole reach, a subset of its runs, or none of it.
 #[derive(Debug, PartialEq)]
 enum StoreRuns {
     /// Every byte has a run (the answer `resolve::resident_runs` gives).
     Whole(Vec<super::resource::Backing>),
-    /// Some bytes are the device's value, and these are the runs of the others: the write stores over them only, as the device discards the rest.
+    /// Publish the writes over these runs only. The rest is a device-value gap or a carried gap.
     Partly(Vec<super::resource::Backing>),
-    /// Every byte is the device's value: the device discards the write, so it has no store, no claim and publishes no version.
+    /// The whole reach is the device's value.
     Dropped,
+    /// The whole reach has no run and includes a carried gap.
+    DroppedUnproven,
 }
 
-/// The runs of a compute image store's reach, where `resolve::resident_runs` would refuse `resource_missing_backing` for a gap: a gap is accepted
-/// only where the plan says that gap alone is the device's value (blocks of a sparse image no memory is bound to: Vulkan `residencyNonResidentStrict`,
-/// "writes will be discarded"). Anything else, a gap the plan cannot name, a run outside the reach, runs going backwards, keeps its old refusal.
-/// A reach with no gap gives exactly `resident_runs`' answer and asks the device nothing. A retake from the plan is a retake, never a drop.
+/// Compute stores publish the runs that exist. Strict and replay stores only accept gaps that are the device's value
+/// (Vulkan `residencyNonResidentStrict`). Live carry also counts an ordinary gap as unproven. A retake stays a retake.
 fn store_runs(
     aliases: &dyn super::resource::AliasInvalidation, arena: &dyn Arena, reach: super::resource::Region,
+    carry: bool, mut unproven: impl FnMut(GuestRange),
 ) -> Result<StoreRuns, &'static str> {
     use super::resource::{Region, checked_end};
     let end = checked_end(reach.bytes)?;
@@ -3865,16 +3874,31 @@ fn store_runs(
     if gaps.is_empty() {
         return Ok(StoreRuns::Whole(runs));
     }
+    // Check every gap before publishing taints. A map retake must not count the discarded attempt.
+    let mut unproven_gaps = Vec::new();
     for gap in gaps {
         if !aliases.device_value(arena, Region { bytes: gap, ..reach })? {
-            return Err("resource_missing_backing");
+            if !carry {
+                return Err("resource_missing_backing");
+            }
+            unproven_gaps.push(gap);
         }
     }
-    Ok(if runs.is_empty() { StoreRuns::Dropped } else { StoreRuns::Partly(runs) })
+    let has_unproven_gap = !unproven_gaps.is_empty();
+    for gap in unproven_gaps {
+        super::images::sparse::host::note_range_gap_carried("compute.store_runs", "store_gap", gap);
+        unproven(gap);
+    }
+    Ok(if !runs.is_empty() {
+        StoreRuns::Partly(runs)
+    } else if has_unproven_gap {
+        StoreRuns::DroppedUnproven
+    } else {
+        StoreRuns::Dropped
+    })
 }
 
-/// The parts of a store's reach `preserve_dispatch_stores` is asked over: the whole reach and its runs, or, where the reach has gaps that are the
-/// device's value (`StoreRuns::Partly`), each run's own bytes (the old contents of a gap are the device's value and are kept by no version).
+/// Preserve the whole reach for a covered store, or just the bytes of each run for a store over a gap.
 fn preserve_parts(
     reach: super::resource::Region, runs: &[super::resource::Backing], gapped: bool,
 ) -> Vec<(super::resource::Region, &[super::resource::Backing])> {
@@ -3899,8 +3923,13 @@ fn preserve_over_runs(
 fn image_store_runs(cx: &mut Ctx<'_>, reach: super::resource::Region) -> Result<StoreRuns, &'static str> {
     retake_after_map_work(cx, "dispatch_image_store", |cx| {
         let mut answer = None;
+        let arena = cx.io.arena;
+        let unrun = &mut cx.unrun;
+        let carry = unrun.is_live() && unrun.carry();
         cx.images.with_aliases(&mut |aliases| {
-            answer = Some(store_runs(aliases, cx.io.arena, reach)?);
+            answer = Some(store_runs(aliases, arena, reach, carry, |gap| {
+                unrun.taint_note(hole::ARENA_GAP, gap.base, &[]);
+            })?);
             Ok(())
         })?;
         answer.ok_or("resource_missing_backing")
@@ -4239,6 +4268,7 @@ impl DispatchWrites {
                         note_dropped_compute_write(reach);
                         continue;
                     }
+                    StoreRuns::DroppedUnproven => continue,
                 };
                 let mut stores = Vec::new();
                 let overwrite = match coverage {
@@ -7781,9 +7811,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 mask |= 1 << i;
             }
         }
+        // This report has a read-only context. GuestReader counts its gaps at the read site.
+        let carried = LiveWordLog::default();
         let guest = super::guest::GuestReader::<true> {
             arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(),
-            blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: (),
+            blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit),
+            lax: live_word_log(&cx.unrun, &carried), watch: (),
         };
         replay_resource_specs(&guest, plan, &user[..count as usize], mask, program_address(regs))
     }
@@ -8156,15 +8189,18 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             && let Some(source) = analysed.plan.resources.get(guard.source)
             && source.dwords.iter().all(|word| survey::prov_registers_proved(word, regs))
         {
-            (|| {
+            let carried = LiveWordLog::default();
+            let conditional = (|| {
                 let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true,
-                    log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: () };
+                    log: None, sub: cx.io.arena.submission(at.queue, at.submit),
+                    lax: live_word_log(&cx.unrun, &carried), watch: () };
                 let mut words = [0; 8];
                 if source.dwords.len() != words.len() { return None; }
                 for (word, prov) in words.iter_mut().zip(&source.dwords) {
                     let Val::Known(value) = dispatch_seal::read_descriptor_word(&mut Evaluation::off(), &guest, prov, &user, code_base).ok()? else { return None };
                     *word = value;
                 }
+                if guest.carried_len() != 0 { return None; }
                 let texture = Tsharp::decode(&words);
                 let span = super::issue::seam::Span { base: texture.base, lo: 0, hi: 0, first: 0, count: 1 };
                 if texture.ty != 9 || texture.dst_sel & 7 != 4
@@ -8192,7 +8228,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 };
                 let form = cx.shaders.conditional_compute(id, prog.object.shader, &evidence)?;
                 Some((form, (surface, span), pin.versions))
-            })()
+            })();
+            note_carried(&mut cx.unrun, false, carried.into_inner(), &[]);
+            conditional
         } else { None };
         let prog = conditional.as_ref().map_or_else(|| prog.clone(), |(form, _, _)| form.program.clone());
         let analysed = conditional.as_ref().map_or(analysed, |(form, _, _)| form.analysis.clone());
@@ -10634,11 +10672,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         .ok().map(|fill| (index, ExactBufferWrite::Fill(fill)));
                 }
                 if exact.is_none() && let Ok(shape) = &analysed.copy {
+                    let carried = LiveWordLog::default();
                     let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(),
-                        blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: () };
+                        blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit),
+                        lax: live_word_log(&cx.unrun, &carried), watch: () };
                     let copy = super::copyproof::dispatch_copy(shape, &user, prog.rsrc2, groups, local, whole_groups,
                         &|addr| guest.word(addr).map_err(|why| why.verdict));
-                    if let Ok(copy) = copy {
+                    let carried = carried.into_inner();
+                    let proved = carried.is_empty();
+                    note_carried(&mut cx.unrun, false, carried, &[]);
+                    if proved && let Ok(copy) = copy {
                         let source = bound.iter().find_map(|binding| match binding {
                             Bound::Buffer { res, placed, .. } if plan.resources[*res].read => placed.buf.and_then(|buf| {
                                 super::ranges::command_buffer_clip(placed.range, buf, copy.src)
@@ -10953,7 +10996,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // the destination GPU-written.
         let mut writer_copy = None;
         if let Some(shape) = compute_decision!(trace, epoch0, COPY_SHAPE, use_copy_shape(&analysed.copy)) {
-            let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: () };
+            let carried = LiveWordLog::default();
+            let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true,
+                log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: live_word_log(&cx.unrun, &carried), watch: () };
             // The first word the walk would not hold, with why: a refusal names it.
             let unread: std::cell::RefCell<Option<(u64, String)>> = std::cell::RefCell::new(None);
             let word = |a: u64| {
@@ -10969,6 +11014,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             } else {
                 super::copyproof::dispatch_copy(shape, &user, prog.rsrc2, groups, local, whole_groups, &word)
             };
+            let carried = carried.into_inner();
+            let result = carried.first().map_or(result, |&(_, why)| Err(why));
+            note_carried(&mut cx.unrun, false, carried, &[]);
             let proof = compute_decision!(trace, epoch0, COPY_LAUNCH, use_copy_launch(result));
             match proof {
                 Ok(c) => {
@@ -12093,16 +12141,32 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let mut blocked_store = None;
         // The stores through an image table whose entries could not be named, and the reason (the detail of their `unbounded_blocker` line).
         let mut table_unnamed: Vec<(usize, &'static str)> = Vec::new();
+        let carried = LiveWordLog::default();
         {
-            let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: () };
+            let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: false,
+                log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: live_word_log(&cx.unrun, &carried), watch: () };
             let bindings = super::ranges::RecordedBindings::new(plan);
             for (slot, res) in plan.resources.iter().enumerate().filter(|(_, r)| r.written) {
                 if !res.dwords.iter().all(|p| descriptor_user_proved(p, user_proof)) {
                     stores.push((slot, Store::Unknown("dispatch_store_unproven_descriptor_input"), None));
                     continue;
                 }
+                let before = guest.carried_len();
+                let unproven = |blocked: &mut Option<u64>| {
+                    let log = guest.lax?.borrow();
+                    let words = &log[before..];
+                    if let Some(&(addr, _)) = words.iter().find(|&&(_, why)| why == refusal::UNRUN_WRITER_READ) {
+                        blocked.get_or_insert(addr);
+                    }
+                    words.first().map(|&(_, why)| why)
+                };
                 if res.kind == ResKind::Global {
-                    let store = match bindings.global_range(&guest, res, &user, addr, None) {
+                    let range = bindings.global_range(&guest, res, &user, addr, None);
+                    if let Some(why) = unproven(&mut blocked_store) {
+                        stores.push((slot, Store::Unknown(why), None));
+                        continue;
+                    }
+                    let store = match range {
                         Ok((base, Some(len))) => match super::ranges::guest_range(base, len) {
                             Ok(r) if r.len == 0 => continue,
                             Ok(r) => Store::Buffer(r),
@@ -12151,7 +12215,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                     }
                 }
-                if let Some(e) = unread.take() {
+                let carried_reason = unproven(&mut blocked_store);
+                if let Some(e) = unread.or(carried_reason) {
                     stores.push((slot, Store::Unknown(e), None));
                     continue;
                 }
@@ -12173,7 +12238,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         let backing_known = res.dwords.len() != 2 || plan.resources.iter()
                             .filter(|r| matches!(r.kind, ResKind::Buffer | ResKind::ImageTable) && r.dwords.len() == 4)
                             .all(|r| r.dwords.iter().all(|p| descriptor_user_proved(p, user_proof)));
-                        match table_store_entries(&guest, plan, slot, &bindings, &user, addr, backing_known) {
+                        let entries = table_store_entries(&guest, plan, slot, &bindings, &user, addr, backing_known);
+                        match unproven(&mut blocked_store).map_or(entries, Err) {
                             Ok(entries) => Store::Table(entries),
                             Err(why) => {
                                 table_unnamed.push((slot, why));
@@ -12187,6 +12253,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 stores.push((slot, store, snapshot));
             }
         }
+        note_carried(&mut cx.unrun, false, carried.into_inner(), &[]);
         if let Some(addr) = blocked_store {
             cx.unrun.blocked_store_word(addr);
         }
@@ -13492,7 +13559,7 @@ mod n20sx_tests {
 
     fn ask(plan: &Plan) -> Result<StoreRuns, &'static str> {
         let arena = OneRun { base: BASE, bytes: vec![0; 4 * BLOCK as usize], save_holes: Vec::new() };
-        store_runs(plan, &arena, reach())
+        store_runs(plan, &arena, reach(), false, |_| unreachable!("strict store records no carry"))
     }
 
     /// Every block has a run: `Whole`, the runs as given, and the device is never asked (the must-change-nothing case).
@@ -13505,7 +13572,7 @@ mod n20sx_tests {
         let arena = OneRun { base: BASE, bytes: vec![0; 4 * BLOCK as usize], save_holes: Vec::new() };
         let empty = Region { bytes: GuestRange { base: BASE, len: 0 }, ..reach() };
         let none = Plan::new(Vec::new(), vec![0, 1, 2, 3]);
-        assert!(store_runs(&none, &arena, empty).is_err());
+        assert!(store_runs(&none, &arena, empty, false, |_| unreachable!()).is_err());
         assert!(none.asked.borrow().is_empty());
     }
 
@@ -13555,6 +13622,47 @@ mod n20sx_tests {
         assert_eq!(ask(&Plan::new(vec![run(3, 2)], vec![0, 1, 2])), Err("resource_missing_backing"), "a run past the end");
         assert_eq!(ask(&Plan::new(vec![run(2, 1), run(0, 1)], vec![1, 3])), Err("resource_missing_backing"), "backwards");
         assert_eq!(ask(&Plan::new(vec![run_in(1, 0, 1), run_in(2, 1, 3)], Vec::new())), Err(MAP_CHANGED));
+    }
+
+    #[test]
+    fn n23kc3_live_image_stores_publish_only_resident_runs_and_taint_other_gaps() {
+        let arena = OneRun { base: BASE, bytes: vec![0; 4 * BLOCK as usize], save_holes: Vec::new() };
+        let span = |block, count| GuestRange { base: BASE + block * BLOCK, len: count * BLOCK };
+        let mut covered = Vec::new();
+        let plan = Plan::new(vec![run(1, 1), run(3, 1)], vec![0]);
+        let before = super::super::images::sparse::host::arena_gap_carried();
+        assert_eq!(store_runs(&plan, &arena, reach(), true, |gap| covered.push(gap)),
+            Ok(StoreRuns::Partly(vec![run(1, 1), run(3, 1)])));
+        assert_eq!(covered, [span(2, 1)], "a device-value gap leaves no command taint");
+        assert_eq!(*plan.asked.borrow(), [span(0, 1), span(2, 1)]);
+        assert!(super::super::images::sparse::host::arena_gap_carried() > before);
+        assert_eq!(ask(&plan), Err("resource_missing_backing"));
+
+        let mut covered = Vec::new();
+        let tail = Plan::new(vec![run(0, 2)], Vec::new());
+        assert_eq!(store_runs(&tail, &arena, reach(), true, |gap| covered.push(gap)),
+            Ok(StoreRuns::Partly(vec![run(0, 2)])));
+        assert_eq!(covered, [span(2, 2)]);
+        let none = Plan::new(Vec::new(), Vec::new());
+        covered.clear();
+        assert_eq!(store_runs(&none, &arena, reach(), true, |gap| covered.push(gap)), Ok(StoreRuns::DroppedUnproven));
+        assert_eq!(covered, [reach().bytes]);
+
+        let whole = Plan::new(vec![run(0, 4)], Vec::new());
+        assert_eq!(store_runs(&whole, &arena, reach(), true, |_| unreachable!()), ask(&whole));
+        assert!(whole.asked.borrow().is_empty());
+        let device_value = Plan::new(Vec::new(), vec![0, 1, 2, 3]);
+        assert_eq!(store_runs(&device_value, &arena, reach(), true, |_| unreachable!()), ask(&device_value));
+        let mut retake = none;
+        retake.retake = true;
+        assert_eq!(store_runs(&retake, &arena, reach(), true, |_| unreachable!()), Err("cpu_write_mapping_changed"));
+        for invalid in [
+            Plan::new(vec![run(3, 2)], Vec::new()),
+            Plan::new(vec![run(2, 1), run(0, 1)], Vec::new()),
+            Plan::new(vec![run_in(1, 0, 1), run_in(2, 1, 3)], Vec::new()),
+        ] {
+            assert_eq!(store_runs(&invalid, &arena, reach(), true, |_| unreachable!()), ask(&invalid));
+        }
     }
 
     /// The parts a partial overwrite preserves: the whole reach where there is no gap, each run's own bytes where there is one.
@@ -13689,6 +13797,39 @@ mod carry_tests {
         log.borrow_mut().clear();
         assert!(word(WORDS, None).is_ok() && word(WORDS, Some(&log)).is_ok());
         assert!(log.borrow().is_empty(), "a word no unknown writer covers is not logged");
+    }
+
+    #[test]
+    fn n23kc3_extra_readers_carry_a_live_gap_and_preserve_strict_and_replay_words() {
+        use super::super::issue::allwhy::what_if::wifrange::witnesses::{Memory, WORDS};
+        let mut arena = Memory::new();
+        arena.put(WORDS, &[u32::MAX]);
+        let stale = RangeSet::default();
+        let read = |book: &UnrunBook<'_>, log: &LiveWordLog, addr| {
+            let reader = Guest { arena: &arena, stale: &stale, unrun: book.book(), blanket: true,
+                log: None, sub: None, lax: live_word_log(book, log), watch: () };
+            reader.word(addr).map_err(|why| why.verdict)
+        };
+        let shared = LiveBook::default();
+        let mut delta = Unrun::default();
+        let mut book = UnrunBook::live_call(&shared, &mut delta);
+        let log = LiveWordLog::default();
+        assert_eq!(read(&book, &log, WORDS), Ok(u32::MAX));
+        assert!(log.borrow().is_empty());
+        assert_eq!(read(&book, &log, WORDS + 4), Ok(0));
+        assert_eq!(log.borrow().as_slice(), [(WORDS + 4, hole::ARENA_GAP)]);
+        note_carried(&mut book, false, log.into_inner(), &[]);
+        assert!(book.taint_finish(42));
+        assert!(book.taint().unwrap().cmds.contains_key(&42));
+
+        for run_all in [false, true] {
+            let mut replay = Unrun { run_all, ..Default::default() };
+            let book = UnrunBook::replay(&mut replay);
+            let log = LiveWordLog::default();
+            assert_eq!(read(&book, &log, WORDS), Ok(u32::MAX));
+            assert_eq!(read(&book, &log, WORDS + 4), Err(hole::ARENA_GAP));
+            assert!(log.borrow().is_empty());
+        }
     }
 
     /// The spec lookup's reads are lax exactly where the dispatch's own reader is (`lax = carry.then_some(..)`): a live call and a `--run-all` replay. A strict

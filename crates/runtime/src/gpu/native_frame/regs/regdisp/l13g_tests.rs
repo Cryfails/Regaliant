@@ -6,6 +6,10 @@
 //! - the table's class, row and name for both registers, and that their neighbours (the three GRID registers) are not touched;
 //! - every value (all clear, all set, every single bit, every single bit clear, the console value) through every write form;
 //! - the console's clear-state value, from the default tables, a fresh queue and the clear image.
+//! - (N21-RG2) the row these two sit in (`ctx-1096`, dwords 0xEB to 0xFF) and its neighbours, and a write of the clear value itself, which is still a write.
+//!
+//! N21-RG2 read every public AMD source again at pinned commits (Mesa gfx6 to gfx13 json, Linux gc_10_1_0 to gc_12_0_0, PAL gfx9_plus and gfx12 headers) and the
+//! title's own code; none defines the registers and the title never writes them (the evidence is on `Class::Unlisted`), so the table did not change.
 //!
 //! The draw-state side (a nonzero word at either address changes no raster decode result) is the existing test in `drawstate.rs`
 //! (`gfx10_only_register`'s must-change-nothing loop over 0x2839C, 0x283AC and 0x283B0).
@@ -148,5 +152,53 @@ fn l13g_the_console_clear_value_is_in_the_default_tables_a_fresh_queue_and_the_c
     let words = &console::clear_state().words;
     for (a, index, value) in REGS {
         assert!(words.contains(&(index as u16, value)), "{a:#x} is in the clear image");
+    }
+}
+
+/// N21-RG2: the row the two registers sit in, and its neighbours. The row `ctx-1096` is dwords 0xEB to 0xFF (`Refused(Unlisted)`, nothing in it has a
+/// source), the GRID row before it (0xE8 to 0xEA) stays `Applied("R7")` and the row after it (0x100 to 0x103) stays `Applied("R9")`. Every dword of
+/// the row has the unlisted class and its own census name, and no dword of the row is on the layout label table. Must change nothing: the
+/// register after the row (0x100, the first applied one) and the one before it (0xEA) still name nothing when written.
+#[test]
+fn l13g_the_row_runs_from_0xeb_to_0xff_between_the_grid_row_and_the_first_applied_register() {
+    let below = range_of(Space::Ctx, 0xEA).expect("a range below the row");
+    assert_eq!((below.lo, below.hi, below.disp), (0xE8, 0xEA, Disp::Applied("R7")));
+    let row = range_of(Space::Ctx, 0xEB).expect("the row");
+    assert_eq!((row.lo, row.hi, row.disp, row.rows), (0xEB, 0xFF, Disp::Refused(Class::Unlisted), "ctx-1096"));
+    assert_eq!(range_of(Space::Ctx, 0xFF).map(|r| (r.lo, r.hi)), Some((0xEB, 0xFF)));
+    let above = range_of(Space::Ctx, 0x100).expect("a range above the row");
+    assert_eq!((above.lo, above.hi, above.disp), (0x100, 0x103, Disp::Applied("R9")));
+    for index in 0xEBu32..=0xFF {
+        let a = CTX_BASE + 4 * index;
+        assert_eq!(disp_of_addr(a), Disp::Refused(Class::Unlisted), "{a:#x}");
+        assert!(attn(Space::Ctx, index), "{a:#x}");
+        assert_eq!(name_of(Class::Unlisted, a), name_of_reg(a), "{a:#x}");
+        assert_eq!(layout::flags(Space::Ctx, index, 0xFF00_FF00), 0, "{a:#x}");
+    }
+    for index in [0xEAu32, 0x100] {
+        assert!(!attn(Space::Ctx, index), "{index:#x} names nothing");
+        let mut r = Regs::unwritten();
+        assert!(r.set(Space::Ctx, index, 0xFF00_FF00));
+        assert!(class_lines_of(&mut r).is_empty(), "{index:#x} names nothing when written");
+    }
+}
+
+/// N21-RG2: the same two values written back at the console's own clear value are still writes. A game that wrote exactly what the library
+/// holds is counted once per write (a write is never skipped because the value equals the queue-start value), and the other register is not moved.
+/// Must change nothing: a fresh queue with no write counts nothing (checked by `l13g_the_console_clear_value_is_in_the_default_tables_a_fresh_queue_and_the_clear_image`).
+#[test]
+fn l13g_a_write_of_the_clear_value_is_counted_and_a_second_write_of_it_is_counted_again() {
+    for (a, index, value) in REGS {
+        let mut r = Regs::fresh();
+        assert!(r.set(Space::Ctx, index, value));
+        assert!(r.set(Space::Ctx, index, value));
+        let want: BTreeMap<String, u64> = [(name_of_reg(a), 2u64)].into_iter().collect();
+        assert_eq!(class_lines_of(&mut r), want, "{a:#x}");
+        assert_eq!((r.get(Space::Ctx, index), r.proven(Space::Ctx, index)), (value, true), "{a:#x}");
+        for (_, other, other_value) in REGS {
+            if other != index {
+                assert_eq!((r.get(Space::Ctx, other), r.proven(Space::Ctx, other)), (other_value, true), "{a:#x} leaves {other:#x}");
+            }
+        }
     }
 }

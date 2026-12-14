@@ -72,14 +72,44 @@ pub enum Class {
     /// saves hold with no name (`UNNAMED_CTX`, `UNNAMED_SH`, `UNNAMED_UCONFIG`).
     ///
     /// L13g, the two registers `reg_unlisted_0x283AC` and `reg_unlisted_0x283B0` (context dwords 0xEB and 0xEC, the two after PA_SC_HORIZ_GRID
-    /// 0x283A8): checked against every saved AMD source, and no source gives either one a field, a name or a statement that it has no effect.
-    /// The sources read:
-    /// - Mesa `gfx10.json` maps 0x283A8 PA_SC_HORIZ_GRID and then 0x28400 VGT_MAX_VTX_INDX; `gfx103.json` maps 0x28370 CONTEXT_RESERVED_REG1 and
-    ///   then 0x28400; neither maps anything from 0x283AC to 0x283FC.
-    /// - Linux `gc_10_3_0_offset.h` has no register at context dword 0xEB or 0xEC (it lacks the three GRID registers as well).
+    /// 0x283A8): checked against every public AMD source named below, and no source gives either one a field, a name or a statement that it has
+    /// no effect. Each source was searched for byte address 0x283AC/0x283B0, context dword 0xEB/0xEC, and PAL's absolute dword 0xA0EB/0xA0EC.
+    /// The sources read (the two units N21-RG and N21-RG2; the pinned copies are under `investigation/l17/rg2-src/`):
+    /// - Mesa `src/amd/registers/gfx6.json`, `gfx7`, `gfx8`, `gfx9`, `gfx10`, `gfx103`, `gfx11`, `gfx115`, `gfx12` and `gfx13.json`
+    ///   `register_mappings`, public Mesa repository commit 5b2fa8e69af3ea7ef93fe7c33eebec87710c2cbf: none of the ten maps an address from 0x283AC to 0x283CC.
+    ///   The nearest mapped addresses below and above, per file: gfx6, gfx7, gfx8 0x28368 and 0x28400; gfx9 0x283A8 (PA_SC_HORIZ_GRID, after
+    ///   PA_SC_RIGHT_VERT_GRID 0x283A0 and PA_SC_LEFT_VERT_GRID 0x283A4) and 0x2840C; gfx10 0x283A8 and 0x28400; gfx103 0x28370 and 0x28400; gfx11 and
+    ///   gfx115 0x28370 and 0x283D0 (PA_SC_VRS_OVERRIDE_CNTL); gfx12 0x28380 and 0x283D0; gfx13 0x28380 and 0x28400. The names `PA_SC_FOV_WINDOW_LR` and `PA_SC_FOV_WINDOW_TB` (a foveated-view window, which would change a
+    ///   draw) occur in none of the ten files, nor in any file below: that lead is refuted, not confirmed.
+    /// - Linux `gc_10_1_0_offset.h`, `gc_10_3_0_offset.h`, `gc_11_0_0_offset.h`, `gc_11_5_0_offset.h` and `gc_12_0_0_offset.h` (Linux commit
+    ///   741be8d29b7ed4f9410ff8e70589e93b816f150a), and their `_sh_mask.h`: no graphics register at dword 0xEB or 0xEC (`gc_10_1_0` maps the three GRID
+    ///   registers at 0xE8 to 0xEA and then 0x100; `gc_10_3_0` has none of the three; `gc_11_0_0` and later map PA_SC_VRS_OVERRIDE_CNTL at 0xF4; the
+    ///   only 0xEB and 0xEC hits are SDMA registers of another block).
+    /// - PAL (GPUOpen-Drivers/pal commit c5e800072a32f68b6ccc4422936d96167c6e0728) `gfx9_plus_merged_offset.h` (RDNA 1 to 3, `mmPA_SC_VRS_OVERRIDE_CNTL`
+    ///   0xA0F4 is the nearest) and `gfx12_merged_offset.h` (nearest below is `mmPA_SC_CLIPRECT_3_EXT` 0xA0E0): no `mm` at 0xA0EB or 0xA0EC;
+    ///   `gfx9_plus_merged_{default,registers,mask,shift,typedef}.h` have no such register either.
     /// - Mesa `ac_shadowed_regs.c`: `Gfx103ContextShadowRange` ends at PA_SC_TILE_STEERING_OVERRIDE 0x2835C and restarts at 0x2840C, so Mesa
-    ///   never sets 0x283A0..0x283B0 in a GFX10.3 command buffer.
+    ///   never sets 0x283A0..0x283B0 in a GFX10.3 command buffer. This says Mesa does not use them, not that they have no effect.
     /// - Mesa `sid.h`, LLVM `gfx1030_new.txt`, PAL `gfx10_sq_ko_reg.h` and the AMD RDNA 2 ISA manual (which does not list context registers).
+    ///
+    /// The title's own code (unit N21-RG2, read-only static scan of the title's `eboot.bin` text, data and read-only segments and of its
+    /// `libSceAgc.sprx`, `libSceAgcDriver.sprx` and `libScePsml.sprx`):
+    /// - No instruction or table of the title names either register. There is no 32-bit constant 0x283AC, 0x283B0 or 0xA0EB in the eboot (its 86 byte matches of 0xA0EC are all the
+    ///   displacement of a `sub rsp` or a SIB byte, as is the one in `libSceAgcDriver`; the one 0x283B0 in `libSceAgc` is the address field of a
+    ///   relocation record); no `movabs` of a
+    ///   (register, value) pair with 0xEB or 0xEC in its low dword; no (0xEB, 0xFF00FF00) or (0xEC, 0x00010000) pair in the eboot; no
+    ///   SET_CONTEXT_REG header (opcode 0x69) followed within 40 bytes by the dword 0xEA, 0xEB or 0xEC (eboot, `libSceAgc`, `libSceAgcDriver`).
+    /// - The register type id 0x88F5E915 (the pair 0xEB, 0xEC of `agc_defaults.rs`) occurs once in the eboot: `cmp [rdx+rsi],0x88f5e915` at rva
+    ///   0x1d087d0, inside the one function (rva 0x1d064b0 to 0x1d09585) that copies the console's register defaults into the title's own cache. That
+    ///   function stores the pair's 16 bytes at rva 0x27833c0 and nothing else of the title references the address (no `lea` or `[rip+disp]` reaches
+    ///   it). The 45 sites that read the cache slots near it (bases 0x27831a0, 0x27831a8, 0x27832d0, 0x2783330, 0x2783420 and others) each load the
+    ///   slot they name, at fixed offsets below 0x27833c0 or above it. So the title builds no packet that writes 0xEB or 0xEC.
+    /// - `libSceAgc.sprx` carries the pair (0xEB, 0xFF00FF00), (0xEC, 0x00010000) in ten clear-state images (file offsets 0x2d9e8, 0x2f718, 0x31268,
+    ///   0x32f10, 0x34ad0, 0x367d0, 0x38350, 0x39ed0, 0x3bac8, 0x3d678) and in no other pair table; the ten hold the same two values. Those images are the queue-start values.
+    /// - The strings of the four binaries hold no name for a foveation or grid window (`FOV` and `GRID` hits are game names, `VRS` hits are the SDK
+    ///   toolkit's compute shaders `cs_vrs_tex_to_htile_2bit_c` and `cs_vrs_cmask_to_tex_c`).
+    /// - The cooked shader bundles (`materials/!cookedshaders`, 4,378 `.csdr` files) hold none of the four register type ids, but they also hold
+    ///   none of five ids the engine certainly reads (SPI_SHADER_PGM_RSRC1_PS and others), so they are not a plain list of register ids and say nothing.
     ///
     /// So the meaning is not known and the registers stay `Unlisted`: a write is kept as written and counted by name, never defaulted, and no
     /// decode reads them (no `Applied` range, no `FIELDS` row), so no draw state and no draw result is taken from them. What the saves and the
@@ -87,10 +117,15 @@ pub enum Class {
     /// 0x283AC and `0x00010000` at 0x283B0 (register type id 0x88F5E915 of `sceAgcGetRegisterDefaults2`, `hle/libs/agc_defaults.rs`; libSceAgc.sprx
     /// pairs at file offsets 0x2f718 and 0x2f720, `regvalid_clear_values.rs`). It is in force at all 56,892 draws and 26,244 dispatches of the four
     /// scanned saves (1-1, 4-2 and two title saves; cmdscan-pair `regvals.tsv`), and no packet of the game writes either register in any of
-    /// them (`regs.tsv` has only `in_force` rows for both). The PC way is the engine's own: Vulkan has no state for a register no source
-    /// defines, and a draw is made from the state the engine decodes. A game that wrote another value would be counted here and drawn as if the
-    /// console value were in force. That is what this entry cannot promise, and the reason it is not `NoEffect`. It closes when a source defines
-    /// the registers (the facts above are pinned by `l13g_tests`).
+    /// them (`regs.tsv` has only `in_force` rows for both; `regvals.tsv` has written = 0). The static scan above says the same for the whole
+    /// title, not only the saves. The PC way is the engine's own: Vulkan has no state for a register no source defines, and a draw is made from
+    /// the state the engine decodes. A game that wrote another value would be counted here and drawn as if the console value were in force. That is
+    /// what this entry cannot promise, and the reason it is not `NoEffect` and not a named class with a meaning: no public AMD source for any
+    /// generation from GFX6 to GFX13 defines these two dwords (they are not Mesa's, Linux's or PAL's), so no field list exists to decode and no
+    /// no-effect statement exists to cite. It closes when a source defines the registers (the facts above are pinned by `l13g_tests`). The
+    /// row `ctx-1096` spans dwords 0xEB to 0xFF, so 0xED to 0xFF carry the same class and the same gap (the four scanned saves hold no
+    /// write and no in-force row for 0xED to 0xFF in `regs.tsv`; the clear image holds 0xED to 0xF1 as zero). That is not this unit's list and
+    /// is left as it was.
     Unlisted,
     /// Named by Mesa (`gfx10.json` and `gfx103.json` register_mappings; this includes COMPUTE_DESTINATION_EN_SE1 at 47196 = 0xB85C and
     /// _SE3 at 47208 = 0xB868, which Mesa names without fields: only the CU_EN field list is Linux's, COVERAGE rows sh-0250 and sh-0254 say

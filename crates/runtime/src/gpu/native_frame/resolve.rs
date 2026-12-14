@@ -294,6 +294,9 @@ impl ComputeDestinations<'_> {
             // The two names the retake takes as they are; a snapshot whose runs sit on two maps is a moved map by its own words.
             ResidentAnswer::Retake => Err(if why == "resource_map_changed" { "cpu_write_mapping_changed" } else { why }),
             ResidentAnswer::Bound => self.bound_destinations(bytes, aliases_of),
+            // G487 carry (unit N22-KC2): bytes no mapping covers bound the store to the runs that exist (`carried_destinations`; strict and replay stores
+            // keep `Unbounded`, the reason `resident_answer` gives).
+            ResidentAnswer::Keep(_) if why == "arena_gap" => self.carried_destinations(bytes, aliases_of),
             ResidentAnswer::Keep(_) => Ok(vec![Destination::Unbounded]),
         }
     }
@@ -306,8 +309,18 @@ impl ComputeDestinations<'_> {
     /// inside any part, so the history never meets an incomplete destination); no bound part is a store the device drops:
     /// `DEVICE_VALUE_STORE`, which the caller books no blocker for. More than `MAX_REACH_PARTS` parts stay `Unbounded` (a cost guard: each part
     /// is a snapshot and a blocker; `Unbounded` blocks every read, so it is never less safe).
+    ///
+    /// A store that carries (G487, unit N22-KC2: `ImageStore::color_load_carry`) is given the same parts for every hole of the snapshot, whether the image's
+    /// record calls it the device's value or it is memory nothing maps: `carried_destinations`.
     fn bound_destinations(&self, bytes: GuestRange, aliases_of: &AliasWalk) -> Result<Vec<Destination>, &'static str> {
-        if checked_end(bytes).is_err() || !self.arena.non_resident(bytes) {
+        if checked_end(bytes).is_err() {
+            return Ok(vec![Destination::Unbounded]);
+        }
+        // G487 carry (unit N22-KC2): one rule for every hole of the snapshot, the device's value and the memory nothing maps alike (`carried_destinations`).
+        if self.images.color_load_carry() {
+            return self.carried_destinations(bytes, aliases_of);
+        }
+        if !self.arena.non_resident(bytes) {
             return Ok(vec![Destination::Unbounded]);
         }
         let spans = self.arena.non_resident_spans(bytes);
@@ -335,11 +348,17 @@ impl ComputeDestinations<'_> {
         if parts.is_empty() {
             return Err(DEVICE_VALUE_STORE);
         }
+        self.destinations_of_parts(&parts, aliases_of)
+    }
+
+    /// One destination for each of `parts` (each a range whose every byte has a run), with its own runs and aliases; more than `MAX_REACH_PARTS` of them stay
+    /// `Unbounded` (a cost guard). Err: a retake, or `Unbounded` where a part's snapshot fails for another reason.
+    fn destinations_of_parts(&self, parts: &[GuestRange], aliases_of: &AliasWalk) -> Result<Vec<Destination>, &'static str> {
         if parts.len() > MAX_REACH_PARTS {
             return Ok(vec![Destination::Unbounded]);
         }
         let mut set = Vec::with_capacity(parts.len());
-        for part in &parts {
+        for part in parts {
             let reach = Region { resource: Resource::Host, bytes: *part, rect: None, z: None, samples: None };
             let runs = match resident_runs(self.arena, self.images, reach) {
                 Ok(runs) => runs,
@@ -352,6 +371,44 @@ impl ComputeDestinations<'_> {
             set.push(Destination::Allocation { bounds: *part, runs: runs.into(), aliases: aliases.into() });
         }
         Ok(set)
+    }
+
+    /// The reach of a store over bytes no mapping holds and no image record calls the device's value, under G487 carry (unit N22-KC2; was `Unbounded`, and
+    /// before it `arena_gap`: a PS5 page fault, which has no result to reproduce). On a PC the write lands in the memory that exists and nowhere else, so the
+    /// store reaches the runs of the snapshot, one destination for each part (as for the device's value), and the history blocks exactly those parts. The hole
+    /// itself is counted unproven where the snapshot took it (`AliasPlan::resident`: `note_gap_carried`, one count for the one snapshot). A store with
+    /// no run at all reaches nothing (`DEVICE_VALUE_STORE`: dropped, no blocker, as a store of the device's value). A store that does not carry (a strict
+    /// or replay store: `ImageStore::color_load_carry` false, the one carry fact of the store), a snapshot that fails again, a range with no hole in it
+    /// and more than `MAX_REACH_PARTS` parts stay `Unbounded`, as before. Refusal path only: one more snapshot.
+    fn carried_destinations(&self, bytes: GuestRange, aliases_of: &AliasWalk) -> Result<Vec<Destination>, &'static str> {
+        if !self.images.color_load_carry() {
+            return Ok(vec![Destination::Unbounded]);
+        }
+        let Ok(end) = checked_end(bytes) else { return Ok(vec![Destination::Unbounded]) };
+        let reach = Region { resource: Resource::Host, bytes, rect: None, z: None, samples: None };
+        let mut pieces: Vec<(u64, u64)> = Vec::new();
+        let asked = self.images.with_aliases(&mut |aliases| {
+            pieces.clear();
+            aliases.resident(self.arena, reach, &mut |piece, _| {
+                pieces.push((piece.bytes.base, checked_end(piece.bytes)?));
+                Ok(())
+            })
+        });
+        match asked {
+            Ok(()) => {}
+            Err(why) if map_work_owed(why) => return Err(why),
+            Err(_) => return Ok(vec![Destination::Unbounded]),
+        }
+        pieces.sort_unstable();
+        let holes = hole_spans(bytes.base, end, &pieces);
+        if holes.is_empty() {
+            return Ok(vec![Destination::Unbounded]);
+        }
+        let parts = bound_parts(bytes, &holes);
+        if parts.is_empty() {
+            return Err(DEVICE_VALUE_STORE);
+        }
+        self.destinations_of_parts(&parts, aliases_of)
     }
 
     /// The destinations of a store that can reach any of `spans` (the memory of each image an image table names, sorted by base and
@@ -412,6 +469,27 @@ type AliasWalk = dyn Fn(&dyn Arena, &[Backing]) -> Option<Vec<Backing>>;
 /// texture: the device drops it, so it reaches nothing and has no blocker (`compute::note_writes`). A constant, not a literal at an `Err`.
 pub(super) const DEVICE_VALUE_STORE: &str = "store_device_value";
 
+/// The spans of `[base, end)` that none of `pieces` (sorted `(start, end)` runs of one snapshot) covers, in address order: the holes of the snapshot. A piece
+/// that reaches outside the range is cut to it. Pure.
+pub(super) fn hole_spans(base: u64, end: u64, pieces: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut holes = Vec::new();
+    let mut at = base;
+    for &(lo, hi) in pieces {
+        let (lo, hi) = (lo.max(base), hi.min(end));
+        if lo >= hi {
+            continue;
+        }
+        if lo > at {
+            holes.push((at, lo));
+        }
+        at = at.max(hi);
+    }
+    if at < end {
+        holes.push((at, end));
+    }
+    holes
+}
+
 /// The parts of `bytes` that lie in none of `spans` (sorted, disjoint byte spans, each cut to `bytes` or not), in address order.
 pub(super) fn bound_parts(bytes: GuestRange, spans: &[(u64, u64)]) -> Vec<GuestRange> {
     let Ok(end) = checked_end(bytes) else { return Vec::new() };
@@ -467,8 +545,10 @@ pub(super) fn resident_answer(why: &str) -> ResidentAnswer {
         // memory) leaves a hole in the snapshot: `resource_missing_backing`. `bound_reach` checks it block by block.
         "resource_missing_backing" => ResidentAnswer::Bound,
         // A byte nothing maps, and no image record calls the device's value: a GPU page fault on the PS5, which has no result to reproduce.
+        // Strict and replay stores only: they keep the name (a PS5 page fault has no result to reproduce there). A live store (carry) gets its gaps as
+        // `resource_missing_backing` from the snapshot and, for this name too, bounds the store to the runs that exist (`carried_destinations`).
         "arena_gap" =>
-            ResidentAnswer::Keep("bytes no mapping covers and no image record calls the device's value are a PS5 page fault: no result to reproduce"),
+            ResidentAnswer::Keep("bytes no mapping covers and no image record calls the device's value are a PS5 page fault: no result to reproduce (a live store carries them, bounding the store to the runs that exist)"),
         "resource_invalid_range" =>
             ResidentAnswer::Keep("a wrapped or empty extent is no address range; an empty store is dropped before a destination is asked"),
         "resource_physical_overflow" =>
@@ -5832,6 +5912,102 @@ mod n20rq_tests {
         // A retake is handed up by its name.
         let images = Images(Plan { runs: Vec::new(), device: Vec::new(), error: Some("cpu_write_mapping_changed") });
         assert_eq!(ask_set(&Aperture(Vec::new()), &images, reach, false).map(|_| ()), Err("cpu_write_mapping_changed"));
+    }
+
+    /// An image store that carries (`color_load_carry`: the one carry fact of a store that runs live with its proofs counted), over the same plan.
+    struct CarryImages(Plan);
+
+    impl ImageStore for CarryImages {
+        fn texture(&mut self, _: &mut super::super::issue::seam::Io<'_>, _: &[u32; 8], _: bool) -> Result<super::super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+        fn color_target(&mut self, _: &mut super::super::issue::seam::Io<'_>, _: &super::super::regs::Regs, _: u32) -> Result<super::super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+        fn depth_target(&mut self, _: &mut super::super::issue::seam::Io<'_>, _: &super::super::regs::Regs) -> Result<super::super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+        fn sampler(&mut self, _: &[u32; 4]) -> Result<vk::Sampler, &'static str> { Err("resource_visibility_unavailable") }
+        fn written(&self, _: u64) -> Option<super::super::issue::seam::Surface> { None }
+        fn with_aliases(&self, visit: &mut dyn FnMut(&dyn AliasInvalidation) -> Result<(), &'static str>) -> Result<(), &'static str> {
+            visit(&self.0)
+        }
+        fn color_load_carry(&self) -> bool { true }
+    }
+
+    fn ask_set_on(arena: &dyn Arena, images: &dyn ImageStore, reach: GuestRange) -> Result<Vec<Destination>, &'static str> {
+        let resolver = ComputeDestinations { arena, images, verify_input: None, completed: None };
+        resolver.reach_set_with(reach, false, &no_aliases)
+    }
+
+    fn bounds_of(set: &[Destination]) -> Vec<GuestRange> {
+        set.iter().map(|d| match d { Destination::Allocation { bounds, .. } => *bounds, other => panic!("{other:?}") }).collect()
+    }
+
+    /// N22-KC2 (was `Unbounded`): a store whose reach has bytes no mapping holds, and no image record calls the device's value, reaches the runs that exist
+    /// under carry: one destination for each part, in address order, in an aperture or outside every aperture, in the middle, at the start and at the end of
+    /// the reach. A store with no run at all reaches nothing. Must change nothing: a store that does not carry keeps `Unbounded` for every one of them, and a
+    /// retake, a snapshot that fails again, a range with no hole and a store of more parts than the engine keeps answer as before.
+    #[test]
+    fn n22kc2_a_store_over_a_hole_reaches_the_runs_that_exist_under_carry_and_is_unbounded_without_it() {
+        let reach = bytes(GUEST, LEN);
+        let middle = (GUEST + 0x40, GUEST + 0xc0);
+        let two = vec![run(GUEST, 0x40), run(GUEST + 0xc0, 0x40)];
+        let cases: [(&str, Vec<Backing>, Vec<GuestRange>); 4] = [
+            ("a hole in the middle", two.clone(), vec![bytes(GUEST, 0x40), bytes(GUEST + 0xc0, 0x40)]),
+            ("a hole at the end", vec![run(GUEST, 0x80)], vec![bytes(GUEST, 0x80)]),
+            ("a hole at the start", vec![run(GUEST + 0x80, 0x80)], vec![bytes(GUEST + 0x80, 0x80)]),
+            ("two holes", vec![run(GUEST + 0x20, 0x20), run(GUEST + 0x80, 0x20)], vec![bytes(GUEST + 0x20, 0x20), bytes(GUEST + 0x80, 0x20)]),
+        ];
+        for (name, runs, want) in cases {
+            // Outside every aperture (the arena names nothing non-resident) and inside one the records do not call the device's value.
+            for aperture in [Vec::new(), vec![(GUEST, GUEST + LEN)]] {
+                let carry = CarryImages(Plan { runs: runs.clone(), device: Vec::new(), error: None });
+                let set = ask_set_on(&Aperture(aperture.clone()), &carry, reach).unwrap_or_else(|why| panic!("{name}: {why}"));
+                assert_eq!(bounds_of(&set), want, "{name} (aperture {aperture:x?})");
+                // The same plan on a store that does not carry: one unbounded destination.
+                let strict = Images(Plan { runs: runs.clone(), device: Vec::new(), error: None });
+                assert!(matches!(ask_set_on(&Aperture(aperture.clone()), &strict, reach).unwrap().as_slice(), [Destination::Unbounded]), "{name}: strict");
+            }
+        }
+        // No run at all: the store reaches nothing (carry); unbounded without it.
+        let none = CarryImages(Plan { runs: Vec::new(), device: Vec::new(), error: None });
+        assert_eq!(ask_set_on(&Aperture(Vec::new()), &none, reach).map(|_| ()), Err(DEVICE_VALUE_STORE));
+        let none = Images(Plan { runs: Vec::new(), device: Vec::new(), error: None });
+        assert!(matches!(ask_set_on(&Aperture(Vec::new()), &none, reach).unwrap().as_slice(), [Destination::Unbounded]));
+        // A hole that is the device's value and a hole that is not, in one reach: each part has its own runs and no hole is in any part.
+        let mixed = CarryImages(Plan { runs: vec![run(GUEST, 0x40), run(GUEST + 0x80, 0x40)], device: vec![(GUEST + 0x40, GUEST + 0x80)], error: None });
+        let set = ask_set_on(&Aperture(vec![(GUEST + 0x40, GUEST + 0x80)]), &mixed, reach).unwrap();
+        assert_eq!(bounds_of(&set), [bytes(GUEST, 0x40), bytes(GUEST + 0x80, 0x40)]);
+        // Must change nothing: the device's value alone is the bound answer a store that does not carry gets, and carry gets the same.
+        let device = Plan { runs: vec![run(GUEST, 0x40), run(GUEST + 0xc0, 0x40)], device: vec![middle], error: None };
+        let (carrying, strict) = (CarryImages(Plan { runs: device.runs.clone(), device: device.device.clone(), error: None }), Images(device));
+        assert_eq!(bounds_of(&ask_set_on(&Aperture(vec![middle]), &carrying, reach).unwrap()), bounds_of(&ask_set_on(&Aperture(vec![middle]), &strict, reach).unwrap()));
+        // A retake is handed up under carry, and a range with no hole is the whole reach in one destination.
+        let moved = CarryImages(Plan { runs: Vec::new(), device: Vec::new(), error: Some("cpu_write_mapping_changed") });
+        assert_eq!(ask_set_on(&Aperture(Vec::new()), &moved, reach).map(|_| ()), Err("cpu_write_mapping_changed"));
+        let whole = CarryImages(Plan { runs: vec![run(GUEST, LEN)], device: Vec::new(), error: None });
+        assert_eq!(bounds_of(&ask_set_on(&Aperture(Vec::new()), &whole, reach).unwrap()), [reach]);
+        // The name `arena_gap` itself: a carrying store takes the snapshot again; one that fails again is unbounded, never refused. A store that does
+        // not carry is unbounded at once.
+        let again = CarryImages(Plan { runs: vec![run(GUEST, 0x40)], device: Vec::new(), error: Some("arena_gap") });
+        assert!(matches!(ask_set_on(&Aperture(Vec::new()), &again, reach).unwrap().as_slice(), [Destination::Unbounded]));
+        let strict = Images(Plan { runs: vec![run(GUEST, 0x40)], device: Vec::new(), error: Some("arena_gap") });
+        assert!(matches!(ask_set_on(&Aperture(Vec::new()), &strict, reach).unwrap().as_slice(), [Destination::Unbounded]));
+        // More parts than the engine keeps: unbounded, whatever the holes are.
+        let many: Vec<_> = (0..=MAX_REACH_PARTS as u64).map(|i| run(GUEST + 0x40 * i, 0x20)).collect();
+        let wide = bytes(GUEST, 0x40 * (MAX_REACH_PARTS as u64 + 1));
+        let crowded = CarryImages(Plan { runs: many, device: Vec::new(), error: None });
+        assert!(matches!(ask_set_on(&Aperture(Vec::new()), &crowded, wide).unwrap().as_slice(), [Destination::Unbounded]));
+    }
+
+    /// `hole_spans`: the part of a range no piece covers, for every shape of a piece against the range.
+    #[test]
+    fn n22kc2_the_holes_of_a_snapshot_are_what_no_piece_covers() {
+        let h = |pieces: &[(u64, u64)]| hole_spans(100, 200, pieces);
+        assert_eq!(h(&[]), [(100, 200)], "no piece: the whole range");
+        assert_eq!(h(&[(100, 200)]), [], "one piece covers it");
+        assert_eq!(h(&[(100, 150), (150, 200)]), [], "touching pieces");
+        assert_eq!(h(&[(100, 120), (140, 160)]), [(120, 140), (160, 200)], "between and after");
+        assert_eq!(h(&[(120, 200)]), [(100, 120)], "before");
+        assert_eq!(h(&[(50, 120), (180, 300)]), [(120, 180)], "pieces reaching outside the range are cut to it");
+        assert_eq!(h(&[(0, 50), (250, 300)]), [(100, 200)], "pieces outside the range cover none of it");
+        assert_eq!(h(&[(100, 160), (120, 140)]), [(160, 200)], "a piece inside another");
+        assert_eq!(hole_spans(100, 100, &[]), [], "an empty range has no hole");
     }
 
     /// n20xq item 3: the memory of the images a table names. Spans join where they touch, a span that is the device's value adds no

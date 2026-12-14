@@ -673,6 +673,54 @@ pub(crate) fn saved_header_with(h: u64, program_lo: u32, reader: &mut impl MemRe
     Header::read(h, program_lo, reader).ok().map(|header| header.bytes[..header.len].to_vec())
 }
 
+/// Immutable header for a stage selected by the ordered command reader.
+/// The reader carries the registration number with the selected program.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CapturedStageRegistration {
+    pub(crate) number: u64,
+    pub(crate) stage: StageRegistrationCapture,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StageRegistrationCapture {
+    pub(crate) program: u64,
+    pub(crate) kind: u8,
+    pub(crate) object: u64,
+    pub(crate) header: Arc<[u8]>,
+}
+
+impl StageRegistrationCapture {
+    pub(crate) fn read(
+        program: u64, kind: u8, header: u64, reader: &mut impl MemRead,
+    ) -> Result<Self, &'static str> {
+        if program == 0 || header == 0 || !matches!(kind, 1 | 2 | 6) {
+            return Err("stage_registration_unproven");
+        }
+        let program_lo = crate::hle::libs::agc::shader::program_register(kind)
+            .ok_or("stage_registration_unproven")?;
+        let record = Header::read_checked(header, program_lo, Some((kind, program)), reader)?;
+        Ok(Self { program, kind, object: header, header: Arc::from(&record.bytes[..record.len]) })
+    }
+
+    /// Capture the event's object after relocation, before taking the lock
+    /// that orders registration publication. Issue uses the published receipt.
+    pub(crate) fn at_registration(program: u64, kind: u8, header: u64) -> Result<Self, &'static str> {
+        CopySite::HeaderSnapshot.read_with_retry(|reader| {
+            Self::read(program, kind, header, reader)
+        }).map_err(|error| match error {
+            CaptureReadError::Invalid(name) | CaptureReadError::Refused { error: name, .. } => name,
+        })
+    }
+
+    /// Attach the publication order without reading guest memory under the registry lock.
+    pub(crate) fn publish(self, number: u64) -> Result<CapturedStageRegistration, &'static str> {
+        if number == 0 {
+            return Err("stage_registration_unproven");
+        }
+        Ok(CapturedStageRegistration { number, stage: self })
+    }
+}
+
 /// A saved frame (no game, lane F2): the registration of the compute shader object at `h` (program `addr`,
 /// `size` code bytes as the registry has them), read from the guest range the replay mapped through the same
 /// reader the live registration uses (`compute_registered`).
@@ -693,31 +741,53 @@ impl Header {
     }
 
     fn read(h: u64, program_lo: u32, reader: &mut impl MemRead) -> Result<Self, ()> {
-        use crate::hle::libs::agc::shader::{CX_REGS, NUM_CX, NUM_SH, SH_REGS};
+        Self::read_checked(h, program_lo, None, reader).map_err(|_| ())
+    }
+
+    fn read_checked(
+        h: u64, program_lo: u32, expected: Option<(u8, u64)>, reader: &mut impl MemRead,
+    ) -> Result<Self, &'static str> {
+        use crate::hle::libs::agc::shader::{CX_REGS, NUM_CX, NUM_SH, SH_REGS, TYPE};
+        const UNREADABLE: &str = "stage_registration_header_unreadable";
+        let field_at = |offset| h.checked_add(offset).ok_or(UNREADABLE);
         let mut data = Self {
             len: 0x1e, hash: 0, bytes: [0; MAX_HEADER_BYTES], native: NativeWitness::new(Unformed::RegisteredBytes),
         };
-        reader.read(h + 0x40, &mut data.bytes[..data.len]).ok_or(())?;
+        reader.read(field_at(0x40)?, &mut data.bytes[..data.len]).ok_or(UNREADABLE)?;
         let cx = usize::from(data.bytes[(NUM_CX - 0x40) as usize]);
         let sh = usize::from(data.bytes[(NUM_SH - 0x40) as usize]);
         for (field, count) in [(CX_REGS, cx), (SH_REGS, sh)] {
             if count != 0 {
                 let mut ptr = [0; 8];
-                reader.read(h + field, &mut ptr).ok_or(())?;
+                reader.read(field_at(field)?, &mut ptr).ok_or(UNREADABLE)?;
                 let end = data.len + count * 8;
-                reader.read(u64::from_le_bytes(ptr), &mut data.bytes[data.len..end]).ok_or(())?;
+                reader.read(u64::from_le_bytes(ptr), &mut data.bytes[data.len..end]).ok_or(UNREADABLE)?;
                 data.len = end;
             }
         }
-        normalize_header(&mut data.bytes[..data.len], cx, program_lo).ok_or(())?;
-        data.len = read_semantics(h, &mut data.bytes, data.len, reader)?;
+        if let Some((kind, program)) = expected {
+            if data.bytes[(TYPE - 0x40) as usize] != kind {
+                return Err("stage_registration_kind_differs");
+            }
+            let pairs = data.bytes[0x1e + 8 * cx..data.len].chunks_exact(8);
+            let word = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().unwrap());
+            let mut addresses = pairs.clone().zip(pairs.skip(1)).filter_map(|(lo, hi)| {
+                (word(&lo[..4]) == program_lo && word(&hi[..4]) == program_lo + 1)
+                    .then(|| (u64::from(word(&lo[4..])) << 8) | (u64::from(word(&hi[4..]) & 0xff) << 40))
+            });
+            if addresses.next() != Some(program) || addresses.next().is_some() {
+                return Err("shader_header_program_differs");
+            }
+        }
+        normalize_header(&mut data.bytes[..data.len], cx, program_lo).ok_or(UNREADABLE)?;
+        data.len = read_semantics(h, &mut data.bytes, data.len, reader).map_err(|_| UNREADABLE)?;
         data.hash = checksum(&data.bytes[..data.len]);
         Ok(data)
     }
 }
 
 /// Record P004: append the stage's semantic words after its register pairs, the PS
-/// input array (count u32 at H+0x50, pointer H+0x30) or the VS output array (count
+/// input array (count u32 at H+0x50, pointer H+0x30) or the VS/GS output array (count
 /// u16 at H+0x56, pointer H+0x38), as the game's interpolant-mapping call reads them.
 /// The array must lie inside the header's declared extent (u32 at H+0x40). Runs after
 /// relocation, so the pointer is absolute. Other stages and empty arrays add nothing.
@@ -726,7 +796,7 @@ fn read_semantics(h: u64, bytes: &mut [u8], len: usize, reader: &mut impl MemRea
     let at = |offset: u64| (offset - 0x40) as usize;
     let (count, field) = match bytes[at(TYPE)] {
         1 => (u32::from_le_bytes(bytes[at(0x50)..at(0x54)].try_into().unwrap()) as usize, INPUT_SEMANTICS),
-        2 => (usize::from(u16::from_le_bytes(bytes[at(0x56)..at(0x58)].try_into().unwrap())), OUTPUT_SEMANTICS),
+        2 | 6 => (usize::from(u16::from_le_bytes(bytes[at(0x56)..at(0x58)].try_into().unwrap())), OUTPUT_SEMANTICS),
         _ => return Ok(len),
     };
     if count == 0 {
@@ -736,7 +806,7 @@ fn read_semantics(h: u64, bytes: &mut [u8], len: usize, reader: &mut impl MemRea
         return Err(());
     }
     let mut ptr = [0; 8];
-    reader.read(h + field, &mut ptr).ok_or(())?;
+    reader.read(h.checked_add(field).ok_or(())?, &mut ptr).ok_or(())?;
     let ptr = u64::from_le_bytes(ptr);
     let extent = u64::from(u32::from_le_bytes(bytes[..4].try_into().unwrap()));
     let end = ptr.checked_add(4 * count as u64).ok_or(())?;
@@ -752,7 +822,7 @@ fn read_semantics(h: u64, bytes: &mut [u8], len: usize, reader: &mut impl MemRea
 /// words after its register pairs, else None. Gates the A7 SEMANTICS row.
 fn semantic_stage(bytes: &[u8]) -> Option<u8> {
     let stage = *bytes.get(0x1a)?;
-    if stage != 1 && stage != 2 {
+    if !matches!(stage, 1 | 2 | 6) {
         return None;
     }
     let pairs = usize::from(*bytes.get(0x1b)?) + usize::from(*bytes.get(0x1c)?);
@@ -1047,8 +1117,7 @@ impl DecodeKey {
 }
 
 fn draw_stage<T>(kind: u8, capture: impl FnOnce() -> T) -> Option<T> {
-    // Only NGG and pixel shaders can appear in an indexed draw pair.
-    matches!(kind, 1 | 2).then(capture)
+    matches!(kind, 1 | 2 | 6).then(capture)
 }
 
 struct Capture {

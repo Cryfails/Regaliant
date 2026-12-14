@@ -310,7 +310,7 @@ impl SavedStore {
     }
 
     #[cfg(test)]
-    fn for_draw_test(store: NativeStore) -> Self {
+    pub(super) fn for_draw_test(store: NativeStore) -> Self {
         Self {
             store, compute: ComputeIndex::new(), shared: false, refusals: BTreeMap::new(),
             compute_refused: BTreeMap::new(), found: pipecache::PipeMap::new(), lax: None,
@@ -465,6 +465,15 @@ impl SavedStore {
     /// Load the shared store before the first frame. The verified whole-game store requires its
     /// driver binaries to load. Per-save startup can rebuild from checked SPIR-V in memory.
     pub fn open_live(root: &Path) -> Result<SavedStore, String> {
+        Self::open_live_preparing(root, |_| Ok(()))
+    }
+
+    /// Resolve the startup command inventory against this store before handing
+    /// it to the live recorder. The caller supplies the ordered form requests
+    /// and propagates any required form's refusal. Lookups wait only here.
+    pub(crate) fn open_live_preparing(
+        root: &Path, prepare: impl FnOnce(&Self) -> Result<(), String>,
+    ) -> Result<Self, String> {
         let c = crate::gpu::vk::ctx();
         // A store of bindless programs (`m1-store/bindless-*`): the draws' keys are of the bindless form, as `open_shared` takes them.
         crate::gpu::native_pass::direct::store::tool::set_bindless_records(crate::gpu::native_pass::direct::store::shared::is_bindless_root(root));
@@ -510,7 +519,10 @@ impl SavedStore {
         );
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
-        Ok(SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: Some(MissLog::default()), forms: super::forms::FormService::vulkan(false), translation_receipts: None })
+        let loaded = SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: Some(MissLog::default()), forms: super::forms::FormService::vulkan(true), translation_receipts: None };
+        prepare(&loaded)?;
+        loaded.set_form_waits(false);
+        Ok(loaded)
     }
 
     /// The live miss log's counts (None: not a live store).
@@ -823,15 +835,13 @@ impl ShaderStore for SavedStore {
     }
 
     fn second_form(&self, req: &super::forms::FormRequest<'_>) -> super::forms::Form {
-        // The store's exact specializations of the stages a vertex or linear form is made over (asked once per key, `forms::FormSource::stored`): the stored program's own
-        // layout, which the decode's spec (the plain form) is not.
-        let keys = self.shared.then(|| [req.key.shared, req.key.rt]);
-        let stored = |stage: rdna::translate::Stage, hash: u64| {
-            let shader = match stage {
-                rdna::translate::Stage::Vertex => req.base.vertex,
-                _ => req.base.pixel?,
+        use rdna::translate::Stage;
+        let stored = |stage, hash| {
+            let stage = match stage {
+                Stage::Vertex => req.vertex.unwrap_or(req.src).tr.spec.stage,
+                stage => stage,
             };
-            self.store.replay_graphics_table_spec(shader, stage, hash, keys).cloned()
+            self.linked_form_spec(req.base, stage, hash).cloned()
         };
         self.forms.lookup(&super::forms::FormRequest { key: req.key, src: req.src, base: req.base, vertex: req.vertex, stored: Some(&stored) })
     }
@@ -841,14 +851,12 @@ impl ShaderStore for SavedStore {
     }
 
     fn copy_form(&self, req: &super::forms::CopyRequest<'_>) -> super::forms::Form {
-        // The store's exact specialization of the vertex stage a copy form in a rasterizer form makes again (as `second_form`: the stored program's own layout).
-        let keys = self.shared.then(|| [req.shared, req.rt]);
-        let stored = |stage: rdna::translate::Stage, hash: u64| {
-            let shader = match stage {
-                rdna::translate::Stage::Vertex => req.base.vertex,
-                _ => req.base.pixel?,
+        let stored = |stage, hash| {
+            let stage = match stage {
+                rdna::translate::Stage::Vertex => req.vertex.tr.spec.stage,
+                stage => stage,
             };
-            self.store.replay_graphics_table_spec(shader, stage, hash, keys).cloned()
+            self.linked_form_spec(req.base, stage, hash).cloned()
         };
         self.forms.lookup_copy(&super::forms::CopyRequest {
             vertex: req.vertex, rect: req.rect, kernel: req.kernel, pa: req.pa, provoking_last: req.provoking_last, shared: req.shared, rt: req.rt, stored: Some(&stored), base: req.base,
@@ -873,6 +881,12 @@ impl ShaderStore for SavedStore {
 }
 
 impl SavedStore {
+    pub(super) fn linked_form_spec(
+        &self, base: &GraphicsProgram, stage: rdna::translate::Stage, hash: u64,
+    ) -> Option<&rdna::translate::Spec> {
+        self.store.linked_form_spec(base.objects?, stage, hash)
+    }
+
     pub(super) fn enable_translation_receipts(&mut self, root: &Path, shared_name: &str) -> Result<(), String> {
         self.install_translation_receipts(root, Some(shared_name), FlatStops::default())
     }

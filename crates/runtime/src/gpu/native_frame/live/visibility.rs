@@ -81,6 +81,7 @@ impl Providers {
         arena: &LiveArena,
         bytes: GuestRange,
         deadline: std::time::Instant,
+        pending: &[(usize, u64)],
     ) -> Result<(), &'static str> {
         let order = self.order()?;
         let access = Access::CpuRead { slot: None };
@@ -91,39 +92,36 @@ impl Providers {
             z: None,
             samples: None,
         };
-        let mut previous: Option<CpuRuns> = None;
-        let mut last_edge = None;
-        loop {
-            let runs = self.cpu_runs(arena, request)?;
-            if let Some(old) = previous.as_ref() {
-                if old.pieces().len() != runs.pieces().len()
-                    || old
-                        .pieces()
-                        .iter()
-                        .zip(runs.pieces())
-                        .any(|(a, b)| a.allocation != b.allocation || a.storage != b.storage)
-                {
-                    return Err("cpu_write_mapping_changed");
-                }
-            }
-            let dependency = self.check(&*order, access, request, runs.pieces())?;
-            previous = Some(runs);
-            let batch = match dependency {
-                Dependency::Ready => return Ok(()),
-                Dependency::Submit(batch) | Dependency::Wait(batch) => batch,
-                Dependency::Retry => return Err("resource_cpu_dependency_retry"),
-            };
-            let phase = order.phase(batch).map_err(|stop| stop.0)?;
-            let edge = (dependency, phase);
-            if last_edge == Some(edge) || std::time::Instant::now() >= deadline {
-                return Err("resource_cpu_dependency_pending");
-            }
-            last_edge = Some(edge);
-            match order.advance(batch, access).map_err(|stop| stop.0)? {
-                Dependency::Ready | Dependency::Retry => {}
-                _ => return Err("resource_cpu_dependency_pending"),
+        let store = self.store()?;
+        let runs = self.cpu_runs(arena, request)?;
+        self.check_mapping(runs.pieces())?;
+        let mut proof = None;
+        store.live_history(&mut |history| {
+            proof = Some(inspect(history, access, request, runs.pieces())?);
+            Ok(())
+        })?;
+        let proof = proof.ok_or("resource_missing_contents")?;
+        for &(slot, value) in pending {
+            if !proof.iter().any(|piece| piece.writer.is_some_and(|op| {
+                matches!(op.batch.timeline, super::super::resource::Timeline::Queue(s) if s == slot)
+                    && op.batch.value >= value
+            })) {
+                return Err("cpu_readback_writer_unproven");
             }
         }
+        // Select once. Completing a batch must not switch this read to a
+        // replacement writer or use an unrelated submission's bytes.
+        for piece in proof.iter() {
+            if let Some(writer) = piece.writer {
+                super::wait_cpu_output(&*order, writer, deadline)?;
+                let bytes = piece.region.bytes;
+                if !piece.cpu_destination || !arena.host.mapped(bytes.base, bytes.len) {
+                    return Err("cpu_readback_unpublished");
+                }
+            }
+        }
+        store.live_history(&mut |history| revalidate_read(history, access, &proof))?;
+        self.check_mapping(runs.pieces())
     }
 
     fn check(
@@ -175,6 +173,7 @@ struct ReadPiece {
     region: Region,
     backing: Backing,
     writer: Option<Operation>,
+    cpu_destination: bool,
 }
 
 fn revalidate_read(
@@ -215,7 +214,7 @@ fn inspect(
             }
             next = clip_end;
         }
-        result.push_piece(read_piece(is_bytes, clip, evidence, runs)?)
+        result.push_piece(read_piece(is_bytes, clip, evidence, runs, matches!(access, Access::CpuRead { .. }))?)
     })?;
     if result.is_empty() {
         return Err("resource_missing_contents");
@@ -231,6 +230,7 @@ fn read_piece(
     clip: Region,
     evidence: Evidence<'_>,
     runs: &[Backing],
+    cpu_read: bool,
 ) -> Result<ReadPiece, &'static str> {
     let version = match evidence {
         Evidence::Version(version) => version,
@@ -250,15 +250,24 @@ fn read_piece(
     if is_bytes && !matches!(version.content, Content::Plain) {
         return Err("resource_bytes_unavailable");
     }
-    let writer = match &version.producer {
-        Producer::Gpu { write, .. } => Some(write.declaration().op),
-        Producer::Host { .. } => None,
+    let (writer, cpu_destination) = match &version.producer {
+        Producer::Gpu { write, .. } => {
+            // The receipt holds the command-time buffer and byte placement.
+            // A newly looked-up descriptor cannot stand for this destination.
+            let direct = cpu_read && write.host_destination().is_some_and(|dst| {
+                dst.base <= clip.bytes.base && checked_end(dst).ok().zip(checked_end(clip.bytes).ok())
+                    .is_some_and(|(end, clip_end)| clip_end <= end)
+            });
+            (Some(write.declaration().op), direct)
+        }
+        Producer::Host { .. } => (None, false),
     };
     Ok(ReadPiece {
         version: version.id,
         region: clip,
         backing,
         writer,
+        cpu_destination,
     })
 }
 
@@ -411,18 +420,22 @@ impl LiveShared {
     ) -> Result<Operation, &'static str> {
         let first_id = ids.len();
         let count = writes.len();
-        let op = writes.first().ok_or("publication_empty")?.declaration().op;
-        let checked = if writes.iter().all(|w| w.declaration().op == op) {
-            VerifiedWrites::check(writes, |ticket| {
-                validation
-                    .ok_or("gpu_lookup_validation_unavailable")?
-                    .result(ticket)
-            })
-        } else {
-            Err("publication_mixed_operations")
+        let checked = match super::write_claims::publication_operation(writes) {
+            Ok(op) => {
+                // All dynamic pieces have the same ticket. Fetch the positive
+                // result once, even for a dispatch with many output pieces.
+                let result = writes[0].lookup().map(|ticket| {
+                    validation.ok_or("gpu_lookup_validation_unavailable")?.result(ticket)
+                }).transpose();
+                match result {
+                    Ok(result) => VerifiedWrites::check(writes, |_| result.ok_or("lookup_pending")).map(|writes| (op, writes)),
+                    Err(why) => Err(why),
+                }
+            }
+            Err(why) => Err(why),
         };
         let error = match checked {
-            Ok(verified) => {
+            Ok((op, verified)) => {
                 let mut cuts = Vec::new();
                 let snapshot = self.lock_images().0.with_aliases(&mut |aliases| {
                     for write in verified.pieces() {
@@ -447,8 +460,13 @@ impl LiveShared {
             }
             Err(why) => why,
         };
+        // Dynamic reservations installed protection at issue. Polling for a
+        // result must not add another blocker on every pending read.
+        if writes.iter().all(|write| write.lookup().is_some()) {
+            return Err(error);
+        }
         self.live_history(&mut |history| {
-            for write in writes.iter() {
+            for write in writes.iter().filter(|write| write.lookup().is_none()) {
                 let intent = write.declaration();
                 history.block(Blocker::Skipped {
                     at: intent.op.at,
@@ -600,14 +618,14 @@ pub(in crate::gpu::native_frame) fn fixture_destination_proof() {
             ..write.clone()
         });
         let unresolved = Blocker::Possible(write.clone());
-        assert!(read_piece(true, allow, Evidence::Version(&version), &[disjoint]).is_ok());
+        assert!(read_piece(true, allow, Evidence::Version(&version), &[disjoint], true).is_ok());
         let overlap = access(resource, alias);
         assert_eq!(
-            read_piece(true, overlap, Evidence::Blocked(&narrowed), &[alias]).err(),
+            read_piece(true, overlap, Evidence::Blocked(&narrowed), &[alias], true).err(),
             Some("unknown_writer")
         );
         assert_eq!(
-            read_piece(true, allow, Evidence::Blocked(&unresolved), &[disjoint]).err(),
+            read_piece(true, allow, Evidence::Blocked(&unresolved), &[disjoint], true).err(),
             Some("unknown_writer")
         );
         assert_eq!(
@@ -615,7 +633,8 @@ pub(in crate::gpu::native_frame) fn fixture_destination_proof() {
                 true,
                 allow,
                 Evidence::Missing("resource_missing_contents"),
-                &[disjoint]
+                &[disjoint],
+                true,
             )
             .err(),
             Some("resource_missing_contents")

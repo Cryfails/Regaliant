@@ -22,12 +22,18 @@ const SEG_CAP: usize = 1 << 20;
 
 #[derive(Default)]
 struct Inner {
-    /// start -> (end, record sequence of the newest note over the bytes, queue slot that made it). Disjoint.
-    seg: BTreeMap<u64, (u64, u64, u8)>,
+    /// A queue can replace its own older note. An overlapping note from a
+    /// different queue remains until that queue supplies ordered evidence.
+    queues: BTreeMap<usize, Notes>,
+    segments: usize,
     /// Per queue: the record sequence of its newest unresolved unbounded command (0: none).
     unknown: [u64; MAX_QUEUES],
     overflow: u64,
 }
+
+/// start -> (end, record sequence). Segments within one queue are disjoint.
+#[derive(Default)]
+struct Notes(BTreeMap<u64, (u64, u64)>);
 
 /// One exact replacement. A host sequence is useful within the same
 /// queue. It supplies no ordering edge between different queues.
@@ -53,7 +59,7 @@ pub(super) struct CpuWordNote {
 pub(super) struct CpuWordWitness {
     pub generation: u64,
     pub overflow: u64,
-    /// The index's segments are disjoint, so at most four meet a four-byte word.
+    /// The newest note for each covered byte, merged into adjacent ranges.
     pub notes: [Option<CpuWordNote>; 4],
 }
 
@@ -72,48 +78,61 @@ pub struct WordBook {
     generation: AtomicU64,
 }
 
-impl Inner {
-    /// Removes the coverage of `[s, e)`, keeping the parts of segments outside it.
-    fn cut(&mut self, s: u64, e: u64) {
-        let hit: Vec<(u64, (u64, u64, u8))> = self.seg.range(..e).rev().take_while(|(_, v)| v.0 > s).map(|(&k, &v)| (k, v)).collect();
-        for (k, v) in hit {
-            self.seg.remove(&k);
-            if k < s {
-                self.seg.insert(k, (s, v.1, v.2));
-            }
-            if v.0 > e {
-                self.seg.insert(e, (v.0, v.1, v.2));
-            }
-        }
+impl Notes {
+    fn overlaps(&self, start: u64, end: u64) -> impl Iterator<Item = (&u64, &(u64, u64))> {
+        self.0.range(..end).rev().take_while(move |(_, v)| v.0 > start)
     }
-}
 
-impl Inner {
-    /// Removes the coverage of `[s, e)` by notes older than `rseq` (a native write recorded at `rseq` is newer than they are), keeping
-    /// the parts outside it and every note at `rseq` or after. True: something was removed.
-    fn cut_older(&mut self, s: u64, e: u64, rseq: u64, slot: Option<usize>) -> bool {
-        let hit: Vec<(u64, (u64, u64, u8))> = self.seg.range(..e).rev().take_while(|(_, v)| v.0 > s).filter(|(_, v)| v.1 < rseq && slot.is_none_or(|slot| v.2 as usize == slot)).map(|(&k, &v)| (k, v)).collect();
+    fn cut(&mut self, s: u64, e: u64, mut remove: impl FnMut(u64) -> bool) -> bool {
+        let hit: Vec<_> = self.overlaps(s, e).filter(|(_, v)| remove(v.1)).map(|(&k, &v)| (k, v)).collect();
         let any = !hit.is_empty();
         for (k, v) in hit {
-            self.seg.remove(&k);
+            self.0.remove(&k);
             if k < s {
-                self.seg.insert(k, (s, v.1, v.2));
+                self.0.insert(k, (s, v.1));
             }
             if v.0 > e {
-                self.seg.insert(e, (v.0, v.1, v.2));
+                self.0.insert(e, (v.0, v.1));
             }
         }
         any
     }
+}
 
+impl Inner {
     fn insert(&mut self, start: u64, end: u64, rseq: u64, slot: usize) {
-        if self.seg.len() >= SEG_CAP {
+        if self.segments >= SEG_CAP {
             self.overflow = self.overflow.saturating_add(1);
             self.unknown[slot] = self.unknown[slot].max(rseq);
             return;
         }
-        self.cut(start, end);
-        self.seg.insert(start, (end, rseq, slot as u8));
+        let notes = self.queues.entry(slot).or_default();
+        self.segments -= notes.0.len();
+        notes.cut(start, end, |_| true);
+        notes.0.insert(start, (end, rseq));
+        self.segments += notes.0.len();
+    }
+
+    fn cut_queue(&mut self, write: &FreshWrite) -> bool {
+        let Some(notes) = self.queues.get_mut(&write.slot) else { return false };
+        self.segments -= notes.0.len();
+        let removed = notes.cut(write.lo, write.hi, |seq| seq < write.recorded);
+        self.segments += notes.0.len();
+        if notes.0.is_empty() {
+            self.queues.remove(&write.slot);
+        }
+        removed
+    }
+
+    fn cut_all(&mut self, start: u64, end: u64, mut remove: impl FnMut(u64) -> bool) -> bool {
+        let mut changed = false;
+        self.queues.retain(|_, notes| {
+            self.segments -= notes.0.len();
+            changed |= notes.cut(start, end, &mut remove);
+            self.segments += notes.0.len();
+            !notes.0.is_empty()
+        });
+        changed
     }
 }
 
@@ -133,7 +152,7 @@ impl WordBook {
     /// Publishes the flags and the generation after a change under the write lock.
     fn changed(&self, g: &Inner, any_change: bool) {
         if any_change {
-            self.segs_any.store(!g.seg.is_empty(), Ordering::Release);
+            self.segs_any.store(!g.queues.is_empty(), Ordering::Release);
             self.unknown_any.store(g.unknown.iter().any(|&u| u != 0), Ordering::Release);
             self.generation.fetch_add(1, Ordering::Release);
         }
@@ -152,7 +171,7 @@ impl WordBook {
         let mut g = self.inner.write();
         let mut any = unknown;
         for write in fresh {
-            any |= g.cut_older(write.lo, write.hi, write.recorded, Some(write.slot));
+            any |= g.cut_queue(write);
         }
         for (start, end) in ranges {
             if start < end {
@@ -183,7 +202,7 @@ impl WordBook {
         let mut g = self.inner.write();
         let mut any = false;
         for (s, e) in ranges {
-            if s < e && g.cut_older(s, e, rseq, None) {
+            if s < e && g.cut_all(s, e, |seq| seq < rseq) {
                 any = true;
             }
         }
@@ -220,11 +239,13 @@ impl WordBook {
     /// The game gave these (sorted, disjoint) ranges back: notes over them go.
     pub fn forget(&self, ranges: &[(u64, u64)]) {
         let mut g = self.inner.write();
-        if g.seg.is_empty() {
+        if g.queues.is_empty() {
             return;
         }
         for &(s, e) in ranges {
-            g.cut(s, e);
+            if s < e {
+                g.cut_all(s, e, |_| true);
+            }
         }
         self.changed(&g, true);
     }
@@ -243,25 +264,42 @@ impl WordBook {
             overflow: g.overflow,
             ..CpuWordWitness::default()
         };
-        let mut next = 0;
         let end = addr.saturating_add(4);
+        let mut bytes = [None::<CpuWordNote>; 4];
         let book = Self::look_locked(&g, addr, 4, |s, e, rseq, slot| {
-            if let Some(note) = witness.notes.get_mut(next) {
-                *note = Some(CpuWordNote { start: s.max(addr), end: e.min(end), rseq, slot });
-                next += 1;
+            for a in s.max(addr)..e.min(end) {
+                let byte = &mut bytes[(a - addr) as usize];
+                if byte.is_none_or(|old| old.rseq < rseq) {
+                    *byte = Some(CpuWordNote { start: a, end: a + 1, rseq, slot });
+                }
             }
         });
+        let mut next: usize = 0;
+        for byte in bytes.into_iter().rev().flatten() {
+            if let Some(prior) = next.checked_sub(1_usize).and_then(|i| witness.notes[i].as_mut())
+                && prior.start == byte.end && prior.rseq == byte.rseq && prior.slot == byte.slot
+            {
+                prior.start = byte.start;
+            } else {
+                witness.notes[next] = Some(byte);
+                next += 1;
+            }
+        }
         (book, witness)
     }
 
     fn look_locked(g: &Inner, addr: u64, len: u64, mut note: impl FnMut(u64, u64, u64, u8)) -> Book {
         let end = addr.saturating_add(len);
         let mut refused: Option<(u64, usize)> = None;
-        for (&s, &(e, rseq, slot)) in g.seg.range(..end).rev().take_while(|(_, v)| v.0 > addr) {
-            if refused.is_none_or(|(r, _)| rseq > r) {
-                refused = Some((rseq, slot as usize));
+        if addr < end {
+            for (&slot, notes) in &g.queues {
+                for (&s, &(e, rseq)) in notes.overlaps(addr, end) {
+                    if refused.is_none_or(|(r, _)| rseq > r) {
+                        refused = Some((rseq, slot));
+                    }
+                    note(s, e, rseq, slot as u8);
+                }
             }
-            note(s, e, rseq, slot);
         }
         Book { refused, unknown: g.unknown }
     }
@@ -271,7 +309,7 @@ impl WordBook {
     pub fn covers(&self, addr: u64, len: u64) -> bool {
         let end = addr.saturating_add(len);
         let g = self.inner.read();
-        g.overflow > 0 || g.seg.range(..end).next_back().is_some_and(|(_, v)| v.0 > addr)
+        g.overflow > 0 || (addr < end && g.queues.values().any(|notes| notes.overlaps(addr, end).next().is_some()))
     }
 
     /// Notes not kept because the index was full.

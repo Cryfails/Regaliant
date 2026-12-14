@@ -87,6 +87,7 @@ use prtscratch::ScratchRun;
 use targets::depth_block;
 mod indexform;
 use indexform::{IndexForm, IndexRewrite};
+pub(crate) mod lookup_guard;
 
 /// Refusal names of the draw lane (stable: holes-<i>.txt is matched by them). The target names are in
 /// `targets::refusal`, the store's and the image store's are theirs.
@@ -5153,6 +5154,10 @@ pub struct DrawLane<C: allwhy::Census = super::images::NoDiag, P: PicturePolicy 
     /// Native host lanes publish resource versions. Replay lanes use their
     /// existing saved-frame writer book.
     publish_writes: bool,
+    /// The refusal names of registers the next `draw_with` runs carried (G487, owner G488 unit FW2): the draw's stream left them unproven, no
+    /// record stated them, and the call carries, so they were proven as the register file holds them (`drawlayer::answer`). `draw_with` notes
+    /// each as the taint `register_carried:<NAME>` right after it begins the command's taint book, and empties this.
+    carried_regs: Vec<&'static str>,
     draw_writes: color_pass::DrawWrites,
     clear_writes: color_pass::DrawWrites,
     /// The state last recorded, and the command buffer it was recorded into.
@@ -8140,7 +8145,21 @@ fn check_unrun_reads<const OBSERVE: bool>(
     for f in &found {
         cx.unrun.taint_note(f.kind, f.addr, &f.roots);
     }
-    err.map_or(Ok(()), Err)
+    carried_error(cx, err)
+}
+
+/// G487 (owner G488, unit FW2, fixlist L4): the error a carrying call's unrun-read check ends with. An error that is a proof name
+/// (`resolve::carries`) is a taint and the draw runs on the inputs as they are in queue order; any other error is a descriptor that could not
+/// be decoded (no resource can be made), the one allowed skip, and refuses by its own name.
+fn carried_error(cx: &mut Ctx<'_>, err: Option<&'static str>) -> Result<(), &'static str> {
+    match err {
+        Some(name) if resolve::carries(name) => {
+            cx.unrun.taint_note(name, 0, &[]);
+            Ok(())
+        }
+        Some(name) => Err(name),
+        None => Ok(()),
+    }
 }
 
 fn rect_contains(outer: super::images::CoverRect, inner: super::images::CoverRect) -> bool {
@@ -8824,7 +8843,7 @@ impl DrawLane {
 
 impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C, P, W> {
     fn with_census(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> Self {
-        Self { picture_policy: std::marker::PhantomData, census: Default::default(), indirect_trace: None, overlay_trace: None, dev, stages, group: None, publish_writes: false, draw_writes: Default::default(), clear_writes: Default::default(), last: None, scratch_seen: Vec::new(), #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, at_rec: None, vin: None, stood: Vec::new(), refill_breaks: 0, tess: tess::TessLane::default() }
+        Self { picture_policy: std::marker::PhantomData, census: Default::default(), indirect_trace: None, overlay_trace: None, dev, stages, group: None, publish_writes: false, carried_regs: Vec::new(), draw_writes: Default::default(), clear_writes: Default::default(), last: None, scratch_seen: Vec::new(), #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, at_rec: None, vin: None, stood: Vec::new(), refill_breaks: 0, tess: tess::TessLane::default() }
     }
 
     /// The saved-frame consumer uses the session's census policy through stage preparation.
@@ -11137,10 +11156,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             // plane taken) or by another queue's call: the recorder refused its handle by name (`imagelife::Refuse::Buried`) when the group's uses
             // were declared. The store holds the replacement (its contents were moved by a copy recorded before the old image was buried), so the
             // draw is prepared once more and every target and texture is fetched again, as for the feedback remake above. A second refusal stays.
-            if reshape_reprepare::asked(&begun) {
+            // K9: prepared again until the fetch is stable, at most reshape_reprepare::REPREPARE_MAX times, each counted.
+            begun = reshape_reprepare::settle(begun, || {
                 let _ = cx.images.refill_watch_end();
-                begun = self.prepare_group::<OBSERVE>(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, program.bindless, depth_draw.map(|(d, _)| d), area, (*at, 0), evidence.as_deref_mut(), shadow.as_deref_mut(), watch);
-            }
+                self.prepare_group::<OBSERVE>(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, program.bindless, depth_draw.map(|(d, _)| d), area, (*at, 0), evidence.as_deref_mut(), shadow.as_deref_mut(), watch)
+            });
             // A resolve that was refused keeps no list of its image uses (the watch stops with it, not at the next frame).
             if begun.is_err() {
                 let _ = cx.images.refill_watch_end();
@@ -12036,7 +12056,46 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
             // A dispatch cannot be recorded inside a rendering instance (Vulkan, vkCmdDispatch): if this resolve cannot join the
             // open batch (a key or layout changed while the draw was prepared, say) the instance pauses and goes on after it.
-            let joins_resolver = binding_jobs == 0 && !(P::ENABLED && picture_limit.is_some())
+            // The guarded lookup path's conditions (`lookup_guard`, owner G488, units FW and FW2), decided here so a closed guard can take the
+            // unguarded route below. A strict replay (no carry) refuses by the one name, as before. A call that carries (G487: a live call, a
+            // `--run-all` replay) does not skip the draw for a condition that is only a limit of the guarded form: the same jobs go through the
+            // unguarded resolve (`resolve_loads`, the route every replay lane already takes), which reads the descriptor words where the
+            // GPU job left them in queue order, and the draw runs tainted `draw_lookup_unguarded:<condition>`. A draw is skipped only where
+            // the resolve itself cannot be built (a device fact the resolve answers).
+            let closed = if binding_jobs == 0 {
+                None
+            } else {
+                lookup_guard::Inputs {
+                    not_bindless: !program.bindless,
+                    run_all: cx.unrun.run_all(),
+                    tainted: lookup_guard::taint_closes_lookup(&cx.unrun),
+                    jobs_mismatch: binding_jobs != stage_job_count || binding_jobs != jobs.len(),
+                    tess,
+                    mesh: mesh.is_some(),
+                    geometry: program.geometry.is_some(),
+                    two_faces: back.is_some(),
+                    depth_target: tgt.depth.is_some(),
+                    color_suppressed,
+                    group_state: self.group.as_ref().is_none_or(|g| g.color_clears.iter().any(Option::is_some)
+                        || g.replacement_slots != 0 || !g.feedback.is_empty() || !g.storage.is_empty()),
+                    writes_memory: pair.vertex.writes_memory != Some(false)
+                        || pair.pixel.as_ref().is_some_and(|stage| stage.writes_memory != Some(false)),
+                    // Both are decided after the PRT plan, below. The plan cuts a draw into pieces or a scratch only for a depth plane, which
+                    // `depth_target` closes already, so they are false here; the checks below stay as the guard's own safety net.
+                    split_pieces: false,
+                    track_writes: [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|stage| stage.unbounded_store.is_some()),
+                }
+                .first()
+            };
+            let route = lookup_guard::route(binding_jobs != 0, closed, cx.unrun.carry());
+            let guard_jobs = if let lookup_guard::Route::Unguarded(index) = route {
+                lookup_guard::note(index);
+                cx.unrun.taint_note(&lookup_guard::unguarded_taint(index), 0, &[]);
+                0
+            } else {
+                binding_jobs
+            };
+            let joins_resolver = guard_jobs == 0 && !(P::ENABLED && picture_limit.is_some())
                 && second_phase.is_empty()
                 && self.dev.resolve_joins(cb, stamp, jobs.len(), cx.ring, &runs, uses);
             if !joins_resolver && self.pause_group() {
@@ -12056,16 +12115,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     }
                 }
             }
-            if binding_jobs != 0 {
-                if !program.bindless || cx.unrun.run_all() || cx.unrun.tainted_now()
-                    || binding_jobs != stage_job_count || binding_jobs != jobs.len()
-                    || tess || mesh.is_some() || program.geometry.is_some() || back.is_some()
-                    || tgt.depth.is_some() || color_suppressed
-                    || self.group.as_ref().is_none_or(|g| g.color_clears.iter().any(Option::is_some)
-                        || g.replacement_slots != 0 || !g.feedback.is_empty() || !g.storage.is_empty())
-                    || pair.vertex.writes_memory != Some(false)
-                    || pair.pixel.as_ref().is_some_and(|stage| stage.writes_memory != Some(false))
-                {
+            if guard_jobs != 0 {
+                // A condition that holds here is a strict replay's (a carrying call took the unguarded route above): counted by its own name
+                // (`lookup_guard`, owner G488), the refusal as it was.
+                if let lookup_guard::Route::Refuse(index) = route {
+                    lookup_guard::note(index);
                     return Err("draw_lookup_outputs_unproven");
                 }
                 let args = guarded_draw_args(issue, c.num_instances, first_instance_of(issue, pair), index_offset_of(c.regs))?;
@@ -12155,6 +12209,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let FaultPlan { state, back, extra, fills, layers: fill_layers, acts, scratch } = self.prt_fault_variants(cx, regs, tgt, facts, pair, state, back)?;
         let split = back.is_some() || !extra.is_empty();
         if guarded.is_some() && (split || scratch.is_some() || !fills.is_empty()) {
+            lookup_guard::note(lookup_guard::SPLIT_PIECES);
             return Err("draw_lookup_outputs_unproven");
         }
         if tess {
@@ -12353,6 +12408,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         if let Some(guard) = &guarded {
             if !track_writes {
+                lookup_guard::note(lookup_guard::TRACK_WRITES);
                 return Err("draw_lookup_outputs_unproven");
             }
             self.draw_writes.set_bindings(guard.proof.clone());
@@ -15403,6 +15459,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         self.stood.clear();
         let mut prepared = None;
         cx.unrun.taint_begin();
+        // G487: a register the stream left unproven and the title's record did not state runs as the file holds it, tainted by name.
+        for name in std::mem::take(&mut self.carried_regs) {
+            cx.unrun.taint_note(&format!("register_carried:{}", super::drawlayer::answer::register_of(name)), 0, &[]);
+        }
         if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
             visit.scope.command_load_writers.clear();
         }
@@ -15707,10 +15767,29 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawConsum
     }
 
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
+        // Owner G488 (unit FW): the title's own record of this draw, joined by the packet's address (`drawlayer::feed`). Where the stream
+        // left registers unproven and a field of the record states them, the draw is prepared from the stream with those registers
+        // written once, before anything is booked (no draw is refused and then retried). Counted by name either way (`answer`). With the
+        // draw layer off this is one relaxed load.
+        let record = if super::drawlayer::installed() { super::drawlayer::feed::take(c.at, c.opcode, c.payload) } else { None };
+        if let Some(prepared) = super::drawlayer::answer::attempt(record.as_deref(), c.regs, c.opcode, cx.unrun.carry()) {
+            self.carried_regs = prepared.carried;
+            let answered = with_regs(c, &prepared.regs);
+            return self.draw_with::<false, false>(at, &answered, cx, None, None, ());
+        }
         self.draw_with::<false, false>(at, c, cx, None, None, ())
     }
 
     fn draw_observed(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence) -> Verdict {
+        // A carrying replay (`--run-all`) runs the draw by the same rule as a live call (G487); a strict replay keeps the register refusal.
+        if cx.unrun.carry() {
+            let record = if super::drawlayer::installed() { super::drawlayer::feed::take(c.at, c.opcode, c.payload) } else { None };
+            if let Some(prepared) = super::drawlayer::answer::attempt(record.as_deref(), c.regs, c.opcode, true) {
+                self.carried_regs = prepared.carried;
+                let answered = with_regs(c, &prepared.regs);
+                return self.draw_with::<true, false>(at, &answered, cx, Some(evidence), None, ());
+            }
+        }
         self.draw_with::<true, false>(at, c, cx, Some(evidence), None, ())
     }
 
@@ -15952,6 +16031,29 @@ fn attachment_loss_second_selector_and_budgets_are_independent() {
     assert!(budget.take(1, true));
 }
 
+/// The command `c` with the register file `regs` in place of its own (every other field as it was): what a draw whose registers a
+/// draw-layer record answered is prepared from (`drawlayer::answer::attempt`).
+fn with_regs<'b>(c: &CommandCtx<'b>, regs: &'b Regs) -> CommandCtx<'b> {
+    CommandCtx {
+        queue: c.queue,
+        submit: c.submit,
+        seq: c.seq,
+        opcode: c.opcode,
+        at: c.at,
+        payload: c.payload,
+        regs,
+        index_base: c.index_base,
+        index_count: c.index_count,
+        draw_indirect_base: c.draw_indirect_base,
+        dispatch_indirect_base: c.dispatch_indirect_base,
+        bases_unknown: c.bases_unknown,
+        num_instances: c.num_instances,
+        num_instances_set: c.num_instances_set,
+        predicated: c.predicated,
+        instance_ids: c.instance_ids,
+    }
+}
+
 #[cfg(feature = "live5-timing")]
 fn name_live_not_run() -> &'static str {
     super::live::name::LIVE_DRAW_NOT_RUN
@@ -16037,4 +16139,40 @@ mod carry_tests {
         assert_eq!(result, Ok(()));
         assert!(reasons.iter().any(|(kind, addr, roots)| kind == refusal::UNRUN_WRITER_READ && *addr == READ.base && roots == &[7u64]), "{reasons:?}");
     }
+
+    /// The error a carrying call's unrun-read check ends with, by call mode (0 a live call, 2 a `--run-all` replay): the verdict and the kinds of
+    /// the taint reasons it left.
+    fn ended_with(mode: u8, err: Option<&'static str>) -> (Result<(), &'static str>, Vec<String>) {
+        let mut rig = Rig::new(true);
+        let arena = OneRun { base: 0x10_0000, bytes: vec![0; 0x1000], save_holes: Vec::new() };
+        let (mut rec, mut holes) = (NoteRecorder(Vec::new()), HoleList::default());
+        let shared = LiveBook::default();
+        let mut delta = Unrun { run_all: mode == 2, ..Unrun::default() };
+        let result = {
+            let mut cx = if mode == 0 {
+                Ctx::live_call(Io { arena: &arena, rec: &mut rec, holes: &mut holes }, rig.images(), &NoShaders, UnrunBook::live_call(&shared, &mut delta))
+            } else {
+                Ctx::replay(Io { arena: &arena, rec: &mut rec, holes: &mut holes }, rig.images(), &NoShaders, &mut delta)
+            };
+            cx.unrun.taint_begin();
+            carried_error(&mut cx, err)
+        };
+        (result, delta.taint.cur.iter().map(|r| r.kind.clone()).collect())
+    }
+
+    /// Fixlist L4 (owner G488, unit FW2): under carry an error that is a missing proof (`resolve::carries`) is a taint and the draw runs; an
+    /// error that is not one (a descriptor that could not be decoded: nothing to build) still refuses by its own name; no error is no change.
+    #[test]
+    fn carry_an_error_that_is_a_proof_name_is_a_taint_and_any_other_error_still_refuses() {
+        for mode in [0u8, 2] {
+            assert_eq!(ended_with(mode, Some("image_contents_unproven")), (Ok(()), vec!["image_contents_unproven".to_string()]), "mode {mode}");
+            assert_eq!(ended_with(mode, Some("buffer_empty")), (Err("buffer_empty"), Vec::new()), "mode {mode}");
+            assert_eq!(ended_with(mode, Some("image_unresolved")), (Err("image_unresolved"), Vec::new()), "the wrappers are not proof names");
+            assert_eq!(ended_with(mode, None), (Ok(()), Vec::new()), "mode {mode}");
+        }
+    }
 }
+
+/// The command a draw-layer answer prepares a draw from (owner G488, unit FW): tests in their own file.
+#[cfg(test)]
+mod feed_ctx_tests;

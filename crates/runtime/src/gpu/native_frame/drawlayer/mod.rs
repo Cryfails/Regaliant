@@ -20,6 +20,14 @@
 //! draws. `drain_descriptor_copies` and `samplers` give the material descriptors and the sampler words the same way.
 //! `DrawRecord::topology` maps the title's primitive selector through the existing table.
 //!
+//! The feed (unit FW, owner G488): each draw hit's record is also kept as this thread's pending record (`feed::pend`). The title's AGC
+//! draw import that follows writes its packet and calls `feed::bind`, which joins the record to the packet's address (command buffer,
+//! guard and arguments must be the record's, else the mismatch is counted by name). The draw lane decodes the packet and `feed::take`s
+//! its record. A draw whose registers the stream left unproven is answered from the record's fields where a field states the register
+//! (`answer`); the rest stays refused by name. One more line per flip, `NFRAME LIVE drawlayer feed flip=<n> bound=<n> ...
+//! answered=<name=n,...> unanswered=<name(reason)=n,...>`, reads the join and the answers. Trampoline space: the loader gives the main
+//! module the native pass's 256 KiB when `DS_LIVE_DRAWLAYER=1` (96 hooks at about 691 bytes do not fit the small space).
+//!
 //! Every site the title has (unit F2, on top of the encoder layer hooks above):
 //!
 //! * the other 13 title draw sites: the rectangle helper's draw `+913c7d`, the indirect families, fur, virtual geometry,
@@ -44,11 +52,18 @@
 //! arena cannot hold is named, never silently dropped. The flip line gains a second line, `NFRAME LIVE drawlayer sites`,
 //! with the hits of every site. Cost: one relaxed counter add per hook hit plus the hook's own work (see `handlers`).
 
+pub(crate) mod answer;
+pub(crate) mod feed;
 pub(crate) mod handlers;
+pub(crate) mod pairs;
 mod presets;
 mod rings;
 mod sites;
 pub(crate) mod state;
+#[cfg(test)]
+mod feed_tests;
+#[cfg(test)]
+mod pairs_tests;
 #[cfg(test)]
 mod second_data_tests;
 #[cfg(test)]

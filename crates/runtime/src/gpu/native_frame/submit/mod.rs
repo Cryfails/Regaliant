@@ -39,6 +39,8 @@ pub mod waits;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod frame_tests;
+#[cfg(test)]
 mod bind_tests;
 #[cfg(test)]
 mod pending_tests;
@@ -74,8 +76,52 @@ const SITE_DONE: usize = 1;
 const SITE_RING_FULL: usize = 2;
 const SITE_CPU_READ: usize = 3;
 const SITE_LABEL: usize = 4;
-/// Command pools per queue (each its own VkCommandPool).
+/// Command pools per queue (each its own VkCommandPool). A game queue's pools are its frames in flight: one pool holds every batch of a frame
+/// (`FramePool`), and the reader blocks for a pool only when all of them hold a frame the device has not finished. A queue's graphics side
+/// batches (`side`) still take one pool each.
 pub const RING: usize = 3;
+/// Most batches one frame pool takes before the queue moves on to the next pool, so a long run with no flip (a load) cannot grow one pool
+/// without end. The graphics queue records about 64 batches a flip.
+pub const FRAME_BATCH_CAP: u32 = 256;
+/// Why a batch of a queue was closed (`Spine::close_open_why`), counted per queue (`Spine::close_and_order_row`) so a flip's many batches are
+/// explained. The lead's four reasons are these: label = `Release`, `Effect` and `LabelWait`; wait = `GpuWait`, `CpuRead` and `Bind`; flip =
+/// `Flip`; size = the batch that fills its frame pool (`closes_frame_cap_last`, counted beside the reason, not instead of it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Close {
+    /// A RELEASE_MEM label (an end-of-pipe write) closes the batch it ends.
+    Release,
+    /// An effect that rides a batch of its own (a flip's ticket, a clock stamp) after a batch the device already has.
+    Effect,
+    /// Later work must wait on another queue's batch (`gpu_wait`): the work before it closes first.
+    GpuWait,
+    /// The reader flushed before it blocks in a WAIT_REG_MEM on a label.
+    LabelWait,
+    /// A CPU read waits for the writers of its bytes to publish.
+    CpuRead,
+    /// FLIP.
+    Flip,
+    /// A reader blocks in a wait that is not a label wait (flip queue, display buffer, REWIND).
+    Block,
+    /// The end of a game submission.
+    Submission,
+    /// A sparse bind change set seals every queue's open batch.
+    Bind,
+    /// `mark`: the queue's tick is wanted.
+    Mark,
+    /// A producer's batch is submitted for a waiting consumer (`submit_pair_source`).
+    Pair,
+    /// Another queue asked this one to submit (`poll_request`).
+    Request,
+    /// A graphics side batch needs the queue's work split (`side.rs`).
+    Side,
+    /// Any other caller of `flush`.
+    Flush,
+}
+
+/// The reasons, in the order of `Close as usize` (the row's names).
+const CLOSE_NAMES: [&str; 14] =
+    ["release", "effect", "gpu_wait", "label_wait", "cpu_read", "flip", "block", "submission", "bind", "mark", "pair", "request", "side", "flush"];
+
 /// The write history holds at most this many addresses.
 const HISTORY_CAP: usize = 1 << 18;
 /// Latest writes kept per address in the history.
@@ -185,6 +231,13 @@ pub trait Backend: Send + Sync {
     fn reset_pool(&self, slot: usize, pool: usize) -> Result<(), BackendError>;
     /// A command buffer of the pool, begun.
     fn begin_cmd(&self, slot: usize, pool: usize) -> Result<CmdId, BackendError>;
+    /// The batch `value` of `slot` closes: its command buffer is ended here, once its last commands are recorded (the closing call holds the queue's lock).
+    /// A pool holds many batches of a frame, and Vulkan command pools are externally synchronized (a pool must not be used by two threads at
+    /// once, recording included), so a command buffer is never ended later by the thread that submits it: the one thread that records a queue's
+    /// open batch ends it. A backend that ends its command buffers in `submit` keeps this default.
+    fn end_cmd(&self, _slot: usize, _cmd: CmdId, _value: u64) -> Result<(), BackendError> {
+        Ok(())
+    }
     /// Orders previous and subsequent commands on this game queue.
     fn wait_barrier(&self, cmd: CmdId);
     #[doc(hidden)]
@@ -354,6 +407,23 @@ struct RingSlot {
     last_value: u64,
 }
 
+/// One command pool of a game queue's frame ring. It takes every batch recorded while it is the queue's current pool: those of one frame (the
+/// flips the spine has seen stay the same) up to `FRAME_BATCH_CAP` batches. It is reset, for the next frame, once the newest batch it holds is
+/// done (the queue's timeline is the fence), never earlier.
+#[derive(Clone, Copy, Default)]
+struct FramePool {
+    /// Begun at least once since its creation (a pool never begun needs no reset).
+    used: bool,
+    /// The open batch's command buffer comes from this pool.
+    held: bool,
+    /// The value of the newest batch with a command buffer closed in it since its last reset (0: none yet).
+    last_value: u64,
+    /// Batches whose command buffers were begun in it since its last reset.
+    batches: u32,
+    /// The spine's flip count (`Spine::flips`) when it took the first batch of this frame.
+    flip: u64,
+}
+
 /// A reader can already have the correct device wait when the writer's CPU label
 /// is still pending. Hold only later submissions, on both families, until the
 /// completion worker publishes the labels. Every target is already submitted.
@@ -388,7 +458,10 @@ struct Q {
     /// Awaited writers whose CPU effects are not yet published. The stream orders every later reader CPU read after
     /// the wait, so an entry stays until its writer is done, whether or not this queue has submitted since.
     cpu_waits: Vec<BatchPoint>,
-    ring: [RingSlot; RING],
+    /// The frame ring: `RING` command pools, the frames in flight (`FramePool`).
+    ring: [FramePool; RING],
+    /// The pool the queue records its batches in now (the current frame's): None before the first batch.
+    cur: Option<usize>,
     /// The graphics side batches (`side`): queued, not yet submitted, in value order.
     sides: VecDeque<Side>,
     /// The side ring: the pools of the family the side batches record in.
@@ -426,7 +499,8 @@ impl Q {
             waited: [0; MAX_QUEUES],
             waited_effect: 0,
             cpu_waits: Vec::new(),
-            ring: [RingSlot::default(); RING],
+            ring: [FramePool::default(); RING],
+            cur: None,
             sides: VecDeque::new(),
             side_ring: [RingSlot::default(); RING],
             side_recording: None,
@@ -443,6 +517,26 @@ impl Q {
             stall_flagged: false,
             stats: QStats::default(),
         }
+    }
+
+    /// The pool the next batch records in without a reset: the current frame's pool, while the flip count is the one it began the frame at and it
+    /// holds fewer than `FRAME_BATCH_CAP` batches. (The open batch may still hold it: it is about to close.)
+    fn frame_pool(&self, flips: u64) -> Option<usize> {
+        let p = self.cur?;
+        let f = &self.ring[p];
+        (f.flip == flips && f.batches < FRAME_BATCH_CAP).then_some(p)
+    }
+
+    /// The pool a new frame begins in: one that holds no batch the device has not finished and that the open batch does not hold. A pool never
+    /// begun first, then the one whose newest batch is oldest. The current pool is one of them once its frame is over (it was sealed by a flip
+    /// or by the cap, and `frame_pool` did not answer).
+    fn free_pool(&self) -> Option<usize> {
+        (0..RING).filter(|&p| !self.ring[p].held && self.ring[p].last_value <= self.done).min_by_key(|&p| (self.ring[p].used, self.ring[p].last_value))
+    }
+
+    /// The pool the reader must wait for when no pool is free: the not-held pool whose newest batch is oldest, and that batch's value.
+    fn oldest_pool_value(&self) -> Option<u64> {
+        (0..RING).filter(|&p| !self.ring[p].held && self.ring[p].last_value > self.done).map(|p| self.ring[p].last_value).min()
     }
 
     fn recording_side(&self) -> Option<SideRecording> {
@@ -541,6 +635,9 @@ struct WaitEdge {
     req: WaitReq,
     value: u64,
     writers: u8,
+    /// The reader is not in a label wait: it is held in `open_cmd_batch` for a command pool, by a batch that waits on `writers`' unsubmitted
+    /// batches (`req` and `value` are then empty).
+    ring_full: bool,
 }
 
 /// How a memory wait ended.
@@ -601,6 +698,29 @@ pub struct Spine {
     /// Blocking calls and nanoseconds blocked, by site (`WAIT_SITES`, `wait_wake`).
     wait_n: [AtomicU64; WAIT_SITES.len()],
     wait_ns: [AtomicU64; WAIT_SITES.len()],
+    /// Time a reader blocked for a command pool (the `ring_full` site), by the waiting queue and the queue slot the oldest held batch waits
+    /// on (`ring_full_blocker`): nanoseconds and polls. The diagonal is time spent behind the queue's own GPU work.
+    ring_full_ns: [[AtomicU64; MAX_QUEUES]; MAX_QUEUES],
+    ring_full_n: [[AtomicU64; MAX_QUEUES]; MAX_QUEUES],
+    /// Frames begun (a pool taken for a new frame) and, of those, the ones begun because the old frame reached `FRAME_BATCH_CAP`.
+    frames_begun: AtomicU64,
+    frames_capped: AtomicU64,
+    /// Batches closed, by queue and reason (`Close`); and, per queue, the batches that were the last one their frame pool takes
+    /// (`FRAME_BATCH_CAP`). Relaxed adds, at a close that holds work.
+    closes: [[AtomicU64; CLOSE_NAMES.len()]; MAX_QUEUES],
+    closes_cap_last: [AtomicU64; MAX_QUEUES],
+    /// `parked_a[slot][writer]`: a batch value of `writer` that `slot`'s later work must be ordered after, held back on the CPU side because the
+    /// batch is not submitted and sits behind a reader's label wait (`Spine::order_after`). It becomes a device wait once the batch is
+    /// submitted (`Spine::release_parked`). 0: none. `parked_slots` has a bit for each slot with an entry.
+    parked_a: [[AtomicU64; MAX_QUEUES]; MAX_QUEUES],
+    parked_slots: AtomicU8,
+    /// The readers held in `open_cmd_batch` for a command pool now (bit per slot): the wait graph counts them as waiters (`wait_cycle`).
+    ring_held: AtomicU8,
+    /// Cross-queue orders made after a refused or unknown writer: as a device wait (`orders_gpu`), parked on the CPU side (`orders_parked`),
+    /// and parked ones that became a device wait (`orders_released`).
+    orders_gpu: AtomicU64,
+    orders_parked: AtomicU64,
+    orders_released: AtomicU64,
     /// The recorded GPU (shader) writes a live engine knows of that cover [addr, addr+len): (queue slot, batch value) of each
     /// that has not completed (`set_shader_writes`). The pending table of L2 of the live plan: a wait on a word a shader writes
     /// has a known writer.
@@ -625,6 +745,45 @@ pub struct Spine {
     bind_order: Mutex<waits::Predecessors>,
     order_edges: Mutex<()>,
     copy_dependencies: Option<Arc<CopyDependencyHistory>>,
+}
+
+/// A reader held in `Spine::open_cmd_batch` for a command pool: its bit is in `Spine::ring_held` while this lives, and the wait graph counts the
+/// reader as a waiter (`Spine::wait_cycle`). Dropped by every way out of the call.
+struct RingHeld<'a> {
+    spine: &'a Spine,
+    slot: usize,
+}
+
+impl<'a> RingHeld<'a> {
+    fn new(spine: &'a Spine, slot: usize) -> RingHeld<'a> {
+        spine.ring_held.fetch_or(1 << slot, Ordering::AcqRel);
+        spine.wait_revision.fetch_add(1, Ordering::AcqRel);
+        RingHeld { spine, slot }
+    }
+}
+
+impl Drop for RingHeld<'_> {
+    fn drop(&mut self) {
+        self.spine.ring_held.fetch_and(!(1 << self.slot), Ordering::AcqRel);
+        self.spine.wait_revision.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// The queue slot a batch that waits on other queues' timelines is held up by: the queue it waits on that is furthest behind (the batch needs
+/// value `waits[w]` and the queue's done value `done[w]` is below it, the largest gap), the lowest slot on a tie. None of them: the batch is
+/// not held by another queue, so its own queue `own`.
+fn blocker_slot(own: usize, waits: &WaitValues, done: &[u64; MAX_QUEUES]) -> usize {
+    let mut best: Option<(u64, usize)> = None;
+    for (w, &v) in waits.iter().enumerate() {
+        if w == own || v == 0 || done[w] >= v {
+            continue;
+        }
+        let gap = v - done[w];
+        if best.is_none_or(|(g, _)| gap > g) {
+            best = Some((gap, w));
+        }
+    }
+    best.map_or(own, |(_, w)| w)
 }
 
 fn warn_rows(what: &str) {
@@ -662,6 +821,18 @@ impl Spine {
             wait_note: OnceLock::new(),
             wait_n: std::array::from_fn(|_| AtomicU64::new(0)),
             wait_ns: std::array::from_fn(|_| AtomicU64::new(0)),
+            ring_full_ns: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            ring_full_n: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            frames_begun: AtomicU64::new(0),
+            frames_capped: AtomicU64::new(0),
+            closes: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            closes_cap_last: std::array::from_fn(|_| AtomicU64::new(0)),
+            parked_a: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            parked_slots: AtomicU8::new(0),
+            ring_held: AtomicU8::new(0),
+            orders_gpu: AtomicU64::new(0),
+            orders_parked: AtomicU64::new(0),
+            orders_released: AtomicU64::new(0),
             shader_writes: OnceLock::new(),
             batch_end: OnceLock::new(),
             batch_begin: OnceLock::new(),
@@ -752,7 +923,7 @@ impl Spine {
         let mut closed = false;
         if value > q.waited[writer] {
             if q.open.has_work() {
-                self.close_open(slot, &mut q);
+                self.close_open_why(slot, &mut q, Close::GpuWait);
                 closed = true;
             }
             let receipt = self.reserve_copy_dependency();
@@ -938,10 +1109,20 @@ impl Spine {
     // Batches
     // -------------------------------------------------------------------------------------------
 
-    /// Closes the open batch if it holds commands, effects or waits, and assigns its value.
+    /// Closes the open batch if it holds commands, effects or waits, and assigns its value. (The caller that gives no reason is the graphics
+    /// side batch's split in `side.rs`.)
     fn close_open(&self, slot: usize, q: &mut Q) -> u64 {
+        self.close_open_why(slot, q, Close::Side)
+    }
+
+    /// [`Spine::close_open`] for a caller that names why the batch closes: counted per queue and reason when the batch holds something.
+    fn close_open_why(&self, slot: usize, q: &mut Q, why: Close) -> u64 {
         if !q.open.has_work() && q.open.waits == [0; MAX_QUEUES] {
             return q.last_value;
+        }
+        self.closes[slot][why as usize].fetch_add(1, Ordering::Relaxed);
+        if q.open.pool.is_some_and(|p| q.ring[p].batches >= FRAME_BATCH_CAP) {
+            self.closes_cap_last[slot].fetch_add(1, Ordering::Relaxed);
         }
         // A live engine's last commands of the batch (images back to their home layout, L3): the command buffer is still open here.
         let receipt = self.reserve_copy_dependency();
@@ -951,6 +1132,18 @@ impl Spine {
         q.last_value += 1;
         let v = q.last_value;
         q.open.value = v;
+        // The batch's command buffer is ended here, by the thread that closes it: its pool takes the next batch of the frame, which another
+        // thread may submit this one meanwhile (`Backend::end_cmd`).
+        if let Some(cmd) = q.open.cmd {
+            if let Err(e) = self.backend.end_cmd(slot, cmd, v) {
+                let s = self.fail_stop(
+                    e,
+                    "end command buffer backend",
+                    format_args!(" slot={slot} timeline=game first_attempted={v} last_attempted={v} prior_accepted={} prior_done={}", q.submitted, q.done),
+                );
+                q.dead = Some(s.0);
+            }
+        }
         if let Some(p) = q.open.pool {
             q.ring[p].held = false;
             q.ring[p].last_value = v;
@@ -1135,7 +1328,7 @@ impl Spine {
             let mut q = self.q(slot);
             self.check(&q)?;
             if q.open.has_work() {
-                self.close_open(slot, &mut q);
+                self.close_open_why(slot, &mut q, Close::Bind);
             }
             if !q.closed.is_empty() || !q.sides.is_empty() {
                 self.submit_closed(slot, &mut q)?;
@@ -1223,9 +1416,14 @@ impl Spine {
 
     /// Closes the open batch (if it holds anything) and submits every closed batch; returns the queue's newest value.
     pub fn flush(&self, slot: usize) -> Result<u64, Stop> {
+        self.flush_why(slot, Close::Flush)
+    }
+
+    /// [`Spine::flush`] for a caller that names why the open batch closes (`Close`).
+    fn flush_why(&self, slot: usize, why: Close) -> Result<u64, Stop> {
         let mut q = self.q(slot);
         self.check(&q)?;
-        self.close_open(slot, &mut q);
+        self.close_open_why(slot, &mut q, why);
         self.seal_binds()?;
         self.submit_closed(slot, &mut q)?;
         let last = q.last_value;
@@ -1238,7 +1436,7 @@ impl Spine {
     pub fn mark(&self, slot: usize) -> Result<u64, Stop> {
         let mut q = self.q(slot);
         self.check(&q)?;
-        Ok(self.close_open(slot, &mut q))
+        Ok(self.close_open_why(slot, &mut q, Close::Mark))
     }
 
     /// A packet boundary of the queue's reader: serves another queue's request to submit.
@@ -1250,14 +1448,14 @@ impl Spine {
         if !self.request[slot].load(Ordering::Acquire) || !self.request[slot].swap(false, Ordering::AcqRel) {
             return Ok(());
         }
-        self.flush(slot)?;
+        self.flush_why(slot, Close::Request)?;
         self.q(slot).stats.request_flushes += 1;
         Ok(())
     }
 
     /// FLIP: the open batch closes and every closed batch is submitted. Returns the queue's newest value (the flip's tick).
     pub fn at_flip(&self, slot: usize) -> Result<u64, Stop> {
-        let last = self.flush(slot)?;
+        let last = self.flush_why(slot, Close::Flip)?;
         let start = Instant::now();
         while self.submitted_a[slot].load(Ordering::Acquire) < last {
             if let Some(f) = self.fatal.get() {
@@ -1274,7 +1472,7 @@ impl Spine {
 
     /// The reader's call before it blocks in a wait that is not a label wait (flip queue, display buffer, REWIND).
     pub fn before_block(&self, slot: usize) -> Result<(), Stop> {
-        self.flush(slot).map(|_| ())
+        self.flush_why(slot, Close::Block).map(|_| ())
     }
 
     // -------------------------------------------------------------------------------------------
@@ -1380,6 +1578,7 @@ impl Spine {
     /// holds work (the flip closes it next), else to the newest closed or in-flight batch (no batch of its own), else, when the queue is idle, not
     /// attached: Ok(false), the caller runs it at once. Costs a lock of the queue and one effect.
     pub fn after_recorded(&self, slot: usize, e: Effect) -> Result<bool, Stop> {
+        self.release_parked(slot)?;
         let mut q = self.q(slot);
         self.check(&q)?;
         let open_empty = !q.open.has_work() && q.open.waits == [0; MAX_QUEUES];
@@ -1403,7 +1602,7 @@ impl Spine {
             self.pend.note(slot, q.last_value + 1, q.open.effects.len(), &ranges, kind);
             if open_empty {
                 // Only a batch that is being published holds the work: the effect rides a batch of its own after it.
-                self.close_open(slot, &mut q);
+                self.close_open_why(slot, &mut q, Close::Effect);
             }
         }
         Ok(true)
@@ -1413,6 +1612,7 @@ impl Spine {
     /// at once (an end-of-pipe label closes its batch; an empty batch is legal). Returns the batch's value. Submitted
     /// at the end of the game submission, before a wait, at FLIP or on request.
     pub fn release(&self, slot: usize, effects: Vec<Effect>) -> Result<u64, Stop> {
+        self.release_parked(slot)?;
         let mut q = self.q(slot);
         self.check(&q)?;
         q.pending += effects.len() as u64;
@@ -1423,7 +1623,7 @@ impl Spine {
             q.open.push_effect(e, rseq);
             self.pend.note(slot, q.last_value + 1, q.open.effects.len(), &ranges, kind);
         }
-        Ok(self.close_open(slot, &mut q))
+        Ok(self.close_open_why(slot, &mut q, Close::Release))
     }
 
     /// COPY_DATA or DMA_DATA run by the reader at once: counted when an effect of the queue is pending (INFO).
@@ -1504,7 +1704,7 @@ impl Spine {
     pub fn end_submission(&self, slot: usize, index: u64, read_ok: bool) -> Result<(), Stop> {
         let mut q = self.q(slot);
         self.check(&q)?;
-        self.close_open(slot, &mut q);
+        self.close_open_why(slot, &mut q, Close::Submission);
         self.submit_closed(slot, &mut q)?;
         q.stats.subs_read += 1;
         if !read_ok {
@@ -1653,9 +1853,11 @@ impl Spine {
     // Command pools
     // -------------------------------------------------------------------------------------------
 
-    /// The open batch's command buffer, begun (one per batch). Claims a pool of the queue's ring on the batch's first
-    /// call; with the ring full it submits what is closed and waits for a pool whose last batch is done, then
-    /// refuses `ring_full_timeout` after `cfg.ring_full`.
+    /// The open batch's command buffer, begun (one per batch). The queue records the batches of a frame (the flips the spine has seen stay the
+    /// same, up to `FRAME_BATCH_CAP` batches) from one pool of its frame ring, and takes the next pool for the next frame: one that holds no
+    /// batch the device has not finished, reset first. With every pool holding such a frame (the frames in flight limit) it submits what is
+    /// closed and waits for the oldest frame's newest batch to be done, then refuses `ring_full_timeout` after `cfg.ring_full`. The time it
+    /// waits is booked to the queue slot the oldest held batch waits on (`ring_full_row`).
     pub fn open_cmd(&self, slot: usize) -> Result<CmdId, Stop> {
         self.open_cmd_new(slot).map(|(c, _)| c)
     }
@@ -1669,16 +1871,25 @@ impl Spine {
     /// [`Spine::open_cmd_new`], and the open batch's timeline value (`open_value`: another number for each batch that has a command buffer,
     /// so a recorder knows a batch is new even when a same-queue wait began it, and a pooled buffer keeps its handle across batches).
     pub fn open_cmd_batch(&self, slot: usize) -> Result<(CmdId, u64, bool), Stop> {
+        // An order parked behind a reader's label wait whose batch is submitted now is a device wait for the work recorded from here on.
+        self.release_parked(slot)?;
         let start = Instant::now();
         let mut flushed = false;
+        // The reader counts as a waiter in the wait graph (`wait_cycle`) from its first wait for a pool until it leaves this call.
+        let mut held: Option<RingHeld<'_>> = None;
         loop {
             let mut q = self.q(slot);
             self.check(&q)?;
             if let Some(c) = q.open.cmd {
                 return Ok((c, q.last_value + 1, false));
             }
-            let done = q.done;
-            if let Some(p) = (0..RING).find(|&p| !q.ring[p].held && q.ring[p].last_value <= done) {
+            let flips = self.flips.load(Ordering::Acquire);
+            // The frame's own pool first (no reset: its batches may still be recording or running); else a pool for a new frame.
+            let (picked, new_frame) = match q.frame_pool(flips) {
+                Some(p) => (Some(p), false),
+                None => (q.free_pool(), true),
+            };
+            if let Some(p) = picked {
                 let fail_recording = |e, what| {
                     let item = q.last_value + 1;
                     self.fail_stop(
@@ -1690,11 +1901,22 @@ impl Spine {
                         ),
                     )
                 };
-                if q.ring[p].used {
+                if new_frame && q.ring[p].used {
                     self.backend.reset_pool(slot, p).map_err(|e| fail_recording(e, "vkResetCommandPool"))?;
                 }
                 let c = self.backend.begin_cmd(slot, p).map_err(|e| fail_recording(e, "begin command buffer backend"))?;
-                q.ring[p] = RingSlot { used: true, held: true, last_value: 0 };
+                if new_frame {
+                    // (A frame that ended at the cap, not at a flip, is counted apart.)
+                    if q.cur.is_some_and(|cur| q.ring[cur].flip == flips && q.ring[cur].batches >= FRAME_BATCH_CAP) {
+                        self.frames_capped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.frames_begun.fetch_add(1, Ordering::Relaxed);
+                    q.ring[p] = FramePool { used: true, held: true, last_value: 0, batches: 1, flip: flips };
+                    q.cur = Some(p);
+                } else {
+                    q.ring[p].held = true;
+                    q.ring[p].batches += 1;
+                }
                 let receipt = self.reserve_copy_dependency();
                 q.open.cmd = Some(c);
                 q.open.pool = Some(p);
@@ -1720,9 +1942,74 @@ impl Spine {
                 q.stats.t_ring_full += 1;
                 return Err(Stop(name::RING_FULL_TIMEOUT));
             }
+            let blocker = self.ring_full_blocker(slot, &q);
             drop(q);
+            if held.is_none() {
+                held = Some(RingHeld::new(self, slot));
+            }
+            let began = Instant::now();
             self.wait_wake(SITE_RING_FULL, super::flipstats::SITE_RING_FULL, Duration::from_millis(1));
+            self.ring_full_ns[slot][blocker].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            self.ring_full_n[slot][blocker].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// The queue slot the reader of `slot` is held up by while it waits for a pool: the oldest held batch (the newest batch of the oldest frame
+    /// not yet done) is waiting on the queue that is furthest behind what it needs (`blocker_slot`); with no such queue, or when the batch is
+    /// already being published, the reader waits for the queue's own GPU work and the slot is its own.
+    fn ring_full_blocker(&self, slot: usize, q: &Q) -> usize {
+        let Some(value) = q.oldest_pool_value() else { return slot };
+        let Some(b) = q.inflight.iter().chain(q.closed.iter()).find(|b| b.value == value) else { return slot };
+        let done: [u64; MAX_QUEUES] = std::array::from_fn(|w| self.done_a[w].load(Ordering::Acquire));
+        blocker_slot(slot, &b.waits, &done)
+    }
+
+    /// The ring-full time so far as row text: per waiting queue, per queue slot it was held up by, the milliseconds and the polls (a poll is one
+    /// 1 ms wait), then the frames begun and how many ended at `FRAME_BATCH_CAP`. Empty parts are left out.
+    pub fn ring_full_row(&self) -> String {
+        let mut s = String::new();
+        for waiter in 0..MAX_QUEUES {
+            for on in 0..MAX_QUEUES {
+                let (ns, n) = (self.ring_full_ns[waiter][on].load(Ordering::Relaxed), self.ring_full_n[waiter][on].load(Ordering::Relaxed));
+                if n != 0 {
+                    s.push_str(&format!(" ring_full_q{waiter}_on_q{on}_ms={:.1} ring_full_q{waiter}_on_q{on}_polls={n}", ns as f64 / 1e6));
+                }
+            }
+        }
+        s.push_str(&format!(" frames_begun={} frames_capped={}", self.frames_begun.load(Ordering::Relaxed), self.frames_capped.load(Ordering::Relaxed)));
+        s
+    }
+
+    /// The batches closed so far as row text: per queue and reason (`Close`) the count (`closes_q<n>_<reason>=`), per queue the batches that were
+    /// the last their frame pool takes (`closes_q<n>_frame_cap_last=`, also counted under their reason), then the cross-queue orders made after a
+    /// refused or unknown writer (`order_gpu`: a device wait now, `order_parked`: held on the CPU side behind a reader's label wait,
+    /// `order_released`: parked ones that became a device wait) and the readers held for a pool now. Empty parts are left out.
+    pub fn close_and_order_row(&self) -> String {
+        let mut s = String::new();
+        for slot in 0..MAX_QUEUES {
+            for (r, name) in CLOSE_NAMES.iter().enumerate() {
+                let n = self.closes[slot][r].load(Ordering::Relaxed);
+                if n != 0 {
+                    s.push_str(&format!(" closes_q{slot}_{name}={n}"));
+                }
+            }
+            let n = self.closes_cap_last[slot].load(Ordering::Relaxed);
+            if n != 0 {
+                s.push_str(&format!(" closes_q{slot}_frame_cap_last={n}"));
+            }
+        }
+        s.push_str(&format!(
+            " order_gpu={} order_parked={} order_released={}",
+            self.orders_gpu.load(Ordering::Relaxed),
+            self.orders_parked.load(Ordering::Relaxed),
+            self.orders_released.load(Ordering::Relaxed)
+        ));
+        s
+    }
+
+    /// The ring-full nanoseconds booked by waiting queue `waiter` to blocking slot `on` (the tests and the rows read it).
+    pub fn ring_full_ns_on(&self, waiter: usize, on: usize) -> u64 {
+        self.ring_full_ns[waiter][on].load(Ordering::Relaxed)
     }
 
     // -------------------------------------------------------------------------------------------
@@ -1750,9 +2037,9 @@ impl Spine {
         if target <= q.submitted { return Ok(Some(target)); }
         if target > q.last_value {
             if target != q.last_value + 1 || cmd.is_none() || q.open.cmd != cmd { return Ok(None); }
-            // Avoid introducing a pool wait when the command resumes.
-            if !q.ring.iter().any(|p| !p.held && p.last_value <= q.done) { return Ok(None); }
-            self.close_open(slot, &mut q);
+            // Avoid introducing a pool wait when the command resumes: the frame's pool takes the next batch, or a pool of the ring is free.
+            if q.frame_pool(self.flips.load(Ordering::Acquire)).is_none() && q.free_pool().is_none() { return Ok(None); }
+            self.close_open_why(slot, &mut q, Close::Pair);
         }
         let progress = self.submit_closed(slot, &mut q)?;
         drop(q);
@@ -1979,7 +2266,11 @@ impl Spine {
             }
             // Every queue's next value is done + 1 (values have no gaps), so one wait covers batches submitted later too.
             let targets: Vec<(usize, u64)> = (0..MAX_QUEUES).map(|s| (s, self.done_a[s].load(Ordering::Acquire) + 1)).collect();
-            if let Err(e) = self.backend.wait_any(&targets, Duration::from_millis(100)) {
+            // (Its idle time, so the thread's busy time per flip is the interval minus this: `flipstats::SITE_COMPLETE_IDLE`.)
+            let idle = Instant::now();
+            let waited = self.backend.wait_any(&targets, Duration::from_millis(100));
+            super::flipstats::blocked_since(super::flipstats::SITE_COMPLETE_IDLE, idle);
+            if let Err(e) = waited {
                 self.fail(e, "vkWaitSemaphores", format_args!(""));
                 break;
             }
@@ -2333,7 +2624,7 @@ impl Spine {
             return Ok(());
         }
         self.q(slot).stats.cpu_read_waits += 1;
-        self.flush(slot)?;
+        self.flush_why(slot, Close::CpuRead)?;
         for (writer, &value) in targets.iter().enumerate() {
             if value > self.submitted_a[writer].load(Ordering::Acquire) {
                 self.submission_ready(OrderBatch { timeline: Timeline::Queue(writer), value })?;
@@ -2375,6 +2666,13 @@ impl Spine {
     /// skipped command stood for ran nothing on the device; what it was ordered after is what the queue had recorded. A queue
     /// whose recorded work is done needs nothing. Not the open batch value of the note: an open batch with no work signals
     /// nothing until some later work closes it.
+    ///
+    /// The wait goes to the device only where it can end: a value whose batch is already submitted is a device wait at once; one that a
+    /// running reader will submit is a device wait too (its batch is asked to submit, and the waiting batch stays closed on the CPU side until
+    /// it has: a batch is never submitted before the signal it waits for). A value whose batch is not submitted and sits behind a reader's
+    /// label wait (`order_target_stuck`) is not made a device wait now: the waiting batches would hold their command pools until that
+    /// reader's wait ends, and the reader that would end it may be the one held for a pool. The order is parked (`parked_a`) on the CPU side
+    /// and becomes a device wait once the batch is submitted (`release_parked`, at the queue's next batch or effect).
     fn order_after(&self, slot: usize, newer: &waits::Newer) -> Result<(), Stop> {
         let mut mask = newer.unknown;
         if let Some(q) = newer.refused {
@@ -2385,8 +2683,71 @@ impl Spine {
                 continue;
             }
             let v = self.recorded_through(w);
-            if v > self.done_a[w].load(Ordering::Acquire) {
-                self.gpu_wait(slot, w, v)?;
+            let (done, submitted) = (self.done_a[w].load(Ordering::Acquire), self.submitted_a[w].load(Ordering::Acquire));
+            let stuck = v > done && submitted < v && self.order_target_stuck(w, v, &mut 0);
+            match waits::order_how(v, done, submitted, stuck) {
+                waits::OrderHow::Nothing => {}
+                waits::OrderHow::Device => {
+                    self.orders_gpu.fetch_add(1, Ordering::Relaxed);
+                    self.gpu_wait(slot, w, v)?;
+                }
+                waits::OrderHow::Park => {
+                    self.parked_a[slot][w].fetch_max(v, Ordering::AcqRel);
+                    self.parked_slots.fetch_or(1 << slot, Ordering::AcqRel);
+                    self.orders_parked.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether batch `value` of queue `w` is not submitted and cannot be until a reader's label wait ends: `w`'s own reader is in a label
+    /// wait, or a closed batch of `w` up to `value` waits for an unsubmitted value of a queue that is (`seen` keeps a queue from being asked
+    /// twice). A submitted value is never stuck. Cost: one queue lock at a time, only when an order is made after a refused or unknown writer.
+    fn order_target_stuck(&self, w: usize, value: u64, seen: &mut u8) -> bool {
+        if w >= MAX_QUEUES || self.submitted_a[w].load(Ordering::Acquire) >= value || *seen & (1 << w) != 0 {
+            return false;
+        }
+        *seen |= 1 << w;
+        if self.waiting_mask.load(Ordering::Acquire) & (1 << w) != 0 {
+            return true;
+        }
+        let mut behind = [0u64; MAX_QUEUES];
+        {
+            let q = self.q(w);
+            for b in q.closed.iter().take_while(|b| b.value <= value) {
+                for (x, &u) in b.waits.iter().enumerate() {
+                    behind[x] = behind[x].max(u);
+                }
+            }
+        }
+        behind.iter().enumerate().any(|(x, &u)| x != w && u != 0 && self.order_target_stuck(x, u, seen))
+    }
+
+    /// The parked orders of `slot` (`order_after`) whose batch is submitted now become device waits for the work recorded from now on
+    /// (`gpu_wait`, which closes the open batch first when it holds work: only later work waits). Called at the start of each batch and of
+    /// each effect the queue's reader records. One relaxed load when nothing is parked.
+    fn release_parked(&self, slot: usize) -> Result<(), Stop> {
+        if self.parked_slots.load(Ordering::Acquire) & (1 << slot) == 0 {
+            return Ok(());
+        }
+        for w in 0..MAX_QUEUES {
+            let v = self.parked_a[slot][w].load(Ordering::Acquire);
+            if v == 0 || (self.submitted_a[w].load(Ordering::Acquire) < v && self.done_a[w].load(Ordering::Acquire) < v) {
+                continue;
+            }
+            if self.parked_a[slot][w].compare_exchange(v, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                self.orders_released.fetch_add(1, Ordering::Relaxed);
+                if self.done_a[w].load(Ordering::Acquire) < v {
+                    self.gpu_wait(slot, w, v)?;
+                }
+            }
+        }
+        if (0..MAX_QUEUES).all(|w| self.parked_a[slot][w].load(Ordering::Acquire) == 0) {
+            self.parked_slots.fetch_and(!(1 << slot), Ordering::AcqRel);
+            // (An order parked since the check keeps its bit.)
+            if (0..MAX_QUEUES).any(|w| self.parked_a[slot][w].load(Ordering::Acquire) != 0) {
+                self.parked_slots.fetch_or(1 << slot, Ordering::AcqRel);
             }
         }
         Ok(())
@@ -2394,9 +2755,17 @@ impl Spine {
 
     /// Collect the edges for this reader's cycle. Pending work, a met comparison and a refusal with its own
     /// exit can all release a reader. A queue that changed waits during the scan invalidates the snapshot.
+    ///
+    /// A reader held for a command pool (`open_cmd_batch`, `ring_held`) is a waiter too: its oldest held batch cannot finish until the
+    /// unsubmitted batches that batch (and the closed ones before it) wait for are submitted, so its edge goes to the queues that own them
+    /// (`ring_blocked_on`). With such a reader about, a label wait whose only open question is an unknown writer (it polls through flips, and
+    /// no flip comes from a reader held for a pool) has an edge to the history writers of its word and the unknown writers: it is in a cycle
+    /// when every one of them is itself a waiter in it. A refused writer or a pending write still keeps a wait out of the graph, and with no
+    /// reader held for a pool the edges are exactly the label waits' as before.
     fn wait_cycle(&self, slot: usize) -> Option<[Option<WaitEdge>; MAX_QUEUES]> {
         let revision = self.wait_revision.load(Ordering::Acquire);
-        let edges = std::array::from_fn(|i| {
+        let ring = self.ring_held.load(Ordering::Acquire);
+        let mut edges: [Option<WaitEdge>; MAX_QUEUES] = std::array::from_fn(|i| {
             let req = self.q(i).waiting?;
             let writers = {
                 let history = self.hist.lock();
@@ -2406,21 +2775,42 @@ impl Spine {
                 }
                 writers & !(1 << i)
             };
-            if writers == 0 {
+            if writers == 0 && ring == 0 {
                 return None;
             }
             let p = self.pending_for(&req);
-            if p.mask != 0 || self.word_newer(&req, p.rseq).any() {
+            if p.mask != 0 {
                 return None;
             }
+            let newer = self.word_newer(&req, p.rseq);
+            let writers = waits::edge_writers(writers, newer, ring != 0, i)?;
             let value = self.read_wait_word(&req);
-            (!req.matches_value(value)).then_some(WaitEdge { req, value, writers })
+            (!req.matches_value(value)).then_some(WaitEdge { req, value, writers, ring_full: false })
         });
+        for r in 0..MAX_QUEUES {
+            if ring & (1 << r) != 0 && edges[r].is_none() {
+                let writers = self.ring_blocked_on(r);
+                if writers != 0 {
+                    let req = WaitReq { addr: 0, wide: false, func: 0, mask: 0, reference: 0 };
+                    edges[r] = Some(WaitEdge { req, value: 0, writers, ring_full: true });
+                }
+            }
+        }
         let masks = edges.map(|edge| edge.map(|e| e.writers));
         if waits::cycle_members(&masks) & (1 << slot) == 0 || revision != self.wait_revision.load(Ordering::Acquire) {
             return None;
         }
         Some(edges)
+    }
+
+    /// The queues whose unsubmitted batches hold the reader of `r` in `open_cmd_batch`: the ones the oldest held batch of its frame ring, and
+    /// the closed batches before it (they submit first, in order), wait for. 0 when that batch is submitted (it is only the device's own run
+    /// of the queue) or the ring has none to wait for. One lock of the queue.
+    fn ring_blocked_on(&self, r: usize) -> u8 {
+        let q = self.q(r);
+        let Some(value) = q.oldest_pool_value() else { return 0 };
+        let submitted: [u64; MAX_QUEUES] = std::array::from_fn(|w| self.submitted_a[w].load(Ordering::Acquire));
+        waits::ring_blockers(q.closed.iter().map(|b| (b.value, b.waits)), value, r, &submitted)
     }
 
     /// WAIT_REG_MEM against guest memory. Order known writes from the stream. Poll for a CPU handshake or for a
@@ -2474,7 +2864,7 @@ impl Spine {
             }
             return end;
         }
-        if let Err(s) = self.flush(slot) {
+        if let Err(s) = self.flush_why(slot, Close::LabelWait) {
             return WaitEnd::Failed(s);
         }
         {
@@ -2528,7 +2918,11 @@ impl Spine {
                     }
                 }
                 // A cycle among two or more waiting readers: looked for every `cycle_poll`, never by the wait's age.
-                let cycle = if p.mask == 0 && !newer.any() && now >= next_cycle && self.waiting_mask.load(Ordering::Acquire).count_ones() >= 2 {
+                // (A reader held for a command pool is a waiter of the graph; an unknown writer alone does not keep a wait out of it then,
+                // `wait_cycle`. With no such reader this is the label waits' check as before.)
+                let held = self.ring_held.load(Ordering::Acquire);
+                let may_cycle = p.mask == 0 && (!newer.any() || (held != 0 && newer.refused.is_none()));
+                let cycle = if may_cycle && now >= next_cycle && (self.waiting_mask.load(Ordering::Acquire) | held).count_ones() >= 2 {
                     next_cycle = now + self.cfg.cycle_poll;
                     self.wait_cycle(slot)
                 } else {
@@ -2568,7 +2962,10 @@ impl Spine {
                         }
                         break if let Some(edges) = cycle {
                             let evidence = edges.iter().enumerate().filter_map(|(i, edge)| {
-                                let WaitEdge { req, value, writers } = (*edge)?;
+                                let WaitEdge { req, value, writers, ring_full } = (*edge)?;
+                                if ring_full {
+                                    return Some(format!("{i}:ring_full writers={writers:#04x}"));
+                                }
                                 Some(format!("{i}:[{:#x}]/{} value={value:#x} func={} ref={:#x} mask={:#x} writers={writers:#04x}",
                                     req.addr, req.byte_len(), req.func, req.reference, req.mask))
                             }).collect::<Vec<_>>().join("; ");
@@ -2855,7 +3252,7 @@ impl Spine {
                     return Err(Stop(name::WAIT_CYCLE));
                 }
                 let mut q = self.q(slot);
-                if q.open.has_work() { self.close_open(slot, &mut q); }
+                if q.open.has_work() { self.close_open_why(slot, &mut q, Close::GpuWait); }
                 let receipt = self.reserve_copy_dependency();
                 let value = q.open.bind_wait.unwrap_or(0).max(producer.value);
                 q.open.bind_wait = Some(value);
@@ -3044,6 +3441,8 @@ pub fn global() -> Result<Arc<Spine>, &'static str> {
                 .stack_size(1 << 20)
                 .spawn(move || {
                     crate::exception::arm_watch_current_thread(false);
+                    // Its role and its CPU time per flip (a thread that was in "game and other" before).
+                    super::flipstats::register_named_thread(super::flipstats::ROLE_COMPLETE, "nframe-complete");
                     s.run()
                 })
                 .map_err(|_| "native_completion_worker_unavailable")?;
@@ -3053,7 +3452,437 @@ pub fn global() -> Result<Arc<Spine>, &'static str> {
         .clone()
 }
 
+/// The ring-full and frame counters (`Spine::ring_full_row`) as row text, if S is running (it never starts S).
+pub fn ring_full_row() -> Option<String> {
+    GLOBAL.get().and_then(|g| g.as_ref().ok()).map(|s| s.ring_full_row())
+}
+
+/// The batch-close and cross-queue order counters (`Spine::close_and_order_row`) as row text, if S is running (it never starts S).
+pub fn close_and_order_row() -> Option<String> {
+    GLOBAL.get().and_then(|g| g.as_ref().ok()).map(|s| s.close_and_order_row())
+}
+
 /// The queues' counters now, if S is running.
 pub fn snapshot() -> Option<Vec<QueueSnapshot>> {
     GLOBAL.get().and_then(|g| g.as_ref().ok()).map(|s| s.snapshot())
+}
+
+/// K10 and K11 of the l21 fix list: what a cross-queue order after a refused or unknown writer may hold, the wait graph's count of a reader held
+/// for a command pool, and the batch closes counted by reason. A fake backend that logs every call and checks that a batch is never submitted
+/// before the writers it waits for.
+#[cfg(test)]
+mod k10_tests {
+    use super::*;
+    use crate::gpu::GFX;
+    use crate::gpu::native_frame::effects::SparseHost;
+    use std::sync::atomic::AtomicU64;
+
+    const CS: u32 = 0x50;
+    const CS2: u32 = 0x51;
+    /// The word the compute reader waits on in the cycle tests (no batch writes it).
+    const WORD: u64 = 0x4_0000_9000;
+
+    #[derive(Default)]
+    struct Log {
+        calls: Mutex<Vec<String>>,
+        top: [AtomicU64; MAX_QUEUES],
+        done: [AtomicU64; MAX_QUEUES],
+        next: AtomicU64,
+    }
+
+    impl Backend for Log {
+        fn reset_pool(&self, _slot: usize, _pool: usize) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn begin_cmd(&self, _slot: usize, _pool: usize) -> Result<CmdId, BackendError> {
+            Ok(self.next.fetch_add(1, Ordering::SeqCst) + 100)
+        }
+        fn wait_barrier(&self, _cmd: CmdId) {}
+        fn submit(&self, slot: usize, items: &[SubmitItem]) -> Result<(), BackendError> {
+            for it in items {
+                for (w, &v) in it.waits.iter().enumerate() {
+                    assert!(self.top[w].load(Ordering::SeqCst) >= v, "slot {slot} batch {} submitted before its writer {w}:{v}", it.value);
+                }
+                self.top[slot].fetch_max(it.value, Ordering::SeqCst);
+            }
+            let values: Vec<String> = items.iter().map(|i| i.value.to_string()).collect();
+            self.calls.lock().push(format!("submit {slot} [{}]", values.join(",")));
+            Ok(())
+        }
+        fn value(&self, slot: usize) -> Result<u64, BackendError> {
+            Ok(self.done[slot].load(Ordering::SeqCst))
+        }
+        fn wait_any(&self, _targets: &[(usize, u64)], _timeout: Duration) -> Result<(), BackendError> {
+            std::thread::sleep(Duration::from_millis(1));
+            Ok(())
+        }
+    }
+
+    struct Rig {
+        log: Arc<Log>,
+        spine: Arc<Spine>,
+    }
+
+    impl Rig {
+        fn new() -> Rig {
+            let log = Arc::new(Log::default());
+            let cfg = Cfg {
+                gpu_stall: Duration::from_millis(60),
+                report: Duration::from_millis(90),
+                ring_full: Duration::from_millis(60),
+                progress_stall: Duration::from_millis(50),
+                scan: Duration::from_millis(1),
+                cycle_poll: Duration::from_millis(5),
+            };
+            let spine = Spine::new(log.clone(), Arc::new(SparseHost::new()), cfg);
+            Rig { log, spine }
+        }
+
+        fn gfx(&self) -> usize {
+            self.spine.attach(GFX, "gfx").unwrap()
+        }
+
+        fn cs(&self, id: u32) -> usize {
+            self.spine.attach(id, &format!("acb{id:#x}")).unwrap()
+        }
+
+        /// One batch with a command buffer, closed by a label: its value (not submitted).
+        fn batch(&self, slot: usize) -> u64 {
+            self.spine.open_cmd(slot).unwrap();
+            self.spine.release(slot, vec![Effect::Label { addr: 0x4_0000_1000 + 8 * slot as u64, value: 1, wide: false }]).unwrap()
+        }
+
+        fn parked(&self, slot: usize, writer: usize) -> u64 {
+            self.spine.parked_a[slot][writer].load(Ordering::SeqCst)
+        }
+
+        fn orders(&self) -> (u64, u64, u64) {
+            (self.spine.orders_gpu.load(Ordering::Relaxed), self.spine.orders_parked.load(Ordering::Relaxed), self.spine.orders_released.load(Ordering::Relaxed))
+        }
+
+        fn set_label_wait(&self, slot: usize, on: bool) {
+            if on {
+                self.spine.waiting_mask.fetch_or(1 << slot, Ordering::SeqCst);
+            } else {
+                self.spine.waiting_mask.fetch_and(!(1 << slot), Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn unknown(q: usize) -> waits::Newer {
+        waits::Newer { refused: None, unknown: 1 << q }
+    }
+
+    /// A wait on a submitted signal goes to the GPU: the waiting queue's next batch carries the wait, is submitted after the signal, and nothing
+    /// is parked.
+    #[test]
+    fn k10_a_wait_on_a_submitted_signal_goes_to_the_gpu() {
+        let r = Rig::new();
+        let (g, c) = (r.gfx(), r.cs(CS));
+        assert_eq!(r.batch(c), 1);
+        r.spine.flush(c).unwrap();
+        assert_eq!(r.spine.submitted_through(c), 1);
+        r.spine.order_after(g, &unknown(c)).unwrap();
+        assert_eq!(r.spine.q(g).open.waits[c], 1, "the waiting batch carries the device wait");
+        assert!(r.spine.covered(g, c, 1));
+        assert_eq!(r.parked(g, c), 0);
+        assert_eq!(r.orders(), (1, 0, 0));
+        // The next batch of the waiting queue submits (the fake checks that the signal was submitted first).
+        assert_eq!(r.batch(g), 1);
+        r.spine.flush(g).unwrap();
+        assert_eq!(r.spine.submitted_through(g), 1);
+        // The same for a refused writer named by its queue.
+        let (g2, c2) = (r.cs(CS2), c);
+        r.spine.order_after(g2, &waits::Newer { refused: Some(c2), unknown: 0 }).unwrap();
+        assert!(r.spine.covered(g2, c2, 1));
+    }
+
+    /// Must change nothing: a signal whose batch a running reader will submit (not in a label wait) is a device wait as before, the reader is
+    /// asked to submit, and the waiting batch stays closed on the CPU side until it has. Done work and the queue's own work need nothing.
+    #[test]
+    fn k10_plain_order_is_unchanged_for_a_running_writer_and_for_done_work() {
+        let r = Rig::new();
+        let (g, c) = (r.gfx(), r.cs(CS));
+        assert_eq!(r.batch(c), 1);
+        assert_eq!(r.spine.submitted_through(c), 0);
+        r.spine.order_after(g, &unknown(c)).unwrap();
+        assert_eq!(r.spine.q(g).open.waits[c], 1);
+        assert_eq!(r.parked(g, c), 0);
+        assert_eq!(r.orders(), (1, 0, 0));
+        assert!(r.spine.request[c].load(Ordering::SeqCst), "the writer's reader is asked to submit");
+        assert_eq!(r.batch(g), 1);
+        r.spine.flush(g).unwrap();
+        assert_eq!(r.spine.submitted_through(g), 0, "the waiting batch stays on the CPU side until the signal is submitted");
+        r.spine.flush(c).unwrap();
+        assert_eq!(r.spine.submitted_through(g), 1, "and goes when it has");
+        // Done work needs nothing; neither does the queue's own queue.
+        r.log.done[c].store(1, Ordering::SeqCst);
+        r.spine.step(Instant::now());
+        let before = r.orders();
+        let g2 = r.cs(CS2);
+        r.spine.order_after(g2, &unknown(c)).unwrap();
+        r.spine.order_after(c, &unknown(c)).unwrap();
+        assert_eq!(r.orders(), before);
+        assert_eq!(r.spine.q(g2).open.waits, [0; MAX_QUEUES]);
+    }
+
+    /// A wait on an unsubmitted signal that sits behind a reader's label wait stays on the CPU side (parked, no device wait, the waiting
+    /// queue's later batches are not held), and is released as a device wait once the signal is submitted.
+    #[test]
+    fn k10_a_wait_on_an_unsubmitted_stuck_signal_stays_parked_until_it_is_submitted() {
+        let r = Rig::new();
+        let (g, c) = (r.gfx(), r.cs(CS));
+        assert_eq!(r.batch(c), 1);
+        r.set_label_wait(c, true);
+        r.spine.order_after(g, &unknown(c)).unwrap();
+        assert_eq!(r.parked(g, c), 1);
+        assert_eq!(r.spine.q(g).open.waits, [0; MAX_QUEUES], "no device wait: the waiting queue's batches are not held for it");
+        assert!(!r.spine.covered(g, c, 1));
+        assert_eq!(r.orders(), (0, 1, 0));
+        assert_eq!(r.spine.parked_slots.load(Ordering::SeqCst), 1 << g);
+        // The queue goes on recording: batches are not held, and the order stays parked while the signal is not submitted.
+        assert_eq!(r.batch(g), 1);
+        r.spine.flush(g).unwrap();
+        assert_eq!(r.spine.submitted_through(g), 1, "the waiting queue's work is not held behind the stuck reader");
+        r.spine.open_cmd(g).unwrap();
+        assert_eq!(r.parked(g, c), 1);
+        assert_eq!(r.orders(), (0, 1, 0));
+        // The signal is submitted: the next call releases the order as a device wait for the work recorded from there on.
+        r.set_label_wait(c, false);
+        r.spine.flush(c).unwrap();
+        assert_eq!(r.spine.submitted_through(c), 1);
+        r.spine.release_parked(g).unwrap();
+        assert_eq!(r.parked(g, c), 0);
+        assert_eq!(r.spine.parked_slots.load(Ordering::SeqCst), 0);
+        assert_eq!(r.spine.q(g).open.waits[c], 1, "the next batch carries the device wait");
+        assert!(r.spine.covered(g, c, 1));
+        assert_eq!(r.orders(), (0, 1, 1));
+        // Nothing parked: the call is a no-op (must change nothing).
+        r.spine.release_parked(g).unwrap();
+        assert_eq!(r.orders(), (0, 1, 1));
+        assert_eq!(r.spine.closes[g][Close::GpuWait as usize].load(Ordering::Relaxed), 1, "the open batch closed first: only later work waits");
+    }
+
+    /// A parked order is also released by a batch's own start (`open_cmd`) and by a label effect (`release`), once the signal is submitted.
+    #[test]
+    fn k10_a_parked_order_is_released_at_the_next_batch_start_and_at_the_next_effect() {
+        for by_open in [true, false] {
+            let r = Rig::new();
+            let (g, c) = (r.gfx(), r.cs(CS));
+            r.batch(c);
+            r.set_label_wait(c, true);
+            r.spine.order_after(g, &unknown(c)).unwrap();
+            r.set_label_wait(c, false);
+            r.spine.flush(c).unwrap();
+            if by_open {
+                r.spine.open_cmd(g).unwrap();
+            } else {
+                r.spine.release(g, vec![Effect::Label { addr: 0x4_0000_1000, value: 1, wide: false }]).unwrap();
+            }
+            assert_eq!(r.parked(g, c), 0, "by_open={by_open}");
+            assert!(r.spine.covered(g, c, 1), "by_open={by_open}");
+            assert_eq!(r.orders(), (0, 1, 1));
+        }
+    }
+
+    /// Stuck is found through a closed batch that waits on a stuck queue, once per queue; a submitted value and a running queue are not stuck.
+    #[test]
+    fn k10_stuck_follows_the_closed_batches_waits_and_never_a_submitted_value() {
+        let r = Rig::new();
+        let (c, d) = (r.cs(CS), r.cs(CS2));
+        assert_eq!(r.batch(d), 1);
+        r.spine.gpu_wait(c, d, 1).unwrap();
+        assert_eq!(r.batch(c), 1, "c's batch 1 waits d's batch 1 and neither is submitted");
+        assert!(!r.spine.order_target_stuck(c, 1, &mut 0), "no reader is in a label wait: not stuck");
+        r.set_label_wait(d, true);
+        assert!(r.spine.order_target_stuck(c, 1, &mut 0), "c's batch waits d's, and d's reader is in a label wait");
+        assert!(r.spine.order_target_stuck(d, 1, &mut 0));
+        assert!(!r.spine.order_target_stuck(c, 1, &mut (1 << c)), "a queue already asked is not asked again");
+        r.spine.flush(d).unwrap();
+        assert!(!r.spine.order_target_stuck(d, 1, &mut 0), "a submitted value is never stuck");
+        r.spine.flush(c).unwrap();
+        assert!(!r.spine.order_target_stuck(c, 1, &mut 0));
+    }
+
+    /// The graphics queue holds its three frames, the oldest one's newest batch waits for compute batch 1 that is not submitted; the reader
+    /// held for a pool is a waiter of the graph. Gfx batches: 1 and 2 (frame 0, batch 2 waits compute 1), 3 (frame 1), 4 (frame 2).
+    fn ring_held_rig() -> (Rig, usize, usize) {
+        let r = Rig::new();
+        let (g, c) = (r.gfx(), r.cs(CS));
+        assert_eq!(r.batch(c), 1);
+        assert_eq!(r.batch(g), 1);
+        r.spine.gpu_wait(g, c, 1).unwrap();
+        assert_eq!(r.batch(g), 2);
+        for want in [3, 4] {
+            r.spine.flips.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(r.batch(g), want);
+        }
+        (r, g, c)
+    }
+
+    /// The compute reader waits on a word the graphics queue wrote before.
+    fn compute_waits_on_gfx_word(r: &Rig, g: usize, c: usize) {
+        r.spine.hist.lock().insert(WORD, Hist { writers: 1 << g, n: 1, ..Hist::default() });
+        let req = WaitReq { addr: WORD, wide: false, func: 3, mask: 0xFFFF_FFFF, reference: 99 };
+        r.spine.q(c).waiting = Some(req);
+        r.spine.wait_revision.fetch_add(1, Ordering::SeqCst);
+        r.set_label_wait(c, true);
+    }
+
+    /// A reader held in ring_full by a batch that waits on an unsubmitted batch of a queue whose reader waits on a word the held reader wrote:
+    /// that is a cycle (the wait ends by name), and the held reader is named in the evidence.
+    #[test]
+    fn k10_a_reader_held_in_ring_full_is_a_waiter_of_the_cycle() {
+        let (r, g, c) = ring_held_rig();
+        compute_waits_on_gfx_word(&r, g, c);
+        assert_eq!(r.spine.ring_blocked_on(g), 1 << c, "the oldest held batch waits on compute batch 1, not submitted");
+        // Without the held reader in the graph there is no cycle (the label wait alone has a producer: the graphics queue).
+        assert!(r.spine.wait_cycle(c).is_none());
+        r.spine.ring_held.fetch_or(1 << g, Ordering::SeqCst);
+        let edges = r.spine.wait_cycle(c).expect("the held reader and the label wait wait for each other");
+        assert!(edges[g].is_some_and(|e| e.ring_full && e.writers == 1 << c));
+        assert!(edges[c].is_some_and(|e| !e.ring_full && e.writers == 1 << g));
+        // The graphics reader is not in a label wait, so it is never asked for a cycle itself (it only counts).
+        assert!(r.spine.waiting_mask.load(Ordering::SeqCst) & (1 << g) == 0);
+    }
+
+    /// No cycle when nothing holds the reader but the device: the held batch's signal is submitted (it is the device's own run of the queue), the
+    /// held batch waits on nothing, or no reader is held. Plain order unchanged.
+    #[test]
+    fn k10_no_cycle_with_a_reader_held_in_ring_full_by_a_submitted_signal() {
+        let (r, g, c) = ring_held_rig();
+        compute_waits_on_gfx_word(&r, g, c);
+        r.spine.ring_held.fetch_or(1 << g, Ordering::SeqCst);
+        assert!(r.spine.wait_cycle(c).is_some());
+        // The compute batch is submitted, and the graphics reader submits what it holds (its first call in `open_cmd_batch`): the held
+        // reader's edge is gone.
+        r.spine.flush(c).unwrap();
+        r.spine.flush(g).unwrap();
+        assert_eq!(r.spine.submitted_through(g), 4, "every closed graphics batch is submitted, the one that waited for the compute batch too");
+        assert_eq!(r.spine.ring_blocked_on(g), 0);
+        assert!(r.spine.wait_cycle(c).is_none(), "the device only has to run the work it holds");
+        // Two label waits that wait for each other are a cycle as before, with or without a held reader.
+        let r2 = Rig::new();
+        let (g2, c2) = (r2.gfx(), r2.cs(CS));
+        r2.spine.hist.lock().insert(WORD, Hist { writers: 1 << c2, n: 1, ..Hist::default() });
+        r2.spine.hist.lock().insert(WORD + 8, Hist { writers: 1 << g2, n: 1, ..Hist::default() });
+        r2.spine.q(g2).waiting = Some(WaitReq { addr: WORD, wide: false, func: 3, mask: 0xFFFF_FFFF, reference: 99 });
+        r2.spine.q(c2).waiting = Some(WaitReq { addr: WORD + 8, wide: false, func: 3, mask: 0xFFFF_FFFF, reference: 99 });
+        r2.spine.wait_revision.fetch_add(1, Ordering::SeqCst);
+        r2.set_label_wait(g2, true);
+        r2.set_label_wait(c2, true);
+        assert!(r2.spine.wait_cycle(c2).is_some());
+        assert!(r2.spine.wait_cycle(g2).is_some());
+    }
+
+    /// An unknown writer alone keeps a label wait out of the graph (it polls through flips) unless a reader is held for a pool: then the wait is
+    /// in the cycle, by name `wait_cycle`, with no flip to wait for.
+    #[test]
+    fn k10_an_unknown_writer_alone_joins_the_cycle_only_with_a_held_reader() {
+        let (r, g, c) = ring_held_rig();
+        compute_waits_on_gfx_word(&r, g, c);
+        r.spine.set_word_book(Box::new(move |_, _| {
+            let mut unknown = [0u64; MAX_QUEUES];
+            unknown[g] = 5;
+            waits::Book { refused: None, unknown }
+        }));
+        assert_eq!(r.spine.word_newer(&WaitReq { addr: WORD, wide: false, func: 3, mask: 0xFFFF_FFFF, reference: 99 }, 0).unknown, 1 << g);
+        assert!(r.spine.wait_cycle(c).is_none(), "no reader held: an unknown writer keeps the wait out of the graph, as before");
+        r.spine.ring_held.fetch_or(1 << g, Ordering::SeqCst);
+        assert!(r.spine.wait_cycle(c).is_some(), "a reader held for a pool: the unknown writer is as stuck as the wait");
+    }
+
+    /// A reader held in `open_cmd_batch` for a pool is counted while it waits and not after, by every way out; a call that finds a pool free
+    /// never counts.
+    #[test]
+    fn k10_the_ring_held_bit_is_set_only_while_the_reader_waits_for_a_pool() {
+        let r = Rig::new();
+        let g = r.gfx();
+        for _ in 0..RING {
+            r.batch(g);
+            r.spine.at_flip(g).unwrap();
+        }
+        assert_eq!(r.spine.ring_held.load(Ordering::SeqCst), 0, "no pool was waited for");
+        let spine = r.spine.clone();
+        let t = std::thread::spawn(move || spine.open_cmd(g));
+        let began = Instant::now();
+        while r.spine.ring_held.load(Ordering::SeqCst) & (1 << g) == 0 {
+            assert!(began.elapsed() < Duration::from_secs(5), "the held reader was never counted");
+            std::thread::yield_now();
+        }
+        assert_eq!(t.join().unwrap(), Err(Stop(name::RING_FULL_TIMEOUT)));
+        assert_eq!(r.spine.ring_held.load(Ordering::SeqCst), 0);
+        // A pool comes free: the call goes through and the bit is clear.
+        r.log.done[g].store(RING as u64, Ordering::SeqCst);
+        r.spine.step(Instant::now());
+        r.spine.open_cmd(g).unwrap();
+        assert_eq!(r.spine.ring_held.load(Ordering::SeqCst), 0);
+    }
+
+    /// K11: every close that holds something is counted once, under its reason; a flush with nothing open counts nothing (must change nothing);
+    /// the last batch of a frame pool is counted beside its reason.
+    #[test]
+    fn k11_batch_closes_are_counted_by_reason() {
+        let r = Rig::new();
+        let g = r.gfx();
+        let n = |why: Close| r.spine.closes[g][why as usize].load(Ordering::Relaxed);
+        r.batch(g);
+        assert_eq!((n(Close::Release), n(Close::Flip), n(Close::Flush)), (1, 0, 0));
+        r.spine.flush(g).unwrap();
+        assert_eq!(n(Close::Flush), 0, "nothing was open: nothing is counted");
+        r.spine.open_cmd(g).unwrap();
+        r.spine.at_flip(g).unwrap();
+        assert_eq!(n(Close::Flip), 1);
+        r.spine.open_cmd(g).unwrap();
+        r.spine.flush(g).unwrap();
+        assert_eq!(n(Close::Flush), 1);
+        r.spine.open_cmd(g).unwrap();
+        r.spine.mark(g).unwrap();
+        assert_eq!(n(Close::Mark), 1);
+        r.spine.open_cmd(g).unwrap();
+        r.spine.end_submission(g, 1, true).unwrap();
+        assert_eq!(n(Close::Submission), 1);
+        r.spine.open_cmd(g).unwrap();
+        r.spine.before_block(g).unwrap();
+        assert_eq!(n(Close::Block), 1);
+        r.spine.open_cmd(g).unwrap();
+        r.spine.request_flush(g);
+        r.spine.poll_request(g).unwrap();
+        assert_eq!(n(Close::Request), 1);
+        assert_eq!(r.spine.q(g).stats.batches, 7, "one count per closed batch");
+        let total: u64 = (0..CLOSE_NAMES.len()).map(|i| r.spine.closes[g][i].load(Ordering::Relaxed)).sum();
+        assert_eq!(total, 7);
+        let row = r.spine.close_and_order_row();
+        for part in [" closes_q0_release=1", " closes_q0_flip=1", " closes_q0_flush=1", " closes_q0_mark=1", " closes_q0_submission=1", " closes_q0_block=1", " closes_q0_request=1", " order_gpu=0 order_parked=0 order_released=0"] {
+            assert!(row.contains(part), "{part}: {row}");
+        }
+        assert!(!row.contains("closes_q1"), "{row}");
+    }
+
+    /// K11: a closed batch that waits (`gpu_wait`) and the one a cross-queue order closes are counted as waits; the batch that fills its frame
+    /// pool is counted once beside its reason, and the ring row text is exactly what it was.
+    #[test]
+    fn k11_wait_closes_and_the_frame_cap_are_counted_and_the_ring_row_is_unchanged() {
+        let r = Rig::new();
+        let (g, c) = (r.gfx(), r.cs(CS));
+        assert_eq!(r.spine.ring_full_row(), " frames_begun=0 frames_capped=0", "the ring row has not changed");
+        r.batch(c);
+        r.spine.flush(c).unwrap();
+        r.spine.open_cmd(g).unwrap();
+        assert!(r.spine.gpu_wait(g, c, 1).unwrap(), "the open batch had work and closed first");
+        assert_eq!(r.spine.closes[g][Close::GpuWait as usize].load(Ordering::Relaxed), 1);
+        let cap_before = r.spine.closes_cap_last[g].load(Ordering::Relaxed);
+        assert_eq!(cap_before, 0);
+        // Fill the frame pool: the batch that is the cap'th of its pool is counted, the next one (a new pool) is not.
+        let r = Rig::new();
+        let g = r.gfx();
+        for _ in 0..FRAME_BATCH_CAP {
+            r.batch(g);
+        }
+        assert_eq!(r.spine.closes_cap_last[g].load(Ordering::Relaxed), 1);
+        r.batch(g);
+        assert_eq!(r.spine.closes_cap_last[g].load(Ordering::Relaxed), 1);
+        assert_eq!(r.spine.closes[g][Close::Release as usize].load(Ordering::Relaxed), u64::from(FRAME_BATCH_CAP) + 1);
+        assert!(r.spine.close_and_order_row().contains(" closes_q0_frame_cap_last=1"));
+    }
 }

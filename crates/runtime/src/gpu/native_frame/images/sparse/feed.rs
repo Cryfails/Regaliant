@@ -385,10 +385,26 @@ impl Feed {
         if !self.gate.moved(log) {
             return true;
         }
+        let planes = self.images.get(&(span.0, id)).map_or(std::slice::from_ref(&span), |img| img.planes.as_slice());
+        self.current_over(log, planes)
+    }
+
+    /// [`Feed::map_current_over`] for a dense image (route C, owner G391): the feed follows it by its base and hands its events to
+    /// `NativeImages::dense_apply`, and it has no sparse id. True when no change after the feed's last poll meets `span` (the image's whole guest span),
+    /// so the non-resident spans its layers were made to match (`Dense::spans`) still stand. With nothing unpolled: the gate's answer, two atomic
+    /// loads. False when the log no longer reaches back, or moved again while it was read.
+    pub(in crate::gpu::native_frame::images) fn dense_map_current_over(&self, log: &dyn MapLog, span: (u64, u64)) -> bool {
+        if !self.gate.moved(log) {
+            return true;
+        }
+        self.current_over(log, std::slice::from_ref(&span))
+    }
+
+    /// The read of the log both questions share: whether no change since the poll meets any of `planes`. The caller has seen the gate move.
+    fn current_over(&self, log: &dyn MapLog, planes: &[(u64, u64)]) -> bool {
         let seen = self.gate.seen.load(Ordering::Relaxed);
         let now = log.generation();
         let meets = |changes: &[(u64, u64)]| {
-            let planes = self.images.get(&(span.0, id)).map_or(std::slice::from_ref(&span), |img| img.planes.as_slice());
             planes.iter().any(|&(lo, hi)| {
                 let first = changes.partition_point(|c| c.1 <= lo);
                 changes.get(first).is_some_and(|c| c.0 < hi)
@@ -1448,6 +1464,49 @@ pub(crate) mod tests {
         // An id the feed does not follow is asked by the span given.
         assert!(feed.map_current_over(&log, SparseId(9), (BASE + 8 * SLOT, BASE + 9 * SLOT)));
         assert!(!feed.map_current_over(&log, SparseId(9), (BASE + 20 * SLOT, BASE + 21 * SLOT + 8)));
+    }
+
+    /// N22-KC (K7): a dense image (route C) has no sparse id, and its record (`Dense::spans`) is current over its span by the same rule: no change after
+    /// the feed's last poll meets the span. Must change nothing: a sparse image's question is the shared walk, so its answers stand beside it.
+    #[test]
+    fn n22kc_a_dense_record_is_current_over_its_span_unless_a_change_meets_it() {
+        let mut feed = Feed::new();
+        feed.register_dense(BASE, 0);
+        let log = Log::new(8);
+        let span = (BASE, BASE + 4 * SLOT);
+        assert!(feed.dense_map_current_over(&log, span), "nothing moved: the gate answers");
+        assert_eq!(log.since_calls.get(), 0, "and the log is not read");
+        // A change of other memory: the gate moved, the image's record did not. Edges and an empty range meet no byte.
+        log.change(BASE + 10 * SLOT, BASE + 11 * SLOT);
+        log.change(BASE - SLOT, BASE);
+        log.change(BASE + 4 * SLOT, BASE + 5 * SLOT);
+        log.change(BASE + SLOT, BASE + SLOT);
+        assert!(feed.gate().moved(&log));
+        assert!(feed.dense_map_current_over(&log, span));
+        // Asked again in the same stretch: one read of the log, shared with the sparse question.
+        assert!(feed.dense_map_current_over(&log, span));
+        assert_eq!(log.since_calls.get(), 1);
+        // One byte inside the span: not current.
+        log.change(BASE + 3 * SLOT + 8, BASE + 3 * SLOT + 9);
+        assert!(!feed.dense_map_current_over(&log, span));
+        // The ring that no longer reaches back is not a current record either.
+        let mut other = Feed::new();
+        other.register_dense(BASE, 0);
+        let small = Log::new(1);
+        for k in 0..3 {
+            small.change(BASE + (10 + k) * SLOT, BASE + (11 + k) * SLOT);
+        }
+        assert!(other.gate().moved(&small));
+        assert!(!other.dense_map_current_over(&small, span), "history lost");
+        // A feed that follows no image says current: nothing is looked at (the gate's own rule).
+        let empty = Feed::new();
+        log.change(BASE, BASE + 1);
+        assert!(empty.dense_map_current_over(&log, span));
+        // Must change nothing: the sparse question over the same kind of log still answers as before.
+        let (sparse, slog, _, _) = pool(7);
+        assert!(sparse.map_current_over(&slog, SparseId(1), (BASE, BASE + 4 * SLOT)));
+        slog.change(BASE + 3 * SLOT + 8, BASE + 3 * SLOT + 9);
+        assert!(!sparse.map_current_over(&slog, SparseId(1), (BASE, BASE + 4 * SLOT)));
     }
 
     #[test]

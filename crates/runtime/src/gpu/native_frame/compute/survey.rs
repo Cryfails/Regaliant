@@ -1571,7 +1571,8 @@ fn pointer_slot<const OBSERVE: bool>(
             }
             Err(_) => Ok(None),
         },
-        Ptr::Buffer(words, offset) => match guest.scalar_binding(words, user, code_base) {
+        // A V# whose declared span passes the guest space is bounded by the slot's own reach (offset + 8), as the walk's `ptr_with_use` does.
+        Ptr::Buffer(words, offset) => match guest.scalar_binding_reaching(words, user, code_base, u64::from(*offset) + 8) {
             Ok(range) => guest.pointer_slot(range, *offset).map(Some).map_err(|why| why.verdict),
             Err(_) => Ok(None),
         },

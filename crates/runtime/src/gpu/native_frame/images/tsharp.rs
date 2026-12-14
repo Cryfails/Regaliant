@@ -596,6 +596,15 @@ use crate::gpu::native_frame::resource as history;
 use history::AliasInvalidation as _;
 use metaclear::{ClearBacking, ClearProducer, OrderedClearFill};
 
+/// The strict refusal of a fast-cleared plane whose producer is not proven (`NativeImages::clear_plane_unproven`).
+const CLEAR_PLANE_PRODUCER_UNPROVEN: &str = "resource_clear_plane_producer_unproven";
+/// G487 carry (unit N22-KD): the name a live call gives where strict gives `CLEAR_PLANE_PRODUCER_UNPROVEN`. It is the owed-read note of the command
+/// (`stand_in:` and this name, drained by the consumer's `take_stand_ins`) and the one count of the status row. As an error it only tells
+/// `bind_ordered_texture_lifetime` that the receipt route ended and the ordinary bind goes on; it is never given to the game's command.
+pub(super) const CLEAR_PLANE_PRODUCER_CARRIED: &str = "resource_clear_plane_producer_carried";
+/// G487 carry: the clear-plane producer proofs a live call went past since boot. For the status row.
+pub static CLEAR_PLANE_PRODUCER_CARRIED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct ClearCapture {
     fill: issue::seam::RecordedFill,
     operation: history::Operation,
@@ -662,6 +671,11 @@ pub(crate) fn bind_ordered_texture_lifetime(
                 receipt_ended = true;
                 return Ok(());
             }
+            // G487 carry: a plane whose producer is not proven (host bytes, unknown or pending contents) ends the receipt route the same way; counted by `clear_plane_unproven`.
+            Err(carried) if carried == CLEAR_PLANE_PRODUCER_CARRIED => {
+                receipt_ended = true;
+                return Ok(());
+            }
             other => other?,
         };
         let mut cuts = Vec::new();
@@ -690,7 +704,16 @@ pub(crate) fn bind_ordered_texture_lifetime(
         }
         let proof = ordered.take().ok_or("resource_clear_lifetime_mismatch")?
             .finish(images.image_content_history())?;
-        staged = Some(images.stage_texture_clear(&spec, request, &proof, &capture.cuts)?);
+        match images.stage_texture_clear(&spec, request, &proof, &capture.cuts) {
+            Ok(done) => staged = Some(done),
+            // G487 carry: no image version holds the plane (`plan_texture_clear`): the receipt route ends, the ordinary bind takes the plane as the memory holds it.
+            // Nothing was recorded (`stage_texture_clear` buried its entry).
+            Err(carried) if carried == CLEAR_PLANE_PRODUCER_CARRIED => {
+                receipt_ended = true;
+                return Ok(());
+            }
+            Err(why) => return Err(why),
+        }
         clear = Some(proof);
         Ok(())
     })?;
@@ -799,7 +822,24 @@ impl NativeImages<NoDiag> {
                 return history::LifetimeClear::from_ordered(id, requested, request, decision, clear);
             }
         }
-        Err("resource_clear_plane_producer_unproven")
+        Err(self.clear_plane_unproven(request.plane))
+    }
+
+    /// The answer of a missing proof of a fast-cleared plane's producer (the four sites: no image version over the plane in `plan_texture_clear`, a host
+    /// producer and a producer with unknown or pending contents in `capture_clear`, a blocker in `check_clear_plane`). Strict: the refusal
+    /// `resource_clear_plane_producer_unproven`, nothing counted. G487 carry (`carrying()`, live): `resource_clear_plane_producer_carried`, noted as an owed
+    /// read of the command with the plane's first byte, counted (`CLEAR_PLANE_PRODUCER_CARRIED_COUNT`) and printed for the first 16. The caller goes on with
+    /// the plane as the game's memory holds it. Cost: strict nothing past a compare; carry one push, one add.
+    fn clear_plane_unproven(&self, plane: GuestRange) -> &'static str {
+        if !self.carrying() {
+            return CLEAR_PLANE_PRODUCER_UNPROVEN;
+        }
+        self.owe_read(CLEAR_PLANE_PRODUCER_CARRIED, plane.base);
+        let n = CLEAR_PLANE_PRODUCER_CARRIED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 16 {
+            crate::info!("NFRAME LIVE {} plane={:#x} len={:#x}", CLEAR_PLANE_PRODUCER_CARRIED, plane.base, plane.len);
+        }
+        CLEAR_PLANE_PRODUCER_CARRIED
     }
 
     fn clear_fill_matches(&self, request: TextureClearRequest, fill: issue::seam::RecordedFill) -> Result<bool, &'static str> {
@@ -837,10 +877,10 @@ impl NativeImages<NoDiag> {
         let plane_snapshots = Self::clear_snapshots(request.plane, plane, |run, accept| {
             versions.visit_backed(run, &mut |version| {
                 let history::Producer::Gpu { write, .. } = &version.producer else {
-                    return Err("resource_clear_plane_producer_unproven");
+                    return Err(self.clear_plane_unproven(request.plane));
                 };
                 if matches!(version.content, history::Content::Unknown(_) | history::Content::Pending { .. }) {
-                    return Err("resource_clear_plane_producer_unproven");
+                    return Err(self.clear_plane_unproven(request.plane));
                 }
                 let writer = write.declaration().op;
                 if !writers.contains(&writer) {
@@ -856,8 +896,18 @@ impl NativeImages<NoDiag> {
     fn check_clear_plane(
         &self, plane: GuestRange, runs: &[history::Backing], access: history::Access,
     ) -> Result<(), &'static str> {
+        // G487 carry: a blocker over the plane is counted once and the check goes on (the clear overwrites the whole plane; the blocker only says a writer of the
+        // old bytes did not run). Strict keeps the refusal.
+        let mut carried = false;
         self.image_content_history().inspect(clear_region(plane), runs, access, &mut |_, evidence| match evidence {
-            history::Evidence::Blocked(_) => Err("resource_clear_plane_producer_unproven"),
+            history::Evidence::Blocked(_) if carried => Ok(()),
+            history::Evidence::Blocked(_) => match self.clear_plane_unproven(plane) {
+                CLEAR_PLANE_PRODUCER_CARRIED => {
+                    carried = true;
+                    Ok(())
+                }
+                strict => Err(strict),
+            },
             // This lookup checks blockers only. Every prior producer and
             // its own CPU cursor was checked independently of the load.
             _ => Ok(()),
@@ -1258,6 +1308,196 @@ mod ordered_lifetime_tests {
             }
         }
     }
+
+    // ---- N22-KD (G487 carry at the clear-plane producer proof). The fixture is the typed case of `w6_recorded_layout_clear_transaction`: a 1280x720 DCC
+    // texture whose plane two narrow images wrote, one recorded metadata fill. Written, not run (G484).
+
+    /// What wrote the plane before the clear.
+    enum PlaneBy {
+        /// Two colour writes through registered images, content native: every proof holds.
+        Image,
+        /// The left piece of the plane has the given contents (unknown or pending) and the right is native.
+        Contents(Content),
+        /// The left piece of the plane is host bytes (a CPU write), the right is native.
+        Host,
+        /// Two GPU writes through a buffer (no image version holds the plane), content native.
+        Buffer,
+        /// No version over the plane at all.
+        Nothing,
+    }
+
+    struct ClearFx {
+        images: NativeImages,
+        request: TextureClearRequest,
+        fill: RecordedFill,
+        access: Access,
+        plane_runs: [Backing; 2],
+        meta_runs: [Backing; 1],
+        spec: TextureSpec,
+        base: u64,
+        metadata: GuestRange,
+    }
+
+    fn clear_fx(plane: PlaneBy, carry: bool) -> ClearFx {
+        let (base, metadata, w, h) = (0x10cf700000_u64, GuestRange { base: 0x10ea7e6000, len: 0x9000 }, 1280_u32, 720_u32);
+        let mb = metadata.base >> 8;
+        let width = w - 1;
+        let words = [
+            (base >> 8) as u32, (71 << 20) | ((width & 3) << 30), (width >> 2) | ((h - 1) << 14),
+            4 | (5 << 3) | (6 << 6) | (7 << 9) | (27 << 20) | (9 << 28), 0, 0,
+            DCC_ENABLE | DCC_PIPE_ALIGNED | DCC_ALPHA_ON_MSB | (((mb as u32) & 0xff) << 24), (mb >> 8) as u32,
+        ];
+        let spec = texture_spec(&words).unwrap();
+        let request = texture_clear_request(&spec).unwrap();
+        assert_eq!(request.metadata_bytes, metadata);
+        let narrow = texture_spec(&[words[0], (words[1] & !(0x1ff << 20)) | (56 << 20), words[2], words[3], 0, 0, 0, 0]).unwrap();
+        let op = |seq, packet, ordinal| Operation {
+            at: At { queue: crate::gpu::GFX, submit: 1, seq, packet },
+            batch: Batch { timeline: history::Timeline::Queue(0), value: 1 },
+            recording: 1, ordinal,
+        };
+        let (left_writer, right_writer, fill_writer, clear_op) = (op(1, 0x59a00, 0), op(1, 0x59a00, 1), op(2, 0x62848, 0), op(3, 0x635f8, 0));
+        let mut images = NativeImages::new();
+        images.stand.carry = carry;
+        let (old, left) = register(&mut images, base, &narrow, 1, &[]);
+        let (_, right) = register(&mut images, base + left.bytes.len, &narrow, 2, &[]);
+        let right_overlap = GuestRange { base: right.bytes.base, len: request.plane.len - left.bytes.len };
+        images.surf_insert(base, old);
+        let through_buffer = |region: Region, raw| Region {
+            resource: Resource::Buffer(BufRef { buffer: vk::Buffer::from_raw(raw), offset: 0, len: region.bytes.len }), ..region
+        };
+        match plane {
+            PlaneBy::Image => {
+                seed(&mut images, left_writer, Use::Color, left, Content::Native);
+                seed(&mut images, right_writer, Use::Color, right, Content::Native);
+            }
+            PlaneBy::Contents(content) => {
+                seed(&mut images, left_writer, Use::Color, left, content);
+                seed(&mut images, right_writer, Use::Color, right, Content::Native);
+            }
+            PlaneBy::Host => {
+                images.resource_history().host_write(clear_region(left.bytes), backing(left.bytes), 7, &[]).unwrap();
+                seed(&mut images, right_writer, Use::Color, right, Content::Native);
+            }
+            PlaneBy::Buffer => {
+                seed(&mut images, left_writer, Use::Write, through_buffer(left, 5), Content::Native);
+                seed(&mut images, right_writer, Use::Write, through_buffer(Region { bytes: right_overlap, ..right }, 6), Content::Native);
+            }
+            PlaneBy::Nothing => {}
+        }
+        let buffer = BufRef { buffer: vk::Buffer::from_raw(3), offset: 0, len: metadata.len };
+        let fill = RecordedFill { at: fill_writer.at, range: metadata, word: 0,
+            point: FillPoint { start: FillStart { before: 1, memory: 1, map: 1, events: 1 },
+                slot: 0, batch: fill_writer.batch.value, version: 1, buffer } };
+        let metadata_region = Region { resource: Resource::Metadata(buffer), ..clear_region(metadata) };
+        seed(&mut images, fill_writer, Use::Write, metadata_region, Content::Clear(ClearValue::Fill(fill.word)));
+        ClearFx {
+            images, request, fill, access: Access::Gpu { op: clear_op, usage: Use::TransferDst },
+            plane_runs: [backing(left.bytes), backing(right_overlap)], meta_runs: [backing(metadata)], spec, base, metadata,
+        }
+    }
+
+    fn carried_notes(images: &NativeImages) -> Vec<(&'static str, u64)> {
+        images.stand.owed.borrow().iter().copied().filter(|&(what, _)| what == CLEAR_PLANE_PRODUCER_CARRIED).collect()
+    }
+
+    /// Run `capture_clear` over the fixture strict and again under carry: strict refuses `resource_clear_plane_producer_unproven` and notes nothing; carry
+    /// gives the carried name once, noted as an owed read at the plane's first byte.
+    fn capture_strict_then_carry(plane: impl Fn() -> PlaneBy) {
+        let strict = clear_fx(plane(), false);
+        assert_eq!(strict.images.capture_clear(strict.request, strict.fill, strict.access, &strict.plane_runs, &strict.meta_runs).err(),
+            Some("resource_clear_plane_producer_unproven"));
+        assert!(carried_notes(&strict.images).is_empty(), "strict notes nothing");
+        let live = clear_fx(plane(), true);
+        assert_eq!(live.images.capture_clear(live.request, live.fill, live.access, &live.plane_runs, &live.meta_runs).err(),
+            Some("resource_clear_plane_producer_carried"));
+        assert_eq!(carried_notes(&live.images), [(CLEAR_PLANE_PRODUCER_CARRIED, live.request.plane.base)]);
+    }
+
+    /// Site `capture_clear`, a host producer over the plane (a CPU write): strict refuses; carry counts and ends the receipt route (the ordinary bind goes on).
+    #[test]
+    fn n22kd_clear_plane_host_producer_strict_refuses_carry_counts() {
+        capture_strict_then_carry(|| PlaneBy::Host);
+    }
+
+    /// Site `capture_clear`, a producer whose contents are unknown or pending: strict refuses; carry counts and ends the receipt route.
+    #[test]
+    fn n22kd_clear_plane_unknown_or_pending_contents_strict_refuses_carry_counts() {
+        capture_strict_then_carry(|| PlaneBy::Contents(Content::Unknown("fixture_unknown")));
+        capture_strict_then_carry(|| PlaneBy::Contents(Content::Pending {
+            source: history::VersionId(1),
+            resolve: Operation {
+                at: At { queue: crate::gpu::GFX, submit: 1, seq: 1, packet: 0x59a00 },
+                batch: Batch { timeline: history::Timeline::Queue(0), value: 1 }, recording: 1, ordinal: 0,
+            },
+        }));
+    }
+
+    /// Site `plan_texture_clear`: the writers of the plane are GPU writes through a buffer, so no image version holds it. Strict refuses; carry gives the
+    /// carried name (which `bind_ordered_texture_lifetime` turns into the end of the receipt route) and notes it once.
+    #[test]
+    fn n22kd_clear_plane_no_image_version_strict_refuses_carry_counts() {
+        for carry in [false, true] {
+            let mut fx = clear_fx(PlaneBy::Buffer, carry);
+            let captured = fx.images.capture_clear(fx.request, fx.fill, fx.access, &fx.plane_runs, &fx.meta_runs).ok().expect("buffer writers prove the plane");
+            let order = Order { late: None };
+            let clear = captured.prove(fx.request, fx.access, &Cpu(None), &order).unwrap().finish(fx.images.image_content_history()).unwrap();
+            let (_, destination) = register(&mut fx.images, fx.base, &fx.spec, 4, &[fx.metadata]);
+            let planned = fx.images.plan_texture_clear(destination, fx.request, &clear, &captured.cuts);
+            if carry {
+                assert_eq!(planned.err(), Some("resource_clear_plane_producer_carried"));
+                assert_eq!(carried_notes(&fx.images), [(CLEAR_PLANE_PRODUCER_CARRIED, fx.request.plane.base)]);
+            } else {
+                assert_eq!(planned.err(), Some("resource_clear_plane_producer_unproven"));
+                assert!(carried_notes(&fx.images).is_empty(), "strict notes nothing");
+            }
+        }
+    }
+
+    /// Site `check_clear_plane`: a blocker over the plane. Strict refuses; carry passes the check and notes the carry once however many blocked pieces there are.
+    #[test]
+    fn n22kd_clear_plane_blocker_strict_refuses_carry_counts_once() {
+        for carry in [false, true] {
+            let mut fx = clear_fx(PlaneBy::Nothing, carry);
+            let skipped = Operation {
+                at: At { queue: crate::gpu::GFX, submit: 1, seq: 1, packet: 0x59a00 },
+                batch: Batch { timeline: history::Timeline::Queue(0), value: 1 }, recording: 1, ordinal: 0,
+            };
+            for run in fx.plane_runs {
+                let region = Region { resource: Resource::Host, ..clear_region(super::super::alias::run_bytes(run)) };
+                fx.images.resource_history().block(history::Blocker::Skipped {
+                    at: skipped.at, region, backing: Some(run), why: "fixture_skipped",
+                }).unwrap();
+            }
+            let checked = fx.images.check_clear_plane(fx.request.plane, &fx.plane_runs, fx.access);
+            if carry {
+                assert_eq!(checked, Ok(()));
+                assert_eq!(carried_notes(&fx.images), [(CLEAR_PLANE_PRODUCER_CARRIED, fx.request.plane.base)]);
+            } else {
+                assert_eq!(checked, Err("resource_clear_plane_producer_unproven"));
+                assert!(carried_notes(&fx.images).is_empty(), "strict notes nothing");
+            }
+        }
+    }
+
+    /// Must change nothing: a plane every proof holds for is captured the same under carry and strict, nothing is noted, and the check over it passes.
+    #[test]
+    fn n22kd_clear_plane_proven_producer_carry_changes_nothing() {
+        for carry in [false, true] {
+            let fx = clear_fx(PlaneBy::Image, carry);
+            let captured = fx.images.capture_clear(fx.request, fx.fill, fx.access, &fx.plane_runs, &fx.meta_runs).ok().expect("a proven plane captures");
+            assert_eq!(fx.images.check_clear_plane(fx.request.plane, &fx.plane_runs, fx.access), Ok(()));
+            assert!(carried_notes(&fx.images).is_empty(), "carry {carry}: a proven plane notes nothing");
+            assert!(fx.images.stand.owed.borrow().is_empty(), "carry {carry}: nothing owed");
+            drop(captured);
+        }
+    }
+
+    /// The status row carries the count.
+    #[test]
+    fn n22kd_clear_plane_producer_carried_is_in_the_status_row() {
+        assert!(dcc_carry_row().contains(" clear_plane_producer_carried="));
+    }
 }
 
 fn dcc_tail(layout: &NativeLayout) -> (u32, u32) {
@@ -1610,14 +1850,15 @@ pub fn view_min_lod(t: &Tsharp, view_levels: u32, write: bool, supported: bool, 
 
 /// The `NFRAME LIVE` status row's carry counts of the DCC key routes (G487, unit DK): the metadata the game wrote taken again from memory when an
 /// image was made (`dcckeys::DCC_KEYS_RETAKEN`), the stale fills a bind went past (`dcckeys::DCC_STALE_PASSED`) and the parked tails dropped to be
-/// made again from memory (`fresh::PARKED_TAIL_RETAKEN`). Three relaxed loads per status print, nothing per draw or dispatch. Leading space, as the
-/// row's other parts have.
+/// made again from memory (`fresh::PARKED_TAIL_RETAKEN`), and the clear-plane producer proofs a bind went past (`CLEAR_PLANE_PRODUCER_CARRIED_COUNT`). Four relaxed
+/// loads per status print, nothing per draw or dispatch. Leading space, as the row's other parts have.
 pub fn dcc_carry_row() -> String {
     use std::sync::atomic::Ordering::Relaxed;
-    format!(" dcc_keys_retaken={} dcc_stale_passed={} parked_tail_retaken={}",
+    format!(" dcc_keys_retaken={} dcc_stale_passed={} parked_tail_retaken={} clear_plane_producer_carried={}",
         super::refill::dcckeys::DCC_KEYS_RETAKEN.load(Relaxed),
         super::refill::dcckeys::DCC_STALE_PASSED.load(Relaxed),
-        super::fresh::PARKED_TAIL_RETAKEN.load(Relaxed))
+        super::fresh::PARKED_TAIL_RETAKEN.load(Relaxed),
+        CLEAR_PLANE_PRODUCER_CARRIED_COUNT.load(Relaxed))
 }
 
 /// The minimum LOD a SAMPLER carries for the T# `raw` that a sampled view of it reads, in 1/256 of a LOD in the view's space (0.0 = BASE_LEVEL, as Vulkan's

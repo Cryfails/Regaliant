@@ -491,8 +491,11 @@ pub fn row() -> String {
 /// Format words refused `display_transfer:<field>`: (word, flips refused), the first `REFUSED_WORDS_MAX` distinct ones.
 static REFUSED_WORDS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
-/// The reader's flip whose display surface was written but not proven (`ImageStore::display_source` refused it by name): counted under
-/// `present_display_unproven`, so every flip without a ticket is in one of the row's counters. One relaxed add, on the refusal path only.
+/// A flip whose display surface has no proof of its contents, counted under `present_display_unproven`, once per flip: the store accepted
+/// it under G487 carry (a colour load hole, or the image held where no command that ran wrote), the strict store refused it by name, or
+/// the N8 pick of a display with no engine image was unproven. A missing proof in the ordered display read (`DisplayRead::pin`) does not
+/// count it again: the flip still records its copy from the engine's own image, and the hole is noted by name. A flip whose copy cannot
+/// be recorded (no command buffer, a recording that is not the copy's own) has no ticket and is in its hole's name. One relaxed add.
 pub fn note_display_unproven() {
     UNPROVEN.fetch_add(1, Ordering::Relaxed);
 }
@@ -1373,6 +1376,31 @@ pub(in crate::gpu::native_frame) mod tests {
         assert_eq!(p.prepare(Some(surface(vk::Format::R32_SFLOAT, 64, 32)), &info(64, 32, SDR), &mut rec, &leaf()), Err("display_transfer:image_format"));
         assert!(p.prepare(Some(surface(vk::Format::A2B10G10R10_UNORM_PACK32, 64, 32)), &info(64, 32, SDR), &mut rec, &leaf()).is_ok());
         assert_eq!(token(name::PRESENT_DISPLAY_UNPROVEN), before + 1);
+    }
+
+    #[test]
+    fn a_flip_with_a_missing_proof_is_copied_from_the_engine_image_and_counted_unproven_once() {
+        // G487 (L1): the flip's source was accepted unproven (counted once, by `display_source`), the ordered read then found a proof missing:
+        // the live flip falls through to this plain copy. One ticket, the copy recorded after the TransferSrc barrier, no second count.
+        let _test = DISPLAY_REFUSAL_TEST.lock();
+        let token = |key: &str| row().split(' ').find_map(|t| t.strip_prefix(key)?.strip_prefix('=')?.parse::<u64>().ok()).unwrap();
+        let (ticketed, unproven) = (token("present_ticketed"), token(name::PRESENT_DISPLAY_UNPROVEN));
+        let log = Arc::new(Log::default());
+        let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        let good = surface(vk::Format::A2B10G10R10_UNORM_PACK32, 64, 32);
+        // A flip with no command buffer cannot record any copy: it is refused by name and nothing is recorded.
+        assert_eq!(p.prepare(Some(good), &info(64, 32, SDR), &mut Rec(log.clone(), true), &leaf()), Err(name::PRESENT_NO_COMMAND_BUFFER));
+        assert!(log.0.lock().iter().all(|line| !line.starts_with("copy ")), "no copy without a command buffer");
+        log.0.lock().clear();
+        let mut rec = Rec(log.clone(), false);
+        let ticket = p.prepare(Some(good), &info(64, 32, SDR), &mut rec, &leaf()).expect("a missing proof does not drop the flip");
+        assert!(!ticket.is_from_memory() && !ticket.is_unwritten());
+        let lines = log.0.lock().clone();
+        let barrier = lines.iter().position(|l| l == "use 5 TransferSrc").expect("the engine image goes to the transfer layout");
+        let copy = lines.iter().position(|l| l.starts_with("copy cb77 5->")).expect("one copy from the engine's own image");
+        assert!(barrier < copy, "{lines:?}");
+        assert_eq!(token("present_ticketed"), ticketed + 1);
+        assert_eq!(token(name::PRESENT_DISPLAY_UNPROVEN), unproven, "the copy does not count the flip unproven again");
     }
 
     #[test]

@@ -16,27 +16,38 @@
 //! bucket closes once the flip is over and all its batches have been read. A batch read after its bucket was reused for a later flip is
 //! counted as `late` and put in no flip, and the flip it belonged to is counted `incomplete` and not recorded.
 //!
+//! Slow batches. A batch whose span reaches `SLOW_NS` (10 ms) is counted per queue, and the program of its first dispatch (`note_program`, called
+//! by the live engine's dispatch recorder with the program's hash) is named in one log line the first time any batch with that program is
+//! slow, so the program that holds a queue for most of a flip is named once, not a line per batch. A slow batch with no dispatch named is
+//! named once per queue as `program=unknown`. Cost: one atomic compare-exchange per dispatch (only its first in a batch writes), one compare
+//! per batch read.
+//!
 //! What is not timed, and counted (never a wait, never a stop):
 //!  * a queue whose family has `timestampValidBits` 0 is never stamped and is named in the row (`gpu_time_no_timestamp_bits_q<n>`);
 //!  * a batch begun while the queue's `PER_QUEUE` entries are all unread (`not_timed`);
 //!  * a batch begun and never ended, or one whose results were not available once done (`unpaired`).
 //!
 //! Cost. Per batch: one vkCmdResetQueryPool, two vkCmdWriteTimestamp2 (a few ns of GPU time each) and one short leaf lock each; per flip, one
-//! vkGetQueryPoolResults per queue with done entries (about 1 us of CPU each; about 15 batches a flip on the title). The pool holds
+//! vkGetQueryPoolResults per queue with done entries (about 1 us of CPU each; about 130 batches a flip on the title's graphics queue). The pool holds
 //! `PER_QUEUE` batches per queue (two queries each).
 
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::submit::{MAX_QUEUES, Spine};
 use ash::vk;
 use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::sync::OnceLock;
-#[cfg(test)]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Batches per queue that may be waiting to be read (two queries each).
-pub const PER_QUEUE: u64 = 64;
+/// Batches per queue that may be waiting to be read (two queries each). A flip of the title's graphics queue closes about 130 batches and the
+/// reader reads them once a flip, so the ring holds several flips' worth (it was 64: half the graphics batches of a flip went untimed,
+/// `gpu_batches_not_timed`). Twice `FRAME_BATCH_CAP` (256 batches), so a frame that reaches the cap is still all timed. The pool made for it holds
+/// `MAX_QUEUES * PER_QUEUE * 2` queries (8192).
+pub const PER_QUEUE: u64 = 512;
 /// Flips whose batches are kept apart.
 const BUCKETS: usize = 8;
+/// A batch whose span is at least this many nanoseconds is slow (10 ms).
+pub const SLOW_NS: u64 = 10_000_000;
 
 /// One timed batch: the timeline value it will complete at, the flip it began in, and whether its end stamp was written.
 #[derive(Clone, Copy, Default)]
@@ -44,6 +55,8 @@ struct Entry {
     value: u64,
     flip: u64,
     ended: bool,
+    /// The hash of the program of the batch's first dispatch (0: no dispatch was named in it).
+    program: u64,
 }
 
 #[derive(Default)]
@@ -79,10 +92,26 @@ pub struct FlipGpu {
 pub struct Totals {
     pub ns: [u64; MAX_QUEUES],
     pub batches: [u64; MAX_QUEUES],
+    /// Batches of at least `SLOW_NS` and their summed span, per queue.
+    pub slow_batches: [u64; MAX_QUEUES],
+    pub slow_ns: [u64; MAX_QUEUES],
+    /// Slow batches that named a program for the first time (one log line each).
+    pub slow_named: u64,
     pub not_timed: u64,
     pub unpaired: u64,
     pub late: u64,
     pub incomplete: u64,
+}
+
+/// A slow batch whose program has not been named yet: what the log line says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlowBatch {
+    pub slot: usize,
+    /// None: no dispatch was named in the batch.
+    pub program: Option<u64>,
+    pub ns: u64,
+    pub value: u64,
+    pub flip: u64,
 }
 
 /// The bookkeeping, apart from the device (the tests drive it with fakes).
@@ -94,6 +123,11 @@ pub struct Timer {
     period: f64,
     buckets: [Bucket; BUCKETS],
     ready: Vec<FlipGpu>,
+    /// Programs already named as slow, and the queues named as slow with no program.
+    named: HashSet<u64>,
+    named_unknown: [bool; MAX_QUEUES],
+    /// Slow batches to name, not yet taken (`take_slow`).
+    slow: Vec<SlowBatch>,
     pub totals: Totals,
 }
 
@@ -104,7 +138,7 @@ fn first_query(slot: usize, i: u64) -> u32 {
 
 impl Timer {
     pub fn new(masks: [Option<u64>; MAX_QUEUES], period: f64) -> Timer {
-        Timer { rings: (0..MAX_QUEUES).map(|_| Ring { entries: vec![Entry::default(); PER_QUEUE as usize], ..Ring::default() }).collect(), masks, period, buckets: [Bucket::default(); BUCKETS], ready: Vec::new(), totals: Totals::default() }
+        Timer { rings: (0..MAX_QUEUES).map(|_| Ring { entries: vec![Entry::default(); PER_QUEUE as usize], ..Ring::default() }).collect(), masks, period, buckets: [Bucket::default(); BUCKETS], ready: Vec::new(), named: HashSet::new(), named_unknown: [false; MAX_QUEUES], slow: Vec::new(), totals: Totals::default() }
     }
 
     /// A batch of `slot` begins in flip `flip`, completing at timeline value `value`: the first query to reset and write, or None (not timed).
@@ -118,11 +152,19 @@ impl Timer {
             return None;
         }
         let i = r.next;
-        r.entries[(i % PER_QUEUE) as usize] = Entry { value, flip, ended: false };
+        r.entries[(i % PER_QUEUE) as usize] = Entry { value, flip, ended: false, program: 0 };
         r.next += 1;
         r.open = Some(i);
         self.bucket_for(flip).pending += 1;
         Some(first_query(slot, i))
+    }
+
+    /// The open batch of `slot` ran a dispatch of `program` first (0: none was named): it is kept with the batch's entry. Nothing when no batch is open.
+    pub fn set_program(&mut self, slot: usize, program: u64) {
+        let r = &mut self.rings[slot];
+        if let Some(i) = r.open {
+            r.entries[(i % PER_QUEUE) as usize].program = program;
+        }
     }
 
     /// The open batch of `slot` ends: the query to write its end stamp in, or None (none was begun).
@@ -204,6 +246,9 @@ impl Timer {
         if r.open == Some(i) {
             r.open = None;
         }
+        if let Some(ns) = span {
+            self.note_slow(slot, &e, ns);
+        }
         let b = &mut self.buckets[(e.flip % BUCKETS as u64) as usize];
         let ours = b.used && b.flip == e.flip;
         match span {
@@ -229,6 +274,30 @@ impl Timer {
         }
     }
 
+    /// A batch of `slot` read with span `ns`: at least `SLOW_NS` counts it, and the first slow batch of a program (or of a queue, with no
+    /// program named) is kept to be named (`take_slow`). Once per program, not once per batch.
+    fn note_slow(&mut self, slot: usize, e: &Entry, ns: u64) {
+        if ns < SLOW_NS {
+            return;
+        }
+        self.totals.slow_batches[slot] += 1;
+        self.totals.slow_ns[slot] += ns;
+        let first = if e.program != 0 {
+            self.named.insert(e.program)
+        } else {
+            !std::mem::replace(&mut self.named_unknown[slot], true)
+        };
+        if first {
+            self.totals.slow_named += 1;
+            self.slow.push(SlowBatch { slot, program: (e.program != 0).then_some(e.program), ns, value: e.value, flip: e.flip });
+        }
+    }
+
+    /// The slow batches whose program was not named yet, each once.
+    pub fn take_slow(&mut self, out: &mut Vec<SlowBatch>) {
+        out.append(&mut self.slow);
+    }
+
     /// The flips that are over (their number is below `flip_now`) and whose batches were all read, each once.
     pub fn take_flips(&mut self, flip_now: u64, out: &mut Vec<FlipGpu>) {
         for b in &mut self.buckets {
@@ -252,6 +321,18 @@ struct GpuTime {
 }
 
 static GPU: OnceLock<Option<GpuTime>> = OnceLock::new();
+
+/// Per queue: the program of the first dispatch recorded in the batch being recorded (0: none yet). Set by `note_program`, taken when the batch's
+/// end stamp is written (`stamp`). Atomics, so a dispatch costs no lock.
+static OPEN_PROGRAM: [AtomicU64; MAX_QUEUES] = [const { AtomicU64::new(0) }; MAX_QUEUES];
+
+/// The live engine's dispatch recorder names the program of a dispatch it records on queue `slot` (the program hash the shader store keys it by).
+/// The first one in a batch is kept for the batch (a slow batch is named by it); later ones do nothing. A program hash of 0 is never kept.
+pub fn note_program(slot: usize, program: u64) {
+    if slot < MAX_QUEUES && program != 0 {
+        let _ = OPEN_PROGRAM[slot].compare_exchange(0, program, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
 
 /// Why there is no timing (the row names it); None when it works.
 static WHY_NOT: Mutex<Option<String>> = Mutex::new(None);
@@ -302,15 +383,20 @@ pub fn stamp(slot: usize, cb: vk::CommandBuffer, end: bool, value: u64) {
     let dev = &crate::gpu::vk::ctx().device;
     let mut t = g.timer.lock();
     if end {
+        t.set_program(slot, OPEN_PROGRAM[slot].swap(0, Ordering::Relaxed));
         if let Some(q) = t.end(slot) {
             drop(t);
             unsafe { dev.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, g.pool, q) };
         }
-    } else if let Some(q) = t.begin(slot, value, super::flipstats::flip_no()) {
-        drop(t);
-        unsafe {
-            dev.cmd_reset_query_pool(cb, g.pool, q, 2);
-            dev.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, g.pool, q);
+    } else {
+        // (A new batch: no dispatch of it is named yet.)
+        OPEN_PROGRAM[slot].store(0, Ordering::Relaxed);
+        if let Some(q) = t.begin(slot, value, super::flipstats::flip_no()) {
+            drop(t);
+            unsafe {
+                dev.cmd_reset_query_pool(cb, g.pool, q, 2);
+                dev.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, g.pool, q);
+            }
         }
     }
 }
@@ -332,14 +418,29 @@ fn drain_with(done: &dyn Fn(usize) -> u64, out: &mut Vec<FlipGpu>) {
         got.is_ok() || got == Err(vk::Result::NOT_READY)
     });
     t.take_flips(super::flipstats::flip_no(), out);
+    let mut slow = Vec::new();
+    t.take_slow(&mut slow);
+    drop(t);
+    for b in slow {
+        crate::info!("{}", slow_line(&b));
+    }
+}
+
+/// The one log line that names a slow batch's program.
+pub fn slow_line(b: &SlowBatch) -> String {
+    let program = b.program.map_or_else(|| "unknown".to_string(), |p| format!("{p:016x}"));
+    format!("NFRAME GPU_SLOW_BATCH queue={} program={program} ms={:.1} value={} flip={} threshold_ms={}", b.slot, b.ns as f64 / 1e6, b.value, b.flip, SLOW_NS / 1_000_000)
 }
 
 /// The row part: whether it times, the batches and ms timed per queue, and what was not timed or put in no flip.
 pub fn row() -> String {
+    // The command pool ring's counters (time blocked for a pool, by the queue it waited on; frames begun), the batch closes by reason and the
+    // cross-queue orders ride the same row.
+    let ring = super::submit::ring_full_row().unwrap_or_default() + &super::submit::close_and_order_row().unwrap_or_default();
     let Some(g) = GPU.get().and_then(Option::as_ref) else {
         return match WHY_NOT.lock().as_deref() {
-            Some(w) => format!("gpu_time=off_{w}"),
-            None => "gpu_time=not_started".into(),
+            Some(w) => format!("gpu_time=off_{w}{ring}"),
+            None => format!("gpu_time=not_started{ring}"),
         };
     };
     let t = g.timer.lock();
@@ -348,7 +449,12 @@ pub fn row() -> String {
         if t.totals.batches[q] != 0 {
             s.push_str(&format!(" gpu_batches_q{q}={} gpu_ms_q{q}={:.1}", t.totals.batches[q], t.totals.ns[q] as f64 / 1e6));
         }
+        if t.totals.slow_batches[q] != 0 {
+            s.push_str(&format!(" gpu_slow_batches_q{q}={} gpu_slow_ms_q{q}={:.1}", t.totals.slow_batches[q], t.totals.slow_ns[q] as f64 / 1e6));
+        }
     }
+    s.push_str(&format!(" gpu_slow_programs_named={}", t.totals.slow_named));
+    s.push_str(&ring);
     for q in NO_BITS.lock().iter() {
         s.push_str(&format!(" gpu_time_no_timestamp_bits_q{q}=1"));
     }
@@ -421,6 +527,44 @@ mod tests {
         let out = drain(&mut t, &f, 5, 1);
         assert_eq!(out, vec![FlipGpu { flip: 0, ns: [16, 0, 0, 0, 0, 0, 0, 0], batches: [1, 0, 0, 0, 0, 0, 0, 0] }]);
         assert_eq!(t.totals.batches[0], 1);
+    }
+
+    /// K11: a flip with more batches than the old ring of 64 has every batch timed and counted in its flip (nothing is `not_timed`), on the
+    /// graphics queue's shape: about 130 batches a flip, read once the flip is over.
+    #[test]
+    fn k11_every_batch_of_a_flip_of_over_a_hundred_batches_is_timed() {
+        assert!(PER_QUEUE >= 512);
+        let (mut t, f) = (timer(), Fake::default());
+        let n = 130u64;
+        for v in 1..=n {
+            batch(&mut t, &f, 0, v, 7, v * 100, v * 100 + 10);
+        }
+        assert_eq!(t.totals.not_timed, 0, "no batch of the flip is begun while the ring is full");
+        let mut out = Vec::new();
+        t.drain(&|_| n, &mut |q, b| f.read(q, b));
+        t.take_flips(8, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].flip, out[0].batches[0], out[0].ns[0]), (7, n as u32, n * 10));
+        assert_eq!(t.totals.batches[0], n);
+        // A ring of PER_QUEUE unread batches is still the limit, counted and never a wait (must change nothing about the full case).
+        let mut full = timer();
+        for v in 1..=PER_QUEUE {
+            assert!(full.begin(1, v, 0).is_some());
+        }
+        assert!(full.begin(1, PER_QUEUE + 1, 0).is_none());
+        assert_eq!(full.totals.not_timed, 1);
+    }
+
+    /// K11: query numbers of two queues never meet, at the larger ring (each queue's entries own `2 * PER_QUEUE` queries, and the pool made for
+    /// every queue holds exactly that many).
+    #[test]
+    fn k11_query_numbers_of_the_queues_do_not_overlap_at_the_larger_ring() {
+        assert_eq!(first_query(0, 0), 0);
+        assert_eq!(first_query(0, PER_QUEUE - 1) + 1, (2 * PER_QUEUE - 1) as u32);
+        assert_eq!(first_query(1, 0), (2 * PER_QUEUE) as u32, "queue 1 starts where queue 0's last end query ends");
+        assert_eq!(first_query(0, PER_QUEUE), first_query(0, 0), "an index wraps in the queue's own range");
+        let last = first_query(MAX_QUEUES - 1, PER_QUEUE - 1) + 1;
+        assert_eq!(u64::from(last) + 1, MAX_QUEUES as u64 * PER_QUEUE * 2, "the last query is the last of the pool `make` creates");
     }
 
     /// A batch begun and never ended does not stall the ring: it is unpaired once done, and the batches after it are read.
@@ -510,6 +654,98 @@ mod tests {
         assert_eq!(t.totals.unpaired, 1);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].batches[0], 0);
+    }
+
+    /// A batch whose first dispatch was named: begin, `set_program`, end, stamps written at `t0` and `t1`.
+    fn batch_with(t: &mut Timer, f: &Fake, slot: usize, value: u64, flip: u64, t0: u64, t1: u64, program: u64) {
+        let b = t.begin(slot, value, flip).unwrap();
+        f.write(b, t0);
+        t.set_program(slot, program);
+        let e = t.end(slot).unwrap();
+        f.write(e, t1);
+    }
+
+    /// Every batch of at least `SLOW_NS` is counted, and its program is named once however many slow batches it has; a fast batch (one ns under
+    /// the threshold) is neither counted nor named, and one exactly at it is.
+    #[test]
+    fn a_slow_batch_names_its_program_once_and_every_slow_batch_is_counted() {
+        let (mut t, f) = (timer(), Fake::default());
+        batch_with(&mut t, &f, 0, 1, 0, 0, 12_000_000, 0xAA);
+        batch_with(&mut t, &f, 0, 2, 0, 0, SLOW_NS, 0xAA);
+        batch_with(&mut t, &f, 0, 3, 0, 0, 40_000_000, 0xBB);
+        batch_with(&mut t, &f, 0, 4, 0, 0, SLOW_NS - 1, 0xCC);
+        batch_with(&mut t, &f, 1, 1, 0, 0, 11_000_000, 0xAA);
+        let out = drain(&mut t, &f, 4, 1);
+        assert_eq!(out.len(), 1);
+        let mut slow = Vec::new();
+        t.take_slow(&mut slow);
+        // Named: 0xAA (first slow batch on queue 0), 0xBB. Not named: the second 0xAA, the same program on queue 1, 0xCC (a ns under).
+        assert_eq!(slow.iter().map(|b| (b.slot, b.program, b.value)).collect::<Vec<_>>(), vec![(0, Some(0xAA), 1), (0, Some(0xBB), 3)]);
+        assert_eq!((t.totals.slow_batches[0], t.totals.slow_ns[0]), (3, 12_000_000 + SLOW_NS + 40_000_000));
+        assert_eq!(t.totals.slow_batches[1], 1, "a slow batch of a named program on another queue is counted");
+        assert_eq!(t.totals.slow_named, 2);
+        // Taken once.
+        let mut again = Vec::new();
+        t.take_slow(&mut again);
+        assert!(again.is_empty());
+        // A later slow batch of a named program is counted and not named again.
+        batch_with(&mut t, &f, 0, 5, 1, 0, 50_000_000, 0xBB);
+        drain(&mut t, &f, 5, 2);
+        t.take_slow(&mut again);
+        assert!(again.is_empty());
+        assert_eq!(t.totals.slow_batches[0], 4);
+    }
+
+    /// A slow batch with no dispatch named is named once per queue as unknown, and a fast batch of any program names nothing (must change nothing).
+    #[test]
+    fn a_slow_batch_with_no_program_is_named_once_per_queue_and_fast_batches_name_nothing() {
+        let (mut t, f) = (timer(), Fake::default());
+        batch(&mut t, &f, 0, 1, 0, 0, 20_000_000);
+        batch(&mut t, &f, 0, 2, 0, 0, 30_000_000);
+        batch(&mut t, &f, 1, 1, 0, 0, 20_000_000);
+        batch_with(&mut t, &f, 2, 1, 0, 0, 1_000, 0xAA);
+        drain(&mut t, &f, 2, 1);
+        let mut slow = Vec::new();
+        t.take_slow(&mut slow);
+        assert_eq!(slow.iter().map(|b| (b.slot, b.program)).collect::<Vec<_>>(), vec![(0, None), (1, None)]);
+        assert_eq!(t.totals.slow_batches[2], 0);
+        assert_eq!(t.totals.slow_named, 2);
+    }
+
+    /// A batch with no open entry takes no program (no panic, nothing kept for the next batch).
+    #[test]
+    fn set_program_without_an_open_batch_changes_nothing() {
+        let (mut t, f) = (timer(), Fake::default());
+        t.set_program(0, 0xAA);
+        batch(&mut t, &f, 0, 1, 0, 0, 20_000_000);
+        drain(&mut t, &f, 1, 1);
+        let mut slow = Vec::new();
+        t.take_slow(&mut slow);
+        assert_eq!(slow[0].program, None, "a program named before the batch began is not the batch's");
+    }
+
+    /// The log line names the program in the shader store's 16 digit form, the span in ms and the threshold.
+    #[test]
+    fn the_slow_line_names_the_program_the_span_and_the_threshold() {
+        let b = SlowBatch { slot: 3, program: Some(0x6825ea61efbc0222), ns: 54_300_000, value: 17, flip: 9 };
+        assert_eq!(slow_line(&b), "NFRAME GPU_SLOW_BATCH queue=3 program=6825ea61efbc0222 ms=54.3 value=17 flip=9 threshold_ms=10");
+        let u = SlowBatch { program: None, ..b };
+        assert!(slow_line(&u).contains(" program=unknown "), "{}", slow_line(&u));
+    }
+
+    /// `note_program` keeps the first program of a batch, ignores 0 and a queue out of range, and the next batch's begin stamp starts clean. The
+    /// slot used is one the device test never stamps.
+    #[test]
+    fn note_program_keeps_the_first_dispatch_of_the_batch() {
+        let slot = MAX_QUEUES - 1;
+        OPEN_PROGRAM[slot].store(0, Ordering::Relaxed);
+        note_program(slot, 0);
+        assert_eq!(OPEN_PROGRAM[slot].load(Ordering::Relaxed), 0, "a program hash of 0 is never kept");
+        note_program(slot, 0xAA);
+        note_program(slot, 0xBB);
+        assert_eq!(OPEN_PROGRAM[slot].load(Ordering::Relaxed), 0xAA);
+        note_program(MAX_QUEUES, 0xCC);
+        assert_eq!(OPEN_PROGRAM[slot].swap(0, Ordering::Relaxed), 0xAA);
     }
 
     /// The real device (RPERF-G315): 200 batches on each queue family are stamped, submitted, and read once their value is done; none is lost,

@@ -850,7 +850,8 @@ sysv! {
     // ---- index state and draws
     /// gfx9+ form: SET_UCONFIG_REG_INDEX (index 2) on VGT_INDEX_TYPE.
     fn sceAgcDcbSetIndexSize(cb: u64, size: u32, cache_policy: u32) -> u64 {
-        emit(cb, &[hdr(op::SET_UCONFIG_REG_INDEX, 2, DCB), (2 << 28) | REG_VGT_INDEX_TYPE, (size & 3) | ((cache_policy & 3) << 6)])
+        let v = (size & 3) | ((cache_policy & 3) << 6);
+        note_index_type(emit(cb, &[hdr(op::SET_UCONFIG_REG_INDEX, 2, DCB), (2 << 28) | REG_VGT_INDEX_TYPE, v]), cb, v)
     }
     fn sceAgcDcbSetIndexSizeGetSize() -> u64 { 12 }
     /// Unnamed export -KRzWekV120: VGT_INDEX_TYPE with index type, buffer
@@ -858,7 +859,7 @@ sysv! {
     /// called at eboot+0x9145c0).
     fn ds_agc_dcb_set_index_type(cb: u64, index_type: u32, policy: u32, disable_packing: u32) -> u64 {
         let v = (index_type & 3) | ((policy & 3) << 6) | ((disable_packing & 1) << 14);
-        emit(cb, &[hdr(op::SET_UCONFIG_REG_INDEX, 2, DCB), (2 << 28) | REG_VGT_INDEX_TYPE, v])
+        note_index_type(emit(cb, &[hdr(op::SET_UCONFIG_REG_INDEX, 2, DCB), (2 << 28) | REG_VGT_INDEX_TYPE, v]), cb, v)
     }
     fn sceAgcDcbSetIndexBuffer(cb: u64, addr: u64) -> u64 {
         let addr = crate::gpu::desc::index_buffer_address(addr);
@@ -876,12 +877,12 @@ sysv! {
     }
     fn sceAgcDcbDrawIndexGetSize() -> u64 { 24 }
     fn sceAgcDcbDrawIndexAuto(cb: u64, count: u32, modifier: u64) -> u64 {
-        site_bound(emit(cb, &[hdr(op::DRAW_INDEX_AUTO, 2, DCB), count, draw_initiator(modifier, 2)]))
+        site_bound(feed_bound(emit(cb, &[hdr(op::DRAW_INDEX_AUTO, 2, DCB), count, draw_initiator(modifier, 2)]), cb, 0, count, 0))
     }
     fn sceAgcDcbDrawIndexAutoGetSize() -> u64 { 12 }
     fn sceAgcDcbDrawIndexOffset(cb: u64, offset: u32, count: u32, modifier: u64) -> u64 {
         draw_trace("DrawIndexOffset", count);
-        site_bound(emit(cb, &[hdr(op::DRAW_INDEX_OFFSET_2, 4, DCB), offset.wrapping_add(count), offset, count, draw_initiator(modifier, 0)]))
+        site_bound(feed_bound(emit(cb, &[hdr(op::DRAW_INDEX_OFFSET_2, 4, DCB), offset.wrapping_add(count), offset, count, draw_initiator(modifier, 0)]), cb, 2, count, offset))
     }
     fn sceAgcDcbDrawIndexOffsetGetSize() -> u64 { 20 }
     /// The arguments are the SysV order the title's own guard passes (cb rdi, count esi, index address rdx, ids table rcx, instances r8d,
@@ -913,7 +914,7 @@ sysv! {
     }
     fn sceAgcDcbDrawIndexIndirectGetSize() -> u64 { 20 }
     fn sceAgcDcbDrawIndirect(cb: u64, offset: u32, modifier: u64) -> u64 {
-        site_bound(emit(cb, &[hdr(op::DRAW_INDIRECT, 4, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, draw_initiator(modifier, 2)]))
+        site_bound(feed_bound(emit(cb, &[hdr(op::DRAW_INDIRECT, 4, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, draw_initiator(modifier, 2)]), cb, 3, 0, offset))
     }
     fn sceAgcDcbDrawIndirectGetSize() -> u64 { 20 }
     /// DRAW_INDIRECT_MULTI: offset, base vtx loc, start inst loc, flags
@@ -926,7 +927,7 @@ sysv! {
         if command_observation_allowed() {
             indirect_trace("DrawIndexIndirectMulti", offset);
         }
-        site_bound(emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT_MULTI, 9, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, 0)]))
+        site_bound(feed_bound(emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT_MULTI, 9, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, 0)]), cb, 5, 0, offset))
     }
     fn sceAgcDcbDrawIndexIndirectMultiGetSize() -> u64 { 40 }
 
@@ -1163,7 +1164,7 @@ fn draw_index_indirect(cb: u64, offset: u32, modifier: u64) -> u64 {
         }
         indirect_trace("DrawIndexIndirect", offset);
     }
-    site_bound(emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT, 4, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, draw_initiator(modifier, 0)]))
+    site_bound(feed_bound(emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT, 4, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, draw_initiator(modifier, 0)]), cb, 6, 0, offset))
 }
 
 // The known title wrapper tail-jumps to this import. Save the bit and walk
@@ -1249,6 +1250,28 @@ fn draw_index_indirect_import() -> unsafe extern "sysv64" fn(u64, u32, u64) -> u
     } else {
         sceAgcDcbDrawIndexIndirect
     }
+}
+
+/// The draw-layer feed (owner G488, units FW and FW2, `DS_LIVE_DRAWLAYER=1`): the packet a draw import wrote joins the record the title's draw
+/// hook stated just before it, by the packet's address, the command buffer, the guard the import was entered through (`draw_sites::GUARDS`
+/// order) and the import's own count or offset (`drawlayer::feed`). One relaxed load per draw with the layer off.
+#[inline(always)]
+fn feed_bound(packet: u64, cb: u64, guard: usize, count: u32, offset: u32) -> u64 {
+    if crate::gpu::native_frame::drawlayer::installed() {
+        crate::gpu::native_frame::drawlayer::feed::bind(packet, cb, guard, count, offset);
+    }
+    packet
+}
+
+/// The draw layer's note of what VGT_INDEX_TYPE now holds on command buffer `cb` (owner G488, unit FW2): every write of the register the
+/// title makes goes through the two index type imports, so the last value written on `cb` in queue order, by any of the title's seven
+/// sites, is what the next draw on it reads (`drawlayer::feed::note_index_type`). One relaxed load with the layer off. Returns `packet`.
+#[inline(always)]
+fn note_index_type(packet: u64, cb: u64, value: u32) -> u64 {
+    if crate::gpu::native_frame::drawlayer::installed() {
+        crate::gpu::native_frame::drawlayer::feed::note_index_type(cb, value);
+    }
+    packet
 }
 
 /// The title site token (owner G488, diagnostic, `DS_LIVE_REFUSAL_CENSUS=1`): the packet a draw import wrote is bound to the site its entry
@@ -1482,6 +1505,17 @@ mod native_writer_tests {
         assert!(reader.stops.is_empty(), "{:?}", reader.stops);
         assert_eq!(host.rd32(LABEL), 0x4275);
         assert_eq!(host.rd32(LABEL + 4), 0);
+    }
+
+    /// Must change nothing (owner G488, units FW and FW2): with the draw layer off (not installed) the feed passes the packet address
+    /// through as it is, binds and notes nothing, and a draw import writes the same packet words as before.
+    #[test]
+    fn agc_cmd_feed_bound_is_the_identity_with_the_draw_layer_off() {
+        assert!(!crate::gpu::native_frame::drawlayer::installed());
+        assert_eq!(feed_bound(0x1234, 0x7f00_1000, 0, 6, 0), 0x1234);
+        assert_eq!(feed_bound(0, 0, 6, 0, 64), 0);
+        assert_eq!(note_index_type(0x1234, 0x7f00_1000, 1), 0x1234);
+        assert_eq!(note_index_type(0, 0, 0), 0);
     }
 
     #[test]

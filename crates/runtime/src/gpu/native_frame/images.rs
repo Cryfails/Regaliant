@@ -2313,6 +2313,11 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.stand.carry = on;
     }
 
+    /// K1 (G487): a colour pass whose earlier contents are unproven begins with LOAD on the memory as it stands in a live carry store.
+    fn color_load_carry(&self) -> bool {
+        self.carrying()
+    }
+
     fn carry_contents(&mut self, io: &mut Io<'_>, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Result<(), &'static str> {
         self.carry_upload(io, base, lo, hi, layers)
     }

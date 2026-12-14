@@ -18,6 +18,7 @@
 use crate::gpu::native_observe as obs;
 use crate::gpu::native_observe::code::publication;
 pub mod kernel_fill;
+#[path = "gpu/native_frame/cpu_writes/windows.rs"]
 pub(crate) mod cell_watch;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -256,6 +257,110 @@ pub(crate) struct BackingRun {
     pub guest: u64,
     pub backing: DirectBacking,
     pub writer_protected: bool,
+}
+
+impl MemState {
+    fn cpu_write_backing(
+        &self,
+        bytes: crate::gpu::native_frame::compute::GuestRange,
+        generation: crate::gpu::native_frame::resource::MappingGeneration,
+    ) -> Result<crate::gpu::native_frame::resource::Backing, &'static str> {
+        use crate::gpu::native_frame::{issue::seam::RangeMark, resource::{Backing, Storage, checked_end}};
+        let end = checked_end(bytes)?;
+        let vma = self.find(bytes.base).filter(|v| v.prot != 0 && v.kind == VmaKind::Direct)
+            .ok_or("cpu_write_backing_unavailable")?;
+        if end > vma.end() {
+            return Err("cpu_write_multiple_runs");
+        }
+        let physical = vma.phys.checked_add(bytes.base - vma.start).ok_or("resource_physical_overflow")?;
+        let physical_end = physical.checked_add(bytes.len).ok_or("resource_physical_overflow")?;
+        let (&base, block) = self.dmem.range(..=physical).next_back().ok_or("cpu_write_backing_unavailable")?;
+        if physical_end > base + block.size || block.lifetime == 0 {
+            return Err("cpu_write_multiple_runs");
+        }
+        let backing = DirectBacking { physical, len: bytes.len, lifetime: block.lifetime, exposure: block.image_exposure };
+        Ok(Backing {
+            allocation: backing.lifetime,
+            storage: Storage::Direct(BackingRun { guest: bytes.base, backing, writer_protected: !block.image_writer_unproven }),
+            // The CPU provider owns map and watch. Callers bind the other
+            // range marks to the resource operation that captures the cursor.
+            mark: RangeMark { map: generation.0, touched: 0, image: 0, cp: 0, copies: 0 },
+            watch: 0,
+        })
+    }
+
+    pub(crate) fn cpu_write_views(
+        &self,
+        bytes: crate::gpu::native_frame::compute::GuestRange,
+        generation: crate::gpu::native_frame::resource::MappingGeneration,
+    ) -> Result<(
+        crate::gpu::native_frame::resource::Backing,
+        Vec<(crate::gpu::native_frame::compute::GuestRange, u64)>,
+    ), &'static str> {
+        use crate::gpu::native_frame::{compute::GuestRange, resource::Storage};
+        let run = self.cpu_write_backing(bytes, generation)?;
+        let Storage::Direct(view) = run.storage else { unreachable!("direct backing") };
+        let start = view.backing.physical;
+        let end = start + bytes.len;
+        let views = self.vmas.values().filter(|v| v.kind == VmaKind::Direct && v.prot != 0)
+            .filter_map(|v| {
+                let lo = start.max(v.phys);
+                let hi = end.min(v.phys + v.size);
+                (lo < hi).then(|| (GuestRange { base: v.start + (lo - v.phys), len: hi - lo }, lo - start))
+            }).collect();
+        Ok((run, views))
+    }
+
+    /// An alias can disappear before its Windows write marks are polled.
+    /// Keep the old physical clip invalidation visible to the other views.
+    fn note_cpu_unmap(&self, vma: &Vma, generation: u64) {
+        use crate::gpu::native_frame::{compute::GuestRange, resource::{CpuChange, MappingGeneration}};
+        if !crate::gpu::native_frame::selected() || vma.kind != VmaKind::Direct || vma.prot == 0 {
+            return;
+        }
+        let physical_end = vma.phys + vma.size;
+        let first = self.dmem.range(..=vma.phys).next_back().map_or(vma.phys, |(&base, _)| base);
+        for (&base, block) in self.dmem.range(first..physical_end) {
+            let lo = base.max(vma.phys);
+            let hi = (base + block.size).min(physical_end);
+            if lo < hi {
+                let bytes = GuestRange { base: vma.start + (lo - vma.phys), len: hi - lo };
+                if let Ok(old) = self.cpu_write_backing(bytes, MappingGeneration(generation - 1)) {
+                    cell_watch::record(CpuChange::Remapped { old, generation: MappingGeneration(generation) });
+                }
+            }
+        }
+    }
+
+    fn record_cpu_port_runs(&self, start: u64, end: u64, generation: u64) {
+        use crate::gpu::native_frame::{compute::GuestRange, resource::MappingGeneration};
+        let first = self.find(start).map_or(start, |v| v.start);
+        let mut next = start;
+        for (_, v) in self.vmas.range(first..end) {
+            let lo = v.start.max(start);
+            let hi = v.end().min(end);
+            if v.kind != VmaKind::Direct || v.prot == 0 {
+                continue;
+            }
+            let physical = v.phys + (lo - v.start);
+            let physical_end = physical + (hi - lo);
+            let first = self.dmem.range(..=physical).next_back().map_or(physical, |(&base, _)| base);
+            for (&base, block) in self.dmem.range(first..physical_end) {
+                let a = base.max(physical);
+                let b = (base + block.size).min(physical_end);
+                if a >= b || block.lifetime == 0 {
+                    continue;
+                }
+                let bytes = GuestRange { base: lo + (a - physical), len: b - a };
+                if let Ok(run) = self.cpu_write_backing(bytes, MappingGeneration(generation)) {
+                    cell_watch::lost(next, bytes.base);
+                    cell_watch::record_port(run);
+                    next = bytes.base + bytes.len;
+                }
+            }
+        }
+        cell_watch::lost(next, end);
+    }
 }
 
 impl BackingRun {
@@ -2182,14 +2287,14 @@ fn mixed_views_make(addr: u64, size: u64, phys: u64, prot: u32) -> u64 {
         }
         let off = phys + (w - addr);
         mapped_over_gpu_writes(w, win, true, off);
-        let _arm = crate::gpu::resident::remap_guard();
+        let _arm = reference_remap_guard();
         match sec::map_new_view(w, win, Sec::Dmem, off, win_prot(prot)) {
             Ok(()) => match sec::map_alias(w, win, Sec::Dmem, off) {
                 Ok(slot) => {
                     VIEW_SLOTS.lock().insert(w, slot);
                     VIEWS_ON.store(true, Ordering::Release);
                     set_view(w, true);
-                    crate::gpu::resident::settled(w, win);
+                    mapping_settled(w, win, false);
                     VIEW_STATS[0].fetch_add(1, Ordering::Relaxed);
                     made += 1;
                 }
@@ -2211,12 +2316,12 @@ fn mixed_view_release(w: u64) {
     let win = mixed_window();
     {
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard();
+        let _arm = reference_remap_guard();
         if let Err(e) = crate::sections::unmap_view(w) {
             crate::warn!("mem: {e}");
         }
         set_view(w, false);
-        crate::gpu::resident::settled(w, win);
+        mapping_settled(w, win, false);
     }
     if let Some(slot) = VIEW_SLOTS.lock().remove(&w) {
         crate::sections::alias_unref(w, win, slot, crate::gpu::imports_may_cover);
@@ -2240,7 +2345,7 @@ fn mixed_view_privatize(w: u64, prot: u32) {
     let mut copy = vec![0u8; win as usize];
     {
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard();
+        let _arm = reference_remap_guard();
         // (Readable first: the guest's protection may forbid our reads.)
         let mut old = 0u32;
         unsafe {
@@ -2251,14 +2356,14 @@ fn mixed_view_privatize(w: u64, prot: u32) {
             crate::warn!("mem: {e}");
         }
         set_view(w, false);
-        crate::gpu::resident::settled(w, win);
+        mapping_settled(w, win, false);
     }
     if let Some(slot) = VIEW_SLOTS.lock().remove(&w) {
         crate::sections::alias_unref(w, win, slot, crate::gpu::imports_may_cover);
     }
     let ok = mixed_make(w, w + win).is_ok() && {
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard();
+        let _arm = reference_remap_guard();
         let p = unsafe { VirtualAlloc(w as _, win as usize, MEM_COMMIT, PAGE_READWRITE) };
         if !p.is_null() {
             let mut old = 0u32;
@@ -2267,7 +2372,7 @@ fn mixed_view_privatize(w: u64, prot: u32) {
                 VirtualProtect(w as _, win as usize, win_prot(prot), &mut old);
             }
         }
-        crate::gpu::resident::settled(w, win);
+        mapping_settled(w, win, false);
         !p.is_null()
     };
     let n = VIEW_STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -2707,6 +2812,9 @@ pub fn save_take(out: &mut Vec<u64>) -> Option<()> {
 }
 
 pub fn take_written(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Option<()> {
+    if crate::gpu::native_frame::selected() {
+        return native_take_written(base, size, out, who);
+    }
     let first = out.len();
     // (The pages a take resets are recorded before a cell claim's check can look: `cell_watch`.)
     let resets = cell_watch::reset_guard();
@@ -2726,6 +2834,62 @@ pub fn take_written(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Opt
         crate::gpu::zk::cpu_written(&out[first..]);
     }
     r
+}
+
+pub(crate) fn native_take_written(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Option<()> {
+    let _resets = cell_watch::reset_guard();
+    native_take_under_guard(base, size, out, who)
+}
+
+/// Native queries never enter the reference resident mirror. The caller
+/// holds the reset guard until the result is published to the ledger.
+pub(crate) fn native_take_under_guard(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Option<()> {
+    if size == 0 || !write_watched() || crate::sections::on() {
+        return None;
+    }
+    let lo = base & !4095;
+    let hi = base.checked_add(size)?.checked_add(4095)? & !4095;
+    if lo < GUEST_BASE || hi > GUEST_END {
+        return None;
+    }
+    let first = out.len();
+    let result = if mixed() {
+        note_mixed_watch_split(lo, hi, who);
+        window_pieces(lo, hi).try_for_each(|(a, e)| {
+            if view_window(a) || !mixed_made(a) { return None; }
+            take_written_query(a, e, out, who)
+        })
+    } else {
+        take_written_query(lo, hi, out, who)
+    };
+    if result.is_some() {
+        cell_watch::taken(&out[first..]);
+    } else {
+        cell_watch::lost(lo, hi);
+        out.truncate(first);
+    }
+    result
+}
+
+/// A returned kernel byte count is exact. Keep it tied to the backing
+/// valid before the operation. Fall back to possible-write evidence if
+/// the range or the map cannot be proven.
+pub(crate) fn record_cpu_port_write(base: u64, len: u64, generation: Option<u64>) {
+    use std::sync::atomic::Ordering::Acquire;
+    let Some(end) = base.checked_add(len) else { return };
+    let base = base.max(GUEST_BASE);
+    let end = end.min(GUEST_END);
+    if base >= end {
+        return;
+    }
+    if let Some(mem) = MEM.try_lock() {
+        let now = MAP_GEN.load(Acquire);
+        if generation == Some(now) {
+            mem.record_cpu_port_runs(base, end, now);
+            return;
+        }
+    }
+    cell_watch::lost(base, end);
 }
 
 /// The pages of guest [lo, hi) written since their last take, into `out` (page addresses in
@@ -2906,11 +3070,7 @@ fn take_written_inner(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
         if lo < GUEST_BASE || hi > GUEST_END {
             return None;
         }
-        let split = lo >> mixed_shift() != (hi - 1) >> mixed_shift();
-        if split {
-            MIXED_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            MIXED_SPLIT_WHO[who.min(9)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        let split = note_mixed_watch_split(lo, hi, who);
         if split || views_on() {
             for (a, e) in window_pieces(lo, hi) {
                 if view_window(a) {
@@ -2932,6 +3092,15 @@ fn take_written_inner(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
         }
     }
     take_written_query(lo, hi, out, who)
+}
+
+fn note_mixed_watch_split(lo: u64, hi: u64, who: usize) -> bool {
+    let split = lo >> mixed_shift() != (hi - 1) >> mixed_shift();
+    if split {
+        MIXED_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        MIXED_SPLIT_WHO[who.min(9)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    split
 }
 
 /// Front end 4's census (`engine::arena_scan_census`): pages of [lo, hi)
@@ -3246,9 +3415,31 @@ fn commit_retry(a: u64, n: u64, prot: u32) -> bool {
     crate::fatal_exit(crate::EXIT_MEMORY, "out of memory")
 }
 
+fn reference_remap_guard() -> Option<parking_lot::RwLockWriteGuard<'static, ()>> {
+    (!crate::gpu::native_frame::selected()).then(crate::gpu::resident::remap_guard)
+}
+
+fn mapping_settled(base: u64, size: u64, split_preserved: bool) {
+    if crate::gpu::native_frame::selected() {
+        crate::hosted::forget(base, size);
+    } else {
+        crate::gpu::resident::settled_with_split(base, size, split_preserved);
+    }
+}
+
+fn notify_remap(base: u64, size: u64, op: u8) {
+    if crate::gpu::native_frame::selected() {
+        if op == crate::gpu::track::REMAP_DECOMMIT {
+            crate::gpu::native_frame::live::note_decommit(base, size);
+        }
+    } else {
+        crate::gpu::track::remapped(base, size, op);
+    }
+}
+
 fn host_commit(addr: u64, size: u64, prot: u32, reused: &mut Vec<(u64, u64)>) -> Result<(), MemError> {
     let t0 = std::time::Instant::now();
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_COMMIT);
+    notify_remap(addr, size, crate::gpu::track::REMAP_COMMIT);
     repaged(addr, size);
     if mixed() {
         mixed_make(addr, addr + size).map_err(MemError::HostFailure)?;
@@ -3280,7 +3471,7 @@ fn host_commit(addr: u64, size: u64, prot: u32, reused: &mut Vec<(u64, u64)>) ->
         crate::gpu::fe2::c4_release_sync(addr, size, false);
     }
     let t = std::time::Instant::now();
-    let _arm = crate::gpu::resident::remap_guard();
+    let _arm = reference_remap_guard();
     note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x} waiting for armings"));
     // Pages armed through the host read-write first: whether committing
     // already committed pages resets their protection is not ours to rely
@@ -3299,7 +3490,7 @@ fn host_commit(addr: u64, size: u64, prot: u32, reused: &mut Vec<(u64, u64)>) ->
     }
     note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x}: VirtualAlloc"));
     let t = std::time::Instant::now();
-    crate::gpu::resident::settled(addr, size);
+    mapping_settled(addr, size, false);
     note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x}: its pages' states reset"));
     note_host_call(0, t0);
     *reused = stale;
@@ -3377,14 +3568,14 @@ pub fn retry_deferred() {
             continue;
         }
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard();
+        let _arm = reference_remap_guard();
         for (a, e) in host_pieces(a, e) {
             unsafe { VirtualFree(a as _, (e - a) as usize, MEM_DECOMMIT) };
         }
         // Their page states go with them, armed bits too: decommitted pages
         // still marked armed made a disarm over them and their armed
         // neighbours fail (FINDINGS.md 2026-10-27 night).
-        crate::gpu::resident::settled(a, e - a);
+        mapping_settled(a, e - a, false);
         DEFERRED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     *d = keep;
@@ -4467,9 +4658,11 @@ pub fn kernel_io<T: kernel_fill::GuestFill>(what: &dyn Fn() -> String, base: u64
         if let Some(p) = traced {
             crate::gpu::fe2::trace_event(p, &format!("kernel I/O over it begins (try {tries}, into guest {into_guest}): {} ({base:#x}+{len:#x})", what()));
         }
+        let generation = crate::gpu::native_frame::selected()
+            .then(|| MAP_GEN.load(std::sync::atomic::Ordering::Acquire));
         let r = op();
         // What the port's own read code filled, exactly (`kernel_fill`): the held-copy table's port-write event.
-        kernel_fill::note(base, len, into_guest, &r);
+        kernel_fill::note_at(base, len, into_guest, &r, generation);
         if let Some(p) = traced {
             crate::gpu::fe2::trace_event(p, &format!("kernel I/O over it ended (try {tries}): {}", if r.is_ok() { "ok".to_string() } else { format!("{:?}", r.as_ref().err().and_then(|e| e.raw_os_error())) }));
         }
@@ -4481,7 +4674,7 @@ pub fn kernel_io<T: kernel_fill::GuestFill>(what: &dyn Fn() -> String, base: u64
                 tries += 1;
                 KERNEL_IO[1].fetch_add(1, Relaxed);
                 crate::sections::wait_split_range(base, base.saturating_add(len));
-                if into_guest {
+                if into_guest && !crate::gpu::native_frame::selected() {
                     crate::gpu::resident::disarm_for_host(base, len);
                 }
                 // Pages armed through the host (`hosted`; reads from
@@ -4542,7 +4735,7 @@ fn host_decommit(addr: u64, size: u64) {
     if !crate::gpu::native_frame::selected() {
         crate::gpu::fe2::c4_drop_sync(addr, size);
     }
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_DECOMMIT);
+    notify_remap(addr, size, crate::gpu::track::REMAP_DECOMMIT);
     repaged(addr, size);
     // View windows go now (their guest views: imports are of their aliases),
     // the private parts as below.
@@ -4572,11 +4765,11 @@ fn host_decommit(addr: u64, size: u64) {
             continue;
         }
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard();
+        let _arm = reference_remap_guard();
         for (a, e) in host_pieces(addr, addr + size) {
             unsafe { VirtualFree(a as _, (e - a) as usize, MEM_DECOMMIT) };
         }
-        crate::gpu::resident::settled(addr, size);
+        mapping_settled(addr, size, false);
         decommitted = true;
     }
     // (Counted as before: deferred decommits are counted apart.)
@@ -4594,10 +4787,10 @@ pub fn host_protect(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
         crate::gpu::resident::release_range(addr, size);
         crate::gpu::fe2::c4_release_sync(addr, size, false);
     }
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_PROTECT);
+    notify_remap(addr, size, crate::gpu::track::REMAP_PROTECT);
     let mut old = 0u32;
     let _readers_out = GUEST_READERS.write();
-    let _arm = crate::gpu::resident::remap_guard();
+    let _arm = reference_remap_guard();
     let (mut ok, mut done) = (1, addr);
     for (a, e) in host_pieces(addr, addr + size) {
         ok = unsafe { VirtualProtect(a as _, (e - a) as usize, win_prot(prot), &mut old) };
@@ -4608,7 +4801,7 @@ pub fn host_protect(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     }
     // After the change (a failed one left armed pages armed).
     if done > addr {
-        crate::gpu::resident::settled(addr, done - addr);
+        mapping_settled(addr, done - addr, false);
     }
     note_host_call(5, t0);
     if ok == 0 { Err(MemError::HostFailure(last_error())) } else { Ok(()) }
@@ -4734,11 +4927,11 @@ fn trace_map(op: &str, start: u64, end: u64, detail: std::fmt::Arguments) {
 /// alias. Returns (alias slots, as `Vma::slots`; anonymous-section offset).
 fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> Result<(u8, u64), MemError> {
     use crate::sections::{self as sec, Sec};
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_COMMIT);
+    notify_remap(addr, size, crate::gpu::track::REMAP_COMMIT);
     repaged(addr, size);
     let (which, off) = if kind == VmaKind::Direct { (Sec::Dmem, phys) } else { (Sec::Anon, sec::anon_alloc(size).ok_or(MemError::NoSpace)?) };
     mapped_over_gpu_writes(addr, size, which == Sec::Dmem, off);
-    let _arm = crate::gpu::resident::remap_guard();
+    let _arm = reference_remap_guard();
     if let Err(e) = sec::map_new_view(addr, size, which, off, win_prot(prot)) {
         crate::warn!("mem: {e}");
         if which == Sec::Anon {
@@ -4753,22 +4946,22 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
             0
         }
     };
-    crate::gpu::resident::settled(addr, size);
+    mapping_settled(addr, size, false);
     Ok((slots, if which == Sec::Anon { off } else { 0 }))
 }
 
 /// Unmaps the views of mapping `v` (`sections`): its guest view now, its
 /// alias once nothing maps through it and no GPU import may use it.
 fn section_release(v: &Vma) {
-    crate::gpu::track::remapped(v.start, v.size, crate::gpu::track::REMAP_DECOMMIT);
+    notify_remap(v.start, v.size, crate::gpu::track::REMAP_DECOMMIT);
     repaged(v.start, v.size);
     {
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard();
+        let _arm = reference_remap_guard();
         if let Err(e) = crate::sections::unmap_view(v.start) {
             crate::warn!("mem: {e}");
         }
-        crate::gpu::resident::settled(v.start, v.size);
+        mapping_settled(v.start, v.size, false);
     }
     for slot in 0..crate::sections::ALIAS_SLOTS as u8 {
         if v.slots & (1 << slot) != 0 {
@@ -4917,16 +5110,16 @@ pub fn bridge_aliases(start: u64, end: u64) -> Option<u8> {
 fn section_split(v: &Vma, at: u64, why: usize) {
     use crate::sections::{self as sec, Sec};
     let (which, off) = if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
-    crate::gpu::track::remapped(v.start, v.size, crate::gpu::track::REMAP_PROTECT);
+    notify_remap(v.start, v.size, crate::gpu::track::REMAP_PROTECT);
     let _readers_out = GUEST_READERS.write();
-    let _arm = crate::gpu::resident::remap_guard();
+    let _arm = reference_remap_guard();
     sec::split_begin(v.start, v.end(), why);
     let lo = at - v.start;
     let r = sec::unmap_view(v.start)
         .and_then(|_| sec::map_view(v.start, lo, which, off, win_prot(v.prot)))
         .and_then(|_| sec::map_view(at, v.end() - at, which, off + lo, win_prot(v.prot)));
     sec::split_end();
-    crate::gpu::resident::settled_with_split(v.start, v.size, r.is_ok());
+    mapping_settled(v.start, v.size, r.is_ok());
     if let Err(e) = r {
         crate::error!("mem: splitting the view {:#x}+{:#x} at {at:#x}: {e}", v.start, v.size);
     }
@@ -5015,6 +5208,7 @@ impl MemState {
         self.split_at(end, why);
         let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
         for k in keys {
+            self.note_cpu_unmap(&self.vmas[&k], generation);
             let v = self.vmas.remove(&k).unwrap();
             if matches!(v.kind, VmaKind::Direct | VmaKind::Flexible) {
                 unmapped_with_gpu_writes(&v);

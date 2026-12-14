@@ -1529,18 +1529,14 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
         if code == 0xC0000005 && rec.NumberParameters >= 2 && crate::sections::wait_split(rec.ExceptionInformation[1] as u64) {
             return -1; // EXCEPTION_CONTINUE_EXECUTION
         }
-        // A CPU write to a page the residency mirror armed, or any access to
-        // a GPU-owned page of mirror mode (`gpu::resident`).
-        if code == 0xC0000005 && rec.NumberParameters >= 2 && {
+        // The reference renderer can own protected guest pages.
+        if code == 0xC0000005 && rec.NumberParameters >= 2 && !crate::gpu::native_frame::selected() {
+            let addr = rec.ExceptionInformation[1] as u64;
+            let write = rec.ExceptionInformation[0] == 1;
             crate::gpu::resident::FAULT_RIP.with(|r| r.set((*(*info).ContextRecord).Rip));
-            crate::gpu::resident::on_fault(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 1)
-        } {
-            return -1; // EXCEPTION_CONTINUE_EXECUTION
-        }
-        // A CPU write to a write-tracked guest page (texture cache).
-        if code == 0xC0000005 && rec.NumberParameters >= 2 && rec.ExceptionInformation[0] == 1 && crate::gpu::track::on_write_fault(rec.ExceptionInformation[1] as u64) {
-            // (`on_write_fault` answers false at once in a native boot: no page is armed, so no write fault is the tracker's.)
-            return -1; // EXCEPTION_CONTINUE_EXECUTION
+            if crate::gpu::resident::on_fault(addr, write) || write && crate::gpu::track::on_write_fault(addr) {
+                return -1; // EXCEPTION_CONTINUE_EXECUTION
+            }
         }
         if code == 0x80000003 && handle_breakpoint(&mut *(*info).ContextRecord) {
             return -1; // EXCEPTION_CONTINUE_EXECUTION

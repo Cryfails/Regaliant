@@ -1454,6 +1454,9 @@ fn wait_pending(r10: u64) {
 
 /// Diagnosis: at the read (before it), the hold of `hold_code` (unless mode 0 or 5) and the log.
 pub extern "sysv64" fn read_hook(regs: *const u64, _arg: u32) {
+    if !holds() {
+        return;
+    }
     let r = |i: usize| unsafe { *regs.add(i) };
     let (rbx, r10) = (r(3), r(10));
     if mode() == 7 {

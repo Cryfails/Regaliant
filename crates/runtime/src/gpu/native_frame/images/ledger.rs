@@ -1560,6 +1560,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         &mut self.contents.ledger.history
     }
 
+    /// D/F can inspect the exact registered depth incarnation, including
+    /// a parked candidate, under the existing image store lock.
+    pub(in crate::gpu::native_frame) fn image_content_history(&self) -> &dyn super::version::ResourceHistory {
+        &self.contents.ledger.history
+    }
+
     /// Creation binds the exact surface it installed, after registering
     /// its immutable aspect layout and before exposing it to a consumer.
     pub(in crate::gpu::native_frame) fn bind_resource_view(
@@ -1590,11 +1596,34 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     #[cfg(test)]
     pub(in crate::gpu::native_frame) fn history_fixture_flip(&mut self) {
         self.begin_write_frame(&FrameStart {
-            frame: 1,
+            frame: usize::try_from(self.contents.frame_no).unwrap() + 1,
             changed: Arc::default(),
             prev: PrevWrites::default(),
             memory: Arc::default(),
         });
+        self.contents.frame_no += 1;
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame) fn history_fixture_upload(
+        &mut self, region: super::version::Region, backing: super::version::Backing,
+    ) -> super::version::VersionId {
+        self.contents.ledger.history.fixture_upload(region, backing)
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame) fn history_fixture_park(&mut self, image: vk::Image) {
+        self.contents.ledger.history.set_active(image, false);
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame) fn history_fixture_lookup_release(
+        &mut self, declaration: super::super::resource::WriteDeclaration,
+        ticket: &super::super::resource::LookupTicket,
+        result: &super::super::resource::LookupResult,
+        region: super::version::Region, backing: super::version::Backing,
+    ) -> Result<(), &'static str> {
+        self.contents.ledger.history.fixture_lookup_release(declaration, ticket, result, region, backing)
     }
 
     #[cold]

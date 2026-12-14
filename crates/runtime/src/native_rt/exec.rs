@@ -3821,7 +3821,7 @@ fn fill_log(user: &[u32], el: Option<&FillElement>, groups: Groups) {
 /// when it is one texel, as before 2026-12-14. On: an element of several texels too, each texel
 /// its own bytes. Three faulty players' 0.2.0 sessions (the RTX 5070 Ti's flickering, a 3070 Ti's
 /// fog glitches, GitHub issue 61) left such fills out, over R8, R8G8 and R32 images.
-fn fill_wide() -> bool {
+pub(crate) fn fill_wide() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_FILL_WIDE").ok().as_deref() != Some("0"))
 }

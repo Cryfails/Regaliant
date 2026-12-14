@@ -4064,10 +4064,11 @@ impl Reg {
     /// image or 8 bytes over an R8 one among them: until
     /// 2026-12-14 only an element of one texel, the others' fills left out, the history kept old
     /// bytes in three faulty players' sessions). None when its T# or layout is unknown, the element
-    /// is not whole texels, or the image is 3D, depth or block-compressed. Cached: the title resets
+    /// is not whole texels, or the image is 3D, block-compressed or depth other than D32 (a depth
+    /// chain's level reset so, 12-11's runs and an RTX 5070 Ti's flickering session). Cached: the title resets
     /// the same history images this way again and again.
     pub fn strided_texels(&mut self, k: &ImageKey, from: u64, stride: u32, size: usize, unit: usize, sub: usize) -> Option<std::sync::Arc<Vec<(u32, u32, u32, u32)>>> {
-        if k.ty3d || unit == 0 || size % unit != 0 || size == 0 || size > stride as usize || sub % unit.max(1) != 0 || sub >= size || !unit.is_power_of_two() || stride == 0 || stride as usize % unit != 0 || k.base < from || block_format(k.format) || crate::gpu::images::is_depth(k.format) {
+        if k.ty3d || unit == 0 || size % unit != 0 || size == 0 || size > stride as usize || sub % unit.max(1) != 0 || sub >= size || !unit.is_power_of_two() || stride == 0 || stride as usize % unit != 0 || k.base < from || block_format(k.format) || (crate::gpu::images::is_depth(k.format) && !(super::exec::fill_wide() && k.format == ash::vk::Format::D32_SFLOAT)) {
             return None;
         }
         let sw = self.sw_mode_of(k)?;

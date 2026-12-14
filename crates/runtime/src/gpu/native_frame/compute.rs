@@ -4395,6 +4395,14 @@ pub(super) struct TableSource<P = ()> {
     resource: Option<super::ranges::RecordedBuffer>,
 }
 
+/// Whether the descriptor words the spec lookup reads (`dispatch_specs_of`) are read as the arena holds them where an unknown or skipped writer may have
+/// touched them, not refused: the reader's `lax` log then keeps each such word, and the dispatch's end counts them unproven as `unrun_writer_read`
+/// (`run_observation`, the carry arm that notes taints). G487 (unit N21-DC, fixlist L7): the same rule the dispatch's own reader has
+/// (`lax = carry.then_some(..)`): every live call and a `--run-all` replay. A strict replay and a call with no book keep the refusal. Pure.
+pub(super) fn spec_reads_carry(unrun: Option<super::issue::seam::BookRef<'_>>) -> bool {
+    unrun.is_some_and(|u| u.carry())
+}
+
 pub(super) fn table_can_be_empty(reason: &'static str) -> bool {
     matches!(reason, refusal::IMAGE_TABLE_EXTENT | refusal::IMAGE_TABLE_GRID | refusal::IMAGE_TABLE_OUTSIDE_BINDING)
 }
@@ -6298,6 +6306,20 @@ pub fn plain_image_view(slot: ResSpec, have: ResSpec, facts: Option<&rdna::trans
     }
 }
 
+/// G487 carry (unit N21-DC, fixlist L13d): the view of the T#'s image as the stored form's dimension where `plain_image_view` made none for want of the code's
+/// facts (`MimgFacts`) or of a named refusal of `declared_view_offered`, and the pair is one the engine builds (`view_form_built`: Vulkan has the view type, a
+/// cube a single face, a cube as its layers). The stored program's own spec is the code's declared dimension, so the facts only confirm what the spec says;
+/// the view's own refusals stay with the bind (`viewform::form_view`: a cube array on a device without `imageCubeArray`, a layer count that is no multiple of 6).
+/// The class and depth rule is `plain_image_view`'s (`spec_fits`). A view of the same image, never a copy. The caller counts the dispatch unproven
+/// (`resource_spec_differs`). Pure; a compare per image of a different dimension.
+pub fn plain_image_view_carried(slot: ResSpec, have: ResSpec) -> Option<ImageDim> {
+    let (ResSpec::Image { dim: want, .. }, ResSpec::Image { dim: own, class, depth }) = (slot, have) else { return None };
+    if want == own || !spec_fits(slot, ResSpec::Image { dim: want, class, depth }) {
+        return None;
+    }
+    super::images::view_form_built(own, want).then_some(want)
+}
+
 /// A stored form of another dimension than the T#'s is the T#'s image viewed as it, where the code's facts name that dimension, Vulkan makes the view,
 /// the device offers what it asks and the engine builds it (`view_form_built`); every other pair stays a different spec. Made-up devices (the offer is a
 /// parameter): a card with no cube array, and one with everything. Where it must change nothing: the pairs `plain_image_fit` answers.
@@ -6335,6 +6357,25 @@ fn a_plain_image_of_another_dimension_is_its_view_where_vulkan_and_the_device_ma
     assert_eq!(view(img(D2, f), img(D2, f), None, &none), None);
     assert_eq!(plain_image_fit(img(D2Array, NumClass::Any), img(D2, f), Some(&facts(5, false))), PlainFit::ArrayOf2D);
     assert_eq!(plain_image_fit(img(D2Array, NumClass::Any), img(Cube, f), Some(&facts(5, false))), PlainFit::No);
+}
+
+/// Fixlist L13d (unit N21-DC): the carry fallback makes the view of the declared dimension where the code's facts are missing, by the same class rule, and
+/// only for a pair the engine builds. Must change nothing: the same dimension, another class, and a pair with no Vulkan view answer None (`plain_image_view`'s
+/// own answers are untouched: its test is above).
+#[cfg(test)]
+#[test]
+fn the_carry_view_fallback_names_the_declared_dimension_only_where_the_engine_builds_the_view() {
+    let img = |dim, class| ResSpec::Image { dim, class, depth: false };
+    use ImageDim::*;
+    let f = NumClass::Float;
+    // A 2D-array T# read through a 2D form: the T#'s first layer, a view `form_view` builds; no facts needed.
+    assert_eq!(plain_image_view_carried(img(D2, NumClass::Any), img(D2Array, f)), Some(D2));
+    assert_eq!(plain_image_view_carried(img(D2, f), img(D2Array, f)), Some(D2));
+    // The same dimension is no view; another class is a different spec, not a view.
+    assert_eq!(plain_image_view_carried(img(D2, f), img(D2, f)), None);
+    assert_eq!(plain_image_view_carried(img(D2, f), img(D2Array, NumClass::Uint)), None);
+    // A pair Vulkan has no view for (a 2D T# as a cube) stays a different spec.
+    assert_eq!(plain_image_view_carried(img(Cube, NumClass::Any), img(D2, f)), None);
 }
 
 /// The jobs of a device-resolved image table: one per entry, each writing the bindless index of its T# into its entry of the
@@ -7141,7 +7182,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         let code_base = program_address(regs);
         let analysed = self.plan_with_copy_proof(arena, program, code_base, regs.get(Space::Sh, REG_RSRC2), tid_seeds(regs), prove_copy)?;
-        self.dispatch_specs_of::<false>(arena, unrun, at, regs, &analysed, unrun.is_some_and(|u| u.run_all()))
+        self.dispatch_specs_of::<false>(arena, unrun, at, regs, &analysed, spec_reads_carry(unrun))
     }
 
     fn dispatch_specs_of<const OBSERVE: bool>(&self, arena: &dyn Arena, unrun: Option<super::issue::seam::BookRef<'_>>, at: &At, regs: &Regs, analysed: &Analysed, allow_lax: bool) -> Result<(Vec<Option<ResSpec>>, bool), Why> {
@@ -7160,7 +7201,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             if res.kind == ResKind::ImageTable {
                 let source = match prove_table_source::<OBSERVE, ()>(&guest, plan, i, &bindings, &user, code_base) {
                     Ok(source) => source,
-                    Err(e) if lax.is_some() && table_can_be_empty(e.verdict) => {
+                    // (The empty-table form is a `--run-all` stand-in only: carry changes the descriptor words' reads, not what an unreadable table is.)
+                    Err(e) if lax.is_some() && unrun.is_some_and(|u| u.run_all()) && table_can_be_empty(e.verdict) => {
                         // The capture stores this same instruction-defined form for an empty table.
                         return analysed.mimg.get(&i).map(super::stagedecode::table_form).transpose().map_err(Why::new);
                     }
@@ -8559,16 +8601,45 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                         fit
                     };
-                    let view = if fit == PlainFit::No { plain_image_view(slot.spec, want, analysed.mimg.get(&i), &super::images::view_offer()) } else { None };
+                    // G487 carry (unit N21-DC, L13d): where the proofs of the stored form's dimension are missing (the code's facts, a slice no check or proof
+                    // covers, a per-level storage view), the dispatch binds the view of the declared dimension over the same image and counts it unproven
+                    // (`image_type_not_dim`, `resource_spec_differs`), as a native engine makes the view its shader declares. A strict replay keeps each refusal.
+                    let mut view_owed = false;
+                    let view = if fit == PlainFit::No {
+                        match plain_image_view(slot.spec, want, analysed.mimg.get(&i), &super::images::view_offer()) {
+                            Some(dim) => Some(dim),
+                            None if carry => {
+                                let dim = plain_image_view_carried(slot.spec, want);
+                                view_owed = dim.is_some();
+                                dim
+                            }
+                            None => None,
+                        }
+                    } else { None };
                     match fit {
                         PlainFit::Fits => {}
-                        PlainFit::ArrayOf2D if slot.mips => return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base)),
-                        PlainFit::ArrayOf2D => uses.array_form = true,
+                        PlainFit::ArrayOf2D if slot.mips && !carry => return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base)),
+                        PlainFit::ArrayOf2D => {
+                            uses.array_form = true;
+                            if slot.mips {
+                                taints.push(("image_type_not_dim", t.base, Vec::new()));
+                            }
+                        }
+                        PlainFit::Unguarded if carry => {
+                            uses.array_form = true;
+                            taints.push(("image_type_not_dim", t.base, Vec::new()));
+                        }
                         PlainFit::Unguarded => return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base)),
                         // A view of the T#'s image as the stored form's dimension: `ViewForm` names it, and the view maker builds it (`viewform::form_view`).
                         PlainFit::No if view.is_some() => {
-                            if slot.mips {
+                            if slot.mips && !carry {
                                 return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base));
+                            }
+                            if slot.mips {
+                                taints.push(("image_type_not_dim", t.base, Vec::new()));
+                            }
+                            if view_owed {
+                                taints.push((refusal::SPEC_DIFFERS, t.base, Vec::new()));
                             }
                             let dim = view.unwrap_or(ImageDim::D2);
                             uses = uses.with_form(super::issue::seam::ViewForm::As(dim));
@@ -12953,6 +13024,53 @@ mod carry_tests {
         let mut strict = Unrun::default();
         let book = UnrunBook::replay(&mut strict);
         assert!(!book.carry() && !book.publishes_tainted() && !book.run_all());
+    }
+
+    /// Fixlist L7 (unit N21-DC), the site pinned: a descriptor word the dispatch's spec lookup reads (`dispatch_specs_of`) that an unknown or skipped
+    /// writer covers is refused `unrun_writer_read` by a reader with no `lax` log (the reader a live call had there before), and is read as the arena holds it
+    /// and logged for the taint at the dispatch's end by a reader with one (what a carrying call now has: `spec_reads_carry`). A word no writer covers reads
+    /// the same either way (the must-change-nothing word).
+    #[test]
+    fn a_descriptor_word_under_an_unknown_writer_is_refused_without_the_lax_log_and_logged_with_it() {
+        use super::super::issue::allwhy::what_if::wifrange::witnesses::{Memory, WORDS};
+        let mut memory = Memory::new();
+        memory.put(WORDS, &[1, 2, 3, 4]);
+        let stale = RangeSet::default();
+        let covering = LiveBook::default();
+        {
+            let mut book = covering.write();
+            book.cmd = 5;
+            book.note(GuestRange { base: WORDS + 4, len: 4 });
+        }
+        covering.mark();
+        let delta = Unrun::default();
+        let word = |addr: u64, lax: Option<&std::cell::RefCell<Vec<(u64, &'static str)>>>| {
+            let guest: super::super::guest::Guest<'_> = super::super::guest::GuestReader {
+                arena: &memory, stale: &stale, unrun: Some(BookRef::Live(&covering, &delta)), blanket: true, log: None, sub: None, lax, watch: (),
+            };
+            guest.word(addr)
+        };
+        let log = std::cell::RefCell::new(Vec::new());
+        assert_eq!(word(WORDS + 4, None).err().map(|e| e.verdict), Some(refusal::UNRUN_WRITER_READ));
+        assert!(word(WORDS + 4, Some(&log)).is_ok());
+        assert_eq!(log.borrow().iter().map(|&(addr, kind)| (addr, kind)).collect::<Vec<_>>(), vec![(WORDS + 4, refusal::UNRUN_WRITER_READ)]);
+        log.borrow_mut().clear();
+        assert!(word(WORDS, None).is_ok() && word(WORDS, Some(&log)).is_ok());
+        assert!(log.borrow().is_empty(), "a word no unknown writer covers is not logged");
+    }
+
+    /// The spec lookup's reads are lax exactly where the dispatch's own reader is (`lax = carry.then_some(..)`): a live call and a `--run-all` replay. A strict
+    /// replay and a call with no book keep the refusal (the must-change-nothing cases).
+    #[test]
+    fn the_spec_lookup_reads_lax_for_a_live_call_and_a_run_all_replay_only() {
+        let shared = LiveBook::default();
+        let delta = Unrun::default();
+        assert!(spec_reads_carry(Some(BookRef::Live(&shared, &delta))));
+        let run_all = Unrun { run_all: true, ..Default::default() };
+        assert!(spec_reads_carry(Some(BookRef::Plain(&run_all))));
+        let strict = Unrun::default();
+        assert!(!spec_reads_carry(Some(BookRef::Plain(&strict))));
+        assert!(!spec_reads_carry(None));
     }
 
     fn pair_rig(memory: &super::super::issue::allwhy::what_if::wifrange::witnesses::Memory) -> (Plan, Vec<u32>, Vec<Job>, u32) {

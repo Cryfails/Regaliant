@@ -42,6 +42,10 @@ use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff};
 use super::super::issue::allwhy::what_if::wifdraw::DrawRule;
 use super::super::resource::{Coverage, Resource as NativeResource, WriteDeclaration};
 
+/// G487 carry census name (unit N21-DC, L5): the owed cells of a compressed image the plan could not give were kept as the image holds them
+/// (`refill_keep_compressed`). Noted as `stand_in:image_guest_bytes_compressed_owed` beside the refusal it covers.
+pub(super) const COMPRESSED_OWED: &str = "image_guest_bytes_compressed_owed";
+
 const REFILL_PREFLIGHT: DrawRule = DrawRule::new("draw.target.refill_plan", "-", "Vulkan copy and image usage; ordered refill and overwrite ledger");
 
 use super::super::issue::allwhy::{Evidence, ImageCheck, ImageRegion, ImageResult, ImageStage, ImageWork};
@@ -1355,6 +1359,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
+    /// G487 carry (unit N21-DC, fixlist L5): the cells of the view `levels` and `layers` (first, count) of the compressed image at `base` are owed bytes the
+    /// plan cannot give (`image_guest_bytes_compressed`: the memory over the image holds what a buffer, CP, DMA or fill write or another resource's image
+    /// left, and no public source decodes DCC data bytes into this image's texels). The image keeps what it holds, as a Vulkan image does after another alias
+    /// wrote its memory (Vulkan, "Memory Aliasing": the contents are undefined until the image is written again, which the game does before it reads the image).
+    /// The debt of those cells is dropped (`refill_cleared`, so the next use does not ask again), the cells are counted as an owed read
+    /// (`stand_in:image_guest_bytes_compressed_owed` beside `image_guest_bytes_compressed`, the writers as roots: `note_stand_ins`), and the plan's own capped line
+    /// (`note_guest_compressed`) has named the first of them. Nothing is recorded and nothing is read from the arena. Only a live carry store asks it (`carrying()`); a
+    /// strict replay, the run-all stand-ins and every other use keep the refusal. Cost: one record lookup and one pass over the cells of the view.
+    pub(super) fn refill_keep_compressed(&mut self, base: u64, levels: (u32, u32), layers: (u32, u32)) {
+        if !self.refills.refill.stale.contains_key(&base) {
+            return;
+        }
+        self.refill_cleared(base, levels.0, levels.1, layers);
+        self.stand_note(COMPRESSED_OWED, base, name::IMAGE_GUEST_BYTES_COMPRESSED);
+    }
+
     /// Whether a record of `base` is still of the image the store holds there. An image made again since the marks (retired, replaced,
     /// parked and made anew) was made from the arena's bytes, which hold the write: its record is dropped. An image grown since carried
     /// its old layers over: the record is kept for the new image.
@@ -1411,7 +1431,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // The stencil layers other surfaces' writes left (ALIAS-09b) are filled before the image is used.
         self.stencil_refill(io, base)?;
         let caps = self.transfer_caps();
-        let Some(plan) = self.refill_plan_at(io.arena, base, levels, layers, caps, &super::gpudetile::available, write, Some(&*io.rec))? else { return Ok(()) };
+        let planned = match self.refill_plan_at(io.arena, base, levels, layers, caps, &super::gpudetile::available, write, Some(&*io.rec)) {
+            // G487 carry (unit N21-DC, L5): the owed cells of a compressed image are not refilled (`refill_keep_compressed`).
+            Err(why) if why == name::IMAGE_GUEST_BYTES_COMPRESSED && self.carrying() => {
+                self.refill_keep_compressed(base, levels, layers);
+                return Ok(());
+            }
+            other => other?,
+        };
+        let Some(plan) = planned else { return Ok(()) };
         self.refill_run(io, base, plan)
     }
 
@@ -1444,6 +1472,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let plan = match plan {
             Ok(Some(plan)) => plan,
             Ok(None) => return rdna::decide!(P, evaluation, "draw.target.refill_result.no_plan", Ok(())),
+            // G487 carry (unit N21-DC, L5): a target whose owed cells are compressed binds as it is, the cells counted (`refill_keep_compressed`).
+            Err(why) if why == name::IMAGE_GUEST_BYTES_COMPRESSED && self.carrying() => {
+                // (A live carry store keeps no seal evaluation: no decision id is spent on this arm.)
+                self.refill_keep_compressed(base, levels, layers);
+                return Ok(());
+            }
             Err(why) => return rdna::decide!(P, evaluation, "draw.target.refill_result.plan_refused", Err(why)),
         };
         match self.refill_run(io, base, plan) {
@@ -2857,5 +2891,80 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 || self.active.surfaces.get(&base).and_then(|e| e.stencil).is_some_and(|(plane, _)| self.refills.refill.stencil.contains(&plane)),
             RefillUse::Slots { epoch } => self.refill_slots_owed(epoch),
         })
+    }
+}
+
+/// Tests of the carry keep of a compressed image's owed cells (unit N21-DC, fixlist L5). Not run by the lane (G484).
+#[cfg(test)]
+pub(super) mod carry_compressed_tests {
+    use super::*;
+    use crate::gpu::native_frame::images::tests::refill::{entry, layout_of, Arn};
+    use crate::gpu::native_frame::issue::seam::fakes::NoteRecorder;
+    use crate::gpu::native_frame::issue::seam::HoleSink;
+
+    pub(in crate::gpu::native_frame::images) const BASE: u64 = 0x10_0000;
+
+    pub(in crate::gpu::native_frame::images) struct Quiet;
+    impl HoleSink for Quiet {
+        fn hole(&mut self, _h: Hole) {}
+    }
+
+    /// A store holding one RGBA8 surface at `BASE` (3 levels, 2 layers) whose cell (level 1, layer 0) a recorded buffer write left owed, and that became
+    /// DCC afterwards (`metadata`), so the plan refuses it as compressed. `carry` is the store's live-carry switch.
+    pub(in crate::gpu::native_frame::images) fn owed_compressed(carry: bool) -> (NativeImages, Arn) {
+        let layout = layout_of(27, 56, 512, 512, 3, 2);
+        let ss = layout.slice_size;
+        let mut s = NativeImages::new();
+        s.surf_insert(BASE, entry(BASE, layout, vk::Format::R8G8B8A8_UNORM, Made::Texture, 3, 2));
+        s.refills.transfer_caps = Some(TransferCaps::default());
+        let a = Arn::new(BASE, 4 * ss as usize);
+        let (lo, hi) = match s.active.surfaces[&BASE].reach(Some((1, 1, (0, 1)))) {
+            Reach::Spans(v) if v.len() == 1 => v[0],
+            other => panic!("a cell gives one span, not {other:?}"),
+        };
+        let r = GuestRange { base: lo, len: hi - lo };
+        a.record_device_write(r);
+        ImageStore::memory_written(&mut s, r);
+        s.active.surfaces.get_mut(&BASE).unwrap().metadata = true;
+        s.stand.carry = carry;
+        (s, a)
+    }
+
+    /// Strict (carry off): the owed compressed cell is refused by name, its debt stays, nothing is counted. Carry: the use is Ok, the cell's debt is dropped,
+    /// nothing is recorded, and the cell is counted as `stand_in:image_guest_bytes_compressed_owed` beside the refusal's own name.
+    #[test]
+    fn carry_keeps_an_owed_compressed_cell_as_held_and_counts_it_while_strict_still_refuses() {
+        let (mut s, a) = owed_compressed(false);
+        let (mut sink, mut rec) = (Quiet, NoteRecorder::default());
+        assert_eq!(s.refill_view_for_use(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (1, 1), (0, 1), false), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+        assert!(s.refills.refill.record(BASE).is_some(), "a refused use keeps the debt");
+        assert!(s.take_stand_ins().is_empty(), "strict counts nothing");
+        s.active.surfaces.clear();
+
+        let (mut s, a) = owed_compressed(true);
+        let (mut sink, mut rec) = (Quiet, NoteRecorder::default());
+        assert_eq!(s.refill_view_for_use(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (1, 1), (0, 1), false), Ok(()));
+        assert!(s.refills.refill.record(BASE).is_none(), "the owed cell is kept as held: its debt is dropped");
+        assert!(rec.0.is_empty(), "{:?}", rec.0);
+        let notes = s.take_stand_ins();
+        assert!(notes.contains(&(format!("stand_in:{COMPRESSED_OWED}"), BASE)), "{notes:?}");
+        assert!(notes.contains(&(name::IMAGE_GUEST_BYTES_COMPRESSED.to_string(), BASE)), "{notes:?}");
+        s.active.surfaces.clear();
+    }
+
+    /// Where it must change nothing: a carry store with no owed cell does nothing and counts nothing, and a cell outside the asked view keeps its debt.
+    #[test]
+    fn carry_keep_changes_nothing_where_no_asked_cell_is_owed() {
+        let (mut s, a) = owed_compressed(true);
+        let (mut sink, mut rec) = (Quiet, NoteRecorder::default());
+        // Level 2 holds no owed cell: the plan has nothing to refill and nothing is counted; the owed cell of level 1 keeps its debt.
+        assert_eq!(s.refill_view_for_use(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (2, 2), (0, 1), false), Ok(()));
+        assert!(s.take_stand_ins().is_empty());
+        assert!(s.refills.refill.record(BASE).is_some());
+        // A base the store does not hold has no debt at all.
+        assert_eq!(s.refill_view_for_use(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE + 0x2000_0000, (0, 0), (0, 1), false), Ok(()));
+        assert!(s.take_stand_ins().is_empty());
+        assert!(rec.0.is_empty(), "{:?}", rec.0);
+        s.active.surfaces.clear();
     }
 }

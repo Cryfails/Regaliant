@@ -2131,6 +2131,9 @@ mod reshape_meta_tests {
 }
 
 pub(super) const COLOR_CLEAR_CHANGED: &str = "color_attachment_clear_changed_before_recording";
+/// G487 carry census name (unit N21-DC): a colour target's partial DCC fill that could not be recorded was bound as the memory holds it
+/// (`finish_color_bind`). Noted as `stand_in:color_partial_fill_owed` beside `COLOR_CLEAR_CHANGED`.
+pub(super) const COLOR_PARTIAL_FILL_OWED: &str = "color_partial_fill_owed";
 /// A partial metadata fill's clear (a render pass and `vkCmdClearAttachments`: VUID-vkCmdBeginRendering-commandBuffer-cmdpool, VUID-vkCmdClearAttachments-commandBuffer-cmdpool)
 /// on a live compute queue whose device offers no graphics side batch (`Recorder::graphics_work_offered`): the fill stays the named hole.
 pub(super) const COLOR_CLEAR_QUEUE: &str = "color_attachment_clear_graphics_queue";
@@ -2601,8 +2604,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         let why = if why == metaclear::name::FILL_PARTIAL {
                             match self.partial_meta_clear(io, regs, slot, &target, meta) {
                                 Ok(()) => None,
+                                // G487 carry (unit N21-DC): a partial fill of a DCC range whose clear cannot be recorded because the clear changed before the recording
+                                // (`COLOR_CLEAR_CHANGED`: no command buffer, or the clear is no longer the decided one) binds the target as the memory holds it, with the
+                                // fill counted (`stand_in:color_partial_fill_owed` beside the reason): the filled part's clear is not applied and its pixels keep what the
+                                // image holds, as a Vulkan image does whose memory another alias wrote. Every other recording failure (a lost device, an unopened
+                                // buffer) and every non-carry bind keeps the refusal.
                                 Err(super::partclear::PartialClearError::Recording(why)) if matches!(meta.kind, MetaKind::Dcc { .. }) => {
-                                    break 'record Some(why);
+                                    if why == COLOR_CLEAR_CHANGED && self.carrying() {
+                                        self.stand_note(COLOR_PARTIAL_FILL_OWED, target.base, why);
+                                        None
+                                    } else {
+                                        break 'record Some(why);
+                                    }
                                 }
                                 Err(error) => Some(error.reason()),
                             }

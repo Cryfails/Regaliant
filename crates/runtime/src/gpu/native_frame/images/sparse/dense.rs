@@ -48,6 +48,7 @@ use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::{self as wf
 use super::super::*;
 use super::feed::MapLog;
 use super::{MapEvent, SparseOffer};
+use crate::gpu::native_frame::resource::{Backing, checked_end};
 use std::ops::Range;
 use rdna::seal::{Evaluation, EvaluationPolicy, Off, RowKey};
 
@@ -96,6 +97,182 @@ pub fn route_of(fallback: Option<&str>) -> Route {
     match fallback.and_then(|n| FALLBACKS.iter().find(|f| **f == n)) {
         Some(f) => Route::Dense(f),
         None => Route::Normal,
+    }
+}
+
+/// A dense replacement uses the old native image only where its bound
+/// backing survived. Every retained clip still needs a current content
+/// receipt and copy order. This plan grants neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame) enum MigrationSource {
+    Retain { old: Backing, current: Backing },
+    Import(Backing),
+    NonResident,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame) struct MigrationClip {
+    pub bytes: GuestRange,
+    pub source: MigrationSource,
+}
+
+#[derive(Debug)]
+pub(in crate::gpu::native_frame) struct MigrationUnit {
+    pub part: super::Part,
+    pub clips: Vec<MigrationClip>,
+}
+
+impl MigrationUnit {
+    /// Native same-format copies for a retained block or mip tail. A mixed
+    /// unit has no whole-unit copy. The recorder requires ordered source
+    /// receipts for every region before it records any of these copies.
+    pub(in crate::gpu::native_frame) fn retained_copies(
+        &self, record: &super::make::SparseRecord, primary: vk::ImageAspectFlags,
+    ) -> Result<Vec<vk::ImageCopy>, &'static str> {
+        use super::{Part, Tail, units::Place};
+        if !matches!(primary, vk::ImageAspectFlags::COLOR | vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+            return Err(name::PRT_BIND_GRANULARITY);
+        }
+        if self.clips.is_empty() || self.clips.iter().any(|clip| !matches!(clip.source, MigrationSource::Retain { .. })) {
+            return Ok(Vec::new());
+        }
+        let stencil = vk::ImageAspectFlags::STENCIL;
+        let (fs, geometry, aspects) = match self.part {
+            Part::Stencil(_) | Part::StencilTail(_) => {
+                let plane = record.extra.stencil.as_ref().ok_or(name::PRT_BIND_GRANULARITY)?;
+                (&plane.fs, &plane.levels, [stencil, vk::ImageAspectFlags::empty()])
+            }
+            _ if record.stencil.is_some() && record.extra.stencil.is_none() && primary == vk::ImageAspectFlags::DEPTH =>
+                (&record.fs, &record.geom, [primary, stencil]),
+            _ => (&record.fs, &record.geom, [primary, vk::ImageAspectFlags::empty()]),
+        };
+        let mut copies = Vec::new();
+        let mut copy = |mip, layer, count, [x, y, z]: [u32; 3], [width, height, depth]: [u32; 3]| {
+            for aspect in aspects.into_iter().filter(|aspect| !aspect.is_empty()) {
+                let subresource = vk::ImageSubresourceLayers::default().aspect_mask(aspect)
+                    .mip_level(mip).base_array_layer(layer).layer_count(count);
+                let offset = vk::Offset3D { x: x as i32, y: y as i32, z: z as i32 };
+                copies.push(vk::ImageCopy::default().src_subresource(subresource).dst_subresource(subresource)
+                    .src_offset(offset).dst_offset(offset).extent(vk::Extent3D { width, height, depth }));
+            }
+        };
+        match (self.part, record.place(self.part)) {
+            (_, Some(Place::Blocks { mip_level, array_layer, offset, extent, .. })) => {
+                copy(mip_level, array_layer, 1, offset, extent);
+            }
+            (Part::Tail(Tail { layer }) | Part::StencilTail(Tail { layer }), Some(Place::Opaque { .. })) => {
+                let (first, last) = super::units::part_levels(fs, record.levels, self.part);
+                let (layer, count) = if fs.single_miptail() { (0, record.layers) } else { (layer, 1) };
+                for level in first..=last {
+                    let geom = geometry.get(level as usize).ok_or(name::PRT_BIND_GRANULARITY)?;
+                    copy(level, layer, count, [0; 3], [geom.texel_w, geom.texel_h, geom.depth]);
+                }
+            }
+            _ => return Err(name::PRT_BIND_GRANULARITY),
+        }
+        Ok(copies)
+    }
+}
+
+/// Snapshots for the one failed sparse image, ordered by guest address.
+/// `before` contains only backing still bound to the old native image. O
+/// must have checked intervening changes and retained the same mapping for
+/// any source offered from it. `after` and `unmapped` describe one current
+/// map snapshot including every plane; a gap in proof is not a sparse hole.
+pub(in crate::gpu::native_frame) struct MigrationMap<'a> {
+    pub generation: u64,
+    pub before: &'a [Backing],
+    pub after: &'a [Backing],
+    pub unmapped: &'a [GuestRange],
+}
+
+impl MigrationMap<'_> {
+    /// The late refusal leaves the old Vulkan binds intact. Classify the
+    /// old image's actual blocks and tails before allocating a dense image.
+    /// A cut through a unit stays split: the recorder must use native texel
+    /// coverage or a real producer for each clip, or leave the bind refused.
+    pub(in crate::gpu::native_frame) fn plan(
+        &self, why: &'static str, record: &super::make::SparseRecord, planes: &super::host::ImagePlanes,
+    ) -> Result<Vec<MigrationUnit>, &'static str> {
+        use super::Residency;
+        use crate::gpu::native_frame::images::alias::{run_bytes, validate_runs};
+        if why != name::PRT_BIND_GRANULARITY { return Err(why); }
+        if (record.layers, record.levels, &record.fs) != (planes.primary.layers, planes.primary.levels, &planes.primary.fs)
+            || record.block_mode != super::units::block_mode(&planes.primary.layout, &record.fs)
+            || record.units.is_empty()
+        {
+            return Err(why);
+        }
+        validate_runs(self.before)?;
+        validate_runs(self.after)?;
+        if self.after.iter().any(|run| run.mark.map != self.generation)
+            || self.before.iter().any(|run| run.mark.map > self.generation)
+        {
+            return Err("resource_alias_unproven");
+        }
+        let mut end = 0;
+        for &gap in self.unmapped {
+            if gap.base < end { return Err("resource_alias_unproven"); }
+            end = checked_end(gap)?;
+            let first = self.after.partition_point(|&run| run_bytes(run).base + run_bytes(run).len <= gap.base);
+            if self.after.get(first).is_some_and(|&run| run_bytes(run).base < end) {
+                return Err("resource_alias_unproven");
+            }
+        }
+
+        let mut plan = Vec::new();
+        for &(part, residency) in &record.units {
+            if matches!(part, super::Part::Meta(_)) { continue; }
+            if !record.place(part).is_some_and(|place| place.bytes() > 0) { return Err(why); }
+            let ranges = super::units::replay_unit_ranges(planes, part).ok_or(why)?;
+            let mut clips = Vec::new();
+            for (lo, hi) in ranges {
+                if lo >= hi { return Err(why); }
+                self.split(lo, hi, residency == Residency::Resident, &mut clips)?;
+            }
+            if clips.is_empty() { return Err(why); }
+            plan.push(MigrationUnit { part, clips });
+        }
+        if plan.is_empty() { return Err(why); }
+        Ok(plan)
+    }
+
+    fn split(&self, mut at: u64, end: u64, bound: bool, clips: &mut Vec<MigrationClip>) -> Result<(), &'static str> {
+        use crate::gpu::native_frame::images::alias::{run_bytes, same_mapping};
+        let run_end = |run| { let bytes = run_bytes(run); bytes.base + bytes.len };
+        let gap_end = |gap: GuestRange| gap.base + gap.len;
+        let mut old_index = self.before.partition_point(|&run| run_end(run) <= at);
+        let mut new_index = self.after.partition_point(|&run| run_end(run) <= at);
+        let mut gap_index = self.unmapped.partition_point(|&gap| gap_end(gap) <= at);
+        while at < end {
+            let current = self.after.get(new_index).copied().filter(|&run| run_bytes(run).base <= at);
+            let gap = self.unmapped.get(gap_index).copied().filter(|gap| gap.base <= at);
+            let (next, source) = if let Some(current) = current {
+                let old = if bound { self.before.get(old_index).copied() } else { None };
+                let next = old.map_or(end, |run| {
+                    let start = run_bytes(run).base;
+                    if at < start { start } else { run_end(run) }
+                }).min(end).min(run_end(current));
+                let bytes = GuestRange { base: at, len: next - at };
+                let current = current.clip(bytes)?;
+                let old = old.filter(|&run| run_bytes(run).base <= at).map(|run| run.clip(bytes)).transpose()?;
+                let source = match old {
+                    Some(old) if same_mapping(old, current) && old.watch <= current.watch => MigrationSource::Retain { old, current },
+                    _ => MigrationSource::Import(current),
+                };
+                (next, source)
+            } else if let Some(gap) = gap {
+                (end.min(gap_end(gap)), MigrationSource::NonResident)
+            } else {
+                return Err(hole::ARENA_GAP);
+            };
+            clips.push(MigrationClip { bytes: GuestRange { base: at, len: next - at }, source });
+            at = next;
+            while self.before.get(old_index).is_some_and(|&run| run_end(run) <= at) { old_index += 1; }
+            if self.after.get(new_index).is_some_and(|&run| run_end(run) <= at) { new_index += 1; }
+            if self.unmapped.get(gap_index).is_some_and(|&gap| gap_end(gap) <= at) { gap_index += 1; }
+        }
+        Ok(())
     }
 }
 

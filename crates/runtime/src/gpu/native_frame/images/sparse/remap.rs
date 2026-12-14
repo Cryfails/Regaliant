@@ -181,6 +181,38 @@ fn take_sparse_incarnation<'a, P: EvaluationPolicy>(
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// D calls this before replacing the sparse image or releasing its binds.
+    /// The refusal belongs to this exact image and queued no state change.
+    pub(in crate::gpu::native_frame::images) fn late_dense_migration(
+        &self, base: u64, change: &ImageChange, map: &super::dense::MigrationMap<'_>,
+    ) -> Result<Vec<super::dense::MigrationUnit>, &'static str> {
+        let why = change.refusal.unwrap_or(name::PRT_BIND_GRANULARITY);
+        if change.refusal != Some(name::PRT_BIND_GRANULARITY) || change.bind_value != 0
+            || !change.mapped.is_empty() || !change.unmapped.is_empty() || !change.tails.is_empty()
+            || change.generation != map.generation
+        {
+            return Err(why);
+        }
+        let entry = self.active.surfaces.get(&base)
+            .filter(|entry| entry.sparse == Some(change.id) && entry.image == change.image)
+            .ok_or(why)?;
+        let record = self.sparse.record(change.id)
+            .filter(|record| record.image == entry.image && record.layers == entry.layers && record.levels == entry.levels)
+            .ok_or(why)?;
+        let planes = super::host::ImagePlanes {
+            primary: super::host::ImageUnits {
+                layout: entry.layout.as_ref().map_err(|err| err.name())?.clone(),
+                base,
+                levels: entry.levels,
+                layers: entry.layers,
+                fs: record.fs,
+            },
+            stencil: record.stencil.as_deref().cloned(),
+            meta: record.extra.meta,
+        };
+        map.plan(why, record, &planes)
+    }
+
     #[inline(always)]
     fn apply_map_phase(
         &mut self, io: &mut Io<'_>, row: RowKey<'static>, phase: MapPhase<'_>,

@@ -3817,6 +3817,15 @@ fn fill_log(user: &[u32], el: Option<&FillElement>, groups: Groups) {
 }
 
 /// A fill kernel's fill left out over an image (`image_fill_color`): the first 30 logged.
+/// `DS_NATIVE_FILL_WIDE=0` (A/B): a fill kernel's strided element is written into an image only
+/// when it is one texel, as before 2026-12-14. On: an element of several texels too, each texel
+/// its own bytes. Three faulty players' 0.2.0 sessions (the RTX 5070 Ti's flickering, a 3070 Ti's
+/// fog glitches, GitHub issue 61) left such fills out, over R8, R8G8 and R32 images.
+fn fill_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_FILL_WIDE").ok().as_deref() != Some("0"))
+}
+
 fn fill_skip_log(k: &crate::gpu::images::ImageKey, el: &FillElement, why: &str) {
     static N: AtomicU64 = AtomicU64::new(0);
     if N.fetch_add(1, Ordering::Relaxed) < 30 {
@@ -23318,20 +23327,43 @@ impl Lister {
                 // (An element every `stride` bytes, a texel each: the texels the image's swizzle
                 // puts at its offsets written alone. The title resets HBAO's history so, (1, 1)
                 // every 256 bytes: one texel an 8x4 tile.)
-                match self.img.strided_texels(&k, base, c.stride, c.size as usize, unit) {
-                    Some(list) if !list.is_empty() => {
-                        let Some(img) = self.img.images.get(&k) else { continue };
-                        self.ex.store_texels(&img.n, &list[..], &c.bytes[..c.size as usize])?;
-                        self.stats.fill_strided += 1;
-                        static NS: AtomicU64 = AtomicU64::new(0);
-                        if NS.fetch_add(1, Ordering::Relaxed) < 20 {
-                            crate::info!("native exec: a fill by {writer:016x} of {base:#x}+{len:#x} (an element of {} bytes {:02x?} every {} bytes) writes {} texels of {:#x} {}x{}x{} {:?} at flip {}", c.size, &c.bytes[..c.size as usize], c.stride, list.len(), k.base, k.width, k.height, k.layers, k.format, self.flips);
+                // (An element of several texels, a position at a time: each position's texels take
+                // its bytes, positions with the same bytes together. `DS_NATIVE_FILL_WIDE=0`: an
+                // element of one texel alone, as before 2026-12-14.)
+                let el = &c.bytes[..c.size as usize];
+                let wide = fill_wide() && unit > 0 && el.len() % unit == 0;
+                let subs: Vec<usize> = if wide { (0..el.len()).step_by(unit).collect() } else if el.len() == unit { vec![0] } else { Vec::new() };
+                let mut lists: Vec<(Vec<u8>, Vec<(u32, u32, u32, u32)>)> = Vec::new();
+                let mut whole = !subs.is_empty();
+                for &sub in &subs {
+                    match self.img.strided_texels(&k, base, c.stride, c.size as usize, unit, sub) {
+                        Some(list) => {
+                            let v = el[sub..sub + unit].to_vec();
+                            match lists.iter_mut().find(|x| x.0 == v) {
+                                Some(x) => x.1.extend_from_slice(&list[..]),
+                                None => lists.push((v, list.to_vec())),
+                            }
+                        }
+                        None => {
+                            whole = false;
+                            break;
                         }
                     }
-                    _ => {
-                        self.stats.fill_uneven += 1;
-                        fill_skip_log(&k, &c, "its texels are not all alike");
+                }
+                let n: usize = lists.iter().map(|x| x.1.len()).sum();
+                if whole && n > 0 {
+                    let Some(img) = self.img.images.get(&k) else { continue };
+                    for (v, list) in &lists {
+                        self.ex.store_texels(&img.n, &list[..], v)?;
                     }
+                    self.stats.fill_strided += 1;
+                    static NS: AtomicU64 = AtomicU64::new(0);
+                    if NS.fetch_add(1, Ordering::Relaxed) < 20 {
+                        crate::info!("native exec: a fill by {writer:016x} of {base:#x}+{len:#x} (an element of {} bytes {:02x?} every {} bytes) writes {n} texels of {:#x} {}x{}x{} {:?} at flip {}", c.size, el, c.stride, k.base, k.width, k.height, k.layers, k.format, self.flips);
+                    }
+                } else {
+                    self.stats.fill_uneven += 1;
+                    fill_skip_log(&k, &c, "its texels are not all alike");
                 }
                 continue;
             };

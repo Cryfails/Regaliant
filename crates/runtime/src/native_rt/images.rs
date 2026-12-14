@@ -418,7 +418,7 @@ pub struct Reg {
     bc_over_seen: HashSet<(u64, u64)>,
     /// The texels a strided store reaches (`strided_texels`), by image, swizzle mode, stride and
     /// the image's offset from the store's start.
-    strided: HashMap<(ImageKey, u32, u32, u64), std::sync::Arc<Vec<(u32, u32, u32, u32)>>>,
+    strided: HashMap<(ImageKey, u32, u32, u64, usize), std::sync::Arc<Vec<(u32, u32, u32, u32)>>>,
     /// The guest memory an image spans, from a T# of it (`own_span`), by key.
     spans: HashMap<ImageKey, u64>,
     /// The images traced programs sample (`DS_NATIVE_EXEC_TRACE`), for `note_buffer_stores`.
@@ -4059,16 +4059,20 @@ impl Reg {
     /// are their own, apart from the mirror).
     /// The texels (level, layer, x, y) of `k` whose first byte a strided store reaches: an element
     /// of `size` bytes every `stride` bytes from `from`, placed by the image's swizzle (its T#'s,
-    /// from the views bound so far, `sw_mode_of`). None when its T# or layout is unknown, the
-    /// element is not one texel, or the image is 3D, depth or block-compressed. Cached: the title
-    /// resets the same history images this way again and again.
-    pub fn strided_texels(&mut self, k: &ImageKey, from: u64, stride: u32, size: usize, unit: usize) -> Option<std::sync::Arc<Vec<(u32, u32, u32, u32)>>> {
-        if k.ty3d || size != unit || unit == 0 || !unit.is_power_of_two() || stride == 0 || stride as usize % unit != 0 || k.base < from || block_format(k.format) || crate::gpu::images::is_depth(k.format) {
+    /// from the views bound so far, `sw_mode_of`): the texels starting `sub` bytes into an element
+    /// (an element of several texels written a position at a time, two 4-byte ints over an R32
+    /// image or 8 bytes over an R8 one among them: until
+    /// 2026-12-14 only an element of one texel, the others' fills left out, the history kept old
+    /// bytes in three faulty players' sessions). None when its T# or layout is unknown, the element
+    /// is not whole texels, or the image is 3D, depth or block-compressed. Cached: the title resets
+    /// the same history images this way again and again.
+    pub fn strided_texels(&mut self, k: &ImageKey, from: u64, stride: u32, size: usize, unit: usize, sub: usize) -> Option<std::sync::Arc<Vec<(u32, u32, u32, u32)>>> {
+        if k.ty3d || unit == 0 || size % unit != 0 || size == 0 || size > stride as usize || sub % unit.max(1) != 0 || sub >= size || !unit.is_power_of_two() || stride == 0 || stride as usize % unit != 0 || k.base < from || block_format(k.format) || crate::gpu::images::is_depth(k.format) {
             return None;
         }
         let sw = self.sw_mode_of(k)?;
         let rel = k.base - from;
-        let key = (*k, sw, stride, rel);
+        let key = (*k, sw, stride, rel, sub);
         if let Some(v) = self.strided.get(&key) {
             return Some(v.clone());
         }
@@ -4079,7 +4083,7 @@ impl Reg {
             for layer in 0..k.layers.max(1) {
                 for y in 0..h {
                     for x in 0..w {
-                        if (lay.offset(level as usize, layer, x, y) + rel) % stride as u64 == 0 {
+                        if (lay.offset(level as usize, layer, x, y) + rel) % (stride as u64) == sub as u64 {
                             out.push((level, layer, x, y));
                         }
                     }

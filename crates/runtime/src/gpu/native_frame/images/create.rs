@@ -2534,8 +2534,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// kernel) leaves the memory as it is. Either way the layer is counted as an owed read (`stand_in:two_homes_owed` beside `image_two_homes`,
     /// with the writers of the surface as roots). Err only through the recorder, which the next record sees. Cost: nothing without a second
     /// home; else one write-back (about 3 times the layer's bytes of GPU work).
+    ///
+    /// Unit N2b: the range is remembered as written back for this command (`CarryMemo::note_synced`), so `carry_home_resolved` is true for it and
+    /// the cell planners (`carry_plan`, `carry_stencil_plan`) take the cell from the memory instead of blocking it `image_two_homes`. A write-back the
+    /// store refused is remembered too (the memory stays as it is, the game's own bytes) and counted by itself (`stand_in:two_homes_unsynced_owed`).
     pub(in crate::gpu::native_frame::images) fn carry_two_homes(&mut self, io: &mut Io<'_>, base: u64, range: GuestRange) {
-        let _ = self.sync_to_arena_of(io, range);
+        let synced = self.sync_to_arena_of(io, range);
+        let stamp = self.carry_stamp();
+        self.stand.carry_specs.note_synced(range.base, range.base.saturating_add(range.len), stamp, synced.is_ok());
+        if synced.is_err() {
+            self.stand_note(TWO_HOMES_UNSYNCED_OWED, base, name::IMAGE_TWO_HOMES);
+        }
         self.stand_note(TWO_HOMES_OWED, base, name::IMAGE_TWO_HOMES);
     }
 
@@ -2857,6 +2866,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
 /// The census name of a layer made from memory over bytes another image holds newer (`carry_two_homes`, G487 carry): `stand_in:two_homes_owed`.
 pub(in crate::gpu::native_frame::images) const TWO_HOMES_OWED: &str = "two_homes_owed";
+/// The census name of a two-homes write-back the store refused (`carry_two_homes`, unit N2b): the layer is made from the memory as it stands.
+pub(in crate::gpu::native_frame::images) const TWO_HOMES_UNSYNCED_OWED: &str = "two_homes_unsynced_owed";
 
 /// Takes the names of a read refused because the bytes are a GPU write out of `names`; true when either was there.
 ///
@@ -2947,6 +2958,41 @@ mod route_tests {
         s.stand.on = false;
         s.stand.carry = false;
         assert!(!s.carrying());
+    }
+
+    /// G487 carry (unit N2b): `carry_two_homes` remembers the range it wrote the other home back over, for the command that wrote it back only, so
+    /// `carry_home_resolved` (the hook of `carry_plan` and `carry_stencil_plan`) answers yes for that range and any part of it, no for a range it did not cover
+    /// whole, no for the next command or frame, and no with carry off or the run-all stand-ins on. It counts the layer owed once per call.
+    #[test]
+    fn n20n2b_carry_two_homes_remembers_the_range_it_wrote_back_for_this_command_only() {
+        use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder};
+        const BASE: u64 = 0x1000_0000;
+        let arena = OneRun { base: BASE, bytes: vec![0; 0x4000], save_holes: Vec::new() };
+        let range = GuestRange { base: BASE + 0x1000, len: 0x2000 };
+        let (lo, hi) = (range.base, range.base + range.len);
+        let mut s = NativeImages::new();
+        s.stand.carry = true;
+        assert!(!s.carry_home_resolved(BASE, lo, hi), "nothing was written back yet");
+        let (mut rec, mut holes) = (NoteRecorder::default(), HoleList::default());
+        s.carry_two_homes(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, BASE, range);
+        assert!(s.carry_home_resolved(BASE, lo, hi), "the range itself");
+        assert!(s.carry_home_resolved(BASE, lo + 0x100, hi - 0x100), "a part of it");
+        assert!(!s.carry_home_resolved(BASE, lo - 0x100, hi), "a range that starts before it");
+        assert!(!s.carry_home_resolved(BASE, lo, hi + 0x100), "a range that ends after it");
+        assert_eq!(s.stand.notes.iter().filter(|(k, _)| k == &format!("stand_in:{TWO_HOMES_OWED}")).count(), 1);
+        // Must change nothing: another command or frame meets the history again, and neither carry off nor the stand-ins resolve anything.
+        s.contents.ledger.cmd += 1;
+        assert!(!s.carry_home_resolved(BASE, lo, hi), "the next command");
+        s.contents.ledger.cmd -= 1;
+        s.contents.frame_no += 1;
+        assert!(!s.carry_home_resolved(BASE, lo, hi), "the next frame");
+        s.contents.frame_no -= 1;
+        assert!(s.carry_home_resolved(BASE, lo, hi));
+        s.stand.on = true;
+        assert!(!s.carry_home_resolved(BASE, lo, hi), "run-all stand-ins are not carry");
+        s.stand.on = false;
+        s.stand.carry = false;
+        assert!(!s.carry_home_resolved(BASE, lo, hi), "carry off");
     }
 
     /// A run whose bytes a GPU write covers: the read is refused by the given name (the saved host's or the live host's), the device holds the bytes.

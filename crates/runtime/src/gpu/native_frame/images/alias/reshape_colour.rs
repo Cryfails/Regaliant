@@ -158,6 +158,29 @@ pub(super) fn route(f: &Facts) -> Route {
     }
 }
 
+/// G487 carry (unit N2b): the first fact `route` would refuse a read for, once the held image's compression is not a fact (its plain texels are written
+/// back, see `carry_colour_reimport`); None where `route` gives `Parked` or `Reimport`. A carried read goes without the fact and is counted by its name
+/// (`colour_reimport_<fact>_owed`). The facts are the ones `route` tests, in its order: `held_unrecorded` (a writer of the held image was refused or
+/// skipped: the engine's image holds what the writers that ran left), `held_unproven` (a created hole, an earlier shape's writer, an incomplete or stale
+/// image: the image holds what it holds), `asked_size_unknown` (no lower bound of the asked image is known: its bytes are read from the memory whole),
+/// `tail_beyond_held` (a tail another image holds: the memory is read as it stands after the write-back). Pure.
+pub(super) fn carry_missing(f: &Facts) -> Option<&'static str> {
+    if f.restore.is_some() {
+        return None;
+    }
+    if !f.recorded {
+        return Some("held_unrecorded");
+    }
+    if !f.clean {
+        return Some("held_unproven");
+    }
+    match f.asked_min {
+        None => Some("asked_size_unknown"),
+        Some(n) if n > f.held_len && !f.tail_in_arena => Some("tail_beyond_held"),
+        Some(_) => None,
+    }
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// The facts of a refused colour read of `ask` at `base`, with the tail of the asked image past the held range (empty when it fits). None where
     /// there is no held image with a range.
@@ -198,15 +221,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     /// G487 carry (live): whether a colour read of another shape of the written image at `base` is served, as the memory itself is the transfer:
-    /// the held image's plain texels are written back to the arena (`reshape_sync_for`), the held image is parked and the new image reads the
-    /// memory through its own layout (the creation fill). Served when the facts of the read give `Route::Parked` or `Route::Reimport` (`route`:
-    /// the held image recorded and clean, and every byte of the asked image past the held range the arena's). The held image's compression is
-    /// not a fact here: the engine keeps no DCC or HTILE, its image holds the surface's plain texels, and the write-back gives them as a raw reader
-    /// of the memory means to see them (`guestsync`, best evidence G391: PAL and Mesa decompress before any raw access; the console's compressed
-    /// bytes are not public, so none are made). A read whose route is still a `Route::Refuse` keeps its refusal: an unrecorded or unclean held
-    /// image has no proven texels to move, a tail another image holds is not the arena's, and a shape of no known size cannot be placed. False
-    /// with carry off, for a write, a plane or a stencil read, and for a read of the held shape itself. Cost: one fact collection
-    /// (`colour_reshape_facts`), only for a colour read of another shape.
+    /// whatever plain texels the held image holds are written back to the arena (`reshape_sync_for`), the held image is parked and the new image reads
+    /// the memory through its own layout (the creation fill). Served for every read the store can place (a held image with a range and its reshape
+    /// facts): the held image's compression is not a fact (the engine keeps no DCC or HTILE, its image holds the surface's plain texels, and the write-back
+    /// gives them as a raw reader of the memory means to see them: `guestsync`, best evidence G391, PAL and Mesa decompress before any raw access; the
+    /// console's compressed bytes are not public, so none are made), and neither is any other fact of `route` (unit N2b, owner G487: a command is never
+    /// skipped for a missing proof). An unrecorded or unclean held image gives the texels the writers that ran left, the memory then holds the rest as it
+    /// is; a shape of unknown size reads the memory whole; a tail another image holds is the memory after the write-back. Each missing fact is counted by
+    /// name (`carry_colour_missing`). False with carry off, for a write, a plane or a stencil read, for a read of the held shape itself, and where there
+    /// is no held range to place. Cost: one fact collection (`colour_reshape_facts`), only for a colour read of another shape.
     pub(super) fn carry_colour_reimport(&self, base: u64, ask: &AskedShape) -> bool {
         if !self.carrying() || ask.write || ask.plane_of_held || ask.stencil {
             return false;
@@ -215,8 +238,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if family_of(e) == ask.family {
             return false;
         }
-        self.colour_reshape_facts(base, ask)
-            .is_some_and(|(facts, ..)| !matches!(route(&Facts { compressed: false, ..facts }), Route::Refuse(_)))
+        // A parked image of the asked shape comes back as itself (`Route::Parked`): that read is not carried here.
+        self.colour_reshape_facts(base, ask).is_some_and(|(facts, ..)| facts.restore.is_none())
+    }
+
+    /// The first fact (`carry_missing`) a carried colour read goes without, for its count. None: every fact held, or no read to carry.
+    pub(super) fn carry_colour_missing(&self, base: u64, ask: &AskedShape) -> Option<&'static str> {
+        self.colour_reshape_facts(base, ask).and_then(|(facts, ..)| carry_missing(&facts))
     }
 
     /// The live note of a colour read of another shape that the store refuses (`read_reshape_served_for` returns false for it, `reshape_of` said
@@ -287,6 +315,37 @@ mod tests {
         assert_eq!(route(&facts()), Route::Reimport);
         assert_eq!(route(&Facts { asked_min: Some(0x70_8000), tail_in_arena: true, ..facts() }), Route::Reimport);
         assert_eq!(route(&Facts { restore: Some(1), compressed: true, recorded: false, ..facts() }), Route::Parked(1));
+    }
+
+    /// G487 carry (unit N2b): each fact `route` refuses a read for is named by `carry_missing`, in the same order, with the compression left out; a parked
+    /// target and a read whose facts all hold are named nothing.
+    #[test]
+    fn carry_missing_names_the_first_fact_a_carried_read_goes_without() {
+        assert_eq!(carry_missing(&facts()), None, "a plain recorded image holding the asked image whole");
+        assert_eq!(carry_missing(&Facts { compressed: true, ..facts() }), None, "compression is not a fact of the carry");
+        assert_eq!(carry_missing(&Facts { restore: Some(0), recorded: false, clean: false, asked_min: None, ..facts() }), None, "a parked target comes back first");
+        assert_eq!(carry_missing(&Facts { recorded: false, clean: false, asked_min: None, ..facts() }), Some("held_unrecorded"));
+        assert_eq!(carry_missing(&Facts { clean: false, asked_min: None, ..facts() }), Some("held_unproven"));
+        assert_eq!(carry_missing(&Facts { asked_min: None, tail_in_arena: false, ..facts() }), Some("asked_size_unknown"));
+        assert_eq!(carry_missing(&Facts { asked_min: Some(0x70_8000), tail_in_arena: false, ..facts() }), Some("tail_beyond_held"));
+        assert_eq!(carry_missing(&Facts { asked_min: Some(0x70_8000), tail_in_arena: true, ..facts() }), None);
+        // The order is `route`'s own: wherever route refuses, carry_missing names a fact; wherever it does not, none.
+        for compressed in [false, true] {
+            for recorded in [false, true] {
+                for clean in [false, true] {
+                    for asked_min in [None, Some(0x38_4000), Some(0x70_8000)] {
+                        for tail_in_arena in [false, true] {
+                            let f = Facts { restore: None, compressed, recorded, clean, held_len: HELD, asked_min, tail_in_arena };
+                            let strict = route(&Facts { compressed: false, ..f });
+                            assert_eq!(carry_missing(&f).is_some(), matches!(strict, Route::Refuse(_)), "{f:?}");
+                            if let (Some(c), Route::Refuse(r)) = (carry_missing(&f), strict) {
+                                assert_eq!(c, r, "{f:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Negative: the #3511 facts (compressed RGBA8 of 0x3c0000 under a 0x708000 RGBA16F ask, nothing parked) name the compressed bytes first, and

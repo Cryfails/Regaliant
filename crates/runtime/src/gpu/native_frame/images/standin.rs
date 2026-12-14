@@ -70,6 +70,9 @@ pub(in crate::gpu::native_frame::images) struct CarryPlan {
     /// An earlier writer of unknown extent may have reached the image (`Entry::incomplete`): the cells no recorded writer covered are taken and counted
     /// (`CARRY_INCOMPLETE_OWED`).
     pub incomplete: bool,
+    /// G487 carry (unit N2b): the byte windows `[a, b)` of the cells that `two_homes` blocked and `carry_home_resolved` had not resolved yet. `carry_upload` writes
+    /// the other home of each back (`carry_two_homes`) and plans again, so no cell stays blocked by `image_two_homes`.
+    pub homes: Vec<(u64, u64)>,
 }
 
 /// The commands a read of `addr` that a refused or tainted writer owes comes from: the stand-in note of such a read
@@ -98,6 +101,54 @@ pub(in crate::gpu::native_frame) fn note_stand_ins(unrun: &mut UnrunBook<'_>, no
     }
 }
 
+/// G487 carry memo of the store (units N3 and N2b): the DCC spec kept per base (`spec_face`, a `HashMap` by dereference, so every use of `carry_specs` as a map
+/// reads as before) and the byte ranges `carry_two_homes` wrote the other home back over (`carry_home_resolved`). A range is resolved only for the command that
+/// wrote it back (the frame number and command id are its stamp): a later command meets the history again.
+#[derive(Default)]
+pub(in crate::gpu::native_frame::images) struct CarryMemo {
+    specs: HashMap<u64, TextureSpec>,
+    /// (first byte, end, (frame, command) of the write-back, whether the write-back was recorded). At most `CARRY_SYNCED_CAP`.
+    synced: Vec<(u64, u64, (u64, u64), bool)>,
+}
+
+/// How many written-back ranges `CarryMemo` keeps for one command (a command meets a handful of two-home ranges).
+const CARRY_SYNCED_CAP: usize = 64;
+
+impl std::ops::Deref for CarryMemo {
+    type Target = HashMap<u64, TextureSpec>;
+    fn deref(&self) -> &Self::Target {
+        &self.specs
+    }
+}
+
+impl std::ops::DerefMut for CarryMemo {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.specs
+    }
+}
+
+impl CarryMemo {
+    /// `[a, b)` was written back to the arena by the command `stamp` (`ok`: the write-back was recorded; false: the store refused it and the memory stays as
+    /// it is). Ranges of an earlier command are dropped first. Pure bookkeeping.
+    pub(in crate::gpu::native_frame::images) fn note_synced(&mut self, a: u64, b: u64, stamp: (u64, u64), ok: bool) {
+        self.synced.retain(|s| s.2 == stamp);
+        if self.synced.len() >= CARRY_SYNCED_CAP {
+            self.synced.remove(0);
+        }
+        self.synced.push((a, b, stamp, ok));
+    }
+
+    /// Whether one write-back of command `stamp` covers `[a, b)` whole. Pure.
+    pub(in crate::gpu::native_frame::images) fn resolved(&self, a: u64, b: u64, stamp: (u64, u64)) -> bool {
+        self.synced.iter().any(|s| s.2 == stamp && s.0 <= a && b <= s.1)
+    }
+
+    /// Whether the write-back of command `stamp` that covers `[a, b)` was recorded (not refused). False where none covers it. Pure.
+    pub(in crate::gpu::native_frame::images) fn recorded(&self, a: u64, b: u64, stamp: (u64, u64)) -> bool {
+        self.synced.iter().any(|s| s.2 == stamp && s.0 <= a && b <= s.1 && s.3)
+    }
+}
+
 /// The state of the stand-ins: off unless `--run-all`.
 #[derive(Default)]
 pub(in crate::gpu::native_frame::images) struct State {
@@ -111,7 +162,7 @@ pub(in crate::gpu::native_frame::images) struct State {
     /// G487 carry (unit N3): the spec of the last DCC T# met at each base (`spec_face`), kept so the keys of a compressed image made earlier can be retaken
     /// for the levels it never held (`carry_keys_for`; `NativeImages::carry_keys_start` needs a `TextureSpec`). Carry only, one entry per base, at most
     /// `CARRY_SPEC_CAP` of them.
-    pub carry_specs: HashMap<u64, TextureSpec>,
+    pub carry_specs: CarryMemo,
     /// (kind, address): `stand_in:<name>` and the hole it covers, drained by the consumer after each command.
     pub notes: Vec<(String, u64)>,
     /// A counter that grows with every recorded or noted write: a side image copied at an earlier value is stale.
@@ -416,6 +467,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 } else if arena.save_hole(r).is_some() {
                     plan.blocked.get_or_insert(CARRY_NO_MEMORY);
                 } else if self.two_homes(arena, base, a, b) && !self.carry_home_resolved(base, a, b) {
+                    plan.homes.push((a, b));
                     plan.blocked.get_or_insert(name::IMAGE_TWO_HOMES);
                 } else {
                     plan.owed |= self.refills.voided.overlaps(a, b) || ledger.homes.has_skipped_writer(a, b);
@@ -426,12 +478,38 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(plan)
     }
 
-    /// The hook for unit N2 (two homes of one memory, `image_two_homes`): whether the other image's newer bytes of `a..b` were already written to the
-    /// game's memory (the newer home synced by the guest sync's tile path), so the bytes the arena holds there are the newest and the cell can be taken
-    /// from them. N2 makes this true for the ranges it synced and removes `IMAGE_TWO_HOMES` from `blocked` in effect; until then no range is resolved
-    /// and the cell stays blocked and named, as before. Pure.
-    pub(in crate::gpu::native_frame::images) fn carry_home_resolved(&self, _base: u64, _a: u64, _b: u64) -> bool {
-        false
+    /// Whether the other image's newer bytes of `a..b` were already written to the game's memory by this command (`carry_two_homes`, the guest sync's
+    /// write-back: the newer home synced to the arena), so the bytes the arena holds there are the newest and the cell can be taken from them. True only
+    /// under live carry, for a range one write-back of this same command covers whole (frame and command id are the stamp). `carry_plan` and
+    /// `carry_stencil_plan` take the cell then instead of blocking it `image_two_homes`. Pure; cost: a scan of at most `CARRY_SYNCED_CAP` entries.
+    pub(in crate::gpu::native_frame::images) fn carry_home_resolved(&self, _base: u64, a: u64, b: u64) -> bool {
+        self.carrying() && self.stand.carry_specs.resolved(a, b, self.carry_stamp())
+    }
+
+    /// The stamp of the command being decided: what `CarryMemo` keeps a written-back range for. Two field reads.
+    pub(in crate::gpu::native_frame::images) fn carry_stamp(&self) -> (u64, u64) {
+        (self.contents.frame_no, self.contents.ledger.cmd)
+    }
+
+    /// G487 carry (unit N2b): the plane of a depth image's stencil that is still to be given the game's memory (`carry_stencil_plane` would copy it) is made
+    /// ready first when another image holds newer bytes of it: that home is written back to the arena (`carry_two_homes`), which `carry_stencil_plan`
+    /// then sees (`carry_home_resolved`). Nothing for any other image or a plane that was written or copied. Cost: a few field reads; one `two_homes` scan.
+    fn carry_resolve_stencil_homes(&mut self, io: &mut Io<'_>, base: u64) {
+        if !self.carrying() {
+            return;
+        }
+        let Some(e) = self.active.surfaces.get(&base) else { return };
+        let Some((lo, len)) = e.stencil else { return };
+        if !e.aspect.contains(vk::ImageAspectFlags::STENCIL) || e.stencil_fill.is_some() || e.stencil_served.is_some_and(|stamp| stamp != 0) {
+            return;
+        }
+        if !self.carry_stencil_unwritten(base) {
+            return;
+        }
+        let hi = lo.saturating_add(len);
+        if self.two_homes(io.arena, base, lo, hi) && !self.carry_home_resolved(base, lo, hi) {
+            self.carry_two_homes(io, base, GuestRange { base: lo, len });
+        }
     }
 
     /// Runs `f` with the image at `base` standing as plain texels: the compression flags (`Entry::metadata`, `Entry::dcc`, `Entry::compressed`) are down for the
@@ -470,14 +548,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // A T# at a depth image's stencil plane reads that plane: the image is the depth image's, the plane has its own route.
         let image = self.canon(base);
         if image != base {
+            self.carry_resolve_stencil_homes(io, image);
             return self.carry_stencil_plane(io, image);
         }
-        let plan = self.carry_plan(io.arena, base, lo, hi, layers)?;
+        let mut plan = self.carry_plan(io.arena, base, lo, hi, layers)?;
+        // G487 carry (unit N2b): a cell over bytes another image holds newer is not blocked. The other home is written back to the arena first
+        // (`carry_two_homes`, which also notes the range resolved and counts it owed), and the cell is planned again from the memory as it then stands.
+        if !plan.homes.is_empty() {
+            for (a, b) in std::mem::take(&mut plan.homes) {
+                self.carry_two_homes(io, base, GuestRange { base: a, len: b - a });
+            }
+            plan = self.carry_plan(io.arena, base, lo, hi, layers)?;
+        }
         for &(l, y) in &plan.unbound {
             self.contents.ledger.initialize_cell((base, l, y));
         }
         let served = if plan.cells.is_empty() { Ok(()) } else { self.carry_cells(io, base, (lo, hi), layers, &plan) };
         // The depth image's stencil plane: never written, given the game's memory once (nothing for any other image).
+        self.carry_resolve_stencil_homes(io, base);
         let stencil = self.carry_stencil_plane(io, base);
         served?;
         stencil?;
@@ -1414,11 +1502,115 @@ mod tests {
         assert_eq!(store.carry_as_plain(base + 0x100000, |_| 7), 7);
     }
 
-    /// The hook for unit N2: no range is resolved until N2 makes it so, so the cell stays blocked and named as before.
+    /// The hook of `carry_plan` and `carry_stencil_plan` (unit N2b): a range is resolved only for the command whose `carry_two_homes` wrote the other home
+    /// back over it whole, under live carry. Nothing is resolved before, after another command, with carry off or with the run-all stand-ins on.
     #[test]
-    fn carry_home_resolved_is_the_hook_unit_n2_fills() {
-        let (store, _arena, base) = carry_fixture();
-        assert!(!store.carry_home_resolved(base, base, base + 64));
+    fn carry_home_resolved_is_true_only_for_a_range_this_command_wrote_back() {
+        let (mut store, _arena, base) = carry_fixture();
+        assert!(!store.carry_home_resolved(base, base, base + 64), "nothing written back yet");
+        let stamp = store.carry_stamp();
+        store.stand.carry_specs.note_synced(base, base + 128, stamp, true);
+        assert!(store.carry_home_resolved(base, base, base + 64));
+        assert!(store.carry_home_resolved(base, base, base + 128));
+        assert!(!store.carry_home_resolved(base, base, base + 256), "a range the write-back did not cover whole");
+        assert!(!store.carry_home_resolved(base, base + 64, base + 192));
+        // A refused write-back is remembered too (the memory is taken as it is); `recorded` tells them apart.
+        store.stand.carry_specs.note_synced(base + 0x1000, base + 0x1100, stamp, false);
+        assert!(store.carry_home_resolved(base, base + 0x1000, base + 0x1100));
+        assert!(store.stand.carry_specs.recorded(base, base + 128, stamp) && !store.stand.carry_specs.recorded(base + 0x1000, base + 0x1100, stamp));
+        store.stand.carry = false;
+        assert!(!store.carry_home_resolved(base, base, base + 64), "carry off");
+        store.stand.carry = true;
+        store.stand.on = true;
+        assert!(!store.carry_home_resolved(base, base, base + 64), "run-all stand-ins are not carry");
+        store.stand.on = false;
+        // Another command: the ranges of the earlier one are dropped when the new one notes its own.
+        let next = (stamp.0, stamp.1 + 1);
+        store.stand.carry_specs.note_synced(base + 0x2000, base + 0x2100, next, true);
+        assert!(!store.carry_home_resolved(base, base, base + 64), "this store's command is still the earlier one");
+        assert!(!store.stand.carry_specs.resolved(base, base + 64, stamp), "the earlier command's ranges are gone");
+        assert!(store.stand.carry_specs.resolved(base + 0x2000, base + 0x2100, next));
+        // The DCC spec map reads as before through the same field.
+        assert!(store.stand.carry_specs.is_empty());
+    }
+
+    /// Another image holding newer bytes over `base`'s cell, and the hook: `carry_plan` blocks the cell `image_two_homes` and lists its window (`homes`);
+    /// once a write-back of the window is remembered the cell is planned from the memory. Carry off leaves the cell blocked whatever was remembered.
+    #[test]
+    fn carry_plan_lists_the_blocked_two_homes_window_and_takes_the_cell_once_it_is_resolved() {
+        let (mut store, arena, base) = carry_fixture();
+        let other = two_homes_holder(&mut store, base);
+        let plan = store.carry_plan(&arena, base, 0, 0, (0, 1)).unwrap();
+        assert!(plan.cells.is_empty(), "the cell is blocked ({other:#x})");
+        assert_eq!((plan.blocked, plan.homes.len()), (Some(name::IMAGE_TWO_HOMES), 1), "named, and the window is listed");
+        let (a, b) = plan.homes[0];
+        assert!(a >= base && a < b);
+        // The window is written back: the cell is taken, nothing is blocked or listed.
+        let stamp = store.carry_stamp();
+        store.stand.carry_specs.note_synced(a, b, stamp, true);
+        let plan = store.carry_plan(&arena, base, 0, 0, (0, 1)).unwrap();
+        assert_eq!((plan.cells.as_slice(), plan.blocked, plan.homes.len()), (&[(0, 0)][..], None, 0));
+        // Must change nothing: carry off blocks it again (the hook says no), and a write-back of another command does not resolve it.
+        store.stand.carry = false;
+        assert_eq!(store.carry_plan(&arena, base, 0, 0, (0, 1)).unwrap().blocked, Some(name::IMAGE_TWO_HOMES));
+        store.stand.carry = true;
+        store.stand.carry_specs.note_synced(a, b, (stamp.0, stamp.1 + 1), true);
+        assert_eq!(store.carry_plan(&arena, base, 0, 0, (0, 1)).unwrap().blocked, Some(name::IMAGE_TWO_HOMES));
+    }
+
+    /// An image the store holds at `base + 0x1000` whose GPU write is the newest of its bytes (`two_homes_at` says yes over them). Returns its base.
+    fn two_homes_holder(store: &mut NativeImages, base: u64) -> u64 {
+        use ash::vk::Handle;
+        let spec = texture_spec(&[0x10000, 0xc0700000, 0x0005c00b, 0x90900204, 0, 0x00700000, 0, 0]).unwrap();
+        let layout = spec.layout.as_ref().unwrap().clone();
+        let other = base + 0x1000;
+        let mut held = alias::tests::entry(other, layout, 1, 1, Made::Texture);
+        held.image = vk::Image::from_raw(0x2a2);
+        store.contents.ledger.history.fixture_image_write(held.image, other);
+        store.surf_insert(other, held);
+        other
+    }
+
+    /// The stencil plane of a depth image that nothing wrote and another image holds newer bytes of: `carry_resolve_stencil_homes` writes the other home
+    /// back (counted `two_homes_owed`), so `carry_stencil_plan` sees the range resolved. A plane that was written, filled or already copied, an image with
+    /// no stencil plane and carry off do nothing.
+    #[test]
+    fn carry_resolve_stencil_homes_writes_the_other_home_back_for_an_unwritten_plane_only() {
+        use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder};
+        let (mut store, arena, base) = carry_fixture();
+        two_homes_holder(&mut store, base);
+        let e = store.active.surfaces.get_mut(&base).unwrap();
+        e.aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+        let (lo, len) = (base + 0x1000, 0x1000);
+        e.stencil = Some((lo, len));
+        let (mut rec, mut holes) = (NoteRecorder::default(), HoleList::default());
+        let owed = |store: &NativeImages| store.stand.notes.iter().filter(|(k, _)| k == "stand_in:two_homes_owed").count();
+        // Written plane, filled plane, copied plane, carry off: nothing is written back.
+        store.contents.stencil_levels.insert(base, 1);
+        store.carry_resolve_stencil_homes(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, base);
+        store.contents.stencil_levels.clear();
+        store.active.surfaces.get_mut(&base).unwrap().stencil_fill = Some(0);
+        store.carry_resolve_stencil_homes(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, base);
+        store.active.surfaces.get_mut(&base).unwrap().stencil_fill = None;
+        store.active.surfaces.get_mut(&base).unwrap().stencil_served = Some(9);
+        store.carry_resolve_stencil_homes(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, base);
+        store.active.surfaces.get_mut(&base).unwrap().stencil_served = None;
+        store.stand.carry = false;
+        store.carry_resolve_stencil_homes(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, base);
+        store.stand.carry = true;
+        assert_eq!(owed(&store), 0);
+        assert!(!store.carry_home_resolved(base, lo, lo + len));
+        // An unwritten plane over another image's newer bytes: written back once, resolved.
+        store.carry_resolve_stencil_homes(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, base);
+        assert_eq!(owed(&store), 1);
+        assert!(store.carry_home_resolved(base, lo, lo + len));
+        // Resolved: a second call does not write it back again.
+        store.carry_resolve_stencil_homes(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, base);
+        assert_eq!(owed(&store), 1);
+        // An image with no stencil plane does nothing.
+        store.active.surfaces.get_mut(&base).unwrap().stencil = None;
+        store.carry_resolve_stencil_homes(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, base);
+        assert_eq!(owed(&store), 1);
     }
 
     /// A DCC spec is kept per base under carry only, one entry for a T# that did not change, replaced when its words change; a plain T# keeps nothing.

@@ -1,7 +1,8 @@
 //! Native resource transfers. History decides which producer won, residency
 //! proves backing, and the recorder alone creates output receipts.
 
-use super::super::{ImageDiagnostics, NativeImages, format_table};
+use super::super::{ImageDiagnostics, NativeImages, depth_layout, format_table};
+use depth_layout::{DsPlane, depth_restore, plane_msaa::PlaneMsaaOffer, select_depth_route};
 use crate::gpu::native_frame::{
     compute::GuestRange,
     issue::seam::{Arena, BufRef, Io, Surface, Use},
@@ -40,6 +41,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             upload,
         }
     }
+
+    /// Run after the destination is registered and any queue dependencies are
+    /// ready. The caller publishes the returned receipts outside the store lock.
+    pub(in crate::gpu::native_frame) fn record_initial_image_transfer(
+        planner: &mut dyn TransferPlanner, io: &mut Io<'_>, op: Operation, target: Region,
+        out: &mut Vec<RecordedWrite>,
+    ) -> Result<(), &'static str> {
+        if !matches!(target.resource, Resource::Image { .. }) {
+            return Err("resource_image_binding_required");
+        }
+        let mut pieces = Vec::new();
+        planner.plan(io.arena, target, Access::Gpu { op, usage: Use::TransferSrc }, &mut pieces)?;
+        planner.record(io, op, &pieces, out)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -48,6 +63,7 @@ enum Work {
     HostUpload(ConversionJob),
     Buffer(BufRef, BufRef),
     ColorClear(Surface, vk::ImageSubresourceRange, [u32; 4]),
+    PlaneClear(Surface, vk::ImageSubresourceRange, DsPlane, u32),
     Image(Surface, Surface, vk::ImageCopy),
     Upload(BufRef, Surface, vk::BufferImageCopy),
     Export(Surface, BufRef, vk::BufferImageCopy),
@@ -256,6 +272,44 @@ impl Cell {
 }
 
 impl Planner<'_> {
+    fn depth_work(
+        history: &dyn ResourceHistory, source: &ResourceVersion, from: Region, to: Region, access: Access,
+    ) -> Result<(Work, Content), &'static str> {
+        use crate::gpu::native_frame::resource::DepthRoute;
+        let bad = "target_depth_storage_changed";
+        let Resource::Image { id: source_id, surface: src, span: source_span } = from.resource else { return Err(bad) };
+        let Resource::Image { id: target_id, surface: dst, span } = to.resource else { return Err(bad) };
+        let source_layout = history.layout(source_id, src.aspect)?;
+        let target_layout = history.layout(target_id, dst.aspect)?;
+        let route = select_depth_route(from, source.content, source.origin.is_some(), source_layout, target_layout, to,
+            access, false, true, PlaneMsaaOffer::NONE)?;
+        if route == DepthRoute::Sample {
+            return Ok((Work::Direct, source.content));
+        }
+        if span.count != 1 || target_layout.samples != 1 || from.rect.is_some() || to.rect.is_some()
+            || source_layout.native_layer_bytes(source_span.lo, source_span.first) != Some(from.bytes)
+            || target_layout.native_layer_bytes(span.lo, span.first) != Some(to.bytes)
+        {
+            return Err(bad);
+        }
+        let plane = DsPlane::of_aspect(dst.aspect).ok_or(bad)?;
+        if route == DepthRoute::Render {
+            let value = depth_restore::import_clear(dst.format, plane, src.format, source.content).ok_or(bad)?;
+            let range = vk::ImageSubresourceRange::default().aspect_mask(dst.aspect)
+                .base_mip_level(span.lo).level_count(1).base_array_layer(span.first).layer_count(1);
+            return Ok((Work::PlaneClear(dst, range, plane, value), depth_restore::plane_clear_content(plane, value)?));
+        }
+        if src.aspect != dst.aspect || src.format != dst.format {
+            return Err(bad);
+        }
+        let mip = &target_layout.layout.mips[span.lo as usize];
+        let layers = |span: super::super::Span| vk::ImageSubresourceLayers::default().aspect_mask(dst.aspect)
+            .mip_level(span.lo).base_array_layer(span.first).layer_count(1);
+        let copy = vk::ImageCopy::default().src_subresource(layers(source_span)).dst_subresource(layers(span))
+            .extent(vk::Extent3D { width: mip.texel_w, height: mip.texel_h, depth: 1 });
+        Ok((Work::Image(src, dst, copy), Content::Native))
+    }
+
     fn cell(history: &dyn ResourceHistory, region: Region) -> Result<Cell, &'static str> {
         let Resource::Image { id, surface, span } = region.resource else {
             return Err("image_guest_layout_unknown");
@@ -349,26 +403,14 @@ impl Planner<'_> {
         destination: Region,
         source_backing: Backing,
         target_backing: Backing,
+        access: Access,
     ) -> Result<(Work, Content), &'static str> {
         let from_image = matches!(from.resource, Resource::Image { .. });
         let to_image = matches!(to.resource, Resource::Image { .. });
         if let Resource::Image { surface, .. } = to.resource
             && surface.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
         {
-            // A's ordered version of the current native plane can be read
-            // in place. A byte upload or same-address color image cannot
-            // initialize this plane. D and F must import those through the
-            // depth contract and publish the current plane before retry.
-            let valid = match (surface.aspect, source.content) {
-                (_, Content::Native) => true,
-                (vk::ImageAspectFlags::DEPTH, Content::Clear(ClearValue::Depth(_))) |
-                (vk::ImageAspectFlags::STENCIL, Content::Clear(ClearValue::Stencil(_))) => true,
-                _ => false,
-            };
-            if valid && same_image_region(from, to) {
-                return Ok((Work::Direct, source.content));
-            }
-            return Err("target_depth_storage_changed");
+            return Self::depth_work(history, source, from, to, access);
         }
         if from_image && to_image && same_image_region(from, to) {
             return Ok((Work::Direct, source.content));
@@ -579,6 +621,7 @@ impl Planner<'_> {
                 request,
                 source_backing,
                 target_backing,
+                access,
             )?);
             Ok(())
         })?;
@@ -666,6 +709,9 @@ impl TransferPlanner for Planner<'_> {
                 }
                 Ok(())
             })?;
+            if !found {
+                return Err("resource_transfer_stale");
+            }
         }
         // A transaction cannot clobber its own source or depend on the order in
         // which overlapping output pieces happen to be visited.
@@ -823,7 +869,16 @@ impl Work {
                 rec.buffer_use(dst, Use::TransferDst);
             }
             Work::ColorClear(dst, ..) => image_use(rec, dst, Use::TransferDst),
+            Work::PlaneClear(dst, ..) => {
+                if !rec.graphics_queue() {
+                    return Err("image_depth_clear_queue");
+                }
+                image_use(rec, dst, Use::TransferDst);
+            }
             Work::Image(src, dst, _) => {
+                if dst.aspect != vk::ImageAspectFlags::COLOR && !rec.graphics_queue() {
+                    return Err("image_depth_copy_queue");
+                }
                 image_use(rec, src, Use::TransferSrc);
                 image_use(rec, dst, Use::TransferDst);
             }
@@ -849,6 +904,9 @@ impl Work {
                 Work::Direct | Work::HostUpload(_) => unreachable!(),
                 Work::ColorClear(dst, range, words) => {
                     rec.clear_color_image(cb, dst.image, range, vk::ClearColorValue { uint32: words })
+                }
+                Work::PlaneClear(dst, range, plane, value) => {
+                    depth_restore::record_import_clear(rec, cb, dst, range, plane, value)?;
                 }
                 Work::Buffer(src, dst) => crate::gpu::vk::ctx().device.cmd_copy_buffer(
                     cb,

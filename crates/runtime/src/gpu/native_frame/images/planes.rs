@@ -1,11 +1,85 @@
 use crate::gpu::native_frame::images::*;
-use crate::gpu::native_frame::resource::{self as history, DepthRoute};
+use crate::gpu::native_frame::resource::{self as history, BindingProof, Coverage, DepthRoute, Operation, RecordedWrite, Region, Store, WriteDeclaration};
 use ash::vk::Handle as _;
 use super::target_spec::target_fill_placement;
 use super::super::issue::allwhy::what_if::{Outcome, wifimg as wi, wifdraw::{DrawRule, Visit}};
 use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff};
 
 const IMPORT_PREFLIGHT: DrawRule = DrawRule::new("draw.depth.import_plane_preflight", "-", "AMD DB fields, AddrLib and Vulkan Depth/Stencil Aspect Copy");
+
+/// One issued image initialization. Stores partition its destination into the
+/// backing pieces that can each receive a receipt.
+pub(in crate::gpu::native_frame::images) struct ImageInitialization {
+    pub reach: Region,
+    pub backing: Vec<history::Backing>,
+    pub stores: Vec<Store>,
+}
+
+pub(in crate::gpu::native_frame::images) fn backing_bytes(backing: history::Backing) -> GuestRange {
+    match backing.storage {
+        history::Storage::Direct(run) => GuestRange { base: run.guest, len: run.backing.len },
+        history::Storage::Owned { bytes, .. } => bytes,
+    }
+}
+
+pub(in crate::gpu::native_frame::images) fn record_image_initializations(
+    io: &mut Io<'_>, op: Operation, jobs: &[ImageInitialization], out: &mut Vec<RecordedWrite>,
+    issue: impl FnOnce(&mut Io<'_>, vk::CommandBuffer) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if jobs.is_empty() {
+        return Err("resource_transfer_not_recorded");
+    }
+    let cb = io.rec.cmd();
+    if cb == vk::CommandBuffer::null() || io.rec.recording() != op.recording
+        || io.rec.write_claims()?.operation(op.at, op.ordinal)? != op
+    {
+        return Err("resource_transfer_recording_changed");
+    }
+    let mut claims = Vec::with_capacity(jobs.len());
+    let start = out.len();
+    let mut issuing = false;
+    let result = (|| {
+        for (index, job) in jobs.iter().enumerate() {
+            let declaration = WriteDeclaration {
+                op, output: u32::try_from(index).map_err(|_| "resource_transfer_count")?,
+                usage: Use::TransferDst, reach: job.reach, load: Coverage::None, overwrite: Coverage::Whole,
+            };
+            declaration.validate()?;
+            let recorder = io.rec.write_claims()?;
+            let claim = recorder.declare(declaration, &BindingProof::Prepared(op))?;
+            claims.push(claim);
+            recorder.reserve(claim, cb, &job.backing)?;
+        }
+        issuing = true;
+        issue(io, cb)?;
+        if let Some(why) = io.rec.failed() {
+            return Err(why);
+        }
+        if io.rec.cmd() != cb || io.rec.recording() != op.recording {
+            return Err("resource_transfer_recording_changed");
+        }
+        for (job, &claim) in jobs.iter().zip(&claims) {
+            let first = out.len();
+            let recorder = io.rec.write_claims()?;
+            recorder.recorded(claim, cb, &job.stores, out)?;
+            if out.len() != first + job.stores.len() || out[first..].iter().any(|write| write.claim() != claim) {
+                return Err("resource_transfer_not_recorded");
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        out.truncate(start);
+        // A failed issue can have touched some destinations. Keep those
+        // reservations visible to the recorder's command failure handling.
+        if !issuing && let Ok(recorder) = io.rec.write_claims() {
+            for claim in claims {
+                let _ = recorder.cancel(claim);
+            }
+        }
+    }
+    result
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RestoreLayer {
@@ -32,6 +106,7 @@ pub(in crate::gpu::native_frame) struct DepthArrayRestore {
     extent: vk::Extent3D,
     runs: Vec<RestoreRun>,
     inputs: Vec<(history::Region, history::VersionId)>,
+    outputs: Vec<history::Region>,
 }
 
 impl DepthArrayRestore {
@@ -59,11 +134,12 @@ impl DepthArrayRestore {
         }
         let mip = &to.layout.mips[span.lo as usize];
         let extent = vk::Extent3D { width: mip.texel_w, height: mip.texel_h, depth: 1 };
-        let mut plan = Self { source: surface, target: dst, plane, level: span.lo, extent, runs: Vec::new(), inputs: Vec::new() };
+        let mut plan = Self { source: surface, target: dst, plane, level: span.lo, extent, runs: Vec::new(), inputs: Vec::new(), outputs: Vec::new() };
         for layer in layer_span((span.first, span.count)) {
             let src_cell = restore_cell(source, from, layer).ok_or(bad)?;
             let dst_cell = restore_cell(target, to, layer).ok_or(bad)?;
             let mut action = None;
+            let start = plan.inputs.len();
             versions.inspect(src_cell, backing, access, &mut |piece, evidence| {
                 let version = match evidence {
                     Evidence::Version(version) => version,
@@ -76,8 +152,10 @@ impl DepthArrayRestore {
                 };
                 // Inspect also finds physical aliases. Only versions of this
                 // source plane can prove its pixels, even when layouts match.
-                if owner != id || held.image != surface.image || held.aspect != surface.aspect
-                    || held_span.lo != span.lo || !layer_span((held_span.first, held_span.count)).contains(&layer)
+                if owner != id || held.image != surface.image || held.aspect != surface.aspect || held.format != surface.format
+                    || held_span.lo != span.lo || held_span.hi != span.lo || !layer_span((held_span.first, held_span.count)).contains(&layer)
+                    || piece.resource != src_cell.resource || piece.rect != src_cell.rect || piece.z != src_cell.z
+                    || piece.samples != src_cell.samples
                 {
                     return Err(plane.storage_error());
                 }
@@ -96,7 +174,19 @@ impl DepthArrayRestore {
                 plan.inputs.push((piece, version.id));
                 Ok(())
             })?;
-            plan.push(layer, action.ok_or(hole::READ_BEFORE_WRITE)?);
+            let action = action.ok_or(hole::READ_BEFORE_WRITE)?;
+            let pieces = &mut plan.inputs[start..];
+            pieces.sort_unstable_by_key(|(piece, _)| piece.bytes.base);
+            let mut end = src_cell.bytes.base;
+            for (piece, _) in pieces {
+                if piece.bytes.base != end { return Err(hole::READ_BEFORE_WRITE); }
+                end = history::checked_end(piece.bytes)?;
+            }
+            if end != history::checked_end(src_cell.bytes)? { return Err(hole::READ_BEFORE_WRITE); }
+            if action != RestoreLayer::Sample {
+                plan.outputs.push(dst_cell);
+            }
+            plan.push(layer, action);
         }
         Ok(plan)
     }
@@ -151,6 +241,81 @@ fn restore_cell(region: history::Region, layout: &history::ImageLayout, layer: u
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// The caller supplies current retained runs after arranging queue order.
+    /// Close any graphics side scope before handing the receipts to publication.
+    pub(in crate::gpu::native_frame) fn record_depth_array_restore_receipts(
+        &mut self, io: &mut Io<'_>, op: Operation, plan: &DepthArrayRestore,
+        source_backing: &[history::Backing], out: &mut Vec<RecordedWrite>,
+    ) -> Result<(), &'static str> {
+        let access = history::Access::Gpu { op, usage: Use::TransferSrc };
+        let mut producers = Vec::new();
+        for &(piece, id) in plan.inputs() {
+            let mut backing = source_backing.iter().filter_map(|run| run.clip(piece.bytes).ok());
+            let current = backing.next().ok_or("resource_missing_backing")?;
+            if backing.next().is_some() { return Err(name::IMAGE_TWO_HOMES); }
+            let version = self.image_content_history().revalidate(id, piece, current, access)?;
+            if let history::Producer::Gpu { ref write, .. } = version.producer {
+                producers.push(write.declaration().op);
+            }
+        }
+        if !producers.is_empty() {
+            let order = io.arena.queue_order()?;
+            for producer in producers {
+                if order.dependency(producer, access).map_err(|stop| stop.0)? != history::Dependency::Ready {
+                    return Err("resource_transfer_dependency_pending");
+                }
+            }
+        }
+        for &(_, id) in plan.inputs() {
+            self.resource_history().retain(id, op.batch)?;
+        }
+        if !plan.needs_recording() { return Ok(()); }
+        if !io.rec.graphics_queue() { return Err(depthcopy::QUEUE); }
+        let mut jobs = Vec::with_capacity(plan.outputs.len());
+        let mut inputs = plan.inputs().iter().peekable();
+        for &reach in &plan.outputs {
+            let history::Resource::Image { id, surface, span } = reach.resource else { return Err(name::TARGET_DEPTH_LAYOUT_CHANGED) };
+            if self.image_content_history().identity(surface)? != id { return Err("resource_image_identity_changed"); }
+            let run = plan.runs.iter().find(|run| (run.first..run.first + run.count).contains(&span.first))
+                .ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?;
+            let content = match run.action {
+                RestoreLayer::Clear(value) => depth_restore::plane_clear_content(plan.plane, value)?,
+                RestoreLayer::Copy => history::Content::Native,
+                RestoreLayer::Sample => return Err(name::TARGET_DEPTH_LAYOUT_CHANGED),
+            };
+            let layout = self.image_content_history().layout(id, surface.aspect)?;
+            let src_layout = match inputs.peek().map(|(piece, _)| piece.resource) {
+                Some(history::Resource::Image { id, surface, .. }) => self.image_content_history().layout(id, surface.aspect)?,
+                _ => return Err(hole::READ_BEFORE_WRITE),
+            };
+            let src = src_layout.native_layer_bytes(span.lo, span.first).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?;
+            if layout.native_layer_bytes(span.lo, span.first) != Some(reach.bytes) { return Err(name::TARGET_DEPTH_LAYOUT_CHANGED); }
+            let mut stores = Vec::new();
+            let mut backing = Vec::new();
+            for destination in self.resource_backing(io.arena, reach)? {
+                let bytes = backing_bytes(destination);
+                let end = history::checked_end(bytes)?;
+                let mut cursor = bytes.base;
+                while cursor < end {
+                    let &(piece, origin) = *inputs.peek().ok_or(hole::READ_BEFORE_WRITE)?;
+                    let source_at = src.base.checked_add(cursor - reach.bytes.base).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?;
+                    let source_end = history::checked_end(piece.bytes)?;
+                    if !(piece.bytes.base..source_end).contains(&source_at) { return Err(hole::READ_BEFORE_WRITE); }
+                    let len = (source_end - source_at).min(end - cursor);
+                    let bytes = GuestRange { base: cursor, len };
+                    let region = history::Region { bytes, ..reach };
+                    stores.push(Store { region, overwrite: Coverage::Whole, content, origin: Some(origin) });
+                    backing.push(destination.clip(bytes)?);
+                    cursor += len;
+                    if source_at + len == source_end { inputs.next(); }
+                }
+            }
+            jobs.push(ImageInitialization { reach, backing, stores });
+        }
+        if inputs.next().is_some() { return Err(name::TARGET_DEPTH_LAYOUT_CHANGED); }
+        record_image_initializations(io, op, &jobs, out, |io, _| self.record_depth_array_restore(io, plan))
+    }
+
     /// The destination is private until B publishes its recorded pieces.
     /// Keep both images pinned and revalidate the input versions at publish.
     pub(in crate::gpu::native_frame) fn record_depth_array_restore(
@@ -1831,7 +1996,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     pub(in crate::gpu::native_frame::images) fn try_record_htile_clear(&mut self, io: &mut Io<'_>, t: &TargetSpec, m: MetaBind, f: metaclear::MetaFill, c2: metaclear::DepthClear, slices: Option<(u32, u32)>, head: &str) -> Result<(), &'static str> {
-        let e = self.active.surfaces.get_mut(&t.base).ok_or(name::IMAGE_CREATE)?;
+        self.try_record_htile_clear_with_receipts(io, t, m, f, c2, slices, head, None)
+    }
+
+    /// Receipt-producing variant for a genuine immediate HTILE clear. The
+    /// target view is registered before calling. The caller publishes the
+    /// receipts after releasing the image lock.
+    pub(in crate::gpu::native_frame::images) fn try_record_htile_clear_with_receipts(
+        &mut self, io: &mut Io<'_>, t: &TargetSpec, m: MetaBind, f: metaclear::MetaFill,
+        c2: metaclear::DepthClear, slices: Option<(u32, u32)>, head: &str,
+        output: Option<(Operation, Surface, &mut Vec<RecordedWrite>)>,
+    ) -> Result<(), &'static str> {
+        let e = self.active.surfaces.get(&t.base).ok_or(name::IMAGE_CREATE)?;
         let clear_layers = slices.unwrap_or((0, t.layers));
         if let Err(why) = e.check_htile_clear(m, t, clear_layers, c2) {
             self.meta_unresolved(t.base, why);
@@ -1850,7 +2026,39 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.meta_unresolved(t.base, why);
             return Err(why);
         }
-        if !Self::record_depth_clear(io, e, range, value) {
+        if let Some((op, surface, out)) = output {
+            if surface.image != e.image || surface.base != t.base || surface.format != e.format
+                || !surface.image_aspect.contains(aspect) || !io.rec.graphics_queue()
+            {
+                return Err(name::IMAGE_DEPTH_CLEAR_QUEUE);
+            }
+            let mut jobs = Vec::new();
+            for (plane, bits) in [(DsPlane::Depth, Some(c2.depth.to_bits())), (DsPlane::Stencil, c2.stencil)] {
+                let Some(bits) = bits else { continue };
+                let aspect = match plane { DsPlane::Depth => vk::ImageAspectFlags::DEPTH, DsPlane::Stencil => vk::ImageAspectFlags::STENCIL };
+                let surface = Surface { aspect, ..surface };
+                let versions = self.image_content_history();
+                let id = versions.identity(surface)?;
+                let layout = versions.layout(id, aspect)?;
+                let content = depth_restore::plane_clear_content(plane, bits)?;
+                for level in 0..e.levels {
+                    for layer in layer_span(clear_layers) {
+                        let resource = history::Resource::Image { id, surface, span: Span { base: t.base, lo: level, hi: level, first: layer, count: 1 } };
+                        let reach = Region { resource, bytes: Self::resource_cell_bytes(layout, level, layer)?, rect: None, z: None, samples: None };
+                        let backing = self.resource_backing(io.arena, reach)?;
+                        let stores = backing.iter().map(|&run| Store {
+                            region: Region { bytes: backing_bytes(run), ..reach },
+                            overwrite: Coverage::Whole, content, origin: None,
+                        }).collect();
+                        jobs.push(ImageInitialization { reach, backing, stores });
+                    }
+                }
+            }
+            record_image_initializations(io, op, &jobs, out, |io, _| {
+                if Self::record_depth_clear_in(io, e, range, value) { Ok(()) }
+                else { Err(io.rec.failed().unwrap_or(name::IMAGE_DEPTH_CLEAR_QUEUE)) }
+            })?;
+        } else if !Self::record_depth_clear(io, e, range, value) {
             return Err(io.rec.failed().unwrap_or(name::IMAGE_DEPTH_CLEAR_QUEUE));
         }
         if D::WHAT_IF {

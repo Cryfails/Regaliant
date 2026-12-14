@@ -3,6 +3,7 @@ use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::issue::allwhy::what_if::wifimg;
 use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff, RowKey};
 use crate::gpu::native_frame::resource as history;
+use crate::gpu::native_frame::images::depth_layout::planes::{ImageInitialization, record_image_initializations};
 
 fn upload_copy(job: &history::ConversionJob, layout: &history::ImageLayout) -> Result<vk::BufferImageCopy, &'static str> {
     use history::{ByteForm, Resource};
@@ -52,6 +53,21 @@ fn upload_copy(job: &history::ConversionJob, layout: &history::ImageLayout) -> R
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// Deliver an exact, completed CPU write from the write-watch or capture
+    /// before planning a conversion. Uncertain writes only invalidate history.
+    pub(in crate::gpu::native_frame) fn record_initial_host_contents(
+        &mut self, change: history::CpuChange, cuts: &[history::Invalidation],
+    ) -> Result<history::VersionId, &'static str> {
+        use history::{CpuChange, Resource, Storage};
+        let CpuChange::Written { event, run } = change else { return Err("resource_host_write_unproven") };
+        let bytes = match run.storage {
+            Storage::Direct(direct) => GuestRange { base: direct.guest, len: direct.backing.len },
+            Storage::Owned { bytes, .. } => bytes,
+        };
+        let region = history::Region { resource: Resource::Host, bytes, rect: None, z: None, samples: None };
+        self.resource_history().host_write(region, run, event, cuts)
+    }
+
     fn conversion_backing(&self, arena: &dyn Arena, reach: history::Region) -> Result<history::Backing, &'static str> {
         let mut current = None;
         self.with_aliases(&mut |aliases| aliases.resident(arena, reach, &mut |piece, backing| {
@@ -85,7 +101,7 @@ impl<D: ImageDiagnostics> history::ConversionUpload for NativeImages<D> {
     fn upload(&mut self, io: &mut Io<'_>, op: history::Operation, job: &history::ConversionJob,
         out: &mut Vec<history::RecordedWrite>) -> Result<(), &'static str>
     {
-        use history::{Access, BindingProof, Content, Coverage, Resource, Storage, Store, WriteDeclaration};
+        use history::{Access, Content, Coverage, Resource, Storage, Store};
         let target = job.destination();
         let Resource::Image { id, surface, .. } = target.resource else { return Err("conversion_requires_image") };
         let (source_id, _, old) = job.source();
@@ -132,6 +148,7 @@ impl<D: ImageDiagnostics> history::ConversionUpload for NativeImages<D> {
         io.arena.read(bytes, &mut data)?;
         self.conversion_source(io.arena, job, source, access)?;
         let backing = self.conversion_backing(io.arena, target)?;
+        self.resource_history().retain(source_id, op.batch)?;
 
         let device = self.device();
         let (buffer, memory, ptr) = device.host_buffer(bytes.len, vk::BufferUsageFlags::TRANSFER_SRC)
@@ -139,23 +156,18 @@ impl<D: ImageDiagnostics> history::ConversionUpload for NativeImages<D> {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, size) };
         self.hold(crate::gpu::native_frame::memstat::Kind::Upload, buffer, memory, bytes.len);
 
-        let usage = Use::TransferDst;
-        let declaration = WriteDeclaration { op, output: 0, usage, reach: target, load: Coverage::None, overwrite: Coverage::Whole };
-        declaration.validate()?;
-        io.rec.image_use(surface.image, surface.image_aspect, usage);
-        let cb = io.rec.cmd();
-        if cb == vk::CommandBuffer::null() || io.rec.recording() != op.recording {
-            return Err("conversion_upload_recording_changed");
-        }
-        let claims = io.rec.write_claims()?;
-        let claim = claims.declare(declaration, &BindingProof::Prepared(op))?;
-        if let Err(why) = claims.reserve(claim, cb, &[backing]) {
-            claims.cancel(claim)?;
-            return Err(why);
-        }
-        unsafe { device.device.cmd_copy_buffer_to_image(cb, buffer, surface.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[copy]) };
-        let store = Store { region: target, overwrite: Coverage::Whole, content: Content::Native, origin: Some(source_id) };
-        claims.recorded(claim, cb, &[store], out)
+        let write = ImageInitialization {
+            reach: target,
+            backing: vec![backing],
+            stores: vec![Store { region: target, overwrite: Coverage::Whole, content: Content::Native, origin: Some(source_id) }],
+        };
+        record_image_initializations(io, op, &[write], out, |io, cb| {
+            io.rec.image_use(surface.image, surface.image_aspect, Use::TransferDst);
+            if let Some(why) = io.rec.failed() { return Err(why); }
+            if io.rec.cmd() != cb { return Err("conversion_upload_recording_changed"); }
+            unsafe { device.device.cmd_copy_buffer_to_image(cb, buffer, surface.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[copy]) };
+            Ok(())
+        })
     }
 }
 

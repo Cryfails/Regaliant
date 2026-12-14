@@ -2205,7 +2205,7 @@ fn clear_value(format: vk::Format, plane: DsPlane, value: u32) -> Result<vk::Cle
 
 /// Reproduce a uniform, proven export with a native depth or stencil clear.
 /// Raw fills and arbitrary color channels have no typed depth value.
-pub(super) fn import_clear(format: vk::Format, plane: DsPlane, source: vk::Format, content: Content) -> Option<u32> {
+pub(in crate::gpu::native_frame::images) fn import_clear(format: vk::Format, plane: DsPlane, source: vk::Format, content: Content) -> Option<u32> {
     let value = match (plane, content) {
         (DsPlane::Depth, Content::Clear(ClearValue::Depth(bits))) => bits,
         (DsPlane::Depth, Content::Clear(ClearValue::Color { format: f, words }))
@@ -2218,13 +2218,21 @@ pub(super) fn import_clear(format: vk::Format, plane: DsPlane, source: vk::Forma
     clear_value(format, plane, value).ok().map(|_| value)
 }
 
-pub(super) fn record_import_clear(
+pub(in crate::gpu::native_frame::images) fn plane_clear_content(plane: DsPlane, bits: u32) -> Result<Content, &'static str> {
+    let value = match plane {
+        DsPlane::Depth => ClearValue::Depth(bits),
+        DsPlane::Stencil => ClearValue::Stencil(u8::try_from(bits).map_err(|_| name::TARGET_STENCIL)?),
+    };
+    Ok(Content::Clear(value))
+}
+
+pub(in crate::gpu::native_frame::images) fn record_import_clear(
     rec: &mut dyn Recorder, cmd: vk::CommandBuffer, target: Surface,
     range: vk::ImageSubresourceRange, plane: DsPlane, value: u32,
 ) -> Result<(), &'static str> {
     let value = clear_value(target.format, plane, value)?;
     rec.clear_depth_stencil_image(cmd, target.image, range, value);
-    Ok(())
+    rec.failed().map_or(Ok(()), Err)
 }
 
 pub(in crate::gpu::native_frame::images) fn record_clear_regions(

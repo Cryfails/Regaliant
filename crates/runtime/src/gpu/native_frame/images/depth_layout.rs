@@ -80,7 +80,6 @@ impl ImageLayout {
 
 /// D supplies the current backing from H and the actual recorder/device
 /// offers. A revalidates the exact version and its ordering before planning.
-#[allow(dead_code)] // D wires the contract at creation and comparison.
 pub(crate) struct NativeDepthImport<'a> {
     pub history: &'a dyn ResourceHistory,
     pub backing: Backing,
@@ -93,16 +92,20 @@ impl DepthImport for NativeDepthImport<'_> {
     fn import(
         &self, source: &ResourceVersion, target: &ImageLayout, region: Region, access: Access,
     ) -> Result<DepthRoute, &'static str> {
-        let current = self.history.revalidate(source.id, source.region, self.backing, access)?;
-        let Resource::Image { id: source_id, surface, .. } = current.region.resource else {
+        let clip = source.region;
+        let current = self.history.revalidate(source.id, clip, self.backing.clip(clip.bytes)?, access)?;
+        let Resource::Image { id: source_id, surface, .. } = clip.resource else {
             return Err(name::TARGET_DEPTH_LAYOUT_CHANGED);
         };
         let source_layout = self.history.layout(source_id, surface.aspect)?;
         let Resource::Image { id: destination_id, surface: destination, .. } = region.resource else {
             return Err(name::TARGET_DEPTH_LAYOUT_CHANGED);
         };
-        if self.history.identity(destination)? != destination_id {
-            return Err(name::TARGET_DEPTH_LAYOUT_CHANGED);
+        match self.history.identity(destination) {
+            Ok(bound) if bound == destination_id => (),
+            Err("resource_image_inactive") if source_id == destination_id
+                && matches!(current.region.resource, Resource::Image { surface: held, .. } if held == destination) => (),
+            _ => return Err(name::TARGET_DEPTH_LAYOUT_CHANGED),
         }
         let registered = self.history.layout(destination_id, destination.aspect)?;
         registered.check_native_region(region)?;
@@ -110,7 +113,7 @@ impl DepthImport for NativeDepthImport<'_> {
             return Err(name::TARGET_DEPTH_LAYOUT_CHANGED);
         }
         select_depth_route(
-            current.region, current.content, current.origin.is_some(), source_layout, target, region,
+            clip, current.content, current.origin.is_some(), source_layout, target, region,
             access, self.unrestricted_depth, self.graphics, self.offer,
         )
     }
@@ -157,8 +160,13 @@ pub(in crate::gpu::native_frame) fn select_depth_route(
     match content {
         Content::Unknown(why) => return Err(why),
         Content::Pending { .. } => return Err(hole::READ_BEFORE_WRITE),
-        Content::Native | Content::Clear(_) => (),
-        Content::Plain => return Err(storage_error),
+        Content::Native => (),
+        Content::Clear(super::super::resource::ClearValue::Depth(_)) if surface.aspect == vk::ImageAspectFlags::DEPTH
+            || (exported && surface.aspect == vk::ImageAspectFlags::COLOR && plane == DsPlane::Depth) => (),
+        Content::Clear(super::super::resource::ClearValue::Stencil(_)) if surface.aspect == vk::ImageAspectFlags::STENCIL
+            || (exported && surface.aspect == vk::ImageAspectFlags::COLOR && plane == DsPlane::Stencil) => (),
+        Content::Clear(super::super::resource::ClearValue::Color { format, .. }) if surface.aspect == vk::ImageAspectFlags::COLOR && surface.format == format => (),
+        _ => return Err(storage_error),
     }
     if id.logical != dst_id.logical || (id == dst_id) != (surface.image == dst.image) {
         return Err(storage_error);
@@ -178,6 +186,12 @@ pub(in crate::gpu::native_frame) fn select_depth_route(
         return Err("image_depth_import_sample_mask_unserved");
     }
     if same_plane {
+        if !graphics {
+            return Err(depthcopy::QUEUE);
+        }
+        if region.rect.is_none() && depth_restore::import_clear(target.format, plane, surface.format, content).is_some() {
+            return Ok(DepthRoute::Render);
+        }
         return Ok(DepthRoute::Copy);
     }
     // A linked colour export is the only cross-aspect source. Its bytes
@@ -189,7 +203,7 @@ pub(in crate::gpu::native_frame) fn select_depth_route(
     if !plane_msaa::pair_listed(plane, target.format, surface.format) {
         return Err(layout_error);
     }
-    if graphics && depth_restore::import_clear(target.format, plane, surface.format, content).is_some() {
+    if graphics && region.rect.is_none() && depth_restore::import_clear(target.format, plane, surface.format, content).is_some() {
         return Ok(DepthRoute::Render);
     }
     if plane == DsPlane::Depth && target.format != vk::Format::D16_UNORM && !unrestricted_depth {
@@ -1934,4 +1948,50 @@ mod storage_gap_tests {
             assert!(storage_gap(plain, compressed).is_some(), "plain {plain} compressed {compressed}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn native_depth_import_keeps_the_revalidated_clip_of_a_parked_producer() {
+    use ash::vk::Handle as _;
+    use super::super::resource::{Batch, ImageId, Operation, Storage, Timeline};
+
+    let mut versions = super::version::History::default();
+    let format = vk::Format::D32_SFLOAT;
+    let aspect = vk::ImageAspectFlags::DEPTH;
+    let base = 0x10000;
+    let native = Arc::new(NativeLayout::for_game(&detile::SurfaceDesc {
+        sw_mode: 24, format: 22, width: 64, height: 64, levels: 1, slices: 4, linear_pitch: None,
+    }).unwrap());
+    let extent = vk::Extent3D { width: 64, height: 64, depth: 1 };
+    let layout = Arc::new(ImageLayout {
+        format, aspect, extent, layers: 4, samples: 1, stride: native.slice_size,
+        plane: GuestRange { base, len: 4 * native.slice_size }, layout: native, metadata: Arc::from([]),
+    });
+    let image = vk::Image::from_raw(1);
+    let id: ImageId = versions.register(image, None, layout.clone()).unwrap();
+    let surface = Surface { base, image, view: vk::ImageView::from_raw(1), format, extent, aspect, image_aspect: aspect };
+    versions.bind_view(id, surface).unwrap();
+    let resource = Resource::Image { id, surface, span: Span { base, lo: 0, hi: 0, first: 2, count: 1 } };
+    let full = Region { resource, bytes: layout.native_layer_bytes(0, 2).unwrap(), rect: None, z: None, samples: None };
+    let backing = Backing {
+        allocation: 1, storage: Storage::Owned { bytes: full.bytes, offset: 0, lifetime: 1 },
+        mark: issue::seam::RangeMark { touched: 1, image: 1, cp: 1, map: 1, copies: 1 }, watch: 1,
+    };
+    let writer = versions.fixture_upload(full, backing);
+    versions.set_active(image, false);
+    let access = Access::Gpu {
+        op: Operation { at: compute::At { queue: 0, submit: 1, packet: 1, seq: 1 },
+            batch: Batch { timeline: Timeline::Queue(0), value: 1 }, recording: 1, ordinal: 0 },
+        usage: Use::Read,
+    };
+    let clip = Region { bytes: GuestRange { base: full.bytes.base + 4, len: full.bytes.len - 4 }, ..full };
+    let current = backing.clip(clip.bytes).unwrap();
+    let proof = versions.revalidate(writer, clip, current, access).unwrap();
+    assert_eq!(proof.region, full);
+    let source = ResourceVersion { region: clip, backing: current, ..proof.clone() };
+    let importer = NativeDepthImport { history: &versions, backing: current, unrestricted_depth: false, graphics: false,
+        offer: plane_msaa::PlaneMsaaOffer::NONE };
+    assert_eq!(importer.import(&source, &layout, clip, access), Ok(DepthRoute::Sample));
+    assert!(importer.import(&source, &layout, full, access).is_err());
 }

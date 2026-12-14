@@ -184,6 +184,65 @@ pub fn resolve_waiting(f: Facts, flips_waited: u64) -> Resolve {
     }
 }
 
+/// How the order after queue `w`'s recorded work `value` is made (`Spine::order_after`, after a refused or unknown writer ended a wait).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderHow {
+    /// The queue's work up to `value` is done: nothing to order after.
+    Nothing,
+    /// A device wait (a timeline wait recorded in the submit): the batch is submitted, or a running reader will submit it, so the waiting
+    /// batch stays closed on the CPU side until the signal is submitted, and then it ends.
+    Device,
+    /// Not made a device wait now: the batch is not submitted and sits behind a reader's label wait. The order is parked on the CPU side
+    /// and made a device wait once the batch is submitted.
+    Park,
+}
+
+/// The rule: done work needs nothing; a submitted value is a device wait; an unsubmitted one is a device wait unless it is `stuck` (its batch
+/// cannot be submitted until some reader's label wait ends), when it is parked. Pure: the spine reads the numbers.
+pub fn order_how(value: u64, done: u64, submitted: u64, stuck: bool) -> OrderHow {
+    if value <= done {
+        OrderHow::Nothing
+    } else if submitted >= value || !stuck {
+        OrderHow::Device
+    } else {
+        OrderHow::Park
+    }
+}
+
+/// The writers a label wait has in the wait-for graph, or None when it stays out of it. `history` is the queues that wrote its word before
+/// (the wait's own queue `own` is never one of its writers). A refused writer on the book ends a wait at once (not a cycle), and an unknown writer
+/// alone polls through flips: with no reader held for a command pool (`ring_held` false) it keeps the wait out of the graph, as it always has;
+/// with one, no flip can come from that reader, so the unknown writers are writers of the word like the history's and the wait is in a cycle
+/// when every one of them is a waiter in it.
+pub fn edge_writers(history: u8, newer: Newer, ring_held: bool, own: usize) -> Option<u8> {
+    let mut writers = history & !(1 << own);
+    if newer.any() {
+        if !ring_held || newer.refused.is_some() {
+            return None;
+        }
+        writers |= newer.unknown & !(1 << own);
+    }
+    (writers != 0).then_some(writers)
+}
+
+/// The queues whose unsubmitted batches hold a reader in `open_cmd_batch`: `closed` are the reader's closed (not submitted) batches as (value,
+/// waits) in value order, `oldest` the value of the oldest held frame's newest batch (it waits to be done), `submitted` each queue's newest
+/// submitted value. A batch up to `oldest` cannot be submitted before every closed batch before it has been, so all of them count. 0: none.
+pub fn ring_blockers(closed: impl Iterator<Item = (u64, super::WaitValues)>, oldest: u64, own: usize, submitted: &[u64; MAX_QUEUES]) -> u8 {
+    let mut mask = 0u8;
+    for (value, waits) in closed {
+        if value > oldest {
+            break;
+        }
+        for (w, &v) in waits.iter().enumerate() {
+            if w != own && v != 0 && submitted[w] < v {
+                mask |= 1 << w;
+            }
+        }
+    }
+    mask
+}
+
 /// The wait-for graph. `edges[i]` is `Some(mask)` for a reader that waits and whose awaited word has no pending
 /// native write: the mask holds the queues (other than i) that have written the word before. A reader with no
 /// edges, or that is not waiting, is `None`. Remove every waiter with an available producer, then identify only
@@ -284,5 +343,65 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn k10_order_how_done_submitted_running_and_stuck() {
+        // Done work needs nothing, whatever else is true.
+        for (submitted, stuck) in [(0, false), (0, true), (9, false), (9, true)] {
+            assert_eq!(order_how(5, 5, submitted, stuck), OrderHow::Nothing);
+            assert_eq!(order_how(4, 5, submitted, stuck), OrderHow::Nothing);
+        }
+        // A submitted value is a device wait, stuck or not.
+        assert_eq!(order_how(7, 3, 7, false), OrderHow::Device);
+        assert_eq!(order_how(7, 3, 8, true), OrderHow::Device);
+        // Not submitted: a running reader will submit it (a device wait, the batch waits on the CPU side until then); a stuck one is parked.
+        assert_eq!(order_how(7, 3, 6, false), OrderHow::Device);
+        assert_eq!(order_how(7, 3, 0, true), OrderHow::Park);
+        assert_eq!(order_how(7, 3, 6, true), OrderHow::Park);
+    }
+
+    #[test]
+    fn k10_edge_writers_table_with_and_without_a_reader_held_for_a_pool() {
+        let none = Newer::default();
+        let unknown = Newer { refused: None, unknown: 1 << 3 };
+        let refused = Newer { refused: Some(2), unknown: 0 };
+        let both = Newer { refused: Some(2), unknown: 1 << 3 };
+        // Plain order unchanged: with no reader held, the history writers (own queue removed) or nothing, and any newer writer keeps the wait out.
+        assert_eq!(edge_writers(0b0000_0110, none, false, 1), Some(0b0000_0100));
+        assert_eq!(edge_writers(0b0000_0010, none, false, 1), None);
+        assert_eq!(edge_writers(0, none, false, 1), None);
+        for newer in [unknown, refused, both] {
+            assert_eq!(edge_writers(0b0000_0110, newer, false, 1), None, "{newer:?}");
+        }
+        // With a reader held: a refused writer still ends the wait at once (out of the graph), the history writers still count, and an unknown
+        // writer alone is added to them.
+        assert_eq!(edge_writers(0b0000_0110, none, true, 1), Some(0b0000_0100));
+        assert_eq!(edge_writers(0b0000_0110, refused, true, 1), None);
+        assert_eq!(edge_writers(0b0000_0110, both, true, 1), None);
+        assert_eq!(edge_writers(0b0000_0110, unknown, true, 1), Some(0b0000_1100));
+        assert_eq!(edge_writers(0, unknown, true, 1), Some(0b0000_1000), "no history: the unknown writers are all it has");
+        assert_eq!(edge_writers(0, unknown, true, 3), None, "the wait's own queue is not its own writer");
+    }
+
+    #[test]
+    fn k10_ring_blockers_count_only_unsubmitted_waits_of_batches_up_to_the_oldest_held() {
+        let mut submitted = [0u64; MAX_QUEUES];
+        let w = |a: usize, v: u64| {
+            let mut x = [0u64; MAX_QUEUES];
+            x[a] = v;
+            x
+        };
+        let closed = vec![(1u64, w(2, 4)), (2, w(3, 5)), (3, w(4, 9)), (4, [0; MAX_QUEUES])];
+        // Batch 2 is the oldest held: batches 1 and 2 count (queue 2 and 3 are not submitted that far), batch 3 is after it.
+        assert_eq!(ring_blockers(closed.iter().copied(), 2, 0, &submitted), 0b0000_1100);
+        // Queue 2 has submitted what batch 1 waits for: only queue 3.
+        submitted[2] = 4;
+        assert_eq!(ring_blockers(closed.iter().copied(), 2, 0, &submitted), 0b0000_1000);
+        // Everything submitted: nothing holds the reader but the device's own run (must change nothing: no edge).
+        submitted[3] = 5;
+        assert_eq!(ring_blockers(closed.iter().copied(), 2, 0, &submitted), 0);
+        // A wait on the reader's own queue is not another queue's hold, and an empty list is 0.
+        assert_eq!(ring_blockers([(1u64, w(0, 7))].into_iter(), 1, 0, &submitted), 0);
+        assert_eq!(ring_blockers(std::iter::empty(), 5, 0, &submitted), 0);
     }
 }

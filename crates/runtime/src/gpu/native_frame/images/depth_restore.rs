@@ -1793,10 +1793,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// `--run-all`, owner G271: a raw source a skipped or refused writer owes (`image.depth.restore.raw_source.skipped_writer`) is
     /// restored from the arena's bytes and the read is a taint (`owe_read`); the rule's own answer, and every other refusal of the
     /// source (a newer buffer write, a hole, bytes not resident), stand. The sealed decision itself is not changed: research
-    /// lines still show native's refusal. Strict and live (`stand.on` unset) get `source` back unchanged. Cost: three range lookups,
+    /// lines still show native's refusal. Strict (`stand.on` and `stand.carry` unset) gets `source` back unchanged; under live carry (G487) the
+    /// same owed read is counted, never refused. Cost: three range lookups,
     /// once per refused source.
     pub(in crate::gpu::native_frame::images) fn owed_raw_source(&self, source: Result<(), &'static str>, arena: &dyn Arena, range: GuestRange) -> Result<(), &'static str> {
-        if source != Err(hole::READ_BEFORE_WRITE) || !self.stand.on {
+        if source != Err(hole::READ_BEFORE_WRITE) || !(self.stand.on || self.stand.carry) {
             return source;
         }
         let end = range.base + range.len;

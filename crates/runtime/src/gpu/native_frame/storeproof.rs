@@ -57,6 +57,166 @@ use std::collections::BTreeMap;
 pub const BRANCH: &str = "store_proof_branch";
 pub const INDIRECT_JUMP: &str = "store_proof_indirect_jump";
 
+pub(super) fn rects_cover(
+    mut rects: impl Iterator<Item = super::images::CoverRect>,
+    width: u32,
+    height: u32,
+) -> bool {
+    let Some(first) = rects.next() else { return false };
+    let covers = |(x, y, right, bottom)| x == 0 && y == 0 && right >= width && bottom >= height;
+    if covers(first) { return true; }
+    let Some(second) = rects.next() else { return false };
+    let mut pieces: Vec<_> = [first, second].into_iter().chain(rects)
+        .filter(|&(x, y, right, bottom)| x < right && y < bottom && x < width && y < height)
+        .collect();
+    pieces.sort_unstable_by_key(|&(x, _, _, _)| x);
+    let mut rows = vec![0];
+    for &(_, y, _, bottom) in &pieces {
+        rows.push(y);
+        if bottom < height { rows.push(bottom); }
+    }
+    rows.sort_unstable();
+    rows.dedup();
+    rows.into_iter().all(|row| {
+        let mut edge = 0;
+        for &(x, _, right, _) in pieces.iter().filter(|&&(_, y, _, bottom)| y <= row && row < bottom) {
+            if x > edge { return false; }
+            edge = edge.max(right);
+            if edge >= width { return true; }
+        }
+        false
+    })
+}
+
+/// Byte addressing relative to the bound buffer. None means that some
+/// instruction of this access kind needs the full descriptor reach.
+#[derive(Default)]
+pub(super) struct BufferAccess {
+    pub reads: Option<Vec<(u32, u32)>>,
+    pub writes: Option<Vec<(u32, u32, bool)>>,
+    pub grids: Vec<BufferGrid>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BufferGrid {
+    grid: StoreShape,
+    formatted: bool,
+}
+
+impl BufferGrid {
+    pub(super) fn initializes(
+        self, descriptor: crate::gpu::desc::Vsharp, byte_len: u64,
+        user: &[u32], groups: [u32; 3], local: [u32; 3], whole: bool,
+    ) -> bool {
+        let axis = usize::from(self.grid.x.axis);
+        let format_ok = !self.formatted || rdna::format::gfx10(u16::from(descriptor.format))
+            .is_some_and(|format| !format.block && format.components() == 1 && format.bytes() == 4);
+        format_ok && descriptor.stride == 4 && descriptor.extent() >= byte_len
+            && u64::from(descriptor.index_limit()) * 4 >= byte_len
+            && (0..3).all(|dim| dim == axis || (groups[dim] == 1 && local[dim] == 1))
+            && dispatch_rects(&[self.grid], user, groups, local, whole, (0, 1))
+                .iter().any(|&(_, _, (lo, _, hi, _))| lo == 0 && u64::from(hi) * 4 == byte_len)
+    }
+}
+
+/// Fixed raw accesses are independent of the values the shader processes.
+/// A store can also initialize its bytes when it postdominates entry and
+/// at least one lane stays live on every path to it.
+pub(super) fn buffer_accesses(code: &[Inst], plan: &Plan, rsrc2: u32) -> Vec<BufferAccess> {
+    let mut facts: Vec<_> = plan.resources.iter().map(|res| BufferAccess {
+        reads: (res.kind == rdna::analysis::ResKind::Buffer && !res.atomic && !res.formatted && !res.scalar).then(Vec::new),
+        writes: (res.kind == rdna::analysis::ResKind::Buffer && !res.atomic && !res.formatted).then(Vec::new),
+        grids: Vec::new(),
+    }).collect();
+    for (index, ins) in code.iter().enumerate() {
+        let Some(&(resource, _)) = plan.inst_res.get(&ins.pc) else { continue };
+        let access = &mut facts[resource];
+        let name = ins.base_name().unwrap_or("");
+        let fixed = |width: &str| {
+            let bytes = match width {
+                "" => 4,
+                "x2" => 8,
+                "x3" => 12,
+                "x4" => 16,
+                _ => return None,
+            };
+            if ins.enc != Enc::Mubuf || ins.buf_idxen() || ins.buf_offen() || ins.buf_soffset() != 128 {
+                return None;
+            }
+            Some((ins.buf_offset(), bytes))
+        };
+        if let Some(kind) = name.strip_prefix("buffer_load_dword")
+            && let Some(span) = fixed(kind)
+        {
+            if let Some(reads) = &mut access.reads { reads.push(span); }
+        } else if name.contains("load") || name.contains("atomic") || name.is_empty() {
+            access.reads = None;
+        }
+        if let Some(kind) = name.strip_prefix("buffer_store_dword")
+            && let Some((offset, len)) = fixed(kind)
+        {
+            if let Some(writes) = &mut access.writes {
+                writes.push((offset, len, live_store_on_every_path(code, index)));
+            }
+        } else if name.contains("store") || name.contains("atomic") || name.is_empty() {
+            access.writes = None;
+        }
+    }
+    if code.iter().any(|ins| buffer_grid_store(ins).is_some()) {
+        let _ = walk_store_states(code, rsrc2, false, |ins, st, guards| {
+            let Some(formatted) = buffer_grid_store(ins) else { return };
+            let Some(&(res, None)) = plan.inst_res.get(&ins.pc) else { return };
+            if plan.resources[res].read || plan.resources[res].atomic { return; }
+            let Sym::Aff(address) = st.vgpr[usize::from(ins.buf_vaddr())] else { return };
+            let Some((axis, shift)) = address.grid() else { return };
+            let grid = StoreShape { x: Grid { axis, shift, bound: None }, y: None, slice: Slice::Plane, level: Level::Base };
+            if let Some(grid) = narrowed(grid, guards) {
+                facts[res].grids.push(BufferGrid { grid, formatted });
+            }
+        });
+    }
+    facts
+}
+
+fn buffer_grid_store(ins: &Inst) -> Option<bool> {
+    if ins.enc != Enc::Mubuf || !ins.buf_idxen() || ins.buf_offen() || ins.buf_offset() != 0 || ins.buf_soffset() != 128 {
+        return None;
+    }
+    match ins.base_name()? {
+        "buffer_store_dword" => Some(false),
+        "buffer_store_format_x" => Some(true),
+        _ => None,
+    }
+}
+
+fn live_store_on_every_path(code: &[Inst], store: usize) -> bool {
+    // Only walk the prefix. A path that jumps past the store or back to
+    // an earlier block cannot establish this particular overwrite.
+    let mut reaches = vec![false; store + 1];
+    reaches[store] = true;
+    for (index, ins) in code[..store].iter().enumerate().rev() {
+        let Some(name) = ins.name() else { continue };
+        reaches[index] = if let Some(target) = ins.branch_target() {
+            let taken = code[..=store].binary_search_by_key(&target, |ins| ins.pc).is_ok_and(|next| {
+                next > index && reaches[next]
+            });
+            taken && (name == "s_branch" || reaches[index + 1])
+        } else {
+            let keeps_exec = match ins.enc {
+                Enc::Smem if name.starts_with("s_load_dword") || name.starts_with("s_buffer_load_dword") =>
+                    usize::from(ins.sdst()) + smem_width(name) <= 126,
+                Enc::Vop1 if name == "v_readfirstlane_b32" => ins.vdst() < rdna::OP_EXEC_LO,
+                _ => !matches!(effect(ins), Effect::All),
+            };
+            keeps_exec && !ins.is_endpgm() && !matches!(name,
+                "s_setpc_b64" | "s_swappc_b64" | "s_call_b64" | "s_rfe_b64" | "s_trap" | "s_endpgm_saved" | "s_sethalt")
+                && !name.contains("branch")
+                && reaches[index + 1]
+        };
+    }
+    reaches[0]
+}
+
 /// A limit on the threads representing consecutive output coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bound {
@@ -735,6 +895,28 @@ pub(super) fn may_select_local_origin(insts: &[Inst]) -> bool {
 pub(super) fn prove_with_groups(
     insts: &[Inst], plan: &Plan, res: usize, rsrc2: u32, mut group_shapes: Option<&mut Vec<GroupStoreShape>>,
 ) -> Result<Vec<StoreShape>, &'static str> {
+    let mut shapes = Vec::new();
+    walk_store_states(insts, rsrc2, group_shapes.is_some(), |i, st, guards| {
+        let name = i.base_name().unwrap_or("");
+        if i.enc == Enc::Mimg && matches!(name, "image_store" | "image_store_mip")
+            && plan.inst_res.get(&i.pc).is_some_and(|&(r, _)| r == res)
+        {
+            if let Some(shape) = store_shape(i, name, st).and_then(|shape| narrowed(shape, guards)) {
+                shapes.push(shape);
+            }
+            if name == "image_store" && let Some(group_shapes) = group_shapes.as_deref_mut()
+                && let Some(shape) = group_store_shape(i, st, guards)
+            {
+                group_shapes.push(shape);
+            }
+        }
+    })?;
+    Ok(shapes)
+}
+
+fn walk_store_states(
+    insts: &[Inst], rsrc2: u32, groups: bool, mut visit: impl FnMut(&Inst, &State, &[Guard]),
+) -> Result<(), &'static str> {
     for i in insts {
         let name = i.name().unwrap_or("");
         if matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_call_b64" | "s_rfe_b64") {
@@ -747,7 +929,6 @@ pub(super) fn prove_with_groups(
         }
     }
     let mut st = State::initial(rsrc2);
-    let mut shapes: Vec<StoreShape> = Vec::new();
     // The states at the branches to each forward target, joined.
     let mut pending: BTreeMap<u32, State> = BTreeMap::new();
     for i in insts {
@@ -769,13 +950,12 @@ pub(super) fn prove_with_groups(
             }
             continue;
         }
-        if (group_shapes.is_some() && group_rule(i, name, &mut st))
+        if (groups && group_rule(i, name, &mut st))
             || scalar_or_vector_rule(i, name, &mut st)
         {
             continue;
         }
-        if i.enc == Enc::Mimg && matches!(name, "image_store" | "image_store_mip")
-            && plan.inst_res.get(&i.pc).is_some_and(|&(r, _)| r == res)
+        if matches!(i.enc, Enc::Mimg | Enc::Mubuf)
             && let Some(guards) = st.exec.as_deref()
         {
             // A restore inside a skipped region cannot reactivate a wave that jumped over the store.
@@ -784,14 +964,7 @@ pub(super) fn prove_with_groups(
                 branch.exec.as_ref().is_some_and(|bounds| bounds.iter().all(|g| guards.contains(g)))
             });
             if reached {
-                if let Some(shape) = store_shape(i, name, &st).and_then(|shape| narrowed(shape, guards)) {
-                    shapes.push(shape);
-                }
-                if name == "image_store" && let Some(group_shapes) = group_shapes.as_deref_mut()
-                    && let Some(shape) = group_store_shape(i, &st, guards)
-                {
-                    group_shapes.push(shape);
-                }
+                visit(i, &st, guards);
             }
         }
         // What the instruction may have written.
@@ -820,7 +993,7 @@ pub(super) fn prove_with_groups(
             st.forget_all();
         }
     }
-    Ok(shapes)
+    Ok(())
 }
 
 /// The registers a scalar memory load writes (ISA, SMEM: `s_load_dword`, `x2`, `x4`, `x8`, `x16` dwords); a name not read is as

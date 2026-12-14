@@ -997,8 +997,7 @@ pub(in crate::gpu::native_frame) fn image_outputs(
             Bound::Mips { res, words, levels, surfaces, .. } => {
                 let t = Tsharp::decode(words);
                 let layers = images::texture_layers(words);
-                for &level in levels {
-                    let Some(mip) = t.base_level.checked_add(level).filter(|&mip| mip <= t.last_level) else { continue };
+                for (level, mip) in storage_mip_levels(&t, levels) {
                     let surface = surfaces.get(level as usize).ok_or("dispatch_output_view_unavailable")?;
                     visit(*res, *surface, mip, layers, words)?;
                 }
@@ -1007,6 +1006,15 @@ pub(in crate::gpu::native_frame) fn image_outputs(
         }
     }
     Ok(())
+}
+
+pub(super) fn storage_mip_levels<'a>(
+    texture: &'a super::Tsharp, levels: &'a [u32],
+) -> impl Iterator<Item = (u32, u32)> + 'a {
+    levels.iter().filter_map(|&relative| {
+        texture.base_level.checked_add(relative).filter(|&mip| mip <= texture.last_level)
+            .map(|mip| (relative, mip))
+    })
 }
 
 /// One unconditional immediate DWORD store at byte zero of the bound V#.
@@ -1052,7 +1060,7 @@ pub(in crate::gpu::native_frame) fn nonzero_comparison(
     let [read, wait, cmp, skip] = code.get(load..load + 4)? else { return None };
     let &(source, None) = plan.inst_res.get(&read.pc)? else { return None };
     if source >= image.min(sampler) || !plan.resources.get(source).is_some_and(|r| r.read && !r.written)
-        || read.mimg_dim() != 1 || read.mimg_dmask() != 1 || read.mimg_a16() || read.w0 & (3 << 16) != 0
+        || read.mimg_dim() != 1 || read.mimg_dmask() != 1 || read.mimg_a16() || read.mimg_d16() || read.w0 & (3 << 16) != 0
         || read.mimg_addr_vgpr(0) == read.mimg_addr_vgpr(1)
         || wait.name()? != "s_waitcnt" || cmp.name()? != "v_cmpx_neq_f32" || cmp.ext != Ext::None
         || cmp.src(0) != 128 || cmp.src(1) != OP_VGPR0 + read.vdst() || skip.name()? != "s_cbranch_execz"
@@ -1138,6 +1146,75 @@ fn shared_argument_record_includes_the_next_field_on_the_same_backing() {
     assert!(shares_indirect_record(Some((launch, args)), field, binding));
     assert!(!shares_indirect_record(Some((launch, args)), field, BufRef { buffer: vk::Buffer::from_raw(2), ..binding }));
     assert!(!shares_indirect_record(Some((launch, args)), field, BufRef { offset: 0, ..binding }));
+}
+
+#[test]
+fn w3_saved_kernel_access() {
+    use super::super::{file_host::Save, savefmt::BLOCK, storeproof};
+    use std::path::PathBuf;
+
+    let saves = PathBuf::from(std::env::var_os("RPERF_JOINED_SAVES").expect("path to the capture directory"));
+    let save = Save::open(&saves.join("title-0e11cdec")).unwrap();
+    let blocks = save.frame_blocks(3).unwrap();
+    let read = |address: u64, size: usize| {
+        let start = address & !(BLOCK - 1);
+        let block = save.raw_block(blocks[&start]).unwrap();
+        let offset = (address - start) as usize;
+        block[offset..offset + size].chunks_exact(4)
+            .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect::<Vec<_>>()
+    };
+    let analyse = |address, size, rsrc2: u32, local| {
+        let words = read(address, size);
+        let code = rdna::decode_native_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_native(&code, ((rsrc2 >> 1) & 31) as u16, 0,
+            &rdna::analysis::Seeds::of_launch(local, rsrc2));
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        (code, plan)
+    };
+    let (code, plan) = analyse(0x1008898d00, 0x7e0, 0x984, [8, 8, 1]);
+    let pairs = super::compare::compare_pairs(&code, &plan);
+    let guard = nonzero_comparison(&code, &plan, 0x984, pairs[0]).expect("recorded shadow branch");
+    assert_eq!(guard.local, [8, 8, 1]);
+    assert!(plan.resources[guard.source].read);
+    assert!(plan.resources.iter().any(|resource| resource.kind == rdna::analysis::ResKind::Image && resource.written));
+
+    let (code, plan) = analyse(0x100889a200, 0x480, 4, [1; 3]);
+    let accesses = storeproof::buffer_accesses(&code, &plan, 4);
+    let index = code.iter().find(|inst| inst.base_name() == Some("buffer_store_dword")).unwrap();
+    let access = &accesses[plan.inst_res[&index.pc].0];
+    assert_eq!(access.reads.as_deref(), Some(&[(0, 12)][..]));
+    assert_eq!(access.writes.as_deref(), Some(&[(12, 4, true)][..]));
+    assert!(!super::compare::compare_pairs(&code, &plan).is_empty());
+    let descriptor = super::Vsharp::decode(&read(0x11e4700050, 16));
+    assert_eq!((descriptor.stride, descriptor.oob_select, descriptor.extent()), (16, 0, 16));
+    let placement = GuestRange { base: descriptor.base, len: descriptor.extent() };
+    let span = super::fixed_buffer_span(descriptor, placement).unwrap();
+    let receipts = super::super::ranges::fixed_buffer_clips(span, access.writes.as_ref().unwrap().iter().copied());
+    assert_eq!(receipts, Some(vec![(GuestRange { base: placement.base + 12, len: 4 }, true)]));
+
+    let (code, plan) = analyse(0x100889c300, 0x370, 0x40084, [512, 1, 1]);
+    let accesses = storeproof::buffer_accesses(&code, &plan, 0x40084);
+    let index = code.iter().find(|inst| inst.base_name() == Some("buffer_store_dword")).unwrap();
+    let resource = plan.inst_res[&index.pc].0;
+    assert!(plan.resources[resource].read && plan.resources[resource].written);
+    assert!(accesses[resource].writes.is_none());
+
+    for (address, size, additive) in [
+        (0x1008939700, 0x200, false),
+        (0x1008939c00, 0x3a0, false),
+        (0x100893a300, 0x310, true),
+    ] {
+        let (code, plan) = analyse(address, size, 0x984, [8, 8, 1]);
+        let store = code.iter().find(|inst| inst.base_name() == Some("image_store")).unwrap();
+        let resource = plan.inst_res[&store.pc].0;
+        assert_eq!(plan.resources[resource].read, additive);
+        let shapes = storeproof::prove(&code, &plan, resource, 0x984).unwrap();
+        let rects = storeproof::dispatch_rects(&shapes, &[], [8, 4, 1], [8, 8, 1], true, (0, 1));
+        assert!(storeproof::rects_cover(rects.iter().map(|&(_, _, rect)| rect), 64, 32));
+        assert!(!storeproof::rects_cover(rects.iter().map(|&(_, _, rect)| rect), 65, 32));
+    }
+    assert!(storeproof::rects_cover([(0, 0, 64, 16), (0, 16, 64, 32)].into_iter(), 64, 32));
+    assert!(!storeproof::rects_cover([(0, 0, 64, 16), (0, 17, 64, 32)].into_iter(), 64, 32));
 }
 
 pub(super) const INDIRECT_PLACEMENT: RowKey<'static> = RowKey {

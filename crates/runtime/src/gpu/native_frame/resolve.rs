@@ -275,40 +275,61 @@ pub(super) fn pin_image_inputs(
     arena: &dyn Arena, images: &mut dyn ImageStore, consumer: Operation,
     inputs: &[(super::issue::seam::Surface, super::issue::seam::Span)],
 ) -> Result<bool, &'static str> {
+    pin_selected_images(arena, images, consumer, inputs.iter().map(|&(surface, span)| {
+        ImageInput { surface, span, depth_compare: false, expected: None }
+    })).map(|pin| pin.zero)
+}
+
+pub(super) struct ImageInput<'a> {
+    pub surface: super::issue::seam::Surface,
+    pub span: super::issue::seam::Span,
+    pub depth_compare: bool,
+    pub expected: Option<&'a [VersionId]>,
+}
+
+pub(super) struct ImagePin {
+    pub zero: bool,
+    pub versions: Vec<VersionId>,
+}
+
+/// Pin the exact image views selected by binding. A consumer of frame
+/// history supplies the receipts of its selected previous-frame output.
+pub(super) fn pin_selected_images<'a>(
+    arena: &dyn Arena, images: &mut dyn ImageStore, consumer: Operation,
+    inputs: impl Iterator<Item = ImageInput<'a>>,
+) -> Result<ImagePin, &'static str> {
     let mut regions = Vec::new();
+    // The store callback can only be called after collecting the iterator.
+    let inputs: Vec<_> = inputs.collect();
     images.with_history(&mut |history| {
-        for &(surface, view) in inputs {
+        for input in &inputs {
+            let ImageInput { surface, span, depth_compare, expected } = *input;
+            if span.base != surface.base || span.lo > span.hi || span.count == 0 {
+                return Err("dispatch_image_cell_layout");
+            }
             let id = history.identity(surface)?;
             let layout = history.layout(id, surface.aspect)?;
-            for mip in view.lo..=view.hi {
-                for layer in view.first..view.first.checked_add(view.count).ok_or("dispatch_image_cell_layout")? {
-                    regions.push(super::ranges::image_cell(id, layout, surface, mip, layer)?);
+            for mip in span.lo..=span.hi {
+                for layer in span.first..span.first.checked_add(span.count).ok_or("dispatch_image_cell_layout")? {
+                    regions.push((super::ranges::image_cell(id, layout, surface, mip, layer)?, depth_compare, expected));
                 }
             }
         }
         Ok(())
     })?;
     let order = arena.queue_order()?;
-    let visibility = arena.visibility()?;
     let access = Access::Gpu { op: consumer, usage: Use::Read };
     let mut zero = !regions.is_empty();
-    for region in regions {
+    let mut ids = Vec::new();
+    for (region, depth_compare, expected) in regions {
         let runs = resident_runs(arena, images, region)?;
-        if visibility.check(access, region, &runs)? != Dependency::Ready {
-            return Err("dispatch_image_input_pending");
-        }
+        check_dispatch_input(arena, consumer, region, &runs).map_err(|why| {
+            if why == "dispatch_resource_input_pending" { "dispatch_image_input_pending" } else { why }
+        })?;
         let mut versions = Vec::new();
-        images.with_history(&mut |history| history.inspect(region, &runs, access, &mut |piece, evidence| {
-            let version = match evidence {
-                Evidence::Version(v) => v,
-                Evidence::Missing(why) => return Err(why),
-                Evidence::Blocked(_) => return Err("dispatch_image_input_blocked"),
-            };
-            match version.content {
-                Content::Clear(_) | Content::Native => {}
-                Content::Plain => return Err("dispatch_image_incarnation_unproved"),
-                Content::Pending { .. } => return Err("dispatch_image_input_pending"),
-                Content::Unknown(why) => return Err(why),
+        let mut collect = |piece, version: &super::resource::ResourceVersion| {
+            if expected.is_some_and(|ids| !ids.contains(&version.id)) {
+                return Err("resource_history_version_changed");
             }
             use super::resource::ClearValue;
             zero &= match (version.content, region.resource) {
@@ -325,7 +346,14 @@ pub(super) fn pin_image_inputs(
             };
             versions.push((piece, version.id, producer));
             Ok(())
-        }))?;
+        };
+        images.with_history(&mut |history| {
+            if depth_compare {
+                super::compute::compare::require_depth_contents(history, region, &runs, consumer, &mut collect)
+            } else {
+                history.inspect_image(region, &runs, access, expected, &mut collect)
+            }
+        })?;
         if versions.is_empty() {
             return Err("dispatch_image_input_missing");
         }
@@ -343,11 +371,85 @@ pub(super) fn pin_image_inputs(
                     history.revalidate(id, Region { bytes, ..piece }, backing, access)?;
                 }
                 history.retain(id, consumer.batch)?;
+                ids.push(id);
             }
             Ok(())
         })?;
     }
-    Ok(zero)
+    ids.sort_unstable_by_key(|id| id.0);
+    ids.dedup();
+    Ok(ImagePin { zero, versions: ids })
+}
+
+/// Visibility uses the captured physical runs for the read, checks the
+/// queue edge, revalidates the chosen receipts and retains them on this batch.
+pub(super) fn check_dispatch_input(
+    arena: &dyn Arena, consumer: Operation, region: Region, runs: &[Backing],
+) -> Result<(), &'static str> {
+    let access = Access::Gpu { op: consumer, usage: Use::Read };
+    if arena.visibility()?.check(access, region, runs)? != Dependency::Ready {
+        return Err("dispatch_resource_input_pending");
+    }
+    Ok(())
+}
+
+pub(super) fn pin_buffer_input(
+    arena: &dyn Arena, images: &dyn ImageStore, consumer: Operation,
+    bytes: GuestRange, buffer: BufRef,
+) -> Result<(), &'static str> {
+    let region = Region { resource: Resource::Buffer(buffer), bytes, rect: None, z: None, samples: None };
+    let runs = resident_runs(arena, images, region)?;
+    check_dispatch_input(arena, consumer, region, &runs)
+}
+
+#[test]
+fn w3_reduction_buffer_versions_and_missing_initializer() {
+    use super::issue::seam::RangeMark;
+    use super::resource::{Batch, Coverage, RecordedWrite, Store, Timeline, VerifiedWrites, WriteDeclaration};
+    use ash::vk::Handle;
+    use crate::mem::{BackingRun, DirectBacking};
+
+    let mut images = super::images::NativeImages::<super::images::NoDiag>::new();
+    let op = |seq| Operation {
+        at: At { queue: 0, submit: 1, packet: seq * 4, seq },
+        batch: Batch { timeline: Timeline::Queue(0), value: 1 }, recording: 1, ordinal: 0,
+    };
+    let region = |index: u64| Region {
+        resource: Resource::Buffer(BufRef { buffer: vk::Buffer::from_raw(1), offset: 4 * index, len: 4 }),
+        bytes: GuestRange { base: 0x1000 + 4 * index, len: 4 }, rect: None, z: None, samples: None,
+    };
+    let backing = |region: Region| Backing {
+        allocation: 1,
+        storage: Storage::Direct(BackingRun {
+            guest: region.bytes.base,
+            backing: DirectBacking { physical: region.bytes.base + 0x1000, len: 4, lifetime: 1, exposure: 0 },
+            writer_protected: true,
+        }),
+        mark: RangeMark { touched: 0, image: 0, cp: 0, map: 1, copies: 1 },
+        watch: 1,
+    };
+    let history = images.resource_history();
+    let publish = |history: &mut dyn super::resource::ResourceHistory, seq, region, initializes| {
+        let (load, overwrite) = if initializes { (Coverage::None, Coverage::Whole) } else { (Coverage::Whole, Coverage::None) };
+        let declaration = WriteDeclaration { op: op(seq), output: 0, usage: Use::Write, reach: region, load, overwrite };
+        let store = Store { region, overwrite, content: Content::Plain, origin: None };
+        let mut pieces = vec![RecordedWrite::fixture(declaration, backing(region), store)];
+        let mut ids = Vec::new();
+        history.publish(VerifiedWrites::check(&mut pieces, |_| Err("unexpected_lookup"))?, &[], &mut ids)?;
+        ids.first().copied().ok_or("missing_reduction_result")
+    };
+    let (first, second) = (region(0), region(1));
+    assert_eq!(publish(history, 1, first, false), Err("publication_previous_contents_unproven"));
+    let first_id = publish(history, 2, first, true).unwrap();
+    let second_id = publish(history, 3, second, true).unwrap();
+    let old_read = Access::Gpu { op: op(4), usage: Use::Read };
+    assert_eq!(history.revalidate(first_id, first, backing(first), old_read).unwrap().id, first_id);
+    history.retain(first_id, op(4).batch).unwrap();
+    let updated = publish(history, 5, first, false).unwrap();
+    let next_read = Access::Gpu { op: op(6), usage: Use::Read };
+    assert_eq!(history.revalidate(updated, first, backing(first), next_read).unwrap().id, updated);
+    assert_eq!(history.revalidate(second_id, second, backing(second), next_read).unwrap().id, second_id);
+    assert_eq!(history.revalidate(first_id, first, backing(first), next_read).err(), Some("resource_version_changed"));
 }
 
 /// Capture a copy source before issuing the copy. The compact receipt

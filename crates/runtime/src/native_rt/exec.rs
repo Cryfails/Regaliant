@@ -9634,7 +9634,24 @@ enum ProbeWhat {
     /// `gpu_loads_check`: a load read on the GPU: its program, address, guest memory's words at
     /// the command, the flip, and its pages' state then (`Run::gpu_loads_capture`).
     GpuLoad(u64, u64, Vec<u32>, u64, u8),
+    /// `first_read_on`: a dispatch's range read before it ran: its program, the title's flip, the
+    /// range (resource, base, bytes), the probes' addresses, guest memory's bytes there as the
+    /// dispatch was recorded and each probed page's zero mark then (bit 7 set, the low bits what
+    /// last changed it, `ww::zero_why`).
+    FirstRead(u64, u64, (usize, u64, u64), Vec<u64>, Vec<u8>, Vec<u8>),
 }
+
+/// `DS_NATIVE_FIRST_READ=<hash>[,<hash>...]` (diagnosis, no stall): the first `FIRST_READ_MAX`
+/// dispatches of those programs with a range of 64 KiB to 1 MiB. Each such range's first 32
+/// pages are read from the mirror after the work before the dispatch (256 bytes a page, probes
+/// read at a later flip), beside guest memory's bytes as the dispatch is recorded, and logged as
+/// dword counts by 64 KiB block (`poll_probes`). Built to tell whether the black clouds' probe
+/// weights reach the mirror at their first use, without the stalls of a traced read.
+fn first_read_on(hash: u64) -> bool {
+    static V: OnceLock<Vec<u64>> = OnceLock::new();
+    V.get_or_init(|| std::env::var("DS_NATIVE_FIRST_READ").unwrap_or_default().split(',').filter_map(|t| u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok()).collect()).contains(&hash)
+}
+const FIRST_READ_MAX: u64 = 24;
 
 struct ProbeCheck {
     what: ProbeWhat,
@@ -14644,6 +14661,8 @@ struct LStats {
     probes_checked: u64,
     mispredicts: u64,
     probes_skipped: u64,
+    /// `first_read_on`'s dispatches read.
+    first_reads: u64,
 }
 
 /// Whether the mirror's block `g` (of `per` pages) holds GPU results guest memory does not hold
@@ -22390,6 +22409,34 @@ impl Lister {
                         crate::info!("native exec: GPU loads check: program {prog:016x} at flip {flip} (read at {}), load {a:#x}+{} dwords (allocator {}, pages: copied {}, marked {}, written after the last look {}, armed {}, GPU-written since the drain {}): {diff} dwords differ, the first {k}: guest memory {:#x} at the command, the mirror {:#x}, guest memory now {}", self.flips, want.len(), crate::engine::owner(a), state & 1 != 0, state & 2 != 0, state & 4 != 0, state & 8 != 0, state & 16 != 0, want[k], got[k], now.as_ref().map_or("unreadable".to_string(), |v| format!("{:#x}", v[k])));
                     }
                 }
+                ProbeWhat::FirstRead(prog, flip, (r, base, size), addrs, guest, zero) => {
+                    // (Dwords by 64 KiB block of guest address: zero, -1.0, 1.0, other, in the
+                    // mirror and in guest memory, and those unlike.)
+                    let class = |x: u32| match x {
+                        0 => 0,
+                        0xbf80_0000 => 1,
+                        0x3f80_0000 => 2,
+                        _ => 3,
+                    };
+                    let mut blocks: BTreeMap<u64, [u32; 9]> = BTreeMap::new();
+                    for (k, &a) in addrs.iter().enumerate() {
+                        let Some(m) = bytes.get(k).and_then(|b| b.as_ref()) else { continue };
+                        let Some(g) = guest.get(k * 256..(k + 1) * 256) else { continue };
+                        let e = blocks.entry((a >> 16) - (base >> 16)).or_insert([0; 9]);
+                        for (x, y) in m.chunks_exact(4).zip(g.chunks_exact(4)) {
+                            let (mx, gy) = (u32::from_le_bytes([x[0], x[1], x[2], x[3]]), u32::from_le_bytes([y[0], y[1], y[2], y[3]]));
+                            e[class(mx)] += 1;
+                            e[4 + class(gy)] += 1;
+                            e[8] += (mx != gy) as u32;
+                        }
+                    }
+                    let parts: Vec<String> = blocks.iter().map(|(b, e)| format!("+{:#x}: {}/{}/{}/{} | {}/{}/{}/{} | {}", b << 16, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8])).collect();
+                    let marked = zero.iter().filter(|&&z| z & 0x80 != 0).count();
+                    let mut whys: Vec<u8> = zero.iter().map(|&z| z & 0x7f).collect();
+                    whys.sort_unstable();
+                    whys.dedup();
+                    crate::info!("native exec: first read {prog:016x} at flip {flip} (read at {}): r{r} {base:#x}+{size:#x}, its first {} pages by 64 KiB block from the range's block, dwords zero/-1.0/1.0/other in the mirror | in guest memory as the dispatch was recorded | unlike: {}; pages marked zero then {marked} (their marks last changed by {whys:?})", self.flips, addrs.len(), parts.join("; "));
+                }
             }
         }
         self.probe_checks = keep;
@@ -24565,6 +24612,36 @@ impl Lister {
         if trace_watch_wanted() && super::images::traced(d.prog.hash) {
             let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
             trace_watch_arm(&ranges);
+        }
+        // (`DS_NATIVE_FIRST_READ`: the program's ranges of 64 KiB to 1 MiB probed before it runs,
+        // without waiting, beside guest memory's bytes now.)
+        if first_read_on(d.prog.hash) && self.stats.first_reads < FIRST_READ_MAX {
+            let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
+            let mut any = false;
+            for (r, base, size) in ranges {
+                if !(0x10000..=0x100000).contains(&size) || !self.ex.mirror.contains(base, size) {
+                    continue;
+                }
+                any = true;
+                let addrs: Vec<u64> = (0..32u64).map(|k| base + k * PAGE).filter(|&a| a + 256 <= base + size).collect();
+                let mut guest = Vec::with_capacity(addrs.len() * 256);
+                let mut zero = Vec::with_capacity(addrs.len());
+                for &a in &addrs {
+                    if readable(a, 256) {
+                        // SAFETY: 256 readable bytes of guest memory.
+                        guest.extend_from_slice(unsafe { std::slice::from_raw_parts(a as *const u8, 256) });
+                    } else {
+                        guest.extend_from_slice(&[0xee; 256]);
+                    }
+                    let p = a >> 12;
+                    zero.push(if super::ww::zero_any(p, p + 1) { 0x80 } else { 0 } | super::ww::zero_why(p).unwrap_or(0x7f).min(0x7f));
+                }
+                let probes: Vec<(u64, u64)> = addrs.iter().map(|&a| (a, 256)).collect();
+                self.check_later(ProbeWhat::FirstRead(d.prog.hash, self.img.title_flip, (r, base, size), addrs, guest, zero), &probes);
+            }
+            if any {
+                self.stats.first_reads += 1;
+            }
         }
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer
         // ranges as it will read them, the mirror's first words now, beside the walk's guest

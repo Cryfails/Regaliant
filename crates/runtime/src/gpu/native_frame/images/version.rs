@@ -79,6 +79,27 @@ pub(crate) struct Region {
     pub samples: Option<u64>,
 }
 
+impl Region {
+    /// G487 (unit NA): a report that names no image. A history lookup that fails before an image id exists (`is_lookup_miss`: the image,
+    /// its view or its layout is not in the history) cannot build a `Region`, which needs an id. The carried note of such a miss is this
+    /// one: the surface's guest `base` (one byte, so the range is never empty) and no image, no rect, no layer and no samples. Its
+    /// `resource` is `Resource::Host`, the one variant that names no image or buffer. Every reader of a carried report takes only
+    /// `bytes` (the base for the taint note, the range for its roots) and the reason name, never the resource.
+    pub(crate) fn bare(base: u64) -> Region {
+        Region { resource: Resource::Host, bytes: GuestRange { base, len: 1 }, rect: None, z: None, samples: None }
+    }
+}
+
+/// The three names of a history lookup that failed before an image id existed (`ResourceHistory::retained_identity` and `layout`):
+/// the image is not registered, the registered image holds another view under the same view handle, the image holds no layout for the
+/// aspect. G487: under a live book the command runs on what the game's memory holds and the miss is counted unproven with a
+/// region-less note (`Region::bare`); a strict replay refuses each name as before. The binding of the command does not come from the
+/// history: it takes the view the descriptor states (the `Surface` the image store built from the T# or the target registers), so a view
+/// or layout the history has not registered or has registered differently changes nothing about what is bound.
+pub(crate) fn is_lookup_miss(why: &str) -> bool {
+    matches!(why, "resource_image_unknown" | "resource_view_changed" | "resource_image_layout_unknown")
+}
+
 /// Reject empty and wrapped intervals before lookup, cutting or publication.
 pub(crate) fn checked_end(range: GuestRange) -> Result<u64, &'static str> {
     range
@@ -3794,5 +3815,82 @@ mod n20sr_tests {
         let versioned = ImageSource::of_version(region, mapping(0x1000, 0x10), VersionId(7), None);
         assert!(!versioned.is_device_value());
         assert_eq!((versioned.version(), versioned.writer), (Some(VersionId(7)), None));
+    }
+}
+
+/// Unit NA (G487): the history lookups that fail before an image id exists, and the region-less report that carries them.
+#[cfg(test)]
+mod n20na_tests {
+    use super::*;
+    use crate::gpu::native_frame::{
+        detile::{NativeLayout, SurfaceDesc},
+        images::NativeImages,
+        issue::seam::Surface,
+    };
+    use ash::vk::Handle;
+
+    const BASE: u64 = 0x400000;
+
+    fn surface(image: u64, view: u64, aspect: vk::ImageAspectFlags) -> Surface {
+        Surface {
+            base: BASE, image: vk::Image::from_raw(image), view: vk::ImageView::from_raw(view), format: vk::Format::D32_SFLOAT,
+            extent: vk::Extent3D { width: 64, height: 64, depth: 1 }, aspect, image_aspect: aspect,
+        }
+    }
+
+    /// A depth image registered and bound with view 1: the history knows image 1, view 1 and the depth layout, nothing else.
+    fn registered(store: &mut NativeImages) -> (ImageId, Surface) {
+        let layout = Arc::new(NativeLayout::for_game(&SurfaceDesc {
+            sw_mode: 24, format: 22, width: 64, height: 64, levels: 1, slices: 1, linear_pitch: None,
+        }).unwrap());
+        let aspect = vk::ImageAspectFlags::DEPTH;
+        let one = surface(1, 1, aspect);
+        let plane = GuestRange { base: BASE, len: layout.slice_size };
+        let id = store.resource_history().register(one.image, None, Arc::new(ImageLayout {
+            format: vk::Format::D32_SFLOAT, aspect, extent: one.extent, layers: 1, samples: 1, stride: layout.slice_size,
+            layout, plane, metadata: Arc::from([]),
+        })).unwrap();
+        store.bind_resource_view(id, one).unwrap();
+        (id, one)
+    }
+
+    /// Each name comes from the real history where an image id does not exist yet, and `is_lookup_miss` names exactly those three.
+    #[test]
+    fn the_three_lookup_misses_come_from_the_history_and_are_the_names_is_lookup_miss_holds() {
+        let mut store = NativeImages::new();
+        let aspect = vk::ImageAspectFlags::DEPTH;
+        // Nothing registered: the image is unknown to both lookups.
+        let unknown = store.image_content_history().retained_identity(surface(1, 1, aspect));
+        assert_eq!(unknown, Err("resource_image_unknown"));
+        let none = ImageId { logical: 99, incarnation: 99 };
+        assert_eq!(store.image_content_history().layout(none, aspect).map(|_| ()), Err("resource_image_unknown"));
+        let (id, one) = registered(&mut store);
+        // The registered view answers; another view of the same image does not; a layout of another aspect is not held.
+        assert_eq!(store.image_content_history().retained_identity(one), Ok(id));
+        assert_eq!(store.image_content_history().retained_identity(surface(1, 2, aspect)), Err("resource_view_changed"));
+        assert_eq!(store.image_content_history().layout(id, vk::ImageAspectFlags::COLOR).map(|_| ()), Err("resource_image_layout_unknown"));
+        assert!(store.image_content_history().layout(id, aspect).is_ok());
+        for why in ["resource_image_unknown", "resource_view_changed", "resource_image_layout_unknown"] {
+            assert!(is_lookup_miss(why), "{why} is a lookup miss");
+        }
+        // Must change nothing: every other answer of the same lookups, and every other name, is not a miss.
+        for why in [
+            "resource_image_inactive", "resource_invalid_layout", "resource_image_layout_changed", "resource_image_identity_changed",
+            "resource_missing_backing", "read_before_write", "dispatch_image_cell_layout", "",
+        ] {
+            assert!(!is_lookup_miss(why), "{why} is not a lookup miss");
+        }
+    }
+
+    /// The region-less report: the surface's base, one byte, no image, buffer, rect, layer or samples.
+    #[test]
+    fn a_bare_region_names_the_base_and_no_image() {
+        let bare = Region::bare(BASE + 0x40);
+        assert_eq!(bare.bytes, GuestRange { base: BASE + 0x40, len: 1 });
+        assert!(matches!(bare.resource, Resource::Host));
+        assert_eq!((bare.rect, bare.z, bare.samples), (None, None, None));
+        assert_eq!(checked_end(bare.bytes), Ok(BASE + 0x41), "a one-byte range is never empty");
+        assert_eq!(Region::bare(BASE), Region::bare(BASE), "the same base gives the same report");
+        assert_ne!(Region::bare(BASE), Region::bare(BASE + 1));
     }
 }

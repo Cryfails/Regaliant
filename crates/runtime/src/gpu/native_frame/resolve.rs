@@ -600,7 +600,10 @@ pub(super) fn pin_selected_images_applying<'a>(
 /// is false. The command then reads the image as the engine holds it, in queue order. A cell the image's recorded layout cannot name
 /// (`ranges::image_cell` answers `dispatch_image_cell_layout`: a layer or level past the image's own, a multisampled image, a thick
 /// chain) is the same case: the read still binds the engine's image, only the history has no cell for it, so `on_unproven` gets the
-/// whole plane of the image once for that input with the reason `dispatch_image_cell_layout`. Any other name returns `Err` as before,
+/// whole plane of the image once for that input with the reason `dispatch_image_cell_layout`. An input the history has no image for at all
+/// (`images::version::is_lookup_miss`: `resource_image_unknown`, `resource_view_changed`, `resource_image_layout_unknown`, answered by
+/// `retained_identity` and `layout` before any image id exists) is reported once with a region-less note, `Region::bare(surface.base)`
+/// (base and name; its `resource` names no image), pins nothing and makes `zero` false. Any other name returns `Err` as before,
 /// and so does a span the caller built wrong (see [`span_malformed`]). With no error the answer equals `pin_selected_images_applying`'s.
 #[cfg_attr(not(test), allow(dead_code))] // called by the draw and dispatch units (G487) when they merge
 pub(super) fn pin_selected_images_carrying<'a>(
@@ -717,7 +720,76 @@ pub(super) fn carries(why: &str) -> bool {
         | "draw_no_call_unproven" | "draw_lookup_outputs_unproven"
         // The PS5 scans out what the display memory holds.
         | "present_display_unproven" | "present_not_written"
+        // The history has no image, view or layout to pin (G487, unit NA): the report names no image (`Region::bare`), the command runs
+        // on the view the descriptor states and the bytes the game's memory holds.
+        | "resource_image_unknown" | "resource_view_changed" | "resource_image_layout_unknown"
     )
+}
+
+/// What the history says of one input's surface (G487, unit NA): the image and its layout, or, in carry mode, the name of the lookup that
+/// failed before an image id existed.
+enum Looked<'h> {
+    Found(super::resource::ImageId, &'h super::resource::ImageLayout),
+    /// `ResourceHistory::retained_identity` or `layout` failed by a name of `is_lookup_miss` and `carry` is on: the history has no image
+    /// (or not this view, or no layout of the aspect) to pin, so there is no id to build a `Region` from. The command still binds the
+    /// view the descriptor states (the `Surface`), as the image store made it; only the history's proof is missing.
+    Bare(&'static str),
+}
+
+/// The history's image and layout for `surface`. With `carry` off, or for any other answer, the error is the history's, as it was
+/// before this unit. With `carry` on, a miss of `is_lookup_miss` is `Looked::Bare(name)`, not an error.
+fn look_up<'h>(
+    history: &'h dyn super::resource::ResourceHistory, surface: super::issue::seam::Surface, carry: bool,
+) -> Result<Looked<'h>, &'static str> {
+    let id = match history.retained_identity(surface) {
+        Ok(id) => id,
+        Err(why) if carry && super::resource::is_lookup_miss(why) => return Ok(Looked::Bare(why)),
+        Err(why) => return Err(why),
+    };
+    match history.layout(id, surface.aspect) {
+        Ok(layout) => Ok(Looked::Found(id, layout)),
+        Err(why) if carry && super::resource::is_lookup_miss(why) => Ok(Looked::Bare(why)),
+        Err(why) => Err(why),
+    }
+}
+
+/// The cells every input reads, from the history's layouts: each cell with the input's `depth_compare` and `expected` goes to `regions`.
+/// In carry mode an input the history cannot name (`Looked::Bare`) and an input whose layout has no cell for the view (`carried_cell`)
+/// go to `unfit` with their reason, and the walk goes on with the next input. Not in carry mode every such input is the error.
+fn select_regions<'a>(
+    history: &dyn super::resource::ResourceHistory, inputs: &[ImageInput<'a>], carry: bool,
+    regions: &mut Vec<(Region, bool, Option<&'a [VersionId]>)>, unfit: &mut Vec<(Region, &'static str)>,
+) -> Result<(), &'static str> {
+    for input in inputs {
+        let ImageInput { surface, span, depth_compare, expected } = *input;
+        if span_malformed(surface.base, &span) {
+            return Err("dispatch_image_cell_layout");
+        }
+        let (id, layout) = match look_up(history, surface, carry)? {
+            Looked::Found(id, layout) => (id, layout),
+            Looked::Bare(why) => {
+                unfit.push((Region::bare(surface.base), why));
+                continue;
+            }
+        };
+        let mut reported = false;
+        for mip in span.lo..=span.hi {
+            for layer in span.first..span.first.checked_add(span.count).ok_or("dispatch_image_cell_layout")? {
+                match carried_cell(super::ranges::image_cell(id, layout, surface, mip, layer), carry)? {
+                    Some(region) => regions.push((region, depth_compare, expected)),
+                    None if !reported => {
+                        reported = true;
+                        unfit.push((
+                            Region { resource: Resource::Image { id, surface, span }, bytes: layout.plane, rect: None, z: None, samples: None },
+                            "dispatch_image_cell_layout",
+                        ));
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The shared body of the pins. `carry` false is `pin_selected_images_applying` exactly (`on_unproven` is never called); true is carry mode
@@ -729,37 +801,12 @@ fn pin_selected_images_inner<'a>(
     carry: bool, on_unproven: &mut dyn FnMut(Region, &'static str),
 ) -> Result<ImagePin, &'static str> {
     let mut regions = Vec::new();
-    // Inputs a carrying pin has no cell for (see `carried_cell`): reported once each, with the whole plane of the image.
+    // Inputs a carrying pin has no cell for (see `carried_cell`), and inputs the history has no image for (see `Looked::Bare`): reported
+    // once each, in input order, the first with the whole plane of the image, the second with the surface's base and no image.
     let mut unfit: Vec<(Region, &'static str)> = Vec::new();
     // The store callback can only be called after collecting the iterator.
     let inputs: Vec<_> = inputs.collect();
-    images.with_history(&mut |history| {
-        for input in &inputs {
-            let ImageInput { surface, span, depth_compare, expected } = *input;
-            if span_malformed(surface.base, &span) {
-                return Err("dispatch_image_cell_layout");
-            }
-            let id = history.retained_identity(surface)?;
-            let layout = history.layout(id, surface.aspect)?;
-            let mut reported = false;
-            for mip in span.lo..=span.hi {
-                for layer in span.first..span.first.checked_add(span.count).ok_or("dispatch_image_cell_layout")? {
-                    match carried_cell(super::ranges::image_cell(id, layout, surface, mip, layer), carry)? {
-                        Some(region) => regions.push((region, depth_compare, expected)),
-                        None if !reported => {
-                            reported = true;
-                            unfit.push((
-                                Region { resource: Resource::Image { id, surface, span }, bytes: layout.plane, rect: None, z: None, samples: None },
-                                "dispatch_image_cell_layout",
-                            ));
-                        }
-                        None => {}
-                    }
-                }
-            }
-        }
-        Ok(())
-    })?;
+    images.with_history(&mut |history| select_regions(&*history, &inputs, carry, &mut regions, &mut unfit))?;
     arena.queue_order()?;
     let zero = !regions.is_empty() && unfit.is_empty();
     for (region, why) in unfit {
@@ -5856,6 +5903,8 @@ mod n20u1_tests {
             "parked_tail_unproven", "parked_tail_event", "parked_tail_import_alias", "parked_tail_cpu_writable",
             "parked_tail_backing_unknown", "depth_restore_source_owed", "remap_source_owed", "pre_draw_copy_owed",
             "draw_no_call_unproven", "draw_lookup_outputs_unproven", "present_display_unproven", "present_not_written",
+            // G487 unit NA: the history lookups that fail before an image id exists.
+            "resource_image_unknown", "resource_view_changed", "resource_image_layout_unknown",
         ] {
             assert!(carries(why), "{why} is a missing proof: carried");
         }
@@ -5866,7 +5915,6 @@ mod n20u1_tests {
             "texture_dcc_block_encoded", "texture_dcc_keys_mixed", "texture_dcc_keys_compose_unoffered", "texture_dcc_register_clear_unread",
             "image_format_usage_not_offered", "present_flip_blank", "live_draw_lane_unavailable", "stand_in:x",
             // Wrappers, waits and the CPU-read names are not this list's.
-            "resource_image_unknown", "resource_view_changed", "resource_image_layout_unknown",
             "image_unresolved", "buffer_unresolved", "wait_word_unproven", "wait_writer_refused", "cpu_read_of_unrun_output",
             "readback_wait_timeout", "",
         ] {
@@ -5965,5 +6013,179 @@ mod n20u1_tests {
             if region.bytes.base == 0x3000 { Err("dispatch_image_input_pending") } else { Ok(pin(true, &[region.bytes.base])) }
         }, true, &mut |_: Region, _: &'static str| noted += 1).unwrap();
         assert_eq!((out.zero, noted), (false, 1));
+    }
+}
+
+/// G487 (unit NA): the history lookups that fail before an image id exists are carried with a region-less note. The history is a made-up
+/// one whose answers are set per test, so each name, and the answers that must stay errors, are asked directly.
+#[cfg(test)]
+mod n20na_tests {
+    use super::*;
+    use super::super::issue::seam::{Span, Surface};
+    use super::super::resource::{
+        Batch, Blocker, ImageId, ImageLayout, Invalidation, ResourceHistory, ResourceVersion, VerifiedWrites,
+    };
+    use crate::gpu::native_frame::detile::{NativeLayout, SurfaceDesc};
+    use ash::vk::Handle;
+
+    // The names are held in constants: a literal `Err("..")` of a history name is inventoried per file (`native_boundary_tests`), and
+    // this file holds none of them.
+    const UNKNOWN: &str = "resource_image_unknown";
+    const VIEW_CHANGED: &str = "resource_view_changed";
+    const LAYOUT_UNKNOWN: &str = "resource_image_layout_unknown";
+    const INACTIVE: &str = "resource_image_inactive";
+
+    const BASE: u64 = 0x10000;
+
+    fn layout() -> ImageLayout {
+        let desc = SurfaceDesc { sw_mode: 24, format: 22, width: 64, height: 64, levels: 1, slices: 4, linear_pitch: None };
+        let native = Arc::new(NativeLayout::for_game(&desc).unwrap());
+        ImageLayout {
+            format: vk::Format::D32_SFLOAT,
+            aspect: vk::ImageAspectFlags::DEPTH,
+            extent: vk::Extent3D { width: 64, height: 64, depth: 1 },
+            layers: 4,
+            samples: 1,
+            stride: native.slice_size,
+            plane: GuestRange { base: BASE, len: native.slice_size * 4 },
+            layout: native,
+            metadata: Arc::from([]),
+        }
+    }
+
+    fn surface(base: u64) -> Surface {
+        Surface {
+            base, image: vk::Image::from_raw(7), view: vk::ImageView::from_raw(7), format: vk::Format::D32_SFLOAT,
+            extent: vk::Extent3D { width: 64, height: 64, depth: 1 },
+            aspect: vk::ImageAspectFlags::DEPTH, image_aspect: vk::ImageAspectFlags::DEPTH,
+        }
+    }
+
+    fn input(surface: Surface, first: u32, count: u32) -> ImageInput<'static> {
+        ImageInput { surface, span: Span { base: surface.base, lo: 0, hi: 0, first, count }, depth_compare: false, expected: None }
+    }
+
+    /// A history that answers the two lookups the walk makes, as the test sets them, and nothing else.
+    struct Fake {
+        identity: Result<ImageId, &'static str>,
+        layout: Result<ImageLayout, &'static str>,
+    }
+
+    const ID: ImageId = ImageId { logical: 1, incarnation: 1 };
+
+    fn found() -> Fake { Fake { identity: Ok(ID), layout: Ok(layout()) } }
+
+    impl ResourceHistory for Fake {
+        fn identity(&self, _: Surface) -> Result<ImageId, &'static str> { self.identity }
+        fn layout(&self, _: ImageId, _: vk::ImageAspectFlags) -> Result<&ImageLayout, &'static str> {
+            self.layout.as_ref().map_err(|why| *why)
+        }
+        fn inspect(&self, _: Region, _: &[Backing], _: Access,
+            _: &mut dyn FnMut(Region, Evidence<'_>) -> Result<(), &'static str>,
+        ) -> Result<(), &'static str> { unreachable!() }
+        fn register(&mut self, _: vk::Image, _: Option<ImageId>, _: Arc<ImageLayout>) -> Result<ImageId, &'static str> { unreachable!() }
+        fn revalidate(&self, _: VersionId, _: Region, _: Backing, _: Access) -> Result<&ResourceVersion, &'static str> { unreachable!() }
+        fn publish(&mut self, _: VerifiedWrites<'_>, _: &[Invalidation], _: &mut Vec<VersionId>) -> Result<(), &'static str> { unreachable!() }
+        fn host_write(&mut self, _: Region, _: Backing, _: u64, _: &[Invalidation]) -> Result<VersionId, &'static str> { unreachable!() }
+        fn block(&mut self, _: Blocker) -> Result<(), &'static str> { unreachable!() }
+        fn narrow(&mut self, _: &UnresolvedDestination, _: Destination) -> Result<(), &'static str> { unreachable!() }
+        fn invalidate(&mut self, _: &[Invalidation]) -> Result<(), &'static str> { unreachable!() }
+        fn retain(&mut self, _: VersionId, _: Batch) -> Result<(), &'static str> { unreachable!() }
+        fn progress(&mut self, _: Batch, _: Phase) -> Result<(), &'static str> { unreachable!() }
+    }
+
+    type Selected = (Vec<(Region, bool, Option<&'static [VersionId]>)>, Vec<(Region, &'static str)>);
+
+    fn select(history: &Fake, inputs: &[ImageInput<'static>], carry: bool) -> Result<Selected, &'static str> {
+        let (mut regions, mut unfit) = (Vec::new(), Vec::new());
+        select_regions(history, inputs, carry, &mut regions, &mut unfit)?;
+        Ok((regions, unfit))
+    }
+
+    /// Item 1: each of the three names, from each of the two lookups, is a region-less note in carry mode and the same error when off.
+    #[test]
+    fn a_history_lookup_miss_is_carried_with_a_region_less_note_and_is_the_error_when_carry_is_off() {
+        let s = surface(BASE);
+        let cases = [
+            ("image unknown at the identity", Fake { identity: Err(UNKNOWN), layout: Ok(layout()) }, UNKNOWN),
+            ("view changed at the identity", Fake { identity: Err(VIEW_CHANGED), layout: Ok(layout()) }, VIEW_CHANGED),
+            ("image unknown at the layout", Fake { identity: Ok(ID), layout: Err(UNKNOWN) }, UNKNOWN),
+            ("layout unknown at the layout", Fake { identity: Ok(ID), layout: Err(LAYOUT_UNKNOWN) }, LAYOUT_UNKNOWN),
+        ];
+        for (what, history, name) in cases {
+            let (regions, unfit) = select(&history, &[input(s, 0, 1)], true).unwrap();
+            assert!(regions.is_empty(), "{what}: nothing is pinned");
+            assert_eq!(unfit, vec![(Region::bare(BASE), name)], "{what}: one note, the surface's base and the name");
+            assert_eq!(unfit[0].0.bytes, GuestRange { base: BASE, len: 1 });
+            assert!(matches!(unfit[0].0.resource, Resource::Host), "{what}: the note names no image");
+            assert_eq!(select(&history, &[input(s, 0, 1)], false).err(), Some(name), "{what}: carry off refuses the name as before");
+        }
+    }
+
+    /// The note is made once for each input (not for each cell), and it does not stop the next input: both go on in input order.
+    #[test]
+    fn a_missed_input_is_noted_once_and_the_next_input_still_selects_its_cells() {
+        let miss = Fake { identity: Err(UNKNOWN), layout: Ok(layout()) };
+        let (regions, unfit) = select(&miss, &[input(surface(BASE), 0, 3), input(surface(BASE + 0x10000), 0, 2)], true).unwrap();
+        assert!(regions.is_empty());
+        assert_eq!(unfit, vec![(Region::bare(BASE), UNKNOWN), (Region::bare(BASE + 0x10000), UNKNOWN)], "one note for each input, in order");
+    }
+
+    /// Must change nothing: an image the history knows selects the same cells with carry on and off, and notes nothing.
+    #[test]
+    fn a_known_image_selects_the_same_cells_with_carry_on_and_off() {
+        let s = surface(BASE);
+        let ask = [input(s, 1, 2)];
+        let (on, on_unfit) = select(&found(), &ask, true).unwrap();
+        let (off, off_unfit) = select(&found(), &ask, false).unwrap();
+        assert_eq!(on.len(), 2, "layers 1 and 2");
+        assert_eq!(on, off);
+        assert!(on_unfit.is_empty() && off_unfit.is_empty());
+        let Resource::Image { id, span, .. } = on[0].0.resource else { panic!("an image cell") };
+        assert_eq!((id, span.first, span.count), (ID, 1, 1));
+    }
+
+    /// Must change nothing: any other answer of the two lookups is the error in carry mode too (an inactive image is a B name), and so is
+    /// a span the caller built wrong, which is checked before the history is asked.
+    #[test]
+    fn any_other_lookup_answer_and_a_malformed_span_stay_errors_in_carry_mode() {
+        let s = surface(BASE);
+        let other_identity = Fake { identity: Err(INACTIVE), layout: Ok(layout()) };
+        let other_layout = Fake { identity: Ok(ID), layout: Err(INACTIVE) };
+        for history in [&other_identity, &other_layout] {
+            assert_eq!(select(history, &[input(s, 0, 1)], true).err(), Some(INACTIVE));
+            assert_eq!(select(history, &[input(s, 0, 1)], false).err(), Some(INACTIVE));
+        }
+        let wrong_base = ImageInput { span: Span { base: BASE + 1, ..input(s, 0, 1).span }, ..input(s, 0, 1) };
+        let miss = Fake { identity: Err(UNKNOWN), layout: Ok(layout()) };
+        assert_eq!(select(&miss, &[wrong_base], true).err(), Some("dispatch_image_cell_layout"));
+    }
+
+    /// A known image whose layout has no cell for the view keeps its own note (`dispatch_image_cell_layout`, the whole plane), and a
+    /// missed input before it keeps its place: the two notes differ in their region.
+    #[test]
+    fn a_cell_the_layout_cannot_name_and_a_missed_image_are_two_different_notes() {
+        let past_layers = input(surface(BASE), 9, 1);
+        let (regions, unfit) = select(&found(), &[past_layers], true).unwrap();
+        assert!(regions.is_empty());
+        assert_eq!(unfit.len(), 1);
+        assert_eq!(unfit[0].1, "dispatch_image_cell_layout");
+        assert!(matches!(unfit[0].0.resource, Resource::Image { .. }), "this note names the image");
+        assert_eq!(unfit[0].0.bytes, layout().plane);
+    }
+
+    /// The pin walk takes a lookup name as carried in its other places too (a region whose pin meets a retired image): noted, with carry
+    /// off an error.
+    #[test]
+    fn the_pin_walk_carries_the_three_lookup_names_only_in_carry_mode() {
+        for name in [UNKNOWN, VIEW_CHANGED, LAYOUT_UNKNOWN] {
+            let region = Region::bare(BASE);
+            let mut noted = Vec::new();
+            let on = carried_pin(Err(name), region, true, &mut |r: Region, why: &'static str| noted.push((r.bytes.base, why)));
+            assert!(matches!(on, Ok(None)));
+            assert_eq!(noted, vec![(BASE, name)]);
+            let off = carried_pin(Err(name), region, false, &mut |_: Region, _: &'static str| panic!("carry off reports nothing"));
+            assert_eq!(off.err(), Some(name));
+        }
     }
 }

@@ -3718,6 +3718,62 @@ impl AppendStores {
     }
 }
 
+/// The old contents a dispatch store keeps over a region (`preserve_dispatch_stores`), and the taint to note for them: `content` is what the history said of the region
+/// (None: blocked, no contents), `check` the region's own visibility check (run only where the contents are not already unknown). Under carry (G487) a check that
+/// fails by a name `carries()` knows, and a region with no contents, keep `Content::Unknown` of that name and the dispatch goes on, the name returned as the taint; any
+/// other failure, and every failure without carry, is the refusal as before. Pure over `check`; cost: one match.
+fn carried_store_content(
+    carry: bool, content: Option<super::resource::Content>, check: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(super::resource::Content, Option<&'static str>), &'static str> {
+    use super::resource::Content;
+    const UNPROVEN: &str = "dispatch_previous_contents_unproven";
+    let mut content = content;
+    let mut taint = None;
+    if !content.is_some_and(|content| matches!(content, Content::Unknown(_))) {
+        match check() {
+            Ok(()) => {}
+            Err(why) if carry && super::resolve::carries(why) => {
+                taint = Some(why);
+                content = Some(Content::Unknown(why));
+            }
+            Err(why) => return Err(why),
+        }
+    }
+    if content.is_none() && carry {
+        taint = Some(UNPROVEN);
+        content = Some(Content::Unknown(UNPROVEN));
+    }
+    content.map(|content| (content, taint)).ok_or("dispatch_previous_contents_unproven")
+}
+
+/// Unit N20-DC2 (VB lead line): every case of `carried_store_content`. Must change nothing: known contents that pass the check, and unknown contents (the check is not
+/// asked), are as they were; without carry every failure is the refusal (and no contents is `dispatch_previous_contents_unproven`).
+#[cfg(test)]
+#[test]
+fn a_store_over_blocked_old_contents_carries_the_readers_name_and_only_under_carry() {
+    use super::resource::Content;
+    let ok = || Ok(());
+    let carried = || Err("read_before_write");
+    let other = || Err("never_carried_name");
+    for carry in [false, true] {
+        // Known contents that pass: unchanged. Unknown contents: the check is not asked (it would panic if it were).
+        assert_eq!(carried_store_content(carry, Some(Content::Plain), ok), Ok((Content::Plain, None)));
+        assert_eq!(carried_store_content(carry, Some(Content::Unknown("resource_alias_unproven")), || panic!("not asked")),
+            Ok((Content::Unknown("resource_alias_unproven"), None)));
+        // A failure that no carry rule knows is the refusal, carry or not.
+        assert_eq!(carried_store_content(carry, Some(Content::Plain), other), Err("never_carried_name"));
+        assert_eq!(carried_store_content(carry, None, other), Err("never_carried_name"));
+        // A passing check with no contents.
+        assert_eq!(carried_store_content(carry, None, ok),
+            if carry { Ok((Content::Unknown("dispatch_previous_contents_unproven"), Some("dispatch_previous_contents_unproven"))) } else { Err("dispatch_previous_contents_unproven") });
+    }
+    // The reader's own carried name: the refusal outside carry, the unknown contents and the taint under it (known contents, or none).
+    assert_eq!(carried_store_content(false, Some(Content::Plain), carried), Err("read_before_write"));
+    assert_eq!(carried_store_content(false, None, carried), Err("read_before_write"));
+    assert_eq!(carried_store_content(true, Some(Content::Plain), carried), Ok((Content::Unknown("read_before_write"), Some("read_before_write"))));
+    assert_eq!(carried_store_content(true, None, carried), Ok((Content::Unknown("read_before_write"), Some("read_before_write"))));
+}
+
 /// A possibly written piece retains known contents only in the same
 /// current binding. An absent initializer is recorded as missing and
 /// refuses a later read of that piece. Real shader reads are pinned before
@@ -3745,12 +3801,15 @@ fn preserve_dispatch_stores(
             Ok(())
         }))?;
     if previous.is_empty() { return Err("resource_missing_backing"); }
+    // G487 carry: an old content of a store that has no proof (a blocked region whose reader's own name `carries()`, or no contents at all) is
+    // `Content::Unknown` and the dispatch goes on, counted as a taint. A call that does not carry keeps every refusal (`carried_store_content`).
+    let carry = cx.unrun.carry();
     for (region, content) in previous {
         let backing = runs.iter().find_map(|run| run.clip(region.bytes).ok()).ok_or("resource_missing_backing")?;
-        if !content.is_some_and(|content| matches!(content, Content::Unknown(_))) {
-            super::resolve::check_dispatch_input(cx.io.arena, op, region, &[backing])?;
+        let (content, taint) = carried_store_content(carry, content, || super::resolve::check_dispatch_input(cx.io.arena, op, region, &[backing]))?;
+        if let Some(why) = taint {
+            cx.unrun.taint_note(why, region.bytes.base, &[]);
         }
-        let content = content.ok_or("dispatch_previous_contents_unproven")?;
         out.push(Store { region, overwrite: Coverage::None, content, origin: None });
     }
     Ok(())
@@ -4612,14 +4671,19 @@ fn prove_table_source_with_limit<'a, const OBSERVE: bool, S: TableCounter, const
         (addr, u64::from(bias), None)
     } else if let TableForm::Descriptor(prov) = form {
         visit_form(true);
-        let range = guest.scalar_binding(prov, user, code_base).map_err(|e| {
+        // A V# whose declared span passes the guest space (`ScalarSpan::Unbounded`) gives no extent of its own: the shader's analysed reach
+        // (`proven_extent`) bounds the table (`declared` is None below), and the reach is checked against the space.
+        let span = guest.scalar_extent(prov, user, code_base).map_err(|e| {
             if STAGE_LIMIT && e.verdict == refusal::IMAGE_TABLE_EXTENT && res.written {
                 Why::at(refusal::DESC_GPU_WRITTEN_TABLE_STORE, e.addr.unwrap_or(0))
             } else {
                 e
             }
         })?;
-        (Addr::Known(range.base), 0, Some(range))
+        match span {
+            super::guest::ScalarSpan::Bounded(range) => (Addr::Known(range.base), 0, Some(range)),
+            super::guest::ScalarSpan::Unbounded { base } => (Addr::Known(base), 0, None),
+        }
     } else {
         visit_form(false);
         return Err(Why::new(refusal::IMAGE_TABLE_EXTENT));
@@ -6306,18 +6370,140 @@ pub fn plain_image_view(slot: ResSpec, have: ResSpec, facts: Option<&rdna::trans
     }
 }
 
-/// G487 carry (unit N21-DC, fixlist L13d): the view of the T#'s image as the stored form's dimension where `plain_image_view` made none for want of the code's
-/// facts (`MimgFacts`) or of a named refusal of `declared_view_offered`, and the pair is one the engine builds (`view_form_built`: Vulkan has the view type, a
-/// cube a single face, a cube as its layers). The stored program's own spec is the code's declared dimension, so the facts only confirm what the spec says;
-/// the view's own refusals stay with the bind (`viewform::form_view`: a cube array on a device without `imageCubeArray`, a layer count that is no multiple of 6).
-/// The class and depth rule is `plain_image_view`'s (`spec_fits`). A view of the same image, never a copy. The caller counts the dispatch unproven
-/// (`resource_spec_differs`). Pure; a compare per image of a different dimension.
-pub fn plain_image_view_carried(slot: ResSpec, have: ResSpec) -> Option<ImageDim> {
+/// G487 carry (units N21-DC and N20-DC2, fixlist L13d): the view of the T#'s image as the stored form's dimension where `plain_image_view` made none for want of the
+/// code's facts (`MimgFacts`), and the pair is one Vulkan has a view for and THE DEVICE OFFERS for this use (`view_need`, then `offer`, a made-up report in a test):
+/// a plain pair always, a cube-compatible pair (2D array as a cube or cube array) with `imageCubeArray` (`offer.cube_array`, as `declared_view_offered` asks), a 3D
+/// image as 2D with `sampler2DViewOf3D` for a sampled read or `image2DViewOf3D` for a stored one (`stored`: some use of the resource writes it). The stored program's
+/// own spec is the code's declared dimension, so the facts only confirm what the spec says; the view's own refusals stay with the bind (`viewform::form_view`: a layer
+/// count that is no multiple of 6, one level of a 3D read as 2D). The class and depth rule is `plain_image_view`'s (`spec_fits`). A view of the same image, never a copy.
+/// The caller counts the dispatch unproven (`resource_spec_differs`). None where no view exists or the device does not offer it: the pair is then `volume_shadow_needed`'s
+/// (3D as 2D or 2D array) or a different spec (Vulkan Table 2). Pure; a compare per image of a different dimension. Cost: nothing per frame.
+pub fn plain_image_view_carried(slot: ResSpec, have: ResSpec, stored: bool, offer: &rdna::translate::ViewOffer) -> Option<ImageDim> {
+    use rdna::translate::ViewNeed;
     let (ResSpec::Image { dim: want, .. }, ResSpec::Image { dim: own, class, depth }) = (slot, have) else { return None };
     if want == own || !spec_fits(slot, ResSpec::Image { dim: want, class, depth }) {
         return None;
     }
-    super::images::view_form_built(own, want).then_some(want)
+    let offered = match rdna::translate::view_need(own, want) {
+        Some(ViewNeed::Plain) => true,
+        Some(ViewNeed::CubeCompatible) => offer.cube_array,
+        Some(ViewNeed::TwoDOfThreeD) => if stored { offer.storage_2d_of_3d } else { offer.sampled_2d_of_3d },
+        None => false,
+    };
+    (offered && super::images::view_form_built(own, want)).then_some(want)
+}
+
+/// Fixlist L13d (unit N20-DC2): a 3D image the stored program reads as 2D or as a 2D array where Vulkan has no descriptor view of the volume, so the engine's own
+/// image in the declared type is the PC way. The dimension of that image (`D2`, or `D2Array` with one layer per slice) where:
+/// * the read is as a 2D array (`D3` as `D2Array`): Vulkan forbids a 2D-array view of a 3D image in any descriptor (VUID-VkDescriptorImageInfo-imageView-06712), whatever the
+///   device offers; or
+/// * the read is as 2D and the device does not offer the descriptor the use asks (`sampler2DViewOf3D` for a sampled read, `image2DViewOf3D` for a stored one), or the T# has
+///   more than one level (a 2D view of a 3D image has one level: `plain_image_view_carried` would answer a view that `form_view` refuses).
+/// The class and depth rule is `plain_image_view`'s (`spec_fits`). None for every other pair and for a 2D read the device offers one level of (that is the view). Pure over the
+/// device report in `offer`. The copy is `vkCmdCopyImage` between the volume and the shadow (Vulkan 1.1 maintenance1: depth slices map to layers, `extent.depth` the
+/// layer count), again only when the volume changed.
+pub fn volume_shadow_needed(slot: ResSpec, have: ResSpec, stored: bool, levels: u32, offer: &rdna::translate::ViewOffer) -> Option<ImageDim> {
+    let (ResSpec::Image { dim: want, .. }, ResSpec::Image { dim: ImageDim::D3, class, depth }) = (slot, have) else { return None };
+    if !matches!(want, ImageDim::D2 | ImageDim::D2Array) || !spec_fits(slot, ResSpec::Image { dim: want, class, depth }) {
+        return None;
+    }
+    let viewable = want == ImageDim::D2 && levels <= 1 && if stored { offer.storage_2d_of_3d } else { offer.sampled_2d_of_3d };
+    (!viewable).then_some(want)
+}
+
+/// How a number-class mismatch between the stored program's image spec and the bound T# (`spec_fits` said no on the class alone, dimension and depth equal) is
+/// given the PS5's result the PC way (unit N20-DC2, fixlist L13d, diagnosis section 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassRoute {
+    /// Not a class mismatch the engine can serve: another dimension, a class that fits, or an atomic on a format RDNA2 defines no atomic for.
+    None,
+    /// A 32-bit atomic on a one-channel 32-bit T# of another class: a view of the same image in this format (R32_UINT or R32_SINT, STORAGE_IMAGE_ATOMIC in Vulkan's required
+    /// format tables), the image made with MUTABLE_FORMAT and `VkImageFormatListCreateInfo { R32_SFLOAT, R32_UINT, R32_SINT }` (keeps driver compression). The atomic works on
+    /// the 32-bit word, as the hardware's does: exact.
+    AtomicView(vk::Format),
+    /// A filtered sample (float program) of an integer T#: a UNORM or FLOAT view would change the values (255 as R8_UINT is not 1.0), so the form is the store form of the T#'s
+    /// own class with a NEAREST filter (Vulkan has no linear filter for integer formats). No source says what the PS5 returns for it: best evidence (G391), counted.
+    FilteredInteger(NumClass),
+}
+
+/// The 32-bit one-channel formats a 32-bit atomic can address in another class.
+fn is_r32_one_channel(format: vk::Format) -> bool {
+    matches!(format, vk::Format::R32_SFLOAT | vk::Format::R32_UINT | vk::Format::R32_SINT)
+}
+
+/// Which `ClassRoute` the stored spec `slot` gives the T# of spec `have` and Vulkan format `format` (None: the format is none the engine knows), by the code's
+/// `atomic` class (`MimgFacts::atomic`). Pure; cost: a compare per image whose class differs. The class of every value: a spec of no one class fits (`spec_fits`);
+/// Float, Uint, Sint (and Any) against each other are every pair.
+pub fn class_route(slot: ResSpec, have: ResSpec, atomic: Option<NumClass>, format: Option<vk::Format>) -> ClassRoute {
+    let (ResSpec::Image { dim, class: wanted, depth }, ResSpec::Image { dim: d, class: held, depth: dp }) = (slot, have) else { return ClassRoute::None };
+    if dim != d || depth != dp || wanted == held || wanted == NumClass::Any {
+        return ClassRoute::None;
+    }
+    match (wanted, atomic) {
+        (NumClass::Uint | NumClass::Sint, Some(class)) if class == wanted && format.is_some_and(is_r32_one_channel) => {
+            ClassRoute::AtomicView(if wanted == NumClass::Uint { vk::Format::R32_UINT } else { vk::Format::R32_SINT })
+        }
+        (NumClass::Uint | NumClass::Sint, Some(_)) => ClassRoute::None,
+        (NumClass::Float, None) if matches!(held, NumClass::Uint | NumClass::Sint) => ClassRoute::FilteredInteger(held),
+        _ => ClassRoute::None,
+    }
+}
+
+/// What a plain image resource's fit and view decide at the bind (the `match fit` of `run_observation`, lifted so every `PlainFit` by mips by carry is a test).
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlainBind {
+    /// The stage reads the image as a 2D array (`ImageUses::array_form`).
+    pub array_form: bool,
+    /// The view of the T#'s image as another dimension (`ViewForm::As`), None: the T#'s own view.
+    pub form: Option<ImageDim>,
+    /// The dispatch's unproven names (each noted with the T# base as a taint), in order.
+    pub taints: Vec<&'static str>,
+}
+
+/// Why a plain image's fit is no bind: `ImageTypeNotDim` (a slice the code neither proves 0 nor checks, or a per-level storage binding, outside carry), or `Differs`
+/// (a different spec: no fit and no view).
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlainRefusal {
+    ImageTypeNotDim,
+    Differs,
+}
+
+/// The bind decision of a plain image resource. `fit` is `plain_image_fit`, `mips` the per-level storage binding (`slot.mips`), `carry` G487 carry, `view` the view
+/// dimension (`plain_image_view`, else `plain_image_view_carried` under carry), `view_owed` that this view came from the carry fallback. Strict (no carry) refuses every
+/// case that has no proof (`ArrayOf2D` with mips, `Unguarded`, a view with mips); carry binds them and counts each (`image_type_not_dim`, `resource_spec_differs`).
+/// Pure; no allocation beyond the names.
+pub fn plain_fit_bind(fit: PlainFit, mips: bool, carry: bool, view: Option<ImageDim>, view_owed: bool) -> Result<PlainBind, PlainRefusal> {
+    let mut bind = PlainBind { array_form: false, form: None, taints: Vec::new() };
+    match fit {
+        PlainFit::Fits => {}
+        PlainFit::ArrayOf2D if mips && !carry => return Err(PlainRefusal::ImageTypeNotDim),
+        PlainFit::ArrayOf2D => {
+            bind.array_form = true;
+            if mips {
+                bind.taints.push("image_type_not_dim");
+            }
+        }
+        PlainFit::Unguarded if carry => {
+            bind.array_form = true;
+            bind.taints.push("image_type_not_dim");
+        }
+        PlainFit::Unguarded => return Err(PlainRefusal::ImageTypeNotDim),
+        PlainFit::No => {
+            let Some(dim) = view else { return Err(PlainRefusal::Differs) };
+            if mips && !carry {
+                return Err(PlainRefusal::ImageTypeNotDim);
+            }
+            if mips {
+                bind.taints.push("image_type_not_dim");
+            }
+            if view_owed {
+                bind.taints.push(refusal::SPEC_DIFFERS);
+            }
+            bind.form = Some(dim);
+            bind.array_form = dim == ImageDim::D2Array;
+        }
+    }
+    Ok(bind)
 }
 
 /// A stored form of another dimension than the T#'s is the T#'s image viewed as it, where the code's facts name that dimension, Vulkan makes the view,
@@ -6359,23 +6545,167 @@ fn a_plain_image_of_another_dimension_is_its_view_where_vulkan_and_the_device_ma
     assert_eq!(plain_image_fit(img(D2Array, NumClass::Any), img(Cube, f), Some(&facts(5, false))), PlainFit::No);
 }
 
-/// Fixlist L13d (unit N21-DC): the carry fallback makes the view of the declared dimension where the code's facts are missing, by the same class rule, and
-/// only for a pair the engine builds. Must change nothing: the same dimension, another class, and a pair with no Vulkan view answer None (`plain_image_view`'s
-/// own answers are untouched: its test is above).
+/// Fixlist L13d (units N21-DC and N20-DC2): the carry fallback makes the view of the declared dimension where the code's facts are missing, by the same class rule,
+/// only for a pair the engine builds, and only where the device offers it for the use. Made-up device reports: none, sampled only, storage only, both. Must change
+/// nothing: the same dimension, another class, and a pair with no Vulkan view answer None (`plain_image_view`'s own answers are untouched: its test is above).
 #[cfg(test)]
 #[test]
-fn the_carry_view_fallback_names_the_declared_dimension_only_where_the_engine_builds_the_view() {
+fn the_carry_view_fallback_names_the_declared_dimension_only_where_the_engine_builds_the_view_and_the_device_offers_it() {
+    use rdna::translate::ViewOffer;
     let img = |dim, class| ResSpec::Image { dim, class, depth: false };
     use ImageDim::*;
     let f = NumClass::Float;
-    // A 2D-array T# read through a 2D form: the T#'s first layer, a view `form_view` builds; no facts needed.
-    assert_eq!(plain_image_view_carried(img(D2, NumClass::Any), img(D2Array, f)), Some(D2));
-    assert_eq!(plain_image_view_carried(img(D2, f), img(D2Array, f)), Some(D2));
-    // The same dimension is no view; another class is a different spec, not a view.
-    assert_eq!(plain_image_view_carried(img(D2, f), img(D2, f)), None);
-    assert_eq!(plain_image_view_carried(img(D2, f), img(D2Array, NumClass::Uint)), None);
-    // A pair Vulkan has no view for (a 2D T# as a cube) stays a different spec.
-    assert_eq!(plain_image_view_carried(img(Cube, NumClass::Any), img(D2, f)), None);
+    let none = ViewOffer::default();
+    let sampled = ViewOffer { sampled_2d_of_3d: true, ..none };
+    let storage = ViewOffer { storage_2d_of_3d: true, ..none };
+    let cube = ViewOffer { cube_array: true, ..none };
+    let all = ViewOffer { cube_array: true, sampled_2d_of_3d: true, storage_2d_of_3d: true };
+    // A 2D-array T# read through a 2D form: the T#'s first layer, a view `form_view` builds; no facts and no device feature needed (a plain pair).
+    for offer in [none, sampled, storage, cube, all] {
+        for stored in [false, true] {
+            assert_eq!(plain_image_view_carried(img(D2, NumClass::Any), img(D2Array, f), stored, &offer), Some(D2));
+            assert_eq!(plain_image_view_carried(img(D2, f), img(D2Array, f), stored, &offer), Some(D2));
+            // A cube read as 2D, a 2D array as 1 layer plain: plain pairs.
+            assert_eq!(plain_image_view_carried(img(D2, f), img(Cube, f), stored, &offer), Some(D2));
+            // The same dimension is no view; another class is a different spec, not a view.
+            assert_eq!(plain_image_view_carried(img(D2, f), img(D2, f), stored, &offer), None);
+            assert_eq!(plain_image_view_carried(img(D2, f), img(D2Array, NumClass::Uint), stored, &offer), None);
+            // A pair Vulkan has no view for stays a different spec: a 2D T# as a cube, a 1D T# as 2D, a volume as a 2D array.
+            assert_eq!(plain_image_view_carried(img(Cube, NumClass::Any), img(D2, f), stored, &offer), None);
+            assert_eq!(plain_image_view_carried(img(D2, NumClass::Any), img(D1, f), stored, &offer), None);
+            assert_eq!(plain_image_view_carried(img(D2Array, NumClass::Any), img(D3, f), stored, &offer), None);
+        }
+    }
+    // A 2D array as a cube array needs the device's `imageCubeArray`.
+    assert_eq!(plain_image_view_carried(img(CubeArray, NumClass::Any), img(D2Array, f), false, &none), None);
+    assert_eq!(plain_image_view_carried(img(CubeArray, NumClass::Any), img(D2Array, f), false, &cube), Some(CubeArray));
+    assert_eq!(plain_image_view_carried(img(Cube, NumClass::Any), img(D2Array, f), true, &all), Some(Cube));
+    // A volume as 2D needs the descriptor the use asks: sampled for a read, storage for a store.
+    for (offer, sampled_ok, stored_ok) in [(none, false, false), (sampled, true, false), (storage, false, true), (all, true, true)] {
+        assert_eq!(plain_image_view_carried(img(D2, NumClass::Any), img(D3, f), false, &offer), sampled_ok.then_some(D2), "sampled read, {offer:?}");
+        assert_eq!(plain_image_view_carried(img(D2, f), img(D3, f), true, &offer), stored_ok.then_some(D2), "stored use, {offer:?}");
+    }
+}
+
+/// Fixlist L13d (unit N20-DC2): a volume the stored program reads as a 2D array always takes the engine's own image of the declared type (Vulkan forbids the view), and a
+/// volume read as 2D takes it where the device offers no descriptor for the use or the T# has more than one level. Made-up device reports. Must change nothing: a 2D read
+/// the device offers one level of is the view (None here), another dimension and another class are none.
+#[cfg(test)]
+#[test]
+fn a_volume_read_as_a_2d_array_or_as_2d_without_the_descriptor_takes_the_engines_own_image() {
+    use rdna::translate::ViewOffer;
+    let img = |dim, class| ResSpec::Image { dim, class, depth: false };
+    use ImageDim::*;
+    let f = NumClass::Float;
+    let none = ViewOffer::default();
+    let sampled = ViewOffer { sampled_2d_of_3d: true, ..none };
+    let storage = ViewOffer { storage_2d_of_3d: true, ..none };
+    let all = ViewOffer { cube_array: true, sampled_2d_of_3d: true, storage_2d_of_3d: true };
+    for offer in [none, sampled, storage, all] {
+        for stored in [false, true] {
+            for levels in [1, 3] {
+                assert_eq!(volume_shadow_needed(img(D2Array, NumClass::Any), img(D3, f), stored, levels, &offer), Some(D2Array), "{offer:?} {stored} {levels}");
+                assert_eq!(volume_shadow_needed(img(D2Array, f), img(D3, f), stored, levels, &offer), Some(D2Array));
+            }
+        }
+    }
+    for (offer, sampled_ok, stored_ok) in [(none, false, false), (sampled, true, false), (storage, false, true), (all, true, true)] {
+        assert_eq!(volume_shadow_needed(img(D2, NumClass::Any), img(D3, f), false, 1, &offer), (!sampled_ok).then_some(D2), "sampled, one level, {offer:?}");
+        assert_eq!(volume_shadow_needed(img(D2, f), img(D3, f), true, 1, &offer), (!stored_ok).then_some(D2), "stored, one level, {offer:?}");
+        // Several levels: the 2D view of a 3D image has one, so the shadow whatever is offered.
+        assert_eq!(volume_shadow_needed(img(D2, NumClass::Any), img(D3, f), false, 4, &offer), Some(D2));
+        assert_eq!(volume_shadow_needed(img(D2, f), img(D3, f), true, 4, &offer), Some(D2));
+    }
+    // Must change nothing: another class, another dimension, a cube read of a volume, a volume read as itself and a 2D array read as 2D.
+    assert_eq!(volume_shadow_needed(img(D2, f), img(D3, NumClass::Uint), false, 1, &none), None);
+    assert_eq!(volume_shadow_needed(img(D2, NumClass::Any), img(D2Array, f), false, 1, &none), None);
+    assert_eq!(volume_shadow_needed(img(Cube, NumClass::Any), img(D3, f), false, 1, &none), None);
+    assert_eq!(volume_shadow_needed(img(D3, f), img(D3, f), false, 1, &none), None);
+    assert_eq!(volume_shadow_needed(img(D2, f), img(D2, f), false, 1, &none), None);
+}
+
+/// Fixlist L13d (unit N20-DC2): a number-class mismatch is the atomic's R32 view for a 32-bit one-channel T#, the T#'s own class for a filtered integer read, and
+/// nothing else. Every class pair, every R32 format, a format that is no R32 one channel, and the dimensions. Must change nothing: a class that fits and another
+/// dimension.
+#[cfg(test)]
+#[test]
+fn a_class_mismatch_is_the_atomics_r32_view_or_the_t_sharps_own_class_and_nothing_else() {
+    let img = |dim, class| ResSpec::Image { dim, class, depth: false };
+    use ImageDim::*;
+    use NumClass::*;
+    let (r32f, r32u, r32i) = (Some(vk::Format::R32_SFLOAT), Some(vk::Format::R32_UINT), Some(vk::Format::R32_SINT));
+    // Atomics: umax on R32_SFLOAT or R32_SINT, smax on R32_SFLOAT or R32_UINT.
+    for held_format in [r32f, r32i] {
+        let held = if held_format == r32f { Float } else { Sint };
+        assert_eq!(class_route(img(D2, Uint), img(D2, held), Some(Uint), held_format), ClassRoute::AtomicView(vk::Format::R32_UINT), "{held:?}");
+    }
+    for held_format in [r32f, r32u] {
+        let held = if held_format == r32f { Float } else { Uint };
+        assert_eq!(class_route(img(D3, Sint), img(D3, held), Some(Sint), held_format), ClassRoute::AtomicView(vk::Format::R32_SINT), "{held:?}");
+    }
+    // No atomic on a format that is not 32-bit one channel (RDNA2 defines none), or one the engine does not know.
+    for format in [Some(vk::Format::R8_UINT), Some(vk::Format::R16_UINT), Some(vk::Format::R32G32_UINT), Some(vk::Format::R8G8B8A8_UNORM), None] {
+        assert_eq!(class_route(img(D2, Uint), img(D2, Float), Some(Uint), format), ClassRoute::None, "{format:?}");
+    }
+    // The atomic names the class the program wants: a Uint spec with an Sint atomic fact, or no atomic fact, is no route.
+    assert_eq!(class_route(img(D2, Uint), img(D2, Float), Some(Sint), r32f), ClassRoute::None);
+    assert_eq!(class_route(img(D2, Uint), img(D2, Float), None, r32f), ClassRoute::None);
+    // A filtered sample (a float program) of an integer T#: the T#'s own class, whatever the format.
+    for held in [Uint, Sint] {
+        assert_eq!(class_route(img(D2, Float), img(D2, held), None, Some(vk::Format::R8_UINT)), ClassRoute::FilteredInteger(held));
+        assert_eq!(class_route(img(D2Array, Float), img(D2Array, held), None, r32u), ClassRoute::FilteredInteger(held));
+    }
+    // Every class pair outside the two routes: none. (Any fits everything; Float over Float and the like are no mismatch; an integer program over an integer T# of the
+    // other signedness has no filtered form and, on a format that is no R32 one channel, no atomic either.)
+    for (wanted, held) in [(Float, Float), (Uint, Uint), (Sint, Sint), (Any, Float), (Any, Uint), (Any, Sint), (Uint, Sint), (Sint, Uint), (Float, Any)] {
+        for atomic in [None, Some(Uint), Some(Sint)] {
+            assert_eq!(class_route(img(D2, wanted), img(D2, held), atomic, Some(vk::Format::R8_UINT)), ClassRoute::None, "{wanted:?} over {held:?}, atomic {atomic:?}");
+        }
+    }
+    // A Float program over a Float T# with an atomic fact is no route either; another dimension or depth flag is not a class mismatch.
+    assert_eq!(class_route(img(D2, Uint), img(D3, Float), Some(Uint), r32f), ClassRoute::None);
+    assert_eq!(class_route(ResSpec::Image { dim: D2, class: Uint, depth: true }, img(D2, Float), Some(Uint), r32f), ClassRoute::None);
+    assert_eq!(class_route(ResSpec::Buffer { format: 0, dst_sel: 0 }, img(D2, Float), Some(Uint), r32f), ClassRoute::None);
+}
+
+/// Fixlist L13d (unit N20-DC2): the bind decision of a plain image resource for every `PlainFit` by per-level storage by carry, with its view and whether the view came
+/// from the carry fallback. Strict refuses every case that has no proof; carry binds each and counts it by the names the dispatch notes. Must change nothing: `Fits` binds
+/// with nothing in every combination, and the strict answers are the refusals the bind always made.
+#[cfg(test)]
+#[test]
+fn the_plain_image_bind_decision_covers_every_fit_by_mips_by_carry() {
+    use ImageDim::*;
+    let bound = |array_form, form, taints: &[&'static str]| Ok(PlainBind { array_form, form, taints: taints.to_vec() });
+    for mips in [false, true] {
+        for carry in [false, true] {
+            for (view, owed) in [(None, false), (Some(D2), false), (Some(D2), true), (Some(D2Array), true)] {
+                assert_eq!(plain_fit_bind(PlainFit::Fits, mips, carry, view, owed), bound(false, None, &[]), "Fits {mips} {carry}");
+            }
+        }
+    }
+    // ArrayOf2D: a one-layer array of a 2D T#; with a per-level storage binding it is refused outside carry and counted under it.
+    assert_eq!(plain_fit_bind(PlainFit::ArrayOf2D, false, false, None, false), bound(true, None, &[]));
+    assert_eq!(plain_fit_bind(PlainFit::ArrayOf2D, false, true, None, false), bound(true, None, &[]));
+    assert_eq!(plain_fit_bind(PlainFit::ArrayOf2D, true, false, None, false), Err(PlainRefusal::ImageTypeNotDim));
+    assert_eq!(plain_fit_bind(PlainFit::ArrayOf2D, true, true, None, false), bound(true, None, &["image_type_not_dim"]));
+    // Unguarded: a slice neither proven 0 nor checked: refused outside carry, the same array counted under it, with or without mips.
+    for mips in [false, true] {
+        assert_eq!(plain_fit_bind(PlainFit::Unguarded, mips, false, None, false), Err(PlainRefusal::ImageTypeNotDim));
+        assert_eq!(plain_fit_bind(PlainFit::Unguarded, mips, true, None, false), bound(true, None, &["image_type_not_dim"]));
+    }
+    // No fit and no view: a different spec, carry or not.
+    for mips in [false, true] {
+        for carry in [false, true] {
+            assert_eq!(plain_fit_bind(PlainFit::No, mips, carry, None, false), Err(PlainRefusal::Differs), "No {mips} {carry}");
+        }
+    }
+    // No fit and a view (the facts' own, or the carry fallback's): the form is the view's dimension; a 2D array form is the array form.
+    assert_eq!(plain_fit_bind(PlainFit::No, false, false, Some(D2), false), bound(false, Some(D2), &[]));
+    assert_eq!(plain_fit_bind(PlainFit::No, false, false, Some(D2Array), false), bound(true, Some(D2Array), &[]));
+    assert_eq!(plain_fit_bind(PlainFit::No, false, true, Some(D2), true), bound(false, Some(D2), &[refusal::SPEC_DIFFERS]));
+    assert_eq!(plain_fit_bind(PlainFit::No, true, false, Some(D2), false), Err(PlainRefusal::ImageTypeNotDim));
+    assert_eq!(plain_fit_bind(PlainFit::No, true, true, Some(D2), false), bound(false, Some(D2), &["image_type_not_dim"]));
+    assert_eq!(plain_fit_bind(PlainFit::No, true, true, Some(D2Array), true), bound(true, Some(D2Array), &["image_type_not_dim", refusal::SPEC_DIFFERS]));
 }
 
 /// The jobs of a device-resolved image table: one per entry, each writing the bindless index of its T# into its entry of the
@@ -8601,51 +8931,53 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                         fit
                     };
-                    // G487 carry (unit N21-DC, L13d): where the proofs of the stored form's dimension are missing (the code's facts, a slice no check or proof
-                    // covers, a per-level storage view), the dispatch binds the view of the declared dimension over the same image and counts it unproven
-                    // (`image_type_not_dim`, `resource_spec_differs`), as a native engine makes the view its shader declares. A strict replay keeps each refusal.
+                    // G487 carry (units N21-DC and N20-DC2, L13d): where the proofs of the stored form's dimension are missing (the code's facts, a slice no check or
+                    // proof covers, a per-level storage view), the dispatch binds the view of the declared dimension over the same image and counts it unproven
+                    // (`image_type_not_dim`, `resource_spec_differs`), as a native engine makes the view its shader declares, where the device offers that view
+                    // (`plain_image_view_carried`). A volume read as 2D (a device without the descriptor, or several levels) or as a 2D array has no view: the engine's
+                    // own image of the declared type is the PC way (`volume_shadow_needed`, a copy of the volume's slices when it changed); a class mismatch is a
+                    // view of another format or the T#'s own class (`class_route`). Both need image-store wiring (`ViewForm::Shadow`, `ImageUses::class_format`) that
+                    // is not in this build, so they are named, not bound: `volume_shadow_unbuilt` and `class_view_unbuilt` (a refusal kept for that reason alone).
+                    // A strict replay keeps each refusal.
                     let mut view_owed = false;
+                    let offer = super::images::view_offer();
+                    let stored = analysed.mimg.get(&i).map_or(res.written, |f| f.stored);
                     let view = if fit == PlainFit::No {
-                        match plain_image_view(slot.spec, want, analysed.mimg.get(&i), &super::images::view_offer()) {
+                        match plain_image_view(slot.spec, want, analysed.mimg.get(&i), &offer) {
                             Some(dim) => Some(dim),
                             None if carry => {
-                                let dim = plain_image_view_carried(slot.spec, want);
+                                let dim = plain_image_view_carried(slot.spec, want, stored, &offer);
                                 view_owed = dim.is_some();
                                 dim
                             }
                             None => None,
                         }
                     } else { None };
-                    match fit {
-                        PlainFit::Fits => {}
-                        PlainFit::ArrayOf2D if slot.mips && !carry => return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base)),
-                        PlainFit::ArrayOf2D => {
-                            uses.array_form = true;
-                            if slot.mips {
-                                taints.push(("image_type_not_dim", t.base, Vec::new()));
+                    if carry && fit == PlainFit::No {
+                        // (A per-level storage binding makes one view for each level: each is one level.)
+                        let levels = if slot.mips { 1 } else { t.last_level.saturating_sub(t.base_level) + 1 };
+                        if volume_shadow_needed(slot.spec, want, stored, levels, &offer).is_some() {
+                            return Err(Why::named(refusal::SPEC_DIFFERS, "volume_shadow_unbuilt", t.base));
+                        }
+                        let atomic = analysed.mimg.get(&i).and_then(|f| f.atomic);
+                        if view.is_none() && class_route(slot.spec, want, atomic, super::images::vkformat::kind_format(t.format)) != ClassRoute::None {
+                            return Err(Why::named(refusal::SPEC_DIFFERS, "class_view_unbuilt", t.base));
+                        }
+                    }
+                    match plain_fit_bind(fit, slot.mips, carry, view, view_owed) {
+                        Ok(bind) => {
+                            for name in bind.taints {
+                                taints.push((name, t.base, Vec::new()));
+                            }
+                            if let Some(dim) = bind.form {
+                                uses = uses.with_form(super::issue::seam::ViewForm::As(dim));
+                                uses.array_form = bind.array_form;
+                            } else if bind.array_form {
+                                uses.array_form = true;
                             }
                         }
-                        PlainFit::Unguarded if carry => {
-                            uses.array_form = true;
-                            taints.push(("image_type_not_dim", t.base, Vec::new()));
-                        }
-                        PlainFit::Unguarded => return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base)),
-                        // A view of the T#'s image as the stored form's dimension: `ViewForm` names it, and the view maker builds it (`viewform::form_view`).
-                        PlainFit::No if view.is_some() => {
-                            if slot.mips && !carry {
-                                return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base));
-                            }
-                            if slot.mips {
-                                taints.push(("image_type_not_dim", t.base, Vec::new()));
-                            }
-                            if view_owed {
-                                taints.push((refusal::SPEC_DIFFERS, t.base, Vec::new()));
-                            }
-                            let dim = view.unwrap_or(ImageDim::D2);
-                            uses = uses.with_form(super::issue::seam::ViewForm::As(dim));
-                            uses.array_form = dim == ImageDim::D2Array;
-                        }
-                        PlainFit::No => {
+                        Err(PlainRefusal::ImageTypeNotDim) => return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base)),
+                        Err(PlainRefusal::Differs) => {
                             if self.live && !ALL_WHY && !WHAT_IF && !run_all && cx.unrun.is_live() && !cx.unrun.tainted_now() {
                                 shape_probe::observe(at, &id, &prog, regs, plan, slot, &guest, &user, w, want);
                             }

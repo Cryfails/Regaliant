@@ -509,3 +509,112 @@ fn fixlive6c_a_successful_copy_seeds_each_layers_writeback_ownership() {
     assert_eq!(s.stencil_layer_state(&arena, BASE, e, 1), StencilLayer::Arena);
     s_done(s);
 }
+
+// ---- unit N20-DC2 (fixlist L13c): the slot stencil serve brings the memory to its newest bytes and serves every case of the plane ------------------
+
+/// The route half of the stencil serve (`stencil_route_plan`) has no never-written test: a plane a draw wrote, an image whose writers are of unknown extent and a
+/// plane a skipped writer may have changed all get the route the plane's layout gives, where `stencil_serve_plan` (the never-held serve) refuses them. Must change
+/// nothing: a never-written plane gets the same route, base and length from both; memory the arena cannot vouch for (a save hole) gets none from either.
+#[test]
+fn n20dc2_the_stencil_route_plan_is_the_serve_plan_without_the_never_written_test() {
+    let (s, a) = depth_image(2, |_| {});
+    let serve = s.stencil_serve_plan(&a, BASE).expect("a never-written plane is served");
+    let route = s.stencil_route_plan(&a, BASE, false).expect("and has its route");
+    assert!(matches!((&serve.0, &route.0), (StencilServe::Plain(_), StencilServe::Plain(_))));
+    assert_eq!((serve.1, serve.2), (route.1, route.2));
+    assert_eq!((route.1, route.2), (STENCIL_BASE, s.active.surfaces[&BASE].stencil.unwrap().1));
+    s_done(s);
+    let (lo, hi) = (STENCIL_BASE, STENCIL_BASE + 64);
+    type Case = (&'static str, Box<dyn Fn(&mut NativeImages)>);
+    let cases: Vec<Case> = vec![
+        ("a draw wrote the stencil aspect", Box::new(|s| { s.contents.ledger.record_levels(BASE, 0, 0, (0, 2)); s.contents.ledger.stencil.insert((BASE, 0)); })),
+        ("a clear of the aspect", Box::new(|s| s.active.surfaces.get_mut(&BASE).unwrap().stencil_fill = Some(0))),
+        ("a writer of unknown extent", Box::new(|s| s.active.surfaces.get_mut(&BASE).unwrap().incomplete = true)),
+        ("a skipped writer is over the memory", Box::new(move |s| s.contents.ledger.homes.put(lo, hi, Home::Unknown(hole::READ_BEFORE_WRITE), 1))),
+        ("a voided write is over the memory", Box::new(move |s| { s.refills.voided.add(lo, hi); })),
+    ];
+    for (what, change) in cases {
+        let (mut s, a) = depth_image(2, |_| {});
+        change(&mut s);
+        assert!(s.stencil_serve_plan(&a, BASE).is_none(), "{what}: the never-held serve refuses");
+        assert!(matches!(s.stencil_route_plan(&a, BASE, false), Some((StencilServe::Plain(_), STENCIL_BASE, _))), "{what}: the route is the plane's own");
+        assert!(matches!(s.stencil_route_plan(&a, BASE, true), Some((StencilServe::Plain(_), STENCIL_BASE, _))), "{what}: carry changes nothing for a plain plane");
+        s_done(s);
+    }
+    let (s, _) = depth_image(2, |_| {});
+    let hole_arena = Arn::new(BASE, 0x200_0000).with_save_hole(GuestRange { base: STENCIL_BASE, len: 16 }, "gpu_image_contents");
+    assert!(s.stencil_serve_plan(&hole_arena, BASE).is_none() && s.stencil_route_plan(&hole_arena, BASE, true).is_none());
+    // No image and no stencil plane: no route.
+    assert!(s.stencil_route_plan(&hole_arena, BASE + 0x4000_0000, true).is_none());
+    s_done(s);
+    let (s, a) = depth_image(2, |e| e.stencil = None);
+    assert!(s.stencil_route_plan(&a, BASE, true).is_none());
+    s_done(s);
+}
+
+/// Two homes (another image holds newer bytes of the plane's memory): the route has none until the other home was written back for this command under carry
+/// (`carry_two_homes`), and then only for a carry caller. Must change nothing: a caller that does not carry (`carry` false) never passes it, and carry switched
+/// off again takes the resolution away.
+#[test]
+fn n20dc2_the_stencil_route_plan_passes_two_homes_only_after_the_write_back_and_only_under_carry() {
+    use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder};
+    let (mut s, a) = depth_image(2, |_| {});
+    let layout = layout_of(27, 56, 128, 128, 1, 1);
+    let mut holder = entry(STENCIL_BASE, layout, vk::Format::R8G8B8A8_UNORM, Made::Color, 1, 1);
+    holder.image = vk::Image::from_raw(0x77);
+    let image = holder.image;
+    s.surf_insert(STENCIL_BASE, holder);
+    s.contents.ledger.history.fixture_image_write(image, STENCIL_BASE);
+    let len = s.active.surfaces[&BASE].stencil.unwrap().1;
+    assert!(s.stencil_route_plan(&a, BASE, false).is_none(), "two homes, no carry");
+    crate::gpu::native_frame::issue::seam::ImageStore::set_carry(&mut s, true);
+    assert!(s.stencil_route_plan(&a, BASE, true).is_none(), "two homes, carry, not written back yet");
+    let (mut rec, mut holes) = (NoteRecorder::default(), HoleList::default());
+    s.carry_two_homes(&mut Io { arena: &a, rec: &mut rec, holes: &mut holes }, BASE, GuestRange { base: STENCIL_BASE, len });
+    assert!(s.stencil_route_plan(&a, BASE, true).is_some(), "written back for this command");
+    assert!(s.stencil_route_plan(&a, BASE, false).is_none(), "a caller that does not carry never passes two homes");
+    crate::gpu::native_frame::issue::seam::ImageStore::set_carry(&mut s, false);
+    assert!(s.stencil_route_plan(&a, BASE, true).is_none(), "carry off: no resolution");
+    s_done(s);
+}
+
+/// `serve_newer_slot_stencil` serves nothing it cannot give and counts nothing then: carry off, an image with no stencil plane, no image, and memory the arena
+/// cannot vouch for (a save hole) all answer Ok(false) with nothing recorded and no note of an owed plane. A two-homes plane over such memory has its other home
+/// written back first and counted (`two_homes_owed`), and is still Ok(false). A device and a recorder serve the positive copy; that act is `serve_stencil_copy`'s,
+/// the act `serve_never_held_stencil` runs and its tests cover.
+#[test]
+fn n20dc2_the_slot_stencil_serve_gives_what_it_can_and_counts_before_it_declines() {
+    use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder};
+    let hole_of = || Arn::new(BASE, 0x200_0000).with_save_hole(GuestRange { base: STENCIL_BASE, len: 16 }, "gpu_image_contents");
+    let notes = |s: &mut NativeImages| s.take_stand_ins().into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+    // Carry off: nothing, whatever the plane.
+    let (mut s, a) = depth_image(2, |_| {});
+    let (mut rec, mut holes) = (NoteRecorder::default(), HoleList::default());
+    assert_eq!(s.serve_newer_slot_stencil(&mut Io { arena: &a, rec: &mut rec, holes: &mut holes }, BASE), Ok(false));
+    assert!(rec.0.is_empty() && notes(&mut s).is_empty());
+    // Carry on: no image, no stencil plane, a save hole.
+    crate::gpu::native_frame::issue::seam::ImageStore::set_carry(&mut s, true);
+    assert_eq!(s.serve_newer_slot_stencil(&mut Io { arena: &a, rec: &mut rec, holes: &mut holes }, BASE + 0x4000_0000), Ok(false), "no image");
+    let hole_arena = hole_of();
+    assert_eq!(s.serve_newer_slot_stencil(&mut Io { arena: &hole_arena, rec: &mut rec, holes: &mut holes }, BASE), Ok(false), "a save hole");
+    assert!(rec.0.is_empty(), "{:?}", rec.0);
+    assert!(!notes(&mut s).iter().any(|k| k.contains("carry_contents")), "nothing served: no served-plane count");
+    s_done(s);
+    let (mut s, a) = depth_image(2, |e| e.stencil = None);
+    crate::gpu::native_frame::issue::seam::ImageStore::set_carry(&mut s, true);
+    assert_eq!(s.serve_newer_slot_stencil(&mut Io { arena: &a, rec: &mut rec, holes: &mut holes }, BASE), Ok(false), "no stencil plane");
+    s_done(s);
+    // Two homes over memory with a save hole: the other home is written back and counted, the plane is not served.
+    let (mut s, _) = depth_image(2, |_| {});
+    crate::gpu::native_frame::issue::seam::ImageStore::set_carry(&mut s, true);
+    let layout = layout_of(27, 56, 128, 128, 1, 1);
+    let mut holder = entry(STENCIL_BASE, layout, vk::Format::R8G8B8A8_UNORM, Made::Color, 1, 1);
+    holder.image = vk::Image::from_raw(0x77);
+    let image = holder.image;
+    s.surf_insert(STENCIL_BASE, holder);
+    s.contents.ledger.history.fixture_image_write(image, STENCIL_BASE);
+    let hole_arena = hole_of();
+    assert_eq!(s.serve_newer_slot_stencil(&mut Io { arena: &hole_arena, rec: &mut rec, holes: &mut holes }, BASE), Ok(false));
+    assert!(notes(&mut s).iter().any(|k| k == "stand_in:two_homes_owed"), "the other home was written back and counted");
+    s_done(s);
+}

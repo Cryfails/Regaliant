@@ -709,42 +709,64 @@ fn store_line(line: &str) {
     }
 }
 
-/// The title created a compute shader object for the program at `addr`.
-pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
-    if super::native_frame::boot::down(super::native_frame::boot::Old::Precompile) {
-        return;
+/// Admission to the reference renderer's registration queue. Acquire this
+/// before reading any register needed only for legacy pipeline preparation.
+pub(crate) struct ReferenceRegistration {
+    level: u64,
+}
+
+impl ReferenceRegistration {
+    pub(crate) fn current() -> Option<Self> {
+        Self::admit(super::native_frame::selected(), super::tune::precompile)
     }
-    STATS[OBJECTS].fetch_add(1, Ordering::Relaxed);
-    // (`DS_COMPILE_TRACE=1`: when, against the program's first dispatch,
-    // the lead a pipeline made from the object would have.)
-    if super::exec::compile_trace_on() {
-        crate::info!("compile trace: compute object created for cs {addr:#x} at flip {}", super::FRAMES.load(Ordering::Relaxed));
-    }
-    CREATED.lock().get_or_insert_with(HashMap::new).insert(addr, Created { rsrc2, local, modifier });
-    if super::tune::precompile() >= 2 {
-        // (A program in a loaded module's image first: its guess is made at once, `run`; the
-        // title creates ~6,600 objects at its start, looked at in ~4 s.)
-        if in_module(addr) {
-            QUEUE.lock().fresh.push_front(addr);
-        } else {
-            QUEUE.lock().fresh.push_back(addr);
+
+    fn admit(native: bool, level: impl FnOnce() -> u64) -> Option<Self> {
+        if native {
+            return None;
         }
-        CV.notify_one();
-        ensure_workers();
+        let level = level();
+        (level != 0).then_some(Self { level })
+    }
+
+    pub(crate) fn compute(self, addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
+        STATS[OBJECTS].fetch_add(1, Ordering::Relaxed);
+        if super::exec::compile_trace_on() {
+            crate::info!("compile trace: compute object created for cs {addr:#x} at flip {}", super::FRAMES.load(Ordering::Relaxed));
+        }
+        CREATED.lock().get_or_insert_with(HashMap::new).insert(addr, Created { rsrc2, local, modifier });
+        if self.level >= 2 {
+            // Look at the programs from a loaded module first.
+            if in_module(addr) {
+                QUEUE.lock().fresh.push_front(addr);
+            } else {
+                QUEUE.lock().fresh.push_back(addr);
+            }
+            CV.notify_one();
+            ensure_workers();
+        }
+    }
+
+    /// A learned graphics pipeline can be prepared once both stages exist.
+    pub(crate) fn graphics(self, addr: u64) {
+        if self.level >= 2 {
+            QUEUE.lock().fresh.push_back(addr);
+            CV.notify_one();
+            ensure_workers();
+        }
     }
 }
 
-/// The title created a vertex (NGG) or pixel shader object for the program
-/// at `addr`: learned graphics pipelines of its program are made once the
-/// other stage's program has an object too.
-pub fn created_graphics(addr: u64) {
-    if super::native_frame::boot::down(super::native_frame::boot::Old::Precompile) {
-        return;
-    }
-    if super::tune::precompile() >= 2 {
-        QUEUE.lock().fresh.push_back(addr);
-        CV.notify_one();
-        ensure_workers();
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    #[test]
+    fn native_registration_cannot_enter_reference_preparation() {
+        assert!(ReferenceRegistration::admit(true, || panic!("read legacy tuning")).is_none());
+        assert!(ReferenceRegistration::admit(false, || 0).is_none());
+        for level in 1..=3 {
+            assert_eq!(ReferenceRegistration::admit(false, || level).unwrap().level, level);
+        }
     }
 }
 

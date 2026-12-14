@@ -12,6 +12,10 @@
 //! owns a guest address (`owner`), and a census of the table (`status`).
 //! Reading only: nothing in the title is changed.
 
+use crate::gpu::native_frame::{
+    diagnostic_host,
+    resource::{GameInput, HleCallback, Observation},
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The main executable's base (0: not checked or another title version).
@@ -429,7 +433,9 @@ fn observe_tex_chunk(chunk: Result<TextureChunk, u64>) {
 }
 
 pub extern "sysv64" fn tex_chunk_hook(regs: *const u64, _arg: u32) {
-    let observe = publish_obs::history(publish_obs::group::RESOURCES);
+    let observe = diagnostic_host::admits(HleCallback::Observer(Observation::TextureChunkObservation), || {
+        publish_obs::history(publish_obs::group::RESOURCES)
+    });
     let chunk = decode_tex_chunk(regs, |object, field| rd64(object + field), |chunks, offset| {
         let entry = chunks + offset;
         rd32(entry + 4).zip(rd64(entry + 8))
@@ -753,7 +759,7 @@ pub fn reset_table_misses() {
 /// title's thread): the census samples the GPU arena's frame allocators'
 /// cursors (C2's measure: what the title wrote there since the last one).
 pub fn on_submit() {
-    if !crate::gpu::native_pass::VALIDATION_BUILD && crate::gpu::native_frame::selected() {
+    if !diagnostic_host::admits(HleCallback::Observer(Observation::AllocationWitness), || true) {
         return;
     }
     if crate::gpu::takealloc::on() {
@@ -2051,7 +2057,7 @@ pub fn rb_census_on() -> bool {
 static RB_CENSUS: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u8), [u64; 2]>>> = parking_lot::Mutex::new(None);
 
 /// The live engine's rule for a CPU read of GPU output at the readback helper (eboot+0x909970): the range the helper reads is the V#'s
-/// own (`base + offset`, `min(size, stride * records - offset)`, the helper's bound as `rb_census_hook` and `rb_observe_hook` read it),
+/// own (`base + offset`, `min(size, stride * records - offset)`, the helper's bound),
 /// and the read is answered only after the readers have taken every earlier submission and the range's pending writers are done
 /// (`live::Hooks::wait_for_writers`); a newest writer that was refused or skipped, an unknown writer, a timeout or a reader that cannot
 /// catch up is a STOP (`live::refuse_cpu_read`). Nothing without a live engine (one `OnceLock` read). A V# that cannot be read, or whose
@@ -2093,19 +2099,89 @@ pub(crate) fn rb_live_check(vs: u64, size: u64, off: u64, rsp: u64) {
     }
 }
 
-/// The title-fix hook of a live boot at the readback helper's entry (`rb_live_check`; installed only when no observation or census
-/// hook holds the site: those call the same check).
+/// The title-fix hook at the readback helper's entry for a live boot without observers.
 pub(crate) extern "sysv64" fn rb_live_hook(regs: *const u64, _arg: u32) {
     let r = |i: usize| unsafe { *regs.add(i) };
     rb_live_check(r(7), r(6) & 0xFFFF_FFFF, r(1) & 0xFFFF_FFFF, r(4));
 }
 
-/// The hook at the readback helper's entry (eboot+0x909970: rdi the V#,
-/// esi the size, ecx the offset, [rsp] the return address).
-pub extern "sysv64" fn rb_census_hook(regs: *const u64, _arg: u32) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadbackCallbacks(u32);
+
+impl ReadbackCallbacks {
+    const WAIT: u32 = 1;
+    const CENSUS: u32 = 2;
+    const WITNESS: u32 = 4;
+
+    pub(crate) fn new(wait: bool, census: bool, witness: bool) -> Self {
+        Self(u32::from(wait) | (u32::from(census) << 1) | (u32::from(witness) << 2))
+    }
+
+    pub(crate) fn hook(self) -> Option<(extern "sysv64" fn(*const u64, u32), u32)> {
+        match self.0 {
+            0 => None,
+            Self::WAIT => Some((rb_live_hook, 0)),
+            flags => Some((rb_mixed_hook, flags)),
+        }
+    }
+
+    #[inline]
+    fn dispatch(self, wait: impl FnOnce(), census: impl FnOnce(), witness: impl FnOnce()) {
+        let enabled = |bit, callback| {
+            self.0 & bit != 0 && diagnostic_host::admits(callback, || true)
+        };
+        if enabled(Self::WAIT, HleCallback::Game(GameInput::ReadbackWait)) {
+            wait();
+        }
+        let observer = HleCallback::Observer(Observation::ReadbackObservation);
+        if enabled(Self::CENSUS, observer) {
+            census();
+        }
+        if enabled(Self::WITNESS, observer) {
+            witness();
+        }
+    }
+}
+
+extern "sysv64" fn rb_mixed_hook(regs: *const u64, flags: u32) {
     let r = |i: usize| unsafe { *regs.add(i) };
     let (vs, size, off, rsp) = (r(7), r(6) & 0xFFFF_FFFF, r(1) & 0xFFFF_FFFF, r(4));
-    rb_live_check(vs, size, off, rsp);
+    ReadbackCallbacks(flags).dispatch(
+        || rb_live_check(vs, size, off, rsp),
+        || rb_census(vs, size, off, rsp),
+        || rb_observe(vs, r(2), size as u32, off as u32, rsp),
+    );
+}
+
+#[cfg(test)]
+mod readback_callback_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn readback_wait_runs_once_and_precedes_all_witnesses() {
+        for wait in [false, true] {
+            for census in [false, true] {
+                for witness in [false, true] {
+                    let route = ReadbackCallbacks::new(wait, census, witness);
+                    assert_eq!(route.hook().is_some(), wait || census || witness);
+                    let calls = RefCell::new(Vec::new());
+                    route.dispatch(
+                        || calls.borrow_mut().push("wait"),
+                        || calls.borrow_mut().push("census"),
+                        || calls.borrow_mut().push("witness"),
+                    );
+                    let expected: Vec<_> = [
+                        wait.then_some("wait"), census.then_some("census"), witness.then_some("witness"),
+                    ].into_iter().flatten().collect();
+                    assert_eq!(calls.into_inner(), expected);
+                }
+            }
+        }
+    }
+}
+
+fn rb_census(vs: u64, size: u64, off: u64, rsp: u64) {
     let (Some(w0), Some(w2)) = (rd64(vs), rd64(vs + 8)) else { return };
     let base = w0 & 0xFFFF_FFFF_FFFF;
     let stride = (w0 >> 48) & 0x3FFF;
@@ -2122,19 +2198,13 @@ pub extern "sysv64" fn rb_census_hook(regs: *const u64, _arg: u32) {
 
 /// Request evidence at the helper entry. The descriptor can be inaccessible
 /// to the observer, and the entry has no evidence of a completed copy.
-pub(crate) extern "sysv64" fn rb_observe_hook(regs: *const u64, _arg: u32) {
+fn rb_observe(vs: u64, dest: u64, size: u32, off: u32, rsp: u64) {
     use crate::gpu::native_observe::{self as obs, Tag, U, code::{disposition, kind}, upper, visibility as vis};
 
-    {
-        let r = |i: usize| unsafe { *regs.add(i) };
-        rb_live_check(r(7), r(6) & 0xFFFF_FFFF, r(1) & 0xFFFF_FFFF, r(4));
-    }
     if !obs::capture(obs::group::VISIBILITY) {
         return;
     }
-    let r = |i: usize| unsafe { *regs.add(i) };
-    let (vs, dest, size, off) = (r(7), r(2), r(6) as u32, r(1) as u32);
-    let guest_rsp = upper::site_rsp(r(4)).unwrap_or(U);
+    let guest_rsp = upper::site_rsp(rsp).unwrap_or(U);
     let descriptor = upper::read::<16>(vs, 0).map(|bytes| {
         let w0 = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let records = u32::from_le_bytes(bytes[8..12].try_into().unwrap());

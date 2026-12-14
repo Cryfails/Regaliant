@@ -184,12 +184,12 @@ pub(in crate::gpu) fn stop_stamp_for_replay() {
 /// The armed window's epoch (0: none), for `gpu::native_frame`, which counts its own flips.
 #[inline]
 pub(crate) fn armed_epoch() -> u64 {
-    if super::diagnostic_host::VALIDATION_BUILD { EPOCH.load(Ordering::Acquire) & EPOCH_NUMBER } else { 0 }
+    if super::VALIDATION_BUILD { EPOCH.load(Ordering::Acquire) & EPOCH_NUMBER } else { 0 }
 }
 
 /// The armed window: its epoch, label and length in flips (`gpu::native_frame` reports its NFRAME rows for it).
 pub(crate) fn armed_window() -> Option<(u64, &'static str, usize)> {
-    if !super::diagnostic_host::VALIDATION_BUILD { return None; }
+    if !super::VALIDATION_BUILD { return None; }
     CONTROL.lock().active.as_ref().map(|window| (window.epoch, window.label, window.intervals))
 }
 
@@ -1531,7 +1531,7 @@ static SHADOW_CLOCK: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 pub(in crate::gpu) fn shadow_active() -> bool {
-    super::diagnostic_host::VALIDATION_BUILD && SHADOW_CLOCK.load(Ordering::Acquire)
+    super::VALIDATION_BUILD && SHADOW_CLOCK.load(Ordering::Acquire)
 }
 
 fn window_clock() -> u64 {

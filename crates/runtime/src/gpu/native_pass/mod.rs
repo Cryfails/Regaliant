@@ -58,7 +58,8 @@ pub(crate) use span::fam2::rows::{
 pub(crate) mod report;
 use super::native_frame::diagnostic_host;
 use super::native_frame::resource::{HleCallback, Observation};
-use diagnostic_host::{boot_request, level_becomes_nonzero, valid_level};
+use diagnostic_host::{boot_request, level_becomes_nonzero};
+pub(super) use diagnostic_host::valid_level;
 pub(crate) use diagnostic_host::{VALIDATION_BUILD, flush_at_process_end};
 
 #[cfg(test)]

@@ -34,7 +34,10 @@ pub(super) fn reached_cells(
     let mut tails: BTreeSet<u32> = BTreeSet::new();
     let mut reached: BTreeSet<(u32, u32)> = BTreeSet::new();
     for &(part, state) in &rec.units {
-        let bound = state == Residency::Resident && rec.place(part).is_some_and(|p| p.bytes() > 0);
+        // A resident unit without a valid placement is uncertain. Keep its
+        // cell in the cut instead of treating it as an unmapped hole.
+        let bound = state == Residency::Resident;
+        let placement_unproven = bound && !rec.place(part).is_some_and(|p| p.bytes() > 0);
         let extent = || units::guest_extent(layout, base, rec.levels, &rec.fs, rec.block_mode, part);
         match part {
             // The metadata aspect has no guest bytes: the device's own.
@@ -43,7 +46,11 @@ pub(super) fn reached_cells(
             Part::Stencil(_) | Part::StencilTail(_) => return cells,
             Part::Unit(u) => {
                 *blocks.entry((u.layer, u.level)).or_default() += 1;
-                if u.slab != 0 || u.block.is_some() != rec.block_mode || (bound && extent().is_none_or(meets)) {
+                let whole_unit = u.block.is_none() && rec.geom.get(u.level as usize)
+                    .is_some_and(|g| g.texel_w <= gx && g.texel_h <= gy && g.depth == 1);
+                if u.slab != 0 || (u.block.is_some() != rec.block_mode && !whole_unit)
+                    || placement_unproven || (bound && extent().is_none_or(meets))
+                {
                     reached.insert((u.level, u.layer));
                 }
             }
@@ -62,7 +69,7 @@ pub(super) fn reached_cells(
         }
         // Every part of the cell must be named by the record: a block no unit names is not known to be unbound.
         if level >= tail_first {
-            return single || !tails.contains(&layer);
+            return !tails.contains(&if single { 0 } else { layer });
         }
         let Some(g) = rec.geom.get(level as usize) else { return true };
         let want = if rec.block_mode {
@@ -93,18 +100,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// reach. Every cell is kept for an image that is not a plain sparse colour image with a current record, or whose compression words the
     /// write may have met.
     pub(super) fn resident_reached(&self, b: u64, p: &Entry, spans: &[(u64, u64)], cells: BTreeSet<(u32, u32)>) -> BTreeSet<(u32, u32)> {
-        let Some(id) = p.sparse else { return cells };
-        let Ok(layout) = p.layout.as_ref() else { return cells };
-        if cells.is_empty() || p.dense.is_some() || p.depth_layout.is_some() || p.stencil.is_some() || p.volume || p.samples != 1
+        if cells.is_empty() || (p.dense.is_none() && p.sparse.is_none())
+            || p.depth_layout.is_some() || p.stencil.is_some() || p.volume || p.samples != 1
             || p.aspect != vk::ImageAspectFlags::COLOR || p.image == vk::Image::null() || p.range.is_none_or(|(lo, _)| lo != b)
             || !self.sparse_map_current()
         {
             return cells;
         }
-        let Some(rec) = self.sparse.record(id).filter(|r| {
-            r.image == p.image && (r.layers, r.levels) == (p.layers, p.levels) && !r.compressed
-                && r.stencil.is_none() && r.extra.stencil.is_none() && r.geom.len() == p.levels as usize
-        }) else { return cells };
         // The compression words of the partner are guest bytes too: a write that may have met them, or an image whose words are not placed,
         // is not a write that reached no bound part.
         let meta = self.meta_span(b, p);
@@ -112,6 +114,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if (p.compressed() && meta.is_none()) || meta.is_some_and(met) || self.aliases.color_meta.get(&b).is_some_and(|&m| met(m)) {
             return cells;
         }
+        if let Some(dense) = &p.dense {
+            return cells.into_iter().filter(|&(level, layer)| {
+                p.cell_span(level, layer).is_none_or(|cell| dense.reached_resident(cell, spans))
+            }).collect();
+        }
+        let Some(rec) = p.sparse.and_then(|id| self.sparse.record(id)).filter(|r| {
+            r.image == p.image && (r.layers, r.levels) == (p.layers, p.levels) && !r.compressed
+                && r.stencil.is_none() && r.extra.stencil.is_none() && r.geom.len() == p.levels as usize
+        }) else { return cells };
+        let Ok(layout) = p.layout.as_ref() else { return cells };
         let before = cells.len();
         let kept = reached_cells(rec, layout, b, spans, cells);
         if kept.len() < before && self.retirement.live_retire {

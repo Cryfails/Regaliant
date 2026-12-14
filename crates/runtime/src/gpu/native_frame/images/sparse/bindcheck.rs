@@ -134,10 +134,13 @@ pub fn check_block(geom: &ImageGeom, b: &BlockBind, chunk: &dyn Fn(u32) -> Optio
         if o % k != 0 || (x % k != 0 && o + x != l) {
             return Err(name::PRT_BIND_GRANULARITY);
         }
-        blocks *= u64::from(x.div_ceil(k));
+        blocks = blocks.checked_mul(u64::from(x.div_ceil(k))).ok_or(name::PRT_BIND_MEMORY_RANGE)?;
     }
     match b.memory {
-        Some(m) => check_memory(geom, m, blocks.saturating_mul(geom.block_bytes), chunk),
+        Some(m) => {
+            let bytes = blocks.checked_mul(geom.block_bytes).ok_or(name::PRT_BIND_MEMORY_RANGE)?;
+            check_memory(geom, m, bytes, chunk)
+        }
         None => Ok(()),
     }
 }

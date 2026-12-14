@@ -227,6 +227,25 @@ fn map_hold(
     MapHold::Racing
 }
 
+fn live_map_hold(stamp: u64, ranges: &[(u64, u64)]) -> MapHold {
+    map_hold(stamp, ranges, crate::mem::sparse_poll_changes_since,
+        || crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// A later global generation is usable when its intervening map events
+/// missed every registered aspect and its metadata. Snapshot the real runs
+/// at the current generation and let direct_backing_runs catch a racing map.
+fn dense_incoming_runs(e: &Entry, layout: DepthLayout, event: u64) -> Option<Vec<BackingRun>> {
+    let generation = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if generation != event {
+        let ranges: Vec<_> = e.backing_ranges().collect();
+        if live_map_hold(event, &ranges) != MapHold::Held {
+            return None;
+        }
+    }
+    depth_runs(layout, generation)
+}
+
 fn plane_aspect(plane: DsPlane) -> vk::ImageAspectFlags {
     match plane {
         DsPlane::Depth => vk::ImageAspectFlags::DEPTH,
@@ -1389,8 +1408,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         // change elsewhere leaves the feed's backings and the bytes read as they were, so every change since the stamp is read from the
         // exact log and must miss the planes and HTILE.
         let ranges: Vec<(u64, u64)> = e.backing_ranges().collect();
-        let hold = map_hold(change.generation, &ranges, crate::mem::sparse_poll_changes_since,
-            || crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire));
+        let hold = live_map_hold(change.generation, &ranges);
         if hold != MapHold::Held {
             self.trace_depth_failure("map_remap_moved", false, || {
                 format!("owner={base:#x} stamp={} map_gen_now={} ranges={ranges:x?} hold={hold:x?}", change.generation,
@@ -1415,7 +1433,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         let mut exists = false;
         let mut candidate = None;
         for (i, src) in self.depth_bindings.depth_moves.saved.iter().enumerate() {
-            if src.region.plane != r.plane || !same_allocation(src.backing, data) { continue }
+            if src.region.plane != r.plane || (src.backing != data && !same_allocation(src.backing, data)) { continue }
             exists = true;
             let meta_matches = match (src.htile, htile) {
                 (None, None) => true,
@@ -1446,7 +1464,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
             }
             return Ok(Some(i));
         }
-        if exists || self.depth_bindings.depth_moves.lost.iter().any(|&(p, old)| p == r.plane && same_allocation(old, data)) {
+        if exists || self.depth_bindings.depth_moves.lost.iter().any(|&(p, old)| p == r.plane && (old == data || same_allocation(old, data))) {
             self.trace_depth_failure("map_preserved_incompatible", false, || {
                 format!("owner={:#x} region={r:?} source={data:x?} htile={htile:x?} candidate={exists}", addressing.plane_base)
             });
@@ -1466,7 +1484,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                 let e = &self.active.surfaces[&base];
                 let d = e.dense.as_ref().ok_or(SOURCE_UNPROVEN)?;
                 let old = d.depth_runs.as_deref().ok_or(SOURCE_UNPROVEN)?;
-                let incoming = depth_runs(e.depth_layout.ok_or(SOURCE_UNPROVEN)?, generation).ok_or(SOURCE_UNPROVEN)?;
+                let incoming = dense_incoming_runs(e, e.depth_layout.ok_or(SOURCE_UNPROVEN)?, generation).ok_or(SOURCE_UNPROVEN)?;
                 let mut jobs = Vec::new();
                 // After an overflow we cannot order an old image against
                 // the writers in the missing portion of the map log.
@@ -1528,7 +1546,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         let proof = e.depth_layout.ok_or(SOURCE_UNPROVEN)?;
         if e.volume { return Err(DsPlane::Depth.layout_error()) }
         let generation = events.last().map(|e| e.map_gen).ok_or(SOURCE_UNPROVEN)?;
-        let incoming = depth_runs(proof, generation).ok_or_else(|| {
+        let incoming = dense_incoming_runs(e, proof, generation).ok_or_else(|| {
             self.trace_depth_failure("map_dense_snapshot", false, || format!("owner={base:#x} generation={generation} layout={proof:x?}"));
             SOURCE_UNPROVEN
         })?;
@@ -1612,11 +1630,12 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                 }
             }
         }
-        if crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) != generation {
+        let now = io.arena.non_resident_spans(d.range());
+        let ranges: Vec<_> = e.backing_ranges().collect();
+        if live_map_hold(generation, &ranges) != MapHold::Held {
             return Err(SOURCE_UNPROVEN);
         }
         let (image, aspects) = (e.image, e.aspect);
-        let now = io.arena.non_resident_spans(d.range());
         self.apply_incoming(io, base, image, aspects, upload)?;
         self.copy_preserved_rectangles(io, image, aspects, &copies)?;
         if let Some(e) = self.active.surfaces.get_mut(&base) {

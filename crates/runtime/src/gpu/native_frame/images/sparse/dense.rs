@@ -197,6 +197,22 @@ impl Dense {
         let end = r.base.saturating_add(r.len);
         events.iter().any(|e| e.start < end && r.base < e.end)
     }
+
+    /// Does this write reach the resident bytes of the given cell?
+    /// The dense allocation is independent of logical game residency.
+    pub(in crate::gpu::native_frame::images) fn reached_resident(&self, cell: (u64, u64), spans: &[(u64, u64)]) -> bool {
+        let first = spans.partition_point(|span| span.1 <= cell.0);
+        spans[first..].iter().take_while(|span| span.0 < cell.1).any(|&(lo, hi)| {
+            let (start, end) = (lo.max(cell.0), hi.min(cell.1));
+            let first = self.spans.partition_point(|hole| hole.1 <= start);
+            let mut next = start;
+            for &(a, b) in &self.spans[first..] {
+                if a > next || next >= end { break; }
+                next = b;
+            }
+            next < end
+        })
+    }
 }
 
 /// The parts of the sorted, disjoint `spans` inside `lo..hi`, cut to it, touching parts joined.
@@ -266,6 +282,27 @@ pub fn changes(d: &Dense, now: &[(u64, u64)]) -> Vec<(u32, Action)> {
         }
     }
     out
+}
+
+/// Compare the exact layout ranges inside a changed layer. Game mips that
+/// share bytes in a tail move together, and independent mips keep their image
+/// contents. Stage by layer using the existing upload and copy by this set.
+fn changed_cells(d: &Dense, now: &[(u64, u64)], layout: &NativeLayout, actions: &[(u32, Action)]) -> BTreeSet<(u32, u32)> {
+    let mut cells = BTreeSet::new();
+    for &(layer, _) in actions {
+        let start = d.base + u64::from(layer) * d.slice;
+        let (lo, hi) = d.interval(layer);
+        for level in d.mips.clone().map(|level| level as u32) {
+            if super::units::level_range(layout, level).is_none_or(|(offset, len)| {
+                let a = lo.max(start + offset);
+                let b = hi.min(start + offset + len);
+                a < b && cut(&d.spans, a, b) != cut(now, a, b)
+            }) {
+                cells.insert((layer, level));
+            }
+        }
+    }
+    cells
 }
 
 /// The copies that overwrite layers with zero bytes: one region per level of each layer, every region reading the buffer from offset 0 (all of
@@ -624,6 +661,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let ch = changes(d, &now);
 
             done.images += 1;
+            if ch.is_empty() && !D::WHAT_IF {
+                continue;
+            }
             let aspect = copy_aspect(e.format, e.aspect);
             let layout = match &e.layout {
                 Ok(l) => l,
@@ -667,13 +707,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 jobs.push(Job { base: *base, image: e.image, aspect, zero: ZeroPlan::default(), zeroed: zero.len() as u32, staging, refill: regions, refilled: read.len() as u32, unread, spans: now, area: (e.width, e.height), ms: Some(ms_job) });
                 continue;
             }
+            let cells = changed_cells(d, &now, layout, &ch);
             let (read, unread) = refill(io.arena, layout, d, &again, &mut staging, &mut regions);
+            regions.retain(|r| cells.contains(&(r.layer, r.mip)));
             let range = check_copy_depth_range(e.format, aspect, &staging, &|| self.transfer_caps());
             if let Err(why) = range {
                 refused.push((*base, why));
                 continue;
             }
-            let zero_plan = zero_plan(layout, &d.mips, &zero);
+            let mut zero_plan = zero_plan(layout, &d.mips, &zero);
+            zero_plan.regions.retain(|r| cells.contains(&(r.layer, r.mip)));
             if !zero_plan.regions.is_empty() || !regions.is_empty() {
                 let graphics = io.rec.graphics_for(aspect);
                 let queue = w::with_image_evaluation(&self.contents.ledger.diagnostics, DENSE_QUEUE_ROW,
@@ -729,13 +772,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     fills.extend(msaaimg::fills_of(&j.refill, addr));
                 }
                 self.msaa_store_layers(io, j.base, &fills)?;
+                if let Some(why) = io.rec.failed() {
+                    return Err(why);
+                }
             } else {
-                if !j.zero.regions.is_empty() || !j.refill.is_empty() {
+                let has_copies = !j.zero.regions.is_empty() || !j.refill.is_empty();
+                if has_copies {
                     io.rec.image_use(j.image, j.aspect, Use::TransferDst);
+                }
+                let command = has_copies.then(|| io.rec.cmd());
+                if let Some(why) = io.rec.failed().or_else(|| {
+                    (command == Some(vk::CommandBuffer::null())).then_some(name::IMAGE_UPLOAD)
+                }) {
+                    return Err(why);
                 }
                 if let (Some(buffer), false) = (zero_buffer, j.zero.regions.is_empty()) {
                     let copies: Vec<vk::BufferImageCopy> = j.zero.regions.iter().map(|r| copy_of(r, j.aspect)).collect();
-                    unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, j.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+                    unsafe { c.device.cmd_copy_buffer_to_image(command.expect("zero copy needs a command buffer"), buffer, j.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
                 }
                 if !j.refill.is_empty() {
                     let (buffer, memory, ptr) = c.host_buffer(j.staging.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
@@ -745,7 +798,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     unsafe { std::ptr::copy_nonoverlapping(j.staging.as_ptr(), ptr, j.staging.len()) };
                     self.hold(super::super::memstat::Kind::Upload, buffer, memory, j.staging.len() as u64);
                     let copies: Vec<vk::BufferImageCopy> = j.refill.iter().map(|r| copy_of(r, j.aspect)).collect();
-                    unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, j.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+                    unsafe { c.device.cmd_copy_buffer_to_image(command.expect("refill needs a command buffer"), buffer, j.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
                 }
             }
             for n in j.unread {
@@ -758,6 +811,33 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         Ok(done)
+    }
+}
+
+#[cfg(test)]
+mod residency_tests {
+    use super::*;
+
+    #[test]
+    fn dense_remap_keeps_unchanged_mips_and_layers() {
+        let layout = NativeLayout::for_game(&SurfaceDesc {
+            sw_mode: 27, format: 71, width: 512, height: 256, levels: 2, slices: 2, linear_pitch: None,
+        }).unwrap();
+        let base = 0x10_0000;
+        let dense = Dense {
+            fallback: name::PRT_BIND_GRANULARITY, base, slice: layout.slice_size, layers: 2,
+            lo: 0, hi: layout.slice_size, view: None, mips: 0..2, spans: vec![], depth_runs: None,
+        };
+        let (off, len) = super::super::units::level_range(&layout, 1).unwrap();
+        let now = [(base + off, base + off + len)];
+        let actions = changes(&dense, &now);
+        assert_eq!(actions, [(0, Action::Refill)]);
+        assert_eq!(changed_cells(&dense, &now, &layout, &actions), BTreeSet::from([(0, 1)]));
+        let dense = Dense { spans: now.to_vec(), ..dense };
+        assert!(!dense.reached_resident((base + off, base + off + len), &now));
+        let (off, len) = super::super::units::level_range(&layout, 0).unwrap();
+        let other = (base + off, base + off + len);
+        assert!(dense.reached_resident(other, &[other]));
     }
 }
 

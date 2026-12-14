@@ -80,6 +80,7 @@ pub use prtfault::{census_row as prt_fault_row, EXTRA_DRAWS as PRT_FAULT_EXTRA_D
 pub use prtfault::{AskMore as PrtAskMore, ScratchAsk as PrtScratchAsk, ScratchPlan as PrtScratchPlan, Stored as PrtStored, ZRange as PrtZRange};
 pub use prtfault::{Ask as PrtFaultAsk, Cut as PrtFaultCut, Fault as PrtFault, Fill as PrtFaultFill, Piece as PrtFaultPiece, Px as PrtFaultPx};
 mod refill;
+mod reachbacking;
 mod samplercap;
 /// The samplers the store holds for S# words alone, for the owners of the direct walk's sampler homes (`direct::resident::owners`).
 pub(crate) use samplercap::LIVE_SAMPLERS;
@@ -1348,8 +1349,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn resource_backing(
         &self, arena: &dyn Arena, reach: super::resource::Region,
     ) -> Result<Vec<super::resource::Backing>, &'static str> {
+        self.resource_backing_parts(arena, reach).map(|backed| backed.runs)
+    }
+
+    /// The runs of the guest bytes of `reach` that have memory, and the device ranges of the rest (unit FL). The one place a sparse image's
+    /// non-resident blocks are told from a gap: `resource_bound_ranges` names the bytes some block is bound to, the runs are asked for those
+    /// bytes only, and the device ranges are the bytes of the reach in none of them, from the same answer (one map state). A case that is no
+    /// device value (`arena_gap`, with its case printed) is refused as before. A reach that is not a sparse image's, or has no unbound block,
+    /// has no device range and its runs are what the old whole-reach question gave. A caller that walks the runs and expects the whole reach
+    /// covered must take the device ranges too (`reachbacking.rs`); one that builds a store for each run it is given needs nothing more.
+    fn resource_backing_parts(
+        &self, arena: &dyn Arena, reach: super::resource::Region,
+    ) -> Result<reachbacking::ReachBacking, &'static str> {
         use super::resource::{CpuWriteHistory, Resource, checked_end};
         let end = checked_end(reach.bytes)?;
+        let mut bound = vec![(reach.bytes.base, end)];
         if let Resource::Image { surface, id, .. } = reach.resource {
             use super::resource::ResourceHistory;
             if self.contents.ledger.history.identity(surface)? != id {
@@ -1358,13 +1372,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let held = self.active.surfaces.get(&self.canon(surface.base))
                 .filter(|entry| entry.image == surface.image)
                 .ok_or("resource_image_inactive")?;
-            if held.sparse.is_some() && !self.resource_sparse_bound(held, reach)? {
-                return Err(hole::ARENA_GAP);
+            if held.sparse.is_some() {
+                bound = self.resource_bound_ranges(held, reach)?;
             }
         }
         let cpu = super::cpu_writes::CpuWrites;
         let mark = arena.range_mark().ok_or("resource_backing_mark_unavailable")?;
-        let direct = crate::mem::direct_backing_runs(mark.map, &[(reach.bytes.base, end)])
+        let direct = crate::mem::direct_backing_runs(mark.map, &bound)
             .ok_or("cpu_write_mapping_changed")?;
         let mut runs = Vec::with_capacity(direct.len());
         for run in direct {
@@ -1378,7 +1392,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if cpu.generation().0 != mark.map {
             return Err("cpu_write_mapping_changed");
         }
-        Ok(runs)
+        Ok(reachbacking::ReachBacking { runs, device: reachbacking::unbound_parts(reach.bytes, &bound)? })
     }
 
     /// E calls this for an incompatible view before the legacy reshape
@@ -2110,6 +2124,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // A NULL stand-in of an unbound resource (covdesc2t4) names no image: no surface is made, no use declared, no layout changed, nothing entered in the ledger.
         if let Some(null) = null_stand_in(tsharp)? {
             return Ok(null);
+        }
+        // A size or LOD query of the scratch stand-in of an unbound resource (unit FL): the scratch image's 1x1 shape is not the unbound resource's, so the query
+        // reads the null descriptor like a load beside a store does (`scratch_query_route`); a device without `nullDescriptor` keeps the named refusal.
+        if let Some(twin) = scratch_query_route(tsharp, uses, crate::gpu::vk::null_descriptor())? {
+            return null_stand_in(&twin)?.ok_or(name::TEXTURE_NULL_DESCRIPTOR);
         }
         // A 3D UAV T# of a level above 0 is the plain storage view of that level of the volume the store made, over a window of its slices (covdesc2t4).
         let (resolved, window) = match self.resolve_volume_uav_level(tsharp, write)? {

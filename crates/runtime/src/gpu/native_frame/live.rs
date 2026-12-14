@@ -3403,12 +3403,19 @@ pub struct LiveGpu {
     spine: Arc<Spine>,
     slot: usize,
     wait: Duration,
+    /// Whether a CP effect of any queue is still to be written over a range this slot reads (`Spine::gpu_read_hits_cp_effect`): the gate of
+    /// an upload of the CPU's bytes into an engine-owned copy (`CsGpu::upload_gate`).
+    cp_pending: Arc<dyn Fn(u64, u64) -> bool + Send + Sync>,
 }
 
 impl LiveGpu {
     pub fn new(inner: Box<dyn RingGpu>, spine: Arc<Spine>, slot: usize) -> LiveGpu {
         let wait = spine.cfg().gpu_stall;
-        LiveGpu { inner, spine, slot, wait }
+        let cp_pending = {
+            let spine = spine.clone();
+            Arc::new(move |start, end| spine.gpu_read_hits_cp_effect(slot, start, end)) as Arc<dyn Fn(u64, u64) -> bool + Send + Sync>
+        };
+        LiveGpu { inner, spine, slot, wait, cp_pending }
     }
 }
 
@@ -3453,6 +3460,18 @@ impl CsGpu for LiveGpu {
         }
         self.inner.reset();
         Ok(())
+    }
+
+    fn staging_ring(&mut self) -> Option<&mut super::resolve::StagingRing> {
+        self.inner.staging_ring()
+    }
+
+    fn upload_gate(&self) -> Option<super::compute::UploadGate> {
+        Some(super::compute::UploadGate {
+            cp_pending: self.cp_pending.clone(),
+            // The device wrote the game's own window in place (as `live/visibility.rs` `in_place`).
+            in_place: |write| write.host_destination().is_some(),
+        })
     }
 
     fn upload(&mut self, cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
@@ -11541,6 +11560,24 @@ mod tests {
         assert_eq!(g.reserve(256), Ok(()));
         assert_eq!(resets.load(Ordering::SeqCst), 1);
         assert!(spine.done_value(slot) >= 1, "the reset came after the earlier batch was done");
+    }
+
+    /// n20cs item 2: the live lane gives an upload of the CPU's bytes the gate of its own slot (a CP effect pending over the bytes is the
+    /// spine's answer for this slot) and the ring of the lane under it; a lane with no ring never runs an upload.
+    #[test]
+    fn n20cs_the_live_lane_gives_the_upload_the_spines_gate_and_forwards_the_ring() {
+        let fake = Arc::new(Fake::default());
+        let spine = Spine::new(fake.clone(), Arc::new(SparseHost::new()), quick());
+        let slot = spine.attach(crate::gpu::GFX, "gfx").unwrap();
+        let mut g = LiveGpu::new(Box::new(FakeRing { used: 0, cap: 256, resets: Arc::new(AtomicU64::new(0)) }), spine.clone(), slot);
+        let gate = g.upload_gate().expect("a live lane can say what its queue holds");
+        for (start, end) in [(BASE, BASE + 4), (BASE + 0x1000, BASE + 0x2000), (0, u64::MAX)] {
+            assert_eq!((gate.cp_pending)(start, end), spine.gpu_read_hits_cp_effect(slot, start, end), "{start:#x}..{end:#x}");
+            assert!(!(gate.cp_pending)(start, end), "nothing pending");
+        }
+        // The ring is the lane's own: this stand-in has none, so no upload runs and the read keeps its refusal.
+        assert!(g.staging_ring().is_none());
+        assert!(!g.upload_scope(vk::CommandBuffer::null(), &mut |_| panic!("no ring: the closure must not run")));
     }
 
     #[test]

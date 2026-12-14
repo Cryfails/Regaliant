@@ -2,6 +2,10 @@
 use super::*;
 use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff, RowKey};
 use super::super::issue::allwhy::what_if::{Outcome, wifimg as w};
+use super::super::resource::{
+    Access, Backing, ClearValue, Content, DepthImport, DepthRoute, ImageLayout, Region, Resource,
+    ResourceHistory, ResourceVersion, checked_end,
+};
 
 #[path = "depth_restore.rs"]
 pub(in crate::gpu) mod depth_restore;
@@ -12,7 +16,172 @@ pub(super) mod depth_lend;
 #[path = "msaaimg.rs"]
 pub(super) mod msaaimg;
 #[path = "plane_msaa.rs"]
-pub(super) mod plane_msaa;
+pub(in crate::gpu::native_frame) mod plane_msaa;
+
+impl ImageLayout {
+    /// Check one native 2D subresource in the coordinates used by history.
+    /// Bytes bound the selected mip and layers. Rectangles and sample masks
+    /// describe logical coverage within that bound.
+    pub(super) fn check_native_region(&self, region: Region) -> Result<(), &'static str> {
+        let bad = "image_plane_region_unproven";
+        let Resource::Image { surface, span, .. } = region.resource else { return Err(bad) };
+        let layout = &self.layout;
+        let mip = layout.mips.get(span.lo as usize).ok_or(bad)?;
+        let end_layer = span.first.checked_add(span.count).ok_or(bad)?;
+        if surface.format != self.format || surface.aspect != self.aspect
+            || !surface.image_aspect.contains(self.aspect)
+            || surface.image == vk::Image::null() || surface.view == vk::ImageView::null()
+            || surface.base != span.base || span.lo != span.hi
+            || span.count == 0 || end_layer > self.layers
+            || self.extent.depth != 1 || layout.thick.is_some() || region.z.is_some()
+            || self.stride == 0 || layout.slice_size > self.stride
+            || !matches!(self.samples, 1 | 2 | 4 | 8 | 16 | 32 | 64)
+            || self.samples != layout.msaa.as_ref().map_or(1, |samples| samples.frags)
+        {
+            return Err(bad);
+        }
+        let mask = u64::MAX >> (64 - self.samples);
+        if region.samples.is_some_and(|s| s == 0 || s & !mask != 0)
+            || region.rect.is_some_and(|(x0, y0, x1, y1)| {
+                x0 >= x1 || y0 >= y1 || x1 > mip.texel_w || y1 > mip.texel_h
+            })
+        {
+            return Err(bad);
+        }
+        let (offset, len) = if self.samples == 1 {
+            layout.level_bytes(span.lo).ok_or(bad)?
+        } else {
+            (0, layout.slice_size)
+        };
+        let mip_base = |layer: u32| self.stride.checked_mul(u64::from(layer))?
+            .checked_add(self.plane.base)?.checked_add(offset);
+        let first = mip_base(span.first).ok_or(bad)?;
+        let end = mip_base(end_layer - 1).and_then(|last| last.checked_add(len)).ok_or(bad)?;
+        if len == 0 || offset.checked_add(len).is_none_or(|end| end > self.stride)
+            || region.bytes.base < first || checked_end(region.bytes)? > end || end > checked_end(self.plane)?
+        {
+            return Err(bad);
+        }
+        Ok(())
+    }
+}
+
+/// D supplies the current backing from H and the actual recorder/device
+/// offers. A revalidates the exact version and its ordering before planning.
+#[allow(dead_code)] // D wires the contract at creation and comparison.
+pub(crate) struct NativeDepthImport<'a> {
+    pub history: &'a dyn ResourceHistory,
+    pub backing: Backing,
+    pub unrestricted_depth: bool,
+    pub graphics: bool,
+    pub offer: plane_msaa::PlaneMsaaOffer,
+}
+
+impl DepthImport for NativeDepthImport<'_> {
+    fn import(
+        &self, source: &ResourceVersion, target: &ImageLayout, region: Region, access: Access,
+    ) -> Result<DepthRoute, &'static str> {
+        let current = self.history.revalidate(source.id, source.region, self.backing, access)?;
+        let Resource::Image { id: source_id, surface, .. } = current.region.resource else {
+            return Err(name::TARGET_DEPTH_LAYOUT_CHANGED);
+        };
+        let source_layout = self.history.layout(source_id, surface.aspect)?;
+        let Resource::Image { id: destination_id, surface: destination, .. } = region.resource else {
+            return Err(name::TARGET_DEPTH_LAYOUT_CHANGED);
+        };
+        if self.history.identity(destination)? != destination_id {
+            return Err(name::TARGET_DEPTH_LAYOUT_CHANGED);
+        }
+        self.history.layout(destination_id, destination.aspect)?.check_native_region(region)?;
+        select_depth_route(
+            current.region, current.content, current.origin.is_some(), source_layout, target, region,
+            access, self.unrestricted_depth, self.graphics, self.offer,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::gpu::native_frame) fn select_depth_route(
+    source: Region, content: Content, exported: bool, source_layout: &ImageLayout, target: &ImageLayout,
+    region: Region, access: Access,
+    unrestricted_depth: bool, graphics: bool, offer: plane_msaa::PlaneMsaaOffer,
+) -> Result<DepthRoute, &'static str> {
+    let plane = DsPlane::of_aspect(target.aspect).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?;
+    let layout_error = plane.layout_error();
+    let storage_error = plane.storage_error();
+    let Resource::Image { id, surface, span } = source.resource else { return Err(layout_error) };
+    let Resource::Image { id: dst_id, surface: dst, span: dst_span } = region.resource else { return Err(layout_error) };
+    source_layout.check_native_region(source)?;
+    target.check_native_region(region)?;
+    let span_shape = |s: Span| (s.lo, s.first, s.count);
+    let all_samples = u64::MAX >> (64 - target.samples);
+    if source_layout.samples != target.samples || source_layout.extent != target.extent
+        || span_shape(span) != span_shape(dst_span) || source.rect != region.rect
+        || source.samples.unwrap_or(all_samples) != region.samples.unwrap_or(all_samples)
+        || source.bytes.len != region.bytes.len
+        || source.bytes.base - source_layout.plane.base != region.bytes.base - target.plane.base
+    {
+        return Err(layout_error);
+    }
+    let Access::Gpu { usage, .. } = access else { return Err("image_depth_import_gpu_required") };
+    match content {
+        Content::Unknown(why) => return Err(why),
+        Content::Pending { .. } => return Err(hole::READ_BEFORE_WRITE),
+        Content::Native | Content::Clear(_) => (),
+        Content::Plain => return Err(storage_error),
+    }
+    if id.logical != dst_id.logical || (id == dst_id) != (surface.image == dst.image) {
+        return Err(storage_error);
+    }
+    let same_plane = surface.aspect == target.aspect && surface.format == target.format;
+    if same_plane && id == dst_id && surface.image == dst.image {
+        return if matches!(usage, Use::Read | Use::Depth { .. } | Use::DepthSplit { .. } | Use::TransferSrc) {
+            Ok(DepthRoute::Sample)
+        } else {
+            Err("image_depth_import_use_unproven")
+        };
+    }
+    if surface.image == dst.image {
+        return Err(storage_error);
+    }
+    if region.samples.is_some_and(|s| s != all_samples) {
+        return Err("image_depth_import_sample_mask_unserved");
+    }
+    if same_plane {
+        return Ok(DepthRoute::Copy);
+    }
+    // A linked colour export is the only cross-aspect source. Its bytes
+    // may have been updated by a store, so arbitrary float values still
+    // require the unrestricted path.
+    if surface.aspect != vk::ImageAspectFlags::COLOR || !exported || id == dst_id {
+        return Err(storage_error);
+    }
+    if !plane_msaa::pair_listed(plane, target.format, surface.format) {
+        return Err(layout_error);
+    }
+    if graphics && match (plane, content) {
+        (DsPlane::Depth, Content::Clear(ClearValue::Depth(bits)))
+            if matches!(target.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT) =>
+        {
+            bits == 0 || (f32::MIN_POSITIVE..=1.0).contains(&f32::from_bits(bits))
+        }
+        (DsPlane::Stencil, Content::Clear(ClearValue::Stencil(_))) => true,
+        _ => false,
+    } {
+        return Ok(DepthRoute::Render);
+    }
+    if plane == DsPlane::Depth && target.format != vk::Format::D16_UNORM && !unrestricted_depth {
+        return Err(IMAGE_REFILL_DEPTH_RANGE);
+    }
+    if target.samples == 1 {
+        return Ok(DepthRoute::Copy);
+    }
+    match plane_msaa::route(offer, plane_msaa::Dir::Import, plane, target.format, surface.format, target.samples)? {
+        plane_msaa::Route::Copy => Ok(DepthRoute::Copy),
+        plane_msaa::Route::Pass { .. } if graphics => Ok(DepthRoute::Render),
+        plane_msaa::Route::Pass { .. } => Err(name::IMAGE_DEPTH_CLEAR_QUEUE),
+    }
+}
 
 #[derive(Default)]
 pub(super) struct DepthBindings {
@@ -320,8 +489,8 @@ impl PlaneLayout {
         Ok(())
     }
 
-    /// `colour_source` for a depth plane HTILE backs (depth-only layout, one sample) whose bind is followed by a recorded clear of
-    /// exactly `clear` layers (`planes.rs::whole_depth_clear`): the colour image's texels are overwritten by that clear, so the
+    /// `colour_source` for a depth plane HTILE backs (depth-only layout, one sample) that the bind clears before use
+    /// (`planes.rs::whole_depth_clear`): the colour image's texels are overwritten by that clear, so the
     /// storage proof does not owe their HTILE. Every other fact `colour_source` proves is asked unchanged: the colour image is not
     /// compressed, holds the plane's own range, stride, swizzle mode, size, format class and sample count, and the clear names
     /// every layer of the plane (a layer it leaves out keeps the colour bytes, which no HTILE here describes).

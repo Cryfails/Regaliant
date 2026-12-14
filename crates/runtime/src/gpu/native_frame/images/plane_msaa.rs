@@ -59,7 +59,7 @@ use std::sync::{Mutex, OnceLock};
 
 /// What the device offers the multisample plane move: the device's own report, or the made-up one of a test. Pure data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::gpu::native_frame::images) struct PlaneMsaaOffer {
+pub(in crate::gpu::native_frame) struct PlaneMsaaOffer {
     /// `VK_KHR_maintenance8` with its feature, enabled (`Report::depth_color_copy`): depth-stencil aspects copy bit-wise to and from colour.
     pub copy: bool,
     /// `sampleRateShading` enabled: one draw serves every sample.
@@ -128,7 +128,7 @@ pub(in crate::gpu::native_frame::images) enum Route {
 }
 
 /// Vulkan Formats, "Compatible Formats for Depth-Stencil to/from Color Copies": whether the colour format is listed for the plane of the depth format.
-fn pair_listed(plane: DsPlane, depth_format: vk::Format, colour: vk::Format) -> bool {
+pub(super) fn pair_listed(plane: DsPlane, depth_format: vk::Format, colour: vk::Format) -> bool {
     use vk::Format as F;
     match plane {
         DsPlane::Depth => match depth_format {

@@ -1,4 +1,4 @@
-//! The interface between a vertex and a pixel stage by semantic: the game's own data, one Location for each semantic.
+//! Link vertex outputs and pixel inputs from the game's stage declarations.
 //!
 //! A shader object lists, for the vertex stage, one output word for each exported parameter, and for the pixel stage one input
 //! word for each interpolant (the game's registration, `agc::input_control`). In both the low byte (bits 7:0) is the
@@ -8,8 +8,8 @@
 //! word has its semantic (`agc::ps_input_cntl` puts it in SPI_PS_INPUT_CNTL with OFFSET bit 5). The game's rule is that the
 //! first vertex output word with a pixel input's semantic feeds it.
 //!
-//! The one form: the vertex stage writes each semantic at Location `L(semantic)` and the pixel stage reads it there, so neither
-//! depends on the other stage it is paired with, and a pair needs no key of its own. `L(s) = s` while `s` is below
+//! Prepared pairs use `linked_inputs` to assign native locations only for consumed parameters and lower declared defaults as constants.
+//! The reference interface uses a location by semantic. `L(s) = s` while `s` is below
 //! [`SEMANTIC_LOCATIONS`] (a Vulkan stage interface has `maxVertexOutputComponents` and `maxFragmentInputComponents` of
 //! components, 4 to a Location, shared with the built-in variables the stage declares; the limit the batched varying already
 //! keeps, `BATCH_VARYING`); a pixel input above it is the named refusal `semantic_over_locations`.
@@ -24,7 +24,7 @@
 //! (`PsInput::by_presence`, the pixel stage's presence dword, `presence_info_offset`): bit `i` is set when the vertex stage's
 //! words have input `i`'s semantic (`presence`).
 //!
-//! [`PAD_SEMANTICS`] is the game's own data: the semantics some pixel stage of the game reads that some vertex stage lacks
+//! The reference interface's [`PAD_SEMANTICS`] came from a census: the semantics some pixel stage of the game reads that some vertex stage lacks
 //! (whole-game dry run, `A7 WHOLE_AXIS semantic_absent_inputs`: 15 to 21, DEFAULT_VAL 0 in every case, 1480 of 15221 pairs, 38 of
 //! 1273 vertex stages). An absent input outside it is the named refusal `ps_input_semantic_absent`, not a draw. Cost: per draw a
 //! lookup of the pair's presence word, cached with the pair; on the device up to 7 zero vec4 exports in a vertex stage (an
@@ -50,6 +50,51 @@ pub const ZERO_PARAM: u8 = 32;
 pub const OVER_LOCATIONS: &str = "semantic_over_locations";
 pub const ABSENT: &str = "ps_input_semantic_absent";
 pub const INPUT_CONTROL: &str = "pixel_input_control";
+
+/// Pair-specialized interface for the declared vertex and fragment stages. The
+/// fragment controls have already been resolved from the game's declarations.
+/// Unread attributes do not take a location, and a constant never needs an
+/// output from the vertex stage. Assign locations by parameter order so aliases
+/// share a location and equivalent interfaces produce identical specs.
+pub fn linked_inputs(
+    controls: &mut [PsInput], read: Option<&std::collections::BTreeSet<u32>>,
+    exported: u32, locations: u32,
+) -> Result<Vec<(u8, u8)>, &'static str> {
+    if read.is_some_and(|attrs| attrs.last().is_some_and(|&i| i as usize >= controls.len())) {
+        return Err(INPUT_CONTROL);
+    }
+    let consumed = |i: usize| read.is_none_or(|attrs| attrs.contains(&(i as u32)));
+    let mut used = 0u32;
+    for (_, input) in controls.iter().enumerate().filter(|(i, _)| consumed(*i)) {
+        if input.constant().is_none() {
+            let Some(bit) = 1u32.checked_shl(u32::from(input.param)) else { return Err(INPUT_CONTROL) };
+            if exported & bit == 0 {
+                return Err(ABSENT);
+            }
+            used |= bit;
+        }
+    }
+    // An empty out_semantics currently means a raw parameter interface. Keep
+    // one real export when the pixel stage needs none, so other exports can be
+    // omitted without changing that convention.
+    if used == 0 && exported != 0 {
+        used = 1 << exported.trailing_zeros();
+    }
+    if used.count_ones() > locations.min(SEMANTIC_LOCATIONS) {
+        return Err(OVER_LOCATIONS);
+    }
+    let mut remap = [0; 32];
+    let output = (0..32u8).filter(|&param| used >> param & 1 != 0).enumerate().map(|(location, param)| {
+        remap[param as usize] = location as u8;
+        (param, location as u8)
+    }).collect();
+    for (i, input) in controls.iter_mut().enumerate() {
+        if consumed(i) && input.constant().is_none() {
+            input.param = remap[input.param as usize];
+        }
+    }
+    Ok(output)
+}
 
 /// The Location of a semantic, `None` above the limit.
 pub fn semantic_location(s: u8) -> Option<u32> {

@@ -82,6 +82,9 @@ impl HeaderlessProof {
 /// stage decode (`native_frame::stagedecode`).
 pub(crate) trait StageView {
     fn insts(&self) -> &[rdna::Inst];
+    /// Exact source words retained by the native reader. The reference capture
+    /// can still reconstruct and validate the encoding when it has only IR.
+    fn code_words(&self) -> Option<&[u32]> { None }
     fn code_hash(&self) -> u64;
     fn spec(&self) -> &rdna::translate::Spec;
     fn output(&self) -> &rdna::translate::Output;
@@ -250,7 +253,11 @@ pub(crate) type HeaderRecords<'a> = &'a dyn Fn(u64, u32) -> Option<Vec<u8>>;
 
 fn stage_record(stage: &Stage, program_lo: u32, header_of: HeaderRecords, draw_vs_out: Option<u32>) -> Result<(StageRecord, bool), &'static str> {
     let p = stage.prepared;
-    let code = capture::code_words(p.insts(), p.code_hash()).ok_or("code_words_unread")?;
+    let code = match p.code_words() {
+        Some(words) if !words.is_empty() && crate::gpu::native_frame::compute::content_hash(words) == p.code_hash() => words.to_vec(),
+        Some(_) => return Err("code_words_unread"),
+        None => capture::code_words(p.insts(), p.code_hash()).ok_or("code_words_unread")?,
+    };
     let spec = p.spec();
     if spec.code_base != 0 {
         return Err("spec_code_base");
@@ -461,7 +468,7 @@ impl SavedInput {
     /// stage names one (None: the plain form); the vertex stage must have been prepared in that form.
     /// Err: the pair has no native form the capture can carry, by name.
     pub(crate) fn add(&mut self, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<Made, &'static str> {
-        self.add_with(crate::gpu::exec::push_fits_out, at, prim, vs, ps, ctx, instance_slot, HeaderlessProof::default())
+        self.add_with(crate::gpu::native_frame::stagedecode::push_fits, at, prim, vs, ps, ctx, instance_slot, HeaderlessProof::default())
     }
 
     /// `add`, for a draw whose registers prove what its headerless vertex stage exports (`HeaderlessProof::of`): the record is the one
@@ -633,6 +640,11 @@ fn record_of(
         }
         controls = controls_from_registers(record, ctx)?;
     }
+    if let (Some(stage), Some(record)) = (ps, ps_record.as_ref()) {
+        let read = crate::gpu::native_frame::stagedecode::pixel_attributes_read(stage.prepared.insts());
+        super::tool::check_draw_interface(&vs_record.header, &record.header, read.as_ref(),
+            pixel_input_total(ctx(SPI_PS_IN_CONTROL)), |i| ctx(SPI_PS_INPUT_CNTL_0 + i))?;
+    }
     let push = push_fits(&[vs.prepared.output()].into_iter().chain(ps.map(|ps| ps.prepared.output())).collect::<Vec<_>>());
     let (flags, sgpr_pc, bindings) = super::layout::layout_out_for(vs.prepared.spec().stage, (vs.prepared.output(), vs.prepared.spec().bindless), ps.map(|ps| (ps.prepared.output(), ps.prepared.spec().bindless)), push);
     let program = Program {
@@ -767,7 +779,7 @@ pub(crate) fn live_placed_objects() -> std::sync::Arc<PlacedObjects> {
 /// with no record is `store_miss` (as in a store built from the saved frame), a record the build cannot make
 /// canonical is refused by the name `startup` gives it.
 pub(crate) fn shared_key(prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<u64, &'static str> {
-    shared_key_with(crate::gpu::exec::push_fits_out, prim, &vs, ps.as_ref(), ctx, instance_slot)
+    shared_key_with(crate::gpu::native_frame::stagedecode::push_fits, prim, &vs, ps.as_ref(), ctx, instance_slot)
 }
 
 /// `shared_key`, with whether the descriptors fit a push layout asked of `push_fits` (the native lane asks its own device).
@@ -791,11 +803,7 @@ pub(crate) fn shared_key_origin_with(
     push_fits: PushFits, prim: u32, vs: &Stage, ps: Option<&Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>, game_file: bool,
     header_of: HeaderRecords, draw_vs_out: Option<u32>, no_params: bool,
 ) -> Result<u64, &'static str> {
-    let (program, ..) = record_of(push_fits, prim, vs, ps, ctx, instance_slot, header_of, draw_vs_out, no_params).map_err(|name| match name {
-        PRIM_INTERP_CONTROL_UNRECORDED | PRIM_INTERP_PRODUCER_UNSUPPORTED => name,
-        _ => "store_miss",
-    })?;
-    let canon = super::tool::canonical_program(program).map_err(|reason| {
+    let trace = |reason: &str| {
         if trace_key_refusal() {
             let in_control = ps.map(|_| ctx(SPI_PS_IN_CONTROL));
             let controls = (0..in_control.map_or(0, pixel_input_total).min(32))
@@ -809,6 +817,18 @@ pub(crate) fn shared_key_origin_with(
                 ps.and_then(|stage| stage.header),
             );
         }
+    };
+    let (program, ..) = record_of(push_fits, prim, vs, ps, ctx, instance_slot, header_of, draw_vs_out, no_params).map_err(|name| {
+        trace(name);
+        match name {
+            PRIM_INTERP_CONTROL_UNRECORDED | PRIM_INTERP_PRODUCER_UNSUPPORTED
+                | super::tool::PIXEL_INPUT_CONTROL | super::tool::PIXEL_INPUT_DIFFERS
+                | rdna::translate::semantic::ABSENT | "code_words_unread" => name,
+            _ => "store_miss",
+        }
+    })?;
+    let canon = super::tool::canonical_program(program).map_err(|reason| {
+        trace(&reason);
         draw_canonical_refusal(reason)
     })?;
     let origin = if game_file { super::shared::Origin::GameFile } else { super::shared::Origin::of(&canon) };
@@ -888,6 +908,24 @@ mod tests {
         assert_eq!(build(0x401).unwrap_err(), super::super::tool::PIXEL_INPUT_DIFFERS);
         assert_eq!(draw_canonical_refusal("pixel_header".into()), "pixel_header");
         assert_eq!(draw_canonical_refusal("decode stored code: example".into()), "annotation_differs");
+        check_reused_header_key();
+    }
+
+    fn check_reused_header_key() {
+        use crate::gpu::native_frame::{regs::Regs, stagedecode::{Book, MappedObjects}};
+        let layout = 1 << 21;
+        let vs = vertex_with_code(&[0xf800_00cf, 0x0302_0100, 0xf800_08df, 0x0302_0100, 0xbf81_0000], None, Some(layout));
+        let regs = Regs::new();
+        let objects = MappedObjects::default();
+        let mut book = Book::default();
+        let at = 0x2000;
+        let key = |book: &mut Book| book.shared_key(&objects, NO_PUSH, &regs, &vs, None, Some((at, 2)), None, None, true);
+        book.place(at, NGG_PGM_LO, absent_header(Some(layout)));
+        let first = key(&mut book).unwrap();
+        book.place(at, NGG_PGM_LO, absent_header(None));
+        assert_eq!(key(&mut book), Err("vs_out_layout_unrecorded"));
+        book.place(at, NGG_PGM_LO, absent_header(Some(layout)));
+        assert_eq!(key(&mut book), Ok(first));
     }
 
     #[test]

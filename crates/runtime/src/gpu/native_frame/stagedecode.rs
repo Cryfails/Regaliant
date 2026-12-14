@@ -1796,6 +1796,9 @@ impl StageView for NativeStage {
     fn insts(&self) -> &[rdna::Inst] {
         &self.code.insts
     }
+    fn code_words(&self) -> Option<&[u32]> {
+        Some(&self.code.words)
+    }
     fn code_hash(&self) -> u64 {
         self.code.hash
     }
@@ -1853,6 +1856,9 @@ pub(crate) struct KeyStage {
 impl StageView for KeyStage {
     fn insts(&self) -> &[rdna::Inst] {
         &self.code.insts
+    }
+    fn code_words(&self) -> Option<&[u32]> {
+        Some(&self.code.words)
     }
     fn code_hash(&self) -> u64 {
         self.code.hash
@@ -2214,18 +2220,35 @@ pub trait StageObjects: Send + Sync {
 /// agc registry (`AgcRegistry` then gives the program sizes), found once per address. Never used by the replay.
 #[derive(Default)]
 pub struct MappedObjects {
-    found: std::sync::Mutex<HashMap<u64, StageObject>>,
+    found: std::sync::Mutex<HashMap<u64, (Option<u64>, StageObject)>>,
 }
 
 impl StageObjects for MappedObjects {
     fn object(&self, addr: u64) -> StageObject {
-        *self.found.lock().unwrap().entry(addr).or_insert_with(|| match super::census::locate_header(addr) {
-            Some((h, kind, _)) => {
+        let registration = crate::hle::libs::agc::shader_registration(addr);
+        let mut found = self.found.lock().unwrap();
+        if let Some(&(_, object)) = found.get(&addr).filter(|(version, _)| *version == registration) {
+            return object;
+        }
+        let located = super::census::locate_header(addr);
+        // The mapped-frame locator can register the object it just found.
+        let registration = crate::hle::libs::agc::shader_registration(addr);
+        let object = match located {
+            Some((h, kind, Ok(registered))) if registered == addr => {
                 let rd = |a: u64| -> Option<u32> { crate::mem::readable(a, 4).then(|| unsafe { std::ptr::read_unaligned(a as *const u32) }) };
-                StageObject::Found { header: h, kind, instance: instance_of_header(h, kind, &rd), slot_check: super::census::header_instance_slot(h) }
+                let instance = instance_of_header(h, kind, &rd);
+                let slot_check = super::census::header_instance_slot(h);
+                StageObject::Found { header: h, kind, instance, slot_check }
             }
+            Some((_, _, Ok(_))) => StageObject::Hole(refusal::SHADER_HEADER_PROGRAM_DIFFERS),
+            Some((_, _, Err(name))) => StageObject::Hole(name),
             None => StageObject::Absent,
-        })
+        };
+        if crate::hle::libs::agc::shader_registration(addr) != registration {
+            return StageObject::Hole(cs_refusal::PGM_REGISTRATION_MOVED);
+        }
+        found.insert(addr, (registration, object));
+        object
     }
 
     fn record(&self, header: u64, program_lo: u32) -> Result<Vec<u8>, &'static str> {
@@ -2259,15 +2282,44 @@ fn register_with(addr: u64, inspect: impl FnOnce(u64) -> Result<Registered, &'st
 const NGG_PROGRAM_LO: u32 = 0xC8;
 const PS_PROGRAM_LO: u32 = 0x8;
 
+#[derive(Clone)]
+struct HeaderVersion {
+    serial: u64,
+    record: Result<Arc<[u8]>, &'static str>,
+}
+
+struct GraphicsHeaders {
+    vertex: Option<HeaderVersion>,
+    pixel: Option<HeaderVersion>,
+}
+
+impl GraphicsHeaders {
+    fn record(&self, program_lo: u32) -> Option<Vec<u8>> {
+        let version = match program_lo {
+            NGG_PROGRAM_LO => self.vertex.as_ref(),
+            PS_PROGRAM_LO => self.pixel.as_ref(),
+            _ => None,
+        }?;
+        version.record.as_deref().ok().map(<[u8]>::to_vec)
+    }
+
+    fn revisions(&self) -> (Option<u64>, Option<u64>) {
+        (self.vertex.as_ref().map(|h| h.serial), self.pixel.as_ref().map(|h| h.serial))
+    }
+}
+
 /// The keys made, and the code hashes seen (shared by the native stages and the test-only comparison's old preparation).
 #[derive(Default)]
 pub struct Book {
     /// The keys made so far, by everything the key is made from.
     keys: HashMap<KeyInputs, Result<u64, &'static str>>,
-    /// The presence word of each pair of shader objects (`fromsave::semantic_presence`) by their header addresses.
+    /// Presence words and keys refer to the same immutable header revisions.
     presence: HashMap<(Option<u64>, Option<u64>), u32>,
+    headers: HashMap<(u64, u32), HeaderVersion>,
+    next_header: u64,
     /// The code hash each stage address had when first prepared, and the frame of the session it was.
     seen: HashMap<u64, (u64, u64)>,
+    registrations: HashMap<u64, u64>,
     /// The frame of the session (0 for the first).
     pub frame: u64,
     /// Header records of the objects the game's executable places for a stage with no object beside its code
@@ -2285,8 +2337,55 @@ impl Book {
         self.placed.get(&(at, program_lo)).map(Vec::as_slice)
     }
 
+    fn snapshot_header(&mut self, objects: &dyn StageObjects, at: u64, program_lo: u32, allow_placed: bool) -> HeaderVersion {
+        let key = (at, program_lo);
+        let read;
+        let record = if let Some(placed) = self.placed.get(&key).filter(|_| allow_placed) {
+            Ok(placed.as_slice())
+        } else {
+            read = objects.record(at, program_lo);
+            read.as_deref().map_err(|&name| name)
+        };
+        if let Some(found) = self.headers.get(&key).filter(|old| old.record.as_deref().map_err(|&name| name) == record) {
+            return found.clone();
+        }
+        self.next_header = self.next_header.checked_add(1).expect("shader header revision exhausted");
+        let version = HeaderVersion { serial: self.next_header, record: record.map(Arc::from) };
+        self.headers.insert(key, version.clone());
+        version
+    }
+
+    fn snapshot(&mut self, objects: &dyn StageObjects, vs: Option<(u64, u8)>, ps: Option<(u64, u8)>) -> GraphicsHeaders {
+        self.snapshot_from(objects, vs, ps, true, true)
+    }
+
+    fn snapshot_from(&mut self, objects: &dyn StageObjects, vs: Option<(u64, u8)>, ps: Option<(u64, u8)>, placed_vs: bool, placed_ps: bool) -> GraphicsHeaders {
+        GraphicsHeaders {
+            vertex: vs.map(|(at, _)| self.snapshot_header(objects, at, NGG_PROGRAM_LO, placed_vs)),
+            pixel: ps.map(|(at, _)| self.snapshot_header(objects, at, PS_PROGRAM_LO, placed_ps)),
+        }
+    }
+
     pub fn note_code(&mut self, addr: u64, hash: u64) -> Result<(), &'static str> {
         self.note_code_with(addr, hash, &mut rdna::seal::Evaluation::off())
+    }
+
+    fn note_program(&mut self, addr: u64, hash: u64, source: Option<&ProgramRead>) -> Result<(), &'static str> {
+        if let Some(ProgramRead { lookup: Lookup::Registered { number, .. }, result: Ok(code), .. }) = source
+            && code.hash == hash
+        {
+            let previous = self.registrations.get(&addr);
+            if previous.is_some_and(|old| old != number) {
+                self.seen.remove(&addr);
+            }
+            let already_recorded = previous == Some(number);
+            self.note_code(addr, hash)?;
+            if !already_recorded {
+                self.registrations.insert(addr, *number);
+            }
+            return Ok(());
+        }
+        self.note_code(addr, hash)
     }
 
     #[inline]
@@ -2316,8 +2415,18 @@ impl Book {
         &mut self, objects: &dyn StageObjects, push_fits: PushFits, regs: &Regs, vs: &dyn StageView, ps: Option<&dyn StageView>,
         vs_header: Option<(u64, u8)>, ps_header: Option<(u64, u8)>, instance_slot: Option<u8>, game_file: bool,
     ) -> Result<u64, &'static str> {
+        let headers = self.snapshot(objects, vs_header, ps_header.filter(|_| ps.is_some()));
+        self.shared_key_from(&headers, push_fits, regs, vs, ps, vs_header, ps_header, instance_slot, game_file)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shared_key_from(
+        &mut self, headers: &GraphicsHeaders, push_fits: PushFits, regs: &Regs, vs: &dyn StageView, ps: Option<&dyn StageView>,
+        vs_header: Option<(u64, u8)>, ps_header: Option<(u64, u8)>, instance_slot: Option<u8>, game_file: bool,
+    ) -> Result<u64, &'static str> {
         // A shader object of another stage kind beside the code would be a different program: it has no record.
-        if vs_header.is_some_and(|(_, kind)| kind != 2) || ps_header.is_some_and(|(_, kind)| kind != 1) {
+        let vertex_kind = if matches!(vs.spec().stage, StageKind::MeshGs(_)) { 6 } else { 2 };
+        if vs_header.is_some_and(|(_, kind)| kind != vertex_kind) || ps_header.is_some_and(|(_, kind)| kind != 1) {
             return Err("store_miss");
         }
         let unset = |v: u32| if v == super::census::UNSET { 0 } else { v };
@@ -2343,13 +2452,14 @@ impl Book {
             regs.proven_addr(0x286c4) && raw != super::census::UNSET && raw & 0x80 != 0 && exports_no_parameter(vs.insts())
                 && regs.proven_addr(0x286d8) && (0..pixel_input_total(in_control).min(32)).all(|i| regs.proven_addr(0x28644 + 4 * i))
         };
+        let (vertex_revision, pixel_revision) = headers.revisions();
         let inputs = KeyInputs {
             rect_list: prim & 0x3F == 0x11,
             instance_slot,
-            vertex: (vs.code_hash(), vs.translation_key(), vs_header.map(|h| h.0)),
+            vertex: (vs.code_hash(), vs.translation_key(), vertex_revision),
             draw_vs_out,
             no_params,
-            pixel: ps.map(|p| (p.code_hash(), p.translation_key(), ps_header.map(|h| h.0))),
+            pixel: ps.map(|p| (p.code_hash(), p.translation_key(), pixel_revision)),
             in_control,
             controls: (0..pixel_input_total(in_control).min(32)).map(|i| ctx(0x191 + i)).collect(),
             game_file,
@@ -2357,17 +2467,14 @@ impl Book {
         if let Some(found) = self.keys.get(&inputs) {
             return *found;
         }
-        let placed = &self.placed;
-        let records = |h: u64, program_lo: u32| placed.get(&(h, program_lo)).cloned().or_else(|| objects.record(h, program_lo).ok());
+        let records = |_: u64, program_lo| headers.record(program_lo);
         let mut made = fromsave::shared_key_origin_with(
             push_fits, prim, &Stage { prepared: vs, header: vs_header.map(|h| h.0) },
             ps.map(|prepared| Stage { prepared, header: ps_header.map(|h| h.0) }).as_ref(), &ctx, instance_slot, game_file, &records, draw_vs_out, no_params,
         );
         // A pair with no record because a header's words are not in the saved memory is named so (not a store miss).
         if made == Err("store_miss")
-            && [(vs_header, NGG_PROGRAM_LO), (ps_header.filter(|_| ps.is_some()), PS_PROGRAM_LO)].into_iter().any(|(h, lo)| {
-                h.is_some_and(|(h, _)| !self.placed.contains_key(&(h, lo)) && objects.record(h, lo) == Err(refusal::SHADER_HEADER_UNREAD))
-            })
+            && [&headers.vertex, &headers.pixel].into_iter().flatten().any(|h| h.record == Err(refusal::SHADER_HEADER_UNREAD))
         {
             made = Err(refusal::SHADER_HEADER_UNREAD);
         }
@@ -2375,15 +2482,18 @@ impl Book {
         made
     }
 
-    /// The presence word of the pair of shader objects (the pixel stage's inputs the vertex stage writes), read once for each
-    /// pair of headers.
+    /// The presence word for the exact revisions of the two shader objects.
     pub fn presence(&mut self, objects: &dyn StageObjects, vs_header: Option<(u64, u8)>, ps_header: Option<(u64, u8)>) -> u32 {
-        let key = (vs_header.map(|h| h.0), ps_header.map(|h| h.0));
+        let headers = self.snapshot(objects, vs_header, ps_header);
+        self.presence_from(&headers)
+    }
+
+    fn presence_from(&mut self, headers: &GraphicsHeaders) -> u32 {
+        let key = headers.revisions();
         if let Some(found) = self.presence.get(&key) {
             return *found;
         }
-        let placed = &self.placed;
-        let word = fromsave::semantic_presence_with(key.0, key.1, &|h, lo| placed.get(&(h, lo)).cloned().or_else(|| objects.record(h, lo).ok()));
+        let word = fromsave::semantic_presence_with(key.0, key.1, &|_, lo| headers.record(lo));
         self.presence.insert(key, word);
         word
     }
@@ -3010,13 +3120,17 @@ pub(crate) fn lod_stats_under(modes: &crate::gpu::offer_modes::Modes, fixed_form
 /// layout in its spec (`vs_out_spec`, from the same device offer as a draw's); one without such an export needs no layout.
 pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool, modes: &crate::gpu::offer_modes::Modes, vs_out: Option<u32>) -> Result<(), String> {
     let insts = rdna::decode_native_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
-    let plan = rdna::analysis::analyze_native(&insts, spec.user_sgprs, spec.user_base, &Default::default());
+    one_form_recorded_insts(&insts, spec, vertex, modes, vs_out)
+}
+
+pub(crate) fn one_form_recorded_insts(insts: &[rdna::Inst], spec: &mut Spec, vertex: bool, modes: &crate::gpu::offer_modes::Modes, vs_out: Option<u32>) -> Result<(), String> {
+    let plan = rdna::analysis::analyze_native(insts, spec.user_sgprs, spec.user_base, &Default::default());
     if !plan.errors.is_empty() {
         return Err("plan_errors".into());
     }
-    let compared = compared_images(&insts, &plan);
+    let compared = compared_images(insts, &plan);
     let images: Vec<(usize, translate::MimgFacts)> = if plan.resources.iter().any(|r| r.kind == ResKind::Image) {
-        translate::mimg_facts(&insts, &plan).into_iter().filter(|(i, _)| plan.resources[*i].kind == ResKind::Image).collect()
+        translate::mimg_facts(insts, &plan).into_iter().filter(|(i, _)| plan.resources[*i].kind == ResKind::Image).collect()
     } else {
         Vec::new()
     };
@@ -3025,16 +3139,16 @@ pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool
     spec.clear_marks();
     if vertex {
         spec.clip_planes = true;
-        if rdna::translate::posexport::exports_pos1(&insts) && vs_out.is_none() {
+        if rdna::translate::posexport::exports_pos1(insts) && vs_out.is_none() {
             return Err("vs_out_layout_unrecorded".into());
         }
-        spec.vs_out = vs_out_spec(&insts, vs_out.unwrap_or(0), &DeviceFacts::of_device()).map_err(|r| r.detail.to_string())?;
+        spec.vs_out = vs_out_spec(insts, vs_out.unwrap_or(0), &DeviceFacts::of_device()).map_err(|r| r.detail.to_string())?;
     }
     // The rules `native_specs` gives a draw's stage: a formatted buffer is converted by the card's own units, buffers are read by address.
-    let formats = crate::gpu::desc::format_resources(&insts, &plan);
+    let formats = crate::gpu::desc::format_resources(insts, &plan);
     spec.vertex_input_limit = None;
     if formats != 0 {
-        let fmt = translate::fmtplan::format_plan(&insts, &plan, vertex).map_err(str::to_string)?;
+        let fmt = translate::fmtplan::format_plan(insts, &plan, vertex).map_err(str::to_string)?;
         limit_vertex_inputs(spec, &fmt);
     }
     for (i, r) in spec.resources.iter_mut().enumerate() {
@@ -3047,7 +3161,7 @@ pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool
     spec.addresses = addressable(&plan);
     let ring = store_ring(spec);
     // The LOD feedback: as the decode of a draw's stage gives it (`stage_pre`), from the offer of the same modes (`lod_stats_under`).
-    (spec.lod_stats, spec.lod_lean) = (lod_stats_under(modes, ring, &insts, spec.stage), false);
+    (spec.lod_stats, spec.lod_lean) = (lod_stats_under(modes, ring, insts, spec.stage), false);
     one_form_images(&mut spec.resources, &images, compared).map_err(str::to_string)
 }
 
@@ -3233,9 +3347,7 @@ impl<C: Census> NativeStages<C> {
     #[inline]
     fn cached_program(&self, mem: &StageMem<'_>, addr: u64, lookup: impl FnOnce() -> Lookup) -> Option<&ProgramRead> {
         self.code.get(&addr).filter(|found| {
-            found.seen.as_ref().is_none_or(|(stamp, tried)| {
-                lookup() == found.lookup && mem.arena.unchanged_since(tried, *stamp)
-            })
+            lookup() == found.lookup && found.seen.as_ref().is_none_or(|(stamp, tried)| mem.arena.unchanged_since(tried, *stamp))
         })
     }
 
@@ -3248,7 +3360,7 @@ impl<C: Census> NativeStages<C> {
     fn decode_program(&mut self, words: Vec<u32>) -> Result<Arc<Code>, &'static str> {
         let hash = content_hash(&words);
         if let Some(known) = self.decoded.get(&hash) {
-            return Ok(known.clone());
+            return if known.words == words { Ok(known.clone()) } else { Err(cs_refusal::PGM_UNDECODABLE) };
         }
         let code = Self::decode_words(words, hash)?;
         self.decoded.insert(hash, code.clone());
@@ -4731,12 +4843,12 @@ impl<C: Census> NativeStages<C> {
     #[allow(clippy::too_many_arguments)]
     fn rt_key(
         &mut self, push_fits: PushFits, regs: &Regs, vs: &NativeStage, ps: Option<&NativeStage>, vs_header: Option<(u64, u8)>,
-        ps_header: Option<(u64, u8)>, slot: Option<u8>,
+        ps_header: Option<(u64, u8)>, headers: &GraphicsHeaders, slot: Option<u8>,
     ) -> Option<Result<u64, &'static str>> {
         let whole = |stage: &NativeStage| KeyStage { code: stage.code.clone(), tr: stage.tr.clone() };
         let vs_key = match self.rt_stage(vs) { Ok(s) => s.unwrap_or_else(|| whole(vs)), Err(name) => return Some(Err(name)) };
         let ps_key = match ps.map(|p| self.rt_stage(p).map(|s| s.unwrap_or_else(|| whole(p)))).transpose() { Ok(s) => s, Err(name) => return Some(Err(name)) };
-        Some(self.book.shared_key(&*self.objects, push_fits, regs, &vs_key, ps_key.as_ref().map(|p| p as &dyn StageView), vs_header, ps_header, slot, true))
+        Some(self.book.shared_key_from(headers, push_fits, regs, &vs_key, ps_key.as_ref().map(|p| p as &dyn StageView), vs_header, ps_header, slot, true))
     }
 
     /// The start-instance form of the vertex stage (an indirect draw's): the same stage with user SGPR `slot` taking
@@ -4767,6 +4879,7 @@ impl<C: Census> NativeStages<C> {
         self.last_addr = None;
         self.stand_now.clear();
         let (vs_addr, ps_addr) = stage_prepare::addresses(regs);
+        let registration_epoch = self.registry.epoch();
         let (Registered { instance, header: vs_header, slot_check }, Registered { header: ps_header, .. }) =
             stage_prepare::register_pair(vs_addr, ps_addr, |_, addr| register(&*self.objects, addr))?;
         // A domain program has no start-instance form (a tessellation draw's instances are drawn in one pass).
@@ -4818,7 +4931,7 @@ impl<C: Census> NativeStages<C> {
         };
         let (vs, ps) = self.stages_with(regs, mem, vs_addr, ps_addr, one_slot, watch, &mut lower).map_err(|r| fail(self, r))?;
         stage_prepare::note_pair((vs_addr, vs.code.hash), ps.as_ref().map(|pixel| (ps_addr, pixel.code.hash)),
-            |_, (addr, hash), _| self.book.note_code(addr, hash))?;
+            |_, (addr, hash), _| self.book.note_program(addr, hash, self.code.get(&addr)))?;
         let mut key_rt = None;
         let mut key_rt_indirect = None;
         // A stage with no object beside its code (the executable's built-in programs) is keyed, with the presence word, by the object the
@@ -4839,17 +4952,26 @@ impl<C: Census> NativeStages<C> {
                 }
             }
         }
+        let headers = self.book.snapshot_from(&*self.objects, if self.shared_keys || ps.is_some() { key_vs_header } else { None },
+            key_ps_header.filter(|_| ps.is_some()), vs_header.is_none(), ps_header.is_none());
+        if self.registry.epoch() != registration_epoch
+            && [(vs_addr, true), (ps_addr, ps.is_some())].into_iter().any(|(addr, used)| {
+                used && self.code.get(&addr).is_some_and(|read| read.lookup != self.registry.lookup(addr))
+            })
+        {
+            return Err(cs_refusal::PGM_REGISTRATION_MOVED);
+        }
         let (key, key_indirect) = if let (true, Some(name)) = (self.shared_keys, placed_refusal) {
             (Some(Err(name)), matches!(instance, Instance::Slot(_)).then_some(Err(name)))
         } else if self.shared_keys {
             let (vs_header, ps_header) = (key_vs_header, key_ps_header);
             let ps_view = ps.as_ref().map(|p| p as &dyn StageView);
-            let plain = self.book.shared_key(&*self.objects, push_fits, regs, &vs, ps_view, vs_header, ps_header, one_slot, false);
+            let plain = self.book.shared_key_from(&headers, push_fits, regs, &vs, ps_view, vs_header, ps_header, one_slot, false);
             // An indirect draw asks for the base-instance form of the vertex stage (the slot its header names).
             let indirect = match instance {
                 Instance::Slot(_) if one_slot.is_some() => Some(plain.clone()),
                 Instance::Slot(slot) => Some(match self.indirect_vertex(regs, mem, vs_addr, slot) {
-                    Ok(based) => self.book.shared_key(&*self.objects, push_fits, regs, &based, ps_view, vs_header, ps_header, Some(slot), false),
+                    Ok(based) => self.book.shared_key_from(&headers, push_fits, regs, &based, ps_view, vs_header, ps_header, Some(slot), false),
                     Err(r) => {
                         self.last_error = Some(r.detail);
                         Err(refusal::STAGE_PREPARE_FAILED)
@@ -4858,10 +4980,10 @@ impl<C: Census> NativeStages<C> {
                 Instance::NoSlot | Instance::Unread => None,
             };
             if WHOLE_RT.load(std::sync::atomic::Ordering::Relaxed) {
-                key_rt = self.rt_key(push_fits, regs, &vs, ps.as_ref(), vs_header, ps_header, None);
+                key_rt = self.rt_key(push_fits, regs, &vs, ps.as_ref(), vs_header, ps_header, &headers, None);
                 if let Instance::Slot(slot) = instance {
                     if let Ok(based) = self.indirect_vertex(regs, mem, vs_addr, slot) {
-                        key_rt_indirect = self.rt_key(push_fits, regs, &based, ps.as_ref(), vs_header, ps_header, Some(slot));
+                        key_rt_indirect = self.rt_key(push_fits, regs, &based, ps.as_ref(), vs_header, ps_header, &headers, Some(slot));
                     }
                 }
             }
@@ -4870,7 +4992,7 @@ impl<C: Census> NativeStages<C> {
             (None, None)
         };
         // The presence word is the one the keyed program's interface is made from (a placed object's semantic words included).
-        let presence = if ps.is_some() { self.book.presence(&*self.objects, key_vs_header, key_ps_header) } else { u32::MAX };
+        let presence = if ps.is_some() { self.book.presence_from(&headers) } else { u32::MAX };
         let mut pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), slot_check, key, key_indirect, key_rt, key_rt_indirect, deferred: None, presence, pixel_off: None, copy: false };
         // The border colour table entries of the stages' type 3 S# (`bordertable.rs`): read per draw, only for a stage that has one; the ranges read join
         // the stage's reads, which the draw checks against skipped writers like every descriptor word.
@@ -5474,6 +5596,26 @@ mod tests {
 
     const NOP: u32 = 0xBF80_0000;
     const BRANCH_PLUS_1: u32 = 0xBF82_0001;
+
+    #[test]
+    fn shader_registration_versions_control_program_reuse() {
+        let source = |number, words: Vec<u32>| {
+            let size = words.len() * 4;
+            let hash = content_hash(&words);
+            let code = NativeStages::<super::super::images::NoDiag>::decode_words(words, hash).unwrap();
+            (hash, ProgramRead { result: Ok(code), lookup: Lookup::Registered { number, size }, seen: None, missing: None })
+        };
+        let (old, original) = source(1, vec![END_PGM]);
+        let (new, unexplained) = source(1, vec![NOP, END_PGM]);
+        let (_, registered) = source(2, vec![NOP, END_PGM]);
+        let mut book = Book::default();
+        assert_eq!(book.note_program(0x4000, old, Some(&original)), Ok(()));
+        book.begin_frame();
+        assert_eq!(book.note_program(0x4000, new, Some(&unexplained)), Err(refusal::STAGE_CODE_CHANGED));
+        assert_eq!(book.note_program(0x4000, new, Some(&registered)), Ok(()));
+        book.begin_frame();
+        assert_eq!(book.note_program(0x4000, new, Some(&registered)), Ok(()));
+    }
 
     /// Where it must change nothing: a program that ends at its first s_endpgm with nothing branching out of it keeps
     /// exactly those words, whatever follows.

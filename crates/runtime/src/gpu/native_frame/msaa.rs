@@ -98,6 +98,114 @@ pub fn resolve_mode(integer: bool) -> Result<ash::vk::ResolveModeFlags, &'static
     if integer { Err(refusal::RESOLVE_FORM) } else { Ok(ash::vk::ResolveModeFlags::AVERAGE) }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttachmentSamples {
+    pub samples: u8,
+    pub promotion: Option<SamplePromotion>,
+}
+
+/// Expand stored samples into a transient attachment on load, then select any
+/// replica on store. This requires proof that replicas remain identical after
+/// all updates, including masks, blending and tests, and that the shader sees
+/// the original sample IDs and positions. A sample map alone is insufficient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SamplePromotion {
+    pub load_from: [u8; 16],
+    pub identical_replicas_proven: bool,
+}
+
+impl SamplePromotion {
+    /// Invert a surjective source map by selecting the first replica. This works
+    /// for color, depth and stencil, including integer data, without averaging.
+    pub fn store_from(self, raster: u8, stored: u8) -> Result<[u8; 16], &'static str> {
+        if !valid_count(raster) || !valid_count(stored) || stored > raster {
+            return Err(refusal::TARGET_SAMPLES_DIFFER);
+        }
+        if !self.identical_replicas_proven {
+            return Err("msaa_sample_replicas_unproven");
+        }
+        let mut source = [u8::MAX; 16];
+        for (sample, &slot) in (0..raster).zip(&self.load_from) {
+            if slot >= stored {
+                return Err("msaa_sample_map_invalid");
+            }
+            let first = &mut source[usize::from(slot)];
+            *first = (*first).min(sample);
+        }
+        if source[..usize::from(stored)].contains(&u8::MAX) {
+            return Err("msaa_sample_map_invalid");
+        }
+        Ok(source)
+    }
+}
+
+fn valid_count(samples: u8) -> bool {
+    samples.is_power_of_two() && samples <= 16
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentSamplesPath {
+    Matching,
+    NativeMixed,
+    PromoteToRaster,
+}
+
+/// Plan over all attached color, depth and stencil aspects. `exact_native_mixed`
+/// is device support for the whole tuple and its source coverage/association
+/// rules, not merely support for an extension. `common_offered` means every
+/// mismatched aspect can be loaded and stored through its temporary at the
+/// original raster count. Existing depth/stencil and color have separate maps.
+pub fn attachment_samples_path(
+    raster: u8, aspects: &[AttachmentSamples], exact_native_mixed: bool, common_offered: bool,
+) -> Result<AttachmentSamplesPath, &'static str> {
+    if !valid_count(raster) || aspects.iter().any(|a| !valid_count(a.samples)) {
+        return Err(refusal::SAMPLES_UNSUPPORTED);
+    }
+    if aspects.iter().all(|a| a.samples == raster) {
+        return Ok(AttachmentSamplesPath::Matching);
+    }
+    if exact_native_mixed {
+        return Ok(AttachmentSamplesPath::NativeMixed);
+    }
+    if !common_offered {
+        return Err(refusal::TARGET_SAMPLES_DIFFER);
+    }
+    for aspect in aspects.iter().filter(|a| a.samples != raster) {
+        let promotion = aspect.promotion.ok_or("msaa_sample_map_unproven")?;
+        promotion.store_from(raster, aspect.samples)?;
+    }
+    Ok(AttachmentSamplesPath::PromoteToRaster)
+}
+
+#[cfg(test)]
+mod n13r_samples_tests {
+    use super::*;
+
+    #[test]
+    fn n13r_mixed_attachments_need_exact_native_support_or_exact_transfer() {
+        let full = AttachmentSamples { samples: 4, promotion: None };
+        let mixed = AttachmentSamples { samples: 2, promotion: None };
+        assert_eq!(attachment_samples_path(4, &[full], false, false), Ok(AttachmentSamplesPath::Matching));
+        assert_eq!(attachment_samples_path(4, &[full, mixed], true, false), Ok(AttachmentSamplesPath::NativeMixed));
+        assert_eq!(attachment_samples_path(4, &[full, mixed], false, false), Err(refusal::TARGET_SAMPLES_DIFFER));
+        assert_eq!(attachment_samples_path(4, &[full, mixed], false, true), Err("msaa_sample_map_unproven"));
+        assert_eq!(attachment_samples_path(3, &[mixed], true, true), Err(refusal::SAMPLES_UNSUPPORTED));
+
+        let mut promotion = SamplePromotion { load_from: [0; 16], identical_replicas_proven: true };
+        promotion.load_from[..4].copy_from_slice(&[1, 0, 0, 1]);
+        let promoted = AttachmentSamples { promotion: Some(promotion), ..mixed };
+        assert_eq!(attachment_samples_path(4, &[full, promoted], false, true), Ok(AttachmentSamplesPath::PromoteToRaster));
+        let source = [36, 221];
+        let temporary = promotion.load_from[..4].iter().map(|&i| source[usize::from(i)]).collect::<Vec<_>>();
+        assert_eq!(temporary, [221, 36, 36, 221]);
+        assert_eq!(promotion.store_from(4, 2).unwrap()[..2], [1, 0]);
+        assert_eq!(SamplePromotion { identical_replicas_proven: false, ..promotion }.store_from(4, 2),
+            Err("msaa_sample_replicas_unproven"));
+        assert_eq!(SamplePromotion { load_from: [0; 16], ..promotion }.store_from(4, 2), Err("msaa_sample_map_invalid"));
+        assert_eq!(SamplePromotion { load_from: [2; 16], ..promotion }.store_from(4, 2), Err("msaa_sample_map_invalid"));
+    }
+}
+
 /// The samples of the rasterizer and where they are. `samples` is 1, 2, 4, 8 or 16 (16 only without an attachment).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Raster {

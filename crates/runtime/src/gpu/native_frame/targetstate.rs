@@ -28,6 +28,231 @@
 
 use super::regs::Regs;
 use super::targets::{ctx, ColorSelect, Targets};
+use ash::vk;
+
+/// An alternative consumes fragment results from one execution of the material,
+/// including coverage and any depth/stencil outcome. It must reproduce the order
+/// of every overlapping fragment at each destination sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputOrder {
+    Unproven,
+    OrderedFragments,
+    /// A later pass applies each fragment record in source order. Material
+    /// invocations must be independent of the outputs deferred to that pass.
+    OrderedRecords,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputPath {
+    Attachment,
+    OrderedFragments,
+    ApplyRecords,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorOperation {
+    Copy,
+    Blend { native_equation: bool },
+    Logic {
+        rop3: u8,
+        native_format: bool,
+        /// The packed bits and interpretation of the source and target are known.
+        packed_bits_defined: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorOutput {
+    pub operation: ColorOperation,
+    pub partial_packed_write: bool,
+}
+
+/// Inputs are only the active, written slots. Vulkan's logic op is shared, and
+/// a non-copy op replaces attachment blending. Preserve each slot's own
+/// operation on the ordered routes, including any masked read-modify-write.
+pub fn color_output_path(
+    slots: &[ColorOutput], native_logic: bool, order: OutputOrder,
+) -> Result<OutputPath, &'static str> {
+    let mut fixed = true;
+    let mut shared_logic = None;
+    let mut packed_bits_known = true;
+    for slot in slots {
+        fixed &= !slot.partial_packed_write;
+        let op = match slot.operation {
+            ColorOperation::Copy => None,
+            ColorOperation::Blend { native_equation } => {
+                fixed &= native_equation;
+                None
+            }
+            ColorOperation::Logic { rop3, native_format, packed_bits_defined } => {
+                let op = super::drawstate::logic_op(u32::from(rop3))?;
+                if op.is_some() {
+                    packed_bits_known &= packed_bits_defined;
+                    fixed &= native_logic && native_format;
+                }
+                op
+            }
+        };
+        match shared_logic {
+            None => shared_logic = Some(op),
+            Some(previous) => fixed &= previous == op,
+        }
+    }
+    if !fixed && !packed_bits_known {
+        return Err("color_logic_packed_bits_unproven");
+    }
+    output_path(fixed, order)
+}
+
+/// The same proof applies when stencil or programmable coverage cannot run in
+/// the attachment path. In particular a final coverage mask or a last-fragment
+/// color buffer does not establish an ordered fragment record.
+pub fn output_path(native: bool, order: OutputOrder) -> Result<OutputPath, &'static str> {
+    if native {
+        return Ok(OutputPath::Attachment);
+    }
+    match order {
+        OutputOrder::OrderedFragments => Ok(OutputPath::OrderedFragments),
+        OutputOrder::OrderedRecords => Ok(OutputPath::ApplyRecords),
+        OutputOrder::Unproven => Err("output_fragment_order_unproven"),
+    }
+}
+
+/// Evidence required to repeat rasterization for disjoint outputs. Even a
+/// repeatable shader can see different inputs after a previous pass writes.
+/// Unknown means false. Records produced once go through `output_path` instead.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RasterRepeatProof {
+    pub stages_have_no_side_effects: bool,
+    pub invocation_counters_inactive: bool,
+    pub depth_stencil_read_only: bool,
+    pub identical_reads_and_coverage: bool,
+    pub disjoint_outputs_in_source_order: bool,
+}
+
+pub fn check_raster_repeat(proof: RasterRepeatProof) -> Result<(), &'static str> {
+    if !proof.stages_have_no_side_effects || !proof.invocation_counters_inactive || !proof.depth_stencil_read_only {
+        return Err("output_repeat_side_effects_unproven");
+    }
+    if !proof.identical_reads_and_coverage || !proof.disjoint_outputs_in_source_order {
+        return Err("output_repeat_dependencies_unproven");
+    }
+    Ok(())
+}
+
+/// A color operation on the defined packed representation. Apply only the
+/// writable bits, leaving all other channels and padding in the destination.
+pub fn packed_logic(rop3: u8, source: u32, destination: u32, write_bits: u32) -> u32 {
+    let table = super::drawstate::rop3_pattern_is_source(u32::from(rop3));
+    let terms = [!source & !destination, !source & destination, source & !destination, source & destination];
+    let result = terms.into_iter().enumerate().fold(0, |bits, (i, term)| {
+        if table & (1 << i) != 0 { bits | term } else { bits }
+    });
+    (destination & !write_bits) | (result & write_bits)
+}
+
+/// Result of the stencil test and update for one covered sample. Call in source
+/// order, after establishing the operation's early/late test and coverage
+/// semantics. `depth_passed` is true when depth testing is disabled.
+pub fn stencil_sample(
+    ops: u32, func: u32, refmask: u32, old: u8, depth_passed: bool,
+) -> Result<(bool, u8), &'static str> {
+    use super::draw::output_conversion::{self, StencilExport};
+    output_conversion::stencil_sample(ops, func, refmask, StencilExport::default(), old, depth_passed)
+}
+
+#[cfg(test)]
+mod n13r_output_tests {
+    use super::*;
+
+    #[test]
+    fn n13r_color_routing_keeps_order_for_mixed_outputs() {
+        let logic = ColorOutput {
+            operation: ColorOperation::Logic { rop3: 0x66, native_format: true, packed_bits_defined: true },
+            partial_packed_write: false,
+        };
+        let blend = ColorOutput { operation: ColorOperation::Blend { native_equation: true }, partial_packed_write: false };
+        let packed = ColorOutput { partial_packed_write: true, ..logic };
+        assert_eq!(color_output_path(&[logic, logic], true, OutputOrder::Unproven), Ok(OutputPath::Attachment));
+        assert_eq!(color_output_path(&[blend], false, OutputOrder::Unproven), Ok(OutputPath::Attachment));
+        assert_eq!(color_output_path(&[logic, blend], true, OutputOrder::Unproven), Err("output_fragment_order_unproven"));
+        assert_eq!(color_output_path(&[logic, blend], true, OutputOrder::OrderedFragments), Ok(OutputPath::OrderedFragments));
+        assert_eq!(color_output_path(&[packed], true, OutputOrder::OrderedRecords), Ok(OutputPath::ApplyRecords));
+        let unknown = ColorOutput {
+            operation: ColorOperation::Logic { rop3: 0x66, native_format: false, packed_bits_defined: false },
+            ..logic
+        };
+        assert_eq!(color_output_path(&[unknown], false, OutputOrder::OrderedRecords), Err("color_logic_packed_bits_unproven"));
+    }
+
+    #[test]
+    fn n13r_packed_rop_covers_all_codes_and_preserves_unwritten_bits() {
+        let src = 0xCC33_C30F;
+        let dst = 0xAA55_A5FF;
+        let mask = 0xFF03_00F0;
+        for rop in 0..=255u8 {
+            let mut expected = dst;
+            for bit in 0..32 {
+                if mask >> bit & 1 == 0 {
+                    continue;
+                }
+                let pattern = if src >> bit & 1 == 1 { 6 } else { 0 };
+                let bit_value = (u32::from(rop) >> (pattern | (dst >> bit & 1))) & 1;
+                expected = (expected & !(1 << bit)) | (bit_value << bit);
+            }
+            assert_eq!(packed_logic(rop, src, dst, mask), expected);
+        }
+        let and_then_xor = packed_logic(0x66, 0x0F, packed_logic(0x88, 0x00, 0x55, 0x0F), 0x0F);
+        let xor_then_and = packed_logic(0x88, 0x00, packed_logic(0x66, 0x0F, 0x55, 0x0F), 0x0F);
+        assert_eq!((and_then_xor, xor_then_and), (0x5F, 0x50));
+    }
+
+    #[test]
+    fn n13r_stencil_uses_separate_references_and_all_written_bits() {
+        // Compare 0x09 against old's low nibble, then replace with OPVAL in
+        // the high nibble. The two other outcomes run different operations.
+        let refmask = 0xA5_F0_0F_09;
+        let ops = 0x741;
+        assert_eq!(stencil_sample(ops, 2, refmask, 0x59, true), Ok((true, 0xA9)));
+        assert_eq!(stencil_sample(ops, 2, refmask, 0x39, false), Ok((true, 0xC9)));
+        assert_eq!(stencil_sample(ops, 2, refmask, 0x58, true), Ok((false, 0x08)));
+        for old in 0..=255u8 {
+            let v = 0x69;
+            let mask = 0xBA;
+            let refmask = u32::from_le_bytes([0, 255, mask, v]);
+            let expected = [old & v, old | v, old ^ v, !(old & v), !(old | v), !(old ^ v)];
+            for (selector, next) in (10..=15).zip(expected) {
+                assert_eq!(stencil_sample(selector << 4, 7, refmask, old, true), Ok((true, (old & !mask) | (next & mask))));
+            }
+        }
+        assert_eq!(stencil_sample(0, 8, refmask, 0, true), Err("stencil_sample_compare_undefined"));
+    }
+
+    #[test]
+    fn n13r_raster_repeat_rejects_each_unproven_side_effect_or_dependency() {
+        let proof = RasterRepeatProof {
+            stages_have_no_side_effects: true,
+            invocation_counters_inactive: true,
+            depth_stencil_read_only: true,
+            identical_reads_and_coverage: true,
+            disjoint_outputs_in_source_order: true,
+        };
+        assert_eq!(check_raster_repeat(proof), Ok(()));
+        for incomplete in [
+            RasterRepeatProof { stages_have_no_side_effects: false, ..proof },
+            RasterRepeatProof { invocation_counters_inactive: false, ..proof },
+            RasterRepeatProof { depth_stencil_read_only: false, ..proof },
+        ] {
+            assert_eq!(check_raster_repeat(incomplete), Err("output_repeat_side_effects_unproven"));
+        }
+        for incomplete in [
+            RasterRepeatProof { identical_reads_and_coverage: false, ..proof },
+            RasterRepeatProof { disjoint_outputs_in_source_order: false, ..proof },
+        ] {
+            assert_eq!(check_raster_repeat(incomplete), Err("output_repeat_dependencies_unproven"));
+        }
+    }
+}
 
 pub const SIMPLE_FLOAT_0: &str = "target_simple_float:0";
 pub const SIMPLE_FLOAT_1: &str = "target_simple_float:1";

@@ -55,6 +55,36 @@ pub(crate) struct Fsr {
     pub htile: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShadingRatePath {
+    Native(Fsr),
+    /// Disable attachment, primitive and pipeline coarse rates for this draw.
+    FullRate,
+}
+
+#[cfg(test)]
+#[test]
+fn n13r_vrs_uses_full_rate_only_for_exact_unit_rate_or_optional_fallback() {
+    use crate::gpu::offer::FsrCaps;
+    use ShadingRatePath::{FullRate, Native};
+    let off = FsrCaps::OFF;
+    let rate = Fsr { log2: [1, 1], ..Fsr::default() };
+    assert_eq!(Fsr::default().portable_rate(&off, false, false), Ok(FullRate));
+    assert_eq!(rate.portable_rate(&off, false, true), Ok(FullRate));
+    assert_eq!(rate.portable_rate(&off, false, false), Err("vrs_required_rate_unavailable"));
+
+    let caps = FsrCaps { pipeline: true, rates: 1 | (1 << 4), ..off };
+    assert_eq!(rate.portable_rate(&caps, true, false), Ok(Native(rate)));
+    assert_eq!(rate.portable_rate(&caps, false, true), Ok(FullRate));
+    let replace = Fsr { op: 1, htile: true, ..rate };
+    assert_eq!(replace.portable_rate(&caps, true, true), Ok(FullRate));
+    assert_eq!(replace.portable_rate(&caps, true, false), Err("vrs_required_rate_unavailable"));
+    assert_eq!(Fsr { htile: false, ..replace }.portable_rate(&caps, true, false), Ok(FullRate));
+    let unit_min = Fsr { log2: [0, 0], op: 2, htile: true };
+    assert_eq!(unit_min.portable_rate(&off, false, false), Ok(FullRate));
+    assert_eq!(Fsr { op: 5, ..rate }.portable_rate(&caps, true, true), Err("vrs_state_undefined"));
+}
+
 /// The census of the shading rates the device could not give (named fallbacks, owner G375 b): draws and passes counted once each.
 pub(crate) static FSR_FULL_RATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static FSR_CLAMPED_FINER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -99,6 +129,43 @@ pub(crate) fn note_htile_full() {
 }
 
 impl Fsr {
+    /// Pure selection for prepared draws. `native_tuple_exact` includes the
+    /// draw's sample count and raster restrictions and, if used, a ready rate
+    /// attachment with the correct encoding. Shader-visible coarse rates and
+    /// rate-dependent effects require the exact route. At full rate an
+    /// observable rate input still needs its defined 1x1 value from the form.
+    pub(crate) fn portable_rate(
+        self, caps: &crate::gpu::offer::FsrCaps, native_tuple_exact: bool, optional: bool,
+    ) -> Result<ShadingRatePath, &'static str> {
+        if self.op > 4 || self.log2.iter().any(|&rate| rate > 3) {
+            return Err("vrs_state_undefined");
+        }
+        let low = combine_log2(self.op, self.log2, [0, 0]);
+        // Each attachment axis is 1x through 4x. Every combiner is monotonic
+        // in that input, so matching endpoints give a rate independent of it.
+        let attachment_read = self.htile && low != combine_log2(self.op, self.log2, [2, 2]);
+        let state = if attachment_read {
+            self
+        } else {
+            let log2 = low;
+            if log2 == [0, 0] {
+                return Ok(ShadingRatePath::FullRate);
+            }
+            Self { log2, ..Self::default() }
+        };
+        let size = state.log2.map(|exp| 1 << exp);
+        let exact_attachment = !attachment_read || (
+            self.attachment_ok(caps) && (self.op != 4 || caps.limits.strict_multiply_combiner)
+        );
+        if caps.pipeline && native_tuple_exact && exact_attachment && caps.shades_at(size) {
+            return Ok(ShadingRatePath::Native(state));
+        }
+        if optional {
+            return Ok(ShadingRatePath::FullRate);
+        }
+        Err("vrs_required_rate_unavailable")
+    }
+
     /// The attachment is usable for the combiner: the device offers it with a texel size, and the non-trivial ops where the op needs them.
     pub(crate) fn attachment_ok(&self, caps: &crate::gpu::offer::FsrCaps) -> bool {
         attachment_texel(caps).is_some() && (self.op <= 1 || caps.limits.non_trivial_combiner_ops)

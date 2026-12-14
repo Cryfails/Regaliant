@@ -45,6 +45,8 @@ mod rows;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod l13g_tests;
+#[cfg(test)]
 pub(in crate::gpu::native_frame) mod covunk_tests;
 
 use super::{CTX_BASE, CTX_DWORDS, Regs, SH_BASE, SH_DWORDS, Space, UC_BASE, UC_DWORDS};
@@ -68,6 +70,27 @@ pub enum Class {
     Reserved,
     /// An address with no row and no name in any saved source (Mesa gfx10.json, gfx103.json, Linux gc_10_3_0_offset.h), or a register the
     /// saves hold with no name (`UNNAMED_CTX`, `UNNAMED_SH`, `UNNAMED_UCONFIG`).
+    ///
+    /// L13g, the two registers `reg_unlisted_0x283AC` and `reg_unlisted_0x283B0` (context dwords 0xEB and 0xEC, the two after PA_SC_HORIZ_GRID
+    /// 0x283A8): checked against every saved AMD source, and no source gives either one a field, a name or a statement that it has no effect.
+    /// The sources read:
+    /// - Mesa `gfx10.json` maps 0x283A8 PA_SC_HORIZ_GRID and then 0x28400 VGT_MAX_VTX_INDX; `gfx103.json` maps 0x28370 CONTEXT_RESERVED_REG1 and
+    ///   then 0x28400; neither maps anything from 0x283AC to 0x283FC.
+    /// - Linux `gc_10_3_0_offset.h` has no register at context dword 0xEB or 0xEC (it lacks the three GRID registers as well).
+    /// - Mesa `ac_shadowed_regs.c`: `Gfx103ContextShadowRange` ends at PA_SC_TILE_STEERING_OVERRIDE 0x2835C and restarts at 0x2840C, so Mesa
+    ///   never sets 0x283A0..0x283B0 in a GFX10.3 command buffer.
+    /// - Mesa `sid.h`, LLVM `gfx1030_new.txt`, PAL `gfx10_sq_ko_reg.h` and the AMD RDNA 2 ISA manual (which does not list context registers).
+    ///
+    /// So the meaning is not known and the registers stay `Unlisted`: a write is kept as written and counted by name, never defaulted, and no
+    /// decode reads them (no `Applied` range, no `FIELDS` row), so no draw state and no draw result is taken from them. What the saves and the
+    /// console library say is evidence of use, not a definition: the value in force is the console's own clear-state value, `0xFF00FF00` at
+    /// 0x283AC and `0x00010000` at 0x283B0 (register type id 0x88F5E915 of `sceAgcGetRegisterDefaults2`, `hle/libs/agc_defaults.rs`; libSceAgc.sprx
+    /// pairs at file offsets 0x2f718 and 0x2f720, `regvalid_clear_values.rs`). It is in force at all 56,892 draws and 26,244 dispatches of the four
+    /// scanned saves (1-1, 4-2 and two title saves; cmdscan-pair `regvals.tsv`), and no packet of the game writes either register in any of
+    /// them (`regs.tsv` has only `in_force` rows for both). The PC way is the engine's own: Vulkan has no state for a register no source
+    /// defines, and a draw is made from the state the engine decodes. A game that wrote another value would be counted here and drawn as if the
+    /// console value were in force. That is what this entry cannot promise, and the reason it is not `NoEffect`. It closes when a source defines
+    /// the registers (the facts above are pinned by `l13g_tests`).
     Unlisted,
     /// Named by Mesa (`gfx10.json` and `gfx103.json` register_mappings; this includes COMPUTE_DESTINATION_EN_SE1 at 47196 = 0xB85C and
     /// _SE3 at 47208 = 0xB868, which Mesa names without fields: only the CU_EN field list is Linux's, COVERAGE rows sh-0250 and sh-0254 say

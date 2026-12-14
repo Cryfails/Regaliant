@@ -237,8 +237,26 @@ impl ComputeDestinations<'_> {
         self.reach_with(bytes, exact, &direct_aliases)
     }
 
-    /// `buffer_or_allocation` over `aliases_of`, the alias walk of the live map (`direct_aliases`; a test gives its own map).
+    /// `buffer_or_allocation` over `aliases_of`, the alias walk of the live map (`direct_aliases`; a test gives its own map). A store whose reach
+    /// is several bound parts is `Unbounded` here, as `classify` (one destination) has always answered it: `reach_set` is the answer that keeps
+    /// every part.
     fn reach_with(&self, bytes: GuestRange, exact: bool, aliases_of: &AliasWalk) -> Result<Destination, &'static str> {
+        let mut set = self.reach_set_with(bytes, exact, aliases_of)?;
+        Ok(if set.len() == 1 { set.remove(0) } else { Destination::Unbounded })
+    }
+
+    /// The destinations a store of `bytes` can reach, in address order (n20xq item 2). One destination is `buffer_or_allocation`'s own answer.
+    /// A store into a partially resident texture's aperture whose resident bytes are several parts is one destination for each part
+    /// (`Destination::Allocation` with that part's own runs and aliases), so the history blocks exactly those parts and not the device's
+    /// value between them (`compute::store_blockers` makes one blocker of each). `Unbounded` stays a one-element set; every error is
+    /// `buffer_or_allocation`'s (a retake, or `DEVICE_VALUE_STORE`: the store reaches nothing). Same cost as `buffer_or_allocation` plus one
+    /// snapshot for each further part, on the refusal path only.
+    pub(super) fn reach_set(&self, bytes: GuestRange, exact: bool) -> Result<Vec<Destination>, &'static str> {
+        self.reach_set_with(bytes, exact, &direct_aliases)
+    }
+
+    /// `reach_set` over `aliases_of`, the alias walk of the live map (a test gives its own map).
+    fn reach_set_with(&self, bytes: GuestRange, exact: bool, aliases_of: &AliasWalk) -> Result<Vec<Destination>, &'static str> {
         let first = map_clock();
         let buffer = if exact {
             self.arena.locate(bytes).ok().map(Resource::Buffer)
@@ -248,48 +266,49 @@ impl ComputeDestinations<'_> {
         let reach = Region { resource: buffer.unwrap_or(Resource::Host), bytes, rect: None, z: None, samples: None };
         let runs = match resident_runs(self.arena, self.images, reach) {
             Ok(runs) => runs,
-            Err(why) => return self.unresolved_reach(bytes, why, map_clock() != first, aliases_of),
+            Err(why) => return self.unresolved_set(bytes, why, map_clock() != first, aliases_of),
         };
         let Some(aliases) = aliases_of(self.arena, &runs) else {
             // The alias walk also says no when the live map is not the one the runs were captured under: the same moved map.
             if map_clock() != first || map_moved_under(self.arena, &runs) {
                 return Err("cpu_write_mapping_changed");
             }
-            return Ok(Destination::Unbounded);
+            return Ok(vec![Destination::Unbounded]);
         };
-        Ok(if buffer.is_some() {
+        Ok(vec![if buffer.is_some() {
             Destination::Exact { region: reach, runs: runs.into(), aliases: aliases.into() }
         } else {
             Destination::Allocation { bounds: bytes, runs: runs.into(), aliases: aliases.into() }
-        })
+        }])
     }
 
     /// What a failed snapshot of `bytes` is: see `resident_answer`. `map_moved`: the map generation is not the one the attempt began with.
     /// Refusal path only.
-    fn unresolved_reach(
+    fn unresolved_set(
         &self, bytes: GuestRange, why: &'static str, map_moved: bool, aliases_of: &AliasWalk,
-    ) -> Result<Destination, &'static str> {
+    ) -> Result<Vec<Destination>, &'static str> {
         if map_moved && !map_work_owed(why) {
             return Err("cpu_write_mapping_changed");
         }
         match resident_answer(why) {
             // The two names the retake takes as they are; a snapshot whose runs sit on two maps is a moved map by its own words.
             ResidentAnswer::Retake => Err(if why == "resource_map_changed" { "cpu_write_mapping_changed" } else { why }),
-            ResidentAnswer::Bound => self.bound_reach(bytes, aliases_of),
-            ResidentAnswer::Keep(_) => Ok(Destination::Unbounded),
+            ResidentAnswer::Bound => self.bound_destinations(bytes, aliases_of),
+            ResidentAnswer::Keep(_) => Ok(vec![Destination::Unbounded]),
         }
     }
 
     /// The reach of a store whose bytes have a gap in the snapshot. Only bytes of a partially-resident-texture aperture that the image's own
     /// record says hold no memory (`AliasInvalidation::device_value`, the rule `AliasPlan::resident` itself applies: the arena's span alone
-    /// is not enough) are the device's value: a read there gives a fixed value and a write is dropped, so the store reaches the bound part
+    /// is not enough) are the device's value: a read there gives a fixed value and a write is dropped, so the store reaches the bound parts
     /// only. Any other gap is memory the game never mapped: a GPU page fault on the PS5, which has no result to reproduce (`Unbounded`).
-    /// One bound part is the destination (`Destination` is one range whose runs cover every byte of it: `resource/visibility.rs`,
-    /// `images/version.rs` `block_pieces`); several parts keep `Unbounded` until `block_pieces` takes the gaps (the exact change is in the
-    /// n20rq report); no bound part is a store the device drops: `DEVICE_VALUE_STORE`, which the caller books no blocker for.
-    fn bound_reach(&self, bytes: GuestRange, aliases_of: &AliasWalk) -> Result<Destination, &'static str> {
+    /// Each bound part is its own destination with its own runs (`Destination` is one range whose runs cover every byte of it: a hole is not
+    /// inside any part, so the history never meets an incomplete destination); no bound part is a store the device drops:
+    /// `DEVICE_VALUE_STORE`, which the caller books no blocker for. More than `MAX_REACH_PARTS` parts stay `Unbounded` (a cost guard: each part
+    /// is a snapshot and a blocker; `Unbounded` blocks every read, so it is never less safe).
+    fn bound_destinations(&self, bytes: GuestRange, aliases_of: &AliasWalk) -> Result<Vec<Destination>, &'static str> {
         if checked_end(bytes).is_err() || !self.arena.non_resident(bytes) {
-            return Ok(Destination::Unbounded);
+            return Ok(vec![Destination::Unbounded]);
         }
         let spans = self.arena.non_resident_spans(bytes);
         let mut all_device = !spans.is_empty();
@@ -310,24 +329,81 @@ impl ComputeDestinations<'_> {
             }
         }
         if !all_device {
-            return Ok(Destination::Unbounded);
+            return Ok(vec![Destination::Unbounded]);
         }
         let parts = bound_parts(bytes, &spans);
-        let [part] = parts.as_slice() else {
-            return if parts.is_empty() { Err(DEVICE_VALUE_STORE) } else { Ok(Destination::Unbounded) };
-        };
-        let reach = Region { resource: Resource::Host, bytes: *part, rect: None, z: None, samples: None };
-        let runs = match resident_runs(self.arena, self.images, reach) {
-            Ok(runs) => runs,
-            Err(why) if map_work_owed(why) => return Err(why),
-            Err(_) => return Ok(Destination::Unbounded),
-        };
-        let Some(aliases) = aliases_of(self.arena, &runs) else {
-            return if map_moved_under(self.arena, &runs) { Err("cpu_write_mapping_changed") } else { Ok(Destination::Unbounded) };
-        };
-        Ok(Destination::Allocation { bounds: *part, runs: runs.into(), aliases: aliases.into() })
+        if parts.is_empty() {
+            return Err(DEVICE_VALUE_STORE);
+        }
+        if parts.len() > MAX_REACH_PARTS {
+            return Ok(vec![Destination::Unbounded]);
+        }
+        let mut set = Vec::with_capacity(parts.len());
+        for part in &parts {
+            let reach = Region { resource: Resource::Host, bytes: *part, rect: None, z: None, samples: None };
+            let runs = match resident_runs(self.arena, self.images, reach) {
+                Ok(runs) => runs,
+                Err(why) if map_work_owed(why) => return Err(why),
+                Err(_) => return Ok(vec![Destination::Unbounded]),
+            };
+            let Some(aliases) = aliases_of(self.arena, &runs) else {
+                return if map_moved_under(self.arena, &runs) { Err("cpu_write_mapping_changed") } else { Ok(vec![Destination::Unbounded]) };
+            };
+            set.push(Destination::Allocation { bounds: *part, runs: runs.into(), aliases: aliases.into() });
+        }
+        Ok(set)
+    }
+
+    /// The destinations of a store that can reach any of `spans` (the memory of each image an image table names, sorted by base and
+    /// joined where they touch: `merged_spans`), in span order, one `reach_set` for each span (n20xq item 3). A span that is the device's
+    /// value reaches nothing and adds nothing. A span that cannot be bounded (a destination `Unbounded`, a gap no record calls the device's
+    /// value) leaves the whole store unbounded: a store that may reach it cannot be bounded either. A retake is handed up as it is.
+    pub(super) fn reach_spans(&self, spans: &[GuestRange]) -> Result<Vec<Destination>, &'static str> {
+        self.reach_spans_with(spans, &direct_aliases)
+    }
+
+    /// `reach_spans` over `aliases_of`, the alias walk of the live map (a test gives its own map).
+    fn reach_spans_with(&self, spans: &[GuestRange], aliases_of: &AliasWalk) -> Result<Vec<Destination>, &'static str> {
+        if spans.len() > MAX_REACH_PARTS {
+            return Ok(vec![Destination::Unbounded]);
+        }
+        let mut set = Vec::with_capacity(spans.len());
+        for &span in spans {
+            match self.reach_set_with(span, false, aliases_of) {
+                Ok(parts) if parts.iter().any(|part| matches!(part, Destination::Unbounded)) => return Ok(vec![Destination::Unbounded]),
+                Ok(parts) => set.extend(parts),
+                Err(DEVICE_VALUE_STORE) => {}
+                Err(why) => return Err(why),
+            }
+            if set.len() > MAX_REACH_PARTS {
+                return Ok(vec![Destination::Unbounded]);
+            }
+        }
+        Ok(set)
     }
 }
+
+/// `spans` sorted by base, empty ones dropped, and joined where one touches or overlaps the next (n20xq item 3): the memory a set of images
+/// covers, as the fewest ranges. A wrapped extent is kept as the range it names so the reach refuses it by its own name. Pure.
+pub(super) fn merged_spans(spans: &[GuestRange]) -> Vec<GuestRange> {
+    let mut sorted: Vec<GuestRange> = spans.iter().copied().filter(|span| span.len != 0).collect();
+    sorted.sort_unstable_by_key(|span| span.base);
+    let mut merged: Vec<GuestRange> = Vec::with_capacity(sorted.len());
+    for span in sorted {
+        match merged.last_mut() {
+            Some(last) if span.base <= last.base.saturating_add(last.len) => {
+                let end = span.base.saturating_add(span.len).max(last.base.saturating_add(last.len));
+                last.len = end - last.base;
+            }
+            _ => merged.push(span),
+        }
+    }
+    merged
+}
+
+/// Most bound parts one store's reach is kept as (a cost guard: each part is a snapshot of the map and a blocker of the history). A store
+/// of more parts is `Unbounded`, which blocks every read and is never less safe.
+pub(super) const MAX_REACH_PARTS: usize = 256;
 
 /// The alias walk of a snapshot's runs: `direct_aliases` over the live map.
 type AliasWalk = dyn Fn(&dyn Arena, &[Backing]) -> Option<Vec<Backing>>;
@@ -5511,5 +5587,86 @@ mod n20rq_tests {
         let clock = std::rc::Rc::clone(&ticks);
         let failed = clock_override::with(move || { clock.set(clock.get() + 1); clock.get() }, || resolver.reach_with(reach, false, &|_, _| None));
         assert_eq!(failed.map(|_| ()), Err("cpu_write_mapping_changed"));
+    }
+
+    fn ask_set(arena: &dyn Arena, images: &Images, reach: GuestRange, exact: bool) -> Result<Vec<Destination>, &'static str> {
+        let resolver = ComputeDestinations { arena, images, verify_input: None, completed: None };
+        resolver.reach_set_with(reach, exact, &no_aliases)
+    }
+
+    /// n20xq item 2: a store bounded to several parts keeps each part as its own destination, with its own runs, in address order (the
+    /// single-destination answer is still `Unbounded`, as `classify` has always given it). Must change nothing: one part, a whole reach
+    /// that is the device's value, a hole the record does not call the device's value, a snapshot with no hole and a store of more parts
+    /// than the engine keeps give what they gave.
+    #[test]
+    fn n20xq_a_store_bounded_to_several_parts_keeps_each_part_with_its_own_runs() {
+        let reach = bytes(GUEST, LEN);
+        let middle = (GUEST + 0x40, GUEST + 0xc0);
+        let images = Images(Plan { runs: vec![run(GUEST, 0x40), run(GUEST + 0xc0, 0x40)], device: vec![middle], error: None });
+        let set = ask_set(&Aperture(vec![middle]), &images, reach, false).unwrap();
+        let parts: Vec<_> = set.iter().map(|d| match d {
+            Destination::Allocation { bounds, runs, aliases } => (*bounds, runs.iter().map(|r| r.guest_range()).collect::<Vec<_>>(), aliases.len()),
+            other => panic!("{other:?}"),
+        }).collect();
+        assert_eq!(parts, [
+            (bytes(GUEST, 0x40), vec![bytes(GUEST, 0x40)], 0),
+            (bytes(GUEST + 0xc0, 0x40), vec![bytes(GUEST + 0xc0, 0x40)], 0),
+        ]);
+        // The one-destination answer is unchanged.
+        assert!(matches!(ask(&Aperture(vec![middle]), &images, reach, false), Ok(Destination::Unbounded)));
+        // One part is one destination (the answer it always was).
+        let tail = (GUEST + 0x80, GUEST + LEN);
+        let images = Images(Plan { runs: vec![run(GUEST, 0x80)], device: vec![tail], error: None });
+        let set = ask_set(&Aperture(vec![tail]), &images, reach, false).unwrap();
+        assert!(matches!(set.as_slice(), [Destination::Allocation { bounds, .. }] if *bounds == bytes(GUEST, 0x80)), "{set:?}");
+        // The whole reach is the device's value: the store reaches nothing.
+        let all = (GUEST, GUEST + LEN);
+        let images = Images(Plan { runs: Vec::new(), device: vec![all], error: None });
+        assert_eq!(ask_set(&Aperture(vec![all]), &images, reach, false).map(|_| ()), Err(DEVICE_VALUE_STORE));
+        // A hole the record does not call the device's value is memory never mapped: one unbounded destination.
+        let images = Images(Plan { runs: vec![run(GUEST, 0x40), run(GUEST + 0xc0, 0x40)], device: Vec::new(), error: None });
+        assert!(matches!(ask_set(&Aperture(vec![middle]), &images, reach, false).unwrap().as_slice(), [Destination::Unbounded]));
+        // A snapshot with no hole is the whole reach in one destination, as before.
+        let images = Images(Plan { runs: vec![run(GUEST, LEN)], device: Vec::new(), error: None });
+        assert!(matches!(ask_set(&Aperture(Vec::new()), &images, reach, false).unwrap().as_slice(), [Destination::Allocation { bounds, .. }] if *bounds == reach));
+        // A retake is handed up by its name.
+        let images = Images(Plan { runs: Vec::new(), device: Vec::new(), error: Some("cpu_write_mapping_changed") });
+        assert_eq!(ask_set(&Aperture(Vec::new()), &images, reach, false).map(|_| ()), Err("cpu_write_mapping_changed"));
+    }
+
+    /// n20xq item 3: the memory of the images a table names. Spans join where they touch, a span that is the device's value adds no
+    /// destination, one that cannot be bounded leaves the store unbounded, and the engine keeps at most `MAX_REACH_PARTS` of them.
+    #[test]
+    fn n20xq_a_set_of_spans_is_one_destination_for_each_and_the_set_is_unbounded_only_when_a_span_is() {
+        // Merging: sorted, empty dropped, touching and overlapping joined, a gap kept.
+        let (a, b, c) = (bytes(GUEST, 0x40), bytes(GUEST + 0x40, 0x40), bytes(GUEST + 0x100, 0x40));
+        assert_eq!(merged_spans(&[c, a, bytes(GUEST + 0x500, 0), b]), [bytes(GUEST, 0x80), c]);
+        assert_eq!(merged_spans(&[bytes(GUEST, 0x80), bytes(GUEST + 0x20, 0x20)]), [bytes(GUEST, 0x80)], "one inside another");
+        assert_eq!(merged_spans(&[bytes(GUEST, 0x80), bytes(GUEST + 0x20, 0x100)]), [bytes(GUEST, 0x120)], "overlapping");
+        assert_eq!(merged_spans(&[]), Vec::<GuestRange>::new());
+        // Two resident images with the device's value between them: one destination for each.
+        let images = Images(Plan { runs: vec![run(GUEST, 0x40), run(GUEST + 0x100, 0x40)], device: Vec::new(), error: None });
+        let resolver = ComputeDestinations { arena: &Aperture(Vec::new()), images: &images, verify_input: None, completed: None };
+        let set = resolver.reach_spans_with(&[bytes(GUEST, 0x40), bytes(GUEST + 0x100, 0x40)], &no_aliases).unwrap();
+        let bounds: Vec<_> = set.iter().map(|d| match d { Destination::Allocation { bounds, .. } => *bounds, other => panic!("{other:?}") }).collect();
+        assert_eq!(bounds, [bytes(GUEST, 0x40), bytes(GUEST + 0x100, 0x40)]);
+        // A span no run covers and no record calls the device's value: the whole set is one unbounded destination.
+        let set = resolver.reach_spans_with(&[bytes(GUEST, 0x40), bytes(GUEST + 0x800, 0x40)], &no_aliases).unwrap();
+        assert!(matches!(set.as_slice(), [Destination::Unbounded]), "{set:?}");
+        // A span that is the device's value adds nothing; a set of such spans reaches nothing.
+        let hole = (GUEST + 0x100, GUEST + 0x140);
+        let images = Images(Plan { runs: vec![run(GUEST, 0x40)], device: vec![hole], error: None });
+        let resolver = ComputeDestinations { arena: &Aperture(vec![hole]), images: &images, verify_input: None, completed: None };
+        let set = resolver.reach_spans_with(&[bytes(GUEST, 0x40), bytes(GUEST + 0x100, 0x40)], &no_aliases).unwrap();
+        assert_eq!(set.len(), 1, "{set:?}");
+        assert!(resolver.reach_spans_with(&[bytes(GUEST + 0x100, 0x40)], &no_aliases).unwrap().is_empty());
+        assert!(resolver.reach_spans_with(&[], &no_aliases).unwrap().is_empty());
+        // More spans than the engine keeps are one unbounded destination, whatever they are.
+        let many: Vec<_> = (0..=MAX_REACH_PARTS as u64).map(|i| bytes(GUEST + 0x1000 * i, 0x40)).collect();
+        assert!(matches!(resolver.reach_spans_with(&many, &no_aliases).unwrap().as_slice(), [Destination::Unbounded]));
+        // A retake is handed up as it is.
+        let images = Images(Plan { runs: Vec::new(), device: Vec::new(), error: Some("resource_maps_pending") });
+        let resolver = ComputeDestinations { arena: &Aperture(Vec::new()), images: &images, verify_input: None, completed: None };
+        assert_eq!(resolver.reach_spans_with(&[bytes(GUEST, 0x40)], &no_aliases).map(|_| ()), Err("resource_maps_pending"));
     }
 }

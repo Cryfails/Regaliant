@@ -271,6 +271,45 @@ pub(in crate::gpu::native_frame::images) fn validate_runs(runs: &[Backing]) -> R
     Ok(())
 }
 
+/// The part of `validate_runs` that every consumer of a snapshot needs: one map generation, and every run a valid clip of itself (no
+/// overflow). Order and overlap are not judged here.
+fn check_runs(runs: &[Backing]) -> Result<(), &'static str> {
+    for &run in runs {
+        let bytes = run_bytes(run);
+        if run.mapping() != runs[0].mapping() {
+            return Err(crate::gpu::native_frame::cpu_writes::map_changed("alias.check_runs", bytes));
+        }
+        run.clip(bytes)?;
+    }
+    Ok(())
+}
+
+/// Whether `runs` are in address order (by guest base).
+fn is_by_base(runs: &[Backing]) -> bool {
+    runs.windows(2).all(|pair| run_bytes(pair[0]).base <= run_bytes(pair[1]).base)
+}
+
+/// `runs` in address order: the slice itself when it already is (the one comparison per run a snapshot costs), else a sorted copy.
+fn by_base(runs: &[Backing]) -> std::borrow::Cow<'_, [Backing]> {
+    if is_by_base(runs) {
+        return std::borrow::Cow::Borrowed(runs);
+    }
+    let mut sorted = runs.to_vec();
+    sorted.sort_by_key(|run| run_bytes(*run).base);
+    std::borrow::Cow::Owned(sorted)
+}
+
+/// Whether any two of `ordered` (in address order) share a guest byte.
+fn runs_overlap(ordered: &[Backing]) -> bool {
+    let mut end = 0;
+    ordered.iter().any(|&run| {
+        let bytes = run_bytes(run);
+        let clash = bytes.base < end;
+        end = end.max(bytes.base.saturating_add(bytes.len));
+        clash
+    })
+}
+
 /// One plain log line for a resource reach that has a gap: where it was refused, the reach, and the first byte no backing run covers
 /// with the mapping state behind it (`mem::backing_gap_report`). The first few only: a gap is a refusal, not a frame cost.
 pub(in crate::gpu::native_frame::images) fn note_gap(site: &str, reach: ResourceRegion) {
@@ -421,16 +460,24 @@ impl AliasInvalidation for AliasPlan<'_> {
         Ok(lies_in_device(&self.device_ranges(reach)?, reach.bytes))
     }
 
+    /// The versions a write through `runs` cuts: every version that shares a physical byte with any run, whatever its lifetime, exposure,
+    /// offset or contiguity (`Backing::overlaps` is by physical interval). The runs may come in any order, and runs that share a guest
+    /// byte (views of one another in one list) are each cut by the same rule, the cut of a version that two runs meet taken once
+    /// (n20xq item 1: ordered conservatively, never refused for being views). Bytes of the reach that no run covers and that are not the
+    /// device's value are memory no mapping holds: the write faults on the PS5 and has no result to reproduce, so that gap is still the
+    /// refusal (`alias.cuts.gap`).
     fn cuts(&self, reach: ResourceRegion, runs: &[Backing], out: &mut Vec<Invalidation>) -> Result<(), &'static str> {
         let end = checked_end(reach.bytes)?;
-        validate_runs(runs)?;
+        check_runs(runs)?;
+        let ordered = by_base(runs);
+        let overlapping = runs_overlap(&ordered);
         let mut at = reach.bytes.base;
         let mut staged = Vec::new();
         // A gap between runs is no cut when it lies in the device's value: a write there is discarded, so it changes no version.
         let mut device: Option<Vec<GuestRange>> = None;
-        for &run in runs {
+        for &run in ordered.iter() {
             let Some(bytes) = intersection(reach.bytes, run_bytes(run))? else { continue; };
-            if bytes.base != at
+            if bytes.base > at
                 && !self.device_covers(&mut device, reach, GuestRange { base: at, len: bytes.base - at })?
             {
                 return Err(crate::mem::alias_unproven(
@@ -439,7 +486,7 @@ impl AliasInvalidation for AliasPlan<'_> {
                     || format!("reach {:#x}+{:#x} gap {at:#x}+{:#x}", reach.bytes.base, reach.bytes.len, bytes.base - at),
                 ));
             }
-            at = checked_end(bytes)?;
+            at = at.max(checked_end(bytes)?);
             let incoming = run.clip(bytes)?;
             (self.versions)(incoming, &mut |version| {
                 let held = version.backing.clip(version.region.bytes)?;
@@ -447,12 +494,15 @@ impl AliasInvalidation for AliasPlan<'_> {
                     && let Some(affected) = clip_write(version.region, reach, bytes)
                 {
                     let old = held.clip(bytes)?;
-                    staged.push(Invalidation { previous: version.id, affected, old, new: Some(old) });
+                    let cut = Invalidation { previous: version.id, affected, old, new: Some(old) };
+                    if !overlapping || !staged.contains(&cut) {
+                        staged.push(cut);
+                    }
                 }
                 Ok(())
             })?;
         }
-        if at != end && !self.device_covers(&mut device, reach, GuestRange { base: at, len: end - at })? {
+        if at < end && !self.device_covers(&mut device, reach, GuestRange { base: at, len: end - at })? {
             return Err(crate::mem::alias_unproven(
                 "alias.cuts.tail_gap", None,
                 || storage_kinds(runs),
@@ -4909,5 +4959,104 @@ mod n20vx_tests {
         let mut retake = NativeImages::<NoDiag>::alias_plan(&nothing, &versions);
         retake.device = Some(&moved);
         assert_eq!(retake.device_value(&arena, reach(whole)), Err("cpu_write_mapping_changed"));
+    }
+}
+
+#[cfg(test)]
+mod n20xq_tests {
+    use super::*;
+    use crate::gpu::native_frame::issue::seam::RangeMark;
+    use crate::mem::{BackingRun, DirectBacking};
+
+    fn range(base: u64, len: u64) -> GuestRange {
+        GuestRange { base, len }
+    }
+
+    fn reach(bytes: GuestRange) -> ResourceRegion {
+        ResourceRegion { resource: Resource::Host, bytes, rect: None, z: None, samples: None }
+    }
+
+    /// A Direct run of `len` bytes at `guest` over physical `physical`, of an allocation with its own lifetime and exposure.
+    fn direct(guest: u64, physical: u64, len: u64, lifetime: u64, exposure: u64) -> Backing {
+        Backing {
+            allocation: lifetime,
+            storage: Storage::Direct(BackingRun { guest, backing: DirectBacking { physical, len, lifetime, exposure }, writer_protected: true }),
+            mark: RangeMark { map: 1, touched: 0, image: 0, cp: 0, copies: 0 },
+            watch: 0,
+        }
+    }
+
+    fn version(id: u64, bytes: GuestRange, backing: Backing) -> ResourceVersion {
+        ResourceVersion {
+            id: VersionId(id), region: reach(bytes), backing, content: Content::Plain,
+            producer: super::super::version::Producer::Host { event: id }, origin: None,
+        }
+    }
+
+    /// n20xq item 1, across the alias plan: a write through one view cuts the version held through another view of the same physical
+    /// bytes, whatever the views' lifetime and exposure, in pieces of any order and with runs that share a guest byte; and the cut of one
+    /// version two runs both meet is staged once. Must change nothing: a version over other physical bytes is not cut, and bytes no
+    /// run covers (and the device does not hold) still refuse.
+    #[test]
+    fn n20xq_a_write_through_one_view_cuts_the_version_held_through_another() {
+        // The game's view and a second mapping of the same physical bytes under another lifetime and exposure, in two pieces.
+        let held_view = direct(0x1_0000, 0x4000, 0x200, 1, 0);
+        let held = version(1, range(0x1_0000, 0x100), held_view.clip(range(0x1_0000, 0x100)).unwrap());
+        let other = version(2, range(0x1_0100, 0x100), held_view.clip(range(0x1_0100, 0x100)).unwrap());
+        let elsewhere = version(3, range(0x9_0000, 0x100), direct(0x9_0000, 0x8000, 0x100, 1, 0));
+        let versions = |run: Backing, visit: &mut VisitVersion<'_>| {
+            for stored in [&held, &other, &elsewhere] {
+                if run.overlaps(stored.backing)? { visit(stored)?; }
+            }
+            Ok(())
+        };
+        let nothing = |_: &dyn Arena, _: ResourceRegion| -> Result<Vec<Backing>, &'static str> { Ok(Vec::new()) };
+        let plan = NativeImages::<NoDiag>::alias_plan(&nothing, &versions);
+        let (piece_lo, piece_hi) = (direct(0x5_0000, 0x4000, 0x100, 2, 5), direct(0x5_0100, 0x4100, 0x100, 2, 5));
+        let write = reach(range(0x5_0000, 0x200));
+
+        // In address order, two pieces: both versions held through the other view are cut, each once, and the one over other bytes is not.
+        let mut cuts = Vec::new();
+        plan.cuts(write, &[piece_lo, piece_hi], &mut cuts).unwrap();
+        assert_eq!(cuts.iter().map(|cut| cut.previous).collect::<Vec<_>>(), [VersionId(1), VersionId(2)]);
+        assert_eq!(cuts[0].affected.bytes, range(0x1_0000, 0x100));
+        assert_eq!(cuts[1].affected.bytes, range(0x1_0100, 0x100));
+
+        // The same pieces out of order give the same cuts (the order is the plan's to fix, not a refusal).
+        let mut reversed = Vec::new();
+        plan.cuts(write, &[piece_hi, piece_lo], &mut reversed).unwrap();
+        assert_eq!(reversed, cuts);
+
+        // Two runs of one list over the same guest bytes, one under another lifetime (views of one another): each cuts what it meets, and a
+        // version both meet is cut once.
+        let twin = direct(0x5_0000, 0x4000, 0x100, 3, 7);
+        let mut doubled = Vec::new();
+        plan.cuts(reach(range(0x5_0000, 0x100)), &[piece_lo, twin], &mut doubled).unwrap();
+        assert_eq!(doubled.len(), 1);
+        assert_eq!(doubled[0].previous, VersionId(1));
+
+        // Must change nothing: a write over physical bytes no version holds cuts nothing ...
+        let mut none = Vec::new();
+        plan.cuts(reach(range(0x7_0000, 0x100)), &[direct(0x7_0000, 0x6000, 0x100, 4, 0)], &mut none).unwrap();
+        assert!(none.is_empty());
+        // ... and a reach with a byte no run covers is still the refusal.
+        let mut refused = Vec::new();
+        assert_eq!(plan.cuts(write, &[piece_lo], &mut refused), Err("resource_alias_unproven"));
+        assert!(refused.is_empty(), "a refused cut leaves the plan as it was");
+        // A run of another map generation is a retake, as before.
+        let moved = Backing { mark: RangeMark { map: 2, ..piece_hi.mark }, ..piece_hi };
+        assert_eq!(plan.cuts(write, &[piece_lo, moved], &mut refused), Err("cpu_write_mapping_changed"));
+    }
+
+    #[test]
+    fn n20xq_runs_are_put_in_address_order_and_overlap_is_found_in_that_order() {
+        let (a, b, c) = (direct(0x1000, 0x10, 0x100, 1, 0), direct(0x1100, 0x110, 0x100, 1, 0), direct(0x1180, 0x300, 0x100, 2, 0));
+        assert!(is_by_base(&[a, b, c]) && is_by_base(&[]) && is_by_base(&[a]));
+        assert!(!is_by_base(&[b, a]));
+        assert_eq!(by_base(&[c, a, b]).to_vec(), [a, b, c]);
+        assert!(matches!(by_base(&[a, b]), std::borrow::Cow::Borrowed(_)), "a sorted list is not copied");
+        assert!(!runs_overlap(&[a, b]));
+        assert!(runs_overlap(&[a, b, c]), "c starts inside b");
+        assert!(!runs_overlap(&[]));
     }
 }

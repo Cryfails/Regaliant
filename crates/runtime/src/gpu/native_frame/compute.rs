@@ -7850,6 +7850,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // The first read of memory a skipped command may have written (named after the loop, so that the refusals
         // the resources have of their own keep their names).
         let mut unrun_read: Option<(&'static str, u64, Option<u32>, Option<super::issue::seam::Span>)> = None;
+        // What the census is told of the refusal that `unrun_read` becomes (a live call only): the image, the commands that may have written it
+        // and its memory range (`take_image`, `note_roots_of_read`).
+        let mut read_roots: ImageRootsNote = None;
         // A store through a descriptor a shader of the frame wrote: where it writes is on the device only.
         let mut device_ranged = false;
         // `--run-all`: every such read, with the commands it comes from (the dispatch runs and is tainted by each).
@@ -8568,7 +8571,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             if !super::images::is_null_stand_in(t.base) {
                                 overwrite::arm_with(&mut *cx.images, store_res, analysed.stores.get(i), &wk, relative, &ovw, i, Some(&mut *trace));
                             }
-                            views.push((relative, take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &wk, true, false, None, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?));
+                            views.push((relative, take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &wk, true, false, None, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut read_roots, &mut taints, watch)?));
                         }
                         // The immutable mip plan proves that a store cannot
                         // select an unused slot. Keep its descriptor valid
@@ -8576,7 +8579,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         let fallback = if let Some(&(_, surface)) = views.first() {
                             surface
                         } else {
-                            take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, true, false, None, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?
+                            take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, true, false, None, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut read_roots, &mut taints, watch)?
                         };
                         let mut surfaces = vec![fallback; (t.last_level - t.base_level + 1) as usize];
                         for (relative, surface) in views {
@@ -8624,7 +8627,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                         // The contents are an input only when the code reads texels (`reads_texels_of`): a size query reads none.
                         let reads_contents = dispatch_seal::reads_texels_of(res, &analysed.image_uses.get(i).copied().unwrap_or_default());
-                        let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, res.written, reads_contents, volume_cell.filter(|(index, _)| *index == i).map(|(_, cell)| cell), uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?;
+                        let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, res.written, reads_contents, volume_cell.filter(|(index, _)| *index == i).map(|(_, cell)| cell), uses, run_all, &mut grown, &bound, &mut unrun_read, &mut read_roots, &mut taints, watch)?;
                         if pin_image_inputs && reads_contents && !surface.is_null() && !super::images::is_null_stand_in(t.base) {
                             let (lo, hi) = if res.written {
                                 let level = super::images::view_base_level(&t);
@@ -9145,6 +9148,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 return Err(Why { detail: Some(unknown_count), ..Why::new(refusal::UNRUN_WRITER_READ) });
             }
             if let Some((name, addr, level, span)) = unrun_read {
+                note_roots_of_read(cx.unrun.is_live(), at, name, addr, read_roots.take());
                 return Err(Why { detail: level, span, ..Why::at(name, addr) });
             }
         }
@@ -10609,6 +10613,149 @@ fn probe_backing(arena: &dyn Arena, images: &dyn ImageStore, bytes: GuestRange) 
     }
 }
 
+/// Why the entries of an image table cannot name the set of images a store may reach (n20xq item 3). Reasons, not refusals: the store stays
+/// `store_unknown` (unbounded) with this as its line's detail, and the PC way each has is named.
+/// The table pointer is produced on the device (a chain the CPU cannot run without the shader): no CPU read of the entries exists.
+const TABLE_DEVICE_POINTER: &str = "table_pointer_on_device";
+/// The table has more entries than a table the translator makes (`IMAGE_TABLE_MAX`): the proof of the extent is the engine's own limit.
+const TABLE_TOO_LARGE: &str = "table_entries_over_image_table_max";
+/// The table has no entry: nothing it names can be the store's target, and a store the game made through one is its own fault.
+const TABLE_EMPTY: &str = "table_has_no_entries";
+/// An entry that names a resource (its format is not unbound) at base 0: no memory address, so no reach the CPU can name.
+const TABLE_ENTRY_BASE_ZERO: &str = "table_entry_base_zero";
+
+/// The T# words of every entry of the image table the dispatch stores through (n20xq item 3): the table's extent by `saved_table_source`
+/// (the proof the saved-image readers use), read as the entries are, one word at a time (`Guest::word` proves each dword and its version).
+/// Err is why the set cannot be named. Cost: at most `IMAGE_TABLE_MAX` entries of 8 reads, once for each skipped table-store command.
+fn table_store_entries<'a>(
+    guest: &Guest<'_>, plan: &'a Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
+    user: &[u32], code_base: u64, backing_known: bool,
+) -> Result<Vec<[u32; 8]>, &'static str> {
+    let source = saved_table_source(guest, plan, index, bindings, user, code_base, backing_known).map_err(|why| why.verdict)?;
+    let base = source.saved_base().ok_or(TABLE_DEVICE_POINTER)?;
+    if source.entries == 0 {
+        return Err(TABLE_EMPTY);
+    }
+    if source.entries > u64::from(tr::IMAGE_TABLE_MAX) {
+        return Err(TABLE_TOO_LARGE);
+    }
+    let mut entries = Vec::with_capacity(source.entries as usize);
+    for k in 0..source.entries {
+        let mut words = [0u32; 8];
+        for (i, word) in words.iter_mut().enumerate() {
+            *word = guest.word(base + 32 * k + 4 * i as u64).map_err(|why| why.verdict)?;
+        }
+        entries.push(words);
+    }
+    Ok(entries)
+}
+
+/// The memory a store through an image table may reach: the span of every entry (`span_of`), sorted and joined (`resolve::merged_spans`).
+/// An unbound entry (`is_unbound`: no format, or an id no table defines) is a resource the console drops the store for, so it names nothing;
+/// an empty span names nothing; a bound entry at base 0 cannot be named, and a span `span_of` cannot give is its own reason. Pure.
+fn table_spans(
+    entries: &[[u32; 8]], mut span_of: impl FnMut(&[u32; 8]) -> Result<GuestRange, &'static str>,
+) -> Result<Vec<GuestRange>, &'static str> {
+    let mut spans = Vec::new();
+    for w in entries {
+        if super::images::is_unbound(w) {
+            continue;
+        }
+        if Tsharp::decode(w).base == 0 {
+            return Err(TABLE_ENTRY_BASE_ZERO);
+        }
+        let span = span_of(w)?;
+        if span.len != 0 {
+            spans.push(span);
+        }
+    }
+    Ok(super::resolve::merged_spans(&spans))
+}
+
+/// The destinations of a skipped store through an image table (n20xq item 3): one for each image-memory span its entries name, so the
+/// history blocks that set and not every read. A span the engine cannot bound, or an entry it cannot name, leaves the store unbounded and
+/// the line says why. A retake after map work is the one the other skipped stores take. An empty set is a table whose every entry is
+/// dropped: no blocker. Refusal path only.
+fn skipped_table_reaches(
+    cx: &mut Ctx<'_>, at: &At, program: u64, output: usize, entries: &[[u32; 8]], why: &str,
+) -> Vec<super::resource::Destination> {
+    use super::resource::Destination::Unbounded;
+    let decided = retake_after_map_work(cx, "skipped_table", |cx| {
+        let resolver = super::resolve::ComputeDestinations {
+            arena: cx.io.arena, images: &*cx.images, verify_input: None, completed: None,
+        };
+        let spans = match table_spans(entries, |w| super::images::texture_write_span(&*cx.images, w)) {
+            Ok(spans) => spans,
+            Err(name) if super::resolve::map_work_owed(name) => return Err(name),
+            Err(name) => return Ok(Err(name)),
+        };
+        match resolver.reach_spans(&spans) {
+            Err(name) if super::resolve::map_work_owed(name) => Err(name),
+            answer => Ok(answer),
+        }
+    });
+    match decided {
+        Ok(Ok(set)) if set.iter().any(|reach| matches!(reach, Unbounded)) => {
+            unbounded_blocker_line(at, program, output as u32, "table", "table_unbounded", "reach=an_image_the_table_names_has_no_bounded_backing", why);
+            vec![Unbounded]
+        }
+        Ok(Ok(set)) => set,
+        Ok(Err(name)) | Err(name) => {
+            unbounded_blocker_line(at, program, output as u32, "table", "table_unnamed", name, why);
+            vec![Unbounded]
+        }
+    }
+}
+
+/// The parts a store bounded to several parts reaches (n20xq item 2), when the first answer was `Unbounded` only because its snapshot had
+/// holes the images' own records call the device's value: `classify` or `buffer_or_allocation` named `resource_missing_backing`, and
+/// `ComputeDestinations::reach_set` keeps each bound part. `None` is the first answer (one part, a retake that stayed, or any other
+/// reason): the caller books the unbounded line it always did. Refusal path only.
+fn bounded_parts(
+    cx: &mut Ctx<'_>, branch: &str, detail: &str, maybe_reach: Option<(GuestRange, bool)>,
+) -> Option<Vec<super::resource::Destination>> {
+    if !matches!(branch, "classify_unbounded" | "buffer_or_allocation_unbounded") || detail != "resource_missing_backing" {
+        return None;
+    }
+    let (reach, exact) = maybe_reach?;
+    let decided = retake_after_map_work(cx, "skipped_parts", |cx| {
+        let resolver = super::resolve::ComputeDestinations {
+            arena: cx.io.arena, images: &*cx.images, verify_input: None, completed: None,
+        };
+        match resolver.reach_set(reach, exact) {
+            Err(name) if super::resolve::map_work_owed(name) => Err(name),
+            answer => Ok(answer),
+        }
+    });
+    match decided {
+        Ok(Ok(set)) if set.len() > 1 && set.iter().all(|part| !matches!(part, super::resource::Destination::Unbounded)) => Some(set),
+        _ => None,
+    }
+}
+
+/// The history key of part `part` of the store of output `slot` (n20xq item 2): part 0 is the slot itself (the key a one-destination store
+/// has always had), and each further part its own key above the slot's 16 bits, so one command's blockers never share a `(at, output)`.
+fn part_output(slot: u32, part: usize) -> u32 {
+    slot | (part as u32) << 16
+}
+
+/// One `Blocker::Possible` for each destination of a skipped store, in the order given (the history unions the runs of every blocker of one
+/// command, and `track_destinations` counts them). The descriptor goes with a store of one destination only: it names the store's whole
+/// binding, and the parts are bounds the engine found from the map. No destination (the device drops the store) pushes nothing.
+fn store_blockers(
+    at: &At, slot: u32, descriptor: Option<super::resource::Descriptor>, reaches: Vec<super::resource::Destination>, why: &'static str,
+    out: &mut Vec<super::resource::Blocker>,
+) {
+    let several = reaches.len() > 1;
+    let mut descriptor = descriptor;
+    for (part, reach) in reaches.into_iter().enumerate() {
+        out.push(super::resource::Blocker::Possible(super::resource::UnresolvedDestination {
+            at: *at, output: part_output(slot, part), descriptor: if several { None } else { descriptor.take() },
+            reach, inputs: Arc::from([]), why,
+        }));
+    }
+}
+
 /// What a skipped store with no base at all (`store_unknown`) can reach, by the cause that left it without one (n20rq item 5), as the detail
 /// of its `unbounded_blocker` line. The conservative PC answer is the one the history already gets: an unbounded blocker, which holds every
 /// GPU read until the store is bounded, because the address (or the table) the shader stores through is produced on the device or by
@@ -11162,6 +11309,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             Unknown(&'static str),
             /// A store whose base is known and whose extent no proof gives (a pointer, an unchecked V#): fixlive5b bounds its reach by the game's own mapping.
             UnknownAt(&'static str, u64),
+            /// A store through an image table whose entries were read (`table_store_entries`): the T# words of every entry. The store may reach
+            /// the memory of any of the images they name (n20xq item 3).
+            Table(Vec<[u32; 8]>),
         }
         // Capture the map before reading any descriptor word. No second read of a
         // descriptor after another queue (or this command's first note) may change it.
@@ -11187,6 +11337,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         };
         let mut stores = Vec::new();
         let mut blocked_store = None;
+        // The stores through an image table whose entries could not be named, and the reason (the detail of their `unbounded_blocker` line).
+        let mut table_unnamed: Vec<(usize, &'static str)> = Vec::new();
         {
             let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: () };
             let bindings = super::ranges::RecordedBindings::new(plan);
@@ -11260,7 +11412,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     }
                     ResKind::Global => unreachable!("global stores use the resolved pointer range"),
                     ResKind::Image => Store::Image(w, res.dwords.len() == w.len()),
-                    ResKind::ImageTable => Store::Unknown("dispatch_store_image_table"),
+                    ResKind::ImageTable => {
+                        // The store may reach any image the table names: read its entries as a dispatch that was not recorded reads them. A table
+                        // whose entries cannot be read keeps the one name it always had, and says why in the line (`table_unnamed`).
+                        // Only a pointer table borrows a byte extent from a separate V# (`stagedecode/saved_images.rs`): its provenance words must be known.
+                        let backing_known = res.dwords.len() != 2 || plan.resources.iter()
+                            .filter(|r| matches!(r.kind, ResKind::Buffer | ResKind::ImageTable) && r.dwords.len() == 4)
+                            .all(|r| r.dwords.iter().all(|p| descriptor_user_proved(p, user_proof)));
+                        match table_store_entries(&guest, plan, slot, &bindings, &user, addr, backing_known) {
+                            Ok(entries) => Store::Table(entries),
+                            Err(why) => {
+                                table_unnamed.push((slot, why));
+                                Store::Unknown("dispatch_store_image_table")
+                            }
+                        }
+                    }
                     ResKind::Sampler => continue,
                 };
                 let snapshot = descriptor(slot, res, &w[..res.dwords.len().min(w.len())]);
@@ -11315,13 +11481,19 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     Store::Unknown(why) => (None, *why),
                     Store::UnknownAt(why, base) => (cx.io.arena.pointer_extent(*base, true).ok()
                         .map(|len| (GuestRange { base: *base, len }, false)), *why),
+                    // The set of images the table names has its own reach below (`reach_spans`), not one range.
+                    Store::Table(_) => (None, "dispatch_store_image_table"),
                 };
                 let kind = match &s {
                     Store::Buffer(_) => "buffer",
                     Store::Image(..) => "image",
                     Store::Unknown(_) => "unknown",
                     Store::UnknownAt(..) => "unknown_at",
+                    Store::Table(_) => "table",
                 };
+                let reaches: Vec<super::resource::Destination> = if let Store::Table(entries) = &s {
+                    skipped_table_reaches(cx, at, program, output, entries, why)
+                } else {
                 // A store with a descriptor snapshot is decided by `classify`, and one with no base at all is unknown whatever the mark did:
                 // only a store with no snapshot asks whether its own source words are unchanged (`source_stable`).
                 let stable = if descriptor.is_some() || kind == "unknown" {
@@ -11365,33 +11537,41 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     );
                     settle_reach(decided, &mut moved)
                 });
-                let reach = match unsettle_reach(decided, moved) {
-                    Ok(reach) => Some(reach),
+                match unsettle_reach(decided, moved) {
+                    Ok(reach) => vec![reach],
                     // A store wholly into bytes of a partially resident texture that hold no memory: the device drops it (the same rule as
                     // `store_runs` for a dispatch that runs), so it reaches nothing and the history is given no blocker for it.
                     Err((_, detail)) if detail == super::resolve::DEVICE_VALUE_STORE => {
                         device_value_store_line(at, program, output as u32, kind);
-                        None
+                        Vec::new()
                     }
                     Err((branch, detail)) => {
-                        let moved_fields;
-                        let detail = if branch == "unchanged_false_no_descriptor" {
-                            moved_fields = unchanged_detail(mark, cx.io.arena.range_mark(), stable);
-                            moved_fields.as_str()
-                        } else if branch == "store_unknown" {
-                            store_unknown_reach(why)
+                        // A store bounded to several parts (a partially resident texture's aperture with the device's value between them)
+                        // blocks exactly those parts, not every read (n20xq item 2).
+                        if let Some(parts) = bounded_parts(cx, branch, detail, maybe_reach) {
+                            parts
                         } else {
-                            detail
-                        };
-                        unbounded_blocker_line(at, program, output as u32, kind, branch, detail, why);
-                        Some(super::resource::Destination::Unbounded)
+                            let moved_fields;
+                            // An image table whose entries could not be read says why (its descriptor snapshot has no extent of its own).
+                            let detail = if let Some(&(_, reason)) = table_unnamed.iter().find(|(slot, _)| *slot == output) {
+                                reason
+                            } else if branch == "unchanged_false_no_descriptor" {
+                                moved_fields = unchanged_detail(mark, cx.io.arena.range_mark(), stable);
+                                moved_fields.as_str()
+                            } else if branch == "store_unknown" {
+                                store_unknown_reach(why)
+                            } else {
+                                detail
+                            };
+                            unbounded_blocker_line(at, program, output as u32, kind, branch, detail, why);
+                            vec![super::resource::Destination::Unbounded]
+                        }
                     }
-                };
-                if let Some(reach) = reach {
-                    blockers.push(super::resource::Blocker::Possible(super::resource::UnresolvedDestination {
-                        at: *at, output: output as u32, descriptor, reach, inputs: Arc::from([]), why,
-                    }));
                 }
+                };
+                // The snapshot of a table's pointer words names no one image: its set is the reach (`skipped_table_reaches`).
+                let descriptor = if kind == "table" { None } else { descriptor };
+                store_blockers(at, output as u32, descriptor, reaches, why, blockers);
             }
             match s {
                 Store::Buffer(r) => cx.unrun.note(r),
@@ -11410,6 +11590,28 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         Ok(r) => cx.unrun.note_image(r),
                         Err(why) => {
                             unknown.get_or_insert(why);
+                        }
+                    }
+                }
+                // The images an image table names (n20xq item 3): each is a store of that image, as an image store through one T# is.
+                Store::Table(entries) => {
+                    for w in &entries {
+                        if super::images::is_unbound(w) {
+                            continue;
+                        }
+                        let t = Tsharp::decode(w);
+                        if t.base == 0 {
+                            unknown.get_or_insert("dispatch_store_image_table");
+                            continue;
+                        }
+                        cx.images.refused_write_levels(t.base, super::images::view_range(&t).0, super::images::view_range(&t).1, super::images::texture_layers(w));
+                        cx.images.unrun_texture_write(w);
+                        cx.unrun.taint_image(t.base, super::issue::taint::ALL);
+                        match super::images::texture_write_span(&*cx.images, w) {
+                            Ok(r) => cx.unrun.note_image(r),
+                            Err(why) => {
+                                unknown.get_or_insert(why);
+                            }
                         }
                     }
                 }
@@ -12217,6 +12419,103 @@ impl CsGpu for VkGpu {
     }
 }
 
+/// What a dispatch's refused image read tells the census (n20xq item 4): the image's base, the commands that may have written it
+/// (`draw::image_roots`' rule, `At::cmd` keys) and the image's memory range when the T#'s footprint is known.
+type ImageRootsNote = Option<(u64, Vec<u64>, Option<GuestRange>)>;
+
+/// Hand the census the roots of the refusal a live dispatch returns, as `draw::check_unrun_reads` does for a draw (`roots_wanted` says
+/// when). The note is used once by the booking of this refusal on this thread (`live::note_image_roots`). One thread-local store, on the
+/// refusal path.
+fn note_roots_of_read(live: bool, at: &At, name: &str, addr: u64, note: ImageRootsNote) {
+    if let Some((base, roots, bytes)) = roots_wanted(live, name, addr, note) {
+        super::live::note_image_roots(*at, base, &roots, bytes);
+    }
+}
+
+/// The note the census gets for a refusal named `name` at `addr`: only for an image read refusal (`read_before_write`,
+/// `image_contents_unproven`), only for the image the refusal names, and only on a live call (a replay's report is its own). Pure.
+fn roots_wanted(live: bool, name: &str, addr: u64, note: ImageRootsNote) -> ImageRootsNote {
+    if !live || !matches!(name, hole::READ_BEFORE_WRITE | hole::IMAGE_CONTENTS_UNPROVEN) {
+        return None;
+    }
+    note.filter(|(base, _, _)| *base == addr)
+}
+
+#[cfg(test)]
+#[test]
+fn n20xq_a_live_dispatchs_refused_image_read_hands_the_census_its_roots_and_nothing_else_does() {
+    let range = GuestRange { base: 0x4000, len: 0x100 };
+    let note = || Some((0x4000, vec![7, 9], Some(range)));
+    // A live read refusal of the image the note is for: the note.
+    for name in [hole::READ_BEFORE_WRITE, hole::IMAGE_CONTENTS_UNPROVEN] {
+        assert_eq!(roots_wanted(true, name, 0x4000, note()), note(), "{name}");
+    }
+    // Must change nothing: a replay, another refusal name, another image, and no note give nothing.
+    assert_eq!(roots_wanted(false, hole::READ_BEFORE_WRITE, 0x4000, note()), None);
+    assert_eq!(roots_wanted(true, refusal::UNRUN_WRITER_READ, 0x4000, note()), None);
+    assert_eq!(roots_wanted(true, hole::READ_BEFORE_WRITE, 0x5000, note()), None);
+    assert_eq!(roots_wanted(true, hole::READ_BEFORE_WRITE, 0x4000, None), None);
+}
+
+/// n20xq item 3: the images an image table names, as memory spans. Unbound and empty entries name nothing, the rest are sorted and joined,
+/// a bound entry at base 0 and a span the translator cannot give are their own reasons. Must change nothing: a table of one entry is that
+/// entry's span.
+#[cfg(test)]
+#[test]
+fn n20xq_a_table_names_the_spans_of_its_bound_entries_and_only_those() {
+    // FORMAT 10 is defined; FORMAT 0 is unbound. The base is the T#'s own decode of word 0 (256-byte units).
+    let entry = |base256: u32, format: u32| [base256, format << 20, 0, 0, 0, 0, 0, 0];
+    let base_of = |w: &[u32; 8]| Tsharp::decode(w).base;
+    let span = |w: &[u32; 8]| Ok(GuestRange { base: base_of(w), len: 0x100 });
+    let (a, b, c) = (entry(0x100, 10), entry(0x101, 10), entry(0x200, 10));
+    let (ba, bc) = (base_of(&a), base_of(&c));
+    // Sorted and joined where they touch (a and b are adjacent 0x100-byte spans), duplicates once, a gap kept.
+    assert_eq!(table_spans(&[c, a, b, a], span), Ok(vec![GuestRange { base: ba, len: 0x200 }, GuestRange { base: bc, len: 0x100 }]));
+    // One entry is its own span.
+    assert_eq!(table_spans(&[a], span), Ok(vec![GuestRange { base: ba, len: 0x100 }]));
+    // An unbound entry (no format) names nothing, even at base 0: the console drops the store.
+    assert_eq!(table_spans(&[entry(0, 0), a, entry(0x300, 0)], span), Ok(vec![GuestRange { base: ba, len: 0x100 }]));
+    assert_eq!(table_spans(&[[0; 8]], span), Ok(Vec::new()));
+    // An entry with a format and no base cannot be named.
+    assert_eq!(table_spans(&[a, entry(0, 10)], span), Err(TABLE_ENTRY_BASE_ZERO));
+    // An empty span names nothing; a span the translator cannot give is its own reason.
+    assert_eq!(table_spans(&[a], |_| Ok(GuestRange { base: ba, len: 0 })), Ok(Vec::new()));
+    assert_eq!(table_spans(&[a, b], |w| if base_of(w) == ba { Ok(GuestRange { base: ba, len: 0x100 }) } else { Err(refusal::IMAGE_TYPE_UNKNOWN) }), Err(refusal::IMAGE_TYPE_UNKNOWN));
+    assert_eq!(table_spans(&[], span), Ok(Vec::new()));
+}
+
+/// n20xq item 2: one blocker for each destination of a store, each with its own key, so the history blocks exactly those parts. Must change
+/// nothing: a store of one destination keeps its slot as the key, and a store the device drops books nothing.
+#[cfg(test)]
+#[test]
+fn n20xq_a_store_of_several_destinations_is_several_blockers_with_their_own_keys() {
+    use super::resource::{Blocker, Destination};
+    let at = At { queue: 48, submit: 1, packet: 0x1000, seq: 17 };
+    let part = |base: u64| Destination::Allocation { bounds: GuestRange { base, len: 0x40 }, runs: Arc::from([]), aliases: Arc::from([]) };
+    // Part 0 is the slot's own key, every other part another, and no part of one slot is the key of another slot or of a code blocker.
+    assert_eq!(part_output(3, 0), 3);
+    let keys: std::collections::BTreeSet<u32> = (0..4).flat_map(|slot| (0..MAX_STORE_PARTS_TEST).map(move |p| part_output(slot, p))).collect();
+    assert_eq!(keys.len(), 4 * MAX_STORE_PARTS_TEST);
+    assert!(!keys.contains(&u32::MAX));
+    let keys_of = |reaches: Vec<Destination>| {
+        let mut out = Vec::new();
+        store_blockers(&at, 2, None, reaches, "why", &mut out);
+        out.iter().map(|blocker| match blocker {
+            Blocker::Possible(store) => (store.output, store.at, store.descriptor.is_some(), store.why),
+            _ => panic!("a store books a possible destination"),
+        }).collect::<Vec<_>>()
+    };
+    assert_eq!(keys_of(vec![part(0x1000)]), [(2, at, false, "why")]);
+    assert_eq!(keys_of(vec![part(0x1000), part(0x2000), part(0x3000)]), [
+        (2, at, false, "why"), (2 | 1 << 16, at, false, "why"), (2 | 2 << 16, at, false, "why"),
+    ]);
+    assert!(keys_of(Vec::new()).is_empty());
+}
+
+/// More parts than this make `part_output` keys a test checks as distinct; the engine's own cap is `resolve::MAX_REACH_PARTS`.
+#[cfg(test)]
+const MAX_STORE_PARTS_TEST: usize = super::resolve::MAX_REACH_PARTS + 1;
+
 /// The surface a dispatch binds for the T# `w` (the words of its descriptor or table entry), with the checks every bound
 /// image meets: the image store makes it (refusing by its own names), a handle an earlier binding of this dispatch holds
 /// on its base is not stale (`grown`), what a skipped command may have written over its memory is named (`unrun_read`,
@@ -12225,7 +12524,8 @@ impl CsGpu for VkGpu {
 #[allow(clippy::too_many_arguments)]
 fn take_image(
     images: &mut dyn super::issue::seam::ImageStore, io: &mut super::issue::seam::Io<'_>, unrun: &super::issue::seam::UnrunBook<'_>, index: usize, w: &[u32; 8], written: bool, read: bool, replace_volume: Option<overwrite::VolumeCell>, uses: super::issue::seam::ImageUses, run_all: bool, grown: &mut u64,
-    bound: &[Bound], unrun_read: &mut Option<(&'static str, u64, Option<u32>, Option<super::issue::seam::Span>)>, taints: &mut Vec<(&'static str, u64, Vec<u64>)>, watch: impl Watch,
+    bound: &[Bound], unrun_read: &mut Option<(&'static str, u64, Option<u32>, Option<super::issue::seam::Span>)>, roots_note: &mut ImageRootsNote,
+    taints: &mut Vec<(&'static str, u64, Vec<u64>)>, watch: impl Watch,
 ) -> Result<Surface, Why> {
     let t = Tsharp::decode(w);
     let surface = super::images::texture_used_watched(images, io, w, written, uses, watch)
@@ -12264,6 +12564,9 @@ fn take_image(
     let (first_layer, layer_count) = super::images::texture_layers(w);
     let view = super::issue::seam::Span { base: t.base, lo, hi, first: first_layer, count: layer_count };
     if !replace_volume.is_some_and(|proof| proof.matches(surface)) && bytes.is_some_and(|r| unrun.covers_memory(r)) {
+        if unrun_read.is_none() && unrun.is_live() {
+            *roots_note = Some((t.base, roots(t.base, bytes), bytes));
+        }
         unrun_read.get_or_insert((hole::READ_BEFORE_WRITE, t.base, None, Some(view)));
         if run_all {
             taints.push((hole::READ_BEFORE_WRITE, t.base, roots(t.base, bytes)));
@@ -12275,6 +12578,12 @@ fn take_image(
     // A read of anything else is refused by name with the first level.
     if read && unrun.is_replay() {
         if let Some((name, level)) = images.unproven_contents(t.base, lo, hi, super::images::texture_layers(w)) {
+            // Contents unproven because a writer of them was refused or skipped link the reader to that writer; the save's own gaps have none.
+            if unrun_read.is_none() && unrun.is_live()
+                && images.unproven_contents_why(t.base, lo, hi, super::images::texture_layers(w)).is_some_and(|(_, _, refused)| refused)
+            {
+                *roots_note = Some((t.base, roots(t.base, bytes), bytes));
+            }
             unrun_read.get_or_insert((name, t.base, Some(level), Some(view)));
         }
         if run_all {

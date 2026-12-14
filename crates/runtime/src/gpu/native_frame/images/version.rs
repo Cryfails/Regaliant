@@ -375,6 +375,11 @@ pub(crate) fn split_by_device(bytes: GuestRange, device: &[GuestRange]) -> Resul
 /// A blocker cannot publish. Skipped is a known failed operation with known
 /// reach. Possible covers bounded or unbounded uncertainty until I resolves
 /// the descriptor. Preserve the original cause when splitting either kind.
+///
+/// A command whose store can reach several separate parts (the bound parts of a partially resident texture's aperture, or the images an
+/// image table names) has one `Possible` for each part, with its own `(at, output)` key (`compute::part_output`): the history blocks the
+/// union of their pieces and the command's blockers are counted together (`destination_runs`, `track_destinations`), so a read of any
+/// other byte is not blocked by the command (n20xq items 2 and 3).
 #[derive(Clone, Debug)]
 pub(crate) enum Blocker {
     Skipped {

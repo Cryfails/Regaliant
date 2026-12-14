@@ -3413,10 +3413,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let unbound = is_unbound_base(t.base);
             let dcc_meta_touched = no_data_fill && self.dcc_meta_touched(&s);
             let pending_clear = self.texture_dcc_bind_clear(&s, no_data_fill && !unbound, dcc_storage_reads)?;
-            let dcc_clear = if unbound { Some(vk::ClearColorValue { float32: [0.0; 4] }) } else { pending_clear.map(|clear| clear.value) };
+            let deferred_clear = self.initialization_at.is_some() && pending_clear.is_some() && twin.is_none();
+            let dcc_clear = if unbound {
+                Some(vk::ClearColorValue { float32: [0.0; 4] })
+            } else if deferred_clear {
+                None
+            } else {
+                pending_clear.map(|clear| clear.value)
+            };
             // Metadata a whole proven fill says is uncompressed: the data bytes are plain texels, no start hole (covdesc2t3 R24, `texture_dcc_plain`).
-            let dcc_plain = no_data_fill && dcc_clear.is_none() && self.texture_dcc_plain(&s);
-            let dcc_saved = no_data_fill && dcc_clear.is_none() && !dcc_meta_touched && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, view_levels).is_some();
+            let dcc_plain = no_data_fill && !deferred_clear && dcc_clear.is_none() && self.texture_dcc_plain(&s);
+            let dcc_saved = no_data_fill && !deferred_clear && dcc_clear.is_none() && !dcc_meta_touched && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, view_levels).is_some();
             let plan = Plan {
                 base: t.base,
                 format: twin.unwrap_or(s.format),
@@ -3433,6 +3440,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 slice_extent: slice_extent(&s.layout, &s.desc),
                 start_hole: if overwrite_volume {
                     Some(hole::IMAGE_CONTENTS_UNPROVEN)
+                } else if deferred_clear {
+                    Some(name::TEXTURE_DCC)
                 } else {
                     (s.dcc && !dcc_saved && !dcc_plain && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC)
                 },
@@ -3452,7 +3461,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.active.store_only_maker = false;
             made?;
             if let Some(clear) = pending_clear {
-                self.consume_texture_dcc_clear(&s, clear);
+                if deferred_clear {
+                    self.clear_texture_dcc(io, t.base, clear, &s)?;
+                } else {
+                    self.consume_texture_dcc_clear(&s, clear);
+                }
             }
             if D::WHAT_IF && dcc_clear.is_some() {
                 let e = &self.active.surfaces[&t.base];
@@ -3619,6 +3632,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let extent = vk::Extent3D { width: s.t.width, height: s.t.height, depth: 1 };
         Ok(Surface { base: s.t.base, image, view, format, extent, aspect: vk::ImageAspectFlags::STENCIL, image_aspect })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fix2_lighting_mips_use_exact_recorded_metadata_extent() {
+    // The four-level RGBA16F target of the first partial lighting launch.
+    let words = [0x10e91200, 0xc4700000, 0x010dc1df, 0x91b30fac, 0, 0x00700030, 0x307b0000, 0x0010ea73];
+    let spec = texture_spec(&words).unwrap();
+    let request = texture_clear_request(&spec).unwrap();
+    assert_eq!(spec.levels, 4);
+    assert_eq!(request.metadata_bytes, GuestRange { base: 0x10ea733000, len: 0x1d000 });
+    let mut images = NativeImages::new();
+    ImageStore::meta_filled(&mut images, request.metadata_bytes, 0);
+    assert!(images.texture_dcc_bind_clear(&spec, true, Some(false)).unwrap().is_some());
+    let mut images = NativeImages::new();
+    let short = GuestRange { len: request.metadata_bytes.len - 4, ..request.metadata_bytes };
+    ImageStore::meta_filled(&mut images, short, 0);
+    assert!(images.texture_dcc_bind_clear(&spec, true, Some(false)).unwrap().is_none());
 }
 
 #[cfg(test)]

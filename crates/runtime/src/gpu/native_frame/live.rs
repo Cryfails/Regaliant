@@ -5233,6 +5233,23 @@ pub struct LockedImages {
 }
 
 impl LockedImages {
+    fn publish_initializations(
+        &self, io: &mut Io<'_>, writes: Vec<Vec<super::resource::RecordedWrite>>, sources: Vec<vk::Image>,
+    ) -> Result<(), &'static str> {
+        let result = writes.into_iter().try_for_each(|mut writes| {
+            io.rec.publish_resource_writes(&mut writes, None, &mut Vec::new()).map(|_| ())
+        });
+        if !sources.is_empty() {
+            let mut g = self.shared.lock_images();
+            if let StoredImages::Native(images) = &mut g.0 {
+                for source in sources {
+                    images.retire_resource_image(source);
+                }
+            }
+        }
+        result
+    }
+
     fn bind_live_texture(
         &mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: Option<ImageUses>,
     ) -> Result<Surface, &'static str> {
@@ -5297,18 +5314,31 @@ impl LockedImages {
             io.rec.finish_texture_lifetime(result.is_ok())?;
             result?;
         }
-        let result = {
+        let (result, writes, sources) = {
             let mut g = self.shared.lock_images();
             self.caller(&mut *g.0);
             Self::rearm(&mut self.armed, &mut g);
             if self.shared.maps_waiting() {
                 g.0.map_work(io);
             }
-            match uses {
-                Some(uses) => g.0.texture_used(io, tsharp, write, uses),
-                None => g.0.texture(io, tsharp, write),
+            if let Some(at) = self.occurrence
+                && self.shared.arena.resource_providers.get().is_some()
+                && (tsharp[6] & super::images::DCC_ENABLE != 0 || used.compared)
+                && let StoredImages::Native(images) = &mut g.0
+            {
+                images.capture_initializations(at, |images| match uses {
+                    Some(uses) => images.texture_used(io, tsharp, write, uses),
+                    None => images.texture(io, tsharp, write),
+                })
+            } else {
+                let bound = match uses {
+                    Some(uses) => g.0.texture_used(io, tsharp, write, uses),
+                    None => g.0.texture(io, tsharp, write),
+                };
+                (bound, Vec::new(), Vec::new())
             }
         };
+        self.publish_initializations(io, writes, sources)?;
         if self.shared.dcc_probe && let Err(why) = result {
             trace_dcc_draw_bind(why, tsharp, write, uses.unwrap_or_default());
         }
@@ -5483,7 +5513,7 @@ impl ImageStore for LockedImages {
         let proof = if self.shared.arena.resource_providers.get().is_some() {
             super::draw::color_pass::attachment_replacement(regs, slot)
         } else { None };
-        let (result, writes) = {
+        let (result, writes, sources) = {
             let mut g = self.shared.lock_images();
             self.caller(&mut *g.0);
             if let Some(at) = self.occurrence && self.shared.arena.resource_providers.get().is_some()
@@ -5498,12 +5528,10 @@ impl ImageStore for LockedImages {
                     }
                 })
             } else {
-                (g.0.color_pass_target(io, regs, slot, begin), Vec::new())
+                (g.0.color_pass_target(io, regs, slot, begin), Vec::new(), Vec::new())
             }
         };
-        for mut writes in writes {
-            io.rec.publish_resource_writes(&mut writes, None, &mut Vec::new())?;
-        }
+        self.publish_initializations(io, writes, sources)?;
         let (surface, clear) = result?;
         Self::fetched(&mut self.fetched, Ok(surface)).map(|surface| (surface, clear))
     }
@@ -5573,7 +5601,7 @@ impl ImageStore for LockedImages {
     }
 
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
-        let (r, writes) = {
+        let (r, writes, sources) = {
             let mut g = self.shared.lock_images();
             self.caller(&mut *g.0);
             if let Some(at) = self.occurrence && self.shared.arena.resource_providers.get().is_some()
@@ -5581,12 +5609,10 @@ impl ImageStore for LockedImages {
             {
                 images.capture_initializations(at, |images| images.depth_target(io, regs))
             } else {
-                (g.0.depth_target(io, regs), Vec::new())
+                (g.0.depth_target(io, regs), Vec::new(), Vec::new())
             }
         };
-        for mut writes in writes {
-            io.rec.publish_resource_writes(&mut writes, None, &mut Vec::new())?;
-        }
+        self.publish_initializations(io, writes, sources)?;
         Self::fetched(&mut self.fetched, r)
     }
 
@@ -5595,7 +5621,7 @@ impl ImageStore for LockedImages {
     }
 
     fn depth_target_draw(&mut self, io: &mut Io<'_>, regs: &Regs, pattern: Option<(DepthPattern, bool)>, defer: bool) -> Result<(Surface, Option<super::images::DepthClearJob>), &'static str> {
-        let (result, writes) = {
+        let (result, writes, sources) = {
             let mut g = self.shared.lock_images();
             self.caller(&mut *g.0);
             if let Some(at) = self.occurrence && self.shared.arena.resource_providers.get().is_some()
@@ -5603,12 +5629,10 @@ impl ImageStore for LockedImages {
             {
                 images.capture_initializations(at, |images| images.depth_target_draw(io, regs, pattern, defer))
             } else {
-                (g.0.depth_target_draw(io, regs, pattern, defer), Vec::new())
+                (g.0.depth_target_draw(io, regs, pattern, defer), Vec::new(), Vec::new())
             }
         };
-        for mut writes in writes {
-            io.rec.publish_resource_writes(&mut writes, None, &mut Vec::new())?;
-        }
+        self.publish_initializations(io, writes, sources)?;
         let (surface, clear) = result?;
         Self::fetched(&mut self.fetched, Ok(surface)).map(|surface| (surface, clear))
     }

@@ -10528,36 +10528,11 @@ impl CsGpu for VkGpu {
         consumer: super::resource::Operation, groups: [u32; 3], inputs: &[super::resource::Input],
         jobs: &[Job], runs: &DeviceRuns, ring: u64,
     ) -> Result<super::resolve::validation::GuardedWork, &'static str> {
-        use super::resolve::validation::{DeferredLookup, GuardArgs, GuardedWork, LookupBuffer, record_guarded_bindings};
-        use super::resource::BindingProof;
-        if self.lookup.is_none() {
-            let shader_int64 = crate::gpu::vk::float_facts().shader & crate::gpu::spirv_code::FloatFacts::INT64 != 0;
-            let features = vk::PhysicalDeviceFeatures::default().shader_int64(shader_int64);
-            // Storage is held by every deferred operation until its batch ends.
-            self.lookup = Some(Arc::new(parking_lot::Mutex::new(unsafe { LookupBuffer::create(16384, &features)? })));
-        }
-        let storage = self.lookup.as_ref().unwrap().clone();
-        let result = {
-            let mut tables = super::bindless::table().map_err(|_| "lookup_table_unavailable")?;
-            unsafe {
-                record_guarded_bindings(&mut storage.lock(), &mut self.resolver, cb, resolver, consumer,
-                    GuardArgs::Dispatch(groups), inputs, &[], &mut tables, io.arena.queue_order()?, jobs, runs, ring)
-            }
-        };
+        use super::resolve::validation::{GuardArgs, guard_work};
+        let result = guard_work(&mut self.lookup, &mut self.resolver, io, cb, resolver, consumer,
+            GuardArgs::Dispatch(groups), inputs, &[], jobs, runs, ring);
         self.table_in = None;
-        match result {
-            Ok((proof, indirect)) => {
-                let BindingProof::Dynamic(ticket) = &proof else { return Err("lookup_wrong_consumer") };
-                io.rec.defer_lookup(DeferredLookup { storage: storage.clone(), ticket: ticket.clone(), writes: Vec::new() })?;
-                Ok(GuardedWork { storage, proof, indirect })
-            }
-            Err((why, ticket)) => {
-                if let Some(ticket) = ticket {
-                    io.rec.defer_lookup(DeferredLookup { storage, ticket, writes: Vec::new() })?;
-                }
-                Err(why)
-            }
-        }
+        result
     }
 
     fn dispatch_guarded(

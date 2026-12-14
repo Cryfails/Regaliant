@@ -234,6 +234,24 @@ fn pass2_depth_shadow_view_requires_all_four_layers() {
 }
 
 #[test]
+fn fix2_depth_growth_copies_only_current_layers() {
+    let depth = vk::ImageAspectFlags::DEPTH;
+    let from = array_layout(vk::Format::D32_SFLOAT, depth, &[], (1024, 1024, 4));
+    let to = array_layout(vk::Format::D32_SFLOAT, depth, &[], (1024, 1024, 5));
+    let source = image_window(&from, 1, 1, 0, 4);
+    let target = image_window(&to, 1, 2, 0, 4);
+    let (mut history, backing) = array_history(from, to, source, target);
+    let plan = |history: &DepthHistory| {
+        DepthArrayRestore::plan(history, source, &[backing], target, read(), false, true)
+    };
+    let restore = plan(&history).unwrap();
+    assert_eq!(restore.recorded_ranges().collect::<Vec<_>>(), [(0, 4, None)]);
+    assert_eq!(restore.inputs().iter().map(|(_, id)| id.0).collect::<Vec<_>>(), [1, 2, 3, 4]);
+    history.layers[3] = None;
+    assert_eq!(plan(&history).unwrap_err(), "read_before_write");
+}
+
+#[test]
 fn pass2_depth_gameplay_atlas_requires_current_producers() {
     let shadow = array_layout(vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH,
         &[GuestRange { base: 0x3000_0000, len: 0x400000 }], (1024, 1024, 80));

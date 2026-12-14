@@ -1002,6 +1002,7 @@ struct Staging {
 pub(super) struct NativeImages<D: ImageDiagnostics = NoDiag> {
     initialization_at: Option<compute::At>,
     initialization_writes: Vec<Vec<super::resource::RecordedWrite>>,
+    initialization_sources: Vec<vk::Image>,
     color_replacements: Vec<target_spec::ColorReplacement>,
     texture_decode: tsharp::DecodeState,
     depth_bindings: depth_layout::DepthBindings,
@@ -1299,11 +1300,11 @@ impl NativeImages {
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn capture_initializations<T>(
         &mut self, at: compute::At, bind: impl FnOnce(&mut Self) -> T,
-    ) -> (T, Vec<Vec<super::resource::RecordedWrite>>) {
+    ) -> (T, Vec<Vec<super::resource::RecordedWrite>>, Vec<vk::Image>) {
         self.initialization_at = Some(at);
         let result = bind(self);
         self.initialization_at = None;
-        (result, std::mem::take(&mut self.initialization_writes))
+        (result, std::mem::take(&mut self.initialization_writes), std::mem::take(&mut self.initialization_sources))
     }
 
     fn resource_backing(
@@ -1358,6 +1359,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     fn register_bound_surface(&mut self, surface: Surface) -> Result<Surface, &'static str> {
+        self.register_bound_surface_related(surface, None)
+    }
+
+    fn register_bound_surface_related(
+        &mut self, surface: Surface, related: Option<super::resource::ImageId>,
+    ) -> Result<Surface, &'static str> {
         use super::resource::{ImageLayout, ResourceHistory};
         if !self.retirement.live_retire || surface.is_null() {
             return Ok(surface);
@@ -1389,7 +1396,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 layers: held.layers, samples: held.samples, stride: layout.slice_size,
                 layout: Arc::new(layout), plane: GuestRange { base, len }, metadata,
             });
-            let id = self.contents.ledger.history.register_view_layout(surface.image, layout)?;
+            let id = self.contents.ledger.history.register_view_layout(surface.image, related, layout)?;
             self.contents.ledger.history.bind_view(id, plane_view)?;
         }
         Ok(surface)
@@ -1621,7 +1628,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// keys) out (a slot is handed out again only after the last frame that used it is finished, `bindless::Slots`) and frees the
     /// image in `reap` once every queue has finished its last use.
     fn bury(&mut self, e: Entry) {
-        self.retire_resource_image(e.image);
+        if !self.initialization_sources.contains(&e.image) {
+            self.retire_resource_image(e.image);
+        }
         self.withdraw_image_home(e.image);
         if !self.stand.side.is_empty() && e.format == vk::Format::R16_UNORM {
             self.retire_snapshots(e.image);

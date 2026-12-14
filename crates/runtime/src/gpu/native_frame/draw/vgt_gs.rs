@@ -44,6 +44,144 @@ pub(in crate::gpu::native_frame) const OVER_ONE_WAVE: &str = "ngg_gs_subgroup_ov
 pub(in crate::gpu::native_frame) const POLYGON_MODE: &str = "ngg_gs_polygon_mode";
 pub(in crate::gpu::native_frame) const INDIRECT_DRAW: &str = "ngg_gs_indirect_draw";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame) struct IndexPlan {
+    pub width: u64,
+    pub split_restart: bool,
+}
+
+/// Widen an unavailable 8-bit format without rebasing any vertex. Use runs
+/// when native restart can't compare the value, including on widening: the old
+/// all-ones sentinel is a valid value of the widened index type.
+pub(in crate::gpu::native_frame) fn index_plan(
+    width: u64, reset_enable: u32, reset_index: u32, index8: bool, native_restart: bool,
+) -> Result<IndexPlan, &'static str> {
+    use super::super::drawstate::{restart_mode, Restart};
+    if !matches!(width, 1 | 2 | 4) || reset_enable & !3 != 0 {
+        return Err("primitive_conversion_index_format");
+    }
+    let source_restart = restart_mode(reset_enable, reset_index, width);
+    let widen = width == 1 && !index8;
+    Ok(IndexPlan {
+        width: if widen { 2 } else { width },
+        split_restart: match source_restart {
+            Restart::Off => false,
+            Restart::Custom => true,
+            Restart::AllOnes => widen || !native_restart,
+        },
+    })
+}
+
+/// Split a decoded index stream at the source restart value. Native draws of the
+/// resulting runs disable restart, so a real all-ones vertex index survives.
+/// Keep each run's original topology and vertex base. Primitive IDs span runs
+/// and must be rebased by the caller if the shader observes them.
+pub(in crate::gpu::native_frame) fn index_runs(
+    indices: &[u32], width: u64, reset_enable: u32, reset_index: u32,
+) -> Result<impl Iterator<Item = &[u32]>, &'static str> {
+    use super::super::drawstate::{index_ones, restart_mode, Restart};
+    index_plan(width, reset_enable, reset_index, true, false)?;
+    let mask = index_ones(width);
+    if indices.iter().any(|&i| i > mask) {
+        return Err("primitive_conversion_index_out_of_range");
+    }
+    let restart = (restart_mode(reset_enable, reset_index, width) != Restart::Off)
+        .then_some(reset_index & mask);
+    Ok(indices.split(move |&i| Some(i) == restart).filter(|run| !run.is_empty()))
+}
+
+/// Triangle-strip adjacency for a single restart run, in geometry-stage input
+/// order (Vulkan Drawing Commands, Triangle Strips With Adjacency). Keep all six
+/// vertices, and carry the provoking index separately: on odd triangles the
+/// last provoking vertex is in slot 2, not slot 4 of the adjacency list.
+pub(in crate::gpu::native_frame) fn triangle_strip_adjacency(
+    run: &[u32], last: bool,
+) -> impl Iterator<Item = ([u32; 6], u32)> + '_ {
+    let count = run.len().saturating_sub(4) / 2;
+    (0..count).map(move |i| {
+        let b = 2 * i;
+        let a = if i == 0 { 1 } else { b - 2 };
+        let c = if i + 1 == count { b + 5 } else { b + 6 };
+        let corners = if i % 2 == 0 {
+            [b, a, b + 2, c, b + 4, b + 3]
+        } else {
+            [b, b + 3, b + 4, c, b + 2, a]
+        };
+        (corners.map(|p| run[p]), run[if last { b + 4 } else { b }])
+    })
+}
+
+/// Triangulate one source boundary in its winding order. The caller must have
+/// established the original split, or proved that this fan preserves coverage,
+/// interpolation and clipping for the source polygon. Quad-strip input must
+/// first be put in boundary order. Primitive identity stays with the original
+/// polygon, and the prepared stage supplies its flat inputs from `provoking`.
+pub(in crate::gpu::native_frame) fn polygon_triangles(
+    boundary: &[u32], anchor: usize, provoking: usize,
+) -> Result<impl Iterator<Item = ([u32; 3], u32)> + '_, &'static str> {
+    let n = boundary.len();
+    if n < 3 || anchor >= n || provoking >= n {
+        return Err("primitive_conversion_polygon_boundary");
+    }
+    let at = move |i| boundary[(anchor + i) % n];
+    Ok((1..n - 1).map(move |i| ([at(0), at(i), at(i + 1)], boundary[provoking])))
+}
+
+/// Expand one rectangle in the same strip order as the prepared rectangle form
+/// (shared corner first, then the two adjacent corners). Use the existing form's
+/// interpolation convention for each position or smooth varying component.
+/// Flat inputs still come from the source provoking vertex.
+pub(in crate::gpu::native_frame) fn rectangle_strip<const N: usize>(corners: [[f32; N]; 3]) -> [[f32; N]; 4] {
+    let [origin, side_a, side_b] = corners;
+    let far = std::array::from_fn(|i| (side_a[i] + side_b[i]) - origin[i]);
+    [origin, side_a, side_b, far]
+}
+
+#[cfg(test)]
+mod n13r_primitive_tests {
+    use super::*;
+
+    #[test]
+    fn n13r_index_widening_and_restart_keep_real_vertices() {
+        assert_eq!(index_plan(1, 1, 255, false, true), Ok(IndexPlan { width: 2, split_restart: true }));
+        assert_eq!(index_plan(1, 1, 255, true, true), Ok(IndexPlan { width: 1, split_restart: false }));
+        assert_eq!(index_plan(2, 1, 65535, true, false), Ok(IndexPlan { width: 2, split_restart: true }));
+        assert_eq!(index_plan(1, 3, 0x1FF, false, false), Ok(IndexPlan { width: 2, split_restart: false }));
+        let indices = [7, u32::MAX, 1, 7, 7, 3, 4, 7];
+        let runs: Vec<_> = index_runs(&indices, 4, 3, 7).unwrap().collect();
+        assert_eq!(runs, [&indices[1..3], &indices[5..7]]);
+        assert_eq!(index_runs(&[256], 1, 0, 0).err(), Some("primitive_conversion_index_out_of_range"));
+        assert_eq!(index_runs(&indices, 3, 0, 0).err(), Some("primitive_conversion_index_format"));
+    }
+
+    #[test]
+    fn n13r_adjacency_keeps_order_and_provoking_vertex_across_runs() {
+        let indices = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 99, 30, 31, 32, 33, 34, 35];
+        let assembled: Vec<_> = index_runs(&indices, 2, 1, 99).unwrap()
+            .flat_map(|run| triangle_strip_adjacency(run, true)).collect();
+        assert_eq!(assembled, [
+            ([10, 11, 12, 16, 14, 13], 14),
+            ([12, 15, 16, 18, 14, 10], 16),
+            ([14, 12, 16, 20, 18, 17], 18),
+            ([16, 19, 20, 21, 18, 14], 20),
+            ([30, 31, 32, 35, 34, 33], 34),
+        ]);
+        assert_eq!(triangle_strip_adjacency(&indices[..5], false).next(), None);
+        assert_eq!(triangle_strip_adjacency(&indices[..9], false).last(), Some(([12, 15, 16, 17, 14, 10], 12)));
+    }
+
+    #[test]
+    fn n13r_polygon_keeps_winding_and_one_provoking_vertex() {
+        let triangles: Vec<_> = polygon_triangles(&[7, 8, 11, 10, 9], 2, 4).unwrap().collect();
+        assert_eq!(triangles, [([11, 10, 9], 9), ([11, 9, 7], 9), ([11, 7, 8], 9)]);
+        let quad: Vec<_> = polygon_triangles(&[4, 5, 7, 6], 0, 3).unwrap().collect();
+        assert_eq!(quad, [([4, 5, 7], 6), ([4, 7, 6], 6)]);
+        assert_eq!(polygon_triangles(&[1, 2], 0, 0).err(), Some("primitive_conversion_polygon_boundary"));
+        assert_eq!(rectangle_strip([[2.0, 3.0], [2.0, 5.0], [8.0, 3.0]]),
+            [[2.0, 3.0], [2.0, 5.0], [8.0, 3.0], [8.0, 5.0]]);
+    }
+}
+
 /// The class of the primitive the program emits (`VGT_GS_OUT_PRIM_TYPE.OUTPRIM_TYPE`), as the mesh shader declares it
 /// (`OutputPoints`, `OutputLinesEXT`, `OutputTrianglesEXT`).
 pub(in crate::gpu::native_frame) type GsOut = rdna::translate::MeshOut;

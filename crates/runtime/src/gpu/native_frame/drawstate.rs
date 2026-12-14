@@ -583,6 +583,31 @@ pub fn depth_unit(format: vk::Format) -> Option<DepthUnit> {
     }
 }
 
+/// Constant part of depth bias for a prepared raster path. The source depth
+/// exponent is from the primitive before bias, independent of the target's
+/// storage format. The prepared path still adds the slope term, applies the
+/// signed clamp and performs the original depth test and representation.
+pub fn prepared_depth_bias_constant(
+    fmt_cntl: u32, offset: f32, primitive_depth_exponent: Option<i16>,
+) -> Result<f32, &'static str> {
+    if fmt_cntl >> 9 != 0 {
+        return Err(refusal::DEPTH_BIAS_FORMAT);
+    }
+    let mut exponent = i32::from(fmt_cntl as i8);
+    if fmt_cntl & 0x100 != 0 && offset != 0.0 {
+        let source = primitive_depth_exponent
+            .filter(|e| (-149..=127).contains(e))
+            .ok_or("depth_bias_primitive_exponent_unproven")?;
+        exponent += i32::from(source);
+    }
+    let result = f64::from(offset) * 2f64.powi(exponent);
+    let word = result as f32;
+    if !word.is_finite() || f64::from(word) != result {
+        return Err("depth_bias_unit_out_of_range");
+    }
+    Ok(word)
+}
+
 /// The unit of the depth bias the word PA_SU_POLY_OFFSET_DB_FMT_CNTL gives, against Vulkan's own for the attachment.
 ///
 /// The word (register database gfx103: POLY_OFFSET_NEG_NUM_DB_BITS bits 0..7, a signed count, and POLY_OFFSET_DB_IS_FLOAT_FMT bit 8) is the unit r of
@@ -925,6 +950,39 @@ pub fn clip_negative_one(clip: u32) -> bool {
     clip & (1 << 19) == 0
 }
 
+/// Convert the depth coordinate before ordinary 0..w clipping on a device
+/// without negative-one-to-one clip control. Keep the original depth endpoints
+/// in the viewport and evaluate other source clip distances before this map.
+pub fn clip_z_zero_to_one(z: f32, w: f32, negative_one: bool) -> f32 {
+    if negative_one { ((f64::from(z) + f64::from(w)) * 0.5) as f32 } else { z }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ViewportDepthPath {
+    Native([f32; 2]),
+    /// Use a unit host viewport. Reconstruct source window depth before all
+    /// original depth tests, bounds checks, exports and storage conversions.
+    PreparedWindowDepth([f32; 2]),
+}
+
+/// Decide the representation of source window depth. X/Y and the individual
+/// transform enables are already handled by `pastate::geometry`. A float
+/// attachment (or an attachmentless draw) can use unrestricted depth.
+pub fn viewport_depth_path(
+    window: [f32; 2], range_free: bool, unrestricted: bool, prepared_depth_exact: bool,
+) -> Result<ViewportDepthPath, &'static str> {
+    if window.iter().any(|d| !d.is_finite()) {
+        return Err(refusal::VIEWPORT_DEPTH_RANGE);
+    }
+    if window.iter().all(|d| (0.0..=1.0).contains(d)) || (range_free && unrestricted) {
+        return Ok(ViewportDepthPath::Native(window));
+    }
+    if range_free && prepared_depth_exact {
+        return Ok(ViewportDepthPath::PreparedWindowDepth(window));
+    }
+    Err(refusal::VIEWPORT_DEPTH_RANGE)
+}
+
 /// Whether the clip volume maps to Vulkan only approximately: exactly one of the two Z clip disables is set (see `clip_volume`).
 /// Only for a vertex stage without the clip planes as clip distances (`Spec::clip_planes`): with them, `clip_plane_bits` makes
 /// it exact.
@@ -1257,6 +1315,40 @@ pub(crate) fn swap_blend(swz: u32, channels: u8, factors: [vk::BlendFactor; 4]) 
     Ok(())
 }
 
+/// Select one Vulkan blend constant vector for the active blend equations.
+/// Provide the color factors first and the alpha factors second for each slot.
+/// An alpha equation always reads the fourth constant. Only the color
+/// equations that actually read constant RGB can constrain the permutation.
+pub(crate) fn shared_blend_constants(
+    constants: [u32; 4], slots: &[(u32, u8, [vk::BlendFactor; 4])],
+) -> Result<[u32; 4], &'static str> {
+    use vk::BlendFactor as F;
+    let constant_rgb = |factor| matches!(factor, F::CONSTANT_COLOR | F::ONE_MINUS_CONSTANT_COLOR);
+    let mut required = [None; 3];
+    for &(order, channels, factors) in slots {
+        // Check that the other requirements of fixed-function blending hold.
+        swap_blend(order, channels, factors.map(|factor| if constant_rgb(factor) { F::ONE } else { factor }))?;
+        if !factors[..2].iter().copied().any(constant_rgb) {
+            continue;
+        }
+        for (channel, required) in required.iter_mut().enumerate().take(usize::from(channels)) {
+            let source = rdna::translate::mrt_swz_source(order, channel);
+            let value = *constants.get(source).ok_or(refusal::BLEND_SWAP_CONSTANT)?;
+            if required.is_some_and(|old| old != value) {
+                return Err(refusal::BLEND_SWAP_CONSTANT);
+            }
+            *required = Some(value);
+        }
+    }
+    let mut result = constants;
+    for (channel, value) in required.into_iter().enumerate() {
+        if let Some(bits) = value {
+            result[channel] = bits;
+        }
+    }
+    Ok(result)
+}
+
 /// Whether a blend factor reads the second fragment output (dual-source blending): the translator exports one colour
 /// output for each slot.
 pub fn dual_source(f: vk::BlendFactor) -> bool {
@@ -1580,6 +1672,148 @@ pub fn provoking_last(mode: u32) -> bool {
 /// of no size; Vulkan would clamp it up). Cost: a dozen bit operations per draw that has points, none for any other.
 pub fn points(topology: vk::PrimitiveTopology, polygon: vk::PolygonMode, vs_out: u32, size: u32, minmax: u32) -> Result<u16, &'static str> {
     admit_points(&mut rdna::seal::Evaluation::off(), topology, polygon, vs_out, size, minmax)
+}
+
+/// The half extents in window pixels for point expansion. Pass the vertex size
+/// when the shader exports it. A pre-raster stage expands the point only after
+/// applying the source point's clip and cull tests.
+pub fn point_half_extent(
+    vs_out: u32, size: u32, minmax: u32, vertex_size: Option<f32>,
+) -> Result<[f32; 2], &'static str> {
+    let (min, max) = ((minmax & 0xFFFF) as f32 / 16.0, (minmax >> 16) as f32 / 16.0);
+    if min > max {
+        return Err(refusal::POINT_SIZE_LIMITS);
+    }
+    let extent = if vs_out & (1 << 16) != 0 {
+        let half = vertex_size
+            .filter(|value| value.is_finite())
+            .ok_or("point_size_vertex_unproven")? * 0.5;
+        [half; 2]
+    } else {
+        [(size >> 16) as f32 / 16.0, (size & 0xFFFF) as f32 / 16.0]
+    };
+    let extent = extent.map(|axis| axis.clamp(min, max));
+    if extent.contains(&0.0) {
+        return Err(refusal::POINT_SIZE_ZERO);
+    }
+    Ok(extent)
+}
+
+/// Corners in window coordinates, in triangle-strip order. The prepared stage
+/// keeps one point's depth, flat inputs and primitive ID and supplies point
+/// coordinates from the same corners.
+pub fn point_quad(center: [f32; 2], half_extent: [f32; 2]) -> [[f32; 2]; 4] {
+    let [x, y] = center;
+    let [hx, hy] = half_extent;
+    [[x - hx, y - hy], [x + hx, y - hy], [x - hx, y + hy], [x + hx, y + hy]]
+}
+
+/// A clipped line segment's perpendicular-cap trapezoid, in triangle-strip
+/// order. Widths are full widths in window pixels. This is also candidate
+/// geometry for coverage shaders when widened to cover all candidate samples.
+/// Diamond-exit, stipple and endpoint ownership still need their prepared
+/// coverage rules. This routine only defines the perpendicular-cap geometry.
+pub fn rectangular_line_quad(
+    start: [f32; 2], end: [f32; 2], widths: [f32; 2],
+) -> Result<[[f32; 2]; 4], &'static str> {
+    if !widths.iter().all(|&w| w.is_finite() && w > 0.0) {
+        return Err("line_expansion_width_unproven");
+    }
+    let dx = f64::from(end[0]) - f64::from(start[0]);
+    let dy = f64::from(end[1]) - f64::from(start[1]);
+    let length = dx.hypot(dy);
+    if !length.is_finite() || length == 0.0 {
+        return Err("line_expansion_segment_unproven");
+    }
+    let normal = [-dy / length, dx / length];
+    let offset = |p: [f32; 2], width: f32| {
+        std::array::from_fn(|i| (f64::from(p[i]) + normal[i] * f64::from(width) * 0.5) as f32)
+    };
+    let corners = [
+        offset(start, widths[0]), offset(start, -widths[0]),
+        offset(end, widths[1]), offset(end, -widths[1]),
+    ];
+    if !corners.iter().flatten().all(|v| v.is_finite()) {
+        return Err("line_expansion_extent_unproven");
+    }
+    Ok(corners)
+}
+
+/// Test one source-generated stipple step. The prepared coverage path supplies
+/// the phase from the source line mode, including clipping and strip resets.
+pub fn line_stipple_step(step: u64, stipple: crate::gpu::native_pass::direct::part::LineStipple) -> Result<bool, &'static str> {
+    if !(1..=256).contains(&stipple.factor) {
+        return Err("line_stipple_factor_undefined");
+    }
+    let bit = (step / u64::from(stipple.factor)) % 16;
+    Ok(stipple.pattern & (1 << bit) != 0)
+}
+
+#[cfg(test)]
+mod n13r_raster_tests {
+    use super::*;
+
+    #[test]
+    fn n13r_point_expansion_uses_both_extents_and_vertex_limits() {
+        let minmax = (32 << 16) | 8;
+        let extent = point_half_extent(0, (48 << 16) | 16, minmax, None).unwrap();
+        assert_eq!(extent, [2.0, 1.0]);
+        assert_eq!(point_quad([4.0, 6.0], extent), [[2.0, 5.0], [6.0, 5.0], [2.0, 7.0], [6.0, 7.0]]);
+        assert_eq!(point_half_extent(1 << 16, 0, minmax, Some(0.25)), Ok([0.5; 2]));
+        assert_eq!(point_half_extent(1 << 16, 0, minmax, None), Err("point_size_vertex_unproven"));
+        assert_eq!(point_half_extent(0, 0, 0, None), Err(refusal::POINT_SIZE_ZERO));
+        assert_eq!(point_half_extent(0, 0, 9, None), Err(refusal::POINT_SIZE_LIMITS));
+        let native = points(vk::PrimitiveTopology::POINT_LIST, vk::PolygonMode::FILL, 0, (8 << 16) | 8, minmax);
+        assert_eq!(native, Ok(8));
+    }
+
+    #[test]
+    fn n13r_line_expansion_and_stipple_preserve_caps_and_phase() {
+        assert_eq!(rectangular_line_quad([2.0, 3.0], [8.0, 3.0], [2.0, 4.0]),
+            Ok([[2.0, 4.0], [2.0, 2.0], [8.0, 5.0], [8.0, 1.0]]));
+        assert_eq!(rectangular_line_quad([0.0; 2], [0.0; 2], [2.0; 2]), Err("line_expansion_segment_unproven"));
+        use crate::gpu::native_pass::direct::part::LineStipple;
+        let stipple = LineStipple { factor: 2, pattern: 0x8001 };
+        assert_eq!([0, 1, 2, 29, 30, 31, 32].map(|i| line_stipple_step(i, stipple).unwrap()),
+            [true, true, false, false, true, true, true]);
+        assert_eq!(line_stipple_step(u64::MAX, LineStipple { factor: 256, pattern: u16::MAX }), Ok(true));
+        assert_eq!(line_stipple_step(0, LineStipple { factor: 0, ..stipple }), Err("line_stipple_factor_undefined"));
+    }
+
+    #[test]
+    fn n13r_viewport_and_bias_keep_the_source_depth_convention() {
+        assert_eq!([-4.0, 0.0, 4.0].map(|z| clip_z_zero_to_one(z, 4.0, true)), [0.0, 2.0, 4.0]);
+        let tiny = f32::from_bits(1);
+        assert_eq!(clip_z_zero_to_one(tiny, tiny, true), tiny);
+        assert_eq!(clip_z_zero_to_one(-0.0, 4.0, false).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(viewport_depth_path([1.0, 0.0], false, false, false), Ok(ViewportDepthPath::Native([1.0, 0.0])));
+        let window = [1.5, -0.5];
+        assert_eq!(viewport_depth_path(window, true, false, true), Ok(ViewportDepthPath::PreparedWindowDepth(window)));
+        assert_eq!(viewport_depth_path(window, false, true, true), Err(refusal::VIEWPORT_DEPTH_RANGE));
+
+        let exp = u32::from((-23i8) as u8);
+        assert_eq!(prepared_depth_bias_constant(exp, 2.0, None), Ok(2f32.powi(-22)));
+        assert_eq!(prepared_depth_bias_constant(0x100 | exp, 2.0, Some(-5)), Ok(2f32.powi(-27)));
+        assert_eq!(prepared_depth_bias_constant(0x100 | exp, 2.0, None), Err("depth_bias_primitive_exponent_unproven"));
+        assert_eq!(prepared_depth_bias_constant(0x100, 1.0, Some(-149)), Ok(f32::from_bits(1)));
+        assert_eq!(prepared_depth_bias_constant(0x100 | exp, 1.0, Some(-149)), Err("depth_bias_unit_out_of_range"));
+        assert_eq!(prepared_depth_bias_constant(0x100 | exp, -0.0, None).unwrap().to_bits(), (-0.0f32).to_bits());
+    }
+
+    #[test]
+    fn n13r_blend_constants_can_follow_a_compatible_component_order() {
+        use vk::BlendFactor as F;
+        let constants = [1, 2, 3, 4];
+        let order = u32::from(rdna::translate::mrt_swz(4, 1).unwrap());
+        let src = [F::CONSTANT_COLOR, F::ONE, F::ONE, F::ONE];
+        let alpha = [F::DST_COLOR, F::CONSTANT_ALPHA, F::CONSTANT_COLOR, F::ONE];
+        assert_eq!(shared_blend_constants(constants, &[(order, 4, src), (0, 4, alpha)]), Ok([3, 2, 1, 4]));
+        assert_eq!(shared_blend_constants(constants, &[(order, 4, src), (0, 4, src)]), Err(refusal::BLEND_SWAP_CONSTANT));
+        assert_eq!(shared_blend_constants([1, 2, 1, 4], &[(order, 4, src), (0, 4, src)]), Ok([1, 2, 1, 4]));
+        assert_eq!(shared_blend_constants(constants, &[(0, 4, src)]), Ok(constants));
+        let alpha_moved = u32::from(rdna::translate::mrt_swz(4, 2).unwrap());
+        assert_eq!(shared_blend_constants(constants, &[(alpha_moved, 4, src)]), Err(refusal::BLEND_SWAP_ALPHA_MOVED));
+    }
 }
 
 #[inline]

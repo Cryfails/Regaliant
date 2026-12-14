@@ -3249,6 +3249,16 @@ fn general_force_list() -> &'static [u64] {
     })
 }
 
+/// `DS_NATIVE_GENERAL_ALTERNATE=1` (a test): every program with a general form served by it on the
+/// title's odd flips and by its variant, once made, on the even ones: a handover between the two
+/// forms every frame, so a fault of the handover shows wherever both forms run. The opening
+/// strike's colour blocks came only while variants were being made, never with them all made nor
+/// with the general forms forced for good (NATIVE-FINDINGS.md 2026-12-13).
+fn general_alternate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GENERAL_ALTERNATE").ok().as_deref() == Some("1"))
+}
+
 /// Whether a program's (or a pair's: either hash) uses are forced to its general form.
 fn general_force_of(hashes: &[u64]) -> bool {
     general_force() || !general_force_list().is_empty() && hashes.iter().any(|h| general_force_list().contains(h))
@@ -17314,6 +17324,13 @@ impl Run {
                     if self.gpu_dirty.overlaps(p, p + 1) || self.dirty_gather.overlaps(p, p + 1) || self.dma_dirty.overlaps(p, p + 1) || !readable(p << 12, PAGE) {
                         continue;
                     }
+                    // (Nor a page holding a label the guest thread has not passed yet: the mirror
+                    // holds its value before guest memory does, by design. Run tc1 -093856: 487
+                    // pages unlike "by neither" at the level load, all such single bytes.)
+                    let done = GUEST_M_DONE.load(Ordering::Acquire);
+                    if self.pending_labels.range((p << 12)..((p + 1) << 12)).any(|(_, e)| e.0 > done) {
+                        continue;
+                    }
                     let i = (p - base) as usize;
                     let mut d = Vec::new();
                     let marked = super::ww::peek(p, p + 1, &mut d) && !d.is_empty();
@@ -24908,7 +24925,7 @@ impl Lister {
         // general form used meanwhile (made here at its miss if new), the variant begun in the
         // background if no one began it, and taken at a later dispatch once done.)
         let failed = self.variant_failed.contains(&key);
-        let forced = general_force_of(&[d.prog.hash]);
+        let forced = general_force_of(&[d.prog.hash]) || (general_alternate() && self.img.title_flip % 2 == 1);
         let mut served_general = false;
         if general_on() && !apart && (forced || failed || !self.pipes.contains_key(&key)) {
             let gclasses = general_of(d.prog, &classes);
@@ -25359,7 +25376,7 @@ impl Lister {
         // (Step 2, `general_on`: a variant not made yet and not done on a worker, the pair's general
         // form used meanwhile (made here at its miss if new), the variant begun in the background
         // if no one began it, and taken at a later draw once done.)
-        let forced = general_force_of(&[d.vs.0.hash, d.ps.as_ref().map_or(0, |x| x.0.hash)]);
+        let forced = general_force_of(&[d.vs.0.hash, d.ps.as_ref().map_or(0, |x| x.0.hash)]) || (general_alternate() && self.img.title_flip % 2 == 1);
         if (forced || !self.gfx.contains_key(&key)) && prebuild_gfx_on() {
             if let Some((gkey, gv, gp)) = self.gfx_general_of(&d, &vclasses, &pclasses) {
                 let k = PreKey::Gfx(key);

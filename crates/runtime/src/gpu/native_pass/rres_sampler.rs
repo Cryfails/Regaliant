@@ -241,7 +241,7 @@ pub(in crate::gpu) struct SamplerCaps {
 /// Address mode, from the S# clamp field. 0 wrap, 1 mirror, 2 clamp to the last texel, 3 mirror once to the last
 /// texel, 6 clamp to border. Modes 4, 5 and 7 have no exact Vulkan mode and refuse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::gpu) enum Addr {
+pub(crate) enum Addr {
     Repeat,
     Mirror,
     ClampEdge,
@@ -251,7 +251,7 @@ pub(in crate::gpu) enum Addr {
 
 /// Mip filter, from s2[26:28): 0 none, 1 point, 2 linear. 3 refuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::gpu) enum Mip {
+pub(crate) enum Mip {
     None,
     Point,
     Linear,
@@ -260,7 +260,7 @@ pub(in crate::gpu) enum Mip {
 /// Border colour type, from s3[30:32): 0 transparent black, 1 opaque black, 2 opaque white, 3 the border colour table (PAL
 /// `SQ_TEX_BORDER_COLOR_REGISTER`; `SamplerSpec::table` holds the colour the caller read).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::gpu) enum Border {
+pub(crate) enum Border {
     TransparentBlack,
     OpaqueBlack,
     OpaqueWhite,
@@ -271,7 +271,7 @@ pub(in crate::gpu) enum Border {
 /// them: the four raw 32-bit words (`VkClearColorValue`, float bits for a float view, int or uint bits for an integer view) and the raw
 /// `VkFormat` (0, `VK_FORMAT_UNDEFINED`, where the device enables `customBorderColorWithoutFormat`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(in crate::gpu) struct TableColour {
+pub(crate) struct TableColour {
     pub rgba: [u32; 4],
     pub format: i32,
 }
@@ -301,7 +301,7 @@ pub(in crate::gpu) enum BorderTable {
 /// The texel reduction of a sampler, from the S# FILTER_MODE (word 0 bits 30:29). RDNA2 ISA Table 46: "0 = Blend (lerp); 1 = min, 2 = max."
 /// Vulkan: `VkSamplerReductionModeCreateInfo` (core 1.2) `WEIGHTED_AVERAGE`, `MIN`, `MAX`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(in crate::gpu) enum Reduction {
+pub(crate) enum Reduction {
     #[default]
     Average,
     Min,
@@ -310,7 +310,7 @@ pub(in crate::gpu) enum Reduction {
 
 /// The decoded S#: only the game's words, in whole units (lod values in 1/256).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::gpu) struct SamplerSpec {
+pub(crate) struct SamplerSpec {
     pub addr: [Addr; 3],
     pub mag_linear: bool,
     pub min_linear: bool,

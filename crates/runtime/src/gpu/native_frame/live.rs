@@ -50,6 +50,7 @@ use std::time::Duration;
 mod mask_word_stop;
 mod refusal_census;
 mod stream_row;
+pub(super) mod write_claims;
 
 /// Refusal and hole names of the live engine. Stable: the boot's scorer matches them.
 pub mod name {
@@ -5103,6 +5104,22 @@ impl LockedImages {
 }
 
 impl ImageStore for LockedImages {
+    fn with_aliases(&self, visit: &mut dyn FnMut(&dyn super::resource::AliasInvalidation)
+        -> Result<(), &'static str>) -> Result<(), &'static str> {
+        let g = self.shared.lock_images();
+        // The game's map changes reach the store only through map_work(io): a snapshot taken before would describe old residency.
+        if self.shared.maps_waiting() { return Err("resource_maps_pending"); }
+        g.0.with_aliases(visit)
+    }
+
+    fn with_history(&mut self, visit: &mut dyn FnMut(&mut dyn super::resource::ResourceHistory)
+        -> Result<(), &'static str>) -> Result<(), &'static str> {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        if self.shared.maps_waiting() { return Err("resource_maps_pending"); }
+        g.0.with_history(visit)
+    }
+
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);

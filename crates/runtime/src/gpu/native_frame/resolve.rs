@@ -1773,6 +1773,8 @@ fn strict_check_into<const ALL_WHY: bool, const OBSERVE: bool>(
     out
 }
 
+pub(crate) mod validation;
+
 #[cfg(test)]
 pub(super) mod tests {
     #[test]

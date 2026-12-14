@@ -12,13 +12,7 @@ use crate::gpu::{shaders, spirv_code, vk as runtime_vk};
 use ash::vk;
 use std::time::Instant;
 
-pub(in crate::gpu::native_pass::direct) struct Identity {
-    pub uuid: [u8; vk::UUID_SIZE],
-    pub binary_version: u32,
-    pub pipeline_cache_uuid: [u8; vk::UUID_SIZE],
-    /// Translation modes, enabled device features and the SPIR-V capability offer.
-    pub modes: u64,
-}
+pub(in crate::gpu::native_pass::direct) use crate::gpu::native_frame::resource::StoreIdentity as Identity;
 
 impl Identity {
     pub fn query(c: &runtime_vk::Ctx) -> Result<Self, &'static str> {
@@ -44,10 +38,15 @@ impl Identity {
         // Vulkan "Binary Shader Compatibility": "the same shaderBinaryUUID and the same or
         // higher shaderBinaryVersion". The store deliberately namespaces exact versions.
         // VkPipelineCacheHeaderVersionOne uses the implementation's pipelineCacheUUID.
+        Self::derive(object.shader_binary_uuid, object.shader_binary_version, props.pipeline_cache_uuid, modes, offer, enabled)
+    }
+
+    pub(crate) fn derive(
+        uuid: [u8; vk::UUID_SIZE], binary_version: u32, pipeline_cache_uuid: [u8; vk::UUID_SIZE],
+        modes: u64, offer: &crate::gpu::offer::Offer, enabled: &[u8],
+    ) -> Self {
         Self {
-            uuid: object.shader_binary_uuid,
-            binary_version: object.shader_binary_version,
-            pipeline_cache_uuid: props.pipeline_cache_uuid,
+            uuid, binary_version, pipeline_cache_uuid,
             modes: super::super::store_id::device_key(modes, offer, enabled),
         }
     }

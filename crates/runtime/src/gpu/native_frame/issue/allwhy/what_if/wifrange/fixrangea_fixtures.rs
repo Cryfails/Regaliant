@@ -816,3 +816,35 @@ pub(crate) fn collect(expected: &mut Vec<Input>) -> WitnessBatch {
     graphics_bindings(&mut batch);
     batch
 }
+
+/// Unit N20-DC2 (GE lead line, fixlist L13e): a table read through a scalar V# whose declared span (NUM_RECORDS x max(1, STRIDE)) passes the end of the 48-bit guest
+/// space has no extent of its own, so the shader's analysed reach sizes it; the reach itself must stay inside the space. Must change nothing: a V# whose span fits is
+/// sized by its own declared bytes, as before, whatever the shader's reach says.
+#[test]
+fn n20dc2_a_table_whose_v_sharp_passes_the_guest_space_is_sized_by_the_shaders_reach() {
+    use compute::refusal as R;
+    let memory = Memory::new();
+    let stale = RangeSet::default();
+    let guest = GuestReader::<true, _> { arena: &memory, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None, watch: () };
+    let base = ranges::GUEST_END - 0x1000;
+    let words = |stride: u32, records: u32| vec![Prov::Const(base as u32), Prov::Const(((base >> 32) as u32) | (stride << 16)), Prov::Const(records), Prov::Const(3 << 28)];
+    let entries = |dwords: Vec<Prov>, extent: Option<u32>| {
+        let mut table = resource(ResKind::ImageTable, dwords);
+        table.proven_extent = extent;
+        let mut plan = Plan { resources: vec![table], ..Default::default() };
+        plan.table_grids.insert(4, 0);
+        let bindings = RecordedBindings::new(&plan);
+        let result = compute::table_source(&guest, &plan, 0, &bindings, &[], 0, &mut ()).map(|s| s.entries).map_err(|e| e.verdict);
+        result
+    };
+    // The span passes the end of the space (all ones records, the largest stride): unbounded. The shader's reach sizes it; no reach, or one that passes the end, is refused.
+    let unbounded = || words(0x3fff, u32::MAX);
+    assert_eq!(entries(unbounded(), Some(64)), Ok(2));
+    assert_eq!(entries(unbounded(), Some(128)), Ok(4), "the reach decides, not the descriptor");
+    assert_eq!(entries(unbounded(), None), Err(R::IMAGE_TABLE_EXTENT), "no reach, no extent");
+    assert_eq!(entries(unbounded(), Some(0x2000)), Err(R::IMAGE_TABLE_EXTENT), "a reach past the end of the space has no memory");
+    // Must change nothing: a V# whose span fits is its own extent (64 bytes), and the shader's reach does not widen it (a pointer form checks the reach; a descriptor form
+    // takes the declared bytes).
+    assert_eq!(entries(words(1, 64), None), Ok(2));
+    assert_eq!(entries(words(1, 64), Some(0x400)), Ok(2));
+}

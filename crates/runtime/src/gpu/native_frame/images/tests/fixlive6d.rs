@@ -509,3 +509,27 @@ fn fixlive6d_a_compressed_surface_is_asked_by_a_reader_that_takes_no_metadata() 
     assert_eq!((mask(&s, Reader::Buffer), mask(&s, TEXTURE_PLAIN), mask(&s, META_TEXTURE)), (0b110, 0b110, 0));
     s_done(s);
 }
+
+/// Fixlist L13c (unit N20-DC2): the slot stencil serve's route for a plane HTILE carries. Strict (`carry` false) keeps the never-held rule exactly: only layers known
+/// expanded are served. Under carry a one-level plane whose tile words are not known expanded is served too (the memory's bytes as they are; the engine decodes no
+/// HTILE, so the serve counts `carry_contents_compressed`); more than one level, a save hole and a plane with no stencil keep no route.
+#[test]
+fn n20dc2_a_tiled_stencil_plane_not_known_expanded_has_a_route_under_carry_only() {
+    let (mut s, proof) = store_unrecorded(1, true, true);
+    let range = proof.stencil.unwrap().range();
+    let a = Arn::new(range.base, range.len as usize);
+    assert!(s.stencil_route_plan(&a, TILED_DEPTH, false).is_none(), "strict: not known expanded");
+    s.stencil_meta_read(TILED_DEPTH, (0, 1), false);
+    assert!(s.stencil_route_plan(&a, TILED_DEPTH, false).is_none(), "strict: smem 0");
+    assert!(matches!(s.stencil_route_plan(&a, TILED_DEPTH, true), Some((StencilServe::Tiled(_), _, _))), "carry: the memory as it is");
+    s.stencil_meta_read(TILED_DEPTH, (0, 1), true);
+    assert!(matches!(s.stencil_route_plan(&a, TILED_DEPTH, false), Some((StencilServe::Tiled(_), _, _))), "known expanded: both");
+    assert!(matches!(s.stencil_route_plan(&a, TILED_DEPTH, true), Some((StencilServe::Tiled(_), _, _))));
+    // Must change nothing: more levels than one and a save hole keep no route, carry or not.
+    s.active.surfaces.get_mut(&TILED_DEPTH).unwrap().levels = 2;
+    assert!(s.stencil_route_plan(&a, TILED_DEPTH, true).is_none());
+    s.active.surfaces.get_mut(&TILED_DEPTH).unwrap().levels = 1;
+    let hole_arena = Arn::new(range.base, range.len as usize).with_save_hole(GuestRange { base: range.base, len: 16 }, "gpu_image_contents");
+    assert!(s.stencil_route_plan(&hole_arena, TILED_DEPTH, true).is_none());
+    s_done(s);
+}

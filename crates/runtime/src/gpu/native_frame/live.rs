@@ -11783,12 +11783,13 @@ mod tests {
         *CP_LAST.lock() = None;
         assert_eq!(r.queue.fill(fill_at, filled.base, 0xabcd, filled.len).map_err(|_| ()), Ok(()));
         assert_eq!(cp_read(&r, 9, filled), Ok(vec![fill_at]));
-        // A copy of what a CP fill wrote is a version of its own; a copy of what nothing wrote is not readable (it is no more than its source).
+        // A copy of what a CP fill wrote is a version of its own; a copy of what nothing wrote carries (G487): it publishes the game's bytes as they are, counted unproven.
         assert_eq!(r.queue.copy(copy_at, copied.base, filled.base, 16).map_err(|_| ()), Ok(()));
         assert_eq!(cp_read(&r, 9, copied), Ok(vec![copy_at]));
         assert_eq!(r.queue.copy(last_at, copied.base, unwritten.base, 16).map_err(|_| ()), Ok(()));
         assert_eq!(*CP_LAST.lock(), None, "a CP write could not be published");
-        assert!(cp_read(&r, 9, copied).is_err());
+        // G487: a copy of bytes nothing wrote runs on the game's memory as it is and is counted unproven; its destination is its version.
+        assert_eq!(cp_read(&r, 9, copied), Ok(vec![last_at]));
     }
 
     #[test]

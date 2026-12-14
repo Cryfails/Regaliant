@@ -6571,7 +6571,8 @@ fn a_skipped_draw_whose_writes_cannot_be_bounded_raises_unknown_once_with_its_ca
     set(&mut regs, 0x28EE0, 3 << 14);
     r.auto(&regs);
     assert_eq!(r.unrun.unknown, 1, "{:?}", r.unrun.why);
-    // A draw nothing of which is inside the scissor still runs its vertex stage's stores.
+    // A draw nothing of which is inside the scissor still runs its vertex stage's stores (owner G487: it is never skipped for a proof it lacks):
+    // it is recorded with the rasterizer discarded, so the stores run on the game GPU and are not booked as unrun or unknown.
     let mut r = indexed_rig();
     let (mut vs, ps, named) = textured(0x1000, 0x10_0100);
     vs.written = vec![true];
@@ -6581,7 +6582,10 @@ fn a_skipped_draw_whose_writes_cannot_be_bounded_raises_unknown_once_with_its_ca
     set(&mut empty, 0x28204, (10 << 16) | 5000);
     set(&mut empty, 0x28208, (20 << 16) | 6000);
     assert_eq!(r.auto(&empty), Verdict::Done);
-    assert!(r.unrun.ranges.overlaps(0x10_0100, 0x10_0140), "{:?}", r.log.borrow());
+    let log = r.take();
+    assert_eq!(count(&log, "draw "), 1, "the draw is recorded: {log:#?}");
+    assert!(!r.unrun.ranges.overlaps(0x10_0100, 0x10_0140), "its stores run, they are not an unrun range: {log:#?}");
+    assert_eq!(r.unrun.unknown, 0, "{:?}", r.unrun.why);
 }
 
 #[test]
@@ -7427,8 +7431,10 @@ pub(in crate::gpu::native_frame) fn package_g_accepted_without_draw() {
     let (mut vs, ps, _) = textured(0x1000, 0x10_0100);
     vs.unbounded_store = Some("store_flat");
     *r.script.borrow_mut() = Some(Ok((vs, ps)));
-    assert_eq!(r.auto(&regs), Verdict::Skip("draw_empty_scissor_stage_effects_unproven"));
-    assert_eq!(count(&r.take(), "draw"), 0);
+    // G487: an empty scissor and a vertex stage that stores where no descriptor bounds it: the draw is recorded with the rasterizer discarded
+    // (the vertex stage still runs on the game GPU), never skipped for a proof of its effects it lacks. It adds no no-draw proof.
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(count(&r.take(), "draw "), 1);
     let proofs = r.rec.no_draw.as_ref().unwrap();
     assert_eq!(proofs.len(), 5);
     assert_eq!(proofs[0].1, NoDraw::ZeroCount { elements: 0, instances: 1 });

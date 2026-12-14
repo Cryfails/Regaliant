@@ -552,13 +552,15 @@ mod tests {
     /// rules of the T#).
     /// `(file, trimmed line, kind)`: `Rule` the one entry test, `Set` the one write of the flag (`note_compression`), `Use` a T# bit,
     /// `Flag` an entry's own use bit asked on purpose (the DCC key retirement of `dcckeys.rs` asks whether a use of the surface said DCC
-    /// was on, and takes the safe side, no retirement, when none did; `heldlevels.rs` passes both flags on whole).
+    /// was on, and takes the safe side, no retirement, when none did; `heldlevels.rs` passes both flags on whole), `Carry` the save and the
+    /// restore of an entry's flags around one carry call that takes the surface's texels as they are (`carry_as_plain` of `standin.rs`, G487).
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Dcc {
         Rule,
         Set,
         Use,
         Flag,
+        Carry,
     }
 
     const DCC_SITES: &[(&str, &str, Dcc)] = &[
@@ -580,10 +582,14 @@ mod tests {
         ("planes.rs", "let first = if s.dcc { ((u64::from(t.raw[6] >> 24)) | (u64::from(t.raw[7]) << 8)) << 8 } else { 0 };", Dcc::Use),
         ("refill.rs", "TextureUse::Cells(_, _, _) if self.retirement.live_retire && s.dcc", Dcc::Use),
         ("refill_overwrite.rs", "e.dcc = true;", Dcc::Set),
+        ("standin.rs", "let flags = self.active.surfaces.get_mut(&base).map(|e| (std::mem::take(&mut e.metadata), std::mem::take(&mut e.dcc)));", Dcc::Carry),
+        ("standin.rs", "e.dcc = dcc;", Dcc::Carry),
+        ("standin.rs", "if self.stand.carry && !self.stand.on && spec.dcc {", Dcc::Use),
         ("standin.rs", "if spec.t.base != base || spec.format != source.format || spec.dcc || spec.dim != Dim::D2", Dcc::Use),
         ("standin.rs", "spec.t.base, spec.format, spec.dcc, spec.dim, spec.samples, spec.layers, spec.levels,", Dcc::Use),
         ("tsharp.rs", "if !s.dcc || s.dim == Dim::D3 || is_compressed(s.format) || vkformat::is_depth_stencil(s.format) {", Dcc::Use),
         ("tsharp.rs", "if uses.compared && !write && !s.dcc && matches!(s.dim, Dim::D2 | Dim::D2Array | Dim::Cube | Dim::CubeArray) {", Dcc::Use),
+        ("tsharp.rs", "(no_data_fill || (s.dcc && !self.refills.meta.is_empty() && self.texture_single_fill_value(s).is_ok())) && !unbound", Dcc::Use),
         ("tsharp.rs", "if !s.dcc || self.refills.meta.is_empty() {", Dcc::Use),
         ("tsharp.rs", "self.touch(io, t.base, same, s.dcc);", Dcc::Use),
         ("tsharp.rs", "if !initialized && s.dcc && !self.refills.meta.is_empty() {", Dcc::Use),
@@ -624,6 +630,8 @@ mod tests {
         }
         let count = |k: Dcc| DCC_SITES.iter().filter(|s| s.2 == k).count();
         assert_eq!((count(Dcc::Rule), count(Dcc::Set)), (1, 2), "one entry test, two writes of the flag: a use notes it, a grown surface keeps it");
+        // The one save and restore of an entry's flags is `carry_as_plain` (a carry takes the texels as they are, then puts the flags back).
+        assert!(DCC_SITES.iter().filter(|s| s.2 == Dcc::Carry).all(|s| s.0 == "standin.rs") && count(Dcc::Carry) == 2, "only carry_as_plain lowers and restores the flags");
         // The deliberate reads of an entry's own use bit are the DCC key retirement and the held-level record.
         assert!(DCC_SITES.iter().filter(|site| site.2 == Dcc::Flag).all(|site| site.0 == "dcckeys.rs" || site.0 == "heldlevels.rs"));
         // A T# bit is read from the current texture spec.

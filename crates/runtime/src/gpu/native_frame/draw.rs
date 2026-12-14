@@ -5561,7 +5561,10 @@ struct MeshLaunch {
 /// What `draw_checked` recorded for a draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Recorded {
-    EmptyScissor(super::images::CoverRect),
+    /// Nothing of the draw is inside its scissor and no call was recorded. The flag: its vertex stage may store (not proven quiet), so those
+    /// stores are booked as not run and counted (owner G487: a draw is never skipped for a proof it lacks). Only a clear draw gets here with it
+    /// set: any other draw whose vertex stage may store is drawn with the rasterizer discarded.
+    EmptyScissor(super::images::CoverRect, bool),
     Drawn { split: bool, color_suppressed: bool },
 }
 
@@ -10252,7 +10255,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         match recorded {
             Err(e) => Err(Skip { area: area_of(regs, &tgt, &facts, sel, indexed), ..Skip::of(e) }),
-            Ok(Recorded::EmptyScissor(clipped)) => {
+            Ok(Recorded::EmptyScissor(clipped, stores)) => {
                 // The empty-scissor exit accepts the base selection before looking for a second form.
                 if OBSERVE && let Some(visit) = shadow {
                     allwhy::what_if::translation_seal::adopted_graphics(
@@ -10261,6 +10264,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     );
                 }
                 accept_no_draw(cx, *at, super::resource::NoDraw::EmptyScissor { clipped })?;
+                if stores {
+                    // The vertex stage may store and no call was recorded: its stores are not run, and counted (the 12-10 route).
+                    let mut unknown = super::issue::seam::Unknowns::default();
+                    note_stage_writes(&pair.vertex, DrawStorage::Direct, cx, &mut unknown);
+                    unknown.raise_on(&mut cx.unrun);
+                }
                 Ok(Drawn::default())
             }
             Ok(recorded) => {
@@ -10569,12 +10578,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let vertex_quiet = (scissors_empty || clipped_empty) && plain_frontend
             && pair.vertex.writes_memory == Some(false) && pair.vertex.is_inert() && !pair.vertex.has_lod_effects()
             && targets::ctx(regs, 0x28B94) == 0;
-        if scissors_empty || vertex_quiet {
-            // Nothing of the draw is inside the scissor (of any viewport it can use): it draws no pixel.
-            // Pre-raster work still runs on the game GPU. Only omit stages whose analysis proves no side effects.
-            if !vertex_quiet {
-                return Err("draw_empty_scissor_stage_effects_unproven");
+        // Nothing of the draw is inside the scissor, and its vertex stage may store: it draws no pixel, but the console runs its vertex stage
+        // (pre-raster work) and its stores happen. So the draw is recorded with the rasterizer discarded, the card's own fixed function: no
+        // fragment is made, the vertex stage runs, and its stores are booked as this batch's writes like those of any other discard draw
+        // (`shader_stores`). No proof of the stage's effects is asked for (owner G487). A clear draw acts on the whole render area of its pass and
+        // is not drawn this way (it keeps the no-draw exit below, its stores booked as not run). A device without
+        // `vertexPipelineStoresAndAtomics` never holds a program whose vertex stage stores (`Offer::stage_stores_refusal`, at translation).
+        let discard_empty = scissors_empty && !vertex_quiet && !facts.clear_z && !facts.clear_s;
+        if discard_empty {
+            state.rasterizer_discard = true;
+            if let Some(back) = &mut back {
+                back.rasterizer_discard = true;
             }
+        } else if scissors_empty || vertex_quiet {
+            // Nothing of the draw is inside the scissor (of any viewport it can use): it draws no pixel.
+            // Pre-raster work still runs on the game GPU: a vertex stage not proven quiet (a clear draw only) has its stores booked as not run.
             if OBSERVE {
                 let evidence = evidence.as_deref_mut().expect("run-all evidence");
                 for check in ["draw_recording:command_buffer", "draw_recording:target_and_resource_binding", "draw_recording:state_and_descriptor_record"] {
@@ -10589,11 +10607,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let rect = if clipped_empty { (0, 0, 0, 0) } else {
                 (x, y, x + i64::from(scissor.extent.width), y + i64::from(scissor.extent.height))
             };
-            return Ok(Recorded::EmptyScissor(rect_to_taint(rect)));
+            return Ok(Recorded::EmptyScissor(rect_to_taint(rect), !vertex_quiet));
         }
         let scissor = reads::rect_of(&state);
         let (width, height) = tgt.area().ok_or(targets::refusal::TARGET_SIZE)?;
-        let area = if tgt.color_count() == 0 {
+        // (A discard draw of an empty scissor takes its render area from the target: VkRenderingInfo needs a non-zero render area
+        // (VUID-VkRenderingInfo-None-08994 and -08995), and with the rasterizer discarded the scissor bounds nothing.)
+        let area = if tgt.color_count() == 0 || discard_empty {
             (0, 0, width, height)
         } else {
             // AMD gc_10_3_0: the SCREEN, WINDOW, GENERIC and selected VPORT_SCISSOR_n TL/BR
@@ -11138,7 +11158,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         // The state last recorded belongs to one batch's command buffer: another batch of the same pooled handle starts from nothing.
         self.check_recording(cb, cx.io.rec.recording());
-        let reads = reads::reads_of(&state, tgt);
+        // (An empty-scissor discard draw tests no depth or stencil: no fragment is made, so it reads none of the targets' old contents.)
+        let reads = if discard_empty { reads::Reads::default() } else { reads::reads_of(&state, tgt) };
         let replay = cx.unrun.records_uses();
         let run_all = cx.unrun.run_all();
         // A shader-selected layer or viewport does not prove an overwrite from register state.
@@ -12619,6 +12640,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         if ranged {
             cx.io.rec.write_unbounded(!cx.unrun.run_all());
             cx.unrun.device_ranged(super::compute::refusal::DESC_GPU_WRITTEN_STORE);
+            self.end_group();
+        } else if discard_empty && let Some(why) = pair.vertex.unbounded_store {
+            // The vertex stage of this discard draw stores where no descriptor bounds it (a flat, scratch or global store by VGPR): the draw may
+            // have written any byte of the arena, as the skipped draw it replaces was booked (`note_stage_writes`). Counted by the stage's cause.
+            cx.io.rec.write_unbounded(!cx.unrun.run_all());
+            let mut unknown = super::issue::seam::Unknowns::default();
+            unknown.get_or_insert(why);
+            unknown.raise_on(&mut cx.unrun);
             self.end_group();
         }
         if lookup.is_none() && let (Some(over), Some(rect)) = (overwrites.as_ref(), rect) {

@@ -1663,16 +1663,20 @@ fn cs_the_selector_off_path_keeps_the_old_core_untouched() {
     assert_eq!(m.matches("compute::ComputeBook::live()").count(), 1);
     let worker = &m[m.find("pub(super) fn worker(").unwrap()..];
     assert!(worker.contains("compute::ComputeBook::live()"));
-    // gpu/mod.rs gained nothing for this lane. Its `native_frame::` lines are the selector's own, each named here: the queue thread's
-    // worker choice, the import-lifetime router (`imports_may_cover`, which sends a native boot to the live windows and every other boot to the
-    // old registry), and the submit gate with its intake. A fifth line, or one of these in another shape, fails.
+    // gpu/mod.rs gained nothing for this lane. Its `native_frame::` lines are the selector's own, each named here: the import-lifetime router
+    // (`imports_may_cover`, which sends a native boot to the live windows and every other boot to the old registry), the shutdown that skips the
+    // old core's measurement release, the queue start's choice of worker (`let native` and the native spawn), the submit gate with the host's
+    // admitted intake, and status_ex. A line more, or one of these in another shape, fails.
     let gpu_mod = include_str!("../mod.rs");
     let lines: Vec<&str> = gpu_mod.lines().map(str::trim).filter(|l| l.contains("native_frame::")).collect();
     let selector_lines = [
         "import_coverage(native_frame::selected(), base, len, native_frame::live::windows_may_cover, exec::imports_may_cover)",
-        "crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || if native_frame::selected() { native_frame::worker(q, &name) } else { worker(q, &name) })).expect(\"gpu queue thread\");",
+        "if !native_frame::selected() {",
+        "let native = native_frame::selected();",
+        ".spawn(move || native_frame::worker(q, &name)).expect(\"native GPU queue thread\");",
         "if native_frame::selected() {",
-        "native_frame::intake(queue_id, buffers);",
+        "native_frame::runtime_host::services::admit(|| native_frame::intake(queue_id, buffers));",
+        "let native = native_frame::selected();",
     ];
     assert_eq!(lines, selector_lines, "gpu/mod.rs names native_frame beyond the selector");
     assert!(!gpu_mod.contains("native_frame::compute"));

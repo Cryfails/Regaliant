@@ -888,8 +888,10 @@ fn submit_wait_on_a_word_a_recorded_shader_writes_waits_for_the_batch_then_reads
         }
         // Well past the quick() timeouts the old rule named a wait at: the batch is still not done.
         std::thread::sleep(Duration::from_millis(300));
-        host.wr32(A, 1);
+        // The batch is in flight first: a write that may have run holds the poll, so the wait ends at the batch, not at the word. (A write
+        // never submitted does not hold it: see `submit_two_readers_waiting_on_shader_written_words_are_not_a_cycle`.)
         spine.end_submission(c, 1, true).unwrap();
+        host.wr32(A, 1);
         fake.complete_all();
         spine.step(Instant::now());
     });
@@ -937,6 +939,35 @@ fn submit_a_shader_write_whose_batch_completed_is_no_longer_pending() {
     let writer = cpu_writes_later(&r, A, 1, Duration::from_millis(20), began);
     assert_eq!(r.spine.wait_mem(g, eq_req(A, 1), Some(began)), WaitEnd::Met { polled: true });
     writer.join().unwrap();
+}
+
+/// `Pending::submitted` names only the writes that may have run: a booked shader write or a label in a batch nobody submitted is pending
+/// (`mask`, `unsubmitted`) but not `submitted`; the same write after its batch was submitted is both pending and `submitted`; once the batch
+/// completed nothing is pending. Must change nothing: `mask` and `unsubmitted` read as before in every state.
+#[test]
+fn submit_pending_marks_a_write_as_submitted_only_when_its_batch_was_submitted() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(CS0));
+    // A recorded shader write in an open batch of c, and a label in an open batch of g: neither has been submitted.
+    r.spine.open_cmd(c).unwrap();
+    let sp = r.spine.clone();
+    r.spine.set_shader_writes(Box::new(move |addr, _| if addr == A && sp.done_value(c) < 1 { vec![(c, 1)] } else { vec![] }));
+    r.spine.release(g, vec![label(B, 1)]).unwrap();
+    let shader = r.spine.pending_for(&eq_req(A, 1));
+    assert_eq!((shader.mask, shader.unsubmitted, shader.submitted), (1 << c, 1 << c, 0), "{shader:?}");
+    let native = r.spine.pending_for(&eq_req(B, 2));
+    assert_eq!((native.mask, native.unsubmitted, native.submitted), (1 << g, 1 << g, 0), "{native:?}");
+    // Submitted and not complete: the write may have run.
+    r.spine.end_submission(c, 1, true).unwrap();
+    r.spine.end_submission(g, 1, true).unwrap();
+    let shader = r.spine.pending_for(&eq_req(A, 1));
+    assert_eq!((shader.mask, shader.unsubmitted, shader.submitted), (1 << c, 0, 1 << c), "{shader:?}");
+    let native = r.spine.pending_for(&eq_req(B, 2));
+    assert_eq!((native.mask, native.unsubmitted, native.submitted), (1 << g, 0, 1 << g), "{native:?}");
+    // Complete: nothing is on its way.
+    r.finish_all();
+    assert_eq!(r.spine.pending_for(&eq_req(A, 1)).submitted, 0);
+    assert_eq!(r.spine.pending_for(&eq_req(B, 2)).mask, 0);
 }
 
 #[test]
@@ -1424,8 +1455,13 @@ fn submit_has_no_second_switch_and_is_reached_only_from_the_native_worker() {
     let calls: Vec<&str> = frame.lines().filter(|l| l.contains("submit::global()")).map(str::trim).collect();
     assert_eq!(calls, ["match submit::global() {"]);
     assert!(frame.find("submit::global()").unwrap() > frame.find("pub(super) fn worker(").unwrap());
-    let gpu_mod = include_str!("../../mod.rs");
-    assert!(gpu_mod.contains("if native_frame::selected() { native_frame::worker(q, &name) } else { worker(q, &name) }"));
+    // The queue start picks its worker from the one selector: the native worker in the `if native {` arm, the old one only on the other arm.
+    let gpu_mod = include_str!("../../mod.rs").replace("\r\n", "\n");
+    let start = &gpu_mod[gpu_mod.find("let native = native_frame::selected();").unwrap()..];
+    let start = &start[..start.find("\n}\n").unwrap()];
+    assert!(start.contains("if native {") && start.contains(".spawn(move || native_frame::worker(q, &name)).expect(\"native GPU queue thread\");"));
+    assert!(start.contains("} else {") && start.contains("Box::new(move || worker(q, &name))"), "the old worker only on the selector-off arm");
+    assert!(start.find("native_frame::worker(q, &name)").unwrap() < start.find("} else {").unwrap() && start.find("} else {").unwrap() < start.find("Box::new(move || worker(q, &name))").unwrap());
     // This test process never selected the native reader, so nothing built a spine.
     assert!(snapshot().is_none());
 }

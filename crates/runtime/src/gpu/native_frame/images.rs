@@ -2683,8 +2683,11 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         }
     }
 
-    fn dispatch_fill(&mut self, io: &mut Io<'_>, r: GuestRange, word: u32, byte: Option<u8>, receipt: Option<issue::seam::RecordedFill>) {
-        self.publish_fill(io, r, word, byte, receipt);
+    fn dispatch_fill(
+        &mut self, io: &mut Io<'_>, r: GuestRange, word: u32, byte: Option<u8>, receipt: Option<issue::seam::RecordedFill>,
+        regs: Option<metaclear::ClearRegs>,
+    ) {
+        self.publish_fill(io, r, word, byte, receipt, regs);
     }
 
     fn memory_written(&mut self, r: GuestRange) {
@@ -2798,13 +2801,21 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn meta_filled(&mut self, r: GuestRange, word: u32) {
-        self.refills.meta.add(r.base, r.base.saturating_add(r.len), word);
+        self.meta_filled_with(r, word, None);
+    }
+
+    fn meta_filled_with(&mut self, r: GuestRange, word: u32, regs: Option<metaclear::ClearRegs>) {
+        self.refills.meta.add_with_regs(r.base, r.base.saturating_add(r.len), word, regs);
         self.refills.meta_writes.probe_note(r.base, r.base.saturating_add(r.len), "fill", Some(u64::from(word)));
         self.meta_carry_note(r.base, r.base.saturating_add(r.len));
         // The fill is a GPU write of those bytes: the game's memory does not hold them (`images/dcckeys.rs`).
         self.meta_writes_note(r.base, r.base.saturating_add(r.len));
         // A whole fill of a compressed surface's metadata with an uncompressed word makes its data bytes plain (`images/metastate.rs`, ALIAS-12).
         self.meta_fill_state(r, word);
+    }
+
+    fn texture_booker(&self, base: u64) -> Option<u64> {
+        self.dcc_booked_by(base)
     }
 
     fn memory_filled(&mut self, io: &mut Io<'_>, r: GuestRange, byte: u8) {

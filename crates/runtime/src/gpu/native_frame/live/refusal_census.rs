@@ -572,7 +572,7 @@ pub(super) fn observe_at(ring: &mut RefusedRing, booked: bool, command: Command,
     // The booking already holds the blocker as the reader's link (`Link::Blocker`, `LiveShared::book_command`); a reader booked some other way
     // still finds the thread's note.
     let blocked = match r.writer {
-        Some(Link::Blocker { queue, seq, packet }) => Some(Identity { queue, seq, packet }),
+        Some(Link::Blocker { queue, seq, packet } | Link::Booker { queue, seq, packet }) => Some(Identity { queue, seq, packet }),
         _ => take_blocked_read(r).map(|note| note.writer),
     };
     let read = if blocked.is_some() { None } else { ReadWriter::capture(ring, r, latest) };
@@ -1065,5 +1065,33 @@ mod tests {
         assert!(rows[0].contains("observed=3 root=1 derived=1 linked=1 candidate=0 unresolved=1"), "{}", rows[0]);
         assert!(rows.iter().any(|r| r.contains("reason=unrun_writer_read cause=writer_unlinked")));
         assert!(take_blocked_read(&other).is_none());
+    }
+
+    /// Integration B1a (live17 H2 part 2): a `texture_dcc` hole whose booking carries `Link::Booker` (the texture was made `ProducerBooked`)
+    /// is derived from its booked writer's group, not a root of its own. A `texture_dcc` hole with no link stays a root under its name.
+    #[test]
+    fn a_producer_booked_texture_hole_is_derived_from_its_booked_writer() {
+        let mut ring = enabled_ring();
+        let writer = skipped(1, 0xa1, "image_unresolved", None);
+        book(&mut ring, Some(1), writer, &[], Command::Dispatch(0xa1));
+        let linked = skipped(2, 0, "texture_dcc", Some(Link::Booker { queue: writer.queue, seq: writer.seq, packet: writer.packet }));
+        book(&mut ring, Some(2), linked, &[], Command::Draw);
+        let alone = skipped(3, 0, "texture_dcc", None);
+        book(&mut ring, Some(3), alone, &[], Command::Draw);
+        let rows = Snapshot::take(&ring).expect("census").rows("cpu_stop");
+        assert!(rows[0].contains("observed=3 root=2 derived=1 linked=1 candidate=0 unresolved=0"), "{}", rows[0]);
+        assert!(rows.iter().any(|r| r.contains("reason=image_unresolved cause=- root=1 derived=1 linked=1")), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("reason=texture_dcc cause=- root=1 derived=0")), "{rows:?}");
+        // The ring follows the link for the STOP chain: the hole, then its writer, which is the root. The unlinked hole is the root itself.
+        let walk = ring.walk(&linked);
+        assert_eq!((walk.end, walk.steps.len()), (End::Root, 2));
+        assert_eq!(walk.steps.last().map(|s| s.name), Some("image_unresolved"));
+        assert_eq!((ring.walk(&alone).end, ring.walk(&alone).steps.len()), (End::Root, 1));
+        // A booker the census never saw is unresolved, not a root.
+        let mut lost = skipped(4, 0, "texture_dcc", Some(Link::Booker { queue: 64, seq: 99, packet: 0x4063 }));
+        observe(&mut ring, false, Command::Draw, &mut lost);
+        let rows = Snapshot::take(&ring).expect("census").rows("status");
+        assert!(rows.iter().any(|r| r.contains("group=unresolved reason=texture_dcc cause=writer_outside_census")), "{rows:?}");
+        assert_eq!(ring.walk(&lost).end, End::BlockerUnbooked { queue: 64, seq: 99, packet: 0x4063 });
     }
 }

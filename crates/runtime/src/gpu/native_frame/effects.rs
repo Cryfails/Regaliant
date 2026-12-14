@@ -18,6 +18,9 @@ pub(super) use dma_stream::{dma_source_encoding_proof, dma_source_seal_fixtures}
 #[cfg(test)]
 #[path = "effects_dma_tests.rs"]
 mod dma_stream_tests;
+#[cfg(test)]
+#[path = "effects_clear_regs_tests.rs"]
+mod clear_regs_tests;
 
 use super::reader::{Flow, Reader};
 use super::regs::{CTX_BASE, Regs, SH_BASE, SH_DWORDS, UC_BASE, UC_DWORDS};
@@ -123,6 +126,10 @@ pub trait Host: Send + Sync {
     fn rd64(&self, a: u64) -> u64;
     fn wr32(&self, a: u64, v: u32);
     fn wr64(&self, a: u64, v: u64);
+    /// The game's DB_DEPTH_CLEAR and DB_STENCIL_CLEAR as the command processor holds them for the packet whose `fill32` follows at once
+    /// (`ClearRegs::of` of the executor's register file; None when the game wrote no DB_DEPTH_CLEAR). Told just before each `fill32` of a
+    /// DMA fill, so a host that records the fill's metadata (`QueueHost`) keeps them with it. A host that keeps no fills drops them.
+    fn note_clear_regs(&self, _regs: Option<super::metaclear::ClearRegs>) {}
     fn fill32(&self, a: u64, v: u32, dwords: u64) {
         for i in 0..dwords {
             self.wr32(a + 4 * i, v);
@@ -276,6 +283,13 @@ pub trait LiveCp: Send + Sync {
     fn copy(&self, at: super::compute::At, dst: u64, src: u64, bytes: u64) -> Result<(), &'static str>;
     /// A fill of guest memory with `value` in the stream (DMA_DATA). Err: not recorded (named).
     fn fill(&self, at: super::compute::At, dst: u64, value: u32, bytes: u64) -> Result<(), &'static str>;
+    /// [`LiveCp::fill`] with the game's DB_DEPTH_CLEAR and DB_STENCIL_CLEAR as the command processor held them for this DMA packet
+    /// (`ClearRegs::of` of the executor's register file), for the metadata fill the image store records with the fill. A live queue that
+    /// records the fill passes them on; by default they are dropped.
+    fn fill_with(&self, at: super::compute::At, dst: u64, value: u32, bytes: u64, regs: Option<super::metaclear::ClearRegs>) -> Result<(), &'static str> {
+        let _ = regs;
+        self.fill(at, dst, value, bytes)
+    }
     /// A game GPU stamp in the stream at this place (`gamestamp`): a device timestamp after all earlier work (`top` false: RELEASE_MEM
     /// data_sel 3 and 4) or when the command processor reaches it (`top` true: COPY_DATA source 9 and 10). The booking for `Effect::Stamp`, or the
     /// refusal (named; the word is not written). None by default: no device stream measures it.
@@ -556,6 +570,9 @@ pub struct SparseHost {
     /// Tests of what the engine tells the game side (`Host::device_wrote`): None (the default) wants and keeps nothing, as `LiveHost` does;
     /// Some keeps every told range, in order, and counts the writes of unknown extent.
     told: Mutex<Option<(Vec<(u64, u64)>, u32)>>,
+    /// Tests of what the executor tells a host before a DMA fill (`Host::note_clear_regs`): None (the default) keeps nothing; Some keeps each
+    /// told value, in order (one per `fill32`, `None` for a packet that held no DB_DEPTH_CLEAR).
+    clear_told: Mutex<Option<Vec<Option<super::metaclear::ClearRegs>>>>,
 }
 
 impl Default for SparseHost {
@@ -578,6 +595,7 @@ impl Default for SparseHost {
             reserved: Mutex::new(Vec::new()),
             committed: Mutex::new(Vec::new()),
             told: Mutex::new(None),
+            clear_told: Mutex::new(None),
         }
     }
 }
@@ -586,6 +604,16 @@ impl SparseHost {
     /// Keeps (true) or drops and stops wanting (false) what the engine tells the host its work wrote (tests).
     pub fn keep_told(&self, on: bool) {
         *self.told.lock() = on.then(|| (Vec::new(), 0));
+    }
+
+    /// Keeps (true) or drops (false) the clear registers the executor tells before each DMA fill (tests).
+    pub fn keep_clear_regs(&self, on: bool) {
+        *self.clear_told.lock() = on.then(Vec::new);
+    }
+
+    /// The clear registers told since the last take (tests), one per DMA fill; emptied.
+    pub fn take_clear_regs(&self) -> Vec<Option<super::metaclear::ClearRegs>> {
+        self.clear_told.lock().as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// The ranges and the count of unknown writes told since the last take (tests); emptied.
@@ -650,6 +678,12 @@ impl SparseHost {
 }
 
 impl Host for SparseHost {
+    fn note_clear_regs(&self, regs: Option<super::metaclear::ClearRegs>) {
+        if let Some(told) = self.clear_told.lock().as_mut() {
+            told.push(regs);
+        }
+    }
+
     fn device_wrote(&self, start: u64, end: u64) {
         if let Some((v, _)) = self.told.lock().as_mut() {
             v.push((start, end));
@@ -1348,10 +1382,11 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                     }
                 } else if let Some(l) = &live {
                     // Behind recorded GPU work: in the stream, at its place.
-                    if let Err(n) = l.fill(self.reader_at(self.cur_packet), dst, v, bytes / 4 * 4) {
+                    if let Err(n) = l.fill_with(self.reader_at(self.cur_packet), dst, v, bytes / 4 * 4, self.dma_clear_regs()) {
                         self.note_skip(n);
                     }
                 } else {
+                    self.host.note_clear_regs(self.dma_clear_regs());
                     self.host.fill32(dst, v, bytes / 4);
                 }
             }
@@ -1454,6 +1489,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                     if <D::WhatIf as Policy>::ENABLED {
                         self.observe_dma_check(Check::DmaStreamFill, 0, Outcome::NotApplicable("replay_has_no_live_cp"), None);
                     }
+                    self.host.note_clear_regs(self.dma_clear_regs());
                     self.host.fill32(dst, v, (bytes / 4).max(1));
                 }
             }

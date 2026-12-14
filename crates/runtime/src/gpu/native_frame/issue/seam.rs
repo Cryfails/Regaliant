@@ -3305,9 +3305,13 @@ pub trait ImageStore {
         false
     }
     /// A proved dispatch publishes its exact write and both fill records in one store call.
-    fn dispatch_fill(&mut self, io: &mut Io<'_>, r: GuestRange, word: u32, byte: Option<u8>, _receipt: Option<RecordedFill>) {
+    /// `regs`: the game's DB_DEPTH_CLEAR and DB_STENCIL_CLEAR as the command processor held them for this dispatch (`ClearRegs::of`).
+    fn dispatch_fill(
+        &mut self, io: &mut Io<'_>, r: GuestRange, word: u32, byte: Option<u8>, _receipt: Option<RecordedFill>,
+        regs: Option<super::super::metaclear::ClearRegs>,
+    ) {
         self.memory_written(r);
-        self.meta_filled(r, word);
+        self.meta_filled_with(r, word, regs);
         if let Some(byte) = byte { self.memory_filled(io, r, byte); }
     }
 
@@ -3324,6 +3328,21 @@ pub trait ImageStore {
     /// (`native_frame/metaclear.rs`). Nothing by default.
     fn meta_filled(&mut self, r: GuestRange, word: u32) {
         let _ = (r, word);
+    }
+    /// [`ImageStore::meta_filled`] with the game's clear registers as the command processor held them for the fill's own command
+    /// (`metaclear::ClearRegs::of`, from the register file of the dispatch or DMA packet, never from another draw): a reader with no draw
+    /// beside it (a sampled read of a depth image) names the value an interior HTILE word or the stencil half of a stencil-results word
+    /// stands for from them. None: the command held no DB_DEPTH_CLEAR the game wrote. By default the registers are dropped.
+    fn meta_filled_with(&mut self, r: GuestRange, word: u32, regs: Option<super::super::metaclear::ClearRegs>) {
+        let _ = regs;
+        self.meta_filled(r, word)
+    }
+    /// The command (the ledger's key, `compute::cmd_name`; `u64::MAX` is the CP) a `DccStart::ProducerBooked` texture at `base` waited on when it was
+    /// made, for the census and the STOP chain to link the texture's hole to its booked writer (`images/dcckeys.rs` `dcc_booked_by`). None: the
+    /// texture was not made so, or no command was recorded for it. Live engine only; nothing by default.
+    fn texture_booker(&self, base: u64) -> Option<u64> {
+        let _ = base;
+        None
     }
     /// One line on what a fill did or why the proof refused it (for the frame's text). Nothing by default.
     fn note_fill(&mut self, line: String) {

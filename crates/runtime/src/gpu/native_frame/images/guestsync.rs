@@ -608,6 +608,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     pub(super) fn publish_fill(
         &mut self, io: &mut Io<'_>, r: GuestRange, word: u32, byte: Option<u8>, receipt: Option<issue::seam::RecordedFill>,
+        regs: Option<super::metaclear::ClearRegs>,
     ) {
         let end = r.base.saturating_add(r.len);
         let receipt = receipt.filter(|_| self.contents.ledger.track && !D::SAVED_REPLAY);
@@ -639,7 +640,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // write while its original reservation still names the open batch.
             io.rec.publish_arena_word(f, stamp);
         }
-        self.meta_filled(r, word);
+        self.meta_filled_with(r, word, regs);
         if let Some(byte) = byte {
             self.memory_filled(io, r, byte);
             // The clear stamps an existing image after the fill, yet both hold the fill's bytes. Keep the ordered origin, as creation does.
@@ -2168,7 +2169,7 @@ mod tests {
         images.set_command(fill.at.cmd());
         let mut recorder = ClearRecorder::default();
         let mut io = Io { arena: &OrderedFills(version), rec: &mut recorder, holes: &mut Sink };
-        images.dispatch_fill(&mut io, range, word, None, Some(fill));
+        images.dispatch_fill(&mut io, range, word, None, Some(fill), None);
         assert!(recorder.0.is_empty());
     }
 
@@ -3196,13 +3197,13 @@ mod tests {
         };
         let first = make(2635, a, 0, 1);
         s.set_command(first.at.cmd());
-        s.dispatch_fill(&mut io, a, 0, Some(0), Some(first));
+        s.dispatch_fill(&mut io, a, 0, Some(0), Some(first), None);
         assert_eq!(s.guest_sync_refusal_of(&Reader(1), left), None);
         assert_eq!(s.guest_sync_refusal_of(&Reader(1), a), None);
         assert_eq!(s.guest_sync_refusal_of(&Reader(1), owner), refusal);
         let second = make(2647, b, 0x1122_3344, 2);
         s.set_command(second.at.cmd());
-        s.dispatch_fill(&mut io, b, second.word, None, Some(second));
+        s.dispatch_fill(&mut io, b, second.word, None, Some(second), None);
         assert_eq!(s.guest_sync_refusal_of(&Reader(1), owner), refusal);
         assert_eq!(s.guest_sync_refusal_of(&Reader(2), owner), None);
         assert!(!s.guest_sync_owed_of(&Reader(2), owner));
@@ -3216,7 +3217,7 @@ mod tests {
         let stale = make(2648, b, 0, 2);
         s.set_command(stale.at.cmd());
         s.memory_written(GuestRange { base: b.base, len: 1 });
-        s.dispatch_fill(&mut io, b, 0, Some(0), Some(stale));
+        s.dispatch_fill(&mut io, b, 0, Some(0), Some(stale), None);
         assert_eq!(s.guest_sync_refusal_of(&Reader(2), right), refusal);
         assert!(rec.0.is_empty());
         s.memory_write_unknown();
@@ -3274,7 +3275,7 @@ mod tests {
             };
             s.set_command(at.cmd());
             let mut io = Io { arena: &Ordered(ordered), rec: &mut rec, holes: &mut Sink };
-            s.dispatch_fill(&mut io, range, 0, Some(0), with_receipt.then_some(fill));
+            s.dispatch_fill(&mut io, range, 0, Some(0), with_receipt.then_some(fill), None);
             assert_eq!(rec.batch, 7 + u64::from(want_clear));
             if ordered && with_receipt {
                 let stamp = s.contents.ledger.homes.single_arena_stamp(range.base, range.base + range.len).unwrap();
@@ -3331,7 +3332,7 @@ mod tests {
         // Control: Arena homes without a recorded receipt are not a proof, bound or refused owner or not.
         assert_eq!(s.fill_cover_why(&Reader(2), base, b.base, stamp), Err("no_fills"));
         s.set_command(first.at.cmd());
-        s.dispatch_fill(&mut io, a, 0, Some(0), Some(first));
+        s.dispatch_fill(&mut io, a, 0, Some(0), Some(first), None);
         // The bound, refused owner does not obstruct the exact ordered clip.
         assert_eq!(s.fill_cover_why(&Reader(1), base, b.base, stamp), Ok(()));
         // Unordered receipt, and a clip that reaches bytes the receipt does not cover, stay refused.
@@ -3403,7 +3404,7 @@ mod tests {
                     },
                 };
                 s.set_command(fill.at.cmd());
-                s.dispatch_fill(&mut io, r, word, Some(word.to_le_bytes()[0]), Some(fill));
+                s.dispatch_fill(&mut io, r, word, Some(word.to_le_bytes()[0]), Some(fill), None);
             }
             // The owner's whole layer, as `layer_verdict_with` asks: the first piece (fill a, zero) and the second (fill b).
             let query = Prt { hole, order };
@@ -3463,7 +3464,7 @@ mod tests {
         for (seq, r, version) in [(0xa4b, a, 1), (0xa57, b, 2)] {
             let f = make(seq, r, version);
             s.set_command(f.at.cmd());
-            s.dispatch_fill(&mut io, r, 0, Some(0), Some(f));
+            s.dispatch_fill(&mut io, r, 0, Some(0), Some(f), None);
         }
         assert_eq!(verdict(&s, &Reader(2), base), Verdict::Arena);
         // Compressed: the clip route is off, the whole-layer cover is not.
@@ -3533,7 +3534,7 @@ mod tests {
                 },
             };
             s.set_command(first.at.cmd());
-            s.dispatch_fill(&mut io, a, 0, Some(0), Some(first));
+            s.dispatch_fill(&mut io, a, 0, Some(0), Some(first), None);
             assert_eq!(s.guest_sync_refusal_of(&Reader(1), left), None, "dcc {dcc}");
             assert_eq!(s.guest_sync_refusal_of(&Reader(1), a), None, "dcc {dcc}");
             assert!(s.guest_sync_layers::<true>(&Reader(1), left, None).unwrap().is_empty(), "dcc {dcc}: nothing is exported");
@@ -3616,7 +3617,7 @@ mod tests {
                 },
             };
             s.set_command(fill.at.cmd());
-            s.dispatch_fill(&mut io, range, 0, Some(0), Some(fill));
+            s.dispatch_fill(&mut io, range, 0, Some(0), Some(fill), None);
         }
         let end = base + 4 * stride;
         assert_eq!(s.fill_over(base, end), Some(0));
@@ -3684,7 +3685,7 @@ mod tests {
             },
         };
         s.set_command(at.cmd());
-        s.dispatch_fill(&mut io, range, 0, Some(0), Some(fill));
+        s.dispatch_fill(&mut io, range, 0, Some(0), Some(fill), None);
         let mut e = entry(base, layout, 1, 4);
         e.image = vk::Image::from_raw(12);
         e.format = vk::Format::R32_UINT;
@@ -3759,7 +3760,7 @@ mod tests {
             let mut rec = NoteRecorder::default();
             let mut io = Io { arena: &Reader(1), rec: &mut rec, holes: &mut Sink };
             s.set_command(f.at.cmd());
-            s.dispatch_fill(&mut io, fill, 0, Some(0), Some(f));
+            s.dispatch_fill(&mut io, fill, 0, Some(0), Some(f), None);
             let stamp = s.contents.ledger.homes.single_arena_stamp(fill.base, fill.base + fill.len).unwrap();
             if fill == owner {
                 assert_eq!(s.guest_sync_refusal_of(&Reader(1), owner), None, "a fill newer than the draw alone is the arena's");
@@ -3845,7 +3846,7 @@ mod tests {
             let mut rec = NoteRecorder::default();
             let mut io = Io { arena: &Live(1), rec: &mut rec, holes: &mut Sink };
             s.set_command(f.at.cmd());
-            s.dispatch_fill(&mut io, owner, 0, Some(0), Some(f));
+            s.dispatch_fill(&mut io, owner, 0, Some(0), Some(f), None);
             let stamp = s.contents.ledger.homes.single_arena_stamp(base, end).unwrap();
             // The clear `memory_filled` records, stamped after the fill (its rows and producer: no device here).
             s.contents.ledger.record_levels(base, 0, 0, (0, 1));
@@ -3947,7 +3948,7 @@ mod tests {
             let mut rec = NoteRecorder::default();
             let mut io = Io { arena: &Live(1), rec: &mut rec, holes: &mut Sink };
             s.set_command(f.at.cmd());
-            s.dispatch_fill(&mut io, owner, 0, Some(0), Some(f));
+            s.dispatch_fill(&mut io, owner, 0, Some(0), Some(f), None);
             let stamp = s.contents.ledger.homes.single_arena_stamp(base, end).unwrap();
             s.contents.ledger.record_levels(base, 0, 0, (0, 1));
             s.contents.ledger.color_producer(base, (0, 0), (0, 1), ColorStore::Transfer { recording: CLEAR });
@@ -4035,7 +4036,7 @@ mod tests {
             let mut rec = NoteRecorder::default();
             let mut io = Io { arena, rec: &mut rec, holes: &mut Sink };
             s.set_command(f.at.cmd());
-            s.dispatch_fill(&mut io, owner, 0, Some(0), Some(f));
+            s.dispatch_fill(&mut io, owner, 0, Some(0), Some(f), None);
             let stamp = s.contents.ledger.homes.single_arena_stamp(base, end).unwrap();
             s.contents.ledger.record_levels(base, 0, 0, (0, 1));
             s.contents.ledger.color_producer(base, (0, 0), (0, 1), ColorStore::Transfer { recording: CLEAR });
@@ -5163,5 +5164,52 @@ mod tests {
             }
         }
         assert!(compared > 100_000, "compared {compared}");
+    }
+
+    /// Integration B1a (live17 Z): the game's clear registers ride into the pending fill table with every fill the store is told of (a dispatch
+    /// fill, a CP or DMA fill), and the sampled depth read names the interior depth and the stencil value from them: an interior depth word
+    /// and a stencil-results word now read as clears of the game's values. Must change nothing: a fill told without registers has none and
+    /// those words keep their refusals; a later fill over the same bytes takes the place of both the word and the registers.
+    #[test]
+    fn a_fill_keeps_the_game_clear_registers_and_a_sampled_depth_read_clears_to_them() {
+        use crate::gpu::native_frame::images::depth_layout::sampled_parts;
+        use crate::gpu::native_frame::images::sparse::depth_remap::TileWord;
+        use crate::gpu::native_frame::metaclear::{self, ClearRegs, Found};
+        let regs = |depth: f32, stencil: Option<u32>| ClearRegs { depth_bits: depth.to_bits(), stencil_clear: stencil };
+        let (a, b, c) = (0x1031_0000_00u64, 0x1032_0000_00u64, 0x1033_0000_00u64);
+        let range = |base: u64| GuestRange { base, len: 0x1000 };
+        let mut s = CensusImages::with_diagnostics();
+        let arena = OrderedFills(0);
+        let mut rec = NoteRecorder::default();
+        let held = |s: &CensusImages, base: u64| match s.refills.meta.find(base, base + 0x1000) {
+            Found::Whole(fill) => (fill, s.refills.meta.regs_of(&fill)),
+            other => panic!("{other:?}"),
+        };
+        let (d32, d32s8) = (vk::Format::D32_SFLOAT, vk::Format::D32_SFLOAT_S8_UINT);
+        let half = metaclear::htile_word(0.5, false);
+        let half_and_stencil = metaclear::htile_word(0.5, true);
+        {
+            // A dispatch's fill, with the registers its dispatch held: an interior depth.
+            let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut Sink };
+            s.dispatch_fill(&mut io, range(a), half, None, None, Some(regs(0.5, None)));
+        }
+        let (fill, held_regs) = held(&s, a);
+        assert_eq!(held_regs, Some(regs(0.5, None)));
+        assert_eq!(sampled_parts(fill.word, d32, false, held_regs).map(|p| p.depth), Ok(TileWord::Clear(0.5f32.to_bits())));
+        // A CP or DMA fill (the plain metadata route), with a stencil register: a stencil-results word clears both aspects.
+        s.meta_filled_with(range(b), half_and_stencil, Some(regs(0.5, Some(7))));
+        let (fill, held_regs) = held(&s, b);
+        let parts = sampled_parts(fill.word, d32s8, true, held_regs).unwrap();
+        assert_eq!((parts.depth, parts.stencil, parts.stencil_clear), (TileWord::Clear(0.5f32.to_bits()), Some(TileWord::Clear(7)), 7));
+        // A fill told without registers has none, and the same words keep the refusals they had.
+        s.meta_filled(range(c), half);
+        let (fill, held_regs) = held(&s, c);
+        assert_eq!(held_regs, None);
+        assert!(sampled_parts(fill.word, d32, false, held_regs).is_err());
+        assert!(sampled_parts(half_and_stencil, d32s8, true, held_regs).is_err());
+        // A later fill over the same bytes replaces the word and the registers; the other bytes keep theirs.
+        s.meta_filled_with(range(a), 0, None);
+        assert_eq!(held(&s, a).1, None);
+        assert_eq!(held(&s, b).1, Some(regs(0.5, Some(7))));
     }
 }

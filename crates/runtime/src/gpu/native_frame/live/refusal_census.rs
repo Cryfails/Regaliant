@@ -809,9 +809,10 @@ impl UnprovenBook {
         let kind = &mut self.by_kind[command.kind()];
         *kind = kind.saturating_add(1);
         for reason in reasons {
+            let room = self.reasons.len() < UNPROVEN_REASONS;
             match self.reasons.get_mut(reason.kind.as_str()) {
                 Some(n) => *n = n.saturating_add(1),
-                None if self.reasons.len() < UNPROVEN_REASONS => {
+                None if room => {
                     self.reasons.insert(reason.kind.clone(), 1);
                 }
                 None => self.reasons_dropped = self.reasons_dropped.saturating_add(1),

@@ -208,7 +208,7 @@ pub(in crate::gpu::native_frame::images) fn device_report(ms_scratch: Option<vk:
     let msaa_transfer = ms_scratch.map_or(vk::SampleCountFlags::empty(), |format| unsafe {
         c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage(), vk::ImageCreateFlags::empty())
     }.map_or(vk::SampleCountFlags::empty(), |f| f.sample_counts));
-    MemoryReport { heaps, max_image_dimension_2d: c.limits.max_image_dimension_2d, msaa_transfer }
+    MemoryReport { heaps, max_image_dimension_2d: c.limits.max_image_dimension2_d, msaa_transfer }
 }
 
 /// The bytes a frame's composes may take in all: the share of the room of the device local heap with the most room (see the module text), 0 when the report names

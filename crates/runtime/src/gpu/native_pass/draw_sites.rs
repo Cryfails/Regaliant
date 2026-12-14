@@ -545,9 +545,10 @@ impl SiteRow {
             SiteOutcome::NoCall => self.no_call = self.no_call.saturating_add(1),
             SiteOutcome::Refused(name) => {
                 self.refused = self.refused.saturating_add(1);
+                let room = self.refusals.len() < SITE_REFUSALS;
                 match self.refusals.iter_mut().find(|(known, _)| *known == name) {
                     Some((_, count)) => *count = count.saturating_add(1),
-                    None if self.refusals.len() < SITE_REFUSALS => self.refusals.push((name, 1)),
+                    None if room => self.refusals.push((name, 1)),
                     // (A name past the cap is in `refused` and in no list.)
                     None => {}
                 }

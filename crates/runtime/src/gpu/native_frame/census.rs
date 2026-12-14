@@ -125,6 +125,9 @@ impl Host for MirrorHost {
         self.inner.wr64(a, v);
         self.mirror(a, &v.to_le_bytes());
     }
+    fn note_clear_regs(&self, regs: Option<super::metaclear::ClearRegs>) {
+        self.inner.note_clear_regs(regs);
+    }
     fn fill32(&self, a: u64, v: u32, dwords: u64) {
         self.inner.fill32(a, v, dwords);
         if dwords <= 1 << 20 {

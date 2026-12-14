@@ -526,6 +526,11 @@ fn layers_of(read: Read) -> Result<Range<u32>, &'static str> {
     Ok(read.layers.0..end)
 }
 
+/// Pins the colour attachments the pass loads (image regions only). No buffer is read here, so there is no upload of the CPU's bytes into an
+/// engine-owned copy (`resolve::upload_cpu_bytes` answers 0 for an image region: a Vulkan image holds no bytes the CPU wrote into guest
+/// memory, only the image store's own upload, `images`). `buffer_use(TransferDst)` therefore never runs from this file, so none runs inside a
+/// rendering instance (vkCmdCopyBuffer is not allowed inside one). A buffer pin added here must record its upload before the instance begins,
+/// or refuse as before.
 pub(super) fn pin_loads(cx: &mut Ctx<'_>, at: At, loads: &[Option<Read>], area: CoverRect) -> Result<(), &'static str> {
     use super::super::resource::{Access, Dependency};
     if loads.iter().all(Option::is_none) { return Ok(()); }

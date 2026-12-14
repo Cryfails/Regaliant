@@ -1940,11 +1940,16 @@ pub enum Found {
     Partial(MetaFill),
 }
 
-/// The clear registers the game had set when a metadata fill was recorded: DB_DEPTH_CLEAR (the bits of an f32) and, when the register is
-/// proven, DB_STENCIL_CLEAR (the clear value is bits 7:0). An HTILE word is only the fast-clear word of a value (PAL `Gfx9Htile::GetClearValue`,
-/// Mesa `HTILE_Z_CLEAR_REG`: "The DB register contain the full clear values"), so a reader that has no draw beside it (a sampled read of the
-/// depth image) needs these to name the value an interior depth word or the stencil half of a stencil-results word stands for. They are kept
-/// with the fill, never read later: a later register write must not change a value an earlier fill was made with.
+/// The clear registers the game had set when a metadata fill was recorded: DB_DEPTH_CLEAR (the bits of an f32) and DB_STENCIL_CLEAR (the clear
+/// value is bits 7:0), each kept when the game wrote it, whatever the other one is. An HTILE word is only the fast-clear word of a value (PAL
+/// `Gfx9Htile::GetClearValue`, Mesa `HTILE_Z_CLEAR_REG`: "The DB register contain the full clear values"), so a reader that has no draw beside
+/// it (a sampled read of the depth image) needs these to name the value an interior depth word or the stencil half of a stencil-results word
+/// stands for. They are kept with the fill, never read later: a later register write must not change a value an earlier fill was made with.
+///
+/// DB_DEPTH_CLEAR never written is `depth_bits == DEPTH_UNWRITTEN` (read it with [`ClearRegs::depth`]): a quiet NaN, which no clear depth is
+/// (every reader judges a depth outside 0..=1 by `htile_parts` as `CLEAR_INEXACT`, and a stencil-results word is then read against 0.0 and 1.0),
+/// so a fill made with only the stencil register still names its stencil value. The field stays a bare `u32` only because the readers of
+/// other lanes name it; the next round that touches them makes it an `Option`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClearRegs {
     pub depth_bits: u32,
@@ -1952,14 +1957,25 @@ pub struct ClearRegs {
 }
 
 impl ClearRegs {
-    /// The clear registers `regs` holds now. None when DB_DEPTH_CLEAR was never written (no value is known: no source gives the hardware's
-    /// value of a register nothing wrote). DB_STENCIL_CLEAR is None when it was never written. Cost: two register reads.
+    /// `depth_bits` of a fill whose DB_DEPTH_CLEAR the game never wrote: the quiet NaN of an f32.
+    pub const DEPTH_UNWRITTEN: u32 = 0x7FC0_0000;
+
+    /// The clear registers `regs` holds now. Each register stands on its own: DB_DEPTH_CLEAR is `DEPTH_UNWRITTEN` and DB_STENCIL_CLEAR None when
+    /// the game never wrote that one, and only a file that wrote neither gives None (no value is known: no source gives the hardware's value of
+    /// a register nothing wrote). Cost: two register reads.
     pub fn of(regs: &super::regs::Regs) -> Option<ClearRegs> {
         use super::targets::depth_block::{DB_DEPTH_CLEAR, DB_STENCIL_CLEAR};
-        regs.proven_addr(DB_DEPTH_CLEAR).then(|| ClearRegs {
-            depth_bits: regs.by_addr(DB_DEPTH_CLEAR),
-            stencil_clear: regs.proven_addr(DB_STENCIL_CLEAR).then(|| regs.by_addr(DB_STENCIL_CLEAR) & 0xFF),
-        })
+        let depth = regs.proven_addr(DB_DEPTH_CLEAR).then(|| regs.by_addr(DB_DEPTH_CLEAR));
+        let stencil_clear = regs.proven_addr(DB_STENCIL_CLEAR).then(|| regs.by_addr(DB_STENCIL_CLEAR) & 0xFF);
+        if depth.is_none() && stencil_clear.is_none() {
+            return None;
+        }
+        Some(ClearRegs { depth_bits: depth.unwrap_or(Self::DEPTH_UNWRITTEN), stencil_clear })
+    }
+
+    /// The DB_DEPTH_CLEAR bits the game wrote, or None when it never did.
+    pub fn depth(&self) -> Option<u32> {
+        (self.depth_bits != Self::DEPTH_UNWRITTEN).then_some(self.depth_bits)
     }
 }
 
@@ -2963,20 +2979,55 @@ mod tests {
         assert!(big.regs.len() < 40, "dead entries are swept: {}", big.regs.len());
     }
 
-    /// `ClearRegs::of`: no value is known for a register nothing wrote; the stencil register is read only when proven, bits 7:0 only.
+    /// `ClearRegs::of`: each register stands on its own. A register nothing wrote has no value (the depth one reads as `DEPTH_UNWRITTEN`, the
+    /// stencil one as None); the stencil register is read only when proven, bits 7:0 only; a file that wrote neither gives None.
     #[test]
     fn clear_registers_are_read_only_where_the_game_wrote_them() {
         use super::super::regs::{Regs, Space};
         use super::super::targets::depth_block::{DB_DEPTH_CLEAR, DB_STENCIL_CLEAR};
         let idx = |a: u32| (a - 0x28000) / 4;
         let mut regs = Regs::unwritten();
-        assert_eq!(ClearRegs::of(&regs), None);
+        assert_eq!(ClearRegs::of(&regs), None, "neither written: no value is known");
         regs.set(Space::Ctx, idx(DB_STENCIL_CLEAR), 0xFFFF_FF05);
-        assert_eq!(ClearRegs::of(&regs), None, "the depth register decides: nothing wrote it");
+        let stencil_only = ClearRegs::of(&regs).expect("a stencil-only fast clear still carries DB_STENCIL_CLEAR");
+        assert_eq!(stencil_only, ClearRegs { depth_bits: ClearRegs::DEPTH_UNWRITTEN, stencil_clear: Some(5) });
+        assert_eq!((stencil_only.depth(), stencil_only.stencil_clear), (None, Some(5)), "each register is Some or None on its own, bits 7:0 only");
         regs.set(Space::Ctx, idx(DB_DEPTH_CLEAR), 0.5f32.to_bits());
         assert_eq!(ClearRegs::of(&regs), Some(ClearRegs { depth_bits: 0.5f32.to_bits(), stencil_clear: Some(5) }));
+        // Must change nothing: a file that wrote the depth register gives what it gave before, with or without the stencil one.
         let mut only_depth = Regs::unwritten();
         only_depth.set(Space::Ctx, idx(DB_DEPTH_CLEAR), 1.0f32.to_bits());
-        assert_eq!(ClearRegs::of(&only_depth), Some(ClearRegs { depth_bits: 1.0f32.to_bits(), stencil_clear: None }));
+        let depth_only = ClearRegs::of(&only_depth).unwrap();
+        assert_eq!(depth_only, ClearRegs { depth_bits: 1.0f32.to_bits(), stencil_clear: None });
+        assert_eq!((depth_only.depth(), depth_only.stencil_clear), (Some(1.0f32.to_bits()), None));
+        // Every value the depth register can hold keeps its bits (and its meaning) except the one NaN that stands for "never written", which no
+        // clear depth is.
+        for bits in [0u32, 1, 0x3F80_0000, 0x4000_0000, 0xBF80_0000, 0x7F80_0000, 0x7FC0_0001, 0xFFFF_FFFF] {
+            let mut regs = Regs::unwritten();
+            regs.set(Space::Ctx, idx(DB_DEPTH_CLEAR), bits);
+            assert_eq!(ClearRegs::of(&regs).map(|r| (r.depth_bits, r.depth())), Some((bits, Some(bits))), "{bits:#x}");
+        }
+    }
+
+    /// A fill recorded with only the stencil register keeps it with the fill, as one made with both does; a reader that judges the depth word
+    /// finds no usable depth value in it (`htile_parts` refuses `CLEAR_INEXACT` for it, so the readers try 0.0 and 1.0 as they do for any
+    /// value no word matches).
+    #[test]
+    fn a_stencil_only_fill_keeps_its_stencil_register_and_names_no_depth() {
+        use super::super::regs::{Regs, Space};
+        use super::super::targets::depth_block::DB_STENCIL_CLEAR;
+        let mut regs = Regs::unwritten();
+        regs.set(Space::Ctx, (DB_STENCIL_CLEAR - 0x28000) / 4, 0x7);
+        let kept = ClearRegs::of(&regs).unwrap();
+        let mut p = Pending::default();
+        p.add_with_regs(0x1000, 0x2000, 0xF0, Some(kept));
+        let Found::Whole(fill) = p.find(0x1000, 0x2000) else { panic!("whole") };
+        assert_eq!(p.regs_of(&fill), Some(kept));
+        assert_eq!(p.regs_of(&fill).and_then(|r| r.stencil_clear), Some(7));
+        assert_eq!(htile_parts(0xFFFC_000F, kept.depth_bits, 7, false, vk::Format::D32_SFLOAT_S8_UINT), Err(name::CLEAR_INEXACT));
+        // The depth value a reader tries instead still reads the stencil value the fill carried.
+        let word = htile_word(1.0, true);
+        let parts = htile_parts(word, 1.0f32.to_bits(), 7, false, vk::Format::D32_SFLOAT_S8_UINT).unwrap();
+        assert_eq!(parts.stencil_value, 7);
     }
 }

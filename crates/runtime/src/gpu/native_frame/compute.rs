@@ -2935,6 +2935,55 @@ pub trait CsGpu {
     fn max_group_count(&self) -> [u32; 3] {
         [u32::MAX; 3]
     }
+    /// The lane's ring of staged CPU bytes (`Resolver::staging`), for an upload into an engine-owned copy (`upload_scope`). None: a
+    /// lane with no device ring (a stand-in).
+    fn staging_ring(&mut self) -> Option<&mut super::resolve::StagingRing> {
+        None
+    }
+    /// What the queue says about a CPU upload: whether a CP effect of any queue is still to be written over a range, and whether the
+    /// device wrote the game's own window in place (`UploadGate`). None: a lane that cannot say (a replay lane has no queue), so no
+    /// upload is made and the read keeps its refusal.
+    fn upload_gate(&self) -> Option<UploadGate> {
+        None
+    }
+    /// Runs `f` with the uploader of the command buffer `cb` (the one being recorded: `StagedCopy`): the CPU bytes of a read that the
+    /// device sees through an engine-owned copy are staged and copied before the read is recorded. Returns whether `f` ran: false
+    /// when the lane has no ring or no gate, and the caller then takes the pin with no upload (the old refusal).
+    /// Cost: nothing but the two answers above; the caller asks only after a pin was refused.
+    fn upload_scope(&mut self, cb: vk::CommandBuffer, f: &mut dyn FnMut(&mut dyn super::resolve::RunUploader)) -> bool {
+        let Some(gate) = self.upload_gate() else { return false };
+        let Some(ring) = self.staging_ring() else { return false };
+        let mut up = super::resolve::StagedCopy { cb, cp_pending: &*gate.cp_pending, in_place: &gate.in_place, ring };
+        f(&mut up);
+        true
+    }
+}
+
+/// A pin refused with `refused` is taken once more with the uploader of the lane when the lane has one (`CsGpu::upload_scope`): `staged`
+/// runs `resolve::pin_buffer_input_with` / `pin_copy_source_with`, which upload the CPU's bytes only where the refusal is the three names
+/// memory can answer and every guard holds, and answers the original refusal otherwise. A lane with no uploader answers `refused`.
+fn stage_after_refusal<T>(
+    refused: &'static str,
+    scope: impl FnOnce(&mut dyn FnMut(&mut dyn super::resolve::RunUploader)) -> bool,
+    staged: impl FnOnce(&mut dyn super::resolve::RunUploader) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    let (mut staged, mut out) = (Some(staged), None);
+    scope(&mut |up| {
+        if let Some(staged) = staged.take() {
+            out = Some(staged(up));
+        }
+    });
+    out.unwrap_or(Err(refused))
+}
+
+/// The queue's side of an upload of CPU bytes (`CsGpu::upload_gate`). Both answers are read with no history lock held.
+#[derive(Clone)]
+pub struct UploadGate {
+    /// A CP effect (a RELEASE_MEM label, a stamp, a deferred word) of any queue is still to be written over `start..end` and the read
+    /// being recorded is not ordered after it (`Spine::gpu_read_hits_cp_effect` for the recording slot).
+    pub cp_pending: Arc<dyn Fn(u64, u64) -> bool + Send + Sync>,
+    /// The device wrote the game's own window in place, so memory holds a finished write (`RecordedWrite::host_destination`).
+    pub in_place: fn(&super::resource::RecordedWrite) -> bool,
 }
 
 fn class_of(kind: rdna::format::Num) -> NumClass {
@@ -9642,8 +9691,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 for &(bytes, _) in clips.as_deref().unwrap_or(&all) {
                     let device = super::ranges::command_buffer_clip(placed.range, buffer, bytes)
                         .ok_or_else(|| Why::at("resource_missing_backing", bytes.base))?;
-                    super::resolve::pin_buffer_input(cx.io.arena, &*cx.images, consumer, bytes, device)
-                        .map_err(|why| Why::at(why, bytes.base))?;
+                    // A read refused only because the CPU's bytes have no version, over an engine-owned copy, is staged and copied
+                    // into the copy on this command buffer (outside any rendering instance: a dispatch has none) and pinned once more.
+                    match super::resolve::pin_buffer_input(cx.io.arena, &*cx.images, consumer, bytes, device) {
+                        Ok(()) => {}
+                        Err(refused) => stage_after_refusal(refused, |f| self.gpu.upload_scope(cb, f), |up| {
+                            super::resolve::pin_buffer_input_with(cx.io.arena, &mut *cx.images, &mut *cx.io.rec, up, consumer, bytes, device)
+                        }).map_err(|why| Why::at(why, bytes.base))?,
+                    }
                 }
             }
             if cx.io.rec.write_claims().and_then(|claims| claims.operation(*at, 0)) != Ok(consumer)
@@ -9714,9 +9769,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             }),
                             _ => None,
                         });
-                        if let Some(buffer) = source
-                            && let Ok(origin) = super::resolve::pin_copy_source(cx, op, copy.src, buffer)
-                        {
+                        let pinned = source.map(|buffer| match super::resolve::pin_copy_source(cx, op, copy.src, buffer) {
+                            Ok(origin) => Ok(origin),
+                            Err(refused) => stage_after_refusal(refused, |f| self.gpu.upload_scope(cb, f), |up| {
+                                super::resolve::pin_copy_source_with(cx, Some(up), op, copy.src, buffer)
+                            }),
+                        });
+                        if let Some(Ok(origin)) = pinned {
                             exact = Some((index, ExactBufferWrite::Copy { destination: copy.dst, source: origin }));
                         }
                     }
@@ -10258,6 +10317,38 @@ fn decide_reach(
     }
 }
 
+/// What `decide_reach` answered: a bounded reach, or the branch and detail that made the store unbounded.
+type Decided = Result<super::resource::Destination, (&'static str, &'static str)>;
+
+/// The game map moved under the snapshot while the reach was decided (`ComputeDestinations` answers it by the name
+/// `cpu_write_mapping_changed`, which `decide_reach` carries as the detail of the branch that asked; `classify_unbounded` carries it when
+/// the map moved between `classify` and the probe that names the case). That is not an unbounded store: it is a retake once the map
+/// work is applied. Any other answer, bounded or not, is final.
+fn moved_map(decided: &Decided) -> bool {
+    matches!(decided, Err((branch, "cpu_write_mapping_changed"))
+        if matches!(*branch, "classify_failed" | "classify_unbounded" | "buffer_or_allocation_failed"))
+}
+
+/// One try of a skipped dispatch's reach, for `retake_after_map_work`: a moved map is kept in `moved` and given back as the refusal that
+/// asks for the retake; every other answer passes through.
+fn settle_reach(decided: Decided, moved: &mut Option<(&'static str, &'static str)>) -> Result<Decided, &'static str> {
+    if moved_map(&decided) {
+        *moved = decided.err();
+        return Err("cpu_write_mapping_changed");
+    }
+    Ok(decided)
+}
+
+/// The answer after the retake. A second moved map is the unbounded branch the last try named (a skipped command must book what it
+/// cannot prove, and no PC way proves a reach under a map that keeps moving); any other refusal of the retake cannot come from
+/// `settle_reach`.
+fn unsettle_reach(result: Result<Decided, &'static str>, moved: Option<(&'static str, &'static str)>) -> Decided {
+    match result {
+        Ok(decided) => decided,
+        Err(_) => Err(moved.unwrap_or(("classify_failed", "cpu_write_mapping_changed"))),
+    }
+}
+
 /// The first case inside `ComputeDestinations::classify` that answers `Ok(Unbounded)` for a descriptor, found again by the same steps
 /// (refusal path only; nothing here changes the answer). A reach with a backing the probe cannot fault answers
 /// `direct_aliases_or_map`: the alias walk (`resolve::direct_aliases`) or a map that moved after `classify` looked.
@@ -10397,6 +10488,91 @@ fn an_unbounded_blocker_names_the_branch_that_made_it() {
         Some(("buffer_or_allocation_unbounded", "")));
     assert_eq!(decide_reach(false, true, "buffer", never, no_probe, || Some(Err("resource_missing_backing"))).err(),
         Some(("buffer_or_allocation_failed", "resource_missing_backing")));
+}
+
+/// Item 1 (n20cs): a skipped dispatch whose reach meets a moved map is retaken once after the map work; only a second change leaves the store
+/// unbounded, with the branch the last try named. Must change nothing: a bounded reach, any other refusal and any other unbounded branch
+/// are answered at once with no map work.
+#[cfg(test)]
+#[test]
+fn n20cs_a_skipped_reach_under_a_moved_map_is_retaken_once_and_a_second_change_stays_unbounded() {
+    struct Run { moves: u32, attempts: u32, applied: u32 }
+    let moved_by = |branch: &'static str, detail: &'static str| move |run: &mut Run| -> Decided {
+        run.attempts += 1;
+        if run.moves > 0 { run.moves -= 1; Err((branch, detail)) } else { Ok(made_up_bounded()) }
+    };
+    let go = |moves: u32, mut decide: Box<dyn FnMut(&mut Run) -> Decided>| {
+        let (mut run, mut moved) = (Run { moves, attempts: 0, applied: 0 }, None);
+        let result = retake_on_map_change(&mut run, |run| settle_reach(decide(run), &mut moved), |run| run.applied += 1);
+        (unsettle_reach(result, moved).map(|_| ()), run.attempts, run.applied)
+    };
+    let moved = "cpu_write_mapping_changed";
+    for branch in ["classify_failed", "classify_unbounded", "buffer_or_allocation_failed"] {
+        assert_eq!(go(0, Box::new(moved_by(branch, moved))), (Ok(()), 1, 0), "{branch}: no change, no map work");
+        assert_eq!(go(1, Box::new(moved_by(branch, moved))), (Ok(()), 2, 1), "{branch}: one change, one retake, bounded");
+        assert_eq!(go(2, Box::new(moved_by(branch, moved))), (Err((branch, moved)), 2, 1), "{branch}: a second change stays unbounded and says so");
+    }
+    // Must change nothing: every other answer is final at once.
+    for (branch, detail) in [
+        ("classify_failed", "destination_descriptor_stale"), ("classify_unbounded", "resource_missing_backing"),
+        ("buffer_or_allocation_failed", "resource_missing_backing"), ("buffer_or_allocation_unbounded", ""),
+        ("store_unknown", ""), ("unchanged_false_no_descriptor", ""), ("pointer_extent_unknown", ""), ("no_reach", ""),
+        ("store_unknown", moved),
+    ] {
+        assert_eq!(go(1, Box::new(moved_by(branch, detail))), (Err((branch, detail)), 1, 0), "{branch} {detail}");
+    }
+}
+
+/// Item 2 (n20cs): a pin refused for the CPU's bytes is taken once more with the lane's uploader; a lane with none keeps the refusal.
+/// The gate of the lane (a pending CP effect over the bytes) reaches the uploader unchanged, and a lane that cannot give both never runs
+/// the closure (the old refusal).
+#[cfg(test)]
+#[test]
+fn n20cs_a_refused_pin_is_taken_again_through_the_lane_uploader_and_a_lane_without_one_keeps_the_refusal() {
+    use super::resolve::{RunUploader, StagingRing};
+    struct Lane { ring: Option<StagingRing>, gate: Option<UploadGate> }
+    impl CsGpu for Lane {
+        fn storage_align(&self) -> u64 { 4 }
+        fn max_range(&self) -> u64 { u64::MAX }
+        fn upload(&mut self, _: vk::CommandBuffer, _: &[u32]) -> Result<(vk::Buffer, u64), &'static str> { Err("fake") }
+        fn dispatch(&mut self, _: vk::CommandBuffer, _: &ComputeObject, _: &[Desc], _: Launch) -> Result<(), &'static str> { Err("fake") }
+        fn reset(&mut self) {}
+        fn staging_ring(&mut self) -> Option<&mut StagingRing> { self.ring.as_mut() }
+        fn upload_gate(&self) -> Option<UploadGate> { self.gate.clone() }
+    }
+    let gate = |pending: bool| UploadGate { cp_pending: Arc::new(move |start, end| pending && start < end), in_place: |_| false };
+    // What the uploader of a lane says about a range: Some(pending) when the closure ran.
+    let ask = |lane: &mut Lane| {
+        let mut said = None;
+        let ran = lane.upload_scope(vk::CommandBuffer::null(), &mut |up: &mut dyn RunUploader| said = Some(up.cp_pending(0x1000, 0x1100)));
+        (ran, said)
+    };
+    assert_eq!(ask(&mut Lane { ring: Some(StagingRing::default()), gate: Some(gate(false)) }), (true, Some(false)));
+    assert_eq!(ask(&mut Lane { ring: Some(StagingRing::default()), gate: Some(gate(true)) }), (true, Some(true)), "a pending CP effect reaches the guards");
+    // A lane with no ring, or that cannot say what the queue holds, never runs the closure.
+    assert_eq!(ask(&mut Lane { ring: None, gate: Some(gate(false)) }), (false, None));
+    assert_eq!(ask(&mut Lane { ring: Some(StagingRing::default()), gate: None }), (false, None));
+
+    // The routing around it: no uploader keeps the refusal and runs nothing; one runs the staged pin once and its answer stands.
+    let run = |scope: bool, answer: Result<u32, &'static str>| {
+        let mut staged = 0u32;
+        let result = stage_after_refusal("read_before_write", |f| {
+            if scope {
+                f(&mut Nothing);
+            }
+            scope
+        }, |_up| { staged += 1; answer });
+        (result, staged)
+    };
+    struct Nothing;
+    impl RunUploader for Nothing {
+        fn cp_pending(&self, _: u64, _: u64) -> bool { false }
+        fn copy_into(&mut self, _: &mut dyn super::issue::seam::Recorder, _: super::issue::seam::BufRef, _: &[u8]) -> Result<(), &'static str> { Ok(()) }
+    }
+    assert_eq!(run(false, Ok(1)), (Err("read_before_write"), 0), "no uploader: the old refusal, nothing run");
+    assert_eq!(run(true, Ok(7)), (Ok(7), 1), "an uploader: the staged pin runs once");
+    assert_eq!(run(true, Err("resource_missing_backing")), (Err("resource_missing_backing"), 1), "its refusal stands");
+    assert_eq!(run(true, Err("read_before_write")), (Err("read_before_write"), 1));
 }
 
 #[cfg(test)]
@@ -10622,9 +10798,6 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         for (output, s, descriptor) in stores {
             if let Some(blockers) = &mut blockers {
                 use super::resource::DestinationResolver;
-                let resolver = super::resolve::ComputeDestinations {
-                    arena: cx.io.arena, images: &*cx.images, verify_input: None, completed: None,
-                };
                 let (maybe_reach, why) = match &s {
                     Store::Buffer(r) => (Some((*r, true)), cause),
                     Store::Image(w, _) => (super::images::texture_write_span(&*cx.images, w).ok().map(|r| (r, false)),
@@ -10640,12 +10813,22 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     Store::Unknown(_) => "unknown",
                     Store::UnknownAt(..) => "unknown_at",
                 };
-                let reach = match decide_reach(
-                    descriptor.is_some(), unchanged, kind,
-                    || resolver.classify(*at, descriptor.as_ref().expect("a descriptor is present when classify runs")),
-                    || probe_classify_unbounded(descriptor.as_ref().expect("a descriptor is present when classify runs"), cx.io.arena, &*cx.images),
-                    || maybe_reach.map(|(r, exact)| resolver.buffer_or_allocation(r, exact)),
-                ) {
+                // A game map that moved under the snapshot is one retake after the map work, as the pins do (`resolve.rs`
+                // `buffer_or_allocation` answers it by name); only a second change leaves the store unbounded, and the line names it.
+                let mut moved = None;
+                let decided = retake_after_map_work(cx, "skipped_reach", |cx| {
+                    let resolver = super::resolve::ComputeDestinations {
+                        arena: cx.io.arena, images: &*cx.images, verify_input: None, completed: None,
+                    };
+                    let decided = decide_reach(
+                        descriptor.is_some(), unchanged, kind,
+                        || resolver.classify(*at, descriptor.as_ref().expect("a descriptor is present when classify runs")),
+                        || probe_classify_unbounded(descriptor.as_ref().expect("a descriptor is present when classify runs"), cx.io.arena, &*cx.images),
+                        || maybe_reach.map(|(r, exact)| resolver.buffer_or_allocation(r, exact)),
+                    );
+                    settle_reach(decided, &mut moved)
+                });
+                let reach = match unsettle_reach(decided, moved) {
                     Ok(reach) => reach,
                     Err((branch, detail)) => {
                         unbounded_blocker_line(at, program, output as u32, kind, branch, detail, why);
@@ -11334,6 +11517,10 @@ impl CsGpu for VkGpu {
         self.sets.reset();
         self.host_at = 0;
         self.resolver.reset();
+    }
+
+    fn staging_ring(&mut self) -> Option<&mut super::resolve::StagingRing> {
+        Some(self.resolver.staging())
     }
 
     fn resolve(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::resolve::Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool) -> Result<bool, &'static str> {

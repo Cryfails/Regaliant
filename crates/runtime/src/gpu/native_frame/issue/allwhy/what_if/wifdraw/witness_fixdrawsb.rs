@@ -760,8 +760,13 @@ pub(crate) fn target_materialization_routes() -> Vec<WitnessBatch> {
         write(&mut invalid, 0x28c70 + 0x3c * slot, 0);
         assert_eq!(rig.0.bind_color_with::<true>(&mut io, &invalid, slot, None, Some(&mut visit)).err(),
             Some(name::TARGET_UNBOUND));
-        for case in ["partial_fill", "value", "metadata_size", "shared", "extent"] {
+        // The partial fill runs twice (unit N21-DC): strict, where a clear that cannot be recorded stays the named refusal, and under G487 carry, where the
+        // target binds as the memory holds it and the fill is counted (`stand_in:color_partial_fill_owed`). The other cases are strict, as before.
+        for (case, carry) in [("partial_fill", false), ("partial_fill", true), ("value", false), ("metadata_size", false), ("shared", false), ("extent", false)] {
             let mut state = Rig::new();
+            if carry {
+                crate::gpu::native_frame::issue::seam::ImageStore::set_carry(&mut state.0, true);
+            }
             let mut variants = regs.clone();
             let other = (slot + 1) % 8;
             if case == "metadata_size" {
@@ -794,7 +799,16 @@ pub(crate) fn target_materialization_routes() -> Vec<WitnessBatch> {
             let mut io = Io { arena: &present, rec: &mut rec, holes: &mut holes };
             let mut visit = Visit { at: AT, scope: &mut scope };
             let result = state.0.bind_color_with::<true>(&mut io, &variants, slot, Some((FULL, 1)), Some(&mut visit));
-            assert!(result.is_ok(), "{case}: {:?}", result.err());
+            if case == "partial_fill" && !carry {
+                // The test recorder has a null command buffer: the partial clear cannot be recorded, which a strict bind refuses by its name.
+                assert_eq!(result.err(), Some(COLOR_CLEAR_CHANGED), "{case} strict");
+            } else {
+                assert!(result.is_ok(), "{case}: {:?}", result.err());
+            }
+            if carry {
+                let notes = crate::gpu::native_frame::issue::seam::ImageStore::take_stand_ins(&mut state.0);
+                assert!(notes.iter().any(|(n, _)| n == "stand_in:color_partial_fill_owed"), "{case}: {notes:?}");
+            }
         }
     }
 

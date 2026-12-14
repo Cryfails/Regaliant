@@ -93,6 +93,7 @@ fn hull_words() -> Vec<u32> {
 
 #[test]
 fn hull_seeds_write_the_rings_on_the_device() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     // 8 patches of 4 control points a group, 32 threads: one wave 32.
     let config = LsHsConfig { patches: 8, input_cp: 4, output_cp: 4 };

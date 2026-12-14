@@ -87,6 +87,7 @@ fn fixrsparse2_replay_map_order_audit() {
 
 #[test]
 fn fixrsparse2_strict_keeps_dense_creation_and_proven_stays_sparse() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     // The image store reads the device context. Another test used to start it: with a narrow filter this one ran alone and panicked "Vulkan not
     // initialized". It starts the context itself and, like the other device tests, is skipped on a machine with no Vulkan device.
     if let Err(e) = crate::gpu::vk::init() {

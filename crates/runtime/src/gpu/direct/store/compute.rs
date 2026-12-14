@@ -1875,6 +1875,7 @@ mod tests {
     #[test]
     #[ignore = "requires DS_CHECK_ENTRIES and DS_CHECK_MANIFEST from a prepared native store"]
     fn prepared_compute_records_match_the_replay_translation() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         crate::gpu::native_pass::direct::device::enable_tool();
         crate::gpu::vk::init().expect("Vulkan tool device");
         let entries = PathBuf::from(std::env::var_os("DS_CHECK_ENTRIES").expect("entries"));

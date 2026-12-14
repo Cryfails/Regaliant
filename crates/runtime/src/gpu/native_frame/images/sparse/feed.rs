@@ -1283,6 +1283,7 @@ pub(crate) mod tests {
 
     #[test]
     fn wifimg_fiximgk_feed_domains() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         use crate::seal_audit::{AuditMode, Proofs, catalogues, verify};
         // The census fixture reads the device context, which another test used to start: with a narrow filter this one ran alone and panicked
         // "Vulkan not initialized". It starts the context itself and is skipped on a machine with no Vulkan device (as `fixrsparse2_strict_keeps...`).

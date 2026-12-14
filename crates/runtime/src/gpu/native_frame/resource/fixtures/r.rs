@@ -40,6 +40,7 @@ const ROWS: RectangleRows = RectangleRows { smooth: 1, flat: 0, last: false, cli
 /// provoking vertex. Keep the clears outside both rectangles and on layer 0.
 #[test]
 fn wave3_direct_control() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     gvk::init().expect("a Vulkan device is required for the Package R fixture");
     let first = rect_vertices([-1.0, -1.0], [0.5, 0.5], 0.625, [1.0, 0.0, 0.0, 0.5]);
     let second = rect_vertices([-0.5, -0.5], [1.0, 1.0], 0.375, [0.0, 1.0, 0.0, 0.5]);

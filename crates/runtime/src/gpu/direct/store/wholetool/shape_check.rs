@@ -11,6 +11,7 @@ use std::{fs, path::PathBuf, time::Instant};
 #[test]
 #[ignore = "requires a private shader input fixture and its original Vulkan device"]
 fn lower_one_compute_shape() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     let fixture = PathBuf::from(std::env::var_os("DS_SHAPE_FIXTURE").expect("fixture"));
     let output = PathBuf::from(std::env::var_os("DS_SHAPE_OUTPUT").expect("private output"));
     let key = fs::read_to_string(fixture.join("key.txt")).unwrap();

@@ -757,6 +757,7 @@ impl Drop for FeedbackViews<'_> {
 /// every output word, including the columns and rows with no work item.
 #[test]
 fn wave3_partial_group() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     let words = lane_program();
     let prepared = NativeShaderPreparation::prepare_words(
         &profile(16),

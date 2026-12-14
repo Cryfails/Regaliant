@@ -2196,8 +2196,7 @@ pub const EXIT_NO_GPU: u32 = 11;
 /// The live engine refused a CPU read of GPU output (`gpu::native_frame::live::refuse_cpu_read`): the STOP line and the heap watch's report
 /// are in the log and `crash.txt`; the game was handed no value.
 pub const EXIT_LIVE_STOP: u32 = 0xD503;
-/// A native live boot whose engine could not be built (the store did not load): it ends at boot with the named reason, before the game runs
-/// (`gpu::native_frame::boot::stop_boot`: the STOP line and `crash.txt` name the store root).
+/// The native renderer could not start. The STOP line and `crash.txt` record the named reason.
 pub const EXIT_LIVE_BOOT: u32 = 0xD504;
 
 /// Whether this run has no window (`--headless`): no message boxes then.
@@ -2223,7 +2222,7 @@ fn fatal_text(code: u32, reason: &str) -> String {
     match code {
         EXIT_DEVICE_LOST => format!("The graphics card stopped responding, so the game has to close.\n\nUpdating the graphics driver may help. If it happens again, please report it and attach the log.{log}"),
         EXIT_MEMORY => format!("Windows ran out of memory for the game, so it has to close.\n\nClose other programs and start the game again. If it happens again, let Windows manage the page file size (Settings > System > About > Advanced system settings > Performance > Advanced > Virtual memory).{log}"),
-        EXIT_START => format!("The game could not start ({reason}).\n\nPlease report it and attach the log.{log}"),
+        EXIT_START | EXIT_LIVE_BOOT => format!("The game could not start ({reason}).\n\nPlease report it and attach the log.{log}"),
         EXIT_NO_GPU => format!("The game could not start the graphics card ({reason}).\n\nIf Windows reported a graphics driver problem, restart Windows. Otherwise update the graphics driver: the game needs a Vulkan 1.3 graphics card.{log}"),
         _ => format!("The game met an error it cannot recover from and has to close.\n\nPlease report it and attach the log.{log}"),
     }
@@ -2413,7 +2412,7 @@ fn ask_preparation_to_stop(cfg: &Config) -> bool {
 /// Only the first thread that ends the game tells the player (others wait for the end).
 static ENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// No usable Vulkan device at start (`gpu::exec::enabled`): the player is told and the game
+/// No usable Vulkan device at start: the player is told and the game
 /// ends with EXIT_NO_GPU. Not through `fatal_exit`: its thread summary reads the GPU front
 /// end's status, which needs the Vulkan context that is missing (that exit panicked inside
 /// itself and the process hung, 2026-11-11, with the GPU lost until a restart).
@@ -2447,7 +2446,9 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
     session_ended();
     // (This session's crash suspects: a fatal compile crash was recorded by its report already,
     // and no other end here is one; left behind, the next session would have listed them.)
-    gpu::pcache::clear_crash_suspects();
+    if !gpu::native_frame::selected() {
+        gpu::pcache::clear_crash_suspects();
+    }
     // After a fault, every thread's frames (what the others were doing:
     // the title's teardown when a job read freed memory).
     let summary = if reason == "fatal exception" { thread_summary_ex(true) } else { thread_summary() };
@@ -2504,7 +2505,9 @@ pub fn hung(why: &str, code: i32) -> ! {
     prepplay::health_if_playing(code);
     session_ended();
     // (Its compiles in flight stay on record: a compile that does not return is a reason to end.)
-    gpu::pcache::clear_crash_suspects_keep_inflight();
+    if !gpu::native_frame::selected() {
+        gpu::pcache::clear_crash_suspects_keep_inflight();
+    }
     crate::log::flush();
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code as u32);
@@ -2515,7 +2518,16 @@ pub fn hung(why: &str, code: i32) -> ! {
 }
 
 pub fn shutdown(code: i32) -> ! {
-    if !gpu::native_pass::direct::capture::claim_shutdown() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static NATIVE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+    let native = gpu::native_frame::selected();
+    let owns_shutdown = if native {
+        !NATIVE_SHUTDOWN.swap(true, Ordering::AcqRel)
+    } else {
+        gpu::native_pass::direct::capture::claim_shutdown()
+    };
+    if !owns_shutdown {
         loop {
             std::thread::park();
         }
@@ -2527,14 +2539,17 @@ pub fn shutdown(code: i32) -> ! {
     // (A native shadow window still open names its own counts before the GPU teardown; a no-op otherwise.)
     gpu::native_pass::flush_at_process_end();
     hle::libs::videoout::wait_shots();
-    gpu::shutdown();
-    gpu::native_pass::direct::capture::finish();
-    // (A clean end: faults the driver took itself were not crashes, `pcache::note_crash_suspect`;
-    // nor did Streamline end the start, `upscale::streamline_settled`.)
-    gpu::pcache::clear_crash_suspects();
-    gpu::upscale::streamline_settled("the start ended cleanly first");
-    // (The exact key specs still queued: written, the session's last ones.)
-    gpu::precompile::exact_flush();
+    if native {
+        if let Err(reason) = gpu::native_frame::runtime_host::services::shutdown_game() {
+            error!("native shutdown: {reason}");
+        }
+    } else {
+        gpu::shutdown();
+        gpu::native_pass::direct::capture::finish();
+        gpu::pcache::clear_crash_suspects();
+        gpu::upscale::streamline_settled("the start ended cleanly first");
+        gpu::precompile::exact_flush();
+    }
     info!("shutdown with status {code}\n{}", thread_summary());
     crate::log::flush();
     pgo_write();
@@ -2761,7 +2776,7 @@ fn main() {
     // hosts dsport (its debugger; `hosted::wants_host`). A native boot
     // (`DS_NATIVE_FRAME=1`) arms no page for the host to answer: it runs
     // unhosted (`native_frame::boot::Old::Host`).
-    if gpu::native_frame::boot::hosts(hosted::wants_host()) {
+    if gpu::native_frame::boot::hosts(hosted::wants_host) {
         hosted::run_host();
     }
     // The guest address range must be reserved before the process grows
@@ -2825,8 +2840,11 @@ This happens when other software takes that range. Restart the PC and try again.
     }
     // (`DS_MEM_TRAIL`: the memory calls' trail, research only; before any guest memory call.)
     memtrail::init();
-    let _ = gpu::tune::native_pass();
-    if gpu::native_pass::requested_at_boot() {
+    let native = gpu::native_frame::selected();
+    let reference_capture = !native && gpu::native_pass::requested_at_boot();
+    let native_shadow = native && std::env::var("DS_NATIVE_SHADOW").as_deref() == Ok("1")
+        && gpu::native_pass::shadow_requested();
+    if reference_capture || native_shadow {
         let existing_shaders = || cfg.cache.clone().unwrap_or_else(|| cfg.paths.shaders());
         let default_shaders = || cfg.paths.shaders();
         let native_input = match gpu::native_pass::direct::store::startup::configure(existing_shaders, default_shaders) {
@@ -2836,8 +2854,10 @@ This happens when other software takes that range. Restart the PC and try again.
                 None
             }
         };
-        if let Err(e) = gpu::native_pass::direct::capture::configure(existing_shaders, default_shaders, native_input) {
-            crate::warn!("A7 capture: {e}");
+        if reference_capture {
+            if let Err(e) = gpu::native_pass::direct::capture::configure(existing_shaders, default_shaders, native_input) {
+                crate::warn!("A7 capture: {e}");
+            }
         }
     }
     RUN_DIR.set(cfg.run_dir.clone()).ok();
@@ -2899,8 +2919,10 @@ This happens when other software takes that range. Restart the PC and try again.
     prepplay::start();
     exception::install();
     heapsites::start();
-    hosted::init();
-    hosted::self_test_maybe();
+    if !native {
+        hosted::init();
+        hosted::self_test_maybe();
+    }
     if cfg.dispatch_bench {
         let code = gpu::dispbench::run();
         log::flush();
@@ -2977,8 +2999,10 @@ This happens when other software takes that range. Restart the PC and try again.
     if let Some(line) = gpu::native_frame::boot::host_line(gpu::native_frame::selected(), hosted::on()) {
         if hosted::on() { warn!("{line}") } else { info!("{line}") }
     }
-    gpu::capture::init_from_env();
-    gpu::start_profiler();
+    if !native {
+        gpu::capture::init_from_env();
+        gpu::start_profiler();
+    }
     guestprof::start();
     hostprof::start();
     hostload::start();
@@ -3022,7 +3046,8 @@ This happens when other software takes that range. Restart the PC and try again.
             (None, None) => gpu::pcache::set_dir(cache_root.join("pipelines")),
         }
     }
-    if !cfg.headless {
+    let translation_tool = cfg.compile_bench.is_some() || cfg.precompile_all.is_some();
+    if !native && !cfg.headless {
         if let Err(e) = gpu::vk::present::init("Regaliant - Demon's Souls") {
             warn!("no presentation window: {e}");
         }
@@ -3081,21 +3106,22 @@ This happens when other software takes that range. Restart the PC and try again.
     // review of 2026-11-21.)
     // (A native boot, `DS_NATIVE_FRAME=1`, makes no old translation in play: the store, its writer thread and its pruning stay down,
     // `native_frame::boot`. The translation tools that exit before the game keep it.)
-    let translation_tool = cfg.compile_bench.is_some() || cfg.precompile_all.is_some();
     if cfg.pb_check.as_deref() != Some("probe") && (translation_tool || !gpu::native_frame::boot::down(gpu::native_frame::boot::Old::TranslationStore)) {
         gpu::trcache::set_dir(cache_root.join("translations"));
     }
     // DS_SPECS=<file name under the cache, or a path>: where the shader
     // programs' learned specs and code are kept (`gpu::precompile`).
-    let specs = std::env::var("DS_SPECS").ok().filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
-    gpu::precompile::set_store(match specs {
-        Some(p) if p.components().count() > 1 => p,
-        Some(p) => cache_root.join(p),
-        None => cache_root.join("shader-specs.txt"),
-    });
+    if gpu::native_frame::boot::uses_reference_specs(native, translation_tool) {
+        let specs = std::env::var("DS_SPECS").ok().filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+        gpu::precompile::set_store(match specs {
+            Some(p) if p.components().count() > 1 => p,
+            Some(p) => cache_root.join(p),
+            None => cache_root.join("shader-specs.txt"),
+        });
+    }
     // (Translations made here are for the game's hosted sessions: their specs as those make
     // them, `fe2::specs_as_hosted`.)
-    if cfg.compile_bench.is_some() || cfg.precompile_all.is_some() {
+    if translation_tool {
         gpu::fe2::specs_as_hosted();
     }
     if let Some(a) = &cfg.compile_bench {
@@ -3133,7 +3159,7 @@ This happens when other software takes that range. Restart the PC and try again.
     }
     // A player's install executes the GPU work unless DS_GPU says otherwise (a development run
     // sets DS_GPU=1 itself; the launcher's preparation and fingerprint runs above are as before).
-    if cfg.paths.layout != dsconfig::paths::Layout::Dev {
+    if !native && cfg.paths.layout != dsconfig::paths::Layout::Dev {
         gpu::exec::default_on();
     }
 
@@ -3196,11 +3222,20 @@ This happens when other software takes that range. Restart the PC and try again.
         let _ = std::fs::write(cfg.run_dir.join("unresolved.txt"), lines.join("\n") + "\n");
     }
     info!("load+link+patch took {:.1} ms; {} distinct unresolved function imports", t0.elapsed().as_secs_f64() * 1000.0, unresolved);
+    if native {
+        // The output settings and relocated executable are ready. No guest
+        // module has started, so no queue can see a partly started host.
+        if let Err(reason) = gpu::native_frame::runtime_host::services::start_game(cfg.headless, &eboot) {
+            gpu::native_frame::boot::stop_boot(reason);
+        }
+    }
     // The startup shader preload (2026-11-28): the pipelines recent sessions used, made live
     // before the title starts, with a progress frame (`gpu::preload`).
-    match gpu::preload::skip_reason(cfg.headless) {
-        Some(why) => info!("startup preload: off ({why})"),
-        None => gpu::preload::run(),
+    if !gpu::native_frame::boot::down(gpu::native_frame::boot::Old::StartupPreload) {
+        match gpu::preload::skip_reason(cfg.headless) {
+            Some(why) => info!("startup preload: off ({why})"),
+            None => gpu::preload::run(),
+        }
     }
     if gpu::vk::window::CLOSED.load(std::sync::atomic::Ordering::SeqCst) {
         info!("window closed during the startup preload");
@@ -3283,7 +3318,9 @@ This happens when other software takes that range. Restart the PC and try again.
             }
         }
         if boot_watch > 0 && start.elapsed() >= Duration::from_secs(boot_watch) {
-            if gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) == 0 && gpu::exec::enabled() {
+            if gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) == 0
+                && if native { gpu::native_frame::runtime_host::services::game_running() } else { gpu::exec::enabled() }
+            {
                 warn!("boot watch: no frame flipped {boot_watch} s after start (DS_BOOT_WATCH); guest thread stacks:\n{}", thread_summary_ex(true));
             }
             boot_watch = 0;

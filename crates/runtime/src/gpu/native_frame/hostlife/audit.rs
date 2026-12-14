@@ -82,7 +82,7 @@ const EXEMPT: &[(&str, &[&str], &str)] = &[
     (
         "gpu/vk/mod.rs",
         &["create_instance", "enumerate_instance_layer_properties", "enumerate_instance_extension_properties", "enumerate_physical_devices", "enumerate_device_extension_properties", "get_physical_device_calibrateable_time_domains", "create_device", "create_debug_utils_messenger"],
-        "start-up of `vk::init`, before a device exists or is used: its error is the init error and ends the game through `hostlife::vk_init_failed` (EXIT_NO_GPU)",
+        "start-up of `vk::init`, before a device exists or is used: the startup service reports the error to its boot path",
     ),
     ("gpu/vk/pbin.rs", &["enumerate_device_extension_properties"], "start-up probe of the pipeline-binary extension inside `vk::init`: same rule"),
     ("gpu/vk/mod.rs", &["set_debug_utils_object_name"], "a debug object name: the result is discarded by design and no frame work depends on it"),

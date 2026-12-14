@@ -746,3 +746,389 @@ fn the_cp_exec_wall_sees_what_it_should() {
     ]);
     assert!(old_cp_exec_paths("use crate::gpu::{desc, vk::{self, Handle}, images};\nlet t = crate::gpu::native_frame::selected();").is_empty());
 }
+
+
+// The original walls check direct native references. These shared modules are
+// also on the import boundary, including legacy callbacks and offline tools
+// that still share files with the runtime.
+const RUNTIME_BOUNDARY: &[&str] = &[
+    "gpu/native_frame", "gpu/direct", "gpu/vk", "hle", "mem", "pcsettings",
+    "gpu/native_pass/rres_sampler.rs", "gpu/native_pass/tables.rs", "gpu/native_pass/mod.rs",
+    "gpu/precache.rs", "gpu/track.rs", "gpu/desc.rs", "gpu/offer.rs",
+    "main.rs", "gpu/mod.rs", "mem.rs", "engine.rs", "dispmode.rs", "cullread.rs",
+    "loader.rs", "patch.rs", "titlefix.rs", "sections.rs", "exception.rs", "thread.rs", "window_ram.rs",
+];
+
+// Existing imports recorded for the package split from native13. Each limit is
+// tied to one file and one boundary. No file or directory is exempt. Owners can
+// remove the entries as their shared services split or move to the reference build.
+const REFERENCE_DEPENDENCIES: &[(&str, &str)] = &[
+    ("cullread.rs", "cp:7 exec:16"),
+    ("dispmode.rs", "images:1 upscale:2"),
+    ("engine.rs", "cp:2 fe2:4 images:1 precache:1"),
+    ("exception.rs", "resident:3 track:1 pcache:5"),
+    ("gpu/direct/capture.rs", "exec:1"),
+    ("gpu/direct/depth_slots.rs", "cp:1"),
+    ("gpu/direct/part.rs", "core2:6 cp:2 exec:1 resident:2"),
+    ("gpu/direct/span.rs", "cp:24"),
+    ("gpu/direct/store/computevk/dual_trial.rs", "trcache:1"),
+    ("gpu/direct/store/fromsave.rs", "exec:2"),
+    ("gpu/direct/store/ready.rs", "trcache:2"),
+    ("gpu/direct/store/tool.rs", "trcache:2"),
+    ("gpu/direct/store/wholeset_sampler_census.rs", "native_pass/rres_sampler:4"),
+    ("gpu/direct/store/wholetool/shape_check.rs", "trcache:2"),
+    ("gpu/direct/store/wholetool/two_compute_ab.rs", "trcache:2"),
+    ("gpu/direct/store_client.rs", "cp:2"),
+    ("gpu/mod.rs", "core2:11 cp:39 exec:43 fe2:3 images:4 resident:2 vk/framewatch:1"),
+    ("gpu/native_frame/bindless.rs", "native_pass/rres_sampler:5"),
+    ("gpu/native_frame/bordertable.rs", "native_pass/rres_sampler:8"),
+    ("gpu/native_frame/census.rs", "native_pass/direct:4"),
+    ("gpu/native_frame/compute/compare.rs", "native_pass/rres_sampler:17"),
+    ("gpu/native_frame/compute/fixcompb.rs", "native_pass/direct:6"),
+    ("gpu/native_frame/compute/shape_probe.rs", "native_pass/direct:5"),
+    ("gpu/native_frame/compute/survey.rs", "native_pass/rres_sampler:1"),
+    ("gpu/native_frame/compute_tests/seam_consumer/compare_dispatch.rs", "native_pass/rres_sampler:11"),
+    ("gpu/native_frame/coverproof.rs", "native_pass/direct:1"),
+    ("gpu/native_frame/draw/color_cover.rs", "native_pass/direct:1"),
+    ("gpu/native_frame/draw/reads.rs", "native_pass/direct:2"),
+    ("gpu/native_frame/draw/survey.rs", "native_pass/direct:1"),
+    ("gpu/native_frame/draw/tess_form.rs", "native_pass/direct:1"),
+    ("gpu/native_frame/draw/witness_fixdrawsa.rs", "native_pass/direct:7 native_pass/rres_sampler:3"),
+    ("gpu/native_frame/draw.rs", "native_pass/direct:18 native_pass/rres_sampler:54"),
+    ("gpu/native_frame/drawstate.rs", "native_pass/direct:15"),
+    ("gpu/native_frame/forms.rs", "native_pass/direct:7"),
+    ("gpu/native_frame/forms_copy.rs", "native_pass/direct:4"),
+    ("gpu/native_frame/gpudetile.rs", "native_pass/direct:4"),
+    ("gpu/native_frame/gpuword.rs", "native_pass/direct:4"),
+    ("gpu/native_frame/imagelife.rs", "native_pass/direct:1"),
+    ("gpu/native_frame/images/dcckeys.rs", "precache:1"),
+    ("gpu/native_frame/images/depth_restore.rs", "native_pass/direct:5"),
+    ("gpu/native_frame/images/envelope.rs", "native_pass/rres_sampler:9"),
+    ("gpu/native_frame/images/minmax.rs", "native_pass/rres_sampler:27"),
+    ("gpu/native_frame/images/msaaattach.rs", "native_pass/direct:5"),
+    ("gpu/native_frame/images/msaaimg.rs", "native_pass/direct:8"),
+    ("gpu/native_frame/images/plane_msaa.rs", "native_pass/direct:6"),
+    ("gpu/native_frame/images/vrsrate.rs", "native_pass/direct:1"),
+    ("gpu/native_frame/images.rs", "native_pass/direct:1 native_pass/rres_sampler:11"),
+    ("gpu/native_frame/issue/allwhy/what_if/shader_probe/descriptor_snapshot.rs", "native_pass/direct:4"),
+    ("gpu/native_frame/issue/allwhy/what_if/shader_probe/readback.rs", "native_pass/rres_sampler:15"),
+    ("gpu/native_frame/issue/allwhy/what_if/shader_probe.rs", "native_pass/direct:18"),
+    ("gpu/native_frame/issue/allwhy/what_if/table_readback/graphics_fixture.rs", "native_pass/direct:12"),
+    ("gpu/native_frame/issue/allwhy/what_if/translation_seal.rs", "native_pass/direct:1"),
+    ("gpu/native_frame/issue/allwhy/what_if/wifcomp_dispatch_witnesses.rs", "native_pass/direct:8 native_pass/rres_sampler:1"),
+    ("gpu/native_frame/issue/allwhy/what_if/wifdraw/fixdrawsc.rs", "native_pass/direct:5"),
+    ("gpu/native_frame/issue/allwhy/what_if/wifdraw/fixm3b1b.rs", "native_pass/direct:1"),
+    ("gpu/native_frame/issue/allwhy/what_if/wifdraw/witness_draw.rs", "native_pass/direct:1"),
+    ("gpu/native_frame/issue/allwhy/what_if/wifdraw/witness_survey.rs", "native_pass/direct:3 native_pass/rres_sampler:1"),
+    ("gpu/native_frame/issue/allwhy/what_if/wifrange/fixrangeb.rs", "native_pass/rres_sampler:9"),
+    ("gpu/native_frame/issue/allwhy/what_if/wifrange/table_probe.rs", "native_pass/direct:6"),
+    ("gpu/native_frame/issue/allwhy/what_if/wifrange/witness_descriptors.rs", "native_pass/rres_sampler:17"),
+    ("gpu/native_frame/issue/allwhy/what_if/wifrange/witnesses.rs", "native_pass/rres_sampler:5"),
+    ("gpu/native_frame/issue/barrier/depth.rs", "native_pass/direct:1"),
+    ("gpu/native_frame/issue/barrier.rs", "native_pass/direct:1"),
+    ("gpu/native_frame/issue/sched.rs", "native_pass/direct:3"),
+    ("gpu/native_frame/issue/seam.rs", "native_pass/direct:4 native_pass/rres_sampler:6"),
+    ("gpu/native_frame/live.rs", "native_pass/direct:4 native_pass/rres_sampler:7 precache:1"),
+    ("gpu/native_frame/live_draw.rs", "native_pass/direct:2"),
+    ("gpu/native_frame/lodfeed.rs", "native_pass/direct:4 native_pass/rres_sampler:5"),
+    ("gpu/native_frame/msaa.rs", "native_pass/direct:4"),
+    ("gpu/native_frame/pastate.rs", "native_pass/direct:21"),
+    ("gpu/native_frame/prtpics/gpu.rs", "native_pass/direct:4"),
+    ("gpu/native_frame/replay_cli.rs", "native_pass/direct:1 native_pass/rres_sampler:1 upscale:1"),
+    ("gpu/native_frame/resolve.rs", "native_pass/direct:4"),
+    ("gpu/native_frame/save.rs", "exec:1 images:3"),
+    ("gpu/native_frame/savedstore.rs", "native_pass/direct:63"),
+    ("gpu/native_frame/setpool.rs", "native_pass/direct:1"),
+    ("gpu/native_frame/shading_rate.rs", "native_pass/direct:1"),
+    ("gpu/native_frame/stagedecode/wiftrans.rs", "native_pass/direct:5"),
+    ("gpu/native_frame/stagedecode.rs", "native_pass/direct:15 native_pass/rres_sampler:1"),
+    ("gpu/native_frame/storecap.rs", "native_pass/direct:23"),
+    ("gpu/native_frame/targets/depth_block.rs", "native_pass/direct:1"),
+    ("gpu/native_frame/targets.rs", "native_pass/direct:3"),
+    ("gpu/native_pass/mod.rs", "native_pass/direct:5"),
+    ("gpu/native_pass/rres_sampler.rs", "native_pass/direct:8"),
+    ("gpu/precache.rs", "cp:1 exec:1 fe2:2 homes:2 track:2"),
+    ("gpu/track.rs", "exec:2 fe2:3 homes:2 precache:2 resident:4"),
+    ("gpu/vk/defer/object.rs", "native_pass/direct:9"),
+    ("gpu/vk/framewatch.rs", "cp:1 exec:4"),
+    ("gpu/vk/mod.rs", "exec:3 fe2:1 native_pass/direct:16 pcache:2 resident:2 upscale:4"),
+    ("gpu/vk/output.rs", "native_pass/direct:4"),
+    ("gpu/vk/pbin.rs", "pcache:1"),
+    ("gpu/vk/present.rs", "upscale:5 vk/framewatch:6"),
+    ("gpu/vk/sharpen.rs", "native_pass/direct:4"),
+    ("hle/kernel/fs.rs", "preload:1 track:5"),
+    ("hle/libs/acm.rs", "cp:1"),
+    ("hle/libs/acm_conv.rs", "cp:1"),
+    ("hle/libs/agc.rs", "cp:2 native_pass/direct:14 precompile:2"),
+    ("hle/libs/ampr.rs", "track:3"),
+    ("hle/libs/savedata.rs", "cp:1 track:1"),
+    ("hle/libs/videoout.rs", "cp:1 exec:3 images:5 upscale:1 vk/framewatch:1"),
+    ("main.rs", "cp:6 exec:22 fe2:8 images:9 native_pass/direct:8 pcache:11 precompile:2 preload:2 trcache:2 upscale:5 vk/framewatch:3"),
+    ("mem.rs", "exec:6 fe2:11 precache:1 resident:29 track:12"),
+    ("pcsettings/mod.rs", "images:2 upscale:4"),
+];
+
+fn reference_boundary(path: &[&str]) -> Option<&'static str> {
+    match path {
+        ["gpu", "exec", ..] => Some("exec"),
+        ["gpu", "cp", ..] => Some("cp"),
+        ["gpu", "core2", ..] => Some("core2"),
+        ["gpu", "fe2", ..] => Some("fe2"),
+        ["gpu", "resident", ..] => Some("resident"),
+        ["gpu", "homes", ..] => Some("homes"),
+        ["gpu", "precache", ..] => Some("precache"),
+        ["gpu", "precompile", ..] => Some("precompile"),
+        ["gpu", "track", ..] => Some("track"),
+        ["gpu", "images", ..] => Some("images"),
+        ["gpu", "upscale", ..] => Some("upscale"),
+        ["gpu", "pcache", ..] => Some("pcache"),
+        ["gpu", "preload", ..] => Some("preload"),
+        ["gpu", "trcache", ..] => Some("trcache"),
+        ["gpu", "native_pass", "direct", ..] => Some("native_pass/direct"),
+        ["gpu", "native_pass", "rres_sampler", ..] => Some("native_pass/rres_sampler"),
+        ["gpu", "vk", "framewatch", ..] => Some("vk/framewatch"),
+        ["gpu", "*"] | ["gpu", "native_pass" | "vk", "*"] => Some("glob"),
+        _ => None,
+    }
+}
+
+/// Blank literals and comments before looking at references. Leave their
+/// newlines in place, and leave lifetimes (which start with an apostrophe).
+fn dependency_code(source: &str) -> String {
+    let mut code = String::with_capacity(source.len());
+    let bytes = source.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let start = at;
+        let rest = &source[at..];
+        if rest.starts_with("//") {
+            at += rest.find('\n').unwrap_or(rest.len());
+        } else if rest.starts_with("/*") {
+            let mut depth = 1;
+            at += 2;
+            while at < bytes.len() && depth != 0 {
+                match bytes.get(at..at + 2) {
+                    Some(b"/*") => { depth += 1; at += 2; }
+                    Some(b"*/") => { depth -= 1; at += 2; }
+                    _ => at += 1,
+                }
+            }
+        } else if rest.starts_with('"') {
+            let hashes = bytes[..at].iter().rev().take_while(|&&b| b == b'#').count();
+            let raw = at > hashes && bytes[at - hashes - 1] == b'r';
+            at += 1;
+            if raw {
+                let end = format!("\"{}", "#".repeat(hashes));
+                at += source[at..].find(&end).map_or(bytes.len() - at, |n| n + end.len());
+            } else {
+                while let Some(&b) = bytes.get(at) {
+                    at += 1;
+                    if b == b'"' {
+                        break;
+                    }
+                    if b == b'\\' && at < bytes.len() {
+                        at += 1;
+                    }
+                }
+            }
+        } else if let Some(body) = rest.strip_prefix('\'') {
+            // A simple character or an escaped character, as opposed to 'a or 'static.
+            let len = match body.as_bytes() {
+                [b'\\', b'u', b'{', ..] => body.find('}').map(|n| n + 1),
+                [b'\\', b'x', _, _, ..] => Some(4),
+                [b'\\', _, ..] => Some(2),
+                _ => body.chars().next().map(char::len_utf8),
+            };
+            if let Some(len) = len.filter(|&len| body.as_bytes().get(len) == Some(&b'\'')) {
+                at += len + 2;
+            } else {
+                code.push('\'');
+                at += 1;
+                continue;
+            }
+        } else {
+            let ch = rest.chars().next().unwrap();
+            code.push(ch);
+            at += ch.len_utf8();
+            continue;
+        }
+        code.extend(bytes[start..at].iter().map(|&b| if b == b'\n' { '\n' } else { ' ' }));
+    }
+    code_of(&code)
+}
+
+fn source_module(file: &str) -> Vec<&str> {
+    let file = file.trim_end_matches(".rs");
+    let mut module: Vec<_> = file.split('/').collect();
+    if module.last() == Some(&"mod") || file == "main" {
+        module.pop();
+    }
+    // The direct implementation is mounted inside native_pass with #[path].
+    if module.starts_with(&["gpu", "direct"]) {
+        module.insert(1, "native_pass");
+    }
+    module
+}
+
+fn resolve_dependency<'a>(
+    path: &[&'a str], module: &[&'a str], aliases: &std::collections::BTreeMap<&'a str, Vec<&'a str>>,
+) -> Option<Vec<&'a str>> {
+    match path {
+        ["crate", rest @ ..] => Some(rest.to_vec()),
+        ["gpu", ..] => Some(path.to_vec()),
+        ["self", rest @ ..] => Some([module, rest].concat()),
+        ["super", ..] => {
+            let parents = path.iter().take_while(|&&name| name == "super").count();
+            let depth = module.len().checked_sub(parents)?;
+            Some([&module[..depth], &path[parents..]].concat())
+        }
+        [alias, rest @ ..] => aliases.get(alias)
+            .map(|prefix| [prefix.as_slice(), rest].concat())
+            .or_else(|| {
+                let relative = [module, path].concat();
+                reference_boundary(&relative).is_some().then_some(relative)
+            }),
+        [] => None,
+    }
+}
+
+fn boundary_references(file: &str, source: &str) -> std::collections::BTreeMap<&'static str, usize> {
+    let code = dependency_code(source);
+    let tokens = path_tokens(&code);
+    let module = source_module(file);
+    let mut uses = Vec::new();
+    let mut in_use = vec![false; tokens.len()];
+    for (at, &(word, _)) in tokens.iter().enumerate() {
+        if word == "use" && !in_use[at] {
+            let mut end = at + 1;
+            walk_use(&tokens, &mut end, &mut Vec::new(), &mut |path, _, alias| {
+                uses.push((path.to_vec(), alias));
+            });
+            in_use[at..end].fill(true);
+        }
+    }
+
+    let mut aliases = std::collections::BTreeMap::new();
+    loop {
+        let before = aliases.len();
+        for (path, alias) in &uses {
+            if let Some(&name) = alias.as_ref().or_else(|| path.last()).filter(|&&name| name != "*") {
+                if !aliases.contains_key(name) {
+                    if let Some(full) = resolve_dependency(path, &module, &aliases).filter(|p| p.starts_with(&["gpu"])) {
+                        aliases.insert(name, full);
+                    }
+                }
+            }
+        }
+        if before == aliases.len() {
+            break;
+        }
+    }
+
+    let mut found = std::collections::BTreeMap::new();
+    let mut record = |path: &[&str]| {
+        if let Some(kind) = resolve_dependency(path, &module, &aliases).as_deref().and_then(reference_boundary) {
+            if reference_boundary(&module) != Some(kind) {
+                *found.entry(kind).or_insert(0) += 1;
+            }
+        }
+    };
+    for (path, _) in &uses {
+        record(path);
+    }
+    for (start, &(word, _)) in tokens.iter().enumerate() {
+        if in_use[start] || !path_word(word) || start > 0 && matches!(tokens[start - 1].0, "." | "::") {
+            continue;
+        }
+        let mut end = start + 1;
+        while tokens.get(end).is_some_and(|t| t.0 == "::")
+            && tokens.get(end + 1).is_some_and(|t| path_word(t.0))
+        {
+            end += 2;
+        }
+        if end > start + 1 {
+            let path: Vec<_> = tokens[start..end].iter().step_by(2).map(|t| t.0).collect();
+            record(&path);
+        }
+    }
+    found
+}
+
+fn new_boundary_references(
+    file: &str, source: &str, admitted: &[(&str, &str)],
+) -> Vec<(&'static str, usize, usize)> {
+    let known = admitted.iter().find(|(owner, _)| *owner == file).map_or("", |(_, entries)| *entries);
+    boundary_references(file, source).into_iter().filter_map(|(kind, actual)| {
+        let limit = known.split_whitespace().find_map(|entry| {
+            let (name, count) = entry.split_once(':').expect("reference boundary entry");
+            (name == kind).then(|| count.parse::<usize>().expect("reference boundary count"))
+        }).unwrap_or(0);
+        (actual > limit).then_some((kind, actual, limit))
+    }).collect()
+}
+
+#[test]
+fn runtime_source_wall_rejects_new_reference_dependencies() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    for entry in RUNTIME_BOUNDARY {
+        let path = root.join(entry);
+        if entry.ends_with(".rs") {
+            files.push(path);
+        } else {
+            assert!(path.is_dir(), "missing source wall root {path:?}");
+            rust_files(&path, &mut files);
+        }
+    }
+    files.sort();
+    files.dedup();
+    let mut violations = Vec::new();
+    for file in files {
+        let rel = file.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        let source = std::fs::read_to_string(&file).unwrap();
+        for (kind, actual, registered) in new_boundary_references(&rel, &source, REFERENCE_DEPENDENCIES) {
+            violations.push(format!("{rel} -> {kind}: {actual} reference(s), {registered} registered"));
+        }
+    }
+    assert!(violations.is_empty(), "new dependency across the native/runtime boundary:\n{}", violations.join("\n"));
+}
+
+#[test]
+fn runtime_source_wall_covers_indirect_reference_routes() {
+    let cases = [
+        ("gpu/native_frame/live/new.rs", "use crate::gpu::precache as cache; fn f() { cache::take(); }", "precache"),
+        ("gpu/precache.rs", "use super::{fe2, homes, track};", "fe2"),
+        ("gpu/native_frame/run.rs", "use crate::gpu::native_pass as pass; use pass::{direct as old};", "native_pass/direct"),
+        ("gpu/direct/new.rs", "use super::super::super::core2 as old;", "core2"),
+        ("gpu/native_frame/draw.rs", "use crate::gpu::native_pass::rres_sampler as sampling;", "native_pass/rres_sampler"),
+        ("gpu/vk/mod.rs", "fn start() { super::upscale::device_needs(); }", "upscale"),
+        ("gpu/vk/present.rs", "use super::{self as vulkan}; fn show() { vulkan::framewatch::init(); }", "vk/framewatch"),
+        ("gpu/vk/framewatch.rs", "use crate::gpu as shared; fn f() { shared::exec::stats(); }", "exec"),
+        ("hle/libs/agc.rs", "fn new_bridge() { crate::gpu::precompile::created(); }", "precompile"),
+        ("pcsettings/mod.rs", "use crate::{gpu::{images as old}}; fn set() { old::ANISO.store(2, relaxed); }", "images"),
+        ("mem.rs", "use crate::gpu::{resident as mirror}; fn f() { mirror::page(); }", "resident"),
+        ("loader.rs", "use crate::gpu::images as legacy; fn f() { legacy::init(); }", "images"),
+        ("thread.rs", "use crate::{gpu as renderer}; fn launch() { renderer::core2::boot(); }", "core2"),
+        ("gpu/native_frame/new.rs", "use crate::gpu::*;", "glob"),
+    ];
+    for (file, source, forbidden) in cases {
+        assert!(new_boundary_references(file, source, &[]).iter().any(|&(name, _, _)| name == forbidden), "{file}: {source}");
+    }
+
+    let control = r##"
+        use super::{images, submit};
+        fn draw() {
+            let notes = r#"crate::gpu::exec::enabled()"#;
+            /* crate::gpu::resident::page(); */
+            images::sample();
+        }
+        #[cfg(test)]
+        fn oracle() { crate::gpu::core2::compare(); }
+    "##;
+    assert!(boundary_references("gpu/native_frame/draw.rs", control).is_empty());
+
+    let known = [("gpu/vk/mod.rs", "upscale:1")];
+    let one = "fn start() { super::upscale::device_needs(); }";
+    assert!(new_boundary_references(known[0].0, one, &known).is_empty());
+    assert_eq!(new_boundary_references(known[0].0, &format!("{one}\n{one}"), &known), [("upscale", 2, 1)]);
+}

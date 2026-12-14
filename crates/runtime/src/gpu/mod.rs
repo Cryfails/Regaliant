@@ -3741,7 +3741,9 @@ pub fn shutting_down() -> bool {
 
 /// Stops command-processor waits (process shutdown).
 pub fn shutdown() {
-    native_pass::release_measurement();
+    if !native_frame::selected() {
+        native_pass::release_measurement();
+    }
     SHUTDOWN.store(true, Ordering::SeqCst);
 }
 
@@ -4392,6 +4394,29 @@ struct Queue {
 }
 
 static QUEUES: Mutex<Vec<&'static Queue>> = Mutex::new(Vec::new());
+static NATIVE_READERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Called after native admission closes. The worker checks shutdown under
+/// its pending lock before taking another batch or sleeping.
+pub(crate) fn stop_native_readers() -> Result<(), &'static str> {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+    for q in QUEUES.lock().iter() {
+        let _pending = q.pending.lock();
+        q.cv.notify_all();
+    }
+    let handles = std::mem::take(&mut *NATIVE_READERS.lock());
+    let calling_thread = std::thread::current().id();
+    let mut result = Ok(());
+    for handle in handles {
+        if handle.thread().id() == calling_thread {
+            return Err("native_reader_self_join");
+        }
+        if handle.join().is_err() {
+            result = Err("native_reader_panicked");
+        }
+    }
+    result
+}
 
 fn queue(id: u32) -> &'static Queue {
     let mut qs = QUEUES.lock();
@@ -4408,18 +4433,28 @@ fn queue(id: u32) -> &'static Queue {
         cp_waiting: std::sync::atomic::AtomicBool::new(false),
         tid: std::sync::atomic::AtomicU32::new(0),
     }));
-    if qs.is_empty() && tune::rres_prefix() {
-        exec::submission_prefix::arm();
-    }
-    exec::submission_prefix::register(qs.len(), q);
-    if obs::boot_level() != 0 {
-        obs::register_queue(qs.len(), q);
+    let native = native_frame::selected();
+    if !native {
+        if qs.is_empty() && tune::rres_prefix() {
+            exec::submission_prefix::arm();
+        }
+        exec::submission_prefix::register(qs.len(), q);
+        if obs::boot_level() != 0 {
+            obs::register_queue(qs.len(), q);
+        }
     }
     qs.push(q);
     fast_register(q);
     let name = if id == GFX { "gpu-gfx".to_string() } else { format!("gpu-acb{id:#x}") };
-    crate::info!("gpu: {name} command processor started");
-    crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || if native_frame::selected() { native_frame::worker(q, &name) } else { worker(q, &name) })).expect("gpu queue thread");
+    if native {
+        crate::info!("gpu: {name} native queue worker started");
+        let reader = std::thread::Builder::new().name(name.clone()).stack_size(8 << 20)
+            .spawn(move || native_frame::worker(q, &name)).expect("native GPU queue thread");
+        NATIVE_READERS.lock().push(reader);
+    } else {
+        crate::info!("gpu: {name} command processor started");
+        crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || worker(q, &name))).expect("gpu queue thread");
+    }
     q
 }
 
@@ -4935,7 +4970,9 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     // Native frame (`DS_NATIVE_FRAME=1`): the native reader's own intake. None of the old core's preparation below
     // (fe3 probe, native_pass packet, span, clip stamp, handover, scout, replay hold) runs in a native boot.
     if native_frame::selected() {
-        native_frame::intake(queue_id, buffers);
+        if !buffers.is_empty() {
+            native_frame::runtime_host::services::admit(|| native_frame::intake(queue_id, buffers));
+        }
         return;
     }
     if buffers.is_empty() {
@@ -5532,6 +5569,7 @@ pub fn status() -> String {
 /// Queue lines, with host stack samples of the command processors.
 pub fn status_ex(with_stacks: bool) -> String {
     let mut s = String::new();
+    let native = native_frame::selected();
     let qs: Vec<&'static Queue> = match QUEUES.try_lock() {
         Some(g) => g.clone(),
         None => return s,
@@ -5539,8 +5577,13 @@ pub fn status_ex(with_stacks: bool) -> String {
     for q in qs {
         let pending = q.pending.try_lock().map(|g| g.len().to_string()).unwrap_or_else(|| "?".into());
         let name = if q.id == GFX { "gpu-gfx".to_string() } else { format!("gpu-acb{:#x}", q.id) };
-        let state = cp::STATE.try_lock().and_then(|g| g.iter().find(|(n, _)| *n == name).map(|(_, s)| s.clone())).unwrap_or_else(|| "idle".into());
-        s.push_str(&format!("    {name}: {} submission(s) done, {pending} pending; {state}\n", q.done.load(Ordering::Relaxed)));
+        let done = q.done.load(Ordering::Relaxed);
+        if native {
+            s.push_str(&format!("    {name}: {done} native submission(s) done, {pending} pending\n"));
+        } else {
+            let state = cp::STATE.try_lock().and_then(|g| g.iter().find(|(n, _)| *n == name).map(|(_, s)| s.clone())).unwrap_or_else(|| "idle".into());
+            s.push_str(&format!("    {name}: {done} submission(s) done, {pending} pending; {state}\n"));
+        }
         if with_stacks {
             if let Some(st) = crate::exception::sample_thread(q.tid.load(Ordering::Relaxed), 16) {
                 s.push_str(&format!("        {st}\n"));
@@ -5551,6 +5594,9 @@ pub fn status_ex(with_stacks: bool) -> String {
     if !hidden.is_empty() {
         s.push_str(&format!("    {hidden}
 "));
+    }
+    if native {
+        return s;
     }
     s.push_str(&format!(
         "    gpu totals: {} submits, {} packets, {} draws ({} from {} multi-draw packets, {} of them with a GPU-written count; {} indexed indirect draws dropped, their arguments past the index buffer, {} drawn as they read later), {} dispatches, {} EOP interrupts, {} flips, {} label waits latched (and {} by the label sampler, which saw {} values no CP wrote), {} passed on writes made after their submission, {} on counters past their value, {} passed on promises, {} CP reads waited for another queue{}\n",

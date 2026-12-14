@@ -484,7 +484,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 || (arena.prt_region(range) && dense.is_none() && dst.sparse.is_none())
                 || arena.unordered_sparse_map(range, false)
                 || arena.save_hole(range).is_some()
-                || !self.alias_transfer_aux_clear(arena, range)
+                || !self.alias_transfer_aux_clear(range)
             {
                 return None;
             }

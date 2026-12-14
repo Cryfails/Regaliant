@@ -1507,6 +1507,8 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             Ok(plan) => install_native_pass(p, ranges, plan, stop_on_failure || crate::gpu::native_pass::shadow_requested()),
             Err((rva, reason)) => crate::gpu::native_pass::reject_site(rva, reason),
         }), rejected);
+    // The draw layer's hooks (`DS_LIVE_DRAWLAYER=1`, live native frame): the title's own encoder-layer setters and draw wrappers.
+    crate::gpu::native_frame::drawlayer::install_title(p, ranges, native_boot, &reader_reserved_sites());
     if native_boot {
         crate::gpu::native_pass::memory::reserve(false, || 0);
         crate::gpu::native_pass::finish_startup_handover();

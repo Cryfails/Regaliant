@@ -1,5 +1,6 @@
 use crate::gpu::native_frame::{
     compute::{At, GuestRange},
+    detile::{NativeLayout, SurfaceDesc},
     images::{ImageCensusOnly, NativeImages},
     issue::seam::{
         Arena, BufRef, Io, RangeMark, Span, Surface, Use,
@@ -118,6 +119,12 @@ fn gap_saved_gameplay_chain_depth_refill() {
         };
         history.version.content = Content::Native;
         history.identity = Some((surface, id));
+        // A depth route asks the history for the layout of the source and of the target (6c936194a): the logical image's depth plane, and
+        // the colour plane of the other logical image the layer-48 case below puts as the source. Both span the 80 layers at the test's stride.
+        history.layouts = vec![
+            (id, atlas_layout(base, stride, vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH)),
+            (ImageId { logical: 2, incarnation: 1 }, atlas_layout(base, stride, vk::Format::R32_UINT, vk::ImageAspectFlags::COLOR)),
+        ];
         let history = std::cell::RefCell::new(history);
         let with_history = |visit: &mut dyn FnMut(&mut dyn ResourceHistory) -> Result<(), &'static str>| {
             visit(&mut *history.borrow_mut())
@@ -159,6 +166,25 @@ fn metadata_buffer() {
 #[test]
 fn wave3_handoff_control_incompatible_views() {
     NativeImages::<ImageCensusOnly>::package_c_check_capture_shapes();
+}
+
+/// The layout of the 80-layer 1024 x 1024 plane at `base` the saved gameplay chain reads (swizzle mode 24, 32-bit elements, `stride` bytes a layer),
+/// as the history registers it.
+fn atlas_layout(base: u64, stride: u64, format: vk::Format, aspect: vk::ImageAspectFlags) -> ImageLayout {
+    let desc = SurfaceDesc { sw_mode: 24, format: 22, width: 1024, height: 1024, levels: 1, slices: 80, linear_pitch: None };
+    let native = NativeLayout::for_game(&desc).unwrap();
+    assert_eq!(native.slice_size, stride, "the test's layer stride is the layout's own slice");
+    ImageLayout {
+        format,
+        aspect,
+        extent: vk::Extent3D { width: 1024, height: 1024, depth: 1 },
+        layers: 80,
+        samples: 1,
+        stride,
+        plane: GuestRange { base, len: stride * 80 },
+        layout: Arc::new(native),
+        metadata: Arc::from(Vec::<GuestRange>::new()),
+    }
 }
 
 fn operation() -> Operation {
@@ -222,6 +248,7 @@ fn buffer_fixture() -> (History, Resident, Region) {
         retained: None,
         identity: None,
         missing: None,
+        layouts: Vec::new(),
     };
     (
         history,
@@ -278,6 +305,8 @@ struct History {
     retained: Option<(VersionId, Batch)>,
     identity: Option<(Surface, ImageId)>,
     missing: Option<&'static str>,
+    /// The layouts the history registered, by logical image and incarnation (empty for the buffer fixtures, which never ask).
+    layouts: Vec<(ImageId, ImageLayout)>,
 }
 
 impl ResourceHistory for History {
@@ -317,8 +346,8 @@ impl ResourceHistory for History {
     fn identity(&self, surface: Surface) -> Result<ImageId, &'static str> {
         self.identity.filter(|&(current, _)| surface == current).map(|(_, id)| id).ok_or("resource_transfer_stale")
     }
-    fn layout(&self, _: ImageId, _: vk::ImageAspectFlags) -> Result<&ImageLayout, &'static str> {
-        unreachable!()
+    fn layout(&self, id: ImageId, aspect: vk::ImageAspectFlags) -> Result<&ImageLayout, &'static str> {
+        self.layouts.iter().find(|(i, l)| *i == id && l.aspect == aspect).map(|(_, l)| l).ok_or("resource_image_layout_unknown")
     }
     fn publish(
         &mut self,

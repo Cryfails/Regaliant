@@ -3,7 +3,8 @@
 //! launch record, and publication reads the same decision after completion.
 //! Neither success path depends on the shared diagnostic ring.
 
-use crate::gpu::native_frame::hostlife::{vk_lost, vk_lost_pair};
+use crate::gpu::native_frame::hostlife::vk_lost;
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use ash::vk;
 use rdna::kernels;
 use rspirv::{
@@ -1022,9 +1023,9 @@ pub(super) fn create_pipeline(code: &[u32], push_bytes: u32) -> Result<(vk::Pipe
         .stage_flags(vk::ShaderStageFlags::COMPUTE)
         .size(push_bytes)];
     unsafe {
+        // The work wrappers count the module and the pipeline with the rest of the shader work (`Site::Exec`) and map a lost device.
         let module = device
-            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None)
-            .map_err(vk_lost("vkCreateShaderModule"))
+            .work_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None, Site::Exec)
             .map_err(|_| "lookup_guard_shader")?;
         let layout = device.create_pipeline_layout(
             &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range),
@@ -1041,8 +1042,7 @@ pub(super) fn create_pipeline(code: &[u32], push_bytes: u32) -> Result<(vk::Pipe
         let info = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(layout);
-        let created = device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
-            .map_err(vk_lost_pair("vkCreateComputePipelines"));
+        let created = device.work_compute_pipelines(vk::PipelineCache::null(), &[info], None, Site::Exec);
         device.destroy_shader_module(module, None);
         match created {
             Ok(pipelines) => Ok((pipelines[0], layout)),

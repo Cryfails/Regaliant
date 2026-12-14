@@ -1461,7 +1461,10 @@ fn submit_has_no_second_switch_and_is_reached_only_from_the_native_worker() {
     let start = &start[..start.find("\n}\n").unwrap()];
     assert!(start.contains("if native {") && start.contains(".spawn(move || native_frame::worker(q, &name)).expect(\"native GPU queue thread\");"));
     assert!(start.contains("} else {") && start.contains("Box::new(move || worker(q, &name))"), "the old worker only on the selector-off arm");
-    assert!(start.find("native_frame::worker(q, &name)").unwrap() < start.find("} else {").unwrap() && start.find("} else {").unwrap() < start.find("Box::new(move || worker(q, &name))").unwrap());
+    // (The first `} else {` of the start is the thread name's own `if id == GFX`, before the spawn: the arm is the first one after the native worker.)
+    let worker = start.find("native_frame::worker(q, &name)").unwrap();
+    let arm = worker + start[worker..].find("} else {").unwrap();
+    assert!(arm < start.find("Box::new(move || worker(q, &name))").unwrap(), "the old worker only on the arm after the native spawn");
     // This test process never selected the native reader, so nothing built a spine.
     assert!(snapshot().is_none());
 }

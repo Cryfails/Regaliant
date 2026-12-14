@@ -483,7 +483,8 @@ fn depthslice4_saved_depth_selection_fallback_ambiguity_and_restricted_range() {
     a.records.push((record.clone(), exact));
     assert!(pick(&a, &p, DsPlane::Depth, &range, None).unwrap().is_some());
     a.records[2].0.data[0] ^= 1;
-    assert_eq!(pick(&a, &p, DsPlane::Depth, &range, None), Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
+    // RX (G487): two fitting records that disagree prove no pick; none is made and the start-hole route makes the image from memory.
+    assert_eq!(pick(&a, &p, DsPlane::Depth, &range, None), Ok(None));
     a.records = vec![(record.clone(), SavedPlaneLayouts::default())];
     assert_eq!(pick(&a, &p, DsPlane::Depth, &range, None), Err(name::SAVED_DEPTH_PRODUCER_UNIDENTIFIED));
     a.records = vec![(packed(DEPTH, vk::Format::R32_SFLOAT, &2.0f32.to_le_bytes(), 2), exact)];

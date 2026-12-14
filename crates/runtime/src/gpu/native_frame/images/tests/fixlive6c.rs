@@ -449,11 +449,16 @@ fn fixlive6c_a_stencil_planes_texture_read_is_served_when_the_plane_is_never_hel
     assert!(!s.serves_never_held_stencil(&a, BASE));
     s_done(s);
     // (The entry's tiled flag is the bind's, not the plane's layout: the route follows the plane's HTILE, `fixlive6d`.)
-    // Another image over the same memory that holds newer bytes: two homes, not served.
+    // Another image over the same memory that holds newer bytes: two homes, not served. Two homes is a query of the resource history
+    // (da23fcafd): the other image's newer bytes are a published version of its own history, not a ledger level.
     let (mut s, a) = depth_image(2, |_| {});
     let layout = layout_of(27, 56, 128, 128, 1, 1);
-    s.surf_insert(STENCIL_BASE, entry(STENCIL_BASE, layout, vk::Format::R8G8B8A8_UNORM, Made::Color, 1, 1));
-    s.contents.ledger.record_levels(STENCIL_BASE, 0, 0, (0, 1));
+    let mut holder = entry(STENCIL_BASE, layout, vk::Format::R8G8B8A8_UNORM, Made::Color, 1, 1);
+    holder.image = vk::Image::from_raw(0x77); // (`entry` gives a null image, and the history keys its versions by image)
+    let image = holder.image;
+    assert!(holder.range.is_some(), "`two_homes_at` skips an entry with no range");
+    s.surf_insert(STENCIL_BASE, holder);
+    s.contents.ledger.history.fixture_image_write(image, STENCIL_BASE);
     assert!(!s.serves_never_held_stencil(&a, BASE));
     s_done(s);
 }

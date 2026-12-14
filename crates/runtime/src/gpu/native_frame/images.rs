@@ -2996,6 +2996,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             (name::LAUNCH_ROWS[7], self.frame_census.launch_counts[7]),
             (name::LAUNCH_ROWS[8], self.frame_census.launch_counts[8]),
             (name::LAUNCH_ROWS[9], self.frame_census.launch_counts[9]),
+            (name::LAUNCH_ROWS[10], self.frame_census.launch_counts[10]),
         ];
         // The first three rows are printed even when their count is zero.
         rows.extend(targets::ps_rows::NAMES.iter().zip(&self.frame_census.ps_order_rows).enumerate()
@@ -4804,7 +4805,7 @@ pub(super) mod display_memory {
         #[test]
         fn display_memory_a_window_start_is_the_texel_the_images_own_layout_puts_there() {
             // Linear 256 x 64 RGBA8 (natural pitch 256 texels = 1024 bytes, a multiple of 256).
-            let desc = SurfaceDesc { sw_mode: 0, format: 56, width: 256, height: 64, levels: 1, slices: 1, linear_pitch: None };
+            let desc = SurfaceDesc { sw_mode: 0, format: 56, width: 256, height: 64, levels: 1, slices: 1, linear_pitch: Some(256) };
             let linear = NativeLayout::for_game(&desc).unwrap();
             assert_eq!(window_origin(&linear, 0, 1), Some(SrcAt::default()));
             assert_eq!(window_origin(&linear, 3 * 1024, 1), Some(SrcAt { y: 3, ..SrcAt::default() }));

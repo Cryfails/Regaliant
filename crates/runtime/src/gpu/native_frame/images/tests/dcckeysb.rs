@@ -668,7 +668,11 @@ fn dcc_keys_fixlive5b_sites_are_in_place() {
     assert_eq!(draw.matches("unknown.bounded(&mut cx.unrun,").count(), 1, "the one site of a live skipped stage's stores (the code-only read is a replay's)");
     // (91d2f5d10: a draw with an empty scissor no longer records its vertex stage's stores; the skipped draw's own book is `note_writer_coverage`, which
     // takes the one unknown of the command and its bound: the tainted-draw site raises, the skipped-draw site books.)
-    assert_eq!(draw.matches("unknown.raise_on(&mut cx.unrun);").count(), 1);
+    // MF2 (G487): an empty-scissor clear draw books its vertex stage's stores unrun (they are not run, and counted), and an empty-scissor discard draw
+    // whose vertex stage stores unbounded raises its cause; with the tainted-draw site these are the three.
+    assert_eq!(draw.matches("unknown.raise_on(&mut cx.unrun);").count(), 3);
+    assert!(draw.contains("} else if discard_empty && let Some(why) = pair.vertex.unbounded_store {"));
+    assert!(draw.contains("note_stage_writes(&pair.vertex, DrawStorage::Direct, cx, &mut unknown);"));
     assert!(draw.contains("note_writer_coverage::<REPORT>(&mut cx.unrun, unknown.cause(), unknown.is_bounded(), visit);"));
     let live = text("live.rs");
     assert!(live.contains("memory_write_unknown_reach(&delta.reach)") && live.contains("memory_write_unknown_reach(reach)"));

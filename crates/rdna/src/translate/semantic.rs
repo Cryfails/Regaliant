@@ -9,6 +9,8 @@
 //! first vertex output word with a pixel input's semantic feeds it.
 //!
 //! Prepared pairs use `linked_inputs` to assign native locations only for consumed parameters and lower declared defaults as constants.
+//! A consumed input whose parameter the vertex stage does not export takes the game's DEFAULT_VAL for it, whatever its semantic
+//! (the game's own control word carries it, bits 9:8; `linked_inputs`), and so does an input the game's mapping gives no producer.
 //! The reference interface uses a location by semantic. `L(s) = s` while `s` is below
 //! [`SEMANTIC_LOCATIONS`] (a Vulkan stage interface has `maxVertexOutputComponents` and `maxFragmentInputComponents` of
 //! components, 4 to a Location, shared with the built-in variables the stage declares; the limit the batched varying already
@@ -56,20 +58,30 @@ pub const INPUT_CONTROL: &str = "pixel_input_control";
 /// Unread attributes do not take a location, and a constant never needs an
 /// output from the vertex stage. Assign locations by parameter order so aliases
 /// share a location and equivalent interfaces produce identical specs.
+///
+/// A consumed input that reads a parameter the vertex stage does not export (`exported` has no bit for it: the stage's own
+/// words do not declare it, or its code never writes it) has no value the game's vertex stage gave. Vulkan leaves such an input
+/// poison (interfaces.adoc, Interface Matching), so the pair gives it the one constant the game declared for the input,
+/// `absent[i]`: DEFAULT_VAL (0 to 3: 0,0,0,0 / 0,0,0,1 / 1,1,1,0 / 1,1,1,1) of the input's own control word. It becomes the same
+/// constant input as one the game's mapping gives no producer (`PsInput::constant`), for every semantic and every parameter, and the
+/// pair's spec and key carry it, so two pairs that differ in it are two store entries. Without a declared constant for it
+/// (`absent[i]` is `None`) the input is the named refusal `ps_input_semantic_absent`.
 pub fn linked_inputs(
     controls: &mut [PsInput], read: Option<&std::collections::BTreeSet<u32>>,
-    exported: u32, locations: u32,
+    absent: &[Option<u8>], exported: u32, locations: u32,
 ) -> Result<Vec<(u8, u8)>, &'static str> {
     if read.is_some_and(|attrs| attrs.last().is_some_and(|&i| i as usize >= controls.len())) {
         return Err(INPUT_CONTROL);
     }
     let consumed = |i: usize| read.is_none_or(|attrs| attrs.contains(&(i as u32)));
     let mut used = 0u32;
-    for (_, input) in controls.iter().enumerate().filter(|(i, _)| consumed(*i)) {
+    for (i, input) in controls.iter_mut().enumerate().filter(|(i, _)| consumed(*i)) {
         if input.constant().is_none() {
             let Some(bit) = 1u32.checked_shl(u32::from(input.param)) else { return Err(INPUT_CONTROL) };
             if exported & bit == 0 {
-                return Err(ABSENT);
+                let Some(&Some(default)) = absent.get(i) else { return Err(ABSENT) };
+                *input = PsInput { param: 0, flat: input.flat, default: Some(default & 3) };
+                continue;
             }
             used |= bit;
         }
@@ -94,6 +106,15 @@ pub fn linked_inputs(
         }
     }
     Ok(output)
+}
+
+/// Whether a draw's SPI_PS_INPUT_CNTL word `live` reads, as a plain parameter (OFFSET 0 to 31), a parameter no word of the vertex
+/// stage declares (`declared`: bit `p` for each output word's parameter `p`). The parameter cache holds nothing the game's vertex
+/// stage wrote there, so the input is the constant of the game's mapping for an input with no producer (its DEFAULT_VAL), and
+/// the control's OFFSET is the one field that differs from that mapping's control (`ps_input_cntl`: OFFSET 0x20).
+pub fn reads_undeclared_parameter(live: u32, declared: u32) -> bool {
+    let offset = live & 0x3f;
+    offset < 32 && declared >> offset & 1 == 0
 }
 
 /// The Location of a semantic, `None` above the limit.
@@ -277,5 +298,54 @@ mod tests {
         assert_eq!(check(&[0x005], &[16, 5]), Ok(()));
         assert_eq!(check(&[0x005], &[9, 5]), Err(ABSENT));
         assert_eq!(check(&[], &[]), Ok(()));
+    }
+
+    /// An input the vertex stage does not export takes the DEFAULT_VAL of its own control word as a constant, for each of the four
+    /// field values and for any parameter or semantic (the old padded list was 15 to 21), and an exported one keeps its Location.
+    #[test]
+    fn an_input_the_vertex_stage_does_not_export_takes_its_own_default_val_as_a_constant() {
+        let vectors = [(0u8, [0.0f32, 0.0, 0.0, 0.0]), (1, [0.0, 0.0, 0.0, 1.0]), (2, [1.0, 1.0, 1.0, 0.0]), (3, [1.0, 1.0, 1.0, 1.0])];
+        for (default, _) in vectors {
+            // Parameters 3 (flat), 9 and 30 are read; only parameter 9 is exported.
+            let mut controls = [
+                PsInput { param: 3, flat: true, default: None },
+                PsInput { param: 9, flat: false, default: None },
+                PsInput { param: 30, flat: false, default: None },
+            ];
+            let absent = [Some(default), Some(0), Some(3 - default)];
+            let out = linked_inputs(&mut controls, None, &absent, 1 << 9, SEMANTIC_LOCATIONS).unwrap();
+            assert_eq!(out, vec![(9, 0)], "{default}");
+            assert_eq!(controls[0], PsInput { param: 0, flat: true, default: Some(default) });
+            assert_eq!(controls[0].constant(), Some(default));
+            assert_eq!(controls[1], PsInput { param: 0, flat: false, default: None }, "the exported input keeps its Location");
+            assert_eq!(controls[2], PsInput { param: 0, flat: false, default: Some(3 - default) });
+        }
+        // An input with no declared constant is still the named refusal, and a constant input never needs an export.
+        let mut controls = [PsInput { param: 4, flat: false, default: None }];
+        assert_eq!(linked_inputs(&mut controls, None, &[None], 1 << 9, 1), Err(ABSENT));
+        assert_eq!(linked_inputs(&mut controls, None, &[], 1 << 9, 1), Err(ABSENT));
+        let mut constant = [PsInput { param: 0, flat: false, default: Some(1) }];
+        assert_eq!(linked_inputs(&mut constant, None, &[Some(2)], 0, 1), Ok(Vec::new()));
+        assert_eq!(constant[0].constant(), Some(1));
+        // An input the code never reads takes no constant and needs no export.
+        let mut unread = [PsInput { param: 4, flat: false, default: None }, PsInput { param: 5, flat: false, default: None }];
+        let read = [1u32].into_iter().collect();
+        assert_eq!(linked_inputs(&mut unread, Some(&read), &[Some(1), Some(1)], 1 << 5, 1), Ok(vec![(5, 0)]));
+        assert_eq!(unread[0], PsInput { param: 4, flat: false, default: None });
+        // Two pairs that differ only in the declared default are two different pixel interfaces (the store key's words).
+        let mut a = [PsInput { param: 4, flat: false, default: None }];
+        let mut b = a;
+        linked_inputs(&mut a, None, &[Some(0)], 0, 1).unwrap();
+        linked_inputs(&mut b, None, &[Some(3)], 0, 1).unwrap();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_control_reads_an_undeclared_parameter_only_as_a_plain_parameter_no_vertex_word_declares() {
+        assert!(reads_undeclared_parameter(0, 0));
+        assert!(reads_undeclared_parameter(0x31f | 0x400, 0b10)); // OFFSET 0x1f
+        assert!(!reads_undeclared_parameter(1, 0b10));
+        assert!(!reads_undeclared_parameter(0x20, 0), "OFFSET 0x20 is the constant form");
+        assert!(!reads_undeclared_parameter(0x21, 0), "the passthrough form is not a plain parameter");
     }
 }

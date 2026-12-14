@@ -500,6 +500,23 @@ pub(crate) fn play_frame(e: &dyn Engine, plan: &FeedPlan, versions: &[CpuVer], f
     wait_frame_end(e, flips_base)
 }
 
+/// Arm the recorded CPU-version checks after the frame's carry holes are in place.
+pub(in crate::gpu::native_frame) fn watch_versions(
+    host: &ReplayHost,
+    save: &Save,
+    frame: usize,
+    versions: &[CpuVer],
+    written: &[Written],
+) -> Result<(), Failure> {
+    if !versions.is_empty() && !written.iter().any(|w| w.unknown) {
+        let gpu = save.gpu_writes(frame)?;
+        host.watch_versions(versions, gpu.as_deref(), written);
+    } else if !versions.is_empty() {
+        host.probe_previous_unknown();
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // The session
 // ---------------------------------------------------------------------------------------------
@@ -743,13 +760,7 @@ impl<'a> LiveSteps<'a> {
 
     /// Read the saved write footprint outside the frame clock, with the frame's carry holes in place.
     fn watch_versions(&self, m: usize) -> Result<(), Failure> {
-        if !self.versions.is_empty() && !self.written.iter().any(|w| w.unknown) {
-            let gpu = self.save.gpu_writes(m)?;
-            self.host().watch_versions(&self.versions, gpu.as_deref(), &self.written);
-        } else if !self.versions.is_empty() {
-            self.host().probe_previous_unknown();
-        }
-        Ok(())
+        watch_versions(self.host(), &self.save, m, &self.versions, &self.written)
     }
 
     /// The programs frame `m` runs that no earlier frame registered, registered with the HLE's own call (the frame's memory is mapped now).

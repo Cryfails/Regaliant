@@ -2,7 +2,9 @@
 //! Run the ignored fixtures with the captures and prepared store on the test
 //! machine. Each replay runs in a child because the live engine owns globals.
 
+mod backing;
 mod capture;
+pub(in crate::gpu::native_frame) mod commands;
 pub(in crate::gpu::native_frame) mod proof;
 mod session;
 
@@ -20,7 +22,11 @@ fn run(case: Case) {
         module_path!().split_once("::").unwrap().1
     );
     let store = std::env::var_os("RPERF_JOINED_STORE").expect("prepared live shader store");
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    if case.pictures() {
+        command.env("DS_PRESENT_STATS", "1");
+    }
+    let mut child = command
         .args(["--ignored", "--exact", &worker, "--nocapture"])
         .env("RPERF_JOINED_WORKER", case.name())
         .env("DS_NATIVE_FRAME", "1")

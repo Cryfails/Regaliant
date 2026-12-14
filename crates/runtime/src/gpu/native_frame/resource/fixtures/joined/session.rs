@@ -10,14 +10,12 @@ use crate::gpu::{self, native_frame as nf};
 use nf::{
     FlipSink,
     effects::{Host, LiveHost},
-    file_host::Save,
     live::{self, Wait},
     livepresent::Ticket,
     lr::{
         carry::{Carry, Env, GuestMem, Written},
         count, hdrless,
         host::{ReplayHost, command_probe},
-        maps,
         player::{self, Engine, FrameEnd, Obs, QueueObs, SavedMem},
         regfeed,
         shot::{self, ShotOps, VkShotOps},
@@ -27,8 +25,9 @@ use nf::{
     submit::{self, Spine},
 };
 
-use super::capture::{CPU_OUTPUT, Case, Inputs};
+use super::capture::{CPU_OUTPUT, Case, Inputs, command_occurrences};
 use super::proof::{self, Observation};
+use super::{backing, commands};
 
 pub(super) struct Replay {
     pub log: Vec<String>,
@@ -73,6 +72,29 @@ struct LiveEngine {
     host: Arc<ReplayHost>,
     spine: Arc<Spine>,
     memory: ReplayMemory,
+    commands: Option<(usize, Arc<commands::Report>)>,
+}
+
+impl LiveEngine {
+    fn print_unfinished(&self, frame: usize) {
+        for queue in self.observe().queues {
+            if queue.done < queue.submitted {
+                let wait = self.spine.blocked_wait(queue.id).map_or_else(
+                    || "none".to_owned(),
+                    |req| {
+                        format!(
+                            "addr={:#x} wide={} func={} mask={:#x} reference={:#x}",
+                            req.addr, req.wide, req.func, req.mask, req.reference
+                        )
+                    },
+                );
+                println!(
+                    "joined frame {frame} unfinished queue {:#x} done={} submitted={} blocked={} final wait={wait}",
+                    queue.id, queue.done, queue.submitted, queue.blocked
+                );
+            }
+        }
+    }
 }
 
 struct ReplayMemory(Arc<LiveHost>);
@@ -125,42 +147,14 @@ impl Engine for LiveEngine {
     }
 
     fn pause(&self) {
+        if let Some((frame, report)) = &self.commands
+            && report.reader_stopped()
+        {
+            self.print_unfinished(*frame);
+            report.check(*frame);
+        }
         thread::sleep(Duration::from_micros(250));
     }
-}
-
-fn load_first(save: &Save) {
-    let plan = maps::plan(save, 0).expect("frame-start backing records");
-    if !plan.from_table {
-        // These older captures cannot attest to a direct allocation. Preserve
-        // the legacy replay's mapping and let the live backing checks decide.
-        player::load_blocks(save, &SavedMem, 0).expect("load recorded starting bytes");
-        return;
-    }
-    let problems = plan.apply_to_process(|call| {
-        let first = plan.blocks.partition_point(|block| block.addr < call.start);
-        call.with_host_writable(|| {
-            for block in plan.blocks[first..]
-                .iter()
-                .take_while(|block| block.addr < call.end())
-            {
-                let bytes = save
-                    .raw_block(block.hash)
-                    .map_err(|(why, detail)| format!("{why}: {detail}"))?;
-                if !SavedMem.write(block.addr, &bytes) {
-                    return Err(format!(
-                        "captured bytes at {:#x} are not mapped",
-                        block.addr
-                    ));
-                }
-            }
-            Ok(())
-        })?
-    });
-    assert!(
-        problems.is_empty(),
-        "recorded backing setup failed: {problems:?}"
-    );
 }
 
 pub(super) fn replay(inputs: &Inputs) -> Replay {
@@ -178,7 +172,13 @@ pub(super) fn replay(inputs: &Inputs) -> Replay {
     proof::begin();
     crate::mem::reserve_guest_range().expect("reserve captured guest address range");
     gpu::vk::init().expect("Vulkan device for the live reader");
-    load_first(save);
+    if pictures {
+        assert!(
+            gpu::vk::PRESENT_WAIT.load(Ordering::Relaxed),
+            "recorded picture validation unavailable: selected Vulkan device does not expose enabled present ID and present wait (DS_PRESENT_STATS=1)"
+        );
+    }
+    backing::load_first(save);
     let cpu = Arc::new(LiveHost::new());
     let host =
         Arc::new(ReplayHost::over(cpu.clone(), save.clone(), 0).expect("start captured host"));
@@ -205,10 +205,11 @@ pub(super) fn replay(inputs: &Inputs) -> Replay {
         nf::set_flip_sink(sink.clone());
         sink
     });
-    let engine = LiveEngine {
+    let mut engine = LiveEngine {
         host,
         spine: submit::global().expect("native queue spine"),
         memory: ReplayMemory(cpu),
+        commands: None,
     };
     let mut carry = Carry::new(save.clone()).expect("load recorded CPU and backing changes");
     let mut written = Vec::new();
@@ -223,10 +224,12 @@ pub(super) fn replay(inputs: &Inputs) -> Replay {
             .cpu_versions(frame)
             .expect("read captured CPU page versions")
             .unwrap_or_default();
-        let plan = player::feed_plan(&records, &versions).expect("original submission order");
-        if frame == 0 {
-            player::write_words(&engine.memory, &plan.words).expect("load original packets");
-        } else {
+        let mut plan = player::feed_plan(&records, &versions).expect("original submission order");
+        // The worker receives these words at its fetch. Only the submission and
+        // CPU-version schedule of the legacy feed plan are used here.
+        plan.words.clear();
+        let commands = command_occurrences(records).expect("recorded command occurrences");
+        if frame != 0 {
             written.push(Written::take(&engine.host));
             let step = carry
                 .plan(frame, &written)
@@ -252,14 +255,21 @@ pub(super) fn replay(inputs: &Inputs) -> Replay {
         headerless
             .feed(&programs)
             .expect("register prepared headerless programs");
+        player::watch_versions(&engine.host, save, frame, &versions, &written)
+            .expect("arm recorded CPU page versions");
         engine.host.set_recording(true);
         command_probe::begin(frame);
         let flips = engine.host.flips();
-        let end =
-            player::play_frame(&engine, &plan, &versions, flips).expect("native frame execution");
+        let report = commands::install(commands);
+        engine.commands = Some((frame, report.clone()));
+        let end = player::play_frame(&engine, &plan, &versions, flips);
+        engine.commands = None;
         command_probe::finish(frame);
+        engine.print_unfinished(frame);
+        commands::finish();
+        report.check(frame);
         assert_eq!(
-            end,
+            end.expect("native frame execution"),
             FrameEnd::Flip,
             "frame {frame} did not finish its original queue work"
         );

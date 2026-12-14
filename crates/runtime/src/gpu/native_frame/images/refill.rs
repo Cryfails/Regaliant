@@ -2952,6 +2952,44 @@ pub(super) mod carry_compressed_tests {
         s.active.surfaces.clear();
     }
 
+    /// Fixlist L5 (unit N20-DC2): the owed compressed cell that another surface's write also owes (an alias span of the record covers its bytes, the cell is owed by a buffer
+    /// write too, so it is not `alias_only` and the plan refuses it as compressed): carry keeps it as held, counts it, drops its debt and the alias span over its bytes
+    /// (`refill_cleared`); a second owed cell over its own alias span, outside the asked view, keeps both its debt and its span. Strict refuses and keeps both debts.
+    #[test]
+    fn carry_keeps_an_owed_compressed_cell_an_alias_span_covers_and_leaves_the_other_cells_alias_alone() {
+        for carry in [false, true] {
+            let (mut s, a) = owed_compressed(carry);
+            let spans = |s: &NativeImages| {
+                let e = &s.active.surfaces[&BASE];
+                (e.cell_span(1, 0).expect("cell (1, 0) has bytes"), e.cell_span(2, 0).expect("cell (2, 0) has bytes"))
+            };
+            let ((a1, z1), (a2, z2)) = spans(&s);
+            {
+                let rec = s.refills.refill.stale.get_mut(&BASE).expect("the owed cell has a record");
+                rec.alias_put(a1, z1, 0x2000_0000);
+                rec.alias_put(a2, z2, 0x3000_0000);
+                rec.cells.insert((2, 0));
+                rec.alias_only.insert((2, 0));
+            }
+            let (mut sink, mut rec) = (Quiet, NoteRecorder::default());
+            let result = s.refill_view_for_use(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (1, 1), (0, 1), false);
+            let record = s.refills.refill.record(BASE).expect("a record is left: the cell outside the view is still owed");
+            assert!(record.alias_meets_span(a2, z2) && record.cells.contains(&(2, 0)), "carry {carry}: the cell outside the view keeps its debt and its span");
+            if carry {
+                assert_eq!(result, Ok(()));
+                assert!(!record.cells.contains(&(1, 0)) && !record.alias_meets_span(a1, z1), "the kept cell lost its debt and its alias span");
+                assert!(rec.0.is_empty(), "{:?}", rec.0);
+                let notes = s.take_stand_ins();
+                assert!(notes.contains(&(format!("stand_in:{COMPRESSED_OWED}"), BASE)), "{notes:?}");
+            } else {
+                assert_eq!(result, Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+                assert!(record.cells.contains(&(1, 0)) && record.alias_meets_span(a1, z1), "strict keeps the refused cell's debt and span");
+                assert!(s.take_stand_ins().is_empty());
+            }
+            s.active.surfaces.clear();
+        }
+    }
+
     /// Where it must change nothing: a carry store with no owed cell does nothing and counts nothing, and a cell outside the asked view keeps its debt.
     #[test]
     fn carry_keep_changes_nothing_where_no_asked_cell_is_owed() {

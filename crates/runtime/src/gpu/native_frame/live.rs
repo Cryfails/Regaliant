@@ -13937,7 +13937,7 @@ mod tests {
         }
         // Every name in the carried list is a missing proof, whatever it is called.
         for why in [
-            "unrun_writer_read", "read_before_write", "image_contents_unproven", "color_load_unproven", "resource_maps_pending",
+            "unrun_writer_read", "read_before_write", "image_contents_unproven", "color_attachment_load_unproven", "resource_maps_pending",
             "resource_alias_unproven", "resource_missing_backing", "resource_image_unknown", "present_display_unproven", "present_not_written",
             "draw_lookup_outputs_unproven", "texture_dcc", "target_htile", "parked_tail_unproven",
         ] {

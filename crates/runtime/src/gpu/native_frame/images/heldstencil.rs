@@ -36,6 +36,11 @@
 //!     `R8_UINT`), by the fused guest-order kernel (`msaamove::msaa_store_stencil_layers`), from the device's bytes in place or from a host staging of the
 //!     CPU's. A device without the route is refused `image_msaa_depth_contents_unserved` (`stencil_route_of`'s name).
 //!
+//! The carry serve of a plane the image DID write (`refill_slots.rs` `serve_newer_slot_stencil`, unit N20-DC2, G487): the same acts, over the route half of the plan
+//! (`stencil_route_plan`, no never-written test): the memory is first brought to its newest bytes (the other home and the aspect's own parts written back), then the
+//! whole plane is copied in by `serve_stencil_copy` or `serve_stencil_msaa` (both `pub(in images)` for it). Under carry a resolved two-homes plane, and a one-level
+//! plane whose HTILE words are not known expanded (the memory's bytes as they are, counted by the caller), have a route too.
+//!
 //! Cost. A buffer reader: one range lookup in the auxiliary index and, for a stencil range it meets, one row lookup of the owner. The ledger: one more
 //! set insert per row (tens of ns) and one more pass at the frame fold. A served read: Plain and Tiled, one detile dispatch or CPU detile and one copy of
 //! the plane (about three times its bytes on the device, one time on the CPU route); Msaa, one fused store per layer and sample, one scratch fill and one
@@ -79,6 +84,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !self.stencil_unwritten(base, e) {
             return None;
         }
+        self.stencil_route_plan(arena, base, false)
+    }
+
+    /// The route half of [`Self::stencil_serve_plan`], with no test of whether the plane was ever written: how the arena's bytes of the plane at `base` reach the
+    /// STENCIL aspect (Plain, Tiled, Msaa), over the plane's layout and memory. The caller has made the arena's bytes the plane's newest (`serve_newer_slot_stencil`
+    /// writes the aspect's own parts back first). `carry` (G487, a carry call only): a plane whose other home was written back to the arena for this command
+    /// (`carry_home_resolved`) passes the two-homes test, and a one-level plane whose HTILE tile words are not known expanded is Tiled too (the memory's bytes as
+    /// they are; the caller counts `CARRY_COMPRESSED_OWED`, the engine decodes no HTILE). Without `carry` the answers are exactly `stencil_serve_plan`'s.
+    /// Pure; cost: the plane's checks and three range lookups.
+    pub(in crate::gpu::native_frame::images) fn stencil_route_plan(&self, arena: &dyn Arena, base: u64, carry: bool) -> Option<(StencilServe, u64, u64)> {
+        let e = self.active.surfaces.get(&base)?;
         let (lo, len) = e.stencil?;
         let plane = e.checked_plane(DsPlane::Stencil, e.image, (0, 1), (0, e.layers)).ok()?;
         let range = GuestRange { base: lo, len };
@@ -96,13 +112,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             if plane.is_plain() {
                 StencilServe::Plain(layout)
-            } else if e.levels == 1 && self.stencil_expanded(base, 0..e.layers) {
+            } else if e.levels == 1 && (self.stencil_expanded(base, 0..e.layers) || carry) {
                 StencilServe::Tiled(layout)
             } else {
                 return None;
             }
         };
-        if arena.non_resident(range) || arena.save_hole(range).is_some() || self.two_homes(arena, base, lo, lo + len) {
+        if arena.non_resident(range) || arena.save_hole(range).is_some() || (self.two_homes(arena, base, lo, lo + len) && !(carry && self.carry_home_resolved(base, lo, lo + len))) {
             return None;
         }
         Some((serve, lo, len))
@@ -146,7 +162,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     /// The Plain and Tiled act: every layer detiled (the device kernel for memory the GPU wrote, the CPU for the rest) and copied into the aspect.
-    fn serve_stencil_copy(&mut self, io: &mut Io<'_>, base: u64, plane_base: u64, layout: &NativeLayout) -> Result<u64, &'static str> {
+    pub(in crate::gpu::native_frame::images) fn serve_stencil_copy(&mut self, io: &mut Io<'_>, base: u64, plane_base: u64, layout: &NativeLayout) -> Result<u64, &'static str> {
         let (image, aspect, layers) = {
             let e = &self.active.surfaces[&base];
             (e.image, e.aspect, e.layers)
@@ -178,7 +194,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// The Msaa act: the layers' guest bytes (the device's in place, or the CPU's staged whole) are the source of the fused store into the `R8_UINT`
     /// scratch and the copy into the stencil aspect (`msaa_store_stencil_layers`). Nothing is recorded before every layer's source is known.
-    fn serve_stencil_msaa(&mut self, io: &mut Io<'_>, base: u64, plane_base: u64, ms: &crate::gpu::native_frame::detile::MsaaLayout) -> Result<u64, &'static str> {
+    pub(in crate::gpu::native_frame::images) fn serve_stencil_msaa(&mut self, io: &mut Io<'_>, base: u64, plane_base: u64, ms: &crate::gpu::native_frame::detile::MsaaLayout) -> Result<u64, &'static str> {
         let layers = self.active.surfaces[&base].layers;
         let slice = ms.slice_size;
         enum Source {

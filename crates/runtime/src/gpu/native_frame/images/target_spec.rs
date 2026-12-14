@@ -2131,11 +2131,10 @@ mod reshape_meta_tests {
 }
 
 pub(super) const COLOR_CLEAR_CHANGED: &str = "color_attachment_clear_changed_before_recording";
-/// G487 carry census name (unit N21-DC): a colour target's partial DCC fill that could not be recorded was bound as the memory holds it
-/// (`finish_color_bind`). Noted as `stand_in:color_partial_fill_owed` beside `COLOR_CLEAR_CHANGED`.
-pub(super) const COLOR_PARTIAL_FILL_OWED: &str = "color_partial_fill_owed";
 /// A partial metadata fill's clear (a render pass and `vkCmdClearAttachments`: VUID-vkCmdBeginRendering-commandBuffer-cmdpool, VUID-vkCmdClearAttachments-commandBuffer-cmdpool)
-/// on a live compute queue whose device offers no graphics side batch (`Recorder::graphics_work_offered`): the fill stays the named hole.
+/// on a live compute queue whose device offers no graphics side batch (`Recorder::graphics_work_offered`): the fill stays the named hole. Coverage row (unit N20-DC2): a
+/// colour bind runs on the graphics queue today, so this name is not seen live. The PC way on any queue that has transfer is one `vkCmdCopyBufferToImage` per clear
+/// rectangle (one offset and extent each) from a small buffer holding the clear value packed in the target's format; it is not written because no run reaches it.
 pub(super) const COLOR_CLEAR_QUEUE: &str = "color_attachment_clear_graphics_queue";
 
 use crate::gpu::native_frame::resource as recorded;
@@ -2604,18 +2603,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         let why = if why == metaclear::name::FILL_PARTIAL {
                             match self.partial_meta_clear(io, regs, slot, &target, meta) {
                                 Ok(()) => None,
-                                // G487 carry (unit N21-DC): a partial fill of a DCC range whose clear cannot be recorded because the clear changed before the recording
-                                // (`COLOR_CLEAR_CHANGED`: no command buffer, or the clear is no longer the decided one) binds the target as the memory holds it, with the
-                                // fill counted (`stand_in:color_partial_fill_owed` beside the reason): the filled part's clear is not applied and its pixels keep what the
-                                // image holds, as a Vulkan image does whose memory another alias wrote. Every other recording failure (a lost device, an unopened
-                                // buffer) and every non-carry bind keeps the refusal.
+                                // A DCC fill whose clear cannot be recorded refuses the bind by the recorder's own name (a lost device, a ring that is full, or a
+                                // recorder that hands out no command buffer): the fill stays pending for the next bind. Live, a null command buffer always comes with
+                                // the recorder's own `failed()` name, so `COLOR_CLEAR_CHANGED` from a null buffer is only seen on a test recorder.
                                 Err(super::partclear::PartialClearError::Recording(why)) if matches!(meta.kind, MetaKind::Dcc { .. }) => {
-                                    if why == COLOR_CLEAR_CHANGED && self.carrying() {
-                                        self.stand_note(COLOR_PARTIAL_FILL_OWED, target.base, why);
-                                        None
-                                    } else {
-                                        break 'record Some(why);
-                                    }
+                                    break 'record Some(why);
                                 }
                                 Err(error) => Some(error.reason()),
                             }

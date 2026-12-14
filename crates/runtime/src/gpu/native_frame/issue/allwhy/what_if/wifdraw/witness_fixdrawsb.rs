@@ -760,9 +760,9 @@ pub(crate) fn target_materialization_routes() -> Vec<WitnessBatch> {
         write(&mut invalid, 0x28c70 + 0x3c * slot, 0);
         assert_eq!(rig.0.bind_color_with::<true>(&mut io, &invalid, slot, None, Some(&mut visit)).err(),
             Some(name::TARGET_UNBOUND));
-        // The partial fill runs twice (unit N21-DC): strict, where a clear that cannot be recorded stays the named refusal, and under G487 carry, where the
-        // target binds as the memory holds it and the fill is counted (`stand_in:color_partial_fill_owed`). The other cases are strict, as before.
-        for (case, carry) in [("partial_fill", false), ("partial_fill", true), ("value", false), ("metadata_size", false), ("shared", false), ("extent", false)] {
+        // (case, the fill's memory is absent from the arena, the store carries): the last two run the partial fill whose source buffer cannot be placed.
+        for (case, unplaced, carry) in [("partial_fill", false, false), ("value", false, false), ("metadata_size", false, false), ("shared", false, false),
+            ("extent", false, false), ("partial_fill", true, false), ("partial_fill", true, true)] {
             let mut state = Rig::new();
             if carry {
                 crate::gpu::native_frame::issue::seam::ImageStore::set_carry(&mut state.0, true);
@@ -796,18 +796,27 @@ pub(crate) fn target_materialization_routes() -> Vec<WitnessBatch> {
             state.0.refills.meta.add(lo, hi, value);
             let mut rec = NoteRecorder::default();
             let mut holes = HoleList::default();
-            let mut io = Io { arena: &present, rec: &mut rec, holes: &mut holes };
+            let mut io = Io { arena: if unplaced { &absent } else { &present }, rec: &mut rec, holes: &mut holes };
             let mut visit = Visit { at: AT, scope: &mut scope };
             let result = state.0.bind_color_with::<true>(&mut io, &variants, slot, Some((FULL, 1)), Some(&mut visit));
-            if case == "partial_fill" && !carry {
-                // The test recorder has a null command buffer: the partial clear cannot be recorded, which a strict bind refuses by its name.
-                assert_eq!(result.err(), Some(COLOR_CLEAR_CHANGED), "{case} strict");
+            if unplaced && !carry {
+                // Strict: the fill's source buffer cannot be placed, so the bind is refused before anything reaches the recorder.
+                assert!(result.is_err(), "{case} unplaced strict");
+                assert!(!rec.0.iter().any(|n| n == "image Color"), "{case} unplaced strict: {:?}", rec.0);
+            } else if case == "partial_fill" {
+                // A DCC fill that ends inside a block is placed by the key byte map (`metaclear::dcc_cells_in`) and its cells are cleared by a rendering
+                // instance. This fixture's recorder hands out no command buffer, so the recording is refused by name, and the fill stays pending for the next
+                // bind (nothing taken, nothing lost). Live, a null buffer always comes with the recorder's own `failed()` name.
+                assert_eq!(result.err(), Some(COLOR_CLEAR_CHANGED), "{case}");
+                assert!(rec.0.iter().any(|n| n == "image Color"), "{case}: the clear reached the recorder: {:?}", rec.0);
+                assert!(!state.0.refills.meta.runs_meeting(lo, hi).is_empty(), "{case}: the fill is not taken");
+                if unplaced {
+                    // G487 carry: the missing placement only loses the ordering edge: the clear still reached the recorder, and the miss is counted.
+                    let notes = crate::gpu::native_frame::issue::seam::ImageStore::take_stand_ins(&mut state.0);
+                    assert!(notes.iter().any(|(n, _)| n == "stand_in:color_partial_fill_unplaced_owed"), "{case}: {notes:?}");
+                }
             } else {
                 assert!(result.is_ok(), "{case}: {:?}", result.err());
-            }
-            if carry {
-                let notes = crate::gpu::native_frame::issue::seam::ImageStore::take_stand_ins(&mut state.0);
-                assert!(notes.iter().any(|(n, _)| n == "stand_in:color_partial_fill_owed"), "{case}: {notes:?}");
             }
         }
     }

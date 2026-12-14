@@ -21,6 +21,10 @@ use super::planes::SampleGather;
 use crate::gpu::native_frame::issue::seam::graphics_scoped;
 use super::target_spec::{COLOR_CLEAR_CHANGED, COLOR_CLEAR_QUEUE, MetaBind, target_fill_placement, MetaKind, TargetSpec, cmask_geometry_of, dcc_geometry_of, proven_clear_words};
 
+/// G487 carry census name (unit N20-DC2): a partial fill whose memory has no buffer the clear can depend on (`target_fill_placement` refused) is recorded all the
+/// same, and counted by `partial_meta_clear`. Noted as `stand_in:color_partial_fill_unplaced_owed` beside the placement's own refusal name.
+pub(super) const PARTIAL_FILL_UNPLACED_OWED: &str = "color_partial_fill_unplaced_owed";
+
 /// One piece of a partial fill, decided.
 pub(super) struct PartialPiece {
     fill: metaclear::MetaFill,
@@ -143,10 +147,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Err(PartialClearError::Recording(COLOR_CLEAR_QUEUE));
         }
         // The fill is a recorded guest buffer producer, as for the whole fill's clear: the recorder attaches its submission dependency before the clear.
+        // G487 carry: the clear's value and rectangles come from the fill's words, which the engine holds, so a fill whose memory has no buffer to depend on
+        // (`target_fill_placement` refused: nothing of it is resident) only loses that ordering edge. The clear is recorded and the missing placement is counted
+        // (`stand_in:color_partial_fill_unplaced_owed` beside the placement's own name), never a refused bind. Strict and every non-carry bind keep the refusal.
         for piece in &plan {
             if piece.clear.is_some() {
-                let source = target_fill_placement::<false>(io.arena, GuestRange { base: piece.fill.lo, len: piece.fill.hi - piece.fill.lo }, slot as u8, None).map_err(PartialClearError::Recording)?;
-                io.rec.buffer_use(source, Use::Read);
+                match target_fill_placement::<false>(io.arena, GuestRange { base: piece.fill.lo, len: piece.fill.hi - piece.fill.lo }, slot as u8, None) {
+                    Ok(source) => io.rec.buffer_use(source, Use::Read),
+                    Err(why) if self.carrying() => self.stand_note(PARTIAL_FILL_UNPLACED_OWED, t.base, why),
+                    Err(why) => return Err(PartialClearError::Recording(why)),
+                }
             }
         }
         // The views and the command first: nothing is changed unless every instance can be recorded.

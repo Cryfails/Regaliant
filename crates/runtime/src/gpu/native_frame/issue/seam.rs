@@ -3007,6 +3007,27 @@ pub enum FeedbackAsk {
     Unavailable,
 }
 
+/// G487 carry (unit N22-K1): the colour passes begun with LOAD over cells nothing proved, since boot, one per loaded slot (`color_load_carried_at_begin`).
+/// The plan (`draw/color_pass.rs` `carry_load`) already noted the taint reasons; this counts the begin step that no longer refuses. For the status row
+/// (the owner of `live.rs` reads it through [`color_load_carried_at_begin`]).
+static COLOR_LOAD_CARRIED_AT_BEGIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The count `color_load_carried_at_begin`: loaded slots a live colour pass began over unproven holes. Cost: one atomic read.
+pub fn color_load_carried_at_begin() -> u64 {
+    COLOR_LOAD_CARRIED_AT_BEGIN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts one carried begin (`first` holds one hole per slot) and, for the first 16 slots, prints one plain line naming the first hole.
+/// Cost: one atomic add per carried begin, a line only for the first 16.
+fn note_color_load_carried_at_begin(first: &[Hole]) {
+    let before = COLOR_LOAD_CARRIED_AT_BEGIN.fetch_add(first.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    if before < 16 {
+        for (i, hole) in first.iter().enumerate().take((16 - before) as usize) {
+            crate::info!("NFRAME LIVE color_load_carried_at_begin n={} hole={} at={:#x}", before + i as u64 + 1, hole.name, hole.addr);
+        }
+    }
+}
+
 pub trait ImageStore {
     /// Integration exposes H's resident pieces and alias cuts to B without
     /// leaking a store guard. Take a snapshot only. A rechecks every version
@@ -3125,14 +3146,42 @@ pub trait ImageStore {
     /// Consume the validated fills once attachment clear recording has begun.
     fn take_attachment_clears(&mut self, _colors: &[super::super::images::ColorClearJob], _depth: Option<&super::super::images::DepthClearJob>) {}
 
+    /// G487 carry (unit N22-K1): whether a colour pass that loads cells nothing proved may begin with `VK_ATTACHMENT_LOAD_OP_LOAD` on the memory as it
+    /// stands. True for a store that runs live with its proofs counted, not required (`NativeImages::carrying`: `set_carry` on, run-all stand-ins off);
+    /// false for every other store, a strict replay and a `--run-all` replay, which keep the refusal `color_attachment_load_unproven`.
+    /// The default is false: a store that does not override it behaves as before. Cost: one field read, asked only when the recheck finds a hole.
+    fn color_load_carry(&self) -> bool {
+        false
+    }
+
+    /// The recheck half of [`ImageStore::begin_color_pass`]: nothing is recorded or claimed. `Ok(vec![])` when every loaded cell is proved (or nothing
+    /// is loaded); `Ok` with the first hole of each loaded slot that has holes when [`ImageStore::color_load_carry`] lets the pass begin over them; the
+    /// refusal `color_attachment_load_unproven` otherwise (as before this unit). One `color_pass_holes` call, the same one the old check made.
+    fn color_load_begin_check(&self, loads: &[Option<super::super::draw::color_pass::Read>], area: super::super::images::CoverRect)
+        -> Result<Vec<Hole>, &'static str>
+    {
+        if !loads.iter().any(Option::is_some) {
+            return Ok(Vec::new());
+        }
+        let holes = self.color_pass_holes(loads, area);
+        if holes.iter().all(|slot| slot.is_empty()) {
+            return Ok(Vec::new());
+        }
+        if !self.color_load_carry() {
+            return Err(super::super::draw::refusal::COLOR_LOAD_UNPROVEN);
+        }
+        Ok(holes.into_iter().filter_map(|slot| slot.into_iter().next()).collect())
+    }
+
     /// Recheck loaded cells and claim clear jobs at the Vulkan begin boundary.
     fn begin_color_pass(
         &mut self, loads: &[Option<super::super::draw::color_pass::Read>], area: super::super::images::CoverRect,
         colors: &[super::super::images::ColorClearJob], depth: Option<&super::super::images::DepthClearJob>,
         begin: &mut dyn FnMut(super::super::targets::DepthLoad),
     ) -> Result<super::super::targets::DepthLoad, &'static str> {
-        if loads.iter().any(Option::is_some) && self.color_pass_holes(loads, area).iter().any(|holes| !holes.is_empty()) {
-            return Err(super::super::draw::refusal::COLOR_LOAD_UNPROVEN);
+        let carried = self.color_load_begin_check(loads, area)?;
+        if !carried.is_empty() {
+            note_color_load_carried_at_begin(&carried);
         }
         if colors.is_empty() && depth.is_none() {
             let depth_load = Default::default();
@@ -4733,6 +4782,90 @@ mod tests {
         l.local_mut().unwrap().taint.begin();
         l.local_mut().unwrap().taint.note("unrun_writer_read", 0x10, &[]);
         assert!(l.tainted_now() && gate(&l), "a live tainted command publishes");
+    }
+
+    /// Unit N22-K1: an image store that has holes under its loaded cells. `Strict` keeps the trait default of `color_load_carry` (false);
+    /// `Live` answers true, as `NativeImages` does when `set_carry` is on and the run-all stand-ins are off.
+    macro_rules! load_store {
+        ($name:ident, $($carry:tt)*) => {
+            struct $name(Vec<Vec<Hole>>);
+            impl ImageStore for $name {
+                fn texture(&mut self, _io: &mut Io<'_>, _t: &[u32; 8], _write: bool) -> Result<Surface, &'static str> { Err("image_unresolved") }
+                fn color_target(&mut self, _io: &mut Io<'_>, _regs: &Regs, _slot: u32) -> Result<Surface, &'static str> { Err("image_unresolved") }
+                fn depth_target(&mut self, _io: &mut Io<'_>, _regs: &Regs) -> Result<Surface, &'static str> { Err("image_unresolved") }
+                fn sampler(&mut self, _s: &[u32; 4]) -> Result<vk::Sampler, &'static str> { Err("sampler_unresolved") }
+                fn written(&self, _base: u64) -> Option<Surface> { None }
+                fn color_pass_holes(&self, requests: &[Option<crate::gpu::native_frame::draw::color_pass::Read>], _area: crate::gpu::native_frame::images::CoverRect) -> Vec<Vec<Hole>> {
+                    requests.iter().enumerate().map(|(i, r)| if r.is_some() { self.0.get(i).cloned().unwrap_or_default() } else { Vec::new() }).collect()
+                }
+                $($carry)*
+            }
+        };
+    }
+    load_store!(StrictLoads, );
+    load_store!(LiveLoads, fn color_load_carry(&self) -> bool { true });
+
+    fn load_read(base: u64) -> Option<crate::gpu::native_frame::draw::color_pass::Read> {
+        use ash::vk::Handle as _;
+        let aspect = vk::ImageAspectFlags::COLOR;
+        let surface = Surface { base, image: vk::Image::from_raw(7), view: vk::ImageView::from_raw(8), format: vk::Format::R16G16B16A16_SFLOAT,
+            extent: vk::Extent3D { width: 64, height: 64, depth: 1 }, aspect, image_aspect: aspect };
+        Some(crate::gpu::native_frame::draw::color_pass::Read { surface, level: 0, layers: (0, 1), samples: 1 })
+    }
+
+    const LOAD_AREA: crate::gpu::native_frame::images::CoverRect = (0, 0, 64, 64);
+
+    /// Unit N22-K1: a live (carry) call whose loaded cell has an unproven hole begins the pass (the recorded `begin` runs once, with the default
+    /// depth load) and counts one `color_load_carried_at_begin` per loaded slot with holes. Two slots, one with holes and one proved: one counted.
+    /// Filter: `colour_load_with_holes_begins_in_a_carry_call_and_counts`.
+    #[test]
+    fn colour_load_with_holes_begins_in_a_carry_call_and_counts() {
+        let hole = Hole::new(hole::IMAGE_CONTENTS_UNPROVEN, 0x10c1_2500_00);
+        let mut images = LiveLoads(vec![vec![hole.clone()], Vec::new()]);
+        let loads = [load_read(0x10c1_2500_00), load_read(0x1017_f000_00)];
+        let check = images.color_load_begin_check(&loads, LOAD_AREA).expect("a carry call does not refuse");
+        assert_eq!(check, vec![hole], "one hole, the first of the one slot that has holes");
+        let (before, mut began) = (color_load_carried_at_begin(), 0);
+        let out = images.begin_color_pass(&loads, LOAD_AREA, &[], None, &mut |_| began += 1);
+        assert!(out.is_ok(), "{:?}", out.as_ref().err());
+        assert_eq!(began, 1, "the pass begins once, with LOAD");
+        assert!(color_load_carried_at_begin() > before, "the carried begin is counted (another test may count too, so only a rise is checked)");
+    }
+
+    /// Unit N22-K1, must change nothing: a strict replay (the trait default `color_load_carry` is false) with the same hole still refuses by the old name
+    /// and never begins; a carry call whose loads are proved, or that loads nothing, begins with no count and no `color_pass_holes` answer needed.
+    /// Filter: `colour_load_with_holes_still_refuses_strict_and_proved_loads_change_nothing`.
+    #[test]
+    fn colour_load_with_holes_still_refuses_strict_and_proved_loads_change_nothing() {
+        let holes = vec![vec![Hole::new(hole::READ_BEFORE_WRITE, 0x1000)]];
+        let mut strict = StrictLoads(holes.clone());
+        let loads = [load_read(0x1000)];
+        assert_eq!(strict.color_load_begin_check(&loads, LOAD_AREA), Err(crate::gpu::native_frame::draw::refusal::COLOR_LOAD_UNPROVEN));
+        let mut began = false;
+        let out = strict.begin_color_pass(&loads, LOAD_AREA, &[], None, &mut |_| began = true);
+        assert_eq!(out.err(), Some(crate::gpu::native_frame::draw::refusal::COLOR_LOAD_UNPROVEN), "a strict replay refuses as before");
+        assert!(!began, "nothing begins");
+        // A loaded cell with no hole: begins, nothing carried, in both modes.
+        for carry in [false, true] {
+            let proved = |loads: &[Option<crate::gpu::native_frame::draw::color_pass::Read>]| -> (Result<Vec<Hole>, &'static str>, bool) {
+                let mut began = false;
+                let (check, out) = if carry {
+                    let mut s = LiveLoads(vec![Vec::new()]);
+                    (s.color_load_begin_check(loads, LOAD_AREA), s.begin_color_pass(loads, LOAD_AREA, &[], None, &mut |_| began = true))
+                } else {
+                    let mut s = StrictLoads(vec![Vec::new()]);
+                    (s.color_load_begin_check(loads, LOAD_AREA), s.begin_color_pass(loads, LOAD_AREA, &[], None, &mut |_| began = true))
+                };
+                assert!(out.is_ok());
+                (check, began)
+            };
+            assert_eq!(proved(&loads), (Ok(Vec::new()), true), "a proved load changes nothing (carry={carry})");
+        }
+        // No loaded slot: the holes are not even asked, so the answer is the same with or without carry.
+        let live = LiveLoads(holes);
+        assert_eq!(live.color_load_begin_check(&[None, None], LOAD_AREA), Ok(Vec::new()));
+        assert_eq!(live.color_load_begin_check(&[], LOAD_AREA), Ok(Vec::new()));
+        assert!(!{ let d = StrictLoads(Vec::new()); d.color_load_carry() }, "the trait default does not carry");
     }
 
     /// G487: the `ImageStore` defaults for carry do nothing: `set_carry` is ignored and `carry_contents` answers Ok with no hole.

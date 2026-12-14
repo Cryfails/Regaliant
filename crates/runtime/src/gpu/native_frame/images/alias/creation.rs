@@ -386,7 +386,16 @@ pub(in crate::gpu::native_frame::images) struct HeldTail {
     pub(in crate::gpu::native_frame::images) owed: BTreeSet<(u32, u32)>,
     /// Its cells the held range meets in part: the held image's bytes and its own in one cell, which no whole-cell refill gives (unproven).
     pub(in crate::gpu::native_frame::images) split: BTreeSet<(u32, u32)>,
+    /// G487 carry (live): the first fact of the gate that carry did not ask (a `parked` fact, `shadow`, `home`, `overlap`, `unrun`, `dropped`), so the
+    /// restore is counted (`owe_held_tail`: `stand_in:parked_tail_owed` beside `surface_alias_mismatch`). None: every fact held, and always None with carry off.
+    pub(in crate::gpu::native_frame::images) carried: Option<&'static str>,
 }
+
+/// The census name of a parked image restored past the held range with facts of its tail unproven (`owe_held_tail`, G487 carry).
+pub const PARKED_TAIL_OWED: &str = "parked_tail_owed";
+
+/// The census name of a colour read of another shape of a written image served by the write-back and the creation fill (`reshape_sync_for`, G487 carry).
+pub const COLOUR_REIMPORT_OWED: &str = "colour_reimport_owed";
 
 /// The first fact that keeps a parked image from coming back whole under a read past the held range (`parked_tail` names all of them `"parked"`),
 /// in the order the gate tests them; None: the image itself is plain and proven. `stale` is the mark of `judge_parked_tails` (`fresh.rs`: no proof
@@ -398,14 +407,23 @@ fn parked_unproven_field<D: ImageDiagnostics>(p: &Parked<D>) -> Option<&'static 
 /// [`parked_unproven_field`] where `cpu_proven` says the CPU proof (`stale`) is taken as given. Only the live note asks it so, to name the facts
 /// that remain once that one holds (`parked_tail_after`); the gate never does. Pure.
 fn parked_unproven_field_with<D: ImageDiagnostics>(p: &Parked<D>, cpu_proven: bool) -> Option<&'static str> {
+    parked_unproven_facts(p, cpu_proven, false)
+}
+
+/// [`parked_unproven_field_with`] where `carry` (G487, live) leaves out the facts that are proofs of the parked image's contents and not what its
+/// own image can be made from: the CPU proof (`stale`) and the writers that did not run (`incomplete`, `created_holes`, `prior_shape_wrote`,
+/// `pending`, `deferred`, `carried`, `refused_rows`). A restored image whose contents are unproven is read as it is and counted. What stays are the
+/// facts of the image's form (compressed, stencil, sparse, dense, volume, samples): the cell refill moves none of them. With `carry` false this is
+/// exactly `parked_unproven_field_with`. Pure.
+fn parked_unproven_facts<D: ImageDiagnostics>(p: &Parked<D>, cpu_proven: bool, carry: bool) -> Option<&'static str> {
     let e = &p.e;
-    Some(if e.stale && !cpu_proven {
+    Some(if e.stale && !cpu_proven && !carry {
         "stale"
-    } else if e.incomplete {
+    } else if e.incomplete && !carry {
         "incomplete"
-    } else if e.any_created_holes() {
+    } else if e.any_created_holes() && !carry {
         "created_holes"
-    } else if e.prior_shape_wrote {
+    } else if e.prior_shape_wrote && !carry {
         "prior_shape_wrote"
     } else if e.compressed() {
         "compressed"
@@ -419,13 +437,13 @@ fn parked_unproven_field_with<D: ImageDiagnostics>(p: &Parked<D>, cpu_proven: bo
         "volume"
     } else if e.samples != 1 {
         "samples"
-    } else if !e.pending.is_empty() {
+    } else if !e.pending.is_empty() && !carry {
         "pending"
-    } else if !e.deferred.is_empty() {
+    } else if !e.deferred.is_empty() && !carry {
         "deferred"
-    } else if !e.carried.is_empty() {
+    } else if !e.carried.is_empty() && !carry {
         "carried"
-    } else if !p.rows.refused.is_empty() {
+    } else if !p.rows.refused.is_empty() && !carry {
         "refused_rows"
     } else {
         return None;
@@ -560,10 +578,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return;
         }
         let Some((lo, len)) = e.range else { return };
+        // G487 carry: a colour read the carry route serves (`carry_colour_reimport`) is counted once its write-back is made.
+        let colour = !compared && made == ask.family.format && !matches!(made, vk::Format::D32_SFLOAT | vk::Format::D16_UNORM)
+            && self.carry_colour_reimport(base, ask);
         match self.sync_to_arena_of(io, GuestRange { base: lo, len }) {
             Ok(_) => {
                 self.refills.refill.alias_reshape[0] += 1;
                 self.refills.refill.reshape_synced = Some(base);
+                if colour {
+                    self.stand_note(COLOUR_REIMPORT_OWED, base, name::SURFACE_ALIAS);
+                }
                 if !ask.write {
                     self.sync_held_tail(io, base, ask, (lo, lo.saturating_add(len)));
                 }
@@ -628,15 +652,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // depth import (or a compare of a format with a depth twin) is a
         // separate operation backed by a real transfer.
         let depth_made = matches!(made, vk::Format::D32_SFLOAT | vk::Format::D16_UNORM);
+        let mut colour_carry = false;
         if ask.write || ask.plane_of_held || ask.stencil || !(depth_made || (compared && depth_twin(made).is_some())) {
             // A colour read of another colour shape stays refused; the note names the proof it lacks (`reshape_colour.rs`).
-            self.note_colour_reshape(base, ask, made);
-            return false;
+            // G487 carry (live): a read whose facts give the route `Reimport` is served by the write-back and the creation fill, the transfer the
+            // memory itself is (`reshape_colour::carry_colour_reimport`); every other fact keeps the refusal and its note.
+            if !self.carry_colour_reimport(base, ask) {
+                self.note_colour_reshape(base, ask, made);
+                return false;
+            }
+            colour_carry = true;
         }
         let Some(e) = self.active.surfaces.get(&base) else { return false };
         if e.aspect != vk::ImageAspectFlags::COLOR
             || e.stencil.is_some()
-            || e.compressed()
+            || (e.compressed() && !colour_carry)
             || e.any_created_holes()
             || e.prior_shape_wrote
             || e.range.is_none()
@@ -692,28 +722,43 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if hlo <= plo && phi <= hhi {
             return None;
         }
+        // G487 carry (live): the facts that prove the tail still holds the parked image's own bytes are not required. The image comes back whatever
+        // they say (its tail is read as the image holds it, the game's own write of it), and the first fact left out is named (`HeldTail::carried`) so
+        // the restore is counted. Every fact of the image's form and of its cells' layout still holds. With carry off nothing here is skipped.
+        let carry = self.carrying();
+        let mut carried: Option<&'static str> = None;
         // Only a plain image whose whole contents were proven when it was parked, with no stencil plane the cell refill does not move.
-        if parked_unproven_field_with(p, cpu_proven).is_some() {
-            return Some(Err("parked"));
+        if let Some(first) = parked_unproven_field_with(p, cpu_proven) {
+            if !carry || parked_unproven_facts(p, cpu_proven, true).is_some() {
+                return Some(Err("parked"));
+            }
+            carried = Some(first);
         }
         let outside = tail_outside((hlo, hhi), (plo, phi));
         let meets = |(b, l): (u64, u64)| outside.iter().any(|&(lo, hi)| b < hi && lo < b.saturating_add(l));
         // No write of any frame seen to shadow it since it was parked (a buffer, CP, DMA, fill, CPU-page, skipped or metadata write, a later
         // shape's writer: `Contents::parked_shadow`) reached its memory there: its bytes there would be stale.
         let image = p.e.image.as_raw();
-        let Some(writes) = self.contents.parked_shadow.get(&(base, image)) else {
-            return Some(Err("shadow_untracked"));
-        };
-        if image == 0 {
-            return Some(Err("shadow_untracked"));
-        }
-        if writes.iter().any(|&(a, b)| b <= a || meets((a, b - a))) {
-            return Some(Err("shadow"));
+        match self.contents.parked_shadow.get(&(base, image)).filter(|_| image != 0) {
+            None if carry => {
+                carried.get_or_insert("shadow_untracked");
+            }
+            None => return Some(Err("shadow_untracked")),
+            Some(writes) if writes.iter().any(|&(a, b)| b <= a || meets((a, b - a))) => {
+                if !carry {
+                    return Some(Err("shadow"));
+                }
+                carried.get_or_insert("shadow");
+            }
+            Some(_) => {}
         }
         // No write of this frame put another home there: only the base's own cells (the parked image's writes while it held the base).
         let own = |h: &Home| matches!(*h, Home::Cell { base: b, .. } | Home::Surface { base: b } | Home::Stencil { base: b, .. } if b == base);
         if outside.iter().any(|&(lo, hi)| self.contents.ledger.homes.pieces(lo, hi).iter().any(|piece| !own(&piece.2))) {
-            return Some(Err("home"));
+            if !carry {
+                return Some(Err("home"));
+            }
+            carried.get_or_insert("home");
         }
         // No other shape of the base, no plane of the held image and no surface of another base written this frame or an earlier one (held or
         // parked: `session_written`) holds memory there.
@@ -723,7 +768,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             || self.active.surfaces.iter().any(|(&b, e)| b != base && e.backing_ranges().any(meets) && (self.wrote(b, e) || session(b)))
             || self.contents.parked.iter().any(|(&b, l)| b != base && session(b) && l.iter().any(|q| q.e.backing_ranges().any(meets)))
         {
-            return Some(Err("overlap"));
+            if !carry {
+                return Some(Err("overlap"));
+            }
+            carried.get_or_insert("overlap");
         }
         // Every cell with bytes outside the held range keeps (or, split, writes back) the parked image's own bytes, so they must be proven its own:
         // * a level a writer fetched for writing (`Rows::attempted`: a bind, `attempt`, names no layer) that no recorded row of the image names did
@@ -742,17 +790,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     continue;
                 }
                 if unrun(l) {
-                    return Some(Err("unrun"));
+                    if !carry {
+                        return Some(Err("unrun"));
+                    }
+                    carried.get_or_insert("unrun");
                 }
                 if rows.dropped.iter().any(|&(_, dl, dy)| (dl, dy) == (l, y)) {
-                    return Some(Err("dropped"));
+                    if !carry {
+                        return Some(Err("dropped"));
+                    }
+                    carried.get_or_insert("dropped");
                 }
                 if a < hhi && hlo < b {
                     split.insert((l, y));
                 }
             }
         }
-        Some(Ok(HeldTail { index, owed, split }))
+        Some(Ok(HeldTail { index, owed, split, carried }))
     }
 
     /// ALIAS-14 f, the act: `reshape` restored the parked image `parked_tail` named. Its cells inside the held range take the held image's bytes
@@ -762,6 +816,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// creation takes them. Cost: one refill mark and one alias mark.
     pub(in crate::gpu::native_frame::images) fn owe_held_tail(&mut self, base: u64, tail: HeldTail) {
         self.refills.refill.reshape_synced = None;
+        // G487 carry: a restore whose tail facts were not asked is counted as an owed read of `surface_alias_mismatch` (R7).
+        if tail.carried.is_some() {
+            self.stand_note(PARKED_TAIL_OWED, base, name::SURFACE_ALIAS);
+        }
         let image = self.active.surfaces.get(&base).map(|e| e.image.as_raw());
         let synced = match self.contents.tail_synced.take() {
             Some((b, i, cells)) if b == base && Some(i) == image => cells,
@@ -1201,6 +1259,110 @@ mod tests {
         done(s);
     }
 
+    /// G487 carry (R7, pm12ci q48#92/#104: a D32 1024x1024 array parked under a held RGBA16F image, `surface_alias_mismatch`): under carry the facts
+    /// that only prove the parked tail's bytes (the CPU proof, writers that did not run, a shadow, another home, another surface, a refused or
+    /// dropped row) no longer refuse the restore; the first one is named in `HeldTail::carried` and the restore is counted
+    /// (`stand_in:parked_tail_owed`). With carry off each keeps its refusal; the facts of the image's form (samples) keep it under carry too.
+    #[test]
+    fn n20n2_a_parked_tail_with_unproven_facts_is_restored_under_carry_only() {
+        let carried = |s: &NativeImages, ask: &AskedShape| match s.parked_tail(A, ask) {
+            Some(Ok(t)) => Ok(t.carried),
+            Some(Err(why)) => Err(why),
+            None => panic!("a parked image past the held range is a candidate"),
+        };
+        type Setup = fn(&mut NativeImages, u64);
+        let refused_rows: Setup = |s, _| s.contents.parked.get_mut(&A).expect("parked")[0].rows.refused.push((A, 0, 2));
+        let stale: Setup = |s, _| s.contents.parked.get_mut(&A).expect("parked")[0].e.stale = true;
+        let untracked: Setup = |s, _| s.contents.parked_shadow.clear();
+        let home: Setup = |s, ss| s.contents.ledger.homes.put(A + 3 * ss, A + 3 * ss + 0x100, Home::Arena, 1);
+        let shadow: Setup = |s, ss| {
+            let held = s.surf_remove(&A).unwrap();
+            s.alias_forfeit(A, &[(A + 3 * ss, A + 3 * ss + 4)]);
+            s.surf_insert(A, held);
+        };
+        let cases = [
+            ("refused_rows", refused_rows, "parked"),
+            ("stale", stale, "parked"),
+            ("shadow_untracked", untracked, "shadow_untracked"),
+            ("home", home, "home"),
+            ("shadow", shadow, "shadow"),
+        ];
+        for (fact, setup, strict) in cases {
+            let (mut s, ask, ss) = fixture(TransferCaps::of_device(true));
+            setup(&mut s, ss);
+            assert_eq!(carried(&s, &ask), Err(strict), "carry off: {fact} keeps its refusal");
+            assert!(!s.read_reshape_served(A, &ask), "carry off: {fact} is not served");
+            s.stand.carry = true;
+            assert_eq!(carried(&s, &ask), Ok(Some(fact)), "carry: {fact} is named, not refused");
+            assert!(s.read_reshape_served(A, &ask), "carry: a read with {fact} unproven is served");
+            // Run-all stand-ins are not carry: the refusal stands.
+            s.stand.on = true;
+            assert_eq!(carried(&s, &ask), Err(strict), "stand-ins on: {fact} keeps its refusal");
+            s.stand.on = false;
+            done(s);
+        }
+
+        // The facts of the form stay refusals under carry: a four-sample parked image asked for as its own shape.
+        let (mut s, _, _) = fixture(TransferCaps::of_device(true));
+        s.stand.carry = true;
+        s.contents.parked.get_mut(&A).expect("parked")[0].e.samples = 4;
+        let ask4 = AskedShape { family: family_of(&s.contents.parked[&A][0].e), stencil: false, plane_of_held: false, write: false };
+        assert_eq!(s.parked_tail(A, &ask4), Some(Err("parked")), "samples is the image's form");
+        assert!(!s.read_reshape_served(A, &ask4));
+        done(s);
+
+        // The control with nothing unproven: carry changes nothing.
+        let (mut s, ask, _) = fixture(TransferCaps::of_device(true));
+        s.stand.carry = true;
+        assert_eq!(carried(&s, &ask), Ok(None));
+        s.refills.refill.reshape_synced = Some(A);
+        assert_eq!(s.reshape(A, &ask), Ok(None));
+        assert!(!s.stand.notes.iter().any(|(k, _)| k.contains(PARKED_TAIL_OWED)), "nothing was unproven: nothing is counted");
+        done(s);
+    }
+
+    /// G487 carry: the restore of a parked tail whose facts were not asked is counted as an owed read of `surface_alias_mismatch`, and the cells
+    /// inside the held range are owed the arena's bytes as for a proven tail.
+    #[test]
+    fn n20n2_a_carried_parked_tail_restore_is_counted_owed() {
+        let (mut s, ask, _) = fixture(TransferCaps::of_device(true));
+        s.stand.carry = true;
+        s.contents.parked.get_mut(&A).expect("parked")[0].rows.refused.push((A, 0, 2));
+        assert!(s.read_reshape_served(A, &ask));
+        s.refills.refill.reshape_synced = Some(A);
+        assert_eq!(s.reshape(A, &ask), Ok(None), "restored");
+        assert_eq!(s.active.surfaces[&A].format, vk::Format::D32_SFLOAT);
+        assert!(s.refill_view_owed(A, (0, 0), (0, 1)), "layer 0 takes the held image's bytes from the arena");
+        assert!(!s.refill_view_owed(A, (0, 0), (1, 3)), "the tail keeps the parked bytes");
+        assert!(s.stand.notes.contains(&(format!("stand_in:{PARKED_TAIL_OWED}"), A)), "{:?}", s.stand.notes);
+        assert!(s.stand.notes.contains(&(name::SURFACE_ALIAS.to_string(), A)));
+        done(s);
+    }
+
+    /// G487 carry: a colour read of another colour shape of a compressed, recorded image is served by the write-back and the creation fill
+    /// (`carry_colour_reimport`), counted `colour_reimport_owed`, and the same read with carry off, as a write, a stencil or plane read, or of
+    /// the held shape stays refused.
+    #[test]
+    fn n20n2_a_colour_read_of_another_shape_is_served_under_carry_only() {
+        let (mut s, ask) = compressed_rgba8_under_rgba16f();
+        // A native image: its writers ran (`wrote`), so the read of another shape is `Reshape::Refuse` and not a new image.
+        s.active.surfaces.get_mut(&A).unwrap().native_made = true;
+        assert!(!s.carry_colour_reimport(A, &ask), "carry off");
+        assert!(!s.read_reshape_served(A, &ask), "carry off: refused as before");
+        s.stand.carry = true;
+        s.stand.on = true;
+        assert!(!s.carry_colour_reimport(A, &ask), "run-all stand-ins are not carry");
+        s.stand.on = false;
+        assert!(!s.carry_colour_reimport(A, &AskedShape { write: true, ..ask }), "a write is not a read");
+        assert!(!s.carry_colour_reimport(A, &AskedShape { stencil: true, ..ask }));
+        assert!(!s.carry_colour_reimport(A, &AskedShape { plane_of_held: true, ..ask }));
+        let held = family_of(&s.active.surfaces[&A]);
+        assert!(!s.carry_colour_reimport(A, &AskedShape { family: held, ..ask }), "the held shape needs no transfer");
+        assert!(s.carry_colour_reimport(A, &ask), "carry: the plain texels are written back and the shape reads the memory");
+        assert!(s.read_reshape_served(A, &ask));
+        done(s);
+    }
+
     /// ALIAS-14 f: after the held image's write-back the parked array comes back as the base's image, not a new image from the arena. Layer 0
     /// (inside the held range) is owed the written-back bytes, layer 1 (met in part) is unproven, layers 2 and 3 keep the parked bytes, and the
     /// held image is parked, not dropped. Without the write-back the act still refuses.
@@ -1208,7 +1370,7 @@ mod tests {
     fn a_parked_shape_past_the_held_range_comes_back_with_only_the_overlap_owed() {
         let (mut s, ask, _) = fixture(TransferCaps::of_device(true));
         let tail = s.parked_tail(A, &ask).expect("a parked image past the held range").expect("its tail is its own");
-        assert_eq!(tail, HeldTail { index: 0, owed: [(0, 0)].into(), split: [(0, 1)].into() });
+        assert_eq!(tail, HeldTail { index: 0, owed: [(0, 0)].into(), split: [(0, 1)].into(), carried: None });
         assert!(s.read_reshape_served(A, &ask), "the survey serves the read");
         assert_eq!(s.reshape(A, &ask), Err(name::SURFACE_ALIAS), "no write-back: the act refuses as before");
         assert_eq!(s.active.surfaces[&A].format, vk::Format::R16G16B16A16_SFLOAT);
@@ -1375,7 +1537,7 @@ mod tests {
         rows.attempted.push((A, 0));
         rows.recorded.push((A, 0, 2));
         let tail = s.parked_tail(A, &ask).expect("a parked image past the held range").expect("the writer's row was recorded");
-        assert_eq!(tail, HeldTail { index: 0, owed: [(0, 0)].into(), split: [(0, 1)].into() });
+        assert_eq!(tail, HeldTail { index: 0, owed: [(0, 0)].into(), split: [(0, 1)].into(), carried: None });
         assert!(s.read_reshape_served(A, &ask));
         done(s);
 
@@ -1399,7 +1561,7 @@ mod tests {
         s.contents.parked.get_mut(&A).expect("parked")[0].e.stale = true;
         assert_eq!(s.parked_tail(A, &ask), Some(Err("parked")), "the gate keeps the CPU proof");
         assert!(!s.read_reshape_served(A, &ask), "nothing is admitted on the note's question");
-        let want = HeldTail { index: 0, owed: [(0, 0)].into(), split: [(0, 1)].into() };
+        let want = HeldTail { index: 0, owed: [(0, 0)].into(), split: [(0, 1)].into(), carried: None };
         assert_eq!(s.parked_tail_after(A, &ask, true), Some(Ok(want)), "every other fact passes");
         assert_eq!(s.parked_tail_after(A, &ask, false), Some(Err("parked")));
         assert!(s.tail_holders(A, &ask).is_empty() && s.tail_foreign_homes(A, &ask).is_empty());
@@ -1414,7 +1576,7 @@ mod tests {
         foreign.dcc = true;
         let (_, len) = foreign.range.expect("range");
         s.surf_insert(at, foreign);
-        assert_eq!(s.parked_tail_after(A, &ask, true), Some(Ok(HeldTail { index: 0, owed: [(0, 0)].into(), split: [(0, 1)].into() })), "a surface nothing wrote");
+        assert_eq!(s.parked_tail_after(A, &ask, true), Some(Ok(HeldTail { index: 0, owed: [(0, 0)].into(), split: [(0, 1)].into(), carried: None })), "a surface nothing wrote");
         s.contents.session_written.insert(at);
         assert_eq!(s.parked_tail_after(A, &ask, true), Some(Err("overlap")));
         assert_eq!(s.tail_holders(A, &ask), vec![TailHolder { base: at, range: (at, at + len), parked: false, wrote: false, session: true, compressed: true }]);

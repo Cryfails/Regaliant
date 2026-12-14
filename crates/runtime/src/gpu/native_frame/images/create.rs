@@ -2451,7 +2451,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn decide_msaa_device_input<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
         arena: &dyn Arena, base: u64, ms: &detile::MsaaLayout, range: GuestRange, layer: u32,
     ) -> Result<(BufRef, Vec<[u32; 28]>), &'static str> {
-        if self.two_homes_at("msaa_input", base, range.base, range.base + range.len) {
+        // G487 carry (live): a layer over bytes another image holds is made from memory after the holder's bytes were written back
+        // (`device_layers_msaa`, `carry_two_homes`); strict, replays and every other store keep the refusal.
+        if !self.carrying() && self.two_homes_at("msaa_input", base, range.base, range.base + range.len) {
             return rdna::decide!(P, evaluation, "image.msaa.device_input.two_homes", Err(name::IMAGE_TWO_HOMES));
         }
         if arena.non_resident(range) {
@@ -2484,6 +2486,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if !io.arena.gpu_written(range) {
                 continue;
             }
+            if self.carrying() && self.two_homes_at("msaa_input", p.base, range.base, range.base + range.len) {
+                self.carry_two_homes(io, p.base, range);
+            }
             let input = self.msaa_device_input(io, p, ms, range, layer);
             match input {
                 Ok((src, _words)) => layers.push((layer, src, range)),
@@ -2514,6 +2519,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Cost: one pass over the surfaces, and for each that meets the range one walk of that image's current pieces.
     pub(super) fn two_homes(&self, _arena: &dyn Arena, base: u64, lo: u64, hi: u64) -> bool {
         self.two_homes_at("other_probe", base, lo, hi)
+    }
+
+    /// G487 carry: whether this store runs live with the proofs of a command's inputs counted, not required (`set_carry`, never with the
+    /// run-all stand-ins on). Every carry arm of the image creation and the alias files asks this one fact. Cost: two field reads.
+    pub(in crate::gpu::native_frame::images) fn carrying(&self) -> bool {
+        self.stand.carry && !self.stand.on
+    }
+
+    /// G487 carry, `image_two_homes` over memory another image holds newer bytes of (`two_homes_at` said yes for `range`): memory has no owner, so
+    /// each home keeps its own image and the one made now takes its bytes from the game's memory as it stands. The other home's newer bytes are
+    /// written back to the arena first (`sync_to_arena_of`, the guest-layout write-back every buffer reader gets, recorded before the detile that
+    /// reads them); a write-back the store cannot give (a layer with newer arena parts and no order, a compressed or repacked holder, no tile
+    /// kernel) leaves the memory as it is. Either way the layer is counted as an owed read (`stand_in:two_homes_owed` beside `image_two_homes`,
+    /// with the writers of the surface as roots). Err only through the recorder, which the next record sees. Cost: nothing without a second
+    /// home; else one write-back (about 3 times the layer's bytes of GPU work).
+    pub(in crate::gpu::native_frame::images) fn carry_two_homes(&mut self, io: &mut Io<'_>, base: u64, range: GuestRange) {
+        let _ = self.sync_to_arena_of(io, range);
+        self.stand_note(TWO_HOMES_OWED, base, name::IMAGE_TWO_HOMES);
     }
 
     /// Resolve `image_two_homes` with a complete byte transfer into private
@@ -2636,8 +2659,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 continue;
             }
             if self.two_homes_at("device_layer", p.base, start + lo, start + hi) {
-                names.insert(name::IMAGE_TWO_HOMES.to_string());
-                continue;
+                if !self.carrying() {
+                    names.insert(name::IMAGE_TWO_HOMES.to_string());
+                    continue;
+                }
+                // G487 carry (live): both homes keep their own image; this one is made from memory once the other home's newer bytes are in it.
+                self.carry_two_homes(io, p.base, GuestRange { base: start + lo, len: hi - lo });
             }
             match device_layer(io.arena, p.base, layout, p.view.as_ref(), layer) {
                 Ok(l) => layers.push(l),
@@ -2828,6 +2855,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 }
 
+/// The census name of a layer made from memory over bytes another image holds newer (`carry_two_homes`, G487 carry): `stand_in:two_homes_owed`.
+pub(in crate::gpu::native_frame::images) const TWO_HOMES_OWED: &str = "two_homes_owed";
+
 /// Takes the names of a read refused because the bytes are a GPU write out of `names`; true when either was there.
 ///
 /// Both names say the same thing: the CPU's bytes under the range are not the device's, the device wrote (or is writing) them. The saved
@@ -2902,6 +2932,21 @@ mod route_tests {
         assert!(store.two_homes_at("test_site", ASK, other, other + 0x1000));
         assert!(!store.two_homes_at("test_site", ASK, other + size + 0x1000, other + size + 0x2000));
         assert!(!store.two_homes_at("test_site", other, other, other + 0x1000));
+    }
+
+    /// G487 carry: the one fact every carry arm of the image creation asks. Live carry only: off by default, and off again under the run-all
+    /// stand-ins, whatever `carry` says. A two-homes overlap is the same question with carry on or off (`two_homes_at` does not read it).
+    #[test]
+    fn n20n2_carrying_is_live_carry_and_never_the_standins() {
+        let mut s = NativeImages::new();
+        assert!(!s.carrying(), "off by default");
+        s.stand.carry = true;
+        assert!(s.carrying());
+        s.stand.on = true;
+        assert!(!s.carrying(), "the run-all stand-ins are not carry");
+        s.stand.on = false;
+        s.stand.carry = false;
+        assert!(!s.carrying());
     }
 
     /// A run whose bytes a GPU write covers: the read is refused by the given name (the saved host's or the live host's), the device holds the bytes.

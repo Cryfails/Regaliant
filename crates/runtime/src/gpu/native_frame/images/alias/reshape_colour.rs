@@ -197,6 +197,28 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Some((facts, tail, homes, holders))
     }
 
+    /// G487 carry (live): whether a colour read of another shape of the written image at `base` is served, as the memory itself is the transfer:
+    /// the held image's plain texels are written back to the arena (`reshape_sync_for`), the held image is parked and the new image reads the
+    /// memory through its own layout (the creation fill). Served when the facts of the read give `Route::Parked` or `Route::Reimport` (`route`:
+    /// the held image recorded and clean, and every byte of the asked image past the held range the arena's). The held image's compression is
+    /// not a fact here: the engine keeps no DCC or HTILE, its image holds the surface's plain texels, and the write-back gives them as a raw reader
+    /// of the memory means to see them (`guestsync`, best evidence G391: PAL and Mesa decompress before any raw access; the console's compressed
+    /// bytes are not public, so none are made). A read whose route is still a `Route::Refuse` keeps its refusal: an unrecorded or unclean held
+    /// image has no proven texels to move, a tail another image holds is not the arena's, and a shape of no known size cannot be placed. False
+    /// with carry off, for a write, a plane or a stencil read, and for a read of the held shape itself. Cost: one fact collection
+    /// (`colour_reshape_facts`), only for a colour read of another shape.
+    pub(super) fn carry_colour_reimport(&self, base: u64, ask: &AskedShape) -> bool {
+        if !self.carrying() || ask.write || ask.plane_of_held || ask.stencil {
+            return false;
+        }
+        let Some(e) = self.active.surfaces.get(&base) else { return false };
+        if family_of(e) == ask.family {
+            return false;
+        }
+        self.colour_reshape_facts(base, ask)
+            .is_some_and(|(facts, ..)| !matches!(route(&Facts { compressed: false, ..facts }), Route::Refuse(_)))
+    }
+
     /// The live note of a colour read of another shape that the store refuses (`read_reshape_served_for` returns false for it, `reshape_of` said
     /// `Refuse`): the route the facts give (`route`) and the facts, so a `surface_alias_mismatch` over a colour pair says which proof is missing
     /// (the held bytes compressed, the held range short of the asked image, no parked target). One line per base and pair of formats, at most 16; a

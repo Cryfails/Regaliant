@@ -20,6 +20,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::gpu::native_frame::NoSink;
 use crate::gpu::native_frame::census;
 use crate::gpu::native_frame::compute::{self, ProgramRegistry};
 use crate::gpu::native_frame::effects::LabelBook;
@@ -138,6 +139,8 @@ pub(super) fn walk_frame(save: &Arc<Save>, frame: usize, make: &dyn Fn(&Walk) ->
             Some(i) => i,
             None => {
                 let mut rd = Reader::new(&queue_name(r.queue), r.queue, r.queue != crate::gpu::GFX, host.clone(), book.clone());
+                // Accept flips on the saved host without sending them to the replay's window.
+                rd.sink = Some(Arc::new(NoSink));
                 if let Some((_, seed)) = seeds.iter().find(|(q, _)| *q == r.queue) {
                     rd.seed(seed);
                 }
@@ -216,9 +219,13 @@ pub fn register_all_with(list: &[(u64, u64)], readable: &dyn Fn(u64, u64) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::gpu::native_frame::{FlipSink, clear_flip_sink, set_flip_sink};
     use crate::gpu::native_frame::compute::{AgcRegistry, Lookup};
     use crate::gpu::native_frame::effects::Host;
     use crate::gpu::native_frame::file_host::testsave::{display, temp_dir, write, Deflate, TestFrame};
+    use crate::hle::libs::agc_cmd::{DS_MAGIC, pop};
     use agc::shader::*;
 
     /// A shader object's memory in this process: `code` 256-aligned with the header 0x100 after it, so the registry (keyed by program
@@ -410,6 +417,62 @@ mod tests {
         w.set_active(false);
         let bytes = buf.0.lock().clone();
         bytes
+    }
+
+    #[test]
+    fn registration_walk_keeps_flips_off_the_production_sink() {
+        // The production sink is process-wide. Use a fresh process so parallel tests cannot replace it.
+        const CHILD: &str = "DS_TEST_REGFEED_FLIP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = format!("{}::registration_walk_keeps_flips_off_the_production_sink", module_path!().split_once("::").unwrap().1);
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .env(CHILD, "1")
+                .status()
+                .expect("start the isolated flip test");
+            assert!(status.success(), "isolated flip test failed: {status}");
+            return;
+        }
+
+        #[derive(Default)]
+        struct WindowEvents(AtomicUsize);
+
+        impl FlipSink for WindowEvents {
+            fn flip(&self, _: u64, _: u64, _: u32, _: u32, _: u32) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let flip = pkt(op::NOP, &[DS_MAGIC, pop::FLIP, 1, 0, 0, 0, 0]);
+        let gfx = crate::gpu::GFX;
+        let trace = trace_of(&[(gfx, OB, flip.clone()), (0x50, OB + 0x1000, flip.clone())]);
+        let dir = std::env::temp_dir().join(format!("nfsave-regfeed-flips-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        write(&dir, "regfeed", &[TestFrame { flip: 1, display: display(), trace, blocks: Vec::new() }], Deflate::Zlib);
+        let save = Arc::new(Save::open(&dir).unwrap());
+
+        let sink = Arc::new(WindowEvents::default());
+        set_flip_sink(sink.clone());
+        let walk = walk_frame(&save, 0, &|w| Box::new(AskRegistry { registry: w.registry.clone() })).unwrap();
+        let registration_flips = walk.host.note_flip();
+        let registration_events = sink.0.load(Ordering::Relaxed);
+
+        let mut reader = Reader::new("gfx", gfx, false, walk.host.clone(), Arc::new(LabelBook::default()));
+        reader.run(OB, flip.len() as u32);
+        let replay_events = sink.0.load(Ordering::Relaxed);
+        clear_flip_sink();
+
+        drop(reader);
+        drop(walk);
+        drop(save);
+        for file in ["frame-0.blocks", "cmd-0.nftrace", "picture-0.png", "blocks.bin", "blocks.idx", "meta.txt"] {
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+
+        assert_eq!(registration_flips, 2, "both saved queues processed a flip");
+        assert_eq!(registration_events, 0, "the registration walk must send no window events");
+        assert_eq!(replay_events, 1, "a normal reader must still reach the production sink");
     }
 
     /// One frame: a compute program A (header after it) and a headerless one E run by the compute queue; the graphics queue draws with an

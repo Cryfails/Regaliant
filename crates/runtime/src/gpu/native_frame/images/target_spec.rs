@@ -3560,6 +3560,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let mut depth_layout = depth.then(|| target_depth_layout::<false>(&t, meta.as_ref(), Ok(stencil), None)
             .inspect_err(|&why| self.trace_depth_target_storage("target_storage_layout", why, &t, None, meta.as_ref()))).transpose()?;
+        let mut whole_clear = None;
         if let Some(asked) = depth_layout {
             if let Some(e) = self.active.surfaces.get(&t.base).filter(|e| e.made == Made::Depth) {
                 target_rebind_layout::<false>(e, asked, t.base, None, &self.contents.ledger.diagnostics)
@@ -3576,6 +3577,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             depth_layout = Some(target_import_layout::<false>(asked, layers, None)?);
             let proof = depth_layout.expect("target proof");
             let clear = self.whole_depth_clear(&*io.rec, &t, meta.as_ref(), proof);
+            whole_clear = clear;
             self.preflight_imports_for_bind::<WHAT_IF>(&t, proof, shadow.as_deref_mut(), clear)
                 .inspect_err(|&why| self.trace_depth_target_storage("target_storage_import", why, &t, depth_layout, meta.as_ref()))?;
             if let Some(e) = self.active.surfaces.get(&t.base).filter(|e| e.made == Made::Depth) {
@@ -3620,7 +3622,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 if let Some(old) = self.take_surface(t.base) {
                     // The depth image the colour image's plane was exported from, lent and proved by the preflight
                     // (`depth_lend.rs`), is the image of the bind again: the plane's bytes are copied into it below.
-                    let lent = self.wrote(t.base, &old) && depth_layout.is_some_and(|p| self.lend_matches(&t, p, t.base, &old));
+                    let lent = self.wrote(t.base, &old) && depth_layout.is_some_and(|p| self.depth_import_matches(&t, p, t.base, &old));
                     planes.push((t.base, PlaneOf::Depth, old));
                     if lent {
                         stencil_kept = self.lend_stencil_matches(&t);
@@ -3806,6 +3808,29 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.clear_stencil_plane(io, t.base, b);
             }
         }
+        // A recorded whole-plane clear replaces this source. Avoid copying
+        // obsolete values, which could require unrestricted depth transfers.
+        if let Some((m, layers, index)) = meta.zip(whole_clear).and_then(|(m, layers)| {
+            let plane = depth_layout?.depth?;
+            let index = planes.iter().position(|(base, kind, old)| {
+                *kind == PlaneOf::Depth && self.wrote(*base, old)
+                    && plane.colour_source_cleared(DsPlane::Depth, *base, old, layers).is_ok()
+            })?;
+            Some((m, layers, index))
+        }) {
+            let recorded = match m.depth_clear(&self.refills.meta, &t, self.active.surfaces[&t.base].layers) {
+                Some((fill, actual, value)) if actual == layers && value.stencil.is_none() => {
+                    self.try_record_htile_clear(io, &t, m, fill, value, Some(layers), "depth import replacement")
+                }
+                _ => Err(name::TARGET_HTILE),
+            };
+            if let Err(why) = recorded {
+                return Err(self.put_back_planes(planes, why));
+            }
+            let (base, _, old) = planes.swap_remove(index);
+            self.drop_lend_of_colour(base, old.image);
+            self.bury(old);
+        }
         if let Err(why) = self.import_target_planes::<WHAT_IF>(io, &t, planes, shadow.as_deref_mut(), part) {
             return rdna::decide!(P, evaluation, "draw.target.initial_contents.import_refused", Err(why));
         }
@@ -3870,4 +3895,100 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             fits
         )
     }
+}
+
+/// Q asks for the native view of a checked subresource. The tiling tag
+/// describes a same-texel-size native view. It never describes guest bytes
+/// that a CPU upload can decode.
+impl crate::gpu::native_frame::resource::ConversionTarget for crate::gpu::native_frame::resource::ImageLayout {
+    fn target(
+        &self,
+        _profile: &crate::gpu::native_frame::resource::DeviceProfile,
+        region: crate::gpu::native_frame::resource::Region,
+    ) -> Result<crate::gpu::native_frame::resource::ConversionView, &'static str> {
+        use crate::gpu::native_frame::resource::{ByteForm, ConversionView, Resource};
+        self.check_native_region(region)?;
+        let Resource::Image { span, .. } = region.resource else { return Err("conversion_requires_image") };
+        let layout = &self.layout;
+        let mip = &layout.mips[span.lo as usize];
+        let bytes = format_table::aspect_bytes(self.format, self.aspect).ok_or("conversion_unknown_format")?;
+        let block = format_table::color(self.format).map_or(
+            format_table::Block { width: 1, height: 1, bytes },
+            |color| color.block,
+        );
+        if layout.repack
+            || mip.width != mip.texel_w.div_ceil(block.width)
+            || mip.height != mip.texel_h.div_ceil(block.height)
+            || 1u32.checked_shl(layout.elem_log2) != Some(block.bytes)
+        {
+            return Err("conversion_block_mismatch");
+        }
+        let form = if layout.linear && self.metadata.is_empty() {
+            ByteForm::PlainLinear
+        } else {
+            ByteForm::Tiled(block)
+        };
+        Ok(ConversionView { format: self.format, aspect: self.aspect, form })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn zreal80_replaces_four_depth_layers_without_unrestricted_copy() {
+    use crate::gpu::native_frame::issue::{
+        arena::Written, barrier::VkRecorder, seam::fakes::{HoleList, OneRun},
+    };
+    use crate::gpu::vk as gvk;
+    use std::sync::Arc;
+
+    let _device = crate::mem::test_state::DEVICE.lock();
+    if let Err(why) = gvk::init() {
+        eprintln!("depth clear readback skipped: {why}");
+        return;
+    }
+    const BASE: u64 = 0x1000_0000;
+    const META: u64 = BASE + 0x10_0000;
+    const LAYERS: u32 = 4;
+    let arena = OneRun { base: BASE, bytes: vec![0; 0x20_0000], save_holes: Vec::new() };
+    let mut recorder = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
+    let mut holes = HoleList::default();
+    let mut io = Io { arena: &arena, rec: &mut recorder, holes: &mut holes };
+    let mut store = NativeImages::new();
+    store.refills.transfer_caps = Some(TransferCaps::of_device(false));
+    let t = TargetSpec {
+        base: BASE, format: vk::Format::D32_SFLOAT, width: 64, height: 64, layers: LAYERS,
+        slice: 0, slice_count: LAYERS, sw_mode: 24, compressed: true, stencil: false,
+        stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1,
+        form: ColorForm::Plain, conv: DepthConv::Exact,
+    };
+    let size = depth_layout::htile_stride(&t, true).unwrap() * u64::from(LAYERS);
+    let meta = |depth: f32| MetaBind {
+        base: META, size: Ok(size), pipe_aligned: true,
+        kind: MetaKind::Htile { depth_bits: depth.to_bits(), stencil_clear: 0, tile_stencil_disabled: true },
+    };
+
+    store.refills.meta.add(META, META + size, metaclear::htile_word(0.125, false));
+    let first = store.target(&mut io, t, Made::Depth, Some(meta(0.125)), None).unwrap();
+    store.contents.ledger.cmd += 1;
+    let words = [
+        (BASE >> 8) as u32, (22 << 20) | (3 << 30), 15 | (63 << 14) | (1 << 31),
+        4 | (5 << 3) | (6 << 6) | (7 << 9) | (24 << 20) | (13 << 28), LAYERS - 1, 0, 0, 0,
+    ];
+    let texture = texture_spec(&words).unwrap();
+    store.depth_plane_to_colour(&mut io, &texture).unwrap();
+    store.contents.ledger.record_levels(BASE, 0, 0, (0, LAYERS));
+    store.contents.ledger.cmd += 1;
+    assert_eq!(store.target(&mut io, t, Made::Depth, Some(meta(0.625)), None).err(),
+        Some(IMAGE_REFILL_DEPTH_RANGE), "a depth import without a recorded clear still needs the copy offer");
+
+    store.refills.meta.add(META, META + size, metaclear::htile_word(0.625, false));
+    let restored = store.target(&mut io, t, Made::Depth, Some(meta(0.625)), None).unwrap();
+    assert_eq!(restored.image, first.image);
+    let layer_bytes = 64 * 64 * 4;
+    let regions: Vec<_> = (0..LAYERS).map(|layer| (0, layer, 64, 64, layer_bytes * u64::from(layer))).collect();
+    let bytes = recorder.read_image_regions(restored.image, restored.image_aspect,
+        vk::ImageAspectFlags::DEPTH, &regions, layer_bytes * u64::from(LAYERS)).unwrap();
+    assert_eq!(bytes.len() as u64, layer_bytes * u64::from(LAYERS));
+    assert!(bytes.chunks_exact(4).all(|texel| texel == 0.625f32.to_le_bytes()));
+    eprintln!("DEVICE-RUN depth clear compared {} bytes from four layers", bytes.len());
 }

@@ -198,7 +198,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let Some(l) = self.depth_bindings.lent.lent.get(&base) else { return false };
         let d = &l.depth;
-        if l.colour != colour.image || colour.layers != d.layers || colour.levels != d.levels || colour.samples != d.samples {
+        if l.colour != colour.image || colour.layers != d.layers || colour.levels != d.levels || colour.samples != d.samples
+            || colour.compressed() || colour.stale
+        {
             return false;
         }
         if d.made != Made::Depth || (d.format, d.width, d.height, d.samples) != (t.format, t.width, t.height, t.samples)

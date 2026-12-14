@@ -500,43 +500,41 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !self.wrote(base, e) {
             return rdna::decide!(P, evaluation, "image.depth.import.unwritten", ImportDecision::pass("unwritten_plane"));
         }
-        // A written multisampled plane image goes back sample for sample (`plane_msaa.rs`: the maintenance8 copy, or the sample pass where it is
-        // exact); a plane with no route keeps the refusal, now named by what is missing (the count and format pair, or the route's own name).
-        if t.samples != 1
-            && let Err(why) = plane_msaa::route(self.plane_msaa_offer(), plane_msaa::Dir::Import, which, t.format, f.format, t.samples)
-        {
-            return rdna::decide!(P, evaluation, "image.depth.import.multisample",
-                ImportDecision::refuse("written_multisample_source", why));
-        }
-        // Vulkan Copy Commands, Depth/Stencil Aspect Copy: D32 is
-        // packed 32-bit float, and the stencil plane is S8_UINT.
-        if which == DsPlane::Depth && t.format != vk::Format::D16_UNORM && !self.transfer_caps().depth_range_unrestricted {
-            return rdna::decide!(P, evaluation, "image.depth.import.depth_range",
-                ImportDecision::refuse("depth_range_offer_missing", IMAGE_REFILL_DEPTH_RANGE));
-        }
-        // A target's required stencil plane was checked by DepthLayout::for_target,
-        // so the failure below is a guard on externally invalid layout state.
         let plane = match proof.plane(which) {
             Ok(plane) => plane,
             Err(why) => return ImportDecision::refuse("plane_layout_missing", why),
         };
-        // The depth image this plane was exported from is still lent, and its HTILE and layout are what this bind names: the plane
-        // goes back into that image (`depth_lend.rs`), so no storage is proved again.
-        // The stencil plane HTILE tiles is lent with the depth image (`StencilLend`): the depth image's own stencil aspect is the plane.
-        let lent = match which {
-            DsPlane::Depth => self.depth_import_matches(t, proof, base, e),
-            DsPlane::Stencil => t.stencil_tiled && self.active.surfaces.get(&t.base).is_some_and(|c| self.lend_matches(t, proof, t.base, c)) && self.lend_stencil_matches(t),
-        };
-        if lent {
-            return rdna::decide!(P, evaluation, "image.depth.import.written_plane_lent_back", ImportDecision::pass("written_plane_lent_back"));
-        }
-        // A depth plane HTILE backs, written through a colour image, is not proved by its storage alone (the colour image holds no
-        // HTILE). It is when the bind proved (`whole_depth_clear`) that the clear its `meta_clear` records writes every layer of the
-        // plane after this import: the copy is made first, in command order, and the clear overwrites it. Every other case, a stencil
-        // plane included, keeps the storage proof and its refusal.
-        let proved = match clear.filter(|_| which == DsPlane::Depth && !plane.is_plain()) {
-            Some(layers) => plane.colour_source_cleared(which, base, e, layers).map(|()| "written_plane_overwritten_by_recorded_htile_clear"),
-            None => plane.colour_source(which, base, e).map(|()| "written_plane_layout_proved"),
+        // A whole-plane clear can replace the old values directly. Its range
+        // must cover the held image too, including layers outside the bind.
+        let replacement = clear.and_then(|layers| match plane.colour_source_cleared(which, base, e, layers) {
+            Ok(()) => Some(Ok("written_plane_overwritten_by_recorded_htile_clear")),
+            Err(why) if why != which.storage_error() => Some(Err(why)),
+            Err(_) => None,
+        });
+        let proved = if let Some(replacement) = replacement {
+            replacement
+        } else {
+            // A written multisampled plane goes back sample for sample through
+            // a native copy or a sample pass that preserves the values.
+            if t.samples != 1
+                && let Err(why) = plane_msaa::route(self.plane_msaa_offer(), plane_msaa::Dir::Import, which, t.format, f.format, t.samples)
+            {
+                return rdna::decide!(P, evaluation, "image.depth.import.multisample",
+                    ImportDecision::refuse("written_multisample_source", why));
+            }
+            if which == DsPlane::Depth && t.format != vk::Format::D16_UNORM && !self.transfer_caps().depth_range_unrestricted {
+                return rdna::decide!(P, evaluation, "image.depth.import.depth_range",
+                    ImportDecision::refuse("depth_range_offer_missing", IMAGE_REFILL_DEPTH_RANGE));
+            }
+            // A current lend supplies the existing native representation.
+            let lent = match which {
+                DsPlane::Depth => self.depth_import_matches(t, proof, base, e),
+                DsPlane::Stencil => t.stencil_tiled && self.active.surfaces.get(&t.base).is_some_and(|c| self.depth_import_matches(t, proof, t.base, c)) && self.lend_stencil_matches(t),
+            };
+            if lent {
+                return rdna::decide!(P, evaluation, "image.depth.import.written_plane_lent_back", ImportDecision::pass("written_plane_lent_back"));
+            }
+            plane.colour_source(which, base, e).map(|()| "written_plane_layout_proved")
         };
         match proved {
             Ok(label) => rdna::decide!(P, evaluation, "image.depth.import.written_compatible", ImportDecision::pass(label)),
@@ -1596,11 +1594,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// names a clear shares.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::gpu::native_frame::images) fn htile_record_clear(&mut self, io: &mut Io<'_>, t: &TargetSpec, m: MetaBind, f: metaclear::MetaFill, c2: metaclear::DepthClear, slices: Option<(u32, u32)>, head: &str) {
-        let Some(e) = self.active.surfaces.get_mut(&t.base) else { return };
+        let _ = self.try_record_htile_clear(io, t, m, f, c2, slices, head);
+    }
+
+    pub(in crate::gpu::native_frame::images) fn try_record_htile_clear(&mut self, io: &mut Io<'_>, t: &TargetSpec, m: MetaBind, f: metaclear::MetaFill, c2: metaclear::DepthClear, slices: Option<(u32, u32)>, head: &str) -> Result<(), &'static str> {
+        let e = self.active.surfaces.get_mut(&t.base).ok_or(name::IMAGE_CREATE)?;
         let clear_layers = slices.unwrap_or((0, t.layers));
         if let Err(why) = e.check_htile_clear(m, t, clear_layers, c2) {
             self.meta_unresolved(t.base, why);
-            return;
+            return Err(why);
         }
         let slices = (clear_layers != (0, e.layers)).then_some(clear_layers);
         // The layout without stencil results covers the depth plane only: the stencil plane is not touched.
@@ -1613,10 +1615,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             io.holes.hole(Hole::new(why, t.base));
             self.fill_line(format!("{head} not cleared ({why})"));
             self.meta_unresolved(t.base, why);
-            return;
+            return Err(why);
         }
         if !Self::record_depth_clear(io, e, range, value) {
-            return;
+            return Err(io.rec.failed().unwrap_or(name::IMAGE_DEPTH_CLEAR_QUEUE));
         }
         if D::WHAT_IF {
             writer_spans::transfer_clear(io.rec, e, range, Some((f.lo, f.hi)));
@@ -1624,6 +1626,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let (lo, hi) = m.void_range();
         self.refills.meta.take(lo, hi);
         self.after_htile_clear(t.base, c2, slices, f, head);
+        Ok(())
     }
 
     pub(in crate::gpu::native_frame::images) fn after_htile_clear(&mut self, base: u64, clear: metaclear::DepthClear, slices: Option<(u32, u32)>, fill: metaclear::MetaFill, head: &str) {
@@ -1838,7 +1841,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 return None;
             }
         };
-        let hi = lo + size;
+        let hi = lo.checked_add(size)?;
+        self.refresh_carried_meta();
+        self.stale_carried_meta(lo, hi).ok()?;
         let f = match self.refills.meta.find(lo, hi) {
             metaclear::Found::None => return None,
             metaclear::Found::Whole(f) if f.lo == lo && f.hi == hi => f,
@@ -1923,7 +1928,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// and by a shader write through a DCC T#), nothing is read from the GPU. Cost: once per DCC texture made, one lookup.
     pub(in crate::gpu::native_frame::images) fn texture_dcc_plain(&mut self, s: &TextureSpec) -> bool {
         let Ok((lo, size)) = texture_dcc_meta(s) else { return false };
-        match self.refills.meta.find(lo, lo + size) {
+        let Some(hi) = lo.checked_add(size) else { return false };
+        self.refresh_carried_meta();
+        if self.stale_carried_meta(lo, hi).is_err() {
+            return false;
+        }
+        match self.refills.meta.find(lo, hi) {
             metaclear::Found::Whole(f) if metaclear::dcc_code(f.word) == Err(metaclear::name::DCC_UNCOMPRESSED) => {
                 self.fill_line(format!("meta fill #{} dcc {lo:#x}+{size:#x} word {:#010x}: texture {:#x} {:?} plain (uncompressed metadata)", f.index, f.word, s.t.base, s.format));
                 true

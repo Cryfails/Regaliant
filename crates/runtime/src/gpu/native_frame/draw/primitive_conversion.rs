@@ -280,7 +280,8 @@ impl RectangleRows {
         b.begin_block(Some(end)).unwrap();
         b.ret().unwrap();
         b.end_function().unwrap();
-        let interface = std::iter::once(index).chain(fields.iter().map(|&(id, _)| id)).chain(layer).chain(self.layer.then_some(source));
+        let interface: Vec<_> =
+            std::iter::once(index).chain(fields.iter().map(|&(id, _)| id)).chain(layer).chain(self.layer.then_some(source)).collect();
         b.entry_point(spirv::ExecutionModel::Vertex, main, "main", interface);
         Ok(b.module().assemble())
     }

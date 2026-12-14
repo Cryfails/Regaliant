@@ -9330,6 +9330,11 @@ pub(super) fn refusal_census_rows() -> Vec<String> {
         rows.extend(refusal_census::unproven_rows(&ring));
     }
     rows.extend(draw_sites::token_rows());
+    // Which condition of the guarded lookup path closed a draw's guard (owner G488, units FW and FW2): one row, only once a draw met one.
+    let lookup = crate::gpu::native_frame::draw::lookup_guard::row();
+    if !lookup.ends_with(" none") {
+        rows.push(lookup);
+    }
     // The dispatch sites and the draw state tuples (owner G488, rows R21 and R23): census only.
     rows.extend(draw_sites::dispatch_rows());
     rows.extend(refusal_census::state_tuple_rows());

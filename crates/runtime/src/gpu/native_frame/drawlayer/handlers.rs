@@ -111,9 +111,31 @@ pub(crate) static TITLE_BASE: AtomicU64 = AtomicU64::new(0);
 /// `template dword & 0x80008000` ORed in (dword 1 for the top left word, dword 3 for the bottom right).
 const SCISSOR_TEMPLATE: u64 = 0x278_3420;
 
+/// The viewport builder's template entries 6 and 7 (`eboot+0x2783670`, 16 bytes, entries 6 and 7 of the 0x2783640 template the registry id
+/// 0x7690AF6F fills): its dwords 1 and 3 are the top bits ORed into the two viewport scissor words (`+1d1f507`, `+1d1f50e`).
+const VIEWPORT_TEMPLATE: u64 = 0x278_3670;
+
 thread_local! {
     /// A test's own template (an address of host memory). Zero in the title: the template is at the title base.
     static TEMPLATE_AT: Cell<u64> = const { Cell::new(0) };
+    /// The same for the viewport builder's template.
+    static VIEWPORT_TEMPLATE_AT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// While alive, this thread reads the viewport builder's template from `address`. For the tests, which have no title image.
+pub(crate) struct ViewportTemplateAt;
+
+impl ViewportTemplateAt {
+    pub(crate) fn set(address: u64) -> ViewportTemplateAt {
+        VIEWPORT_TEMPLATE_AT.with(|cell| cell.set(address));
+        ViewportTemplateAt
+    }
+}
+
+impl Drop for ViewportTemplateAt {
+    fn drop(&mut self) {
+        VIEWPORT_TEMPLATE_AT.with(|cell| cell.set(0));
+    }
 }
 
 /// While alive, this thread reads its template from `address`. For the tests, which have no title image.
@@ -142,13 +164,23 @@ pub(crate) fn template_flags_of(bytes: &[u8; 16]) -> [u32; 2] {
 /// known. The title's own function reads these 16 bytes a few instructions after every hook that calls this, so the read
 /// cannot fault where the title's would not.
 fn template_flags() -> Option<[u32; 2]> {
-    let at = TEMPLATE_AT.try_with(Cell::get).unwrap_or(0);
-    let address = if at != 0 {
-        at
+    flags_at(TEMPLATE_AT.try_with(Cell::get).unwrap_or(0), SCISSOR_TEMPLATE)
+}
+
+/// The top bits of the viewport builder's two scissor words, read now, where the builder reads them (`+1d1f507`, `+1d1f50e`: the 16 bytes at
+/// `eboot+0x2783670`, a few instructions after the viewport setters' call, with no branch between). `None` before the title base is known.
+fn viewport_flags() -> Option<[u32; 2]> {
+    flags_at(VIEWPORT_TEMPLATE_AT.try_with(Cell::get).unwrap_or(0), VIEWPORT_TEMPLATE)
+}
+
+/// The two flag words of the 16 bytes at `test` (a test's own address) or at the title base plus `offset`.
+fn flags_at(test: u64, offset: u64) -> Option<[u32; 2]> {
+    let address = if test != 0 {
+        test
     } else {
         match TITLE_BASE.load(Relaxed) {
             0 => return None,
-            base => base.wrapping_add(SCISSOR_TEMPLATE),
+            base => base.wrapping_add(offset),
         }
     };
     let bytes: [u8; 16] = raw(address);
@@ -237,6 +269,21 @@ fn read_stage(wrapper: u64) -> ShaderRef {
 
 fn read_owner(address: u64) -> Owner {
     owner_of(address, guarded::<5>(address.wrapping_add(0x60)), guarded::<8>(address.wrapping_add(0x264)))
+}
+
+/// `N` little endian qwords of `bytes`.
+pub(crate) fn qwords<const N: usize>(bytes: &[u8]) -> [u64; N] {
+    std::array::from_fn(|i| le64(bytes, 8 * i))
+}
+
+/// The 16 pairs of a colour owner's block (`+9126d0` copies 0x80 bytes from it), read where the setter reads them.
+fn read_color_block(address: u64) -> Option<[u64; 16]> {
+    guarded::<0x80>(address).map(|bytes| qwords::<16>(&bytes))
+}
+
+/// The 17 pairs of the depth owner's block (`+91254a..+91259e` copies 0x88 bytes from it).
+fn read_depth_block(address: u64) -> Option<[u64; 17]> {
+    guarded::<0x88>(address).map(|bytes| qwords::<17>(&bytes))
 }
 
 // ------------------------------------------------------------------ pure decoders of the second part
@@ -595,15 +642,20 @@ pub(crate) fn handle_index(local: &mut Local, index: usize, regs: Regs, flip: u6
         }
         Hook::Targets => {
             let set: [u8; SET_BYTES] = raw(regs.get(RSI));
-            let targets = Targets::decode(&set, read_owner);
+            let mut targets = Targets::decode(&set, read_owner);
+            // The setter copies each bound owner's own block of register pairs (`state::Targets::note_blocks`): kept raw, so the registers
+            // the title sent can be answered from the record (`answer`).
+            targets.note_blocks(read_color_block, read_depth_block);
             local.state(encoder, command_buffer).set_targets(targets);
         }
         Hook::Viewport => {
             // The setter ORs the template's top bits into the scissor it derives from the rectangle (`+911f6b`).
             let flags = template_flags();
+            let vport_flags = viewport_flags();
             let state = local.state(encoder, command_buffer);
             state.set_viewport(regs.low(RSI) as i32, regs.low(RDX) as i32, regs.low(RCX) as i32, regs.low(R8) as i32);
             state.note_scissor_flags(flags);
+            state.note_viewport_flags(vport_flags);
         }
         Hook::BlendAll => {
             let request = regs.get(RSI);
@@ -687,7 +739,10 @@ fn handle_state_hook(local: &mut Local, index: usize, regs: Regs, flip: u64) -> 
             let command_buffer: u64 = raw(encoder);
             let word: u32 = raw(owner.wrapping_add(0x250));
             let (width, height) = alternate_extent(word);
-            local.state(encoder, command_buffer).set_alternate_viewport(width, height, word);
+            let vport_flags = viewport_flags();
+            let state = local.state(encoder, command_buffer);
+            state.set_alternate_viewport(width, height, word);
+            state.note_viewport_flags(vport_flags);
         }
         Hook::ScissorOverride => {
             let (encoder, object) = (regs.get(R15), regs.get(RAX));

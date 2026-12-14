@@ -1,52 +1,39 @@
-//! What a draw record can answer of a register proof refusal (owner G488, unit FW).
+//! What a draw record answers of a register proof refusal, and what is carried when it answers nothing (owner G488, units FW and FW2).
 //!
-//! A draw whose stream left a register unwritten refuses by that register's name (`register_unwritten:<NAME>`, `regvalid`). Where the
-//! title's own record of that draw (joined to the packet by `feed`) states the field the register holds, the draw is prepared again
-//! from the stream with that register written, once, and counted by name. The record's field is the title's own value, read on the
-//! title thread at the moment the title stated it (G171, G488). A register no field of the record states is never guessed: the
-//! refusal stays, and `unanswered` names the register and why (`COVERAGE`).
+//! A draw whose stream left a register unproven refuses by that register's name (`register_unwritten:<NAME>`, `regvalid`). Two things
+//! follow, in this order, before the draw is booked (no draw is refused and then retried):
 //!
-//! Coverage (owner G398, every register this module reads, each value it can hold):
+//! 1. Where the title's own record of that draw (joined to the packet by `feed`) states the register, the register is written with the
+//!    record's value and proven. The value is the title's own word, rebuilt by the title's own arithmetic (`pairs`), never a value of this
+//!    port's choosing. The stream stays the exact source: only a register the stream left unproven is answered, never one it proved.
+//! 2. Where the record does not state it (the record is absent, or the title's code sends nothing the record holds) and the call carries
+//!    (G487: `UnrunBook::carry`, a live call or a `--run-all` replay), the register is proven as the register file holds it, in game memory
+//!    as it is, and the draw runs tainted `register_carried:<NAME>` (the lane notes it, `DrawLane::carried_regs`). The title sends every
+//!    register it uses as a `{register index, value}` pair that sits in command-buffer memory; a register the stream never wrote is one the
+//!    title never wrote on this queue in queue order, so the value in the file is what the GPU would hold. A strict replay stays as it was.
 //!
-//! | register | record field | status |
-//! |---|---|---|
-//! | `PA_CL_VPORT_XSCALE`, `_XOFFSET`, `_YOFFSET` | `state.viewport.rect` | handled: half the extent, half the sum (AMD: screen = scale * ndc + offset) |
-//! | `PA_CL_VPORT_ZSCALE`, `_ZOFFSET` | `state.viewport.z` | handled: the title's stored float bits |
-//! | `PA_SC_VPORT_SCISSOR_0_TL`, `_BR` | `state.view.scissor` | handled: x and y cut to 15 bits at bits 0 and 16, the title's top bits ORed in |
-//! | `PA_CL_VPORT_YSCALE` | none | refused: the sign (y up or down) is the title setter's choice and no field states it |
-//! | `PA_SC_VPORT_ZMIN_0`, `_ZMAX_0` | none | refused: the record holds no depth range |
-//! | `CB_COLORn_*`, `DB_Z_INFO`, `DB_STENCIL_INFO` | `state.targets` | refused: the owner-to-register map is not proven from the encoder's flush code |
-//! | `CB_BLENDn_CONTROL`, `CB_TARGET_MASK`, `PA_SU_SC_MODE_CNTL`, `DB_DEPTH_CONTROL`, `DB_STENCIL_CONTROL` | prepared words | refused: not proven to be the register words |
-//! | `VGT_INDEX_TYPE` | `state.index.width` | refused: the register also holds policy and packing bits the record does not state |
-//! | every SH register (user data) | none | refused: the record holds no user data |
+//! A draw is skipped only where it cannot be built: that is decided later, by the decoder that reads the value (no program address, a
+//! format with no Vulkan form), never here.
 //!
-//! A refusal stays only where no value exists to run on: a register the game never wrote and the record does not state has no memory
-//! to read (G487 carries missing proofs of memory contents; a register is not memory).
+//! The coverage of registers a record states is the table at the head of `pairs`. A register no record field states, and why:
+//!
+//! | register | reason (`unanswered` row) |
+//! |---|---|
+//! | `SPI_SHADER_USER_DATA_*`, `COMPUTE_USER_DATA_*` | `user_data_only_in_stream`: both the graphics binder (`+1d0c450`) and the compute binder (`+1d0a6e0`) write SET_SH_REG packets into the stream, so a user data word the stream left unwritten was never written on this queue; there is no value anywhere else to answer from (carried) |
+//! | `CB_COLORn_PITCH`, `CB_COLORn_SLICE` | `title_never_writes_this_register` (carried) |
+//! | `PA_SU_POLY_OFFSET_DB_FMT_CNTL` for format codes 0 and 2 | `title_value_is_uninitialised_stack` (carried) |
+//! | any register of a field the draw's record did not state | `record_states_no_*` (carried) |
 
 use std::collections::BTreeMap;
 
 use parking_lot::Mutex;
 
-use super::state::{DrawRecord, ScissorWriter, State, VIEWPORT};
-use crate::gpu::native_frame::regs::regvalid::{self, REGISTER_UNWRITTEN};
-use crate::gpu::native_frame::regs::Regs;
+use super::pairs;
+use super::state::DrawRecord;
+use crate::gpu::native_frame::regs::regvalid::{self, Ent};
+use crate::gpu::native_frame::regs::{Regs, Space, CTX_BASE, SH_BASE, UC_BASE};
 
-pub(crate) const PA_CL_VPORT_XSCALE: u32 = 0x2843c;
-pub(crate) const PA_CL_VPORT_XOFFSET: u32 = 0x28440;
-pub(crate) const PA_CL_VPORT_YSCALE: u32 = 0x28444;
-pub(crate) const PA_CL_VPORT_YOFFSET: u32 = 0x28448;
-pub(crate) const PA_CL_VPORT_ZSCALE: u32 = 0x2844c;
-pub(crate) const PA_CL_VPORT_ZOFFSET: u32 = 0x28450;
-pub(crate) const PA_SC_VPORT_SCISSOR_0_TL: u32 = 0x28250;
-pub(crate) const PA_SC_VPORT_SCISSOR_0_BR: u32 = 0x28254;
-
-/// Why a record does not answer a register. These are reasons printed in the `unanswered` counts, never refusal names a draw is booked
-/// with (the draw keeps the refusal the stream gave it).
-pub(crate) mod reason {
-    pub const NO_VIEWPORT: &str = "record_states_no_viewport";
-    pub const NO_SCISSOR: &str = "record_states_no_scissor";
-    pub const SCISSOR_TEMPLATE_UNREAD: &str = "scissor_template_unread";
-}
+pub(crate) use pairs::reason;
 
 /// One register write a record proves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,82 +49,67 @@ pub(crate) struct Unanswered {
     pub reason: &'static str,
 }
 
-/// Registers a loop of answers may write for one draw (a draw applies a few hundred registers; these are the ones a record states).
-const MAX_WRITES: usize = 16;
-
-fn halves(low: i32, high: i32) -> (u32, u32) {
-    let (low, high) = (i64::from(low), i64::from(high));
-    // Half the extent and half the sum: exact in f32 below 2^24, and the title's rectangles are 15 bit.
-    ((((high - low) as f32) * 0.5).to_bits(), (((high + low) as f32) * 0.5).to_bits())
+/// The register file a draw is prepared from, with what was done to it.
+pub(crate) struct Prepared {
+    pub regs: Regs,
+    /// Refusal names written from the record (first to last).
+    pub answered: Vec<&'static str>,
+    /// Refusal names proven as the file holds them (`register_carried:`), under a carrying call only.
+    pub carried: Vec<&'static str>,
 }
 
-/// The scissor words the title builds: x and y at bits 0 and 16 (15 bits each), its template's top bits ORed in.
-fn scissor_words(state: &State) -> Result<(u32, u32), &'static str> {
-    let scissor = &state.view.scissor;
-    if scissor.writer == ScissorWriter::None {
-        return Err(reason::NO_SCISSOR);
-    }
-    if !scissor.flags_read {
-        return Err(reason::SCISSOR_TEMPLATE_UNREAD);
-    }
-    let [x0, y0, x1, y1] = scissor.rect;
-    Ok(((x0 & 0x7fff) | ((y0 & 0x7fff) << 16) | scissor.flags[0], (x1 & 0x7fff) | ((y1 & 0x7fff) << 16) | scissor.flags[1]))
+/// Registers one draw may have answered or carried before the walk gives up and proves the three applied tables whole (a draw applies a few
+/// hundred registers, so this is far above any real draw).
+const MAX_WRITES: usize = 1024;
+
+/// The refusal name's register (`register_unwritten:CB_COLOR0_BASE` gives `CB_COLOR0_BASE`).
+pub(crate) fn register_of(refusal: &str) -> &str {
+    refusal.split_once(':').map_or(refusal, |(_, register)| register)
 }
 
-/// The register `register` (its name without `register_unwritten:`) as the record states it, or why it does not.
-pub(crate) fn mapped(record: &DrawRecord, register: &str) -> Result<Mapped, &'static str> {
-    let state = &record.state;
-    let viewport = || {
-        if state.have & VIEWPORT == 0 { Err(reason::NO_VIEWPORT) } else { Ok(state.viewport) }
+/// The applied-table entry of the register named `register` (its name without the refusal prefix), and its file.
+pub(crate) fn entry_named(register: &str) -> Option<(Space, &'static Ent)> {
+    [(Space::Ctx, regvalid::DRAW_CTX), (Space::Sh, regvalid::DRAW_SH), (Space::Uc, regvalid::DRAW_UC)]
+        .into_iter()
+        .find_map(|(space, table)| table.iter().find(|ent| register_of(ent.name) == register).map(|ent| (space, ent)))
+}
+
+/// The file index of byte address `addr` in `space`.
+fn index_of(space: Space, addr: u32) -> u32 {
+    let base = match space {
+        Space::Ctx => CTX_BASE,
+        Space::Sh => SH_BASE,
+        Space::Uc => UC_BASE,
     };
-    let write = |address, value| Ok(Mapped { address, value });
-    match register {
-        "PA_CL_VPORT_XSCALE" => {
-            let rect = viewport()?.rect;
-            write(PA_CL_VPORT_XSCALE, halves(rect[0], rect[2]).0)
-        }
-        "PA_CL_VPORT_XOFFSET" => {
-            let rect = viewport()?.rect;
-            write(PA_CL_VPORT_XOFFSET, halves(rect[0], rect[2]).1)
-        }
-        "PA_CL_VPORT_YOFFSET" => {
-            let rect = viewport()?.rect;
-            write(PA_CL_VPORT_YOFFSET, halves(rect[1], rect[3]).1)
-        }
-        "PA_CL_VPORT_ZSCALE" => write(PA_CL_VPORT_ZSCALE, viewport()?.z[0]),
-        "PA_CL_VPORT_ZOFFSET" => write(PA_CL_VPORT_ZOFFSET, viewport()?.z[1]),
-        "PA_SC_VPORT_SCISSOR_0_TL" => write(PA_SC_VPORT_SCISSOR_0_TL, scissor_words(state)?.0),
-        "PA_SC_VPORT_SCISSOR_0_BR" => write(PA_SC_VPORT_SCISSOR_0_BR, scissor_words(state)?.1),
-        other => Err(refused_reason(other)),
+    (addr - base) / 4
+}
+
+/// The register `register` as the record's pairs state it, or why they do not.
+pub(crate) fn mapped_in(record: &DrawRecord, pairs: &[(u32, u32)], register: &str) -> Result<Mapped, &'static str> {
+    let Some((_, ent)) = entry_named(register) else { return Err(reason::NO_FIELD) };
+    match pairs::value_at(pairs, ent.addr) {
+        Some(value) => Ok(Mapped { address: ent.addr, value }),
+        None => Err(pairs::why_unstated(record, ent.addr, register)),
     }
 }
 
-/// Why a register no field states stays refused (the coverage table above).
-pub(crate) fn refused_reason(register: &str) -> &'static str {
-    if register == "PA_CL_VPORT_YSCALE" {
-        "yscale_sign_not_stated"
-    } else if register.starts_with("PA_SC_VPORT_ZM") {
-        "depth_range_not_stated"
-    } else if register.starts_with("CB_COLOR") || register.starts_with("DB_Z_") || register.starts_with("DB_STENCIL_INFO")
-        || register.starts_with("DB_RENDER")
-    {
-        "owner_register_map_unproven"
-    } else if register.starts_with("CB_BLEND") || register == "CB_TARGET_MASK" || register == "PA_SU_SC_MODE_CNTL"
-        || register == "DB_DEPTH_CONTROL" || register == "DB_STENCIL_CONTROL"
-    {
-        "prepared_words_not_proven_register_words"
-    } else if register == "VGT_INDEX_TYPE" {
-        "index_type_policy_bits_not_stated"
-    } else if register.starts_with("SPI_SHADER_USER_DATA") || register.starts_with("COMPUTE_USER_DATA") {
-        "record_holds_no_user_data"
-    } else {
-        "no_record_field"
+/// `mapped_in` for one register (rebuilds the record's pairs: the tests' form).
+pub(crate) fn mapped(record: &DrawRecord, register: &str) -> Result<Mapped, &'static str> {
+    mapped_in(record, &pairs::record_pairs(record), register)
+}
+
+/// Why a register no field states is refused or carried (`pairs::why_unstated`, by name).
+pub(crate) fn refused_reason(record: &DrawRecord, register: &str) -> &'static str {
+    match entry_named(register) {
+        Some((_, ent)) => pairs::why_unstated(record, ent.addr, register),
+        None => reason::NO_FIELD,
     }
 }
 
-/// The register file of a draw with every register its proof refusal names written from `record`, when the record states all of them:
-/// the file and the refusal names that were answered (first to last). `Ok(None)`: the draw has no proof refusal (nothing to answer).
-pub(crate) fn regs_for(record: &DrawRecord, regs: &Regs, opcode: u32) -> Result<Option<(Regs, Vec<&'static str>)>, Unanswered> {
+/// The register file of a draw with every register its proof refusals name written from `record` (when it states them) or carried (when the
+/// call carries), and the refusal names of each kind. `Ok(None)`: the draw has no proof refusal (nothing to prepare). `Err`: a refusal the
+/// record does not state and the call does not carry (a strict replay), or one that no write proves: the draw keeps the stream's refusal.
+pub(crate) fn regs_for(record: Option<&DrawRecord>, regs: &Regs, opcode: u32, carry: bool) -> Result<Option<Prepared>, Unanswered> {
     let first = match regvalid::draw(regs, opcode) {
         Ok(_) => return Ok(None),
         Err(name) if regvalid::is_proof_refusal(name) => name,
@@ -146,24 +118,38 @@ pub(crate) fn regs_for(record: &DrawRecord, regs: &Regs, opcode: u32) -> Result<
     let mut patched = regs.clone();
     // A predicated packet loses the proof of what it writes; this write is the record's, not the packet's.
     patched.unproven_writes = false;
+    let pairs = record.map(pairs::record_pairs);
     let mut answered: Vec<&'static str> = Vec::new();
+    let mut carried: Vec<&'static str> = Vec::new();
     let mut refusal = first;
     for _ in 0..MAX_WRITES {
         let unanswered = |reason| Unanswered { refusal, reason };
-        let Some(register) = refusal.strip_prefix(REGISTER_UNWRITTEN).and_then(|rest| rest.strip_prefix(':')) else {
-            return Err(unanswered("not_an_unwritten_register"));
+        let register = register_of(refusal);
+        let Some((space, ent)) = entry_named(register) else { return Err(unanswered("refusal_names_no_applied_register")) };
+        let stated = match (record, &pairs) {
+            (Some(record), Some(pairs)) => mapped_in(record, pairs, register),
+            _ => Err(reason::NO_FIELD),
         };
-        let write = mapped(record, register).map_err(unanswered)?;
-        if !patched.write_by_addr(write.address, write.value) {
-            return Err(unanswered("write_dropped"));
+        match stated {
+            Ok(write) => {
+                if !patched.write_by_addr(write.address, write.value) {
+                    return Err(unanswered("write_dropped"));
+                }
+                answered.push(refusal);
+            }
+            Err(_) if carry => {
+                patched.proof.set(space, index_of(space, ent.addr));
+                carried.push(refusal);
+            }
+            Err(why) => return Err(unanswered(why)),
         }
-        answered.push(refusal);
         match regvalid::draw(&patched, opcode) {
-            Ok(_) => return Ok(Some((patched, answered))),
-            Err(name) if regvalid::is_proof_refusal(name) && !answered.contains(&name) => refusal = name,
+            Ok(_) => return Ok(Some(Prepared { regs: patched, answered, carried })),
+            Err(name) if regvalid::is_proof_refusal(name) && name != refusal => refusal = name,
             Err(name) => return Err(Unanswered { refusal: name, reason: "write_did_not_prove_the_register" }),
         }
     }
+    // More refusals than any draw applies: the refusal names do not converge. Nothing is guessed.
     Err(Unanswered { refusal, reason: "too_many_registers" })
 }
 
@@ -174,23 +160,27 @@ fn note_answered(refusal: &str) {
     NOTES.lock().entry(register_of(refusal).to_string()).or_default().0 += 1;
 }
 
+fn note_carried(refusal: &str) {
+    NOTES.lock().entry(format!("carried:{}", register_of(refusal))).or_default().0 += 1;
+}
+
 fn note_unanswered(refusal: &str, reason: &str) {
     NOTES.lock().entry(format!("{}({reason})", register_of(refusal))).or_default().1 += 1;
 }
 
-fn register_of(refusal: &str) -> &str {
-    refusal.split_once(':').map_or(refusal, |(_, register)| register)
-}
-
-/// The draw lane's one call: the register file to draw with, when the record answers the draw's register proof refusal (counted by
-/// name), else None (counted by name when there was a refusal to answer). None also for a draw with no proof refusal: it runs as it was.
-pub(crate) fn attempt(record: &DrawRecord, regs: &Regs, opcode: u32) -> Option<Regs> {
-    match regs_for(record, regs, opcode) {
-        Ok(Some((patched, names))) => {
-            for name in names {
-                note_answered(name);
-            }
-            Some(patched)
+/// The draw lane's one call: the register file to draw with (counted by name), or None for a draw with no proof refusal (it runs as it was) or
+/// whose refusal no write proves (counted by name; the stream's refusal stands). `carry` is the call's carry flag (`UnrunBook::carry`).
+pub(crate) fn attempt(record: Option<&DrawRecord>, regs: &Regs, opcode: u32, carry: bool) -> Option<Prepared> {
+    // Must change nothing: with no record (the layer off, or a draw the hooks did not see) a call that does not carry (a strict replay) has
+    // nothing to answer and nothing to carry, so the draw is not looked at here at all.
+    if record.is_none() && !carry {
+        return None;
+    }
+    match regs_for(record, regs, opcode, carry) {
+        Ok(Some(prepared)) => {
+            prepared.answered.iter().for_each(|name| note_answered(name));
+            prepared.carried.iter().for_each(|name| note_carried(name));
+            Some(prepared)
         }
         Ok(None) => None,
         Err(Unanswered { refusal, reason }) => {
@@ -200,7 +190,7 @@ pub(crate) fn attempt(record: &DrawRecord, regs: &Regs, opcode: u32) -> Option<R
     }
 }
 
-/// The answered and unanswered counts since the last call, as `name=n,...` (`-` when none), and the totals of each.
+/// The answered (and carried) and unanswered counts since the last call, as `name=n,...` (`-` when none).
 pub(crate) fn take_delta() -> (String, String) {
     let notes = std::mem::take(&mut *NOTES.lock());
     let join = |pick: fn(&(u64, u64)) -> u64| {

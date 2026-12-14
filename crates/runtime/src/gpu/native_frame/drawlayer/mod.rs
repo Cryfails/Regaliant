@@ -55,12 +55,15 @@
 pub(crate) mod answer;
 pub(crate) mod feed;
 pub(crate) mod handlers;
+pub(crate) mod pairs;
 mod presets;
 mod rings;
 mod sites;
 pub(crate) mod state;
 #[cfg(test)]
 mod feed_tests;
+#[cfg(test)]
+mod pairs_tests;
 #[cfg(test)]
 mod second_data_tests;
 #[cfg(test)]

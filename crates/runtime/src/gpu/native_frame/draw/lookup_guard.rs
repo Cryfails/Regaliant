@@ -39,6 +39,10 @@ pub(super) struct Inputs {
     pub color_suppressed: bool,
     pub group_state: bool,
     pub writes_memory: bool,
+    /// The PRT plan cuts the draw into pieces or a scratch round trip (decided after the plan; the guard cannot be open then).
+    pub split_pieces: bool,
+    /// A stage of the draw stores through an unbounded range, so its writes cannot be tracked.
+    pub track_writes: bool,
 }
 
 impl Inputs {
@@ -46,11 +50,41 @@ impl Inputs {
     pub(super) fn first(&self) -> Option<usize> {
         [
             self.not_bindless, self.run_all, self.tainted, self.jobs_mismatch, self.tess, self.mesh, self.geometry, self.two_faces,
-            self.depth_target, self.color_suppressed, self.group_state, self.writes_memory,
+            self.depth_target, self.color_suppressed, self.group_state, self.writes_memory, self.split_pieces, self.track_writes,
         ]
         .iter()
         .position(|&holds| holds)
     }
+}
+
+/// What a draw does with the guarded lookup path (owner G488, unit FW2, fixlist L4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    /// The draw has no descriptors the GPU wrote: the ordinary unguarded route, as it always was.
+    Plain,
+    /// The guard is open: the guarded path, as it always was.
+    Guarded,
+    /// A condition closed the guard and the call does not carry (a strict replay): the draw is refused, counted by the condition.
+    Refuse(usize),
+    /// A condition closed the guard and the call carries (G487): the same jobs go through the unguarded resolve and the draw runs tainted
+    /// (`unguarded_taint`). The condition is a limit of the guarded form, not a missing input.
+    Unguarded(usize),
+}
+
+/// The route for a draw that has (`has_jobs`) or has not descriptors the GPU wrote, whose conditions gave `closed` (`Inputs::first`), under a
+/// call that does (`carry`) or does not carry.
+pub(super) fn route(has_jobs: bool, closed: Option<usize>, carry: bool) -> Route {
+    match (has_jobs, closed) {
+        (false, _) => Route::Plain,
+        (true, None) => Route::Guarded,
+        (true, Some(index)) if carry => Route::Unguarded(index),
+        (true, Some(index)) => Route::Refuse(index),
+    }
+}
+
+/// The taint a draw that ran unguarded carries: `draw_lookup_unguarded:<condition>`.
+pub(super) fn unguarded_taint(index: usize) -> String {
+    format!("draw_lookup_unguarded:{}", NAMES.get(index).copied().unwrap_or("unknown"))
 }
 
 /// Whether the draw's taint closes the lookup path: tainted, and the book does not publish a tainted command (a `--run-all` replay).
@@ -95,10 +129,11 @@ mod tests {
     #[test]
     fn lookup_guard_each_condition_has_its_own_name() {
         assert_eq!(open().first(), None);
-        let set: [fn(&mut Inputs); 12] = [
+        let set: [fn(&mut Inputs); 14] = [
             |i| i.not_bindless = true, |i| i.run_all = true, |i| i.tainted = true, |i| i.jobs_mismatch = true, |i| i.tess = true,
             |i| i.mesh = true, |i| i.geometry = true, |i| i.two_faces = true, |i| i.depth_target = true,
-            |i| i.color_suppressed = true, |i| i.group_state = true, |i| i.writes_memory = true,
+            |i| i.color_suppressed = true, |i| i.group_state = true, |i| i.writes_memory = true, |i| i.split_pieces = true,
+            |i| i.track_writes = true,
         ];
         for (index, set) in set.iter().enumerate() {
             let mut inputs = open();
@@ -128,6 +163,35 @@ mod tests {
         assert!(row().contains("writes_memory="), "{}", row());
         assert!(row().starts_with("NFRAME LIVE lookup_guard "));
         note(NAMES.len());
+    }
+
+    /// Every condition of the path, held alone, runs the draw unguarded and tainted by its own name under a call that carries (a live call, a
+    /// run-all replay), and is refused by the same name as before under a strict replay. The must-change-nothing cases: an open guard is the
+    /// guarded path under either call, and a draw with no GPU written descriptors never meets the guard.
+    #[test]
+    fn lookup_guard_a_closed_guard_runs_the_unguarded_resolve_tainted_per_condition() {
+        for index in 0..NAMES.len() {
+            assert_eq!(route(true, Some(index), true), Route::Unguarded(index), "{}", NAMES[index]);
+            assert_eq!(route(true, Some(index), false), Route::Refuse(index), "{}", NAMES[index]);
+            assert_eq!(unguarded_taint(index), format!("draw_lookup_unguarded:{}", NAMES[index]));
+            // A draw without descriptors the GPU wrote never meets the guard, whatever the conditions say.
+            assert_eq!(route(false, Some(index), true), Route::Plain);
+            assert_eq!(route(false, Some(index), false), Route::Plain);
+        }
+        for carry in [false, true] {
+            assert_eq!(route(true, None, carry), Route::Guarded, "an open guard draws as today (carry = {carry})");
+            assert_eq!(route(false, None, carry), Route::Plain);
+        }
+        assert_eq!(unguarded_taint(NAMES.len()), "draw_lookup_unguarded:unknown");
+    }
+
+    /// The two conditions decided after the PRT plan keep their own positions and names, and an input set that leaves them false is open.
+    #[test]
+    fn lookup_guard_the_late_conditions_are_the_last_two_in_path_order() {
+        let late = Inputs { split_pieces: true, track_writes: true, ..open() };
+        assert_eq!(late.first(), Some(SPLIT_PIECES));
+        assert_eq!(Inputs { track_writes: true, ..open() }.first(), Some(TRACK_WRITES));
+        assert_eq!(Inputs { writes_memory: true, track_writes: true, ..open() }.first(), Some(11), "an earlier condition still wins");
     }
 
     /// A tainted live draw runs the lookup path (its taint is a carried reason that publishes); a tainted `--run-all` replay and a draw

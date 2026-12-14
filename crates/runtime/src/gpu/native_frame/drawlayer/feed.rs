@@ -216,6 +216,42 @@ static GLOBAL: Feed = Feed::new();
 thread_local! {
     /// The record the last draw hook on this thread stated: the next draw import on this thread writes its packet.
     static PENDING: RefCell<Option<Arc<DrawRecord>>> = const { RefCell::new(None) };
+    /// What VGT_INDEX_TYPE holds on the command buffers this thread builds: `(command buffer, flip, register value)`, at most
+    /// `INDEX_TYPE_WAYS`, the oldest replaced. A command buffer is rebuilt every flip, so a value of an earlier flip is not its value now.
+    static INDEX_TYPES: RefCell<Vec<(u64, u64, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Command buffers a thread keeps an index type for.
+const INDEX_TYPE_WAYS: usize = 8;
+
+/// Called by the AGC index type imports (`agc_cmd::note_index_type`) after they write the register's packet: command buffer `cb` now holds
+/// `value` in VGT_INDEX_TYPE (the register word: index size in bits 1:0, policy in bits 7:6, instance packing disable in bit 14). Every write of
+/// the register the title makes goes through those imports (its seven sites call the same one), so the last note on `cb` in queue order is the
+/// value a later draw on `cb` reads, whatever the encoder layer last asked for.
+pub(crate) fn note_index_type(cb: u64, value: u32) {
+    let flip = crate::gpu::FRAMES.load(Relaxed);
+    let _ = INDEX_TYPES.try_with(|cell| {
+        let Ok(mut types) = cell.try_borrow_mut() else { return };
+        if let Some(entry) = types.iter_mut().find(|entry| entry.0 == cb) {
+            *entry = (cb, flip, value);
+        } else {
+            if types.len() == INDEX_TYPE_WAYS {
+                types.remove(0);
+            }
+            types.push((cb, flip, value));
+        }
+    });
+}
+
+/// What `cb`'s VGT_INDEX_TYPE holds now on this thread: the last value noted in this flip, or `None`.
+pub(crate) fn index_type_of(cb: u64) -> Option<u32> {
+    let flip = crate::gpu::FRAMES.load(Relaxed);
+    INDEX_TYPES
+        .try_with(|cell| {
+            cell.try_borrow().ok().and_then(|types| types.iter().find(|entry| entry.0 == cb && entry.1 == flip).map(|entry| entry.2))
+        })
+        .ok()
+        .flatten()
 }
 
 /// Called by `handlers` right after a draw record is pushed to the ring (on the title thread, before the title's import).
@@ -231,6 +267,15 @@ pub(crate) fn pend(record: &DrawRecord) {
 /// Called by the AGC draw imports after they write a packet (`agc_cmd::feed_bound`). Takes this thread's pending record.
 pub(crate) fn bind(packet: u64, cb: u64, guard: usize, count: u32, offset: u32) {
     let pending = PENDING.try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take())).ok().flatten();
+    // The import runs after every index type write the title made for this draw (the full-screen helper resets the type just before its
+    // draw call), so the type the command buffer holds now is the draw's (owner G488, unit FW2).
+    let pending = pending.map(|mut record| {
+        let held = index_type_of(cb);
+        if held != record.index_type {
+            Arc::make_mut(&mut record).index_type = held;
+        }
+        record
+    });
     GLOBAL.bind(pending, packet, cb, guard, count, offset);
 }
 

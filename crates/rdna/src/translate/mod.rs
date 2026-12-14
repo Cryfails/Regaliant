@@ -3344,6 +3344,7 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     work_item: Option<Word>,
     prepared: bool,
     subgroup_aggregation: bool,
+    selected_lod: Option<&'a lodfeed::SelectedLayout>,
     /// [`FORMAT_RT`] buffers: [`rt_format_entry`]'s table (a private array
     /// of 128 entries, made when the spec has such a buffer), and the
     /// instruction's V# word 3 while a typed access is translated.
@@ -5469,9 +5470,10 @@ pub(crate) fn translate_with<const REPLAY: bool>(code: &[Inst], plan: &Plan, spe
 
 pub(crate) fn translate_prepared(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, pops_memory_model: bool, subgroup_aggregation: bool,
+    selected_lod: Option<&lodfeed::SelectedLayout>,
 ) -> R<Output> {
     translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model,
-        Some(PreparedOptions { subgroup_aggregation }), None, None, None, &[], NoEmissionVisits, &mut Observer(|_| {}))
+        Some(PreparedOptions { subgroup_aggregation, selected_lod }), None, None, None, &[], NoEmissionVisits, &mut Observer(|_| {}))
 }
 
 /// Replay-only module. Uses the stored stage's translator, descriptor layout
@@ -5761,13 +5763,15 @@ pub(crate) fn translate_with_checks<const REPLAY: bool, H: EmissionHook>(
         pops_memory_model, None, None, None, None, &[], emission, observer)
 }
 
-struct PreparedOptions {
+#[derive(Clone, Copy)]
+struct PreparedOptions<'a> {
     subgroup_aggregation: bool,
+    selected_lod: Option<&'a lodfeed::SelectedLayout>,
 }
 
 fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
-    strict_pops: bool, pops_memory_model: bool, preparation: Option<PreparedOptions>, table_probe: Option<(u32, u32)>, table_probe_bits: Option<(mem::TableProbeBits, &mut Vec<TableLookupSite>, TableProbeDrawIndex, u32)>,
+    strict_pops: bool, pops_memory_model: bool, preparation: Option<PreparedOptions<'_>>, table_probe: Option<(u32, u32)>, table_probe_bits: Option<(mem::TableProbeBits, &mut Vec<TableLookupSite>, TableProbeDrawIndex, u32)>,
     private_probe: Option<PrivateProbe>,
     texel_classes: &[Option<NumClass>],
     mut emission: H,
@@ -6132,6 +6136,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         work_item: None,
         prepared,
         subgroup_aggregation: preparation.is_none_or(|options| options.subgroup_aggregation),
+        selected_lod: preparation.and_then(|options| options.selected_lod),
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
         warnings: Vec::new(),

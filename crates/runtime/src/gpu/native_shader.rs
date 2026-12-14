@@ -30,6 +30,24 @@ impl ShaderPreparation for NativeShaderPreparation {
 }
 
 impl NativeShaderPreparation {
+    /// Select a command-specific shader form before requesting the ordinary
+    /// form's images. Use only facts pinned to this command. A cache hit for
+    /// the resulting shader still requires a fresh proof for the new command.
+    pub(crate) fn prepare_for_command(
+        profile: &DeviceProfile,
+        program: &[rdna::Inst],
+        plan: &Plan,
+        spec: &Spec,
+        inputs: &impl native_lowering::CommandInputs,
+    ) -> Result<Option<Arc<PreparedShader>>, Refusal> {
+        let Some((program, plan, spec)) =
+            native_lowering::specialize_image_accesses(program, plan, spec, inputs)
+        else {
+            return Ok(None);
+        };
+        Self::prepare_decoded(profile, &program, Arc::new(plan), spec).map(Some)
+    }
+
     /// Prepare a known executable extent. The caller owns its header or
     /// registration version and checks that exact identity at lookup.
     pub(crate) fn prepare_words(
@@ -60,6 +78,38 @@ impl NativeShaderPreparation {
         plan: Arc<Plan>,
         spec: Spec,
     ) -> Result<Arc<PreparedShader>, Refusal> {
+        Self::prepare_variant(profile, program, plan, spec, &[]).map(|(shader, _)| shader)
+    }
+
+    /// I supplies the exact selected pairs. The returned layout describes
+    /// the immutable metadata buffer the resolver must fill and pin.
+    pub(crate) fn prepare_selected_feedback(
+        profile: &DeviceProfile,
+        program: &[rdna::Inst],
+        plan: Arc<Plan>,
+        spec: Spec,
+        pairs: &[(usize, usize)],
+    ) -> Result<(Arc<PreparedShader>, translate::lodfeed::SelectedLayout), Refusal> {
+        let (shader, layout) = Self::prepare_variant(profile, program, plan, spec, pairs)?;
+        Ok((
+            shader,
+            layout.ok_or_else(|| named(translate::lodfeed::name::TSHARP_GPU_RESOLVED))?,
+        ))
+    }
+
+    fn prepare_variant(
+        profile: &DeviceProfile,
+        program: &[rdna::Inst],
+        plan: Arc<Plan>,
+        spec: Spec,
+        selected_pairs: &[(usize, usize)],
+    ) -> Result<
+        (
+            Arc<PreparedShader>,
+            Option<translate::lodfeed::SelectedLayout>,
+        ),
+        Refusal,
+    > {
         let device = profile.identity().map_err(named)?;
         let route = profile.modes.lowering_profile(&profile.offer, spec.stage);
         let stage = spec.stage;
@@ -67,12 +117,14 @@ impl NativeShaderPreparation {
             spec,
             mut output,
             formats,
-        } = native_lowering::lower(program, &plan, spec, route).map_err(|mut refusal| {
-            if !refusal.detail.is_empty() {
-                refusal.detail = format!("{stage:?}: {}", refusal.detail);
-            }
-            refusal
-        })?;
+            selected_lod,
+        } = native_lowering::lower_with_feedback(program, &plan, spec, route, selected_pairs)
+            .map_err(|mut refusal| {
+                if !refusal.detail.is_empty() {
+                    refusal.detail = format!("{stage:?}: {}", refusal.detail);
+                }
+                refusal
+            })?;
         if output
             .bindings
             .iter()
@@ -130,7 +182,7 @@ impl NativeShaderPreparation {
         atomic_res.dedup();
         let lod_feed_at = spec.lod_stats.then(|| translate::lod_feed_offset(&plan));
         let agnostic = translate::class_agnostic_images(program, &plan).into();
-        Ok(Arc::new(PreparedShader {
+        let shader = Arc::new(PreparedShader {
             device,
             key: id.finish(),
             plan,
@@ -140,7 +192,8 @@ impl NativeShaderPreparation {
             lod_feed_at,
             agnostic,
             fmt: Arc::new(formats),
-        }))
+        });
+        Ok((shader, selected_lod))
     }
 }
 

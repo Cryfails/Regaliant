@@ -427,6 +427,20 @@ pub(crate) trait ResourceHistory {
         event: u64,
         cuts: &[Invalidation],
     ) -> Result<VersionId, &'static str>;
+    /// `host_write` where a completed GPU buffer version may give way to the host bytes only if `replaces` agrees to its write
+    /// (the GPU wrote the memory itself, in place, so the memory holds what it wrote). A pending GPU version, an image's version
+    /// and a host version that is not older never give way. A history that does not tell completed from pending refuses.
+    fn host_write_over(
+        &mut self,
+        region: Region,
+        backing: Backing,
+        event: u64,
+        cuts: &[Invalidation],
+        replaces: &dyn Fn(&RecordedWrite) -> bool,
+    ) -> Result<VersionId, &'static str> {
+        let _ = replaces;
+        self.host_write(region, backing, event, cuts)
+    }
     /// Insert a refusal. Only a resolved disjoint reach or a later proven
     /// ordered overwrite can release the affected pieces.
     fn block(&mut self, cause: Blocker) -> Result<(), &'static str>;
@@ -1127,6 +1141,35 @@ impl History {
         }
     }
 
+    /// Whether `piece` is ordered before a host write numbered `event`, so the host bytes may cut it. A host version is when it is
+    /// older. A GPU version of bytes (a buffer's or the game's metadata buffer's, never an image's: an image's contents live in the image) is when its batch is
+    /// complete, so no write of it is still to come, and `replaces` agrees that the memory holds what it wrote.
+    fn ordered_before_host(&self, piece: &ResourceVersion, event: u64, replaces: &dyn Fn(&RecordedWrite) -> bool) -> bool {
+        match &piece.producer {
+            Producer::Host { event: old } => *old < event,
+            Producer::Gpu { write, .. } => {
+                matches!(piece.region.resource, Resource::Buffer(_) | Resource::Metadata(_) | Resource::Host)
+                    && self.phase_of(write.declaration().op.batch) == Phase::Completed
+                    && replaces(write)
+            }
+        }
+    }
+
+    /// Whether `version` was written after the command of every unbounded blocker, in that command's own queue. The blocker's
+    /// command never ran, so its possible writes are as if they came first: a later writer of the same queue holds the bytes it
+    /// wrote. A host version, a writer of another queue or one that cannot be placed after the command does not.
+    fn after_unbounded_blockers(&self, version: &ResourceVersion) -> bool {
+        let Producer::Gpu { write, .. } = &version.producer else { return false };
+        let at = write.declaration().op.at;
+        self.unbounded.iter().all(|id| {
+            let blocked = match &self.blockers[id].cause {
+                Blocker::Skipped { at, .. } => *at,
+                Blocker::Possible(store) => store.at,
+            };
+            at.queue == blocked.queue && at.seq > blocked.seq && at.submit >= blocked.submit
+        })
+    }
+
     fn split_version(
         &self,
         piece: &ResourceVersion,
@@ -1700,8 +1743,34 @@ impl History {
         }
         let clip = self.clip(request)?;
         if let Some(id) = self.unbounded.first() {
-            return visit(request, Evidence::Blocked(&self.blockers[id].cause));
+            // An unbounded blocker may have written any byte. Only a version written after its command in the same queue holds
+            // its bytes; every other cell, and any request the walk cannot place, is blocked as it always was.
+            let cause = &self.blockers[id].cause;
+            let mut visited = false;
+            let mut gated = |region: Region, evidence: Evidence<'_>| {
+                visited = true;
+                match evidence {
+                    Evidence::Version(version) if self.after_unbounded_blockers(version) => visit(region, evidence),
+                    _ => visit(region, Evidence::Blocked(cause)),
+                }
+            };
+            return match self.walk(request, clip, runs, access, own_pending, &mut gated) {
+                Err(_) if !visited => visit(request, Evidence::Blocked(cause)),
+                done => done,
+            };
         }
+        self.walk(request, clip, runs, access, own_pending, visit)
+    }
+
+    fn walk(
+        &self,
+        request: Region,
+        clip: Clip,
+        runs: &[Backing],
+        access: Access,
+        own_pending: Option<u64>,
+        visit: &mut dyn FnMut(Region, Evidence<'_>) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
         self.runs(request, clip, runs, |region, clip, backing| {
             let Some(backing) = backing else {
                 return visit(region, Evidence::Missing("resource_missing_backing"));
@@ -2297,6 +2366,15 @@ impl ResourceHistory for History {
                         {
                             Ok(())
                         }
+                        // Bytes the CPU wrote are the old contents of a store of bytes, whatever binding names them
+                        // (`Resource::Host` is the memory itself, `adopt_host_bytes`). An image's old contents are its own.
+                        Evidence::Version(version)
+                            if !matches!(region.resource, Resource::Image { .. })
+                                && version.region.resource == Resource::Host
+                                && matches!(version.producer, Producer::Host { .. }) =>
+                        {
+                            Ok(())
+                        }
                         _ => Err("publication_previous_contents_unproven"),
                     },
                 )?;
@@ -2407,6 +2485,20 @@ impl ResourceHistory for History {
         event: u64,
         cuts: &[Invalidation],
     ) -> Result<VersionId, &'static str> {
+        // A kernel port write: its bytes are guest memory, and nothing here says a GPU version's own write went to that memory in
+        // place. So no GPU version gives way to it, as before H1. Only a caller that can vouch for the write (`host_write_over`,
+        // the read path's `in_place`) lets a completed one go.
+        self.host_write_over(region, backing, event, cuts, &|_| false)
+    }
+
+    fn host_write_over(
+        &mut self,
+        region: Region,
+        backing: Backing,
+        event: u64,
+        cuts: &[Invalidation],
+        replaces: &dyn Fn(&RecordedWrite) -> bool,
+    ) -> Result<VersionId, &'static str> {
         if region.resource != Resource::Host {
             return Err("resource_host_write_unproven");
         }
@@ -2441,7 +2533,7 @@ impl ResourceHistory for History {
                 if let Some(cut) =
                     project(piece.region, shape, piece.backing, region, clip, backing)
                 {
-                    if !matches!(piece.producer, Producer::Host { event: old } if old < event) {
+                    if !self.ordered_before_host(&piece, event, replaces) {
                         return Err("resource_unordered_writers");
                     }
                     self.split_version(&piece, shape, cut, &mut remaining);
@@ -2988,6 +3080,150 @@ mod n18u5_order_tests {
         // A copy of the rest: nothing is left.
         copy_of(&mut history, 3, GuestRange { base: lo + half, len: plane.len - half }).unwrap();
         assert!(!history.image_holds_current(handle, lo, hi));
+    }
+
+    fn host_over(buffer: Region) -> Region {
+        Region { resource: Resource::Host, ..buffer }
+    }
+
+    /// H1 step 2 of the plan: host bytes cut a GPU version of bytes only once its batch is complete (a pending write is still to come),
+    /// never an image's version (its contents live in the image), and only where the caller says the GPU wrote the memory in place.
+    /// A host version gives way only to a newer one, as before.
+    #[test]
+    fn h1_host_bytes_cut_a_completed_buffer_version_and_nothing_else() {
+        let (mut history, _, buffer) = fixture();
+        let host = host_over(buffer);
+        let reader = op(0, 9);
+        let first = publish(&mut history, op(0, 1), buffer, Use::Write).unwrap();
+        // The write is recorded, not complete: the host bytes cannot be ordered against it. Every caller's predicate is refused.
+        assert_eq!(history.host_write(host, backing(host.bytes), 5, &[]), Err("resource_unordered_writers"));
+        assert_eq!(history.host_write_over(host, backing(host.bytes), 5, &[], &|_| true), Err("resource_unordered_writers"));
+        assert_eq!(newest(&history, buffer, reader), [(first, false)]);
+        ResourceHistory::progress(&mut history, op(0, 1).batch, Phase::Submitted).unwrap();
+        assert_eq!(history.host_write_over(host, backing(host.bytes), 5, &[], &|_| true), Err("resource_unordered_writers"));
+        // Complete: the write is over. Unless the caller vouches that memory holds what it wrote, it stays.
+        ResourceHistory::progress(&mut history, op(0, 1).batch, Phase::Completed).unwrap();
+        assert_eq!(history.host_write_over(host, backing(host.bytes), 5, &[], &|_| false), Err("resource_unordered_writers"));
+        assert_eq!(newest(&history, buffer, reader), [(first, false)]);
+        // The plain host write (a kernel port write) vouches for nothing: a completed GPU version still stands against it, as it
+        // did before H1.
+        assert_eq!(history.host_write(host, backing(host.bytes), 5, &[]), Err("resource_unordered_writers"));
+        assert_eq!(newest(&history, buffer, reader), [(first, false)]);
+        let vouched = std::cell::Cell::new(0);
+        let said = history.host_write_over(host, backing(host.bytes), 5, &[], &|write| {
+            vouched.set(vouched.get() + 1);
+            write.declaration().op == op(0, 1)
+        }).unwrap();
+        assert_eq!(vouched.get(), 1);
+        assert_eq!(newest(&history, buffer, reader), [(said, false)]);
+        assert!(matches!(history.versions[&said].pieces[0].producer, Producer::Host { event: 5 }));
+        // The plain host write (a kernel port write) vouches for nothing: it gives way only to older host versions, so it takes
+        // the host version the read path made.
+        let again = history.host_write(host, backing(host.bytes), 6, &[]).unwrap();
+        assert_eq!(newest(&history, buffer, reader), [(again, false)]);
+        // A host version gives way to a newer one only.
+        assert_eq!(history.host_write(host, backing(host.bytes), 6, &[]), Ok(again));
+        assert_eq!(history.host_write(host, backing(host.bytes), 5, &[]), Err("resource_unordered_writers"));
+        assert!(history.host_write(host, backing(host.bytes), 7, &[]).is_ok());
+        // An image's version never gives way, completed or not: the bytes are not where its contents are.
+        let (mut with_image, image, _) = fixture();
+        publish(&mut with_image, op(0, 1), image, Use::Color).unwrap();
+        ResourceHistory::progress(&mut with_image, op(0, 1).batch, Phase::Completed).unwrap();
+        assert_eq!(with_image.host_write_over(host, backing(host.bytes), 5, &[], &|_| true), Err("resource_unordered_writers"));
+        // The game's metadata buffer is bytes like a buffer: a completed GPU version of it gives way the same way, only where the
+        // caller vouches for it. (A GPU write is never published over `Resource::Host`: `write_host_requires_publication`.)
+        for kind in 0..1 {
+            let (mut other, _, buffer) = fixture();
+            let Resource::Buffer(buf) = buffer.resource else { unreachable!() };
+            let wrote = Region { resource: Resource::Metadata(buf), ..buffer };
+            let first = publish(&mut other, op(0, 1), wrote, Use::Write).unwrap();
+            ResourceHistory::progress(&mut other, op(0, 1).batch, Phase::Submitted).unwrap();
+            assert_eq!(other.host_write_over(host_over(buffer), backing(buffer.bytes), 5, &[], &|_| true), Err("resource_unordered_writers"));
+            ResourceHistory::progress(&mut other, op(0, 1).batch, Phase::Completed).unwrap();
+            assert_eq!(other.host_write_over(host_over(buffer), backing(buffer.bytes), 5, &[], &|_| false), Err("resource_unordered_writers"));
+            assert_eq!(newest(&other, wrote, reader), [(first, false)]);
+            let taken = other.host_write_over(host_over(buffer), backing(buffer.bytes), 5, &[], &|_| true).unwrap();
+            assert_ne!(taken, first, "kind {kind}");
+            assert_eq!(newest(&other, wrote, reader), [(taken, false)], "kind {kind}");
+        }
+        // A GPU version of another queue, complete, is just as complete: the order of the host bytes is not a queue's.
+        let (mut other, _, buffer) = fixture();
+        publish(&mut other, op(1, 1), buffer, Use::Write).unwrap();
+        ResourceHistory::progress(&mut other, op(1, 1).batch, Phase::Completed).unwrap();
+        assert!(other.host_write_over(host_over(buffer), backing(buffer.bytes), 5, &[], &|_| true).is_ok());
+    }
+
+    /// H1 step 2: an unbounded blocker's command never ran, so a version written after it in its own queue holds the bytes it wrote.
+    /// A version written before it, on another queue, or by the host, and every byte no version holds, stay blocked.
+    #[test]
+    fn h1_a_later_write_of_the_blockers_queue_is_visible_over_an_unbounded_blocker() {
+        let (mut history, _, buffer) = fixture();
+        let apart = |offset: u64| {
+            let bytes = GuestRange { base: buffer.bytes.base + offset, len: 0x1000 };
+            let run = Backing { storage: Storage::Owned { bytes, offset: 0x100_0000 + offset, lifetime: 1 }, ..backing(bytes) };
+            (Region { bytes, resource: Resource::Buffer(BufRef { buffer: vk::Buffer::from_raw(8), offset, len: 0x1000 }), ..buffer }, run)
+        };
+        let published = |history: &mut History, writer: Operation, (region, run): (Region, Backing)| {
+            let declaration = WriteDeclaration { op: writer, output: 0, usage: Use::Write, reach: region, load: Coverage::None, overwrite: Coverage::Whole };
+            let mut writes = vec![RecordedWrite::fixture(declaration, run,
+                Store { region, overwrite: Coverage::Whole, content: Content::Plain, origin: None })];
+            history.publish(VerifiedWrites::check(&mut writes, |_| unreachable!()).unwrap(), &[], &mut Vec::new()).unwrap();
+        };
+        let (before, after, elsewhere, host) = (apart(0x2000), apart(0x4000), apart(0x6000), apart(0x8000));
+        let read = |history: &History, (region, run): (Region, Backing)| {
+            let access = Access::Gpu { op: op(0, 9), usage: Use::Read };
+            let mut found = Vec::new();
+            history.inspect_without(region, &[run], access, None, &mut |_, evidence| {
+                found.push(match evidence {
+                    Evidence::Version(version) => match &version.producer {
+                        Producer::Host { .. } => "host".to_string(),
+                        Producer::Gpu { write, .. } => format!("q{}#{}", write.declaration().op.at.queue, write.declaration().op.at.seq),
+                    },
+                    Evidence::Missing(why) => why.to_string(),
+                    Evidence::Blocked(_) => "blocked".to_string(),
+                });
+                Ok(())
+            }).unwrap();
+            found
+        };
+        published(&mut history, op(0, 2), before);
+        published(&mut history, op(1, 3), elsewhere);
+        history.host_write(Region { resource: Resource::Host, ..host.0 }, host.1, 4, &[]).unwrap();
+        // No blocker: every version reads as it always did, and bytes nothing wrote are missing.
+        assert_eq!(read(&history, before), ["q0#2"]);
+        assert_eq!(read(&history, elsewhere), ["q1#3"]);
+        assert_eq!(read(&history, host), ["host"]);
+        assert_eq!(read(&history, after), ["read_before_write"]);
+        // An unbounded blocker: queue 0, command 5 (it may have written any byte).
+        let refused = At { queue: 0, submit: 1, packet: 20, seq: 5 };
+        history.block(Blocker::Possible(UnresolvedDestination {
+            at: refused, output: 1, descriptor: None, reach: Destination::Unbounded, inputs: Arc::from([]), why: "unknown_writer",
+        })).unwrap();
+        assert_eq!(history.unbounded.len(), 1);
+        // Before it in its queue, on another queue, by the host, or by nobody: blocked, as before.
+        for region in [before, elsewhere, host, after] {
+            assert_eq!(read(&history, region), ["blocked"]);
+        }
+        // A later command of queue 0 wrote the bytes after it: its version is the contents. Same command or earlier: not.
+        published(&mut history, op(0, 7), after);
+        assert_eq!(read(&history, after), ["q0#7"]);
+        published(&mut history, op(0, 5), apart(0xa000));
+        assert_eq!(read(&history, apart(0xa000)), ["blocked"]);
+        // A request over visible and blocked bytes walks the visible cells and is refused at the first blocked one.
+        let whole_bytes = GuestRange { base: after.0.bytes.base, len: 0x4000 };
+        let whole = Region {
+            bytes: whole_bytes,
+            resource: Resource::Buffer(BufRef { buffer: vk::Buffer::from_raw(8), offset: 0x4000, len: 0x4000 }),
+            ..after.0
+        };
+        let run = Backing { storage: Storage::Owned { bytes: whole.bytes, offset: 0x100_0000 + 0x4000, lifetime: 1 }, ..backing(whole.bytes) };
+        let mut walk = Vec::new();
+        let walked = history.inspect_without(whole, &[run], Access::Gpu { op: op(0, 9), usage: Use::Read }, None, &mut |region, evidence| {
+            walk.push((region.bytes.base - whole.bytes.base, matches!(evidence, Evidence::Blocked(_))));
+            if matches!(evidence, Evidence::Blocked(_)) { Err("unrun_writer_read") } else { Ok(()) }
+        });
+        assert_eq!(walked, Err("unrun_writer_read"));
+        assert_eq!(walk, [(0, false), (0x1000, true)]);
     }
 
     /// Two versions over one cell (an origin link is the only way both stay current) pick the later writer; unordered ones give no answer.

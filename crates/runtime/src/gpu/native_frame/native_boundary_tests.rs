@@ -157,8 +157,8 @@ fn native_v_boundary_native_boot_keeps_reference_services_down() {
         let native = native_before_log_by(Some("1"), player_install);
         let reference = native_before_log_by(Some("0"), player_install);
         assert!(native && !reference);
-        assert!(!hosts_by(true, native));
-        assert!(hosts_by(true, reference));
+        assert!(!hosts_by(|| true, native));
+        assert!(hosts_by(|| true, reference));
         for service in Old::ALL {
             assert!(down_by(native, service));
             assert!(!down_by(reference, service));

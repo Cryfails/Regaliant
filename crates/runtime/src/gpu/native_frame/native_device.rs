@@ -92,7 +92,7 @@ impl NativeDevice for RuntimeDevice {
         if LEASE.swap(true, Ordering::AcqRel) {
             return Err("native_device_already_active");
         }
-        let profile = runtime_vk::init_native(needs, self.adapter.take())
+        let profile = runtime_vk::init_native_on(needs, self.adapter.take())
             .map_err(|error| {
                 crate::warn!("native Vulkan device: {error}");
                 match error.split(':').next().unwrap_or_default() {

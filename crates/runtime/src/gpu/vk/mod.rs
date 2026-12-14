@@ -574,7 +574,12 @@ pub(in crate::gpu) fn init_with_cp_queue<P: rdna::seal::EvaluationPolicy>(
     init_requested(queue, None, None)
 }
 
-pub(crate) fn init_native(needs: &DeviceNeeds, adapter: Option<SelectedAdapter>) -> Result<(), String> {
+#[cfg(test)]
+pub(crate) fn init_native(needs: &DeviceNeeds) -> Result<(), String> {
+    init_native_on(needs, None)
+}
+
+pub(crate) fn init_native_on(needs: &DeviceNeeds, adapter: Option<SelectedAdapter>) -> Result<(), String> {
     init_requested(&mut rdna::seal::Evaluation::off(), Some(needs), adapter)
 }
 

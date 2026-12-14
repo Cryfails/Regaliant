@@ -171,7 +171,7 @@ fn hostlife_sources_are_wired() {
     assert!(frame.contains("vk::select_adapter()"));
     assert!(frame.contains("Output::probe(&adapter.instance, adapter.physical)"));
     let host = src("src/gpu/native_frame/native_device.rs");
-    assert!(host.contains("runtime_vk::init_native(needs, self.adapter.take())"));
+    assert!(host.contains("runtime_vk::init_native_on(needs, self.adapter.take())"));
     let main = src("src/main.rs");
     assert!(main.contains("gpu::native_frame::install_game_services()"));
     assert!(main.contains("runtime_host::services::start_game(cfg.headless, &eboot)"));

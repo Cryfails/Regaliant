@@ -35,6 +35,7 @@ impl Recorder for ClearRecorder {
         assert_eq!((range.base_mip_level, range.level_count, range.base_array_layer, range.layer_count), (0, 1, 0, 1));
         self.0.push((image, unsafe { value.uint32 }));
     }
+    fn buffer_use(&mut self, _: BufRef, _: Use) { panic!("unexpected buffer use") }
     fn cp_write(&mut self, _: BufRef, _: &[u32]) -> Result<(), &'static str> { panic!("unexpected buffer upload") }
     fn cp_copy(&mut self, _: BufRef, _: BufRef) -> Result<(), &'static str> { panic!("unexpected buffer copy") }
     fn cp_fill(&mut self, _: BufRef, _: u32) -> Result<(), &'static str> { panic!("unexpected buffer fill") }

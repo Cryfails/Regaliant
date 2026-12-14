@@ -80,12 +80,6 @@ pub struct Ticket {
     pub(super) lease: Option<Arc<SlotLease>>,
 }
 
-impl Ticket {
-    pub(crate) fn validation_copy(&self) -> Option<validation::CopyId> {
-        self.lease.as_ref().and_then(|lease| lease.validation_copy())
-    }
-}
-
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct SlotLease {
     copy: Option<validation::CopyId>,

@@ -285,7 +285,7 @@ pub enum Effect {
     /// A FLIP packet's video-out ticket (`Host::flip_reserved`): the flip is shown and reported to the title when the batch holding this effect is
     /// done, that is when the GPU work of the queue before the flip is done.
     FlipReady { ticket: u64 },
-    PresentCopy { id: super::present_validation::CopyId, recording: u64 },
+    PresentCopy { id: super::present::validation::CopyId, recording: u64 },
 }
 
 impl Effect {
@@ -1005,7 +1005,7 @@ impl Spine {
         // Publish only after vkQueueSubmit2 has returned and released the physical queue's lock.
         self.submitted_a[slot].store(q.submitted, Ordering::SeqCst);
         for b in q.closed.drain(..items.len()) {
-            if super::present_validation::ENABLED {
+            if super::present::validation::ENABLED {
                 for effect in &b.effects {
                     if let Effect::PresentCopy { id, recording } = *effect {
                         id.progress(OrderBatch { timeline: Timeline::Queue(slot), value: b.value }, recording, Phase::Submitted);

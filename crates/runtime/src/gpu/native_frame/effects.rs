@@ -1936,9 +1936,6 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                 // video-out port gave it), whatever flips another thread (a CPU `sceVideoOutSubmitFlip`) queued before it and however many tries a
                 // full queue took. It is not read from the process-wide `FRAMES` count, which the vblank thread alone writes.
                 let ordinal = info.display_ordinal;
-                if let Some(copy) = ticket.as_ref().and_then(|ticket| ticket.validation_copy()) {
-                    copy.associate(ordinal, info.address, info.width, info.height);
-                }
                 let sink = match &self.sink {
                     Some(s) => s.clone(),
                     None => super::current_sink(),

@@ -1,0 +1,930 @@
+//! Native resource transfers. History decides which producer won, residency
+//! proves backing, and the recorder alone creates output receipts.
+
+use super::super::{ImageDiagnostics, NativeImages, format_table};
+use crate::gpu::native_frame::{
+    compute::GuestRange,
+    issue::seam::{Arena, BufRef, Io, Surface, Use},
+    resource::{
+        Access, AliasInvalidation, Backing, BindingProof, Blocker, ByteForm, ClearValue, Content,
+        ContentState, ConversionJob, ConversionUpload, ConversionView, Coverage, Dependency, Evidence,
+        Operation, Producer, RecordedWrite, Region, Resource, ResourceHistory, ResourceVersion, Storage,
+        Store, TransferPiece, TransferPlanner, ViewDecision, WriteDeclaration, checked_end,
+    },
+};
+use ash::vk;
+
+type History<'a> = dyn Fn(&mut dyn FnMut(&mut dyn ResourceHistory) -> Result<(), &'static str>) -> Result<(), &'static str>
+    + 'a;
+type Aliases<'a> = dyn Fn(&mut dyn FnMut(&dyn AliasInvalidation) -> Result<(), &'static str>) -> Result<(), &'static str>
+    + 'a;
+
+struct Planner<'a> {
+    history: &'a History<'a>,
+    aliases: &'a Aliases<'a>,
+    contents: &'a dyn ContentState,
+    upload: Option<&'a mut dyn ConversionUpload>,
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    pub(crate) fn transfer_planner<'a>(
+        history: &'a History<'a>,
+        aliases: &'a Aliases<'a>,
+        contents: &'a dyn ContentState,
+        upload: Option<&'a mut dyn ConversionUpload>,
+    ) -> impl TransferPlanner + 'a {
+        Planner {
+            history,
+            aliases,
+            contents,
+            upload,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Work {
+    Direct,
+    HostUpload(ConversionJob),
+    Buffer(BufRef, BufRef),
+    ColorClear(Surface, vk::ImageSubresourceRange, [u32; 4]),
+    Image(Surface, Surface, vk::ImageCopy),
+    Upload(BufRef, Surface, vk::BufferImageCopy),
+    Export(Surface, BufRef, vk::BufferImageCopy),
+}
+
+fn same_image_region(from: Region, to: Region) -> bool {
+    match (from.resource, to.resource) {
+        (
+            Resource::Image {
+                id: a,
+                surface: src,
+                span: s,
+            },
+            Resource::Image {
+                id: b,
+                surface: dst,
+                span: d,
+            },
+        ) => {
+            a == b
+                && src.image == dst.image
+                && src.aspect == dst.aspect
+                && (s.lo, s.hi, s.first, s.count) == (d.lo, d.hi, d.first, d.count)
+                && from.bytes.len == to.bytes.len
+                && from.rect == to.rect
+                && from.z == to.z
+                && from.samples == to.samples
+        }
+        _ => false,
+    }
+}
+
+fn overlaps(a: Region, a_backing: Backing, b: Region, b_backing: Backing) -> Result<bool, &'static str> {
+    if let (
+        Resource::Image {
+            surface: src,
+            span: s,
+            ..
+        },
+        Resource::Image {
+            surface: dst,
+            span: d,
+            ..
+        },
+    ) = (a.resource, b.resource)
+        && src.image == dst.image
+        && src.aspect == dst.aspect
+    {
+        let layer_end =
+            |span: crate::gpu::native_frame::issue::seam::Span| u64::from(span.first) + u64::from(span.count);
+        if s.hi < d.lo
+            || d.hi < s.lo
+            || layer_end(s) <= u64::from(d.first)
+            || layer_end(d) <= u64::from(s.first)
+        {
+            return Ok(false);
+        }
+        if let (Some(a), Some(b)) = (a.rect, b.rect)
+            && (a.2 <= b.0 || b.2 <= a.0 || a.3 <= b.1 || b.3 <= a.1)
+        {
+            return Ok(false);
+        }
+    }
+    a_backing.overlaps(b_backing)
+}
+
+struct Prepared {
+    piece: TransferPiece,
+    work: Work,
+    source_backing: Backing,
+    target_backing: Backing,
+    content: Content,
+}
+
+fn byte_buffer(region: Region, bytes: GuestRange) -> Result<BufRef, &'static str> {
+    let (Resource::Buffer(binding) | Resource::Metadata(binding)) = region.resource else {
+        return Err("image_guest_layout_unknown");
+    };
+    let offset = bytes
+        .base
+        .checked_sub(region.bytes.base)
+        .ok_or("resource_transfer_bounds")?;
+    if binding.buffer == vk::Buffer::null()
+        || checked_end(bytes)? > checked_end(region.bytes)?
+        || offset.checked_add(bytes.len).is_none_or(|end| end > binding.len)
+        || binding.offset.checked_add(binding.len).is_none()
+        || region.rect.is_some()
+        || region.z.is_some()
+        || region.samples.is_some()
+    {
+        return Err("resource_transfer_bounds");
+    }
+    Ok(BufRef {
+        buffer: binding.buffer,
+        offset: binding.offset + offset,
+        len: bytes.len,
+    })
+}
+
+/// The addresses can differ for a physical alias. Keep the receipt's own
+/// coordinates and only translate when both runs prove that relation.
+fn source_bytes(
+    source: &ResourceVersion,
+    to: GuestRange,
+    target: Backing,
+) -> Result<GuestRange, &'static str> {
+    let old = source.backing.clip(source.region.bytes)?;
+    let start = match (old.storage, target.storage) {
+        (Storage::Direct(a), Storage::Direct(b))
+            if old.allocation == target.allocation && a.backing.lifetime == b.backing.lifetime =>
+        {
+            let delta = b
+                .backing
+                .physical
+                .checked_sub(a.backing.physical)
+                .ok_or("resource_transfer_bounds")?;
+            a.guest.checked_add(delta).ok_or("resource_transfer_bounds")?
+        }
+        _ => to.base,
+    };
+    let bytes = GuestRange {
+        base: start,
+        len: to.len,
+    };
+    old.clip(bytes)?;
+    Ok(bytes)
+}
+
+struct Cell {
+    surface: Surface,
+    layers: vk::ImageSubresourceLayers,
+    offset: vk::Offset3D,
+    extent: vk::Extent3D,
+    whole: bool,
+    mip_offset: u64,
+    row: u32,
+    rows: u32,
+    element: u64,
+    stride: u64,
+    linear: bool,
+    mode: u32,
+    has_metadata: bool,
+}
+
+impl Cell {
+    fn image_copy(&self, other: &Self) -> Result<vk::ImageCopy, &'static str> {
+        // The registered cell layouts must describe the same texel placement.
+        // Compatibility of command formats alone cannot prove that mapping.
+        if self.element != other.element
+            || self.surface.aspect != other.surface.aspect
+            || self.surface.aspect != vk::ImageAspectFlags::COLOR
+            || self.extent != other.extent
+            || (self.mode, self.row, self.rows, self.stride, self.mip_offset)
+                != (other.mode, other.row, other.rows, other.stride, other.mip_offset)
+            || (!self.linear
+                && (self.layers.base_array_layer != other.layers.base_array_layer
+                    || self.layers.mip_level != other.layers.mip_level
+                    || self.offset != other.offset))
+        {
+            return Err("resource_new_lifetime_required");
+        }
+        Ok(vk::ImageCopy {
+            src_subresource: self.layers,
+            src_offset: self.offset,
+            dst_subresource: other.layers,
+            dst_offset: other.offset,
+            extent: self.extent,
+        })
+    }
+
+    fn linear_copy(&self, buffer: BufRef) -> Result<vk::BufferImageCopy, &'static str> {
+        // No raw tiled interpretation. Export would also have to provide the
+        // padding bytes if it promised more than these actual texels.
+        if !self.linear
+            || !self.whole
+            || self.has_metadata
+            || self.surface.aspect != vk::ImageAspectFlags::COLOR
+            || self.row != self.extent.width
+            || self.rows != self.extent.height
+            || buffer.offset % self.element.max(4) != 0
+        {
+            return Err("image_guest_layout_unknown");
+        }
+        Ok(vk::BufferImageCopy {
+            buffer_offset: buffer.offset,
+            image_subresource: self.layers,
+            image_extent: self.extent,
+            ..Default::default()
+        })
+    }
+
+    fn clear_range(&self) -> vk::ImageSubresourceRange {
+        vk::ImageSubresourceRange {
+            aspect_mask: self.layers.aspect_mask,
+            base_mip_level: self.layers.mip_level,
+            level_count: 1,
+            base_array_layer: self.layers.base_array_layer,
+            layer_count: 1,
+        }
+    }
+}
+
+impl Planner<'_> {
+    fn cell(history: &dyn ResourceHistory, region: Region) -> Result<Cell, &'static str> {
+        let Resource::Image { id, surface, span } = region.resource else {
+            return Err("image_guest_layout_unknown");
+        };
+        let layout = history.layout(id, surface.aspect)?;
+        let translated = &layout.layout;
+        let mip = translated
+            .mips
+            .get(span.lo as usize)
+            .ok_or("image_guest_layout_unknown")?;
+        let block = format_table::color(layout.format)
+            .ok_or("image_guest_layout_unknown")?
+            .block;
+        let element = 1u64
+            .checked_shl(translated.elem_log2)
+            .ok_or("image_guest_layout_unknown")?;
+        if span.lo != span.hi
+            || span.count != 1
+            || span.first >= layout.layers
+            || layout.samples != 1
+            || layout.extent.depth != 1
+            || translated.thick.is_some()
+            || translated.repack
+            || mip.tail.is_some()
+            || mip.texel_w != mip.width
+            || mip.texel_h != mip.height
+            || block.width != 1
+            || block.height != 1
+            || u64::from(block.bytes) != element
+            || layout.format != surface.format
+            || layout.aspect != surface.aspect
+            || region.z.is_some()
+            || region.samples.is_some()
+        {
+            return Err("image_guest_layout_unknown");
+        }
+        let start = u64::from(span.first)
+            .checked_mul(layout.stride)
+            .and_then(|layer| layout.plane.base.checked_add(layer))
+            .and_then(|layer| layer.checked_add(mip.offset))
+            .ok_or("resource_transfer_bounds")?;
+        let len = u64::from(mip.pitch)
+            .checked_mul(u64::from(mip.padded_height))
+            .and_then(|texels| texels.checked_mul(element))
+            .ok_or("resource_transfer_bounds")?;
+        if region.bytes != (GuestRange { base: start, len })
+            || checked_end(region.bytes)? > checked_end(layout.plane)?
+        {
+            return Err("image_guest_layout_unknown");
+        }
+        let (left, top, right, bottom) = region.rect.unwrap_or((0, 0, mip.width, mip.height));
+        if left >= right || top >= bottom || right > mip.width || bottom > mip.height {
+            return Err("resource_transfer_bounds");
+        }
+        let offset = vk::Offset3D {
+            x: i32::try_from(left).map_err(|_| "resource_transfer_bounds")?,
+            y: i32::try_from(top).map_err(|_| "resource_transfer_bounds")?,
+            z: 0,
+        };
+        Ok(Cell {
+            surface,
+            layers: vk::ImageSubresourceLayers {
+                aspect_mask: surface.aspect,
+                mip_level: span.lo,
+                base_array_layer: span.first,
+                layer_count: 1,
+            },
+            offset,
+            extent: vk::Extent3D {
+                width: right - left,
+                height: bottom - top,
+                depth: 1,
+            },
+            whole: (left, top, right, bottom) == (0, 0, mip.width, mip.height),
+            mip_offset: mip.offset,
+            row: mip.pitch,
+            rows: mip.padded_height,
+            element,
+            stride: layout.stride,
+            linear: translated.linear,
+            mode: translated.sw,
+            has_metadata: !layout.metadata.is_empty(),
+        })
+    }
+
+    fn work(
+        history: &dyn ResourceHistory,
+        source: &ResourceVersion,
+        from: Region,
+        to: Region,
+        destination: Region,
+        source_backing: Backing,
+        target_backing: Backing,
+    ) -> Result<(Work, Content), &'static str> {
+        let from_image = matches!(from.resource, Resource::Image { .. });
+        let to_image = matches!(to.resource, Resource::Image { .. });
+        if from_image && to_image && same_image_region(from, to) {
+            return Ok((Work::Direct, source.content));
+        }
+        let byte_content = matches!(
+            source.content,
+            Content::Plain | Content::Clear(ClearValue::Fill(_))
+        );
+        if matches!(to.resource, Resource::Metadata(_))
+            && (!matches!(from.resource, Resource::Metadata(_)) || !byte_content)
+        {
+            return Err("image_guest_bytes_compressed");
+        }
+        if to_image && matches!(from.resource, Resource::Metadata(_)) {
+            return Err("image_guest_bytes_compressed");
+        }
+        if matches!(from.resource, Resource::Host) && to_image {
+            let dst = Self::cell(history, to)?;
+            if !dst.linear || !dst.whole || dst.has_metadata {
+                return Err("image_guest_layout_unknown");
+            }
+            let source = ResourceVersion {
+                region: from,
+                backing: source_backing,
+                ..source.clone()
+            };
+            let view = ConversionView {
+                format: dst.surface.format,
+                aspect: dst.surface.aspect,
+                form: ByteForm::PlainLinear,
+            };
+            let job = ConversionJob::plan(&source, view, view, to)?;
+            return Ok((Work::HostUpload(job), Content::Native));
+        }
+        match (from_image, to_image) {
+            (false, false) if byte_content => {
+                let src = byte_buffer(source.region, from.bytes)?;
+                let dst = byte_buffer(destination, to.bytes)?;
+                if src == dst {
+                    return Ok((Work::Direct, Content::Plain));
+                }
+                if source_backing.overlaps(target_backing)?
+                    || (src.buffer == dst.buffer
+                        && src.offset < dst.offset + dst.len
+                        && dst.offset < src.offset + src.len)
+                {
+                    return Err("resource_transfer_overlap");
+                }
+                Ok((Work::Buffer(src, dst), Content::Plain))
+            }
+            (false, true) if byte_content => {
+                let dst = Self::cell(history, to)?;
+                if let Content::Clear(ClearValue::Fill(word)) = source.content
+                    && dst.whole
+                    && dst.surface.format == vk::Format::R32_UINT
+                    && from.bytes.base % 4 == 0
+                {
+                    let words = [word, 0, 0, 0];
+                    return Ok((
+                        Work::ColorClear(dst.surface, dst.clear_range(), words),
+                        Content::Clear(ClearValue::Color {
+                            format: dst.surface.format,
+                            words,
+                        }),
+                    ));
+                }
+                let src = byte_buffer(source.region, from.bytes)?;
+                Ok((
+                    Work::Upload(src, dst.surface, dst.linear_copy(src)?),
+                    Content::Native,
+                ))
+            }
+            (true, false) => {
+                let src = Self::cell(history, from)?;
+                let dst = byte_buffer(destination, to.bytes)?;
+                Ok((
+                    Work::Export(src.surface, dst, src.linear_copy(dst)?),
+                    Content::Plain,
+                ))
+            }
+            (true, true) => {
+                let src = Self::cell(history, from)?;
+                let dst = Self::cell(history, to)?;
+                if src.surface.image == dst.surface.image {
+                    return Err("resource_transfer_overlap");
+                }
+                Ok((
+                    Work::Image(src.surface, dst.surface, src.image_copy(&dst)?),
+                    Content::Native,
+                ))
+            }
+            _ => Err("image_guest_layout_unknown"),
+        }
+    }
+
+    fn visit(
+        &self,
+        arena: &dyn Arena,
+        request: Region,
+        access: Access,
+        visit: &mut dyn FnMut(Prepared) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        checked_end(request.bytes)?;
+        // These callbacks acquire the store independently. Never nest them,
+        // call queue order, or hand work to a recorder while the lock is held.
+        let mut resident = Vec::new();
+        (self.aliases)(&mut |aliases| {
+            aliases.resident(arena, request, &mut |reach, backing| {
+                resident.push((reach, backing));
+                Ok(())
+            })
+        })?;
+        let mut versions = Vec::new();
+        (self.history)(&mut |history| {
+            if let Resource::Image { id, surface, .. } = request.resource
+                && history.identity(surface)? != id
+            {
+                return Err("resource_transfer_stale");
+            }
+            for (reach, target) in &resident {
+                history.inspect(*reach, &[*target], access, &mut |to, evidence| {
+                    let version = match evidence {
+                        Evidence::Version(version) => version,
+                        Evidence::Blocked(Blocker::Skipped { why, .. }) => return Err(*why),
+                        Evidence::Missing(why) => return Err(why),
+                        Evidence::Blocked(Blocker::Possible(possible)) => return Err(possible.why),
+                    };
+                    versions.push((to, target.clip(to.bytes)?, (*version).clone()));
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+        if versions.is_empty() {
+            return Err("resource_missing_backing");
+        }
+        for (to, target, version) in versions {
+            visit(self.prepare(arena, request, to, target, &version, access)?)?;
+        }
+        Ok(())
+    }
+
+    fn prepare(
+        &self,
+        arena: &dyn Arena,
+        request: Region,
+        to: Region,
+        target_backing: Backing,
+        version: &ResourceVersion,
+        access: Access,
+    ) -> Result<Prepared, &'static str> {
+        match version.content {
+            Content::Unknown(why) => return Err(why),
+            Content::Pending { .. } => return Err("resource_transfer_pending"),
+            _ => (),
+        }
+        let bytes = source_bytes(version, to.bytes, target_backing)?;
+        let mut from = Region {
+            bytes,
+            ..version.region
+        };
+        if from.resource == to.resource {
+            from = Region { bytes, ..to };
+        } else if let (Resource::Image { .. }, Resource::Image { .. }, Some(rect)) =
+            (from.resource, to.resource, to.rect)
+            && from
+                .rect
+                .is_none_or(|r| r.0 <= rect.0 && r.1 <= rect.1 && rect.2 <= r.2 && rect.3 <= r.3)
+        {
+            from.rect = Some(rect);
+        }
+        if matches!(from.resource, Resource::Metadata(_))
+            && self.contents.metadata(bytes, access)? != version.id
+        {
+            return Err("image_guest_bytes_compressed");
+        }
+        if let Producer::Gpu { ref write, .. } = version.producer {
+            let order = arena.queue_order()?;
+            if order
+                .dependency(write.declaration().op, access)
+                .map_err(|stop| stop.0)?
+                != Dependency::Ready
+            {
+                return Err("resource_transfer_dependency_pending");
+            }
+        }
+        let mut source_backing = None;
+        (self.aliases)(&mut |aliases| {
+            aliases.resident(arena, from, &mut |clip, backing| {
+                if clip != from || source_backing.is_some() {
+                    return Err("resource_missing_backing");
+                }
+                source_backing = Some(backing.clip(from.bytes)?);
+                Ok(())
+            })
+        })?;
+        let source_backing = source_backing.ok_or("resource_missing_backing")?;
+        let mut output = None;
+        (self.history)(&mut |history| {
+            let pinned = history.revalidate(version.id, from, source_backing, access)?;
+            output = Some(Self::work(
+                history,
+                pinned,
+                from,
+                to,
+                request,
+                source_backing,
+                target_backing,
+            )?);
+            Ok(())
+        })?;
+        let (work, content) = output.ok_or("resource_history_unavailable")?;
+        let decision = match work {
+            Work::Direct => ViewDecision::Compatible,
+            Work::HostUpload(_) => ViewDecision::Convert,
+            _ => ViewDecision::NativeCopy,
+        };
+        // Buffer binding offsets in the returned clip denote that clip's start.
+        let to = match to.resource {
+            Resource::Buffer(_) => Region {
+                resource: Resource::Buffer(byte_buffer(request, to.bytes)?),
+                ..to
+            },
+            Resource::Metadata(_) => Region {
+                resource: Resource::Metadata(byte_buffer(request, to.bytes)?),
+                ..to
+            },
+            _ => to,
+        };
+        Ok(Prepared {
+            piece: TransferPiece {
+                source: version.id,
+                from,
+                to,
+                decision,
+            },
+            work,
+            content,
+            source_backing,
+            target_backing,
+        })
+    }
+}
+
+impl TransferPlanner for Planner<'_> {
+    fn plan(
+        &self,
+        arena: &dyn Arena,
+        request: Region,
+        access: Access,
+        out: &mut Vec<TransferPiece>,
+    ) -> Result<(), &'static str> {
+        let start = out.len();
+        let result = self.visit(arena, request, access, &mut |prepared| {
+            out.push(prepared.piece);
+            Ok(())
+        });
+        if result.is_err() {
+            out.truncate(start);
+        }
+        result
+    }
+
+    fn record(
+        &mut self,
+        io: &mut Io<'_>,
+        op: Operation,
+        pieces: &[TransferPiece],
+        out: &mut Vec<RecordedWrite>,
+    ) -> Result<(), &'static str> {
+        let access = Access::Gpu {
+            op,
+            usage: Use::TransferSrc,
+        };
+        let mut work = Vec::new();
+        let mut direct = Vec::new();
+        for piece in pieces {
+            let mut found = false;
+            self.visit(io.arena, piece.to, access, &mut |current| {
+                if found
+                    || current.piece.source != piece.source
+                    || current.piece.from != piece.from
+                    || current.piece.to != piece.to
+                    || current.piece.decision != piece.decision
+                {
+                    return Err("resource_transfer_stale");
+                }
+                found = true;
+                if matches!(current.work, Work::Direct) {
+                    direct.push(current);
+                } else {
+                    work.push(current);
+                }
+                Ok(())
+            })?;
+        }
+        // A transaction cannot clobber its own source or depend on the order in
+        // which overlapping output pieces happen to be visited.
+        for (index, piece) in work.iter().enumerate() {
+            for input in &direct {
+                if overlaps(
+                    piece.piece.to,
+                    piece.target_backing,
+                    input.piece.from,
+                    input.source_backing,
+                )? {
+                    return Err("resource_transfer_overlap");
+                }
+            }
+            for other in &work[..index] {
+                if overlaps(
+                    piece.piece.to,
+                    piece.target_backing,
+                    other.piece.to,
+                    other.target_backing,
+                )? || overlaps(
+                    piece.piece.to,
+                    piece.target_backing,
+                    other.piece.from,
+                    other.source_backing,
+                )? || overlaps(
+                    other.piece.to,
+                    other.target_backing,
+                    piece.piece.from,
+                    piece.source_backing,
+                )? {
+                    return Err("resource_transfer_overlap");
+                }
+            }
+        }
+        (self.history)(&mut |history| {
+            for piece in pieces {
+                history.retain(piece.source, op.batch)?;
+            }
+            Ok(())
+        })?;
+        if work.is_empty() {
+            return Ok(());
+        }
+        if work.iter().any(|item| matches!(item.work, Work::HostUpload(_))) {
+            // D owns the upload claim. Its shared contract does not reserve
+            // output numbers alongside a separate native-copy transaction.
+            let [
+                Prepared {
+                    work: Work::HostUpload(job),
+                    ..
+                },
+            ] = work.as_slice()
+            else {
+                return Err("resource_mixed_upload_claims_unavailable");
+            };
+            let upload = self
+                .upload
+                .as_mut()
+                .ok_or("resource_conversion_upload_unavailable")?;
+            let start = out.len();
+            let result = upload.upload(io, op, job, out).and_then(|()| {
+                if out.len() > start {
+                    Ok(())
+                } else {
+                    Err("resource_transfer_not_recorded")
+                }
+            });
+            if result.is_err() {
+                out.truncate(start);
+            }
+            return result;
+        }
+        // The caller forms `op` after closing its rendering scope. A utility
+        // boundary here would change the recorder generation after planning.
+        let cb = io.rec.cmd();
+        if cb == vk::CommandBuffer::null() || io.rec.recording() != op.recording {
+            return Err("resource_transfer_recording_changed");
+        }
+        let mut declarations = Vec::with_capacity(work.len());
+        let claims = io.rec.write_claims()?;
+        if claims.operation(op.at, op.ordinal)? != op {
+            return Err("resource_transfer_recording_changed");
+        }
+        let admitted = (|| {
+            for (index, item) in work.iter().enumerate() {
+                let declaration = WriteDeclaration {
+                    op,
+                    output: u32::try_from(index).map_err(|_| "resource_transfer_count")?,
+                    usage: Use::TransferDst,
+                    reach: item.piece.to,
+                    load: Coverage::None,
+                    overwrite: Coverage::Whole,
+                };
+                declaration.validate()?;
+                let claim = claims.declare(declaration, &BindingProof::Prepared(op))?;
+                declarations.push(claim);
+                claims.reserve(claim, cb, &[item.target_backing])?;
+            }
+            Ok(())
+        })();
+        if let Err(why) = admitted {
+            for claim in declarations {
+                claims.cancel(claim)?;
+            }
+            return Err(why);
+        }
+        let start = out.len();
+        let mut issued = 0;
+        let result = (|| {
+            for (item, &claim) in work.iter().zip(&declarations) {
+                item.work.issue(io, cb)?;
+                let before = out.len();
+                io.rec.write_claims()?.recorded(
+                    claim,
+                    cb,
+                    &[Store {
+                        region: item.piece.to,
+                        overwrite: Coverage::Whole,
+                        content: item.content,
+                        origin: Some(item.piece.source),
+                    }],
+                    out,
+                )?;
+                issued += 1;
+                if out.len() != before + 1 || out[before].claim() != claim {
+                    return Err("resource_transfer_not_recorded");
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            out.truncate(start);
+            let claims = io.rec.write_claims()?;
+            for &claim in &declarations[issued..] {
+                let _ = claims.cancel(claim);
+            }
+        }
+        result
+    }
+}
+
+impl Work {
+    fn issue(self, io: &mut Io<'_>, cb: vk::CommandBuffer) -> Result<(), &'static str> {
+        let rec = &mut *io.rec;
+        let image_use =
+            |rec: &mut dyn crate::gpu::native_frame::issue::seam::Recorder, image: Surface, usage| {
+                rec.image_use(image.image, image.image_aspect, usage);
+            };
+        match self {
+            Work::Direct => return Ok(()),
+            Work::HostUpload(_) => return Err("resource_conversion_upload_unavailable"),
+            Work::Buffer(src, dst) => {
+                rec.buffer_use(src, Use::TransferSrc);
+                rec.buffer_use(dst, Use::TransferDst);
+            }
+            Work::ColorClear(dst, ..) => image_use(rec, dst, Use::TransferDst),
+            Work::Image(src, dst, _) => {
+                image_use(rec, src, Use::TransferSrc);
+                image_use(rec, dst, Use::TransferDst);
+            }
+            Work::Upload(src, dst, _) => {
+                rec.buffer_use(src, Use::TransferSrc);
+                image_use(rec, dst, Use::TransferDst);
+            }
+            Work::Export(src, dst, _) => {
+                image_use(rec, src, Use::TransferSrc);
+                rec.buffer_use(dst, Use::TransferDst);
+            }
+        }
+        if let Some(why) = rec.failed() {
+            return Err(why);
+        }
+        if rec.cmd() != cb {
+            return Err("resource_transfer_recording_changed");
+        }
+        const DST: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        const SRC: vk::ImageLayout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        unsafe {
+            match self {
+                Work::Direct | Work::HostUpload(_) => unreachable!(),
+                Work::ColorClear(dst, range, words) => {
+                    rec.clear_color_image(cb, dst.image, range, vk::ClearColorValue { uint32: words })
+                }
+                Work::Buffer(src, dst) => crate::gpu::vk::ctx().device.cmd_copy_buffer(
+                    cb,
+                    src.buffer,
+                    dst.buffer,
+                    &[vk::BufferCopy {
+                        src_offset: src.offset,
+                        dst_offset: dst.offset,
+                        size: src.len,
+                    }],
+                ),
+                Work::Image(src, dst, copy) => {
+                    crate::gpu::vk::ctx()
+                        .device
+                        .cmd_copy_image(cb, src.image, SRC, dst.image, DST, &[copy])
+                }
+                Work::Upload(src, dst, copy) => crate::gpu::vk::ctx().device.cmd_copy_buffer_to_image(
+                    cb,
+                    src.buffer,
+                    dst.image,
+                    DST,
+                    &[copy],
+                ),
+                Work::Export(src, dst, copy) => crate::gpu::vk::ctx().device.cmd_copy_image_to_buffer(
+                    cb,
+                    src.image,
+                    SRC,
+                    dst.buffer,
+                    &[copy],
+                ),
+            }
+        }
+        rec.failed().map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(test)]
+impl NativeImages<super::super::ImageCensusOnly> {
+    pub(crate) fn package_c_check_capture_shapes() {
+        use ash::vk::Handle as _;
+
+        let cell = |format, element, extent: vk::Extent3D, mode| Cell {
+            surface: Surface {
+                base: 0x10_0000,
+                image: vk::Image::from_raw(element),
+                view: vk::ImageView::from_raw(element),
+                format,
+                extent,
+                aspect: vk::ImageAspectFlags::COLOR,
+                image_aspect: vk::ImageAspectFlags::COLOR,
+            },
+            layers: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                layer_count: 1,
+                ..Default::default()
+            },
+            offset: vk::Offset3D::default(),
+            extent,
+            whole: true,
+            mip_offset: 0,
+            row: extent.width,
+            rows: extent.height,
+            element,
+            stride: u64::from(extent.width) * u64::from(extent.height) * element,
+            linear: false,
+            mode,
+            has_metadata: false,
+        };
+        let extent = vk::Extent3D {
+            width: 1280,
+            height: 720,
+            depth: 1,
+        };
+        let writer = cell(vk::Format::R16G16B16A16_SFLOAT, 8, extent, 27);
+        let reader = cell(
+            vk::Format::R32_UINT,
+            4,
+            vk::Extent3D {
+                width: 27,
+                height: 15,
+                depth: 1,
+            },
+            9,
+        );
+        assert_eq!(
+            writer.image_copy(&reader).unwrap_err(),
+            "resource_new_lifetime_required"
+        );
+        let buffer = BufRef {
+            buffer: vk::Buffer::from_raw(1),
+            len: 64 << 10,
+            offset: 0,
+        };
+        assert_eq!(
+            writer.linear_copy(buffer).unwrap_err(),
+            "image_guest_layout_unknown"
+        );
+
+        let independent = cell(vk::Format::R16G16B16A16_SFLOAT, 8, extent, 27);
+        let copy = writer.image_copy(&independent).unwrap();
+        assert_eq!(copy.extent, extent);
+        assert_eq!(copy.dst_subresource.layer_count, 1);
+    }
+}

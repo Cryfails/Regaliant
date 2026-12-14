@@ -581,6 +581,7 @@ pub(super) struct Cell {
 pub(super) struct Plan {
     alias_only_sync: bool,
     ordered_alias: Option<Box<super::alias::OrderedAliasTransfer>>,
+    fill_image: Option<vk::Image>,
     pub(super) sync: Vec<GuestRange>,
     pub(super) cells: Vec<Cell>,
 }
@@ -1739,6 +1740,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // Only an alias-only refill may narrow the ordinary write-back's writer list.
         let alias_only_sync = !rec.alias.is_empty() && rec.alias_plain(&want);
         let mut plan = Plan { alias_only_sync, ..Plan::default() };
+        if composing.is_none() && self.retirement.live_retire && !D::SAVED_REPLAY
+            && e.format == vk::Format::R32_UINT && e.aspect == vk::ImageAspectFlags::COLOR
+            && e.samples == 1 && !e.compressed() && !e.volume && !e.incomplete && !e.stale
+            && e.image != vk::Image::null() && e.sparse.is_none() && e.dense.is_none()
+            && layout.elem_log2 == 2 && !layout.repack && !want.is_empty()
+        {
+            for &(level, layer) in &want {
+                let Some(window) = take_reach(&mut Evaluation::<SealOff>::off(), e, level, layer,
+                    lo + u64::from(layer) * slice, slice) else { break };
+                let cell = Cell { level, layer, window, route: Route::Device };
+                if self.refill_native_word(arena, e, &cell).is_none() { break; }
+                plan.cells.push(cell);
+            }
+            if plan.cells.len() == want.len() {
+                plan.fill_image = Some(e.image);
+                want.clear();
+            } else {
+                plan.cells.clear();
+            }
+        }
         let refill = guestsync::RefillSync { target: base, alias_only: alias_only_sync };
         let mut sync_layers: BTreeSet<u32> = BTreeSet::new();
         for (level, layer) in want {
@@ -1856,6 +1877,35 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// of the others, one layout use of the image and one buffer-to-image copy per source buffer. Nothing is recorded before every cell's
     /// source is known to be readable, so a refusal leaves no half-served image.
     pub(super) fn refill_run(&mut self, io: &mut Io<'_>, base: u64, mut plan: Plan) -> Result<(), &'static str> {
+        if let Some(image) = plan.fill_image {
+            let entry = self.active.surfaces.get(&base).filter(|e| e.image == image)
+                .ok_or(name::IMAGE_TWO_HOMES)?;
+            let mut clears: Vec<(vk::ImageSubresourceRange, u32)> = Vec::new();
+            for cell in &plan.cells {
+                let word = self.refill_native_word(io.arena, entry, cell).ok_or(name::IMAGE_TWO_HOMES)?;
+                if let Some((previous, value)) = clears.last_mut()
+                    && *value == word && previous.base_mip_level == cell.level
+                    && previous.base_array_layer + previous.layer_count == cell.layer
+                {
+                    previous.layer_count += 1;
+                } else {
+                    clears.push((vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: cell.level, level_count: 1,
+                        base_array_layer: cell.layer, layer_count: 1,
+                    }, word));
+                }
+            }
+            io.rec.image_use(image, entry.aspect, Use::TransferDst);
+            let cmd = io.rec.cmd();
+            if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
+                return Err(why);
+            }
+            for (range, word) in clears {
+                io.rec.clear_color_image(cmd, image, range, vk::ClearColorValue { uint32: [word, 0, 0, 0] });
+            }
+            if let Some(why) = io.rec.failed() { return Err(why); }
+            return self.refill_served(io, base, plan, 0);
+        }
         if let Some(work) = plan.ordered_alias.take() {
             let bytes = self.record_ordered_alias_refill(io, *work)?;
             return self.refill_served(io, base, plan, bytes);
@@ -1929,6 +1979,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         let bytes = self.refill_record(io, base, image, aspect, copy_aspect, conv, device, staging, cpu_regions)?;
         self.refill_served(io, base, plan, bytes)
+    }
+
+    fn refill_native_word(&self, arena: &dyn Arena, entry: &Entry, cell: &Cell) -> Option<u32> {
+        let (base, _) = entry.range?;
+        let layout = entry.layout.as_ref().ok()?;
+        if entry.format != vk::Format::R32_UINT || entry.aspect != vk::ImageAspectFlags::COLOR
+            || entry.samples != 1 || entry.compressed() || entry.volume || entry.incomplete || entry.stale
+            || entry.sparse.is_some() || entry.dense.is_some() || layout.elem_log2 != 2 || layout.repack
+        {
+            return None;
+        }
+        let start = base.checked_add(u64::from(cell.layer).checked_mul(layout.slice_size)?)?;
+        let (lo, hi) = entry.cell_span(cell.level, cell.layer)?;
+        if (lo, hi) != (start.checked_add(cell.window.0)?, start.checked_add(cell.window.1)?) {
+            return None;
+        }
+        let mip = layout.mips.get(cell.level as usize)?;
+        if mip.tail.is_some() || mip.texel_w != mip.width || mip.texel_h != mip.height {
+            return None;
+        }
+        self.refill_clear_word(arena, GuestRange { base: lo, len: hi.checked_sub(lo)? })
     }
 
     /// The recording half of a refill, shared by the cell refill (`refill_run`) and the stencil plane's (`heldstencil.rs`): the device detile

@@ -86,6 +86,30 @@ impl FloatFacts {
         self.snz | self.preserve << 3 | self.flush << 6 | self.rte << 9 | self.rtz << 12 | i(self.denorm_independence) << 15 | i(self.rounding_independence) << 17 | self.shader << 19
     }
 
+    pub(in crate::gpu) fn from_key(key: u32) -> Result<Self, &'static str> {
+        fn independence(value: u32) -> Result<Independence, &'static str> {
+            match value {
+                0 => Ok(Independence::Only32),
+                1 => Ok(Independence::All),
+                2 => Ok(Independence::None),
+                _ => Err("native_shader_float_profile_invalid"),
+            }
+        }
+        if key >> 24 != 0 {
+            return Err("native_shader_float_profile_invalid");
+        }
+        Ok(Self {
+            snz: key & 7,
+            preserve: key >> 3 & 7,
+            flush: key >> 6 & 7,
+            rte: key >> 9 & 7,
+            rtz: key >> 12 & 7,
+            denorm_independence: independence(key >> 15 & 3)?,
+            rounding_independence: independence(key >> 17 & 3)?,
+            shader: key >> 19 & 31,
+        })
+    }
+
     /// Nothing offered (before a device is made, a unit test without one).
     pub(in crate::gpu) const NONE: FloatFacts =
         FloatFacts { snz: 0, preserve: 0, flush: 0, rte: 0, rtz: 0, denorm_independence: Independence::None, rounding_independence: Independence::None, shader: 0 };
@@ -170,6 +194,35 @@ pub(in crate::gpu) fn capability_unoffered(spirv: &[u32], d: &FloatFacts) -> Opt
         i += 2;
     }
     None
+}
+
+/// Finalize the exact module for one enabled profile. The prepared route
+/// has no visual precision overrides. Device-selected denormals therefore
+/// cannot be used for a module that requests a specific behavior.
+pub(in crate::gpu) fn finalize_prepared(
+    words: Vec<u32>,
+    modes: &super::offer_modes::Modes,
+) -> Result<Vec<u32>, &'static str> {
+    if let Some(name) = super::offer_modes::reconvergence_refusal_with(Some(modes), &words) {
+        return Err(name);
+    }
+    let facts = FloatFacts::from_key(modes.float_controls)?;
+    if let Some(name) = capability_unoffered(&words, &facts) {
+        return Err(name);
+    }
+    let reconvergence = modes.needs_reconvergence_declared(&words);
+    let mut words = if reconvergence {
+        declare_max_reconvergence(&words).ok_or("native_shader_reconvergence_declaration_failed")?
+    } else {
+        words
+    };
+    if let Some((mode, uses_f16)) = rdna::translate::floatmode::read_marker(&words) {
+        let plan = float_plan(mode, uses_f16, &facts)?;
+        let denorm = plan.denorm32.ok_or(rdna::translate::floatmode::refusal::DENORM_UNOFFERED)?;
+        words = declare_float_modes(&words, &[(denorm as u32, 32)], 2)
+            .ok_or("native_shader_float_declaration_failed")?;
+    }
+    Ok(words)
 }
 
 /// The once-per-module device check at load: the reconvergence refusal (`float_check`), the capabilities a module declares against the shader types

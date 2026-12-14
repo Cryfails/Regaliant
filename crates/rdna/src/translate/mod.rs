@@ -82,6 +82,8 @@ pub mod meshgs;
 pub mod lodfeed;
 pub mod emission_seal;
 pub mod sgframe;
+#[path = "native_lowering/workgroup.rs"]
+mod native_workgroup;
 pub use sgframe::{translate_for_stage, translate_in_frame, SgFrame};
 pub mod pops;
 /// The merged wave info (s3) the NGG vertex stage starts with (`mem::stage_inputs`): the native cover proof reads the program's EXEC set-up from it.
@@ -3338,6 +3340,10 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     pub cs_two_bodies: bool,
     /// The values the tail entry needs, kept for [`partial_tail::bodies`] (set by [`partial_tail::entry`] in the two-body form).
     pub cs_tail_entry: Option<(Word, Word, u32, Option<u32>)>,
+    /// Entry work-item participation, independent of guest EXEC changes.
+    work_item: Option<Word>,
+    prepared: bool,
+    subgroup_aggregation: bool,
     /// [`FORMAT_RT`] buffers: [`rt_format_entry`]'s table (a private array
     /// of 128 entries, made when the spec has such a buffer), and the
     /// instruction's V# word 3 while a typed access is translated.
@@ -3621,8 +3627,11 @@ impl<'a, H: EmissionHook> T<'a, H> {
         self.set_vreg_raw(idx, nv)
     }
     pub fn active(&mut self) -> R<Word> {
-        if self.lane_guard || self.known_active.contains(&self.cur_pc) {
+        if self.lane_guard {
             return Ok(self.bool_c(true));
+        }
+        if self.known_active.contains(&self.cur_pc) {
+            return Ok(self.work_item.unwrap_or_else(|| self.bool_c(true)));
         }
         let here = self.b.selected_function().zip(self.b.selected_block());
         if let (Some((at, v)), Some(h)) = (self.active_cache, here) {
@@ -3632,7 +3641,10 @@ impl<'a, H: EmissionHook> T<'a, H> {
         }
         let lo = self.sreg(crate::OP_EXEC_LO as u32)?;
         let hi = if self.own_bit.is_some() { self.sreg(crate::OP_EXEC_HI as u32)? } else { self.u(0) };
-        let v = self.mask_bit(lo, hi)?;
+        let mut v = self.mask_bit(lo, hi)?;
+        if let Some(exists) = self.work_item {
+            v = e(self.b.logical_and(self.t.bool_, None, v, exists))?;
+        }
         // Not with relative addressing: a v/s_movreld could write EXEC
         // through the array.
         if self.sregs.is_empty() {
@@ -4241,6 +4253,15 @@ impl<'a, H: EmissionHook> T<'a, H> {
         e(self.b.load(self.t.u32, None, var, None, []))
     }
 
+    /// Source numbering for a row or quad exchange.
+    fn exchange_lane(&mut self) -> R<Word> {
+        if self.frame == SgFrame::Workgroup {
+            self.lane_id.ok_or_else(|| "workgroup_lane_phase_unproven".into())
+        } else {
+            self.subgroup_lane()
+        }
+    }
+
     /// Whether the module so far uses any subgroup operation or the subgroup built-ins (capability GroupNonUniform and
     /// its group operation families).
     fn uses_subgroup_ops(&self) -> bool {
@@ -4280,11 +4301,14 @@ impl<'a, H: EmissionHook> T<'a, H> {
     /// from them are undefined), like hardware lanes outside EXEC under
     /// whole-wave mode.
     pub fn lane_fetch(&mut self, v: Word, src: Word) -> R<(Word, Word)> {
+        if self.frame == SgFrame::Workgroup {
+            return self.workgroup_lane_fetch(v, src, false);
+        }
         self.b.capability(Capability::GroupNonUniformShuffle);
         self.b.capability(Capability::GroupNonUniformBallot);
         let sg = self.u(spirv::Scope::Subgroup as u32);
-        let t = self.bool_c(true);
-        let ballot = e(self.b.group_non_uniform_ballot(self.t.v4u, None, sg, t))?;
+        let exists = self.work_item.unwrap_or_else(|| self.bool_c(true));
+        let ballot = e(self.b.group_non_uniform_ballot(self.t.v4u, None, sg, exists))?;
         let live = e(self.b.group_non_uniform_ballot_bit_extract(self.t.bool_, None, sg, ballot, src))?;
         let x = e(self.b.group_non_uniform_shuffle(self.t.u32, None, sg, v, src))?;
         let z = self.u(0);
@@ -4294,6 +4318,9 @@ impl<'a, H: EmissionHook> T<'a, H> {
 
     /// Lane fetch that also requires the source lane's EXEC bit.
     pub fn lane_fetch_active(&mut self, v: Word, src: Word) -> R<(Word, Word)> {
+        if self.frame == SgFrame::Workgroup {
+            return self.workgroup_lane_fetch(v, src, true);
+        }
         let u = self.t.u32;
         let (x, live) = self.lane_fetch(v, src)?;
         let act = self.active()?;
@@ -4320,6 +4347,9 @@ impl<'a, H: EmissionHook> T<'a, H> {
     /// Cost: where the group is not a whole number of waves and the lane is not an inline constant, one and, one add, one compare and
     /// one select per read; none otherwise.
     pub fn wave_read(&mut self, ins: &Inst, v: Word, lane: Word) -> R<Word> {
+        if self.frame == SgFrame::Workgroup {
+            return self.workgroup_lane_read(ins, v, lane);
+        }
         let r = self.wave_read_lane(ins, v, lane)?;
         let threads: u32 = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
         let wave: u32 = if self.spec.wave64 { 64 } else { 32 };
@@ -4393,6 +4423,10 @@ impl<'a, H: EmissionHook> T<'a, H> {
     /// combines the two 32-lane halves through workgroup memory; elsewhere a
     /// wave64 read stays within the 32-lane subgroup (reported).
     pub fn wave_read_first(&mut self, ins: &Inst, v: Word) -> R<Word> {
+        if self.frame == SgFrame::Workgroup {
+            self.first_lane.push((ins.pc, FirstLane::Exchange));
+            return self.workgroup_first_lane_read(ins, v);
+        }
         // A group of one thread (`Spec::lane_identity`): its wave has the one lane, lane 0, which is this invocation whatever
         // its EXEC bit is ("Lane# = 0 if exec is zero", guide 12.8), so the value is its own. No subgroup operation: Vulkan does not
         // say which SubgroupLocalInvocationId a lone invocation has.
@@ -4606,28 +4640,45 @@ impl<'a, H: EmissionHook> T<'a, H> {
         let pos = e(self.b.bitwise_and(u, None, li, k31))?;
         let bit = e(self.b.shift_left_logical(u, None, one, pos))?;
         let z = self.u(0);
-        let mine = e(self.b.select(u, None, c, bit, z))?;
+        let mut parts = None;
+        if self.subgroup_aggregation {
+            parts = Some(e(self.b.select(u, None, c, bit, z))?);
+        }
         let k32 = self.u(32);
         let lower = e(self.b.u_less_than(self.t.bool_, None, li, k32))?;
-        let lo_part = e(self.b.select(u, None, lower, mine, z))?;
-        let hi_part = e(self.b.select(u, None, lower, z, mine))?;
-        self.b.capability(Capability::GroupNonUniform);
-        self.b.capability(Capability::GroupNonUniformArithmetic);
-        let sg = self.u(spirv::Scope::Subgroup as u32);
-        let lo_sum = e(self.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, lo_part, None))?;
-        let hi_sum = e(self.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, hi_part, None))?;
-        let elected = e(self.b.group_non_uniform_elect(self.t.bool_, None, sg))?;
-        let p_wg = self.b.type_pointer(None, StorageClass::Workgroup, u);
-        self.guarded(elected, &mut |tr| {
-            let scope = tr.u(spirv::Scope::Workgroup as u32);
-            let sem = tr.u(0);
-            let p = e(tr.b.access_chain(p_wg, None, vote, [base]))?;
-            e(tr.b.atomic_or(u, None, p, scope, sem, lo_sum))?;
-            let base1 = e(tr.b.i_add(u, None, base, one))?;
-            let p = e(tr.b.access_chain(p_wg, None, vote, [base1]))?;
-            e(tr.b.atomic_or(u, None, p, scope, sem, hi_sum))?;
-            Ok(())
-        })?;
+        let p_wg = if let Some(mine) = parts {
+            let lo_part = e(self.b.select(u, None, lower, mine, z))?;
+            let hi_part = e(self.b.select(u, None, lower, z, mine))?;
+            self.b.capability(Capability::GroupNonUniform);
+            self.b.capability(Capability::GroupNonUniformArithmetic);
+            let sg = self.u(spirv::Scope::Subgroup as u32);
+            let lo_sum = e(self.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, lo_part, None))?;
+            let hi_sum = e(self.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, hi_part, None))?;
+            let elected = e(self.b.group_non_uniform_elect(self.t.bool_, None, sg))?;
+            let p_wg = self.b.type_pointer(None, StorageClass::Workgroup, u);
+            self.guarded(elected, &mut |tr| {
+                let scope = tr.u(spirv::Scope::Workgroup as u32);
+                let sem = tr.u(0);
+                let p = e(tr.b.access_chain(p_wg, None, vote, [base]))?;
+                e(tr.b.atomic_or(u, None, p, scope, sem, lo_sum))?;
+                let base1 = e(tr.b.i_add(u, None, base, one))?;
+                let p = e(tr.b.access_chain(p_wg, None, vote, [base1]))?;
+                e(tr.b.atomic_or(u, None, p, scope, sem, hi_sum))?;
+                Ok(())
+            })?;
+            p_wg
+        } else {
+            let p_wg = self.b.type_pointer(None, StorageClass::Workgroup, u);
+            self.guarded(c, &mut |tr| {
+                let scope = tr.u(spirv::Scope::Workgroup as u32);
+                let upper = e(tr.b.i_add(u, None, base, one))?;
+                let word = e(tr.b.select(u, None, lower, base, upper))?;
+                let p = e(tr.b.access_chain(p_wg, None, vote, [word]))?;
+                e(tr.b.atomic_or(u, None, p, scope, z, bit))?;
+                Ok(())
+            })?;
+            p_wg
+        };
         self.workgroup_barrier()?;
         let p = e(self.b.access_chain(p_wg, None, vote, [base]))?;
         let lo = e(self.b.load(u, None, p, None, []))?;
@@ -5347,6 +5398,12 @@ fn emission_ring_writes(plan: &Plan, spec: &Spec) -> bool {
 }
 
 fn emit_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
+    if tr.prepared && (tr.cs_partial_on && !tr.cs_early_exit || tr.pad_threads != 0) {
+        let lo = tr.sreg(crate::OP_EXEC_LO as u32)?;
+        let hi = tr.sreg(crate::OP_EXEC_HI as u32)?;
+        tr.work_item = Some(tr.mask_bit(lo, hi)?);
+        tr.active_cache = None;
+    }
     pops_begin(tr)?;
     let starts = block_starts(code);
     if starts.len() == 1 {
@@ -5406,8 +5463,15 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
 /// `translate` for a stage whose subgroups the device gives `frame` (`sgframe`), `subgroup_lanes` of them (0: not told).
 pub(crate) fn translate_with<const REPLAY: bool>(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool) -> R<Output> {
     emission_seal::translation_result(&mut Evaluation::off(), || {
-        translate_inner::<false, false, REPLAY, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, None, None, &[], NoEmissionVisits, &mut Observer(|_| {}))
+        translate_inner::<false, false, REPLAY, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, None, None, None, &[], NoEmissionVisits, &mut Observer(|_| {}))
     })
+}
+
+pub(crate) fn translate_prepared(
+    code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, pops_memory_model: bool, subgroup_aggregation: bool,
+) -> R<Output> {
+    translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model,
+        Some(PreparedOptions { subgroup_aggregation }), None, None, None, &[], NoEmissionVisits, &mut Observer(|_| {}))
 }
 
 /// Replay-only module. Uses the stored stage's translator, descriptor layout
@@ -5447,7 +5511,7 @@ pub fn translate_table_probe_draw(
     let (bits, seal) = mem::table_probe_seal();
     let mut sites = Vec::new();
     let output = translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes,
-        true, pops_memory_model, None, Some((bits, &mut sites, draw_index, varying_components)), None, &[], NoEmissionVisits, &mut Observer(|_| {}))?;
+        true, pops_memory_model, None, None, Some((bits, &mut sites, draw_index, varying_components)), None, &[], NoEmissionVisits, &mut Observer(|_| {}))?;
     Ok((output, seal, sites))
 }
 
@@ -5546,7 +5610,7 @@ pub fn translate_private_table_probe(code: &[Inst], plan: &Plan, spec: &Spec, su
     }
     let image_pc = mimg.ok_or_else(refuse)?;
     let frame = if subgroup_lanes == 0 { SgFrame::Exact32 } else { SgFrame::for_size(subgroup_lanes) };
-    translate_inner::<true, false, true, _>(code, plan, spec, frame, subgroup_lanes, true, false, Some((table_pc, image_pc)), None, None, &[], NoEmissionVisits, &mut Observer(|_| {}))
+    translate_inner::<true, false, true, _>(code, plan, spec, frame, subgroup_lanes, true, false, None, Some((table_pc, image_pc)), None, None, &[], NoEmissionVisits, &mut Observer(|_| {}))
 }
 
 /// Translates the same guest program to a private pipeline that binds its own
@@ -5566,7 +5630,7 @@ pub fn translate_private_probe_with_texels(code: &[Inst], plan: &Plan, spec: &Sp
     {
         return Err("private_probe_configuration_unproved".into());
     }
-    translate_inner::<false, true, true, _>(code, plan, spec, frame, subgroup_lanes, true, false, None, None, Some(probe), texel_classes, NoEmissionVisits, &mut Observer(|_| {}))
+    translate_inner::<false, true, true, _>(code, plan, spec, frame, subgroup_lanes, true, false, None, None, None, Some(probe), texel_classes, NoEmissionVisits, &mut Observer(|_| {}))
 }
 
 struct EmissionModes {
@@ -5580,6 +5644,11 @@ struct EmissionModes {
 
 #[inline(always)]
 fn emission_modes<const REPLAY: bool, H: EmissionHook>(code: &[Inst], spec: &Spec, emission: &mut H) -> EmissionModes {
+    emission_modes_for::<REPLAY, H>(code, spec, emission, false)
+}
+
+#[inline(always)]
+fn emission_modes_for<const REPLAY: bool, H: EmissionHook>(code: &[Inst], spec: &Spec, emission: &mut H, prepared: bool) -> EmissionModes {
     // Wave-aggregated appends per subgroup: structured translations only
     // (each subgroup runs the appends' blocks together).
     let structured = uses_structured_body(code, spec);
@@ -5597,20 +5666,20 @@ fn emission_modes<const REPLAY: bool, H: EmissionHook>(code: &[Inst], spec: &Spe
             }
         }
     };
-    let (lockstep, one_wave) = lockstep_mode::<REPLAY>(spec, code, &sg.ballots, emission);
+    let (lockstep, one_wave) = lockstep_mode::<REPLAY>(spec, code, &sg.ballots, emission, prepared);
     // Wave-mask mode for a single wave that reads a lane mask as a value
     // (a ballot it stores or counts); one that reads none runs on votes, as
     // several waves do: each vote one workgroup barrier at a lane-dependent
     // branch, `masked_skip` sparing most, against a ballot at every compare
     // whose mask reaches EXEC or a branch (single-wave passes 2.2x faster at
     // most, the same shots: FINDINGS.md 2026-11-03 early morning).
-    let wave_masks = lockstep && one_wave && (REPLAY || wave_masks_wanted(spec.code_base, emission)) && crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots);
+    let wave_masks = lockstep && one_wave && (prepared || REPLAY || wave_masks_wanted(spec.code_base, emission)) && crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots);
     // (In wave-mask mode the appends are exact.)
     let sg_why = if wave_masks && !sg.leaders.is_empty() { Some("other masks read as values") } else { sg_why };
     let sg = if wave_masks { Appends::default() } else { sg };
     // Subgroup waves for the programs the runtime lists (`DS_SGWAVE`: others
     // too, by address), where the translation allows.
-    let sg_waves_asked = spec.sg_waves || (!REPLAY && sg_waves_wanted(spec.code_base, emission));
+    let sg_waves_asked = spec.sg_waves || (!prepared && !REPLAY && sg_waves_wanted(spec.code_base, emission));
     let sg_waves_why = if !sg_waves_asked {
         None
     } else if !wave_masks {
@@ -5623,7 +5692,7 @@ fn emission_modes<const REPLAY: bool, H: EmissionHook>(code: &[Inst], spec: &Spe
 }
 
 fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool, emission: H) -> R<Output> {
-    translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, None, None, &[], emission, &mut Observer(|_| {}))
+    translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, None, None, None, &[], emission, &mut Observer(|_| {}))
 }
 
 /// Replay-only entry for a versioned, already identified wave reduction candidate.
@@ -5689,17 +5758,22 @@ pub(crate) fn translate_with_checks<const REPLAY: bool, H: EmissionHook>(
     observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
 ) -> R<Output> {
     translate_inner::<false, false, REPLAY, _>(code, plan, spec, frame, subgroup_lanes, strict_pops,
-        pops_memory_model, None, None, None, &[], emission, observer)
+        pops_memory_model, None, None, None, None, &[], emission, observer)
+}
+
+struct PreparedOptions {
+    subgroup_aggregation: bool,
 }
 
 fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
-    strict_pops: bool, pops_memory_model: bool, table_probe: Option<(u32, u32)>, table_probe_bits: Option<(mem::TableProbeBits, &mut Vec<TableLookupSite>, TableProbeDrawIndex, u32)>,
+    strict_pops: bool, pops_memory_model: bool, preparation: Option<PreparedOptions>, table_probe: Option<(u32, u32)>, table_probe_bits: Option<(mem::TableProbeBits, &mut Vec<TableLookupSite>, TableProbeDrawIndex, u32)>,
     private_probe: Option<PrivateProbe>,
     texel_classes: &[Option<NumClass>],
     mut emission: H,
     observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
 ) -> R<Output> {
+    let prepared = preparation.is_some();
     if !emission.evaluate("site.28840bfa027b.1", 0,
         |evaluation| emission_seal::program_extent(evaluation, code)) {
         return Err("empty program".into());
@@ -5829,7 +5903,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         sb_u32: b.type_pointer(None, StorageClass::StorageBuffer, u32t),
     };
     let sampler_ty = b.type_sampler();
-    let EmissionModes { sg, sg_why, lockstep, wave_masks, sg_waves, sg_waves_why } = emission_modes::<REPLAY, _>(code, spec, &mut emission);
+    let EmissionModes { sg, sg_why, lockstep, wave_masks, sg_waves, sg_waves_why } = emission_modes_for::<REPLAY, _>(code, spec, &mut emission, prepared);
     // A wrapped interpolant channel (`PsWords::cyl_wrap`) is interpolated from the per-vertex values, which the device offers with
     // VK_KHR_fragment_shader_barycentric (`Spec::barycentric`) or through the geometry stage (`Spec::bary_gs`): a spec that asks for one with
     // neither is refused by name here, and one whose geometry-stage locations do not fit is refused below.
@@ -6055,6 +6129,9 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         cs_early_exit: false,
         cs_two_bodies: false,
         cs_tail_entry: None,
+        work_item: None,
+        prepared,
+        subgroup_aggregation: preparation.is_none_or(|options| options.subgroup_aggregation),
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
         warnings: Vec::new(),
@@ -7337,7 +7414,7 @@ fn sg_waves_refusal(stage: Stage, wave64: bool, code: &[Inst], structured: bool)
 
 /// Lockstep mode, and whether the workgroup is a single wave (see the
 /// module documentation).
-fn lockstep_mode<const REPLAY: bool>(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>, emission: &mut impl EmissionHook) -> (bool, bool) {
+fn lockstep_mode<const REPLAY: bool>(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>, emission: &mut impl EmissionHook, prepared: bool) -> (bool, bool) {
     let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
     let uses_lds = code.iter().any(|i| i.enc == Enc::Ds && !i.ds_gds() && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32")));
     let one_wave = threads <= if spec.wave64 { 64 } else { 32 };
@@ -7350,7 +7427,7 @@ fn lockstep_mode<const REPLAY: bool>(spec: &Spec, code: &[Inst], sg_ballots: &cr
     let mask_values = spec.stage.is_group()
         && one_wave
         && !uses_lds
-        && (REPLAY || std::env::var("DS_MASK_VALUES").ok().as_deref() != Some("0"))
+        && (prepared || REPLAY || std::env::var("DS_MASK_VALUES").ok().as_deref() != Some("0"))
         && crate::wavemask::reads_mask_values_except(code, spec.wave64, sg_ballots);
     // A single wave whose cross-lane operations sit in code its invocations
     // may not all run (since 2026-11-02, when the mask analysis stopped
@@ -7359,10 +7436,10 @@ fn lockstep_mode<const REPLAY: bool>(spec: &Spec, code: &[Inst], sg_ballots: &cr
     let lockstep = spec.stage.is_group()
         && (uses_lds || mask_values || divergent_lanes)
         && (one_wave || !wave_scalars)
-        && (REPLAY || std::env::var("DS_LOCKSTEP").ok().as_deref() != Some("0"))
+        && (prepared || REPLAY || std::env::var("DS_LOCKSTEP").ok().as_deref() != Some("0"))
         && !spec.per_lane
         && !spec.lockstep_off
-        && (REPLAY || !lockstep_off(spec.code_base, emission));
+        && (prepared || REPLAY || !lockstep_off(spec.code_base, emission));
     (lockstep, one_wave)
 }
 
@@ -7743,7 +7820,7 @@ fn emit_block_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
             // every lane-dependent branch voted on, as before 2026-10-30.)
             // (Wave-mask mode with `DS_EXEC_PARTIAL=1` too: EXEC may then be
             // partial there.)
-            let decide = masked_skip_on() && tr.lockstep && if tr.wave_masks { crate::wavemask::exec_partial() } else { tr.uniformity.divergent_branches.contains(&ins.pc) };
+            let decide = (tr.prepared || masked_skip_on()) && tr.lockstep && if tr.wave_masks { crate::wavemask::exec_partial() } else { tr.uniformity.divergent_branches.contains(&ins.pc) };
             let skip = decide.then(|| masked_skip(code, k)).flatten();
             let cond = match skip {
                 Some(taken) => {

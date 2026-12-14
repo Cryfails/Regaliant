@@ -366,11 +366,7 @@ impl Translated {
     }
 }
 
-pub(crate) fn hash_words(w: &[u32]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    w.hash(&mut h);
-    h.finish()
-}
+pub(crate) use super::native_frame::native_shader::hash_words;
 
 /// Program words at `addr`: the Agc shader object's code size when known,
 /// else up to the first s_endpgm (at most 256 KiB).

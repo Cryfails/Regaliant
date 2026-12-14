@@ -219,6 +219,25 @@ impl Modes {
         rdna::translate::translate_for_stage(code, plan, spec, self.frame(flags), self.stage_lanes(flags), self.pops_memory_model)
     }
 
+    pub(in crate::gpu) fn lowering_profile(&self, offer: &Offer, stage: rdna::translate::Stage) -> rdna::native_lowering::Profile {
+        let stage = stage_flags(stage);
+        let report = &offer.report;
+        let limits = &report.limits;
+        let subgroup_stages = limits.subgroup_supported_stages;
+        let ops = limits.subgroup_supported_operations;
+        let subgroup = subgroup_stages.contains(stage) && ops.contains(vk::SubgroupFeatureFlags::BASIC);
+        rdna::native_lowering::Profile {
+            subgroup_lanes: if subgroup { self.stage_lanes(stage) } else { 0 },
+            full_compute_subgroups: subgroup && stage == vk::ShaderStageFlags::COMPUTE
+                && self.compute_lanes != 0 && report.features.compute_full_subgroups,
+            subgroup_ballot: subgroup && ops.contains(vk::SubgroupFeatureFlags::BALLOT),
+            subgroup_shuffle: subgroup && ops.contains(vk::SubgroupFeatureFlags::SHUFFLE),
+            subgroup_aggregation: subgroup && self.max_reconv
+                && ops.contains(vk::SubgroupFeatureFlags::BALLOT | vk::SubgroupFeatureFlags::ARITHMETIC),
+            pops_memory_model: self.pops_memory_model,
+        }
+    }
+
     pub(crate) fn translate_replay_observed(
         &self, code: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec,
         visit: impl FnMut(rdna::translate::what_if::Visit),
@@ -469,7 +488,7 @@ pub fn reconvergence_refusal(spirv: &[u32]) -> Option<&'static str> {
     reconvergence_refusal_with(known().then(current), spirv)
 }
 
-fn reconvergence_refusal_with(m: Option<&Modes>, spirv: &[u32]) -> Option<&'static str> {
+pub(in crate::gpu) fn reconvergence_refusal_with(m: Option<&Modes>, spirv: &[u32]) -> Option<&'static str> {
     let m = m?;
     (!m.max_reconv && rdna::translate::after_divergence(spirv)).then_some(REFUSAL_RECONVERGENCE)
 }

@@ -1270,7 +1270,7 @@ fn dpp16<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, d: u32) -> R<(Word, Wor
     let bc = bits(d, 19, 1) != 0;
     let row_mask = bits(d, 28, 4);
     let bank_mask = bits(d, 24, 4);
-    let lane = tr.subgroup_lane()?;
+    let lane = tr.exchange_lane()?;
     let k15 = tr.u(15);
     let l = e(tr.b.bitwise_and(u, None, lane, k15))?;
     let nk15 = tr.u(!15);
@@ -1360,7 +1360,7 @@ fn dpp16<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, d: u32) -> R<(Word, Wor
 fn dpp8<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, d: u32, fi: bool) -> R<(Word, Word)> {
     tr.exchange_site(ins, "DPP8");
     let u = tr.t.u32;
-    let lane = tr.subgroup_lane()?;
+    let lane = tr.exchange_lane()?;
     let k7 = tr.u(7);
     let l = e(tr.b.bitwise_and(u, None, lane, k7))?;
     let base = e(tr.b.i_sub(u, None, lane, l))?;
@@ -2072,7 +2072,7 @@ pub fn vector<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             let x = tr.vreg((v.src[0].saturating_sub(256)) as u32)?;
             let s1 = tr.operand(ins, v.src[1])?;
             let s2 = tr.operand(ins, v.src[2])?;
-            let lane = tr.subgroup_lane()?;
+            let lane = tr.exchange_lane()?;
             let k15 = tr.u(15);
             let l = e(tr.b.bitwise_and(u, None, lane, k15))?;
             let k8 = tr.u(8);

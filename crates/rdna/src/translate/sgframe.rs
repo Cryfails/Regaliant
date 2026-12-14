@@ -54,6 +54,8 @@ pub enum SgFrame {
     Exact32,
     /// The stage's subgroups have this many lanes (64 or 128): the guest wave is a window of 32 or 64 aligned lanes.
     Wide(u32),
+    /// Indexed compute reads use logical lanes in workgroup memory.
+    Workgroup,
     /// The size cannot hold a guest wave: the first guest cross-lane form is a warning that names this.
     Refused(&'static str),
 }
@@ -91,7 +93,7 @@ impl SgFrame {
     }
 
     #[inline]
-    pub(super) fn refusal(self) -> Option<&'static str> {
+    pub(crate) fn refusal(self) -> Option<&'static str> {
         match self {
             Self::Refused(name) => Some(name),
             _ => None,

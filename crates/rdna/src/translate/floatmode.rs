@@ -517,7 +517,7 @@ fn always_flushes(name: &str) -> bool {
 /// The refusals the program's mode and code give before any instruction is translated.
 pub(crate) fn check_program<H: EmissionHook>(tr: &mut T<'_, H>, code: &[crate::Inst]) {
     let Some(fm) = tr.spec.float_mode else { return };
-    if let Some(name) = tr.emission.evaluate("site.536a3704d5af.1", 0,
+    if !tr.prepared && let Some(name) = tr.emission.evaluate("site.536a3704d5af.1", 0,
         |evaluation| program_mode_refusal(evaluation, fm)) {
         tr.warn(format!("{name}: FLOAT_MODE {:#x}", fm.mode));
     }
@@ -558,8 +558,19 @@ pub(super) fn flush_in_preserve(fm: FloatMode, code: &[crate::Inst]) -> Option<&
 /// where the module uses it, `SignedZeroInfNanPreserve` for every width the module uses, and the request marker. The f32 denormal mode is
 /// not declared here: a device may offer neither, so it is a device-facing step (`spirv_code`), which reads the marker.
 pub(crate) fn declare<H: EmissionHook>(tr: &mut T<'_, H>, func: Word) {
-    let Some(fm) = tr.spec.float_mode else { return };
-    if fm.refusal().is_some() {
+    if tr.prepared && tr.spec.stage == Stage::Compute && integer_compute_body(tr.b.module_ref()) {
+        return;
+    }
+    let Some(fm) = tr.spec.float_mode else {
+        if tr.prepared {
+            tr.warn(refusal::HEADER_MISSING.to_string());
+        }
+        return;
+    };
+    if let Some(name) = fm.refusal() {
+        if tr.prepared {
+            tr.warn(format!("{name}: FLOAT_MODE {:#x}", fm.mode));
+        }
         return;
     }
     let used16 = tr.fm.f16.is_some();
@@ -586,6 +597,53 @@ pub(crate) fn declare<H: EmissionHook>(tr: &mut T<'_, H>, func: Word) {
     let clamps = tr.fm.clamp_out_denorm.len();
     let clamp_tail = if clamps > 0 { format!(":{}={clamps}", refusal::CLAMP_WITH_OUT_DENORM) } else { String::new() };
     tr.b.module_processed(format!("{MARKER}{:x}{}{clamp_tail}", fm.word(), if used16 { ":f16" } else { "" }));
+}
+
+/// No operation in this compute body has floating-point semantics.
+/// Transporting bits through a register, load or bitcast cannot depend on
+/// the device's arithmetic environment. Unknown operations keep the mode.
+fn integer_compute_body(module: &rspirv::dr::Module) -> bool {
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{GlslStd450Op, Op};
+    let glsl = module.ext_inst_imports.iter().find_map(|inst| match inst.operands.as_slice() {
+        [Operand::LiteralString(name)] if name == "GLSL.std.450" => inst.result_id,
+        _ => None,
+    });
+    module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions).all(|inst| {
+        if inst.class.opcode == Op::ExtInst {
+            return matches!(inst.operands.as_slice(),
+                [Operand::IdRef(set), Operand::LiteralExtInstInteger(op), ..]
+                if Some(*set) == glsl && [
+                    GlslStd450Op::UMin, GlslStd450Op::UMax, GlslStd450Op::UClamp, GlslStd450Op::SMin,
+                    GlslStd450Op::SMax, GlslStd450Op::SClamp, GlslStd450Op::FindILsb, GlslStd450Op::FindUMsb,
+                    GlslStd450Op::FindSMsb, GlslStd450Op::SAbs, GlslStd450Op::SSign,
+                ].iter().any(|allowed| *op == *allowed as u32));
+        }
+        matches!(inst.class.opcode,
+            Op::Nop | Op::Variable | Op::Undef | Op::Label | Op::Phi | Op::FunctionCall
+            | Op::Return | Op::ReturnValue | Op::Unreachable | Op::Branch | Op::BranchConditional
+            | Op::SelectionMerge | Op::LoopMerge | Op::Switch | Op::Load | Op::Store | Op::AccessChain
+            | Op::InBoundsAccessChain | Op::PtrAccessChain
+            | Op::Bitcast | Op::ConvertUToPtr | Op::ConvertPtrToU | Op::SConvert | Op::UConvert
+            | Op::CompositeConstruct | Op::CompositeExtract | Op::CompositeInsert
+            | Op::VectorExtractDynamic | Op::VectorInsertDynamic | Op::Select
+            | Op::IAdd | Op::ISub | Op::IMul | Op::UDiv | Op::SDiv | Op::UMod | Op::SRem | Op::SMod
+            | Op::IEqual | Op::INotEqual | Op::ULessThan | Op::ULessThanEqual | Op::UGreaterThan | Op::UGreaterThanEqual
+            | Op::SLessThan | Op::SLessThanEqual | Op::SGreaterThan | Op::SGreaterThanEqual
+            | Op::LogicalAnd | Op::LogicalOr | Op::LogicalNot | Op::LogicalEqual | Op::LogicalNotEqual
+            | Op::BitwiseAnd | Op::BitwiseOr | Op::BitwiseXor | Op::Not | Op::BitCount | Op::BitReverse
+            | Op::ShiftLeftLogical | Op::ShiftRightLogical | Op::ShiftRightArithmetic
+            | Op::BitFieldUExtract | Op::BitFieldSExtract | Op::BitFieldInsert
+            | Op::ControlBarrier | Op::MemoryBarrier | Op::AtomicIAdd | Op::AtomicISub
+            | Op::AtomicLoad | Op::AtomicStore | Op::AtomicExchange | Op::AtomicCompareExchange
+            | Op::AtomicUMin | Op::AtomicUMax | Op::AtomicSMin | Op::AtomicSMax | Op::AtomicXor | Op::AtomicAnd | Op::AtomicOr
+            | Op::GroupNonUniformElect | Op::GroupNonUniformAny | Op::GroupNonUniformAll
+            | Op::GroupNonUniformBroadcast | Op::GroupNonUniformBroadcastFirst
+            | Op::GroupNonUniformBallot | Op::GroupNonUniformBallotBitExtract
+            | Op::GroupNonUniformBallotFindLSB | Op::GroupNonUniformBallotBitCount
+            | Op::GroupNonUniformShuffle | Op::GroupNonUniformBitwiseOr | Op::GroupNonUniformBitwiseAnd
+            | Op::GroupNonUniformIAdd | Op::GroupNonUniformUMin)
+    })
 }
 
 /// What a module asked for, read from its `OpModuleProcessed` marker: the mode and whether the module uses 16-bit floats.

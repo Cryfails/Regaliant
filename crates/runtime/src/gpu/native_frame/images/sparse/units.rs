@@ -235,6 +235,11 @@ pub fn units_of_with(layout: &NativeLayout, base: u64, layers: u32, levels: u32,
     if layers == 0 || levels == 0 {
         return Ok(out);
     }
+    if fs.granularity.contains(&0) || layout.slice_size == 0
+        || layout.slice_size.checked_mul(u64::from(layers)).and_then(|len| base.checked_add(len)).is_none()
+    {
+        return Err(name::PRT_BIND_GRANULARITY);
+    }
     let tf = tail_first(fs, levels);
     let tail = if tf < levels { Some(tail_ranges(layout, tf, levels).ok_or(name::PRT_BIND_GRANULARITY)?) } else { None };
     let mut tails: Vec<Residency> = Vec::new();
@@ -354,13 +359,16 @@ pub fn shared_tail_changes(before: &[Residency], now: &[Residency]) -> Vec<(u32,
 pub fn guest_extent(layout: &NativeLayout, base: u64, levels: u32, fs: &FormatSparse, block_mode: bool, part: Part) -> Option<(u64, u64)> {
     match part {
         Part::Unit(u) => {
-            let at = base + u64::from(u.layer) * layout.slice_size;
+            let at = u64::from(u.layer).checked_mul(layout.slice_size)?.checked_add(base)?;
             let (off, len) = level_range(layout, u.level)?;
             match u.block {
-                None if u.slab == 0 => Some((at + off, at + off + len)),
+                None if u.slab == 0 => {
+                    let lo = at.checked_add(off)?;
+                    Some((lo, lo.checked_add(len)?))
+                }
                 Some((bx, by)) if block_mode => {
-                    let lo = at + tile_start(layout, u.level, off, bx, by, u.slab)?;
-                    Some((lo, lo + (1u64 << layout.block_log2)))
+                    let lo = at.checked_add(tile_start(layout, u.level, off, bx, by, u.slab)?)?;
+                    Some((lo, lo.checked_add(1u64.checked_shl(u32::from(layout.block_log2))?)?))
                 }
                 _ => None,
             }
@@ -368,8 +376,8 @@ pub fn guest_extent(layout: &NativeLayout, base: u64, levels: u32, fs: &FormatSp
         Part::Tail(t) => {
             let tf = tail_first(fs, levels);
             let ranges = tail_ranges(layout, tf, levels)?;
-            let at = base + u64::from(t.layer) * layout.slice_size;
-            Some((at + ranges.first()?.0, at + ranges.last()?.1))
+            let at = u64::from(t.layer).checked_mul(layout.slice_size)?.checked_add(base)?;
+            Some((at.checked_add(ranges.first()?.0)?, at.checked_add(ranges.last()?.1)?))
         }
         // The stencil aspect's parts lie in the stencil plane's own layout (`ImagePlanes::extent`); the metadata aspect has no guest bytes at all.
         Part::Stencil(_) | Part::StencilTail(_) | Part::Meta(_) => None,

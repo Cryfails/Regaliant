@@ -269,10 +269,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // Rebinding backing does not transfer texels into newly resident
             // units. Revoke the affected cells before a fallible upload.
             if color {
-                for (&layer, &(first, last)) in &mapped {
-                    for level in first..=last {
-                        self.contents.ledger.unprove_cell(&(base, level, layer));
-                    }
+                let mut cells = part_cells(&rec.fs, rec.levels, rec.layers, ch.mapped.iter().copied());
+                let first = units::tail_first(&rec.fs, rec.levels);
+                for &(layer, _) in &ch.tails {
+                    cells.extend((first..rec.levels).map(|level| (layer, level)));
+                }
+                for (layer, level) in cells {
+                    self.contents.ledger.unprove_cell(&(base, level, layer));
                 }
             }
             let aspect = copy_aspect(e.format, e.aspect);
@@ -390,13 +393,38 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let copies = w::with_image_evaluation(&self.contents.ledger.diagnostics, REMAP_QUEUE_ROW,
                 REMAP_QUEUE_ROW.prerequisite, |evaluation| upload.copies_with(evaluation, aspect, graphics),
                 || upload.copies(aspect, graphics));
-            let copies = match copies {
+            let mut copies = match copies {
                 Ok(copies) => copies,
                 Err(why) => {
                     self.refuse_map_copy(io, base, why, generations);
                     continue;
                 }
             };
+            let mut whole_cells = Vec::new();
+            if color {
+                // The upload path stages levels. A level may also hold
+                // resident blocks written by the GPU before the remap.
+                // Record only the newly mapped blocks, or the tail levels
+                // actually named by this event. Leave the other blocks intact.
+                let rec = &self.sparse.records[&ch.id];
+                let planned = color_remap_copies(rec, ch, format, &upload.primary);
+                let (copy_regions, full) = match planned {
+                    Ok(plan) => plan,
+                    Err(why) => {
+                        self.refuse_map_copy(io, base, why, generations);
+                        continue;
+                    }
+                };
+                if copy_regions.is_empty() {
+                    continue;
+                }
+                if copy_regions.len() != full.len() && !io.rec.graphics_work() {
+                    self.refuse_map_copy(io, base, name::PRT_BIND_GRANULARITY, generations);
+                    continue;
+                }
+                copies = copy_regions;
+                whole_cells = full;
+            }
             let image = e.image;
             let image_aspects = e.aspect;
             let c = self.device();
@@ -414,7 +442,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             unsafe { c.device.cmd_copy_buffer_to_image(cmd, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
             if color {
-                self.record_remapped_color_cells(base, &upload.primary, io.rec.recording());
+                self.record_remapped_color_cells(base, &whole_cells, io.rec.recording());
             }
         }
         Ok(())
@@ -431,6 +459,78 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 }
 
+fn color_remap_copies(
+    record: &make::SparseRecord, change: &ImageChange, format: vk::Format, staged: &[Region],
+) -> Result<(Vec<vk::BufferImageCopy>, Vec<Region>), &'static str> {
+    use super::units::Place;
+    let mut blocks = BTreeMap::<_, BTreeMap<_, _>>::new();
+    let mut tails = BTreeSet::new();
+    for &part in &change.mapped {
+        match part {
+            Part::Unit(unit) => {
+                let Some(Place::Blocks { offset, extent, .. }) = record.place(part) else {
+                    return Err(name::PRT_BIND_GRANULARITY);
+                };
+                blocks.entry((unit.layer, unit.level)).or_default().insert(offset, extent);
+            }
+            Part::Tail(_) if record.fs.single_miptail() => tails.extend(0..record.layers),
+            Part::Tail(tail) => { tails.insert(tail.layer); }
+            _ => {}
+        }
+    }
+    tails.extend(change.tails.iter().map(|&(layer, _)| layer));
+    let first_tail = units::tail_first(&record.fs, record.levels);
+    let format = crate::gpu::native_frame::images::format_table::color(format).ok_or(name::PRT_BIND_GRANULARITY)?;
+    let block = format.block;
+    let mut copies = Vec::new();
+    let mut whole = Vec::new();
+    for &stage in staged {
+        if stage.mip >= first_tail && tails.contains(&stage.layer) {
+            copies.push(copy_of(&stage, vk::ImageAspectFlags::COLOR));
+            whole.push(stage);
+        }
+        let Some(parts) = blocks.get(&(stage.layer, stage.mip)) else { continue; };
+        let mip_extent = [stage.width, stage.height, stage.depth];
+        let tile_size = record.fs.granularity;
+        if !tile_size.contains(&0)
+            && parts.values().all(|extent| (0..3).all(|axis| extent[axis] <= tile_size[axis]))
+            && record.geom.get(stage.mip as usize).is_some_and(|g| mip_extent == [g.texel_w, g.texel_h, g.depth])
+            && parts.len() as u128 == (0..3).map(|axis| u128::from(mip_extent[axis].div_ceil(tile_size[axis]))).product::<u128>()
+        {
+            // The validated, distinct device blocks cover the level. Issue
+            // one bulk copy and restore the original full-level proof.
+            copies.push(copy_of(&stage, vk::ImageAspectFlags::COLOR));
+            whole.push(stage);
+            continue;
+        }
+        for (&offset, &extent) in parts {
+            if offset == [0; 3] && extent == [stage.width, stage.height, stage.depth] {
+                copies.push(copy_of(&stage, vk::ImageAspectFlags::COLOR));
+                whole.push(stage);
+                continue;
+            }
+            // Staging is a packed PC image. Use the native transfer's row
+            // and slice pitch and select the offset in format-block units.
+            let [x, y, z] = offset;
+            let rows = stage.height.div_ceil(block.height);
+            let columns = stage.width.div_ceil(block.width);
+            let fits = offset.into_iter().zip(extent).zip([stage.width, stage.height, stage.depth])
+                .all(|((start, count), limit)| start.checked_add(count).is_some_and(|end| count > 0 && end <= limit));
+            if !fits || x % block.width != 0 || y % block.height != 0 {
+                return Err(name::PRT_BIND_GRANULARITY);
+            }
+            let element = (u64::from(z) * u64::from(rows) + u64::from(y / block.height))
+                * u64::from(columns) + u64::from(x / block.width);
+            copies.push(copy_of(&stage, vk::ImageAspectFlags::COLOR)
+                .buffer_offset(stage.buffer_offset + element * u64::from(block.bytes))
+                .buffer_row_length(columns * block.width).buffer_image_height(rows * block.height)
+                .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: z as i32 })
+                .image_extent(vk::Extent3D { width: extent[0], height: extent[1], depth: extent[2] }));
+        }
+    }
+    Ok((copies, whole))
+}
+
 /// Convert the parts that mapped stencil into the parts of its own layout.
 fn stencil_part(part: Part, split: bool) -> Option<Part> {
     match (part, split) {
@@ -443,17 +543,32 @@ fn stencil_part(part: Part, split: bool) -> Option<Part> {
 
 type MappedLayers = BTreeMap<u32, (u32, u32)>;
 
+fn part_layers(fs: &FormatSparse, layers: u32, part: Part) -> std::ops::Range<u32> {
+    let layer = match part {
+        Part::Unit(u) => u.layer,
+        Part::Tail(_) if fs.single_miptail() => return 0..layers,
+        Part::Tail(t) => t.layer,
+        Part::Stencil(_) | Part::StencilTail(_) | Part::Meta(_) => return 0..0,
+    };
+    layer..layer.saturating_add(1).min(layers)
+}
+
+fn part_cells(fs: &FormatSparse, levels: u32, layers: u32, parts: impl IntoIterator<Item = Part>) -> BTreeSet<(u32, u32)> {
+    let mut cells = BTreeSet::new();
+    for part in parts {
+        let (first, last) = units::part_levels(fs, levels, part);
+        for layer in part_layers(fs, layers, part) {
+            cells.extend((first..=last.min(levels.saturating_sub(1))).map(|level| (layer, level)));
+        }
+    }
+    cells
+}
+
 fn mapped_layers(fs: &FormatSparse, levels: u32, layers: u32, mapped: impl IntoIterator<Item = Part>) -> MappedLayers {
     let mut per_layer = MappedLayers::new();
     for part in mapped {
-        let array = match part {
-            Part::Unit(u) => u.layer..u.layer + 1,
-            Part::Tail(_) if fs.single_miptail() => 0..layers,
-            Part::Tail(t) => t.layer..t.layer + 1,
-            Part::Stencil(_) | Part::StencilTail(_) | Part::Meta(_) => continue,
-        };
         let (first, last) = units::part_levels(fs, levels, part);
-        for layer in array {
+        for layer in part_layers(fs, layers, part) {
             let range = per_layer.entry(layer).or_insert((first, last));
             range.0 = range.0.min(first);
             range.1 = range.1.max(last);
@@ -481,10 +596,8 @@ fn add_tail_layers(per_layer: &mut MappedLayers, fs: &FormatSparse, levels: u32,
 /// recorded writes covered of it no longer holds (`unprove_cell`, second list).
 fn unbound_cells(fs: &FormatSparse, levels: u32, layers: u32, unmapped: impl IntoIterator<Item = Part>, mask: &LevelMask) -> (Vec<(u32, u32)>, Vec<(u32, u32)>) {
     let (mut cleared, mut revoked) = (Vec::new(), Vec::new());
-    for (layer, (first, last)) in mapped_layers(fs, levels, layers, unmapped) {
-        for level in first..=last {
-            if mask.resident(layer, level) { revoked.push((layer, level)) } else { cleared.push((layer, level)) }
-        }
+    for (layer, level) in part_cells(fs, levels, layers, unmapped) {
+        if mask.resident(layer, level) { revoked.push((layer, level)) } else { cleared.push((layer, level)) }
     }
     (cleared, revoked)
 }
@@ -560,6 +673,39 @@ pub(crate) mod tests {
     use crate::gpu::native_frame::images::sparse::{Tail, Unit};
     use crate::gpu::native_frame::issue::seam::fakes::OneRun;
     use crate::gpu::native_frame::submit::family::graphics_for_slot;
+
+    #[test]
+    fn remap_copies_only_the_new_block_and_uses_edge_extent() {
+        let fs = FormatSparse {
+            granularity: [128, 64, 1], flags: vk::SparseImageFormatFlags::empty(),
+            first_tail_lod: 1, tail_size: 0, tail_offset: 0, tail_stride: 0,
+        };
+        let part = |x| Part::Unit(Unit { layer: 0, level: 0, slab: 0, block: Some((x, 0)) });
+        let units = vec![(part(0), Residency::Resident), (part(1), Residency::Resident)];
+        let image = vk::Image::null();
+        let record = make::SparseRecord {
+            image, fs, levels: 1, layers: 1, block_bytes: 65536, memory_type_bits: 1, compressed: false, block_mode: true,
+            geom: super::super::bindcheck::levels_of_image([200, 64, 1], 1, false),
+            mask: LevelMask::of(&units, 1, 1, &fs), units, extra: Default::default(), stencil: None, view: None,
+        };
+        let change = ImageChange {
+            id: super::super::SparseId(1), image, mapped: vec![part(1)], unmapped: Vec::new(), tails: Vec::new(),
+            bind_value: 1, depth: Vec::new(), generation: 1, depth_tracked: false, refusal: None,
+        };
+        let mip = Region { mip: 0, layer: 0, buffer_offset: 256, width: 200, height: 64, depth: 1 };
+        let (copies, whole) = color_remap_copies(&record, &change, vk::Format::R16G16B16A16_SFLOAT, &[mip]).unwrap();
+        assert!(whole.is_empty());
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].image_offset.x, 128);
+        assert_eq!(copies[0].image_extent.width, 72);
+        assert_eq!(copies[0].buffer_offset, 256 + 128 * 8);
+        assert_eq!(copies[0].buffer_row_length, 200);
+        let both = ImageChange { mapped: vec![part(1), part(0)], ..change };
+        let (copies, whole) = color_remap_copies(&record, &both, vk::Format::R16G16B16A16_SFLOAT, &[mip]).unwrap();
+        assert_eq!(whole, [mip]);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].image_extent.width, 200);
+    }
 
     #[test]
     fn unbinding_a_block_of_a_still_resident_level_revokes_its_cover() {

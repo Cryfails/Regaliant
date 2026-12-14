@@ -28,7 +28,230 @@
 
 use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::{self as wf, Predicate};
 use crate::gpu::native_frame::images::*;
+use crate::gpu::native_frame::resource::{
+    AliasInvalidation, Backing, Invalidation, Region as ResourceRegion, Resource,
+    ResourceVersion, Storage, checked_end,
+};
 use rdna::seal::{Evaluation, EvaluationPolicy, Off, RowKey};
+
+type ReadBacking<'a> = dyn Fn(&dyn Arena, ResourceRegion) -> Result<Vec<Backing>, &'static str> + 'a;
+type VisitVersion<'a> = dyn FnMut(&ResourceVersion) -> Result<(), &'static str> + 'a;
+type ReadVersions<'a> = dyn for<'visit> Fn(Backing, &'visit mut VisitVersion<'visit>) -> Result<(), &'static str> + 'a;
+
+/// Borrow the map snapshot and the authoritative physical interval index.
+/// Both providers must hold a consistent read view for the duration of a plan.
+struct AliasPlan<'a> {
+    backing: &'a ReadBacking<'a>,
+    versions: &'a ReadVersions<'a>,
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    /// Entry point for the image-store provider. The version callback visits
+    /// each current receipt that overlaps the physical run, including parked
+    /// receipts. The backing callback returns the ordered runs of this region
+    /// from O and verifies the actual image binding through the sparse feed.
+    pub(in crate::gpu::native_frame) fn alias_plan<'a>(
+        backing: &'a ReadBacking<'a>, versions: &'a ReadVersions<'a>,
+    ) -> impl AliasInvalidation + 'a {
+        AliasPlan { backing, versions }
+    }
+}
+
+/// Interpret a run in both guest and physical coordinates. Backing::clip
+/// checks both ends, including the physical end before address arithmetic.
+fn run_bytes(run: Backing) -> GuestRange {
+    match run.storage {
+        Storage::Direct(r) => GuestRange { base: r.guest, len: r.backing.len },
+        Storage::Owned { bytes, .. } => bytes,
+    }
+}
+
+fn run_offset(run: Backing) -> u64 {
+    match run.storage {
+        Storage::Direct(r) => r.backing.physical,
+        Storage::Owned { offset, .. } => offset,
+    }
+}
+
+fn intersection(a: GuestRange, b: GuestRange) -> Result<Option<GuestRange>, &'static str> {
+    let lo = a.base.max(b.base);
+    let hi = checked_end(a)?.min(checked_end(b)?);
+    Ok((lo < hi).then(|| GuestRange { base: lo, len: hi - lo }))
+}
+
+/// Return the physical intersection in the version's guest coordinates.
+fn physical_clip(held: Backing, incoming: Backing) -> Result<Option<GuestRange>, &'static str> {
+    if !held.overlaps(incoming)? {
+        return Ok(None);
+    }
+    let (old, new) = (run_offset(held), run_offset(incoming));
+    let start = old.max(new);
+    let end = (old + run_bytes(held).len).min(new + run_bytes(incoming).len);
+    Ok(Some(GuestRange { base: run_bytes(held).base + (start - old), len: end - start }))
+}
+
+/// Same-plane writes can narrow coverage in texel coordinates. Different
+/// images (including incompatible views) share only the proven backing reach.
+fn clip_write(old: ResourceRegion, write: ResourceRegion, bytes: GuestRange) -> Option<ResourceRegion> {
+    let mut affected = ResourceRegion { bytes, ..old };
+    if let (Resource::Image { id: a, surface: old_surface, span: old_span },
+            Resource::Image { id: b, surface: new_surface, span: new_span }) = (old.resource, write.resource)
+        && a == b && old_surface.image == new_surface.image && old_surface.aspect == new_surface.aspect
+        && old_span.lo == new_span.lo && old_span.hi == new_span.hi && old_span.count == 1
+        && old_span.first.checked_sub(new_span.first).is_some_and(|offset| offset < new_span.count)
+    {
+        affected.rect = match (old.rect, write.rect) {
+            (Some((x, y, r, b)), Some((a, top, c, d))) => {
+                let (lo_x, lo_y) = (x.max(a), y.max(top));
+                let (hi_x, hi_y) = (r.min(c), b.min(d));
+                if lo_x >= hi_x || lo_y >= hi_y { return None; }
+                Some((lo_x, lo_y, hi_x, hi_y))
+            }
+            (a, b) => a.or(b),
+        };
+        affected.z = match (old.z, write.z) {
+            (Some((a, b)), Some((c, d))) => {
+                let lo = a.max(c);
+                let hi = b.min(d);
+                if lo >= hi { return None; }
+                Some((lo, hi))
+            }
+            (a, b) => a.or(b),
+        };
+        affected.samples = match (old.samples, write.samples) {
+            (Some(a), Some(b)) if a & b == 0 => return None,
+            (Some(a), Some(b)) => Some(a & b),
+            (a, b) => a.or(b),
+        };
+    }
+    Some(affected)
+}
+
+/// Validate the complete snapshot before exposing a cut or residency piece.
+fn validate_runs(runs: &[Backing]) -> Result<(), &'static str> {
+    let mut end = 0;
+    for &run in runs {
+        let bytes = run_bytes(run);
+        if bytes.base < end { return Err("resource_alias_unproven"); }
+        run.clip(bytes)?;
+        end = checked_end(bytes)?;
+    }
+    Ok(())
+}
+
+impl AliasInvalidation for AliasPlan<'_> {
+    fn resident(
+        &self, arena: &dyn Arena, reach: ResourceRegion,
+        visit: &mut dyn FnMut(ResourceRegion, Backing) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let end = checked_end(reach.bytes)?;
+        if arena.non_resident(reach.bytes) {
+            return Err(hole::ARENA_GAP);
+        }
+        let runs = (self.backing)(arena, reach)?;
+        validate_runs(&runs)?;
+        let mut at = reach.bytes.base;
+        for run in &runs {
+            let bytes = run_bytes(*run);
+            if bytes.base != at { return Err(hole::ARENA_GAP); }
+            at = checked_end(bytes)?;
+        }
+        if at != end { return Err(hole::ARENA_GAP); }
+        for run in runs {
+            visit(ResourceRegion { bytes: run_bytes(run), ..reach }, run)?;
+        }
+        Ok(())
+    }
+
+    fn cuts(&self, reach: ResourceRegion, runs: &[Backing], out: &mut Vec<Invalidation>) -> Result<(), &'static str> {
+        let end = checked_end(reach.bytes)?;
+        validate_runs(runs)?;
+        let mut at = reach.bytes.base;
+        let mut staged = Vec::new();
+        for &run in runs {
+            let Some(bytes) = intersection(reach.bytes, run_bytes(run))? else { continue; };
+            if bytes.base != at { return Err("resource_alias_unproven"); }
+            at = checked_end(bytes)?;
+            let incoming = run.clip(bytes)?;
+            (self.versions)(incoming, &mut |version| {
+                let held = version.backing.clip(version.region.bytes)?;
+                if let Some(bytes) = physical_clip(held, incoming)?
+                    && let Some(affected) = clip_write(version.region, reach, bytes)
+                {
+                    let old = held.clip(bytes)?;
+                    staged.push(Invalidation { previous: version.id, affected, old, new: Some(old) });
+                }
+                Ok(())
+            })?;
+        }
+        if at != end { return Err("resource_alias_unproven"); }
+        out.extend(staged);
+        Ok(())
+    }
+
+    fn remap(&self, changed: GuestRange, before: &[Backing], after: &[Backing], out: &mut Vec<Invalidation>) -> Result<(), &'static str> {
+        checked_end(changed)?;
+        validate_runs(before)?;
+        validate_runs(after)?;
+        let mut staged = Vec::new();
+        for &prior in before {
+            let Some(bytes) = intersection(changed, run_bytes(prior))? else { continue; };
+            let mut at = bytes.base;
+            let end = checked_end(bytes)?;
+            let first = after.partition_point(|run| {
+                let bytes = run_bytes(*run);
+                bytes.base + bytes.len <= at
+            });
+            for &next in after[first..].iter().take_while(|run| run_bytes(**run).base < end) {
+                let next_bytes = run_bytes(next);
+                if at < next_bytes.base {
+                    let gap = GuestRange { base: at, len: next_bytes.base - at };
+                    self.remap_piece(prior.clip(gap)?, None, &mut staged)?;
+                    at = next_bytes.base;
+                }
+                let end_piece = end.min(checked_end(next_bytes)?);
+                let piece = GuestRange { base: at, len: end_piece - at };
+                let (old, new) = (prior.clip(piece)?, next.clip(piece)?);
+                if new.mark.map < old.mark.map {
+                    return Err("resource_alias_unproven");
+                }
+                if !same_mapping(old, new) {
+                    self.remap_piece(old, Some(new), &mut staged)?;
+                }
+                at = end_piece;
+            }
+            if at < end {
+                self.remap_piece(prior.clip(GuestRange { base: at, len: end - at })?, None, &mut staged)?;
+            }
+        }
+        out.extend(staged);
+        Ok(())
+    }
+}
+
+fn same_mapping(old: Backing, new: Backing) -> bool {
+    old.allocation == new.allocation && old.storage == new.storage
+}
+
+impl AliasPlan<'_> {
+    fn remap_piece(&self, old: Backing, new: Option<Backing>, out: &mut Vec<Invalidation>) -> Result<(), &'static str> {
+        (self.versions)(old, &mut |version| {
+            // A map change affects the virtual exposure being changed. An
+            // independent, unchanged virtual view can still use its receipt.
+            let Some(bytes) = intersection(run_bytes(old), version.region.bytes)? else { return Ok(()); };
+            let held = version.backing.clip(bytes)?;
+            if same_mapping(held, old.clip(bytes)?) {
+                out.push(Invalidation {
+                    previous: version.id,
+                    affected: ResourceRegion { bytes, ..version.region },
+                    old: held,
+                    new: new.map(|run| run.clip(bytes)).transpose()?,
+                });
+            }
+            Ok(())
+        })
+    }
+}
 
 #[derive(Default)]
 pub(in crate::gpu::native_frame::images) struct Overlaps {

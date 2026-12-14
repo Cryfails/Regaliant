@@ -64,6 +64,7 @@ pub(super) mod depth_layout;
 mod evict;
 mod guestsync;
 mod ledger;
+pub(super) mod version;
 pub(super) mod alias_probe;
 mod rgb;
 mod msaaattach;

@@ -87,6 +87,7 @@ pub mod reader;
 pub mod regs;
 mod rejection_keys;
 pub mod resolve;
+pub(crate) mod resource;
 pub mod ring;
 pub(crate) mod saved_mem;
 pub mod replay_cli;

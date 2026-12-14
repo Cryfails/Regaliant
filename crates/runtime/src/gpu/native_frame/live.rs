@@ -50,6 +50,7 @@ use std::time::Duration;
 mod mask_word_stop;
 mod refusal_census;
 mod stream_row;
+pub(super) mod write_claims;
 
 /// Refusal and hole names of the live engine. Stable: the boot's scorer matches them.
 pub mod name {
@@ -5103,6 +5104,18 @@ impl LockedImages {
 }
 
 impl ImageStore for LockedImages {
+    fn with_aliases(&self, visit: &mut dyn FnMut(&dyn super::resource::AliasInvalidation)
+        -> Result<(), &'static str>) -> Result<(), &'static str> {
+        self.shared.lock_images().0.with_aliases(visit)
+    }
+
+    fn with_history(&mut self, visit: &mut dyn FnMut(&mut dyn super::resource::ResourceHistory)
+        -> Result<(), &'static str>) -> Result<(), &'static str> {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.with_history(visit)
+    }
+
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);

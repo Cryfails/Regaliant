@@ -44,8 +44,9 @@ fn assert_store<D: ImageDiagnostics>(
     let NativeImages {
         initialization_at, initialization_writes, initialization_sources, color_replacements,
         active, texture_decode, sampler_cache, srgb_views, depth_bindings, contents, aliases,
-        retirement, freshness, transfers, refills, guest_reads, recorders, frame_census, sparse, stand, device,
+        retirement, freshness, transfers, refills, guest_reads, recorders, frame_census, sparse, stand, device, display_sw,
     } = &mut store;
+    assert!(display_sw.is_empty(), "a new store knows no display swizzle");
     assert!(initialization_at.is_none() && initialization_writes.is_empty() && initialization_sources.is_empty() && color_replacements.is_empty());
     assert!(device.get().is_none(), "a new store owns no device object");
     let create::ActiveImages { store_only_maker, feedback_maker, surfaces, placer, cube_limits, volume_offers, create_offer, register_clear_words } = active;

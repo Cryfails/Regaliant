@@ -4,7 +4,11 @@ use super::{At, ColorLoad, Ctx, Hole, ImageUse, Surface, Targets, color_cover::O
 use super::{DrawVisit, allwhy::what_if::{Outcome, wifdraw::DrawRule}};
 use crate::gpu::native_frame::images::{CoverRect, alias_probe};
 use super::{ColorSelect, EmitState, Group, Issue, Regs, StagePair, color_cover::Proof};
-use super::super::issue::seam::Span;
+use super::super::issue::seam::{Span, Use};
+use super::super::resource::{
+    Backing, BindingProof, Claim, Content, Coverage, Invalidation, Operation, RecordedWrite, Region,
+    Resource, Store, VerifiedWrites, VersionId, WriteDeclaration, checked_end,
+};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -311,6 +315,165 @@ fn selected_full_load_requires_the_exact_attachment_area_and_base() {
 pub(super) struct Plan {
     pub area: CoverRect,
     pub colors: Vec<Option<(ash::vk::ImageView, ColorLoad)>>,
+}
+
+/// Reused across draws. The recorder checks the open batch at reservation and
+/// again at issue. Keep reservations for the whole draw until its outputs
+/// can be published together.
+#[derive(Default)]
+pub(super) struct DrawWrites {
+    first: Option<(Claim, Store)>,
+    pending: Vec<(Claim, Store)>,
+    backing: Vec<Backing>,
+    recorded: Vec<RecordedWrite>,
+    cuts: Vec<Invalidation>,
+    published: Vec<VersionId>,
+}
+
+impl DrawWrites {
+    pub(super) fn image(
+        &mut self, cx: &mut Ctx<'_>, cb: ash::vk::CommandBuffer, op: Operation, output: u32,
+        usage: Use, read: Read, area: Option<CoverRect>, overwrite: super::super::images::Must, content: Content,
+    ) -> Result<(), &'static str> {
+        let end = read.layers.0.checked_add(read.layers.1).filter(|end| *end > read.layers.0)
+            .ok_or("draw_write_layers_unproven")?;
+        for layer in read.layers.0..end {
+            let mut region = None;
+            let mut coverage = Coverage::None;
+            cx.images.with_history(&mut |history| {
+                let id = history.identity(read.surface)?;
+                let layout = history.layout(id, read.surface.aspect)?;
+                if layer >= layout.layers || layout.samples != read.samples || layout.layout.thick.is_some() {
+                    return Err("draw_write_layout_unproven");
+                }
+                let mip = layout.layout.mips.get(read.level as usize).ok_or("draw_write_layout_unproven")?;
+                let extent = (mip.texel_w, mip.texel_h);
+                let whole = (0, 0, extent.0, extent.1);
+                let Some(reach) = super::color_cover::intersection(area.unwrap_or(whole), whole) else {
+                    return Ok(());
+                };
+                let (offset, len) = if layout.layout.msaa.is_some() && read.level == 0 {
+                    (0, layout.stride)
+                } else {
+                    layout.layout.level_bytes(read.level).ok_or("draw_write_layout_unproven")?
+                };
+                let base = u64::from(layer).checked_mul(layout.stride)
+                    .and_then(|delta| delta.checked_add(offset))
+                    .and_then(|delta| layout.plane.base.checked_add(delta))
+                    .ok_or("draw_write_layout_unproven")?;
+                let bytes = super::GuestRange { base, len };
+                if checked_end(bytes)? > checked_end(layout.plane)? {
+                    return Err("draw_write_layout_unproven");
+                }
+                coverage = super::color_cover::write_coverage(overwrite, reach, extent);
+                region = Some(Region {
+                    resource: Resource::Image {
+                        id, surface: read.surface,
+                        span: Span { base: read.surface.base, lo: read.level, hi: read.level, first: layer, count: 1 },
+                    },
+                    bytes, rect: (reach != whole).then_some(reach), z: None, samples: None,
+                });
+                Ok(())
+            })?;
+            if let Some(region) = region {
+                let load = if matches!(usage, Use::Write | Use::TransferDst) || coverage == Coverage::Whole {
+                    Coverage::None
+                } else {
+                    Coverage::Whole
+                };
+                self.reserve(cx, cb, WriteDeclaration { op, output, usage, reach: region, load, overwrite: coverage }, content)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve(
+        &mut self, cx: &mut Ctx<'_>, cb: ash::vk::CommandBuffer, declaration: WriteDeclaration, content: Content,
+    ) -> Result<(), &'static str> {
+        declaration.validate()?;
+        self.backing.clear();
+        cx.images.with_aliases(&mut |aliases| aliases.resident(cx.io.arena, declaration.reach, &mut |_, backing| {
+            self.backing.push(backing);
+            Ok(())
+        }))?;
+        let claims = cx.io.rec.write_claims()?;
+        let claim = claims.declare(declaration, &BindingProof::Prepared(declaration.op))?;
+        if let Err(why) = claims.reserve(claim, cb, &self.backing) {
+            let _ = claims.cancel(claim);
+            return Err(why);
+        }
+        let pending = (claim, Store {
+            region: declaration.reach, overwrite: declaration.overwrite, content, origin: None,
+        });
+        if self.first.is_none() {
+            self.first = Some(pending);
+        } else {
+            self.pending.push(pending);
+        }
+        Ok(())
+    }
+
+    pub(super) fn cancel(&mut self, rec: &mut dyn super::Recorder) {
+        if self.first.is_none() && self.pending.is_empty() {
+            return;
+        }
+        if let Ok(claims) = rec.write_claims() {
+            for (claim, _) in self.first.take().into_iter().chain(self.pending.drain(..)) {
+                let _ = claims.cancel(claim);
+            }
+        } else {
+            self.first = None;
+            self.pending.clear();
+        }
+    }
+
+    pub(super) fn finish(&mut self, cx: &mut Ctx<'_>, cb: ash::vk::CommandBuffer) -> Result<(), &'static str> {
+        if self.first.is_none() {
+            return Ok(());
+        }
+        self.recorded.clear();
+        let claims = match cx.io.rec.write_claims() {
+            Ok(claims) => claims,
+            Err(why) => {
+                self.first = None;
+                self.pending.clear();
+                return Err(why);
+            }
+        };
+        self.pending.reverse();
+        while let Some((claim, store)) = self.first.take().or_else(|| self.pending.pop()) {
+            let first = self.recorded.len();
+            if let Err(why) = claims.recorded(claim, cb, &[store], &mut self.recorded) {
+                let _ = claims.cancel(claim);
+                self.cancel(cx.io.rec);
+                self.recorded.clear();
+                return Err(why);
+            }
+            if self.recorded.len() == first {
+                self.cancel(cx.io.rec);
+                self.recorded.clear();
+                return Err("draw_store_receipt_missing");
+            }
+        }
+        self.cuts.clear();
+        cx.images.with_aliases(&mut |aliases| {
+            for write in &self.recorded {
+                aliases.cuts(write.store().region, &[write.backing()], &mut self.cuts)?;
+            }
+            Ok(())
+        })?;
+        let count = self.recorded.len();
+        let verified = VerifiedWrites::check(&mut self.recorded, |_| Err("lookup_pending"))?;
+        self.published.clear();
+        let mut verified = Some(verified);
+        cx.images.with_history(&mut |history| {
+            history.publish(verified.take().ok_or("draw_write_publication_repeated")?, &self.cuts, &mut self.published)
+        })?;
+        if !self.recorded.is_empty() || self.published.len() != count {
+            return Err("draw_store_receipt_missing");
+        }
+        Ok(())
+    }
 }
 
 impl Plan {

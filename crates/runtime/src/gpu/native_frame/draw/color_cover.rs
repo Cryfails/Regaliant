@@ -24,6 +24,43 @@ use ash::vk;
 
 use super::reads;
 
+pub(super) fn intersection(a: CoverRect, b: CoverRect) -> Option<CoverRect> {
+    let rect = (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3));
+    (rect.0 < rect.2 && rect.1 < rect.3).then_some(rect)
+}
+
+/// Guarantees apply only inside reach, in the original mip coordinates.
+pub(super) fn write_coverage(
+    proof: super::super::images::Must, reach: CoverRect, extent: (u32, u32),
+) -> super::super::resource::Coverage {
+    use super::super::{images::Must, resource::Coverage};
+    match proof {
+        Must::Nothing => Coverage::None,
+        Must::Whole => Coverage::Whole,
+        Must::Rect { rect, extent: proof_extent } if proof_extent == extent => match intersection(rect, reach) {
+            Some(clipped) if clipped == reach => Coverage::Whole,
+            Some(rect) => Coverage::Texels { rect, extent },
+            None => Coverage::None,
+        },
+        Must::Rect { .. } => Coverage::None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn draw_receipt_clips_proven_texels_to_reach() {
+    use super::super::{images::Must, resource::Coverage};
+
+    let extent = (16, 16);
+    let proof = Must::Rect { rect: (1, 2, 5, 7), extent };
+    assert_eq!(write_coverage(proof, (3, 3, 4, 4), extent), Coverage::Whole);
+    assert_eq!(write_coverage(proof, (3, 3, 8, 8), extent),
+        Coverage::Texels { rect: (3, 3, 5, 7), extent });
+    assert_eq!(write_coverage(proof, (5, 3, 8, 8), extent), Coverage::None);
+    assert_eq!(write_coverage(proof, (3, 3, 8, 8), (8, 8)), Coverage::None);
+    assert_eq!(write_coverage(Must::Nothing, (3, 3, 8, 8), extent), Coverage::None);
+}
+
 pub(in crate::gpu::native_frame) mod name {
     pub const PROVED: &str = "color_cover_proved";
     pub const TAINTED: &str = "color_cover_tainted";

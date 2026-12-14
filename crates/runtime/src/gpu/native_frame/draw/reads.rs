@@ -185,6 +185,19 @@ pub fn viewport_reach(state: &EmitState) -> Result<(Rect, bool), &'static str> {
     Ok((reach, true))
 }
 
+/// Fast negative check for the normal one-viewport draw. If its scissor
+/// overlaps the viewport box, leave the precise reach to the load planner.
+pub(super) fn viewport_scissor_empty(state: &EmitState) -> bool {
+    let v = vk::Viewport::from(state.viewport);
+    let s = state.scissor;
+    let (x, y) = (f64::from(s.offset.x), f64::from(s.offset.y));
+    let (vx, vy) = (f64::from(v.x), f64::from(v.y));
+    let (ex, ey) = (vx + f64::from(v.width), vy + f64::from(v.height));
+    let main_overlaps = vx.min(ex) < x + f64::from(s.extent.width) && vx.max(ex) > x
+        && vy.min(ey) < y + f64::from(s.extent.height) && vy.max(ey) > y;
+    !main_overlaps && matches!(viewport_reach(state), Ok(((l, t, r, b), true)) if l >= r || t >= b)
+}
+
 #[cfg(test)]
 mod viewport_reach_tests {
     use super::*;

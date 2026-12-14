@@ -2,6 +2,7 @@
 //! Nothing here runs on a card.
 
 use super::*;
+use crate::gpu::native_frame::resource;
 use crate::gpu::desc::{Tsharp, Vsharp};
 use crate::gpu::native_frame::compute::{ComputeId, ComputeStore, CsBinding, CsProgram, NoComputeStore, refusal as cs_refusal};
 use crate::gpu::native_frame::images::Must;
@@ -329,9 +330,14 @@ struct Rec {
     invalidate_load: Option<Rc<Cell<bool>>>,
     writers: allwhy::writer_log::WriterFences,
     writer_calls: Cell<u32>,
+    no_draw: Option<Vec<(At, resource::NoDraw)>>,
 }
 
 impl Recorder for Rec {
+    fn write_claims(&mut self) -> Result<&mut dyn resource::WriteClaims, &'static str> {
+        if self.no_draw.is_some() { Ok(self) } else { Err("resource_write_claims_unavailable") }
+    }
+
     fn writer_log(&self) -> Option<&allwhy::writer_log::WriterFences> {
         use allwhy::writer_log::WriterFence;
         self.writer_calls.set(self.writer_calls.get() + 1);
@@ -420,6 +426,44 @@ impl Recorder for Rec {
         let bytes = self.readback.as_ref().ok_or("no_device")?;
         let n = bytes.len().min(out.len());
         out[..n].copy_from_slice(&bytes[..n]);
+        Ok(())
+    }
+}
+
+impl resource::WriteClaims for Rec {
+    fn operation(&self, at: At, ordinal: u32) -> Result<resource::Operation, &'static str> {
+        let recording = self.recording.get();
+        Ok(resource::Operation {
+            at,
+            ordinal,
+            batch: resource::Batch { timeline: resource::Timeline::Queue(at.queue as usize), value: recording },
+            recording,
+        })
+    }
+
+    fn declare(&mut self, _: resource::WriteDeclaration, _: &resource::BindingProof) -> Result<resource::Claim, &'static str> {
+        Err("fixture_draw_claim_unexpected")
+    }
+
+    fn reserve(&mut self, _: resource::Claim, _: vk::CommandBuffer, _: &[resource::Backing]) -> Result<(), &'static str> {
+        Err("fixture_draw_reserve_unexpected")
+    }
+
+    fn carry(&mut self, _: resource::Claim, _: resource::Operation, _: &resource::BindingProof) -> Result<resource::Claim, &'static str> {
+        Err("fixture_draw_carry_unexpected")
+    }
+
+    fn recorded(&mut self, _: resource::Claim, _: vk::CommandBuffer, _: &[resource::Store], _: &mut Vec<resource::RecordedWrite>) -> Result<(), &'static str> {
+        Err("fixture_draw_store_unexpected")
+    }
+
+    fn cancel(&mut self, _: resource::Claim) -> Result<(), &'static str> {
+        Err("fixture_draw_cancel_unexpected")
+    }
+
+    fn no_draw(&mut self, at: At, proof: resource::NoDraw) -> Result<(), &'static str> {
+        proof.validate(at)?;
+        self.no_draw.as_mut().unwrap().push((at, proof));
         Ok(())
     }
 }
@@ -1049,7 +1093,7 @@ fn rig_with_writer<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Poli
         script,
         cb: cb.clone(),
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
-        rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None, depth: Default::default(), unavailable_image: None, refused_image_use: false, invalidate_load: None, writers: Default::default(), writer_calls: Cell::new(0) },
+        rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None, depth: Default::default(), unavailable_image: None, refused_image_use: false, invalidate_load: None, writers: Default::default(), writer_calls: Cell::new(0), no_draw: Some(Vec::new()) },
         holes: HoleList::default(),
         imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None, unavailable_targets: Vec::new(), expired_load: None, depth_needs_binding: false, views: Vec::new(), uav_span: None, feedback: Vec::new(), feedback_asked: 0, word_partner: false, armed: Vec::new(), cover_why: Vec::new() },
         store: Store(Ok(program(vec![], true))),
@@ -7042,6 +7086,112 @@ fn colorload_checks_the_scissor_derived_render_area_before_recording_a_load() {
     set(&mut reader, 0x28254, (600 << 16) | 301);
     assert_eq!(r.auto(&reader), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
     assert_eq!(r.passes.borrow().len(), 2);
+}
+
+pub(in crate::gpu::native_frame) fn package_g_partial_color_coverage() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let base = 0x10d0980000;
+    let covered = (0, 0, 515, 73);
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.start.push((base, hole::IMAGE_CONTENTS_UNPROVEN));
+    let mut regs = regs_with(base);
+    set(&mut regs, 0x28EC0, ((1920 - 1) << 14) | (540 - 1));
+    let viewport = |regs: &mut Regs, w: f32, h: f32| {
+        for (addr, value) in [(0x2843C, w / 2.0), (0x28440, w / 2.0), (0x28444, h / 2.0), (0x28448, h / 2.0)] {
+            set(regs, addr, value.to_bits());
+        }
+    };
+    viewport(&mut regs, 1920.0, 540.0);
+    let mut writer = regs.clone();
+    covpairs_scissor(&mut writer, covered);
+    assert_eq!(r.auto(&writer), Verdict::Done);
+    r.close();
+    assert_eq!(r.passes.borrow()[0].colors[0].unwrap().1, ColorLoad::DontCare);
+
+    let (mut vs, ps, _) = textured(0x1000, 0x10_0100);
+    vs.cover = StageCover::Deferred;
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    blend_on(&mut regs);
+    covpairs_scissor(&mut regs, (0, 0, 1920, 540));
+    viewport(&mut regs, 515.0, 73.0);
+    set(&mut regs, 0x28238, 1);
+    let blend = |r: &mut Rig, regs: &Regs| r.draw(regs, op::DRAW_INDEX_AUTO, &[84, 2], 1, false);
+    assert_eq!(blend(&mut r, &regs), Verdict::Done);
+    let pass = r.passes.borrow()[1].clone();
+    assert_eq!(pass.area, covered);
+    assert_eq!(pass.colors[0].unwrap().1, ColorLoad::Load);
+    assert_eq!(proved_covers(&r, base).last().unwrap().1, super::super::images::Must::Nothing);
+    r.close();
+
+    let mut outside = regs.clone();
+    covpairs_scissor(&mut outside, covered);
+    set(&mut outside, 0x28440, 857.5f32.to_bits());
+    assert_eq!(blend(&mut r, &outside), Verdict::Done);
+    assert_eq!(r.passes.borrow().len(), 2, "the viewport misses the scissor");
+
+    // An extra pixel of reach is outside the initialized rectangle.
+    viewport(&mut regs, 516.0, 73.0);
+    assert_eq!(blend(&mut r, &regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
+    assert_eq!(r.passes.borrow().len(), 2);
+
+    covpairs_layered_blend_requires_prior_validity_on_each_rendering_layer();
+    colorload_plans_all_mrt_locations_before_admitting_a_pass();
+}
+
+pub(in crate::gpu::native_frame) fn package_g_accepted_without_draw() {
+    use resource::NoDraw;
+
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut r = rig();
+    r.live_book = Some(seam::LiveBook::default());
+    r.rec.no_draw = None;
+    let regs = regs_with(0x10d0980000);
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[0, 2], 1, false),
+        Verdict::Skip("resource_write_claims_unavailable"));
+
+    let mut r = rig();
+    r.live_book = Some(seam::LiveBook::default());
+    r.rec.no_draw = Some(Vec::new());
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[0, 2], 1, false), Verdict::Done);
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 0, false), Verdict::Done);
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&decompress_regs()), Verdict::Done);
+    CODE_ONLY.with(|c| *c.borrow_mut() = Some(Ok(vec![])));
+    *r.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
+    let inert_code = r.auto(&decompress_regs());
+    CODE_ONLY.with(|c| *c.borrow_mut() = None);
+    assert_eq!(inert_code, Verdict::Done);
+    assert!(r.take().is_empty());
+
+    let mut regs = regs;
+    set(&mut regs, 0x28204, 0);
+    set(&mut regs, 0x28208, (10 << 16) | 10);
+    set(&mut regs, 0x28240, (20 << 16) | 20);
+    set(&mut regs, 0x28244, (30 << 16) | 30);
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+
+    let (mut vs, ps, _) = textured(0x1000, 0x10_0100);
+    vs.unbounded_store = Some("store_flat");
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    assert_eq!(r.auto(&regs), Verdict::Skip("draw_empty_scissor_stage_effects_unproven"));
+    assert_eq!(count(&r.take(), "draw"), 0);
+    let proofs = r.rec.no_draw.as_ref().unwrap();
+    assert_eq!(proofs.len(), 5);
+    assert_eq!(proofs[0].1, NoDraw::ZeroCount { elements: 0, instances: 1 });
+    assert_eq!(proofs[1].1, NoDraw::ZeroCount { elements: 3, instances: 0 });
+    assert_eq!(proofs[2].1, NoDraw::InertStages);
+    assert_eq!(proofs[3].1, NoDraw::InertCode);
+    assert!(matches!(proofs[4].1, NoDraw::EmptyScissor { .. }));
+
+    let mut resolve = rig();
+    resolve.live_book = Some(seam::LiveBook::default());
+    resolve.lane.publish_writes = true;
+    resolve.rec.no_draw = Some(Vec::new());
+    assert_eq!(resolve.auto(&resolve_regs()), Verdict::Skip("resource_history_unavailable"));
+    assert!(resolve.passes.borrow().is_empty());
+    assert!(resolve.rec.no_draw.as_ref().unwrap().is_empty());
 }
 
 #[test]

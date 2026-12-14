@@ -97,6 +97,9 @@ pub(in crate::gpu::native_frame::images) struct Carried {
     /// A CPU-writable fill's write-watch claim (`mem::cell_watch`): its direct backing and the ledger stamp taken before the backing was looked up.
     /// It carries the fill past a flip only while the watch proves the CPU left the bytes alone since (`carried_watch`). None: no claim, dropped at a flip.
     watch: Option<(crate::mem::DirectBacking, u64)>,
+    /// How the claim's stamp was dated (`WriterProof::date_marks_since`): the undated stamp the claim began at, and the take's number when a take answered (the
+    /// claim's stamp began as it; a flip renews the stamp later). None: no claim. Only the trace line of a `cpu_marked` drop reads it (`claim_dating_line`).
+    dating: Option<(u64, Option<u64>)>,
 }
 
 impl Carried {
@@ -144,7 +147,9 @@ impl Carried {
         // its own range, only once the parts are accepted. No date: the part keeps the undated stamp and a mark from before refuses it.
         for part in &mut parts {
             if let Some((backing, since)) = part.watch {
-                part.watch = Some((backing, writers.date_marks_since(part.lo, part.hi, since).unwrap_or(since)));
+                let date = writers.date_marks_since(part.lo, part.hi, since);
+                part.watch = Some((backing, date.unwrap_or(since)));
+                part.dating = Some((since, date));
             }
         }
         Some(parts)
@@ -179,6 +184,10 @@ pub(in crate::gpu::native_frame::images) trait WriterProof {
     /// `mem::cell_watch::unwritten_since`: the CPU left guest `view` (its only view of `backing`) unwritten since `stamp`. No watch refuses.
     fn unwritten_since(&self, _view: (u64, u64), _backing: crate::mem::DirectBacking, _stamp: u64, _map: u64)
         -> Result<(), crate::mem::cell_watch::Refusal> { Err(crate::mem::cell_watch::Refusal::Unwatched) }
+    /// Every other guest view of the physical bytes under `[lo, hi)` in the map generation now, as guest spans (`mem::resource_backing_aliases`, the projection
+    /// the resource history cuts by; read only, nothing is changed). None: the views cannot be proven (a byte no backing run covers, an alias of another lifetime
+    /// or storage, a map change while the question ran), and the caller then treats every held byte as possibly aliased. The default is None (no report).
+    fn aliases_of(&self, _lo: u64, _hi: u64) -> Option<Vec<(u64, u64)>> { None }
 }
 
 /// The process's own memory manager.
@@ -224,6 +233,22 @@ impl WriterProof for KernelWriters {
     fn unwritten_since(&self, view: (u64, u64), backing: crate::mem::DirectBacking, stamp: u64, map: u64)
         -> Result<(), crate::mem::cell_watch::Refusal> {
         crate::mem::cell_watch::unwritten_since(view, backing, stamp, map)
+    }
+    fn aliases_of(&self, lo: u64, hi: u64) -> Option<Vec<(u64, u64)>> {
+        let generation = self.generation();
+        let bytes = GuestRange { base: lo, len: hi.checked_sub(lo).filter(|n| *n > 0)? };
+        let runs = crate::mem::resource_backing_runs(generation, bytes)?;
+        // The runs must cover every byte of the span: a byte with no backing has no view set to name.
+        let mut spans: Vec<GuestRange> = runs.iter().map(|r| r.guest_range()).collect();
+        spans.sort_unstable_by_key(|r| r.base);
+        let mut at = lo;
+        for r in &spans {
+            if r.base > at { return None }
+            at = at.max(r.base.checked_add(r.len)?);
+        }
+        if at < hi { return None }
+        let aliases = crate::mem::resource_backing_aliases(generation, &runs).ok()?;
+        Some(aliases.iter().map(|a| { let g = a.guest_range(); (g.base, g.base.saturating_add(g.len)) }).collect())
     }
 }
 
@@ -282,7 +307,37 @@ pub(in crate::gpu::native_frame::images) struct MetaWrites {
     pub(in crate::gpu::native_frame::images) stale_retired: u64,
     /// The first-bind decisions of DCC textures already said (`DccStart`): kept apart from the key lines above, so a replay's record stays as it was.
     pub(in crate::gpu::native_frame::images) starts: StartLog,
+    /// The `dcc claim_dating` lines printed (`claim_dating_line`) and the `dcc comp_to_single` lines (`comp_to_single_line`), each under its own cap.
+    pub(in crate::gpu::native_frame::images) claim_lines: u32,
+    pub(in crate::gpu::native_frame::images) comp_lines: u32,
+    /// What the bounded unknown writes did to the held fills (`void_unknown_writes`).
+    pub(in crate::gpu::native_frame::images) bounded: BoundedCounts,
+    /// The bytes the composes of one frame took (the copy scratch and the recorded copy regions, `dcccompose::NativeImages::compose_budget`): (frame number, bytes).
+    pub(in crate::gpu::native_frame::images) compose_frame: (u64, u64),
+    /// A made-up device memory report (tests); None: the device's own (`dcccompose::device_report`).
+    pub(in crate::gpu::native_frame::images) compose_report: Option<super::dcccompose::MemoryReport>,
 }
+
+/// What the writes of bounded reach (`void_unknown_writes(Some(reach))`) did to the held metadata fills since boot.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) struct BoundedCounts {
+    /// Calls that cut only the spans the reach and its physical aliases meet.
+    pub cuts: u64,
+    /// Calls whose aliases could not be proven (`WriterProof::aliases_of` said None): every held fill was dropped, as an unbounded write drops them.
+    pub whole: u64,
+    /// Held fill pieces kept past a call, and held fill pieces a reach or an alias met (dropped), summed over the calls.
+    pub kept: u64,
+    pub met: u64,
+    /// Lines printed, under `BOUNDED_LINE_CAP`.
+    pub lines: u32,
+}
+
+/// The most `dcc fills: bounded` lines a session prints.
+const BOUNDED_LINE_CAP: u32 = 16;
+/// The most `dcc claim_dating` lines a session prints.
+const CLAIM_LINE_CAP: u32 = 16;
+/// The most `dcc comp_to_single` lines a session prints.
+pub(in crate::gpu::native_frame::images) const COMP_LINE_CAP: u32 = 32;
 
 /// The most first-bind lines (`DccStart`) printed in a session.
 const START_LINE_CAP: u32 = 128;
@@ -782,6 +837,7 @@ impl MetaWrites {
             && self.map_gen_seen == 0 && self.event_seen == 0
             && self.proven_checks == 0 && self.said_fill == [false; 2] && self.drop_causes.is_empty()
             && self.superseding.is_empty() && self.superseded == 0 && self.stale_retired == 0
+            && self.claim_lines == 0 && self.comp_lines == 0 && self.bounded == BoundedCounts::default() && self.compose_frame == (0, 0)
     }
 }
 
@@ -919,11 +975,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // Only a CPU-writable direct backing with no import alias keeps a claim: an import view's writers set no mark here.
         // The claim's stamp follows one take of the range's marks (`WriterProof::date_marks`): the CPU's writes from before the fill are dated before
         // it, so only a store after the take marks the claim. No take: the stamp above stands and a mark from before refuses it, never assumed clean.
-        let claim = match (proof, backing) {
-            (Proof::Unproven(why::FILL_CPU_WRITABLE), Some(b)) if !alias => watch.map(|s| (b, writers.date_marks_since(lo, hi, s).unwrap_or(s))),
-            _ => None,
+        let (claim, dating) = match (proof, backing) {
+            (Proof::Unproven(why::FILL_CPU_WRITABLE), Some(b)) if !alias => match watch {
+                Some(s) => {
+                    let date = writers.date_marks_since(lo, hi, s);
+                    (Some((b, date.unwrap_or(s))), Some((s, date)))
+                }
+                None => (None, None),
+            },
+            _ => (None, None),
         };
-        let carried = Carried { lo, hi, stamp, proof, generation, watch: claim };
+        let carried = Carried { lo, hi, stamp, proof, generation, watch: claim, dating };
         let parts = match proof {
             Proof::Unproven(why::FILL_BACKING_UNKNOWN) => carried.split_backing(writers, watch),
             _ => None,
@@ -1039,6 +1101,116 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         Err(Refusal::MapMoved.name())
+    }
+
+    /// The text of the trace line for a carried fill dropped as `cpu_marked` (`claim_dating_line`): the span and its pages, how the claim was dated (the undated
+    /// stamp it began at, and the number of the take that dated it, or `none` when no take answered, so a mark from before the claim refuses it), the claim's
+    /// stamp now, the fill's own stamp, the watch ledger's number when it was judged, and what the proof of the span was. Pure.
+    pub(in crate::gpu::native_frame::images) fn claim_dating_text(c: &Carried, judged_at: u64, watch_now: Option<u64>) -> String {
+        let num = |v: Option<u64>| v.map_or("-".to_string(), |v| v.to_string());
+        let pages = (c.hi.saturating_sub(c.lo) + (c.lo & 0xFFF)).div_ceil(0x1000);
+        let (since, take) = match c.dating {
+            Some((since, take)) => (Some(since), take),
+            None => (None, None),
+        };
+        let proof = match c.proof {
+            Proof::Protected(_) => "protected",
+            Proof::Unproven(r) => r,
+        };
+        format!("NFRAME LIVE dcc claim_dating cpu_marked span={:#x}..{:#x} pages={pages} first_page={:#x} dated={} take={} since={} claim_stamp={} fill_stamp={} judged_at={judged_at} watch_now={} proof={proof}",
+            c.lo, c.hi, c.lo & !0xFFF, if take.is_some() { "yes" } else if since.is_some() { "no" } else { "noclaim" }, num(take), num(since),
+            num(c.watch.map(|w| w.1)), c.stamp, num(watch_now))
+    }
+
+    /// One capped line (`CLAIM_LINE_CAP`) for a carried fill the write watch refused as `cpu_marked`: whether its claim was dated, by which take, and the stamps
+    /// the mark is judged against, so the next run says whether the mark is a write from before the claim that was never dated (`dated=no`), another consumer's take (the
+    /// take number is below another take's), or a later write. Refusal path only; reads nothing from guest memory.
+    fn claim_dating_line(&mut self, c: &Carried, now: u64) {
+        if self.refills.meta_writes.claim_lines >= CLAIM_LINE_CAP {
+            return;
+        }
+        self.refills.meta_writes.claim_lines += 1;
+        let kernel = KernelWriters;
+        let writers: &dyn WriterProof = match self.refills.meta_writes.writers.as_deref() {
+            Some(w) => w,
+            None => &kernel,
+        };
+        let watch_now = writers.watch_stamp();
+        crate::info!("{}", Self::claim_dating_text(c, now, watch_now));
+    }
+
+    /// `NFRAME LIVE dcc comp_to_single <composed|refused> ...`: the trace of a whole 0x10 fill at a colour target's bind (`planes.rs::target_comp_to_single`), under
+    /// `COMP_LINE_CAP`, then one line naming the cap. The fill's index and word, its metadata, the target (base, format, size, layers, levels, swizzle mode), the binding
+    /// command, and the measured cost of the compose against the frame's allowance (`dcccompose::Measure`). Pure text; refusal and success paths only.
+    pub(in crate::gpu::native_frame::images) fn comp_to_single_line(result: &Result<usize, &'static str>, index: u32, word: u32, meta: (u64, u64), t: &TargetSpec, cmd: &str,
+        measure: Option<&super::dcccompose::Measure>) -> String {
+        let outcome = match result {
+            Ok(tiles) => format!("composed tiles={tiles}"),
+            Err(why) => format!("refused reason={why}"),
+        };
+        let cost = match measure {
+            Some(m) => format!("copy_calls={} regions={} tiles={} scratch_bytes={} region_bytes={} need={} allowance={} taken_this_frame={} grid={:?} fits={}",
+                m.cost.calls, m.cost.regions, m.cost.tiles, m.cost.scratch_bytes, m.cost.region_bytes, m.cost.need(), m.allowance, m.taken, m.grid, m.fits()),
+            None => "cost=unmeasured".to_string(),
+        };
+        format!("NFRAME LIVE dcc comp_to_single {outcome} fill=#{index} word={word:#010x} meta={:#x}+{:#x} target={:#x} {:?} {}x{} x{} lv{} sw_mode {} by {cmd} consumer=later(at bind) {cost}",
+            meta.0, meta.1, t.base, t.format, t.width, t.height, t.layers, t.levels, t.sw_mode)
+    }
+
+    /// The colour a whole comp to single fill gives an image whose data bytes are the game's own CPU-side data: the image `e` holds one proven one-byte fill over all of its
+    /// memory (`fill_over`: a recorded dispatch's fill, the byte known to the engine, never read back from the GPU) that a clear of the image's format makes exactly
+    /// (`fill_clear_value`: byte 0 in any format, byte 0xFF in a unorm, srgb, sint or uint format; any other byte, and 0xFF in a float format, is no exact clear).
+    /// Every block's first texel is then that byte repeated, so every texel of the image is the value: one `vkCmdClearColorImage`. None: the bytes are not such a
+    /// fill (the copies-only compose then reads them from the image). Returns the byte and the value. Cost: one search of the held fills.
+    pub(in crate::gpu::native_frame::images) fn single_fill_value(&self, e: &Entry) -> Option<(u8, vk::ClearColorValue)> {
+        let (base, len) = e.range?;
+        let end = base.checked_add(len).filter(|end| *end > base)?;
+        if !e.aspect.contains(vk::ImageAspectFlags::COLOR) {
+            return None;
+        }
+        let byte = self.fill_over(base, end)?;
+        fill_clear_value(e.format, byte).ok().map(|value| (byte, value))
+    }
+
+    /// [`NativeImages::single_fill_value`] for the texture `s` whose metadata a whole 0x10 fill covers (the texture twin): its data bytes (the layers of its layout from the T#'s
+    /// base) are one held one-byte fill a clear of the T#'s format makes exactly. Err names the case that is not it. For the texture bind (`tsharp.rs`): with this the texture's
+    /// first contents are that clear value and the DCC start hole is gone. Cost: one metadata lookup and one search of the held fills.
+    pub(in crate::gpu::native_frame::images) fn texture_single_fill_value(&self, s: &TextureSpec) -> Result<(u8, vk::ClearColorValue), &'static str> {
+        if !self.retirement.live_retire || s.dim != Dim::D2 || s.samples != 1 {
+            return Err("shape");
+        }
+        let (lo, size) = texture_dcc_meta(s)?;
+        let hi = lo.checked_add(size).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
+        let metaclear::Found::Whole(f) = self.refills.meta.find(lo, hi) else { return Err("no_whole_fill") };
+        if (f.lo, f.hi, f.word) != (lo, hi, 0x1010_1010) {
+            return Err("fill_not_exact_single");
+        }
+        self.carried_stale_overlap(lo, hi)?;
+        let layout = s.layout.as_ref().map_err(|_| "data_layout")?;
+        let bytes = layout.slice_size.checked_mul(u64::from(s.layers)).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
+        let end = s.t.base.checked_add(bytes).filter(|end| *end > s.t.base).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
+        let byte = self.fill_over(s.t.base, end).ok_or("data_not_a_byte_fill")?;
+        fill_clear_value(s.format, byte).map(|value| (byte, value))
+    }
+
+    /// `NFRAME LIVE dcc comp_to_single cleared ...`: the trace of a whole 0x10 fill of a colour target taken as a clear (`single_fill_value`): the colour is the held byte fill's.
+    pub(in crate::gpu::native_frame::images) fn comp_to_single_clear_line(index: u32, word: u32, meta: (u64, u64), t: &TargetSpec, cmd: &str, byte: u8, bits: [u32; 4]) -> String {
+        format!("NFRAME LIVE dcc comp_to_single cleared fill=#{index} word={word:#010x} meta={:#x}+{:#x} target={:#x} {:?} {}x{} x{} lv{} sw_mode {} by {cmd} data_fill_byte={byte:#04x} value={bits:08x?} cost=one_clear",
+            meta.0, meta.1, t.base, t.format, t.width, t.height, t.layers, t.levels, t.sw_mode)
+    }
+
+    /// Prints one `comp_to_single_line` under its cap (`COMP_LINE_CAP`).
+    pub(in crate::gpu::native_frame::images) fn comp_to_single_trace(&mut self, line: String) {
+        let w = &mut self.refills.meta_writes;
+        if w.comp_lines >= COMP_LINE_CAP {
+            if w.comp_lines == COMP_LINE_CAP {
+                w.comp_lines += 1;
+                crate::info!("NFRAME LIVE dcc comp_to_single: {COMP_LINE_CAP} lines printed, later ones are not (cap)");
+            }
+            return;
+        }
+        w.comp_lines += 1;
+        crate::info!("{line}");
     }
 
     /// A held image may still depend on a fill after a bind consumes its record.
@@ -1207,6 +1379,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     }
                     Err(cause) => {
                         if c.watch.is_some() { self.refills.meta_writes.watch_refused += 1 }
+                        if cause == crate::mem::cell_watch::Refusal::Marked.name() {
+                            self.claim_dating_line(&c, now);
+                        }
                         self.drop_carried(lo, hi, Some(reason), cause, Some(c.stamp), now);
                         dropped += 1;
                         continue;
@@ -1801,6 +1976,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// A write of unknown extent (`ImageStore::memory_write_unknown`), or, with `reach`, of commands that could have written only those spans
     /// (`memory_write_unknown_reach`: every unknown cause of the call had a bounded reach, `Unrun::unbounded` is 0). The legacy cache
     /// still drops its summaries because a virtual range alone does not describe every physical alias. A's history uses H's projected cuts.
+    ///
+    /// The held metadata (fills in `refills.meta`, what the engine knows of each surface's metadata in `meta_states`) follows the same rule as a recorded
+    /// write over the bytes (`void_memory`): with a bounded reach, only the bytes the reach meets, or a physical alias of the reach in this map generation
+    /// (`WriterProof::aliases_of`, the projection the history uses), end. A fill the reach cannot have written stays held. A write that may have reached
+    /// anywhere (`None`), or whose aliases cannot be proven, ends every held fill as before, and raises `unknown` only when unbounded.
     pub(in crate::gpu::native_frame::images) fn void_unknown_writes(&mut self, reach: Option<&RangeSet>) {
         for e in self.active.surfaces.values_mut() {
             e.stencil_absorbed = false;
@@ -1810,20 +1990,78 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         self.stencil_meta_forget(None);
         self.refills.fills.clear();
-        self.refills.meta_writes.probe_note(0, u64::MAX, if reach.is_some() { "bounded-reset-all" } else { "unbounded-reset-all" }, None);
-        self.refills.meta = metaclear::Pending::default();
-        self.meta_reset_all();
+        let aliases = reach.and_then(|spans| self.reach_aliases(spans));
+        match (&aliases, reach) {
+            (Some(aliases), Some(spans)) => self.bounded_meta_cut(spans, aliases),
+            _ => {
+                self.refills.meta_writes.probe_note(0, u64::MAX, if reach.is_some() { "bounded-reset-all" } else { "unbounded-reset-all" }, None);
+                if reach.is_some() && self.retirement.live_retire {
+                    self.refills.meta_writes.bounded.whole += 1;
+                }
+                self.refills.meta = metaclear::Pending::default();
+                self.meta_reset_all();
+            }
+        }
         match reach {
-            Some(spans) => spans.spans().for_each(|(lo, hi)| {
-                self.refills.meta_writes.probe_note(lo, hi, "bounded-reach", None);
-                self.meta_writes_note(lo, hi);
-            }),
+            Some(spans) => {
+                spans.spans().for_each(|(lo, hi)| {
+                    self.refills.meta_writes.probe_note(lo, hi, "bounded-reach", None);
+                    self.meta_writes_note(lo, hi);
+                });
+                // A physical alias of the reach was written too: a texture over it is booked as the reach's is.
+                for &(lo, hi) in aliases.iter().flatten() {
+                    self.refills.meta_writes.probe_note(lo, hi, "bounded-alias", None);
+                    self.meta_writes_note(lo, hi);
+                }
+            }
             None => self.meta_writes_unknown(),
         }
         self.invalidate_unknown_depth_writes();
         self.invalidate_unknown_color_writes();
         self.drop_all_lends();
         self.dcc_unknown_write();
+    }
+
+    /// The guest spans that are another view of the physical bytes under the spans of `reach`, in the map generation now: None when any span's views cannot be
+    /// proven (`WriterProof::aliases_of`). Cost: one memory manager lock per span, on the refusal path only (a command skipped with a bounded reach).
+    fn reach_aliases(&self, reach: &RangeSet) -> Option<Vec<(u64, u64)>> {
+        // A replay run drops its fills at each frame start and is judged by its own rules: it keeps the whole drop.
+        if !self.retirement.live_retire {
+            return None;
+        }
+        let kernel = KernelWriters;
+        let writers: &dyn WriterProof = match self.refills.meta_writes.writers.as_deref() {
+            Some(w) => w,
+            None => &kernel,
+        };
+        let mut out = Vec::new();
+        for (lo, hi) in reach.spans() {
+            out.extend(writers.aliases_of(lo, hi)?);
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+
+    /// The cut of a bounded unknown write: the held fills and metadata states over the reach and its aliases end (as `void_memory` ends them over a recorded
+    /// write), the ones elsewhere stay. One capped line says how many of each.
+    fn bounded_meta_cut(&mut self, reach: &RangeSet, aliases: &[(u64, u64)]) {
+        let cut: Vec<(u64, u64)> = reach.spans().chain(aliases.iter().copied()).collect();
+        let met: usize = cut.iter().map(|&(lo, hi)| self.refills.meta.runs_meeting(lo, hi).len()).sum();
+        for &(lo, hi) in &cut {
+            self.refills.meta.subtract(lo, hi);
+            self.meta_reset_over(lo, hi);
+        }
+        let kept = self.refills.meta.len();
+        let b = &mut self.refills.meta_writes.bounded;
+        b.cuts += 1;
+        b.kept += kept as u64;
+        b.met += met as u64;
+        if (kept > 0 || met > 0) && b.lines < BOUNDED_LINE_CAP {
+            b.lines += 1;
+            crate::info!("NFRAME LIVE dcc fills: bounded unknown write kept {kept} held fill pieces and cut {met} the reach meets ({} reach spans, {} alias spans)",
+                reach.spans().count(), aliases.len());
+        }
     }
 
     /// One line per (texture, reason), 64 a session, then one line naming the cap (nothing is dropped silently).
@@ -1924,52 +2162,63 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         crate::info!("NFRAME LIVE dcc_probe held_clear {cmd} base={base:#x} held={lo:#x}..{hi:#x} reader_base_size={reader:x?} range={:x?} fill={f:x?} decision={decision:?}", e.range);
     }
 
-    /// A uniform comp-to-single fill supplies *keys*, never texels. The data upload still has to
-    /// succeed and the existing compose gathers a different first texel for each 256-byte block.
-    /// Only one complete 2D cell here: composing an unuploaded level would read undefined texels.
-    #[cfg(test)]
-    fn reference_pending_single(&self, arena: &dyn Arena, s: &TextureSpec) -> Option<Box<Compose>> {
-        if !self.retirement.live_retire || self.refills.meta_writes.unknown != 0 || s.dim != Dim::D2 || (s.levels, s.layers, s.samples) != (1, 1, 1) {
-            return None;
+    /// The compose of a texture whose metadata a whole comp-to-single (0x10) fill covers: every tile of every level takes the colour of the first texel of the
+    /// 256 byte block it lies in (`dcccompose.rs`: copies only, no shader, no CPU decode). A fill of 0x10 supplies *keys*, never texels: the texels are the data bytes
+    /// the held image gets from the arena, so the compose is only taken where those bytes are the device's own complete write (`touched` covers them, the arena's
+    /// device write is whole or already retired) and the compose can read them back from the same image (`refill.rs::held_single` checks the held cell and the
+    /// refill plan). Err names the case that kept the hole, for the trace; the caller takes None.
+    /// Cost: once per held image refreshed under a pending 0x10 fill: one metadata lookup, one pass over its tiles (`dcckeymap::walk`, three table lookups a tile).
+    pub(in crate::gpu::native_frame::images) fn pending_single_why(&self, arena: &dyn Arena, s: &TextureSpec) -> Result<Box<Compose>, &'static str> {
+        if !self.retirement.live_retire || s.dim != Dim::D2 || s.samples != 1 {
+            return Err("shape");
         }
-        let (lo, size) = texture_dcc_meta(s).ok()?;
-        let hi = lo.checked_add(size)?;
-        let metaclear::Found::Whole(f) = self.refills.meta.find(lo, hi) else { return None };
-        if (f.lo, f.hi, f.word) != (lo, hi, 0x1010_1010) || dcckeymap::aligned_base(lo) != lo
-            || self.carried_stale_overlap(lo, hi).is_err() {
-            return None;
+        // The refresh uploads the cell it was asked for: the compose reads the first texel of every block from the image, so every cell it writes must be one the same
+        // refresh uploads (a cell nobody uploaded holds undefined texels). The held-image refresh (`refill.rs::held_single`) asks for the one cell of a one level, one layer
+        // texture; a longer chain or an array is composed only when that refresh names its view (its change is in the report, not this file).
+        if (s.levels, s.layers) != (1, 1) {
+            return Err("cells_beyond_the_first");
         }
-        let layout = s.layout.as_ref().ok()?;
+        let (lo, size) = texture_dcc_meta(s)?;
+        let hi = lo.checked_add(size).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
+        let metaclear::Found::Whole(f) = self.refills.meta.find(lo, hi) else { return Err("no_whole_fill") };
+        if (f.lo, f.hi, f.word) != (lo, hi, 0x1010_1010) || dcckeymap::aligned_base(lo) != lo {
+            return Err("fill_not_exact_single");
+        }
+        self.carried_stale_overlap(lo, hi)?;
+        let layout = s.layout.as_ref().map_err(|_| "data_layout")?;
         let base = s.t.base;
-        let data = GuestRange { base, len: layout.slice_size };
-        let end = base.checked_add(data.len)?;
+        let bytes = layout.slice_size.checked_mul(u64::from(s.layers)).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
+        let data = GuestRange { base, len: bytes };
+        let end = base.checked_add(bytes).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
         if data.len == 0 || (base < hi && lo < end) || layout.repack || arena.non_resident(data)
             || arena.save_hole(data).is_some() || self.refills.voided.overlaps(base, end)
             || self.contents.ledger.homes.has_skipped_writer(base, end) || self.fill_over(base, end).is_some()
             || !self.refills.meta_writes.touched.covers(base, end) || !arena.device_wrote(data)
             || self.two_homes(arena, base, base, end) {
-            return None;
+            return Err("data_bytes_not_the_devices_own");
         }
         // Live buffers have no per-write ordering stamps. Require the device's own complete
         // pending span or an already retired write (ordinary upload then checks the host read).
-        let pending = arena.gpu_pending_write_pieces(data)?;
+        let pending = arena.gpu_pending_write_pieces(data).ok_or("data_pending_unknown")?;
         if !pending.is_empty() && !pending.contains(&(base, end)) {
-            return None;
+            return Err("data_pending_partial");
         }
-        let shape = dcc_shape(s)?;
-        let keys = vec![0x10; usize::try_from(size).ok()?];
-        let walked = dcckeymap::walk(&shape, &keys, 0).ok()?;
-        match keys_decide(s, &shape, &walked, &Err(metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD)).ok()? {
-            KeysMade::Compose(c) => Some(c),
-            _ => None,
-        }
+        let shape = dcc_shape(s).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
+        uniform_single_compose(&shape, size).map_err(|(why, _)| why)
     }
 
-    /// The previous refill caller still asks for a block compose. Native
-    /// recording needs a producer of logical colors. Keep its optional
-    /// shortcut unavailable until C switches to the receipt path.
-    pub(super) fn pending_single(&self, _: &dyn Arena, _: &TextureSpec) -> Option<Box<Compose>> {
-        None
+    /// The reference decoder's use of the compose (`texture_dcc_from_keys`, tests only): one complete 2D cell, no command of unknown extent since boot.
+    #[cfg(test)]
+    fn reference_pending_single(&self, arena: &dyn Arena, s: &TextureSpec) -> Option<Box<Compose>> {
+        if self.refills.meta_writes.unknown != 0 || (s.levels, s.layers) != (1, 1) {
+            return None;
+        }
+        self.pending_single(arena, s)
+    }
+
+    /// [`NativeImages::pending_single_why`] for the held-image refresh (`refill.rs::held_single`): the compose, or None (the named refusal of the refresh stays).
+    pub(super) fn pending_single(&self, arena: &dyn Arena, s: &TextureSpec) -> Option<Box<Compose>> {
+        self.pending_single_why(arena, s).ok()
     }
 
     /// A pending clear that supplies no color must keep its named refusal.
@@ -2163,7 +2412,7 @@ pub(in crate::gpu::native_frame::images) fn cpu_meta_word(arena: &dyn Arena, s: 
 }
 
 /// What `dcckeymap::walk` needs of a texture: its texel layout's levels and tail, the element size, mode and pipe alignment. None: the layout is not proven.
-fn dcc_shape(s: &TextureSpec) -> Option<dcckeymap::Shape> {
+pub(in crate::gpu::native_frame::images) fn dcc_shape(s: &TextureSpec) -> Option<dcckeymap::Shape> {
     let layout = s.layout.as_ref().ok()?;
     let levels = layout.mips.len() as u32;
     if levels != s.levels {
@@ -2195,18 +2444,10 @@ fn uniform_rule(s: &TextureSpec, first: u8, register: &Result<vk::ClearColorValu
     }
 }
 
-/// The answer for the keys of every tile of the image (`dcckeymap::Walked`).
-fn keys_decide(s: &TextureSpec, shape: &dcckeymap::Shape, w: &dcckeymap::Walked, register: &Result<vk::ClearColorValue, &'static str>) -> Result<KeysMade, (&'static str, String)> {
-    let distinct: Vec<u8> = (0..=255u8).filter(|&b| w.seen[b as usize]).collect();
-    let Some(&first) = distinct.first() else { return Err((metaclear::name::EXTENT_UNPROVEN, String::new())) };
-    // Tiles of one key that is not comp to single: the rule of fixlive5 on that key (padding keys no tile reads do not count).
-    if distinct.len() == 1 && first != 0x10 {
-        return uniform_rule(s, first, register);
-    }
-    if let Some((key, at)) = w.first_bad {
-        return Err((why::BLOCK_ENCODED, format!(" (key {key:#04x} at +{at:#x})")));
-    }
-    let (tw, th) = w.tile;
+/// The tiles of comp to single keys of a walk (one tile each, clipped to the level) and the first texel of the 256 byte block each lies in (`dcckeymap::block_origin`).
+/// A comp to single key in a mip tail level has no place for its block (`dcckeymap::TAIL_UNADDRESSED`).
+fn singles_of(shape: &dcckeymap::Shape, w: &dcckeymap::Walked) -> Result<(Vec<Rect>, Vec<(u32, u32)>), (&'static str, String)> {
+    let (tw, _) = w.tile;
     let elem_log2 = shape.bytes.trailing_zeros();
     let (mut singles, mut origins) = (Vec::new(), Vec::new());
     if w.seen[0x10] {
@@ -2224,6 +2465,55 @@ fn keys_decide(s: &TextureSpec, shape: &dcckeymap::Shape, w: &dcckeymap::Walked,
             }
         }
     }
+    Ok((singles, origins))
+}
+
+/// The compose of an image every one of whose keys is comp to single (a whole fill of 0x10 over its metadata of `meta_size` bytes): every tile takes the
+/// colour of the first texel of its block (`dcccompose.rs`). The keys' places are walked as for any other keys (`dcckeymap::walk` over `meta_size` bytes of 0x10)
+/// so the tile list is the one a game's own 0x10 keys give; no byte of guest memory is read. Err: the walk's refusal (`MODE_UNADDRESSED` for another swizzle
+/// mode or a multisampled surface, `TAIL_UNADDRESSED` for a mip tail level, `EXTENT_UNPROVEN` for an element size with no block rule) and a detail.
+pub(in crate::gpu::native_frame::images) fn uniform_single_compose(shape: &dcckeymap::Shape, meta_size: u64) -> Result<Box<Compose>, (&'static str, String)> {
+    let len = usize::try_from(meta_size).map_err(|_| (metaclear::name::EXTENT_UNPROVEN, String::new()))?;
+    let keys = vec![0x10u8; len];
+    let walked = dcckeymap::walk(shape, &keys, 0).map_err(|refusal| (refusal, String::new()))?;
+    let (singles, origins) = singles_of(shape, &walked)?;
+    if singles.is_empty() {
+        return Err((metaclear::name::EXTENT_UNPROVEN, String::new()));
+    }
+    Ok(Box::new(Compose { clears: Vec::new(), singles, origins, tile: walked.tile }))
+}
+
+/// What `dcckeymap::walk` needs of a colour target's image: its first level (or chain, as the entry's layout gives it), element size, mode and pipe alignment (the
+/// metadata bind's PIPE_ALIGNED). None: the layout is not proven.
+pub(in crate::gpu::native_frame::images) fn target_shape(t: &TargetSpec, e: &Entry, pipe_aligned: bool) -> Option<dcckeymap::Shape> {
+    let bytes = format_table::aspect_bytes(t.format, vk::ImageAspectFlags::COLOR)?;
+    let (levels, first_tail, mips) = if t.levels <= 1 {
+        (1, 1, vec![(t.width.max(1), t.height.max(1))])
+    } else {
+        let layout = e.layout.as_ref().ok()?;
+        let levels = layout.mips.len() as u32;
+        if levels != t.levels {
+            return None;
+        }
+        let first_tail = layout.mips.iter().position(|m| m.tail.is_some()).map_or(levels, |i| i as u32);
+        (levels, first_tail, layout.mips.iter().map(|m| (m.texel_w.max(1), m.texel_h.max(1))).collect())
+    };
+    Some(dcckeymap::Shape { width: t.width, height: t.height, layers: t.layers, levels, bytes, sw_mode: t.sw_mode, samples: t.samples, pipe_aligned, first_tail, mips })
+}
+
+/// The answer for the keys of every tile of the image (`dcckeymap::Walked`).
+fn keys_decide(s: &TextureSpec, shape: &dcckeymap::Shape, w: &dcckeymap::Walked, register: &Result<vk::ClearColorValue, &'static str>) -> Result<KeysMade, (&'static str, String)> {
+    let distinct: Vec<u8> = (0..=255u8).filter(|&b| w.seen[b as usize]).collect();
+    let Some(&first) = distinct.first() else { return Err((metaclear::name::EXTENT_UNPROVEN, String::new())) };
+    // Tiles of one key that is not comp to single: the rule of fixlive5 on that key (padding keys no tile reads do not count).
+    if distinct.len() == 1 && first != 0x10 {
+        return uniform_rule(s, first, register);
+    }
+    if let Some((key, at)) = w.first_bad {
+        return Err((why::BLOCK_ENCODED, format!(" (key {key:#04x} at +{at:#x})")));
+    }
+    let (tw, th) = w.tile;
+    let (singles, origins) = singles_of(shape, w)?;
     let mut clears = Vec::new();
     for key in [0x00u8, 0x40, 0x80, 0xC0] {
         if !w.seen[key as usize] {
@@ -2273,7 +2563,7 @@ mod package_e_tests {
     fn carried_metadata_rechecks_the_original_backing_after_a_map_race() {
         let backing = DirectBacking { physical: 0x3000, len: 64, lifetime: 1, exposure: 2 };
         let fill = Carried { lo: 0x2000, hi: 0x2040, stamp: 1, proof: Proof::Unproven(why::FILL_CPU_WRITABLE),
-            generation: 3, watch: Some((backing, 7)) };
+            generation: 3, watch: Some((backing, 7)), dating: None };
         let mut store = NativeImages::new();
         store.refills.meta_writes.writers = Some(Box::new(Watch { map: AtomicU64::new(3), remapped: false }));
         assert_eq!(store.carried_watch(&fill), Ok(((backing, 10), 4)));
@@ -2425,5 +2715,116 @@ mod watch_tests {
         assert!(!refill.selects(0x40, 89));
         assert!(!refill.selects(0x10, 90));
         assert!(refill.selects(0x40, 90));
+    }
+}
+
+/// live17 unit D (n20dq): a bounded unknown write keeps the metadata fills it cannot meet, and the claim of a `cpu_marked` drop is dated in a trace line.
+/// Made-up memory reports only (`WriterProof`); no device.
+#[cfg(test)]
+mod dq_tests {
+    use super::*;
+
+    /// A made-up kernel: no direct backing, no watch, and the physical aliases its test names (None: not provable).
+    struct Aliases(Option<Vec<(u64, u64)>>);
+
+    impl WriterProof for Aliases {
+        fn generation(&self) -> u64 { 1 }
+        fn backing(&self, _: u64, _: u64) -> Option<crate::mem::DirectBacking> { None }
+        fn current(&self, _: &[crate::mem::DirectBacking]) -> Vec<bool> { Vec::new() }
+        fn aliases_of(&self, _: u64, _: u64) -> Option<Vec<(u64, u64)>> { self.0.clone() }
+    }
+
+    const A: (u64, u64) = (0x10_0000, 0x10_1000);
+    const B: (u64, u64) = (0x20_0000, 0x20_1000);
+
+    fn held(aliases: Option<Vec<(u64, u64)>>, live: bool) -> NativeImages<ImageCensusOnly> {
+        let mut im = NativeImages::<ImageCensusOnly>::with_diagnostics();
+        im.retirement.live_retire = live;
+        im.refills.meta_writes.writers = Some(Box::new(Aliases(aliases)));
+        im.refills.meta.add(A.0, A.1, 0x4040_4040);
+        im.refills.meta.add(B.0, B.1, 0x8080_8080);
+        im
+    }
+
+    fn reach(lo: u64, hi: u64) -> RangeSet {
+        let mut r = RangeSet::default();
+        r.add(lo, hi);
+        r
+    }
+
+    fn whole(im: &NativeImages<ImageCensusOnly>, r: (u64, u64)) -> bool {
+        matches!(im.refills.meta.find(r.0, r.1), metaclear::Found::Whole(_))
+    }
+
+    /// Item 1: the reach meets one fill; the other stays, and the unbounded counter is not raised.
+    #[test]
+    fn a_bounded_reach_keeps_the_fill_it_cannot_meet() {
+        let mut im = held(Some(Vec::new()), true);
+        im.void_unknown_writes(Some(&reach(A.0 + 0x10, A.0 + 0x20)));
+        // The fill the reach meets is cut where the reach lies (what a recorded write there leaves, `void_memory`): the bytes it did not reach stay a fill, the whole is gone.
+        assert!(!whole(&im, A) && matches!(im.refills.meta.find(A.0, A.1), metaclear::Found::Partial(_)));
+        assert!(matches!(im.refills.meta.find(A.0 + 0x10, A.0 + 0x20), metaclear::Found::None), "the bytes the reach meets are not held");
+        assert!(matches!(im.refills.meta.find(A.0, A.0 + 0x10), metaclear::Found::Whole(_)) && matches!(im.refills.meta.find(A.0 + 0x20, A.1), metaclear::Found::Whole(_)));
+        assert!(whole(&im, B), "the fill the reach cannot meet is kept");
+        assert_eq!(im.refills.meta_writes.unknown, 0);
+        let b = &im.refills.meta_writes.bounded;
+        assert_eq!((b.cuts, b.whole, b.kept, b.met), (1, 0, 3, 1), "the pieces left of A (two) and B (one) are kept; the reach met one fill");
+    }
+
+    /// Item 1: a physical alias of the reach is met too.
+    #[test]
+    fn a_physical_alias_of_the_reach_ends_the_fill_it_meets() {
+        let mut im = held(Some(vec![B]), true);
+        im.void_unknown_writes(Some(&reach(A.0 + 0x10, A.0 + 0x20)));
+        assert!(matches!(im.refills.meta.find(B.0, B.1), metaclear::Found::None), "the alias met B: it is gone");
+        assert!(matches!(im.refills.meta.find(A.0, A.0 + 0x10), metaclear::Found::Whole(_)), "A's bytes outside the reach stay");
+        let b = &im.refills.meta_writes.bounded;
+        assert_eq!((b.cuts, b.whole, b.met, b.kept), (1, 0, 2, 2), "the reach met one fill and its alias the other");
+    }
+
+    /// Item 1, must change nothing: aliases that cannot be proven, or an unbounded write, end every held fill as before; only the unbounded one raises `unknown`.
+    #[test]
+    fn unproven_aliases_and_unbounded_writes_end_every_fill() {
+        let mut im = held(None, true);
+        im.void_unknown_writes(Some(&reach(A.0 + 0x10, A.0 + 0x20)));
+        assert!(im.refills.meta.is_empty());
+        assert_eq!((im.refills.meta_writes.bounded.whole, im.refills.meta_writes.unknown), (1, 0));
+        let mut im = held(Some(Vec::new()), true);
+        im.void_unknown_writes(None);
+        assert!(im.refills.meta.is_empty());
+        assert_eq!(im.refills.meta_writes.unknown, 1);
+        // A replay run keeps no live record: its whole drop and an empty record, as before.
+        let mut im = held(Some(Vec::new()), false);
+        im.void_unknown_writes(Some(&reach(A.0 + 0x10, A.0 + 0x20)));
+        assert!(im.refills.meta.is_empty());
+        assert_eq!(im.refills.meta_writes.bounded, BoundedCounts::default());
+    }
+
+    fn claim(dating: Option<(u64, Option<u64>)>) -> Carried {
+        let backing = crate::mem::DirectBacking { physical: 0x3000, len: 0x2000, lifetime: 1, exposure: 0 };
+        Carried { lo: 0x10ea_83f0_00, hi: 0x10ea_8410_00, stamp: 12, proof: Proof::Unproven(why::FILL_CPU_WRITABLE), generation: 1, watch: Some((backing, 9)), dating }
+    }
+
+    /// Item 3: the line says whether the claim was dated, the take, the claim stamp and the mark stamp (the stamp the fill was judged at).
+    #[test]
+    fn the_cpu_marked_trace_dates_the_claim() {
+        let line = NativeImages::<ImageCensusOnly>::claim_dating_text(&claim(Some((5, Some(9)))), 20, Some(31));
+        assert!(line.contains("cpu_marked") && line.contains("dated=yes take=9 since=5 claim_stamp=9 fill_stamp=12 judged_at=20 watch_now=31"), "{line}");
+        assert!(line.contains("pages=2 first_page=0x10ea83f000"), "{line}");
+        let line = NativeImages::<ImageCensusOnly>::claim_dating_text(&claim(Some((5, None))), 20, None);
+        assert!(line.contains("dated=no take=- since=5") && line.contains("watch_now=-"), "{line}");
+        let line = NativeImages::<ImageCensusOnly>::claim_dating_text(&claim(None), 20, None);
+        assert!(line.contains("dated=noclaim"), "{line}");
+    }
+
+    /// Item 3: the line is capped.
+    #[test]
+    fn the_cpu_marked_trace_is_capped() {
+        let mut im = NativeImages::<ImageCensusOnly>::with_diagnostics();
+        im.refills.meta_writes.writers = Some(Box::new(Aliases(None)));
+        for _ in 0..CLAIM_LINE_CAP + 5 {
+            im.claim_dating_line(&claim(Some((5, None))), 20);
+        }
+        assert_eq!(im.refills.meta_writes.claim_lines, CLAIM_LINE_CAP);
     }
 }

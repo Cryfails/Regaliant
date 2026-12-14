@@ -1212,3 +1212,363 @@ fn n20d_the_booking_command_is_kept_with_each_touched_range() {
     assert!(im.refills.meta_writes.booked.is_empty());
     assert_eq!(im.dcc_booked_by(s.t.base), None);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// live17 unit D (n20dq): a whole comp to single (0x10) fill of a colour target or a texture is composed with Vulkan copies (`dcccompose.rs`) when it fits
+// the device's budget, instead of refused. Made-up device reports only; the copies themselves are recorded on a device (the device tests of `planes.rs`).
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+mod dq {
+    use super::*;
+    use crate::gpu::native_frame::images::refill::dcccompose::{self, Heap, MemoryReport};
+    use crate::gpu::native_frame::images::refill::dcckeymap;
+    use crate::gpu::native_frame::images::refill::dcckeys::{self, Compose};
+    use crate::gpu::native_frame::issue::seam::fakes::{NoteRecorder, OneRun};
+    use crate::gpu::native_frame::issue::seam::{Hole, HoleSink};
+
+    struct Sink;
+    impl HoleSink for Sink {
+        fn hole(&mut self, _h: Hole) {}
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    fn heap(device_local: bool, size: u64, budget: Option<(u64, u64)>) -> Heap {
+        Heap { device_local, size, budget }
+    }
+
+    fn report(heaps: Vec<Heap>) -> MemoryReport {
+        MemoryReport { heaps, max_image_dimension_2d: 16384 }
+    }
+
+    /// The compose of a 64x64 RGBA8 texture whose every key is comp to single, and its metadata bytes.
+    fn single_compose() -> (TextureSpec, Box<Compose>) {
+        let s = spec_at(0x10_bf90_0000, 64, 64);
+        let (_, size) = texture_dcc_meta(&s).expect("extent");
+        let shape = dcckeys::dcc_shape(&s).expect("shape");
+        (s, dcckeys::uniform_single_compose(&shape, size).expect("a comp to single compose"))
+    }
+
+    /// Item 4: the allowance is the device report's: a share of the room of the device local heap with the most room, a named fraction of its size when the
+    /// device reports no budget, and nothing without a device local heap.
+    #[test]
+    fn the_budget_is_the_devices_report_and_not_a_number() {
+        // With VK_EXT_memory_budget: (budget - usage) / SHARE_DIV of the best device local heap; a host heap never counts.
+        let r = report(vec![heap(true, 8 * GIB, Some((2 * GIB, 6 * GIB))), heap(false, 64 * GIB, Some((0, 64 * GIB))), heap(true, GIB, Some((0, GIB)))]);
+        assert_eq!(dcccompose::frame_allowance(&r), 4 * GIB / dcccompose::SHARE_DIV);
+        // Without it: the heap's size over the named fallback.
+        let r = report(vec![heap(true, 8 * GIB, None)]);
+        assert_eq!(dcccompose::frame_allowance(&r), 8 * GIB / dcccompose::NO_BUDGET_DIV);
+        // A heap already past its budget, a host only report, and no report give nothing.
+        assert_eq!(dcccompose::frame_allowance(&report(vec![heap(true, 8 * GIB, Some((7 * GIB, 6 * GIB)))])), 0);
+        assert_eq!(dcccompose::frame_allowance(&report(vec![heap(false, 8 * GIB, None)])), 0);
+        assert_eq!(dcccompose::frame_allowance(&MemoryReport::default()), 0);
+        // A bigger device gives a bigger allowance (not one number).
+        let small = dcccompose::frame_allowance(&report(vec![heap(true, 2 * GIB, None)]));
+        let big = dcccompose::frame_allowance(&report(vec![heap(true, 16 * GIB, None)]));
+        assert!(big > small && small > 0);
+    }
+
+    /// Item 4: the scratch cells are laid in as many columns as the device's image limit lets them; a limit too small for even one tile is no grid.
+    #[test]
+    fn the_scratch_grid_fits_the_devices_image_limit() {
+        assert_eq!(dcccompose::scratch_grid_within(1000, (4, 4), 16384), Some((256, (1024, 16))));
+        assert_eq!(dcccompose::scratch_grid_within(1000, (4, 4), 512), Some((128, (512, 32))));
+        // 259200 tiles of 8x4 (a 4K RGBA16F image): 256 cells a row is 2048 wide and 1013 rows of 4: inside 16384.
+        assert_eq!(dcccompose::scratch_grid_within(259_200, (8, 4), 16384), Some((256, (2048, 4052))));
+        // A limit under the tile: none. No tile: none.
+        assert_eq!(dcccompose::scratch_grid_within(2, (16, 16), 16), None);
+        assert_eq!(dcccompose::scratch_grid_within(0, (4, 4), 16384), None);
+        assert_eq!(dcccompose::scratch_grid_within(5, (4, 4), 0), None);
+    }
+
+    /// Item 4: every tile of a whole 0x10 fill is a single, and each takes the first texel of its 256 byte block; the cost is counted without a device.
+    #[test]
+    fn a_whole_comp_to_single_fill_makes_every_tile_a_single() {
+        let (s, c) = single_compose();
+        assert!(c.clears.is_empty());
+        let texels: u64 = c.singles.iter().map(|r| u64::from(r.w) * u64::from(r.h)).sum();
+        assert_eq!(texels, u64::from(s.t.width) * u64::from(s.t.height), "every texel of the level is in a single tile");
+        for (r, o) in c.singles.iter().zip(&c.origins) {
+            assert_eq!(Some(*o), dcckeymap::block_origin(2, r.x, r.y), "RGBA8 is four bytes a texel");
+        }
+        let cost = dcccompose::cost(&c, 4, None);
+        assert_eq!(cost.tiles, c.singles.len() as u64);
+        assert!(cost.calls > 0 && cost.calls <= 2 * (6 + 6) && cost.regions >= cost.tiles && cost.scratch_bytes > 0);
+        assert_eq!(cost.region_bytes, cost.regions * dcccompose::REGION_BYTES);
+        assert_eq!(cost.need(), cost.scratch_bytes + cost.region_bytes);
+        // A bigger image costs more of both (the count follows the image, not a constant).
+        let big = spec_at(0x10_bf90_0000, 256, 256);
+        let (_, size) = texture_dcc_meta(&big).unwrap();
+        let bigger = dcckeys::uniform_single_compose(&dcckeys::dcc_shape(&big).unwrap(), size).unwrap();
+        assert!(dcccompose::cost(&bigger, 4, None).need() > cost.need());
+    }
+
+    /// Item 4, the refusals the walk keeps: another swizzle mode and a multisampled surface have no addressed keys (`dcckeymap::MODE_UNADDRESSED`).
+    #[test]
+    fn a_single_compose_keeps_the_walks_refusals() {
+        let s = spec_at(0x10_bf90_0000, 64, 64);
+        let (_, size) = texture_dcc_meta(&s).unwrap();
+        let shape = dcckeys::dcc_shape(&s).unwrap();
+        for bad in [dcckeymap::Shape { sw_mode: 24, ..shape.clone() }, dcckeymap::Shape { samples: 4, ..shape.clone() }] {
+            assert_eq!(dcckeys::uniform_single_compose(&bad, size).err().map(|e| e.0), Some(dcckeymap::MODE_UNADDRESSED));
+        }
+        assert!(dcckeys::uniform_single_compose(&shape, size).is_ok());
+    }
+
+    /// Item 4: a compose over the frame's allowance is not made and the refusal keeps its name, with the measured need; the allowance is the device's less
+    /// what this frame's composes took, and a later frame starts again.
+    #[test]
+    fn over_the_budget_keeps_the_refusal_name_and_the_measured_need() {
+        let (s, c) = single_compose();
+        let mut im = NativeImages::new();
+        let need = dcccompose::cost(&c, 4, None).need();
+        // A made-up device that offers the copies of the colour format and its unsigned twin.
+        let both = vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
+        let uint = msaaimg::uint_format(4).expect("a 4 byte texel has an unsigned twin");
+        vkformat::made_up_device(Some((true, [(s.format, both), (uint, both)].into_iter().collect())));
+        // Room for exactly the need (8 times it in a heap that reports its budget).
+        im.refills.meta_writes.compose_report = Some(report(vec![heap(true, 64 * GIB, Some((0, need * dcccompose::SHARE_DIV)))]));
+        let fit = im.compose_measure(s.format, &c);
+        assert!(fit.fits() && fit.cost.need() == need && fit.taken == 0, "{fit:?}");
+        // What the frame's earlier composes took is not there again.
+        im.refills.meta_writes.compose_frame = (im.contents.frame_no, 1);
+        assert!(!im.compose_measure(s.format, &c).fits());
+        // Another frame starts from nothing.
+        im.contents.frame_no += 1;
+        assert!(im.compose_measure(s.format, &c).fits());
+        // A device with less room: refused by the kept name, with the cost measured, nothing made.
+        im.refills.meta_writes.compose_report = Some(report(vec![heap(true, 64 * GIB, Some((0, need * dcccompose::SHARE_DIV - dcccompose::SHARE_DIV)))]));
+        let refused = im.compose_prepare_for(s.format, &c).err().expect("over the budget");
+        assert_eq!(refused.0, dcccompose::SCRATCH_BUDGET);
+        assert_eq!(refused.1.need(), need);
+        // No device at all: nothing fits.
+        im.refills.meta_writes.compose_report = Some(MemoryReport::default());
+        assert_eq!(im.compose_prepare_for(s.format, &c).err().map(|e| e.0), Some(dcccompose::SCRATCH_BUDGET));
+        // A device that does not offer the copies keeps the older name (the budget is not asked).
+        vkformat::made_up_device(Some((true, [(s.format, vk::FormatFeatureFlags::SAMPLED_IMAGE)].into_iter().collect())));
+        assert_eq!(im.compose_prepare_for(s.format, &c).err().map(|e| e.0), Some(why::COMPOSE_UNOFFERED));
+        vkformat::made_up_device(None);
+    }
+
+    /// A made-up 64x64 RGBA8 colour target at `base` held with no device image, its DCC metadata at `meta`.
+    fn color_target() -> (NativeImages, TargetSpec, crate::gpu::native_frame::images::target_spec::MetaBind) {
+        use crate::gpu::native_frame::images::target_spec::{target_desc, ColorForm, MetaBind, MetaKind};
+        let t = TargetSpec { base: 0x1103_1000_00, format: vk::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, slice: 0, slice_count: 1, sw_mode: 27,
+            compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain,
+            conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact };
+        let layout = NativeLayout::for_game(&target_desc(&t, false).unwrap()).unwrap();
+        let mut im = NativeImages::new();
+        let mut e = super::super::refill::entry(t.base, layout, t.format, Made::Color, 1, 1);
+        e.pending = vec![name::TARGET_DCC.to_string()];
+        im.surf_insert(t.base, e);
+        let m = MetaBind { base: 0x1103_2000_00, size: Ok(0x1000), pipe_aligned: true, kind: MetaKind::Dcc { comp_swap: 0, words: [0, 0], shared: false } };
+        (im, t, m)
+    }
+
+    fn bind(im: &mut NativeImages, t: &TargetSpec, m: crate::gpu::native_frame::images::target_spec::MetaBind) {
+        let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+        let (mut rec, mut sink) = (NoteRecorder::default(), Sink);
+        im.meta_clear(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, t, m).expect("a bind that names its refusals");
+    }
+
+    fn lines(im: &NativeImages) -> String {
+        im.frame_census.fill_lines.join("\n")
+    }
+
+    /// Item 2 and 4: a target no command wrote has no first texels to compose from: the refusal keeps its name with the reason, the fill stays pending, and one
+    /// trace line is counted. Must change nothing: a fill that is no comp to single prints no such line.
+    #[test]
+    fn a_comp_to_single_fill_of_a_never_written_target_keeps_its_name_and_says_why() {
+        let (mut im, t, m) = color_target();
+        ImageStore::meta_filled(&mut im, range(m.base, m.base + 0x1000), 0x1010_1010);
+        bind(&mut im, &t, m);
+        let text = lines(&im);
+        assert!(text.contains(metaclear::name::DCC_COMP_TO_SINGLE) && text.contains("first_texels_never_written") && text.contains("not cleared"), "{text}");
+        assert!(matches!(im.refills.meta.find(m.base, m.base + 0x1000), metaclear::Found::Whole(_)), "the fill stays pending");
+        assert_eq!(im.refills.meta_writes.comp_lines, 1);
+        // A partial fill of 0x10 keeps its own name and prints no comp to single line.
+        let (mut im, t, m) = color_target();
+        ImageStore::meta_filled(&mut im, range(m.base, m.base + 0x800), 0x1010_1010);
+        bind(&mut im, &t, m);
+        assert!(lines(&im).contains(metaclear::name::FILL_PARTIAL), "{}", lines(&im));
+        assert_eq!(im.refills.meta_writes.comp_lines, 0);
+        // A code that is a colour is not touched by the new route.
+        let (mut im, t, m) = color_target();
+        ImageStore::meta_filled(&mut im, range(m.base, m.base + 0x1000), 0x3333_3333);
+        bind(&mut im, &t, m);
+        assert!(lines(&im).contains(metaclear::name::DCC_CODE_UNKNOWN) && im.refills.meta_writes.comp_lines == 0, "{}", lines(&im));
+    }
+
+    /// Item 4: a target whose first texels are the engine's own, on a device with no room: the kept name, the budget's reason, the fill pending.
+    #[test]
+    fn a_written_target_over_the_budget_is_refused_with_the_budget_name() {
+        let (mut im, t, m) = color_target();
+        im.active.surfaces.get_mut(&t.base).unwrap().native_made = true;
+        let both = vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
+        let uint = msaaimg::uint_format(4).expect("a 4 byte texel has an unsigned twin");
+        vkformat::made_up_device(Some((true, [(t.format, both), (uint, both)].into_iter().collect())));
+        im.refills.meta_writes.compose_report = Some(MemoryReport::default());
+        ImageStore::meta_filled(&mut im, range(m.base, m.base + 0x1000), 0x1010_1010);
+        bind(&mut im, &t, m);
+        vkformat::made_up_device(None);
+        let text = lines(&im);
+        assert!(text.contains(metaclear::name::DCC_COMP_TO_SINGLE) && text.contains(dcccompose::SCRATCH_BUDGET), "{text}");
+        assert!(matches!(im.refills.meta.find(m.base, m.base + 0x1000), metaclear::Found::Whole(_)));
+        assert_eq!(im.refills.meta_writes.comp_lines, 1);
+        // A refused writer of the first texels is the same refusal, named.
+        let (mut im, t, m) = color_target();
+        im.active.surfaces.get_mut(&t.base).unwrap().native_made = true;
+        im.contents.ledger.refused.insert((t.base, 0, 0));
+        ImageStore::meta_filled(&mut im, range(m.base, m.base + 0x1000), 0x1010_1010);
+        bind(&mut im, &t, m);
+        assert!(lines(&im).contains("first_texels_writer_refused"), "{}", lines(&im));
+    }
+
+    /// Item 2: the trace line names the fill, the target, the binding command and the cost; it is capped.
+    #[test]
+    fn the_comp_to_single_trace_line_names_the_cost_and_is_capped() {
+        let (mut im, t, _) = color_target();
+        let (s, c) = single_compose();
+        let _ = s;
+        im.refills.meta_writes.compose_report = Some(report(vec![heap(true, 8 * GIB, None)]));
+        let measure = im.compose_measure(t.format, &c);
+        let line = NativeImages::<NoDiag>::comp_to_single_line(&Err("scratch_over"), 3, 0x1010_1010, (0x1103_2000_00, 0x1000), &t, "gfx #5", Some(&measure));
+        for part in ["comp_to_single refused reason=scratch_over", "fill=#3 word=0x10101010", "meta=0x1103200000+0x1000", "target=0x1103100000", "64x64", "by gfx #5", "copy_calls=",
+            "regions=", "scratch_bytes=", "allowance=", "fits=true"] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+        let line = NativeImages::<NoDiag>::comp_to_single_line(&Ok(7), 3, 0x1010_1010, (0x1103_2000_00, 0x1000), &t, "gfx #5", None);
+        assert!(line.contains("composed tiles=7") && line.contains("cost=unmeasured"), "{line}");
+        for _ in 0..dcckeys::COMP_LINE_CAP + 10 {
+            im.comp_to_single_trace(line.clone());
+        }
+        assert_eq!(im.refills.meta_writes.comp_lines, dcckeys::COMP_LINE_CAP + 1, "the cap and the one line that says so");
+    }
+
+    /// Item 5: the texture twin. A texture whose pending fill is 0x10 takes the compose only where every guard of the held image holds; a replay run and a
+    /// texture with no whole fill keep their holes, named.
+    #[test]
+    fn the_texture_twin_names_why_it_kept_the_hole() {
+        let s = spec_at(0x10_bf90_0000, 64, 64);
+        let (lo, size) = texture_dcc_meta(&s).unwrap();
+        let arena = KeyArena::of(0xFF);
+        // A replay run: no live engine, no compose.
+        assert_eq!(replay().pending_single_why(&arena, &s).err(), Some("shape"));
+        // Live, no fill: nothing to compose.
+        assert_eq!(live().pending_single_why(&arena, &s).err(), Some("no_whole_fill"));
+        // Live, a clear code: no compose (it is a clear).
+        let mut im = live();
+        im.refills.meta.add(lo, lo + size, 0x4040_4040);
+        assert_eq!(im.pending_single_why(&arena, &s).err(), Some("fill_not_exact_single"));
+        // Live, the whole 0x10 fill, but the bytes of the data are not the device's own.
+        let mut im = live();
+        im.refills.meta.add(lo, lo + size, 0x1010_1010);
+        assert_eq!(im.pending_single_why(&arena, &s).err(), Some("data_bytes_not_the_devices_own"));
+        assert!(im.pending_single(&arena, &s).is_none());
+        // A texture of more than one cell is left to the refresh that names its view (the cells it uploads are the cells the compose may write).
+        let two_levels = TextureSpec { levels: 2, ..spec_at(0x10_bf90_0000, 64, 64) };
+        assert_eq!(im.pending_single_why(&arena, &two_levels).err(), Some("cells_beyond_the_first"));
+    }
+
+    /// The memory the one-byte fill of the data covers: every byte of the texture's layers from its base.
+    fn data_end(s: &TextureSpec) -> u64 {
+        s.t.base + s.layout.as_ref().unwrap().slice_size * u64::from(s.layers)
+    }
+
+    /// Items 4 and 5, the CPU-known colour: the data bytes of the texture are one held byte fill the game's dispatch made, so every block's first texel is that byte and the
+    /// texture is its clear value. Zero in any colour format, all ones in an integer or normalised one; any other byte (or one that is no exact clear) is no clear and the
+    /// refusal keeps its name. Must change nothing: with no byte fill the candidate answers as before (no clear, the name kept).
+    #[test]
+    fn the_texture_twin_clears_to_a_held_byte_fill() {
+        let s = spec_at(0x10_bf90_0000, 64, 64);
+        let (lo, size) = texture_dcc_meta(&s).unwrap();
+        let end = data_end(&s);
+        let mut im = live();
+        im.refills.meta.add(lo, lo + size, 0x1010_1010);
+        assert_eq!(im.texture_single_fill_value(&s).err(), Some("data_not_a_byte_fill"));
+        assert!(im.texture_dcc_clear(&s).is_none(), "no byte fill: the comp to single fill still has no colour here");
+        assert!(matches!(im.refills.meta.find(lo, lo + size), metaclear::Found::Whole(_)), "and stays pending");
+        // Zero.
+        im.fills_add(s.t.base, end, 0);
+        let (byte, value) = im.texture_single_fill_value(&s).unwrap();
+        assert_eq!((byte, floats(value)), (0, [0.0; 4]));
+        assert_eq!(floats(im.texture_dcc_clear(&s).expect("a clear")), [0.0; 4]);
+        assert!(matches!(im.refills.meta.find(lo, lo + size), metaclear::Found::None), "the bind took the fill");
+        // All ones (RGBA8 unorm).
+        let mut im = live();
+        im.refills.meta.add(lo, lo + size, 0x1010_1010);
+        im.fills_add(s.t.base, end, 0xFF);
+        assert_eq!(floats(im.texture_dcc_clear(&s).unwrap()), [1.0; 4]);
+        // A byte no clear of the format makes exactly, and a fill that covers only part of the data: no clear, the name kept.
+        let mut im = live();
+        im.refills.meta.add(lo, lo + size, 0x1010_1010);
+        im.fills_add(s.t.base, end, 0xAA);
+        assert_eq!(im.texture_single_fill_value(&s).err(), Some(name::FILL_VALUE_UNPROVEN));
+        assert!(im.texture_dcc_clear(&s).is_none());
+        let mut im = live();
+        im.refills.meta.add(lo, lo + size, 0x1010_1010);
+        im.fills_add(s.t.base, end - 0x1000, 0);
+        assert_eq!(im.texture_single_fill_value(&s).err(), Some("data_not_a_byte_fill"));
+        // A replay run keeps its holes.
+        let mut im = replay();
+        im.refills.meta.add(lo, lo + size, 0x1010_1010);
+        im.fills_add(s.t.base, end, 0);
+        assert_eq!(im.texture_single_fill_value(&s).err(), Some("shape"));
+    }
+
+    /// Item 4, the CPU-known colour for a colour target: a whole 0x10 fill over data bytes that are a held zero fill is one `vkCmdClearColorImage` of the image (the
+    /// recorder is asked for the image's transfer write; this fake has no command buffer, so the clear ends there, named), no compose and no trace line of one.
+    #[test]
+    fn a_comp_to_single_fill_over_a_held_byte_fill_is_one_clear() {
+        let (mut im, t, m) = color_target();
+        let (base, len) = im.active.surfaces.get(&t.base).unwrap().range.expect("a held range");
+        im.fills_add(base, base + len, 0);
+        ImageStore::meta_filled(&mut im, range(m.base, m.base + 0x1000), 0x1010_1010);
+        let (e_byte, value) = im.single_fill_value(im.active.surfaces.get(&t.base).unwrap()).expect("a clear of the held fill");
+        assert_eq!((e_byte, floats(value)), (0, [0.0; 4]));
+        let arena = OneRun { base: m.base, bytes: vec![0; 0x1000], save_holes: Vec::new() };
+        let (mut rec, mut sink) = (NoteRecorder::default(), Sink);
+        let got = im.meta_clear(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, &t, m);
+        assert_eq!(got, Err(crate::gpu::native_frame::images::target_spec::COLOR_CLEAR_CHANGED), "the clear was asked of the recorder");
+        assert!(rec.0.iter().any(|n| n == "image TransferDst"), "{:?}", rec.0);
+        assert_eq!(im.refills.meta_writes.comp_lines, 0, "no compose was planned");
+        assert!(!lines(&im).contains("first_texels"), "{}", lines(&im));
+        // The clear line.
+        let line = NativeImages::<NoDiag>::comp_to_single_clear_line(4, 0x1010_1010, (m.base, 0x1000), &t, "gfx #5", 0, [0; 4]);
+        for part in ["comp_to_single cleared", "fill=#4", "target=0x1103100000", "data_fill_byte=0x00", "cost=one_clear"] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+    }
+
+    /// Item 4, must change nothing: a byte that is no exact clear (0x5A), or no fill of the data, is the compose's case as before.
+    #[test]
+    fn a_comp_to_single_fill_over_other_data_is_the_compose_case() {
+        let (mut im, t, m) = color_target();
+        let (base, len) = im.active.surfaces.get(&t.base).unwrap().range.unwrap();
+        im.fills_add(base, base + len, 0x5A);
+        assert!(im.single_fill_value(im.active.surfaces.get(&t.base).unwrap()).is_none());
+        ImageStore::meta_filled(&mut im, range(m.base, m.base + 0x1000), 0x1010_1010);
+        bind(&mut im, &t, m);
+        assert!(lines(&im).contains("first_texels_never_written"), "{}", lines(&im));
+        // A byte fill over part of the memory only.
+        let (mut im, t, _) = color_target();
+        im.fills_add(base, base + len / 2, 0);
+        assert!(im.single_fill_value(im.active.surfaces.get(&t.base).unwrap()).is_none());
+    }
+
+    /// Item 1, must change nothing (the real memory manager answers for an unmapped reach): a reach whose aliases the manager cannot prove ends every held fill, as an
+    /// unbounded write does (the `unknown` count it does not raise is `dq_tests`' in `dcckeys.rs`).
+    #[test]
+    fn a_bounded_reach_over_unmapped_memory_ends_every_fill() {
+        let s = spec_at(0x10_bf90_0000, 64, 64);
+        let (lo, size) = texture_dcc_meta(&s).unwrap();
+        let mut reach = RangeSet::default();
+        reach.add(lo + size + 0x10_0000, lo + size + 0x11_0000);
+        let mut im = live();
+        im.refills.meta.add(lo, lo + size, 0x4040_4040);
+        ImageStore::memory_write_unknown_reach(&mut im, &reach);
+        assert!(im.refills.meta.is_empty());
+        assert_eq!(im.refills.meta_writes.bounded.whole, 1, "the manager could not prove the aliases of an unmapped reach");
+    }
+}

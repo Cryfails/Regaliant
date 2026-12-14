@@ -770,12 +770,13 @@ impl History {
     }
 
     pub(super) fn register_view_layout(
-        &mut self, image: vk::Image, layout: Arc<ImageLayout>,
+        &mut self, image: vk::Image, related: Option<ImageId>, layout: Arc<ImageLayout>,
     ) -> Result<ImageId, &'static str> {
         if let Some(&id) = self.handles.get(&image)
             && let Some(existing) = self.images[&id].layouts.get(&layout.aspect)
         {
-            if existing.format != layout.format || existing.extent != layout.extent
+            if related.is_some_and(|source| source.logical != id.logical)
+                || existing.format != layout.format || existing.extent != layout.extent
                 || existing.plane != layout.plane || existing.layers != layout.layers
                 || existing.samples != layout.samples || existing.stride != layout.stride
             {
@@ -783,7 +784,7 @@ impl History {
             }
             return Ok(id);
         }
-        self.register(image, None, layout)
+        self.register(image, related, layout)
     }
 
     /// The image store calls this after creating or finding the real VkImageView.

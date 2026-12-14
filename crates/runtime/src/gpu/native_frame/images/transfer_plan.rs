@@ -10,7 +10,7 @@ use crate::gpu::native_frame::{
         Access, AliasInvalidation, Backing, BindingProof, Blocker, ByteForm, ClearValue, Content,
         ContentState, ConversionJob, ConversionUpload, ConversionView, Coverage, Dependency, Evidence,
         Operation, Producer, RecordedWrite, Region, Resource, ResourceHistory, ResourceVersion, Storage,
-        Store, TransferPiece, TransferPlanner, ViewDecision, WriteDeclaration, checked_end,
+        Store, TransferPiece, TransferPlanner, VersionId, ViewDecision, WriteDeclaration, checked_end,
     },
 };
 use ash::vk;
@@ -54,6 +54,42 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut pieces = Vec::new();
         planner.plan(io.arena, target, Access::Gpu { op, usage: Use::TransferSrc }, &mut pieces)?;
         planner.record(io, op, &pieces, out)
+    }
+
+    /// The refill already proved one ordered GPU fill and complete backing
+    /// for this cell. Both sides describe exactly this placement.
+    pub(in crate::gpu::native_frame::images) fn record_initial_fill_transfer(
+        &mut self, io: &mut Io<'_>, op: Operation, target: Region, backing: Backing,
+        out: &mut Vec<RecordedWrite>,
+    ) -> Result<(), &'static str> {
+        struct NoMetadata;
+        impl ContentState for NoMetadata {
+            fn content(&self, _: Region, _: Operation, _: &[VersionId]) -> Result<Content, &'static str> {
+                Err("resource_view_metadata_unproven")
+            }
+
+            fn metadata(&self, _: GuestRange, _: Access) -> Result<VersionId, &'static str> {
+                Err("resource_view_metadata_unproven")
+            }
+        }
+        let history = std::cell::RefCell::new(&mut self.contents.ledger.history);
+        let with_history = |visit: &mut dyn FnMut(&mut dyn ResourceHistory) -> Result<(), &'static str>| {
+            visit(&mut **history.borrow_mut())
+        };
+        let runs = |_: &dyn Arena, reach: Region| {
+            if reach.bytes != target.bytes || !matches!(reach.resource, Resource::Buffer(_) | Resource::Image { .. }) {
+                return Err("resource_transfer_bounds");
+            }
+            Ok(vec![backing])
+        };
+        let versions = |run, visit: &mut dyn FnMut(&ResourceVersion) -> Result<(), &'static str>| {
+            history.borrow().visit_backed(run, visit)
+        };
+        let with_aliases = |visit: &mut dyn FnMut(&dyn AliasInvalidation) -> Result<(), &'static str>| {
+            visit(&Self::alias_plan(&runs, &versions))
+        };
+        let mut planner = Self::transfer_planner(&with_history, &with_aliases, &NoMetadata, None);
+        Self::record_initial_image_transfer(&mut planner, io, op, target, out)
     }
 }
 
@@ -465,17 +501,19 @@ impl Planner<'_> {
                 let dst = Self::cell(history, to)?;
                 if let Content::Clear(ClearValue::Fill(word)) = source.content
                     && dst.whole
-                    && dst.surface.format == vk::Format::R32_UINT
                     && from.bytes.base % 4 == 0
                 {
-                    let words = [word, 0, 0, 0];
-                    return Ok((
-                        Work::ColorClear(dst.surface, dst.clear_range(), words),
-                        Content::Clear(ClearValue::Color {
-                            format: dst.surface.format,
-                            words,
-                        }),
-                    ));
+                    let words = match (dst.surface.format, word) {
+                        (vk::Format::R32_UINT, _) => Some([word, 0, 0, 0]),
+                        (vk::Format::R16G16B16A16_SFLOAT, 0) if !dst.has_metadata => Some([0; 4]),
+                        _ => None,
+                    };
+                    if let Some(words) = words {
+                        return Ok((
+                            Work::ColorClear(dst.surface, dst.clear_range(), words),
+                            Content::Clear(ClearValue::Color { format: dst.surface.format, words }),
+                        ));
+                    }
                 }
                 let src = byte_buffer(source.region, from.bytes)?;
                 Ok((

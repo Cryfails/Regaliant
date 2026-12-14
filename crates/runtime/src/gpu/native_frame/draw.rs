@@ -50,7 +50,7 @@ use super::coverproof::{self, StageCover};
 use super::compute::{LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS};
 use super::forms::{self, FormKey, FormRequest};
 use super::issue::taint;
-use super::issue::seam::{Area, BookRef, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageStore, ImageUse, ImageUses, LevelReach, Recorder, RefillUse, Surface, Unrun, UnrunBook, Use, hole};
+use super::issue::seam::{Area, BookRef, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageStore, ImageUse, ImageUses, Io, LevelReach, Recorder, RefillUse, Surface, Unrun, UnrunBook, Use, hole};
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
 use super::resolve::{self, GpuRes, Job};
@@ -1364,12 +1364,16 @@ pub trait DrawDevice {
         Err(resolve::refusal::RESOLVER_UNAVAILABLE)
     }
 
-    /// Retrieve the exact ticket and completed result for the resolver jobs
-    /// feeding this draw. A provider must pin those table versions and keep
-    /// the resolved binding block live through the consumer's retirement.
-    fn completed_draw_lookups(&mut self, _consumer: super::resource::Operation, _cb: vk::CommandBuffer, _jobs: &[Job])
-        -> Result<(super::resource::LookupTicket, super::resource::LookupResult), &'static str>
-    {
+    #[allow(clippy::too_many_arguments)]
+    fn guard_draw_bindings(
+        &mut self, _io: &mut Io<'_>, _cb: vk::CommandBuffer, _resolver: super::resource::Operation,
+        _consumer: super::resource::Operation, _args: resolve::validation::GuardArgs, _inputs: &[super::resource::Input],
+        _jobs: &[Job], _runs: &super::issue::arena::DeviceRuns, _ring: u64,
+    ) -> Result<resolve::validation::GuardedWork, &'static str> {
+        Err("gpu_lookup_validation_unavailable")
+    }
+
+    fn draw_guarded(&mut self, _cb: vk::CommandBuffer, _guard: resolve::validation::GuardedWork) -> Result<(), &'static str> {
         Err("gpu_lookup_validation_unavailable")
     }
 
@@ -1660,6 +1664,7 @@ pub struct VkDraw {
     /// The frame's ordinary (non-push) descriptor sets (`setpool`): a plain program with more descriptors than a push set holds.
     sets: super::setpool::SetPool,
     resolver: resolve::Resolver,
+    lookup: Option<resolve::validation::SharedLookup>,
     /// The loop watchdog's buffer (`WATCHDOG_SLOTS` slots), made at the first draw that has a loop.
     #[cfg(feature = "loop-watchdog")]
     watchdog: Option<vk::Buffer>,
@@ -1766,7 +1771,7 @@ impl VkDraw {
             return Err("the shader-object device is not up (direct::device::enable_tool before vk::init)".into());
         }
         let (ring, _mem, mapped) = c.host_buffer(RING_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        Ok(VkDraw { ring, mapped, used: 0, sets: Default::default(), resolver: resolve::Resolver::new(), #[cfg(feature = "loop-watchdog")] watchdog: None, zero: None, window: Vec::new(), window_layers: 1, tess: None, tess_objects: Vec::new() })
+        Ok(VkDraw { ring, mapped, used: 0, sets: Default::default(), resolver: resolve::Resolver::new(), lookup: None, #[cfg(feature = "loop-watchdog")] watchdog: None, zero: None, window: Vec::new(), window_layers: 1, tess: None, tess_objects: Vec::new() })
     }
 }
 
@@ -1813,6 +1818,20 @@ fn push_set(cb: vk::CommandBuffer, layout: vk::PipelineLayout, set: u32, writes:
 }
 
 impl DrawDevice for VkDraw {
+    fn guard_draw_bindings(
+        &mut self, io: &mut Io<'_>, cb: vk::CommandBuffer, resolver: super::resource::Operation,
+        consumer: super::resource::Operation, args: resolve::validation::GuardArgs, inputs: &[super::resource::Input],
+        jobs: &[Job], runs: &super::issue::arena::DeviceRuns, ring: u64,
+    ) -> Result<resolve::validation::GuardedWork, &'static str> {
+        resolve::validation::guard_work(&mut self.lookup, &mut self.resolver, io, cb, resolver,
+            consumer, args, inputs, &[], jobs, runs, ring)
+    }
+
+    fn draw_guarded(&mut self, cb: vk::CommandBuffer, guard: resolve::validation::GuardedWork) -> Result<(), &'static str> {
+        let super::resource::BindingProof::Dynamic(ticket) = guard.proof else { return Err("lookup_wrong_consumer") };
+        unsafe { guard.indirect.record(&mut guard.storage.lock(), cb, ticket.consumer) }
+    }
+
     fn records_table_probe(&self) -> bool {
         true
     }
@@ -5155,9 +5174,11 @@ struct DrawWriteInputs<'a> {
     color_outputs: u8,
 }
 
-fn color_outputs(state: &EmitState, locations: Option<&[u32]>, count: usize) -> u8 {
+fn color_outputs(state: &EmitState, exports: u32, locations: Option<&[u32]>, count: usize) -> u8 {
     state.colors[..count].iter().enumerate().fold(0, |mask, (slot, color)| {
-        if !color.write_mask.is_empty() && locations.is_none_or(|map| map.get(slot).is_some_and(|&loc| loc != u32::MAX)) {
+        if exports & (1 << slot) != 0 && !color.write_mask.is_empty()
+            && locations.is_none_or(|map| map.get(slot).is_some_and(|&loc| loc != u32::MAX))
+        {
             mask | (1 << slot)
         } else {
             mask
@@ -5165,6 +5186,7 @@ fn color_outputs(state: &EmitState, locations: Option<&[u32]>, count: usize) -> 
     })
 }
 
+#[cfg(test)]
 fn draw_lookup_proof(
     consumer: super::resource::Operation, required: usize,
     ticket: super::resource::LookupTicket, result: &super::resource::LookupResult,
@@ -5343,6 +5365,18 @@ enum Issue {
     /// DRAW_INDEX_AUTO of a line loop: `count` vertices drawn as an indexed draw over the indices the device generates (`rewrite`, `indexform::auto_plan`):
     /// 0 .. count-1 and 0 again, with the draw's vertex offset (GE_INDX_OFFSET) as the vertex number the hardware counts from.
     Generated { count: u32, rewrite: IndexRewrite },
+}
+
+fn guarded_draw_args(
+    issue: &Issue, instances: u32, first_instance: u32, vertex_offset: i32,
+) -> Result<resolve::validation::GuardArgs, &'static str> {
+    use resolve::validation::GuardArgs;
+    match issue {
+        Issue::Auto(vertices) => Ok(GuardArgs::Draw([*vertices, instances, vertex_offset as u32, first_instance])),
+        Issue::Indexed { count, ids: None, rewrite: None, .. } =>
+            Ok(GuardArgs::DrawIndexed([*count, instances, 0, vertex_offset as u32, first_instance])),
+        _ => Err("draw_lookup_launch_unproved"),
+    }
 }
 
 /// ALIAS-09-tiled: whether an inert in-place decompress draw covers every texel of its depth target (the same proof as a depth overwrite, `cover_of`,
@@ -11522,6 +11556,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
             rewritten = Some(BufRef { buffer, offset, len: r.ring_bytes() });
         }
+        let mut guarded = None;
         if job_count != 0 {
             if jobs.len() != job_count {
                 return Err(refusal::STORE_BINDINGS_DIFFER);
@@ -11545,7 +11580,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
             // A dispatch cannot be recorded inside a rendering instance (Vulkan, vkCmdDispatch): if this resolve cannot join the
             // open batch (a key or layout changed while the draw was prepared, say) the instance pauses and goes on after it.
-            let joins_resolver = !(P::ENABLED && picture_limit.is_some())
+            let joins_resolver = binding_jobs == 0 && !(P::ENABLED && picture_limit.is_some())
                 && second_phase.is_empty()
                 && self.dev.resolve_joins(cb, stamp, jobs.len(), cx.ring, &runs, uses);
             if !joins_resolver && self.pause_group() {
@@ -11565,7 +11600,25 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     }
                 }
             }
-            if P::ENABLED && picture_limit.is_some() {
+            if binding_jobs != 0 {
+                if !program.bindless || cx.unrun.run_all() || cx.unrun.tainted_now()
+                    || binding_jobs != stage_job_count || binding_jobs != jobs.len()
+                    || tess || mesh.is_some() || program.geometry.is_some() || back.is_some()
+                    || tgt.depth.is_some() || color_suppressed
+                    || self.group.as_ref().is_none_or(|g| g.color_clears.iter().any(Option::is_some)
+                        || g.replacement_slots != 0 || !g.feedback.is_empty() || !g.storage.is_empty())
+                    || pair.vertex.writes_memory != Some(false)
+                    || pair.pixel.as_ref().is_some_and(|stage| stage.writes_memory != Some(false))
+                {
+                    return Err("draw_lookup_outputs_unproven");
+                }
+                let args = guarded_draw_args(issue, c.num_instances, first_instance_of(issue, pair), index_offset_of(c.regs))?;
+                let resolver = cx.io.rec.write_claims()?.operation(*at, 0)?;
+                let consumer = cx.io.rec.write_claims()?.operation(*at, 1)?;
+                let inputs = jobs.iter().map(|job| resolve::guarded_scalar_input(cx, job, resolver))
+                    .collect::<Result<Vec<_>, _>>()?;
+                guarded = Some(self.dev.guard_draw_bindings(&mut cx.io, cb, resolver, consumer, args, &inputs, &jobs, &runs, cx.ring)?);
+            } else if P::ENABLED && picture_limit.is_some() {
                 let limit = picture_limit.expect("selected picture job budget");
                 cx.images.note_prt_resolver_reads();
                 let ring = cx.ring;
@@ -11629,18 +11682,6 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 resolve::note_proofs::<OBSERVE>(cx, at, &jobs, evidence.as_deref());
             }
         }
-        // Binding results must cover every stage job. Index and argument
-        // conversion jobs do not resolve a shader binding.
-        let lookup = if binding_jobs == 0 {
-            None
-        } else {
-            if binding_jobs != stage_job_count {
-                return Err(refusal::STORE_BINDINGS_DIFFER);
-            }
-            let consumer = cx.io.rec.write_claims()?.operation(*at, 1)?;
-            let (ticket, result) = self.dev.completed_draw_lookups(consumer, cb, &jobs[..stage_job_count])?;
-            Some((draw_lookup_proof(consumer, binding_jobs, ticket, &result)?, result))
-        };
         // A tessellation chunk: the hull pass and its barriers come first, outside a rendering instance (`tess_pre`); the chunk's draw is then recorded below as any
         // draw is, with its own bind, state, push block and patch draw. Two faces would run the hull passes twice: refused by name.
         if tess && (back.is_some() || !program.bindless) {
@@ -11652,6 +11693,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // page (every draw of the saved frames: PARTIALLY_RESIDENT 0) is the one variant, unchanged.
         let FaultPlan { state, back, extra, fills, layers: fill_layers, acts, scratch } = self.prt_fault_variants(cx, regs, tgt, facts, pair, state, back)?;
         let split = back.is_some() || !extra.is_empty();
+        if guarded.is_some() && (split || scratch.is_some() || !fills.is_empty()) {
+            return Err("draw_lookup_outputs_unproven");
+        }
         if tess {
             if split || scratch.is_some() {
                 return Err(tess::FAULT_RENDERING_UNSUPPORTED);
@@ -11678,7 +11722,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 group.rec = recording;
             }
         }
-        let color_outputs = color_outputs(&state, locations.as_deref(), tgt.color_count());
+        let color_outputs = color_outputs(&state, pair.mrt_mask(), locations.as_deref(), tgt.color_count());
         let old = self.last.as_ref().filter(|(lcb, _)| *lcb == cb).map(|(_, s)| s);
         let had_state = old.is_some();
         // All pieces use the same feedback state. When depth is redirected to scratch,
@@ -11843,15 +11887,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let group = self.group.as_ref().expect("a group is prepared");
             reads::pin_draw_images(cx, *at, group, pair, &v_items, &p_items, rasterizer_discard)?;
         }
-        if let Some((proof, _)) = &lookup {
+        if let Some(guard) = &guarded {
             if !track_writes {
                 return Err("draw_lookup_outputs_unproven");
             }
-            self.draw_writes.set_bindings(proof.clone());
+            self.draw_writes.set_bindings(guard.proof.clone());
         }
+        let lookup = guarded.as_ref().map(|guard| guard.storage.clone());
         let write_inputs = track_writes.then_some(DrawWriteInputs { scissor, select: sel, facts, pair, rasterizer_discard, color_outputs });
         if self.group.as_ref().is_some_and(|g| !g.rendering) {
-            let direct = !split && !tess && mesh.is_none() && program.geometry.is_none()
+            let direct = guarded.is_none() && !split && !tess && mesh.is_none() && program.geometry.is_none()
                 && locations.as_deref().is_none_or(|map| map.iter().copied().eq(0..tgt.color_count() as u32))
                 && !rasterizer_discard;
             let mut trace = color_pass::OpeningTrace::new(cx, self.group.as_ref(), pair, regs, issue, c.num_instances, sel);
@@ -11865,7 +11910,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             // A newly resolved proof may remove a LOAD only when it can also be published.
             // In particular, keep the ordinary unknown-writer check above for a deferred pair.
             // The geometric reach still bounds which pixels may need a LOAD.
-            let overwrite = if !publish_cover && matches!(pair.vertex.cover, StageCover::Deferred) {
+            let overwrite = if guarded.is_some() || !publish_cover && matches!(pair.vertex.cover, StageCover::Deferred) {
                 color_cover::Overwrite::NONE
             } else { overwrite };
             if let Err(why) = self.open_group::<OBSERVE>(cx, *at, open_area, overwrite, rgb && direct, publish_cover, write_inputs,
@@ -11917,7 +11962,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         self.fault_window(cb, &fills, fill_layers, ds_touches(facts), acts);
         let launch = mesh.as_ref().map(|m| (m.groups, m.instances));
-        if let Some(step) = &self.tess.step {
+        if let Some(guard) = guarded {
+            if let Err(why) = self.dev.draw_guarded(cb, guard) {
+                self.draw_writes.cancel(cx.io.rec);
+                return Err(why);
+            }
+        } else if let Some(step) = &self.tess.step {
             // One vertex per patch. The patch IDs carry the instances.
             self.dev.draw(cb, step.chunk.patches, 1);
             if let Some(state) = &tess_trace_state {
@@ -12025,10 +12075,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     cx.images.arm_color_word(regs, i as u32, (compr, en, words), color_cover);
                 }
             }
-            if track_writes {
-                recorded_colors.record(cx, cb, &writes[..group.colors.len()], end, *at);
-            } else {
-                cx.images.record_draw_stores(cx.io.rec, cb, &writes[..group.colors.len()], end, *at);
+            // A failed guard writes no pixels. Keep the attachment's old
+            // coverage and let completion publish the checked stores.
+            if lookup.is_none() {
+                if track_writes {
+                    recorded_colors.record(cx, cb, &writes[..group.colors.len()], end, *at);
+                } else {
+                    cx.images.record_draw_stores(cx.io.rec, cb, &writes[..group.colors.len()], end, *at);
+                }
             }
             cx.images.disarm_color_words();
             // ALIAS-08: a recorded draw with DCC on writes its compression words over its DCC range.
@@ -12043,8 +12097,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 self.draw_writes.cancel(cx.io.rec);
                 return Err(why);
             }
-            self.draw_writes.finish_checked(cx, cb, lookup.as_ref().map(|(_, result)| result))?;
-            recorded_colors.publish(cx.io.rec, cb);
+            self.draw_writes.finish_checked(cx, cb, lookup.clone())?;
+            if lookup.is_none() {
+                recorded_colors.publish(cx.io.rec, cb);
+            }
         }
         if let Some(d) = group.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
             let (level, layers) = super::images::depth_target_spec(regs).map_or((0, (0, 1)), |t| (t.mip, (t.slice, t.slice_count)));
@@ -12113,7 +12169,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         // No second draw can blend against, or otherwise observe, the
         // discarded lane. The next rendering instance must prove its LOAD.
-        if color_suppressed || group.color_end.as_ref().is_some_and(|end| end.rgb_image.is_some()) {
+        if lookup.is_some() || color_suppressed || group.color_end.as_ref().is_some_and(|end| end.rgb_image.is_some()) {
             self.end_group();
         }
         if ranged {
@@ -12782,7 +12838,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let (vs, ps) = deferred.as_ref().map_or((&pair.vertex.cover, &pixel.cover), |(vs, ps)| (vs, ps));
         let draw = color_cover::Draw { regs, state, tgt, sel, pixel: Some(ps), writes_sample_mask: pixel.writes_sample_mask,
             tainted: false, needed: area };
-        color_cover::replacement_slots(&draw, color_outputs(state, None, tgt.color_count()), || {
+        color_cover::replacement_slots(&draw, color_outputs(state, pixel.mrt_mask, None, tgt.color_count()), || {
             cover_of_stages(pair, vs, Some(ps), regs, issue, instances, state, tgt, false, None)
         })
     }

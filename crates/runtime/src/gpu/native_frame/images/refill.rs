@@ -2076,6 +2076,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     base_array_layer: cell.layer, layer_count: 1,
                 });
             }
+            if let [job] = jobs.as_slice()
+                && let [backing] = job.backing.as_slice()
+                && let [store] = job.stores.as_slice()
+                && store.region == job.reach
+            {
+                return self.record_initial_fill_transfer(io, op, job.reach, *backing, &mut writes);
+            }
             record_image_initializations(io, op, &jobs, &mut writes, |io, cb| {
                 io.rec.image_use(image, surface.aspect, Use::TransferDst);
                 if let Some(why) = io.rec.failed() { return Err(why); }

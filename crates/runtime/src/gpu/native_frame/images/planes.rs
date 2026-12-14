@@ -240,6 +240,13 @@ fn restore_cell(region: history::Region, layout: &history::ImageLayout, layer: u
     Some(history::Region { resource: history::Resource::Image { id, surface, span }, bytes, ..region })
 }
 
+fn depth_layer_window(layout: &history::ImageLayout, level: u32, first: u32, count: u32) -> Option<GuestRange> {
+    let head = layout.native_layer_bytes(level, first)?;
+    let tail = layout.native_layer_bytes(level, first.checked_add(count.checked_sub(1)?)?)?;
+    let end = history::checked_end(tail).ok()?;
+    Some(GuestRange { base: head.base, len: end.checked_sub(head.base)? })
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// The caller supplies current retained runs after arranging queue order.
     /// Close any graphics side scope before handing the receipts to publication.
@@ -1535,6 +1542,61 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         grown.and(closed)
     }
 
+    /// Preserve the current producers when an attachment bind grows a depth
+    /// array. The old registration remains readable until the copy publishes.
+    fn record_depth_growth(
+        &mut self, io: &mut Io<'_>, base: u64, old: &Entry, image: vk::Image,
+    ) -> Result<bool, &'static str> {
+        let Some(at) = self.initialization_at else { return Ok(false) };
+        if old.aspect != vk::ImageAspectFlags::DEPTH || old.levels != 1 || old.samples != 1
+            || old.sparse.is_some() || old.dense.is_some() || !io.rec.graphics_queue()
+        {
+            return Ok(false);
+        }
+        let Some((id, surface)) = self.contents.ledger.history.registered_surface(old.image, old.aspect) else {
+            return Ok(false);
+        };
+        let layout = self.image_content_history().layout(id, old.aspect)?;
+        let Some(bytes) = depth_layer_window(layout, 0, 0, old.layers) else { return Ok(false) };
+        let span = Span { base, lo: 0, hi: 0, first: 0, count: old.layers };
+        let source = Region {
+            resource: history::Resource::Image { id, surface, span }, bytes, rect: None, z: None, samples: None,
+        };
+        let ordinal = io.rec.begin_texture_lifetime(at)?;
+        let mut writes = Vec::new();
+        let result = (|| {
+            let op = io.rec.write_claims()?.operation(at, ordinal)?;
+            let access = history::Access::Gpu { op, usage: Use::TransferSrc };
+            let Ok(backing) = self.resource_backing(io.arena, Region { resource: history::Resource::Host, ..source })
+            else { return Ok(false) };
+            self.refresh_parked_depth_sources(id, surface, span, &backing)?;
+            if DepthArrayRestore::plan(self.image_content_history(), source, &backing, source, access, false, true).is_err() {
+                // The existing growth path can carry holes and partial
+                // attachments. That path supplies no new history receipts.
+                return Ok(false);
+            }
+            let key = ViewKey {
+                ty: vk::ImageViewType::TYPE_2D_ARRAY.as_raw(), format: old.format.as_raw(),
+                aspect: old.aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers: (0, old.layers),
+                min_lod: 0, slices: (0, 0), purpose: Purpose::Depth,
+            };
+            let view = self.view(base, key)?;
+            let target = self.register_bound_surface_related(Surface { image, view, ..surface }, Some(id))?;
+            let target_id = self.image_content_history().identity(target)?;
+            let target = Region { resource: history::Resource::Image { id: target_id, surface: target, span }, ..source };
+            let plan = DepthArrayRestore::plan(self.image_content_history(), source, &backing, target, access, false, true)?;
+            self.record_depth_array_restore_receipts(io, op, &plan, &backing, &mut writes)?;
+            Ok(true)
+        })();
+        let ended = io.rec.finish_texture_lifetime(false);
+        let copied = result.and_then(|copied| ended.map(|()| copied))?;
+        if copied {
+            self.initialization_sources.push(old.image);
+            self.initialization_writes.push(writes);
+        }
+        Ok(copied)
+    }
+
     fn regrow_inner(&mut self, io: &mut Io<'_>, base: u64, layers: u32, locations: bool, volume_target: bool) -> Result<(), &'static str> {
         if self.active.surfaces.get(&base).is_some_and(|e| e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd))) {
             return Err(name::SURFACE_ALIAS);
@@ -1611,31 +1673,39 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.surf_insert(base, old);
             return Err(e);
         }
-        let c = self.device();
         let Some(new) = self.active.surfaces.get(&base) else { return Err(name::IMAGE_CREATE) };
         let image = new.image;
+        let new_aspect = new.aspect;
+        let proved_copy = self.record_depth_growth(io, base, &old, image);
         let copied = issue::barrier::Subresources { mip: 0, levels: old.levels, layer: 0, layers: old.layers };
         // The multisample depth copy is graphics-only work: the side batch (if the queue needs one) opens before the images are used, and closes below.
-        let graphics = !multisampled_depth || io.rec.graphics_work();
-        io.rec.image_use(old.image, old.aspect, Use::TransferSrc);
-        if multisampled_depth {
-            io.rec.image_initialize(image, new.aspect, issue::barrier::Initialize { range: copied, aspects: old.aspect });
-        } else {
-            io.rec.image_use(image, new.aspect, Use::TransferDst);
-        }
-        let regions = if old.volume { volume_copy_regions(old.aspect, old.levels, old.width, old.height, old.depth) } else { grow_copy_regions(old.aspect, old.levels, old.layers, old.width, old.height) };
-        let cmd = io.rec.cmd();
-        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null() || !graphics).then_some(name::IMAGE_MSAA_COPY)) {
+        let copy = proved_copy.and_then(|recorded| {
+            if recorded { return Ok(()) }
+            let graphics = !multisampled_depth || io.rec.graphics_work();
+            io.rec.image_use(old.image, old.aspect, Use::TransferSrc);
+            if multisampled_depth {
+                io.rec.image_initialize(image, new_aspect, issue::barrier::Initialize { range: copied, aspects: old.aspect });
+            } else {
+                io.rec.image_use(image, new_aspect, Use::TransferDst);
+            }
+            let regions = if old.volume { volume_copy_regions(old.aspect, old.levels, old.width, old.height, old.depth) } else { grow_copy_regions(old.aspect, old.levels, old.layers, old.width, old.height) };
+            let cmd = io.rec.cmd();
+            if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null() || !graphics).then_some(name::IMAGE_MSAA_COPY)) {
+                return Err(why);
+            }
+            unsafe { self.device().device.cmd_copy_image(cmd, old.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) };
+            if multisampled_depth {
+                io.rec.depth_image_copied(old.image, image, copied);
+            }
+            Ok(())
+        });
+        if let Err(why) = copy {
             if let Some(failed) = self.surf_insert(base, old) {
                 self.bury(failed);
             }
             self.restore_rows(base, rollback);
             self.link_overlaps(base);
             return Err(why);
-        }
-        unsafe { c.device.cmd_copy_image(cmd, old.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) };
-        if multisampled_depth {
-            io.rec.depth_image_copied(old.image, image, copied);
         }
         self.restore_rows(base, kept);
         let new = self.active.surfaces.get_mut(&base).expect("created image is still held");
@@ -2182,14 +2252,25 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Record the clear before consuming its fill or publishing whole-image coverage.
     pub(in crate::gpu::native_frame::images) fn clear_texture_dcc(&mut self, io: &mut Io<'_>, base: u64, clear: TextureDccClear, spec: &TextureSpec) -> Result<(), &'static str> {
         let e = self.active.surfaces.get(&base).expect("texture DCC clear needs a matching image");
-        io.rec.image_use(e.image, e.aspect, Use::TransferDst);
-        let cmd = io.rec.cmd();
-        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_UPLOAD)) {
-            return Err(why);
-        }
         let range = full_range(e.aspect, e.levels, e.layers);
-        unsafe { self.device().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &clear.value, &[range]) };
+        if let Some(at) = self.initialization_at {
+            let ordinal = io.rec.begin_texture_lifetime(at)?;
+            let mut writes = Vec::new();
+            let result = io.rec.write_claims().and_then(|claims| claims.operation(at, ordinal))
+                .and_then(|op| self.record_texture_dcc_initialization(io, op, base, range, clear, &mut writes));
+            let ended = io.rec.finish_texture_lifetime(false);
+            result.and(ended)?;
+            self.initialization_writes.push(writes);
+        } else {
+            io.rec.image_use(e.image, e.aspect, Use::TransferDst);
+            let cmd = io.rec.cmd();
+            if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_UPLOAD)) {
+                return Err(why);
+            }
+            unsafe { self.device().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &clear.value, &[range]) };
+        }
         if D::WHAT_IF {
+            let e = &self.active.surfaces[&base];
             writer_spans::transfer_clear(io.rec, e, range, Some((clear.fill.lo, clear.fill.hi)));
         }
         let e = self.active.surfaces.get_mut(&base).expect("the recorded image is still held");
@@ -2197,6 +2278,84 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.consume_texture_dcc_clear(spec, clear);
         self.after_meta_clear(base, Some((0, 0)));
         Ok(())
+    }
+
+    fn record_texture_dcc_initialization(
+        &mut self, io: &mut Io<'_>, op: Operation, base: u64, range: vk::ImageSubresourceRange,
+        clear: TextureDccClear, out: &mut Vec<RecordedWrite>,
+    ) -> Result<(), &'static str> {
+        use history::{Access, ClearValue, Content, Dependency, Evidence, Producer, Resource};
+        let bytes = GuestRange { base: clear.fill.lo, len: clear.fill.hi - clear.fill.lo };
+        let fill = self.lifetime_metadata_fill(bytes)?.ok_or("resource_clear_producer_missing")?;
+        if fill.word != clear.fill.word {
+            return Err("resource_clear_fill_changed");
+        }
+        let metadata = Region { resource: Resource::Host, bytes, rect: None, z: None, samples: None };
+        let backing = self.resource_backing(io.arena, metadata)?;
+        let access = Access::Gpu { op, usage: Use::TransferSrc };
+        let mut sources = Vec::new();
+        let mut producer = None;
+        self.image_content_history().inspect(metadata, &backing, access, &mut |piece, evidence| {
+            let Evidence::Version(version) = evidence else { return Err("resource_clear_producer_missing") };
+            let Producer::Gpu { write, .. } = &version.producer else { return Err("resource_clear_producer_missing") };
+            let declaration = *write.declaration();
+            let store = write.store();
+            let expected = Self::recorded_clear_fill(declaration, fill, Region { bytes: piece.bytes, ..store.region })?;
+            if store.content != expected.content || version.content != expected.content || store.origin.is_some()
+                || producer.replace(declaration.op).is_some_and(|previous| previous != declaration.op)
+            {
+                return Err("resource_clear_fill_changed");
+            }
+            if !sources.contains(&version.id) {
+                sources.push(version.id);
+            }
+            Ok(())
+        })?;
+        let producer = producer.ok_or("resource_clear_producer_missing")?;
+        if io.arena.queue_order()?.dependency(producer, access).map_err(|stop| stop.0)? != Dependency::Ready {
+            return Err("resource_clear_dependency_pending");
+        }
+        for source in sources {
+            self.resource_history().retain(source, op.batch)?;
+        }
+
+        let e = &self.active.surfaces[&base];
+        let surface = Surface {
+            image: e.image, view: vk::ImageView::null(), base, format: e.format, aspect: e.aspect, image_aspect: e.aspect,
+            extent: vk::Extent3D { width: e.width, height: e.height, depth: e.depth },
+        };
+        let key = ViewKey {
+            ty: if e.layers == 1 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY }.as_raw(),
+            format: e.format.as_raw(), aspect: e.aspect.as_raw(), comps: [0; 4],
+            levels: (0, e.levels), layers: (0, e.layers), min_lod: 0, slices: (0, 0), purpose: Purpose::Sampled,
+        };
+        let view = self.view(base, key)?;
+        let surface = self.register_bound_surface(Surface { view, ..surface })?;
+        let id = self.image_content_history().identity(surface)?;
+        let layout = self.image_content_history().layout(id, surface.aspect)?;
+        let content = Content::Clear(ClearValue::Color { format: surface.format, words: unsafe { clear.value.uint32 } });
+        let mut jobs = Vec::new();
+        for level in 0..range.level_count {
+            // A packed tail has shared guest bytes. Its native clear is
+            // still issued, while receipts here describe only distinct cells.
+            if layout.layout.mips[level as usize].tail.is_some() { continue }
+            for layer in 0..range.layer_count {
+                let reach = crate::gpu::native_frame::ranges::image_cell(id, layout, surface, level, layer)?;
+                let backing = self.resource_backing(io.arena, reach)?;
+                let stores = backing.iter().map(|&run| Store {
+                    region: Region { bytes: backing_bytes(run), ..reach },
+                    overwrite: Coverage::Whole, content, origin: None,
+                }).collect();
+                jobs.push(ImageInitialization { reach, backing, stores });
+            }
+        }
+        record_image_initializations(io, op, &jobs, out, |io, cb| {
+            io.rec.image_use(surface.image, surface.aspect, Use::TransferDst);
+            if let Some(why) = io.rec.failed() { return Err(why) }
+            if io.rec.cmd() != cb { return Err("resource_transfer_recording_changed") }
+            io.rec.clear_color_image(cb, surface.image, range, clear.value);
+            Ok(())
+        })
     }
 
     /// `record_depth_clear_in` as one scope of graphics-only work (`Recorder::graphics_work`): on a live compute queue the clear (and the

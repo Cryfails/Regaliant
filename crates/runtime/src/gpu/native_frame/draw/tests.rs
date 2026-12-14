@@ -7251,9 +7251,9 @@ pub(in crate::gpu::native_frame) fn package_g_both_color_outputs() {
     let mut state = EmitState::default();
     state.colors[0].write_mask = vk::ColorComponentFlags::RGBA;
     state.colors[1].write_mask = vk::ColorComponentFlags::RGBA;
-    let run = |locations: &[u32]| {
+    let run = |exports, locations: Option<&[u32]>| {
         let mut r = rig();
-        let outputs = color_outputs(&state, Some(locations), 2);
+        let outputs = color_outputs(&state, exports, locations, 2);
         for (slot, base) in bases.into_iter().enumerate() {
             r.imgs.start.push((base, hole::IMAGE_CONTENTS_UNPROVEN));
             if outputs & (1 << slot) != 0 {
@@ -7267,9 +7267,10 @@ pub(in crate::gpu::native_frame) fn package_g_both_color_outputs() {
         requests.map(|read| color_pass::Plan::open::<false>(&mut cx, &mut BTreeSet::new(), &[read], &[None], area, area, None, None)
             .map(|plan| plan.colors[0].unwrap().1))
     };
-    assert_eq!(run(&[0, 1]), [Ok(ColorLoad::Load); 2]);
-    assert_eq!(run(&[0, u32::MAX]), [Ok(ColorLoad::Load), Err(refusal::COLOR_LOAD_UNPROVEN)]);
-    assert_eq!(run(&[u32::MAX, 1]), [Err(refusal::COLOR_LOAD_UNPROVEN), Ok(ColorLoad::Load)]);
+    assert_eq!(run(3, Some(&[0, 1])), [Ok(ColorLoad::Load); 2]);
+    assert_eq!(run(3, None), [Ok(ColorLoad::Load); 2]);
+    assert_eq!(run(1, None), [Ok(ColorLoad::Load), Err(refusal::COLOR_LOAD_UNPROVEN)]);
+    assert_eq!(run(3, Some(&[u32::MAX, 1])), [Err(refusal::COLOR_LOAD_UNPROVEN), Ok(ColorLoad::Load)]);
 }
 
 pub(in crate::gpu::native_frame) fn package_g_positive_lookup() {
@@ -7304,6 +7305,23 @@ pub(in crate::gpu::native_frame) fn package_g_positive_lookup() {
     assert_eq!(draw_lookup_proof(consumer, 2, ticket.clone(), &result), Ok(resource::BindingProof::Dynamic(ticket)));
 }
 
+#[test]
+fn fix2_guarded_graphics_keeps_direct_draw_arguments() {
+    use resolve::validation::GuardArgs;
+    let array = guarded_draw_args(&Issue::Auto(6), 3, 2, 4).unwrap();
+    assert!(matches!(array, GuardArgs::Draw([6, 3, 4, 2])));
+    let buffer = Place {
+        range: GuestRange { base: 0x1000, len: 8 },
+        buf: BufRef { buffer: vk::Buffer::from_raw(7), offset: 0, len: 8 },
+    };
+    let indexed = Issue::Indexed { ty: vk::IndexType::UINT16, index: buffer, count: 4, ids: None, rewrite: None };
+    let indexed = guarded_draw_args(&indexed, 2, 0, -1).unwrap();
+    assert!(matches!(indexed, GuardArgs::DrawIndexed([4, 2, 0, u32::MAX, 0])));
+    let indirect = Issue::Indirect { indexed: false, args: buffer, count: 1, stride: 16,
+        index: None, start_loc: 0, count_word: None, rewrite: None };
+    assert!(matches!(guarded_draw_args(&indirect, 1, 0, 0), Err("draw_lookup_launch_unproved")));
+}
+
 pub(in crate::gpu::native_frame) fn package_g_alternative_controls() {
     let mut regs = regs_with(0x10bf900000);
     set(&mut regs, 0x28A94, 1);
@@ -7327,7 +7345,7 @@ pub(in crate::gpu::native_frame) fn package_g_alternative_controls() {
     let mut selected = ColorSelect::of(&regs, 1);
     assert_eq!(selected.mask(0), 15);
     suppress_draw_color(&mut state, &mut selected);
-    assert_eq!(color_outputs(&state, None, 1), 0);
+    assert_eq!(color_outputs(&state, 1, None, 1), 0);
     assert_eq!(selected.mask(0), 0);
     assert!(state.depth_write);
 }

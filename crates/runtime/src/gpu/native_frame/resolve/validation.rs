@@ -328,6 +328,43 @@ pub(crate) struct DeferredLookup {
     pub writes: Vec<RecordedWrite>,
 }
 
+/// Open a lookup on a lane's resolver and transfer its ticket to the batch
+/// completion service, including a failed recording that may own GPU memory.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::gpu::native_frame) fn guard_work(
+    slot: &mut Option<SharedLookup>, resolver: &mut Resolver, io: &mut super::super::issue::seam::Io<'_>,
+    cb: vk::CommandBuffer, resolver_op: Operation, consumer: Operation, args: GuardArgs,
+    inputs: &[Input], bindings: &[(Key, TableVersion)], jobs: &[Job], runs: &DeviceRuns, ring: u64,
+) -> Result<GuardedWork, &'static str> {
+    if slot.is_none() {
+        let shader_int64 = crate::gpu::vk::float_facts().shader & crate::gpu::spirv_code::FloatFacts::INT64 != 0;
+        let features = vk::PhysicalDeviceFeatures::default().shader_int64(shader_int64);
+        *slot = Some(std::sync::Arc::new(parking_lot::Mutex::new(unsafe { LookupBuffer::create(16384, &features)? })));
+    }
+    let storage = slot.as_ref().expect("lookup storage allocated").clone();
+    let order = io.arena.queue_order()?;
+    let result = {
+        let mut tables = super::super::bindless::table().map_err(|_| "lookup_table_unavailable")?;
+        unsafe {
+            record_guarded_bindings(&mut storage.lock(), resolver, cb, resolver_op, consumer,
+                args, inputs, bindings, &mut tables, order, jobs, runs, ring)
+        }
+    };
+    match result {
+        Ok((proof, indirect)) => {
+            let BindingProof::Dynamic(ticket) = &proof else { return Err("lookup_wrong_consumer") };
+            io.rec.defer_lookup(DeferredLookup { storage: storage.clone(), ticket: ticket.clone(), writes: Vec::new() })?;
+            Ok(GuardedWork { storage, proof, indirect })
+        }
+        Err((why, ticket)) => {
+            if let Some(ticket) = ticket {
+                io.rec.defer_lookup(DeferredLookup { storage, ticket, writes: Vec::new() })?;
+            }
+            Err(why)
+        }
+    }
+}
+
 impl GuardedIndirect {
     /// Caller rebinds the consumer's compute state after the guard or
     /// opens the draw's rendering scope. An indirect draw does not guard

@@ -626,7 +626,9 @@ impl DrawWrites {
         self.finish_checked(cx, cb, None)
     }
 
-    pub(super) fn finish_checked(&mut self, cx: &mut Ctx<'_>, cb: ash::vk::CommandBuffer, validation: Option<&super::super::resource::LookupResult>) -> Result<(), &'static str> {
+    pub(super) fn finish_checked(
+        &mut self, cx: &mut Ctx<'_>, cb: ash::vk::CommandBuffer, lookup: Option<super::resolve::validation::SharedLookup>,
+    ) -> Result<(), &'static str> {
         let bindings = self.bindings.take();
         if self.first.is_none() {
             return Ok(());
@@ -666,10 +668,17 @@ impl DrawWrites {
             self.recorded.clear();
             return Err("draw_store_lookup_receipt_mismatch");
         }
+        if let Some(storage) = lookup {
+            let ticket = expected_ticket.ok_or("draw_store_lookup_receipt_mismatch")?.clone();
+            let writes = std::mem::take(&mut self.recorded);
+            return cx.io.rec.defer_lookup(super::resolve::validation::DeferredLookup { storage, ticket, writes });
+        }
+        if expected_ticket.is_some() {
+            return Err("draw_store_lookup_receipt_mismatch");
+        }
         let count = self.recorded.len();
         self.published.clear();
-        let validation = validation.map(|result| result as &dyn super::super::resource::LookupValidation);
-        cx.io.rec.publish_resource_writes(&mut self.recorded, validation, &mut self.published)?;
+        cx.io.rec.publish_resource_writes(&mut self.recorded, None, &mut self.published)?;
         if !self.recorded.is_empty() || self.published.len() != count {
             return Err("draw_store_receipt_missing");
         }

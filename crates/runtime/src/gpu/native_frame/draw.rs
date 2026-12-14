@@ -1369,6 +1369,7 @@ pub trait DrawDevice {
         &mut self, _io: &mut Io<'_>, _cb: vk::CommandBuffer, _resolver: super::resource::Operation,
         _consumer: super::resource::Operation, _args: resolve::validation::GuardArgs, _inputs: &[super::resource::Input],
         _jobs: &[Job], _runs: &super::issue::arena::DeviceRuns, _ring: u64,
+        _tables: &resolve::validation::DrawLookupTables,
     ) -> Result<resolve::validation::GuardedWork, &'static str> {
         Err("gpu_lookup_validation_unavailable")
     }
@@ -1770,7 +1771,8 @@ impl VkDraw {
         if c.direct.is_none() {
             return Err("the shader-object device is not up (direct::device::enable_tool before vk::init)".into());
         }
-        let (ring, _mem, mapped) = c.host_buffer(RING_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
+        let (ring, _mem, mapped) = c.host_buffer(RING_BYTES, usage)?;
         Ok(VkDraw { ring, mapped, used: 0, sets: Default::default(), resolver: resolve::Resolver::new(), lookup: None, #[cfg(feature = "loop-watchdog")] watchdog: None, zero: None, window: Vec::new(), window_layers: 1, tess: None, tess_objects: Vec::new() })
     }
 }
@@ -1822,9 +1824,10 @@ impl DrawDevice for VkDraw {
         &mut self, io: &mut Io<'_>, cb: vk::CommandBuffer, resolver: super::resource::Operation,
         consumer: super::resource::Operation, args: resolve::validation::GuardArgs, inputs: &[super::resource::Input],
         jobs: &[Job], runs: &super::issue::arena::DeviceRuns, ring: u64,
+        tables: &resolve::validation::DrawLookupTables,
     ) -> Result<resolve::validation::GuardedWork, &'static str> {
-        resolve::validation::guard_work(&mut self.lookup, &mut self.resolver, io, cb, resolver,
-            consumer, args, inputs, &[], jobs, runs, ring)
+        resolve::validation::guard_work_with_selection(&mut self.lookup, &mut self.resolver, io, cb, resolver,
+            consumer, args, inputs, &tables.entries, jobs, runs, ring, Some((tables, self.ring)))
     }
 
     fn draw_guarded(&mut self, cb: vk::CommandBuffer, guard: resolve::validation::GuardedWork) -> Result<(), &'static str> {
@@ -5377,6 +5380,98 @@ fn guarded_draw_args(
             Ok(GuardArgs::DrawIndexed([*count, instances, 0, vertex_offset as u32, first_instance])),
         _ => Err("draw_lookup_launch_unproved"),
     }
+}
+
+/// Project only the current versioned keys for views and samplers already
+/// bound by this draw group. The resolver compares the complete device key
+/// against this immutable projection. An unrepresented key must miss.
+fn guarded_draw_tables(
+    cx: &mut Ctx<'_>, group: &Group, consumer: super::resource::Operation, jobs: &[Job],
+) -> Result<resolve::validation::DrawLookupTables, &'static str> {
+    use super::bindless::{Key, Purpose};
+    use super::issue::seam::Span;
+    use resolve::validation::{DrawLookupTables, TableSelection, binding_word, matches_table_job};
+
+    if !jobs.iter().any(|job| matches!(job.kind, resolve::Kind::Image | resolve::Kind::Sampler)) {
+        return Ok(DrawLookupTables::default());
+    }
+    let mut planned = DrawLookupTables { entries: Vec::new(), jobs: Vec::with_capacity(jobs.len()) };
+    let mut pins = Vec::new();
+    {
+        let mut table = super::bindless::table().map_err(|_| "lookup_table_unavailable")?;
+        let mut candidates = Vec::new();
+        if jobs.iter().any(|job| job.kind == resolve::Kind::Image) {
+            let views = table.published_views();
+            for &((words, _), surface) in &group.textures {
+                if surface.is_null() || group.colors.iter().flatten().any(|color| color.image == surface.image) {
+                    continue;
+                }
+                let Some(view) = super::bindless::view_info(surface.view) else { continue };
+                let (lo, hi) = view.levels;
+                let (first, count) = if view.volume { (0, 1) } else { view.layers };
+                let span = Span { base: surface.base, lo, hi, first, count };
+                for purpose in [Purpose::SampledReadOnly, Purpose::Sampled, Purpose::DepthRead] {
+                    let key = Key::tsharp(&words, purpose);
+                    let Some(version) = table.current_version(key) else { continue };
+                    let Some(value) = table.key_value(&key) else { continue };
+                    let Some(source) = table.view_source(key, version) else { continue };
+                    if !views.get(&(value.binding, value.index)).is_some_and(|published| {
+                        published.view == surface.view && published.image == surface.image && published.layout_ok
+                    }) {
+                        continue;
+                    }
+                    candidates.push((TableSelection { key, version, value }, Some((surface, span, source))));
+                }
+            }
+        }
+        if jobs.iter().any(|job| job.kind == resolve::Kind::Sampler) {
+            for &(((words, uses), compare), sampler) in &group.samplers {
+                if compare { continue; }
+                let key = Key::ssharp_full(&words, false, uses.border_dst_sel, uses.perf_mod, uses.border_table, uses.lod_floor);
+                let Some(version) = table.current_version(key) else { continue };
+                let Some(value) = table.sampler_pair(key, version).map(|pair| pair.ordinary) else { continue };
+                if table.key_value(&key) != Some(value)
+                    || table.slot_of_sampler(sampler).is_none_or(|slot| (slot.binding, slot.index) != (value.binding, value.index))
+                {
+                    continue;
+                }
+                candidates.push((TableSelection { key, version, value }, None));
+            }
+        }
+        let mut entries = std::collections::HashSet::new();
+        for job in jobs {
+            let mut choices = Vec::new();
+            for &(entry, pin) in &candidates {
+                if !matches_table_job(job, entry.key) || binding_word(job, entry.value).is_none() || choices.contains(&entry) {
+                    continue;
+                }
+                if job.kind == resolve::Kind::Image && [Purpose::SampledReadOnly, Purpose::Sampled, Purpose::DepthRead]
+                    .into_iter().filter(|purpose| job.purposes.contains(&(*purpose as u8)))
+                    .take_while(|&purpose| purpose != entry.key.purpose)
+                    .any(|purpose| table.key_value(&Key { purpose, ..entry.key }).is_some_and(|value| value.layout_ok != 0))
+                {
+                    // The unprojected resolver would try the earlier layout
+                    // first, even when that earlier entry fails its type check.
+                    continue;
+                }
+                choices.push(entry);
+                if entries.insert(entry.key) {
+                    planned.entries.push((entry.key, entry.version));
+                    if let Some(pin) = pin { pins.push(pin); }
+                }
+            }
+            if matches!(job.kind, resolve::Kind::Image | resolve::Kind::Sampler) && choices.is_empty() {
+                return Err("lookup_table_selection_unproven");
+            }
+            planned.jobs.push(choices);
+        }
+    }
+    for (surface, span, table_source) in pins {
+        let pinned = resolve::pin_selected_images(cx.io.arena, cx.images, consumer,
+            std::iter::once(resolve::ImageInput { surface, span, depth_compare: false, expected: None }))?;
+        if !pinned.versions.contains(&table_source) { return Err("lookup_table_image_version_changed"); }
+    }
+    Ok(planned)
 }
 
 /// ALIAS-09-tiled: whether an inert in-place decompress draw covers every texel of its depth target (the same proof as a depth overwrite, `cover_of`,
@@ -11615,9 +11710,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 let args = guarded_draw_args(issue, c.num_instances, first_instance_of(issue, pair), index_offset_of(c.regs))?;
                 let resolver = cx.io.rec.write_claims()?.operation(*at, 0)?;
                 let consumer = cx.io.rec.write_claims()?.operation(*at, 1)?;
-                let inputs = jobs.iter().map(|job| resolve::guarded_scalar_input(cx, job, resolver))
+                let inputs = jobs.iter().map(|job| resolve::pin_guard_source(cx, resolve::guard_source(job)?, resolver))
                     .collect::<Result<Vec<_>, _>>()?;
-                guarded = Some(self.dev.guard_draw_bindings(&mut cx.io, cb, resolver, consumer, args, &inputs, &jobs, &runs, cx.ring)?);
+                let group = self.group.as_ref().expect("guarded draw has a prepared group");
+                let tables = guarded_draw_tables(cx, group, consumer, &jobs)?;
+                if cx.io.rec.recording() != consumer.recording {
+                    return Err(refusal::DRAW_BATCH_SPLIT);
+                }
+                guarded = Some(self.dev.guard_draw_bindings(&mut cx.io, cb, resolver, consumer, args, &inputs, &jobs, &runs, cx.ring, &tables)?);
             } else if P::ENABLED && picture_limit.is_some() {
                 let limit = picture_limit.expect("selected picture job budget");
                 cx.images.note_prt_resolver_reads();
@@ -12069,7 +12169,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             // ALIAS-07c: a pixel program that exports a proven constant to a slot whose target has an HTILE partner: the one word every dword of
             // the target's bytes then holds is armed for the writes reported next (`images/alias/psword.rs`). The target's cover is proved by the
             // draw's own geometry (`color_cover`, live and strict replay); no depth or stencil target may drop a pixel.
-            if end.rgb_image.is_none() && let Some(exports) = pair.pixel.as_ref().and_then(|io| io.ps_exports.as_deref()) {
+            if lookup.is_none() && end.rgb_image.is_none() && let Some(exports) = pair.pixel.as_ref().and_then(|io| io.ps_exports.as_deref()) {
                 for (i, w) in writes[..group.colors.len()].iter().enumerate() {
                     let (Some(_), Some((compr, en, words))) = (w, exports.words(i, super::stagedecode::pixel_user(regs))) else { continue };
                     cx.images.arm_color_word(regs, i as u32, (compr, en, words), color_cover);
@@ -12087,7 +12187,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             cx.images.disarm_color_words();
             // ALIAS-08: a recorded draw with DCC on writes its compression words over its DCC range.
             for (i, w) in writes[..group.colors.len()].iter().enumerate() {
-                if w.is_some() {
+                if lookup.is_none() && w.is_some() {
                     cx.images.target_meta_written(regs, i as u32);
                 }
             }
@@ -12177,7 +12277,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             cx.unrun.device_ranged(super::compute::refusal::DESC_GPU_WRITTEN_STORE);
             self.end_group();
         }
-        if let (Some(over), Some(rect)) = (overwrites.as_ref(), rect) {
+        if lookup.is_none() && let (Some(over), Some(rect)) = (overwrites.as_ref(), rect) {
             self.note_overwrites(regs, over, rect);
         }
         if let Some(rect) = rect {

@@ -253,11 +253,16 @@ pub(super) fn resident_runs(arena: &dyn Arena, images: &dyn ImageStore, reach: R
     let end = checked_end(reach.bytes)?;
     let mut next = reach.bytes.base;
     let mut runs = Vec::new();
+    let mut mapping = None;
     images.with_aliases(&mut |aliases| aliases.resident(arena, reach, &mut |piece, backing| {
         let end_piece = checked_end(piece.bytes)?;
         if piece.bytes.base != next || end_piece > end {
             return Err("resource_missing_backing");
         }
+        if mapping.is_some_and(|map| map != backing.mark.map) {
+            return Err("resource_map_changed");
+        }
+        mapping = Some(backing.mark.map);
         next = end_piece;
         runs.push(backing.clip(piece.bytes)?);
         Ok(())
@@ -307,7 +312,7 @@ pub(super) fn pin_selected_images<'a>(
             if span.base != surface.base || span.lo > span.hi || span.count == 0 {
                 return Err("dispatch_image_cell_layout");
             }
-            let id = history.identity(surface)?;
+            let id = history.retained_identity(surface)?;
             let layout = history.layout(id, surface.aspect)?;
             for mip in span.lo..=span.hi {
                 for layer in span.first..span.first.checked_add(span.count).ok_or("dispatch_image_cell_layout")? {
@@ -403,41 +408,101 @@ pub(super) fn pin_buffer_input(
     arena: &dyn Arena, images: &dyn ImageStore, consumer: Operation,
     bytes: GuestRange, buffer: BufRef,
 ) -> Result<(), &'static str> {
+    if buffer.len < bytes.len || buffer.offset.checked_add(bytes.len).is_none() {
+        return Err("resource_missing_backing");
+    }
     let region = Region { resource: Resource::Buffer(buffer), bytes, rect: None, z: None, samples: None };
     let runs = resident_runs(arena, images, region)?;
     check_dispatch_input(arena, consumer, region, &runs)
 }
 
-/// The guarded scalar-load route accepts only fixed source clips. A pointer
-/// chain needs proof for every dereference before it can enter this route.
+/// The compute scalar route keeps its existing admission rule.
 pub(super) fn guarded_scalar_input(
     cx: &mut Ctx<'_>, job: &Job, reader: Operation,
 ) -> Result<Input, &'static str> {
-    let [Src::Chain(chain)] = job.words.as_slice() else { return Err("lookup_input_unproven") };
-    if job.kind != Kind::Load || !chain.ops.is_empty() {
+    if job.kind != Kind::Load {
         return Err("lookup_input_unproven");
     }
-    let bytes = GuestRange {
-        base: chain.base.checked_add(u64::from(job.load_off)).ok_or("lookup_input_unproven")?,
-        len: u64::from(job.out2) * 4,
-    };
+    pin_guard_source(cx, guard_source(job)?, reader)
+}
+
+/// Only read fixed clips whose complete contents can be ordered and retained
+/// before the GPU runs. When a GPU word determines the next address, the
+/// address cannot be proved by the CPU's current contents of that word.
+pub(super) fn guard_source(job: &Job) -> Result<GuestRange, &'static str> {
+    match (job.kind, job.words.as_slice()) {
+        (Kind::Load, [Src::Chain(chain)]) if chain.ops.is_empty() => {
+            let bytes = GuestRange {
+                base: chain.base.checked_add(u64::from(job.load_off)).ok_or("lookup_input_unproven")?,
+                len: u64::from(job.out2) * 4,
+            };
+            checked_end(bytes)?;
+            if !bytes.base.is_multiple_of(4) {
+                return Err("lookup_input_unproven");
+            }
+            Ok(bytes)
+        }
+        (Kind::Image | Kind::Sampler, words) => {
+            let mut addresses = [0; 8];
+            let mut count = 0;
+            if words.len() != if job.kind == Kind::Image { 8 } else { 4 } {
+                return Err("lookup_input_unproven");
+            }
+            for word in words {
+                let Src::Chain(chain) = word else { continue };
+                let [op] = chain.ops.as_slice() else { return Err("lookup_input_unproven") };
+                let (offset, aligned) = match *op {
+                    Op::Deref32(offset) => (offset, false),
+                    Op::AlignedDeref32(offset) => (offset, true),
+                    _ => return Err("lookup_input_unproven"),
+                };
+                let mut address = chain.base.checked_add(u64::from(offset)).ok_or("lookup_input_unproven")?;
+                if aligned { address &= !3; }
+                if !address.is_multiple_of(4) { return Err("lookup_input_unproven"); }
+                addresses[count] = address;
+                count += 1;
+            }
+            let addresses = &mut addresses[..count];
+            addresses.sort_unstable();
+            let &base = addresses.first().ok_or("lookup_input_unproven")?;
+            let mut end = base;
+            for &address in addresses.iter() {
+                if address > end { return Err("lookup_input_unproven"); }
+                end = address.checked_add(4).ok_or("lookup_input_unproven")?;
+            }
+            Ok(GuestRange { base, len: end - base })
+        }
+        _ => Err("lookup_input_unproven"),
+    }
+}
+
+pub(super) fn pin_guard_source(
+    cx: &mut Ctx<'_>, bytes: GuestRange, reader: Operation,
+) -> Result<Input, &'static str> {
     let buffer = cx.io.arena.locate(bytes)?;
     let region = Region { resource: Resource::Buffer(buffer), bytes, rect: None, z: None, samples: None };
     let runs = resident_runs(cx.io.arena, cx.images, region)?;
     check_dispatch_input(cx.io.arena, reader, region, &runs)?;
     let access = Access::Gpu { op: reader, usage: Use::Read };
     let mut input = None;
+    let mut next = bytes.base;
     cx.images.with_history(&mut |history| history.inspect(region, &runs, access,
         &mut |piece, evidence| {
             let Evidence::Version(version) = evidence else { return Err("lookup_input_unproven") };
             let Producer::Gpu { write, .. } = &version.producer else { return Err("lookup_input_unproven") };
-            if piece.bytes != bytes || input.is_some() {
+            let end = checked_end(piece.bytes)?;
+            let origin = (write.declaration().op, version.id);
+            if piece.bytes.base != next || end > checked_end(bytes)?
+                || !matches!(version.content, Content::Plain | Content::Clear(super::resource::ClearValue::Fill(_)))
+                || input.is_some_and(|old| old != origin)
+            {
                 return Err("lookup_input_unproven");
             }
-            let op = write.declaration().op;
-            input = Some((op, version.id));
+            next = end;
+            input = Some(origin);
             Ok(())
         }))?;
+    if next != checked_end(bytes)? { return Err("lookup_input_unproven"); }
     let (producer, version) = input.ok_or("lookup_input_unproven")?;
     if cx.io.arena.queue_order()?.dependency(producer, access).map_err(|stop| stop.0)? != Dependency::Ready {
         return Err("lookup_dependency_pending");
@@ -845,12 +910,61 @@ pub(super) fn backing_bytes(run: Backing) -> GuestRange {
 
 fn argument_backings(read: GuestRange, runs: &[Backing]) -> Result<Vec<Backing>, &'static str> {
     let end = checked_end(read)?;
-    runs.iter().filter_map(|&run| {
+    let mut next = read.base;
+    let mut clips = Vec::new();
+    for &run in runs {
         let bytes = backing_bytes(run);
         let base = bytes.base.max(read.base);
-        let end = (bytes.base + bytes.len).min(end);
-        (base < end).then(|| run.clip(GuestRange { base, len: end - base }))
-    }).collect()
+        let hi = checked_end(bytes)?.min(end);
+        if base < hi {
+            if base != next { return Err("resource_missing_backing"); }
+            if clips.first().is_some_and(|first: &Backing| first.mark.map != run.mark.map) {
+                return Err("resource_map_changed");
+            }
+            clips.push(run.clip(GuestRange { base, len: hi - base })?);
+            next = hi;
+        }
+    }
+    if next != end { return Err("resource_missing_backing"); }
+    Ok(clips)
+}
+
+#[test]
+fn n16g_resource_backing_clips_cover_every_byte_of_one_mapping_snapshot() {
+    use super::issue::seam::RangeMark;
+
+    let run = |base, len, allocation, map| Backing {
+        allocation,
+        storage: Storage::Owned { bytes: GuestRange { base, len }, offset: 8, lifetime: 1 },
+        mark: RangeMark { touched: 0, image: 0, cp: 0, map, copies: 0 },
+        watch: 0,
+    };
+    let read = GuestRange { base: 0x1004, len: 8 };
+    let left = run(0x1000, 8, 1, 20);
+    let right = run(0x1008, 8, 2, 20);
+    let clips = argument_backings(read, &[left, right]).unwrap();
+    assert_eq!(clips, [left.clip(GuestRange { base: 0x1004, len: 4 }).unwrap(),
+        right.clip(GuestRange { base: 0x1008, len: 4 }).unwrap()]);
+    assert_eq!(argument_backings(read, &[left]), Err("resource_missing_backing"));
+    assert_eq!(argument_backings(read, &[left, run(0x1009, 8, 2, 20)]), Err("resource_missing_backing"));
+    assert_eq!(argument_backings(read, &[left, run(0x1008, 8, 2, 21)]), Err("resource_map_changed"));
+    assert_eq!(argument_backings(backing_bytes(left), &[left, right]).unwrap(), [left]);
+}
+
+#[test]
+fn n16g_guard_sources_require_exact_descriptor_bytes() {
+    let src = |offset| Src::Chain(Chain { base: 0x1000, ops: vec![Op::Deref32(offset)] });
+    let mut job = Job::image((0..8).rev().map(|word| src(word * 4)).collect(), 0, 0);
+    assert_eq!(guard_source(&job), Ok(GuestRange { base: 0x1000, len: 32 }));
+    job.words[0] = Src::Known(5);
+    assert_eq!(guard_source(&job), Ok(GuestRange { base: 0x1000, len: 28 }));
+    job.words[3] = Src::Known(3);
+    assert_eq!(guard_source(&job), Err("lookup_input_unproven"));
+    let chain = Src::Chain(Chain { base: 0x1000, ops: vec![Op::Deref64(0), Op::Deref32(4)] });
+    let sampler = Job::sampler(vec![chain, src(4), src(8), src(12)], 0, 0);
+    assert_eq!(guard_source(&sampler), Err("lookup_input_unproven"));
+    let scalar = Job::load(Src::Chain(Chain { base: 0x1000, ops: vec![] }), 12, 0, 2);
+    assert_eq!(guard_source(&scalar), Ok(GuestRange { base: 0x100c, len: 8 }));
 }
 
 pub mod refusal {

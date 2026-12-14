@@ -193,11 +193,14 @@ pub struct Counts {
 /// Images and bindless slots whose freeing waited for an in-flight call (`Flight`) after the device and the queues were done with them.
 pub static EBR_DEFERRED: AtomicU64 = AtomicU64::new(0);
 
-/// What a live engine knows of its in-flight consumer calls: each queue stores the tick it entered its current call (0 outside a call).
-/// A thing buried (an image, a bindless slot) at tick `t` may be freed once every queue is outside a call or entered it after `t`: no call
-/// that began earlier can hold its handle. One atomic add and one store per call.
+/// What a live engine knows of its in-flight consumer calls: each queue slot keeps the tick of the OLDEST call still running on it and how many
+/// calls are running on it (0 calls: outside a call). A thing buried (an image, a bindless slot) at tick `t` may be freed once every queue is
+/// outside a call or entered it after `t`: no call that began earlier can hold its handle. Calls nest on a slot (a compute thread runs the
+/// depth branch of a submission on the gfx slot while a gfx draw is inside its own call): the later entry keeps the older tick, and a leave
+/// clears the slot only when the last call has left. One atomic add and one compare-and-swap per call.
 pub struct Flight {
     ticks: AtomicU64,
+    /// Per slot, one word: the oldest running call's tick in the high 48 bits and the number of running calls in the low 16 (0 = outside).
     entered: [AtomicU64; MAX_QUEUES],
 }
 
@@ -207,17 +210,41 @@ impl Default for Flight {
     }
 }
 
+const FLIGHT_DEPTH_BITS: u32 = 16;
+const FLIGHT_DEPTH_MASK: u64 = (1 << FLIGHT_DEPTH_BITS) - 1;
+
 impl Flight {
-    /// Queue `slot` begins a consumer call; the tick it entered at (the value `leave` is told of nothing: a call ends with `leave`).
+    /// Queue `slot` begins a consumer call. The first call on an idle slot stores its tick; a call that begins while another is running on the
+    /// slot keeps the older tick and adds one to the slot's count.
     #[inline]
     pub fn enter(&self, slot: usize) {
         let t = self.ticks.fetch_add(1, Ordering::SeqCst) + 1;
-        self.entered[slot].store(t, Ordering::SeqCst);
+        let word = &self.entered[slot];
+        let mut old = word.load(Ordering::SeqCst);
+        loop {
+            let depth = old & FLIGHT_DEPTH_MASK;
+            // An idle slot takes this call's tick; a busy one keeps its older tick and counts one more (saturating, never carrying into the tick).
+            let next = if depth == 0 { (t << FLIGHT_DEPTH_BITS) | 1 } else { old + u64::from(depth < FLIGHT_DEPTH_MASK) };
+            match word.compare_exchange_weak(old, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return,
+                Err(seen) => old = seen,
+            }
+        }
     }
 
+    /// Queue `slot` ends a consumer call: the slot is outside a call again only when no other call is running on it.
     #[inline]
     pub fn leave(&self, slot: usize) {
-        self.entered[slot].store(0, Ordering::SeqCst);
+        let word = &self.entered[slot];
+        let mut old = word.load(Ordering::SeqCst);
+        loop {
+            let depth = old & FLIGHT_DEPTH_MASK;
+            let next = if depth <= 1 { 0 } else { old - 1 };
+            match word.compare_exchange_weak(old, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return,
+                Err(seen) => old = seen,
+            }
+        }
     }
 
     /// The tick a thing buried now is stamped with.
@@ -230,8 +257,14 @@ impl Flight {
     pub fn clear(&self, t: u64) -> bool {
         self.entered.iter().all(|e| {
             let v = e.load(Ordering::SeqCst);
-            v == 0 || v > t
+            v & FLIGHT_DEPTH_MASK == 0 || v >> FLIGHT_DEPTH_BITS > t
         })
+    }
+
+    /// The number of calls running on `slot` (a test and diagnostics read).
+    #[cfg(test)]
+    fn running(&self, slot: usize) -> u64 {
+        self.entered[slot].load(Ordering::SeqCst) & FLIGHT_DEPTH_MASK
     }
 }
 
@@ -265,5 +298,70 @@ impl Flag {
 
     pub fn get(&self) -> bool {
         self.0.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod flight_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// A call on an idle slot behaves as before: the slot holds its tick, and a thing buried before it is not cleared until it leaves.
+    #[test]
+    fn flight_one_call_holds_its_tick_until_it_leaves() {
+        let f = Flight::default();
+        let before = f.now();
+        f.enter(0);
+        assert_eq!(f.running(0), 1);
+        assert!(!f.clear(f.now()), "the call began at or before now");
+        assert!(f.clear(before - 1), "a call that began after the burial does not hold it");
+        f.leave(0);
+        assert_eq!(f.running(0), 0);
+        assert!(f.clear(f.now()));
+    }
+
+    /// Nested calls on one slot (a gfx draw and a compute thread's depth branch): the second keeps the older tick, and the first leave does not
+    /// clear the slot.
+    #[test]
+    fn flight_nested_calls_keep_the_older_tick_and_clear_at_depth_zero() {
+        let f = Flight::default();
+        f.enter(1);
+        let buried = f.now();
+        f.enter(1);
+        assert_eq!(f.running(1), 2);
+        assert!(!f.clear(buried), "the older call still runs");
+        f.leave(1);
+        assert_eq!(f.running(1), 1);
+        assert!(!f.clear(buried), "the outer call is still inside its call after the inner one left");
+        f.leave(1);
+        assert_eq!(f.running(1), 0);
+        assert!(f.clear(buried));
+    }
+
+    /// Slots are independent, and a stray leave on an idle slot leaves it idle.
+    #[test]
+    fn flight_slots_are_independent_and_a_stray_leave_stays_idle() {
+        let f = Flight::default();
+        f.enter(0);
+        f.leave(1);
+        assert_eq!((f.running(0), f.running(1)), (1, 0));
+        f.enter(1);
+        f.leave(0);
+        assert_eq!((f.running(0), f.running(1)), (0, 1));
+        f.leave(1);
+        assert!(f.clear(f.now()));
+    }
+
+    /// Calls entering and leaving on one slot from many threads end with the slot idle.
+    #[test]
+    fn flight_threads_nesting_on_one_slot_end_idle() {
+        let f = Arc::new(Flight::default());
+        let threads: Vec<_> = (0..4).map(|_| {
+            let f = f.clone();
+            std::thread::spawn(move || for _ in 0..2000 { f.enter(2); f.enter(2); f.leave(2); f.leave(2); })
+        }).collect();
+        for t in threads { t.join().unwrap(); }
+        assert_eq!(f.running(2), 0);
+        assert!(f.clear(f.now()));
     }
 }

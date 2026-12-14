@@ -558,7 +558,7 @@ use super::issue::allwhy;
 use allwhy::what_if::{Outcome as ShadowOutcome, Scope as ShadowScope, wifcomp::{self, Check as ShadowCheck, Domain as ShadowDomain, Trace as ShadowTrace}};
 use allwhy::what_if::table_readback as shader_probe;
 
-mod dispatch_seal;
+pub(super) mod dispatch_seal;
 mod shape_probe;
 mod pair_trace;
 pub(super) mod indirect_seal;
@@ -2006,6 +2006,28 @@ pub(crate) enum ComputeLookup<'a> {
     Specs(&'a DispatchSpecs, bool),
 }
 
+impl ComputeLookup<'_> {
+    /// Call only for a strict selection and the analysis of that same game
+    /// executable. The store must recognize the selected object and variant.
+    #[allow(dead_code)] // Opt-in temporal observer wiring follows phase A.
+    pub(crate) fn temporal_program(
+        self, store: &dyn ComputeStore, id: ComputeId, selected: &CsProgram, plan: &Plan,
+    ) -> Result<temporal::TaaProgram, &'static str> {
+        let (header, specs) = match self {
+            Self::Id => (None, None),
+            Self::Header(header) => (Some(header), None),
+            Self::Specs(specs, addresses) => (None, Some((specs, addresses))),
+        };
+        let shader = selected.object.shader;
+        if shader == vk::ShaderEXT::null() {
+            return Err("temporal_program_selection_unproved");
+        }
+        let store_key = store.selected_compute_store_key(&id, header, specs, shader)
+            .ok_or("temporal_program_selection_unproved")?;
+        temporal::TaaProgram::identify(id, store_key, plan)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ReplayTableShader {
     pub(crate) shader: vk::ShaderEXT,
@@ -3442,50 +3464,101 @@ pub(super) enum Bound {
     Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]> },
 }
 
-/// The prepared buffer-only path reserves every output together. Dynamic
-/// and mixed-image output publication needs the same transaction after B
-/// can attach W's ticket and the image pieces.
-struct PreparedBufferWrites {
+/// Record every independently bound output in one history transaction.
+struct DispatchWrites {
     claims: Vec<(super::resource::Claim, Vec<super::resource::Store>, Vec<super::resource::Backing>)>,
 }
 
-impl PreparedBufferWrites {
+impl DispatchWrites {
     fn prepare(
         cx: &mut Ctx<'_>, at: At, cb: vk::CommandBuffer, bound: &[Bound],
-        exact: Option<GuestRange>,
+        exact: Option<(GuestRange, Option<super::resource::VersionId>)>, volume: Option<(usize, overwrite::VolumeCell)>,
+        analysed: &Analysed, launch: &overwrite::Launch<'_>,
+        proof: super::resource::BindingProof,
     ) -> Result<Self, &'static str> {
-        use super::resource::{BindingProof, Coverage, Region, Resource, Store, Content, WriteDeclaration};
+        use super::resource::{Coverage, Region, Resource, Store, Content, WriteDeclaration};
         let mut prepared = Self { claims: Vec::new() };
         let op = cx.io.rec.write_claims()?.operation(at, 0)?;
         let mut outputs = Vec::new();
         for binding in bound {
-            let Bound::Buffer { res, placed, written: true, .. } = binding else { continue };
-            let Some(mut buffer) = placed.buf else { continue };
-            let complete = exact.filter(|&range| range.base == placed.range.base
-                && range.len != 0 && range.len <= placed.range.len);
-            let bytes = complete.unwrap_or(placed.range);
-            if bytes.len > buffer.len {
+            let Bound::Buffer { placed, written: true, .. } = binding else { continue };
+            let Some(buffer) = placed.buf else {
+                if placed.range.len == 0 { continue; }
                 return Err("resource_missing_backing");
-            }
-            buffer.len = bytes.len;
-            let reach = Region { resource: Resource::Buffer(buffer), bytes, rect: None, z: None, samples: None };
+            };
+            let complete = exact.filter(|&(range, _)| super::ranges::command_buffer_clip(placed.range, buffer, range).is_some());
+            let bytes = complete.map_or(placed.range, |(bytes, _)| bytes);
+            let device = super::ranges::command_buffer_clip(placed.range, buffer, bytes).ok_or("resource_missing_backing")?;
+            let reach = Region { resource: Resource::Buffer(device), bytes, rect: None, z: None, samples: None };
             let pieces = super::resolve::resident_runs(cx.io.arena, &*cx.images, reach)?;
             let overwrite = if complete.is_some() { Coverage::Whole } else { Coverage::None };
             let load = if complete.is_some() { Coverage::None } else { Coverage::Whole };
-            let declaration = WriteDeclaration { op, output: *res as u32, usage: Use::Write, reach, load, overwrite };
+            let declaration = WriteDeclaration { op, output: outputs.len() as u32, usage: Use::Write, reach, load, overwrite };
             let stores = pieces.iter().map(|&piece| {
                 let subrange = super::resolve::backing_bytes(piece);
-                let offset = buffer.offset.checked_add(subrange.base - bytes.base).ok_or("resource_physical_overflow")?;
-                let buffer = BufRef { offset, len: subrange.len, ..buffer };
+                let buffer = super::ranges::command_buffer_clip(bytes, device, subrange).ok_or("resource_physical_overflow")?;
                 Ok(Store { region: Region { resource: Resource::Buffer(buffer), bytes: subrange, ..reach },
-                    overwrite, content: Content::Plain, origin: None })
+                    overwrite, content: Content::Plain, origin: complete.and_then(|(_, origin)| origin) })
             }).collect::<Result<Vec<_>, &'static str>>()?;
             outputs.push((declaration, stores, pieces));
         }
-        let proofs = BindingProof::Prepared(op);
+        let mut cells = Vec::new();
+        dispatch_seal::image_outputs(bound, |res, surface, mip, layers, words| {
+            if surface.is_null() || super::images::is_null_stand_in(surface.base) {
+                return Ok(());
+            }
+            if surface.view == vk::ImageView::null() || surface.image == vk::Image::null() {
+                return Err("dispatch_output_view_unavailable");
+            }
+            let t = Tsharp::decode(words);
+            let mut rectangles = Vec::new();
+            if launch.whole_groups && t.ty != 10 && !analysed.plan.resources[res].read
+                && !analysed.plan.resources[res].atomic
+                && let Some(format) = rdna::format::gfx10(t.format).filter(|f| !f.block && f.components() != 0)
+                && analysed.store_masks[res] & ((1 << format.components()) - 1) == ((1 << format.components()) - 1)
+                && let Some(Ok(shapes)) = analysed.stores.get(res)
+                && !shapes.is_empty()
+            {
+                rectangles = super::storeproof::dispatch_rects(shapes, launch.user, launch.groups, launch.local, true, layers);
+            }
+            cells.push((res, surface, mip, layers, t.base_level, rectangles));
+            Ok(())
+        })?;
+        if !cells.is_empty() {
+            let mut regions = Vec::new();
+            cx.images.with_history(&mut |history| {
+                for (res, surface, mip, (first, count), base_level, rectangles) in &cells {
+                    let (res, surface, mip, first, count) = (*res, *surface, *mip, *first, *count);
+                    let id = history.identity(surface)?;
+                    let layout = history.layout(id, surface.aspect)?;
+                    let full_volume = volume.is_some_and(|(index, proof)| res == index && proof.matches(surface));
+                    for layer in first..first.checked_add(count).ok_or("dispatch_image_cell_layout")? {
+                        let reach = super::ranges::image_cell(id, layout, surface, mip, layer)?;
+                        let size = &layout.layout.mips[mip as usize];
+                        let full = full_volume || rectangles.iter().any(|&(slice, level, (x, y, w, h))| {
+                            slice == layer && base_level.checked_add(level) == Some(mip)
+                                && x == 0 && y == 0 && w >= size.texel_w && h >= size.texel_h
+                        });
+                        regions.push((reach, full));
+                    }
+                }
+                Ok(())
+            })?;
+            for (reach, full) in regions {
+                let pieces = super::resolve::resident_runs(cx.io.arena, &*cx.images, reach)?;
+                let overwrite = if full { Coverage::Whole } else { Coverage::None };
+                let load = if full { Coverage::None } else { Coverage::Whole };
+                let declaration = WriteDeclaration { op, output: outputs.len() as u32, usage: Use::Write, reach, load, overwrite };
+                let stores = pieces.iter().map(|&backing| Store {
+                    region: Region { bytes: super::resolve::backing_bytes(backing), ..reach },
+                    overwrite, content: Content::Native, origin: None,
+                }).collect();
+                outputs.push((declaration, stores, pieces));
+            }
+        }
         let recorder = cx.io.rec.write_claims()?;
         for (declaration, stores, pieces) in outputs {
-            let claim = match recorder.declare(declaration, &proofs) {
+            let claim = match recorder.declare(declaration, &proof) {
                 Ok(claim) => claim,
                 Err(why) => {
                     for (claim, ..) in prepared.claims {
@@ -3515,6 +3588,7 @@ impl PreparedBufferWrites {
 
     fn finish(
         self, cx: &mut Ctx<'_>, cb: vk::CommandBuffer, recorded: Result<(), &'static str>,
+        validation: Option<&dyn super::resource::LookupValidation>,
     ) -> Result<(), &'static str> {
         let mut pieces = Vec::new();
         let recorder = cx.io.rec.write_claims()?;
@@ -3533,11 +3607,11 @@ impl PreparedBufferWrites {
         if let Some(why) = failure {
             return Err(why);
         }
-        if pieces.is_empty() {
-            return Err("publication_empty");
+        if self.claims.is_empty() {
+            return Ok(());
         }
         let mut ids = Vec::new();
-        cx.io.rec.publish_resource_writes(&mut pieces, None, &mut ids)
+        cx.io.rec.publish_resource_writes(&mut pieces, validation, &mut ids)
     }
 }
 
@@ -5753,9 +5827,12 @@ pub struct Analysed {
     /// For each image resource the program writes: the stores that overwrite a rectangle of the launch (`storeproof.rs`), or why
     /// the control flow could not be followed. The ledger proves only these texels written.
     pub stores: Vec<Result<Vec<super::storeproof::StoreShape>, &'static str>>,
+    store_masks: Vec<u32>,
     /// Resource and exact single-lane stores at workgroup coordinates.
     group_stores: Vec<(usize, super::storeproof::GroupStoreShape)>,
     volume: Option<volume::Proof>,
+    bounded_volume: Option<super::storeproof::BoundedVolume>,
+    immediate_dword: Option<(usize, u32)>,
     /// How the program's formatted buffers reach the card's own units (`rdna::translate::fmtplan`), or the name of why they cannot.
     pub fmt: Result<rdna::translate::fmtplan::FormatPlan, &'static str>,
     /// What the program's image instructions say of each image resource (`rdna::translate::mimg_facts`): the dimensions they name and
@@ -5772,6 +5849,7 @@ pub struct Analysed {
     lod_feed_slot: std::sync::OnceLock<super::lodfeed::FeedSlot>,
     /// The (image, sampler) resource pairs of the program's depth-comparing samples (`compare::compare_pairs`), ascending.
     pub compare_pairs: Vec<(usize, usize)>,
+    nonzero_comparison: Option<dispatch_seal::NonzeroComparison>,
     /// How the program's sampling instructions use each sampler (`compare::sample_forms`), for the proofs of a min or max FILTER_MODE and of
     /// FORCE_UNNORMALIZED.
     pub sample_forms: Vec<(usize, usize, super::images::minmax::SampleForms)>,
@@ -6084,11 +6162,23 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             Err(super::fillproof_image::why::NO_STORE)
         };
         let copy = prove_copy(&insts, user_sgprs as u16);
+        let mut store_masks = vec![0xf; plan.resources.len()];
+        for i in &insts {
+            if i.enc == rdna::Enc::Mimg && matches!(i.name(), Some("image_store" | "image_store_mip"))
+                && let Some(&(res, _)) = plan.inst_res.get(&i.pc)
+            {
+                store_masks[res] &= i.mimg_dmask();
+            }
+        }
         let unbounded_store = rdna::analysis::unbounded_store(&insts);
         let store_levels = plan.resources.iter().enumerate().map(|(i, r)| {
             if r.kind == ResKind::Image && r.written { super::mipproof::written_levels(&insts, &plan, i) } else { Ok(Vec::new()) }
         }).collect();
         let volume = volume::prove(&insts, &plan, rsrc2);
+        let immediate_dword = dispatch_seal::immediate_dword(&insts, &plan);
+        let bounded_volume = plan.resources.iter()
+            .any(|res| res.kind == ResKind::Image && res.written && !res.read && !res.atomic)
+            .then(|| super::storeproof::prove_bounded_volume(&insts, &plan, rsrc2)).flatten();
         let mut group_stores = Vec::new();
         let group_candidate = plan.resources.iter().any(|r| r.kind == ResKind::Image && r.written)
             && super::storeproof::may_select_local_origin(&insts);
@@ -6110,8 +6200,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let runtime_images = runtime_sampled_images(&insts, &plan);
         let lod_forms = super::lodfeed::forms_by_resource(&insts, &plan, rdna::translate::Stage::Compute);
         let compare_pairs = compare::compare_pairs(&insts, &plan);
+        let nonzero_comparison = compare_pairs.first().filter(|_| compare_pairs.len() == 1)
+            .and_then(|&pair| dispatch_seal::nonzero_comparison(&insts, &plan, rsrc2, pair));
         let sample_forms = compare::sample_forms(&insts, &plan);
-        Ok(Arc::new(Analysed { plan, image_uses, fetches, order, fill, image_fill, copy, unbounded_store, store_levels, stores, group_stores, volume, fmt, mimg, class_agnostic, runtime_images, lod_forms, lod_feed_slot: std::sync::OnceLock::new(), compare_pairs, sample_forms }))
+        Ok(Arc::new(Analysed { plan, image_uses, fetches, order, fill, image_fill, copy, unbounded_store, store_levels, stores, store_masks, group_stores, volume, bounded_volume, immediate_dword, fmt, mimg, class_agnostic, runtime_images, lod_forms, lod_feed_slot: std::sync::OnceLock::new(), compare_pairs, nonzero_comparison, sample_forms }))
     }
 
     pub(super) fn place(&self, arena: &dyn Arena, range: GuestRange, storage: bool) -> Result<Placed, Why> {
@@ -6924,9 +7016,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
 
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
+        let pin_image_inputs = cx.unrun.is_live() && !run_all && cx.io.arena.visibility().is_ok();
+        let mut image_inputs = Vec::new();
+        let mut zero_comparison_input = None;
         let mut storage_windows = Vec::new();
         // What the store proof is asked about (`overwrite.rs`): the cells a stored-only storage image owes the arena no bytes of.
         let ovw = overwrite::Launch { user: &user, groups, local, whole_groups };
+        let volume_launch_proved = analysed.bounded_volume.is_some() && !run_all && !WHAT_IF && !ALL_WHY
+            && !d.predicated && whole_groups && regs.tail.counts == [0; 3]
+            && [REG_PGM_LO, REG_PGM_LO + 1, REG_RSRC2, REG_NUM_THREAD_X, REG_NUM_THREAD_X + 1, REG_NUM_THREAD_X + 2]
+                .into_iter().all(|r| regs.proven(Space::Sh, r))
+            && (d.initiator & INITIATOR_FORCE_START_AT_000 != 0
+                || (0..3).all(|axis| regs.proven(Space::Sh, REG_START_X + axis)))
+            && (0..user_sgprs).all(|k| regs.proven(Space::Sh, REG_USER_DATA + k));
+        let mut volume_cell = None;
+        let mut scalar_fill = None;
         let mut probe_requests = Vec::new();
         let mut device_probe_requests = Vec::new();
         let probe_capacity = if WHAT_IF && run_all && bindless {
@@ -6963,6 +7067,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // The resources bound by their map extent (`ptrext`), for the census row `buffer_unbounded_arena_run`.
         let mut map_bound = 0u32;
         for (i, res) in plan.resources.iter().enumerate() {
+            if zero_comparison_input.is_some() && analysed.nonzero_comparison.as_ref()
+                .is_some_and(|g| i == g.pair.0 || i == g.pair.1)
+            {
+                continue;
+            }
             if let Some(pair) = pair_trace.as_deref_mut() {
                 pair.resource(i, "descriptor");
             }
@@ -7518,6 +7627,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     if texel.is_none() && let Some(window) = window {
                         storage_windows.push(window);
                     }
+                    if let Some((resource, word)) = analysed.immediate_dword && resource == i
+                        && whole_groups && groups == [1; 3] && local == [1; 3] && !d.predicated
+                        && vsharp.is_some_and(|v| !v.unbound() && !v.add_tid && !super::fmtbuf::swizzled(&v))
+                        && placed.buf.is_some_and(|buf| placed.range.len >= 4 && buf.len >= 4)
+                    {
+                        scalar_fill = Some(super::fillproof::Filled { range: GuestRange { base: placed.range.base, len: 4 }, word });
+                    }
                     bound.push(Bound::Buffer { res: i, binding: texel_binding.unwrap_or(slot.binding), placed, stride, limit, count, back: texel_back, written: res.written, texel });
                 }
                 ResKind::Image => {
@@ -7639,13 +7755,42 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                                 super::images::describe_read(&t, uses, { let view = super::images::view_range(&t); uses.reach.levels(view.0, view.1, t.min_lod) }, &smps)
                             });
                         }
-                        if !super::images::is_null_stand_in(t.base) {
+                        if volume_launch_proved && jobs.is_empty() && !cx.unrun.tainted_now()
+                            && let Some(cell) = analysed.bounded_volume.as_ref()
+                                .and_then(|proof| overwrite::VolumeCell::prove(proof, res, i, &w, &ovw, &block))
+                        {
+                            cell.arm(&mut *cx.images, &w);
+                            volume_cell = Some((i, cell));
+                        } else if !super::images::is_null_stand_in(t.base) {
                             overwrite::arm_with(&mut *cx.images, res, analysed.stores.get(i), &w, 0, &ovw, i, Some(&mut *trace));
                         }
                         if let Some(pair) = pair_trace.as_deref_mut() {
                             pair.resource(i, "image_surface");
                         }
                         let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, res.written, res.read, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?;
+                        if pin_image_inputs && res.read && !surface.is_null() && !super::images::is_null_stand_in(t.base) {
+                            let (lo, hi) = if res.written {
+                                let level = super::images::view_base_level(&t);
+                                (level, level)
+                            } else {
+                                let (base, last) = super::images::view_range(&t);
+                                uses.reach.levels(base, last, t.min_lod)
+                            };
+                            let (first, count) = super::images::texture_layers(&w);
+                            let input = (surface, super::issue::seam::Span { base: surface.base, lo, hi, first, count });
+                            image_inputs.push(input);
+                            if bindless && !WHAT_IF && !ALL_WHY && whole_groups && !d.predicated
+                                && let Some(guard) = &analysed.nonzero_comparison && guard.source == i
+                                && guard.local == local && t.ty == 9 && t.dst_sel & 7 == 4
+                                && (lo, hi, first, count) == (0, 0, 0, 1)
+                                && groups[0].checked_mul(local[0]).is_some_and(|x| x <= surface.extent.width)
+                                && groups[1].checked_mul(local[1]).is_some_and(|y| y <= surface.extent.height)
+                                && let Ok(op) = cx.io.rec.write_claims().and_then(|claims| claims.operation(*at, 0))
+                                && super::resolve::pin_image_inputs(cx.io.arena, &mut *cx.images, op, std::slice::from_ref(&input)) == Ok(true)
+                            {
+                                zero_comparison_input = Some(input);
+                            }
+                        }
                         if runtime_word.is_some() && !pair_trace::decision(pair_trace, "non_null_view",
                             !surface.is_null() && surface.view != vk::ImageView::null())
                         {
@@ -8067,12 +8212,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
             }
         }
-        let snapshots = if !analysed.compare_pairs.is_empty() && !run_all && unrun_read.is_none() {
+        let active_compare_pairs = if zero_comparison_input.is_some() { &[][..] } else { &analysed.compare_pairs };
+        let snapshots = if !active_compare_pairs.is_empty() && !run_all && unrun_read.is_none() {
             compare::prepare_snapshots(&analysed.compare_pairs, &slots, &mut bound, &mut *cx.images, &mut cx.io,
                 cx.unrun.is_live().then_some((at, program, pair_trace.as_deref_mut())))?
         } else { Vec::new() };
         // The views a depth-comparing sample reads (`compare.rs`): the draw lane's checks, per dispatch a few compares for each pair.
-        compute_decision!(trace, epoch0, SAMPLER_VIEW, prove_sampler_view(&analysed.compare_pairs, &slots, &bound, &mut *cx.images))
+        compute_decision!(trace, epoch0, SAMPLER_VIEW, prove_sampler_view(active_compare_pairs, &slots, &bound, &mut *cx.images))
             .map_err(|why| {
                 if why.verdict == super::draw::refusal::COMPARE_ON_COLOR_FORMAT && cx.unrun.is_live() {
                     compare::probe_color(&why, at, program, &analysed.compare_pairs, &slots, &bound, &mut *cx.images, run_all, unrun_read);
@@ -8157,7 +8303,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         // Snapshot before buffer_use reserves any range. Only a successful launch can certify it.
         let fill_start = if self.live && !run_all && !WHAT_IF && !ALL_WHY && !d.predicated && whole_groups
-            && analysed.fill.is_ok() && analysed.unbounded_store.is_none() && !device_ranged
+            && (analysed.fill.is_ok() || scalar_fill.is_some()) && analysed.unbounded_store.is_none() && !device_ranged
         {
             cx.io.rec.fill_start()
         } else {
@@ -8438,8 +8584,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             Some(cx.io.arena.device_runs().ok_or(Why::at(super::resolve::refusal::NO_RING, jobs[0].first_addr()))?)
         };
         let mut cb = cx.io.rec.cmd();
-        // One explicit storage output, no competing storage bindings or unknown writes.
-        // Only the successful direct launch and its own whole-cell rectangle can publish it.
+        // The legacy cell path keeps one reservation per eligible output.
+        // The history transaction below also accounts for buffers and mips.
         if self.live && !run_all && !WHAT_IF && !ALL_WHY {
             let gate = [
                 ("predicated", !d.predicated), ("partial_groups", whole_groups), ("indirect", launch_args.is_none()),
@@ -8448,18 +8594,23 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             ];
             let mut outputs = bound.iter().filter(|b| matches!(b, Bound::Image { written: true, .. }
                 | Bound::Mips { .. } | Bound::Buffer { written: true, .. }));
-            let (first, more) = (outputs.next(), outputs.count());
-            let exit = gate.iter().find(|g| !g.1).map(|g| g.0).or((more != 0).then_some("outputs"));
-            if let (None, Some(Bound::Image { surface, words, .. })) = (exit, first) && !surface.is_null() {
-                cx.images.reserve_dispatch_cell(&mut cx.io, cb, *surface, super::images::texture_layers(words));
-            } else if let Some(exit) = exit {
+            if let Some(exit) = gate.iter().find(|g| !g.1).map(|g| g.0) {
+                let count = outputs.count();
                 // An array output left unreserved misses every layer's receipt downstream: name the gate.
                 for b in &bound {
                     let Bound::Image { written: true, surface, words, .. } = b else { continue };
                     let layers = super::images::texture_layers(words);
                     if !surface.is_null() && super::live::array_reserve_trace(layers.1) {
                         crate::info!("NFRAME LIVE cell_reserve exit={exit} cmd={} image={:#x} layers={layers:?} outputs={}",
-                            cmd_name(at.cmd()), surface.base, usize::from(first.is_some()) + more);
+                            cmd_name(at.cmd()), surface.base, count);
+                    }
+                }
+            } else {
+                for output in &mut outputs {
+                    if let Bound::Image { surface, words, .. } = output && !surface.is_null()
+                        && super::images::view_base_level(&Tsharp::decode(words)) == 0
+                    {
+                        cx.images.reserve_dispatch_cell(&mut cx.io, cb, *surface, super::images::texture_layers(words));
                     }
                 }
             }
@@ -8719,23 +8870,57 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             pair.phase("record_launch");
             pair.compare_recording(cb, cx.io.rec.recording());
         }
-        let buffer_writes = if cx.unrun.is_live() && !run_all && !cx.unrun.tainted_now()
+        if !image_inputs.is_empty() {
+            let consumer = cx.io.rec.write_claims().and_then(|claims| claims.operation(*at, 0)).map_err(Why::new)?;
+            if let Some(input) = zero_comparison_input
+                && !super::resolve::pin_image_inputs(cx.io.arena, &mut *cx.images, consumer, std::slice::from_ref(&input)).map_err(Why::new)?
+            {
+                return Err(Why::new("compute_comparison_input_changed"));
+            }
+            super::resolve::pin_image_inputs(cx.io.arena, &mut *cx.images, consumer, &image_inputs).map_err(Why::new)?;
+        }
+        let dispatch_writes = if cx.unrun.is_live() && !run_all && !cx.unrun.tainted_now()
             && !device_ranged && analysed.unbounded_store.is_none()
             && jobs.iter().all(|job| job.kind == super::resolve::Kind::Args)
-            && !bound.iter().any(|b| matches!(b, Bound::Image { written: true, .. } | Bound::Mips { .. }))
-            && bound.iter().any(|b| matches!(b, Bound::Buffer { written: true, placed: Placed { buf: Some(_), .. }, .. }))
+            && bound.iter().any(|b| matches!(b, Bound::Buffer { written: true, .. }
+                | Bound::Image { written: true, .. } | Bound::Mips { .. }))
             && cx.io.arena.visibility().is_ok()
+            && !matches!(launch, Launch::Direct(count) | Launch::Base { count, .. } | Launch::Tail { count, .. } if count.contains(&0))
         {
             let mut outputs = bound.iter().filter_map(|binding| match binding {
                 Bound::Buffer { written: true, res, placed, .. } if placed.buf.is_some() => Some(*res),
                 _ => None,
             });
-            let exact = outputs.next().filter(|&res| !plan.resources[res].read && outputs.next().is_none())
-                .and_then(|_| analysed.fill.as_ref().ok())
-                .filter(|_| direct && whole_groups)
-                .and_then(|shape| super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups).ok())
-                .map(|fill| fill.range);
-            Some(PreparedBufferWrites::prepare(cx, *at, cb, &bound, exact).map_err(Why::new)?)
+            let op = cx.io.rec.write_claims().and_then(|claims| claims.operation(*at, 0)).map_err(Why::new)?;
+            let only_output = outputs.next().filter(|&res| !plan.resources[res].read && outputs.next().is_none());
+            let mut exact = scalar_fill.map(|fill| (fill.range, None));
+            if exact.is_none() && direct && whole_groups && only_output.is_some() {
+                if let Ok(shape) = &analysed.fill {
+                    exact = super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups)
+                        .ok().map(|fill| (fill.range, None));
+                }
+                if exact.is_none() && let Ok(shape) = &analysed.copy {
+                    let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(),
+                        blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: () };
+                    let copy = super::copyproof::dispatch_copy(shape, &user, prog.rsrc2, groups, local, whole_groups,
+                        &|addr| guest.word(addr).map_err(|why| why.verdict));
+                    if let Ok(copy) = copy {
+                        let source = bound.iter().find_map(|binding| match binding {
+                            Bound::Buffer { res, placed, .. } if plan.resources[*res].read => placed.buf.and_then(|buf| {
+                                super::ranges::command_buffer_clip(placed.range, buf, copy.src)
+                            }),
+                            _ => None,
+                        });
+                        if let Some(buffer) = source
+                            && let Ok(origin) = super::resolve::pin_copy_source(cx, op, copy.src, buffer)
+                        {
+                            exact = Some((copy.dst, Some(origin)));
+                        }
+                    }
+                }
+            }
+            let proof = super::resource::BindingProof::Prepared(op);
+            Some(DispatchWrites::prepare(cx, *at, cb, &bound, exact, volume_cell, &analysed, &ovw, proof).map_err(Why::new)?)
         } else {
             None
         };
@@ -8756,8 +8941,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
             }
         }
-        if let Some(writes) = buffer_writes {
-            writes.finish(cx, cb, recorded).map_err(Why::new)?;
+        if let Some(writes) = dispatch_writes {
+            writes.finish(cx, cb, recorded, None).map_err(Why::new)?;
         } else {
             recorded.map_err(Why::new)?;
         }
@@ -8876,7 +9061,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         .map(|shapes| super::storeproof::dispatch_rects(shapes, &user, groups, local, whole_groups, layers))
                         .unwrap_or_default()
                 } else { Vec::new() };
-                if whole_volume && level == 0 && layers == (0, 1) && t.ty == 10 {
+                let checked_volume = volume_cell.filter(|&(index, cell)|
+                    index == *res && clean && jobs.is_empty() && cell.matches(*surface));
+                if let Some((_, cell)) = checked_volume {
+                    cx.images.mark_dispatch_volume(&mut cx.io, cb, *surface);
+                    cell.done(&mut *cx.images);
+                } else if whole_volume && level == 0 && layers == (0, 1) && t.ty == 10 {
                     cx.images.mark_dispatch_volume(&mut cx.io, cb, *surface);
                 } else if self.live && direct && clean && !whole_volume && level == 0
                     && !run_all && !WHAT_IF && !ALL_WHY && !d.predicated && !device_ranged
@@ -8946,7 +9136,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 };
                 Some(compute_decision!(trace, epoch0, FILL_LAUNCH, use_fill_launch(result)))
             }
-            _ => None,
+            _ => clean.then_some(scalar_fill).flatten().map(Ok),
         };
         // The proof has one destination. Keep other writes and failed proofs on the ordinary path.
         let destination = filled.as_ref().filter(|_| self.live).and_then(|f| f.as_ref().ok()).and_then(|f| {
@@ -9026,7 +9216,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             return Ok(());
         }
         match (fill_shape, filled) {
-            (Some(_), Some(proof)) => match proof {
+            (_, Some(proof)) => match proof {
                 Ok(f) => {
                     // A target that binds this memory as its DCC or HTILE may be cleared by the word (`metaclear.rs`); the
                     // word need not be one repeated byte for that (an HTILE clear word is not).
@@ -9038,9 +9228,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     };
                     if let Some(p) = destination {
                         let receipt = fill_start.zip(p.buf).and_then(|(start, buf)| {
-                            if !matches!(launch, Launch::Direct(groups) if !groups.contains(&0)) || buf.len != p.range.len {
+                            if !matches!(launch, Launch::Direct(groups) if !groups.contains(&0)) {
                                 return None;
                             }
+                            let buf = super::ranges::command_buffer_clip(p.range, buf, f.range)?;
                             let point = cx.io.rec.recorded_fill(start, cb, buf, f.range)?;
                             Some(super::issue::seam::RecordedFill { at: *at, range: f.range, word: f.word, point })
                         });
@@ -10319,6 +10510,7 @@ fn dispatch_reach(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word
 }
 
 pub(super) mod compare;
+pub(crate) mod temporal;
 #[cfg(test)]
 mod compare_tests;
 pub(super) mod overwrite;

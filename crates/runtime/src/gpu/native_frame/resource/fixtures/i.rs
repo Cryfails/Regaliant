@@ -140,6 +140,17 @@ fn descriptor_resolution() {
     assert_eq!(changed.image_info, rdna::translate::lodfeed::info_word(12, 4, 6, next_image.min_lod));
     assert_eq!(f32::from_bits(changed.sampler_info[1]), 2.0);
     assert_eq!(f32::from_bits(changed.sampler_info[2]), 3.0);
+    let mut block = [0xdead_beef; 12];
+    super::super::super::lodfeed::write_selected_feedback(&mut block, 1, 5, counted).unwrap();
+    assert_eq!(block[1], counted.image_info);
+    assert_eq!(&block[5..9], &counted.sampler_info);
+    super::super::super::lodfeed::write_selected_feedback(&mut block, 1, 5, changed).unwrap();
+    assert_eq!(block[1], changed.image_info);
+    assert_eq!(&block[5..9], &changed.sampler_info);
+    assert_eq!(block[9], 0xdead_beef);
+    let before = block;
+    assert!(super::super::super::lodfeed::write_selected_feedback(&mut block, 6, 5, changed).is_err());
+    assert_eq!(block, before);
     let image_id = ImageId { logical: 1, incarnation: 1 };
     let mapping = [vk::ComponentSwizzle::IDENTITY; 4];
     let view = Surface { base: 0x1000, image: vk::Image::from_raw(1), view: vk::ImageView::from_raw(2),
@@ -235,4 +246,150 @@ fn gap_gameplay_argument_reuse() {
     let inputs = ComputeGeneratedInputs { order: &order, pieces: &mixed };
     let attempt = record(op(0, 4), launch, 20, &lane_count, &mixed);
     assert_eq!(inputs.arguments(&attempt), Ok(Dependency::Wait(third.producer.unwrap().batch)));
+}
+
+fn analyse_words(words: &[u32], rsrc2: u32, local: [u32; 3]) -> (Vec<rdna::Inst>, rdna::analysis::Plan) {
+    let code = rdna::decode_native_program(words).unwrap();
+    let plan = rdna::analysis::analyze_native(&code, ((rsrc2 >> 1) & 31) as u16, 0,
+        &rdna::analysis::Seeds::of_launch(local, rsrc2));
+    assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+    (code, plan)
+}
+
+/// Exercise the saved dimensions and all three media counts. When the
+/// executable capture is supplied, run the same checks on its entire
+/// control flow, including the loop before the complementary stores.
+#[test]
+fn fog_volume_and_counter_reset() {
+    use crate::gpu::native_frame::{compute::dispatch_seal, storeproof};
+    // Minimal program with a two-dimensional grid plus a workgroup Z,
+    // an XYZ bounds mask, and two stores partitioned by a vector compare.
+    let minimal = [
+        0xbfa00003, 0xd7460001, 0x04050603, 0xd7460000, 0x04010602,
+        0xf4040180, 0xfa000008, 0xbf8cc07f, 0xf4040003, 0xfa0000b4,
+        0xf4001a83, 0xfa0000bc, 0xbf8cc07f, 0xbf096a04, 0x7d860201,
+        0x7d8600f9, 0x06868000, 0x8582807e, 0x88ea026a, 0x8dea6a00, 0xbefe046a, 0xbf88000e,
+        0xf4100203, 0xfa000100, 0x7e040204, 0xbeea047e, 0x7e1c030f,
+        0x7da21e12, 0xbf880003, 0x7e0602c1, 0xf0200110, 0x00020300,
+        0x8afe7e6a, 0xbf880002, 0xf0200110, 0x00020e00, 0xbf810000,
+    ];
+    let captured: Vec<_> = std::env::var_os("RPERF_I_FOG_EXECUTABLE").map(|path| {
+        let data = std::fs::read(path).unwrap();
+        assert_eq!(data.len(), 2488);
+        data.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect()
+    }).into_iter().collect();
+    let local = [8, 8, 1];
+    let rsrc2 = 0xb84;
+    for words in std::iter::once(&minimal[..]).chain(captured.iter().map(Vec::as_slice)) {
+        let (code, mut plan) = analyse_words(words, rsrc2, local);
+        let proof = storeproof::prove_bounded_volume(&code, &plan, rsrc2).expect("both 3D stores cover the grid");
+        for count in [0, 175, 20] {
+            let mut block = vec![0; rdna::translate::sgpr_data_dwords(&plan) as usize];
+            for (load, slot) in plan.loads.iter().zip(rdna::translate::load_offsets(&plan)) {
+                let slot = slot as usize;
+                match load.offset {
+                    0xb0 => block[slot] = count,
+                    0xb4 => { block[slot] = 40; block[slot + 1] = 23; }
+                    0xbc => block[slot] = 9,
+                    _ => {}
+                }
+            }
+            for _ in 0..4 {
+                assert!(proof.covers(&block, [5, 3, 9], local, [40, 23, 9]));
+            }
+            assert!(!proof.covers(&block, [5, 3, 8], local, [40, 23, 9]));
+            assert!(!proof.covers(&block, [5, 3, 9], local, [40, 24, 9]));
+        }
+        let mut missing = code.clone();
+        let second = missing.iter_mut().filter(|i| i.name() == Some("image_store")).nth(1).unwrap();
+        let nop = rdna::decode(&[0xbf800000], 0).unwrap();
+        *second = rdna::Inst { pc: second.pc, ..nop };
+        assert!(storeproof::prove_bounded_volume(&missing, &plan, rsrc2).is_none());
+        plan.resources[proof.resource].read = true;
+        assert!(storeproof::prove_bounded_volume(&code, &plan, rsrc2).is_none());
+    }
+
+    let (clear, plan) = analyse_words(&[0x7e000280, 0xe0700000, 0x80000000, 0xbf810000], 8, [1; 3]);
+    assert_eq!(dispatch_seal::immediate_dword(&clear, &plan), Some((0, 0)));
+    let (clear, plan) = analyse_words(&[0x7e000280, 0xe0700004, 0x80000000, 0xbf810000], 8, [1; 3]);
+    assert_eq!(dispatch_seal::immediate_dword(&clear, &plan), None);
+}
+
+#[test]
+fn conditional_comparison_reach() {
+    use crate::gpu::native_frame::compute::dispatch_seal;
+    // The window reads a 2D image, skips the gather for a zero scene
+    // value, then restores EXEC. The comparison and sampler are resource
+    // operands inside the skipped branch.
+    let simple = [
+        0xd7460010, 0x04010602, 0xd7460011, 0x04050603,
+        0xf0000108, 0x00010210, 0xbf8c3f70, 0x7c3a0480, 0xbf880003,
+        0xf17c012a, 0x00400c1d, 0x18050406, 0xbefe04c1, 0xbf810000,
+    ];
+    // Pin the control-flow shape with the decoded instructions when the
+    // full saved executable is supplied by the capture check.
+    if let Some(path) = std::env::var_os("RPERF_I_SHADOW_EXECUTABLE") {
+        let code: Vec<_> = std::fs::read(path).unwrap().chunks_exact(4)
+            .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+        let (insts, mut plan) = analyse_words(&code, 0x984, [8, 8, 1]);
+        let compare = insts.iter().find(|i| i.name().is_some_and(|n| n.starts_with("image_gather4_c"))).unwrap();
+        let &(image, Some(sampler)) = plan.inst_res.get(&compare.pc).unwrap() else { panic!("comparison pair"); };
+        let guard = dispatch_seal::nonzero_comparison(&insts, &plan, 0x984, (image, sampler)).unwrap();
+        assert_eq!(guard.local, [8, 8, 1]);
+        assert!(guard.source < image);
+        let last = insts.last().unwrap().pc;
+        plan.inst_res.insert(last, (image, Some(sampler)));
+        assert!(dispatch_seal::nonzero_comparison(&insts, &plan, 0x984, (image, sampler)).is_none());
+    } else {
+        // Without the capture there is no positive preparation evidence.
+        // A comparison pair with no instruction mapping must refuse.
+        let plan = rdna::analysis::Plan::default();
+        let insts = rdna::decode_native_program(&simple).unwrap();
+        assert!(dispatch_seal::nonzero_comparison(&insts, &plan, 0x984, (1, 2)).is_none());
+    }
+}
+
+/// Lighting writes HDR, half-size lighting and the mask independently.
+/// A later pass can sample all mips only when each producing view exists.
+#[test]
+fn lighting_output_views() {
+    use crate::gpu::native_frame::compute::{Bound, dispatch_seal};
+    let surface = |id| Surface {
+        base: id * 0x10000, image: vk::Image::from_raw(id), view: vk::ImageView::from_raw(id + 32),
+        format: vk::Format::R8_UINT, extent: vk::Extent3D { width: 64, height: 32, depth: 1 },
+        aspect: vk::ImageAspectFlags::COLOR, image_aspect: vk::ImageAspectFlags::COLOR,
+    };
+    let words = |levels: u32| [0, 0, 0, (9u32 << 28) | (levels << 16), 0, 0, 0, 0];
+    let outputs = [1, 2, 3].map(|id| Bound::Image {
+        res: id as usize, binding: id as u32, surface: surface(id), written: true, words: words(0), runtime_word: None,
+    });
+    let mut seen = Vec::new();
+    dispatch_seal::image_outputs(&outputs, |res, image, mip, _, _| {
+        seen.push((res, image.image.as_raw(), mip));
+        Ok(())
+    }).unwrap();
+    assert_eq!(seen, [(1, 1, 0), (2, 2, 0), (3, 3, 0)]);
+    for count in [4, 6] {
+        let mut levels: Vec<_> = (0..count).collect();
+        levels.push(count);
+        let pyramid = Bound::Mips { res: 2, binding: 2, words: words(count - 1), levels,
+            surfaces: (0..count).map(|_| surface(2)).collect() };
+        let mut mips = Vec::new();
+        dispatch_seal::image_outputs(&[pyramid], |_, _, mip, _, _| { mips.push(mip); Ok(()) }).unwrap();
+        assert_eq!(mips, (0..count).collect::<Vec<_>>());
+    }
+}
+
+/// A completed producer refers to the device placement captured at issue
+/// even if a later command uses the same guest address with new backing.
+#[test]
+fn dispatch_cpu_destination_clip() {
+    let range = bytes(0x7000, 20);
+    let dst = BufRef { buffer: vk::Buffer::from_raw(1), offset: 0x18, len: 20 };
+    let changed = BufRef { buffer: vk::Buffer::from_raw(2), offset: 0, len: 20 };
+    let cpu_word = bytes(0x700c, 4);
+    let clip = crate::gpu::native_frame::ranges::command_buffer_clip;
+    assert_eq!(clip(range, dst, cpu_word), Some(BufRef { offset: 0x24, len: 4, ..dst }));
+    assert_ne!(clip(range, dst, cpu_word), clip(range, changed, cpu_word));
+    assert_eq!(clip(range, dst, bytes(0x7012, 4)), None);
 }

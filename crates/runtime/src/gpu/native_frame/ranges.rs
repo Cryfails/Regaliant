@@ -164,6 +164,61 @@ pub(super) fn guest_range(base: u64, len: u64) -> Result<GuestRange, &'static st
     guest_range_with(base, len, ())
 }
 
+/// Keep the guest clip and its exact device bytes together. A later
+/// descriptor at the same address cannot change this captured placement.
+pub(super) fn command_buffer_clip(
+    declared: GuestRange, buffer: super::issue::seam::BufRef, clip: GuestRange,
+) -> Option<super::issue::seam::BufRef> {
+    let delta = clip.base.checked_sub(declared.base)?;
+    let end = delta.checked_add(clip.len)?;
+    if clip.len == 0 || end > declared.len || end > buffer.len {
+        return None;
+    }
+    let offset = buffer.offset.checked_add(delta)?;
+    offset.checked_add(clip.len)?;
+    Some(super::issue::seam::BufRef { offset, len: clip.len, ..buffer })
+}
+
+/// Derive the footprint of the exact image cell from A's registered
+/// layout. Adjacent mip-tail cells may share bytes and remain distinct.
+pub(super) fn image_cell(
+    id: super::resource::ImageId, layout: &super::resource::ImageLayout,
+    surface: super::issue::seam::Surface, mip: u32, layer: u32,
+) -> Result<super::resource::Region, &'static str> {
+    use super::issue::seam::Span;
+    use super::resource::{Region, Resource, checked_end};
+    let fail = "dispatch_image_cell_layout";
+    if surface.base != layout.plane.base || surface.aspect != layout.aspect
+        || layer >= layout.layers || layout.samples != 1
+    {
+        return Err(fail);
+    }
+    let mips = &layout.layout.mips;
+    mips.get(mip as usize).ok_or(fail)?;
+    let (bytes, z) = if let Some(thick) = &layout.layout.thick {
+        let depth = *thick.mip_depth.get(mip as usize).ok_or(fail)?;
+        // A thick mip chain interleaves slices by slab. A single mip
+        // comprises the entire plane footprint.
+        if mips.len() != 1 || depth == 0 || layer != 0 {
+            return Err(fail);
+        }
+        (layout.plane, Some((0, depth)))
+    } else {
+        let (mip_offset, len) = layout.layout.level_bytes(mip).ok_or(fail)?;
+        let layer_offset = layout.stride.checked_mul(u64::from(layer)).ok_or(fail)?;
+        let base = layout.plane.base.checked_add(layer_offset).and_then(|b| b.checked_add(mip_offset)).ok_or(fail)?;
+        let bytes = GuestRange { base, len };
+        if checked_end(bytes)? > checked_end(layout.plane)? {
+            return Err(fail);
+        }
+        (bytes, None)
+    };
+    Ok(Region {
+        resource: Resource::Image { id, surface, span: Span { base: surface.base, lo: mip, hi: mip, first: layer, count: 1 } },
+        bytes, rect: None, z, samples: None,
+    })
+}
+
 /// Use the same V# rules as the compute binding, including the raw scalar
 /// form and scalar address alignment. The span is possible store reach.
 pub(super) fn store_buffer_span(res: &Resource, words: &[u32]) -> (u64, Result<Option<GuestRange>, &'static str>) {

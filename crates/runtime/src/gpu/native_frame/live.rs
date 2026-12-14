@@ -12156,7 +12156,7 @@ mod tests {
         let at = at(64, 0x44, 9);
         let d = Unrun { cmd: at.seq, ..Unrun::default() };
         assert!(unproven_reasons(&d).is_empty(), "the call's own taint book is empty");
-        let reason = super::issue::taint::TaintReason { kind: name::DRAW_NO_CALL_UNPROVEN.to_string(), addr: at.packet, roots: Vec::new(), more: 0 };
+        let reason = crate::gpu::native_frame::issue::taint::TaintReason { kind: name::DRAW_NO_CALL_UNPROVEN.to_string(), addr: at.packet, roots: Vec::new(), more: 0 };
         let mut book = refusal_census::UnprovenBook::default();
         book.note(false, at, refusal_census::Command::Draw, &[reason], None);
         let row = book.row().expect("a row");

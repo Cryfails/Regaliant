@@ -697,22 +697,23 @@ fn decide_units_of_planes<P: EvaluationPolicy>(
     rdna::decide!(P, evaluation, "image.sparse.units.formed", Ok(out))
 }
 
-/// The byte sets used by the residency comparators, including the
-/// non-contiguous tail following its real mip offsets. This is read only by
-/// saved-map diagnostics. The live path visits the same pieces in units_of.
+/// The byte sets used by saved-map diagnostics and late dense migration,
+/// including non-contiguous tails in their actual mip layout.
 pub(super) fn replay_unit_ranges(
     input: &super::host::ImagePlanes, part: Part,
 ) -> Option<Vec<(u64, u64)>> {
     let p = &input.primary;
-    let ranges = |layout: &NativeLayout, base, fs: &FormatSparse, part, block_mode| match part {
+    let ranges = |layout: &NativeLayout, base: u64, fs: &FormatSparse, part, block_mode| match part {
         Part::Tail(t) => {
             let first = tail_first(fs, p.levels);
             let levels = tail_ranges(layout, first, p.levels)?;
-            let layers = if fs.single_miptail() { 0..p.layers } else { t.layer..t.layer + 1 };
+            let layers = if fs.single_miptail() { 0..p.layers } else { t.layer..t.layer.checked_add(1)? };
             let mut out = Vec::new();
             for layer in layers {
-                let base = base + u64::from(layer) * layout.slice_size;
-                out.extend(levels.iter().map(|&(lo, hi)| (base + lo, base + hi)));
+                let base = base.checked_add(u64::from(layer).checked_mul(layout.slice_size)?)?;
+                for &(lo, hi) in &levels {
+                    out.push((base.checked_add(lo)?, base.checked_add(hi)?));
+                }
             }
             Some(out)
         }

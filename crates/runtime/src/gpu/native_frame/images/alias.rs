@@ -29,8 +29,8 @@
 use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::{self as wf, Predicate};
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::resource::{
-    AliasInvalidation, Backing, Invalidation, Region as ResourceRegion, Resource,
-    ResourceVersion, Storage, checked_end,
+    AliasInvalidation, Backing, ClearValue, Content, Invalidation, Region as ResourceRegion,
+    Resource, ResourceVersion, Storage, VersionId, checked_end,
 };
 use rdna::seal::{Evaluation, EvaluationPolicy, Off, RowKey};
 
@@ -40,7 +40,7 @@ type ReadVersions<'a> = dyn for<'visit> Fn(Backing, &'visit mut VisitVersion<'vi
 
 /// Borrow the map snapshot and the authoritative physical interval index.
 /// Both providers must hold a consistent read view for the duration of a plan.
-struct AliasPlan<'a> {
+pub(in crate::gpu::native_frame) struct AliasPlan<'a> {
     backing: &'a ReadBacking<'a>,
     versions: &'a ReadVersions<'a>,
 }
@@ -52,14 +52,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// from O and verifies the actual image binding through the sparse feed.
     pub(in crate::gpu::native_frame) fn alias_plan<'a>(
         backing: &'a ReadBacking<'a>, versions: &'a ReadVersions<'a>,
-    ) -> impl AliasInvalidation + 'a {
+    ) -> AliasPlan<'a> {
         AliasPlan { backing, versions }
     }
 }
 
 /// Interpret a run in both guest and physical coordinates. Backing::clip
 /// checks both ends, including the physical end before address arithmetic.
-fn run_bytes(run: Backing) -> GuestRange {
+pub(in crate::gpu::native_frame::images) fn run_bytes(run: Backing) -> GuestRange {
     match run.storage {
         Storage::Direct(r) => GuestRange { base: r.guest, len: r.backing.len },
         Storage::Owned { bytes, .. } => bytes,
@@ -128,7 +128,7 @@ fn clip_write(old: ResourceRegion, write: ResourceRegion, bytes: GuestRange) -> 
 }
 
 /// Validate the complete snapshot before exposing a cut or residency piece.
-fn validate_runs(runs: &[Backing]) -> Result<(), &'static str> {
+pub(in crate::gpu::native_frame::images) fn validate_runs(runs: &[Backing]) -> Result<(), &'static str> {
     let mut end = 0;
     for &run in runs {
         let bytes = run_bytes(run);
@@ -152,13 +152,15 @@ impl AliasInvalidation for AliasPlan<'_> {
         validate_runs(&runs)?;
         let mut at = reach.bytes.base;
         for run in &runs {
-            let bytes = run_bytes(*run);
+            let Some(bytes) = intersection(reach.bytes, run_bytes(*run))? else { continue };
             if bytes.base != at { return Err(hole::ARENA_GAP); }
             at = checked_end(bytes)?;
         }
         if at != end { return Err(hole::ARENA_GAP); }
         for run in runs {
-            visit(ResourceRegion { bytes: run_bytes(run), ..reach }, run)?;
+            if let Some(bytes) = intersection(reach.bytes, run_bytes(run))? {
+                visit(ResourceRegion { bytes, ..reach }, run.clip(bytes)?)?;
+            }
         }
         Ok(())
     }
@@ -245,11 +247,86 @@ impl AliasInvalidation for AliasPlan<'_> {
     }
 }
 
-fn same_mapping(old: Backing, new: Backing) -> bool {
+pub(in crate::gpu::native_frame::images) fn same_mapping(old: Backing, new: Backing) -> bool {
     old.allocation == new.allocation && old.storage == new.storage
 }
 
 impl AliasPlan<'_> {
+    /// Use after the caller proved a complete initialization of a new image.
+    /// `footprint` includes its layout padding and separate metadata ranges.
+    /// A commits these ownership cuts with the real producer receipts. Earlier
+    /// readers keep their pinned versions, and the cuts supply no texels.
+    pub(in crate::gpu::native_frame) fn lifetime_cuts(
+        &self, arena: &dyn Arena, footprint: &[ResourceRegion], out: &mut Vec<Invalidation>,
+    ) -> Result<(), &'static str> {
+        if footprint.is_empty() { return Err("resource_alias_unproven"); }
+        let mut staged = Vec::new();
+        let mut runs = Vec::new();
+        for &region in footprint {
+            if region.rect.is_some() || region.z.is_some() || region.samples.is_some() {
+                return Err("resource_alias_unproven");
+            }
+            runs.clear();
+            self.resident(arena, region, &mut |_, run| { runs.push(run); Ok(()) })?;
+            self.cuts(region, &runs, &mut staged)?;
+        }
+        out.extend(staged);
+        Ok(())
+    }
+
+    /// Require complete current backing for each requested cell of an exact
+    /// depth incarnation. The provider looks up A's current ordered receipts
+    /// and checks O's freshness evidence. A color alias or previous image at
+    /// the same address cannot fill a gap. Return IDs for pinning/revalidation.
+    pub(in crate::gpu::native_frame) fn depth_alias_sources(
+        &self, arena: &dyn Arena, cells: &[ResourceRegion], out: &mut Vec<VersionId>,
+    ) -> Result<(), &'static str> {
+        let missing = hole::IMAGE_CONTENTS_UNPROVEN;
+        if cells.is_empty() { return Err(missing); }
+        let mut staged = Vec::new();
+        let mut pieces = Vec::new();
+        for &cell in cells {
+            let Resource::Image { id, surface, span } = cell.resource else { return Err(missing) };
+            if surface.aspect != vk::ImageAspectFlags::DEPTH || span.count != 1 || span.lo != span.hi
+                || cell.rect.is_some() || cell.z.is_some() || cell.samples.is_some()
+            {
+                return Err(missing);
+            }
+            self.resident(arena, cell, &mut |reach, current| {
+                pieces.clear();
+                (self.versions)(current, &mut |version| {
+                    let Resource::Image { id: held, surface: source, span: subresource } = version.region.resource
+                        else { return Ok(()) };
+                    if held != id || source.image != surface.image || source.format != surface.format
+                        || source.aspect != surface.aspect || source.extent != surface.extent || subresource != span
+                        || version.region.rect.is_some() || version.region.z.is_some() || version.region.samples.is_some()
+                        || !matches!(version.content, Content::Native | Content::Plain | Content::Clear(ClearValue::Depth(_)))
+                    {
+                        return Ok(());
+                    }
+                    let Some(bytes) = intersection(version.region.bytes, reach.bytes)? else { return Ok(()) };
+                    let old = version.backing.clip(bytes)?;
+                    let now = current.clip(bytes)?;
+                    if same_mapping(old, now) && old.mark.map <= now.mark.map && old.watch <= now.watch {
+                        pieces.push((bytes, version.id));
+                    }
+                    Ok(())
+                })?;
+                pieces.sort_unstable_by_key(|(r, _)| r.base);
+                let mut at = reach.bytes.base;
+                for &(bytes, version) in &pieces {
+                    if bytes.base != at { return Err(missing); }
+                    at = checked_end(bytes)?;
+                    staged.push(version);
+                }
+                if at != checked_end(reach.bytes)? { return Err(missing); }
+                Ok(())
+            })?;
+        }
+        out.extend(staged);
+        Ok(())
+    }
+
     fn remap_piece(&self, old: Backing, new: Option<Backing>, out: &mut Vec<Invalidation>) -> Result<(), &'static str> {
         (self.versions)(old, &mut |version| {
             // A map change affects the virtual exposure being changed. An
@@ -1789,24 +1866,29 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
-    /// A write through the surface at `canon` reached `spans`: the parked images (of other bases) whose memory meets them hold
-    /// stale bytes and cannot come back by `Restore`. The same mark `shadow_parked` makes for a buffer write or a recorded fill.
-    /// Parked images of the writer's own base are decided by `reshape_of` (the held image's `wrote`). Cost: nothing while no image is
-    /// parked, else one pass over the parked images per distinct write.
-    fn shadow_parked_by(&mut self, canon: u64, spans: &[(u64, u64)]) {
+    /// Revoke parked ownership for the bytes a different image wrote, also at
+    /// the writer's own base. A later shape switch must not be required to log
+    /// the overwrite. Keep exact shadow spans for requests outside the write.
+    fn shadow_parked_by(&mut self, _canon: u64, spans: &[(u64, u64)]) {
         if self.contents.parked.is_empty() || spans.is_empty() {
             return;
         }
         use ash::vk::Handle as _;
         let ledger::Contents { parked, parked_shadow, .. } = &mut self.contents;
+        let mut cuts = Vec::new();
         for (b, list) in parked.iter_mut() {
-            if *b == canon {
-                continue;
-            }
             for p in list.iter_mut() {
-                if p.e.backing_ranges().any(|(pb, pl)| spans.iter().any(|&(a, e)| pb < e && a < pb.saturating_add(pl))) {
+                cuts.clear();
+                for (base, len) in p.e.backing_ranges() {
+                    let end = base.saturating_add(len);
+                    cuts.extend(spans.iter().filter_map(|&(lo, hi)| {
+                        let (lo, hi) = (lo.max(base), hi.min(end));
+                        (lo < hi).then_some((lo, hi))
+                    }));
+                }
+                if !cuts.is_empty() {
                     p.shadowed = true;
-                    ledger::note_shadow(parked_shadow, (*b, p.e.image.as_raw()), spans);
+                    ledger::note_shadow(parked_shadow, (*b, p.e.image.as_raw()), &cuts);
                 }
             }
         }
@@ -4003,6 +4085,25 @@ pub(crate) mod tests {
         assert_eq!(reshape_of(&held, &AskedShape { write: true, ..read }, &facts(&s, b)), Reshape::Replace(0));
         assert_eq!(reshape_of(&held, &read, &facts(&s, far)), Reshape::Restore(0));
         s.contents.parked.clear();
+        done(s);
+    }
+
+    #[test]
+    fn wave4_h_same_base_write_shadows_parked_footprint() {
+        use ash::vk::Handle as _;
+        let mut s = NativeImages::new();
+        s.surf_insert(A, entry(A, chain(), 4, 1, Made::Texture));
+        let mut old = entry(A, chain(), 4, 2, Made::Texture);
+        old.image = vk::Image::from_raw(42);
+        let end = A + old.range.unwrap().1;
+        s.contents.parked.entry(A).or_default().push(Parked { e: old, rows: Rows::default(), shadowed: false });
+        s.shadow_parked_by(A, &[(end, end + 4)]);
+        assert!(!s.contents.parked[&A][0].shadowed);
+        s.shadow_parked_by(A, &[(A - 4, A + 4), (end, end + 4)]);
+        assert!(s.contents.parked[&A][0].shadowed);
+        assert_eq!(s.contents.parked_shadow[&(A, 42)], [(A, A + 4)]);
+        s.contents.parked.clear();
+        s.contents.parked_shadow.clear();
         done(s);
     }
 

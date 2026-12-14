@@ -12175,22 +12175,22 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     cx.images.arm_color_word(regs, i as u32, (compr, en, words), color_cover);
                 }
             }
-            // A failed guard writes no pixels. Keep the attachment's old
-            // coverage and let completion publish the checked stores.
+            // A guarded draw writes pixels only where its guard passes, and completion publishes the checked stores. Its opening
+            // overwrite is NONE, so its store marks claim no cover: they only note that the target was stored to, which is
+            // conservative if the guard skips the draw. The ordinary stamps of the matched cells stay with the unguarded draw.
             if lookup.is_none() {
                 if track_writes {
                     recorded_colors.record(cx, cb, &writes[..group.colors.len()], end, *at);
                 } else {
                     cx.images.record_draw_stores(cx.io.rec, cb, &writes[..group.colors.len()], end, *at);
                 }
-            }
+            } else { cx.images.record_color_stores(&writes[..group.colors.len()], end, *at); }
             cx.images.disarm_color_words();
-            // ALIAS-08: a recorded draw with DCC on writes its compression words over its DCC range.
-            for (i, w) in writes[..group.colors.len()].iter().enumerate() {
-                if lookup.is_none() && w.is_some() {
-                    cx.images.target_meta_written(regs, i as u32);
-                }
-            }
+            // ALIAS-08: a recorded draw with DCC on writes its compression words over its DCC range. A guarded draw marks them too: if
+            // the guard skips it the words stay marked as possibly rewritten, never as proved. Its store marks above claim no cover
+            // either (its opening overwrite is NONE), so the same two marks follow every recorded colour draw, guarded or not.
+            // The marks are conservative only; no pixel is proved by them.
+            color_pass::target_metas(cx.images, regs, &writes[..group.colors.len()]);
         }
         if track_writes {
             if let Err(why) = self.draw_writes.stamp_colors(cx.io.rec, &recorded_colors) {

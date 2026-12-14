@@ -272,6 +272,89 @@ fn held_clear_recording_failure_keeps_fill_debt_and_holes() {
     }
 }
 
+/// An initialization scope's recorder for the DCC clear: the lifetime opens and closes, the claims name one operation or refuse by `fail`,
+/// and a plain clear shows as one `image_use` (its command buffer is null, so it stops before any device call).
+struct InitRecorder {
+    claims: InitClaims,
+    uses: usize,
+    finished: usize,
+}
+
+struct InitClaims {
+    fail: Option<&'static str>,
+}
+
+impl crate::gpu::native_frame::resource::WriteClaims for InitClaims {
+    fn operation(&self, at: crate::gpu::native_frame::compute::At, ordinal: u32) -> Result<crate::gpu::native_frame::resource::Operation, &'static str> {
+        use crate::gpu::native_frame::resource::{Batch, Operation, Timeline};
+        match self.fail {
+            Some(why) => Err(why),
+            None => Ok(Operation { at, batch: Batch { value: 1, timeline: Timeline::Queue(1) }, recording: 1, ordinal }),
+        }
+    }
+    fn declare(&mut self, _: crate::gpu::native_frame::resource::WriteDeclaration, _: &crate::gpu::native_frame::resource::BindingProof) -> Result<crate::gpu::native_frame::resource::Claim, &'static str> { unreachable!() }
+    fn reserve(&mut self, _: crate::gpu::native_frame::resource::Claim, _: vk::CommandBuffer, _: &[crate::gpu::native_frame::resource::Backing]) -> Result<(), &'static str> { unreachable!() }
+    fn carry(&mut self, _: crate::gpu::native_frame::resource::Claim, _: crate::gpu::native_frame::resource::Operation, _: &crate::gpu::native_frame::resource::BindingProof) -> Result<crate::gpu::native_frame::resource::Claim, &'static str> { unreachable!() }
+    fn recorded(&mut self, _: crate::gpu::native_frame::resource::Claim, _: vk::CommandBuffer, _: &[crate::gpu::native_frame::resource::Store], _: &mut Vec<crate::gpu::native_frame::resource::RecordedWrite>) -> Result<(), &'static str> { unreachable!() }
+    fn cancel(&mut self, _: crate::gpu::native_frame::resource::Claim) -> Result<(), &'static str> { unreachable!() }
+    fn no_draw(&mut self, _: crate::gpu::native_frame::compute::At, _: crate::gpu::native_frame::resource::NoDraw) -> Result<(), &'static str> { unreachable!() }
+}
+
+impl Recorder for InitRecorder {
+    fn cmd(&mut self) -> vk::CommandBuffer { vk::CommandBuffer::null() }
+    fn image_use(&mut self, _: vk::Image, aspect: vk::ImageAspectFlags, usage: Use) {
+        assert_eq!((aspect, usage), (vk::ImageAspectFlags::COLOR, Use::TransferDst));
+        self.uses += 1;
+    }
+    fn failed(&self) -> Option<&'static str> { None }
+    fn begin_texture_lifetime(&mut self, _: crate::gpu::native_frame::compute::At) -> Result<u32, &'static str> { Ok(0) }
+    fn finish_texture_lifetime(&mut self, _: bool) -> Result<(), &'static str> {
+        self.finished += 1;
+        Ok(())
+    }
+    fn write_claims(&mut self) -> Result<&mut dyn crate::gpu::native_frame::resource::WriteClaims, &'static str> { Ok(&mut self.claims) }
+    fn buffer_use(&mut self, _: BufRef, _: Use) { unreachable!() }
+    fn cp_write(&mut self, _: BufRef, _: &[u32]) -> Result<(), &'static str> { unreachable!() }
+    fn cp_copy(&mut self, _: BufRef, _: BufRef) -> Result<(), &'static str> { unreachable!() }
+    fn cp_fill(&mut self, _: BufRef, _: u32) -> Result<(), &'static str> { unreachable!() }
+    fn read_back(&mut self, _: BufRef, _: &mut [u8]) -> Result<(), &'static str> { unreachable!() }
+}
+
+#[test]
+fn n17fix_a_dcc_clear_without_a_fill_receipt_runs_the_plain_clear_of_the_game_value() {
+    use crate::gpu::native_frame::compute::At;
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    for (fail, uses, finished, why) in [
+        // No recorded fill of the metadata words: the clear is the plain one of the game's value (the null command buffer ends it).
+        (None, 1, 1, name::IMAGE_UPLOAD),
+        // Any other failure of the recording is still the bind's failure, with no clear recorded.
+        (Some("fixture_claims_failed"), 0, 1, "fixture_claims_failed"),
+    ] {
+        let (mut im, spec) = fixture();
+        im.initialization_at = Some(at);
+        ImageStore::meta_filled(&mut im, META, 0);
+        let clear = im.texture_dcc_clear_candidate(&spec).expect("the exact fill stays pending");
+        // SAFETY: the descriptor is RGBA16F.
+        assert_eq!(unsafe { clear.value.float32 }, [0.0; 4]);
+        let mut rec = InitRecorder { claims: InitClaims { fail }, uses: 0, finished: 0 };
+        let arena = Arn::new(BASE, 0);
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut Sink };
+        assert_eq!(im.clear_texture_dcc(&mut io, BASE, clear, &spec), Err(why));
+        assert_eq!((rec.uses, rec.finished), (uses, finished));
+        assert!(im.initialization_writes.is_empty());
+        // Nothing was consumed: the fill debt stays for the retry.
+        assert!(matches!(im.refills.meta.find(META.base, META.base + META.len), metaclear::Found::Whole(_)));
+        assert!(!im.meta_cleared(BASE));
+        im.active.surfaces.clear();
+    }
+    for miss in ["resource_clear_producer_missing", "resource_clear_fill_changed", "resource_clear_dependency_pending"] {
+        assert!(super::super::planes::dcc_clear_unrecorded(miss), "{miss}");
+    }
+    for other in [name::TEXTURE_DCC_FILL_PARTIAL, "resource_clear_fill_placement", "resource_lifetime_order_unavailable", name::IMAGE_UPLOAD] {
+        assert!(!super::super::planes::dcc_clear_unrecorded(other), "{other}");
+    }
+}
+
 /// No direct backing: every fill is unproven and goes stale at a flip unless a proven store retires it.
 struct NoBacking;
 impl dcckeys::WriterProof for NoBacking {

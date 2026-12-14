@@ -864,6 +864,9 @@ pub(in crate::gpu::native_frame::images) struct Compose {
     pub origins: Vec<(u32, u32)>,
     /// The tile size in texels.
     pub tile: (u32, u32),
+    /// The image's sample count: 1, or 2, 4 or 8 for a multisampled colour target whose every block takes the colour of its first texel in every sample plane
+    /// (`dcckeymap::uniform_singles`). The scratch images and the copies of `dcccompose.rs` have the same count, so each copy moves every sample of its region.
+    pub samples: u32,
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
@@ -1153,8 +1156,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 m.cost.calls, m.cost.regions, m.cost.tiles, m.cost.scratch_bytes, m.cost.region_bytes, m.cost.need(), m.allowance, m.taken, m.grid, m.fits()),
             None => "cost=unmeasured".to_string(),
         };
-        format!("NFRAME LIVE dcc comp_to_single {outcome} fill=#{index} word={word:#010x} meta={:#x}+{:#x} target={:#x} {:?} {}x{} x{} lv{} sw_mode {} by {cmd} consumer=later(at bind) {cost}",
-            meta.0, meta.1, t.base, t.format, t.width, t.height, t.layers, t.levels, t.sw_mode)
+        format!("NFRAME LIVE dcc comp_to_single {outcome} fill=#{index} word={word:#010x} meta={:#x}+{:#x} target={:#x} {:?} {}x{} x{} lv{} samples={} sw_mode {} by {cmd} consumer=later(at bind) {cost}",
+            meta.0, meta.1, t.base, t.format, t.width, t.height, t.layers, t.levels, t.samples, t.sw_mode)
     }
 
     /// The colour a whole comp to single fill gives an image whose data bytes are the game's own CPU-side data: the image `e` holds one proven one-byte fill over all of its
@@ -1176,7 +1179,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// base) are one held one-byte fill a clear of the T#'s format makes exactly. Err names the case that is not it. For the texture bind (`tsharp.rs`): with this the texture's
     /// first contents are that clear value and the DCC start hole is gone. Cost: one metadata lookup and one search of the held fills.
     pub(in crate::gpu::native_frame::images) fn texture_single_fill_value(&self, s: &TextureSpec) -> Result<(u8, vk::ClearColorValue), &'static str> {
-        if !self.retirement.live_retire || s.dim != Dim::D2 || s.samples != 1 {
+        // Every dimension of a 2D texture (2D, array, cube, cube array; one level or a chain): the data bytes of every layer and level are the fill's byte, so the whole image is
+        // the clear value. A volume and a multisampled T# have no metadata extent source (`pending_single_why`).
+        if !self.retirement.live_retire || s.samples != 1 || matches!(s.dim, Dim::D3 | Dim::D2Msaa | Dim::D2MsaaArray) {
             return Err("shape");
         }
         let (lo, size) = texture_dcc_meta(s)?;
@@ -1195,8 +1200,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// `NFRAME LIVE dcc comp_to_single cleared ...`: the trace of a whole 0x10 fill of a colour target taken as a clear (`single_fill_value`): the colour is the held byte fill's.
     pub(in crate::gpu::native_frame::images) fn comp_to_single_clear_line(index: u32, word: u32, meta: (u64, u64), t: &TargetSpec, cmd: &str, byte: u8, bits: [u32; 4]) -> String {
-        format!("NFRAME LIVE dcc comp_to_single cleared fill=#{index} word={word:#010x} meta={:#x}+{:#x} target={:#x} {:?} {}x{} x{} lv{} sw_mode {} by {cmd} data_fill_byte={byte:#04x} value={bits:08x?} cost=one_clear",
-            meta.0, meta.1, t.base, t.format, t.width, t.height, t.layers, t.levels, t.sw_mode)
+        format!("NFRAME LIVE dcc comp_to_single cleared fill=#{index} word={word:#010x} meta={:#x}+{:#x} target={:#x} {:?} {}x{} x{} lv{} samples={} sw_mode {} by {cmd} data_fill_byte={byte:#04x} value={bits:08x?} cost=one_clear",
+            meta.0, meta.1, t.base, t.format, t.width, t.height, t.layers, t.levels, t.samples, t.sw_mode)
     }
 
     /// Prints one `comp_to_single_line` under its cap (`COMP_LINE_CAP`).
@@ -2162,21 +2167,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         crate::info!("NFRAME LIVE dcc_probe held_clear {cmd} base={base:#x} held={lo:#x}..{hi:#x} reader_base_size={reader:x?} range={:x?} fill={f:x?} decision={decision:?}", e.range);
     }
 
-    /// The compose of a texture whose metadata a whole comp-to-single (0x10) fill covers: every tile of every level takes the colour of the first texel of the
-    /// 256 byte block it lies in (`dcccompose.rs`: copies only, no shader, no CPU decode). A fill of 0x10 supplies *keys*, never texels: the texels are the data bytes
-    /// the held image gets from the arena, so the compose is only taken where those bytes are the device's own complete write (`touched` covers them, the arena's
+    /// The compose of a texture whose metadata a whole comp-to-single (0x10) fill covers: every block of every level (the mip tail's too) and layer takes the colour of the
+    /// first texel of the 256 byte block it lies in (`dcccompose.rs`: copies only, no shader, no CPU decode). A fill of 0x10 supplies *keys*, never texels: the texels are the
+    /// data bytes the held image gets from the arena, so the compose is only taken where those bytes are the device's own complete write (`touched` covers them, the arena's
     /// device write is whole or already retired) and the compose can read them back from the same image (`refill.rs::held_single` checks the held cell and the
-    /// refill plan). Err names the case that kept the hole, for the trace; the caller takes None.
-    /// Cost: once per held image refreshed under a pending 0x10 fill: one metadata lookup, one pass over its tiles (`dcckeymap::walk`, three table lookups a tile).
-    pub(in crate::gpu::native_frame::images) fn pending_single_why(&self, arena: &dyn Arena, s: &TextureSpec) -> Result<Box<Compose>, &'static str> {
-        if !self.retirement.live_retire || s.dim != Dim::D2 || s.samples != 1 {
+    /// refill plan). `cells`: the `(level, layer)` cells the refresh uploads (`held_single` names them from the view the bind reads); the compose writes those cells only, so
+    /// every first texel it reads was uploaded by the same refresh. None: every cell of the texture (the reference decoder). Every dimension of a 2D texture is covered:
+    /// a 2D, array, cube or cube array T#, one level or a chain, one layer or many; a volume has no DCC extent source (`texture_dcc_meta`) and a multisampled T# none
+    /// either (`dccextent.rs`: more than one sample is refused; `texture_clear_request`: the metadata geometry is of single-sample images), so those are `shape`.
+    /// Err names the case that kept the hole, for the trace; the caller takes None.
+    /// Cost: once per held image refreshed under a pending 0x10 fill: one metadata lookup, one pass over its blocks (`dcckeymap::uniform_singles`).
+    pub(in crate::gpu::native_frame::images) fn pending_single_why(&self, arena: &dyn Arena, s: &TextureSpec, cells: Option<&[(u32, u32)]>) -> Result<Box<Compose>, &'static str> {
+        if !self.retirement.live_retire || s.samples != 1 || matches!(s.dim, Dim::D3 | Dim::D2Msaa | Dim::D2MsaaArray) {
             return Err("shape");
         }
-        // The refresh uploads the cell it was asked for: the compose reads the first texel of every block from the image, so every cell it writes must be one the same
-        // refresh uploads (a cell nobody uploaded holds undefined texels). The held-image refresh (`refill.rs::held_single`) asks for the one cell of a one level, one layer
-        // texture; a longer chain or an array is composed only when that refresh names its view (its change is in the report, not this file).
-        if (s.levels, s.layers) != (1, 1) {
-            return Err("cells_beyond_the_first");
+        if cells.is_some_and(|c| c.is_empty()) {
+            return Err("no_cell");
         }
         let (lo, size) = texture_dcc_meta(s)?;
         let hi = lo.checked_add(size).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
@@ -2204,7 +2210,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Err("data_pending_partial");
         }
         let shape = dcc_shape(s).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
-        uniform_single_compose(&shape, size).map_err(|(why, _)| why)
+        let whole = uniform_single_compose(&shape, size).map_err(|(why, _)| why)?;
+        match cells {
+            None => Ok(whole),
+            Some(cells) => single_compose_of_cells(whole, cells).ok_or("no_cell"),
+        }
     }
 
     /// The reference decoder's use of the compose (`texture_dcc_from_keys`, tests only): one complete 2D cell, no command of unknown extent since boot.
@@ -2213,12 +2223,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if self.refills.meta_writes.unknown != 0 || (s.levels, s.layers) != (1, 1) {
             return None;
         }
-        self.pending_single(arena, s)
+        self.pending_single(arena, s, None)
     }
 
     /// [`NativeImages::pending_single_why`] for the held-image refresh (`refill.rs::held_single`): the compose, or None (the named refusal of the refresh stays).
-    pub(super) fn pending_single(&self, arena: &dyn Arena, s: &TextureSpec) -> Option<Box<Compose>> {
-        self.pending_single_why(arena, s).ok()
+    pub(super) fn pending_single(&self, arena: &dyn Arena, s: &TextureSpec, cells: Option<&[(u32, u32)]>) -> Option<Box<Compose>> {
+        self.pending_single_why(arena, s, cells).ok()
     }
 
     /// A pending clear that supplies no color must keep its named refusal.
@@ -2445,42 +2455,66 @@ fn uniform_rule(s: &TextureSpec, first: u8, register: &Result<vk::ClearColorValu
 }
 
 /// The tiles of comp to single keys of a walk (one tile each, clipped to the level) and the first texel of the 256 byte block each lies in (`dcckeymap::block_origin`).
-/// A comp to single key in a mip tail level has no place for its block (`dcckeymap::TAIL_UNADDRESSED`).
+/// A comp to single key in a mip tail level is composed like one before it: the walk gives a tail level as one rectangle of the whole level (its keys are one byte
+/// throughout), cut here into tiles. A tail level's tail coordinates are whole multiples of `Block256_2d` (`detile.rs`, `MipLayout::tail`), so the block of a texel is
+/// by the level's own coordinates and the first texel of each block is a texel of the level.
 fn singles_of(shape: &dcckeymap::Shape, w: &dcckeymap::Walked) -> Result<(Vec<Rect>, Vec<(u32, u32)>), (&'static str, String)> {
-    let (tw, _) = w.tile;
+    let (tw, th) = w.tile;
     let elem_log2 = shape.bytes.trailing_zeros();
     let (mut singles, mut origins) = (Vec::new(), Vec::new());
     if w.seen[0x10] {
         for r in w.rects.get(&0x10).map(Vec::as_slice).unwrap_or_default() {
-            if r.level >= shape.first_tail {
-                return Err((dcckeymap::TAIL_UNADDRESSED, " (comp to single in a mip tail level)".to_string()));
-            }
-            let mut x = r.x;
-            while x < r.x + r.w {
-                // The colour is in the first texel of the 256 byte block the tile lies in (`dcckeymap::block_origin`): the tile itself for 4, 8 and 16 byte
-                // texels, the block's corner for 1 and 2 byte texels (their tiles are parts of a block).
-                origins.push(dcckeymap::block_origin(elem_log2, x, r.y).ok_or((metaclear::name::EXTENT_UNPROVEN, String::new()))?);
-                singles.push(Rect { x, w: tw.min(r.x + r.w - x), ..*r });
-                x += tw;
+            let mut y = r.y;
+            while y < r.y + r.h {
+                let mut x = r.x;
+                while x < r.x + r.w {
+                    // The colour is in the first texel of the 256 byte block the tile lies in (`dcckeymap::block_origin`): the tile itself for 4, 8 and 16 byte
+                    // texels, the block's corner for 1 and 2 byte texels (their tiles are parts of a block).
+                    origins.push(dcckeymap::block_origin(elem_log2, x, y).ok_or((metaclear::name::EXTENT_UNPROVEN, String::new()))?);
+                    singles.push(Rect { x, y, w: tw.min(r.x + r.w - x), h: th.min(r.y + r.h - y), ..*r });
+                    x += tw;
+                }
+                y += th;
             }
         }
     }
     Ok((singles, origins))
 }
 
-/// The compose of an image every one of whose keys is comp to single (a whole fill of 0x10 over its metadata of `meta_size` bytes): every tile takes the
-/// colour of the first texel of its block (`dcccompose.rs`). The keys' places are walked as for any other keys (`dcckeymap::walk` over `meta_size` bytes of 0x10)
-/// so the tile list is the one a game's own 0x10 keys give; no byte of guest memory is read. Err: the walk's refusal (`MODE_UNADDRESSED` for another swizzle
-/// mode or a multisampled surface, `TAIL_UNADDRESSED` for a mip tail level, `EXTENT_UNPROVEN` for an element size with no block rule) and a detail.
+/// The compose of an image every one of whose keys is comp to single (a whole fill of 0x10 over its metadata of `meta_size` bytes): every block takes the colour of
+/// its first texel (`dcccompose.rs`), for every level (the mip tail's too), layer, swizzle mode that has DCC and sample count (`dcckeymap::uniform_singles`). No key
+/// is placed and no byte of guest memory is read. For one sample the metadata the shape needs (`dccextent::dcc_extent`) must fit `meta_size`; for more there is no
+/// extent source in the tree (`dccextent.rs`: more than one sample is refused), so the fill's whole-ness is the caller's proof. Err: `MODE_UNADDRESSED` (a mode with
+/// no DCC), `EXTENT_UNPROVEN` (an element size with no block rule, a shape no layout fills, metadata too small) and a detail.
 pub(in crate::gpu::native_frame::images) fn uniform_single_compose(shape: &dcckeymap::Shape, meta_size: u64) -> Result<Box<Compose>, (&'static str, String)> {
-    let len = usize::try_from(meta_size).map_err(|_| (metaclear::name::EXTENT_UNPROVEN, String::new()))?;
-    let keys = vec![0x10u8; len];
-    let walked = dcckeymap::walk(shape, &keys, 0).map_err(|refusal| (refusal, String::new()))?;
-    let (singles, origins) = singles_of(shape, &walked)?;
-    if singles.is_empty() {
-        return Err((metaclear::name::EXTENT_UNPROVEN, String::new()));
+    let unproven = || (metaclear::name::EXTENT_UNPROVEN, String::new());
+    if meta_size == 0 {
+        return Err(unproven());
     }
-    Ok(Box::new(Compose { clears: Vec::new(), singles, origins, tile: walked.tile }))
+    let tiles = dcckeymap::uniform_singles(shape).map_err(|refusal| (refusal, String::new()))?;
+    if shape.samples == 1 {
+        let need = crate::gpu::native_frame::dccextent::dcc_extent(shape.width, shape.height, shape.layers, shape.bytes, shape.sw_mode, shape.pipe_aligned, shape.levels, shape.first_tail)
+            .map_err(|_| unproven())?;
+        if need > meta_size {
+            return Err(unproven());
+        }
+    }
+    if tiles.singles.is_empty() {
+        return Err(unproven());
+    }
+    Ok(Box::new(Compose { clears: Vec::new(), singles: tiles.singles, origins: tiles.origins, tile: tiles.tile, samples: shape.samples }))
+}
+
+/// [`uniform_single_compose`] cut to the cells `(level, layer)` a refresh uploads (`refill.rs::held_single`): the compose of a held image writes only cells the same refresh
+/// made from the arena's bytes, so every first texel it reads is one of those. None when the cut leaves no tile.
+pub(in crate::gpu::native_frame::images) fn single_compose_of_cells(mut c: Box<Compose>, cells: &[(u32, u32)]) -> Option<Box<Compose>> {
+    let cells: BTreeSet<(u32, u32)> = cells.iter().copied().collect();
+    let keep: Vec<bool> = c.singles.iter().map(|r| cells.contains(&(r.level, r.layer))).collect();
+    let mut at = 0;
+    c.singles.retain(|_| { at += 1; keep[at - 1] });
+    let mut at = 0;
+    c.origins.retain(|_| { at += 1; keep[at - 1] });
+    (!c.singles.is_empty()).then_some(c)
 }
 
 /// What `dcckeymap::walk` needs of a colour target's image: its first level (or chain, as the entry's layout gives it), element size, mode and pipe alignment (the
@@ -2528,7 +2562,7 @@ fn keys_decide(s: &TextureSpec, shape: &dcckeymap::Shape, w: &dcckeymap::Walked,
         let value = register.map_err(|refusal| (refusal, String::new()))?;
         clears.push((value, w.rects.get(&0x20).cloned().unwrap_or_default()));
     }
-    Ok(KeysMade::Compose(Box::new(Compose { clears, singles, origins, tile: (tw, th) })))
+    Ok(KeysMade::Compose(Box::new(Compose { clears, singles, origins, tile: (tw, th), samples: 1 })))
 }
 
 #[cfg(test)]

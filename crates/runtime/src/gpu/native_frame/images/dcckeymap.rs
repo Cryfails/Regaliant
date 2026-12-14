@@ -13,7 +13,8 @@
 //!
 //! What stays unaddressed (named, never guessed): the library's table is of `ADDR_SW_64KB_R_X` only (another mode takes `GFX10_DCC_VAR_R_X_PATIDX`,
 //! which the engine does not copy), and a surface of more than one sample has no DCC pattern (`texture_dcc_keys_mode_unaddressed`); the keys of the
-//! mip tail levels (`texture_dcc_keys_tail_unaddressed`) are addressed only when the tail's one block is one byte throughout.
+//! mip tail levels (`texture_dcc_keys_tail_unaddressed`) are addressed only when the tail's one block is one byte throughout. That is the place of a *key*. A whole
+//! fill of comp to single needs no key place (`uniform_singles`): it covers every mode that has DCC, every sample count and the tail's levels.
 //!
 //! The mips: the table has no mip input; addrlib sizes every mip with the same meta block and `HwlComputeDccInfo` gives each mip's `offset` and pitch
 //! (`dccextent::dcc_chain`), so a level before the tail is addressed with its own coordinates at its own offset (best evidence, owner G391: no source
@@ -165,6 +166,71 @@ pub struct Walked {
     pub rects: BTreeMap<u8, Vec<Rect>>,
 }
 
+/// The swizzle modes a comp to single fill of a whole image is composed for: the render-target-optimized X modes `dccextent` sizes the metadata of (`4KB_R_X`, `64KB_R_X`
+/// and `64KB_Z_X`). The library asserts `IsRtOptSwizzle` for DCC (`HwlComputeDccInfo`), so another mode (S_X, D_X, the non-X modes, linear, 256B) has no DCC and a
+/// metadata fill over it is no source of keys; `VAR_R_X` has a block size that is a chip value no register carries (`dccextent.rs`). The colour of a comp to single block
+/// is in the first texel of its 256 byte block (`block_origin`), which is addrlib's `Block256_2d` of the element size and does not depend on the mode, so a whole fill
+/// needs no key place: the mode only has to be one that has DCC.
+pub fn single_mode_known(sw_mode: u32) -> bool {
+    matches!(sw_mode, dccextent::SW_4KB_R_X | dccextent::SW_64KB_R_X | dccextent::SW_64KB_Z_X)
+}
+
+/// The tiles of an image every key of which is comp to single (a whole fill of 0x10 over its metadata): one tile for each 256 byte block (`block_dims`) of every level
+/// and layer, clipped to the level, and the first texel of each (where its colour is). No key is read or placed: whatever the key's place, every block takes the colour
+/// of its first texel.
+#[derive(Debug)]
+pub struct SingleTiles {
+    pub tile: (u32, u32),
+    pub singles: Vec<Rect>,
+    pub origins: Vec<(u32, u32)>,
+}
+
+/// [`SingleTiles`] of `shape` for every level (the tail's too), layer and sample count of it. Cost: one pass over the blocks of the image, a few additions each.
+///
+/// What each value of the shape gets (every one the shape can hold):
+/// * `sw_mode`: `single_mode_known`, else `MODE_UNADDRESSED` (no DCC in that mode, above).
+/// * `bytes`: 1, 2, 4, 8, 16 have a `Block256_2d` row; anything else is `EXTENT_UNPROVEN` (addrlib's table has five rows and a CB or T# element is at most 128 bits, so no
+///   format a game can bind has another size).
+/// * `samples`: 1, 2, 4 and 8. Each sample is its own plane of the Vulkan image (`msaaimg`: one plane per sample), the colour of a block is the first texel of the block in
+///   every sample plane (Mesa radv `radv_clear_dcc_comp_to_single` writes the clear value to every sample of the block's first texel), so the tiles are the same for every
+///   count and the copies of `dcccompose.rs` move every sample of a region at once. A multisampled image has one level (`target_mip_chain_msaa`).
+/// * levels before the mip tail: the level's own texel coordinates and block grid (`dccextent.rs`: no source says the hardware computes it another way).
+/// * levels in the mip tail: the same grid. The tail's levels sit at tail coordinates (`detile.rs`, `MipLayout::tail`) that are whole multiples of `Block256_2d`, so a tail
+///   level's 256 byte blocks are the blocks of its own coordinates and the first texel of each is a texel of the level (the colour is never in another level or padding).
+pub fn uniform_singles(shape: &Shape) -> Result<SingleTiles, &'static str> {
+    use crate::gpu::native_frame::metaclear::name;
+    if !single_mode_known(shape.sw_mode) {
+        return Err(MODE_UNADDRESSED);
+    }
+    if !shape.bytes.is_power_of_two() || shape.bytes > 16 || shape.mips.len() != shape.levels as usize || shape.levels == 0 || shape.layers == 0
+        || shape.width == 0 || shape.height == 0 || !matches!(shape.samples, 1 | 2 | 4 | 8) || (shape.samples > 1 && shape.levels > 1)
+    {
+        return Err(name::EXTENT_UNPROVEN);
+    }
+    let (bw, bh) = block_dims(shape.bytes.trailing_zeros()).ok_or(name::EXTENT_UNPROVEN)?;
+    let mut singles = Vec::new();
+    for level in 0..shape.levels {
+        let (mw, mh) = shape.mips[level as usize];
+        if mw == 0 || mh == 0 {
+            return Err(name::EXTENT_UNPROVEN);
+        }
+        singles.reserve(mw.div_ceil(bw) as usize * mh.div_ceil(bh) as usize * shape.layers as usize);
+        for layer in 0..shape.layers {
+            let mut y = 0;
+            while y < mh {
+                let mut x = 0;
+                while x < mw {
+                    singles.push(Rect { level, layer, x, y, w: bw.min(mw - x), h: bh.min(mh - y) });
+                    x += bw;
+                }
+                y += bh;
+            }
+        }
+    }
+    let origins = singles.iter().map(|r| (r.x, r.y)).collect();
+    Ok(SingleTiles { tile: (bw, bh), singles, origins })
+}
+
 /// Whether a key byte is one a source gives a meaning (data, the four clear codes, comp to single, register).
 pub fn key_known(b: u8) -> bool {
     matches!(b, 0xFF | 0x00 | 0x40 | 0x80 | 0xC0 | 0x10 | 0x20)
@@ -285,5 +351,107 @@ mod tests {
         for pa in [false, true] {
             assert_eq!([0, 1, 2, 3, 4].map(|e| tile_dims(e, pa).unwrap()), [(8, 8), (8, 8), (8, 8), (8, 4), (4, 4)], "pa {pa}");
         }
+    }
+
+    /// live18 unit D2: a shape of `bytes` byte texels, `w` x `h`, `levels` levels (each half the one before), `layers` layers, from mode 64KB_R_X.
+    fn shape(bytes: u32, w: u32, h: u32, levels: u32, layers: u32, first_tail: u32) -> Shape {
+        Shape { width: w, height: h, layers, levels, bytes, sw_mode: dccextent::SW_64KB_R_X, samples: 1, pipe_aligned: true, first_tail,
+            mips: (0..levels).map(|i| ((w >> i).max(1), (h >> i).max(1))).collect() }
+    }
+
+    /// The texels the tiles of one cell cover.
+    fn area(t: &SingleTiles, level: u32, layer: u32) -> u64 {
+        t.singles.iter().filter(|r| r.level == level && r.layer == layer).map(|r| u64::from(r.w) * u64::from(r.h)).sum()
+    }
+
+    /// A whole comp to single fill tiles every texel of every level and layer once, by the 256 byte block of the element size, and the colour of a tile is its own
+    /// corner (the tile is the block).
+    #[test]
+    fn a_whole_fill_tiles_every_texel_of_every_level_and_layer_once() {
+        let s = shape(4, 100, 70, 3, 2, 3);
+        let t = uniform_singles(&s).unwrap();
+        assert_eq!(t.tile, (8, 8));
+        assert_eq!(t.singles.len(), t.origins.len());
+        for level in 0..3u32 {
+            let (w, h) = s.mips[level as usize];
+            for layer in 0..2u32 {
+                assert_eq!(area(&t, level, layer), u64::from(w) * u64::from(h), "level {level} layer {layer}");
+                let tiles = t.singles.iter().filter(|r| r.level == level && r.layer == layer).count() as u32;
+                assert_eq!(tiles, w.div_ceil(8) * h.div_ceil(8), "level {level} layer {layer}: one tile a block");
+            }
+        }
+        for (r, o) in t.singles.iter().zip(&t.origins) {
+            let (w, h) = s.mips[r.level as usize];
+            assert!(r.x % 8 == 0 && r.y % 8 == 0 && r.x + r.w <= w && r.y + r.h <= h, "{r:?} is a block of its level");
+            assert_eq!(*o, (r.x, r.y));
+        }
+    }
+
+    /// Every element size: the tile is the size's `Block256_2d` (256 bytes of texels), the edge tile is clipped, the colour is the block's first texel.
+    #[test]
+    fn every_element_size_tiles_by_its_256_byte_block() {
+        for (bytes, block) in [(1u32, (16u32, 16u32)), (2, (16, 8)), (4, (8, 8)), (8, (8, 4)), (16, (4, 4))] {
+            let s = shape(bytes, 40, 21, 1, 1, 1);
+            let t = uniform_singles(&s).unwrap();
+            assert_eq!(t.tile, block, "{bytes} bytes");
+            assert_eq!(u64::from(block.0 * block.1) * u64::from(bytes), 256);
+            assert_eq!(t.singles.len() as u32, 40u32.div_ceil(block.0) * 21u32.div_ceil(block.1), "{bytes} bytes");
+            assert_eq!(area(&t, 0, 0), 40 * 21, "{bytes} bytes");
+            for (r, o) in t.singles.iter().zip(&t.origins) {
+                assert_eq!(Some(*o), block_origin(bytes.trailing_zeros(), r.x, r.y));
+                assert!(r.w <= block.0 && r.h <= block.1 && r.x + r.w <= 40 && r.y + r.h <= 21);
+            }
+        }
+    }
+
+    /// The mip tail's levels are tiled by their own blocks too (their tail coordinates are whole blocks, `detile.rs`): every texel of every tail level is in a tile, and a
+    /// 1x1 level is one tile of one texel whose colour is that texel.
+    #[test]
+    fn the_mip_tail_levels_are_tiled_by_their_own_blocks() {
+        let s = shape(4, 256, 256, 9, 2, 4);
+        let t = uniform_singles(&s).unwrap();
+        for level in 4..9u32 {
+            for layer in 0..2u32 {
+                let (w, h) = s.mips[level as usize];
+                assert_eq!(area(&t, level, layer), u64::from(w) * u64::from(h), "tail level {level} layer {layer}");
+            }
+        }
+        let last: Vec<_> = t.singles.iter().zip(&t.origins).filter(|(r, _)| r.level == 8).collect();
+        assert_eq!(last.len(), 2, "one tile a layer");
+        for (r, o) in last {
+            assert_eq!(((r.w, r.h), *o), ((1, 1), (0, 0)));
+        }
+    }
+
+    /// Every swizzle mode that has DCC and every sample count tile the same; what has no DCC or no layout is named.
+    #[test]
+    fn modes_and_sample_counts_and_what_has_no_layout() {
+        let s = shape(4, 64, 64, 1, 1, 1);
+        let base = uniform_singles(&s).unwrap();
+        for mode in [dccextent::SW_4KB_R_X, dccextent::SW_64KB_R_X, dccextent::SW_64KB_Z_X] {
+            let t = uniform_singles(&Shape { sw_mode: mode, ..s.clone() }).unwrap();
+            assert_eq!((t.tile, t.singles.len()), (base.tile, base.singles.len()), "mode {mode}");
+        }
+        for samples in [2u32, 4, 8] {
+            let t = uniform_singles(&Shape { samples, ..s.clone() }).unwrap();
+            assert_eq!(t.singles.len(), base.singles.len(), "{samples} samples: the same blocks, every sample plane takes them");
+        }
+        let name = crate::gpu::native_frame::metaclear::name::EXTENT_UNPROVEN;
+        for mode in [0u32, 1, 5, 9, 17, 21, 25, 26, 28, 31] {
+            assert_eq!(uniform_singles(&Shape { sw_mode: mode, ..s.clone() }).unwrap_err(), MODE_UNADDRESSED, "mode {mode}");
+        }
+        for bytes in [0u32, 3, 6, 32] {
+            assert_eq!(uniform_singles(&Shape { bytes, ..s.clone() }).unwrap_err(), name, "{bytes} bytes");
+        }
+        for samples in [0u32, 3, 16] {
+            assert_eq!(uniform_singles(&Shape { samples, ..s.clone() }).unwrap_err(), name, "{samples} samples");
+        }
+        // A multisampled chain (addrlib rejects msaa with mipmaps), no layer, no extent, mips that are not the levels.
+        let chain = shape(4, 64, 64, 2, 1, 2);
+        assert_eq!(uniform_singles(&Shape { samples: 4, ..chain.clone() }).unwrap_err(), name);
+        assert_eq!(uniform_singles(&Shape { layers: 0, ..s.clone() }).unwrap_err(), name);
+        assert_eq!(uniform_singles(&Shape { width: 0, ..s.clone() }).unwrap_err(), name);
+        assert_eq!(uniform_singles(&Shape { levels: 2, ..s.clone() }).unwrap_err(), name);
+        assert!(single_mode_known(dccextent::SW_64KB_R_X) && !single_mode_known(0));
     }
 }

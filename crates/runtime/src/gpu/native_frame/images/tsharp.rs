@@ -3084,6 +3084,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.texture_dcc_bind_clear_for(s, may_clear, storage_reads, true)
     }
 
+    /// Whether the texture bind asks the game's clear of the texture (`texture_dcc_bind_clear_for`'s `may_clear`): no fill covers its data bytes (`no_data_fill`), or a whole
+    /// comp to single (0x10) fill covers its metadata and the data bytes are one held byte fill the game's own dispatch made, whose clear value is exact
+    /// (`texture_single_fill_value`: every block's first texel is the byte, so the image is that value); never for an unbound resource's stand-in. Cost: nothing without a
+    /// held fill; else one metadata lookup and one search of the held fills, only for a DCC texture whose data a fill covers.
+    pub(in crate::gpu::native_frame::images) fn texture_bind_may_clear(&self, s: &TextureSpec, no_data_fill: bool, unbound: bool) -> bool {
+        (no_data_fill || (s.dcc && !self.refills.meta.is_empty() && self.texture_single_fill_value(s).is_ok())) && !unbound
+    }
+
     /// [`NativeImages::texture_dcc_bind_clear`] for a bind whose program `reads_texels` or not. A bind that reads none (a store, a size or LOD query) has no use for
     /// a fill's colour, so a fill that supplies none (`require_native_dcc_color`) is no reason to refuse it.
     pub(in crate::gpu::native_frame::images) fn texture_dcc_bind_clear_for(&mut self, s: &TextureSpec, may_clear: bool, storage_reads: Option<bool>, reads_texels: bool) -> Result<Option<super::planes::TextureDccClear>, &'static str> {
@@ -3492,7 +3500,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // An unbound resource's stand-in is made by a zero clear: nothing of the save is in it (covdesc2t2 R3).
             let unbound = is_unbound_base(t.base);
             let dcc_meta_touched = no_data_fill && self.dcc_meta_touched(&s);
-            let pending_clear = self.texture_dcc_bind_clear_for(&s, no_data_fill && !unbound, dcc_storage_reads, reads)?;
+            // A whole comp to single (0x10) fill over data bytes that are one held byte fill the game's own dispatch made gives the texture that fill's clear value (every block's
+            // first texel is the byte, `texture_single_fill_value`): the candidate is asked for it too, though a fill covers the data (`no_data_fill` is false then). Asked only
+            // with a fill held; no other data fill is asked.
+            let may_clear = self.texture_bind_may_clear(&s, no_data_fill, unbound);
+            let pending_clear = self.texture_dcc_bind_clear_for(&s, may_clear, dcc_storage_reads, reads)?;
             let deferred_clear = self.initialization_at.is_some() && pending_clear.is_some() && twin.is_none();
             let dcc_clear = if unbound {
                 Some(vk::ClearColorValue { float32: [0.0; 4] })

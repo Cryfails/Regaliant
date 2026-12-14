@@ -1221,6 +1221,7 @@ fn n20d_the_booking_command_is_kept_with_each_touched_range() {
 mod dq {
     use super::*;
     use crate::gpu::native_frame::images::refill::dcccompose::{self, Heap, MemoryReport};
+    use crate::gpu::native_frame::dccextent;
     use crate::gpu::native_frame::images::refill::dcckeymap;
     use crate::gpu::native_frame::images::refill::dcckeys::{self, Compose};
     use crate::gpu::native_frame::issue::seam::fakes::{NoteRecorder, OneRun};
@@ -1238,7 +1239,7 @@ mod dq {
     }
 
     fn report(heaps: Vec<Heap>) -> MemoryReport {
-        MemoryReport { heaps, max_image_dimension_2d: 16384 }
+        MemoryReport { heaps, max_image_dimension_2d: 16384, ..MemoryReport::default() }
     }
 
     /// The compose of a 64x64 RGBA8 texture whose every key is comp to single, and its metadata bytes.
@@ -1304,16 +1305,39 @@ mod dq {
         assert!(dcccompose::cost(&bigger, 4, None).need() > cost.need());
     }
 
-    /// Item 4, the refusals the walk keeps: another swizzle mode and a multisampled surface have no addressed keys (`dcckeymap::MODE_UNADDRESSED`).
+    /// D2 item 3: a whole comp to single fill needs no key place, so the compose covers every swizzle mode that has DCC (4KB_R_X, 64KB_R_X, 64KB_Z_X) and every sample
+    /// count, and keeps its named refusals for what has no source: a mode with no DCC (`MODE_UNADDRESSED`), a shape no layout fills, and metadata too small.
     #[test]
-    fn a_single_compose_keeps_the_walks_refusals() {
+    fn a_single_compose_covers_every_mode_with_dcc_and_sample_count() {
         let s = spec_at(0x10_bf90_0000, 64, 64);
         let (_, size) = texture_dcc_meta(&s).unwrap();
         let shape = dcckeys::dcc_shape(&s).unwrap();
-        for bad in [dcckeymap::Shape { sw_mode: 24, ..shape.clone() }, dcckeymap::Shape { samples: 4, ..shape.clone() }] {
-            assert_eq!(dcckeys::uniform_single_compose(&bad, size).err().map(|e| e.0), Some(dcckeymap::MODE_UNADDRESSED));
+        let whole = dcckeys::uniform_single_compose(&shape, size).expect("the mode of the T#");
+        for mode in [dccextent::SW_4KB_R_X, dccextent::SW_64KB_R_X, dccextent::SW_64KB_Z_X] {
+            let c = dcckeys::uniform_single_compose(&dcckeymap::Shape { sw_mode: mode, ..shape.clone() }, size).unwrap_or_else(|e| panic!("mode {mode}: {e:?}"));
+            assert_eq!((c.singles.len(), c.tile, c.samples), (whole.singles.len(), whole.tile, 1), "mode {mode}: the same blocks");
         }
-        assert!(dcckeys::uniform_single_compose(&shape, size).is_ok());
+        // A mode with no DCC (S_X 25, D_X 26... any not in the three, VAR_R_X 31, linear 0): named, never composed.
+        for mode in [0, 1, 5, 9, 17, 21, 22, 25, 26, 28, 31] {
+            let bad = dcckeymap::Shape { sw_mode: mode, ..shape.clone() };
+            assert_eq!(dcckeys::uniform_single_compose(&bad, size).err().map(|e| e.0), Some(dcckeymap::MODE_UNADDRESSED), "mode {mode}");
+        }
+        // 2, 4 and 8 samples (one level): every sample plane takes the same blocks, and the compose says its count; the extent is not asked of one sample's rule.
+        for samples in [2u32, 4, 8] {
+            let c = dcckeys::uniform_single_compose(&dcckeymap::Shape { samples, ..shape.clone() }, size).unwrap_or_else(|e| panic!("{samples} samples: {e:?}"));
+            assert_eq!((c.singles.len(), c.samples), (whole.singles.len(), samples));
+        }
+        // Counts that are no sample count, and a multisampled chain (addrlib rejects msaa with mipmaps), have no shape.
+        for samples in [0u32, 3, 16] {
+            assert_eq!(dcckeys::uniform_single_compose(&dcckeymap::Shape { samples, ..shape.clone() }, size).err().map(|e| e.0), Some(metaclear::name::EXTENT_UNPROVEN), "{samples}");
+        }
+        let chain = dcckeymap::Shape { samples: 4, levels: 2, mips: vec![(64, 64), (32, 32)], first_tail: 2, ..shape.clone() };
+        assert_eq!(dcckeys::uniform_single_compose(&chain, size).err().map(|e| e.0), Some(metaclear::name::EXTENT_UNPROVEN));
+        // An element over 16 bytes has no `Block256_2d` row (and no format a T# or a colour target can hold); no bytes of metadata is no extent.
+        assert_eq!(dcckeys::uniform_single_compose(&dcckeymap::Shape { bytes: 32, ..shape.clone() }, size).err().map(|e| e.0), Some(metaclear::name::EXTENT_UNPROVEN));
+        assert_eq!(dcckeys::uniform_single_compose(&shape, 0).err().map(|e| e.0), Some(metaclear::name::EXTENT_UNPROVEN));
+        // One sample: metadata smaller than the shape's own extent is refused (the walk's old "keys end before a place").
+        assert_eq!(dcckeys::uniform_single_compose(&shape, size - 1).err().map(|e| e.0), Some(metaclear::name::EXTENT_UNPROVEN));
     }
 
     /// Item 4: a compose over the frame's allowance is not made and the refusal keeps its name, with the measured need; the allowance is the device's less
@@ -1454,21 +1478,24 @@ mod dq {
         let (lo, size) = texture_dcc_meta(&s).unwrap();
         let arena = KeyArena::of(0xFF);
         // A replay run: no live engine, no compose.
-        assert_eq!(replay().pending_single_why(&arena, &s).err(), Some("shape"));
+        assert_eq!(replay().pending_single_why(&arena, &s, None).err(), Some("shape"));
         // Live, no fill: nothing to compose.
-        assert_eq!(live().pending_single_why(&arena, &s).err(), Some("no_whole_fill"));
+        assert_eq!(live().pending_single_why(&arena, &s, None).err(), Some("no_whole_fill"));
         // Live, a clear code: no compose (it is a clear).
         let mut im = live();
         im.refills.meta.add(lo, lo + size, 0x4040_4040);
-        assert_eq!(im.pending_single_why(&arena, &s).err(), Some("fill_not_exact_single"));
+        assert_eq!(im.pending_single_why(&arena, &s, None).err(), Some("fill_not_exact_single"));
         // Live, the whole 0x10 fill, but the bytes of the data are not the device's own.
         let mut im = live();
         im.refills.meta.add(lo, lo + size, 0x1010_1010);
-        assert_eq!(im.pending_single_why(&arena, &s).err(), Some("data_bytes_not_the_devices_own"));
-        assert!(im.pending_single(&arena, &s).is_none());
-        // A texture of more than one cell is left to the refresh that names its view (the cells it uploads are the cells the compose may write).
-        let two_levels = TextureSpec { levels: 2, ..spec_at(0x10_bf90_0000, 64, 64) };
-        assert_eq!(im.pending_single_why(&arena, &two_levels).err(), Some("cells_beyond_the_first"));
+        assert_eq!(im.pending_single_why(&arena, &s, None).err(), Some("data_bytes_not_the_devices_own"));
+        assert!(im.pending_single(&arena, &s, None).is_none());
+        // No cell named (the view owes nothing): nothing to compose, named. A volume and a multisampled T# have no metadata extent source: `shape`.
+        assert_eq!(im.pending_single_why(&arena, &s, Some(&[])).err(), Some("no_cell"));
+        let volume = TextureSpec { dim: Dim::D3, ..spec_at(0x10_bf90_0000, 64, 64) };
+        assert_eq!(im.pending_single_why(&arena, &volume, None).err(), Some("shape"));
+        let msaa = TextureSpec { dim: Dim::D2Msaa, samples: 4, ..spec_at(0x10_bf90_0000, 64, 64) };
+        assert_eq!(im.pending_single_why(&arena, &msaa, None).err(), Some("shape"));
     }
 
     /// The memory the one-byte fill of the data covers: every byte of the texture's layers from its base.
@@ -1555,6 +1582,237 @@ mod dq {
         let (mut im, t, _) = color_target();
         im.fills_add(base, base + len / 2, 0);
         assert!(im.single_fill_value(im.active.surfaces.get(&t.base).unwrap()).is_none());
+    }
+
+    // -----------------------------------------------------------------------------------------------------------------------------------------
+    // live18 unit D2 (n20d2): the comp to single compose and clear for every target and texture form (levels, layers, the mip tail, swizzle modes, samples).
+    // -----------------------------------------------------------------------------------------------------------------------------------------
+
+    use std::collections::BTreeSet;
+
+    /// An arena whose every byte of the data is the device's own complete write (no pending write, no save hole): what `pending_single_why` asks of the data bytes.
+    struct DeviceArena;
+
+    impl Arena for DeviceArena {
+        fn locate(&self, _r: GuestRange) -> Result<BufRef, &'static str> {
+            Err(hole::ARENA_GAP)
+        }
+        fn save_hole(&self, _r: GuestRange) -> Option<&str> {
+            None
+        }
+        fn read(&self, _r: GuestRange, _out: &mut [u8]) -> Result<(), &'static str> {
+            Err(hole::ARENA_GAP)
+        }
+        fn device_wrote(&self, _r: GuestRange) -> bool {
+            true
+        }
+        fn gpu_pending_write_pieces(&self, _r: GuestRange) -> Option<Vec<(u64, u64)>> {
+            Some(Vec::new())
+        }
+    }
+
+    /// A made-up DCC T# of 256x256 RGBA8 (`view_tsharp`) of `levels` mip levels and `layers` array layers, swizzle mode 27, pipe aligned, its metadata `0x100_0000`
+    /// after the data (base 0x1000_0000).
+    fn chain_spec(levels: u32, layers: u32) -> TextureSpec {
+        let mut w = view_tsharp(levels, 0, levels - 1, layers);
+        w[3] = (w[3] & !(0x1f << 20)) | (27 << 20);
+        let meta = (0x1000_0000u64 + 0x100_0000) >> 8;
+        w[6] = DCC_ENABLE | DCC_PIPE_ALIGNED | DCC_ALPHA_ON_MSB | (((meta & 0xFF) as u32) << 24);
+        w[7] = (meta >> 8) as u32;
+        texture_spec(&w).expect("a DCC chain T#")
+    }
+
+    /// The area of the tiles of `c` in the cell `(level, layer)`.
+    fn cell_area(c: &Compose, level: u32, layer: u32) -> u64 {
+        c.singles.iter().filter(|r| (r.level, r.layer) == (level, layer)).map(|r| u64::from(r.w) * u64::from(r.h)).sum()
+    }
+
+    /// D2 items 2 and 3: a texture of any number of levels and layers composes: every texel of every level (the mip tail's too) and layer is in exactly one block tile,
+    /// and a refresh that uploads some cells composes those cells only (the first texels it reads are the ones it uploaded).
+    #[test]
+    fn a_chain_of_layers_composes_every_level_and_layer_it_uploads_and_no_other() {
+        let s = chain_spec(6, 3);
+        let (lo, size) = texture_dcc_meta(&s).expect("extent");
+        let layout = s.layout.as_ref().unwrap();
+        let first_tail = layout.mips.iter().position(|m| m.tail.is_some()).expect("a tail") as u32;
+        let (base, end) = (s.t.base, s.t.base + layout.slice_size * 3);
+        let mut im = live();
+        im.refills.meta.add(lo, lo + size, 0x1010_1010);
+        im.meta_writes_note(base, end);
+        let all = im.pending_single_why(&DeviceArena, &s, None).expect("every cell composes");
+        for level in 0..6u32 {
+            for layer in 0..3u32 {
+                let want = u64::from((256u32 >> level).max(1)).pow(2);
+                assert_eq!(cell_area(&all, level, layer), want, "level {level} layer {layer}: every texel is in one tile");
+            }
+        }
+        assert!(all.singles.iter().any(|r| r.level >= first_tail), "the mip tail's levels are composed");
+        assert_eq!((all.samples, all.singles.len(), all.origins.len()), (1, all.singles.len(), all.singles.len()));
+        // Only the cells a refresh uploads.
+        let cells = [(1u32, 2u32), (first_tail, 0)];
+        let cut = im.pending_single_why(&DeviceArena, &s, Some(&cells)).expect("the owed cells compose");
+        assert!(cut.singles.iter().all(|r| cells.contains(&(r.level, r.layer))));
+        assert_eq!(cut.singles.len(), cut.origins.len());
+        for (level, layer) in cells {
+            assert_eq!(cell_area(&cut, level, layer), cell_area(&all, level, layer));
+        }
+        // A cell the texture does not have leaves no tile: named. Must change nothing: a refusal of the data bytes stays the data's.
+        assert_eq!(im.pending_single_why(&DeviceArena, &s, Some(&[(9, 9)])).err(), Some("no_cell"));
+        let mut im = live();
+        im.refills.meta.add(lo, lo + size, 0x1010_1010);
+        assert_eq!(im.pending_single_why(&DeviceArena, &s, None).err(), Some("data_bytes_not_the_devices_own"));
+    }
+
+    /// D2 item 2: the held-image refresh names the view it uploads; a texture of several levels and layers composes the owed cells inside the view, and a refused
+    /// writer of one of them, a view that owes nothing, or an image of other layers keeps the refusal.
+    #[test]
+    fn the_held_refresh_composes_the_owed_cells_of_its_view() {
+        let s = chain_spec(6, 3);
+        let (lo, size) = texture_dcc_meta(&s).expect("extent");
+        let layout = s.layout.as_ref().unwrap().clone();
+        let (base, end) = (s.t.base, s.t.base + layout.slice_size * 3);
+        let mut im = live();
+        im.surf_insert(base, super::super::refill::entry(base, layout.clone(), s.format, Made::Texture, 6, 3));
+        im.note_compression(base, true);
+        im.meta_note_dcc(base, lo, size);
+        im.refills.meta.add(lo, lo + size, 0x1010_1010);
+        im.meta_writes_note(base, end);
+        let owed: BTreeSet<(u32, u32)> = [(0, 0), (1, 2), (4, 1)].into_iter().collect();
+        im.refill_mark_cells(base, &owed);
+        let of = |c: &Compose| c.singles.iter().map(|r| (r.level, r.layer)).collect::<BTreeSet<_>>();
+        // The view reads every level of every layer: every owed cell, no other.
+        let c = im.held_single(&DeviceArena, &s, (0, 5), (0, 3)).expect("a held chain of three layers composes");
+        assert_eq!(of(&*c), owed);
+        // A narrower view: the owed cells inside it only (level 1 of layer 2).
+        let c = im.held_single(&DeviceArena, &s, (1, 1), (2, 1)).expect("the one owed cell of the view");
+        assert_eq!(of(&*c), [(1, 2)].into_iter().collect::<BTreeSet<_>>());
+        // A view that owes nothing: no compose (the refresh has nothing to upload).
+        assert!(im.held_single(&DeviceArena, &s, (2, 3), (0, 3)).is_none());
+        // A refused writer of an owed cell inside the view keeps the refusal; outside the view it does not.
+        im.contents.ledger.refused.insert((base, 4, 1));
+        assert!(im.held_single(&DeviceArena, &s, (0, 5), (0, 3)).is_none());
+        assert!(im.held_single(&DeviceArena, &s, (1, 1), (2, 1)).is_some());
+    }
+
+    /// D2 item 1: the texture bind asks the game's clear also when a whole comp to single fill covers the metadata and the data bytes are one held byte fill a clear of the
+    /// format makes exactly; it asks as before when no fill covers the data; never for an unbound stand-in, a replay, a byte no clear makes, or without the metadata fill.
+    #[test]
+    fn the_texture_bind_asks_the_clear_for_a_comp_to_single_fill_over_a_byte_fill() {
+        let s = spec_at(0x10_bf90_0000, 64, 64);
+        let (lo, size) = texture_dcc_meta(&s).unwrap();
+        let end = data_end(&s);
+        let mut im = live();
+        // Must change nothing: no fill over the data asks as before; a data fill with no fill of the metadata asks nothing.
+        assert!(im.texture_bind_may_clear(&s, true, false));
+        assert!(!im.texture_bind_may_clear(&s, false, false));
+        im.fills_add(s.t.base, end, 0);
+        assert!(!im.texture_bind_may_clear(&s, false, false), "a data fill with no metadata fill has nothing to take");
+        // The case: a whole 0x10 fill over the byte fill.
+        im.refills.meta.add(lo, lo + size, 0x1010_1010);
+        assert!(im.texture_bind_may_clear(&s, false, false));
+        assert!(!im.texture_bind_may_clear(&s, false, true), "an unbound stand-in is made by its own zero clear");
+        assert!(!im.texture_bind_may_clear(&s, true, true));
+        // A byte no clear of the format makes exactly: the compose's case, no clear asked.
+        let mut other = live();
+        other.refills.meta.add(lo, lo + size, 0x1010_1010);
+        other.fills_add(s.t.base, end, 0xAA);
+        assert!(!other.texture_bind_may_clear(&s, false, false));
+        // A replay has no live fills.
+        let mut replayed = replay();
+        replayed.refills.meta.add(lo, lo + size, 0x1010_1010);
+        replayed.fills_add(s.t.base, end, 0);
+        assert!(!replayed.texture_bind_may_clear(&s, false, false));
+    }
+
+    /// D2 items 1 and 2: the clear of a held byte fill covers an array and a chain too (every level and layer of the data is the fill's byte, so the whole image is the
+    /// value); a fill of part of the layers is no clear. A volume and a multisampled T# have no extent source and keep `shape`.
+    #[test]
+    fn the_texture_twin_clears_a_chain_of_layers_to_a_held_byte_fill() {
+        let s = chain_spec(6, 3);
+        let (lo, size) = texture_dcc_meta(&s).unwrap();
+        let (base, end) = (s.t.base, s.t.base + s.layout.as_ref().unwrap().slice_size * 3);
+        let mut im = live();
+        im.refills.meta.add(lo, lo + size, 0x1010_1010);
+        im.fills_add(base, end, 0xFF);
+        let (byte, value) = im.texture_single_fill_value(&s).expect("an array of a chain is one fill");
+        assert_eq!((byte, floats(value)), (0xFF, [1.0; 4]));
+        assert!(im.texture_bind_may_clear(&s, false, false));
+        assert_eq!(floats(im.texture_dcc_clear(&s).expect("a clear of every level and layer")), [1.0; 4]);
+        assert!(matches!(im.refills.meta.find(lo, lo + size), metaclear::Found::None), "the bind took the fill");
+        // A fill of the first two layers only is no clear of the texture.
+        let mut part = live();
+        part.refills.meta.add(lo, lo + size, 0x1010_1010);
+        part.fills_add(base, base + s.layout.as_ref().unwrap().slice_size * 2, 0xFF);
+        assert_eq!(part.texture_single_fill_value(&s).err(), Some("data_not_a_byte_fill"));
+        // A volume and a multisampled T#.
+        let volume = TextureSpec { dim: Dim::D3, ..chain_spec(6, 3) };
+        assert_eq!(im.texture_single_fill_value(&volume).err(), Some("shape"));
+        let msaa = TextureSpec { dim: Dim::D2MsaaArray, samples: 4, ..chain_spec(6, 3) };
+        assert_eq!(im.texture_single_fill_value(&msaa).err(), Some("shape"));
+    }
+
+    /// D2 item 3, a multisampled colour target: the compose has the image's sample count, its scratch scales by it (the copy calls and regions do not: one copy moves
+    /// every sample of a region), and the device must offer the count for the scratch's unsigned format with the transfer usages (the report's `msaa_transfer`); without
+    /// it the refusal is the engine's multisample name with the cost measured, and one sample never asks.
+    #[test]
+    fn a_multisampled_compose_needs_the_devices_sample_count_for_its_scratch() {
+        let s = spec_at(0x10_bf90_0000, 64, 64);
+        let (_, size) = texture_dcc_meta(&s).unwrap();
+        let shape = dcckeys::dcc_shape(&s).unwrap();
+        let of = |samples: u32| dcckeys::uniform_single_compose(&dcckeymap::Shape { samples, ..shape.clone() }, size).expect("a compose");
+        let (one, two, four, eight) = (of(1), of(2), of(4), of(8));
+        assert_eq!((one.samples, two.samples, four.samples, eight.samples), (1, 2, 4, 8));
+        let (c1, c4) = (dcccompose::cost(&one, 4, None), dcccompose::cost(&four, 4, None));
+        assert_eq!((c4.calls, c4.regions), (c1.calls, c1.regions));
+        assert_eq!(c4.scratch_bytes, 4 * c1.scratch_bytes);
+        let both = vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
+        let uint = msaaimg::uint_format(4).expect("a 4 byte texel has an unsigned twin");
+        vkformat::made_up_device(Some((true, [(s.format, both), (uint, both)].into_iter().collect())));
+        let device = |counts: vk::SampleCountFlags| MemoryReport { heaps: vec![heap(true, 64 * GIB, Some((0, 64 * GIB)))], max_image_dimension_2d: 16384, msaa_transfer: counts };
+        let mut im = NativeImages::new();
+        im.refills.meta_writes.compose_report = Some(device(vk::SampleCountFlags::TYPE_4 | vk::SampleCountFlags::TYPE_8));
+        assert!(im.compose_measure(s.format, &four).msaa_offered && im.compose_measure(s.format, &eight).msaa_offered);
+        assert!(!im.compose_measure(s.format, &two).msaa_offered, "the device does not list two samples");
+        assert!(im.compose_measure(s.format, &one).msaa_offered, "one sample never asks");
+        // A count the device does not offer: the engine's multisample refusal, the cost measured, nothing made.
+        im.refills.meta_writes.compose_report = Some(device(vk::SampleCountFlags::TYPE_4));
+        let refused = im.compose_prepare_for(s.format, &eight).err().expect("eight samples are not offered");
+        assert_eq!(refused.0, name::IMAGE_MSAA_SAMPLES);
+        assert!(refused.1.need() > 0);
+        // A device that lists none.
+        im.refills.meta_writes.compose_report = Some(device(vk::SampleCountFlags::empty()));
+        assert_eq!(im.compose_prepare_for(s.format, &four).err().map(|e| e.0), Some(name::IMAGE_MSAA_SAMPLES));
+        // An offered count over the budget is the budget's refusal (the count is not what stopped it).
+        im.refills.meta_writes.compose_report = Some(MemoryReport { msaa_transfer: vk::SampleCountFlags::TYPE_4, ..MemoryReport::default() });
+        assert_eq!(im.compose_prepare_for(s.format, &four).err().map(|e| e.0), Some(dcccompose::SCRATCH_BUDGET));
+        vkformat::made_up_device(None);
+    }
+
+    /// D2 item 3, a multisampled colour target at its bind: the compose is planned for its sample count (no `texture_dcc_keys_mode_unaddressed`), and a device that does
+    /// not list the count names `image_msaa_samples_unsupported` in the trace; one that does is stopped by its budget only. The fill stays pending in both.
+    #[test]
+    fn a_multisampled_target_is_planned_and_stopped_by_the_devices_own_report() {
+        let both = vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
+        let uint = msaaimg::uint_format(4).expect("a 4 byte texel has an unsigned twin");
+        for (counts, want) in [(vk::SampleCountFlags::empty(), name::IMAGE_MSAA_SAMPLES), (vk::SampleCountFlags::TYPE_4, dcccompose::SCRATCH_BUDGET)] {
+            let (mut im, mut t, m) = color_target();
+            t.samples = 4;
+            {
+                let e = im.active.surfaces.get_mut(&t.base).unwrap();
+                e.native_made = true;
+                e.samples = 4;
+            }
+            vkformat::made_up_device(Some((true, [(t.format, both), (uint, both)].into_iter().collect())));
+            im.refills.meta_writes.compose_report = Some(MemoryReport { msaa_transfer: counts, ..MemoryReport::default() });
+            ImageStore::meta_filled(&mut im, range(m.base, m.base + 0x1000), 0x1010_1010);
+            bind(&mut im, &t, m);
+            vkformat::made_up_device(None);
+            let text = lines(&im);
+            assert!(text.contains(metaclear::name::DCC_COMP_TO_SINGLE) && text.contains(want), "{text}");
+            assert!(!text.contains(dcckeymap::MODE_UNADDRESSED), "{text}");
+            assert!(matches!(im.refills.meta.find(m.base, m.base + 0x1000), metaclear::Found::Whole(_)));
+            assert_eq!(im.refills.meta_writes.comp_lines, 1);
+        }
     }
 
     /// Item 1, must change nothing (the real memory manager answers for an unmapped reach): a reach whose aliases the manager cannot prove ends every held fill, as an

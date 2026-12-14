@@ -23,6 +23,11 @@
 //!   `gfx10addrlib.cpp` `HwlComputeDccInfo` (Mesa 26.3.2-2). The hardware's own read of the block is not in any text; Mesa's write is what the hardware reads
 //!   back for every driver that uses comp to single (best evidence, owner G391, named).
 //!
+//! A multisampled image (a colour target of 2, 4 or 8 samples, one plane per sample) takes the same compose: the scratch images have the image's sample count, and a
+//! `vkCmdCopyImage` between two images of one sample count copies every sample of its regions (Vulkan, Copying Data Between Images: "srcImage and dstImage must have the
+//! same sample count"), so each sample plane's block first texel is spread over its block in its own plane. The device must offer the count for the scratch's unsigned format
+//! with the transfer usages (`MemoryReport::msaa_transfer`); else the refusal is `image_msaa_samples_unsupported`, as for every multisampled image of the engine.
+//!
 //! The scratch budget is the device's, not a number: the copy scratch and the recorded copy regions of a frame may take `1 / SHARE_DIV` of the room the device
 //! reports in its device local heap with the most room (`MemoryReport`, `allowance`: `VK_EXT_memory_budget` usage and budget; without it `1 / NO_BUDGET_DIV` of the
 //! heap's size from the memory properties), less what the composes already recorded this frame took (`MetaWrites::compose_frame`). A scratch image must also fit the
@@ -184,10 +189,15 @@ pub struct MemoryReport {
     pub heaps: Vec<Heap>,
     /// `maxImageDimension2D`; 0: no device (nothing can be made).
     pub max_image_dimension_2d: u32,
+    /// The sample counts the device offers for a 2D optimal image of the scratch's unsigned format with the transfer usages the copies need
+    /// (`vkGetPhysicalDeviceImageFormatProperties` `sampleCounts`); empty: none (a multisampled compose is refused `image_msaa_samples_unsupported`, as every
+    /// multisampled image of the engine is, `msaaimg.rs`). Asked only for a multisampled compose (`device_report`).
+    pub msaa_transfer: vk::SampleCountFlags,
 }
 
-/// The device's own report, or an empty one when no device is open (then no compose is made).
-pub(in crate::gpu::native_frame::images) fn device_report() -> MemoryReport {
+/// The device's own report, or an empty one when no device is open (then no compose is made). `ms_scratch`: the unsigned format of a multisampled compose's
+/// scratch, whose transfer sample counts are asked of the device (one `vkGetPhysicalDeviceImageFormatProperties` call); None: not asked, `msaa_transfer` empty.
+pub(in crate::gpu::native_frame::images) fn device_report(ms_scratch: Option<vk::Format>) -> MemoryReport {
     let Some(c) = crate::gpu::vk::try_ctx() else { return MemoryReport::default() };
     let budgets = CtxReport(c).heaps();
     let n = c.mem_props.memory_heap_count as usize;
@@ -195,7 +205,10 @@ pub(in crate::gpu::native_frame::images) fn device_report() -> MemoryReport {
         let h = c.mem_props.memory_heaps[i];
         Heap { device_local: h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL), size: h.size, budget: budgets.as_ref().and_then(|b| b.get(i).copied()) }
     }).collect();
-    MemoryReport { heaps, max_image_dimension_2d: c.limits.max_image_dimension_2d }
+    let msaa_transfer = ms_scratch.map_or(vk::SampleCountFlags::empty(), |format| unsafe {
+        c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage(), vk::ImageCreateFlags::empty())
+    }.map_or(vk::SampleCountFlags::empty(), |f| f.sample_counts));
+    MemoryReport { heaps, max_image_dimension_2d: c.limits.max_image_dimension_2d, msaa_transfer }
 }
 
 /// The bytes a frame's composes may take in all: the share of the room of the device local heap with the most room (see the module text), 0 when the report names
@@ -260,6 +273,8 @@ pub struct Measure {
     pub grid: Option<(u32, (u32, u32))>,
     /// A scratch grid that fits the device's image limit exists (or no scratch is needed).
     pub fits_dimension: bool,
+    /// The device offers the compose's sample count for the scratch (always true for one sample).
+    pub msaa_offered: bool,
 }
 
 impl Measure {
@@ -289,7 +304,7 @@ pub(in crate::gpu::native_frame::images) fn cost(c: &Compose, texel: u32, grid_e
     if !c.singles.is_empty() {
         let (_, default_extent) = scratch_grid(c.singles.len(), c.tile);
         let extent = grid_extent.unwrap_or(default_extent);
-        cost.scratch_bytes += u64::from(extent.0) * u64::from(extent.1) * u64::from(texel);
+        cost.scratch_bytes += u64::from(extent.0) * u64::from(extent.1) * u64::from(texel) * u64::from(c.samples.max(1));
         for step in single_steps(c.tile.0, c.tile.1, first_apart(c)) {
             let n = step_region_count(&step, &c.singles);
             if n != 0 {
@@ -300,7 +315,7 @@ pub(in crate::gpu::native_frame::images) fn cost(c: &Compose, texel: u32, grid_e
     }
     if !c.clears.is_empty() {
         let (w, h) = patch_extent(c);
-        cost.scratch_bytes += u64::from(w) * u64::from(h) * u64::from(texel) * c.clears.len() as u64;
+        cost.scratch_bytes += u64::from(w) * u64::from(h) * u64::from(texel) * c.clears.len() as u64 * u64::from(c.samples.max(1));
         cost.calls += 1;
         cost.regions += cost.clear_rects;
     }
@@ -313,7 +328,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// cost on it, the allowance of the device's report (or the made-up one), and what this frame's composes took. Pure on the store but for one device query.
     pub(in crate::gpu::native_frame::images) fn compose_measure(&self, format: vk::Format, c: &Compose) -> Measure {
         let texel = format_table::aspect_bytes(format, vk::ImageAspectFlags::COLOR).unwrap_or(0);
-        let report = self.refills.meta_writes.compose_report.clone().unwrap_or_else(device_report);
+        let ms_scratch = (c.samples > 1).then(|| msaaimg::uint_format(texel)).flatten();
+        let report = self.refills.meta_writes.compose_report.clone().unwrap_or_else(|| device_report(ms_scratch));
+        let msaa_offered = c.samples <= 1 || (ms_scratch.is_some() && msaaimg::count_flag(c.samples).is_some_and(|flag| report.msaa_transfer.contains(flag)));
         let (grid, fits_dimension) = if c.singles.is_empty() {
             (None, true)
         } else {
@@ -324,7 +341,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             (f, bytes) if f == self.contents.frame_no => bytes,
             _ => 0,
         };
-        Measure { cost: cost(c, texel, grid.map(|g| g.1)), allowance: frame_allowance(&report), taken, grid, fits_dimension }
+        Measure { cost: cost(c, texel, grid.map(|g| g.1)), allowance: frame_allowance(&report), taken, grid, fits_dimension, msaa_offered }
     }
 
     /// Makes the patch and scratch images `c` needs for the texture `s` (module text), refusing by name when the device does not offer the copies or the frame's
@@ -346,7 +363,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !c.singles.is_empty() && !(offered(uint) && offered(format)) {
             return Err(unoffered(why::COMPOSE_UNOFFERED));
         }
+        // The clear patch is a one-sample image of the format's own: a compose with clears is never multisampled (`keys_decide`).
+        if c.samples > 1 && !c.clears.is_empty() {
+            return Err(unoffered(why::COMPOSE_UNOFFERED));
+        }
         let measure = self.compose_measure(format, c);
+        if !measure.msaa_offered {
+            return Err((name::IMAGE_MSAA_SAMPLES, measure.cost));
+        }
         if !measure.fits() {
             return Err((SCRATCH_BUDGET, measure.cost));
         }
@@ -355,11 +379,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             None
         } else {
             let (w, h) = patch_extent(c);
-            Some(self.compose_scratch(format, (w, h), c.clears.len() as u32).map_err(|why| (why, measured))?)
+            Some(self.compose_scratch(format, (w, h), c.clears.len() as u32, c.samples).map_err(|why| (why, measured))?)
         };
         let single = match grid {
             None => None,
-            Some((grid, extent)) => match self.compose_scratch(uint, extent, 1) {
+            Some((grid, extent)) => match self.compose_scratch(uint, extent, 1, c.samples) {
                 Ok(made) => Some((made, grid)),
                 Err(why) => {
                     if let Some(p) = patch {
@@ -374,10 +398,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     /// One scratch image of `format`, `extent` and `layers`, for copies, and its array view (the owner of a `UintScratch` frees the view with the image).
-    fn compose_scratch(&mut self, format: vk::Format, extent: (u32, u32), layers: u32) -> Result<depth_restore::UintScratch, &'static str> {
+    fn compose_scratch(&mut self, format: vk::Format, extent: (u32, u32), layers: u32, samples: u32) -> Result<depth_restore::UintScratch, &'static str> {
         let extent = vk::Extent3D { width: extent.0, height: extent.1, depth: 1 };
+        let samples = msaaimg::count_flag(samples).unwrap_or(vk::SampleCountFlags::TYPE_1);
         let spec = createinfo::CreateSpec {
-            flags: vk::ImageCreateFlags::empty(), image_type: vk::ImageType::TYPE_2D, format, extent, mip_levels: 1, array_layers: layers, samples: vk::SampleCountFlags::TYPE_1,
+            flags: vk::ImageCreateFlags::empty(), image_type: vk::ImageType::TYPE_2D, format, extent, mip_levels: 1, array_layers: layers, samples,
             tiling: vk::ImageTiling::OPTIMAL, usage: usage(), initial_layout: vk::ImageLayout::UNDEFINED, cube_ok: false,
         };
         let (image, _) = self.make_image(&spec, None, &None)?;

@@ -1,16 +1,19 @@
 //! Opt-in accounting of the first refusal of each live consumer call; the refusal books and execution decisions are unchanged.
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
 use std::panic::Location;
 use std::sync::OnceLock;
 
-use super::super::compute::GuestRange;
+use super::super::compute::{At, GuestRange, refusal};
 use super::super::issue::seam::LiveLatest;
 pub(super) use super::super::present::validation::attribute;
 use super::super::present::validation::WriterAttribution;
 use super::{End, Link, Refused, RefusedRing, is_reader};
 
 const GROUP_CAP: usize = 128;
+/// Commands whose lineage the census keeps for a blocked read to find (the oldest goes first).
+const COMMAND_CAP: usize = 1 << 16;
 const SPILL: usize = GROUP_CAP;
 pub(super) const COPY_OF_UNRUN_SOURCE: &str = "cp_copy_of_unrun_source";
 
@@ -43,6 +46,64 @@ impl Command {
             Self::CpuRead => 3,
         }
     }
+}
+
+/// A command as the game's queues number it: the key a blocked read names its blocking writer by.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct Identity {
+    queue: u32,
+    seq: u64,
+    packet: u64,
+}
+
+impl Identity {
+    fn of(r: &Refused) -> Self {
+        Self { queue: r.queue, seq: r.seq, packet: r.packet }
+    }
+
+    fn at(at: At) -> Self {
+        Self { queue: at.queue, seq: at.seq, packet: at.packet }
+    }
+
+    /// A CP operation has no command number: nothing can name it.
+    fn nameable(self) -> bool {
+        self.seq != u64::MAX
+    }
+}
+
+/// A GPU read the resource history refused because an earlier refused or unrun writer still blocks its bytes
+/// (`live/visibility.rs`): the reader's command, the first address of the read and the blocking writer's command.
+#[derive(Clone, Copy)]
+struct BlockedRead {
+    reader: Identity,
+    addr: u64,
+    writer: Identity,
+}
+
+thread_local! {
+    // The reader's thread books its refusal right after the check that made this note.
+    static BLOCKED_READ: Cell<Option<BlockedRead>> = const { Cell::new(None) };
+}
+
+/// Note which writer blocks a GPU read of the bytes at `addr`. Costs nothing unless the census runs.
+pub(super) fn note_blocked_read(reader: At, addr: u64, writer: At) {
+    if cfg!(test) || enabled() {
+        BLOCKED_READ.set(Some(BlockedRead { reader: Identity::at(reader), addr, writer: Identity::at(writer) }));
+    }
+}
+
+/// The pending note as (reader, address, writer), each command as (queue, seq, packet). Takes it.
+#[cfg(test)]
+pub(super) fn take_noted_blocked_read() -> Option<((u32, u64, u64), u64, (u32, u64, u64))> {
+    let key = |i: Identity| (i.queue, i.seq, i.packet);
+    BLOCKED_READ.take().map(|n| (key(n.reader), n.addr, key(n.writer)))
+}
+
+/// The note that belongs to this refusal, if any. A note is used once and never outlives the next booking on its thread.
+fn take_blocked_read(r: &Refused) -> Option<BlockedRead> {
+    BLOCKED_READ.take().filter(|note| {
+        r.name == refusal::UNRUN_WRITER_READ && note.reader == Identity::of(r) && note.addr == r.addr
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -154,11 +215,19 @@ struct Example {
     refusal: &'static str,
     detail: Option<u32>,
     read: Option<ReadWriter>,
+    blocked_by: Option<Blocker>,
     origin: Option<Origin>,
 }
 
+/// The blocking writer a blocked read names: its command and program.
+#[derive(Clone, Copy)]
+struct Blocker {
+    identity: Identity,
+    program: u64,
+}
+
 impl Example {
-    fn new(r: &Refused, command: Command, read: Option<ReadWriter>, origin: Option<Origin>) -> Self {
+    fn new(r: &Refused, command: Command, read: Option<ReadWriter>, blocked_by: Option<Blocker>, origin: Option<Origin>) -> Self {
         Self {
             kind: command.kind(),
             queue: r.queue,
@@ -171,6 +240,7 @@ impl Example {
             refusal: r.name,
             detail: r.detail.value(),
             read,
+            blocked_by,
             origin,
         }
     }
@@ -200,6 +270,10 @@ fn example_evidence(value: Option<Example>) -> String {
             let candidate = read.attribution.candidate;
             let writer = read.command.map_or_else(|| "-".into(), |(queue, seq, packet)| format!("q{queue}#{seq}@{packet:#x}"));
             format!("{:#x}+{:#x}/{selected}/{earlier}/{candidate}/{writer}", read.range.base, read.range.len)
+        });
+        let read = e.blocked_by.map_or(read, |by| {
+            let Identity { queue, seq, packet } = by.identity;
+            format!("blocked_by=q{queue}#{seq}@{packet:#x}/{:016x}", by.program)
         });
         format!("{},{origin},{read}", e.refusal)
     })
@@ -331,7 +405,7 @@ impl Group {
         ));
         // Keep the original group row readable by existing report scripts.
         let examples = [self.root_first, self.root_last, self.affected_first, self.affected_last];
-        if origin.is_some() || cpu_read != 0 || examples.into_iter().flatten().any(|e| e.read.is_some() || e.origin.is_some()) {
+        if origin.is_some() || cpu_read != 0 || examples.into_iter().flatten().any(|e| e.read.is_some() || e.blocked_by.is_some() || e.origin.is_some()) {
             let origin = site(origin);
             let [first_root, last_root, first_read, last_read] = examples.map(example_evidence);
             rows.push(format!(
@@ -345,6 +419,9 @@ impl Group {
 pub(super) struct Census {
     index: HashMap<Key, usize>,
     snapshot: Snapshot,
+    /// What each observed command was booked as, for a read that names it as its blocking writer.
+    commands: HashMap<Identity, (Lineage, u64)>,
+    order: VecDeque<Identity>,
 }
 
 impl Census {
@@ -368,6 +445,33 @@ impl Census {
             } => Ok((usize::from(group), candidate || prior)),
             Lineage::Unresolved(gap) => Err(gap),
             Lineage::Unobserved => Err(Gap::Unobserved),
+        }
+    }
+
+    /// A read the resource history refused names its blocking writer exactly: the reader is derived from
+    /// that writer's root, whatever the writer's own refusal was called.
+    fn classify_blocked(&self, writer: Identity) -> (Outcome, Option<u64>) {
+        let Some(&(lineage, program)) = self.commands.get(&writer) else {
+            return (Outcome::Unresolved(Gap::Unobserved), None);
+        };
+        let outcome = match lineage {
+            Lineage::RootGroup { group, candidate } => Outcome::Linked { group: usize::from(group), candidate },
+            Lineage::Unresolved(gap) => Outcome::Unresolved(gap),
+            Lineage::Unobserved => Outcome::Unresolved(Gap::Unobserved),
+        };
+        (outcome, Some(program))
+    }
+
+    fn remember(&mut self, r: &Refused, lineage: Lineage) {
+        let identity = Identity::of(r);
+        if !identity.nameable() {
+            return;
+        }
+        if self.commands.insert(identity, (lineage, r.program)).is_none() {
+            if self.order.len() >= COMMAND_CAP && let Some(oldest) = self.order.pop_front() {
+                self.commands.remove(&oldest);
+            }
+            self.order.push_back(identity);
         }
     }
 
@@ -417,18 +521,20 @@ impl Census {
         } else {
             self.snapshot.groups[group].1.note(outcome, e);
         }
+        let lineage = match outcome {
+            Outcome::Root => Lineage::RootGroup {
+                group: group as u8,
+                candidate: false,
+            },
+            Outcome::Linked { candidate, .. } => Lineage::RootGroup {
+                group: group as u8,
+                candidate,
+            },
+            Outcome::Unresolved(gap) => Lineage::Unresolved(gap),
+        };
+        self.remember(r, lineage);
         if booked {
-            r.detail.lineage = match outcome {
-                Outcome::Root => Lineage::RootGroup {
-                    group: group as u8,
-                    candidate: false,
-                },
-                Outcome::Linked { candidate, .. } => Lineage::RootGroup {
-                    group: group as u8,
-                    candidate,
-                },
-                Outcome::Unresolved(gap) => Lineage::Unresolved(gap),
-            };
+            r.detail.lineage = lineage;
         } else {
             self.snapshot.no_output_booking = self.snapshot.no_output_booking.saturating_add(1);
         }
@@ -451,10 +557,17 @@ pub(super) fn observe_at(ring: &mut RefusedRing, booked: bool, command: Command,
     if ring.census.is_none() {
         return;
     }
-    let read = ReadWriter::capture(ring, r, latest);
-    let outcome = Census::classify(ring, r, read);
+    let blocked = take_blocked_read(r);
+    let read = if blocked.is_some() { None } else { ReadWriter::capture(ring, r, latest) };
+    let (outcome, blocker) = match (blocked, &ring.census) {
+        (Some(note), Some(census)) => {
+            let (outcome, program) = census.classify_blocked(note.writer);
+            (outcome, Some(Blocker { identity: note.writer, program: program.unwrap_or(0) }))
+        }
+        _ => (Census::classify(ring, r, read), None),
+    };
     if let Some(census) = &mut ring.census {
-        census.note(outcome, booked, Example::new(r, command, read, origin.map(Origin::from)), r);
+        census.note(outcome, booked, Example::new(r, command, read, blocker, origin.map(Origin::from)), r);
     }
 }
 
@@ -826,5 +939,90 @@ mod tests {
         assert_eq!(with.end, End::Root);
         assert_eq!(without.end, with.end);
         assert_eq!(format!("{:?}", with.steps), format!("{:?}", without.steps));
+    }
+
+    fn at_of(r: &Refused) -> At {
+        At { queue: r.queue, submit: 0, packet: r.packet, seq: r.seq }
+    }
+
+    /// Book a reader the resource history refused: it names `writer` as its blocker.
+    fn blocked_read(ring: &mut RefusedRing, reader: Refused, writer: &Refused, command: Command) {
+        note_blocked_read(at_of(&reader), reader.addr, at_of(writer));
+        book(ring, Some(reader.seq), reader, &[], command);
+    }
+
+    #[test]
+    fn a_blocked_read_is_derived_from_its_blocker_and_the_blocker_is_the_only_root() {
+        // A is refused for its own reason. B reads what A would write. C reads what B would write.
+        let mut ring = enabled_ring();
+        let a = skipped(1, 0xa1, "image_unresolved", None);
+        let b = skipped(2, 0xb2, refusal::UNRUN_WRITER_READ, None);
+        let c = skipped(3, 0xc3, refusal::UNRUN_WRITER_READ, None);
+        book(&mut ring, Some(1), a, &[], Command::Dispatch(0xa1));
+        blocked_read(&mut ring, b, &a, Command::Dispatch(0xb2));
+        blocked_read(&mut ring, c, &b, Command::Dispatch(0xc3));
+
+        let rows = Snapshot::take(&ring).expect("census").rows("cpu_stop");
+        assert!(rows[0].contains("observed=3 root=1 derived=2 linked=2 candidate=0 unresolved=0"), "{}", rows[0]);
+        // One group: the blocker's own verdict. The readers are not groups of their own.
+        let groups: Vec<_> = rows.iter().filter(|row| row.contains("CENSUS_GROUP")).collect();
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].contains("reason=image_unresolved cause=- root=1 derived=2 linked=2"));
+        assert!(groups[0].contains("root_first=[dispatch,64,1,1,0x4001,00000000000000a1"));
+        assert!(groups[0].contains("affected_first=[dispatch,64,1,2,0x4002,00000000000000b2"));
+        assert!(groups[0].contains("affected_last=[dispatch,64,1,3,0x4003,00000000000000c3"));
+        // Each reader's evidence names the writer that blocked it: queue, command number, program.
+        let evidence = rows.iter().find(|row| row.contains("CENSUS_EVIDENCE")).expect("evidence");
+        assert!(evidence.contains("affected_first=[unrun_writer_read,unreported,blocked_by=q64#1@0x4001/00000000000000a1]"), "{evidence}");
+        assert!(evidence.contains("affected_last=[unrun_writer_read,unreported,blocked_by=q64#2@0x4002/00000000000000b2]"), "{evidence}");
+    }
+
+    #[test]
+    fn a_blocked_read_under_an_unrun_chain_keeps_the_root_of_the_chain() {
+        // A reader of a derived reader is derived from the chain's root, and an unrelated root stays its own group.
+        let mut ring = enabled_ring();
+        let root = skipped(1, 0, "texture_dcc", None);
+        let first = skipped(2, 0, refusal::UNRUN_WRITER_READ, None);
+        let other_root = skipped(3, 0, "other_failure", None);
+        book(&mut ring, Some(1), root, &[], Command::Draw);
+        blocked_read(&mut ring, first, &root, Command::Dispatch(0));
+        book(&mut ring, Some(3), other_root, &[], Command::Draw);
+        let last = skipped(4, 0, refusal::UNRUN_WRITER_READ, None);
+        blocked_read(&mut ring, last, &first, Command::Dispatch(0));
+        let rows = Snapshot::take(&ring).expect("census").rows("status");
+        assert!(rows[0].contains("observed=4 root=2 derived=2 linked=2"), "{}", rows[0]);
+        assert!(rows.iter().any(|r| r.contains("reason=texture_dcc cause=- root=1 derived=2")));
+        assert!(rows.iter().any(|r| r.contains("reason=other_failure cause=- root=1 derived=0")));
+    }
+
+    #[test]
+    fn a_blocked_read_whose_blocker_the_census_never_saw_is_unresolved_not_a_root() {
+        let mut ring = enabled_ring();
+        let ghost = skipped(9, 0, "never_observed", None);
+        let reader = skipped(2, 0, refusal::UNRUN_WRITER_READ, None);
+        blocked_read(&mut ring, reader, &ghost, Command::Dispatch(0));
+        let rows = Snapshot::take(&ring).expect("census").rows("status");
+        assert!(rows[0].contains("observed=1 root=0 derived=0 linked=0 candidate=0 unresolved=1"), "{}", rows[0]);
+        assert!(rows.iter().any(|r| r.contains("group=unresolved reason=unrun_writer_read cause=writer_outside_census")));
+    }
+
+    #[test]
+    fn a_note_for_another_command_changes_nothing() {
+        // No blocker: the reader keeps the link the booking found, or none.
+        let mut ring = enabled_ring();
+        let root = skipped(1, 0, "store_refused", None);
+        let reader = skipped(2, 0, refusal::UNRUN_WRITER_READ, Some(Link::Rseq(1)));
+        let stray = skipped(8, 0, "elsewhere", None);
+        book(&mut ring, Some(1), root, &[], Command::Dispatch(0));
+        // A note left by another reader, or for another address, is not this reader's.
+        note_blocked_read(at_of(&stray), stray.addr, at_of(&root));
+        book(&mut ring, Some(2), reader, &[], Command::Dispatch(0));
+        let mut other = skipped(3, 0, refusal::UNRUN_WRITER_READ, None);
+        note_blocked_read(at_of(&other), other.addr + 4, at_of(&root));
+        observe(&mut ring, false, Command::Dispatch(0), &mut other);
+        let rows = Snapshot::take(&ring).expect("census").rows("status");
+        assert!(rows[0].contains("observed=3 root=1 derived=1 linked=1 candidate=0 unresolved=1"), "{}", rows[0]);
+        assert!(rows.iter().any(|r| r.contains("reason=unrun_writer_read cause=writer_unlinked")));
+        assert!(take_blocked_read(&other).is_none());
     }
 }

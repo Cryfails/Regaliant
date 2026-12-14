@@ -2,7 +2,7 @@
 //! evidence collection runs under the image store lock.
 
 use super::super::{
-    compute::GuestRange,
+    compute::{At, GuestRange, refusal},
     issue::seam::{Arena, BufRef, Use},
     resource::{
         Access, Backing, Blocker, ClearValue, Content, CpuWriteHistory, Dependency, Destination, Evidence,
@@ -193,6 +193,29 @@ fn blocker_reason(blocked: &Blocker) -> &'static str {
     }
 }
 
+/// The command a blocker was booked for: its queue, packet number and packet.
+fn blocker_at(blocked: &Blocker) -> At {
+    match blocked {
+        Blocker::Skipped { at, .. } => *at,
+        Blocker::Possible(write) => write.at,
+    }
+}
+
+/// Why a piece of a read cannot be used. A GPU read of bytes that an earlier refused or unrun writer
+/// still blocks is the reader's own refusal (`unrun_writer_read`), not the writer's verdict: the writer's
+/// verdict stays on the writer, and the reader names the writer through `blocker`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Unread {
+    why: &'static str,
+    blocker: Option<At>,
+}
+
+impl From<&'static str> for Unread {
+    fn from(why: &'static str) -> Self {
+        Self { why, blocker: None }
+    }
+}
+
 struct ReadPiece {
     version: VersionId,
     region: Region,
@@ -242,7 +265,10 @@ fn inspect(
     );
     let end = checked_end(request.bytes)?;
     let mut next = request.bytes.base;
-    history.inspect(request, runs, access, &mut |clip, evidence| {
+    // Only a GPU read of bytes is named after its blocker. A CPU read keeps the writer's own verdict.
+    let gpu_bytes_read = is_bytes && matches!(access, Access::Gpu { usage: Use::Read, .. });
+    let mut blocker = None;
+    let walked = history.inspect(request, runs, access, &mut |clip, evidence| {
         if is_bytes {
             let clip_end = checked_end(clip.bytes)?;
             if clip.bytes.base != next || clip_end > end {
@@ -250,8 +276,17 @@ fn inspect(
             }
             next = clip_end;
         }
-        result.push_piece(read_piece(is_bytes, clip, evidence, runs, matches!(access, Access::CpuRead { .. }))?)
-    })?;
+        let piece = read_piece(is_bytes, clip, evidence, runs, matches!(access, Access::CpuRead { .. }), gpu_bytes_read)
+            .map_err(|unread| {
+                blocker = unread.blocker;
+                unread.why
+            })?;
+        result.push_piece(piece)
+    });
+    if walked.is_err() {
+        note_blocked(access, request, blocker);
+    }
+    walked?;
     if result.is_empty() {
         return Err("resource_missing_contents");
     }
@@ -261,30 +296,42 @@ fn inspect(
     Ok(result)
 }
 
+/// Tell the refusal census which writer blocks this GPU read, so the census books the writer as the root
+/// and the reader as derived. Nothing is recorded unless the census runs.
+fn note_blocked(access: Access, request: Region, blocker: Option<At>) {
+    if let (Some(by), Access::Gpu { op, .. }) = (blocker, access) {
+        super::refusal_census::note_blocked_read(op.at, request.bytes.base, by);
+    }
+}
+
 fn read_piece(
     is_bytes: bool,
     clip: Region,
     evidence: Evidence<'_>,
     runs: &[Backing],
     cpu_read: bool,
-) -> Result<ReadPiece, &'static str> {
+    named_by_reader: bool,
+) -> Result<ReadPiece, Unread> {
     let version = match evidence {
         Evidence::Version(version) => version,
-        Evidence::Blocked(blocker) => return Err(blocker_reason(blocker)),
-        Evidence::Missing(why) => return Err(why),
+        Evidence::Blocked(blocker) if named_by_reader => {
+            return Err(Unread { why: refusal::UNRUN_WRITER_READ, blocker: Some(blocker_at(blocker)) });
+        }
+        Evidence::Blocked(blocker) => return Err(blocker_reason(blocker).into()),
+        Evidence::Missing(why) => return Err(why.into()),
     };
     let backing = runs
         .iter()
         .find_map(|run| run.clip(clip.bytes).ok())
         .ok_or("resource_missing_backing")?;
     if let Content::Unknown(why) = version.content {
-        return Err(why);
+        return Err(why.into());
     }
     if matches!(version.content, Content::Pending { .. }) {
-        return Err("resource_contents_pending");
+        return Err("resource_contents_pending".into());
     }
     if is_bytes && !matches!(version.content, Content::Plain | Content::Clear(ClearValue::Fill(_))) {
-        return Err("resource_bytes_unavailable");
+        return Err("resource_bytes_unavailable".into());
     }
     let (writer, cpu_destination) = match &version.producer {
         Producer::Gpu { write, .. } => {
@@ -812,14 +859,14 @@ pub(in crate::gpu::native_frame) fn fixture_destination_proof() {
             ..write.clone()
         });
         let unresolved = Blocker::Possible(write.clone());
-        assert!(read_piece(true, allow, Evidence::Version(&version), &[disjoint], true).is_ok());
+        assert!(read_piece(true, allow, Evidence::Version(&version), &[disjoint], true, false).is_ok());
         let overlap = access(resource, alias);
         assert_eq!(
-            read_piece(true, overlap, Evidence::Blocked(&narrowed), &[alias], true).err(),
+            read_piece(true, overlap, Evidence::Blocked(&narrowed), &[alias], true, false).err().map(|e| e.why),
             Some("unknown_writer")
         );
         assert_eq!(
-            read_piece(true, allow, Evidence::Blocked(&unresolved), &[disjoint], true).err(),
+            read_piece(true, allow, Evidence::Blocked(&unresolved), &[disjoint], true, false).err().map(|e| e.why),
             Some("unknown_writer")
         );
         assert_eq!(
@@ -829,9 +876,112 @@ pub(in crate::gpu::native_frame) fn fixture_destination_proof() {
                 Evidence::Missing("resource_missing_contents"),
                 &[disjoint],
                 true,
+                false,
             )
-            .err(),
+            .err()
+            .map(|e| e.why),
             Some("resource_missing_contents")
         );
+    }
+}
+
+#[cfg(test)]
+mod blocked_read_tests {
+    use super::super::super::{
+        compute::At,
+        issue::seam::RangeMark,
+        resource::{Batch, Descriptor, Storage, Timeline},
+    };
+    use super::*;
+    use crate::mem::{BackingRun, DirectBacking};
+
+    const MARK: RangeMark = RangeMark { touched: 1, image: 1, cp: 1, map: 5, copies: 1 };
+
+    fn at(queue: u32, seq: u64) -> At {
+        At { queue, submit: 1, packet: 0x1000 + seq, seq }
+    }
+
+    fn operation(at: At) -> Operation {
+        Operation { at, batch: Batch { timeline: Timeline::Queue(0), value: 1 }, recording: 1, ordinal: 0 }
+    }
+
+    fn backing(guest: u64) -> Backing {
+        Backing {
+            allocation: 3,
+            mark: MARK,
+            watch: 5,
+            storage: Storage::Direct(BackingRun {
+                guest,
+                backing: DirectBacking { physical: guest + 0x10_0000, len: 16, lifetime: 2, exposure: 1 },
+                writer_protected: true,
+            }),
+        }
+    }
+
+    fn host(base: u64) -> Region {
+        Region { resource: Resource::Host, bytes: GuestRange { base, len: 4 }, rect: None, z: None, samples: None }
+    }
+
+    fn skipped(writer: At, region: Region, run: Backing, why: &'static str) -> Blocker {
+        Blocker::Skipped { at: writer, region, backing: run.clip(region.bytes).ok(), why }
+    }
+
+    fn possible(writer: At) -> Blocker {
+        Blocker::Possible(UnresolvedDestination {
+            at: writer,
+            output: 1,
+            descriptor: None::<Descriptor>,
+            reach: Destination::Unbounded,
+            inputs: Arc::from([]),
+            why: "unknown_writer",
+        })
+    }
+
+    #[test]
+    fn a_blocked_gpu_read_is_the_readers_refusal_and_names_the_blocking_writer() {
+        let region = host(0x2000);
+        let run = backing(0x2000);
+        let writer = at(32, 7);
+        let skipped_writer = skipped(writer, region, run, "image_unresolved");
+        let unrun = |blocker: &Blocker, named| read_piece(true, region, Evidence::Blocked(blocker), &[run], false, named).err();
+        // A GPU read of bytes: the reader's name, the writer's command. The writer's own verdict is not the reader's.
+        assert_eq!(unrun(&skipped_writer, true), Some(Unread { why: "unrun_writer_read", blocker: Some(writer) }));
+        assert_eq!(unrun(&possible(writer), true), Some(Unread { why: "unrun_writer_read", blocker: Some(writer) }));
+        // Anything else keeps the writer's verdict and names nobody.
+        assert_eq!(unrun(&skipped_writer, false), Some(Unread { why: "image_unresolved", blocker: None }));
+        assert_eq!(unrun(&possible(writer), false), Some(Unread { why: "unknown_writer", blocker: None }));
+        // No blocker and no version: the read is still before any write.
+        let before = read_piece(true, region, Evidence::Missing("read_before_write"), &[run], false, true).err();
+        assert_eq!(before, Some(Unread { why: "read_before_write", blocker: None }));
+    }
+
+    #[test]
+    fn the_blocked_reader_is_noted_for_the_census_and_other_reads_are_not() {
+        let blocked = host(0x2000);
+        let (writer, reader) = (at(32, 7), at(32, 9));
+        let run = backing(0x2000);
+        let gpu = Access::Gpu { op: operation(reader), usage: Use::Read };
+        let cpu = Access::CpuRead { slot: None };
+        let blocker = skipped(writer, blocked, run, "image_unresolved");
+        let noted = || super::super::refusal_census::take_noted_blocked_read();
+        let _ = noted();
+
+        // The walk of a GPU read stops at the blocked clip: its own refusal, then the note names the writer.
+        let unread = read_piece(true, blocked, Evidence::Blocked(&blocker), &[run], false, true).err().expect("blocked");
+        assert_eq!(unread.why, "unrun_writer_read");
+        note_blocked(gpu, blocked, unread.blocker);
+        assert_eq!(noted(), Some(((32, 9, 0x1009), 0x2000, (32, 7, 0x1007))));
+        // The CPU read of the same bytes stops with the writer's own verdict, as before, and notes nobody.
+        let unread = read_piece(true, blocked, Evidence::Blocked(&blocker), &[run], true, false).err().expect("blocked");
+        assert_eq!(unread, Unread { why: "image_unresolved", blocker: None });
+        note_blocked(cpu, blocked, unread.blocker);
+        assert_eq!(noted(), None);
+        // A read no writer blocks and no version covers: read_before_write for both, and no note.
+        for access in [gpu, cpu] {
+            let before = read_piece(true, host(0x2100), Evidence::Missing("read_before_write"), &[run], false, true).err().expect("before");
+            assert_eq!(before.why, "read_before_write");
+            note_blocked(access, host(0x2100), before.blocker);
+            assert_eq!(noted(), None);
+        }
     }
 }

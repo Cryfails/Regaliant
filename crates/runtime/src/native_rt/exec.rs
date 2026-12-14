@@ -7422,7 +7422,8 @@ fn trace_watch_arm(ranges: &[(usize, u64, u64)]) {
         if TRACE_ARMED.load(Ordering::Relaxed) & (1 << i) != 0 {
             continue;
         }
-        if let Some(&(_, base, size)) = ranges.iter().find(|x| x.0 == r && x.2 >= 1 << 20 && off + 8 <= x.2) {
+        // (64 KiB or more: the traced program's small constant buffers of the same binding left.)
+        if let Some(&(_, base, size)) = ranges.iter().find(|x| x.0 == r && x.2 >= 1 << 16 && off + 8 <= x.2) {
             TRACE_ARMED.fetch_or(1 << i, Ordering::Relaxed);
             {
                 let mut w = TRACE_BUF_WATCH.lock();
@@ -14124,6 +14125,9 @@ struct XStats {
     take_over_gpu: u64,
     /// Takes logged copying into the traced program's watched buffers (`TRACE_BUF_WATCH`).
     take_watch_logged: u64,
+    /// `watch_marks_note`'s lines, and its last state per watched buffer.
+    watch_marks_logged: u64,
+    watch_marks_last: Vec<(u64, u64)>,
     /// `DS_NATIVE_TRIM_LOG=1`: pages a give-back unbound that its submission's take had listed
     /// before it (the stretch's reads after it read zeros: the old order), and pages a take listed
     /// after a give-back in its submission (copied in again: the fixed order).
@@ -16698,7 +16702,39 @@ impl Run {
         [st.take_gpu_pages, st.take_cpu_pages, ns(st.take_parts[0]), ns(st.take_parts[1]), ns(st.take_parts[2]), ns(st.take_parts[3]), st.take_looks, st.sync_drains, ns(st.t_sync), x.ring_copied_bytes, x.import_bytes, x.upload_bytes, x.ring_waits, x.wait_ns, st.take_zero_pages]
     }
 
+    /// `DS_NATIVE_EXEC_TRACE_WATCH`: the watched buffers' pages marked written, by the write
+    /// watch (pending a look) and by the looks (pending a take), logged before a take whenever
+    /// they changed, the first 300: when the marks a take later copies came.
+    fn watch_marks_note(&mut self) {
+        if !TRACE_BUF_ON.load(Ordering::Relaxed) || self.stats.watch_marks_logged >= 300 {
+            return;
+        }
+        let w = TRACE_BUF_WATCH.lock().clone();
+        for &(b, n) in &w {
+            let (b0, b1) = (b >> 12, (b + n + PAGE - 1) >> 12);
+            let mut v = Vec::new();
+            if !super::ww::peek(b0, b1, &mut v) {
+                continue;
+            }
+            let looked = (b0..b1).filter(|&p| wdirty_bit(p)).count() as u64;
+            let state = (v.len() as u64) << 32 | looked;
+            let last = self.stats.watch_marks_last.iter_mut().find(|x| x.0 == b);
+            let was = match last {
+                Some(x) => std::mem::replace(&mut x.1, state),
+                None => {
+                    self.stats.watch_marks_last.push((b, state));
+                    0
+                }
+            };
+            if was != state {
+                self.stats.watch_marks_logged += 1;
+                crate::info!("native exec: watched buffer {b:#x}: {} of its pages marked written by the write watch, {} by the looks, before take {} at flip {} (from {} and {})", v.len(), looked, self.stats.takes + 1, self.flips, was >> 32, was & 0xffff_ffff);
+            }
+        }
+    }
+
     fn take_op(&mut self, mut ranges: Vec<(u64, u64)>, at: u64) -> Result<(), String> {
+        self.watch_marks_note();
         if AB_SKIP_TAKES.load(Ordering::Relaxed) == 1 {
             TAKES_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return Ok(());
@@ -17002,7 +17038,12 @@ impl Run {
                 }
                 if c[0] > 0 && self.stats.take_watch_logged < 400 {
                     self.stats.take_watch_logged += 1;
-                    crate::info!("native exec: watched buffer {b:#x}: a take copies {} of its pages from guest memory at flip {} (+{:#x} to +{:#x}; never copied {}, marked written {}, the GPU's writes since the drain on {}, since the gather on {}, a DMA's on {})", c[0], self.flips, (lo << 12).saturating_sub(b), ((hi + 1) << 12).saturating_sub(b), c[1], c[2], c[3], c[4], c[5]);
+                    // (The mirror against guest memory over the pages to be copied, once the GPU is
+                    // past the work so far: whether the copy changes the GPU's bytes.)
+                    let (lo_a, hi_a) = (lo << 12, (hi + 1) << 12);
+                    let (cp, cu, cwds, cfirst) = self.k.sync().cmp_mirror_quiet(lo_a, hi_a - lo_a);
+                    crate::info!("native exec: watched buffer {b:#x}: before the copy, the mirror against guest memory there: {cu} of {cp} pages unlike ({cwds} dwords; {cfirst})");
+                    crate::info!("native exec: watched buffer {b:#x}: take {} copies {} of its pages from guest memory at flip {} (+{:#x} to +{:#x}; never copied {}, marked written {}, the GPU's writes since the drain on {}, since the gather on {}, a DMA's on {})", self.stats.takes, c[0], self.flips, (lo << 12).saturating_sub(b), ((hi + 1) << 12).saturating_sub(b), c[1], c[2], c[3], c[4], c[5]);
                 }
             }
         }

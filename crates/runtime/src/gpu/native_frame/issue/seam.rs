@@ -666,6 +666,18 @@ pub trait Recorder {
     /// A color attachment is allowed to name the contents of a byte range only
     /// through the exact use that opened this rendering instance.
     fn color_claim(&self) -> Option<vk::Image> { None }
+    fn has_color_claim(&self, image: vk::Image) -> bool { self.color_claim() == Some(image) }
+    fn publish_resource_writes(
+        &mut self,
+        _writes: &mut Vec<resource::RecordedWrite>,
+        _validation: Option<&dyn resource::LookupValidation>,
+        _ids: &mut Vec<resource::VersionId>,
+    ) -> Result<(), &'static str> {
+        Err("resource_write_publication_unavailable")
+    }
+    fn write_image_stamps(&mut self, _claim: resource::Claim, _home: u64, _layer: u64) -> Result<(), &'static str> {
+        Err("write_image_stamp_unproven")
+    }
     fn reserve_color(&mut self, _cb: vk::CommandBuffer, _surface: Surface, _range: GuestRange) {}
     fn reserved_color(&self, _surface: Surface) -> bool { false }
     fn reserve_cell(&mut self, _cb: vk::CommandBuffer, _surface: Surface, _index: u32, _range: GuestRange, _count: u32) {}
@@ -2186,6 +2198,57 @@ pub struct Io<'a> {
     pub arena: &'a dyn Arena,
     pub rec: &'a mut dyn Recorder,
     pub holes: &'a mut dyn HoleSink,
+}
+
+impl Io<'_> {
+    pub(crate) fn reserve_resource_output(
+        &mut self,
+        images: &dyn ImageStore,
+        cb: vk::CommandBuffer,
+        output: resource::WriteDeclaration,
+        bindings: &resource::BindingProof,
+    ) -> Result<resource::Claim, &'static str> {
+        let mut first = None;
+        let mut pieces = Vec::new();
+        images.with_aliases(&mut |aliases| aliases.resident(self.arena, output.reach, &mut |_, backing| {
+            if let Some(first) = first {
+                if pieces.is_empty() {
+                    pieces.try_reserve(2).map_err(|_| "write_output_memory")?;
+                    pieces.push(first);
+                }
+                pieces.try_reserve(1).map_err(|_| "write_output_memory")?;
+                pieces.push(backing);
+            } else {
+                first = Some(backing);
+            }
+            Ok(())
+        }))?;
+        let first = first.ok_or("resource_missing_backing")?;
+        let backing = if pieces.is_empty() { std::slice::from_ref(&first) } else { pieces.as_slice() };
+        let claims = self.rec.write_claims()?;
+        let claim = claims.declare(output, bindings)?;
+        if let Err(why) = claims.reserve(claim, cb, backing) {
+            if why != "write_reservation_conflict" {
+                claims.cancel(claim)?;
+            }
+            return Err(why);
+        }
+        Ok(claim)
+    }
+
+    pub(crate) fn ordered_indirect(
+        &mut self,
+        reader: resource::Operation,
+        range: GuestRange,
+        backing: &[resource::Backing],
+    ) -> Result<BufRef, &'static str> {
+        let buffer = self.arena.visibility()?.indirect(reader, range, backing)?;
+        self.rec.buffer_use(buffer, Use::Indirect);
+        if self.rec.write_claims()?.operation(reader.at, reader.ordinal)? != reader {
+            return Err("indirect_args_recording_changed");
+        }
+        Ok(buffer)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

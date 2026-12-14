@@ -3,7 +3,7 @@
 //!
 //! A reader that waits on a word the stream cannot meet needs to know whether a command the engine refused or skipped may have
 //! written it (and was recorded after the word's last native write), and whether a command that may have written anywhere was
-//! raised since the last flip. The unrun book answers both, but it lives under the world lock that every command of every queue
+//! is unresolved. The unrun book answers both, but it lives under the world lock that every command of every queue
 //! takes, and a report that waited for that lock read "busy" 176 times in 178 (hole U16). The engine therefore copies what each
 //! consumer call added to the book into this index, under a leaf lock of its own that no caller holds across another call.
 //!
@@ -16,17 +16,28 @@ use parking_lot::RwLock;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// Most notes kept (a disjoint segment each, about 64 bytes). Past it a new note is not kept and is counted (`WordBook::overflow`):
-/// a reader then sees a word without that note, a named gap the lead's boot row must show as 0.
+/// Most notes kept (a disjoint segment each, about 64 bytes). At the cap the
+/// note loses its indexed range and the owning queue remains protective.
 const SEG_CAP: usize = 1 << 20;
 
 #[derive(Default)]
 struct Inner {
     /// start -> (end, record sequence of the newest note over the bytes, queue slot that made it). Disjoint.
     seg: BTreeMap<u64, (u64, u64, u8)>,
-    /// Per queue: the record sequence of its newest command since the last flip that may have written anywhere (0: none).
+    /// Per queue: the record sequence of its newest unresolved unbounded command (0: none).
     unknown: [u64; MAX_QUEUES],
     overflow: u64,
+}
+
+/// One exact replacement. A host sequence is useful within the same
+/// queue. It supplies no ordering edge between different queues.
+#[derive(Clone, Copy)]
+pub(super) struct FreshWrite {
+    pub lo: u64,
+    pub hi: u64,
+    pub slot: usize,
+    pub recorded: u64,
+    pub map: u64,
 }
 
 /// One retained refusal's exact intersection with the CPU word.
@@ -54,9 +65,9 @@ pub struct WordBook {
     /// Whether any note is kept (set and cleared under the write lock): a native write has no note to cut while it is false, and a
     /// CPU hook finds nothing to read while this and `unknown_any` are both false (two relaxed loads, no lock).
     segs_any: AtomicBool,
-    /// Whether any queue has an unknown writer raised since the last flip.
+    /// Whether any queue has an unresolved unbounded writer.
     unknown_any: AtomicBool,
-    /// Grows with every change of the book (a note, a raise, a flip that forgot something, a cut that removed something, a forget):
+    /// Grows with every change of the book (a note, a raise, a cut that removed something, a forget):
     /// what a cached verdict over a range is keyed by.
     generation: AtomicU64,
 }
@@ -80,8 +91,8 @@ impl Inner {
 impl Inner {
     /// Removes the coverage of `[s, e)` by notes older than `rseq` (a native write recorded at `rseq` is newer than they are), keeping
     /// the parts outside it and every note at `rseq` or after. True: something was removed.
-    fn cut_older(&mut self, s: u64, e: u64, rseq: u64) -> bool {
-        let hit: Vec<(u64, (u64, u64, u8))> = self.seg.range(..e).rev().take_while(|(_, v)| v.0 > s).filter(|(_, v)| v.1 < rseq).map(|(&k, &v)| (k, v)).collect();
+    fn cut_older(&mut self, s: u64, e: u64, rseq: u64, slot: Option<usize>) -> bool {
+        let hit: Vec<(u64, (u64, u64, u8))> = self.seg.range(..e).rev().take_while(|(_, v)| v.0 > s).filter(|(_, v)| v.1 < rseq && slot.is_none_or(|slot| v.2 as usize == slot)).map(|(&k, &v)| (k, v)).collect();
         let any = !hit.is_empty();
         for (k, v) in hit {
             self.seg.remove(&k);
@@ -97,7 +108,8 @@ impl Inner {
 
     fn insert(&mut self, start: u64, end: u64, rseq: u64, slot: usize) {
         if self.seg.len() >= SEG_CAP {
-            self.overflow += 1;
+            self.overflow = self.overflow.saturating_add(1);
+            self.unknown[slot] = self.unknown[slot].max(rseq);
             return;
         }
         self.cut(start, end);
@@ -127,19 +139,40 @@ impl WordBook {
         }
     }
 
-    /// The same for the ranges of one consumer call, under one take of the lock: the call's whole addition to the unrun book.
-    pub fn note_all(&self, ranges: impl Iterator<Item = (u64, u64)>, rseq: u64, slot: usize) {
+    /// Apply the call's replacements, exact notes and unbounded protection
+    /// together. A CPU reader must never see the cuts without the new notes.
+    pub(super) fn publish(
+        &self,
+        fresh: &[FreshWrite],
+        ranges: impl Iterator<Item = (u64, u64)>,
+        rseq: u64,
+        slot: usize,
+        unknown: bool,
+    ) {
         let mut g = self.inner.write();
-        let mut any = false;
+        let mut any = unknown;
+        for write in fresh {
+            any |= g.cut_older(write.lo, write.hi, write.recorded, Some(write.slot));
+        }
         for (start, end) in ranges {
             if start < end {
                 g.insert(start, end, rseq, slot);
                 any = true;
             }
         }
+        if unknown {
+            g.unknown[slot] = g.unknown[slot].max(rseq);
+        }
         self.changed(&g, any);
     }
 
+    pub(super) fn replace_written(&self, fresh: &[FreshWrite]) {
+        if !fresh.is_empty() {
+            self.publish(fresh, std::iter::empty(), 0, 0, false);
+        }
+    }
+
+    #[cfg(test)]
     /// Native writes recorded at `rseq` (one consumer call's, batched like `note_all`): the notes over `ranges` that are older than
     /// `rseq` are cut, since the newest writer of those bytes is now a native one. A note made at or after `rseq` stays. Nothing
     /// while the book holds no note (one relaxed load, no lock).
@@ -150,14 +183,14 @@ impl WordBook {
         let mut g = self.inner.write();
         let mut any = false;
         for (s, e) in ranges {
-            if s < e && g.cut_older(s, e, rseq) {
+            if s < e && g.cut_older(s, e, rseq, None) {
                 any = true;
             }
         }
         self.changed(&g, any);
     }
 
-    /// Whether the book is empty: no note and no unknown writer raised since the last flip. Two relaxed loads.
+    /// Whether the book has neither notes nor unresolved unbounded writers.
     pub fn quiet(&self) -> bool {
         !self.segs_any.load(Ordering::Acquire) && !self.unknown_any.load(Ordering::Acquire)
     }
@@ -181,14 +214,8 @@ impl WordBook {
         }
     }
 
-    /// The graphics queue's flip: the unknown writers of the earlier frames are forgotten (the unrun book's own horizon, the
-    /// named gap `unrun_unknown_earlier_flip`); the notes over ranges stay, as the book's ranges do.
-    pub fn flip(&self) {
-        let mut g = self.inner.write();
-        let had = g.unknown.iter().any(|&u| u != 0);
-        g.unknown = [0; MAX_QUEUES];
-        self.changed(&g, had);
-    }
+    /// A flip leaves the book and its cache generation intact.
+    pub fn flip(&self) {}
 
     /// The game gave these (sorted, disjoint) ranges back: notes over them go.
     pub fn forget(&self, ranges: &[(u64, u64)]) {
@@ -306,7 +333,7 @@ mod tests {
     fn covers_answers_whether_any_byte_is_noted_and_is_true_past_an_overflow() {
         let b = WordBook::default();
         assert!(!b.covers(0x1000, 0x100), "an empty book covers nothing");
-        b.note_all([(0x1000, 0x1100), (0x3000, 0x3000), (0x5000, 0x5200)].into_iter(), 4, 1);
+        b.publish(&[], [(0x1000, 0x1100), (0x3000, 0x3000), (0x5000, 0x5200)].into_iter(), 4, 1, false);
         assert!(b.covers(0x10ff, 1), "the last byte");
         assert!(!b.covers(0x1100, 0x100), "the end is exclusive");
         assert!(b.covers(0xf00, 0x200), "a range that straddles the start");
@@ -319,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_writers_are_per_queue_and_a_flip_forgets_them_not_the_notes() {
+    fn unknown_writers_are_per_queue_and_range_cuts_keep_them() {
         let b = WordBook::default();
         b.note(0x100, 0x200, 3, 0);
         b.raise(2, 7);
@@ -329,10 +356,11 @@ mod tests {
         assert_eq!(k.unknown[2], 7);
         assert_eq!(k.unknown[4], 8);
         assert_eq!(k.unknown[0], 0);
-        b.flip();
+        b.cut_written([(0x100, 0x200)].into_iter(), 9);
         let k = b.look(0x100, 4);
-        assert_eq!(k.unknown, [0; MAX_QUEUES]);
-        assert_eq!(k.refused, Some((3, 0)), "ranges persist across a flip");
+        assert_eq!(k.unknown[2], 7);
+        assert_eq!(k.unknown[4], 8);
+        assert_eq!(k.refused, None);
     }
 
     #[test]
@@ -375,15 +403,14 @@ mod tests {
         assert_eq!(b.generation(), g1);
         b.cut_written([(0x100, 0x200)].into_iter(), 4);
         assert!(b.generation() > g1 && b.quiet());
-        // An unknown writer makes the book not quiet until the flip forgets it.
+        // The unknown writer remains, so a flip cannot change a cached verdict.
         b.raise(3, 7);
         assert!(!b.quiet() && !b.has_notes());
         let g2 = b.generation();
         b.flip();
-        assert!(b.quiet() && b.generation() > g2);
-        let g3 = b.generation();
         b.flip();
-        assert_eq!(b.generation(), g3, "a flip that forgot nothing changes nothing");
+        assert!(!b.quiet());
+        assert_eq!(b.generation(), g2);
     }
 
     #[test]

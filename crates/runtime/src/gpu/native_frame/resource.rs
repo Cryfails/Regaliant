@@ -69,6 +69,26 @@ pub(crate) struct LifetimeClear {
 }
 
 impl LifetimeClear {
+    pub(crate) fn from_ordered(
+        target: ImageId,
+        requested: &ImageLayout,
+        request: super::metaclear::TextureClearRequest,
+        decision: ViewDecision,
+        clear: &super::metaclear::LifetimeClear,
+    ) -> Result<Self, &'static str> {
+        let value = clear.value_for(request, decision)?;
+        if requested.plane != request.plane || requested.format != request.format
+            || requested.aspect != ash::vk::ImageAspectFlags::COLOR
+            || requested.metadata.as_ref() != [request.metadata_bytes]
+        {
+            return Err("resource_new_lifetime_clear_unproven");
+        }
+        Ok(Self {
+            value, target, plane: requested.plane, levels: requested.layout.mips.len(),
+            layers: requested.layers, metadata: clear.inputs().sources.to_vec(),
+        })
+    }
+
     pub(crate) fn prove(
         decision: ViewDecision, target: ImageId, requested: &ImageLayout, evidence: Option<LifetimeClearEvidence<'_>>,
         access: Access,
@@ -97,6 +117,13 @@ impl LifetimeClear {
     pub(crate) fn record(
         &self, rec: &mut dyn super::issue::seam::Recorder, destination: Region,
     ) -> Result<Store, &'static str> {
+        self.record_in(rec, destination, None)
+    }
+
+    pub(crate) fn record_in(
+        &self, rec: &mut dyn super::issue::seam::Recorder, destination: Region,
+        recording: Option<(ash::vk::CommandBuffer, u64)>,
+    ) -> Result<Store, &'static str> {
         let Resource::Image { id, span, .. } = destination.resource else {
             return Err("resource_new_lifetime_clear_destination_changed");
         };
@@ -107,11 +134,7 @@ impl LifetimeClear {
         {
             return Err("resource_new_lifetime_clear_destination_changed");
         }
-        super::metaclear::record_color_materialization(rec, destination, self.value)?;
-        if let Some(why) = rec.failed() {
-            return Err(why);
-        }
-        Ok(Store { region: destination, overwrite: Coverage::Whole, content: Content::Clear(self.value), origin: None })
+        super::metaclear::record_color_in(rec, destination, self.value, recording)
     }
 }
 

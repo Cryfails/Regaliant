@@ -562,6 +562,639 @@ pub(in crate::gpu::native_frame) trait TextureLifetime<D: ImageDiagnostics> {
 
 type InstalledTextureLifetime<D> = Box<dyn TextureLifetime<D> + Send + Sync>;
 
+use crate::gpu::native_frame::resource as history;
+use history::AliasInvalidation as _;
+use metaclear::{ClearBacking, ClearProducer, OrderedClearFill};
+
+struct ClearCapture {
+    fill: issue::seam::RecordedFill,
+    operation: history::Operation,
+    plane: Vec<ClearBacking>,
+    metadata: Vec<ClearBacking>,
+    writers: Vec<history::Operation>,
+    cuts: Vec<history::Invalidation>,
+}
+
+struct StagedTextureClear {
+    entry: Entry,
+    previous: Option<vk::Image>,
+    request: TextureClearRequest,
+    destination: history::Region,
+    proof: history::LifetimeClear,
+    cuts: Vec<history::Invalidation>,
+    writes: Vec<history::RecordedWrite>,
+}
+
+/// Run the transfer between the two image-store visits. The live store can
+/// take its mutex separately for each visit. The recorder and order service
+/// can also take that mutex.
+pub(crate) fn bind_ordered_texture_lifetime(
+    io: &mut Io<'_>, words: &[u32; 8], write: bool, uses: ImageUses,
+    at: compute::At, ordinal: u32, cpu: &dyn history::CpuWriteHistory,
+    mut visit: impl FnMut(&mut dyn FnMut(&mut NativeImages<NoDiag>) -> Result<(), &'static str>) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if words[6] & DCC_ENABLE == 0 || uses.compared {
+        return Ok(());
+    }
+    let mut pending = None;
+    visit(&mut |images| {
+        if images.refills.meta.is_empty() {
+            return Ok(());
+        }
+        let spec = images.spec_face(words, uses, write)?;
+        if is_unbound_base(spec.t.base) || storage_view_refusal(&spec, write).is_some()
+            || images.facts(spec.t.base).is_some_and(|held| reads_depth_plane(&held, &spec))
+            || images.active.surfaces.get(&spec.t.base).is_none_or(|entry| {
+                family_of(entry) == family_of_spec(&spec) && entry.layers == spec.layers
+            })
+        {
+            return Ok(());
+        }
+        let Ok(request) = texture_clear_request(&spec) else { return Ok(()) };
+        if let Some(fill) = images.lifetime_metadata_fill(request.metadata_bytes)? {
+            pending = Some((spec, request, fill));
+        }
+        Ok(())
+    })?;
+    let Some((spec, request, fill)) = pending else { return Ok(()) };
+    let op = io.rec.write_claims()?.operation(at, ordinal)?;
+    let access = history::Access::Gpu { op, usage: Use::TransferDst };
+    let mut capture = None;
+    visit(&mut |images| {
+        let spans = [request.plane, request.metadata_bytes].map(clear_region);
+        let plane = images.resource_backing(io.arena, spans[0])?;
+        let metadata = images.resource_backing(io.arena, spans[1])?;
+        capture = Some(images.capture_clear(request, fill, access, &plane, &metadata)?);
+        Ok(())
+    })?;
+    let capture = capture.ok_or("resource_clear_producer_missing")?;
+    let ordered = capture.prove(request, access, cpu, io.arena.queue_order()?)?;
+    let mut staged = None;
+    let mut clear = None;
+    let mut ordered = Some(ordered);
+    visit(&mut |images| {
+        if !images.clear_fill_matches(request, fill)? {
+            return Err("resource_clear_fill_changed");
+        }
+        let proof = ordered.take().ok_or("resource_clear_lifetime_mismatch")?
+            .finish(images.image_content_history())?;
+        staged = Some(images.stage_texture_clear(&spec, request, &proof, &capture.cuts)?);
+        clear = Some(proof);
+        Ok(())
+    })?;
+    let (Some(staged), Some(clear)) = (staged, clear) else { return Err("resource_clear_lifetime_missing") };
+    let mut provider = OrderedTextureLifetime { staged: Some(staged), clear: Some(clear), cpu, fill };
+    let result = provider.staged.as_mut().unwrap().record(io.rec, provider.clear.as_ref().unwrap());
+    let result = result.and_then(|()| visit(&mut |images| {
+        let clear = provider.clear(images, io, &spec, request, uses)?
+            .ok_or("resource_clear_lifetime_missing")?;
+        let decision = provider.decide(images, &spec, &clear)?;
+        clear.value_for(request, decision)?;
+        provider.initialize(images, io, &spec, clear)
+    }));
+    if let Some(staged) = provider.staged.take() {
+        let mut entry = Some(staged.entry);
+        visit(&mut |images| {
+            if let Some(entry) = entry.take() {
+                images.bury(entry);
+            }
+            Ok(())
+        })?;
+    }
+    result
+}
+
+fn clear_region(bytes: GuestRange) -> history::Region {
+    history::Region { resource: history::Resource::Host, bytes, rect: None, z: None, samples: None }
+}
+
+impl ClearCapture {
+    fn prove(
+        &self, request: TextureClearRequest, access: history::Access,
+        cpu: &dyn history::CpuWriteHistory, order: &dyn history::QueueOrder,
+    ) -> Result<OrderedClearFill, &'static str> {
+        OrderedClearFill::prove(request, Some(ClearProducer {
+            fill: self.fill, operation: self.operation, plane: &self.plane,
+            metadata: &self.metadata, plane_writers: &self.writers,
+        }), access, cpu, order)
+    }
+}
+
+impl NativeImages<NoDiag> {
+    fn stage_texture_clear(
+        &mut self, spec: &TextureSpec, request: TextureClearRequest,
+        clear: &LifetimeClear, cuts: &[history::Invalidation],
+    ) -> Result<StagedTextureClear, &'static str> {
+        let previous = self.color_replacement_owner(request.plane)?;
+        let layout = spec.layout.as_ref().map_err(|why| why.name())?;
+        // History's write declaration represents one mip. Shared mip tails
+        // need a transaction that can publish overlapping logical mips.
+        if spec.levels != 1 || layout.level_bytes(0) != Some((0, layout.slice_size)) {
+            return Err(metaclear::name::EXTENT_UNPROVEN);
+        }
+        let plan = Plan {
+            base: spec.t.base, format: spec.format, width: spec.t.width, height: spec.t.height,
+            levels: spec.levels, layers: spec.layers, sw_mode: spec.t.sw_mode,
+            cube: matches!(spec.dim, Dim::Cube | Dim::CubeArray),
+            volume: false, depth: 1, samples: spec.samples, made: Made::Texture,
+            layout: spec.layout.clone(), slice_extent: Some(layout.slice_size),
+            start_hole: None, stencil_hole: false,
+            depth_layout: None, stencil_plane: None, view: None, dcc_saved: false, dcc_clear: None,
+            skip_layers: 0, locations: false,
+        };
+        let (entry, destination) = self.make_empty_color_lifetime(plan, Purpose::Sampled, Arc::from([request.metadata_bytes]))?;
+        let result = self.plan_texture_clear(destination, request, clear, cuts);
+        match result {
+            Ok(proof) => Ok(StagedTextureClear {
+                entry, previous, request, destination, proof, cuts: cuts.to_vec(), writes: Vec::new(),
+            }),
+            Err(why) => {
+                self.bury(entry);
+                Err(why)
+            }
+        }
+    }
+
+    fn plan_texture_clear(
+        &self, destination: history::Region, request: TextureClearRequest,
+        clear: &LifetimeClear, cuts: &[history::Invalidation],
+    ) -> Result<history::LifetimeClear, &'static str> {
+        let history::Resource::Image { id, .. } = destination.resource else {
+            return Err("resource_clear_lifetime_mismatch");
+        };
+        let requested = self.image_content_history().layout(id, vk::ImageAspectFlags::COLOR)?;
+        let inputs = clear.inputs();
+        let runs: Vec<_> = inputs.plane.iter().map(|&(_, run)| run).collect();
+        if self.clear_plane_cuts(request.plane, &runs)? != cuts {
+            return Err("resource_version_changed");
+        }
+        for run in runs {
+            let mut decision = None;
+            self.contents.ledger.history.visit_backed(run, &mut |version| {
+                if decision.is_none() && matches!(version.region.resource, history::Resource::Image { .. }) {
+                    decision = Some(Self::plan_resource_view(
+                        self.image_content_history(), None, version, run, id, run.allocation,
+                        requested, None, None, None, inputs.reader,
+                    )?);
+                }
+                Ok(())
+            })?;
+            if let Some(decision) = decision {
+                return history::LifetimeClear::from_ordered(id, requested, request, decision, clear);
+            }
+        }
+        Err("resource_clear_plane_producer_unproven")
+    }
+
+    fn clear_fill_matches(&self, request: TextureClearRequest, fill: issue::seam::RecordedFill) -> Result<bool, &'static str> {
+        Ok(self.lifetime_metadata_fill(request.metadata_bytes)?.is_some_and(|current| {
+            current.at == fill.at && current.point.version == fill.point.version && current.point.slot == fill.point.slot
+                && current.point.batch == fill.point.batch && current.point.buffer == fill.point.buffer
+        }))
+    }
+
+    fn capture_clear(
+        &self, request: TextureClearRequest, fill: issue::seam::RecordedFill, access: history::Access,
+        plane: &[history::Backing], metadata: &[history::Backing],
+    ) -> Result<ClearCapture, &'static str> {
+        let versions = &self.contents.ledger.history;
+        let mut operation = None;
+        let metadata = Self::clear_snapshots(request.metadata_bytes, metadata, |run, accept| {
+            versions.visit_backed(run, &mut |version| {
+                let history::Producer::Gpu { write, .. } = &version.producer else { return Ok(()) };
+                let declaration = *write.declaration();
+                let store = write.store();
+                if Self::recorded_clear_fill(declaration, fill, store.region)
+                    .is_ok_and(|expected| expected.content == store.content && store.origin.is_none())
+                {
+                    if operation.replace(declaration.op).is_some_and(|prior| prior != declaration.op) {
+                        return Err("resource_clear_fill_changed");
+                    }
+                    accept(version.backing)?;
+                }
+                Ok(())
+            })
+        })?;
+        let operation = operation.ok_or("resource_clear_producer_missing")?;
+        let cuts = self.clear_plane_cuts(request.plane, plane)?;
+        let mut writers = Vec::new();
+        let plane_snapshots = Self::clear_snapshots(request.plane, plane, |run, accept| {
+            versions.visit_backed(run, &mut |version| {
+                let history::Producer::Gpu { write, .. } = &version.producer else {
+                    return Err("resource_clear_plane_producer_unproven");
+                };
+                if matches!(version.content, history::Content::Unknown(_) | history::Content::Pending { .. }) {
+                    return Err("resource_clear_plane_producer_unproven");
+                }
+                let writer = write.declaration().op;
+                if !writers.contains(&writer) {
+                    writers.push(writer);
+                }
+                accept(version.backing)
+            })
+        })?;
+        self.check_clear_plane(request.plane, plane, access)?;
+        Ok(ClearCapture { fill, operation, plane: plane_snapshots, metadata, writers, cuts })
+    }
+
+    fn check_clear_plane(
+        &self, plane: GuestRange, runs: &[history::Backing], access: history::Access,
+    ) -> Result<(), &'static str> {
+        self.image_content_history().inspect(clear_region(plane), runs, access, &mut |_, evidence| match evidence {
+            history::Evidence::Blocked(_) => Err("resource_clear_plane_producer_unproven"),
+            // This lookup checks blockers only. Every prior producer and
+            // its own CPU cursor was checked independently of the load.
+            _ => Ok(()),
+        })
+    }
+
+    fn clear_plane_cuts(
+        &self, bytes: GuestRange, runs: &[history::Backing],
+    ) -> Result<Vec<history::Invalidation>, &'static str> {
+        let backing = |_: &dyn Arena, _: history::Region| Err("resource_clear_backing_unproven");
+        let versions = |run, visit: &mut dyn FnMut(&history::ResourceVersion) -> Result<(), &'static str>| {
+            self.contents.ledger.history.visit_backed(run, visit)
+        };
+        let mut cuts = Vec::new();
+        Self::alias_plan(&backing, &versions).cuts(clear_region(bytes), runs, &mut cuts)?;
+        Ok(cuts)
+    }
+
+    /// Use producer snapshots for the destination footprint. A fresh watch
+    /// at bind time would hide intervening CPU writes.
+    fn clear_snapshots(
+        bytes: GuestRange, runs: &[history::Backing],
+        mut visit: impl FnMut(history::Backing, &mut dyn FnMut(history::Backing) -> Result<(), &'static str>) -> Result<(), &'static str>,
+    ) -> Result<Vec<ClearBacking>, &'static str> {
+        let mut snapshots = Vec::new();
+        let mut start = bytes.base;
+        let end = history::checked_end(bytes)?;
+        for &run in runs {
+            let current = super::alias::run_bytes(run);
+            let limit = history::checked_end(current)?;
+            if current.base != start || limit > end {
+                return Err("resource_clear_backing_unproven");
+            }
+            let mut pieces = Vec::new();
+            visit(run, &mut |prior| {
+                let prior_bytes = super::alias::run_bytes(prior);
+                let lo = prior_bytes.base.max(current.base);
+                let hi = history::checked_end(prior_bytes)?.min(limit);
+                if lo < hi {
+                    let bytes = GuestRange { base: lo, len: hi - lo };
+                    let clip = prior.clip(bytes)?;
+                    if super::alias::same_mapping(clip, run.clip(bytes)?) {
+                        pieces.push((lo, hi, clip));
+                    }
+                }
+                Ok(())
+            })?;
+            pieces.sort_unstable_by_key(|&(lo, hi, run)| (lo, std::cmp::Reverse(hi), run.watch));
+            for (lo, hi, prior) in pieces {
+                if lo > start {
+                    break;
+                }
+                if hi > start {
+                    let bytes = GuestRange { base: start, len: hi - start };
+                    snapshots.push(ClearBacking { bytes, at_fill: prior.clip(bytes)? });
+                    start = hi;
+                }
+            }
+            if start != limit {
+                return Err("resource_clear_backing_unproven");
+            }
+        }
+        if start != end {
+            return Err("resource_clear_backing_unproven");
+        }
+        Ok(snapshots)
+    }
+}
+
+impl StagedTextureClear {
+    fn record(&mut self, rec: &mut dyn Recorder, clear: &LifetimeClear) -> Result<(), &'static str> {
+        let history::Access::Gpu { op, usage: Use::TransferDst } = clear.inputs().reader else {
+            return Err("resource_clear_lifetime_mismatch");
+        };
+        let cb = rec.cmd();
+        let recorder = rec.write_claims()?;
+        if recorder.operation(op.at, op.ordinal)? != op {
+            return Err("write_recording_changed");
+        }
+        let declaration = history::WriteDeclaration {
+            op, output: 0, usage: Use::TransferDst, reach: self.destination,
+            load: history::Coverage::None, overwrite: history::Coverage::Whole,
+        };
+        let runs: Vec<_> = clear.inputs().plane.iter().map(|&(_, run)| run).collect();
+        let claim = recorder.declare(declaration, &history::BindingProof::Prepared(op))?;
+        if let Err(why) = recorder.reserve(claim, cb, &runs) {
+            let _ = recorder.cancel(claim);
+            return Err(why);
+        }
+        let store = match self.proof.record_in(rec, self.destination, Some((cb, op.recording))) {
+            Ok(store) => store,
+            Err(why) => {
+                let _ = rec.write_claims()?.cancel(claim);
+                return Err(why);
+            }
+        };
+        let stores: Vec<_> = clear.inputs().plane.iter().map(|&(bytes, _)| history::Store {
+            region: history::Region { bytes, ..store.region }, ..store
+        }).collect();
+        rec.write_claims()?.recorded(claim, cb, &stores, &mut self.writes)
+    }
+}
+
+struct OrderedTextureLifetime<'a> {
+    staged: Option<StagedTextureClear>,
+    clear: Option<LifetimeClear>,
+    cpu: &'a dyn history::CpuWriteHistory,
+    fill: issue::seam::RecordedFill,
+}
+
+impl TextureLifetime<NoDiag> for OrderedTextureLifetime<'_> {
+    fn clear(
+        &mut self, images: &NativeImages<NoDiag>, _: &Io<'_>, _: &TextureSpec,
+        request: TextureClearRequest, _: ImageUses,
+    ) -> Result<Option<LifetimeClear>, &'static str> {
+        if !images.clear_fill_matches(request, self.fill)? {
+            return Err("resource_clear_fill_changed");
+        }
+        Ok(self.clear.take())
+    }
+
+    fn decide(&mut self, _: &NativeImages<NoDiag>, spec: &TextureSpec, clear: &LifetimeClear) -> Result<ViewDecision, &'static str> {
+        let request = texture_clear_request(spec)?;
+        let staged = self.staged.as_ref().ok_or("resource_clear_lifetime_missing")?;
+        if staged.request != request || staged.proof.metadata != clear.inputs().sources {
+            return Err("resource_clear_lifetime_mismatch");
+        }
+        Ok(ViewDecision::NewLifetime)
+    }
+
+    fn initialize(
+        &mut self, images: &mut NativeImages<NoDiag>, _: &mut Io<'_>, _: &TextureSpec, clear: LifetimeClear,
+    ) -> Result<(), &'static str> {
+        self.commit(images, clear)
+    }
+}
+
+impl OrderedTextureLifetime<'_> {
+    fn commit(&mut self, images: &mut NativeImages<NoDiag>, clear: LifetimeClear) -> Result<(), &'static str> {
+        let staged = self.staged.as_mut().ok_or("resource_clear_lifetime_missing")?;
+        clear.revalidate(images.image_content_history(), self.cpu)?;
+        let runs: Vec<_> = clear.inputs().plane.iter().map(|&(_, run)| run).collect();
+        let plane = staged.request.plane;
+        if images.color_replacement_owner(plane)? != staged.previous
+            || images.clear_plane_cuts(plane, &runs)? != staged.cuts
+        {
+            return Err("resource_version_changed");
+        }
+        images.check_clear_plane(plane, &runs, clear.inputs().reader)?;
+        let verified = history::VerifiedWrites::check(&mut staged.writes, |_| Err("resource_clear_lookup_unexpected"))?;
+        images.resource_history().publish(verified, &staged.cuts, &mut Vec::new())?;
+        let StagedTextureClear { entry, request, .. } = self.staged.take().unwrap();
+        images.install_cleared_lifetime(entry, request);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ordered_lifetime_tests {
+    use super::*;
+    use ash::vk::Handle as _;
+    use crate::gpu::native_frame::submit::{Stop, pending::ReadRefusal};
+    use history::{Access, Backing, Batch, ClearValue, Content, Coverage, Operation, Region, Resource, Store};
+    use issue::seam::{FillPoint, FillStart, RangeMark, RecordedFill};
+
+    struct Order {
+        late: Option<Operation>,
+    }
+
+    impl history::QueueOrder for Order {
+        fn phase(&self, _: Batch) -> Result<history::Phase, Stop> { Ok(history::Phase::Recorded) }
+        fn dependency(&self, writer: Operation, reader: Access) -> Result<history::Dependency, Stop> {
+            if matches!(reader, Access::Gpu { op, .. } if writer.at.seq < op.at.seq) && self.late != Some(writer) {
+                Ok(history::Dependency::Ready)
+            } else {
+                Err(Stop("fixture_unordered_writer"))
+            }
+        }
+        fn advance(&self, _: Batch, _: Access) -> Result<history::Dependency, Stop> { panic!("unexpected queue advance") }
+        fn pending_word(&self, _: Access, _: GuestRange, _: ReadRefusal) -> Result<history::Dependency, Stop> {
+            panic!("unexpected GPU readback")
+        }
+    }
+
+    struct Cpu(Option<GuestRange>);
+
+    impl history::CpuWriteHistory for Cpu {
+        fn generation(&self) -> history::MappingGeneration { history::MappingGeneration(1) }
+        fn capture(&self, bytes: GuestRange) -> Result<history::WriteCursor, &'static str> {
+            Ok(history::WriteCursor { run: backing(bytes) })
+        }
+        fn record(&mut self, _: history::CpuChange) -> Result<(), &'static str> { unreachable!() }
+        fn since(&self, cursor: history::WriteCursor, visit: &mut dyn FnMut(history::CpuChange) -> Result<(), &'static str>)
+            -> Result<history::WriteCursor, &'static str>
+        {
+            if self.0.is_some_and(|bytes| cursor.run.clip(bytes).is_ok()) {
+                visit(history::CpuChange::PossiblyWritten(cursor.run))?;
+            }
+            Ok(cursor)
+        }
+    }
+
+    struct Recording {
+        op: Operation,
+        claim: Option<history::WriteDeclaration>,
+        backing: Vec<Backing>,
+        calls: Vec<(vk::Image, [u32; 4])>,
+    }
+
+    impl Recorder for Recording {
+        fn write_claims(&mut self) -> Result<&mut dyn history::WriteClaims, &'static str> { Ok(self) }
+        fn cmd(&mut self) -> vk::CommandBuffer { vk::CommandBuffer::from_raw(1) }
+        fn recording(&self) -> u64 { self.op.recording }
+        fn image_use(&mut self, _: vk::Image, _: vk::ImageAspectFlags, usage: Use) { assert_eq!(usage, Use::TransferDst); }
+        fn clear_color_image(&mut self, _: vk::CommandBuffer, image: vk::Image, range: vk::ImageSubresourceRange, value: vk::ClearColorValue) {
+            assert_eq!((range.base_mip_level, range.level_count, range.base_array_layer, range.layer_count), (0, 1, 0, 1));
+            self.calls.push((image, unsafe { value.uint32 }));
+        }
+        fn buffer_use(&mut self, _: BufRef, _: Use) { panic!("unexpected old-pixel import") }
+        fn cp_write(&mut self, _: BufRef, _: &[u32]) -> Result<(), &'static str> { panic!("unexpected upload") }
+        fn cp_copy(&mut self, _: BufRef, _: BufRef) -> Result<(), &'static str> { panic!("unexpected copy") }
+        fn cp_fill(&mut self, _: BufRef, _: u32) -> Result<(), &'static str> { panic!("unexpected fill") }
+        fn read_back(&mut self, _: BufRef, _: &mut [u8]) -> Result<(), &'static str> { panic!("unexpected readback") }
+    }
+
+    impl history::WriteClaims for Recording {
+        fn operation(&self, at: At, ordinal: u32) -> Result<Operation, &'static str> {
+            assert_eq!((at, ordinal), (self.op.at, self.op.ordinal));
+            Ok(self.op)
+        }
+        fn declare(&mut self, declaration: history::WriteDeclaration, _: &history::BindingProof) -> Result<history::Claim, &'static str> {
+            declaration.validate()?;
+            assert!(self.claim.replace(declaration).is_none());
+            let store = Store { region: declaration.reach, overwrite: Coverage::Whole, content: Content::Native, origin: None };
+            Ok(history::RecordedWrite::fixture(declaration, backing(store.region.bytes), store).claim())
+        }
+        fn reserve(&mut self, _: history::Claim, _: vk::CommandBuffer, pieces: &[Backing]) -> Result<(), &'static str> {
+            self.backing.extend_from_slice(pieces);
+            Ok(())
+        }
+        fn carry(&mut self, _: history::Claim, _: Operation, _: &history::BindingProof) -> Result<history::Claim, &'static str> { unreachable!() }
+        fn recorded(&mut self, _: history::Claim, _: vk::CommandBuffer, stores: &[Store], out: &mut Vec<history::RecordedWrite>)
+            -> Result<(), &'static str>
+        {
+            assert_eq!(self.calls.len(), 1);
+            let declaration = self.claim.take().unwrap();
+            assert_eq!(stores.len(), self.backing.len());
+            out.extend(stores.iter().zip(&self.backing).map(|(&store, &backing)|
+                history::RecordedWrite::fixture(declaration, backing, store)));
+            Ok(())
+        }
+        fn cancel(&mut self, _: history::Claim) -> Result<(), &'static str> { self.claim.take(); Ok(()) }
+        fn no_draw(&mut self, _: At, _: history::NoDraw) -> Result<(), &'static str> { unreachable!() }
+    }
+
+    fn backing(bytes: GuestRange) -> Backing {
+        Backing {
+            allocation: 1, storage: history::Storage::Owned { bytes, offset: bytes.base, lifetime: 1 },
+            mark: RangeMark { touched: 0, image: 0, cp: 0, map: 1, copies: 0 }, watch: 0,
+        }
+    }
+
+    fn register(images: &mut NativeImages, base: u64, spec: &TextureSpec, handle: u64, metadata: &[GuestRange]) -> (Entry, Region) {
+        let layout = spec.layout.as_ref().unwrap().clone();
+        let mut entry = super::super::tests::refill::entry(base, layout.clone(), spec.format, Made::Texture, 1, 1);
+        entry.image = vk::Image::from_raw(handle);
+        let bytes = GuestRange { base, len: layout.slice_size };
+        let surface = Surface {
+            base, image: entry.image, view: vk::ImageView::from_raw(handle), format: entry.format,
+            extent: vk::Extent3D { width: entry.width, height: entry.height, depth: 1 },
+            aspect: vk::ImageAspectFlags::COLOR, image_aspect: vk::ImageAspectFlags::COLOR,
+        };
+        let id = images.resource_history().register(entry.image, None, Arc::new(history::ImageLayout {
+            format: surface.format, aspect: surface.aspect, extent: surface.extent, layers: 1, samples: 1,
+            stride: layout.slice_size, layout: Arc::new(layout), plane: bytes, metadata: metadata.into(),
+        })).unwrap();
+        images.bind_resource_view(id, surface).unwrap();
+        let span = Span { base, lo: 0, hi: 0, first: 0, count: 1 };
+        (entry, Region { resource: Resource::Image { id, surface, span }, ..clear_region(bytes) })
+    }
+
+    fn seed(images: &mut NativeImages, op: Operation, usage: Use, region: Region, content: Content) {
+        let declaration = history::WriteDeclaration { op, output: 0, usage, reach: region, load: Coverage::None, overwrite: Coverage::Whole };
+        let store = Store { region, overwrite: Coverage::Whole, content, origin: None };
+        let mut writes = vec![history::RecordedWrite::fixture(declaration, backing(region.bytes), store)];
+        let verified = history::VerifiedWrites::check(&mut writes, |_| unreachable!()).unwrap();
+        images.resource_history().publish(verified, &[], &mut Vec::new()).unwrap();
+    }
+
+    #[test]
+    fn w6_recorded_layout_clear_transaction() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../temp/perf-runs/saves/4-2-v6-0e11cdec/cmd-3.nftrace");
+        let trace = std::fs::read(&path).expect("4-2 frame three trace");
+        assert_eq!(&trace[..8], crate::gpu::native_frame::trace::MAGIC);
+        let word = |offset| u32::from_le_bytes(trace[offset..offset + 4].try_into().unwrap());
+        let vsharp = crate::gpu::desc::Vsharp::decode(&std::array::from_fn::<_, 4, _>(|i| word(0x627b0 + 4 * i)));
+        assert_eq!(word(0x59a00), 0xc0031502);
+        assert_eq!(word(0x62848), 0xc0031502);
+        assert_eq!(word(0x6284c), vsharp.num_records);
+        assert_eq!(word(0x62f38), 0xc0029f00);
+        assert_eq!(word(0x634e8), 0xc0026300);
+        assert_eq!(word(0x635f8), 0xc0012d00);
+        let saved = GuestRange { base: vsharp.base, len: u64::from(vsharp.stride) * u64::from(vsharp.num_records) };
+        let table = crate::gpu::desc::buffer_address(word(0x63500), word(0x63504));
+        let save = Arc::new(file_host::Save::open(path.parent().unwrap()).unwrap());
+        let host = file_host::FileHost::new(save, 3).unwrap();
+        let mut saved_descriptor = [0; 32];
+        host.read_saved_exact(table + 14 * 4, &mut saved_descriptor).unwrap();
+        let saved_words = std::array::from_fn(|i| u32::from_le_bytes(saved_descriptor[4*i..4*i+4].try_into().unwrap()));
+        let op = |seq, packet, ordinal| Operation {
+            at: At { queue: crate::gpu::GFX, submit: 1, seq, packet },
+            batch: Batch { timeline: history::Timeline::Queue(0), value: 1 },
+            recording: 1, ordinal,
+        };
+        let left_writer = op(1, 0x59a00, 0);
+        let right_writer = op(1, 0x59a00, 1);
+        let fill_writer = op(2, 0x62848, 0);
+        let clear_op = op(3, 0x635f8, 0);
+        let access = Access::Gpu { op: clear_op, usage: Use::TransferDst };
+        for (base, metadata, w, h, typed) in [
+            (0x10cf700000_u64, GuestRange { base: 0x10ea7e6000, len: 0x9000 }, 1280_u32, 720_u32, true),
+            (0x10e0fc0000_u64, saved, 1920_u32, 1080_u32, false),
+        ] {
+            let mb = metadata.base >> 8;
+            let width = w - 1;
+            let words = if typed { [
+                (base >> 8) as u32, (71 << 20) | ((width & 3) << 30), (width >> 2) | ((h - 1) << 14),
+                4 | (5 << 3) | (6 << 6) | (7 << 9) | (27 << 20) | (9 << 28), 0, 0,
+                DCC_ENABLE | DCC_PIPE_ALIGNED | DCC_ALPHA_ON_MSB | (((mb as u32) & 0xff) << 24), (mb >> 8) as u32,
+            ] } else { saved_words };
+            let spec = texture_spec(&words).unwrap();
+            let request = texture_clear_request(&spec).unwrap();
+            assert_eq!(request.metadata_bytes, metadata);
+            let narrow = texture_spec(&[words[0], (words[1] & !(0x1ff << 20)) | (56 << 20), words[2], words[3], 0, 0, 0, 0]).unwrap();
+            let mut images = NativeImages::new();
+            let (old, left) = register(&mut images, base, &narrow, 1, &[]);
+            let (_, right) = register(&mut images, base + left.bytes.len, &narrow, 2, &[]);
+            let right_overlap = GuestRange { base: right.bytes.base, len: request.plane.len - left.bytes.len };
+            assert!(right_overlap.len <= right.bytes.len);
+            images.surf_insert(base, old);
+            seed(&mut images, left_writer, Use::Color, left, Content::Native);
+            seed(&mut images, right_writer, Use::Color, right, Content::Native);
+            let buffer = BufRef { buffer: vk::Buffer::from_raw(3), offset: 0, len: metadata.len };
+            let fill = RecordedFill { at: fill_writer.at, range: metadata, word: 0,
+                point: FillPoint { start: FillStart { before: 1, memory: 1, map: 1, events: 1 },
+                    slot: 0, batch: fill_writer.batch.value, version: 1, buffer } };
+            let metadata_region = Region { resource: if typed { Resource::Metadata(buffer) } else { Resource::Buffer(buffer) },
+                ..clear_region(metadata) };
+            let plane_runs = [backing(left.bytes), backing(right_overlap)];
+            let meta_runs = [backing(metadata)];
+            assert!(images.capture_clear(request, fill, access, &plane_runs, &meta_runs).is_err());
+            seed(&mut images, fill_writer, Use::Write, metadata_region, Content::Clear(ClearValue::Fill(fill.word)));
+            let captured = images.capture_clear(request, fill, access, &plane_runs, &meta_runs).unwrap();
+            assert_eq!(captured.writers, [left_writer, right_writer]);
+            assert_eq!(captured.prove(request, access, &Cpu(None), &Order { late: Some(right_writer) }).err(), Some("fixture_unordered_writer"));
+            assert_eq!(captured.prove(request, access, &Cpu(Some(metadata)), &Order { late: None }).err(), Some("resource_metadata_backing_changed"));
+            let clear = captured.prove(request, access, &Cpu(None), &Order { late: None }).unwrap()
+                .finish(images.image_content_history()).unwrap();
+            let (entry, destination) = register(&mut images, base, &spec, 4, &[metadata]);
+            let proof = images.plan_texture_clear(destination, request, &clear, &captured.cuts).unwrap();
+            let mut staged = StagedTextureClear {
+                entry, previous: Some(vk::Image::from_raw(1)), request, destination, proof, cuts: captured.cuts, writes: Vec::new(),
+            };
+            let mut rec = Recording { op: clear_op, claim: None, backing: Vec::new(), calls: Vec::new() };
+            staged.record(&mut rec, &clear).unwrap();
+            assert_eq!(rec.calls, [(vk::Image::from_raw(4), [0; 4])]);
+            assert_eq!(images.active.surfaces[&base].image, vk::Image::from_raw(1));
+            let mut provider = OrderedTextureLifetime { staged: Some(staged), clear: None, cpu: &Cpu(None), fill };
+            assert_eq!(provider.decide(&images, &spec, &clear), Ok(ViewDecision::NewLifetime));
+            provider.commit(&mut images, clear).unwrap();
+            assert_eq!(images.active.surfaces[&base].image, vk::Image::from_raw(4));
+            assert!(images.meta_cleared(base));
+            let reader = Access::Gpu { op: op(4, 0x635fc, 0), usage: Use::Read };
+            images.image_content_history().inspect_image(destination, &plane_runs, reader, None, &mut |_, version| {
+                assert!(matches!(version.content, Content::Clear(ClearValue::Color { words: [0, 0, 0, 0], .. })));
+                assert_eq!(version.origin, None);
+                Ok(())
+            }).unwrap();
+            for old in [left, right] {
+                assert!(images.image_content_history().inspect_image(old, &[backing(old.bytes)], reader, None, &mut |_, _| Ok(())).is_err());
+            }
+            if right_overlap.len < right.bytes.len {
+                let tail = GuestRange { base: right.bytes.base + right_overlap.len, len: right.bytes.len - right_overlap.len };
+                images.image_content_history().inspect(Region { bytes: tail, ..right }, &[backing(tail)], reader, &mut |_, evidence| {
+                    assert!(matches!(evidence, history::Evidence::Version(version) if version.content == Content::Native));
+                    Ok(())
+                }).unwrap();
+            }
+        }
+    }
+}
+
 fn dcc_tail(layout: &NativeLayout) -> (u32, u32) {
     let levels = layout.mips.len() as u32;
     (levels, layout.mips.iter().position(|m| m.tail.is_some()).map_or(levels, |i| i as u32))

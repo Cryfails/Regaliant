@@ -2374,6 +2374,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         output.reach.bytes.base == start && end.checked_sub(start) == Some(output.reach.bytes.len)
     }
 
+    /// Use an actual attachment declaration for a compatible target whose
+    /// coverage was established before asking for a refill.
+    pub(crate) fn refill_color_declaration(
+        &mut self, io: &mut Io<'_>, output: &WriteDeclaration,
+    ) -> Result<(), &'static str> {
+        use crate::gpu::native_frame::resource::ResourceHistory as _;
+        let NativeResource::Image { id, surface, span } = output.reach.resource else {
+            return Err(name::SURFACE_ALIAS);
+        };
+        if self.contents.ledger.history.identity(surface)? != id {
+            return Err("resource_image_identity_changed");
+        }
+        self.refill_for_draw_target_with_overwrite(
+            &mut Evaluation::off(), io, span.base, span.lo, (span.first, span.count), None, Some(output),
+        )
+    }
+
     /// Whether the cells of the view `levels`, `layers` of the image at `base` are owed (a pure test of what `refill_plan` would
     /// serve: a marked cell of the view, whatever route or refusal serving it meets). Cost: one lookup.
     pub(super) fn refill_view_owed(&self, base: u64, levels: (u32, u32), layers: (u32, u32)) -> bool {

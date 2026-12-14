@@ -1383,6 +1383,98 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(surface)
     }
 
+    fn color_replacement_owner(&self, plane: GuestRange) -> Result<Option<vk::Image>, &'static str> {
+        let Some(entry) = self.active.surfaces.get(&plane.base) else { return Ok(None) };
+        let end = super::resource::checked_end(plane)?;
+        // Retiring the same-base entry would also retire any surviving
+        // planes or tails. That case needs to park the owner instead.
+        if entry.range.is_none() || entry.backing_ranges().any(|(base, len)| {
+            base < plane.base || base.checked_add(len).is_none_or(|last| last > end)
+        }) {
+            return Err("resource_replacement_retained_tail");
+        }
+        Ok(Some(entry.image))
+    }
+
+    /// Allocation only. There is no initial upload or diagnostic pattern in
+    /// a lifetime whose first producer is already identified.
+    fn make_empty_color_lifetime(
+        &mut self, plan: Plan, purpose: Purpose, metadata: Arc<[GuestRange]>,
+    ) -> Result<(Entry, super::resource::Region), &'static str> {
+        use super::resource::{ImageLayout, Region, Resource, checked_end};
+        let aspect = vk::ImageAspectFlags::COLOR;
+        let layout = plan.layout.as_ref().map_err(|why| why.name())?.clone();
+        let stride = layout.slice_size;
+        let plane = GuestRange {
+            base: plan.base,
+            len: stride.checked_mul(u64::from(plan.layers)).ok_or(metaclear::name::EXTENT_UNPROVEN)?,
+        };
+        checked_end(plane)?;
+        if plan.samples != 1 || plan.volume || plan.levels != 1 || layout.level_bytes(0) != Some((0, stride)) {
+            return Err(metaclear::name::EXTENT_UNPROVEN);
+        }
+        let request = createinfo::Request::of(&plan);
+        let spec = self.create_spec(&request)?;
+        if crate::gpu::offer::current().is_some_and(|offer| !request.extent_fits(offer, spec.cube_ok)) {
+            return Err(name::IMAGE_OVER_LIMIT);
+        }
+        let usage = if purpose == Purpose::Color { vk::ImageUsageFlags::COLOR_ATTACHMENT }
+            else { vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED };
+        if !spec.usage.contains(usage) {
+            return Err(name::IMAGE_FORMAT_USAGE);
+        }
+        let unorm = self.srgb_views.unorm_family.contains(&plan.base);
+        let byte_pair = srgbpair::byte_sample_format(plan.format, false, plan.layers, plan.levels);
+        let srgb_pair = if byte_pair.is_some() || unorm || self.srgb_views.srgb_family.contains(&plan.base) {
+            self.srgb_pair_for(plan.format, spec.usage, spec.cube_ok, false,
+                (plan.width, plan.height, plan.layers, plan.levels), unorm)
+        } else {
+            None
+        };
+        let (image, memory) = self.make_image(&spec, srgb_pair, &self.sharing_for_new_image())?;
+        let mut entry = Entry {
+            image, memory, format: plan.format, width: plan.width, height: plan.height,
+            levels: plan.levels, layers: plan.layers, sw_mode: plan.sw_mode, depth: 1,
+            volume: false, aspect, made: plan.made, views: HashMap::new(),
+            last: None, bound_writer: None, pending: Vec::new(), carried: Vec::new(),
+            deferred: Vec::new(), filled: (1, 0), metadata: false, dcc: false,
+            touched: self.contents.frame_no, native_made: false, created_holes: true,
+            alias_holes: AliasHoles::default(), prior_shape_wrote: false, stale: false,
+            incomplete: false, saved_gpu: false, range: Some((plane.base, plane.len)),
+            slice: Some(stride), slice_extent: plan.slice_extent, stencil: None,
+            layout: plan.layout, stencil_hole: false, stencil_fill: None,
+            stencil_absorbed: false, stencil_served: None, stencil_tiled: false, stencil_sw_mode: 0,
+            depth_layout: None, depth_contents: None, samples: 1, msaa_storage: false, msaa_attach: false,
+            feedback: Feedback::No, locations: false, cube_ok: spec.cube_ok,
+            device_value: Vec::new(), sparse: None, srgb_pair, dense: None,
+        };
+        let result = (|| {
+            let key = ViewKey {
+                ty: if entry.layers == 1 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY }.as_raw(),
+                format: entry.format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4],
+                levels: (0, 1), layers: (0, entry.layers), min_lod: 0, slices: (0, 0), purpose,
+            };
+            let view = Self::view_in(&mut entry, plane.base, key)?;
+            let surface = Surface { base: plane.base, image, view, format: plan.format, extent: spec.extent, aspect, image_aspect: aspect };
+            let layout = Arc::new(ImageLayout {
+                format: plan.format, aspect, extent: spec.extent, layers: entry.layers,
+                samples: entry.samples, stride, layout: Arc::new(layout), plane, metadata,
+            });
+            Self::check_resource_layout(&layout)?;
+            let id = self.resource_history().register(image, None, layout)?;
+            self.bind_resource_view(id, surface)?;
+            let span = Span { base: plane.base, lo: 0, hi: 0, first: 0, count: entry.layers };
+            Ok(Region { resource: Resource::Image { id, surface, span }, bytes: plane, rect: None, z: None, samples: None })
+        })();
+        match result {
+            Ok(region) => Ok((entry, region)),
+            Err(why) => {
+                self.bury(entry);
+                Err(why)
+            }
+        }
+    }
+
     /// The process device, for a store method that makes or hands out a device object: the store remembers that it owns some from now on
     /// (`owned_device`). Cost: one atomic load after the first call; nothing per draw or dispatch.
     #[inline]

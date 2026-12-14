@@ -3777,6 +3777,10 @@ pub trait ShaderStore: ComputeStore {
     /// The second form of a pixel program a draw needs (`forms`): the same program with its colour outputs typed by the draw's
     /// targets, or as the dual-source form. It is translated and created on first use, in the background, and kept for the
     /// session only. A store with no service refuses by the name the draw had before forms existed.
+    fn wait_for_form(&self, _pending: super::super::forms::PendingForm) -> Result<bool, &'static str> {
+        Err(super::super::forms::refusal::UNPREPARED)
+    }
+
     fn second_form(&self, req: &super::super::forms::FormRequest<'_>) -> super::super::forms::Form {
         super::super::forms::Form::Refused(if req.key.dual { super::super::drawstate::refusal::BLEND_DUAL_SOURCE } else { super::super::draw::refusal::MRT_CLASS_MISMATCH })
     }
@@ -3834,22 +3838,31 @@ pub struct Ctx<'a> {
     /// (`rdna::translate::ring::PUSH_GATE`); none where there is no ring (every `take` is 0).
     pub gates: super::super::ring::Gates,
     pub(crate) indirect_draw: Option<Result<super::super::reader::IndirectDraw, &'static str>>,
+    pub(crate) graphics: Option<super::super::reader::GraphicsSelections>,
+    pub(crate) retried_forms: Option<&'a [super::super::forms::PendingForm]>,
+    pub(crate) pending_form: std::cell::Cell<Option<super::super::forms::PendingForm>>,
 }
 
 impl<'a> Ctx<'a> {
+    pub(crate) fn defer_form(&self, pending: super::super::forms::PendingForm) {
+        if self.retried_forms.is_some_and(|retried| !retried.contains(&pending)) {
+            self.pending_form.set(Some(pending));
+        }
+    }
+
     /// The replay's context: the walk keeps the unrun book.
     pub fn replay(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore, unrun: &'a mut Unrun) -> Ctx<'a> {
-        Ctx { io, images, shaders, unrun: UnrunBook::replay(unrun), ring: 0, notes: None, gates: super::super::ring::Gates::none(), indirect_draw: None }
+        Ctx { io, images, shaders, unrun: UnrunBook::replay(unrun), ring: 0, notes: None, gates: super::super::ring::Gates::none(), indirect_draw: None, graphics: None, retried_forms: None, pending_form: std::cell::Cell::new(None) }
     }
 
     /// A live call's context: the call's own delta over the shared book (`UnrunBook::live_call`).
     pub fn live_call(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore, unrun: UnrunBook<'a>) -> Ctx<'a> {
-        Ctx { io, images, shaders, unrun, ring: 0, notes: None, gates: super::super::ring::Gates::none(), indirect_draw: None }
+        Ctx { io, images, shaders, unrun, ring: 0, notes: None, gates: super::super::ring::Gates::none(), indirect_draw: None, graphics: None, retried_forms: None, pending_form: std::cell::Cell::new(None) }
     }
 
     /// A live engine's context: it runs every command, so there is no unrun book.
     pub fn live(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore) -> Ctx<'a> {
-        Ctx { io, images, shaders, unrun: UnrunBook::live(), ring: 0, notes: None, gates: super::super::ring::Gates::none(), indirect_draw: None }
+        Ctx { io, images, shaders, unrun: UnrunBook::live(), ring: 0, notes: None, gates: super::super::ring::Gates::none(), indirect_draw: None, graphics: None, retried_forms: None, pending_form: std::cell::Cell::new(None) }
     }
 }
 

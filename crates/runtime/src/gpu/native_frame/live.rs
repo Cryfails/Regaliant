@@ -7138,18 +7138,25 @@ unsafe impl Send for LiveDraws {}
 
 impl CommandHook for LiveDraws {
     fn command(&mut self, c: &CommandCtx<'_>) {
-        self.run_command(c, None);
+        self.run_command(c, None, None);
+    }
+
+    fn tracks_graphics_registrations(&self) -> bool { true }
+
+    fn draw_issue(&mut self, input: super::reader::DrawInput<'_>) {
+        self.run_command(input.context, None, input.selections());
     }
 
     fn indirect_draw(&mut self, input: super::reader::IndirectDrawInput<'_>) {
-        let context = input.context();
-        self.run_command(context, Some(input.decode()));
+        let draw = input.draw();
+        self.run_command(draw.context, Some(input.decode()), draw.selections());
     }
 }
 
 impl LiveDraws {
     fn run_command(
         &mut self, c: &CommandCtx<'_>, indirect: Option<Result<super::reader::IndirectDraw, &'static str>>,
+        graphics: Option<super::reader::GraphicsSelections>,
     ) {
         use crate::hle::libs::agc_cmd::op;
         if matches!(c.opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) {
@@ -7180,11 +7187,14 @@ impl LiveDraws {
         DISPLAY_READ.set(Some(None));
         let mut fallback = name::LIVE_DRAW_NOT_RUN;
         let mut skipped = true;
-        if let Some(SendDraw(draw)) = lane.as_mut() {
+        let mut retried_forms = Vec::new();
+        while let Some(SendDraw(draw)) = lane.as_mut() {
             let qa = QueueArena::new(&sh.arena, &self.spine, self.slot);
             let mut cx = Ctx::live_call(Io { arena: &qa, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
             sh.arm(&mut cx);
-            cx.indirect_draw = indirect;
+            cx.indirect_draw = indirect.clone();
+            cx.graphics = graphics;
+            cx.retried_forms = Some(&retried_forms);
             // What the lane does with the draw: runs it (the gfx queue's), or skips it by a name.
             let refused = if !draw.runs() {
                 Some(name::LIVE_DRAW_NOT_RUN)
@@ -7200,6 +7210,20 @@ impl LiveDraws {
                 Some(n) => (draw.skip(&at, c, &mut cx, n), n),
                 None => (draw.run(&at, c, &mut cx), "draw_refused"),
             };
+            let pending = cx.pending_form.get();
+            drop(cx);
+            if verdict == Verdict::Skip(super::forms::refusal::PENDING) && let Some(key) = pending {
+                // Keep this occurrence at the head of its reader while the
+                // exact prepared form resolves. Release both locks for the worker.
+                drop(lane);
+                drop(rec);
+                let _ = sh.shaders.wait_for_form(key);
+                retried_forms.push(key);
+                rec = self.rec.lock();
+                rec.begin_call();
+                lane = self.draw.lock();
+                continue;
+            }
             if let Err(why) = rec.protect_unrecorded(at, |region| note_unrecorded_sibling(&mut delta, region)) {
                 holes.hole(Hole::new(why, at.packet));
                 verdict = Verdict::Skip(why);
@@ -7225,6 +7249,7 @@ impl LiveDraws {
                 // Accepted is not recorded: only a draw that made a Vulkan draw call is counted as recorded.
                 (if recorded_call { &DRAWS_RECORDED } else { &DRAWS_NO_DRAW_CALL }).fetch_add(1, Ordering::Relaxed);
             }
+            break;
         }
         // The census count (`lr::count`): a draw with no lane to run it is a refused draw too (`skipped` starts true).
         count::note_draw(!skipped);
@@ -7638,12 +7663,6 @@ impl Hooks {
         // c), d)
         if let Some(stop) = self.check_cpu_book(start, len, pending_cp, &writers) {
             return stop;
-        }
-        if waited && let Some(providers) = self.arena.resource_providers.get() {
-            if let Err(why) = providers.cpu_read(&self.arena, GuestRange { base: start, len }, t + stall) {
-                return Wait::ResourceRefused(why);
-            }
-            return Wait::Done;
         }
         if waited { Wait::Done } else { Wait::NoWriter }
     }

@@ -160,15 +160,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if OBSERVE { decide("refill_arm_view_not_owed", false); }
             return rdna::decide!(P, evaluation, "wifcomp.overwrite.request.arm_current", None);
         }
-        let shape = self.refill_overwrite_shape::<OBSERVE>(base, lo, decide).filter(|&(_, depth)| {
-            let Some(depth) = depth else { return tsharp[3] >> 28 != 10 };
-            let e = &self.active.surfaces[&base];
-            let uses = ImageUses { store: true, ..ImageUses::default() };
-            texture_spec_view(tsharp, self.texture_decode.lax_unread, uses, true)
-                .is_ok_and(|s| s.dim == Dim::D3 && s.slices == (0, 0)
-                    && (s.t.width, s.t.height, s.format, s.t.sw_mode) == (e.width, e.height, e.format, e.sw_mode)
-                    && (s.depth >> lo).max(1) == depth)
-        });
+        let shape = self.refill_overwrite_shape::<OBSERVE>(base, lo, decide)
+            .filter(|&(_, depth)| depth.is_none());
         let Some((extent, _)) = shape else {
             return rdna::decide!(P, evaluation, "wifcomp.overwrite.request.arm_no_extent", None);
         };
@@ -189,13 +182,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         &mut self, tsharp: &[u32; 8], rects: &dyn Fn() -> Vec<(u32, CoverRect)>,
         decide: &mut impl FnMut(&'static str, bool), evaluation: &mut rdna::seal::Evaluation<'_, P>,
     ) {
-        let Some((base, lo, layers, extent)) = self.arm_request::<OBSERVE, P>(tsharp, decide, evaluation) else { return };
-        if let Some(depth) = self.active.surfaces.get(&base).and_then(|entry| volume_depth(entry, lo)) {
-            if covers_volume(extent, depth, rects()) {
-                self.refills.refill.armed.push((base, lo, 0));
+        self.refills.refill.armed_volume = None;
+        if tsharp[3] >> 28 == 10 {
+            self.refills.refill.armed.clear();
+            let uses = ImageUses { store: true, ..ImageUses::default() };
+            if let Ok(spec) = texture_spec_view(tsharp, self.texture_decode.lax_unread, uses, true)
+                && spec.dim == Dim::D3 && spec.base_level == 0 && spec.slices == (0, 0)
+                && spec.view_levels == 1
+                && covers_volume((spec.t.width, spec.t.height), spec.depth, rects())
+            {
+                self.refills.refill.armed_volume = Some(*tsharp);
             }
             return;
         }
+        let Some((base, lo, layers, extent)) = self.arm_request::<OBSERVE, P>(tsharp, decide, evaluation) else { return };
         let (first, count) = (layers.0, layers.1.max(1));
         let cells = covered_layers_with::<OBSERVE>(extent, &rects(), decide).into_iter().filter_map(|y| {
             let in_view = y >= first && y - first < count;
@@ -205,6 +205,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             in_view.then_some((base, lo, y))
         }).collect();
         self.refills.refill.armed = cells;
+    }
+
+    pub(super) fn volume_overwrite_armed(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> bool {
+        write && uses.store && !(uses.sample || uses.gather || uses.fetch || uses.other)
+            && self.refills.refill.armed_volume.as_ref() == Some(tsharp)
     }
 
     /// Once the dispatch is recorded, clear the marks for the cells it overwrites whole.

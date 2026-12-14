@@ -706,6 +706,10 @@ impl ShaderStore for Arc<SavedStore> {
         (**self).what_if_compute_spec(id, header, rsrc1, resources)
     }
 
+    fn wait_for_form(&self, pending: super::forms::PendingForm) -> Result<bool, &'static str> {
+        (**self).wait_for_form(pending)
+    }
+
     fn second_form(&self, req: &super::forms::FormRequest<'_>) -> super::forms::Form {
         (**self).second_form(req)
     }
@@ -840,6 +844,10 @@ impl ShaderStore for SavedStore {
         let facts = self.compute.facts_for_dispatch(id, header, rsrc1, resources)
             .map_err(|name| self.named_miss(id, name))?;
         Ok(&facts.spec)
+    }
+
+    fn wait_for_form(&self, pending: super::forms::PendingForm) -> Result<bool, &'static str> {
+        self.forms.retry(pending, true)
     }
 
     fn second_form(&self, req: &super::forms::FormRequest<'_>) -> super::forms::Form {

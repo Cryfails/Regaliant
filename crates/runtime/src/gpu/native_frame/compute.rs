@@ -3464,6 +3464,36 @@ pub(super) enum Bound {
     Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]> },
 }
 
+#[derive(Clone, Copy)]
+enum ExactBufferWrite {
+    Fill(super::fillproof::Filled),
+    Copy { destination: GuestRange, source: super::resource::VersionId },
+}
+
+impl ExactBufferWrite {
+    fn range(self) -> GuestRange {
+        match self {
+            Self::Fill(fill) => fill.range,
+            Self::Copy { destination, .. } => destination,
+        }
+    }
+
+    fn content(self) -> super::resource::Content {
+        use super::resource::{ClearValue, Content};
+        match self {
+            Self::Fill(fill) => Content::Clear(ClearValue::Fill(fill.word)),
+            Self::Copy { .. } => Content::Plain,
+        }
+    }
+
+    fn origin(self) -> Option<super::resource::VersionId> {
+        match self {
+            Self::Fill(_) => None,
+            Self::Copy { source, .. } => Some(source),
+        }
+    }
+}
+
 /// Record every independently bound output in one history transaction.
 struct DispatchWrites {
     claims: Vec<(super::resource::Claim, Vec<super::resource::Store>, Vec<super::resource::Backing>)>,
@@ -3472,7 +3502,7 @@ struct DispatchWrites {
 impl DispatchWrites {
     fn prepare(
         cx: &mut Ctx<'_>, at: At, cb: vk::CommandBuffer, bound: &[Bound],
-        exact: Option<(GuestRange, Option<super::resource::VersionId>)>, volume: Option<(usize, overwrite::VolumeCell)>,
+        exact: Option<ExactBufferWrite>, volume: Option<(usize, overwrite::VolumeCell)>,
         analysed: &Analysed, launch: &overwrite::Launch<'_>,
         proof: super::resource::BindingProof,
     ) -> Result<Self, &'static str> {
@@ -3481,24 +3511,25 @@ impl DispatchWrites {
         let op = cx.io.rec.write_claims()?.operation(at, 0)?;
         let mut outputs = Vec::new();
         for binding in bound {
-            let Bound::Buffer { placed, written: true, .. } = binding else { continue };
+            let Bound::Buffer { placed, res, written: true, .. } = binding else { continue };
             let Some(buffer) = placed.buf else {
                 if placed.range.len == 0 { continue; }
                 return Err("resource_missing_backing");
             };
-            let complete = exact.filter(|&(range, _)| super::ranges::command_buffer_clip(placed.range, buffer, range).is_some());
-            let bytes = complete.map_or(placed.range, |(bytes, _)| bytes);
+            let complete = exact.filter(|write| super::ranges::command_buffer_clip(placed.range, buffer, write.range()).is_some());
+            let bytes = complete.map_or(placed.range, ExactBufferWrite::range);
             let device = super::ranges::command_buffer_clip(placed.range, buffer, bytes).ok_or("resource_missing_backing")?;
             let reach = Region { resource: Resource::Buffer(device), bytes, rect: None, z: None, samples: None };
             let pieces = super::resolve::resident_runs(cx.io.arena, &*cx.images, reach)?;
             let overwrite = if complete.is_some() { Coverage::Whole } else { Coverage::None };
             let load = if complete.is_some() { Coverage::None } else { Coverage::Whole };
-            let declaration = WriteDeclaration { op, output: outputs.len() as u32, usage: Use::Write, reach, load, overwrite };
+            let declaration = WriteDeclaration { op, output: *res as u32, usage: Use::Write, reach, load, overwrite };
             let stores = pieces.iter().map(|&piece| {
                 let subrange = super::resolve::backing_bytes(piece);
                 let buffer = super::ranges::command_buffer_clip(bytes, device, subrange).ok_or("resource_physical_overflow")?;
                 Ok(Store { region: Region { resource: Resource::Buffer(buffer), bytes: subrange, ..reach },
-                    overwrite, content: Content::Plain, origin: complete.and_then(|(_, origin)| origin) })
+                    overwrite, content: complete.map_or(Content::Plain, ExactBufferWrite::content),
+                    origin: complete.and_then(ExactBufferWrite::origin) })
             }).collect::<Result<Vec<_>, &'static str>>()?;
             outputs.push((declaration, stores, pieces));
         }
@@ -3539,16 +3570,16 @@ impl DispatchWrites {
                             slice == layer && base_level.checked_add(level) == Some(mip)
                                 && x == 0 && y == 0 && w >= size.texel_w && h >= size.texel_h
                         });
-                        regions.push((reach, full));
+                        regions.push((res, reach, full));
                     }
                 }
                 Ok(())
             })?;
-            for (reach, full) in regions {
+            for (res, reach, full) in regions {
                 let pieces = super::resolve::resident_runs(cx.io.arena, &*cx.images, reach)?;
                 let overwrite = if full { Coverage::Whole } else { Coverage::None };
                 let load = if full { Coverage::None } else { Coverage::Whole };
-                let declaration = WriteDeclaration { op, output: outputs.len() as u32, usage: Use::Write, reach, load, overwrite };
+                let declaration = WriteDeclaration { op, output: res as u32, usage: Use::Write, reach, load, overwrite };
                 let stores = pieces.iter().map(|&backing| Store {
                     region: Region { bytes: super::resolve::backing_bytes(backing), ..reach },
                     overwrite, content: Content::Native, origin: None,
@@ -3589,6 +3620,7 @@ impl DispatchWrites {
     fn finish(
         self, cx: &mut Ctx<'_>, cb: vk::CommandBuffer, recorded: Result<(), &'static str>,
         validation: Option<&dyn super::resource::LookupValidation>,
+        temporal: Option<temporal::TaaProgram>,
     ) -> Result<(), &'static str> {
         let mut pieces = Vec::new();
         let recorder = cx.io.rec.write_claims()?;
@@ -3610,8 +3642,17 @@ impl DispatchWrites {
         if self.claims.is_empty() {
             return Ok(());
         }
+        let output = temporal.and_then(|program| program.recorded_output(&pieces));
         let mut ids = Vec::new();
-        cx.io.rec.publish_resource_writes(&mut pieces, validation, &mut ids)
+        cx.io.rec.publish_resource_writes(&mut pieces, validation, &mut ids)?;
+        if let (Some(program), Some((writer, positions))) = (temporal, output) {
+            let versions: Vec<_> = positions.into_iter().filter_map(|position| ids.get(position)).collect();
+            if !versions.is_empty() {
+                crate::info!("native temporal candidate: cmd={} store={:#x} versions={:?} camera=unproved",
+                    cmd_name(writer.at.cmd()), program.store_key, versions);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -7730,7 +7771,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             if levels.contains(&(level - t.base_level)) && !super::images::is_null_stand_in(t.base) {
                                 overwrite::arm_with(&mut *cx.images, res, analysed.stores.get(i), &wk, level - t.base_level, &ovw, i, Some(&mut *trace));
                             }
-                            surfaces.push(take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &wk, true, false, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?);
+                            surfaces.push(take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &wk, true, false, None, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?);
                         }
                         bound.push(Bound::Mips { res: i, binding: image_binding, surfaces, levels, words: w });
                     } else {
@@ -7767,7 +7808,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         if let Some(pair) = pair_trace.as_deref_mut() {
                             pair.resource(i, "image_surface");
                         }
-                        let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, res.written, res.read, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?;
+                        let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, res.written, res.read, volume_cell.filter(|(index, _)| *index == i).map(|(_, cell)| cell), uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?;
                         if pin_image_inputs && res.read && !surface.is_null() && !super::images::is_null_stand_in(t.base) {
                             let (lo, hi) = if res.written {
                                 let level = super::images::view_base_level(&t);
@@ -8893,11 +8934,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             });
             let op = cx.io.rec.write_claims().and_then(|claims| claims.operation(*at, 0)).map_err(Why::new)?;
             let only_output = outputs.next().filter(|&res| !plan.resources[res].read && outputs.next().is_none());
-            let mut exact = scalar_fill.map(|fill| (fill.range, None));
+            let mut exact = scalar_fill.map(ExactBufferWrite::Fill);
             if exact.is_none() && direct && whole_groups && only_output.is_some() {
                 if let Ok(shape) = &analysed.fill {
                     exact = super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups)
-                        .ok().map(|fill| (fill.range, None));
+                        .ok().map(ExactBufferWrite::Fill);
                 }
                 if exact.is_none() && let Ok(shape) = &analysed.copy {
                     let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(),
@@ -8914,7 +8955,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         if let Some(buffer) = source
                             && let Ok(origin) = super::resolve::pin_copy_source(cx, op, copy.src, buffer)
                         {
-                            exact = Some((copy.dst, Some(origin)));
+                            exact = Some(ExactBufferWrite::Copy { destination: copy.dst, source: origin });
                         }
                     }
                 }
@@ -8942,7 +8983,17 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             }
         }
         if let Some(writes) = dispatch_writes {
-            writes.finish(cx, cb, recorded, None).map_err(Why::new)?;
+            let temporal = if super::output_settings::observe_temporal() && !run_all && !WHAT_IF && !ALL_WHY {
+                let lookup = match (specs.as_ref(), by_header.as_ref()) {
+                    (Some((specs, addresses)), _) => ComputeLookup::Specs(specs, *addresses),
+                    (None, Some(header)) => ComputeLookup::Header(header),
+                    _ => ComputeLookup::Id,
+                };
+                lookup.temporal_program(cx.shaders, id, &prog, plan).ok()
+            } else {
+                None
+            };
+            writes.finish(cx, cb, recorded, None, temporal).map_err(Why::new)?;
         } else {
             recorded.map_err(Why::new)?;
         }
@@ -10397,7 +10448,7 @@ impl CsGpu for VkGpu {
 /// image reads nothing).
 #[allow(clippy::too_many_arguments)]
 fn take_image(
-    images: &mut dyn super::issue::seam::ImageStore, io: &mut super::issue::seam::Io<'_>, unrun: &super::issue::seam::UnrunBook<'_>, index: usize, w: &[u32; 8], written: bool, read: bool, uses: super::issue::seam::ImageUses, run_all: bool, grown: &mut u64,
+    images: &mut dyn super::issue::seam::ImageStore, io: &mut super::issue::seam::Io<'_>, unrun: &super::issue::seam::UnrunBook<'_>, index: usize, w: &[u32; 8], written: bool, read: bool, replace_volume: Option<overwrite::VolumeCell>, uses: super::issue::seam::ImageUses, run_all: bool, grown: &mut u64,
     bound: &[Bound], unrun_read: &mut Option<(&'static str, u64, Option<u32>, Option<super::issue::seam::Span>)>, taints: &mut Vec<(&'static str, u64, Vec<u64>)>, watch: impl Watch,
 ) -> Result<Surface, Why> {
     let t = Tsharp::decode(w);
@@ -10436,7 +10487,7 @@ fn take_image(
     let (lo, hi) = if written { (view_levels.0, view_levels.0) } else { uses.reach.levels(view_levels.0, view_levels.1, t.min_lod) };
     let (first_layer, layer_count) = super::images::texture_layers(w);
     let view = super::issue::seam::Span { base: t.base, lo, hi, first: first_layer, count: layer_count };
-    if bytes.is_some_and(|r| unrun.covers_memory(r)) {
+    if !replace_volume.is_some_and(|proof| proof.matches(surface)) && bytes.is_some_and(|r| unrun.covers_memory(r)) {
         unrun_read.get_or_insert((hole::READ_BEFORE_WRITE, t.base, None, Some(view)));
         if run_all {
             taints.push((hole::READ_BEFORE_WRITE, t.base, roots(t.base, bytes)));

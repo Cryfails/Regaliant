@@ -17,7 +17,7 @@ use crate::gpu::native_frame::storeproof::{self, StoreShape};
 use rdna::analysis::{ResKind, Resource};
 
 /// The launch the store proof is asked about.
-pub(super) struct Launch<'a> {
+pub(in crate::gpu::native_frame) struct Launch<'a> {
     /// The dispatch's user data (`COMPUTE_USER_DATA_n`, the first `USER_SGPR` dwords).
     pub user: &'a [u32],
     pub groups: [u32; 3],
@@ -31,23 +31,23 @@ pub(super) fn whole_groups(start: [u32; 3], indirect: bool, whole_threads: bool)
     start == [0; 3] && !indirect && whole_threads
 }
 
-/// A Vulkan 3D mip is one cell. Pass its XY extent to the overwrite
-/// interface only after the shader and launch prove every slice.
+/// A Vulkan 3D mip is one cell. Send one rectangle per proved Z slice
+/// so refill can check coverage against the image selected by the bind.
 #[derive(Clone, Copy)]
-pub(super) struct VolumeCell {
+pub(in crate::gpu::native_frame) struct VolumeCell {
     extent: vk::Extent3D,
     base: u64,
 }
 
 impl VolumeCell {
-    pub(super) fn prove(
+    pub(in crate::gpu::native_frame) fn prove(
         proof: &storeproof::BoundedVolume, res: &Resource, resource: usize,
         words: &[u32; 8], l: &Launch<'_>, block: &[u32],
     ) -> Option<Self> {
         let t = Tsharp::decode(words);
         if proof.resource != resource || !write_only_image(res) || !l.whole_groups
             || t.ty != 10 || t.base_level != 0 || t.last_level != 0 || t.base_array != 0
-            || words[6] & super::super::images::DCC_ENABLE != 0 || super::super::images::is_unbound_base(t.base)
+            || super::super::images::is_unbound_base(t.base)
             || super::super::images::texture_spec(words).ok()?.format != vk::Format::R32_UINT
             || !proof.covers(block, l.groups, l.local, [t.width, t.height, t.depth])
         {
@@ -70,8 +70,9 @@ impl VolumeCell {
         images.refill_overwritten(self.base, 0, &|| self.rectangles());
     }
 
-    fn rectangles(self) -> Vec<(u32, CoverRect)> {
-        vec![(0, (0, 0, self.extent.width, self.extent.height))]
+    pub(in crate::gpu::native_frame) fn rectangles(self) -> Vec<(u32, CoverRect)> {
+        let rect = (0, 0, self.extent.width, self.extent.height);
+        (0..self.extent.depth).map(|z| (z, rect)).collect()
     }
 }
 

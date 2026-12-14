@@ -314,14 +314,23 @@ impl GraphicsSelection {
 
 /// A single draw occurrence and its register state, borrowed until issue returns.
 /// A deferred consumer must retain the state and any stage data it will use.
+pub(crate) type GraphicsSelections = [Option<GraphicsSelection>; regdisp::GRAPHICS_PROGRAM_LO.len()];
+
 #[derive(Clone, Copy)]
 pub struct DrawInput<'a> {
     pub context: &'a CommandCtx<'a>,
     pub occurrence: PacketOccurrence,
-    graphics: Option<&'a [Option<GraphicsSelection>; regdisp::GRAPHICS_PROGRAM_LO.len()]>,
+    graphics: Option<&'a GraphicsSelections>,
 }
 
 impl DrawInput<'_> {
+    pub(crate) fn selections(self) -> Option<GraphicsSelections> {
+        self.graphics.map(|_| std::array::from_fn(|index| {
+            let selection = self.graphics?[index]?;
+            (graphics_program_words(self.context.regs, index) == Some(selection.words)).then_some(selection)
+        }))
+    }
+
     pub fn stage(self, stage: GraphicsStage) -> Option<GraphicsSelection> {
         let index = stage as usize;
         let selection = self.graphics?[index]?;
@@ -344,7 +353,7 @@ pub enum IndirectStartInstance {
 
 /// An indirect draw request decoded from the reached packet. The recorder
 /// must resolve the actual argument and index contents through resource history.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct IndirectDraw {
     pub occurrence: PacketOccurrence,
     pub base: DrawArgumentBase,
@@ -395,7 +404,7 @@ impl IndirectDraw {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct IndexBinding {
     pub base: u64,
     /// Size of the bound index buffer in elements.

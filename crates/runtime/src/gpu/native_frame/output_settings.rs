@@ -29,6 +29,11 @@ const UPSCALERS: [(u32, Kind, &str, &str); 3] =
 const OUTPUT_STARTED: u8 = 1 << 7;
 static NATIVE_UPSCALERS: AtomicU8 = AtomicU8::new(0);
 static NATIVE_CHOICE: AtomicU8 = AtomicU8::new(Kind::Off as u8);
+static OBSERVE_TEMPORAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn observe_temporal() -> bool {
+    OBSERVE_TEMPORAL.load(Relaxed)
+}
 
 fn native_upscalers() -> u8 {
     NATIVE_UPSCALERS.load(Acquire) & !OUTPUT_STARTED
@@ -80,6 +85,7 @@ impl NativeOutput for Output {
         NATIVE_UPSCALERS.compare_exchange(0, OUTPUT_STARTED | self.probed.mask, Release, Relaxed)
             .map_err(|_| "native_output_already_started")?;
         self.temporal = Some(NativeTemporal::new(self.probed.mask));
+        OBSERVE_TEMPORAL.store(std::env::var_os("DS_NATIVE_OBSERVE_TEMPORAL").is_some_and(|value| value == "1"), Relaxed);
         let requested = Backend::Native.requested_upscaler_kind();
         if requested != Kind::Off {
             crate::info!("native output: {} requested ({})",
@@ -90,6 +96,7 @@ impl NativeOutput for Output {
 
     fn shutdown(&mut self) -> Result<(), &'static str> {
         if self.temporal.take().is_some() {
+            OBSERVE_TEMPORAL.store(false, Relaxed);
             NATIVE_UPSCALERS.store(0, Release);
         }
         Ok(())

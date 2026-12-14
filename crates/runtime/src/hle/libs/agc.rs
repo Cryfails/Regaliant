@@ -179,6 +179,7 @@ struct ShaderRegistration {
     size: usize,
     instance_slot: Option<u8>,
     capture_stamp: bool,
+    graphics: Option<Result<crate::gpu::native_pass::direct::capture::CapturedStageRegistration, &'static str>>,
     number: u64,
 }
 
@@ -261,7 +262,7 @@ pub(crate) fn register_saved_shader(h: u64, code: u64) -> Result<u64, &'static s
                 let code_bytes = u64::from(rd32(h + SHADER_SIZE));
                 let size = (code + code_bytes).saturating_sub(addr);
                 let number = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-                SHADERS.lock().programs.insert(addr, ShaderRegistration { size: size as usize, instance_slot: instance_offset_slot_of(h, stage), capture_stamp: false, number });
+                SHADERS.lock().programs.insert(addr, ShaderRegistration { size: size as usize, instance_slot: instance_offset_slot_of(h, stage), capture_stamp: false, graphics: None, number });
                 SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 return Ok(addr);
             }
@@ -311,6 +312,16 @@ pub fn shader_registrations() -> u64 {
 /// The registration number of the shader object whose program is at `addr`.
 pub fn shader_registration(addr: u64) -> Option<u64> {
     SHADERS.lock().programs.get(&addr).map(|entry| entry.number)
+}
+
+/// Return the immutable object published for the selection reaching the draw.
+pub(crate) fn graphics_registration(
+    program: u64, number: u64,
+) -> Result<crate::gpu::native_pass::direct::capture::CapturedStageRegistration, &'static str> {
+    let registry = SHADERS.lock();
+    let entry = registry.programs.get(&program).filter(|entry| entry.number == number)
+        .ok_or("pgm_registration_moved")?;
+    entry.graphics.clone().ok_or("stage_registration_unproven")?
 }
 
 /// The registration retains its stamp eligibility across a capture pause.
@@ -648,7 +659,9 @@ sysv! {
                     }
                     let store_stamp = registered.filter(|_| addr == code)
                         .and_then(|registered| store_client::check_stamp(h, addr, stage, registered));
-                    let stamped = capture || stamp_store;
+                    let graphics = (!old_core && matches!(stage, 1 | 2 | 6))
+                        .then(|| a7_capture::StageRegistrationCapture::at_registration(addr, stage, h));
+                    let stamped = capture || stamp_store || graphics.is_some();
                     let next_registration = || REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
                     // Only stamped registrations need the number assigned in publication order.
                     let prior_number = (!stamped).then(next_registration);
@@ -658,7 +671,8 @@ sysv! {
                         store_client::publish_registration(addr, r, store_stamp);
                     }
                     let previous = shaders.programs.insert(addr, ShaderRegistration {
-                        size: size as usize, instance_slot: instance_offset_slot_of(h, stage), capture_stamp: a7.is_some(), number: r,
+                        size: size as usize, instance_slot: instance_offset_slot_of(h, stage), capture_stamp: a7.is_some(),
+                        graphics: graphics.map(|capture| capture.and_then(|stage| stage.publish(r))), number: r,
                     });
                     if capture_session.is_some() && (capture || previous.as_ref().is_some_and(|entry| entry.capture_stamp)) {
                         use std::collections::btree_map::Entry;

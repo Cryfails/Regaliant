@@ -4966,6 +4966,42 @@ impl<C: Census> NativeStages<C> {
         self.stages(regs, mem, addr, ps_addr, Some(slot), ()).map(|(vs, _)| vs)
     }
 
+    fn capture_graphics_stage(
+        &mut self, mem: &StageMem<'_>, program: u64, selection: Option<super::reader::GraphicsSelection>, pixel: bool,
+    ) -> Result<GraphicsRegistration, &'static str> {
+        use crate::hle::libs::agc;
+        let lookup = self.registry.lookup(program);
+        let selection = selection.filter(|selection| selection.program == program);
+        let (object, record) = match lookup {
+            Lookup::Registered { number, .. } => {
+                let reached = selection.ok_or("shader_registration_unseen")?;
+                reached.require_registration(super::reader::ShaderRegistration { address: program, number })?;
+                let captured = agc::graphics_registration(program, number)?.stage;
+                let kind = captured.kind;
+                let header = captured.object;
+                if captured.program != program || !(if pixel { kind == 1 } else { matches!(kind, 2 | 6) }) {
+                    return Err(refusal::SHADER_HEADER_PROGRAM_DIFFERS);
+                }
+                let mut read = |address, out: &mut [u8]| mem.arena.read(GuestRange { base: address, len: out.len() as u64 }, out).ok();
+                let instance = instance_of_header(header, kind, &|address| {
+                    let mut data = [0; 4];
+                    mem.arena.read(GuestRange { base: address, len: 4 }, &mut data).ok()?;
+                    Some(u32::from_le_bytes(data))
+                });
+                let slot_check = super::census::instance_slot_with(header, &mut read);
+                (StageObject::Found { header, kind, instance, slot_check }, Some(Ok(captured.header)))
+            }
+            Lookup::Absent if selection.is_none_or(|selection| selection.registration.is_none()) => (StageObject::Absent, None),
+            Lookup::Refused(why) => return Err(why),
+            _ => return Err(cs_refusal::PGM_REGISTRATION_MOVED),
+        };
+        let code = self.program(mem, program).map_err(|refusal| refusal.name)?;
+        if self.registry.lookup(program) != lookup {
+            return Err(cs_refusal::PGM_REGISTRATION_MOVED);
+        }
+        Ok(GraphicsRegistration { program, lookup, code, object, record })
+    }
+
     /// Prepares the draw's stages (`Stages::prepare`), with the cause of a refusal in `last_error`.
     pub fn prepare_stages(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<(StagePair, Option<NativeStage>, Option<NativeStage>), &'static str> {
         self.prepare_stages_with(regs, mem, (), lower_checked_stage)
@@ -5221,6 +5257,25 @@ impl<C: Census> Stages for NativeStages<C> {
 
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         self.prepare_stages(regs, mem).map(|(pair, ..)| pair)
+    }
+
+    fn prepare_selected(
+        &mut self, regs: &Regs, mem: &StageMem<'_>, selections: &super::reader::GraphicsSelections, cover: bool,
+    ) -> Result<StagePair, &'static str> {
+        use super::reader::GraphicsStage;
+        let (vs, ps) = stage_prepare::addresses(regs);
+        let mut capture = |program, stage, pixel| {
+            self.capture_graphics_stage(mem, program, selections[stage as usize], pixel)
+        };
+        let graphics = GraphicsRegistrations {
+            vertex: capture(vs, GraphicsStage::Vertex, false)?,
+            pixel: (ps != 0).then(|| capture(ps, GraphicsStage::Pixel, true)).transpose()?,
+        };
+        let (mut pair, vs, ps) = self.prepare_ordered_stages(regs, mem, &graphics)?;
+        if cover && self.stand_now.is_empty() && let Some(vs) = vs.as_ref() {
+            self.attachment_cover.get_or_insert_with(Box::default).attach(&mut pair, vs, ps.as_ref());
+        }
+        Ok(pair)
     }
 
     fn prepare_tess(&mut self, regs: &Regs, mem: &StageMem<'_>, form: &super::draw::tess_form::TessForm, max_invocations: u32) -> Result<(StagePair, HullStage), &'static str> {

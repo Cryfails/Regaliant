@@ -549,7 +549,7 @@ impl FormService {
     }
 
     /// Check an already queued form. Retry only observes the original worker's result and never starts new work.
-    fn retry(&self, pending: PendingForm, wait: bool) -> Result<bool, &'static str> {
+    pub(super) fn retry(&self, pending: PendingForm, wait: bool) -> Result<bool, &'static str> {
         fn existing<K: Eq + std::hash::Hash>(key: K, entries: &Mutex<HashMap<K, State>>, changed: &Condvar, wait: bool) -> Result<bool, &'static str> {
             let mut entries = entries.lock();
             loop {

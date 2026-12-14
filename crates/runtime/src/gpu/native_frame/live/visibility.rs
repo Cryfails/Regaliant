@@ -5,7 +5,7 @@ use super::super::{
     compute::GuestRange,
     issue::seam::{Arena, BufRef, Use},
     resource::{
-        Access, Backing, Blocker, Content, CpuWriteHistory, Dependency, Destination, Evidence,
+        Access, Backing, Blocker, ClearValue, Content, CpuWriteHistory, Dependency, Destination, Evidence,
         LookupValidation, Operation, Producer, QueueOrder, RecordedWrite, Region, Resource,
         ResourceHistory, UnresolvedDestination, VerifiedWrites, VersionId, Visibility, checked_end,
     },
@@ -104,7 +104,7 @@ impl Providers {
         for &(slot, value) in pending {
             if !proof.iter().any(|piece| piece.writer.is_some_and(|op| {
                 matches!(op.batch.timeline, super::super::resource::Timeline::Queue(s) if s == slot)
-                    && op.batch.value >= value
+                    && op.batch.value == value
             })) {
                 return Err("cpu_readback_writer_unproven");
             }
@@ -113,9 +113,12 @@ impl Providers {
         // replacement writer or use an unrelated submission's bytes.
         for piece in proof.iter() {
             if let Some(writer) = piece.writer {
-                super::wait_cpu_output(&*order, writer, deadline)?;
                 let bytes = piece.region.bytes;
-                if !piece.cpu_destination || !arena.host.mapped(bytes.base, bytes.len) {
+                let source = piece.cpu_destination.ok_or("cpu_readback_unpublished")?;
+                let target = super::super::cpu_writes::ReadbackTarget::capture(&*self.cpu, writer, source.backing())?;
+                super::wait_cpu_output(&*order, writer, deadline)?;
+                target.before_publish(&*self.cpu, writer, order.phase(writer.batch).map_err(|stop| stop.0)?, bytes)?;
+                if !arena.host.mapped(bytes.base, bytes.len) {
                     return Err("cpu_readback_unpublished");
                 }
             }
@@ -173,7 +176,7 @@ struct ReadPiece {
     region: Region,
     backing: Backing,
     writer: Option<Operation>,
-    cpu_destination: bool,
+    cpu_destination: Option<super::super::submit::pending::CpuReadbackSource>,
 }
 
 fn revalidate_read(
@@ -182,7 +185,12 @@ fn revalidate_read(
     proof: &super::write_claims::OutputList<ReadPiece>,
 ) -> Result<(), &'static str> {
     for piece in proof.iter() {
-        history.revalidate(piece.version, piece.region, piece.backing, access)?;
+        let current = history.revalidate(piece.version, piece.region, piece.backing, access)?;
+        if let Some(source) = piece.cpu_destination
+            && super::super::submit::pending::CpuReadbackSource::capture(current, piece.region.bytes).ok() != Some(source)
+        {
+            return Err("cpu_readback_source_changed");
+        }
     }
     if let Access::Gpu { op, .. } = access {
         for piece in proof.iter() {
@@ -247,7 +255,7 @@ fn read_piece(
     if matches!(version.content, Content::Pending { .. }) {
         return Err("resource_contents_pending");
     }
-    if is_bytes && !matches!(version.content, Content::Plain) {
+    if is_bytes && !matches!(version.content, Content::Plain | Content::Clear(ClearValue::Fill(_))) {
         return Err("resource_bytes_unavailable");
     }
     let (writer, cpu_destination) = match &version.producer {
@@ -258,9 +266,11 @@ fn read_piece(
                 dst.base <= clip.bytes.base && checked_end(dst).ok().zip(checked_end(clip.bytes).ok())
                     .is_some_and(|(end, clip_end)| clip_end <= end)
             });
-            (Some(write.declaration().op), direct)
+            let source = direct.then(|| super::super::submit::pending::CpuReadbackSource::capture(version, clip.bytes))
+                .transpose().map_err(|stop| stop.0)?;
+            (Some(write.declaration().op), source)
         }
-        Producer::Host { .. } => (None, false),
+        Producer::Host { .. } => (None, None),
     };
     Ok(ReadPiece {
         version: version.id,

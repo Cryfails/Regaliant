@@ -2220,7 +2220,8 @@ mod tests {
             // A read/write binding gets no arming from the dispatch proof.
             assert_eq!(images.refill_for_texture(&mut io, &words, true, usage, None), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
             images.refill_overwrite(&words, &|| full.clone());
-            assert_eq!(images.refills.refill.armed, [(BASE, 0, 0)]);
+            assert_eq!(images.refills.refill.armed_volume, Some(words));
+            assert!(!images.volume_overwrite_armed(&words, true, ImageUses { fetch: true, ..usage }));
             images.refill_for_texture(&mut io, &words, true, usage, None).unwrap();
             assert!(images.refill_view_owed(BASE, (0, 0), (0, 1)));
             images.refill_overwritten(BASE, 0, &|| full.clone());

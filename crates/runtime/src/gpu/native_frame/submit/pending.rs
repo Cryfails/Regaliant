@@ -92,7 +92,8 @@ impl CpuReadbackSource {
         if declaration.validate().is_err()
             || binding(declaration.reach) != Some(destination)
             || binding(version.region) != Some(destination)
-            || version.content != Content::Plain || store.content != Content::Plain
+            || version.content != store.content
+            || !matches!(store.content, Content::Plain | Content::Clear(super::super::resource::ClearValue::Fill(_)))
             || !covers(written)
             || version.backing.clip(bytes).ok() != Some(backing)
         {
@@ -106,6 +107,10 @@ impl CpuReadbackSource {
             bytes,
             backing,
         })
+    }
+
+    pub(crate) fn backing(self) -> Backing {
+        self.backing
     }
 
     /// Gate the producer of these bytes. A native staging readback also

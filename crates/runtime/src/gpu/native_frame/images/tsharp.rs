@@ -2421,12 +2421,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.refills.meta_states.lifetime = Some(Box::new(provider));
     }
 
-    /// The surface of a T# (made at its first use), without the read check of [`ImageStore::texture`].
-    pub(super) fn texture_surface(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<TextureSpec>, window: Option<(u32, u32)>) -> Result<Surface, &'static str> {
-        let lifetime = if tsharp[6] & DCC_ENABLE != 0 { self.refills.meta_states.lifetime.take() } else { None };
-        let Some(lifetime) = lifetime else {
-            return self.texture_surface_with_lifetime(io, tsharp, write, uses, checked, window, None);
-        };
+    /// Ask the provider before refill reads from a previous incarnation.
+    pub(super) fn initialize_texture_lifetime(
+        &mut self, io: &mut Io<'_>, words: &[u32; 8], write: bool, uses: ImageUses,
+        checked: Option<&TextureSpec>,
+    ) -> Result<bool, &'static str> {
+        if words[6] & DCC_ENABLE == 0 || uses.compared || checked.is_some() {
+            return Ok(false);
+        }
+        let Some(lifetime) = self.refills.meta_states.lifetime.take() else { return Ok(false) };
         let mut lifetime = match lifetime.downcast::<InstalledTextureLifetime<D>>() {
             Ok(lifetime) => lifetime,
             Err(lifetime) => {
@@ -2434,13 +2437,44 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 return Err("resource_clear_lifetime_provider_mismatch");
             }
         };
-        let result = self.texture_surface_with_lifetime(io, tsharp, write, uses, checked, window, Some(lifetime.as_mut().as_mut()));
+        let initialized = (|| {
+            let spec = self.spec_face(words, uses, write)?;
+            if is_unbound_base(spec.t.base)
+                || storage_view_refusal(&spec, write).is_some()
+                || self.facts(spec.t.base).is_some_and(|held| reads_depth_plane(&held, &spec))
+            {
+                return Ok(false);
+            }
+            let Ok(request) = texture_clear_request(&spec) else { return Ok(false) };
+            let Some(clear) = lifetime.clear(self, io, &spec, request, uses)? else { return Ok(false) };
+            let decision = lifetime.decide(self, &spec, &clear)?;
+            clear.value_for(request, decision)?;
+            let previous = self.active.surfaces.get(&spec.t.base).map(|entry| entry.image);
+            lifetime.initialize(self, io, &spec, clear)?;
+            let next = self.active.surfaces.get(&spec.t.base).ok_or("resource_clear_lifetime_missing")?;
+            if Some(next.image) == previous || family_of(next) != family_of_spec(&spec) || next.layers != spec.layers {
+                return Err("resource_clear_lifetime_mismatch");
+            }
+            let meta = request.metadata_bytes;
+            self.refills.meta.take(meta.base, super::super::resource::checked_end(meta)?);
+            self.meta_set_cleared(spec.t.base);
+            Ok(true)
+        })();
         self.refills.meta_states.lifetime = Some(lifetime);
-        result
+        initialized
     }
 
-    pub(in crate::gpu::native_frame) fn texture_surface_with_lifetime(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<TextureSpec>, window: Option<(u32, u32)>, lifetime: Option<&mut dyn TextureLifetime<D>>) -> Result<Surface, &'static str> {
-        match self.texture_surface_of(io, tsharp, write, uses, checked, window, lifetime) {
+    /// The surface of a T# (made at its first use), without the read check.
+    #[cfg(test)]
+    pub(super) fn texture_surface(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<TextureSpec>, window: Option<(u32, u32)>) -> Result<Surface, &'static str> {
+        self.texture_surface_after_refill(io, tsharp, write, uses, checked, window, false)
+    }
+
+    pub(super) fn texture_surface_after_refill(
+        &mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses,
+        checked: Option<TextureSpec>, window: Option<(u32, u32)>, initialized: bool,
+    ) -> Result<Surface, &'static str> {
+        match self.texture_surface_of(io, tsharp, write, uses, checked, window, initialized) {
             // `--run-all`: a reader of memory another description of it made or a buffer wrote gets an image of its own description
             // made from the arena's bytes (`side_texture`); a strict run keeps the refusal.
             // (A force-degamma use is refused: the made image has no sRGB view, `texture_force_degamma_no_view_format`.)
@@ -2468,7 +2502,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(())
     }
 
-    fn texture_surface_of(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<TextureSpec>, window: Option<(u32, u32)>, lifetime: Option<&mut dyn TextureLifetime<D>>) -> Result<Surface, &'static str> {
+    fn texture_surface_of(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<TextureSpec>, window: Option<(u32, u32)>, initialized: bool) -> Result<Surface, &'static str> {
         // A storage view reads existing contents only when its instructions also read.
         // The view reads when its uses say so; no declared use is taken as a read.
         let reads = uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
@@ -2489,12 +2523,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Err(why);
         }
         let t = &s.t;
-        let defer_carried_check = s.dcc && lifetime.is_some();
-        if reads {
+        if reads && !initialized {
             self.refresh_carried_meta();
-            if !defer_carried_check {
-                self.check_texture_carried_meta(&s, write)?;
-            }
+            self.check_texture_carried_meta(&s, write)?;
         }
         // The scratch stand-in of an unbound resource takes stores only (the console drops them): a read of it would see what a store wrote (covdesc2t2 R3).
         // (An integer stand-in is bound only for atomics that return no value: a use of it that reads no texel reads nothing, `StandIn::scratch_read`.)
@@ -2585,35 +2616,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         let stencil = vkformat::image_aspects(s.format).contains(vk::ImageAspectFlags::STENCIL);
         let ask = AskedShape { family, stencil, plane_of_held, write };
-        // Prove the requested lifetime's own producer before a reshape may
-        // reject it or try to source contents from the preceding image.
-        let initialized = if let Some(lifetime) = lifetime
-            && !plane_of_held && declared.is_none() && twin.is_none() && !is_unbound_base(t.base)
-            && let Ok(request) = texture_clear_request(&s)
-            && let Some(clear) = lifetime.clear(self, io, &s, request, uses)?
-        {
-            let decision = lifetime.decide(self, &s, &clear)?;
-            clear.value_for(request, decision)?;
-            let previous = self.active.surfaces.get(&t.base).map(|e| e.image);
-            lifetime.initialize(self, io, &s, clear)?;
-            let next = self.active.surfaces.get(&t.base).ok_or("resource_clear_lifetime_missing")?;
-            if Some(next.image) == previous || family_of(next) != family || next.layers != s.layers {
-                return Err("resource_clear_lifetime_mismatch");
-            }
-            let meta = request.metadata_bytes;
-            self.refills.meta.take(meta.base, super::super::resource::checked_end(meta)?);
-            true
-        } else {
-            false
-        };
         let unproven = if initialized {
             None
         } else {
-            if reads && defer_carried_check {
-                self.check_texture_carried_meta(&s, write)?;
+            // The write-only volume starts with empty storage. All Z slices
+            // are covered by the launch, so the predecessor needs no write-back.
+            if !self.volume_overwrite_armed(tsharp, write, declared) {
+                self.reshape_sync_for(io, t.base, &ask, twin.unwrap_or(family.format), uses.compared);
             }
-            // A reshape with no new-lifetime producer uses the existing compatibility checks.
-            self.reshape_sync_for(io, t.base, &ask, twin.unwrap_or(family.format), uses.compared);
             let unproven = self.reshape(t.base, &ask)?;
             if reads && self.has_stale_carried_meta() {
                 self.stale_held_meta(t.base)?;
@@ -2682,9 +2692,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         if let Ok((lo, size)) = texture_dcc_meta(&s) {
             self.meta_note_dcc(t.base, lo, size);
-        }
-        if initialized {
-            self.meta_set_cleared(t.base);
         }
         if let Some(clear) = held_clear {
             self.clear_texture_dcc(io, t.base, clear, &s)?;
@@ -2775,7 +2782,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 made: Made::Texture,
                 layout: s.layout.clone(),
                 slice_extent: slice_extent(&s.layout, &s.desc),
-                start_hole: (s.dcc && !dcc_saved && !dcc_plain && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC),
+                start_hole: if self.volume_overwrite_armed(tsharp, write, declared) {
+                    Some(hole::IMAGE_CONTENTS_UNPROVEN)
+                } else {
+                    (s.dcc && !dcc_saved && !dcc_plain && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC)
+                },
                 stencil_hole: false,
                 depth_layout: twin.map(|_| DepthLayout::for_twin(&s)).transpose()?,
                 stencil_plane: None,

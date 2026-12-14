@@ -366,7 +366,8 @@ pub(super) fn pin_copy_source(
     cx.images.with_history(&mut |history| {
         history.inspect(region, &runs, access, &mut |_, evidence| {
             let Evidence::Version(v) = evidence else { return Err("descriptor_copy_receipt_missing"); };
-            if v.content != Content::Plain || source.is_some_and(|id| id != v.id) {
+            if !matches!(v.content, Content::Plain | Content::Clear(super::resource::ClearValue::Fill(_)))
+                || source.is_some_and(|id| id != v.id) {
                 return Err("descriptor_copy_receipt_missing");
             }
             source = Some(v.id);
@@ -633,7 +634,7 @@ pub(super) fn ordered_indirect(
     let mut pieces = Vec::new();
     cx.images.with_history(&mut |history| history.inspect(region, &runs, access, &mut |piece, evidence| {
         let Evidence::Version(version) = evidence else { return Err("indirect_args_unrun_writer") };
-        if version.content != Content::Plain {
+        if !matches!(version.content, Content::Plain | Content::Clear(super::resource::ClearValue::Fill(_))) {
             return Err("indirect_args_contents_unproven");
         }
         let (producer, copied_from) = match &version.producer {

@@ -1954,6 +1954,97 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
 }
 
+impl<D: ImageDiagnostics> NativeImages<D> {
+    fn bind_texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
+        // A NULL stand-in of an unbound resource (covdesc2t4) names no image: no surface is made, no use declared, no layout changed, nothing entered in the ledger.
+        if let Some(null) = null_stand_in(tsharp)? {
+            return Ok(null);
+        }
+        // A 3D UAV T# of a level above 0 is the plain storage view of that level of the volume the store made, over a window of its slices (covdesc2t4).
+        let (resolved, window) = match self.resolve_volume_uav_level(tsharp, write)? {
+            Some((words, window)) => (words, Some(window)),
+            None => (*tsharp, None),
+        };
+        let tsharp = &resolved;
+        let stand_before = if D::ENABLED { self.stand.notes.len() } else { 0 };
+        // The T#'s compression flag is set before the first check of the use (`dccflag.rs`), then the cells a buffer write left the arena
+        // newer bytes of are served before it (outside any rendering instance).
+        let checked = self.preflight_texture_planes(io.arena, tsharp, write, uses)
+            .inspect_err(|&why| self.trace_depth_reader(tsharp, write, uses, "preflight", why))?;
+        // A distinct colour shape's compression state belongs to the image
+        // selected by reshape, not the depth image that may be parked there.
+        if checked.is_some() || tsharp[6] & DCC_ENABLE == 0
+            || !self.active.surfaces.get(&Tsharp::decode(tsharp).base).is_some_and(|e| e.aspect.contains(vk::ImageAspectFlags::DEPTH))
+        {
+            self.note_texture_compression(tsharp)?;
+        }
+        let initialized = self.initialize_texture_lifetime(io, tsharp, write, uses, checked.as_ref())?;
+        if !initialized {
+            self.refill_for_texture(io, tsharp, write, uses, checked.as_ref())
+                .inspect_err(|&why| self.trace_depth_reader(tsharp, write, uses, "refill", why))?;
+        }
+        let s = self.texture_surface_after_refill(io, tsharp, write, uses, checked, window, initialized)
+            .inspect_err(|&why| self.trace_depth_reader(tsharp, write, uses, "surface", why))?;
+        self.note_compression(s.base, tsharp[6] & DCC_ENABLE != 0);
+        // A read of a surface only refused or skipped writers touched: the frame did not produce its contents. A depth
+        // image's two planes are read by their own bases (the stencil plane's base is not the image's), each named once.
+        let image = self.canon(s.base);
+        self.stamp_use(image);
+        if self.contents.ledger.log_on && !write {
+            let cmd = self.contents.ledger.cmd;
+            self.contents.ledger.reads.entry(cmd).or_default().insert(image);
+            // Includes compute image tables, whose successful entries resolve
+            // here without going through the direct-texture log_read call.
+            D::Pictures::note(&self.recorders.prt_reads, || s.base);
+        }
+        if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default())) && image == s.base {
+            if let Some(e) = self.active.surfaces.get_mut(&image).filter(|e| e.made == Made::Texture) {
+                if let Some(i) = e.pending.iter().position(|n| n == name::CARRY_INCOMPLETE) {
+                    let name = e.pending.remove(i);
+                    io.holes.hole(Hole { name, addr: image, at: None, area: Some(Area { surface: image, x: 0, y: 0, w: e.width, h: e.height }), detail: None, span: None });
+                }
+            }
+        }
+        // A read of a texture a store-only view made names its deferred holes when it reaches what no recorded write covers.
+        if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default())) && self.active.surfaces.get(&image).is_some_and(|e| !e.deferred.is_empty()) {
+            let t = Tsharp::decode(tsharp);
+            let (lo, hi) = tsharp::read_levels(&t, uses, write);
+            self.name_deferred_holes(io, image, s.base, lo, hi, texture_layers(tsharp));
+        }
+        // Replay inspects the shader's actual reach and preserves its reason roots.
+        // Live resolved views must also fail closed before a shader can read them.
+        if self.retirement.live_retire && s.aspect == vk::ImageAspectFlags::COLOR
+            && (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default()))
+        {
+            let v = Tsharp::decode(tsharp);
+            let (lo, hi) = tsharp::read_levels(&v, uses, write);
+            if let Some((why, _, refused)) = self.unproven_view(image, s.base, lo, hi, texture_layers(tsharp)) {
+                if write || refused || image != s.base || (lo, hi) != (0, 0) || texture_layers(tsharp) != (0, 1)
+                    || !matches!(why, hole::IMAGE_CONTENTS_UNPROVEN | hole::READ_BEFORE_WRITE)
+                    || !self.rgb_sample(&s, uses)
+                {
+                    return Err(why);
+                }
+            }
+        }
+        if !write && self.contents.ledger.read_needs_name_of(image, s.base) {
+            let (w, h) = self.active.surfaces.get(&image).map_or((s.extent.width, s.extent.height), |e| (e.width, e.height));
+            let mut names = vec![hole::READ_BEFORE_WRITE.to_string()];
+            if let Some(e) = self.active.surfaces.get(&image) {
+                let stencil = s.aspect == vk::ImageAspectFlags::STENCIL;
+                names.extend(plane_holes(&e.pending, stencil).filter(|n| n.as_str() != hole::READ_BEFORE_WRITE).cloned());
+            }
+            for n in names {
+                io.holes.hole(Hole { name: n, addr: s.base, at: None, area: Some(Area { surface: s.base, x: 0, y: 0, w, h }), detail: None, span: None });
+            }
+        }
+        if D::ENABLED {
+            self.note_bind(stand_before, || true, || issue::allwhy::ImageWork::Texture(*tsharp, write));
+        }
+        self.register_bound_surface(s)
+    }
+}
+
 impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     fn with_history(&mut self, visit: &mut dyn FnMut(&mut dyn super::resource::ResourceHistory)
         -> Result<(), &'static str>) -> Result<(), &'static str> {
@@ -2066,89 +2157,9 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
-        // A NULL stand-in of an unbound resource (covdesc2t4) names no image: no surface is made, no use declared, no layout changed, nothing entered in the ledger.
-        if let Some(null) = null_stand_in(tsharp)? {
-            return Ok(null);
-        }
-        // A 3D UAV T# of a level above 0 is the plain storage view of that level of the volume the store made, over a window of its slices (covdesc2t4).
-        let (resolved, window) = match self.resolve_volume_uav_level(tsharp, write)? {
-            Some((words, window)) => (words, Some(window)),
-            None => (*tsharp, None),
-        };
-        let tsharp = &resolved;
-        let stand_before = if D::ENABLED { self.stand.notes.len() } else { 0 };
-        // The T#'s compression flag is set before the first check of the use (`dccflag.rs`), then the cells a buffer write left the arena
-        // newer bytes of are served before it (outside any rendering instance).
-        let checked = self.preflight_texture_planes(io.arena, tsharp, write, uses)
-            .inspect_err(|&why| self.trace_depth_reader(tsharp, write, uses, "preflight", why))?;
-        // A distinct colour shape's compression state belongs to the image
-        // selected by reshape, not the depth image that may be parked there.
-        if checked.is_some() || tsharp[6] & DCC_ENABLE == 0
-            || !self.active.surfaces.get(&Tsharp::decode(tsharp).base).is_some_and(|e| e.aspect.contains(vk::ImageAspectFlags::DEPTH))
-        {
-            self.note_texture_compression(tsharp)?;
-        }
-        self.refill_for_texture(io, tsharp, write, uses, checked.as_ref())
-            .inspect_err(|&why| self.trace_depth_reader(tsharp, write, uses, "refill", why))?;
-        let s = self.texture_surface(io, tsharp, write, uses, checked, window)
-            .inspect_err(|&why| self.trace_depth_reader(tsharp, write, uses, "surface", why))?;
-        self.note_compression(s.base, tsharp[6] & DCC_ENABLE != 0);
-        // A read of a surface only refused or skipped writers touched: the frame did not produce its contents. A depth
-        // image's two planes are read by their own bases (the stencil plane's base is not the image's), each named once.
-        let image = self.canon(s.base);
-        self.stamp_use(image);
-        if self.contents.ledger.log_on && !write {
-            let cmd = self.contents.ledger.cmd;
-            self.contents.ledger.reads.entry(cmd).or_default().insert(image);
-            // Includes compute image tables, whose successful entries resolve
-            // here without going through the direct-texture log_read call.
-            D::Pictures::note(&self.recorders.prt_reads, || s.base);
-        }
-        if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default())) && image == s.base {
-            if let Some(e) = self.active.surfaces.get_mut(&image).filter(|e| e.made == Made::Texture) {
-                if let Some(i) = e.pending.iter().position(|n| n == name::CARRY_INCOMPLETE) {
-                    let name = e.pending.remove(i);
-                    io.holes.hole(Hole { name, addr: image, at: None, area: Some(Area { surface: image, x: 0, y: 0, w: e.width, h: e.height }), detail: None, span: None });
-                }
-            }
-        }
-        // A read of a texture a store-only view made names its deferred holes when it reaches what no recorded write covers.
-        if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default())) && self.active.surfaces.get(&image).is_some_and(|e| !e.deferred.is_empty()) {
-            let t = Tsharp::decode(tsharp);
-            let (lo, hi) = tsharp::read_levels(&t, uses, write);
-            self.name_deferred_holes(io, image, s.base, lo, hi, texture_layers(tsharp));
-        }
-        // Replay inspects the shader's actual reach and preserves its reason roots.
-        // Live resolved views must also fail closed before a shader can read them.
-        if self.retirement.live_retire && s.aspect == vk::ImageAspectFlags::COLOR
-            && (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default()))
-        {
-            let v = Tsharp::decode(tsharp);
-            let (lo, hi) = tsharp::read_levels(&v, uses, write);
-            if let Some((why, _, refused)) = self.unproven_view(image, s.base, lo, hi, texture_layers(tsharp)) {
-                if write || refused || image != s.base || (lo, hi) != (0, 0) || texture_layers(tsharp) != (0, 1)
-                    || !matches!(why, hole::IMAGE_CONTENTS_UNPROVEN | hole::READ_BEFORE_WRITE)
-                    || !self.rgb_sample(&s, uses)
-                {
-                    return Err(why);
-                }
-            }
-        }
-        if !write && self.contents.ledger.read_needs_name_of(image, s.base) {
-            let (w, h) = self.active.surfaces.get(&image).map_or((s.extent.width, s.extent.height), |e| (e.width, e.height));
-            let mut names = vec![hole::READ_BEFORE_WRITE.to_string()];
-            if let Some(e) = self.active.surfaces.get(&image) {
-                let stencil = s.aspect == vk::ImageAspectFlags::STENCIL;
-                names.extend(plane_holes(&e.pending, stencil).filter(|n| n.as_str() != hole::READ_BEFORE_WRITE).cloned());
-            }
-            for n in names {
-                io.holes.hole(Hole { name: n, addr: s.base, at: None, area: Some(Area { surface: s.base, x: 0, y: 0, w, h }), detail: None, span: None });
-            }
-        }
-        if D::ENABLED {
-            self.note_bind(stand_before, || true, || issue::allwhy::ImageWork::Texture(*tsharp, write));
-        }
-        self.register_bound_surface(s)
+        let result = self.bind_texture(io, tsharp, write, uses);
+        self.refills.refill.armed_volume = None;
+        result
     }
 
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {

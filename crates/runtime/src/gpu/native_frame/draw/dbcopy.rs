@@ -72,7 +72,7 @@ pub(super) fn take_pixel<const WHAT_IF: bool>(pair: &mut StagePair, regs: &Regs)
 /// vertex module; with no clip information for the stage, the refusal the normal path gives (`pastate::unserved`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn form(
-    shaders: &dyn crate::gpu::native_frame::issue::seam::ShaderStore, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey, regs: &Regs, tgt: &Targets,
+    cx: &super::Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey, regs: &Regs, tgt: &Targets,
     state: &EmitState, indexed: bool, geometry_shader: bool,
 ) -> Result<Arc<GraphicsProgram>, &'static str> {
     let rect = is_rect_list(regs);
@@ -93,9 +93,12 @@ pub(super) fn form(
     }
     let kernel = forms_copy_kernel(regs, tgt);
     let request = CopyRequest { vertex, rect, kernel, pa, provoking_last: state.provoking_last, shared: key.key, rt: key.rt.and_then(Result::ok), stored: None, base: program };
-    match shaders.copy_form(&request) {
+    match cx.shaders.copy_form(&request) {
         forms::Form::Ready(f) => Ok(f),
-        forms::Form::Pending => Err(forms::refusal::PENDING),
+        forms::Form::Pending => {
+            cx.defer_form(forms::PendingForm::Copy(request.key()));
+            Err(forms::refusal::PENDING)
+        }
         forms::Form::Refused(name) => Err(name),
     }
 }

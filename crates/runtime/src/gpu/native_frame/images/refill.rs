@@ -305,6 +305,8 @@ pub(super) struct Refill {
     /// The (base, level, layer) cells a dispatch about to be bound is proven to overwrite whole (`refill_overwrite.rs`, `ImageStore::refill_overwrite`): taken by
     /// the bind of that dispatch's storage view, which is the next `refill_for_texture`.
     pub(super) armed: Vec<(u64, u32, u32)>,
+    /// Exact descriptor of a write-only volume whose entire base mip is overwritten.
+    pub(super) armed_volume: Option<[u32; 8]>,
     /// The cells `refill_plan` leaves unserved and unrefused: `armed` while that bind runs, empty otherwise.
     pub(super) skip: Vec<(u64, u32, u32)>,
 }
@@ -2195,7 +2197,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         // The cells a dispatch is proven to overwrite whole, armed for this one bind of its storage view (`ImageStore::refill_overwrite`).
         let skip = std::mem::take(&mut self.refills.refill.armed);
-        if self.refills.refill.is_idle() {
+        if self.volume_overwrite_armed(tsharp, write, uses) || self.refills.refill.is_idle() {
             return Ok(());
         }
         if write {

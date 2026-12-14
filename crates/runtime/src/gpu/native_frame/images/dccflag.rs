@@ -314,7 +314,7 @@ mod tests {
     fn texture_used_notes_the_compression_flag_before_its_first_check() {
         let sources = sources();
         let (_, text) = sources.iter().find(|(f, _)| f == "images.rs").expect("images.rs");
-        let body = &text[text.find("fn texture_used(").expect("texture_used")..];
+        let body = &text[text.find("fn bind_texture(").expect("bind_texture")..];
         let (note, check) = (body.find("self.note_texture_compression(").expect("note call"), body.find("self.refill_for_texture(").expect("check call"));
         assert!(note < check, "the T# compression flag must be noted before the first refill check");
         let callers = sources.iter().map(|(_, t)| t.matches("self.refill_for_texture(").count()).sum::<usize>();

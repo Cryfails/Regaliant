@@ -1256,6 +1256,12 @@ pub trait Stages {
 
     /// The draw's two stages from its registers; `mem` is what the lane reads guest words and the frame's surfaces from.
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str>;
+
+    fn prepare_selected(
+        &mut self, regs: &Regs, mem: &StageMem<'_>, _: &super::reader::GraphicsSelections, cover: bool,
+    ) -> Result<StagePair, &'static str> {
+        if cover { self.prepare_depth_cover(regs, mem) } else { self.prepare(regs, mem) }
+    }
     /// A tessellation draw's stages (`tess::route` gave `form`): the domain program as the stored tessellation evaluation form in the vertex slot of the
     /// pair, and the hull pass. `max_invocations` is the device's `maxComputeWorkGroupInvocations`. A source of stages that has none refuses by name.
     fn prepare_tess(&mut self, _regs: &Regs, _mem: &StageMem<'_>, _form: &tess_form::TessForm, _max_invocations: u32) -> Result<(StagePair, super::stagedecode::HullStage), &'static str> {
@@ -9137,6 +9143,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 self.stages.prepare_what_if(regs, &mem, depth_cover, visit, &mut translation_stop, capture)
             } else if let Some(capture) = capture {
                 self.stages.prepare_range_replay(regs, &mem, depth_cover, capture)
+            } else if let Some(graphics) = cx.graphics.as_ref() {
+                self.stages.prepare_selected(regs, &mem, graphics, depth_cover)
             } else if depth_cover {
                 self.stages.prepare_depth_cover(regs, &mem)
             } else {
@@ -9989,7 +9997,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             forms::Form::Ready(f) => Ok(Some(f)),
             stopped @ (forms::Form::Pending | forms::Form::Refused(_)) => {
                 let name = match stopped {
-                    forms::Form::Pending => forms::refusal::PENDING,
+                    forms::Form::Pending => {
+                        cx.defer_form(forms::PendingForm::Graphics(key));
+                        forms::refusal::PENDING
+                    }
                     forms::Form::Refused(name) => name,
                     forms::Form::Ready(_) => unreachable!(),
                 };
@@ -10025,9 +10036,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 (form.tr.out.in_mask, form.tr.out.bary_gs.as_ref())
             }
         };
-        match cx.shaders.rect_form(&forms::RectRequest { vertex, ps_in_mask, bary, provoking_last, base: program }) {
+        let request = forms::RectRequest { vertex, ps_in_mask, bary, provoking_last, base: program };
+        match cx.shaders.rect_form(&request) {
             forms::Form::Ready(f) => Ok(f),
-            forms::Form::Pending => Err(forms::refusal::PENDING),
+            forms::Form::Pending => {
+                cx.defer_form(forms::PendingForm::Rectangle(request.key()));
+                Err(forms::refusal::PENDING)
+            }
             forms::Form::Refused(name) => Err(name),
         }
     }
@@ -10183,7 +10198,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let program: &GraphicsProgram = if pair.copy {
             // A depth or stencil copy draw is drawn through its copy form (`dbcopy::form`): its vertex stage (and the rect geometry stage of a rect list) with the
             // plane-fetch pixel stage. One hash lookup per copy draw; nothing for any other draw.
-            rect_formed = dbcopy::form(cx.shaders, pair, program, key, regs, tgt, &state, issue.indexed(), self.dev.caps().geometry_shader)?;
+            rect_formed = dbcopy::form(cx, pair, program, key, regs, tgt, &state, issue.indexed(), self.dev.caps().geometry_shader)?;
             &rect_formed
         } else if is_rect_list(regs) && pair.vertex.mesh.is_none() {
             if WHAT_IF {
@@ -14813,6 +14828,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 self.end_group();
                 // What was found for it as tainted is dropped: it does not run (the survey names its reasons).
                 cx.unrun.taint_discard();
+                if s.name == forms::refusal::PENDING && cx.pending_form.get().is_some() {
+                    return Verdict::Skip(s.name);
+                }
                 let writer_mark = if OBSERVE && shadow.is_some() {
                     allwhy::what_if::wifdraw::WriterMark::before(&cx.unrun)
                 } else {

@@ -70,6 +70,17 @@ impl TaaProgram {
         Ok(Self { id, store_key })
     }
 
+    pub(super) fn recorded_output(
+        self, writes: &[crate::gpu::native_frame::resource::RecordedWrite],
+    ) -> Option<(Operation, Vec<usize>)> {
+        let writer = writes.first()?.declaration().op;
+        let positions = writes.iter().enumerate().filter_map(|(index, write)| {
+            let declaration = write.declaration();
+            (declaration.op == writer && declaration.output == OUTPUT as u32).then_some(index)
+        }).collect();
+        Some((writer, positions))
+    }
+
     /// `bound` is indexed by the decoded plan. The output is supplied after
     /// publication, through a proved read of the version this dispatch made.
     /// `exposure_base` is the resolved V# base, before any Vulkan alignment.

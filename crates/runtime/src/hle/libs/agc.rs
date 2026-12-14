@@ -244,8 +244,9 @@ pub fn shader_code_size(addr: u64) -> Option<usize> {
 
 /// Test tool (the saved-frame census): registers a shader object read back from a save, whose header is already
 /// relocated (the title's own `sceAgcCreateShader` ran before the save), so program sizes are known as in the game.
-/// Only the registry entry is made: no capture, no store stamp, no publication. Returns the program address.
+/// Stores the checked graphics record with the registry entry. Returns the program address.
 pub(crate) fn register_saved_shader(h: u64, code: u64) -> Result<u64, &'static str> {
+    use crate::gpu::native_pass::direct::capture::StageRegistrationCapture;
     use shader::*;
     unsafe {
         if rd32(h) != MAGIC || rd32(h + 4) != VERSION {
@@ -261,8 +262,20 @@ pub(crate) fn register_saved_shader(h: u64, code: u64) -> Result<u64, &'static s
                 let addr = ((rd32(e + 4) as u64) << 8) | (((rd32(e + 12) & 0xFF) as u64) << 40);
                 let code_bytes = u64::from(rd32(h + SHADER_SIZE));
                 let size = (code + code_bytes).saturating_sub(addr);
-                let number = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-                SHADERS.lock().programs.insert(addr, ShaderRegistration { size: size as usize, instance_slot: instance_offset_slot_of(h, stage), capture_stamp: false, graphics: None, number });
+                let capture_graphics = matches!(stage, 1 | 2 | 6);
+                let graphics = capture_graphics.then(|| StageRegistrationCapture::at_registration(addr, stage, h));
+                let next_registration = || REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                // Match the game path: take the snapshot before locking and number graphics records in publication order.
+                let prior_number = (!capture_graphics).then(next_registration);
+                let mut shaders = SHADERS.lock();
+                let number = prior_number.unwrap_or_else(next_registration);
+                shaders.programs.insert(addr, ShaderRegistration {
+                    size: size as usize, instance_slot: instance_offset_slot_of(h, stage), capture_stamp: false,
+                    graphics: graphics.map(|capture| capture.and_then(|stage| stage.publish(number))), number,
+                });
+                if !capture_graphics {
+                    drop(shaders);
+                }
                 SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 return Ok(addr);
             }
@@ -940,6 +953,128 @@ mod stage1_registration_tests {
                 .expect("child did not publish a stage key").to_owned());
         }
         assert_eq!(stage_keys[0], stage_keys[1]);
+    }
+}
+
+#[cfg(test)]
+mod saved_graphics_registration_tests {
+    use super::*;
+
+    #[repr(align(256))]
+    struct ShaderObject([u8; 0x300]);
+
+    impl ShaderObject {
+        const SEMANTIC: u32 = 0x0000_0305;
+
+        fn new(kind: u8) -> Self {
+            use shader::*;
+            let mut shader = Self([0; 0x300]);
+            put(&mut shader.0, 0x100, 0xbf81_0000); // The program starts after the shader's data.
+            let h = shader.header();
+            let lo = program_register(kind).unwrap();
+            put(h, 0, MAGIC);
+            put(h, 4, VERSION);
+            put(h, SH_REGS as usize, 0x60 - SH_REGS as u32);
+            put(h, 0x40, 0x100); // Header extent.
+            put(h, SHADER_SIZE as usize, 0x200);
+            h[TYPE as usize] = kind;
+            h[NUM_SH as usize] = 2;
+            put(h, 0x60, lo);
+            put(h, 0x64, 1); // Program offset in units of 256 bytes before relocation.
+            put(h, 0x68, lo + 1);
+            match kind {
+                1 => {
+                    put(h, INPUT_SEMANTICS as usize, 0x90 - INPUT_SEMANTICS as u32);
+                    put(h, 0x50, 1);
+                }
+                2 | 6 => {
+                    put(h, OUTPUT_SEMANTICS as usize, 0x90 - OUTPUT_SEMANTICS as u32);
+                    h[0x56] = 1;
+                }
+                _ => {}
+            }
+            put(h, 0x90, Self::SEMANTIC);
+            shader
+        }
+
+        fn header(&mut self) -> &mut [u8] {
+            &mut self.0[0x200..]
+        }
+
+        fn register_game(&mut self) -> (u64, u64, u64) {
+            let code = self.0.as_mut_ptr() as u64;
+            let header = self.header().as_mut_ptr() as u64;
+            let program = code + 0x100;
+            let mut out = 0;
+            assert_eq!(unsafe { sceAgcCreateShader(&mut out, header, code) }, 0);
+            assert_eq!(out, header);
+            assert_eq!(shader_code_size(program), Some(0x100));
+            (header, code, program)
+        }
+    }
+
+    fn put(bytes: &mut [u8], offset: usize, word: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    }
+
+    #[test]
+    fn saved_graphics_capture_matches_game_and_rejects_moved_registrations() {
+        if !crate::mem::test_state::isolated_with(
+            concat!(module_path!(), "::saved_graphics_capture_matches_game_and_rejects_moved_registrations"),
+            &[("DS_NATIVE_FRAME", "1")],
+        ) {
+            return;
+        }
+        for kind in [1, 2, 6, 0] {
+            let mut shader = ShaderObject::new(kind);
+            let (header, code, program) = shader.register_game();
+            let game_number = shader_registration(program).unwrap();
+            let game = graphics_registration(program, game_number);
+
+            assert_eq!(register_saved_shader(header, code), Ok(program));
+            let saved_number = shader_registration(program).unwrap();
+            assert!(saved_number > game_number);
+            assert_eq!(shader_code_size(program), Some(0x100));
+            assert_eq!(graphics_registration(program, game_number), Err("pgm_registration_moved"));
+            let saved = graphics_registration(program, saved_number);
+            if kind == 0 {
+                assert_eq!(game, Err("stage_registration_unproven"));
+                assert_eq!(saved, Err("stage_registration_unproven"));
+            } else {
+                let game = game.unwrap();
+                let saved = saved.unwrap();
+                assert_eq!(game.number, game_number);
+                assert_eq!(saved.number, saved_number);
+                assert_eq!(saved.stage, game.stage);
+                assert_eq!(saved.stage.program, program);
+                assert_eq!(saved.stage.kind, kind);
+                assert_eq!(saved.stage.object, header);
+                assert!(saved.stage.header.ends_with(&ShaderObject::SEMANTIC.to_le_bytes()));
+            }
+        }
+    }
+
+    #[test]
+    fn saved_graphics_capture_refuses_a_different_program_in_the_checked_pair() {
+        if !crate::mem::test_state::isolated_with(
+            concat!(module_path!(), "::saved_graphics_capture_refuses_a_different_program_in_the_checked_pair"),
+            &[("DS_NATIVE_FRAME", "1")],
+        ) {
+            return;
+        }
+        let mut shader = ShaderObject::new(1);
+        let (header, code, _) = shader.register_game();
+        let h = shader.header();
+        // The first low register names `code`. Only the later, different program has a matching high register.
+        h.copy_within(0x60..0x70, 0x70);
+        h[shader::NUM_SH as usize] = 4;
+        put(h, 0x64, (code >> 8) as u32);
+        put(h, 0x68, 0);
+        put(h, 0x6c, (code >> 40) as u32 & 0xff);
+
+        assert_eq!(register_saved_shader(header, code), Ok(code));
+        let number = shader_registration(code).unwrap();
+        assert_eq!(graphics_registration(code, number), Err("shader_header_program_differs"));
     }
 }
 

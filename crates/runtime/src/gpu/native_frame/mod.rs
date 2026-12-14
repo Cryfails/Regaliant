@@ -31,6 +31,7 @@ mod cmdscan;
 #[cfg(test)]
 mod fold_scan;
 pub mod draw;
+pub(crate) mod drawlayer;
 mod pm4_min;
 pub mod fmtbuf;
 pub mod hull;

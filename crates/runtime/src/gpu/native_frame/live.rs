@@ -7750,6 +7750,7 @@ impl LiveCp for LiveQueue {
                 let mut sink = LiveHoles::new(self.holes.clone());
                 let mut io = Io { arena: &arena, rec: &mut *rec, holes: &mut sink };
                 let mut g = self.shared.lock_images();
+                g.0.live_caller(self.slot);
                 match &mut g.0 {
                     StoredImages::Native(n) => n.display_pick(&mut io, &super::images::display_memory::DisplayBuffer::registered(info)),
                     _ => Ok(super::images::display_memory::Picked::NoImage),
@@ -7759,6 +7760,7 @@ impl LiveCp for LiveQueue {
                 Ok(super::images::display_memory::Picked::Surface { surface, at, from }) => presenter.prepare_picked(surface, at, from, info, &mut *rec, &self.shared.leaf).ok()?,
                 Ok(super::images::display_memory::Picked::Unmapped) => presenter.prepare_unmapped(info, &mut *rec, &self.shared.leaf).ok()?,
                 Ok(super::images::display_memory::Picked::NoImage) => presenter.prepare(None, info, &mut *rec, &self.shared.leaf).ok()?,
+                Ok(super::images::display_memory::Picked::Staged(s)) => presenter.prepare_staged(s, info, &mut *rec, &self.shared.leaf).ok()?,
                 Err(why) => {
                     super::livepresent::note_display_unproven();
                     self.holes.lock().note(why, 1);

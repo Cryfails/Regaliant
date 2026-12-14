@@ -3867,7 +3867,8 @@ impl DispatchWrites {
                 Ok(Region { resource, bytes: clip, rect: None, z: None, samples: None })
             };
             let reach = region_for(bytes)?;
-            let pieces = super::resolve::resident_runs(cx.io.arena, &*cx.images, reach)?;
+            let pieces = retake_after_map_work(cx, "dispatch_buffer_store",
+                |cx| super::resolve::resident_runs(cx.io.arena, &*cx.images, reach))?;
             let initialized = clips.iter().filter_map(|&(clip, proven)| proven.then_some(clip)).max_by_key(|clip| clip.len);
             let overwrite = initialized.map_or(Coverage::None, |clip|
                 if clip == bytes { Coverage::Whole } else { Coverage::Bytes(clip) });
@@ -3948,7 +3949,8 @@ impl DispatchWrites {
                 Ok(())
             })?;
             for (res, reach, coverage, extent, view) in regions {
-                let pieces = super::resolve::resident_runs(cx.io.arena, &*cx.images, reach)?;
+                let pieces = retake_after_map_work(cx, "dispatch_image_store",
+                    |cx| super::resolve::resident_runs(cx.io.arena, &*cx.images, reach))?;
                 let mut stores = Vec::new();
                 let overwrite = match coverage {
                     overwrite::CellStores::Whole => Coverage::Whole,
@@ -10150,10 +10152,223 @@ fn writer_log_dispatch_bound_mips_null_views_and_launch_proofs() {
     }
 }
 
+/// Which branch of `note_writes` left one output of a skipped dispatch with `Destination::Unbounded`, and why. The history treats one
+/// unbounded blocker as a block on every GPU read (`History::inspect_without`), so the next stop has to name the branch that made it.
+/// `Ok` is a bounded reach (no blocker change). `Err((branch, detail))` is the unbounded case:
+/// - `classify_failed` / `classify_unbounded`: the store has a descriptor and `ComputeDestinations::classify` refused, or answered
+///   `Unbounded` (its `detail` is the first case `probe_classify_unbounded` finds);
+/// - `store_unknown`: the store has no descriptor and no base at all (`Store::Unknown`);
+/// - `unchanged_false_no_descriptor`: no descriptor, and the map or a CP word moved since the first descriptor read;
+/// - `pointer_extent_unknown` / `no_reach`: no descriptor, nothing bounds the range;
+/// - `buffer_or_allocation_failed` / `buffer_or_allocation_unbounded`: the range has no resident, direct backing.
+/// Each closure runs only on its branch, so a bounded store pays for no probe.
+fn decide_reach(
+    has_descriptor: bool, unchanged: bool, kind: &'static str,
+    classify: impl FnOnce() -> Result<super::resource::Destination, &'static str>,
+    probe: impl FnOnce() -> &'static str,
+    allocation: impl FnOnce() -> Option<Result<super::resource::Destination, &'static str>>,
+) -> Result<super::resource::Destination, (&'static str, &'static str)> {
+    use super::resource::Destination::Unbounded;
+    if has_descriptor {
+        return match classify() {
+            Ok(Unbounded) => Err(("classify_unbounded", probe())),
+            Ok(reach) => Ok(reach),
+            Err(name) => Err(("classify_failed", name)),
+        };
+    }
+    if kind == "unknown" {
+        return Err(("store_unknown", ""));
+    }
+    if !unchanged {
+        return Err(("unchanged_false_no_descriptor", ""));
+    }
+    match allocation() {
+        None => Err((if kind == "unknown_at" { "pointer_extent_unknown" } else { "no_reach" }, "")),
+        Some(Ok(Unbounded)) => Err(("buffer_or_allocation_unbounded", "")),
+        Some(Ok(reach)) => Ok(reach),
+        Some(Err(name)) => Err(("buffer_or_allocation_failed", name)),
+    }
+}
+
+/// The first case inside `ComputeDestinations::classify` that answers `Ok(Unbounded)` for a descriptor, found again by the same steps
+/// (refusal path only; nothing here changes the answer). A reach with a backing the probe cannot fault answers
+/// `direct_aliases_or_map`: the alias walk (`resolve::direct_aliases`) or a map that moved after `classify` looked.
+#[cold]
+fn probe_classify_unbounded(
+    descriptor: &super::resource::Descriptor, arena: &dyn Arena, images: &dyn ImageStore,
+) -> &'static str {
+    let words = descriptor.captured.as_ref();
+    let (base, size) = match (descriptor.source.kind, words.len()) {
+        (ResKind::Buffer, 4) => {
+            let (base, span) = super::ranges::store_buffer_span(&descriptor.source, words);
+            match span {
+                Ok(span) => (base, span.map(|span| span.len)),
+                Err(name) => return name,
+            }
+        }
+        (ResKind::Global, 2) => (u64::from(words[0]) | u64::from(words[1]) << 32, global_extent(&descriptor.source)),
+        (ResKind::Image, 8) => {
+            let Ok(words): Result<&[u32; 8], _> = words.try_into() else { return "kind_not_modelled" };
+            return match super::images::texture_write_span(images, words) {
+                Ok(bytes) => probe_backing(arena, images, bytes),
+                Err(name) => name,
+            };
+        }
+        _ => return "kind_not_modelled",
+    };
+    let len = match size {
+        Some(len) => len,
+        None => match arena.pointer_extent(base, true) {
+            Ok(len) => len,
+            Err(_) => return "pointer_extent_unknown",
+        },
+    };
+    probe_backing(arena, images, GuestRange { base, len })
+}
+
+#[cold]
+fn probe_backing(arena: &dyn Arena, images: &dyn ImageStore, bytes: GuestRange) -> &'static str {
+    use super::resource::{Region, Resource};
+    let reach = Region { resource: Resource::Host, bytes, rect: None, z: None, samples: None };
+    match super::resolve::resident_runs(arena, images, reach) {
+        Ok(_) => "direct_aliases_or_map",
+        Err(name) => name,
+    }
+}
+
+/// The text of one `unbounded_blocker` line. `output` is `u32::MAX` for a blocker that is not one store of the plan.
+fn unbounded_blocker_text(at: &At, program: u64, output: u32, store: &str, branch: &str, detail: &str, why: &str) -> String {
+    let output = if output == u32::MAX { "none".to_string() } else { output.to_string() };
+    format!(
+        "NFRAME LIVE unbounded_blocker q{} #{} packet={:#x} program={program:016x} output={output} store={store} branch={branch} detail={} why={why}",
+        at.queue, at.seq, at.packet, if detail.is_empty() { "-" } else { detail }
+    )
+}
+
+/// One capped line per unbounded blocker a skipped dispatch hands the history (refusal path only, 256 lines per run).
+#[cold]
+fn unbounded_blocker_line(at: &At, program: u64, output: u32, store: &str, branch: &str, detail: &str, why: &str) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    if LINES.load(Relaxed) < 256 && LINES.fetch_add(1, Relaxed) < 256 {
+        crate::info!("{}", unbounded_blocker_text(at, program, output, store, branch, detail, why));
+    }
+}
+
+/// `attempt` once more after `apply` when the first try meets a game map that moved (`cpu_write_mapping_changed`). The map is read on
+/// other threads while a command is recorded: the change feed may hold map changes the images have not applied, so the retake follows
+/// `apply` (`ImageStore::map_work`), as the pins do (`resolve::pin_selected_images_applying`). A second change refuses. Any other
+/// answer is returned as it is, with no retake.
+pub(super) fn retake_on_map_change<S, T>(
+    state: &mut S, mut attempt: impl FnMut(&mut S) -> Result<T, &'static str>, apply: impl FnOnce(&mut S),
+) -> Result<T, &'static str> {
+    match attempt(state) {
+        Err("cpu_write_mapping_changed") => {
+            apply(state);
+            attempt(state)
+        }
+        done => done,
+    }
+}
+
+/// `retake_on_map_change` for a command being recorded. `site` names the caller in the one capped line a retake prints.
+pub(super) fn retake_after_map_work<T>(
+    cx: &mut Ctx<'_>, site: &'static str, attempt: impl FnMut(&mut Ctx<'_>) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    let note = |what: &str| {
+        if LINES.load(Relaxed) < 64 && LINES.fetch_add(1, Relaxed) < 64 {
+            crate::info!("NFRAME LIVE map_retake site={site} {what}");
+        }
+    };
+    let result = retake_on_map_change(cx, attempt, |cx| {
+        note("applied");
+        cx.images.map_work(&mut cx.io);
+    });
+    if let Err("cpu_write_mapping_changed") = result {
+        note("refused_again");
+    }
+    result
+}
+
+#[cfg(test)]
+fn made_up_bounded() -> super::resource::Destination {
+    super::resource::Destination::Allocation {
+        bounds: GuestRange { base: 0x1000, len: 0x40 }, runs: Arc::from([]), aliases: Arc::from([]),
+    }
+}
+
+/// Each way a skipped dispatch's output can end unbounded names its own branch; a resolved reach stays bounded and runs no probe
+/// (the must-change-nothing case).
+#[cfg(test)]
+#[test]
+fn an_unbounded_blocker_names_the_branch_that_made_it() {
+    use super::resource::Destination::Unbounded;
+    let never = || -> Result<super::resource::Destination, &'static str> { panic!("classify must not run") };
+    let no_probe = || -> &'static str { panic!("the probe runs only for an unbounded classify") };
+    let no_alloc = || -> Option<Result<super::resource::Destination, &'static str>> { panic!("allocation must not run") };
+    // A descriptor: classify decides, whatever the mark did.
+    for unchanged in [true, false] {
+        assert!(matches!(decide_reach(true, unchanged, "image", || Ok(made_up_bounded()), no_probe, no_alloc), Ok(_)));
+        assert_eq!(decide_reach(true, unchanged, "buffer", || Err("destination_descriptor_stale"), no_probe, no_alloc).err(),
+            Some(("classify_failed", "destination_descriptor_stale")));
+        assert_eq!(decide_reach(true, unchanged, "buffer", || Ok(Unbounded), || "resource_missing_backing", no_alloc).err(),
+            Some(("classify_unbounded", "resource_missing_backing")));
+    }
+    // No descriptor: a store with no base at all.
+    assert_eq!(decide_reach(false, true, "unknown", never, no_probe, no_alloc).err(), Some(("store_unknown", "")));
+    // No descriptor and the map or a CP word moved since the first descriptor read: unbounded even for a known range.
+    assert_eq!(decide_reach(false, false, "buffer", never, no_probe, no_alloc).err(), Some(("unchanged_false_no_descriptor", "")));
+    // No descriptor, unchanged: the range decides.
+    assert!(matches!(decide_reach(false, true, "buffer", never, no_probe, || Some(Ok(made_up_bounded()))), Ok(_)));
+    assert!(matches!(decide_reach(false, true, "unknown_at", never, no_probe, || Some(Ok(made_up_bounded()))), Ok(_)));
+    assert_eq!(decide_reach(false, true, "unknown_at", never, no_probe, || None).err(), Some(("pointer_extent_unknown", "")));
+    assert_eq!(decide_reach(false, true, "image", never, no_probe, || None).err(), Some(("no_reach", "")));
+    assert_eq!(decide_reach(false, true, "buffer", never, no_probe, || Some(Ok(Unbounded))).err(),
+        Some(("buffer_or_allocation_unbounded", "")));
+    assert_eq!(decide_reach(false, true, "buffer", never, no_probe, || Some(Err("resource_missing_backing"))).err(),
+        Some(("buffer_or_allocation_failed", "resource_missing_backing")));
+}
+
+#[cfg(test)]
+#[test]
+fn the_unbounded_blocker_line_names_command_program_output_and_branch() {
+    let at = At { queue: 4, submit: 9, packet: 0x2a0, seq: 71 };
+    assert_eq!(
+        unbounded_blocker_text(&at, 0xc4a28e545897d1a0, 2, "image", "classify_failed", "destination_descriptor_stale", "dispatch_store_unproven_descriptor_input"),
+        "NFRAME LIVE unbounded_blocker q4 #71 packet=0x2a0 program=c4a28e545897d1a0 output=2 store=image branch=classify_failed detail=destination_descriptor_stale why=dispatch_store_unproven_descriptor_input"
+    );
+    let line = unbounded_blocker_text(&at, 0, u32::MAX, "code", "analysed_unbounded_store", "", "flat_store");
+    assert!(line.contains("output=none") && line.contains("program=0000000000000000") && line.contains("detail=-"), "{line}");
+}
+
+/// One retake after the map work, and no more: the map moved once, the second try passes; it moved again, the refusal stands; a
+/// control and any other refusal run the map work never.
+#[cfg(test)]
+#[test]
+fn a_map_change_between_declaration_and_check_takes_one_retake() {
+    #[derive(Default)]
+    struct Run { attempts: u32, applied: u32, moves: u32 }
+    let run = |moves: u32, why: &'static str| {
+        let mut state = Run { moves, ..Run::default() };
+        let result = retake_on_map_change(&mut state, |s| {
+            s.attempts += 1;
+            if s.moves > 0 { s.moves -= 1; Err(why) } else { Ok(7u32) }
+        }, |s| s.applied += 1);
+        (result, state.attempts, state.applied)
+    };
+    assert_eq!(run(0, "cpu_write_mapping_changed"), (Ok(7), 1, 0));
+    assert_eq!(run(1, "cpu_write_mapping_changed"), (Ok(7), 2, 1));
+    assert_eq!(run(2, "cpu_write_mapping_changed"), (Err("cpu_write_mapping_changed"), 2, 1));
+    assert_eq!(run(1, "resource_missing_backing"), (Err("resource_missing_backing"), 1, 0));
+}
+
 impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamCompute<C, P, W> {
-    fn note_unknown_dispatch(at: &At, cx: &mut Ctx<'_>, why: &'static str) {
+    fn note_unknown_dispatch(at: &At, program: u64, cx: &mut Ctx<'_>, why: &'static str) {
         cx.unrun.raise(why);
         if cx.unrun.is_live() && cx.io.arena.visibility().is_ok() {
+            unbounded_blocker_line(at, program, u32::MAX, "dispatch", "note_unknown_dispatch", why, why);
             match cx.images.with_history(&mut |history| {
                 history.block(super::resource::Blocker::Possible(super::resource::UnresolvedDestination {
                     at: *at, output: u32::MAX, descriptor: None,
@@ -10176,11 +10391,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
     fn note_writes(&mut self, at: &At, addr: u64, program: u64, regs: &Regs, cx: &mut Ctx<'_>, cause: &'static str) {
         let user_sgprs = (regs.get(Space::Sh, REG_RSRC2) >> 1) & 0x1F;
         if user_sgprs > MAX_USER_SGPRS {
-            return Self::note_unknown_dispatch(at, cx, "dispatch_user_sgprs");
+            return Self::note_unknown_dispatch(at, program, cx, "dispatch_user_sgprs");
         }
         let analysed = match self.plan(cx.io.arena, program, addr, regs.get(Space::Sh, REG_RSRC2), tid_seeds(regs)) {
             Ok(a) => a,
-            Err(e) => return Self::note_unknown_dispatch(at, cx, e.verdict),
+            Err(e) => return Self::note_unknown_dispatch(at, program, cx, e.verdict),
         };
         let plan = &analysed.plan;
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
@@ -10351,13 +10566,24 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         .map(|len| (GuestRange { base: *base, len }, false)), *why),
                 };
                 let unchanged = mark.is_some_and(|mark| cx.io.arena.range_mark() == Some(mark));
-                let reach = if let Some(descriptor) = &descriptor {
-                    resolver.classify(*at, descriptor).ok()
-                } else if unchanged {
-                    maybe_reach.and_then(|(r, exact)| resolver.buffer_or_allocation(r, exact).ok())
-                } else {
-                    None
-                }.unwrap_or(super::resource::Destination::Unbounded);
+                let kind = match &s {
+                    Store::Buffer(_) => "buffer",
+                    Store::Image(..) => "image",
+                    Store::Unknown(_) => "unknown",
+                    Store::UnknownAt(..) => "unknown_at",
+                };
+                let reach = match decide_reach(
+                    descriptor.is_some(), unchanged, kind,
+                    || resolver.classify(*at, descriptor.as_ref().expect("a descriptor is present when classify runs")),
+                    || probe_classify_unbounded(descriptor.as_ref().expect("a descriptor is present when classify runs"), cx.io.arena, &*cx.images),
+                    || maybe_reach.map(|(r, exact)| resolver.buffer_or_allocation(r, exact)),
+                ) {
+                    Ok(reach) => reach,
+                    Err((branch, detail)) => {
+                        unbounded_blocker_line(at, program, output as u32, kind, branch, detail, why);
+                        super::resource::Destination::Unbounded
+                    }
+                };
                 blockers.push(super::resource::Blocker::Possible(super::resource::UnresolvedDestination {
                     at: *at, output: output as u32, descriptor, reach, inputs: Arc::from([]), why,
                 }));
@@ -10395,6 +10621,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         if let Some(mut blockers) = blockers {
             if let Some(why) = analysed.unbounded_store {
+                unbounded_blocker_line(at, program, u32::MAX, "code", "analysed_unbounded_store", why, why);
                 blockers.push(super::resource::Blocker::Possible(super::resource::UnresolvedDestination {
                     at: *at, output: u32::MAX, descriptor: None,
                     reach: super::resource::Destination::Unbounded, inputs: Arc::from([]), why,

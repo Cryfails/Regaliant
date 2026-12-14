@@ -4595,6 +4595,68 @@ fn admit_pixel_storage<P: rdna::seal::EvaluationPolicy>(
     rdna::consume_decision!(P, evaluation, "draw.program.pixel_storage_order.consume", result)
 }
 
+/// A T# held in `held_forms` forms in one draw (`seam::forms_of`, the asked form counted): the first two have the plain and the array purposes
+/// (`Purpose::array_of`), the third has its own (`Purpose::third_of`). A form past what the device's table holds is refused. `layout_purposes`
+/// (`bindless::layout_form_purposes`, which clones the layout sizes) is asked only from the third form on, so the bind of a T# in one or two
+/// forms pays nothing for it. A device report that holds fewer than three (`bindless::form_purposes` over made-up sizes) refuses the third.
+fn forms_refused(held_forms: usize, layout_purposes: impl FnOnce() -> usize) -> bool {
+    held_forms > 2 && held_forms > layout_purposes()
+}
+
+/// The purpose a T# is bound with in `form`, from the purpose its use has in the first place: the place of the form among the forms of `t` in the
+/// group's keys (`seam::view_place`) picks the plain, array or third purpose (`Purpose::form_of`). A place past the third refuses by name.
+fn form_purpose<'a>(
+    purpose: super::bindless::Purpose, keys: impl Iterator<Item = &'a ([u32; 8], ViewForm)>, t: [u32; 8], form: ViewForm,
+) -> Result<super::bindless::Purpose, &'static str> {
+    purpose.form_of(super::issue::seam::view_place(keys, t, form)).ok_or(super::images::name::IMAGE_VIEW_FORMS_DIFFER)
+}
+
+#[cfg(test)]
+#[test]
+fn n20lz_a_third_view_form_of_one_t_binds_its_own_purpose_and_a_form_past_the_layout_refuses() {
+    use super::bindless::{Purpose, form_purposes, layout_form_purposes, FORM_PURPOSES};
+    use rdna::translate::ImageDim::{D2Array, CubeArray};
+    let t = [9u32; 8];
+    let held = [(t, ViewForm::Unset), (t, ViewForm::As(D2Array))];
+    // A third form: its place is 2 and its purpose is the third family's, for sampled and storage.
+    let third = ViewForm::As(CubeArray);
+    let keys = [(t, ViewForm::Unset), (t, ViewForm::As(D2Array)), (t, third)];
+    assert_eq!(form_purpose(Purpose::Sampled, keys.iter(), t, third), Ok(Purpose::SampledThird));
+    assert_eq!(form_purpose(Purpose::Storage, keys.iter(), t, third), Ok(Purpose::StorageThird));
+    assert_eq!(form_purpose(Purpose::DepthRead, keys.iter(), t, third), Ok(Purpose::DepthReadThird));
+    // Must change nothing: the first and second forms keep the plain and array purposes, with or without the third held beside them.
+    for group in [&held[..], &keys[..]] {
+        assert_eq!(form_purpose(Purpose::Sampled, group.iter(), t, ViewForm::Unset), Ok(Purpose::Sampled));
+        assert_eq!(form_purpose(Purpose::Sampled, group.iter(), t, ViewForm::As(D2Array)), Ok(Purpose::SampledArray));
+        assert_eq!(form_purpose(Purpose::Storage, group.iter(), t, ViewForm::As(D2Array)), Ok(Purpose::StorageArray));
+    }
+    // Another T# in the group has its own places.
+    let other = [(t, ViewForm::Unset), ([1u32; 8], ViewForm::As(D2Array))];
+    assert_eq!(form_purpose(Purpose::Sampled, other.iter(), [1u32; 8], ViewForm::As(D2Array)), Ok(Purpose::Sampled));
+    // A fourth form has no place: named refusal.
+    assert_eq!(form_purpose(Purpose::Sampled, keys.iter(), t, ViewForm::Mixed), Err(super::images::name::IMAGE_VIEW_FORMS_DIFFER));
+    // The count: one and two forms never ask the layout; three ask it and pass on a layout of three; the fourth refuses; a made-up layout of two refuses the third.
+    let never = || -> usize { panic!("the layout is asked from the third form on") };
+    assert!(!forms_refused(1, never));
+    assert!(!forms_refused(2, never));
+    assert!(!forms_refused(3, || FORM_PURPOSES));
+    assert!(forms_refused(4, || FORM_PURPOSES));
+    assert!(forms_refused(3, || 2));
+    assert!(!forms_refused(2, || 2));
+    // A real group's count through `seam::forms_of` (the asked form counted), over this device's layout and over a made-up smaller one.
+    let count = |keys: &[([u32; 8], ViewForm)], form| super::issue::seam::forms_of(keys.iter(), t, form);
+    assert_eq!(count(&held, third), 3);
+    assert!(!forms_refused(count(&held, third), layout_form_purposes));
+    assert!(forms_refused(count(&keys, ViewForm::Mixed), layout_form_purposes), "four forms refuse on the full layout");
+    let mut small = super::bindless::table_sizes(0, 0);
+    let storage = (0..tr::BINDLESS_BINDINGS as usize).find(|&b| tr::bindless_binding_shape(b as u32).is_some_and(|s| s.1 == 2)).unwrap();
+    small[storage] = 3; // the null slot and two usable slots: two forms of one T#
+    assert_eq!(form_purposes(&small), 2);
+    assert!(forms_refused(count(&held, third), || form_purposes(&small)), "the third form refuses on a layout that holds two");
+    assert!(!forms_refused(count(&held, ViewForm::Unset), || form_purposes(&small)), "two forms still bind on it");
+    assert!(forms_refused(count(&held, third), || form_purposes(&[])), "a layout that holds none");
+}
+
 /// The texture the T# `t` names, fetched for the draw whose group is `g`: made once for every binding of the draw that
 /// names it (`table_uses`: what a table's instructions do with its entries, merged with the plain bindings' of the same T#),
 /// refused when it is a target of the draw or aliases one (the draw's own depth target is read in its read-only form).
@@ -4606,9 +4668,9 @@ fn bind_texture(
     if g.textures.iter().any(|(k, _)| *k == (t, form)) {
         return Ok(());
     }
-    // A T# held in three forms of one draw: the bindless key has two view purposes per T# (`Purpose::array_of`), so no key is left for the third
-    // (`seam::second_view`). Vulkan has no limit here: the third needs a purpose of its own in the bindless table, which is not this unit's.
-    if super::issue::seam::forms_of(g.textures.iter().map(|(k, _)| k), t, form) > 2 {
+    // A T# held in three forms of one draw: the third has a purpose of its own in the bindless table (`Purpose::third_of`, `seam::view_place`). A form
+    // past what this device's table holds (`bindless::layout_form_purposes`, asked only from the third form on: it clones the layout sizes) is refused.
+    if forms_refused(super::issue::seam::forms_of(g.textures.iter().map(|(k, _)| k), t, form), super::bindless::layout_form_purposes) {
         return Err(super::images::name::IMAGE_VIEW_FORMS_DIFFER);
     }
     // Every operation of both stages on this T# in this form (a T# bound in two stages is made once; one read in both forms, as a
@@ -11214,7 +11276,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         let depth = group.depth_read.contains(&t) || depth_image;
                         let (layout, purpose) = sampled_layout(depth, group.held_layout(s.image));
                         // The array form of a T# the draw also reads as a plain image: a key of its own.
-                        let purpose = if super::issue::seam::second_view(group.textures.iter().map(|(k, _)| k), t, form) { purpose.array_of() } else { purpose };
+                        let purpose = form_purpose(purpose, group.textures.iter().map(|(k, _)| k), t, form)?;
                         // The sRGB view of a force-degamma use is a view of its own, so a key of its own (`Purpose::srgb_of`).
                         let purpose = io.image_uses_of(res).view_purpose(purpose);
                         if program.bindless {
@@ -11256,7 +11318,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         put_image_class(io, res, &t, &mut data)?;
                         let form = io.image_uses_of(res).key_form();
                         let (_, s) = group.storage.iter().find(|(k, _)| *k == (t, form)).ok_or(refusal::BINDING_MISMATCH)?;
-                        let purpose = if super::issue::seam::second_view(group.storage.iter().map(|(k, _)| k), t, form) { super::bindless::Purpose::StorageArray } else { super::bindless::Purpose::Storage };
+                        let purpose = form_purpose(super::bindless::Purpose::Storage, group.storage.iter().map(|(k, _)| k), t, form)?;
                         if program.bindless {
                             data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, if s.is_null() { Bound::Null } else { Bound::Storage(s.view, super::bindless::Key::tsharp(&t, purpose)) }, Some(super::compute::image_num_class(Tsharp::decode(&t).format)?.code()))?;
                         } else {
@@ -11293,7 +11355,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                             } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == (t.raw, form)) {
                                 let depth = group.depth_read.contains(&t.raw) || s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
                                 let (layout, purpose) = sampled_layout(depth, group.held_layout(s.image));
-                                let purpose = if super::issue::seam::second_view(group.textures.iter().map(|(k, _)| k), t.raw, form) { purpose.array_of() } else { purpose };
+                                let purpose = form_purpose(purpose, group.textures.iter().map(|(k, _)| k), t.raw, form)?;
                                 let purpose = uses.view_purpose(purpose);
                                 known.push(super::bindless::TableEntry { index: k as u32, words: t.raw, view: s.view, layout, purpose, base: t.base });
                             } else {
@@ -12590,8 +12652,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     if g.storage.iter().any(|(k, _)| *k == (t, u.key_form())) {
                         continue;
                     }
-                    // Three forms of one T# in one draw: no bindless purpose is left for the third (`bind_texture`).
-                    if super::issue::seam::forms_of(g.storage.iter().map(|(k, _)| k), t, u.key_form()) > 2 {
+                    // Three forms of one T# in one draw: the third has a purpose of its own (`bind_texture`); a form past the device's table is refused.
+                    if forms_refused(super::issue::seam::forms_of(g.storage.iter().map(|(k, _)| k), t, u.key_form()), super::bindless::layout_form_purposes) {
                         return Err(super::images::name::IMAGE_VIEW_FORMS_DIFFER);
                     }
                     let forms = ImageUses { array_form: u.array_form, plain_form: u.plain_form, form: u.form, ..ImageUses::default() };

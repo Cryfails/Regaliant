@@ -2735,6 +2735,12 @@ fn take_device_view<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal
     rdna::consume_decision!(P, evaluation, "draw.target.device_view.consume", result)
 }
 
+/// Whether a view's result is the refusal of a sampled or storage 2D view of a volume made without `2D_VIEW_COMPATIBLE`
+/// (`createinfo::view2d_refusal`): the T# history now shows the game views that volume as 2D.
+fn refused_2d_view_of_volume<T>(view: &Result<T, &'static str>) -> bool {
+    matches!(view, Err(why) if *why == super::createinfo::VIEW_2D_OF_3D_NOT_COMPATIBLE)
+}
+
 fn view_region(base: u64, image: vk::Image, key: ViewKey) -> super::super::issue::allwhy::ImageRegion {
     super::super::issue::allwhy::ImageRegion { base, image, aspect: key.aspect, levels: key.levels,
         layers: key.layers, rect: None, samples: None }
@@ -2905,7 +2911,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             });
             return Err(name::IMAGE_CREATE);
         };
-        Self::view_recorded_with(evaluation, device, e, base, key, &mut self.contents.ledger.diagnostics)
+        let view = Self::view_recorded_with(evaluation, device, e, base, key, &mut self.contents.ledger.diagnostics);
+        // A sampled or storage 2D view of a volume the store made sparse (so with no `2D_VIEW_COMPATIBLE`) is refused here. The game has now viewed the
+        // volume at `base` as 2D: the next image made there takes the dense route (`sparse::attempt::volume_view2d_dense`). One set insert per refused
+        // view, never per frame.
+        if refused_2d_view_of_volume(&view) {
+            self.sparse_note_volume_view_2d(base);
+        }
+        view
     }
 
     pub(super) fn view_recorded(e: &mut Entry, base: u64, key: ViewKey, diagnostics: &mut D) -> Result<vk::ImageView, &'static str> {
@@ -4037,5 +4050,50 @@ mod fl_scratch_query_tests {
                 assert_eq!(scratch_query_route(&words, query(), offered), Ok(None));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod n20lz_view2d_tests {
+    use super::*;
+    use crate::gpu::native_frame::images::sparse::{attempt::volume_view2d_dense, make};
+
+    /// The refusal `view_in_with` gives a 2D view of a volume without the flag is the one the store notes; no other result is. The decision it feeds
+    /// (`volume_view2d_dense`) flips for that base only: the next image made there is dense, any other base and any other device report are as before.
+    #[test]
+    fn a_refused_2d_view_of_a_volume_notes_its_base_and_the_next_creation_is_dense() {
+        use super::super::createinfo::view2d_refusal;
+        let offered = crate::gpu::native_frame::images::view_offer_of(true, true, false);
+        let none = crate::gpu::native_frame::images::view_offer_of(true, false, false);
+        let mut state = make::State::default();
+        let (base, other) = (0x30_0000u64, 0x50_0000u64);
+        // A sparse volume (no flag) viewed as a sampled or storage 2D image: the refusal, noted.
+        let refused: Result<(), &'static str> = view2d_refusal(true, vk::ImageViewType::TYPE_2D, true, false).map_or(Ok(()), Err);
+        assert!(refused_2d_view_of_volume(&refused));
+        if refused_2d_view_of_volume(&refused) {
+            state.note_volume_viewed_2d(base);
+        }
+        // The next creation of that volume, with blocks the game left unbound: dense where the device offers the view, sparse where it does not.
+        assert!(volume_view2d_dense(true, &offered, true, state.volume_viewed_2d(base)));
+        assert!(!volume_view2d_dense(true, &none, true, state.volume_viewed_2d(base)));
+        // Before the note, and for another volume, a volume with unbound blocks stays sparse.
+        assert!(!volume_view2d_dense(true, &offered, true, state.volume_viewed_2d(other)));
+        assert!(!volume_view2d_dense(true, &offered, true, make::State::default().volume_viewed_2d(base)));
+    }
+
+    /// Must change nothing: a view that is made, a view of a volume that has the flag, a view of anything that is not a sampled or storage 2D view
+    /// of a volume, and every other refusal note nothing.
+    #[test]
+    fn every_other_view_result_notes_nothing() {
+        use super::super::createinfo::view2d_refusal;
+        let result = |volume, ty, sampled_or_storage, ok| view2d_refusal(volume, ty, sampled_or_storage, ok).map_or(Ok(()), Err);
+        assert!(!refused_2d_view_of_volume(&result(true, vk::ImageViewType::TYPE_2D, true, true)), "the volume has the flag");
+        assert!(!refused_2d_view_of_volume(&result(false, vk::ImageViewType::TYPE_2D, true, false)), "not a volume");
+        assert!(!refused_2d_view_of_volume(&result(true, vk::ImageViewType::TYPE_3D, true, false)), "a 3D view of a volume");
+        assert!(!refused_2d_view_of_volume(&result(true, vk::ImageViewType::TYPE_2D, false, false)), "an attachment view");
+        assert!(!refused_2d_view_of_volume(&Ok::<_, &'static str>(vk::ImageView::null())));
+        assert!(!refused_2d_view_of_volume(&Err::<(), _>(name::IMAGE_CUBE_UNSUPPORTED)));
+        assert!(!refused_2d_view_of_volume(&Err::<(), _>(name::IMAGE_FORMAT_USAGE)));
+        assert!(refused_2d_view_of_volume(&Err::<(), _>("image_view_2d_of_3d_image_not_compatible")));
     }
 }

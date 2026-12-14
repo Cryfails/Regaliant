@@ -96,6 +96,12 @@ impl<D: ImageDiagnostics> history::ConversionUpload for NativeImages<D> {
         if bytes.len != target.bytes.len {
             return Err("conversion_upload_byte_count");
         }
+        // A host receipt supplies contiguous bytes and their address. It has
+        // no separate source pitch. For an upload from another guest range,
+        // require Q to describe the source layout before pairing the rows.
+        if bytes.base != target.bytes.base {
+            return Err("conversion_upload_source_layout_unproven");
+        }
         if !io.rec.graphics_queue() && surface.aspect != vk::ImageAspectFlags::COLOR {
             return Err("conversion_upload_graphics_queue_required");
         }

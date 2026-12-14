@@ -122,7 +122,15 @@ impl DepthArrayRestore {
         let Resource::Image { id, surface, span } = source.resource else { return Err(bad) };
         let Resource::Image { id: target_id, surface: dst, span: dst_span } = target.resource else { return Err(bad) };
         let plane = DsPlane::of_aspect(dst.aspect).ok_or(bad)?;
-        if versions.identity(dst)? != target_id || (span.lo, span.first, span.count) != (dst_span.lo, dst_span.first, dst_span.count) {
+        let bound = if surface.image == dst.image {
+            // Growth removes the old image from the active table before
+            // creating the destination. Its retained view still identifies
+            // the exact source, subject to the current per-layer evidence.
+            versions.retained_identity(dst)?
+        } else {
+            versions.identity(dst)?
+        };
+        if bound != target_id || (span.lo, span.first, span.count) != (dst_span.lo, dst_span.first, dst_span.count) {
             return Err(bad);
         }
         let from = versions.layout(id, surface.aspect)?;
@@ -222,12 +230,9 @@ impl DepthArrayRestore {
 fn check_restore_window(layout: &history::ImageLayout, region: history::Region, span: Span) -> Result<(), &'static str> {
     layout.check_native_region(region)?;
     let bad = name::TARGET_DEPTH_LAYOUT_CHANGED;
-    let first = layout.native_layer_bytes(span.lo, span.first).ok_or(bad)?;
-    let last = layout.native_layer_bytes(span.lo, span.first + span.count - 1).ok_or(bad)?;
+    let window = depth_layer_window(layout, span.lo, span.first, span.count).ok_or(bad)?;
     let samples = u64::MAX >> (64 - layout.samples);
-    if region.rect.is_some() || region.samples.is_some_and(|mask| mask != samples) || region.bytes.base != first.base
-        || history::checked_end(region.bytes)? != history::checked_end(last)?
-    {
+    if region.rect.is_some() || region.samples.is_some_and(|mask| mask != samples) || region.bytes != window {
         return Err(bad);
     }
     Ok(())
@@ -247,6 +252,72 @@ fn depth_layer_window(layout: &history::ImageLayout, level: u32, first: u32, cou
     Some(GuestRange { base: head.base, len: end.checked_sub(head.base)? })
 }
 
+#[cfg(test)]
+#[test]
+fn n16f_depth_handoff_requires_every_current_d32_layer() {
+    use super::super::version::History;
+    use crate::gpu::native_frame::{detile::{NativeLayout, SurfaceDesc}, issue::seam::RangeMark};
+    use history::{Access, Backing, Batch, Content, ImageLayout, Resource, ResourceHistory, Storage, Timeline, VerifiedWrites};
+    use std::sync::Arc;
+
+    let base = 0x10c97b0000;
+    let native = Arc::new(NativeLayout::for_game(&SurfaceDesc { sw_mode: 24, format: 22,
+        width: 1024, height: 1024, levels: 1, slices: 4, linear_pitch: None }).unwrap());
+    let extent = vk::Extent3D { width: 1024, height: 1024, depth: 1 };
+    let aspect = vk::ImageAspectFlags::DEPTH;
+    let format = vk::Format::D32_SFLOAT;
+    let bytes = GuestRange { base, len: 4 * native.slice_size };
+    assert_eq!(bytes.len, 0x1000000);
+    let layout = Arc::new(ImageLayout { format, aspect, extent, layers: 4, samples: 1, stride: native.slice_size,
+        plane: bytes, layout: native, metadata: Arc::from([]) });
+    let backing = Backing { allocation: 1, storage: Storage::Owned { bytes, offset: 0, lifetime: 1 },
+        mark: RangeMark { map: 1, touched: 0, image: 0, cp: 0, copies: 0 }, watch: 1 };
+    let span = Span { base, lo: 0, hi: 0, first: 0, count: 4 };
+    let mut history = History::default();
+    let mut register = |handle, related| {
+        let surface = Surface { base, image: vk::Image::from_raw(handle), view: vk::ImageView::from_raw(handle),
+            format, aspect, image_aspect: aspect, extent };
+        let id = history.register(surface.image, related, layout.clone()).unwrap();
+        history.bind_view(id, surface).unwrap();
+        Region { resource: Resource::Image { id, surface, span }, bytes, rect: None, z: None, samples: None }
+    };
+    let source = register(1, None);
+    let Resource::Image { id, surface, .. } = source.resource else { unreachable!() };
+    let target = register(2, Some(id));
+    let op = |seq| Operation { at: compute::At { queue: 48, submit: 1, packet: seq * 4, seq },
+        batch: Batch { value: 1, timeline: Timeline::Queue(1) }, recording: 1, ordinal: 0 };
+    let access = Access::Gpu { op: op(9), usage: Use::TransferSrc };
+    let issue = |history: &mut History, layer, ids: &mut Vec<_>| {
+        let region = restore_cell(source, &layout, layer).unwrap();
+        let declaration = WriteDeclaration { op: op(u64::from(layer) + 1), output: 0,
+            usage: Use::TransferDst, reach: region, load: Coverage::None, overwrite: Coverage::Whole };
+        let store = Store { region, overwrite: Coverage::Whole, content: Content::Native, origin: None };
+        let mut writes = vec![RecordedWrite::fixture(declaration, backing.clip(region.bytes).unwrap(), store)];
+        history.publish(VerifiedWrites::check(&mut writes, |_| unreachable!()).unwrap(), &[], ids).unwrap();
+    };
+    let mut ids = Vec::new();
+    for layer in 0..3 {
+        issue(&mut history, layer, &mut ids);
+    }
+    let copy = |history: &History, run| DepthArrayRestore::plan(history, source, &[run], target, access, false, true);
+    assert_eq!(copy(&history, backing).unwrap_err(), hole::READ_BEFORE_WRITE);
+    issue(&mut history, 3, &mut ids);
+    history.set_active(surface.image, false);
+    assert_eq!(history.identity(surface), Err("resource_image_inactive"));
+    let direct = DepthArrayRestore::plan(&history, source, &[backing], source, access, false, false).unwrap();
+    assert!(!direct.needs_recording());
+    let restore = copy(&history, backing).unwrap();
+    assert_eq!(restore.recorded_ranges().collect::<Vec<_>>(), [(0, 4, None)]);
+    assert_eq!(restore.inputs().iter().map(|&(_, id)| id).collect::<Vec<_>>(), ids);
+    assert_eq!(restore.outputs.iter().map(|cell| cell.bytes.base).collect::<Vec<_>>(),
+        [base, base + 0x400000, base + 0x800000, base + 0xc00000]);
+
+    let trimmed = backing.clip(GuestRange { len: bytes.len - 1, ..bytes }).unwrap();
+    assert!(copy(&history, trimmed).is_err());
+    let other_storage = Backing { allocation: 2, ..backing };
+    assert!(copy(&history, other_storage).is_err());
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// The caller supplies current retained runs after arranging queue order.
     /// Close any graphics side scope before handing the receipts to publication.
@@ -261,7 +332,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let current = backing.next().ok_or("resource_missing_backing")?;
             if backing.next().is_some() { return Err(name::IMAGE_TWO_HOMES); }
             let version = self.image_content_history().revalidate(id, piece, current, access)?;
-            if let history::Producer::Gpu { ref write, .. } = version.producer {
+            if let history::Producer::Gpu { ref write, .. } = version.producer
+                && !producers.contains(&write.declaration().op)
+            {
                 producers.push(write.declaration().op);
             }
         }
@@ -273,10 +346,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
         }
-        for &(_, id) in plan.inputs() {
-            self.resource_history().retain(id, op.batch)?;
+        if !plan.needs_recording() {
+            for &(_, id) in plan.inputs() {
+                self.resource_history().retain(id, op.batch)?;
+            }
+            return Ok(());
         }
-        if !plan.needs_recording() { return Ok(()); }
         if !io.rec.graphics_queue() { return Err(depthcopy::QUEUE); }
         let mut jobs = Vec::with_capacity(plan.outputs.len());
         let mut inputs = plan.inputs().iter().peekable();
@@ -320,6 +395,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             jobs.push(ImageInitialization { reach, backing, stores });
         }
         if inputs.next().is_some() { return Err(name::TARGET_DEPTH_LAYOUT_CHANGED); }
+        for &(_, id) in plan.inputs() {
+            self.resource_history().retain(id, op.batch)?;
+        }
         record_image_initializations(io, op, &jobs, out, |io, _| self.record_depth_array_restore(io, plan))
     }
 

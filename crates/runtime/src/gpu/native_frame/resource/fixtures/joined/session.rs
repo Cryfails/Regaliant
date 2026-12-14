@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use parking_lot::Mutex;
 
+use crate::gpu::native_pass::direct::store::compute::ReplayExecutable;
 use crate::gpu::{self, native_frame as nf};
 use nf::{
     FlipSink,
@@ -28,6 +29,18 @@ use nf::{
 use super::capture::{CPU_OUTPUT, Case, Inputs, command_occurrences};
 use super::proof::{self, Observation};
 use super::{ADVANCED, QUEUES, REPLAY_PHASE, STARTUP_PHASE, backing, commands};
+
+/// The original executable of the game folder named by `RPERF_JOINED_GAME` (else `DS_GAME`).
+fn game_executable() -> Option<Arc<ReplayExecutable>> {
+    let folder = std::env::var_os("RPERF_JOINED_GAME")
+        .or_else(|| std::env::var_os("DS_GAME"))
+        .map(std::path::PathBuf::from);
+    let found = folder.as_deref().and_then(hdrless::executable_in);
+    if found.is_none() {
+        println!("joined: no readable eboot.bin (RPERF_JOINED_GAME or DS_GAME names the game folder): captures without a kernel map table keep their executable compute programs unregistered");
+    }
+    found
+}
 
 pub(super) struct Phases {
     start: Instant,
@@ -322,7 +335,11 @@ pub(super) fn replay(inputs: &Inputs, phases: &mut Phases) -> Replay {
     live::ensure_built_with_history(true).expect("build the native consumers and recorder");
     phases.startup("load prepared shaders");
     player::make_forms_wait().expect("load prepared draw forms");
-    let mut headerless = hdrless::Feed::new(&live::replay_keys().expect("prepared compute keys"));
+    // A saved program is registered only when one prepared form holds its complete code and recorded dispatch configuration. A
+    // capture with no kernel map table proves its executable code from the game's own executable (`RPERF_JOINED_GAME`, else `DS_GAME`,
+    // name the game folder); without it those programs stay unregistered by name.
+    let mut headerless = hdrless::Feed::with_prepared(live::replay_forms().expect("prepared compute forms"));
+    let executable = game_executable();
     let mut registered = BTreeSet::new();
     let window = pictures.then(|| {
         phases.startup("start production window");
@@ -390,8 +407,8 @@ pub(super) fn replay(inputs: &Inputs, phases: &mut Phases) -> Replay {
             device_wrote_calls = calls;
         }
         phases.replay(Some(frame), "register shaders");
-        let programs =
-            hdrless::pre_pass(save, frame).expect("find the recorded shader registrations");
+        let programs = hdrless::pre_pass_with_executable(save, frame, executable.clone())
+            .expect("find the recorded shader registrations");
         regfeed::register_all(&player::new_pairs(&mut registered, &programs.pairs));
         headerless
             .feed(&programs)

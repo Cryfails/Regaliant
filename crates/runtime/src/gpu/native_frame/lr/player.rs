@@ -771,7 +771,7 @@ impl<'a> LiveSteps<'a> {
 
     /// The programs frame `m` runs that no earlier frame registered, registered with the HLE's own call (the frame's memory is mapped now).
     fn register(&mut self, m: usize) -> Result<String, Failure> {
-        let found = hdrless::pre_pass(&self.save, m)?;
+        let found = hdrless::pre_pass_with_executable(&self.save, m, hdrless::mounted_executable())?;
         let fresh = new_pairs(&mut self.registered, &found.pairs);
         let mut line = format!("frame {m}: {}", regfeed::register_all(&fresh).line());
         self.headerless_waiting.push((m, found));
@@ -783,8 +783,8 @@ impl<'a> LiveSteps<'a> {
     /// registration keys are available, then use the same list for the session.
     fn register_headerless(&mut self) -> Result<String, Failure> {
         if self.headerless.is_none() {
-            let Some(store) = live::replay_keys() else { return Ok(String::new()) };
-            self.headerless = Some(hdrless::Feed::new(&store));
+            let Some(forms) = live::replay_forms() else { return Ok(String::new()) };
+            self.headerless = Some(hdrless::Feed::with_prepared(forms));
         }
         let feed = self.headerless.as_mut().expect("made above");
         let mut out = String::new();

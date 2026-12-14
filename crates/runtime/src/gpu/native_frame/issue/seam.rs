@@ -3972,6 +3972,12 @@ pub trait ShaderStore: ComputeStore {
     fn headerless_compute(&self) -> Vec<super::super::compute::ReplayKey> {
         Vec::new()
     }
+    /// The installed prepared compute forms a saved registration may be held by: the complete instruction words, the evidence
+    /// kind, the local size, the translation-relevant register bits and the partial-tail support of each (`ReplayForms::holds`).
+    /// A hash alone only indexes them. Empty without a store.
+    fn headerless_forms(&self) -> crate::gpu::native_pass::direct::store::compute::ReplayForms {
+        Default::default()
+    }
     /// Why the store input refused the dispatch whose packet is at `packet` (the name `storecap` wrote), when the
     /// store has no program for it: a miss then names what is missing instead of `store_miss`. None: not known.
     fn compute_refusal(&self, packet: u64) -> Option<&'static str> {

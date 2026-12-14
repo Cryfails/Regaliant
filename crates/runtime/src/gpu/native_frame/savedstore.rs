@@ -954,6 +954,10 @@ impl ShaderStore for Arc<SavedStore> {
     fn headerless_compute(&self) -> Vec<ReplayKey> {
         (**self).headerless_compute()
     }
+
+    fn headerless_forms(&self) -> crate::gpu::native_pass::direct::store::compute::ReplayForms {
+        (**self).headerless_forms()
+    }
 }
 
 impl ShaderStore for SavedStore {
@@ -1110,6 +1114,10 @@ impl ShaderStore for SavedStore {
 
     fn headerless_compute(&self) -> Vec<ReplayKey> {
         self.compute.replay_keys()
+    }
+
+    fn headerless_forms(&self) -> crate::gpu::native_pass::direct::store::compute::ReplayForms {
+        self.compute.replay_forms()
     }
 
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {

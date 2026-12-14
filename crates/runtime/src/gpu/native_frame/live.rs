@@ -8730,6 +8730,12 @@ pub(super) fn replay_keys() -> Option<Vec<super::compute::ReplayKey>> {
     loaded_store().map(|s| super::issue::seam::ShaderStore::headerless_compute(s.as_ref()))
 }
 
+/// The prepared compute forms of the loaded store, for the saved player's registrations (`hdrless::Feed::with_prepared`): a saved program
+/// is registered only when one translation of the store holds its complete code and recorded dispatch configuration.
+pub(super) fn replay_forms() -> Option<crate::gpu::native_pass::direct::store::compute::ReplayForms> {
+    loaded_store().map(|s| super::issue::seam::ShaderStore::headerless_forms(s.as_ref()))
+}
+
 /// Makes the live store's draws wait for their second forms (`true`, a replay) or hold back while they build (`false`, live play), once the
 /// store is loaded (`ensure_built`). False: no store is loaded yet. The no-game live replay sets it before its first draw.
 pub fn set_form_waits(waits: bool) -> bool {

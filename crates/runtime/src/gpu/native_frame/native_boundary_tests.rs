@@ -5351,7 +5351,7 @@ const TRACED: &[(&str, u32, &str, u8, u8)] = &[
     ("runtime/src/gpu/native_frame/lr/carry.rs", 378, "carry_block_unreadable", b'O', 1),
     ("runtime/src/gpu/native_frame/lr/carry.rs", 562, "carry_block_unreadable", b'O', 1),
     ("runtime/src/gpu/native_frame/lr/carry.rs", 613, "carry_block_unreadable", b'O', 1),
-    ("runtime/src/gpu/native_frame/lr/hdrless.rs", 278, "headerless_program_unread", b'O', 1),
+    ("runtime/src/gpu/native_frame/lr/hdrless.rs", 438, "headerless_program_unread", b'O', 1),
     ("runtime/src/gpu/native_frame/lr/player.rs", 47, "wait_word_unfound", b'O', 1),
     ("runtime/src/gpu/native_frame/lr/player.rs", 602, "wait_word_unfound", b'O', 1),
     ("runtime/src/gpu/native_frame/lr/regfeed.rs", 37, "shader_header_unread", b'O', 1),

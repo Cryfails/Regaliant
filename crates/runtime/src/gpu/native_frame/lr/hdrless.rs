@@ -294,6 +294,25 @@ pub fn pre_pass(save: &Arc<Save>, frame: usize) -> Result<FramePrograms, String>
     pre_pass_with_executable(save, frame, None)
 }
 
+/// The original executable of the game folder the running process mounted as `/app0` (a saved player), read once it exists. None: no
+/// folder, a game on its archive, or no readable `eboot.bin`; a save with no kernel map table then keeps its executable compute programs
+/// unregistered by name (`headerless_not_in_store`), never guessed.
+pub(crate) fn mounted_executable() -> Option<Arc<ReplayExecutable>> {
+    static KEPT: Mutex<Option<Arc<ReplayExecutable>>> = Mutex::new(None);
+    let mut kept = KEPT.lock();
+    if kept.is_none() {
+        let found = crate::hle::kernel::fs::resolve("/app0/eboot.bin")?;
+        let folder = found.zar.is_none().then(|| found.candidates.iter().find(|p| p.is_file())).flatten()?.parent()?.to_path_buf();
+        *kept = executable_in(&folder);
+    }
+    kept.clone()
+}
+
+/// The original executable of the game folder `folder` (`<folder>/eboot.bin`, read once per folder). None: it is missing or unreadable.
+pub(crate) fn executable_in(folder: &std::path::Path) -> Option<Arc<ReplayExecutable>> {
+    ReplayExecutable::read(folder).ok().map(Arc::new)
+}
+
 /// Walk the recorded dispatches using an untouched view of the captured code.
 /// The original game executable is optional when the save has kernel map evidence.
 pub(crate) fn pre_pass_with_executable(save: &Arc<Save>, frame: usize, executable: Option<Arc<ReplayExecutable>>) -> Result<FramePrograms, String> {

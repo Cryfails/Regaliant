@@ -95,6 +95,7 @@ pub(super) struct BufferAccess {
     pub reads: Option<Vec<(u32, u32)>>,
     pub writes: Option<Vec<(u32, u32, bool)>>,
     pub grids: Vec<BufferGrid>,
+    pub group_grids: Vec<BufferGroupGrid>,
 }
 
 #[derive(Clone, Copy)]
@@ -119,6 +120,32 @@ impl BufferGrid {
     }
 }
 
+/// One store per workgroup at x + pitch * y + bias. The scalar loads
+/// supplying pitch and bias are evaluated from the same block as the shader.
+#[derive(Clone, Copy)]
+pub(super) struct BufferGroupGrid {
+    groups: GroupStoreShape,
+    pitch: u32,
+    bias: u32,
+    formatted: bool,
+}
+
+impl BufferGroupGrid {
+    pub(super) fn initializes(
+        self, descriptor: crate::gpu::desc::Vsharp, byte_len: u64, block: &[u32],
+        groups: [u32; 3], local: [u32; 3], wave64: bool, whole: bool,
+    ) -> bool {
+        let Some((_, _, width, height)) = self.groups.rect(groups, local, wave64, whole) else { return false };
+        let format_ok = !self.formatted || rdna::format::gfx10(u16::from(descriptor.format))
+            .is_some_and(|format| !format.block && format.components() == 1 && format.bytes() == 4);
+        format_ok && descriptor.stride == 4 && descriptor.extent() >= byte_len
+            && u64::from(descriptor.index_limit()) * 4 >= byte_len
+            && block.get(self.bias as usize) == Some(&0)
+            && block.get(self.pitch as usize) == Some(&width)
+            && width.checked_mul(height).is_some_and(|words| u64::from(words) * 4 == byte_len)
+    }
+}
+
 /// Fixed raw accesses are independent of the values the shader processes.
 /// A store can also initialize its bytes when it postdominates entry and
 /// at least one lane stays live on every path to it.
@@ -127,6 +154,7 @@ pub(super) fn buffer_accesses(code: &[Inst], plan: &Plan, rsrc2: u32) -> Vec<Buf
         reads: (res.kind == rdna::analysis::ResKind::Buffer && !res.atomic && !res.formatted && !res.scalar).then(Vec::new),
         writes: (res.kind == rdna::analysis::ResKind::Buffer && !res.atomic && !res.formatted).then(Vec::new),
         grids: Vec::new(),
+        group_grids: Vec::new(),
     }).collect();
     for (index, ins) in code.iter().enumerate() {
         let Some(&(resource, _)) = plan.inst_res.get(&ins.pc) else { continue };
@@ -163,11 +191,18 @@ pub(super) fn buffer_accesses(code: &[Inst], plan: &Plan, rsrc2: u32) -> Vec<Buf
         }
     }
     if code.iter().any(|ins| buffer_grid_store(ins).is_some()) {
-        let _ = walk_store_states(code, rsrc2, false, |ins, st, guards| {
+        let group_loads = may_select_local_origin(code).then(|| rdna::translate::load_offsets(plan));
+        let _ = walk_store_states(code, rsrc2, group_loads.is_some(), group_loads.as_deref().map(|loads| (plan, loads)), |ins, st, guards| {
             let Some(formatted) = buffer_grid_store(ins) else { return };
             let Some(&(res, None)) = plan.inst_res.get(&ins.pc) else { return };
             if plan.resources[res].read || plan.resources[res].atomic { return; }
-            let Sym::Aff(address) = st.vgpr[usize::from(ins.buf_vaddr())] else { return };
+            let index = st.vgpr[usize::from(ins.buf_vaddr())];
+            if let (Sym::GroupIndex { x, y, bias, pitch }, [Guard::LocalOrigin(origin)]) = (index, guards)
+                && x != y && st.exact_origin == Some(*origin)
+            {
+                facts[res].group_grids.push(BufferGroupGrid { groups: GroupStoreShape { x, y, origin: *origin }, pitch, bias, formatted });
+            }
+            let Sym::Aff(address) = index else { return };
             let Some((axis, shift)) = address.grid() else { return };
             let grid = StoreShape { x: Grid { axis, shift, bound: None }, y: None, slice: Slice::Plane, level: Level::Base };
             if let Some(grid) = narrowed(grid, guards) {
@@ -366,6 +401,10 @@ enum Sym {
     Masked(u8, u32, u32),
     /// Logical right shift of the same kind of grid.
     Quotient(u8, u32, u32),
+    LoadWord(u32),
+    GroupWithBias(u8, u32),
+    GroupWithPitch(u8, u32),
+    GroupIndex { x: u8, y: u8, bias: u32, pitch: u32 },
 }
 
 /// (local_id[outer] << shift) + local_id[inner], before any mutation.
@@ -583,7 +622,8 @@ fn bound_of(s: Sym) -> Option<Bound> {
     match s {
         Sym::Aff(a) => a.as_const().map(Bound::Const),
         Sym::User(n) => Some(Bound::User(n)),
-        Sym::Unknown | Sym::LocalIndex(_) | Sym::Masked(..) | Sym::Quotient(..) => None,
+        Sym::Unknown | Sym::LocalIndex(_) | Sym::Masked(..) | Sym::Quotient(..)
+        | Sym::LoadWord(_) | Sym::GroupWithBias(..) | Sym::GroupWithPitch(..) | Sym::GroupIndex { .. } => None,
     }
 }
 
@@ -896,7 +936,7 @@ pub(super) fn prove_with_groups(
     insts: &[Inst], plan: &Plan, res: usize, rsrc2: u32, mut group_shapes: Option<&mut Vec<GroupStoreShape>>,
 ) -> Result<Vec<StoreShape>, &'static str> {
     let mut shapes = Vec::new();
-    walk_store_states(insts, rsrc2, group_shapes.is_some(), |i, st, guards| {
+    walk_store_states(insts, rsrc2, group_shapes.is_some(), None, |i, st, guards| {
         let name = i.base_name().unwrap_or("");
         if i.enc == Enc::Mimg && matches!(name, "image_store" | "image_store_mip")
             && plan.inst_res.get(&i.pc).is_some_and(|&(r, _)| r == res)
@@ -915,7 +955,8 @@ pub(super) fn prove_with_groups(
 }
 
 fn walk_store_states(
-    insts: &[Inst], rsrc2: u32, groups: bool, mut visit: impl FnMut(&Inst, &State, &[Guard]),
+    insts: &[Inst], rsrc2: u32, groups: bool, group_loads: Option<(&Plan, &[u32])>,
+    mut visit: impl FnMut(&Inst, &State, &[Guard]),
 ) -> Result<(), &'static str> {
     for i in insts {
         let name = i.name().unwrap_or("");
@@ -950,7 +991,8 @@ fn walk_store_states(
             }
             continue;
         }
-        if (groups && group_rule(i, name, &mut st))
+        if group_loads.is_some_and(|(plan, slots)| group_buffer_rule(i, name, &mut st, plan, slots))
+            || (groups && group_rule(i, name, &mut st))
             || scalar_or_vector_rule(i, name, &mut st)
         {
             continue;
@@ -994,6 +1036,52 @@ fn walk_store_states(
         }
     }
     Ok(())
+}
+
+fn group_buffer_rule(i: &Inst, name: &str, st: &mut State, plan: &Plan, slots: &[u32]) -> bool {
+    match (i.enc, name) {
+        (Enc::Smem, "s_load_dword" | "s_load_dwordx2") => {
+            let Some(&load) = plan.inst_load.get(&i.pc) else { return false };
+            let dest = usize::from(i.sdst());
+            let count = smem_width(name);
+            if dest + count > usize::from(rdna::OP_VCC_HI) + 1 || plan.loads[load].dwords != count as u32 {
+                return false;
+            }
+            st.forget_sgprs(dest, count);
+            for word in 0..count {
+                st.sgpr[dest + word] = Sym::LoadWord(slots[load] + word as u32);
+            }
+        }
+        (Enc::Sop2, "s_add_i32" | "s_add_u32" | "s_mul_i32") if i.sdst() <= rdna::OP_VCC_HI => {
+            let src = |operand: u16| st.sgpr.get(usize::from(operand)).copied().unwrap_or(Sym::Unknown);
+            let (a, b) = (src(i.ssrc0()), src(i.ssrc1()));
+            let (Sym::Aff(group), Sym::LoadWord(slot)) =
+                (if matches!(a, Sym::LoadWord(_)) { (b, a) } else { (a, b) }) else { return false };
+            let Aff { tg: Some(axis), tg_mul: 1, tid: None, add: 0, .. } = group else { return false };
+            let dest = usize::from(i.sdst());
+            st.forget_sgprs(dest, 1);
+            st.sgpr[dest] = if name == "s_mul_i32" { Sym::GroupWithPitch(axis, slot) } else { Sym::GroupWithBias(axis, slot) };
+        }
+        (Enc::Vop3, "v_bcnt_u32_b32") if !i.is_vop3b() => {
+            // The bit count writes only its VGPR. It cannot change the
+            // scalar halves that carry the group coordinates.
+            st.forget_vgprs(usize::from(i.vdst()), 1);
+        }
+        (Enc::Vop2, "v_add_u32" | "v_add_nc_u32") => {
+            let Ext::Sdwa(ext) = i.ext else { return false };
+            // Two scalar sources and a full unmodified dword in each field.
+            if ext >> 8 != 0x86_86_06 {
+                return false;
+            }
+            let a = st.sgpr.get((ext & 0xff) as usize).copied().unwrap_or(Sym::Unknown);
+            let b = st.sgpr.get(rdna::bits(i.w0, 9, 8) as usize).copied().unwrap_or(Sym::Unknown);
+            let (Sym::GroupWithBias(x, bias), Sym::GroupWithPitch(y, pitch)) =
+                (if matches!(a, Sym::GroupWithPitch(..)) { (b, a) } else { (a, b) }) else { return false };
+            st.set_vgpr(usize::from(i.vdst()), Sym::GroupIndex { x, y, bias, pitch });
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// The registers a scalar memory load writes (ISA, SMEM: `s_load_dword`, `x2`, `x4`, `x8`, `x16` dwords); a name not read is as

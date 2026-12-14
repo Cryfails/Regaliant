@@ -323,23 +323,28 @@ fn joined_fog_volume_saved_launches() {
         compute::{REG_NUM_THREAD_X, REG_PGM_LO, REG_RSRC2, REG_START_X, REG_USER_DATA, dispatch_seal, overwrite},
         file_host::Save, images::{ImageCensusOnly, NativeImages}, savefmt::BLOCK, storeproof, trace,
     };
-    use crate::hle::libs::agc_cmd::op::{DISPATCH_DIRECT, SET_SH_REG};
+    use crate::hle::libs::agc_cmd::op::{DISPATCH_DIRECT, LOAD_SH_REG_INDEX, SET_SH_REG};
     use std::{collections::BTreeMap, path::PathBuf};
 
     let saves = PathBuf::from(std::env::var_os("RPERF_JOINED_SAVES").expect("path to the capture directory"));
     let fog_word = 0x10089281;
     let reset_word = 0x100ef7f5;
+    let ambient_word = 0x10089261;
+    let histogram_word = 0x100889bd;
     for (name, media) in [("title-0e11cdec", 0), ("1-1-v1-0e11cdec", 175), ("4-2-v6-0e11cdec", 20)] {
         let dir = saves.join(name);
         let save = Save::open(&dir).unwrap();
+        let mut histogram_inputs_available = 0;
         for frame in 0..4 {
             let blocks = save.frame_blocks(frame).unwrap();
-            let read = |address: u64, len: usize| {
+            let captured = |address: u64, len: usize| {
                 let base = address & !(BLOCK - 1);
                 let offset = (address - base) as usize;
-                let block = save.raw_block(blocks[&base]).unwrap();
-                block[offset..offset + len].to_vec()
+                let block = save.raw_block(*blocks.get(&base)?).unwrap();
+                block.get(offset..offset + len).map(<[u8]>::to_vec)
             };
+            let read = |address, len| captured(address, len)
+                .unwrap_or_else(|| panic!("{name} frame {frame}: missing capture at {address:#x}+{len:#x}"));
             let words = |bytes: &[u8]| bytes.chunks_exact(4)
                 .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect::<Vec<_>>();
             let records = trace::parse(&std::fs::read(dir.join(format!("cmd-{frame}.nftrace"))).unwrap()).unwrap();
@@ -349,6 +354,8 @@ fn joined_fog_volume_saved_launches() {
                 Some((*queue, <[u32; 3]>::try_from(seed.sh.get(first..first + 3)?).ok()?))
             }).collect();
             let mut launches = Vec::new();
+            let mut ambient = None;
+            let mut histogram = None;
             for record in records.iter().filter(|record| record.kind != trace::KIND_SUBMISSION_START) {
                 let mut sh = BTreeMap::new();
                 let mut packets = record.words.as_slice();
@@ -371,11 +378,44 @@ fn joined_fog_volume_saved_launches() {
                                 start[(register - REG_START_X) as usize] = value;
                             }
                         }
-                    } else if opcode == DISPATCH_DIRECT && body.len() == 4
-                        && sh.get(&REG_PGM_LO).is_some_and(|&word| word == reset_word || word == fog_word)
+                    } else if opcode == LOAD_SH_REG_INDEX && record.queue == u32::MAX
+                        && let [low, high, count] = body
                     {
-                        launches.push((record.queue, record.base, sh.clone(), <[u32; 4]>::try_from(body).unwrap(),
-                            starts.get(&record.queue).copied()));
+                        let addr = u64::from(*low) | (u64::from(*high) << 32);
+                        let len = u64::from(*count) * 8;
+                        let base = addr & !(BLOCK - 1);
+                        if addr % 8 == 0 && addr - base + len <= BLOCK
+                            && let Some(&hash) = blocks.get(&base)
+                        {
+                            let table = save.raw_block(hash).unwrap();
+                            let start = (addr - base) as usize;
+                            if let Some(data) = table.get(start..start + len as usize) {
+                                for pair in data.chunks_exact(8) {
+                                    let register = u32::from_le_bytes(pair[..4].try_into().unwrap());
+                                    let value = u32::from_le_bytes(pair[4..].try_into().unwrap());
+                                    sh.insert(register, value);
+                                    if (REG_START_X..REG_START_X + 3).contains(&register)
+                                        && let Some(start) = starts.get_mut(&record.queue)
+                                    {
+                                        start[(register - REG_START_X) as usize] = value;
+                                    }
+                                }
+                            }
+                        }
+                    } else if opcode == DISPATCH_DIRECT && let Ok(args) = <[u32; 4]>::try_from(body) {
+                        let start = starts.get(&record.queue).copied();
+                        match sh.get(&REG_PGM_LO) {
+                            Some(&word) if word == reset_word || word == fog_word => {
+                                launches.push((record.queue, record.base, sh.clone(), args, start));
+                            }
+                            Some(&word) if word == ambient_word => {
+                                assert!(ambient.replace((sh.clone(), args, start)).is_none());
+                            }
+                            Some(&word) if word == histogram_word => {
+                                assert!(histogram.replace((sh.clone(), args, start)).is_none());
+                            }
+                            _ => {}
+                        }
                     }
                     packets = next;
                 }
@@ -391,6 +431,57 @@ fn joined_fog_volume_saved_launches() {
             assert_eq!(reset_start, &Some([0; 3]));
             assert_eq!(fog_start, &Some([0; 3]));
             let threads = |regs: &BTreeMap<u32, u32>| std::array::from_fn(|axis| regs[&(REG_NUM_THREAD_X + axis as u32)]);
+            let (ambient, [x, y, z, initiator], start) = ambient.expect("captured ambient shadow initializer");
+            assert_eq!(initiator, 0x41);
+            let local = threads(&ambient);
+            let ambient_code = words(&read(u64::from(ambient_word) << 8, 0x6d8));
+            let (code, plan) = analyse_words(&ambient_code, ambient[&REG_RSRC2], local);
+            let &(out, None) = plan.inst_res.get(&0x6cc).expect("captured ambient store binding") else {
+                panic!("the initializer must bind its output directly");
+            };
+            assert!(!plan.resources[out].read);
+            let shape = storeproof::prove(&code, &plan, out, ambient[&REG_RSRC2]).unwrap();
+            let whole = overwrite::whole_groups(start.unwrap(), false, true);
+            let rects = |groups| storeproof::dispatch_rects(&shape, &[], groups, local, whole, (0, 1))
+                .into_iter().map(|(_, _, rect)| rect);
+            assert!(storeproof::rects_cover(rects([x, y, z]), 1920, 1080));
+            assert!(!storeproof::rects_cover(rects([x, y - 1, z]), 1920, 1080));
+
+            let (histogram, [x, y, z, initiator], start) = histogram.expect("captured histogram initializer");
+            assert_eq!(initiator, 0x41);
+            let local = threads(&histogram);
+            let histogram_code = words(&read(u64::from(histogram_word) << 8, 0x1ac));
+            let (code, plan) = analyse_words(&histogram_code, histogram[&REG_RSRC2], local);
+            let &(out, None) = plan.inst_res.get(&0x1a0).expect("captured histogram store binding") else {
+                panic!("the histogram initializer must bind its output directly");
+            };
+            let user_table = u64::from(histogram[&REG_USER_DATA]) | (u64::from(histogram[&(REG_USER_DATA + 1)]) << 32);
+            let histogram_input = (|| {
+                let constants = u64::from_le_bytes(captured(user_table, 8)?.try_into().ok()?);
+                let descriptor = words(&captured(constants.checked_add(0xa0)?, 16)?);
+                let address_words = words(&captured(constants.checked_add(0x10)?, 8)?);
+                Some((crate::gpu::desc::Vsharp::decode_bound(&descriptor), address_words))
+            })();
+            if let Some((descriptor, address_words)) = histogram_input {
+                histogram_inputs_available += 1;
+                let mut block = vec![u32::MAX; rdna::translate::sgpr_data_dwords(&plan) as usize];
+                let slot = rdna::translate::load_offsets(&plan)[plan.inst_load[&0x164]] as usize;
+                block[slot..slot + 2].copy_from_slice(&address_words);
+                let writes = storeproof::buffer_accesses(&code, &plan, histogram[&REG_RSRC2]);
+                let whole = overwrite::whole_groups(start.unwrap(), false, true);
+                let initializes = |block: &[u32], groups, wave64| writes[out].group_grids.iter().any(|grid| {
+                    grid.initializes(descriptor, descriptor.extent(), block, groups, local, wave64, whole)
+                });
+                assert!(initializes(&block, [x, y, z], true),
+                    "{name} frame {frame}: {} group stores, launch {:?}, local {local:?}, {descriptor:?}",
+                    writes[out].group_grids.len(), [x, y, z]);
+                assert!(!initializes(&[], [x, y, z], true));
+                assert!(!initializes(&block, [x, y - 1, z], true));
+                assert!(!initializes(&block, [x, y, z], false));
+                block[slot + 1] += 1;
+                assert!(!initializes(&block, [x, y, z], true));
+            }
+
             let reset_code = words(&read(u64::from(reset_word) << 8, 16));
             let (code, reset_plan) = analyse_words(&reset_code, reset[&REG_RSRC2], threads(reset));
             assert_eq!(dispatch_seal::immediate_dword(&code, &reset_plan), Some((0, 0)));
@@ -427,6 +518,15 @@ fn joined_fog_volume_saved_launches() {
             uncovered[7].1.3 -= 1;
             NativeImages::<ImageCensusOnly>::package_c_volume_refill(full.clone(), full[..8].to_vec(), uncovered);
         }
+        // The other snapshots do not retain the histogram's command-time
+        // constant tables. They still exercise both image coverage proofs.
+        let expected = match name {
+            "title-0e11cdec" => 4,
+            "1-1-v1-0e11cdec" => 0,
+            "4-2-v6-0e11cdec" => 3,
+            _ => unreachable!(),
+        };
+        assert_eq!(histogram_inputs_available, expected);
     }
 }
 

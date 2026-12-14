@@ -5483,14 +5483,28 @@ impl ImageStore for LockedImages {
         let proof = if self.shared.arena.resource_providers.get().is_some() {
             super::draw::color_pass::attachment_replacement(regs, slot)
         } else { None };
-        let mut g = self.shared.lock_images();
-        self.caller(&mut *g.0);
-        let (surface, clear) = if let (Some(at), Some(proof), StoredImages::Native(images)) = (self.occurrence, proof, &mut g.0) {
-            let op = io.rec.begin_resource_operation(at, 0)?;
-            images.bind_proved_color_output(io, regs, slot, begin, op, proof)?
-        } else {
-            g.0.color_pass_target(io, regs, slot, begin)?
+        let (result, writes) = {
+            let mut g = self.shared.lock_images();
+            self.caller(&mut *g.0);
+            if let Some(at) = self.occurrence && self.shared.arena.resource_providers.get().is_some()
+                && let StoredImages::Native(images) = &mut g.0
+            {
+                images.capture_initializations(at, |images| {
+                    if let Some(proof) = proof {
+                        let op = io.rec.begin_resource_operation(at, 0)?;
+                        images.bind_proved_color_output(io, regs, slot, begin, op, proof)
+                    } else {
+                        images.color_pass_target(io, regs, slot, begin)
+                    }
+                })
+            } else {
+                (g.0.color_pass_target(io, regs, slot, begin), Vec::new())
+            }
         };
+        for mut writes in writes {
+            io.rec.publish_resource_writes(&mut writes, None, &mut Vec::new())?;
+        }
+        let (surface, clear) = result?;
         Self::fetched(&mut self.fetched, Ok(surface)).map(|surface| (surface, clear))
     }
 

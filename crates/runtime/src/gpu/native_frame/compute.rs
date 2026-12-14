@@ -3542,7 +3542,7 @@ impl DispatchWrites {
     fn prepare(
         cx: &mut Ctx<'_>, at: At, cb: vk::CommandBuffer, bound: &[Bound],
         exact: Option<(usize, ExactBufferWrite)>, volume: Option<(usize, overwrite::VolumeCell)>,
-        analysed: &Analysed, launch: &overwrite::Launch<'_>, wave64: bool,
+        analysed: &Analysed, launch: &overwrite::Launch<'_>, wave64: bool, scalar_block: Option<&[u32]>,
         whole_volume: bool, descriptors: &[Option<Vsharp>], evidence: Option<&dyn DispatchEvidence>,
         proof: super::resource::BindingProof,
     ) -> Result<Self, &'static str> {
@@ -3565,9 +3565,14 @@ impl DispatchWrites {
             });
             let singleton = launch.whole_groups && launch.groups == [1; 3] && launch.local == [1; 3];
             let descriptor = descriptors[*res].filter(|&v| fixed_buffer_descriptor(v));
-            let initialise_grid = descriptor.is_some_and(|v| analysed.buffer_accesses[*res].grids.iter().any(|grid| {
-                grid.initializes(v, placed.range.len, launch.user, launch.groups, launch.local, launch.whole_groups)
-            }));
+            let initialise_grid = descriptor.is_some_and(|v| {
+                let accesses = &analysed.buffer_accesses[*res];
+                accesses.grids.iter().any(|grid| {
+                    grid.initializes(v, placed.range.len, launch.user, launch.groups, launch.local, launch.whole_groups)
+                }) || scalar_block.is_some_and(|block| accesses.group_grids.iter().any(|grid| {
+                    grid.initializes(v, placed.range.len, block, launch.groups, launch.local, wave64, launch.whole_groups)
+                }))
+            });
             let clips = if let Some(write) = complete {
                 vec![(write.range(), true)]
             } else if initialise_grid {
@@ -9297,7 +9302,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
             }
             let proof = guarded.as_ref().map_or(super::resource::BindingProof::Prepared(op), |guard| guard.proof.clone());
-            Some(DispatchWrites::prepare(cx, *at, cb, &bound, exact, volume_cell, &analysed, &ovw, wave64,
+            // Deferred scalar loads have no proved CPU words in this block.
+            let scalar_block = (jobs.is_empty() && !run_all).then_some(block.as_slice());
+            Some(DispatchWrites::prepare(cx, *at, cb, &bound, exact, volume_cell, &analysed, &ovw, wave64, scalar_block,
                 whole_volume, &buffer_descriptors, self.dispatch_evidence.as_deref(), proof).map_err(Why::new)?)
         } else {
             None

@@ -2579,6 +2579,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         } else if WHAT_IF && let Some(visit) = &mut shadow {
             visit.check(CLEAR_JOB, slot as u8, Outcome::NotApplicable("color_target_uncompressed"), Some(target.base));
         }
+        if self.initialization_at.is_some() && target.format == vk::Format::R16G16B16A16_SFLOAT
+            && !target.compressed && target.mip == 0 && self.refill_view_owed(surface.base, (0, 0), layers)
+        {
+            self.register_bound_surface(surface)?;
+        }
         let refill = if let Some(output) = output {
             match output.reach.resource {
                 recorded::Resource::Image { surface: declared, span, .. }

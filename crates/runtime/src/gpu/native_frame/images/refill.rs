@@ -1745,10 +1745,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let alias_only_sync = !rec.alias.is_empty() && rec.alias_plain(&want);
         let mut plan = Plan { alias_only_sync, ..Plan::default() };
         if composing.is_none() && self.retirement.live_retire && !D::SAVED_REPLAY
-            && e.format == vk::Format::R32_UINT && e.aspect == vk::ImageAspectFlags::COLOR
+            && (e.format == vk::Format::R32_UINT
+                || (self.initialization_at.is_some() && e.format == vk::Format::R16G16B16A16_SFLOAT))
+            && e.aspect == vk::ImageAspectFlags::COLOR
             && e.samples == 1 && !e.compressed() && !e.volume && !e.stale
             && e.image != vk::Image::null()
-            && layout.elem_log2 == 2 && !layout.repack && !want.is_empty()
+            && !layout.repack && !want.is_empty()
         {
             for &(level, layer) in &want {
                 let Some(window) = take_reach(&mut Evaluation::<SealOff>::off(), e, level, layer,
@@ -1884,6 +1886,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Some(image) = plan.fill_image {
             let entry = self.active.surfaces.get(&base).filter(|e| e.image == image)
                 .ok_or(name::IMAGE_TWO_HOMES)?;
+            if entry.format == vk::Format::R16G16B16A16_SFLOAT {
+                self.record_color_fill_initializer(io, base, image, &plan.cells)?;
+                return self.refill_served(io, base, plan, 0);
+            }
             io.rec.image_use(image, entry.aspect, Use::TransferDst);
             let cmd = io.rec.cmd();
             if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
@@ -1990,9 +1996,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn refill_native_word(&self, arena: &dyn Arena, entry: &Entry, cell: &Cell) -> Option<u32> {
         let (base, _) = entry.range?;
         let layout = entry.layout.as_ref().ok()?;
-        if entry.format != vk::Format::R32_UINT || entry.aspect != vk::ImageAspectFlags::COLOR
+        if entry.aspect != vk::ImageAspectFlags::COLOR
             || entry.samples != 1 || entry.compressed() || entry.volume || entry.stale
-            || entry.image == vk::Image::null() || layout.elem_log2 != 2 || layout.repack
+            || entry.image == vk::Image::null() || layout.repack
         {
             return None;
         }
@@ -2013,7 +2019,78 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 return None;
             }
         }
-        self.refill_clear_word(arena, bytes)
+        let word = self.refill_clear_word(arena, bytes)?;
+        match (entry.format, layout.elem_log2, word) {
+            (vk::Format::R32_UINT, 2, _) | (vk::Format::R16G16B16A16_SFLOAT, 3, 0) => Some(word),
+            _ => None,
+        }
+    }
+
+    fn record_color_fill_initializer(
+        &mut self, io: &mut Io<'_>, base: u64, image: vk::Image, cells: &[Cell],
+    ) -> Result<(), &'static str> {
+        use super::depth_layout::planes::{ImageInitialization, record_image_initializations};
+        use crate::gpu::native_frame::resource::{
+            Access, ClearValue, Content, Evidence, Producer, Resource, Store,
+        };
+        let at = self.initialization_at.ok_or("resource_initialization_order_unavailable")?;
+        let ordinal = io.rec.begin_texture_lifetime(at)?;
+        let mut writes = Vec::new();
+        let result = (|| {
+            let op = io.rec.write_claims()?.operation(at, ordinal)?;
+            let access = Access::Gpu { op, usage: Use::TransferSrc };
+            let (id, surface) = self.contents.ledger.history.registered_surface(image, vk::ImageAspectFlags::COLOR)
+                .ok_or("resource_image_identity_changed")?;
+            let layout = self.image_content_history().layout(id, surface.aspect)?;
+            let entry = &self.active.surfaces[&base];
+            let mut jobs = Vec::with_capacity(cells.len());
+            let mut ranges = Vec::with_capacity(cells.len());
+            for cell in cells {
+                // Validate again in the real recording. A later or unordered
+                // fill must never stand in for another part of the cell.
+                if self.refill_native_word(io.arena, entry, cell) != Some(0) {
+                    return Err(name::IMAGE_TWO_HOMES);
+                }
+                let reach = crate::gpu::native_frame::ranges::image_cell(id, layout, surface, cell.level, cell.layer)?;
+                let mut stores = Vec::new();
+                let mut backing = Vec::new();
+                let content = Content::Clear(ClearValue::Color { format: surface.format, words: [0; 4] });
+                let runs = self.resource_backing(io.arena, reach)?;
+                self.image_content_history().inspect(reach, &runs, access, &mut |region, evidence| {
+                        let Evidence::Version(version) = evidence else { return Err(name::IMAGE_TWO_HOMES) };
+                        if !matches!(version.region.resource, Resource::Buffer(_))
+                            || !matches!(version.producer, Producer::Gpu { .. })
+                            || version.content != Content::Clear(ClearValue::Fill(0))
+                        {
+                            return Err(name::IMAGE_TWO_HOMES);
+                        }
+                        let run = runs.iter().find_map(|run| run.clip(region.bytes).ok())
+                            .ok_or("resource_missing_backing")?;
+                        backing.push(run);
+                        stores.push(Store { region, overwrite: Coverage::Whole, content, origin: Some(version.id) });
+                        Ok(())
+                })?;
+                jobs.push(ImageInitialization { reach, backing, stores });
+                ranges.push(vk::ImageSubresourceRange {
+                    aspect_mask: surface.aspect, base_mip_level: cell.level, level_count: 1,
+                    base_array_layer: cell.layer, layer_count: 1,
+                });
+            }
+            record_image_initializations(io, op, &jobs, &mut writes, |io, cb| {
+                io.rec.image_use(image, surface.aspect, Use::TransferDst);
+                if let Some(why) = io.rec.failed() { return Err(why); }
+                if io.rec.cmd() != cb { return Err("resource_transfer_recording_changed"); }
+                for range in ranges {
+                    io.rec.clear_color_image(cb, image, range, vk::ClearColorValue { float32: [0.0; 4] });
+                }
+                Ok(())
+            })
+        })();
+        let ended = io.rec.finish_texture_lifetime(false);
+        if !writes.is_empty() {
+            self.initialization_writes.push(writes);
+        }
+        result.and(ended)
     }
 
     /// The recording half of a refill, shared by the cell refill (`refill_run`) and the stencil plane's (`heldstencil.rs`): the device detile

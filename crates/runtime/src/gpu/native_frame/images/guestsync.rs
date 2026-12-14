@@ -2194,6 +2194,11 @@ mod tests {
             for layer in 0..4 {
                 publish_fixture_fill(&mut images, cell(layer), layer + 1, 0);
             }
+            // This color attachment footprint straddles two independent
+            // game fills. The first receipt alone cannot supply its load.
+            let cross = GuestRange { base: base + stride / 2, len: stride };
+            assert_eq!(images.refill_clear_word(&OrderedFills(1), cross), None);
+            assert_eq!(images.refill_clear_word(&OrderedFills(2), cross), Some(0));
             let plan = |images: &CensusImages| images.refill_plan(&OrderedFills(4), base, (0, 0), (0, 4),
                 TransferCaps::default(), &|| false).unwrap().unwrap();
             let mut recorder = ClearRecorder::default();

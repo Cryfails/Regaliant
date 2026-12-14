@@ -32,17 +32,27 @@
 //!   `+90245b`, the stencil override `+a579f0` and the target bounds `+912040`;
 //! * all 20 renderer sampler slots and the 25 other sampler constructor stores (45 call sites of `+902550`).
 //!
+//! Unit F3 closes the narrow items of F2: every value the title passes its own draw layer functions is recorded at the
+//! moment the title passes it, stack arguments included. The toolkit entry `+1d24b00` and the depth constructor read
+//! their stack slots through the trampoline's saved `rsp`; the raster and depth constructors keep their inputs in one
+//! process wide table (`presets`) keyed by what the setter is later given (the depth output address, the raster preset's
+//! whole content, found by pairing the constructor's entry and return hooks); the scissor template is read again at every
+//! hook that records its top bits; the alternate viewport keeps its extent word raw beside the extent the title makes of it.
+//!
 //! The groups install in this order: encoder, material, loader, draws, state, samplers, tables. A group is all or
 //! nothing, and the log line `NFRAME LIVE drawlayer install` carries the trampoline space left after each, so a group the
 //! arena cannot hold is named, never silently dropped. The flip line gains a second line, `NFRAME LIVE drawlayer sites`,
 //! with the hits of every site. Cost: one relaxed counter add per hook hit plus the hook's own work (see `handlers`).
 
 pub(crate) mod handlers;
+mod presets;
 mod rings;
 mod sites;
 pub(crate) mod state;
 #[cfg(test)]
 mod second_data_tests;
+#[cfg(test)]
+mod third_tests;
 #[cfg(test)]
 mod second_tests;
 #[cfg(test)]

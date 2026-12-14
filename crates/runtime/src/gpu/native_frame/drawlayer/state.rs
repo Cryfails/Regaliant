@@ -170,6 +170,22 @@ pub(crate) struct Viewport {
     pub z: [u32; 2],
     /// The alternate viewport (`+913f10`) set this one.
     pub alternate: bool,
+    /// The alternate viewport's extent word as the owner holds it (`owner+0x250`), whole, bits 14, 15, 30 and 31 included.
+    /// The title's function keeps only 14 bits of each half (`and 0x3fff`, `bextr` 14 bits at bit 16) and does nothing
+    /// with the other four (`ALTERNATE_IGNORED_BITS`), so the extent above is the title's own; the raw word is here so
+    /// those four bits are recorded, not dropped unseen.
+    pub alternate_word: Option<u32>,
+}
+
+/// The bits of the alternate viewport's extent word the title's own function ignores (bits 14 and 15 of the width half,
+/// 30 and 31 of the height half): `+913f10` extracts 14 bits at bit 0 and 14 bits at bit 16 and reads nothing else of it.
+pub(crate) const ALTERNATE_IGNORED_BITS: u32 = 0xc000_c000;
+
+impl Viewport {
+    /// The alternate extent word's bits the title ignores (zero when this is not an alternate viewport).
+    pub(crate) fn alternate_ignored(&self) -> u32 {
+        self.alternate_word.map_or(0, |word| word & ALTERNATE_IGNORED_BITS)
+    }
 }
 
 /// `1.0f32` and `0.0f32`: what `+911e70` stores as the Z scale and offset.
@@ -242,13 +258,21 @@ impl ClearEvent {
     }
 }
 
-/// A raster constructor call (`+902357`): its inputs, and the bias floats it returns negated.
+/// A raster constructor call (`+902350`): its inputs, and what it returned. The constructor returns its preset by value
+/// (the qword in `rax`, the two bias floats negated in `xmm0`); the caller stores both at the preset's address and the
+/// raster setter later states that address. The constructor's entry hook (`+902357`) sees the inputs, its return hook
+/// (`+9023b9`) sees the word, and the two are the same call because the function is a leaf (call order on one thread).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RasterInputs {
     pub mode: u32,
     pub cull: u32,
     /// The two bias floats the constructor was given (float bits).
     pub bias: [u32; 2],
+    /// The qword the constructor returned (preset `+0`). Zero in a receipt whose return was not seen.
+    pub word: u64,
+    /// Another call with other inputs returned the same word and bias bits (so the preset says the same, and which of the
+    /// two inputs built it is not known). The record keeps the newest inputs.
+    pub ambiguous: bool,
 }
 
 impl RasterInputs {
@@ -258,13 +282,26 @@ impl RasterInputs {
     }
 }
 
-/// A depth constructor call (`+90245b`): the four register selectors and the output address. The eight stack arguments
-/// the title passes are not read (the guest stack is never read); their content is in the prepared qwords the depth
-/// setter states.
+/// A depth constructor call (`+90245b`): the four register selectors, the output address and the eight stack arguments.
+/// The hook runs on the title thread after the function's three pushes, before it reads its stack arguments, so the
+/// slots are the title's own memory at the moment it reads them (`[rsp+0x20]` to `[rsp+0x58]` of the hooked instruction).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DepthInputs {
     pub output: u64,
     pub selectors: [u32; 4],
+    /// The eight stack argument slots, raw qwords. The function reads a dword of slots 0 to 5 and 7 and a byte of slot 6.
+    pub stack: [u64; 8],
+    pub stack_read: bool,
+}
+
+impl DepthInputs {
+    /// The values the function reads of its stack slots: the low dword of slots 0 to 5 and 7, the low byte of slot 6
+    /// (`movzx esi, byte [rsp+0x50]`).
+    pub(crate) fn stack_values(&self) -> [u32; 8] {
+        let mut values = self.stack.map(|slot| slot as u32);
+        values[6] &= 0xff;
+        values
+    }
 }
 
 /// The state the second part adds to an encoder's.
@@ -299,12 +336,20 @@ pub(crate) struct CbState {
     pub instances: Option<u32>,
 }
 
-/// The register arguments the SDK toolkit's draw functions were called with (six integer registers, raw).
+/// The arguments the SDK toolkit's draw functions were called with: six integer registers and the stack slots the function
+/// reads, all raw.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ToolkitArgs {
     pub seen: bool,
     /// `rdi, rsi, rdx, rcx, r8, r9`.
     pub regs: [u64; 6],
+    /// How many stack argument slots the function reads (from its code: `+1d21410` none, `+1d24b00` two, the dwords at
+    /// `[rbp+0x10]` and `[rbp+0x18]`).
+    pub stack_count: u8,
+    /// The slots, raw qwords read at entry (`[rsp+8]`, `[rsp+0x10]`); the function reads the low dword of each.
+    pub stack: [u64; 2],
+    /// The slots were read (false when the function has none, or the stack pointer was not known).
+    pub stack_read: bool,
 }
 
 /// What a draw outside the encoder layer adds to its record.
@@ -429,16 +474,30 @@ impl State {
 
     pub(crate) fn set_viewport(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
         let rect = [x0, y0, x1, y1];
-        self.viewport = Viewport { rect, scissor: rect.map(|v| v as u32 & 0x7fff), z: Z_RECT, alternate: false };
+        self.viewport = Viewport {
+            rect, scissor: rect.map(|v| v as u32 & 0x7fff), z: Z_RECT, alternate: false, alternate_word: None,
+        };
         self.view.scissor.writer = ScissorWriter::Viewport;
         self.view.scissor.rect = self.viewport.scissor;
         self.have |= VIEWPORT;
     }
 
-    /// `+913f10`: `(0, 0, width, height)` with the Z scale and offset 0.5, 0.5. The scissor is not touched.
-    pub(crate) fn set_alternate_viewport(&mut self, width: u32, height: u32) {
+    /// The top bits the title's scissor writers OR into their words, read from the template at the moment the writer ran
+    /// (`None`: the template could not be read, and the scissor says so by leaving `flags_read` as it was).
+    pub(crate) fn note_scissor_flags(&mut self, flags: Option<[u32; 2]>) {
+        if let Some(flags) = flags {
+            self.view.scissor.flags = flags;
+            self.view.scissor.flags_read = true;
+        }
+    }
+
+    /// `+913f10`: `(0, 0, width, height)` with the Z scale and offset 0.5, 0.5. The scissor is not touched. `word` is the
+    /// extent word the owner holds, whole; `width` and `height` are what the title makes of it.
+    pub(crate) fn set_alternate_viewport(&mut self, width: u32, height: u32, word: u32) {
         let rect = [0, 0, width as i32, height as i32];
-        self.viewport = Viewport { rect, scissor: rect.map(|v| v as u32 & 0x7fff), z: Z_ALTERNATE, alternate: true };
+        self.viewport = Viewport {
+            rect, scissor: rect.map(|v| v as u32 & 0x7fff), z: Z_ALTERNATE, alternate: true, alternate_word: Some(word),
+        };
         self.have |= VIEWPORT | ALT_VIEWPORT;
     }
 

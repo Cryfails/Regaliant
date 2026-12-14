@@ -56,28 +56,54 @@
 //!     the two toolkit sites (`+1d2163d`, `+1d2500d`); every other caller sets 1 after the draws.
 //!   - The toolkit draws (`+1d21410`, `+1d24b00` are the functions) set their state through AGC register packets, not
 //!     the encoder, so the entry hooks keep the six register arguments raw and the draw record says the state is in
-//!     packets (`DrawKind::ToolkitAuto` needs nothing from the encoder).
+//!     packets (`DrawKind::ToolkitAuto` needs nothing from the encoder). The entry hook runs on the title thread at the
+//!     function's first instruction (`55 48 89 e5 41 57`: `push rbp; mov rbp,rsp; push r15`), so the stack argument
+//!     slots are title memory the function reads itself a few instructions later: `[rbp+0x10]` and `[rbp+0x18]` are, at
+//!     entry, `[rsp+8]` and `[rsp+0x10]` (the return address is at `[rsp]`, and `push rbp` moves `rbp` 8 below it).
+//!     `+1d24b00` reads two (`mov r15d,[rbp+0x10]` and `mov esi,[rbp+0x18]` in its first ten instructions, compared with
+//!     each other like the `r8d`, `r9d` pair) and nothing else above its frame up to its last `ret` at `+1d24f91` and its
+//!     cold tail to `+1d25194`. `+1d21410` reads none: its body up to the `ret` at `+1d216ff` has no `[rbp+n]` with n above
+//!     8 and no `[rsp+n]` at all, so it takes only its six register arguments (`Site::detail`, `stack_args_of`).
 //!   - A draw that is not an encoder draw finds its encoder state by command buffer (`slot.command_buffer == rdi`).
 //! * State setters (`E` the encoder in `rdi` unless noted):
 //!   - `+912040` target bounds: `rsi` owner, width and height at `+0x264/+0x268`; the setter then jumps to the viewport
 //!     setter, whose hook (FE) records the rectangle.
 //!   - `+913f10` alternate viewport: owner `rsi`, taken when the byte at `+0x1e3` has bit 5, extent word at `+0x250`
 //!     (`w = (v & 0x3fff) + 1`, `h = ((v >> 16) & 0x3fff) + 1`), z scale and offset 0.5 and 0.5, scissor untouched.
+//!     What the title does with bits 14, 15, 30 and 31 of the word: nothing. The function loads it once (`mov r15d,[r14+0x250]`
+//!     at `+914031`), takes 14 bits at bit 16 with `bextr r14d,r15d,0xe10` (start 0x10, length 0x0e) and 14 bits at bit 0
+//!     with `and r15d,0x3fff`, and no other instruction of it reads the word (the layout is two 14 bit fields at bits 0 and
+//!     16, with the top two bits of each half unused). A scan of every function that tests the owner's flag byte `+0x1e3`
+//!     found no other reader. So the extent is the title's own; the hook also keeps the raw word and the four ignored bits
+//!     (`Viewport::alternate_word`, `alternate_ignored`).
 //!   - `+992fdf` scissor override: `rax` holds x0, x1, y0, y1 at `+0x3c/+0x40/+0x44/+0x48`, `r15` is `E`. The span is
 //!     `mov edi,[rax+0x3c]; mov edx,0x7fff`.
 //!   - `+ddb750` clip push and `+ddb990` clip pop: `rdi` the stack owner (begin `+0x1e8`, end `+0x1f0`, 16 byte entries
 //!     x0, x1, y0, y1), push `esi, ecx, edx, r8d = x0, x1, y0, y1` and holder `r9`, pop holder `rsi`; `E` is the qword
 //!     at the holder. A push intersects with the top entry (unsigned max of the low edges, min of the high); a pop shows
 //!     the entry below, or (0, 0x4000, 0, 0x4000) when the stack empties.
-//!   - Scissor top bits: every writer ORs `template & 0x80008000` into its words; the template is the 16 byte object at
-//!     eboot+0x2783420 (dwords 1 and 3), read once.
+//!   - Scissor top bits: every writer (the viewport setter `+911e70` at `+911f6b`, the override at `+992fd8`, the clip push
+//!     and pop in `+ddb8c5`, `+ddb9da`, `+ddba22`, `+ddcb63`) ORs `template & 0x80008000` into its words, dwords 1 and 3 of
+//!     the 16 byte object at eboot+0x2783420. The hooks read the template where the title reads it, every time. The
+//!     title writes it in exactly one place (`vmovdqu [rip+..],xmm0` at `+1d089ea`, inside the registry loader `+1d064b0`,
+//!     which has one caller at `+1d09619`, in the once guarded step `+1d09590` whose state word `0x334a8bc` only goes
+//!     0, 1, 2 and is never reset); the other ten references are reads. Reading it each time costs one 16 byte read and
+//!     makes no assumption about when that step has run.
 //!   - `+9133f0` clear: `esi` flags (bit 0 colour, 1 depth, 2 stencil), `edx` stencil, `xmm0.l0, xmm1.l0, xmm0.l1, xmm1.l1`
 //!     the colour, `xmm2.l0` the depth the title passes on as `1.0 - depth`; colour slots at `E+0x20..0x60`, depth owner
 //!     at `E+0xa0`.
-//!   - `+902357` raster constructor (`esi` mode, `edx` cull, `xmm0.l0` and `xmm1.l0` the two bias floats, returned negated
-//!     at preset `+8/+0xc`) and `+90245b` depth constructor (`rdi` output, `edx, ecx, r8d, r9d` four selectors and eight
-//!     stack arguments the title passes on the guest stack: those are not read, the same words are in the prepared
-//!     qwords the depth setter `+911ab0` states).
+//!   - `+902357` raster constructor entry (`esi` mode, `edx` cull, `xmm0.l0` and `xmm1.l0` the two bias floats). The
+//!     function (`+902350`) is a leaf that returns its preset by value: `rax` the word, `xmm0` the two floats negated, and
+//!     the caller stores both at the preset's address (`mov [rbx+0x128],rax; vmovlps [rbx+0x130],xmm0`). The return hook
+//!     `+9023b9` (`vxorps xmm0,xmm0,xmm1; or rax,rdx`, seven plain bytes before the `ret`) sees `rax` (low dword) and `rdx`
+//!     (high dword, already shifted), so the word is `rax | rdx`; paired with the entry hook of the same call on the same
+//!     thread it gives the inputs of every returned preset (`presets`). The raster setter's `rsi` is the address of that
+//!     stored preset (`[0x2f0a5f8]+0x128`), so the setter joins by the whole content (word and both bias bit patterns).
+//!   - `+90245b` depth constructor (`rdi` output, `edx, ecx, r8d, r9d` four selectors and eight stack arguments). The
+//!     hook is after the function's three pushes (`push rbp; push r14; push rbx` at `+902450`), so the stack slots are
+//!     `[rsp+0x20]` to `[rsp+0x58]` of the hooked instruction (slot 6 at `[rsp+0x50]` is read as a byte, the others as
+//!     dwords) and are read before the function reads them. The setter `+911ab0` is passed the output address
+//!     (`[0x2f0a5f8]+0x338`), which is the join key.
 //!   - `+a579f0` stencil override: `sil` replaces both stencil references.
 //! * Sampler stores. `+902550` (the sampler constructor, a pure function) has 45 call sites; after each the title stores the
 //!   two qwords it returned (`rax`, `rdx`) into a table. The 20 renderer slots are the sites that store into the table at
@@ -129,6 +155,8 @@ pub(crate) enum Hook {
     RasterCtor = 36,
     DepthCtor = 37,
     StencilOverride = 38,
+    // Unit F3.
+    RasterCtorReturn = 39,
 }
 
 /// Hooks are installed and refused by group, so one wrong fingerprint takes out only its group.
@@ -177,7 +205,9 @@ pub(crate) struct Site {
     /// Bit `i` set: the trampoline hands the handler `xmm<i>` (the clear and the raster constructor read them).
     pub xmm: u8,
     /// A number the handler needs about the site: a sampler store's base register (bits 16 and up) and displacement
-    /// (low 16 bits), the toolkit function a draw belongs to (0 or 1), the stage of an entry.
+    /// (low 16 bits), the toolkit function a draw belongs to (0 or 1, the low bit). For the two sites that read stack
+    /// argument slots (the toolkit entries and the depth constructor): the slot count in bits 8 to 15 and the byte offset
+    /// of the first slot from the hooked instruction's `rsp` in bits 16 and up (`stack_detail`, `stack_args_of`).
     pub detail: u32,
 }
 
@@ -201,6 +231,22 @@ pub(crate) const fn site(
     Site { hook, group, rva, len, hash, context, replay, xmm, detail }
 }
 
+/// The `detail` of a site that reads `count` stack argument slots starting `first` bytes above the hooked instruction's `rsp`.
+pub(crate) const fn stack_detail(count: u32, first: u32) -> u32 {
+    (count << 8) | (first << 16)
+}
+
+/// How many stack argument slots a site reads, and the byte offset of the first from the hooked instruction's `rsp`.
+/// `(0, 0)` for a site that reads none.
+pub(crate) fn stack_args_of(site: &Site) -> (usize, u64) {
+    if !matches!(site.hook, Hook::ToolkitEntry | Hook::DepthCtor) {
+        // Another hook's `detail` means something else (a sampler store's displacement, for one).
+        return (0, 0);
+    }
+    let count = ((site.detail >> 8) & 0xff) as usize;
+    if count == 0 { (0, 0) } else { (count, u64::from(site.detail >> 16)) }
+}
+
 const PROLOGUE: u64 = 0x82d7_5a35_aabe_38aa; // push rbp; mov rbp,rsp; push r15
 const PROLOGUE_R14: u64 = 0x82d7_5b35_aabe_3a5d; // push rbp; mov rbp,rsp; push r14
 
@@ -212,7 +258,7 @@ const fn entry(hook: Hook, rva: u64, hash: u64, body_len: usize, body_hash: u64)
 pub(crate) const FIRST_PART: usize = 18;
 
 /// Every site of every group: the first part's 18, then the second part's.
-pub(crate) const SITE_COUNT: usize = FIRST_PART + 77;
+pub(crate) const SITE_COUNT: usize = FIRST_PART + 78;
 
 pub(crate) static SITES: [Site; SITE_COUNT] = [
     entry(Hook::DrawAuto, 0x914510, PROLOGUE, 237, 0x00cb_ed1e_06ad_e225),
@@ -262,8 +308,8 @@ pub(crate) static SITES: [Site; SITE_COUNT] = [
     site(Hook::DrawToolkit, Group::Draws, 0x1d21659, 5, 0x7269de479f4a61e1, (0x1d21641, 29, 0x59c7988c7f5176c6), Replay::CallSite, 0, 0x0), // draw 1d21659
     site(Hook::DrawToolkit, Group::Draws, 0x1d25029, 5, 0xe29f1db4df5e7e32, (0x1d25011, 29, 0x1ce2c537aadc38d4), Replay::CallSite, 0, 0x1), // draw 1d25029
     site(Hook::DrawRect, Group::Draws, 0x913c7d, 5, 0x923275df67183e8c, (0x913c65, 29, 0x5ddfb55f5292530a), Replay::CallSite, 0, 0x0), // draw 913c7d
-    site(Hook::ToolkitEntry, Group::Draws, 0x1d21410, 6, 0x82d75a35aabe38aa, (0x1d21410, 96, 0x77d89a0312ba5041), Replay::Plain, 0, 0x0), // toolkit entry a
-    site(Hook::ToolkitEntry, Group::Draws, 0x1d24b00, 6, 0x82d75a35aabe38aa, (0x1d24b00, 96, 0x81df5739b0e91cb5), Replay::Plain, 0, 0x1), // toolkit entry b
+    site(Hook::ToolkitEntry, Group::Draws, 0x1d21410, 6, 0x82d75a35aabe38aa, (0x1d21410, 96, 0x77d89a0312ba5041), Replay::Plain, 0, stack_detail(0, 8)), // toolkit entry a: no stack argument
+    site(Hook::ToolkitEntry, Group::Draws, 0x1d24b00, 6, 0x82d75a35aabe38aa, (0x1d24b00, 96, 0x81df5739b0e91cb5), Replay::Plain, 0, stack_detail(2, 8) | 0x1), // toolkit entry b: two stack arguments
     site(Hook::SetBaseArgs, Group::Draws, 0x1d0b1c0, 5, 0xcca59e2e70016667, (0x1d0b1c0, 10, 0xeb2c146e1cfc352a), Replay::Plain, 0, 0x0), // set base args
     site(Hook::SetIndexBase, Group::Draws, 0xab61ff, 5, 0xfc26d2fc147a7a14, (0xab61e7, 29, 0xb0d0c7d0124f9b11), Replay::CallSite, 0, 0x0), // cb ab61ff
     site(Hook::SetIndexBase, Group::Draws, 0xad8e6f, 5, 0xd5d4864d3195db6a, (0xad8e57, 29, 0x46f4da2ed7154951), Replay::CallSite, 0, 0x0), // cb ad8e6f
@@ -280,7 +326,8 @@ pub(crate) static SITES: [Site; SITE_COUNT] = [
     site(Hook::ClipPop, Group::State, 0xddb990, 6, 0x82d75b35aabe3a5d, (0xddb990, 128, 0x31e32af73188b6a4), Replay::Plain, 0, 0x0), // clip pop
     site(Hook::Clear, Group::State, 0x9133f0, 6, 0x82d75a35aabe38aa, (0x9133f0, 96, 0x9c706b30cb541bc), Replay::Plain, 7, 0x0), // clear
     site(Hook::RasterCtor, Group::State, 0x902357, 7, 0xb1391b5cf3eb27cb, (0x902350, 114, 0x56df2ffa0d2b24bd), Replay::Plain, 3, 0x0), // raster ctor
-    site(Hook::DepthCtor, Group::State, 0x90245b, 6, 0x39a412d9e36effd, (0x902450, 255, 0xb9aab40b0d2b1c84), Replay::Plain, 0, 0x0), // depth ctor
+    site(Hook::DepthCtor, Group::State, 0x90245b, 6, 0x39a412d9e36effd, (0x902450, 255, 0xb9aab40b0d2b1c84), Replay::Plain, 0, stack_detail(8, 0x20)), // depth ctor: eight stack arguments
+    site(Hook::RasterCtorReturn, Group::State, 0x9023b9, 7, 0x5efe08f215166e05, (0x9023a2, 31, 0x9437b1ddffb0bbd9), Replay::Plain, 0, 0x0), // raster ctor return
     site(Hook::StencilOverride, Group::State, 0xa579f0, 6, 0x82d75a35aabe38aa, (0xa579f0, 64, 0xc13377845fef7b48), Replay::Plain, 0, 0x0), // stencil override
     site(Hook::Sampler, Group::Samplers, 0x9055d6, 7, 0x5d17705c39c80287, (0x9055c6, 23, 0x6a916e0aee18823), Replay::Plain, 0, 0x10000), // sampler 9055c6
     site(Hook::Sampler, Group::Samplers, 0x905610, 8, 0x7efb10287d7e9a59, (0x905600, 24, 0xac2812615b7efeeb), Replay::Plain, 0, 0x10010), // sampler 905600

@@ -26,6 +26,10 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 mod link;
+mod readiness;
+use super::prep::{Need, Variant};
+use readiness::{Inputs, Job, Key as PreKey, Priority};
+use std::sync::Arc;
 pub use link::LIST_TID;
 
 pub fn on() -> bool {
@@ -2856,61 +2860,53 @@ pub fn window_mark(name: &str) {
 /// number classes and batched mode.
 type PipeKey = (u64, bool, [u32; 3], u32, u64, bool);
 
-/// Compute pipelines built ahead of their first dispatch on worker threads: the executor looks at
-/// each submission's dispatches as it takes them (`Run::take`), and the first time it meets a
-/// program it starts that dispatch's pipeline on a worker; at the dispatch it takes the pipeline
-/// built, or waits for the one being built, instead of translating and compiling it on its own
-/// thread (~0.3-1 s a pipeline: each teleport's arrival stalled 70-635 ms a flip on them one by
-/// one, run -102603). The draws' graphics pipelines the same way (2026-12-01, NATIVE-DESIGN.md
-/// 8.1): the first time the look-ahead meets a pair of stages, that draw's pipeline is started on
-/// a worker (`DS_NATIVE_PREBUILD_GFX=0`: made at the draw on the executor's thread, as before).
-/// `DS_NATIVE_PREBUILD=0`: off; `DS_NATIVE_PREBUILD_WORKERS=<n>` the workers (default a quarter
-/// of the logical CPUs, 2 to 6).
+/// Only the lister publishes or destroys a completed pipeline. All producers share its pool.
 struct Prebuild {
-    tx: std::sync::mpsc::Sender<(PreKey, PreJob)>,
-    /// The preparation's jobs (`Run::start_prep`), taken when no look-ahead job waits.
-    tx_prep: std::sync::mpsc::Sender<(PreKey, PreJob)>,
-    done: std::sync::Arc<(parking_lot::Mutex<HashMap<PreKey, PreOut>>, parking_lot::Condvar)>,
-    /// Keys whose build a worker began or that the executor made itself (`take`): a job queued for
-    /// one is passed over.
-    claimed: std::sync::Arc<parking_lot::Mutex<HashSet<PreKey>>>,
-    inflight: HashSet<PreKey>,
-    /// Keys handed to the look-ahead's queue (`tx`) and to the background's (`tx_prep`) by
-    /// `begin`, each handed once.
-    front: HashSet<PreKey>,
-    back: HashSet<PreKey>,
-    /// The preparation's keys not yet taken (`take`), and those taken built.
-    prep_keys: HashSet<PreKey>,
+    workers: readiness::Workers,
+    boot: Instant,
+    held: HashMap<u64, Vec<Prediction>>,
+    // Startup eligibility is a prediction. Actual shader arrival may move the deadline.
+    on_activation: HashMap<u64, Vec<(Prediction, ForecastSlot)>>,
+    forecasts: BTreeMap<ForecastSlot, PreKey>,
+    serial: u64,
     prep_taken: u64,
-    /// The kept compute variants of programs the last run did not make, by program, held until
-    /// the title makes the program (`Run::start_made`, `prep_last_on`).
-    prep_cs: HashMap<u64, Vec<super::prep::Variant>>,
-    /// The kept graphics variants of a stage's program the last run did not make, by that
-    /// program, held until the title makes it (`Run::start_made`, `prep_last_gfx_on`); one whose
-    /// other stage's program is not made yet is held again by that one.
-    prep_gfx: HashMap<u64, Vec<super::prep::Variant>>,
-    /// The dispatches' general forms used while a variant was made (`general_on`), for the
-    /// pipelines' census.
     general_keys: HashSet<PipeKey>,
-    /// The background's jobs running below normal priority, by key: their worker's thread handle
-    /// (`take` raises it back while the executor waits for one), and the raises so far.
-    low: std::sync::Arc<parking_lot::Mutex<HashMap<PreKey, usize>>>,
-    raised: u64,
-    /// Programs the look-ahead has met (`Run::take`), the draws' pairs of stages (vertex and
-    /// pixel programs) and the last draw's pair.
     seen: HashSet<u64>,
-    seen_pairs: HashSet<(u64, u64)>,
-    last_pair: (u64, u64),
-    /// The dispatches' shapes the look-ahead has met (`cs_shape`: a program with its wave size,
-    /// group size and RSRC2) and the last one.
-    seen_shapes: HashSet<u64>,
-    last_shape: u64,
-    /// When each key was handed to the workers and by whom (`BEGUN_BY`): a wait's or an inline
-    /// build's cause in the hitch census (NATIVE-DESIGN.md 9 step 1).
-    began: HashMap<PreKey, (Instant, u8)>,
-    /// The last `take` found its key's job still queued, not begun by a worker (the executor makes
-    /// it): how long it had been queued and by whom (`BEGUN_BY`).
+    shapes: HashSet<(u64, bool, [u32; 3], u32)>,
+    seen_pairs: HashSet<(u64, Option<u64>)>,
     unbegun: Option<(Duration, u8)>,
+    late: u64,
+    substitutions: u64,
+    unserved: u64,
+    missing: u64,
+    queued: u64,
+    queue_time: Duration,
+    worker_time: Duration,
+    maintained_flip: Option<u64>,
+}
+
+type ForecastSlot = (bool, Option<Instant>, u64);
+
+#[derive(Clone)]
+struct Prediction {
+    variant: Variant,
+    need: Need,
+    optional: bool,
+}
+
+impl Prediction {
+    fn missing(&self, eligible: impl Fn(u64) -> bool) -> Option<u64> {
+        self.variant.programs().into_iter().flatten().find(|&id| !eligible(id))
+    }
+
+    fn latest(&self, activation: impl Fn(u64) -> Option<Instant>) -> Option<Instant> {
+        let [first, second] = self.variant.programs();
+        let first = activation(first?)?;
+        Some(match second {
+            Some(id) => first.max(activation(id)?),
+            None => first,
+        })
+    }
 }
 
 /// The threads waiting for a pipeline a worker builds (`Prebuild::take`).
@@ -2922,7 +2918,7 @@ fn pipe_building() -> bool {
     PIPE_WAITERS.load(Ordering::Relaxed) > 0 || ::native::exec::PIPE_PHASE.load(Ordering::Relaxed) != 0
 }
 
-/// Who handed a pipeline to the workers (`Prebuild::began`).
+/// Who handed a pipeline to the workers (`readiness::Trace`).
 const BEGUN_BY: [&str; 4] = ["the look-ahead", "the queued work at a miss", "the preparation", "the background (a variant swapped in once made)"];
 
 /// The hitch census (NATIVE-DESIGN.md 9 step 1): the executor's wait of `waited` for a pipeline a
@@ -2950,65 +2946,28 @@ fn note_pipe_inline(what: &str, made: Duration, translated: Duration, why: &str)
     hitch::note(hitch::Kind::Pipeline, mid, end, || format!("{what} on the executor's thread ({why})"));
 }
 
-/// A pipeline the workers build (`Prebuild`): a dispatch's by its key, a draw's by its key's hash
-/// (`gfx_key_hash`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum PreKey {
-    Cs(PipeKey),
-    Gfx(u64),
-}
-
-/// What a worker builds: a compute program with its spec, or a draw's stages with their specs and
-/// the state its pipeline bakes.
-enum PreJob {
-    Cs(&'static Prog, rdna::translate::Spec),
-    Gfx(Box<GfxJob>),
-    /// A variant kept from earlier runs, its programs read back on the worker (`prep`), and
-    /// whether the device has partitioned subgroups (`exact_marks`).
-    Prep(Box<super::prep::Variant>, bool),
-}
-
-struct GfxJob {
-    vs: &'static Prog,
-    vspec: rdna::translate::Spec,
-    ps: Option<(&'static Prog, rdna::translate::Spec)>,
-    desc: ::native::exec::GfxDesc,
-}
-
 enum PreOut {
     Cs(Result<::native::exec::Built, String>),
     Gfx(Result<::native::exec::BuiltGfx, String>),
-    /// A kept variant whose programs did not read back: made by the executor at its first use.
-    Missing,
 }
 
-/// A kept variant's pipeline, on a worker (`PreJob::Prep`): its programs read back, its specs made
-/// as the executor makes them (`cs_spec`, `gfx_specs_of`).
-fn build_prepared(f: &::native::exec::PipeFactory, v: &super::prep::Variant, part: bool) -> PreOut {
-    use super::prep::Variant as V;
-    match v {
-        V::Cs { prog, wave64, local, rsrc2, classes, batched } => {
-            // (A group the GPU cannot run, kept by a run before `shape_made`: never built.)
-            if !group_ok(*local) {
-                return PreOut::Missing;
-            }
-            let Some(p) = super::prep::program(*prog) else { return PreOut::Missing };
-            let spec = cs_spec(p, *wave64, *local, *rsrc2, classes, *batched, part);
-            PreOut::Cs(::native::exec::build_compute(f, p.hash, &p.insts, &p.plan, &spec))
-        }
-        V::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance, batched } => {
-            let Some(v) = super::prep::program(*vs) else { return PreOut::Missing };
-            let p = match ps {
-                Some(id) => match super::prep::program(*id) {
-                    Some(p) => Some(p),
-                    None => return PreOut::Missing,
-                },
-                None => None,
-            };
-            let (vspec, pspec) = gfx_specs_of(v, p, vclasses, pclasses, ps_state, *vs_wave64, *base_instance, *batched, part);
-            PreOut::Gfx(::native::exec::build_gfx(f, v.hash, p.map_or(0, |x| x.hash), (&v.insts, &v.plan, &vspec), p.zip(pspec.as_ref()).map(|(x, s)| (&x.insts[..], &x.plan, s)), desc))
-        }
-    }
+fn pipeline_key(variant: Variant) -> PreKey {
+    PreKey::Pipeline(Arc::new(variant))
+}
+
+type Classes = Vec<(usize, rdna::translate::NumClass)>;
+
+fn compute_recipe(d: &Disp, classes: &Classes, batched: bool) -> Variant {
+    Variant::Cs { prog: d.prog.id, wave64: d.wave64, local: d.local, rsrc2: d.rsrc2, classes: classes.clone(), batched }
+}
+
+fn graphics_recipe(vs: u64, ps: Option<u64>, p: &super::draws::Plan, vclasses: Classes, pclasses: Classes, batched: bool) -> Variant {
+    Variant::Gfx { vs, ps, vclasses, pclasses, desc: p.desc, ps_state: p.ps.clone(), vs_wave64: p.vs_wave64, base_instance: p.base_instance, batched }
+}
+
+fn graphics_hash(v: &Variant) -> u64 {
+    let Variant::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance, batched } = v else { unreachable!() };
+    gfx_key_hash(&(class_key(vclasses), class_key(pclasses), *vs, *ps, *desc, ps_state.clone(), *vs_wave64, *base_instance, *batched))
 }
 
 /// The lean loads (`Spec::lean_loads`): on unless `DS_NATIVE_LEAN_LOADS=0`.
@@ -3077,7 +3036,17 @@ fn wave_sg_max() -> usize {
     *N.get_or_init(|| std::env::var("DS_NATIVE_WAVESG_MAX_INSTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3000))
 }
 
-/// A compute pipeline's spec (`Run::pipe_spec`; the preparation's, `build_prepared`).
+fn live_compute_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, classes: &[(usize, rdna::translate::NumClass)], batched: bool, part: bool) -> rdna::translate::Spec {
+    let mut spec = cs_spec(prog, wave64, local, rsrc2, classes, batched, part);
+    if let Some((h, pc, reg)) = probe_spec() {
+        if h == prog.hash {
+            spec.probe = Some((pc, reg));
+        }
+    }
+    spec
+}
+
+/// A compute pipeline's spec (`Run::pipe_spec`; the preparation's, `readiness::Inputs::read`).
 pub(super) fn cs_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, classes: &[(usize, rdna::translate::NumClass)], batched: bool, partitioned: bool) -> rdna::translate::Spec {
     let mut spec = prog.spec.clone();
     spec.batched = batched;
@@ -3133,7 +3102,7 @@ fn note_count_spec(hash: u64, spec: &rdna::translate::Spec) {
 }
 
 /// A draw's stages' specs for its graphics pipeline (`Run::gfx_specs`; the preparation's,
-/// `build_prepared`).
+/// `readiness::Inputs::read`).
 #[allow(clippy::too_many_arguments)]
 fn gfx_specs_of(vs: &Prog, ps: Option<&Prog>, vclasses: &[(usize, rdna::translate::NumClass)], pclasses: &[(usize, rdna::translate::NumClass)], ps_state: &super::draws::PsState, vs_wave64: bool, base_instance: Option<u16>, batched: bool, partitioned: bool) -> (rdna::translate::Spec, Option<rdna::translate::Spec>) {
     let mut v = vs_spec_of(vs, vclasses, vs_wave64, base_instance, partitioned);
@@ -3356,158 +3325,65 @@ fn set_priority(low: bool) {
 }
 
 impl Prebuild {
-    fn start(f: ::native::exec::PipeFactory) -> Prebuild {
+    fn start(ex: &Exec) -> Prebuild {
         let n = std::env::var("DS_NATIVE_PREBUILD_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or_else(|| (std::thread::available_parallelism().map_or(8, |n| n.get()) / 4).clamp(2, 6));
         // (The background's jobs on `bg_max` workers at most, the others kept for the look-ahead's:
         // with every worker on a variant's ~0.4 s compile, its jobs built in 1-9 ms waited 0.4-1 s
         // in the queue, 329 waits for 21.5 s of a new player's walk, run -223540.
         // `DS_NATIVE_PREBUILD_BACKGROUND=<n>`: n.)
         let bg_max = std::env::var("DS_NATIVE_PREBUILD_BACKGROUND").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(n.saturating_sub(2)).clamp(1, n.max(1));
-        let bg = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (tx, rx) = std::sync::mpsc::channel::<(PreKey, PreJob)>();
-        let (tx_prep, prx) = std::sync::mpsc::channel::<(PreKey, PreJob)>();
-        let rx = std::sync::Arc::new(parking_lot::Mutex::new(rx));
-        let prx = std::sync::Arc::new(parking_lot::Mutex::new(prx));
-        let claimed: std::sync::Arc<parking_lot::Mutex<HashSet<PreKey>>> = Default::default();
-        let done: std::sync::Arc<(parking_lot::Mutex<HashMap<PreKey, PreOut>>, parking_lot::Condvar)> = std::sync::Arc::new((parking_lot::Mutex::new(HashMap::new()), parking_lot::Condvar::new()));
-        let low: std::sync::Arc<parking_lot::Mutex<HashMap<PreKey, usize>>> = Default::default();
-        for k in 0..n {
-            let (rx, prx, claimed, done, f, bg, low) = (rx.clone(), prx.clone(), claimed.clone(), done.clone(), f.clone(), bg.clone(), low.clone());
-            let _ = std::thread::Builder::new().name(format!("native-prebuild{k}")).spawn(move || {
-                use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION};
-                // SAFETY: a handle to this thread, kept for its life (`take` raises its priority).
-                let me = unsafe { OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, 0, GetCurrentThreadId()) } as usize;
-                // (The counter's rate measured here, not inside a build's timing.)
-                let _ = crate::gpu::threadcpu::tsc_hz();
-                loop {
-                    // (The look-ahead's jobs first, the background's when none waits and fewer than
-                    // `bg_max` workers have one.)
-                    let job = match rx.lock().try_recv() {
-                        Ok(j) => Some(j),
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
-                        Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                    };
-                    let (job, background) = match job {
-                        Some(j) => (j, false),
-                        None => {
-                            let took = if bg.fetch_add(1, Ordering::AcqRel) < bg_max { prx.lock().try_recv().ok() } else { None };
-                            match took {
-                                Some(j) => (j, true),
-                                None => {
-                                    bg.fetch_sub(1, Ordering::AcqRel);
-                                    match rx.lock().recv_timeout(Duration::from_millis(20)) {
-                                        Ok(j) => (j, false),
-                                        Err(RecvTimeoutError::Timeout) => continue,
-                                        Err(RecvTimeoutError::Disconnected) => return,
-                                    }
-                                }
-                            }
-                        }
-                    };
-                    let (key, job) = job;
-                    // (A job claimed when a worker begins it, not when it is queued: one the executor
-                    // reached first and made itself (`take`), or queued twice (a kept variant the
-                    // look-ahead queued too), is passed over. Claimed when queued, a job built in 0-1 ms
-                    // waited 40-66 ms at its use behind the queue, run -001644.)
-                    if !claimed.lock().insert(key) {
-                        if background {
-                            bg.fetch_sub(1, Ordering::AcqRel);
-                        }
-                        continue;
-                    }
-                    // (A background job's compile below normal priority, the game's threads first: a
-                    // kept variant is not needed within frames, the look-ahead's jobs are. The
-                    // executor waiting for one raises it back, `take`.)
-                    set_priority(background);
-                    if background && me != 0 {
-                        low.lock().insert(key, me);
-                    }
-                    // (The build's CPU time beside its wall time: a build from the store's record
-                    // took 9-102 ms at first visits where the store's part averages ~1.5 ms.)
-                    let (c0, w0) = (crate::gpu::threadcpu::own_cycles(), Instant::now());
-                    let mut r = match job {
-                        PreJob::Cs(prog, spec) => PreOut::Cs(::native::exec::build_compute(&f, prog.hash, &prog.insts, &prog.plan, &spec)),
-                        PreJob::Gfx(j) => PreOut::Gfx(::native::exec::build_gfx(&f, j.vs.hash, j.ps.as_ref().map_or(0, |x| x.0.hash), (&j.vs.insts, &j.vs.plan, &j.vspec), j.ps.as_ref().map(|(p, s)| (&p.insts[..], &p.plan, s)), &j.desc)),
-                        PreJob::Prep(v, part) => build_prepared(&f, &v, part),
-                    };
-                    let wall = w0.elapsed();
-                    let cpu = Duration::from_secs_f64(crate::gpu::threadcpu::ms(crate::gpu::threadcpu::own_cycles().wrapping_sub(c0)) / 1e3);
-                    let tr = match &mut r {
-                        PreOut::Cs(Ok(b)) => {
-                            b.cpu_in = cpu;
-                            b.translated_in
-                        }
-                        PreOut::Gfx(Ok(b)) => {
-                            b.cpu_in = cpu;
-                            b.translated_in
-                        }
-                        _ => Duration::ZERO,
-                    };
-                    if !background && wall >= Duration::from_millis(20) {
-                        static SLOW: AtomicU64 = AtomicU64::new(0);
-                        if SLOW.fetch_add(1, Ordering::Relaxed) < 80 {
-                            crate::info!("native exec: a worker's build for the look-ahead took {:.1} ms: its translation {:.1} ms, the thread's CPU time {:.1} ms ({} of the background's jobs running)", wall.as_secs_f64() * 1e3, tr.as_secs_f64() * 1e3, cpu.as_secs_f64() * 1e3, bg.load(Ordering::Relaxed));
-                        }
-                    }
-                    if background {
-                        low.lock().remove(&key);
-                        bg.fetch_sub(1, Ordering::AcqRel);
-                    }
-                    let (m, cv) = &*done;
-                    m.lock().insert(key, r);
-                    cv.notify_all();
-                }
-            });
+        let limits = readiness::Limits::new(n, bg_max);
+        let workers = readiness::Workers::start(ex, limits);
+        crate::info!("native exec: compute{} pipelines built ahead on {} workers, {} speculative at most (DS_NATIVE_PREBUILD)", if prebuild_gfx_on() { " and graphics" } else { "" }, limits.workers, limits.speculative);
+        Self {
+            workers, boot: Instant::now(), held: HashMap::new(), on_activation: HashMap::new(), forecasts: BTreeMap::new(), serial: 0,
+            prep_taken: 0, general_keys: HashSet::new(), seen: HashSet::new(), shapes: HashSet::new(),
+            seen_pairs: HashSet::new(), unbegun: None, late: 0, substitutions: 0, unserved: 0, missing: 0, queued: 0,
+            queue_time: Duration::ZERO, worker_time: Duration::ZERO, maintained_flip: None,
         }
-        crate::info!("native exec: compute{} pipelines built ahead of their first use on {n} workers, the background's on {bg_max} at most (DS_NATIVE_PREBUILD)", if prebuild_gfx_on() { " and graphics" } else { "" });
-        Prebuild { tx, tx_prep, done, claimed, inflight: HashSet::new(), front: HashSet::new(), back: HashSet::new(), prep_keys: HashSet::new(), prep_taken: 0, prep_cs: HashMap::new(), prep_gfx: HashMap::new(), general_keys: HashSet::new(), low, raised: 0, seen: HashSet::new(), seen_pairs: HashSet::new(), last_pair: (0, 0), seen_shapes: HashSet::new(), last_shape: 0, began: HashMap::new(), unbegun: None }
     }
 
-    /// Whether the look-ahead (`by` 0) or the queued work at a miss (1) should queue `key` for the
-    /// workers now (`tx`), or a variant for the background (3, `tx_prep`): not begun by a worker
-    /// nor queued there before (a kept variant still queued below is queued again here, the
-    /// worker that begins one of the two passing the other over). (`start` makes the workers.)
-    fn begin(&mut self, key: PreKey, by: u8) -> bool {
-        self.inflight.insert(key);
-        if self.claimed.lock().contains(&key) {
-            return false;
+    fn schedule(&mut self, prediction: Prediction) {
+        let latest = prediction.latest(super::prep::activation);
+        let due = prediction.need.deadline(self.boot, latest, prediction.optional);
+        // Untimed legacy and alternative forms follow all known deadlines.
+        let slot = (due.is_none(), due, self.serial);
+        if latest.is_none() && !prediction.optional && prediction.need.after_assets.is_some() {
+            if let Some(id) = prediction.missing(|id| super::prep::activation(id).is_some()) {
+                self.on_activation.entry(id).or_default().push((prediction.clone(), slot));
+            }
         }
-        let queued = if by == 3 { &mut self.back } else { &mut self.front };
-        if !queued.insert(key) {
-            return false;
-        }
-        self.began.insert(key, (Instant::now(), by));
-        true
+        self.forecasts.insert(slot, pipeline_key(prediction.variant));
+        self.serial += 1;
     }
 
-    /// The pipeline built for `key`, waiting for it while it is being built; None when none was
-    /// queued, or its job was still queued, not begun by a worker (the caller makes it, the job
-    /// passed over: `unbegun`).
-    fn take(&mut self, key: &PreKey) -> Option<(PreOut, Duration)> {
+    fn ready(&self, key: &PreKey) -> bool {
+        self.workers.queue.is_ready(key, Instant::now())
+    }
+
+    fn offer(&self, key: PreKey, priority: Priority, by: u8, make: impl FnOnce() -> Inputs) -> bool {
+        let now = Instant::now();
+        let expires = now.checked_add(Duration::from_secs(5));
+        if self.workers.queue.promote(&key, priority, expires, now) {
+            return false;
+        }
+        self.workers.offer(key, Job::Live(Box::new(make())), priority, expires, by)
+    }
+
+    /// A general or single form is temporary. If a worker cannot take the
+    /// preferred form, let stock demand build it instead of deferring forever.
+    fn defer(&self, key: PreKey, make: impl FnOnce() -> Inputs) -> bool {
+        if !self.workers.can_defer(&key) {
+            return self.workers.queue.contains(&key);
+        }
+        self.offer(key.clone(), Priority::Optional, 3, make) || self.workers.queue.contains(&key)
+    }
+
+    fn take(&mut self, key: &PreKey, inputs: &Inputs, ex: &Exec, first_use: Instant)
+        -> Option<(PreOut, Option<readiness::SharedBudget>, Duration, (Instant, u8))>
+    {
         self.unbegun = None;
-        if !self.inflight.contains(key) {
-            return None;
-        }
-        if self.claimed.lock().insert(*key) {
-            self.inflight.remove(key);
-            self.prep_keys.remove(key);
-            self.front.remove(key);
-            self.back.remove(key);
-            let (at, by) = self.began.remove(key).unwrap_or((Instant::now(), 2));
-            self.unbegun = Some((at.elapsed(), by));
-            return None;
-        }
         let t = Instant::now();
-        if let Some(&h) = self.low.lock().get(key) {
-            use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
-            // SAFETY: the handle of a worker, open for the run.
-            unsafe { SetThreadPriority(h as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) };
-            self.raised += 1;
-        }
-        let (m, cv) = &*self.done;
-        let mut g = m.lock();
-        // (Counted while it waits: the title's reads of GPU results wait on while a pipeline is
-        // being built, `alone_wait_writes`.)
         PIPE_WAITERS.fetch_add(1, Ordering::Relaxed);
         struct Waiting;
         impl Drop for Waiting {
@@ -3516,21 +3392,27 @@ impl Prebuild {
             }
         }
         let _waiting = Waiting;
-        loop {
-            if let Some(r) = g.remove(key) {
-                self.inflight.remove(key);
-                self.front.remove(key);
-                self.back.remove(key);
-                self.began.remove(key);
-                if self.prep_keys.remove(key) && !matches!(r, PreOut::Missing) {
+        match self.workers.take(key, inputs, ex, Duration::from_secs(60)) {
+            readiness::Take::Ready((out, charge), trace) => {
+                if trace.by == 2 {
                     self.prep_taken += 1;
                 }
-                return Some((r, t.elapsed()));
+                if let (Some(claimed), Some(ready)) = (trace.claimed, trace.ready) {
+                    self.queue_time += claimed.saturating_duration_since(trace.admitted);
+                    self.worker_time += ready.saturating_duration_since(claimed);
+                    self.late += (ready > first_use) as u64;
+                }
+                Some((out, charge, t.elapsed(), (trace.admitted, trace.by)))
             }
-            if t.elapsed() > Duration::from_secs(60) {
-                return None;
+            readiness::Take::Queued(trace) => {
+                self.queued += 1;
+                self.unbegun = Some((trace.admitted.elapsed(), trace.by));
+                None
             }
-            cv.wait_for(&mut g, Duration::from_millis(50));
+            readiness::Take::Miss => {
+                self.missing += 1;
+                None
+            }
         }
     }
 }
@@ -4855,9 +4737,6 @@ fn draw_items_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_DRAW_ITEMS").ok().as_deref() != Some("0"))
 }
-
-/// The look-ahead's program pair for a batched pipeline (`Run::take`'s `seen_pairs`).
-const ITEMS_PAIR: u64 = 0x4241_5443_4845_4421;
 
 /// Two draws' plans alike but for their arguments and the bytes those read (`Front::join_draw`):
 /// the pipeline's state, the dynamic state bit for bit, the targets, the indices.
@@ -8847,8 +8726,6 @@ pub(crate) fn note_cs_object(addr: u64, local: [u32; 3], rsrc2: u32) {
     }
 }
 
-/// A dispatch's shape for the look-ahead (`Prebuild::seen_shapes`): its program with its wave
-/// size, group size and RSRC2, the parts of its pipeline's key read without its records.
 /// Whether a compute group fits the GPU (1,024 threads, 1,024 x 1,024 x 64 at most, as on the
 /// PS5's): a larger one is a misread of ours, its dispatch refused (`dispatch`), noted where it
 /// is decoded (`shadow::group_note`). Built and run, such a pipeline hung the GPU: the device lost
@@ -8885,11 +8762,6 @@ pub(super) fn cs_objects_of(code: u64) -> String {
 
 /// Dispatches refused for a shape the title made no object in (`shape_made`).
 pub(super) static SHAPES_REFUSED: AtomicU64 = AtomicU64::new(0);
-
-fn cs_shape(pid: u64, wave64: bool, local: [u32; 3], rsrc2: u32) -> u64 {
-    let s = (local[0] as u64) | (local[1] as u64) << 11 | (local[2] as u64) << 22 | (wave64 as u64) << 33;
-    mix64(pid ^ mix64(s ^ (rsrc2 as u64).rotate_left(34)))
-}
 
 fn mix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -10225,8 +10097,174 @@ struct FStats {
     walked_r: u64,
 }
 
+// The front sends immutable shader/state hints without waiting for the order thread.
+// The submission refines them after the lister registers its views. Neither path touches
+// the command's ownership, descriptor bindings or execution order.
+struct AheadStage {
+    prog: &'static Prog,
+    writer: &'static Writer<'static>,
+    rec: RecRef,
+}
+
+impl AheadStage {
+    fn new(prog: &'static Prog, writer: &'static Writer<'static>, pre: &Arc<super::shadow::PreRec>) -> Self {
+        Self { prog, writer, rec: RecRef::new(pre.clone()) }
+    }
+
+    fn snapshot(prog: &'static Prog, writer: &'static Writer<'static>, rec: &RecRef) -> Self {
+        Self { prog, writer, rec: RecRef { pre: rec.pre.clone(), own: rec.own.clone() } }
+    }
+
+    fn classes(&self, l: &Lister) -> Classes {
+        let mut c = l.image_classes(&self.prog.layout, self.rec.words());
+        variant_entries(self.prog, self.writer, self.rec.words(), &self.rec.srcs().formats, self.rec.srcs().lod_counted, &mut c);
+        l.depth_entries(self.prog, self.rec.words(), &mut c);
+        c
+    }
+}
+
+struct Ahead {
+    form: Variant,
+    first: AheadStage,
+    pixel: Option<AheadStage>,
+    small: bool,
+}
+
+impl Ahead {
+    fn from_op(o: &Op) -> Option<Self> {
+        match o {
+            Op::Dispatch(d) => Some(Self {
+                form: compute_recipe(d, &Vec::new(), false),
+                first: AheadStage::snapshot(d.prog, d.w, &d.rec),
+                pixel: None,
+                small: matches!(d.groups, Groups::Direct(g) if g[1] == 1 && g[2] == 1 && (1..=::native::exec::RUN_SMALL).contains(&g[0]))
+                    && d.cond.is_none() && runs_on() && runs_for(d.prog.hash),
+            }),
+            Op::Draw(d) if prebuild_gfx_on() => Some(Self {
+                form: graphics_recipe(d.vs.0.id, d.ps.as_ref().map(|x| x.0.id), &d.plan, Vec::new(), Vec::new(), !d.item_of.is_empty()),
+                first: AheadStage::snapshot(d.vs.0, d.vs.1, &d.vs.2),
+                pixel: d.ps.as_ref().map(|x| AheadStage::snapshot(x.0, x.1, &x.2)),
+                small: false,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Compare all state that can change the recipe before copying records. A recycled view
+/// invalidates this hint filter. At use the lister always rechecks the resolved live inputs.
+#[derive(Default, Clone, PartialEq, Eq)]
+struct StageStamp {
+    indices: Vec<(u32, Option<rdna::translate::NumClass>)>,
+    variants: Classes,
+}
+
+impl StageStamp {
+    fn read(&mut self, p: &Prog, w: &Writer, rec: &RecRef, views: &[Vec<Option<rdna::translate::NumClass>>; 2]) {
+        use rdna::translate::native::HandleKind as H;
+        self.indices.clear();
+        self.variants.clear();
+        let words = rec.words();
+        for h in &p.layout.handles {
+            let count = match h.kind {
+                H::Sampler => continue,
+                H::Table { .. } => ::native::record::TABLE_LEN as usize,
+                _ => 1,
+            };
+            let storage = matches!(h.kind, H::Storage { .. } | H::StorageMips { .. });
+            let mut class = None;
+            let mut index = 0;
+            for k in 0..count {
+                index = words.get(h.at as usize + k).copied().unwrap_or(0);
+                class = views[storage as usize].get(index as usize).copied().flatten();
+                if class.is_some() {
+                    break;
+                }
+            }
+            // Depth ownership can depend on the view itself. Other handles with
+            // the same numeric class are interchangeable for this hint filter.
+            self.indices.push((if p.cmp_images != 0 { index } else { 0 }, class));
+        }
+        variant_entries(p, w, words, &rec.srcs().formats, rec.srcs().lod_counted, &mut self.variants);
+    }
+}
+
+#[derive(Default)]
+struct AheadFilter {
+    views: [Vec<Option<rdna::translate::NumClass>>; 2],
+    cs: crate::gpu::fx::Map<(u64, bool, [u32; 3], u32, bool), StageStamp>,
+    gfx: crate::gpu::fx::Map<(u64, Option<u64>, bool), Vec<(Variant, [StageStamp; 2])>>,
+    scratch: [StageStamp; 2],
+}
+
+impl AheadFilter {
+    fn register(&mut self, views: &[(u32, [u32; 8], View)]) {
+        for &(index, _, view) in views {
+            if index == 0 {
+                continue;
+            }
+            let table = &mut self.views[view.storage as usize];
+            let at = index as usize;
+            if table.len() <= at {
+                table.resize(at + 1, None);
+            }
+            table[at] = Some(view.class);
+        }
+    }
+
+    fn compute(&mut self, prog: u64, wave: bool, local: [u32; 3], rsrc2: u32, small: bool) -> bool {
+        let key = (prog, wave, local, rsrc2, small);
+        if self.cs.get(&key) == Some(&self.scratch[0]) {
+            return false;
+        }
+        self.cs.insert(key, self.scratch[0].clone());
+        true
+    }
+
+    fn graphics(&mut self, vs: u64, ps: Option<u64>, plan: &super::draws::Plan, batch: bool) -> bool {
+        let forms = self.gfx.entry((vs, ps, batch)).or_default();
+        for (form, stamps) in forms.iter_mut() {
+            if let Variant::Gfx { desc, ps_state, vs_wave64, base_instance, .. } = form {
+                if *desc == plan.desc && *ps_state == plan.ps && *vs_wave64 == plan.vs_wave64 && *base_instance == plan.base_instance {
+                    if *stamps == self.scratch {
+                        return false;
+                    }
+                    stamps.clone_from(&self.scratch);
+                    return true;
+                }
+            }
+        }
+        forms.push((graphics_recipe(vs, ps, plan, Vec::new(), Vec::new(), batch), self.scratch.clone()));
+        true
+    }
+
+    fn changed(&mut self, op: &Op) -> bool {
+        match op {
+            Op::Dispatch(d) => {
+                self.scratch[0].read(d.prog, d.w, &d.rec, &self.views);
+                let small = matches!(d.groups, Groups::Direct(g) if g[1] == 1 && g[2] == 1 && (1..=::native::exec::RUN_SMALL).contains(&g[0])) && d.cond.is_none();
+                self.compute(d.prog.id, d.wave64, d.local, d.rsrc2, small)
+            }
+            Op::Draw(d) if prebuild_gfx_on() => {
+                self.scratch[0].read(d.vs.0, d.vs.1, &d.vs.2, &self.views);
+                if let Some(x) = &d.ps {
+                    self.scratch[1].read(x.0, x.1, &x.2, &self.views);
+                } else {
+                    self.scratch[1].indices.clear();
+                    self.scratch[1].variants.clear();
+                }
+                self.graphics(d.vs.0.id, d.ps.as_ref().map(|x| x.0.id), &d.plan, !d.item_of.is_empty())
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The title-side state (under the shadow's lock).
 pub struct Front {
+    hints: SyncSender<Ahead>,
+    hints_pending: Arc<AtomicBool>,
+    hinted: AheadFilter,
     /// The draws and dispatches walked at the last flip, and the frames said (`safe_wait`).
     safe_from: u64,
     safe_said: u32,
@@ -10375,19 +10413,22 @@ impl Front {
             let _ = ::native::record::GLOBAL_EXTENT.set(crate::engine::record_extent);
         }
         let (tx, rx) = sync_channel::<Msg>(4096);
+        let (hints, ahead) = sync_channel::<Ahead>(128);
+        let hints_pending = Arc::new(AtomicBool::new(false));
+        let pending = hints_pending.clone();
         std::thread::Builder::new()
             .name("native-exec".into())
             .spawn(move || {
                 EXEC_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
                 crate::thread::pin_native();
-                run(rx)
+                run(rx, ahead, pending)
             })
             .expect("native executor thread");
         crate::info!("native exec: on (stage 1: compute dispatches that bind buffers only, CP writes, waits, DMA copies and fills on the native device beside the translated renderer; every {} flips a held sync and a held check of the frame after it)", check_every());
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
         }
-        Front { safe_from: 0, safe_said: 0, draw_pool: Vec::new(), disp_pool: Vec::new(), stretch_no: 1, take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, early_sent: 0, early_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Default::default(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_at: HashMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
+        Front { hints, hints_pending, hinted: AheadFilter::default(), safe_from: 0, safe_said: 0, draw_pool: Vec::new(), disp_pool: Vec::new(), stretch_no: 1, take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, early_sent: 0, early_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Default::default(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_at: HashMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -11818,6 +11859,17 @@ impl Front {
             return;
         }
         let groups = if initiator & (1 << 5) != 0 { thread_groups(prog.hash, groups, local, initiator) } else { groups };
+        if prebuild_on() && alone() {
+            let _pause = crate::recslab::Pause::new();
+            let wave64 = initiator & (1 << 15) == 0;
+            if self.hinted.compute(prog.id, wave64, local, rsrc2, false) {
+                let _ = self.hints.try_send(Ahead {
+                    form: Variant::Cs { prog: prog.id, wave64, local, rsrc2, classes: Vec::new(), batched: false },
+                    first: AheadStage::new(prog, w, &pre), pixel: None, small: false,
+                });
+                self.hints_pending.store(true, Ordering::Release);
+            }
+        }
         slow_spin(&AB_SLOW_WALK, 2);
         // (A run's member right after its run's dispatch: only what is its own, `dispatch_member`.)
         let tm = Tick::now();
@@ -12528,6 +12580,22 @@ impl Front {
                 return;
             }
         };
+        if prebuild_on() && prebuild_gfx_on() && alone() {
+            let _pause = crate::recslab::Pause::new();
+            if let Some(v) = vs.map(|i| &stages[i]) {
+                let pixel = ps.map(|i| &stages[i]);
+                let pid = pixel.map(|p| p.prog.id);
+                if self.hinted.graphics(v.prog.id, pid, &plan, false) {
+                    let _ = self.hints.try_send(Ahead {
+                        form: graphics_recipe(v.prog.id, pid, &plan, Vec::new(), Vec::new(), false),
+                        first: AheadStage::new(v.prog, v.w, &v.pre),
+                        pixel: pixel.map(|p| AheadStage::new(p.prog, p.w, &p.pre)),
+                        small: false,
+                    });
+                    self.hints_pending.store(true, Ordering::Release);
+                }
+            }
+        }
         // (Indirect arguments or counts written by left-out work are not the console's: left out.)
         if plan.reads.iter().any(|&(a, n)| in_span(a, n) && self.rule.tainted.overlaps(a >> 12, ((a + n.max(1) - 1) >> 12) + 1)) {
             {
@@ -14293,14 +14361,6 @@ struct XStats {
     mirror_reads: u64,
     t_mirror: Duration,
     mirror_own_skips: u64,
-    /// Compute pipelines started on the workers (`Prebuild`), taken from them, and the time the
-    /// dispatches waited for them.
-    prebuilds: u64,
-    /// Programs the look-ahead met again in a new shape (`cs_shape`), their pipelines begun.
-    shape_starts: u64,
-    /// Graphics pipelines started on the workers by the look-ahead, taken from them at their
-    /// draw, and the draws' time waiting for them (`Prebuild`).
-    gfx_prebuilds: u64,
     /// `Run::miss_ahead`: its scans of the queued ops, the pipelines it started on the workers,
     /// and its time.
     miss_scans: u64,
@@ -14589,6 +14649,8 @@ struct LStats {
     /// Compute pipelines started on the workers (`Prebuild`), taken from them, and the time the
     /// dispatches waited for them.
     prebuilds: u64,
+    shape_starts: u64,
+    gfx_prebuilds: u64,
     prebuilt: u64,
     prebuild_wait: Duration,
     /// The title's objects in a new shape for code dispatched before whose pipelines were begun
@@ -14931,10 +14993,7 @@ struct Run {
     list_rep: [u64; 6],
     /// The items sent at the last idle flush (`flush_idle`).
     flushed_at: u64,
-    /// The look-ahead's pairs and shapes met (`take`; the lister's `Prebuild` has them too, and
-    /// the work for one not met), the last of each.
-    #[allow(clippy::type_complexity)]
-    pre_seen: (HashSet<(u64, u64)>, HashSet<u64>, (u64, u64), u64),
+    pre_seen: AheadFilter,
     /// Every frame drawn: the timeline value of each frame's last submission, the oldest first
     /// (`FRAMES_IN_FLIGHT`).
     frame_values: VecDeque<u64>,
@@ -15071,6 +15130,17 @@ struct Lister {
     /// The last mark of the order side's items it ran (`Run::next_mark`), sent with each point to
     /// the guest thread (`GUEST_M_DONE`).
     m_seen: u64,
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        // Link owns a raw lister pointer. Drain it on every stop and disconnect while
+        // the executor still owns its Vulkan device, even if the lister outlives Run.
+        let l = self.k.sync();
+        if let Some(pb) = l.prebuild.take() {
+            pb.workers.shutdown(&l.ex);
+        }
+    }
 }
 
 impl Run {
@@ -15385,150 +15455,34 @@ impl Run {
         let mut ops = Vec::with_capacity(s.ops.len());
         for o in s.ops {
             match o {
-                Op::Views(v, smp) => self.k.go(move |l| l.img.register(v, smp)),
+                Op::Views(v, smp) => {
+                    if prebuild_on() && alone() {
+                        self.pre_seen.register(&v);
+                    }
+                    self.k.go(move |l| l.img.register(v, smp));
+                }
                 o => ops.push(o),
             }
         }
-        // (A program met for the first time: its dispatch's pipeline started on a worker,
-        // `Prebuild`.)
         if prebuild_on() && alone() {
-            if CS_NEW_ANY.load(Ordering::Acquire) {
-                self.k.sync().start_new_shapes();
-            }
-            if super::shadow::MADE_CS_ANY.load(Ordering::Acquire) || super::shadow::MADE_GFX_ANY.load(Ordering::Acquire) {
-                self.k.sync().start_made();
-            }
-            for o in &ops {
-                // (A draw of a pair of stages met for the first time: its pipeline started on a
-                // worker, as the dispatches' are; the pair's other states made at their draw.)
-                if let Op::Draw(d) = o {
-                    if !prebuild_gfx_on() {
-                        continue;
-                    }
-                    let pair = (d.vs.0.id, d.ps.as_ref().map_or(0, |x| x.0.id) ^ if d.item_of.is_empty() { 0 } else { ITEMS_PAIR });
-                    // (The pairs and shapes met, the order side's own: the lister's only for one
-                    // not met yet.)
-                    if self.pre_seen.2 == pair || self.pre_seen.0.contains(&pair) {
-                        continue;
-                    }
-                    self.pre_seen.2 = pair;
-                    if let Some(p) = self.k.sync().prebuild.as_mut() {
-                        if p.last_pair == pair {
-                            continue;
-                        }
-                        p.last_pair = pair;
-                        if p.seen_pairs.contains(&pair) {
-                            self.pre_seen.0.insert(pair);
-                            continue;
-                        }
-                    }
-                    let (key, vclasses, pclasses) = self.k.sync().gfx_key_of(d);
-                    let (vspec, pspec) = self.k.sync().gfx_specs(d, &vclasses, &pclasses);
-                    // (Step 2: the pair's general form started first, its variant after it in the
-                    // background, `general_on`.)
-                    let general = self.k.sync().gfx_general_of(d, &vclasses, &pclasses).map(|(gk, gv, gp)| (gk, self.k.sync().gfx_specs(d, &gv, &gp)));
-                    if self.k.sync().prebuild.is_none() {
-                        self.k.sync().prebuild = Some(Prebuild::start(self.k.sync().ex.pipe_factory()));
-                    }
-                    let lx = self.k.sync();
-                    let pb = lx.prebuild.as_mut().unwrap();
-                    pb.seen_pairs.insert(pair);
-                    pb.last_pair = pair;
-                    self.pre_seen.0.insert(pair);
-                    let (first, first_specs, later) = match general {
-                        Some((gk, gs)) => (gk, gs, Some((key, (vspec, pspec)))),
-                        None => (key, (vspec, pspec), None),
-                    };
-                    if !lx.gfx.contains_key(&first) && pb.begin(PreKey::Gfx(first), 0) {
-                        let job = GfxJob { vs: d.vs.0, vspec: first_specs.0, ps: d.ps.as_ref().map(|x| x.0).zip(first_specs.1), desc: d.plan.desc };
-                        let _ = pb.tx.send((PreKey::Gfx(first), PreJob::Gfx(Box::new(job))));
-                        self.stats.gfx_prebuilds += 1;
-                    }
-                    if let Some((k, (vs, ps))) = later {
-                        if !lx.gfx.contains_key(&k) && pb.begin(PreKey::Gfx(k), 3) {
-                            let job = GfxJob { vs: d.vs.0, vspec: vs, ps: d.ps.as_ref().map(|x| x.0).zip(ps), desc: d.plan.desc };
-                            let _ = pb.tx_prep.send((PreKey::Gfx(k), PreJob::Gfx(Box::new(job))));
-                        }
-                    }
-                    continue;
-                }
-                if let Op::Dispatch(d) = o {
-                    let pid = d.prog.id;
-                    // (By shape, not by program: two programs ran as [16, 4, 1] and as [256, 1, 1],
-                    // their second shape compiled on the executor's thread when first met, 166 and
-                    // 284 ms, runs -032732 and -044452.)
-                    let shape = cs_shape(pid, d.wave64, d.local, d.rsrc2);
-                    if self.pre_seen.3 == shape || self.pre_seen.1.contains(&shape) {
-                        continue;
-                    }
-                    self.pre_seen.3 = shape;
-                    if let Some(p) = self.k.sync().prebuild.as_mut() {
-                        if p.last_shape == shape {
-                            continue;
-                        }
-                        p.last_shape = shape;
-                        if p.seen_shapes.contains(&shape) {
-                            self.pre_seen.1.insert(shape);
-                            continue;
-                        }
-                    }
-                    let mut classes = self.k.sync().image_classes(&d.prog.layout, d.rec.words());
-                    variant_entries(d.prog, d.w, d.rec.words(), &d.rec.srcs().formats, d.rec.srcs().lod_counted, &mut classes);
-                    self.k.sync().depth_entries(d.prog, d.rec.words(), &mut classes);
-                    let pkey = (pid, d.wave64, d.local, d.rsrc2, class_key(&classes));
-                    {
-                        let e = self.k.sync().code_progs.entry(d.rec.code()).or_insert_with(|| (d.prog, Vec::new()));
-                        if e.0.id != pid {
-                            *e = (d.prog, Vec::new());
-                        }
-                        if e.1.len() < 4 && !e.1.iter().any(|(w, c)| *w == d.wave64 && *c == classes) {
-                            e.1.push((d.wave64, classes.clone()));
-                        }
-                    }
-                    let small = matches!(d.groups, Groups::Direct(g) if g[1] == 1 && g[2] == 1 && g[0] >= 1 && g[0] <= ::native::exec::RUN_SMALL) && d.cond.is_none() && runs_for(d.prog.hash);
-                    let batched = small && runs_on() && self.k.sync().batchable.contains(&pkey);
-                    let key = (pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, batched);
-                    let spec = self.k.sync().pipe_spec(d, &classes, batched);
-                    // (Step 2: the program's general form started first, its variant after it in the
-                    // background, `general_on`.)
-                    let gclasses = general_of(d.prog, &classes);
-                    let general = (general_on() && gclasses != classes).then(|| ((pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gclasses), batched), self.k.sync().pipe_spec(d, &gclasses, batched)));
-                    if self.k.sync().prebuild.is_none() {
-                        self.k.sync().prebuild = Some(Prebuild::start(self.k.sync().ex.pipe_factory()));
-                    }
-                    let lx = self.k.sync();
-                    let pb = lx.prebuild.as_mut().unwrap();
-                    // (A program met before in another shape: its new one noted, the first 40, with
-                    // the shapes of the title's objects for its code and when they were made.)
-                    if !pb.seen.insert(pid) {
-                        self.stats.shape_starts += 1;
-                        if self.stats.shape_starts <= 40 {
-                            let objs = CS_OBJECTS.lock().as_ref().and_then(|m| m.get(&d.rec.code()).cloned()).unwrap_or_default();
-                            let list: Vec<String> = objs.iter().map(|(l, r, f)| format!("{l:?} {r:#x} at title flip {f}")).collect();
-                            crate::info!("native exec: program {:016x} met in a new shape at flip {}: group {:?}, RSRC2 {:#x}, wave64 {}: its pipeline begun on a worker; the title's objects for its code {:#x}: {}", d.prog.hash, self.flips, d.local, d.rsrc2, d.wave64, d.rec.code(), if list.is_empty() { "none seen".to_string() } else { list.join(", ") });
-                        }
-                    }
-                    pb.seen_shapes.insert(shape);
-                    pb.last_shape = shape;
-                    self.pre_seen.1.insert(shape);
-                    match general {
-                        Some((gkey, gspec)) => {
-                            if !lx.pipes.contains_key(&gkey) && pb.begin(PreKey::Cs(gkey), 0) {
-                                let _ = pb.tx.send((PreKey::Cs(gkey), PreJob::Cs(d.prog, gspec)));
-                                self.stats.prebuilds += 1;
-                            }
-                            if !lx.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 3) {
-                                let _ = pb.tx_prep.send((PreKey::Cs(key), PreJob::Cs(d.prog, spec)));
-                            }
-                        }
-                        None => {
-                            if !lx.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 0) {
-                                let _ = pb.tx.send((PreKey::Cs(key), PreJob::Cs(d.prog, spec)));
-                                self.stats.prebuilds += 1;
-                            }
-                        }
+            // Keep the order side asynchronous. The lister resolves classes after Views,
+            // before the submission's commands. No extra sync for a newly exposed form.
+            let mut batch = Vec::new();
+            for (i, op) in ops.iter().enumerate() {
+                if self.pre_seen.changed(op) {
+                    if let Some(hint) = Ahead::from_op(op) {
+                        batch.push((self.next_seq + i as u64, hint));
                     }
                 }
+            }
+            if !batch.is_empty() || nf != 0 || assets_pending() {
+                self.k.go(move |l| {
+                    l.start_assets();
+                    for (seq, hint) in batch {
+                        l.ahead(hint, Priority::Pending(seq), 0);
+                    }
+                    l.maintain_prep();
+                });
             }
         }
         let sq = self.seqs.entry(s.queue).or_default();
@@ -20713,14 +20667,17 @@ impl Run {
                         self.stats.flip_parts = [Duration::ZERO; 11];
                         self.stats.flip_parts_n = 0;
                     }
-                    crate::info!("native exec: compute pipelines so far: {} made on the executor's thread, {} taken built ahead of {} started (building {:.0} ms in all wherever it ran; the dispatches waiting {:.0} ms for the ones built ahead; {} programs met again in a new shape, {} new shapes of the title's objects begun ahead with {} pipelines)", self.lsnap.pipes.saturating_sub(self.lsnap.prebuilt), self.lsnap.prebuilt, self.stats.prebuilds, self.lsnap.compile.as_secs_f64() * 1e3, self.lsnap.prebuild_wait.as_secs_f64() * 1e3, self.stats.shape_starts, self.lsnap.shape_ahead, self.lsnap.shape_ahead_pipes);
-                    crate::info!("native exec: graphics pipelines so far: {} made at their draw on the executor's thread ({:.0} ms), {} taken built ahead of {} started (the draws waiting {:.0} ms for the ones built ahead)", self.lsnap.gfx_pipes.saturating_sub(self.lsnap.gfx_prebuilt), self.lsnap.gfx_inline.as_secs_f64() * 1e3, self.lsnap.gfx_prebuilt, self.stats.gfx_prebuilds, self.lsnap.gfx_prebuild_wait.as_secs_f64() * 1e3);
+                    crate::info!("native exec: compute pipelines so far: {} made on the executor's thread, {} taken built ahead of {} started (building {:.0} ms in all wherever it ran; the dispatches waiting {:.0} ms for the ones built ahead; {} programs met again in a new shape, {} new shapes of the title's objects begun ahead with {} pipelines)", self.lsnap.pipes.saturating_sub(self.lsnap.prebuilt), self.lsnap.prebuilt, self.lsnap.prebuilds, self.lsnap.compile.as_secs_f64() * 1e3, self.lsnap.prebuild_wait.as_secs_f64() * 1e3, self.lsnap.shape_starts, self.lsnap.shape_ahead, self.lsnap.shape_ahead_pipes);
+                    crate::info!("native exec: graphics pipelines so far: {} made at their draw on the executor's thread ({:.0} ms), {} taken built ahead of {} started (the draws waiting {:.0} ms for the ones built ahead)", self.lsnap.gfx_pipes.saturating_sub(self.lsnap.gfx_prebuilt), self.lsnap.gfx_inline.as_secs_f64() * 1e3, self.lsnap.gfx_prebuilt, self.lsnap.gfx_prebuilds, self.lsnap.gfx_prebuild_wait.as_secs_f64() * 1e3);
                     if self.stats.miss_scans > 0 {
                         crate::info!("native exec: pipelines started on the workers at a miss so far: {} for the work queued then ({} scans, {:.1} ms); dispatches and draws served by a general form while their variant was made: {} and {} (by a dynamic form {} and {}); dispatches made alone while their batched pipeline was made: {}", self.stats.miss_started, self.stats.miss_scans, self.stats.miss_time.as_secs_f64() * 1e3, self.lsnap.general_uses, self.lsnap.general_uses_gfx, self.lsnap.dyn_uses[0], self.lsnap.dyn_uses[1], self.lsnap.batch_later);
                     }
-                    if let Some(pb) = self.k.sync().prebuild.as_ref().filter(|_| self.lsnap.prep_started > 0) {
-                        let ready = pb.done.0.lock().keys().filter(|k| pb.prep_keys.contains(k)).count();
-                        crate::info!("native prep: of {} kept variants started ({} once the title made their programs; {} compute and {} graphics ones held, their programs not made), {} taken built at their first use, {} built and not used yet, {} not met yet or made by the executor first; {} of the background's raised to normal priority while the executor waited for them", self.lsnap.prep_started, self.lsnap.prep_made, pb.prep_cs.values().map(Vec::len).sum::<usize>(), pb.prep_gfx.values().map(Vec::len).sum::<usize>(), pb.prep_taken, ready, pb.prep_keys.len().saturating_sub(ready), pb.raised);
+                    if let Some(pb) = self.k.sync().prebuild.as_ref() {
+                        let ready = pb.workers.prepared_ready();
+                        crate::info!("native prep: {} forecasts started ({} after startup), {} held for shaders, {} awaiting admission, {} taken, {} ready, {} priority raises; {} late, {} still queued, {} missing or rejected, {} distinct substitutions, {} unserved requests; {:.1} ms queued, {:.1} ms building taken results",
+                            self.lsnap.prep_started, self.lsnap.prep_made, pb.held.values().map(Vec::len).sum::<usize>(), pb.forecasts.len(),
+                            pb.prep_taken, ready, pb.workers.raises(), pb.late, pb.queued, pb.missing, pb.substitutions, pb.unserved,
+                            pb.queue_time.as_secs_f64() * 1e3, pb.worker_time.as_secs_f64() * 1e3);
                     }
                     let is = &self.k.sync().img.stats;
                     crate::info!("native exec: textures the title's streaming completed chunks of so far: {} noted, {} of the executor's at their bases, {} asked of main's cache at once beyond the flips' own", is.streamed_notes, is.streamed_known, is.streamed_asks);
@@ -20763,18 +20720,17 @@ impl Run {
                         let (mut ahead_cs, mut ahead_met, mut ahead_made, mut ahead_gfx, mut prep_left) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0);
                         let mut unmet = HashSet::new();
                         if let Some(pb) = lx.prebuild.as_ref() {
-                            for (k, o) in pb.done.0.lock().iter() {
-                                match (k, o) {
-                                    (PreKey::Cs(ck), PreOut::Cs(Ok(b))) if pb.seen.contains(&ck.0) => ahead_met.push(b.pipeline.as_raw()),
-                                    (PreKey::Cs(ck), PreOut::Cs(Ok(b))) if super::shadow::made_cs(ck.0) => ahead_made.push(b.pipeline.as_raw()),
-                                    (PreKey::Cs(ck), PreOut::Cs(Ok(b))) => {
-                                        ahead_cs.push(b.pipeline.as_raw());
-                                        unmet.insert(ck.0);
+                            for (recipe, handle, prepared) in pb.workers.handles() {
+                                match recipe.as_ref() {
+                                    Variant::Cs { prog, .. } if pb.seen.contains(prog) => ahead_met.push(handle),
+                                    Variant::Cs { prog, .. } if super::shadow::made_cs(*prog) => ahead_made.push(handle),
+                                    Variant::Cs { prog, .. } => {
+                                        ahead_cs.push(handle);
+                                        unmet.insert(*prog);
                                     }
-                                    (_, PreOut::Gfx(Ok(b))) => ahead_gfx.push(b.pipeline.as_raw()),
-                                    _ => {}
+                                    Variant::Gfx { .. } => ahead_gfx.push(handle),
                                 }
-                                prep_left += pb.prep_keys.contains(k) as usize;
+                                prep_left += prepared as usize;
                             }
                         }
                         let m = |v: &[u64]| ::native::gpu::pipeline_mem(v).0;
@@ -21011,129 +20967,35 @@ impl Run {
 
 
 
-    /// Every pipeline the queued ops will need that is not made and that no one has begun, started
-    /// on the prebuild workers, so that a first visit's pipelines build side by side, not one
-    /// after another on the executor's thread. The look-ahead at the take starts only the first
-    /// draw of a pair of stages and the first dispatch of a program: their other variants were
-    /// made at their use, 29-36 pipelines in 16-26 s on the executor's thread at a level's first
-    /// load (NATIVE-FINDINGS.md 2026-12-05, the survey). Each queued op is scanned once
-    /// (`miss_scanned`); a key whose op changes before its use (a T# read again) is made there.
+    /// Refine pending forms in sequence order. View and record changes can make an
+    /// earlier hint obsolete. Reuse the same admission path and stock builders.
     fn miss_ahead(&mut self) {
         let t = Instant::now();
-        let mut jobs: Vec<(u64, PreKey, PreJob)> = Vec::new();
-        // (Variants for the background, after the general forms: `general_on`.)
-        let mut background: Vec<(PreKey, PreJob)> = Vec::new();
-        let mut marks: Vec<(u32, u64)> = Vec::new();
-        {
-            // (Begun by a worker, or queued already.)
-            let claimed: HashSet<PreKey> = self.k.sync().prebuild.as_ref().map(|p| p.claimed.lock().iter().chain(&p.front).chain(&p.back).copied().collect()).unwrap_or_default();
-            let mut mine: HashSet<PreKey> = HashSet::new();
-            for (&q, ops) in &self.queues {
-                let seqs = self.seqs.get(&q);
-                let from = self.k.sync().miss_scanned.get(&q).copied();
-                let mut last = None;
-                for (i, o) in ops.iter().enumerate() {
-                    let seq = seqs.and_then(|s| s.get(i)).copied();
-                    if let (Some(s), Some(f)) = (seq, from) {
-                        if s <= f {
-                            continue;
-                        }
-                    }
-                    if seq.is_some() {
-                        last = seq;
-                    }
-                    match o {
-                        Op::Draw(d) => {
-                            if !prebuild_gfx_on() {
-                                continue;
-                            }
-                            let (key, vclasses, pclasses) = self.k.sync().gfx_key_of(d);
-                            // (Step 2: the general form at the queued work's pace, the variant in the
-                            // background, `general_on`.)
-                            if let Some((gkey, gv, gp)) = self.k.sync().gfx_general_of(d, &vclasses, &pclasses) {
-                                let gk = PreKey::Gfx(gkey);
-                                if !self.k.sync().gfx.contains_key(&gkey) && !claimed.contains(&gk) && mine.insert(gk) {
-                                    let (vspec, pspec) = self.k.sync().gfx_specs(d, &gv, &gp);
-                                    jobs.push((seq.unwrap_or(u64::MAX), gk, PreJob::Gfx(Box::new(GfxJob { vs: d.vs.0, vspec, ps: d.ps.as_ref().map(|x| x.0).zip(pspec), desc: d.plan.desc }))));
-                                }
-                                let k = PreKey::Gfx(key);
-                                if !self.k.sync().gfx.contains_key(&key) && !claimed.contains(&k) && mine.insert(k) {
-                                    let (vspec, pspec) = self.k.sync().gfx_specs(d, &vclasses, &pclasses);
-                                    background.push((k, PreJob::Gfx(Box::new(GfxJob { vs: d.vs.0, vspec, ps: d.ps.as_ref().map(|x| x.0).zip(pspec), desc: d.plan.desc }))));
-                                }
-                                continue;
-                            }
-                            let k = PreKey::Gfx(key);
-                            if self.k.sync().gfx.contains_key(&key) || claimed.contains(&k) || !mine.insert(k) {
-                                continue;
-                            }
-                            let (vspec, pspec) = self.k.sync().gfx_specs(d, &vclasses, &pclasses);
-                            jobs.push((seq.unwrap_or(u64::MAX), k, PreJob::Gfx(Box::new(GfxJob { vs: d.vs.0, vspec, ps: d.ps.as_ref().map(|x| x.0).zip(pspec), desc: d.plan.desc }))));
-                        }
-                        Op::Dispatch(d) => {
-                            let mut classes = self.k.sync().image_classes(&d.prog.layout, d.rec.words());
-                            variant_entries(d.prog, d.w, d.rec.words(), &d.rec.srcs().formats, d.rec.srcs().lod_counted, &mut classes);
-                            self.k.sync().depth_entries(d.prog, d.rec.words(), &mut classes);
-                            let pkey = (d.prog.id, d.wave64, d.local, d.rsrc2, class_key(&classes));
-                            let small = matches!(d.groups, Groups::Direct(g) if g[1] == 1 && g[2] == 1 && g[0] >= 1 && g[0] <= ::native::exec::RUN_SMALL) && d.cond.is_none() && runs_for(d.prog.hash);
-                            let batched = small && runs_on() && self.k.sync().batchable.contains(&pkey);
-                            let key = (pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, batched);
-                            // (Step 2: the general form at the queued work's pace, its variant in the
-                            // background, `general_on`.)
-                            let gclasses = general_of(d.prog, &classes);
-                            if general_on() && gclasses != classes {
-                                let gkey = (pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gclasses), batched);
-                                let gk = PreKey::Cs(gkey);
-                                if !self.k.sync().pipes.contains_key(&gkey) && !claimed.contains(&gk) && mine.insert(gk) {
-                                    let gspec = self.k.sync().pipe_spec(d, &gclasses, batched);
-                                    jobs.push((seq.unwrap_or(u64::MAX), gk, PreJob::Cs(d.prog, gspec)));
-                                }
-                                let k = PreKey::Cs(key);
-                                if !self.k.sync().pipes.contains_key(&key) && !claimed.contains(&k) && mine.insert(k) {
-                                    let spec = self.k.sync().pipe_spec(d, &classes, batched);
-                                    background.push((k, PreJob::Cs(d.prog, spec)));
-                                }
-                                continue;
-                            }
-                            let k = PreKey::Cs(key);
-                            if self.k.sync().pipes.contains_key(&key) || claimed.contains(&k) || !mine.insert(k) {
-                                continue;
-                            }
-                            let spec = self.k.sync().pipe_spec(d, &classes, batched);
-                            jobs.push((seq.unwrap_or(u64::MAX), k, PreJob::Cs(d.prog, spec)));
-                        }
-                        _ => {}
-                    }
+        let l = self.k.sync();
+        let mut jobs = Vec::new();
+        for (&q, ops) in &self.queues {
+            let from = l.miss_scanned.get(&q).copied();
+            let Some(seqs) = self.seqs.get(&q) else { continue };
+            for (&seq, op) in seqs.iter().zip(ops) {
+                if from.is_some_and(|last| seq <= last) {
+                    continue;
                 }
-                if let Some(l) = last {
-                    marks.push((q, l));
+                if matches!(op, Op::Draw(_) | Op::Dispatch(_)) {
+                    jobs.push((seq, op));
                 }
             }
+            if let Some(&last) = seqs.back() {
+                l.miss_scanned.insert(q, last);
+            }
         }
-        for (q, l) in marks {
-            self.k.sync().miss_scanned.insert(q, l);
+        jobs.sort_unstable_by_key(|&(seq, _)| seq);
+        l.maintain_prep();
+        for (seq, op) in jobs {
+            if let Some(hint) = Ahead::from_op(op) {
+                self.stats.miss_started += l.ahead(hint, Priority::Pending(seq), 1);
+            }
         }
         self.stats.miss_scans += 1;
-        if !jobs.is_empty() || !background.is_empty() {
-            // (The nearest first: the workers take their jobs in the order sent.)
-            jobs.sort_by_key(|j| j.0);
-            if self.k.sync().prebuild.is_none() {
-                self.k.sync().prebuild = Some(Prebuild::start(self.k.sync().ex.pipe_factory()));
-            }
-            if let Some(pb) = self.k.sync().prebuild.as_mut() {
-                for (_, k, job) in jobs {
-                    if pb.begin(k, 1) {
-                        let _ = pb.tx.send((k, job));
-                        self.stats.miss_started += 1;
-                    }
-                }
-                for (k, job) in background {
-                    if pb.begin(k, 3) {
-                        let _ = pb.tx_prep.send((k, job));
-                    }
-                }
-            }
-        }
         self.stats.miss_time += t.elapsed();
     }
 
@@ -21848,6 +21710,9 @@ impl Lister {
     /// After each batch on its own thread: its GPU's busy time and its waits for it, for the order
     /// side's live sample (`Run::publish`) without a wait for the thread.
     fn after_batch(&mut self) {
+        if self.prebuild.as_ref().is_some_and(|pb| pb.maintained_flip != Some(self.flips)) {
+            self.maintain_prep();
+        }
         LX_GPU_NS.store(self.ex.stats.gpu_busy_ns, Ordering::Relaxed);
         LX_WAIT_NS.store(self.ex.stats.wait_ns, Ordering::Relaxed);
     }
@@ -22200,22 +22065,6 @@ impl Lister {
         let n = own.len().min(k);
         vrec[..n].copy_from_slice(&own[..n]);
         Ok(())
-    }
-
-    /// A draw's stages' image classes as its pipeline's key and specs take them, each with its
-    /// variant's entries (`variant_entries`).
-    #[allow(clippy::type_complexity)]
-    fn stage_classes(&self, d: &DrawOp) -> (Vec<(usize, rdna::translate::NumClass)>, Vec<(usize, rdna::translate::NumClass)>) {
-        let mut vclasses = self.image_classes(&d.vs.0.layout, d.vs.2.words());
-        variant_entries(d.vs.0, d.vs.1, d.vs.2.words(), &d.vs.2.srcs().formats, d.vs.2.srcs().lod_counted, &mut vclasses);
-        self.depth_entries(d.vs.0, d.vs.2.words(), &mut vclasses);
-        let pclasses = d.ps.as_ref().map(|x| {
-            let mut c = self.image_classes(&x.0.layout, x.2.words());
-            variant_entries(x.0, x.1, x.2.words(), &x.2.srcs().formats, x.2.srcs().lod_counted, &mut c);
-            self.depth_entries(x.0, x.2.words(), &mut c);
-            c
-        });
-        (vclasses, pclasses.unwrap_or_default())
     }
 
     /// `DS_NATIVE_PRESENT=1`: the executor's picture of the display buffer at `a`, flipped now,
@@ -22778,7 +22627,7 @@ impl Lister {
         }
         let prep = if super::prep::on() { "not in the preparation, " } else { "" };
         if seen {
-            format!("not begun ahead: {prep}a variant the look-ahead does not start (its {unit} met before)")
+            format!("not begun ahead: {prep}no matching result (its {unit} met before)")
         } else {
             format!("not begun ahead: {prep}its {unit} met first at its use")
         }
@@ -22786,206 +22635,266 @@ impl Lister {
 
     /// A pipeline missing at its use whose build is not done (`draw`, `dispatch`, before it is
     /// made or waited for): `miss_ahead`.
-    fn miss_note(&mut self, k: PreKey) {
+    fn miss_note(&mut self, k: &PreKey) {
         if !miss_ahead_on() || !prebuild_on() || !alone() {
             return;
         }
-        if self.prebuild.as_ref().is_some_and(|p| p.done.0.lock().contains_key(&k)) {
+        if self.prebuild.as_ref().is_some_and(|p| p.ready(k)) {
             return;
         }
         MISS_AHEAD.store(true, Ordering::Release);
     }
 
     fn pipe_spec(&self, d: &Disp, classes: &[(usize, rdna::translate::NumClass)], batched: bool) -> rdna::translate::Spec {
-        let mut spec = cs_spec(d.prog, d.wave64, d.local, d.rsrc2, classes, batched, self.ex.gpu.partitioned);
-        // (`DS_NATIVE_EXEC_PROBE=<hash>:<pc>:<register>[:s]`: that program's stores carry the
-        // register's value after the instruction at pc, an SGPR with `:s`: the translator's
-        // probe, integer targets taking its raw bits. No preparation then, `start_prep`.)
-        if let Some((h, pc, reg)) = probe_spec() {
-            if h == d.prog.hash {
-                spec.probe = Some((pc, reg));
-            }
-        }
-        spec
+        live_compute_spec(d.prog, d.wave64, d.local, d.rsrc2, classes, batched, self.ex.gpu.partitioned)
     }
 
-    /// The pipeline variants kept from earlier runs started on the prebuild workers below the
-    /// look-ahead's work (`prep`, NATIVE-DESIGN.md 8.1), at the executor's start.
-    /// The title's compute objects made in a shape new for their code (`CS_NEW`): where a program
-    /// was dispatched from that code before, its pipelines in the new shape begun on the workers
-    /// in each form its dispatches took, as the look-ahead begins them at a new shape's first
-    /// dispatch (the general form first, the variant behind it), only earlier.
+    fn learn_use(&mut self, requested: &Variant, served: Option<&Variant>, first_use: Instant) {
+        if super::prep::note_use(requested, served, first_use) {
+            if let Some(pb) = &mut self.prebuild {
+                pb.unserved += served.is_none() as u64;
+                pb.substitutions += served.is_some_and(|v| v != requested) as u64;
+            }
+        }
+    }
+
+    fn ensure_workers(&mut self) {
+        if self.prebuild.is_none() && prebuild_on() {
+            self.prebuild = Some(Prebuild::start(&self.ex));
+        }
+    }
+
+    fn cached(&self, v: &Variant) -> bool {
+        match v {
+            Variant::Cs { prog, wave64, local, rsrc2, classes, batched } =>
+                self.pipes.contains_key(&(*prog, *wave64, *local, *rsrc2, class_key(classes), *batched)),
+            Variant::Gfx { .. } => self.gfx.contains_key(&graphics_hash(v)),
+        }
+    }
+
+    fn offer_live(&mut self, v: Variant, a: &'static Prog, pixel: Option<&'static Prog>, priority: Priority, by: u8) -> u64 {
+        if self.cached(&v) {
+            return 0;
+        }
+        self.ensure_workers();
+        let Some(pb) = &self.prebuild else { return 0 };
+        let key = pipeline_key(v);
+        let part = self.ex.gpu.partitioned;
+        let PreKey::Pipeline(recipe) = &key else { unreachable!() };
+        let offered = pb.offer(key.clone(), priority, by, || match recipe.as_ref() {
+            Variant::Cs { wave64, local, rsrc2, classes, batched, .. } => {
+                let spec = live_compute_spec(a, *wave64, *local, *rsrc2, classes, *batched, part);
+                Inputs::compute(a, spec)
+            }
+            Variant::Gfx { desc, vclasses, pclasses, ps_state, vs_wave64, base_instance, batched, .. } => {
+                let (vs, ps) = gfx_specs_of(a, pixel, vclasses, pclasses, ps_state, *vs_wave64, *base_instance, *batched, part);
+                Inputs::graphics(a, vs, pixel.zip(ps), *desc)
+            }
+        });
+        if offered {
+            if matches!(recipe.as_ref(), Variant::Cs { .. }) {
+                self.stats.prebuilds += 1;
+            } else {
+                self.stats.gfx_prebuilds += 1;
+            }
+        }
+        offered as u64
+    }
+
+    fn ahead(&mut self, hint: Ahead, priority: Priority, by: u8) -> u64 {
+        let Ahead { mut form, first, pixel, small } = hint;
+        let a = first.prog;
+        let p = pixel.as_ref().map(|x| x.prog);
+        let mut general = None;
+        self.ensure_workers();
+        match &mut form {
+            Variant::Cs { wave64, local, rsrc2, classes, batched, .. } => {
+                *classes = first.classes(self);
+                let pk = (a.id, *wave64, *local, *rsrc2, class_key(classes));
+                *batched = small && self.batchable.contains(&pk);
+                if let Some(pb) = &mut self.prebuild {
+                    if pb.shapes.insert((a.id, *wave64, *local, *rsrc2)) && !pb.seen.insert(a.id) {
+                        self.stats.shape_starts += 1;
+                    }
+                }
+                let entry = self.code_progs.entry(first.rec.code()).or_insert_with(|| (a, Vec::new()));
+                if !std::ptr::eq(entry.0, a) {
+                    *entry = (a, Vec::new());
+                }
+                if entry.1.len() < 4 && !entry.1.iter().any(|(w, c)| *w == *wave64 && c == classes) {
+                    entry.1.push((*wave64, classes.clone()));
+                }
+                if general_on() {
+                    let g = general_of(a, classes);
+                    if g != *classes {
+                        general = Some(Variant::Cs { prog: a.id, wave64: *wave64, local: *local, rsrc2: *rsrc2, classes: g, batched: *batched });
+                    }
+                }
+            }
+            Variant::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance, batched } => {
+                *vclasses = first.classes(self);
+                *pclasses = pixel.as_ref().map_or_else(Vec::new, |x| x.classes(self));
+                *batched &= self.ex.gpu.draw_params;
+                if let Some(pb) = &mut self.prebuild {
+                    pb.seen_pairs.insert((*vs, *ps));
+                }
+                if general_on() {
+                    let gv = general_of(a, vclasses);
+                    let gp = p.map_or_else(|| general_classes(pclasses), |x| general_of(x, pclasses));
+                    if gv != *vclasses || gp != *pclasses {
+                        general = Some(Variant::Gfx {
+                            vs: *vs, ps: *ps, vclasses: gv, pclasses: gp, desc: *desc, ps_state: ps_state.clone(),
+                            vs_wave64: *vs_wave64, base_instance: *base_instance, batched: *batched,
+                        });
+                    }
+                }
+            }
+        }
+        // The exact queued variant has priority. If it is late the stock general
+        // path can still serve it. Never invent a stage pairing.
+        let mut n = self.offer_live(form, a, p, priority, by);
+        if let Some(g) = general {
+            n += self.offer_live(g, a, p, Priority::Optional, 3);
+        }
+        n
+    }
+
+    fn start_assets(&mut self) {
+        if super::shadow::MADE_CS_ANY.load(Ordering::Acquire) || super::shadow::MADE_GFX_ANY.load(Ordering::Acquire) {
+            self.start_made();
+        }
+        if CS_NEW_ANY.load(Ordering::Acquire) {
+            self.start_new_shapes();
+        }
+    }
+
     fn start_new_shapes(&mut self) {
         CS_NEW_ANY.store(false, Ordering::Release);
         let new = std::mem::take(&mut *CS_NEW.lock());
-        let part = self.ex.gpu.partitioned;
-        for (addr, local, rsrc2, flip) in new {
+        for (addr, local, rsrc2, _) in new {
             if !group_ok(local) {
                 continue;
             }
-            let Some((prog, forms)) = self.code_progs.get(&addr).map(|(p, f)| (*p, f.clone())) else { continue };
-            if self.prebuild.is_none() {
-                self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
-            }
-            let Some(pb) = self.prebuild.as_mut() else { return };
-            let mut begun = 0u64;
+            let Some((prog, forms)) = self.code_progs.get(&addr).cloned() else { continue };
+            let mut begun = 0;
             for (wave64, classes) in forms {
-                if pb.seen_shapes.contains(&cs_shape(prog.id, wave64, local, rsrc2)) {
-                    continue;
-                }
-                let key = (prog.id, wave64, local, rsrc2, class_key(&classes), false);
-                let gclasses = general_of(prog, &classes);
-                if general_on() && gclasses != classes {
-                    let gkey = (prog.id, wave64, local, rsrc2, class_key(&gclasses), false);
-                    if !self.pipes.contains_key(&gkey) && pb.begin(PreKey::Cs(gkey), 0) {
-                        let _ = pb.tx.send((PreKey::Cs(gkey), PreJob::Cs(prog, cs_spec(prog, wave64, local, rsrc2, &gclasses, false, part))));
-                        begun += 1;
-                    }
-                    if !self.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 3) {
-                        let _ = pb.tx_prep.send((PreKey::Cs(key), PreJob::Cs(prog, cs_spec(prog, wave64, local, rsrc2, &classes, false, part))));
-                        begun += 1;
-                    }
-                } else if !self.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 0) {
-                    let _ = pb.tx.send((PreKey::Cs(key), PreJob::Cs(prog, cs_spec(prog, wave64, local, rsrc2, &classes, false, part))));
-                    begun += 1;
+                let general = general_on().then(|| general_of(prog, &classes)).filter(|g| *g != classes);
+                let recipe = |classes| Variant::Cs { prog: prog.id, wave64, local, rsrc2, classes, batched: false };
+                begun += self.offer_live(recipe(classes), prog, None, Priority::Optional, 3);
+                if let Some(g) = general {
+                    begun += self.offer_live(recipe(g), prog, None, Priority::Optional, 3);
                 }
             }
-            if begun > 0 {
-                self.stats.shape_ahead += 1;
-                self.stats.shape_ahead_pipes += begun;
-                self.stats.prebuilds += begun;
-                if self.stats.shape_ahead <= 40 {
-                    crate::info!("native exec: the title made an object of program {:016x}'s code {addr:#x} in a new shape at title flip {flip} (the executor at flip {}): group {local:?}, RSRC2 {rsrc2:#x}: {begun} pipelines begun on the workers", prog.hash, self.flips);
-                }
-            }
+            self.stats.shape_ahead += (begun != 0) as u64;
+            self.stats.shape_ahead_pipes += begun;
         }
     }
 
-    fn start_prep(&mut self) {
-        let vars = super::prep::variants();
-        if vars.is_empty() {
-            return;
-        }
-        if self.prebuild.is_none() {
-            self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
-        }
-        let part = self.ex.gpu.partitioned;
-        // (The kept compute variants of programs the last run made: the next form's start,
-        // NATIVE-DESIGN.md 11.)
+    fn start_prep(&mut self, boot: Instant) {
+        let predictions = super::prep::predictions();
         let last = super::prep::last_made_cs();
-        let (lc, lt) = vars.iter().fold((0u64, 0u64), |(a, b), v| match v {
-            super::prep::Variant::Cs { prog, .. } => (a + last.contains(prog) as u64, b + 1),
-            _ => (a, b),
-        });
-        crate::info!("native prep: {lc} of the {lt} kept compute variants are of programs the last run made ({} programs)", last.len());
-        let hold = prep_last_on() && !last.is_empty();
-        let last_gfx = super::prep::last_made_gfx();
-        let hold_gfx = prep_last_gfx_on() && !last_gfx.is_empty();
-        let Some(pb) = self.prebuild.as_mut() else { return };
-        let (mut nc, mut ng, mut held, mut held_gfx) = (0u64, 0u64, 0u64, 0u64);
-        for v in vars {
-            let key = match &v {
-                super::prep::Variant::Cs { prog, .. } if hold && !last.contains(prog) => {
-                    let id = *prog;
-                    pb.prep_cs.entry(id).or_default().push(v);
-                    held += 1;
-                    continue;
-                }
-                super::prep::Variant::Gfx { vs, ps, .. } if hold_gfx && (!last_gfx.contains(vs) || ps.is_some_and(|p| !last_gfx.contains(&p))) => {
-                    let id = if last_gfx.contains(vs) { ps.unwrap_or(*vs) } else { *vs };
-                    pb.prep_gfx.entry(id).or_default().push(v);
-                    held_gfx += 1;
-                    continue;
-                }
-                super::prep::Variant::Cs { prog, wave64, local, rsrc2, classes, batched } => {
-                    nc += 1;
-                    PreKey::Cs((*prog, *wave64, *local, *rsrc2, class_key(classes), *batched))
-                }
-                super::prep::Variant::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance, batched } => {
-                    ng += 1;
-                    PreKey::Gfx(gfx_key_hash(&(class_key(vclasses), class_key(pclasses), *vs, *ps, *desc, ps_state.clone(), *vs_wave64, *base_instance, *batched)))
-                }
+        let gfx = super::prep::last_made_gfx();
+        self.ensure_workers();
+        let Some(pb) = &mut self.prebuild else { return };
+        pb.boot = boot;
+        for (variant, need, optional) in predictions {
+            let (made, filter) = match &variant {
+                Variant::Cs { .. } => (last, prep_last_on()),
+                Variant::Gfx { .. } if !prebuild_gfx_on() => continue,
+                Variant::Gfx { .. } => (gfx, prep_last_gfx_on()),
             };
-            if pb.inflight.insert(key) {
-                pb.prep_keys.insert(key);
-                pb.began.insert(key, (Instant::now(), 2));
-                let _ = pb.tx_prep.send((key, PreJob::Prep(Box::new(v), part)));
+            let prediction = Prediction { variant, need, optional };
+            if let Some(id) = prediction.missing(|id| !filter || made.is_empty() || made.contains(&id)) {
+                pb.held.entry(id).or_default().push(prediction);
+            } else {
+                pb.schedule(prediction);
             }
         }
-        self.stats.prep_started = nc + ng;
-        crate::info!("native prep: {nc} compute and {ng} graphics pipelines kept from earlier runs started on the workers, {held} compute and {held_gfx} graphics ones held until the title makes their programs (DS_NATIVE_PREP_LAST, DS_NATIVE_PREP_LAST_GFX; the last run made {} of the draws' programs)", last_gfx.len());
-        if held + held_gfx > 0 {
-            self.start_made();
-        }
+        self.admit_forecasts(true);
+        self.start_assets();
     }
 
-    /// The held kept compute variants (`Prebuild::prep_cs`) of the programs the title made since
-    /// (`shadow::take_made_cs`) started on the workers, as `start_prep` starts the others; one the
-    /// executor has made already passed over.
     fn start_made(&mut self) {
         let ids = super::shadow::take_made_cs();
         let gids = super::shadow::take_made_gfx();
-        let part = self.ex.gpu.partitioned;
-        let Some(pb) = self.prebuild.as_mut() else { return };
-        let mut n = 0u64;
-        if !pb.prep_gfx.is_empty() {
-            let last = super::prep::last_made_gfx();
-            for id in gids {
-                let Some(vs) = pb.prep_gfx.remove(&id) else { continue };
-                for v in vs {
-                    let super::prep::Variant::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance, batched } = &v else { continue };
-                    // (Its other stage's program not made, in this run or the last: held by it.)
-                    if let Some(o) = [*vs, ps.unwrap_or(*vs)].into_iter().find(|&p| p != id && !last.contains(&p) && !super::shadow::made_gfx(p)) {
-                        pb.prep_gfx.entry(o).or_default().push(v);
-                        continue;
-                    }
-                    let h = gfx_key_hash(&(class_key(vclasses), class_key(pclasses), *vs, *ps, *desc, ps_state.clone(), *vs_wave64, *base_instance, *batched));
-                    if self.gfx.contains_key(&h) {
-                        continue;
-                    }
-                    let key = PreKey::Gfx(h);
-                    if pb.inflight.insert(key) {
-                        pb.prep_keys.insert(key);
-                        pb.began.insert(key, (Instant::now(), 2));
-                        let _ = pb.tx_prep.send((key, PreJob::Prep(Box::new(v), part)));
-                        n += 1;
-                    }
-                }
-            }
-        }
-        if pb.prep_cs.is_empty() {
-            self.stats.prep_started += n;
-            self.stats.prep_made += n;
+        if !super::prep::on() || probe_spec().is_some() {
             return;
         }
-        for id in ids {
-            let Some(vs) = pb.prep_cs.remove(&id) else { continue };
-            for v in vs {
-                let super::prep::Variant::Cs { prog, wave64, local, rsrc2, classes, batched } = &v else { continue };
-                let pk = (*prog, *wave64, *local, *rsrc2, class_key(classes), *batched);
-                if self.pipes.contains_key(&pk) {
-                    continue;
+        self.ensure_workers();
+        let Some(pb) = &mut self.prebuild else { return };
+        let now = Instant::now();
+        // Fallback for notifications that predate store opening. Keep an earlier
+        // title timestamp when the decoder supplied one.
+        for &id in ids.iter().chain(&gids) {
+            super::prep::activate(id, now);
+        }
+        let last = super::prep::last_made_gfx();
+        for &id in ids.iter().chain(&gids) {
+            for (prediction, slot) in pb.on_activation.remove(&id).unwrap_or_default() {
+                if let Some(other) = prediction.missing(|id| super::prep::activation(id).is_some()) {
+                    pb.on_activation.entry(other).or_default().push((prediction, slot));
+                } else {
+                    pb.forecasts.remove(&slot);
+                    pb.schedule(prediction);
                 }
-                let key = PreKey::Cs(pk);
-                if pb.inflight.insert(key) {
-                    pb.prep_keys.insert(key);
-                    pb.began.insert(key, (Instant::now(), 2));
-                    let _ = pb.tx_prep.send((key, PreJob::Prep(Box::new(v), part)));
-                    n += 1;
+            }
+            for prediction in pb.held.remove(&id).unwrap_or_default() {
+                if let Some(other) = prediction.missing(|p| p == id || last.contains(&p) || super::shadow::made_gfx(p)) {
+                    pb.held.entry(other).or_default().push(prediction);
+                } else {
+                    pb.schedule(prediction);
                 }
             }
         }
-        self.stats.prep_started += n;
-        self.stats.prep_made += n;
+        self.admit_forecasts(false);
+        let Some(pb) = &self.prebuild else { return };
+        for id in ids.into_iter().chain(gids) {
+            for seed in super::prep::seeds(id) {
+                if let Some(v) = seed.compute() {
+                    if !self.cached(&v) {
+                        pb.workers.forecast(pipeline_key(v), Job::Saved, None);
+                    }
+                } else if prebuild_gfx_on() {
+                    pb.workers.forecast(PreKey::Library(seed.clone()), Job::Library(None), None);
+                }
+            }
+        }
     }
 
-    /// A draw's graphics pipeline key's hash and its stages' image classes, as `draw` makes them
-    /// (the look-ahead's, `take`).
-    fn gfx_key_of(&self, d: &DrawOp) -> (u64, Vec<(usize, rdna::translate::NumClass)>, Vec<(usize, rdna::translate::NumClass)>) {
-        let (vclasses, pclasses) = self.stage_classes(d);
-        let p = &d.plan;
-        let parts = (class_key(&vclasses), class_key(&pclasses), d.vs.0.id, d.ps.as_ref().map(|x| x.0.id), p.desc, p.ps.clone(), p.vs_wave64, p.base_instance, self.batched(d));
-        (gfx_key_hash(&parts), vclasses, pclasses)
+    fn maintain_prep(&mut self) {
+        if let Some(pb) = &mut self.prebuild {
+            pb.maintained_flip = Some(self.flips);
+            pb.workers.reap(&self.ex, Instant::now());
+            self.admit_forecasts(false);
+        }
+    }
+
+    fn admit_forecasts(&mut self, startup: bool) {
+        let now = Instant::now();
+        // Feed near deadlines first. Limit work per maintenance pass, including
+        // cache hits. Keep declined predictions for the next existing batch.
+        for _ in 0..if startup { 128 } else { 16 } {
+            let Some(pb) = &self.prebuild else { return };
+            let Some((&first, _)) = pb.forecasts.first_key_value() else { return };
+            let slot = if first.1.is_some_and(|at| at.saturating_duration_since(now) > Duration::from_secs(5)) {
+                let Some((&slot, _)) = pb.forecasts.range((true, None, 0)..).next() else { return };
+                slot
+            } else {
+                first
+            };
+            let key = &pb.forecasts[&slot];
+            let (_, due, _) = slot;
+            let PreKey::Pipeline(v) = key else { unreachable!() };
+            if !self.cached(v) {
+                if pb.workers.forecast(key.clone(), Job::Saved, due) {
+                    self.stats.prep_started += 1;
+                    self.stats.prep_made += (!startup) as u64;
+                } else if due.is_some() && pb.workers.can_forecast(key) && !pb.workers.queue.contains(key) {
+                    break;
+                }
+            }
+            self.prebuild.as_mut().unwrap().forecasts.remove(&slot);
+        }
     }
 
     /// A draw's general form (`general_on`): its key and its stages' classes without their
@@ -24978,22 +24887,22 @@ impl Lister {
             self.streak.1 = 0;
         }
         let mut batched = small && runs_on() && alone() && self.batchable.contains(&pkey) && !apart;
+        let original = (pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, batched);
+        let cold = !self.pipes.contains_key(&original);
+        let forced = general_force_of(&[d.prog.hash]) || (general_alternate() && self.img.title_flip % 2 == 1);
+        let original_failed = self.variant_failed.contains(&original);
+        let observe = cold || forced || original_failed;
+        let first_use = observe.then(Instant::now);
+        let requested = (observe && !apart && super::prep::on()).then(|| compute_recipe(&d, &classes, batched));
         // (A batched pipeline not made yet and not done on a worker: begun there, the dispatch made
         // alone through the program's own pipeline meanwhile, the batched one taken at a later
         // dispatch once done. A run only saves work: nothing waits for one (NATIVE-DESIGN.md 9:
         // batched variants were 54 of the 3,321 compute variants play met, none prepared).)
-        if batched && batch_later() && !self.pipes.contains_key(&(pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, true)) {
-            let k = PreKey::Cs((pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, true));
-            let done = self.prebuild.as_ref().is_some_and(|p| p.done.0.lock().contains_key(&k));
-            if !done {
-                if self.prebuild.is_none() && prebuild_on() {
-                    self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
-                }
-                let spec = self.pipe_spec(&d, &classes, true);
-                if let Some(pb) = self.prebuild.as_mut() {
-                    if !pb.inflight.contains(&k) && pb.begin(k, 3) {
-                        let _ = pb.tx_prep.send((k, PreJob::Cs(d.prog, spec)));
-                    }
+        if batched && batch_later() && cold {
+            let k = pipeline_key(compute_recipe(&d, &classes, true));
+            if !self.prebuild.as_ref().is_some_and(|p| p.ready(&k)) {
+                self.ensure_workers();
+                if self.prebuild.as_ref().is_some_and(|pb| pb.defer(k, || Inputs::compute(d.prog, self.pipe_spec(&d, &classes, true)))) {
                     batched = false;
                     self.stats.batch_later += 1;
                 }
@@ -25003,25 +24912,19 @@ impl Lister {
         // (Step 2, `general_on`: a variant not made yet and not done on a worker, its program's
         // general form used meanwhile (made here at its miss if new), the variant begun in the
         // background if no one began it, and taken at a later dispatch once done.)
-        let failed = self.variant_failed.contains(&key);
-        let forced = general_force_of(&[d.prog.hash]) || (general_alternate() && self.img.title_flip % 2 == 1);
+        let failed = if key == original { original_failed } else { self.variant_failed.contains(&key) };
         let mut served_general = false;
-        if general_on() && !apart && (forced || failed || !self.pipes.contains_key(&key)) {
+        let needs_pipe = if key == original { cold } else { !self.pipes.contains_key(&key) };
+        if general_on() && !apart && (forced || failed || needs_pipe) {
             let gclasses = general_of(d.prog, &classes);
             if gclasses != classes {
-                let k = PreKey::Cs(key);
-                let done = !forced && !failed && self.prebuild.as_ref().is_some_and(|p| p.done.0.lock().contains_key(&k));
+                let k = pipeline_key(compute_recipe(&d, &classes, batched));
+                let done = !forced && !failed && self.prebuild.as_ref().is_some_and(|p| p.ready(&k));
                 if !done {
-                    if self.prebuild.is_none() && prebuild_on() {
-                        self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
-                    }
-                    let spec = self.pipe_spec(&d, &classes, batched);
-                    if let Some(pb) = self.prebuild.as_mut().filter(|_| !forced && !failed) {
-                        if !pb.inflight.contains(&k) && pb.begin(k, 3) {
-                            let _ = pb.tx_prep.send((k, PreJob::Cs(d.prog, spec)));
-                        }
-                    }
-                    if let Some(pb) = self.prebuild.as_mut() {
+                    self.ensure_workers();
+                    let defer = forced || failed || self.prebuild.as_ref().is_some_and(|pb|
+                        pb.defer(k, || Inputs::compute(d.prog, self.pipe_spec(&d, &classes, batched))));
+                    if let Some(pb) = self.prebuild.as_mut().filter(|_| defer) {
                         key = (pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gclasses), batched);
                         pb.general_keys.insert(key);
                         self.stats.dyn_uses[0] += gclasses.iter().any(|&(r, _)| r == DYN_FORM) as u64;
@@ -25035,13 +24938,10 @@ impl Lister {
         if general_log_on() {
             note_form("cs", d.prog.hash, served_general, self.flips, self.img.title_flip);
         }
-        if !self.pipes.contains_key(&key) {
-            // (The queued work's other missing pipelines started on the workers first.)
-            self.miss_note(PreKey::Cs(key));
-            // (Kept for the preparation of later runs, `prep`.)
-            if !apart {
-                super::prep::note(&super::prep::Variant::Cs { prog: d.prog.id, wave64: d.wave64, local: d.local, rsrc2: d.rsrc2, classes: classes.clone(), batched });
-            }
+        let build_needed = if served_general { !self.pipes.contains_key(&key) } else { needs_pipe };
+        if build_needed {
+            let k = pipeline_key(compute_recipe(&d, &classes, batched));
+            self.miss_note(&k);
             let mut spec = self.pipe_spec(&d, &classes, batched);
             spec.lockstep_off |= nolock;
             if form != 0 {
@@ -25049,16 +24949,19 @@ impl Lister {
             }
             CUR_PIPE_PROG.store(d.prog.hash, Ordering::Relaxed);
             // (Built ahead on a worker, `Prebuild`: taken, or waited for while it is being built.)
-            let (began, seen) = self.prebuild.as_ref().map_or((None, false), |p| (p.began.get(&PreKey::Cs(key)).copied(), p.seen.contains(&d.prog.id)));
-            let pre = self.prebuild.as_mut().and_then(|p| p.take(&PreKey::Cs(key))).and_then(|(o, w)| match o {
-                PreOut::Cs(r) => Some((r, w)),
-                PreOut::Gfx(_) | PreOut::Missing => None,
+            let seen = self.prebuild.as_ref().is_some_and(|p| p.seen.contains(&d.prog.id));
+            let pre = self.prebuild.as_mut().and_then(|pb| {
+                let inputs = Inputs::compute(d.prog, spec.clone());
+                pb.take(&k, &inputs, &self.ex, first_use.unwrap_or_else(Instant::now))
+            }).and_then(|(out, _, waited, began)| match out {
+                PreOut::Cs(r) => Some((r, waited, Some(began))),
+                PreOut::Gfx(_) => unreachable!(),
             });
             let what = || format!("cs {:016x} (group {:?}{})", d.prog.hash, d.local, if batched { ", batched" } else { "" });
-            let inline = pre.is_none();
+            let mut inline = pre.is_none();
+            let build = || self.ex.pipe(d.prog.hash, &d.prog.insts, &d.prog.plan, &spec);
             let made = match pre {
-                Some((r, waited)) => {
-                    self.stats.prebuilt += 1;
+                Some((r, waited, began)) => {
                     self.stats.prebuild_wait += waited;
                     if self.stats.prebuilt <= 40 || waited >= Duration::from_millis(50) && self.stats.prebuilt % 10 == 0 {
                         crate::info!("native exec: program {:016x}'s pipeline taken built ahead at flip {} (waited {:.1} ms for it; built in {:.1} ms on a worker)", d.prog.hash, self.flips, waited.as_secs_f64() * 1e3, r.as_ref().map_or(0.0, |b| b.made_in.as_secs_f64() * 1e3));
@@ -25067,9 +24970,18 @@ impl Lister {
                         self.stats.cs_waits += 1;
                         note_pipe_wait(&what(), waited, began, r.as_ref().map_or(Default::default(), |b| (b.made_in, b.translated_in, b.cpu_in)));
                     }
-                    r.and_then(|b| self.ex.pipe_from(b))
+                    match r.and_then(|b| self.ex.pipe_from(b)) {
+                        Ok(p) => {
+                            self.stats.prebuilt += 1;
+                            Ok(p)
+                        }
+                        Err(_) => {
+                            inline = true;
+                            build()
+                        }
+                    }
                 }
-                None => self.ex.pipe(d.prog.hash, &d.prog.insts, &d.prog.plan, &spec),
+                None => build(),
             };
             let p = match made {
                 Ok(p) => {
@@ -25106,6 +25018,10 @@ impl Lister {
                 }
             };
             self.pipes.insert(key, p);
+        }
+        if let Some(requested) = requested {
+            let served = self.pipes.get(&key).and_then(Option::as_ref).map(|_| compute_recipe(&d, &classes, batched));
+            self.learn_use(&requested, served.as_ref(), first_use.unwrap());
         }
         self.cls_bufs[2] = classes;
         // (`native replay <hash>`: this dispatch checked whole against the interpreter, its ranges
@@ -25456,22 +25372,19 @@ impl Lister {
         // form used meanwhile (made here at its miss if new), the variant begun in the background
         // if no one began it, and taken at a later draw once done.)
         let forced = general_force_of(&[d.vs.0.hash, d.ps.as_ref().map_or(0, |x| x.0.hash)]) || (general_alternate() && self.img.title_flip % 2 == 1);
-        if (forced || !self.gfx.contains_key(&key)) && prebuild_gfx_on() {
+        let cold = !self.gfx.contains_key(&key);
+        let first_use = (cold || forced).then(Instant::now);
+        let requested = ((cold || forced) && super::prep::on()).then(|| graphics_recipe(vsp, psp, p, vclasses.clone(), pclasses.clone(), batched));
+        if (forced || cold) && prebuild_gfx_on() {
             if let Some((gkey, gv, gp)) = self.gfx_general_of(&d, &vclasses, &pclasses) {
-                let k = PreKey::Gfx(key);
-                let done = !forced && self.prebuild.as_ref().is_some_and(|x| x.done.0.lock().contains_key(&k));
+                let k = pipeline_key(graphics_recipe(vsp, psp, p, vclasses.clone(), pclasses.clone(), batched));
+                let done = !forced && self.prebuild.as_ref().is_some_and(|x| x.ready(&k));
                 if !done {
-                    if self.prebuild.is_none() && prebuild_on() {
-                        self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
-                    }
-                    let (vspec, pspec) = self.gfx_specs(&d, &vclasses, &pclasses);
-                    if let Some(pb) = self.prebuild.as_mut().filter(|_| !forced) {
-                        if !pb.inflight.contains(&k) && pb.begin(k, 3) {
-                            let job = GfxJob { vs: d.vs.0, vspec, ps: d.ps.as_ref().map(|x| x.0).zip(pspec), desc: d.plan.desc };
-                            let _ = pb.tx_prep.send((k, PreJob::Gfx(Box::new(job))));
-                        }
-                    }
-                    if self.prebuild.is_some() {
+                    self.ensure_workers();
+                    if self.prebuild.as_ref().is_some_and(|pb| forced || pb.defer(k, || {
+                        let (vs, ps) = self.gfx_specs(d, &vclasses, &pclasses);
+                        Inputs::graphics(d.vs.0, vs, d.ps.as_ref().map(|x| x.0).zip(ps), p.desc)
+                    })) {
                         key = gkey;
                         self.stats.dyn_uses[1] += gv.iter().chain(&gp).any(|&(r, _)| r == DYN_FORM) as u64;
                         (vclasses, pclasses) = (gv, gp);
@@ -25488,24 +25401,22 @@ impl Lister {
             note_form("vs+ps", d.vs.0.hash ^ d.ps.as_ref().map_or(0, |x| x.0.hash).rotate_left(1), false, self.flips, self.img.title_flip);
         }
         if !self.gfx.contains_key(&key) {
-            // (Its image classes kept for the programs' empty slots, `image_classes`.)
-            // (The queued work's other missing pipelines started on the workers first.)
-            self.miss_note(PreKey::Gfx(key));
-            // (Kept for the preparation of later runs, `prep`.)
-            super::prep::note(&super::prep::Variant::Gfx { vs: d.vs.0.id, ps: d.ps.as_ref().map(|x| x.0.id), vclasses: vclasses.clone(), pclasses: pclasses.clone(), desc: p.desc, ps_state: p.ps.clone(), vs_wave64: p.vs_wave64, base_instance: p.base_instance, batched });
-            let (vspec, pspec) = self.gfx_specs(&d, &vclasses, &pclasses);
-            // (Built ahead on a worker, `Prebuild`: taken, or waited for while it is being built.)
-            let pair = (d.vs.0.id, d.ps.as_ref().map_or(0, |x| x.0.id) ^ if batched { ITEMS_PAIR } else { 0 });
-            let (began, seen) = self.prebuild.as_ref().map_or((None, false), |x| (x.began.get(&PreKey::Gfx(key)).copied(), x.seen_pairs.contains(&pair)));
-            let pre = self.prebuild.as_mut().and_then(|x| x.take(&PreKey::Gfx(key))).and_then(|(o, w)| match o {
-                PreOut::Gfx(r) => Some((r, w)),
-                PreOut::Cs(_) | PreOut::Missing => None,
+            let k = pipeline_key(graphics_recipe(vsp, psp, p, vclasses.clone(), pclasses.clone(), batched));
+            self.miss_note(&k);
+            let (vspec, pspec) = self.gfx_specs(d, &vclasses, &pclasses);
+            let seen = self.prebuild.as_ref().is_some_and(|x| x.seen_pairs.contains(&(vsp, psp)));
+            let pre = self.prebuild.as_mut().and_then(|pb| {
+                let inputs = Inputs::graphics(d.vs.0, vspec.clone(), d.ps.as_ref().map(|x| x.0).zip(pspec.clone()), p.desc);
+                pb.take(&k, &inputs, &self.ex, first_use.unwrap_or_else(Instant::now))
+            }).and_then(|(out, charge, waited, began)| match out {
+                PreOut::Gfx(r) => Some((r, charge, waited, Some(began))),
+                PreOut::Cs(_) => unreachable!(),
             });
             let what = || format!("vs {:016x} ps {:016x}", d.vs.0.hash, d.ps.as_ref().map_or(0, |x| x.0.hash));
-            let inline = pre.is_none();
+            let mut inline = pre.is_none();
+            let build = || self.ex.gfx_pipe(d.vs.0.hash, d.ps.as_ref().map_or(0, |x| x.0.hash), (&d.vs.0.insts, &d.vs.0.plan, &vspec), d.ps.as_ref().zip(pspec.as_ref()).map(|(x, s)| (&x.0.insts[..], &x.0.plan, s)), &p.desc);
             let r = match pre {
-                Some((r, waited)) => {
-                    self.stats.gfx_prebuilt += 1;
+                Some((r, charge, waited, began)) => {
                     self.stats.gfx_prebuild_wait += waited;
                     if waited >= Duration::from_millis(20) {
                         crate::info!("native exec: vs {:016x} ps {:016x}: its pipeline taken built ahead at flip {} (waited {:.1} ms for it)", d.vs.0.hash, d.ps.as_ref().map_or(0, |x| x.0.hash), self.flips, waited.as_secs_f64() * 1e3);
@@ -25514,9 +25425,21 @@ impl Lister {
                         self.stats.gfx_waits += 1;
                         note_pipe_wait(&what(), waited, began, r.as_ref().map_or(Default::default(), |b| (b.made_in, b.translated_in, b.cpu_in)));
                     }
-                    r.and_then(|b| self.ex.gfx_from(b))
+                    match r.and_then(|b| self.ex.gfx_from(b)) {
+                        Ok(pipe) => {
+                            if let Some(charge) = charge {
+                                charge.mark_used();
+                            }
+                            self.stats.gfx_prebuilt += 1;
+                            Ok(pipe)
+                        }
+                        Err(_) => {
+                            inline = true;
+                            build()
+                        }
+                    }
                 }
-                None => self.ex.gfx_pipe(d.vs.0.hash, d.ps.as_ref().map_or(0, |x| x.0.hash), (&d.vs.0.insts, &d.vs.0.plan, &vspec), d.ps.as_ref().zip(pspec.as_ref()).map(|(x, s)| (&x.0.insts[..], &x.0.plan, s)), &p.desc),
+                None => build(),
             };
             let pipe = match r {
                 Ok(g) => {
@@ -25542,6 +25465,10 @@ impl Lister {
                 }
             };
             self.gfx.insert(key, pipe);
+        }
+        if let Some(requested) = requested {
+            let served = self.gfx.get(&key).and_then(Option::as_ref).map(|_| graphics_recipe(vsp, psp, p, vclasses.clone(), pclasses.clone(), batched));
+            self.learn_use(&requested, served.as_ref(), first_use.unwrap());
         }
         self.cls_bufs[0] = vclasses;
         self.cls_bufs[1] = pclasses;
@@ -26026,7 +25953,14 @@ fn native_log(s: &str) {
     crate::warn!("{s}");
 }
 
-fn run(rx: Receiver<Msg>) {
+fn assets_pending() -> bool {
+    CS_NEW_ANY.load(Ordering::Acquire) || super::shadow::MADE_CS_ANY.load(Ordering::Acquire)
+        || super::shadow::MADE_GFX_ANY.load(Ordering::Acquire)
+}
+
+fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>) {
+    let draining = Arc::new(AtomicBool::new(false));
+    let mut boot = Instant::now();
     let _ = ::native::gpu::LOG.set(native_log);
     ww_tax_start();
     // The native device only after the translated renderer's (livecheck.rs); on its own there is
@@ -26114,6 +26048,9 @@ fn run(rx: Receiver<Msg>) {
             // (Programs and pipeline variants kept for the preparation, NATIVE-DESIGN.md 8.1.)
             if alone() && prebuild_on() {
                 super::prep::open(super::native_cache());
+                if super::prep::on() {
+                    boot = super::prep::start_clock(Instant::now());
+                }
             }
             crate::info!("native exec: the pipeline cache: {n} bytes read");
         }
@@ -26181,11 +26118,11 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: (HashSet::new(), HashSet::new(), (u64::MAX, u64::MAX), u64::MAX), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, last_req: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), pending_fx: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), variant_failed: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
+    let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: AheadFilter::default(), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, last_req: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), pending_fx: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), variant_failed: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {
-        r.k.sync().start_prep();
+        r.k.sync().start_prep(boot);
     }
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
@@ -26438,6 +26375,24 @@ fn run(rx: Receiver<Msg>) {
             }
             continue;
         }
+        // At most one mailbox delivery outstanding. The common case does not poll a
+        // channel or hand an extra batch to the lister. Idle flushes also deliver hints.
+        if r.lost.is_none() && prebuild_on() && alone() && !draining.load(Ordering::Acquire)
+            && (hints_pending.load(Ordering::Acquire) || assets_pending())
+        {
+            hints_pending.store(false, Ordering::Release);
+            let hints: Vec<_> = ahead.try_iter().take(128).collect();
+            draining.store(true, Ordering::Release);
+            let busy = draining.clone();
+            r.k.go(move |l| {
+                l.start_assets();
+                for hint in hints {
+                    l.ahead(hint, Priority::Optional, 3);
+                }
+                l.maintain_prep();
+                busy.store(false, Ordering::Release);
+            });
+        }
         loop {
             // (Every frame drawn: no more taken while its queues are full; with nothing to
             // run it still takes one message at a time below, a wait's producer among them.)
@@ -26551,7 +26506,51 @@ fn run(rx: Receiver<Msg>) {
 
 #[cfg(test)]
 mod tests {
-    use super::Pages;
+    use super::{AheadFilter, Duration, Instant, Need, Pages, Prediction, Variant, pipeline_key};
+
+    #[test]
+    fn prebuild_detects_a_new_class_or_shape_and_ignores_a_repeat() {
+        let mut filter = AheadFilter::default();
+        assert!(filter.compute(1, true, [8, 8, 1], 2, false));
+        assert!(!filter.compute(1, true, [8, 8, 1], 2, false));
+        filter.scratch[0].variants.push((1, rdna::translate::NumClass::Sint));
+        assert!(filter.compute(1, true, [8, 8, 1], 2, false));
+        assert!(!filter.compute(1, true, [8, 8, 1], 2, false));
+        assert!(filter.compute(1, true, [16, 4, 1], 2, false));
+        assert!(filter.compute(1, false, [16, 4, 1], 2, false));
+        assert!(filter.compute(1, false, [16, 4, 1], 3, false));
+        assert!(filter.compute(1, false, [16, 4, 1], 3, true));
+    }
+
+    #[test]
+    fn prediction_waits_for_both_stages_and_uses_the_later_activation() {
+        let prediction = Prediction {
+            variant: Variant::Gfx {
+                vs: 1, ps: Some(2), vclasses: vec![], pclasses: vec![],
+                desc: ::native::exec::GfxDesc {
+                    colors: [ash::vk::Format::UNDEFINED; 8], depth: ash::vk::Format::UNDEFINED,
+                    blend: [0; 8], masks: [0; 8], topology_class: 2, depth_clamp: false, rect: false,
+                },
+                ps_state: crate::native_rt::draws::PsState {
+                    inputs: vec![], input_addr: 0, mrt: [(0, 0); 8], early: false, early_ok: false, wave64: true,
+                },
+                vs_wave64: false, base_instance: None, batched: false,
+            },
+            need: Need::default(),
+            optional: false,
+        };
+        assert_eq!(prediction.missing(|id| id == 1), Some(2));
+        assert_eq!(prediction.missing(|id| id == 2), Some(1));
+        assert_eq!(prediction.missing(|_| true), None);
+        let t = Instant::now();
+        assert_eq!(prediction.latest(|id| (id == 2).then_some(t)), None);
+        let later = t + Duration::from_secs(2);
+        assert_eq!(prediction.latest(|id| Some(if id == 1 { later } else { t })), Some(later));
+        let mut changed = prediction.variant.clone();
+        let Variant::Gfx { desc, .. } = &mut changed else { unreachable!() };
+        desc.colors[0] = ash::vk::Format::R8G8B8A8_UNORM;
+        assert_ne!(pipeline_key(prediction.variant), pipeline_key(changed));
+    }
 
     #[test]
     fn written_word_runs_match_the_word_by_word_rule() {

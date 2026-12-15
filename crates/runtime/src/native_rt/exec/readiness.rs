@@ -409,6 +409,11 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
         }
     }
 
+    pub(super) fn contains(&self, key: &K) -> bool {
+        let s = self.state.lock();
+        s.queued.contains_key(key) || s.running.contains_key(key) || s.ready.contains_key(key)
+    }
+
     pub(super) fn is_ready(&self, key: &K, now: Instant) -> bool {
         self.state
             .lock()
@@ -778,7 +783,7 @@ impl Job {
             }
             (job, Key::Pipeline(recipe)) => {
                 match recipe.as_ref() {
-                    Variant::Cs { local, .. } if !scope.groups.permits(*local) => return None,
+                    Variant::Cs { local, .. } if !super::group_ok(*local) || !scope.groups.permits(*local) => return None,
                     Variant::Gfx { batched: true, .. } if !scope.draw_params => return None,
                     _ => {}
                 }
@@ -918,6 +923,10 @@ impl SharedBudget {
         Self(Arc::new(AtomicUsize::new(0)))
     }
 
+    fn permits(&self, libraries: bool, graphics: bool) -> bool {
+        !libraries || !graphics || self.0.load(Ordering::Relaxed) < 64
+    }
+
     fn reserve(&self) -> Option<Self> {
         self.0
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
@@ -965,6 +974,8 @@ pub(super) struct Workers {
     scope: DeviceScope,
     threads: Vec<std::thread::JoinHandle<()>>,
     background: Arc<Mutex<HashMap<Key, usize>>>,
+    raised: AtomicUsize,
+    shared: SharedBudget,
 }
 
 impl Workers {
@@ -1018,6 +1029,8 @@ impl Workers {
             scope,
             threads,
             background,
+            raised: AtomicUsize::new(0),
+            shared,
         }
     }
 
@@ -1029,12 +1042,49 @@ impl Workers {
         expires: Option<Instant>,
         by: u8,
     ) -> bool {
-        if self.threads.is_empty() {
+        if self.threads.is_empty() || (priority.speculative() && !self.can_defer(&key))
+            || !self.can_link(&key) {
             return false;
         }
         let bytes = job.charge(&key);
         self.queue
             .offer(key, job, bytes, priority, expires, Instant::now(), by)
+    }
+
+    pub(super) fn raises(&self) -> usize {
+        self.raised.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn prepared_ready(&self) -> usize {
+        self.queue.state.lock().ready.values().filter(|e| e.trace.by == 2).count()
+    }
+
+    /// Copy only identities for the existing memory census. No driver calls or
+    /// shader registry lookups while the queue is locked.
+    pub(super) fn handles(&self) -> Vec<(Arc<Variant>, u64, bool)> {
+        use ash::vk::Handle;
+        self.queue.state.lock().ready.values().filter_map(|entry| {
+            let handle = match &entry.value.out {
+                PreOut::Cs(Ok(b)) => b.pipeline.as_raw(),
+                PreOut::Gfx(Ok(b)) => b.pipeline.as_raw(),
+                _ => return None,
+            };
+            Some((entry.value.recipe.clone(), handle, entry.trace.by == 2))
+        }).collect()
+    }
+
+    fn can_link(&self, key: &Key) -> bool {
+        let graphics = matches!(key, Key::Pipeline(v) if matches!(v.as_ref(), Variant::Gfx { .. }));
+        self.shared.permits(self.scope.libraries, graphics)
+    }
+
+    pub(super) fn can_defer(&self, key: &Key) -> bool {
+        self.threads.len() > 1 && self.queue.limits.speculative != 0 && self.can_link(key)
+    }
+
+    pub(super) fn can_forecast(&self, key: &Key) -> bool {
+        self.can_defer(key)
+            && Job::Saved.charge(key) <= self.queue.limits.bytes
     }
 
     pub(super) fn forecast(&self, key: Key, job: Job, need: Option<Instant>) -> bool {
@@ -1057,6 +1107,7 @@ impl Workers {
         timeout: Duration,
     ) -> Take<(PreOut, Option<SharedBudget>)> {
         if !self.scope.current(&ex.gpu) {
+            self.queue.cancel(key);
             return Take::Miss;
         }
         if !timeout.is_zero() {
@@ -1067,7 +1118,9 @@ impl Workers {
             let background = self.background.lock();
             if let Some(&handle) = background.get(key) {
                 // SAFETY: the worker keeps this handle open until it removes the map entry.
-                unsafe { SetThreadPriority(handle as HANDLE, THREAD_PRIORITY_NORMAL) };
+                if unsafe { SetThreadPriority(handle as HANDLE, THREAD_PRIORITY_NORMAL) } != 0 {
+                    self.raised.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         match self.queue.take(key, timeout) {
@@ -1216,6 +1269,41 @@ mod tests {
     }
 
     #[test]
+    fn link_exhaustion_leaves_compute_and_whole_pipelines_available() {
+        let budget = SharedBudget::new();
+        let mut charges: Vec<_> = (0..64).map(|_| budget.reserve().unwrap()).collect();
+        assert!(budget.reserve().is_none());
+        assert!(!budget.permits(true, true));
+        assert!(budget.permits(true, false));
+        assert!(budget.permits(false, true));
+        charges.pop().unwrap().mark_used();
+        assert!(budget.permits(true, true));
+        assert!(budget.reserve().is_some());
+    }
+
+    #[test]
+    fn late_claim_is_reaped_and_unchanged_hit_keeps_its_trace() {
+        let q = TestQueue::new(limits(3));
+        let now = Instant::now();
+        assert!(q.offer(1, 1, 1, Priority::Optional, None, now, 2));
+        assert!(q.contains(&1));
+        assert!(q.promote(&1, Priority::Pending(1), None, now));
+        assert_eq!(next(&q, now, false).unwrap().key, 1);
+        assert!(matches!(q.take(&1, Duration::ZERO), Take::Miss));
+        q.complete(1, Some(8), now);
+        assert!(!q.is_ready(&1, now));
+        assert_eq!(q.reap(now), [8]);
+        assert!(!q.contains(&1));
+        assert!(q.offer(1, 2, 1, Priority::Pending(2), None, now, 0));
+        let claim = next(&q, now, false).unwrap();
+        q.complete(claim.key, Some(9), now);
+        assert!(q.is_ready(&1, now));
+        let Take::Ready(9, trace) = q.take(&1, Duration::ZERO) else { panic!() };
+        assert_eq!((trace.admitted, trace.claimed, trace.ready), (now, Some(now), Some(now)));
+        assert!(q.reap(now).is_empty());
+    }
+
+    #[test]
     fn promotion_racing_a_claim_never_queues_a_second_build() {
         let q = TestQueue::new(limits(6));
         let now = Instant::now();
@@ -1281,7 +1369,7 @@ mod tests {
             recipe: Arc::new(recipe.clone()),
             inputs: Box::new(inputs.clone()),
             scope: device(true),
-            out: PreOut::Missing,
+            out: PreOut::Cs(Err("no driver in this test".into())),
             shared: None,
         };
         assert!(completed.matches(&recipe, &inputs, device(true)));

@@ -384,6 +384,15 @@ pub(super) struct Need {
 }
 
 impl Need {
+    /// An asset-relative prediction only applies when every required shader is active.
+    pub(super) fn deadline(self, boot: Instant, latest: Option<Instant>, optional: bool) -> Option<Instant> {
+        if optional {
+            return None;
+        }
+        latest.and_then(|at| at.checked_add(self.after_assets?))
+            .or_else(|| boot.checked_add(self.from_start?))
+    }
+
     fn earliest(self, other: Self) -> Self {
         let min = |a, b| match (a, b) {
             (Some(a), Some(b)) => Some(std::cmp::min(a, b)),
@@ -431,10 +440,11 @@ impl Catalog {
     }
 }
 
-pub(super) fn start_clock(now: Instant) {
+pub(super) fn start_clock(now: Instant) -> Instant {
     if let Some(s) = STORE.get() {
-        s.catalog.lock().start.get_or_insert(now);
+        return *s.catalog.lock().start.get_or_insert(now);
     }
+    now
 }
 
 pub(super) fn activate(id: u64, now: Instant) {
@@ -454,16 +464,17 @@ pub(super) fn activation(id: u64) -> Option<Instant> {
 
 /// Call on the first encounter of the requested/served pair. Saving and serialization are
 /// off the caller's thread. Multiple notes share one wakeup and one replacement of the file.
-pub(super) fn note_use(requested: &Variant, served: Option<&Variant>, now: Instant) {
-    let Some(s) = STORE.get() else { return };
-    if s.catalog.lock().record(requested, served, now) {
+pub(super) fn note_use(requested: &Variant, served: Option<&Variant>, now: Instant) -> bool {
+    let Some(s) = STORE.get() else { return false };
+    let mut catalog = s.catalog.lock();
+    let before = catalog.first.len();
+    let dirty = catalog.record(requested, served, now);
+    let first_pair = catalog.first.len() != before;
+    drop(catalog);
+    if dirty {
         let _ = s.wake_writer.try_send(());
     }
-}
-
-/// Compatibility for callers which only know the served form.
-pub(super) fn note(v: &Variant) {
-    note_use(v, Some(v), Instant::now());
+    first_pair
 }
 
 /// A complete variant and when it was first needed. Legacy rows have unknown timing and are
@@ -816,6 +827,16 @@ mod tests {
     }
 
     #[test]
+    fn prediction_uses_boot_until_the_last_stage_arrives() {
+        let boot = Instant::now();
+        let need = Need { from_start: Some(Duration::from_secs(10)), after_assets: Some(Duration::from_secs(2)) };
+        let last = boot + Duration::from_secs(3);
+        assert_eq!(need.deadline(boot, None, false), Some(boot + Duration::from_secs(10)));
+        assert_eq!(need.deadline(boot, Some(last), false), Some(boot + Duration::from_secs(5)));
+        assert_eq!(need.deadline(boot, Some(last), true), None);
+    }
+
+    #[test]
     fn cold_and_repeat_recipe_retains_request_served_and_first_use() {
         let startup = Instant::now();
         let asset = startup + Duration::from_millis(15);
@@ -828,6 +849,12 @@ mod tests {
         assert!(catalog.record(&requested, Some(&served), first_use));
         assert!(!catalog.record(&requested, Some(&served), first_use + Duration::from_secs(1)));
         assert!(catalog.record(&changed, None, first_use));
+        // A failed request and its later successful fallback are distinct observations.
+        let mut retries = Catalog::default();
+        assert!(retries.record(&requested, None, first_use));
+        assert!(retries.record(&requested, Some(&served), first_use));
+        assert!(!retries.record(&requested, Some(&served), first_use));
+        assert_eq!(retries.first.len(), 2);
         let (key, need) = catalog.next.iter().find(|((r, s), _)| r == &requested && s.as_ref() == Some(&served)).unwrap();
         assert_eq!(need.after_assets, Some(Duration::from_millis(9)));
         assert_eq!(need.from_start, Some(Duration::from_millis(24)));

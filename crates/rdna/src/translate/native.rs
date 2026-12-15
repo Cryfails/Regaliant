@@ -496,6 +496,8 @@ pub fn translate_native(code: &[Inst], plan: &Plan, spec: &Spec) -> R<(Output, L
 
 /// The heap's variables of one module, and the resources' placeholders.
 pub(crate) struct Heap {
+    #[cfg(test)]
+    pub(super) full_watchdog: bool,
     layout: Layout,
     /// Runtime-array variables by (image type, storage).
     arrays: crate::HashMap<(Word, bool), Word>,
@@ -511,7 +513,11 @@ pub(crate) struct Heap {
 
 impl Heap {
     pub(crate) fn new(layout: Layout, dyn_mask: u64) -> Heap {
-        Heap { layout, arrays: Default::default(), samplers: None, images: Default::default(), sampler_handles: Default::default(), dyn_mask }
+        Heap {
+            #[cfg(test)]
+            full_watchdog: false,
+            layout, arrays: Default::default(), samplers: None, images: Default::default(), sampler_handles: Default::default(), dyn_mask,
+        }
     }
     fn handle(&self, r: usize) -> R<Handle> {
         self.layout.handles.iter().find(|h| h.resource == r).copied().ok_or_else(|| format!("resource {r} has no handle"))

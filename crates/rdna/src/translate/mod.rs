@@ -829,7 +829,9 @@ pub const GDS_BYTES: u32 = 64 << 10;
 /// which also stalls other applications' GPU work. A stopped invocation adds
 /// 1 to dword 0 of the watchdog binding and stores its program address
 /// (from the SGPR data, `code_base_offset`) in dwords 1 (low) and 2 (high)
-/// and its SGPRs s0-s31 in dwords 4-35 (the last stopped invocation's).
+/// and, for executors that use the snapshot, its SGPRs s0-s31 in dwords
+/// 4-35 (the last stopped invocation's). Native compute reserves that
+/// space but only reports the count and program address in normal use.
 /// 2^16 since 2026-11-11 (2^20 before): a culling program's plane loop
 /// running on a wrong count took ~450 ms of GPU to reach 2^20 blocks (~430
 /// ns a block), a walk's 584 ms frame; level loads (2026-10-12/13) and a
@@ -4677,13 +4679,21 @@ fn emit_watchdog_record(tr: &mut T) -> R<()> {
         let p = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, i]))?;
         ok(tr.b.store(p, c, None, []))?;
     }
-    // Its SGPRs as they were when it stopped (a loop's bound read from
-    // memory, the user data's pointers).
-    for k in 0..32u32 {
-        let v = tr.sreg(k)?;
-        let i = tr.u(WATCHDOG_SGPRS_AT + k);
-        let p = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, i]))?;
-        ok(tr.b.store(p, v, None, []))?;
+    // The native executor's private watchdog (Exec::watchdog_fired)
+    // and native checks read only the count. Even a cold exit here
+    // otherwise keeps all 32 scalar slots alive across every loop.
+    // Keep the snapshot for diagnostics and the renderer that reads it.
+    let compact = tr.native.is_some() && tr.spec.stage == Stage::Compute
+        && tr.spec.dump.is_none() && tr.spec.probe.is_none() && !tr.spec.exec_counts;
+    #[cfg(test)]
+    let compact = compact && !tr.native.as_ref().is_some_and(|heap| heap.full_watchdog);
+    if !compact {
+        for k in 0..32u32 {
+            let v = tr.sreg(k)?;
+            let i = tr.u(WATCHDOG_SGPRS_AT + k);
+            let p = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, i]))?;
+            ok(tr.b.store(p, v, None, []))?;
+        }
     }
     ok(tr.b.branch(end))?;
     e(tr.b.begin_block(Some(end)))?;
@@ -5973,14 +5983,63 @@ mod tests {
         assert_eq!(coords(&m, Op::ImageFetch), vec![2]);
     }
 
+    // s_mov_b32 s0, 0; s_getpc_b64 s[4:5]; loop: s_add_u32 s0, s0, 1;
+    // s_cmp_lt_u32 s0, 10; s_cbranch_scc1 loop; s_endpgm
+    const PC_LOOP: [u32; 6] = [0xbe800380, 0xbe841f00, 0x80008100, 0xbf0a8a00, 0xbf85fffd, 0xbf810000];
+
+    fn watchdog_pair(words: &[u32], mut spec: Spec) -> (Output, Output) {
+        let code = crate::decode_program(words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        spec.addresses = true;
+        let mut heap = native::Heap::new(native::layout(&code, &plan, &spec).unwrap(), 0);
+        heap.full_watchdog = true;
+        let before = translate_mode(&code, &plan, &spec, Some(heap)).unwrap();
+        let after = native::translate_native(&code, &plan, &spec).unwrap().0;
+        assert_eq!(before.warnings, after.warnings);
+        (before, after)
+    }
+
+    #[test]
+    fn native_watchdog_keeps_loop_count_and_address() {
+        use rspirv::spirv::Op;
+        for dispatcher in [false, true] {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.force_dispatcher = dispatcher;
+            let (before, after) = watchdog_pair(&PC_LOOP, spec);
+            let mut old = rspirv::dr::load_words(&before.spirv).unwrap();
+            let new = rspirv::dr::load_words(&after.spirv).unwrap();
+            let body = &mut old.functions[0].blocks.iter_mut().find(|b| {
+                b.instructions.iter().any(|i| i.class.opcode == Op::AtomicIAdd)
+            }).unwrap().instructions;
+            // Remove exactly the old s0..s31 copies before the branch.
+            // All remaining instructions, including the timeout predicate,
+            // atomic increment, address stores and every branch, must match.
+            let end = body.len() - 1;
+            assert_eq!(body[end].class.opcode, Op::Branch);
+            for copy in body.drain(end - 32 * 3..end).collect::<Vec<_>>().chunks_exact(3) {
+                assert_eq!(copy[0].class.opcode, Op::Load);
+                assert_eq!(copy[1].class.opcode, Op::AccessChain);
+                assert_eq!(copy[2].class.opcode, Op::Store);
+            }
+            assert_eq!(old.functions[0].assemble(), new.functions[0].assemble());
+        }
+    }
+
+    #[test]
+    fn native_watchdog_preserves_dumps_and_straight_line_code() {
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.dump = Some((0, [0, 0, 0]));
+        let (before, after) = watchdog_pair(&PC_LOOP, spec);
+        assert_eq!(before.spirv, after.spirv);
+        let (before, after) = watchdog_pair(&[0xbe800380, 0xbf810000], cs_spec([1, 1, 1]));
+        assert_eq!(before.spirv, after.spirv);
+    }
+
     /// A program's translation does not depend on its address (s_getpc_b64,
     /// the loop watchdog's record): copies at other addresses share it.
     #[test]
     fn translation_is_position_independent() {
-        // s_mov_b32 s0, 0; s_getpc_b64 s[4:5]; loop: s_add_u32 s0, s0, 1;
-        // s_cmp_lt_u32 s0, 10; s_cbranch_scc1 loop; s_endpgm
-        let words = [0xbe800380, 0xbe841f00, 0x80008100, 0xbf0a8a00, 0xbf85fffd, 0xbf810000];
-        let code = crate::decode_program(&words).unwrap();
+        let code = crate::decode_program(&PC_LOOP).unwrap();
         assert_eq!(code[1].name(), Some("s_getpc_b64"));
         let plan = crate::analysis::analyze(&code, 2, 0);
         let a = cs_spec([64, 1, 1]);

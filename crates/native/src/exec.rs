@@ -48,9 +48,11 @@ pub fn submitted_at(value: u64) -> Option<u64> {
     let t = SUB_NS[i].load(Ordering::Acquire);
     (SUB_VALUE[i].load(Ordering::Acquire) == value && t != 0).then_some(t)
 }
-pub use share::{share_usage, FgxCopy, SlotHandle, SHARE_SLOTS};
+pub use share::{PictureLease, PictureSource, share_usage, FgxCopy, SlotHandle, SHARE_SLOTS};
 pub use defer::Hook;
 pub use gfx::{build_gfx, gpl_in_play, shared_sets_on, BuiltGfx, RECT_PAD, DrawArgs, DynState, GfxDesc, GfxLibs, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
+#[allow(unused_imports)] // referenced by the optional device creation path
+pub(crate) use images::Maintenance8;
 pub use images::{block_of, set_tex_auto, set_tex_detail, tex_detail_automatic, tex_less, views_ahead, views_ahead_on, ImageArena, ImageDesc, NImage, Paged, SLAB_BYTES, TEX_AUTO_BELOW_MIB, TOP_ALONE_VIEWS};
 use ash::vk;
 use std::sync::{Arc, atomic::AtomicU64};
@@ -297,7 +299,7 @@ pub struct WbGather {
     /// The ring's head right after each gather (`WB_HEADS` of them, by the gather's number): the
     /// records a gather's act may write to guest memory. (The head read when the act was made
     /// counted the slots of later gathers the GPU was running, not yet written.) Then as many of
-    /// the landed list's head (the ring's header dword 7, `rdna::kernels::WB_LANDED_N`).
+    /// the landed list's head (`rdna::kernels::WB_LANDED_N`).
     pub heads: Buffer,
     /// Gathers recorded.
     pub n: u64,
@@ -1325,8 +1327,18 @@ pub enum Groups {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
+    pub upload_saved: u64,
+    pub upload_joins: u64,
     /// Pictures copied into the shared slots (`share_copy`).
     pub shared_copies: u64,
+    pub picture_saved: u64,
+    pub late_snapshots: u64,
+    pub picture_wait_ns: u64,
+    /// Logical transfer bytes avoided (read plus write), not memory bus counters.
+    pub depth_saved: u64,
+    pub depth_direct: u64,
+    pub depth_staged: u64,
+    pub depth_scratch: u64,
     /// Images put into system memory (`page_out`), their bytes, and those put back (`page_in`).
     pub paged_out: u64,
     pub paged_out_bytes: u64,
@@ -1458,6 +1470,8 @@ pub struct Stats {
     pub mirror_zeroed: u64,
     /// Exact write-backs: gathers recorded (`wb_gather`).
     pub wb_gathers: u64,
+    pub empty_gathers: u64,
+    pub wb_header_saved: u64,
     /// `AB_SLOW_GPU`'s fills recorded.
     pub slow_fills: u64,
     /// Copies into the mirror from imported guest memory (`copy_imports`) and their bytes.
@@ -1937,6 +1951,43 @@ pub struct Releaser {
     pub wait_max_ns: u64,
 }
 
+fn skip_gather(tracks_draws: bool, marked: bool, diagnostic: bool) -> bool {
+    tracks_draws && !marked && !diagnostic
+}
+
+#[test]
+fn an_unknown_or_marked_producer_keeps_the_gather() {
+    assert!(skip_gather(true, false, false));
+    assert!(!skip_gather(false, false, false));
+    assert!(!skip_gather(true, true, false));
+    assert!(!skip_gather(true, false, true));
+}
+
+// A run of fully held (or released) words needs one fill. Never bridge
+// a hole or overwrite any of the partially held words between runs.
+fn held_runs(mut words: &[(u32, u32)], mut emit: impl FnMut(u32, u32, u32)) {
+    while let Some((&(start, value), rest)) = words.split_first() {
+        words = rest;
+        if start >= rdna::kernels::MARK_HELD_WORDS {
+            continue;
+        }
+        let mut end = start + 1;
+        while end < rdna::kernels::MARK_HELD_WORDS && words.first() == Some(&(end, value)) {
+            end += 1;
+            words = &words[1..];
+        }
+        emit(start, end - start, value);
+    }
+}
+
+#[test]
+fn held_fills_join_only_consecutive_equal_words() {
+    let mut runs = Vec::new();
+    let limit = rdna::kernels::MARK_HELD_WORDS;
+    held_runs(&[(2, 0), (3, 0), (4, 1), (6, 1), (limit - 1, 1), (limit, 1)], |a, n, v| runs.push((a, n, v)));
+    assert_eq!(runs, [(2, 2, 0), (4, 1, 1), (6, 1, 1), (limit - 1, 1, 1)]);
+}
+
 impl Releaser {
     /// Waits for `f` (10 s at most), then resets it: the wait (ns).
     fn wait_fence(&mut self, f: vk::Fence) -> Result<u64, String> {
@@ -1977,11 +2028,9 @@ impl Releaser {
             // (After every command submitted before: their stores in the mirror.)
             let before = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
             d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[before], &[], &[]);
-            for &(w, v) in words {
-                if w < rdna::kernels::MARK_HELD_WORDS {
-                    d.cmd_fill_buffer(cb, self.marks, (rdna::kernels::MARK_HELD_AT as u64 + w as u64) * 4, 4, v);
-                }
-            }
+            held_runs(words, |w, n, v| {
+                d.cmd_fill_buffer(cb, self.marks, (rdna::kernels::MARK_HELD_AT as u64 + w as u64) * 4, 4 * u64::from(n), v);
+            });
             let mut k = 0;
             while k < copies.len() {
                 let dst = copies[k].2;
@@ -2414,7 +2463,108 @@ mod retirement_tests {
     }
 }
 
+// The staging allocator rounds up to 256. Use a preceding piece's
+// unused tail only for a contiguous destination in this same batch.
+// A wrap must record all previous copies before reusing their bytes.
+fn upload_tail(last: Option<&vk::BufferCopy>, head: u64, dst: u64, size: u64, left: u64) -> u64 {
+    let Some(r) = last else { return 0 };
+    if r.dst_offset + r.size != dst {
+        return 0;
+    }
+    let spare = head.saturating_sub(r.src_offset + r.size);
+    if spare >= 256 || size.saturating_sub(spare).next_multiple_of(256) > left {
+        return 0;
+    }
+    spare.min(size)
+}
+
+#[test]
+fn adjacent_uploads_pack_without_crossing_wrap_or_a_gap() {
+    let r = vk::BufferCopy { src_offset: 256, dst_offset: 40, size: 12 };
+    assert_eq!(upload_tail(Some(&r), 512, 52, 4, 0), 4);
+    assert_eq!(upload_tail(Some(&r), 512, 52, 260, 256), 244);
+    assert_eq!(upload_tail(Some(&r), 512, 52, 260, 0), 0);
+    assert_eq!(upload_tail(Some(&r), 512, 53, 4, 256), 0);
+    assert_eq!(upload_tail(None, 512, 52, 4, 256), 0);
+}
+
+// The last immutable upload, kept only until the next recording, lane
+// change, submission or sparse remap. Move the caller's storage here rather
+// than copying it or reading back the GPU. Live imports never enter it.
+#[derive(Default)]
+struct UploadBatch<T>(Vec<(u64, T)>);
+
+impl<T: AsRef<[u8]>> UploadBatch<T> {
+    fn eligible(items: &[(u64, T)]) -> bool {
+        if items.len() > 2048 {
+            return false;
+        }
+        let (mut end, mut total) = (0, 0usize);
+        for (addr, b) in items {
+            let len = b.as_ref().len();
+            if *addr < end || len == 0 || len > (8 << 20) - total {
+                return false;
+            }
+            total += len;
+            let Some(next) = addr.checked_add(len as u64) else { return false };
+            end = next;
+        }
+        true
+    }
+
+    fn changed<'a>(&self, items: &'a [(u64, T)]) -> (Vec<(u64, &'a [u8])>, u64) {
+        let mut keep = Vec::with_capacity(items.len());
+        let (mut prev, mut saved) = (0usize, 0u64);
+        for (addr, bytes) in items {
+            let bytes = bytes.as_ref();
+            while prev < self.0.len() && self.0[prev].0 < *addr {
+                prev += 1;
+            }
+            let old = self.0.get(prev).filter(|(a, b)| a == addr && b.as_ref().len() == bytes.len());
+            if let Some((_, prior)) = old {
+                // Compare actual frozen bytes, including partial tails. Merge
+                // consecutive changed pages so a hit never fragments a miss.
+                let mut begin = 0;
+                for (i, (a, b)) in bytes.chunks(4096).zip(prior.as_ref().chunks(4096)).enumerate() {
+                    if a == b {
+                        let end = i * 4096;
+                        if begin < end {
+                            keep.push((*addr + begin as u64, &bytes[begin..end]));
+                        }
+                        saved += a.len() as u64;
+                        begin = end + a.len();
+                    }
+                }
+                if begin < bytes.len() {
+                    keep.push((*addr + begin as u64, &bytes[begin..]));
+                }
+            } else {
+                keep.push((*addr, bytes));
+            }
+        }
+        (keep, saved)
+    }
+}
+
+#[test]
+fn upload_reuse_keeps_changes_tails_and_unknown_ranges() {
+    let mut prev = UploadBatch(vec![(16, vec![0u8; 8195])]);
+    let mut next = prev.0.clone();
+    assert_eq!(prev.changed(&next), (vec![], 8195));
+    next[0].1[4097] = 1;
+    assert_eq!(prev.changed(&next), (vec![(4112, &next[0].1[4096..8192])], 4099));
+    next[0].1[8194] = 1;
+    assert_eq!(prev.changed(&next), (vec![(4112, &next[0].1[4096..])], 4096));
+    prev.0.clear();
+    assert_eq!(prev.changed(&next), (vec![(16, &next[0].1[..])], 0));
+    assert!(UploadBatch::eligible(&next));
+    next.push((8192, vec![1]));
+    assert!(!UploadBatch::eligible(&next));
+}
+
 pub struct Exec {
+    frozen: UploadBatch<Vec<u8>>,
+    snapshots: UploadBatch<std::sync::Arc<[u8]>>,
     pub gpu: Gpu,
     pub mirror: Mirror,
     ring: Buffer,
@@ -2748,7 +2898,8 @@ impl Exec {
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retirement: MirrorRetirement::default(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
+        let images = ImageArena::default();
+        Ok(Exec { frozen: Default::default(), snapshots: Default::default(), gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retirement: MirrorRetirement::default(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images, img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -2989,6 +3140,7 @@ impl Exec {
     }
 
     fn stage_mirror_release(&mut self, pages: &[u64], after: bool) -> u64 {
+        self.invalidate_uploads();
         let before = self.mirror.pages;
         let freed = self.mirror.unclaim(pages);
         self.retirement.detached.extend(freed);
@@ -3008,6 +3160,7 @@ impl Exec {
     /// pages (run -234955). The pages keep their contents (the GPU's results among them) and
     /// their addresses. Returns the pages moved and the blocks freed.
     pub fn mirror_compact(&mut self, max: usize) -> Result<(u64, u64), String> {
+        self.invalidate_uploads();
         if !submit_thread_on() {
             return Ok((0, 0));
         }
@@ -3192,6 +3345,7 @@ impl Exec {
     /// otherwise the waits are the title's order's (`lane_wait`). The bound pipelines and graphics
     /// state are bound again after a change (`cb_serial`).
     fn switch_lane(&mut self, l: usize) -> Result<(), String> {
+        self.invalidate_uploads();
         if l == self.lane {
             return Ok(());
         }
@@ -3971,6 +4125,16 @@ impl Exec {
     /// stores marked its own map): (its ring's mapping, its heads' mapping, the gather's number),
     /// for the guest thread's acts (`wb_apply`). The caller's `flush` then ends on lane 0.
     pub fn gather_lanes(&mut self, window: u64) -> Result<Vec<(usize, usize, u64)>, String> {
+        self.gather_active(window, false)
+    }
+
+    /// The runtime also reports every graphics pipeline before drawing.
+    /// Graphics always binds lane zero's map. Compute tracks its own map.
+    pub fn note_draw_marks(&mut self, pipe: &GfxPipe) {
+        self.marked_since[0] |= pipe.marked;
+    }
+
+    pub fn gather_active(&mut self, window: u64, tracks_draws: bool) -> Result<Vec<(usize, usize, u64)>, String> {
         let mut out = Vec::with_capacity(2);
         let here = self.lane;
         // (Lane 1 gathered only when its work marked its map since its last gather.)
@@ -3983,6 +4147,16 @@ impl Exec {
                 self.switch_lane(l)?;
             }
             if self.lane != l {
+                continue;
+            }
+            // An unmarked shader's range write-backs are independent. Keep
+            // the point, even its leading order, for the other guest acts.
+            let diagnostic = self.wbc_on || AB_SLOW_GPU.load(std::sync::atomic::Ordering::Relaxed) == 1;
+            if skip_gather(tracks_draws, self.marked_since[l], diagnostic) {
+                self.order_why(5);
+                self.cb()?;
+                self.stats.empty_gathers += 1;
+                self.stats.wb_header_saved += 32; // list count, two heads and five ring words
                 continue;
             }
             let k = self.wb_gather(window)?;
@@ -4052,24 +4226,29 @@ impl Exec {
             d.cmd_dispatch_indirect(cb, marks, list);
         }
         self.gmark(cb, GK_GATHER, 0);
-        self.need_full();
-        let cb = self.cb()?;
+        // Finish both reads of the indirect count before resetting it.
+        // Only the gather's shader writes feed the following transfers.
+        let src = vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER;
+        let edge = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
         unsafe {
+            self.rc.cmd_pipeline_barrier(cb, src, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[edge], &[], &[]);
             self.rc.cmd_fill_buffer(cb, marks, list, 4, 0);
-            // (The heads after this gather, for its act: the ring's from its header, the landed
-            // list's from its count in video memory, which the header's dwords 5 and 7 take too.)
+            // wb_apply consumes the two per-gather heads. The periodic
+            // report also reads the landed count from ring word 5.
             let landed = rdna::kernels::MARK_LANDED_AT as u64 * 4;
-            // (The gather's counters in video memory, `MARK_COUNTS_AT`: the pages skipped, the
-            // ring's head and its peak occupancy, into the header's dwords 4, 0 and 6.)
+            // Keep skipped and peak at 4 and 6. The extra copies of the two
+            // heads to words 0 and 7 have no consumer in this executor.
             let counts = rdna::kernels::MARK_COUNTS_AT as u64 * 4;
             self.rc.cmd_copy_buffer(cb, marks, heads, &[vk::BufferCopy { src_offset: counts + 4, dst_offset: (k % WB_HEADS) * 4, size: 4 }, vk::BufferCopy { src_offset: landed, dst_offset: (WB_HEADS + k % WB_HEADS) * 4, size: 4 }]);
-            self.rc.cmd_copy_buffer(cb, marks, ring, &[vk::BufferCopy { src_offset: landed, dst_offset: 5 * 4, size: 4 }, vk::BufferCopy { src_offset: landed, dst_offset: 7 * 4, size: 4 }, vk::BufferCopy { src_offset: counts, dst_offset: 4 * 4, size: 4 }, vk::BufferCopy { src_offset: counts + 4, dst_offset: 0, size: 4 }, vk::BufferCopy { src_offset: counts + 8, dst_offset: 6 * 4, size: 4 }]);
+            self.rc.cmd_copy_buffer(cb, marks, ring, &[vk::BufferCopy { src_offset: landed, dst_offset: 5 * 4, size: 4 }, vk::BufferCopy { src_offset: counts, dst_offset: 4 * 4, size: 4 }, vk::BufferCopy { src_offset: counts + 8, dst_offset: 6 * 4, size: 4 }]);
         }
         self.need_full();
         if let Some(g) = self.wbg.as_mut() {
             g.n += 1;
         }
         self.stats.wb_gathers += 1;
+        self.stats.wb_header_saved += 8;
         Ok(k)
     }
 
@@ -4395,6 +4574,7 @@ impl Exec {
     /// `cb`; `keep_pass`: a draw that may continue the open rendering instance (ended all the
     /// same when a barrier is due: none is recorded inside one).
     fn cb_in(&mut self, keep_pass: bool) -> Result<vk::CommandBuffer, String> {
+        self.invalidate_uploads();
         if let Some(cb) = self.cb {
             if !keep_pass || self.dirty {
                 self.end_pass(cb);
@@ -4636,6 +4816,7 @@ impl Exec {
 
     /// Submits the current lane's work recorded so far.
     fn flush_lane(&mut self) -> Result<(), String> {
+        self.invalidate_uploads();
         if let Some(cb) = self.cb {
             self.end_pass(cb);
             self.gmark(cb, GK_END, 0);
@@ -5145,13 +5326,51 @@ impl Exec {
         Ok(())
     }
 
+    #[inline]
+    fn invalidate_uploads(&mut self) {
+        if !self.frozen.0.is_empty() { self.frozen.0.clear(); }
+        if !self.snapshots.0.is_empty() { self.snapshots.0.clear(); }
+    }
+
+    #[track_caller]
+    pub fn upload_frozen(&mut self, items: Vec<(u64, Vec<u8>)>) -> Result<(), String> {
+        self.upload_cached(items, |s| &mut s.frozen)
+    }
+
+    #[track_caller]
+    pub fn upload_snapshots(&mut self, items: Vec<(u64, std::sync::Arc<[u8]>)>) -> Result<(), String> {
+        self.upload_cached(items, |s| &mut s.snapshots)
+    }
+
+    #[track_caller]
+    fn upload_cached<T: AsRef<[u8]> + 'static>(&mut self, items: Vec<(u64, T)>, batch: fn(&mut Self) -> &mut UploadBatch<T>) -> Result<(), String> {
+        let reusable = !self.lanes_active() && UploadBatch::eligible(&items);
+        if !reusable {
+            self.invalidate_uploads();
+            return self.upload_many(&items.iter().map(|(a, b)| (*a, b.as_ref())).collect::<Vec<_>>());
+        }
+        let (changed, saved) = batch(self).changed(&items);
+        self.invalidate_uploads();
+        if !changed.is_empty() {
+            let src: Vec<_> = changed.iter().map(|&(g, b)| (g, b.as_ptr(), b.len())).collect();
+            // SAFETY: the owned input is alive throughout upload_from.
+            // Never cache a batch split around a held range.
+            if !unsafe { self.upload_from(std::panic::Location::caller(), &src, None)? } {
+                return Ok(());
+            }
+        }
+        self.stats.upload_saved += saved;
+        batch(self).0 = items;
+        Ok(())
+    }
+
     /// Copies guest bytes into the mirror: (guest address, bytes) each.
     #[track_caller]
     pub fn upload_many(&mut self, items: &[(u64, &[u8])]) -> Result<(), String> {
         let site = std::panic::Location::caller();
         let src: Vec<(u64, *const u8, usize)> = items.iter().map(|&(g, b)| (g, b.as_ptr(), b.len())).collect();
         // SAFETY: each source is a slice alive for the call.
-        unsafe { self.upload_from(site, &src, None) }
+        unsafe { self.upload_from(site, &src, None) }.map(|_| ())
     }
 
     /// Copies guest memory into the mirror in one copy, straight into the staging ring: each
@@ -5167,18 +5386,20 @@ impl Exec {
         let site = std::panic::Location::caller();
         let src: Vec<(u64, *const u8, usize)> = runs.iter().map(|&(g, n)| (g, g as *const u8, n as usize)).collect();
         // SAFETY: the caller's.
-        unsafe { self.upload_from(site, &src, Some(patch)) }
+        unsafe { self.upload_from(site, &src, Some(patch)) }.map(|_| ())
     }
 
-    /// `upload_many`'s and `upload_guest`'s copies: (guest address, source, bytes) each.
+    /// `upload_many`'s and `upload_guest`'s copies: (guest address, source,
+    /// bytes) each. False when held ranges were excluded.
     ///
     /// # Safety
     /// Each source must be readable for its bytes for the call.
-    unsafe fn upload_from(&mut self, site: &'static std::panic::Location<'static>, items: &[(u64, *const u8, usize)], mut patch: Option<&mut dyn FnMut(u64, &mut [u8])>) -> Result<(), String> {
+    unsafe fn upload_from(&mut self, site: &'static std::panic::Location<'static>, items: &[(u64, *const u8, usize)], mut patch: Option<&mut dyn FnMut(u64, &mut [u8])>) -> Result<bool, String> {
         // (Held pages passed over: their newest words are the mirror's, guest memory's stale and
         // no-access.)
         let split: Vec<(u64, *const u8, usize)>;
-        let items = if HELD_BASE.load(std::sync::atomic::Ordering::Relaxed) != 0 && items.iter().any(|&(g, _, n)| held_any(g, n as u64)) {
+        let held = HELD_BASE.load(std::sync::atomic::Ordering::Relaxed) != 0 && items.iter().any(|&(g, _, n)| held_any(g, n as u64));
+        let items = if held {
             let mut v = Vec::with_capacity(items.len() + 4);
             for &(g, src, n) in items {
                 held_pieces(g, n as u64, |a, b| v.push((a, unsafe { src.add((a - g) as usize) }, (b - a) as usize)));
@@ -5208,10 +5429,23 @@ impl Exec {
                 let n = c as u64;
                 self.mirror.claim(&self.gpu, g, n)?;
                 // (The copies so far recorded before the ring wraps: its wait submits them.)
-                if self.st_head + n.next_multiple_of(256) > self.st_size && !regions.is_empty() {
-                    self.record_uploads(&mut regions)?;
-                }
-                let at = self.staging_alloc(n)?;
+                let dst = g - self.mirror.base;
+                let head = self.st_base + self.st_head;
+                let tail = upload_tail(regions.last(), head, dst, n, self.st_size - self.st_head);
+                let at = if tail != 0 {
+                    let last = regions.last().unwrap();
+                    let end = last.src_offset + last.size;
+                    if tail < n {
+                        self.staging_alloc(n - tail)?;
+                    }
+                    self.stats.upload_joins += 1;
+                    end
+                } else {
+                    if self.st_head + n.next_multiple_of(256) > self.st_size && !regions.is_empty() {
+                        self.record_uploads(&mut regions)?;
+                    }
+                    self.staging_alloc(n)?
+                };
                 // SAFETY: `n` bytes of the staging ring, ours until the copy recorded below has
                 // run; the source the caller's.
                 let dstp = unsafe { self.staging.ptr.add(at as usize) };
@@ -5219,7 +5453,6 @@ impl Exec {
                 if let Some(p) = patch.as_deref_mut() {
                     p(g, unsafe { std::slice::from_raw_parts_mut(dstp, c) });
                 }
-                let dst = g - self.mirror.base;
                 match regions.last_mut() {
                     Some(r) if r.src_offset + r.size == at && r.dst_offset + r.size == dst => r.size += n,
                     _ => regions.push(vk::BufferCopy { src_offset: at, dst_offset: dst, size: n }),
@@ -5229,7 +5462,8 @@ impl Exec {
                 k += c;
             }
         }
-        self.record_uploads(&mut regions)
+        self.record_uploads(&mut regions)?;
+        Ok(!held)
     }
 
     /// Copies into the mirror from imported guest memory, by the GPU in its order (alone mode's
@@ -5610,6 +5844,7 @@ impl Exec {
     /// marker follows their work), no barrier recorded (one asked for stays asked for the next
     /// command).
     fn cb_mark(&mut self) -> Result<vk::CommandBuffer, String> {
+        self.invalidate_uploads();
         if let Some(cb) = self.cb {
             self.end_pass(cb);
             return match self.cb {

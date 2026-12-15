@@ -28,7 +28,41 @@ pub struct SlotHandle {
     pub size: u64,
 }
 
+/// A local picture keeps its slot reserved even when reading the render
+/// target directly. The presenter holds this lock from source selection
+/// through queue submission. Never infer GPU completion from a dropped frame.
+pub type PictureLease = std::sync::Arc<std::sync::Mutex<PictureSource>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureSource {
+    Target(vk::Image),
+    Snapshot(u64),
+    Submitted(vk::Semaphore, u64),
+}
+
+struct Loan {
+    image: vk::Image,
+    slot: usize,
+    bytes: u64,
+    state: PictureLease,
+}
+
+fn picture_bytes(desc: super::ImageDesc) -> Option<u64> {
+    use vk::Format as F;
+    if desc.ty3d || desc.layers != 1 || desc.levels != 1 || desc.cube {
+        return None;
+    }
+    match desc.format {
+        F::A2B10G10R10_UNORM_PACK32 | F::A2R10G10B10_UNORM_PACK32 |
+        F::B8G8R8A8_UNORM | F::R8G8B8A8_UNORM | F::B8G8R8A8_SRGB | F::R8G8B8A8_SRGB => {
+            Some(u64::from(desc.width) * u64::from(desc.height) * 4)
+        }
+        _ => None,
+    }
+}
+
 pub struct Share {
+    loans: Vec<Loan>,
     pub width: u32,
     pub height: u32,
     pub format: vk::Format,
@@ -79,6 +113,40 @@ struct FgSlots {
     written: Vec<bool>,
 }
 
+fn loan_finished(state: &PictureLease, complete: impl FnOnce(vk::Semaphore, u64) -> bool) -> bool {
+    let Ok(source) = state.try_lock() else { return false };
+    match *source {
+        PictureSource::Target(_) => std::sync::Arc::strong_count(state) == 1,
+        PictureSource::Submitted(sem, n) => complete(sem, n),
+        PictureSource::Snapshot(_) => false,
+    }
+}
+
+#[test]
+fn direct_picture_needs_the_actual_read_to_finish() {
+    let state = PictureLease::new(std::sync::Mutex::new(PictureSource::Target(vk::Image::null())));
+    let picture = state.clone();
+    assert!(!loan_finished(&state, |_, _| true));
+    drop(picture);
+    assert!(loan_finished(&state, |_, _| false));
+    let mut guard = state.lock().unwrap();
+    *guard = PictureSource::Submitted(vk::Semaphore::null(), 8);
+    assert!(!loan_finished(&state, |_, _| true));
+    drop(guard);
+    assert!(!loan_finished(&state, |_, n| 7 >= n));
+    assert!(loan_finished(&state, |_, n| 8 >= n));
+    *state.lock().unwrap() = PictureSource::Snapshot(42);
+    assert!(!loan_finished(&state, |_, _| true));
+}
+
+#[test]
+fn only_single_plane_pictures_use_the_direct_path() {
+    let d = super::ImageDesc { width: 3840, height: 2160, format: vk::Format::A2B10G10R10_UNORM_PACK32, layers: 1, levels: 1, ty3d: false, cube: false };
+    assert_eq!(picture_bytes(d), Some(33_177_600));
+    assert_eq!(picture_bytes(super::ImageDesc { layers: 2, ..d }), None);
+    assert_eq!(picture_bytes(super::ImageDesc { format: vk::Format::D32_SFLOAT, ..d }), None);
+}
+
 impl Exec {
     /// Opens the share: `SHARE_SLOTS` `width`x`height` `format` images with exportable memory,
     /// and their handles for the importer. Fails without VK_KHR_external_memory_win32.
@@ -87,7 +155,7 @@ impl Exec {
         if self.share.is_some() {
             return Err("the share is open already".into());
         }
-        let mut sh = Share { width, height, format, images: Vec::new(), memories: Vec::new(), released: Vec::new(), local: false, fg: None, fgx: None };
+        let mut sh = Share { loans: Vec::new(), width, height, format, images: Vec::new(), memories: Vec::new(), released: Vec::new(), local: false, fg: None, fgx: None };
         let mut handles = Vec::new();
         let r = (|| -> Result<(), String> {
             for _ in 0..SHARE_SLOTS {
@@ -137,7 +205,7 @@ impl Exec {
         if self.share.is_some() {
             return Err("the share is open already".into());
         }
-        let mut sh = Share { width, height, format, images: Vec::new(), memories: Vec::new(), released: Vec::new(), local: true, fg: None, fgx: None };
+        let mut sh = Share { loans: Vec::new(), width, height, format, images: Vec::new(), memories: Vec::new(), released: Vec::new(), local: true, fg: None, fgx: None };
         let r = (|| -> Result<(), String> {
             for _ in 0..SHARE_SLOTS {
                 let (image, memory) = self.slot_image(width, height, format)?;
@@ -322,6 +390,86 @@ impl Exec {
     /// The open share's size and format.
     pub fn share_desc(&self) -> Option<(u32, u32, vk::Format)> {
         self.share.as_ref().map(|s| (s.width, s.height, s.format))
+    }
+
+    /// No external memory, compute lane, extra inputs, or writable views.
+    /// The registry checks views and guards future attachments and bindings.
+    pub fn share_target(&mut self, src: &NImage, slot: usize) -> Result<Option<(u64, PictureLease)>, String> {
+        let Some(bytes) = picture_bytes(src.desc) else { return Ok(None) };
+        let Some(sh) = &self.share else { return Ok(None) };
+        if !sh.local || src.shared || src.sparse.is_some() || src.aspect != vk::ImageAspectFlags::COLOR
+            || (src.desc.width, src.desc.height, src.desc.format) != (sh.width, sh.height, sh.format)
+            || slot >= sh.images.len() || self.lanes_active() || self.lane != 0
+            || sh.loans.iter().any(|p| p.slot == slot)
+        {
+            return Ok(None);
+        }
+        // End even a deferred rendering batch. The submission signal makes
+        // its writes available to the presenter's existing timeline wait.
+        self.need_full();
+        self.cb()?;
+        self.flush()?;
+        let state = PictureLease::new(std::sync::Mutex::new(PictureSource::Target(src.image)));
+        self.share.as_mut().unwrap().loans.push(Loan { image: src.image, slot, bytes, state: state.clone() });
+        Ok(Some((self.value, state)))
+    }
+
+    /// A slot may be recycled only when its picture has actually gone away
+    /// or its read has completed. STALE_UPTO alone proves neither.
+    pub fn picture_slot_free(&mut self, slot: usize) -> bool {
+        let Some(sh) = &mut self.share else { return true };
+        let Some(i) = sh.loans.iter().position(|p| p.slot == slot) else { return true };
+        if !loan_finished(&sh.loans[i].state, |sem, n| unsafe {
+            self.gpu.device.get_semaphore_counter_value(sem).is_ok_and(|done| done >= n)
+        }) {
+            return false;
+        }
+        self.stats.picture_saved += 2 * sh.loans.swap_remove(i).bytes;
+        true
+    }
+
+    pub fn has_picture_loans(&self) -> bool {
+        self.share.as_ref().is_some_and(|s| !s.loans.is_empty())
+    }
+
+    /// Before changing, exposing or retiring a display target. There are
+    /// at most SHARE_SLOTS loans, including repeated flips of one image.
+    pub fn before_picture_write(&mut self, img: &NImage) -> Result<(), String> {
+        while let Some(i) = self.share.as_ref().and_then(|s| s.loans.iter().position(|p| p.image == img.image)) {
+            let loan = &self.share.as_ref().unwrap().loans[i];
+            let (slot, bytes) = (loan.slot, loan.bytes);
+            let state = loan.state.clone();
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            match *guard {
+                PictureSource::Target(_) if std::sync::Arc::strong_count(&state) > 2 => {
+                    // The window has not recorded a read. Save the original
+                    // picture in its reserved slot before touching the source.
+                    let ready = self.share_copy(img, slot, None, None)?;
+                    // A shared queue must never wait on its own later
+                    // submission (the submit thread may still hold it).
+                    if self.gpu.pqueue.is_none() {
+                        let start = Instant::now();
+                        self.wait_value(self.submitted())?;
+                        self.stats.picture_wait_ns += start.elapsed().as_nanos() as u64;
+                    }
+                    *guard = PictureSource::Snapshot(ready);
+                    self.stats.late_snapshots += 1;
+                }
+                PictureSource::Submitted(sem, value) => {
+                    // Only a successfully submitted read can get here.
+                    let start = Instant::now();
+                    let (sems, values) = ([sem], [value]);
+                    let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values);
+                    vkr(unsafe { self.gpu.device.wait_semaphores(&info, 20_000_000_000) }, "display target still in use")?;
+                    self.stats.picture_wait_ns += start.elapsed().as_nanos() as u64;
+                    self.stats.picture_saved += 2 * bytes;
+                }
+                PictureSource::Target(_) => self.stats.picture_saved += 2 * bytes, // dropped unshown
+                PictureSource::Snapshot(_) => {}
+            }
+            self.share.as_mut().unwrap().loans.swap_remove(i);
+        }
+        Ok(())
     }
 
     /// Copies level 0 of `src` (the share's size and format) into slot `slot` after the work

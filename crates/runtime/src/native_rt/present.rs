@@ -74,6 +74,7 @@ pub struct Picture {
     pub width: u32,
     pub height: u32,
     pub px: Pixels,
+    pub lease: Option<::native::exec::PictureLease>,
     /// Frame generation's inputs of this picture are in the slots beside its slot
     /// (`attach_fg`): its HUD-less picture and UI alpha.
     pub fg: bool,
@@ -2993,14 +2994,24 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
                 false
             }
         };
+        // Acquire and any retry happen before choosing the image. Serialize
+        // source selection through submission with a possible late snapshot.
+        use ::native::exec::PictureSource;
+        let mut loan = p.lease.as_ref().map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
+        let (source, ready) = match loan.as_deref() {
+            Some(PictureSource::Target(image)) => (*image, ready),
+            Some(PictureSource::Snapshot(value)) => (o.slots[slot], *value),
+            Some(PictureSource::Submitted(..)) => unreachable!("a submitted picture cannot be requeued"),
+            None => (o.slots[slot], ready),
+        };
         let (level, fw, fh) = match own_sharp_target(o).filter(|_| sharp) {
             Some(target) => {
                 own_barrier(&d, cmd, target, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-                let r = own_chain(o, cmd, f, 0, o.slots[slot], vk::ImageLayout::GENERAL, (sw, sh), sf, target, (0, 0, rw, rh));
+                let r = own_chain(o, cmd, f, 0, source, vk::ImageLayout::GENERAL, (sw, sh), sf, target, (0, 0, rw, rh));
                 own_sharp_run(o, cmd, amount, dst, (rx, ry, rw, rh));
                 r
             }
-            None => own_chain(o, cmd, f, 0, o.slots[slot], vk::ImageLayout::GENERAL, (sw, sh), sf, dst, (rx, ry, rw, rh)),
+            None => own_chain(o, cmd, f, 0, source, vk::ImageLayout::GENERAL, (sw, sh), sf, dst, (rx, ry, rw, rh)),
         };
         // (Frame generation's HUD-less picture and UI alpha of this picture at the window's
         // size, made the same way, tagged for its frame here: Streamline copies them in this
@@ -3039,7 +3050,7 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
             own_barrier(&d, cmd, cap.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
             if cw > rw {
                 // (Wider than the window's picture: from the picture itself, its slot in GENERAL.)
-                own_blit(&d, cmd, o.slots[slot], vk::ImageLayout::GENERAL, (0, 0, sw, sh), cap.image, (0, 0, cw, ch));
+                own_blit(&d, cmd, source, vk::ImageLayout::GENERAL, (0, 0, sw, sh), cap.image, (0, 0, cw, ch));
             } else {
                 own_blit(&d, cmd, dst, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (rx, ry, rw, rh), cap.image, (0, 0, cw, ch));
             }
@@ -3078,6 +3089,10 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
             crate::error!("native present: submit: {e}");
             return None;
         }
+        if let Some(state @ PictureSource::Target(_)) = loan.as_deref_mut() {
+            *state = PictureSource::Submitted(o.consumed, n);
+        }
+        drop(loan);
         let scs = [o.swapchain];
         let idxs = [idx];
         let ws = [done];

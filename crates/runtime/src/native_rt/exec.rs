@@ -2259,6 +2259,38 @@ pub static AB_HOLD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::n
 const HOLD_ROUND_PAGES: usize = 2048;
 const HOLD_SCAN_PAGES: usize = 8192;
 
+// Offer whole pages once, even when several learned writers overlap.
+// Round inward BEFORE merging. Two partial writers cannot qualify a page.
+// Resume after a full scan budget so already faulted candidates cannot
+// starve eligible pages at the back of a large range.
+fn hold_spans(mut spans: Vec<(u64, u64)>, cursor: u64) -> impl Iterator<Item = (u64, u64)> {
+    spans.sort_unstable();
+    let mut n = 0;
+    for i in 0..spans.len() {
+        let (a, b) = spans[i];
+        if b <= a {
+            continue;
+        }
+        if n != 0 && a <= spans[n - 1].1 {
+            spans[n - 1].1 = spans[n - 1].1.max(b);
+        } else {
+            spans[n] = (a, b);
+            n += 1;
+        }
+    }
+    spans.truncate(n);
+    let first = spans.partition_point(|&(_, b)| b <= cursor);
+    if first < n && spans[first].0 < cursor {
+        let start = spans[first].0;
+        spans[first].0 = cursor;
+        spans.insert(first, (start, cursor));
+        spans.rotate_left(first + 1);
+    } else {
+        spans.rotate_left(first);
+    }
+    spans.into_iter()
+}
+
 /// Whether the holds learn the written ranges at flip `f`: two flips of every eight, both
 /// parities (ranges written every other flip seen too). Learned at every flip, the map's lookups
 /// cost the executor ~0.45 ms a flip at window 2's spot with every program's ranges (ha1 against
@@ -6473,9 +6505,16 @@ fn op_kind(o: &Op) -> usize {
     }
 }
 
+// No timestamp can measure a command that was omitted. Compare against
+// a matched control's executor busy time, retaining negative deltas too.
+fn saved_gpu_ms(control: Option<f64>, busy: f64) -> Option<f64> {
+    control.filter(|v| v.is_finite() && *v > 0.0 && busy.is_finite() && busy > 0.0).map(|v| v - busy)
+}
+
 /// The executor's totals at its last time report (`Run::report_time`).
 #[derive(Clone, Copy)]
 struct TimeRep {
+    transfers: [u64; 11],
     at: Instant,
     flips: u64,
     /// The ops' time by queue and the queues (`XStats::t_queues`).
@@ -14543,6 +14582,7 @@ struct XStats {
     /// `DS_NATIVE_WB_OWNERS=1`: the census flips' gathered pages by the first of `hold_flip`'s
     /// rules that leaves them out (`Run::hold_why_note`).
     hold_why: [u64; 15],
+    hold_cursor: u64,
     /// The same by the engine's owner, and for the gathers of 512 pages or more alone.
     hold_why_own: HashMap<u8, [u64; 15]>,
     hold_why_big: [u64; 15],
@@ -16170,8 +16210,7 @@ impl Run {
                             }
                             if !items.is_empty() {
                                 self.k.go(move |l| {
-                                    let refs: Vec<(u64, &[u8])> = items.iter().map(|(a, b)| (*a, &b[..])).collect();
-                                    let _ = l.ex.upload_many(&refs);
+                                    let _ = l.ex.upload_snapshots(items);
                                 });
                             }
                         }
@@ -16368,10 +16407,19 @@ impl Run {
         let st = &self.stats;
         let x = self.k.sync().ex.stats;
         let ls = |i: usize| LOOK_STATS[i].load(Ordering::Relaxed);
-        let cur = TimeRep { at: Instant::now(), flips: self.flips, queues: st.t_queues, queue_ids: st.t_queue_ids, draws: self.lsnap.draws, dispatches: self.lsnap.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, sub_ns: x.submit_thread_ns, sub_jw: x.submit_job_wait_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_marks: st.t_snap_marks, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: self.lsnap.draw_parts, take_parts: st.take_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), x.batch_why[0], x.batch_why[1], x.batch_why[2], x.batch_why[3], x.batch_why[4], x.ring_copied_bytes, st.look_waits, st.look_wait_ns, st.waits_floor, ls(0), ls(2), ls(1), ls(3), ls(7), ls(4), ls(6), ls(5)] };
+        let transfers = [x.wb_header_saved, x.empty_gathers, x.upload_saved, x.upload_joins, x.depth_saved,
+            x.depth_direct, x.depth_scratch, x.picture_saved, x.late_snapshots, x.picture_wait_ns, x.depth_staged];
+        let cur = TimeRep { transfers, at: Instant::now(), flips: self.flips, queues: st.t_queues, queue_ids: st.t_queue_ids, draws: self.lsnap.draws, dispatches: self.lsnap.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, sub_ns: x.submit_thread_ns, sub_jw: x.submit_job_wait_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_marks: st.t_snap_marks, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: self.lsnap.draw_parts, take_parts: st.take_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), x.batch_why[0], x.batch_why[1], x.batch_why[2], x.batch_why[3], x.batch_why[4], x.ring_copied_bytes, st.look_waits, st.look_wait_ns, st.waits_floor, ls(0), ls(2), ls(1), ls(3), ls(7), ls(4), ls(6), ls(5)] };
         if let Some(p) = self.last_rep {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
+            let per = |i: usize| cur.transfers[i].saturating_sub(p.transfers[i]) as f64 / fl;
+            let busy = cur.counts[7].saturating_sub(p.counts[7]) as f64 / 1e6 / fl;
+            let control = std::env::var("DS_NATIVE_OV_BASELINE_GPU_MS").ok().and_then(|s| s.trim().parse().ok());
+            let saved = saved_gpu_ms(control, busy).map_or_else(|| "n/a".to_string(), |ms| format!("{ms:+.3}"));
+            crate::info!("native exec: transfers per flip over {} flips, saved bytes (read + write) {:.0} [gather headers {:.0}, uploads {:.0}, depth {:.0}, picture {:.0}], empty gathers {:.2}, packed uploads {:.2}, depth direct {:.2} scratch {:.2} ring {:.2}, late snapshots {:.2}, picture wait {:.3} ms, executor GPU {:.3} ms, GPU ms saved vs control {saved}",
+                fl as u64, 2.0 * (per(0) + per(2)) + per(4) + per(7), 2.0 * per(0), 2.0 * per(2), per(4), per(7),
+                per(1), per(3), per(5), per(6), per(10) - per(6), per(8), per(9) / 1e6, busy);
             let ms = |a: Duration, b: Duration| a.saturating_sub(b).as_secs_f64() * 1e3 / fl;
             let mut kinds: Vec<(f64, &str)> = (0..OP_KINDS.len()).map(|i| (ms(cur.kinds[i], p.kinds[i]), OP_KINDS[i])).filter(|k| k.0 >= 0.01).collect();
             // (The ops' time by queue, a line of its own: `nwin.py` reads the line below.)
@@ -18287,11 +18335,12 @@ impl Run {
         // 121 ms flip, run -110107. The rest in the next rounds, 16 flips apart. Up to
         // `HOLD_SCAN_PAGES` armed ones offered, so that those the service turns away (faulted
         // before) cannot fill a round.)
-        'ranges: for (&a, e) in &self.hold_ranges {
-            if e.1 < HOLD_LEARN_MIN || f.saturating_sub(e.2) > 32 || !self.clear_gpu_ids[e.3 as usize] {
-                continue;
-            }
-            for pg in ((a + 4095) >> 12)..((a + e.0).min(end) >> 12) {
+        let spans = self.hold_ranges.iter()
+            .filter(|(_, e)| e.1 >= HOLD_LEARN_MIN && f.saturating_sub(e.2) <= 32 && self.clear_gpu_ids[e.3 as usize])
+            .map(|(&a, e)| (a.div_ceil(PAGE), (a + e.0).min(end) >> 12))
+            .filter(|(a, b)| a < b).collect();
+        'ranges: for (first, last) in hold_spans(spans, std::mem::take(&mut self.stats.hold_cursor)) {
+            for pg in first..last {
                 let pa = pg << 12;
                 let m = (pa - MARKS_BASE) >> 20;
                 if m >= 32768 || read(m) || bit(&self.private_mibs, m as usize) || crate::cullread::over_arrays(&arrays, pa, 4096) || title_watched(pa) || ::native::exec::held_page(pa) {
@@ -18306,6 +18355,7 @@ impl Run {
                     Some((buf, off, made)) if made.saturating_add(60) <= f => {
                         cands.push((pa, buf, off));
                         if cands.len() >= HOLD_SCAN_PAGES {
+                            self.stats.hold_cursor = pg + 1;
                             break 'ranges;
                         }
                     }
@@ -19492,8 +19542,7 @@ impl Run {
                 if !v.is_empty() {
                     let bytes: u64 = v.iter().map(|i| i.1.len() as u64).sum();
                     self.k.go(move |l| {
-                        let items: Vec<(u64, &[u8])> = v.iter().map(|(a, b)| (*a, &b[..])).collect();
-                        let r = l.ex.upload_many(&items);
+                        let r = l.ex.upload_frozen(v);
                         l.ok(r);
                     });
                     QUEUED_BYTES.fetch_sub(bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
@@ -21983,7 +22032,7 @@ impl Lister {
         } else if gathered && probe_spin() > 0 && PROBE_ARMED.swap(false, Ordering::Relaxed) {
             self.ex.spin(probe_spin())?;
         }
-        let gathers = if gathered { self.ex.gather_lanes(MARKS_BASE)? } else { Vec::new() };
+        let gathers = if gathered { self.ex.gather_active(MARKS_BASE, true)? } else { Vec::new() };
         // (A forced point is made with nothing in it too: the work so far submitted and its mark sent,
         // for the order side's drains and idle waits, `Run::drain_guest`.)
         if acts.is_empty() && wbs.is_empty() && !gathered && !force {
@@ -22001,14 +22050,12 @@ impl Lister {
             RANGES_FB.lock().push((self.m_seen, wb_pages));
             RANGES_FB_ANY.store(true, Ordering::Release);
         }
-        if !gathers.is_empty() {
-            let n = gathers.len();
-            for (i, (ring, heads, k)) in gathers.into_iter().enumerate() {
-                acts.insert(i, GuestDone::Gather(ring, heads, k));
-            }
-            if !written.is_empty() {
-                acts.insert(n, GuestDone::Written(written));
-            }
+        let n = gathers.len();
+        for (i, (ring, heads, k)) in gathers.into_iter().enumerate() {
+            acts.insert(i, GuestDone::Gather(ring, heads, k));
+        }
+        if !written.is_empty() {
+            acts.insert(n, GuestDone::Written(written));
         }
         if !wbs.is_empty() {
             self.ex.wb_assign(v);
@@ -22154,7 +22201,7 @@ impl Lister {
         }
         if self.share_form == 2 {
             if let Some((width, height, bgra)) = self.img.picture_at(&mut self.ex, a) {
-                super::present::publish(super::present::Picture { addr: a, tag, flip, width, height, px: super::present::Pixels::Host(bgra), fg: false, fgx: false });
+                super::present::publish(super::present::Picture { addr: a, tag, flip, width, height, px: super::present::Pixels::Host(bgra), lease: None, fg: false, fgx: false });
             }
             return;
         }
@@ -22170,7 +22217,7 @@ impl Lister {
         // (A slot is free once the window is done with its picture or a newer one: those are
         // taken only once their copies are done, so its own copy is.)
         let consumed = super::present::consumed();
-        let free = (0..::native::exec::SHARE_SLOTS).find(|&s| self.share_slots[s] <= consumed);
+        let free = (0..::native::exec::SHARE_SLOTS).find(|&s| self.share_slots[s] <= consumed && self.ex.picture_slot_free(s));
         let Some(slot) = free else {
             self.share_skipped += 1;
             return;
@@ -22199,13 +22246,25 @@ impl Lister {
         // (Frame generation's inputs of this picture: copied beside it.)
         let fg = if super::own() { self.fg_inputs_for(a) } else { None };
         let fgx = if super::own() { self.fgx_inputs_for(flip) } else { None };
-        let Some(img) = self.img.display_image(a) else { return };
-        match self.ex.share_copy(img, slot, fg, fgx) {
-            Ok(v) => {
+        let Some((img, eligible)) = self.img.display_source(a) else { return };
+        let direct = eligible && super::own() && !lanes_on() && fg.is_none() && fgx.is_none();
+        let loan = if direct { self.ex.share_target(img, slot) } else { Ok(None) };
+        let result = loan.and_then(|l| match l {
+            Some((ready, lease)) => Ok((ready, Some(lease))),
+            None => self.ex.share_copy(img, slot, fg, fgx).map(|v| (v, None)),
+        });
+        match result {
+            Ok((v, lease)) => {
+                if lease.is_some() {
+                    // The next attachment use must visit target_view, even
+                    // if the draw otherwise reuses the cached targets.
+                    self.prev_draw = false;
+                    self.last_tgt = None;
+                }
                 self.share_n += 1;
                 self.share_slots[slot] = self.share_n;
                 if let Some((width, height, _)) = self.ex.share_desc() {
-                    super::present::publish(super::present::Picture { addr: a, tag, flip, width, height, px: super::present::Pixels::Slot { slot, n: self.share_n, ready: v }, fg: fg.is_some(), fgx: fgx.is_some() });
+                    super::present::publish(super::present::Picture { addr: a, tag, flip, width, height, px: super::present::Pixels::Slot { slot, n: self.share_n, ready: v }, lease, fg: fg.is_some(), fgx: fgx.is_some() });
                 }
                 // (Diagnosis: the first six, every 30th and the four after each sync or check read
                 // back too: their buffer's content.)
@@ -24087,6 +24146,7 @@ impl Lister {
         let targets = ::native::exec::Targets { colors: [Some(imgs.comp_view), None, None, None, None, None, None, None], depth: None, extent: o, ds_clear: None };
         let Some(pipe) = self.gfx.get(&key).and_then(|x| x.as_ref()) else { return };
         self.ex.rec_loads = loads;
+        self.ex.note_draw_marks(pipe);
         let r2 = self.ex.draw(pipe, vrec, Some(&rec2), &targets, &dy, p.args);
         self.ex.rec_loads = [Vec::new(), Vec::new()];
         // (Ours written before the output pass reads it: the pass ended, a full barrier.)
@@ -24212,6 +24272,7 @@ impl Lister {
         let targets = ::native::exec::Targets { colors: [Some(c.view), None, None, None, None, None, None, None], depth: None, extent: c.o, ds_clear: None };
         let Some(pipe) = self.gfx.get(&key).and_then(|x| x.as_ref()) else { return };
         self.ex.rec_loads = loads;
+        self.ex.note_draw_marks(pipe);
         let r2 = self.ex.draw(pipe, vrec, Some(&c.rec), &targets, &dy, p.args);
         self.ex.rec_loads = [Vec::new(), Vec::new()];
         let r3 = self.ex.hook_tagged(super::upscale::TAG_CHAIN, Box::new(|_| {}));
@@ -24335,6 +24396,7 @@ impl Lister {
             return;
         };
         self.ex.rec_loads = loads;
+        self.ex.note_draw_marks(pipe);
         let r2 = self.ex.draw(pipe, vrec, Some(&rec2), &targets, &p.dynamic, p.args);
         self.ex.rec_loads = [Vec::new(), Vec::new()];
         let r3 = r2.and_then(|_| super::upscale::fg_ui_alpha(&mut self.ex, layer_view, size, imgs.ui_view));
@@ -25763,6 +25825,7 @@ impl Lister {
             out_restore = Self::upscale_output_pass(&mut self.ex, &self.img, self.flips, prog, rec, ranges);
         }
 
+        self.ex.note_draw_marks(pipe);
         let r = if d.item_of.is_empty() {
             self.ex.draw(pipe, &vrec, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, p.args)
         } else {
@@ -26357,6 +26420,7 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
         if EXEC_STOP.load(Ordering::Relaxed) {
             let queued: usize = r.queues.values().map(|q| q.len()).sum();
             crate::warn!("native exec: the executor stopped ({queued} ops queued dropped)");
+            let _ = r.k.sync(); // finish lister calls that can still reference the presenter timeline
             super::present::clear_probe();
             super::present::own_detach();
             r.queues.clear();
@@ -26559,7 +26623,7 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
 #[cfg(test)]
 mod tests {
     use super::{AheadFilter, Duration, Instant, Need, Pages, Prediction, Rule, SPAN_BASE, TOUCH_SHIFT,
-        Variant, busy_pages, labels, mirror_schedule, pipeline_key, wait_matches};
+        Variant, busy_pages, labels, mirror_schedule, pipeline_key, saved_gpu_ms, wait_matches};
 
     #[test]
     fn wait_respects_delivery_of_both_halves_and_guest_resets() {
@@ -26583,6 +26647,26 @@ mod tests {
         let w = dir.wait(a, true);
         assert!(!wait_matches(&w, w.delivered(9), true, None, ok, || Some(0)));
         assert!(wait_matches(&w, w.delivered(9), false, None, ok, || Some(signal)));
+    }
+
+    #[test]
+    fn held_candidates_cover_the_same_pages_once_and_resume_inside_a_run() {
+        let spans = vec![(12, 16), (4, 8), (6, 10), (10, 11), (13, 14), (20, 20)];
+        let order = |cursor| super::hold_spans(spans.clone(), cursor).collect::<Vec<_>>();
+        assert_eq!(order(0), [(4, 11), (12, 16)]);
+        assert_eq!(order(7), [(7, 11), (12, 16), (4, 7)]);
+        assert_eq!(order(11), [(12, 16), (4, 11)]);
+        assert_eq!(order(16), order(0));
+        assert_eq!(super::hold_spans(vec![], 100).next(), None);
+    }
+
+    #[test]
+    fn transfer_time_requires_a_control_and_preserves_regressions() {
+        assert_eq!(saved_gpu_ms(Some(17.5), 17.25), Some(0.25));
+        assert_eq!(saved_gpu_ms(Some(12.0), 12.5), Some(-0.5));
+        assert_eq!(saved_gpu_ms(None, 12.5), None);
+        assert_eq!(saved_gpu_ms(Some(f64::NAN), 12.5), None);
+        assert_eq!(saved_gpu_ms(Some(12.0), 0.0), None);
     }
 
     #[test]

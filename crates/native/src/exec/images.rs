@@ -12,6 +12,54 @@ use super::{vkr, Exec};
 use super::defer::Cmds;
 use ash::vk;
 
+// VkPhysicalDeviceMaintenance8FeaturesKHR, newer than ash 1.3.281.
+// Vulkan-Headers vk.xml, extension 575, offset 0. The feature must be queried
+// AND chained into VkDeviceCreateInfo on the very same device.
+#[repr(C)]
+pub(crate) struct Maintenance8 {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    pub(crate) enabled: vk::Bool32,
+}
+
+// SAFETY: repr(C) has the Vulkan sType, pNext and VkBool32 layout.
+// The extension permits this struct in both query and creation chains.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for Maintenance8 {}
+unsafe impl vk::ExtendsDeviceCreateInfo for Maintenance8 {}
+
+impl Default for Maintenance8 {
+    fn default() -> Self {
+        Self { s_type: vk::StructureType::from_raw(1_000_574_000), p_next: std::ptr::null_mut(), enabled: vk::FALSE }
+    }
+}
+
+impl Maintenance8 {
+    pub(crate) const NAME: &'static std::ffi::CStr = c"VK_KHR_maintenance8";
+
+    /// Call only for a physical device advertising NAME. Keep the returned
+    /// feature alive through create_device, and record whether it was enabled.
+    pub(crate) fn query(instance: &ash::Instance, pick: vk::PhysicalDevice) -> Option<Self> {
+        let mut feature = Self::default();
+        let mut query = vk::PhysicalDeviceFeatures2::default().push_next(&mut feature);
+        unsafe { instance.get_physical_device_features2(pick, &mut query) };
+        (feature.enabled == vk::TRUE).then_some(feature)
+    }
+}
+
+// Vulkan Formats, "Compatible Formats for Depth-Stencil to/from Color Copies".
+// The feed is a bit copy, never a float conversion. A same-size RGBA image
+// is NOT a compatible color plane. The destination's stencil stays untouched.
+fn direct_depth(enabled: bool, src: ImageDesc, dst: ImageDesc, layers: u32, texel: u32) -> bool {
+    use vk::Format as F;
+    enabled && !src.ty3d && !dst.ty3d && layers != 0 && layers <= src.layers.min(dst.layers)
+        && src.width == dst.width && src.height == dst.height
+        && matches!((src.format, dst.format, texel),
+            (F::R32_SFLOAT | F::R32_SINT | F::R32_UINT,
+             F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT | F::X8_D24_UNORM_PACK32 | F::D24_UNORM_S8_UINT, 4)
+            | (F::R16_SFLOAT | F::R16_UNORM | F::R16_SNORM | F::R16_UINT | F::R16_SINT,
+               F::D16_UNORM | F::D16_UNORM_S8_UINT, 2))
+}
+
 /// Device memory blocks images are placed in (each image whole in one).
 const IMAGE_BLOCK: u64 = 256 << 20;
 
@@ -784,6 +832,12 @@ impl SparseAhead {
 /// memory type, each filled from its start.
 #[derive(Default)]
 pub struct ImageArena {
+    /// Set at device creation only. Advertising the extension is insufficient.
+    pub(crate) maintenance8: bool,
+    // One bounded graphics-queue scratch allocation. Don't retry a failed
+    // allocation every flip. Oversize copies keep the original ring path.
+    depth_bridge: Option<crate::gpu::Buffer>,
+    bridge_limit: u64,
     blocks: Vec<(u32, vk::DeviceMemory, u64)>,
     /// The slabs by number (None: freed), the helper, the slabs' bytes now, and the slabs taken
     /// from the helper, made on the executor's thread, and freed empty.
@@ -906,6 +960,9 @@ impl ImageArena {
     pub fn free(&mut self, d: &ash::Device) {
         if let Some(a) = self.sparse_ahead.take() {
             a.free(d);
+        }
+        if let Some(b) = self.depth_bridge.take() {
+            crate::gpu::free_buffer_on(d, b);
         }
         self.pages.free(d);
         if let Some(h) = self.helper.take() {
@@ -1810,6 +1867,7 @@ impl Exec {
 
     /// Copies `bytes` (as `level_bytes` lays them out) into a level of `img`.
     pub fn upload_level(&mut self, img: &NImage, level: u32, layer: u32, count: u32, bytes: &[u8]) -> Result<(), String> {
+        self.before_picture_write(img)?;
         // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
         self.gfx_for(img.aspect)?;
         if bytes.is_empty() {
@@ -1841,6 +1899,7 @@ impl Exec {
     /// level is copied from it in bands of whole rows of blocks (`upload_regions`: sparse images'
     /// parts bound, levels past the chain and a held top level left out).
     pub fn fill_texels(&mut self, img: &NImage, texel: &[u8]) -> Result<(), String> {
+        self.before_picture_write(img)?;
         const FILL_PATTERN: u64 = 4 << 20;
         let unit = texel.len() as u64;
         if unit == 0 {
@@ -1919,6 +1978,7 @@ impl Exec {
     /// Copies `regions` of the staging ring (their buffer offsets `staging_block`'s) into `img`,
     /// after the work recorded before and before the work after (native textures' uploads).
     pub fn upload_regions(&mut self, img: &NImage, regions: &[vk::BufferImageCopy]) -> Result<(), String> {
+        self.before_picture_write(img)?;
         // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
         self.gfx_for(img.aspect)?;
         // (Levels past the image's chain left out, `chain_levels`, and a texture's top level
@@ -1976,6 +2036,7 @@ impl Exec {
     /// stores that reached only some texels of an image's memory (a fill kernel's strided
     /// element), one region a texel.
     pub fn store_texels(&mut self, img: &NImage, texels: &[(u32, u32, u32, u32)], bytes: &[u8]) -> Result<(), String> {
+        self.before_picture_write(img)?;
         // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
         self.gfx_for(img.aspect)?;
         if texels.is_empty() || bytes.is_empty() {
@@ -2060,7 +2121,7 @@ impl Exec {
     pub fn page_in(&mut self, img: &NImage, p: Paged) -> Result<(), String> {
         // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
         self.gfx_for(img.aspect)?;
-        if let Err(e) = self.make_resident(img) {
+        if let Err(e) = self.before_picture_write(img).and_then(|_| self.make_resident(img)) {
             self.free_page(p);
             return Err(e);
         }
@@ -2085,6 +2146,7 @@ impl Exec {
     /// far, the page kept: the blocks the GPU stored through an uncompressed view given back, into
     /// a block-compressed image of the same memory made later.
     pub fn page_copy(&mut self, img: &NImage, p: &Paged, regions: &[vk::BufferImageCopy]) -> Result<(), String> {
+        self.before_picture_write(img)?;
         // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
         self.gfx_for(img.aspect)?;
         self.make_resident(img)?;
@@ -2103,27 +2165,74 @@ impl Exec {
     }
 
     /// Level 0 of `src` into level 0 of `dst` (the same size), `layers`
-    /// layers of `texel` bytes a texel, each through its own aspect by way of
-    /// the staging buffer: a colour image's texels into a depth image's depth
-    /// plane (no image copy joins a colour and a depth format).
+    /// layers of `texel` bytes a texel. Use one image copy for compatible
+    /// color and depth planes on maintenance8, staging otherwise.
     pub fn copy_through(&mut self, src: &NImage, dst: &NImage, layers: u32, texel: u32) -> Result<(), String> {
+        self.before_picture_write(dst)?;
         // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
         self.gfx_for(src.aspect | dst.aspect)?;
         self.make_resident(dst)?;
         let len = Self::level_bytes(src, 0, layers, texel);
+        if src.image != dst.image && src.aspect == vk::ImageAspectFlags::COLOR && dst.aspect == vk::ImageAspectFlags::DEPTH
+            && direct_depth(self.images.maintenance8, src.desc, dst.desc, layers, texel)
+        {
+            self.need_full();
+            let cb = self.cb()?;
+            let a = Self::level_region(src, 0, 0, layers, 0);
+            let b = Self::level_region(dst, 0, 0, layers, 0);
+            let copy = vk::ImageCopy::default().src_subresource(a.image_subresource).dst_subresource(b.image_subresource).extent(a.image_extent);
+            unsafe { self.rc.cmd_copy_image(cb, src.image, vk::ImageLayout::GENERAL, dst.image, vk::ImageLayout::GENERAL, &[copy]) };
+            self.need_full();
+            self.stats.copies += 1;
+            self.stats.depth_direct += 1;
+            self.stats.depth_saved += 2 * len;
+            return Ok(());
+        }
         if len > self.st_size {
             return Err(format!("a copy of {len} bytes"));
         }
-        let at = self.staging_alloc(len)?;
+        // Without maintenance8 the bit-preserving bridge still need not
+        // use the mapped staging ring. Prefer device memory and retire the old
+        // buffer after its last use. Only depth feeds on graphics use it.
+        let arena = &mut self.images;
+        if len > 0 && len <= 64 << 20 && (arena.bridge_limit == 0 || len < arena.bridge_limit)
+            && arena.depth_bridge.as_ref().is_none_or(|b| b.size < len)
+        {
+            let size = len.next_power_of_two();
+            match self.gpu.buffer(size, false) {
+                Ok(b) => {
+                    if let Some(old) = arena.depth_bridge.replace(b) {
+                        let device = self.gpu.device.clone();
+                        let (buffer, memory, size, address) = (old.buffer, old.memory, old.size, old.address);
+                        self.retire_fn(Box::new(move || crate::gpu::free_buffer_on(&device, crate::gpu::Buffer {
+                            buffer, memory, size, address, ptr: std::ptr::null_mut(),
+                        })));
+                    }
+                }
+                Err(_) => arena.bridge_limit = len,
+            }
+        }
+        let (buffer, at) = match self.images.depth_bridge.as_ref().filter(|b| b.size >= len) {
+            Some(b) => {
+                self.stats.depth_scratch += 1;
+                (b.buffer, 0)
+            }
+            None => (self.staging.buffer, self.staging_alloc(len)?),
+        };
         self.need_full();
         let cb = self.cb()?;
         let a = [Self::level_region(src, 0, 0, layers, at)];
-        unsafe { self.rc.cmd_copy_image_to_buffer(cb, src.image, vk::ImageLayout::GENERAL, self.staging.buffer, &a) };
-        // (The full barrier the next command buffer use records orders the two copies.)
-        self.need_full();
-        let cb = self.cb()?;
+        unsafe { self.rc.cmd_copy_image_to_buffer(cb, src.image, vk::ImageLayout::GENERAL, buffer, &a) };
+        // Both transfers are in this command buffer. Only the staging bytes
+        // pass between them. Keep the full orders around the pair.
+        let bridge = vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(buffer).offset(at).size(len);
+        unsafe { self.rc.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[bridge], &[]) };
+        self.stats.depth_staged += 1;
         let b = [Self::level_region(dst, 0, 0, layers, at)];
-        unsafe { self.rc.cmd_copy_buffer_to_image(cb, self.staging.buffer, dst.image, vk::ImageLayout::GENERAL, &b) };
+        unsafe { self.rc.cmd_copy_buffer_to_image(cb, buffer, dst.image, vk::ImageLayout::GENERAL, &b) };
         self.need_full();
         self.stats.copies += 1;
         Ok(())
@@ -2134,6 +2243,7 @@ impl Exec {
     /// into `dst`, block-compressed: the GPU's block compression stores the blocks through such a
     /// view of the compressed image's memory, which here is an image of its own.
     pub fn copy_blocks(&mut self, src: &NImage, dst: &NImage, levels: u32, layers: u32) -> Result<(), String> {
+        self.before_picture_write(dst)?;
         // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
         self.gfx_for(src.aspect | dst.aspect)?;
         self.make_resident(dst)?;
@@ -2156,6 +2266,7 @@ impl Exec {
     /// image's depth and stencil to `depth`, else its colour to `color` (the
     /// title's fast clears).
     pub fn clear_image(&mut self, img: &NImage, depth: Option<(f32, u32)>, color: Option<vk::ClearColorValue>, first: u32, count: u32) -> Result<(), String> {
+        self.before_picture_write(img)?;
         self.make_resident(img)?;
         if depth.is_some() {
             self.gfx_lane()?;
@@ -2186,6 +2297,7 @@ impl Exec {
     /// stray store through a null buffer may land there). With `poison` (diagnosis) the record
     /// ring's bytes instead: garbage blocks. The number of regions.
     pub fn zero_image(&mut self, img: &NImage, poison: bool) -> Result<u32, String> {
+        self.before_picture_write(img)?;
         if img.sparse.is_some() {
             let parts = Self::with_memory(img, &Self::all_parts(img));
             return self.zero_some(img, Some(&parts), poison);
@@ -2199,6 +2311,7 @@ impl Exec {
     /// the title has not streamed in, without zeros staged and copied over the bus. The number
     /// of regions or ranges.
     pub fn zero_parts(&mut self, img: &NImage, parts: &[(u32, u32)]) -> Result<u32, String> {
+        self.before_picture_write(img)?;
         let have = img.desc.levels.max(1);
         // (A sparse texture's parts not bound read as zero already.)
         let parts: Vec<(u32, u32)> = Self::with_memory(img, parts).into_iter().filter(|p| p.0 < have).collect();
@@ -2402,6 +2515,29 @@ impl Exec {
 mod slab_tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn depth_feed_needs_enabled_feature_and_compatible_planes() {
+        use vk::Format as F;
+        let plane = |format| ImageDesc { format, width: 17, height: 9, layers: 3, levels: 1, ty3d: false, cube: false };
+        for d in [F::D32_SFLOAT, F::D32_SFLOAT_S8_UINT, F::X8_D24_UNORM_PACK32, F::D24_UNORM_S8_UINT] {
+            for s in [F::R32_SFLOAT, F::R32_SINT, F::R32_UINT] {
+                assert!(direct_depth(true, plane(s), plane(d), 3, 4));
+                assert!(!direct_depth(false, plane(s), plane(d), 3, 4));
+            }
+            assert!(!direct_depth(true, plane(F::R8G8B8A8_UNORM), plane(d), 1, 4));
+        }
+        for d in [F::D16_UNORM, F::D16_UNORM_S8_UINT] {
+            for s in [F::R16_SFLOAT, F::R16_UNORM, F::R16_SNORM, F::R16_UINT, F::R16_SINT] {
+                assert!(direct_depth(true, plane(s), plane(d), 2, 2));
+                assert!(!direct_depth(true, plane(s), plane(d), 2, 4));
+            }
+        }
+        let (s, d) = (plane(F::R32_UINT), plane(F::D32_SFLOAT));
+        assert!(!direct_depth(true, s, d, 4, 4));
+        assert!(!direct_depth(true, s, ImageDesc { height: 8, ..d }, 1, 4));
+        assert!(!direct_depth(true, ImageDesc { ty3d: true, ..s }, d, 1, 4));
+    }
 
     #[test]
     fn chain_levels_stop_at_one_texel() {

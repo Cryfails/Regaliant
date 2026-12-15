@@ -1404,6 +1404,19 @@ impl Reg {
     }
 
     pub fn release_unused(&mut self, ex: &mut Exec) -> (u64, u64, u64) {
+        if ex.has_picture_loans() {
+            // The caller already waited for the executor, but a late
+            // snapshot here may have submitted another read of an image.
+            for img in self.images.values().chain(self.retired.iter()) {
+                if let Err(e) = ex.before_picture_write(&img.n) {
+                    crate::warn!("native present: keeping display images after failed handoff: {e}");
+                    return (0, 0, 0);
+                }
+            }
+            if ex.wait_idle().is_err() {
+                return (0, 0, 0);
+            }
+        }
         if !self.pending_views.is_empty() {
             ::native::exec::views_ahead::wait(::native::exec::views_ahead::mark());
             self.views_collect(ex);
@@ -1715,6 +1728,9 @@ impl Reg {
         let others = self.at_base.get(&base).cloned().unwrap_or_default();
         if !others.is_empty() {
             for o in others.iter().filter(|o| o.width == grown.width && o.height == grown.height && o.ty3d == grown.ty3d && same_class(o.format, grown.format) && o.layers <= grown.layers && o.levels <= grown.levels) {
+                if let Some(img) = self.images.get(o) {
+                    ex.before_picture_write(&img.n)?;
+                }
                 if let Some(img) = self.images.remove(o) {
                     self.retired.push(img);
                     self.stats.superseded += 1;
@@ -2482,6 +2498,9 @@ impl Reg {
             ::native::exec::views_ahead::wait(n);
             self.views_collect(ex);
         }
+        if ex.has_picture_loans() {
+            ex.before_picture_write(&self.images.get(&k)?.n).ok()?;
+        }
         let img = self.images.remove(&k)?;
         self.layout_gen += 1;
         self.written_at.remove(&k);
@@ -2972,6 +2991,7 @@ impl Reg {
             }
         };
         self.used.insert(key);
+        ex.before_picture_write(&self.images[&key].n)?;
         let img_storage = self.images[&key].n.storage;
         let fmt0 = if storage { storage_format(tformat) } else { tformat };
         let fmt = if depth_key.is_some() { key.format } else { class_format(fmt0, view.class) };
@@ -4673,8 +4693,16 @@ impl Reg {
 
     /// The executor's image of the display buffer at `base` (the largest 2D one there).
     pub fn display_image(&self, base: u64) -> Option<&::native::exec::NImage> {
+        self.display_source(base).map(|(img, _)| img)
+    }
+
+    /// Only lend a private attachment never exposed through the descriptor
+    /// heap. Even a sampled binding can feed an upscaler's storage view.
+    pub fn display_source(&self, base: u64) -> Option<(&NImage, bool)> {
         let key = self.images.keys().filter(|k| k.base == base && !k.ty3d).max_by_key(|k| k.width as u64 * k.height as u64)?;
-        self.images.get(key).map(|i| &i.n)
+        let eligible = self.last_drawn.contains_key(key) && !self.view_users.contains_key(key)
+            && !self.pending_by_key.contains_key(key) && !self.ntex.contains_key(key) && !self.shared.contains_key(key);
+        Some((&self.images.get(key)?.n, eligible))
     }
 
     /// The executor's image of the display buffer at `base` as linear BGRA8 (an
@@ -5604,6 +5632,7 @@ impl Reg {
         let k = self.target_image(ex, &s.key);
         self.for_write = false;
         let k = self.writable(ex, &k?)?;
+        ex.before_picture_write(&self.images[&k].n)?;
         self.unfilled.remove(&k);
         self.drawn.insert(k);
         self.last_drawn.insert(k, self.now);

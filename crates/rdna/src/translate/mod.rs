@@ -530,6 +530,10 @@ pub struct Spec {
     /// their classes (NATIVE-DESIGN.md 9: it serves a program's integer images while their
     /// variant is made, as the general form serves the variants' other entries).
     pub dyn_classes: bool,
+    /// With `dyn_classes`: its sampled and gathered images typed by their views too
+    /// (`native::dynamic_images`' `sampled`): the executable's own programs, whose images include
+    /// sampled integer ones (the studio logo's, 2026-12-15).
+    pub dyn_sampled: bool,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -5089,6 +5093,7 @@ impl Spec {
             lean_loads,
             exec_counts,
             smem_groups,
+            dyn_sampled,
         } = self;
         let flags = [
             *wave64,
@@ -5130,6 +5135,7 @@ impl Spec {
             *lean_loads,
             *exec_counts,
             *smem_groups,
+            *dyn_sampled,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -5398,6 +5404,7 @@ impl Spec {
             lean_loads: f(36),
             exec_counts: f(37),
             smem_groups: f(38),
+            dyn_sampled: f(39),
         })
     }
 }
@@ -5479,6 +5486,7 @@ mod tests {
         s.lean_loads = b();
         s.exec_counts = b();
         s.smem_groups = b();
+        s.dyn_sampled = b();
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
@@ -5575,6 +5583,7 @@ mod tests {
             lean_loads: false,
             exec_counts: false,
             smem_groups: false,
+            dyn_sampled: false,
         }
     }
 

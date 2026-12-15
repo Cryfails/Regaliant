@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 
 /// A compute program of the library, as its shader object gives it.
 struct LibCs {
+    /// The executable's own (`make_prog`'s `exe`).
+    exe: bool,
     words: Vec<u32>,
     user_sgprs: u16,
     local: [u32; 3],
@@ -103,7 +105,7 @@ fn library(bundles: &[::native::shaderlib::Bundle]) -> Vec<LibCs> {
             }
             let start = o.program_offset().unwrap_or(0) as usize / 4;
             let Some(words) = p.code.get(start..).filter(|w| !w.is_empty()) else { continue };
-            let item = LibCs { words: words.to_vec(), user_sgprs: o.user_sgprs(), local: o.threads(), rsrc2: o.rsrc2().unwrap_or(0), wave64: o.dispatch_modifier().unwrap_or(0) & (1 << 15) == 0 };
+            let item = LibCs { exe: b.origin == ::native::shaderlib::Origin::Executable, words: words.to_vec(), user_sgprs: o.user_sgprs(), local: o.threads(), rsrc2: o.rsrc2().unwrap_or(0), wave64: o.dispatch_modifier().unwrap_or(0) & (1 << 15) == 0 };
             if seen.insert((::native::shaderlib::hash_words(words), item.user_sgprs, item.local, item.rsrc2, item.wave64)) {
                 progs.push(item);
             }
@@ -187,9 +189,10 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     if let Some(l) = ::native::exec::trcache::open(cache.join("native-translations")) {
         crate::info!("native prepare: translations {l}");
     }
-    // (The check's variants: a checkout's the ones the line's runs kept, wherever this run's
-    // caches are; a player's where their game keeps them, beside the store.)
-    super::prep::open(if crate::paths().root.is_some() { crate::paths().cache.clone() } else { super::native_cache() });
+    // (The variants kept by play, beside the store, where the game keeps and reads them: the
+    // preparation builds them (`prepare_kept`), so a checkout's own list (the line's runs')
+    // would make every cache it prepares a played one, a new player's check among them, 2026-12-15.)
+    super::prep::open(super::native_cache());
     let f = ::native::exec::factory_of(&g);
     let part = g.partitioned;
     // (How the translations are kept, in the key: a new form prepares again, which reads every
@@ -623,6 +626,9 @@ fn peak_ws_mib() -> u64 {
 }
 
 /// The compute part: each program's general form into the store; the forms made, for the check.
+/// The executable's own compute programs made by the preparation, and those with a dynamic form.
+static EXE_DYN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
 fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Store, base: ::native::store::Key, part: bool, threads: usize, mut progs: Vec<LibCs>) -> Vec<Form> {
     // (The longest first: the workers end together.)
     progs.sort_by_key(|p| std::cmp::Reverse(p.words.len()));
@@ -653,11 +659,15 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
             return;
         }
         let t = Instant::now();
-        let made = make_prog(0, p.user_sgprs, &p.words).and_then(|(prog, _)| {
+        let made = make_prog(0, p.user_sgprs, &p.words, p.exe).and_then(|(prog, _)| {
             let spec = super::exec::cs_spec(&prog, p.wave64, p.local, p.rsrc2, &[], false, part);
             let b = ::native::exec::build_compute(f, prog.hash, &prog.insts, &prog.plan, &spec)?;
             b.destroy(f.device());
             // (And its dynamic form where it has images it never samples, `exec::general_of`.)
+            if p.exe {
+                EXE_DYN[0].fetch_add(1, Ordering::Relaxed);
+                EXE_DYN[1].fetch_add((prog.dyn_images != 0) as u64, Ordering::Relaxed);
+            }
             if prog.dyn_images != 0 {
                 let spec = super::exec::cs_spec(&prog, p.wave64, p.local, p.rsrc2, &DYN, false, part);
                 let b = ::native::exec::build_compute(f, prog.hash, &prog.insts, &prog.plan, &spec)?;
@@ -689,6 +699,7 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
     });
     store.flush();
     let (st, co, re, _) = store.counts();
+    crate::info!("native prepare: the executable's own compute programs made: {}, {} of them with a dynamic form", EXE_DYN[0].load(Ordering::Relaxed), EXE_DYN[1].load(Ordering::Relaxed));
     crate::info!("native prepare: {} compute programs done in {:.1} s on {threads} workers: {} noted done before, {} built ({} with their dynamic forms; {st} pipelines from the store, {co} compiled, {re} refused by the driver and compiled, all kinds so far), {} failed", progs.len(), t1.elapsed().as_secs_f64(), skipped.load(Ordering::Relaxed), built.load(Ordering::Relaxed), dynamic.load(Ordering::Relaxed), failed.load(Ordering::Relaxed));
     for e in fails.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         crate::warn!("native prepare: failed: {e}");
@@ -971,7 +982,7 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
             return;
         }
         let t = Instant::now();
-        let made = make_prog(s.kind, s.user_sgprs, &s.words).and_then(|(prog, _)| {
+        let made = make_prog(s.kind, s.user_sgprs, &s.words, s.exe).and_then(|(prog, _)| {
             // (The general form's, and the dynamic form's where it has images it never samples,
             // `exec::general_of`.)
             let forms: &[&[(usize, rdna::translate::NumClass)]] = if prog.dyn_images != 0 { &[&[], &DYN] } else { &[&[]] };

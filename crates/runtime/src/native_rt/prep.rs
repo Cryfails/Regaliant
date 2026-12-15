@@ -59,13 +59,14 @@ pub fn on() -> bool {
 }
 
 /// A program met by the walk, kept unless it already is (`shadow::program`): its code as read.
-pub(super) fn note_program(id: u64, kind: u8, user_sgprs: u16, words: &[u32]) {
+/// (`exe`: kept as bit 8 of the kind's word, files kept before it read as not the executable's.)
+pub(super) fn note_program(id: u64, kind: u8, exe: bool, user_sgprs: u16, words: &[u32]) {
     let Some(s) = STORE.get() else { return };
     if !s.progs.lock().insert(id) {
         return;
     }
     let mut w: Vec<u32> = Vec::with_capacity(words.len() + 4);
-    w.extend_from_slice(&[MAGIC, kind as u32, user_sgprs as u32, words.len() as u32]);
+    w.extend_from_slice(&[MAGIC, kind as u32 | (exe as u32) << 8, user_sgprs as u32, words.len() as u32]);
     w.extend_from_slice(words);
     let b: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
     // (Written on a thread of its own, below normal priority: a file a program at the walk's first
@@ -120,7 +121,7 @@ pub(super) fn program(id: u64) -> Option<&'static Prog> {
         if w[0] != MAGIC || w.len() != 4 + w[3] as usize {
             return None;
         }
-        let (p, _) = make_prog(w[1] as u8, w[2] as u16, &w[4..]).ok()?;
+        let (p, _) = make_prog(w[1] as u8, w[2] as u16, &w[4..], w[1] >> 8 & 1 != 0).ok()?;
         // (A program whose code no longer gives its identity is not used: kept by another build.)
         if p.id != id {
             return None;

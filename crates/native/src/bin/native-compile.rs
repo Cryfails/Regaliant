@@ -226,7 +226,7 @@ fn main() {
                             println!("warning: {w}");
                         }
                         println!("handles: {}", lay.handles.iter().map(|h| format!("{}:{:?}", h.resource, h.kind)).collect::<Vec<_>>().join(", "));
-                        println!("dynamic images: {:#x}", rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay));
+                        println!("dynamic images: {:#x}", rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay, pp.spec.dyn_sampled));
                         // (The module's words to local-data/native/<hash>.spv, for `rdnadis --spvdis`;
                         // the game's data stays in local-data.)
                         let path = cwd.join("local-data").join("native").join(format!("{h:016x}.spv"));
@@ -293,7 +293,7 @@ fn main() {
                         }
                         if dynamic {
                             let lay = rdna::translate::native::layout(&pp.insts, &pp.plan, &pp.spec)?;
-                            if rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay) == 0 {
+                            if rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay, pp.spec.dyn_sampled) == 0 {
                                 return Err("not part of the native dynamic forms (no image it never samples)".into());
                             }
                             pp.spec.dyn_classes = true;

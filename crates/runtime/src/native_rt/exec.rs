@@ -25085,6 +25085,15 @@ impl Lister {
         let mut served_general = false;
         if general_on() && !apart && (forced || failed || !self.pipes.contains_key(&key)) {
             let gclasses = general_of(d.prog, &classes);
+            // (No form to serve it while its variant is made: the program and its classes named,
+            // the first 24, so a wait the look-ahead could not hide says why. The studio logo's
+            // ~2 s at a new player's first start, 2026-12-15.)
+            if gclasses == classes && classes.iter().any(|&(_, c)| c != rdna::translate::NumClass::Float) {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 24 {
+                    crate::info!("native exec: program {:016x} (group {:?}) has no form to serve it while its variant is made: classes {:?}, its dynamic form's images {:#x}, the executable's own {}", d.prog.hash, d.local, classes, d.prog.dyn_images, d.prog.spec.dyn_sampled);
+                }
+            }
             if gclasses != classes {
                 let k = PreKey::Cs(key);
                 let done = !forced && !failed && self.prebuild.as_ref().is_some_and(|p| p.done.0.lock().contains_key(&k));

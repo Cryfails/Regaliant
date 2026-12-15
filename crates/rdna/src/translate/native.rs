@@ -291,22 +291,23 @@ pub fn class_part(storage: bool, class: NumClass) -> (u32, u32) {
 /// compute and 562 of 7,074 pixel programs have one, no vertex program, before the 3D-or-2D ones
 /// (native-survey --unsampled, 2026-12-06): the check's kept variants still without a dynamic form
 /// then were nearly all on 3D-or-2D images (158 of 162 compute images, 98 of 103 pixel).
-/// `RDNA_DYN_SAMPLED=1` (a test, 2026-12-15): sampled images typed by their views in the dynamic
-/// forms too. Off: 3,596 compute programs had a dynamic form then (191 without), and the
-/// preparation, which makes each, went from ~640 s to past 1,100 s for its first 800 programs.
-fn sampled_dynamic() -> bool {
+/// `RDNA_DYN_SAMPLED=1` (a test, 2026-12-15): sampled images typed by their views in every
+/// program's dynamic form (`Spec::dyn_sampled` asks it for one). For all, 3,596 compute programs
+/// had a dynamic form (191 without), and the preparation, which makes each, went from ~640 s to
+/// past 1,100 s for its first 800 programs: by default the executable's own programs alone.
+pub fn sampled_dynamic() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("RDNA_DYN_SAMPLED").ok().as_deref() == Some("1"))
 }
 
-pub fn dynamic_images(code: &[Inst], plan: &Plan, layout: &Layout) -> u64 {
+pub fn dynamic_images(code: &[Inst], plan: &Plan, layout: &Layout, sampled_too: bool) -> u64 {
     let mut sampled = 0u64;
     for i in code {
         let n = i.name().unwrap_or("");
         // (`sampled_dynamic`: sampled and gathered images typed by their views too, so a program
         // sampling an integer image has a form to serve it while its variant is made (the studio
         // logo's ~2 s wait at a new player's first start). `image_get_lod` has no integer form.)
-        if (!sampled_dynamic() && (n.starts_with("image_sample") || n.starts_with("image_gather"))) || n == "image_get_lod" {
+        if (!(sampled_too || sampled_dynamic()) && (n.starts_with("image_sample") || n.starts_with("image_gather"))) || n == "image_get_lod" {
             if let Some(&(ri, _)) = plan.inst_res.get(&i.pc) {
                 if ri < 64 {
                     sampled |= 1 << ri;
@@ -500,7 +501,7 @@ pub fn translate_native(code: &[Inst], plan: &Plan, spec: &Spec) -> R<(Output, L
         return Err("the native binding model reads buffers through device addresses (`Spec::addresses`)".into());
     }
     let lay = layout(code, plan, spec)?;
-    let dyn_mask = if spec.dyn_classes { dynamic_images(code, plan, &lay) } else { 0 };
+    let dyn_mask = if spec.dyn_classes { dynamic_images(code, plan, &lay, spec.dyn_sampled) } else { 0 };
     let out = super::translate_mode(code, plan, spec, Some(Heap::new(lay.clone(), dyn_mask)))?;
     Ok((out, lay))
 }

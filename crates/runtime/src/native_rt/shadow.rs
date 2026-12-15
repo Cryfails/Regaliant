@@ -1688,7 +1688,9 @@ fn plan_bytes(p: &rdna::analysis::Plan) -> u64 {
 /// A program made from its code (`words`, the shader object's code as read): decoded, analysed,
 /// its spec and layout; and the words its instructions cover. The walk's (`program`) and the
 /// preparation's from the code kept on disk (`super::prep`).
-pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Prog, usize), String> {
+/// `exe`: the executable's own program (its code in the executable's image, or its bundle the
+/// executable's): its dynamic form types its sampled images by their views too (`Spec::dyn_sampled`).
+pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32], exe: bool) -> Result<(Prog, usize), String> {
     use std::sync::atomic::Ordering::Relaxed;
     let t0 = Instant::now();
     let insts = rdna::decode_program(&words).map_err(|e| format!("decode: {}", e.0))?;
@@ -1750,11 +1752,12 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Pro
             }
         }
     }
+    spec.dyn_sampled = exe;
     let layout = rdna::translate::native::layout(&insts, &plan, &spec).map_err(|e| format!("layout: {e}"))?;
     let (mrt, writes) = (super::draws::mrt_mask(&insts), plan.resources.iter().any(|r| r.written));
     let id = prog_id(hash, kind, user_sgprs);
     let fmt_rt = spec.resources.iter().take(64).enumerate().fold(0u64, |m, (i, r)| if matches!(r, rdna::translate::ResSpec::Buffer { format, .. } if *format == rdna::translate::FORMAT_RT) { m | 1 << i } else { m });
-    let dyn_images = rdna::translate::native::dynamic_images(&insts, &plan, &layout);
+    let dyn_images = rdna::translate::native::dynamic_images(&insts, &plan, &layout, exe);
     for (i, v) in [1, (t1 - t0).as_nanos() as u64, (t2 - t1).as_nanos() as u64, t2.elapsed().as_nanos() as u64, (insts.capacity() * std::mem::size_of::<rdna::Inst>()) as u64, 4 * words.len() as u64, plan_bytes(&plan)].into_iter().enumerate() {
         MAKE_STATS[i].fetch_add(v, Relaxed);
     }
@@ -1841,7 +1844,15 @@ fn read_and_make(kind: u8, addr: u64, user_sgprs: u16) -> Result<(Prog, usize), 
         return Err(format!("code of {size} bytes not readable"));
     }
     let words: Vec<u32> = unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) }.to_vec();
-    let (p, end) = make_prog(kind, user_sgprs, &words)?;
+    // (The executable's own shaders are read from its image: `make_prog`'s `exe`.)
+    let exe = crate::loader::main_module().is_some_and(|m| m.contains(addr));
+    let (p, end) = make_prog(kind, user_sgprs, &words, exe)?;
+    if exe {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::info!("native shadow: program {:016x} (kind {kind}) is the executable's own (code at {addr:#x}): its dynamic form's images {:#x}", p.hash, p.dyn_images);
+        }
+    }
     let hash = p.hash;
     // (`DS_NATIVE_EXEC_TRACE=<hash>`: a traced program's code saved beside the run's log,
     // prog-<hash>.bin (the game's code: local-data only), and its plan's resources logged:
@@ -2137,7 +2148,7 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
     // not those decoded ahead.)
     if let (Ok((p, _)), Some(size)) = (&made, crate::hle::libs::agc::shader_code_size(addr)) {
         if super::prep::on() && crate::gpu::cp::guest_readable(addr, size as u64) {
-            super::prep::note_program(p.id, kind, user_sgprs, unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) });
+            super::prep::note_program(p.id, kind, p.spec.dyn_sampled, user_sgprs, unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) });
         }
     }
     if let Ok((p, _)) = &made {

@@ -642,6 +642,12 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
         let (st, co, re, _) = store.counts();
         format!("{begun} of {} compute programs begun in {secs:.0} s: {} noted done before, {} built ({st} pipelines from the store, {co} compiled, {re} refused), {} failed", progs.len(), skipped.load(Ordering::Relaxed), built.load(Ordering::Relaxed), failed.load(Ordering::Relaxed))
     };
+    // (The executable's own programs' shapes, against those its dispatches use: `DS_NATIVE_PREPARE_EXE_LOG=1`.)
+    if std::env::var("DS_NATIVE_PREPARE_EXE_LOG").ok().as_deref() == Some("1") {
+        for p in progs.iter().filter(|p| p.exe) {
+            crate::info!("native prepare: the executable's compute program {:016x}: group {:?}, RSRC2 {:#x}, wave64 {}", ::native::shaderlib::hash_words(&p.words), p.local, p.rsrc2, p.wave64);
+        }
+    }
     on_workers(progs.len(), threads, &|i| progs[i].words.len(), &line, &|i| {
         let p = &progs[i];
         let mut k = base;
@@ -659,7 +665,7 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
             return;
         }
         let t = Instant::now();
-        let made = make_prog(0, p.user_sgprs, &p.words, p.exe).and_then(|(prog, _)| {
+        let made = make_prog(0, p.user_sgprs, &p.words, Some(p.exe)).and_then(|(prog, _)| {
             let spec = super::exec::cs_spec(&prog, p.wave64, p.local, p.rsrc2, &[], false, part);
             let b = ::native::exec::build_compute(f, prog.hash, &prog.insts, &prog.plan, &spec)?;
             b.destroy(f.device());
@@ -982,7 +988,7 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
             return;
         }
         let t = Instant::now();
-        let made = make_prog(s.kind, s.user_sgprs, &s.words, s.exe).and_then(|(prog, _)| {
+        let made = make_prog(s.kind, s.user_sgprs, &s.words, Some(s.exe)).and_then(|(prog, _)| {
             // (The general form's, and the dynamic form's where it has images it never samples,
             // `exec::general_of`.)
             let forms: &[&[(usize, rdna::translate::NumClass)]] = if prog.dyn_images != 0 { &[&[], &DYN] } else { &[&[]] };

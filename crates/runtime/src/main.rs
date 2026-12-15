@@ -2991,6 +2991,7 @@ This happens when other software takes that range. Restart the PC and try again.
         }
     };
     let mut cfg = parse_args();
+    let _ = native_rt::CODE_DIR.set(cfg.code_dir.clone());
     // A folder for prepared shaders and logs that the player chose (the launcher's Move) and that
     // is not there now: said, rather than the default folder taking its place in silence, where
     // the shaders would be compiled again (issue #41). The launcher asks about it itself.

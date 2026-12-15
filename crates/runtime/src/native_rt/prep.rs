@@ -121,7 +121,7 @@ pub(super) fn program(id: u64) -> Option<&'static Prog> {
         if w[0] != MAGIC || w.len() != 4 + w[3] as usize {
             return None;
         }
-        let (p, _) = make_prog(w[1] as u8, w[2] as u16, &w[4..], w[1] >> 8 & 1 != 0).ok()?;
+        let (p, _) = make_prog(w[1] as u8, w[2] as u16, &w[4..], None).ok()?;
         // (A program whose code no longer gives its identity is not used: kept by another build.)
         if p.id != id {
             return None;

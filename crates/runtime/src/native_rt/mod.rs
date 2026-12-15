@@ -60,6 +60,10 @@ pub fn own() -> bool {
 /// from the line's; a relative path is under the runtime's cache folder), else the shaders folder
 /// (a player's: where the launcher keeps prepared shaders and moves them with Move to another
 /// folder; a checkout's: its cache folder, as before 2026-12-10).
+/// The game's code folder (the runtime's `Config::code_dir`), where its executable is: play reads
+/// the executable's own shaders from it (`shadow::exe_hashes`).
+pub static CODE_DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 pub fn native_cache() -> std::path::PathBuf {
     let base = crate::paths().cache.clone();
     match std::env::var_os("DS_NATIVE_CACHE_DIR").filter(|d| !d.is_empty()).map(std::path::PathBuf::from) {

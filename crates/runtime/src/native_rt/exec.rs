@@ -3446,7 +3446,13 @@ impl Prebuild {
                     if !background && wall >= Duration::from_millis(20) {
                         static SLOW: AtomicU64 = AtomicU64::new(0);
                         if SLOW.fetch_add(1, Ordering::Relaxed) < 80 {
-                            crate::info!("native exec: a worker's build for the look-ahead took {:.1} ms: its translation {:.1} ms, the thread's CPU time {:.1} ms ({} of the background's jobs running)", wall.as_secs_f64() * 1e3, tr.as_secs_f64() * 1e3, cpu.as_secs_f64() * 1e3, bg.load(Ordering::Relaxed));
+                            // (Its key named: a compute one's program identity, wave64, group, RSRC2,
+                            // classes' hash and batching, against the forms the preparation made.)
+                            let what = match key {
+                                PreKey::Cs(k) => format!("compute {:x?}", k),
+                                PreKey::Gfx(h) => format!("graphics {h:016x}"),
+                            };
+                            crate::info!("native exec: a worker's build for the look-ahead took {:.1} ms: its translation {:.1} ms, the thread's CPU time {:.1} ms ({} of the background's jobs running; {what})", wall.as_secs_f64() * 1e3, tr.as_secs_f64() * 1e3, cpu.as_secs_f64() * 1e3, bg.load(Ordering::Relaxed));
                         }
                     }
                     if background {
@@ -25088,10 +25094,10 @@ impl Lister {
             // (No form to serve it while its variant is made: the program and its classes named,
             // the first 24, so a wait the look-ahead could not hide says why. The studio logo's
             // ~2 s at a new player's first start, 2026-12-15.)
-            if gclasses == classes && classes.iter().any(|&(_, c)| c != rdna::translate::NumClass::Float) {
+            if gclasses.iter().any(|&(r, c)| r != DYN_FORM && c != rdna::translate::NumClass::Float) {
                 static N: AtomicU64 = AtomicU64::new(0);
                 if N.fetch_add(1, Ordering::Relaxed) < 24 {
-                    crate::info!("native exec: program {:016x} (group {:?}) has no form to serve it while its variant is made: classes {:?}, its dynamic form's images {:#x}, the executable's own {}", d.prog.hash, d.local, classes, d.prog.dyn_images, d.prog.spec.dyn_sampled);
+                    crate::info!("native exec: program {:016x} (group {:?}) has no prepared form to serve it while its variant is made: classes {:?} (served {:?}), its dynamic form's images {:#x}, the executable's own {}", d.prog.hash, d.local, classes, gclasses, d.prog.dyn_images, d.prog.spec.dyn_sampled);
                 }
             }
             if gclasses != classes {

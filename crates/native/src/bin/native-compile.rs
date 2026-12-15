@@ -96,7 +96,7 @@ fn main() {
             // (`--inspect` with `--dis`: the program's instructions too; with `--nest`, read below.)
             "--lean" => lean = true,
             "--device" => device = true,
-            "--dis" | "--nest" | "--depth" | "--noguards" | "--smemwide" | "--perlane" | "--votes" | "--counts" | "--groups" | "--nogroups" => {}
+            "--dis" | "--nest" | "--depth" | "--noguards" | "--smemwide" | "--perlane" | "--votes" | "--counts" | "--groups" | "--nogroups" | "--exe" => {}
             // (`--spec <file>`: read below.)
             "--spec" => {
                 args.next();
@@ -116,7 +116,15 @@ fn main() {
         std::process::exit(2);
     };
     let t0 = std::time::Instant::now();
-    let (bundles, bad) = shaderlib::read_game(&root);
+    let (mut bundles, bad) = shaderlib::read_game(&root);
+    // `--exe`: the executable's own shaders too (decrypted/eboot.bin), as the executable's own
+    // (`Spec::dyn_sampled`: their dynamic forms type sampled images by their views too).
+    if std::env::args().any(|a| a == "--exe") {
+        match shaderlib::read_executable(&root) {
+            Ok(b) => bundles.push(b),
+            Err(e) => eprintln!("native-compile: the executable's shaders not read: {e}"),
+        }
+    }
     // `--inspect <hash>`: one program's translation: the lane model, the
     // translator's warnings, the plan's resources and loads.
     // `--find <text>`: the hash and kind of every program whose bundle's path holds the text.
@@ -226,7 +234,7 @@ fn main() {
                             println!("warning: {w}");
                         }
                         println!("handles: {}", lay.handles.iter().map(|h| format!("{}:{:?}", h.resource, h.kind)).collect::<Vec<_>>().join(", "));
-                        println!("dynamic images: {:#x}", rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay));
+                        println!("dynamic images: {:#x}", rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay, pp.spec.dyn_sampled));
                         // (The module's words to local-data/native/<hash>.spv, for `rdnadis --spvdis`;
                         // the game's data stays in local-data.)
                         let path = cwd.join("local-data").join("native").join(format!("{h:016x}.spv"));
@@ -278,7 +286,9 @@ fn main() {
                     let h = program_hash(&o, p);
                     let kind = o.kind().name();
                     let key = (origin.to_string(), kind.clone());
+                    let exe_own = origin == shaderlib::Origin::Executable.name();
                     let res = native::compile::prepare(p).and_then(|mut pp| {
+                        pp.spec.dyn_sampled = exe_own;
                         pp.spec.wave_sg |= wavesg;
                         pp.spec.lean_loads = lean;
                         pp.spec.smem_groups = std::env::args().any(|a| a == "--groups");
@@ -293,7 +303,7 @@ fn main() {
                         }
                         if dynamic {
                             let lay = rdna::translate::native::layout(&pp.insts, &pp.plan, &pp.spec)?;
-                            if rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay) == 0 {
+                            if rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay, pp.spec.dyn_sampled) == 0 {
                                 return Err("not part of the native dynamic forms (no image it never samples)".into());
                             }
                             pp.spec.dyn_classes = true;

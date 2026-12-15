@@ -199,8 +199,9 @@ pub unsafe fn internal_cache_control(instance: &ash::Instance, pdev: vk::Physica
 }
 
 impl Fns {
-    /// The commands (None: not all found) and the global key.
-    pub unsafe fn load(instance: &ash::Instance, pdev: vk::PhysicalDevice, device: vk::Device) -> Option<Fns> {
+    /// The commands (None: not all found) and the global key, with `state` (what of the device
+    /// changes the driver's code beside its identity: the robust buffer access).
+    pub unsafe fn load(instance: &ash::Instance, pdev: vk::PhysicalDevice, device: vk::Device, state: &[u8]) -> Option<Fns> {
         let get = |n: &CStr| unsafe { instance.get_device_proc_addr(device, n.as_ptr()) };
         let create = get(c"vkCreatePipelineBinariesKHR")?;
         let destroy = get(c"vkDestroyPipelineBinaryKHR")?;
@@ -214,6 +215,7 @@ impl Fns {
         for v in [props.driver_version, props.vendor_id, props.device_id] {
             global.extend_from_slice(&v.to_le_bytes());
         }
+        global.extend_from_slice(state);
         Some(Fns { device, create, destroy, data, release, global, shared: std::sync::Mutex::new(Vec::new()) })
     }
 

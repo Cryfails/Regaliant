@@ -1320,6 +1320,9 @@ pub fn commit_census() -> String {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let t0 = std::time::Instant::now();
     let (mut guest, mut low, mut high, mut mapped, mut image, mut regions) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    // (Outside the guest range, the write-combined part: the graphics driver's, which grew with
+    // the video memory in the census of 2026-12-06: told apart so each census says it.)
+    let mut wc = 0u64;
     // (`DS_MEM_TOP=1`, diagnosis: the largest committed allocations outside the guest range, by
     // their allocation base: (committed bytes, regions, the protections seen).)
     let top_wanted = env_is("DS_MEM_TOP", "1");
@@ -1339,6 +1342,9 @@ pub fn commit_census() -> String {
                 e.0 += size;
                 e.1 += 1;
                 e.2 |= info.Protect;
+            }
+            if info.Type == MEM_PRIVATE && !(GUEST_BASE..GUEST_END).contains(&start) && info.Protect & 0x400 != 0 {
+                wc += size;
             }
             match info.Type {
                 MEM_PRIVATE if (GUEST_BASE..GUEST_END).contains(&start) => guest += size,
@@ -1365,12 +1371,13 @@ pub fn commit_census() -> String {
         String::new()
     };
     format!(
-        "memory: private commit {:.2} GiB, working set {:.2} GiB (Windows); committed: guest range {:.2} GiB, below it {:.2}, above it {:.2}, mapped sections {:.2}, modules {:.2} ({regions} regions, {} ms){top}",
+        "memory: private commit {:.2} GiB, working set {:.2} GiB (Windows); committed: guest range {:.2} GiB, below it {:.2}, above it {:.2} (write-combined {:.2} of those two), mapped sections {:.2}, modules {:.2} ({regions} regions, {} ms){top}",
         if ok { gib(c.PrivateUsage as u64) } else { f64::NAN },
         if ok { gib(c.WorkingSetSize as u64) } else { f64::NAN },
         gib(guest),
         gib(low),
         gib(high),
+        gib(wc),
         gib(mapped),
         gib(image),
         t0.elapsed().as_millis()

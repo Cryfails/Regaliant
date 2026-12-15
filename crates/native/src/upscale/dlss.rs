@@ -579,6 +579,38 @@ pub mod below {
     static GDPA: AtomicUsize = AtomicUsize::new(0);
     static PRESENT: AtomicUsize = AtomicUsize::new(0);
     static CREATE: AtomicUsize = AtomicUsize::new(0);
+    static ACQUIRE: AtomicUsize = AtomicUsize::new(0);
+    static ACQUIRE2: AtomicUsize = AtomicUsize::new(0);
+    static MARKER: AtomicUsize = AtomicUsize::new(0);
+    static SLEEP: AtomicUsize = AtomicUsize::new(0);
+    static SLEEP_MODE: AtomicUsize = AtomicUsize::new(0);
+    static TIMINGS: AtomicUsize = AtomicUsize::new(0);
+
+    /// The swapchain's driver calls below Streamline one at a time (2026-12-15, the validation
+    /// layer: Reflex's `vkLatencySleepNV` and `vkSetLatencyMarkerNV` on the game's job threads
+    /// met the vblank thread's acquire and present of the same swapchain, whose host access
+    /// Vulkan wants externally synchronized). Held only for the driver's call itself: Reflex's
+    /// sleep returns at once and waits on its semaphore afterwards, outside it, and the acquire
+    /// and present take well under a millisecond as a rule (the presenter's census).
+    static SWAPCHAIN_USE: Mutex<()> = Mutex::new(());
+    static SWAPCHAIN_WAITS: AtomicU64 = AtomicU64::new(0);
+
+    fn swapchain_use() -> std::sync::MutexGuard<'static, ()> {
+        match SWAPCHAIN_USE.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                SWAPCHAIN_WAITS.fetch_add(1, Relaxed);
+                SWAPCHAIN_USE.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        }
+    }
+
+    /// How many of the swapchain's driver calls below Streamline waited for another (for the
+    /// run's log).
+    pub fn swapchain_waits() -> u64 {
+        SWAPCHAIN_WAITS.load(Relaxed)
+    }
 
     /// Usage added to the images of every swapchain made below Streamline (TRANSFER_SRC where
     /// the presenter's surface offers it, for the burst; set by the runtime).
@@ -674,8 +706,114 @@ pub mod below {
                 keep(&CREATE);
                 create_swapchain as *const () as usize
             }
+            b"vkAcquireNextImageKHR" => {
+                keep(&ACQUIRE);
+                acquire as *const () as usize
+            }
+            b"vkAcquireNextImage2KHR" => {
+                keep(&ACQUIRE2);
+                acquire2 as *const () as usize
+            }
+            b"vkSetLatencyMarkerNV" => {
+                keep(&MARKER);
+                latency_marker as *const () as usize
+            }
+            b"vkLatencySleepNV" => {
+                keep(&SLEEP);
+                latency_sleep as *const () as usize
+            }
+            b"vkSetLatencySleepModeNV" => {
+                keep(&SLEEP_MODE);
+                latency_sleep_mode as *const () as usize
+            }
+            b"vkGetLatencyTimingsNV" => {
+                keep(&TIMINGS);
+                latency_timings as *const () as usize
+            }
             _ => f,
         }
+    }
+
+    type FnAcquire = unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, u64, vk::Semaphore, vk::Fence, *mut u32) -> vk::Result;
+    type FnAcquire2 = unsafe extern "system" fn(vk::Device, *const std::ffi::c_void, *mut u32) -> vk::Result;
+    type FnLatency = unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, *const std::ffi::c_void) -> vk::Result;
+    type FnLatencyVoid = unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, *const std::ffi::c_void);
+
+    /// How long an acquire holds `swapchain_use` at a time.
+    const ACQUIRE_SLICE: u64 = 2_000_000;
+
+    /// An acquire waiting up to `timeout` ns in slices, each under `swapchain_use` and the lock
+    /// free between them: held through an endless acquire, it would keep the present that frees
+    /// the image, and the latency calls, waiting for good. (An acquire that times out leaves its
+    /// semaphore and fence as they were, so it is made again.)
+    pub(super) fn acquire_sliced(timeout: u64, mut real: impl FnMut(u64) -> vk::Result) -> vk::Result {
+        let t0 = std::time::Instant::now();
+        let mut left = timeout;
+        loop {
+            let r = {
+                let _g = swapchain_use();
+                real(left.min(ACQUIRE_SLICE))
+            };
+            if !matches!(r, vk::Result::TIMEOUT | vk::Result::NOT_READY) || left <= ACQUIRE_SLICE {
+                return r;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
+            if timeout != u64::MAX {
+                // (At least one last try, with what is left.)
+                left = timeout.saturating_sub(t0.elapsed().as_nanos() as u64).max(1);
+            }
+        }
+    }
+
+    // (Each the driver's function, kept when it was routed here, called under `swapchain_use`.)
+    unsafe extern "system" fn acquire(d: vk::Device, sc: vk::SwapchainKHR, timeout: u64, sem: vk::Semaphore, fence: vk::Fence, idx: *mut u32) -> vk::Result {
+        // SAFETY: the driver's vkAcquireNextImageKHR (`route`).
+        let real = unsafe { std::mem::transmute::<usize, FnAcquire>(ACQUIRE.load(Relaxed)) };
+        acquire_sliced(timeout, |t| unsafe { real(d, sc, t, sem, fence, idx) })
+    }
+    unsafe extern "system" fn acquire2(d: vk::Device, info: *const std::ffi::c_void, idx: *mut u32) -> vk::Result {
+        // SAFETY: the driver's vkAcquireNextImage2KHR (`route`).
+        let real = unsafe { std::mem::transmute::<usize, FnAcquire2>(ACQUIRE2.load(Relaxed)) };
+        // SAFETY: the caller's VkAcquireNextImageInfoKHR, copied with a slice's timeout.
+        let asked = unsafe { *info.cast::<vk::AcquireNextImageInfoKHR<'_>>() };
+        acquire_sliced(asked.timeout, |t| {
+            let mut one = asked;
+            one.timeout = t;
+            unsafe { real(d, (&raw const one).cast(), idx) }
+        })
+    }
+    unsafe extern "system" fn latency_marker(d: vk::Device, sc: vk::SwapchainKHR, info: *const std::ffi::c_void) {
+        // SAFETY: the driver's vkSetLatencyMarkerNV (`route`).
+        let real = unsafe { std::mem::transmute::<usize, FnLatencyVoid>(MARKER.load(Relaxed)) };
+        let _g = swapchain_use();
+        unsafe { real(d, sc, info) }
+    }
+    unsafe extern "system" fn latency_sleep(d: vk::Device, sc: vk::SwapchainKHR, info: *const std::ffi::c_void) -> vk::Result {
+        // SAFETY: the driver's vkLatencySleepNV (`route`): it returns at once, its semaphore
+        // signalled later.
+        let real = unsafe { std::mem::transmute::<usize, FnLatency>(SLEEP.load(Relaxed)) };
+        let _g = swapchain_use();
+        unsafe { real(d, sc, info) }
+    }
+    unsafe extern "system" fn latency_sleep_mode(d: vk::Device, sc: vk::SwapchainKHR, info: *const std::ffi::c_void) -> vk::Result {
+        // SAFETY: the driver's vkSetLatencySleepModeNV (`route`).
+        let real = unsafe { std::mem::transmute::<usize, FnLatency>(SLEEP_MODE.load(Relaxed)) };
+        let _g = swapchain_use();
+        unsafe { real(d, sc, info) }
+    }
+    unsafe extern "system" fn latency_timings(d: vk::Device, sc: vk::SwapchainKHR, info: *const std::ffi::c_void) {
+        // SAFETY: the driver's vkGetLatencyTimingsNV (`route`).
+        let real = unsafe { std::mem::transmute::<usize, FnLatencyVoid>(TIMINGS.load(Relaxed)) };
+        let _g = swapchain_use();
+        unsafe { real(d, sc, info) }
+    }
+
+    /// The driver's present under `swapchain_use` (what the hook is given as `real`).
+    unsafe extern "system" fn present_locked(queue: vk::Queue, info: *const vk::PresentInfoKHR) -> vk::Result {
+        // SAFETY: the driver's present, kept when it was routed here.
+        let real: vk::PFN_vkQueuePresentKHR = unsafe { std::mem::transmute::<usize, vk::PFN_vkQueuePresentKHR>(PRESENT.load(Relaxed)) };
+        let _g = swapchain_use();
+        unsafe { real(queue, info) }
     }
 
     /// `lib`'s own imports of the driver's present, swapchain making and queue and device waits
@@ -852,8 +990,7 @@ pub mod below {
     }
 
     unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfoKHR) -> vk::Result {
-        // SAFETY: the driver's present, kept when it was routed here.
-        let real: vk::PFN_vkQueuePresentKHR = unsafe { std::mem::transmute::<usize, vk::PFN_vkQueuePresentKHR>(PRESENT.load(Relaxed)) };
+        let real: vk::PFN_vkQueuePresentKHR = present_locked;
         match HOOK.get() {
             // SAFETY: the hook's contract: it presents with `real`.
             Some(h) => unsafe { h(real, queue, info) },
@@ -1827,5 +1964,26 @@ mod tests {
                 assert!((x - if r == c { 1.0 } else { 0.0 }).abs() < 1e-5);
             }
         }
+    }
+
+    /// An endless acquire lets the swapchain's other calls in between its slices, a finite one
+    /// ends with the driver's answer.
+    #[test]
+    fn acquire_in_slices() {
+        use super::below::acquire_sliced;
+        let mut asked = Vec::new();
+        let r = acquire_sliced(u64::MAX, |t| {
+            asked.push(t);
+            if asked.len() < 4 { vk::Result::TIMEOUT } else { vk::Result::SUBOPTIMAL_KHR }
+        });
+        assert_eq!((r, asked.len()), (vk::Result::SUBOPTIMAL_KHR, 4));
+        assert!(asked.iter().all(|&t| t <= 2_000_000));
+        assert_eq!(acquire_sliced(0, |t| if t == 0 { vk::Result::NOT_READY } else { vk::Result::SUCCESS }), vk::Result::NOT_READY);
+        let t0 = std::time::Instant::now();
+        let r = acquire_sliced(6_000_000, |t| {
+            std::thread::sleep(std::time::Duration::from_nanos(t));
+            vk::Result::TIMEOUT
+        });
+        assert!(r == vk::Result::TIMEOUT && t0.elapsed().as_nanos() >= 6_000_000);
     }
 }

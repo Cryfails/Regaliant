@@ -3138,7 +3138,7 @@ fn note_pipe_inline(what: &str, made: Duration, translated: Duration, why: &str)
     hitch::note(hitch::Kind::Pipeline, mid, end, || format!("{what} on the executor's thread ({why})"));
 }
 
-enum PreOut {
+pub(super) enum PreOut {
     Cs(Result<::native::exec::Built, String>),
     Gfx(Result<::native::exec::BuiltGfx, String>),
 }
@@ -3160,6 +3160,35 @@ fn graphics_recipe(vs: u64, ps: Option<u64>, p: &super::draws::Plan, vclasses: C
 fn graphics_hash(v: &Variant) -> u64 {
     let Variant::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance, batched } = v else { unreachable!() };
     gfx_key_hash(&(class_key(vclasses), class_key(pclasses), *vs, *ps, *desc, ps_state.clone(), *vs_wave64, *base_instance, *batched))
+}
+
+/// A kept variant's pipeline, during offline preparation: its programs read back, its specs made
+/// as the executor makes them (`cs_spec`, `gfx_specs_of`).
+pub(super) fn build_prepared(f: &::native::exec::PipeFactory, v: &super::prep::Variant, part: bool) -> Option<PreOut> {
+    use super::prep::Variant as V;
+    Some(match v {
+        V::Cs { prog, wave64, local, rsrc2, classes, batched } => {
+            // (A group the GPU cannot run, kept by a run before `shape_made`: never built.)
+            if !group_ok(*local) {
+                return None;
+            }
+            let Some(p) = super::prep::program(*prog) else { return None };
+            let spec = cs_spec(p, *wave64, *local, *rsrc2, classes, *batched, part);
+            PreOut::Cs(::native::exec::build_compute(f, p.hash, &p.insts, &p.plan, &spec))
+        }
+        V::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance, batched } => {
+            let Some(v) = super::prep::program(*vs) else { return None };
+            let p = match ps {
+                Some(id) => match super::prep::program(*id) {
+                    Some(p) => Some(p),
+                    None => return None,
+                },
+                None => None,
+            };
+            let (vspec, pspec) = gfx_specs_of(v, p, vclasses, pclasses, ps_state, *vs_wave64, *base_instance, *batched, part);
+            PreOut::Gfx(::native::exec::build_gfx(f, v.hash, p.map_or(0, |x| x.hash), (&v.insts, &v.plan, &vspec), p.zip(pspec.as_ref()).map(|(x, s)| (&x.insts[..], &x.plan, s)), desc))
+        }
+    })
 }
 
 /// The lean loads (`Spec::lean_loads`): on unless `DS_NATIVE_LEAN_LOADS=0`.
@@ -3893,9 +3922,14 @@ fn fill_log(user: &[u32], el: Option<&FillElement>, groups: Groups) {
 /// A fill kernel's fill left out over an image (`image_fill_color`): the first 30 logged.
 /// `DS_NATIVE_FILL_WIDE=0` (A/B): a fill kernel's strided element is written into an image only
 /// when it is one texel, as before 2026-12-14. On: an element of several texels too, each texel
-/// its own bytes. Three faulty players' 0.2.0 sessions (the RTX 5070 Ti's flickering, a 3070 Ti's
-/// fog glitches, GitHub issue 61) left such fills out, over R8, R8G8 and R32 images.
-const FILL_WIDE_TEXELS: usize = 1 << 18;
+/// its own bytes, dense elements too (2026-12-15), long lists by the texel scatter. Three faulty
+/// players' 0.2.0 sessions (the RTX 5070 Ti's flickering, a 3070 Ti's fog glitches, GitHub issue
+/// 61) left such fills out, over R8, R8G8 and R32 images.
+/// A fill's texels of one value written by copy regions up to this many, by the texel scatter
+/// past it (`Exec::scatter_texels`).
+const FILL_COPY_TEXELS: usize = 4096;
+/// A fill's texels written by copy regions at most (an image the texel scatter cannot write).
+const FILL_COPY_MAX: usize = 1 << 18;
 
 pub(crate) fn fill_wide() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -4961,6 +4995,16 @@ fn index_size(t: ash::vk::IndexType) -> u64 {
     }
 }
 
+/// The index buffer joined draws of one base and type bind: the larger of their sizes, or to the
+/// mirror's end (0) where one is not known. Bound with the first draw's, a later draw's indices
+/// past it would read index 0 (a review, 2026-12-15).
+fn joined_index(a: Option<(u64, ash::vk::IndexType, u64)>, b: Option<(u64, ash::vk::IndexType, u64)>) -> Option<(u64, ash::vk::IndexType, u64)> {
+    match (a, b) {
+        (Some((at, ty, n)), Some((_, _, m))) => Some((at, ty, if n == 0 || m == 0 { 0 } else { n.max(m) })),
+        _ => a,
+    }
+}
+
 /// A joined op's records gathered (`DrawOp::item_args`, `item_index`): its arguments with the
 /// lowest of its index buffers bound, and each draw's record and first index's rebase (its index
 /// buffer's distance from that one, in indices); none when its records lie one stride apart with
@@ -4973,11 +5017,13 @@ fn item_gather(item_args: &[u64], item_index: &[u64], args: ::native::exec::Draw
     }
     let at = |j: usize| item_args.get(j).copied().unwrap_or(pa + j as u64 * stride as u64);
     match index {
-        Some((b0, ty)) if !item_index.is_empty() => {
+        Some((b0, ty, _)) if !item_index.is_empty() => {
             let lo = item_index.iter().copied().min().unwrap_or(b0);
             let sz = index_size(ty);
             let g = (0..max as usize).map(|j| (at(j), ((item_index.get(j).copied().unwrap_or(b0) - lo) / sz) as u32)).collect();
-            (DrawArgs::Indirect { args: pa, max, stride, count: None, index: Some((lo, ty)) }, g)
+            // (Several index buffers from the lowest on: their sizes are not known together, so
+            // bound to the mirror's end, 0.)
+            (DrawArgs::Indirect { args: pa, max, stride, count: None, index: Some((lo, ty, 0)) }, g)
         }
         _ => (args, (0..max as usize).map(|j| (at(j), 0)).collect()),
     }
@@ -7811,14 +7857,6 @@ fn stencil_probe_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_STENCIL_PROBE").ok().as_deref() == Some("1"))
 }
 
-/// The machine's physical memory in MiB (None if unknown).
-fn total_phys_mib() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys >> 20)
-}
-
 /// The machine's available physical memory and available commit in MiB
 /// (None if unknown).
 fn avail_mib() -> Option<(u64, u64)> {
@@ -8470,9 +8508,8 @@ static WS_CAP: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64
 
 /// The working set's governor (the user, 2026-12-06 evening: the runs go on and measure while the
 /// user's other programs use the PC, and the suite's stops for free memory stood in the way; a
-/// 16 GB PC, most players', has less to spare). On by default, its ceiling the PC's memory
-/// (`DS_NATIVE_WS_MAX_MIB=<n>` a lower one, `=0` off: the executor then sits out frames under
-/// `LOW_MEMORY_MIB` available, the picture held, as before). It keeps `DS_NATIVE_WS_KEEP_MIB` (default 3072) of the PC's memory
+/// 16 GB PC, most players', has less to spare). Off by default since 2026-12-15 (`WsGov::new`);
+/// `DS_NATIVE_WS_MAX_MIB=<n>` (tests) turns it on with that ceiling. It keeps `DS_NATIVE_WS_KEEP_MIB` (default 3072) of the PC's memory
 /// available to the other programs: under that the cap comes down at once to this process's
 /// working set less the shortfall and 256 MiB (never under the floor: 4 GiB, or the imports'
 /// locked pages and 2 GiB more), Windows taking our least recently used pages out; with 2 GiB
@@ -8488,10 +8525,14 @@ struct WsGov {
 
 impl WsGov {
     fn new() -> Option<WsGov> {
+        // (Off unless asked for, from 2026-12-15: a hard cap squeezed the game in front below what
+        // it uses each frame whenever the PC had under 3 GB to spare, the pages it took out read
+        // back from the page file on a 16 GB PC: an RTX 3060 player's 200,000-400,000 page faults
+        // a second, an RTX 5080 player's Reflex latency 24 to 138 ms. Windows trims the idle
+        // programs and our cold pages itself. Alone mode never sits out frames for memory.)
         let max = match std::env::var("DS_NATIVE_WS_MAX_MIB").ok().and_then(|v| v.parse::<u64>().ok()) {
             Some(m) if m >= 1024 => m,
-            Some(_) => return None,
-            None => total_phys_mib()?,
+            _ => return None,
         };
         let keep = std::env::var("DS_NATIVE_WS_KEEP_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(3072u64);
         if let Err(e) = set_ws_max(max) {
@@ -9296,7 +9337,7 @@ fn wait_matches(
         || guest().is_some_and(ok)
 }
 
-fn guest_value(a: u64, wide: bool) -> Option<u64> {
+pub(super) fn guest_value(a: u64, wide: bool) -> Option<u64> {
     if !readable(a, if wide { 8 } else { 4 }) {
         return None;
     }
@@ -13843,7 +13884,7 @@ impl Front {
             d.item_of.push(d.items.len() as u32);
         }
         let n = (pm + 1) as u64 * stride as u64;
-        d.plan.args = DrawArgs::Indirect { args: pa, max: pm + 1, stride, count: None, index: pi };
+        d.plan.args = DrawArgs::Indirect { args: pa, max: pm + 1, stride, count: None, index: joined_index(pi, index) };
         if scattered {
             // (Its first records' span as it was, then each record.)
             d.plan.reads.push((args, stride as u64));
@@ -13899,7 +13940,7 @@ impl Front {
     /// Why a draw does not join the stretch's last op with user words of its own (`join_items`,
     /// `FStats::items_why`): 0 it joins.
     #[allow(clippy::too_many_arguments)]
-    fn items_refusal(&mut self, stages: &[Stage], v: &Stage, ps: Option<usize>, plan: &super::draws::Plan, args: u64, stride: u32, index: Option<(u64, ash::vk::IndexType)>) -> usize {
+    fn items_refusal(&mut self, stages: &[Stage], v: &Stage, ps: Option<usize>, plan: &super::draws::Plan, args: u64, stride: u32, index: Option<(u64, ash::vk::IndexType, u64)>) -> usize {
         use ::native::exec::DrawArgs;
         use rdna::translate::BATCH_VARYING;
         if self.exact || guard_read() || gpu_loads_check() > 0 || self.ops.len() <= self.stretch_start || !self.rule.tainted.is_empty() || !self.rule.tainted_bases.is_empty() {
@@ -13914,11 +13955,11 @@ impl Front {
         let Some(Op::Draw(d)) = self.ops.last() else { return 1 };
         let DrawArgs::Indirect { args: pa, max: pm, stride: pst, count: None, index: pi } = d.plan.args else { return 2 };
         let gather = items_gather_on();
-        if pi != index {
+        if pi.map(|x| (x.0, x.1)) != index.map(|x| (x.0, x.1)) {
             // (Another index buffer: joined with its first index rebased where its type is the
             // op's and its distance a whole number of indices below 2^30, `item_gather`.)
             let near = match (pi, index) {
-                (Some((b0, t0)), Some((b1, t1))) if t0 == t1 => {
+                (Some((b0, t0, _)), Some((b1, t1, _))) if t0 == t1 => {
                     let (sz, dist) = (index_size(t1), b1.abs_diff(b0));
                     dist % sz == 0 && dist / sz < 1 << 30
                 }
@@ -14224,6 +14265,16 @@ impl Front {
                 let wide = opc == op::WAIT_REG_MEM64;
                 let (reference, mask) = if wide { (a64(w(3), w(4)), a64(w(5), w(6))) } else { (w(3) as u64, w(4) as u64) };
                 let addr = ::native::pm4::wait_addr(w(1), w(2), wide);
+                // (A wait on an address outside guest memory: nothing the title or the executor
+                // writes can meet it. Its packet's words named, so the next one shows whether the
+                // title gave that address or the walk read the packet wrong: the RTX 5080's crash
+                // of 2026-12-14 began at a wait on 0x2c0ddb78, its other labels at 0x10xxxxxxxx.)
+                if guest_value(addr, false).is_none() {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Ordering::Relaxed) < 16 {
+                        crate::warn!("native exec: queue {:#x}'s wait at walk flip {} polls {addr:#x}, outside guest memory: its packet's words {:x?}", self.queue, self.flips, (0..7).map(|k| w(k)).collect::<Vec<_>>());
+                    }
+                }
                 if addr != a64(w(1), w(2)) {
                     static N: AtomicU64 = AtomicU64::new(0);
                     if N.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -15440,6 +15491,17 @@ fn no_pipe_known(prog: u64) -> bool {
 }
 
 /// The executor thread's state.
+/// A label's event (`Run::label_hist`): `w` a CP write of `queue` run by the executor, `g` the
+/// value guest memory held at a sync where it differed from the executor's.
+#[derive(Clone, Copy)]
+struct LabelEv {
+    kind: u8,
+    queue: u32,
+    value: u32,
+    flip: u64,
+    us: u64,
+}
+
 struct Run {
     /// Alone mode: each queue's submissions run to their end (`alone_wait_writes`).
     alone_ends: HashMap<u32, u64>,
@@ -15579,6 +15641,10 @@ struct Run {
     /// Taking a submission registers producers. Ordered CP writes publish
     /// values and delivery marks. A check refreshes values and clears freshness.
     labels: labels::Directory,
+    /// Dword addresses: their last events (`LabelEv`), so a wait that stays unmet names how its
+    /// label came to hold what it holds (`hold_why`; 2026-12-14: the RTX 5080's and run -152247's
+    /// waits passed by the last resort could not be told apart without it).
+    label_hist: HashMap<u64, VecDeque<LabelEv>>,
     /// With the submit timeline on: each label dword's last CP write run here, its queue and when
     /// (the timeline's waits name what they passed on).
     label_by: HashMap<u64, (u32, Instant)>,
@@ -16458,6 +16524,19 @@ impl Run {
     /// writes queued and not yet run (their queue, the ops before them there, what that queue
     /// waits on first), the queues that wrote it so far, the time since the last submission came
     /// in, the marks given and those the guest thread has passed, the ops queued.
+    /// Keeps a label's event (`label_hist`): its last 6, over at most 262,144 labels (then all
+    /// dropped and kept again from there: labels move with the title's rings).
+    fn note_label(history: &mut HashMap<u64, VecDeque<LabelEv>>, addr: u64, e: LabelEv) {
+        if history.len() >= 1 << 18 && !history.contains_key(&addr) {
+            history.clear();
+        }
+        let h = history.entry(addr).or_default();
+        if h.len() == 6 {
+            h.pop_front();
+        }
+        h.push_back(e);
+    }
+
     fn hold_why(&self, addr: u64) -> String {
         let mut parts: Vec<String> = Vec::new();
         if let Some(set) = self.pending_writes.get(&addr) {
@@ -16472,6 +16551,20 @@ impl Run {
             }
         }
         let writers = self.labels.wait(addr, false).writers().map_or_else(|| "none".to_string(), |v| format!("{v:x?}"));
+        let now = crate::gpu::hitch::now_us();
+        let hist = self.label_hist.get(&addr).map_or_else(
+            || "none kept".to_string(),
+            |h| {
+                h.iter()
+                    .map(|e| match e.kind {
+                        b'w' => format!("queue {:#x} wrote {:#x} at flip {} ({:.0} ms ago)", e.queue, e.value, e.flip, now.saturating_sub(e.us) as f64 / 1e3),
+                        _ => format!("guest memory held {:#x} at the sync of flip {} ({:.0} ms ago)", e.value, e.flip, now.saturating_sub(e.us) as f64 / 1e3),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+        );
+        let writers = format!("{writers}; its last events: {hist}");
         let since = crate::gpu::hitch::now_us().saturating_sub(LAST_TAKE_US.load(Ordering::Relaxed));
         let queued: usize = self.queues.values().map(|v| v.len()).sum();
         format!("its CP writes queued: [{}]; written so far by queues {writers}; the last submission taken {:.1} ms ago; marks given {}, done {}; {queued} ops queued, {} full stops", parts.join("; "), since as f64 / 1e3, self.mk, GUEST_M_DONE.load(Ordering::Acquire), self.stats.full_stops)
@@ -20303,6 +20396,7 @@ impl Run {
                 }
                 let flip = self.flips;
                 self.labels.write(addr, &data, alone().then_some(m), |a, v| {
+                    Self::note_label(&mut self.label_hist, a, LabelEv { kind: b'w', queue: q, value: v, flip, us: crate::gpu::hitch::now_us() });
                     if wb_turn_on() && super::shadow::reset_seen(a) {
                         flag_write_note(a, flip, q, v, m);
                     }
@@ -22206,7 +22300,10 @@ impl Run {
             }
         };
         let img_ms = ti.elapsed().as_secs_f64() * 1e3;
-        let labels = self.labels.refresh(|a| guest_value(a, false));
+        let flip = self.flips;
+        let labels = self.labels.refresh(|a| guest_value(a, false), |a, value| {
+            Self::note_label(&mut self.label_hist, a, LabelEv { kind: b'g', queue: 0, value, flip, us: crate::gpu::hitch::now_us() });
+        });
         self.guest_too.clear();
         let s = &self.stats;
         let mut cls: Vec<(String, u64)> = by_class.into_iter().collect();
@@ -22878,7 +22975,7 @@ impl Lister {
             vrec[..n].copy_from_slice(&u[..n]);
             // (Its own record and index buffer: gathered, `item_gather`.)
             let (at, index) = match gather.get(j) {
-                Some(&(g, k)) => (g, index.map(|(b, ty)| (b + k as u64 * index_size(ty), ty))),
+                Some(&(g, k)) => (g, index.map(|(b, ty, n)| (b + k as u64 * index_size(ty), ty, n.saturating_sub(k as u64 * index_size(ty))))),
                 None => (a + j as u64 * stride as u64, index),
             };
             // (Each draw's own loads: none, `join_items` joins only records without them.)
@@ -24138,7 +24235,11 @@ impl Lister {
                 let el = &c.bytes[..c.size as usize];
                 // (Not a dense element (one every element's bytes, its texels unlike): each texel a
                 // copy region of its own, millions on a large image, left out as before.)
-                let wide = fill_wide() && unit > 0 && el.len() % unit == 0 && (c.stride as usize) > el.len();
+                // (An element dense over the range too, its stride its size: every texel takes
+                // the byte its offset falls on. Left out until 2026-12-15 whatever its size, the
+                // 16-byte resets of R8 and R8G8 images among them, players' logs.)
+                let wide = fill_wide() && unit > 0 && el.len() % unit == 0 && (c.stride as usize) >= el.len();
+                let dense = wide && c.stride as usize == el.len();
                 let subs: Vec<usize> = if wide { (0..el.len()).step_by(unit).collect() } else if el.len() == unit { vec![0] } else { Vec::new() };
                 let mut lists: Vec<(Vec<u8>, Vec<(u32, u32, u32, u32)>)> = Vec::new();
                 let mut whole = !subs.is_empty();
@@ -24158,20 +24259,48 @@ impl Lister {
                     }
                 }
                 let n: usize = lists.iter().map(|x| x.1.len()).sum();
-                // (At most `FILL_WIDE_TEXELS` texels a fill, each a copy region: past it left out.)
-                if whole && n > 0 && (el.len() == unit || n <= FILL_WIDE_TEXELS) {
-                    let Some(img) = self.img.images.get(&k) else { continue };
-                    for (v, list) in &lists {
-                        self.ex.store_texels(&img.n, &list[..], v)?;
-                    }
-                    self.stats.fill_strided += 1;
-                    static NS: AtomicU64 = AtomicU64::new(0);
-                    if NS.fetch_add(1, Ordering::Relaxed) < 20 {
-                        crate::info!("native exec: a fill by {writer:016x} of {base:#x}+{len:#x} (an element of {} bytes {:02x?} every {} bytes) writes {n} texels of {:#x} {}x{}x{} {:?} at flip {}", c.size, el, c.stride, k.base, k.width, k.height, k.layers, k.format, self.flips);
-                    }
-                } else {
+                if !whole || n == 0 {
                     self.stats.fill_uneven += 1;
-                    fill_skip_log(&k, &c, "its texels are not all alike");
+                    let why = if subs.is_empty() { "its element is not whole texels".to_string() } else if !whole { format!("its texels' places not known: {}", self.img.strided_why(&k, c.stride, c.size as usize, unit)) } else { "no texel at its places".to_string() };
+                    fill_skip_log(&k, &c, &why);
+                    continue;
+                }
+                let Some(img) = self.img.images.get(&k) else { continue };
+                let img_n = &img.n;
+                // (An image the texel scatter cannot write (depth, no storage) takes copy regions,
+                // too slow past `FILL_COPY_MAX` texels: such a fill left out whole, decided before
+                // anything is written, so a dense fill is never half applied. The review of
+                // 2026-12-15.)
+                if !::native::exec::Exec::can_scatter(img_n, unit) && n > FILL_COPY_MAX {
+                    self.stats.fill_uneven += 1;
+                    fill_skip_log(&k, &c, &format!("{n} texels, too many for copies, and the image takes no texel scatter (depth or no storage)"));
+                    continue;
+                }
+                // (Dense: the image cleared to its commonest value at once, the others written.)
+                if dense && lists.len() > 1 {
+                    lists.sort_by_key(|x| std::cmp::Reverse(x.1.len()));
+                    let common = lists.remove(0).0;
+                    match texel_clear(k.format, &common) {
+                        Some(TexelClear::Color(v)) => self.ex.clear_image(img_n, None, Some(v), 0, ash::vk::REMAINING_ARRAY_LAYERS)?,
+                        Some(TexelClear::Depth(d)) => self.ex.clear_image(img_n, Some((d, 0)), None, 0, ash::vk::REMAINING_ARRAY_LAYERS)?,
+                        None => self.ex.fill_texels(img_n, &common)?,
+                    }
+                }
+                // (A long list by the texel scatter, one dispatch: a copy region a texel is too slow
+                // past ~256 K texels, and such fills were left out until 2026-12-15.)
+                let mut scattered = 0usize;
+                for (v, list) in &lists {
+                    if list.len() > FILL_COPY_TEXELS && self.ex.scatter_texels(img_n, &list[..], v)? {
+                        scattered += list.len();
+                        continue;
+                    }
+                    self.ex.store_texels(img_n, &list[..], v)?;
+                }
+                self.stats.fill_strided += 1;
+                // (The dense ones counted apart: the strided ones of the first flips fill the 20.)
+                static NS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+                if NS[dense as usize].fetch_add(1, Ordering::Relaxed) < 20 {
+                    crate::info!("native exec: a fill by {writer:016x} of {base:#x}+{len:#x} (an element of {} bytes {:02x?} every {} bytes{}) writes {n} texels of {:#x} {}x{}x{} {:?} at flip {} ({scattered} of them by the texel scatter)", c.size, el, c.stride, if dense { ", dense" } else { "" }, k.base, k.width, k.height, k.layers, k.format, self.flips);
                 }
                 continue;
             };
@@ -25911,6 +26040,15 @@ impl Lister {
         let needs_pipe = if key == original { cold } else { !self.pipes.contains_key(&key) };
         if general_on() && !apart && (forced || failed || needs_pipe) {
             let gclasses = general_of(d.prog, &classes);
+            // (No form to serve it while its variant is made: the program and its classes named,
+            // the first 24, so a wait the look-ahead could not hide says why. The studio logo's
+            // ~2 s at a new player's first start, 2026-12-15.)
+            if gclasses.iter().any(|&(r, c)| r != DYN_FORM && c != rdna::translate::NumClass::Float) {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 24 {
+                    crate::info!("native exec: program {:016x} (group {:?}) has no prepared form to serve it while its variant is made: classes {:?} (served {:?}), its dynamic form's images {:#x}, the executable's own {}", d.prog.hash, d.local, classes, gclasses, d.prog.dyn_images, d.prog.spec.dyn_sampled);
+                }
+            }
             if gclasses != classes {
                 let k = pipeline_key(compute_recipe(&d, &classes, batched));
                 let done = !forced && !failed && self.prebuild.as_ref().is_some_and(|p| p.ready(&k));
@@ -26729,7 +26867,7 @@ impl Lister {
             if let ::native::exec::DrawArgs::Indirect { args, max, stride, count, index } = p.args {
                 if LINES.fetch_add(1, Ordering::Relaxed) < 400 {
                     let tg: Vec<String> = p.colors.iter().flatten().map(|s| format!("{:#x}", s.key.base)).chain(p.depth.iter().map(|(s, _)| format!("z{:#x}", s.key.base))).collect();
-                    crate::info!("native exec: indirect draw at flip {}: records {args:#x} max {max} stride {stride} count {:?} index {:?}; targets [{}]; vs {:016x} ps {:016x}; writes {}; own loads {}+{}; cond {:?}", self.flips, count.map(|c| format!("{c:#x}")), index.map(|(i, t)| format!("{i:#x} {t:?}")), tg.join(" "), d.vs.0.hash, prec.as_ref().map_or(0, |x| x.1), d.wb.len(), own_counts.0, own_counts.1, d.cond);
+                    crate::info!("native exec: indirect draw at flip {}: records {args:#x} max {max} stride {stride} count {:?} index {:?}; targets [{}]; vs {:016x} ps {:016x}; writes {}; own loads {}+{}; cond {:?}", self.flips, count.map(|c| format!("{c:#x}")), index.map(|(i, t, n)| format!("{i:#x} {t:?} ({n} bytes)")), tg.join(" "), d.vs.0.hash, prec.as_ref().map_or(0, |x| x.1), d.wb.len(), own_counts.0, own_counts.1, d.cond);
                 }
             }
         }
@@ -27054,6 +27192,7 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
             let store_dir = super::native_cache().join("native-store");
             let stored = ::native::store::device_for_store() && g.open_store(store_dir.clone(), ::native::store::budget());
             crate::info!("native exec: graphics pipelines by stage (NATIVE-DESIGN.md 9 step 4): {} (the device: {}); the address book (a lost device's faulting addresses named): {}; pageable device memory (a full card's driver pages the lowest priority out instead of refusing): {}", if g.gfx_libs.is_some() && ::native::exec::gpl_in_play() { "on" } else if g.gfx_libs.is_some() { "off (DS_NATIVE_GPL=0)" } else { "off" }, g.gpl_said, if g.book_on() { "on" } else if ::native::addrbook::on() { "off (the driver reports no bindings)" } else { "off (DS_NATIVE_ADDRESS_BOOK=0)" }, if g.pageable { "on, the mirror's blocks at the top priority" } else if std::env::var("DS_NATIVE_PAGEABLE").ok().as_deref() == Some("0") { "off (DS_NATIVE_PAGEABLE=0)" } else { "off (the device does not offer it)" });
+            crate::info!("native exec: robust buffer access (a read past a bound buffer gives 0, a write there is dropped): {}", ["off", "robustBufferAccess only", "on (robustness2)"][g.robust.min(2) as usize]);
             if let Some(l) = ::native::gpu::CRASH_SAID.get() {
                 crate::info!("native exec: the driver compiler's crashes: {l}");
             }
@@ -27176,11 +27315,19 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: AheadFilter::default(), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, last_req: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, last_wait: HashMap::new(), pending_writes: Default::default(), pending_fx: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), variant_failed: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
+    let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: AheadFilter::default(), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, last_req: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), label_hist: HashMap::new(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, last_wait: HashMap::new(), pending_writes: Default::default(), pending_fx: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), variant_failed: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {
         r.k.sync().start_prep(boot);
+    }
+    // (The heaps' indices with views of zeros before any of the title's, `Reg::fill_heap`.)
+    {
+        let mut g = r.k.sync();
+        let lx = &mut *g;
+        if let Err(e) = lx.img.fill_heap(&mut lx.ex) {
+            crate::warn!("native exec: the heaps' views of zeros not put: {e}");
+        }
     }
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
@@ -27718,7 +27865,7 @@ mod tests {
         assert!(!wait_matches(&w, w.delivered(9), false, None, ok, || Some(0)));
         assert!(wait_matches(&w, w.delivered(9), true, None, ok, || panic!()));
         assert!(wait_matches(&w, w.delivered(9), false, Some(signal), ok, || panic!()));
-        dir.refresh(|_| None);
+        dir.refresh(|_| None, |_, _| {});
         let w = dir.wait(a, true);
         assert!(!wait_matches(&w, w.delivered(9), true, None, ok, || Some(0)));
         assert!(wait_matches(&w, w.delivered(9), false, None, ok, || Some(signal)));
@@ -27917,5 +28064,17 @@ mod tests {
         assert_eq!(p.gaps(40, 41), vec![(40, 41)]);
         assert_eq!(p.count(), 20);
         assert_eq!(p.intervals(), vec![(10, 20), (30, 40)]);
+    }
+
+    /// Joined draws bind the larger index buffer, or to the mirror's end where one's size is
+    /// not known.
+    #[test]
+    fn joined_index_sizes() {
+        let t = ash::vk::IndexType::UINT16;
+        let ix = |n| Some((0x1000u64, t, n));
+        assert_eq!(super::joined_index(ix(12), ix(96)), ix(96));
+        assert_eq!(super::joined_index(ix(96), ix(12)), ix(96));
+        assert_eq!(super::joined_index(ix(96), ix(0)), ix(0));
+        assert_eq!(super::joined_index(None, None), None);
     }
 }

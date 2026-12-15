@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 
 /// A compute program of the library, as its shader object gives it.
 struct LibCs {
+    /// The executable's own (`make_prog`'s `exe`).
+    exe: bool,
     words: Vec<u32>,
     user_sgprs: u16,
     local: [u32; 3],
@@ -104,8 +106,10 @@ fn library(bundles: &[::native::shaderlib::Bundle]) -> Vec<LibCs> {
             }
             let start = o.program_offset().unwrap_or(0) as usize / 4;
             let Some(words) = p.code.get(start..).filter(|w| !w.is_empty()) else { continue };
-            let item = LibCs { words: words.to_vec(), user_sgprs: o.user_sgprs(), local: o.threads(), rsrc2: o.rsrc2().unwrap_or(0), wave64: o.dispatch_modifier().unwrap_or(0) & (1 << 15) == 0 };
-            if seen.insert((::native::shaderlib::hash_words(words), item.user_sgprs, item.local, item.rsrc2, item.wave64)) {
+            let item = LibCs { exe: b.origin == ::native::shaderlib::Origin::Executable, words: words.to_vec(), user_sgprs: o.user_sgprs(), local: o.threads(), rsrc2: o.rsrc2().unwrap_or(0), wave64: o.dispatch_modifier().unwrap_or(0) & (1 << 15) == 0 };
+            // (The executable's apart from the library's: its programs' forms are its own,
+            // `Spec::dyn_sampled`, as play gives them by `shadow::exe_hashes`.)
+            if seen.insert((::native::shaderlib::hash_words(words), item.user_sgprs, item.local, item.rsrc2, item.wave64, item.exe)) {
                 progs.push(item);
             }
         }
@@ -114,7 +118,7 @@ fn library(bundles: &[::native::shaderlib::Bundle]) -> Vec<LibCs> {
 }
 
 /// The preparation's run: its exit status (0 done, 2 no game folder, 3 no device or store).
-/// `DS_NATIVE_PREPARE=compute` or `=graphics`: that part alone.
+/// `DS_NATIVE_PREPARE=compute`, `=graphics` or `=kept` (the variants play kept): that part alone.
 pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     let t0 = Instant::now();
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -130,9 +134,11 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
         };
         return check_only(&root);
     }
+    let do_kept = parts.is_empty() || parts == "kept";
     let (do_cs, do_gfx) = match parts.as_str() {
         "compute" => (true, false),
         "graphics" => (false, true),
+        "kept" => (false, false),
         _ => (true, true),
     };
     // (The modules marked as play's: the store keys them with their marks.)
@@ -186,9 +192,10 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     if let Some(l) = ::native::exec::trcache::open(cache.join("native-translations")) {
         crate::info!("native prepare: translations {l}");
     }
-    // (The check's variants: a checkout's the ones the line's runs kept, wherever this run's
-    // caches are; a player's where their game keeps them, beside the store.)
-    super::prep::open(if crate::paths().root.is_some() { crate::paths().cache.clone() } else { super::native_cache() });
+    // (The variants kept by play, beside the store, where the game keeps and reads them: the
+    // preparation builds them (`prepare_kept`), so a checkout's own list (the line's runs')
+    // would make every cache it prepares a played one, a new player's check among them, 2026-12-15.)
+    super::prep::open(super::native_cache());
     let seed = (!store.read_only()).then(|| prep::seed_dir(&cache)).flatten();
     let f = ::native::exec::factory_of(&g);
     let part = g.partitioned;
@@ -203,9 +210,12 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     }
     // (The parts weighted by their times in the cold preparation of 2026-12-10 night, compute
     // 1,200 s and graphics 355 s, NATIVE-FINDINGS.md: in thousandths of the whole.)
-    let (w_cs, w_gfx) = match (do_cs, do_gfx) {
-        (true, true) => (770, 230),
-        _ => (1000, 1000),
+    // (The kept variants' part: ~9,000 variants of a player's play at ~0.9 s each compiled,
+    // about a tenth of a cold preparation.)
+    let (w_cs, w_gfx, w_kept) = match (do_cs, do_gfx, do_kept) {
+        (true, true, true) => (700, 200, 100),
+        (true, true, false) => (770, 230, 0),
+        _ => (1000, 1000, 1000),
     };
     if do_cs {
         PROGRESS.cur_w.store(w_cs, Ordering::Relaxed);
@@ -218,6 +228,13 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     if do_gfx && !stopped() {
         PROGRESS.cur_w.store(w_gfx, Ordering::Relaxed);
         prepare_gfx(&f, &store, base, part, threads, &bundles, seed.as_deref());
+        if !stopped() {
+            PROGRESS.part_done();
+        }
+    }
+    if do_kept && !stopped() {
+        PROGRESS.cur_w.store(w_kept, Ordering::Relaxed);
+        prepare_kept(&f, &store, part, threads);
         if !stopped() {
             PROGRESS.part_done();
         }
@@ -613,6 +630,9 @@ fn peak_ws_mib() -> u64 {
 }
 
 /// The compute part: each program's general form into the store; the forms made, for the check.
+/// The executable's own compute programs made by the preparation, and those with a dynamic form.
+static EXE_DYN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
 fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Store, base: ::native::store::Key, part: bool, threads: usize, mut progs: Vec<LibCs>, seed: Option<&std::path::Path>) -> Vec<Form> {
     // (The longest first: the workers end together.)
     progs.sort_by_key(|p| std::cmp::Reverse(p.words.len()));
@@ -627,11 +647,17 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
         let (st, co, re, _) = store.counts();
         format!("{begun} of {} compute programs begun in {secs:.0} s: {} noted done before, {} built ({st} pipelines from the store, {co} compiled, {re} refused), {} failed", progs.len(), skipped.load(Ordering::Relaxed), built.load(Ordering::Relaxed), failed.load(Ordering::Relaxed))
     };
+    // (The executable's own programs' shapes, against those its dispatches use: `DS_NATIVE_PREPARE_EXE_LOG=1`.)
+    if std::env::var("DS_NATIVE_PREPARE_EXE_LOG").ok().as_deref() == Some("1") {
+        for p in progs.iter().filter(|p| p.exe) {
+            crate::info!("native prepare: the executable's compute program {:016x}: group {:?}, RSRC2 {:#x}, wave64 {}", ::native::shaderlib::hash_words(&p.words), p.local, p.rsrc2, p.wave64);
+        }
+    }
     on_workers(progs.len(), threads, &|i| progs[i].words.len(), &line, &|i| {
         let p = &progs[i];
         let note_seed = |id| {
             if let Some(dir) = seed.filter(|_| valid_local(p.local)) {
-                if prep::seed_program(dir, id, 0, p.user_sgprs, &p.words) {
+                if prep::seed_program(dir, id, 0, p.exe, p.user_sgprs, &p.words) {
                     let form = Seed::Compute { prog: id, wave64: p.wave64, local: p.local, rsrc2: p.rsrc2 };
                     index.lock().unwrap_or_else(|e| e.into_inner()).push((form, p.words.len() * 4));
                 }
@@ -653,12 +679,16 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
             return;
         }
         let t = Instant::now();
-        let made = make_prog(0, p.user_sgprs, &p.words).and_then(|(prog, _)| {
+        let made = make_prog(0, p.user_sgprs, &p.words, Some(p.exe)).and_then(|(prog, _)| {
             note_seed(prog.id);
             let spec = super::exec::cs_spec(&prog, p.wave64, p.local, p.rsrc2, &[], false, part);
             let b = ::native::exec::build_compute(f, prog.hash, &prog.insts, &prog.plan, &spec)?;
             b.destroy(f.device());
             // (And its dynamic form where it has images it never samples, `exec::general_of`.)
+            if p.exe {
+                EXE_DYN[0].fetch_add(1, Ordering::Relaxed);
+                EXE_DYN[1].fetch_add((prog.dyn_images != 0) as u64, Ordering::Relaxed);
+            }
             if prog.dyn_images != 0 {
                 let spec = super::exec::cs_spec(&prog, p.wave64, p.local, p.rsrc2, &DYN, false, part);
                 let b = ::native::exec::build_compute(f, prog.hash, &prog.insts, &prog.plan, &spec)?;
@@ -693,6 +723,7 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
     }
     store.flush();
     let (st, co, re, _) = store.counts();
+    crate::info!("native prepare: the executable's own compute programs made: {}, {} of them with a dynamic form", EXE_DYN[0].load(Ordering::Relaxed), EXE_DYN[1].load(Ordering::Relaxed));
     crate::info!("native prepare: {} compute programs done in {:.1} s on {threads} workers: {} noted done before, {} built ({} with their dynamic forms; {st} pipelines from the store, {co} compiled, {re} refused by the driver and compiled, all kinds so far), {} failed", progs.len(), t1.elapsed().as_secs_f64(), skipped.load(Ordering::Relaxed), built.load(Ordering::Relaxed), dynamic.load(Ordering::Relaxed), failed.load(Ordering::Relaxed));
     for e in fails.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         crate::warn!("native prepare: failed: {e}");
@@ -873,6 +904,49 @@ fn gfx_library(bundles: &[::native::shaderlib::Bundle], params: &HashMap<u8, u8>
 /// (`exec::vs_spec_of`, `ps_spec_of`: general classes, the vertex stage in waves of 64 with depth
 /// clamping, as every kept draw but a few); then the check against the kept graphics variants
 /// (`check_gfx`).
+/// The pipeline variants play made and kept (`prep::variants`, built at every game's start on the
+/// prebuild workers beside play's own work): built here too, as that start builds them
+/// (`exec::build_prepared`), so their records are in the store before play, also after a driver
+/// update made every record of the old driver useless. (An RTX 5080 player prepared after a driver
+/// update and then met their 9,210 kept variants refused one by one in play: freezes up to 3.3 s,
+/// the prebuild workers busy the whole session, 2026-12-14.)
+fn prepare_kept(f: &::native::exec::PipeFactory, store: &::native::store::Store, part: bool, threads: usize) {
+    let vars = super::prep::variants();
+    crate::info!("native prepare: {} pipeline variants kept by play", vars.len());
+    if vars.is_empty() {
+        return;
+    }
+    let (built, missing, failed) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let t1 = Instant::now();
+    let line = |begun: usize, secs: f64| {
+        let (st, co, re, _) = store.counts();
+        format!("{begun} of {} kept variants begun in {secs:.0} s: {} built ({st} pipelines from the store, {co} compiled, {re} refused, all parts so far), {} whose programs were not kept (made in play), {} failed", vars.len(), built.load(Ordering::Relaxed), missing.load(Ordering::Relaxed), failed.load(Ordering::Relaxed))
+    };
+    on_workers(vars.len(), threads, &|_| 1000, &line, &|i| {
+        use super::exec::PreOut;
+        let fail = |e: String| {
+            if failed.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::warn!("native prepare: a kept variant failed: {e}");
+            }
+        };
+        match super::exec::build_prepared(f, &vars[i], part) {
+            Some(PreOut::Cs(Ok(b))) => {
+                b.destroy(f.device());
+                built.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(PreOut::Gfx(Ok(b))) => {
+                b.destroy(f.device());
+                built.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {
+                missing.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(PreOut::Cs(Err(e))) | Some(PreOut::Gfx(Err(e))) => fail(e),
+        }
+    });
+    crate::info!("native prepare: {}", line(vars.len(), t1.elapsed().as_secs_f64()));
+}
+
 fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, base: ::native::store::Key, part: bool, threads: usize, bundles: &[::native::shaderlib::Bundle], seed: Option<&std::path::Path>) {
     use std::hash::Hash;
     let libs = f.gfx_libs();
@@ -928,7 +1002,7 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
         let mk = mk.get();
         let note_seed = |id: u64| {
             if let Some(dir) = seed {
-                if *s.saved_code.get_or_init(|| prep::seed_program(dir, id, s.kind, s.user_sgprs, &s.words)) {
+                if *s.saved_code.get_or_init(|| prep::seed_program(dir, id, s.kind, s.exe, s.user_sgprs, &s.words)) {
                     let form = if s.kind == 2 {
                         let ((base_instance, rect), clamp) = vs_job(k);
                         Seed::Vertex { prog: id, base_instance, rect, clamp }
@@ -962,7 +1036,7 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
             return;
         }
         let t = Instant::now();
-        let made = make_prog(s.kind, s.user_sgprs, &s.words).and_then(|(prog, _)| {
+        let made = make_prog(s.kind, s.user_sgprs, &s.words, Some(s.exe)).and_then(|(prog, _)| {
             note_seed(prog.id);
             // (The general form's, and the dynamic form's where it has images it never samples,
             // `exec::general_of`.)

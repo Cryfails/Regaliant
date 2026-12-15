@@ -83,12 +83,14 @@ pub fn on() -> bool {
 }
 
 /// A program met by the walk, kept unless it already is (`shadow::program`): its code as read.
-pub(super) fn note_program(id: u64, kind: u8, user_sgprs: u16, words: &[u32]) {
+/// (`exe`: kept as bit 8 of the kind's word, for the record: a kept program read back is told
+/// the executable's by its hash, `shadow::exe_hashes`, as play tells it.)
+pub(super) fn note_program(id: u64, kind: u8, exe: bool, user_sgprs: u16, words: &[u32]) {
     let Some(s) = STORE.get() else { return };
     if !s.progs.lock().insert(id) {
         return;
     }
-    let Some(b) = program_blob(kind, user_sgprs, words) else {
+    let Some(b) = program_blob(kind, exe, user_sgprs, words) else {
         s.progs.lock().remove(&id);
         return;
     };
@@ -113,12 +115,12 @@ pub(super) fn note_program(id: u64, kind: u8, user_sgprs: u16, words: &[u32]) {
     }
 }
 
-fn program_blob(kind: u8, user_sgprs: u16, words: &[u32]) -> Option<Vec<u8>> {
+fn program_blob(kind: u8, exe: bool, user_sgprs: u16, words: &[u32]) -> Option<Vec<u8>> {
     if kind > 2 || words.is_empty() || words.len() > MAX_PROGRAM / 4 - 4 {
         return None;
     }
     let mut bytes = Vec::with_capacity((words.len() + 4) * 4);
-    for word in [MAGIC, kind as u32, user_sgprs as u32, words.len() as u32].iter().chain(words) {
+    for word in [MAGIC, kind as u32 | (exe as u32) << 8, user_sgprs as u32, words.len() as u32].iter().chain(words) {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
     Some(bytes)
@@ -147,12 +149,12 @@ pub(super) fn seed_dir(root: &Path) -> Option<PathBuf> {
     Some(dir)
 }
 
-pub(super) fn seed_program(dir: &Path, id: u64, kind: u8, user_sgprs: u16, words: &[u32]) -> bool {
+pub(super) fn seed_program(dir: &Path, id: u64, kind: u8, exe: bool, user_sgprs: u16, words: &[u32]) -> bool {
     let path = dir.join("programs").join(format!("{id:016x}.prog"));
     if read_code(&path, Some(kind)).is_some_and(|(_, sgprs, old)| sgprs == user_sgprs && old == words) {
         return true;
     }
-    let Some(bytes) = program_blob(kind, user_sgprs, words) else { return false };
+    let Some(bytes) = program_blob(kind, exe, user_sgprs, words) else { return false };
     if atomic_write(&path, &bytes).is_err() {
         return false;
     }
@@ -170,7 +172,8 @@ fn read_code(path: &Path, expected_stage: Option<u8>) -> Option<(u8, u16, Vec<u3
     if words.next()? != MAGIC {
         return None;
     }
-    let kind = u8::try_from(words.next()?).ok()?;
+    // Bit 8 records executable origin. As in play, make_prog recovers it by hash.
+    let kind = u8::try_from(words.next()? & !(1 << 8)).ok()?;
     let user_sgprs = u16::try_from(words.next()?).ok()?;
     if kind > 2 || expected_stage.is_some_and(|stage| stage != kind) || words.next()? as usize != words.len() {
         return None;
@@ -183,7 +186,7 @@ fn read_code(path: &Path, expected_stage: Option<u8>) -> Option<(u8, u16, Vec<u3
 pub(super) fn read_program(id: u64, expected_stage: Option<u8>) -> Option<Prog> {
     let s = STORE.get()?;
     let (kind, user_sgprs, words) = read_code(&s.dir.join("programs").join(format!("{id:016x}.prog")), expected_stage)?;
-    let (p, _) = make_prog(kind, user_sgprs, &words).ok()?;
+    let (p, _) = make_prog(kind, user_sgprs, &words, None).ok()?;
     (p.id == id).then_some(p)
 }
 

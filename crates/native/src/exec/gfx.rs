@@ -82,11 +82,13 @@ pub struct Targets {
 #[derive(Clone, Copy, Debug)]
 pub enum DrawArgs {
     Direct { count: u32, instances: u32, first_vertex: u32, first_instance: u32 },
-    /// Indices at this guest address (in the mirror).
-    Indexed { count: u32, instances: u32, index: u64, ty: vk::IndexType, base_vertex: i32, first_instance: u32 },
+    /// Indices at this guest address (in the mirror), the title's index buffer `index_bytes` long
+    /// (INDEX_BUFFER_SIZE: past it its GPU reads index 0).
+    Indexed { count: u32, instances: u32, index: u64, ty: vk::IndexType, base_vertex: i32, first_instance: u32, index_bytes: u64 },
     /// Up to `max` records of `stride` bytes at `args` (the count at
-    /// `count` when given), indexed from `index` when given; all in the mirror.
-    Indirect { args: u64, max: u32, stride: u32, count: Option<u64>, index: Option<(u64, vk::IndexType)> },
+    /// `count` when given), indexed from `index` when given (its address, type and the index
+    /// buffer's bytes); all in the mirror.
+    Indirect { args: u64, max: u32, stride: u32, count: Option<u64>, index: Option<(u64, vk::IndexType, u64)> },
 }
 
 fn blend_factor(f: u32) -> vk::BlendFactor {
@@ -137,8 +139,8 @@ fn batch_on() -> bool {
 #[derive(Clone, Copy)]
 enum Call {
     Direct { count: u32, instances: u32, first_vertex: u32, first_instance: u32 },
-    Indexed { count: u32, instances: u32, index: u64, ty: vk::IndexType, base_vertex: i32, first_instance: u32 },
-    Indirect { buf: vk::Buffer, off: u64, max: u32, stride: u32, count: Option<u64>, index: Option<(u64, vk::IndexType)> },
+    Indexed { count: u32, instances: u32, index: u64, ty: vk::IndexType, base_vertex: i32, first_instance: u32, index_bytes: u64 },
+    Indirect { buf: vk::Buffer, off: u64, max: u32, stride: u32, count: Option<u64>, index: Option<(u64, vk::IndexType, u64)> },
 }
 
 /// A draw kept in a batch until it is recorded (`Exec::record_draw`).
@@ -689,6 +691,20 @@ pub struct BuiltGfx {
     heavy: usize,
 }
 
+impl BuiltGfx {
+    /// Its pipeline (and layouts of its own) destroyed (the preparation's: made for the store, not
+    /// kept), as `Exec::free_built_gfx`.
+    pub fn destroy(self, d: &ash::Device) {
+        unsafe {
+            d.destroy_pipeline(self.pipeline, None);
+            if !self.shared {
+                d.destroy_pipeline_layout(self.layout, None);
+                d.destroy_descriptor_set_layout(self.set_layout, None);
+            }
+        }
+    }
+}
+
 /// The graphics pipeline of a vertex and pixel stage with `d` baked, on any thread
 /// (`super::PipeFactory`; the runtime builds a draw's ahead of it on worker threads as it builds
 /// the dispatches', NATIVE-DESIGN.md 8.1): its modules translated (`super::trcache`), its layouts
@@ -1101,7 +1117,7 @@ impl Exec {
             }
         }
         if let DrawArgs::Indirect { args: a, max, stride, count, index } = args {
-            if index.is_some_and(|(i, _)| !self.mirror.contains(i, 4)) {
+            if index.is_some_and(|(i, _, _)| !self.mirror.contains(i, 4)) {
                 return Err(format!("indices at {:#x} outside the mirror", index.map_or(0, |x| x.0)));
             }
             if gather.is_empty() {
@@ -1142,13 +1158,13 @@ impl Exec {
         // open batch and waits for all the work.)
         let (call, guard) = match args {
             DrawArgs::Direct { count, instances, first_vertex, first_instance } => (Call::Direct { count, instances, first_vertex, first_instance }, None),
-            DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance } => (Call::Indexed { count, instances, index: index - self.mirror.base, ty, base_vertex, first_instance }, None),
+            DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance, index_bytes } => (Call::Indexed { count, instances, index: index - self.mirror.base, index_bytes: index_bytes.min(self.mirror.size.saturating_sub(index - self.mirror.base)), ty, base_vertex, first_instance }, None),
             DrawArgs::Indirect { max, count: None, index, .. } if !gather.is_empty() => {
                 // (Gathered: the copies end to end, a record's dwords apart.)
                 let m = self.mirror.base;
                 let words = if index.is_some() { 5 } else { 4 };
                 let (b, o, j) = self.guard_gather(gather, words, 1 << 28, super::GUARD_DRAW)?;
-                (Call::Indirect { buf: b, off: o, max, stride: 4 * words, count: None, index: index.map(|(i, ty)| (i - m, ty)) }, Some(j))
+                (Call::Indirect { buf: b, off: o, max, stride: 4 * words, count: None, index: index.map(|(i, ty, n)| (i - m, ty, n.min(self.mirror.size.saturating_sub(i - m)))) }, Some(j))
             }
             DrawArgs::Indirect { args: a, max, stride, count, index } => {
                 let m = self.mirror.base;
@@ -1161,7 +1177,7 @@ impl Exec {
                 } else {
                     (self.mirror.buffer, a - m, None)
                 };
-                (Call::Indirect { buf: rb, off: ro, max, stride, count: count.map(|c| c - m), index: index.map(|(i, ty)| (i - m, ty)) }, job)
+                (Call::Indirect { buf: rb, off: ro, max, stride, count: count.map(|c| c - m), index: index.map(|(i, ty, n)| (i - m, ty, n.min(self.mirror.size.saturating_sub(i - m)))) }, job)
             }
         };
         // (Its records' loads copied from the mirror before the batch's rendering instance, `copies`.)
@@ -1283,13 +1299,13 @@ impl Exec {
         }
         let call = match args {
             DrawArgs::Direct { count, instances, first_vertex, first_instance } => Call::Direct { count, instances, first_vertex, first_instance },
-            DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance } => Call::Indexed { count, instances, index: index - self.mirror.base, ty, base_vertex, first_instance },
+            DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance, index_bytes } => Call::Indexed { count, instances, index: index - self.mirror.base, index_bytes: index_bytes.min(self.mirror.size.saturating_sub(index - self.mirror.base)), ty, base_vertex, first_instance },
             DrawArgs::Indirect { args: a, max, stride, count, index } => {
                 let m = self.mirror.base;
                 let (rb, ro) = guarded.unwrap_or((self.mirror.buffer, a - m));
                 // (Gathered: the copies end to end, a record's dwords apart.)
                 let stride = if gather.is_empty() { stride } else if index.is_some() { 20 } else { 16 };
-                Call::Indirect { buf: rb, off: ro, max, stride, count: count.map(|c| c - m), index: index.map(|(i, ty)| (i - m, ty)) }
+                Call::Indirect { buf: rb, off: ro, max, stride, count: count.map(|c| c - m), index: index.map(|(i, ty, n)| (i - m, ty, n.min(self.mirror.size.saturating_sub(i - m)))) }
             }
         };
         let probe = self.stencil_probe && stencil.is_some();
@@ -1368,7 +1384,19 @@ impl Batch {
 /// What recording a batch needs of the executor besides the batch (`record_batch_with`): the
 /// device, the buffers its copies and calls read, the descriptor heap, the checkpoints. Made once
 /// (`Exec::rec_ctx`); the recording worker holds one too (`RecWorker`).
+/// Binds the title's index buffer at mirror offset `at`, `bytes` long where the device reads 0
+/// past a sized bind (maintenance5 with robustness2, `RecCtx::m5`), as the title's GPU does past
+/// INDEX_BUFFER_SIZE; else to the mirror's end.
+unsafe fn bind_index(ctx: &RecCtx, cb: vk::CommandBuffer, m: vk::Buffer, at: u64, ty: vk::IndexType, bytes: u64) {
+    match &ctx.m5 {
+        // (0: no size known, to the mirror's end.)
+        Some(m5) if bytes > 0 => unsafe { m5.cmd_bind_index_buffer2(cb, m, at, bytes, ty) },
+        _ => unsafe { ctx.device.cmd_bind_index_buffer(cb, m, at, ty) },
+    }
+}
+
 pub(crate) struct RecCtx {
+    pub(crate) m5: Option<ash::khr::maintenance5::Device>,
     pub(crate) device: ash::Device,
     pub(crate) mirror: vk::Buffer,
     pub(crate) ring: vk::Buffer,
@@ -1511,13 +1539,13 @@ pub(crate) fn record_draw_with(ctx: &RecCtx, cb: vk::CommandBuffer, dr: &BatchDr
         match dr.call {
             _ if dr.clear_only => {}
             Call::Direct { count, instances, first_vertex, first_instance } => d.cmd_draw(cb, count, instances.max(1), first_vertex, first_instance),
-            Call::Indexed { count, instances, index, ty, base_vertex, first_instance } => {
-                d.cmd_bind_index_buffer(cb, m, index, ty);
+            Call::Indexed { count, instances, index, ty, base_vertex, first_instance, index_bytes } => {
+                bind_index(ctx, cb, m, index, ty, index_bytes);
                 d.cmd_draw_indexed(cb, count, instances.max(1), 0, base_vertex, first_instance);
             }
             Call::Indirect { buf, off, max, stride, count, index } => {
-                if let Some((i, ty)) = index {
-                    d.cmd_bind_index_buffer(cb, m, i, ty);
+                if let Some((i, ty, n)) = index {
+                    bind_index(ctx, cb, m, i, ty, n);
                     match count {
                         Some(c) => d.cmd_draw_indexed_indirect_count(cb, buf, off, m, c, max, stride),
                         None => d.cmd_draw_indexed_indirect(cb, buf, off, max, stride),

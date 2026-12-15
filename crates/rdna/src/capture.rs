@@ -192,6 +192,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         cs_rsrc2: u.rsrc2,
         resources,
         binding_base: 0,
+        dyn_sampled: false,
     };
     crate::translate::translate(&insts, &plan, &spec)
 }

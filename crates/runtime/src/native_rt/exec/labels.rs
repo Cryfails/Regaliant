@@ -100,12 +100,16 @@ impl Directory {
     /// At a check, read exactly the writer keys, including pending-only
     /// producers. An unreadable word keeps its old value. All freshness
     /// expires, but producer membership and delivery marks survive.
-    pub(super) fn refresh(&mut self, mut read: impl FnMut(u64) -> Option<u64>) -> u64 {
+    pub(super) fn refresh(&mut self, mut read: impl FnMut(u64) -> Option<u64>, mut changed: impl FnMut(u64, u32)) -> u64 {
         let mut synced = 0;
         for (&page, leaf) in &mut self.pages {
             for (&off, label) in leaf {
                 if !label.writers.is_empty() {
-                    if let Some(v) = read((page << SHIFT) | u64::from(off)) {
+                    let addr = (page << SHIFT) | u64::from(off);
+                    if let Some(v) = read(addr) {
+                        if label.value != Some(v as u32) {
+                            changed(addr, v as u32);
+                        }
                         label.value = Some(v as u32);
                         synced += 1;
                     }
@@ -244,6 +248,7 @@ mod tests {
         d.write(a, &[1, 2], Some(23), |_, _| {});
         d.write(a + 12, &[4], None, |_, _| {});
         let mut seen = Vec::new();
+        let mut changed = Vec::new();
         let count = d.refresh(|x| {
             seen.push(x);
             match x - a {
@@ -252,7 +257,9 @@ mod tests {
                 8 => Some(3), // Taken but never executed.
                 _ => panic!("unexpected guest read"),
             }
-        });
+        }, |x, v| changed.push((x, v)));
+        changed.sort_unstable();
+        assert_eq!(changed, [(a, 0), (a + 8, 3)]);
         seen.sort_unstable();
         assert_eq!(seen, [a, a + 4, a + 8]);
         assert_eq!(count, 2);
@@ -267,7 +274,7 @@ mod tests {
         assert_eq!(d.wait(a, false).due(), Some(23));
         assert!(d.wait(a, false).fresh());
         assert!(!d.wait(a, true).fresh());
-        assert_eq!(d.refresh(|_| None), 0);
+        assert_eq!(d.refresh(|_| None, |_, _| panic!("unexpected change")), 0);
         assert_eq!(d.wait(a, false).value(), Some(5));
         assert!(!d.wait(a, false).fresh());
     }

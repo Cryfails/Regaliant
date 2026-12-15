@@ -531,6 +531,10 @@ pub struct Spec {
     /// their classes (NATIVE-DESIGN.md 9: it serves a program's integer images while their
     /// variant is made, as the general form serves the variants' other entries).
     pub dyn_classes: bool,
+    /// With `dyn_classes`: its sampled and gathered images typed by their views too
+    /// (`native::dynamic_images`' `sampled`): the executable's own programs, whose images include
+    /// sampled integer ones (the studio logo's, 2026-12-15).
+    pub dyn_sampled: bool,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -4436,6 +4440,29 @@ fn nest_trace() -> bool {
 /// joins would nest as deep as it is long).
 const MAX_NEST: u32 = 24;
 
+/// `RDNA_NEST_UPTO=<n>` (diagnosis): only the first n nodes with dominated blocks nest.
+fn nest_upto_take(has_kids: bool) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    static USED: AtomicU64 = AtomicU64::new(0);
+    match *N.get_or_init(|| std::env::var("RDNA_NEST_UPTO").ok().and_then(|v| v.trim().parse().ok())) {
+        Some(n) if has_kids => {
+            let i = USED.fetch_add(1, Ordering::Relaxed);
+            if std::env::var("RDNA_NEST_UPTO_SAY").is_ok() && i + 1 == n {
+                eprintln!("nest-upto: node {i} nested last");
+            }
+            i < n
+        }
+        _ => true,
+    }
+}
+
+/// `MAX_NEST`, or `RDNA_MAX_NEST=<n>` (diagnosis: AMD's compiler and the nesting depth).
+fn max_nest() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("RDNA_MAX_NEST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(MAX_NEST))
+}
+
 /// Blocks `lo..hi` of `starts` (`Spec::dom_nest`), each emitted inside the
 /// guarded region of its immediate dominator over the range's forward edges
 /// (back edges end a pass; exits leave it): a block can run in a pass only
@@ -4536,7 +4563,7 @@ fn emit_nested(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], 
     }
     let g = Graph { nodes, kids, succ, exits, pre, size, order };
     let top = g.kids[root].clone();
-    emit_tree(tr, code, starts, loops, &g, top, None, 0)
+    emit_tree(tr, code, starts, loops, &g, top, None, 0, inside.is_some())
 }
 
 /// Nodes `list` (siblings in address order) of `emit_nested`, each with
@@ -4546,7 +4573,7 @@ fn emit_nested(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], 
 /// (no exits, no loops, every edge of the parent and of the earlier
 /// siblings' subtrees into those or to it) runs without a guard: the next
 /// address is certainly its own there.
-fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g: &Graph, list: Vec<usize>, parent: Option<usize>, depth: u32) -> R<()> {
+fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g: &Graph, list: Vec<usize>, parent: Option<usize>, depth: u32, in_loop: bool) -> R<()> {
     // The parent's region so far: its members, their edges leaving it, and
     // whether one may exit.
     let mut members: crate::HashSet<usize> = crate::HashSet::default();
@@ -4586,11 +4613,22 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
         }
         let s = node.start;
         let end = starts.get(node.lo + 1).copied().unwrap_or(u32::MAX);
-        let nested = depth < MAX_NEST;
+        // (A guarded node does not nest its dominated nodes where one is a loop and loops nest
+        // there, the node inside a loop or that loop holding one: they follow its region. AMD's
+        // compiler of driver 26.10.2 (RDNA2) crashes on such a loop inside a guarded region,
+        // every runtime lighting pass's form, 2026-12-14. A lone loop, or one under a node that
+        // runs unguarded, compiles.)
+        let loop_kid = !certain
+            && g.kids[k].iter().any(|&c| {
+                let n = &g.nodes[c];
+                let span_end = starts.get(n.hi).copied().unwrap_or(u32::MAX);
+                n.header.is_some() && (in_loop || loops.iter().any(|&(h, _)| h > n.start && h < span_end))
+            });
+        let nested = depth < max_nest() && !loop_kid && nest_upto_take(!g.kids[k].is_empty());
         if certain {
             emit_block_body(tr, code, s, end)?;
             if nested && !g.kids[k].is_empty() {
-                emit_tree(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
+                emit_tree(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1, in_loop)?;
             } else {
                 for &c in g.kids[k].iter().rev() {
                     queue.push_front(c);
@@ -4607,7 +4645,7 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
         e(tr.b.begin_block(Some(body)))?;
         emit_block_body(tr, code, s, end)?;
         if nested && !g.kids[k].is_empty() {
-            emit_tree(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
+            emit_tree(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1, in_loop)?;
         }
         ok(tr.b.branch(merge))?;
         e(tr.b.begin_block(Some(merge)))?;
@@ -4819,7 +4857,24 @@ fn per_half(ins: &Inst) -> bool {
 /// from: `native-compile --inspect <hash> --lines`.)
 pub static DEBUG_LINES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// `RDNA_SKIP_FILE=<file>` (diagnosis: reducing a program a driver's compiler fails on): the
+/// instructions at the listed addresses (hex, one a line) are left out, branches and the program's
+/// end kept, so the control flow stays as it is.
+fn skipped(ins: &Inst) -> bool {
+    static SET: std::sync::OnceLock<Option<crate::HashSet<u32>>> = std::sync::OnceLock::new();
+    let Some(set) = SET.get_or_init(|| {
+        let t = std::fs::read_to_string(std::env::var_os("RDNA_SKIP_FILE")?).ok()?;
+        Some(t.lines().filter_map(|l| u32::from_str_radix(l.trim().trim_start_matches("0x"), 16).ok()).collect())
+    }) else {
+        return false;
+    };
+    set.contains(&ins.pc) && ins.branch_target().is_none() && !ins.is_endpgm()
+}
+
 fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
+    if skipped(ins) {
+        return Ok(());
+    }
     if tr.w2 && tr.halves == 2 && !tr.half_fixed && per_half(ins) {
         // (The hardware reads an instruction's operands before it writes its results: the low
         // half's SGPR writes, a compare's VCC word or a carry's, are held until the high half has
@@ -5101,6 +5156,7 @@ impl Spec {
             lean_loads,
             exec_counts,
             smem_groups,
+            dyn_sampled,
         } = self;
         let flags = [
             *wave64,
@@ -5142,6 +5198,7 @@ impl Spec {
             *lean_loads,
             *exec_counts,
             *smem_groups,
+            *dyn_sampled,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -5410,6 +5467,7 @@ impl Spec {
             lean_loads: f(36),
             exec_counts: f(37),
             smem_groups: f(38),
+            dyn_sampled: f(39),
         })
     }
 }
@@ -5491,6 +5549,7 @@ mod tests {
         s.lean_loads = b();
         s.exec_counts = b();
         s.smem_groups = b();
+        s.dyn_sampled = b();
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
@@ -5587,6 +5646,7 @@ mod tests {
             lean_loads: false,
             exec_counts: false,
             smem_groups: false,
+            dyn_sampled: false,
         }
     }
 

@@ -2063,7 +2063,7 @@ mod tests {
     fn program(stage: u8, word: u32) -> Program {
         let words = [word, 0xBF81_0000];
         Program::Saved(Arc::new(
-            crate::native_rt::shadow::make_prog(stage, 0, &words)
+            crate::native_rt::shadow::make_prog(stage, 0, &words, Some(false))
                 .unwrap()
                 .0,
         ))

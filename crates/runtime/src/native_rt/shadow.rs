@@ -431,6 +431,16 @@ impl Registry for IdRegistry {
     fn sampler_unbiased(&mut self, s: &[u32; 4]) -> Result<u32, String> {
         self.sampler_of(s, 2)
     }
+    // (A view of the all-zero T#, of the handle's kind and class: the executor makes it a view of
+    // zeros of that kind, `Reg::make_view`'s null T#.)
+    fn none(&mut self, view: View) -> u32 {
+        // (Multisampled views are none the executor makes: index 0, skipped, as before.)
+        if matches!(view.dim, rdna::translate::ImageDim::D2Msaa | rdna::translate::ImageDim::D2MsaaArray) {
+            return 0;
+        }
+        let z = [0u32; 8];
+        self.image_keyed(&z, &z, view).unwrap_or(0)
+    }
     fn address(&mut self, addr: u64, size: u64) -> Option<(u64, u64)> {
         reg_address(addr, size)
     }
@@ -1691,7 +1701,38 @@ fn plan_bytes(p: &rdna::analysis::Plan) -> u64 {
 /// A program made from its code (`words`, the shader object's code as read): decoded, analysed,
 /// its spec and layout; and the words its instructions cover. The walk's (`program`) and the
 /// preparation's from the code kept on disk (`super::prep`).
-pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Prog, usize), String> {
+/// The executable's own programs by the hash `make_prog` gives them, read once from its shaders
+/// (`shaderlib::executable_bundle`, as the preparation reads them): the title copies their code
+/// out of its image before using it, so an address does not tell them (the studio logo's program,
+/// 2026-12-15). Empty when the executable cannot be read (a SELF container, as the preparation).
+pub(super) fn exe_hashes() -> &'static std::collections::HashSet<u64> {
+    static S: OnceLock<std::collections::HashSet<u64>> = OnceLock::new();
+    S.get_or_init(|| {
+        let mut set = std::collections::HashSet::new();
+        let Some(dir) = super::CODE_DIR.get() else { return set };
+        let path = crate::game::join(dir, "eboot.bin");
+        let Ok(b) = crate::game::source().read(&path) else { return set };
+        if !b.starts_with(b"\x7fELF") {
+            return set;
+        }
+        let Ok(bundle) = ::native::shaderlib::executable_bundle(&path, &b) else { return set };
+        for p in &bundle.programs {
+            let Some(o) = ::native::shaderlib::Object::parse(&p.object) else { continue };
+            let start = o.program_offset().unwrap_or(0) as usize / 4;
+            let Some(words) = p.code.get(start..).filter(|w| !w.is_empty()) else { continue };
+            let Ok(insts) = rdna::decode_program(words) else { continue };
+            let end = insts.last().map(|l| (l.pc / 4 + l.len as u32) as usize).unwrap_or(0).min(words.len());
+            set.insert(::native::shaderlib::hash_words(&words[..end]));
+        }
+        crate::info!("native shadow: the executable's own shaders: {} programs known", set.len());
+        set
+    })
+}
+
+/// `exe`: the executable's own program (Some where the caller knows, the preparation by its
+/// bundle; None: `exe_hashes`): its dynamic form types its sampled images by their views too
+/// (`Spec::dyn_sampled`).
+pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32], exe: Option<bool>) -> Result<(Prog, usize), String> {
     use std::sync::atomic::Ordering::Relaxed;
     let t0 = Instant::now();
     let insts = rdna::decode_program(&words).map_err(|e| format!("decode: {}", e.0))?;
@@ -1753,11 +1794,13 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Pro
             }
         }
     }
+    let exe = exe.unwrap_or_else(|| exe_hashes().contains(&hash));
+    spec.dyn_sampled = exe;
     let layout = rdna::translate::native::layout(&insts, &plan, &spec).map_err(|e| format!("layout: {e}"))?;
     let (mrt, writes) = (super::draws::mrt_mask(&insts), plan.resources.iter().any(|r| r.written));
     let id = prog_id(hash, kind, user_sgprs);
     let fmt_rt = spec.resources.iter().take(64).enumerate().fold(0u64, |m, (i, r)| if matches!(r, rdna::translate::ResSpec::Buffer { format, .. } if *format == rdna::translate::FORMAT_RT) { m | 1 << i } else { m });
-    let dyn_images = rdna::translate::native::dynamic_images(&insts, &plan, &layout);
+    let dyn_images = rdna::translate::native::dynamic_images(&insts, &plan, &layout, exe);
     for (i, v) in [1, (t1 - t0).as_nanos() as u64, (t2 - t1).as_nanos() as u64, t2.elapsed().as_nanos() as u64, (insts.capacity() * std::mem::size_of::<rdna::Inst>()) as u64, 4 * words.len() as u64, plan_bytes(&plan)].into_iter().enumerate() {
         MAKE_STATS[i].fetch_add(v, Relaxed);
     }
@@ -1844,7 +1887,13 @@ fn read_and_make(kind: u8, addr: u64, user_sgprs: u16) -> Result<(Prog, usize), 
         return Err(format!("code of {size} bytes not readable"));
     }
     let words: Vec<u32> = unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) }.to_vec();
-    let (p, end) = make_prog(kind, user_sgprs, &words)?;
+    let (p, end) = make_prog(kind, user_sgprs, &words, None)?;
+    if p.spec.dyn_sampled {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::info!("native shadow: program {:016x} (kind {kind}) is the executable's own (code at {addr:#x}): its dynamic form's images {:#x}", p.hash, p.dyn_images);
+        }
+    }
     let hash = p.hash;
     // (`DS_NATIVE_EXEC_TRACE=<hash>`: a traced program's code saved beside the run's log,
     // prog-<hash>.bin (the game's code: local-data only), and its plan's resources logged:
@@ -2142,7 +2191,7 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
     // not those decoded ahead.)
     if let (Ok((p, _)), Some(size)) = (&made, crate::hle::libs::agc::shader_code_size(addr)) {
         if super::prep::on() && crate::gpu::cp::guest_readable(addr, size as u64) {
-            super::prep::note_program(p.id, kind, user_sgprs, unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) });
+            super::prep::note_program(p.id, kind, p.spec.dyn_sampled, user_sgprs, unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) });
         }
     }
     if let Ok((p, _)) = &made {
@@ -4019,7 +4068,19 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                         }
                         let (groups, initiator) = match c {
                             Command::Dispatch { groups, initiator } => (::native::exec::Groups::Direct(groups), initiator),
-                            Command::DispatchIndirect { addr, initiator } => (::native::exec::Groups::Indirect(addr), initiator),
+                            Command::DispatchIndirect { addr, initiator } => {
+                                // (Arguments outside guest memory: the queue's SET_BASE bases named,
+                                // so the next one shows whether the base was never set (the offset
+                                // alone) or the packet's address word lost its high half: W7's
+                                // 0x817b000 and 0x4008ecff20 beside the guest's 0x10xxxxxxxx.)
+                                if super::exec::guest_value(addr, false).is_none() {
+                                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                                        crate::warn!("native shadow: queue {queue:#x}'s indirect dispatch reads its arguments at {addr:#x}, outside guest memory: the queue's SET_BASE bases {:x?}, its packet (op {:#x}, compute {}) words {:x?}", ds.bases, p.op, p.compute, p.payload);
+                                    }
+                                }
+                                (::native::exec::Groups::Indirect(addr), initiator)
+                            }
                             _ => unreachable!(),
                         };
                         let local = dispatch_local(&regs);

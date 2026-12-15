@@ -2792,6 +2792,48 @@ impl Reg {
         Ok(v)
     }
 
+    /// Every index of the sampled and storage heaps holding a 2D view of zeros of its part's number
+    /// class, once at the run's start (2026-12-15): an index no view was put at had an unwritten
+    /// descriptor, which a program read where its handle named none (index 0, which the registry
+    /// leaves out: GPU-assisted validation, -083634, the wind simulation's update), and Vulkan
+    /// leaves such a read to the driver. The title's GPU reads zeros through an empty T#. Real views
+    /// are put over these as before.
+    pub fn fill_heap(&mut self, ex: &mut Exec) -> Result<(), String> {
+        let mut n = 0u64;
+        for storage in [false, true] {
+            for class in [NumClass::Float, NumClass::Uint, NumClass::Sint] {
+                let (start, len) = rdna::translate::native::class_part(storage, class);
+                // (The sampled float part's of a depth format: a program may compare-sample an
+                // index before the title's depth view is there, which R32_SFLOAT does not allow,
+                // -094647. Sampled without comparison it reads its zeros all the same.)
+                let v = if !storage && class == NumClass::Float { self.dummy_depth(ex, vk::ImageViewType::TYPE_2D)? } else { self.dummy(ex, vk::ImageViewType::TYPE_2D, storage, class)? };
+                ex.heap_fill(if storage { HEAP_STORAGE } else { HEAP_SAMPLED }, start, len, v);
+                n += len as u64;
+            }
+        }
+        crate::info!("native exec: the heaps' {n} image indices hold views of zeros until the title's views are put there");
+        Ok(())
+    }
+
+    /// A sampled view (`vt`: 2D or 2D array) of a 1x1 D32_SFLOAT image of depth 0 (`fill_heap`,
+    /// a depth handle's `dummy_view`), made once a type.
+    fn dummy_depth(&mut self, ex: &mut Exec, vt: vk::ImageViewType) -> Result<vk::ImageView, String> {
+        let key = (vt.as_raw(), false, 3u8);
+        if let Some((_, v)) = self.dummies.get(&key) {
+            return Ok(*v);
+        }
+        let format = vk::Format::D32_SFLOAT;
+        ex.images.own_next = true;
+        let n = ex.make_image(&ImageDesc { format, width: 1, height: 1, layers: 1, levels: 1, ty3d: false, cube: false });
+        ex.images.own_next = false;
+        let n = n?;
+        ex.clear_image(&n, Some((0.0, 0)), None, 0, 1)?;
+        let v = ex.image_view(&n, vt, format, vk::ComponentMapping::default(), 0, 1, 0, 1, false)?;
+        self.stats.dummies += 1;
+        self.dummies.insert(key, (n, v));
+        Ok(v)
+    }
+
     /// A dummy view of zeros at heap index `i` (`storage`: of the storage heap) of the type the
     /// handle's view has, for each of a mips view's `MIP_VIEWS` (`dummy`).
     fn dummy_view(&mut self, ex: &mut Exec, i: u32, storage: bool, view: View) -> Result<(), String> {
@@ -2802,7 +2844,9 @@ impl Reg {
             ImageDim::Cube | ImageDim::CubeArray | ImageDim::D2Array | ImageDim::D1Array => vk::ImageViewType::TYPE_2D_ARRAY,
             _ => vk::ImageViewType::TYPE_2D,
         };
-        let v = self.dummy(ex, vt, storage, view.class)?;
+        // (A depth handle's of a depth format, which a compare-sample takes: R32_SFLOAT is not
+        // one, -125810.)
+        let v = if view.depth && !storage && matches!(vt, vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_2D_ARRAY) { self.dummy_depth(ex, vt)? } else { self.dummy(ex, vt, storage, view.class)? };
         let binding = if storage { HEAP_STORAGE } else { HEAP_SAMPLED };
         for k in 0..if view.mips { MIP_VIEWS } else { 1 } {
             ex.heap_put_ordered(binding, i + k, v, vk::Sampler::null());
@@ -2851,7 +2895,9 @@ impl Reg {
             // showed black, run -174146.)
             self.dummy_view(ex, i, storage, view)?;
             self.stats.null_tsharps += 1;
-            if !in_guest {
+            // (The all-zero T# names no image for good, `IdRegistry::none`: its view is kept, not
+            // written again at each use while the GPU may read it.)
+            if !in_guest && raw != [0; 8] {
                 self.unreadable_view.insert((i, storage as u32));
             }
             return Ok(());
@@ -4115,6 +4161,24 @@ impl Reg {
     /// is not whole texels, or the image is 3D, block-compressed or depth other than D32 (a depth
     /// chain's level reset so, 12-11's runs and an RTX 5070 Ti's flickering session). Cached: the title resets
     /// the same history images this way again and again.
+    /// Why `strided_texels` gives none for these (its first failing condition), for the log.
+    pub fn strided_why(&mut self, k: &ImageKey, stride: u32, size: usize, unit: usize) -> String {
+        if k.ty3d {
+            return "a volume image".into();
+        }
+        if unit == 0 || !unit.is_power_of_two() || size % unit != 0 || stride as usize % unit != 0 {
+            return format!("its element ({size} bytes every {stride}) not whole texels of {unit} bytes");
+        }
+        if (k.width as u64) * (k.height as u64) * (k.layers.max(1) as u64) > 1 << 24 {
+            return "more than 16 M texels".into();
+        }
+        let Some(sw) = self.sw_mode_of(k) else { return "its swizzle not known (no T# of it bound so far)".into() };
+        if crate::gpu::tiling::layout(sw, unit.trailing_zeros(), k.width, k.height, k.levels.max(1), false).is_none() {
+            return format!("no layout for its swizzle mode {sw}");
+        }
+        "more than 16 M texels at one position".into()
+    }
+
     pub fn strided_texels(&mut self, k: &ImageKey, from: u64, stride: u32, size: usize, unit: usize, sub: usize) -> Option<std::sync::Arc<Vec<(u32, u32, u32, u32)>>> {
         if k.ty3d || unit == 0 || size % unit != 0 || size == 0 || size > stride as usize || sub % unit.max(1) != 0 || sub >= size || !unit.is_power_of_two() || stride == 0 || stride as usize % unit != 0 || k.base < from || block_format(k.format) || (crate::gpu::images::is_depth(k.format) && !(super::exec::fill_wide() && k.format == ash::vk::Format::D32_SFLOAT)) {
             return None;
@@ -4141,7 +4205,8 @@ impl Reg {
                         }
                     }
                 }
-                if out.len() > 4_000_000 {
+                // (As many as the scan: the texel scatter writes any count, 2026-12-15.)
+                if out.len() > 1 << 24 {
                     return None;
                 }
             }

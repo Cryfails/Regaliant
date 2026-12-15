@@ -247,6 +247,7 @@ pub fn native_spec_plain(stage: Stage) -> Spec {
         pt_linear: false,
         outlier: None,
         dyn_classes: false,
+        dyn_sampled: false,
     }
 }
 

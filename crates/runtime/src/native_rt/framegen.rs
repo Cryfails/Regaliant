@@ -224,10 +224,11 @@ pub fn after_present(f: u64) {
     if n % 600 == 300 {
         match fg.reflex_state(4) {
             Ok(r) => crate::info!(
-                "native framegen: Reflex at flip {f}: its low-latency mode {}, its reports {}; the newest frames (frame, simulation start to present end in us, the GPU's render time and frame time in us): {:?}",
+                "native framegen: Reflex at flip {f}: its low-latency mode {}, its reports {}; the newest frames (frame, simulation start to present end in us, the GPU's render time and frame time in us): {:?}; the swapchain's driver calls that waited for another so far: {}",
                 if r.low_latency { "offered" } else { "not offered" },
                 if r.reports { "offered" } else { "not offered" },
-                r.newest
+                r.newest,
+                ::native::upscale::dlss::below::swapchain_waits()
             ),
             Err(e) => note("Reflex's state", Err(e)),
         }

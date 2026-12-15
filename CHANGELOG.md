@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.2.2
+
+- On AMD RX 6000 cards the game no longer shows a white screen and closes. AMD's newer drivers
+  crashed on how the game's lighting shaders were built, and they are now built in a way the
+  driver accepts (issue #53).
+- After a graphics driver update the shader preparation now also rebuilds the shaders your own
+  play had made. Before, the game rebuilt those while you played, with freezes of a few seconds.
+- On PCs with 16 GB of memory the game no longer squeezes its own memory when other programs
+  need some. This caused heavy stutters on some PCs.
+- The freeze of about two seconds at the studio logo on a first start is gone.
+- Effects the game resets by filling their memory are now always reset. Before, some resets were
+  skipped, which may have left old images behind.
+- A frozen picture now leaves a report in the log, so its cause can be found.
+- A new game starts in Windows' language, subtitles included, as a PS5 starts in its own. The
+  subtitles keep their own setting in Settings > Language > Subtitles Language (issue #68).
+- On RTX 20 and 30 cards a flickering tower edge, stepped edges and shimmer on walls are fixed
+  (issue #67). Not yet tested on such a card.
+- Reflex no longer clashes with the game showing its frames, which the graphics driver could
+  take badly.
+- Shaders that read past their data now read zeros on every graphics card, as on the PS5. Other
+  drivers than NVIDIA's RTX 40 could read wrong values or crash there. The launcher's shader
+  preparation runs once more after this update.
+
 ## 0.2.1
 
 - The 60 FPS limit holds on fast fixed-refresh screens such as 320 Hz (issue #60).

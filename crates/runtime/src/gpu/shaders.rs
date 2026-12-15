@@ -2190,6 +2190,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         pt_linear: false,
         outlier: None,
         dyn_classes: false,
+        dyn_sampled: false,
     };
     apply_modes(&mut spec, code_hash);
     // LOD statistics in rotation (`tune lod_cs` >= 2): a dispatch measures
@@ -2224,8 +2225,15 @@ const PER_LANE_PROGRAMS: &[(u64, &str, bool)] = &[
     // light masks OR-reduced across the wave (DPP, v_permlanex16,
     // v_readlane of lanes 31 and 63) and walked with s_ff1; light data read
     // with scalar loads, per-lane tests inside.
-    (0xb65e_e39a_31c6_fa92, "tiled pass cs 0x10088ab600", false),
-    (0xbf04_60d4_7979_f8d3, "tiled pass cs 0x10088b8200", false),
+    // Their EXEC branches are decided per subgroup too (`Spec::lane_votes`,
+    // 2026-12-15): their light-mask unions read lanes EXEC had masked off,
+    // as the froxel fog's below do, which per invocation had left the region.
+    // What such a read finds is the driver's: right on the RTX 40 series,
+    // not on the RTX 20 and 30 (GitHub 67: a tower's edge flickering, stepped
+    // right-hand edges, shimmer on a castle wall, all clean in the portable
+    // modes).
+    (0xb65e_e39a_31c6_fa92, "tiled pass cs 0x10088ab600", true),
+    (0xbf04_60d4_7979_f8d3, "tiled pass cs 0x10088b8200", true),
     // The froxel fog (the same light-mask walks, two waterfall loops, LDS
     // slots per lane): per lane in half the time. Its light-mask unions
     // enable all lanes and read the ones EXEC had masked off as zero; with
@@ -2233,7 +2241,7 @@ const PER_LANE_PROGRAMS: &[(u64, &str, bool)] = &[
     // and the reads found no value: a haze band along the right screen edge
     // (the volume is 214 froxels wide in 27 groups of 8; lanes past it read
     // no depth). Its EXEC branches are decided per 32-lane subgroup
-    // (`Spec::lane_votes`; the tiled passes' would cost them ~20%).
+    // (`Spec::lane_votes`).
     (0xcb83_739f_ea04_1817, "froxel fog cs 0x100892b200", true),
     // Two more passes of the tiled kind in the deferred lighting batch (cs
     // 0x1008a08e00, 0x1008a0f200 at InsideL Village and the swamp, lockstep
@@ -2242,8 +2250,9 @@ const PER_LANE_PROGRAMS: &[(u64, &str, bool)] = &[
     // walked with s_ff1, no LDS; their two first-lane reads take uniform
     // values (an SGPR's reciprocal, a load at a fixed index). Per lane: the
     // swamp x1.011, GPU busy 12.7 -> 11.7 ms a frame (FINDINGS.md).
-    (0x61c6_38df_4c69_edb5, "tiled pass cs 0x1008a08e00", false),
-    (0xa91a_ab21_188b_3a2a, "tiled pass cs 0x1008a0f200", false),
+    // Their EXEC branches per subgroup as the first two's (2026-12-15).
+    (0x61c6_38df_4c69_edb5, "tiled pass cs 0x1008a08e00", true),
+    (0xa91a_ab21_188b_3a2a, "tiled pass cs 0x1008a0f200", true),
 ];
 
 
@@ -2833,6 +2842,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         pt_linear: false,
         outlier: None,
         dyn_classes: false,
+        dyn_sampled: false,
     };
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(1) {
@@ -3205,6 +3215,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst]) -> Spec {
         pt_linear: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         dyn_classes: false,
+        dyn_sampled: false,
     };
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(0) {
@@ -4334,6 +4345,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         pt_linear: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         dyn_classes: false,
+        dyn_sampled: false,
     })
 }
 
@@ -4402,6 +4414,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         pt_linear: false,
         outlier: None,
         dyn_classes: false,
+        dyn_sampled: false,
     }
 }
 
@@ -4488,6 +4501,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         pt_linear: false,
         outlier: None,
         dyn_classes: false,
+        dyn_sampled: false,
     };
     apply_modes(&mut spec, code_hash);
     spec

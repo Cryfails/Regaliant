@@ -9733,6 +9733,10 @@ pub fn set_read_bindings(on: bool) {
     READ_BINDINGS.store(on, Ordering::Relaxed);
 }
 
+pub fn read_bindings_enabled() -> bool {
+    READ_BINDINGS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 // Research only. Read prefixes of extra bindings on the first burst flip.
 static READ_PREFIX: AtomicBool = AtomicBool::new(false);
 pub fn set_read_prefix(on: bool) {

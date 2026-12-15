@@ -675,6 +675,50 @@ mod tests {
     }
 
     #[test]
+    fn reccopy_latches_before_worker_and_keeps_the_opening_dependency() {
+        use super::super::{full_barrier_on, init_reccopy, set_reccopy};
+        use vk::{AccessFlags as A, PipelineStageFlags as S};
+
+        // CPU recording only. The deferred handle routes every command into DList.
+        let device = unsafe { ash::Device::load_with(|_| std::ptr::null(), vk::Device::null()) };
+        let recorder = Recorder::new(device, None, None, None);
+        let cb = deferred_cb();
+        let (mut w, rx) = worker();
+        let (src, dst) = (vk::Buffer::from_raw(9), vk::Buffer::from_raw(10));
+        let regions = vec![
+            vk::BufferCopy { src_offset: 3840, dst_offset: 3840, size: 256 },
+            vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 512 },
+        ];
+        let initial = std::env::var("DS_NATIVE_RECCOPY").as_deref() == Ok("1");
+        init_reccopy();
+        for (lane, enabled) in [(0, initial), (1, !initial)] {
+            let copy = RingCopy::new(src, dst, regions.clone());
+            let id = w.end(DList::default(), Some(copy), lane).unwrap();
+            set_reccopy(!enabled);
+            let Ok(RecMsg::End(job, Some(copy), l)) = rx.try_recv() else { panic!("missing copy") };
+            assert_eq!((job, l as usize, copy.share_barrier), (id, lane, enabled));
+            copy.record(&recorder, cb);
+            let pre = recorder.take();
+            assert!(matches!(pre.cmds[0], DCmd::CopyBuffer { src: a, dst: b, at: 0, n: 2 } if a == src && b == dst));
+            assert_eq!(pre.copies.len(), 2);
+            for (a, b) in pre.copies.iter().zip(&regions) {
+                assert_eq!((a.src_offset, a.dst_offset, a.size), (b.src_offset, b.dst_offset, b.size));
+            }
+            if enabled {
+                assert_eq!(pre.len(), 1);
+            } else {
+                assert!(matches!(pre.cmds.as_slice(), [_, DCmd::Barrier { src: S::TRANSFER, dst: S::ALL_COMMANDS, .. }]));
+                assert_eq!(pre.mbs, [(A::TRANSFER_WRITE, A::SHADER_READ | A::UNIFORM_READ | A::TRANSFER_READ | A::TRANSFER_WRITE)]);
+            }
+        }
+        full_barrier_on(&recorder, cb);
+        let main = recorder.take();
+        assert!(matches!(main.cmds.as_slice(), [DCmd::Barrier { src: S::ALL_COMMANDS, dst: S::ALL_COMMANDS, .. }]));
+        assert!(main.mbs[0].0.contains(A::TRANSFER_WRITE));
+        assert!(main.mbs[0].1.contains(A::SHADER_READ | A::TRANSFER_WRITE | A::MEMORY_READ));
+    }
+
+    #[test]
     fn whole_prefix_then_tail_then_one_end_with_ring_copy() {
         let (mut w, rx) = worker();
         let mut early = EarlyLists::default();
@@ -701,7 +745,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         list.cmds.push(DCmd::Dispatch([17, 1, 1]));
-        let copy = RingCopy { src: buf, dst: vk::Buffer::from_raw(10), regions: vec![vk::BufferCopy { src_offset: 256, dst_offset: 256, size: 512 }] };
+        let copy = RingCopy { src: buf, dst: vk::Buffer::from_raw(10), regions: vec![vk::BufferCopy { src_offset: 256, dst_offset: 256, size: 512 }], share_barrier: false };
         assert_eq!(w.end(list, Some(copy), 0).unwrap(), 7);
         let Ok(RecMsg::List(tail, 0)) = rx.try_recv() else { panic!("missing tail") };
         assert!(matches!(tail.cmds.as_slice(), [DCmd::Dispatch([17, 1, 1])]));
@@ -724,6 +768,7 @@ mod tests {
             let copy = RingCopy {
                 src: vk::Buffer::from_raw(9), dst: vk::Buffer::from_raw(10),
                 regions: vec![vk::BufferCopy { src_offset: offset, dst_offset: offset, size: 512 }],
+                share_barrier: true,
             };
             let id = w.end(list, Some(copy), 0).unwrap();
             assert_eq!(id, 6 + signal);

@@ -4084,7 +4084,19 @@ impl Exec {
         let (set_layout, layout) = self.gpu.module_layout(&binds)?;
         let (_pool, set) = self.gpu.buffer_set(set_layout, &[(0, vk::DescriptorType::STORAGE_BUFFER, b.buffer, b.size), (1, vk::DescriptorType::STORAGE_BUFFER, ring.buffer, ring.size), (2, vk::DescriptorType::STORAGE_BUFFER, wanted.buffer, wanted.size), (3, vk::DescriptorType::STORAGE_BUFFER, table.buffer, table.size)])?;
         let set_layout_kept = set_layout;
-        let (pipeline, _) = self.gpu.compute_pipeline(&rdna::kernels::native_wb_gather(), layout)?;
+        let mut sg = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut sg);
+        unsafe { self.gpu.instance.get_physical_device_properties2(self.gpu.pdev, &mut props) };
+        let ops = vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::VOTE | vk::SubgroupFeatureFlags::BALLOT;
+        let supported = sg.supported_stages.contains(vk::ShaderStageFlags::COMPUTE) && sg.supported_operations.contains(ops);
+        // The pipeline store keys on the selected SPIR-V. Both lanes use this pipeline.
+        let gather = rdna::kernels::native_wb_gather_for(sg.subgroup_size, supported);
+        let (pipeline, _) = match self.gpu.compute_pipeline(&gather, layout) {
+            Err(_) if supported && sg.subgroup_size >= rdna::kernels::GATHER_LOCAL_SIZE => {
+                self.gpu.compute_pipeline(&rdna::kernels::native_wb_gather(), layout)?
+            }
+            result => result?,
+        };
         let heads = self.gpu.buffer(WB_HEADS * 12, true)?;
         unsafe { std::ptr::write_bytes(heads.ptr, 0, (WB_HEADS * 12) as usize) };
         self.wmarks = Some(b);
@@ -4456,7 +4468,7 @@ impl Exec {
         self.rec_loads[0].clear();
         // (What an earlier dispatch of the stretch writes, its arguments or its records' words: a
         // new stretch after a full barrier, so its guard and copies see them.)
-        let hazard = self.istretch.as_ref().is_some_and(|st| reads.iter().any(|&(x, n)| st.writes.iter().any(|&(y, m)| x < y + m && y < x + n)));
+        let hazard = self.istretch.as_ref().is_some_and(|st| guard::previous_writer(&reads, &st.writes));
         if hazard {
             self.stats.stretch_breaks += 1;
             self.need_full();

@@ -6600,6 +6600,7 @@ struct TimeRep {
     snaps_missed: u64,
     frame_wait: Duration,
     full_barriers: u64,
+    scoped_barriers: u64,
     light_barriers: u64,
     draw_parts: [Duration; 4],
     /// The takes' parts (`Run::take_op`): the windows due, the looks, the pages listed and
@@ -16489,7 +16490,7 @@ impl Run {
         let ls = |i: usize| LOOK_STATS[i].load(Ordering::Relaxed);
         let transfers = [x.wb_header_saved, x.empty_gathers, x.upload_saved, x.upload_joins, x.depth_saved,
             x.depth_direct, x.depth_scratch, x.picture_saved, x.late_snapshots, x.picture_wait_ns, x.depth_staged];
-        let cur = TimeRep { transfers, at: Instant::now(), flips: self.flips, queues: st.t_queues, queue_ids: st.t_queue_ids, draws: self.lsnap.draws, dispatches: self.lsnap.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, sub_ns: x.submit_thread_ns, sub_jw: x.submit_job_wait_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_marks: st.t_snap_marks, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: self.lsnap.draw_parts, take_parts: st.take_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), x.batch_why[0], x.batch_why[1], x.batch_why[2], x.batch_why[3], x.batch_why[4], x.ring_copied_bytes, st.look_waits, st.look_wait_ns, st.waits_floor, ls(0), ls(2), ls(1), ls(3), ls(7), ls(4), ls(6), ls(5)] };
+        let cur = TimeRep { transfers, at: Instant::now(), flips: self.flips, queues: st.t_queues, queue_ids: st.t_queue_ids, draws: self.lsnap.draws, dispatches: self.lsnap.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, sub_ns: x.submit_thread_ns, sub_jw: x.submit_job_wait_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_marks: st.t_snap_marks, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, scoped_barriers: x.scoped_barriers, light_barriers: x.light_barriers, draw_parts: self.lsnap.draw_parts, take_parts: st.take_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), x.batch_why[0], x.batch_why[1], x.batch_why[2], x.batch_why[3], x.batch_why[4], x.ring_copied_bytes, st.look_waits, st.look_wait_ns, st.waits_floor, ls(0), ls(2), ls(1), ls(3), ls(7), ls(4), ls(6), ls(5)] };
         if let Some(p) = self.last_rep {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
@@ -16526,7 +16527,7 @@ impl Run {
             kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
             let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
             crate::info!(
-                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: {:.0} draws and {:.0} dispatches, busy {:.1} ms (ops: {}; snapshots applied before ops {:.2} (at their marks {:.2}), of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, {} on main's command processor's thread as it began their submissions ({:.0} ms in all: {} copies there over {} pages, {:.0} ms waiting for copies begun elsewhere), pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all, flips whose textures waited for the refresh's thread {}), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1} (the submission thread {:.1} on its own, {:.1} waiting for the recording worker's batches); barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; takes' parts: windows due {:.2}, looks {:.2}, pages {:.2}, copies {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, not read {} (unreadable, or with DS_NATIVE_TSHARP_UNLANDED=keep in pages GPU work wrote that guest memory does not hold yet), given by the title's block copies the order side followed {} (of {} copies met, {} followed), changed {} (to one of no image (a null T#, or none main's cache holds) {}, no room {})",
+                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: {:.0} draws and {:.0} dispatches, busy {:.1} ms (ops: {}; snapshots applied before ops {:.2} (at their marks {:.2}), of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, {} on main's command processor's thread as it began their submissions ({:.0} ms in all: {} copies there over {} pages, {:.0} ms waiting for copies begun elsewhere), pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all, flips whose textures waited for the refresh's thread {}), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1} (the submission thread {:.1} on its own, {:.1} waiting for the recording worker's batches); barriers {:.0} full and {:.0} light, {:.1} scoped; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; takes' parts: windows due {:.2}, looks {:.2}, pages {:.2}, copies {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, not read {} (unreadable, or with DS_NATIVE_TSHARP_UNLANDED=keep in pages GPU work wrote that guest memory does not hold yet), given by the title's block copies the order side followed {} (of {} copies met, {} followed), changed {} (to one of no image (a null T#, or none main's cache holds) {}, no room {})",
                 fl as u64,
                 secs,
                 fl / secs.max(1e-9),
@@ -16558,6 +16559,7 @@ impl Run {
                 cur.sub_jw.saturating_sub(p.sub_jw) as f64 / 1e6 / fl,
                 cur.full_barriers.saturating_sub(p.full_barriers) as f64 / fl,
                 cur.light_barriers.saturating_sub(p.light_barriers) as f64 / fl,
+                cur.scoped_barriers.saturating_sub(p.scoped_barriers) as f64 / fl,
                 ms(cur.draw_parts[0], p.draw_parts[0]),
                 ms(cur.draw_parts[1], p.draw_parts[1]),
                 ms(cur.draw_parts[2], p.draw_parts[2]),
@@ -23863,7 +23865,10 @@ impl Lister {
         // (A failed dispatch's error names its program: the rare indirect arguments outside the
         // mirror on the compute queues, 2026-12-12, the title's addresses' low bits near
         // 0x817xxxx in all three.)
-        let r = self.ex.dispatch(pipe, &rec, d.groups).map_err(|e| format!("{e} (program {:016x}, groups {:?})", d.prog.hash, d.groups));
+        let r = self.ex.dispatch_bound(pipe, &rec, d.groups, d.w, &d.prog.plan, &d.prog.layout, |i, storage| {
+            let key = self.img.view_owner_of(i, storage)?;
+            Some(self.img.images.get(&key)?.n.image)
+        }).map_err(|e| format!("{e} (program {:016x}, groups {:?})", d.prog.hash, d.groups));
         self.ex.disp_writes.clear();
         self.ex.checkpoint(d.prog.hash, false);
         self.img.probe_after(&mut self.ex);
@@ -24101,7 +24106,10 @@ impl Lister {
             self.ex.disp_writes.clear();
             self.ex.disp_writes.extend_from_slice(&twb);
             self.ex.label_next(prog.hash);
-            let r = self.ex.dispatch(pipe, &rec, groups);
+            let r = self.ex.dispatch_bound(pipe, &rec, groups, w, &prog.plan, &prog.layout, |i, storage| {
+                let key = self.img.view_owner_of(i, storage)?;
+                Some(self.img.images.get(&key)?.n.image)
+            });
             self.ex.disp_writes.clear();
             self.ex.checkpoint(prog.hash, false);
             self.img.probe_after(&mut self.ex);
@@ -25364,7 +25372,10 @@ impl Lister {
             }
         }
         self.ex.label_next(d.prog.hash);
-        let r = self.ex.dispatch(pipe, &rec, d.groups).map_err(|e| format!("{e} (program {:016x}, groups {:?})", d.prog.hash, d.groups));
+        let r = self.ex.dispatch_bound(pipe, &rec, d.groups, d.w, &d.prog.plan, &d.prog.layout, |i, storage| {
+            let key = self.img.view_owner_of(i, storage)?;
+            Some(self.img.images.get(&key)?.n.image)
+        }).map_err(|e| format!("{e} (program {:016x}, groups {:?})", d.prog.hash, d.groups));
         self.ex.disp_writes.clear();
         self.ex.checkpoint(d.prog.hash, false);
         self.img.probe_after(&mut self.ex);

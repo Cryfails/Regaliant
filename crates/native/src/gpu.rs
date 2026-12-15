@@ -1216,6 +1216,55 @@ impl Mirror {
         (0..self.blocks.len()).filter(|&b| self.blocks[b] != vk::DeviceMemory::null()).map(|b| self.free_by[b].len() as u64 + if b == last { (MIRROR_BLOCK - self.next) / self.page } else { 0 }).sum()
     }
 
+    /// Walk at most `words` bitmap words, including empty ones. The cursor names the
+    /// next bit, never a cached word. A claim or release between slices is visible
+    /// on resumption. Returning false consumes the current page and ends the slice.
+    pub(crate) fn scan_bound(&self, next: &mut Option<u64>, words: usize, mut visit: impl FnMut(u64) -> bool) {
+        let Some(start) = *next else { return };
+        let first = (start / 64) as usize;
+        let end = first.saturating_add(words).min(self.bound.len());
+        for w in first..end {
+            let mut bits = self.bound[w];
+            if w == first {
+                bits &= u64::MAX << (start % 64);
+            }
+            while bits != 0 {
+                let p = w as u64 * 64 + u64::from(bits.trailing_zeros());
+                bits &= bits - 1;
+                if !visit(p) {
+                    *next = if bits != 0 {
+                        Some(p + 1)
+                    } else {
+                        (w + 1 < self.bound.len()).then_some((w + 1) as u64 * 64)
+                    };
+                    return;
+                }
+            }
+        }
+        *next = (end < self.bound.len()).then_some(end as u64 * 64);
+    }
+
+    /// Reserve the mirror page and every marks page its release could uncover.
+    /// Charge shared pages in full even if another mirror page will keep them.
+    pub(crate) fn retirement_bytes(&self, p: u64) -> u64 {
+        let Some(m) = &self.marks else { return self.page };
+        let guest = self.base + p * self.page;
+        let lo = guest.max(m.window);
+        let hi = (guest + self.page).min(m.window + rdna::kernels::MARK_SPAN_BYTES);
+        if lo >= hi {
+            return self.page;
+        }
+        let serves = m.page * 32;
+        let count = (hi - 1 - m.window) / serves - (lo - m.window) / serves + 1;
+        self.page + count * m.page
+    }
+
+    /// A staged claim may still need its fill. Leave it to its original submission.
+    pub(crate) fn can_retire(&self, p: u64) -> bool {
+        self.bound.get((p / 64) as usize).is_some_and(|w| w & (1 << (p % 64)) != 0)
+            && !self.pending.contains(p * self.page)
+    }
+
     /// The pages bound now (indices from the mirror's base).
     pub fn bound_pages(&self) -> Vec<u64> {
         let mut v = Vec::with_capacity(self.pages as usize);
@@ -1431,12 +1480,92 @@ impl Mirror {
 }
 
 #[cfg(test)]
-mod pending_bind_tests {
+pub(crate) mod pending_bind_tests {
     use super::{MARKS_BLOCK, MarksMap, Mirror, PageMove, PendingBinds};
     use ash::vk::{self, Handle};
     use std::collections::BTreeMap;
 
     const PAGE: u64 = 64 << 10;
+
+    pub(crate) fn resident(n: u64, sparse_marks: bool) -> Mirror {
+        let mut bound = vec![0; n.div_ceil(64) as usize];
+        for p in 0..n {
+            bound[(p / 64) as usize] |= 1 << (p % 64);
+        }
+        let mut map = marks();
+        map.window = 0;
+        Mirror {
+            buffer: vk::Buffer::from_raw(1), address: 0, base: 0, size: n * PAGE,
+            page: PAGE, mem_type: 0, sys_type: None, blocks: vec![vk::DeviceMemory::from_raw(1)],
+            next: n * PAGE, bound, pending: PendingBinds::default(), pages: n,
+            slot: (0..n).map(|p| (p, (0, p * PAGE))).collect(),
+            live: vec![n as u32], free_by: vec![Vec::new()], fill: None,
+            block_bufs: vec![vk::Buffer::null()], marks: sparse_marks.then_some(map), zero: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mirror_device_requirements_are_unchanged() {
+        use super::{Gpu, SPARSE_SPACE_NEED};
+        assert!(Gpu::check_mirror_space(true, SPARSE_SPACE_NEED, PAGE).is_ok());
+        assert!(Gpu::check_mirror_space(false, SPARSE_SPACE_NEED, PAGE).unwrap_err().contains("no sparse buffers"));
+        assert!(Gpu::check_mirror_space(true, SPARSE_SPACE_NEED - 1, PAGE).unwrap_err().contains("sparse address space"));
+        assert!(Gpu::check_mirror_space(true, SPARSE_SPACE_NEED, SPARSE_SPACE_NEED + 1).is_err());
+    }
+
+    #[test]
+    fn bounded_scan_counts_empty_words_and_reloads_the_resume_word() {
+        let mut m = resident(0, false);
+        let mut cursor = Some(0);
+        m.scan_bound(&mut cursor, 1, |_| panic!("empty"));
+        assert_eq!(cursor, None);
+        m.bound = vec![0, 0, 1 | (1 << 63), 1, 0];
+        cursor = Some(0);
+        m.scan_bound(&mut cursor, 2, |_| panic!("past the word limit"));
+        assert_eq!(cursor, Some(128));
+        let mut seen = Vec::new();
+        m.scan_bound(&mut cursor, 1, |p| { seen.push(p); false });
+        assert_eq!(cursor, Some(129));
+        m.bound[2] = 0b11 | (1 << 63);
+        m.scan_bound(&mut cursor, 1, |p| { seen.push(p); true });
+        assert_eq!(cursor, Some(192));
+        m.scan_bound(&mut cursor, 2, |p| { seen.push(p); true });
+        assert_eq!(seen, [128, 129, 191, 192]);
+        assert_eq!(cursor, None);
+    }
+
+    // The slot reuse branch of claim, without a device or a new allocation.
+    pub(crate) fn retake(m: &mut Mirror, p: u64) -> u64 {
+        let (block, offset) = m.take_slot().unwrap();
+        m.pending.stage(bind(p, m.blocks[block as usize].as_raw(), offset), false);
+        assert!(m.slot.insert(p, (block, offset)).is_none());
+        m.live[block as usize] += 1;
+        m.pages += 1;
+        m.bound[(p / 64) as usize] |= 1 << (p % 64);
+        m.zero.push(p);
+        offset
+    }
+
+    #[test]
+    fn retirement_charges_crossing_marks_and_retake_replaces_unbind() {
+        let mut m = resident(2, true);
+        assert_eq!(m.retirement_bytes(0), 2 * PAGE);
+        m.base = 32 * PAGE - 4;
+        assert_eq!(m.retirement_bytes(0), 3 * PAGE);
+        m.base = 0;
+        m.marks.as_mut().unwrap().page = PAGE / 64;
+        assert_eq!(m.retirement_bytes(1), PAGE + 2 * (PAGE / 64));
+        m.marks = None;
+        assert!(m.can_retire(0));
+        assert!(m.unclaim(&[0]).is_empty());
+        assert!(!m.can_retire(0));
+        let offset = retake(&mut m, 0);
+        assert!(!m.can_retire(0));
+        assert_eq!(m.take_zero_fills(), [(0, PAGE)]);
+        assert_eq!(mappings(&m.take_binds().unwrap().binds), [(0, 1, offset)]);
+        assert!(m.can_retire(0));
+        assert!(m.take_binds().is_none());
+    }
 
     fn bind(page: u64, memory: u64, offset: u64) -> vk::SparseMemoryBind {
         vk::SparseMemoryBind {
@@ -3565,14 +3694,19 @@ impl Gpu {
         heap_write(&self.device, self.heap_set, binding, index, view, sampler);
     }
 
-    /// A mirror of guest bytes [base, base + size) (sparse binding needed).
-    pub fn mirror(&self, base: u64, size: u64) -> Result<Mirror, String> {
-        if self.sparse_space < SPARSE_SPACE_NEED.max(size) {
-            return Err(format!("the graphics card offers {} GiB of sparse address space and the game's memory needs {} GiB", self.sparse_space >> 30, SPARSE_SPACE_NEED.max(size) >> 30));
+    fn check_mirror_space(sparse: bool, space: u64, size: u64) -> Result<(), String> {
+        if space < SPARSE_SPACE_NEED.max(size) {
+            return Err(format!("the graphics card offers {} GiB of sparse address space and the game's memory needs {} GiB", space >> 30, SPARSE_SPACE_NEED.max(size) >> 30));
         }
-        if !self.sparse {
+        if !sparse {
             return Err("the graphics card has no sparse buffers, which the game's memory needs".into());
         }
+        Ok(())
+    }
+
+    /// A mirror of guest bytes [base, base + size) (sparse binding needed).
+    pub fn mirror(&self, base: u64, size: u64) -> Result<Mirror, String> {
+        Self::check_mirror_space(self.sparse, self.sparse_space, size)?;
         // (Index buffers and indirect arguments are read from it too.)
         let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
         // (And COND_EXEC's words: conditional rendering reads them.)

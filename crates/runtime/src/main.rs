@@ -634,6 +634,31 @@ static DUMMY_SWITCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 const CONTROL_SWITCHES: &[ControlSwitch] = &[
     ControlSwitch {
+        name: "AC_LABEL",
+        get: native::exec::ac_label_enabled,
+        set: native::exec::set_ac_label,
+    },
+    ControlSwitch {
+        name: "LC_SETS",
+        get: native::exec::lc_sets_enabled,
+        set: native::exec::set_lc_sets,
+    },
+    ControlSwitch {
+        name: "LC_GATHER",
+        get: native::exec::lc_gather_enabled,
+        set: native::exec::set_lc_gather,
+    },
+    ControlSwitch {
+        name: "WB_VEC4",
+        get: native::exec::wb_vec4_enabled,
+        set: native::exec::set_wb_vec4,
+    },
+    ControlSwitch {
+        name: "DRAW_REFILL",
+        get: native_rt::exec::draw_refill_enabled,
+        set: native_rt::exec::set_draw_refill,
+    },
+    ControlSwitch {
         name: "IMPORT_READY",
         get: native_rt::exec::import_ready_enabled,
         set: native_rt::exec::set_import_ready,

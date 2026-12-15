@@ -2195,6 +2195,11 @@ pub fn set_draw_refill(on: bool) {
     DRAW_REFILL.store(on, Ordering::Relaxed);
 }
 
+pub fn draw_refill_enabled() -> bool {
+    init_draw_refill();
+    DRAW_REFILL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 // One op can contain many joined draws. Bound the walk ahead of the
 // executor in source draws as well as ops, only at complete commands.
 // An explicit op limit keeps its original meaning, including zero.

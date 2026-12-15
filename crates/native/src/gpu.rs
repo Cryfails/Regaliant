@@ -518,6 +518,111 @@ pub static RECLAIMS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::ato
 /// `RECLAIMS`' pages given back before, by the line of exec.rs that claimed them again.
 pub static RECLAIM_SITES: std::sync::Mutex<Option<std::collections::HashMap<u32, u64>>> = std::sync::Mutex::new(None);
 
+/// One pending change per sparse page, keyed by its byte offset in the buffer.
+/// Keep the original residency until the batch is taken, even through a rebind.
+#[derive(Default)]
+struct PendingBinds {
+    binds: Vec<vk::SparseMemoryBind>,
+    by_page: std::collections::HashMap<u64, usize>,
+    order: Vec<PendingBindOrder>,
+    first: Option<usize>,
+    last: Option<usize>,
+    reordered: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PendingBindOrder {
+    prev: Option<usize>,
+    next: Option<usize>,
+    was_resident: bool,
+}
+
+impl PendingBinds {
+    fn contains(&self, offset: u64) -> bool {
+        self.by_page.contains_key(&offset)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.binds.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.binds.len()
+    }
+
+    /// Stage the final mapping at the end of the batch. A page that started unbound
+    /// and ends unbound needs no change. Replacing a bind must keep that first state.
+    fn stage(&mut self, bind: vk::SparseMemoryBind, was_resident: bool) {
+        let offset = bind.resource_offset;
+        let was_resident = self.remove(offset).unwrap_or(was_resident);
+        if !was_resident && bind.memory == vk::DeviceMemory::null() {
+            return;
+        }
+        let index = self.binds.len();
+        self.by_page.insert(offset, index);
+        self.binds.push(bind);
+        self.order.push(PendingBindOrder { prev: self.last, next: None, was_resident });
+        self.link(self.last, Some(index));
+        self.last = Some(index);
+    }
+
+    fn link(&mut self, prev: Option<usize>, next: Option<usize>) {
+        if let Some(prev) = prev {
+            self.order[prev].next = next;
+        } else {
+            self.first = next;
+        }
+        if let Some(next) = next {
+            self.order[next].prev = prev;
+        } else {
+            self.last = prev;
+        }
+    }
+
+    fn remove(&mut self, offset: u64) -> Option<bool> {
+        let index = self.by_page.remove(&offset)?;
+        let old = self.order[index];
+        self.link(old.prev, old.next);
+        self.order.swap_remove(index);
+        self.binds.swap_remove(index);
+        if index < self.binds.len() {
+            let moved = self.order[index];
+            self.link(moved.prev, Some(index));
+            self.link(Some(index), moved.next);
+            *self.by_page.get_mut(&self.binds[index].resource_offset).expect("moved pending page is indexed") = index;
+            self.reordered = true;
+        }
+        Some(old.was_resident)
+    }
+
+    fn take(&mut self) -> Vec<vk::SparseMemoryBind> {
+        let binds = if self.reordered {
+            // Restore insertion order after a middle removal. Append-only batches
+            // hand over their vector directly, as before.
+            let mut ordered = Vec::with_capacity(self.binds.len());
+            let mut next = self.first;
+            while let Some(index) = next {
+                ordered.push(self.binds[index]);
+                next = self.order[index].next;
+            }
+            ordered
+        } else {
+            std::mem::take(&mut self.binds)
+        };
+        self.clear();
+        binds
+    }
+
+    fn clear(&mut self) {
+        self.binds.clear();
+        self.by_page.clear();
+        self.order.clear();
+        self.first = None;
+        self.last = None;
+        self.reordered = false;
+    }
+}
+
 pub struct Mirror {
     pub buffer: vk::Buffer,
     /// The device address of the span's first byte.
@@ -534,7 +639,7 @@ pub struct Mirror {
     /// The next free offset in the last block.
     next: u64,
     bound: Vec<u64>,
-    pending: Vec<vk::SparseMemoryBind>,
+    pending: PendingBinds,
     /// Pages bound now.
     pub pages: u64,
     /// Each bound page's memory (its block's index, the offset there), each block's pages bound
@@ -622,7 +727,7 @@ pub struct MarksMap {
     blocks: Vec<vk::DeviceMemory>,
     next: u64,
     bound: Vec<u64>,
-    pending: Vec<vk::SparseMemoryBind>,
+    pending: PendingBinds,
     fills: Vec<(u64, u64)>,
     /// The map's bytes bound now.
     pub bytes: u64,
@@ -640,6 +745,25 @@ impl MarksMap {
     /// new page to be zeroed (`take_fills`).
     #[track_caller]
     fn cover(&mut self, gpu: &Gpu, lo: u64, hi: u64) -> Result<(), String> {
+        let (mem_type, sys_type, caller) = (self.mem_type, self.sys_type, std::panic::Location::caller());
+        self.cover_pages(lo, hi, || {
+            let (m, sys) = vkr(
+                or_system(Refused::Marks, MARKS_BLOCK, mem_type, sys_type, |t| {
+                    let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+                    let mut prio = vk::MemoryPriorityAllocateInfoEXT::default().priority(1.0);
+                    alloc(&gpu.device, &gpu.top_priority(vk::MemoryAllocateInfo::default().allocation_size(MARKS_BLOCK).memory_type_index(t).push_next(&mut flags), &mut prio))
+                }),
+                "written-bit map block",
+            )?;
+            // (Counted with video memory's buffers when it is there.)
+            if !sys {
+                buf_note(m, false, MARKS_BLOCK, true, Some(caller));
+            }
+            Ok(m)
+        })
+    }
+
+    fn cover_pages(&mut self, lo: u64, hi: u64, mut new_block: impl FnMut() -> Result<vk::DeviceMemory, String>) -> Result<(), String> {
         let (first, last) = (lo / self.page, (hi.max(lo + 1) - 1) / self.page);
         for mp in first..=last {
             let (w, b) = ((mp / 64) as usize, mp % 64);
@@ -647,26 +771,11 @@ impl MarksMap {
                 continue;
             }
             let at = mp * self.page;
-            // (Given back and not yet unbound: the unbind dropped, the page bound again below.)
-            if let Some(i) = self.pending.iter().position(|x| x.resource_offset == at && x.memory == vk::DeviceMemory::null()) {
-                self.pending.remove(i);
-            }
             let (bi, off) = match self.free.pop() {
                 Some(s) => s,
                 None => {
                     if self.next + self.page > MARKS_BLOCK {
-                        let (m, sys) = vkr(
-                            or_system(Refused::Marks, MARKS_BLOCK, self.mem_type, self.sys_type, |t| {
-                                let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-                                let mut prio = vk::MemoryPriorityAllocateInfoEXT::default().priority(1.0);
-                                alloc(&gpu.device, &gpu.top_priority(vk::MemoryAllocateInfo::default().allocation_size(MARKS_BLOCK).memory_type_index(t).push_next(&mut flags), &mut prio))
-                            }),
-                            "written-bit map block",
-                        )?;
-                        // (Counted with video memory's buffers when it is there.)
-                        if !sys {
-                            buf_note(m, false, MARKS_BLOCK, true, Some(std::panic::Location::caller()));
-                        }
+                        let m = new_block()?;
                         self.blocks.push(m);
                         self.next = 0;
                     }
@@ -676,7 +785,7 @@ impl MarksMap {
                 }
             };
             let memory = *self.blocks.get(bi as usize).ok_or("no block")?;
-            self.pending.push(vk::SparseMemoryBind { resource_offset: at, size: self.page, memory, memory_offset: off, flags: vk::SparseMemoryBindFlags::empty() });
+            self.pending.stage(vk::SparseMemoryBind { resource_offset: at, size: self.page, memory, memory_offset: off, flags: vk::SparseMemoryBindFlags::empty() }, false);
             self.slot.insert(mp, (bi, off));
             self.bound[w] |= 1 << b;
             self.bytes += self.page;
@@ -735,11 +844,11 @@ impl MarksMap {
             if bound(g0, g0 + serves) {
                 continue;
             }
-            if self.pending.iter().any(|x| x.resource_offset == at) || self.fills.iter().any(|f| f.0 < at + self.page && at < f.0 + f.1) {
+            if self.pending.contains(at) || self.fills.iter().any(|f| f.0 < at + self.page && at < f.0 + f.1) {
                 continue;
             }
             let Some(s) = self.slot.remove(&mp) else { continue };
-            self.pending.push(vk::SparseMemoryBind { resource_offset: at, size: self.page, memory: vk::DeviceMemory::null(), memory_offset: 0, flags: vk::SparseMemoryBindFlags::empty() });
+            self.pending.stage(vk::SparseMemoryBind { resource_offset: at, size: self.page, memory: vk::DeviceMemory::null(), memory_offset: 0, flags: vk::SparseMemoryBindFlags::empty() }, true);
             self.free.push(s);
             self.bound[w] &= !(1 << b);
             self.bytes -= self.page;
@@ -873,10 +982,6 @@ impl Mirror {
             if self.bound[w] & (1 << b) != 0 {
                 continue;
             }
-            // (Given back and not yet unbound: the unbind dropped, the page bound again below.)
-            if let Some(i) = self.pending.iter().position(|x| x.resource_offset == p * self.page && x.memory == vk::DeviceMemory::null()) {
-                self.pending.remove(i);
-            }
             let (bi, off) = match self.take_slot() {
                 Some(s) => s,
                 None => {
@@ -889,7 +994,7 @@ impl Mirror {
                 }
             };
             let memory = self.blocks[bi as usize];
-            self.pending.push(vk::SparseMemoryBind { resource_offset: p * self.page, size: self.page, memory, memory_offset: off, flags: vk::SparseMemoryBindFlags::empty() });
+            self.pending.stage(vk::SparseMemoryBind { resource_offset: p * self.page, size: self.page, memory, memory_offset: off, flags: vk::SparseMemoryBindFlags::empty() }, false);
             {
                 let given = GIVEN_AT.lock().ok().and_then(|mut g| g.as_mut().and_then(|m| m.remove(&p)));
                 let k = given.map_or(5, |t| {
@@ -943,12 +1048,7 @@ impl Mirror {
                     m.insert(p, std::time::Instant::now());
                 }
             }
-            // (Bound in this batch and not yet submitted: dropped instead.)
-            if let Some(i) = self.pending.iter().position(|x| x.resource_offset == p * self.page && x.memory != vk::DeviceMemory::null()) {
-                self.pending.remove(i);
-            } else {
-                self.pending.push(vk::SparseMemoryBind { resource_offset: p * self.page, size: self.page, memory: vk::DeviceMemory::null(), memory_offset: 0, flags: vk::SparseMemoryBindFlags::empty() });
-            }
+            self.pending.stage(vk::SparseMemoryBind { resource_offset: p * self.page, size: self.page, memory: vk::DeviceMemory::null(), memory_offset: 0, flags: vk::SparseMemoryBindFlags::empty() }, true);
             self.bound[w] &= !(1 << b);
             self.pages -= 1;
             self.live[bi as usize] -= 1;
@@ -1048,12 +1148,12 @@ impl Mirror {
             self.slot.insert(m.page, m.to);
             self.live[m.from.0 as usize] -= 1;
             self.free_by[m.from.0 as usize].push(m.from.1);
-            self.pending.push(vk::SparseMemoryBind { resource_offset: m.page * self.page, size: self.page, memory: self.blocks[m.to.0 as usize], memory_offset: m.to.1, flags: vk::SparseMemoryBindFlags::empty() });
+            self.pending.stage(vk::SparseMemoryBind { resource_offset: m.page * self.page, size: self.page, memory: self.blocks[m.to.0 as usize], memory_offset: m.to.1, flags: vk::SparseMemoryBindFlags::empty() }, true);
         }
         self.free_empty()
     }
 
-    /// Pages bound at a block's slot now that the GPU's copies have not moved yet (`plan_moves`).
+    /// Whether the mirror has no pending changes to its own sparse mappings.
     pub fn pending_binds_empty(&self) -> bool {
         self.pending.is_empty()
     }
@@ -1134,7 +1234,7 @@ impl Mirror {
         self.blocks.iter().filter(|m| **m != vk::DeviceMemory::null()).count() as u64 * MIRROR_BLOCK
     }
 
-    /// Pages claimed and not yet bound (the written-bit map's too).
+    /// Changes to the mirror and written-bit map waiting for the next bind.
     pub fn pending_binds(&self) -> usize {
         self.pending.len() + self.marks.as_ref().map_or(0, |m| m.pending.len())
     }
@@ -1169,11 +1269,11 @@ impl Mirror {
     /// written-bit map's (its buffer and binds), taken for a bind done elsewhere (the executor's
     /// submission thread, `exec::Submitter`); None when none.
     pub fn take_binds(&mut self) -> Option<SparseBinds> {
-        let marks = self.marks.as_mut().filter(|m| !m.pending.is_empty()).map(|m| (m.buffer, std::mem::take(&mut m.pending)));
+        let marks = self.marks.as_mut().filter(|m| !m.pending.is_empty()).map(|m| (m.buffer, m.pending.take()));
         if self.pending.is_empty() && marks.is_none() {
             None
         } else {
-            Some(SparseBinds { buffer: self.buffer, binds: std::mem::take(&mut self.pending), marks, ..Default::default() })
+            Some(SparseBinds { buffer: self.buffer, binds: self.pending.take(), marks, ..Default::default() })
         }
     }
 
@@ -1327,6 +1427,204 @@ impl Mirror {
         }
         self.buffer = vk::Buffer::null();
         self.pending.clear();
+    }
+}
+
+#[cfg(test)]
+mod pending_bind_tests {
+    use super::{MARKS_BLOCK, MarksMap, Mirror, PageMove, PendingBinds};
+    use ash::vk::{self, Handle};
+    use std::collections::BTreeMap;
+
+    const PAGE: u64 = 64 << 10;
+
+    fn bind(page: u64, memory: u64, offset: u64) -> vk::SparseMemoryBind {
+        vk::SparseMemoryBind {
+            resource_offset: page * PAGE,
+            size: PAGE,
+            memory: vk::DeviceMemory::from_raw(memory),
+            memory_offset: offset,
+            flags: vk::SparseMemoryBindFlags::empty(),
+        }
+    }
+
+    fn mappings(binds: &[vk::SparseMemoryBind]) -> Vec<(u64, u64, u64)> {
+        binds.iter().map(|b| (b.resource_offset / PAGE, b.memory.as_raw(), b.memory_offset)).collect()
+    }
+
+    #[test]
+    fn pending_binds_match_ordered_reference_across_batches() {
+        let mut pending = PendingBinds::default();
+        let mut submitted = BTreeMap::from([(0, (1, 0)), (4, (1, PAGE))]);
+        let mut wanted = submitted.clone();
+        let mut seed = 17u32;
+        for batch in 0..32 {
+            let mut order = Vec::new();
+            let steps = if batch == 0 { 8 } else { 100 };
+            for step in 0..steps {
+                let (page, memory, offset) = match (batch, step) {
+                    // Remove a middle entry, then change the page that swapped into its place.
+                    (0, 0) => (3, 2, 0),
+                    (0, 1) => (1, 2, PAGE),
+                    (0, 2) => (7, 2, 2 * PAGE),
+                    (0, 3) => (1, 0, 0),
+                    (0, 4) => (7, 3, 3 * PAGE),
+                    // A resident page is released, reclaimed into a different slot and released again.
+                    (0, 5) => (4, 0, 0),
+                    (0, 6) => (4, 4, PAGE),
+                    (0, 7) => (4, 0, 0),
+                    _ => {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let page = u64::from((seed >> 16) % 13);
+                        let memory = u64::from((seed >> 24) % 4);
+                        (page, memory, if memory == 0 { 0 } else { step * PAGE })
+                    }
+                };
+                let was_bound = if memory == 0 {
+                    if wanted.remove(&page).is_none() {
+                        continue;
+                    }
+                    true
+                } else {
+                    wanted.insert(page, (memory, offset)).is_some()
+                };
+                pending.stage(bind(page, memory, offset), was_bound);
+                order.retain(|&p| p != page);
+                if memory != 0 || submitted.contains_key(&page) {
+                    order.push(page);
+                }
+                assert_eq!(pending.len(), order.len());
+                assert_eq!(pending.contains(page * PAGE), order.contains(&page));
+            }
+
+            let expected: Vec<_> = order.iter().map(|p| {
+                let (memory, offset) = wanted.get(p).copied().unwrap_or_default();
+                (*p, memory, offset)
+            }).collect();
+            assert_eq!(mappings(&pending.take()), expected);
+            assert!(pending.take().is_empty());
+            assert!(pending.by_page.is_empty());
+            submitted.clone_from(&wanted);
+        }
+
+        pending.stage(bind(1, 1, 0), false);
+        pending.clear();
+        pending.stage(bind(1, 0, 0), true);
+        assert_eq!(mappings(&pending.take()), [(1, 0, 0)]);
+    }
+
+    #[test]
+    fn pending_mirror_move_then_release_detaches_original_and_clips_fills() {
+        let mut mirror = Mirror {
+            buffer: vk::Buffer::from_raw(1),
+            address: 0,
+            base: 0,
+            size: 2 * PAGE + 15,
+            page: PAGE,
+            mem_type: 0,
+            sys_type: None,
+            blocks: vec![vk::DeviceMemory::from_raw(1), vk::DeviceMemory::from_raw(2)],
+            next: 3 * PAGE,
+            bound: vec![0b111],
+            pending: PendingBinds::default(),
+            pages: 3,
+            slot: [(0, (0, 0)), (1, (1, 0)), (2, (1, PAGE))].into(),
+            live: vec![1, 3],
+            free_by: vec![Vec::new(), Vec::new()],
+            fill: None,
+            block_bufs: vec![vk::Buffer::from_raw(2), vk::Buffer::from_raw(3)],
+            marks: None,
+            zero: vec![1, 2, 2],
+        };
+        mirror.pending.stage(bind(1, 2, 0), false);
+        let detached = mirror.commit_moves(&[PageMove { page: 0, from: (0, 0), to: (1, 2 * PAGE) }]);
+        assert_eq!(detached, [(vk::DeviceMemory::from_raw(1), vk::Buffer::from_raw(2))]);
+        assert_eq!(mirror.pending_binds(), 2);
+
+        assert!(mirror.unclaim(&[0, 1, 1, 63]).is_empty());
+        assert_eq!(mirror.bound_pages(), [2]);
+        assert_eq!(mirror.pending_binds(), 1);
+        assert_eq!(mirror.take_zero_fills(), [(2 * PAGE, 12)]);
+
+        let mut map = marks();
+        map.cover_pages(0, PAGE, || Ok(vk::DeviceMemory::from_raw(3))).unwrap();
+        mirror.marks = Some(map);
+        assert_eq!(mirror.pending_binds(), 2);
+        let binds = mirror.take_binds().unwrap();
+        assert_eq!(mappings(&binds.binds), [(0, 0, 0)]);
+        let (buffer, mark_binds) = binds.marks.unwrap();
+        assert_eq!(buffer, vk::Buffer::from_raw(4));
+        assert_eq!(mappings(&mark_binds), [(0, 3, 0)]);
+        assert!(mirror.pending_binds_empty());
+        assert_eq!(mirror.pending_binds(), 0);
+        assert!(mirror.take_binds().is_none());
+    }
+
+    fn marks() -> MarksMap {
+        MarksMap {
+            buffer: vk::Buffer::from_raw(4),
+            size: 2 * PAGE + 15,
+            window: 8 * PAGE,
+            page: PAGE,
+            mem_type: 0,
+            sys_type: None,
+            blocks: Vec::new(),
+            next: MARKS_BLOCK,
+            bound: vec![0],
+            pending: PendingBinds::default(),
+            fills: Vec::new(),
+            bytes: 0,
+            slot: Default::default(),
+            free: Vec::new(),
+            tail: 2 * PAGE,
+            given_back: 0,
+        }
+    }
+
+    #[test]
+    fn pending_marks_keep_shared_pages_fills_and_dense_tail() {
+        let mut map = marks();
+        let window = map.window;
+        map.cover_pages(0, map.size, || Ok(vk::DeviceMemory::from_raw(1))).unwrap();
+        map.uncover_window(window, PAGE, |_, _| false);
+        assert_eq!(map.bytes, 3 * PAGE);
+        assert_eq!(mappings(&map.pending.take()), [(0, 1, 0), (1, 1, PAGE), (2, 1, 2 * PAGE)]);
+
+        map.uncover_window(window, PAGE, |_, _| false);
+        assert!(map.pending.is_empty());
+        assert_eq!(map.take_fills(), [(0, 2 * PAGE + 12)]);
+        let neighbour = window + PAGE;
+        map.uncover_window(window, PAGE, |lo, hi| (lo..hi).contains(&neighbour));
+        map.uncover_window(window + 2 * PAGE * 32, PAGE, |_, _| false);
+        assert_eq!(map.bytes, 3 * PAGE);
+
+        map.uncover_window(window, PAGE, |_, _| false);
+        assert_eq!(map.bytes, 2 * PAGE);
+        assert_eq!(map.given_back, 1);
+        assert_eq!(mappings(&map.pending.take()), [(0, 0, 0)]);
+    }
+
+    #[test]
+    fn pending_marks_failed_reclaim_keeps_the_unbind_until_a_slot_is_ready() {
+        let mut map = marks();
+        map.cover_pages(0, PAGE, || Ok(vk::DeviceMemory::from_raw(1))).unwrap();
+        assert_eq!(mappings(&map.pending.take()), [(0, 1, 0)]);
+        assert_eq!(map.take_fills(), [(0, PAGE)]);
+        map.uncover_window(map.window, PAGE, |_, _| false);
+
+        // Take page 0's old slot for page 1, and force the next claim to need a new block.
+        map.cover_pages(PAGE, 2 * PAGE, || panic!("a free slot is available")).unwrap();
+        map.next = MARKS_BLOCK;
+        let err = map.cover_pages(0, PAGE, || Err("allocation failed".into())).unwrap_err();
+        assert_eq!(err, "allocation failed");
+        assert_eq!(map.bytes, PAGE);
+        assert_eq!(map.bound, [0b10]);
+        assert_eq!(mappings(&map.pending.binds), [(0, 0, 0), (1, 1, 0)]);
+
+        map.cover_pages(0, PAGE, || Ok(vk::DeviceMemory::from_raw(2))).unwrap();
+        assert_eq!(map.bound, [0b11]);
+        assert_eq!(mappings(&map.pending.take()), [(1, 1, 0), (0, 2, 0)]);
+        assert_eq!(map.take_fills(), [(PAGE, PAGE), (0, PAGE)]);
     }
 }
 
@@ -3290,7 +3588,7 @@ impl Gpu {
         SPARSE_SYS[0].store(sys_type.unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
         let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         let pages = size.div_ceil(req.alignment);
-        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, sys_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), pages: 0, slot: std::collections::HashMap::new(), live: Vec::new(), free_by: Vec::new(), fill: None, block_bufs: Vec::new(), marks: None, zero: Vec::new() })
+        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, sys_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: PendingBinds::default(), pages: 0, slot: std::collections::HashMap::new(), live: Vec::new(), free_by: Vec::new(), fill: None, block_bufs: Vec::new(), marks: None, zero: Vec::new() })
     }
 
     /// The written-bit map of `size` bytes made sparse (`MarksMap`), its bytes from `dense_from`
@@ -3314,7 +3612,7 @@ impl Gpu {
         let pages = size.div_ceil(req.alignment);
         let sys_type = self.system_memory_type(req.memory_type_bits);
         SPARSE_SYS[1].store(sys_type.unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
-        let mut m = MarksMap { buffer, size, window, page: req.alignment, mem_type, sys_type, blocks: Vec::new(), next: MARKS_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), fills: Vec::new(), bytes: 0, slot: std::collections::HashMap::new(), free: Vec::new(), tail: dense_from, given_back: 0 };
+        let mut m = MarksMap { buffer, size, window, page: req.alignment, mem_type, sys_type, blocks: Vec::new(), next: MARKS_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: PendingBinds::default(), fills: Vec::new(), bytes: 0, slot: std::collections::HashMap::new(), free: Vec::new(), tail: dense_from, given_back: 0 };
         m.cover(self, dense_from, size)?;
         Ok(Some(m))
     }

@@ -669,6 +669,7 @@ fn twin_of(e: &Entry, image: vk::Image, memory: vk::DeviceMemory, twin: vk::Form
         device_value: e.device_value.clone(),
         sparse: None,
         srgb_pair: Some(twin),
+        class_list: None,
         dense: e.dense.clone(),
         image,
         memory,

@@ -1277,7 +1277,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 }
 
-fn storage_class_list(spec: &createinfo::CreateSpec, srgb_pair: Option<vk::Format>) -> Option<[vk::Format; 3]> {
+pub(super) fn storage_class_list(spec: &createinfo::CreateSpec, srgb_pair: Option<vk::Format>) -> Option<[vk::Format; 3]> {
     if spec.image_type != vk::ImageType::TYPE_2D {
         return None;
     }

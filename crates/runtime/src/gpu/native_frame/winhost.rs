@@ -895,6 +895,10 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
 }
 
 impl<D: WinDevice + 'static, M: WinMap + 'static> Windows for HostWindows<D, M> {
+    fn window_fragment(&self, r: GuestRange) -> Result<Option<(GuestRange, BufRef)>, &'static str> {
+        HostWindows::window_fragment(self, r)
+    }
+
     fn window(&self, r: GuestRange) -> Result<BufRef, &'static str> {
         self.core.window_impl(r)
     }

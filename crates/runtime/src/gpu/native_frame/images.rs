@@ -890,6 +890,8 @@ struct Entry {
     /// The sRGB twin of the image's format the image was made viewable as (`MUTABLE_FORMAT` and a format list of exactly the format and
     /// its twin, `images/create.rs`): an sRGB view of the image (`ViewKey::format`) can be made. None: it was not.
     srgb_pair: Option<vk::Format>,
+    /// DC3: R32 storage view formats admitted when this image was created (`images/create.rs` storage_class_list); None: no class list.
+    class_list: Option<[vk::Format; 3]>,
     /// The record of an image made dense by a named fallback of the sparse route (`images/sparse/dense.rs`, route C): None for every other image.
     dense: Option<sparse::dense::Dense>,
     image: vk::Image,
@@ -1540,7 +1542,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             stencil_absorbed: false, stencil_served: None, stencil_tiled: false, stencil_sw_mode: 0,
             depth_layout: None, depth_contents: None, samples: 1, msaa_storage: false, msaa_attach: false,
             feedback: Feedback::No, locations: false, cube_ok: spec.cube_ok, view2d_ok: spec.view2d_ok(),
-            device_value: Vec::new(), sparse: None, srgb_pair, dense: None,
+            device_value: Vec::new(), sparse: None, srgb_pair, class_list: create::storage_class_list(&spec, srgb_pair), dense: None,
         };
         let result = (|| {
             let key = ViewKey {

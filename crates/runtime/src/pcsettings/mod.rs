@@ -438,6 +438,10 @@ pub fn apply() {
         AA_XESS => "xess",
         _ => "off",
     }); }
+    // (Not waited for: an emptied draw draws nothing, and the title's jobs stopped for the counts
+    // in every frame: +9% at the slowest spot, 16 of 16 pairs (NATIVE-FINDINGS.md 2026-12-16).
+    // `DS_COUNT_STOP=1`: the title's own.)
+    convar::want("cullZeroIndexIndirectCalls", (std::env::var("DS_COUNT_STOP").ok().as_deref() != Some("1")).then_some(0));
     convar::want("r_bloomEnable", (get("Bloom") == Some(0)).then_some(0));
     let vignette_off = get("Vignette") == Some(0);
     convar::want("r_vignetteOverrideEnable", vignette_off.then_some(1));

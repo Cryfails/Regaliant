@@ -5,7 +5,6 @@
 - The frame rate is below 60 in the busiest places: about 35 to 45 fps at 1440p on the tested PC.
 - In a window on a 144 or 165 Hz screen the game shows an even 48 or 55 fps. Borderless or fullscreen with G-SYNC or FreeSync, or a 120 Hz screen, gives 60 ([more](settings.md#frame-rate-and-refresh-rate)).
 - A level's first arrival and some effects the first time they show can still pause briefly. On a slower PC the shader preparation takes longer than 20 minutes, and the launcher says how long.
-- The first start after the shader preparation can freeze for about 2 seconds at the studio logo.
 - Areas, bosses and the story were reached by the developer's shortcuts in testing. A full playthrough has not been made.
 - Water outside the Nexus can show bands. Some other rare picture faults are known.
 - A single black frame can flash as a load begins.

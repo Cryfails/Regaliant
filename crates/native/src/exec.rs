@@ -4416,6 +4416,7 @@ impl Exec {
                 self.dirty = false;
                 self.dirty_light = false;
                 self.gmark(cb, GK_BARRIER, 0);
+                self.handoff_deferred()?;
             }
             return Ok(cb);
         }

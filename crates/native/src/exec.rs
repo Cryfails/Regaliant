@@ -3069,7 +3069,7 @@ pub struct Exec {
     guard: Option<guard::Guard>,
     /// The picture's slots shared with another device (`share_open`).
     share: Option<share::Share>,
-    /// The probes' slots (`PROBE_SLOTS` of `PROBE_BYTES`) and those free.
+    /// The probes' slots (`PROBE_SLOTS` of at least `PROBE_BYTES`) and those free.
     probes: Buffer,
     probe_free: Vec<usize>,
     /// GPU timestamps at each command buffer's start and end (`Stats::gpu_busy_ns`): the query
@@ -3229,7 +3229,10 @@ impl Exec {
         let gds = gpu.buffer(rdna::translate::GDS_BYTES as u64, true)?;
         let watch = gpu.buffer(4 * rdna::translate::WATCHDOG_DWORDS as u64, true)?;
         let debug = gpu.buffer(4096, true)?;
-        let probes = gpu.buffer(PROBE_SLOTS as u64 * PROBE_BYTES, true)?;
+        // Research captures reserve wider slots at startup. Their stride stays fixed
+        // even if recording is toggled with outstanding probes.
+        let stride = if std::env::var_os("DS_NATIVE_READ_RANGES").is_some() { 8192 } else { PROBE_BYTES };
+        let probes = gpu.buffer(PROBE_SLOTS as u64 * stride, true)?;
         unsafe {
             std::ptr::write_bytes(gds.ptr, 0, rdna::translate::GDS_BYTES as usize);
             std::ptr::write_bytes(watch.ptr, 0, 4 * rdna::translate::WATCHDOG_DWORDS as usize);
@@ -6390,12 +6393,18 @@ impl Exec {
         Ok(())
     }
 
-    /// Copies `len` (at most `PROBE_BYTES`) mirror bytes at `guest` into a probe slot after the
+    /// Maximum bytes per slot and number of unreserved slots.
+    pub fn probe_capacity(&self) -> (u64, usize) {
+        (self.probes.size / PROBE_SLOTS as u64, self.probe_free.len())
+    }
+
+    /// Copies `len` (at most one slot) mirror bytes at `guest` into a probe slot after the
     /// work recorded before it, without waiting for it (`read` waits for all of it): the slot,
     /// and the timeline value once its bytes are there (`done`; `probe_bytes`, then
     /// `probe_release`).
     pub fn probe(&mut self, guest: u64, len: u64) -> Result<(usize, u64), String> {
-        if len > PROBE_BYTES || !self.mirror.contains(guest, len) {
+        let stride = self.probe_capacity().0;
+        if len > stride || !self.mirror.contains(guest, len) {
             return Err(format!("a probe of {len} bytes at {guest:#x}"));
         }
         let slot = self.probe_free.pop().ok_or("no probe slot free")?;
@@ -6407,7 +6416,7 @@ impl Exec {
                 return Err(e);
             }
         };
-        unsafe { self.rc.cmd_copy_buffer(cb, self.mirror.buffer, self.probes.buffer, &[vk::BufferCopy { src_offset: guest - self.mirror.base, dst_offset: slot as u64 * PROBE_BYTES, size: len }]) };
+        unsafe { self.rc.cmd_copy_buffer(cb, self.mirror.buffer, self.probes.buffer, &[vk::BufferCopy { src_offset: guest - self.mirror.base, dst_offset: slot as u64 * stride, size: len }]) };
         self.need_full();
         // (The next submission signals the value after this one's, or the one after that when
         // a bind comes first. With the lanes' join, the next join's value, `done`.)
@@ -6419,7 +6428,8 @@ impl Exec {
 
     /// A probe's bytes (its value done).
     pub fn probe_bytes(&self, slot: usize, len: usize) -> Vec<u8> {
-        unsafe { std::slice::from_raw_parts(self.probes.ptr.add(slot * PROBE_BYTES as usize), len.min(PROBE_BYTES as usize)).to_vec() }
+        let stride = self.probe_capacity().0 as usize;
+        unsafe { std::slice::from_raw_parts(self.probes.ptr.add(slot * stride), len.min(stride)).to_vec() }
     }
 
     pub fn probe_release(&mut self, slot: usize) {

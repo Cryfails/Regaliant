@@ -1905,7 +1905,7 @@ fn keep(p: Box<Prog>) -> (&'static Prog, &'static Writer<'static>) {
 static AHEAD: Mutex<Option<HashMap<(u64, u8, u16), (Box<Prog>, usize)>>> = Mutex::new(None);
 /// The programs the walk has met (none is decoded ahead then).
 static MET: Mutex<Option<std::collections::HashSet<(u64, u8, u16)>>> = Mutex::new(None);
-static AHEAD_TX: OnceLock<Option<std::sync::mpsc::Sender<(u64, u8, u16)>>> = OnceLock::new();
+static AHEAD_TX: OnceLock<Option<std::sync::mpsc::Sender<((u64, u8, u16), Instant)>>> = OnceLock::new();
 /// Programs decoded ahead, those the walk took, those not decodable, those the walk took whose
 /// code had changed since (decoded again), and the time decoding ahead (ns).
 pub(crate) static AHEAD_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
@@ -1941,7 +1941,8 @@ fn note_made_gfx(id: u64) {
 }
 
 /// A program the title made or the walk met noted by its kind (0 compute, the draws' stages else).
-fn note_made(kind: u8, id: u64) {
+fn note_made(kind: u8, id: u64, activated: Instant) {
+    super::prep::activate(id, activated);
     if kind == 0 {
         note_made_cs(id);
     } else {
@@ -2048,22 +2049,23 @@ pub(crate) fn created(addr: u64, kind: u8, rsrc2: u32) {
     if kind > 2 || !decode_ahead_on() {
         return;
     }
+    let activated = Instant::now();
     let key = (addr, kind, user_count(kind, rsrc2));
     let tx = AHEAD_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<(u64, u8, u16)>();
+        let (tx, rx) = std::sync::mpsc::channel::<((u64, u8, u16), Instant)>();
         std::thread::Builder::new()
             .name("native-decode-ahead".into())
             .spawn(move || {
                 unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL) };
                 use std::sync::atomic::Ordering::Relaxed;
-                for key in rx {
+                for (key, activated) in rx {
                     if MET.lock().as_ref().is_some_and(|m| m.contains(&key)) || AHEAD.lock().as_ref().is_some_and(|m| m.contains_key(&key)) {
                         continue;
                     }
                     let t = Instant::now();
                     match read_and_make(key.1, key.0, key.2) {
                         Ok((mut p, end)) => {
-                            note_made(key.1, p.id);
+                            note_made(key.1, p.id, activated);
                             p.insts = Vec::new();
                             AHEAD.lock().get_or_insert_with(HashMap::new).insert(key, (Box::new(p), end));
                             AHEAD_STATS[0].fetch_add(1, Relaxed);
@@ -2079,7 +2081,7 @@ pub(crate) fn created(addr: u64, kind: u8, rsrc2: u32) {
             .map(|_| tx)
     });
     if let Some(tx) = tx {
-        let _ = tx.send(key);
+        let _ = tx.send((key, activated));
     }
 }
 
@@ -2144,7 +2146,7 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
         }
     }
     if let Ok((p, _)) = &made {
-        note_made(kind, p.id);
+        note_made(kind, p.id, Instant::now());
         // (`DS_NATIVE_PROG_ADDRS=1` (diagnosis): each pixel program's code address as it is made,
         // to name a pass found by its draws' hashes by its address, as `POST_PROGS` does.)
         if kind == 1 && prog_addrs() {

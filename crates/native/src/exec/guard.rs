@@ -920,8 +920,9 @@ mod tests {
         let ring = gpu.buffer_cached(u64::from(ring_words) * 4).unwrap().0;
         let wanted = gpu.buffer(4, true).unwrap();
         let table = gpu.buffer(8, true).unwrap();
-        let src = gpu.buffer(16384, true).unwrap();
-        let dst = gpu.buffer_cached(16384).unwrap().0;
+        // Leave space to offset either base by one dword in the alignment cases.
+        let src = gpu.buffer(16400, true).unwrap();
+        let dst = gpu.buffer_cached(16400).unwrap().0;
         let bindings = [
             Binding { binding: 0, kind: BindingKind::Marks },
             Binding { binding: 1, kind: BindingKind::Debug },
@@ -934,11 +935,13 @@ mod tests {
         let (pool, set) = gpu.buffer_set(sl, &binds).unwrap();
         let scalar = gpu.compute_pipeline(&k::native_wb_gather(), layout).unwrap().0;
         let dense = gpu.compute_pipeline(&k::native_wb_gather_for(sg.subgroup_size, true), layout).unwrap().0;
-        let pc: Vec<_> = [1u32, src.address as u32, (src.address >> 32) as u32, 0].into_iter().flat_map(u32::to_le_bytes).collect();
-        for i in 0..4096 {
+        let wide = k::wb_vec4_for(sg.subgroup_size, true).map(|code| gpu.compute_pipeline(&code, layout).unwrap().0);
+        for i in 0..4100 {
             unsafe { src.ptr.cast::<u32>().add(i).write(0x4200_0000 + i as u32) };
         }
-        let run = |pipe, mask: &[u32; 32], imported: bool, want: bool, count: u32, full: bool| {
+        let run = |pipe, mask: &[u32; 32], imported: bool, want: bool, count: u32, full: bool, offsets: (u64, u64)| {
+            let base = src.address + offsets.0;
+            let pc: Vec<_> = [1u32, base as u32, (base >> 32) as u32, 0].into_iter().flat_map(u32::to_le_bytes).collect();
             let m = marks.ptr.cast::<u32>();
             let at = |i: u32| unsafe { m.add(i as usize) };
             let list = [count, 1, 1, u32::MAX, 3];
@@ -951,8 +954,8 @@ mod tests {
                 std::ptr::write_bytes(ring.ptr, 0, ring.size as usize);
                 ring.ptr.cast::<u32>().add(1).write(if full { 0 } else { 1 });
                 wanted.ptr.cast::<u32>().write(if want { 8 } else { 0 });
-                table.ptr.cast::<u64>().write(if imported { dst.address } else { 0 });
-                std::ptr::write_bytes(dst.ptr, 0xcd, 16384);
+                table.ptr.cast::<u64>().write(if imported { dst.address + offsets.1 } else { 0 });
+                std::ptr::write_bytes(dst.ptr, 0xcd, 16400);
             }
             gpu.run(|dev, cb| unsafe {
                 dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
@@ -966,7 +969,7 @@ mod tests {
                 heads.extend_from_slice(std::slice::from_raw_parts(at(k::MARK_LIST_AT), 5));
                 heads.push(at(k::MARK_PAGE_BITS_AT).read());
                 heads.extend_from_slice(std::slice::from_raw_parts(at(96), 32));
-                let direct = std::slice::from_raw_parts(dst.ptr.cast::<u32>(), 4096).to_vec();
+                let direct = std::slice::from_raw_parts(dst.ptr.cast::<u32>(), 4100).to_vec();
                 let records = std::slice::from_raw_parts(ring.ptr, ring.size as usize).to_vec();
                 ((direct, records, heads), at(k::MARK_DENSE_AT).read())
             }
@@ -976,14 +979,25 @@ mod tests {
         missing[31] ^= 1 << 31;
         let mut sparse = [0; 32];
         sparse[17] = 1 << 9;
+        let mut mixed = all;
+        mixed[3] = 0x7fff_ffff;
+        mixed[4] = 0xffff_fffe;
+        mixed[18] = 0;
+        mixed[24] = 0x5555_aaaa;
         for (mask, imported, want, count, full, hits) in [
+            (mixed, true, true, 1, false, 0), (mixed, false, true, 1, false, 0),
             (all, true, false, 1, false, 1), (missing, true, true, 1, false, 0),
             (sparse, true, true, 1, false, 0), ([0; 32], true, true, 1, false, 0),
             (all, true, true, 0, false, 0), (all, false, true, 1, false, 0),
             (sparse, false, true, 1, true, 0), (all, false, false, 1, false, 0),
         ] {
-            let (expected, zero) = run(scalar, &mask, imported, want, count, full);
-            let (actual, seen) = run(dense, &mask, imported, want, count, full);
+            let (expected, zero) = run(scalar, &mask, imported, want, count, full, (0, 0));
+            let (actual, seen) = run(dense, &mask, imported, want, count, full, (0, 0));
+            if let Some(pipe) = wide {
+                let (vector, fast) = run(pipe, &mask, imported, want, count, full, (0, 0));
+                assert!(vector == expected, "WB_VEC4 bytes, records, heads or marks differ");
+                assert_eq!(fast, hits);
+            }
             assert_eq!((zero, seen), (0, hits));
             assert_eq!(actual.0, expected.0);
             assert!(actual.1 == expected.1, "ring or landed list differs");
@@ -994,6 +1008,17 @@ mod tests {
                     assert_eq!(actual.0[3072 + i], if marked { 0x4200_0c00 + i as u32 } else { 0xcdcd_cdcd });
                 }
             }
+        }
+        if let Some(pipe) = wide {
+            for offsets in [(4, 0), (0, 4), (4, 4)] {
+                for mask in [&all, &mixed] {
+                    let (expected, _) = run(scalar, mask, true, false, 1, false, offsets);
+                    let (actual, fast) = run(pipe, mask, true, false, 1, false, offsets);
+                    assert!(actual == expected, "WB_VEC4 differs at {offsets:?}");
+                    assert_eq!(fast, 0);
+                }
+            }
+            unsafe { gpu.device.destroy_pipeline(pipe, None) };
         }
         unsafe {
             gpu.device.destroy_pipeline(scalar, None);
@@ -1029,7 +1054,8 @@ mod tests {
     fn the_guard_kernel_validates() {
         use spirv_tools::val::Validator;
         let val = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2));
-        for module in [guard_spirv(), build(true).unwrap(), rdna::kernels::native_wb_gather_for(32, true)] {
+        for module in [guard_spirv(), build(true).unwrap(), rdna::kernels::native_wb_gather_for(32, true),
+                       rdna::kernels::wb_vec4_for(32, true).unwrap()] {
             if let Err(e) = val.validate(module, None) {
                 panic!("executor kernel does not validate: {e}");
             }

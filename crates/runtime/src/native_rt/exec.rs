@@ -9672,6 +9672,7 @@ fn predict() -> bool {
 
 /// A prediction checked by probes (`Run::poll_probes`).
 enum ProbeWhat {
+    ReadRange(String),
     /// An image fill: the image and writer, whether its memory was predicted zero.
     Fill((crate::gpu::images::ImageKey, u64), bool),
     /// A fast clear: the metadata address and writer, the uniform word predicted.
@@ -9697,6 +9698,44 @@ fn first_read_on(hash: u64) -> bool {
     V.get_or_init(|| std::env::var("DS_NATIVE_FIRST_READ").unwrap_or_default().split([',', '+']).filter_map(|t| u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok()).collect()).contains(&hash)
 }
 const FIRST_READ_MAX: u64 = 24;
+
+// Research only. FIRST_READ arms the window. READ_RANGES selects complete
+// buffers by program:resource+program:resource on that first title flip.
+static READ_WINDOW: AtomicBool = AtomicBool::new(false);
+pub fn set_read_window(on: bool) {
+    READ_WINDOW.store(on, Ordering::Relaxed);
+}
+
+fn parse_read_ranges(spec: &str) -> Vec<(u64, usize)> {
+    spec.split('+').filter_map(|item| {
+        let (hash, index) = item.split_once(':')?;
+        Some((u64::from_str_radix(hash, 16).ok()?, index.parse().ok()?))
+    }).collect()
+}
+
+fn read_ranges() -> &'static [(u64, usize)] {
+    static RANGES: OnceLock<Vec<(u64, usize)>> = OnceLock::new();
+    RANGES.get_or_init(|| parse_read_ranges(&std::env::var("DS_NATIVE_READ_RANGES").unwrap_or_default()))
+}
+
+fn read_blocks(base: u64, size: u64, stride: u64, free: usize) -> Option<Vec<(u64, u64)>> {
+    if base % 4 != 0 || size == 0 || size % 4 != 0 || size > 2 << 20 || stride < 4 || stride % 4 != 0
+        || size.div_ceil(stride) > free as u64 || base.checked_add(size).is_none() {
+        return None;
+    }
+    Some((0..size).step_by(stride as usize).map(|i| (base + i, stride.min(size - i))).collect())
+}
+
+#[test]
+fn read_window_cpu() {
+    assert_eq!(parse_read_ranges("a:0+zz:3+f:5+2:1:2"), [(10, 0), (15, 5)]);
+    assert_eq!(read_blocks(4, 20, 8, 3).unwrap(), [(4, 8), (12, 8), (20, 4)]);
+    assert_eq!(read_blocks(0, 0x168000, 8192, 180).unwrap().len(), 180);
+    for (base, size, stride, free) in [(4,20,8,2), (1,8,8,1), (0,0,8,1), (0,5,8,1), (0,4,0,1),
+        (0,4,6,1), (u64::MAX-3,8,8,1), (0,0x200004,8192,1024)] {
+        assert!(read_blocks(base, size, stride, free).is_none());
+    }
+}
 
 struct ProbeCheck {
     what: ProbeWhat,
@@ -14924,6 +14963,8 @@ struct LStats {
     /// `first_read_on`'s dispatches read, and whether the first with a large range came.
     first_reads: u64,
     first_read_started: bool,
+    first_read_flip: u64,
+    read_seq: u64,
 }
 
 /// Whether the mirror's block `g` (of `per` pages) holds GPU results guest memory does not hold
@@ -22447,6 +22488,20 @@ impl Lister {
             }
             self.stats.probes_checked += 1;
             match c.what {
+                ProbeWhat::ReadRange(name) => {
+                    use std::io::Write;
+                    let write = || -> std::io::Result<()> {
+                        let home = std::env::var_os("DSPORT_HOME").ok_or_else(|| std::io::Error::other("no capture home"))?;
+                        let mut file = std::fs::File::create_new(std::path::PathBuf::from(home).join(&name))?;
+                        for block in &bytes {
+                            file.write_all(block.as_deref().ok_or_else(|| std::io::Error::other("missing probe block"))?)?;
+                        }
+                        Ok(())
+                    };
+                    if let Err(e) = write() {
+                        crate::warn!("native exec: incomplete read window {name}: {e}");
+                    }
+                }
                 ProbeWhat::Fill(dk, predicted) => {
                     let zero = bytes.iter().all(|b| b.as_ref().is_some_and(|b| b.iter().all(|&x| x == 0)));
                     if zero != predicted {
@@ -24842,14 +24897,32 @@ impl Lister {
         }
         // (`DS_NATIVE_FIRST_READ`: the program's ranges of 64 KiB to 1 MiB probed before it runs,
         // without waiting, beside guest memory's bytes now.)
-        if first_read_on(d.prog.hash) && self.stats.first_reads < FIRST_READ_MAX {
+        let first = self.stats.first_reads < FIRST_READ_MAX && first_read_on(d.prog.hash);
+        let capture = (first || (self.stats.first_read_started && self.stats.first_read_flip == self.img.title_flip))
+            && READ_WINDOW.load(Ordering::Relaxed) && read_ranges().iter().any(|&(h, _)| h == d.prog.hash);
+        if first || capture {
             let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
-            // (From the first dispatch with a range of 64 KiB or more on, the level's first pass:
-            // a menu's passes with small ranges alone are left out.)
-            if ranges.iter().any(|&(_, base, size)| (0x10000..=0x100000).contains(&size) && self.ex.mirror.contains(base, size)) {
+            if first && !self.stats.first_read_started && ranges.iter().any(|&(_, base, size)| (0x10000..=0x100000).contains(&size) && self.ex.mirror.contains(base, size)) {
                 self.stats.first_read_started = true;
+                self.stats.first_read_flip = self.img.title_flip;
             }
-            if self.stats.first_read_started {
+            if capture && self.stats.first_read_started && self.stats.first_read_flip == self.img.title_flip {
+                self.stats.read_seq += 1;
+                let seq = self.stats.read_seq;
+                let h = d.prog.hash;
+                for &(r, base, size) in &ranges {
+                    if !read_ranges().contains(&(h, r)) { continue; }
+                    let name = format!("ar2-{seq}-{h:016x}-{base:x}-{r}.bin");
+                    let (stride, free) = self.ex.probe_capacity();
+                    if let Some(blocks) = read_blocks(base, size, stride, free).filter(|_| in_span(base, size) && self.ex.mirror.contains(base, size)) {
+                        crate::info!("native exec: read window {name} size {size} flip {}", self.img.title_flip);
+                        self.check_later(ProbeWhat::ReadRange(name), &blocks);
+                    } else {
+                        crate::warn!("native exec: read window skipped {name} size {size}");
+                    }
+                }
+            }
+            if first && self.stats.first_read_started {
                 self.stats.first_reads += 1;
                 for (r, base, size) in ranges {
                     // (A range under 64 KiB, a count or a header, read whole up to 256 bytes.)
@@ -26196,6 +26269,7 @@ fn assets_pending() -> bool {
 }
 
 fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>) {
+    set_read_window(std::env::var("DS_NATIVE_READ_WINDOW").as_deref() == Ok("1"));
     let draining = Arc::new(AtomicBool::new(false));
     let mut boot = Instant::now();
     let _ = ::native::gpu::LOG.set(native_log);

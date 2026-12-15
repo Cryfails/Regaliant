@@ -9646,6 +9646,13 @@ pub fn set_read_bursts(on: bool) {
     READ_BURSTS.store(on, Ordering::Relaxed);
 }
 
+// Research only. Compare the walk's bindings and pre-placement record with
+// the guest ranges the first burst flip already rereads.
+static READ_BINDINGS: AtomicBool = AtomicBool::new(false);
+pub fn set_read_bindings(on: bool) {
+    READ_BINDINGS.store(on, Ordering::Relaxed);
+}
+
 // Research only. Read prefixes of extra bindings on the first burst flip.
 static READ_PREFIX: AtomicBool = AtomicBool::new(false);
 pub fn set_read_prefix(on: bool) {
@@ -9733,6 +9740,50 @@ fn read_targets() -> &'static [(u64, usize)] {
 fn read_track_ranges() -> &'static [(u64, usize)] {
     static TRACKS: OnceLock<Vec<(u64, usize)>> = OnceLock::new();
     TRACKS.get_or_init(|| parse_read_ranges(&std::env::var("DS_NATIVE_READ_TRACK").unwrap_or_default()))
+}
+
+fn read_binding_words(words: &[u32], start: usize) -> Option<&[u32]> {
+    words.get(start..start.checked_add(4)?)
+}
+
+#[test]
+fn read_bindings_cpu() {
+    let words = [1, 2, 3, 4, 5];
+    assert_eq!(read_binding_words(&words, 1), Some(&words[1..]));
+    assert_eq!(read_binding_words(&words, 2), None);
+    assert_eq!(read_binding_words(&words, usize::MAX), None);
+}
+
+fn log_read_bindings(d: &Disp, seq: u64, flip: u64, current: &[(usize, u64, u64)]) {
+    use rdna::translate::{res_info_offset, RES_INFO_DWORDS};
+    let h = d.prog.hash;
+    let words = d.rec.words();
+    let sources = d.rec.srcs();
+    let info_base = res_info_offset(&d.prog.plan);
+    let log = |r, walk: Option<(u64, u64)>, now: Option<(u64, u64)>| {
+        let gpu_resolved = d.w.gpu_resolved(r);
+        let info_at = (info_base + RES_INFO_DWORDS * r as u32) as usize;
+        let address = read_binding_words(words, d.w.address_entry(r));
+        let info = read_binding_words(words, info_at);
+        crate::info!("native exec: read binding {seq} {h:016x} flip {flip} r{r} walk {walk:x?} current {now:x?} gpu_resolved {gpu_resolved} preplace_addr {address:08x?} preplace_info {info:08x?}");
+    };
+    for &(r, base, size) in current {
+        let walk = sources.ranges.iter().find(|e| e.0 == r).map(|&(_, a, n)| (a, n));
+        log(r, walk, Some((base, size)));
+    }
+    for &(r, base, size) in &sources.ranges {
+        if !current.iter().any(|e| e.0 == r) {
+            log(r, Some((base, size)), None);
+        }
+    }
+    if !d.own_loads.is_empty() || !sources.gpu.is_empty() {
+        // Share the 16 entries so both kinds are visible when both exist.
+        let own_count = d.own_loads.len().min(16 - sources.gpu.len().min(8));
+        let gpu_count = sources.gpu.len().min(16 - own_count);
+        let own = &d.own_loads[..own_count];
+        let gpu = &sources.gpu[..gpu_count];
+        crate::info!("native exec: read binding loads {seq} {h:016x} flip {flip} own_loads {own:x?} gpu {gpu:x?}");
+    }
 }
 
 fn read_recopy_overlap(run: (u64, u64), tracked: (u64, u64)) -> Option<(u64, u64)> {
@@ -25031,6 +25082,9 @@ impl Lister {
                 self.stats.read_seq += 1;
                 let seq = self.stats.read_seq;
                 let h = d.prog.hash;
+                if bursts && flip == self.stats.first_read_flip && READ_BINDINGS.load(Ordering::Relaxed) {
+                    log_read_bindings(&d, seq, flip, &ranges);
+                }
                 let prefixes = if bursts && flip == self.stats.first_read_flip && READ_PREFIX.load(Ordering::Relaxed) {
                     read_prefixes()
                 } else {
@@ -26436,6 +26490,7 @@ fn assets_pending() -> bool {
 }
 
 fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>) {
+    set_read_bindings(std::env::var("DS_NATIVE_READ_BINDINGS").as_deref() == Ok("1"));
     set_read_bursts(std::env::var("DS_NATIVE_READ_BURSTS").as_deref() == Ok("1"));
     set_read_prefix(std::env::var("DS_NATIVE_READ_PREFIX").as_deref() == Ok("1"));
     set_read_recopy(std::env::var("DS_NATIVE_READ_RECOPY").as_deref() == Ok("1"));

@@ -1,3 +1,52 @@
+## Performance fork notes (based on Regaliant 0.2.1)
+
+This branch is upstream Regaliant 0.2.1 plus performance work. Nothing here changes what the game draws. The same commands run with the same results, only scheduled and prepared better.
+
+### What changed
+
+**Stutter (the biggest win)**
+- Graphics and compute pipelines the game has used before are now built ahead of time, before the draw or dispatch that needs them. Before this, a warm run still built about 550 pipelines at draw time (about 1 second of stalls in total). Now about 1 graphics and 10 compute pipelines are built at draw time. The worst frame while turning in Boletarian Palace dropped from about 38 ms to about 25 ms.
+- Pipeline recipes are learned and kept between runs, and readiness work is given priority.
+- Prepared pipelines stay usable during level loads (this fixes a hang).
+
+**Texture streaming**
+- Streamed texture parts are prepared before their first fill, and their views are registered ahead of use.
+- Pending sparse buffer changes are indexed instead of searched.
+
+**Command submission**
+- Finished command lists are handed to the recorder once per lane and submission.
+- An idle submitter sends long ready stretches of work early, and can take a second ready stretch per frame.
+- Executor labels live in bounded tables, and cold memory mirror pages are retired in small slices instead of all at once.
+
+**GPU transfers**
+- Redundant transfers are skipped, and display targets are lent out until their next write.
+- VK_KHR_maintenance8 is used where the driver offers it, for direct color-to-depth copies.
+
+**Translated shaders**
+- Identical integer address math and range checks are shared in compute shaders.
+- Fixed command record reads are reused along paths that always run them.
+- Buffer reads fetch a second word only when the bytes cross a word boundary, share one alignment branch, and use the real format width.
+
+**Diagnostics**
+- The stall watch now works when only the native renderer presents, and stall reports include the pipeline workers.
+
+### Measured results
+
+4K output, Ultra, RTX 4090, same walk route each run (fps):
+
+| | 1-1 standing | 1-1 turning | 4-2 standing | 4-2 turning |
+|---|---|---|---|---|
+| Upstream 0.2.1, native | 53.8 | 54.2 | 59.9 | 60.6 |
+| This branch, native | 55.5 to 56.7 | 56.1 to 57.2 | 62.1 to 62.5 | 63.5 to 63.7 |
+| This branch, DLSS Balanced | 64 to 66 | 66 to 68 | 76 to 78 | 77 to 80 |
+| This branch, DLSS Performance | 67.0 | 68.2 | 79.3 | 81.4 |
+
+- With DLSS Balanced or Performance, 4-2 holds 60 fps with no frames over 16.7 ms.
+- In 1-1, DLSS still has 2 to 6 % of frames slightly over 16.7 ms (most at 17 to 18 ms).
+- Native 4K Ultra in 1-1 is limited by the game's own GPU work, and does not yet hold 60 fps.
+
+Work on the remaining 1-1 frame drops is ongoing.
+
 <p align="center"><img src="assets/regaliant-logo.png" alt="Regaliant" width="560"></p>
 
 <p align="center">

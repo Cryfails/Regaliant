@@ -2309,8 +2309,8 @@ impl Exec {
         if depth.is_some() {
             self.gfx_lane()?;
         }
-        self.need_full();
-        let cb = self.cb()?;
+        let clear = super::hazard::Clear::new(img.image, first, count);
+        let (cb, track) = self.clear_commands(clear)?;
         let f = img.desc.format;
         let aspect = match depth {
             Some(_) if matches!(f, vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT | vk::Format::D16_UNORM_S8_UINT) => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
@@ -2325,7 +2325,7 @@ impl Exec {
                 _ => {}
             }
         }
-        self.need_full();
+        self.after_clear(clear, track);
         self.stats.clears += 1;
         Ok(())
     }

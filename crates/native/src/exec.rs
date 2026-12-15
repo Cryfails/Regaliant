@@ -18,7 +18,7 @@ use crate::record::Writer;
 mod gfx;
 mod guard;
 mod hazard;
-pub use hazard::set_br_hazards;
+pub use hazard::{set_br_clears, set_br_hazards};
 mod share;
 mod images;
 mod defer;
@@ -4138,6 +4138,7 @@ impl Exec {
     /// What is recorded next waits for everything recorded before (a full barrier).
     #[track_caller]
     fn need_full(&mut self) {
+        self.hazards.end_clear_batch();
         self.hazards.soft = false;
         if !self.dirty || self.dirty_light {
             if barrier_sites_on() {
@@ -4158,6 +4159,7 @@ impl Exec {
     /// the wait is the wait's own (`order`).
     #[track_caller]
     fn need_light(&mut self) {
+        self.hazards.end_clear_batch();
         self.hazards.soft = false;
         if !self.dirty {
             self.dirty_light = true;
@@ -5224,6 +5226,7 @@ impl Exec {
 
     /// Submits the current lane's work recorded so far.
     fn flush_lane(&mut self) -> Result<(), String> {
+        self.hazards.invalidate();
         self.invalidate_uploads();
         if let Some(cb) = self.cb {
             self.end_pass(cb);

@@ -17,10 +17,15 @@ use std::sync::{
 };
 
 static BR_HAZARDS: AtomicBool = AtomicBool::new(false);
+static BR_CLEARS: AtomicBool = AtomicBool::new(false);
 static INIT: Once = Once::new();
 
 pub(super) fn init() {
     INIT.call_once(|| {
+        BR_CLEARS.store(
+            std::env::var("DS_NATIVE_BR_CLEARS").as_deref() == Ok("1"),
+            Relaxed,
+        );
         BR_HAZARDS.store(
             std::env::var("DS_NATIVE_BR_HAZARDS").as_deref() == Ok("1"),
             Relaxed,
@@ -32,6 +37,34 @@ pub(super) fn init() {
 pub fn set_br_hazards(on: bool) {
     init();
     BR_HAZARDS.store(on, Relaxed);
+}
+
+/// The final full dependency of a clear batch is always pending.
+pub fn set_br_clears(on: bool) {
+    init();
+    BR_CLEARS.store(on, Relaxed);
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Clear {
+    image: vk::Image,
+    first: u32,
+    end: u32,
+}
+
+impl Clear {
+    pub(super) fn new(image: vk::Image, first: u32, count: u32) -> Self {
+        Self {
+            image,
+            first,
+            end: first.saturating_add(count),
+        }
+    }
+
+    // All levels. Treat depth and stencil as one even when only depth is cleared.
+    fn overlaps(self, other: Self) -> bool {
+        self.image == other.image && self.first < other.end && other.first < self.end
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -153,12 +186,18 @@ pub(super) struct Tracker {
     pub(super) known: bool,
     pub(super) soft: bool,
     ordered: usize,
+    clears: Vec<Clear>,
     history: Vec<Use>,
     next: Vec<Use>,
 }
 
 impl Tracker {
+    pub(super) fn end_clear_batch(&mut self) {
+        self.clears.clear();
+    }
+
     pub(super) fn invalidate(&mut self) {
+        self.end_clear_batch();
         self.known = false;
         self.soft = false;
         self.ordered = 0;
@@ -257,6 +296,63 @@ impl Tracker {
 }
 
 impl Exec {
+    /// A clear batch is bracketed by the original full dependencies.
+    /// Only another clear on this lane may use the open batch. Any
+    /// intervening cb_in, marker, order or flush terminates it.
+    #[track_caller]
+    pub(super) fn clear_commands(
+        &mut self,
+        clear: Clear,
+    ) -> Result<(vk::CommandBuffer, bool), String> {
+        let track = BR_CLEARS.load(Relaxed) && !self.serial;
+        if track
+            && self.full_pending()
+            && !self.hazards.clears.is_empty()
+            && self.hazards.clears.len() < 64
+        {
+            if let Some(cb) = self.cb {
+                if self.hazards.clears.iter().any(|c| c.overlaps(clear)) {
+                    let writes = [vk::MemoryBarrier::default()
+                        .src_access_mask(A::TRANSFER_WRITE)
+                        .dst_access_mask(A::TRANSFER_WRITE)];
+                    unsafe {
+                        self.rc.cmd_pipeline_barrier(
+                            cb,
+                            S::TRANSFER,
+                            S::TRANSFER,
+                            vk::DependencyFlags::empty(),
+                            &writes,
+                            &[],
+                            &[],
+                        )
+                    };
+                    self.stats.scoped_barriers += 1;
+                    if self.gprof.is_some() {
+                        let site = self.dirty_site;
+                        self.dirty_site = 2_000_000 + A::TRANSFER_WRITE.as_raw();
+                        self.gmark(cb, GK_BARRIER, 0);
+                        self.dirty_site = site;
+                    }
+                    // The global transfer dependency orders all earlier clears.
+                    self.hazards.end_clear_batch();
+                }
+                return Ok((cb, true));
+            }
+        }
+        self.need_full();
+        Ok((self.cb()?, track))
+    }
+
+    #[track_caller]
+    pub(super) fn after_clear(&mut self, clear: Clear, track: bool) {
+        if !self.full_pending() {
+            self.need_full();
+        }
+        if track {
+            self.hazards.clears.push(clear);
+        }
+    }
+
     /// Schedule one placed record from the lister. The normal dispatch
     /// path remains responsible for all ring, guard and batch lifetimes.
     #[allow(clippy::too_many_arguments)]
@@ -353,6 +449,20 @@ impl Exec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_layers_and_boundaries() {
+        use ash::vk::Handle;
+        let a = vk::Image::from_raw(1);
+        let all = Clear::new(a, 1, vk::REMAINING_ARRAY_LAYERS);
+        assert!(all.overlaps(Clear::new(a, 8, 2)));
+        assert!(!all.overlaps(Clear::new(a, 0, 1)));
+        assert!(!all.overlaps(Clear::new(vk::Image::from_raw(2), 1, 1)));
+        let mut t = Tracker::default();
+        t.clears.push(all);
+        t.invalidate();
+        assert!(t.clears.is_empty());
+    }
 
     #[test]
     fn alias_and_adjacent_ranges() {

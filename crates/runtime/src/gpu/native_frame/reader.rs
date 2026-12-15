@@ -1567,6 +1567,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
             }
             self.counts.packets += 1;
             self.cur_packet = cur;
+            self.note_wait_packet_cursor();
             let at = cur;
             // A packet of a buffer read as it executes: its payload read in place when the host gives it as one view
             // (every handler takes its arguments before it waits, so no copy is needed).

@@ -561,6 +561,7 @@ struct Written {
     wide: bool,
     /// The record sequence the write was booked at (0: not booked by the stream).
     rseq: u64,
+    slot: usize,
 }
 
 #[derive(Default)]
@@ -688,6 +689,7 @@ pub struct Spine {
     waiting_mask: AtomicU8,
     /// Changes while holding a queue lock whenever a reader enters or leaves a wait.
     wait_revision: AtomicU64,
+    wait_packet_cursor: [AtomicU64; MAX_QUEUES],
     fatal: OnceLock<&'static str>,
     #[cfg(test)]
     failure_line: OnceLock<String>,
@@ -814,6 +816,7 @@ impl Spine {
             flips: AtomicU64::new(0),
             waiting_mask: AtomicU8::new(0),
             wait_revision: AtomicU64::new(0),
+            wait_packet_cursor: [const { AtomicU64::new(0) }; MAX_QUEUES],
             fatal: OnceLock::new(),
             #[cfg(test)]
             failure_line: OnceLock::new(),
@@ -1691,7 +1694,7 @@ impl Spine {
         }
         h.last = Some(value);
         h.last_batch = (batch != 0).then_some(BatchPoint { slot, value: batch });
-        h.recent[h.n % HIST_DEPTH] = Written { value, wide, rseq };
+        h.recent[h.n % HIST_DEPTH] = Written { value, wide, rseq, slot };
         h.n += 1;
     }
 
@@ -2190,6 +2193,9 @@ impl Spine {
             let mut q = self.q(slot);
             for batch in run.iter() {
                 q.retired_order.game_batch(slot, batch);
+                if let Some(cmd) = batch.cmd {
+                    super::gamestamp::retire(slot, cmd);
+                }
             }
             q.done = q.done.max(last);
             // Pair with the blocked mask and the second readiness check in both submit paths.
@@ -2201,6 +2207,7 @@ impl Spine {
             self.advance_ct(slot, &mut q);
             self.wake_all();
         }
+        super::live::arena_progress_published(self, slot, last);
     }
 
     fn run_effect(&self, slot: usize, batch: u64, e: &Effect, rseq: u64, observed: Instant, acc: &mut QStats) {
@@ -2843,7 +2850,8 @@ impl Spine {
             self.q(slot).stats.met_now += 1;
             return WaitEnd::Met { polled: false };
         }
-        let read = || self.read_wait_word(&req);
+        let observation = super::effects::WaitObservation::default();
+        let read = || observation.read(|| self.read_wait_word(&req));
         if let Some(n) = waits::never_meets(req.func, req.wide, req.mask, req.reference) {
             self.q(slot).stats.t_compare += 1;
             return WaitEnd::Timeout(n);
@@ -2880,6 +2888,7 @@ impl Spine {
         let flips_at_start = self.flips.load(Ordering::Acquire);
         let mut next_scan = start;
         let mut next_report = start + self.cfg.report;
+        let mut first_report = true;
         let mut next_cycle = start + self.cfg.cycle_poll;
         let mut spins = 0u32;
         let mut compare_current = false;
@@ -2930,6 +2939,10 @@ impl Spine {
                 };
                 let flips_waited = self.flips.load(Ordering::Acquire).saturating_sub(flips_at_start);
                 if now >= next_report {
+                    if first_report {
+                        first_report = false;
+                        self.report_wait_snapshot("slow", slot, &req, observation.last());
+                    }
                     // One row at `report` (500 ms), then a slow repeat, so a stuck wait is seen and does not flood.
                     next_report = now + self.cfg.report.saturating_mul(6);
                     warn_rows(&format!(
@@ -2992,6 +3005,9 @@ impl Spine {
             }
             spins = spins.wrapping_add(1);
         };
+        if matches!(end, WaitEnd::Shutdown | WaitEnd::Failed(_)) {
+            self.report_wait_snapshot("shutdown", slot, &req, observation.last());
+        }
         if let Some(f) = flag {
             f.store(false, Ordering::SeqCst);
         }
@@ -3426,7 +3442,14 @@ pub(super) fn join_completion() -> Result<(), &'static str> {
         }
         worker.join().map_err(|_| "native_completion_worker_panicked")?;
     }
+    super::flipstats::report_exit(GLOBAL.get().and_then(|g| g.as_ref().ok()).map(|s| s.as_ref()));
     Ok(())
+}
+
+pub(crate) fn report_waits_at_exit() {
+    if let Some(spine) = GLOBAL.get().and_then(|g| g.as_ref().ok()) {
+        spine.report_active_waits_at_exit();
+    }
 }
 
 /// The process's spine and its completion worker, built on first use.

@@ -4327,6 +4327,11 @@ fn view_format_declared(e: &Entry, key: &ViewKey, format: vk::Format) -> bool {
     if format == e.format {
         return true;
     }
+    if key.purpose == Purpose::Storage
+        && createinfo::class_view_declared(e.format, e.class_list.as_ref().map(|list| &list[..]), format)
+    {
+        return true;
+    }
     // The unsigned integer view of the multisample kernels: a storage view of an image made with the storage use, or a colour attachment or sampled view
     // of one made for the attachment route (`msaaroute`).
     let storage = ((e.msaa_storage && key.purpose == Purpose::Storage) || (e.msaa_attach && matches!(key.purpose, Purpose::Color | Purpose::Sampled)))

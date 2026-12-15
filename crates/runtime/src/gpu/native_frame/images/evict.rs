@@ -669,6 +669,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let pending = self.retirement.evict.pending.clone();
             let (tx, rx) = mpsc::channel::<Job>();
             let spawned = std::thread::Builder::new().name("img-reaper".into()).spawn(move || {
+                super::super::flipstats::register_other_thread("img-reaper");
                 let mut free = free;
                 for job in rx {
                     let gone: Vec<(u32, u64, bool)> = job.dead.iter().map(|d| (d.ty, d.bytes, d.dedicated)).collect();

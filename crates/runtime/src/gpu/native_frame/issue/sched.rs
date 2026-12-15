@@ -2556,7 +2556,11 @@ pub fn walk<D: ReplayDiagnostics, P: PicturePolicy>(sh: &Arc<Shared<D, P>>, plan
             .enumerate()
             .map(|(qi, w)| {
                 let seed = seeds.iter().find(|(q, _)| *q == w.queue).map(|(_, s)| s);
-                std::thread::Builder::new().name(format!("issue-{}", queue_name(w.queue))).stack_size(16 << 20).spawn_scoped(scope, move || queue_thread::<D, P>(sh, qi, w, seed)).expect("spawn a queue thread")
+                let name = format!("issue-{}", queue_name(w.queue));
+                std::thread::Builder::new().name(name.clone()).stack_size(16 << 20).spawn_scoped(scope, move || {
+                    super::super::flipstats::register_other_thread(name);
+                    queue_thread::<D, P>(sh, qi, w, seed)
+                }).expect("spawn a queue thread")
             })
             .collect();
         handles.into_iter().map(|h| h.join().expect("a queue thread panicked")).collect()

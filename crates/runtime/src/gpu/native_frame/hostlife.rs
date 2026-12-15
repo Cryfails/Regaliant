@@ -172,6 +172,7 @@ impl Sink for HostSink {
         }
         // (The reporting thread is a game or completion thread that goes on meanwhile: the exit is its own thread.)
         let _ = std::thread::Builder::new().name("device-lost".into()).spawn(move || {
+            super::flipstats::register_other_thread("device-lost");
             std::thread::sleep(after);
             end_now(code, &reason);
         });

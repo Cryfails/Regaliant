@@ -373,9 +373,9 @@ pub struct StageIo {
     pub border_tables: Vec<(usize, Result<[u32; 4], crate::gpu::native_pass::rres_sampler::BorderTable>)>,
     /// Every sampling instruction: (image res, sampler res, plain image_sample*, MIMG dim).
     pub sample_uses: Vec<(usize, usize, bool, u32)>,
-    /// The same instructions by the class the S# proofs read (`images::minmax::SampleForms`: sample, gather, other, offsets, dim): (image res,
-    /// sampler res, the use). Empty for a stage made without the scan: every use is then read from `sample_uses` (plain = sample, else other).
-    pub sample_forms: Vec<(usize, usize, super::images::minmax::SampleForms)>,
+    /// Image instructions by resource and use. A row with no sampler is included so a compare copy cannot replace an image read by a load or query.
+    /// For sampler proofs, a stage made without the scan reads forms from `sample_uses`.
+    pub sample_forms: Vec<(usize, Option<usize>, super::images::minmax::SampleForms)>,
     /// Per plan resource: the image operations the stage applies to it (`images::image_uses`).
     pub image_uses: Vec<ImageUses>,
     /// The stage's own code, asked whether it names the instance-id VGPR (`FetchProof::names_instance_id`, a multi-instanced draw with an ids table).
@@ -611,7 +611,10 @@ impl StageIo {
         }).collect();
         let mut compare_pairs = Vec::new();
         let sample_forms: Vec<_> = tr.plan.inst_res.iter().filter_map(|(pc, &(img, smp))| {
-            let smp = smp?;
+            use rdna::analysis::ResKind;
+            if !matches!(tr.plan.resources.get(img).map(|r| r.kind), Some(ResKind::Image | ResKind::ImageTable)) {
+                return None;
+            }
             let ins = insts.binary_search_by_key(pc, |i| i.pc).ok().map(|k| &insts[k]);
             let mut forms = super::images::minmax::SampleForms::default();
             forms.add(ins.and_then(|i| i.name()), ins.map_or(u32::MAX, |i| i.mimg_dim()));
@@ -879,6 +882,67 @@ pub(super) fn instance_of_header(h: u64, kind: u8, rd32: &dyn Fn(u64) -> Option<
 /// 14 and 15, is not one) and the Dim is anything but Buffer. 1D and 1D array T#s (8, 12) are not built as images.
 pub(crate) fn compare_view_type(ty: u32) -> bool {
     matches!(ty, 9 | 11 | 13)
+}
+
+/// A compare-capable source keeps its own view. Otherwise take a private depth view before opening rendering.
+fn compare_draw_view(
+    cx: &mut Ctx<'_>, pair: &StagePair, words: [u32; 8], form: ViewForm, source: Surface,
+) -> Result<Option<Surface>, &'static str> {
+    use super::images::native_sampler::{CompareCopyRoute, compare_copy_route, process_copy_offer};
+
+    // The null descriptor has no Vulkan image view to validate.
+    if source.is_null() {
+        return Ok(None);
+    }
+    if !compare_view_type(words[3] >> 28) {
+        return Err(refusal::COMPARE_SAMPLER_NOT_DEPTH);
+    }
+    let red = (words[3] & 7) == 4;
+    if cx.images.depth_compare_format(source.format) {
+        if !red && !super::images::is_unbound_base(Tsharp::decode(&words).base) {
+            return Err(refusal::COMPARE_SAMPLER_SWIZZLE);
+        }
+        return Ok(None);
+    }
+    if source.aspect == vk::ImageAspectFlags::DEPTH {
+        return Err(refusal::COMPARE_SAMPLER_FORMAT);
+    }
+    let route = compare_copy_route(source.format, source.aspect, process_copy_offer())?;
+    if matches!(route, CompareCopyRoute::Convert { .. })
+        && [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|stage| stage.plain_image_binding(words, form))
+    {
+        return Err(refusal::COMPARE_ON_COLOR_FORMAT);
+    }
+    if !red {
+        return Err(refusal::COMPARE_SAMPLER_SWIZZLE);
+    }
+    let copy = cx.images.compare_snapshot(&mut cx.io, &words, source)?.ok_or(refusal::COMPARE_ON_COLOR_FORMAT)?;
+    Ok(Some(copy))
+}
+
+#[cfg(test)]
+#[test]
+fn n23int5_draw_compare_copy_distinguishes_plain_uses_of_the_same_view() {
+    use super::images::minmax::SampleForms;
+
+    let words = [0x40, 0xc0700000, 0x0005c00b, 0x90900204, 0, 0x00700000, 0, 0];
+    let mut other = words;
+    other[0] = 0x80;
+    let mut io = StageIo::of_plan(0, &rdna::analysis::Plan::default(), false);
+    io.resources = vec![Resolved::Image(Tsharp::decode(&words)), Resolved::Image(Tsharp::decode(&other))];
+    let form = ImageUses::default().key_form();
+    io.sample_forms.push((0, Some(2), SampleForms { other: true, ..Default::default() }));
+    io.sample_forms.push((1, Some(2), SampleForms::plain()));
+    assert!(!io.plain_image_binding(words, form));
+    assert!(io.plain_image_binding(other, form));
+    io.sample_forms.push((0, None, SampleForms::default()));
+    assert!(io.plain_image_binding(words, form));
+    io.image_uses = vec![ImageUses { array_form: true, ..Default::default() }];
+    assert!(!io.plain_image_binding(words, form));
+    assert!(io.plain_image_binding(words, io.image_uses_of(0).key_form()));
+    io.resources[0] = Resolved::ImageTable(vec![None, Some(Tsharp::decode(&words))]);
+    io.sample_forms[2] = (0, Some(2), SampleForms { gather: true, ..Default::default() });
+    assert!(io.plain_image_binding(words, io.image_uses_of(0).key_form()));
 }
 
 /// The first instance a direct draw passes: the one form of the vertex stage (`stagedecode`): the stage reads its start
@@ -3678,7 +3742,7 @@ impl StageIo {
                 forms.add(plain.then_some("image_sample"), dim);
             }
         } else {
-            for (_, _, f) in self.sample_forms.iter().filter(|u| u.1 == smp && !self.empty_image_table(u.0)) {
+            for (_, _, f) in self.sample_forms.iter().filter(|u| u.1 == Some(smp) && !self.empty_image_table(u.0)) {
                 forms.sample |= f.sample;
                 forms.gather |= f.gather;
                 forms.other |= f.other;
@@ -3846,6 +3910,19 @@ impl StageIo {
     /// What the stage's instructions do with image resource `res`.
     fn image_uses_of(&self, res: usize) -> ImageUses {
         self.image_uses.get(res).copied().unwrap_or_default()
+    }
+
+    /// The group shares a sampled view by T# and form, including across stages and table entries.
+    fn plain_image_binding(&self, words: [u32; 8], form: ViewForm) -> bool {
+        self.sample_forms.iter().any(|&(res, sampler, uses)| {
+            (sampler.is_none() || uses.sample || uses.gather)
+                && self.image_uses_of(res).key_form() == form
+                && match self.resources.get(res) {
+                    Some(Resolved::Image(t)) => t.raw == words,
+                    Some(Resolved::ImageTable(entries)) => entries.iter().flatten().any(|t| t.raw == words),
+                    _ => false,
+                }
+        })
     }
 
     fn is_written(&self, res: usize) -> bool {
@@ -4110,7 +4187,7 @@ fn sampled_layout(depth: bool, held: Option<vk::ImageLayout>) -> (vk::ImageLayou
 
 /// What a bindless resource is bound as.
 enum Bound {
-    Sampled(vk::ImageView, vk::ImageLayout, super::bindless::Key),
+    Sampled(vk::ImageView, vk::ImageLayout, Option<super::bindless::Key>),
     Storage(vk::ImageView, super::bindless::Key),
     Sampler(vk::Sampler, super::bindless::Key),
     /// The null descriptor, element 0 of the array: a NULL stand-in of an unbound resource (`images::null_stand_in`).
@@ -4158,7 +4235,7 @@ fn bindless_index(program: &GraphicsProgram, stage: GfxStage, res: usize, what: 
     }
     let mut table = super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?;
     let slot = match what {
-        Bound::Sampled(view, layout, key) => table.sampled(view, layout, binding, Some(key))?,
+        Bound::Sampled(view, layout, key) => table.sampled(view, layout, binding, key)?,
         Bound::Storage(view, key) => table.storage(view, binding, Some(key))?,
         Bound::Sampler(sampler, key) => table.sampler(sampler, Some(key))?,
         Bound::Null => unreachable!("answered above"),
@@ -4167,6 +4244,20 @@ fn bindless_index(program: &GraphicsProgram, stage: GfxStage, res: usize, what: 
         return Err(super::bindless::BINDING_DIFFERS);
     }
     Ok(slot.index)
+}
+
+fn comparison_table_slots(
+    binding: u32, classed: Option<[u32; 3]>, entries: &[super::bindless::TableEntry], copies: &[vk::ImageView],
+) -> Result<(Vec<u32>, Vec<(u32, String, u64)>), &'static str> {
+    use super::bindless;
+    let mut table = bindless::table().map_err(|_| bindless::UNAVAILABLE)?;
+    let mut slot_of = |view, layout, binding, key| {
+        table.sampled(view, layout, binding, (!copies.contains(&view)).then_some(key))
+    };
+    Ok(match classed {
+        Some(by_class) => bindless::table_block_classed(&by_class, entries, &mut slot_of),
+        None => bindless::table_block_with(binding, entries, &mut slot_of),
+    })
 }
 
 /// The table index of a formatted buffer resource read or written through a texel buffer view (`Form::Texel`): the view of the V#'s
@@ -5057,6 +5148,8 @@ struct Group {
     /// By the T# and the form it is read in (`ImageUses::key_form`: the one-layer 2D array of a 2D T#, or its own view): a draw that reads one T# in
     /// both forms has a view of each of the one image (the two views are told apart in the bindless table by `bindless::Purpose::array_of`).
     textures: Vec<(([u32; 8], ViewForm), Surface)>,
+    /// Private depth views used for compares. They have no guest bindless key.
+    compare_copies: Vec<vk::ImageView>,
     /// The `textures` that are the depth target's own image, read while the plane they sample is read-only.
     depth_read: Vec<[u32; 8]>,
     /// The planes of the depth target those textures sample.
@@ -11562,7 +11655,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         // The sRGB view of a force-degamma use is a view of its own, so a key of its own (`Purpose::srgb_of`).
                         let purpose = io.image_uses_of(res).view_purpose(purpose);
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, if s.is_null() { Bound::Null } else { Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, purpose)) }, Some(super::compute::image_num_class(Tsharp::decode(&t).format)?.code()))?;
+                            let key = (!group.compare_copies.contains(&s.view)).then(|| super::bindless::Key::tsharp(&t, purpose));
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, if s.is_null() { Bound::Null } else { Bound::Sampled(s.view, layout, key) }, Some(super::compute::image_num_class(Tsharp::decode(&t).format)?.code()))?;
                         } else {
                             stage_writes.push(if depth && !group.shared.contains(&s.image) { DescWrite::DepthRead { binding, view: s.view } } else { DescWrite::Image { binding, view: s.view, layout } });
                         }
@@ -11659,7 +11753,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         if lod_overflow {
                             super::lodfeed::taint(super::lodfeed::name::TABLE_OVERFLOW);
                         }
-                        let (indices, slot_failed) = self.dev.image_table_slots(binding, classed, &known)?;
+                        let (indices, slot_failed) = if group.compare_copies.is_empty() {
+                            self.dev.image_table_slots(binding, classed, &known)?
+                        } else {
+                            comparison_table_slots(binding, classed, &known, &group.compare_copies)?
+                        };
                         layout.entries(extent).write(&mut data, &indices);
                         failed.extend(slot_failed);
                         if !failed.is_empty() || entries.len() < tr::IMAGE_TABLE_LEN as usize {
@@ -12981,7 +13079,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             (None, None)
         };
         let mut grown = cx.images.grown();
-        let mut g = Group { vrs: None, vrs_tried: false, cb, rec: rec0, rendering: false, overlay_pass: None, area, targets: *tgt, colors, color_clears, replacement_slots, color_end: None, color_diagnostic: false, depth, depth_draw, depth_written: None, depth_clear, textures: Vec::new(), shared: Vec::new(), feedback: Vec::new(), loop_optimal: loop_on && self.dev.caps().feedback_loop_optimal, depth_loop: vk::ImageAspectFlags::empty(), feedback_t: Vec::new(), depth_general: false, depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, copy: None, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new(), depth_scratch: None, window: Vec::new() };
+        let mut g = Group { vrs: None, vrs_tried: false, cb, rec: rec0, rendering: false, overlay_pass: None, area, targets: *tgt, colors, color_clears, replacement_slots, color_end: None, color_diagnostic: false, depth, depth_draw, depth_written: None, depth_clear, textures: Vec::new(), compare_copies: Vec::new(), shared: Vec::new(), feedback: Vec::new(), loop_optimal: loop_on && self.dev.caps().feedback_loop_optimal, depth_loop: vk::ImageAspectFlags::empty(), feedback_t: Vec::new(), depth_general: false, depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, copy: None, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new(), depth_scratch: None, window: Vec::new() };
         // A depth or stencil copy reads a plane of the draw's own depth attachment: its sampled view, and the plane marked sampled so the group holds it read-only.
         if pair.copy {
             dbcopy::bind_view(&mut *cx.images, regs, tgt, &mut g)?;
@@ -13202,28 +13300,26 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 if !io.bindings.iter().any(|b| b.kind == BindingKind::CompareSampler(smp)) {
                     continue;
                 }
-                let t = io.texture(img)?;
-                let (_, surface) = g.textures.iter().find(|(k, _)| *k == (t, io.image_uses_of(img).key_form())).ok_or(refusal::COMPARE_SAMPLER)?;
-                // (A NULL stand-in of an unbound resource: its Dref reads the null descriptor, zero; there is no view to check, covdesc2t4.)
-                if surface.is_null() {
-                    continue;
-                }
-                if !compare_view_type(t[3] >> 28) {
-                    return Err(refusal::COMPARE_SAMPLER_NOT_DEPTH);
-                }
-                if surface.aspect != vk::ImageAspectFlags::DEPTH {
-                    // A colour view: Vulkan (textures.adoc, depth comparison) makes a Dref invalid only on a depth/stencil view without the
-                    // depth aspect; a colour format that has SAMPLED_IMAGE_DEPTH_COMPARISON takes it, one that has not is the named hole.
-                    if !cx.images.depth_compare_format(surface.format) {
-                        return Err(refusal::COMPARE_ON_COLOR_FORMAT);
+                let form = io.image_uses_of(img).key_form();
+                if let Some(Resolved::ImageTable(entries)) = io.resources.get(img) {
+                    for t in entries.iter().flatten() {
+                        // Rows without a bound view retain the table's existing null value and reason.
+                        if let Some((_, surface)) = g.textures.iter_mut().find(|(k, _)| *k == (t.raw, form))
+                            && let Some(copy) = compare_draw_view(cx, pair, t.raw, form, *surface)?
+                        {
+                            *surface = copy;
+                            g.compare_copies.push(copy.view);
+                            g.copied.push(t.raw);
+                        }
                     }
-                } else if !cx.images.depth_compare_format(surface.format) {
-                    return Err(refusal::COMPARE_SAMPLER_FORMAT);
-                }
-                // (An opaque black border under another DST_SEL is the sampler's own border mapping: `StageIo::uses_of`.)
-                // (The stand-in of an unbound resource has the constant 0 for every select by its own rule: covdesc2t3 R3b.)
-                if (t[3] & 7) != 4 && !super::images::is_unbound_base(Tsharp::decode(&t).base) {
-                    return Err(refusal::COMPARE_SAMPLER_SWIZZLE);
+                } else {
+                    let t = io.texture(img)?;
+                    let (_, surface) = g.textures.iter_mut().find(|(k, _)| *k == (t, form)).ok_or(refusal::COMPARE_SAMPLER)?;
+                    if let Some(copy) = compare_draw_view(cx, pair, t, form, *surface)? {
+                        *surface = copy;
+                        g.compare_copies.push(copy.view);
+                        g.copied.push(t);
+                    }
                 }
             }
         }

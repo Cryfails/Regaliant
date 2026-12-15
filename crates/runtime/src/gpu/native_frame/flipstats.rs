@@ -267,14 +267,14 @@ struct Thread {
     role: usize,
     handle: usize,
     last_us: u64,
-    name: &'static str,
+    name: std::borrow::Cow<'static, str>,
     total_us: u64,
     win_us: u64,
 }
 
 impl Thread {
-    fn new(role: usize, handle: usize, last_us: u64, name: &'static str) -> Thread {
-        Thread { role, handle, last_us, name, total_us: 0, win_us: 0 }
+    fn new(role: usize, handle: usize, last_us: u64, name: impl Into<std::borrow::Cow<'static, str>>) -> Thread {
+        Thread { role, handle, last_us, name: name.into(), total_us: 0, win_us: 0 }
     }
 }
 
@@ -376,13 +376,13 @@ pub fn register_thread(role: usize) {
 }
 
 /// The calling thread is an engine thread that has no role of its own (a worker, a reaper): it is booked in the role "other", under its name.
-pub fn register_other_thread(name: &'static str) {
+pub fn register_other_thread(name: impl Into<std::borrow::Cow<'static, str>>) {
     register_named_thread(ROLE_OTHER, name);
 }
 
 /// [`register_thread`] for a thread that has a name of its own (a worker of the role `ROLE_OTHER`, the completion thread): its CPU time per
-/// flip is also given under that name, so one busy thread of a group is told from the rest. The name is `'static` (a thread name of the engine).
-pub fn register_named_thread(role: usize, name: &'static str) {
+/// flip is also given under that name, so one busy thread of a group is told from the rest.
+pub fn register_named_thread(role: usize, name: impl Into<std::borrow::Cow<'static, str>>) {
     use windows_sys::Win32::{
         Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE},
         System::Threading::{GetCurrentProcess, GetCurrentThread},

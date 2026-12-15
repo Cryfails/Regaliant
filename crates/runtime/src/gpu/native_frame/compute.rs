@@ -9813,8 +9813,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let active_compare_pairs = if zero_comparison_input.is_some() { &[][..] } else { &analysed.compare_pairs };
         // (G487: a live call takes the snapshots whether or not a skipped writer covers the image: it carries that read as unproven.)
         let snapshots = if !active_compare_pairs.is_empty() && !run_all && (unrun_read.is_none() || cx.unrun.is_live()) {
-            compare::prepare_snapshots(&analysed.compare_pairs, &slots, &mut bound, &mut *cx.images, &mut cx.io,
-                cx.unrun.is_live().then_some((at, program, pair_trace.as_deref_mut())))?
+            compare::prepare_snapshots_for(active_compare_pairs, &slots, &mut bound, &mut *cx.images, &mut cx.io,
+                cx.unrun.is_live().then_some((at, program, pair_trace.as_deref_mut())),
+                &|img| compare::plain_image_use(&analysed.plan, &analysed.sample_forms, img))?
         } else { Vec::new() };
         // The views a depth-comparing sample reads (`compare.rs`): the draw lane's checks, per dispatch a few compares for each pair.
         compute_decision!(trace, epoch0, SAMPLER_VIEW, prove_sampler_view(active_compare_pairs, &slots, &bound, &mut *cx.images))
@@ -10724,6 +10725,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         } else {
             dispatch_seal::record_dispatch_launch(&mut Evaluation::off(), &mut *self.gpu, cb, &object, &descs, launch)
         };
+        if recorded.is_ok() {
+            super::gputime::note_program(cb, program);
+        }
         if WHAT_IF {
             trace.record(2, &recorded);
             if let Some(scope) = trace.scope() && let Some(selected) = scope.translation_compute.as_mut() {

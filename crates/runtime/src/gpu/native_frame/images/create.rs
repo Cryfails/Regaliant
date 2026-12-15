@@ -1218,17 +1218,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let srgb_pair = w::with_image_evaluation(&self.contents.ledger.diagnostics, FORMAT_LIST_ROW, FORMAT_LIST_ROW.prerequisite,
             |evaluation| take_format_list(evaluation, srgb_pair),
             || take_format_list(&mut Evaluation::<SealOff>::off(), srgb_pair));
-        let view_formats = [spec.format, srgb_pair.unwrap_or(spec.format)];
-        let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
+        let class_list = storage_class_list(spec, srgb_pair);
+        let pair_formats = [spec.format, srgb_pair.unwrap_or(spec.format)];
+        let view_formats = class_list.as_ref().map_or(&pair_formats[..], |list| &list[..]);
+        let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(view_formats);
         let ci = spec.info();
-        let ci = if srgb_pair.is_some() { ci.flags(spec.flags | vk::ImageCreateFlags::MUTABLE_FORMAT) } else { ci };
+        let ci = if srgb_pair.is_some() || class_list.is_some() { ci.flags(spec.flags | vk::ImageCreateFlags::MUTABLE_FORMAT) } else { ci };
         let ci = match w::with_image_evaluation(&self.contents.ledger.diagnostics, SHARING_ROW, SHARING_ROW.prerequisite,
             |evaluation| take_sharing(evaluation, sharing.as_deref()),
             || take_sharing(&mut Evaluation::<SealOff>::off(), sharing.as_deref())) {
             Some(f) => ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
             None => ci,
         };
-        let ci = if srgb_pair.is_some() { ci.push_next(&mut format_list) } else { ci };
+        let ci = if srgb_pair.is_some() || (class_list.is_some() && crate::gpu::vk::image_format_list()) {
+            ci.push_next(&mut format_list)
+        } else {
+            ci
+        };
         let image = w::with_image_evaluation(&self.contents.ledger.diagnostics, w::CREATE_IMAGE_ROW,
             "legal Vulkan create info", |evaluation| take_created_image(evaluation, c, &ci),
             || take_created_image(&mut Evaluation::<SealOff>::off(), c, &ci));
@@ -1269,6 +1275,43 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
     }
+}
+
+fn storage_class_list(spec: &createinfo::CreateSpec, srgb_pair: Option<vk::Format>) -> Option<[vk::Format; 3]> {
+    if spec.image_type != vk::ImageType::TYPE_2D {
+        return None;
+    }
+    createinfo::storage_class_formats(spec.format, spec.samples, spec.usage, srgb_pair)
+}
+
+#[cfg(test)]
+#[test]
+fn n23int5_class_list_only_applies_to_single_sample_2d_r32_storage() {
+    let spec = createinfo::CreateSpec {
+        flags: vk::ImageCreateFlags::empty(),
+        image_type: vk::ImageType::TYPE_2D,
+        format: vk::Format::R32_SFLOAT,
+        extent: vk::Extent3D { width: 16, height: 16, depth: 1 },
+        mip_levels: 1,
+        array_layers: 1,
+        samples: vk::SampleCountFlags::TYPE_1,
+        tiling: vk::ImageTiling::OPTIMAL,
+        usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE,
+        initial_layout: vk::ImageLayout::UNDEFINED,
+        cube_ok: false,
+    };
+    let expected = Some([vk::Format::R32_SFLOAT, vk::Format::R32_UINT, vk::Format::R32_SINT]);
+    for format in expected.unwrap() {
+        assert_eq!(storage_class_list(&createinfo::CreateSpec { format, ..spec }, None), expected);
+    }
+    for image_type in [vk::ImageType::TYPE_1D, vk::ImageType::TYPE_3D] {
+        assert_eq!(storage_class_list(&createinfo::CreateSpec { image_type, ..spec }, None), None);
+    }
+    assert_eq!(storage_class_list(&createinfo::CreateSpec { samples: vk::SampleCountFlags::TYPE_4, ..spec }, None), None);
+    assert_eq!(storage_class_list(&createinfo::CreateSpec { usage: vk::ImageUsageFlags::SAMPLED, ..spec }, None), None);
+    let rgba = createinfo::CreateSpec { format: vk::Format::R8G8B8A8_UNORM, ..spec };
+    assert_eq!(storage_class_list(&rgba, Some(vk::Format::R8G8B8A8_SRGB)), None);
+    assert_eq!(storage_class_list(&rgba, None), None);
 }
 
 // A single live R16 source of a possible D16 comparison. Sample before sparse
@@ -1869,6 +1912,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 device_value,
                 sparse: sparse_made.as_ref().map(|m| m.id),
                 srgb_pair,
+                class_list: if sparse_made.is_none() { storage_class_list(&spec, srgb_pair) } else { None },
                 dense,
                 created_holes,
                 alias_holes: AliasHoles::default(),

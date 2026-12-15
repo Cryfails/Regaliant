@@ -2457,6 +2457,10 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
     // A live-engine stop ends here, not in `shutdown` (pm11wi): a native shadow window still open names its own
     // counts after the reason. Not after a fault: that thread's state and stack are not trusted to start a thread.
     if reason != "fatal exception" {
+        if gpu::native_frame::selected() {
+            gpu::native_frame::submit::report_waits_at_exit();
+            gpu::native_frame::flipstats::report_exit(None);
+        }
         gpu::native_pass::flush_at_process_end();
         crate::log::try_flush();
     }

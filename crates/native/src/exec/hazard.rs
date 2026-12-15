@@ -39,10 +39,20 @@ pub fn set_br_hazards(on: bool) {
     BR_HAZARDS.store(on, Relaxed);
 }
 
+pub fn br_hazards_enabled() -> bool {
+    init();
+    BR_HAZARDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The final full dependency of a clear batch is always pending.
 pub fn set_br_clears(on: bool) {
     init();
     BR_CLEARS.store(on, Relaxed);
+}
+
+pub fn br_clears_enabled() -> bool {
+    init();
+    BR_CLEARS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy)]

@@ -18,7 +18,7 @@ use crate::record::Writer;
 mod gfx;
 mod guard;
 mod hazard;
-pub use hazard::{set_br_clears, set_br_hazards};
+pub use hazard::{br_clears_enabled, br_hazards_enabled, set_br_clears, set_br_hazards};
 mod share;
 mod images;
 mod defer;

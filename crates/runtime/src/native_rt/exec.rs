@@ -2125,6 +2125,11 @@ pub fn set_stream128(on: bool) {
     STREAM128.store(on, Ordering::Relaxed);
 }
 
+pub fn stream128_enabled() -> bool {
+    init_stream128();
+    STREAM128.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 // One op can contain many joined draws. Bound the walk ahead of the
 // executor in source draws as well as ops, only at complete commands.
 // An explicit op limit keeps its original meaning, including zero.
@@ -9704,6 +9709,10 @@ const FIRST_READ_MAX: u64 = 24;
 static READ_WINDOW: AtomicBool = AtomicBool::new(false);
 pub fn set_read_window(on: bool) {
     READ_WINDOW.store(on, Ordering::Relaxed);
+}
+
+pub fn read_window_enabled() -> bool {
+    READ_WINDOW.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn parse_read_ranges(spec: &str) -> Vec<(u64, usize)> {

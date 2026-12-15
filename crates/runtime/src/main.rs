@@ -634,6 +634,26 @@ static DUMMY_SWITCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 const CONTROL_SWITCHES: &[ControlSwitch] = &[
     ControlSwitch {
+        name: "READ_WINDOW",
+        get: native_rt::exec::read_window_enabled,
+        set: native_rt::exec::set_read_window,
+    },
+    ControlSwitch {
+        name: "BR_CLEARS",
+        get: native::exec::br_clears_enabled,
+        set: native::exec::set_br_clears,
+    },
+    ControlSwitch {
+        name: "BR_HAZARDS",
+        get: native::exec::br_hazards_enabled,
+        set: native::exec::set_br_hazards,
+    },
+    ControlSwitch {
+        name: "STREAM128",
+        get: native_rt::exec::stream128_enabled,
+        set: native_rt::exec::set_stream128,
+    },
+    ControlSwitch {
         name: "DUMMY",
         get: || DUMMY_SWITCH.load(std::sync::atomic::Ordering::Relaxed),
         set: |enabled| DUMMY_SWITCH.store(enabled, std::sync::atomic::Ordering::Relaxed),
@@ -727,6 +747,13 @@ fn poll_control(path: &Path, offset: &mut u64) {
             continue;
         }
         let result = match cmd {
+            "abmark" => match (parts.next(), parts.next()) {
+                (Some(name @ ("begin" | "end")), None) => {
+                    native_rt::exec::window_mark(name);
+                    Ok(())
+                }
+                _ => Err("usage: abmark begin|end".into()),
+            },
             "switch" => control_switch(parts, |command, name, enabled| {
                 info!("dsport-control: {command} {name}={} at flip {flip}", u8::from(enabled));
             }),

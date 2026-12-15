@@ -1,6 +1,6 @@
-## Performance fork notes (based on Regaliant 0.2.1)
+## Performance fork notes (based on Regaliant 0.2.2)
 
-This branch is upstream Regaliant 0.2.1 plus performance work. Nothing here changes what the game draws. The same commands run with the same results, only scheduled and prepared better.
+This branch is upstream Regaliant 0.2.2 plus performance work (first made on 0.2.1, merged onto 0.2.2 with every upstream fix kept). Nothing here changes what the game draws. The same commands run with the same results, only scheduled and prepared better.
 
 ### What changed
 
@@ -27,7 +27,7 @@ This branch is upstream Regaliant 0.2.1 plus performance work. Nothing here chan
 - Fixed command record reads are reused along paths that always run them.
 - Buffer reads fetch a second word only when the bytes cross a word boundary, share one alignment branch, and use the real format width.
 
-**Fixed: black sky and rainbow fog (also in upstream 0.2.0 and 0.2.1)**
+**Fixed: black sky and rainbow fog (also in upstream 0.2.0, 0.2.1 and 0.2.2)**
 - About one launch in five, parts of the sky and fog in Boletaria turned black, purple or green and stayed that way. The cause: a copy of game memory to the GPU could land on top of a lighting probe counter the GPU had just written, so thousands of probes were never lit. Copies that overlap GPU writes not yet landed now wait for them. 8 of 8 test launches were clean afterwards, with no measurable cost. (On by default; `DS_NATIVE_IMPORT_READY=0` turns it off.)
 
 **Draw streaming**
@@ -38,7 +38,7 @@ This branch is upstream Regaliant 0.2.1 plus performance work. Nothing here chan
 
 ### Measured results
 
-4K output, Ultra, RTX 4090, same walk route each run (fps):
+Measured on 0.2.1. 4K output, Ultra, RTX 4090, same walk route each run (fps):
 
 | | 1-1 standing | 1-1 turning | 4-2 standing | 4-2 turning |
 |---|---|---|---|---|

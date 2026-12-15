@@ -6563,7 +6563,7 @@ fn op_kind(o: &Op) -> usize {
         Op::Flip(..) => 9,
         Op::SafeWait(..) => 3,
         Op::Views(..) => 10,
-        Op::Barrier => 11,
+        Op::Barrier(_) => 11,
         Op::Draw(_) => 12,
         Op::End => 13,
         Op::MirrorRelease(_) => 14,
@@ -9819,14 +9819,14 @@ enum Op {
     Upload(Vec<(u64, Vec<u8>)>),
     Dispatch(Box<Disp>),
     /// A CP write (labels: the executor's promises); `wd` WRITE_DATA's (not RELEASE_MEM's).
-    Write { addr: u64, data: Vec<u32>, wd: bool },
+    Write { addr: u64, data: Vec<u32>, wd: bool, packet: ::native::exec::GuestSync },
     /// `epoch`: the flips the walk had met when it met the wait; `walk`: the
     /// label's value in guest memory then.
     /// `exec_takes`: the map window's pages (page numbers [p0, p1)) the next command reads or
     /// writes: those the CPU wrote since the last take, and those never copied, copied first.
     Take(Vec<(u64, u64)>, u64),
     /// (`sub`: main's queue and its index of the wait's submission, the walk's `sub_index`.)
-    Wait { addr: u64, wide: bool, func: u32, reference: u64, mask: u64, epoch: u64, walk: Option<u64>, sub: Option<(u32, u64)> },
+    Wait { addr: u64, wide: bool, control: u32, func: u32, reference: u64, mask: u64, epoch: u64, walk: Option<u64>, sub: Option<(u32, u64)> },
     Fill { addr: u64, bytes: u64, value: u32 },
     /// A fast clear (`Front::fast_clears`).
     FastClear(Box<FastClearOp>),
@@ -9855,7 +9855,7 @@ enum Op {
     Views(Vec<(u32, [u32; 8], View)>, Vec<(u32, [u32; 4], u8)>),
     /// The title's ordering point (a partial flush or cache event,
     /// ACQUIRE_MEM): what came before completes first.
-    Barrier,
+    Barrier(::native::exec::GuestSync),
     /// A draw (stage 3's first slice, `native_rt::draws`).
     Draw(Box<DrawOp>),
     /// The submission's end: its command buffer is submitted.
@@ -13712,14 +13712,14 @@ impl Front {
         }
     }
 
-    fn cp_write(&mut self, addr: u64, data: Vec<u32>, wd: bool) {
+    fn cp_write(&mut self, addr: u64, data: Vec<u32>, wd: bool, packet: ::native::exec::GuestSync) {
         let (first, n) = (data.first().copied(), data.len() as u64);
         mark_touch(addr, addr + 4 * data.len() as u64);
         gc_note(self.queue, "write", 0, &[(addr, 4 * data.len() as u64, true)]);
         if alone() {
             note_writers(&[(addr, 4 * data.len() as u64)], self.queue);
         }
-        self.ops.push(Op::Write { addr, data, wd });
+        self.ops.push(Op::Write { addr, data, wd, packet });
         self.stats.writes += 1;
         self.fast_clears(addr, addr + 4 * n, first, 0);
     }
@@ -13754,15 +13754,23 @@ impl Front {
         let w = |k: usize| p.get(k).copied().unwrap_or(0);
         let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
         match opc {
-            op::RELEASE_MEM => {
+            op::RELEASE_MEM | op::EVENT_WRITE_EOP => {
+                let packet = ::native::exec::GuestSync { opcode: opc, control: w(0), extra: w(1) };
                 let data_sel = (w(1) >> 29) & 7;
                 let a = a64(w(2) & !3, w(3));
                 let data = a64(w(4), w(5));
                 match data_sel {
-                    1 => self.cp_write(a, vec![data as u32], false),
-                    2 => self.cp_write(a, vec![data as u32, (data >> 32) as u32], false),
+                    1 => self.cp_write(a, vec![data as u32], false, packet),
+                    2 => self.cp_write(a, vec![data as u32, (data >> 32) as u32], false, packet),
                     3 | 4 => self.stats.timestamps += 1,
                     _ => {}
+                }
+                // A cache-only release has no CP write to carry the order.
+                // A pure BOTTOM_OF_PIPE_TS timestamp is delivered at its
+                // guest point and does not stall subsequent GPU commands.
+                let timestamp_only = matches!(data_sel, 3 | 4) && w(0) & !0x0600_0000 == 0x528;
+                if !matches!(data_sel, 1 | 2) && !timestamp_only && (opc == op::EVENT_WRITE_EOP || ::native::exec::br_precise()) {
+                    self.ops.push(Op::Barrier(packet));
                 }
                 // (Alone mode: the label, timestamp and interrupt for guest memory and the title.)
                 if alone() {
@@ -13794,7 +13802,7 @@ impl Front {
                         cpw_trace_note(self.flips, self.queue, "WRITE_DATA", a64(w(1), w(2)), 4 * vals.len() as u64, Some(&vals), None);
                     }
                     let guest = alone().then(|| vals.clone());
-                    self.cp_write(a64(w(1), w(2)), vals, true);
+                    self.cp_write(a64(w(1), w(2)), vals, true, ::native::exec::GuestSync { opcode: opc, control: c, extra: 0 });
                     if let Some(data) = guest {
                         self.ops.push(Op::Guest(Box::new(GuestOp { addr: a64(w(1), w(2)), data, timestamp: false, interrupt: None, flip: None, copy: None, lod: None })));
                     }
@@ -13829,7 +13837,7 @@ impl Front {
                         crate::info!("native exec: the walk meets a wait at {addr:#x} (function {}, reference {reference:#x}) in queue {:#x}'s submission handed over at {} us: the label now {:x?}", c & 7, self.queue, super::shadow::CUR_HAND_NS.load(Ordering::Relaxed) / 1000, guest_value(addr, wide));
                     }
                 }
-                self.ops.push(Op::Wait { addr, wide, func: c & 7, reference, mask, epoch: self.flips_sent, walk: guest_value(addr, wide), sub: Some((self.queue, self.sub_index)) });
+                self.ops.push(Op::Wait { addr, wide, control: c, func: c & 7, reference, mask, epoch: self.flips_sent, walk: guest_value(addr, wide), sub: Some((self.queue, self.sub_index)) });
                 // (The commands after the wait: what the CPU wrote before releasing it, if it did
                 // before the walk read its label just now, `take_stamp_sub`.)
                 self.take_stamp = LOOK_CLOCK.load(Ordering::SeqCst);
@@ -13937,7 +13945,9 @@ impl Front {
                 }
             }
             op::ACQUIRE_MEM | op::EVENT_WRITE => {
-                self.ops.push(Op::Barrier);
+                self.ops.push(Op::Barrier(::native::exec::GuestSync {
+                    opcode: opc, control: w(0), extra: if opc == op::ACQUIRE_MEM { w(6) } else { 0 },
+                }));
                 let ev = if opc == op::EVENT_WRITE { w(0) & 0x3F } else { 0x100 };
                 gc_note(self.queue, "barrier", ev as u64, &[]);
                 { let _p = crate::recslab::Pause::new(); *self.stats.events.entry(ev).or_insert(0) += 1; };
@@ -15731,7 +15741,7 @@ impl Run {
     }
 
     fn passes(&self, q: u32, o: &Op) -> bool {
-        let Op::Wait { addr, wide, func, reference, mask, epoch, walk, sub } = *o else { return true };
+        let Op::Wait { addr, wide, func, reference, mask, epoch, walk, sub, .. } = *o else { return true };
         if stuck_test(q, addr, self.flips) {
             return false;
         }
@@ -19768,7 +19778,7 @@ impl Run {
                 member_cost(if ITEM_RUNS_X[1].load(Ordering::Relaxed) != m0 { 4 } else { 5 }, t0);
                 r
             }
-            Op::Write { addr, data, wd } => {
+            Op::Write { addr, data, wd, packet } => {
                 if SLOT_TRACE_ON.load(Ordering::Relaxed) {
                     slot_page_note("a CP write", 0, q, self.flips, addr, 4 * data.len() as u64);
                 }
@@ -19817,7 +19827,7 @@ impl Run {
                     }
                 }
                 let span = in_span(addr, 4 * data.len() as u64);
-                self.k.go(move |l| l.cp_write(addr, data, wd, m, span));
+                self.k.go(move |l| l.cp_write(addr, data, wd, m, span, packet));
                 Ok(())
             }
             Op::Fill { addr, bytes, value } => {
@@ -19866,14 +19876,28 @@ impl Run {
                 Ok(())
             }
             // (A passed wait: what follows comes after its producer's work.)
-            Op::Wait { addr, wide, func, reference, mask, walk, .. } => {
+            Op::Wait { addr, wide, control, func, reference, mask, walk, .. } => {
                 // (What follows after its producer's work, recorded by the lister in its place; with
                 // the lanes after the label's release on the other lane, NATIVE-DESIGN.md 7m step d.)
                 self.k.go(move |l| {
                     l.ex.gsync(1, addr);
-                    l.ex.order_why(3);
-                    if lanes_on() {
-                        l.lane_wait_label(addr);
+                    let packet = ::native::exec::GuestSync {
+                        opcode: if wide { ::native::pm4::op::WAIT_REG_MEM64 } else { ::native::pm4::op::WAIT_REG_MEM },
+                        control, extra: 0,
+                    };
+                    let precise = ::native::exec::br_precise();
+                    if !precise {
+                        l.ex.profile_packet(packet);
+                        l.ex.order_why(3);
+                    }
+                    let covered = lanes_on() && l.lane_wait_label(addr, wide, precise);
+                    if precise {
+                        if covered {
+                            l.ex.profile_packet(packet);
+                            l.ex.gsync(5, addr);
+                        } else {
+                            l.ex.guest_order(packet, 3, q == u32::MAX);
+                        }
                     }
                 });
                 // (Alone mode: what passed a wait on a label the executor's own writes set.)
@@ -19934,8 +19958,8 @@ impl Run {
                 }
                 Ok(())
             }
-            Op::Barrier => {
-                self.k.send(link::Item::Barrier);
+            Op::Barrier(packet) => {
+                self.k.send(link::Item::Barrier(packet));
                 Ok(())
             }
             Op::Draw(d) => {
@@ -21929,13 +21953,15 @@ impl Lister {
     /// A CP write (RELEASE_MEM, WRITE_DATA, `Op::Write`) after the work before it: as a buffer
     /// marker (`label_markers`) or after a full barrier, recorded where it is in the guest's span.
     /// `m` its mark (`Run::next_mark`): its labels due by it on the order side.
-    fn cp_write(&mut self, addr: u64, data: Vec<u32>, wd: bool, m: u64, span: bool) {
+    fn cp_write(&mut self, addr: u64, data: Vec<u32>, wd: bool, m: u64, span: bool, packet: ::native::exec::GuestSync) {
         self.m_seen = self.m_seen.max(m);
         self.ex.gsync(0, addr);
         let lm = label_markers();
-        let mark = lm >= 1 && self.ex.markers_ok() && (!wd || (lm >= 2 && data.len() <= 4 && self.ex.full_pending()));
-        if !mark {
-            self.ex.order_why(0);
+        let mark = lm >= 1 && self.ex.markers_ok() && (!wd || (lm >= 2 && data.len() <= 4 && self.ex.marker_order_pending()));
+        if mark {
+            self.ex.profile_packet(packet);
+        } else {
+            self.ex.guest_order(packet, 0, self.cur_queue == u32::MAX);
         }
         if span {
             let r = if mark { self.ex.write_marker(addr, &data) } else { self.ex.write(addr, &data) };
@@ -21956,17 +21982,24 @@ impl Lister {
 
     /// With the lanes: what follows on this lane after the release of the label at `addr` on the
     /// other lane (`label_rel`): the title's wait on it.
-    fn lane_wait_label(&mut self, addr: u64) {
+    fn lane_wait_label(&mut self, addr: u64, wide: bool, precise: bool) -> bool {
         if !self.ex.lanes_active() {
-            return;
+            return false;
         }
-        if let Some(&(l, v)) = self.label_rel.get(&addr) {
-            if l as usize != self.ex.cur_lane() {
-                if let Err(e) = self.ex.lane_wait(l as usize, v) {
-                    crate::warn!("native exec: lanes: a wait across them: {e}");
-                }
-            }
+        let here = self.ex.cur_lane();
+        let lo = self.label_rel.get(&addr).copied();
+        let hi = if precise && wide { self.label_rel.get(&(addr + 4)).copied() } else { None };
+        let (v, remote) = ::native::exec::Exec::label_dependency(here, lo, hi, precise && wide);
+        if v == 0 {
+            return false;
         }
+        let other = 1 - here;
+        let result = if precise { self.ex.lane_wait_release(other, v) } else { self.ex.lane_wait(other, v) };
+        if let Err(e) = result {
+            crate::warn!("native exec: lanes: a wait across them: {e}");
+            return false;
+        }
+        precise && remote && self.ex.ordered_by_lane(other, v)
     }
 
     /// With the lanes: what follows on this lane after the other lane's copies into the windows
@@ -26159,6 +26192,7 @@ impl Lister {
         // (Its A/B state, for the profiles of a run that changes forms or switches in phases.)
         crate::info!("native exec: GPU profile to flip {}: form {}, switch changes {}", self.flips, AB_FORM.load(Ordering::Relaxed), SWITCH_GEN.load(Ordering::Relaxed));
         let syncs = self.ex.gprof_syncs();
+        let orders = self.ex.gprof_packets();
         let v = match self.ex.gprof_take() {
             Ok(v) => v,
             Err(e) => {
@@ -26199,10 +26233,16 @@ impl Lister {
             let _ = std::fs::write(dir.join(format!("gpu-profile-{}.tsv", self.flips)), t);
             // (The title's label releases and waits among them: the marks before each.)
             let mut t = String::from("marks\tkind\tlabel\tqueue\n");
+            let mut packets = String::from("marks\tkind\tcontrol\textra\tqueue\n");
+            for &(at, k, a, q) in &orders {
+                // 3 full (site), 4 scoped (src/dst), 5 semaphore, 0xff truncated.
+                packets.push_str(&format!("{at}\t{k:#x}\t{:#x}\t{:#x}\t{q:#x}\n", a as u32, a >> 32));
+            }
             for &(at, k, a, q) in &syncs {
                 t.push_str(&format!("{at}\t{}\t{a:#x}\t{q:#x}\n", match k { 0 => "release", 1 => "wait", _ => "flip" }));
             }
             let _ = std::fs::write(dir.join(format!("gpu-syncs-{}.tsv", self.flips)), t);
+            let _ = std::fs::write(dir.join(format!("gpu-packets-{}.tsv", self.flips)), packets);
         }
         let ks: Vec<String> = kinds.iter().enumerate().filter(|(_, e)| e.1 > 0).map(|(i, e)| format!("{} {:.2} ms ({})", ::native::exec::GK_NAMES[i], e.0 as f64 / 1e6, e.1)).collect();
         let mut top: Vec<((u8, u64), (u64, u64))> = progs.into_iter().collect();

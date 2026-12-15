@@ -541,7 +541,7 @@ impl<'a> Writer<'a> {
     }
 
     /// The loads the program reads on the GPU (`gpu_load`).
-    fn n_gpu(&self) -> usize {
+    pub(crate) fn n_gpu(&self) -> usize {
         if self.spec.gpu_loads == 0 && !self.gpu_data {
             return 0;
         }

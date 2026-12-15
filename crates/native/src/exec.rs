@@ -17,6 +17,8 @@ use crate::record::Writer;
 
 mod gfx;
 mod guard;
+mod hazard;
+pub use hazard::set_br_hazards;
 mod share;
 mod images;
 mod defer;
@@ -1750,6 +1752,8 @@ pub struct Stats {
     pub joins: u64,
     /// Barriers recorded: full ones, and the light ones after uploads (`need_light`).
     pub full_barriers: u64,
+    /// Compute-only ordering points narrowed by the resource tracker.
+    pub scoped_barriers: u64,
     /// Full barriers by what first asked for them since the last (`order_why`): CP writes, fills,
     /// copies, waits, the title's barriers, the gathers.
     pub barrier_why: [u64; 6],
@@ -1877,6 +1881,7 @@ struct LaneParts {
 struct LaneOpen {
     cb: Option<vk::CommandBuffer>,
     defer: bool,
+    hazards: hazard::Tracker,
     dirty: bool,
     dirty_light: bool,
     dirty_site: u32,
@@ -2955,6 +2960,7 @@ pub struct Exec {
     debug: Buffer,
     pool: vk::CommandPool,
     cb: Option<vk::CommandBuffer>,
+    hazards: hazard::Tracker,
     /// A command since the last barrier wrote memory, and whether only uploads did (`need_light`).
     dirty: bool,
     dirty_light: bool,
@@ -3214,6 +3220,7 @@ impl Exec {
 
     /// The executor on `gpu` with a mirror of guest bytes [base, base + size).
     pub fn new(gpu: Gpu, base: u64, size: u64) -> Result<Exec, String> {
+        hazard::init();
         let mirror = gpu.mirror(base, size)?;
         // (`DS_NATIVE_RING_VRAM=1`: the records' ring in video memory the CPU maps. Every command's
         // shader reads its record from it, in system memory across the bus. The CPU only writes it.)
@@ -3275,7 +3282,7 @@ impl Exec {
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
         let mut images = ImageArena::default();
         images.maintenance8 = gpu.maintenance8;
-        Ok(Exec { frozen: Default::default(), snapshots: Default::default(), gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retirement: MirrorRetirement::default(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images, img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
+        Ok(Exec { frozen: Default::default(), snapshots: Default::default(), gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, hazards: Default::default(), dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retirement: MirrorRetirement::default(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images, img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -3746,6 +3753,7 @@ impl Exec {
         let open = LaneOpen {
             cb: std::mem::replace(&mut self.cb, oo.cb),
             defer: std::mem::replace(&mut self.defer, oo.defer),
+            hazards: std::mem::replace(&mut self.hazards, oo.hazards),
             dirty: std::mem::replace(&mut self.dirty, oo.dirty),
             dirty_light: std::mem::replace(&mut self.dirty_light, oo.dirty_light),
             dirty_site: std::mem::replace(&mut self.dirty_site, oo.dirty_site),
@@ -4130,6 +4138,7 @@ impl Exec {
     /// What is recorded next waits for everything recorded before (a full barrier).
     #[track_caller]
     fn need_full(&mut self) {
+        self.hazards.soft = false;
         if !self.dirty || self.dirty_light {
             if barrier_sites_on() {
                 note_barrier_site(std::panic::Location::caller());
@@ -4149,6 +4158,7 @@ impl Exec {
     /// the wait is the wait's own (`order`).
     #[track_caller]
     fn need_light(&mut self) {
+        self.hazards.soft = false;
         if !self.dirty {
             self.dirty_light = true;
             if self.gprof.is_some() {
@@ -4969,6 +4979,7 @@ impl Exec {
     /// `cb`; `keep_pass`: a draw that may continue the open rendering instance (ended all the
     /// same when a barrier is due: none is recorded inside one).
     fn cb_in(&mut self, keep_pass: bool) -> Result<vk::CommandBuffer, String> {
+        self.hazards.invalidate();
         self.invalidate_uploads();
         if let Some(cb) = self.cb {
             if !keep_pass || self.dirty {
@@ -4985,6 +4996,7 @@ impl Exec {
                 } else {
                     self.full_barrier(cb);
                     self.stats.full_barriers += 1;
+                    self.hazards.boundary = true;
                     // (The full barrier makes the buffer markers before it visible.)
                     self.marks_open.clear();
                 }
@@ -5040,6 +5052,7 @@ impl Exec {
         self.gmark(cb, GK_START, 0);
         self.full_barrier(cb);
         self.stats.full_barriers += 1;
+        self.hazards.boundary = true;
         self.dirty = false;
         self.dirty_light = false;
         self.marks_open.clear();
@@ -5981,6 +5994,12 @@ impl Exec {
     }
 
     pub fn dispatch(&mut self, pipe: &Pipe, rec: &[u32], groups: Groups) -> Result<(), String> {
+        // A dispatch without placed bindings can join an open run without cb_in.
+        self.hazards.invalidate();
+        self.dispatch_inner(pipe, rec, groups)
+    }
+
+    fn dispatch_inner(&mut self, pipe: &Pipe, rec: &[u32], groups: Groups) -> Result<(), String> {
         let label = self.label_next.take();
         if pipe.marked {
             self.marked_since[self.lane] = true;
@@ -6138,7 +6157,13 @@ impl Exec {
                 *c += 1;
             }
         }
+        // A second title request merges into the first. A wait, label,
+        // upload, or any explicit executor fence always wins.
+        let soft = k == 4 && self.hazards.known && (!self.dirty || self.hazards.soft);
         self.need_full();
+        if soft {
+            self.hazards.order();
+        }
     }
 
     /// A CP write of dwords into the mirror.
@@ -6239,6 +6264,7 @@ impl Exec {
     /// marker follows their work), no barrier recorded (one asked for stays asked for the next
     /// command).
     fn cb_mark(&mut self) -> Result<vk::CommandBuffer, String> {
+        self.hazards.invalidate();
         self.invalidate_uploads();
         if let Some(cb) = self.cb {
             self.end_pass(cb);

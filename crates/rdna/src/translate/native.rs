@@ -301,24 +301,28 @@ pub fn sampled_dynamic() -> bool {
 }
 
 pub fn dynamic_images(code: &[Inst], plan: &Plan, layout: &Layout, sampled_too: bool) -> u64 {
-    let mut sampled = 0u64;
+    // (`sampled_dynamic`: sampled and gathered images typed by their views too, so a program
+    // sampling an integer image has a form to serve it while its variant is made (the studio
+    // logo's ~2 s wait at a new player's first start). `image_get_lod` has no integer form.)
+    let too = sampled_too || sampled_dynamic();
+    let (mut sampled, mut lod) = (0u64, 0u64);
     for i in code {
         let n = i.name().unwrap_or("");
-        // (`sampled_dynamic`: sampled and gathered images typed by their views too, so a program
-        // sampling an integer image has a form to serve it while its variant is made (the studio
-        // logo's ~2 s wait at a new player's first start). `image_get_lod` has no integer form.)
-        if (!(sampled_too || sampled_dynamic()) && (n.starts_with("image_sample") || n.starts_with("image_gather"))) || n == "image_get_lod" {
-            if let Some(&(ri, _)) = plan.inst_res.get(&i.pc) {
-                if ri < 64 {
-                    sampled |= 1 << ri;
-                }
-            }
+        let bit = plan.inst_res.get(&i.pc).map(|&(ri, _)| ri).filter(|&ri| ri < 64).map_or(0, |ri| 1u64 << ri);
+        if n.starts_with("image_sample") || n.starts_with("image_gather") {
+            sampled |= bit;
+        } else if n == "image_get_lod" {
+            lod |= bit;
         }
     }
+    // (No multisampled image, sampled or storage: the dynamic form's variables of one need
+    // `StorageImageMultisample`, which that path does not declare: 4 of the executable's
+    // programs' forms were invalid, storage ones among them, before sampled images came in.)
+    let msaa = |h: &&Handle| matches!(h.kind, HandleKind::Sampled { dim: ImageDim::D2Msaa | ImageDim::D2MsaaArray, .. } | HandleKind::Storage { dim: ImageDim::D2Msaa | ImageDim::D2MsaaArray, .. });
     layout
         .handles
         .iter()
-        .filter(|h| h.resource < 64 && sampled >> h.resource & 1 == 0)
+        .filter(|h| h.resource < 64 && lod >> h.resource & 1 == 0 && !msaa(h) && (sampled >> h.resource & 1 == 0 || too))
         .filter(|h| plan.resources.get(h.resource).is_some_and(|r| r.kind == ResKind::Image))
         .filter(|h| matches!(h.kind, HandleKind::Sampled { depth: false, .. } | HandleKind::Sampled3dOr2d { depth: false, .. } | HandleKind::Storage { .. } | HandleKind::StorageMips { .. }))
         .fold(0, |m, h| m | 1 << h.resource)

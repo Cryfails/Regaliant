@@ -2178,6 +2178,23 @@ pub fn stream128_enabled() -> bool {
     STREAM128.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static DRAW_REFILL: AtomicBool = AtomicBool::new(false);
+// A scheduling hint only. The channel still transfers ownership and orders the
+// parts. A stale hint can only select one of the two legal part sizes.
+static EXEC_WANTS_DRAWS: AtomicBool = AtomicBool::new(false);
+
+fn init_draw_refill() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        DRAW_REFILL.store(std::env::var("DS_NATIVE_DRAW_REFILL").as_deref() == Ok("1"), Ordering::Relaxed);
+    });
+}
+
+pub fn set_draw_refill(on: bool) {
+    init_draw_refill();
+    DRAW_REFILL.store(on, Ordering::Relaxed);
+}
+
 // One op can contain many joined draws. Bound the walk ahead of the
 // executor in source draws as well as ops, only at complete commands.
 // An explicit op limit keeps its original meaning, including zero.
@@ -2185,14 +2202,18 @@ pub fn stream128_enabled() -> bool {
 struct WalkStream {
     limit: usize,
     count_draws: bool,
+    refill: bool,
     draws: usize,
     owes_end: bool,
 }
 
 impl WalkStream {
     fn begin((limit, implicit): (usize, bool)) -> Self {
-        let count_draws = implicit && STREAM128.load(Ordering::Relaxed);
-        Self { limit, count_draws, ..Self::default() }
+        // Latch the policy for the entire guest submission. DRAW_REFILL
+        // includes the 128-draw ceiling even when used on its own.
+        let refill = implicit && DRAW_REFILL.load(Ordering::Relaxed);
+        let count_draws = refill || (implicit && STREAM128.load(Ordering::Relaxed));
+        Self { limit, count_draws, refill, ..Self::default() }
     }
 
     fn draw(&mut self) {
@@ -2200,7 +2221,14 @@ impl WalkStream {
     }
 
     fn due(&self, ops: usize) -> bool {
-        ops != 0 && self.limit != 0 && (ops >= self.limit || self.draws >= 128)
+        self.due_with_demand(ops, &EXEC_WANTS_DRAWS)
+    }
+
+    fn due_with_demand(&self, ops: usize, waiting: &AtomicBool) -> bool {
+        // Keep long joins when the consumer has work. After half a part,
+        // let a drained executor start even if it just ran out mid-part.
+        ops != 0 && self.limit != 0 && (ops >= self.limit || self.draws >= 128
+            || (self.refill && self.draws >= 64 && waiting.load(Ordering::Relaxed)))
     }
 
     fn sent_part(&mut self) {
@@ -10933,6 +10961,7 @@ impl Front {
 
     pub fn new() -> Front {
         init_stream128();
+        init_draw_refill();
         let _ = ::native::exec::THREAD_START.set(crate::thread::pin_native);
         let _ = ::native::gpu::LOG.set(native_log);
         if global_records() {
@@ -27368,7 +27397,16 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
         }
         doing(if idle { "waiting for work" } else { "blocked waits" });
         let tw = Instant::now();
+        // Only advertise an empty executor. EXEC_STARVED is the opposite
+        // case (queued work blocked on labels) and controls backpressure.
+        let request = idle && DRAW_REFILL.load(Ordering::Relaxed);
+        if request {
+            EXEC_WANTS_DRAWS.store(true, Ordering::Relaxed);
+        }
         let got = rx.recv_timeout(Duration::from_millis(if idle { 20 } else { 1 }));
+        if request {
+            EXEC_WANTS_DRAWS.store(false, Ordering::Relaxed);
+        }
         if idle {
             r.stats.idle += tw.elapsed();
         } else {
@@ -27412,7 +27450,13 @@ mod tests {
 
     #[test]
     fn walk_stream_switch_latches_and_preserves_limits() {
-        use super::{WalkStream, set_stream128};
+        // Exercise both process-wide switches here so parallel tests never
+        // race one another over the live policy.
+        use super::{WalkStream, set_draw_refill, set_stream128};
+        super::init_draw_refill();
+        let refill_initial = std::env::var("DS_NATIVE_DRAW_REFILL").as_deref() == Ok("1");
+        assert_eq!(WalkStream::begin((384, true)).refill, refill_initial);
+        set_draw_refill(false);
         super::init_stream128();
         let initial = std::env::var("DS_NATIVE_STREAM128").as_deref() == Ok("1");
         assert_eq!(WalkStream::begin((384, true)).count_draws, initial);
@@ -27424,7 +27468,22 @@ mod tests {
         let mut custom = WalkStream::begin((512, false));
         set_stream128(false);
         let mut back = WalkStream::begin((384, true));
+        set_draw_refill(true);
+        let adaptive = WalkStream::begin((384, true));
+        let explicit = WalkStream::begin((384, false));
+        let zero = WalkStream::begin((0, false));
+        set_stream128(true);
+        let combined = WalkStream::begin((384, true));
+        set_draw_refill(false);
+        let fixed = WalkStream::begin((384, true));
         set_stream128(initial);
+        set_draw_refill(refill_initial);
+        assert!(adaptive.refill && adaptive.count_draws);
+        assert!(combined.refill && combined.count_draws);
+        assert!(!fixed.refill && fixed.count_draws);
+        assert!(!back.refill && !back.count_draws);
+        assert!(!explicit.refill && !explicit.count_draws);
+        assert!(!zero.refill && !zero.count_draws);
         let mut ops_only = WalkStream { limit: 384, count_draws: true, ..Default::default() };
         assert!(ops_only.due(384));
         ops_only.sent_part();
@@ -27448,6 +27507,44 @@ mod tests {
         assert!(!disabled.due(512));
         assert!(!custom.due(511));
         assert!(custom.due(512));
+    }
+
+    #[test]
+    fn draw_refill_cpu_demand_and_tail() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let waiting = AtomicBool::new(true);
+        let mut s = super::WalkStream { limit: 384, count_draws: true, refill: true, ..Default::default() };
+        for _ in 0..63 { s.draw(); }
+        assert!(!s.due_with_demand(1, &waiting));
+        s.draw();
+        assert!(!s.due_with_demand(0, &waiting));
+        assert!(s.due_with_demand(1, &waiting));
+        s.sent_part();
+        waiting.store(false, Ordering::Relaxed);
+        for _ in 0..91 { s.draw(); }
+        assert!(!s.due_with_demand(7, &waiting));
+        waiting.store(true, Ordering::Relaxed);
+        assert!(s.due_with_demand(7, &waiting));
+        s.sent_part();
+        assert!(s.needs_end(0));
+        assert!(!s.needs_end(0));
+    }
+
+    #[test]
+    fn draw_refill_cpu_busy_and_fixed_boundaries() {
+        use std::sync::atomic::AtomicBool;
+        for refill in [false, true] {
+            let waiting = AtomicBool::new(!refill);
+            let mut s = super::WalkStream { limit: 384, count_draws: true, refill, ..Default::default() };
+            for _ in 0..127 { s.draw(); }
+            assert!(!s.due_with_demand(383, &waiting));
+            assert!(s.due_with_demand(384, &waiting));
+            s.draw();
+            assert!(s.due_with_demand(1, &waiting));
+            s.sent_part();
+            assert!(s.needs_end(1));
+            assert!(!s.needs_end(0));
+        }
     }
 
     #[test]

@@ -9646,6 +9646,13 @@ pub fn set_read_bursts(on: bool) {
     READ_BURSTS.store(on, Ordering::Relaxed);
 }
 
+// Research only. After FIRST_READ starts, capture one later dispatch's
+// configured buffers independently of the earlier probes' budgets.
+static READ_SETTLED: AtomicBool = AtomicBool::new(false);
+pub fn set_read_settled(on: bool) {
+    READ_SETTLED.store(on, Ordering::Relaxed);
+}
+
 fn read_links() -> &'static [(u64, usize)] {
     static LINKS: OnceLock<Vec<(u64, usize)>> = OnceLock::new();
     LINKS.get_or_init(|| parse_read_ranges(&std::env::var("DS_NATIVE_READ_LINKS").unwrap_or_default()))
@@ -9676,12 +9683,57 @@ fn read_ranges() -> &'static [(u64, usize)] {
     RANGES.get_or_init(|| parse_read_ranges(&std::env::var("DS_NATIVE_READ_RANGES").unwrap_or_default()))
 }
 
+fn read_targets() -> &'static [(u64, usize)] {
+    static TARGETS: OnceLock<Vec<(u64, usize)>> = OnceLock::new();
+    TARGETS.get_or_init(|| parse_read_ranges(&std::env::var("DS_NATIVE_READ_TARGETS").unwrap_or_default()))
+}
+
+fn in_read_settled_window(start: u64, flip: u64) -> bool {
+    (64..96).contains(&flip.wrapping_sub(start))
+}
+
+const READ_SETTLED_BYTES: u64 = 16 << 20;
+
+fn read_settled_blocks(base: u64, size: u64, stride: u64, free: usize, remaining: u64) -> Option<Vec<(u64, u64)>> {
+    read_blocks_up_to(base, size, stride, free.saturating_sub(64), remaining.min(8 << 20))
+}
+
 fn read_blocks(base: u64, size: u64, stride: u64, free: usize) -> Option<Vec<(u64, u64)>> {
-    if base % 4 != 0 || size == 0 || size % 4 != 0 || size > 2 << 20 || stride < 4 || stride % 4 != 0
+    read_blocks_up_to(base, size, stride, free, 2 << 20)
+}
+
+fn read_blocks_up_to(base: u64, size: u64, stride: u64, free: usize, max_bytes: u64) -> Option<Vec<(u64, u64)>> {
+    if base % 4 != 0 || size == 0 || size % 4 != 0 || size > max_bytes || stride < 4 || stride % 4 != 0
         || size.div_ceil(stride) > free as u64 || base.checked_add(size).is_none() {
         return None;
     }
     Some((0..size).step_by(stride as usize).map(|i| (base + i, stride.min(size - i))).collect())
+}
+
+#[test]
+fn read_settled_cpu() {
+    let start = 11;
+    assert!(!in_read_settled_window(start, start + 63));
+    assert!(in_read_settled_window(start, start + 64));
+    assert!(in_read_settled_window(start, start + 95));
+    assert!(!in_read_settled_window(start, start + 96));
+    assert!(!in_read_settled_window(start, start - 1));
+
+    let stride = 16384;
+    let mut free = ::native::exec::PROBE_SLOTS;
+    let mut remaining = READ_SETTLED_BYTES;
+    for size in [4 << 20, 8 << 20, 368672, 1474560] {
+        let blocks = read_settled_blocks(0, size, stride, free, remaining).unwrap();
+        assert_eq!(blocks.iter().map(|&(_, len)| len).sum::<u64>(), size);
+        free -= blocks.len();
+        remaining -= size;
+    }
+    assert!(free >= 64);
+    assert_eq!(remaining, READ_SETTLED_BYTES - 14_426_144);
+    assert!(read_settled_blocks(0, 8 << 20, stride, 576, READ_SETTLED_BYTES).is_some());
+    assert!(read_settled_blocks(0, 8 << 20, stride, 575, READ_SETTLED_BYTES).is_none());
+    assert!(read_settled_blocks(0, (8 << 20) + 4, stride, 1024, READ_SETTLED_BYTES).is_none());
+    assert!(read_settled_blocks(0, 8, stride, 1024, 4).is_none());
 }
 
 #[test]
@@ -14917,6 +14969,7 @@ struct LStats {
     read_seq: u64,
     read_active: Option<u64>,
     read_bytes: u64,
+    read_settled_done: bool,
 }
 
 /// Whether the mirror's block `g` (of `per` pages) holds GPU results guest memory does not hold
@@ -24854,7 +24907,12 @@ impl Lister {
             self.stats.first_read_flip == flip
         }) && (read_ranges().iter().any(|&(h, _)| h == d.prog.hash)
             || (bursts && read_links().iter().any(|&(h, _)| h == d.prog.hash)));
-        if first || capture {
+        let settled = self.stats.first_read_started
+            && !self.stats.read_settled_done
+            && in_read_settled_window(self.stats.first_read_flip, flip)
+            && READ_SETTLED.load(Ordering::Relaxed)
+            && read_targets().iter().any(|&(h, _)| h == d.prog.hash);
+        if first || capture || settled {
             let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
             if first && !self.stats.first_read_started && ranges.iter().any(|&(_, base, size)| (0x10000..=0x100000).contains(&size) && self.ex.mirror.contains(base, size)) {
                 self.stats.first_read_started = true;
@@ -24880,6 +24938,32 @@ impl Lister {
                         && self.ex.mirror.contains(base, size) && self.stats.read_bytes + size <= 40 << 20) {
                         self.stats.read_bytes += size;
                         crate::info!("native exec: read window {name} size {size} flip {}", self.img.title_flip);
+                        self.check_later(ProbeWhat::ReadRange(name), &blocks);
+                    } else {
+                        crate::warn!("native exec: read window skipped {name} size {size}");
+                    }
+                }
+            }
+            if settled {
+                self.stats.read_settled_done = true;
+                let seq = 193;
+                let h = d.prog.hash;
+                let mut remaining = READ_SETTLED_BYTES;
+                for &(r, base, size) in &ranges {
+                    crate::info!("native exec: read link {seq} {h:016x} flip {flip} r{r} {base:#x}+{size:#x}");
+                    if !read_targets().contains(&(h, r)) {
+                        continue;
+                    }
+                    let name = format!("ar2-{seq}-{h:016x}-{base:x}-{r}.bin");
+                    let (stride, free) = self.ex.probe_capacity();
+                    let blocks = if in_span(base, size) && self.ex.mirror.contains(base, size) {
+                        read_settled_blocks(base, size, stride, free, remaining)
+                    } else {
+                        None
+                    };
+                    if let Some(blocks) = blocks {
+                        remaining -= size;
+                        crate::info!("native exec: read window {name} size {size} flip {flip}");
                         self.check_later(ProbeWhat::ReadRange(name), &blocks);
                     } else {
                         crate::warn!("native exec: read window skipped {name} size {size}");
@@ -26231,6 +26315,7 @@ fn assets_pending() -> bool {
 
 fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>) {
     set_read_bursts(std::env::var("DS_NATIVE_READ_BURSTS").as_deref() == Ok("1"));
+    set_read_settled(std::env::var("DS_NATIVE_READ_SETTLED").as_deref() == Ok("1"));
     set_read_window(std::env::var("DS_NATIVE_READ_WINDOW").as_deref() == Ok("1"));
     let draining = Arc::new(AtomicBool::new(false));
     let mut boot = Instant::now();

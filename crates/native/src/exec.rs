@@ -3231,7 +3231,13 @@ impl Exec {
         let debug = gpu.buffer(4096, true)?;
         // Research captures reserve wider slots at startup. Their stride stays fixed
         // even if recording is toggled with outstanding probes.
-        let stride = if std::env::var_os("DS_NATIVE_READ_RANGES").is_some() { 8192 } else { PROBE_BYTES };
+        let stride = if std::env::var_os("DS_NATIVE_READ_TARGETS").is_some() {
+            16384
+        } else if std::env::var_os("DS_NATIVE_READ_RANGES").is_some() {
+            8192
+        } else {
+            PROBE_BYTES
+        };
         let probes = gpu.buffer(PROBE_SLOTS as u64 * stride, true)?;
         unsafe {
             std::ptr::write_bytes(gds.ptr, 0, rdna::translate::GDS_BYTES as usize);

@@ -9646,6 +9646,12 @@ pub fn set_read_bursts(on: bool) {
     READ_BURSTS.store(on, Ordering::Relaxed);
 }
 
+// Research only. Read prefixes of extra bindings on the first burst flip.
+static READ_PREFIX: AtomicBool = AtomicBool::new(false);
+pub fn set_read_prefix(on: bool) {
+    READ_PREFIX.store(on, Ordering::Relaxed);
+}
+
 // Research only. After FIRST_READ starts, capture one later dispatch's
 // configured buffers independently of the earlier probes' budgets.
 static READ_SETTLED: AtomicBool = AtomicBool::new(false);
@@ -9692,6 +9698,31 @@ fn parse_read_ranges(spec: &str) -> Vec<(u64, usize)> {
 fn read_ranges() -> &'static [(u64, usize)] {
     static RANGES: OnceLock<Vec<(u64, usize)>> = OnceLock::new();
     RANGES.get_or_init(|| parse_read_ranges(&std::env::var("DS_NATIVE_READ_RANGES").unwrap_or_default()))
+}
+
+fn read_prefixes() -> &'static [(u64, usize)] {
+    static PREFIXES: OnceLock<Vec<(u64, usize)>> = OnceLock::new();
+    PREFIXES.get_or_init(|| parse_read_ranges(&std::env::var("DS_NATIVE_READ_PREFIXES").unwrap_or_default()))
+}
+
+fn read_capture_size(size: u64, full: bool, binding: (u64, usize), prefixes: &[(u64, usize)]) -> Option<u64> {
+    if full {
+        Some(size)
+    } else if prefixes.contains(&binding) {
+        Some(size.min(512 << 10))
+    } else {
+        None
+    }
+}
+
+#[test]
+fn read_prefix_cpu() {
+    let binding = (10, 1);
+    let prefixes = [binding];
+    assert_eq!(read_capture_size(1 << 20, true, binding, &prefixes), Some(1 << 20));
+    assert_eq!(read_capture_size(1 << 20, false, binding, &prefixes), Some(512 << 10));
+    assert_eq!(read_capture_size(4096, false, binding, &prefixes), Some(4096));
+    assert_eq!(read_capture_size(4096, false, (10, 2), &prefixes), None);
 }
 
 fn read_targets() -> &'static [(u64, usize)] {
@@ -25000,6 +25031,11 @@ impl Lister {
                 self.stats.read_seq += 1;
                 let seq = self.stats.read_seq;
                 let h = d.prog.hash;
+                let prefixes = if bursts && flip == self.stats.first_read_flip && READ_PREFIX.load(Ordering::Relaxed) {
+                    read_prefixes()
+                } else {
+                    &[]
+                };
                 let tracks = if bursts && READ_RECOPY.load(Ordering::Relaxed)
                     && self.stats.read_recopy_rows <= READ_RECOPY_ROWS {
                     read_track_ranges()
@@ -25015,7 +25051,8 @@ impl Lister {
                             self.stats.read_recopy_ranges.push((base, size));
                         }
                     }
-                    if !read_ranges().contains(&(h, r)) && !(bursts && read_links().contains(&(h, r))) { continue; }
+                    let full = read_ranges().contains(&(h, r)) || (bursts && read_links().contains(&(h, r)));
+                    let Some(size) = read_capture_size(size, full, (h, r), prefixes) else { continue };
                     let name = format!("ar2-{seq}-{h:016x}-{base:x}-{r}.bin");
                     let (stride, free) = self.ex.probe_capacity();
                     let available = if bursts { free.saturating_sub(64) } else { free };
@@ -26400,6 +26437,7 @@ fn assets_pending() -> bool {
 
 fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>) {
     set_read_bursts(std::env::var("DS_NATIVE_READ_BURSTS").as_deref() == Ok("1"));
+    set_read_prefix(std::env::var("DS_NATIVE_READ_PREFIX").as_deref() == Ok("1"));
     set_read_recopy(std::env::var("DS_NATIVE_READ_RECOPY").as_deref() == Ok("1"));
     set_read_settled(std::env::var("DS_NATIVE_READ_SETTLED").as_deref() == Ok("1"));
     set_read_window(std::env::var("DS_NATIVE_READ_WINDOW").as_deref() == Ok("1"));

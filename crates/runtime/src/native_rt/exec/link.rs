@@ -50,7 +50,7 @@ pub(super) struct Ctx {
 pub(super) enum Item {
     Ctx(Ctx),
     /// The title's explicit ordering point, distinct from waits and CP writes.
-    Barrier,
+    Barrier(::native::exec::GuestSync),
     /// A draw, with the T#s whose pages were not landed for each stage (`Run::unlanded_tsharps`).
     Draw(Box<DrawOp>, [Vec<u32>; 2]),
     Dispatch(Box<Disp>, Vec<u32>),
@@ -289,8 +289,8 @@ impl PrefixBudget {
 fn run_item(l: &mut Lister, it: Item, budget: Option<&mut PrefixBudget>) {
     match it {
         Item::Ctx(c) => l.begin(c),
-        Item::Barrier => {
-            l.ex.order_why(4);
+        Item::Barrier(packet) => {
+            l.ex.guest_order(packet, 4, l.cur_queue == u32::MAX);
             if let Some(budget) = budget {
                 let r = budget.at_barrier(l.flips, || l.submit_at_barrier());
                 l.ok(r);

@@ -1153,7 +1153,7 @@ fn rec_thread(worker: usize) {
                     let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
                     let mut written: Option<(u64, u64)> = None;
                     match *op {
-                        pm4::op::RELEASE_MEM if matches!((w(1) >> 29) & 7, 1 | 2) => {
+                        pm4::op::RELEASE_MEM | pm4::op::EVENT_WRITE_EOP if matches!((w(1) >> 29) & 7, 1 | 2) => {
                             let a = a64(w(2) & !3, w(3));
                             if gpu_labels.len() < 1 << 16 {
                                 gpu_labels.insert(a);
@@ -4514,7 +4514,7 @@ fn pre_effect(opc: u32, p: &[u32], sub: &mut PreSub) {
     let w = |k: usize| p.get(k).copied().unwrap_or(0);
     let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
     match opc {
-        pm4::op::RELEASE_MEM => {
+        pm4::op::RELEASE_MEM | pm4::op::EVENT_WRITE_EOP => {
             let a = a64(w(2) & !3, w(3));
             match (w(1) >> 29) & 7 {
                 1 => sub.ranges.push((a, a + 4)),

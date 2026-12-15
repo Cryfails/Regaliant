@@ -18,6 +18,8 @@ use crate::record::Writer;
 mod gfx;
 mod guard;
 mod hazard;
+mod precise;
+pub use precise::{GuestSync, br_precise, set_br_precise};
 pub use hazard::{set_br_clears, set_br_hazards};
 mod share;
 mod images;
@@ -1752,7 +1754,7 @@ pub struct Stats {
     pub joins: u64,
     /// Barriers recorded: full ones, and the light ones after uploads (`need_light`).
     pub full_barriers: u64,
-    /// Compute-only ordering points narrowed by the resource tracker.
+    /// Dependencies narrowed by resource tracking or guest packet scopes.
     pub scoped_barriers: u64,
     /// Full barriers by what first asked for them since the last (`order_why`): CP writes, fills,
     /// copies, waits, the title's barriers, the gathers.
@@ -1882,6 +1884,7 @@ struct LaneOpen {
     cb: Option<vk::CommandBuffer>,
     defer: bool,
     hazards: hazard::Tracker,
+    precise: precise::State,
     dirty: bool,
     dirty_light: bool,
     dirty_site: u32,
@@ -2260,6 +2263,7 @@ pub struct GProf {
     /// The title's label releases and waits met while it runs (`Exec::gsync`): (the marks before
     /// it, 0 a release or 1 a wait, the label's address, the title's queue).
     syncs: Vec<(u32, u8, u64, u32)>,
+    packets: Vec<(u32, u8, u64, u32)>,
 }
 
 /// The profile's timestamps at most.
@@ -2961,6 +2965,7 @@ pub struct Exec {
     pool: vk::CommandPool,
     cb: Option<vk::CommandBuffer>,
     hazards: hazard::Tracker,
+    precise: precise::State,
     /// A command since the last barrier wrote memory, and whether only uploads did (`need_light`).
     dirty: bool,
     dirty_light: bool,
@@ -3221,6 +3226,7 @@ impl Exec {
     /// The executor on `gpu` with a mirror of guest bytes [base, base + size).
     pub fn new(gpu: Gpu, base: u64, size: u64) -> Result<Exec, String> {
         hazard::init();
+        precise::init();
         let mirror = gpu.mirror(base, size)?;
         // (`DS_NATIVE_RING_VRAM=1`: the records' ring in video memory the CPU maps. Every command's
         // shader reads its record from it, in system memory across the bus. The CPU only writes it.)
@@ -3282,7 +3288,7 @@ impl Exec {
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
         let mut images = ImageArena::default();
         images.maintenance8 = gpu.maintenance8;
-        Ok(Exec { frozen: Default::default(), snapshots: Default::default(), gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, hazards: Default::default(), dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retirement: MirrorRetirement::default(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images, img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
+        Ok(Exec { frozen: Default::default(), snapshots: Default::default(), gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, hazards: Default::default(), precise: Default::default(), dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retirement: MirrorRetirement::default(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images, img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -3753,6 +3759,7 @@ impl Exec {
         let open = LaneOpen {
             cb: std::mem::replace(&mut self.cb, oo.cb),
             defer: std::mem::replace(&mut self.defer, oo.defer),
+            precise: std::mem::replace(&mut self.precise, oo.precise),
             hazards: std::mem::replace(&mut self.hazards, oo.hazards),
             dirty: std::mem::replace(&mut self.dirty, oo.dirty),
             dirty_light: std::mem::replace(&mut self.dirty_light, oo.dirty_light),
@@ -3815,6 +3822,16 @@ impl Exec {
     /// takes copied): the other lane's work submitted first if `v` is still being recorded there,
     /// this lane's work so far submitted without the wait.
     pub fn lane_wait(&mut self, other: usize, v: u64) -> Result<(), String> {
+        self.lane_wait_inner(other, v, false)
+    }
+
+    /// A precise label wait relies on a device memory dependency even
+    /// when the host could already observe the producer's timeline.
+    pub fn lane_wait_release(&mut self, other: usize, v: u64) -> Result<(), String> {
+        self.lane_wait_inner(other, v, true)
+    }
+
+    fn lane_wait_inner(&mut self, other: usize, v: u64, require_memory: bool) -> Result<(), String> {
         if other == self.lane || self.lane_other.is_none() || v == 0 {
             return Ok(());
         }
@@ -3824,7 +3841,7 @@ impl Exec {
         if self.waited_sub[here] >= v || self.waits[here].is_some_and(|(s, x)| s == sem && x >= v) {
             return Ok(());
         }
-        if unsafe { self.gpu.device.get_semaphore_counter_value(sem) }.is_ok_and(|d| d >= v) {
+        if !require_memory && unsafe { self.gpu.device.get_semaphore_counter_value(sem) }.is_ok_and(|d| d >= v) {
             return Ok(());
         }
         let submitted = if other == 0 { self.value } else { self.l1_value };
@@ -4138,6 +4155,7 @@ impl Exec {
     /// What is recorded next waits for everything recorded before (a full barrier).
     #[track_caller]
     fn need_full(&mut self) {
+        self.precise.pending = None;
         self.hazards.end_clear_batch();
         self.hazards.soft = false;
         if !self.dirty || self.dirty_light {
@@ -4159,6 +4177,7 @@ impl Exec {
     /// the wait is the wait's own (`order`).
     #[track_caller]
     fn need_light(&mut self) {
+        self.precise.pending = None;
         self.hazards.end_clear_batch();
         self.hazards.soft = false;
         if !self.dirty {
@@ -4869,7 +4888,7 @@ impl Exec {
         }
         let join = !hazard && self.cb.is_some() && !self.dirty && self.batch.is_none() && self.crun.is_none() && self.istretch.as_ref().is_some_and(|st| st.items.len() < STRETCH_MAX);
         if !join {
-            self.cb_in(false)?;
+            self.cb_for(false, true)?;
             self.istretch = Some(IStretch { copies: Vec::new(), guards: Vec::new(), items: Vec::new(), writes: Vec::new() });
         }
         self.stats.ring_loads += copies.iter().map(|c| c.size / 4).sum::<u64>();
@@ -4949,7 +4968,7 @@ impl Exec {
             self.stats.run_breaks += 1;
         }
         if !join {
-            self.cb_in(false)?;
+            self.cb_for(false, true)?;
             let table = self.ring_alloc(4 * (rdna::translate::BATCH_ENTRY_DWORDS * RUN_GROUPS) as u64)?;
             let set = self.lane_set(pipe)?;
             self.crun = Some(CsRun { pipeline: pipe.pipeline, layout: pipe.layout, set, table, groups: 0, copies: Vec::new(), writes: Vec::new(), marker: None, hash: 0, label: label.unwrap_or(0) });
@@ -4981,6 +5000,10 @@ impl Exec {
     /// `cb`; `keep_pass`: a draw that may continue the open rendering instance (ended all the
     /// same when a barrier is due: none is recorded inside one).
     fn cb_in(&mut self, keep_pass: bool) -> Result<vk::CommandBuffer, String> {
+        self.cb_for(keep_pass, false)
+    }
+
+    fn cb_for(&mut self, keep_pass: bool, compute: bool) -> Result<vk::CommandBuffer, String> {
         self.hazards.invalidate();
         self.invalidate_uploads();
         if let Some(cb) = self.cb {
@@ -4995,10 +5018,17 @@ impl Exec {
                 if self.dirty_light && self.light_uploads {
                     self.upload_barrier(cb);
                     self.stats.light_barriers += 1;
+                } else if self.precise_barrier(cb) {
+                    // A marker was included in both source stages when present.
+                    self.marks_open.clear();
                 } else {
                     self.full_barrier(cb);
+                    if self.gprof.is_some() {
+                        self.gsync(3, self.dirty_site as u64);
+                    }
                     self.stats.full_barriers += 1;
                     self.hazards.boundary = true;
+                    self.precise.compute_only = true;
                     // (The full barrier makes the buffer markers before it visible.)
                     self.marks_open.clear();
                 }
@@ -5007,6 +5037,7 @@ impl Exec {
                 self.gmark(cb, GK_BARRIER, 0);
                 self.handoff_deferred()?;
             }
+            self.precise.compute_only &= compute;
             return Ok(cb);
         }
         self.reclaim(false)?;
@@ -5052,6 +5083,11 @@ impl Exec {
             g.reset = true;
         }
         self.gmark(cb, GK_START, 0);
+        if self.gprof.is_some() {
+            self.gsync(6, 0);
+        }
+        self.precise.pending = None;
+        self.precise.compute_only = compute;
         self.full_barrier(cb);
         self.stats.full_barriers += 1;
         self.hazards.boundary = true;
@@ -5226,6 +5262,7 @@ impl Exec {
 
     /// Submits the current lane's work recorded so far.
     fn flush_lane(&mut self) -> Result<(), String> {
+        self.precise = Default::default();
         self.hazards.invalidate();
         self.invalidate_uploads();
         if let Some(cb) = self.cb {
@@ -5237,6 +5274,9 @@ impl Exec {
             self.begin_cont()?;
         }
         let Some(cb) = self.cb.take() else { return Ok(()) };
+        if self.gprof.is_some() {
+            self.gsync(7, 0);
+        }
         let t0 = Instant::now();
         self.dirty = false;
         let slot = self.cb_slot.take();
@@ -5501,9 +5541,19 @@ impl Exec {
     pub fn gsync(&mut self, kind: u8, addr: u64) {
         let gq = self.gq;
         let Some(g) = self.gprof.as_mut() else { return };
-        if g.reset && g.syncs.len() < GPROF_QUERIES as usize {
-            g.syncs.push((g.marks.len() as u32, kind, addr, gq));
+        if !g.reset {
+            return;
         }
+        let records = if kind < 3 { &mut g.syncs } else { &mut g.packets };
+        if records.len() < GPROF_QUERIES as usize {
+            records.push((g.marks.len() as u32, kind, addr, gq));
+        } else if kind >= 3 && records.len() == GPROF_QUERIES as usize {
+            records.push((g.marks.len() as u32, 0xff, 0, gq));
+        }
+    }
+
+    pub fn gprof_packets(&mut self) -> Vec<(u32, u8, u64, u32)> {
+        self.gprof.as_mut().map_or(Vec::new(), |g| std::mem::take(&mut g.packets))
     }
 
     /// The GPU profile's syncs (`gsync`), taken before `gprof_take`.
@@ -5523,7 +5573,7 @@ impl Exec {
         // The profile's work on lane 0, `set_lane`.)
         self.flush()?;
         self.switch_lane(0)?;
-        self.gprof = Some(GProf { pool, period, marks: Vec::new(), stamps: Vec::new(), used: 0, segments: gprof_segments(), reset: false, syncs: Vec::new() });
+        self.gprof = Some(GProf { pool, period, marks: Vec::new(), stamps: Vec::new(), used: 0, segments: gprof_segments(), reset: false, syncs: Vec::new(), packets: Vec::new() });
         Ok(())
     }
 
@@ -6039,7 +6089,7 @@ impl Exec {
             Groups::Indirect(a) => Some(self.guard_args(a, 1, 12, 3, 1 << 24, GUARD_DISPATCH)?),
             Groups::Direct(_) => None,
         };
-        let cb = self.cb()?;
+        let cb = self.cb_for(false, self.when.is_none())?;
         if self.copy_rec_loads(cb, 0, at) {
             self.full_barrier(cb);
         }
@@ -6246,7 +6296,7 @@ impl Exec {
 
     /// A full barrier asked for and not yet recorded.
     pub fn full_pending(&self) -> bool {
-        self.dirty && !self.dirty_light
+        self.dirty && !self.dirty_light && self.precise.pending.is_none()
     }
 
     /// A transfer into guest [a, b) where a buffer marker wrote since the last full barrier: a
@@ -6278,7 +6328,7 @@ impl Exec {
         }
         // (A new command buffer begins with a full barrier; one asked for stays asked for after the
         // marker, so the next command sees it.)
-        let was = self.full_pending();
+        let was = self.dirty && !self.dirty_light;
         let cb = self.cb_in(false)?;
         if was {
             self.need_full();

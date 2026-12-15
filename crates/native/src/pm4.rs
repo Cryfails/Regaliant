@@ -42,6 +42,7 @@ pub mod op {
     pub const PFP_SYNC_ME: u32 = 0x42;
     pub const COND_WRITE: u32 = 0x45;
     pub const EVENT_WRITE: u32 = 0x46;
+    pub const EVENT_WRITE_EOP: u32 = 0x47;
     pub const RELEASE_MEM: u32 = 0x49;
     pub const DMA_DATA: u32 = 0x50;
     pub const ACQUIRE_MEM: u32 = 0x58;
@@ -218,6 +219,22 @@ impl Regs {
             }
             None => false,
         }
+    }
+}
+
+// AMD gfx_v8_0_ring_emit_fence_gfx. The high address and selectors
+// share a word. Keep the event/cache controls, with release operands
+// in the same slots for both the pre-walk and the live walk.
+fn eop_operands(event: u32, lo: u32, hi: u32, data_lo: u32, data_hi: u32) -> Words {
+    Words::new(&[event, hi & 0xffff_0000, lo, hi & 0xffff, data_lo, data_hi])
+}
+
+#[test]
+fn br_precise_cpu_eop_operands() {
+    for selector in 0u32..8 {
+        let control = (selector << 29) | (2 << 24);
+        let words = eop_operands(0x38514, 8, control | 0x9876, 7, 11);
+        assert_eq!(&*words, &[0x38514, control, 8, 0x9876, 7, 11]);
     }
 }
 
@@ -442,6 +459,12 @@ pub fn apply(p: &Packet, regs: &mut Regs, ds: &mut DrawState, read: &mut dyn FnM
             _ => None,
         },
         op::WAIT_REG_MEM | op::WAIT_REG_MEM64 | op::RELEASE_MEM | op::ACQUIRE_MEM | op::EVENT_WRITE | op::WRITE_DATA | op::COPY_DATA | op::DMA_DATA | op::COND_EXEC | op::COND_WRITE | op::PFP_SYNC_ME | op::REWIND | op::SET_PREDICATION | op::LOAD_SH_REG | op::LOAD_CONTEXT_REG | op::SET_SH_REG_OFFSET => Some(Command::Effect { op: p.op, payload: Words::new(w) }),
+        op::EVENT_WRITE_EOP if crate::exec::br_precise() => {
+            Some(Command::Effect {
+                op: p.op,
+                payload: eop_operands(arg(0)?, arg(1)?, arg(2)?, arg(3)?, arg(4)?),
+            })
+        }
         op::CLEAR_STATE => Some(Command::ClearState),
         op::CONTEXT_CONTROL | op::DRAW_INDEX_MULTI_AUTO => None,
         o => return Err(format!("opcode {o:#x} at {} is not handled", p.at)),

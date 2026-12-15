@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.2
+
+- On AMD RX 6000 cards the game no longer shows a white screen and closes. AMD's newer drivers
+  crashed on how the game's lighting shaders were built, and they are now built in a way the
+  driver accepts (issue #53).
+- After a graphics driver update the shader preparation now also rebuilds the shaders your own
+  play had made. Before, the game rebuilt those while you played, with freezes of a few seconds.
+- On PCs with 16 GB of memory the game no longer squeezes its own memory when other programs
+  need some. This caused heavy stutters on some PCs.
+- The freeze of about two seconds at the studio logo on a first start is gone.
+- Effects the game resets by filling their memory are now always reset. Before, some resets were
+  skipped, which may have left old images behind (issue #61).
+- A frozen picture now leaves a report in the log, so its cause can be found.
+
 ## 0.2.1
 
 - The 60 FPS limit holds on fast fixed-refresh screens such as 320 Hz (issue #60).

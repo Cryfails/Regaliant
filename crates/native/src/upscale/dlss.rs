@@ -579,6 +579,38 @@ pub mod below {
     static GDPA: AtomicUsize = AtomicUsize::new(0);
     static PRESENT: AtomicUsize = AtomicUsize::new(0);
     static CREATE: AtomicUsize = AtomicUsize::new(0);
+    static ACQUIRE: AtomicUsize = AtomicUsize::new(0);
+    static ACQUIRE2: AtomicUsize = AtomicUsize::new(0);
+    static MARKER: AtomicUsize = AtomicUsize::new(0);
+    static SLEEP: AtomicUsize = AtomicUsize::new(0);
+    static SLEEP_MODE: AtomicUsize = AtomicUsize::new(0);
+    static TIMINGS: AtomicUsize = AtomicUsize::new(0);
+
+    /// The swapchain's driver calls below Streamline one at a time (2026-12-15, the validation
+    /// layer: Reflex's `vkLatencySleepNV` and `vkSetLatencyMarkerNV` on the game's job threads
+    /// met the vblank thread's acquire and present of the same swapchain, whose host access
+    /// Vulkan wants externally synchronized). Held only for the driver's call itself: Reflex's
+    /// sleep returns at once and waits on its semaphore afterwards, outside it, and the acquire
+    /// and present take well under a millisecond as a rule (the presenter's census).
+    static SWAPCHAIN_USE: Mutex<()> = Mutex::new(());
+    static SWAPCHAIN_WAITS: AtomicU64 = AtomicU64::new(0);
+
+    fn swapchain_use() -> std::sync::MutexGuard<'static, ()> {
+        match SWAPCHAIN_USE.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                SWAPCHAIN_WAITS.fetch_add(1, Relaxed);
+                SWAPCHAIN_USE.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        }
+    }
+
+    /// How many of the swapchain's driver calls below Streamline waited for another (for the
+    /// run's log).
+    pub fn swapchain_waits() -> u64 {
+        SWAPCHAIN_WAITS.load(Relaxed)
+    }
 
     /// Usage added to the images of every swapchain made below Streamline (TRANSFER_SRC where
     /// the presenter's surface offers it, for the burst; set by the runtime).
@@ -674,8 +706,84 @@ pub mod below {
                 keep(&CREATE);
                 create_swapchain as *const () as usize
             }
+            b"vkAcquireNextImageKHR" => {
+                keep(&ACQUIRE);
+                acquire as *const () as usize
+            }
+            b"vkAcquireNextImage2KHR" => {
+                keep(&ACQUIRE2);
+                acquire2 as *const () as usize
+            }
+            b"vkSetLatencyMarkerNV" => {
+                keep(&MARKER);
+                latency_marker as *const () as usize
+            }
+            b"vkLatencySleepNV" => {
+                keep(&SLEEP);
+                latency_sleep as *const () as usize
+            }
+            b"vkSetLatencySleepModeNV" => {
+                keep(&SLEEP_MODE);
+                latency_sleep_mode as *const () as usize
+            }
+            b"vkGetLatencyTimingsNV" => {
+                keep(&TIMINGS);
+                latency_timings as *const () as usize
+            }
             _ => f,
         }
+    }
+
+    type FnAcquire = unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, u64, vk::Semaphore, vk::Fence, *mut u32) -> vk::Result;
+    type FnAcquire2 = unsafe extern "system" fn(vk::Device, *const std::ffi::c_void, *mut u32) -> vk::Result;
+    type FnLatency = unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, *const std::ffi::c_void) -> vk::Result;
+    type FnLatencyVoid = unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, *const std::ffi::c_void);
+
+    // (Each the driver's function, kept when it was routed here, called under `swapchain_use`.)
+    unsafe extern "system" fn acquire(d: vk::Device, sc: vk::SwapchainKHR, timeout: u64, sem: vk::Semaphore, fence: vk::Fence, idx: *mut u32) -> vk::Result {
+        // SAFETY: the driver's vkAcquireNextImageKHR (`route`).
+        let real = unsafe { std::mem::transmute::<usize, FnAcquire>(ACQUIRE.load(Relaxed)) };
+        let _g = swapchain_use();
+        unsafe { real(d, sc, timeout, sem, fence, idx) }
+    }
+    unsafe extern "system" fn acquire2(d: vk::Device, info: *const std::ffi::c_void, idx: *mut u32) -> vk::Result {
+        // SAFETY: the driver's vkAcquireNextImage2KHR (`route`).
+        let real = unsafe { std::mem::transmute::<usize, FnAcquire2>(ACQUIRE2.load(Relaxed)) };
+        let _g = swapchain_use();
+        unsafe { real(d, info, idx) }
+    }
+    unsafe extern "system" fn latency_marker(d: vk::Device, sc: vk::SwapchainKHR, info: *const std::ffi::c_void) {
+        // SAFETY: the driver's vkSetLatencyMarkerNV (`route`).
+        let real = unsafe { std::mem::transmute::<usize, FnLatencyVoid>(MARKER.load(Relaxed)) };
+        let _g = swapchain_use();
+        unsafe { real(d, sc, info) }
+    }
+    unsafe extern "system" fn latency_sleep(d: vk::Device, sc: vk::SwapchainKHR, info: *const std::ffi::c_void) -> vk::Result {
+        // SAFETY: the driver's vkLatencySleepNV (`route`): it returns at once, its semaphore
+        // signalled later.
+        let real = unsafe { std::mem::transmute::<usize, FnLatency>(SLEEP.load(Relaxed)) };
+        let _g = swapchain_use();
+        unsafe { real(d, sc, info) }
+    }
+    unsafe extern "system" fn latency_sleep_mode(d: vk::Device, sc: vk::SwapchainKHR, info: *const std::ffi::c_void) -> vk::Result {
+        // SAFETY: the driver's vkSetLatencySleepModeNV (`route`).
+        let real = unsafe { std::mem::transmute::<usize, FnLatency>(SLEEP_MODE.load(Relaxed)) };
+        let _g = swapchain_use();
+        unsafe { real(d, sc, info) }
+    }
+    unsafe extern "system" fn latency_timings(d: vk::Device, sc: vk::SwapchainKHR, info: *const std::ffi::c_void) {
+        // SAFETY: the driver's vkGetLatencyTimingsNV (`route`).
+        let real = unsafe { std::mem::transmute::<usize, FnLatencyVoid>(TIMINGS.load(Relaxed)) };
+        let _g = swapchain_use();
+        unsafe { real(d, sc, info) }
+    }
+
+    /// The driver's present under `swapchain_use` (what the hook is given as `real`).
+    unsafe extern "system" fn present_locked(queue: vk::Queue, info: *const vk::PresentInfoKHR) -> vk::Result {
+        // SAFETY: the driver's present, kept when it was routed here.
+        let real: vk::PFN_vkQueuePresentKHR = unsafe { std::mem::transmute::<usize, vk::PFN_vkQueuePresentKHR>(PRESENT.load(Relaxed)) };
+        let _g = swapchain_use();
+        unsafe { real(queue, info) }
     }
 
     /// `lib`'s own imports of the driver's present, swapchain making and queue and device waits
@@ -852,8 +960,7 @@ pub mod below {
     }
 
     unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfoKHR) -> vk::Result {
-        // SAFETY: the driver's present, kept when it was routed here.
-        let real: vk::PFN_vkQueuePresentKHR = unsafe { std::mem::transmute::<usize, vk::PFN_vkQueuePresentKHR>(PRESENT.load(Relaxed)) };
+        let real: vk::PFN_vkQueuePresentKHR = present_locked;
         match HOOK.get() {
             // SAFETY: the hook's contract: it presents with `real`.
             Some(h) => unsafe { h(real, queue, info) },

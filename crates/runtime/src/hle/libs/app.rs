@@ -122,6 +122,99 @@ fn chunk_defined(id: u16) -> bool {
     playgo_chunks().binary_search(&id).is_ok()
 }
 
+/// The system language the game asks once at boot (`sceSystemServiceParamGetInt` LANG), which
+/// its text, subtitles and speech start in before its saved choice is restored (GitHub 68,
+/// 2026-12-15: the title sets every use from it at boot, `eboot+0x3c2b0`, then restores the
+/// saved ones, `eboot+0x22410`). A PS5 answers its console's language: here Windows' display
+/// language, mapped to the system's numbering (0 Japanese, 1 English (US), 9 Korean ...), and
+/// English (US) where Windows' has no counterpart. `DS_SYSTEM_LANG=<n>` (a test) answers n.
+pub fn system_language() -> i32 {
+    static L: OnceLock<i32> = OnceLock::new();
+    *L.get_or_init(|| {
+        let (lang, from) = match std::env::var("DS_SYSTEM_LANG").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
+            Some(n) => (n, "DS_SYSTEM_LANG".to_string()),
+            None => {
+                #[cfg(windows)]
+                let id = {
+                    #[link(name = "kernel32")]
+                    unsafe extern "system" {
+                        fn GetUserDefaultUILanguage() -> u16;
+                    }
+                    unsafe { GetUserDefaultUILanguage() }
+                };
+                #[cfg(not(windows))]
+                let id = 0x0409u16;
+                (sce_language(id), format!("Windows' display language {id:#06x}"))
+            }
+        };
+        crate::info!("app: the system language {lang} (from {from})");
+        lang
+    })
+}
+
+/// A Windows language id (primary language in the low 10 bits, the sublanguage above) as the
+/// system's language number.
+fn sce_language(id: u16) -> i32 {
+    let sub = id >> 10;
+    match id & 0x3ff {
+        0x11 => 0,                                // Japanese
+        0x09 => match sub {
+            0x02 | 0x03 | 0x05 | 0x06 | 0x07 | 0x0a | 0x0b | 0x0e | 0x10 | 0x11 | 0x12 => 18, // English (UK and Commonwealth)
+            _ => 1,                               // English (US)
+        },
+        0x0c => if sub == 0x03 { 22 } else { 2 }, // French (Canada), French
+        0x0a => if sub == 0x01 || sub == 0x03 { 3 } else { 20 }, // Spanish (Spain), Latin America
+        0x07 => 4,                                // German
+        0x10 => 5,                                // Italian
+        0x13 => 6,                                // Dutch
+        0x16 => if sub == 0x01 { 17 } else { 7 }, // Portuguese (Brazil), Portugal
+        0x19 => 8,                                // Russian
+        0x12 => 9,                                // Korean
+        0x04 => match sub {
+            0x01 | 0x03 | 0x05 => 10,             // Chinese (Traditional: Taiwan, Hong Kong, Macao)
+            _ => 11,                              // Chinese (Simplified)
+        },
+        0x0b => 12,                               // Finnish
+        0x1d => 13,                               // Swedish
+        0x06 => 14,                               // Danish
+        0x14 => 15,                               // Norwegian
+        0x15 => 16,                               // Polish
+        0x1f => 19,                               // Turkish
+        0x01 => 21,                               // Arabic
+        0x05 => 23,                               // Czech
+        0x0e => 24,                               // Hungarian
+        0x08 => 25,                               // Greek
+        0x18 => 26,                               // Romanian
+        0x1e => 27,                               // Thai
+        0x2a => 28,                               // Vietnamese
+        0x21 => 29,                               // Indonesian
+        0x22 => 30,                               // Ukrainian
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod lang_tests {
+    #[test]
+    fn windows_ids() {
+        use super::sce_language as l;
+        assert_eq!(l(0x0409), 1);
+        assert_eq!(l(0x0809), 18);
+        assert_eq!(l(0x0412), 9);
+        assert_eq!(l(0x0411), 0);
+        assert_eq!(l(0x0c0c), 22);
+        assert_eq!(l(0x040c), 2);
+        assert_eq!(l(0x0c0a), 3);
+        assert_eq!(l(0x080a), 20);
+        assert_eq!(l(0x0416), 17);
+        assert_eq!(l(0x0816), 7);
+        assert_eq!(l(0x0404), 10);
+        assert_eq!(l(0x0804), 11);
+        assert_eq!(l(0x0407), 4);
+        assert_eq!(l(0x0436), 1);
+    }
+}
+
 static PLAYGO_SPEED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1); // TRICKLE
 
 sysv! {
@@ -202,7 +295,7 @@ sysv! {
     fn sceSystemServiceParamGetInt(id: i32, value: *mut i32) -> i32 {
         if value.is_null() { return 0x80A1_0002u32 as i32; }
         *value = match id {
-            1 => 1,    // LANG: English (United States)
+            1 => system_language(), // LANG: Windows' display language (`system_language`)
             2 => 0,    // DATE_FORMAT: YYYYMMDD
             3 => 1,    // TIME_FORMAT: 24 hour
             4 => 0,    // TIME_ZONE (minutes)

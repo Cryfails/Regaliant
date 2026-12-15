@@ -1975,6 +1975,98 @@ impl Exec {
     /// Writes `bytes` (one texel's) into each of `texels` (level, layer, x, y) of `img`: buffer
     /// stores that reached only some texels of an image's memory (a fill kernel's strided
     /// element), one region a texel.
+    /// `bytes` written into every texel of `texels` ((level, layer, x, y)) of `img` by the texel
+    /// scatter (`rdna::kernels::texel_scatter`): one dispatch for up to ~4 million texels, through
+    /// a storage view of the raw unsigned format of the texel's size. Ok(false) when it cannot
+    /// (no storage, a depth or volume image, a texel of another size, a coordinate past 16 bits):
+    /// the caller's copies then (`store_texels`).
+    pub fn scatter_texels(&mut self, img: &NImage, texels: &[(u32, u32, u32, u32)], bytes: &[u8]) -> Result<bool, String> {
+        let raw = match bytes.len() {
+            1 => vk::Format::R8_UINT,
+            2 => vk::Format::R16_UINT,
+            4 => vk::Format::R32_UINT,
+            8 => vk::Format::R32G32_UINT,
+            16 => vk::Format::R32G32B32A32_UINT,
+            _ => return Ok(false),
+        };
+        if !img.storage || img.desc.ty3d || img.aspect != vk::ImageAspectFlags::COLOR || block_of(img.desc.format).is_some() || texels.iter().any(|t| t.2 > 0xffff || t.3 > 0xffff) {
+            return Ok(false);
+        }
+        if texels.is_empty() {
+            return Ok(true);
+        }
+        let (pipeline, layout, set_layout) = match self.scatter {
+            Some(x) => x,
+            None => {
+                let d = &self.gpu.device;
+                let binds = [
+                    vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
+                    vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
+                ];
+                let sl = unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds), None) }.map_err(|e| format!("the texel scatter's set layout: {e}"))?;
+                let pc = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 20 }];
+                let sls = [sl];
+                let pl = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls).push_constant_ranges(&pc), None) }.map_err(|e| format!("the texel scatter's layout: {e}"))?;
+                let (p, _) = self.gpu.compute_pipeline(&rdna::kernels::texel_scatter(), pl)?;
+                self.scatter = Some((p, pl, sl));
+                (p, pl, sl)
+            }
+        };
+        self.make_resident(img)?;
+        let mut words = [0u32; 4];
+        for (k, c) in bytes.chunks(4).enumerate() {
+            let mut w = [0u8; 4];
+            w[..c.len()].copy_from_slice(c);
+            words[k] = u32::from_le_bytes(w);
+        }
+        let layers = img.desc.layers.max(1);
+        let mut levels: Vec<u32> = texels.iter().map(|t| t.0).filter(|&l| l < img.desc.levels.max(1)).collect();
+        levels.sort_unstable();
+        levels.dedup();
+        // (At most 65,535 groups a dispatch, and the coordinates through the staging ring.)
+        let per = (65_535 * rdna::kernels::TEXEL_SCATTER_LOCAL as usize).min((self.st_size / 2 / 8) as usize).max(1);
+        let mut views = Vec::with_capacity(levels.len());
+        self.need_full();
+        for level in levels {
+            let view = self.image_view(img, vk::ImageViewType::TYPE_2D_ARRAY, raw, vk::ComponentMapping::default(), level, 1, 0, layers, true)?;
+            views.push(view);
+            let these: Vec<[u32; 2]> = texels.iter().filter(|t| t.0 == level).map(|t| [t.2 | t.3 << 16, t.1]).collect();
+            for chunk in these.chunks(per) {
+                let n = chunk.len();
+                let at = self.staging_alloc(n as u64 * 8)?;
+                unsafe { std::ptr::copy_nonoverlapping(chunk.as_ptr() as *const u8, self.staging.ptr.add(at as usize), n * 8) };
+                let d = self.gpu.device.clone();
+                let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 }, vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 1 }];
+                let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None) }.map_err(|e| format!("the texel scatter's pool: {e}"))?;
+                let sls = [set_layout];
+                let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&sls)) }.map_err(|e| format!("the texel scatter's set: {e}"))?[0];
+                let bi = [vk::DescriptorBufferInfo { buffer: self.staging.buffer, offset: at, range: n as u64 * 8 }];
+                let ii = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
+                let writes = [
+                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&bi),
+                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&ii),
+                ];
+                unsafe { d.update_descriptor_sets(&writes, &[]) };
+                let cb = self.cb()?;
+                let pcs: [u32; 5] = [n as u32, words[0], words[1], words[2], words[3]];
+                let pcb: Vec<u8> = pcs.iter().flat_map(|w| w.to_le_bytes()).collect();
+                unsafe {
+                    self.rc.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                    self.rc.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+                    self.rc.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pcb);
+                    self.rc.cmd_dispatch(cb, (n as u32).div_ceil(rdna::kernels::TEXEL_SCATTER_LOCAL), 1, 1);
+                }
+                self.retire_fn(Box::new(move || unsafe { d.destroy_descriptor_pool(pool, None) }));
+            }
+        }
+        // (Our pipeline and set bound: the executor's next dispatch binds its own again.)
+        self.cbind = None;
+        self.need_full();
+        self.retire_views(views);
+        self.stats.upload_bytes += (texels.len() * 8) as u64;
+        Ok(true)
+    }
+
     pub fn store_texels(&mut self, img: &NImage, texels: &[(u32, u32, u32, u32)], bytes: &[u8]) -> Result<(), String> {
         // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
         self.gfx_for(img.aspect)?;

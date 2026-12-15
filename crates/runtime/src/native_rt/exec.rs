@@ -3819,9 +3819,12 @@ fn fill_log(user: &[u32], el: Option<&FillElement>, groups: Groups) {
 /// A fill kernel's fill left out over an image (`image_fill_color`): the first 30 logged.
 /// `DS_NATIVE_FILL_WIDE=0` (A/B): a fill kernel's strided element is written into an image only
 /// when it is one texel, as before 2026-12-14. On: an element of several texels too, each texel
-/// its own bytes. Three faulty players' 0.2.0 sessions (the RTX 5070 Ti's flickering, a 3070 Ti's
-/// fog glitches, GitHub issue 61) left such fills out, over R8, R8G8 and R32 images.
-const FILL_WIDE_TEXELS: usize = 1 << 18;
+/// its own bytes, dense elements too (2026-12-15), long lists by the texel scatter. Three faulty
+/// players' 0.2.0 sessions (the RTX 5070 Ti's flickering, a 3070 Ti's fog glitches, GitHub issue
+/// 61) left such fills out, over R8, R8G8 and R32 images.
+/// A fill's texels of one value written by copy regions up to this many, by the texel scatter
+/// past it (`Exec::scatter_texels`).
+const FILL_COPY_TEXELS: usize = 4096;
 
 pub(crate) fn fill_wide() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -23395,7 +23398,11 @@ impl Lister {
                 let el = &c.bytes[..c.size as usize];
                 // (Not a dense element (one every element's bytes, its texels unlike): each texel a
                 // copy region of its own, millions on a large image, left out as before.)
-                let wide = fill_wide() && unit > 0 && el.len() % unit == 0 && (c.stride as usize) > el.len();
+                // (An element dense over the range too, its stride its size: every texel takes
+                // the byte its offset falls on. Left out until 2026-12-15 whatever its size, the
+                // 16-byte resets of R8 and R8G8 images among them, players' logs.)
+                let wide = fill_wide() && unit > 0 && el.len() % unit == 0 && (c.stride as usize) >= el.len();
+                let dense = wide && c.stride as usize == el.len();
                 let subs: Vec<usize> = if wide { (0..el.len()).step_by(unit).collect() } else if el.len() == unit { vec![0] } else { Vec::new() };
                 let mut lists: Vec<(Vec<u8>, Vec<(u32, u32, u32, u32)>)> = Vec::new();
                 let mut whole = !subs.is_empty();
@@ -23415,20 +23422,39 @@ impl Lister {
                     }
                 }
                 let n: usize = lists.iter().map(|x| x.1.len()).sum();
-                // (At most `FILL_WIDE_TEXELS` texels a fill, each a copy region: past it left out.)
-                if whole && n > 0 && (el.len() == unit || n <= FILL_WIDE_TEXELS) {
-                    let Some(img) = self.img.images.get(&k) else { continue };
-                    for (v, list) in &lists {
-                        self.ex.store_texels(&img.n, &list[..], v)?;
-                    }
-                    self.stats.fill_strided += 1;
-                    static NS: AtomicU64 = AtomicU64::new(0);
-                    if NS.fetch_add(1, Ordering::Relaxed) < 20 {
-                        crate::info!("native exec: a fill by {writer:016x} of {base:#x}+{len:#x} (an element of {} bytes {:02x?} every {} bytes) writes {n} texels of {:#x} {}x{}x{} {:?} at flip {}", c.size, el, c.stride, k.base, k.width, k.height, k.layers, k.format, self.flips);
-                    }
-                } else {
+                if !whole || n == 0 {
                     self.stats.fill_uneven += 1;
-                    fill_skip_log(&k, &c, "its texels are not all alike");
+                    let why = if subs.is_empty() { "its element is not whole texels".to_string() } else if !whole { format!("its texels' places not known: {}", self.img.strided_why(&k, c.stride, c.size as usize, unit)) } else { "no texel at its places".to_string() };
+                    fill_skip_log(&k, &c, &why);
+                    continue;
+                }
+                let Some(img) = self.img.images.get(&k) else { continue };
+                let img_n = &img.n;
+                // (Dense: the image cleared to its commonest value at once, the others written.)
+                if dense && lists.len() > 1 {
+                    lists.sort_by_key(|x| std::cmp::Reverse(x.1.len()));
+                    let common = lists.remove(0).0;
+                    match texel_clear(k.format, &common) {
+                        Some(TexelClear::Color(v)) => self.ex.clear_image(img_n, None, Some(v), 0, ash::vk::REMAINING_ARRAY_LAYERS)?,
+                        Some(TexelClear::Depth(d)) => self.ex.clear_image(img_n, Some((d, 0)), None, 0, ash::vk::REMAINING_ARRAY_LAYERS)?,
+                        None => self.ex.fill_texels(img_n, &common)?,
+                    }
+                }
+                // (A long list by the texel scatter, one dispatch: a copy region a texel is too slow
+                // past ~256 K texels, and such fills were left out until 2026-12-15.)
+                let mut scattered = 0usize;
+                for (v, list) in &lists {
+                    if list.len() > FILL_COPY_TEXELS && self.ex.scatter_texels(img_n, &list[..], v)? {
+                        scattered += list.len();
+                        continue;
+                    }
+                    self.ex.store_texels(img_n, &list[..], v)?;
+                }
+                self.stats.fill_strided += 1;
+                // (The dense ones counted apart: the strided ones of the first flips fill the 20.)
+                static NS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+                if NS[dense as usize].fetch_add(1, Ordering::Relaxed) < 20 {
+                    crate::info!("native exec: a fill by {writer:016x} of {base:#x}+{len:#x} (an element of {} bytes {:02x?} every {} bytes{}) writes {n} texels of {:#x} {}x{}x{} {:?} at flip {} ({scattered} of them by the texel scatter)", c.size, el, c.stride, if dense { ", dense" } else { "" }, k.base, k.width, k.height, k.layers, k.format, self.flips);
                 }
                 continue;
             };

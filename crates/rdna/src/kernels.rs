@@ -3212,3 +3212,103 @@ fn build_rop_store(half: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
     b.execution_mode(f, ExecutionMode::LocalSize, [1, 1, 1]);
     Ok(b.module().assemble())
 }
+
+/// The texel scatter's group size (`texel_scatter`).
+pub const TEXEL_SCATTER_LOCAL: u32 = 64;
+
+/// The texel scatter (the executor's `Exec::scatter_texels`): writes one value into a list of
+/// texels of one level of an image, through a storage view of a raw unsigned format of the texel's
+/// size (R8, R16, R32, R32G32 or R32G32B32A32 UINT), so the bytes land exactly in any colour
+/// format. Set 0: binding 0 the texels (two words each: x | y << 16, the layer), binding 1 the
+/// image (2D array). Push constants: the count, then the value's four words. One invocation a
+/// texel; a fill kernel's strided fill of millions of texels in one dispatch, where a copy region
+/// a texel left the largest out (2026-12-15, OPEN.md W6).
+pub fn texel_scatter() -> Vec<u32> {
+    build_texel_scatter().expect("texel scatter kernel")
+}
+
+fn build_texel_scatter() -> Result<Vec<u32>, rspirv::dr::Error> {
+    use rspirv::spirv::Dim;
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::StorageImageWriteWithoutFormat);
+    b.extension("SPV_KHR_storage_buffer_storage_class");
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let v3u = b.type_vector(u32t, 3);
+    let v3i = b.type_vector(i32t, 3);
+    let v4u = b.type_vector(u32t, 4);
+    let rta = b.type_runtime_array(u32t);
+    b.decorate(rta, Decoration::ArrayStride, [lit(4)]);
+    let st = b.type_struct([rta]);
+    b.decorate(st, Decoration::Block, []);
+    b.member_decorate(st, 0, Decoration::Offset, [lit(0)]);
+    let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+    let p_u = b.type_pointer(None, StorageClass::StorageBuffer, u32t);
+    let img = b.type_image(u32t, Dim::Dim2D, 0, 1, 0, 2, rspirv::spirv::ImageFormat::Unknown, None);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img);
+    let pc = b.type_struct([u32t, u32t, u32t, u32t, u32t]);
+    b.decorate(pc, Decoration::Block, []);
+    for m in 0..5 {
+        b.member_decorate(pc, m, Decoration::Offset, [lit(4 * m)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3u);
+    let gid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let coords = global(&mut b, p_st, StorageClass::StorageBuffer);
+    b.decorate(coords, Decoration::DescriptorSet, [lit(0)]);
+    b.decorate(coords, Decoration::Binding, [lit(0)]);
+    b.decorate(coords, Decoration::NonWritable, []);
+    let dst = global(&mut b, p_img, StorageClass::UniformConstant);
+    b.decorate(dst, Decoration::DescriptorSet, [lit(0)]);
+    b.decorate(dst, Decoration::Binding, [lit(1)]);
+    b.decorate(dst, Decoration::NonReadable, []);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let c = |b: &mut Builder, v: u32| b.constant_bit32(u32t, v);
+    let (c0, c1, c2, c3, c4) = (c(&mut b, 0), c(&mut b, 1), c(&mut b, 2), c(&mut b, 3), c(&mut b, 4));
+    let (c16, cffff) = (c(&mut b, 16), c(&mut b, 0xffff));
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let g = b.load(v3u, None, gid, None, [])?;
+    let i = b.composite_extract(u32t, None, g, [0])?;
+    let pn = b.access_chain(p_pcu, None, pcv, [c0])?;
+    let n = b.load(u32t, None, pn, None, [])?;
+    let inside = b.u_less_than(bool_, None, i, n)?;
+    let (body, end) = (b.id(), b.id());
+    b.selection_merge(end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, body, end, [])?;
+    b.begin_block(Some(body))?;
+    let i2 = b.i_mul(u32t, None, i, c2)?;
+    let i3 = b.i_add(u32t, None, i2, c1)?;
+    let p0 = b.access_chain(p_u, None, coords, [c0, i2])?;
+    let w0 = b.load(u32t, None, p0, None, [])?;
+    let p1 = b.access_chain(p_u, None, coords, [c0, i3])?;
+    let w1 = b.load(u32t, None, p1, None, [])?;
+    let x = b.bitwise_and(u32t, None, w0, cffff)?;
+    let y = b.shift_right_logical(u32t, None, w0, c16)?;
+    let at_u = b.composite_construct(v3u, None, [x, y, w1])?;
+    let at = b.bitcast(v3i, None, at_u)?;
+    let mut vals = [0; 4];
+    for (k, cv) in [c1, c2, c3, c4].into_iter().enumerate() {
+        let p = b.access_chain(p_pcu, None, pcv, [cv])?;
+        vals[k] = b.load(u32t, None, p, None, [])?;
+    }
+    let v = b.composite_construct(v4u, None, vals)?;
+    let im = b.load(img, None, dst, None, [])?;
+    b.image_write(im, at, v, None, [])?;
+    b.branch(end)?;
+    b.begin_block(Some(end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [TEXEL_SCATTER_LOCAL, 1, 1]);
+    Ok(b.module().assemble())
+}

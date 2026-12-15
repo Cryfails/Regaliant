@@ -4067,6 +4067,24 @@ impl Reg {
     /// is not whole texels, or the image is 3D, block-compressed or depth other than D32 (a depth
     /// chain's level reset so, 12-11's runs and an RTX 5070 Ti's flickering session). Cached: the title resets
     /// the same history images this way again and again.
+    /// Why `strided_texels` gives none for these (its first failing condition), for the log.
+    pub fn strided_why(&mut self, k: &ImageKey, stride: u32, size: usize, unit: usize) -> String {
+        if k.ty3d {
+            return "a volume image".into();
+        }
+        if unit == 0 || !unit.is_power_of_two() || size % unit != 0 || stride as usize % unit != 0 {
+            return format!("its element ({size} bytes every {stride}) not whole texels of {unit} bytes");
+        }
+        if (k.width as u64) * (k.height as u64) * (k.layers.max(1) as u64) > 1 << 24 {
+            return "more than 16 M texels".into();
+        }
+        let Some(sw) = self.sw_mode_of(k) else { return "its swizzle not known (no T# of it bound so far)".into() };
+        if crate::gpu::tiling::layout(sw, unit.trailing_zeros(), k.width, k.height, k.levels.max(1), false).is_none() {
+            return format!("no layout for its swizzle mode {sw}");
+        }
+        "more than 16 M texels at one position".into()
+    }
+
     pub fn strided_texels(&mut self, k: &ImageKey, from: u64, stride: u32, size: usize, unit: usize, sub: usize) -> Option<std::sync::Arc<Vec<(u32, u32, u32, u32)>>> {
         if k.ty3d || unit == 0 || size % unit != 0 || size == 0 || size > stride as usize || sub % unit.max(1) != 0 || sub >= size || !unit.is_power_of_two() || stride == 0 || stride as usize % unit != 0 || k.base < from || block_format(k.format) || (crate::gpu::images::is_depth(k.format) && !(super::exec::fill_wide() && k.format == ash::vk::Format::D32_SFLOAT)) {
             return None;
@@ -4093,7 +4111,8 @@ impl Reg {
                         }
                     }
                 }
-                if out.len() > 4_000_000 {
+                // (As many as the scan: the texel scatter writes any count, 2026-12-15.)
+                if out.len() > 1 << 24 {
                     return None;
                 }
             }

@@ -25,6 +25,10 @@ use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryR
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+// native-bench shares the wire format but omits the runtime hooks.
+macro_rules! runtime_only { ($($item:item)*) => { $($item)* }; }
+#[path = "bench_capture.rs"]
+mod bench_capture;
 mod labels;
 mod link;
 mod readiness;
@@ -9507,6 +9511,7 @@ struct Disp {
     wave64: bool,
     local: [u32; 3],
     rsrc2: u32,
+    rsrc1: Option<u32>,
     /// Its record, user words, program address and sources (`RecRef`).
     rec: RecRef,
     groups: Groups,
@@ -11780,7 +11785,8 @@ impl Front {
     /// its own (`shadow::item_runs_written`) is taken as written, its write-backs, clears and fills
     /// noted as the full path notes a dispatch's.
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_member(&mut self, local: [u32; 3], rsrc2: u32, prog: &'static Prog, w: &'static Writer<'static>, pre: std::sync::Arc<super::shadow::PreRec>, groups: Groups, initiator: u32) {
+    fn dispatch_member(&mut self, local: [u32; 3], regs: bench_capture::Registers, prog: &'static Prog, w: &'static Writer<'static>, pre: std::sync::Arc<super::shadow::PreRec>, groups: Groups, initiator: u32) {
+        let bench_capture::Registers(rsrc1, rsrc2) = regs;
         let t = Tick::now();
         let mut ups = Vec::new();
         let mut wranges: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
@@ -11846,7 +11852,7 @@ impl Front {
         if buf_watch_any() && !wranges.is_empty() {
             buf_writers_note(prog.hash, self.queue, &wranges);
         }
-        self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads, snap: None, loads_done: false, note: None, wb, h: self.load_h, gpu: Vec::new(), batch: Vec::new() })));
+        self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rsrc1, rec: RecRef::new(pre), groups, cond: None, own_loads, snap: None, loads_done: false, note: None, wb, h: self.load_h, gpu: Vec::new(), batch: Vec::new() })));
         self.stats.dispatches += 1;
         ITEM_RUNS_X[0].fetch_add(1, Ordering::Relaxed);
         if !wranges.is_empty() {
@@ -11918,7 +11924,9 @@ impl Front {
         self.exact || (continuous() && (alone() || self.flips >= check_from()) && !self.paused)
     }
 
-    pub(super) fn dispatch(&mut self, local: [u32; 3], rsrc2: u32, prog: &'static Prog, w: &'static Writer<'static>, pre: std::sync::Arc<super::shadow::PreRec>, groups: Groups, initiator: u32) {
+    pub(super) fn dispatch(&mut self, local: [u32; 3], regs: impl Into<bench_capture::Registers>, prog: &'static Prog, w: &'static Writer<'static>, pre: std::sync::Arc<super::shadow::PreRec>, groups: Groups, initiator: u32) {
+        let regs = regs.into();
+        let rsrc2 = regs.1;
         if !self.active() {
             return;
         }
@@ -11946,16 +11954,17 @@ impl Front {
         // (A run's member right after its run's dispatch: only what is its own, `dispatch_member`.)
         let tm = Tick::now();
         if pre.member.is_some() && self.member_walk_ok(&pre, prog, local, rsrc2, initiator, groups) {
-            self.dispatch_member(local, rsrc2, prog, w, pre, groups, initiator);
+            self.dispatch_member(local, regs, prog, w, pre, groups, initiator);
             member_cost(1 + 1, tm);
             return;
         }
-        self.dispatch_whole(local, rsrc2, prog, w, pre, groups, initiator);
+        self.dispatch_whole(local, regs, prog, w, pre, groups, initiator);
         member_cost(3, tm);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_whole(&mut self, local: [u32; 3], rsrc2: u32, prog: &'static Prog, w: &'static Writer<'static>, pre: std::sync::Arc<super::shadow::PreRec>, groups: Groups, initiator: u32) {
+    fn dispatch_whole(&mut self, local: [u32; 3], regs: bench_capture::Registers, prog: &'static Prog, w: &'static Writer<'static>, pre: std::sync::Arc<super::shadow::PreRec>, groups: Groups, initiator: u32) {
+        let bench_capture::Registers(rsrc1, rsrc2) = regs;
         let _slab = walk_slab();
         let out = &pre.outcome;
         let srcs = &pre.srcs;
@@ -12249,7 +12258,7 @@ impl Front {
         if buf_watch_any() && !wranges.is_empty() {
             buf_writers_note(prog.hash, self.queue, &wranges);
         }
-        self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue, prog.hash) } else { WbRanges::new() }, h: self.load_h, gpu, batch: Vec::new() })));
+        self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rsrc1, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue, prog.hash) } else { WbRanges::new() }, h: self.load_h, gpu, batch: Vec::new() })));
         self.stats.dispatches += 1;
         let t_f = Tick::now();
         for (b, n) in wranges {
@@ -15524,7 +15533,7 @@ impl Run {
                     if prebuild_on() && alone() {
                         self.pre_seen.register(&v);
                     }
-                    self.k.go(move |l| l.img.register(v, smp));
+                    self.k.go(move |l| { bench_capture::register(&smp); l.img.register(v, smp); });
                 }
                 o => ops.push(o),
             }
@@ -19622,7 +19631,7 @@ impl Run {
                         let (prog, w, wave64, local, rsrc2, h, own) = (d.prog, d.w, d.wave64, d.local, d.rsrc2, d.h, d.own_loads.clone());
                         self.k.send(link::Item::Dispatch(d, unl));
                         for (pre, groups) in rest {
-                            let mut e = Disp { prog, w, wave64, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads: own.clone(), snap: None, loads_done: false, note: None, wb: WbRanges::new(), h, gpu: Vec::new(), batch: Vec::new() };
+                            let mut e = Disp { prog, w, wave64, local, rsrc2, rsrc1: None, rec: RecRef::new(pre), groups, cond: None, own_loads: own.clone(), snap: None, loads_done: false, note: None, wb: WbRanges::new(), h, gpu: Vec::new(), batch: Vec::new() };
                             self.snap_disp(&mut e);
                             e.own_loads.sort_unstable();
                             e.own_loads.dedup();
@@ -20856,7 +20865,7 @@ impl Run {
                         DUMP_AFTER_AT.store(u64::MAX, Ordering::Relaxed);
                         FRAME_DUMP_REQ.store(true, Ordering::Relaxed);
                     }
-                    { let lx = self.k.sync(); lx.img.samplers_follow(&mut lx.ex); lx.img.frame_dump_tick(&mut lx.ex, self.flips); }
+                    { let lx = self.k.sync(); lx.img.samplers_follow(&mut lx.ex); bench_capture::settings(); lx.img.frame_dump_tick(&mut lx.ex, self.flips); }
                     super::upscale::jitter_follow();
                     let cmps = std::mem::take(&mut *CMP_MIRROR_REQ.lock());
                     for (a, n) in cmps {
@@ -20908,7 +20917,7 @@ impl Run {
                 Ok(())
             }
             Op::Views(v, smp) => {
-                self.k.go(move |l| l.img.register(v, smp));
+                self.k.go(move |l| { bench_capture::register(&smp); l.img.register(v, smp); });
                 Ok(())
             }
             Op::End => {
@@ -23964,7 +23973,7 @@ impl Lister {
             if !fits || !k.is_some_and(|k| self.pipes.get(&k).is_some_and(|p| p.is_some())) {
                 // (As any dispatch: its record whole.)
                 ITEM_BATCH_X[4].fetch_add(1, Ordering::Relaxed);
-                let e = Disp { prog, w, wave64, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads: own.clone(), snap: None, loads_done: true, note: None, wb: WbRanges::new(), h: 0, gpu: Vec::new(), batch: Vec::new() };
+                let e = Disp { prog, w, wave64, local, rsrc2, rsrc1: None, rec: RecRef::new(pre), groups, cond: None, own_loads: own.clone(), snap: None, loads_done: true, note: None, wb: WbRanges::new(), h: 0, gpu: Vec::new(), batch: Vec::new() };
                 self.rec_bufs[0] = rec;
                 let r = self.dispatch_one(e, unl);
                 rec = std::mem::take(&mut self.rec_bufs[0]);
@@ -25203,6 +25212,7 @@ impl Lister {
             let k = super::upscale::taa_res()[4];
             d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest).into_iter().find(|r| r.0 == k).map(|r| r.1)
         });
+        let bench = bench_capture::select(self, &d, pipe, key.5, nolock, form);
         let mut rec = d.rec.into_vec_in(std::mem::take(&mut self.rec_bufs[0]), grave_on().then_some(&mut self.grave));
         let t0 = Tick::now();
         self.ex.place(d.w, &d.prog.plan, &mut rec)?;
@@ -25266,6 +25276,7 @@ impl Lister {
             }
             return Ok(());
         }
+        if let Some(b) = bench { b.save(&mut self.ex, &self.img, d.groups, d.cond, &d.own_loads); }
         self.ex.when = d.cond;
         if let (Some(a), true) = (d.cond, cond_log_every() > 0) {
             self.cond_seen.entry(a).or_default().0 += 1;
@@ -25719,6 +25730,7 @@ impl Lister {
             self.img.feed_depth(&mut self.ex, &s.key).map_err(|e| format!("depth target's feed: {e}"))?;
             if !same {
                 self.img.note_stencil(s.stencil, &s.key);
+                bench_capture::stencil(&self.img, s.stencil, &s.key);
             }
         }
         let ds_clear = p.ds_clear.map(|(z, s, d, st)| {

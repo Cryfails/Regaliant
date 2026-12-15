@@ -4,8 +4,8 @@
 //! target the separate mirror (place_one). NonWritable alone would not
 //! rule out aliases through physical pointers.
 //!
-//! Plan all changes before touching the module. Never move a load: walk
-//! the dominator tree with just the definitions available on every path.
+//! First delay independent buffer preloads, never duplicating them.
+//! Then reuse definitions available on every path in the new order.
 
 use crate::HashMap;
 use Operand::{IdRef, LiteralBit32};
@@ -18,7 +18,14 @@ use rspirv::spirv::{Decoration, Op, Word};
 const MAX_IDS: usize = 1 << 20;
 const MAX_BLOCKS: usize = 1 << 16;
 
-fn dominators(blocks: &[Block]) -> Option<Vec<Vec<usize>>> {
+struct Tree {
+    children: Vec<Vec<usize>>,
+    parent: Vec<usize>,
+    rank: Vec<usize>,
+    cyclic: Vec<bool>,
+}
+
+fn dominators(blocks: &[Block]) -> Option<Tree> {
     let n = blocks.len();
     if n == 0 || n > MAX_BLOCKS {
         return None;
@@ -119,7 +126,22 @@ fn dominators(blocks: &[Block]) -> Option<Vec<Vec<usize>>> {
     for &b in &order[1..] {
         children[parent[b]].push(b);
     }
-    Some(children)
+    // Every cycle through b has an edge from >= b to <= b in block
+    // order. Cover those intervals conservatively, including self loops.
+    let mut through = vec![0; n];
+    for (from, targets) in succ.iter().enumerate() {
+        for &to in targets {
+            if to <= from {
+                through[to] = through[to].max(from);
+            }
+        }
+    }
+    let mut end = 0;
+    let cyclic = through.into_iter().enumerate().map(|(b, last)| {
+        end = end.max(last);
+        b <= end
+    }).collect();
+    Some(Tree { children, parent, rank, cyclic })
 }
 
 fn id_ref(op: &Operand) -> Option<Word> {
@@ -286,6 +308,119 @@ impl Pass {
         self.constants.get(k).copied()
     }
 
+    /// mem::preload_addresses emits three separate fields, then joins
+    /// low and high into a u64. Only move the complete, private sequence.
+    /// A field can be relative to the command base or a direct index.
+    fn preload(&self, group: &[Instruction], range: Word) -> Option<()> {
+        let stride = if self.base.is_some() { 3 } else { 2 };
+        let mut words = [0; 3];
+        for (j, field) in group[..3 * stride].chunks_exact(stride).enumerate() {
+            let (load, before) = field.split_last()?;
+            self.field(before, load)?;
+            words[j] = load.result_id?;
+        }
+        let [pair, base] = &group[3 * stride..] else { return None };
+        if words[2] != range || pair.class.opcode != Op::CompositeConstruct
+            || pair.operands != [IdRef(words[0]), IdRef(words[1])]
+            || base.class.opcode != Op::Bitcast || base.operands != [IdRef(pair.result_id?)]
+        {
+            return None;
+        }
+        for i in group {
+            let id = i.result_id?;
+            let v = &self.values[id as usize];
+            if v.pinned || (id != range && Some(id) != base.result_id && v.uses != 1) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// Start each prefetch at the nearest non-repeating block strictly
+    /// dominating all consumers. Keep one block of lead time even for
+    /// single-use resources. Never move the zero page, page table, guest
+    /// loads or dynamically indexed data. Plan before changing any block.
+    fn delay_preloads(&self, blocks: &mut [Block], tree: &Tree, addresses: &HashMap<usize, (Word, Word)>) -> Option<()> {
+        if addresses.is_empty() || blocks.len() < 3 {
+            return None;
+        }
+        let entry = &blocks[0].instructions;
+        let ranges: HashMap<_, _> = addresses.values().copied().collect();
+        let len = if self.base.is_some() { 11 } else { 8 };
+        let mut group_of = vec![usize::MAX; self.values.len()];
+        let mut moves = Vec::new();
+        for (end, i) in entry.iter().enumerate() {
+            let Some(base) = i.result_id else { continue };
+            let Some(&range) = ranges.get(&base) else { continue };
+            let start = (end + 1).checked_sub(len)?;
+            self.preload(&entry[start..=end], range)?;
+            group_of[base as usize] = moves.len();
+            group_of[range as usize] = moves.len();
+            moves.push((start, None));
+        }
+        if moves.is_empty() {
+            return None;
+        }
+        let mut budget = 64 * (blocks.len() + moves.len());
+        for (b, block) in blocks.iter().enumerate() {
+            for i in &block.instructions {
+                for id in i.operands.iter().filter_map(id_ref) {
+                    let Some((_, dest)) = moves.get_mut(group_of[id as usize]) else { continue };
+                    if tree.rank[b] == usize::MAX || i.class.opcode == Op::Phi {
+                        *dest = Some(0);
+                        continue;
+                    }
+                    let mut at = tree.parent[b];
+                    if let Some(mut prev) = *dest {
+                        while at != prev {
+                            budget = budget.checked_sub(1)?;
+                            if tree.rank[at] > tree.rank[prev] {
+                                at = tree.parent[at];
+                            } else {
+                                prev = tree.parent[prev];
+                            }
+                        }
+                    }
+                    *dest = Some(at);
+                }
+            }
+        }
+        let mut pending = HashMap::default();
+        for (start, dest) in moves {
+            let Some(mut at) = dest else { continue };
+            while at != 0 && tree.cyclic[at] {
+                budget = budget.checked_sub(1)?;
+                at = tree.parent[at];
+            }
+            if at != 0 {
+                pending.insert(start, at);
+            }
+        }
+        if pending.is_empty() {
+            return None;
+        }
+        // A single pass over the entry, preserving original group order
+        // at each destination. Never separate a merge from its branch.
+        let mut placed: HashMap<usize, Vec<Instruction>> = HashMap::default();
+        let entry = &mut blocks[0].instructions;
+        let mut old = std::mem::take(entry).into_iter().enumerate();
+        while let Some((j, inst)) = old.next() {
+            if let Some(&b) = pending.get(&j) {
+                let dst = placed.entry(b).or_default();
+                dst.push(inst);
+                dst.extend(old.by_ref().take(len - 1).map(|(_, i)| i));
+            } else {
+                entry.push(inst);
+            }
+        }
+        for (b, group) in placed {
+            let body = &mut blocks[b].instructions;
+            let at = body.iter().take_while(|i| i.class.opcode == Op::Phi).count();
+            body.splice(at..at, group);
+        }
+        Some(())
+    }
+
     /// Exact common subexpressions only. These forms have no literal,
     /// memory or flag operands. Decorations pin a result before it can
     /// enter this table. Never fold or reorder arithmetic, infer an index
@@ -406,7 +541,7 @@ impl Pass {
     }
 }
 
-pub(super) fn run(module: &mut Module, entry: Word, record: Word, base: Option<Word>, uint: Word) {
+pub(super) fn run(module: &mut Module, entry: Word, record: Word, base: Option<Word>, uint: Word, addresses: &HashMap<usize, (Word, Word)>) {
     let Some(mut pass) = Pass::new(module, record, base, uint) else {
         return;
     };
@@ -414,7 +549,8 @@ pub(super) fn run(module: &mut Module, entry: Word, record: Word, base: Option<W
         return;
     };
     let Some(tree) = dominators(&f.blocks) else { return };
-    if pass.plan(&f.blocks, &tree) {
+    let _ = pass.delay_preloads(&mut f.blocks, &tree, addresses);
+    if pass.plan(&f.blocks, &tree.children) {
         pass.apply(&mut f.blocks);
     }
 }
@@ -439,6 +575,7 @@ mod tests {
         zero: Word,
         base: Option<Word>,
         out: Word,
+        addresses: HashMap<usize, (Word, Word)>,
     }
 
     impl Program {
@@ -479,6 +616,7 @@ mod tests {
                 zero,
                 base: None,
                 out,
+                addresses: HashMap::default(),
             }
         }
 
@@ -494,6 +632,23 @@ mod tests {
             let k = self.b.constant_bit32(self.uint, offset);
             let p = self.address(k);
             self.b.load(self.uint, None, p, None, []).unwrap()
+        }
+
+        fn buffer(&mut self) -> (Word, Word) {
+            self.b.capability(Capability::Int64);
+            let pair = self.b.type_vector(self.uint, 2);
+            let wide = self.b.type_int(64, 0);
+            let (lo, hi, size) = (self.read(1), self.read(2), self.read(3));
+            let words = self.b.composite_construct(pair, None, [lo, hi]).unwrap();
+            let address = self.b.bitcast(wide, None, words).unwrap();
+            self.addresses.insert(0, (address, size));
+            (address, size)
+        }
+
+        fn next_block(&mut self) {
+            let next = self.b.id();
+            self.b.branch(next).unwrap();
+            self.b.begin_block(Some(next)).unwrap();
         }
 
         fn checked_offset(&mut self, width: Word, fallback: Word) -> Word {
@@ -515,7 +670,7 @@ mod tests {
             self.b.end_function().unwrap();
             let original = self.b.module();
             let mut after = original.clone();
-            run(&mut after, self.func, self.record, self.base, self.uint);
+            run(&mut after, self.func, self.record, self.base, self.uint, &self.addresses);
             (original, after)
         }
     }
@@ -560,6 +715,76 @@ mod tests {
             v[i.result_id.unwrap() as usize] = value;
         }
         out
+    }
+
+    #[test]
+    fn delayed_preload_moves_the_original_words_together_before_use() {
+        for relative in [false, true] {
+            let mut p = Program::new();
+            if relative {
+                p.base = Some(p.read(0));
+            }
+            let (address, size) = p.buffer();
+            p.next_block();
+            p.next_block();
+            let low = p.b.u_convert(p.uint, None, address).unwrap();
+            p.b.store(p.out, low, None, []).unwrap();
+            p.b.store(p.out, size, None, []).unwrap();
+            let (before, mut after) = p.finish();
+            assert_eq!(count(&after, Op::Load), count(&before, Op::Load));
+            let blocks = &mut after.functions[0].blocks;
+            let n = if relative { 11 } else { 8 };
+            assert_eq!(blocks[1].instructions.len(), n + 1);
+            // Undo only the relocation. This checks both halves, the
+            // selected command base, range, consumers and all other code.
+            let moved = blocks[1].instructions.drain(..n).collect::<Vec<_>>();
+            let branch = blocks[0].instructions.len() - 1;
+            blocks[0].instructions.splice(branch..branch, moved);
+            assert_eq!(before.assemble(), after.assemble());
+        }
+    }
+
+    #[test]
+    fn delayed_preload_stays_outside_the_loop() {
+        let mut p = Program::new();
+        let (_, size) = p.buffer();
+        p.next_block();
+        let (header, body, next, exit) = (p.b.id(), p.b.id(), p.b.id(), p.b.id());
+        let cond = p.b.constant_false(p.boolean);
+        p.b.branch(header).unwrap();
+        p.b.begin_block(Some(header)).unwrap();
+        p.b.loop_merge(exit, next, LoopControl::NONE, []).unwrap();
+        p.b.branch_conditional(cond, body, exit, []).unwrap();
+        p.b.begin_block(Some(body)).unwrap();
+        p.b.store(p.out, size, None, []).unwrap();
+        p.b.branch(next).unwrap();
+        p.b.begin_block(Some(next)).unwrap();
+        p.b.branch(header).unwrap();
+        p.b.begin_block(Some(exit)).unwrap();
+        let (before, after) = p.finish();
+        let blocks = &after.functions[0].blocks;
+        assert_eq!(blocks[1].instructions.iter().filter(|i| i.class.opcode == Op::Load).count(), 3);
+        assert_eq!(count(&after, Op::Load), 3);
+        assert_eq!(before.functions[0].blocks[2].assemble(), blocks[2].assemble());
+    }
+
+    #[test]
+    fn delayed_preload_keeps_early_or_decorated_values_at_entry() {
+        for early in [true, false] {
+            let mut p = Program::new();
+            let (address, size) = p.buffer();
+            if early {
+                p.b.store(p.out, size, None, []).unwrap();
+            } else {
+                p.b.name(address, "pinned");
+            }
+            p.next_block();
+            p.next_block();
+            let low = p.b.u_convert(p.uint, None, address).unwrap();
+            p.b.store(p.out, low, None, []).unwrap();
+            let (before, after) = p.finish();
+            assert_eq!(before.assemble(), after.assemble());
+        }
     }
 
     #[test]

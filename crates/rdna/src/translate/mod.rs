@@ -3785,7 +3785,7 @@ fn translate_inner(code: &[Inst], plan: &Plan, spec: &Spec, native: Option<nativ
     // Only the native executor's private SgprData ring has the lifetime
     // and separation from guest stores required by this pass.
     if spec.stage == Stage::Compute && tr.native.is_some() && tr.sgpr_ub.is_none() {
-        record_reuse::run(&mut module, func, tr.sgpr_data, tr.sgpr_base, tr.t.u32);
+        record_reuse::run(&mut module, func, tr.sgpr_data, tr.sgpr_base, tr.t.u32, &tr.addr_vals);
     }
     let spirv = module.assemble();
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);

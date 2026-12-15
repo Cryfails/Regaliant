@@ -215,10 +215,11 @@ struct PadData {
 /// and call site pairs).
 fn note_pad_buffer(data: *mut PadData, how: &str) {
     static SEEN: parking_lot::Mutex<Vec<(u64, String)>> = parking_lot::Mutex::new(Vec::new());
-    // Every read at first, then every 64th (the guest unwind costs ~20 us).
+    // The first 256 reads only: the guest unwind calls VirtualQuery, which blocked the look
+    // worker's GetWriteWatch for ~2.3 ms every 32 flips when it kept sampling every 64th read.
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if (n >= 256 && n % 64 != 0) || SEEN.lock().len() >= 8 {
+    if n >= 256 || SEEN.lock().len() >= 8 {
         return;
     }
     let frames = crate::exception::current_guest_frames(4);

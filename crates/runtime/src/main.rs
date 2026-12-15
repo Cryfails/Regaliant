@@ -623,6 +623,45 @@ const MAIN_RENDERER_COMMANDS: &[&str] = &[
     "upscaler", "watchwrites", "wbb", "wbs", "wshot",
 ];
 
+struct ControlSwitch {
+    name: &'static str,
+    get: fn() -> bool,
+    set: fn(bool),
+}
+
+// The dummy keeps control state and is never read by the renderer.
+static DUMMY_SWITCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const CONTROL_SWITCHES: &[ControlSwitch] = &[
+    ControlSwitch {
+        name: "DUMMY",
+        get: || DUMMY_SWITCH.load(std::sync::atomic::Ordering::Relaxed),
+        set: |enabled| DUMMY_SWITCH.store(enabled, std::sync::atomic::Ordering::Relaxed),
+    },
+];
+
+fn control_switch(
+    mut args: std::str::SplitWhitespace<'_>,
+    mut report: impl FnMut(&str, &str, bool),
+) -> Result<(), String> {
+    match (args.next(), args.next(), args.next()) {
+        (Some("list"), None, None) => {
+            for switch in CONTROL_SWITCHES {
+                report("switch list", switch.name, (switch.get)());
+            }
+        }
+        (Some(name), Some(value @ ("0" | "1")), None) => {
+            let switch = CONTROL_SWITCHES.iter().find(|switch| switch.name == name)
+                .ok_or_else(|| format!("unknown switch '{name}'"))?;
+            let enabled = value == "1";
+            (switch.set)(enabled);
+            report("switch", switch.name, enabled);
+        }
+        _ => return Err("usage: switch list | switch <NAME> 0|1".into()),
+    }
+    Ok(())
+}
+
 /// Development control channel (`--control <file>`): executes complete lines
 /// appended to the file since the last poll.
 ///   press <buttons> [hold]   e.g. `press down`, `press cross 10`, `press ls_up+r1 30`; the hold
@@ -655,6 +694,7 @@ const MAIN_RENDERER_COMMANDS: &[&str] = &[
 ///   findstr <text>           guest addresses holding that ASCII text (first 64)
 ///   poke <addr> <u64> [<mask>]  write guest memory (experiments; logged)
 ///   note <text>              log the text (a marker for scripted runs)
+///   switch <NAME> 0|1        set a live development switch (`switch list`: report current values)
 ///   quit                     orderly shutdown
 fn poll_control(path: &Path, offset: &mut u64) {
     use std::io::{Read, Seek, SeekFrom};
@@ -687,6 +727,9 @@ fn poll_control(path: &Path, offset: &mut u64) {
             continue;
         }
         let result = match cmd {
+            "switch" => control_switch(parts, |command, name, enabled| {
+                info!("dsport-control: {command} {name}={} at flip {flip}", u8::from(enabled));
+            }),
             "press" => {
                 let names = parts.next().unwrap_or("");
                 match parts.next() {
@@ -3537,6 +3580,28 @@ This happens when other software takes that range. Restart the PC and try again.
 #[cfg(test)]
 mod end_tests {
     use super::*;
+
+    #[test]
+    fn control_switch_sets_and_lists_dummy() {
+        let run = |args: &str| {
+            let mut lines = Vec::new();
+            control_switch(args.split_whitespace(), |command, name, enabled| {
+                if name == "DUMMY" {
+                    lines.push(format!("{command} {name}={}", u8::from(enabled)));
+                }
+            })?;
+            Ok::<_, String>(lines)
+        };
+
+        assert_eq!(run("list").unwrap(), ["switch list DUMMY=0"]);
+        assert_eq!(run("DUMMY 1").unwrap(), ["switch DUMMY=1"]);
+        assert!(run("DUMMY 0 extra").is_err());
+        assert!(run("DUMMY true").is_err());
+        assert!(run("UNREGISTERED_TEST_SWITCH 0").is_err());
+        assert_eq!(run("list").unwrap(), ["switch list DUMMY=1"]);
+        assert_eq!(run("DUMMY 0").unwrap(), ["switch DUMMY=0"]);
+        assert_eq!(run("list").unwrap(), ["switch list DUMMY=0"]);
+    }
 
     #[test]
     fn stack_reports_include_native_pipeline_workers_and_keep_unrelated_threads_out() {

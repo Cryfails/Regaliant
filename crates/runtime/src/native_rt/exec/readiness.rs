@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Priority {
     Pending(u64),
-    // A real draw requested this variant and can use its general form meanwhile.
+    // A draw or dispatch requested this variant and can use a fallback meanwhile.
     Requested,
     Predicted(Option<Instant>),
     Recorded,
@@ -109,10 +109,11 @@ struct State<K, J, T> {
     ready: HashMap<K, Ready<T>>,
     // Only recipe references wait here. Decode and Vulkan allocation happen
     // after a worker reserves space. No scanning this list on every submission.
-    recorded: BTreeMap<(Priority, u64), (K, Scheduled<J>)>,
+    recorded: [BTreeMap<(Priority, u64), (K, Scheduled<J>)>; 2],
     positions: HashMap<K, (Priority, u64)>,
     retained: HashMap<K, Ready<T>>,
-    retained_bytes: usize,
+    retained_bytes: [usize; 2],
+    retained_count: [usize; 2],
     retained_dirty: bool,
     bytes: usize,
     speculative: usize,
@@ -146,8 +147,25 @@ pub(super) enum Take<T> {
 // Job::charge rates and bound the number of unused driver handles separately.
 const RETAINED_BYTES: usize = 256 << 20;
 const RETAINED_RESULTS: usize = 2048;
+// Compute has no graphics link charge. Keep separate heads and reservations
+// so either kind can progress when the other fills its warm cache. Charge
+// running claims too. Live jobs still share the original, reserved slots.
+const GRAPHICS: usize = 0;
+const COMPUTE: usize = 1;
+const BYTE_LIMITS: [usize; 2] = [RETAINED_BYTES, 320 << 20];
 
-impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
+pub(super) trait QueueKey: Clone + Eq + Hash {
+    fn pool(&self) -> usize;
+}
+
+impl<K: QueueKey, J, T> State<K, J, T> {
+    fn release(&mut self, key: &K, bytes: usize) {
+        self.retained_bytes[key.pool()] -= bytes;
+        self.retained_count[key.pool()] -= 1;
+    }
+}
+
+impl<K: QueueKey, J, T> Queue<K, J, T> {
     pub(super) fn new(limits: Limits) -> Self {
         Self {
             limits,
@@ -156,10 +174,11 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
                 queued: HashMap::new(),
                 running: HashMap::new(),
                 ready: HashMap::new(),
-                recorded: BTreeMap::new(),
+                recorded: Default::default(),
                 positions: HashMap::new(),
                 retained: HashMap::new(),
-                retained_bytes: 0,
+                retained_bytes: [0; 2],
+                retained_count: [0; 2],
                 retained_dirty: false,
                 bytes: 0,
                 speculative: 0,
@@ -197,12 +216,13 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
     ) -> bool {
         if let Some(rank) = s.positions.get_mut(key) {
             if priority < rank.0 {
-                let (key, mut entry) = s.recorded.remove(rank).unwrap();
+                let records = &mut s.recorded[key.pool()];
+                let (key, mut entry) = records.remove(rank).unwrap();
                 entry.priority = priority;
                 // Only used if the claim must borrow a live slot.
                 entry.expires = expires;
                 *rank = entry.rank();
-                s.recorded.insert(*rank, (key, entry));
+                records.insert(*rank, (key, entry));
             }
             return true;
         }
@@ -330,7 +350,7 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
             return false;
         }
         // A row can have a requested and a served form, plus a legacy row.
-        if s.recorded.len() >= prep::MAX_RECIPES * 3 {
+        if s.positions.len() >= prep::MAX_RECIPES * 3 {
             return false;
         }
         let entry = Scheduled {
@@ -338,11 +358,12 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
             trace: Trace { admitted: now, claimed: None, ready: None, by: 2 },
         };
         s.order += 1;
+        let pool = key.pool();
         s.positions.insert(key.clone(), entry.rank());
-        s.recorded.insert(entry.rank(), (key, entry));
+        s.recorded[pool].insert(entry.rank(), (key, entry));
         // Worker zero never claims background jobs. A single wake can strand
         // an isolated activation on that worker.
-        if s.recorded.len() <= self.limits.workers || priority < Priority::Recorded {
+        if s.recorded[pool].len() <= self.limits.workers || priority < Priority::Recorded {
             self.work.notify_all();
         }
         true
@@ -383,25 +404,27 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
             .filter(|(_, e)| live_slot && !e.stale(now) && (!e.priority.background() || allow_speculative))
             .min_by_key(|(_, e)| e.rank())
             .map(|(key, e)| (e.rank(), key.clone()));
-        let candidate = s.recorded.first_key_value().and_then(|(&rank, (_, e))| {
+        let candidate = s.recorded.iter().enumerate().filter_map(|(pool, records)| {
+            let (&rank, (_, e)) = records.first_key_value()?;
             if (e.priority.background() && !background_slot)
                 || live.as_ref().is_some_and(|(other, _)| *other <= rank)
             {
                 return None;
             }
-            let retain = s.retained.len() + retained_running < RETAINED_RESULTS
-                && e.bytes <= RETAINED_BYTES - s.retained_bytes
-                && self.recorded_links.available();
+            let retain = s.retained_count[pool] < RETAINED_RESULTS
+                && e.bytes <= BYTE_LIMITS[pool] - s.retained_bytes[pool]
+                && (pool == COMPUTE || self.recorded_links.available());
             // A full warm cache must not block an actual hint or submitted draw.
             let live_room = if e.priority.background() { allow_speculative } else { live_slot };
             (retain || (live_room && e.priority <= Priority::Requested && e.bytes <= self.limits.bytes - s.bytes))
-                .then_some(retain)
-        });
-        let (key, mut entry, retained) = if let Some(retain) = candidate {
-            let (_, (key, mut entry)) = s.recorded.pop_first().unwrap();
+                .then_some((rank, pool, retain))
+        }).min_by_key(|&(rank, _, _)| rank);
+        let (key, mut entry, retained) = if let Some((_, pool, retain)) = candidate {
+            let (_, (key, mut entry)) = s.recorded[pool].pop_first().unwrap();
             s.positions.remove(&key);
             if retain {
-                s.retained_bytes += entry.bytes;
+                s.retained_bytes[pool] += entry.bytes;
+                s.retained_count[pool] += 1;
                 entry.expires = None;
             } else {
                 s.bytes += entry.bytes;
@@ -480,7 +503,7 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
                 },
             );
         } else if running.retained {
-            s.retained_bytes -= running.bytes;
+            s.release(&key, running.bytes);
         } else {
             s.bytes -= running.bytes;
         }
@@ -494,7 +517,7 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
         let started = Instant::now();
         let mut s = self.state.lock();
         if let Some(rank) = s.positions.remove(key) {
-            let (_, entry) = s.recorded.remove(&rank).unwrap();
+            let (_, entry) = s.recorded[key.pool()].remove(&rank).unwrap();
             self.work.notify_all();
             drop(s);
             return Take::Queued(entry.trace);
@@ -513,7 +536,7 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
             }
             if s.retained.get(key).is_some_and(|entry| !entry.cancelled) {
                 let entry = s.retained.remove(key).unwrap();
-                s.retained_bytes -= entry.bytes;
+                s.release(key, entry.bytes);
                 self.work.notify_all();
                 return Take::Ready(entry.value, entry.trace);
             }
@@ -555,7 +578,7 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
     pub(super) fn cancel(&self, key: &K) {
         let mut s = self.state.lock();
         if let Some(rank) = s.positions.remove(key) {
-            s.recorded.remove(&rank);
+            s.recorded[key.pool()].remove(&rank);
             self.work.notify_all();
         }
         if let Some(entry) = s.retained.get_mut(key) {
@@ -602,7 +625,7 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
                 .map(|(key, _)| key.clone()).collect();
             for key in dead {
                 let entry = s.retained.remove(&key).unwrap();
-                s.retained_bytes -= entry.bytes;
+                s.release(&key, entry.bytes);
                 results.push(entry.value);
             }
             s.retained_dirty = false;
@@ -633,6 +656,15 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
 pub(super) enum Key {
     Pipeline(Arc<Variant>),
     Library(Seed),
+}
+
+impl QueueKey for Key {
+    fn pool(&self) -> usize {
+        match self {
+            Key::Pipeline(v) if matches!(v.as_ref(), Variant::Cs { .. }) => COMPUTE,
+            _ => GRAPHICS,
+        }
+    }
 }
 
 pub(super) type PipelineQueue = Queue<Key, Job, Completion>;
@@ -1128,6 +1160,98 @@ impl Completion {
     }
 }
 
+/// Index full recipes, including class entries. PipeKey is only the executor's
+/// lookup key. Never use its compact class hash to identify a worker result.
+#[derive(Default)]
+struct ComputeStats {
+    previous: HashMap<Arc<Variant>, super::PipeKey>,
+    programs: HashMap<u64, Vec<Arc<Variant>>>,
+    hinted: HashMap<Key, Instant>,
+    new_program: usize,
+    new_shape: usize,
+    new_variant: usize,
+    recorded: usize,
+    key_mismatch: usize,
+    rejected: usize,
+    install_failed: usize,
+    hinted_inline: usize,
+    late_hint: usize,
+    queued: usize,
+    inline_time: Duration,
+    last_report: Option<Instant>,
+    dirty: bool,
+}
+
+impl ComputeStats {
+    fn seed(&mut self, queue: Option<&PipelineQueue>, variant: Variant) -> bool {
+        self.dirty = true;
+        let Variant::Cs { prog, wave64, local, rsrc2, classes, batched } = &variant else { unreachable!() };
+        let key = (*prog, *wave64, *local, *rsrc2, super::class_key(classes), *batched);
+        let recipe = Arc::new(variant);
+        self.previous.insert(recipe.clone(), key);
+        self.programs.entry(key.0).or_default().push(recipe.clone());
+        queue.is_some_and(|q| Self::enqueue(q, recipe, Priority::Recorded, Instant::now()))
+    }
+
+    fn enqueue(q: &PipelineQueue, recipe: Arc<Variant>, priority: Priority, now: Instant) -> bool {
+        let key = Key::Pipeline(recipe);
+        let bytes = Job::Saved.charge(&key);
+        q.record(key, Job::Saved, bytes, priority, now)
+    }
+
+    // take_made_cs reports each program once. Only visit that program's
+    // recipes, including those held because the previous level never used it.
+    fn activate(&self, q: &PipelineQueue, id: u64, now: Instant, cached: impl Fn(&Variant) -> bool) -> u64 {
+        let Some(forms) = self.programs.get(&id) else { return 0 };
+        let mut started = 0;
+        for form in forms {
+            if !cached(form) {
+                started += Self::enqueue(q, form.clone(), Priority::Predicted(Some(now)), now) as u64;
+            }
+        }
+        started
+    }
+
+    fn inline(&mut self, key: &Key, dispatch: super::PipeKey, first_use: Instant, made: Duration, queued: bool) -> &'static str {
+        let Key::Pipeline(recipe) = key else { unreachable!() };
+        let Variant::Cs { prog, wave64, local, rsrc2, .. } = recipe.as_ref() else { unreachable!() };
+        let why = if let Some(boot) = self.previous.get(recipe) {
+            self.recorded += 1;
+            self.key_mismatch += (*boot != dispatch) as usize;
+            "recorded compute recipe unavailable"
+        } else if let Some(forms) = self.programs.get(prog) {
+            if forms.iter().any(|v| matches!(v.as_ref(), Variant::Cs { wave64: w, local: l, rsrc2: r, .. }
+                if (w, l, r) == (wave64, local, rsrc2))) {
+                self.new_variant += 1;
+                "new classes or batch mode"
+            } else {
+                self.new_shape += 1;
+                "new wave, group or RSRC2"
+            }
+        } else {
+            self.new_program += 1;
+            "no recorded compute program"
+        };
+        if let Some(hint) = self.hinted.remove(key) {
+            self.hinted_inline += 1;
+            self.late_hint += (first_use.saturating_duration_since(hint) < made) as usize;
+        }
+        self.queued += queued as usize;
+        self.inline_time += made;
+        self.dirty = true;
+        why
+    }
+
+    fn report(&self) {
+        crate::info!(
+            "native prep: compute inline {} ({:.1} ms): new program {}, new wave/group/RSRC2 {}, new classes/batch {}, recorded but unavailable {}; overlapping counts: boot/dispatch key mismatch {}, rejected inputs {}, failed installs {}, hinted {} (lead shorter than build {}), queued at use {}",
+            self.new_program + self.new_shape + self.new_variant + self.recorded, self.inline_time.as_secs_f64() * 1e3,
+            self.new_program, self.new_shape, self.new_variant, self.recorded, self.key_mismatch, self.rejected,
+            self.install_failed, self.hinted_inline, self.late_hint, self.queued
+        );
+    }
+}
+
 #[derive(Default)]
 struct GraphicsStats {
     previous: HashMap<Arc<Variant>, u64>,
@@ -1189,6 +1313,7 @@ pub(super) struct Workers {
     background: Arc<Mutex<HashMap<Key, usize>>>,
     raised: AtomicUsize,
     shared: SharedBudget,
+    compute: ComputeStats,
     graphics: GraphicsStats,
 }
 
@@ -1254,6 +1379,7 @@ impl Workers {
             background,
             raised: AtomicUsize::new(0),
             shared,
+            compute: ComputeStats::default(),
             graphics: GraphicsStats::default(),
         };
         if prep::on() && super::prebuild_gfx_on() && super::probe_spec().is_none() {
@@ -1264,6 +1390,35 @@ impl Workers {
             crate::info!("native prep: {seeded} graphics recipes queued at boot of {} recorded", workers.graphics.previous.len());
         }
         workers
+    }
+
+    pub(super) fn seed_compute(&mut self, variant: Variant, eligible: bool) -> bool {
+        let queue = (eligible && self.can_defer()).then_some(self.queue.as_ref());
+        self.compute.seed(queue, variant)
+    }
+
+    pub(super) fn activate_compute(&self, id: u64, now: Instant, cached: impl Fn(&Variant) -> bool) -> u64 {
+        if !self.can_defer() { return 0; }
+        self.compute.activate(&self.queue, id, now, cached)
+    }
+
+    pub(super) fn hint_compute(&mut self, key: Key) {
+        if self.compute.hinted.len() < prep::MAX_RECIPES {
+            self.compute.hinted.entry(key).or_insert_with(Instant::now);
+        }
+    }
+
+    pub(super) fn inline_compute(&mut self, key: &Key, dispatch: super::PipeKey, first_use: Instant, made: Duration, queued: bool) -> &'static str {
+        self.compute.inline(key, dispatch, first_use, made, queued)
+    }
+
+    pub(super) fn compute_install(&mut self, key: &Key, installed: bool) {
+        if installed {
+            self.compute.hinted.remove(key);
+        } else {
+            // Keep the hint through the inline retry so it counts in the census.
+            self.compute.install_failed += 1;
+        }
     }
 
     pub(super) fn hint_graphics(&mut self, key: Key) {
@@ -1417,7 +1572,10 @@ impl Workers {
                         }
                         return Take::Ready(result.into_output(), trace);
                     }
-                    self.graphics.rejected += matches!(recipe.as_ref(), Variant::Gfx { .. }) as usize;
+                    match recipe.as_ref() {
+                        Variant::Gfx { .. } => self.graphics.rejected += 1,
+                        Variant::Cs { .. } => self.compute.rejected += 1,
+                    }
                 }
                 result.discard(ex);
                 Take::Miss
@@ -1428,6 +1586,12 @@ impl Workers {
     }
 
     pub(super) fn reap(&mut self, ex: &::native::exec::Exec, now: Instant) {
+        let c = &mut self.compute;
+        if c.dirty && c.last_report.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(5)) {
+            c.report();
+            c.last_report = Some(now);
+            c.dirty = false;
+        }
         let g = &mut self.graphics;
         if g.dirty && g.last_report.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(5)) {
             g.report();
@@ -1441,6 +1605,8 @@ impl Workers {
 
     pub(super) fn shutdown(mut self, ex: &::native::exec::Exec) {
         self.join();
+        self.compute.report();
+        self.compute.dirty = false;
         self.graphics.report();
         self.graphics.dirty = false;
         self.reap(ex, Instant::now());
@@ -1468,6 +1634,10 @@ mod tests {
 
     type TestQueue = Queue<u8, u8, u8>;
 
+    impl QueueKey for u8 {
+        fn pool(&self) -> usize { GRAPHICS }
+    }
+
     fn limits(workers: usize) -> Limits {
         Limits {
             jobs: 3,
@@ -1480,6 +1650,105 @@ mod tests {
 
     fn next(q: &TestQueue, now: Instant, background: bool) -> Option<Claim<u8, u8>> {
         q.try_claim(&mut q.state.lock(), now, background)
+    }
+
+    #[test]
+    fn compute_boot_and_activation_share_one_claim_per_full_recipe() {
+        let q = PipelineQueue::new(Limits::new(3, 2));
+        let mut stats = ComputeStats::default();
+        let now = Instant::now();
+        let form = |prog, batched| Variant::Cs {
+            prog, local: [8, 8, 1], wave64: true, rsrc2: 0x90, classes: vec![], batched,
+        };
+        let a = form(1, false);
+        let b = form(1, true);
+        let c = form(2, true);
+        let d = form(2, false);
+        assert!(stats.seed(Some(&q), a.clone()));
+        assert!(stats.seed(Some(&q), b.clone()));
+        assert!(!stats.seed(None, c.clone()));
+        assert!(!stats.seed(None, d.clone()));
+        assert_eq!(stats.activate(&q, 2, now, |v| *v == d), 1);
+        assert_eq!(stats.activate(&q, 1, now, |_| false), 0);
+        assert_eq!(stats.activate(&q, 3, now, |_| false), 0);
+        assert_eq!(q.state.lock().positions.len(), 3);
+        assert!(q.promote(&Key::Pipeline(Arc::new(b.clone())), Priority::Pending(0), None, now));
+        for (v, background) in [(b, false), (a, true), (c, true)] {
+            let claim = q.try_claim(&mut q.state.lock(), now, background).unwrap();
+            assert_eq!(claim.key, Key::Pipeline(Arc::new(v)));
+            assert!(claim.retained && matches!(claim.job, Job::Saved));
+            q.complete(claim.key, None, now);
+        }
+        assert_eq!(q.state.lock().retained_count, [0; 2]);
+        assert_eq!(q.state.lock().retained_bytes, [0; 2]);
+    }
+
+    fn compute_key(prog: u64, batched: bool) -> Key {
+        Key::Pipeline(Arc::new(Variant::Cs {
+            prog, local: [32, 1, 1], wave64: false, rsrc2: 0x90, classes: vec![], batched,
+        }))
+    }
+
+    #[test]
+    fn recorded_compute_survives_a_level_load_and_full_graphics_budget() {
+        let mut q = Queue::<Key, (), usize>::new(Limits::new(4, 2));
+        q.recorded_links = SharedBudget::with_limit(0);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(120);
+        let graphics = Key::Library(Seed::Vertex { prog: 1, base_instance: None, rect: false, clamp: false });
+        assert!(q.record(graphics.clone(), (), 1, Priority::Recorded, now));
+        for id in 0..=RETAINED_RESULTS {
+            assert!(q.record(compute_key(id as u64, false), (), 1, Priority::Recorded, now));
+        }
+        for id in 0..RETAINED_RESULTS {
+            let claim = q.try_claim(&mut q.state.lock(), now, true).unwrap();
+            assert_eq!(claim.key, compute_key(id as u64, false));
+            q.complete(claim.key, Some(id), now);
+        }
+        assert!(q.reap(later).is_empty());
+        assert!(q.try_claim(&mut q.state.lock(), later, true).is_none());
+        q.recorded_links = SharedBudget::new();
+        let claim = q.try_claim(&mut q.state.lock(), later, true).unwrap();
+        assert_eq!(claim.key, graphics);
+        q.complete(claim.key, None, later);
+        let urgent = compute_key(RETAINED_RESULTS as u64, false);
+        assert!(q.promote(&urgent, Priority::Requested, None, later));
+        let claim = q.try_claim(&mut q.state.lock(), later, true).unwrap();
+        assert_eq!(claim.key, urgent);
+        assert!(!claim.retained);
+        q.complete(claim.key, Some(42), later);
+        assert!(matches!(q.take(&urgent, Duration::ZERO), Take::Ready(42, _)));
+        assert!(matches!(q.take(&compute_key(0, false), Duration::ZERO), Take::Ready(0, _)));
+        q.close();
+        assert_eq!(q.reap(later).len(), RETAINED_RESULTS - 1);
+        assert_eq!(q.state.lock().retained_count, [0; 2]);
+        assert_eq!(q.state.lock().retained_bytes, [0; 2]);
+    }
+
+    #[test]
+    fn compute_census_distinguishes_new_forms_from_missed_recordings() {
+        let mut stats = ComputeStats::default();
+        let exact = compute_key(1, false);
+        let Key::Pipeline(v) = &exact else { unreachable!() };
+        stats.seed(None, v.as_ref().clone());
+        let now = Instant::now();
+        let made = Duration::from_millis(4);
+        stats.hinted.insert(exact.clone(), now);
+        let dispatch = (1, false, [32, 1, 1], 0x90, 0, false);
+        stats.inline(&exact, dispatch, now, made, true);
+        assert_eq!(stats.key_mismatch, 0);
+        let mut changed = dispatch;
+        changed.4 = 1;
+        stats.inline(&exact, changed, now, made, false);
+        stats.inline(&compute_key(2, false), dispatch, now, made, false);
+        stats.inline(&compute_key(1, true), dispatch, now, made, false);
+        let mut other = v.as_ref().clone();
+        let Variant::Cs { wave64, .. } = &mut other else { unreachable!() };
+        *wave64 = true;
+        stats.inline(&Key::Pipeline(Arc::new(other)), dispatch, now, made, false);
+        assert_eq!((stats.new_program, stats.new_shape, stats.new_variant, stats.recorded), (1, 1, 1, 2));
+        assert_eq!((stats.queued, stats.key_mismatch, stats.hinted_inline, stats.late_hint), (1, 1, 1, 1));
+        assert_eq!(stats.inline_time, made * 5);
     }
 
     #[test]
@@ -1552,7 +1821,7 @@ mod tests {
             assert_eq!((value, trace.by), (key, 2));
             assert!(!q.contains(&key));
         }
-        assert_eq!(q.state.lock().retained_bytes, 0);
+        assert_eq!(q.state.lock().retained_bytes, [0; 2]);
     }
 
     #[test]
@@ -1587,7 +1856,7 @@ mod tests {
         q.close();
         q.complete(2, Some(2), now);
         assert_eq!(q.reap(now), [2]);
-        assert_eq!(q.state.lock().retained_bytes, 0);
+        assert_eq!(q.state.lock().retained_bytes, [0; 2]);
     }
 
     #[test]
@@ -1619,7 +1888,7 @@ mod tests {
         assert_eq!(next(&q, now, true).unwrap().key, 1);
         q.complete(1, None, now);
         assert!(matches!(q.take(&1, Duration::ZERO), Take::Miss));
-        assert_eq!(q.state.lock().retained_bytes, 0);
+        assert_eq!(q.state.lock().retained_bytes, [0; 2]);
         assert!(!TestQueue::new(limits(1)).record(2, 2, 1, Priority::Recorded, now));
     }
 

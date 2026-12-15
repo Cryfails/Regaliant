@@ -506,9 +506,8 @@ pub(super) fn recorded_graphics() -> Vec<Variant> {
     graphics_order(forms)
 }
 
-/// The worker pool seeds last run's graphics at startup. Keep the normal
-/// activation route as well, so a different level starts its held recipes as
-/// soon as the stages arrive, independent of when it loaded last run.
+/// Compute and graphics both need the served form at the original request's
+/// first use. Keep the offline order independent of the in-play policy.
 pub(super) fn predictions() -> Vec<(Variant, Need, bool)> {
     ordered_forms(true)
 }
@@ -516,8 +515,12 @@ pub(super) fn predictions() -> Vec<(Variant, Need, bool)> {
 fn ordered_forms(in_play: bool) -> Vec<(Variant, Need, bool)> {
     let Some(s) = STORE.get() else { return Vec::new() };
     let forms = catalog_forms(&s.catalog.lock());
+    order_predictions(forms, in_play)
+}
+
+fn order_predictions(forms: HashMap<Variant, (Need, bool)>, in_play: bool) -> Vec<(Variant, Need, bool)> {
     let mut ordered: Vec<_> = forms.into_iter().map(|(form, (mut need, optional))| {
-        if in_play && matches!(form, Variant::Gfx { .. }) {
+        if in_play {
             need.after_assets = Some(Duration::ZERO);
             (form, need, false)
         } else {
@@ -855,6 +858,50 @@ mod tests {
 
     fn cs(prog: u64, local: [u32; 3], batched: bool) -> Variant {
         Variant::Cs { prog, wave64: true, local, rsrc2: 0x8c, classes: vec![], batched }
+    }
+
+    #[test]
+    fn compute_reload_orders_requested_served_and_legacy_forms_by_first_use() {
+        let base = cs(3, [8, 8, 1], false);
+        let mut specialized = base.clone();
+        let Variant::Cs { classes, .. } = &mut specialized else { unreachable!() };
+        *classes = vec![(1, NumClass::Sint), (4, NumClass::Float), (0xfffe, NumClass::Uint)];
+        let batch = cs(3, [8, 8, 1], true);
+        let mut wave = base.clone();
+        let Variant::Cs { wave64, .. } = &mut wave else { unreachable!() };
+        *wave64 = false;
+        let mut state = base.clone();
+        let Variant::Cs { rsrc2, .. } = &mut state else { unreachable!() };
+        *rsrc2 = 0x984;
+        let legacy = cs(3, [1, 8, 8], false);
+        let early = Need { from_start: Some(Duration::from_secs(2)), after_assets: None };
+        let later = Need { from_start: Some(Duration::from_secs(20)), after_assets: None };
+        let mut rows = [
+            enc_recipe(&specialized, Some(&base), early),
+            enc_recipe(&specialized, Some(&specialized), later),
+            enc_recipe(&wave, None, later),
+            enc_recipe(&state, Some(&state), later),
+            enc_recipe(&batch, Some(&base), later),
+        ];
+        let reload = |rows: &[String], in_play| {
+            let mut catalog = Catalog::default();
+            catalog.legacy.insert(legacy.clone());
+            for row in rows {
+                let (key, need) = dec_recipe(row).unwrap();
+                merge_recipe(&mut catalog.next, key, need);
+            }
+            order_predictions(catalog_forms(&catalog), in_play)
+        };
+        let forms = reload(&rows, true);
+        rows.reverse();
+        assert_eq!(forms, reload(&rows, true));
+        assert_eq!(forms.len(), 6);
+        for v in [&specialized, &base, &wave, &state, &batch, &legacy] {
+            assert!(forms.iter().any(|(f, _, _)| f == v));
+        }
+        assert!(forms[..2].iter().all(|(_, n, optional)| n.from_start == early.from_start && !*optional));
+        assert_eq!(forms.last().unwrap().0, legacy);
+        assert!(reload(&rows, false).iter().any(|(f, n, optional)| f == &base && *n == early && *optional));
     }
 
     #[test]

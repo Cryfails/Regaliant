@@ -3417,11 +3417,7 @@ impl Prebuild {
         if !self.workers.can_defer() {
             return self.workers.queue.contains(&key);
         }
-        let priority = match &key {
-            PreKey::Pipeline(v) if matches!(v.as_ref(), Variant::Gfx { .. }) => Priority::Requested,
-            _ => Priority::Optional,
-        };
-        self.offer(key.clone(), priority, 3, make) || self.workers.queue.contains(&key)
+        self.offer(key.clone(), Priority::Requested, 3, make) || self.workers.queue.contains(&key)
     }
 
     fn take(&mut self, key: &PreKey, inputs: &Inputs, ex: &Exec, first_use: Instant)
@@ -11936,10 +11932,13 @@ impl Front {
             let _pause = crate::recslab::Pause::new();
             let wave64 = initiator & (1 << 15) == 0;
             if self.hinted.compute(prog.id, wave64, local, rsrc2, false) {
-                let _ = self.hints.try_send(Ahead {
+                let sent = self.hints.try_send(Ahead {
                     form: Variant::Cs { prog: prog.id, wave64, local, rsrc2, classes: Vec::new(), batched: false },
                     first: AheadStage::new(prog, w, &pre), pixel: None, small: false,
                 });
+                if sent.is_err() {
+                    self.hinted.cs.remove(&(prog.id, wave64, local, rsrc2, false));
+                }
                 self.hints_pending.store(true, Ordering::Release);
             }
         }
@@ -22732,25 +22731,6 @@ impl Lister {
     /// The classes of a program's image resources as the views its record names
     /// have them (the T#s' own, `IdRegistry::image`): a table takes its first
     /// entry's.
-    /// A dispatch's compute pipeline spec (`dispatch`, and the look-ahead in `take`): the program's,
-    /// with its group size, RSRC2, wave size, batched mode, its images' classes, a probe asked for,
-    /// and alone mode's write marks.
-    /// Why a pipeline made at its use on the executor's thread was not begun ahead (the hitch
-    /// census, `note_pipe_inline`): `seen`, whether the look-ahead met its program or pair of
-    /// stages (`unit`) before; after `Prebuild::take`.
-    fn unbegun_why(&self, seen: bool, unit: &str) -> String {
-        let Some(p) = self.prebuild.as_ref() else { return "not begun ahead: no workers".to_string() };
-        if let Some((queued, by)) = p.unbegun {
-            return format!("queued {:.0} ms before its use by {}, not yet begun by a worker", queued.as_secs_f64() * 1e3, BEGUN_BY[by as usize % BEGUN_BY.len()]);
-        }
-        let prep = if super::prep::on() { "not in the preparation, " } else { "" };
-        if seen {
-            format!("not begun ahead: {prep}no matching result (its {unit} met before)")
-        } else {
-            format!("not begun ahead: {prep}its {unit} met first at its use")
-        }
-    }
-
     /// A pipeline missing at its use whose build is not done (`draw`, `dispatch`, before it is
     /// made or waited for): `miss_ahead`.
     fn miss_note(&mut self, k: &PreKey) {
@@ -22795,10 +22775,13 @@ impl Lister {
             return 0;
         }
         self.ensure_workers();
-        let Some(pb) = &self.prebuild else { return 0 };
+        let Some(pb) = &mut self.prebuild else { return 0 };
         let key = pipeline_key(v);
         let part = self.ex.gpu.partitioned;
         let PreKey::Pipeline(recipe) = &key else { unreachable!() };
+        if priority <= Priority::Requested && matches!(recipe.as_ref(), Variant::Cs { .. }) {
+            pb.workers.hint_compute(key.clone());
+        }
         let offered = pb.offer(key.clone(), priority, by, || match recipe.as_ref() {
             Variant::Cs { wave64, local, rsrc2, classes, batched, .. } => {
                 let spec = live_compute_spec(a, *wave64, *local, *rsrc2, classes, *batched, part);
@@ -22870,22 +22853,21 @@ impl Lister {
         }
         // The exact queued variant has priority. If it is late the stock general
         // path can still serve it. Never invent a stage pairing.
-        let priority = if matches!(&form, Variant::Gfx { .. }) {
+        let compute = matches!(&form, Variant::Cs { .. });
+        if !compute {
             if let Some(pb) = &mut self.prebuild {
                 pb.workers.hint_graphics(pipeline_key(form.clone()));
                 if let Some(g) = &general {
                     pb.workers.hint_graphics(pipeline_key(g.clone()));
                 }
             }
-            // A completed front hint outranks forecasts while the reserved
-            // worker remains available for submitted commands.
-            priority.min(Priority::Requested)
-        } else {
-            priority
-        };
-        let mut n = self.offer_live(form, a, p, priority, by);
+        }
+        // Resolved front hints outrank forecasts. Keep the reserved worker
+        // for submitted commands and promote the exact form first.
+        let mut n = self.offer_live(form, a, p, priority.min(Priority::Requested), by);
         if let Some(g) = general {
-            n += self.offer_live(g, a, p, Priority::Optional, 3);
+            let fallback = if compute { Priority::Requested } else { Priority::Optional };
+            n += self.offer_live(g, a, p, fallback, 3);
         }
         n
     }
@@ -22928,19 +22910,26 @@ impl Lister {
         self.ensure_workers();
         let Some(pb) = &mut self.prebuild else { return };
         pb.boot = boot;
+        let filter_cs = prep_last_on() && !last.is_empty();
+        let (mut recorded, mut queued) = (0u64, 0u64);
         for (variant, need, optional) in predictions {
-            let (made, filter) = match &variant {
-                Variant::Cs { .. } => (last, prep_last_on()),
-                Variant::Gfx { .. } if !prebuild_gfx_on() => continue,
-                Variant::Gfx { .. } => (gfx, prep_last_gfx_on()),
-            };
+            if let Variant::Cs { prog, .. } = &variant {
+                let eligible = !filter_cs || last.contains(prog);
+                recorded += 1;
+                queued += pb.workers.seed_compute(variant, eligible) as u64;
+                continue;
+            }
+            if !prebuild_gfx_on() { continue; }
             let prediction = Prediction { variant, need, optional };
-            if let Some(id) = prediction.missing(|id| !filter || made.is_empty() || made.contains(&id)) {
+            if let Some(id) = prediction.missing(|id| !prep_last_gfx_on() || gfx.is_empty() || gfx.contains(&id)) {
                 pb.held.entry(id).or_default().push(prediction);
             } else {
                 pb.schedule(prediction);
             }
         }
+        self.stats.prebuilds += queued;
+        self.stats.prep_started += queued;
+        crate::info!("native prep: {queued} compute recipes queued at boot of {recorded} recorded");
         self.admit_forecasts(true);
         self.start_assets();
     }
@@ -22977,6 +22966,16 @@ impl Lister {
                 }
             }
         }
+        // A compute recipe has one program. Release all its forms on the
+        // arrival notification, without the rolling forecast admission cap.
+        let Some(pb) = &self.prebuild else { return };
+        let mut started = 0;
+        for &id in &ids {
+            started += pb.workers.activate_compute(id, now, |v| self.cached(v));
+        }
+        self.stats.prebuilds += started;
+        self.stats.prep_started += started;
+        self.stats.prep_made += started;
         self.admit_forecasts(false);
         let Some(pb) = &self.prebuild else { return };
         for id in ids.into_iter().chain(gids) {
@@ -25083,7 +25082,6 @@ impl Lister {
             }
             CUR_PIPE_PROG.store(d.prog.hash, Ordering::Relaxed);
             // (Built ahead on a worker, `Prebuild`: taken, or waited for while it is being built.)
-            let seen = self.prebuild.as_ref().is_some_and(|p| p.seen.contains(&d.prog.id));
             let pre = self.prebuild.as_mut().and_then(|pb| {
                 let inputs = Inputs::compute(d.prog, spec.clone());
                 pb.take(&k, &inputs, &self.ex, first_use.unwrap_or_else(Instant::now))
@@ -25104,7 +25102,11 @@ impl Lister {
                         self.stats.cs_waits += 1;
                         note_pipe_wait(&what(), waited, began, r.as_ref().map_or(Default::default(), |b| (b.made_in, b.translated_in, b.cpu_in)));
                     }
-                    match r.and_then(|b| self.ex.pipe_from(b)) {
+                    let installed = r.and_then(|b| self.ex.pipe_from(b));
+                    if let Some(pb) = &mut self.prebuild {
+                        pb.workers.compute_install(&k, installed.is_ok());
+                    }
+                    match installed {
                         Ok(p) => {
                             self.stats.prebuilt += 1;
                             Ok(p)
@@ -25122,7 +25124,17 @@ impl Lister {
                     if inline {
                         self.stats.cs_inline += p.made_in;
                         self.stats.cs_inline_n += 1;
-                        note_pipe_inline(&what(), p.made_in, p.translated_in, &self.unbegun_why(seen, "program"));
+                        let why = if let Some(pb) = &mut self.prebuild {
+                            let why = pb.workers.inline_compute(&k, key, first_use.unwrap_or_else(Instant::now), p.made_in, pb.unbegun.is_some());
+                            if let Some((queued, by)) = pb.unbegun {
+                                format!("{why}, queued {:.0} ms before its use by {}", queued.as_secs_f64() * 1e3, BEGUN_BY[by as usize % BEGUN_BY.len()])
+                            } else {
+                                why.to_owned()
+                            }
+                        } else {
+                            "no workers".to_owned()
+                        };
+                        note_pipe_inline(&what(), p.made_in, p.translated_in, &why);
                     }
                     self.stats.pipes += 1;
                     self.stats.compile += p.made_in;

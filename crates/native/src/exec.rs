@@ -1612,6 +1612,11 @@ pub fn set_reccopy(on: bool) {
     RECCOPY.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub fn reccopy_enabled() -> bool {
+    init_reccopy();
+    RECCOPY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `DS_NATIVE_BARRIER_SITES=1` (diagnosis): the full barriers counted by the code that first asked
 /// for each (`Exec::need_full`'s caller, through `order_why`'s), for `barrier_sites`.
 fn barrier_sites_on() -> bool {

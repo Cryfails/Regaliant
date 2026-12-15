@@ -9722,10 +9722,18 @@ pub fn set_read_bursts(on: bool) {
     READ_BURSTS.store(on, Ordering::Relaxed);
 }
 
+pub fn read_bursts_enabled() -> bool {
+    READ_BURSTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 // Research only. Read prefixes of extra bindings on the first burst flip.
 static READ_PREFIX: AtomicBool = AtomicBool::new(false);
 pub fn set_read_prefix(on: bool) {
     READ_PREFIX.store(on, Ordering::Relaxed);
+}
+
+pub fn read_prefix_enabled() -> bool {
+    READ_PREFIX.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 // Research only. After FIRST_READ starts, capture one later dispatch's
@@ -9735,11 +9743,19 @@ pub fn set_read_settled(on: bool) {
     READ_SETTLED.store(on, Ordering::Relaxed);
 }
 
+pub fn read_settled_enabled() -> bool {
+    READ_SETTLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 // Research only. Follow configured burst read links into subsequent host
 // upload requests, without reading back their contents.
 static READ_RECOPY: AtomicBool = AtomicBool::new(false);
 pub fn set_read_recopy(on: bool) {
     READ_RECOPY.store(on, Ordering::Relaxed);
+}
+
+pub fn read_recopy_enabled() -> bool {
+    READ_RECOPY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 const READ_RECOPY_RANGES: usize = 16;

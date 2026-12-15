@@ -634,6 +634,36 @@ static DUMMY_SWITCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 const CONTROL_SWITCHES: &[ControlSwitch] = &[
     ControlSwitch {
+        name: "BR_PRECISE",
+        get: native::exec::br_precise,
+        set: native::exec::set_br_precise,
+    },
+    ControlSwitch {
+        name: "READ_PREFIX",
+        get: native_rt::exec::read_prefix_enabled,
+        set: native_rt::exec::set_read_prefix,
+    },
+    ControlSwitch {
+        name: "READ_RECOPY",
+        get: native_rt::exec::read_recopy_enabled,
+        set: native_rt::exec::set_read_recopy,
+    },
+    ControlSwitch {
+        name: "READ_SETTLED",
+        get: native_rt::exec::read_settled_enabled,
+        set: native_rt::exec::set_read_settled,
+    },
+    ControlSwitch {
+        name: "READ_BURSTS",
+        get: native_rt::exec::read_bursts_enabled,
+        set: native_rt::exec::set_read_bursts,
+    },
+    ControlSwitch {
+        name: "RECCOPY",
+        get: native::exec::reccopy_enabled,
+        set: native::exec::set_reccopy,
+    },
+    ControlSwitch {
         name: "READ_WINDOW",
         get: native_rt::exec::read_window_enabled,
         set: native_rt::exec::set_read_window,

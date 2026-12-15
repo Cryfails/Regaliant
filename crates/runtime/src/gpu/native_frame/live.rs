@@ -5273,8 +5273,9 @@ impl LiveShared {
         let follow = host.sparse_follows_map_log();
         let replay = host.replay_map_changes();
         if follow && replay.is_empty() && !self.sparse_gate.moved(&KernelLog) { return; }
-        // The poll advances the gate before it returns its pending work. Keep
-        // the image lock through publication so a copy cannot slip between.
+        // The poll marks candidate ranges before it advances the feed cursor.
+        // Keep the image lock through recording until issue reservations also
+        // cover map work, both sets of backing, and the actual recorder batch.
         let nonres = |r| Arena::non_resident_spans(&*self.arena, r);
         let gfx = if follow && self.sparse.depth_changes_pending(&KernelLog) {
             self.sparse_graphics.get().and_then(std::sync::Weak::upgrade)
@@ -5302,20 +5303,21 @@ impl LiveShared {
                         }
                     }
                 };
-                let result = self.sparse.submission_before_bind(&KernelLog, follow, replay, &nonres, &mut before);
-                result.map(|(mut out, notes)| {
+                let result = self.sparse.submission_with_publication(&KernelLog, follow, replay, &nonres, &mut before);
+                result.map(|(mut out, notes, publication)| {
                     let (depth, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut out.changes).into_iter().partition(|ch| ch.depth_tracked);
                     out.changes = rest;
                     store.0.apply_sparse_depth(&mut io, &depth);
-                    (out, notes)
+                    (out, notes, publication)
                 })
             } else {
-                self.sparse.submission(&KernelLog, follow, replay, &nonres)
+                self.sparse.submission_with_publication(&KernelLog, follow, replay, &nonres, &mut |_| {})
             }
         } else {
-            self.sparse.submission(&KernelLog, follow, replay, &nonres)
+            self.sparse.submission_with_publication(&KernelLog, follow, replay, &nonres, &mut |_| {})
         };
-        let Some((out, notes)) = result else { return };
+        // Retire the mark after apply, including when map_work took the payload.
+        let Some((out, notes, _publication)) = result else { return };
         for (_, why) in &out.refused {
             TOTALS.note_by(why, 1);
         }

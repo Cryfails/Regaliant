@@ -259,6 +259,88 @@ struct Index {
     reach: Vec<u64>,
 }
 
+/// Direct writes over a stencil plane. Mark every write, even if the plane
+/// was already dirty. The sequence survives removal and reuse of a plane base.
+#[derive(Default)]
+pub(super) struct StencilDebt {
+    revision: u64,
+    dirty: BTreeMap<u64, u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct StencilDebtToken {
+    plane: u64,
+    revision: u64,
+}
+
+impl StencilDebt {
+    pub(super) fn insert(&mut self, plane: u64) {
+        self.revision = self.revision.checked_add(1).expect("stencil debt revision exhausted");
+        self.dirty.insert(plane, self.revision);
+    }
+
+    pub(super) fn contains(&self, plane: &u64) -> bool {
+        self.dirty.contains_key(plane)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.dirty.is_empty()
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&u64) -> bool) {
+        self.dirty.retain(|plane, _| keep(plane));
+    }
+
+    /// Locked producers that own the whole plane and publish immediately.
+    pub(super) fn remove(&mut self, plane: &u64) {
+        self.dirty.remove(plane);
+    }
+
+    pub(super) fn token(&self, plane: u64) -> Option<StencilDebtToken> {
+        self.dirty.get(&plane).map(|&revision| StencilDebtToken { plane, revision })
+    }
+
+    pub(super) fn retire(&mut self, token: StencilDebtToken) {
+        if self.dirty.get(&token.plane) == Some(&token.revision) {
+            self.dirty.remove(&token.plane);
+        }
+    }
+}
+
+#[cfg(test)]
+mod stencil_debt_tests {
+    use super::StencilDebt;
+
+    #[test]
+    fn n23sp1c_stencil_remark_survives_older_copy_and_disjoint_retirement() {
+        let mut debt = StencilDebt::default();
+        debt.insert(1);
+        debt.insert(2);
+        let first = debt.token(1).unwrap();
+        let disjoint = debt.token(2).unwrap();
+
+        debt.insert(1);
+        debt.retire(first);
+        debt.retire(disjoint);
+        assert!(debt.contains(&1));
+        assert!(!debt.contains(&2));
+    }
+
+    #[test]
+    fn n23sp1c_stencil_reused_plane_survives_older_copy() {
+        let mut debt = StencilDebt::default();
+        debt.insert(1);
+        let first = debt.token(1).unwrap();
+        debt.remove(&1);
+        debt.insert(1);
+
+        debt.retire(first);
+        assert!(debt.contains(&1));
+        debt.retire(debt.token(1).unwrap());
+        assert!(debt.is_empty());
+    }
+}
+
 /// The store's refill state.
 #[derive(Default)]
 pub(super) struct Refill {
@@ -301,7 +383,7 @@ pub(super) struct Refill {
     /// The stencil planes (the plane's own T# base) a recorded write reached since a resolve last asked for the plane: a plane is no cell
     /// (the image's stencil aspect is not refilled from a buffer; `refill_slots.rs`), so a group that reads it ends when a write may have
     /// changed what its resolve proved, and the resolve decides again (`image_plane_buffer_write` or served).
-    pub(super) stencil: BTreeSet<u64>,
+    pub(super) stencil: StencilDebt,
     /// Counts the writes that marked a cell or a plane.
     pub(super) epoch: u64,
     /// The last answer of the walk over the bindless table's slots, and the epoch it was made at.

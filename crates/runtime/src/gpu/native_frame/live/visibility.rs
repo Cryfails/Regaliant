@@ -1137,50 +1137,66 @@ impl LiveShared {
                     let mut cuts = Vec::new();
                     let mut gaps = Vec::new();
                     let mut edges = Vec::new();
-                    {
-                        let images = self.lock_images();
-                        if self.maps_waiting() { return Err("resource_maps_pending"); }
-                        Self::publication_aliases(&images.0, &mut gaps, &mut |aliases| {
-                            for write in verified.pieces() {
-                                let first = cuts.len();
-                                aliases.cuts(write.store().region, &[write.backing()], &mut cuts)?;
-                                aliases.cut_producers(&cuts[first..], &mut |writer| {
-                                    let edge = (writer, write.declaration().usage);
-                                    if !edges.contains(&edge) {
-                                        edges.push(edge);
-                                    }
-                                    Ok(())
-                                })?;
-                            }
-                            Ok(())
-                        })?;
-                    }
-                    for (writer, usage) in edges {
-                        if order.dependency(writer, Access::Gpu { op, usage }).map_err(|stop| stop.0)? != Dependency::Ready {
-                            return Err("resource_cut_dependency_pending");
-                        }
-                    }
                     let mut images = self.lock_images();
                     if self.maps_waiting() { return Err("resource_maps_pending"); }
-                    let mut current = Vec::new();
-                    gaps.clear();
-                    let generation = providers.cpu.generation();
                     Self::publication_aliases(&images.0, &mut gaps, &mut |aliases| {
                         for write in verified.pieces() {
-                            let region = write.store().region;
-                            let backing = write.backing();
-                            if backing.mapping() != generation {
-                                return Err(map_changed("publish_backing", region.bytes));
-                            }
-                            super::super::cpu_writes::revalidate_cpu_clip(
-                                &*providers.cpu, WriteCursor { run: backing }, region.bytes,
-                            )?;
-                            aliases.cuts(region, &[backing], &mut current)?;
+                            let first = cuts.len();
+                            aliases.cuts(write.store().region, &[write.backing()], &mut cuts)?;
+                            aliases.cut_producers(&cuts[first..], &mut |writer| {
+                                let edge = (writer, write.declaration().usage);
+                                if !edges.contains(&edge) {
+                                    edges.push(edge);
+                                }
+                                Ok(())
+                            })?;
                         }
                         Ok(())
                     })?;
-                    if current != cuts {
-                        return Err("resource_version_changed");
+
+                    // Native cuts without producer edges can stay in the same
+                    // history transaction. If we unlock to order an edge, even
+                    // an empty first lookup needs rechecking against insertions.
+                    let rediscover = !edges.is_empty() || matches!(&images.0, super::StoredImages::Custom(_));
+                    if rediscover {
+                        drop(images);
+                        for (writer, usage) in edges {
+                            if order.dependency(writer, Access::Gpu { op, usage }).map_err(|stop| stop.0)? != Dependency::Ready {
+                                return Err("resource_cut_dependency_pending");
+                            }
+                        }
+                        images = self.lock_images();
+                        if self.maps_waiting() { return Err("resource_maps_pending"); }
+                    }
+
+                    let generation = providers.cpu.generation();
+                    let revalidate = |write: &RecordedWrite| {
+                        let region = write.store().region;
+                        let backing = write.backing();
+                        if backing.mapping() != generation {
+                            return Err(map_changed("publish_backing", region.bytes));
+                        }
+                        super::super::cpu_writes::revalidate_cpu_clip(
+                            &*providers.cpu, WriteCursor { run: backing }, region.bytes,
+                        )
+                    };
+                    if rediscover {
+                        let mut current = Vec::new();
+                        gaps.clear();
+                        Self::publication_aliases(&images.0, &mut gaps, &mut |aliases| {
+                            for write in verified.pieces() {
+                                revalidate(write)?;
+                                aliases.cuts(write.store().region, &[write.backing()], &mut current)?;
+                            }
+                            Ok(())
+                        })?;
+                        if current != cuts {
+                            return Err("resource_version_changed");
+                        }
+                    } else {
+                        for write in verified.pieces() {
+                            revalidate(write)?;
+                        }
                     }
                     let first_bytes = verified.pieces().first().map_or(
                         GuestRange { base: 0, len: 0 }, |write| write.store().region.bytes);
@@ -2125,9 +2141,30 @@ mod h1_host_bytes_tests {
             -> Result<Dependency, Stop> { Err(Stop(STUB)) }
     }
 
+    struct OnDependency(parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+    impl QueueOrder for OnDependency {
+        fn phase(&self, _: Batch) -> Result<Phase, Stop> { Ok(Phase::Submitted) }
+        fn dependency(&self, _: Operation, _: Access) -> Result<Dependency, Stop> {
+            if let Some(on_dependency) = self.0.lock().take() {
+                on_dependency();
+            }
+            Ok(Dependency::Ready)
+        }
+        fn advance(&self, _: Batch, _: Access) -> Result<Dependency, Stop> { Err(Stop(STUB)) }
+        fn pending_word(&self, _: Access, _: GuestRange, _: crate::gpu::native_frame::submit::pending::ReadRefusal)
+            -> Result<Dependency, Stop> { Err(Stop(STUB)) }
+    }
+
     /// A `LiveShared` over a native history and the CPU write history, with the visibility providers bound. `held` is the run a CPU
     /// capture hands out.
     fn shared(phase: Phase, held: Backing) -> (Arc<LiveShared>, Arc<Cpu>, Arc<dyn QueueOrder + Send + Sync>) {
+        let order: Arc<dyn QueueOrder + Send + Sync> = Arc::new(OnePhase(phase));
+        let (shared, cpu) = shared_using(held, &order);
+        (shared, cpu, order)
+    }
+
+    fn shared_using(held: Backing, order: &Arc<dyn QueueOrder + Send + Sync>) -> (Arc<LiveShared>, Arc<Cpu>) {
         let cpu = Arc::new(Cpu {
             stamp: AtomicU64::new(0), writes: parking_lot::Mutex::new(Vec::new()), template: parking_lot::Mutex::new(Some(held)),
         });
@@ -2137,9 +2174,8 @@ mod h1_host_bytes_tests {
         let shared = LiveShared::with_images(
             arena, Arc::new(NoShaders), StoredImages::Native(Box::new(images)), None, Box::new(|| Err(STUB.into())), None,
         );
-        let order: Arc<dyn QueueOrder + Send + Sync> = Arc::new(OnePhase(phase));
-        shared.bind_resource_visibility(&order, cpu.clone()).unwrap();
-        (shared, cpu, order)
+        shared.bind_resource_visibility(order, cpu.clone()).unwrap();
+        (shared, cpu)
     }
 
     fn history_answers(shared: &LiveShared, request: Region, runs: &[Backing]) -> Vec<String> {
@@ -2149,6 +2185,115 @@ mod h1_host_bytes_tests {
             Ok(())
         }).unwrap();
         found
+    }
+
+    #[test]
+    fn n23sp1c_native_publication_keeps_receipt_order_with_empty_alias_hits() {
+        let late_bytes = range(0xe100, 16);
+        let early_bytes = range(0xe000, 16);
+        let late = direct(late_bytes.base, late_bytes.len, 0);
+        let early = direct(early_bytes.base, early_bytes.len, 0);
+        let (live, _cpu, _order) = shared(Phase::Submitted, late);
+        let op = operation(2, 2);
+        let first = gpu_write(op, buffer(late_bytes), late, Coverage::Whole);
+        let second = gpu_write(op, buffer(early_bytes), early, Coverage::Whole);
+        let mut second = RecordedWrite::fixture(
+            WriteDeclaration { output: 1, ..*second.declaration() }, early, *second.store(),
+        );
+        // Fixture claims default to the occurrence sequence. These two
+        // outputs belong to the same occurrence but have separate claims.
+        second.claim.0 += 1;
+        let mut writes = vec![first, second];
+        let mut ids = Vec::new();
+
+        assert_eq!(live.publish_claims(&mut writes, None, &mut ids), Ok(op));
+        assert!(writes.is_empty());
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[1].0, ids[0].0 + 1);
+        for (bytes, run, id) in [(late_bytes, late, ids[0]), (early_bytes, early, ids[1])] {
+            live.live_history(&mut |history| {
+                let mut found = Vec::new();
+                history.inspect(buffer(bytes), &[run], reader(), &mut |_, evidence| {
+                    if let Evidence::Version(version) = evidence {
+                        found.push(version.id);
+                    }
+                    Ok(())
+                })?;
+                assert_eq!(found, [id]);
+                Ok(())
+            }).unwrap();
+        }
+    }
+
+    #[test]
+    fn n23sp1c_native_publication_rechecks_cpu_writes_with_empty_alias_hits() {
+        let bytes = range(0xe000, 16);
+        let run = direct(bytes.base, bytes.len, 0);
+        let (live, cpu, _order) = shared(Phase::Submitted, run);
+        cpu.write(range(bytes.base + 4, 4));
+        let mut writes = vec![gpu_write(operation(2, 2), buffer(bytes), run, Coverage::Whole)];
+        let mut ids = Vec::new();
+
+        assert_eq!(live.publish_claims(&mut writes, None, &mut ids), Err("cpu_write_clip_changed"));
+        assert_eq!(writes.len(), 1);
+        assert!(ids.is_empty());
+        assert_eq!(cpu.generation(), run.mapping());
+    }
+
+    #[test]
+    fn n23sp1c_publication_rechecks_empty_hits_after_ordering_a_producer() {
+        for overlapping in [false, true] {
+            let with_edge = range(0xe000, 16);
+            let second_output = range(0xe100, 16);
+            let incoming = range(0xe200, 16);
+            let first_run = direct(with_edge.base, with_edge.len, 0);
+            let second_run = direct(second_output.base, second_output.len, 0);
+            let mut incoming_run = direct(incoming.base, incoming.len, 0);
+            if overlapping {
+                let (Storage::Direct(new), Storage::Direct(old)) = (&mut incoming_run.storage, second_run.storage) else {
+                    unreachable!("fixture uses direct backing")
+                };
+                new.backing.physical = old.backing.physical;
+            }
+            let order = Arc::new(OnDependency(parking_lot::Mutex::new(None)));
+            let as_order: Arc<dyn QueueOrder + Send + Sync> = order.clone();
+            let (live, _cpu) = shared_using(first_run, &as_order);
+            live.live_history(&mut |history| {
+                publish(history, gpu_write(operation(1, 1), buffer(with_edge), first_run, Coverage::Whole), &[])?;
+                Ok(())
+            }).unwrap();
+
+            let weak = Arc::downgrade(&live);
+            *order.0.lock() = Some(Box::new(move || {
+                let live = weak.upgrade().unwrap();
+                assert!(live.images.try_lock().is_some(), "dependency ordering holds the image store");
+                live.live_history(&mut |history| {
+                    publish(history, gpu_write(operation(2, 2), buffer(incoming), incoming_run, Coverage::Whole), &[])?;
+                    Ok(())
+                }).unwrap();
+            }));
+
+            let op = operation(3, 3);
+            let first = gpu_write(op, buffer(with_edge), first_run, Coverage::Whole);
+            let mut second = gpu_write(op, buffer(second_output), second_run, Coverage::Whole);
+            second.claim.0 += 1;
+            second.declaration.output = 1;
+            let mut writes = vec![first, second];
+            let mut ids = Vec::new();
+            let result = live.publish_claims(&mut writes, None, &mut ids);
+
+            if overlapping {
+                assert_eq!(result, Err("resource_version_changed"));
+                assert_eq!(writes.len(), 2);
+                assert!(ids.is_empty());
+            } else {
+                assert_eq!(result, Ok(op));
+                assert!(writes.is_empty());
+                assert_eq!(ids.len(), 2);
+                assert_eq!(history_answers(&live, buffer(incoming), &[incoming_run]), ["gpu"]);
+            }
+            assert!(order.0.lock().is_none());
+        }
     }
 
     /// `keep_whole_overwrites_fresh`: a store that replaces all of its bytes and is recorded, not yet run, takes a capture of now, so a

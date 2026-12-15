@@ -31,7 +31,8 @@
 //! Per-frame cost: per submission two atomic loads (`MAP_GEN`, the registered-image count; no lock). Per map change that meets a sparse image:
 //! the log's read lock once per poll, one walk of the mappings under `MEM` per query (`mem::unmapped_runs`, once per image met), one `units`
 //! walk and a diff of its units, and one bind list per changed image (prtb3bind batches them into `vkQueueBindSparse`). GPU work: the bind
-//! itself; nothing per draw or dispatch. Replay: counted once at the first submission after the images exist, nothing per draw.
+//! itself. The affected registrations and ranges are marked until live recording serves the poll. Existing map proof lookups check one pending bit
+//! when no poll is active. Replay: counted once at the first submission after the images exist, nothing per draw.
 
 #![allow(dead_code)]
 
@@ -43,7 +44,7 @@ use parking_lot::Mutex;
 use rdna::seal::{Evaluation, EvaluationPolicy, Input, Occurrence, Off, Provenance, RowKey, Run};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[path = "feed_replay.rs"]
 mod replay;
@@ -291,11 +292,41 @@ pub struct FeedNotes {
     pub binds: u64,
 }
 
-/// What the submission path reads without a lock: the generation last seen and how many sparse images are registered.
+/// Candidate registrations and guest ranges of one poll, from discovery through recording.
+struct PendingPoll {
+    sparse: Vec<(SparseId, vk::Image)>,
+    ranges: Vec<(u64, u64)>,
+}
+
+#[derive(Default)]
+struct PendingPolls {
+    last: u64,
+    active: BTreeMap<u64, PendingPoll>,
+}
+
+/// Owned by the live submission through depth restore, payload take, and map work recording.
+/// The serial is independent of the log cursor, which can rewind on registration.
+pub(in crate::gpu::native_frame) struct MapPublication {
+    gate: Arc<FeedGate>,
+    serial: u64,
+}
+
+impl Drop for MapPublication {
+    fn drop(&mut self) {
+        let mut polls = self.gate.polls.lock();
+        polls.active.remove(&self.serial);
+        self.gate.poll_pending.store(!polls.active.is_empty(), Ordering::Release);
+    }
+}
+
+/// Submission's fast cursor check and the active publications of affected ranges.
+#[derive(Default)]
 pub struct FeedGate {
     seen: AtomicU64,
     images: AtomicUsize,
     depth_images: AtomicUsize,
+    poll_pending: AtomicBool,
+    polls: Mutex<PendingPolls>,
 }
 
 impl FeedGate {
@@ -303,6 +334,30 @@ impl FeedGate {
     pub fn moved(&self, log: &dyn MapLog) -> bool {
         let now = log.generation();
         now != self.seen.load(Ordering::Relaxed) && self.images.load(Ordering::Acquire) != 0
+    }
+
+    fn begin(self: &Arc<Self>, poll: PendingPoll) -> Option<MapPublication> {
+        if poll.sparse.is_empty() && poll.ranges.is_empty() {
+            return None;
+        }
+        let mut polls = self.polls.lock();
+        let serial = polls.last.checked_add(1).expect("sparse poll serial exhausted");
+        polls.last = serial;
+        polls.active.insert(serial, poll);
+        self.poll_pending.store(true, Ordering::Release);
+        Some(MapPublication { gate: self.clone(), serial })
+    }
+
+    /// Call under the feed lock when using the feed's cursor or witnesses. The
+    /// same feed lock serializes publishing a mark and advancing that cursor.
+    fn pending_over(&self, owner: Option<(SparseId, vk::Image)>, (lo, hi): (u64, u64)) -> bool {
+        if !self.poll_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        self.polls.lock().active.values().any(|poll| {
+            owner.is_some_and(|owner| poll.sparse.contains(&owner))
+                || (lo < hi && poll.ranges.get(poll.ranges.partition_point(|r| r.1 <= lo)).is_some_and(|r| r.0 < hi))
+        })
     }
 }
 
@@ -363,7 +418,7 @@ impl Default for Feed {
 
 impl Feed {
     pub fn new() -> Feed {
-        Feed { gate: Arc::new(FeedGate { seen: AtomicU64::new(0), images: AtomicUsize::new(0), depth_images: AtomicUsize::new(0) }), dense: BTreeMap::new(), dense_ranges: Vec::new(), images: BTreeMap::new(), planes: BTreeMap::new(), max_len: 0, notes: FeedNotes::default(), epoch: 0, replay_done: None, unpolled: Mutex::new(None) }
+        Feed { gate: Arc::new(FeedGate::default()), dense: BTreeMap::new(), dense_ranges: Vec::new(), images: BTreeMap::new(), planes: BTreeMap::new(), max_len: 0, notes: FeedNotes::default(), epoch: 0, replay_done: None, unpolled: Mutex::new(None) }
     }
 
     /// The lock-free side the submission path checks first.
@@ -382,6 +437,12 @@ impl Feed {
     /// False when the log no longer reaches back, or moved again while it was read: a record is not taken for current on a guess.
     /// The submission poll still owns the binds: this only says whether the record could differ over this image, never changes it.
     pub(in crate::gpu::native_frame::images) fn map_current_over(&self, log: &dyn MapLog, id: SparseId, span: (u64, u64)) -> bool {
+        if self.gate.poll_pending.load(Ordering::Acquire) {
+            let owner = self.images.get(&(span.0, id)).map(|img| (img.id, img.image));
+            if self.gate.pending_over(owner, span) {
+                return false;
+            }
+        }
         if !self.gate.moved(log) {
             return true;
         }
@@ -394,6 +455,9 @@ impl Feed {
     /// so the non-resident spans its layers were made to match (`Dense::spans`) still stand. With nothing unpolled: the gate's answer, two atomic
     /// loads. False when the log no longer reaches back, or moved again while it was read.
     pub(in crate::gpu::native_frame::images) fn dense_map_current_over(&self, log: &dyn MapLog, span: (u64, u64)) -> bool {
+        if self.gate.pending_over(None, span) {
+            return false;
+        }
         if !self.gate.moved(log) {
             return true;
         }
@@ -442,6 +506,9 @@ impl Feed {
         };
         if !registered {
             return Err("prt_feed_owner");
+        }
+        if self.gate.pending_over(owner, range) {
+            return Err("prt_remap");
         }
         let Some(since) = written_since else {
             return if self.gate.moved(log) { Err("prt_remap") } else { Ok(()) };
@@ -634,49 +701,68 @@ impl Feed {
     }
 
     fn poll_before_bind(&mut self, log: &dyn MapLog, nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>, io: &mut dyn Binder, before: &mut dyn FnMut(&ImageChange)) -> FeedOut {
+        self.poll_with_publication(log, nonres, io, before).0
+    }
+
+    fn poll_with_publication(
+        &mut self, log: &dyn MapLog, nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>,
+        io: &mut dyn Binder, before: &mut dyn FnMut(&ImageChange),
+    ) -> (FeedOut, Option<MapPublication>) {
         let mut out = FeedOut::default();
         let now = log.generation();
-        if now == self.gate.seen.load(Ordering::Relaxed) {
-            return out;
+        let seen = self.gate.seen.load(Ordering::Relaxed);
+        if now == seen {
+            return (out, None);
         }
         if self.images.is_empty() && self.dense.is_empty() {
             self.gate.seen.store(now, Ordering::Relaxed);
-            return out;
+            return (out, None);
         }
-        let (to, keys, ranges, complete) = match log.poll_changes_since(self.gate.seen.load(Ordering::Relaxed)) {
-            Some((to, events)) => {
-                let ranges = merged_ranges(events.iter().map(|e| (e.start, e.end)));
-                let keys = self.meeting(&ranges);
-                for k in &keys {
-                    let img = self.images.get_mut(k).expect("a key just found");
-                    // The latest change that meets a plane: the reverse walk stops at it. An empty range changes no byte.
-                    let met = events.iter().rev()
-                        .find(|e| e.start < e.end && img.planes.iter().any(|&(lo, hi)| e.start < hi && lo < e.end))
-                        .map(|e| e.map_gen);
-                    if let Some(generation) = met {
-                        img.witness.last_met = img.witness.last_met.max(generation);
-                    }
-                }
-                if !self.dense.is_empty() {
-                    // Only the changes inside a dense image's memory: an event outside every range is no work for `dense_apply`.
-                    let ranges = &self.dense_ranges;
-                    out.events = events.into_iter().filter(|e| meets_ranges(ranges, e)).collect();
-                }
-                (to, keys, ranges, true)
-            }
-            None => {
-                // The ring no longer reaches back: nothing is known of what changed, so every image is asked again in full.
-                self.notes.overflow += 1;
-                // No change before `now` is witnessed any more.
-                for img in self.images.values_mut() {
-                    img.witness = MapWitness { known_from: now, last_met: 0 };
-                }
-                if !self.dense.is_empty() {
-                    out.events = vec![MapEvent { map_gen: now, start: 0, end: u64::MAX }];
-                }
-                (now, self.images.keys().copied().collect(), vec![(0, u64::MAX)], false)
-            }
+        let (to, events, complete) = match log.poll_changes_since(seen) {
+            Some((to, events)) => (to, events, true),
+            None => (now, vec![MapEvent { map_gen: now, start: 0, end: u64::MAX }], false),
         };
+        let ranges = merged_ranges(events.iter().map(|e| (e.start, e.end)));
+        let keys = if complete { self.meeting(&ranges) } else { self.images.keys().copied().collect() };
+        let dense_events: Vec<_> = events.iter().filter(|e| {
+            if complete { meets_ranges(&self.dense_ranges, e) } else { !self.dense.is_empty() }
+        }).copied().collect();
+
+        // Mark the complete registrations before updating any witness, querying
+        // a binder, or advancing the cursor. This also covers work with no bind.
+        let sparse = keys.iter().map(|k| {
+            let img = &self.images[k];
+            (img.id, img.image)
+        }).collect();
+        let sparse_ranges = keys.iter().flat_map(|k| {
+            let img = &self.images[k];
+            img.planes.iter().copied().chain(img.htile)
+        });
+        let dense_ranges = Some(&self.dense).filter(|_| !dense_events.is_empty()).into_iter()
+            .flat_map(|dense| dense.values()).flatten()
+            .filter(|registration| dense_events.iter().any(|event| event.start < event.end && meets_ranges(registration, event)))
+            .flatten().copied();
+        let publication = self.gate.begin(PendingPoll {
+            sparse, ranges: merged_ranges(sparse_ranges.chain(dense_ranges)),
+        });
+        if !complete {
+            self.notes.overflow += 1;
+        }
+        out.events = dense_events;
+        for k in &keys {
+            let img = self.images.get_mut(k).expect("a key just found");
+            if complete {
+                // The latest change meeting a data plane is the witness this
+                // feed already publishes to readers of stored contents.
+                if let Some(event) = events.iter().rev().find(|e| {
+                    e.start < e.end && img.planes.iter().any(|&(lo, hi)| e.start < hi && lo < e.end)
+                }) {
+                    img.witness.last_met = img.witness.last_met.max(event.map_gen);
+                }
+            } else {
+                img.witness = MapWitness { known_from: to, last_met: 0 };
+            }
+        }
         for k in keys {
             let img = self.images.get_mut(&k).expect("a key just found");
             self.notes.requeries += 1;
@@ -686,7 +772,7 @@ impl Feed {
             }
         }
         self.gate.seen.store(to, Ordering::Relaxed);
-        out
+        (out, publication)
     }
 
     /// Replay: counts the units of the sparse images the save's `mapchg` ranges `(generation, start, end)` meet (note `prt_replay_map_change`).
@@ -1097,27 +1183,32 @@ impl SparseLane {
     /// is the save's frame-start state. `replay`: the save's `mapchg` ranges (empty live). Returns what was bound, with the notes counted.
     /// Nothing moved and nothing to count: two atomic loads and a slice test, no lock.
     pub fn submission(&self, log: &dyn MapLog, follow_log: bool, replay: &[(u64, u64, u64)], nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>) -> Option<(FeedOut, FeedNotes)> {
-        self.submission_before_bind(log, follow_log, replay, nonres, &mut |_| {})
+        self.submission_with_publication(log, follow_log, replay, nonres, &mut |_| {})
+            .map(|(out, notes, _publication)| (out, notes))
     }
 
-    pub(in crate::gpu::native_frame) fn submission_before_bind(&self, log: &dyn MapLog, follow_log: bool, replay: &[(u64, u64, u64)], nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>, before: &mut dyn FnMut(&ImageChange)) -> Option<(FeedOut, FeedNotes)> {
+    pub(in crate::gpu::native_frame) fn submission_with_publication(
+        &self, log: &dyn MapLog, follow_log: bool, replay: &[(u64, u64, u64)], nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>,
+        before: &mut dyn FnMut(&ImageChange),
+    ) -> Option<(FeedOut, FeedNotes, Option<MapPublication>)> {
         let moved = follow_log && self.gate.moved(log);
         if !moved && (replay.is_empty() || self.gate.images.load(Ordering::Acquire) == 0) {
             return None;
         }
         let mut g = self.inner.lock();
         let g = &mut *g;
-        let mut out = FeedOut::default();
-        if moved {
+        let (out, publication) = if moved {
             // With no binder (a device that offers no sparse images) only the dense images are followed: nothing is bound.
-            out = match g.io.as_deref_mut() {
-                Some(io) => g.feed.poll_before_bind(log, nonres, io, before),
-                None => g.feed.poll_before_bind(log, nonres, &mut NoBinder, before),
-            };
-        }
+            match g.io.as_deref_mut() {
+                Some(io) => g.feed.poll_with_publication(log, nonres, io, before),
+                None => g.feed.poll_with_publication(log, nonres, &mut NoBinder, before),
+            }
+        } else {
+            (FeedOut::default(), None)
+        };
         g.feed.replay_changes(replay);
         let notes = g.feed.take_notes();
-        Some((out, notes))
+        Some((out, notes, publication))
     }
 }
 
@@ -1404,6 +1495,88 @@ pub(crate) mod tests {
         state[2].1 = Residency::NonResident;
         f.register(SparseId(1), vk::Image::from_raw(img), BASE, BASE + 4 * SLOT, Box::new(Slots { base: BASE, n: 4 }), state, 0);
         (f, Log::new(8), Mem::new(&[slot(2)]), Rec::default())
+    }
+
+    #[test]
+    fn n23sp1c_sparse_mark_precedes_the_bind_and_survives_payload_take() {
+        let (mut feed, log, mem, mut binder) = pool(7);
+        let gate = feed.gate();
+        let span = (BASE, BASE + 4 * SLOT);
+        let owner = (SparseId(1), vk::Image::from_raw(7));
+        let disjoint = slot(8);
+        feed.register_dense_planes(disjoint.0, &[disjoint], 0);
+        let sparse_data = mem.answer();
+        mem.0.borrow_mut().clear();
+        log.change(slot(2).0, slot(2).1);
+
+        let (out, publication) = feed.poll_with_publication(&log, &|range| {
+            assert_eq!(gate.seen.load(Ordering::Relaxed), 0);
+            assert!(gate.pending_over(Some(owner), span));
+            assert!(!gate.pending_over(None, disjoint));
+            sparse_data(range)
+        }, &mut binder, &mut |_| {});
+        let publication = publication.expect("map change marked");
+        assert_eq!(binder.lists.len(), 1);
+        assert_eq!(out.changes[0].mapped, [unit(2)]);
+        assert_eq!(gate.seen.load(Ordering::Relaxed), 1);
+
+        let pending = super::super::host::PendingMaps::default();
+        pending.push(out.events, out.changes);
+        let work = pending.take();
+        assert_eq!(work.changes.len(), 1);
+        assert!(!pending.waiting());
+        assert!(!feed.map_current_over(&log, owner.0, span));
+        assert_eq!(feed.snapshot_map_ready(&log, span, Some(owner), Some(1)), Err("prt_remap"));
+        assert!(feed.dense_map_current_over(&log, disjoint), "a disjoint draw's lookup is still current");
+        drop(publication);
+
+        assert!(feed.map_current_over(&log, owner.0, span));
+        assert!(feed.dense_map_current_over(&log, disjoint));
+    }
+
+    #[test]
+    fn n23sp1c_sparse_later_mark_survives_same_base_replacement_and_older_retirement() {
+        let (mut feed, log, mem, mut binder) = pool(7);
+        let span = (BASE, BASE + 4 * SLOT);
+        log.change(slot(2).0, slot(2).1);
+        let (_, first) = feed.poll_with_publication(&log, &mem.answer(), &mut binder, &mut |_| {});
+        let first = first.unwrap();
+
+        feed.unregister(SparseId(1));
+        let replacement = SparseId(2);
+        feed.register(replacement, vk::Image::from_raw(8), span.0, span.1,
+            Box::new(Slots { base: BASE, n: 4 }), all_resident(4), 0);
+        let (_, second) = feed.poll_with_publication(&log, &mem.answer(), &mut binder, &mut |_| {});
+        let second = second.unwrap();
+        assert_ne!(first.serial, second.serial, "registration rewound the cursor");
+        drop(first);
+        assert!(!feed.map_current_over(&log, replacement, span));
+        drop(second);
+        assert!(feed.map_current_over(&log, replacement, span));
+    }
+
+    #[test]
+    fn n23sp1c_sparse_overflow_marks_sparse_and_dense_registrations() {
+        let (mut feed, _, mem, mut binder) = pool(7);
+        let sparse = (BASE, BASE + 4 * SLOT);
+        let dense = slot(8);
+        let unrelated = slot(12);
+        feed.register_dense_planes(dense.0, &[dense], 0);
+        let log = Log::new(1);
+        log.change(unrelated.0, unrelated.1);
+        log.change(unrelated.0, unrelated.1);
+
+        let (out, publication) = feed.poll_with_publication(&log, &mem.answer(), &mut binder, &mut |_| {});
+        let publication = publication.unwrap();
+        assert_eq!(out.events, [MapEvent { map_gen: 2, start: 0, end: u64::MAX }]);
+        assert!(out.changes.is_empty());
+        assert!(!feed.map_current_over(&log, SparseId(1), sparse));
+        assert!(!feed.dense_map_current_over(&log, dense));
+        assert!(feed.dense_map_current_over(&log, unrelated));
+        assert_eq!(feed.take_notes().overflow, 1);
+        drop(publication);
+        assert!(feed.map_current_over(&log, SparseId(1), sparse));
+        assert!(feed.dense_map_current_over(&log, dense));
     }
 
     #[test]
@@ -1909,6 +2082,21 @@ pub(crate) mod tests {
         let out = f.poll(&log, &mem.answer(), &mut io);
         let c = &out.changes[0];
         assert_eq!((c.mapped.clone(), c.tails.clone(), io.lists.len(), out.refused.len()), (vec![region], vec![(1, res)], 2, 0));
+    }
+
+    #[test]
+    fn n23sp1c_sparse_tail_change_keeps_a_mark_without_a_bind() {
+        let (mut feed, log, mem, mut binder) = shared_tail(4, true);
+        let span = (BASE, BASE + 4 * SLOT);
+        *mem.0.borrow_mut() = vec![slot(2)];
+        log.change(slot(2).0, slot(2).1);
+        let (out, publication) = feed.poll_with_publication(&log, &mem.answer(), &mut binder, &mut |_| {});
+        let publication = publication.unwrap();
+        assert_eq!(out.changes[0].tails, [(2, Residency::NonResident)]);
+        assert!(binder.lists.is_empty());
+        assert!(!feed.map_current_over(&log, SparseId(1), span));
+        drop(publication);
+        assert!(feed.map_current_over(&log, SparseId(1), span));
     }
 
     /// An image whose shared tail layers are not followed cannot hold layers in different states: the change is refused by name and nothing is bound.

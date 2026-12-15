@@ -39,7 +39,7 @@ pub(super) fn slot_refill_failure_counted(carry: bool, device_lost: bool) -> boo
 /// What one view of the bindless table asks of the refill (`refill_slot_step`): nothing, its stencil plane (served or checked, to be unmarked), or a cell plan.
 enum SlotStep {
     Done,
-    Stencil(u64),
+    Stencil(Option<super::StencilDebtToken>),
     Plan(u64, super::Plan),
 }
 
@@ -62,7 +62,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             .map(|(plane, _)| *plane)
             .collect();
         let any = !hit.is_empty();
-        self.refills.refill.stencil.extend(hit);
+        for plane in hit {
+            self.refills.refill.stencil.insert(plane);
+        }
         any
     }
 
@@ -155,7 +157,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 continue;
             }
             match self.refill_slot_step(io, v) {
-                Ok(SlotStep::Stencil(base)) => served_stencil.push(base),
+                Ok(SlotStep::Stencil(token)) => served_stencil.extend(token),
                 Ok(SlotStep::Plan(base, plan)) => plans.push((base, plan)),
                 Ok(SlotStep::Done) => {}
                 Err(why) if carry => self.stand_note(SLOT_VIEW_OWED, v.base, why),
@@ -169,8 +171,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Err(why) => return Err(why),
             }
         }
-        for base in served_stencil {
-            self.refills.refill.stencil.remove(&base);
+        for token in served_stencil {
+            self.refills.refill.stencil.retire(token);
         }
         if let Some(w) = self.refills.refill.watch.as_mut() {
             w.push(RefillUse::Slots { epoch: self.refills.refill.epoch });
@@ -192,7 +194,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             checked = self.refill_check_plane(io.arena, v);
         }
         if let Some(base) = checked? {
-            return Ok(SlotStep::Stencil(base));
+            return Ok(SlotStep::Stencil(self.refills.refill.stencil.token(base)));
         }
         if !self.refill_will_serve(v.base) {
             return Ok(SlotStep::Done);
@@ -245,6 +247,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // Capture the stamp before reading the source so a concurrent write cannot be mistaken for copied bytes.
         let ownership_stamp = crate::gpu::native_frame::issue::arena::write_stamp();
         let stamp = io.arena.stencil_copy_stamp();
+        let debt = self.refills.refill.stencil.token(plane_base);
         let bytes = match serve {
             StencilServe::Plain(layout) | StencilServe::Tiled(layout) => self.serve_stencil_copy(io, base, plane_base, &layout)?,
             StencilServe::Msaa(None, ms) => self.serve_stencil_msaa(io, base, plane_base, &ms)?,
@@ -252,7 +255,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             StencilServe::Msaa(Some(why), ms) => self.serve_stencil_bit_draws(io, base, plane_base, &ms, why)?,
         };
         self.note_stencil_copy(base, stamp, ownership_stamp);
-        self.refills.refill.stencil.remove(&plane_base);
+        if let Some(debt) = debt {
+            self.refills.refill.stencil.retire(debt);
+        }
         self.refills.refill.counts[2] += bytes;
         self.stand.epoch += 1;
         if self.contents.ledger.homes.has_skipped_writer(plane_base, plane_base + len) || self.refills.voided.overlaps(plane_base, plane_base + len) {

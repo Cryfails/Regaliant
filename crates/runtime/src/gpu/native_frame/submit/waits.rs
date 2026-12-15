@@ -405,3 +405,174 @@ mod tests {
         assert_eq!(ring_blockers(std::iter::empty(), 5, 0, &submitted), 0);
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Writer {
+    seq: u64,
+    slot: usize,
+    batch: u64,
+    value: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Progress {
+    packet: u64,
+    accepted: u64,
+    reached: u64,
+    published: u64,
+}
+
+impl Writer {
+    fn from_effect(effect: &super::Effect, word: u64, slot: usize, batch: u64, seq: u64) -> Option<Self> {
+        if !effect.writes(word, word.saturating_add(4)) {
+            return None;
+        }
+        Some(Self {
+            seq,
+            slot,
+            batch,
+            value: super::Spine::effect_value(effect, word).map(|(value, _)| value as u32),
+        })
+    }
+
+    fn note_newest(self, writer: &mut Option<Self>) -> bool {
+        if writer.is_some_and(|current| self.seq < current.seq) {
+            return false;
+        }
+        *writer = Some(self);
+        true
+    }
+
+    fn line(self, progress: Progress, waits: Option<Predecessors>) -> String {
+        let Self { seq, slot, batch, value } = self;
+        let Progress { packet, accepted, reached, published } = progress;
+        let hex = |value| format!("{value:#x}");
+        let value = value.map_or_else(|| "unknown".into(), |value| hex(u64::from(value)));
+        let packet = if packet == 0 { "unknown".into() } else { hex(packet) };
+        let edges = waits.map_or_else(|| "unknown".into(), |edges| {
+            let values = edges.batches().map(|batch| {
+                let value = batch.value;
+                match batch.timeline {
+                    Timeline::Queue(slot) => format!("q{slot}:{value}"),
+                    Timeline::GraphicsSide(slot) => format!("side{slot}:{value}"),
+                    Timeline::SparseBind => format!("bind:{value}"),
+                }
+            }).collect::<Vec<_>>();
+            format!("[{}]", values.join(","))
+        });
+        format!("writer_slot={slot} rseq={seq} value={value} batch={batch} packet_cursor={packet} accepted={accepted} reached={reached} published={published} waits={edges}")
+    }
+}
+
+impl super::Spine {
+    /// One producer per slot. Zero means the reader has yet to report a packet.
+    #[inline]
+    pub(in crate::gpu::native_frame) fn note_wait_packet_cursor(&self, slot: usize, packet: u64) {
+        self.wait_packet_cursor[slot].store(packet, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Copy a wait still active when a fatal exit bypasses reader teardown.
+    pub(super) fn report_active_waits_at_exit(&self) {
+        for (slot, q) in self.qs.iter().enumerate() {
+            let req = q.lock().waiting;
+            if let Some(req) = req {
+                self.report_wait_snapshot("exit", slot, &req, None);
+            }
+        }
+    }
+
+    /// Copy the last published writer and newest still-booked effect of each dword.
+    /// Query neither guest memory nor Vulkan. Queue locks are taken one at a time and released before logging.
+    pub(super) fn report_wait_snapshot(&self, phase: &str, slot: usize, req: &super::WaitReq, observed: Option<u64>) {
+        use std::sync::atomic::Ordering;
+
+        let count = if req.wide { 2 } else { 1 };
+        let words = [req.addr, req.addr.saturating_add(4)];
+        let mut booked = [None; 2];
+        let mut booked_edges = [None; 2];
+        let mut progress = [Progress::default(); MAX_QUEUES];
+        for (writer_slot, progress) in progress.iter_mut().enumerate() {
+            let q = self.q(writer_slot);
+            *progress = Progress {
+                packet: self.wait_packet_cursor[writer_slot].load(Ordering::Relaxed),
+                accepted: q.submitted,
+                reached: q.seen_reached,
+                published: q.done,
+            };
+            let outstanding = q.publishing.iter().flat_map(|run| run.iter())
+                .chain(&q.inflight).chain(&q.closed).map(|batch| (batch, batch.value))
+                .chain(std::iter::once((&q.open, q.last_value + 1)));
+            for (batch, value) in outstanding {
+                for (index, effect) in batch.effects.iter().enumerate() {
+                    let seq = batch.rseqs.get(index).copied().unwrap_or_default();
+                    for (i, &word) in words[..count].iter().enumerate() {
+                        if let Some(writer) = Writer::from_effect(effect, word, writer_slot, value, seq)
+                            && writer.note_newest(&mut booked[i])
+                        {
+                            let mut edges = Predecessors::default();
+                            edges.game_batch(writer_slot, batch);
+                            booked_edges[i] = Some(edges);
+                        }
+                    }
+                }
+            }
+        }
+        let published = {
+            let history = self.hist.lock();
+            words.map(|word| history.get(&word).and_then(|h| {
+                let i = h.n.checked_sub(1)? % super::HIST_DEPTH;
+                let w = h.recent[i];
+                Some(Writer { seq: w.rseq, slot: w.slot, value: Some(w.value as u32), batch: h.last_batch.map_or(0, |batch| batch.value) })
+            }))
+        };
+        let observed = observed.map_or_else(|| "unknown".into(), |value| format!("{value:#x}"));
+        let line = |writer: Option<Writer>, edges| {
+            writer.map_or_else(|| "none".into(), |w| w.line(progress[w.slot], edges))
+        };
+        for i in 0..count {
+            let last = line(published[i], None);
+            let pending = line(booked[i], booked_edges[i]);
+            super::warn_rows(&format!(
+                "NFRAME WAIT_SNAPSHOT phase={phase} slot={slot} addr={:#x} wide={} observed={observed} dword={} word={:#x} last_published=[{last}] newest_booked=[{pending}]",
+                req.addr, req.wide, i, words[i]
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use super::super::Effect;
+
+    #[test]
+    fn n23st_wait_snapshot_keeps_each_dword_actual_value_and_writer() {
+        let base = 0x1000;
+        let label = Effect::Label { addr: base, value: 0x9abc_def0_1234_5678, wide: true };
+        assert_eq!(Writer::from_effect(&label, base, 0, 8, 12).unwrap().value, Some(0x1234_5678));
+        assert_eq!(Writer::from_effect(&label, base + 4, 0, 8, 12).unwrap().value, Some(0x9abc_def0));
+        assert!(Writer::from_effect(&label, base + 8, 0, 8, 12).is_none());
+        let repeat = Effect::Words { words: vec![(base, 1), (base, 2)], label: None, gpu: true, note: false };
+        let mut latest = Writer::from_effect(&repeat, base, 1, 9, 15);
+        assert_eq!(latest.unwrap().value, Some(2));
+        Writer::from_effect(&label, base, 0, 11, 14).unwrap().note_newest(&mut latest);
+        assert_eq!(latest.unwrap().slot, 1);
+        let stamp = Effect::Stamp { addr: base, at: 33, wide: false };
+        Writer::from_effect(&stamp, base, 4, 21, 16).unwrap().note_newest(&mut latest);
+        assert_eq!(latest, Some(Writer { seq: 16, slot: 4, batch: 21, value: None }));
+    }
+
+    #[test]
+    fn n23st_wait_snapshot_reports_cursor_and_separate_timeline_values() {
+        let writer = Writer { seq: 42, slot: 2, batch: 31, value: Some(0) };
+        let progress = Progress { packet: 0x1230, accepted: 30, reached: 29, published: 26 };
+        let mut edges = Predecessors::default();
+        edges.note(Batch { timeline: Timeline::Queue(1), value: 40 });
+        edges.note(Batch { timeline: Timeline::GraphicsSide(2), value: 8 });
+        edges.note(Batch { timeline: Timeline::SparseBind, value: 9 });
+        assert_eq!(writer.line(progress, Some(edges)),
+            "writer_slot=2 rseq=42 value=0x0 batch=31 packet_cursor=0x1230 accepted=30 reached=29 published=26 waits=[q1:40,side2:8,bind:9]");
+        assert!(writer.line(Progress::default(), None).ends_with(
+            "packet_cursor=unknown accepted=0 reached=0 published=0 waits=unknown"));
+    }
+}

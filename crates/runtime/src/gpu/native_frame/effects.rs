@@ -809,6 +809,49 @@ impl Host for SparseHost {
 // The effects of the packets
 // ---------------------------------------------------------------------------------------------
 
+/// The diagnostic keeps the last value from the wait's own poll. It never reads memory itself.
+#[derive(Default)]
+pub(super) struct WaitObservation(std::cell::Cell<Option<u64>>);
+
+impl WaitObservation {
+    #[inline]
+    pub(super) fn read(&self, read: impl FnOnce() -> u64) -> u64 {
+        let value = read();
+        self.0.set(Some(value));
+        value
+    }
+
+    pub(super) fn last(&self) -> Option<u64> {
+        self.0.get()
+    }
+}
+
+impl<D: super::issue::allwhy::ReplayDiagnostics> super::reader::Reader<D> {
+    /// The live reader reports a cursor even for packets that issue neither a draw nor a dispatch.
+    #[inline]
+    pub(super) fn note_wait_packet_cursor(&self) {
+        if let Some((spine, slot)) = &self.spine {
+            spine.note_wait_packet_cursor(*slot, self.cur_packet);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn n23st_wait_observation_reads_once_and_preserves_the_unmasked_value() {
+    let obs = WaitObservation::default();
+    let reads = std::cell::Cell::new(0);
+    assert_eq!(obs.last(), None);
+    for value in [0, 0xdead_beef_abcd_1234, u64::MAX] {
+        assert_eq!(obs.read(|| {
+            reads.set(reads.get() + 1);
+            value
+        }), value);
+        assert_eq!(obs.last(), Some(value));
+    }
+    assert_eq!(reads.get(), 3);
+}
+
 #[inline]
 pub(super) fn addr64(lo: u32, hi: u32) -> u64 {
     lo as u64 | ((hi as u64 & 0xFFFF_FFFF) << 32)

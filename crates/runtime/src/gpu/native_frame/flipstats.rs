@@ -22,7 +22,7 @@
 use super::submit::MAX_QUEUES;
 use parking_lot::Mutex;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 /// The roles of a thread (what its blocked time is booked to): the game's threads and anything unregistered (one group), the present
@@ -331,6 +331,12 @@ impl State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+fn start_costs() -> State {
+    let mut s = State::new();
+    s.last_proc_us = process_cpu_us_checked();
+    s
+}
+
 fn file_time_us(k: windows_sys::Win32::Foundation::FILETIME, u: windows_sys::Win32::Foundation::FILETIME) -> u64 {
     let n = |t: windows_sys::Win32::Foundation::FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
     (n(k) + n(u)) / 10
@@ -390,30 +396,21 @@ pub fn register_named_thread(role: usize, name: &'static str) {
     }
     let handle = dup as usize;
     let last_us = thread_cpu_us(handle);
-    STATE.lock().get_or_insert_with(State::new).threads.push(Thread::new(role.min(ROLES - 1), handle, last_us, name));
+    STATE.lock().get_or_insert_with(start_costs).threads.push(Thread::new(role.min(ROLES - 1), handle, last_us, name));
 }
 
 /// The gfx flip: the flip's numbers go into the histograms. `gpu` are the flips whose batches the device finished and were all read
 /// (`gputime::take_flips`), each with the GPU ns per queue. Called once a frame on the gfx reader's thread.
 pub fn flip(now: Instant, gpu: &[super::gputime::FlipGpu]) {
     let mut g = STATE.lock();
-    let s = g.get_or_insert_with(State::new);
+    let s = g.get_or_insert_with(start_costs);
     s.flips += 1;
     let interval = s.last_at.map(|t| now.duration_since(t).as_nanos() as u64);
     s.last_at = Some(now);
     if let Some(d) = interval {
         s.fields[F_INTERVAL].rec(d);
     }
-    for f in gpu {
-        for q in 0..MAX_QUEUES {
-            if f.batches[q] != 0 {
-                s.gpu_seen[q] = true;
-            }
-            if s.gpu_seen[q] {
-                s.fields[F_GPU + q].rec(f.ns[q]);
-            }
-        }
-    }
+    record_gpu(s, gpu);
     // The blocked time since the last flip: per site, and per role (a thread's busy time is the interval minus its blocked time).
     let mut role_ns = [0u64; ROLES];
     for site in 0..SITES {
@@ -445,10 +442,69 @@ pub fn flip(now: Instant, gpu: &[super::gputime::FlipGpu]) {
     }
     s.last_role_ns = role_ns;
     FLIP_NO.fetch_add(1, Ordering::Relaxed);
-    if s.flips - s.win_start_flip >= WINDOW {
-        let (proc_us, thread_us) = (process_cpu_us(), s.threads.iter().map(|t| thread_cpu_us(t.handle)).collect::<Vec<_>>());
-        close_window(s, proc_us, &thread_us);
+    let due = sample_window(s, Sample::Periodic);
+    drop(g);
+    if due {
+        report_costs("timer");
     }
+}
+
+fn record_gpu(s: &mut State, gpu: &[super::gputime::FlipGpu]) {
+    for f in gpu {
+        for q in 0..MAX_QUEUES {
+            s.gpu_seen[q] |= f.batches[q] != 0;
+            if s.gpu_seen[q] {
+                s.fields[F_GPU + q].rec(f.ns[q]);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Sample {
+    Periodic,
+    Exit,
+}
+
+impl Sample {
+    fn due(self, flips: u64) -> bool {
+        match self {
+            Self::Periodic => flips >= WINDOW,
+            Self::Exit => flips != 0,
+        }
+    }
+}
+
+fn sample_window(s: &mut State, sample: Sample) -> bool {
+    if !sample.due(s.flips - s.win_start_flip) {
+        return false;
+    }
+    let proc_us = process_cpu_us();
+    let thread_us = s.threads.iter().map(|t| thread_cpu_us(t.handle)).collect::<Vec<_>>();
+    close_window(s, proc_us, &thread_us);
+    true
+}
+
+fn report_costs(reason: &str) {
+    crate::info!("NFRAME COSTS sample={reason} costs=always {} {}", super::gputime::row(), row());
+}
+
+/// Print the last CPU window once, even when it never reached 60 flips. The orderly
+/// shutdown caller may supply a live spine for a last nonblocking device query.
+pub(crate) fn report_exit(spine: Option<&super::submit::Spine>) {
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if REPORTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mut gpu = Vec::new();
+    if let Some(spine) = spine.filter(|_| !super::hostlife::is_lost()) {
+        super::gputime::drain_at_exit(spine, &mut gpu);
+    }
+    if let Some(s) = STATE.lock().as_mut() {
+        record_gpu(s, &gpu);
+        sample_window(s, Sample::Exit);
+    }
+    report_costs("exit");
 }
 
 /// The window ends: the fields keep the window's mean and p99, and the CPU time of the process and of each registered thread since the
@@ -511,7 +567,7 @@ pub fn row() -> String {
     let g = STATE.lock();
     let Some(s) = g.as_ref() else { return "flips_costed=0".into() };
     let flips = s.flips.max(1) as f64;
-    let mut o = format!("flips_costed={} window_flips={WINDOW}", s.flips);
+    let mut o = format!("flips_costed={} window_flips={WINDOW} window_cpu_flips={}", s.flips, s.cpu_flips_last);
     field_text(&mut o, "flip_interval_ms", &s.fields[F_INTERVAL]);
     for q in 0..MAX_QUEUES {
         field_text(&mut o, &format!("gpu_ms_per_flip_q{q}"), &s.fields[F_GPU + q]);
@@ -567,6 +623,31 @@ pub fn row() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn n23st_cost_timer_and_exit_respect_full_partial_and_empty_windows() {
+        for (flips, periodic, exit) in [(0, false, false), (1, false, true), (WINDOW - 1, false, true), (WINDOW, true, true)] {
+            assert_eq!(Sample::Periodic.due(flips), periodic);
+            assert_eq!(Sample::Exit.due(flips), exit);
+        }
+        let mut s = State::new();
+        s.last_proc_us = Some(1000);
+        s.threads.push(Thread::new(ROLE_PRESENT, 0, 200, ""));
+        s.flips = WINDOW;
+        s.fields[F_INTERVAL].rec(12_000_000);
+        close_window(&mut s, 4000, &[500]);
+        assert_eq!(s.cpu_flips_last, WINDOW);
+        assert_eq!(s.proc_cpu_last, 3000);
+        assert!(!Sample::Exit.due(s.flips - s.win_start_flip));
+        s.flips += 4;
+        s.fields[F_INTERVAL].rec(16_000_000);
+        assert!(Sample::Exit.due(s.flips - s.win_start_flip));
+        close_window(&mut s, 6000, &[900]);
+        assert_eq!((s.cpu_flips_last, s.proc_cpu_last, s.role_cpu_last[ROLE_PRESENT]), (4, 2000, 400));
+        assert_eq!(s.cpu_flips_total, WINDOW + 4);
+        assert_eq!(s.fields[F_INTERVAL].last.0, 16_000_000.0);
+        assert!(!Sample::Exit.due(s.flips - s.win_start_flip));
+    }
 
     /// Every value falls in a bucket whose top is at least the value and within 12.5 percent of it; the buckets are in order.
     #[test]

@@ -33,7 +33,7 @@
 
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::submit::{MAX_QUEUES, Spine};
-use ash::vk;
+use ash::vk::{self, Handle};
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -322,16 +322,42 @@ struct GpuTime {
 
 static GPU: OnceLock<Option<GpuTime>> = OnceLock::new();
 
-/// Per queue: the program of the first dispatch recorded in the batch being recorded (0: none yet). Set by `note_program`, taken when the batch's
-/// end stamp is written (`stamp`). Atomics, so a dispatch costs no lock.
-static OPEN_PROGRAM: [AtomicU64; MAX_QUEUES] = [const { AtomicU64::new(0) }; MAX_QUEUES];
+/// The first dispatch emitted into a timed command buffer. Recording and closing a buffer
+/// belong to one queue reader. Other readers may look for their own buffer in the slot array.
+struct OpenProgram {
+    command: AtomicU64,
+    program: AtomicU64,
+}
 
-/// The live engine's dispatch recorder names the program of a dispatch it records on queue `slot` (the program hash the shader store keys it by).
-/// The first one in a batch is kept for the batch (a slow batch is named by it); later ones do nothing. A program hash of 0 is never kept.
-pub fn note_program(slot: usize, program: u64) {
-    if slot < MAX_QUEUES && program != 0 {
-        let _ = OPEN_PROGRAM[slot].compare_exchange(0, program, Ordering::Relaxed, Ordering::Relaxed);
+impl OpenProgram {
+    const fn new() -> Self {
+        Self { command: AtomicU64::new(0), program: AtomicU64::new(0) }
     }
+
+    fn begin(&self, command: u64) {
+        self.program.store(0, Ordering::Relaxed);
+        self.command.store(command, Ordering::Relaxed);
+    }
+
+    fn end(&self) -> u64 {
+        self.command.store(0, Ordering::Relaxed);
+        self.program.swap(0, Ordering::Relaxed)
+    }
+}
+
+static OPEN_PROGRAM: [OpenProgram; MAX_QUEUES] = [const { OpenProgram::new() }; MAX_QUEUES];
+
+fn note_emission(open: &[OpenProgram], command: u64, program: u64) {
+    if command != 0 && program != 0
+        && let Some(batch) = open.iter().find(|batch| batch.command.load(Ordering::Relaxed) == command)
+    {
+        let _ = batch.program.compare_exchange(0, program, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+/// Call after the game's dispatch was emitted into `cb`. An untimed or closed buffer has no label.
+pub(super) fn note_program(cb: vk::CommandBuffer, program: u64) {
+    note_emission(&OPEN_PROGRAM, cb.as_raw(), program);
 }
 
 /// Why there is no timing (the row names it); None when it works.
@@ -383,21 +409,20 @@ pub fn stamp(slot: usize, cb: vk::CommandBuffer, end: bool, value: u64) {
     let dev = &crate::gpu::vk::ctx().device;
     let mut t = g.timer.lock();
     if end {
-        t.set_program(slot, OPEN_PROGRAM[slot].swap(0, Ordering::Relaxed));
+        t.set_program(slot, OPEN_PROGRAM[slot].end());
         if let Some(q) = t.end(slot) {
             drop(t);
             unsafe { dev.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, g.pool, q) };
         }
-    } else {
-        // (A new batch: no dispatch of it is named yet.)
-        OPEN_PROGRAM[slot].store(0, Ordering::Relaxed);
-        if let Some(q) = t.begin(slot, value, super::flipstats::flip_no()) {
-            drop(t);
-            unsafe {
-                dev.cmd_reset_query_pool(cb, g.pool, q, 2);
-                dev.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, g.pool, q);
-            }
+    } else if let Some(q) = t.begin(slot, value, super::flipstats::flip_no()) {
+        OPEN_PROGRAM[slot].begin(cb.as_raw());
+        drop(t);
+        unsafe {
+            dev.cmd_reset_query_pool(cb, g.pool, q, 2);
+            dev.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, g.pool, q);
         }
+    } else {
+        OPEN_PROGRAM[slot].begin(0);
     }
 }
 
@@ -406,8 +431,17 @@ pub fn drain(spine: &Spine, out: &mut Vec<FlipGpu>) {
     drain_with(&|slot| spine.done_value(slot), out);
 }
 
+/// At shutdown the current flip is closed for reporting. Outstanding query pairs are still excluded.
+pub(super) fn drain_at_exit(spine: &Spine, out: &mut Vec<FlipGpu>) {
+    drain_before(&|slot| spine.done_value(slot), super::flipstats::flip_no().saturating_add(1), out);
+}
+
 /// [`drain`] with the queues' done values given (the device test has no spine).
 fn drain_with(done: &dyn Fn(usize) -> u64, out: &mut Vec<FlipGpu>) {
+    drain_before(done, super::flipstats::flip_no(), out);
+}
+
+fn drain_before(done: &dyn Fn(usize) -> u64, flip_before: u64, out: &mut Vec<FlipGpu>) {
     let Some(g) = GPU.get().and_then(Option::as_ref) else { return };
     let dev = &crate::gpu::vk::ctx().device;
     let mut t = g.timer.lock();
@@ -417,7 +451,7 @@ fn drain_with(done: &dyn Fn(usize) -> u64, out: &mut Vec<FlipGpu>) {
         let got = unsafe { dev.get_query_pool_results(g.pool, first, buf, flags).map_err(vk_lost("vkGetQueryPoolResults")) };
         got.is_ok() || got == Err(vk::Result::NOT_READY)
     });
-    t.take_flips(super::flipstats::flip_no(), out);
+    t.take_flips(flip_before, out);
     let mut slow = Vec::new();
     t.take_slow(&mut slow);
     drop(t);
@@ -438,13 +472,15 @@ pub fn row() -> String {
     // cross-queue orders ride the same row.
     let ring = super::submit::ring_full_row().unwrap_or_default() + &super::submit::close_and_order_row().unwrap_or_default();
     let Some(g) = GPU.get().and_then(Option::as_ref) else {
-        return match WHY_NOT.lock().as_deref() {
+        let timing = match WHY_NOT.lock().as_deref() {
             Some(w) => format!("gpu_time=off_{w}{ring}"),
             None => format!("gpu_time=not_started{ring}"),
         };
+        return timing + &super::gamestamp::row();
     };
     let t = g.timer.lock();
-    let mut s = String::from("gpu_time=on");
+    let pending: u64 = t.rings.iter().map(|ring| ring.next - ring.read).sum();
+    let mut s = format!("gpu_time=on gpu_batches_pending={pending}");
     for q in 0..MAX_QUEUES {
         if t.totals.batches[q] != 0 {
             s.push_str(&format!(" gpu_batches_q{q}={} gpu_ms_q{q}={:.1}", t.totals.batches[q], t.totals.ns[q] as f64 / 1e6));
@@ -462,6 +498,7 @@ pub fn row() -> String {
         " gpu_batches_not_timed={} gpu_batches_unpaired={} gpu_batches_late={} gpu_flips_incomplete={}",
         t.totals.not_timed, t.totals.unpaired, t.totals.late, t.totals.incomplete
     ));
+    drop(t);
     s.push_str(&super::gamestamp::row());
     s
 }
@@ -470,6 +507,46 @@ pub fn row() -> String {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn n23st_gpu_attributes_only_emissions_in_the_open_command_buffer() {
+        let open = [OpenProgram::new(), OpenProgram::new()];
+        note_emission(&open, 7, 70); // Attempt before a batch exists.
+        open[0].begin(7);
+        open[1].begin(8);
+        note_emission(&open, 7, 0);
+        note_emission(&open, 8, 80);
+        note_emission(&open, 8, 81);
+        note_emission(&open, 9, 90); // No timed batch uses this command buffer.
+        assert_eq!(open[0].end(), 0);
+        assert_eq!(open[1].end(), 80);
+        note_emission(&open, 8, 99); // The command buffer has closed.
+        open[0].begin(8); // A command buffer reused after retirement is a new batch.
+        note_emission(&open, 8, 100);
+        assert_eq!(open[0].end(), 100);
+        assert_eq!(open[1].end(), 0);
+    }
+
+    #[test]
+    fn n23st_gpu_final_flip_keeps_completed_pairs_only() {
+        let mut timer = Timer::new([Some(u64::MAX); MAX_QUEUES], 1.0);
+        timer.begin(0, 1, 4).unwrap();
+        timer.end(0).unwrap();
+        timer.begin(1, 5, 5).unwrap();
+        timer.end(1).unwrap();
+        timer.drain(&|slot| if slot == 0 { 1 } else { 4 }, &mut |_, values| {
+            values.copy_from_slice(&[[10, 1], [30, 1]]);
+            true
+        });
+        let mut flips = Vec::new();
+        timer.take_flips(4, &mut flips);
+        assert!(flips.is_empty(), "the regular sample leaves the current flip open");
+        timer.take_flips(6, &mut flips);
+        assert_eq!(flips.len(), 1);
+        assert_eq!(flips[0].flip, 4);
+        assert_eq!(flips[0].ns[0], 20);
+        assert_eq!(timer.rings[1].next - timer.rings[1].read, 1);
+    }
     use std::collections::HashMap;
 
     /// A fake pool: the (value, available) of every query a "device" wrote.
@@ -731,21 +808,6 @@ mod tests {
         assert_eq!(slow_line(&b), "NFRAME GPU_SLOW_BATCH queue=3 program=6825ea61efbc0222 ms=54.3 value=17 flip=9 threshold_ms=10");
         let u = SlowBatch { program: None, ..b };
         assert!(slow_line(&u).contains(" program=unknown "), "{}", slow_line(&u));
-    }
-
-    /// `note_program` keeps the first program of a batch, ignores 0 and a queue out of range, and the next batch's begin stamp starts clean. The
-    /// slot used is one the device test never stamps.
-    #[test]
-    fn note_program_keeps_the_first_dispatch_of_the_batch() {
-        let slot = MAX_QUEUES - 1;
-        OPEN_PROGRAM[slot].store(0, Ordering::Relaxed);
-        note_program(slot, 0);
-        assert_eq!(OPEN_PROGRAM[slot].load(Ordering::Relaxed), 0, "a program hash of 0 is never kept");
-        note_program(slot, 0xAA);
-        note_program(slot, 0xBB);
-        assert_eq!(OPEN_PROGRAM[slot].load(Ordering::Relaxed), 0xAA);
-        note_program(MAX_QUEUES, 0xCC);
-        assert_eq!(OPEN_PROGRAM[slot].swap(0, Ordering::Relaxed), 0xAA);
     }
 
     /// The real device (RPERF-G315): 200 batches on each queue family are stamped, submitted, and read once their value is done; none is lost,

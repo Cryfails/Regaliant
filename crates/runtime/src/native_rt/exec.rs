@@ -9786,6 +9786,35 @@ fn log_read_bindings(d: &Disp, seq: u64, flip: u64, current: &[(usize, u64, u64)
     }
 }
 
+fn read_recopy_runs(runs: impl IntoIterator<Item = (u64, u64)>) -> impl Iterator<Item = (u64, u64)> {
+    let mut runs = runs.into_iter().peekable();
+    std::iter::from_fn(move || {
+        let (base, mut size) = runs.next()?;
+        while let Some(&(next, len)) = runs.peek() {
+            if size == 0 || len == 0 || base.checked_add(size) != Some(next) {
+                break;
+            }
+            let Some(end) = next.checked_add(len) else { break };
+            size = end - base;
+            let _ = runs.next();
+        }
+        Some((base, size))
+    })
+}
+
+#[test]
+fn read_recopy_runs_cpu() {
+    let runs = [
+        (4, 4), (8, 4), (12, 4), (20, 4), (12, 4), (14, 4),
+        (u64::MAX - 8, 4), (u64::MAX - 4, 5), (0, 4),
+    ];
+    let expected = [
+        (4, 12), (20, 4), (12, 4), (14, 4),
+        (u64::MAX - 8, 4), (u64::MAX - 4, 5), (0, 4),
+    ];
+    assert!(read_recopy_runs(runs).eq(expected));
+}
+
 fn read_recopy_overlap(run: (u64, u64), tracked: (u64, u64)) -> Option<(u64, u64)> {
     let start = run.0.max(tracked.0);
     let end = run.0.checked_add(run.1)?.min(tracked.0.checked_add(tracked.1)?);
@@ -22352,7 +22381,7 @@ impl Lister {
         }
         let flip = self.img.title_flip;
         let seq = self.stats.read_seq;
-        for (base, size) in runs {
+        for (base, size) in read_recopy_runs(runs) {
             for &tracked in &self.stats.read_recopy_ranges {
                 let Some((start, bytes)) = read_recopy_overlap((base, size), tracked) else { continue };
                 if self.stats.read_recopy_rows == READ_RECOPY_ROWS {
@@ -22361,7 +22390,7 @@ impl Lister {
                     return;
                 }
                 self.stats.read_recopy_rows += 1;
-                crate::info!("native exec: read recopy {path} flip {flip} after read {seq} base {base:#x} tracked {:#x}+{:#x} overlap {start:#x}+{bytes:#x}", tracked.0, tracked.1);
+                crate::info!("native exec: read recopy {path} flip {flip} after read {seq} coalesced {base:#x}+{size:#x} tracked {:#x}+{:#x} overlap {start:#x}+{bytes:#x}", tracked.0, tracked.1);
             }
         }
     }

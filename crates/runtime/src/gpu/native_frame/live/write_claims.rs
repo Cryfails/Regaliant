@@ -1056,7 +1056,8 @@ fn device_gap(arena: &super::LiveArena, reach: Region, gap: GuestRange) -> Resul
         crate::info!("NFRAME LIVE write_partly_device_value reach={:#x}+{:#x} gap={:#x}+{:#x} (blocks of a sparse image with no memory bound: stored over the bound runs only)",
             reach.bytes.base, reach.bytes.len, gap.base, gap.len);
     }
-    Ok(gap_taken(value, images.0.carries_gaps(), gap))
+    let carries = matches!(&images.0, super::StoredImages::Native(native) if native.carries_gaps());
+    Ok(gap_taken(value, carries, gap))
 }
 
 /// Whether a reservation goes on over `gap`, a part of its reach no run covers: the gap is the device's value (`value`: blocks of a sparse image with no

@@ -20,8 +20,8 @@
 - Reflex no longer clashes with the game showing its frames, which the graphics driver could
   take badly.
 - Shaders that read past their data now read zeros on every graphics card, as on the PS5. Other
-  drivers than NVIDIA's RTX 40 could read wrong values or crash there. The shader preparation
-  runs once more after this update.
+  drivers than NVIDIA's RTX 40 could read wrong values or crash there. The launcher's shader
+  preparation runs once more after this update, which takes seconds.
 
 ## 0.2.1
 

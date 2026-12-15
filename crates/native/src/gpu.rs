@@ -2813,7 +2813,7 @@ impl Gpu {
                 unsafe { du.destroy_debug_utils_messenger(m, None) };
             }
         }
-        let pbin = if want_pbin && bins_asked { unsafe { crate::pbin::Fns::load(&instance, pick, device.handle()) }.map(std::sync::Arc::new) } else { None };
+        let pbin = if want_pbin && bins_asked { unsafe { crate::pbin::Fns::load(&instance, pick, device.handle(), &[if want_r2 { 2 } else { robust1 as u8 }]) }.map(std::sync::Arc::new) } else { None };
         let cond = want_cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &device));
         let fault = want_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device));
         let ckpt = want_ckpt.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device));

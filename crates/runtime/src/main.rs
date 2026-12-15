@@ -2196,8 +2196,15 @@ fn stacks_bounded() -> String {
     rx.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| "the threads' stacks were not taken within 20 s (a thread did not answer)".to_string())
 }
 
-/// Guest threads and their states; with `with_stacks`, each running thread is
-/// sampled (rip, frame chain, guest return addresses) for hang diagnosis.
+// A native worker may own a pipeline the lister is waiting for. Include the
+// whole pool in the same report as the lister, submitter and presenter.
+fn host_stack_target(name: &str) -> bool {
+    !name.starts_with("gpu-precompile")
+        && ["gpu", "fe2", "host", "forward", "vblank", "prepare", "native"]
+            .iter()
+            .any(|prefix| name.starts_with(*prefix))
+}
+
 /// The stacks of this process's own threads by name (the GPU front end's, front end 2's, the
 /// host's event loop's), for the stall watch (`DS_STALL_WATCH`): the queue threads' workers,
 /// the completion and release threads are in no other dump.
@@ -2222,7 +2229,7 @@ fn host_thread_stacks() -> String {
     let mut named: Vec<(String, u32)> = tids
         .into_iter()
         .map(|t| (guestprof::thread_description(t), t))
-        .filter(|(n, _)| (n.starts_with("gpu") || n.starts_with("fe2") || n.starts_with("host") || n.starts_with("forward") || n.starts_with("vblank") || n.starts_with("prepare") || (n.starts_with("native") && !n.starts_with("native-prebuild"))) && !n.starts_with("gpu-precompile"))
+        .filter(|(n, _)| host_stack_target(n))
         .collect();
     named.sort();
     let mut s = String::new();
@@ -2242,25 +2249,31 @@ fn host_thread_stacks() -> String {
 /// a thread stuck inside the driver may never give it (`stacks_bounded` waits 20 s). One report
 /// at a time; none after one whose stacks were not taken (its sampling thread may still wait).
 pub(crate) fn stacks_hotkey() {
+    request_stack_report("Ctrl+F10", gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+fn request_stack_report(source: &'static str, flip: u64) -> bool {
     use std::sync::atomic::{AtomicBool, Ordering};
     static BUSY: AtomicBool = AtomicBool::new(false);
     if BUSY.swap(true, Ordering::SeqCst) {
-        info!("Ctrl+F10: the previous report is not finished (or its stacks were not taken): none now");
-        return;
+        info!("{source}: the previous report is not finished (or its stacks were not taken): none now");
+        return false;
     }
-    let spawned = std::thread::Builder::new().name("stacks-hotkey".into()).spawn(|| {
-        let flip = gpu::FRAMES.load(Ordering::Relaxed);
-        info!("Ctrl+F10 at flip {flip}: every thread and what it waits on:\n{}", thread_summary_ex(false));
+    let spawned = std::thread::Builder::new().name("stacks-hotkey".into()).spawn(move || {
+        info!("{source} at flip {flip}: every thread and what it waits on:\n{}", thread_summary_ex(false));
         let stacks = stacks_bounded();
         let taken = !stacks.starts_with("the threads' stacks were not taken");
-        info!("Ctrl+F10 at flip {flip}: the stacks:\n{stacks}");
+        info!("{source} at flip {flip}: the stacks:\n{stacks}");
         if taken {
             BUSY.store(false, Ordering::SeqCst);
         }
     });
-    if spawned.is_err() {
+    if let Err(e) = spawned {
         BUSY.store(false, Ordering::SeqCst);
+        warn!("{source} at flip {flip}: could not start the stack report: {e}");
+        return false;
     }
+    true
 }
 
 fn thread_summary_ex(with_stacks: bool) -> String {
@@ -3475,8 +3488,10 @@ This happens when other software takes that range. Restart the PC and try again.
                 stall_at = (f, Instant::now(), false);
             } else if f > 30 && gpu::vk::try_ctx().is_some() && !stall_at.2 && stall_at.1.elapsed() >= Duration::from_millis(stall_watch) {
                 stall_at.2 = true;
-                stall_left -= 1;
-                warn!("stall watch: no flip for {} ms after flip {f} (DS_STALL_WATCH); our threads:\n{}the title's threads and the queues:\n{}", stall_at.1.elapsed().as_millis(), host_thread_stacks(), thread_summary_ex(true));
+                warn!("stall watch: no flip for {} ms after flip {f} (DS_STALL_WATCH)", stall_at.1.elapsed().as_millis());
+                if request_stack_report("stall watch", f) {
+                    stall_left -= 1;
+                }
             }
         }
         if boot_watch > 0 && start.elapsed() >= Duration::from_secs(boot_watch) {
@@ -3522,6 +3537,16 @@ This happens when other software takes that range. Restart the PC and try again.
 #[cfg(test)]
 mod end_tests {
     use super::*;
+
+    #[test]
+    fn stack_reports_include_native_pipeline_workers_and_keep_unrelated_threads_out() {
+        for name in ["native-list", "native-exec", "native-prebuild0", "native-prebuild5", "vblank", "gpu"] {
+            assert!(host_stack_target(name), "{name}");
+        }
+        for name in ["", "gpu-precompile0", "audio-out", "stacks-hotkey"] {
+            assert!(!host_stack_target(name), "{name}");
+        }
+    }
 
     #[test]
     fn heap_refused_tries_again() {

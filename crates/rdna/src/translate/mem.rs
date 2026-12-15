@@ -683,23 +683,21 @@ fn vec_access(tr: &mut T, var: Word, addr: Word, n: u32) -> R<Option<VecAccess>>
 fn load_dwords(tr: &mut T, var: Word, addr: Word, n: u32, bytes: bool) -> R<Vec<Word>> {
     let u = tr.t.u32;
     let scalar = |tr: &mut T| -> R<Vec<Word>> {
-        if bytes {
-            // Add before shifting: the byte address can wrap at 2^32.
-            let mut addrs = [addr; 4];
-            for k in 1..n {
-                let off = tr.u(4 * k);
-                addrs[k as usize] = e(tr.b.i_add(u, None, addr, off))?;
-            }
-            let words = load_byte_group(tr, var, &addrs[..n as usize], ByteWidth::Fixed(4))?;
-            return Ok(words[..n as usize].to_vec());
-        }
         let mut v = Vec::new();
-        let two = tr.u(2);
-        let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
-        for k in 0..n {
-            let kk = tr.u(k);
-            let i = e(tr.b.i_add(u, None, idx, kk))?;
-            v.push(load_dword(tr, var, i)?);
+        if bytes {
+            for k in 0..n {
+                let o = tr.u(4 * k);
+                let a = e(tr.b.i_add(u, None, addr, o))?;
+                v.push(load_bytes(tr, var, a, 4)?);
+            }
+        } else {
+            let two = tr.u(2);
+            let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
+            for k in 0..n {
+                let kk = tr.u(k);
+                let i = e(tr.b.i_add(u, None, idx, kk))?;
+                v.push(load_dword(tr, var, i)?);
+            }
         }
         Ok(v)
     };
@@ -798,91 +796,29 @@ fn store_dwords(tr: &mut T, var: Word, addr: Word, vals: &[Word]) -> R<()> {
     Ok(())
 }
 
-/// Last byte offset at which the read fits in the first dword.
-fn last_contained_offset(nbytes: u32) -> u32 {
-    4 - nbytes
-}
-
 /// Loads `nbytes` (1..=4) little-endian bytes at an arbitrary byte address.
 fn load_bytes(tr: &mut T, var: Word, addr: Word, nbytes: u32) -> R<Word> {
-    Ok(load_byte_group(tr, var, &[addr], ByteWidth::Fixed(nbytes))?[0])
-}
-
-#[derive(Clone, Copy)]
-enum ByteWidth {
-    Fixed(u32),
-    /// SPIR-V id of the element size. Component extracts supply the mask.
-    Runtime(Word),
-}
-
-/// One scalar read or the dwords of one formatted element. All addresses
-/// differ by multiples of four, including after a swizzle or u32 wrap.
-/// Share just the alignment decision. Each word still has its own check.
-fn load_byte_group(tr: &mut T, var: Word, addrs: &[Word], width: ByteWidth) -> R<[Word; 4]> {
-    let n = addrs.len();
-    debug_assert!((1..=4).contains(&n) && (n == 1 || !matches!(width, ByteWidth::Fixed(1..=3))));
     let u = tr.t.u32;
     let two = tr.u(2);
-    let mut idx = [0; 4];
-    let mut lo = [0; 4];
-    for (k, &addr) in addrs.iter().enumerate() {
-        idx[k] = e(tr.b.shift_right_logical(u, None, addr, two))?;
-        lo[k] = load_dword(tr, var, idx[k])?;
-    }
+    let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
+    let lo = load_dword(tr, var, idx)?;
+    let one = tr.u(1);
+    let idx1 = e(tr.b.i_add(u, None, idx, one))?;
+    let hi = load_dword(tr, var, idx1)?;
+    let wide = {
+        let v = e(tr.b.composite_construct(tr.t.v2u, None, [lo, hi]))?;
+        e(tr.b.bitcast(tr.t.u64, None, v))?
+    };
     let k3 = tr.u(3);
-    let sub = e(tr.b.bitwise_and(u, None, addrs[0], k3))?;
-    let mut r = lo;
-    let shift = if matches!(width, ByteWidth::Fixed(4)) {
-        None
-    } else {
-        let sh = e(tr.b.shift_left_logical(u, None, sub, k3))?;
-        for k in 0..n {
-            r[k] = e(tr.b.shift_right_logical(u, None, lo[k], sh))?;
-        }
-        Some(sh)
-    };
-    let limit = match width {
-        ByteWidth::Fixed(1) => None,
-        ByteWidth::Fixed(bytes) => Some(tr.u(last_contained_offset(bytes))),
-        ByteWidth::Runtime(bytes) => {
-            // The table has 1- and 2-byte elements, otherwise whole words.
-            let four = tr.u(4);
-            let bytes = tr.glsl2(u, GLOp::UMin, bytes, four)?;
-            Some(e(tr.b.i_sub(u, None, four, bytes))?)
-        }
-    };
-    if let Some(limit) = limit {
-        let fits = e(tr.b.u_less_than_equal(tr.t.bool_, None, sub, limit))?;
-        let low_end = tr.current_label()?;
-        let (cross, merge) = (tr.b.id(), tr.b.id());
-        ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
-        ok(tr.b.branch_conditional(fits, merge, cross, []))?;
-        e(tr.b.begin_block(Some(cross)))?;
-        let sh = match shift {
-            Some(sh) => sh,
-            None => e(tr.b.shift_left_logical(u, None, sub, k3))?,
-        };
-        let one = tr.u(1);
-        let mut pair = [0; 4];
-        for k in 0..n {
-            let idx1 = e(tr.b.i_add(u, None, idx[k], one))?;
-            let hi = load_dword(tr, var, idx1)?;
-            let wide = u64_of(tr, lo[k], hi)?;
-            let shifted = e(tr.b.shift_right_logical(tr.t.u64, None, wide, sh))?;
-            pair[k] = e(tr.b.u_convert(u, None, shifted))?;
-        }
-        let cross_end = tr.current_label()?;
-        ok(tr.b.branch(merge))?;
-        e(tr.b.begin_block(Some(merge)))?;
-        for k in 0..n {
-            r[k] = e(tr.b.phi(u, None, [(r[k], low_end), (pair[k], cross_end)]))?;
-        }
+    let sub = e(tr.b.bitwise_and(u, None, addr, k3))?;
+    let sh = e(tr.b.shift_left_logical(u, None, sub, k3))?;
+    let shifted = e(tr.b.shift_right_logical(tr.t.u64, None, wide, sh))?;
+    let r = e(tr.b.u_convert(u, None, shifted))?;
+    if nbytes >= 4 {
+        return Ok(r);
     }
-    if let ByteWidth::Fixed(nbytes @ 1..=3) = width {
-        let m = tr.u((1u32 << (nbytes * 8)) - 1);
-        r[0] = e(tr.b.bitwise_and(u, None, r[0], m))?;
-    }
-    Ok(r)
+    let m = tr.u((1u32 << (nbytes * 8)) - 1);
+    e(tr.b.bitwise_and(u, None, r, m))
 }
 
 /// Stores the low `nbytes` (1 or 2) bytes of `v` at a byte address
@@ -1559,10 +1495,8 @@ fn load_formatted(tr: &mut T, var: Word, addr: Word, fmt: u16) -> R<[Word; 4]> {
     let u = tr.t.u32;
     let size = fm.bytes();
     let ndw = size.div_ceil(4);
-    let dws = if matches!(size, 8 | 12 | 16) {
+    let dws = if size == 8 || size == 16 {
         load_dwords(tr, var, addr, ndw, true)?
-    } else if size <= 4 {
-        vec![load_bytes(tr, var, addr, size)?]
     } else {
         let mut dws = Vec::new();
         for k in 0..ndw {
@@ -1853,11 +1787,8 @@ fn load_formatted_rt(tr: &mut T, var: Word, addr: Word, n: usize) -> R<[Word; 4]
             o[k] = e(tr.b.i_add(u, None, o[k - 1], w[k - 1]))?;
         }
     }
-    // Resolve each source first. Even repeated or out-of-order selectors
-    // add whole dwords to addr, so the group needs only one alignment test.
-    let mut fields = [(z, z, z, z); 4];
-    let mut addrs = [addr; 4];
-    for (k, field) in fields.iter_mut().enumerate().take(n) {
+    let mut out = [z; 4];
+    for (k, slot) in out.iter_mut().enumerate().take(n) {
         let sh = c(tr, 3 * k as u32);
         let sel = e(tr.b.shift_right_logical(u, None, w3, sh))?;
         let sel = e(tr.b.bitwise_and(u, None, sel, k7))?;
@@ -1877,17 +1808,10 @@ fn load_formatted_rt(tr: &mut T, var: Word, addr: Word, n: usize) -> R<[Word; 4]
         // from the element's byte address, a 1- or 2-byte element in its
         // low bits) and bits.
         let di = e(tr.b.shift_right_logical(u, None, oc, k5))?;
-        let dbytes = e(tr.b.i_mul(u, None, di, k4))?;
-        addrs[k] = e(tr.b.i_add(u, None, addr, dbytes))?;
-        *field = (sel, comp, wc, oc);
-    }
-    let bits_ = e(tr.b.i_add(u, None, o[3], w[3]))?;
-    let bytes = e(tr.b.shift_right_logical(u, None, bits_, k3))?;
-    let dws = load_byte_group(tr, var, &addrs[..n], ByteWidth::Runtime(bytes))?;
-    let mut out = [z; 4];
-    for (k, slot) in out.iter_mut().enumerate().take(n) {
-        let (sel, comp, wc, oc) = fields[k];
-        let dw = dws[k];
+        let four = c(tr, 4);
+        let dbytes = e(tr.b.i_mul(u, None, di, four))?;
+        let a = e(tr.b.i_add(u, None, addr, dbytes))?;
+        let dw = load_bytes(tr, var, a, 4)?;
         let bit = e(tr.b.bitwise_and(u, None, oc, k31))?;
         let raw = e(tr.b.bit_field_u_extract(u, None, dw, bit, wc))?;
         // (Sign-extended in a u32: the base's type; ConvertSToF reads it
@@ -1902,8 +1826,7 @@ fn load_formatted_rt(tr: &mut T, var: Word, addr: Word, n: usize) -> R<[Word; 4]
         let k32 = c(tr, 32);
         let full = e(tr.b.u_greater_than_equal(bt, None, wc, k32))?;
         let one_u = c(tr, 1);
-        let ws = e(tr.b.bitwise_and(u, None, wc, k31))?;
-        let p2 = e(tr.b.shift_left_logical(u, None, one_u, ws))?;
+        let p2 = e(tr.b.shift_left_logical(u, None, one_u, wc))?;
         let maxu = e(tr.b.i_sub(u, None, p2, one_u))?;
         let all = c(tr, u32::MAX);
         let maxu = e(tr.b.select(u, None, full, all, maxu))?;
@@ -4704,240 +4627,4 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
         _ => tr.warn(format!("{:#x}: unsupported {name}", ins.pc)),
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod byte_load_tests {
-    use super::*;
-    use crate::translate::{translate, Spec, FORMAT_RT};
-    use rspirv::dr::{Block, Instruction, Module};
-    use rspirv::spirv::Op;
-
-    #[test]
-    fn all_widths_offsets_and_word_tails() {
-        // Address mode checks a complete dword, even for a byte read. The last
-        // case has a missing low word and a high word that wraps to byte zero.
-        for (base, range) in [(0u32, 8u32), (0, 7), (0, 4), (0, 3), (0, 0), (0xffff_fffc, u32::MAX)] {
-            let checked = |idx: u32| {
-                let off = idx << 2;
-                if u64::from(off) + 4 > u64::from(range) {
-                    0u32
-                } else if off == 0 {
-                    0x81_f2_43_b4
-                } else {
-                    0x75_26_d7_68
-                }
-            };
-            for width in 1..=4 {
-                let mask = u32::MAX >> (32 - width * 8);
-                // Adjacent lanes need not take the same edge.
-                for b in [0, 3, 1, 2] {
-                    let idx = (base + b) >> 2;
-                    let (lo, hi) = (checked(idx), checked(idx + 1));
-                    let pair = u64::from(lo) | (u64::from(hi) << 32);
-                    let fits = b <= last_contained_offset(width);
-                    assert_eq!(fits, b + width <= 4);
-                    let got = if fits { lo >> (8 * b) } else { (pair >> (8 * b)) as u32 };
-                    let mut expected = [0; 4];
-                    for j in 0..width {
-                        let a = base.wrapping_add(b + j);
-                        expected[j as usize] = checked(a >> 2).to_le_bytes()[(a & 3) as usize];
-                    }
-                    assert_eq!(got & mask, u32::from_le_bytes(expected), "base={base:x} range={range} width={width} offset={b}");
-                }
-            }
-        }
-    }
-
-    // One indexed load into v4 and up, followed by s_endpgm. Keep predicated
-    // register writes so the tests can inspect the inactive lane's value too.
-    fn shader(name: &str, format: u8, dst_sel: u16) -> Module {
-        let typed = name.starts_with('t');
-        let table = if typed { crate::tables::MTBUF } else { crate::tables::MUBUF };
-        let op = table.iter().find(|(_, n)| *n == name).unwrap().0 as u32;
-        let w0 = if typed { (0x3a << 26) | (u32::from(format) << 19) | (op << 16) } else { (0x38 << 26) | (op << 18) };
-        let code = crate::decode_program(&[w0 | (1 << 13), (4 << 8) | (0x80 << 24), 0xbf81_0000]).unwrap();
-        let plan = crate::analysis::analyze(&code, 4, 0);
-        let mut spec = Spec::from_words("s1 c 4 0 1000 0 41 64,1,1 0 0 - - - - 0 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - -").unwrap();
-        spec.addresses = true;
-        spec.resources = vec![ResSpec::Buffer { format: if typed { 0 } else { format }, dst_sel }];
-        let output = translate(&code, &plan, &spec).unwrap();
-        assert!(output.warnings.is_empty(), "{:?}", output.warnings);
-        rspirv::dr::load_words(&output.spirv).unwrap()
-    }
-
-    fn def<'a>(m: &'a Module, operand: &Operand) -> &'a Instruction {
-        let id = operand.unwrap_id_ref();
-        m.all_inst_iter().find(|i| i.result_id == Some(id)).unwrap()
-    }
-
-    fn loads(b: &Block, alignment: u32) -> usize {
-        b.instructions.iter().filter(|i| {
-            i.class.opcode == Op::Load && i.operands.get(2) == Some(&Operand::LiteralBit32(alignment))
-        }).count()
-    }
-
-    // Only the false edge may fetch high words. Check the real predecessors,
-    // including when this selection is itself the fallback of a vector load.
-    fn check_split(m: &Module, width: Option<u32>, words: usize) {
-        let blocks = &m.functions[0].blocks;
-        let block = |id: &Operand| blocks.iter().find(|b| b.label_id() == Some(id.unwrap_id_ref())).unwrap();
-        assert_eq!(blocks.iter().map(|b| loads(b, 4)).sum::<usize>(), 2 * words);
-        let low = blocks.iter().find(|b| loads(b, 4) == words).unwrap();
-        let branch = low.instructions.last().unwrap();
-        assert_eq!(branch.class.opcode, Op::BranchConditional);
-        let cond = def(m, &branch.operands[0]);
-        assert_eq!(cond.class.opcode, Op::ULessThanEqual);
-        assert_eq!(def(m, &cond.operands[0]).class.opcode, Op::BitwiseAnd);
-        let limit = def(m, &cond.operands[1]);
-        if let Some(width) = width {
-            assert_eq!(limit.operands[0].unwrap_literal_bit32(), 4 - width);
-        } else {
-            assert_eq!(limit.class.opcode, Op::ISub);
-            assert_eq!(def(m, &limit.operands[0]).operands[0].unwrap_literal_bit32(), 4);
-            let bounded = def(m, &limit.operands[1]);
-            assert_eq!(bounded.class.opcode, Op::ExtInst);
-            assert_eq!(bounded.operands[1].unwrap_literal_ext_inst_integer(), GLOp::UMin as u32);
-            assert_eq!(def(m, &bounded.operands[2]).class.opcode, Op::ShiftRightLogical);
-            assert_eq!(bounded.operands[3], limit.operands[0]);
-        }
-        let (merge, high) = (block(&branch.operands[1]), block(&branch.operands[2]));
-        assert_eq!(loads(high, 4), words);
-        assert_eq!(block(&high.instructions.last().unwrap().operands[0]).label_id(), merge.label_id());
-        for b in [low, high] {
-            for i in b.instructions.iter().filter(|i| i.class.opcode == Op::Load && i.operands.len() == 3) {
-                let ptr = def(m, &i.operands[0]);
-                assert_eq!(ptr.class.opcode, Op::ConvertUToPtr);
-                assert_eq!(def(m, &ptr.operands[0]).class.opcode, Op::Select);
-            }
-        }
-        for phi in &merge.instructions[..words] {
-            assert_eq!(phi.class.opcode, Op::Phi);
-            assert_eq!(block(&phi.operands[1]).label_id(), low.label_id());
-            assert_eq!(block(&phi.operands[3]).label_id(), high.label_id());
-            assert_eq!(def(m, &phi.operands[0]).class.opcode, if width == Some(4) { Op::Load } else { Op::ShiftRightLogical });
-            assert_eq!(def(m, &phi.operands[2]).class.opcode, Op::UConvert);
-        }
-    }
-
-    #[test]
-    fn scalar_signed_and_typed_loads() {
-        for (name, format) in [("buffer_load_sbyte", 0), ("buffer_load_format_x", 6)] {
-            let m = shader(name, format, 4);
-            assert_eq!(m.functions[0].blocks.iter().map(|b| loads(b, 4)).sum::<usize>(), 1);
-            assert!(m.all_inst_iter().any(|i| i.class.opcode == Op::BitFieldSExtract));
-        }
-        for (name, format) in [("buffer_load_sshort", 0), ("tbuffer_load_format_x", 12)] {
-            let m = shader(name, format, 4);
-            check_split(&m, Some(2), 1);
-            assert!(m.all_inst_iter().any(|i| i.class.opcode == Op::BitFieldSExtract));
-        }
-        check_split(&shader("buffer_load_format_x", 20, 4), Some(4), 1);
-        check_split(&shader("buffer_load_format_x", FORMAT_RT, 0), None, 1);
-    }
-
-    #[test]
-    fn raw_dwords_still_truncate_and_vectorize() {
-        for (name, words) in [("buffer_load_dword", 1), ("buffer_load_dwordx2", 2), ("buffer_load_dwordx3", 3), ("buffer_load_dwordx4", 4)] {
-            let m = shader(name, 0, 0);
-            let blocks = &m.functions[0].blocks;
-            assert_eq!(blocks.iter().map(|b| loads(b, 4)).sum::<usize>(), words);
-            let vector = words == 2 || words == 4;
-            assert_eq!(blocks.iter().map(|b| loads(b, 8) + loads(b, 16)).sum::<usize>(), vector as usize);
-            assert_eq!(m.all_inst_iter().filter(|i| i.class.opcode == Op::Phi).count(), if vector { words } else { 0 });
-        }
-    }
-
-    #[test]
-    fn formatted_vectors_keep_aligned_load_and_share_scalar_fallback() {
-        for (format, words) in [(62, 2), (74, 3), (77, 4)] {
-            let m = shader("buffer_load_format_xyzw", format, 0xfac);
-            check_split(&m, Some(4), words);
-            let blocks = &m.functions[0].blocks;
-            if words == 3 {
-                assert!(blocks.iter().all(|b| loads(b, 8) + loads(b, 16) == 0));
-                continue;
-            }
-            // The aligned, in-range edge must bypass all scalar loads.
-            let vector = blocks.iter().find(|b| loads(b, 4 * words as u32) == 1).unwrap();
-            let branch = blocks.iter().filter_map(|b| b.instructions.last()).find(|i| {
-                i.class.opcode == Op::BranchConditional && Some(i.operands[1].unwrap_id_ref()) == vector.label_id()
-            }).unwrap();
-            let guard = def(&m, &branch.operands[0]);
-            assert_eq!(guard.class.opcode, Op::LogicalAnd);
-            assert_eq!(def(&m, &guard.operands[0]).class.opcode, Op::IEqual);
-            let fallback = blocks.iter().find(|b| b.label_id() == Some(branch.operands[2].unwrap_id_ref())).unwrap();
-            assert_eq!(loads(fallback, 4), words);
-            let inner_merge = fallback.instructions.last().unwrap().operands[1].unwrap_id_ref();
-            let outer_merge = vector.instructions.last().unwrap().operands[0].unwrap_id_ref();
-            let outer = blocks.iter().find(|b| b.label_id() == Some(outer_merge)).unwrap();
-            for phi in &outer.instructions[..words] {
-                assert_eq!(phi.class.opcode, Op::Phi);
-                assert_eq!(phi.operands[3].unwrap_id_ref(), inner_merge);
-            }
-        }
-    }
-
-    #[test]
-    fn runtime_width_covers_every_selected_component() {
-        for id in 0..128 {
-            let entry = crate::translate::rt_format_entry(id);
-            if entry == 0 {
-                continue;
-            }
-            let widths = [0u32, 6, 12, 18].map(|s| (entry >> s) & 63);
-            let bytes = widths.iter().sum::<u32>() >> 3;
-            assert_eq!(bytes, format::gfx10(id).unwrap().bytes());
-            for b in 0..4 {
-                let fits = b <= 4 - bytes.min(4);
-                let mut offset = 0u32;
-                for width in widths {
-                    if fits && width != 0 {
-                        assert!(8 * b + (offset & 31) + width <= 32, "format {id}, offset {b}");
-                    }
-                    offset += width;
-                }
-                assert_eq!(fits, b == 0 || b + bytes <= 4);
-            }
-        }
-    }
-
-    #[test]
-    fn runtime_components_share_one_split_and_keep_separate_conversions() {
-        for (name, n) in [("buffer_load_format_xy", 2), ("buffer_load_format_xyz", 3), ("buffer_load_format_xyzw", 4)] {
-            let m = shader(name, FORMAT_RT, 0);
-            check_split(&m, None, n);
-            let merge = m.functions[0].blocks.iter().find(|b| b.instructions[0].class.opcode == Op::Phi).unwrap();
-            for op in [Op::BitFieldUExtract, Op::BitFieldSExtract] {
-                let mut extracts = merge.instructions.iter().filter(|i| i.class.opcode == op);
-                for phi in &merge.instructions[..n] {
-                    assert_eq!(Some(extracts.next().unwrap().operands[0].unwrap_id_ref()), phi.result_id);
-                }
-                assert!(extracts.next().is_none());
-            }
-        }
-    }
-
-    #[test]
-    fn packed_swizzle_and_inactive_lanes() {
-        // 8_8_8_8_UINT, Z X 1 0.
-        let m = shader("buffer_load_format_xyzw", 60, 6 | (4 << 3) | (1 << 6));
-        check_split(&m, Some(4), 1);
-        let stores: Vec<_> = m.functions[0].blocks.last().unwrap().instructions.iter().filter(|i| i.class.opcode == Op::Store).collect();
-        assert_eq!(stores.len(), 4);
-        for (k, store) in stores.iter().enumerate() {
-            let select = def(&m, &store.operands[1]);
-            assert_eq!(select.class.opcode, Op::Select);
-            let old = def(&m, &select.operands[2]);
-            assert_eq!(old.class.opcode, Op::Load);
-            assert_eq!(old.operands[0], store.operands[0]);
-            let value = def(&m, &select.operands[1]);
-            if k < 2 {
-                assert_eq!(value.class.opcode, Op::BitFieldUExtract);
-                assert_eq!(def(&m, &value.operands[1]).operands[0].unwrap_literal_bit32(), [16, 0][k]);
-            } else {
-                assert_eq!(value.operands[0].unwrap_literal_bit32(), [1, 0][k - 2]);
-            }
-        }
-    }
 }

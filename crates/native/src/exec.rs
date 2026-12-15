@@ -20,6 +20,8 @@ mod guard;
 mod hazard;
 mod lc;
 pub use lc::{lc_sets_enabled, set_lc_sets};
+pub(crate) mod ac;
+pub use ac::{ac_label, ac_label_enabled, ac_reserved, init_ac_label, set_ac_label};
 mod precise;
 pub use precise::{GuestSync, br_precise, set_br_precise};
 pub use hazard::{br_clears_enabled, br_hazards_enabled, set_br_clears, set_br_hazards};
@@ -712,6 +714,8 @@ fn join_on() -> bool {
 struct Join {
     sem: vk::Semaphore,
     value: u64,
+    ac_ready: bool,
+    ac_routing: bool,
 }
 
 /// `DS_NATIVE_GUARD_FOLLOW=1`: a run's indirect records laid end to end by the guard pass
@@ -1034,7 +1038,7 @@ struct Submitter {
 }
 
 impl Submitter {
-    fn start(device: ash::Device, bind_queue: vk::Queue) -> Result<Submitter, String> {
+    fn start(device: ash::Device, bind_queue: vk::Queue, lanes: Option<[vk::Semaphore; 2]>) -> Result<Submitter, String> {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::{Arc, Mutex};
         let (tx, rx) = std::sync::mpsc::channel::<QOp>();
@@ -1168,7 +1172,8 @@ impl Submitter {
                             let mut waits = waits;
                             let sat = !waits.is_empty() && sat_waits_on();
                             waits.retain(|&(s, v)| {
-                                let keep = binds.keep_wait((s, v), sat, mirror_gpu, &mut interval, || {
+                                let host = ac::host_allowed(sat, lanes, s);
+                                let keep = binds.keep_wait((s, v), host, mirror_gpu, &mut interval, || {
                                     let passed = || unsafe { device.get_semaphore_counter_value(s) }.is_ok_and(|c| c >= v && c != u64::MAX);
                                     if passed() {
                                         SAT_WAITS[0].fetch_add(1, Ordering::Relaxed);
@@ -2384,6 +2389,7 @@ pub(crate) struct GfxCache {
 /// order, what the work submitted before it stored in a held page is in the mirror when its copy
 /// runs, and the work submitted after it finds the page's held bit as it left it.
 pub struct Releaser {
+    bridge: Option<ac::HoldBridge>,
     device: ash::Device,
     queue: vk::Queue,
     _pool: vk::CommandPool,
@@ -2478,6 +2484,9 @@ impl Releaser {
             d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[before], &[], &[]);
             held_runs(words, |w, n, v| {
                 d.cmd_fill_buffer(cb, self.marks, (rdna::kernels::MARK_HELD_AT as u64 + w as u64) * 4, 4 * u64::from(n), v);
+                if let Some(b) = &self.bridge {
+                    d.cmd_fill_buffer(cb, b.marks, (rdna::kernels::MARK_HELD_AT as u64 + w as u64) * 4, 4 * u64::from(n), v);
+                }
             });
             let mut k = 0;
             while k < copies.len() {
@@ -2500,7 +2509,11 @@ impl Releaser {
             let cbs = [cb];
             let si = vk::SubmitInfo::default().command_buffers(&cbs);
             let _q = crate::gpu::queue_lock();
-            vkr(d.queue_submit(self.queue, &[si], fence), "a release's submission")?;
+            if let Some(b) = &mut self.bridge {
+                b.submit(&d, self.queue, cb, fence)?;
+            } else {
+                vkr(d.queue_submit(self.queue, &[si], fence), "a release's submission")?;
+            }
         }
         self.slots[i].2 = true;
         self.runs += 1;
@@ -3341,10 +3354,10 @@ impl Exec {
         let bind_timeline = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty2), None) }, "the binds' timeline")?;
         // (The lanes' join from the start: the guest thread waits on the timeline the first guest
         // point names, `timeline_info`.)
-        let join = if join_on() && gpu.jqueue.is_some() {
+        let join = if (join_on() || ac_reserved()) && gpu.jqueue.is_some() {
             let mut ty3 = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
             let sem = vkr(unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty3), None) }, "the lanes' join timeline")?;
-            Some(Join { sem, value: 0 })
+            Some(Join { sem, value: 0, ac_ready: false, ac_routing: false })
         } else {
             None
         };
@@ -3924,7 +3937,7 @@ impl Exec {
         if self.waited_sub[here] >= v || self.waits[here].is_some_and(|(s, x)| s == sem && x >= v) {
             return Ok(());
         }
-        if !require_memory && unsafe { self.gpu.device.get_semaphore_counter_value(sem) }.is_ok_and(|d| d >= v) {
+        if !require_memory && !ac_reserved() && unsafe { self.gpu.device.get_semaphore_counter_value(sem) }.is_ok_and(|d| d >= v) {
             return Ok(());
         }
         let submitted = if other == 0 { self.value } else { self.l1_value };
@@ -4790,9 +4803,10 @@ impl Exec {
     }
 
     /// A `Releaser` for the runtime's held pages: on this executor's queue and family, its mirror
-    /// and lane 0's written-bit map (the holds are off with the lanes).
+    /// and lane 0's written-bit map, plus the reserved compute map for AC.
     pub fn releaser(&self) -> Result<Releaser, String> {
-        let marks = self.wmarks.as_ref().map(|m| m.buffer).ok_or("no written-bit map")?;
+        let marks = self.lane_marks(0).map(|m| m.buffer).ok_or("no written-bit map")?;
+        let bridge = ac::HoldBridge::new(self)?;
         let d = &self.gpu.device;
         let pool = vkr(unsafe { d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(self.gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "the releases' command pool")?;
         let cbs = vkr(unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(4)) }, "the releases' command buffers")?;
@@ -4801,14 +4815,31 @@ impl Exec {
             let f = vkr(unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }, "a release's fence")?;
             slots.push((cb, f, false));
         }
-        Ok(Releaser { device: d.clone(), queue: self.gpu.queue, _pool: pool, slots, next: 0, mirror: self.mirror.buffer, mirror_base: self.mirror.base, marks, runs: 0, wait_max_ns: 0 })
+        Ok(Releaser { bridge, device: d.clone(), queue: self.gpu.queue, _pool: pool, slots, next: 0, mirror: self.mirror.buffer, mirror_base: self.mirror.base, marks, runs: 0, wait_max_ns: 0 })
     }
 
     /// `DS_NATIVE_GPU_PRIVATE`: words [first, first + n) of the written-bit map's held region (C5,
     /// `MARK_HELD_AT`: a bit a page of the span) set to `value` after the work before it, the work
-    /// after it ordered after the fill. Lane 0's map only (the lanes are off).
+    /// after it ordered after the fill. Each reserved lane updates its own map.
     pub fn held_fill(&mut self, first: u32, n: u32, value: u32) -> Result<(), String> {
-        let Some(m) = self.wmarks.as_ref().map(|m| m.buffer) else { return Err("no written-bit map".into()) };
+        self.held_fill_here(self.lane, first, n, value)?;
+        if let Some(j) = self.join.as_ref().filter(|j| j.ac_ready) {
+            let here = self.lane;
+            // With routing off (including a GPU profile), all work is on
+            // graphics. The transition orders both maps before reuse.
+            if !j.ac_routing || self.gprof.is_some() {
+                return self.held_fill_here(1 - here, first, n, value);
+            }
+            self.switch_lane(1 - here)?;
+            let r = self.held_fill_here(1 - here, first, n, value);
+            self.switch_lane(here)?;
+            r?;
+        }
+        Ok(())
+    }
+
+    fn held_fill_here(&mut self, lane: usize, first: u32, n: u32, value: u32) -> Result<(), String> {
+        let Some(m) = self.lane_marks(lane).map(|m| m.buffer) else { return Err("no written-bit map".into()) };
         if n == 0 || first + n > rdna::kernels::MARK_HELD_WORDS {
             return Ok(());
         }
@@ -5440,9 +5471,11 @@ impl Exec {
         // memory reads, in the submission that takes their bind (below) and waits for it: a slot
         // another page gave back held that page's bytes, read where no take copied a page in,
         // `gpu::mirror_fill`.)
+        let mut filled = false;
         if let Some(value) = crate::gpu::mirror_fill() {
             let f = self.mirror.take_zero_fills();
             if !f.is_empty() {
+                filled = true;
                 let c = self.mirror_fill_cb(&f, value)?;
                 all.insert(0, SubCb::Cb(c));
                 own.push(c);
@@ -5546,6 +5579,11 @@ impl Exec {
             views_ahead::wait(views_ahead::mark());
             let _q = crate::gpu::queue_lock();
             vkr(unsafe { self.gpu.device.queue_submit(queue, &si, vk::Fence::null()) }, "submit")?;
+        }
+        // The sparse bind signal precedes the zero fills. A second lane
+        // using these fresh pages needs the fill submission's signal too.
+        if filled && self.lanes_active() && ac_reserved() {
+            self.add_wait(1 - self.lane, sem, val);
         }
         // Only a submission waiting on the actual mirror/marks bind can
         // hand these blocks to normal completion accounting. An earlier
@@ -5713,7 +5751,8 @@ impl Exec {
     /// A queue operation handed to the submission thread (started at the first).
     fn sub_send(&mut self, op: QOp) -> Result<(), String> {
         if self.sub.is_none() {
-            self.sub = Some(Submitter::start(self.gpu.device.clone(), self.gpu.queue)?);
+            let lanes = (ac_reserved() && self.join.is_some()).then_some([self.timeline, self.l1_timeline]);
+            self.sub = Some(Submitter::start(self.gpu.device.clone(), self.gpu.queue, lanes)?);
         }
         let s = self.sub.as_mut().unwrap();
         let r = s.send(op);

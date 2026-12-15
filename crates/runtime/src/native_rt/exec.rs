@@ -5246,12 +5246,55 @@ fn tsharp_base(t: u64) -> Option<u64> {
     Some((((v >> 32) & 0xff) << 32 | (v & 0xffff_ffff)) << 8)
 }
 
+// Published only with the lister caught up. A control change cannot
+// reroute half an op or change the lane of an outstanding gather plan.
+static AC_RUNNING: AtomicBool = AtomicBool::new(false);
+
+fn ac_remote_word(writer: usize, reader: usize, addr: u64, words: usize, wait: u64, wide: bool) -> bool {
+    let contains = |a: u64| a.checked_sub(addr).is_some_and(|d| d % 4 == 0 && d / 4 < words as u64);
+    writer != reader && (contains(wait) || (wide && wait.checked_add(4).is_some_and(contains)))
+}
+
+fn ac_windows(ranges: impl Iterator<Item = (u64, u64)>) -> Vec<u64> {
+    let mut wins = Vec::new();
+    for (a, n) in ranges.filter(|&(_, n)| n != 0) {
+        for w in (a >> 16)..=(a.saturating_add(n - 1) >> 16) {
+            if wins.last() != Some(&w) {
+                wins.push(w);
+            }
+        }
+    }
+    wins
+}
+
+#[cfg(test)]
+mod ac_runtime_cpu {
+    use super::{ac_remote_word, ac_windows};
+
+    #[test]
+    fn partial_snapshot_crossing_window_tracks_both() {
+        let spans = [(0xffff, 2), (0x10002, 3), (0x20000, 0), (0x30000, 65536)];
+        assert_eq!(ac_windows(spans.into_iter()), vec![0, 1, 3]);
+    }
+
+    #[test]
+    fn cut_only_for_remote_word_including_wide_high_half() {
+        assert!(ac_remote_word(0, 1, 104, 1, 100, true));
+        assert!(ac_remote_word(1, 0, 100, 2, 104, false));
+        assert!(!ac_remote_word(0, 1, 104, 1, 100, false));
+        assert!(!ac_remote_word(1, 1, 100, 1, 100, false));
+        assert!(!ac_remote_word(0, 1, 100, 0, 100, true));
+        assert!(!ac_remote_word(0, 1, 100, 1, 104, true));
+        assert!(!ac_remote_word(0, 1, 0, 1, u64::MAX - 3, true));
+    }
+}
+
 /// `DS_NATIVE_LANES=1` (with `DS_NATIVE_SHARE_COMPUTE=1`): the executor's lanes (`Exec::set_lane`):
 /// the compute queues' ops on the compute-family queue. Their first form is serial (each change of
 /// lane waits for the other lane's work), to try the second queue's recording and submission.
 fn lanes_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_LANES").ok().as_deref() == Some("1"))
+    AC_RUNNING.load(Ordering::Relaxed) || *ON.get_or_init(|| std::env::var("DS_NATIVE_LANES").ok().as_deref() == Some("1"))
 }
 
 /// The lane of title queue `q`'s ops with the lanes on: `DS_NATIVE_LANES_QUEUES=<hex>[,<hex>...]`
@@ -5261,6 +5304,9 @@ fn lanes_on() -> bool {
 /// console runs beside graphics; the other compute queues alternate with graphics ~40 times a
 /// flip, and each change of lane is a submission (NATIVE-FINDINGS.md 2026-12-01 ~06:28).
 fn lane_of(q: u32) -> usize {
+    if AC_RUNNING.load(Ordering::Relaxed) {
+        return usize::from(q != u32::MAX);
+    }
     static QS: OnceLock<Option<Vec<u32>>> = OnceLock::new();
     let qs = QS.get_or_init(|| {
         std::env::var("DS_NATIVE_LANES_QUEUES").ok().map(|v| v.split(',').filter_map(|h| u32::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok()).collect())
@@ -16679,7 +16725,9 @@ impl Run {
                         }
                         if !parts.is_empty() {
                             l.log_read_recopies("snapshot-partial", parts.iter().map(|(a, b)| (*a, b.len() as u64)));
-                            let _ = l.ex.upload_many(&parts);
+                            let wins = l.ac_before_copy(parts.iter().map(|(a, b)| (*a, b.len() as u64)));
+                            let r = l.ex.upload_many(&parts);
+                            l.ac_after_copy(wins, r);
                         }
                     });
                 }
@@ -16721,13 +16769,17 @@ impl Run {
                                 self.stats.snap_import_pages += copies.len() as u64;
                                 self.k.go(move |l| {
                                     l.copies_after_gathers(&copies);
-                                    let _ = l.ex.copy_imports(&copies);
+                                    let wins = l.ac_before_copy(copies.iter().map(|&(_, _, a, n)| (a, n)));
+                                    let r = l.ex.copy_imports(&copies);
+                                    l.ac_after_copy(wins, r);
                                 });
                             }
                             if !items.is_empty() {
                                 self.k.go(move |l| {
                                     l.log_read_recopies("snapshot", items.iter().map(|(a, b)| (*a, b.len() as u64)));
-                                    let _ = l.ex.upload_snapshots(items);
+                                    let wins = l.ac_before_copy(items.iter().map(|(a, b)| (*a, b.len() as u64)));
+                                    let r = l.ex.upload_snapshots(items);
+                                    l.ac_after_copy(wins, r);
                                 });
                             }
                         }
@@ -18803,7 +18855,7 @@ impl Run {
                 return;
             }
             self.hold_tried = true;
-            if self.k.sync().ex.lanes_active() || !crate::hosted::on() || self.imports.is_none() {
+            if (self.k.sync().ex.lanes_active() && !::native::exec::ac_reserved()) || !crate::hosted::on() || self.imports.is_none() {
                 crate::info!("native exec: held pages: not started (lanes {}, hosted {}, imports {})", self.k.sync().ex.lanes_active(), crate::hosted::on(), self.imports.is_some());
                 return;
             }
@@ -19904,6 +19956,43 @@ impl Run {
         }
     }
 
+    fn ac_flip(&mut self, profiling: bool) {
+        let requested = !profiling && ::native::exec::ac_label();
+        let running = AC_RUNNING.load(Ordering::Relaxed);
+        if !requested && !running {
+            return;
+        }
+        let next = requested && self.k.sync().ex.ac_possible();
+        if next == running {
+            if requested && !next {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    crate::warn!("native exec: AC_LABEL on graphics only. Check AC_RESERVE at startup, compute and join queues, exact gathers, workers and GPU profiling");
+                }
+            }
+            return;
+        }
+        // Commit outstanding gathers with their original lane assignments.
+        // The guest thread retains one completion semaphore across both modes.
+        let empty = GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None };
+        if let Err(e) = self.guest_point(empty, None, true) {
+            self.k.sync().ok(Err(e));
+            return;
+        }
+        let l = self.k.sync();
+        if let Err(e) = l.ex.ac_boundary(next) {
+            l.ok(Err(e));
+            return;
+        }
+        // Both new prefixes are ordered after the old epoch. The previous
+        // lane's labels and windows can no longer require an additional edge.
+        l.label_rel.clear();
+        l.win_copy.clear();
+        AC_RUNNING.store(next, Ordering::Relaxed);
+        crate::info!("native exec: AC_LABEL {next} at flip {}, graphics {}, compute {}, waits {}, splits {}, joins {}",
+            self.flips, l.ex.lane_submitted(0), l.ex.lane_submitted(1), l.ex.stats.lane_waits, l.ex.stats.lane_splits, l.ex.stats.joins);
+    }
+
     fn run_op(&mut self, q: u32, o: Op) {
         doing(OP_KINDS[op_kind(&o)]);
         self.op_n += 1;
@@ -19993,7 +20082,7 @@ impl Run {
             Op::Upload(mut v) => {
                 // (Lanes: these windows written into the mirror on this lane, noted by the lister
                 // once the upload's copies are recorded, `win_copy`.)
-                let lane_wins: Option<Vec<u64>> = lanes_on().then(|| {
+                let lane_wins: Option<Vec<u64>> = (lanes_on() && !AC_RUNNING.load(Ordering::Relaxed)).then(|| {
                     let mut w = Vec::new();
                     for (a, b) in &v {
                         for x in (a >> 16)..=((a + (b.len() as u64).max(1) - 1) >> 16) {
@@ -20045,7 +20134,11 @@ impl Run {
                         let cs = copies.clone();
                         self.k.go(move |l| {
                             l.copies_after_gathers(&cs);
+                            let wins = l.ac_before_copy(cs.iter().map(|&(_, _, a, n)| (a, n)));
                             let r = l.ex.copy_imports(&cs);
+                            if let Some(w) = wins {
+                                l.note_wins(&w);
+                            }
                             l.ok(r);
                         });
                         if between {
@@ -20087,7 +20180,11 @@ impl Run {
                     let bytes: u64 = v.iter().map(|i| i.1.len() as u64).sum();
                     self.k.go(move |l| {
                         l.log_read_recopies("frozen", v.iter().map(|(a, b)| (*a, b.len() as u64)));
+                        let wins = l.ac_before_copy(v.iter().map(|(a, b)| (*a, b.len() as u64)));
                         let r = l.ex.upload_frozen(v);
+                        if let Some(w) = wins {
+                            l.note_wins(&w);
+                        }
                         l.ok(r);
                     });
                     QUEUED_BYTES.fetch_sub(bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
@@ -20230,7 +20327,15 @@ impl Run {
                     }
                 }
                 let span = in_span(addr, 4 * data.len() as u64);
-                self.k.go(move |l| l.cp_write(addr, data, wd, m, span, packet));
+                // If the other lane has reached this label, publish the
+                // producer now. Do not sweep later independent dispatches
+                // into the signal. The consumer still has to pass its actual
+                // comparison, including masks, resets and delivery checks.
+                let cut = AC_RUNNING.load(Ordering::Relaxed) && self.queues.iter().any(|(&other, ops)| {
+                    matches!(ops.front(), Some(Op::Wait { addr: wait, wide, .. })
+                        if ac_remote_word(lane_of(q), lane_of(other), addr, data.len(), *wait, *wide))
+                });
+                self.k.go(move |l| l.cp_write(addr, data, wd, m, span, packet, cut));
                 Ok(())
             }
             Op::Fill { addr, bytes, value } => {
@@ -20293,7 +20398,7 @@ impl Run {
                         l.ex.profile_packet(packet);
                         l.ex.order_why(3);
                     }
-                    let covered = lanes_on() && l.lane_wait_label(addr, wide, precise);
+                    let covered = lanes_on() && l.lane_wait_label(addr, wide, precise || AC_RUNNING.load(Ordering::Relaxed));
                     if precise {
                         if covered {
                             l.ex.profile_packet(packet);
@@ -20792,6 +20897,7 @@ impl Run {
                 }
                 let gp = gpu_profile_flip();
                 if gp != 0 && self.flips + 1 == gp {
+                    self.ac_flip(true);
                     if let Err(e) = self.k.sync().ex.gprof_begin() {
                         crate::warn!("native exec: the GPU profile not begun: {e}");
                     }
@@ -20815,6 +20921,7 @@ impl Run {
                         tp[0] += t.elapsed();
                     }
                 }
+                self.ac_flip(false);
                 // (Every frame drawn: the pipelines made saved to the cache's file 120 flips after the
                 // last, on a thread: without holds it was saved only at the startup's syncs, and
                 // every run made the menu's pipelines again, ~120 ms each at their first frame.)
@@ -22365,7 +22472,7 @@ impl Lister {
     /// A CP write (RELEASE_MEM, WRITE_DATA, `Op::Write`) after the work before it: as a buffer
     /// marker (`label_markers`) or after a full barrier, recorded where it is in the guest's span.
     /// `m` its mark (`Run::next_mark`): its labels due by it on the order side.
-    fn cp_write(&mut self, addr: u64, data: Vec<u32>, wd: bool, m: u64, span: bool, packet: ::native::exec::GuestSync) {
+    fn cp_write(&mut self, addr: u64, data: Vec<u32>, wd: bool, m: u64, span: bool, packet: ::native::exec::GuestSync, cut: bool) {
         self.m_seen = self.m_seen.max(m);
         self.ex.gsync(0, addr);
         let lm = label_markers();
@@ -22385,7 +22492,17 @@ impl Lister {
         // submission, `Exec::lane_wait`.)
         if lanes_on() && !data.is_empty() && self.ex.lanes_active() {
             let l = self.ex.cur_lane();
-            let v = self.ex.lane_next_value(l);
+            let v = if cut {
+                match self.ex.ac_release() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.op_error(self.cur_queue, e);
+                        return;
+                    }
+                }
+            } else {
+                self.ex.lane_next_value(l)
+            };
             for k in 0..data.len() as u64 {
                 self.label_rel.insert(addr + 4 * k, (l as u8, v));
             }
@@ -22435,6 +22552,30 @@ impl Lister {
             let other = 1 - self.ex.cur_lane();
             let r = self.ex.lane_wait(other, need);
             self.ok(r);
+        }
+    }
+
+    // Snapshot and explicit uploads can replace only part of a window.
+    // Order after its previous copy before replacing the writer entry.
+    fn ac_before_copy(&mut self, spans: impl Iterator<Item = (u64, u64)>) -> Option<Vec<u64>> {
+        if !AC_RUNNING.load(Ordering::Relaxed) {
+            return None;
+        }
+        let wins = ac_windows(spans);
+        let here = self.ex.cur_lane();
+        let need = wins.iter().filter_map(|w| self.win_copy.get(w))
+            .filter_map(|&(l, v)| (l as usize != here).then_some(v)).max();
+        if let Some(v) = need {
+            let r = self.ex.lane_wait_release(1 - here, v);
+            self.ok(r);
+        }
+        Some(wins)
+    }
+
+    fn ac_after_copy(&mut self, wins: Option<Vec<u64>>, result: Result<(), String>) {
+        if let Some(w) = wins {
+            self.ok(result);
+            self.note_wins(&w);
         }
     }
 
@@ -27010,6 +27151,13 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
                     WANTED.store(g.wanted.ptr as usize, Ordering::Relaxed);
                 }
                 EXACT_ON.store(true, Ordering::Relaxed);
+                if ::native::exec::ac_reserved() {
+                    match ex.prepare_ac() {
+                        Ok(true) => crate::info!("native exec: AC_LABEL reserved compute and guest join queues, separate records and write-back maps"),
+                        Ok(false) => crate::warn!("native exec: AC_LABEL unavailable, using graphics only"),
+                        Err(e) => crate::warn!("native exec: AC_LABEL setup failed ({e}), using graphics only"),
+                    }
+                }
                 crate::info!("native exec: alone mode: the write-backs' gather ring in {} host memory", if ::native::exec::WB_RING_CACHED.load(Ordering::Relaxed) { "cached" } else { "uncached (write-combined)" });
                 if exact_all() {
                     if let Some(g) = ex.wbg.as_ref() {

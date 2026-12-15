@@ -288,11 +288,119 @@ pub(crate) struct Recorder {
     ckpt: Option<ash::nv::device_diagnostic_checkpoints::Device>,
     marker: Option<ash::amd::buffer_marker::Device>,
     list: RefCell<DList>,
+    early: EarlyLists,
+}
+
+/// A lane's next signal stays the same across draw batches and lane switches.
+/// Zero means no early list yet. Both lanes start signalling at one.
+#[derive(Default)]
+struct EarlyLists {
+    sent_for: [u64; 2],
+}
+
+const EARLY_COMMANDS: usize = 128;
+
+impl EarlyLists {
+    fn handoff(&mut self, list: &mut DList, lane: usize, signal: u64, worker: &mut super::RecWorker) -> Result<(), String> {
+        if self.sent_for[lane] == signal || list.len() < EARLY_COMMANDS || !list.hooks.is_empty() {
+            return Ok(());
+        }
+        // All offsets are local to the owned list. Never detach its side arrays or
+        // end the worker's command buffer here. End still supplies the ring prelude.
+        self.sent_for[lane] = signal;
+        worker.send_deferred(std::mem::take(list), None, lane)
+    }
+}
+
+impl super::Exec {
+    /// Called at a dirty boundary in cb_in after the pass and its barrier.
+    /// No extra pass endings, jobs, timeline values or queue submissions.
+    pub(super) fn handoff_deferred(&mut self) -> Result<(), String> {
+        if !self.defer || self.gprof.is_some() {
+            return Ok(());
+        }
+        if self.rec_failed {
+            return Err("the recording worker is gone".into());
+        }
+        let signal = self.lane_next_value(self.lane);
+        let Some(worker) = self.rec.as_mut() else {
+            self.rec_failed = true;
+            return Err("no recording worker".into());
+        };
+        let r = self.rc.early.handoff(self.rc.list.get_mut(), self.lane, signal, worker);
+        if r.is_err() {
+            // The prefix was moved. Never let a later End submit just its tail.
+            self.rec_failed = true;
+        }
+        r
+    }
+
+    /// Consider a normal flush at an explicit full ordering point between
+    /// complete lister operations. The caller owns the per-flip budget.
+    /// A false result leaves the entire submission open.
+    pub fn submit_ordered_prefix(&mut self) -> Result<bool, String> {
+        let point = OrderPoint {
+            full: self.full_pending(),
+            deferred: self.defer && self.cb == Some(deferred_cb()) && !self.rec_failed && self.rec.is_some(),
+            profiling: self.gprof.is_some(),
+            cross_lane: self.lane != 0 || self.lanes_active() || self.join.is_some() || self.waits.iter().any(Option::is_some),
+            rebind: self.bind_after_work,
+            wrapped: !self.ring_pending.is_empty(),
+            retiring: !self.retire_pending.is_empty() || !self.retire_mem_pending.is_empty() || !self.retire_fn_pending.is_empty(),
+            hook: !self.rc.list.get_mut().hooks.is_empty(),
+        };
+        if !point.eligible(&self.stats, &self.sub_at) {
+            return Ok(false);
+        }
+        let Some(sub) = self.sub.as_ref() else { return Ok(false) };
+        if !sub.wants_work() {
+            return Ok(false);
+        }
+        // flush closes the batch/run/stretch, seals ring copies and submits
+        // through the usual bind, host-write, view, job and semaphore waits.
+        // It clears dirty. Keep the request for cb_mark too: a marker first
+        // in the next buffer must leave the full dependency pending after it.
+        let result = self.flush();
+        self.need_full();
+        result.map(|()| true)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OrderPoint {
+    full: bool,
+    deferred: bool,
+    profiling: bool,
+    cross_lane: bool,
+    rebind: bool,
+    wrapped: bool,
+    retiring: bool,
+    hook: bool,
+}
+
+impl OrderPoint {
+    fn eligible(self, s: &super::Stats, prev: &super::SubWhat) -> bool {
+        self.full && self.deferred && !self.profiling && !self.cross_lane
+            && !self.rebind && !self.wrapped && !self.retiring && !self.hook
+            && (s.draws != prev.draws || s.dispatches != prev.dispatches || s.copies != prev.copies
+                || s.uploads != prev.uploads || s.fills != prev.fills || s.clears != prev.clears
+                || s.import_bytes != prev.import_bytes)
+    }
+}
+
+impl super::Submitter {
+    fn wants_work(&self) -> bool {
+        // Exec is the only sender. The worker publishes done just before
+        // receiving again, after *all* waits and the driver call for each
+        // operation. Equality excludes both queued and currently blocked work.
+        self.sent != 0 && self.done.load(std::sync::atomic::Ordering::Acquire) == self.sent
+            && self.tx.is_some() && self.err.try_lock().is_ok_and(|e| e.is_none())
+    }
 }
 
 impl Recorder {
     pub(crate) fn new(device: ash::Device, cond: Option<ash::ext::conditional_rendering::Device>, ckpt: Option<ash::nv::device_diagnostic_checkpoints::Device>, marker: Option<ash::amd::buffer_marker::Device>) -> Recorder {
-        Recorder { device, cond, ckpt, marker, list: RefCell::new(DList::default()) }
+        Recorder { device, cond, ckpt, marker, list: RefCell::new(DList::default()), early: EarlyLists::default() }
     }
 
     /// The list recorded so far (an empty one in its place).
@@ -510,5 +618,155 @@ impl Cmds for Recorder {
             return self.device.cmd_reset_query_pool(cb, pool, first, count);
         }
         self.push(|_| DCmd::ResetQueries { pool, first, count });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{QOp, RecMsg, RecWorker, RingCopy, RingMarks, Stats, SubWhat, Submitter};
+    use super::*;
+
+    fn worker() -> (RecWorker, std::sync::mpsc::Receiver<RecMsg>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (RecWorker { tx, rx: None, next: 7, done: Default::default(), thread: None }, rx)
+    }
+
+    fn commands(n: usize) -> DList {
+        let mut l = DList::default();
+        for i in 0..n {
+            l.cmds.push(DCmd::Dispatch([i as u32, 1, 1]));
+        }
+        l
+    }
+
+    #[test]
+    fn whole_prefix_then_tail_then_one_end_with_ring_copy() {
+        let (mut w, rx) = worker();
+        let mut early = EarlyLists::default();
+        let buf = vk::Buffer::from_raw(9);
+        let mut list = commands(EARLY_COMMANDS - 4);
+        let (at, n) = span(&mut list.bytes, &[3, 1, 4, 1]);
+        list.cmds.push(DCmd::Update { buf, off: 12, at, n });
+        list.cmds.push(DCmd::BeginCond { buf, off: 0 });
+        list.cmds.push(DCmd::Dispatch([8, 2, 1]));
+        list.cmds.push(DCmd::EndCond);
+        let data = list.bytes.as_ptr();
+        early.handoff(&mut list, 0, 1, &mut w).unwrap();
+        assert_eq!(list.len(), 0);
+        assert!(list.bytes.is_empty());
+        let Ok(RecMsg::List(prefix, 0)) = rx.try_recv() else { panic!("missing prefix") };
+        assert_eq!(prefix.bytes.as_ptr(), data);
+        assert_eq!(prefix.len(), EARLY_COMMANDS);
+        for (i, cmd) in prefix.cmds[..EARLY_COMMANDS - 4].iter().enumerate() {
+            assert!(matches!(*cmd, DCmd::Dispatch([x, 1, 1]) if x == i as u32));
+        }
+        let [DCmd::Update { at, n, .. }, DCmd::BeginCond { .. }, DCmd::Dispatch([8, 2, 1]), DCmd::EndCond] =
+            &prefix.cmds[EARLY_COMMANDS - 4..] else { panic!("changed command order") };
+        assert_eq!(sl(&prefix.bytes, (*at, *n)), &[3, 1, 4, 1]);
+        assert!(rx.try_recv().is_err());
+
+        list.cmds.push(DCmd::Dispatch([17, 1, 1]));
+        let copy = RingCopy { src: buf, dst: vk::Buffer::from_raw(10), regions: vec![vk::BufferCopy { src_offset: 256, dst_offset: 256, size: 512 }] };
+        assert_eq!(w.end(list, Some(copy), 0).unwrap(), 7);
+        let Ok(RecMsg::List(tail, 0)) = rx.try_recv() else { panic!("missing tail") };
+        assert!(matches!(tail.cmds.as_slice(), [DCmd::Dispatch([17, 1, 1])]));
+        let Ok(RecMsg::End(7, Some(copy), 0)) = rx.try_recv() else { panic!("missing end") };
+        assert_eq!(copy.regions[0].size, 512);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn short_and_hook_lists_stay_put_and_budgets_follow_lanes() {
+        let (mut w, rx) = worker();
+        let mut early = EarlyLists::default();
+        let mut list = commands(EARLY_COMMANDS - 1);
+        early.handoff(&mut list, 0, 1, &mut w).unwrap();
+        assert_eq!(list.len(), EARLY_COMMANDS - 1);
+        list.hooks.push(std::sync::Mutex::new(Some(Box::new(|_| panic!("early hook")))));
+        list.cmds.push(DCmd::Hook(0));
+        early.handoff(&mut list, 0, 1, &mut w).unwrap();
+        assert_eq!(list.len(), EARLY_COMMANDS);
+        assert!(rx.try_recv().is_err());
+        for (lane, signal, send) in [(0, 1, true), (1, 1, true), (0, 1, false), (0, 2, true), (1, 1, false)] {
+            let mut list = commands(EARLY_COMMANDS);
+            early.handoff(&mut list, lane, signal, &mut w).unwrap();
+            assert_eq!(list.len() == 0, send);
+            assert_eq!(matches!(rx.try_recv(), Ok(RecMsg::List(_, l)) if l as usize == lane), send);
+        }
+    }
+
+    #[test]
+    fn a_disconnected_recorder_cannot_get_the_same_prefix_twice() {
+        let (mut w, rx) = worker();
+        drop(rx);
+        let mut list = commands(EARLY_COMMANDS);
+        let mut early = EarlyLists::default();
+        assert_eq!(early.handoff(&mut list, 0, 1, &mut w).unwrap_err(), "the recording worker is gone");
+        assert_eq!(list.len(), 0);
+        assert_eq!(w.next, 7);
+    }
+
+    #[test]
+    fn only_a_full_single_lane_point_with_useful_work_can_cut() {
+        let ready = OrderPoint {
+            full: true, deferred: true, profiling: false, cross_lane: false,
+            rebind: false, wrapped: false, retiring: false, hook: false,
+        };
+        let prev = SubWhat { draws: 2, ..Default::default() };
+        let mut stats = Stats { draws: 2, writes: 3, ..Default::default() };
+        assert!(!ready.eligible(&stats, &prev)); // only label writes
+        stats.dispatches += 1;
+        assert!(ready.eligible(&stats, &prev));
+        for point in [
+            OrderPoint { full: false, ..ready },
+            OrderPoint { deferred: false, ..ready },
+            OrderPoint { profiling: true, ..ready },
+            OrderPoint { cross_lane: true, ..ready },
+            OrderPoint { rebind: true, ..ready },
+            OrderPoint { wrapped: true, ..ready },
+            OrderPoint { retiring: true, ..ready },
+            OrderPoint { hook: true, ..ready },
+        ] {
+            assert!(!point.eligible(&stats, &prev));
+        }
+    }
+
+    #[test]
+    fn dequeue_alone_does_not_request_another_submission() {
+        use std::sync::atomic::Ordering;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = Submitter {
+            tx: Some(tx), thread: None, sent: 0, done: Default::default(),
+            ns: Default::default(), jw: Default::default(), err: Default::default(),
+        };
+        assert!(!s.wants_work());
+        let submit = |value| QOp::Submit {
+            queue: vk::Queue::null(), cbs: vec![], waits: vec![],
+            sem: vk::Semaphore::null(), value, host: 17, views: 23,
+        };
+        s.send(submit(1)).unwrap();
+        assert!(!s.wants_work());
+        assert!(matches!(rx.try_recv(), Ok(QOp::Submit { value: 1, host: 17, views: 23, .. })));
+        assert!(!s.wants_work()); // still waiting on the fill, views or recording job
+        s.done.store(1, Ordering::Release);
+        assert!(s.wants_work());
+        s.send(submit(2)).unwrap();
+        assert!(rx.try_recv().is_ok());
+        *s.err.lock().unwrap() = Some("ERROR_DEVICE_LOST".into());
+        s.done.store(2, Ordering::Release);
+        assert!(!s.wants_work());
+        assert_eq!(s.send(submit(3)).unwrap_err(), "ERROR_DEVICE_LOST");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn ring_wrap_waits_for_the_submission_covering_each_region() {
+        let mut marks = RingMarks::default();
+        marks.submitted(512, 10);
+        marks.submitted(1024, 11);
+        marks.wrap();
+        assert_eq!(marks.need(512), Some(10));
+        assert_eq!(marks.need(768), Some(11));
+        assert_eq!(marks.need(1280), Some(11));
     }
 }

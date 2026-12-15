@@ -19746,7 +19746,7 @@ impl Run {
                 Ok(())
             }
             Op::Barrier => {
-                self.k.go(|l| l.ex.order_why(4));
+                self.k.send(link::Item::Barrier);
                 Ok(())
             }
             Op::Draw(d) => {
@@ -21573,6 +21573,19 @@ impl Run {
 
 /// The lister's own work (NATIVE-DESIGN.md 10, the executor's second stage).
 impl Lister {
+    /// Only the threaded lister considers a cut, between whole ops. A texture
+    /// upload has recorded all its regions and registered its host writes here.
+    /// Leave guest actions, gathers and their marks at guest_point_in. Even with
+    /// an empty tail its timeline_info() covers the work flushed here.
+    fn submit_at_barrier(&mut self) -> Result<bool, String> {
+        if lanes_on() || self.stats.errors != 0 || GUEST_SAW_LOST.load(Ordering::Relaxed)
+            || crate::gpu::exec::DEVICE_LOST.load(Ordering::Relaxed)
+        {
+            return Ok(false);
+        }
+        self.ex.submit_ordered_prefix()
+    }
+
     /// The order side's context for the items after it (`link::Ctx`): its queue (and lane), flip,
     /// op and sequence, a streak of small dispatches ended, the op before a draw.
     fn begin(&mut self, c: link::Ctx) {

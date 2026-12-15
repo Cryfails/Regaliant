@@ -7,6 +7,7 @@
 //! error, a null or repeated handle) has every handle it returned destroyed and turns batching off for the rest of that load: its entries are then
 //! created one at a time from the bytes already read, with the same retry policy as before, so each gets its own result. Startup only; nothing here
 //! runs after the load.
+//! Diagnostic SPIR-V startup uses the single-entry route even when a batch size is set.
 
 use super::*;
 use crate::gpu::native_pass::direct::shaders::StageRequest;
@@ -17,8 +18,16 @@ pub(super) const MAX_LOAD_BATCH: usize = 16;
 const LOAD_BATCH_BYTES: usize = 8 << 20;
 
 /// The batch size `DS_COMPUTE_LOAD_BATCH` asks for; 1 (no batching) unless it is a number from 2 to `MAX_LOAD_BATCH`.
-pub(super) fn load_batch_size_of(value: Option<&str>) -> usize {
+fn load_batch_size_of(value: Option<&str>) -> usize {
     value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| (2..=MAX_LOAD_BATCH).contains(n)).unwrap_or(1)
+}
+
+pub(super) fn load_batch_size(spirv: bool) -> usize {
+    startup_batch_size(spirv, || std::env::var("DS_COMPUTE_LOAD_BATCH").ok())
+}
+
+fn startup_batch_size(spirv: bool, requested: impl FnOnce() -> Option<String>) -> usize {
+    if spirv { 1 } else { load_batch_size_of(requested().as_deref()) }
 }
 
 /// Whether the batch waiting for a call goes to the driver before a binary of `next` bytes joins it.
@@ -122,7 +131,7 @@ fn stage_entry(
         Ok(record) => record,
         Err(why) => return Err((Err(why), start.elapsed().as_micros(), us)),
     };
-    let (rows, binary) = match reload_checked(c, &folder, &program, &mut us, timings.as_deref_mut()) {
+    let (rows, binary) = match reload_checked(c, &folder, &program, &mut us, timings.as_deref_mut(), true) {
         Ok(checked) => checked,
         Err(why) => return Err((Err((id, why)), start.elapsed().as_micros(), us)),
     };
@@ -182,6 +191,7 @@ fn flush_batch(
     batch.driver_us.fetch_add(spent as u64, Relaxed);
     match created {
         Ok(shaders) => {
+            work::store_shaders_created(vk::ShaderStageFlags::COMPUTE, vk::ShaderCodeTypeEXT::BINARY, shaders.len());
             for (&at, shader) in queued.iter().zip(shaders) {
                 let Waiting { entry, parts, us, staged_us, .. } = take(slots, at);
                 let object = parts.object(&entry.program, shader);
@@ -245,6 +255,14 @@ pub(super) fn load_chunk(
         totals.lock().unwrap().add_worker(timings, start.elapsed().as_micros());
     }
     made
+}
+
+#[cfg(test)]
+#[test]
+fn native_store_shader_mode_bypasses_only_the_binary_batch() {
+    assert_eq!(startup_batch_size(true, || panic!("SPIR-V startup consulted the binary batch size")), 1);
+    assert_eq!(startup_batch_size(false, || Some("16".into())), 16);
+    assert_eq!(startup_batch_size(false, || None), 1);
 }
 
 #[cfg(test)]

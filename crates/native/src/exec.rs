@@ -53,6 +53,7 @@ pub use defer::Hook;
 pub use gfx::{build_gfx, gpl_in_play, shared_sets_on, BuiltGfx, RECT_PAD, DrawArgs, DynState, GfxDesc, GfxLibs, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
 pub use images::{block_of, set_tex_auto, set_tex_detail, tex_detail_automatic, tex_less, views_ahead, views_ahead_on, ImageArena, ImageDesc, NImage, Paged, SLAB_BYTES, TEX_AUTO_BELOW_MIB, TOP_ALONE_VIEWS};
 use ash::vk;
+use std::sync::{Arc, atomic::AtomicU64};
 use defer::Cmds;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -747,7 +748,7 @@ pub fn submit_thread_on() -> bool {
 enum QOp {
     /// The mirror's binds on `buffer` (the graphics queue's) and the sparse textures', signalling
     /// `sem` at `value`, after `waits` (none but for pages moved, `Exec::bind_after_work`).
-    Bind { sb: crate::gpu::SparseBinds, sem: vk::Semaphore, value: u64, waits: Vec<(vk::Semaphore, u64)> },
+    Bind { sb: crate::gpu::SparseBinds, sem: vk::Semaphore, value: u64, waits: Vec<(vk::Semaphore, u64)>, retirement: Option<Arc<AtomicU64>> },
     /// Command buffers on `queue` after `waits` (each before all commands), signalling `sem` at
     /// `value`, once the host writes begun before `host` are done (`host_writes`).
     /// (And once the views made ahead sent before `views` are written, `images::views_ahead`.)
@@ -877,7 +878,7 @@ impl Submitter {
                             results = Some(r);
                             Ok(())
                         }
-                        QOp::Bind { sb, sem, value, waits } => {
+                        QOp::Bind { sb, sem, value, waits, retirement } => {
                             let bi = sb.infos();
                             let (ii, io) = sb.image_infos();
                             let (sems, vals) = ([sem], [value]);
@@ -889,6 +890,8 @@ impl Submitter {
                                 let _q = crate::gpu::queue_lock();
                                 crate::gpu::driver_call(0, || unsafe { device.queue_bind_sparse(bind_queue, &info, vk::Fence::null()) }).map_err(|e| format!("bind sparse: {e:?}"))
                             };
+                            // Renew credit only after the driver has consumed this batch.
+                            drop(retirement);
                             sub_log(SubRec { queue: bind_queue, waits: waits.clone(), sem, value, bind: true });
                             if TL_GPU.load(Ordering::Relaxed) {
                                 if let Ok(mut v) = TL_BINDS.lock() {
@@ -2013,6 +2016,404 @@ impl Releaser {
     }
 }
 
+const TRIM_BYTES: u64 = 8 << 20;
+const TRIM_WORDS: usize = 256;
+const TRIM_NS: u64 = 200_000;
+
+/// A single owner carries the extra reference from proposal through the walk,
+/// ordered execution, pending binds and submission thread. Dropping a vetoed
+/// offer returns credit, including when an entire queued operation is discarded.
+pub struct MirrorOffer {
+    credit: Arc<AtomicU64>,
+    pages: Vec<u64>,
+    stamps: Vec<u32>,
+    pressure: bool,
+    scheduled_flush: bool,
+}
+
+impl MirrorOffer {
+    pub fn pages(&self) -> &[u64] {
+        &self.pages
+    }
+
+    pub fn pressure(&self) -> bool {
+        self.pressure
+    }
+
+    /// Compact both arrays in place. A later touch vetoes even a page that
+    /// has become cold again while the offer was in transit.
+    pub fn recheck(&mut self, touches: &[std::sync::atomic::AtomicU32], mut safe: impl FnMut(u64) -> bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if Arc::strong_count(&self.credit) == 1 {
+            // The executor that made this offer has shut down.
+            self.pages.clear();
+            self.stamps.clear();
+            return;
+        }
+        let mut n = 0;
+        for i in 0..self.pages.len() {
+            let p = self.pages[i];
+            if touches.get(p as usize).is_some_and(|t| t.load(Relaxed) == self.stamps[i]) && safe(p) {
+                self.pages[n] = p;
+                self.stamps[n] = self.stamps[i];
+                n += 1;
+            }
+        }
+        self.pages.truncate(n);
+        self.stamps.truncate(n);
+    }
+
+    /// Count CPU work at each handoff, excluding time waiting in the queues.
+    pub fn account(&self, elapsed: Duration) {
+        if !self.pressure {
+            self.credit.fetch_add(elapsed.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Default)]
+struct MirrorRetirement {
+    next: Option<u64>,
+    again: bool,
+    urgent: bool,
+    blocked: bool,
+    flush_due: bool,
+    last_flip: Option<u64>,
+    credit: Arc<AtomicU64>,
+    pending: Option<Arc<AtomicU64>>,
+    detached: Vec<(vk::DeviceMemory, vk::Buffer)>,
+    quota: Option<usize>,
+    previous: usize,
+    scan_ns: u64,
+}
+
+impl MirrorRetirement {
+    fn compatible(mirror: &Mirror, base: u64, page: u64, ordered: bool) -> bool {
+        ordered && mirror.base == base && mirror.page == page && page != 0
+    }
+
+    fn take_credit(&mut self, mirror_batch: bool) -> Option<Arc<AtomicU64>> {
+        if mirror_batch { self.pending.take() } else { None }
+    }
+
+    fn submitted(&mut self, mirror_batch: bool, pending: &mut Vec<(vk::DeviceMemory, vk::Buffer)>) {
+        if mirror_batch {
+            pending.append(&mut self.detached);
+        }
+    }
+
+    fn budget(&mut self, page: u64) -> (usize, u64) {
+        let ns = self.credit.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let limit = (TRIM_BYTES / page) as usize;
+        let quota = if self.previous != 0 && ns > TRIM_NS {
+            (self.previous / 2).max(1)
+        } else {
+            self.quota.unwrap_or(limit).saturating_add(1)
+        }.min(limit);
+        self.quota = Some(quota);
+        // The clock already includes this slice's scan. Reserve only the
+        // walk, order and lister work observed after the preceding scan.
+        (quota, ns.saturating_sub(self.scan_ns) / self.previous.max(1) as u64)
+    }
+
+    fn offer(
+        &mut self, mirror: &Mirror, flip: u64, due: bool, pressure: bool,
+        now: u32, keep: u64, touches: &[std::sync::atomic::AtomicU32],
+        mut busy: impl FnMut(u64) -> bool, mut elapsed_ns: impl FnMut() -> u64,
+    ) -> Option<MirrorOffer> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Pressure preempts the scan. Remember a due round across a queued
+        // bind, but never resume a pressure list once pressure has cleared.
+        if pressure {
+            self.next = None;
+            self.again = false;
+            self.blocked = false;
+            self.flush_due = false;
+            self.urgent |= due;
+        } else {
+            self.again |= due || self.urgent;
+            self.flush_due |= due && self.blocked;
+            self.urgent = false;
+        }
+        if self.last_flip == Some(flip) || Arc::strong_count(&self.credit) != 1 {
+            return None;
+        }
+        let scheduled_flush = pressure || self.flush_due;
+        if pressure {
+            if !std::mem::take(&mut self.urgent) {
+                return None;
+            }
+            self.next = Some(0);
+        } else if self.next.is_none() {
+            if !std::mem::take(&mut self.again) {
+                return None;
+            }
+            self.next = Some(0);
+        }
+        self.last_flip = Some(flip);
+        let (limit, reserve) = if pressure { (1 << 16, 0) } else { self.budget(mirror.page) };
+        let mut offer = MirrorOffer {
+            credit: self.credit.clone(), pages: Vec::new(), stamps: Vec::new(), pressure, scheduled_flush,
+        };
+        let mut left = TRIM_BYTES;
+        let mut examined = 0usize;
+        let mut retry = None;
+        let words = if pressure { usize::MAX } else { TRIM_WORDS };
+        mirror.scan_bound(&mut self.next, words, |p| {
+            examined += 1;
+            let stamp = touches.get(p as usize).map_or(0, |t| t.load(Relaxed));
+            // The walk stamps flip + 1 in 32 bits. Keep zero and ambiguous
+            // (including newer) stamps, even across the counter wrap.
+            let age = now.wrapping_sub(stamp);
+            if stamp != 0 && age < 1 << 31 && u64::from(age) > keep && !busy(p) && mirror.can_retire(p) {
+                if !pressure {
+                    let cost = mirror.retirement_bytes(p);
+                    if cost > left {
+                        if cost <= TRIM_BYTES {
+                            retry = Some(p);
+                            return false;
+                        }
+                        // No slice can accommodate this geometry. Keep backing.
+                    } else {
+                        left -= cost;
+                        offer.pages.push(p);
+                        offer.stamps.push(stamp);
+                    }
+                } else {
+                    offer.pages.push(p);
+                    offer.stamps.push(stamp);
+                }
+            }
+            offer.pages.len() < limit && (pressure || (left >= mirror.page &&
+                (examined % 8 != 0 || elapsed_ns().saturating_add(reserve.saturating_mul(offer.pages.len() as u64)) < TRIM_NS)))
+        });
+        if pressure {
+            self.next = None;
+        } else {
+            self.next = retry.or(self.next);
+            self.previous = offer.pages.len();
+            self.scan_ns = elapsed_ns();
+            self.credit.store(self.scan_ns, Relaxed);
+        }
+        (!offer.pages.is_empty()).then_some(offer)
+    }
+
+    fn admit(&mut self, offer: &MirrorOffer, here: bool, other: bool) -> bool {
+        if !Arc::ptr_eq(&self.credit, &offer.credit) || offer.pages.is_empty() {
+            return false;
+        }
+        if (here || other) && !offer.scheduled_flush {
+            // Revisit from the first affected bit at the next flip. No confirmed
+            // page or stamp survives this veto. The next full round may use the
+            // original scheduled pre-release flush if both lanes stay busy.
+            self.next = offer.pages.first().copied();
+            self.blocked = true;
+            self.flush_due |= self.again;
+            return false;
+        }
+        self.blocked = false;
+        self.flush_due = false;
+        true
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::{Arc, MirrorOffer, MirrorRetirement, TRIM_BYTES, TRIM_NS, vk};
+    use crate::gpu::{Mirror, pending_bind_tests::{resident, retake}};
+    use ash::vk::Handle;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    fn stamps(n: usize) -> Vec<AtomicU32> {
+        (0..n).map(|_| AtomicU32::new(1)).collect()
+    }
+
+    fn slice(r: &mut MirrorRetirement, m: &Mirror, t: &[AtomicU32], flip: u64, due: bool) -> Option<MirrorOffer> {
+        r.offer(m, flip, due, false, 2000, 1800, t, |_| false, || 0)
+    }
+
+    #[test]
+    fn no_work_or_incompatible_geometry_keeps_backing() {
+        let mut m = resident(4, false);
+        assert!(MirrorRetirement::compatible(&m, m.base, m.page, true));
+        assert!(!MirrorRetirement::compatible(&m, m.base, m.page / 2, true));
+        assert!(!MirrorRetirement::compatible(&m, m.base + m.page, m.page, true));
+        assert!(!MirrorRetirement::compatible(&m, m.base, m.page, false));
+        let t = [0, 200, 1999, 2001].map(AtomicU32::new);
+        let mut r = MirrorRetirement::default();
+        assert!(slice(&mut r, &m, &t, 1, true).is_none());
+        assert!(r.next.is_none());
+        t[0].store(1, Relaxed);
+        assert!(slice(&mut r, &m, &t, 2, false).is_none());
+        assert!(m.take_binds().is_none());
+        assert_eq!(m.bound_pages(), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn wrap_retouch_and_late_vetoes_are_conservative() {
+        let m = resident(7, false);
+        let t = [0, u32::MAX - 30, u32::MAX - 29, 2, 3, 4, 5].map(AtomicU32::new);
+        let mut r = MirrorRetirement::default();
+        let mut o = r.offer(&m, 1, true, false, 0, 30, &t, |_| false, || 0).unwrap();
+        assert_eq!(o.pages(), &[1]);
+        drop(o);
+        let t = stamps(7);
+        o = r.offer(&m, 2, true, false, 2000, 1800, &t, |g| g == 0, || 0).unwrap();
+        t[1].store(2, Relaxed); // Still cold, but no longer the stamp proposed.
+        o.recheck(&t, |g| g != 2); // Walk ownership.
+        assert_eq!(o.pages(), &[3, 4, 5, 6]);
+        o.recheck(&t, |g| g != 3 && g != 4); // Dirty or held at execution.
+        t[5].store(2001, Relaxed); // Retouched before the lister runs.
+        o.recheck(&t, |g| m.can_retire(g));
+        assert_eq!(o.pages(), &[6]);
+        o.recheck(&t, |_| false);
+        assert!(!r.admit(&o, false, false));
+        drop(o);
+        assert!(slice(&mut r, &m, &t, 3, true).is_some());
+    }
+
+    #[test]
+    fn budget_counts_rejects_and_recovers_after_a_slow_slice() {
+        let m = resident(200, true);
+        let t = stamps(200);
+        let mut r = MirrorRetirement::default();
+        let o = r.offer(&m, 1, true, false, 2000, 1800, &t, |p| p < 4, || TRIM_NS + 1).unwrap();
+        assert_eq!(o.pages(), &[4, 5, 6, 7]);
+        drop(o);
+        assert_eq!(slice(&mut r, &m, &t, 2, false).unwrap().pages(), &[8, 9]);
+        assert_eq!(slice(&mut r, &m, &t, 3, false).unwrap().pages(), &[10, 11, 12]);
+        let mut r = MirrorRetirement::default();
+        let o = slice(&mut r, &m, &t, 1, true).unwrap();
+        assert_eq!(o.pages().len() as u64 * 2 * m.page, TRIM_BYTES);
+        assert_eq!(r.next, Some(64));
+    }
+
+    #[test]
+    fn open_lanes_retry_fresh_and_pressure_preempts_the_cursor() {
+        let m = resident(200, false);
+        let t = stamps(200);
+        let mut r = MirrorRetirement::default();
+        for (flip, a, b) in [(1, true, false), (2, false, true), (3, true, true)] {
+            let o = slice(&mut r, &m, &t, flip, flip == 1).unwrap();
+            assert_eq!(o.pages()[0], flip - 1);
+            assert!(!r.admit(&o, a, b));
+            t[(flip - 1) as usize].store(1999, Relaxed);
+        }
+        let queued = slice(&mut r, &m, &t, 300, false).unwrap();
+        assert!(slice(&mut r, &m, &t, 301, true).is_none());
+        assert!(!r.admit(&queued, true, false));
+        drop(queued);
+        let o = slice(&mut r, &m, &t, 302, false).unwrap();
+        assert!(r.admit(&o, true, true) && o.scheduled_flush);
+        assert!(r.offer(&m, 303, true, true, 2000, 30, &t, |_| false, || 0).is_none());
+        drop(o);
+        let urgent = r.offer(&m, 304, false, true, 2000, 30, &t, |_| false, || TRIM_NS).unwrap();
+        assert!(urgent.pressure() && urgent.scheduled_flush);
+        assert_eq!(urgent.pages().len(), 197);
+        assert_eq!(urgent.pages()[0], 3);
+        drop(urgent);
+        assert!(slice(&mut r, &m, &t, 305, false).is_none());
+    }
+
+    #[test]
+    fn credit_and_blocks_wait_for_the_covering_bind() {
+        let mut m = resident(200, false);
+        let t = stamps(200);
+        let mut r = MirrorRetirement::default();
+        let o = slice(&mut r, &m, &t, 1, true).unwrap();
+        assert!(r.admit(&o, false, false));
+        assert!(slice(&mut r, &m, &t, 2, false).is_none());
+        m.unclaim(o.pages());
+        r.pending = Some(o.credit);
+        let block = (vk::DeviceMemory::from_raw(9), vk::Buffer::from_raw(4));
+        r.detached.push(block);
+        let mut pending = Vec::new();
+        assert!(r.take_credit(false).is_none());
+        r.submitted(false, &mut pending);
+        assert!(pending.is_empty() && r.detached == [block]);
+        assert!(slice(&mut r, &m, &t, 3, false).is_none());
+        let batch = m.take_binds();
+        let sent = r.take_credit(batch.is_some()).unwrap();
+        assert!(Arc::ptr_eq(&sent, &r.credit));
+        r.submitted(batch.is_some(), &mut pending);
+        assert_eq!(pending, [block]);
+        assert!(r.detached.is_empty());
+        assert!(slice(&mut r, &m, &t, 4, false).is_none());
+        drop(sent);
+        assert_eq!(slice(&mut r, &m, &t, 5, false).unwrap().pages()[0], 128);
+        assert!(slice(&mut r, &m, &t, 5, true).is_none());
+    }
+
+    #[test]
+    fn abandoned_offer_cannot_invalidate_a_new_executor() {
+        let m = resident(1, false);
+        let t = stamps(1);
+        let mut o = slice(&mut MirrorRetirement::default(), &m, &t, 1, true).unwrap();
+        o.recheck(&t, |_| panic!("owner already gone"));
+        assert!(o.pages().is_empty());
+    }
+
+    #[test]
+    fn sliced_mappings_and_retained_bytes_match_bulk_after_drain() {
+        let (mut bulk, mut sliced) = (resident(385, false), resident(385, false));
+        let t = stamps(385);
+        for i in (0..385).step_by(5) {
+            t[i].store(1999, Relaxed);
+        }
+        let busy = |p: u64| p % 7 == 0;
+        let cold: Vec<_> = bulk.bound_pages().into_iter().filter(|&p| !busy(p) && p % 5 != 0).collect();
+        // Model a payload in each physical slot, independently of the virtual
+        // mappings. Apply real sparse changes before fills on each submission.
+        let mut slots: Vec<_> = (1..=385u64).map(|p| (p * 271).to_le_bytes()).collect();
+        let mut mappings: Vec<_> = (0..slots.len()).map(Some).collect();
+        let mut expected: Vec<_> = slots.iter().copied().map(Some).collect();
+        bulk.unclaim(&cold);
+        for b in bulk.take_binds().unwrap().binds {
+            assert_eq!(b.memory, vk::DeviceMemory::null());
+            expected[(b.resource_offset / bulk.page) as usize] = None;
+        }
+        // Retake a page from the first slice before its bind, then another
+        // after the sweep. Neither must expose the previous occupant's bytes.
+        for p in [1, 2] {
+            retake(&mut bulk, p);
+            expected[p as usize] = Some([0; 8]);
+        }
+        let mut r = MirrorRetirement::default();
+        for flip in 1..=10 {
+            if let Some(o) = r.offer(&sliced, flip, flip == 1, false, 2000, 1800, &t, busy, || 0) {
+                assert!(r.admit(&o, false, false));
+                sliced.unclaim(o.pages());
+                if flip == 1 {
+                    assert_ne!(retake(&mut sliced, 1), sliced.page);
+                }
+            } else if flip == 10 {
+                retake(&mut sliced, 2);
+            }
+            let fills = sliced.take_zero_fills();
+            if let Some(batch) = sliced.take_binds() {
+                for b in batch.binds {
+                    assert_eq!(b.size, sliced.page);
+                    mappings[(b.resource_offset / sliced.page) as usize] = match b.memory.as_raw() {
+                        0 => None,
+                        1 => Some((b.memory_offset / sliced.page) as usize),
+                        _ => panic!("unexpected block"),
+                    };
+                }
+            }
+            for (offset, len) in fills {
+                for p in offset / sliced.page..(offset + len) / sliced.page {
+                    slots[mappings[p as usize].unwrap()] = [0; 8];
+                }
+            }
+        }
+        let actual: Vec<_> = mappings.into_iter().map(|s| s.map(|i| slots[i])).collect();
+        assert!(r.next.is_none());
+        assert_eq!(sliced.bound_pages(), bulk.bound_pages());
+        assert_eq!(actual, expected);
+        assert!(sliced.take_binds().is_none());
+    }
+}
+
 pub struct Exec {
     pub gpu: Gpu,
     pub mirror: Mirror,
@@ -2068,6 +2469,7 @@ pub struct Exec {
     /// submission after their pages' unbind; and buffers retired (`retire_buffer`: a page of an
     /// image put back, `page_in`), destroyed with their memory (a null buffer for a block).
     retire_mem_pending: Vec<(vk::DeviceMemory, vk::Buffer)>,
+    retirement: MirrorRetirement,
     retire_mem_queue: VecDeque<(u64, (vk::DeviceMemory, vk::Buffer))>,
     /// Ends of things a hook's work used (`retire_fn`: an upscaler's context), run once the GPU has
     /// passed the work recorded before them, as the images' and memory's.
@@ -2346,7 +2748,7 @@ impl Exec {
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retirement: MirrorRetirement::default(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -2527,6 +2929,48 @@ impl Exec {
         Ok(())
     }
 
+    /// Called once per flip at the existing lister handoff. Only a due round
+    /// starts a scan. An unfinished round resumes independently of the cadence.
+    pub fn mirror_offer(
+        &mut self, due: bool, pressure: bool, now: u32, keep: u64, base: u64, page: u64,
+        touches: &[std::sync::atomic::AtomicU32], busy: impl FnMut(u64) -> bool,
+    ) -> Option<MirrorOffer> {
+        if !MirrorRetirement::compatible(&self.mirror, base, page, trim_after_work() && submit_thread_on() && self.gpu.sparse) {
+            return None;
+        }
+        let start = Instant::now();
+        self.retirement.offer(&self.mirror, self.flip_now, due, pressure, now, keep, touches,
+            busy, || start.elapsed().as_nanos() as u64)
+    }
+
+    /// At the ordered release, before the next take. Never defer confirmed
+    /// pages into a later recording. The bind rides the next real submission.
+    pub fn mirror_release_offer(
+        &mut self, mut offer: MirrorOffer, touches: &[std::sync::atomic::AtomicU32],
+    ) -> Result<u64, String> {
+        let start = Instant::now();
+        let open = (self.lane_open(), self.other_open());
+        if !self.retirement.admit(&offer, open.0, open.1) {
+            offer.account(start.elapsed());
+            return Ok(0);
+        }
+        if offer.pressure || open.0 || open.1 {
+            self.flush()?;
+        }
+        let m = &self.mirror;
+        offer.recheck(touches, |p| m.can_retire(p) && !held_any(m.base + p * m.page, m.page));
+        if offer.pages.is_empty() {
+            offer.account(start.elapsed());
+            return Ok(0);
+        }
+        let n = self.stage_mirror_release(&offer.pages, true);
+        offer.account(start.elapsed());
+        if n != 0 {
+            self.retirement.pending = Some(offer.credit);
+        }
+        Ok(n)
+    }
+
     /// Mirror pages (indices from its base) given back: unbound with the next submission's binds
     /// (no work since reads them: the caller's to ensure), the blocks they emptied freed once
     /// the GPU has passed it. The pages unbound.
@@ -2541,13 +2985,17 @@ impl Exec {
         if after {
             self.flush()?;
         }
+        Ok(self.stage_mirror_release(pages, after))
+    }
+
+    fn stage_mirror_release(&mut self, pages: &[u64], after: bool) -> u64 {
         let before = self.mirror.pages;
         let freed = self.mirror.unclaim(pages);
-        self.retire_mem_pending.extend(freed);
+        self.retirement.detached.extend(freed);
         if after && self.mirror.pages < before {
             self.bind_after_work = true;
         }
-        Ok(before - self.mirror.pages)
+        before - self.mirror.pages
     }
 
     /// Under video memory's pressure (NATIVE-DESIGN.md 11): the mirror's emptiest blocks emptied
@@ -2587,7 +3035,7 @@ impl Exec {
         self.flush()?;
         let freed = self.mirror.commit_moves(&moves);
         let n = freed.len() as u64;
-        self.retire_mem_pending.extend(freed);
+        self.retirement.detached.extend(freed);
         self.bind_after_work = true;
         self.stats.mirror_moved_pages += moves.len() as u64;
         self.stats.mirror_blocks_freed += n;
@@ -4285,8 +4733,10 @@ impl Exec {
         // ~20 gate runs once the command buffers were handed over every 2 ms, each time by a GPU
         // write past the mirror at the game's memory remaps, runs -030038, -034925, -041906.)
         let tb = Instant::now();
+        let mirror_batch;
         let bound = if submit_thread_on() {
             let mut sb = self.mirror.take_binds();
+            mirror_batch = sb.is_some();
             if !self.img_binds.0.is_empty() || !self.img_binds.1.is_empty() {
                 let s = sb.get_or_insert_with(crate::gpu::SparseBinds::default);
                 s.images = std::mem::take(&mut self.img_binds.0);
@@ -4309,13 +4759,15 @@ impl Exec {
                         }
                         self.stats.binds_after_work += 1;
                     }
-                    self.sub_send(QOp::Bind { sb, sem, value, waits })?;
+                    let retirement = self.retirement.take_credit(mirror_batch);
+                    self.sub_send(QOp::Bind { sb, sem, value, waits, retirement })?;
                     true
                 }
                 None => false,
             }
         } else {
-            self.mirror.bind_signal(&self.gpu, self.bind_timeline, self.bind_value + 1)?
+            mirror_batch = self.mirror.bind_signal(&self.gpu, self.bind_timeline, self.bind_value + 1)?;
+            mirror_batch
         };
         if bound {
             self.bind_value += 1;
@@ -4373,6 +4825,10 @@ impl Exec {
             let _q = crate::gpu::queue_lock();
             vkr(unsafe { self.gpu.device.queue_submit(queue, &si, vk::Fence::null()) }, "submit")?;
         }
+        // Only a submission waiting on the actual mirror/marks bind can
+        // hand these blocks to normal completion accounting. An earlier
+        // empty join or an image-only bind must leave them detached.
+        self.retirement.submitted(mirror_batch, &mut self.retire_mem_pending);
         if lane1 {
             // (Its rings' regions marked with its own values; its retirements wait for lane 0's next
             // submission, which waits for this one.)
@@ -5400,5 +5856,15 @@ impl Drop for Exec {
             unsafe { g.device.destroy_descriptor_pool(pool, None) };
         }
         self.mirror.release(&self.gpu);
+        // No command buffer may have followed the final unclaim. The sparse
+        // buffer is gone and the queues are idle, so unsent blocks are safe.
+        for (memory, buffer) in self.retirement.detached.drain(..) {
+            unsafe {
+                if buffer != vk::Buffer::null() {
+                    self.gpu.device.destroy_buffer(buffer, None);
+                }
+                self.gpu.device.free_memory(memory, None);
+            }
+        }
     }
 }

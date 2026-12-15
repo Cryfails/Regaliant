@@ -634,6 +634,11 @@ static DUMMY_SWITCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 const CONTROL_SWITCHES: &[ControlSwitch] = &[
     ControlSwitch {
+        name: "IMPORT_READY",
+        get: native_rt::exec::import_ready_enabled,
+        set: native_rt::exec::set_import_ready,
+    },
+    ControlSwitch {
         name: "READ_AFTER",
         get: native_rt::exec::read_after_enabled,
         set: native_rt::exec::set_read_after,

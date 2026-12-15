@@ -1785,12 +1785,29 @@ static COHERENT: AtomicBool = AtomicBool::new(false);
 static IMPORT_READY: AtomicBool = AtomicBool::new(false);
 
 pub fn set_import_ready(on: bool) {
+    init_import_ready();
     IMPORT_READY.store(on, Ordering::Relaxed);
+}
+
+pub fn import_ready_enabled() -> bool {
+    init_import_ready();
+    IMPORT_READY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn init_import_ready() {
     static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| set_import_ready(std::env::var("DS_NATIVE_IMPORT_READY").as_deref() == Ok("1")));
+    INIT.call_once(|| {
+        IMPORT_READY.store(std::env::var("DS_NATIVE_IMPORT_READY").as_deref() == Ok("1"), Ordering::Relaxed);
+    });
+}
+
+#[test]
+fn import_ready_first_control_survives_init() {
+    let initial = std::env::var("DS_NATIVE_IMPORT_READY").as_deref() == Ok("1");
+    set_import_ready(!initial);
+    assert_eq!(import_ready_enabled(), !initial);
+    set_import_ready(initial);
+    assert_eq!(import_ready_enabled(), initial);
 }
 
 fn import_copy_blocked(enabled: bool, dirty: &Pages, pending: &Pages, p0: u64, p1: u64) -> bool {

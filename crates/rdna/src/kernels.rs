@@ -278,6 +278,8 @@ pub const MARK_HELD_WORDS: u32 = (MARK_SPAN_BYTES / 4096 / 32) as u32;
 /// the ring's peak occupancy (dword 6). Kept in the header in host memory, every page's adds and
 /// compare and swaps went over the bus to the host (2026-12-06).
 pub const MARK_COUNTS_AT: u32 = MARK_HELD_AT + MARK_HELD_WORDS;
+/// Cumulative direct pages that took the full-page branch, local to this lane's map.
+pub const MARK_DENSE_AT: u32 = MARK_COUNTS_AT + 3;
 pub const MARK_COUNTS_WORDS: u32 = 4;
 pub const MARK_TOTAL_WORDS: u32 = MARK_COUNTS_AT + MARK_COUNTS_WORDS;
 /// `mirror_scatter_counting`'s buckets: 2^WB_BUCKET_SHIFT pages (1 MiB).
@@ -520,10 +522,19 @@ pub const WB_LANDED_N: u32 = 1 << 21;
 /// `WB_LANDED_N`, output dword 7 the list's head).
 /// Push constants `{mask, mirror (low, high), unused}`.
 pub fn native_wb_gather() -> Vec<u32> {
-    build_wb_gather().expect("native write-back gather kernel")
+    build_wb_gather(false).expect("native write-back gather kernel")
 }
 
-fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
+/// Keep the original module on devices without a compute subgroup covering a whole page.
+pub fn native_wb_gather_for(subgroup_size: u32, compute_vote_ballot: bool) -> Vec<u32> {
+    if compute_vote_ballot && subgroup_size >= GATHER_LOCAL_SIZE {
+        build_wb_gather(true).expect("dense native write-back gather kernel")
+    } else {
+        native_wb_gather()
+    }
+}
+
+fn build_wb_gather(dense: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
     let lit = Operand::LiteralBit32;
     let mut b = Builder::new();
     b.set_version(1, 3);
@@ -687,6 +698,46 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
         let dofs = b.i_mul(u64t, None, pin64, c4096_64)?;
         let dbase = b.i_add(u64t, None, ent, dofs)?;
         let dbase = b.i_add(u64t, None, dbase, lofs)?;
+        let copy_line = |b: &mut Builder, j: u32| -> Result<(), rspirv::dr::Error> {
+            let off = b.constant_bit64(u64t, 128 * j as u64);
+            let sa = b.i_add(u64t, None, sbase, off)?;
+            let sp = b.convert_u_to_ptr(p_dev, None, sa)?;
+            let v = b.load(u32t, None, sp, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+            let da = b.i_add(u64t, None, dbase, off)?;
+            let dp = b.convert_u_to_ptr(p_dev, None, da)?;
+            b.store(dp, v, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])
+        };
+        let join = if dense {
+            // All 32 votes must be present AND true. An all-active vote alone could
+            // succeed for a partial subgroup. No second read of the marks.
+            let ones = c(&mut b, u32::MAX);
+            let full = b.i_equal(bool_, None, mw, ones)?;
+            let v4 = b.type_vector(u32t, 4);
+            let ballot = b.group_non_uniform_ballot(v4, None, scope_sg, full)?;
+            let low = b.composite_extract(u32t, None, ballot, [0])?;
+            let whole = b.i_equal(bool_, None, low, ones)?;
+            let (fast, masked, join) = (b.id(), b.id(), b.id());
+            b.selection_merge(join, SelectionControl::NONE)?;
+            b.branch_conditional(whole, fast, masked, [])?;
+            b.begin_block(Some(fast))?;
+            for j in 0..32 {
+                copy_line(&mut b, j)?;
+            }
+            let (count, done) = (b.id(), b.id());
+            b.selection_merge(done, SelectionControl::NONE)?;
+            b.branch_conditional(is0, count, done, [])?;
+            b.begin_block(Some(count))?;
+            let at = c(&mut b, MARK_DENSE_AT);
+            let p = b.access_chain(p_u, None, marks, [c0, at])?;
+            b.atomic_i_add(u32t, None, p, scope_dev, sem_none, c1)?;
+            b.branch(done)?;
+            b.begin_block(Some(done))?;
+            b.branch(join)?;
+            b.begin_block(Some(masked))?;
+            Some(join)
+        } else {
+            None
+        };
         for j in 0..32u32 {
             let kj = c(&mut b, j);
             let wj = b.group_non_uniform_broadcast(u32t, None, scope_sg, mw, kj)?;
@@ -697,15 +748,13 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
             b.selection_merge(l_sd, SelectionControl::NONE)?;
             b.branch_conditional(set, l_s, l_sd, [])?;
             b.begin_block(Some(l_s))?;
-            let off = b.constant_bit64(u64t, 128 * j as u64);
-            let sa = b.i_add(u64t, None, sbase, off)?;
-            let sp = b.convert_u_to_ptr(p_dev, None, sa)?;
-            let v = b.load(u32t, None, sp, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
-            let da = b.i_add(u64t, None, dbase, off)?;
-            let dp = b.convert_u_to_ptr(p_dev, None, da)?;
-            b.store(dp, v, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+            copy_line(&mut b, j)?;
             b.branch(l_sd)?;
             b.begin_block(Some(l_sd))?;
+        }
+        if let Some(join) = join {
+            b.branch(join)?;
+            b.begin_block(Some(join))?;
         }
         let (l_dc, l_dcd) = (b.id(), b.id());
         b.selection_merge(l_dcd, SelectionControl::NONE)?;
@@ -2146,6 +2195,29 @@ mod tests {
             let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
             std::fs::write(std::path::Path::new(&dir).join("timestamp_store.spv"), bytes).unwrap();
         }
+    }
+
+    #[test]
+    fn dense_gather_requires_all_32_lanes_and_compute_operations() {
+        let original = super::native_wb_gather();
+        for (width, ops) in [(8, true), (16, true), (32, false), (64, false)] {
+            assert_eq!(super::native_wb_gather_for(width, ops), original);
+        }
+        let dense = super::native_wb_gather_for(32, true);
+        assert_ne!(dense, original);
+        assert_eq!(super::native_wb_gather_for(64, true), dense);
+        // Check the actual emitted direct-store blocks. Each must have the same
+        // 32 aligned loads/stores, and the dense one no per-line branches.
+        let module = rspirv::dr::load_words(&dense).unwrap();
+        use rspirv::spirv::Op;
+        let blocks = &module.functions[0].blocks;
+        let count = |op| blocks.iter().flat_map(|b| &b.instructions).filter(|i| i.class.opcode == op).count();
+        assert_eq!(count(Op::GroupNonUniformBallot), 1);
+        assert_eq!(count(Op::GroupNonUniformBroadcast), 64);
+        let fast = blocks.iter().filter(|b| b.instructions.iter().filter(|i| i.class.opcode == Op::Store).count() == 32).collect::<Vec<_>>();
+        assert_eq!(fast.len(), 1);
+        assert_eq!(fast[0].instructions.iter().filter(|i| i.class.opcode == Op::Load).count(), 32);
+        assert!(!fast[0].instructions.iter().any(|i| i.class.opcode == Op::GroupNonUniformBroadcast));
     }
 
     #[test]

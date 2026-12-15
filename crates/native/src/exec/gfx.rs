@@ -1367,7 +1367,8 @@ pub(crate) fn record_batch_with(ctx: &RecCtx, guard: Option<(vk::Pipeline, vk::P
     }
     if !b.guards.is_empty() {
         if let Some(g) = guard {
-            super::guard::record_guards_with(d, cb, g, &b.guards);
+            // Keep mixed writer batches on their original guard launches.
+            super::guard::record_guards_with(d, cb, g, &b.guards, !b.writes);
         }
         mark(cb, super::GK_GUARD, 0);
     }

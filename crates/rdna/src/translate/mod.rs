@@ -68,6 +68,7 @@ mod alu;
 pub mod gs;
 mod mem;
 pub mod native;
+mod record_reuse;
 
 use crate::analysis::{Plan, ResKind};
 use crate::{Enc, Inst};
@@ -3732,7 +3733,13 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         }
         Stage::Vertex => {}
     }
-    let spirv = tr.b.module().assemble();
+    let mut module = tr.b.module();
+    // Only the native executor's private SgprData ring has the lifetime
+    // and separation from guest stores required by this pass.
+    if spec.stage == Stage::Compute && tr.native.is_some() && tr.sgpr_ub.is_none() {
+        record_reuse::run(&mut module, func, tr.sgpr_data, tr.sgpr_base, tr.t.u32);
+    }
+    let spirv = module.assemble();
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
     // Batched translations bind the whole ring as their SGPR data (their
     // offsets come from a table): the runtime takes that from `sgpr_pc`.

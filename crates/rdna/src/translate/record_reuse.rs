@@ -1,0 +1,609 @@
+//! Local to one native compute entry point. The executor binds SgprData
+//! to its own ring, patches it before dispatch and waits before recycling
+//! its slots (exec.rs: copy_rec_loads, ring_alloc). Guest buffer addresses
+//! target the separate mirror (place_one). NonWritable alone would not
+//! rule out aliases through physical pointers.
+//!
+//! Plan all changes before touching the module. Never move a load: walk
+//! the dominator tree with just the definitions available on every path.
+
+use crate::HashMap;
+use Operand::{IdRef, LiteralBit32};
+use rspirv::dr::{Block, Instruction, Module, Operand};
+use rspirv::spirv::{Decoration, Op, Word};
+
+/// A bad or unexpectedly large graph costs us the optimization only.
+/// The builder allocates dense IDs. Bound temporary space per translation
+/// and bound the fixed point work even for irreducible control flow.
+const MAX_IDS: usize = 1 << 20;
+const MAX_BLOCKS: usize = 1 << 16;
+
+fn dominators(blocks: &[Block]) -> Option<Vec<Vec<usize>>> {
+    let n = blocks.len();
+    if n == 0 || n > MAX_BLOCKS {
+        return None;
+    }
+    let mut labels = HashMap::default();
+    for (b, block) in blocks.iter().enumerate() {
+        if labels.insert(block.label_id()?, b).is_some() {
+            return None;
+        }
+    }
+    let mut pred = vec![Vec::new(); n];
+    let mut succ = vec![Vec::new(); n];
+    let mut edges = 0;
+    for (b, block) in blocks.iter().enumerate() {
+        let mut edge = |id: &Word| {
+            let to = *labels.get(id)?;
+            edges += 1;
+            if to == 0 || edges > MAX_IDS {
+                return None;
+            }
+            succ[b].push(to);
+            pred[to].push(b);
+            Some(())
+        };
+        let term = block.instructions.last()?;
+        match (term.class.opcode, term.operands.as_slice()) {
+            (Op::Return | Op::Unreachable, []) => {}
+            (Op::Branch, [IdRef(to)]) => edge(to)?,
+            (Op::BranchConditional, [IdRef(_), IdRef(t), IdRef(f)])
+            | (Op::BranchConditional, [IdRef(_), IdRef(t), IdRef(f), LiteralBit32(_), LiteralBit32(_)]) => {
+                edge(t)?;
+                edge(f)?;
+            }
+            (Op::Switch, [IdRef(_), IdRef(default), cases @ ..]) => {
+                edge(default)?;
+                for pair in cases.chunks(2) {
+                    let [LiteralBit32(_), IdRef(to)] = pair else { return None };
+                    edge(to)?;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    // Iterative DFS, including back edges. Unreachable predecessors
+    // never acquire a dominator and cannot contribute a definition.
+    let mut order = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    let mut stack = vec![(0usize, 0usize)];
+    seen[0] = true;
+    while let Some(&(b, i)) = stack.last() {
+        if let Some(&to) = succ[b].get(i) {
+            stack.last_mut()?.1 += 1;
+            if !seen[to] {
+                seen[to] = true;
+                stack.push((to, 0));
+            }
+        } else {
+            order.push(b);
+            stack.pop();
+        }
+    }
+    order.reverse();
+    let mut rank = vec![usize::MAX; n];
+    for (i, &b) in order.iter().enumerate() {
+        rank[b] = i;
+    }
+    // Intersect known predecessor chains in reverse postorder until stable.
+    let mut budget = 64 * (n + edges);
+    let mut parent = vec![usize::MAX; n];
+    parent[0] = 0;
+    loop {
+        let mut changed = false;
+        for &b in &order[1..] {
+            let mut known = pred[b].iter().copied().filter(|&p| parent[p] != usize::MAX);
+            let mut a = known.next()?;
+            budget = budget.checked_sub(pred[b].len())?;
+            for mut p in known {
+                while a != p {
+                    budget = budget.checked_sub(1)?;
+                    if rank[a] > rank[p] {
+                        a = parent[a];
+                    } else {
+                        p = parent[p];
+                    }
+                }
+            }
+            if parent[b] != a {
+                parent[b] = a;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut children = vec![Vec::new(); n];
+    for &b in &order[1..] {
+        children[parent[b]].push(b);
+    }
+    Some(children)
+}
+
+fn id_ref(op: &Operand) -> Option<Word> {
+    match op {
+        IdRef(id) | Operand::IdScope(id) | Operand::IdMemorySemantics(id) => Some(*id),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Value {
+    uses: u32,
+    pinned: bool,
+    remove: bool,
+    replacement: Word,
+}
+
+struct Pass {
+    record: Word,
+    base: Option<Word>,
+    uint: Word,
+    constants: HashMap<Word, Word>,
+    values: Vec<Value>,
+}
+
+impl Pass {
+    fn new(module: &Module, record: Word, base: Option<Word>, uint: Word) -> Option<Self> {
+        let bound = module.header.as_ref()?.bound as usize;
+        if bound > MAX_IDS || record as usize >= bound {
+            return None;
+        }
+        let mut values = vec![Value::default(); bound];
+        let mut constants = HashMap::default();
+        // Preserve named and decorated results, including NonUniform.
+        // A volatile member or a decoration group could affect the entire
+        // path to a load. The translator normally emits neither.
+        let mut readonly = false;
+        for i in &module.annotations {
+            if !matches!(i.class.opcode, Op::Decorate | Op::MemberDecorate)
+                || i.operands.iter().any(|o| {
+                    matches!(
+                        o,
+                        Operand::Decoration(Decoration::Volatile | Decoration::Coherent | Decoration::Aliased)
+                    )
+                })
+            {
+                return None;
+            }
+            if let [IdRef(var), Operand::Decoration(d), ..] = i.operands.as_slice() {
+                if *var == record {
+                    match d {
+                        Decoration::NonWritable => readonly = true,
+                        Decoration::DescriptorSet | Decoration::Binding => {}
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        if !readonly {
+            return None;
+        }
+        for i in module.global_inst_iter() {
+            for id in i.operands.iter().filter_map(id_ref) {
+                values.get_mut(id as usize)?.pinned = true;
+            }
+            if i.class.opcode == Op::Constant && i.result_type == Some(uint) {
+                if let [LiteralBit32(k)] = i.operands.as_slice() {
+                    constants.insert(i.result_id?, *k);
+                }
+            }
+        }
+        for f in &module.functions {
+            for i in f.all_inst_iter() {
+                if let Some(id) = i.result_id {
+                    values.get(id as usize)?;
+                }
+                for id in i.operands.iter().filter_map(id_ref) {
+                    let v = values.get_mut(id as usize)?;
+                    v.uses = v.uses.checked_add(1)?;
+                }
+            }
+        }
+        // Prove *every* use of the variable is a direct chain used
+        // exclusively by the next load. This includes dynamic chains,
+        // unreachable code and helpers. A store, atomic, escape or other
+        // unexpected pointer use anywhere invalidates the whole plan.
+        let mut chains = 0;
+        for block in module.functions.iter().flat_map(|f| &f.blocks) {
+            for pair in block.instructions.windows(2) {
+                let (ptr, load) = (&pair[0], &pair[1]);
+                if ptr.class.opcode == Op::AccessChain && ptr.operands.first() == Some(&IdRef(record)) {
+                    let id = ptr.result_id?;
+                    if values[id as usize].uses != 1 || load.class.opcode != Op::Load || load.operands.first() != Some(&IdRef(id))
+                    {
+                        return None;
+                    }
+                    chains += 1;
+                }
+            }
+        }
+        if chains != values[record as usize].uses || chains == 0 {
+            return None;
+        }
+        Some(Self {
+            record,
+            base,
+            uint,
+            constants,
+            values,
+        })
+    }
+
+    /// Only sgpr_data's plain uint load of member zero, with no memory
+    /// operands. The function, variable, type and selected base (including
+    /// BATCH_SINGLE) are fixed for this table. Never match the batch lookup
+    /// itself, a table index, a dependent offset or a different base.
+    fn field(&self, before: &[Instruction], load: &Instruction) -> Option<Word> {
+        if load.class.opcode != Op::Load || load.result_type != Some(self.uint) {
+            return None;
+        }
+        let [IdRef(p)] = load.operands.as_slice() else { return None };
+        let (ptr, prev) = before.split_last()?;
+        if ptr.class.opcode != Op::AccessChain || ptr.result_id != Some(*p) || self.values[*p as usize].pinned {
+            return None;
+        }
+        let [IdRef(var), IdRef(zero), IdRef(index)] = ptr.operands.as_slice() else {
+            return None;
+        };
+        if *var != self.record || self.constants.get(zero) != Some(&0) || self.values[*index as usize].pinned {
+            return None;
+        }
+        let Some(base) = self.base else {
+            return self.constants.get(index).copied();
+        };
+        let add = prev.last()?;
+        if add.class.opcode != Op::IAdd || add.result_type != Some(self.uint) || add.result_id != Some(*index) {
+            return None;
+        }
+        let [IdRef(b), IdRef(k)] = add.operands.as_slice() else {
+            return None;
+        };
+        if *b != base || self.values[*b as usize].pinned {
+            return None;
+        }
+        self.constants.get(k).copied()
+    }
+
+    fn plan(&mut self, blocks: &[Block], children: &[Vec<usize>]) -> bool {
+        let mut available = HashMap::default();
+        let mut added = Vec::new();
+        let mut stack = vec![(0usize, None)];
+        let mut changed = false;
+        while let Some((b, exit)) = stack.pop() {
+            if let Some(start) = exit {
+                for key in added.drain(start..) {
+                    available.remove(&key);
+                }
+                continue;
+            }
+            stack.push((b, Some(added.len())));
+            stack.extend(children[b].iter().map(|&child| (child, None)));
+            let insts = &blocks[b].instructions;
+            for (at, i) in insts.iter().enumerate() {
+                let Some(id) = i.result_id else { continue };
+                if self.values[id as usize].pinned {
+                    continue;
+                }
+                let Some(key) = self.field(&insts[..at], i) else { continue };
+                if let Some(&first) = available.get(&key) {
+                    self.values[id as usize].replacement = first;
+                    self.values[id as usize].remove = true;
+                    // The pointer has one use by construction. Remove its
+                    // private index add only if it too dies with this load.
+                    let ptr = insts[at - 1].result_id.unwrap();
+                    self.values[ptr as usize].remove = true;
+                    if self.base.is_some() {
+                        let index = insts[at - 2].result_id.unwrap();
+                        let v = &mut self.values[index as usize];
+                        v.remove = v.uses == 1;
+                    }
+                    changed = true;
+                } else {
+                    available.insert(key, id);
+                    added.push(key);
+                }
+            }
+        }
+        changed
+    }
+
+    fn apply(&self, blocks: &mut [Block]) {
+        // Second walk covers forward references on phi back edges too.
+        // No removed ID appears in annotations or debug names.
+        for block in blocks {
+            block.instructions.retain_mut(|i| {
+                if i.result_id.is_some_and(|id| self.values[id as usize].remove) {
+                    return false;
+                }
+                for op in &mut i.operands {
+                    if let IdRef(id) | Operand::IdScope(id) | Operand::IdMemorySemantics(id) = op {
+                        let replacement = self.values[*id as usize].replacement;
+                        if replacement != 0 {
+                            *id = replacement;
+                        }
+                    }
+                }
+                true
+            });
+        }
+    }
+}
+
+pub(super) fn run(module: &mut Module, entry: Word, record: Word, base: Option<Word>, uint: Word) {
+    let Some(mut pass) = Pass::new(module, record, base, uint) else {
+        return;
+    };
+    let Some(f) = module.functions.iter_mut().find(|f| f.def_id() == Some(entry)) else {
+        return;
+    };
+    let Some(tree) = dominators(&f.blocks) else { return };
+    if pass.plan(&f.blocks, &tree) {
+        pass.apply(&mut f.blocks);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Builder;
+    use rspirv::spirv::{
+        AddressingModel, Capability, ExecutionMode, ExecutionModel, FunctionControl, LoopControl, MemoryAccess, MemoryModel,
+        SelectionControl, StorageClass,
+    };
+
+    struct Program {
+        b: Builder,
+        func: Word,
+        uint: Word,
+        boolean: Word,
+        record: Word,
+        ptr: Word,
+        zero: Word,
+        base: Option<Word>,
+        out: Word,
+    }
+
+    impl Program {
+        fn new() -> Self {
+            let mut b = Builder::new();
+            b.set_version(1, 3);
+            b.capability(Capability::Shader);
+            b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+            let uint = b.type_int(32, 0);
+            let boolean = b.type_bool();
+            let zero = b.constant_bit32(uint, 0);
+            let arr = b.type_runtime_array(uint);
+            b.decorate(arr, Decoration::ArrayStride, [LiteralBit32(4)]);
+            let st = b.type_struct([arr]);
+            b.decorate(st, Decoration::Block, []);
+            b.member_decorate(st, 0, Decoration::Offset, [LiteralBit32(0)]);
+            let block = b.type_pointer(None, StorageClass::StorageBuffer, st);
+            let ptr = b.type_pointer(None, StorageClass::StorageBuffer, uint);
+            let record = b.variable(block, None, StorageClass::StorageBuffer, None);
+            b.decorate(record, Decoration::DescriptorSet, [LiteralBit32(0)]);
+            b.decorate(record, Decoration::Binding, [LiteralBit32(0)]);
+            b.decorate(record, Decoration::NonWritable, []);
+            let void = b.type_void();
+            let ty = b.type_function(void, []);
+            let func = b.begin_function(void, None, FunctionControl::NONE, ty).unwrap();
+            b.entry_point(ExecutionModel::GLCompute, func, "main", []);
+            b.execution_mode(func, ExecutionMode::LocalSize, [1, 1, 1]);
+            b.begin_block(None).unwrap();
+            let ft = b.type_pointer(None, StorageClass::Function, uint);
+            let out = b.variable(ft, None, StorageClass::Function, None);
+            Self {
+                b,
+                func,
+                uint,
+                boolean,
+                record,
+                ptr,
+                zero,
+                base: None,
+                out,
+            }
+        }
+
+        fn address(&mut self, offset: Word) -> Word {
+            let index = match self.base {
+                Some(base) => self.b.i_add(self.uint, None, base, offset).unwrap(),
+                None => offset,
+            };
+            self.b.access_chain(self.ptr, None, self.record, [self.zero, index]).unwrap()
+        }
+
+        fn read(&mut self, offset: u32) -> Word {
+            let k = self.b.constant_bit32(self.uint, offset);
+            let p = self.address(k);
+            self.b.load(self.uint, None, p, None, []).unwrap()
+        }
+
+        fn finish(mut self) -> (Module, Module) {
+            self.b.ret().unwrap();
+            self.b.end_function().unwrap();
+            let original = self.b.module();
+            let mut after = original.clone();
+            run(&mut after, self.func, self.record, self.base, self.uint);
+            (original, after)
+        }
+    }
+
+    fn count(m: &Module, op: Op) -> usize {
+        m.all_inst_iter().filter(|i| i.class.opcode == op).count()
+    }
+
+    // Evaluate just the straight-line test programs. Compare all output
+    // stores, including their order, rather than only instruction counts.
+    fn outputs(m: &Module, words: &[u32]) -> Vec<u32> {
+        let mut v = vec![0u32; m.header.as_ref().unwrap().bound as usize];
+        let mut out = vec![];
+        for i in m.all_inst_iter() {
+            let arg = |n: usize| v[id_ref(&i.operands[n]).unwrap() as usize];
+            let value = match i.class.opcode {
+                Op::Constant => i.operands[0].unwrap_literal_bit32(),
+                Op::ConstantTrue => 1,
+                Op::ConstantFalse => 0,
+                Op::AccessChain => arg(2),
+                Op::Load => words[arg(0) as usize],
+                Op::IAdd => arg(0).wrapping_add(arg(1)),
+                Op::Select => {
+                    if arg(0) != 0 {
+                        arg(1)
+                    } else {
+                        arg(2)
+                    }
+                }
+                Op::Store => {
+                    out.push(arg(1));
+                    continue;
+                }
+                _ => continue,
+            };
+            v[i.result_id.unwrap() as usize] = value;
+        }
+        out
+    }
+
+    #[test]
+    fn selected_member_and_offsets_stay_distinct() {
+        for single in [false, true] {
+            let mut p = Program::new();
+            let member = p.b.constant_bit32(p.uint, 2);
+            let cond = if single {
+                p.b.constant_true(p.boolean)
+            } else {
+                p.b.constant_false(p.boolean)
+            };
+            p.base = Some(p.b.select(p.uint, None, cond, member, p.zero).unwrap());
+            let selected = p.base;
+            let x = p.read(0);
+            p.b.store(p.out, x, None, []).unwrap();
+            let y = p.read(1);
+            let again = p.read(0);
+            let sum = p.b.i_add(p.uint, None, y, again).unwrap();
+            p.b.store(p.out, sum, None, []).unwrap();
+            // A neighbor selected with a different SSA base.
+            p.base = Some(p.b.select(p.uint, None, cond, p.zero, member).unwrap());
+            let neighbor = p.read(0);
+            p.b.store(p.out, neighbor, None, []).unwrap();
+            // Optimize with the original base, just as the entry point does.
+            p.base = selected;
+            let (before, after) = p.finish();
+            let data = [u32::MAX, 1, 4, 7];
+            assert_eq!(outputs(&before, &data), outputs(&after, &data));
+            assert_eq!(
+                outputs(&after, &data),
+                if single { vec![4, 11, u32::MAX] } else { vec![u32::MAX, 0, 4] }
+            );
+            assert_eq!(count(&after, Op::Load), 3);
+            assert_eq!(count(&after, Op::AccessChain), 3);
+            assert_eq!(count(&before, Op::IAdd), count(&after, Op::IAdd) + 1);
+        }
+    }
+
+    #[test]
+    fn diamond_keeps_branch_local_reads_and_rewrites_phi_inputs() {
+        let mut p = Program::new();
+        let first = p.read(0);
+        let cond = p.b.constant_true(p.boolean);
+        let (yes, no, join) = (p.b.id(), p.b.id(), p.b.id());
+        p.b.selection_merge(join, SelectionControl::NONE).unwrap();
+        p.b.branch_conditional(cond, yes, no, []).unwrap();
+        p.b.begin_block(Some(yes)).unwrap();
+        let a = p.read(0);
+        p.read(1);
+        p.b.branch(join).unwrap();
+        p.b.begin_block(Some(no)).unwrap();
+        let b = p.read(0);
+        p.b.branch(join).unwrap();
+        p.b.begin_block(Some(join)).unwrap();
+        p.b.phi(p.uint, None, [(a, yes), (b, no)]).unwrap();
+        let local = p.read(1);
+        let again = p.read(0);
+        p.b.store(p.out, local, None, []).unwrap();
+        p.b.store(p.out, again, None, []).unwrap();
+        let (_, after) = p.finish();
+        assert_eq!(count(&after, Op::Load), 3);
+        let join = &after.functions[0].blocks[3].instructions;
+        assert_eq!(join[0].operands, [IdRef(first), IdRef(yes), IdRef(first), IdRef(no)]);
+        assert_eq!(join[3].operands[1], IdRef(local));
+        assert_eq!(join[4].operands[1], IdRef(first));
+    }
+
+    #[test]
+    fn loop_back_edge_and_switch_literals() {
+        let mut p = Program::new();
+        let entry = p.b.module_ref().functions[0].blocks[0].label_id().unwrap();
+        let first = p.read(1);
+        let (header, body, next, exit) = (p.b.id(), p.b.id(), p.b.id(), p.b.id());
+        let back = p.b.id();
+        let cond = p.b.constant_false(p.boolean);
+        p.b.branch(header).unwrap();
+        p.b.begin_block(Some(header)).unwrap();
+        p.b.phi(p.uint, None, [(first, entry), (back, next)]).unwrap();
+        p.b.loop_merge(exit, next, LoopControl::NONE, []).unwrap();
+        p.b.branch_conditional(cond, body, exit, []).unwrap();
+        p.b.begin_block(Some(body)).unwrap();
+        p.read(2);
+        p.b.branch(next).unwrap();
+        p.b.begin_block(Some(next)).unwrap();
+        let one = p.b.constant_bit32(p.uint, 1);
+        let ptr = p.address(one);
+        p.b.load(p.uint, Some(back), ptr, None, []).unwrap();
+        p.b.branch(header).unwrap();
+        p.b.begin_block(Some(exit)).unwrap();
+        p.read(2);
+        let selector = p.read(1);
+        let done = p.b.id();
+        p.b.selection_merge(done, SelectionControl::NONE).unwrap();
+        p.b.switch(selector, done, [(LiteralBit32(selector), done)]).unwrap();
+        p.b.begin_block(Some(done)).unwrap();
+        let (_, after) = p.finish();
+        assert_eq!(count(&after, Op::Load), 3);
+        let blocks = &after.functions[0].blocks;
+        assert_eq!(blocks[1].instructions[0].operands[2], IdRef(first));
+        let switch = blocks[4].instructions.last().unwrap();
+        assert_eq!(
+            switch.operands,
+            [IdRef(first), IdRef(done), LiteralBit32(selector), IdRef(done)]
+        );
+    }
+
+    #[test]
+    fn unexpected_write_disables_the_pass_even_with_nonwritable() {
+        let mut p = Program::new();
+        let a = p.read(1);
+        let ptr = p.address(a);
+        // Deliberately violate the read-only contract. Do not trust the
+        // decoration when the generated instructions contradict it.
+        p.b.store(ptr, p.zero, None, []).unwrap();
+        let b = p.read(1);
+        p.b.store(p.out, b, None, []).unwrap();
+        let (before, after) = p.finish();
+        assert_eq!(before.assemble(), after.assemble());
+    }
+
+    #[test]
+    fn dynamic_special_and_decorated_reads_remain_byte_identical() {
+        let mut p = Program::new();
+        let dynamic = p.read(0);
+        for _ in 0..2 {
+            let ptr = p.address(dynamic);
+            p.b.load(p.uint, None, ptr, None, []).unwrap();
+        }
+        let ptr = p.address(p.zero);
+        p.b.load(p.uint, None, ptr, Some(MemoryAccess::VOLATILE), []).unwrap();
+        let named = p.read(0);
+        p.b.name(named, "debug");
+        let decorated = p.read(0);
+        p.b.extension("SPV_EXT_descriptor_indexing");
+        p.b.capability(Capability::ShaderNonUniform);
+        p.b.decorate(decorated, Decoration::NonUniform, []);
+        let (before, after) = p.finish();
+        assert_eq!(before.assemble(), after.assemble());
+    }
+}

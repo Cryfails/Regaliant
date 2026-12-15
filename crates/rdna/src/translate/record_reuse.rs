@@ -133,8 +133,17 @@ fn id_ref(op: &Operand) -> Option<Word> {
 struct Value {
     uses: u32,
     pinned: bool,
+    address_type: bool,
+    from_record: bool,
     remove: bool,
     replacement: Word,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    Field(Word),
+    // Zero pads unused slots. It is never a SPIR-V ID.
+    Integer(Op, Word, [Word; 3]),
 }
 
 struct Pass {
@@ -188,6 +197,16 @@ impl Pass {
             if i.class.opcode == Op::Constant && i.result_type == Some(uint) {
                 if let [LiteralBit32(k)] = i.operands.as_slice() {
                     constants.insert(i.result_id?, *k);
+                }
+            }
+            if let Some(id) = i.result_id {
+                let v = values.get_mut(id as usize)?;
+                match (i.class.opcode, i.operands.as_slice()) {
+                    (Op::TypeBool, []) | (Op::TypeInt, [LiteralBit32(32 | 64), LiteralBit32(0)]) => v.address_type = true,
+                    // mem::u64_of constructs uint2 and bitcasts to ulong.
+                    (Op::TypeVector, [IdRef(t), LiteralBit32(2)]) if *t == uint => v.address_type = true,
+                    (Op::Undef, _) => v.pinned = true,
+                    _ => {}
                 }
             }
         }
@@ -267,6 +286,52 @@ impl Pass {
         self.constants.get(k).copied()
     }
 
+    /// Exact common subexpressions only. These forms have no literal,
+    /// memory or flag operands. Decorations pin a result before it can
+    /// enter this table. Never fold or reorder arithmetic, infer an index
+    /// from a register number, or merge pointer conversions or guest loads.
+    fn integer(&self, i: &Instruction) -> Option<Key> {
+        let op = i.class.opcode;
+        let arity = match op {
+            Op::UConvert | Op::Bitcast | Op::LogicalNot => 1,
+            Op::CompositeConstruct
+            | Op::IAdd
+            | Op::ISub
+            | Op::IMul
+            | Op::ShiftRightLogical
+            | Op::ShiftLeftLogical
+            | Op::BitwiseAnd
+            | Op::BitwiseOr
+            | Op::BitwiseXor
+            | Op::IEqual
+            | Op::INotEqual
+            | Op::ULessThan
+            | Op::ULessThanEqual
+            | Op::UGreaterThan
+            | Op::UGreaterThanEqual
+            | Op::LogicalAnd
+            | Op::LogicalOr => 2,
+            Op::Select => 3,
+            _ => return None,
+        };
+        let ty = i.result_type?;
+        if !self.values.get(ty as usize)?.address_type || i.operands.len() != arity {
+            return None;
+        }
+        let mut inputs = [0; 3];
+        let mut rooted = false;
+        for (dst, operand) in inputs.iter_mut().zip(&i.operands) {
+            let IdRef(id) = operand else { return None };
+            let v = &self.values[*id as usize];
+            if v.pinned {
+                return None;
+            }
+            rooted |= v.from_record;
+            *dst = if v.replacement != 0 { v.replacement } else { *id };
+        }
+        rooted.then_some(Key::Integer(op, ty, inputs))
+    }
+
     fn plan(&mut self, blocks: &[Block], children: &[Vec<usize>]) -> bool {
         let mut available = HashMap::default();
         let mut added = Vec::new();
@@ -287,10 +352,20 @@ impl Pass {
                 if self.values[id as usize].pinned {
                     continue;
                 }
-                let Some(key) = self.field(&insts[..at], i) else { continue };
+                let key = if i.class.opcode == Op::Load {
+                    self.field(&insts[..at], i).map(Key::Field)
+                } else {
+                    self.integer(i)
+                };
+                let Some(key) = key else { continue };
+                self.values[id as usize].from_record = true;
                 if let Some(&first) = available.get(&key) {
                     self.values[id as usize].replacement = first;
                     self.values[id as usize].remove = true;
+                    changed = true;
+                    if !matches!(key, Key::Field(_)) {
+                        continue;
+                    }
                     // The pointer has one use by construction. Remove its
                     // private index add only if it too dies with this load.
                     let ptr = insts[at - 1].result_id.unwrap();
@@ -300,7 +375,6 @@ impl Pass {
                         let v = &mut self.values[index as usize];
                         v.remove = v.uses == 1;
                     }
-                    changed = true;
                 } else {
                     available.insert(key, id);
                     added.push(key);
@@ -422,6 +496,20 @@ mod tests {
             self.b.load(self.uint, None, p, None, []).unwrap()
         }
 
+        fn checked_offset(&mut self, width: Word, fallback: Word) -> Word {
+            let (u, b) = (self.uint, self.boolean);
+            let (idx, stride, limit, bias, range) = (self.read(0), self.read(1), self.read(2), self.read(3), self.read(4));
+            let valid = self.b.u_less_than(b, None, idx, limit).unwrap();
+            let product = self.b.i_mul(u, None, idx, stride).unwrap();
+            let offset = self.b.i_add(u, None, product, bias).unwrap();
+            let fits = self.b.u_greater_than_equal(b, None, range, width).unwrap();
+            let end = self.b.i_sub(u, None, range, width).unwrap();
+            let le = self.b.u_less_than_equal(b, None, offset, end).unwrap();
+            let inside = self.b.logical_and(b, None, fits, le).unwrap();
+            let ok = self.b.logical_and(b, None, valid, inside).unwrap();
+            self.b.select(u, None, ok, offset, fallback).unwrap()
+        }
+
         fn finish(mut self) -> (Module, Module) {
             self.b.ret().unwrap();
             self.b.end_function().unwrap();
@@ -450,6 +538,12 @@ mod tests {
                 Op::AccessChain => arg(2),
                 Op::Load => words[arg(0) as usize],
                 Op::IAdd => arg(0).wrapping_add(arg(1)),
+                Op::IMul => arg(0).wrapping_mul(arg(1)),
+                Op::ISub => arg(0).wrapping_sub(arg(1)),
+                Op::ULessThan => u32::from(arg(0) < arg(1)),
+                Op::ULessThanEqual => u32::from(arg(0) <= arg(1)),
+                Op::UGreaterThanEqual => u32::from(arg(0) >= arg(1)),
+                Op::LogicalAnd => arg(0) & arg(1),
                 Op::Select => {
                     if arg(0) != 0 {
                         arg(1)
@@ -466,6 +560,76 @@ mod tests {
             v[i.result_id.unwrap() as usize] = value;
         }
         out
+    }
+
+    #[test]
+    fn checked_offsets_share_only_identical_widths_and_inputs() {
+        let mut p = Program::new();
+        let wide = p.b.constant_bit32(p.uint, 4);
+        let byte = p.b.constant_bit32(p.uint, 1);
+        let miss = p.b.constant_bit32(p.uint, u32::MAX);
+        for width in [wide, wide, byte] {
+            let off = p.checked_offset(width, miss);
+            p.b.store(p.out, off, None, []).unwrap();
+        }
+        let (before, after) = p.finish();
+        assert_eq!(count(&after, Op::Load), 5);
+        assert_eq!(count(&after, Op::IMul), 1);
+        assert_eq!(count(&after, Op::ULessThan), 1);
+        assert_eq!(count(&after, Op::ISub), 2);
+        assert_eq!(count(&after, Op::UGreaterThanEqual), 2);
+        assert_eq!(count(&after, Op::Select), 2);
+        let no = u32::MAX;
+        for (data, expected) in [
+            ([0, 4, 1, 0, 0], [no, no, no]),
+            ([0, 4, 1, 0, 3], [no, no, 0]),
+            ([1, 4, 2, 1, 9], [5, 5, 5]),
+            ([1, 4, 2, 1, 8], [no, no, 5]),
+            ([1 << 31, 2, 2, 0, 4], [no, no, no]),
+            ([1 << 31, 2, u32::MAX, 0, 4], [0, 0, 0]),
+            ([1, u32::MAX, 2, 2, 5], [1, 1, 1]),
+        ] {
+            assert_eq!(outputs(&before, &data), expected);
+            assert_eq!(outputs(&after, &data), expected);
+        }
+    }
+
+    #[test]
+    fn cross_block_math_reuses_the_dominating_value() {
+        let mut p = Program::new();
+        let width = p.b.constant_bit32(p.uint, 4);
+        let first = p.checked_offset(width, p.zero);
+        let next = p.b.id();
+        p.b.branch(next).unwrap();
+        p.b.begin_block(Some(next)).unwrap();
+        let again = p.checked_offset(width, p.zero);
+        p.b.store(p.out, again, None, []).unwrap();
+        let out = p.out;
+        let (_, after) = p.finish();
+        let body = &after.functions[0].blocks[1].instructions;
+        assert_eq!(body.len(), 2);
+        assert_eq!(body[0].operands, [IdRef(out), IdRef(first)]);
+    }
+
+    #[test]
+    fn changed_inputs_and_unrelated_math_stay_byte_identical() {
+        let mut p = Program::new();
+        let x = p.read(0);
+        let y = p.read(1);
+        let a = p.b.i_sub(p.uint, None, x, y).unwrap();
+        let b = p.b.i_sub(p.uint, None, y, x).unwrap();
+        let c = p.b.i_add(p.uint, None, x, y).unwrap();
+        for id in [a, b, c] {
+            p.b.store(p.out, id, None, []).unwrap();
+        }
+        for _ in 0..2 {
+            let register = p.b.load(p.uint, None, p.out, None, []).unwrap();
+            let biased = p.b.i_add(p.uint, None, x, register).unwrap();
+            p.b.store(p.out, biased, None, []).unwrap();
+            p.b.i_add(p.uint, None, p.zero, p.zero).unwrap();
+        }
+        let (before, after) = p.finish();
+        assert_eq!(before.assemble(), after.assemble());
     }
 
     #[test]

@@ -1300,8 +1300,8 @@ impl Mem {
         Ok(overlay)
     }
 
-    #[cfg(test)]
-    fn apply(&mut self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+    // Lead (build 5): also the native-order check's overlay (direct/native_order.rs), so not test-only.
+    pub fn apply(&mut self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         for (addr, word) in self.plan_overlay(r, None, &mut [None; MAX_QUEUES])? {
             let start = addr.max(r.base);
             let end = addr.saturating_add(4).min(r.base.saturating_add(r.len));

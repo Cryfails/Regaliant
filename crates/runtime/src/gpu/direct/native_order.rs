@@ -147,7 +147,7 @@ impl OrderView for LiveOrder<'_> {
         let mut laid = [0u8; WIDEST];
         let laid = &mut laid[..first.len()];
         laid.copy_from_slice(first);
-        let mem = self.arena.mem.lock();
+        let mut mem = self.arena.mem.lock();
         mem.apply(r, laid).is_err() || laid != first
     }
 

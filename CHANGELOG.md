@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.2
+## Unreleased
 
 - On AMD RX 6000 cards the game no longer shows a white screen and closes. AMD's newer drivers
   crashed on how the game's lighting shaders were built, and they are now built in a way the

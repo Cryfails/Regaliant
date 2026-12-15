@@ -2772,7 +2772,7 @@ impl Reg {
                 // (The sampled float part's of a depth format: a program may compare-sample an
                 // index before the title's depth view is there, which R32_SFLOAT does not allow,
                 // -094647. Sampled without comparison it reads its zeros all the same.)
-                let v = if !storage && class == NumClass::Float { self.dummy_depth(ex)? } else { self.dummy(ex, vk::ImageViewType::TYPE_2D, storage, class)? };
+                let v = if !storage && class == NumClass::Float { self.dummy_depth(ex, vk::ImageViewType::TYPE_2D)? } else { self.dummy(ex, vk::ImageViewType::TYPE_2D, storage, class)? };
                 ex.heap_fill(if storage { HEAP_STORAGE } else { HEAP_SAMPLED }, start, len, v);
                 n += len as u64;
             }
@@ -2781,9 +2781,10 @@ impl Reg {
         Ok(())
     }
 
-    /// A sampled 2D view of a 1x1 D32_SFLOAT image of depth 0 (`fill_heap`), made once.
-    fn dummy_depth(&mut self, ex: &mut Exec) -> Result<vk::ImageView, String> {
-        let key = (vk::ImageViewType::TYPE_2D.as_raw(), false, 3u8);
+    /// A sampled view (`vt`: 2D or 2D array) of a 1x1 D32_SFLOAT image of depth 0 (`fill_heap`,
+    /// a depth handle's `dummy_view`), made once a type.
+    fn dummy_depth(&mut self, ex: &mut Exec, vt: vk::ImageViewType) -> Result<vk::ImageView, String> {
+        let key = (vt.as_raw(), false, 3u8);
         if let Some((_, v)) = self.dummies.get(&key) {
             return Ok(*v);
         }
@@ -2793,7 +2794,7 @@ impl Reg {
         ex.images.own_next = false;
         let n = n?;
         ex.clear_image(&n, Some((0.0, 0)), None, 0, 1)?;
-        let v = ex.image_view(&n, vk::ImageViewType::TYPE_2D, format, vk::ComponentMapping::default(), 0, 1, 0, 1, false)?;
+        let v = ex.image_view(&n, vt, format, vk::ComponentMapping::default(), 0, 1, 0, 1, false)?;
         self.stats.dummies += 1;
         self.dummies.insert(key, (n, v));
         Ok(v)
@@ -2809,7 +2810,9 @@ impl Reg {
             ImageDim::Cube | ImageDim::CubeArray | ImageDim::D2Array | ImageDim::D1Array => vk::ImageViewType::TYPE_2D_ARRAY,
             _ => vk::ImageViewType::TYPE_2D,
         };
-        let v = self.dummy(ex, vt, storage, view.class)?;
+        // (A depth handle's of a depth format, which a compare-sample takes: R32_SFLOAT is not
+        // one, -125810.)
+        let v = if view.depth && !storage && matches!(vt, vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_2D_ARRAY) { self.dummy_depth(ex, vt)? } else { self.dummy(ex, vt, storage, view.class)? };
         let binding = if storage { HEAP_STORAGE } else { HEAP_SAMPLED };
         for k in 0..if view.mips { MIP_VIEWS } else { 1 } {
             ex.heap_put_ordered(binding, i + k, v, vk::Sampler::null());

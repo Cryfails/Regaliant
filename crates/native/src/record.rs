@@ -1100,6 +1100,9 @@ impl<'a> Writer<'a> {
                     // constant offsets).
                     let pointer = r.dwords.len() == 2;
                     let mut v_entries = 0u32;
+                    // (A table's empty slots stay index 0: filling them with a none index did not
+                    // end the wind update's index-0 read (-131752), and each of its up to 256 slots
+                    // would be made ready at every dispatch.)
                     let base = if pointer {
                         let Some(p) = self.desc::<2>(h.resource, c) else { continue };
                         (p[0] as u64 | ((p[1] as u64) << 32)) & ADDR_MASK
@@ -1133,13 +1136,6 @@ impl<'a> Writer<'a> {
                     // (The entries' LOD-statistics information: main's 64 a table, the translated
                     // sampling of an entry past them counting nothing.)
                     let lod_at = (self.spec.lod_stats && self.plan.resources[h.resource].kind == ResKind::ImageTable).then(|| (tl::lod_info_offset(self.plan) + tl::IMAGE_TABLE_LEN * tl::table_slot(self.plan, h.resource)) as usize);
-                    // (Every slot first the none index of the table's view: an empty entry, one of
-                    // no image type, and the slots past the last entry read zeros of its kind.)
-                    let none = reg.none(View { dim, class, depth: false, storage: false, mips: false });
-                    if none != 0 {
-                        let slots = if long_tables() { TABLE_LEN } else { MAIN_TABLE_LEN } as usize;
-                        out[at..at + slots.min(h.dwords as usize)].fill(none);
-                    }
                     for k in 0..entries {
                         let mut t = [0u32; 8];
                         if !c.mem.read_site(base + 32 * k as u64, &mut t, 6) {

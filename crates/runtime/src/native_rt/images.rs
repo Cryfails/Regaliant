@@ -2015,6 +2015,7 @@ impl Reg {
     pub fn writable(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<ImageKey, String> {
         // (Native textures: the image the GPU's from now on, never filled from guest memory again.)
         if super::tex::on() {
+            self.invalidate_texture_preparation(key);
             if watch_init(key.base) && !self.gpu_made.contains(&gpu_mem(key)) {
                 crate::info!("native exec: watch init: {:#x} {:?} {}x{}x{} written by the GPU from title flip {} on ({})", key.base, key.format, key.width, key.height, key.layers, self.title_flip, if self.ntex.contains_key(key) { "filled from guest memory before" } else { "not filled from guest memory" });
             }
@@ -2194,7 +2195,10 @@ impl Reg {
             let region = super::watch::watch(key.base, plan.size).ok_or("its memory not watchable")?;
             let img = &self.images.get(key).ok_or("no image")?.n;
             let t_fill = std::time::Instant::now();
-            let r = super::tex::first_fill(ex, img, key.base, &plan, region);
+            let prepared = (super::tex::preparation_saw_hints()
+                && (self.streamed_over.contains(&key.base) || !self.gpu_made.iter().any(|m| m.0 == key.base)))
+                .then_some(&raw);
+            let r = super::tex::first_fill(ex, img, key, &plan, region, prepared);
             crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Upload, t_fill, || format!("texture {:#x} {}x{}x{} {:?} filled at its first use at flip {}", key.base, key.width, key.height, key.layers, key.format, self.title_flip));
             match r {
                 Ok(zeroed) => Ok((raw, plan, region, zeroed)),
@@ -2273,7 +2277,11 @@ impl Reg {
                 return false;
             };
             let t_fill = std::time::Instant::now();
-            let r = super::tex::first_fill(ex, &img.n, key.base, &plan, region);
+            let prepared = (super::tex::preparation_saw_hints()
+                && !self.gpu_written(key)
+                && !self.gpu_made.iter().any(|m| m.0 == key.base)
+                && !self.storage_writes(key)).then_some(&raw);
+            let r = super::tex::first_fill(ex, &img.n, key, &plan, region, prepared);
             crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Upload, t_fill, || format!("depth image {:#x} {}x{}x{} {:?} filled from guest memory at flip {}", key.base, key.width, key.height, key.layers, key.format, self.title_flip));
             match r {
                 Ok(z) => z,
@@ -2388,6 +2396,9 @@ impl Reg {
     /// turns of `DS_NATIVE_ALONE_RETEX_EVERY` (4), and at every flip the new ones (`retex_fresh`)
     /// and those the title's streaming completed a chunk of (`note_streamed`).
     fn tex_tick(&mut self, ex: &mut Exec) {
+        // First-fill speculation ages out independently. Refresh results continue to use
+        // the live image generation and its existing dirty union.
+        super::tex::expire_prepared();
         for r in super::tex::take_ready() {
             let (Some(n), Some(img)) = (self.ntex.get(&r.key).or_else(|| self.cpu_fed.get(&r.key)), self.images.get(&r.key)) else { continue };
             if n.generation != r.generation {
@@ -3275,6 +3286,7 @@ impl Reg {
     /// The GPU wrote image `k` (a draw to it, a store, a depth feed): its write's flip, and kept
     /// as `carried` when a sampled view read it after its previous write's flip.
     fn note_written(&mut self, k: ImageKey) {
+        self.invalidate_texture_preparation(&k);
         if !self.streamed_over.is_empty() {
             self.streamed_over.remove(&k.base);
         }
@@ -3294,6 +3306,15 @@ impl Reg {
         }
         if !self.zeroed_unread.is_empty() {
             self.zeroed_unread.remove(&k);
+        }
+    }
+
+    fn invalidate_texture_preparation(&mut self, key: &ImageKey) {
+        if super::tex::preparation_active() && crate::gpu::cp::valid(key.base, 1) {
+            // If the writer's extent is unknown, conservatively invalidate candidates
+            // the writer could overlap. Demand fills keep their established path.
+            let size = self.own_span(key).unwrap_or(crate::mem::GUEST_END - key.base);
+            super::watch::invalidate_prepared(key.base, size);
         }
     }
 
@@ -3677,6 +3698,9 @@ impl Reg {
     /// replaced.
     fn t_insert(&mut self, i: u32, raw: [u32; 8], v: View) -> Option<([u32; 8], View)> {
         let prev = if v.storage { self.storage.insert(i, (raw, v)) } else { self.sampled.insert(i, (raw, v)) };
+        if !v.storage && prev.is_none_or(|(r, _)| r != raw) {
+            super::tex::prepare_view(raw);
+        }
         let base = Tsharp::decode(&raw).base;
         let e = (i, v.storage);
         if let Some((p, _)) = prev {

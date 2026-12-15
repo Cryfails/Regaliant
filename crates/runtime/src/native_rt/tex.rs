@@ -34,6 +34,34 @@ use ash::vk;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+mod ready;
+
+/// A successful read has finished writing its destination and dropped its host-write guard.
+pub fn read_completed(base: u64, bytes: u64) {
+    ready::completed(base, bytes, false);
+}
+
+/// A newly registered sampled descriptor, with the title's exact words.
+pub(super) fn prepare_view(raw: [u32; 8]) {
+    ready::view(raw);
+}
+
+pub(super) fn ready_tracking() -> bool {
+    ready::tracking()
+}
+
+pub(super) fn preparation_active() -> bool {
+    ready::active()
+}
+
+pub(super) fn preparation_saw_hints() -> bool {
+    ready::saw_hints()
+}
+
+pub(super) fn expire_prepared() {
+    ready::expire();
+}
+
 /// `DS_NATIVE_MAIN_TEX=1`: alone mode's textures from main's texture cache, as before 2026-12-04 night.
 pub fn main_tex() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -46,6 +74,7 @@ pub fn on() -> bool {
     *ON.get_or_init(|| {
         let on = super::exec::alone() && super::exec::continuous() && !main_tex();
         if on {
+            ready::start();
             crate::info!("native exec: native textures: the executor fills its textures from guest memory and follows the title's writes to them itself (DS_NATIVE_MAIN_TEX=1: from main's cache)");
         }
         on
@@ -103,6 +132,7 @@ fn pre_take_on() -> bool {
 /// 600,000 pages a walk there, 141-161 ms, ~0.25 us a page (runs -191259, -191526). A write after
 /// this take is marked as before, for the first fill's take or a check.
 pub fn pre_take(base: u64, size: u64) {
+    ready::completed(base, size, true);
     if size == 0 || !pre_take_on() || !super::own() || !super::exec::alone() {
         return;
     }
@@ -173,7 +203,7 @@ pub fn line() -> String {
     let s: Vec<u64> = STATS.iter().map(|a| a.load(Ordering::Relaxed)).collect();
     let (hw, hw_ns) = ::native::exec::host_writes::waited();
     format!(
-        "native textures: {} first fills ({} MiB, {:.0} ms on the executor's thread, its takes of the write watch {:.0} ms, {} of them finding {} pages written; the streamed chunks' marks taken ahead {} times, {} pages found written, {:.0} ms on their thread; {} pieces detiled by the fill thread, {:.0} ms, the submissions waiting for it {} times, {:.0} ms; {} parts not mapped zeroed ({} MiB, {} of them by the GPU, the rest sparse textures' left unbound), {} more found unmapped by the fill thread, {} MiB of them copied in once mapped), {} images made zeroed for the GPU's writes, {} textures not filled (no layout or T#); {} checks ({} where the write watch could not tell), {} parts read, {} changed ({} MiB detiled again; the checking thread {:.0} ms, {} batches put off while it was busy), {} copied in ({:.0} ms on the executor's thread)",
+        "native textures: {} first fills ({} MiB, {:.0} ms on the executor's thread, its takes of the write watch {:.0} ms, {} of them finding {} pages written; the streamed chunks' marks taken ahead {} times, {} pages found written, {:.0} ms on their thread; {} pieces detiled by the fill thread, {:.0} ms, the submissions waiting for it {} times, {:.0} ms; {} parts not mapped zeroed ({} MiB, {} of them by the GPU, the rest sparse textures' left unbound), {} more found unmapped by the fill thread, {} MiB of them copied in once mapped), {} images made zeroed for the GPU's writes, {} textures not filled (no layout or T#); {} checks ({} where the write watch could not tell), {} parts read, {} changed ({} MiB detiled again; the checking thread {:.0} ms, {} batches put off while it was busy), {} copied in ({:.0} ms on the executor's thread){}",
         s[FILLS],
         s[FILL_BYTES] >> 20,
         s[FILL_US] as f64 / 1e3,
@@ -202,7 +232,8 @@ pub fn line() -> String {
         s[WORK_US] as f64 / 1e3,
         s[BUSY],
         s[APPLIED],
-        s[APPLY_US] as f64 / 1e3
+        s[APPLY_US] as f64 / 1e3,
+        ready::line()
     )
 }
 
@@ -341,6 +372,102 @@ impl Plan {
                 l.detile_into(src, mip, layer, dst)
             }
         }
+    }
+
+    /// Detile one private snapshot. Work in bands/slices so speculative jobs do not
+    /// occupy the shared fill pool and can stop between bounded calls to the tiler.
+    fn detile_snapshot(&self, src: &[u8], i: usize, dst: &mut [u8], more: impl Fn() -> bool) -> bool {
+        const QUANTUM: usize = 1 << 20;
+        if !more() {
+            return false;
+        }
+        if self.range(i).0 == 0 && dst.len() < QUANTUM {
+            detile_parts(self, src, &[(i, 0)], dst);
+            return more();
+        }
+        match &self.lay {
+            Lay::D3(l) => {
+                let slice = l.width as usize * l.height as usize * self.elem as usize;
+                if slice > 4 * QUANTUM {
+                    return false;
+                }
+                for (z, out) in dst.chunks_mut(slice).enumerate() {
+                    if !more() {
+                        return false;
+                    }
+                    l.detile_slices(src, z as u32, z as u32 + 1, out);
+                }
+            }
+            Lay::D2(l) => {
+                let (mip, layer) = self.at(i);
+                let m = &l.mips[mip];
+                let mut band = l.clone();
+                // Keep the original layer's XOR and the tail coordinates. Only the
+                // origin in the source slice changes.
+                band.slice_size = 0;
+                band.mips[mip].offset = 0;
+                if dst.len() < QUANTUM {
+                    band.detile_into(src, mip, layer, dst);
+                    return more();
+                }
+                let row = m.width as usize * self.elem as usize;
+                let blocks = (QUANTUM - 1) / (row * l.block_h as usize);
+                if blocks == 0 || m.tail.is_some() {
+                    return false;
+                }
+                let rows = blocks * l.block_h as usize;
+                for (b, out) in dst.chunks_mut(rows * row).enumerate() {
+                    if !more() {
+                        return false;
+                    }
+                    band.mips[mip].height = (out.len() / row) as u32;
+                    band.mips[mip].offset = b as u64 * rows as u64 * m.pitch as u64 * self.elem;
+                    band.detile_into(src, mip, layer, out);
+                }
+            }
+        }
+        more()
+    }
+}
+
+#[cfg(test)]
+mod preparation_tests {
+    use super::*;
+
+    fn compare(plan: &Plan) {
+        let input: Vec<u8> = (0..plan.size).map(|i| ((i >> 4) ^ i.wrapping_mul(16777619) ^ (i >> 17)) as u8).collect();
+        for i in 0..plan.parts() {
+            let (start, len) = plan.range(i);
+            let mut demand = vec![0; plan.packed(i) as usize];
+            detile_parts(plan, &input, &[(i, 0)], &mut demand);
+            let mut speculative = vec![0; demand.len()];
+            assert!(plan.detile_snapshot(&input[start as usize..(start + len) as usize], i, &mut speculative, || true));
+            assert_eq!(speculative, demand, "mip and layer {:?}", plan.level_layer(i));
+        }
+    }
+
+    #[test]
+    fn preparation_matches_demand_for_array_bands_xor_tails_and_a_dropped_top_mip() {
+        for (width, height, levels, elem, block) in [(1024, 771, 8, 2, false), (513, 391, 8, 4, true)] {
+            let l = tiling::layout(21, elem, width, height, levels, block).unwrap();
+            let size = l.size(2);
+            let p = Plan { lay: Lay::D2(l), elem: 1 << elem, block, layers: 2, levels, first: 0, size };
+            compare(&p);
+            let low = p.from_level(1);
+            compare(&low);
+            assert_eq!(low.level_layer(0), (1, 0));
+        }
+    }
+
+    #[test]
+    fn preparation_matches_demand_for_a_thick_volume_and_honors_cancellation() {
+        let l = tiling::layout_3d(25, 2, 129, 79, 29).unwrap();
+        let size = l.size();
+        let p = Plan { lay: Lay::D3(l), elem: 4, block: false, layers: 1, levels: 1, first: 0, size };
+        compare(&p);
+        let mut out = vec![0x20; p.packed(0) as usize];
+        assert!(!p.detile_snapshot(&[], 0, &mut out, || false));
+        assert!(out.iter().all(|&b| b == 0x20));
     }
 }
 
@@ -534,6 +661,7 @@ struct FillJob {
     table: Table,
     dst: usize,
     len: usize,
+    _demand: Option<Arc<ready::Demand>>,
     _write: ::native::exec::host_writes::HostWrite,
 }
 
@@ -590,7 +718,9 @@ fn filler(rx: std::sync::mpsc::Receiver<FillJob>) {
 /// copy into `img` recorded after the work recorded so far, its bytes in the staging ring: the
 /// mapped parts detiled straight into them and the others zeroed, by the fill thread (its
 /// submission waits for that, `fill_async`) or here. The parts zeroed.
-pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, region: u32) -> Result<Vec<u32>, String> {
+pub fn first_fill(ex: &mut Exec, img: &NImage, key: &ImageKey, plan: &Arc<Plan>, region: u32, prepared_raw: Option<&[u32; 8]>) -> Result<Vec<u32>, String> {
+    let base = key.base;
+    let demand = ready::Demand::start();
     let t0 = std::time::Instant::now();
     let mut pages = Vec::new();
     let _ = super::watch::take(base, plan.size, &mut pages, Some(region), 4);
@@ -604,6 +734,7 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, regi
     let (mut i, mut bytes, mut zeroed) = (0usize, 0u64, Vec::new());
     // (`DS_NATIVE_WATCH_INIT`: a watched base's bytes as filled, for their summary: here.)
     let mut seen: Option<Vec<u8>> = super::images::watch_init(base).then(Vec::new);
+    let prepared = prepared_raw.filter(|_| seen.is_none()).map_or_else(Vec::new, |raw| ready::take(key, raw));
     // (The parts the mapping names unmapped, mips the title has not streamed in, zeroed by the
     // GPU, not staged: two thirds of the first fills' bytes were such zeros, written by the fill
     // thread and copied over the bus, runs -222723 to -223527. One mapped since is copied in at
@@ -653,13 +784,17 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, regi
         let (offs, len) = lay_out(plan, idx.iter().copied());
         // (The ring's bytes before the lock: taking them may wait for the GPU.)
         let (at, ptr) = ex.staging_block(len as u64)?;
-        let table = map_table(base, plan, &idx);
+        let mut table = map_table(base, plan, &idx);
         if let Some(tx) = tx {
-            // (The write begun before the copy is recorded: no submission of it before its bytes.)
-            let write = ::native::exec::host_writes::begin();
-            let mapped = {
+            let (mapped, pending) = {
                 let _readers = crate::mem::GUEST_READERS.read();
-                mapped_now(&table, base, plan, &idx)
+                let mapped = mapped_now(&table, base, plan, &idx);
+                let pending = (!prepared.is_empty()).then(|| {
+                    // SAFETY: staging_block reserves these bytes until the recorded copy.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+                    ready::copy(&prepared, key, plan, &offs, &mapped, dst)
+                });
+                (mapped, pending)
             };
             for (&(p, _), m) in offs.iter().zip(&mapped) {
                 if !*m {
@@ -667,11 +802,28 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, regi
                     add(FILL_ZEROED_BYTES, plan.packed(p) as u64);
                 }
             }
-            let parts: Vec<(usize, usize, bool)> = offs.iter().zip(&mapped).map(|(&(p, off), &m)| (p, off, m)).collect();
+            let mut pending = pending.as_deref().map(|parts| parts.iter().peekable());
+            let mut parts = Vec::new();
+            let mut table_parts = Vec::new();
+            for (k, (&(p, off), &m)) in offs.iter().zip(&mapped).enumerate() {
+                if !m || pending.as_mut().is_none_or(|todo| todo.next_if_eq(&&(p, off)).is_some()) {
+                    parts.push((p, off, m));
+                    if !table.whole && !prepared.is_empty() {
+                        table_parts.push(table.parts[k]);
+                    }
+                }
+            }
+            if !prepared.is_empty() {
+                table.parts = table_parts;
+            }
+            // Only bytes still going to the demand filler need a host-write ticket.
+            let write = (!parts.is_empty()).then(::native::exec::host_writes::begin);
             let regions: Vec<vk::BufferImageCopy> = offs.iter().map(|&(p, off)| plan.region(p, at + off as u64)).collect();
             ex.upload_regions(img, &regions)?;
-            let job = FillJob { base, plan: plan.clone(), parts, table, dst: ptr as usize, len, _write: write };
-            tx.send(job).map_err(|_| "the fill thread is gone".to_string())?;
+            if let Some(write) = write {
+                let job = FillJob { base, plan: plan.clone(), parts, table, dst: ptr as usize, len, _demand: demand.clone(), _write: write };
+                tx.send(job).map_err(|_| "the fill thread is gone".to_string())?;
+            }
             bytes += len as u64;
             i = j;
             continue;
@@ -682,7 +834,11 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, regi
         {
             let _readers = crate::mem::GUEST_READERS.read();
             let mapped = mapped_now(&table, base, plan, &idx);
-            let todo: Vec<(usize, usize)> = offs.iter().zip(&mapped).filter(|(_, m)| **m).map(|(o, _)| *o).collect();
+            let todo: Vec<(usize, usize)> = if prepared.is_empty() {
+                offs.iter().zip(&mapped).filter(|(_, m)| **m).map(|(o, _)| *o).collect()
+            } else {
+                ready::copy(&prepared, key, plan, &offs, &mapped, dst)
+            };
             let end = todo.iter().map(|&(p, _)| plan.range(p)).map(|(o, l)| o + l).max().unwrap_or(0);
             // SAFETY: guest memory is host memory at the same addresses; only the mapped parts'
             // ranges are read, under the guest-reader lock.

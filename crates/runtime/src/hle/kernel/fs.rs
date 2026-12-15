@@ -577,14 +577,14 @@ fn console_write(fd: i32, data: &[u8]) {
 
 pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
     let f = get_fd(fd).ok_or(EBADF)?;
-    match &f.kind {
+    let base = buf.as_ptr() as u64;
+    let done = match &f.kind {
         Kind::File { file, .. } => {
             let t0 = std::time::Instant::now();
             // The kernel writes the buffer: write-tracked pages cannot fault.
             let _w = crate::memhooks::host_write(buf.as_ptr() as u64, buf.len() as u64);
             crate::gpu::exec::trace_writes(|| format!("file read (fd {fd}) [{off:#x}]"), buf.as_ptr() as u64, buf.len() as u64);
             let mut done = 0;
-            let base = buf.as_ptr() as u64;
             while done < buf.len() {
                 let what = || format!("read of '{}' [{:#x}] into {:#x}", f.path, off + done as u64, base + done as u64);
                 match crate::mem::kernel_io(&what, base + done as u64, (buf.len() - done) as u64, true, || file.seek_read(&mut buf[done..], off + done as u64)) {
@@ -622,7 +622,9 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
         }
         Kind::Dir { .. } => Err(EISDIR),
         Kind::Console(_) => Ok(0),
-    }
+    }?;
+    crate::native_rt::tex::read_completed(base, done as u64);
+    Ok(done)
 }
 
 pub fn vfs_read(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {

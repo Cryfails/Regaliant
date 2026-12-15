@@ -422,6 +422,8 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
             Ok(())
         })
         .map_err(|_| EIO)?;
+        drop(_w);
+        crate::native_rt::tex::read_completed(dest, size);
         STATS[1].fetch_add(1, Ordering::Relaxed);
         STATS[2].fetch_add(size, Ordering::Relaxed);
         return Ok(());
@@ -435,6 +437,7 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
             Ok(n) if n as u64 == size => {}
             _ => return Err(EIO),
         }
+        crate::native_rt::tex::read_completed(dest, size);
         STATS[1].fetch_add(1, Ordering::Relaxed);
         STATS[2].fetch_add(size, Ordering::Relaxed);
         return Ok(());
@@ -459,6 +462,8 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
             }
         }
     }
+    drop(_w);
+    crate::native_rt::tex::read_completed(dest, done as u64);
     STATS[1].fetch_add(1, Ordering::Relaxed);
     STATS[2].fetch_add(size, Ordering::Relaxed);
     Ok(())

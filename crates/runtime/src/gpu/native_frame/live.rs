@@ -42,7 +42,7 @@ use super::submit::pending::{GPU_READ_OF_PENDING_CP_EFFECT, ReadRefusal};
 use ash::vk::{self, Handle};
 use parking_lot::Mutex;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -139,6 +139,106 @@ struct CpWord {
     /// The batch whose completion publishes the word to memory.
     batch: u64,
     seq: u64,
+}
+
+// Use the same length classes as the image backing index. The interval
+// tuple is all a rejected candidate touches. Payloads are keyed by stable ID.
+#[derive(Debug, Default)]
+struct PendingRanges {
+    entries: BTreeMap<u64, GpuWrite>,
+    starts: BTreeMap<u32, BTreeSet<(u64, u64, u64)>>,
+}
+
+impl PendingRanges {
+    fn insert(&mut self, write: GpuWrite) {
+        self.starts.entry((write.end - write.start).ilog2()).or_default()
+            .insert((write.start, write.end, write.seq));
+        self.entries.insert(write.seq, write);
+    }
+
+    fn remove(&mut self, id: u64) -> bool {
+        let Some(write) = self.entries.remove(&id) else { return false };
+        let size = (write.end - write.start).ilog2();
+        let starts = self.starts.get_mut(&size).expect("pending range class");
+        starts.remove(&(write.start, write.end, id));
+        if starts.is_empty() {
+            self.starts.remove(&size);
+        }
+        true
+    }
+
+    // Order is the original insertion order, even when a repeat changes seq.
+    fn hits(&self, start: u64, end: u64) -> (Vec<&GpuWrite>, u64) {
+        let mut ids = Vec::new();
+        let mut candidates = 0;
+        if start < end {
+            for (&size, starts) in &self.starts {
+                let width = ((2u128 << size) - 1) as u64;
+                let first = start.saturating_sub(width - 1);
+                for &(_, limit, id) in starts.range((first, 0, 0)..(end, 0, 0)) {
+                    candidates += 1;
+                    if start < limit {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        ids.sort_unstable();
+        (ids.into_iter().map(|id| &self.entries[&id]).collect(), candidates)
+    }
+
+    // Kept for the existing visibility adapter until its owner switches it to
+    // LiveArena::has_pending_other_than.
+    fn iter(&self) -> impl Iterator<Item = &GpuWrite> {
+        self.entries.values()
+    }
+}
+
+#[derive(Debug, Default)]
+struct PendingWide {
+    entries: BTreeMap<u64, GpuWrite>,
+    batches: BTreeMap<(usize, u64), u64>,
+}
+
+impl PendingWide {
+    fn iter(&self) -> impl Iterator<Item = &GpuWrite> {
+        self.entries.values()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RetirePending {
+    Range(u64),
+    Wide(u64),
+    Cp { addr: u64, seq: u64 },
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct ArenaCosts {
+    reads: u64,
+    range_candidates: u64,
+    pending_visits: u64,
+    retired: u64,
+    watermark_retries: u64,
+    wait_sample_ns: u64,
+    hold_sample_ns: u64,
+    pending_peak: usize,
+}
+
+type PendingBatches = BTreeMap<u64, BTreeSet<RetirePending>>;
+type Watermarks = [Option<(u64, Option<u64>)>; MAX_QUEUES];
+
+const ARENA_SAMPLE_PERIOD: u64 = 64;
+thread_local! {
+    static ARENA_READ_COUNT: Cell<u64> = const { Cell::new(0) };
 }
 
 // A home stamp identifies a ledger entry. A separate handle identifies the declaration
@@ -774,11 +874,14 @@ pub struct Mem {
     clips: Clips,
     // Disjoint [start, end) -> (version, CP write cursor). Keep invalidation after batch completion.
     filled: BTreeMap<u64, (u64, u64, u64)>,
-    gpu: Vec<GpuWrite>,
+    gpu: PendingRanges,
     /// The writes that name no range (`note_gpu_arena`): each covers the whole arena, one entry for each (queue, batch). Kept apart so a
     /// repeat in a batch is found without a scan of `gpu`; every query below sees both tables.
-    wide: Vec<GpuWrite>,
+    wide: PendingWide,
     cp: BTreeMap<u64, CpWord>,
+    retirement: BTreeMap<usize, PendingBatches>,
+    retired_through: BTreeMap<usize, u64>,
+    costs: ArenaCosts,
     /// Every range recorded device work wrote, kept after the batch is done (never pruned, sorted, disjoint, merged): ALIAS-07c. A pending write
     /// (`gpu`) is dropped once its batch is done, and Vulkan "Host Access" (`VK_MEMORY_PROPERTY_HOST_COHERENT_BIT`) then shows the device's bytes to
     /// the CPU, so a later CPU read of the range would be a read of GPU-written memory: `Arena::device_wrote` asks this record, and a read that
@@ -820,7 +923,7 @@ impl Mem {
         let lo = b.range.base;
         let hi = lo.checked_add(b.range.len)?;
         if lo >= hi || !self.clips.images_ordered(covered) || !self.wide.is_empty() || self.cp.range(lo..hi).next().is_some()
-            || self.gpu.iter().any(|w| w.start < hi && lo < w.end && !covered(w.slot, w.value))
+            || self.gpu.hits(lo, hi).0.into_iter().any(|w| !covered(w.slot, w.value))
         {
             self.clips.cut(lo, hi);
             return None;
@@ -876,7 +979,7 @@ impl Mem {
             let a = lo + i as u64 * stride;
             let z = a + stride;
             p.filter(|_| self.cp.range(a..z).next().is_none()
-                && !self.gpu.iter().any(|w| w.start < z && a < w.end && !covered(w.slot, w.value)))
+                && !self.gpu.hits(a, z).0.into_iter().any(|w| !covered(w.slot, w.value)))
         }).collect();
         self.clips.reserve_members(b, claim, count, &held, covered)
     }
@@ -910,29 +1013,39 @@ impl Mem {
             self.filled.insert(start, (end, self.seq, cp));
         }
         self.note_device_range(start, end);
-        // (The same range of the same batch again keeps one entry, newest.)
-        if let Some(w) = self.gpu.iter_mut().rev().take(8).find(|w| w.slot == slot && w.value == value && w.start == start && w.end == end) {
+        if start == end || value <= self.retired_value(slot) {
+            return;
+        }
+        // Keep the previous repeat rule and the original entry's position.
+        if let Some(w) = self.gpu.entries.values_mut().rev().take(8)
+            .find(|w| w.slot == slot && w.value == value && w.start == start && w.end == end)
+        {
             w.seq = self.seq;
             return;
         }
-        self.gpu.push(GpuWrite { start, end, slot, value, seq: self.seq });
+        self.gpu.insert(GpuWrite { start, end, slot, value, seq: self.seq });
+        self.track(slot, value, RetirePending::Range(self.seq));
     }
 
-    /// Recorded GPU work (queue `slot`, batch `value`) may write any word of the arena (a store through an address no range names,
-    /// `Recorder::write_unbounded` with `follow`). Vulkan, "Host Access" (`vkMapMemory`, `VK_MEMORY_PROPERTY_HOST_COHERENT_BIT`): the host
-    /// sees a device write only after the work that made it has completed (the fence or timeline value), and the write names no range, so
-    /// every word is pending until the batch's value passes: a read of any word is refused (`apply`), a hook waits for the batch (`writers`).
-    /// One entry for each (queue, batch): a repeat in the batch only moves its stamp (a CP word noted after it still answers its own word).
+    /// Recorded GPU work can write an unknown range. Keep one pending entry
+    /// per batch and a separate durable record that later reads can consult.
     pub fn note_gpu_arena(&mut self, slot: usize, value: u64) {
         self.seq += 1;
         self.clips.lose_all();
         self.filled.clear();
         self.device_wide = true;
-        if let Some(w) = self.wide.iter_mut().find(|w| w.slot == slot && w.value == value) {
-            w.seq = self.seq;
+        if value <= self.retired_value(slot) {
             return;
         }
-        self.wide.push(GpuWrite { start: 0, end: u64::MAX, slot, value, seq: self.seq });
+        let key = (slot, value);
+        if let Some(id) = self.wide.batches.get(&key) {
+            self.wide.entries.get_mut(id).expect("pending arena write").seq = self.seq;
+            return;
+        }
+        let id = self.seq;
+        self.wide.batches.insert(key, id);
+        self.wide.entries.insert(id, GpuWrite { start: 0, end: u64::MAX, slot, value, seq: id });
+        self.track(slot, value, RetirePending::Wide(id));
     }
 
     /// Adds `start..end` to the device-written record (merging neighbours); past [`DEVICE_WROTE_CAP`] ranges the record becomes "any word".
@@ -971,8 +1084,7 @@ impl Mem {
     fn observe_alias_arena(&self, r: GuestRange) -> AliasArenaObservation {
         let end = r.base.saturating_add(r.len);
         let mut ranged = 0;
-        let ranged_sample = self.gpu.iter()
-            .filter(|w| w.start < end && r.base < w.end)
+        let ranged_sample = self.gpu.hits(r.base, end).0.into_iter()
             .map(|w| (w.start.max(r.base), w.end.min(end), w.slot, w.value, w.seq))
             .enumerate()
             .filter_map(|(index, w)| { ranged += 1; (index < 4).then_some(w) })
@@ -987,36 +1099,90 @@ impl Mem {
         AliasArenaObservation { ranged, ranged_sample, cp, cp_sample, device_wrote: self.device_wrote(r.base, end) }
     }
 
-    /// Every pending GPU write, ranged and arena-wide.
-    fn writes(&self) -> impl Iterator<Item = &GpuWrite> {
-        self.gpu.iter().chain(self.wide.iter())
+    fn writes(&self, start: u64, end: u64) -> impl Iterator<Item = &GpuWrite> {
+        self.gpu.hits(start, end).0.into_iter().chain(self.wide.iter().filter(move |_| start < end))
     }
 
-    /// CP words (address, value) that reach memory when batch `batch` of queue `slot` is done, in program order.
+    /// CP words (address, value) that reach memory when the batch publishes.
     pub fn note_cp(&mut self, words: &[(u64, u32)], slot: usize, batch: u64) {
         for &(addr, value) in words {
             self.seq += 1;
-            self.clips.cut(addr & !3, (addr & !3).saturating_add(4));
-            self.cut_fill(addr & !3, (addr & !3).saturating_add(4));
-            self.cp.insert(addr & !3, CpWord { value, slot, batch, seq: self.seq });
+            let addr = addr & !3;
+            let end = addr.saturating_add(4);
+            self.clips.cut(addr, end);
+            self.cut_fill(addr, end);
+            if batch <= self.retired_value(slot) {
+                continue;
+            }
+            if let Some(old) = self.cp.insert(addr, CpWord { value, slot, batch, seq: self.seq }) {
+                let batches = self.retirement.get_mut(&old.slot).expect("pending CP queue");
+                let entries = batches.get_mut(&old.batch).expect("pending CP batch");
+                entries.remove(&RetirePending::Cp { addr, seq: old.seq });
+                if entries.is_empty() {
+                    batches.remove(&old.batch);
+                }
+                if batches.is_empty() {
+                    self.retirement.remove(&old.slot);
+                }
+            }
+            self.track(slot, batch, RetirePending::Cp { addr, seq: self.seq });
         }
     }
 
-    /// Drops what the queues have finished: `done(slot)` is the newest batch whose effects are published.
+    fn track(&mut self, slot: usize, batch: u64, entry: RetirePending) {
+        self.retirement.entry(slot).or_default().entry(batch).or_default().insert(entry);
+        let (gpu, cp) = self.pending();
+        self.costs.pending_peak = self.costs.pending_peak.max(gpu + cp);
+    }
+
+    fn retired_value(&self, slot: usize) -> u64 {
+        self.retired_through.get(&slot).copied().unwrap_or(0)
+    }
+
+    fn retire(&mut self, slot: usize, done: u64) {
+        if done <= self.retired_value(slot) {
+            return;
+        }
+        self.retired_through.insert(slot, done);
+        let Some(batches) = self.retirement.get_mut(&slot) else { return };
+        while batches.first_key_value().is_some_and(|(&batch, _)| batch <= done) {
+            let (batch, entries) = batches.pop_first().expect("published pending batch");
+            for entry in entries {
+                let removed = match entry {
+                    RetirePending::Range(id) => self.gpu.remove(id),
+                    RetirePending::Wide(id) => {
+                        self.wide.batches.remove(&(slot, batch));
+                        self.wide.entries.remove(&id).is_some()
+                    }
+                    RetirePending::Cp { addr, seq } => {
+                        self.cp.get(&addr).is_some_and(|word| word.seq == seq)
+                            && self.cp.remove(&addr).is_some()
+                    }
+                };
+                self.costs.retired += u64::from(removed);
+            }
+        }
+        if batches.is_empty() {
+            self.retirement.remove(&slot);
+        }
+    }
+
+    fn retire_slot(&mut self, slot: usize, progress: &dyn Progress) {
+        self.retire(slot, progress.done(slot));
+    }
+
+    /// Compatibility for callers that need the current pending table as a
+    /// whole. Consult only the slots with outstanding entries and drain their
+    /// completed buckets. Ordinary arena reads never call this.
     pub fn prune(&mut self, done: &dyn Fn(usize) -> u64) {
-        if !self.gpu.is_empty() {
-            self.gpu.retain(|w| done(w.slot) < w.value);
-        }
-        if !self.wide.is_empty() {
-            self.wide.retain(|w| done(w.slot) < w.value);
-        }
-        if !self.cp.is_empty() {
-            self.cp.retain(|_, w| done(w.slot) < w.batch);
+        let slots: Vec<_> = self.retirement.keys().copied().collect();
+        for slot in slots {
+            self.retire(slot, done(slot));
         }
     }
 
     pub fn gpu_overlaps(&self, start: u64, end: u64) -> bool {
-        self.writes().any(|w| w.start < end && start < w.end)
+        self.writes(start, end).next().is_some()
     }
 
     /// The next write sequence, so the stamp is nonzero even before any write.
@@ -1024,8 +1190,9 @@ impl Mem {
         self.seq + 1
     }
 
+    #[cfg(test)]
     fn stencil_copy_current(&self, start: u64, end: u64, stamp: u64) -> bool {
-        self.wide.is_empty() && !self.gpu.iter().any(|w| w.seq >= stamp && w.start < end && start < w.end)
+        self.wide.is_empty() && !self.gpu.hits(start, end).0.into_iter().any(|w| w.seq >= stamp)
     }
 
     /// The durable history's verdict on `start..end` since `since` (`Touched::untouched`: retired writes still count), and no
@@ -1045,8 +1212,12 @@ impl Mem {
 
     /// The newest pending write of each queue that meets [start, end): (slot, batch value).
     pub fn writers(&self, start: u64, end: u64) -> Vec<(usize, u64)> {
+        Self::latest_writers(self.writes(start, end))
+    }
+
+    fn latest_writers<'a>(writes: impl Iterator<Item = &'a GpuWrite>) -> Vec<(usize, u64)> {
         let mut out: Vec<(usize, u64)> = Vec::new();
-        for w in self.writes().filter(|w| w.start < end && start < w.end) {
+        for w in writes {
             match out.iter_mut().find(|(s, _)| *s == w.slot) {
                 Some(e) => e.1 = e.1.max(w.value),
                 None => out.push((w.slot, w.value)),
@@ -1056,39 +1227,86 @@ impl Mem {
     }
 
     pub fn pending(&self) -> (usize, usize) {
-        (self.gpu.len() + self.wide.len(), self.cp.len())
+        (self.gpu.entries.len() + self.wide.len(), self.cp.len())
     }
 
-    /// `out` holds the game's bytes of `r`: puts the unpublished CP words over them, and refuses (`desc_block_gpu_written`)
-    /// a dword a pending GPU write covers that no newer CP word answers.
-    pub fn apply(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
-        let (s, e) = (r.base, r.base.saturating_add(r.len));
-        let gw: Vec<&GpuWrite> = self.writes().filter(|w| w.start < e && s < w.end).collect();
-        let gseq = |a: u64| gw.iter().filter(|w| w.start < a + 4 && a < w.end).map(|w| w.seq).max();
-        let put = |a: u64, c: &CpWord, out: &mut [u8]| {
-            for (k, b) in c.value.to_le_bytes().into_iter().enumerate() {
-                let at = a + k as u64;
-                if at >= s && at < e {
-                    out[(at - s) as usize] = b;
-                }
-            }
-        };
-        let mut answered: BTreeSet<u64> = BTreeSet::new();
-        for (&a, c) in self.cp.range(s & !3..e) {
-            if gseq(a).is_none_or(|g| c.seq > g) {
-                put(a, c, out);
-                answered.insert(a);
-            }
+    // One acquire per relevant slot. Record even a completed candidate so a
+    // publication concurrent with the host copy forces a fresh read.
+    fn still_pending(progress: Option<&dyn Progress>, seen: &mut Watermarks, slot: usize, batch: u64) -> bool {
+        let Some(progress) = progress else { return true };
+        let (done, next) = seen[slot].get_or_insert_with(|| (progress.done(slot), None));
+        if batch <= *done {
+            return false;
         }
-        for w in &gw {
-            let (lo, hi) = (w.start.max(s) & !3, w.end.min(e));
-            let mut a = lo;
-            while a < hi {
-                if !answered.contains(&a) && gseq(a).is_some() {
+        *next = Some(next.map_or(batch, |other| other.min(batch)));
+        true
+    }
+
+    fn plan_overlay(&mut self, r: GuestRange, progress: Option<&dyn Progress>, seen: &mut Watermarks)
+        -> Result<Vec<(u64, u32)>, &'static str>
+    {
+        let (start, end) = (r.base, r.base.saturating_add(r.len));
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let (hits, candidates) = self.gpu.hits(start, end);
+        self.costs.range_candidates += candidates;
+        self.costs.pending_visits += (hits.len() + self.wide.len()) as u64;
+        let mut runs: Vec<_> = hits.into_iter().chain(self.wide.iter())
+            .filter(|w| Self::still_pending(progress, seen, w.slot, w.value))
+            .map(|w| (w.start.max(start) & !3, w.end.min(end), w.seq))
+            .collect();
+        runs.sort_unstable();
+
+        let mut next = runs.into_iter().peekable();
+        // Stale heap rows can stay below the maximum until they become the
+        // maximum. Each hit is pushed and popped at most once.
+        let mut active = BinaryHeap::new();
+        let mut overlay = Vec::new();
+        let mut after_cp = start & !3;
+        for (&addr, cp) in self.cp.range(start & !3..end) {
+            self.costs.pending_visits += 1;
+            if !Self::still_pending(progress, seen, cp.slot, cp.batch) {
+                continue;
+            }
+            while active.peek().is_some_and(|&(_, hi)| hi <= after_cp) {
+                active.pop();
+            }
+            if after_cp < addr && !active.is_empty() {
+                return Err(name::DESC_BLOCK_GPU_WRITTEN);
+            }
+            while let Some(&(lo, hi, seq)) = next.peek() {
+                if lo > addr {
+                    break;
+                }
+                if lo < addr {
                     return Err(name::DESC_BLOCK_GPU_WRITTEN);
                 }
-                a += 4;
+                next.next();
+                active.push((seq, hi));
             }
+            if active.peek().is_some_and(|&(seq, _)| seq >= cp.seq) {
+                return Err(name::DESC_BLOCK_GPU_WRITTEN);
+            }
+            overlay.push((addr, cp.value));
+            after_cp = addr.saturating_add(4);
+        }
+        while active.peek().is_some_and(|&(_, hi)| hi <= after_cp) {
+            active.pop();
+        }
+        if next.peek().is_some() || !active.is_empty() {
+            return Err(name::DESC_BLOCK_GPU_WRITTEN);
+        }
+        Ok(overlay)
+    }
+
+    #[cfg(test)]
+    fn apply(&mut self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        for (addr, word) in self.plan_overlay(r, None, &mut [None; MAX_QUEUES])? {
+            let start = addr.max(r.base);
+            let end = addr.saturating_add(4).min(r.base.saturating_add(r.len));
+            out[(start - r.base) as usize..(end - r.base) as usize]
+                .copy_from_slice(&word.to_le_bytes()[(start - addr) as usize..(end - addr) as usize]);
         }
         Ok(())
     }
@@ -1321,7 +1539,8 @@ impl LiveArena {
             }
         };
         let (version, ticket) = {
-            let mut m = self.mem.lock();
+            let mut m = self.pruned();
+            m.retire_slot(slot, &*self.progress);
             let ticket = binding.and_then(|c| m.reserve_clip(c, None, &|s, v| spine.covered(slot, s, v)));
             m.note_buffer(r, slot, batch, cp, ticket.is_some());
             (m.seq, ticket)
@@ -1336,7 +1555,11 @@ impl LiveArena {
         if let Some(r) = self.guest_range(b) {
             // (`DS_HEAP_PROBE`: a relaxed flag read when off.)
             crate::heapprobe::gpu_write(r.base, r.base.saturating_add(r.len), slot, kind, value);
-            self.mem.lock().note_gpu(r, slot, value);
+            {
+                let mut mem = self.mem.lock();
+                mem.retire_slot(slot, &*self.progress);
+                mem.note_gpu(r, slot, value);
+            }
             self.note_native(r.base, r.base.saturating_add(r.len));
             // (The game side learns the range, to name pages: an empty call for the game's host.)
             self.host.device_wrote(r.base, r.base.saturating_add(r.len));
@@ -1353,7 +1576,11 @@ impl LiveArena {
     /// cached `NoWriter` no longer holds), but not kept for the word book: a write that names no range proves no unrun note's word
     /// replaced, so no note is cut by it.
     pub fn note_gpu_arena(&self, slot: usize, value: u64) {
-        self.mem.lock().note_gpu_arena(slot, value);
+        {
+            let mut mem = self.mem.lock();
+            mem.retire_slot(slot, &*self.progress);
+            mem.note_gpu_arena(slot, value);
+        }
         if self.watched.len.load(Ordering::Relaxed) != 0 {
             self.watched.seq.fetch_add(2, Ordering::AcqRel);
         }
@@ -1367,7 +1594,11 @@ impl LiveArena {
     pub fn note_cp_words(&self, words: &[(u64, u32)], slot: usize, batch: u64) {
         // (`DS_HEAP_PROBE`: a relaxed flag read when off.)
         crate::heapprobe::cp_words(words, slot, batch);
-        self.mem.lock().note_cp(words, slot, batch);
+        {
+            let mut mem = self.mem.lock();
+            mem.retire_slot(slot, &*self.progress);
+            mem.note_cp(words, slot, batch);
+        }
         // (Words that touch are one range for the game side: one call, empty for the game's host.)
         let mut run: Option<(u64, u64)> = None;
         for &(addr, _) in words {
@@ -1389,11 +1620,25 @@ impl LiveArena {
 
     /// The pending writers of a range: (queue slot, batch value).
     pub fn writers(&self, r: GuestRange) -> Vec<(usize, u64)> {
-        self.pruned().writers(r.base, r.base.saturating_add(r.len))
+        let mem = self.mem.lock();
+        let mut seen = [None; MAX_QUEUES];
+        Mem::latest_writers(mem.writes(r.base, r.base.saturating_add(r.len))
+            .filter(|w| Mem::still_pending(Some(&*self.progress), &mut seen, w.slot, w.value)))
+    }
+
+    fn has_pending_other_than(&self, r: GuestRange, own: super::resource::Batch) -> bool {
+        let end = r.base.saturating_add(r.len);
+        let mem = self.mem.lock();
+        let mut seen = [None; MAX_QUEUES];
+        mem.writes(r.base, end).any(|w| {
+            (own.timeline != super::resource::Timeline::Queue(w.slot) || own.value != w.value)
+                && Mem::still_pending(Some(&*self.progress), &mut seen, w.slot, w.value)
+        }) || mem.cp.range((r.base & !3)..end)
+            .any(|(_, w)| Mem::still_pending(Some(&*self.progress), &mut seen, w.slot, w.batch))
     }
 
     fn host_bytes(&self, r: GuestRange, out: &mut [u8]) {
-        let (first, last) = (r.base & !3, (r.base + r.len + 3) & !3);
+        let (first, end) = (r.base & !3, r.base + r.len);
         if r.base % 4 == 0 && r.len % 4 == 0 {
             if let Some(w) = self.host.view(r.base, r.len / 4) {
                 for i in 0..w.len() {
@@ -1403,15 +1648,32 @@ impl LiveArena {
             }
         }
         let mut a = first;
-        while a < last {
+        while a < end {
             let word = self.host.rd32(a).to_le_bytes();
             for (k, b) in word.into_iter().enumerate() {
                 let at = a + k as u64;
-                if at >= r.base && at < r.base + r.len {
+                if at >= r.base && at < end {
                     out[(at - r.base) as usize] = b;
                 }
             }
-            a += 4;
+            a = a.saturating_add(4);
+        }
+    }
+
+    fn copy_overlay(&self, r: GuestRange, end: u64, out: &mut [u8], overlay: &[(u64, u32)]) {
+        let mut at = r.base;
+        for &(addr, word) in overlay {
+            let lo = addr.max(r.base);
+            let hi = addr.saturating_add(4).min(end);
+            if at < lo {
+                self.host_bytes(GuestRange { base: at, len: lo - at }, &mut out[(at - r.base) as usize..(lo - r.base) as usize]);
+            }
+            out[(lo - r.base) as usize..(hi - r.base) as usize]
+                .copy_from_slice(&word.to_le_bytes()[(lo - addr) as usize..(hi - addr) as usize]);
+            at = hi;
+        }
+        if at < end {
+            self.host_bytes(GuestRange { base: at, len: end - at }, &mut out[(at - r.base) as usize..]);
         }
     }
 }
@@ -1466,16 +1728,57 @@ impl Arena for LiveArena {
         if r.len == 0 {
             return Ok(());
         }
+        let end = r.base.checked_add(r.len).ok_or(hole::ARENA_GAP)?;
         if !self.host.mapped(r.base, r.len) {
             return Err(hole::ARENA_GAP);
         }
-        {
-            // Refused before the game's bytes are touched when a pending GPU write covers a dword nothing newer answers.
-            let m = self.pruned();
-            self.host_bytes(r, out);
-            m.apply(r, out)?;
+        let sample = ARENA_READ_COUNT.with(|n| {
+            let next = n.get().wrapping_add(1);
+            n.set(next);
+            next % ARENA_SAMPLE_PERIOD == 0
+        });
+        let wait_start = sample.then(std::time::Instant::now);
+        let mut mem = self.mem.lock();
+        let hold_start = wait_start.map(|start| {
+            let now = std::time::Instant::now();
+            mem.costs.wait_sample_ns += now.duration_since(start).as_nanos() as u64;
+            now
+        });
+        mem.costs.reads += 1;
+        let mut copied: Option<Vec<(u64, u32)>> = None;
+        let result = loop {
+            let mut seen = [None; MAX_QUEUES];
+            let plan = mem.plan_overlay(r, Some(&*self.progress), &mut seen);
+            if let Ok(overlay) = &plan {
+                if let Some(prior) = &copied {
+                    // The arena guard keeps the set of CP entries fixed. A
+                    // successful overlay can lose words only to publication.
+                    let mut keep = overlay.iter().peekable();
+                    for &(addr, _) in prior {
+                        if keep.peek().is_some_and(|&&(next, _)| next == addr) {
+                            keep.next();
+                        } else {
+                            let lo = addr.max(r.base);
+                            let hi = addr.saturating_add(4).min(end);
+                            self.host_bytes(GuestRange { base: lo, len: hi - lo }, &mut out[(lo - r.base) as usize..(hi - r.base) as usize]);
+                        }
+                    }
+                } else {
+                    self.copy_overlay(r, end, out, overlay);
+                }
+            }
+            if !seen.iter().enumerate().any(|(slot, entry)| entry.is_some_and(|(_, next)| next.is_some_and(|next| self.progress.done(slot) >= next))) {
+                break plan.map(|_| ());
+            }
+            if let Ok(overlay) = plan {
+                copied = Some(overlay);
+            }
+            mem.costs.watermark_retries += 1;
+        };
+        if let Some(start) = hold_start {
+            mem.costs.hold_sample_ns += start.elapsed().as_nanos() as u64;
         }
-        Ok(())
+        result
     }
 
     // The save's frame-start facts (refusal-only): the game's host has none (`LiveHost`: None, false); a no-game run's host answers them
@@ -1514,7 +1817,9 @@ impl Arena for LiveArena {
     }
 
     fn gpu_written(&self, r: GuestRange) -> bool {
-        self.pruned().gpu_overlaps(r.base, r.base.saturating_add(r.len))
+        let mut seen = [None; MAX_QUEUES];
+        self.mem.lock().writes(r.base, r.base.saturating_add(r.len))
+            .any(|w| Mem::still_pending(Some(&*self.progress), &mut seen, w.slot, w.value))
     }
 
     fn stencil_copy_stamp(&self) -> u64 {
@@ -1522,18 +1827,24 @@ impl Arena for LiveArena {
     }
 
     fn stencil_copy_current(&self, r: GuestRange, stamp: u64) -> bool {
-        self.pruned().stencil_copy_current(r.base, r.base.saturating_add(r.len), stamp)
+        let mem = self.mem.lock();
+        let mut seen = [None; MAX_QUEUES];
+        let mut pending = |w: &GpuWrite| Mem::still_pending(Some(&*self.progress), &mut seen, w.slot, w.value);
+        !mem.wide.iter().any(&mut pending)
+            && !mem.gpu.hits(r.base, r.base.saturating_add(r.len)).0.into_iter()
+                .any(|w| w.seq >= stamp && pending(w))
     }
 
     fn gpu_pending_write_pieces(&self, r: GuestRange) -> Option<Vec<(u64, u64)>> {
-        let m = self.pruned();
-        if !m.wide.is_empty() {
+        let mem = self.mem.lock();
+        let mut seen = [None; MAX_QUEUES];
+        let mut pending = |w: &GpuWrite| Mem::still_pending(Some(&*self.progress), &mut seen, w.slot, w.value);
+        if mem.wide.iter().any(&mut pending) {
             return None;
         }
         let end = r.base.saturating_add(r.len);
-        Some(m.gpu.iter().filter_map(|w| {
-            let (lo, hi) = (w.start.max(r.base), w.end.min(end));
-            (lo < hi).then_some((lo, hi))
+        Some(mem.gpu.hits(r.base, end).0.into_iter().filter_map(|w| {
+            pending(w).then_some((w.start.max(r.base), w.end.min(end)))
         }).collect())
     }
 
@@ -1592,7 +1903,7 @@ impl<'a> QueueArena<'a> {
         if mem.pending().0 > 256 { return None; }
         Some(row.map(|a| {
             let end = a.saturating_add(4);
-            let (count, newest) = mem.writes().filter(|w| w.start < end && a < w.end)
+            let (count, newest) = mem.writes(a, end)
                 .fold((0, 0u64), |(n, last), w| (n + 1, last.max(w.seq)));
             (a, mem.device_wrote(a, end), mem.cp.get(&a).map(|w| w.seq), count, newest)
         }))
@@ -1624,7 +1935,7 @@ impl<'a> QueueArena<'a> {
     }
 
     fn probe_writers(&self, mem: &Mem, word: u64) -> Vec<(GpuWrite, bool)> {
-        mem.writes().filter(|w| w.start < word + 4 && word < w.end).take(8)
+        mem.writes(word, word.saturating_add(4)).take(8)
             .map(|w| (*w, self.spine.covered(self.slot, w.slot, w.value))).collect()
     }
 }
@@ -2496,9 +2807,9 @@ impl SpineRecorder {
     }
 
     /// The images queue `slot` is still waiting for before a use of `image` (a look: nothing is claimed).
-    fn image_needs(&self, image: vk::Image) -> Vec<Need> {
+    fn image_needs(&self, usage: ImageUse) -> Vec<Need> {
         let (spine, slot) = (&*self.spine, self.slot);
-        self.arena.life().needs(slot, image, &|s, v| spine.covered(slot, s, v))
+        self.arena.life().needs(slot, usage, &|s, v| spine.covered(slot, s, v))
     }
 
     /// Claims `image` for a use `u` in the open batch (which has its command buffer). Ok: the barrier the use needs before it.
@@ -2597,7 +2908,7 @@ impl SpineRecorder {
     /// opened, so a wait never closes a batch that holds only the barrier that begins it), claims the image, records the barrier.
     fn declare_image(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use, intent: ImageIntent, mut batch: Option<&mut Vec<(vk::Image, vk::ImageAspectFlags, ImgStep)>>) -> bool {
         for _ in 0..CARRY_MAX {
-            let need = self.image_needs(image);
+            let need = self.image_needs(ImageUse { image, aspect, usage: u, intent });
             if !need.is_empty() {
                 if let Some(steps) = batch.as_deref_mut() {
                     self.flush_image_steps(steps);
@@ -2973,7 +3284,7 @@ impl Recorder for SpineRecorder {
             let mem = self.arena.pruned();
             if mem.cp.range(r.base..end).next().is_some() { return Ok(None); }
             let mut target = 0;
-            for w in mem.writes().filter(|w| w.start < end && r.base < w.end) {
+            for w in mem.writes(r.base, end) {
                 if w.slot != self.slot { return Ok(None); }
                 target = target.max(w.value);
             }
@@ -3089,9 +3400,9 @@ impl Recorder for SpineRecorder {
         }
         let &(to, version, _) = m.filled.get(&range.base)?;
         if version != handle.version || to < end || version <= start.memory || !m.wide.is_empty() || m.cp.range(range.base..end).next().is_some()
-            || !m.gpu.iter().any(|w| w.seq == version && w.start == range.base && w.end >= end
+            || !m.gpu.hits(range.base, end).0.into_iter().any(|w| w.seq == version && w.start == range.base && w.end >= end
                 && w.slot == self.slot && w.value == self.batch)
-            || m.gpu.iter().any(|w| w.start < end && range.base < w.end && !self.spine.covered(self.slot, w.slot, w.value))
+            || m.gpu.hits(range.base, end).0.into_iter().any(|w| !self.spine.covered(self.slot, w.slot, w.value))
         {
             return None;
         }
@@ -9298,7 +9609,29 @@ fn note_flip_stats() {
 /// at every site (calls and ms per flip, mean and p99, by thread role), and the CPU time per flip of the process and of each engine thread.
 /// Always kept (`flipstats`, `gputime`).
 fn cost_row() -> String {
-    format!("costs=always {} {}", super::gputime::row(), super::flipstats::row())
+    let mut row = format!("costs=always {} {} {}", super::gputime::row(), super::flipstats::row(), super::images::version::publication_cost_row());
+    if let Some(Ok(global)) = GLOBAL.get() {
+        use std::fmt::Write;
+        let shared = &global.shared;
+        let flips = shared.counts.flips.load(Ordering::Relaxed);
+        let per_flip = |sum: u64| if flips == 0 { 0.0 } else { sum as f64 / flips as f64 };
+        let costs = shared.arena.mem.lock().costs;
+        let _ = write!(row, concat!(
+            " image_takes={} image_hold_sample_ns={} image_takes_per_flip={:.2} image_held_ms_per_flip_est={:.3}",
+            " arena_reads={} arena_pending_visits={} arena_reads_per_flip={:.2} arena_pending_visits_per_flip={:.2}",
+            " arena_read_prune_rows=0 arena_range_candidates={} arena_retired={} arena_watermark_retries={} arena_pending_peak={}",
+            " arena_wait_sample_ns={} arena_hold_sample_ns={} arena_wait_ms_per_flip_est={:.3} arena_held_ms_per_flip_est={:.3}"
+        ),
+            shared.book.stats.img.takes(), shared.book.stats.img.hold_sample_ns(),
+            per_flip(shared.book.stats.img.takes()), per_flip(shared.book.stats.img.hold_sample_ns()) * lockstat::HOLD_SAMPLE_PERIOD as f64 / 1e6,
+            costs.reads, costs.pending_visits, per_flip(costs.reads), per_flip(costs.pending_visits),
+            costs.range_candidates, costs.retired, costs.watermark_retries, costs.pending_peak,
+            costs.wait_sample_ns, costs.hold_sample_ns,
+            per_flip(costs.wait_sample_ns) * ARENA_SAMPLE_PERIOD as f64 / 1e6,
+            per_flip(costs.hold_sample_ns) * ARENA_SAMPLE_PERIOD as f64 / 1e6,
+        );
+    }
+    row
 }
 
 /// The `NFRAME LIVE LOCKS` status row, once the engine is installed.
@@ -9395,7 +9728,20 @@ struct Global {
 
 static GLOBAL: OnceLock<Result<Arc<Global>, String>> = OnceLock::new();
 
+/// Call outside the queue lock after publishing the completed prefix. Both
+/// the completion worker and an eligible reader prefix share this boundary.
+pub(super) fn arena_progress_published(spine: &Spine, slot: usize, value: u64) {
+    if let Some(hooks) = HOOKS.get().filter(|hooks| std::ptr::eq(&*hooks.spine, spine)) {
+        hooks.arena.mem.lock().retire(slot, value);
+    }
+}
+
 pub(super) fn resource_batch_completed(spine: &Spine, batch: super::resource::Batch) {
+    // Older submit paths notify here. The indexed retirement is idempotent
+    // when the shared prefix callback below the queue lock also reaches it.
+    if let super::resource::Timeline::Queue(slot) = batch.timeline {
+        arena_progress_published(spine, slot, batch.value);
+    }
     let Some(Ok(global)) = GLOBAL.get() else { return };
     let Ok(providers) = global.shared.arena.resource_providers() else { return };
     if !providers.order().is_ok_and(|order| {
@@ -11018,6 +11364,133 @@ mod tests {
         m.prune(&|_| 4);
         assert_eq!(m.pending(), (0, 0));
         assert_eq!(m.apply(GuestRange { base: 0x1000, len: 4 }, &mut [0u8; 4]), Ok(()));
+    }
+
+    #[test]
+    fn n23sp1_arena_clean_word_ignores_unrelated_backlog() {
+        let r = Rig::new(true);
+        let read = GuestRange { base: BASE + 0x100, len: 4 };
+        r.host.wr32(read.base, 0x4433_2211);
+        let mut mem = r.arena.mem.lock();
+        for i in 0..4096 {
+            mem.note_gpu(GuestRange { base: BASE + 0x2000 + 8 * i, len: 4 }, r.slot, 3);
+        }
+        drop(mem);
+        let mut out = [0; 4];
+        r.arena.read(read, &mut out).unwrap();
+        assert_eq!(out, [0x11, 0x22, 0x33, 0x44]);
+        let mem = r.arena.mem.lock();
+        assert_eq!(mem.pending(), (4096, 0));
+        assert_eq!((mem.costs.reads, mem.costs.range_candidates, mem.costs.pending_visits), (1, 0, 0));
+    }
+
+    #[test]
+    fn n23sp1_arena_unaligned_overlay_and_stable_writer_order() {
+        let mut mem = Mem::default();
+        let r = GuestRange { base: 0x1001, len: 6 };
+        mem.note_gpu(GuestRange { base: 0x1002, len: 1 }, 2, 4);
+        mem.note_gpu(GuestRange { base: 0x1004, len: 1 }, 0, 2);
+        mem.note_gpu(GuestRange { base: 0x1002, len: 1 }, 2, 7);
+        mem.note_gpu_arena(1, 9);
+        assert_eq!(mem.writers(r.base, r.base + r.len), [(2, 7), (0, 2), (1, 9)]);
+        mem.note_cp(&[(0x1000, 0x4433_2211), (0x1004, 0x8877_6655)], 0, 3);
+        let mut out = [0; 6];
+        mem.apply(r, &mut out).unwrap();
+        assert_eq!(out, [0x22, 0x33, 0x44, 0x55, 0x66, 0x77]);
+        // A repeat in an existing batch retains its entry and takes a newer sequence.
+        mem.note_gpu_arena(1, 9);
+        assert_eq!(mem.pending(), (4, 2));
+        assert_eq!(mem.apply(r, &mut out), Err(name::DESC_BLOCK_GPU_WRITTEN));
+        mem.retire(1, 9);
+        mem.note_gpu(GuestRange { base: 0x1002, len: 1 }, 2, 7);
+        assert_eq!(mem.pending(), (3, 2));
+        assert_eq!(mem.apply(r, &mut out), Err(name::DESC_BLOCK_GPU_WRITTEN));
+        mem.retire(2, 7);
+        mem.apply(r, &mut out).unwrap();
+        assert_eq!(out, [0x22, 0x33, 0x44, 0x55, 0x66, 0x77]);
+    }
+
+    #[test]
+    fn n23sp1_arena_progress_keeps_newer_cp_and_durable_writes() {
+        let mut mem = Mem::default();
+        let bytes = GuestRange { base: 0x1000, len: 4 };
+        let untouched = mem.clips.touched.mark();
+        mem.note_gpu(bytes, 0, 5);
+        mem.note_cp(&[(bytes.base, 1)], 0, 5);
+        mem.note_cp(&[(bytes.base, 2)], 1, 7);
+        mem.retire(0, 5);
+        mem.note_cp(&[(bytes.base, 3)], 0, 5); // booking arrived after effects published
+        mem.note_gpu(GuestRange { base: 0x2000, len: 4 }, 0, 5);
+        assert_eq!(mem.pending(), (0, 1));
+        let mut out = [0; 4];
+        mem.apply(bytes, &mut out).unwrap();
+        assert_eq!(out, 2u32.to_le_bytes());
+        assert!(mem.device_wrote(0x1000, 0x1004) && mem.device_wrote(0x2000, 0x2004));
+        assert_eq!(mem.clips.touched.untouched(bytes.base, bytes.base + bytes.len, untouched), Some(false));
+    }
+
+    #[test]
+    fn n23sp1_arena_read_rechecks_publication_during_host_copy() {
+        #[derive(Default)]
+        struct PublishOnCopy(AtomicU64);
+        impl Progress for PublishOnCopy {
+            fn done(&self, slot: usize) -> u64 {
+                if slot == 0 { self.0.load(Ordering::Acquire) } else { 0 }
+            }
+        }
+        impl Host for PublishOnCopy {
+            fn valid(&self, a: u64, len: u64) -> bool {
+                a >= BASE && a.checked_add(len).is_some_and(|end| end <= BASE + 8)
+            }
+            fn mapped(&self, a: u64, len: u64) -> bool { self.valid(a, len) }
+            fn rd32(&self, a: u64) -> u32 {
+                if a == BASE {
+                    assert_eq!(self.done(0), 3);
+                    return 0x0403_0201;
+                }
+                assert_eq!(a, BASE + 4);
+                self.0.store(3, Ordering::Release);
+                0x0807_0605
+            }
+            fn rd64(&self, _: u64) -> u64 { unreachable!() }
+            fn wr32(&self, _: u64, _: u32) { unreachable!() }
+            fn wr64(&self, _: u64, _: u64) { unreachable!() }
+            fn copy(&self, _: u64, _: u64, _: u64) { unreachable!() }
+            fn clock(&self) -> u64 { unreachable!() }
+            fn shutting_down(&self) -> bool { false }
+            fn eop(&self, _: u32) { unreachable!() }
+            fn flip(&self, _: i32, _: i32, _: i64) -> Result<FlipInfo, i32> { unreachable!() }
+            fn display_busy(&self, _: i32, _: i32) -> bool { unreachable!() }
+            fn note_flip(&self) -> u64 { unreachable!() }
+            fn pause(&self, _: u32) { unreachable!() }
+            fn wait_budget(&self) -> Duration { unreachable!() }
+        }
+        let host = Arc::new(PublishOnCopy::default());
+        let arena = LiveArena::new(host.clone(), Arc::new(OneWindow), host);
+        arena.note_cp_words(&[(BASE, 0xff)], 0, 3);
+        let mut out = [0; 6];
+        arena.read(GuestRange { base: BASE + 1, len: 6 }, &mut out).unwrap();
+        assert_eq!(out, [2, 3, 4, 5, 6, 7]);
+        let mem = arena.mem.lock();
+        assert_eq!(mem.costs.watermark_retries, 1);
+        assert_eq!(mem.costs.retired, 0, "reading never drains retirement entries");
+    }
+
+    #[test]
+    fn n23sp1_arena_publication_excludes_its_own_batch_only() {
+        use super::super::resource::{Batch, Timeline};
+        let r = Rig::new(true);
+        let own = Batch { timeline: Timeline::Queue(r.slot), value: 1 };
+        let bytes = GuestRange { base: BASE, len: 8 };
+        let other = (r.slot + 1) % MAX_QUEUES;
+        r.arena.mem.lock().note_gpu(bytes, r.slot, own.value);
+        assert!(!r.arena.has_pending_other_than(bytes, own));
+        r.arena.mem.lock().note_gpu_arena(other, 2);
+        assert!(r.arena.has_pending_other_than(bytes, own));
+        r.arena.mem.lock().retire(other, 2);
+        assert!(!r.arena.has_pending_other_than(bytes, own));
+        r.arena.mem.lock().note_cp(&[(BASE + 4, 1)], r.slot, own.value);
+        assert!(r.arena.has_pending_other_than(bytes, own), "the CP exclusion is unconditional");
     }
 
     #[test]
@@ -14678,7 +15151,7 @@ mod tests {
         // The next write of the view meets a CP word in layer 1 and another queue's unordered write in layer 3.
         let claim = m.clips.image_write(image, 0, 2, true);
         m.cp.insert(layer(1).base + 8, CpWord { value: 1, slot: 1, batch: 3, seq: 1 });
-        m.gpu.push(GpuWrite { start: layer(3).base, end: layer(3).base + 4, slot: 1, value: 3, seq: 2 });
+        m.gpu.insert(GpuWrite { start: layer(3).base, end: layer(3).base + 4, slot: 1, value: 3, seq: 2 });
         let (view, booked) = m.reserve_clip_members(b, Some(claim), 4, &members, &mine).unwrap();
         assert_eq!(booked, 2);
         assert!(m.clips.reserved_member(view, 1, 4).is_none() && m.clips.reserved_member(view, 3, 4).is_none());
@@ -14708,7 +15181,7 @@ mod tests {
             let mut m = Mem::default();
             let prior = clip_binding(ClipSource::Buffer(rig.buf(BASE + 128, 64)), 1);
             m.reserve_clip(prior, None, &|_, _| true).expect("the earlier buffer write has its own row");
-            assert!(m.gpu.is_empty());
+            assert!(m.gpu.entries.is_empty());
             let mut view = clip_layer(image, 0);
             let stride = view.range.len;
             view.range.len = 2 * stride;
@@ -14757,9 +15230,9 @@ mod tests {
         assert!(m.reserve_clip_members(moved, Some(claim), 3, &members, &all).is_none(), "not at the writer's layer");
         assert!(m.clips.rows.is_empty() && m.clips.layer_count == 0);
         // An arena-wide write refuses every layer.
-        m.wide.push(GpuWrite { start: 0, end: u64::MAX, slot: 1, value: 4, seq: 3 });
+        m.wide.entries.insert(3, GpuWrite { start: 0, end: u64::MAX, slot: 1, value: 4, seq: 3 });
         assert!(m.reserve_clip_members(b, Some(claim), 3, &members, &all).is_none());
-        m.wide.clear();
+        m.wide.entries.remove(&3);
         assert_eq!(m.reserve_clip_members(b, Some(claim), 3, &members, &all).map(|t| t.1), Some(3));
     }
 

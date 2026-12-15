@@ -16,12 +16,10 @@
 //!   batch's first use of an image starts from HOME, and every batch returns the images it used to HOME before it closes
 //!   (`close_batch`, called by the spine for the batch's command buffer), in ONE `vkCmdPipelineBarrier2` per batch.
 //! * An image is new only at its first use anywhere (`born`): a second queue's first use is not a use of a new image.
-//! * A queue claims an image (`enter`) only when every other queue's last use of it is at or below what the queue already waits for
-//!   (the batch is done, or a timeline wait on it is already recorded: `covered`). The check and the claim are one step under one lock,
-//!   so two queues cannot both pass the check and then both change the image's layout with no wait between them. When a use is not
-//!   covered `enter` returns what is still needed (`Need`): the recorder records the GPU-side timeline wait (`Spine::gpu_wait`) and
-//!   asks again. The same-queue order of the two batches is the device's order, so HOME is true when the wait passes, and the
-//!   semaphore wait is the memory dependency that makes the writes visible.
+//! * A queue claims an image only when the uses it conflicts with are covered. Two read-only uses can overlap in the
+//!   home layout once its initialization, layout transitions and writes are covered. Every other use still waits on
+//!   every other queue's last use. The check and claim happen under the same lock and the recorder applies the timeline
+//!   edges outside it, so a later write or reshape cannot pass an already claimed read.
 //! * A shader that wrote a descriptor can reach any image: a command through one (`sync_unbounded_images` of the recorder) waits for
 //!   every other queue's newest batch that wrote an image (`image_writer`), and the images this queue holds in a layout such a
 //!   descriptor does not name go to the layout it names, in one barrier call (`take_moves`).
@@ -35,7 +33,7 @@
 //! are plain adds under the lock or relaxed atomics on events that are not per use.
 
 use super::issue::barrier::{ClearEvidence, DepthLocations, Held as Locations, ImageIntent, ImgState, ImgStep, Initialize, Steps, Subresources, TrackedImage, Watch, watch_of, writes};
-use super::issue::seam::Use;
+use super::issue::seam::{ImageUse, Use};
 use super::live::CmdOps;
 use super::submit::MAX_QUEUES;
 use ash::vk;
@@ -200,6 +198,10 @@ impl Marks {
 #[derive(Clone, Copy, Default)]
 struct LastUse {
     value: [u64; MAX_QUEUES],
+    /// Batches with a write or layout transition. A subsequent read at
+    /// home still has to see these batches on any queue that reads beside it.
+    exclusive: [u64; MAX_QUEUES],
+    exclusive_writes: u8,
     /// Bit `s`: queue `s`'s newest batch wrote the image.
     wrote: u8,
     /// The image was replaced by another (grown, made again, its plane taken): it is buried at the current epoch and freed once every queue
@@ -301,22 +303,28 @@ impl ImageLife {
         }
     }
 
-    fn needs_of(l: &LastUse, slot: usize, covered: &dyn Fn(usize, u64) -> bool) -> Vec<Need> {
+    fn may_share_home(usage: ImageUse) -> bool {
+        matches!(usage.intent, ImageIntent::Preserve)
+            && matches!(usage.usage, Use::Read | Use::Depth { write: false })
+            && usage.intent.layout(usage.usage, usage.aspect) == home_of(usage.aspect)
+    }
+
+    fn needs_of(l: &LastUse, slot: usize, shared_home: bool, covered: &dyn Fn(usize, u64) -> bool) -> Vec<Need> {
+        let (batches, writes) = if shared_home { (&l.exclusive, l.exclusive_writes) } else { (&l.value, l.wrote) };
         let mut out = Vec::new();
-        for (s, &v) in l.value.iter().enumerate() {
+        for (s, &v) in batches.iter().enumerate() {
             if s != slot && v != 0 && !covered(s, v) {
-                out.push(Need { slot: s, value: v, wrote: l.wrote & (1 << s) != 0 });
+                out.push(Need { slot: s, value: v, wrote: writes & (1 << s) != 0 });
             }
         }
         out
     }
 
-    /// What a use of `image` by queue `slot` still has to wait for (a pure look: nothing is claimed). `covered(queue, value)`: the
-    /// batch is done, or the queue already waits for it.
-    pub fn needs(&self, slot: usize, image: vk::Image, covered: &dyn Fn(usize, u64) -> bool) -> Vec<Need> {
+    /// Preflight only. The recorder must check again when it claims the use.
+    pub fn needs(&self, slot: usize, usage: ImageUse, covered: &dyn Fn(usize, u64) -> bool) -> Vec<Need> {
         let st = self.st.lock();
-        match st.last.get(&image) {
-            Some(l) => Self::needs_of(l, slot, covered),
+        match st.last.get(&usage.image) {
+            Some(l) => Self::needs_of(l, slot, Self::may_share_home(usage), covered),
             None => Vec::new(),
         }
     }
@@ -367,13 +375,14 @@ impl ImageLife {
     /// the claim are one step under one lock.
     pub fn enter_steps(&self, slot: usize, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use, value: u64, covered: &dyn Fn(usize, u64) -> bool, intent: ImageIntent) -> Result<Steps, Refuse> {
         let mut st = self.st.lock();
+        let shared_home = Self::may_share_home(ImageUse { image, aspect, usage: u, intent });
         if let Some(l) = st.last.get(&image) {
             // (One flag check inside the lock the use takes anyway.)
             if l.buried {
                 self.stats.used_after_reshape.fetch_add(1, Ordering::Relaxed);
                 return Err(Refuse::Buried);
             }
-            let need = Self::needs_of(l, slot, covered);
+            let need = Self::needs_of(l, slot, shared_home, covered);
             if !need.is_empty() {
                 return Err(Refuse::Need(need));
             }
@@ -403,6 +412,15 @@ impl ImageLife {
             }
             if wrote {
                 l.wrote |= 1 << slot;
+            }
+            if !shared_home || prior != new {
+                if l.exclusive[slot] != value {
+                    l.exclusive[slot] = value;
+                    l.exclusive_writes &= !(1 << slot);
+                }
+                if wrote {
+                    l.exclusive_writes |= 1 << slot;
+                }
             }
         }
         if wrote {
@@ -703,14 +721,50 @@ mod tests {
             Refuse::Need(n) => n,
             Refuse::Buried => unreachable!(),
         };
-        assert_eq!(life.needs(1, a, &none), need, "the look says the same");
+        assert_eq!(life.needs(1, ImageUse::new(a, COLOR, Use::Read), &none), need, "the look says the same");
         assert!(life.others_last(0, a).is_empty(), "queue 1 claimed nothing");
         // Covered by a wait already recorded (value 4 or more) or by the done value.
-        assert!(life.needs(1, a, &|s, v| s == 0 && v <= 4).is_empty());
+        assert!(life.needs(1, ImageUse::new(a, COLOR, Use::Read), &|s, v| s == 0 && v <= 4).is_empty());
         assert!(life.enter(1, a, COLOR, Use::Read, 2, &|s, v| s == 0 && 4 >= v).is_ok());
         // Queue 1's read is now the newest use: queue 0's next use needs it, and it was only a read.
         let need = life.enter(0, a, COLOR, Use::Read, 5, &none).unwrap_err();
         assert_eq!(need, Refuse::Need(vec![Need { slot: 1, value: 2, wrote: false }]));
+    }
+
+    #[test]
+    fn n23sp1_home_reads_share_only_after_the_layout_writer_and_block_reshape() {
+        let life = ImageLife::new();
+        let a = img(61);
+        let read = ImageUse::new(a, DEPTH, Use::Read);
+        go(&life, 0, a, DEPTH, Use::Depth { write: true }, 4);
+        life.close_batch(0, vk::CommandBuffer::from_raw(6));
+        go(&life, 0, a, DEPTH, Use::Read, 5);
+        // The later read on slot 0 cannot hide batch 4 from another queue.
+        assert_eq!(life.needs(1, read, &none), [Need { slot: 0, value: 4, wrote: true }]);
+        let writer_done = |s, value| s == 0 && value <= 4;
+        assert!(life.enter(1, a, DEPTH, Use::Read, 8, &writer_done).is_ok());
+        assert!(life.enter(2, a, DEPTH, Use::Read, 3, &writer_done).is_ok());
+        // A reshape is an incompatible transfer use and waits on every reader.
+        assert_eq!(life.enter(3, a, DEPTH, Use::TransferSrc, 6, &writer_done).unwrap_err(), Refuse::Need(vec![
+            Need { slot: 0, value: 5, wrote: false },
+            Need { slot: 1, value: 8, wrote: false },
+            Need { slot: 2, value: 3, wrote: false },
+        ]));
+        assert!(life.enter(3, a, DEPTH, Use::TransferSrc, 6, &|_, _| true).is_ok());
+        life.bury(a);
+        assert_eq!(life.enter(0, a, DEPTH, Use::Read, 7, &|_, _| true).unwrap_err(), Refuse::Buried);
+        let last = life.retire(a);
+        assert_eq!(&last[..4], &[5, 8, 3, 6]);
+    }
+
+    #[test]
+    fn n23sp1_first_read_keeps_initialization_and_disjoint_images_independent() {
+        let life = ImageLife::new();
+        let (a, b) = (img(62), img(63));
+        assert!(life.enter(0, a, DEPTH, Use::Read, 1, &none).is_ok());
+        assert!(life.enter(1, b, DEPTH, Use::Read, 1, &none).is_ok());
+        assert_eq!(life.enter(1, a, DEPTH, Use::Read, 1, &none).unwrap_err(),
+            Refuse::Need(vec![Need { slot: 0, value: 1, wrote: false }]));
     }
 
     /// (c) Two threads enter one image at once: exactly one claims it and the other is told to wait for that one.

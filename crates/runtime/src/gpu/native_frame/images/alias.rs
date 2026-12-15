@@ -30,9 +30,10 @@ use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::{self as wf
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::resource::{
     Access, AliasInvalidation, Backing, ClearValue, Content, Invalidation, Region as ResourceRegion,
-    Resource, ResourceVersion, Storage, VersionId, checked_end,
+    Operation, Producer, Resource, ResourceVersion, Storage, VersionId, checked_end,
 };
 use rdna::seal::{Evaluation, EvaluationPolicy, Off, RowKey};
+use std::cell::RefCell;
 
 type ReadBacking<'a> = dyn Fn(&dyn Arena, ResourceRegion) -> Result<Vec<Backing>, &'static str> + 'a;
 type VisitVersion<'a> = dyn FnMut(&ResourceVersion) -> Result<(), &'static str> + 'a;
@@ -61,6 +62,9 @@ pub(in crate::gpu::native_frame) struct AliasPlan<'a> {
     carry: bool,
     /// How many gaps this plan carried (read by the tests; the process-wide count is [`arena_gap_carried`]).
     carried: std::cell::Cell<u32>,
+    // A version has one immutable producer over all its fragments. The
+    // guarded plan can hand it to the caller at the first cut discovery.
+    cut_writers: RefCell<BTreeMap<VersionId, Option<Operation>>>,
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
@@ -71,7 +75,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame) fn alias_plan<'a>(
         backing: &'a ReadBacking<'a>, versions: &'a ReadVersions<'a>,
     ) -> AliasPlan<'a> {
-        AliasPlan { backing, versions, layouts: None, device: None, why: None, carry: false, carried: std::cell::Cell::new(0) }
+        AliasPlan { backing, versions, layouts: None, device: None, why: None, carry: false, carried: std::cell::Cell::new(0), cut_writers: RefCell::new(BTreeMap::new()) }
     }
 
     /// G487 carry, for the files outside `images` that hold a gap of their own (unit N22-KC2: `live/write_claims.rs`): whether this store runs live with the
@@ -235,9 +239,18 @@ fn clip_write(old: ResourceRegion, write: ResourceRegion, bytes: GuestRange) -> 
     if let (Resource::Image { id: a, surface: old_surface, span: old_span },
             Resource::Image { id: b, surface: new_surface, span: new_span }) = (old.resource, write.resource)
         && a == b && old_surface.image == new_surface.image && old_surface.aspect == new_surface.aspect
-        && old_span.lo == new_span.lo && old_span.hi == new_span.hi && old_span.count == 1
-        && old_span.first.checked_sub(new_span.first).is_some_and(|offset| offset < new_span.count)
+        && old_span.lo == new_span.lo && old_span.hi == new_span.hi
     {
+        let first = old_span.first.max(new_span.first);
+        let last = old_span.first.checked_add(old_span.count)?.min(new_span.first.checked_add(new_span.count)?);
+        if first >= last {
+            return None;
+        }
+        affected.resource = Resource::Image {
+            id: a,
+            surface: old_surface,
+            span: Span { first, count: last - first, ..old_span },
+        };
         affected.rect = match (old.rect, write.rect) {
             (Some((x, y, r, b)), Some((a, top, c, d))) => {
                 let (lo_x, lo_y) = (x.max(a), y.max(top));
@@ -592,6 +605,8 @@ impl AliasInvalidation for AliasPlan<'_> {
         let overlapping = runs_overlap(&ordered);
         let mut at = reach.bytes.base;
         let mut staged = Vec::new();
+        let mut duplicates = BTreeMap::<_, Vec<usize>>::new();
+        let mut writers = self.cut_writers.borrow_mut();
         // A gap between runs is no cut when it lies in the device's value: a write there is discarded, so it changes no version. Under carry
         // (G487) any other gap is no cut either: no version lies over bytes with no run, so there is nothing to cut, and it is counted.
         let mut device: Option<Vec<GuestRange>> = None;
@@ -619,9 +634,23 @@ impl AliasInvalidation for AliasPlan<'_> {
                 {
                     let old = held.clip(bytes)?;
                     let cut = Invalidation { previous: version.id, affected, old, new: Some(old) };
-                    if !overlapping || !staged.contains(&cut) {
-                        staged.push(cut);
+                    if overlapping {
+                        let layers = match affected.resource {
+                            Resource::Image { span, .. } => Some((span.first, span.count, span.lo, span.hi)),
+                            _ => None,
+                        };
+                        let key = (version.id, affected.bytes.base, affected.bytes.len, layers, affected.rect, affected.z, affected.samples);
+                        let same_clip = duplicates.entry(key).or_default();
+                        if same_clip.iter().any(|&index| staged[index] == cut) {
+                            return Ok(());
+                        }
+                        same_clip.push(staged.len());
                     }
+                    writers.entry(version.id).or_insert_with(|| match &version.producer {
+                        Producer::Gpu { write, .. } => Some(write.declaration().op),
+                        Producer::Host { .. } => None,
+                    });
+                    staged.push(cut);
                 }
                 Ok(())
             })?;
@@ -647,8 +676,15 @@ impl AliasInvalidation for AliasPlan<'_> {
         &self, cuts: &[Invalidation],
         visit: &mut dyn FnMut(crate::gpu::native_frame::resource::Operation) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
-        use crate::gpu::native_frame::resource::Producer;
         for cut in cuts {
+            let known = self.cut_writers.borrow().get(&cut.previous).copied();
+            if let Some(producer) = known {
+                if let Some(producer) = producer {
+                    visit(producer)?;
+                }
+                continue;
+            }
+            // Legacy clients may pass a cut made by a different plan.
             (self.versions)(cut.old, &mut |version| {
                 if version.id == cut.previous && let Producer::Gpu { write, .. } = &version.producer {
                     visit(write.declaration().op)?;
@@ -5176,6 +5212,69 @@ mod n20xq_tests {
         // A run of another map generation is a retake, as before.
         let moved = Backing { mark: RangeMark { map: 2, ..piece_hi.mark }, ..piece_hi };
         assert_eq!(plan.cuts(write, &[piece_lo, moved], &mut refused), Err("cpu_write_mapping_changed"));
+    }
+
+    #[test]
+    fn n23sp1_alias_cuts_keep_the_producer_from_the_first_visit() {
+        use crate::gpu::native_frame::resource::{
+            Batch, Coverage, Phase, RecordedWrite, Store, Timeline, WriteDeclaration,
+        };
+        use ash::vk::Handle;
+        let bytes = range(0x1000, 16);
+        let old = direct(bytes.base, 0x4000, bytes.len, 1, 0);
+        let buffer = ResourceRegion {
+            resource: Resource::Buffer(BufRef { buffer: vk::Buffer::from_raw(19), offset: 0, len: bytes.len }),
+            ..reach(bytes)
+        };
+        let op = Operation {
+            at: compute::At { queue: 0, submit: 4, packet: 32, seq: 2 },
+            batch: Batch { timeline: Timeline::Queue(0), value: 1 }, recording: 1, ordinal: 0,
+        };
+        let recorded = RecordedWrite::fixture(
+            WriteDeclaration { op, output: 0, usage: Use::Write, reach: buffer, load: Coverage::None, overwrite: Coverage::Whole },
+            old,
+            Store { region: buffer, overwrite: Coverage::Whole, content: Content::Plain, origin: None },
+        );
+        let stored = ResourceVersion {
+            region: buffer,
+            producer: Producer::Gpu { phase: Phase::Recorded, write: Arc::new(recorded) },
+            ..version(1, bytes, old)
+        };
+        let calls = std::cell::Cell::new(0);
+        let versions = |run: Backing, visit: &mut VisitVersion<'_>| {
+            calls.set(calls.get() + 1);
+            if run.overlaps(stored.backing)? { visit(&stored)?; }
+            Ok(())
+        };
+        let nothing = |_: &dyn Arena, _: ResourceRegion| -> Result<Vec<Backing>, &'static str> { Ok(Vec::new()) };
+        let plan = NativeImages::<NoDiag>::alias_plan(&nothing, &versions);
+        let mut cuts = Vec::new();
+        plan.cuts(buffer, &[old], &mut cuts).unwrap();
+        let mut producers = Vec::new();
+        plan.cut_producers(&cuts, &mut |writer| { producers.push(writer); Ok(()) }).unwrap();
+        assert_eq!(producers, [op]);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn n23sp1_same_plane_alias_clips_layers_rect_depth_and_samples() {
+        use ash::vk::Handle;
+        let bytes = range(0x1000, 16);
+        let surface = Surface {
+            base: bytes.base, image: vk::Image::from_raw(1), view: vk::ImageView::from_raw(1),
+            format: vk::Format::R8G8B8A8_UNORM, extent: vk::Extent3D { width: 16, height: 16, depth: 4 },
+            aspect: vk::ImageAspectFlags::COLOR, image_aspect: vk::ImageAspectFlags::COLOR,
+        };
+        let id = super::super::version::ImageId { logical: 1, incarnation: 1 };
+        let plane = |first, count, rect, z, mask| ResourceRegion {
+            resource: Resource::Image { id, surface, span: Span { base: bytes.base, lo: 0, hi: 0, first, count } },
+            bytes, rect: Some(rect), z: Some(z), samples: Some(mask),
+        };
+        let old = plane(1, 4, (0, 0, 8, 8), (0, 3), 0b0110);
+        let incoming = plane(3, 3, (4, 5, 10, 12), (2, 4), 0b1100);
+        assert_eq!(clip_write(old, incoming, bytes), Some(plane(3, 2, (4, 5, 8, 8), (2, 3), 0b0100)));
+        assert!(clip_write(old, plane(5, 1, (0, 0, 8, 8), (0, 3), 0b0110), bytes).is_none());
+        assert_eq!(clip_write(old, reach(bytes), bytes), Some(old), "cross-plane writes share bytes");
     }
 
     #[test]

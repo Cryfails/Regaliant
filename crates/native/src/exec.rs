@@ -18,6 +18,8 @@ use crate::record::Writer;
 mod gfx;
 mod guard;
 mod hazard;
+mod lc;
+pub use lc::{lc_sets_enabled, set_lc_sets};
 mod precise;
 pub use precise::{GuestSync, br_precise, set_br_precise};
 pub use hazard::{br_clears_enabled, br_hazards_enabled, set_br_clears, set_br_hazards};
@@ -27,6 +29,7 @@ mod defer;
 // (Translated modules kept on disk across runs and builds, NATIVE-DESIGN.md 8.1.)
 pub mod trcache;
 pub use guard::{guard_bytes, GUARD_DISPATCH, GUARD_DRAW};
+pub use guard::{lc_gather_enabled, set_lc_gather};
 
 /// Called first on the executor's own threads (the submission thread, the recording worker): its
 /// user's placement of them (the runtime's `thread::pin_native`, `DS_NATIVE_AFFINITY`).
@@ -426,7 +429,7 @@ pub struct Pipe {
     pub layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
+    set: lc::Set,
     /// The translation's and the driver's time to make it, and the translation's alone.
     pub made_in: Duration,
     pub translated_in: Duration,
@@ -447,7 +450,7 @@ pub struct Pipe {
     /// 1's map, made at its first dispatch there (`Exec::lane_set`).
     binds: Vec<(u32, vk::DescriptorType, vk::Buffer, u64)>,
     marks_at: Option<usize>,
-    set1: std::cell::OnceCell<(vk::DescriptorPool, vk::DescriptorSet)>,
+    set1: std::cell::OnceCell<(vk::DescriptorPool, lc::Set)>,
 }
 
 /// What a compute pipeline needs from the device, for threads other than the executor's
@@ -630,7 +633,7 @@ pub fn build_compute(f: &PipeFactory, hash: u64, insts: &[rdna::Inst], plan: &rd
 pub(crate) struct CsRun {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
-    set: vk::DescriptorSet,
+    set: lc::Set,
     /// The table's byte offset in the ring, its workgroups so far.
     table: u64,
     groups: u32,
@@ -663,7 +666,7 @@ pub(crate) struct IStretch {
 pub(crate) struct IItem {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
-    set: vk::DescriptorSet,
+    set: lc::Set,
     push: u32,
     buf: vk::Buffer,
     off: u64,
@@ -3137,7 +3140,8 @@ pub struct Exec {
     last_groups: u32,
     /// The compute pipeline and set the command buffer holds (its serial, the pipeline, the set):
     /// consecutive dispatches of a program bind them once.
-    cbind: Option<(u64, vk::Pipeline, vk::DescriptorSet)>,
+    cbind: Option<lc::Bound>,
+    compute_sets: lc::Classes,
     /// The open run of dispatches (`CsRun`): recorded, as the open batch of draws is, when anything
     /// else is (`end_pass`).
     crun: Option<CsRun>,
@@ -3260,6 +3264,8 @@ impl Exec {
 
     /// The executor on `gpu` with a mirror of guest bytes [base, base + size).
     pub fn new(gpu: Gpu, base: u64, size: u64) -> Result<Exec, String> {
+        lc::init();
+        guard::init_lc_gather();
         hazard::init();
         precise::init();
         let mirror = gpu.mirror(base, size)?;
@@ -3333,7 +3339,7 @@ impl Exec {
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
         let mut images = ImageArena::default();
         images.maintenance8 = gpu.maintenance8;
-        Ok(Exec { frozen: Default::default(), snapshots: Default::default(), gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, hazards: Default::default(), precise: Default::default(), dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retirement: MirrorRetirement::default(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images, img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
+        Ok(Exec { frozen: Default::default(), snapshots: Default::default(), gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, hazards: Default::default(), precise: Default::default(), dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retirement: MirrorRetirement::default(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images, img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, compute_sets: Default::default(), crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -3395,6 +3401,7 @@ impl Exec {
                 return Err(e);
             }
         };
+        let set = self.compute_sets.identify(set, &binds);
         Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in, translated_in, marked, heavy, batched, wave_sg, modes, binds, marks_at, set1: std::cell::OnceCell::new() })
     }
 
@@ -4652,7 +4659,7 @@ impl Exec {
 
     /// A compute pipeline's descriptor set for the current lane: lane 0's is made with the pipeline;
     /// lane 1's, binding lane 1's written-bit map instead, at its first dispatch there.
-    fn lane_set(&self, p: &Pipe) -> Result<vk::DescriptorSet, String> {
+    fn lane_set(&self, p: &Pipe) -> Result<lc::Set, String> {
         let Some(at) = p.marks_at.filter(|_| self.lane == 1) else { return Ok(p.set) };
         if let Some(s) = p.set1.get() {
             return Ok(s.1);
@@ -4661,7 +4668,8 @@ impl Exec {
         let mut binds = p.binds.clone();
         binds[at].2 = m.buffer;
         binds[at].3 = m.size;
-        let made = self.gpu.buffer_set(p.set_layout, &binds)?;
+        let (pool, raw) = self.gpu.buffer_set(p.set_layout, &binds)?;
+        let made = (pool, self.compute_sets.identify(raw, &binds));
         let _ = p.set1.set(made);
         Ok(made.1)
     }
@@ -4872,19 +4880,15 @@ impl Exec {
             unsafe { self.rc.cmd_copy_buffer(cb, self.mirror.buffer, self.ring_gpu(), &st.copies) };
             self.gmark(cb, GK_COPY, 0);
         }
-        self.record_guards(cb, &st.guards);
+        self.record_stretch_guards(cb, &st.guards);
         self.gmark(cb, GK_GUARD, 0);
         let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::SHADER_READ | vk::AccessFlags::UNIFORM_READ)];
         unsafe { self.rc.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]) };
         self.cbind = None;
         for it in &st.items {
             unsafe {
+                self.bind_compute(cb, it.pipeline, it.layout, it.set);
                 let d = &self.rc;
-                if self.cbind != Some((self.cb_serial, it.pipeline, it.set)) {
-                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, it.pipeline);
-                    d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, it.layout, 0, &[it.set, self.gpu.heap_set], &[]);
-                    self.cbind = Some((self.cb_serial, it.pipeline, it.set));
-                }
                 d.cmd_push_constants(cb, it.layout, vk::ShaderStageFlags::ALL, 0, &it.push.to_le_bytes());
                 if it.label != 0 {
                     d.cmd_label(cb, it.label);
@@ -4963,13 +4967,9 @@ impl Exec {
             self.full_barrier(cb);
             self.stats.full_barriers += 2;
         }
+        self.bind_compute(cb, r.pipeline, r.layout, r.set);
         let d = &self.rc;
         unsafe {
-            if self.cbind != Some((self.cb_serial, r.pipeline, r.set)) {
-                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, r.pipeline);
-                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, r.layout, 0, &[r.set, self.gpu.heap_set], &[]);
-                self.cbind = Some((self.cb_serial, r.pipeline, r.set));
-            }
             d.cmd_push_constants(cb, r.layout, vk::ShaderStageFlags::ALL, 0, &((r.table / 4) as u32).to_le_bytes());
             if r.label != 0 {
                 d.cmd_label(cb, r.label);
@@ -6137,17 +6137,11 @@ impl Exec {
         if let Some(h) = label {
             unsafe { self.rc.cmd_label(cb, h) };
         }
+        let pset = self.lane_set(pipe)?;
+        self.bind_compute(cb, pipe.pipeline, pipe.layout, pset);
         let d = &self.rc;
         let off = (at / 4) as u32;
         unsafe {
-            // (Bound once for consecutive dispatches of a program, `cbind`.)
-            let pset = self.lane_set(pipe)?;
-            let same = self.cbind == Some((self.cb_serial, pipe.pipeline, pset));
-            if !same {
-                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
-                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[pset, self.gpu.heap_set], &[]);
-                self.cbind = Some((self.cb_serial, pipe.pipeline, pset));
-            }
             // (A batched program's dispatch of its own: its record's offset flagged as one.)
             let pcw = if pipe.batched { rdna::translate::BATCH_SINGLE | off } else { off };
             d.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::ALL, 0, &pcw.to_le_bytes());

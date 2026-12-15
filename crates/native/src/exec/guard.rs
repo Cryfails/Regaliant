@@ -11,7 +11,7 @@ use super::Exec;
 use crate::gpu::Buffer;
 use super::defer::Cmds;
 use ash::vk;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Instruction, Operand};
 use rspirv::spirv::{self, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, FunctionControl, MemoryAccess, Op, Scope, SelectionControl, StorageClass, Word};
@@ -42,6 +42,23 @@ type Pack = [u32; PACK_WORDS];
 type Pipe = (vk::Pipeline, vk::PipelineLayout);
 static BEFORE: AtomicU64 = AtomicU64::new(0);
 static AFTER: AtomicU64 = AtomicU64::new(0);
+static LC_GATHER: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn init_lc_gather() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| LC_GATHER.store(std::env::var("DS_NATIVE_LC_GATHER").as_deref() == Ok("1"), Ordering::Relaxed));
+}
+
+pub fn set_lc_gather(on: bool) {
+    init_lc_gather();
+    LC_GATHER.store(on, Ordering::Relaxed);
+}
+
+pub fn lc_gather_enabled() -> bool {
+    init_lc_gather();
+    LC_GATHER.load(Ordering::Relaxed)
+}
+
 /// The counters: dispatches and draw records zeroed (`Exec::guard_counts`).
 pub const GUARD_DISPATCH: u32 = 0;
 pub const GUARD_DRAW: u32 = 1;
@@ -90,6 +107,41 @@ fn packing_supported(l: &vk::PhysicalDeviceLimits) -> bool {
 
 fn wide(w: &[u32]) -> u64 {
     u64::from(w[0]) | (u64::from(w[1]) << 32)
+}
+
+// Only for dispatch_stretch's single-record jobs. Keep the original
+// allocations and indirect offsets. With follow=false each 12-byte output
+// starts at a new 64-byte slot. The scalar gather kernel indexes the table
+// by invocation and uses stride ONLY for the destination when gathering.
+fn stretch_job(jobs: &[GuardJob], table: u64) -> Option<GuardJob> {
+    if jobs.len() <= PACK_MAX || jobs.len() > super::STRETCH_MAX || table == 0 {
+        return None;
+    }
+    let mut pc = jobs[0].pc;
+    let base = wide(&pc[2..]);
+    for (i, j) in jobs.iter().enumerate() {
+        let p = &j.pc;
+        if j.groups != 1 || p[4..7] != [1, 3, 3] || p[7..11] != pc[7..11]
+            || wide(&p[11..]) != 0 || wide(&p[2..]) != base.checked_add(64 * i as u64)?
+        {
+            return None;
+        }
+    }
+    pc[0..2].fill(0);
+    pc[4] = jobs.len() as u32;
+    pc[5] = 64 / 4;
+    pc[11] = table as u32;
+    pc[12] = (table >> 32) as u32;
+    Some(GuardJob { pc, groups: pc[4].div_ceil(GUARD_LOCAL), packed: None })
+}
+
+fn stretch_room(head: u64, size: u64, bytes: u64, marks: &super::RingMarks, done: u64) -> bool {
+    head.checked_add(bytes.next_multiple_of(256))
+        .is_some_and(|hi| hi <= size && marks.need(hi).is_none_or(|v| v <= done))
+}
+
+fn stretch_row(j: &GuardJob) -> [u32; 4] {
+    [j.pc[0], j.pc[1], 0, 0] // original address, no rebase, padding
 }
 
 /// The existing stretch boundary, before a job can join a packed dispatch.
@@ -568,6 +620,43 @@ impl Exec {
         record_guards_with(&self.rc, cb, g, jobs, true);
     }
 
+    // Called inside end_pass, possibly while flushing. Never wrap (which
+    // would recursively flush), poll or wait for space. take_ring_copy runs
+    // after end_pass, so it includes this table just like guard_gather's.
+    fn stretch_table(&mut self, jobs: &[GuardJob]) -> Option<GuardJob> {
+        let bytes = 16 * jobs.len() as u64;
+        let done = self.tl_done[(self.lane == 1) as usize];
+        if !stretch_room(self.ring_head, self.ring_size, bytes, &self.ring_marks, done) {
+            return None;
+        }
+        let ring = self.ring_dev.as_ref().map_or(self.ring.address, |b| b.address);
+        let job = stretch_job(jobs, ring + self.ring_base + self.ring_head)?;
+        let at = self.ring_alloc(bytes).ok()?;
+        // SAFETY: the allocation grants exactly one 16-byte row per job.
+        // No table entry aliases the mirror or the separate guard scratch.
+        unsafe {
+            let rows = self.ring.ptr.add(at as usize).cast::<[u32; 4]>();
+            for (i, j) in jobs.iter().enumerate() {
+                rows.add(i).write_unaligned(stretch_row(j));
+            }
+        }
+        // guard_gathers counts joined draws only.
+        Some(job)
+    }
+
+    pub(super) fn record_stretch_guards(&mut self, cb: vk::CommandBuffer, jobs: &[GuardJob]) {
+        if jobs.len() > PACK_MAX && LC_GATHER.load(Ordering::Relaxed) {
+            if let Some(job) = self.stretch_table(jobs) {
+                self.cbind = None;
+                if let Some(g) = self.guard_pipe() {
+                    record_counted(&self.rc, cb, g, &[job], false, jobs.len() as u64);
+                    return;
+                }
+            }
+        }
+        self.record_guards(cb, jobs);
+    }
+
     /// Recorded launches across the executor and recording worker, before and after packing.
     pub fn guard_dispatch_counts(&self) -> [u64; 2] {
         [BEFORE.load(Ordering::Relaxed), AFTER.load(Ordering::Relaxed)]
@@ -606,8 +695,11 @@ impl Exec {
 
 /// Records guard passes into `cb` with the guard's pipeline and layout `g` (`Exec::record_guards`,
 /// and the recording worker's batches).
-pub(crate) fn record_guards_with<D: super::defer::Cmds + ?Sized>(d: &D, cb: vk::CommandBuffer, g: Pipe, mut jobs: &[GuardJob], independent: bool) {
-    let before = jobs.len() as u64;
+pub(crate) fn record_guards_with<D: super::defer::Cmds + ?Sized>(d: &D, cb: vk::CommandBuffer, g: Pipe, jobs: &[GuardJob], independent: bool) {
+    record_counted(d, cb, g, jobs, independent, jobs.len() as u64);
+}
+
+fn record_counted<D: super::defer::Cmds + ?Sized>(d: &D, cb: vk::CommandBuffer, g: Pipe, mut jobs: &[GuardJob], independent: bool, before: u64) {
     let mut launches = 0;
     let mut bound = vk::Pipeline::null();
     while let Some(j) = jobs.first() {
@@ -644,6 +736,51 @@ mod tests {
         let pc = [src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32,
             count, stride, words, 100, 0, counter as u32, (counter >> 32) as u32, table as u32, (table >> 32) as u32];
         GuardJob { pc, groups: count.div_ceil(GUARD_LOCAL), packed: Some((vk::Pipeline::null(), vk::PipelineLayout::null())) }
+    }
+
+    #[test]
+    fn lc_gather_cpu_preserves_sources_outputs_and_counter() {
+        let table = (1u64 << 40) + 256;
+        let jobs: Vec<_> = (0..super::super::STRETCH_MAX as u64)
+            .map(|i| job((1 << 39) + (i % 17) * 28, 0xffff_ffc0 + i * 64, 1, 3, 3, 1 << 38, 0))
+            .collect();
+        for n in [PACK_MAX + 1, 64, 65, jobs.len()] {
+            let g = stretch_job(&jobs[..n], table).unwrap();
+            assert_eq!(g.groups, (n as u32).div_ceil(GUARD_LOCAL));
+            assert_eq!(g.pc[4], n as u32);
+            assert_eq!(wide(&g.pc[11..]), table);
+            assert!(g.packed.is_none());
+            for (i, old) in jobs[..n].iter().enumerate() {
+                let row = stretch_row(old);
+                assert_eq!(wide(&row), wide(&old.pc));
+                assert_eq!(row[2..], [0, 0]);
+                assert_eq!(wide(&g.pc[2..]) + i as u64 * 4 * u64::from(g.pc[5]), wide(&old.pc[2..]));
+                assert_eq!(g.pc[6..11], old.pc[6..11]);
+            }
+        }
+    }
+
+    #[test]
+    fn lc_gather_cpu_keeps_short_or_incompatible_jobs() {
+        let jobs: Vec<_> = (0..8).map(|i| job(256, 4096 + 64 * i, 1, 3, 3, 8192, 0)).collect();
+        assert!(stretch_job(&jobs[..PACK_MAX], 128).is_none());
+        assert!(stretch_job(&jobs, 0).is_none());
+        for field in 2..13 {
+            let mut changed = jobs.clone();
+            changed[3].pc[field] ^= 1;
+            assert!(stretch_job(&changed, 128).is_none());
+        }
+    }
+
+    #[test]
+    fn lc_gather_cpu_never_wraps_or_waits() {
+        let mut marks = super::super::RingMarks::default();
+        assert!(stretch_room(768, 1024, 256, &marks, 0));
+        assert!(!stretch_room(768, 1024, 272, &marks, 0));
+        marks.submitted(1024, 7);
+        marks.wrap();
+        assert!(!stretch_room(0, 1024, 128, &marks, 6));
+        assert!(stretch_room(0, 1024, 128, &marks, 7));
     }
 
     #[test]

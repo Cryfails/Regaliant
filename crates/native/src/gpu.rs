@@ -2955,7 +2955,9 @@ impl Gpu {
             unsafe { instance.get_physical_device_properties2(pick, &mut p2) };
             idp.device_uuid
         };
-        let cfam = if std::env::var("DS_NATIVE_SHARE_COMPUTE").ok().as_deref() == Some("1") {
+        let cfam = if crate::exec::ac_reserved() {
+            crate::exec::ac::family(&families)
+        } else if std::env::var("DS_NATIVE_SHARE_COMPUTE").ok().as_deref() == Some("1") {
             families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE) && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS)).map(|i| i as u32)
         } else {
             None

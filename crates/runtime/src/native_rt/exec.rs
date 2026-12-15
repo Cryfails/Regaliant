@@ -1797,13 +1797,13 @@ pub fn import_ready_enabled() -> bool {
 pub fn init_import_ready() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        IMPORT_READY.store(std::env::var("DS_NATIVE_IMPORT_READY").as_deref() == Ok("1"), Ordering::Relaxed);
+        IMPORT_READY.store(std::env::var("DS_NATIVE_IMPORT_READY").as_deref() != Ok("0"), Ordering::Relaxed);
     });
 }
 
 #[test]
 fn import_ready_first_control_survives_init() {
-    let initial = std::env::var("DS_NATIVE_IMPORT_READY").as_deref() == Ok("1");
+    let initial = std::env::var("DS_NATIVE_IMPORT_READY").as_deref() != Ok("0");
     set_import_ready(!initial);
     assert_eq!(import_ready_enabled(), !initial);
     set_import_ready(initial);
@@ -2163,7 +2163,7 @@ static STREAM128: AtomicBool = AtomicBool::new(false);
 fn init_stream128() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        STREAM128.store(std::env::var("DS_NATIVE_STREAM128").as_deref() == Ok("1"), Ordering::Relaxed);
+        STREAM128.store(std::env::var("DS_NATIVE_STREAM128").as_deref() != Ok("0"), Ordering::Relaxed);
     });
 }
 
@@ -27611,7 +27611,7 @@ mod tests {
         assert_eq!(WalkStream::begin((384, true)).refill, refill_initial);
         set_draw_refill(false);
         super::init_stream128();
-        let initial = std::env::var("DS_NATIVE_STREAM128").as_deref() == Ok("1");
+        let initial = std::env::var("DS_NATIVE_STREAM128").as_deref() != Ok("0");
         assert_eq!(WalkStream::begin((384, true)).count_draws, initial);
         set_stream128(false);
         let mut off = WalkStream::begin((384, true));

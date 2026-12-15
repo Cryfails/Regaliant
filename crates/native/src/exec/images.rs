@@ -60,6 +60,19 @@ fn direct_depth(enabled: bool, src: ImageDesc, dst: ImageDesc, layers: u32, texe
                F::D16_UNORM | F::D16_UNORM_S8_UINT, 2))
 }
 
+// A depth feed can exceed the entire staging ring, even if one layer fits.
+// Use whole rows so that each transfer is tightly packed at the same offset.
+fn depth_strips(height: u32, layers: u32, row_bytes: u64, capacity: u64) -> Option<(u64, impl Iterator<Item = (u32, u32, u32)>)> {
+    let rows = capacity.checked_div(row_bytes)?.min(u64::from(height)) as u32;
+    if rows == 0 || layers == 0 {
+        return None;
+    }
+    let strips = (0..layers).flat_map(move |layer| {
+        (0..height).step_by(rows as usize).map(move |y| (layer, y, rows.min(height - y)))
+    });
+    Some((row_bytes * u64::from(rows), strips))
+}
+
 /// Device memory blocks images are placed in (each image whole in one).
 const IMAGE_BLOCK: u64 = 256 << 20;
 
@@ -2189,7 +2202,27 @@ impl Exec {
             return Ok(());
         }
         if len > self.st_size {
-            return Err(format!("a copy of {len} bytes"));
+            // A single allocation reused in queue order. Do not wrap the
+            // staging ring and wait for the GPU between strips.
+            if src.desc.ty3d || dst.desc.ty3d || block_of(src.desc.format).is_some() || block_of(dst.desc.format).is_some() {
+                return Err(format!("a copy of {len} bytes"));
+            }
+            let row_bytes = u64::from(src.desc.width) * u64::from(texel);
+            let (bytes, strips) = depth_strips(src.desc.height, layers, row_bytes, self.st_size.min(64 << 20))
+                .ok_or_else(|| format!("a copy of {len} bytes"))?;
+            let at = self.staging_alloc(bytes)?;
+            for (layer, y, rows) in strips {
+                let region = |img| {
+                    let mut r = Self::level_region(img, 0, layer, 1, at);
+                    r.image_offset.y = y as i32;
+                    r.image_extent.height = rows;
+                    r
+                };
+                self.depth_transfer(src.image, dst.image, self.staging.buffer, bytes, region(src), region(dst))?;
+            }
+            self.stats.depth_staged += 1;
+            self.stats.copies += 1;
+            return Ok(());
         }
         // Without maintenance8 the bit-preserving bridge still need not
         // use the mapped staging ring. Prefer device memory and retire the old
@@ -2219,22 +2252,27 @@ impl Exec {
             }
             None => (self.staging.buffer, self.staging_alloc(len)?),
         };
+        let a = Self::level_region(src, 0, 0, layers, at);
+        let b = Self::level_region(dst, 0, 0, layers, at);
+        self.depth_transfer(src.image, dst.image, buffer, len, a, b)?;
+        self.stats.depth_staged += 1;
+        self.stats.copies += 1;
+        Ok(())
+    }
+
+    fn depth_transfer(&mut self, src: vk::Image, dst: vk::Image, buffer: vk::Buffer, len: u64, a: vk::BufferImageCopy, b: vk::BufferImageCopy) -> Result<(), String> {
         self.need_full();
         let cb = self.cb()?;
-        let a = [Self::level_region(src, 0, 0, layers, at)];
-        unsafe { self.rc.cmd_copy_image_to_buffer(cb, src.image, vk::ImageLayout::GENERAL, buffer, &a) };
+        unsafe { self.rc.cmd_copy_image_to_buffer(cb, src, vk::ImageLayout::GENERAL, buffer, &[a]) };
         // Both transfers are in this command buffer. Only the staging bytes
         // pass between them. Keep the full orders around the pair.
         let bridge = vk::BufferMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .buffer(buffer).offset(at).size(len);
+            .buffer(buffer).offset(a.buffer_offset).size(len);
         unsafe { self.rc.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[bridge], &[]) };
-        self.stats.depth_staged += 1;
-        let b = [Self::level_region(dst, 0, 0, layers, at)];
-        unsafe { self.rc.cmd_copy_buffer_to_image(cb, buffer, dst.image, vk::ImageLayout::GENERAL, &b) };
+        unsafe { self.rc.cmd_copy_buffer_to_image(cb, buffer, dst, vk::ImageLayout::GENERAL, &[b]) };
         self.need_full();
-        self.stats.copies += 1;
         Ok(())
     }
 
@@ -2515,6 +2553,25 @@ impl Exec {
 mod slab_tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn oversized_depth_feeds_cover_every_row_once_without_ring_wrap() {
+        for (width, height, layers, texel) in [(3840, 2160, 9, 4), (8192, 8193, 3, 2)] {
+            let row = width * texel;
+            let (bytes, strips) = depth_strips(height, layers, row, 64 << 20).unwrap();
+            assert!(bytes <= 64 << 20);
+            let mut next = 0;
+            for (layer, y, rows) in strips {
+                assert_eq!(layer * height + y, next);
+                assert!(rows > 0 && rows <= height - y && u64::from(rows) * row <= bytes);
+                next += rows;
+            }
+            assert_eq!(next, layers * height);
+        }
+        let (bytes, strips) = depth_strips(5, 1, 12, 60).unwrap();
+        assert_eq!(bytes, 60);
+        assert_eq!(strips.collect::<Vec<_>>(), [(0, 0, 5)]);
+    }
 
     #[test]
     fn depth_feed_needs_enabled_feature_and_compatible_planes() {

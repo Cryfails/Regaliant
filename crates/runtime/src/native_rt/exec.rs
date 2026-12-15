@@ -26188,6 +26188,8 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
     let _ = ::native::exec::HITCH_GPU_WAIT.set(|t0, what| crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::GpuWait, t0, || what.to_string()));
     let _ = ::native::exec::HITCH_HOST_WAIT.set(|t0, what| crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Upload, t0, || what.to_string()));
     let _ = NATIVE_BUDGET.set(ex.gpu.budget());
+    // The stall reporter cannot sync with a lister that is inside a pipeline build.
+    let stall_store = ex.gpu.store.as_ref().map(Arc::downgrade);
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     ex.serial_dispatches = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("dispatches");
@@ -26260,7 +26262,7 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)
     if continuous() {
-        let _ = std::thread::Builder::new().name("native-exec-memory".into()).spawn(|| {
+        let _ = std::thread::Builder::new().name("native-exec-memory".into()).spawn(move || {
             let mut gov = WsGov::new();
             start_fault_watch();
             let mut tc = ThreadCensus::default();
@@ -26379,8 +26381,16 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
                         if stuck_said != n {
                             stuck_said = n;
                             let (prog, phase) = (CUR_PIPE_PROG.load(Ordering::Relaxed), ::native::exec::PIPE_PHASE.load(Ordering::Relaxed));
-                            crate::warn!("native exec: the executor's thread has been at \"{what}\" for {:.1} s (the last pipeline begun: {prog:016x}, phase {phase} (1 translating, 2 the driver))", t.elapsed().as_secs_f64());
-                            // (In the driver: its modules saved to the run folder, local data.)
+                            // Phase 1 includes Store::make and the driver call. Phase 2
+                            // installs the built pipeline. Calls include background workers.
+                            let calls = &::native::gpu::DRIVER_CALLS[3];
+                            let done = calls[1].load(Ordering::Relaxed);
+                            let started = calls[0].load(Ordering::Relaxed);
+                            crate::warn!("native exec: the executor's thread has been at \"{what}\" for {:.1} s (last compute pipeline requested {prog:016x}, inline pipeline phase {phase} (0 idle, 1 building, 2 installing), pipeline driver calls {started} started, {done} finished)", t.elapsed().as_secs_f64());
+                            if let Some(store) = stall_store.as_ref().and_then(|s| s.upgrade()) {
+                                crate::warn!("native exec: at stall: {}", store.status());
+                            }
+                            // (In installation: the last modules saved to the run folder, local data.)
                             if phase == 2 {
                                 if let (Some(dir), Ok(m)) = (crate::run_dir(), ::native::exec::PIPE_MODULES.lock()) {
                                     for (i, words) in m.iter().enumerate() {

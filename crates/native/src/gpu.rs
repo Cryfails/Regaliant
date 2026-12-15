@@ -2400,6 +2400,54 @@ fn turn_on(names: &[String], table: &[&str], on: &mut [vk::Bool32], have: &[vk::
     lacking
 }
 
+// Keep preparation and play on the device features used by the existing
+// pipeline store. Adding maintenance8 can force the driver to recompile
+// even unchanged pipelines during a level load. Store devices already have
+// the buffer path in Exec::copy_through for the same depth bits.
+fn request_maintenance8(
+    for_store: bool,
+    advertised: bool,
+    names: &mut Vec<*const std::ffi::c_char>,
+    query: impl FnOnce() -> Option<crate::exec::Maintenance8>,
+) -> Option<crate::exec::Maintenance8> {
+    if for_store || !advertised {
+        return None;
+    }
+    let feature = query()?;
+    names.push(crate::exec::Maintenance8::NAME.as_ptr());
+    Some(feature)
+}
+
+#[test]
+fn prepared_pipelines_keep_the_same_device_even_when_maintenance8_is_available() {
+    use crate::exec::Maintenance8;
+    let existing = ash::khr::swapchain::NAME.as_ptr();
+    for for_store in [true, false] {
+        for advertised in [true, false] {
+            for supported in [true, false] {
+                let mut names = vec![existing];
+                let feature = request_maintenance8(for_store, advertised, &mut names, || {
+                    assert!(!for_store && advertised);
+                    let mut f = Maintenance8::default();
+                    f.enabled = vk::TRUE;
+                    supported.then_some(f)
+                });
+                if !for_store && advertised && supported {
+                    assert_eq!(feature.unwrap().enabled, vk::TRUE);
+                    assert_eq!(names.len(), 2);
+                    assert_eq!(names[0], existing);
+                    // Both names are static Vulkan extension strings.
+                    assert_eq!(unsafe { std::ffi::CStr::from_ptr(names[1]) }, Maintenance8::NAME);
+                } else {
+                    // Neither an extension name nor a feature in the device chain.
+                    assert!(feature.is_none());
+                    assert_eq!(names, [existing]);
+                }
+            }
+        }
+    }
+}
+
 impl Gpu {
     /// The device (`pick_device`), with the native modules' features.
     pub fn new() -> Result<Gpu, String> {
@@ -2680,14 +2728,11 @@ impl Gpu {
         let exts = vkr(unsafe { instance.enumerate_device_extension_properties(pick) }, "device extensions")?;
         let has_ext = |n: &std::ffi::CStr| exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|x| x == n));
         let mut ext_names: Vec<*const std::ffi::c_char> = Vec::new();
-        // VK_KHR_maintenance8 where the device offers it: direct color-to-depth copies (lane aov).
-        let mut m8 = has_ext(crate::exec::Maintenance8::NAME)
-            .then(|| crate::exec::Maintenance8::query(&instance, pick))
-            .flatten();
+        let for_store = crate::store::device_for_store();
+        let mut m8 = request_maintenance8(for_store, has_ext(crate::exec::Maintenance8::NAME), &mut ext_names, || {
+            crate::exec::Maintenance8::query(&instance, pick)
+        });
         let maintenance8 = m8.is_some();
-        if maintenance8 {
-            ext_names.push(crate::exec::Maintenance8::NAME.as_ptr());
-        }
         // (The asking SDKs' needs, kept while the device is made: their names are in `ext_names`.)
         let mut ask_names: Vec<Needs> = Vec::new();
         let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default().fragment_shader_barycentric(true);
@@ -2881,7 +2926,6 @@ impl Gpu {
         // off there).
         let has_m5 = has_ext(ash::khr::maintenance5::NAME);
         let bins_asked = std::env::var("DS_NATIVE_PBIN").ok().as_deref() == Some("1");
-        let for_store = crate::store::device_for_store();
         let (pb_ok, pbin_said) = if bins_asked || for_store { unsafe { crate::pbin::supported(&instance, pick) } } else { (false, "not asked for (DS_NATIVE_PBIN, no store)".to_string()) };
         let want_pbin = pb_ok && has_m5;
         let pb_control = want_pbin && unsafe { crate::pbin::internal_cache_control(&instance, pick) };

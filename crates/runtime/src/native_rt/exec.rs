@@ -2110,29 +2110,56 @@ fn stream_ops() -> (usize, bool) {
     })
 }
 
+static STREAM128: AtomicBool = AtomicBool::new(false);
+
+fn init_stream128() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        STREAM128.store(std::env::var("DS_NATIVE_STREAM128").as_deref() == Ok("1"), Ordering::Relaxed);
+    });
+}
+
+/// Takes effect at the next Front::begin. A control command can arrive before Front::new.
+pub fn set_stream128(on: bool) {
+    init_stream128();
+    STREAM128.store(on, Ordering::Relaxed);
+}
+
 // One op can contain many joined draws. Bound the walk ahead of the
 // executor in source draws as well as ops, only at complete commands.
 // An explicit op limit keeps its original meaning, including zero.
 #[derive(Default)]
 struct WalkStream {
+    limit: usize,
+    count_draws: bool,
     draws: usize,
-    sent: bool,
+    owes_end: bool,
 }
 
 impl WalkStream {
-    fn due(&self, ops: usize, (limit, count_draws): (usize, bool)) -> bool {
-        ops != 0 && limit != 0 && (ops >= limit || (count_draws && self.draws >= 128))
+    fn begin((limit, implicit): (usize, bool)) -> Self {
+        let count_draws = implicit && STREAM128.load(Ordering::Relaxed);
+        Self { limit, count_draws, ..Self::default() }
+    }
+
+    fn draw(&mut self) {
+        self.draws += self.count_draws as usize;
+    }
+
+    fn due(&self, ops: usize) -> bool {
+        ops != 0 && self.limit != 0 && (ops >= self.limit || self.draws >= 128)
     }
 
     fn sent_part(&mut self) {
+        // Every part sent in draw-counting mode needs one End, even at the op limit.
+        self.owes_end = self.count_draws;
         self.draws = 0;
-        self.sent = true;
     }
 
     fn needs_end(&mut self, ops: usize) -> bool {
         // Even a cut on the final draw owes the executor exactly one End.
         let old = std::mem::take(self);
-        old.sent || ops != 0
+        old.owes_end || ops != 0
     }
 }
 
@@ -10531,6 +10558,7 @@ impl Front {
     }
 
     pub fn new() -> Front {
+        init_stream128();
         let _ = ::native::exec::THREAD_START.set(crate::thread::pin_native);
         let _ = ::native::gpu::LOG.set(native_log);
         if global_records() {
@@ -10887,7 +10915,7 @@ impl Front {
             self.hold_check(compare);
         }
         self.queue = queue;
-        self.stream = WalkStream::default();
+        self.stream = WalkStream::begin(stream_ops());
         if walk_lists() && self.ops.capacity() == 0 {
             if let Some(&n) = self.ops_hint.get(&queue) {
                 self.ops.reserve(n.min(1 << 15));
@@ -11305,7 +11333,7 @@ impl Front {
     /// numbers ops as they arrive and the walk is on one submission at a time, so the order holds;
     /// the submission's end comes with its last part.
     pub fn stream(&mut self) {
-        if self.dead || !self.stream.due(self.ops.len(), stream_ops()) || (self.exact && hold_frame() && !continuous()) {
+        if self.dead || !self.stream.due(self.ops.len()) || (self.exact && hold_frame() && !continuous()) {
             return;
         }
         self.flush_takes();
@@ -12436,7 +12464,7 @@ impl Front {
 
     /// A draw begins (its stages come next).
     pub fn draw_begin(&mut self) {
-        self.stream.draws += 1;
+        self.stream.draw();
         self.stages.clear();
     }
 
@@ -26720,13 +26748,13 @@ mod tests {
 
     #[test]
     fn walk_stream_joined_draws_and_exact_tail() {
-        let mut s = super::WalkStream::default();
+        let mut s = super::WalkStream { limit: 384, count_draws: true, ..Default::default() };
         for _ in 0..2 {
-            s.draws = 127;
-            assert!(!s.due(12, (384, true)));
-            s.draws += 1;
-            assert!(s.due(12, (384, true)));
-            assert!(!s.due(0, (384, true)));
+            for _ in 0..127 { s.draw(); }
+            assert!(!s.due(12));
+            s.draw();
+            assert!(s.due(12));
+            assert!(!s.due(0));
             s.sent_part();
             assert_eq!(s.draws, 0);
         }
@@ -26735,16 +26763,43 @@ mod tests {
     }
 
     #[test]
-    fn walk_stream_compute_and_explicit_limits() {
-        let mut s = super::WalkStream::default();
-        assert!(!s.due(383, (384, true)));
-        assert!(s.due(384, (384, true)));
-        s.draws = 512;
-        assert!(!s.due(512, (0, false)));
-        assert!(!s.due(511, (512, false)));
-        assert!(s.due(512, (512, false)));
-        assert!(s.needs_end(1));
-        assert_eq!(s.draws, 0);
+    fn walk_stream_switch_latches_and_preserves_limits() {
+        use super::{WalkStream, set_stream128};
+        super::init_stream128();
+        let initial = std::env::var("DS_NATIVE_STREAM128").as_deref() == Ok("1");
+        assert_eq!(WalkStream::begin((384, true)).count_draws, initial);
+        set_stream128(false);
+        let mut off = WalkStream::begin((384, true));
+        set_stream128(true);
+        let mut on = WalkStream::begin((384, true));
+        let mut disabled = WalkStream::begin((0, false));
+        let mut custom = WalkStream::begin((512, false));
+        set_stream128(false);
+        let mut back = WalkStream::begin((384, true));
+        set_stream128(initial);
+        let mut ops_only = WalkStream { limit: 384, count_draws: true, ..Default::default() };
+        assert!(ops_only.due(384));
+        ops_only.sent_part();
+        assert!(ops_only.needs_end(0));
+        assert!(!ops_only.needs_end(0));
+        assert!(!on.due(383));
+        assert!(on.due(384));
+        for s in [&mut off, &mut on, &mut disabled, &mut custom, &mut back] {
+            for _ in 0..128 { s.draw(); }
+        }
+        assert!(on.due(12));
+        on.sent_part();
+        assert!(on.needs_end(1));
+        assert!(!on.needs_end(0));
+        for s in [&mut off, &mut back] {
+            assert!(!s.due(383));
+            assert!(s.due(384));
+            s.sent_part();
+            assert!(!s.needs_end(0));
+        }
+        assert!(!disabled.due(512));
+        assert!(!custom.due(511));
+        assert!(custom.due(512));
     }
 
     #[test]

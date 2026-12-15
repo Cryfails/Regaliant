@@ -27,6 +27,12 @@ This branch is upstream Regaliant 0.2.1 plus performance work. Nothing here chan
 - Fixed command record reads are reused along paths that always run them.
 - Buffer reads fetch a second word only when the bytes cross a word boundary, share one alignment branch, and use the real format width.
 
+**Fixed: black sky and rainbow fog (also in upstream 0.2.0 and 0.2.1)**
+- About one launch in five, parts of the sky and fog in Boletaria turned black, purple or green and stayed that way. The cause: a copy of game memory to the GPU could land on top of a lighting probe counter the GPU had just written, so thousands of probes were never lit. Copies that overlap GPU writes not yet landed now wait for them. 8 of 8 test launches were clean afterwards, with no measurable cost. (On by default; `DS_NATIVE_IMPORT_READY=0` turns it off.)
+
+**Draw streaming**
+- Long draw batches are handed to the GPU every 128 draws instead of waiting for the whole batch (+0.4 to +0.7 fps in 1-1). (On by default; `DS_NATIVE_STREAM128=0` turns it off.)
+
 **Diagnostics**
 - The stall watch now works when only the native renderer presents, and stall reports include the pipeline workers.
 
@@ -45,7 +51,7 @@ This branch is upstream Regaliant 0.2.1 plus performance work. Nothing here chan
 - In 1-1, DLSS still has 2 to 6 % of frames slightly over 16.7 ms (most at 17 to 18 ms).
 - Native 4K Ultra in 1-1 is limited by the game's own GPU work, and does not yet hold 60 fps.
 
-Work on the remaining 1-1 frame drops is ongoing.
+- Measured but not kept (within run noise): narrower GPU barriers, record-copy barriers, earlier draw refill, vector write-back, descriptor reuse, a separate async compute queue (a net loss), and a SPIR-V optimizer pass over the hottest shaders (0.06 ms). The Ultra extras over the PS5 settings (finest tessellation, 16x filtering) cost about 0.1 ms.
 
 <p align="center"><img src="assets/regaliant-logo.png" alt="Regaliant" width="560"></p>
 

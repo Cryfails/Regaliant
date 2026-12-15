@@ -4901,6 +4901,16 @@ fn index_size(t: ash::vk::IndexType) -> u64 {
     }
 }
 
+/// The index buffer joined draws of one base and type bind: the larger of their sizes, or to the
+/// mirror's end (0) where one is not known. Bound with the first draw's, a later draw's indices
+/// past it would read index 0 (a review, 2026-12-15).
+fn joined_index(a: Option<(u64, ash::vk::IndexType, u64)>, b: Option<(u64, ash::vk::IndexType, u64)>) -> Option<(u64, ash::vk::IndexType, u64)> {
+    match (a, b) {
+        (Some((at, ty, n)), Some((_, _, m))) => Some((at, ty, if n == 0 || m == 0 { 0 } else { n.max(m) })),
+        _ => a,
+    }
+}
+
 /// A joined op's records gathered (`DrawOp::item_args`, `item_index`): its arguments with the
 /// lowest of its index buffers bound, and each draw's record and first index's rebase (its index
 /// buffer's distance from that one, in indices); none when its records lie one stride apart with
@@ -13176,7 +13186,7 @@ impl Front {
             d.item_of.push(d.items.len() as u32);
         }
         let n = (pm + 1) as u64 * stride as u64;
-        d.plan.args = DrawArgs::Indirect { args: pa, max: pm + 1, stride, count: None, index: pi };
+        d.plan.args = DrawArgs::Indirect { args: pa, max: pm + 1, stride, count: None, index: joined_index(pi, index) };
         if scattered {
             // (Its first records' span as it was, then each record.)
             d.plan.reads.push((args, stride as u64));
@@ -26748,5 +26758,17 @@ mod tests {
         assert_eq!(p.gaps(40, 41), vec![(40, 41)]);
         assert_eq!(p.count(), 20);
         assert_eq!(p.intervals(), vec![(10, 20), (30, 40)]);
+    }
+
+    /// Joined draws bind the larger index buffer, or to the mirror's end where one's size is
+    /// not known.
+    #[test]
+    fn joined_index_sizes() {
+        let t = ash::vk::IndexType::UINT16;
+        let ix = |n| Some((0x1000u64, t, n));
+        assert_eq!(super::joined_index(ix(12), ix(96)), ix(96));
+        assert_eq!(super::joined_index(ix(96), ix(12)), ix(96));
+        assert_eq!(super::joined_index(ix(96), ix(0)), ix(0));
+        assert_eq!(super::joined_index(None, None), None);
     }
 }

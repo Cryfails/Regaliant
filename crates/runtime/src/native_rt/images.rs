@@ -2861,7 +2861,9 @@ impl Reg {
             // showed black, run -174146.)
             self.dummy_view(ex, i, storage, view)?;
             self.stats.null_tsharps += 1;
-            if !in_guest {
+            // (The all-zero T# names no image for good, `IdRegistry::none`: its view is kept, not
+            // written again at each use while the GPU may read it.)
+            if !in_guest && raw != [0; 8] {
                 self.unreadable_view.insert((i, storage as u32));
             }
             return Ok(());

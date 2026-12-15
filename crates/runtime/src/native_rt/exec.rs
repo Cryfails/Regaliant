@@ -9653,6 +9653,17 @@ pub fn set_read_settled(on: bool) {
     READ_SETTLED.store(on, Ordering::Relaxed);
 }
 
+// Research only. Follow configured burst read links into subsequent host
+// upload requests, without reading back their contents.
+static READ_RECOPY: AtomicBool = AtomicBool::new(false);
+pub fn set_read_recopy(on: bool) {
+    READ_RECOPY.store(on, Ordering::Relaxed);
+}
+
+const READ_RECOPY_RANGES: usize = 16;
+const READ_RECOPY_ROWS: usize = 256;
+const READ_RECOPY_FLIPS: u64 = 64;
+
 fn read_links() -> &'static [(u64, usize)] {
     static LINKS: OnceLock<Vec<(u64, usize)>> = OnceLock::new();
     LINKS.get_or_init(|| parse_read_ranges(&std::env::var("DS_NATIVE_READ_LINKS").unwrap_or_default()))
@@ -9686,6 +9697,30 @@ fn read_ranges() -> &'static [(u64, usize)] {
 fn read_targets() -> &'static [(u64, usize)] {
     static TARGETS: OnceLock<Vec<(u64, usize)>> = OnceLock::new();
     TARGETS.get_or_init(|| parse_read_ranges(&std::env::var("DS_NATIVE_READ_TARGETS").unwrap_or_default()))
+}
+
+fn read_track_ranges() -> &'static [(u64, usize)] {
+    static TRACKS: OnceLock<Vec<(u64, usize)>> = OnceLock::new();
+    TRACKS.get_or_init(|| parse_read_ranges(&std::env::var("DS_NATIVE_READ_TRACK").unwrap_or_default()))
+}
+
+fn read_recopy_overlap(run: (u64, u64), tracked: (u64, u64)) -> Option<(u64, u64)> {
+    let start = run.0.max(tracked.0);
+    let end = run.0.checked_add(run.1)?.min(tracked.0.checked_add(tracked.1)?);
+    (start < end).then(|| (start, end - start))
+}
+
+#[test]
+fn read_recopy_cpu() {
+    let tracked = (100, 40);
+    assert_eq!(read_recopy_overlap((90, 20), tracked), Some((100, 10)));
+    assert_eq!(read_recopy_overlap((130, 20), tracked), Some((130, 10)));
+    assert_eq!(read_recopy_overlap((110, 5), tracked), Some((110, 5)));
+    assert_eq!(read_recopy_overlap((90, 60), tracked), Some(tracked));
+    assert_eq!(read_recopy_overlap((90, 10), tracked), None);
+    assert_eq!(read_recopy_overlap((140, 20), tracked), None);
+    assert_eq!(read_recopy_overlap((110, 0), tracked), None);
+    assert_eq!(read_recopy_overlap((u64::MAX - 1, 2), tracked), None);
 }
 
 fn in_read_settled_window(start: u64, flip: u64) -> bool {
@@ -14970,6 +15005,8 @@ struct LStats {
     read_active: Option<u64>,
     read_bytes: u64,
     read_settled_done: bool,
+    read_recopy_ranges: Vec<(u64, u64)>,
+    read_recopy_rows: usize,
 }
 
 /// Whether the mirror's block `g` (of `per` pages) holds GPU results guest memory does not hold
@@ -16295,6 +16332,7 @@ impl Run {
                             }
                         }
                         if !parts.is_empty() {
+                            l.log_read_recopies("snapshot-partial", parts.iter().map(|(a, b)| (*a, b.len() as u64)));
                             let _ = l.ex.upload_many(&parts);
                         }
                     });
@@ -16337,6 +16375,7 @@ impl Run {
                             }
                             if !items.is_empty() {
                                 self.k.go(move |l| {
+                                    l.log_read_recopies("snapshot", items.iter().map(|(a, b)| (*a, b.len() as u64)));
                                     let _ = l.ex.upload_snapshots(items);
                                 });
                             }
@@ -17808,6 +17847,7 @@ impl Run {
                     self.stats.label_overlays += 1;
                 }
                 self.k.go(move |l| {
+                    l.log_read_recopies("zero", zeros.iter().copied());
                     let r = l.ex.zero_runs(&zeros);
                     l.ok(r);
                     l.overlay_labels(&again, true);
@@ -19669,6 +19709,7 @@ impl Run {
                 if !v.is_empty() {
                     let bytes: u64 = v.iter().map(|i| i.1.len() as u64).sum();
                     self.k.go(move |l| {
+                        l.log_read_recopies("frozen", v.iter().map(|(a, b)| (*a, b.len() as u64)));
                         let r = l.ex.upload_frozen(v);
                         l.ok(r);
                     });
@@ -20410,7 +20451,15 @@ impl Run {
                     // (The title's flip this one is, the numbering the comparison and the traces'
                     // `_FROM` switches use: the executor's own count runs ~1,500 behind it.)
                     // (Alone mode, no comparison: the flips carry no tag, the executor's own count.)
-                    self.k.sync().img.title_flip = if tag == 0 && alone() { self.flips } else { tag };
+                    {
+                        let l = self.k.sync();
+                        l.img.title_flip = if tag == 0 && alone() { self.flips } else { tag };
+                        if !l.stats.read_recopy_ranges.is_empty()
+                            && l.img.title_flip.wrapping_sub(l.stats.first_read_flip) >= READ_RECOPY_FLIPS
+                        {
+                            l.stats.read_recopy_ranges = Vec::new();
+                        }
+                    }
                     if WATCH_FROM_REQ.swap(false, Ordering::Relaxed) {
                         let at = if alone() { self.flips + 1 } else { tag + 1 };
                         super::images::WATCH_FROM.store(at, Ordering::Relaxed);
@@ -21887,6 +21936,7 @@ impl Lister {
                 }
             }
         };
+        self.log_read_recopies("take", runs.iter().copied());
         let big = taken >= 2048;
         let (pf0, tc) = if big { (page_faults(), Some(Instant::now())) } else { (0, None) };
         // SAFETY: each run's pages are readable host memory at their guest addresses (checked
@@ -22211,10 +22261,34 @@ impl Lister {
         Ok(())
     }
 
+    /// Clip incoming upload requests to the tracked bindings in recording order.
+    /// The upload may still filter held or unchanged bytes when it records the copies.
+    fn log_read_recopies(&mut self, path: &str, runs: impl IntoIterator<Item = (u64, u64)>) {
+        if self.stats.read_recopy_ranges.is_empty() || self.stats.read_recopy_rows > READ_RECOPY_ROWS
+            || !READ_RECOPY.load(Ordering::Relaxed) {
+            return;
+        }
+        let flip = self.img.title_flip;
+        let seq = self.stats.read_seq;
+        for (base, size) in runs {
+            for &tracked in &self.stats.read_recopy_ranges {
+                let Some((start, bytes)) = read_recopy_overlap((base, size), tracked) else { continue };
+                if self.stats.read_recopy_rows == READ_RECOPY_ROWS {
+                    crate::warn!("native exec: read recopy truncated after {READ_RECOPY_ROWS} rows at flip {flip}");
+                    self.stats.read_recopy_rows += 1;
+                    return;
+                }
+                self.stats.read_recopy_rows += 1;
+                crate::info!("native exec: read recopy {path} flip {flip} after read {seq} base {base:#x} tracked {:#x}+{:#x} overlap {start:#x}+{bytes:#x}", tracked.0, tracked.1);
+            }
+        }
+    }
+
     /// Lanes: copies from imported guest memory into the mirror (`copies`: buffer, offset, address,
     /// bytes), recorded on this lane, after the other lane's gathers of their pages still in flight
     /// (`gath_lanes`; this lane's own are before them in its queue's order).
     fn copies_after_gathers(&mut self, copies: &[(ash::vk::Buffer, u64, u64, u64)]) {
+        self.log_read_recopies("import", copies.iter().map(|&(_, _, a, n)| (a, n)));
         if self.gath_lanes.is_empty() {
             return;
         }
@@ -24926,9 +25000,20 @@ impl Lister {
                 self.stats.read_seq += 1;
                 let seq = self.stats.read_seq;
                 let h = d.prog.hash;
+                let tracks = if bursts && READ_RECOPY.load(Ordering::Relaxed)
+                    && self.stats.read_recopy_rows <= READ_RECOPY_ROWS {
+                    read_track_ranges()
+                } else {
+                    &[]
+                };
                 for &(r, base, size) in &ranges {
                     if bursts {
                         crate::info!("native exec: read link {seq} {h:016x} flip {flip} r{r} {base:#x}+{size:#x}");
+                        if self.stats.read_recopy_ranges.len() < READ_RECOPY_RANGES
+                            && tracks.contains(&(h, r)) && size != 0 && in_span(base, size)
+                            && !self.stats.read_recopy_ranges.contains(&(base, size)) {
+                            self.stats.read_recopy_ranges.push((base, size));
+                        }
                     }
                     if !read_ranges().contains(&(h, r)) && !(bursts && read_links().contains(&(h, r))) { continue; }
                     let name = format!("ar2-{seq}-{h:016x}-{base:x}-{r}.bin");
@@ -26315,6 +26400,7 @@ fn assets_pending() -> bool {
 
 fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>) {
     set_read_bursts(std::env::var("DS_NATIVE_READ_BURSTS").as_deref() == Ok("1"));
+    set_read_recopy(std::env::var("DS_NATIVE_READ_RECOPY").as_deref() == Ok("1"));
     set_read_settled(std::env::var("DS_NATIVE_READ_SETTLED").as_deref() == Ok("1"));
     set_read_window(std::env::var("DS_NATIVE_READ_WINDOW").as_deref() == Ok("1"));
     let draining = Arc::new(AtomicBool::new(false));

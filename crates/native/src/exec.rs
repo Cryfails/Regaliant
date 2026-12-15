@@ -888,6 +888,60 @@ enum SubCb {
     Job(u64),
 }
 
+type Recorded = Result<Vec<vk::CommandBuffer>, String>;
+
+// At most one adjacent, ready submission. No new host or view dependencies,
+// no joins or waits, no crossing a bind, queue change, or interval boundary.
+// Leave a rejected operation and any prefetched results for the usual path.
+fn ready_followup(
+    next: &mut Option<QOp>, queue: vk::Queue, sem: vk::Semaphore, value: u64, host: u64, views: u64,
+    results: Option<&std::sync::mpsc::Receiver<(u64, Recorded)>>,
+    held: &mut std::collections::HashMap<u64, Recorded>,
+) -> Option<(u64, Vec<vk::CommandBuffer>)> {
+    let QOp::Submit { queue: q, sem: s, value: v, cbs, waits, host: h, views: w } = next.as_ref()? else { return None };
+    if *q != queue || *s != sem || *v != value.checked_add(1)? || *h > host || *w > views || !waits.is_empty() || cbs.is_empty() {
+        return None;
+    }
+    let mut ready = Vec::new();
+    for part in cbs {
+        match part {
+            SubCb::Cb(cb) => ready.push(*cb),
+            SubCb::Job(id) => {
+                // Poll once per missing job. Never wait for the recorder here.
+                if !held.contains_key(id) {
+                    let (key, r) = results?.try_recv().ok()?;
+                    held.insert(key, r);
+                }
+                ready.extend_from_slice(held.get(id)?.as_ref().ok()?);
+            }
+        }
+    }
+    let signal = *v;
+    for part in cbs {
+        if let SubCb::Job(id) = part {
+            held.remove(id);
+        }
+    }
+    *next = None;
+    Some((signal, ready))
+}
+
+fn note_submitted(queue: vk::Queue, sem: vk::Semaphore, value: u64, waits: Vec<(vk::Semaphore, u64)>, at: u64) {
+    use std::sync::atomic::Ordering;
+    if TL_GPU.load(Ordering::Relaxed) {
+        if let Ok(mut v) = TL_SUBS.lock() {
+            if v.len() < 100_000 {
+                v.push((value, waits.iter().map(|w| w.1).collect()));
+            }
+        }
+    }
+    sub_log(SubRec { queue, waits, sem, value, bind: false });
+    let i = (value % 4096) as usize;
+    SUB_VALUE[i].store(0, Ordering::Release);
+    SUB_NS[i].store(at, Ordering::Release);
+    SUB_VALUE[i].store(value, Ordering::Release);
+}
+
 /// With the lanes (`DS_NATIVE_LANES=1`): the submission thread's last 4,096 queue operations
 /// (the queue, its waits, its signal, whether a bind), for `stall_report`.
 struct SubRec {
@@ -989,13 +1043,20 @@ impl Submitter {
                 }
                 // (The recording worker's results once handed over, and those taken ahead of their
                 // submission.)
-                let mut results: Option<std::sync::mpsc::Receiver<(u64, Result<Vec<vk::CommandBuffer>, String>)>> = None;
-                let mut held: std::collections::HashMap<u64, Result<Vec<vk::CommandBuffer>, String>> = std::collections::HashMap::new();
+                let mut results: Option<std::sync::mpsc::Receiver<(u64, Recorded)>> = None;
+                let mut held: std::collections::HashMap<u64, Recorded> = std::collections::HashMap::new();
                 let mirror_gpu = std::env::var("DS_NATIVE_MIRROR_GPU_WAIT").ok().as_deref() != Some("0");
+                let pair = std::env::var("DS_NATIVE_SUBMIT_PAIR").ok().as_deref() != Some("0");
                 let mut binds = BindOrder::default();
                 let mut interval = SubmitInterval::default();
+                // Reuse the wait arrays across driver calls. A GPU wait should
+                // not add three allocations to each mirror submission.
+                let mut wait_handles = Vec::with_capacity(3);
+                let mut wait_values = Vec::with_capacity(3);
+                let mut stages = Vec::with_capacity(2);
                 let mut failed = false;
-                while let Ok(op) = rx.recv() {
+                let mut next = None;
+                while let Some(op) = next.take().or_else(|| rx.recv().ok()) {
                     // Never enqueue a wait for a signal that failed to submit.
                     // Drain the inbox for stop(), keeping the recorder receiver alive.
                     if failed {
@@ -1007,6 +1068,7 @@ impl Submitter {
                     }
                     let t0 = Instant::now();
                     let mut waited = 0u64;
+                    let mut consumed = 1;
                     let r = match op {
                         QOp::Report(flip) => {
                             interval.report(flip);
@@ -1021,9 +1083,14 @@ impl Submitter {
                             let bi = sb.infos();
                             let (ii, io) = sb.image_infos();
                             let (sems, vals) = ([sem], [value]);
-                            let (wsems, wvals): (Vec<vk::Semaphore>, Vec<u64>) = waits.iter().copied().unzip();
-                            let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals).wait_semaphore_values(&wvals);
-                            let info = [vk::BindSparseInfo::default().buffer_binds(&bi).image_binds(&ii).image_opaque_binds(&io).wait_semaphores(&wsems).signal_semaphores(&sems).push_next(&mut ts)];
+                            wait_handles.clear();
+                            wait_values.clear();
+                            for &(s, v) in &waits {
+                                wait_handles.push(s);
+                                wait_values.push(v);
+                            }
+                            let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals).wait_semaphore_values(&wait_values);
+                            let info = [vk::BindSparseInfo::default().buffer_binds(&bi).image_binds(&ii).image_opaque_binds(&io).wait_semaphores(&wait_handles).signal_semaphores(&sems).push_next(&mut ts)];
                             let tb = Instant::now();
                             let r = crate::gpu::driver_call(0, || {
                                 let _q = crate::gpu::queue_lock();
@@ -1116,33 +1183,50 @@ impl Submitter {
                                 }
                                 keep
                             });
-                            let ws: Vec<vk::Semaphore> = waits.iter().map(|w| w.0).collect();
-                            let wv: Vec<u64> = waits.iter().map(|w| w.1).collect();
-                            let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; ws.len()];
-                            let (sems, vals) = ([sem], [value]);
-                            let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals).wait_semaphore_values(&wv);
-                            let mut si0 = vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&sems);
-                            if !ws.is_empty() {
-                                si0 = si0.wait_semaphores(&ws).wait_dst_stage_mask(&stages);
+                            wait_handles.clear();
+                            wait_values.clear();
+                            for &(s, v) in &waits {
+                                wait_handles.push(s);
+                                wait_values.push(v);
                             }
-                            let si = [si0.push_next(&mut ts)];
-                            let r = {
+                            stages.resize(waits.len(), vk::PipelineStageFlags::ALL_COMMANDS);
+                            let (sems, vals) = ([sem], [value]);
+                            let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals).wait_semaphore_values(&wait_values);
+                            let mut si0 = vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&sems);
+                            if !wait_handles.is_empty() {
+                                si0 = si0.wait_semaphores(&wait_handles).wait_dst_stage_mask(&stages);
+                            }
+                            let first = si0.push_next(&mut ts);
+                            let submit = |infos: &[vk::SubmitInfo<'_>]| {
                                 let _q = crate::gpu::queue_lock();
-                                unsafe { device.queue_submit(queue, &si, vk::Fence::null()) }
+                                unsafe { device.queue_submit(queue, infos, vk::Fence::null()) }
+                            };
+                            let follow = if pair && !cbs.is_empty() {
+                                next = rx.try_recv().ok();
+                                ready_followup(&mut next, queue, sem, value, host, views, results.as_ref(), &mut held)
+                            } else {
+                                None
+                            };
+                            // Distinct VkSubmitInfos preserve both ordered timeline
+                            // signals and both command buffer boundaries in one call.
+                            let r = if let Some((v, more)) = &follow {
+                                consumed = 2;
+                                interval.pairs += 1;
+                                let values = [*v];
+                                let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+                                let second = vk::SubmitInfo::default().command_buffers(more).signal_semaphores(&sems).push_next(&mut timeline);
+                                submit(&[first, second])
+                            } else {
+                                submit(&[first])
                             }.map_err(|e| format!("submit: {e:?}"));
                             interval.calls += 1;
-                            sub_log(SubRec { queue, waits: waits.clone(), sem, value, bind: false });
-                            if TL_GPU.load(Ordering::Relaxed) {
-                                if let Ok(mut v) = TL_SUBS.lock() {
-                                    if v.len() < 100_000 {
-                                        v.push((value, waits.iter().map(|w| w.1).collect()));
-                                    }
+                            if r.is_ok() {
+                                let at = clock_ns();
+                                note_submitted(queue, sem, value, waits, at);
+                                if let Some((v, _)) = follow {
+                                    note_submitted(queue, sem, v, Vec::new(), at);
                                 }
                             }
-                            let i = (value % 4096) as usize;
-                            SUB_VALUE[i].store(0, Ordering::Release);
-                            SUB_NS[i].store(clock_ns(), Ordering::Release);
-                            SUB_VALUE[i].store(value, Ordering::Release);
                             r
                         })(),
                     };
@@ -1155,7 +1239,7 @@ impl Submitter {
                     }
                     n2.fetch_add((t0.elapsed().as_nanos() as u64).saturating_sub(waited), Ordering::Relaxed);
                     j2.fetch_add(waited, Ordering::Relaxed);
-                    d2.fetch_add(1, Ordering::Release);
+                    d2.fetch_add(consumed, Ordering::Release);
                 }
             })
             .map_err(|e| format!("the submission thread: {e}"))?;
@@ -1195,6 +1279,74 @@ impl Submitter {
 mod mirror_submit_tests {
     use super::*;
     use ash::vk::Handle;
+
+    fn followup(cbs: Vec<SubCb>) -> QOp {
+        QOp::Submit {
+            queue: vk::Queue::from_raw(1), sem: vk::Semaphore::from_raw(2),
+            value: 8, cbs, waits: Vec::new(), host: 5, views: 6,
+        }
+    }
+
+    #[test]
+    fn pair_only_after_all_jobs_are_ready_and_keep_the_second_signal() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut held = std::collections::HashMap::new();
+        let (a, b, c) = (vk::CommandBuffer::from_raw(1), vk::CommandBuffer::from_raw(2), vk::CommandBuffer::from_raw(3));
+        let mut next = Some(followup(vec![SubCb::Cb(a), SubCb::Job(10), SubCb::Job(11)]));
+        let mut poll = |op: &mut Option<QOp>| {
+            ready_followup(op, vk::Queue::from_raw(1), vk::Semaphore::from_raw(2), 7, 5, 6, Some(&rx), &mut held)
+        };
+        tx.send((10, Ok(vec![b]))).unwrap();
+        assert!(poll(&mut next).is_none());
+        assert!(next.is_some());
+        tx.send((11, Ok(vec![c]))).unwrap();
+        assert_eq!(poll(&mut next), Some((8, vec![a, b, c])));
+        assert!(next.is_none());
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn never_pair_across_a_dependency_join_or_report() {
+        let q = vk::Queue::from_raw(1);
+        let s = vk::Semaphore::from_raw(2);
+        let reject = |op, queue, sem, value, host, views| {
+            let mut next = Some(op);
+            assert!(ready_followup(&mut next, queue, sem, value, host, views, None, &mut Default::default()).is_none());
+            assert!(next.is_some());
+        };
+        let op = || followup(vec![SubCb::Cb(vk::CommandBuffer::from_raw(4))]);
+        reject(op(), vk::Queue::from_raw(3), s, 7, 5, 6);
+        reject(op(), q, vk::Semaphore::from_raw(3), 7, 5, 6);
+        reject(op(), q, s, 6, 5, 6);
+        reject(op(), q, s, 7, 4, 6);
+        reject(op(), q, s, 7, 5, 5);
+        reject(followup(vec![]), q, s, 7, 5, 6);
+        reject(QOp::Report(600), q, s, 7, 5, 6);
+        let mut waiting = op();
+        if let QOp::Submit { waits, .. } = &mut waiting {
+            waits.push((vk::Semaphore::from_raw(9), 1));
+        }
+        reject(waiting, q, s, 7, 5, 6);
+        reject(QOp::Bind {
+            sb: Default::default(), sem: vk::Semaphore::from_raw(9), value: 1,
+            waits: vec![], retirement: None,
+        }, q, s, 7, 5, 6);
+    }
+
+    #[test]
+    fn polling_an_unrelated_or_failed_job_leaves_the_fifo_intact() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut held = std::collections::HashMap::new();
+        let mut next = Some(followup(vec![SubCb::Job(4)]));
+        tx.send((3, Ok(vec![]))).unwrap();
+        tx.send((4, Err("recording failed".to_string()))).unwrap();
+        for _ in 0..2 {
+            assert!(ready_followup(&mut next, vk::Queue::from_raw(1), vk::Semaphore::from_raw(2), 7, 5, 6, Some(&rx), &mut held).is_none());
+            assert!(next.is_some());
+        }
+        assert!(held[&3].is_ok());
+        assert!(held[&4].is_err());
+    }
 
     #[test]
     fn both_lanes_keep_mirror_marks_and_mixed_waits_without_touching_the_host() {

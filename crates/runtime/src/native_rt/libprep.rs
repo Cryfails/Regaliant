@@ -20,6 +20,7 @@
 //! no device and nothing built, the library's programs decoded only, for the checks against the
 //! kept variants (`check_only`); `=compute` or `=graphics`: that part alone.
 
+use super::prep::{self, Seed};
 use super::shadow::make_prog;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -188,6 +189,7 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     // (The check's variants: a checkout's the ones the line's runs kept, wherever this run's
     // caches are; a player's where their game keeps them, beside the store.)
     super::prep::open(if crate::paths().root.is_some() { crate::paths().cache.clone() } else { super::native_cache() });
+    let seed = (!store.read_only()).then(|| prep::seed_dir(&cache)).flatten();
     let f = ::native::exec::factory_of(&g);
     let part = g.partitioned;
     // (How the translations are kept, in the key: a new form prepares again, which reads every
@@ -207,7 +209,7 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     };
     if do_cs {
         PROGRESS.cur_w.store(w_cs, Ordering::Relaxed);
-        let forms = prepare_compute(&f, &store, base, part, threads, library(&bundles));
+        let forms = prepare_compute(&f, &store, base, part, threads, library(&bundles), seed.as_deref());
         if !stopped() {
             check(&forms);
             PROGRESS.part_done();
@@ -215,7 +217,7 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     }
     if do_gfx && !stopped() {
         PROGRESS.cur_w.store(w_gfx, Ordering::Relaxed);
-        prepare_gfx(&f, &store, base, part, threads, &bundles);
+        prepare_gfx(&f, &store, base, part, threads, &bundles, seed.as_deref());
         if !stopped() {
             PROGRESS.part_done();
         }
@@ -611,12 +613,13 @@ fn peak_ws_mib() -> u64 {
 }
 
 /// The compute part: each program's general form into the store; the forms made, for the check.
-fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Store, base: ::native::store::Key, part: bool, threads: usize, mut progs: Vec<LibCs>) -> Vec<Form> {
+fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Store, base: ::native::store::Key, part: bool, threads: usize, mut progs: Vec<LibCs>, seed: Option<&std::path::Path>) -> Vec<Form> {
     // (The longest first: the workers end together.)
     progs.sort_by_key(|p| std::cmp::Reverse(p.words.len()));
     crate::info!("native prepare: {} compute programs distinct by code and object", progs.len());
     let (skipped, built, failed, dynamic) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     let forms: Mutex<Vec<Form>> = Mutex::new(Vec::with_capacity(progs.len()));
+    let index = Mutex::new(Vec::new());
     let fails: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let slowest: Mutex<Vec<(Duration, u64)>> = Mutex::new(Vec::new());
     let t1 = Instant::now();
@@ -626,6 +629,14 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
     };
     on_workers(progs.len(), threads, &|i| progs[i].words.len(), &line, &|i| {
         let p = &progs[i];
+        let note_seed = |id| {
+            if let Some(dir) = seed.filter(|_| valid_local(p.local)) {
+                if prep::seed_program(dir, id, 0, p.user_sgprs, &p.words) {
+                    let form = Seed::Compute { prog: id, wave64: p.wave64, local: p.local, rsrc2: p.rsrc2 };
+                    index.lock().unwrap_or_else(|e| e.into_inner()).push((form, p.words.len() * 4));
+                }
+            }
+        };
         let mut k = base;
         k.words(&p.words);
         k.u64(p.user_sgprs as u64);
@@ -638,10 +649,12 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
         if let Some(id) = store.get('p', mk).and_then(|d| d.try_into().ok()).map(u64::from_le_bytes) {
             skipped.fetch_add(1, Ordering::Relaxed);
             forms.lock().unwrap_or_else(|e| e.into_inner()).push((id, p.wave64, p.local, p.rsrc2));
+            note_seed(id);
             return;
         }
         let t = Instant::now();
         let made = make_prog(0, p.user_sgprs, &p.words).and_then(|(prog, _)| {
+            note_seed(prog.id);
             let spec = super::exec::cs_spec(&prog, p.wave64, p.local, p.rsrc2, &[], false, part);
             let b = ::native::exec::build_compute(f, prog.hash, &prog.insts, &prog.plan, &spec)?;
             b.destroy(f.device());
@@ -675,6 +688,9 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
             }
         }
     });
+    if let Some(dir) = seed {
+        prep::save_seeds(dir, true, index.into_inner().unwrap_or_else(|e| e.into_inner()), stopped());
+    }
     store.flush();
     let (st, co, re, _) = store.counts();
     crate::info!("native prepare: {} compute programs done in {:.1} s on {threads} workers: {} noted done before, {} built ({} with their dynamic forms; {st} pipelines from the store, {co} compiled, {re} refused by the driver and compiled, all kinds so far), {} failed", progs.len(), t1.elapsed().as_secs_f64(), skipped.load(Ordering::Relaxed), built.load(Ordering::Relaxed), dynamic.load(Ordering::Relaxed), failed.load(Ordering::Relaxed));
@@ -689,6 +705,10 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
     forms.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
+pub(super) fn valid_local(local: [u32; 3]) -> bool {
+    !local.contains(&0) && super::exec::group_ok(local)
+}
+
 /// A graphics stage of the library: its kind (1 pixel, 2 vertex), code and user SGPRs, and for a
 /// pixel stage the states its draws can give it (`ps_forms`).
 struct LibGfx {
@@ -701,6 +721,8 @@ struct LibGfx {
     /// Whether it is the executable's own: its vertex stages are prepared with depth clamping off
     /// too (`jobs_of`).
     exe: bool,
+    saved_code: std::sync::OnceLock<bool>,
+    decoded_id: std::sync::OnceLock<Option<u64>>,
 }
 
 /// How many libraries the preparation makes of a stage: a pixel stage's states, a vertex stage's
@@ -838,7 +860,7 @@ fn gfx_library(bundles: &[::native::shaderlib::Bundle], params: &HashMap<u8, u8>
             forms.hash(&mut h);
             if seen.insert((kind, ::native::shaderlib::hash_words(words), o.user_sgprs(), h.finish(), exe)) {
                 let sem = if kind == 1 { o.input_semantic_words() } else { o.output_semantic_words() };
-                out.push(LibGfx { kind, words: words.to_vec(), user_sgprs: o.user_sgprs(), forms, sem, exe });
+                out.push(LibGfx { kind, words: words.to_vec(), user_sgprs: o.user_sgprs(), forms, sem, exe, saved_code: std::sync::OnceLock::new(), decoded_id: std::sync::OnceLock::new() });
             }
         }
     }
@@ -851,12 +873,15 @@ fn gfx_library(bundles: &[::native::shaderlib::Bundle], params: &HashMap<u8, u8>
 /// (`exec::vs_spec_of`, `ps_spec_of`: general classes, the vertex stage in waves of 64 with depth
 /// clamping, as every kept draw but a few); then the check against the kept graphics variants
 /// (`check_gfx`).
-fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, base: ::native::store::Key, part: bool, threads: usize, bundles: &[::native::shaderlib::Bundle]) {
+fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, base: ::native::store::Key, part: bool, threads: usize, bundles: &[::native::shaderlib::Bundle], seed: Option<&std::path::Path>) {
     use std::hash::Hash;
-    let Some(libs) = f.gfx_libs() else {
-        crate::warn!("native prepare: graphics not prepared: no pipeline libraries (the device has none, or DS_NATIVE_GPL=0)");
-        return;
-    };
+    let libs = f.gfx_libs();
+    if libs.is_none() {
+        crate::info!("native prepare: graphics uses whole pipelines on this device; indexing object stages");
+        if seed.is_none() {
+            return;
+        }
+    }
     let t1 = Instant::now();
     let (params, mixed) = semantic_params(bundles);
     let stages = gfx_library(bundles, &params);
@@ -872,6 +897,7 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
     let fails: Mutex<Vec<String>> = Mutex::new(Vec::new());
     // (kind, program identity) -> the pixel states prepared for it (none for a vertex stage)
     let ids: Mutex<HashMap<(u8, u64), HashSet<super::draws::PsState>>> = Mutex::new(HashMap::new());
+    let index = Mutex::new(Vec::new());
     let line = |begun: usize, secs: f64| {
         let (st, co, re, _) = store.counts();
         format!("{begun} of {} graphics libraries begun in {secs:.0} s: {} noted done before, {} built, {} failed (all kinds so far: {st} from the store, {co} compiled, {re} refused)", jobs.len(), skipped.load(Ordering::Relaxed), built.load(Ordering::Relaxed), failed.load(Ordering::Relaxed))
@@ -900,7 +926,20 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
             s.forms[k].hash(&mut mk);
         }
         let mk = mk.get();
-        let note = |id: u64| {
+        let note_seed = |id: u64| {
+            if let Some(dir) = seed {
+                if *s.saved_code.get_or_init(|| prep::seed_program(dir, id, s.kind, s.user_sgprs, &s.words)) {
+                    let form = if s.kind == 2 {
+                        let ((base_instance, rect), clamp) = vs_job(k);
+                        Seed::Vertex { prog: id, base_instance, rect, clamp }
+                    } else {
+                        Seed::Pixel { prog: id, state: s.forms[k].clone() }
+                    };
+                    index.lock().unwrap_or_else(|e| e.into_inner()).push((form, s.words.len() * 4));
+                }
+            }
+        };
+        let note_built = |id| {
             let mut m = ids.lock().unwrap_or_else(|e| e.into_inner());
             if s.kind == 2 && !vs_job(k).1 {
                 m.entry((VS_UNCLAMPED, id)).or_default();
@@ -910,13 +949,21 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
                 e.insert(s.forms[k].clone());
             }
         };
+        let Some(libs) = libs else {
+            if let Some(id) = *s.decoded_id.get_or_init(|| ident(s.kind, s.user_sgprs, &s.words)) {
+                note_seed(id);
+            }
+            return;
+        };
         if let Some(id) = store.get('p', mk).and_then(|d| d.try_into().ok()).map(u64::from_le_bytes) {
             skipped.fetch_add(1, Ordering::Relaxed);
-            note(id);
+            note_built(id);
+            note_seed(id);
             return;
         }
         let t = Instant::now();
         let made = make_prog(s.kind, s.user_sgprs, &s.words).and_then(|(prog, _)| {
+            note_seed(prog.id);
             // (The general form's, and the dynamic form's where it has images it never samples,
             // `exec::general_of`.)
             let forms: &[&[(usize, rdna::translate::NumClass)]] = if prog.dyn_images != 0 { &[&[], &DYN] } else { &[&[]] };
@@ -945,7 +992,7 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
                 built.fetch_add(1, Ordering::Relaxed);
                 made_ns[(s.kind == 1) as usize].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 store.put('p', mk, &id.to_le_bytes());
-                note(id);
+                note_built(id);
             }
             Err(e) => {
                 failed.fetch_add(1, Ordering::Relaxed);
@@ -956,6 +1003,12 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
             }
         }
     });
+    if let Some(dir) = seed {
+        prep::save_seeds(dir, false, index.into_inner().unwrap_or_else(|e| e.into_inner()), stopped());
+    }
+    if libs.is_none() {
+        return;
+    }
     store.flush();
     crate::info!(
         "native prepare: graphics: {} libraries done in {:.1} s on {threads} workers: {} noted done before, {} built ({} with their dynamic forms; vertex stages {:.0} ms, pixel stages {:.0} ms summed), {} failed",

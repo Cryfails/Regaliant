@@ -1,27 +1,31 @@
-//! Pipelines built ahead of time (NATIVE-DESIGN.md 8.1, the first core system's last part): the
-//! programs the walk meets and the pipeline variants the executor makes are kept in the checkout's
-//! local-data (`native-prep/`: each program's code, the game's own and so local-data only, and
-//! `variants.txt`, a line a variant), and at the executor's start every variant kept is built on
-//! the prebuild workers below the look-ahead's work (`exec::Prebuild`), so play takes its
-//! pipelines built instead of waiting for them. `DS_NATIVE_PREP=0`: neither kept nor built.
+//! Installation-local shader object forms and learned pipeline recipes. Recipes retain both
+//! the initial request and the form that served it. Only the code references and inputs are
+//! durable. Vulkan handles belong to the live device. `DS_NATIVE_PREP=0` disables this catalog.
 
 use super::draws::PsState;
 use super::shadow::{make_prog, Prog};
 use ash::vk;
 use rdna::translate::NumClass;
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 const MAGIC: u32 = u32::from_le_bytes(*b"NPR1");
+const MAX_INDEX: usize = 16 << 20;
+const MAX_PROGRAM: usize = 2 << 20;
+const MAX_RECIPES: usize = 32_768;
+const MAX_ROW: usize = 8_192;
 
 struct Store {
     dir: PathBuf,
     /// Programs kept, by their identity (`shadow::prog_id`).
     progs: parking_lot::Mutex<HashSet<u64>>,
-    /// Variants kept (their lines) and the file they are added to.
-    lines: parking_lot::Mutex<(HashSet<String>, Option<std::fs::File>)>,
+    catalog: parking_lot::Mutex<Catalog>,
+    seed: SeedIndex,
+    code_bytes: parking_lot::RwLock<HashMap<u64, usize>>,
+    wake_writer: std::sync::mpsc::SyncSender<()>,
     /// Programs read back for the preparation (None: not readable).
     loaded: parking_lot::Mutex<HashMap<u64, Option<&'static Prog>>>,
 }
@@ -30,7 +34,7 @@ static STORE: OnceLock<Store> = OnceLock::new();
 
 /// Opens the store under `root` (the runtime's cache folder). Before it, nothing is kept.
 pub fn open(root: PathBuf) {
-    if std::env::var("DS_NATIVE_PREP").ok().as_deref() == Some("0") {
+    if STORE.get().is_some() || std::env::var("DS_NATIVE_PREP").ok().as_deref() == Some("0") {
         return;
     }
     let dir = root.join("native-prep");
@@ -47,11 +51,31 @@ pub fn open(root: PathBuf) {
             }
         }
     }
-    let path = dir.join("variants.txt");
-    let lines: HashSet<String> = std::fs::read_to_string(&path).unwrap_or_default().lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
-    crate::info!("native prep: {} programs and {} pipeline variants kept ({})", progs.len(), lines.len(), dir.display());
-    let _ = STORE.set(Store { dir, progs: parking_lot::Mutex::new(progs), lines: parking_lot::Mutex::new((lines, file)), loaded: parking_lot::Mutex::new(HashMap::new()) });
+    let legacy: HashSet<Variant> = read_text(&dir.join("variants.txt"), MAX_INDEX)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(decode)
+        .take(MAX_RECIPES)
+        .collect();
+    let recipes = read_recipes(&dir);
+    let seed = SeedIndex::open(&dir);
+    let mut code_bytes = seed.code_bytes.clone();
+    for v in legacy.iter().chain(recipes.keys().flat_map(|(r, s)| std::iter::once(r).chain(s.iter()))) {
+        for id in v.programs().into_iter().flatten() {
+            if let std::collections::hash_map::Entry::Vacant(entry) = code_bytes.entry(id) {
+                if let Ok(meta) = std::fs::metadata(dir.join("programs").join(format!("{id:016x}.prog"))) {
+                    let bytes = meta.len().min(MAX_PROGRAM as u64) as usize;
+                    entry.insert(bytes.saturating_sub(16));
+                }
+            }
+        }
+    }
+    let (wake_writer, rx) = std::sync::mpsc::sync_channel(1);
+    crate::info!("native prep: {} programs, {} pipeline recipes and {} object forms kept ({})", progs.len(), recipes.len(), seed.len(), dir.display());
+    let catalog = Catalog { legacy, next: recipes, ..Catalog::default() };
+    if STORE.set(Store { dir, progs: parking_lot::Mutex::new(progs), catalog: parking_lot::Mutex::new(catalog), seed, code_bytes: parking_lot::RwLock::new(code_bytes), wake_writer, loaded: parking_lot::Mutex::new(HashMap::new()) }).is_ok() {
+        let _ = std::thread::Builder::new().name("native-prep-recipes".into()).spawn(move || recipe_writer(&rx));
+    }
 }
 
 pub fn on() -> bool {
@@ -64,15 +88,15 @@ pub(super) fn note_program(id: u64, kind: u8, user_sgprs: u16, words: &[u32]) {
     if !s.progs.lock().insert(id) {
         return;
     }
-    let mut w: Vec<u32> = Vec::with_capacity(words.len() + 4);
-    w.extend_from_slice(&[MAGIC, kind as u32, user_sgprs as u32, words.len() as u32]);
-    w.extend_from_slice(words);
-    let b: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let Some(b) = program_blob(kind, user_sgprs, words) else {
+        s.progs.lock().remove(&id);
+        return;
+    };
     // (Written on a thread of its own, below normal priority: a file a program at the walk's first
     // sight of it, every program for a new player, kept the walk's thread waiting for the disk.)
-    static TX: OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<(u64, Vec<u8>)>>>> = OnceLock::new();
+    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(u64, Vec<u8>)>>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<u8>)>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<u8>)>(128);
         std::thread::Builder::new()
             .name("native-prep-notes".into())
             .spawn(move || {
@@ -82,14 +106,22 @@ pub(super) fn note_program(id: u64, kind: u8, user_sgprs: u16, words: &[u32]) {
                 }
             })
             .ok()
-            .map(|_| std::sync::Mutex::new(tx))
+            .map(|_| tx)
     });
-    match tx {
-        Some(tx) => {
-            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send((id, b));
-        }
-        None => write_program(id, &b),
+    if tx.as_ref().is_none_or(|tx| tx.try_send((id, b)).is_err()) {
+        s.progs.lock().remove(&id);
     }
+}
+
+fn program_blob(kind: u8, user_sgprs: u16, words: &[u32]) -> Option<Vec<u8>> {
+    if kind > 2 || words.is_empty() || words.len() > MAX_PROGRAM / 4 - 4 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity((words.len() + 4) * 4);
+    for word in [MAGIC, kind as u32, user_sgprs as u32, words.len() as u32].iter().chain(words) {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    Some(bytes)
 }
 
 /// A kept program's file written (whole under another name, then renamed); forgotten when it
@@ -97,11 +129,67 @@ pub(super) fn note_program(id: u64, kind: u8, user_sgprs: u16, words: &[u32]) {
 fn write_program(id: u64, b: &[u8]) {
     let Some(s) = STORE.get() else { return };
     let path = s.dir.join("programs").join(format!("{id:016x}.prog"));
-    let tmp = s.dir.join("programs").join(format!("{id:016x}.{:?}.tmp", std::thread::current().id()).replace(['(', ')'], ""));
-    if std::fs::write(&tmp, b).is_err() || std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    if atomic_write(&path, b).is_err() {
         s.progs.lock().remove(&id);
+    } else {
+        s.code_bytes.write().insert(id, b.len().saturating_sub(16));
     }
+}
+
+/// Called by offline preparation, including marker hits. The index is emitted only after the
+/// referenced code has been saved. The game-side writer uses the same code file format.
+pub(super) fn seed_dir(root: &Path) -> Option<PathBuf> {
+    if std::env::var("DS_NATIVE_PREP").ok().as_deref() == Some("0") {
+        return None;
+    }
+    let dir = root.join("native-prep");
+    std::fs::create_dir_all(dir.join("programs")).ok()?;
+    Some(dir)
+}
+
+pub(super) fn seed_program(dir: &Path, id: u64, kind: u8, user_sgprs: u16, words: &[u32]) -> bool {
+    let path = dir.join("programs").join(format!("{id:016x}.prog"));
+    if read_code(&path, Some(kind)).is_some_and(|(_, sgprs, old)| sgprs == user_sgprs && old == words) {
+        return true;
+    }
+    let Some(bytes) = program_blob(kind, user_sgprs, words) else { return false };
+    if atomic_write(&path, &bytes).is_err() {
+        return false;
+    }
+    true
+}
+
+fn read_code(path: &Path, expected_stage: Option<u8>) -> Option<(u8, u16, Vec<u32>)> {
+    let mut b = Vec::new();
+    std::fs::File::open(path).ok()?.take((MAX_PROGRAM + 1) as u64).read_to_end(&mut b).ok()?;
+    let chunks = b.chunks_exact(4);
+    if !chunks.remainder().is_empty() || !(20..=MAX_PROGRAM).contains(&b.len()) {
+        return None;
+    }
+    let mut words = chunks.map(|c| u32::from_le_bytes(c.try_into().unwrap()));
+    if words.next()? != MAGIC {
+        return None;
+    }
+    let kind = u8::try_from(words.next()?).ok()?;
+    let user_sgprs = u16::try_from(words.next()?).ok()?;
+    if kind > 2 || expected_stage.is_some_and(|stage| stage != kind) || words.next()? as usize != words.len() {
+        return None;
+    }
+    Some((kind, user_sgprs, words.collect()))
+}
+
+/// Read and verify a code reference on a worker. Speculative decodes can be dropped with their
+/// jobs and do not add to the live program arena.
+pub(super) fn read_program(id: u64, expected_stage: Option<u8>) -> Option<Prog> {
+    let s = STORE.get()?;
+    let (kind, user_sgprs, words) = read_code(&s.dir.join("programs").join(format!("{id:016x}.prog")), expected_stage)?;
+    let (p, _) = make_prog(kind, user_sgprs, &words).ok()?;
+    (p.id == id).then_some(p)
+}
+
+pub(super) fn code_bytes(id: u64) -> Option<usize> {
+    let s = STORE.get()?;
+    s.code_bytes.read().get(&id).copied()
 }
 
 /// A kept program made again (decoded, analysed, its spec and layout as the walk makes them), once
@@ -111,28 +199,13 @@ pub(super) fn program(id: u64) -> Option<&'static Prog> {
     if let Some(p) = s.loaded.lock().get(&id) {
         return *p;
     }
-    let made = (|| -> Option<&'static Prog> {
-        let b = std::fs::read(s.dir.join("programs").join(format!("{id:016x}.prog"))).ok()?;
-        if b.len() % 4 != 0 || b.len() < 16 {
-            return None;
-        }
-        let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        if w[0] != MAGIC || w.len() != 4 + w[3] as usize {
-            return None;
-        }
-        let (p, _) = make_prog(w[1] as u8, w[2] as u16, &w[4..]).ok()?;
-        // (A program whose code no longer gives its identity is not used: kept by another build.)
-        if p.id != id {
-            return None;
-        }
-        Some(&*Box::leak(Box::new(p)))
-    })();
-    s.loaded.lock().insert(id, made);
-    made
+    let p = read_program(id, None)?;
+    let mut loaded = s.loaded.lock();
+    *loaded.entry(id).or_insert_with(|| Some(&*Box::leak(Box::new(p))))
 }
 
 /// A pipeline variant: what its key and its specs are made of (`exec::cs_spec`, `exec::gfx_specs_of`).
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Variant {
     Cs { prog: u64, wave64: bool, local: [u32; 3], rsrc2: u32, classes: Vec<(usize, NumClass)>, batched: bool },
     /// `batched`: a draw joined with user words of its own (`Spec::batched`, `exec::Front::join_items`;
@@ -218,31 +291,356 @@ pub(super) fn save_made_later() {
     });
 }
 
-/// A variant the executor made, kept unless it already is.
-pub(super) fn note(v: &Variant) {
-    let Some(s) = STORE.get() else { return };
-    let line = encode(v);
-    let mut g = s.lines.lock();
-    if g.0.contains(&line) {
-        return;
+impl Variant {
+    pub(super) fn programs(&self) -> [Option<u64>; 2] {
+        match self {
+            Self::Cs { prog, .. } => [Some(*prog), None],
+            Self::Gfx { vs, ps, .. } => [Some(*vs), *ps],
+        }
     }
-    if let Some(f) = g.1.as_mut() {
-        let _ = writeln!(f, "{line}");
-    }
-    g.0.insert(line);
 }
 
-/// The variants kept (the ones that read).
-pub(super) fn variants() -> Vec<Variant> {
+/// One object form. Stage forms are independent and can only warm a library. They do not
+/// assert a vertex/pixel pairing or attachment state.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Seed {
+    Compute { prog: u64, wave64: bool, local: [u32; 3], rsrc2: u32 },
+    Vertex { prog: u64, base_instance: Option<u16>, rect: bool, clamp: bool },
+    Pixel { prog: u64, state: PsState },
+}
+
+impl Seed {
+    pub(super) fn program(&self) -> u64 {
+        match self {
+            Self::Compute { prog, .. } | Self::Vertex { prog, .. } | Self::Pixel { prog, .. } => *prog,
+        }
+    }
+
+    pub(super) fn compute(&self) -> Option<Variant> {
+        let Self::Compute { prog, wave64, local, rsrc2 } = *self else { return None };
+        Some(Variant::Cs { prog, wave64, local, rsrc2, classes: Vec::new(), batched: false })
+    }
+}
+
+#[derive(Default)]
+struct SeedIndex {
+    by_program: HashMap<u64, Vec<Seed>>,
+    code_bytes: HashMap<u64, usize>,
+}
+
+impl SeedIndex {
+    fn open(dir: &Path) -> Self {
+        let mut index = Self::default();
+        for name in ["compute-objects.txt", "graphics-objects.txt"] {
+            for (form, bytes) in object_rows(dir, name) {
+                let id = form.program();
+                index.code_bytes.entry(id).and_modify(|old| *old = (*old).max(bytes)).or_insert(bytes);
+                index.by_program.entry(id).or_default().push(form);
+            }
+        }
+        index
+    }
+
+    fn len(&self) -> usize {
+        self.by_program.values().map(Vec::len).sum()
+    }
+}
+
+pub(super) fn seeds(id: u64) -> &'static [Seed] {
+    STORE.get().and_then(|s| s.seed.by_program.get(&id)).map_or(&[], Vec::as_slice)
+}
+
+fn object_rows(dir: &Path, name: &str) -> HashMap<Seed, usize> {
+    read_index(dir, name, "objects")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (bytes, form) = line.split_once('\t')?;
+            let bytes = bytes.parse().ok()?;
+            (1..=MAX_PROGRAM).contains(&bytes).then_some(())?;
+            Some((dec_seed(form)?, bytes))
+        })
+        .collect()
+}
+
+/// Only offline preparation calls this, after the workers finish. Keep the other preparation
+/// part intact and merge earlier rows when a run stops after producing only some of its forms.
+pub(super) fn save_seeds(dir: &Path, compute: bool, rows: impl IntoIterator<Item = (Seed, usize)>, partial: bool) {
+    let name = if compute { "compute-objects.txt" } else { "graphics-objects.txt" };
+    let mut forms = if partial { object_rows(dir, name) } else { HashMap::new() };
+    forms.extend(rows);
+    let mut lines: Vec<_> = forms.into_iter().map(|(form, bytes)| format!("{bytes}\t{}", enc_seed(&form))).collect();
+    lines.sort_unstable();
+    if let Err(e) = write_index(dir, name, "objects", &lines) {
+        crate::warn!("native prep: cannot save the shader object index: {e}");
+    }
+}
+
+/// Timing in this install's prior runs. A pair becomes eligible when its later stage arrives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Need {
+    pub(super) from_start: Option<Duration>,
+    pub(super) after_assets: Option<Duration>,
+}
+
+impl Need {
+    fn earliest(self, other: Self) -> Self {
+        let min = |a, b| match (a, b) {
+            (Some(a), Some(b)) => Some(std::cmp::min(a, b)),
+            (a, b) => a.or(b),
+        };
+        Self { from_start: min(self.from_start, other.from_start), after_assets: min(self.after_assets, other.after_assets) }
+    }
+}
+
+type Observation = (Variant, Option<Variant>);
+type Observations = HashMap<Observation, Need>;
+
+#[derive(Default)]
+struct Catalog {
+    legacy: HashSet<Variant>,
+    /// This boot's prediction baseline plus any new observations. Only the writer touches disk.
+    next: Observations,
+    dirty: Observations,
+    first: HashSet<Observation>,
+    start: Option<Instant>,
+    active: HashMap<u64, Instant>,
+}
+
+impl Catalog {
+    fn record(&mut self, requested: &Variant, served: Option<&Variant>, now: Instant) -> bool {
+        let key = (requested.clone(), served.cloned());
+        if self.first.len() >= MAX_RECIPES || !self.first.insert(key.clone()) {
+            return false;
+        }
+        let latest_asset = requested.programs().into_iter().flatten().try_fold(None, |latest, id| {
+            let at = self.active.get(&id).copied()?;
+            Some(Some(latest.map_or(at, |other: Instant| other.max(at))))
+        }).flatten();
+        let need = Need {
+            from_start: self.start.map(|t| now.saturating_duration_since(t)),
+            after_assets: latest_asset.map(|t| now.saturating_duration_since(t)),
+        };
+        let merged = self.next.get(&key).map_or(need, |old| old.earliest(need));
+        if self.next.get(&key) == Some(&merged) {
+            return false;
+        }
+        self.dirty.insert(key.clone(), merged);
+        merge_recipe(&mut self.next, key, merged);
+        true
+    }
+}
+
+pub(super) fn start_clock(now: Instant) {
+    if let Some(s) = STORE.get() {
+        s.catalog.lock().start.get_or_insert(now);
+    }
+}
+
+pub(super) fn activate(id: u64, now: Instant) {
+    if let Some(s) = STORE.get() {
+        let mut catalog = s.catalog.lock();
+        if let Some(at) = catalog.active.get_mut(&id) {
+            *at = (*at).min(now);
+        } else if catalog.active.len() < MAX_RECIPES * 2 {
+            catalog.active.insert(id, now);
+        }
+    }
+}
+
+pub(super) fn activation(id: u64) -> Option<Instant> {
+    STORE.get()?.catalog.lock().active.get(&id).copied()
+}
+
+/// Call on the first encounter of the requested/served pair. Saving and serialization are
+/// off the caller's thread. Multiple notes share one wakeup and one replacement of the file.
+pub(super) fn note_use(requested: &Variant, served: Option<&Variant>, now: Instant) {
+    let Some(s) = STORE.get() else { return };
+    if s.catalog.lock().record(requested, served, now) {
+        let _ = s.wake_writer.try_send(());
+    }
+}
+
+/// Compatibility for callers which only know the served form.
+pub(super) fn note(v: &Variant) {
+    note_use(v, Some(v), Instant::now());
+}
+
+/// A complete variant and when it was first needed. Legacy rows have unknown timing and are
+/// optional. Known requests sort before the equivalent forms they used temporarily.
+pub(super) fn predictions() -> Vec<(Variant, Need, bool)> {
     let Some(s) = STORE.get() else { return Vec::new() };
-    let g = s.lines.lock();
-    let mut v: Vec<Variant> = g.0.iter().filter_map(|l| decode(l)).collect();
-    // (Compute first, then by program: a stable order, programs read back once each.)
-    v.sort_by_key(|x| match x {
-        Variant::Cs { prog, .. } => (0, *prog),
-        Variant::Gfx { vs, .. } => (1, *vs),
-    });
-    v
+    let catalog = s.catalog.lock();
+    let mut forms: HashMap<_, _> = catalog.legacy.iter().map(|v| (v.clone(), (Need::default(), true))).collect();
+    for ((requested, served), &need) in &catalog.next {
+        let forms_to_add = std::iter::once((requested, false)).chain(served.iter().map(|served| (served, requested != served)));
+        for (form, optional) in forms_to_add {
+            let entry = forms.entry(form.clone()).or_insert((need, optional));
+            entry.0 = entry.0.earliest(need);
+            entry.1 &= optional;
+        }
+    }
+    drop(catalog);
+    let mut ordered: Vec<_> = forms.into_iter().map(|(form, (need, optional))| (form, need, optional)).collect();
+    ordered.sort_by_cached_key(|(form, need, optional)| (*optional, need.from_start.unwrap_or(Duration::MAX), need.after_assets.unwrap_or(Duration::MAX), encode(form)));
+    ordered
+}
+
+/// Used by the offline coverage reports and the original preparation entry point.
+pub(super) fn variants() -> Vec<Variant> {
+    predictions().into_iter().map(|(form, _, _)| form).collect()
+}
+
+fn recipe_writer(rx: &std::sync::mpsc::Receiver<()>) {
+    let Some(s) = STORE.get() else { return };
+    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL) };
+    while rx.recv().is_ok() {
+        // Coalesce startup bursts and sustained play without delaying a busy stream forever.
+        std::thread::sleep(Duration::from_millis(500));
+        let dirty = std::mem::take(&mut s.catalog.lock().dirty);
+        if dirty.is_empty() {
+            continue;
+        }
+        if let Err(e) = save_recipes(&s.dir, &dirty) {
+            let mut catalog = s.catalog.lock();
+            for (key, need) in dirty {
+                merge_recipe(&mut catalog.dirty, key, need);
+            }
+            crate::warn!("native prep: cannot save the pipeline recipe index: {e}");
+        }
+    }
+}
+
+fn merge_recipe(recipes: &mut Observations, key: Observation, need: Need) {
+    recipes.entry(key).and_modify(|old| *old = old.earliest(need)).or_insert(need);
+}
+
+const RECIPE_FILE: &str = "recipes.txt";
+
+fn read_recipes(dir: &Path) -> Observations {
+    let mut recipes = Observations::new();
+    for (key, need) in read_index(dir, RECIPE_FILE, "recipes").unwrap_or_default().lines().filter_map(dec_recipe).take(MAX_RECIPES) {
+        merge_recipe(&mut recipes, key, need);
+    }
+    recipes
+}
+
+fn save_recipes(dir: &Path, dirty: &Observations) -> std::io::Result<()> {
+    // Two games can train the same install. Merge with the on-disk catalog under a writer lock;
+    // readers see a complete old or new snapshot. The lister never takes this lock.
+    let guard = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("recipe-writer.lock"))?;
+    guard.lock()?;
+    let mut all = read_recipes(dir);
+    for (key, &need) in dirty {
+        merge_recipe(&mut all, key.clone(), need);
+    }
+    let mut rows: Vec<_> = all.iter().map(|((requested, served), need)| (need.from_start.unwrap_or(Duration::MAX), enc_recipe(requested, served.as_ref(), *need))).collect();
+    rows.sort_unstable();
+    write_index(dir, RECIPE_FILE, "recipes", &rows.into_iter().take(MAX_RECIPES).map(|(_, row)| row).collect::<Vec<_>>())
+}
+
+fn read_text(path: &Path, limit: usize) -> Option<String> {
+    let mut text = String::new();
+    std::fs::File::open(path).ok()?.take((limit + 1) as u64).read_to_string(&mut text).ok()?;
+    (text.len() <= limit).then_some(text)
+}
+
+fn index_header(kind: &str) -> String {
+    format!("native-prep {kind} 1 {}", rdna::SOURCE_HASH)
+}
+
+fn checksum(body: &str) -> u64 {
+    let mut key = ::native::store::Key::new(b"native-prep index");
+    key.bytes(body.as_bytes());
+    key.get()
+}
+
+fn index_body<'a>(text: &'a str, kind: &str) -> Option<&'a str> {
+    let (header, body) = text.split_once('\n')?;
+    let (version, digest) = header.rsplit_once(' ')?;
+    (version == index_header(kind) && u64::from_str_radix(digest, 16).ok()? == checksum(body)).then_some(body)
+}
+
+fn read_index(dir: &Path, name: &str, kind: &str) -> Option<String> {
+    let data = read_text(&dir.join(name), MAX_INDEX)?;
+    Some(index_body(&data, kind)?.to_owned())
+}
+
+fn write_index(dir: &Path, name: &str, kind: &str, lines: &[String]) -> std::io::Result<()> {
+    let mut body = String::new();
+    for line in lines.iter().filter(|line| line.len() <= MAX_ROW) {
+        if body.len() + line.len() + 1 > MAX_INDEX - 256 {
+            break;
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    let header = format!("{} {:016x}\n", index_header(kind), checksum(&body));
+    atomic_write_parts(&dir.join(name), &[header.as_bytes(), body.as_bytes()])
+}
+
+fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    atomic_write_parts(path, &[data])
+}
+
+fn atomic_write_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), COUNTER.fetch_add(1, Relaxed)));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result = (|| {
+        for part in parts {
+            file.write_all(part)?;
+        }
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn enc_seed(seed: &Seed) -> String {
+    match seed {
+        Seed::Compute { .. } => encode(&seed.compute().unwrap()),
+        Seed::Vertex { prog, base_instance, rect, clamp } => format!("v {prog:016x} {} {} {}", base_instance.map_or("-".into(), |v| v.to_string()), *rect as u8, *clamp as u8),
+        Seed::Pixel { prog, state } => format!("p {prog:016x} {}", enc_ps(state)),
+    }
+}
+
+fn dec_seed(line: &str) -> Option<Seed> {
+    let head = line.split(' ').next()?;
+    if head == "c" {
+        let Variant::Cs { prog, wave64, local, rsrc2, classes, batched } = decode(line)? else { return None };
+        return (!batched && classes.is_empty()).then_some(Seed::Compute { prog, wave64, local, rsrc2 });
+    }
+    let parts: Vec<_> = line.split(' ').collect();
+    match parts.as_slice() {
+        ["v", id, base, rect, clamp] => Some(Seed::Vertex { prog: u64::from_str_radix(id, 16).ok()?, base_instance: dec_slot(base)?, rect: bit(rect)?, clamp: bit(clamp)? }),
+        ["p", id, state] => Some(Seed::Pixel { prog: u64::from_str_radix(id, 16).ok()?, state: dec_ps(state)? }),
+        _ => None,
+    }
+}
+
+fn enc_recipe(requested: &Variant, served: Option<&Variant>, need: Need) -> String {
+    let time = |d: Option<Duration>| d.map_or("-".into(), |d| (d.as_micros().min(u64::MAX as u128) as u64).to_string());
+    format!("{}\t{}\t{}\t{}", time(need.from_start), time(need.after_assets), encode(requested), served.map_or_else(|| "-".to_owned(), encode))
+}
+
+fn dec_recipe(row: &str) -> Option<(Observation, Need)> {
+    if row.len() > MAX_ROW {
+        return None;
+    }
+    let mut parts = row.split('\t');
+    let time = |s: &str| if s == "-" { Some(None) } else { Some(Some(Duration::from_micros(s.parse().ok()?))) };
+    let need = Need { from_start: time(parts.next()?)?, after_assets: time(parts.next()?)? };
+    let requested = decode(parts.next()?)?;
+    let served = match parts.next()? {
+        "-" => None,
+        variant => Some(decode(variant)?),
+    };
+    (parts.next().is_none() && served.as_ref().is_none_or(|v| requested.programs() == v.programs())).then_some(((requested, served), need))
 }
 
 fn class_char(c: NumClass) -> char {
@@ -292,6 +690,23 @@ fn nums<T: std::str::FromStr, const N: usize>(s: &str) -> Option<[T; N]> {
     v.try_into().ok()
 }
 
+fn bit(s: &str) -> Option<bool> {
+    match s {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+fn dec_slot(s: &str) -> Option<Option<u16>> {
+    if s == "-" {
+        return Some(None);
+    }
+    let slot: u16 = s.parse().ok()?;
+    slot.checked_add(8)?;
+    Some(Some(slot))
+}
+
 fn dec_desc(s: &str) -> Option<::native::exec::GfxDesc> {
     let p: Vec<&str> = s.split(';').collect();
     if p.len() != 7 {
@@ -304,8 +719,8 @@ fn dec_desc(s: &str) -> Option<::native::exec::GfxDesc> {
         blend: nums(p[2])?,
         masks: nums(p[3])?,
         topology_class: p[4].parse().ok()?,
-        depth_clamp: p[5] == "1",
-        rect: p[6] == "1",
+        depth_clamp: bit(p[5])?,
+        rect: bit(p[6])?,
     })
 }
 
@@ -329,7 +744,7 @@ fn dec_ps(s: &str) -> Option<PsState> {
                 if v.len() != 3 {
                     return None;
                 }
-                Some((v[0].parse().ok()?, v[1] == "1", if v[2] == "-" { None } else { Some(v[2].parse().ok()?) }))
+                Some((v[0].parse().ok()?, bit(v[1])?, if v[2] == "-" { None } else { Some(v[2].parse().ok()?) }))
             })
             .collect::<Option<Vec<_>>>()?
     };
@@ -340,7 +755,7 @@ fn dec_ps(s: &str) -> Option<PsState> {
             Some((e.parse().ok()?, c.parse().ok()?))
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(PsState { inputs, input_addr: p[1].parse().ok()?, mrt: mrt.try_into().ok()?, early: p[3] == "1", early_ok: p[4] == "1", wave64: p[5] == "1" })
+    Some(PsState { inputs, input_addr: p[1].parse().ok()?, mrt: mrt.try_into().ok()?, early: bit(p[3])?, early_ok: bit(p[4])?, wave64: bit(p[5])? })
 }
 
 fn encode(v: &Variant) -> String {
@@ -363,15 +778,18 @@ fn encode(v: &Variant) -> String {
 }
 
 fn decode(l: &str) -> Option<Variant> {
+    if l.len() > MAX_ROW {
+        return None;
+    }
     let t: Vec<&str> = l.split(' ').collect();
     let hex = |s: &str| u64::from_str_radix(s, 16).ok();
     match t.first()? {
         &"c" if t.len() == 9 => Some(Variant::Cs {
             prog: hex(t[1])?,
-            wave64: t[2] == "1",
+            wave64: bit(t[2])?,
             local: [t[3].parse().ok()?, t[4].parse().ok()?, t[5].parse().ok()?],
             rsrc2: u32::from_str_radix(t[6], 16).ok()?,
-            batched: t[7] == "1",
+            batched: bit(t[7])?,
             classes: dec_classes(t[8])?,
         }),
         &"g" if t.len() == 9 || (t.len() == 10 && t[9] == "b") => Some(Variant::Gfx {
@@ -381,8 +799,8 @@ fn decode(l: &str) -> Option<Variant> {
             pclasses: dec_classes(t[4])?,
             desc: dec_desc(t[5])?,
             ps_state: dec_ps(t[6])?,
-            vs_wave64: t[7] == "1",
-            base_instance: if t[8] == "-" { None } else { Some(t[8].parse().ok()?) },
+            vs_wave64: bit(t[7])?,
+            base_instance: dec_slot(t[8])?,
             batched: t.len() == 10,
         }),
         _ => None,
@@ -392,6 +810,54 @@ fn decode(l: &str) -> Option<Variant> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cs(prog: u64, local: [u32; 3], batched: bool) -> Variant {
+        Variant::Cs { prog, wave64: true, local, rsrc2: 0x8c, classes: vec![], batched }
+    }
+
+    #[test]
+    fn cold_and_repeat_recipe_retains_request_served_and_first_use() {
+        let startup = Instant::now();
+        let asset = startup + Duration::from_millis(15);
+        let first_use = startup + Duration::from_millis(24);
+        let requested = cs(10, [64, 1, 1], true);
+        let served = cs(10, [64, 1, 1], false);
+        let changed = cs(10, [32, 2, 1], true);
+        let mut catalog = Catalog { start: Some(startup), ..Catalog::default() };
+        catalog.active.insert(10, asset);
+        assert!(catalog.record(&requested, Some(&served), first_use));
+        assert!(!catalog.record(&requested, Some(&served), first_use + Duration::from_secs(1)));
+        assert!(catalog.record(&changed, None, first_use));
+        let (key, need) = catalog.next.iter().find(|((r, s), _)| r == &requested && s.as_ref() == Some(&served)).unwrap();
+        assert_eq!(need.after_assets, Some(Duration::from_millis(9)));
+        assert_eq!(need.from_start, Some(Duration::from_millis(24)));
+        assert_eq!(dec_recipe(&enc_recipe(&key.0, key.1.as_ref(), *need)), Some((key.clone(), *need)));
+        let mut reload = Catalog { start: Some(startup), next: catalog.next, ..Catalog::default() };
+        reload.active.insert(10, asset);
+        assert!(!reload.record(&requested, Some(&served), first_use + Duration::from_millis(1)));
+        assert!(reload.record(&requested, Some(&requested), first_use));
+    }
+
+    #[test]
+    fn object_forms_and_index_version_round_trip() {
+        let forms = [
+            Seed::Compute { prog: 1, local: [8, 8, 1], wave64: false, rsrc2: 0x80 },
+            Seed::Vertex { prog: 2, base_instance: Some(2), rect: false, clamp: true },
+            Seed::Pixel { prog: 3, state: PsState { inputs: vec![(7, true, Some(2))], input_addr: 1, mrt: [(4, 0); 8], early: false, early_ok: true, wave64: false } },
+        ];
+        for seed in forms {
+            assert_eq!(dec_seed(&enc_seed(&seed)), Some(seed));
+        }
+        let body = "16\tc 0000000000000001 0 8 8 1 0 0 -\n";
+        let index = format!("{} {:016x}\n{body}", index_header("objects"), checksum(body));
+        assert_eq!(index_body(&index, "objects"), Some(body));
+        assert!(index_body(&index, "recipes").is_none());
+        assert!(index_body(&index[..index.len() - 1], "objects").is_none());
+        assert!(index_body(&index.replace("objects 1", "objects 2"), "objects").is_none());
+        assert!(dec_seed("v 0000000000000002 65535 0 1").is_none());
+        assert!(decode("c 1 2 8 8 1 0 0 -").is_none());
+        assert!(dec_recipe(&enc_recipe(&cs(1, [64, 1, 1], false), Some(&cs(2, [64, 1, 1], false)), Need::default())).is_none());
+    }
 
     #[test]
     fn variants_read_back_as_written() {

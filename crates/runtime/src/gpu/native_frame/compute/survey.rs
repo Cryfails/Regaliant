@@ -522,7 +522,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
     /// Reuse the same pure proof on the command-entry version. Recording or
     /// publishing hypothetical writes would change the answers for later reads.
     fn observe_copy_and_fill<const WHAT_IF: bool>(
-        &self, at: &At, packet: &DispatchPacket, regs: &Regs, cx: &Ctx<'_>,
+        &self, at: &At, packet: &DispatchPacket, regs: &Regs, cx: &mut Ctx<'_>,
         analysed: &Analysed, launch: Option<DirectLaunch>, trace: &mut ShadowTrace<'_, WHAT_IF>,
     ) {
         let (start, local) = what_if_launch_regs(packet, regs);
@@ -560,9 +560,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             trace.note(ShadowCheck::FillLaunch, ShadowOutcome::Unresolved("fill_shape_unproved"));
         }
         if let Ok(shape) = &analysed.copy {
-            let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: () };
-            let word = |address| guest.word(address).map_err(|why| why.verdict);
+            let carried = LiveWordLog::default();
+            let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true,
+                log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: live_word_log(&cx.unrun, &carried), watch: () };
+            let word = |address| {
+                let before = guest.carried_len();
+                let word = guest.word(address).map_err(|why| why.verdict);
+                carried.borrow().get(before).map_or(word, |&(_, why)| Err(why))
+            };
             trace.copy_proof(shape, &known, rsrc2, groups, local, whole, &word);
+            note_carried(&mut cx.unrun, false, carried.into_inner(), &[]);
         } else {
             trace.note(ShadowCheck::CopyLaunch, ShadowOutcome::Unresolved("copy_shape_unproved"));
         }
@@ -579,7 +586,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let replay = cx.unrun.is_replay();
         let run_all = cx.unrun.run_all();
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = super::super::guest::GuestReader::<OBSERVE> { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: () };
+        let carried = LiveWordLog::default();
+        let guest = super::super::guest::GuestReader::<OBSERVE> { arena: cx.io.arena, stale: &self.stale,
+            unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit),
+            lax: live_word_log(&cx.unrun, &carried), watch: () };
         // Scalar loads: the words the SGPR block holds.
         for (index, (l, _)) in plan.loads.iter().zip(tr::load_offsets(plan)).enumerate() {
             let pointer = guest.ptr_addr(&l.ptr, &user, code_base);
@@ -1015,6 +1025,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             out.push(Reason::with(refusal::UNRUN_WRITER_READ, true, if OBSERVE { Vec::new() } else { cx.unrun.unknown_roots() }));
         }
         let _ = unknown_writers_done;
+        let carried = carried.into_inner();
+        for &(_, why) in &carried {
+            out.push(Reason::own(why));
+        }
+        note_carried(&mut cx.unrun, false, carried, &[]);
     }
 
     /// The descriptors the program names and what each resolves to: words read as the walk reads them (the words a skipped

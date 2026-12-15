@@ -117,6 +117,8 @@ pub trait WinDevice: Send + Sync {
 pub trait WinMap: Send + Sync {
     /// The run of one class around `addr` inside [lo, hi), and the class of what follows it (`importrule::run_around`).
     fn mapping_run(&self, addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, Class, Option<Class>)>;
+    /// The first accessible guest byte before end. Used by live fragment requests on a gap.
+    fn next_mapped(&self, _start: u64, _end: u64) -> Option<u64> { None }
     /// Whether the pages [start, end) are still one read-only run.
     fn still_read_only(&self, start: u64, end: u64) -> bool;
     /// Whether memory at `start` is backed by sections (imports then go through alias views).
@@ -369,8 +371,16 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostWindows<D, M> {
         if self.lost.load(Ordering::Acquire) {
             return Err(HOME_LOST);
         }
-        let (r, class) = self.core.window_lookup::<true>(GuestRange { base, len })?;
+        let (r, class) = self.core.window_lookup::<true, false>(GuestRange { base, len })?;
         Ok((r.buffer, r.offset, class == Class::Writable, HomePin { core: self.core.clone(), buffer: r.buffer }))
+    }
+
+    /// Live fragment lookup. The returned guest range gives the address of byte zero of the view.
+    /// None means the request has no mapped bytes. The whole-range lookup keeps its original contract.
+    pub(super) fn window_fragment(&self, request: GuestRange) -> Result<Option<(GuestRange, BufRef)>, &'static str> {
+        let Some(part) = self.core.fragment_span(request)? else { return Ok(None) };
+        let (view, _) = self.core.window_lookup::<false, true>(part)?;
+        Ok(Some((GuestRange { len: view.len, ..part }, view)))
     }
 }
 
@@ -450,15 +460,54 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
         self.state.lock().by_start.keys().copied().collect()
     }
 
-    /// Makes the window around [base, end) inside [lo, hi): the old core's `import_once` rule (the mapping run clamps it, section-backed
-    /// memory imports its alias views), by the class of the run (`importrule`): writable pages are imported in place with a coherent
-    /// memory type only; read-only pages are copied once (the driver does not import them); code pages and a range that crosses classes
-    /// are refused by name. Called outside the list lock.
-    fn import(&self, base: u64, end: u64, lo: u64, hi: u64) -> Result<Made, &'static str> {
+    fn serve_window(
+        &self, class: Class, run_end: u64, end: u64, next: Option<Class>, carry: bool,
+    ) -> Result<importrule::Served, &'static str> {
+        if carry {
+            // Bound the logged tail to the actual hole. A later mapping belongs to the next fragment.
+            let end = if run_end < end && next.is_none() {
+                let cut = self.map.next_mapped(run_end, end).unwrap_or(end);
+                if cut == run_end {
+                    return Err(hole::ARENA_GAP);
+                }
+                cut
+            } else {
+                end
+            };
+            importrule::serve_carrying(class, run_end, end, next)
+        } else {
+            importrule::serve(class, run_end, end, next)
+                .map(|class| importrule::Served { class, end, gap: None })
+        }
+    }
+
+    fn fragment_span(&self, request: GuestRange) -> Result<Option<GuestRange>, &'static str> {
+        let end = request.base.checked_add(request.len).filter(|&end| request.base < end).ok_or(HOME_RANGE)?;
+        let mut base = request.base;
+        let mut run = self.map.mapping_run(base, base, end);
+        if run.is_none() {
+            base = self.map.next_mapped(base, end).unwrap_or(end);
+            if base > request.base {
+                super::super::images::sparse::host::note_range_gap_carried(
+                    "importrule.serve", "window_head", GuestRange { base: request.base, len: base - request.base },
+                );
+            }
+            if base == end {
+                return Ok(None);
+            }
+            run = self.map.mapping_run(base, base, end);
+        }
+        let (_, run_end, class, next) = run.ok_or(hole::ARENA_GAP)?;
+        let served = self.serve_window(class, run_end, end, next, true)?;
+        Ok(Some(GuestRange { base, len: served.end - base }))
+    }
+
+    /// Import one coherent writable run or copy one read-only run. Called outside the window list lock.
+    fn import<const CARRY: bool>(&self, base: u64, end: u64, lo: u64, hi: u64) -> Result<Made, &'static str> {
         let a = self.align;
         let (vs, ve, class, next) = self.map.mapping_run(base, lo, hi).ok_or(hole::ARENA_GAP)?;
-        let class = match importrule::serve(class, ve, end, next) {
-            Ok(class) => class,
+        let served = match self.serve_window(class, ve, end, next, CARRY) {
+            Ok(served) => served,
             Err(n) => {
                 if n == name::IMPORT_CODE_PAGES {
                     self.counts.refused_code.fetch_add(1, Ordering::Relaxed);
@@ -468,6 +517,8 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
                 return Err(n);
             }
         };
+        let class = served.class;
+        let end = served.end;
         let (mut start, mut stop) = aligned_run(vs, ve, a, end).ok_or(hole::ARENA_GAP)?;
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
         if class == Class::ReadOnly {
@@ -620,10 +671,10 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
 
     /// The driver calls of one request: the tile's import (unless it is held), then one narrow retry after a refusal (unless that is
     /// held or the same cut). Outside the list lock.
-    fn attempt(&self, base: u64, end: u64, tile: (u64, u64), nar: (u64, u64), try_tile: bool, try_narrow: bool) -> Attempt {
+    fn attempt<const CARRY: bool>(&self, base: u64, end: u64, tile: (u64, u64), nar: (u64, u64), try_tile: bool, try_narrow: bool) -> Attempt {
         let mut o = Attempt::default();
         if try_tile {
-            match self.import(base, end, tile.0, tile.1) {
+            match self.import::<CARRY>(base, end, tile.0, tile.1) {
                 Ok(m) => o.made = Some(m),
                 Err(n) if n == name::IMPORT_FAILED || n == name::IMPORT_NOT_COHERENT => o.tile = Some(n),
                 Err(n) => o.other = Some(n),
@@ -633,7 +684,7 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
         // (`arena_gap`, a class boundary) is not retried either: the narrow cut would answer the same.
         if o.made.is_none() && o.other.is_none() && o.tile != Some(name::IMPORT_NOT_COHERENT) && try_narrow {
             self.counts.narrow_retries.fetch_add(1, Ordering::Relaxed);
-            match self.import(base, end, nar.0, nar.1) {
+            match self.import::<CARRY>(base, end, nar.0, nar.1) {
                 Ok(m) => o.made = Some(m),
                 Err(n) if n == name::IMPORT_FAILED || n == name::IMPORT_NOT_COHERENT => o.narrow = Some(n),
                 // (The tile's refusal stands for the request; the narrow cut's own gap is not held.)
@@ -647,12 +698,12 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
     }
 
     fn window_impl(&self, r: GuestRange) -> Result<BufRef, &'static str> {
-        self.window_lookup::<false>(r).map(|(view, _)| view)
+        self.window_lookup::<false, false>(r).map(|(view, _)| view)
     }
 
     // Hold the selected allocation before returning the raw handle. Dropping the lock first
     // lets release + reaping + reuse associate the offset with an unrelated allocation.
-    fn window_lookup<const PIN: bool>(&self, r: GuestRange) -> Result<(BufRef, Class), &'static str> {
+    fn window_lookup<const PIN: bool, const CARRY: bool>(&self, r: GuestRange) -> Result<(BufRef, Class), &'static str> {
         let end = r.base + r.len;
         let tile = (r.base & !(WINDOW - 1), end.next_multiple_of(WINDOW));
         let nar = winlife::narrow_cut(r.base, end, self.align);
@@ -703,7 +754,7 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
             st.importing.push((id, span.0, span.1));
             // (A later request is stamped above `id`; the list lock is not held while the pages are read.)
             drop(st);
-            let o = self.attempt(r.base, end, tile, nar, try_tile, try_narrow);
+            let o = self.attempt::<CARRY>(r.base, end, tile, nar, try_tile, try_narrow);
             let born = self.map.flip_now();
             let mut st = self.state.lock();
             // Process a release that saw the table busy while our ticket
@@ -746,7 +797,7 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
                 if PIN {
                     *st.pins.entry(buffer.as_raw()).or_insert(0) += 1;
                 }
-                return Ok((BufRef { buffer, offset: r.base - start, len: r.len }, class));
+                return Ok((BufRef { buffer, offset: r.base - start, len: r.len.min(stop - r.base) }, class));
             }
             if let Some(n) = o.other {
                 return Err(n);
@@ -1020,6 +1071,10 @@ impl WinMap for VkMap {
         Some((start, end, class, importrule::class_at(&st.vmas, end)))
     }
 
+    fn next_mapped(&self, start: u64, end: u64) -> Option<u64> {
+        importrule::next_mapped(&crate::mem::MEM.lock().vmas, start, end)
+    }
+
     /// Whether the pages of a copy made of [start, end) are still read-only (the memory map is asked under its lock).
     fn still_read_only(&self, start: u64, end: u64) -> bool {
         let st = crate::mem::MEM.lock();
@@ -1083,5 +1138,127 @@ impl VkWindows {
 impl Default for VkWindows {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod n23kc3_tests {
+    use super::*;
+
+    const PAGE: u64 = 0x1000;
+    const BASE: u64 = WINDOW;
+    static COUNTS: WinCounts = WinCounts::new();
+
+    struct Device {
+        imports: Mutex<Vec<(u64, u64)>>,
+        align: u64,
+    }
+
+    impl WinDevice for Device {
+        fn min_imported_alignment(&self) -> u64 { self.align }
+        fn import_host_coherent(&self, ptr: u64, size: u64, _: vk::BufferUsageFlags)
+            -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
+            self.imports.lock().push((ptr, size));
+            Ok((vk::Buffer::from_raw(ptr), vk::DeviceMemory::from_raw(ptr), ptr))
+        }
+        fn read_only_copy(&self, _: u64, _: vk::BufferUsageFlags)
+            -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> { unreachable!() }
+        fn buffer_address(&self, buffer: vk::Buffer) -> u64 { buffer.as_raw() }
+        fn max_storage_range(&self) -> u64 { WINDOW }
+        fn import_heaps(&self, _: u64) -> u32 { 0 }
+        fn heap_reports(&self) -> Option<HeapReport> { None }
+        fn max_allocations(&self) -> u32 { 64 }
+        fn free(&self, _: vk::Buffer, _: vk::DeviceMemory) {}
+    }
+
+    struct Map(Vec<(GuestRange, Class)>);
+
+    impl Map {
+        fn class_at(&self, at: u64) -> Option<Class> {
+            self.0.iter().find_map(|(span, class)| (span.base <= at && at < span.base + span.len).then_some(*class))
+        }
+    }
+
+    impl WinMap for Map {
+        fn mapping_run(&self, addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, Class, Option<Class>)> {
+            self.0.iter().find_map(|(span, class)| {
+                let end = span.base + span.len;
+                if span.base <= addr && addr < end {
+                    let end = end.min(hi);
+                    Some((span.base.max(lo), end, *class, self.class_at(end)))
+                } else {
+                    None
+                }
+            })
+        }
+        fn next_mapped(&self, start: u64, end: u64) -> Option<u64> {
+            if self.class_at(start).is_some() {
+                Some(start)
+            } else {
+                self.0.iter().find_map(|(span, _)| (start < span.base && span.base < end).then_some(span.base))
+            }
+        }
+        fn still_read_only(&self, _: u64, _: u64) -> bool { unreachable!() }
+        fn section_backed(&self, _: u64) -> bool { false }
+        fn sections_on(&self) -> bool { false }
+        fn alias_slot_for(&self, _: u64, _: u64) -> Option<u8> { unreachable!() }
+        fn bridge_aliases(&self, _: u64, _: u64) -> Option<u8> { unreachable!() }
+        fn alias_offset(&self, _: u8) -> u64 { unreachable!() }
+        unsafe fn copy_pages(&self, _: u64, _: *mut u8, _: usize) { unreachable!() }
+        fn flip_now(&self) -> u64 { 0 }
+        fn after_free(&self) {}
+    }
+
+    fn range(page: u64, count: u64) -> GuestRange {
+        GuestRange { base: BASE + page * PAGE, len: count * PAGE }
+    }
+
+    #[test]
+    fn n23kc3_window_carries_only_the_real_fragment_and_keeps_whole_lookups_strict() {
+        let first = range(1, 1);
+        let second = range(3, 1);
+        let map = Map(vec![(first, Class::Writable), (second, Class::Writable),
+            (range(4, 1), Class::ReadOnly), (range(6, 1), Class::Code)]);
+        let device = Device { imports: Mutex::default(), align: PAGE };
+        let windows = HostWindows::with_host(device, map, &COUNTS);
+        let before = super::super::super::images::sparse::host::arena_gap_carried();
+        assert_eq!(windows.window(range(0, 4)).err(), Some(hole::ARENA_GAP));
+        assert_eq!(windows.window(range(1, 3)).err(), Some(hole::ARENA_GAP));
+        assert_eq!(windows.window_fragment(range(2, 1)).unwrap(), None, "entirely in a hole");
+        let (served, view) = windows.window_fragment(range(0, 4)).unwrap().unwrap();
+        assert_eq!(served, first);
+        assert_eq!((view.offset, view.len, windows.guest_of(view.buffer)), (0, PAGE, Some(first.base)));
+        assert!(super::super::super::images::sparse::host::arena_gap_carried() >= before + 3);
+        assert_eq!(windows.window(first), Ok(view));
+        assert_eq!(windows.window_fragment(range(1, 3)).unwrap(), Some((first, view)));
+        let (served, view) = windows.window_fragment(range(2, 2)).unwrap().unwrap();
+        assert_eq!(served, second);
+        assert_eq!((view.offset, view.len, windows.guest_of(view.buffer)), (0, PAGE, Some(second.base)));
+        assert_eq!(*windows.device().imports.lock(), [(first.base, PAGE), (second.base, PAGE)]);
+        assert_eq!(windows.window_fragment(range(3, 2)), Err(name::IMPORT_MIXED_PROTECTION));
+        assert_eq!(windows.window_fragment(range(5, 2)), Err(name::IMPORT_CODE_PAGES));
+        assert_eq!(windows.window_fragment(range(0, 0)), Err(HOME_RANGE));
+        assert_eq!(windows.window_fragment(GuestRange { base: u64::MAX, len: 2 }), Err(HOME_RANGE));
+    }
+
+    #[test]
+    fn n23kc3_import_alignment_uses_the_served_end_and_keeps_device_limits() {
+        let first = range(0, 2);
+        let request_end = range(3, 1).base;
+        for align in [PAGE, 2 * PAGE, 4 * PAGE] {
+            let device = Device { imports: Mutex::default(), align };
+            let windows = HostWindows::with_host(device, Map(vec![(first, Class::Writable)]), &COUNTS);
+            let lo = first.base;
+            let hi = lo + WINDOW;
+            assert_eq!(windows.core.import::<false>(lo, request_end, lo, hi).err(), Some(hole::ARENA_GAP));
+            let result = windows.core.import::<true>(lo, request_end, lo, hi);
+            if align <= first.len {
+                assert_eq!(result.map(|(start, stop, ..)| (start, stop)), Ok((lo, lo + first.len)));
+                assert_eq!(*windows.device().imports.lock(), [(lo, first.len)]);
+            } else {
+                assert_eq!(result.err(), Some(hole::ARENA_GAP));
+                assert!(windows.device().imports.lock().is_empty());
+            }
+        }
     }
 }

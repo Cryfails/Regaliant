@@ -87,6 +87,19 @@ pub fn class_at(vmas: &BTreeMap<u64, Vma>, at: u64) -> Option<Class> {
     Class::of_prot(v.prot)
 }
 
+/// First accessible mapping at or after `start` and before `end`. Reserved and no-access spans are holes.
+pub(super) fn next_mapped(vmas: &BTreeMap<u64, Vma>, start: u64, end: u64) -> Option<u64> {
+    if start >= end {
+        return None;
+    }
+    if class_at(vmas, start).is_some() {
+        return Some(start);
+    }
+    vmas.range(start..end).find_map(|(&base, v)| {
+        (v.end() > base && v.kind != VmaKind::Reserved && Class::of_prot(v.prot).is_some()).then_some(base)
+    })
+}
+
 /// How the device gets [base, end) when the run of `class` that holds `base` ends at `run_end` and the memory after it is of class
 /// `next` (None: nothing mapped): the class to serve it with, or the refusal's name. A range the run does not hold is the hole
 /// `arena_gap` when nothing is mapped after the run, else `import_mixed_protection` (a buffer cannot be made of two classes).
@@ -156,6 +169,27 @@ mod tests {
             vma(0x10b0_0000, 0x10_0000, VmaKind::Flexible, RW),
         ]
         .into()
+    }
+
+    #[test]
+    fn n23kc3_next_mapped_stops_at_the_first_accessible_byte() {
+        let mut vmas = module();
+        let no_access = 0x10c0_0000;
+        let empty = 0x10d0_0000;
+        let after = 0x10f0_0000;
+        vmas.extend([
+            vma(no_access, 0x10_0000, VmaKind::Flexible, 0),
+            vma(empty, 0, VmaKind::Flexible, RW),
+            vma(after, 0x10_0000, VmaKind::Module, RX),
+        ]);
+        assert_eq!(next_mapped(&vmas, 0x10a0_0000, 0x10c0_0000), Some(0x10b0_0000), "reserved");
+        assert_eq!(next_mapped(&vmas, no_access, after + 1), Some(after), "no access, empty and absent");
+        assert_eq!(next_mapped(&vmas, no_access, after), None, "the end is exclusive");
+        assert_eq!(next_mapped(&vmas, after, no_access), None, "reversed");
+        for base in [0x1010_0000, 0x1040_0000, 0x1070_0000] {
+            assert_eq!(next_mapped(&vmas, base, base + 1), Some(base));
+            assert_eq!(next_mapped(&vmas, base, base), None);
+        }
     }
 
     #[test]

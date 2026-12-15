@@ -842,6 +842,7 @@ fn worker(imp: HostImporter, base: u64, span: u64, stop: Arc<AtomicBool>) {
                     continue;
                 }
                 LIVE.lock().insert(g0, g1);
+                super::watch::gpu_import_started(g0, g1 - g0);
                 // (No protection over pages the driver pins, as main's imports; and none put there
                 // until the import is made.)
                 {

@@ -503,6 +503,9 @@ impl IdRegistry {
         };
         self.images.insert((*t, view), (i, self.flip, self.flip));
         self.new_views.push((i, *raw, view));
+        if !view.storage {
+            super::tex::prepare_view(*raw);
+        }
         VIEWS_NEW.store(true, std::sync::atomic::Ordering::Release);
         Ok(i)
     }

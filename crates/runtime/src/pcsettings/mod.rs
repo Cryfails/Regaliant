@@ -1215,6 +1215,8 @@ struct ListNames {
     tip_key: &'static str,
     heading_key: &'static str,
     value: (f32, f32, f32),
+    /// Its rows' design width (`bindings::focused_row` knows the bindings lists by theirs).
+    width: f32,
 }
 
 /// The bindings lists' value column (short action names: the arrows from x 225 to 485 of 520).
@@ -1222,10 +1224,10 @@ const BINDING_VALUE: (f32, f32, f32) = (0.635, 0.34, 180.0);
 /// The settings lists' (longer names such as "Texture Filtering": the column ~20 further right).
 const SETTING_VALUE: (f32, f32, f32) = (0.672, 0.31, 165.0);
 
-const KEY_LIST: ListNames = ListNames { screen: "PCKeyBindings", opener: "PC_BindingsOpen", open_key: "PC_BINDINGS_OPEN", tip_key: "PC_BINDINGS_OPEN_TIP", heading_key: "PC_BINDINGS_HEADING", value: BINDING_VALUE };
-const PAD_LIST: ListNames = ListNames { screen: "PCPadBindings", opener: "PC_PadBindingsOpen", open_key: "PC_PADBIND_OPEN", tip_key: "PC_PADBIND_OPEN_TIP", heading_key: "PC_PADBIND_HEADING", value: BINDING_VALUE };
-const GRAPHICS_LIST: ListNames = ListNames { screen: "PCGraphics", opener: "PC_GraphicsOpen", open_key: "PC_GRAPHICS_OPEN", tip_key: "PC_GRAPHICS_OPEN_TIP", heading_key: "PC_GRAPHICS_HEADING", value: SETTING_VALUE };
-const GAME_LIST: ListNames = ListNames { screen: "PCGame", opener: "PC_GameOpen", open_key: "PC_GAME_OPEN", tip_key: "PC_GAME_OPEN_TIP", heading_key: "PC_GAME_HEADING", value: SETTING_VALUE };
+const KEY_LIST: ListNames = ListNames { screen: "PCKeyBindings", opener: "PC_BindingsOpen", open_key: "PC_BINDINGS_OPEN", tip_key: "PC_BINDINGS_OPEN_TIP", heading_key: "PC_BINDINGS_HEADING", value: BINDING_VALUE, width: bindings::KEYS_WIDTH };
+const PAD_LIST: ListNames = ListNames { screen: "PCPadBindings", opener: "PC_PadBindingsOpen", open_key: "PC_PADBIND_OPEN", tip_key: "PC_PADBIND_OPEN_TIP", heading_key: "PC_PADBIND_HEADING", value: BINDING_VALUE, width: bindings::PAD_WIDTH };
+const GRAPHICS_LIST: ListNames = ListNames { screen: "PCGraphics", opener: "PC_GraphicsOpen", open_key: "PC_GRAPHICS_OPEN", tip_key: "PC_GRAPHICS_OPEN_TIP", heading_key: "PC_GRAPHICS_HEADING", value: SETTING_VALUE, width: bindings::ROW_WIDTH };
+const GAME_LIST: ListNames = ListNames { screen: "PCGame", opener: "PC_GameOpen", open_key: "PC_GAME_OPEN", tip_key: "PC_GAME_OPEN_TIP", heading_key: "PC_GAME_HEADING", value: SETTING_VALUE, width: bindings::ROW_WIDTH };
 
 /// The key binding rows (`bindings::ACTIONS`).
 fn binding_items() -> Vec<Item> {
@@ -1287,8 +1289,8 @@ fn bindings_browser(f: &mut cgpr::File, choice: &cgpr::Entity, names: &ListNames
         let mut p = Payload::parse(&f.comps[idx].payload).ok_or("Element unreadable")?;
         let Body::Fields(fields) = &mut p.value.body else { return Err("Element without fields".into()) };
         match fields.iter_mut().find(|(k, _)| *k == h("Width")) {
-            Some((_, v)) => *v = raw_u32(bindings::ROW_WIDTH.to_bits()),
-            None => fields.push((h("Width"), raw_u32(bindings::ROW_WIDTH.to_bits()))),
+            Some((_, v)) => *v = raw_u32(names.width.to_bits()),
+            None => fields.push((h("Width"), raw_u32(names.width.to_bits()))),
         }
         let cat = f.comps[idx].cat;
         f.comps.push(cgpr::Component { cat, payload: p.ser() });

@@ -9337,7 +9337,7 @@ fn wait_matches(
         || guest().is_some_and(ok)
 }
 
-pub(super) fn guest_value(a: u64, wide: bool) -> Option<u64> {
+fn guest_value(a: u64, wide: bool) -> Option<u64> {
     if !readable(a, if wide { 8 } else { 4 }) {
         return None;
     }
@@ -14269,7 +14269,7 @@ impl Front {
                 // writes can meet it. Its packet's words named, so the next one shows whether the
                 // title gave that address or the walk read the packet wrong: the RTX 5080's crash
                 // of 2026-12-14 began at a wait on 0x2c0ddb78, its other labels at 0x10xxxxxxxx.)
-                if guest_value(addr, false).is_none() {
+                if !readable(addr, 4) {
                     static N: AtomicU64 = AtomicU64::new(0);
                     if N.fetch_add(1, Ordering::Relaxed) < 16 {
                         crate::warn!("native exec: queue {:#x}'s wait at walk flip {} polls {addr:#x}, outside guest memory: its packet's words {:x?}", self.queue, self.flips, (0..7).map(|k| w(k)).collect::<Vec<_>>());

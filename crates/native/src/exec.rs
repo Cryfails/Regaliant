@@ -29,6 +29,7 @@ mod defer;
 // (Translated modules kept on disk across runs and builds, NATIVE-DESIGN.md 8.1.)
 pub mod trcache;
 pub use guard::{guard_bytes, GUARD_DISPATCH, GUARD_DRAW};
+pub use guard::{lc_gather_enabled, set_lc_gather};
 
 /// Called first on the executor's own threads (the submission thread, the recording worker): its
 /// user's placement of them (the runtime's `thread::pin_native`, `DS_NATIVE_AFFINITY`).
@@ -3264,6 +3265,7 @@ impl Exec {
     /// The executor on `gpu` with a mirror of guest bytes [base, base + size).
     pub fn new(gpu: Gpu, base: u64, size: u64) -> Result<Exec, String> {
         lc::init();
+        guard::init_lc_gather();
         hazard::init();
         precise::init();
         let mirror = gpu.mirror(base, size)?;
@@ -4878,7 +4880,7 @@ impl Exec {
             unsafe { self.rc.cmd_copy_buffer(cb, self.mirror.buffer, self.ring_gpu(), &st.copies) };
             self.gmark(cb, GK_COPY, 0);
         }
-        self.record_guards(cb, &st.guards);
+        self.record_stretch_guards(cb, &st.guards);
         self.gmark(cb, GK_GUARD, 0);
         let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::SHADER_READ | vk::AccessFlags::UNIFORM_READ)];
         unsafe { self.rc.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]) };

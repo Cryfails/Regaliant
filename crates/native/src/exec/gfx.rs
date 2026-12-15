@@ -337,6 +337,12 @@ pub struct GfxLibs {
     link_max_ns: std::sync::atomic::AtomicU64,
     refused: std::sync::atomic::AtomicU64,
     notes: std::sync::Mutex<Vec<String>>,
+    /// AMD's driver reads a library's shader modules again as a pipeline is linked from it, on a
+    /// thread of its own too (26.10.2: freed as Vulkan allows, the first links crashed it at
+    /// amdvlk64+0x21c4b42 and +0x1ba6e5, the white screen of RX 6000 cards; the player's driver
+    /// run here without the card, 2026-12-16): the modules of the libraries kept live as long as
+    /// they do there.
+    modules: Option<std::sync::Mutex<Vec<vk::ShaderModule>>>,
 }
 
 fn lib_index(kind: u8) -> usize {
@@ -368,7 +374,7 @@ fn rect_out(param_mask: u32, ps_in: u32) -> u32 {
 }
 
 impl GfxLibs {
-    pub fn new(device: &ash::Device, heap_layout: vk::DescriptorSetLayout) -> Result<GfxLibs, String> {
+    pub fn new(device: &ash::Device, heap_layout: vk::DescriptorSetLayout, keep_modules: bool) -> Result<GfxLibs, String> {
         let b0: Vec<vk::DescriptorSetLayoutBinding> = (0..GFX_STAGE_BINDINGS).chain(GFX_PS_BASE..GFX_PS_BASE + GFX_STAGE_BINDINGS).map(|b| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL)).collect();
         let set_layout = vkr(unsafe { device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b0), None) }, "the libraries' set 0 layout")?;
         let sets = [set_layout, heap_layout];
@@ -391,7 +397,17 @@ impl GfxLibs {
             link_max_ns: Default::default(),
             refused: Default::default(),
             notes: Default::default(),
+            modules: keep_modules.then(Default::default),
         })
+    }
+
+    /// The modules of a library just made: freed, or kept where the driver needs them at a link
+    /// (`modules`; `linked`: the library is kept to link from).
+    fn modules_done(&self, dev: &ash::Device, linked: bool, ms: impl Iterator<Item = vk::ShaderModule>) {
+        match &self.modules {
+            Some(k) if linked => k.lock().unwrap_or_else(|e| e.into_inner()).extend(ms),
+            _ => ms.for_each(|m| unsafe { dev.destroy_shader_module(m, None) }),
+        }
     }
 
     /// Whether a stage's bindings fit the shared layout from `base`.
@@ -453,7 +469,7 @@ impl GfxLibs {
     pub fn vertex(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, rect: bool, depth_clamp: bool, ps_in: u32) -> Result<vk::Pipeline, String> {
         let gs = rect.then(|| rdna::translate::gs::rect_list_gs(vo.param_mask, rect_out(vo.param_mask, ps_in)));
         let key = Self::vertex_key(vo, gs.as_deref(), depth_clamp);
-        self.lib(b'v', key, &|| self.make_vertex(f, vo, gs.as_deref(), depth_clamp, key))
+        self.lib(b'v', key, &|| self.make_vertex(f, vo, gs.as_deref(), depth_clamp, key, true))
     }
 
     /// The preparation's (`libprep`): the vertex stage's library made into the store, not kept;
@@ -461,7 +477,7 @@ impl GfxLibs {
     pub fn prepare_vertex(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, rect: bool, depth_clamp: bool) -> Result<(), String> {
         let gs = rect.then(|| rdna::translate::gs::rect_list_gs(vo.param_mask, rect_out(vo.param_mask, 0)));
         let key = Self::vertex_key(vo, gs.as_deref(), depth_clamp);
-        let p = self.make_vertex(f, vo, gs.as_deref(), depth_clamp, key)?;
+        let p = self.make_vertex(f, vo, gs.as_deref(), depth_clamp, key, false)?;
         unsafe { f.device.destroy_pipeline(p, None) };
         Ok(())
     }
@@ -477,7 +493,7 @@ impl GfxLibs {
         k.get()
     }
 
-    fn make_vertex(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, gs: Option<&[u32]>, depth_clamp: bool, key: u64) -> Result<vk::Pipeline, String> {
+    fn make_vertex(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, gs: Option<&[u32]>, depth_clamp: bool, key: u64, linked: bool) -> Result<vk::Pipeline, String> {
         let dev = &f.device;
         {
             let vm = stage_module(dev, &vo.spirv)?;
@@ -488,9 +504,9 @@ impl GfxLibs {
                     return Err(e);
                 }
             };
-            let mut stages = vec![vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vm).name(c"main")];
+            let mut stages = vec![crate::gpu::stage_info(vk::ShaderStageFlags::VERTEX, vm)];
             if let Some(m) = gm {
-                stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::GEOMETRY).module(m).name(c"main"));
+                stages.push(crate::gpu::stage_info(vk::ShaderStageFlags::GEOMETRY, m));
             }
             let vps = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
             let rs = vk::PipelineRasterizationStateCreateInfo::default().depth_clamp_enable(depth_clamp).polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
@@ -498,12 +514,7 @@ impl GfxLibs {
             let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
             let info = vk::GraphicsPipelineCreateInfo::default().flags(vk::PipelineCreateFlags::LIBRARY_KHR).stages(&stages).viewport_state(&vps).rasterization_state(&rs).dynamic_state(&dy).layout(self.layout).push_next(&mut lib);
             let r = Self::through(f, b'v', key, info);
-            unsafe {
-                dev.destroy_shader_module(vm, None);
-                if let Some(m) = gm {
-                    dev.destroy_shader_module(m, None);
-                }
-            }
+            self.modules_done(dev, linked && r.is_ok(), std::iter::once(vm).chain(gm));
             r
         }
     }
@@ -511,13 +522,13 @@ impl GfxLibs {
     /// The pixel stage's library (none: a draw without one), made at its first use.
     pub fn pixel(&self, f: &super::PipeFactory, po: Option<&rdna::translate::Output>) -> Result<vk::Pipeline, String> {
         let key = Self::pixel_key(po);
-        self.lib(b'f', key, &|| self.make_pixel(f, po, key))
+        self.lib(b'f', key, &|| self.make_pixel(f, po, key, true))
     }
 
     /// The preparation's (`libprep`): the pixel stage's library made into the store, not kept.
     pub fn prepare_pixel(&self, f: &super::PipeFactory, po: &rdna::translate::Output) -> Result<(), String> {
         let key = Self::pixel_key(Some(po));
-        let p = self.make_pixel(f, Some(po), key)?;
+        let p = self.make_pixel(f, Some(po), key, false)?;
         unsafe { f.device.destroy_pipeline(p, None) };
         Ok(())
     }
@@ -531,20 +542,18 @@ impl GfxLibs {
         k.get()
     }
 
-    fn make_pixel(&self, f: &super::PipeFactory, po: Option<&rdna::translate::Output>, key: u64) -> Result<vk::Pipeline, String> {
+    fn make_pixel(&self, f: &super::PipeFactory, po: Option<&rdna::translate::Output>, key: u64, linked: bool) -> Result<vk::Pipeline, String> {
         let dev = &f.device;
         {
             let pm = po.map(|p| stage_module(dev, &p.spirv)).transpose()?;
-            let stages: Vec<vk::PipelineShaderStageCreateInfo> = pm.map(|m| vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(m).name(c"main")).into_iter().collect();
+            let stages: Vec<vk::PipelineShaderStageCreateInfo> = pm.map(|m| crate::gpu::stage_info(vk::ShaderStageFlags::FRAGMENT, m)).into_iter().collect();
             let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
             let dss = vk::PipelineDepthStencilStateCreateInfo::default();
             let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&GFX_DYNS);
             let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
             let info = vk::GraphicsPipelineCreateInfo::default().flags(vk::PipelineCreateFlags::LIBRARY_KHR).stages(&stages).multisample_state(&ms).depth_stencil_state(&dss).dynamic_state(&dy).layout(self.layout).push_next(&mut lib);
             let r = Self::through(f, b'f', key, info);
-            if let Some(m) = pm {
-                unsafe { dev.destroy_shader_module(m, None) };
-            }
+            self.modules_done(dev, linked && r.is_ok(), pm.into_iter());
             r
         }
     }
@@ -618,6 +627,11 @@ impl GfxLibs {
         for (_, c) in m {
             if let Some(Ok(p)) = c.get() {
                 unsafe { d.destroy_pipeline(*p, None) };
+            }
+        }
+        if let Some(k) = &self.modules {
+            for m in std::mem::take(&mut *k.lock().unwrap_or_else(|e| e.into_inner())) {
+                unsafe { d.destroy_shader_module(m, None) };
             }
         }
         unsafe {
@@ -773,7 +787,7 @@ pub fn build_gfx(f: &super::PipeFactory, vh: u64, ph: u64, vs: (&[rdna::Inst], &
             return Err(e);
         }
     };
-    let mut stages = vec![vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vm).name(c"main")];
+    let mut stages = vec![crate::gpu::stage_info(vk::ShaderStageFlags::VERTEX, vm)];
     let gm = if d.rect {
         let mask = vo.param_mask | po.as_ref().map_or(0, |p| p.in_mask);
         match module(&rdna::translate::gs::rect_list_gs(vo.param_mask, mask)) {
@@ -793,10 +807,10 @@ pub fn build_gfx(f: &super::PipeFactory, vh: u64, ph: u64, vs: (&[rdna::Inst], &
         None
     };
     if let Some(m) = gm {
-        stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::GEOMETRY).module(m).name(c"main"));
+        stages.push(crate::gpu::stage_info(vk::ShaderStageFlags::GEOMETRY, m));
     }
     if let Some(m) = pm {
-        stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(m).name(c"main"));
+        stages.push(crate::gpu::stage_info(vk::ShaderStageFlags::FRAGMENT, m));
     }
     let vi = vk::PipelineVertexInputStateCreateInfo::default();
     let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology_of(d.topology_class));

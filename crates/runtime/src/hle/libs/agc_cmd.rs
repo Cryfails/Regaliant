@@ -132,6 +132,9 @@ fn emit(cb: u64, dw: &[u32]) -> u64 {
     let p = alloc_dw(cb, dw.len() as u32);
     if p != 0 {
         unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
+        if crate::native_rt::cmdcheck::on() {
+            crate::native_rt::cmdcheck::wrote(p, dw);
+        }
     }
     p
 }

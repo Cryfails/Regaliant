@@ -2900,6 +2900,8 @@ pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: 
     use std::sync::atomic::Ordering::Relaxed;
     // Mirror mode: no-access pages with GPU-written dwords first.
     crate::gpu::resident::release_range(base, len);
+    // (No import of the range meanwhile, `importgate`.)
+    let _gate = into_guest.then(|| crate::native_rt::importgate::io(base, len));
     const TRIES: u32 = 8;
     let mut tries = 0;
     let traced = crate::gpu::fe2::traced(base & !4095, base.saturating_add(len));

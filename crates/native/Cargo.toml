@@ -15,7 +15,7 @@ zstd = { version = "0.13", default-features = false }
 # (Closing the shared images' handles when the share fails to open, `exec::share`.)
 # (And the process's memory for `native-gpu pipe-bench`.)
 # (The upscalers' libraries loaded and their publishers' signatures checked, `upscale::lib`.)
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip"] }
 spirv-tools = { version = "0.12", default-features = false, features = ["use-compiled-tools"], optional = true }
 
 # The offline tools (the validator); the runtime takes the library without them.

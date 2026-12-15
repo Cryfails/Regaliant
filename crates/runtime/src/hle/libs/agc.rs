@@ -478,6 +478,9 @@ sysv! {
                     // (The native walk's programs at this address decoded again: another shader
                     // may have been there before, `native_rt::shadow::registered`.)
                     crate::native_rt::shadow::registered(addr);
+                    if crate::native_rt::cmdcheck::on() {
+                        crate::native_rt::cmdcheck::table(regs, n);
+                    }
                     // (The native walk's program decoded ahead of its first use, by the PGM_RSRC2
                     // the object sets: its user dwords.)
                     if stage <= 2 {

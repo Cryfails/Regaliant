@@ -4050,6 +4050,9 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                 cond_end = None;
                 ps.list.push(PreCmd::Cond(None));
             }
+            if super::cmdcheck::on() && ps.list_on && p.payload.len() == 2 && matches!(p.op, 0x69 | 0x76 | 0x79) {
+                super::cmdcheck::packet(addr + 4 * p.at as u64, [words[p.at], p.payload[0], p.payload[1]], queue, p.at, words.len());
+            }
             let cmd = pm4::apply(&p, &mut regs, &mut ds, &mut |a, out| Guest.read(a, out)).unwrap_or(None);
             match cmd {
                 Some(c @ (Command::Dispatch { .. } | Command::DispatchIndirect { .. })) => {

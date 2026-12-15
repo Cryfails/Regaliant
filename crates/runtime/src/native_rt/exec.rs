@@ -5845,7 +5845,7 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, m: u64) {
             touched.push(base >> 12);
         }
         // (Not imported, or it would not have come through the ring: its window wanted.)
-        super::imports::ask(base);
+        super::imports::ask_used(base, EXEC_FLIPS.load(Ordering::Relaxed), true);
         // (Stored straight from the ring, in cached memory (`Gpu::buffer_cached`: read uncached
         // it took 1-3.6 s a gather at the boot's and the level's start, NATIVE-FINDINGS.md
         // 2026-12-04 morning), main's caches invalidated once for the page's written span after
@@ -5856,6 +5856,7 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, m: u64) {
             own_store(base, 4096);
         }
         let (mut lo, mut hi) = (usize::MAX, 0usize);
+        let _gate = super::importgate::store();
         for w in 0..32usize {
             let mut m = unsafe { std::ptr::read_volatile(rec.add(1 + w)) };
             while m != 0 {
@@ -6507,6 +6508,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                     let words: Vec<u32> = (0..n).map(|k| unsafe { std::ptr::read_volatile((p as *const u32).add(k)) }).collect();
                                     if crate::gpu::cp::guest_readable(buf, crate::gpu::lodstats::BUFFER_BYTES) {
                                         own_store(buf, crate::gpu::lodstats::BUFFER_BYTES);
+                                        let _gate = super::importgate::store();
                                         let (sampled, by_mip) = unsafe { crate::gpu::lodstats::write_measured(buf, &words, slot, None) };
                                         static LOD_LOG: AtomicU64 = AtomicU64::new(0);
                                         let k = LOD_LOG.fetch_add(1, Ordering::Relaxed);
@@ -6523,6 +6525,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                 None => {
                                     if crate::gpu::cp::guest_readable(buf, crate::gpu::lodstats::BUFFER_BYTES) {
                                         own_store(buf, crate::gpu::lodstats::BUFFER_BYTES);
+                                        let _gate = super::importgate::store();
                                         unsafe { crate::gpu::lodstats::report(buf, 1, reset) };
                                     }
                                 }
@@ -11754,6 +11757,9 @@ impl Front {
         if buf_watch_any() && !wranges.is_empty() {
             buf_writers_note(prog.hash, self.queue, &wranges);
         }
+        if super::cmdcheck::on() {
+            super::cmdcheck::writers(prog.hash, self.queue, &wranges);
+        }
         self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads, snap: None, loads_done: false, note: None, wb, h: self.load_h, gpu: Vec::new(), batch: Vec::new() })));
         self.stats.dispatches += 1;
         ITEM_RUNS_X[0].fetch_add(1, Ordering::Relaxed);
@@ -12142,6 +12148,9 @@ impl Front {
         }
         if buf_watch_any() && !wranges.is_empty() {
             buf_writers_note(prog.hash, self.queue, &wranges);
+        }
+        if super::cmdcheck::on() {
+            super::cmdcheck::writers(prog.hash, self.queue, &wranges);
         }
         self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue, prog.hash) } else { WbRanges::new() }, h: self.load_h, gpu, batch: Vec::new() })));
         self.stats.dispatches += 1;
@@ -17110,6 +17119,7 @@ impl Run {
                     {
                         let ld = |a: &[std::sync::atomic::AtomicU64; 3]| a.each_ref().map(|x| x.load(Ordering::Relaxed));
                         let (fa, fh, sv) = (ld(&super::imports::FREED_AHEAD), ld(&super::imports::FREED_HERE), ld(&super::imports::SERVICE));
+                        crate::info!("native exec: alone mode: the imports' gate: {}", super::importgate::status());
                         crate::info!("native exec: alone mode: imports freed on the freer's thread {} in {:.1} ms ({:.2} at most), on the executor's {} in {:.1} ms ({:.2} at most); the executor's service of the imports {} times in {:.1} ms ({:.2} at most)", fa[0], fa[1] as f64 / 1e6, fa[2] as f64 / 1e6, fh[0], fh[1] as f64 / 1e6, fh[2] as f64 / 1e6, sv[0], sv[1] as f64 / 1e6, sv[2] as f64 / 1e6);
                     }
                 }
@@ -17574,7 +17584,7 @@ impl Run {
                                 gpu_pages += 1;
                             }
                             None => {
-                                super::imports::ask(a);
+                                super::imports::ask_used(a, self.flips, false);
                                 cpu.push(p);
                             }
                         }
@@ -23857,6 +23867,7 @@ impl Lister {
         // mirror on the compute queues, 2026-12-12, the title's addresses' low bits near
         // 0x817xxxx in all three.)
         let r = self.ex.dispatch(pipe, &rec, d.groups).map_err(|e| format!("{e} (program {:016x}, groups {:?})", d.prog.hash, d.groups));
+        self.ex.note_prog(d.prog.hash);
         self.ex.disp_writes.clear();
         self.ex.checkpoint(d.prog.hash, false);
         self.img.probe_after(&mut self.ex);
@@ -25342,6 +25353,7 @@ impl Lister {
         }
         self.ex.label_next(d.prog.hash);
         let r = self.ex.dispatch(pipe, &rec, d.groups).map_err(|e| format!("{e} (program {:016x}, groups {:?})", d.prog.hash, d.groups));
+        self.ex.note_prog(d.prog.hash);
         self.ex.disp_writes.clear();
         self.ex.checkpoint(d.prog.hash, false);
         self.img.probe_after(&mut self.ex);

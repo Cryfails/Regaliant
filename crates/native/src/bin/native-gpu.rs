@@ -92,6 +92,7 @@ fn main() {
         "mirror-test" => mirror_test(),
         "rop-test" => rop_test(),
         "mem-types" => mem_types(),
+        "import-race" => import_race(args.next().and_then(|v| v.parse().ok()).unwrap_or(10.0), &args.next().unwrap_or_default(), args.next().and_then(|v| v.parse().ok()).unwrap_or(1024)),
         "host-mirror-test" => host_mirror_test(),
         "translate-prog" => translate_prog(args.collect()),
         "cross-lane-census" => cross_lane_census(args.collect()),
@@ -184,7 +185,7 @@ fn rop_test() {
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
         let view = unsafe { device.create_image_view(&vk::ImageViewCreateInfo::default().image(img).view_type(vk::ImageViewType::TYPE_2D).format(fmt).subresource_range(range), None) }.expect("view");
         let pipe = |blend: bool| -> vk::Pipeline {
-            let stages = [vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vsm).name(c"main"), vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fsm).name(c"main")];
+            let stages = [native::gpu::stage_info(vk::ShaderStageFlags::VERTEX, vsm), native::gpu::stage_info(vk::ShaderStageFlags::FRAGMENT, fsm)];
             let vi = vk::PipelineVertexInputStateCreateInfo::default();
             let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
             let vp = [vk::Viewport { x: 0.0, y: 0.0, width: 4.0, height: 1.0, min_depth: 0.0, max_depth: 1.0 }];
@@ -252,7 +253,7 @@ fn rop_test() {
             let dsls = [dsl];
             let spcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(16)];
             let slayout = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&spcr), None) }.expect("layout");
-            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
+            let stage = native::gpu::stage_info(vk::ShaderStageFlags::COMPUTE, sm);
             let spipe = unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(slayout)], None) }.map_err(|e| e.1).expect("store pipeline")[0];
             let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1)];
             let dpool = unsafe { device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None) }.expect("descriptor pool");
@@ -446,7 +447,7 @@ fn queue_overlap(groups: u32) {
     let pcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(8)];
     let dsls = [dsl];
     let layout = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None) }.expect("layout");
-    let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+    let stage = native::gpu::stage_info(vk::ShaderStageFlags::COMPUTE, module);
     let pipe = unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None) }.map_err(|e| e.1).expect("pipeline")[0];
     let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)];
     let dpool = unsafe { device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None) }.expect("descriptor pool");
@@ -550,7 +551,7 @@ fn gpu_load(pct: f64, secs: f64, groups: u32, period: f64, each: f64, hold: u64)
     let pcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(8)];
     let dsls = [dsl];
     let layout = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None) }.expect("layout");
-    let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+    let stage = native::gpu::stage_info(vk::ShaderStageFlags::COMPUTE, module);
     let pipe = unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None) }.map_err(|e| e.1).expect("pipeline")[0];
     let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)];
     let dpool = unsafe { device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None) }.expect("descriptor pool");
@@ -651,6 +652,116 @@ fn gpu_load(pct: f64, secs: f64, groups: u32, period: f64, each: f64, hold: u64)
 }
 
 /// `mem-types`: the heaps, the types and each resource kind's types (the module's head).
+/// `import-race [seconds] [held]`: whether importing host memory loses writes other threads make to
+/// it meanwhile. Writers store counting words at each page's start and in its middle and read them
+/// back while another thread imports and frees the range over and over; a word not read back as
+/// written was changed by the import. (2026-12-15: the game's words changed so at pages' first
+/// bytes, GitHub and Discord crashes.) `held`: the writers wait while an import is made; `paused`: their
+/// threads are suspended for it, as the game's are (`imports::worker`). The pages an import: 1,024.
+fn import_race(secs: f64, how: &str, pages: usize) {
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME};
+    const PAGES: usize = 1024;
+    let (held, paused) = (how == "held", how == "paused" || how == "flushed" || how == "unwaited");
+    let tids = std::sync::Mutex::new(Vec::<u32>::new());
+    let gpu = match native::gpu::Gpu::new() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("native-gpu: {e}");
+            std::process::exit(1);
+        }
+    };
+    let imp = gpu.host_importer().expect("host memory imports");
+    let layout = std::alloc::Layout::from_size_align(PAGES * 4096, 1 << 22).unwrap();
+    let mem = unsafe { std::alloc::alloc_zeroed(layout) } as usize;
+    let (stop, importing) = (AtomicBool::new(false), AtomicU32::new(0));
+    let (lost_start, lost_mid, writes, imports) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let first = std::sync::Mutex::new(Vec::<String>::new());
+    std::thread::scope(|s| {
+        for t in 0..8usize {
+            let (stop, importing, lost_start, lost_mid, writes, first, tids) = (&stop, &importing, &lost_start, &lost_mid, &writes, &first, &tids);
+            s.spawn(move || {
+                tids.lock().unwrap().push(unsafe { GetCurrentThreadId() });
+                let mut n = t as u32;
+                while !stop.load(Ordering::Relaxed) {
+                    for p in (t..PAGES).step_by(8) {
+                        while held && importing.load(Ordering::Acquire) != 0 {
+                            std::hint::spin_loop();
+                        }
+                        n = n.wrapping_add(0x0107_0905);
+                        let at = |o: usize| (mem + p * 4096 + o) as *mut u32;
+                        unsafe {
+                            at(0).write_volatile(n);
+                            at(2048).write_volatile(n);
+                            for _ in 0..40 {
+                                std::hint::spin_loop();
+                            }
+                            let (a, b) = (at(0).read_volatile(), at(2048).read_volatile());
+                            if a != n {
+                                lost_start.fetch_add(1, Ordering::Relaxed);
+                                let mut f = first.lock().unwrap();
+                                if f.len() < 6 {
+                                    f.push(format!("page {p}: wrote {n:#010x}, read {a:#010x}"));
+                                }
+                            }
+                            if b != n {
+                                lost_mid.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        writes.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        let t = std::time::Instant::now();
+        let (mut alloc_ns, mut pause_ns) = (0u64, 0u64);
+        while t.elapsed().as_secs_f64() < secs {
+            importing.store(1, Ordering::SeqCst);
+            if held {
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+            let t0 = std::time::Instant::now();
+            let stopped: Vec<_> = if paused { tids.lock().unwrap().iter().map(|&t| unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, t) }).collect() } else { Vec::new() };
+            #[repr(align(16))]
+            struct Ctx(CONTEXT);
+            for &h in &stopped {
+                unsafe { SuspendThread(h) };
+            }
+            if how == "paused" {
+                for &h in &stopped {
+                    let mut c: Ctx = unsafe { std::mem::zeroed() };
+                    c.0.ContextFlags = 0x10_0001;
+                    unsafe { GetThreadContext(h, &mut c.0) };
+                }
+            } else if how == "flushed" {
+                unsafe { windows_sys::Win32::System::Threading::FlushProcessWriteBuffers() };
+            }
+            let t1 = std::time::Instant::now();
+            let b = imp.import(mem as u64, (pages * 4096) as u64).expect("import");
+            alloc_ns += t1.elapsed().as_nanos() as u64;
+            for &h in &stopped {
+                unsafe {
+                    ResumeThread(h);
+                    windows_sys::Win32::Foundation::CloseHandle(h);
+                }
+            }
+            pause_ns += t0.elapsed().as_nanos() as u64;
+            importing.store(0, Ordering::SeqCst);
+            imp.free(b);
+            imports.fetch_add(1, Ordering::Relaxed);
+        }
+        stop.store(true, Ordering::Relaxed);
+        let n = imports.load(Ordering::Relaxed).max(1) as f64 * 1e3;
+        println!("an import {:.0} us, {:.0} us with the threads' pause", alloc_ns as f64 / n, pause_ns as f64 / n);
+    });
+    let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    println!("{}: {} imports of {pages} pages beside {} writes a place: words lost at a page's start {}, in its middle {}", gpu.name, g(&imports), g(&writes), g(&lost_start), g(&lost_mid));
+    for l in first.lock().unwrap().iter() {
+        println!("  {l}");
+    }
+}
+
 fn mem_types() {
     use ash::vk;
     let gpu = match native::gpu::Gpu::new() {
@@ -1102,7 +1213,7 @@ fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
                         println!("  [{f}] no module");
                         continue;
                     };
-                    let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
+                    let stage = native::gpu::stage_info(vk::ShaderStageFlags::COMPUTE, sm);
                     let flags = if ir { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR | vk::PipelineCreateFlags::CAPTURE_INTERNAL_REPRESENTATIONS_KHR } else { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR };
                     let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).flags(flags)];
                     let t0 = std::time::Instant::now();
@@ -1811,7 +1922,7 @@ fn pipe_bench(args: Vec<String>, cwd: &std::path::Path) {
     // 1 the capture flag, 2 binaries), through `cache`.
     let make = |m: &(Vec<u32>, vk::DescriptorSetLayout, vk::PipelineLayout), via: u8, bins: &[pbin::Binary], cache: vk::PipelineCache| -> Result<(vk::Pipeline, f64), String> {
         let sm = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&m.0), None) }.map_err(|e| format!("module: {e:?}"))?;
-        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
+        let stage = native::gpu::stage_info(vk::ShaderStageFlags::COMPUTE, sm);
         let mut ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(m.2);
         let mut f2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(pbin::CAPTURE_DATA));
         if via == 1 {

@@ -15,10 +15,12 @@
 //!   against its results at held frame ends; [`images`] its images, views
 //!   and samplers (stage 2: filled from main's image cache).
 
+pub mod cmdcheck;
 pub mod compare;
 pub mod draws;
 pub mod exec;
 pub mod images;
+pub mod importgate;
 pub mod imports;
 pub mod livecheck;
 pub mod present;

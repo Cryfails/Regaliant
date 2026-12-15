@@ -563,7 +563,7 @@ pub fn build_compute(f: &PipeFactory, hash: u64, insts: &[rdna::Inst], plan: &rd
         // unique to the boot, `gpu::cold`.)
         let code = crate::gpu::cold_code(&out.spirv);
         let sm = vkr(unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }, "shader module")?;
-        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
+        let stage = crate::gpu::stage_info(vk::ShaderStageFlags::COMPUTE, sm);
         let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
         let r = match &f.store {
             Some(s) => {
@@ -1535,6 +1535,8 @@ pub struct SubWhat {
     pub listed: u64,
     pub records: u64,
     pub landed: u64,
+    /// Its first dispatches' programs (0 past them): a heavy submission's are named in the log.
+    pub progs: [u64; 10],
 }
 
 impl std::fmt::Display for SubWhat {
@@ -1567,7 +1569,14 @@ impl std::fmt::Display for SubWhat {
             self.listed,
             self.records,
             self.landed
-        )
+        )?;
+        if self.progs[0] != 0 {
+            write!(f, "; its first dispatches' programs")?;
+            for p in self.progs.iter().take_while(|&&p| p != 0) {
+                write!(f, " {p:016x}")?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2164,6 +2173,8 @@ pub struct Exec {
     /// heaviest timed submissions since `take_heavy` (the GPU's own ns, its span's, what it held).
     pub flip_now: u64,
     sub_at: SubWhat,
+    /// The programs of the dispatches since the last submission (`note_prog`).
+    sub_progs: [u64; 10],
     sub_gn: u64,
     heavy: Vec<(u64, u64, SubWhat)>,
     /// A one-flip GPU profile under way (`gprof_begin`).
@@ -2349,7 +2360,7 @@ impl Exec {
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), scatter: None, free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), scatter: None, free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_progs: [0; 10], sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -3010,6 +3021,7 @@ impl Exec {
             fills: now.fills.saturating_sub(a.fills),
             gathers: now.gathers.saturating_sub(a.gathers),
             gk,
+            progs: std::mem::take(&mut self.sub_progs),
             ..now
         }
     }
@@ -3031,9 +3043,26 @@ impl Exec {
         w
     }
 
+    /// The program of the dispatch just recorded, for its submission's report (`SubWhat::progs`).
+    pub fn note_prog(&mut self, hash: u64) {
+        if let Some(p) = self.sub_progs.iter_mut().find(|p| **p == 0) {
+            *p = hash;
+        }
+    }
+
     /// A timed submission's GPU time (its own, past the one before's end, and its span): the four
     /// heaviest kept until `take_heavy`.
     fn note_heavy(&mut self, own: u64, span: u64, what: SubWhat) {
+        // (`DS_NATIVE_SUB_LOG=<draws>/<dispatches>`, diagnosis: every submission with these counts
+        // reported, whatever its time: which one of ours a player's heavy one is.)
+        static WANT: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+        let want = *WANT.get_or_init(|| std::env::var("DS_NATIVE_SUB_LOG").ok().and_then(|v| v.split_once('/').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))));
+        if let Some((a, b)) = want {
+            if (what.draws, what.dispatches) == (a, b) {
+                self.heavy.push((own + 50_000_000, span, what));
+            }
+            return;
+        }
         if self.heavy.len() < 4 {
             self.heavy.push((own, span, what));
         } else if let Some(m) = self.heavy.iter_mut().min_by_key(|h| h.0).filter(|m| m.0 < own) {

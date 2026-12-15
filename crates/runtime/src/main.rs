@@ -3470,6 +3470,8 @@ This happens when other software takes that range. Restart the PC and try again.
         last_tick = Instant::now();
         if gap > Duration::from_secs(10) {
             slept += gap;
+            // (No flip while the PC slept: not a stall.)
+            stall_at.1 = Instant::now();
             info!("the process did not run for {:.0} s (the PC asleep or the process held): time limits extended", gap.as_secs_f64());
         }
         if stall_watch > 0 && stall_left > 0 {
@@ -3479,7 +3481,12 @@ This happens when other software takes that range. Restart the PC and try again.
             } else if f > 30 && !stall_at.2 && stall_at.1.elapsed() >= Duration::from_millis(stall_watch) {
                 stall_at.2 = true;
                 stall_left -= 1;
-                warn!("stall watch: no flip for {} ms after flip {f} (DS_STALL_WATCH); our threads:\n{}the title's threads and the queues:\n{}", stall_at.1.elapsed().as_millis(), host_thread_stacks(), thread_summary_ex(true));
+                // (On a thread of its own: sampling a thread suspends it, and in a driver hang it
+                // may not come back; this loop handles the window's close and the time limit.)
+                let ms = stall_at.1.elapsed().as_millis();
+                let _ = std::thread::Builder::new().name("stall-watch".into()).spawn(move || {
+                    warn!("stall watch: no flip for {ms} ms after flip {f} (DS_STALL_WATCH); our threads:\n{}the title's threads and the queues:\n{}", host_thread_stacks(), thread_summary_ex(true));
+                });
             }
         }
         if boot_watch > 0 && start.elapsed() >= Duration::from_secs(boot_watch) {

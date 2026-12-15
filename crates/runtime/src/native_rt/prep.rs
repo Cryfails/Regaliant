@@ -59,7 +59,8 @@ pub fn on() -> bool {
 }
 
 /// A program met by the walk, kept unless it already is (`shadow::program`): its code as read.
-/// (`exe`: kept as bit 8 of the kind's word, files kept before it read as not the executable's.)
+/// (`exe`: kept as bit 8 of the kind's word, for the record: a kept program read back is told
+/// the executable's by its hash, `shadow::exe_hashes`, as play tells it.)
 pub(super) fn note_program(id: u64, kind: u8, exe: bool, user_sgprs: u16, words: &[u32]) {
     let Some(s) = STORE.get() else { return };
     if !s.progs.lock().insert(id) {

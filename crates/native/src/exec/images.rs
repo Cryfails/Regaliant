@@ -1975,12 +1975,22 @@ impl Exec {
     /// Writes `bytes` (one texel's) into each of `texels` (level, layer, x, y) of `img`: buffer
     /// stores that reached only some texels of an image's memory (a fill kernel's strided
     /// element), one region a texel.
+    /// Whether `scatter_texels` can write texels of `unit` bytes into `img` (a colour image with
+    /// storage, not a volume or block-compressed one, a texel of 1, 2, 4, 8 or 16 bytes); the
+    /// coordinates' 16 bits are checked per list.
+    pub fn can_scatter(img: &NImage, unit: usize) -> bool {
+        matches!(unit, 1 | 2 | 4 | 8 | 16) && img.storage && !img.desc.ty3d && img.aspect == vk::ImageAspectFlags::COLOR && block_of(img.desc.format).is_none()
+    }
+
     /// `bytes` written into every texel of `texels` ((level, layer, x, y)) of `img` by the texel
     /// scatter (`rdna::kernels::texel_scatter`): one dispatch for up to ~4 million texels, through
     /// a storage view of the raw unsigned format of the texel's size. Ok(false) when it cannot
     /// (no storage, a depth or volume image, a texel of another size, a coordinate past 16 bits):
     /// the caller's copies then (`store_texels`).
     pub fn scatter_texels(&mut self, img: &NImage, texels: &[(u32, u32, u32, u32)], bytes: &[u8]) -> Result<bool, String> {
+        if !Self::can_scatter(img, bytes.len()) {
+            return Ok(false);
+        }
         let raw = match bytes.len() {
             1 => vk::Format::R8_UINT,
             2 => vk::Format::R16_UINT,
@@ -2037,9 +2047,23 @@ impl Exec {
                 unsafe { std::ptr::copy_nonoverlapping(chunk.as_ptr() as *const u8, self.staging.ptr.add(at as usize), n * 8) };
                 let d = self.gpu.device.clone();
                 let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 }, vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 1 }];
-                let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None) }.map_err(|e| format!("the texel scatter's pool: {e}"))?;
+                // (On a failure the views made so far retired and no pool left behind.)
+                let pool = match unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None) } {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.retire_views(views);
+                        return Err(format!("the texel scatter's pool: {e}"));
+                    }
+                };
                 let sls = [set_layout];
-                let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&sls)) }.map_err(|e| format!("the texel scatter's set: {e}"))?[0];
+                let set = match unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&sls)) } {
+                    Ok(v) => v[0],
+                    Err(e) => {
+                        unsafe { d.destroy_descriptor_pool(pool, None) };
+                        self.retire_views(views);
+                        return Err(format!("the texel scatter's set: {e}"));
+                    }
+                };
                 let bi = [vk::DescriptorBufferInfo { buffer: self.staging.buffer, offset: at, range: n as u64 * 8 }];
                 let ii = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
                 let writes = [

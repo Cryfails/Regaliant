@@ -3831,6 +3831,8 @@ fn fill_log(user: &[u32], el: Option<&FillElement>, groups: Groups) {
 /// A fill's texels of one value written by copy regions up to this many, by the texel scatter
 /// past it (`Exec::scatter_texels`).
 const FILL_COPY_TEXELS: usize = 4096;
+/// A fill's texels written by copy regions at most (an image the texel scatter cannot write).
+const FILL_COPY_MAX: usize = 1 << 18;
 
 pub(crate) fn fill_wide() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -23436,6 +23438,15 @@ impl Lister {
                 }
                 let Some(img) = self.img.images.get(&k) else { continue };
                 let img_n = &img.n;
+                // (An image the texel scatter cannot write (depth, no storage) takes copy regions,
+                // too slow past `FILL_COPY_MAX` texels: such a fill left out whole, decided before
+                // anything is written, so a dense fill is never half applied. The review of
+                // 2026-12-15.)
+                if !::native::exec::Exec::can_scatter(img_n, unit) && n > FILL_COPY_MAX {
+                    self.stats.fill_uneven += 1;
+                    fill_skip_log(&k, &c, &format!("{n} texels, too many for copies, and the image takes no texel scatter (depth or no storage)"));
+                    continue;
+                }
                 // (Dense: the image cleared to its commonest value at once, the others written.)
                 if dense && lists.len() > 1 {
                     lists.sort_by_key(|x| std::cmp::Reverse(x.1.len()));

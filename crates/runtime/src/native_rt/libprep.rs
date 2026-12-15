@@ -106,7 +106,9 @@ fn library(bundles: &[::native::shaderlib::Bundle]) -> Vec<LibCs> {
             let start = o.program_offset().unwrap_or(0) as usize / 4;
             let Some(words) = p.code.get(start..).filter(|w| !w.is_empty()) else { continue };
             let item = LibCs { exe: b.origin == ::native::shaderlib::Origin::Executable, words: words.to_vec(), user_sgprs: o.user_sgprs(), local: o.threads(), rsrc2: o.rsrc2().unwrap_or(0), wave64: o.dispatch_modifier().unwrap_or(0) & (1 << 15) == 0 };
-            if seen.insert((::native::shaderlib::hash_words(words), item.user_sgprs, item.local, item.rsrc2, item.wave64)) {
+            // (The executable's apart from the library's: its programs' forms are its own,
+            // `Spec::dyn_sampled`, as play gives them by `shadow::exe_hashes`.)
+            if seen.insert((::native::shaderlib::hash_words(words), item.user_sgprs, item.local, item.rsrc2, item.wave64, item.exe)) {
                 progs.push(item);
             }
         }

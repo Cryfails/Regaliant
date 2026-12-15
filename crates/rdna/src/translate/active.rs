@@ -2,10 +2,11 @@
 //!
 //! Outside lockstep each invocation is a wave of one: EXEC holds its own
 //! bit in bit 0 (set at entry), lane masks from compares hold only that bit,
-//! and `s_cbranch_execz` is decided by the invocation's own EXEC. Where its
-//! EXEC bit is known set, [`super::T::active`] is the constant true: register
-//! writes need no select against the old value and no lane guard, stores no
-//! guard. The analysis follows EXEC, VCC and the SGPRs through the program
+//! and EXEC branches are decided by the invocation's own EXEC or by a
+//! subgroup vote. Where its EXEC bit is known set, [`super::T::active`] is
+//! constant true. Register writes need no select against the old value and
+//! neither they nor stores need a guard. The analysis follows EXEC, VCC and
+//! the SGPRs through the program
 //! as two three-valued parts per 32-bit register (its bit 0, its other 31
 //! bits): the title's EXEC saves and restores, the regions after a
 //! per-lane `s_cbranch_execz` and the all-lanes idiom (`s_orn2_saveexec`
@@ -291,25 +292,31 @@ fn step(st: &mut State, ins: &Inst, wide_waves: bool, sg: &Appends, mc: &crate::
     true
 }
 
-/// EXEC != 0 known (the not-taken edge of `s_cbranch_execz`): with its
-/// other bits known clear, this invocation's bit is set.
-fn exec_nonzero(st: &mut State, wide_waves: bool) {
-    let lo = st[OP_EXEC_LO as usize];
-    if lo.rest == Tri::Z && (!wide_waves || st[OP_EXEC_HI as usize] == ZERO) {
-        st[OP_EXEC_LO as usize].b0 = Tri::O;
+fn refine_exec_branch(st: &mut State, name: &str, taken: bool, wave64: bool, lane_votes: bool) {
+    let zero = match name {
+        "s_cbranch_execz" => taken,
+        "s_cbranch_execnz" => !taken,
+        _ => return,
+    };
+    if zero {
+        // All participating lanes tested zero. Wave32 votes only test EXEC_LO.
+        st[OP_EXEC_LO as usize] = ZERO;
+        if wave64 || !lane_votes {
+            st[OP_EXEC_HI as usize] = ZERO;
+        }
+    } else if !lane_votes {
+        // Only a local nonzero test can prove bit 0, when the other tested bits are clear.
+        let lo = st[OP_EXEC_LO as usize];
+        if lo.rest == Tri::Z && (!wave64 || st[OP_EXEC_HI as usize] == ZERO) {
+            st[OP_EXEC_LO as usize].b0 = Tri::O;
+        }
     }
 }
 
-fn exec_zero(st: &mut State) {
-    st[OP_EXEC_LO as usize] = ZERO;
-    st[OP_EXEC_HI as usize] = ZERO;
-}
-
 /// Pcs of the instructions at whose start this invocation's EXEC bit is
-/// known set (per-invocation translations only: not lockstep, not
-/// wave-mask mode, not lane votes). Empty where the program uses relative
-/// SGPR addressing or computed jumps.
-pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::HashSet<u32> {
+/// known set (per-invocation translations outside lockstep and wave-mask
+/// mode). Empty where the program uses relative SGPR addressing or computed jumps.
+pub(crate) fn known_active(code: &[Inst], wave64: bool, lane_votes: bool, sg: &Appends) -> crate::HashSet<u32> {
     let mut out = crate::HashSet::default();
     if code.is_empty() {
         return out;
@@ -353,18 +360,11 @@ pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::
             }
             if let Some(t) = ins.branch_target() {
                 let (mut taken, mut not) = (st, st);
-                match name {
-                    "s_branch" => falls = false,
-                    "s_cbranch_execz" => {
-                        exec_zero(&mut taken);
-                        exec_nonzero(&mut not, wave64);
-                    }
-                    "s_cbranch_execnz" => {
-                        exec_nonzero(&mut taken, wave64);
-                        exec_zero(&mut not);
-                    }
-                    _ => {}
+                if name == "s_branch" {
+                    falls = false;
                 }
+                refine_exec_branch(&mut taken, name, true, wave64, lane_votes);
+                refine_exec_branch(&mut not, name, false, wave64, lane_votes);
                 edges.push((t, taken));
                 st = not;
                 continue;
@@ -410,11 +410,7 @@ pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::
             }
             if ins.branch_target().is_some() || ins.is_endpgm() {
                 // (The not-taken edge's state continues in the block.)
-                if ins.name() == Some("s_cbranch_execz") {
-                    exec_nonzero(&mut st, wave64);
-                } else if ins.name() == Some("s_cbranch_execnz") {
-                    exec_zero(&mut st);
-                }
+                refine_exec_branch(&mut st, ins.name().unwrap_or(""), false, wave64, lane_votes);
                 continue;
             }
             if !step(&mut st, ins, wave64, sg, &mc) {
@@ -429,9 +425,9 @@ pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::
 mod tests {
     use super::*;
 
-    fn known(words: &[u32]) -> Vec<u32> {
+    fn known(words: &[u32], wave64: bool, lane_votes: bool) -> Vec<u32> {
         let code = crate::decode_program(words).unwrap();
-        let mut v: Vec<u32> = known_active(&code, true, &Appends::default()).into_iter().collect();
+        let mut v: Vec<u32> = known_active(&code, wave64, lane_votes, &Appends::default()).into_iter().collect();
         v.sort();
         v
     }
@@ -449,7 +445,37 @@ mod tests {
             0x7E060280, // 0x14 v_mov_b32 v3, 0        (known: restored)
             0xBF810000, // 0x18 s_endpgm
         ];
-        assert_eq!(known(&words), vec![0x00, 0x04, 0x0c, 0x14, 0x18]);
+        assert_eq!(known(&words, true, false), vec![0x00, 0x04, 0x0c, 0x14, 0x18]);
+        assert_eq!(known(&words, true, true), vec![0x00, 0x04, 0x14, 0x18]);
+    }
+
+    #[test]
+    fn execnz_zero_fallthrough() {
+        let words = [
+            0x7C020280, // 0x00 v_cmp_lt_f32 vcc, 0, v1
+            0xBE88246A, // 0x04 s_and_saveexec_b64 s[8:9], vcc
+            0xBF890002, // 0x08 s_cbranch_execnz 0x14
+            0xBEFE077E, // 0x0c s_not_b32 exec_lo, exec_lo (fallthrough proved zero)
+            0xBF820001, // 0x10 s_branch 0x18 (known active after NOT)
+            0x7E0402F2, // 0x14 v_mov_b32 v2, 1.0 (unknown after a voted nonzero)
+            0xBF810000, // 0x18 s_endpgm
+        ];
+        assert_eq!(known(&words, true, false), vec![0x00, 0x04, 0x10, 0x14, 0x18]);
+        assert_eq!(known(&words, true, true), vec![0x00, 0x04, 0x10]);
+    }
+
+    #[test]
+    fn voted_wave32_zero_edge_preserves_exec_hi() {
+        let words = [
+            0xBEFF03C1, // 0x00 s_mov_b32 exec_hi, -1
+            0xBEFE0380, // 0x04 s_mov_b32 exec_lo, 0
+            0xBF880001, // 0x08 s_cbranch_execz 0x10
+            0xBF810000, // 0x0c s_endpgm
+            0xBEFE037F, // 0x10 s_mov_b32 exec_lo, exec_hi
+            0x7E0402F2, // 0x14 v_mov_b32 v2, 1.0 (known: restored from EXEC_HI)
+            0xBF810000, // 0x18 s_endpgm
+        ];
+        assert_eq!(known(&words, false, true), vec![0x00, 0x04, 0x14, 0x18]);
     }
 
     /// EXEC from a lane read is not known, nor after an execz past it; the
@@ -465,7 +491,8 @@ mod tests {
             0x7E060280, // 0x14 v_mov_b32 v3, 0        (known: every lane)
             0xBF810000, // 0x18 s_endpgm
         ];
-        assert_eq!(known(&words), vec![0x00, 0x04, 0x14, 0x18]);
+        assert_eq!(known(&words, true, false), vec![0x00, 0x04, 0x14, 0x18]);
+        assert_eq!(known(&words, true, true), vec![0x00, 0x04, 0x14, 0x18]);
     }
 
     /// A loop whose body narrows EXEC: the header's state is the join of
@@ -480,6 +507,7 @@ mod tests {
             0xBF82FFFC, // 0x10 s_branch 0x04          (known: past execz)
             0xBF810000, // 0x14 s_endpgm               (EXEC zero: not known)
         ];
-        assert_eq!(known(&words), vec![0x00, 0x04, 0x08, 0x10]);
+        assert_eq!(known(&words, true, false), vec![0x00, 0x04, 0x08, 0x10]);
+        assert_eq!(known(&words, true, true), vec![0x00]);
     }
 }

@@ -544,6 +544,8 @@ pub(super) struct Prog {
     pub(super) insts: Vec<rdna::Inst>,
     pub(super) plan: rdna::analysis::Plan,
     pub(super) spec: rdna::translate::Spec,
+    /// A voted compute program whose divergent lane operations can use whole-wave lockstep.
+    pub(super) voted_wave_candidate: bool,
     pub(super) layout: rdna::translate::native::Layout,
     /// The colour targets its exports name (`draws::mrt_mask`) and whether it writes buffers or
     /// storage images, found once: every draw asked them of its stages, a scan of the pixel
@@ -1729,6 +1731,53 @@ pub(super) fn exe_hashes() -> &'static std::collections::HashSet<u64> {
     })
 }
 
+fn voted_wave_candidate(spec: &rdna::translate::Spec, insts: &[rdna::Inst], lockstep_enabled: bool) -> bool {
+    spec.stage == rdna::translate::Stage::Compute
+        && spec.per_lane
+        && spec.lane_votes
+        && lockstep_enabled
+        && !spec.lockstep_off
+        && spec.code_base == 0
+        && !insts.iter().any(|i| i.enc == rdna::Enc::Ds || i.base_name() == Some("s_barrier"))
+        && !rdna::translate::divergent_lane_ops(insts).is_empty()
+}
+
+#[cfg(test)]
+mod voted_wave_tests {
+    use super::voted_wave_candidate;
+    use rdna::translate::Stage;
+
+    #[test]
+    fn voted_wave_requires_divergent_lane_reads_without_workgroup_memory() {
+        let mut spec = ::native::compile::native_spec_plain(Stage::Compute);
+        spec.per_lane = true;
+        spec.lane_votes = true;
+        let divergent = [
+            0x7c02_0280, // v_cmp_lt_f32 vcc, 0, v1
+            0xbe8c_246a, // s_and_saveexec_b64 s[12:13], vcc
+            0xbf88_0001, // s_cbranch_execz over the lane read
+            0x7e10_0500, // v_readfirstlane_b32 s8, v0
+        ];
+        let end = 0xbf81_0000;
+        let decode = |tail: &[u32]| {
+            let words = [divergent.as_slice(), tail, &[end]].concat();
+            rdna::decode_program(&words).unwrap()
+        };
+        let code = decode(&[]);
+        assert!(voted_wave_candidate(&spec, &code, true));
+        assert!(!voted_wave_candidate(&spec, &code, false));
+        assert!(!voted_wave_candidate(&spec, &decode(&[0xbf8a_0000]), true)); // s_barrier
+        assert!(!voted_wave_candidate(&spec, &decode(&[0xd8d8_0000, 0]), true)); // ds_read_b32
+        let uniform = rdna::decode_program(&[divergent[3], end]).unwrap();
+        assert!(!voted_wave_candidate(&spec, &uniform, true));
+        spec.lockstep_off = true;
+        assert!(!voted_wave_candidate(&spec, &code, true));
+        spec.lockstep_off = false;
+        spec.lane_votes = false;
+        assert!(!voted_wave_candidate(&spec, &code, true));
+    }
+}
+
 /// `exe`: the executable's own program (Some where the caller knows, the preparation by its
 /// bundle; None: `exe_hashes`): its dynamic form types its sampled images by their views too
 /// (`Spec::dyn_sampled`).
@@ -1801,12 +1850,15 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32], exe: Option<bo
     let id = prog_id(hash, kind, user_sgprs);
     let fmt_rt = spec.resources.iter().take(64).enumerate().fold(0u64, |m, (i, r)| if matches!(r, rdna::translate::ResSpec::Buffer { format, .. } if *format == rdna::translate::FORMAT_RT) { m | 1 << i } else { m });
     let dyn_images = rdna::translate::native::dynamic_images(&insts, &plan, &layout, exe);
+    static LOCKSTEP: OnceLock<bool> = OnceLock::new();
+    let lockstep_enabled = *LOCKSTEP.get_or_init(|| std::env::var("DS_LOCKSTEP").as_deref() != Ok("0"));
+    let voted_wave_candidate = voted_wave_candidate(&spec, &insts, lockstep_enabled);
     for (i, v) in [1, (t1 - t0).as_nanos() as u64, (t2 - t1).as_nanos() as u64, t2.elapsed().as_nanos() as u64, (insts.capacity() * std::mem::size_of::<rdna::Inst>()) as u64, 4 * words.len() as u64, plan_bytes(&plan)].into_iter().enumerate() {
         MAKE_STATS[i].fetch_add(v, Relaxed);
     }
     let params = insts.iter().filter(|i| i.enc == rdna::Enc::Exp && (32..64).contains(&i.exp_target())).fold(0u32, |m, i| m | 1 << (i.exp_target() - 32));
     let cmp_images = cmp_images_of(&insts, &plan);
-    Ok((Prog { hash, id, insts, plan, spec, layout, mrt, writes, fmt_rt, dyn_images, params, cmp_images }, end))
+    Ok((Prog { hash, id, insts, plan, spec, voted_wave_candidate, layout, mrt, writes, fmt_rt, dyn_images, params, cmp_images }, end))
 }
 
 /// `DS_NATIVE_GPU_CHAINS=<hash>+<hash>` or `all` (core system 3's batches, NATIVE-DESIGN.md 10
@@ -4073,7 +4125,7 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                                 // so the next one shows whether the base was never set (the offset
                                 // alone) or the packet's address word lost its high half: W7's
                                 // 0x817b000 and 0x4008ecff20 beside the guest's 0x10xxxxxxxx.)
-                                if super::exec::guest_value(addr, false).is_none() {
+                                if !crate::gpu::cp::guest_readable(addr, 4) {
                                     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                                     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
                                         crate::warn!("native shadow: queue {queue:#x}'s indirect dispatch reads its arguments at {addr:#x}, outside guest memory: the queue's SET_BASE bases {:x?}, its packet (op {:#x}, compute {}) words {:x?}", ds.bases, p.op, p.compute, p.payload);

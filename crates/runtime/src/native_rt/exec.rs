@@ -3257,6 +3257,20 @@ fn wave_sg_max() -> usize {
     *N.get_or_init(|| std::env::var("DS_NATIVE_WAVESG_MAX_INSTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3000))
 }
 
+fn voted_wave_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_VOTED_WAVE").as_deref() != Ok("0"))
+}
+
+fn prefer_whole_wave(spec: &mut rdna::translate::Spec, enabled: bool) {
+    if enabled && spec.wave_sg && spec.wave64
+        && spec.cs_local_size.into_iter().try_fold(1u32, u32::checked_mul) == Some(64)
+    {
+        spec.per_lane = false;
+        spec.lane_votes = false;
+    }
+}
+
 fn live_compute_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, classes: &[(usize, rdna::translate::NumClass)], batched: bool, part: bool) -> rdna::translate::Spec {
     let mut spec = cs_spec(prog, wave64, local, rsrc2, classes, batched, part);
     if let Some((h, pc, reg)) = probe_spec() {
@@ -3279,6 +3293,10 @@ pub(super) fn cs_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, cl
     // subgroup of the device is 32 wide, `gpu::WAVE_SG`, NATIVE-DESIGN.md 10; up to
     // `wave_sg_max` instructions long.)
     spec.wave_sg = ::native::gpu::WAVE_SG.load(Ordering::Relaxed) && prog.insts.len() <= wave_sg_max();
+    // Let the translator choose whole-wave lockstep for these single-wave programs.
+    if prog.voted_wave_candidate {
+        prefer_whole_wave(&mut spec, voted_wave_on());
+    }
     // (The lean loads, `Spec::lean_loads`: the scalar loads of the programs run as one subgroup
     // or per lane read whole, on by default since 2026-12-08; `DS_NATIVE_LEAN_LOADS=0` the
     // earlier form, for A/Bs.)
@@ -9337,7 +9355,7 @@ fn wait_matches(
         || guest().is_some_and(ok)
 }
 
-pub(super) fn guest_value(a: u64, wide: bool) -> Option<u64> {
+fn guest_value(a: u64, wide: bool) -> Option<u64> {
     if !readable(a, if wide { 8 } else { 4 }) {
         return None;
     }
@@ -14269,7 +14287,7 @@ impl Front {
                 // writes can meet it. Its packet's words named, so the next one shows whether the
                 // title gave that address or the walk read the packet wrong: the RTX 5080's crash
                 // of 2026-12-14 began at a wait on 0x2c0ddb78, its other labels at 0x10xxxxxxxx.)
-                if guest_value(addr, false).is_none() {
+                if !readable(addr, 4) {
                     static N: AtomicU64 = AtomicU64::new(0);
                     if N.fetch_add(1, Ordering::Relaxed) < 16 {
                         crate::warn!("native exec: queue {:#x}'s wait at walk flip {} polls {addr:#x}, outside guest memory: its packet's words {:x?}", self.queue, self.flips, (0..7).map(|k| w(k)).collect::<Vec<_>>());
@@ -15491,17 +15509,6 @@ fn no_pipe_known(prog: u64) -> bool {
 }
 
 /// The executor thread's state.
-/// A label's event (`Run::label_hist`): `w` a CP write of `queue` run by the executor, `g` the
-/// value guest memory held at a sync where it differed from the executor's.
-#[derive(Clone, Copy)]
-struct LabelEv {
-    kind: u8,
-    queue: u32,
-    value: u32,
-    flip: u64,
-    us: u64,
-}
-
 struct Run {
     /// Alone mode: each queue's submissions run to their end (`alone_wait_writes`).
     alone_ends: HashMap<u32, u64>,
@@ -15641,10 +15648,6 @@ struct Run {
     /// Taking a submission registers producers. Ordered CP writes publish
     /// values and delivery marks. A check refreshes values and clears freshness.
     labels: labels::Directory,
-    /// Dword addresses: their last events (`LabelEv`), so a wait that stays unmet names how its
-    /// label came to hold what it holds (`hold_why`; 2026-12-14: the RTX 5080's and run -152247's
-    /// waits passed by the last resort could not be told apart without it).
-    label_hist: HashMap<u64, VecDeque<LabelEv>>,
     /// With the submit timeline on: each label dword's last CP write run here, its queue and when
     /// (the timeline's waits name what they passed on).
     label_by: HashMap<u64, (u32, Instant)>,
@@ -16524,19 +16527,6 @@ impl Run {
     /// writes queued and not yet run (their queue, the ops before them there, what that queue
     /// waits on first), the queues that wrote it so far, the time since the last submission came
     /// in, the marks given and those the guest thread has passed, the ops queued.
-    /// Keeps a label's event (`label_hist`): its last 6, over at most 262,144 labels (then all
-    /// dropped and kept again from there: labels move with the title's rings).
-    fn note_label(history: &mut HashMap<u64, VecDeque<LabelEv>>, addr: u64, e: LabelEv) {
-        if history.len() >= 1 << 18 && !history.contains_key(&addr) {
-            history.clear();
-        }
-        let h = history.entry(addr).or_default();
-        if h.len() == 6 {
-            h.pop_front();
-        }
-        h.push_back(e);
-    }
-
     fn hold_why(&self, addr: u64) -> String {
         let mut parts: Vec<String> = Vec::new();
         if let Some(set) = self.pending_writes.get(&addr) {
@@ -16552,7 +16542,7 @@ impl Run {
         }
         let writers = self.labels.wait(addr, false).writers().map_or_else(|| "none".to_string(), |v| format!("{v:x?}"));
         let now = crate::gpu::hitch::now_us();
-        let hist = self.label_hist.get(&addr).map_or_else(
+        let hist = self.labels.history(addr).map_or_else(
             || "none kept".to_string(),
             |h| {
                 h.iter()
@@ -20395,8 +20385,12 @@ impl Run {
                     }
                 }
                 let flip = self.flips;
-                self.labels.write(addr, &data, alone().then_some(m), |a, v| {
-                    Self::note_label(&mut self.label_hist, a, LabelEv { kind: b'w', queue: q, value: v, flip, us: crate::gpu::hitch::now_us() });
+                let stamp = labels::WriteStamp {
+                    queue: q,
+                    flip,
+                    us: if data.is_empty() { 0 } else { crate::gpu::hitch::now_us() },
+                };
+                self.labels.write(addr, &data, alone().then_some(m), stamp, |a, v| {
                     if wb_turn_on() && super::shadow::reset_seen(a) {
                         flag_write_note(a, flip, q, v, m);
                     }
@@ -22301,8 +22295,8 @@ impl Run {
         };
         let img_ms = ti.elapsed().as_secs_f64() * 1e3;
         let flip = self.flips;
-        let labels = self.labels.refresh(|a| guest_value(a, false), |a, value| {
-            Self::note_label(&mut self.label_hist, a, LabelEv { kind: b'g', queue: 0, value, flip, us: crate::gpu::hitch::now_us() });
+        let labels = self.labels.refresh(|a| guest_value(a, false), |_, value| {
+            labels::LabelEv { kind: b'g', queue: 0, value, flip, us: crate::gpu::hitch::now_us() }
         });
         self.guest_too.clear();
         let s = &self.stats;
@@ -27315,7 +27309,7 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: AheadFilter::default(), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, last_req: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), label_hist: HashMap::new(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, last_wait: HashMap::new(), pending_writes: Default::default(), pending_fx: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), variant_failed: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
+    let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: AheadFilter::default(), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, last_req: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, last_wait: HashMap::new(), pending_writes: Default::default(), pending_fx: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), variant_failed: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {
@@ -27733,6 +27727,40 @@ mod tests {
         Variant, busy_pages, labels, mirror_schedule, pipeline_key, saved_gpu_ms, wait_matches};
 
     #[test]
+    fn voted_wave_switch_only_changes_a_full_wave64_on_a_supported_device() {
+        use rdna::translate::Stage;
+
+        let mut spec = ::native::compile::native_spec_plain(Stage::Compute);
+        spec.per_lane = true;
+        spec.lane_votes = true;
+        spec.wave_sg = true;
+        spec.cs_local_size = [8, 4, 2];
+        let mut expected = spec.clone();
+        expected.per_lane = false;
+        expected.lane_votes = false;
+        let mut selected = spec.clone();
+        super::prefer_whole_wave(&mut selected, true);
+        assert_eq!(selected, expected);
+
+        for (enabled, wave_sg, wave64, local) in [
+            (false, true, true, [64, 1, 1]),
+            (true, false, true, [64, 1, 1]),
+            (true, true, false, [64, 1, 1]),
+            (true, true, true, [32, 1, 1]),
+            (true, true, true, [128, 1, 1]),
+            (true, true, true, [64, 0, 1]),
+            (true, true, true, [u32::MAX, u32::MAX, 64]),
+        ] {
+            spec.wave_sg = wave_sg;
+            spec.wave64 = wave64;
+            spec.cs_local_size = local;
+            let mut unchanged = spec.clone();
+            super::prefer_whole_wave(&mut unchanged, enabled);
+            assert_eq!(unchanged, spec);
+        }
+    }
+
+    #[test]
     fn walk_stream_joined_draws_and_exact_tail() {
         let mut s = super::WalkStream { limit: 384, count_draws: true, ..Default::default() };
         for _ in 0..2 {
@@ -27855,17 +27883,18 @@ mod tests {
         let ok = |v| v == signal;
         dir.take(a, 1, 0);
         dir.take(a + 4, 1, 1);
-        dir.write(a, &[1], Some(7), |_, _| {});
+        let stamp = labels::WriteStamp { queue: 0, flip: 0, us: 0 };
+        dir.write(a, &[1], Some(7), stamp, |_, _| {});
         let w = dir.wait(a, true);
         assert!(!wait_matches(&w, w.delivered(6), false, None, ok, || None));
-        dir.write(a + 4, &[2], Some(9), |_, _| {});
+        dir.write(a + 4, &[2], Some(9), stamp, |_, _| {});
         let w = dir.wait(a, true);
         assert!(dir.wait(a, false).delivered(7));
         assert!(wait_matches(&w, w.delivered(7), false, None, ok, || panic!()));
         assert!(!wait_matches(&w, w.delivered(9), false, None, ok, || Some(0)));
         assert!(wait_matches(&w, w.delivered(9), true, None, ok, || panic!()));
         assert!(wait_matches(&w, w.delivered(9), false, Some(signal), ok, || panic!()));
-        dir.refresh(|_| None, |_, _| {});
+        dir.refresh(|_| None, |_, _| unreachable!());
         let w = dir.wait(a, true);
         assert!(!wait_matches(&w, w.delivered(9), true, None, ok, || Some(0)));
         assert!(wait_matches(&w, w.delivered(9), false, None, ok, || Some(signal)));

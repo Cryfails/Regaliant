@@ -522,19 +522,33 @@ pub const WB_LANDED_N: u32 = 1 << 21;
 /// `WB_LANDED_N`, output dword 7 the list's head).
 /// Push constants `{mask, mirror (low, high), unused}`.
 pub fn native_wb_gather() -> Vec<u32> {
-    build_wb_gather(false).expect("native write-back gather kernel")
+    build_wb_gather(false, false).expect("native write-back gather kernel")
 }
 
 /// Keep the original module on devices without a compute subgroup covering a whole page.
 pub fn native_wb_gather_for(subgroup_size: u32, compute_vote_ballot: bool) -> Vec<u32> {
     if compute_vote_ballot && subgroup_size >= GATHER_LOCAL_SIZE {
-        build_wb_gather(true).expect("dense native write-back gather kernel")
+        build_wb_gather(true, false).expect("dense native write-back gather kernel")
     } else {
         native_wb_gather()
     }
 }
 
-fn build_wb_gather(dense: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
+/// WB_VEC4 indexes the 32 page masks by subgroup lane, so only select it
+/// for a workgroup consisting of exactly one full compute subgroup.
+pub fn wb_vec4_for(subgroup_size: u32, compute_vote_ballot: bool) -> Option<Vec<u32>> {
+    if subgroup_size != GATHER_LOCAL_SIZE || !compute_vote_ballot {
+        return None;
+    }
+    build_wb_gather(true, true).ok()
+}
+
+// First line and required ballot bits for each 512-byte region.
+fn wb_vec4_regions() -> impl Iterator<Item = (u32, u32)> {
+    (0..32u32).step_by(4).map(|first| (first, 15u32 << first))
+}
+
+fn build_wb_gather(dense: bool, wide: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
     let lit = Operand::LiteralBit32;
     let mut b = Builder::new();
     b.set_version(1, 3);
@@ -568,8 +582,13 @@ fn build_wb_gather(dense: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
     let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
     let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
     let p_in = b.type_pointer(None, StorageClass::Input, v3);
-    let lid_v = global(&mut b, p_in, StorageClass::Input);
-    b.decorate(lid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::LocalInvocationId)]);
+    let (lane_ty, lane_builtin) = if wide {
+        (b.type_pointer(None, StorageClass::Input, u32t), BuiltIn::SubgroupLocalInvocationId)
+    } else {
+        (p_in, BuiltIn::LocalInvocationId)
+    };
+    let lid_v = global(&mut b, lane_ty, StorageClass::Input);
+    b.decorate(lid_v, Decoration::BuiltIn, [Operand::BuiltIn(lane_builtin)]);
     let wid_v = global(&mut b, p_in, StorageClass::Input);
     b.decorate(wid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::WorkgroupId)]);
     let mut bufs = [0; 4];
@@ -597,8 +616,12 @@ fn build_wb_gather(dense: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
     let fty = b.type_function(void, []);
     let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
     b.begin_block(None)?;
-    let l = b.load(v3, None, lid_v, None, [])?;
-    let lid = b.composite_extract(u32t, None, l, [0])?;
+    let lid = if wide {
+        b.load(u32t, None, lid_v, None, [])?
+    } else {
+        let l = b.load(v3, None, lid_v, None, [])?;
+        b.composite_extract(u32t, None, l, [0])?
+    };
     let w = b.load(v3, None, wid_v, None, [])?;
     let g = b.composite_extract(u32t, None, w, [0])?;
     let pc_at = |b: &mut Builder, k: Word| -> Result<Word, rspirv::dr::Error> {
@@ -690,14 +713,14 @@ fn build_wb_gather(dense: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
         let c4_64 = b.constant_bit64(u64t, 4);
         let lofs = b.i_mul(u64t, None, lid64, c4_64)?;
         let _ = c128_64;
-        let sbase = b.i_add(u64t, None, mirror, pofs)?;
-        let sbase = b.i_add(u64t, None, sbase, lofs)?;
+        let src_page = b.i_add(u64t, None, mirror, pofs)?;
+        let sbase = b.i_add(u64t, None, src_page, lofs)?;
         let c3_32 = c(&mut b, 3);
         let pin = b.bitwise_and(u32t, None, page, c3_32)?;
         let pin64 = b.u_convert(u64t, None, pin)?;
         let dofs = b.i_mul(u64t, None, pin64, c4096_64)?;
-        let dbase = b.i_add(u64t, None, ent, dofs)?;
-        let dbase = b.i_add(u64t, None, dbase, lofs)?;
+        let dst_page = b.i_add(u64t, None, ent, dofs)?;
+        let dbase = b.i_add(u64t, None, dst_page, lofs)?;
         let copy_line = |b: &mut Builder, j: u32| -> Result<(), rspirv::dr::Error> {
             let off = b.constant_bit64(u64t, 128 * j as u64);
             let sa = b.i_add(u64t, None, sbase, off)?;
@@ -707,7 +730,22 @@ fn build_wb_gather(dense: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
             let dp = b.convert_u_to_ptr(p_dev, None, da)?;
             b.store(dp, v, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])
         };
-        let join = if dense {
+        let masked_line = |b: &mut Builder, j: u32| -> Result<(), rspirv::dr::Error> {
+            let kj = c(b, j);
+            let wj = b.group_non_uniform_broadcast(u32t, None, scope_sg, mw, kj)?;
+            let sh = b.shift_right_logical(u32t, None, wj, lid)?;
+            let bit = b.bitwise_and(u32t, None, sh, c1)?;
+            let set = b.i_not_equal(bool_, None, bit, c0)?;
+            let (l_s, l_sd) = (b.id(), b.id());
+            b.selection_merge(l_sd, SelectionControl::NONE)?;
+            b.branch_conditional(set, l_s, l_sd, [])?;
+            b.begin_block(Some(l_s))?;
+            copy_line(b, j)?;
+            b.branch(l_sd)?;
+            b.begin_block(Some(l_sd))?;
+            Ok(())
+        };
+        if dense {
             // All 32 votes must be present AND true. An all-active vote alone could
             // succeed for a partial subgroup. No second read of the marks.
             let ones = c(&mut b, u32::MAX);
@@ -715,13 +753,46 @@ fn build_wb_gather(dense: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
             let v4 = b.type_vector(u32t, 4);
             let ballot = b.group_non_uniform_ballot(v4, None, scope_sg, full)?;
             let low = b.composite_extract(u32t, None, ballot, [0])?;
-            let whole = b.i_equal(bool_, None, low, ones)?;
+            // Four adjacent full lines are 32 non-overlapping 16-byte
+            // transfers. Page offsets are multiples of 4096, so only the
+            // low bits of the mirror and imported block bases matter.
+            let vectors = if wide {
+                let p_vec = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, v4);
+                let c16 = b.constant_bit64(u64t, 16);
+                let offset = b.i_mul(u64t, None, lid64, c16)?;
+                let src = b.i_add(u64t, None, src_page, offset)?;
+                let dst = b.i_add(u64t, None, dst_page, offset)?;
+                let bases = b.bitwise_or(u32t, None, mlo, tlo)?;
+                let c15 = c(&mut b, 15);
+                let rem = b.bitwise_and(u32t, None, bases, c15)?;
+                let aligned = b.i_equal(bool_, None, rem, c0)?;
+                let usable = b.select(u32t, None, aligned, low, c0)?;
+                Some((p_vec, src, dst, usable))
+            } else {
+                None
+            };
+            let copy_four = |b: &mut Builder, first: u32, ptr: Word, src: Word, dst: Word| -> Result<(), rspirv::dr::Error> {
+                let off = b.constant_bit64(u64t, 128 * u64::from(first));
+                let sa = b.i_add(u64t, None, src, off)?;
+                let sp = b.convert_u_to_ptr(ptr, None, sa)?;
+                let v = b.load(v4, None, sp, Some(spirv::MemoryAccess::ALIGNED), [lit(16)])?;
+                let da = b.i_add(u64t, None, dst, off)?;
+                let dp = b.convert_u_to_ptr(ptr, None, da)?;
+                b.store(dp, v, Some(spirv::MemoryAccess::ALIGNED), [lit(16)])
+            };
+            let whole = b.i_equal(bool_, None, vectors.map_or(low, |v| v.3), ones)?;
             let (fast, masked, join) = (b.id(), b.id(), b.id());
             b.selection_merge(join, SelectionControl::NONE)?;
             b.branch_conditional(whole, fast, masked, [])?;
             b.begin_block(Some(fast))?;
-            for j in 0..32 {
-                copy_line(&mut b, j)?;
+            if let Some((ptr, src, dst, _)) = vectors {
+                for (first, _) in wb_vec4_regions() {
+                    copy_four(&mut b, first, ptr, src, dst)?;
+                }
+            } else {
+                for j in 0..32 {
+                    copy_line(&mut b, j)?;
+                }
             }
             let (count, done) = (b.id(), b.id());
             b.selection_merge(done, SelectionControl::NONE)?;
@@ -734,27 +805,37 @@ fn build_wb_gather(dense: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
             b.begin_block(Some(done))?;
             b.branch(join)?;
             b.begin_block(Some(masked))?;
-            Some(join)
-        } else {
-            None
-        };
-        for j in 0..32u32 {
-            let kj = c(&mut b, j);
-            let wj = b.group_non_uniform_broadcast(u32t, None, scope_sg, mw, kj)?;
-            let sh = b.shift_right_logical(u32t, None, wj, lid)?;
-            let bit = b.bitwise_and(u32t, None, sh, c1)?;
-            let set = b.i_not_equal(bool_, None, bit, c0)?;
-            let (l_s, l_sd) = (b.id(), b.id());
-            b.selection_merge(l_sd, SelectionControl::NONE)?;
-            b.branch_conditional(set, l_s, l_sd, [])?;
-            b.begin_block(Some(l_s))?;
-            copy_line(&mut b, j)?;
-            b.branch(l_sd)?;
-            b.begin_block(Some(l_sd))?;
-        }
-        if let Some(join) = join {
+            if let Some((ptr, src, dst, usable)) = vectors {
+                // A hole only forces the original scalar checks for its
+                // four lines. Never read or overwrite an unmarked word.
+                for (first, required) in wb_vec4_regions() {
+                    let bits = c(&mut b, required);
+                    let votes = b.bitwise_and(u32t, None, usable, bits)?;
+                    let complete = b.i_equal(bool_, None, votes, bits)?;
+                    let (vec, scalar, next) = (b.id(), b.id(), b.id());
+                    b.selection_merge(next, SelectionControl::NONE)?;
+                    b.branch_conditional(complete, vec, scalar, [])?;
+                    b.begin_block(Some(vec))?;
+                    copy_four(&mut b, first, ptr, src, dst)?;
+                    b.branch(next)?;
+                    b.begin_block(Some(scalar))?;
+                    for j in first..first + 4 {
+                        masked_line(&mut b, j)?;
+                    }
+                    b.branch(next)?;
+                    b.begin_block(Some(next))?;
+                }
+            } else {
+                for j in 0..32 {
+                    masked_line(&mut b, j)?;
+                }
+            }
             b.branch(join)?;
             b.begin_block(Some(join))?;
+        } else {
+            for j in 0..32 {
+                masked_line(&mut b, j)?;
+            }
         }
         let (l_dc, l_dcd) = (b.id(), b.id());
         b.selection_merge(l_dcd, SelectionControl::NONE)?;
@@ -2218,6 +2299,64 @@ mod tests {
         assert_eq!(fast.len(), 1);
         assert_eq!(fast[0].instructions.iter().filter(|i| i.class.opcode == Op::Load).count(), 32);
         assert!(!fast[0].instructions.iter().any(|i| i.class.opcode == Op::GroupNonUniformBroadcast));
+    }
+
+    #[test]
+    fn wb_vec4_cpu_device_and_emitted_transfers() {
+        use rspirv::dr::Operand;
+        use rspirv::spirv::Op;
+        for (width, ops) in [(8, true), (16, true), (32, false), (64, true), (128, true)] {
+            assert!(super::wb_vec4_for(width, ops).is_none());
+        }
+        let words = super::wb_vec4_for(32, true).unwrap();
+        let module = rspirv::dr::load_words(&words).unwrap();
+        let blocks = &module.functions[0].blocks;
+        // Eight consecutive pairs for a full page, eight individually
+        // guarded pairs for mixed pages. Both scalar fallbacks remain.
+        let wide = |op| {
+            blocks.iter().map(|block| block.instructions.iter().filter(|i| {
+                i.class.opcode == op && matches!(i.operands.last(), Some(Operand::LiteralBit32(16)))
+            }).count()).filter(|&n| n != 0).collect::<Vec<_>>()
+        };
+        for op in [Op::Load, Op::Store] {
+            assert_eq!(wide(op), [8, 1, 1, 1, 1, 1, 1, 1, 1]);
+        }
+        assert_eq!(blocks.iter().flat_map(|b| &b.instructions)
+            .filter(|i| i.class.opcode == Op::GroupNonUniformBroadcast).count(), 64);
+    }
+
+    #[test]
+    fn wb_vec4_cpu_every_hole_and_single_word() {
+        let check = |mask: [u32; 32]| {
+            let mut ballot = 0u32;
+            for (i, &word) in mask.iter().enumerate() {
+                ballot |= u32::from(word == u32::MAX) << i;
+            }
+            let mut hits = [0u8; 1024];
+            for (first, required) in super::wb_vec4_regions() {
+                let base = first as usize * 32;
+                for lane in 0..32 {
+                    for j in 0..4 {
+                        if ballot & required == required {
+                            hits[base + 4 * lane + j] += 1;
+                        } else if mask[first as usize + j] & (1 << lane) != 0 {
+                            hits[base + 32 * j + lane] += 1;
+                        }
+                    }
+                }
+            }
+            for (i, hits) in hits.into_iter().enumerate() {
+                assert_eq!(hits, ((mask[i / 32] >> (i % 32)) & 1) as u8);
+            }
+        };
+        for fill in [0, u32::MAX] {
+            check([fill; 32]);
+            for i in 0..1024 {
+                let mut mask = [fill; 32];
+                mask[i / 32] ^= 1 << (i % 32);
+                check(mask);
+            }
+        }
     }
 
     #[test]

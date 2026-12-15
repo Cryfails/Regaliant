@@ -293,6 +293,7 @@ pub fn take_gpu_spans() -> Vec<(u64, u64, u64, u64)> {
 /// consumed, dropped and list count, then the records).
 pub struct WbGather {
     pipeline: vk::Pipeline,
+    vec4_pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
     set: vk::DescriptorSet,
@@ -1595,6 +1596,36 @@ struct WbCensus {
 fn ring_copy_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_RING_COPY").ok().as_deref() != Some("0"))
+}
+
+static WB_VEC4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn init_wb_vec4() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        WB_VEC4.store(std::env::var("DS_NATIVE_WB_VEC4").as_deref() == Ok("1"), std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// Select the gather pipeline at recording time. Both use identical bindings and state.
+pub fn set_wb_vec4(on: bool) {
+    init_wb_vec4();
+    WB_VEC4.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn wb_vec4_enabled() -> bool {
+    init_wb_vec4();
+    WB_VEC4.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[test]
+fn wb_vec4_cpu_switch_survives_setup() {
+    let initial = wb_vec4_enabled();
+    set_wb_vec4(!initial);
+    init_wb_vec4();
+    assert_eq!(wb_vec4_enabled(), !initial);
+    set_wb_vec4(initial);
+    assert_eq!(wb_vec4_enabled(), initial);
 }
 
 static RECCOPY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4493,6 +4524,7 @@ impl Exec {
     /// unbound pages as zeros (`Gpu::marks_map`: its words bound beside the mirror's pages, ~1/32
     /// of them, and its 7 MiB tail), else dense (~1 GiB of video memory).
     pub fn enable_marks(&mut self, records: u32, window: u64) -> Result<(), String> {
+        init_wb_vec4();
         let records = records.max(1024).next_power_of_two();
         WB_RING_N.store(records, std::sync::atomic::Ordering::Relaxed);
         if self.wmarks.is_some() {
@@ -4557,8 +4589,17 @@ impl Exec {
         };
         let heads = self.gpu.buffer(WB_HEADS * 12, true)?;
         unsafe { std::ptr::write_bytes(heads.ptr, 0, (WB_HEADS * 12) as usize) };
+        // Prepare both before recording. A switch never creates a pipeline or
+        // changes the lifetime of one already referenced by a command buffer.
+        let vec4_pipeline = rdna::kernels::wb_vec4_for(sg.subgroup_size, supported)
+            .and_then(|code| self.gpu.compute_pipeline(&code, layout).ok())
+            .map(|(p, _)| p)
+            .unwrap_or_else(|| {
+                eprintln!("native exec: WB_VEC4 unavailable, using original gather (subgroup {}, compute vote/ballot {supported})", sg.subgroup_size);
+                pipeline
+            });
         self.wmarks = Some(b);
-        self.wbg = Some(WbGather { pipeline, layout, set_layout: set_layout_kept, set, ring, wanted, heads, n: 0, table });
+        self.wbg = Some(WbGather { pipeline, vec4_pipeline, layout, set_layout: set_layout_kept, set, ring, wanted, heads, n: 0, table });
         Ok(())
     }
 
@@ -4568,10 +4609,10 @@ impl Exec {
     /// table shared with lane 0's (the same buffers, never freed twice: the executor frees
     /// neither).
     fn make_lane_marks(&mut self) -> Result<(Buffer, WbGather), String> {
-        let (pipeline, layout, set_layout, wanted, table) = {
+        let (pipeline, vec4_pipeline, layout, set_layout, wanted, table) = {
             let g = self.wbg.as_ref().ok_or("no gather")?;
             let cp = |b: &Buffer| Buffer { buffer: b.buffer, memory: b.memory, address: b.address, size: b.size, ptr: b.ptr };
-            (g.pipeline, g.layout, g.set_layout, cp(&g.wanted), cp(&g.table))
+            (g.pipeline, g.vec4_pipeline, g.layout, g.set_layout, cp(&g.wanted), cp(&g.table))
         };
         let bytes = rdna::kernels::MARK_TOTAL_WORDS as u64 * 4;
         let b = self.gpu.buffer_usage(bytes, false, vk::BufferUsageFlags::INDIRECT_BUFFER)?;
@@ -4589,7 +4630,7 @@ impl Exec {
         let (_pool, set) = self.gpu.buffer_set(set_layout, &[(0, vk::DescriptorType::STORAGE_BUFFER, b.buffer, b.size), (1, vk::DescriptorType::STORAGE_BUFFER, ring.buffer, ring.size), (2, vk::DescriptorType::STORAGE_BUFFER, wanted.buffer, wanted.size), (3, vk::DescriptorType::STORAGE_BUFFER, table.buffer, table.size)])?;
         let heads = self.gpu.buffer(WB_HEADS * 12, true)?;
         unsafe { std::ptr::write_bytes(heads.ptr, 0, (WB_HEADS * 12) as usize) };
-        Ok((b, WbGather { pipeline, layout, set_layout, set, ring, wanted, heads, n: 0, table }))
+        Ok((b, WbGather { pipeline, vec4_pipeline, layout, set_layout, set, ring, wanted, heads, n: 0, table }))
     }
 
     /// The gathers of every lane that has a written-bit map, each on its own lane (each lane's
@@ -4671,7 +4712,8 @@ impl Exec {
     /// byte. The records land in the ring (`WbGather::ring`) once the GPU has run it.
     pub fn wb_gather(&mut self, window: u64) -> Result<u64, String> {
         let (Some(g), Some(m)) = (self.wbg.as_ref(), self.wmarks.as_ref()) else { return Err("no gather".into()) };
-        let (pipeline, layout, set, marks, ring, heads, k) = (g.pipeline, g.layout, g.set, m.buffer, g.ring.buffer, g.heads.buffer, g.n);
+        let pipeline = if WB_VEC4.load(std::sync::atomic::Ordering::Relaxed) { g.vec4_pipeline } else { g.pipeline };
+        let (layout, set, marks, ring, heads, k) = (g.layout, g.set, m.buffer, g.ring.buffer, g.heads.buffer, g.n);
         let at = self.mirror.address + (window - self.mirror.base);
         let pc = [WB_RING_N.load(std::sync::atomic::Ordering::Relaxed) - 1, at as u32, (at >> 32) as u32, 0];
         let pcb: Vec<u8> = pc.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -6590,6 +6632,12 @@ impl Drop for Exec {
             }
             if let Some(j) = self.join.take() {
                 d.destroy_semaphore(j.sem, None);
+            }
+            // The two lanes share the optional pipeline, or alias the baseline.
+            if let Some(g) = self.wbg.as_ref().or_else(|| self.lane_other.as_ref()?.wbg.as_ref()) {
+                if g.vec4_pipeline != g.pipeline {
+                    d.destroy_pipeline(g.vec4_pipeline, None);
+                }
             }
             if let Some(o) = self.lane_other.take() {
                 d.destroy_command_pool(o.pool, None);

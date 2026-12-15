@@ -28,6 +28,8 @@ pub struct GfxDesc {
 }
 
 pub struct GfxPipe {
+    /// Final link only, and whether both shader stages were resident or restored.
+    pub link: Option<(std::time::Duration, bool)>,
     pub pipeline: vk::Pipeline,
     pub layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
@@ -427,7 +429,7 @@ impl GfxLibs {
     }
 
     /// A pipeline of `kind`'s library through the store (keyed by `key`), else the cache.
-    fn through(f: &super::PipeFactory, kind: u8, key: u64, info: vk::GraphicsPipelineCreateInfo) -> Result<vk::Pipeline, String> {
+    fn through(f: &super::PipeFactory, kind: u8, key: u64, info: vk::GraphicsPipelineCreateInfo) -> Result<(vk::Pipeline, bool), String> {
         let dev = &f.device;
         let r = match &f.store {
             Some(s) => s
@@ -436,10 +438,22 @@ impl GfxLibs {
                     i.flags = flags | vk::PipelineCreateFlags::LIBRARY_KHR;
                     create_one(dev, cache, i)
                 })
-                .map(|(p, _)| p),
-            None => create_one(dev, f.pcache, info),
+                .map(|(p, made)| (p, made == crate::store::Made::Stored)),
+            None => create_one(dev, f.pcache, info).map(|p| (p, false)),
         };
         r.map_err(|e| format!("library {}: {e:?}", kind as char))
+    }
+
+    // A resident library skips the closure entirely. Attribute a driver compile
+    // only to the builder that did it, even with concurrent preparation.
+    fn stage(&self, kind: u8, key: u64, make: impl Fn() -> Result<(vk::Pipeline, bool), String>) -> Result<(vk::Pipeline, bool), String> {
+        let warm = std::cell::Cell::new(true);
+        let p = self.lib(kind, key, &|| {
+            let (p, stored) = make()?;
+            warm.set(stored);
+            Ok(p)
+        })?;
+        Ok((p, warm.get()))
     }
 
     /// The vertex stage's library (with a rect list's geometry stage), made at its first use.
@@ -449,9 +463,13 @@ impl GfxLibs {
     /// reading a location it does not write read an undefined value: the validation layer's
     /// VUID-RuntimeSpirv-OpEntryPoint-08743, 1,000 to 1,999 times in a walk (run -141706).
     pub fn vertex(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, rect: bool, depth_clamp: bool, ps_in: u32) -> Result<vk::Pipeline, String> {
+        self.vertex_stage(f, vo, rect, depth_clamp, ps_in).map(|(p, _)| p)
+    }
+
+    fn vertex_stage(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, rect: bool, depth_clamp: bool, ps_in: u32) -> Result<(vk::Pipeline, bool), String> {
         let gs = rect.then(|| rdna::translate::gs::rect_list_gs(vo.param_mask, rect_out(vo.param_mask, ps_in)));
         let key = Self::vertex_key(vo, gs.as_deref(), depth_clamp);
-        self.lib(b'v', key, &|| self.make_vertex(f, vo, gs.as_deref(), depth_clamp, key))
+        self.stage(b'v', key, || self.make_vertex(f, vo, gs.as_deref(), depth_clamp, key))
     }
 
     /// The preparation's (`libprep`): the vertex stage's library made into the store, not kept;
@@ -459,7 +477,7 @@ impl GfxLibs {
     pub fn prepare_vertex(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, rect: bool, depth_clamp: bool) -> Result<(), String> {
         let gs = rect.then(|| rdna::translate::gs::rect_list_gs(vo.param_mask, rect_out(vo.param_mask, 0)));
         let key = Self::vertex_key(vo, gs.as_deref(), depth_clamp);
-        let p = self.make_vertex(f, vo, gs.as_deref(), depth_clamp, key)?;
+        let (p, _) = self.make_vertex(f, vo, gs.as_deref(), depth_clamp, key)?;
         unsafe { f.device.destroy_pipeline(p, None) };
         Ok(())
     }
@@ -475,7 +493,7 @@ impl GfxLibs {
         k.get()
     }
 
-    fn make_vertex(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, gs: Option<&[u32]>, depth_clamp: bool, key: u64) -> Result<vk::Pipeline, String> {
+    fn make_vertex(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, gs: Option<&[u32]>, depth_clamp: bool, key: u64) -> Result<(vk::Pipeline, bool), String> {
         let dev = &f.device;
         {
             let vm = stage_module(dev, &vo.spirv)?;
@@ -508,14 +526,18 @@ impl GfxLibs {
 
     /// The pixel stage's library (none: a draw without one), made at its first use.
     pub fn pixel(&self, f: &super::PipeFactory, po: Option<&rdna::translate::Output>) -> Result<vk::Pipeline, String> {
+        self.pixel_stage(f, po).map(|(p, _)| p)
+    }
+
+    fn pixel_stage(&self, f: &super::PipeFactory, po: Option<&rdna::translate::Output>) -> Result<(vk::Pipeline, bool), String> {
         let key = Self::pixel_key(po);
-        self.lib(b'f', key, &|| self.make_pixel(f, po, key))
+        self.stage(b'f', key, || self.make_pixel(f, po, key))
     }
 
     /// The preparation's (`libprep`): the pixel stage's library made into the store, not kept.
     pub fn prepare_pixel(&self, f: &super::PipeFactory, po: &rdna::translate::Output) -> Result<(), String> {
         let key = Self::pixel_key(Some(po));
-        let p = self.make_pixel(f, Some(po), key)?;
+        let (p, _) = self.make_pixel(f, Some(po), key)?;
         unsafe { f.device.destroy_pipeline(p, None) };
         Ok(())
     }
@@ -529,7 +551,7 @@ impl GfxLibs {
         k.get()
     }
 
-    fn make_pixel(&self, f: &super::PipeFactory, po: Option<&rdna::translate::Output>, key: u64) -> Result<vk::Pipeline, String> {
+    fn make_pixel(&self, f: &super::PipeFactory, po: Option<&rdna::translate::Output>, key: u64) -> Result<(vk::Pipeline, bool), String> {
         let dev = &f.device;
         {
             let pm = po.map(|p| stage_module(dev, &p.spirv)).transpose()?;
@@ -549,7 +571,7 @@ impl GfxLibs {
 
     /// A draw's pipeline linked from its stages' libraries and its interfaces' (each made at its
     /// first use).
-    fn link(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, po: Option<&rdna::translate::Output>, d: &GfxDesc) -> Result<vk::Pipeline, String> {
+    fn link(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, po: Option<&rdna::translate::Output>, d: &GfxDesc) -> Result<(vk::Pipeline, std::time::Duration, bool), String> {
         use std::sync::atomic::Ordering::Relaxed;
         let dev = &f.device;
         let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&GFX_DYNS);
@@ -561,8 +583,8 @@ impl GfxLibs {
             let info = vk::GraphicsPipelineCreateInfo::default().flags(vk::PipelineCreateFlags::LIBRARY_KHR).vertex_input_state(&vis).input_assembly_state(&ia).dynamic_state(&dy).push_next(&mut lib);
             create_one(dev, vk::PipelineCache::null(), info).map_err(|e| format!("vertex input library: {e:?}"))
         })?;
-        let pr = self.vertex(f, vo, d.rect, d.depth_clamp, po.map_or(0, |p| p.in_mask))?;
-        let fs = self.pixel(f, po)?;
+        let (pr, vs_warm) = self.vertex_stage(f, vo, d.rect, d.depth_clamp, po.map_or(0, |p| p.in_mask))?;
+        let (fs, ps_warm) = self.pixel_stage(f, po)?;
         // (The fragment output: the targets' formats, blending and write masks.)
         let okey = {
             use std::hash::Hash;
@@ -593,7 +615,7 @@ impl GfxLibs {
         self.links.fetch_add(1, Relaxed);
         self.link_ns.fetch_add(ns, Relaxed);
         self.link_max_ns.fetch_max(ns, Relaxed);
-        r
+        r.map(|p| (p, std::time::Duration::from_nanos(ns), vs_warm && ps_warm))
     }
 
     /// Diagnosis: the libraries made so far by kind (vertex inputs, vertex stages, pixel stages,
@@ -652,6 +674,7 @@ impl GfxLibs {
 /// A graphics pipeline made off the executor's thread, its descriptor set not yet made
 /// (`Exec::gfx_from`, on the executor's thread: the set binds the executor's buffers).
 pub struct BuiltGfx {
+    link: Option<(std::time::Duration, bool)>,
     pub pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
@@ -724,7 +747,7 @@ pub fn build_gfx(f: &super::PipeFactory, vh: u64, ph: u64, vs: (&[rdna::Inst], &
     if let Some(l) = f.gfx_libs.as_ref().filter(|_| gpl_in_play()) {
         if GfxLibs::stage_fits(&vo.bindings, 0) && po.as_ref().is_none_or(|p| GfxLibs::stage_fits(&p.bindings, GFX_PS_BASE)) {
             match l.link(f, &vo, po.as_ref(), d) {
-                Ok(p) => return Ok(BuiltGfx { pipeline: p, layout: l.layout, set_layout: l.set_layout, shared: true, bindings, made_in: t.elapsed(), translated_in, cpu_in: std::time::Duration::ZERO, marked, heavy }),
+                Ok((p, elapsed, warm)) => return Ok(BuiltGfx { pipeline: p, link: Some((elapsed, warm)), layout: l.layout, set_layout: l.set_layout, shared: true, bindings, made_in: t.elapsed(), translated_in, cpu_in: std::time::Duration::ZERO, marked, heavy }),
                 Err(e) => l.refuse(format!("vs {vh:016x} ps {ph:016x}: {e}")),
             }
         } else {
@@ -845,7 +868,7 @@ pub fn build_gfx(f: &super::PipeFactory, vh: u64, ph: u64, vs: (&[rdna::Inst], &
         }
     }
     match r {
-        Ok(p) => Ok(BuiltGfx { pipeline: p, layout, set_layout, shared: false, bindings, made_in: t.elapsed(), translated_in, cpu_in: std::time::Duration::ZERO, marked, heavy }),
+        Ok(p) => Ok(BuiltGfx { pipeline: p, link: None, layout, set_layout, shared: false, bindings, made_in: t.elapsed(), translated_in, cpu_in: std::time::Duration::ZERO, marked, heavy }),
         Err(e) => {
             destroy();
             Err(format!("graphics pipeline: {e:?}"))
@@ -871,7 +894,7 @@ impl Exec {
     pub fn gfx_from(&self, b: BuiltGfx) -> Result<GfxPipe, String> {
         use rdna::translate::BindingKind as K;
         self.gpu.pcache_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
-        let BuiltGfx { pipeline, layout, set_layout, shared, bindings, made_in, translated_in, marked, heavy, .. } = b;
+        let BuiltGfx { pipeline, link, layout, set_layout, shared, bindings, made_in, translated_in, marked, heavy, .. } = b;
         let destroy = |g: &crate::gpu::Gpu| unsafe {
             g.device.destroy_pipeline(pipeline, None);
             if !shared {
@@ -907,7 +930,7 @@ impl Exec {
                 return Err(e);
             }
         };
-        Ok(GfxPipe { pipeline, layout, set_layout, shared, pool, set, made_in, translated_in, marked, heavy })
+        Ok(GfxPipe { pipeline, link, layout, set_layout, shared, pool, set, made_in, translated_in, marked, heavy })
     }
 
     /// Set 0 of a linked graphics pipeline: one for each distinct set of bindings, made at its

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 const MAGIC: u32 = u32::from_le_bytes(*b"NPR1");
 const MAX_INDEX: usize = 16 << 20;
 const MAX_PROGRAM: usize = 2 << 20;
-const MAX_RECIPES: usize = 32_768;
+pub(super) const MAX_RECIPES: usize = 32_768;
 const MAX_ROW: usize = 8_192;
 
 struct Store {
@@ -477,11 +477,9 @@ pub(super) fn note_use(requested: &Variant, served: Option<&Variant>, now: Insta
     first_pair
 }
 
-/// A complete variant and when it was first needed. Legacy rows have unknown timing and are
-/// optional. Known requests sort before the equivalent forms they used temporarily.
-pub(super) fn predictions() -> Vec<(Variant, Need, bool)> {
-    let Some(s) = STORE.get() else { return Vec::new() };
-    let catalog = s.catalog.lock();
+/// Fold observations before ordering. The same pipeline can be both a request and
+/// another request's served form. Neither wall time nor map order enters its key.
+fn catalog_forms(catalog: &Catalog) -> HashMap<Variant, (Need, bool)> {
     let mut forms: HashMap<_, _> = catalog.legacy.iter().map(|v| (v.clone(), (Need::default(), true))).collect();
     for ((requested, served), &need) in &catalog.next {
         let forms_to_add = std::iter::once((requested, false)).chain(served.iter().map(|served| (served, requested != served)));
@@ -491,15 +489,48 @@ pub(super) fn predictions() -> Vec<(Variant, Need, bool)> {
             entry.1 &= optional;
         }
     }
-    drop(catalog);
-    let mut ordered: Vec<_> = forms.into_iter().map(|(form, (need, optional))| (form, need, optional)).collect();
+    forms
+}
+
+/// Snapshot before this run learns anything. Give served forms their real first
+/// use too. Never combine stages or infer formats from a different recipe.
+fn graphics_order(forms: HashMap<Variant, (Need, bool)>) -> Vec<Variant> {
+    let mut rows: Vec<_> = forms.into_iter().filter(|(v, _)| matches!(v, Variant::Gfx { .. })).collect();
+    rows.sort_by_cached_key(|(v, (need, alternative))| (need.from_start.unwrap_or(Duration::MAX), *alternative, encode(v)));
+    rows.into_iter().map(|(v, _)| v).collect()
+}
+
+pub(super) fn recorded_graphics() -> Vec<Variant> {
+    let Some(s) = STORE.get() else { return Vec::new() };
+    let forms = catalog_forms(&s.catalog.lock());
+    graphics_order(forms)
+}
+
+/// The worker pool seeds last run's graphics at startup. Keep the normal
+/// activation route as well, so a different level starts its held recipes as
+/// soon as the stages arrive, independent of when it loaded last run.
+pub(super) fn predictions() -> Vec<(Variant, Need, bool)> {
+    ordered_forms(true)
+}
+
+fn ordered_forms(in_play: bool) -> Vec<(Variant, Need, bool)> {
+    let Some(s) = STORE.get() else { return Vec::new() };
+    let forms = catalog_forms(&s.catalog.lock());
+    let mut ordered: Vec<_> = forms.into_iter().map(|(form, (mut need, optional))| {
+        if in_play && matches!(form, Variant::Gfx { .. }) {
+            need.after_assets = Some(Duration::ZERO);
+            (form, need, false)
+        } else {
+            (form, need, optional)
+        }
+    }).collect();
     ordered.sort_by_cached_key(|(form, need, optional)| (*optional, need.from_start.unwrap_or(Duration::MAX), need.after_assets.unwrap_or(Duration::MAX), encode(form)));
     ordered
 }
 
 /// Used by the offline coverage reports and the original preparation entry point.
 pub(super) fn variants() -> Vec<Variant> {
-    predictions().into_iter().map(|(form, _, _)| form).collect()
+    ordered_forms(false).into_iter().map(|(form, _, _)| form).collect()
 }
 
 fn recipe_writer(rx: &std::sync::mpsc::Receiver<()>) {
@@ -824,6 +855,59 @@ mod tests {
 
     fn cs(prog: u64, local: [u32; 3], batched: bool) -> Variant {
         Variant::Cs { prog, wave64: true, local, rsrc2: 0x8c, classes: vec![], batched }
+    }
+
+    #[test]
+    fn graphics_boot_order_is_stable_across_reload_and_includes_every_served_form() {
+        let requested = Variant::Gfx {
+            vs: 1, ps: Some(2), vclasses: vec![(0, NumClass::Uint)],
+            pclasses: vec![(1, NumClass::Float)], vs_wave64: true,
+            base_instance: Some(3), batched: false,
+            desc: ::native::exec::GfxDesc {
+                colors: [vk::Format::R8G8B8A8_UNORM; 8], depth: vk::Format::D32_SFLOAT,
+                blend: [0; 8], masks: [15; 8], topology_class: 2, depth_clamp: false, rect: false,
+            },
+            ps_state: PsState {
+                inputs: vec![(1, true, None)], input_addr: 2, mrt: [(4, 0); 8],
+                early: true, early_ok: true, wave64: false,
+            },
+        };
+        let mut served = requested.clone();
+        let Variant::Gfx { vclasses, .. } = &mut served else { unreachable!() };
+        vclasses.clear();
+        let mut other = requested.clone();
+        let Variant::Gfx { desc, .. } = &mut other else { unreachable!() };
+        desc.colors[0] = vk::Format::R16G16B16A16_SFLOAT;
+        let mut legacy = requested.clone();
+        let Variant::Gfx { ps, batched, .. } = &mut legacy else { unreachable!() };
+        *ps = None;
+        *batched = true;
+        let need = Need { from_start: Some(Duration::from_secs(3)), after_assets: None };
+        let rows = [
+            enc_recipe(&requested, Some(&served), need),
+            enc_recipe(&other, Some(&other), need),
+            enc_recipe(&requested, Some(&requested), need),
+            enc_recipe(&cs(7, [8, 1, 1], false), None, need),
+        ];
+        let reload = |rows: &[String]| {
+            let mut catalog = Catalog::default();
+            catalog.legacy.insert(legacy.clone());
+            for row in rows {
+                let (key, need) = dec_recipe(row).unwrap();
+                merge_recipe(&mut catalog.next, key, need);
+            }
+            graphics_order(catalog_forms(&catalog))
+        };
+        let ordered = reload(&rows);
+        let mut reversed = rows.clone();
+        reversed.reverse();
+        assert_eq!(ordered, reload(&reversed));
+        assert_eq!(ordered.len(), 4);
+        assert_eq!(ordered.last(), Some(&legacy));
+        for key in [&requested, &served, &other, &legacy] {
+            assert!(ordered.contains(key));
+            assert_eq!(&decode(&encode(key)).unwrap(), key);
+        }
     }
 
     #[test]

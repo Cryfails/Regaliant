@@ -5,7 +5,7 @@ use crate::native_rt::prep::{self, Seed, Variant};
 use ash::vk;
 use parking_lot::{Condvar, Mutex};
 use rdna::translate::Spec;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +17,7 @@ pub(super) enum Priority {
     // A real draw requested this variant and can use its general form meanwhile.
     Requested,
     Predicted(Option<Instant>),
+    Recorded,
     Optional,
 }
 
@@ -30,7 +31,7 @@ impl Priority {
     }
 
     fn prediction(self) -> bool {
-        matches!(self, Self::Predicted(_) | Self::Optional)
+        matches!(self, Self::Predicted(_) | Self::Recorded | Self::Optional)
     }
 }
 
@@ -87,6 +88,7 @@ impl<J> Scheduled<J> {
 
 struct Running {
     bytes: usize,
+    retained: bool,
     speculative: bool,
     expires: Option<Instant>,
     cancelled: bool,
@@ -105,6 +107,13 @@ struct State<K, J, T> {
     queued: HashMap<K, Scheduled<J>>,
     running: HashMap<K, Running>,
     ready: HashMap<K, Ready<T>>,
+    // Only recipe references wait here. Decode and Vulkan allocation happen
+    // after a worker reserves space. No scanning this list on every submission.
+    recorded: BTreeMap<(Priority, u64), (K, Scheduled<J>)>,
+    positions: HashMap<K, (Priority, u64)>,
+    retained: HashMap<K, Ready<T>>,
+    retained_bytes: usize,
+    retained_dirty: bool,
     bytes: usize,
     speculative: usize,
     order: u64,
@@ -113,6 +122,7 @@ struct State<K, J, T> {
 
 pub(super) struct Queue<K, J, T> {
     limits: Limits,
+    recorded_links: SharedBudget,
     state: Mutex<State<K, J, T>>,
     work: Condvar,
     changed: Condvar,
@@ -122,6 +132,7 @@ pub(super) struct Claim<K, J> {
     pub(super) key: K,
     pub(super) job: J,
     priority: Priority,
+    retained: bool,
     pub(super) trace: Trace,
 }
 
@@ -131,14 +142,25 @@ pub(super) enum Take<T> {
     Miss,
 }
 
+// Separate from the short-lived speculation budget. Charge decoded code at
+// Job::charge rates and bound the number of unused driver handles separately.
+const RETAINED_BYTES: usize = 256 << 20;
+const RETAINED_RESULTS: usize = 2048;
+
 impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
     pub(super) fn new(limits: Limits) -> Self {
         Self {
             limits,
+            recorded_links: SharedBudget::with_limit(RETAINED_RESULTS),
             state: Mutex::new(State {
                 queued: HashMap::new(),
                 running: HashMap::new(),
                 ready: HashMap::new(),
+                recorded: BTreeMap::new(),
+                positions: HashMap::new(),
+                retained: HashMap::new(),
+                retained_bytes: 0,
+                retained_dirty: false,
                 bytes: 0,
                 speculative: 0,
                 order: 0,
@@ -160,7 +182,7 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
     ) -> bool {
         let mut s = self.state.lock();
         let found = Self::promote_locked(&mut s, key, priority, expires, now);
-        if found {
+        if found && (s.positions.contains_key(key) || s.queued.contains_key(key)) {
             self.work.notify_all();
         }
         found
@@ -173,6 +195,20 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
         expires: Option<Instant>,
         now: Instant,
     ) -> bool {
+        if let Some(rank) = s.positions.get_mut(key) {
+            if priority < rank.0 {
+                let (key, mut entry) = s.recorded.remove(rank).unwrap();
+                entry.priority = priority;
+                // Only used if the claim must borrow a live slot.
+                entry.expires = expires;
+                *rank = entry.rank();
+                s.recorded.insert(*rank, (key, entry));
+            }
+            return true;
+        }
+        if s.retained.contains_key(key) {
+            return true;
+        }
         if let Some(entry) = s.queued.get_mut(key) {
             if priority < entry.priority
                 || entry.stale(now) && expires.is_none_or(|until| now < until)
@@ -183,7 +219,7 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
             return true;
         }
         if let Some(entry) = s.running.get_mut(key) {
-            if !priority.background() && !entry.cancelled {
+            if !entry.retained && !priority.background() && !entry.cancelled {
                 entry.expires = expires;
             }
             return true;
@@ -227,11 +263,12 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
             return false;
         }
         Self::prune_queued(&mut s, now, &mut discarded);
-        if s.queued.len() + s.running.len() >= self.limits.jobs
+        let live_jobs = s.queued.len() + s.running.values().filter(|e| !e.retained).count();
+        if live_jobs >= self.limits.jobs
             || bytes > self.limits.bytes - s.bytes
         {
             let meets_limit = |count, released| {
-                s.queued.len() + s.running.len() - count < self.limits.jobs
+                live_jobs - count < self.limits.jobs
                     && bytes <= self.limits.bytes - (s.bytes - released)
             };
             let mut victims: Vec<_> = s
@@ -279,6 +316,38 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
         true
     }
 
+    /// Boot and shader activation use the same per-key claim as live demand.
+    /// The catalog bounds metadata. These references occupy no live job slots.
+    fn record(&self, key: K, job: J, bytes: usize, priority: Priority, now: Instant) -> bool {
+        let mut s = self.state.lock();
+        if s.closed || self.limits.speculative == 0 || bytes > self.limits.bytes {
+            return false;
+        }
+        if Self::promote_locked(&mut s, &key, priority, now.checked_add(Duration::from_secs(5)), now) {
+            if s.positions.contains_key(&key) || s.queued.contains_key(&key) {
+                self.work.notify_all();
+            }
+            return false;
+        }
+        // A row can have a requested and a served form, plus a legacy row.
+        if s.recorded.len() >= prep::MAX_RECIPES * 3 {
+            return false;
+        }
+        let entry = Scheduled {
+            job, bytes, priority, order: s.order, expires: None,
+            trace: Trace { admitted: now, claimed: None, ready: None, by: 2 },
+        };
+        s.order += 1;
+        s.positions.insert(key.clone(), entry.rank());
+        s.recorded.insert(entry.rank(), (key, entry));
+        // Worker zero never claims background jobs. A single wake can strand
+        // an isolated activation on that worker.
+        if s.recorded.len() <= self.limits.workers || priority < Priority::Recorded {
+            self.work.notify_all();
+        }
+        true
+    }
+
     fn prune_queued(s: &mut State<K, J, T>, now: Instant, discarded: &mut Vec<J>) {
         let stale: Vec<_> = s
             .queued
@@ -300,20 +369,52 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
         now: Instant,
         allow_background: bool,
     ) -> Option<Claim<K, J>> {
-        let reserved = s.running.len() + s.ready.len();
-        if s.closed || reserved >= self.limits.results {
+        if s.closed {
             return None;
         }
-        let allow_speculative = allow_background
-            && s.speculative < self.limits.speculative
-            && reserved < self.limits.results - self.limits.reserved_results;
-        let key = s
+        let retained_running = s.running.values().filter(|e| e.retained).count();
+        let reserved = s.running.len() - retained_running + s.ready.len();
+        let background_slot = allow_background && s.speculative < self.limits.speculative;
+        let live_slot = reserved < self.limits.results;
+        let allow_speculative = background_slot && reserved < self.limits.results - self.limits.reserved_results;
+        let live = s
             .queued
             .iter()
-            .filter(|(_, e)| !e.stale(now) && (!e.priority.background() || allow_speculative))
+            .filter(|(_, e)| live_slot && !e.stale(now) && (!e.priority.background() || allow_speculative))
             .min_by_key(|(_, e)| e.rank())
-            .map(|(key, _)| key.clone())?;
-        let mut entry = s.queued.remove(&key)?;
+            .map(|(key, e)| (e.rank(), key.clone()));
+        let candidate = s.recorded.first_key_value().and_then(|(&rank, (_, e))| {
+            if (e.priority.background() && !background_slot)
+                || live.as_ref().is_some_and(|(other, _)| *other <= rank)
+            {
+                return None;
+            }
+            let retain = s.retained.len() + retained_running < RETAINED_RESULTS
+                && e.bytes <= RETAINED_BYTES - s.retained_bytes
+                && self.recorded_links.available();
+            // A full warm cache must not block an actual hint or submitted draw.
+            let live_room = if e.priority.background() { allow_speculative } else { live_slot };
+            (retain || (live_room && e.priority <= Priority::Requested && e.bytes <= self.limits.bytes - s.bytes))
+                .then_some(retain)
+        });
+        let (key, mut entry, retained) = if let Some(retain) = candidate {
+            let (_, (key, mut entry)) = s.recorded.pop_first().unwrap();
+            s.positions.remove(&key);
+            if retain {
+                s.retained_bytes += entry.bytes;
+                entry.expires = None;
+            } else {
+                s.bytes += entry.bytes;
+                if entry.expires.is_none_or(|at| at <= now) {
+                    entry.expires = now.checked_add(Duration::from_secs(5));
+                }
+            }
+            (key, entry, retain)
+        } else {
+            let (_, key) = live?;
+            let entry = s.queued.remove(&key)?;
+            (key, entry, false)
+        };
         let background = entry.priority.background();
         s.speculative += background as usize;
         entry.trace.claimed = Some(now);
@@ -321,6 +422,7 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
             key.clone(),
             Running {
                 bytes: entry.bytes,
+                retained,
                 speculative: background,
                 expires: entry.expires,
                 cancelled: false,
@@ -331,6 +433,7 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
             key,
             job: entry.job,
             priority: entry.priority,
+            retained,
             trace: entry.trace,
         })
     }
@@ -360,7 +463,13 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
         if let Some(value) = value {
             running.trace.ready = Some(now);
             let cancelled = s.closed || running.cancelled;
-            s.ready.insert(
+            let ready = if running.retained {
+                s.retained_dirty |= cancelled;
+                &mut s.retained
+            } else {
+                &mut s.ready
+            };
+            ready.insert(
                 key,
                 Ready {
                     value,
@@ -370,6 +479,8 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
                     trace: running.trace,
                 },
             );
+        } else if running.retained {
+            s.retained_bytes -= running.bytes;
         } else {
             s.bytes -= running.bytes;
         }
@@ -382,6 +493,12 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
     pub(super) fn take(&self, key: &K, timeout: Duration) -> Take<T> {
         let started = Instant::now();
         let mut s = self.state.lock();
+        if let Some(rank) = s.positions.remove(key) {
+            let (_, entry) = s.recorded.remove(&rank).unwrap();
+            self.work.notify_all();
+            drop(s);
+            return Take::Queued(entry.trace);
+        }
         if let Some(entry) = s.queued.remove(key) {
             s.bytes -= entry.bytes;
             let trace = entry.trace;
@@ -393,6 +510,12 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
             let now = Instant::now();
             if s.closed {
                 return Take::Miss;
+            }
+            if s.retained.get(key).is_some_and(|entry| !entry.cancelled) {
+                let entry = s.retained.remove(key).unwrap();
+                s.retained_bytes -= entry.bytes;
+                self.work.notify_all();
+                return Take::Ready(entry.value, entry.trace);
             }
             if s.ready.get(key).is_some_and(|entry| {
                 !entry.cancelled && entry.expires.is_none_or(|until| now < until)
@@ -418,18 +541,27 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
     pub(super) fn contains(&self, key: &K) -> bool {
         let s = self.state.lock();
         s.queued.contains_key(key) || s.running.contains_key(key) || s.ready.contains_key(key)
+            || s.positions.contains_key(key) || s.retained.contains_key(key)
     }
 
     pub(super) fn is_ready(&self, key: &K, now: Instant) -> bool {
-        self.state
-            .lock()
-            .ready
+        let s = self.state.lock();
+        s.ready
             .get(key)
+            .or_else(|| s.retained.get(key))
             .is_some_and(|entry| !entry.cancelled && entry.expires.is_none_or(|until| now < until))
     }
 
     pub(super) fn cancel(&self, key: &K) {
         let mut s = self.state.lock();
+        if let Some(rank) = s.positions.remove(key) {
+            s.recorded.remove(&rank);
+            self.work.notify_all();
+        }
+        if let Some(entry) = s.retained.get_mut(key) {
+            entry.cancelled = true;
+            s.retained_dirty = true;
+        }
         let queued = s.queued.remove(key);
         if let Some(entry) = &queued {
             s.bytes -= entry.bytes;
@@ -465,6 +597,16 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
                 results.push(entry.value);
             }
         }
+        if s.closed || s.retained_dirty {
+            let dead: Vec<_> = s.retained.iter().filter(|(_, e)| s.closed || e.cancelled)
+                .map(|(key, _)| key.clone()).collect();
+            for key in dead {
+                let entry = s.retained.remove(&key).unwrap();
+                s.retained_bytes -= entry.bytes;
+                results.push(entry.value);
+            }
+            s.retained_dirty = false;
+        }
         if !results.is_empty() {
             self.work.notify_all();
         }
@@ -475,11 +617,14 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
     pub(super) fn close(&self) {
         let mut s = self.state.lock();
         s.closed = true;
+        s.positions.clear();
+        let recorded = std::mem::take(&mut s.recorded);
         let queued = std::mem::take(&mut s.queued);
         s.bytes -= queued.values().map(|entry| entry.bytes).sum::<usize>();
         self.work.notify_all();
         self.changed.notify_all();
         drop(s);
+        drop(recorded);
         drop(queued);
     }
 }
@@ -920,11 +1065,19 @@ fn warm_library(
 /// or expires. Only publication repays that charge. Submitted draws already need their
 /// libraries and must still reach the workers when all prediction credits are spent.
 #[derive(Clone)]
-pub(super) struct SharedBudget(Arc<AtomicUsize>);
+pub(super) struct SharedBudget(Arc<AtomicUsize>, usize);
 
 impl SharedBudget {
     pub(super) fn new() -> Self {
-        Self(Arc::new(AtomicUsize::new(0)))
+        Self::with_limit(64)
+    }
+
+    fn with_limit(limit: usize) -> Self {
+        Self(Arc::new(AtomicUsize::new(0)), limit)
+    }
+
+    fn available(&self) -> bool {
+        self.0.load(Ordering::Relaxed) < self.1
     }
 
     fn for_link(&self, libraries: bool, priority: Priority) -> Option<&Self> {
@@ -932,20 +1085,20 @@ impl SharedBudget {
     }
 
     fn permits(&self, libraries: bool, graphics: bool, priority: Priority) -> bool {
-        !graphics || self.for_link(libraries, priority).is_none_or(|b| b.0.load(Ordering::Relaxed) < 64)
+        !graphics || self.for_link(libraries, priority).is_none_or(Self::available)
     }
 
     fn reserve(&self) -> Option<Self> {
         self.0
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                (used < 64).then_some(used + 1)
+                (used < self.1).then_some(used + 1)
             })
             .ok()?;
         Some(self.clone())
     }
 
-    pub(super) fn mark_used(self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+    fn mark_used(self) -> bool {
+        self.0.fetch_sub(1, Ordering::Relaxed) == self.1
     }
 }
 
@@ -975,6 +1128,58 @@ impl Completion {
     }
 }
 
+#[derive(Default)]
+struct GraphicsStats {
+    previous: HashMap<Arc<Variant>, u64>,
+    pairs: HashSet<(u64, Option<u64>)>,
+    hinted: HashMap<Key, Instant>,
+    new_pair: usize,
+    new_variant: usize,
+    recorded: usize,
+    key_mismatch: usize,
+    rejected: usize,
+    hinted_inline: usize,
+    late_hint: usize,
+    queued: usize,
+    linked: usize,
+    link_time: Duration,
+    warm_links: usize,
+    warm_time: Duration,
+    inline_time: Duration,
+    last_report: Option<Instant>,
+    dirty: bool,
+}
+
+impl GraphicsStats {
+    fn seed(&mut self, queue: Option<&PipelineQueue>, rows: Vec<Variant>, last: Option<&HashSet<u64>>) -> usize {
+        let mut seeded = 0;
+        let now = Instant::now();
+        for v in rows {
+            let Variant::Gfx { vs, ps, .. } = &v else { continue };
+            self.pairs.insert((*vs, *ps));
+            let eligible = last.is_none_or(|ids| v.programs().into_iter().flatten().all(|id| ids.contains(&id)));
+            let recipe = Arc::new(v);
+            self.previous.insert(recipe.clone(), super::graphics_hash(&recipe));
+            if let Some(queue) = queue.filter(|_| eligible) {
+                let key = Key::Pipeline(recipe);
+                let bytes = Job::Saved.charge(&key);
+                seeded += queue.record(key, Job::Saved, bytes, Priority::Recorded, now) as usize;
+            }
+        }
+        seeded
+    }
+
+    fn report(&self) {
+        crate::info!(
+            "native prep: graphics inline {} ({:.1} ms): new pair {}, new variant of known pair {}, recorded but unavailable {}; overlapping counts: boot/draw key mismatch {}, rejected inputs {}, hinted {} (lead shorter than build {}), queued at use {}, linked {} ({:.2} ms in final link), of those warm stages {} ({:.2} ms in final link)",
+            self.new_pair + self.new_variant + self.recorded, self.inline_time.as_secs_f64() * 1e3,
+            self.new_pair, self.new_variant, self.recorded, self.key_mismatch, self.rejected,
+            self.hinted_inline, self.late_hint, self.queued,
+            self.linked, self.link_time.as_secs_f64() * 1e3, self.warm_links, self.warm_time.as_secs_f64() * 1e3
+        );
+    }
+}
+
 /// The only pool used for readiness. The lister supplies the Vulkan factory and drains unused
 /// outputs before that executor and its device go away.
 pub(super) struct Workers {
@@ -984,6 +1189,7 @@ pub(super) struct Workers {
     background: Arc<Mutex<HashMap<Key, usize>>>,
     raised: AtomicUsize,
     shared: SharedBudget,
+    graphics: GraphicsStats,
 }
 
 impl Workers {
@@ -1016,7 +1222,13 @@ impl Workers {
                             background.lock().insert(claim.key.clone(), handle as usize);
                         }
                         // A queued prediction may have been promoted before this claim.
-                        let budget = shared.for_link(scope.libraries, claim.priority);
+                        // Failed or discarded links can leave live libraries. Keep
+                        // their charge until publication, independently of hints.
+                        let budget = if claim.retained {
+                            scope.libraries.then_some(&queue.recorded_links)
+                        } else {
+                            shared.for_link(scope.libraries, claim.priority)
+                        };
                         let out = claim.job.build(&claim.key, &f, scope, budget);
                         if low && !handle.is_null() {
                             background.lock().remove(&claim.key);
@@ -1035,14 +1247,70 @@ impl Workers {
                 }
             }
         }
-        Self {
+        let mut workers = Self {
             queue,
             scope,
             threads,
             background,
             raised: AtomicUsize::new(0),
             shared,
+            graphics: GraphicsStats::default(),
+        };
+        if prep::on() && super::prebuild_gfx_on() && super::probe_spec().is_none() {
+            let last = prep::last_made_gfx();
+            let filter = super::prep_last_gfx_on() && !last.is_empty();
+            let queue = workers.can_defer().then_some(workers.queue.as_ref());
+            let seeded = workers.graphics.seed(queue, prep::recorded_graphics(), filter.then_some(last));
+            crate::info!("native prep: {seeded} graphics recipes queued at boot of {} recorded", workers.graphics.previous.len());
         }
+        workers
+    }
+
+    pub(super) fn hint_graphics(&mut self, key: Key) {
+        if self.graphics.hinted.len() < prep::MAX_RECIPES {
+            self.graphics.hinted.entry(key).or_insert_with(Instant::now);
+        }
+    }
+
+    pub(super) fn published(&self, charge: SharedBudget) {
+        if charge.mark_used() {
+            // A worker may have gone back to sleep between take and gfx_from.
+            let _state = self.queue.state.lock();
+            self.queue.work.notify_all();
+        }
+    }
+
+    pub(super) fn inline_graphics(&mut self, key: &Key, draw_key: u64, first_use: Instant, pipe: &::native::exec::GfxPipe, queued: bool) -> &'static str {
+        let Key::Pipeline(recipe) = key else { unreachable!() };
+        let Variant::Gfx { vs, ps, .. } = recipe.as_ref() else { unreachable!() };
+        let g = &mut self.graphics;
+        let why = if let Some(&boot_key) = g.previous.get(recipe) {
+            g.recorded += 1;
+            g.key_mismatch += (boot_key != draw_key) as usize;
+            "recorded recipe unavailable"
+        } else if g.pairs.contains(&(*vs, *ps)) {
+            g.new_variant += 1;
+            "new variant of a recorded stage pair"
+        } else {
+            g.new_pair += 1;
+            "no recorded stage pair"
+        };
+        if let Some(hint) = g.hinted.remove(key) {
+            g.hinted_inline += 1;
+            g.late_hint += (first_use.saturating_duration_since(hint) < pipe.made_in) as usize;
+        }
+        g.queued += queued as usize;
+        g.inline_time += pipe.made_in;
+        if let Some((time, warm)) = pipe.link {
+            g.linked += 1;
+            g.link_time += time;
+            if warm {
+                g.warm_links += 1;
+                g.warm_time += time;
+            }
+        }
+        g.dirty = true;
+        why
     }
 
     pub(super) fn offer(
@@ -1067,14 +1335,16 @@ impl Workers {
     }
 
     pub(super) fn prepared_ready(&self) -> usize {
-        self.queue.state.lock().ready.values().filter(|e| e.trace.by == 2).count()
+        let s = self.queue.state.lock();
+        s.ready.values().filter(|e| e.trace.by == 2).count() + s.retained.len()
     }
 
     /// Copy only identities for the existing memory census. No driver calls or
     /// shader registry lookups while the queue is locked.
     pub(super) fn handles(&self) -> Vec<(Arc<Variant>, u64, bool)> {
         use ash::vk::Handle;
-        self.queue.state.lock().ready.values().filter_map(|entry| {
+        let s = self.queue.state.lock();
+        s.ready.values().chain(s.retained.values()).filter_map(|entry| {
             let handle = match &entry.value.out {
                 PreOut::Cs(Ok(b)) => b.pipeline.as_raw(),
                 PreOut::Gfx(Ok(b)) => b.pipeline.as_raw(),
@@ -1103,6 +1373,10 @@ impl Workers {
         let priority = need.map_or(Priority::Optional, |first_use| {
             Priority::predicted(first_use, job.estimated_build(&key))
         });
+        if matches!(&key, Key::Pipeline(v) if matches!(v.as_ref(), Variant::Gfx { .. })) {
+            let bytes = job.charge(&key);
+            return self.can_defer() && self.queue.record(key, job, bytes, priority, now);
+        }
         let expires = need
             .unwrap_or(now)
             .max(now)
@@ -1111,7 +1385,7 @@ impl Workers {
     }
 
     pub(super) fn take(
-        &self,
+        &mut self,
         key: &Key,
         inputs: &Inputs,
         ex: &::native::exec::Exec,
@@ -1138,8 +1412,12 @@ impl Workers {
             Take::Ready(result, trace) => {
                 if let Key::Pipeline(recipe) = key {
                     if result.matches(recipe, inputs, self.scope) {
+                        if matches!(recipe.as_ref(), Variant::Gfx { .. }) {
+                            self.graphics.hinted.remove(key);
+                        }
                         return Take::Ready(result.into_output(), trace);
                     }
+                    self.graphics.rejected += matches!(recipe.as_ref(), Variant::Gfx { .. }) as usize;
                 }
                 result.discard(ex);
                 Take::Miss
@@ -1149,7 +1427,13 @@ impl Workers {
         }
     }
 
-    pub(super) fn reap(&self, ex: &::native::exec::Exec, now: Instant) {
+    pub(super) fn reap(&mut self, ex: &::native::exec::Exec, now: Instant) {
+        let g = &mut self.graphics;
+        if g.dirty && g.last_report.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(5)) {
+            g.report();
+            g.last_report = Some(now);
+            g.dirty = false;
+        }
         for result in self.queue.reap(now) {
             result.discard(ex);
         }
@@ -1157,6 +1441,8 @@ impl Workers {
 
     pub(super) fn shutdown(mut self, ex: &::native::exec::Exec) {
         self.join();
+        self.graphics.report();
+        self.graphics.dirty = false;
         self.reap(ex, Instant::now());
     }
 
@@ -1194,6 +1480,147 @@ mod tests {
 
     fn next(q: &TestQueue, now: Instant, background: bool) -> Option<Claim<u8, u8>> {
         q.try_claim(&mut q.state.lock(), now, background)
+    }
+
+    #[test]
+    fn boot_seeds_each_exact_state_and_activation_releases_the_other_pair() {
+        let q = PipelineQueue::new(Limits::new(3, 2));
+        let recipe = |ps, format| Variant::Gfx {
+            vs: 1, ps, vclasses: vec![], pclasses: vec![], vs_wave64: true,
+            base_instance: None, batched: false,
+            desc: ::native::exec::GfxDesc {
+                colors: [format; 8], depth: vk::Format::UNDEFINED, blend: [0; 8],
+                masks: [15; 8], topology_class: 2, depth_clamp: false, rect: false,
+            },
+            ps_state: crate::native_rt::draws::PsState {
+                inputs: vec![], input_addr: 0, mrt: [(0, 0); 8], early: false,
+                early_ok: true, wave64: false,
+            },
+        };
+        let a = recipe(Some(2), vk::Format::R8G8B8A8_UNORM);
+        let b = recipe(Some(2), vk::Format::R16G16B16A16_SFLOAT);
+        let depth = recipe(None, vk::Format::UNDEFINED);
+        let other = recipe(Some(3), vk::Format::R8G8B8A8_UNORM);
+        let mut stats = GraphicsStats::default();
+        let last = HashSet::from([1, 2]);
+        let rows = vec![a.clone(), b.clone(), depth.clone(), other.clone()];
+        assert_eq!(stats.seed(Some(&q), rows, Some(&last)), 3);
+        for v in [a, b, depth] {
+            let key = Key::Pipeline(Arc::new(v.clone()));
+            assert!(q.contains(&key));
+            assert_eq!(stats.previous.get(&v), Some(&super::super::graphics_hash(&v)));
+        }
+        let key = Key::Pipeline(Arc::new(other));
+        assert!(!q.contains(&key));
+        let now = Instant::now();
+        assert!(q.record(key.clone(), Job::Saved, 1, Priority::Predicted(Some(now)), now));
+        let claim = q.try_claim(&mut q.state.lock(), now, true).unwrap();
+        assert_eq!(claim.key, key);
+        assert!(matches!(claim.job, Job::Saved));
+        q.complete(key, None, now);
+        q.close();
+    }
+
+    #[test]
+    fn recorded_graphics_outlive_forecasts_without_consuming_live_slots() {
+        let q = TestQueue::new(limits(3));
+        let now = Instant::now();
+        let later = now + Duration::from_secs(90);
+        // More than the prediction credits, queued jobs and result slots combined.
+        for key in 0..128 {
+            assert!(q.record(key, key, 1, Priority::Recorded, now));
+        }
+        assert!(!q.record(127, 0, 1, Priority::Predicted(Some(now)), now));
+        assert!(q.promote(&126, Priority::Pending(3), Some(now + Duration::from_secs(5)), now));
+        let urgent = next(&q, now, false).unwrap();
+        assert_eq!(urgent.key, 126);
+        q.complete(126, Some(126), now);
+        for key in std::iter::once(127).chain(0..126) {
+            let claim = next(&q, now, true).unwrap();
+            assert_eq!((claim.key, claim.job), (key, key));
+            assert!(claim.retained);
+            q.complete(key, Some(key), now);
+        }
+        assert!(q.reap(later).is_empty());
+        assert!(q.offer(200, 200, 5, Priority::Pending(7), None, later, 0));
+        assert_eq!(next(&q, later, false).unwrap().key, 200);
+        q.complete(200, Some(200), later);
+        assert!(matches!(q.take(&200, Duration::ZERO), Take::Ready(200, _)));
+        for key in 0..128 {
+            assert!(q.is_ready(&key, later));
+            let Take::Ready(value, trace) = q.take(&key, Duration::ZERO) else { panic!() };
+            assert_eq!((value, trace.by), (key, 2));
+            assert!(!q.contains(&key));
+        }
+        assert_eq!(q.state.lock().retained_bytes, 0);
+    }
+
+    #[test]
+    fn full_recorded_budget_keeps_demand_moving_and_releases_cancelled_results() {
+        let q = TestQueue::new(Limits { bytes: RETAINED_BYTES, ..limits(3) });
+        let now = Instant::now();
+        assert!(q.record(1, 1, RETAINED_BYTES, Priority::Recorded, now));
+        assert!(q.record(2, 2, 1, Priority::Recorded, now));
+        assert!(q.record(3, 3, 1, Priority::Recorded, now));
+        assert_eq!(next(&q, now, true).unwrap().key, 1);
+        // Even a running retained job must leave all three live slots available.
+        for key in 4..=6 {
+            assert!(q.offer(key, key, 1, Priority::Pending(key as u64), None, now, 0));
+        }
+        for key in 4..=6 {
+            assert_eq!(next(&q, now, false).unwrap().key, key);
+            q.complete(key, None, now);
+        }
+        q.complete(1, Some(1), now);
+        assert!(next(&q, now, true).is_none());
+        let expires = now + Duration::from_secs(2);
+        assert!(q.promote(&3, Priority::Pending(1), Some(expires), now));
+        let live = next(&q, now, false).unwrap();
+        assert_eq!(live.key, 3);
+        assert!(!live.retained);
+        q.complete(3, Some(3), now);
+        assert!(q.is_ready(&3, now));
+        assert_eq!(q.reap(expires), [3]);
+        q.cancel(&1);
+        assert_eq!(q.reap(now), [1]);
+        assert_eq!(next(&q, now, true).unwrap().key, 2);
+        q.close();
+        q.complete(2, Some(2), now);
+        assert_eq!(q.reap(now), [2]);
+        assert_eq!(q.state.lock().retained_bytes, 0);
+    }
+
+    #[test]
+    fn abandoned_recorded_links_stay_charged_but_do_not_block_live_builds() {
+        let mut q = TestQueue::new(limits(3));
+        q.recorded_links = SharedBudget::with_limit(2);
+        let now = Instant::now();
+        let used = q.recorded_links.reserve().unwrap();
+        drop(q.recorded_links.reserve().unwrap());
+        assert!(q.recorded_links.reserve().is_none());
+        assert!(q.record(1, 1, 1, Priority::Recorded, now));
+        assert!(next(&q, now, true).is_none());
+        assert!(q.offer(2, 2, 1, Priority::Pending(0), None, now, 0));
+        assert_eq!(next(&q, now, false).unwrap().key, 2);
+        q.complete(2, None, now);
+        assert!(used.mark_used());
+        assert_eq!(next(&q, now, true).unwrap().key, 1);
+        q.complete(1, None, now);
+    }
+
+    #[test]
+    fn queued_or_failed_recorded_recipe_leaves_the_inline_path_open() {
+        let q = TestQueue::new(limits(2));
+        let now = Instant::now();
+        assert!(q.record(1, 1, 1, Priority::Recorded, now));
+        assert!(matches!(q.take(&1, Duration::ZERO), Take::Queued(_)));
+        assert!(!q.contains(&1));
+        assert!(q.record(1, 1, 1, Priority::Recorded, now));
+        assert_eq!(next(&q, now, true).unwrap().key, 1);
+        q.complete(1, None, now);
+        assert!(matches!(q.take(&1, Duration::ZERO), Take::Miss));
+        assert_eq!(q.state.lock().retained_bytes, 0);
+        assert!(!TestQueue::new(limits(1)).record(2, 2, 1, Priority::Recorded, now));
     }
 
     #[test]

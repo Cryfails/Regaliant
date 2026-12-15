@@ -12659,12 +12659,19 @@ impl Front {
                 let pixel = ps.map(|i| &stages[i]);
                 let pid = pixel.map(|p| p.prog.id);
                 if self.hinted.graphics(v.prog.id, pid, &plan, false) {
-                    let _ = self.hints.try_send(Ahead {
+                    let sent = self.hints.try_send(Ahead {
                         form: graphics_recipe(v.prog.id, pid, &plan, Vec::new(), Vec::new(), false),
                         first: AheadStage::new(v.prog, v.w, &v.pre),
                         pixel: pixel.map(|p| AheadStage::new(p.prog, p.w, &p.pre)),
                         small: false,
                     });
+                    // The front's stamps are empty. A newly seen state was just
+                    // appended. Leave it eligible for retry if the mailbox filled.
+                    if sent.is_err() {
+                        if let Some(forms) = self.hinted.gfx.get_mut(&(v.prog.id, pid, false)) {
+                            forms.pop();
+                        }
+                    }
                     self.hints_pending.store(true, Ordering::Release);
                 }
             }
@@ -22863,6 +22870,19 @@ impl Lister {
         }
         // The exact queued variant has priority. If it is late the stock general
         // path can still serve it. Never invent a stage pairing.
+        let priority = if matches!(&form, Variant::Gfx { .. }) {
+            if let Some(pb) = &mut self.prebuild {
+                pb.workers.hint_graphics(pipeline_key(form.clone()));
+                if let Some(g) = &general {
+                    pb.workers.hint_graphics(pipeline_key(g.clone()));
+                }
+            }
+            // A completed front hint outranks forecasts while the reserved
+            // worker remains available for submitted commands.
+            priority.min(Priority::Requested)
+        } else {
+            priority
+        };
         let mut n = self.offer_live(form, a, p, priority, by);
         if let Some(g) = general {
             n += self.offer_live(g, a, p, Priority::Optional, 3);
@@ -25518,7 +25538,6 @@ impl Lister {
             let k = pipeline_key(graphics_recipe(vsp, psp, p, vclasses.clone(), pclasses.clone(), batched));
             self.miss_note(&k);
             let (vspec, pspec) = self.gfx_specs(d, &vclasses, &pclasses);
-            let seen = self.prebuild.as_ref().is_some_and(|x| x.seen_pairs.contains(&(vsp, psp)));
             let pre = self.prebuild.as_mut().and_then(|pb| {
                 let inputs = Inputs::graphics(d.vs.0, vspec.clone(), d.ps.as_ref().map(|x| x.0).zip(pspec.clone()), p.desc);
                 pb.take(&k, &inputs, &self.ex, first_use.unwrap_or_else(Instant::now))
@@ -25541,8 +25560,8 @@ impl Lister {
                     }
                     match r.and_then(|b| self.ex.gfx_from(b)) {
                         Ok(pipe) => {
-                            if let Some(charge) = charge {
-                                charge.mark_used();
+                            if let (Some(pb), Some(charge)) = (&self.prebuild, charge) {
+                                pb.workers.published(charge);
                             }
                             self.stats.gfx_prebuilt += 1;
                             Ok(pipe)
@@ -25561,7 +25580,10 @@ impl Lister {
                     self.stats.compile += g.made_in;
                     if inline {
                         self.stats.gfx_inline += g.made_in;
-                        note_pipe_inline(&what(), g.made_in, g.translated_in, &self.unbegun_why(seen, "pair of stages"));
+                        let why = self.prebuild.as_mut().map_or("no workers", |pb| {
+                            pb.workers.inline_graphics(&k, key, first_use.unwrap_or_else(Instant::now), &g, pb.unbegun.is_some())
+                        });
+                        note_pipe_inline(&what(), g.made_in, g.translated_in, why);
                     }
                     self.stats.translate += g.translated_in;
                     if g.heavy > 0 {

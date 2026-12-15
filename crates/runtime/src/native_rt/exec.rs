@@ -1782,6 +1782,37 @@ pub fn request_coherent() {
 
 static COHERENT: AtomicBool = AtomicBool::new(false);
 
+static IMPORT_READY: AtomicBool = AtomicBool::new(false);
+
+pub fn set_import_ready(on: bool) {
+    IMPORT_READY.store(on, Ordering::Relaxed);
+}
+
+pub fn init_import_ready() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| set_import_ready(std::env::var("DS_NATIVE_IMPORT_READY").as_deref() == Ok("1")));
+}
+
+fn import_copy_blocked(enabled: bool, dirty: &Pages, pending: &Pages, p0: u64, p1: u64) -> bool {
+    enabled && (dirty.overlaps(p0, p1) || pending.overlaps(p0, p1))
+}
+
+#[test]
+fn import_copy_unlanded_cpu() {
+    let mut dirty = Pages::default();
+    let mut pending = Pages::default();
+    dirty.add(10, 12);
+    assert!(!import_copy_blocked(false, &dirty, &pending, 11, 12));
+    assert!(import_copy_blocked(true, &dirty, &pending, 11, 12));
+    assert!(!import_copy_blocked(true, &dirty, &pending, 12, 13));
+    pending.add(10, 12);
+    dirty.remove(10, 12);
+    assert!(import_copy_blocked(true, &dirty, &pending, 11, 12));
+    assert!(!import_copy_blocked(true, &dirty, &pending, 9, 10));
+    pending.remove(10, 12);
+    assert!(!import_copy_blocked(true, &dirty, &pending, 11, 12));
+}
+
 /// Alone mode: the executor's start done (its device, the written-bit map, the imports and the
 /// coherence model on, or no executor). The walk waits for it before its first submission
 /// (`Front::begin`): the model the walk follows (`exec_takes`, `exact_wb`) is set there, and the
@@ -16458,22 +16489,31 @@ impl Run {
         match o {
             Op::SnapMark(k) => {
                 let k = *k;
+                let import_ready = self.latch_import_ready();
                 if let Some(old) = self.cur_snap.insert(q, k) {
                     SNAPS.lock().remove(&old);
                 }
-                if alone() && SYNC_UPS.load(Ordering::Relaxed) {
+                if alone() && (SYNC_UPS.load(Ordering::Relaxed)
+                    || (import_ready && COHERENT.load(Ordering::Relaxed))) {
                     let spans = SNAPS.lock().get(&k).map(|s| s.spans.clone()).unwrap_or_default();
                     // (`native coherent` with imports: a span imported guest memory covers whole, no
                     // fill or copy of the GPU's on it since the last drain, reaches the mirror by
                     // the GPU's copy, in its order, after a gather where GPU work wrote it since the
                     // last one: no drain for it. The copy taken here then serves the records' load
                     // words alone, the CPU's words, GPU words still on their way left as they are.)
-                    let imported = |r: &Run, p0: u64, p1: u64| COHERENT.load(Ordering::Relaxed) && r.imports.as_ref().is_some_and(|im| im.covering(p0 << 12, (p1 - p0) << 12).is_some()) && !r.dma_dirty.overlaps(p0, p1);
-                    let old = spans.iter().any(|&(p0, p1)| self.gpu_dirty.overlaps(p0, p1) && !imported(self, p0, p1));
+                    let imported = |r: &Run, p0: u64, p1: u64| {
+                        COHERENT.load(Ordering::Relaxed)
+                            && r.imports.as_ref().is_some_and(|im| im.covering(p0 << 12, (p1 - p0) << 12).is_some())
+                            && !r.dma_dirty.overlaps(p0, p1)
+                            && !r.import_copy_blocked(import_ready, p0, p1)
+                    };
+                    let old = spans.iter().any(|&(p0, p1)| (self.gpu_dirty.overlaps(p0, p1)
+                        || self.import_copy_blocked(import_ready, p0, p1)) && !imported(self, p0, p1));
                     if old {
                         self.settle_gathers();
                     }
-                    if old && spans.iter().any(|&(p0, p1)| self.needs_drain(p0, p1) && !imported(self, p0, p1)) {
+                    if old && spans.iter().any(|&(p0, p1)| (self.needs_drain(p0, p1)
+                        || self.import_copy_blocked(import_ready, p0, p1)) && !imported(self, p0, p1)) {
                         self.drain_cause(2, &spans);
                         self.drain_guest();
                     } else {
@@ -16607,10 +16647,15 @@ impl Run {
                             // holds copied from it by the GPU, as the uploads; the rest from here.)
                             let mut copies: Vec<(ash::vk::Buffer, u64, u64, u64)> = Vec::new();
                             if alone() && COHERENT.load(Ordering::Relaxed) {
+                                if import_ready && !self.pending_union.is_empty() {
+                                    self.settle_gathers();
+                                }
                                 if let Some(im) = self.imports.as_ref() {
                                     items.retain(|(a, b)| {
                                         let n = b.len() as u64;
-                                        match im.covering(*a, n).filter(|_| !self.dma_dirty.overlaps(*a >> 12, (*a + n + PAGE - 1) >> 12)) {
+                                        let (p0, p1) = (*a >> 12, (*a + n + PAGE - 1) >> 12);
+                                        match im.covering(*a, n).filter(|_| !self.dma_dirty.overlaps(p0, p1)
+                                            && !self.import_copy_blocked(import_ready, p0, p1)) {
                                             Some((buf, off)) => {
                                                 copies.push((buf, off, *a, n));
                                                 false
@@ -17919,6 +17964,7 @@ impl Run {
         let mut copies: Vec<(ash::vk::Buffer, u64, u64, u64)> = Vec::new();
         let mut cpu: Vec<u64> = Vec::new();
         let mut gpu_pages = 0u64;
+        let import_ready = self.latch_import_ready();
         {
             // (Runs of consecutive pages, one import lookup and one DMA check a run where an import
             // covers it whole: page by page these lookups were a large part of the takes' own
@@ -17931,14 +17977,16 @@ impl Run {
                     e += 1;
                 }
                 let (p0, p1) = (pages[k], pages[e - 1] + 1);
-                let whole = im.and_then(|im| im.covering(p0 << 12, (p1 - p0) * PAGE)).filter(|_| !self.dma_dirty.overlaps(p0, p1));
+                let whole = im.and_then(|im| im.covering(p0 << 12, (p1 - p0) * PAGE))
+                    .filter(|_| !self.dma_dirty.overlaps(p0, p1) && !self.import_copy_blocked(import_ready, p0, p1));
                 if let Some((buf, off)) = whole {
                     copies.push((buf, off, p0 << 12, (p1 - p0) * PAGE));
                     gpu_pages += p1 - p0;
                 } else {
                     for &p in &pages[k..e] {
                         let a = p << 12;
-                        match im.and_then(|im| im.covering(a, PAGE)).filter(|_| !self.dma_dirty.overlaps(p, p + 1)) {
+                        match im.and_then(|im| im.covering(a, PAGE))
+                            .filter(|_| !self.dma_dirty.overlaps(p, p + 1) && !self.import_copy_blocked(import_ready, p, p + 1)) {
                             Some((buf, off)) => {
                                 copies.push((buf, off, a, PAGE));
                                 gpu_pages += 1;
@@ -17986,9 +18034,9 @@ impl Run {
             }
         }
         tparts[1] = tg0.elapsed();
-        if !cpu.is_empty() && cpu.iter().any(|&p| self.gpu_dirty.overlaps(p, p + 1)) {
+        if cpu.iter().any(|&p| self.gpu_dirty.overlaps(p, p + 1) || self.import_copy_blocked(import_ready, p, p + 1)) {
             self.settle_gathers();
-            if cpu.iter().any(|&p| self.needs_drain(p, p + 1)) {
+            if cpu.iter().any(|&p| self.needs_drain(p, p + 1) || self.import_copy_blocked(import_ready, p, p + 1)) {
                 let r: Vec<(u64, u64)> = cpu.iter().map(|&p| (p, p + 1)).collect();
                 self.drain_cause(1, &r);
                 self.drain_guest();
@@ -19336,6 +19384,18 @@ impl Run {
         self.stats.arm_round_max = self.stats.arm_round_max.max(self.stats.arms - arms0);
     }
 
+    fn latch_import_ready(&mut self) -> bool {
+        let enabled = self.imports.is_some() && IMPORT_READY.load(Ordering::Relaxed);
+        if enabled && !self.pending_union.is_empty() {
+            self.settle_gathers();
+        }
+        enabled
+    }
+
+    fn import_copy_blocked(&self, enabled: bool, p0: u64, p1: u64) -> bool {
+        import_copy_blocked(enabled, &self.dirty_gather, &self.pending_union, p0, p1)
+    }
+
     /// The loads whose words GPU work wrote and guest memory does not hold yet (taken from the
     /// mirror on the GPU), and the others, None when all of them are.
     /// The gathers the guest thread has done since the last look: their pages stamped as landed
@@ -19902,14 +19962,17 @@ impl Run {
                 // GPU in its order, after a gather where GPU work wrote its pages since the last one;
                 // no drain, no read of it here. The rest as before, its windows asked for.)
                 let gpu_r = Ok(());
-                if alone() && COHERENT.load(Ordering::Relaxed) && self.imports.is_some() {
+                let coherent = alone() && COHERENT.load(Ordering::Relaxed) && self.imports.is_some();
+                let import_ready = coherent && self.latch_import_ready();
+                if coherent {
                     let mut copies: Vec<(ash::vk::Buffer, u64, u64, u64)> = Vec::new();
                     let mut rest: Vec<(u64, Vec<u8>)> = Vec::new();
                     {
                         let im = self.imports.as_ref().unwrap();
                         for (a, b) in v.drain(..) {
-                            let dma = self.dma_dirty.overlaps(a >> 12, (a + b.len() as u64 + PAGE - 1) >> 12);
-                            match im.covering(a, b.len() as u64).filter(|_| !dma) {
+                            let (p0, p1) = (a >> 12, (a + b.len() as u64 + PAGE - 1) >> 12);
+                            match im.covering(a, b.len() as u64).filter(|_| !self.dma_dirty.overlaps(p0, p1)
+                                && !self.import_copy_blocked(import_ready, p0, p1)) {
                                 Some((buf, off)) => copies.push((buf, off, a, b.len() as u64)),
                                 None => {
                                     super::imports::ask(a);
@@ -19945,15 +20008,22 @@ impl Run {
                         QUEUED_BYTES.fetch_sub(bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
                     }
                 }
-                if !v.is_empty() && alone() && SYNC_UPS.load(Ordering::Relaxed) {
-                    let old = v.iter().any(|(a, b)| self.gpu_dirty.overlaps(*a >> 12, (*a + b.len() as u64 + PAGE - 1) >> 12));
+                if !v.is_empty() && alone() && (SYNC_UPS.load(Ordering::Relaxed) || import_ready) {
+                    let old = v.iter().any(|(a, b)| {
+                        let (p0, p1) = (*a >> 12, (*a + b.len() as u64 + PAGE - 1) >> 12);
+                        self.gpu_dirty.overlaps(p0, p1) || self.import_copy_blocked(import_ready, p0, p1)
+                    });
                     if old {
                         self.settle_gathers();
                     }
-                    if old && !v.iter().any(|(a, b)| self.needs_drain(*a >> 12, (*a + b.len() as u64 + PAGE - 1) >> 12)) {
+                    let needs_drain = v.iter().any(|(a, b)| {
+                        let (p0, p1) = (*a >> 12, (*a + b.len() as u64 + PAGE - 1) >> 12);
+                        self.needs_drain(p0, p1) || self.import_copy_blocked(import_ready, p0, p1)
+                    });
+                    if old && !needs_drain {
                         self.stats.drains_landed += 1;
                     }
-                    if v.iter().any(|(a, b)| self.needs_drain(*a >> 12, (*a + b.len() as u64 + PAGE - 1) >> 12)) {
+                    if needs_drain {
                         let r: Vec<(u64, u64)> = v.iter().map(|(a, b)| (*a >> 12, (*a + b.len() as u64 + PAGE - 1) >> 12)).collect();
                         self.drain_cause(3, &r);
                         self.drain_guest();
@@ -26738,6 +26808,7 @@ fn assets_pending() -> bool {
 }
 
 fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>) {
+    init_import_ready();
     set_read_after(std::env::var("DS_NATIVE_READ_AFTER").as_deref() == Ok("1"));
     set_read_bindings(std::env::var("DS_NATIVE_READ_BINDINGS").as_deref() == Ok("1"));
     set_read_bursts(std::env::var("DS_NATIVE_READ_BURSTS").as_deref() == Ok("1"));

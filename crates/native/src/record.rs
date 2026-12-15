@@ -76,6 +76,13 @@ pub trait Registry {
     fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String>;
     /// The heap index of the sampler `s` describes as the title made it, without the upscalers'
     /// texture bias: for the samplers of a program's explicit-level samples (`Handle::unbiased`).
+    /// The heap index a handle of `view` that names no image reads (a guarded image, a descriptor
+    /// not found, an empty table entry): a view of zeros of that kind where the registry gives one,
+    /// else 0. One index for every kind held one view: a 3D or array read of it met a 2D view,
+    /// which Vulkan does not allow (GPU-assisted validation, 2026-12-15).
+    fn none(&mut self, _view: View) -> u32 {
+        0
+    }
     fn sampler_unbiased(&mut self, s: &[u32; 4]) -> Result<u32, String> {
         self.sampler(s, false)
     }
@@ -1034,6 +1041,16 @@ impl<'a> Writer<'a> {
             // (An image its program reads only under a flag its word leaves off: none, `guard_images`.)
             if !self.guards.is_empty() && matches!(h.kind, HandleKind::Sampled { .. } | HandleKind::Storage { .. } | HandleKind::StorageMips { .. } | HandleKind::Sampled3dOr2d { .. }) && self.guarded_out(h.resource, c) {
                 out[at..at + h.dwords as usize].fill(0);
+                match h.kind {
+                    HandleKind::Sampled { dim, class, depth } => out[at] = reg.none(View { dim, class, depth, storage: false, mips: false }),
+                    HandleKind::Storage { dim, class } => out[at] = reg.none(View { dim, class, depth: false, storage: true, mips: false }),
+                    HandleKind::StorageMips { dim, class } => out[at] = reg.none(View { dim, class, depth: false, storage: true, mips: true }),
+                    HandleKind::Sampled3dOr2d { class, depth, cube } => {
+                        out[at] = reg.none(View { dim: if cube { ImageDim::CubeArray } else { ImageDim::D3 }, class, depth, storage: false, mips: false });
+                        out[at + 1] = reg.none(View { dim: ImageDim::D2, class, depth, storage: false, mips: false });
+                    }
+                    _ => {}
+                }
                 if self.spec.lod_stats {
                     out[(self.res_info + tl::RES_INFO_DWORDS * h.resource as u32) as usize] = 0;
                 }
@@ -1050,6 +1067,8 @@ impl<'a> Writer<'a> {
                         if self.spec.lod_stats && !storage {
                             out[(self.res_info + tl::RES_INFO_DWORDS * h.resource as u32) as usize] = lod_info(&t);
                         }
+                    } else {
+                        out[at] = reg.none(View { dim, class, depth, storage, mips });
                     }
                 }
                 HandleKind::Sampled3dOr2d { class, depth, cube } => {
@@ -1059,6 +1078,9 @@ impl<'a> Writer<'a> {
                         if self.spec.lod_stats {
                             out[(self.res_info + tl::RES_INFO_DWORDS * h.resource as u32) as usize] = lod_info(&t);
                         }
+                    } else {
+                        out[at] = reg.none(View { dim: if cube { ImageDim::CubeArray } else { ImageDim::D3 }, class, depth, storage: false, mips: false });
+                        out[at + 1] = reg.none(View { dim: ImageDim::D2, class, depth, storage: false, mips: false });
                     }
                 }
                 HandleKind::Sampler => {
@@ -1111,6 +1133,13 @@ impl<'a> Writer<'a> {
                     // (The entries' LOD-statistics information: main's 64 a table, the translated
                     // sampling of an entry past them counting nothing.)
                     let lod_at = (self.spec.lod_stats && self.plan.resources[h.resource].kind == ResKind::ImageTable).then(|| (tl::lod_info_offset(self.plan) + tl::IMAGE_TABLE_LEN * tl::table_slot(self.plan, h.resource)) as usize);
+                    // (Every slot first the none index of the table's view: an empty entry, one of
+                    // no image type, and the slots past the last entry read zeros of its kind.)
+                    let none = reg.none(View { dim, class, depth: false, storage: false, mips: false });
+                    if none != 0 {
+                        let slots = if long_tables() { TABLE_LEN } else { MAIN_TABLE_LEN } as usize;
+                        out[at..at + slots.min(h.dwords as usize)].fill(none);
+                    }
                     for k in 0..entries {
                         let mut t = [0u32; 8];
                         if !c.mem.read_site(base + 32 * k as u64, &mut t, 6) {

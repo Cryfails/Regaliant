@@ -431,6 +431,16 @@ impl Registry for IdRegistry {
     fn sampler_unbiased(&mut self, s: &[u32; 4]) -> Result<u32, String> {
         self.sampler_of(s, 2)
     }
+    // (A view of the all-zero T#, of the handle's kind and class: the executor makes it a view of
+    // zeros of that kind, `Reg::make_view`'s null T#.)
+    fn none(&mut self, view: View) -> u32 {
+        // (Multisampled views are none the executor makes: index 0, skipped, as before.)
+        if matches!(view.dim, rdna::translate::ImageDim::D2Msaa | rdna::translate::ImageDim::D2MsaaArray) {
+            return 0;
+        }
+        let z = [0u32; 8];
+        self.image_keyed(&z, &z, view).unwrap_or(0)
+    }
     fn address(&mut self, addr: u64, size: u64) -> Option<(u64, u64)> {
         reg_address(addr, size)
     }

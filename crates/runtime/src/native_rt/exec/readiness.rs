@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Priority {
     Pending(u64),
+    // A real draw requested this variant and can use its general form meanwhile.
+    Requested,
     Predicted(Option<Instant>),
     Optional,
 }
@@ -23,8 +25,12 @@ impl Priority {
         Self::Predicted(need.checked_sub(remaining))
     }
 
-    fn speculative(self) -> bool {
+    fn background(self) -> bool {
         !matches!(self, Self::Pending(_))
+    }
+
+    fn prediction(self) -> bool {
+        matches!(self, Self::Predicted(_) | Self::Optional)
     }
 }
 
@@ -115,7 +121,7 @@ pub(super) struct Queue<K, J, T> {
 pub(super) struct Claim<K, J> {
     pub(super) key: K,
     pub(super) job: J,
-    pub(super) background: bool,
+    priority: Priority,
     pub(super) trace: Trace,
 }
 
@@ -177,13 +183,13 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
             return true;
         }
         if let Some(entry) = s.running.get_mut(key) {
-            if !priority.speculative() && !entry.cancelled {
+            if !priority.background() && !entry.cancelled {
                 entry.expires = expires;
             }
             return true;
         }
         if let Some(entry) = s.ready.get_mut(key) {
-            if !priority.speculative()
+            if !priority.background()
                 && !entry.cancelled
                 && entry.expires.is_none_or(|until| now < until)
             {
@@ -212,7 +218,7 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
         if s.closed
             || bytes > self.limits.bytes
             || expires.is_some_and(|until| now >= until)
-            || (priority.speculative() && self.limits.speculative == 0)
+            || (priority.background() && self.limits.speculative == 0)
         {
             return false;
         }
@@ -231,7 +237,7 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
             let mut victims: Vec<_> = s
                 .queued
                 .iter()
-                .filter(|(_, e)| e.priority.speculative() && priority < e.priority)
+                .filter(|(_, e)| e.priority.background() && priority < e.priority)
                 .map(|(key, e)| (e.rank(), e.bytes, key.clone()))
                 .collect();
             victims.sort_unstable_by_key(|(rank, _, _)| std::cmp::Reverse(*rank));
@@ -304,11 +310,11 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
         let key = s
             .queued
             .iter()
-            .filter(|(_, e)| !e.stale(now) && (!e.priority.speculative() || allow_speculative))
+            .filter(|(_, e)| !e.stale(now) && (!e.priority.background() || allow_speculative))
             .min_by_key(|(_, e)| e.rank())
             .map(|(key, _)| key.clone())?;
         let mut entry = s.queued.remove(&key)?;
-        let background = entry.priority.speculative();
+        let background = entry.priority.background();
         s.speculative += background as usize;
         entry.trace.claimed = Some(now);
         s.running.insert(
@@ -324,7 +330,7 @@ impl<K: Clone + Eq + Hash, J, T> Queue<K, J, T> {
         Some(Claim {
             key,
             job: entry.job,
-            background,
+            priority: entry.priority,
             trace: entry.trace,
         })
     }
@@ -768,7 +774,7 @@ impl Job {
         key: &Key,
         f: &::native::exec::PipeFactory,
         scope: DeviceScope,
-        shared: &SharedBudget,
+        prediction_budget: Option<&SharedBudget>,
     ) -> Option<Completion> {
         use ::native::exec as vk_exec;
         if f.device().handle() != scope.device
@@ -795,12 +801,9 @@ impl Job {
                 let cycles = crate::gpu::threadcpu::own_cycles();
                 let a = inputs.first.program.get();
                 let (out, shared) = if let Some(desc) = &inputs.desc {
-                    // build_gfx may keep up to four stock helper libraries even if the final
-                    // link is discarded. Once this allowance is spent, use the stock demand path.
-                    let charge = if scope.libraries {
-                        Some(shared.reserve()?)
-                    } else {
-                        None
+                    let charge = match prediction_budget {
+                        Some(budget) => Some(budget.reserve()?),
+                        None => None,
                     };
                     let pixel = inputs
                         .pixel
@@ -913,8 +916,9 @@ fn warm_library(
     Some(())
 }
 
-/// Bound the stock helper libraries left behind by a worker build that never serves a draw.
-/// Successful publication repays its charge. A failed link can already have made libraries.
+/// A prediction can leave up to four libraries in the device cache even if its link fails
+/// or expires. Only publication repays that charge. Submitted draws already need their
+/// libraries and must still reach the workers when all prediction credits are spent.
 #[derive(Clone)]
 pub(super) struct SharedBudget(Arc<AtomicUsize>);
 
@@ -923,8 +927,12 @@ impl SharedBudget {
         Self(Arc::new(AtomicUsize::new(0)))
     }
 
-    fn permits(&self, libraries: bool, graphics: bool) -> bool {
-        !libraries || !graphics || self.0.load(Ordering::Relaxed) < 64
+    fn for_link(&self, libraries: bool, priority: Priority) -> Option<&Self> {
+        (libraries && priority.prediction()).then_some(self)
+    }
+
+    fn permits(&self, libraries: bool, graphics: bool, priority: Priority) -> bool {
+        !graphics || self.for_link(libraries, priority).is_none_or(|b| b.0.load(Ordering::Relaxed) < 64)
     }
 
     fn reserve(&self) -> Option<Self> {
@@ -1002,12 +1010,15 @@ impl Workers {
                         unsafe { OpenThread(THREAD_SET_INFORMATION, 0, GetCurrentThreadId()) };
                     let _ = crate::gpu::threadcpu::tsc_hz();
                     while let Some(claim) = queue.claim(index != 0) {
-                        super::set_priority(claim.background);
-                        if claim.background && !handle.is_null() {
+                        let low = claim.priority.background();
+                        super::set_priority(low);
+                        if low && !handle.is_null() {
                             background.lock().insert(claim.key.clone(), handle as usize);
                         }
-                        let out = claim.job.build(&claim.key, &f, scope, &shared);
-                        if claim.background && !handle.is_null() {
+                        // A queued prediction may have been promoted before this claim.
+                        let budget = shared.for_link(scope.libraries, claim.priority);
+                        let out = claim.job.build(&claim.key, &f, scope, budget);
+                        if low && !handle.is_null() {
                             background.lock().remove(&claim.key);
                         }
                         queue.complete(claim.key, out, Instant::now());
@@ -1042,8 +1053,8 @@ impl Workers {
         expires: Option<Instant>,
         by: u8,
     ) -> bool {
-        if self.threads.is_empty() || (priority.speculative() && !self.can_defer(&key))
-            || !self.can_link(&key) {
+        if self.threads.is_empty() || (priority.background() && !self.can_defer())
+            || !self.can_link(&key, priority) {
             return false;
         }
         let bytes = job.charge(&key);
@@ -1073,17 +1084,17 @@ impl Workers {
         }).collect()
     }
 
-    fn can_link(&self, key: &Key) -> bool {
+    fn can_link(&self, key: &Key, priority: Priority) -> bool {
         let graphics = matches!(key, Key::Pipeline(v) if matches!(v.as_ref(), Variant::Gfx { .. }));
-        self.shared.permits(self.scope.libraries, graphics)
+        self.shared.permits(self.scope.libraries, graphics, priority)
     }
 
-    pub(super) fn can_defer(&self, key: &Key) -> bool {
-        self.threads.len() > 1 && self.queue.limits.speculative != 0 && self.can_link(key)
+    pub(super) fn can_defer(&self) -> bool {
+        self.threads.len() > 1 && self.queue.limits.speculative != 0
     }
 
     pub(super) fn can_forecast(&self, key: &Key) -> bool {
-        self.can_defer(key)
+        self.can_defer() && self.can_link(key, Priority::Optional)
             && Job::Saved.charge(key) <= self.queue.limits.bytes
     }
 
@@ -1269,16 +1280,48 @@ mod tests {
     }
 
     #[test]
-    fn link_exhaustion_leaves_compute_and_whole_pipelines_available() {
+    fn spent_prediction_credits_never_block_submitted_or_requested_links() {
         let budget = SharedBudget::new();
         let mut charges: Vec<_> = (0..64).map(|_| budget.reserve().unwrap()).collect();
         assert!(budget.reserve().is_none());
-        assert!(!budget.permits(true, true));
-        assert!(budget.permits(true, false));
-        assert!(budget.permits(false, true));
+        for p in [Priority::Optional, Priority::Predicted(Some(Instant::now()))] {
+            assert!(!budget.permits(true, true, p));
+            assert!(budget.for_link(true, p).unwrap().reserve().is_none());
+            assert!(budget.permits(true, false, p));
+            assert!(budget.permits(false, true, p));
+            assert!(budget.for_link(false, p).is_none());
+        }
+        for p in [Priority::Pending(42), Priority::Requested] {
+            assert!(budget.permits(true, true, p));
+            assert!(budget.for_link(true, p).is_none());
+        }
         charges.pop().unwrap().mark_used();
-        assert!(budget.permits(true, true));
+        assert!(budget.permits(true, true, Priority::Optional));
         assert!(budget.reserve().is_some());
+    }
+
+    #[test]
+    fn promoted_links_use_the_claim_priority_and_keep_an_urgent_worker_free() {
+        let q = TestQueue::new(limits(2));
+        let now = Instant::now();
+        let budget = SharedBudget::new();
+        let prediction = Priority::Predicted(Some(now));
+        assert!(q.offer(1, 1, 1, prediction, None, now, 2));
+        assert!(q.offer(2, 2, 1, Priority::Optional, None, now, 3));
+        assert!(q.promote(&2, Priority::Requested, None, now));
+        assert!(next(&q, now, false).is_none());
+        let variant = next(&q, now, true).unwrap();
+        assert_eq!((variant.key, variant.priority), (2, Priority::Requested));
+        assert!(budget.for_link(true, variant.priority).is_none());
+        assert!(next(&q, now, true).is_none());
+        assert!(q.promote(&1, Priority::Pending(7), None, now));
+        let urgent = next(&q, now, false).unwrap();
+        assert_eq!((urgent.key, urgent.priority), (1, Priority::Pending(7)));
+        assert!(budget.for_link(true, urgent.priority).is_none());
+        q.complete(urgent.key, Some(1), now);
+        q.complete(variant.key, Some(2), now);
+        assert!(matches!(q.take(&1, Duration::ZERO), Take::Ready(1, _)));
+        assert!(matches!(q.take(&2, Duration::ZERO), Take::Ready(2, _)));
     }
 
     #[test]

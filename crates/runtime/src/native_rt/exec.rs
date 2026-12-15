@@ -3373,10 +3373,14 @@ impl Prebuild {
     /// A general or single form is temporary. If a worker cannot take the
     /// preferred form, let stock demand build it instead of deferring forever.
     fn defer(&self, key: PreKey, make: impl FnOnce() -> Inputs) -> bool {
-        if !self.workers.can_defer(&key) {
+        if !self.workers.can_defer() {
             return self.workers.queue.contains(&key);
         }
-        self.offer(key.clone(), Priority::Optional, 3, make) || self.workers.queue.contains(&key)
+        let priority = match &key {
+            PreKey::Pipeline(v) if matches!(v.as_ref(), Variant::Gfx { .. }) => Priority::Requested,
+            _ => Priority::Optional,
+        };
+        self.offer(key.clone(), priority, 3, make) || self.workers.queue.contains(&key)
     }
 
     fn take(&mut self, key: &PreKey, inputs: &Inputs, ex: &Exec, first_use: Instant)

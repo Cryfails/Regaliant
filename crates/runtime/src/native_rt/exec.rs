@@ -3257,6 +3257,20 @@ fn wave_sg_max() -> usize {
     *N.get_or_init(|| std::env::var("DS_NATIVE_WAVESG_MAX_INSTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3000))
 }
 
+fn voted_wave_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_VOTED_WAVE").as_deref() != Ok("0"))
+}
+
+fn prefer_whole_wave(spec: &mut rdna::translate::Spec, enabled: bool) {
+    if enabled && spec.wave_sg && spec.wave64
+        && spec.cs_local_size.into_iter().try_fold(1u32, u32::checked_mul) == Some(64)
+    {
+        spec.per_lane = false;
+        spec.lane_votes = false;
+    }
+}
+
 fn live_compute_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, classes: &[(usize, rdna::translate::NumClass)], batched: bool, part: bool) -> rdna::translate::Spec {
     let mut spec = cs_spec(prog, wave64, local, rsrc2, classes, batched, part);
     if let Some((h, pc, reg)) = probe_spec() {
@@ -3279,6 +3293,10 @@ pub(super) fn cs_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, cl
     // subgroup of the device is 32 wide, `gpu::WAVE_SG`, NATIVE-DESIGN.md 10; up to
     // `wave_sg_max` instructions long.)
     spec.wave_sg = ::native::gpu::WAVE_SG.load(Ordering::Relaxed) && prog.insts.len() <= wave_sg_max();
+    // Let the translator choose whole-wave lockstep for these single-wave programs.
+    if prog.voted_wave_candidate {
+        prefer_whole_wave(&mut spec, voted_wave_on());
+    }
     // (The lean loads, `Spec::lean_loads`: the scalar loads of the programs run as one subgroup
     // or per lane read whole, on by default since 2026-12-08; `DS_NATIVE_LEAN_LOADS=0` the
     // earlier form, for A/Bs.)
@@ -27707,6 +27725,40 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
 mod tests {
     use super::{AheadFilter, Duration, Instant, Need, Pages, Prediction, Rule, SPAN_BASE, TOUCH_SHIFT,
         Variant, busy_pages, labels, mirror_schedule, pipeline_key, saved_gpu_ms, wait_matches};
+
+    #[test]
+    fn voted_wave_switch_only_changes_a_full_wave64_on_a_supported_device() {
+        use rdna::translate::Stage;
+
+        let mut spec = ::native::compile::native_spec_plain(Stage::Compute);
+        spec.per_lane = true;
+        spec.lane_votes = true;
+        spec.wave_sg = true;
+        spec.cs_local_size = [8, 4, 2];
+        let mut expected = spec.clone();
+        expected.per_lane = false;
+        expected.lane_votes = false;
+        let mut selected = spec.clone();
+        super::prefer_whole_wave(&mut selected, true);
+        assert_eq!(selected, expected);
+
+        for (enabled, wave_sg, wave64, local) in [
+            (false, true, true, [64, 1, 1]),
+            (true, false, true, [64, 1, 1]),
+            (true, true, false, [64, 1, 1]),
+            (true, true, true, [32, 1, 1]),
+            (true, true, true, [128, 1, 1]),
+            (true, true, true, [64, 0, 1]),
+            (true, true, true, [u32::MAX, u32::MAX, 64]),
+        ] {
+            spec.wave_sg = wave_sg;
+            spec.wave64 = wave64;
+            spec.cs_local_size = local;
+            let mut unchanged = spec.clone();
+            super::prefer_whole_wave(&mut unchanged, enabled);
+            assert_eq!(unchanged, spec);
+        }
+    }
 
     #[test]
     fn walk_stream_joined_draws_and_exact_tail() {

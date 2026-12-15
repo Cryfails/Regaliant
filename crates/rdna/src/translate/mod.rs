@@ -895,8 +895,7 @@ pub struct Output {
     /// `Spec::batched`: the SGPR data binding is the whole ring and the push
     /// constant at byte 0 the dword offset of the workgroups' table.
     pub batched: bool,
-    /// Lane-dependent branches lockstep mode decided without a vote
-    /// (`masked_skip`).
+    /// Lane-dependent branches decided without a vote.
     pub masked_skips: u32,
     /// The lane model translated (statistics): lockstep, and wave-mask mode
     /// within it.
@@ -1143,6 +1142,9 @@ pub(crate) struct T<'a> {
     /// Inside a lane guard (`emit_block_body`): this lane is active, so
     /// register writes need no select and `active` is true.
     pub lane_guard: bool,
+    /// Structured EXECZ fallthrough block start -> join PC. The same entry
+    /// selects the unconditional fallthrough and the guard for its body.
+    execz_guards: HashMap<u32, u32>,
     /// Lane-dependent branches decided without a vote (`masked_skip`).
     pub masked_skips: u32,
     /// Inside a lane guard, for the current block only (values made in a
@@ -3166,6 +3168,7 @@ fn translate_inner(code: &[Inst], plan: &Plan, spec: &Spec, native: Option<nativ
         sync_steps: None,
         lds_state: 0,
         lane_guard: false,
+        execz_guards: HashMap::default(),
         masked_skips: 0,
         vcache: HashMap::default(),
         bitcasts: HashMap::default(),
@@ -4195,6 +4198,35 @@ pub(crate) fn masked_skip(code: &[Inst], k: usize) -> Option<bool> {
     code[k + 1..].iter().take_while(|i| i.pc < target).all(exec_masked).then_some(taken)
 }
 
+/// An EXECZ vote is redundant if every participating lane can reach the
+/// join through a single block that does work only for its own active lane.
+fn execz_guards(code: &[Inst], starts: &BTreeSet<u32>) -> HashMap<u32, u32> {
+    let targets: crate::HashSet<_> = code.iter().filter_map(Inst::branch_target).collect();
+    let mut guards = HashMap::default();
+    for (k, ins) in code.iter().enumerate() {
+        if ins.name() != Some("s_cbranch_execz") {
+            continue;
+        }
+        let (Some(target), Some(first)) = (ins.branch_target(), code.get(k + 1)) else { continue };
+        // A target at the first instruction is an extra entry. A target in
+        // the middle (or any other split) makes the next block start earlier.
+        if targets.contains(&first.pc) || starts.range(first.pc..).nth(1) != Some(&target) {
+            continue;
+        }
+        let run = &code[k + 1..];
+        let len = run.partition_point(|i| i.pc < target);
+        if len >= LANE_GUARD_MIN && run.get(len).is_some_and(|i| i.pc == target)
+            && run[..len].iter().all(|i| {
+                // This comparison samples at level zero and emits no LOD statistics.
+                lane_local(i) || matches!(i.name(), Some("s_waitcnt" | "s_nop" | "image_sample_c_lz"))
+            })
+        {
+            guards.insert(first.pc, target);
+        }
+    }
+    guards
+}
+
 fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
     // LDS accesses of other blocks are unknown here.
     tr.lds_state = 3;
@@ -4203,6 +4235,7 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
     let mut first = None;
     // The end (exclusive index) of the lane-guarded run being translated.
     let mut guarded_until = 0usize;
+    let guard_block = tr.execz_guards.get(&start) == Some(&end);
     for (k, ins) in code.iter().enumerate() {
         if ins.pc < start || ins.pc >= end {
             continue;
@@ -4212,11 +4245,16 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
         }
         let first = *first.get_or_insert(k);
         tr.cur_pc = ins.pc;
-        if tr.spec.lane_guards && lane_local(ins) {
-            let mut j = k;
-            while j < code.len() && code[j].pc < end && lane_local(&code[j]) && !code[j].is_endpgm() && code[j].branch_target().is_none() {
-                j += 1;
-            }
+        if guard_block || (tr.spec.lane_guards && lane_local(ins)) {
+            let j = if guard_block {
+                code.partition_point(|i| i.pc < end)
+            } else {
+                let mut j = k;
+                while j < code.len() && code[j].pc < end && lane_local(&code[j]) && !code[j].is_endpgm() && code[j].branch_target().is_none() {
+                    j += 1;
+                }
+                j
+            };
             if j - k >= LANE_GUARD_MIN {
                 let run = &code[k..j];
                 let mut body = |tr: &mut T| {
@@ -4263,7 +4301,11 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
             // (Wave-mask mode with `DS_EXEC_PARTIAL=1` too: EXEC may then be
             // partial there.)
             let decide = masked_skip_on() && tr.lockstep && if tr.wave_masks { crate::wavemask::exec_partial() } else { tr.uniformity.divergent_branches.contains(&ins.pc) };
-            let skip = decide.then(|| masked_skip(code, k)).flatten();
+            let skip = if tr.execz_guards.get(&next_pc) == Some(&target) {
+                Some(false)
+            } else {
+                decide.then(|| masked_skip(code, k)).flatten()
+            };
             let cond = match skip {
                 Some(taken) => {
                     tr.masked_skips += 1;
@@ -4337,6 +4379,13 @@ fn loop_ranges(code: &[Inst], starts: &BTreeSet<u32>) -> Option<Vec<(u32, u32)>>
 /// Structured control flow (see the module documentation): the blocks of
 /// [lo, hi) in address order, loops as structured loops.
 fn emit_structured(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(u32, u32)]) -> R<()> {
+    let spec = tr.spec;
+    if spec.stage == Stage::Compute && spec.per_lane && spec.lane_votes && spec.lane_guards
+        && !tr.lockstep && !tr.wave_masks && !tr.w2
+        && spec.probe.is_none() && spec.dump.is_none() && !spec.exec_counts
+    {
+        tr.execz_guards = execz_guards(code, starts);
+    }
     let first = code[0].pc;
     let s0 = tr.u(first);
     ok(tr.b.store(tr.pc_var, s0, None, []))?;
@@ -6498,6 +6547,74 @@ mod tests {
         let after = translate(&code, &plan, &spec).unwrap();
         assert!(!after.wave_sg);
         assert_eq!(before.spirv, after.spirv);
+    }
+
+    #[test]
+    fn execz_lane_guard_requires_a_single_entry_and_lane_local_work() {
+        let mov = 0x7e06_0281;
+        let end = 0xbf81_0000;
+        let eligible = |words: &[u32]| {
+            let code = crate::decode_program(words).unwrap();
+            !execz_guards(&code, &block_starts(&code)).is_empty()
+        };
+        assert!(eligible(&[0xbf88_0003, mov, mov, mov, end]));
+        // A cross-lane read retains the voted EXECZ.
+        assert!(!eligible(&[0xbf88_0003, mov, 0x7e10_0500, mov, end]));
+        // Either of these SCC edges gives the fallthrough a second entry.
+        for extra_entry in [0xbf84_0001, 0xbf84_0002] {
+            assert!(!eligible(&[extra_entry, 0xbf88_0003, mov, mov, mov, end]));
+        }
+    }
+
+    #[test]
+    fn structured_execz_guards_explicit_comparison_sample() {
+        use rspirv::spirv::Op;
+        let words = [
+            0x7c02_0280, // v_cmp_lt_f32 vcc, 0, v1
+            0xbe8c_246a, // s_and_saveexec_b64 s[12:13], vcc
+            0xbf88_0004, // s_cbranch_execz over the ALU, sample and wait
+            0x7e06_0281, // v_mov_b32 v3, 1
+            (0x3c << 26) | (0x2f << 18) | (1 << 8) | (1 << 3), // image_sample_c_lz, 2D
+            (4 << 8) | (2 << 21), // v4, v[0:2], s[0:7], s[8:11]
+            0xbf8c_0000, // s_waitcnt
+            0xbf81_0000, // s_endpgm
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 12, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 12;
+        spec.per_lane = true;
+        spec.lane_votes = true;
+        spec.resources = plan.resources.iter().map(|r| match r.kind {
+            ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: true },
+            ResKind::Sampler => ResSpec::Sampler,
+            _ => unreachable!(),
+        }).collect();
+        for dispatcher in [false, true] {
+            spec.force_dispatcher = dispatcher;
+            let out = translate(&code, &plan, &spec).unwrap();
+            let module = rspirv::dr::load_words(&out.spirv).unwrap();
+            let count = |op: Op| module.functions.iter()
+                .flat_map(|f| &f.blocks).flat_map(|b| &b.instructions)
+                .filter(|i| i.class.opcode == op).count();
+            assert_eq!(out.masked_skips, (!dispatcher) as u32);
+            assert_eq!(count(Op::GroupNonUniformAll), dispatcher as usize);
+            assert_eq!(count(Op::ImageSampleDrefExplicitLod), 1);
+            if !dispatcher {
+                let blocks = &module.functions[0].blocks;
+                let sample = blocks.iter().find(|b| b.instructions.iter()
+                    .any(|i| i.class.opcode == Op::ImageSampleDrefExplicitLod)).unwrap();
+                let label = sample.label.as_ref().unwrap().result_id.unwrap();
+                assert!(blocks.iter().any(|b| {
+                    let branch = b.instructions.last().unwrap();
+                    branch.class.opcode == Op::BranchConditional
+                        && branch.operands[1].unwrap_id_ref() == label
+                        && b.instructions.iter().any(|i| {
+                            i.class.opcode == Op::INotEqual && i.result_id == Some(branch.operands[0].unwrap_id_ref())
+                        })
+                }), "the sample runs inside the EXEC lane guard");
+            }
+        }
     }
 
     /// The wave as one subgroup: a compare of each lane against vcc_lo that writes VCC reads the

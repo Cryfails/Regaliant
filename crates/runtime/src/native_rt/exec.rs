@@ -9159,7 +9159,7 @@ fn compare(func: u32, v: u64, r: u64) -> bool {
     }
 }
 
-fn guest_value(a: u64, wide: bool) -> Option<u64> {
+pub(super) fn guest_value(a: u64, wide: bool) -> Option<u64> {
     if !readable(a, if wide { 8 } else { 4 }) {
         return None;
     }

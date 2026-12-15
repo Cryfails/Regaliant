@@ -4014,7 +4014,19 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                         }
                         let (groups, initiator) = match c {
                             Command::Dispatch { groups, initiator } => (::native::exec::Groups::Direct(groups), initiator),
-                            Command::DispatchIndirect { addr, initiator } => (::native::exec::Groups::Indirect(addr), initiator),
+                            Command::DispatchIndirect { addr, initiator } => {
+                                // (Arguments outside guest memory: the queue's SET_BASE bases named,
+                                // so the next one shows whether the base was never set (the offset
+                                // alone) or the packet's address word lost its high half: W7's
+                                // 0x817b000 and 0x4008ecff20 beside the guest's 0x10xxxxxxxx.)
+                                if super::exec::guest_value(addr, false).is_none() {
+                                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                                        crate::warn!("native shadow: queue {queue:#x}'s indirect dispatch reads its arguments at {addr:#x}, outside guest memory: the queue's SET_BASE bases {:#x?}", ds.bases);
+                                    }
+                                }
+                                (::native::exec::Groups::Indirect(addr), initiator)
+                            }
                             _ => unreachable!(),
                         };
                         let local = dispatch_local(&regs);

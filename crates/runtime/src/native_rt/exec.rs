@@ -7686,14 +7686,6 @@ fn stencil_probe_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_STENCIL_PROBE").ok().as_deref() == Some("1"))
 }
 
-/// The machine's physical memory in MiB (None if unknown).
-fn total_phys_mib() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys >> 20)
-}
-
 /// The machine's available physical memory and available commit in MiB
 /// (None if unknown).
 fn avail_mib() -> Option<(u64, u64)> {
@@ -8345,9 +8337,8 @@ static WS_CAP: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64
 
 /// The working set's governor (the user, 2026-12-06 evening: the runs go on and measure while the
 /// user's other programs use the PC, and the suite's stops for free memory stood in the way; a
-/// 16 GB PC, most players', has less to spare). On by default, its ceiling the PC's memory
-/// (`DS_NATIVE_WS_MAX_MIB=<n>` a lower one, `=0` off: the executor then sits out frames under
-/// `LOW_MEMORY_MIB` available, the picture held, as before). It keeps `DS_NATIVE_WS_KEEP_MIB` (default 3072) of the PC's memory
+/// 16 GB PC, most players', has less to spare). Off by default since 2026-12-15 (`WsGov::new`);
+/// `DS_NATIVE_WS_MAX_MIB=<n>` (tests) turns it on with that ceiling. It keeps `DS_NATIVE_WS_KEEP_MIB` (default 3072) of the PC's memory
 /// available to the other programs: under that the cap comes down at once to this process's
 /// working set less the shortfall and 256 MiB (never under the floor: 4 GiB, or the imports'
 /// locked pages and 2 GiB more), Windows taking our least recently used pages out; with 2 GiB
@@ -8363,10 +8354,14 @@ struct WsGov {
 
 impl WsGov {
     fn new() -> Option<WsGov> {
+        // (Off unless asked for, from 2026-12-15: a hard cap squeezed the game in front below what
+        // it uses each frame whenever the PC had under 3 GB to spare, the pages it took out read
+        // back from the page file on a 16 GB PC: an RTX 3060 player's 200,000-400,000 page faults
+        // a second, an RTX 5080 player's Reflex latency 24 to 138 ms. Windows trims the idle
+        // programs and our cold pages itself. Alone mode never sits out frames for memory.)
         let max = match std::env::var("DS_NATIVE_WS_MAX_MIB").ok().and_then(|v| v.parse::<u64>().ok()) {
             Some(m) if m >= 1024 => m,
-            Some(_) => return None,
-            None => total_phys_mib()?,
+            _ => return None,
         };
         let keep = std::env::var("DS_NATIVE_WS_KEEP_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(3072u64);
         if let Err(e) = set_ws_max(max) {

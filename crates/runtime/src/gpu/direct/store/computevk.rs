@@ -22,6 +22,7 @@ use super::vulkan::Aligned;
 use super::{BinaryHeader, PsFacts, bindings_hash, read_store_binary, recipe, write_binary};
 use crate::gpu::native_pass::direct::device::Device;
 use crate::gpu::native_pass::direct::shaders::Interface;
+use crate::gpu::native_pass::direct::work;
 use crate::gpu::vk as runtime_vk;
 use ash::vk;
 use std::collections::BTreeSet;
@@ -860,21 +861,26 @@ fn live_compute_rebuilds_only_a_rejected_binary() {
 
 /// The object of a stored program from its saved binary (checked against the record).
 fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, program: &ComputeProgram) -> Result<ComputeObject, Refusal> {
-    reload_with_rows_timed(c, d, folder, program, &mut [0; 3], false, None).map(|(object, _)| object)
+    reload_with_rows_timed(c, d, folder, program, &mut [0; 3], false, false, None).map(|(object, _)| object)
 }
 
 /// `reload`, and the recipe rows the binary holds (read, and validated against the record by `recipe::validate`), with its time
 /// split into `us`: the binary file read, the recipe check, the driver's object creation.
 fn reload_with_rows_timed(
-    c: &runtime_vk::Ctx, d: &Device, folder: &Folder, program: &ComputeProgram, us: &mut [u128; 3], rebuild_rejected: bool,
+    c: &runtime_vk::Ctx, d: &Device, folder: &Folder, program: &ComputeProgram, us: &mut [u128; 3], rebuild_rejected: bool, spirv: bool,
     mut timings: Option<&mut LoadTimings>,
 ) -> Result<(ComputeObject, Vec<recipe::RecipeRow>), Refusal> {
-    let (rows, binary) = reload_checked(c, folder, program, us, timings.as_deref_mut())?;
+    let (rows, binary) = reload_checked(c, folder, program, us, timings.as_deref_mut(), !spirv)?;
     let t = Instant::now();
-    let aligned = Aligned::from_bytes(&binary);
-    // Only the aligned copy is read from here on; free the payload before the long driver call.
-    drop(binary);
-    let made = reload_create(c, d, folder, program, &aligned, rebuild_rejected, timings);
+    let made = if spirv {
+        drop(binary);
+        reload_spirv(c, d, folder, program, timings)
+    } else {
+        let aligned = Aligned::from_bytes(&binary);
+        // Only the aligned copy is read from here on; free the payload before the long driver call.
+        drop(binary);
+        reload_create(c, d, folder, program, &aligned, rebuild_rejected, timings)
+    };
     us[2] = t.elapsed().as_micros();
     made.map(|object| (object, rows))
 }
@@ -882,7 +888,7 @@ fn reload_with_rows_timed(
 /// The checks of a stored binary before any object is made (`reload_with_rows_timed` without its driver call): the file read, the recipe check and
 /// the module check, the first two intervals going into `us`. Returns the recipe rows and the binary.
 fn reload_checked(
-    c: &runtime_vk::Ctx, folder: &Folder, program: &ComputeProgram, us: &mut [u128; 3], mut timings: Option<&mut LoadTimings>,
+    c: &runtime_vk::Ctx, folder: &Folder, program: &ComputeProgram, us: &mut [u128; 3], mut timings: Option<&mut LoadTimings>, check_module: bool,
 ) -> Result<(Vec<recipe::RecipeRow>, Vec<u8>), Refusal> {
     let t = Instant::now();
     let leaf = LoadPhase::BinaryPath.measure(timings.as_deref_mut(), || folder.stage_file(program.id(), "cs", "bin"));
@@ -898,8 +904,7 @@ fn reload_checked(
         let spec = program.cs.key_spec().map_err(|e| Refusal::with(refusal::RECIPE_DIFFERS, e))?;
         recipe::validate(&rows, &spec, &program.cs, &program.recipe_bindings()).map_err(|e| Refusal::with(refusal::RECIPE_DIFFERS, e))
     })?;
-    let offer = crate::gpu::offer::shader_current();
-    if let Some(offer) = offer {
+    if check_module && let Some(offer) = crate::gpu::offer::shader_current() {
         LoadPhase::ModuleCheck.measure(timings.as_deref_mut(), || folder.check_module(program.id(), "cs", program.cs.spirv_hash, offer))
             .map_err(Refusal::new)?;
     }
@@ -913,16 +918,32 @@ fn reload_create(
     c: &runtime_vk::Ctx, d: &Device, folder: &Folder, program: &ComputeProgram, aligned: &Aligned, rebuild_rejected: bool,
     mut timings: Option<&mut LoadTimings>,
 ) -> Result<ComputeObject, Refusal> {
-    let offer = crate::gpu::offer::shader_current();
-    let made = create(c, d, program, vk::ShaderCodeTypeEXT::BINARY, aligned.bytes(), timings.as_deref_mut());
+    let made = create(c, d, program, vk::ShaderCodeTypeEXT::BINARY, aligned.bytes(), timings.as_deref_mut())
+        .inspect(|object| note_loaded_shader(object, vk::ShaderCodeTypeEXT::BINARY));
     rebuild_rejected_compute(made, rebuild_rejected, || {
         if let Some(timings) = timings.as_deref_mut() {
             timings.retries += 1;
         }
-        let words = LoadPhase::RetryModule.measure(timings.as_deref_mut(), || folder.spirv_words(program.id(), "cs", program.cs.spirv_hash, offer))
-            .map_err(Refusal::new)?;
-        create(c, d, program, vk::ShaderCodeTypeEXT::SPIRV, words_as_bytes(&words), timings)
+        reload_spirv(c, d, folder, program, timings)
     })
+}
+
+/// Both the diagnostic load and the existing incompatibility retry consume the
+/// recipient's checked module, even when its recipe shipped with a donor binary.
+fn reload_spirv(
+    c: &runtime_vk::Ctx, d: &Device, folder: &Folder, program: &ComputeProgram, mut timings: Option<&mut LoadTimings>,
+) -> Result<ComputeObject, Refusal> {
+    let offer = crate::gpu::offer::shader_current();
+    let words = LoadPhase::RetryModule.measure(timings.as_deref_mut(), || folder.spirv_words(program.id(), "cs", program.cs.spirv_hash, offer))
+        .map_err(Refusal::new)?;
+    create(c, d, program, vk::ShaderCodeTypeEXT::SPIRV, words_as_bytes(&words), timings)
+        .inspect(|object| note_loaded_shader(object, vk::ShaderCodeTypeEXT::SPIRV))
+}
+
+fn note_loaded_shader(object: &ComputeObject, code: vk::ShaderCodeTypeEXT) {
+    if object.shader != vk::ShaderEXT::null() {
+        work::store_shaders_created(vk::ShaderStageFlags::COMPUTE, code, 1);
+    }
 }
 
 /// Builds every shape of `input`'s `compute` directory into `store` (records) and `folder` (binaries). One
@@ -1052,7 +1073,7 @@ pub(super) fn load_observing(
     loaded: impl FnMut(u64, vk::ShaderEXT, &[u32]),
 ) -> Result<(ComputeIndex, LoadReport), String> {
     let (programs, census) = compute::load_programs(store)?;
-    load_with(c, d, programs, census, false, super::startup::load_threads(),
+    load_with(c, d, programs, census, false, false, super::startup::load_threads(),
         &|_| Ok(Folder { dir: folder.dir.clone(), identity: folder.identity.clone() }), loaded)
 }
 
@@ -1074,6 +1095,7 @@ pub(super) fn load_shared_observing(
     c: &runtime_vk::Ctx, d: &Device, root: &super::shared::SharedRoot, keys: &BTreeSet<u64>, trusted: bool, rebuild_rejected: bool, threads: usize,
     loaded: impl FnMut(u64, vk::ShaderEXT, &[u32]),
 ) -> Result<(ComputeIndex, LoadReport), String> {
+    let spirv = super::startup::store_spirv();
     let mut timings = (trusted && std::env::var_os("DS_COMPUTE_LOAD_TIMING").is_some_and(|value| value == "1"))
         .then(|| Mutex::new(LoadTimings::default()));
     let start = Instant::now();
@@ -1081,13 +1103,13 @@ pub(super) fn load_shared_observing(
     let paths_us = start.elapsed().as_micros();
     let path_count = paths.len();
     let (mut out, records) = if trusted {
-        let batching = batch::BatchStats::new(batch::load_batch_size_of(std::env::var("DS_COMPUTE_LOAD_BATCH").ok().as_deref()));
-        let out = load_trusted(c, d, paths, rebuild_rejected, threads, &|id| root.entry_folder(id), loaded, timings.as_ref(), batching.enabled().then_some(&batching))?;
+        let batching = batch::BatchStats::new(batch::load_batch_size(spirv));
+        let out = load_trusted(c, d, paths, rebuild_rejected, spirv, threads, &|id| root.entry_folder(id), loaded, timings.as_ref(), batching.enabled().then_some(&batching))?;
         batching.log();
         (out, compute::RecordPhases::default())
     } else {
         let (programs, census, records) = compute::load_programs_timed(paths.into_iter().map(|(_, path)| path).collect(), threads)?;
-        (load_with(c, d, programs, census, rebuild_rejected, threads, &|id| root.entry_folder(id), loaded)?, records)
+        (load_with(c, d, programs, census, rebuild_rejected, spirv, threads, &|id| root.entry_folder(id), loaded)?, records)
     };
     if !trusted {
         out.1.count_unread_records(path_count);
@@ -1229,7 +1251,7 @@ fn finish_entry(
     }
 }
 
-fn load_trusted(c: &runtime_vk::Ctx, d: &Device, paths: Vec<(u64, std::path::PathBuf)>, rebuild_rejected: bool, threads: usize, folder_of: FolderOf<'_>,
+fn load_trusted(c: &runtime_vk::Ctx, d: &Device, paths: Vec<(u64, std::path::PathBuf)>, rebuild_rejected: bool, spirv: bool, threads: usize, folder_of: FolderOf<'_>,
     mut loaded: impl FnMut(u64, vk::ShaderEXT, &[u32]),
     totals: Option<&Mutex<LoadTimings>>,
     batching: Option<&batch::BatchStats>,
@@ -1245,7 +1267,7 @@ fn load_trusted(c: &runtime_vk::Ctx, d: &Device, paths: Vec<(u64, std::path::Pat
         let mut timings = totals.map(|_| LoadTimings::default());
         let out = (|| -> Result<Loaded, (u64, Refusal)> {
             let (id, program, folder) = trusted_record(*expected, path, folder_of, timings.as_mut())?;
-            let (object, rows) = reload_with_rows_timed(c, d, &folder, &program, &mut parts, rebuild_rejected, timings.as_mut())
+            let (object, rows) = reload_with_rows_timed(c, d, &folder, &program, &mut parts, rebuild_rejected, spirv, timings.as_mut())
                 .map_err(|r| (id, r))?;
             finish_entry(c, d, id, program, object, rows)
         })();
@@ -1321,7 +1343,7 @@ fn load_trusted(c: &runtime_vk::Ctx, d: &Device, paths: Vec<(u64, std::path::Pat
 }
 
 fn load_with(
-    c: &runtime_vk::Ctx, d: &Device, programs: Vec<Lowered>, census: Census, rebuild_rejected: bool, threads: usize, folder_of: FolderOf<'_>,
+    c: &runtime_vk::Ctx, d: &Device, programs: Vec<Lowered>, census: Census, rebuild_rejected: bool, spirv: bool, threads: usize, folder_of: FolderOf<'_>,
     mut loaded: impl FnMut(u64, vk::ShaderEXT, &[u32]),
 ) -> Result<(ComputeIndex, LoadReport), String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1336,7 +1358,7 @@ fn load_with(
         let start = Instant::now();
         let mut parts = [0u128; 3];
         let out = folder_of(lowered.program.id()).map_err(|e| e.to_string())
-            .map(|folder| reload_with_rows_timed(c, d, &folder, &lowered.program, &mut parts, rebuild_rejected, None).map(|(object, _)| object));
+            .map(|folder| reload_with_rows_timed(c, d, &folder, &lowered.program, &mut parts, rebuild_rejected, spirv, None).map(|(object, _)| object));
         let n = done.fetch_add(1, Ordering::Relaxed) + 1;
         if n % step == 0 || n == total {
             progress("compute", n, total);

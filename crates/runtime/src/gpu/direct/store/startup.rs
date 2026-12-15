@@ -62,6 +62,38 @@ pub(in crate::gpu) fn enabled() -> bool {
     PATHS.get().is_some()
 }
 
+fn game_store_startup() -> bool {
+    // Store preparation also calls load_whole to prove its binaries. It has no
+    // loaded main module. The device's tool flag alone cannot identify a game.
+    crate::loader::main_module().is_some() && crate::gpu::native_frame::selected()
+}
+
+fn store_spirv_requested(game_startup: bool, value: Option<&std::ffi::OsStr>) -> bool {
+    game_startup && value == Some(std::ffi::OsStr::new("1"))
+}
+
+pub(super) fn store_spirv() -> bool {
+    static REQUESTED: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
+    store_spirv_requested(game_store_startup(), REQUESTED.get_or_init(|| std::env::var_os("DS_NATIVE_STORE_SPIRV")).as_deref())
+}
+
+fn log_store_shaders() {
+    if game_store_startup() {
+        super::super::work::log_store_shaders(store_spirv());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_store_shader_mode_requires_exactly_one() {
+    use std::ffi::OsStr;
+    assert!(store_spirv_requested(true, Some(OsStr::new("1"))));
+    assert!(!store_spirv_requested(false, Some(OsStr::new("1"))));
+    for value in [None, Some(""), Some("0"), Some("true"), Some(" 1")] {
+        assert!(!store_spirv_requested(true, value.map(OsStr::new)));
+    }
+}
+
 /// The saved-frame replay's compute programs (lane F2's store form): the records and driver binaries of the
 /// configured store, loaded with no compile.
 pub(in crate::gpu) fn load_saved_compute(
@@ -81,6 +113,15 @@ pub(in crate::gpu) fn load_shared_compute(
 }
 
 pub(in crate::gpu) fn load_shared_compute_observing(
+    c: &runtime_vk::Ctx, shared_root: &Path, keys: &super::shared::KeyList, trusted: bool, rebuild_rejected: bool, threads: usize,
+    loaded: impl FnMut(u64, ash::vk::ShaderEXT, &[u32]),
+) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport), String> {
+    let result = load_shared_compute_inner(c, shared_root, keys, trusted, rebuild_rejected, threads, loaded);
+    log_store_shaders();
+    result
+}
+
+fn load_shared_compute_inner(
     c: &runtime_vk::Ctx, shared_root: &Path, keys: &super::shared::KeyList, trusted: bool, rebuild_rejected: bool, threads: usize,
     loaded: impl FnMut(u64, ash::vk::ShaderEXT, &[u32]),
 ) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport), String> {
@@ -110,7 +151,8 @@ pub(in crate::gpu) fn whole_set_record(
 }
 
 /// The whole-set proof used by preparation and live startup. Both load the exact manifest
-/// without recompiling rejected binaries or lowering compute records a second time.
+/// without lowering compute records a second time. A diagnostic game boot creates
+/// the objects directly from the sealed SPIR-V witnesses.
 pub(in crate::gpu) struct WholeReload {
     pub graphics: NativeStore,
     pub compute: super::compute::ComputeIndex,
@@ -142,7 +184,7 @@ pub(in crate::gpu) fn load_whole(
     // barrier leaves idle runs the other half's items; the split above is where each half starts.
     let governor = plan.overlap.then(|| super::wholetool::Governor::new(plan.graphics + plan.compute));
     let halves_at = Instant::now();
-    let (graphics, (compute, report)) = run_halves(
+    let halves = run_halves(
         plan.overlap,
         || {
             let _governed = governor.as_ref().map(|g| g.enter());
@@ -154,12 +196,14 @@ pub(in crate::gpu) fn load_whole(
         || {
             let _governed = governor.as_ref().map(|g| g.enter());
             let t = Instant::now();
-            let compute = load_shared_compute_observing(c, shared_root, keys, true, false, plan.compute, loaded);
+            let compute = load_shared_compute_inner(c, shared_root, keys, true, false, plan.compute, loaded);
             compute_ms.store(t.elapsed().as_millis() as u64, Relaxed);
             compute
         },
-    )?;
+    );
     let halves_us = halves_at.elapsed().as_micros() as u64;
+    log_store_shaders();
+    let (graphics, (compute, report)) = halves?;
     note_halves(plan, halves_us);
     if let Some((budget, peak, waits, waited_ms)) = governor.as_ref().map(|g| g.report()) {
         crate::info!("NFRAME LIVE store worker budget shared by the halves: budget={budget} most_running_at_once={peak} permit_waits={waits} permit_wait_ms_summed_over_workers={waited_ms}");
@@ -881,7 +925,7 @@ impl NativeStore {
             *missing += 1;
             return Ok(Err(Poison::Unavailable));
         }
-        let staged = match stage_record(c, d, folder, captured, id, program, modules, incompatible, missing, false)? {
+        let staged = match stage_record(c, d, folder, captured, id, program, modules, incompatible, missing, false, false)? {
             Ok(staged) => staged,
             Err(poison) => return Ok(Err(poison)),
         };
@@ -1151,6 +1195,7 @@ impl NativeStore {
         }
         phase(7, start);
         let (mut incompatible, mut missing) = (0, 0);
+        let spirv = store_spirv();
         // The first half of each key's load (its files read, its objects made) runs on threads, a batch of keys at a
         // time; the second half (handles, recipes, lowering) runs here in key order, so the store is what a
         // single-threaded load would make.
@@ -1161,7 +1206,7 @@ impl NativeStore {
             staged += batch.len();
             crate::info!("STORE LOAD graphics done={staged} total={total}");
             let staged_at = Instant::now();
-            let outs = super::wholetool::parallel(batch, threads, |&key| stage_shared_key(c, d, &root, &store.conflicts, key, mode));
+            let outs = super::wholetool::parallel(batch, threads, |&key| stage_shared_key(c, d, &root, &store.conflicts, key, mode, spirv));
             phase(6, staged_at);
             for (&key, out) in batch.iter().zip(outs) {
                 incompatible += out.incompatible;
@@ -1390,7 +1435,7 @@ fn stored_pops_delivery(words: &[u32], spec: &Spec) -> Result<u32, &'static str>
 #[allow(clippy::too_many_arguments)]
 fn stage_record<'a>(
     c: &'a runtime_vk::Ctx, d: &'a Device, folder: &Folder, captured: u64, id: u64, program: &super::Program, modules: Modules,
-    incompatible: &mut u64, missing: &mut u64, rebuild_rejected: bool,
+    incompatible: &mut u64, missing: &mut u64, rebuild_rejected: bool, spirv: bool,
 ) -> Result<Result<Staged<'a>, Poison>, String> {
     let ps_shader_control = match &program.ps {
         Some(ps) => match recorded_shader_control(&ps.header) {
@@ -1437,14 +1482,28 @@ fn stage_record<'a>(
         }
     }
     let offer = crate::gpu::offer::shader_current();
-    let rebuild = rebuild_rejected.then_some(|| {
+    let from_spirv = || {
         tool::rebuild_graphics(folder, id, headers, offer, |vs, fs| {
-            vulkan::create_spirv(c, d, program, headers, vs, fs).map(|(objects, _)| objects)
+            vulkan::create_spirv::<true>(c, d, program, headers, vs, fs).map(|(objects, _)| objects)
         })
-    });
-    let attempt = tool::attempt_rebuilding(folder, id, headers, offer, |b| b.validate(program), |binaries| {
-        vulkan::load(c, d, program, headers, &binaries.vs, binaries.fs.as_deref())
-    }, rebuild);
+    };
+    let attempt = if spirv {
+        // The binary envelope still supplies the verified recipes. Its opaque
+        // payload, including any donor payload, never goes to Vulkan here.
+        let start = Instant::now();
+        let recipes = folder.read(id, headers).and_then(|binaries| {
+            binaries.validate(program).map_err(ReloadError::Failed)?;
+            Ok(binaries.recipes)
+        });
+        let read_us = start.elapsed().as_micros();
+        let start = Instant::now();
+        let result = recipes.and_then(|recipes| from_spirv().map(|objects| (objects, recipes)));
+        tool::Attempt { result, read_us, create_us: start.elapsed().as_micros() }
+    } else {
+        tool::attempt_rebuilding(folder, id, headers, offer, |b| b.validate(program), |binaries| {
+            vulkan::load_binary::<true>(c, d, program, headers, &binaries.vs, binaries.fs.as_deref())
+        }, rebuild_rejected.then_some(from_spirv))
+    };
     LOAD_US[2].fetch_add(attempt.read_us as u64, Relaxed);
     LOAD_US[3].fetch_add(attempt.create_us as u64, Relaxed);
     let (objects, recipes) = match attempt.result {
@@ -1608,16 +1667,16 @@ struct KeyOut<'a> {
 /// The first half of one key's load. Ok(Done(Ok)) is a conflict left to the lookup, Done(Err(name)) a refusal (a key with no entry
 /// is its stored refusal or `store_entry_absent`).
 fn stage_shared_key<'a>(
-    c: &'a runtime_vk::Ctx, d: &'a Device, root: &super::shared::SharedRoot, conflicts: &BTreeSet<u64>, key: u64, mode: SharedLoad,
+    c: &'a runtime_vk::Ctx, d: &'a Device, root: &super::shared::SharedRoot, conflicts: &BTreeSet<u64>, key: u64, mode: SharedLoad, spirv: bool,
 ) -> KeyOut<'a> {
     let (mut incompatible, mut missing) = (0, 0);
-    let load = stage_shared_key_inner(c, d, root, conflicts, key, &mut incompatible, &mut missing, mode);
+    let load = stage_shared_key_inner(c, d, root, conflicts, key, &mut incompatible, &mut missing, mode, spirv);
     KeyOut { load, incompatible, missing }
 }
 
 fn stage_shared_key_inner<'a>(
     c: &'a runtime_vk::Ctx, d: &'a Device, root: &super::shared::SharedRoot, conflicts: &BTreeSet<u64>, key: u64,
-    incompatible: &mut u64, missing: &mut u64, mode: SharedLoad,
+    incompatible: &mut u64, missing: &mut u64, mode: SharedLoad, spirv: bool,
 ) -> Result<KeyLoad<'a>, String> {
     if conflicts.contains(&key) {
         return Ok(KeyLoad::Done(Ok(())));
@@ -1660,7 +1719,7 @@ fn stage_shared_key_inner<'a>(
         return Ok(KeyLoad::Done(Err(Poison::Annotation.label())));
     }
     phase(1, t1);
-    Ok(match stage_record(c, d, &folder, key, key, &program, index.modules, incompatible, missing, mode == SharedLoad::Live)? {
+    Ok(match stage_record(c, d, &folder, key, key, &program, index.modules, incompatible, missing, mode == SharedLoad::Live, spirv)? {
         Ok(staged) => KeyLoad::Staged { program, staged },
         Err(poison) => KeyLoad::Done(Err(refusal_name(poison, &program))),
     })

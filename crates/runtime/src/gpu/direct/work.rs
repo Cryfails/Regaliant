@@ -101,6 +101,53 @@ impl Counters {
 static SITES: [Counters; SITE_COUNT] = [const { Counters::new() }; SITE_COUNT];
 static UPSCALER: Activity = Activity::new();
 
+// Only successful creations in the startup store loader enter this ledger.
+#[derive(Default)]
+struct StoreShaderCounts {
+    graphics_spirv: AtomicU64,
+    graphics_binary: AtomicU64,
+    compute_spirv: AtomicU64,
+    compute_binary: AtomicU64,
+}
+
+impl StoreShaderCounts {
+    fn record(&self, stage: vk::ShaderStageFlags, code: vk::ShaderCodeTypeEXT, count: usize) {
+        let counter = match (stage == vk::ShaderStageFlags::COMPUTE, code) {
+            (false, vk::ShaderCodeTypeEXT::SPIRV) => &self.graphics_spirv,
+            (false, vk::ShaderCodeTypeEXT::BINARY) => &self.graphics_binary,
+            (true, vk::ShaderCodeTypeEXT::SPIRV) => &self.compute_spirv,
+            (true, vk::ShaderCodeTypeEXT::BINARY) => &self.compute_binary,
+            _ => return,
+        };
+        counter.fetch_add(count as u64, Relaxed);
+    }
+
+    fn read(&self) -> [u64; 4] {
+        [&self.graphics_spirv, &self.graphics_binary, &self.compute_spirv, &self.compute_binary]
+            .map(|counter| counter.load(Relaxed))
+    }
+}
+
+static STORE_SHADERS: StoreShaderCounts = StoreShaderCounts {
+    graphics_spirv: AtomicU64::new(0),
+    graphics_binary: AtomicU64::new(0),
+    compute_spirv: AtomicU64::new(0),
+    compute_binary: AtomicU64::new(0),
+};
+
+pub(super) fn store_shaders_created(stage: vk::ShaderStageFlags, code: vk::ShaderCodeTypeEXT, count: usize) {
+    STORE_SHADERS.record(stage, code, count);
+}
+
+/// The game's store loader runs once. Read after both sets of startup workers have joined.
+pub(super) fn log_store_shaders(spirv: bool) {
+    let [graphics_spirv, graphics_binary, compute_spirv, compute_binary] = STORE_SHADERS.read();
+    crate::info!(
+        "NFRAME LIVE store shader objects DS_NATIVE_STORE_SPIRV={} graphics_spirv={graphics_spirv} graphics_binary={graphics_binary} compute_spirv={compute_spirv} compute_binary={compute_binary}",
+        u8::from(spirv),
+    );
+}
+
 pub(in crate::gpu) trait DeviceWork {
     unsafe fn work_shader_module(&self, info: &vk::ShaderModuleCreateInfo<'_>,
         alloc: Option<&vk::AllocationCallbacks<'_>>, site: Site) -> Result<vk::ShaderModule, vk::Result>;
@@ -271,6 +318,17 @@ mod tests {
     use ash::vk::Handle;
     use std::ffi::{CStr, c_char, c_void};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn native_store_shader_counts_separate_graphics_and_compute_code_types() {
+        let counts = StoreShaderCounts::default();
+        counts.record(vk::ShaderStageFlags::VERTEX, vk::ShaderCodeTypeEXT::SPIRV, 1);
+        counts.record(vk::ShaderStageFlags::FRAGMENT, vk::ShaderCodeTypeEXT::SPIRV, 1);
+        counts.record(vk::ShaderStageFlags::MESH_EXT, vk::ShaderCodeTypeEXT::BINARY, 1);
+        counts.record(vk::ShaderStageFlags::COMPUTE, vk::ShaderCodeTypeEXT::SPIRV, 4);
+        counts.record(vk::ShaderStageFlags::COMPUTE, vk::ShaderCodeTypeEXT::BINARY, 8);
+        assert_eq!(counts.read(), [2, 1, 4, 8]);
+    }
 
     #[test]
     fn vulkan_wrappers_count_requests_and_preserve_handles_and_errors() {

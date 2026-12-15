@@ -8,6 +8,7 @@ use super::timer::{self, Phase};
 use crate::gpu::native_pass::direct::device::Device;
 use crate::gpu::native_pass::direct::shaders::{GraphicsShaders, Interface};
 use crate::gpu::native_pass::direct::store_id::MrtClass;
+use crate::gpu::native_pass::direct::work;
 use crate::gpu::{shaders, spirv_code, vk as runtime_vk};
 use ash::vk;
 use std::time::Instant;
@@ -313,12 +314,17 @@ fn create_stage(
     }
 }
 
-fn create_objects<'a>(
+fn create_objects<'a, const STORE_LOAD: bool>(
     c: &'a runtime_vk::Ctx, d: &'a Device, program: &Program, headers: Headers,
     code_type: vk::ShaderCodeTypeEXT, vs: &[u8], fs: Option<&[u8]>,
 ) -> Result<(Objects<'a>, u128), (vk::Result, u128)> {
-    create_objects_with(c, d, program, headers, vs, fs,
-        |interface, head, _, bytes| create_stage(d, interface, head, code_type, bytes))
+    create_objects_with(c, d, program, headers, vs, fs, |interface, head, _, bytes| {
+        let shader = create_stage(d, interface, head, code_type, bytes)?;
+        if STORE_LOAD && shader != vk::ShaderEXT::null() {
+            work::store_shaders_created(StageFlags::from_raw(head.stage), code_type, 1);
+        }
+        Ok(shader)
+    })
 }
 
 fn create_objects_with<'a>(
@@ -378,17 +384,24 @@ pub(in crate::gpu::native_pass::direct) fn load<'a>(
     c: &'a runtime_vk::Ctx, d: &'a Device, program: &Program, headers: Headers,
     vs: &[u8], fs: Option<&[u8]>,
 ) -> Result<(Objects<'a>, u128), (vk::Result, u128)> {
+    load_binary::<false>(c, d, program, headers, vs, fs)
+}
+
+pub(super) fn load_binary<'a, const STORE_LOAD: bool>(
+    c: &'a runtime_vk::Ctx, d: &'a Device, program: &Program, headers: Headers,
+    vs: &[u8], fs: Option<&[u8]>,
+) -> Result<(Objects<'a>, u128), (vk::Result, u128)> {
     // Vulkan requires 16-byte alignment for both binary calls.
     let vs = Aligned::from_bytes(vs);
     let fs = fs.map(Aligned::from_bytes);
-    create_objects(c, d, program, headers, vk::ShaderCodeTypeEXT::BINARY, vs.bytes(), fs.as_ref().map(Aligned::bytes))
+    create_objects::<STORE_LOAD>(c, d, program, headers, vk::ShaderCodeTypeEXT::BINARY, vs.bytes(), fs.as_ref().map(Aligned::bytes))
 }
 
-/// The SPIR-V creation path used by preparation and by live shared-store recovery.
-pub(super) fn create_spirv<'a>(
+/// The SPIR-V creation path for preparation, diagnostic startup and live shared-store recovery.
+pub(super) fn create_spirv<'a, const STORE_LOAD: bool>(
     c: &'a runtime_vk::Ctx, d: &'a Device, program: &Program, headers: Headers, vs: &[u32], fs: Option<&[u32]>,
 ) -> Result<(Objects<'a>, u128), vk::Result> {
-    create_objects(c, d, program, headers, vk::ShaderCodeTypeEXT::SPIRV, word_bytes(vs), fs.map(word_bytes))
+    create_objects::<STORE_LOAD>(c, d, program, headers, vk::ShaderCodeTypeEXT::SPIRV, word_bytes(vs), fs.map(word_bytes))
         .map_err(|(error, _)| error)
 }
 
@@ -532,7 +545,7 @@ impl Sources {
     pub fn create<'a>(
         &self, c: &'a runtime_vk::Ctx, d: &'a Device, program: &Program, headers: Headers,
     ) -> Result<(Objects<'a>, u128), vk::Result> {
-        create_spirv(c, d, program, headers, &self.vs, self.fs.as_deref())
+        create_spirv::<false>(c, d, program, headers, &self.vs, self.fs.as_deref())
     }
 
     pub fn nonce(&mut self, value: u32) {

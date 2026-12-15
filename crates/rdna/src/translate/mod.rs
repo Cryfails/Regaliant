@@ -1015,7 +1015,17 @@ pub(crate) struct ImageRes {
     pub mips: bool,
 }
 
+#[derive(Clone, Copy)]
+enum MaskBit {
+    /// Both the word and bit position are shader values.
+    Indexed { in_hi: Word, shift: Word },
+    /// Fixed 32-wide subgroup. The translator knows the word from the half.
+    Subgroup { bit: Word },
+}
+
 pub(crate) struct T<'a> {
+    #[cfg(test)]
+    legacy_lane_ops: bool,
     pub b: Builder,
     pub t: Types,
     pub glsl: Word,
@@ -1029,9 +1039,9 @@ pub(crate) struct T<'a> {
     /// the arrays made about a third of the translated modules' words).
     pub sregs: Vec<Word>,
     pub vregs: Vec<Word>,
-    /// This lane's EXEC bit as computed in a block (function, block): reused
-    /// there until EXEC is written (it was recomputed for every VGPR write).
-    active_cache: Option<((usize, usize), Word)>,
+    /// One EXEC predicate per half, valid only in its defining block until
+    /// either EXEC word is written. Switching VGPR banks changes neither word.
+    active_cache: [Option<((usize, usize), Word)>; 2],
     pub scc: Word,
     pub consts: HashMap<(Word, u32), Word>,
     pub interface: Vec<Word>,
@@ -1184,18 +1194,16 @@ pub(crate) struct T<'a> {
     pub rt_word3: Option<Word>,
     /// Wave-mask mode: pcs of the mask writes that produce complete masks.
     pub complete: crate::HashSet<u32>,
-    /// Wave-mask mode: whether this lane's bit lies in the high dword of a
-    /// mask, and its position in that dword.
-    pub own_bit: Option<(Word, Word)>,
+    /// Wave-mask mode: how to test this lane's bit.
+    own_bit: Option<MaskBit>,
     /// The wave as one subgroup (`Spec::wave_sg`): the lanes each invocation emulates (1, or 2
     /// for a wave64 of more than 32 threads), the half being translated, and each half's
-    /// `own_bit` and lane index. `half_fixed`: a lane-guarded run being emitted for one half.
+    /// lane index. `half_fixed`: a lane-guarded run being emitted for one half.
     /// `w2_waves`: the group's waves, each one subgroup of 32 invocations.
     pub w2: bool,
     pub halves: u32,
     pub w2_waves: u32,
     pub half: u32,
-    pub own_bits: [Option<(Word, Word)>; 2],
     pub lane_ids: [Option<Word>; 2],
     pub half_fixed: bool,
     pub warnings: Vec<String>,
@@ -1347,9 +1355,14 @@ impl<'a> T<'a> {
             return;
         }
         self.half = h;
-        self.own_bit = self.own_bits[h as usize];
+        #[cfg(test)]
+        if self.legacy_lane_ops {
+            self.active_cache = [None; 2];
+            if let Some(MaskBit::Indexed { shift, .. }) = self.own_bit {
+                self.own_bit = Some(MaskBit::Indexed { in_hi: self.bool_c(h == 1), shift });
+            }
+        }
         self.lane_id = self.lane_ids[h as usize];
-        self.active_cache = None;
         self.reset_vcache();
     }
     /// The subgroup's ballot of `c` (bits 0-31: the half's lanes).
@@ -1470,7 +1483,7 @@ impl<'a> T<'a> {
             return Ok(());
         }
         if idx == crate::OP_EXEC_LO as u32 || idx == crate::OP_EXEC_HI as u32 {
-            self.active_cache = None;
+            self.active_cache = [None; 2];
         }
         let p = self.sreg_ptr(idx)?;
         ok(self.b.store(p, v, None, []))
@@ -1554,20 +1567,26 @@ impl<'a> T<'a> {
             return Ok(self.bool_c(true));
         }
         let here = self.b.selected_function().zip(self.b.selected_block());
-        if let (Some((at, v)), Some(h)) = (self.active_cache, here) {
+        let half = self.half as usize;
+        if let (Some((at, v)), Some(h)) = (self.active_cache[half], here) {
             if at == h {
                 return Ok(v);
             }
         }
-        let lo = self.sreg(crate::OP_EXEC_LO as u32)?;
-        let hi = if self.own_bit.is_some() { self.sreg(crate::OP_EXEC_HI as u32)? } else { self.u(0) };
-        let v = self.mask_bit(lo, hi)?;
+        let v = if let Some(MaskBit::Subgroup { bit }) = self.own_bit {
+            let word = self.sreg(crate::OP_EXEC_LO as u32 + self.half)?;
+            self.test_bit(word, bit)?
+        } else {
+            let lo = self.sreg(crate::OP_EXEC_LO as u32)?;
+            let hi = if self.own_bit.is_some() { self.sreg(crate::OP_EXEC_HI as u32)? } else { self.u(0) };
+            self.mask_bit(lo, hi)?
+        };
         // Not with relative addressing: a v/s_movreld could write EXEC
         // through the array.
         if self.sregs.is_empty() {
-            self.active_cache = None;
+            self.active_cache = [None; 2];
         } else if let Some(h) = here {
-            self.active_cache = Some((h, v));
+            self.active_cache[half] = Some((h, v));
         }
         Ok(v)
     }
@@ -1577,15 +1596,30 @@ impl<'a> T<'a> {
     pub fn mask_bit(&mut self, lo: Word, hi: Word) -> R<Word> {
         let u = self.t.u32;
         let w = match self.own_bit {
-            Some((in_hi, sh)) => {
+            Some(MaskBit::Subgroup { bit }) => return self.test_bit(if self.half == 0 { lo } else { hi }, bit),
+            Some(MaskBit::Indexed { in_hi, shift }) => {
                 let w = e(self.b.select(u, None, in_hi, hi, lo))?;
-                e(self.b.shift_right_logical(u, None, w, sh))?
+                e(self.b.shift_right_logical(u, None, w, shift))?
             }
             None => lo,
         };
         let one = self.u(1);
+        self.test_bit(w, one)
+    }
+
+    fn subgroup_bit(&mut self, shift: Word) -> R<MaskBit> {
+        #[cfg(test)]
+        if self.legacy_lane_ops {
+            return Ok(MaskBit::Indexed { in_hi: self.bool_c(false), shift });
+        }
+        let one = self.u(1);
+        let bit = e(self.b.shift_left_logical(self.t.u32, None, one, shift))?;
+        Ok(MaskBit::Subgroup { bit })
+    }
+
+    fn test_bit(&mut self, word: Word, bit: Word) -> R<Word> {
         let zero = self.u(0);
-        let b = e(self.b.bitwise_and(u, None, w, one))?;
+        let b = e(self.b.bitwise_and(self.t.u32, None, word, bit))?;
         e(self.b.i_not_equal(self.t.bool_, None, b, zero))
     }
 
@@ -1601,20 +1635,28 @@ impl<'a> T<'a> {
         }
         let act = self.active()?;
         let c = e(self.b.logical_and(self.t.bool_, None, c, act))?;
-        if self.w2 {
-            // The wave as one subgroup: the half's word, complete (a subgroup ballot) where the
-            // mask may be read whole, else this lane's bit alone; `set_mask` writes that word.
-            let w = if self.complete.contains(&pc) {
-                self.sg_ballot_word(c)?
-            } else {
-                let (_, sh) = self.own_bit.ok_or("the wave as one subgroup without its lane's bit")?;
-                let one = self.u(1);
-                let bit = e(self.b.shift_left_logical(u, None, one, sh))?;
-                e(self.b.select(u, None, c, bit, z))?
-            };
-            return Ok(if self.half == 0 { (w, z) } else { (z, w) });
-        }
         match self.own_bit {
+            Some(MaskBit::Subgroup { bit }) => {
+                // Only set_mask's half is written. Keep a whole ballot when
+                // another instruction observes more than this lane's bit.
+                let w = if self.complete.contains(&pc) {
+                    self.sg_ballot_word(c)?
+                } else {
+                    e(self.b.select(u, None, c, bit, z))?
+                };
+                Ok(if self.half == 0 { (w, z) } else { (z, w) })
+            }
+            #[cfg(test)]
+            Some(MaskBit::Indexed { shift, .. }) if self.w2 => {
+                let w = if self.complete.contains(&pc) {
+                    self.sg_ballot_word(c)?
+                } else {
+                    let one = self.u(1);
+                    let bit = e(self.b.shift_left_logical(u, None, one, shift))?;
+                    e(self.b.select(u, None, c, bit, z))?
+                };
+                Ok(if self.half == 0 { (w, z) } else { (z, w) })
+            }
             Some(_) if self.complete.contains(&pc) => {
                 if self.sg_waves {
                     self.subgroup_ballot(c)
@@ -1622,7 +1664,7 @@ impl<'a> T<'a> {
                     self.wave_ballot(c)
                 }
             }
-            Some((in_hi, sh)) => {
+            Some(MaskBit::Indexed { in_hi, shift: sh }) => {
                 let one = self.u(1);
                 let bit = e(self.b.shift_left_logical(u, None, one, sh))?;
                 let m = e(self.b.select(u, None, c, bit, z))?;
@@ -1999,17 +2041,23 @@ impl<'a> T<'a> {
         }
     }
 
-    /// Value of `v` in subgroup lane `src` (subgroup shuffle).
     /// Value of `v` in subgroup lane `src` and whether that invocation is
     /// executing here. Invocations that diverged away read as 0 (shuffles
     /// from them are undefined), like hardware lanes outside EXEC under
     /// whole-wave mode.
     pub fn lane_fetch(&mut self, v: Word, src: Word) -> R<(Word, Word)> {
+        let all = self.bool_c(true);
+        self.lane_fetch_if(v, src, all)
+    }
+
+    /// The ballot includes only participating invocations whose predicate
+    /// holds. Testing the source bit therefore checks both participation and
+    /// its own EXEC in one operation, without shuffling a second value.
+    fn lane_fetch_if(&mut self, v: Word, src: Word, enabled: Word) -> R<(Word, Word)> {
         self.b.capability(Capability::GroupNonUniformShuffle);
         self.b.capability(Capability::GroupNonUniformBallot);
         let sg = self.u(spirv::Scope::Subgroup as u32);
-        let t = self.bool_c(true);
-        let ballot = e(self.b.group_non_uniform_ballot(self.t.v4u, None, sg, t))?;
+        let ballot = e(self.b.group_non_uniform_ballot(self.t.v4u, None, sg, enabled))?;
         let live = e(self.b.group_non_uniform_ballot_bit_extract(self.t.bool_, None, sg, ballot, src))?;
         let x = e(self.b.group_non_uniform_shuffle(self.t.u32, None, sg, v, src))?;
         let z = self.u(0);
@@ -2019,17 +2067,12 @@ impl<'a> T<'a> {
 
     /// Lane fetch that also requires the source lane's EXEC bit.
     pub fn lane_fetch_active(&mut self, v: Word, src: Word) -> R<(Word, Word)> {
-        let u = self.t.u32;
-        let (x, live) = self.lane_fetch(v, src)?;
+        #[cfg(test)]
+        if self.legacy_lane_ops {
+            return tests::legacy_fetch(self, v, src);
+        }
         let act = self.active()?;
-        let one = self.u(1);
-        let z = self.u(0);
-        let exb = e(self.b.select(u, None, act, one, z))?;
-        let (sex, _) = self.lane_fetch(exb, src)?;
-        let act = e(self.b.i_not_equal(self.t.bool_, None, sex, z))?;
-        let ok_ = e(self.b.logical_and(self.t.bool_, None, live, act))?;
-        let x = e(self.b.select(u, None, ok_, x, z))?;
-        Ok((x, ok_))
+        self.lane_fetch_if(v, src, act)
     }
 
     /// Value of `v` in hardware lane `lane` of this invocation's wave. Wave32
@@ -2940,6 +2983,10 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
 /// [`translate`], or with a heap the native binding model's form
 /// ([`native::translate_native`]).
 pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Option<native::Heap>) -> R<Output> {
+    translate_inner(code, plan, spec, native, #[cfg(test)] false)
+}
+
+fn translate_inner(code: &[Inst], plan: &Plan, spec: &Spec, native: Option<native::Heap>, #[cfg(test)] legacy_lane_ops: bool) -> R<Output> {
     if code.is_empty() {
         return Err("empty program".into());
     }
@@ -3050,6 +3097,8 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     // (Too few free locations for the geometry shader: vertex 0's values.)
     let pv_locs = if spec.barycentric || bary_io.is_some() { pv_locs } else { BTreeSet::new() };
     let mut tr = T {
+        #[cfg(test)]
+        legacy_lane_ops,
         b,
         t,
         glsl,
@@ -3059,7 +3108,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         vgpr: 0,
         sregs: Vec::new(),
         vregs: Vec::new(),
-        active_cache: None,
+        active_cache: [None; 2],
         scc: 0,
         consts: HashMap::default(),
         interface: Vec::new(),
@@ -3142,7 +3191,6 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         halves: if w2 && spec.wave64 && spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>() > 32 { 2 } else { 1 },
         w2_waves: if w2 { spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>().div_ceil(if spec.wave64 { 64 } else { 32 }) } else { 1 },
         half: 0,
-        own_bits: [None, None],
         lane_ids: [None, None],
         half_fixed: false,
         warnings: Vec::new(),
@@ -3613,18 +3661,16 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     if tr.w2 {
         // The wave as one subgroup: lane s of the low dword, lane s + 32 of the high.
         let s = tr.subgroup_lane()?;
-        for h in 0..2 {
-            let in_hi = tr.bool_c(h == 1);
-            tr.own_bits[h] = Some((in_hi, s));
-        }
-        tr.own_bit = tr.own_bits[0];
+        // Both halves use the same bit within their own word. wave_sg
+        // requires a fixed subgroup width of 32, so the shift is in 0..32.
+        tr.own_bit = Some(tr.subgroup_bit(s)?);
     } else if tr.wave_masks {
         let lane = tr.lane()?;
         let k32 = tr.u(32);
         let k31 = tr.u(31);
         let in_hi = e(tr.b.u_greater_than_equal(tr.t.bool_, None, lane, k32))?;
         let sh = e(tr.b.bitwise_and(tr.t.u32, None, lane, k31))?;
-        tr.own_bit = Some((in_hi, sh));
+        tr.own_bit = Some(MaskBit::Indexed { in_hi, shift: sh });
     }
     if let (Some(vote), Some(li)) = (tr.vote, tr.local_index) {
         // Ballot slots start cleared.
@@ -6136,23 +6182,212 @@ mod tests {
         assert_eq!(ors, 2);
     }
 
-    /// The wave as one subgroup: a compare of each lane against vcc_lo that writes VCC reads the
-    /// mask VCC held before it in both halves. The low half's result is held until the high half
-    /// has read its operands (`translate_inst`): no store to vcc_lo between its two reads.
-    #[test]
-    fn wave_sg_reads_operands_before_writes() {
+    // Reference lowering for differential tests only. The old fetch shuffled
+    // the value and a separate 0/1 EXEC flag, checking participation twice.
+    pub(super) fn legacy_fetch(tr: &mut T, v: Word, src: Word) -> R<(Word, Word)> {
+        let (x, live) = tr.lane_fetch(v, src)?;
+        let act = tr.active()?;
+        let one = tr.u(1);
+        let z = tr.u(0);
+        let flag = e(tr.b.select(tr.t.u32, None, act, one, z))?;
+        let (flag, _) = tr.lane_fetch(flag, src)?;
+        let enabled = e(tr.b.i_not_equal(tr.t.bool_, None, flag, z))?;
+        let valid = e(tr.b.logical_and(tr.t.bool_, None, live, enabled))?;
+        Ok((e(tr.b.select(tr.t.u32, None, valid, x, z))?, valid))
+    }
+
+    fn compare_count_words() -> [u32; 6] {
         use crate::tables::*;
-        use rspirv::spirv::Op;
         let op = |t: Table, n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
         let vopc = |o: u32, s0: u32, v1: u32| (0x3E << 25) | (o << 17) | (v1 << 9) | s0;
-        let words = [
+        [
             vopc(op(VOPC, "v_cmp_eq_u32"), 106, 1),                               // vcc = vcc_lo == v1
             (0x17D << 23) | (4 << 16) | (op(SOP1, "s_bcnt1_i32_b64") << 8) | 106, // s4 = popcount(vcc)
             (0x3F << 25) | (3 << 17) | (op(VOP1, "v_mov_b32") << 9) | 4,          // v3 = s4
             (0x36 << 26) | (op(DS, "ds_write_b32") << 18),                        // ds_write_b32 v0, v3
             3 << 8,
             0xBF81_0000, // s_endpgm
+        ]
+    }
+
+    // Evaluate only the straight-line integer prefix of the kernels below,
+    // up to the first guarded LDS write. v3 is the payload in both banks.
+    // The physical subgroup is full even when guest EXEC is partial.
+    fn v3_payload(words: &[u32]) -> [[u32; 32]; 2] {
+        use rspirv::spirv::Op;
+        let m = rspirv::dr::load_words(words).unwrap();
+        let mut values: HashMap<Word, [u32; 32]> = HashMap::default();
+        for a in &m.annotations {
+            if let [Operand::IdRef(id), Operand::Decoration(Decoration::BuiltIn), Operand::BuiltIn(BuiltIn::SubgroupLocalInvocationId)] = a.operands.as_slice() {
+                values.insert(*id, std::array::from_fn(|i| i as u32));
+            }
+        }
+        for i in &m.types_global_values {
+            let c = match (i.class.opcode, i.operands.as_slice()) {
+                (Op::Constant, [Operand::LiteralBit32(n)]) => *n,
+                (Op::ConstantTrue, _) => 1,
+                (Op::ConstantFalse, _) => 0,
+                _ => continue,
+            };
+            values.insert(i.result_id.unwrap(), [c; 32]);
+        }
+        let mut regs = Vec::new();
+        for i in &m.functions[0].blocks[0].instructions {
+            let id = |k: usize| match i.operands[k] {
+                Operand::IdRef(x) => x,
+                _ => panic!("expected ID in {i:?}"),
+            };
+            let op = i.class.opcode;
+            match op {
+                Op::Variable if i.operands.len() == 2 => {
+                    regs.push(i.result_id.unwrap());
+                    values.insert(i.result_id.unwrap(), values[&id(1)]);
+                }
+                Op::Variable => continue,
+                Op::Store => {
+                    values.insert(id(0), values[&id(1)]);
+                }
+                // WorkgroupId, LocalInvocationId and LocalInvocationIndex are
+                // unused in this prefix. Any use of an unknown ID below fails.
+                Op::Load if !values.contains_key(&id(0)) => continue,
+                Op::SelectionMerge | Op::BranchConditional => break,
+                Op::ControlBarrier | Op::Line => continue,
+                _ => {
+                    let result = std::array::from_fn(|lane| {
+                        let arg = |k| values[&id(k)][lane];
+                        match op {
+                            Op::Load | Op::Bitcast | Op::CompositeExtract => arg(0),
+                            Op::IAdd => arg(0).wrapping_add(arg(1)),
+                            Op::ISub => arg(0).wrapping_sub(arg(1)),
+                            Op::IMul => arg(0).wrapping_mul(arg(1)),
+                            Op::UDiv => arg(0) / arg(1),
+                            Op::UMod => arg(0) % arg(1),
+                            Op::BitwiseAnd | Op::LogicalAnd => arg(0) & arg(1),
+                            Op::BitwiseOr => arg(0) | arg(1),
+                            Op::ShiftRightLogical => arg(0) >> arg(1),
+                            Op::ShiftLeftLogical => arg(0) << arg(1),
+                            Op::BitCount => arg(0).count_ones(),
+                            Op::IEqual => (arg(0) == arg(1)) as u32,
+                            Op::INotEqual => (arg(0) != arg(1)) as u32,
+                            Op::UGreaterThan => (arg(0) > arg(1)) as u32,
+                            Op::Select => if arg(0) != 0 { arg(1) } else { arg(2) },
+                            Op::GroupNonUniformBallot => values[&id(1)].iter().enumerate()
+                                .fold(0u32, |bits, (k, &v)| bits | (v << k)),
+                            Op::GroupNonUniformBallotBitExtract => (arg(1) >> arg(2)) & 1,
+                            Op::GroupNonUniformShuffle => values[&id(1)][arg(2) as usize],
+                            _ => panic!("unexpected instruction {i:?}"),
+                        }
+                    });
+                    values.insert(i.result_id.unwrap(), result);
+                }
+            }
+        }
+        // The 128 scalar registers precede the two initialized VGPR banks.
+        [values[&regs[128 + 3]], values[&regs[128 + 256 + 3]]]
+    }
+
+    fn compare_lane_ops(words: &[u32], threads: u32) -> [[u32; 32]; 2] {
+        let code = crate::decode_program(words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = cs_spec([threads, 1, 1]);
+        spec.user_sgprs = 0;
+        spec.cs_rsrc2 = 1 << 15;
+        spec.wave_sg = true;
+        let before = translate_inner(&code, &plan, &spec, None, true).unwrap();
+        let after = translate(&code, &plan, &spec).unwrap();
+        assert!(before.wave_sg && after.wave_sg);
+        assert_eq!(before.warnings, after.warnings);
+        assert!(after.spirv.len() < before.spirv.len());
+        let shuffles = |out: &Output| {
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            m.functions[0].blocks.iter().flat_map(|b| &b.instructions)
+                .filter(|i| i.class.opcode == spirv::Op::GroupNonUniformShuffle).count()
+        };
+        let fetches = code.iter().filter(|i| matches!(i.ext, crate::Ext::Dpp8(_, false))).count();
+        assert_eq!(shuffles(&before), shuffles(&after) + 2 * fetches);
+        let payload = v3_payload(&after.spirv);
+        assert_eq!(v3_payload(&before.spirv), payload);
+        payload
+    }
+
+    #[test]
+    fn paired_compare_count_preserves_partial_waves() {
+        for threads in [33, 47, 63, 64] {
+            let payload = compare_lane_ops(&compare_count_words(), threads);
+            for (lane, &value) in payload.iter().flatten().enumerate() {
+                assert_eq!(value, if lane < threads as usize { threads } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn paired_mask_read_and_deferred_exec_write() {
+        use crate::tables::*;
+        let op = |t: Table, n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let gt = |name: &str, limit: u32| (0x3E << 25) | (op(VOPC, name) << 17) | (128 + limit);
+        let words = [
+            gt("v_cmp_gt_u32", 39), // vcc = 39 > v0
+            (op(VOP2, "v_cndmask_b32") << 25) | (3 << 17) | 133, // v3 = vcc ? v0 : 5
+            gt("v_cmpx_gt_u32", 17), // EXEC = 17 > v0, low word held until both halves read
+            (0x3F << 25) | (3 << 17) | (op(VOP1, "v_mov_b32") << 9) | 151, // v3 = 23
+            (0x36 << 26) | (op(DS, "ds_write_b32") << 18), 3 << 8,
+            0xBF81_0000,
         ];
+        let payload = compare_lane_ops(&words, 64);
+        for (lane, &value) in payload.iter().flatten().enumerate() {
+            assert_eq!(value, match lane { 0..=16 => 23, 17..=38 => lane as u32, _ => 5 });
+        }
+    }
+
+    #[test]
+    fn paired_fetch_checks_the_source_and_keeps_inactive_destinations() {
+        use crate::tables::*;
+        let op = |t: Table, n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let mov = (0x3F << 25) | (3 << 17) | (op(VOP1, "v_mov_b32") << 9);
+        let set = (0x17D << 23) | (op(SOP1, "s_mov_b32") << 8) | 255;
+        let masks = [0x8000_00f3u32, 0x7fff_00c5];
+        let reverse = (0..8).fold(0u32, |sel, k| sel | ((7 - k) << (3 * k)));
+        for fi in [false, true] {
+            let words = [
+                mov | (128 + 23), // v3 = 23
+                set | (126 << 16), masks[0],
+                set | (127 << 16), masks[1],
+                mov | u32::from(if fi { crate::OP_DPP8FI } else { crate::OP_DPP8 }),
+                reverse << 8, // v3 = v0 of the opposite lane within each octet
+                (0x36 << 26) | (op(DS, "ds_write_b32") << 18), 3 << 8,
+                0xBF81_0000,
+            ];
+            let payload = compare_lane_ops(&words, 64);
+            for (h, half) in payload.iter().enumerate() {
+                for (lane, &value) in half.iter().enumerate() {
+                    let src = lane ^ 7;
+                    let expected = if masks[h] & (1 << lane) == 0 { 23 }
+                        else if fi || masks[h] & (1 << src) != 0 { (32 * h + src) as u32 }
+                        else { 0 };
+                    assert_eq!(value, expected, "half {h}, lane {lane}, FI {fi}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_lane_local_translation() {
+        let code = crate::decode_program(&[0x7e06_0281, 0xbf81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let spec = cs_spec([64, 1, 1]);
+        let before = translate_inner(&code, &plan, &spec, None, true).unwrap();
+        let after = translate(&code, &plan, &spec).unwrap();
+        assert!(!after.wave_sg);
+        assert_eq!(before.spirv, after.spirv);
+    }
+
+    /// The wave as one subgroup: a compare of each lane against vcc_lo that writes VCC reads the
+    /// mask VCC held before it in both halves. The low half's result is held until the high half
+    /// has read its operands (`translate_inst`): no store to vcc_lo between its two reads.
+    #[test]
+    fn wave_sg_reads_operands_before_writes() {
+        use rspirv::spirv::Op;
+        let words = compare_count_words();
         let code = crate::decode_program(&words).unwrap();
         let plan = crate::analysis::analyze(&code, 2, 0);
         let mut spec = cs_spec([64, 1, 1]);

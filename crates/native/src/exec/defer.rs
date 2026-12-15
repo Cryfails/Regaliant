@@ -289,6 +289,33 @@ pub(crate) struct Recorder {
     marker: Option<ash::amd::buffer_marker::Device>,
     list: RefCell<DList>,
     early: EarlyLists,
+    early_cuts: u64,
+    pub(super) submit_idle: SubmitIdle,
+}
+
+/// Shared only with this executor's submission thread. Time an empty inbox,
+/// excluding all work after dequeue (including host, view and job waits).
+#[derive(Clone, Default)]
+pub(super) struct SubmitIdle(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl SubmitIdle {
+    pub(super) fn recv(&self, rx: &std::sync::mpsc::Receiver<super::QOp>) -> Result<super::QOp, std::sync::mpsc::RecvError> {
+        use std::sync::mpsc::{RecvError, TryRecvError};
+        match rx.try_recv() {
+            Ok(op) => Ok(op),
+            Err(TryRecvError::Disconnected) => Err(RecvError),
+            Err(TryRecvError::Empty) => {
+                let start = std::time::Instant::now();
+                let op = rx.recv()?;
+                self.0.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                Ok(op)
+            }
+        }
+    }
+
+    fn take_ns(&self) -> u64 {
+        self.0.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// A lane's next signal stays the same across draw batches and lane switches.
@@ -313,6 +340,12 @@ impl EarlyLists {
 }
 
 impl super::Exec {
+    /// Successful early flushes and completed submitter idle intervals in ns.
+    /// Sample even on the first report to establish the window's baseline.
+    pub fn take_prefix_stats(&mut self) -> (u64, u64) {
+        (std::mem::take(&mut self.rc.early_cuts), self.rc.submit_idle.take_ns())
+    }
+
     /// Called at a dirty boundary in cb_in after the pass and its barrier.
     /// No extra pass endings, jobs, timeline values or queue submissions.
     pub(super) fn handoff_deferred(&mut self) -> Result<(), String> {
@@ -362,7 +395,9 @@ impl super::Exec {
         // in the next buffer must leave the full dependency pending after it.
         let result = self.flush();
         self.need_full();
-        result.map(|()| true)
+        result?;
+        self.rc.early_cuts += 1;
+        Ok(true)
     }
 }
 
@@ -400,7 +435,7 @@ impl super::Submitter {
 
 impl Recorder {
     pub(crate) fn new(device: ash::Device, cond: Option<ash::ext::conditional_rendering::Device>, ckpt: Option<ash::nv::device_diagnostic_checkpoints::Device>, marker: Option<ash::amd::buffer_marker::Device>) -> Recorder {
-        Recorder { device, cond, ckpt, marker, list: RefCell::new(DList::default()), early: EarlyLists::default() }
+        Recorder { device, cond, ckpt, marker, list: RefCell::new(DList::default()), early: EarlyLists::default(), early_cuts: 0, submit_idle: SubmitIdle::default() }
     }
 
     /// The list recorded so far (an empty one in its place).
@@ -676,6 +711,49 @@ mod tests {
     }
 
     #[test]
+    fn two_ready_prefixes_end_before_the_tail_and_keep_their_own_ring_regions() {
+        let (mut w, rx) = worker();
+        let mut early = EarlyLists::default();
+        let mut marks = RingMarks::default();
+        for signal in [1u64, 2] {
+            let mut list = commands(EARLY_COMMANDS);
+            list.cmds.push(DCmd::Dispatch([signal as u32, 2, 1]));
+            early.handoff(&mut list, 0, signal, &mut w).unwrap();
+            assert_eq!(list.len(), 0);
+            let offset = (signal - 1) * 512;
+            let copy = RingCopy {
+                src: vk::Buffer::from_raw(9), dst: vk::Buffer::from_raw(10),
+                regions: vec![vk::BufferCopy { src_offset: offset, dst_offset: offset, size: 512 }],
+            };
+            let id = w.end(list, Some(copy), 0).unwrap();
+            assert_eq!(id, 6 + signal);
+            marks.submitted(offset + 512, signal);
+            // The next list has not been produced yet, even on the refill.
+            let Ok(RecMsg::List(prefix, 0)) = rx.try_recv() else { panic!("missing prefix") };
+            assert_eq!(prefix.len(), EARLY_COMMANDS + 1);
+            assert!(matches!(prefix.cmds.last(), Some(DCmd::Dispatch([x, 2, 1])) if *x == signal as u32));
+            let Ok(RecMsg::End(job, Some(pre), 0)) = rx.try_recv() else { panic!("missing end") };
+            assert_eq!(job, id);
+            assert_eq!(pre.regions[0].src_offset, offset);
+            assert!(rx.try_recv().is_err());
+        }
+        marks.wrap();
+        assert_eq!(marks.need(512), Some(1));
+        assert_eq!(marks.need(1024), Some(2));
+    }
+
+    #[test]
+    fn recorder_lost_after_handoff_fails_even_with_an_empty_tail() {
+        let (mut w, rx) = worker();
+        let mut list = commands(EARLY_COMMANDS);
+        EarlyLists::default().handoff(&mut list, 0, 2, &mut w).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(RecMsg::List(_, 0))));
+        drop(rx);
+        assert_eq!(list.len(), 0);
+        assert_eq!(w.end(list, None, 0).unwrap_err(), "the recording worker is gone");
+    }
+
+    #[test]
     fn short_and_hook_lists_stay_put_and_budgets_follow_lanes() {
         let (mut w, rx) = worker();
         let mut early = EarlyLists::default();
@@ -735,6 +813,7 @@ mod tests {
     fn dequeue_alone_does_not_request_another_submission() {
         use std::sync::atomic::Ordering;
         let (tx, rx) = std::sync::mpsc::channel();
+        let idle = SubmitIdle::default();
         let mut s = Submitter {
             tx: Some(tx), thread: None, sent: 0, done: Default::default(),
             ns: Default::default(), jw: Default::default(), err: Default::default(),
@@ -746,17 +825,20 @@ mod tests {
         };
         s.send(submit(1)).unwrap();
         assert!(!s.wants_work());
-        assert!(matches!(rx.try_recv(), Ok(QOp::Submit { value: 1, host: 17, views: 23, .. })));
+        assert!(matches!(idle.recv(&rx), Ok(QOp::Submit { value: 1, host: 17, views: 23, .. })));
         assert!(!s.wants_work()); // still waiting on the fill, views or recording job
         s.done.store(1, Ordering::Release);
         assert!(s.wants_work());
         s.send(submit(2)).unwrap();
-        assert!(rx.try_recv().is_ok());
+        assert!(idle.recv(&rx).is_ok());
         *s.err.lock().unwrap() = Some("ERROR_DEVICE_LOST".into());
         s.done.store(2, Ordering::Release);
         assert!(!s.wants_work());
         assert_eq!(s.send(submit(3)).unwrap_err(), "ERROR_DEVICE_LOST");
         assert!(rx.try_recv().is_err());
+        drop(s);
+        assert!(idle.recv(&rx).is_err());
+        assert_eq!(idle.take_ns(), 0); // neither queued work nor shutdown is idle
     }
 
     #[test]

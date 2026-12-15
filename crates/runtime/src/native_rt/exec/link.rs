@@ -29,6 +29,8 @@ pub(super) fn mode() -> u8 {
 
 /// Items in a batch before it is handed over (and at every sync, wait and idle moment).
 const BATCH: usize = 256;
+/// At most one initial cut and one refill per flip. Each needs a fresh batch.
+const CUTS_PER_FLIP: u8 = 2;
 /// Batches in flight before the order side waits for the lister.
 const IN_FLIGHT: usize = 48;
 
@@ -241,7 +243,8 @@ impl Link {
 struct PrefixBudget {
     submitted: u64,
     listed: usize,
-    used_flip: Option<u64>,
+    flip: u64,
+    cuts: u8,
 }
 
 impl PrefixBudget {
@@ -253,16 +256,33 @@ impl PrefixBudget {
     }
 
     fn at_barrier(&mut self, flip: u64, submit: impl FnOnce() -> Result<bool, String>) -> Result<(), String> {
-        if self.listed < BATCH || self.used_flip == Some(flip) {
+        if self.listed < BATCH {
             return Ok(());
         }
-        let result = submit();
-        // An ineligible boundary costs no budget. A real failure may already
-        // have moved commands to the worker, so never retry it.
-        if !matches!(result, Ok(false)) {
-            self.used_flip = Some(flip);
+        if self.flip != flip {
+            self.flip = flip;
+            self.cuts = 0;
         }
-        result.map(|_| ())
+        if self.cuts == CUTS_PER_FLIP {
+            return Ok(());
+        }
+        // Recheck the whole point, including submitter demand, for either cut.
+        // A busy worker leaves the prefix open. Never wait here for demand.
+        match submit() {
+            Ok(false) => {}
+            Ok(true) => {
+                self.cuts += 1;
+                // begin_item observes the new submission before the next item.
+                self.listed = 0;
+            }
+            Err(e) => {
+                // The worker may already own the prefix. Never retry it with
+                // the second slot. Lister::ok records the failure for later flips.
+                self.cuts = CUTS_PER_FLIP;
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -329,7 +349,7 @@ mod tests {
     use super::{BATCH, PrefixBudget};
 
     #[test]
-    fn one_cut_per_flip_only_after_a_full_batch_since_the_last_submit() {
+    fn ready_refill_goes_before_a_delayed_tail_only_after_another_full_batch() {
         let mut budget = PrefixBudget::default();
         let mut cuts = Vec::new();
         for _ in 0..BATCH - 1 {
@@ -338,31 +358,79 @@ mod tests {
         }
         budget.at_barrier(0, || panic!("short prefix")).unwrap();
         budget.listed += 1;
-        // The first boundary has a busy submitter. The next can still cut.
-        budget.at_barrier(0, || Ok(false)).unwrap();
         budget.at_barrier(0, || {
             cuts.push(13);
             Ok(true)
         }).unwrap();
+        // The barrier itself cannot count toward the next prefix.
+        budget.listed += 1;
         budget.begin_item(13);
-        budget.listed += BATCH;
-        budget.at_barrier(0, || panic!("second cut on the same flip")).unwrap();
-        // An intervening ring wrap or synchronous flush restarts the count.
+        budget.listed += BATCH - 1;
+        budget.at_barrier(0, || panic!("reused the first batch")).unwrap();
+        budget.listed += 1;
+        // No tail has arrived. Issue immediately at this whole boundary.
+        budget.at_barrier(0, || {
+            cuts.push(14);
+            Ok(true)
+        }).unwrap();
+        assert_eq!(cuts, [13, 14]);
         budget.begin_item(14);
-        budget.at_barrier(1, || panic!("stale work")).unwrap();
         budget.listed += BATCH;
+        budget.at_barrier(0, || panic!("third cut on the same flip")).unwrap();
         budget.at_barrier(1, || {
             cuts.push(15);
             Ok(true)
         }).unwrap();
-        assert_eq!(cuts, [13, 15]);
+        assert_eq!(cuts, [13, 14, 15]);
     }
 
     #[test]
-    fn a_failed_flush_is_reported_once_without_retry() {
+    fn busy_submitter_never_cuts_or_spends_the_refill() {
         let mut budget = PrefixBudget { listed: BATCH, ..Default::default() };
-        let result = budget.at_barrier(5, || Err("ERROR_DEVICE_LOST".into()));
-        assert_eq!(result.unwrap_err(), "ERROR_DEVICE_LOST");
-        budget.at_barrier(5, || panic!("retried a failed prefix")).unwrap();
+        budget.at_barrier(7, || Ok(true)).unwrap();
+        budget.begin_item(1);
+        budget.listed += BATCH;
+        let mut checks = 0;
+        for _ in 0..4 {
+            budget.at_barrier(7, || {
+                checks += 1;
+                Ok(false)
+            }).unwrap();
+            budget.listed += 1;
+        }
+        assert_eq!(checks, 4);
+        assert_eq!(budget.cuts, 1);
+        assert_eq!(budget.listed, BATCH + 4);
+        // An intervening ring wrap or synchronous flush restarts the count.
+        budget.begin_item(2);
+        budget.at_barrier(7, || panic!("stale work")).unwrap();
+        budget.listed += BATCH;
+        budget.at_barrier(7, || Ok(true)).unwrap();
+        assert_eq!(budget.cuts, 2);
+    }
+
+    #[test]
+    fn failure_after_either_handoff_is_reported_once_without_retry() {
+        for prior in [0, 1] {
+            let mut budget = PrefixBudget::default();
+            for submitted in 0..prior {
+                budget.begin_item(submitted);
+                budget.listed += BATCH;
+                budget.at_barrier(5, || Ok(true)).unwrap();
+            }
+            budget.begin_item(prior);
+            budget.listed += BATCH;
+            let mut prefix = Some(17);
+            let mut handed = None;
+            let result = budget.at_barrier(5, || {
+                handed = prefix.take();
+                Err("ERROR_DEVICE_LOST".into())
+            });
+            assert_eq!(result.unwrap_err(), "ERROR_DEVICE_LOST");
+            assert_eq!(handed, Some(17));
+            budget.begin_item(prior + 1);
+            budget.listed += BATCH;
+            budget.at_barrier(5, || panic!("retried a failed prefix")).unwrap();
+        }
     }
 }

@@ -362,8 +362,8 @@ pub struct Spec {
     /// when all of the program's are of that form (the runtime sets it for
     /// programs with one, `has_append`).
     pub sg_appends: bool,
-    /// Per-invocation translations (not lockstep, wave-mask mode or lane
-    /// votes): where this invocation's EXEC bit is known set
+    /// Per-invocation translations outside lockstep and wave-mask mode:
+    /// where this invocation's EXEC bit is known set
     /// ([`active::known_active`]), register writes are plain (no select, no
     /// lane guard) and stores unguarded.
     pub known_active: bool,
@@ -3470,8 +3470,8 @@ fn translate_inner(code: &[Inst], plan: &Plan, spec: &Spec, native: Option<nativ
     }
     // Lockstep mode (see the module documentation).
     tr.lockstep = lockstep;
-    if spec.known_active && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
-        tr.known_active = active::known_active(code, spec.wave64, &tr.sg);
+    if spec.known_active && !tr.lockstep && !tr.wave_masks {
+        tr.known_active = active::known_active(code, spec.wave64, spec.lane_votes, &tr.sg);
     }
     if tr.lockstep {
         // (Subgroup waves and the wave as one subgroup vote nowhere: no workgroup memory.)

@@ -2509,6 +2509,12 @@ impl Exec {
     }
 
     /// Puts a view or sampler into the heap (`Gpu::heap_put`).
+    /// `Gpu::heap_fill`, after the views made ahead so far are written (none is written over).
+    pub fn heap_fill(&mut self, binding: u32, from: u32, count: u32, view: vk::ImageView) {
+        views_ahead::wait(views_ahead::mark());
+        self.gpu.heap_fill(binding, from, count, view);
+    }
+
     pub fn heap_put(&self, binding: u32, index: u32, view: vk::ImageView, sampler: vk::Sampler) {
         self.gpu.heap_put(binding, index, view, sampler);
     }

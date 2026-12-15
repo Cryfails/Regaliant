@@ -26293,6 +26293,14 @@ fn run(rx: Receiver<Msg>) {
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {
         r.k.sync().start_prep();
     }
+    // (The heaps' indices with views of zeros before any of the title's, `Reg::fill_heap`.)
+    {
+        let mut g = r.k.sync();
+        let lx = &mut *g;
+        if let Err(e) = lx.img.fill_heap(&mut lx.ex) {
+            crate::warn!("native exec: the heaps' views of zeros not put: {e}");
+        }
+    }
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
     if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.k.sync().ex.gpu.ext_host.is_some() {

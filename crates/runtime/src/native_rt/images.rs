@@ -2758,6 +2758,26 @@ impl Reg {
         Ok(v)
     }
 
+    /// Every index of the sampled and storage heaps holding a 2D view of zeros of its part's number
+    /// class, once at the run's start (2026-12-15): an index no view was put at had an unwritten
+    /// descriptor, which a program read where its handle named none (index 0, which the registry
+    /// leaves out: GPU-assisted validation, -083634, the wind simulation's update), and Vulkan
+    /// leaves such a read to the driver. The title's GPU reads zeros through an empty T#. Real views
+    /// are put over these as before.
+    pub fn fill_heap(&mut self, ex: &mut Exec) -> Result<(), String> {
+        let mut n = 0u64;
+        for storage in [false, true] {
+            for class in [NumClass::Float, NumClass::Uint, NumClass::Sint] {
+                let (start, len) = rdna::translate::native::class_part(storage, class);
+                let v = self.dummy(ex, vk::ImageViewType::TYPE_2D, storage, class)?;
+                ex.heap_fill(if storage { HEAP_STORAGE } else { HEAP_SAMPLED }, start, len, v);
+                n += len as u64;
+            }
+        }
+        crate::info!("native exec: the heaps' {n} image indices hold views of zeros until the title's views are put there");
+        Ok(())
+    }
+
     /// A dummy view of zeros at heap index `i` (`storage`: of the storage heap) of the type the
     /// handle's view has, for each of a mips view's `MIP_VIEWS` (`dummy`).
     fn dummy_view(&mut self, ex: &mut Exec, i: u32, storage: bool, view: View) -> Result<(), String> {

@@ -314,6 +314,17 @@ pub fn driver_call<T>(k: usize, f: impl FnOnce() -> T) -> T {
     r
 }
 
+/// Writes `view` into the heap set `set` at `count` indices of `binding` from `from` (`Gpu::heap_fill`).
+pub fn heap_fill(device: &ash::Device, set: vk::DescriptorSet, binding: u32, from: u32, count: u32, view: vk::ImageView) {
+    let (ty, layout) = match binding {
+        nabi::HEAP_SAMPLED => (vk::DescriptorType::SAMPLED_IMAGE, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        _ => (vk::DescriptorType::STORAGE_IMAGE, vk::ImageLayout::GENERAL),
+    };
+    let info = vec![vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: layout }; count as usize];
+    let w = vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding).dst_array_element(from).descriptor_type(ty).image_info(&info);
+    unsafe { device.update_descriptor_sets(&[w], &[]) };
+}
+
 /// Writes a view or sampler into the heap set `set` at `index` of `binding` (`Gpu::heap_put`; the
 /// views made ahead write theirs from their thread, the heap's bindings updated after binding and
 /// so each descriptor from any one thread).
@@ -3322,6 +3333,11 @@ impl Gpu {
     /// `HEAP_STORAGE` or `HEAP_SAMPLERS`).
     pub fn heap_put(&self, binding: u32, index: u32, view: vk::ImageView, sampler: vk::Sampler) {
         heap_write(&self.device, self.heap_set, binding, index, view, sampler);
+    }
+
+    /// Puts `view` at `count` indices of the sampled or storage heap from `from` (`heap_fill`).
+    pub fn heap_fill(&self, binding: u32, from: u32, count: u32, view: vk::ImageView) {
+        heap_fill(&self.device, self.heap_set, binding, from, count, view);
     }
 
     /// A mirror of guest bytes [base, base + size) (sparse binding needed).

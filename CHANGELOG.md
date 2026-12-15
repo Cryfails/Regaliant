@@ -13,6 +13,12 @@
 - Effects the game resets by filling their memory are now always reset. Before, some resets were
   skipped, which may have left old images behind (issue #61).
 - A frozen picture now leaves a report in the log, so its cause can be found.
+- A new game starts in Windows' language, subtitles included, as a PS5 starts in its own. The
+  subtitles keep their own setting in Settings > Language > Subtitles Language (issue #68).
+- On RTX 20 and 30 cards a flickering tower edge, stepped edges and shimmer on walls are fixed
+  (issue #67). Not yet tested on such a card.
+- Reflex no longer clashes with the game showing its frames, which the graphics driver could
+  take badly.
 
 ## 0.2.1
 

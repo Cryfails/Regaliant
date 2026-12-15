@@ -3238,7 +3238,7 @@ impl Exec {
     /// What recording a batch needs, made once (`gfx::RecCtx`).
     pub(crate) fn rec_ctx(&mut self) -> std::sync::Arc<gfx::RecCtx> {
         if self.rec_ctx.is_none() {
-            self.rec_ctx = Some(std::sync::Arc::new(gfx::RecCtx { device: self.gpu.device.clone(), mirror: self.mirror.buffer, ring: self.ring_gpu(), heap_set: self.gpu.heap_set, ckpt: self.gpu.ckpt.clone(), cond: self.gpu.cond.clone(), marker: self.gpu.marker.clone() }));
+            self.rec_ctx = Some(std::sync::Arc::new(gfx::RecCtx { m5: self.gpu.m5.clone(), device: self.gpu.device.clone(), mirror: self.mirror.buffer, ring: self.ring_gpu(), heap_set: self.gpu.heap_set, ckpt: self.gpu.ckpt.clone(), cond: self.gpu.cond.clone(), marker: self.gpu.marker.clone() }));
         }
         self.rec_ctx.clone().unwrap()
     }

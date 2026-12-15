@@ -152,6 +152,12 @@ pub struct Gpu {
     /// refusing an allocation. The mirror's blocks and the written-bit map's at the top priority
     /// (`top_priority`), the rest at the default.
     pub pageable: bool,
+    /// Robust buffer access on the device: 0 off, 1 robustBufferAccess, 2 with robustness2's
+    /// robustBufferAccess2 (`DS_NATIVE_ROBUST`).
+    pub robust: u8,
+    /// maintenance5's commands where robustness2 is on too (`want_m5`): the index buffers' sized
+    /// binds.
+    pub m5: Option<ash::khr::maintenance5::Device>,
     /// VK_KHR_pipeline_binary with VK_KHR_maintenance5 for its capture flag (`DS_NATIVE_PBIN=1`,
     /// where the device offers both): the pipeline store's binaries (NATIVE-DESIGN.md 9 step 3).
     /// `DS_NATIVE_PBIN_INTERNAL=0`: the driver's own cache off for the device.
@@ -1751,7 +1757,27 @@ unsafe extern "system" fn validation_callback(sev: vk::DebugUtilsMessageSeverity
     let id = unsafe { d.message_id_name_as_c_str() }.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let msg = unsafe { d.message_as_c_str() }.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let msg: String = msg.chars().take(1200).collect();
-    let line = format!("vulkan: {} {id} (#{n} of its kind): {msg}", if sev.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) { "error" } else { "warning" });
+    // (The command buffer's labels open at the command, innermost last, and the objects with
+    // their names: with `DS_NATIVE_LABELS` the program's hash is among them.)
+    let name = |p: *const std::ffi::c_char| if p.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned() };
+    let labels: Vec<String> = if d.p_cmd_buf_labels.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(d.p_cmd_buf_labels, d.cmd_buf_label_count as usize) }.iter().map(|l| name(l.p_label_name)).collect() };
+    let objects: Vec<String> = if d.p_objects.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(d.p_objects, d.object_count as usize) }
+            .iter()
+            .map(|o| {
+                let nm = name(o.p_object_name);
+                format!("{:?} {:#x}{}", o.object_type, o.object_handle, if nm.is_empty() { String::new() } else { format!(" {nm}") })
+            })
+            .collect()
+    };
+    let line = format!(
+        "vulkan: {} {id} (#{n} of its kind): {msg}{}{}",
+        if sev.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) { "error" } else { "warning" },
+        if labels.is_empty() { String::new() } else { format!(" [labels: {}]", labels.join(" > ")) },
+        if objects.is_empty() { String::new() } else { format!(" [objects: {}]", objects.join(", ")) }
+    );
     if let Some(f) = LOG.get() {
         f(&line);
     }
@@ -2208,8 +2234,16 @@ impl Gpu {
             independent_blend: base.independent_blend,
             shader_sampled_image_array_dynamic_indexing: base.shader_sampled_image_array_dynamic_indexing,
             shader_storage_image_array_dynamic_indexing: base.shader_storage_image_array_dynamic_indexing,
+            // Robust buffer access (2026-12-15): the translation's bound buffers are read and
+            // written past their range as the title's buffers are (a load made before its check,
+            // the last dword taken whole: `rdna::translate::mem`), which main's device covered
+            // with robustBufferAccess and robustness2 and native's did not, so such an access did
+            // what the driver liked (GPU-assisted validation, -083634: the probes' list copy past
+            // its binding). `DS_NATIVE_ROBUST=0` off (an A/B).
+            robust_buffer_access: (base.robust_buffer_access == vk::TRUE && std::env::var("DS_NATIVE_ROBUST").ok().as_deref() != Some("0")) as vk::Bool32,
             ..Default::default()
         };
+        let robust1 = features.robust_buffer_access == vk::TRUE;
         // (The 16-bit, non-uniform indexing and subgroup-size features the upscalers' own programs
         // use where the device has them (FSR's Vulkan path chooses its programs by what the device
         // offers), turned on with it: NATIVE-UPSCALERS.md.)
@@ -2270,6 +2304,17 @@ impl Gpu {
         }
         // (The pixel programs declare them only where the device takes them.)
         crate::compile::set_barycentric(want_bary);
+        // (robustness2's robustBufferAccess2 where offered: a read past a bound buffer's range
+        // gives 0 and a write there is dropped, as the title's GPU does past a V#'s records.)
+        let want_r2 = robust1 && has_ext(ash::ext::robustness2::NAME) && {
+            let mut q = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q);
+            unsafe { instance.get_physical_device_features2(pick, &mut f2) };
+            q.robust_buffer_access2 == vk::TRUE
+        };
+        if want_r2 {
+            ext_names.push(ash::ext::robustness2::NAME.as_ptr());
+        }
         let want_part = !off("DS_NATIVE_PARTITIONED") && has_ext(ash::nv::shader_subgroup_partitioned::NAME);
         if want_part {
             ext_names.push(ash::nv::shader_subgroup_partitioned::NAME.as_ptr());
@@ -2450,8 +2495,13 @@ impl Gpu {
         let want_pbin = pb_ok && has_m5;
         let pb_control = want_pbin && unsafe { crate::pbin::internal_cache_control(&instance, pick) };
         let pbin_internal_off = pb_control && if bins_asked { std::env::var("DS_NATIVE_PBIN_INTERNAL").ok().as_deref() == Some("0") } else { std::env::var("DS_NATIVE_DRIVER_CACHE").ok().as_deref() != Some("1") };
-        if want_pbin {
+        // (maintenance5 also for the index buffers' sized binds where robustness2 is on: an index
+        // past the title's INDEX_BUFFER_SIZE then reads 0, as on the title's GPU.)
+        let want_m5 = has_m5 && (want_pbin || want_r2);
+        if want_m5 {
             ext_names.push(ash::khr::maintenance5::NAME.as_ptr());
+        }
+        if want_pbin {
             ext_names.push(crate::pbin::NAME.as_ptr());
         }
         let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
@@ -2672,6 +2722,10 @@ impl Gpu {
         let prios: Vec<Vec<f32>> = counts.iter().map(|&(_, n)| vec![1.0f32; n as usize]).collect();
         let qinfo: Vec<vk::DeviceQueueCreateInfo> = counts.iter().zip(&prios).filter(|(c, _)| c.1 > 0).map(|(c, p)| vk::DeviceQueueCreateInfo::default().queue_family_index(c.0).queue_priorities(p)).collect();
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_features(&features).enabled_extension_names(&ext_names).push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
+        let mut r2_f = vk::PhysicalDeviceRobustness2FeaturesEXT::default().robust_buffer_access2(true);
+        if want_r2 {
+            dinfo = dinfo.push_next(&mut r2_f);
+        }
         let mut of_f = vk::PhysicalDeviceOpticalFlowFeaturesNV::default().optical_flow(true);
         if use_extras && sl_of.is_some() {
             dinfo = dinfo.push_next(&mut of_f);
@@ -2713,8 +2767,10 @@ impl Gpu {
         if want_stats {
             dinfo = dinfo.push_next(&mut stats_f);
         }
-        if want_pbin {
+        if want_m5 {
             dinfo = dinfo.push_next(&mut m5);
+        }
+        if want_pbin {
             // (The extension's own structures, chained by hand.)
             pb_feat.p_next = dinfo.p_next as *mut std::ffi::c_void;
             dinfo.p_next = &pb_feat as *const crate::pbin::Features as *const std::ffi::c_void;
@@ -2816,7 +2872,8 @@ impl Gpu {
         } else {
             (None, gpl_said)
         };
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_space: props.limits.sparse_address_space_size, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, hdr_md, fse, extras_on, extras_said, asks_on, asks_said, wait_idle_proxy, pqueue, fg_queues, fg_queues_said, memory_budget, pageable: want_pageable, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
+        let m5_fns = (want_m5 && want_r2).then(|| ash::khr::maintenance5::Device::new(&instance, &device));
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>(), if want_r2 { "-r2" } else if robust1 { "-r1" } else { "" }), subgroup_size, sparse: sparse_ok, sparse_space: props.limits.sparse_address_space_size, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, hdr_md, fse, extras_on, extras_said, asks_on, asks_said, wait_idle_proxy, pqueue, fg_queues, fg_queues_said, memory_budget, pageable: want_pageable, robust: if want_r2 { 2 } else { robust1 as u8 }, m5: m5_fns, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
     }
 
     /// vkDeviceWaitIdle, through an upscaler SDK's proxy where it has the device (`Extras`: its

@@ -450,7 +450,9 @@ pub fn plan_args(regs: &Regs, ds: &DrawState, cmd: &Command, st: Arc<PlanState>)
             if ds.index_base == 0 {
                 return Err("no indices");
             }
-            (Some((ds.index_base, ty)), Some((ds.index_base, (ds.index_size as u64 * bytes).max(bytes))))
+            // (The index buffer's bytes, INDEX_BUFFER_SIZE: past them the title's GPU reads index
+            // 0, the sized bind's reads too, `native::exec::gfx::bind_index`; 0 where never set.)
+            (Some((ds.index_base, ty, ds.index_size as u64 * bytes)), Some((ds.index_base, (ds.index_size as u64 * bytes).max(bytes))))
         } else {
             (None, None)
         };
@@ -469,7 +471,10 @@ pub fn plan_args(regs: &Regs, ds: &DrawState, cmd: &Command, st: Arc<PlanState>)
         if index == 0 || count == 0 {
             return Err("no indices");
         }
-        (DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance: 0 }, Some((index, count as u64 * bytes)))
+        // (The index buffer's bytes from `index` on, INDEX_BUFFER_SIZE's from the base: 0 where
+        // never set, and at least the draw's own.)
+        let index_bytes = if ds.index_size == 0 { 0 } else { (ds.index_size as u64 * bytes).saturating_sub(index - ds.index_base) };
+        (DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance: 0, index_bytes }, Some((index, count as u64 * bytes)))
     };
     Ok(Plan { st, args, indices, reads: Vec::new(), base_instance: None })
 }

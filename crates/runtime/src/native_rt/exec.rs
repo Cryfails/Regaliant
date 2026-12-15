@@ -4913,11 +4913,13 @@ fn item_gather(item_args: &[u64], item_index: &[u64], args: ::native::exec::Draw
     }
     let at = |j: usize| item_args.get(j).copied().unwrap_or(pa + j as u64 * stride as u64);
     match index {
-        Some((b0, ty)) if !item_index.is_empty() => {
+        Some((b0, ty, _)) if !item_index.is_empty() => {
             let lo = item_index.iter().copied().min().unwrap_or(b0);
             let sz = index_size(ty);
             let g = (0..max as usize).map(|j| (at(j), ((item_index.get(j).copied().unwrap_or(b0) - lo) / sz) as u32)).collect();
-            (DrawArgs::Indirect { args: pa, max, stride, count: None, index: Some((lo, ty)) }, g)
+            // (Several index buffers from the lowest on: their sizes are not known together, so
+            // bound to the mirror's end, 0.)
+            (DrawArgs::Indirect { args: pa, max, stride, count: None, index: Some((lo, ty, 0)) }, g)
         }
         _ => (args, (0..max as usize).map(|j| (at(j), 0)).collect()),
     }
@@ -13230,7 +13232,7 @@ impl Front {
     /// Why a draw does not join the stretch's last op with user words of its own (`join_items`,
     /// `FStats::items_why`): 0 it joins.
     #[allow(clippy::too_many_arguments)]
-    fn items_refusal(&mut self, stages: &[Stage], v: &Stage, ps: Option<usize>, plan: &super::draws::Plan, args: u64, stride: u32, index: Option<(u64, ash::vk::IndexType)>) -> usize {
+    fn items_refusal(&mut self, stages: &[Stage], v: &Stage, ps: Option<usize>, plan: &super::draws::Plan, args: u64, stride: u32, index: Option<(u64, ash::vk::IndexType, u64)>) -> usize {
         use ::native::exec::DrawArgs;
         use rdna::translate::BATCH_VARYING;
         if self.exact || guard_read() || gpu_loads_check() > 0 || self.ops.len() <= self.stretch_start || !self.rule.tainted.is_empty() || !self.rule.tainted_bases.is_empty() {
@@ -13245,11 +13247,11 @@ impl Front {
         let Some(Op::Draw(d)) = self.ops.last() else { return 1 };
         let DrawArgs::Indirect { args: pa, max: pm, stride: pst, count: None, index: pi } = d.plan.args else { return 2 };
         let gather = items_gather_on();
-        if pi != index {
+        if pi.map(|x| (x.0, x.1)) != index.map(|x| (x.0, x.1)) {
             // (Another index buffer: joined with its first index rebased where its type is the
             // op's and its distance a whole number of indices below 2^30, `item_gather`.)
             let near = match (pi, index) {
-                (Some((b0, t0)), Some((b1, t1))) if t0 == t1 => {
+                (Some((b0, t0, _)), Some((b1, t1, _))) if t0 == t1 => {
                     let (sz, dist) = (index_size(t1), b1.abs_diff(b0));
                     dist % sz == 0 && dist / sz < 1 << 30
                 }
@@ -22253,7 +22255,7 @@ impl Lister {
             vrec[..n].copy_from_slice(&u[..n]);
             // (Its own record and index buffer: gathered, `item_gather`.)
             let (at, index) = match gather.get(j) {
-                Some(&(g, k)) => (g, index.map(|(b, ty)| (b + k as u64 * index_size(ty), ty))),
+                Some(&(g, k)) => (g, index.map(|(b, ty, n)| (b + k as u64 * index_size(ty), ty, n.saturating_sub(k as u64 * index_size(ty))))),
                 None => (a + j as u64 * stride as u64, index),
             };
             // (Each draw's own loads: none, `join_items` joins only records without them.)
@@ -25872,7 +25874,7 @@ impl Lister {
             if let ::native::exec::DrawArgs::Indirect { args, max, stride, count, index } = p.args {
                 if LINES.fetch_add(1, Ordering::Relaxed) < 400 {
                     let tg: Vec<String> = p.colors.iter().flatten().map(|s| format!("{:#x}", s.key.base)).chain(p.depth.iter().map(|(s, _)| format!("z{:#x}", s.key.base))).collect();
-                    crate::info!("native exec: indirect draw at flip {}: records {args:#x} max {max} stride {stride} count {:?} index {:?}; targets [{}]; vs {:016x} ps {:016x}; writes {}; own loads {}+{}; cond {:?}", self.flips, count.map(|c| format!("{c:#x}")), index.map(|(i, t)| format!("{i:#x} {t:?}")), tg.join(" "), d.vs.0.hash, prec.as_ref().map_or(0, |x| x.1), d.wb.len(), own_counts.0, own_counts.1, d.cond);
+                    crate::info!("native exec: indirect draw at flip {}: records {args:#x} max {max} stride {stride} count {:?} index {:?}; targets [{}]; vs {:016x} ps {:016x}; writes {}; own loads {}+{}; cond {:?}", self.flips, count.map(|c| format!("{c:#x}")), index.map(|(i, t, n)| format!("{i:#x} {t:?} ({n} bytes)")), tg.join(" "), d.vs.0.hash, prec.as_ref().map_or(0, |x| x.1), d.wb.len(), own_counts.0, own_counts.1, d.cond);
                 }
             }
         }
@@ -26174,6 +26176,7 @@ fn run(rx: Receiver<Msg>) {
             let store_dir = super::native_cache().join("native-store");
             let stored = ::native::store::device_for_store() && g.open_store(store_dir.clone(), ::native::store::budget());
             crate::info!("native exec: graphics pipelines by stage (NATIVE-DESIGN.md 9 step 4): {} (the device: {}); the address book (a lost device's faulting addresses named): {}; pageable device memory (a full card's driver pages the lowest priority out instead of refusing): {}", if g.gfx_libs.is_some() && ::native::exec::gpl_in_play() { "on" } else if g.gfx_libs.is_some() { "off (DS_NATIVE_GPL=0)" } else { "off" }, g.gpl_said, if g.book_on() { "on" } else if ::native::addrbook::on() { "off (the driver reports no bindings)" } else { "off (DS_NATIVE_ADDRESS_BOOK=0)" }, if g.pageable { "on, the mirror's blocks at the top priority" } else if std::env::var("DS_NATIVE_PAGEABLE").ok().as_deref() == Some("0") { "off (DS_NATIVE_PAGEABLE=0)" } else { "off (the device does not offer it)" });
+            crate::info!("native exec: robust buffer access (a read past a bound buffer gives 0, a write there is dropped): {}", ["off", "robustBufferAccess only", "on (robustness2)"][g.robust.min(2) as usize]);
             if let Some(l) = ::native::gpu::CRASH_SAID.get() {
                 crate::info!("native exec: the driver compiler's crashes: {l}");
             }

@@ -1595,6 +1595,21 @@ fn ring_copy_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_RING_COPY").ok().as_deref() != Some("0"))
 }
 
+static RECCOPY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn init_reccopy() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        RECCOPY.store(std::env::var("DS_NATIVE_RECCOPY").as_deref() == Ok("1"), std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// Share the main buffer's opening barrier with the record copy. Latched at flush.
+pub fn set_reccopy(on: bool) {
+    init_reccopy();
+    RECCOPY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// `DS_NATIVE_BARRIER_SITES=1` (diagnosis): the full barriers counted by the code that first asked
 /// for each (`Exec::need_full`'s caller, through `order_why`'s), for `barrier_sites`.
 fn barrier_sites_on() -> bool {
@@ -2011,11 +2026,30 @@ enum RecMsg {
     Stop,
 }
 
-/// The records' ring's copy to video memory a deferred submission begins with (`RecMsg::End`).
+/// The records' ring's copy to video memory a submission begins with.
 struct RingCopy {
     src: vk::Buffer,
     dst: vk::Buffer,
     regions: Vec<vk::BufferCopy>,
+    share_barrier: bool,
+}
+
+impl RingCopy {
+    fn new(src: vk::Buffer, dst: vk::Buffer, regions: Vec<vk::BufferCopy>) -> Self {
+        Self { src, dst, regions, share_barrier: RECCOPY.load(std::sync::atomic::Ordering::Relaxed) }
+    }
+
+    fn record(&self, d: &impl Cmds, cb: vk::CommandBuffer) {
+        unsafe { d.cmd_copy_buffer(cb, self.src, self.dst, &self.regions) };
+        // The first main buffer on this same queue starts with cb_in's full barrier.
+        // Only unrelated zero fills and query commands can precede it. Its source
+        // includes this transfer write and its destination includes both the mirror
+        // copies overwriting slots and the shaders reading records and guard tables.
+        if !self.share_barrier {
+            let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::UNIFORM_READ | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)];
+            unsafe { d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb, &[], &[]) };
+        }
+    }
 }
 
 /// The recording worker (`rec_worker_on`): its thread, its jobs' channel and their results.
@@ -2132,11 +2166,7 @@ impl RecWorker {
                                 let mut out = Vec::with_capacity(2);
                                 if let Some(p) = pre {
                                     let c = begin(&mut pools, &mut free, lane)?;
-                                    let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::UNIFORM_READ | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)];
-                                    unsafe {
-                                        d.cmd_copy_buffer(c, p.src, p.dst, &p.regions);
-                                        d.cmd_pipeline_barrier(c, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb, &[], &[]);
-                                    }
+                                    p.record(&d, c);
                                     vkr(unsafe { d.end_command_buffer(c) }, "end")?;
                                     out.push(c);
                                 }
@@ -3232,6 +3262,7 @@ impl Exec {
         } else {
             (gpu.buffer(ring_bytes(), true)?, Err("off".to_string()))
         };
+        init_reccopy();
         let ring_dev = if ring_copy_on() { Some(gpu.buffer(ring_bytes(), false)?) } else { None };
         let staging = gpu.buffer(staging_bytes(), true)?;
         // (In video memory: the LOD statistics' atomics past it. Zeroed, and the statistics started,
@@ -4321,15 +4352,15 @@ impl Exec {
     }
 
     /// The records' ring's regions written since the last submission (`ring_dev`), for its copy.
-    fn ring_regions(&mut self) -> Option<Vec<vk::BufferCopy>> {
-        self.ring_dev.as_ref()?;
+    fn take_ring_copy(&mut self) -> Option<RingCopy> {
+        let dst = self.ring_dev.as_ref()?.buffer;
         let mut regions = std::mem::take(&mut self.ring_pending);
         if self.ring_copied < self.ring_head {
             let at = self.ring_base + self.ring_copied;
             regions.push(vk::BufferCopy { src_offset: at, dst_offset: at, size: self.ring_head - self.ring_copied });
             self.ring_copied = self.ring_head;
         }
-        (!regions.is_empty()).then_some(regions)
+        (!regions.is_empty()).then(|| RingCopy::new(self.ring.buffer, dst, regions))
     }
 
     /// A command buffer continuing the submission after a batch the worker records (`hand_batch`):
@@ -5055,6 +5086,8 @@ impl Exec {
             g.reset = true;
         }
         self.gmark(cb, GK_START, 0);
+        // Also publishes the preceding RingCopy when RECCOPY is on. Keep this
+        // before any command that reads or patches a record on either lane.
         self.full_barrier(cb);
         self.stats.full_barriers += 1;
         self.hazards.boundary = true;
@@ -5258,8 +5291,7 @@ impl Exec {
         if std::mem::take(&mut self.defer) {
             // (Deferred: the list's rest and the ring's copy to the worker, which ends the
             // submission's command buffer as a job after its ring copy's.)
-            let dst = self.ring_dev.as_ref().map_or(vk::Buffer::null(), |b| b.buffer);
-            let pre = self.ring_regions().map(|regions| RingCopy { src: self.ring.buffer, dst, regions });
+            let pre = self.take_ring_copy();
             if let Some(p) = &pre {
                 self.stats.ring_copied_bytes += p.regions.iter().map(|r| r.size).sum::<u64>();
             }
@@ -5295,8 +5327,9 @@ impl Exec {
                     }
                 }
             }
-            if let Some(regions) = self.ring_regions() {
-                let c = self.ring_copy_cb(&regions)?;
+            if let Some(copy) = self.take_ring_copy() {
+                let c = self.ring_copy_cb(&copy)?;
+                self.stats.ring_copied_bytes += copy.regions.iter().map(|r| r.size).sum::<u64>();
                 all.insert(0, SubCb::Cb(c));
                 own.push(c);
             }
@@ -5598,23 +5631,16 @@ impl Exec {
         self.ring_copied = 0;
     }
 
-    /// A command buffer copying `regions` of the records' ring to its copy in video memory
-    /// (`ring_dev`), then a barrier before everything after it reads them or writes their slots.
-    fn ring_copy_cb(&mut self, regions: &[vk::BufferCopy]) -> Result<vk::CommandBuffer, String> {
-        let dev = self.ring_dev.as_ref().ok_or("no copy of the records' ring")?.buffer;
+    /// The record copy before the first main command buffer (direct recording).
+    fn ring_copy_cb(&mut self, copy: &RingCopy) -> Result<vk::CommandBuffer, String> {
         let cb = match self.free.pop() {
             Some(c) => c,
             None => vkr(unsafe { self.gpu.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }, "command buffer")?[0],
         };
         let d = &self.gpu.device;
         vkr(unsafe { d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }, "begin")?;
-        let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::UNIFORM_READ | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)];
-        unsafe {
-            d.cmd_copy_buffer(cb, self.ring.buffer, dev, regions);
-            d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb, &[], &[]);
-        }
+        copy.record(d, cb);
         vkr(unsafe { d.end_command_buffer(cb) }, "end")?;
-        self.stats.ring_copied_bytes += regions.iter().map(|r| r.size).sum::<u64>();
         Ok(cb)
     }
 

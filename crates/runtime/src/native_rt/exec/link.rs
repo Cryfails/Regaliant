@@ -47,6 +47,8 @@ pub(super) struct Ctx {
 
 pub(super) enum Item {
     Ctx(Ctx),
+    /// The title's explicit ordering point, distinct from waits and CP writes.
+    Barrier,
     /// A draw, with the T#s whose pages were not landed for each stage (`Run::unlanded_tsharps`).
     Draw(Box<DrawOp>, [Vec<u32>; 2]),
     Dispatch(Box<Disp>, Vec<u32>),
@@ -147,7 +149,7 @@ impl Link {
         self.pushed += 1;
         if self.mode == 0 {
             // SAFETY: on this thread alone (mode 0).
-            run_item(unsafe { &mut *self.l }, it);
+            run_item(unsafe { &mut *self.l }, it, None);
             return;
         }
         self.batch.push(it);
@@ -182,7 +184,7 @@ impl Link {
                 // SAFETY: on this thread alone (mode 2).
                 let l = unsafe { &mut *self.l };
                 for it in std::mem::take(&mut self.batch) {
-                    run_item(l, it);
+                    run_item(l, it, None);
                 }
             }
         }
@@ -232,9 +234,48 @@ impl Link {
     }
 }
 
-fn run_item(l: &mut Lister, it: Item) {
+/// Owned only by native-list. Count completed link items, including context
+/// changes, across partial batches. A ring wrap or a flush during Link::sync
+/// changes the submission count just like a guest point does.
+#[derive(Default)]
+struct PrefixBudget {
+    submitted: u64,
+    listed: usize,
+    used_flip: Option<u64>,
+}
+
+impl PrefixBudget {
+    fn begin_item(&mut self, submitted: u64) {
+        if self.submitted != submitted {
+            self.submitted = submitted;
+            self.listed = 0;
+        }
+    }
+
+    fn at_barrier(&mut self, flip: u64, submit: impl FnOnce() -> Result<bool, String>) -> Result<(), String> {
+        if self.listed < BATCH || self.used_flip == Some(flip) {
+            return Ok(());
+        }
+        let result = submit();
+        // An ineligible boundary costs no budget. A real failure may already
+        // have moved commands to the worker, so never retry it.
+        if !matches!(result, Ok(false)) {
+            self.used_flip = Some(flip);
+        }
+        result.map(|_| ())
+    }
+}
+
+fn run_item(l: &mut Lister, it: Item, budget: Option<&mut PrefixBudget>) {
     match it {
         Item::Ctx(c) => l.begin(c),
+        Item::Barrier => {
+            l.ex.order_why(4);
+            if let Some(budget) = budget {
+                let r = budget.at_barrier(l.flips, || l.submit_at_barrier());
+                l.ok(r);
+            }
+        }
         Item::Draw(d, unl) => {
             // (Its box given back for the walk's next draws, `op_done_draw`.)
             let raw = Box::into_raw(d);
@@ -254,6 +295,7 @@ fn run_item(l: &mut Lister, it: Item) {
 fn lister_thread(l: *mut Lister, rx: Receiver<Vec<Item>>, back: SyncSender<Vec<Item>>, sh: Arc<Shared>) {
     LIST_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
     crate::thread::pin_native();
+    let mut budget = PrefixBudget::default();
     loop {
         let tw = Instant::now();
         let Ok(mut b) = rx.recv() else { break };
@@ -264,7 +306,9 @@ fn lister_thread(l: *mut Lister, rx: Receiver<Vec<Item>>, back: SyncSender<Vec<I
             // SAFETY: the order side does not use the lister while a batch is handed and not run.
             let l = unsafe { &mut *l };
             for it in b.drain(..) {
-                run_item(l, it);
+                budget.begin_item(l.ex.stats.submits);
+                run_item(l, it, Some(&mut budget));
+                budget.listed += 1;
             }
             l.after_batch();
         }
@@ -278,4 +322,47 @@ fn lister_thread(l: *mut Lister, rx: Receiver<Vec<Item>>, back: SyncSender<Vec<I
         let _ = back.try_send(b);
     }
     crate::info!("native exec: the lister's thread ends");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BATCH, PrefixBudget};
+
+    #[test]
+    fn one_cut_per_flip_only_after_a_full_batch_since_the_last_submit() {
+        let mut budget = PrefixBudget::default();
+        let mut cuts = Vec::new();
+        for _ in 0..BATCH - 1 {
+            budget.begin_item(12);
+            budget.listed += 1;
+        }
+        budget.at_barrier(0, || panic!("short prefix")).unwrap();
+        budget.listed += 1;
+        // The first boundary has a busy submitter. The next can still cut.
+        budget.at_barrier(0, || Ok(false)).unwrap();
+        budget.at_barrier(0, || {
+            cuts.push(13);
+            Ok(true)
+        }).unwrap();
+        budget.begin_item(13);
+        budget.listed += BATCH;
+        budget.at_barrier(0, || panic!("second cut on the same flip")).unwrap();
+        // An intervening ring wrap or synchronous flush restarts the count.
+        budget.begin_item(14);
+        budget.at_barrier(1, || panic!("stale work")).unwrap();
+        budget.listed += BATCH;
+        budget.at_barrier(1, || {
+            cuts.push(15);
+            Ok(true)
+        }).unwrap();
+        assert_eq!(cuts, [13, 15]);
+    }
+
+    #[test]
+    fn a_failed_flush_is_reported_once_without_retry() {
+        let mut budget = PrefixBudget { listed: BATCH, ..Default::default() };
+        let result = budget.at_barrier(5, || Err("ERROR_DEVICE_LOST".into()));
+        assert_eq!(result.unwrap_err(), "ERROR_DEVICE_LOST");
+        budget.at_barrier(5, || panic!("retried a failed prefix")).unwrap();
+    }
 }

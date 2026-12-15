@@ -334,6 +334,68 @@ impl super::Exec {
         }
         r
     }
+
+    /// Consider a normal flush at an explicit full ordering point between
+    /// complete lister operations. The caller owns the per-flip budget.
+    /// A false result leaves the entire submission open.
+    pub fn submit_ordered_prefix(&mut self) -> Result<bool, String> {
+        let point = OrderPoint {
+            full: self.full_pending(),
+            deferred: self.defer && self.cb == Some(deferred_cb()) && !self.rec_failed && self.rec.is_some(),
+            profiling: self.gprof.is_some(),
+            cross_lane: self.lane != 0 || self.lanes_active() || self.join.is_some() || self.waits.iter().any(Option::is_some),
+            rebind: self.bind_after_work,
+            wrapped: !self.ring_pending.is_empty(),
+            retiring: !self.retire_pending.is_empty() || !self.retire_mem_pending.is_empty() || !self.retire_fn_pending.is_empty(),
+            hook: !self.rc.list.get_mut().hooks.is_empty(),
+        };
+        if !point.eligible(&self.stats, &self.sub_at) {
+            return Ok(false);
+        }
+        let Some(sub) = self.sub.as_ref() else { return Ok(false) };
+        if !sub.wants_work() {
+            return Ok(false);
+        }
+        // flush closes the batch/run/stretch, seals ring copies and submits
+        // through the usual bind, host-write, view, job and semaphore waits.
+        // It clears dirty. Keep the request for cb_mark too: a marker first
+        // in the next buffer must leave the full dependency pending after it.
+        let result = self.flush();
+        self.need_full();
+        result.map(|()| true)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OrderPoint {
+    full: bool,
+    deferred: bool,
+    profiling: bool,
+    cross_lane: bool,
+    rebind: bool,
+    wrapped: bool,
+    retiring: bool,
+    hook: bool,
+}
+
+impl OrderPoint {
+    fn eligible(self, s: &super::Stats, prev: &super::SubWhat) -> bool {
+        self.full && self.deferred && !self.profiling && !self.cross_lane
+            && !self.rebind && !self.wrapped && !self.retiring && !self.hook
+            && (s.draws != prev.draws || s.dispatches != prev.dispatches || s.copies != prev.copies
+                || s.uploads != prev.uploads || s.fills != prev.fills || s.clears != prev.clears
+                || s.import_bytes != prev.import_bytes)
+    }
+}
+
+impl super::Submitter {
+    fn wants_work(&self) -> bool {
+        // Exec is the only sender. The worker publishes done just before
+        // receiving again, after *all* waits and the driver call for each
+        // operation. Equality excludes both queued and currently blocked work.
+        self.sent != 0 && self.done.load(std::sync::atomic::Ordering::Acquire) == self.sent
+            && self.tx.is_some() && self.err.try_lock().is_ok_and(|e| e.is_none())
+    }
 }
 
 impl Recorder {
@@ -561,7 +623,7 @@ impl Cmds for Recorder {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{RecMsg, RecWorker, RingCopy};
+    use super::super::{QOp, RecMsg, RecWorker, RingCopy, RingMarks, Stats, SubWhat, Submitter};
     use super::*;
 
     fn worker() -> (RecWorker, std::sync::mpsc::Receiver<RecMsg>) {
@@ -642,5 +704,69 @@ mod tests {
         assert_eq!(early.handoff(&mut list, 0, 1, &mut w).unwrap_err(), "the recording worker is gone");
         assert_eq!(list.len(), 0);
         assert_eq!(w.next, 7);
+    }
+
+    #[test]
+    fn only_a_full_single_lane_point_with_useful_work_can_cut() {
+        let ready = OrderPoint {
+            full: true, deferred: true, profiling: false, cross_lane: false,
+            rebind: false, wrapped: false, retiring: false, hook: false,
+        };
+        let prev = SubWhat { draws: 2, ..Default::default() };
+        let mut stats = Stats { draws: 2, writes: 3, ..Default::default() };
+        assert!(!ready.eligible(&stats, &prev)); // only label writes
+        stats.dispatches += 1;
+        assert!(ready.eligible(&stats, &prev));
+        for point in [
+            OrderPoint { full: false, ..ready },
+            OrderPoint { deferred: false, ..ready },
+            OrderPoint { profiling: true, ..ready },
+            OrderPoint { cross_lane: true, ..ready },
+            OrderPoint { rebind: true, ..ready },
+            OrderPoint { wrapped: true, ..ready },
+            OrderPoint { retiring: true, ..ready },
+            OrderPoint { hook: true, ..ready },
+        ] {
+            assert!(!point.eligible(&stats, &prev));
+        }
+    }
+
+    #[test]
+    fn dequeue_alone_does_not_request_another_submission() {
+        use std::sync::atomic::Ordering;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = Submitter {
+            tx: Some(tx), thread: None, sent: 0, done: Default::default(),
+            ns: Default::default(), jw: Default::default(), err: Default::default(),
+        };
+        assert!(!s.wants_work());
+        let submit = |value| QOp::Submit {
+            queue: vk::Queue::null(), cbs: vec![], waits: vec![],
+            sem: vk::Semaphore::null(), value, host: 17, views: 23,
+        };
+        s.send(submit(1)).unwrap();
+        assert!(!s.wants_work());
+        assert!(matches!(rx.try_recv(), Ok(QOp::Submit { value: 1, host: 17, views: 23, .. })));
+        assert!(!s.wants_work()); // still waiting on the fill, views or recording job
+        s.done.store(1, Ordering::Release);
+        assert!(s.wants_work());
+        s.send(submit(2)).unwrap();
+        assert!(rx.try_recv().is_ok());
+        *s.err.lock().unwrap() = Some("ERROR_DEVICE_LOST".into());
+        s.done.store(2, Ordering::Release);
+        assert!(!s.wants_work());
+        assert_eq!(s.send(submit(3)).unwrap_err(), "ERROR_DEVICE_LOST");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn ring_wrap_waits_for_the_submission_covering_each_region() {
+        let mut marks = RingMarks::default();
+        marks.submitted(512, 10);
+        marks.submitted(1024, 11);
+        marks.wrap();
+        assert_eq!(marks.need(512), Some(10));
+        assert_eq!(marks.need(768), Some(11));
+        assert_eq!(marks.need(1280), Some(11));
     }
 }

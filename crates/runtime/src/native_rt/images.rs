@@ -2769,13 +2769,34 @@ impl Reg {
         for storage in [false, true] {
             for class in [NumClass::Float, NumClass::Uint, NumClass::Sint] {
                 let (start, len) = rdna::translate::native::class_part(storage, class);
-                let v = self.dummy(ex, vk::ImageViewType::TYPE_2D, storage, class)?;
+                // (The sampled float part's of a depth format: a program may compare-sample an
+                // index before the title's depth view is there, which R32_SFLOAT does not allow,
+                // -094647. Sampled without comparison it reads its zeros all the same.)
+                let v = if !storage && class == NumClass::Float { self.dummy_depth(ex)? } else { self.dummy(ex, vk::ImageViewType::TYPE_2D, storage, class)? };
                 ex.heap_fill(if storage { HEAP_STORAGE } else { HEAP_SAMPLED }, start, len, v);
                 n += len as u64;
             }
         }
         crate::info!("native exec: the heaps' {n} image indices hold views of zeros until the title's views are put there");
         Ok(())
+    }
+
+    /// A sampled 2D view of a 1x1 D32_SFLOAT image of depth 0 (`fill_heap`), made once.
+    fn dummy_depth(&mut self, ex: &mut Exec) -> Result<vk::ImageView, String> {
+        let key = (vk::ImageViewType::TYPE_2D.as_raw(), false, 3u8);
+        if let Some((_, v)) = self.dummies.get(&key) {
+            return Ok(*v);
+        }
+        let format = vk::Format::D32_SFLOAT;
+        ex.images.own_next = true;
+        let n = ex.make_image(&ImageDesc { format, width: 1, height: 1, layers: 1, levels: 1, ty3d: false, cube: false });
+        ex.images.own_next = false;
+        let n = n?;
+        ex.clear_image(&n, Some((0.0, 0)), None, 0, 1)?;
+        let v = ex.image_view(&n, vk::ImageViewType::TYPE_2D, format, vk::ComponentMapping::default(), 0, 1, 0, 1, false)?;
+        self.stats.dummies += 1;
+        self.dummies.insert(key, (n, v));
+        Ok(v)
     }
 
     /// A dummy view of zeros at heap index `i` (`storage`: of the storage heap) of the type the

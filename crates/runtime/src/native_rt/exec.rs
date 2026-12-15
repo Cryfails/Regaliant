@@ -9639,6 +9639,31 @@ pub fn set_read_window(on: bool) {
     READ_WINDOW.store(on, Ordering::Relaxed);
 }
 
+// The first configured program starts a burst. Follow other selected
+// programs only on flips where that producer ran, during loading.
+static READ_BURSTS: AtomicBool = AtomicBool::new(false);
+pub fn set_read_bursts(on: bool) {
+    READ_BURSTS.store(on, Ordering::Relaxed);
+}
+
+fn read_links() -> &'static [(u64, usize)] {
+    static LINKS: OnceLock<Vec<(u64, usize)>> = OnceLock::new();
+    LINKS.get_or_init(|| parse_read_ranges(&std::env::var("DS_NATIVE_READ_LINKS").unwrap_or_default()))
+}
+
+fn in_read_burst(start: u64, flip: u64, active: Option<u64>, producer: bool) -> bool {
+    flip.wrapping_sub(start) < 48 && (producer || active == Some(flip))
+}
+
+#[test]
+fn read_bursts_cpu() {
+    assert!(in_read_burst(11, 11, None, true));
+    assert!(in_read_burst(11, 58, Some(58), false));
+    assert!(!in_read_burst(11, 12, Some(11), false));
+    assert!(!in_read_burst(11, 59, Some(59), true));
+    assert!(!in_read_burst(11, 10, None, true));
+}
+
 fn parse_read_ranges(spec: &str) -> Vec<(u64, usize)> {
     spec.split('+').filter_map(|item| {
         let (hash, index) = item.split_once(':')?;
@@ -14890,6 +14915,8 @@ struct LStats {
     first_read_started: bool,
     first_read_flip: u64,
     read_seq: u64,
+    read_active: Option<u64>,
+    read_bytes: u64,
 }
 
 /// Whether the mirror's block `g` (of `per` pages) holds GPU results guest memory does not hold
@@ -24816,23 +24843,42 @@ impl Lister {
         // (`DS_NATIVE_FIRST_READ`: the program's ranges of 64 KiB to 1 MiB probed before it runs,
         // without waiting, beside guest memory's bytes now.)
         let first = self.stats.first_reads < FIRST_READ_MAX && first_read_on(d.prog.hash);
-        let capture = (first || (self.stats.first_read_started && self.stats.first_read_flip == self.img.title_flip))
-            && READ_WINDOW.load(Ordering::Relaxed) && read_ranges().iter().any(|&(h, _)| h == d.prog.hash);
+        let flip = self.img.title_flip;
+        let within = self.stats.first_read_started && flip.wrapping_sub(self.stats.first_read_flip) < 48;
+        let window = (first || within) && READ_WINDOW.load(Ordering::Relaxed);
+        let bursts = window && READ_BURSTS.load(Ordering::Relaxed);
+        let producer = bursts && read_ranges().first().is_some_and(|&(h, _)| h == d.prog.hash);
+        let capture = window && (first || if bursts {
+            in_read_burst(self.stats.first_read_flip, flip, self.stats.read_active, producer)
+        } else {
+            self.stats.first_read_flip == flip
+        }) && (read_ranges().iter().any(|&(h, _)| h == d.prog.hash)
+            || (bursts && read_links().iter().any(|&(h, _)| h == d.prog.hash)));
         if first || capture {
             let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
             if first && !self.stats.first_read_started && ranges.iter().any(|&(_, base, size)| (0x10000..=0x100000).contains(&size) && self.ex.mirror.contains(base, size)) {
                 self.stats.first_read_started = true;
                 self.stats.first_read_flip = self.img.title_flip;
             }
-            if capture && self.stats.first_read_started && self.stats.first_read_flip == self.img.title_flip {
+            if producer && self.stats.first_read_started && flip.wrapping_sub(self.stats.first_read_flip) < 48 {
+                self.stats.read_active = Some(flip);
+            }
+            let selected = if bursts { self.stats.read_active == Some(flip) } else { self.stats.first_read_flip == flip };
+            if capture && self.stats.first_read_started && selected && self.stats.read_seq < 192 {
                 self.stats.read_seq += 1;
                 let seq = self.stats.read_seq;
                 let h = d.prog.hash;
                 for &(r, base, size) in &ranges {
-                    if !read_ranges().contains(&(h, r)) { continue; }
+                    if bursts {
+                        crate::info!("native exec: read link {seq} {h:016x} flip {flip} r{r} {base:#x}+{size:#x}");
+                    }
+                    if !read_ranges().contains(&(h, r)) && !(bursts && read_links().contains(&(h, r))) { continue; }
                     let name = format!("ar2-{seq}-{h:016x}-{base:x}-{r}.bin");
                     let (stride, free) = self.ex.probe_capacity();
-                    if let Some(blocks) = read_blocks(base, size, stride, free).filter(|_| in_span(base, size) && self.ex.mirror.contains(base, size)) {
+                    let available = if bursts { free.saturating_sub(64) } else { free };
+                    if let Some(blocks) = read_blocks(base, size, stride, available).filter(|_| in_span(base, size)
+                        && self.ex.mirror.contains(base, size) && self.stats.read_bytes + size <= 40 << 20) {
+                        self.stats.read_bytes += size;
                         crate::info!("native exec: read window {name} size {size} flip {}", self.img.title_flip);
                         self.check_later(ProbeWhat::ReadRange(name), &blocks);
                     } else {
@@ -24843,6 +24889,9 @@ impl Lister {
             if first && self.stats.first_read_started {
                 self.stats.first_reads += 1;
                 for (r, base, size) in ranges {
+                    // Subsequent bursts already have full reads. Keep the small
+                    // counters but leave room in the shared pool for those reads.
+                    if bursts && flip != self.stats.first_read_flip && size > 256 { continue; }
                     // (A range under 64 KiB, a count or a header, read whole up to 256 bytes.)
                     let small = size < 0x10000;
                     let len = if small { size.min(256) & !3 } else { 256 };
@@ -26181,6 +26230,7 @@ fn assets_pending() -> bool {
 }
 
 fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>) {
+    set_read_bursts(std::env::var("DS_NATIVE_READ_BURSTS").as_deref() == Ok("1"));
     set_read_window(std::env::var("DS_NATIVE_READ_WINDOW").as_deref() == Ok("1"));
     let draining = Arc::new(AtomicBool::new(false));
     let mut boot = Instant::now();

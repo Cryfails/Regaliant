@@ -683,21 +683,23 @@ fn vec_access(tr: &mut T, var: Word, addr: Word, n: u32) -> R<Option<VecAccess>>
 fn load_dwords(tr: &mut T, var: Word, addr: Word, n: u32, bytes: bool) -> R<Vec<Word>> {
     let u = tr.t.u32;
     let scalar = |tr: &mut T| -> R<Vec<Word>> {
-        let mut v = Vec::new();
         if bytes {
-            for k in 0..n {
-                let o = tr.u(4 * k);
-                let a = e(tr.b.i_add(u, None, addr, o))?;
-                v.push(load_bytes(tr, var, a, 4)?);
+            // Add before shifting: the byte address can wrap at 2^32.
+            let mut addrs = [addr; 4];
+            for k in 1..n {
+                let off = tr.u(4 * k);
+                addrs[k as usize] = e(tr.b.i_add(u, None, addr, off))?;
             }
-        } else {
-            let two = tr.u(2);
-            let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
-            for k in 0..n {
-                let kk = tr.u(k);
-                let i = e(tr.b.i_add(u, None, idx, kk))?;
-                v.push(load_dword(tr, var, i)?);
-            }
+            let words = load_byte_group(tr, var, &addrs[..n as usize], 4)?;
+            return Ok(words[..n as usize].to_vec());
+        }
+        let mut v = Vec::new();
+        let two = tr.u(2);
+        let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
+        for k in 0..n {
+            let kk = tr.u(k);
+            let i = e(tr.b.i_add(u, None, idx, kk))?;
+            v.push(load_dword(tr, var, i)?);
         }
         Ok(v)
     };
@@ -803,16 +805,29 @@ fn last_contained_offset(nbytes: u32) -> u32 {
 
 /// Loads `nbytes` (1..=4) little-endian bytes at an arbitrary byte address.
 fn load_bytes(tr: &mut T, var: Word, addr: Word, nbytes: u32) -> R<Word> {
+    Ok(load_byte_group(tr, var, &[addr], nbytes)?[0])
+}
+
+/// One short read or the dwords of one formatted element. All addresses
+/// differ by multiples of four, including after a swizzle or u32 wrap.
+/// Share just the alignment decision. Each word still has its own check.
+fn load_byte_group(tr: &mut T, var: Word, addrs: &[Word], nbytes: u32) -> R<[Word; 4]> {
+    let n = addrs.len();
+    debug_assert!((1..=4).contains(&n) && (n == 1 || nbytes == 4));
     let u = tr.t.u32;
     let two = tr.u(2);
-    let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
-    let lo = load_dword(tr, var, idx)?;
+    let mut idx = [0; 4];
+    let mut lo = [0; 4];
+    for (k, &addr) in addrs.iter().enumerate() {
+        idx[k] = e(tr.b.shift_right_logical(u, None, addr, two))?;
+        lo[k] = load_dword(tr, var, idx[k])?;
+    }
     let k3 = tr.u(3);
-    let sub = e(tr.b.bitwise_and(u, None, addr, k3))?;
+    let sub = e(tr.b.bitwise_and(u, None, addrs[0], k3))?;
     let mut r = lo;
     let shift = if nbytes < 4 {
         let sh = e(tr.b.shift_left_logical(u, None, sub, k3))?;
-        r = e(tr.b.shift_right_logical(u, None, lo, sh))?;
+        r[0] = e(tr.b.shift_right_logical(u, None, lo[0], sh))?;
         Some(sh)
     } else {
         None
@@ -830,21 +845,26 @@ fn load_bytes(tr: &mut T, var: Word, addr: Word, nbytes: u32) -> R<Word> {
             None => e(tr.b.shift_left_logical(u, None, sub, k3))?,
         };
         let one = tr.u(1);
-        let idx1 = e(tr.b.i_add(u, None, idx, one))?;
-        let hi = load_dword(tr, var, idx1)?;
-        let wide = u64_of(tr, lo, hi)?;
-        let shifted = e(tr.b.shift_right_logical(tr.t.u64, None, wide, sh))?;
-        let pair = e(tr.b.u_convert(u, None, shifted))?;
+        let mut pair = [0; 4];
+        for k in 0..n {
+            let idx1 = e(tr.b.i_add(u, None, idx[k], one))?;
+            let hi = load_dword(tr, var, idx1)?;
+            let wide = u64_of(tr, lo[k], hi)?;
+            let shifted = e(tr.b.shift_right_logical(tr.t.u64, None, wide, sh))?;
+            pair[k] = e(tr.b.u_convert(u, None, shifted))?;
+        }
         let cross_end = tr.current_label()?;
         ok(tr.b.branch(merge))?;
         e(tr.b.begin_block(Some(merge)))?;
-        r = e(tr.b.phi(u, None, [(r, low_end), (pair, cross_end)]))?;
+        for k in 0..n {
+            r[k] = e(tr.b.phi(u, None, [(r[k], low_end), (pair[k], cross_end)]))?;
+        }
     }
-    if nbytes == 4 {
-        return Ok(r);
+    if nbytes < 4 {
+        let m = tr.u((1u32 << (nbytes * 8)) - 1);
+        r[0] = e(tr.b.bitwise_and(u, None, r[0], m))?;
     }
-    let m = tr.u((1u32 << (nbytes * 8)) - 1);
-    e(tr.b.bitwise_and(u, None, r, m))
+    Ok(r)
 }
 
 /// Stores the low `nbytes` (1 or 2) bytes of `v` at a byte address
@@ -1521,8 +1541,10 @@ fn load_formatted(tr: &mut T, var: Word, addr: Word, fmt: u16) -> R<[Word; 4]> {
     let u = tr.t.u32;
     let size = fm.bytes();
     let ndw = size.div_ceil(4);
-    let dws = if size == 8 || size == 16 {
+    let dws = if matches!(size, 8 | 12 | 16) {
         load_dwords(tr, var, addr, ndw, true)?
+    } else if size <= 4 {
+        vec![load_bytes(tr, var, addr, size)?]
     } else {
         let mut dws = Vec::new();
         for k in 0..ndw {
@@ -1813,8 +1835,11 @@ fn load_formatted_rt(tr: &mut T, var: Word, addr: Word, n: usize) -> R<[Word; 4]
             o[k] = e(tr.b.i_add(u, None, o[k - 1], w[k - 1]))?;
         }
     }
-    let mut out = [z; 4];
-    for (k, slot) in out.iter_mut().enumerate().take(n) {
+    // Resolve each source first. Even repeated or out-of-order selectors
+    // add whole dwords to addr, so the group needs only one alignment test.
+    let mut fields = [(z, z, z, z); 4];
+    let mut addrs = [addr; 4];
+    for (k, field) in fields.iter_mut().enumerate().take(n) {
         let sh = c(tr, 3 * k as u32);
         let sel = e(tr.b.shift_right_logical(u, None, w3, sh))?;
         let sel = e(tr.b.bitwise_and(u, None, sel, k7))?;
@@ -1834,10 +1859,15 @@ fn load_formatted_rt(tr: &mut T, var: Word, addr: Word, n: usize) -> R<[Word; 4]
         // from the element's byte address, a 1- or 2-byte element in its
         // low bits) and bits.
         let di = e(tr.b.shift_right_logical(u, None, oc, k5))?;
-        let four = c(tr, 4);
-        let dbytes = e(tr.b.i_mul(u, None, di, four))?;
-        let a = e(tr.b.i_add(u, None, addr, dbytes))?;
-        let dw = load_bytes(tr, var, a, 4)?;
+        let dbytes = e(tr.b.i_mul(u, None, di, k4))?;
+        addrs[k] = e(tr.b.i_add(u, None, addr, dbytes))?;
+        *field = (sel, comp, wc, oc);
+    }
+    let dws = load_byte_group(tr, var, &addrs[..n], 4)?;
+    let mut out = [z; 4];
+    for (k, slot) in out.iter_mut().enumerate().take(n) {
+        let (sel, comp, wc, oc) = fields[k];
+        let dw = dws[k];
         let bit = e(tr.b.bitwise_and(u, None, oc, k31))?;
         let raw = e(tr.b.bit_field_u_extract(u, None, dw, bit, wc))?;
         // (Sign-extended in a u32: the base's type; ConvertSToF reads it
@@ -4783,6 +4813,52 @@ mod byte_load_tests {
             let vector = words == 2 || words == 4;
             assert_eq!(blocks.iter().map(|b| loads(b, 8) + loads(b, 16)).sum::<usize>(), usize::from(vector));
             assert_eq!(m.all_inst_iter().filter(|i| i.class.opcode == Op::Phi).count(), if vector { words } else { 0 });
+        }
+    }
+
+    #[test]
+    fn formatted_vectors_keep_aligned_load_and_share_scalar_fallback() {
+        for (format, words) in [(62, 2), (74, 3), (77, 4)] {
+            let m = shader("buffer_load_format_xyzw", format, 0xfac);
+            check_split(&m, 4, words);
+            let blocks = &m.functions[0].blocks;
+            if words == 3 {
+                assert!(blocks.iter().all(|b| loads(b, 8) + loads(b, 16) == 0));
+                continue;
+            }
+            // The aligned, in-range edge must bypass all scalar loads.
+            let vector = blocks.iter().find(|b| loads(b, 4 * words as u32) == 1).unwrap();
+            let branch = blocks.iter().filter_map(|b| b.instructions.last()).find(|i| {
+                i.class.opcode == Op::BranchConditional && Some(i.operands[1].unwrap_id_ref()) == vector.label_id()
+            }).unwrap();
+            let guard = def(&m, &branch.operands[0]);
+            assert_eq!(guard.class.opcode, Op::LogicalAnd);
+            assert_eq!(def(&m, &guard.operands[0]).class.opcode, Op::IEqual);
+            let fallback = blocks.iter().find(|b| b.label_id() == Some(branch.operands[2].unwrap_id_ref())).unwrap();
+            assert_eq!(loads(fallback, 4), words);
+            let inner_merge = fallback.instructions.last().unwrap().operands[1].unwrap_id_ref();
+            let outer_merge = vector.instructions.last().unwrap().operands[0].unwrap_id_ref();
+            let outer = blocks.iter().find(|b| b.label_id() == Some(outer_merge)).unwrap();
+            for phi in &outer.instructions[..words] {
+                assert_eq!(phi.class.opcode, Op::Phi);
+                assert_eq!(phi.operands[3].unwrap_id_ref(), inner_merge);
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_components_share_one_split_and_keep_separate_conversions() {
+        for (name, n) in [("buffer_load_format_xy", 2), ("buffer_load_format_xyz", 3), ("buffer_load_format_xyzw", 4)] {
+            let m = shader(name, FORMAT_RT, 0);
+            check_split(&m, 4, n);
+            let merge = m.functions[0].blocks.iter().find(|b| b.instructions[0].class.opcode == Op::Phi).unwrap();
+            for op in [Op::BitFieldUExtract, Op::BitFieldSExtract] {
+                let mut extracts = merge.instructions.iter().filter(|i| i.class.opcode == op);
+                for phi in &merge.instructions[..n] {
+                    assert_eq!(Some(extracts.next().unwrap().operands[0].unwrap_id_ref()), phi.result_id);
+                }
+                assert!(extracts.next().is_none());
+            }
         }
     }
 

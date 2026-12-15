@@ -3,8 +3,7 @@
 //! numbers are kept per lock so the boot row says where a wait is.
 //!
 //! Cost. A take is one relaxed add, plus a `try_lock` first: only a take that finds the lock held reads the clock (the wait), and that wait is
-//! booked by site and thread role in `flipstats`. Nothing else reads a clock (the hold-time sampler and the per-call clocks of the first
-//! measuring rounds were test instruments and are gone).
+//! booked by site and thread role. A small sample of image mutex takes also records hold time.
 
 use super::submit::MAX_QUEUES;
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -32,11 +31,15 @@ fn nest_leave() {
     HELD.with(|h| h.set(h.get().saturating_sub(1)));
 }
 
+/// Take a timestamp on one of every 64 image mutex takes.
+pub const HOLD_SAMPLE_PERIOD: u64 = 64;
+
 /// The counters of one lock.
 pub struct Stat {
     takes: AtomicU64,
     contended: AtomicU64,
     wait_us: AtomicU64,
+    hold_sample_ns: AtomicU64,
     /// The `flipstats` site a wait for this lock is booked at.
     site: usize,
 }
@@ -49,15 +52,15 @@ impl Default for Stat {
 
 impl Stat {
     pub const fn new(site: usize) -> Stat {
-        Stat { takes: AtomicU64::new(0), contended: AtomicU64::new(0), wait_us: AtomicU64::new(0), site }
+        Stat { takes: AtomicU64::new(0), contended: AtomicU64::new(0), wait_us: AtomicU64::new(0), hold_sample_ns: AtomicU64::new(0), site }
     }
 
     /// A take is counted.
     #[inline]
-    fn begin(&self) {
+    fn begin(&self) -> u64 {
         #[cfg(test)]
         nest_enter();
-        self.takes.fetch_add(1, Ordering::Relaxed);
+        self.takes.fetch_add(1, Ordering::Relaxed)
     }
 
     fn waited(&self, t: Instant) {
@@ -68,7 +71,7 @@ impl Stat {
     }
 
     pub fn mutex<'a, T>(&'a self, m: &'a Mutex<T>) -> Timed<'a, MutexGuard<'a, T>> {
-        self.begin();
+        let take = self.begin();
         let g = match m.try_lock() {
             Some(g) => g,
             None => {
@@ -78,7 +81,9 @@ impl Stat {
                 g
             }
         };
-        Timed { g, _stat: std::marker::PhantomData }
+        let hold = (self.site == super::flipstats::SITE_IMG_LOCK && (take + 1) % HOLD_SAMPLE_PERIOD == 0)
+            .then(|| (self, Instant::now()));
+        Timed { g, hold }
     }
 
     pub fn read<'a, T>(&'a self, l: &'a RwLock<T>) -> Timed<'a, RwLockReadGuard<'a, T>> {
@@ -92,7 +97,7 @@ impl Stat {
                 g
             }
         };
-        Timed { g, _stat: std::marker::PhantomData }
+        Timed { g, hold: None }
     }
 
     pub fn write<'a, T>(&'a self, l: &'a RwLock<T>) -> Timed<'a, RwLockWriteGuard<'a, T>> {
@@ -106,7 +111,7 @@ impl Stat {
                 g
             }
         };
-        Timed { g, _stat: std::marker::PhantomData }
+        Timed { g, hold: None }
     }
 
     /// `takes=.. contended=.. wait_ms=..`
@@ -127,6 +132,10 @@ impl Stat {
         self.wait_us.load(Ordering::Relaxed) / 1000
     }
 
+    pub fn hold_sample_ns(&self) -> u64 {
+        self.hold_sample_ns.load(Ordering::Relaxed)
+    }
+
     pub fn contended(&self) -> u64 {
         self.contended.load(Ordering::Relaxed)
     }
@@ -135,11 +144,14 @@ impl Stat {
 /// A guard that holds a lock (a test build checks the lock order when it drops).
 pub struct Timed<'a, G> {
     g: G,
-    _stat: std::marker::PhantomData<&'a Stat>,
+    hold: Option<(&'a Stat, Instant)>,
 }
 
 impl<G> Drop for Timed<'_, G> {
     fn drop(&mut self) {
+        if let Some((stat, since)) = self.hold {
+            stat.hold_sample_ns.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         #[cfg(test)]
         nest_leave();
     }

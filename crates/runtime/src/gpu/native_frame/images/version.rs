@@ -711,6 +711,151 @@ impl Clip {
     }
 }
 
+// A split's byte edges are emitted before its middle geometry, exactly as
+// Clip::subtract does. Disjoint cuts only edit the node for their byte span;
+// they never walk the fragments from earlier cuts.
+#[derive(Clone, Copy)]
+enum ByteFragment {
+    Whole(Clip),
+    Split { left: Option<usize>, right: Option<usize>, middle: Clip, cut: Clip },
+}
+
+fn split_disjoint_bytes(original: Clip, changes: &[Clip]) -> Vec<Clip> {
+    let mut leaves = BTreeMap::from([(original.axes[0].0, 0)]);
+    let mut fragments = vec![ByteFragment::Whole(original)];
+    for cut in changes {
+        let (lo, hi) = cut.axes[0];
+        let (&start, &index) = leaves.range(..=lo).next_back().expect("validated disjoint cut");
+        let ByteFragment::Whole(mut middle) = fragments[index] else { unreachable!("only unsplit leaves are indexed") };
+        let end = middle.axes[0].1;
+        leaves.remove(&start);
+        let mut edge = |begin, end| {
+            if begin == end {
+                return None;
+            }
+            let index = fragments.len();
+            let mut part = middle;
+            part.axes[0] = (begin, end);
+            leaves.insert(begin, index);
+            fragments.push(ByteFragment::Whole(part));
+            Some(index)
+        };
+        let left = edge(start, lo);
+        let right = edge(hi, end);
+        middle.axes[0] = (lo, hi);
+        fragments[index] = ByteFragment::Split { left, right, middle, cut: *cut };
+    }
+    let mut out = Vec::new();
+    let mut todo = vec![(0, false)];
+    while let Some((index, emit_middle)) = todo.pop() {
+        match fragments[index] {
+            ByteFragment::Whole(clip) => out.push(clip),
+            ByteFragment::Split { middle, cut, .. } if emit_middle => middle.subtract(cut, |part| out.push(part)),
+            ByteFragment::Split { left, right, .. } => {
+                todo.push((index, true));
+                if let Some(right) = right {
+                    todo.push((right, false));
+                }
+                if let Some(left) = left {
+                    todo.push((left, false));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn subtract_changes(original: Clip, changes: &[Clip]) -> Vec<Clip> {
+    if let [cut] = changes {
+        let mut out = Vec::new();
+        original.subtract(*cut, |part| out.push(part));
+        return out;
+    }
+    if changes.is_empty() {
+        return vec![original];
+    }
+    let mut sorted = changes.to_vec();
+    sorted.sort_unstable_by_key(|clip| (clip.axes, clip.samples));
+    sorted.dedup();
+    if sorted.windows(2).all(|pair| pair[0].axes[0].1 <= pair[1].axes[0].0) {
+        if sorted.iter().any(|clip| clip.axes[1..] != original.axes[1..] || clip.samples != original.samples) {
+            // Preserve the original fragment order, including the ordering
+            // of samples and rectangles from distinct byte windows.
+            let mut seen = BTreeSet::new();
+            let ordered: Vec<_> = changes.iter().copied().filter(|cut| seen.insert((cut.axes, cut.samples))).collect();
+            return split_disjoint_bytes(original, &ordered);
+        }
+        let mut out = Vec::new();
+        let mut rest = original;
+        for cut in sorted {
+            let (lo, hi) = cut.axes[0];
+            if rest.axes[0].0 < lo {
+                let mut prefix = rest;
+                prefix.axes[0].1 = lo;
+                out.push(prefix);
+            }
+            rest.axes[0].0 = hi;
+        }
+        if rest.axes[0].0 < rest.axes[0].1 {
+            out.push(rest);
+        }
+        return out;
+    }
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut remaining = vec![original];
+    for cut in changes {
+        if !seen.insert((cut.axes, cut.samples)) {
+            continue;
+        }
+        out.clear();
+        for rest in remaining.drain(..) {
+            match rest.intersect(*cut) {
+                Some(hit) => rest.subtract(hit, |part| out.push(part)),
+                None => out.push(rest),
+            }
+        }
+        std::mem::swap(&mut remaining, &mut out);
+    }
+    remaining
+}
+
+type PieceChanges = BTreeMap<VersionId, BTreeMap<usize, Vec<Clip>>>;
+
+// Virtual coverage of an original version. The physical index alone could
+// conceal old backing that changed over the same guest clip.
+struct VersionCoverage(Vec<(u64, u64, usize)>);
+
+impl VersionCoverage {
+    fn new(pieces: &[ResourceVersion]) -> Self {
+        let mut coverage: Vec<_> = pieces.iter().enumerate().map(|(ordinal, piece)| {
+            let bytes = piece.region.bytes;
+            (bytes.base, bytes.base + bytes.len, ordinal)
+        }).collect();
+        coverage.sort_unstable();
+        let mut end = 0;
+        for (_, high, _) in &mut coverage {
+            end = end.max(*high);
+            *high = end;
+        }
+        Self(coverage)
+    }
+
+    fn intersecting(&self, (lo, hi): (u64, u64)) -> impl Iterator<Item = usize> + '_ {
+        let first = self.0.partition_point(|&(_, end, _)| end <= lo);
+        self.0[first..].iter().take_while(move |&&(start, _, _)| start < hi).map(|&(_, _, ordinal)| ordinal)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PublicationCosts {
+    cuts: u64,
+    candidate_pieces: u64,
+    output_pairs: u64,
+    fragments: u64,
+    replacements: u64,
+}
+
 type TimelineKey = (u8, usize);
 
 fn timeline_key(batch: Batch) -> TimelineKey {
@@ -762,10 +907,10 @@ fn physical(backing: Backing) -> (Domain, u64, u64) {
 /// size class, only starts at most that class's maximum length before the
 /// requested start can intersect it.
 #[derive(Default)]
-struct Index(BTreeMap<Domain, BTreeMap<u32, BTreeSet<(u64, u64, u64)>>>);
+struct Index<I>(BTreeMap<Domain, BTreeMap<u32, BTreeSet<(u64, u64, I)>>>);
 
-impl Index {
-    fn insert(&mut self, backing: Backing, id: u64) {
+impl<I: Copy + Ord + Default> Index<I> {
+    fn insert(&mut self, backing: Backing, id: I) {
         let (domain, lo, hi) = physical(backing);
         self.0
             .entry(domain)
@@ -775,7 +920,7 @@ impl Index {
             .insert((lo, hi, id));
     }
 
-    fn remove(&mut self, backing: Backing, id: u64) {
+    fn remove(&mut self, backing: Backing, id: I) {
         let (domain, lo, hi) = physical(backing);
         let size = (hi - lo).ilog2();
         let Some(classes) = self.0.get_mut(&domain) else {
@@ -792,13 +937,13 @@ impl Index {
         }
     }
 
-    fn visit(&self, backing: Backing, mut visit: impl FnMut(u64)) {
+    fn visit(&self, backing: Backing, mut visit: impl FnMut(I)) {
         let (domain, lo, hi) = physical(backing);
         if let Some(classes) = self.0.get(&domain) {
             for (&size, entries) in classes {
                 let width = (2u128 << size) - 1;
                 let start = lo.saturating_sub(width as u64 - 1);
-                for &(_, end, id) in entries.range((start, 0, 0)..(hi, 0, 0)) {
+                for &(_, end, id) in entries.range((start, 0, I::default())..(hi, 0, I::default())) {
                     if lo < end {
                         visit(id);
                     }
@@ -943,6 +1088,8 @@ pub(super) struct History {
     /// The publication pieces of this history that carried their old contents (the static `PUBLICATION_PREVIOUS_CARRIED` is the process total).
     #[allow(dead_code)] // read by the tests only
     carried_pieces: u64,
+    #[cfg(test)]
+    last_publication_costs: PublicationCosts,
     cpu: Option<Arc<dyn CpuWriteHistory + Send + Sync>>,
     next_image: u64,
     next_version: u64,
@@ -950,10 +1097,10 @@ pub(super) struct History {
     images: HashMap<ImageId, ImageRecord>,
     handles: HashMap<vk::Image, ImageId>,
     versions: BTreeMap<VersionId, Record>,
-    current: Index,
+    current: Index<(u64, usize)>,
     copy_marks: BTreeMap<u64, usize>,
     blockers: BTreeMap<u64, BlockRecord>,
-    blocked: Index,
+    blocked: Index<u64>,
     unbounded: BTreeSet<u64>,
     unresolved: BTreeMap<(super::At, u32), u64>,
     lookups: BTreeMap<(super::At, u32), BTreeSet<u64>>,
@@ -963,6 +1110,25 @@ pub(super) struct History {
     /// The images with a color store that published fewer bytes than its cell (`ResourceHistory::padding_unpublished`).
     /// Never cleared; an image not in it reads whole cells.
     padding_unpublished: HashSet<ImageId>,
+}
+
+static PUBLICATION_COSTS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+fn note_publication_costs(costs: PublicationCosts) {
+    for (counter, value) in PUBLICATION_COSTS.iter().zip([
+        costs.cuts, costs.candidate_pieces, costs.output_pairs, costs.fragments, costs.replacements,
+    ]) {
+        if value != 0 {
+            counter.fetch_add(value, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+pub(in crate::gpu::native_frame) fn publication_cost_row() -> String {
+    let [cuts, candidates, pairs, fragments, replacements] =
+        PUBLICATION_COSTS.each_ref().map(|counter| counter.load(std::sync::atomic::Ordering::Relaxed));
+    format!("alias_cuts={cuts} alias_candidate_pieces={candidates} alias_output_pairs={pairs} alias_fragments={fragments} alias_changed_versions={replacements} alias_replacement_vectors={replacements}")
 }
 
 /// G487: the publications that went ahead without a version for their old contents (`publication_previous_contents_carried`), one per
@@ -1255,7 +1421,7 @@ impl History {
                 .versions
                 .insert(id);
         }
-        self.current.insert(version.backing, id.0);
+        self.current.insert(version.backing, (id.0, 0));
         if self.live_cpu {
             *self.copy_marks.entry(version.backing.mark.copies).or_default() += 1;
         }
@@ -1289,8 +1455,8 @@ impl History {
 
     fn replace_pieces(&mut self, id: VersionId, pieces: Vec<ResourceVersion>) {
         let record = self.versions.get_mut(&id).expect("validated version");
-        for old in &record.pieces {
-            self.current.remove(old.backing, id.0);
+        for (piece, old) in record.pieces.iter().enumerate() {
+            self.current.remove(old.backing, (id.0, piece));
             let mark = old.backing.mark.copies;
             if self.live_cpu && let Some(count) = self.copy_marks.get_mut(&mark)
             {
@@ -1300,8 +1466,8 @@ impl History {
                 }
             }
         }
-        for piece in &pieces {
-            self.current.insert(piece.backing, id.0);
+        for (index, piece) in pieces.iter().enumerate() {
+            self.current.insert(piece.backing, (id.0, index));
             if self.live_cpu {
                 *self.copy_marks.entry(piece.backing.mark.copies).or_default() += 1;
             }
@@ -1413,66 +1579,71 @@ impl History {
         });
     }
 
-    fn plan_cuts(
-        &self,
-        cuts: &[Invalidation],
-    ) -> Result<BTreeMap<VersionId, Vec<ResourceVersion>>, &'static str> {
-        let mut planned = BTreeMap::new();
+    fn cut_changes(&self, cuts: &[Invalidation], costs: &mut PublicationCosts) -> Result<PieceChanges, &'static str> {
+        let mut changes = PieceChanges::new();
+        let mut coverage = BTreeMap::new();
         for cut in cuts {
+            costs.cuts += 1;
             let affected = self.clip(cut.affected)?;
             let old = cut.old.clip(cut.affected.bytes)?;
             if let Some(new) = cut.new {
                 new.clip(cut.affected.bytes)?;
             }
-            let record = self
-                .versions
-                .get(&cut.previous)
-                .ok_or("resource_version_changed")?;
-            let mut pending = vec![affected];
-            for piece in &record.pieces {
+            let record = self.versions.get(&cut.previous).ok_or("resource_version_changed")?;
+            let index = coverage.entry(cut.previous).or_insert_with(|| VersionCoverage::new(&record.pieces));
+            let mut proof = Vec::new();
+            for ordinal in index.intersecting(affected.axes[0]) {
+                costs.candidate_pieces += 1;
+                let piece = &record.pieces[ordinal];
                 if !same_plane(piece.region.resource, cut.affected.resource) {
                     continue;
                 }
-                let clip = self.clip(piece.region)?;
-                let Some(inside) = clip.intersect(affected) else {
-                    continue;
-                };
+                let Some(inside) = self.clip(piece.region)?.intersect(affected) else { continue };
                 let bytes = inside.region(affected, cut.affected).bytes;
                 if piece.backing.clip(bytes)? != old.clip(bytes)? {
                     return Err("resource_invalidation_backing_changed");
                 }
-                pending = pending
-                    .into_iter()
-                    .flat_map(|rest| {
-                        let mut result = Vec::new();
-                        match rest.intersect(inside) {
-                            Some(hit) => rest.subtract(hit, |part| result.push(part)),
-                            None => result.push(rest),
-                        }
-                        result
-                    })
-                    .collect();
+                proof.push(inside);
+                changes.entry(cut.previous).or_default().entry(ordinal).or_default().push(inside);
             }
-            if !pending.is_empty() {
+            if !subtract_changes(affected, &proof).is_empty() {
                 return Err("resource_invalidation_outside_version");
             }
-            let current = planned
-                .remove(&cut.previous)
-                .unwrap_or_else(|| record.pieces.clone());
-            let mut remaining = Vec::with_capacity(current.len());
-            for piece in current {
-                if same_plane(piece.region.resource, cut.affected.resource) {
-                    let clip = self.clip(piece.region)?;
-                    if let Some(inside) = clip.intersect(affected) {
-                        self.split_version(&piece, clip, inside, &mut remaining);
-                        continue;
-                    }
-                }
-                remaining.push(piece);
-            }
-            planned.insert(cut.previous, remaining);
         }
-        Ok(planned)
+        Ok(changes)
+    }
+
+    fn replace_for_changes(
+        &self, changes: PieceChanges, costs: &mut PublicationCosts,
+    ) -> Result<BTreeMap<VersionId, Vec<ResourceVersion>>, &'static str> {
+        let mut versions = BTreeMap::new();
+        for (id, changed) in changes {
+            let original = &self.versions[&id].pieces;
+            let mut output = Vec::with_capacity(original.len());
+            let mut changed = changed.into_iter().peekable();
+            for (ordinal, piece) in original.iter().enumerate() {
+                if changed.peek().is_some_and(|(index, _)| *index == ordinal) {
+                    let (_, clips) = changed.next().expect("pending piece change");
+                    let shape = self.clip(piece.region)?;
+                    for part in subtract_changes(shape, &clips) {
+                        let region = part.region(shape, piece.region);
+                        output.push(ResourceVersion { region, backing: piece.backing.clip(region.bytes)?, ..piece.clone() });
+                        costs.fragments += 1;
+                    }
+                } else {
+                    output.push(piece.clone());
+                }
+            }
+            costs.replacements += 1;
+            versions.insert(id, output);
+        }
+        Ok(versions)
+    }
+
+    fn plan_cuts(&self, cuts: &[Invalidation]) -> Result<BTreeMap<VersionId, Vec<ResourceVersion>>, &'static str> {
+        let mut costs = PublicationCosts::default();
+        let changes = self.cut_changes(cuts, &mut costs)?;
+        self.replace_for_changes(changes, &mut costs)
     }
 
     fn apply_cuts(&mut self, planned: BTreeMap<VersionId, Vec<ResourceVersion>>) {
@@ -1613,11 +1784,10 @@ impl History {
         &self, backing: Backing,
         visit: &mut dyn FnMut(&ResourceVersion) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
-        for id in self.candidates(backing) {
-            for piece in &self.versions[&id].pieces {
-                if piece.backing.overlaps(backing)? {
-                    visit(piece)?;
-                }
+        for (id, ordinal) in self.candidate_pieces(backing) {
+            let piece = &self.versions[&id].pieces[ordinal];
+            if piece.backing.overlaps(backing)? {
+                visit(piece)?;
             }
         }
         Ok(())
@@ -1756,9 +1926,16 @@ impl History {
         Ok(HostPlan::New { id, planned })
     }
 
+    fn candidate_pieces(&self, backing: Backing) -> Vec<(VersionId, usize)> {
+        let mut candidates = Vec::new();
+        self.current.visit(backing, |(id, piece)| candidates.push((VersionId(id), piece)));
+        candidates.sort_unstable();
+        candidates
+    }
+
     fn candidates(&self, backing: Backing) -> BTreeSet<VersionId> {
         let mut candidates = BTreeSet::new();
-        self.current.visit(backing, |id| {
+        self.current.visit(backing, |(id, _)| {
             candidates.insert(VersionId(id));
         });
         candidates
@@ -2086,7 +2263,7 @@ impl History {
             // needs no scratch allocation or per-image search.
             let mut single = None;
             let mut multiple = false;
-            self.current.visit(backing, |id| {
+            self.current.visit(backing, |(id, _)| {
                 multiple |= single.is_some_and(|previous| previous != id);
                 single = Some(id);
             });
@@ -2109,18 +2286,14 @@ impl History {
                 }
             }
             let mut cells = vec![(clip, None)];
-            for id in self.candidates(backing) {
-                for piece in &self.versions[&id].pieces {
-                    let shape = self.clip(piece.region)?;
-                    let Some(hit) =
-                        project(region, clip, backing, piece.region, shape, piece.backing)
-                    else {
-                        continue;
-                    };
-                    let content =
-                        self.version_evidence(piece, region, clip, hit, backing, access)?;
-                    overlay(&mut cells, hit, content, region.resource);
-                }
+            for (id, ordinal) in self.candidate_pieces(backing) {
+                let piece = &self.versions[&id].pieces[ordinal];
+                let shape = self.clip(piece.region)?;
+                let Some(hit) = project(region, clip, backing, piece.region, shape, piece.backing) else {
+                    continue;
+                };
+                let content = self.version_evidence(piece, region, clip, hit, backing, access)?;
+                overlay(&mut cells, hit, content, region.resource);
             }
             let mut blocked = BTreeSet::new();
             self.blocked.visit(backing, |id| {
@@ -2264,7 +2437,11 @@ impl History {
         let original = self.clip(source.original)?;
         let (domain, lo, hi) = physical(destination);
         let mut found = None;
-        for piece in &source.pieces {
+        for (id, ordinal) in self.candidate_pieces(destination) {
+            if id != origin {
+                continue;
+            }
+            let piece = &source.pieces[ordinal];
             let shape = self.clip(piece.region)?;
             let (kind, begin, end) = physical(piece.backing);
             if kind == domain
@@ -2627,13 +2804,16 @@ impl ResourceHistory for History {
         cuts: &[Invalidation],
         ids: &mut Vec<VersionId>,
     ) -> Result<(), &'static str> {
-        let mut planned = self.plan_cuts(cuts)?;
+        let mut costs = PublicationCosts::default();
+        let mut changes = self.cut_changes(cuts, &mut costs)?;
         let mut released = BTreeMap::new();
         let last = self
             .next_version
             .checked_add(writes.pieces().len() as u64)
             .ok_or("resource_version_ids_exhausted")?;
-        let mut staged = Vec::with_capacity(writes.pieces().len());
+        let mut staged: Vec<(Region, Clip, Backing, Option<(Region, Clip, Backing)>)> =
+            Vec::with_capacity(writes.pieces().len());
+        let mut outputs = Index::<usize>::default();
         // The pieces that carry their old contents (G487), counted when the publication commits, never for one that refuses.
         let mut carried_notes: Vec<(Region, &'static str)> = Vec::new();
         for write in writes.pieces() {
@@ -2747,42 +2927,38 @@ impl ResourceHistory for History {
                     own_pending,
                 )?;
             }
-            for &(other, shape, run, _) in &staged {
-                if project(region, clip, backing, other, shape, run).is_some() {
-                    return Err("publication_overlapping_outputs");
-                }
+            let mut overlap = false;
+            outputs.visit(backing, |index| {
+                costs.output_pairs += 1;
+                let (other, shape, run, _) = staged[index];
+                overlap |= project(region, clip, backing, other, shape, run).is_some();
+            });
+            if overlap {
+                return Err("publication_overlapping_outputs");
             }
-            for id in self.candidates(backing) {
-                let mut pieces = planned
-                    .remove(&id)
-                    .unwrap_or_else(|| self.versions[&id].pieces.clone());
-                let mut remaining = Vec::with_capacity(pieces.len());
-                for piece in pieces.drain(..) {
-                    let shape = self.clip(piece.region)?;
-                    let Some(cut) =
-                        project(piece.region, shape, piece.backing, region, clip, backing)
-                    else {
-                        remaining.push(piece);
-                        continue;
-                    };
-                    if store.origin == Some(id)
-                        && !same_plane(piece.region.resource, region.resource)
-                    {
-                        remaining.push(piece);
-                        continue;
-                    }
-                    // The later writer in queue order supersedes the earlier over the bytes they share, whether both
-                    // write one plane or an image and a buffer write the same memory. Writers the history cannot order
-                    // (another queue, no edge between them) still refuse.
-                    if !matches!(&piece.producer,
-                        Producer::Gpu { write, .. } if ordered_before(write.declaration().op, declaration.op))
-                    {
+            for (id, ordinal) in self.candidate_pieces(backing) {
+                costs.candidate_pieces += 1;
+                let piece = &self.versions[&id].pieces[ordinal];
+                let shape = self.clip(piece.region)?;
+                let Some(cut) = project(piece.region, shape, piece.backing, region, clip, backing) else {
+                    continue;
+                };
+                if store.origin == Some(id) && !same_plane(piece.region.resource, region.resource) {
+                    continue;
+                }
+                let piece_changes = changes.entry(id).or_default().entry(ordinal).or_default();
+                if !matches!(&piece.producer,
+                    Producer::Gpu { write, .. } if ordered_before(write.declaration().op, declaration.op))
+                {
+                    // Earlier cuts can have removed this intersection already.
+                    if subtract_changes(shape, piece_changes).iter().any(|part| part.intersect(cut).is_some()) {
                         return Err("resource_unordered_writers");
                     }
-                    self.split_version(&piece, shape, cut, &mut remaining);
+                    continue;
                 }
-                planned.insert(id, remaining);
+                piece_changes.push(cut);
             }
+            outputs.insert(backing, staged.len());
             let released = if matches!(store.content, Content::Pending { .. } | Content::Unknown(_)) {
                 None
             } else {
@@ -2793,7 +2969,15 @@ impl ResourceHistory for History {
             };
             staged.push((region, clip, backing, released));
         }
+        changes.retain(|_, pieces| {
+            pieces.retain(|_, cuts| !cuts.is_empty());
+            !pieces.is_empty()
+        });
+        let planned = self.replace_for_changes(changes, &mut costs)?;
         // Every receipt and cut is checked before anything drains or publishes.
+        #[cfg(test)]
+        { self.last_publication_costs = costs; }
+        note_publication_costs(costs);
         leaves_padding(writes.pieces(), &mut self.padding_unpublished);
         for write in writes.pieces() {
             if let Some(origin) = write.store().origin {
@@ -3260,13 +3444,17 @@ mod n18u5_order_tests {
     use ash::vk::Handle;
 
     fn fixture() -> (History, Region, Region) {
+        fixture_samples(1)
+    }
+
+    fn fixture_samples(samples: u32) -> (History, Region, Region) {
         let native = NativeLayout::for_game(&SurfaceDesc {
             sw_mode: 27, format: 56, width: 64, height: 64, levels: 1, slices: 1, linear_pitch: None,
         }).unwrap();
         let plane = GuestRange { base: 0x40_0000, len: native.size(1) };
         let layout = Arc::new(ImageLayout {
             format: vk::Format::R8G8B8A8_UNORM, aspect: vk::ImageAspectFlags::COLOR,
-            extent: vk::Extent3D { width: 64, height: 64, depth: 1 }, layers: 1, samples: 1,
+            extent: vk::Extent3D { width: 64, height: 64, depth: 1 }, layers: 1, samples,
             stride: native.slice_size, plane, layout: Arc::new(native), metadata: Arc::from(Vec::new()),
         });
         let surface = Surface {
@@ -3314,6 +3502,149 @@ mod n18u5_order_tests {
         let mut ids = Vec::new();
         history.publish(VerifiedWrites::check(&mut writes, |_| unreachable!())?, &[], &mut ids)?;
         ids.pop().ok_or("resource_version_changed")
+    }
+
+    fn byte_clip(history: &History, region: Region, offset: u64, len: u64) -> Region {
+        let shape = history.clip(region).unwrap();
+        let mut clipped = shape;
+        clipped.axes[0] = (region.bytes.base + offset, region.bytes.base + offset + len);
+        clipped.region(shape, region)
+    }
+
+    #[test]
+    fn n23sp1_disjoint_writes_keep_receipt_order_and_replace_once() {
+        for count in [32, 64] {
+            let (mut history, _, buffer) = fixture();
+            let source = publish(&mut history, op(0, 1), buffer, Use::Write).unwrap();
+            let mut writes = Vec::new();
+            let whole = backing(buffer.bytes);
+            let mut output_regions = Vec::new();
+            // Reverse physical order. The receipt IDs must follow the commands' output list.
+            for (ordinal, offset) in (0..count).rev().enumerate() {
+                let region = byte_clip(&history, buffer, 8 * offset, 4);
+                let declaration = WriteDeclaration {
+                    op: op(0, 2), output: ordinal as u32, usage: Use::Write, reach: region,
+                    load: Coverage::None, overwrite: Coverage::Whole,
+                };
+                writes.push(RecordedWrite::fixture(declaration, whole.clip(region.bytes).unwrap(),
+                    Store { region, overwrite: Coverage::Whole, content: Content::Plain, origin: None }));
+                output_regions.push(region);
+            }
+            let mut ids = vec![source];
+            history.publish(VerifiedWrites::check(&mut writes, |_| unreachable!()).unwrap(), &[], &mut ids).unwrap();
+            assert!(writes.is_empty());
+            for (ordinal, (id, region)) in ids[1..].iter().zip(output_regions).enumerate() {
+                assert_eq!(*id, VersionId(source.0 + 1 + ordinal as u64));
+                assert_eq!(history.versions[id].pieces[0].region, region);
+            }
+            let costs = history.last_publication_costs;
+            assert_eq!((costs.output_pairs, costs.replacements, costs.candidate_pieces), (0, 1, count));
+            assert_eq!(history.versions[&source].pieces.first().unwrap().region.bytes.base, buffer.bytes.base + 4);
+            assert_eq!(history.versions[&source].pieces.len(), count as usize);
+        }
+    }
+
+    #[test]
+    fn n23sp1_disjoint_geometry_preserves_fragment_order() {
+        let original = Clip { axes: [(0, 24), (0, 3), (0, 8), (0, 8), (0, 2)], samples: 0b1111 };
+        let mut first = original;
+        first.axes[0] = (14, 21);
+        first.axes[1] = (1, 2);
+        first.samples = 0b1100;
+        let mut second = original;
+        second.axes[0] = (3, 12);
+        second.axes[2] = (1, 7);
+        second.axes[4] = (1, 2);
+        for cuts in [[first, second], [second, first]] {
+            let mut expected = vec![original];
+            for cut in cuts {
+                let mut next = Vec::new();
+                for part in expected {
+                    if let Some(hit) = part.intersect(cut) {
+                        part.subtract(hit, |part| next.push(part));
+                    } else {
+                        next.push(part);
+                    }
+                }
+                expected = next;
+            }
+            assert_eq!(subtract_changes(original, &cuts), expected);
+        }
+    }
+
+    #[test]
+    fn n23sp1_reversed_duplicate_cuts_and_late_invalid_cut() {
+        let (mut history, _, buffer) = fixture();
+        let source = publish(&mut history, op(0, 1), buffer, Use::Write).unwrap();
+        let make_cut = |offset| {
+            let affected = byte_clip(&history, buffer, offset, 4);
+            let old = backing(buffer.bytes).clip(affected.bytes).unwrap();
+            Invalidation { previous: source, affected, old, new: Some(old) }
+        };
+        let (a, b) = (make_cut(4), make_cut(12));
+        let before = history.next_version;
+        let pieces = |plan: BTreeMap<VersionId, Vec<ResourceVersion>>| {
+            plan[&source].iter().map(|piece| (piece.region, piece.backing)).collect::<Vec<_>>()
+        };
+        let sorted = pieces(history.plan_cuts(&[a, b]).unwrap());
+        assert_eq!(sorted, pieces(history.plan_cuts(&[b, a, a]).unwrap()));
+        assert_eq!(sorted.iter().map(|(region, _)| region.bytes.base - buffer.bytes.base).collect::<Vec<_>>(), [0, 8, 16]);
+        let changed = Invalidation { old: Backing { watch: 1, ..a.old }, ..a };
+        let mut ids = vec![VersionId(99)];
+        let mut writes = vec![write(op(0, 2), buffer, Use::Write)];
+        assert_eq!(
+            history.publish(VerifiedWrites::check(&mut writes, |_| unreachable!()).unwrap(), &[b, a, changed], &mut ids),
+            Err("resource_invalidation_backing_changed"),
+        );
+        assert_eq!(ids, [VersionId(99)]);
+        assert_eq!(history.next_version, before);
+        assert_eq!(history.versions[&source].pieces[0].region, buffer);
+        assert_eq!(writes.len(), 1);
+    }
+
+    #[test]
+    fn n23sp1_disjoint_samples_load_the_prepublication_version() {
+        let (mut history, image, _) = fixture_samples(2);
+        let previous = publish(&mut history, op(0, 1), image, Use::Color).unwrap();
+        history.set_carry(true);
+        let mut writes: Vec<_> = [2, 1].into_iter().enumerate().map(|(n, mask)| {
+            let region = Region { samples: Some(mask), rect: Some((0, 0, 8, 8)), ..image };
+            let declaration = WriteDeclaration {
+                op: op(0, 2), output: n as u32, usage: Use::Color, reach: region,
+                load: Coverage::Whole, overwrite: Coverage::None,
+            };
+            RecordedWrite::fixture(declaration, backing(region.bytes),
+                Store { region, overwrite: Coverage::None, content: Content::Native, origin: None })
+        }).collect();
+        let mut ids = Vec::new();
+        history.publish(VerifiedWrites::check(&mut writes, |_| unreachable!()).unwrap(), &[], &mut ids).unwrap();
+        assert_eq!(history.carried_pieces, 0);
+        assert_eq!(ids, [VersionId(previous.0 + 1), VersionId(previous.0 + 2)]);
+        assert_eq!(history.versions[&ids[0]].pieces[0].region.samples, Some(2));
+        assert_eq!(history.versions[&ids[1]].pieces[0].region.samples, Some(1));
+        assert!(history.versions[&previous].pieces.iter().all(|piece| {
+            let rect = piece.region.rect.unwrap();
+            rect.0 >= 8 || rect.1 >= 8
+        }));
+    }
+
+    #[test]
+    fn n23sp1_cross_plane_transfer_keeps_and_pins_its_origin() {
+        let (mut history, image, buffer) = fixture();
+        let origin = publish(&mut history, op(0, 1), buffer, Use::Write).unwrap();
+        let mut transfer = op(0, 2);
+        transfer.batch.value = 2;
+        let declaration = WriteDeclaration {
+            op: transfer, output: 0, usage: Use::TransferDst, reach: image,
+            load: Coverage::None, overwrite: Coverage::Whole,
+        };
+        let mut writes = vec![RecordedWrite::fixture(declaration, backing(image.bytes),
+            Store { region: image, overwrite: Coverage::Whole, content: Content::Native, origin: Some(origin) })];
+        let mut ids = Vec::new();
+        history.publish(VerifiedWrites::check(&mut writes, |_| unreachable!()).unwrap(), &[], &mut ids).unwrap();
+        assert_eq!(history.versions[&ids[0]].pieces[0].origin, Some(origin));
+        assert_eq!(history.versions[&origin].pieces[0].region, buffer);
+        assert_eq!(history.versions[&origin].pending[&timeline_key(transfer.batch)], transfer.batch.value);
     }
 
     /// The versions a reader after `after` finds over the reach, with whether each is an image's.

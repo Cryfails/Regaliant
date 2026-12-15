@@ -65,6 +65,7 @@ pub(in crate::gpu::native_frame) struct AliasPlan<'a> {
     // A version has one immutable producer over all its fragments. The
     // guarded plan can hand it to the caller at the first cut discovery.
     cut_writers: RefCell<BTreeMap<VersionId, Option<Operation>>>,
+    cut_gaps: Option<&'a RefCell<Vec<ResourceRegion>>>,
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
@@ -75,7 +76,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame) fn alias_plan<'a>(
         backing: &'a ReadBacking<'a>, versions: &'a ReadVersions<'a>,
     ) -> AliasPlan<'a> {
-        AliasPlan { backing, versions, layouts: None, device: None, why: None, carry: false, carried: std::cell::Cell::new(0), cut_writers: RefCell::new(BTreeMap::new()) }
+        AliasPlan { backing, versions, layouts: None, device: None, why: None, carry: false, carried: std::cell::Cell::new(0), cut_writers: RefCell::new(BTreeMap::new()), cut_gaps: None }
     }
 
     /// G487 carry, for the files outside `images` that hold a gap of their own (unit N22-KC2: `live/write_claims.rs`): whether this store runs live with the
@@ -90,6 +91,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame) fn with_resource_alias_plan<T>(
         &self, visit: impl FnOnce(&AliasPlan<'_>) -> Result<T, &'static str>,
     ) -> Result<T, &'static str> {
+        self.with_alias_plan(None, visit)
+    }
+
+    pub(in crate::gpu::native_frame) fn with_publication_alias_plan<T>(
+        &self, gaps: &mut Vec<ResourceRegion>,
+        visit: impl FnOnce(&AliasPlan<'_>) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        let staged = RefCell::new(Vec::new());
+        let result = self.with_alias_plan(Some(&staged), visit)?;
+        *gaps = staged.into_inner();
+        Ok(result)
+    }
+
+    fn with_alias_plan<T>(
+        &self, cut_gaps: Option<&RefCell<Vec<ResourceRegion>>>,
+        visit: impl FnOnce(&AliasPlan<'_>) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
         let backing = |arena: &dyn Arena, reach| self.history_resource_backing(arena, reach);
         let versions = |run, visit: &mut dyn FnMut(&ResourceVersion) -> Result<(), &'static str>| {
             self.contents.ledger.history.visit_backed(run, visit)
@@ -102,6 +120,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         plan.device = Some(&device);
         plan.why = Some(&why);
         plan.carry = self.carrying();
+        plan.cut_gaps = cut_gaps;
         // The command the plan runs for, so an `alias_unproven` line names it. For a buffer reader the ledger's command can be another
         // queue's last (`with_sync_reader` holds the reader's own and is private to the ledger).
         crate::mem::with_alias_command(crate::mem::alias_command_of_key(self.contents.ledger.cmd), || visit(&plan))
@@ -411,6 +430,16 @@ pub(in crate::gpu::native_frame::images) fn note_gap_carried(site: &str, case: &
         reach.bytes.base, reach.bytes.len, gap_what(reach), crate::mem::backing_gap_report(reach.bytes));
 }
 
+pub(in crate::gpu::native_frame) fn publish_cut_gaps(op: Operation, gaps: Vec<ResourceRegion>) {
+    if !gaps.is_empty() {
+        crate::mem::with_alias_command(Some((op.at.queue, op.at.seq)), || {
+            for region in gaps {
+                note_gap_carried("cuts_gap", "", region);
+            }
+        });
+    }
+}
+
 /// [`note_gap_carried`] for a site that holds bytes and no resource reach (unit N22-KC2): the word of a descriptor no mapping holds, the tail of a
 /// window past the run that exists, the range of a CPU read or a write reservation that has a hole. Same count ([`arena_gap_carried`]), one capped
 /// line for each site (its own cap, so one site cannot use up the lines of another), naming the case and the mapping state behind the first missing byte.
@@ -666,7 +695,11 @@ impl AliasInvalidation for AliasPlan<'_> {
             gap = true;
         }
         if gap {
-            self.carry_gap("cuts_gap", "", reach);
+            if let Some(gaps) = self.cut_gaps {
+                gaps.borrow_mut().push(reach);
+            } else {
+                self.carry_gap("cuts_gap", "", reach);
+            }
         }
         out.extend(staged);
         Ok(())
@@ -4965,6 +4998,30 @@ mod n20sr_tests {
     fn owned(bytes: GuestRange, allocation: u64) -> Backing {
         let mark = RangeMark { map: 1, touched: 0, image: 0, cp: 0, copies: 0 };
         Backing { allocation, storage: Storage::Owned { bytes, offset: 0, lifetime: allocation }, mark, watch: 0 }
+    }
+
+    #[test]
+    fn n23sp1b_cut_gaps_are_staged_and_nonresident_gaps_are_silent() {
+        let region = reach();
+        let first = owned(range(BASE, 64), 1);
+        let rest = range(BASE + 64, 128);
+        let backing = |_: &dyn Arena, _: ResourceRegion| Ok(vec![first]);
+        let versions = |_: Backing, _: &mut VisitVersion<'_>| Ok(());
+        let nonresident = |_: ResourceRegion| Ok(vec![rest]);
+        let gaps = RefCell::new(Vec::new());
+        let mut plan = NativeImages::<NoDiag>::alias_plan(&backing, &versions);
+        plan.carry = true;
+        plan.cut_gaps = Some(&gaps);
+        let mut cuts = Vec::new();
+        plan.cuts(region, &[first], &mut cuts).unwrap();
+        assert_eq!(&*gaps.borrow(), &[region]);
+        assert_eq!(plan.carried.get(), 0, "discovery did not book the carry");
+        assert!(cuts.is_empty());
+
+        gaps.borrow_mut().clear();
+        plan.device = Some(&nonresident);
+        plan.cuts(region, &[first], &mut cuts).unwrap();
+        assert!(gaps.borrow().is_empty());
     }
 
     fn arena(unmapped: &[GuestRange]) -> Unmapped {

@@ -1331,6 +1331,11 @@ impl Progress for Spine {
 pub trait Windows: Send + Sync {
     /// A window that holds the whole range: its buffer and the range's offset in it (named refusal otherwise).
     fn window(&self, r: GuestRange) -> Result<BufRef, &'static str>;
+    /// One mapped fragment with its guest base and length.
+    fn window_fragment(&self, _r: GuestRange) -> Result<Option<(GuestRange, BufRef)>, &'static str> {
+        Ok(None)
+    }
+
     /// Reuse a direct host-coherent import only. A snapshot would capture stale bytes.
     fn imported_window(&self, _r: GuestRange) -> Option<BufRef> { None }
     fn buffer_size(&self, _buffer: vk::Buffer) -> Option<u64> { None }
@@ -1941,6 +1946,29 @@ impl<'a> QueueArena<'a> {
 }
 
 impl QueueArena<'_> {
+    /// For consumers that can address an individual resident piece.
+    /// The whole-buffer interface below still requires one complete window.
+    pub(super) fn locate_fragment(&self, request: GuestRange) -> Result<Option<(GuestRange, BufRef)>, &'static str> {
+        let end = super::resource::checked_end(request).map_err(|_| hole::ARENA_GAP)?;
+        let Some((served, buffer)) = self.inner.win.window_fragment(request)? else {
+            return Ok(None);
+        };
+        let served_end = super::resource::checked_end(served).map_err(|_| hole::ARENA_GAP)?;
+        if served.base < request.base || served_end > end || buffer.len != served.len
+            || !self.inner.host.mapped(served.base, served.len)
+        {
+            return Err(hole::ARENA_GAP);
+        }
+        let direct = || self.inner.win.imported_window(served).filter(|import| import.len == served.len);
+        match self.spine.gpu_read_cp_window(self.slot, served.base, served_end, direct) {
+            Ok(import) => Ok(Some((served, import.unwrap_or(buffer)))),
+            Err(_) => {
+                self.inner.note_cp_effect_read();
+                Err(GPU_READ_OF_PENDING_CP_EFFECT)
+            }
+        }
+    }
+
     fn locate_live(&self, r: GuestRange, receipt: Option<&Cell<Option<ReadRefusal>>>) -> Result<BufRef, &'static str> {
         if let Some(end) = r.base.checked_add(r.len) {
             match self.spine.gpu_read_cp_window(self.slot, r.base, end, || {
@@ -2229,11 +2257,12 @@ pub trait CmdOps: Send + Sync {
     /// A batch of queue `slot` begins (`end` false: its first command; it completes at timeline value `value`) or ends (`end` true: its last,
     /// after the images went home; `value` is not used) in `cb`: the engine's GPU timer writes a timestamp (`gputime`). Nothing by default.
     fn gpu_stamp(&self, _slot: usize, _cb: vk::CommandBuffer, _end: bool, _value: u64) {}
-    /// A batch of queue `slot` got its command buffer `cb` (whoever opened it, before any command is recorded): the game's GPU stamp
-    /// blocks start a new batch here (`gamestamp::begin`). Nothing by default.
+    /// Recorder hook when a batch gets its command buffer. Nothing by default.
     fn batch_begin(&self, _slot: usize, _cb: vk::CommandBuffer) {}
     /// A game GPU stamp of queue `slot` at this place of `cb` (`gamestamp::record`): its booking, or the refusal. None by default.
-    fn game_stamp(&self, _slot: usize, _cb: vk::CommandBuffer, _top: bool) -> Result<u64, &'static str> {
+    fn game_stamp(
+        &self, _slot: usize, _cb: vk::CommandBuffer, _top: bool, _outside_rendering: &mut dyn FnMut(),
+    ) -> Result<u64, &'static str> {
         Err(super::gamestamp::name::NOT_MEASURED)
     }
     fn image_barrier(&self, cb: vk::CommandBuffer, image: vk::Image, aspect: vk::ImageAspectFlags, step: ImgStep);
@@ -2295,12 +2324,10 @@ impl CmdOps for VkOps {
         super::gputime::stamp(slot, cb, end, value);
     }
 
-    fn batch_begin(&self, slot: usize, cb: vk::CommandBuffer) {
-        super::gamestamp::begin(slot, cb);
-    }
-
-    fn game_stamp(&self, slot: usize, cb: vk::CommandBuffer, top: bool) -> Result<u64, &'static str> {
-        super::gamestamp::record(slot, cb, top)
+    fn game_stamp(
+        &self, slot: usize, cb: vk::CommandBuffer, top: bool, outside_rendering: &mut dyn FnMut(),
+    ) -> Result<u64, &'static str> {
+        super::gamestamp::record(slot, cb, top, outside_rendering)
     }
 
     fn barrier_all(&self, cb: vk::CommandBuffer) {
@@ -2459,7 +2486,7 @@ struct TextureLifetimeRecording {
 /// The steps every batch of a game queue starts with, run once by `Spine::open_cmd_batch` whoever opens the batch's command buffer (the live
 /// recorder's first command, or a same-queue wait's barrier), under the queue's lock, before anything is recorded in `cb` (`value` is the
 /// batch's timeline value):
-/// 1. the game's GPU stamp blocks start a new batch (`CmdOps::batch_begin`: a stamp of a later batch never joins an earlier batch's block);
+/// 1. the recorder hook (`CmdOps::batch_begin`);
 /// 2. the begin barrier (`CmdOps::barrier_all`): Vulkan synchronization2, "the first synchronization scope includes all commands that occur
 ///    earlier in submission order" than the barrier, so it orders every earlier batch's writes on the queue before this batch's reads and
 ///    writes (a command buffer boundary is no dependency by itself);
@@ -2721,11 +2748,12 @@ impl SpineRecorder {
             && b.current(&self.spine, b.range)
     }
 
-    /// A game GPU stamp (`LiveCp::stamp`) in the open batch's command buffer. No barrier and no end of a rendering instance: a timestamp
-    /// orders itself after the earlier work (vkCmdWriteTimestamp2) and may be written inside an instance (the engine sets no view mask).
+    /// A game GPU stamp in the open batch. End rendering if the query block needs a command-buffer reset.
     fn cp_stamp(&mut self, top: bool) -> Result<u64, &'static str> {
         let cb = self.begin().ok_or_else(|| self.failed.take().unwrap_or("live_no_command_buffer"))?;
-        self.ops.game_stamp(self.slot, cb, top)
+        self.ops.game_stamp(self.slot, cb, top, &mut || {
+            self.leaf.close_if(cb);
+        })
     }
 
     /// Before a CP op: everything earlier has completed (see [`CmdOps::barrier_cp`]); nothing before it is a hazard now.
@@ -6160,7 +6188,7 @@ impl LockedImages {
         if self.fetched || self.touched {
             let mut g = self.shared.lock_images();
             if let Some(at) = at && let StoredImages::Native(images) = &mut g.0 {
-                let _ = images.finish_recorded_color_replacements(at, None);
+                images.cancel_recorded_color_replacements(at);
             }
             g.0.take_attempted(self.slot, &mut self.attempts, &mut self.wrote);
             self.fetched = false;
@@ -8329,7 +8357,6 @@ fn note_unproven_call(at: &At, command: refusal_census::Command, delta: &Unrun, 
 impl DispatchSink for LiveDispatch {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
         let sh = self.shared.clone();
-        super::gputime::note_program(self.slot, program);
         let _call = InCall::new(&sh.flight, self.slot);
         let dcc = DccCommandScope::begin(&sh, *at, "dispatch", Some(program), None);
         if self.gfx {
@@ -9856,6 +9883,7 @@ pub fn prefetch_store() -> bool {
     }
     let load = Box::new(move || {
         crate::log::set_thread_name("nframe-store");
+        super::flipstats::register_other_thread("nframe-store");
         crate::info!("NFRAME LIVE store prefetch: started at device ready (DS_LIVE_STORE_PREFETCH=1)");
         let t = std::time::Instant::now();
         match load_store(&root) {
@@ -10357,7 +10385,9 @@ mod tests {
         fn fill_buffer(&self, cb: vk::CommandBuffer, _b: vk::Buffer, offset: u64, size: u64, v: u32) {
             self.0.lock().push((cb.as_raw(), format!("fill {offset:#x} {size} {v:#x}")));
         }
-        fn game_stamp(&self, _slot: usize, cb: vk::CommandBuffer, top: bool) -> Result<u64, &'static str> {
+        fn game_stamp(
+            &self, _slot: usize, cb: vk::CommandBuffer, top: bool, _outside_rendering: &mut dyn FnMut(),
+        ) -> Result<u64, &'static str> {
             self.0.lock().push((cb.as_raw(), format!("write_timestamp top={top}")));
             Ok(0x77)
         }
@@ -10968,6 +10998,38 @@ mod tests {
     }
 
     // ---- ex3refuse: gpu_read_of_pending_cp_effect and write_history_full, as the live queue names them ----
+
+    #[test]
+    fn n23sp1b_fragment_checks_only_the_served_bytes_and_preserves_whole_lookups() {
+        struct FragmentWindow(GuestRange);
+        impl Windows for FragmentWindow {
+            fn window(&self, range: GuestRange) -> Result<BufRef, &'static str> {
+                OneWindow.window(range)
+            }
+
+            fn window_fragment(&self, _: GuestRange) -> Result<Option<(GuestRange, BufRef)>, &'static str> {
+                Ok(Some((self.0, self.window(self.0)?)))
+            }
+
+            fn guest_of(&self, buffer: vk::Buffer) -> Option<u64> {
+                OneWindow.guest_of(buffer)
+            }
+        }
+
+        let request = GuestRange { base: BASE + 0x2000, len: 0x100 };
+        let served = GuestRange { base: request.base + 0x20, len: 0x30 };
+        let r = Rig::build_over(true, false, Box::new(NoImages), Arc::new(FragmentWindow(served)));
+        let arena = QueueArena::new(&r.arena, &r.spine, r.slot);
+        assert_eq!(arena.locate(request), OneWindow.window(request));
+        r.spine.release(r.slot, vec![Effect::Label { addr: request.base, value: 1, wide: false }]).unwrap();
+        assert_eq!(arena.locate_fragment(request), Ok(Some((served, OneWindow.window(served).unwrap()))));
+        assert_eq!(arena.locate(request), Err(GPU_READ_OF_PENDING_CP_EFFECT));
+
+        r.spine.release(r.slot, vec![Effect::Label { addr: served.base, value: 2, wide: false }]).unwrap();
+        assert_eq!(arena.locate_fragment(request), Err(GPU_READ_OF_PENDING_CP_EFFECT));
+        assert_eq!(arena.locate_fragment(GuestRange { len: 0, ..request }), Err(hole::ARENA_GAP));
+        assert_eq!(arena.locate_fragment(GuestRange { len: 4, ..request }), Err(hole::ARENA_GAP));
+    }
 
     #[test]
     fn live_gpu_read_over_a_pending_cp_effect_is_refused_by_name_and_counted_once() {

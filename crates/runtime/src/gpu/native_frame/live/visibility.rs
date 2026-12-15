@@ -5,7 +5,7 @@ use super::super::{
     compute::{At, GuestRange, refusal},
     issue::seam::{Arena, BufRef, Use},
     resource::{
-        Access, Backing, Batch, Blocker, ClearValue, Content, Coverage, CpuWriteHistory, Dependency, Destination, Evidence,
+        Access, AliasInvalidation, Backing, Batch, Blocker, ClearValue, Content, Coverage, CpuWriteHistory, Dependency, Destination, Evidence,
         LookupValidation, Operation, Phase, Producer, QueueOrder, RecordedWrite, Region, Resource,
         ResourceHistory, Storage, Timeline, UnresolvedDestination, VerifiedWrites, VersionId, Visibility,
         WriteCursor, checked_end,
@@ -1069,17 +1069,19 @@ impl LiveShared {
         });
     }
 
-    /// Whether the arena holds something over `bytes` that is not the publishing batch's own record: a recorded GPU write of another
-    /// batch that has not finished (`Arena::gpu_written` asks the same table, but the publishing write's own entry sits in it, so
-    /// the entries of its own batch are set aside here), a write that names no range, or a CP word whose effect has not run. Cost:
-    /// one lock of the write table and a scan of its pending entries.
+    fn publication_aliases(
+        images: &super::StoredImages, gaps: &mut Vec<Region>,
+        visit: &mut dyn FnMut(&dyn AliasInvalidation) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        match images {
+            super::StoredImages::Native(native) => native.with_publication_alias_plan(gaps, |plan| visit(plan)),
+            super::StoredImages::Custom(custom) => custom.with_aliases(visit),
+        }
+    }
+
+    /// The publisher's own GPU batch is excluded. Other GPU writers and pending CP words still speak for the bytes.
     fn arena_speaks_for(&self, bytes: GuestRange, own: Batch) -> bool {
-        let end = bytes.base.saturating_add(bytes.len);
-        let mine = |w: &super::GpuWrite| matches!(own.timeline, Timeline::Queue(slot) if w.slot == slot) && w.value == own.value;
-        let m = self.arena.pruned();
-        m.gpu.iter().any(|w| w.start < end && bytes.base < w.end && !mine(w))
-            || m.wide.iter().any(|w| !mine(w))
-            || m.cp.range(bytes.base & !3..end).next().is_some()
+        self.arena.has_pending_other_than(bytes, own)
     }
 
     /// `publish_claims` for a caller that holds no spine to ask about pending CP effects: a store's old bytes are never taken as the
@@ -1133,11 +1135,12 @@ impl LiveShared {
                     let order = providers.order()?;
                     order.phase(op.batch).map_err(|stop| stop.0)?;
                     let mut cuts = Vec::new();
+                    let mut gaps = Vec::new();
                     let mut edges = Vec::new();
                     {
                         let images = self.lock_images();
                         if self.maps_waiting() { return Err("resource_maps_pending"); }
-                        images.0.with_aliases(&mut |aliases| {
+                        Self::publication_aliases(&images.0, &mut gaps, &mut |aliases| {
                             for write in verified.pieces() {
                                 let first = cuts.len();
                                 aliases.cuts(write.store().region, &[write.backing()], &mut cuts)?;
@@ -1160,8 +1163,9 @@ impl LiveShared {
                     let mut images = self.lock_images();
                     if self.maps_waiting() { return Err("resource_maps_pending"); }
                     let mut current = Vec::new();
+                    gaps.clear();
                     let generation = providers.cpu.generation();
-                    images.0.with_aliases(&mut |aliases| {
+                    Self::publication_aliases(&images.0, &mut gaps, &mut |aliases| {
                         for write in verified.pieces() {
                             let region = write.store().region;
                             let backing = write.backing();
@@ -1178,22 +1182,25 @@ impl LiveShared {
                     if current != cuts {
                         return Err("resource_version_changed");
                     }
-                    let color = verified.pieces().iter().any(|write| write.declaration().usage == Use::Color);
-                    if color && let super::StoredImages::Native(native) = &images.0 {
-                        native.validate_recorded_color_replacements(op, verified.pieces())?;
-                    }
                     let first_bytes = verified.pieces().first().map_or(
                         GuestRange { base: 0, len: 0 }, |write| write.store().region.bytes);
-                    let mut verified = Some(verified);
-                    images.0.with_history(&mut |history| {
+                    let check_mapping = || {
                         if self.maps_waiting() || providers.cpu.generation() != generation {
                             return Err(map_changed("publish_history", first_bytes));
                         }
-                        history.publish(verified.take().ok_or("publication_reentered")?, &cuts, ids)
-                    })?;
-                    if color && let super::StoredImages::Native(native) = &mut images.0 {
-                        native.finish_recorded_color_replacements(op.at, Some((op, &ids[first_id..])))?;
+                        Ok(())
+                    };
+                    if let super::StoredImages::Native(native) = &mut images.0 {
+                        native.publish_recorded_images(op, verified, &cuts, ids, check_mapping)?;
+                    } else {
+                        let mut verified = Some(verified);
+                        images.0.with_history(&mut |history| {
+                            check_mapping()?;
+                            history.publish(verified.take().ok_or("publication_reentered")?, &cuts, ids)
+                        })?;
                     }
+                    drop(images);
+                    super::super::images::publish_cut_gaps(op, gaps);
                     Ok(())
                 })();
                 match result {
@@ -1216,7 +1223,7 @@ impl LiveShared {
         };
         // Dynamic reservations installed protection at issue. Polling for a
         // result must not add another blocker on every pending read.
-        if writes.iter().all(|write| write.lookup().is_some()) {
+        if !writes.is_empty() && writes.iter().all(|write| write.lookup().is_some()) {
             return Err(error);
         }
         self.live_history(&mut |history| {

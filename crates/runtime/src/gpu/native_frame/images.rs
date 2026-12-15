@@ -124,6 +124,7 @@ pub(crate) use diagnostics::tool_rgba8::tool_rgba8;
 pub use evict::evict_counts;
 use guestsync::fresh;
 use ledger::{alias, attachment, cover};
+pub(super) use ledger::alias::publish_cut_gaps;
 pub(super) use ledger::Observed as ImageDiagnosticsOn;
 #[cfg(test)]
 pub(super) use cover::Cover as TestCover;

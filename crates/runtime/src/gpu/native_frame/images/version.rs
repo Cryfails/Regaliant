@@ -1078,6 +1078,25 @@ struct BlockRecord {
     lookup: Option<(WriteDeclaration, LookupTicket)>,
 }
 
+struct StagedWrite {
+    region: Region,
+    clip: Clip,
+    backing: Backing,
+    releases: Option<(Region, Clip, Backing)>,
+}
+
+/// A proposed history edit. The caller keeps the store locked from prepare
+/// through install and retains the same verified receipts throughout.
+pub(super) struct PreparedPublication {
+    versions: BTreeMap<VersionId, Vec<ResourceVersion>>,
+    blockers: BTreeMap<u64, Vec<BlockPiece>>,
+    writes: Vec<StagedWrite>,
+    outputs: Index<usize>,
+    costs: PublicationCosts,
+    carried: Vec<(Region, &'static str)>,
+    last: u64,
+}
+
 /// The persistent portion of Ledger. Flipping the per-frame books moves
 /// this field unchanged. Index entries refer only to current pieces.
 #[derive(Default)]
@@ -1404,6 +1423,351 @@ impl History {
         Ok(clip)
     }
 
+    pub(super) fn prepare_publication(
+        &self, writes: &VerifiedWrites<'_>, cuts: &[Invalidation],
+    ) -> Result<PreparedPublication, &'static str> {
+        let mut costs = PublicationCosts::default();
+        let mut changes = self.cut_changes(cuts, &mut costs)?;
+        let mut released = BTreeMap::new();
+        let last = self
+            .next_version
+            .checked_add(writes.pieces().len() as u64)
+            .ok_or("resource_version_ids_exhausted")?;
+        let mut staged: Vec<StagedWrite> = Vec::with_capacity(writes.pieces().len());
+        let mut outputs = Index::<usize>::default();
+        // The pieces that carry their old contents (G487), counted when the publication commits, never for one that refuses.
+        let mut carried_notes: Vec<(Region, &'static str)> = Vec::new();
+        for write in writes.pieces() {
+            let store = write.store();
+            let declaration = write.declaration();
+            declaration.validate()?;
+            let region = store.region;
+            if let Resource::Image { id, surface, .. } = region.resource {
+                if self.identity(surface)? != id {
+                    return Err("resource_image_identity_changed");
+                }
+            }
+            let clip = self.clip(region)?;
+            let reach = self.clip(declaration.reach)?;
+            if !same_binding(region, declaration.reach) || reach.intersect(clip) != Some(clip) {
+                return Err("publication_outside_reach");
+            }
+            let backing = write.backing().clip(region.bytes)?;
+            let own_pending = write
+                .lookup()
+                .map(|ticket| {
+                    self.plan_lookup_release(
+                        *declaration,
+                        ticket,
+                        region,
+                        clip,
+                        backing,
+                        &mut released,
+                    )
+                })
+                .transpose()?;
+            if (matches!(region.resource, Resource::Image { .. })
+                && matches!(store.overwrite, Coverage::Bytes(_)))
+                || (!matches!(region.resource, Resource::Image { .. })
+                    && matches!(store.overwrite, Coverage::Texels { .. }))
+            {
+                return Err("write_coverage_outside_reach");
+            }
+            let overwrite = coverage_clip(clip, store.overwrite)?;
+            let declared = coverage_clip(reach, declaration.overwrite)?;
+            if let Some(proved) = overwrite {
+                if declared.and_then(|area| area.intersect(proved)) != Some(proved) {
+                    return Err("publication_overwrite_undeclared");
+                }
+            }
+            let overwrites = overwrite == Some(clip);
+            let mut load =
+                coverage_clip(reach, declaration.load)?.and_then(|area| clip.intersect(area));
+            if !overwrites
+                && !matches!(store.content, Content::Pending { .. } | Content::Unknown(_))
+            {
+                load = Some(clip);
+            }
+            if let Some(load) = load {
+                let need = load.region(clip, region);
+                let carry = self.carries_old_contents();
+                let mut carried: Option<&'static str> = None;
+                self.inspect_without(
+                    need,
+                    &[backing],
+                    Access::Gpu {
+                        op: declaration.op,
+                        usage: declaration.usage,
+                    },
+                    own_pending,
+                    &mut |_, evidence| match evidence {
+                        Evidence::Version(version)
+                            if same_plane(region.resource, version.region.resource) =>
+                        {
+                            Ok(())
+                        }
+                        // Bytes the CPU wrote are the old contents of a store of bytes, whatever binding names them
+                        // (`Resource::Host` is the memory itself, `adopt_host_bytes`). An image's old contents are its own.
+                        Evidence::Version(version)
+                            if !matches!(region.resource, Resource::Image { .. })
+                                && version.region.resource == Resource::Host
+                                && matches!(version.producer, Producer::Host { .. }) =>
+                        {
+                            Ok(())
+                        }
+                        // G487: the old contents have no version of this plane (no writer, a writer that did not run, a blocker, or
+                        // another plane's bytes). A LOAD pass keeps the texels the memory holds and a partial store keeps the rest of
+                        // its bytes: the publication goes ahead on the memory as it stands, and the first reason is counted and named.
+                        Evidence::Version(_) if carry => {
+                            carried.get_or_insert("other_plane");
+                            Ok(())
+                        }
+                        Evidence::Blocked(_) if carry => {
+                            carried.get_or_insert("blocked");
+                            Ok(())
+                        }
+                        Evidence::Missing(why) if carry => {
+                            carried.get_or_insert(why);
+                            Ok(())
+                        }
+                        _ => Err("publication_previous_contents_unproven"),
+                    },
+                )?;
+                if let Some(why) = carried {
+                    carried_notes.push((region, why));
+                }
+            }
+            if let Some(origin) = store.origin {
+                self.check_transfer_source(
+                    origin,
+                    backing,
+                    Access::Gpu {
+                        op: declaration.op,
+                        usage: declaration.usage,
+                    },
+                    own_pending,
+                )?;
+            }
+            let mut overlap = false;
+            outputs.visit(backing, |index| {
+                costs.output_pairs += 1;
+                let other = &staged[index];
+                overlap |= project(region, clip, backing, other.region, other.clip, other.backing).is_some();
+            });
+            if overlap {
+                return Err("publication_overlapping_outputs");
+            }
+            for (id, ordinal) in self.candidate_pieces(backing) {
+                costs.candidate_pieces += 1;
+                let piece = &self.versions[&id].pieces[ordinal];
+                let shape = self.clip(piece.region)?;
+                let Some(cut) = project(piece.region, shape, piece.backing, region, clip, backing) else {
+                    continue;
+                };
+                if store.origin == Some(id) && !same_plane(piece.region.resource, region.resource) {
+                    continue;
+                }
+                let piece_changes = changes.entry(id).or_default().entry(ordinal).or_default();
+                if !matches!(&piece.producer,
+                    Producer::Gpu { write, .. } if ordered_before(write.declaration().op, declaration.op))
+                {
+                    // Earlier cuts can have removed this intersection already.
+                    if subtract_changes(shape, piece_changes).iter().any(|part| part.intersect(cut).is_some()) {
+                        return Err("resource_unordered_writers");
+                    }
+                    continue;
+                }
+                piece_changes.push(cut);
+            }
+            outputs.insert(backing, staged.len());
+            let released = if matches!(store.content, Content::Pending { .. } | Content::Unknown(_)) {
+                None
+            } else {
+                overwrite.map(|area| {
+                    let region = area.region(clip, region);
+                    Ok::<_, &'static str>((region, area, backing.clip(region.bytes)?))
+                }).transpose()?
+            };
+            staged.push(StagedWrite { region, clip, backing, releases: released });
+        }
+        changes.retain(|_, pieces| {
+            pieces.retain(|_, cuts| !cuts.is_empty());
+            !pieces.is_empty()
+        });
+        let planned = self.replace_for_changes(changes, &mut costs)?;
+        for (write, staged) in writes.pieces().iter().zip(&staged) {
+            if let Some((region, clip, backing)) = staged.releases {
+                self.plan_blocker_releases(region, clip, backing, write.declaration().op.at, &mut released);
+            }
+        }
+        Ok(PreparedPublication {
+            versions: planned, blockers: released, writes: staged, outputs, costs, carried: carried_notes, last,
+        })
+    }
+
+    /// Test the ownership handoff against the proposed version and blocker
+    /// vectors. Receipt IDs are local to this proposal until install.
+    pub(super) fn validate_color_receipt(
+        &self, plan: &PreparedPublication, writes: &VerifiedWrites<'_>,
+        declaration: WriteDeclaration, runs: &[Backing],
+    ) -> Result<(), &'static str> {
+        let request = declaration.reach;
+        let Resource::Image { id, surface, .. } = request.resource else {
+            return Err("resource_image_binding_required");
+        };
+        if self.retained_identity(surface)? != id {
+            return Err("resource_image_identity_changed");
+        }
+        let ordinal = declaration.op.ordinal.checked_add(1).ok_or("color_attachment_receipt_missing")?;
+        let access = Access::Gpu { op: Operation { ordinal, ..declaration.op }, usage: Use::Read };
+        let layout = self.layout(id, surface.aspect)?;
+        let first_id = self.next_version + 1;
+        let inspect = |request: Region, require_native: bool| {
+            let clip = self.clip(request)?;
+            self.runs(request, clip, runs, |region, clip, backing| {
+                let backing = backing.ok_or("resource_missing_backing")?;
+                let mut cells = vec![(clip, None)];
+                let mut add = |piece: ColorProof, source: Backing, shape: Clip| {
+                    let Some(hit) = project(region, clip, backing, piece.region, shape, source) else {
+                        return Ok(());
+                    };
+                    let evidence = self.piece_freshness(piece.op, piece.content, region, clip, hit,
+                        piece.region.bytes.base, source, backing, access)?
+                        .map_or(ColorEvidence::Version(piece), ColorEvidence::Missing);
+                    overlay_cells(&mut cells, hit, evidence, |prior, incoming| choose_color(prior, incoming, region.resource));
+                    Ok::<_, &'static str>(())
+                };
+                let mut replaced = None;
+                for (id, ordinal) in self.candidate_pieces(backing) {
+                    let pieces = match plan.versions.get(&id) {
+                        Some(_) if replaced == Some(id) => continue,
+                        Some(pieces) => {
+                            replaced = Some(id);
+                            pieces.as_slice()
+                        }
+                        None => std::slice::from_ref(&self.versions[&id].pieces[ordinal]),
+                    };
+                    for piece in pieces {
+                        let op = match &piece.producer {
+                            Producer::Gpu { write, .. } => Some(write.declaration().op),
+                            Producer::Host { .. } => None,
+                        };
+                        add(ColorProof { id, region: piece.region, op, origin: piece.origin, content: piece.content },
+                            piece.backing, self.clip(piece.region)?)?;
+                    }
+                }
+                let mut receipts = BTreeSet::new();
+                plan.outputs.visit(backing, |index| { receipts.insert(index); });
+                for index in receipts {
+                    let staged = &plan.writes[index];
+                    let write = &writes.pieces()[index];
+                    add(ColorProof {
+                        id: VersionId(first_id + index as u64),
+                        region: staged.region,
+                        op: Some(write.declaration().op),
+                        origin: write.store().origin,
+                        content: write.store().content,
+                    }, staged.backing, staged.clip)?;
+                }
+                let mut blocked = BTreeSet::new();
+                self.blocked.visit(backing, |id| { blocked.insert(id); });
+                for id in blocked {
+                    let record = &self.blockers[&id];
+                    let pieces = plan.blockers.get(&id).unwrap_or(&record.pieces);
+                    if pieces.iter().any(|piece| project(region, clip, backing, piece.region, piece.clip, piece.backing).is_some()) {
+                        return Err("color_attachment_receipt_missing");
+                    }
+                }
+                if !self.operation_after_unbounded(declaration.op.at) {
+                    return Err("color_attachment_receipt_missing");
+                }
+                cells.sort_unstable_by_key(|(area, _)| area.axes);
+                for (_, evidence) in cells {
+                    let piece = match evidence {
+                        Some(ColorEvidence::Version(piece)) => piece,
+                        Some(ColorEvidence::Missing(why)) => return Err(why),
+                        None => return Err("read_before_write"),
+                    };
+                    if require_native && !native_image_content(surface, piece.content) {
+                        return Err("resource_image_contents_unproven");
+                    }
+                    let index = piece.id.0.checked_sub(first_id).and_then(|i| usize::try_from(i).ok());
+                    let receipt = index.and_then(|i| writes.pieces().get(i));
+                    if receipt.is_none_or(|write| *write.declaration() != declaration) {
+                        return Err("color_attachment_receipt_missing");
+                    }
+                }
+                Ok(())
+            })
+        };
+        let texel_bytes = super::super::draw::color_pass::attachment_store_bytes;
+        if let Some(occupied) = texel_bytes(layout, request)? {
+            for bytes in occupied {
+                inspect(Region { bytes, ..request }, false)?;
+            }
+            return Ok(());
+        }
+        let mut padded = HashSet::new();
+        leaves_padding(writes.pieces(), &mut padded);
+        let padded = self.padding_unpublished(id) || padded.contains(&id);
+        visit_image_cells(layout, request, |cell| {
+            if padded && let Some(occupied) = texel_bytes(layout, cell)? {
+                for bytes in occupied {
+                    inspect(Region { bytes, ..cell }, true)?;
+                }
+                Ok(())
+            } else {
+                inspect(cell, true)
+            }
+        })
+    }
+
+    pub(super) fn install_publication(
+        &mut self, writes: VerifiedWrites<'_>, plan: PreparedPublication, ids: &mut Vec<VersionId>,
+    ) {
+        let PreparedPublication { versions, blockers, writes: staged, costs, carried, last, .. } = plan;
+        #[cfg(test)]
+        { self.last_publication_costs = costs; }
+        note_publication_costs(costs);
+        leaves_padding(writes.pieces(), &mut self.padding_unpublished);
+        for write in writes.pieces() {
+            if let Some(origin) = write.store().origin {
+                self.pin(origin, write.declaration().op.batch);
+            }
+        }
+        self.apply_cuts(versions);
+        for (id, remaining) in blockers {
+            self.replace_blocked(id, remaining);
+        }
+        let first = self.next_version + 1;
+        self.next_version = last;
+        for (index, (write, staged)) in writes.drain().zip(staged).enumerate() {
+            let id = VersionId(first + index as u64);
+            let op = write.declaration().op;
+            let version = ResourceVersion {
+                id,
+                region: staged.region,
+                backing: staged.backing,
+                content: write.store().content,
+                origin: write.store().origin,
+                producer: Producer::Gpu {
+                    phase: self.phase_of(op.batch),
+                    write: Arc::new(write),
+                },
+            };
+            #[cfg(test)]
+            super::super::resource::fixtures::joined::proof::observe(|| {
+                super::super::resource::fixtures::joined::proof::Event::Published(version.clone())
+            });
+            self.insert_version(version);
+            ids.push(id);
+        }
+        for (region, why) in carried {
+            self.carried_pieces += 1;
+            note_previous_contents_carried(region, why);
+        }
+    }
+
     fn insert_version(&mut self, version: ResourceVersion) {
         let id = version.id;
         let image = match version.region.resource {
@@ -1548,7 +1912,10 @@ impl History {
     /// wrote. A host version, a writer of another queue or one that cannot be placed after the command does not.
     fn after_unbounded_blockers(&self, version: &ResourceVersion) -> bool {
         let Producer::Gpu { write, .. } = &version.producer else { return false };
-        let at = write.declaration().op.at;
+        self.operation_after_unbounded(write.declaration().op.at)
+    }
+
+    fn operation_after_unbounded(&self, at: super::At) -> bool {
         self.unbounded.iter().all(|id| {
             let blocked = match &self.blockers[id].cause {
                 Blocker::Skipped { at, .. } => *at,
@@ -2143,7 +2510,10 @@ impl History {
         Ok(id)
     }
 
-    fn release_blockers(&mut self, region: Region, clip: Clip, backing: Backing, at: super::At) {
+    fn plan_blocker_releases(
+        &self, region: Region, clip: Clip, backing: Backing, at: super::At,
+        planned: &mut BTreeMap<u64, Vec<BlockPiece>>,
+    ) {
         let mut candidates = BTreeSet::new();
         self.blocked.visit(backing, |id| {
             candidates.insert(id);
@@ -2158,7 +2528,12 @@ impl History {
                 continue;
             }
             let mut pieces = Vec::new();
-            for piece in &record.pieces {
+            let before = planned.get(&id).unwrap_or(&record.pieces);
+            if before.is_empty() {
+                continue;
+            }
+            let mut changed = false;
+            for piece in before {
                 // An image overwrite only initializes its texels. A raw
                 // byte overwrite can release a byte blocker or replace its
                 // overlap with image backing, including padding.
@@ -2193,6 +2568,7 @@ impl History {
                         same_backing(prior, next) && prior.mark.map == next.mark.map
                     });
                 if let Some(cut) = cut {
+                    changed = true;
                     piece.clip.subtract(cut, |remaining| {
                         let region = remaining.region(piece.clip, piece.region);
                         pieces.push(BlockPiece {
@@ -2208,7 +2584,9 @@ impl History {
                     pieces.push(piece.clone());
                 }
             }
-            self.replace_blocked(id, pieces);
+            if changed {
+                planned.insert(id, pieces);
+            }
         }
     }
 
@@ -2346,26 +2724,34 @@ impl History {
         backing: Backing,
         access: Access,
     ) -> Result<Evidence<'a>, &'static str> {
+        let op = match &piece.producer {
+            Producer::Gpu { write, .. } => Some(write.declaration().op),
+            Producer::Host { .. } => None,
+        };
+        Ok(self.piece_freshness(op, piece.content, request, clip, hit, piece.region.bytes.base,
+            piece.backing, backing, access)?
+            .map_or(Evidence::Version(piece), Evidence::Missing))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn piece_freshness(
+        &self, producer: Option<Operation>, content: Content, request: Region, clip: Clip, hit: Clip,
+        source_base: u64, source: Backing, backing: Backing, access: Access,
+    ) -> Result<Option<&'static str>, &'static str> {
         let requested = hit.region(clip, request).bytes;
         let current = backing.clip(requested)?;
         let (_, phys, _) = physical(current);
-        let (_, source_phys, _) = physical(piece.backing);
-        let source = piece.backing.clip(GuestRange {
-            base: piece.region.bytes.base + (phys - source_phys),
+        let (_, source_phys, _) = physical(source);
+        let source = source.clip(GuestRange {
+            base: source_base + (phys - source_phys),
             len: requested.len,
         })?;
-        Ok(match (&piece.producer, access, piece.content) {
-            (_, _, Content::Unknown(why)) => Evidence::Missing(why),
-            (_, _, Content::Pending { .. }) => Evidence::Missing("resource_resolve_pending"),
-            (Producer::Gpu { write, .. }, Access::Gpu { op, .. }, _)
-                if write.declaration().op == op || ordered_before(op, write.declaration().op) =>
-            {
-                Evidence::Missing("resource_writer_after_reader")
-            }
-            _ => match self.check_fresh(source, current) {
-                Ok(()) => Evidence::Version(piece),
-                Err(why) => Evidence::Missing(why),
-            },
+        Ok(match (producer, access, content) {
+            (_, _, Content::Unknown(why)) => Some(why),
+            (_, _, Content::Pending { .. }) => Some("resource_resolve_pending"),
+            (Some(writer), Access::Gpu { op, .. }, _) if writer == op || ordered_before(op, writer) =>
+                Some("resource_writer_after_reader"),
+            _ => self.check_fresh(source, current).err(),
         })
     }
 
@@ -2625,46 +3011,88 @@ fn overlay<'a>(
     evidence: Evidence<'a>,
     request: Resource,
 ) {
+    overlay_cells(cells, area, evidence, |current, evidence| match (current, evidence) {
+        (Some(proof @ Evidence::Blocked(_)), _) => proof,
+        (_, Evidence::Blocked(_)) => evidence,
+        (None, _) => evidence,
+        (Some(proof @ Evidence::Version(a)), Evidence::Version(b)) if a.id == b.id => proof,
+        (Some(proof @ Evidence::Version(a)), Evidence::Version(b))
+            if a.origin == Some(b.id) || b.origin == Some(a.id) =>
+        {
+            match (
+                same_plane(request, a.region.resource),
+                same_plane(request, b.region.resource),
+            ) {
+                (true, false) => proof,
+                (false, true) => evidence,
+                _ => Evidence::Missing("resource_unordered_writers"),
+            }
+        }
+        (Some(Evidence::Missing(reason)), _) | (_, Evidence::Missing(reason)) => {
+            Evidence::Missing(reason)
+        }
+        // Two versions over one cell: the later writer in queue order is the contents. No order, no answer.
+        (Some(proof @ Evidence::Version(a)), Evidence::Version(b)) => match (&a.producer, &b.producer) {
+            (Producer::Gpu { write: first, .. }, Producer::Gpu { write: second, .. }) => {
+                if ordered_before(first.declaration().op, second.declaration().op) {
+                    evidence
+                } else if ordered_before(second.declaration().op, first.declaration().op) {
+                    proof
+                } else {
+                    Evidence::Missing("resource_unordered_writers")
+                }
+            }
+            _ => Evidence::Missing("resource_unordered_writers"),
+        },
+        _ => Evidence::Missing("resource_unordered_writers"),
+    });
+}
+
+#[derive(Clone, Copy)]
+struct ColorProof {
+    id: VersionId,
+    region: Region,
+    op: Option<Operation>,
+    origin: Option<VersionId>,
+    content: Content,
+}
+
+#[derive(Clone, Copy)]
+enum ColorEvidence {
+    Version(ColorProof),
+    Missing(&'static str),
+}
+
+fn choose_color(prior: Option<ColorEvidence>, next: ColorEvidence, request: Resource) -> ColorEvidence {
+    use ColorEvidence::{Missing, Version};
+    match (prior, next) {
+        (None, _) => next,
+        (Some(Version(a)), Version(b)) if a.id == b.id => Version(a),
+        (Some(Version(a)), Version(b)) if a.origin == Some(b.id) || b.origin == Some(a.id) => {
+            match (same_plane(request, a.region.resource), same_plane(request, b.region.resource)) {
+                (true, false) => Version(a),
+                (false, true) => next,
+                _ => Missing("resource_unordered_writers"),
+            }
+        }
+        (Some(Missing(why)), _) | (_, Missing(why)) => Missing(why),
+        (Some(Version(a)), Version(b)) => match (a.op, b.op) {
+            (Some(first), Some(second)) if ordered_before(first, second) => next,
+            (Some(first), Some(second)) if ordered_before(second, first) => Version(a),
+            _ => Missing("resource_unordered_writers"),
+        },
+    }
+}
+
+fn overlay_cells<T: Copy>(
+    cells: &mut Vec<(Clip, Option<T>)>, area: Clip, evidence: T,
+    mut select: impl FnMut(Option<T>, T) -> T,
+) {
     let original = cells.len();
     for index in 0..original {
         let (piece, current) = cells[index];
         if let Some(hit) = piece.intersect(area) {
-            let pick = match (current, evidence) {
-                (Some(proof @ Evidence::Blocked(_)), _) => proof,
-                (_, Evidence::Blocked(_)) => evidence,
-                (None, _) => evidence,
-                (Some(proof @ Evidence::Version(a)), Evidence::Version(b)) if a.id == b.id => proof,
-                (Some(proof @ Evidence::Version(a)), Evidence::Version(b))
-                    if a.origin == Some(b.id) || b.origin == Some(a.id) =>
-                {
-                    match (
-                        same_plane(request, a.region.resource),
-                        same_plane(request, b.region.resource),
-                    ) {
-                        (true, false) => proof,
-                        (false, true) => evidence,
-                        _ => Evidence::Missing("resource_unordered_writers"),
-                    }
-                }
-                (Some(Evidence::Missing(reason)), _) | (_, Evidence::Missing(reason)) => {
-                    Evidence::Missing(reason)
-                }
-                // Two versions over one cell: the later writer in queue order is the contents. No order, no answer.
-                (Some(proof @ Evidence::Version(a)), Evidence::Version(b)) => match (&a.producer, &b.producer) {
-                    (Producer::Gpu { write: first, .. }, Producer::Gpu { write: second, .. }) => {
-                        if ordered_before(first.declaration().op, second.declaration().op) {
-                            evidence
-                        } else if ordered_before(second.declaration().op, first.declaration().op) {
-                            proof
-                        } else {
-                            Evidence::Missing("resource_unordered_writers")
-                        }
-                    }
-                    _ => Evidence::Missing("resource_unordered_writers"),
-                },
-                _ => Evidence::Missing("resource_unordered_writers"),
-            };
-            cells[index] = (hit, Some(pick));
+            cells[index] = (hit, Some(select(current, evidence)));
             piece.subtract(hit, |rest| cells.push((rest, current)));
         }
     }
@@ -2804,222 +3232,8 @@ impl ResourceHistory for History {
         cuts: &[Invalidation],
         ids: &mut Vec<VersionId>,
     ) -> Result<(), &'static str> {
-        let mut costs = PublicationCosts::default();
-        let mut changes = self.cut_changes(cuts, &mut costs)?;
-        let mut released = BTreeMap::new();
-        let last = self
-            .next_version
-            .checked_add(writes.pieces().len() as u64)
-            .ok_or("resource_version_ids_exhausted")?;
-        let mut staged: Vec<(Region, Clip, Backing, Option<(Region, Clip, Backing)>)> =
-            Vec::with_capacity(writes.pieces().len());
-        let mut outputs = Index::<usize>::default();
-        // The pieces that carry their old contents (G487), counted when the publication commits, never for one that refuses.
-        let mut carried_notes: Vec<(Region, &'static str)> = Vec::new();
-        for write in writes.pieces() {
-            let store = write.store();
-            let declaration = write.declaration();
-            declaration.validate()?;
-            let region = store.region;
-            if let Resource::Image { id, surface, .. } = region.resource {
-                if self.identity(surface)? != id {
-                    return Err("resource_image_identity_changed");
-                }
-            }
-            let clip = self.clip(region)?;
-            let reach = self.clip(declaration.reach)?;
-            if !same_binding(region, declaration.reach) || reach.intersect(clip) != Some(clip) {
-                return Err("publication_outside_reach");
-            }
-            let backing = write.backing().clip(region.bytes)?;
-            let own_pending = write
-                .lookup()
-                .map(|ticket| {
-                    self.plan_lookup_release(
-                        *declaration,
-                        ticket,
-                        region,
-                        clip,
-                        backing,
-                        &mut released,
-                    )
-                })
-                .transpose()?;
-            if (matches!(region.resource, Resource::Image { .. })
-                && matches!(store.overwrite, Coverage::Bytes(_)))
-                || (!matches!(region.resource, Resource::Image { .. })
-                    && matches!(store.overwrite, Coverage::Texels { .. }))
-            {
-                return Err("write_coverage_outside_reach");
-            }
-            let overwrite = coverage_clip(clip, store.overwrite)?;
-            let declared = coverage_clip(reach, declaration.overwrite)?;
-            if let Some(proved) = overwrite {
-                if declared.and_then(|area| area.intersect(proved)) != Some(proved) {
-                    return Err("publication_overwrite_undeclared");
-                }
-            }
-            let overwrites = overwrite == Some(clip);
-            let mut load =
-                coverage_clip(reach, declaration.load)?.and_then(|area| clip.intersect(area));
-            if !overwrites
-                && !matches!(store.content, Content::Pending { .. } | Content::Unknown(_))
-            {
-                load = Some(clip);
-            }
-            if let Some(load) = load {
-                let need = load.region(clip, region);
-                let carry = self.carries_old_contents();
-                let mut carried: Option<&'static str> = None;
-                self.inspect_without(
-                    need,
-                    &[backing],
-                    Access::Gpu {
-                        op: declaration.op,
-                        usage: declaration.usage,
-                    },
-                    own_pending,
-                    &mut |_, evidence| match evidence {
-                        Evidence::Version(version)
-                            if same_plane(region.resource, version.region.resource) =>
-                        {
-                            Ok(())
-                        }
-                        // Bytes the CPU wrote are the old contents of a store of bytes, whatever binding names them
-                        // (`Resource::Host` is the memory itself, `adopt_host_bytes`). An image's old contents are its own.
-                        Evidence::Version(version)
-                            if !matches!(region.resource, Resource::Image { .. })
-                                && version.region.resource == Resource::Host
-                                && matches!(version.producer, Producer::Host { .. }) =>
-                        {
-                            Ok(())
-                        }
-                        // G487: the old contents have no version of this plane (no writer, a writer that did not run, a blocker, or
-                        // another plane's bytes). A LOAD pass keeps the texels the memory holds and a partial store keeps the rest of
-                        // its bytes: the publication goes ahead on the memory as it stands, and the first reason is counted and named.
-                        Evidence::Version(_) if carry => {
-                            carried.get_or_insert("other_plane");
-                            Ok(())
-                        }
-                        Evidence::Blocked(_) if carry => {
-                            carried.get_or_insert("blocked");
-                            Ok(())
-                        }
-                        Evidence::Missing(why) if carry => {
-                            carried.get_or_insert(why);
-                            Ok(())
-                        }
-                        _ => Err("publication_previous_contents_unproven"),
-                    },
-                )?;
-                if let Some(why) = carried {
-                    carried_notes.push((region, why));
-                }
-            }
-            if let Some(origin) = store.origin {
-                self.check_transfer_source(
-                    origin,
-                    backing,
-                    Access::Gpu {
-                        op: declaration.op,
-                        usage: declaration.usage,
-                    },
-                    own_pending,
-                )?;
-            }
-            let mut overlap = false;
-            outputs.visit(backing, |index| {
-                costs.output_pairs += 1;
-                let (other, shape, run, _) = staged[index];
-                overlap |= project(region, clip, backing, other, shape, run).is_some();
-            });
-            if overlap {
-                return Err("publication_overlapping_outputs");
-            }
-            for (id, ordinal) in self.candidate_pieces(backing) {
-                costs.candidate_pieces += 1;
-                let piece = &self.versions[&id].pieces[ordinal];
-                let shape = self.clip(piece.region)?;
-                let Some(cut) = project(piece.region, shape, piece.backing, region, clip, backing) else {
-                    continue;
-                };
-                if store.origin == Some(id) && !same_plane(piece.region.resource, region.resource) {
-                    continue;
-                }
-                let piece_changes = changes.entry(id).or_default().entry(ordinal).or_default();
-                if !matches!(&piece.producer,
-                    Producer::Gpu { write, .. } if ordered_before(write.declaration().op, declaration.op))
-                {
-                    // Earlier cuts can have removed this intersection already.
-                    if subtract_changes(shape, piece_changes).iter().any(|part| part.intersect(cut).is_some()) {
-                        return Err("resource_unordered_writers");
-                    }
-                    continue;
-                }
-                piece_changes.push(cut);
-            }
-            outputs.insert(backing, staged.len());
-            let released = if matches!(store.content, Content::Pending { .. } | Content::Unknown(_)) {
-                None
-            } else {
-                overwrite.map(|area| {
-                    let region = area.region(clip, region);
-                    Ok::<_, &'static str>((region, area, backing.clip(region.bytes)?))
-                }).transpose()?
-            };
-            staged.push((region, clip, backing, released));
-        }
-        changes.retain(|_, pieces| {
-            pieces.retain(|_, cuts| !cuts.is_empty());
-            !pieces.is_empty()
-        });
-        let planned = self.replace_for_changes(changes, &mut costs)?;
-        // Every receipt and cut is checked before anything drains or publishes.
-        #[cfg(test)]
-        { self.last_publication_costs = costs; }
-        note_publication_costs(costs);
-        leaves_padding(writes.pieces(), &mut self.padding_unpublished);
-        for write in writes.pieces() {
-            if let Some(origin) = write.store().origin {
-                self.pin(origin, write.declaration().op.batch);
-            }
-        }
-        self.apply_cuts(planned);
-        for (id, remaining) in released {
-            self.replace_blocked(id, remaining);
-        }
-        let first = self.next_version + 1;
-        self.next_version = last;
-        for (index, (write, (region, _, backing, released))) in
-            writes.drain().zip(staged).enumerate()
-        {
-            let id = VersionId(first + index as u64);
-            let op = write.declaration().op;
-            if let Some((region, clip, backing)) = released {
-                self.release_blockers(region, clip, backing, op.at);
-            }
-            let version = ResourceVersion {
-                id,
-                region,
-                backing,
-                content: write.store().content,
-                origin: write.store().origin,
-                producer: Producer::Gpu {
-                    phase: self.phase_of(op.batch),
-                    write: Arc::new(write),
-                },
-            };
-            #[cfg(test)]
-            super::super::resource::fixtures::joined::proof::observe(|| {
-                super::super::resource::fixtures::joined::proof::Event::Published(version.clone())
-            });
-            self.insert_version(version);
-            ids.push(id);
-        }
-        for (region, why) in carried_notes {
-            self.carried_pieces += 1;
-            note_previous_contents_carried(region, why);
-        }
+        let plan = self.prepare_publication(&writes, cuts)?;
+        self.install_publication(writes, plan, ids);
         Ok(())
     }
 

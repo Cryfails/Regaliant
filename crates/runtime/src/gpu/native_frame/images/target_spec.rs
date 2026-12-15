@@ -2277,8 +2277,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !writes.iter().any(|write| write.declaration().usage == Use::Color) {
             return Ok(());
         }
+        let mut owners = std::collections::BTreeSet::new();
         for staged in self.color_replacements.iter().filter(|item| item.declaration.op.at == op.at) {
             self.validate_color_replacement(staged)?;
+            if !owners.insert(staged.declaration.reach.bytes.base) {
+                return Err("publication_overlapping_outputs");
+            }
             let declaration = recorded::WriteDeclaration { op, ..staged.declaration };
             // The bytes the texels occupy must hold this draw's whole stores (allocation padding is no store, and another
             // image's live version over it is not cut: `AliasInvalidation::resident_stores`). A layout this cannot prove
@@ -2321,20 +2325,43 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(())
     }
 
-    pub(in crate::gpu::native_frame) fn finish_recorded_color_replacements(
-        &mut self, at: compute::At, published: Option<(recorded::Operation, &[recorded::VersionId])>,
+    pub(in crate::gpu::native_frame) fn publish_recorded_images(
+        &mut self, op: recorded::Operation, writes: recorded::VerifiedWrites<'_>,
+        cuts: &[recorded::Invalidation], ids: &mut Vec<recorded::VersionId>,
+        before_install: impl FnOnce() -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
-        let mut result = Ok(());
-        while let Some(index) = self.color_replacements.iter().position(|item| item.declaration.op.at == at) {
-            let mut staged = self.color_replacements.swap_remove(index);
-            if let Some((op, ids)) = published.filter(|_| result.is_ok()) {
-                staged.declaration.op = op;
-                result = self.finish_color_replacement(staged, ids);
-            } else {
-                self.discard_color_replacement(staged);
+        let replace_color = self.color_replacements.iter().any(|item| item.declaration.op.at == op.at)
+            && writes.pieces().iter().any(|write| write.declaration().usage == Use::Color);
+        // Bind the same live CPU history as the normal resource publisher.
+        self.resource_history();
+        if replace_color {
+            self.validate_recorded_color_replacements(op, writes.pieces())?;
+        }
+        let history = &mut self.contents.ledger.history;
+        let plan = history.prepare_publication(&writes, cuts)?;
+        if replace_color {
+            for staged in self.color_replacements.iter().filter(|item| item.declaration.op.at == op.at) {
+                let declaration = recorded::WriteDeclaration { op, ..staged.declaration };
+                history.validate_color_receipt(&plan, &writes, declaration, &staged.backing)?;
             }
         }
-        result
+        before_install()?;
+        history.install_publication(writes, plan, ids);
+        if !replace_color {
+            return Ok(());
+        }
+        while let Some(index) = self.color_replacements.iter().position(|item| item.declaration.op.at == op.at) {
+            let staged = self.color_replacements.swap_remove(index);
+            self.install_color_replacement(staged);
+        }
+        Ok(())
+    }
+
+    pub(in crate::gpu::native_frame) fn cancel_recorded_color_replacements(&mut self, at: compute::At) {
+        while let Some(index) = self.color_replacements.iter().position(|item| item.declaration.op.at == at) {
+            let staged = self.color_replacements.swap_remove(index);
+            self.discard_color_replacement(staged);
+        }
     }
 
     /// Check again in the publisher's commit lock before it cuts any prior
@@ -2348,53 +2375,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(())
     }
 
-    /// Call while committing the already published receipts, under the same
-    /// store lock. A failed or cancelled draw discards the detached image.
-    pub(crate) fn finish_color_replacement(
-        &mut self, replacement: ColorReplacement, published: &[recorded::VersionId],
-    ) -> Result<(), &'static str> {
-        use recorded::{Access, Resource};
-        if let Err(why) = self.validate_color_replacement(&replacement) {
-            self.discard_color_replacement(replacement);
-            return Err(why);
-        }
-        let ColorReplacement { entry, declaration, backing, metadata, .. } = replacement;
-        let Resource::Image { surface, span, .. } = declaration.reach.resource else { unreachable!() };
-        // History excludes the reader's own writes. The subsequent
-        // operation in the same recording can verify the new versions.
-        let result = declaration.op.ordinal.checked_add(1).ok_or("color_attachment_receipt_missing").and_then(|ordinal| {
-            let reader = Access::Gpu { op: recorded::Operation { ordinal, ..declaration.op }, usage: Use::Read };
-            let history = self.image_content_history();
-            let Resource::Image { id, .. } = declaration.reach.resource else { unreachable!() };
-            let layout = history.layout(id, surface.aspect)?;
-            let accept = |version: &recorded::ResourceVersion| {
-                if !published.contains(&version.id) {
-                    return Err("color_attachment_receipt_missing");
-                }
-                match &version.producer {
-                    recorded::Producer::Gpu { write, .. } if *write.declaration() == declaration => Ok(()),
-                    _ => Err("color_attachment_receipt_missing"),
-                }
-            };
-            if let Some(occupied) = attachment_store_bytes(layout, declaration.reach)? {
-                for bytes in occupied {
-                    history.inspect(recorded::Region { bytes, ..declaration.reach }, &backing, reader, &mut |_, evidence| {
-                        match evidence {
-                            recorded::Evidence::Version(version) => accept(version),
-                            recorded::Evidence::Missing(why) => Err(why),
-                            recorded::Evidence::Blocked(_) => Err("color_attachment_receipt_missing"),
-                        }
-                    })?;
-                }
-                Ok(())
-            } else {
-                history.inspect_image(declaration.reach, &backing, reader, Some(published), &mut |_, version| accept(version))
-            }
-        });
-        if let Err(why) = result {
-            self.bury(entry);
-            return Err(why);
-        }
+    fn install_color_replacement(&mut self, replacement: ColorReplacement) {
+        let ColorReplacement { entry, declaration, metadata, .. } = replacement;
+        let recorded::Resource::Image { surface, span, .. } = declaration.reach.resource else { unreachable!() };
         self.note_initialized_color(entry, surface.base);
         let base = surface.base;
         if let Some(bytes) = metadata {
@@ -2406,13 +2389,107 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let extent = (surface.extent.width, surface.extent.height);
         let rect = (0, 0, extent.0, extent.1);
         self.mark_written_cover_with(base, span.lo, span.hi, (span.first, span.count), Must::Rect { rect, extent }, true);
-        Ok(())
     }
 
     pub(crate) fn discard_color_replacement(&mut self, replacement: ColorReplacement) {
         self.bury(replacement.entry);
     }
 }
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use crate::gpu::native_frame::{detile::SurfaceDesc, issue::seam::RangeMark, resource as proof};
+    use std::mem::ManuallyDrop;
+
+    fn stage(store: &mut NativeImages, op: proof::Operation, base: u64, output: u32)
+        -> (proof::WriteDeclaration, proof::Backing, vk::Image)
+    {
+        let layout = NativeLayout::for_game(&SurfaceDesc {
+            sw_mode: 27, format: 56, width: 64, height: 64, levels: 1, slices: 1, linear_pitch: None,
+        }).unwrap();
+        let mut entry = super::super::alias::tests::entry(base, layout.clone(), 1, 1, Made::Color);
+        let mut owner = super::super::alias::tests::entry(base, layout.clone(), 1, 1, Made::Color);
+        let old_image = vk::Image::from_raw(101 + u64::from(output));
+        owner.image = old_image;
+        store.surf_insert(base, owner);
+        entry.image = vk::Image::from_raw(201 + u64::from(output));
+        entry.width = 64;
+        entry.height = 64;
+        let surface = Surface {
+            base, image: entry.image, view: vk::ImageView::from_raw(entry.image.as_raw()),
+            format: entry.format, extent: vk::Extent3D { width: 64, height: 64, depth: 1 },
+            aspect: entry.aspect, image_aspect: entry.aspect,
+        };
+        let bytes = GuestRange { base, len: layout.slice_size };
+        let id = store.resource_history().register(surface.image, None, Arc::new(proof::ImageLayout {
+            format: surface.format, aspect: surface.aspect, extent: surface.extent,
+            layers: 1, samples: 1, stride: layout.slice_size, plane: bytes,
+            layout: Arc::new(layout), metadata: Arc::from([]),
+        })).unwrap();
+        store.bind_resource_view(id, surface).unwrap();
+        let region = proof::Region {
+            resource: proof::Resource::Image { id, surface, span: Span { base, lo: 0, hi: 0, first: 0, count: 1 } },
+            bytes, rect: None, z: None, samples: None,
+        };
+        let declaration = proof::WriteDeclaration {
+            op, output, usage: Use::Color, reach: region, load: proof::Coverage::None, overwrite: proof::Coverage::Whole,
+        };
+        let backing = proof::Backing {
+            allocation: base,
+            storage: proof::Storage::Owned { bytes, offset: 0, lifetime: 1 },
+            mark: RangeMark { touched: 0, image: 0, cp: 0, map: 1, copies: 0 },
+            watch: 0,
+        };
+        store.color_replacements.push(ColorReplacement {
+            entry, previous: Some(old_image), declaration, backing: vec![backing], metadata: None,
+        });
+        (declaration, backing, old_image)
+    }
+
+    #[test]
+    fn n23sp1b_invalid_second_color_keeps_both_owners_history_and_receipts() {
+        // The fake handles model ownership without creating or destroying Vulkan objects.
+        let mut store = ManuallyDrop::new(NativeImages::new());
+        let op = proof::Operation {
+            at: compute::At { queue: 0, submit: 1, seq: 1, packet: 4 },
+            batch: proof::Batch { timeline: proof::Timeline::Queue(0), value: 1 },
+            recording: 1, ordinal: 0,
+        };
+        let (a, ar, old_a) = stage(&mut store, op, 0x1000_0000, 0);
+        let (b, br, old_b) = stage(&mut store, op, 0x2000_0000, 1);
+        let write = |declaration: proof::WriteDeclaration, run, content| proof::RecordedWrite::fixture(
+            declaration, run, proof::Store {
+                region: declaration.reach, overwrite: proof::Coverage::Whole, content, origin: None,
+            });
+        let mut writes = vec![write(a, ar, proof::Content::Native), write(b, br, proof::Content::Unknown("fixture_color_unknown"))];
+        let mut ids = vec![proof::VersionId(90)];
+        let verified = proof::VerifiedWrites::check(&mut writes, |_| unreachable!()).unwrap();
+        assert_eq!(store.publish_recorded_images(op, verified, &[], &mut ids, || Ok(())), Err("fixture_color_unknown"));
+        assert_eq!(store.color_replacement_owner(a.reach.bytes), Ok(Some(old_a)));
+        assert_eq!(store.color_replacement_owner(b.reach.bytes), Ok(Some(old_b)));
+        assert_eq!(store.color_replacements.len(), 2);
+        assert_eq!(ids, [proof::VersionId(90)]);
+        assert_eq!(writes.len(), 2);
+        let reader = proof::Access::Gpu { op: proof::Operation { ordinal: 1, ..op }, usage: Use::Read };
+        store.image_content_history().inspect(a.reach, &[ar], reader, &mut |_, evidence| {
+            assert!(matches!(evidence, proof::Evidence::Missing("read_before_write")));
+            Ok(())
+        }).unwrap();
+
+        writes[1] = write(b, br, proof::Content::Native);
+        let verified = proof::VerifiedWrites::check(&mut writes, |_| unreachable!()).unwrap();
+        store.publish_recorded_images(op, verified, &[], &mut ids, || Ok(())).unwrap();
+        assert!(writes.is_empty());
+        assert!(store.color_replacements.is_empty());
+        assert_eq!(ids, [proof::VersionId(90), proof::VersionId(1), proof::VersionId(2)]);
+        for (declaration, raw) in [(a, 201), (b, 202)] {
+            assert_eq!(store.active.surfaces[&declaration.reach.bytes.base].image, vk::Image::from_raw(raw));
+        }
+    }
+}
+
+
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn bind_color(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>) -> Result<(Surface, Option<ColorClearJob>), &'static str> {

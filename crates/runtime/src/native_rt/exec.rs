@@ -9732,6 +9732,10 @@ pub fn set_read_after(on: bool) {
     READ_AFTER.store(on, Ordering::Relaxed);
 }
 
+pub fn read_after_enabled() -> bool {
+    READ_AFTER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 const READ_AFTER_BYTES: u64 = 2 << 20;
 const READ_WINDOW_BYTES: u64 = 40 << 20;
 

@@ -9726,6 +9726,15 @@ pub fn read_bursts_enabled() -> bool {
     READ_BURSTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// Research only. Snapshot selected output ranges after a dispatch is recorded.
+static READ_AFTER: AtomicBool = AtomicBool::new(false);
+pub fn set_read_after(on: bool) {
+    READ_AFTER.store(on, Ordering::Relaxed);
+}
+
+const READ_AFTER_BYTES: u64 = 2 << 20;
+const READ_WINDOW_BYTES: u64 = 40 << 20;
+
 // Research only. Compare the walk's bindings and pre-placement record with
 // the guest ranges the first burst flip already rereads.
 static READ_BINDINGS: AtomicBool = AtomicBool::new(false);
@@ -9806,6 +9815,27 @@ fn read_ranges() -> &'static [(u64, usize)] {
 fn read_prefixes() -> &'static [(u64, usize)] {
     static PREFIXES: OnceLock<Vec<(u64, usize)>> = OnceLock::new();
     PREFIXES.get_or_init(|| parse_read_ranges(&std::env::var("DS_NATIVE_READ_PREFIXES").unwrap_or_default()))
+}
+
+fn read_outputs() -> &'static [(u64, usize)] {
+    static OUTPUTS: OnceLock<Vec<(u64, usize)>> = OnceLock::new();
+    OUTPUTS.get_or_init(|| parse_read_ranges(&std::env::var("DS_NATIVE_READ_OUTPUTS").unwrap_or_default()))
+}
+
+fn read_after_size(size: u64, after_bytes: u64, read_bytes: u64) -> Option<u64> {
+    let size = size.min(512 << 10);
+    (size != 0
+        && size <= READ_AFTER_BYTES.saturating_sub(after_bytes)
+        && size <= READ_WINDOW_BYTES.saturating_sub(read_bytes)).then_some(size)
+}
+
+#[test]
+fn read_after_cpu() {
+    assert_eq!(read_after_size(1 << 20, 0, 0), Some(512 << 10));
+    assert_eq!(read_after_size(4, READ_AFTER_BYTES - 4, READ_WINDOW_BYTES - 4), Some(4));
+    assert_eq!(read_after_size(8, READ_AFTER_BYTES - 4, 0), None);
+    assert_eq!(read_after_size(8, 0, READ_WINDOW_BYTES - 4), None);
+    assert_eq!(read_after_size(0, 0, 0), None);
 }
 
 fn read_capture_size(size: u64, full: bool, binding: (u64, usize), prefixes: &[(u64, usize)]) -> Option<u64> {
@@ -15229,6 +15259,7 @@ struct LStats {
     read_seq: u64,
     read_active: Option<u64>,
     read_bytes: u64,
+    read_after_bytes: u64,
     read_settled_done: bool,
     read_recopy_ranges: Vec<(u64, u64)>,
     read_recopy_rows: usize,
@@ -25241,6 +25272,7 @@ impl Lister {
             && in_read_settled_window(self.stats.first_read_flip, flip)
             && READ_SETTLED.load(Ordering::Relaxed)
             && read_targets().iter().any(|&(h, _)| h == d.prog.hash);
+        let mut read_after = None;
         if first || capture || settled {
             let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
             if first && !self.stats.first_read_started && ranges.iter().any(|&(_, base, size)| (0x10000..=0x100000).contains(&size) && self.ex.mirror.contains(base, size)) {
@@ -25255,6 +25287,14 @@ impl Lister {
                 self.stats.read_seq += 1;
                 let seq = self.stats.read_seq;
                 let h = d.prog.hash;
+                if bursts && flip == self.stats.first_read_flip && READ_AFTER.load(Ordering::Relaxed)
+                    && self.stats.read_after_bytes < READ_AFTER_BYTES && self.stats.read_bytes < READ_WINDOW_BYTES {
+                    let outputs = read_outputs();
+                    let selected: Vec<_> = ranges.iter().copied().filter(|&(r, _, _)| outputs.contains(&(h, r))).collect();
+                    if !selected.is_empty() {
+                        read_after = Some((seq + 1000, selected));
+                    }
+                }
                 if bursts && flip == self.stats.first_read_flip && READ_BINDINGS.load(Ordering::Relaxed) {
                     log_read_bindings(&d, seq, flip, &ranges);
                 }
@@ -25284,7 +25324,7 @@ impl Lister {
                     let (stride, free) = self.ex.probe_capacity();
                     let available = if bursts { free.saturating_sub(64) } else { free };
                     if let Some(blocks) = read_blocks(base, size, stride, available).filter(|_| in_span(base, size)
-                        && self.ex.mirror.contains(base, size) && self.stats.read_bytes + size <= 40 << 20) {
+                        && self.ex.mirror.contains(base, size) && self.stats.read_bytes + size <= READ_WINDOW_BYTES) {
                         self.stats.read_bytes += size;
                         crate::info!("native exec: read window {name} size {size} flip {}", self.img.title_flip);
                         self.check_later(ProbeWhat::ReadRange(name), &blocks);
@@ -25857,6 +25897,24 @@ impl Lister {
         }
         self.ex.when = None;
         self.ex.rec_loads[0].clear();
+        if let (Some((seq, outputs)), true) = (read_after, r.is_ok()) {
+            let h = d.prog.hash;
+            for (resource, base, source_size) in outputs {
+                let Some(size) = read_after_size(source_size, self.stats.read_after_bytes, self.stats.read_bytes) else { continue };
+                let name = format!("ar2-{seq}-{h:016x}-{base:x}-{resource}.bin");
+                let (stride, free) = self.ex.probe_capacity();
+                if let Some(blocks) = read_blocks(base, size, stride, free.saturating_sub(64))
+                    .filter(|_| in_span(base, size) && self.ex.mirror.contains(base, size))
+                {
+                    self.stats.read_after_bytes += size;
+                    self.stats.read_bytes += size;
+                    crate::info!("native exec: read window {name} size {size} flip {flip}");
+                    self.check_later(ProbeWhat::ReadRange(name), &blocks);
+                } else {
+                    crate::warn!("native exec: read window skipped {name} size {size}");
+                }
+            }
+        }
         if let Some((pi, ranges)) = post {
             let _ = self.post_seen(pi, d.prog, ranges, &rec);
         }
@@ -26676,6 +26734,7 @@ fn assets_pending() -> bool {
 }
 
 fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>) {
+    set_read_after(std::env::var("DS_NATIVE_READ_AFTER").as_deref() == Ok("1"));
     set_read_bindings(std::env::var("DS_NATIVE_READ_BINDINGS").as_deref() == Ok("1"));
     set_read_bursts(std::env::var("DS_NATIVE_READ_BURSTS").as_deref() == Ok("1"));
     set_read_prefix(std::env::var("DS_NATIVE_READ_PREFIX").as_deref() == Ok("1"));

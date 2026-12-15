@@ -7,6 +7,105 @@ use std::collections::BTreeMap;
 
 const SHIFT: u32 = 12;
 const MASK: u64 = (1 << SHIFT) - 1;
+const HISTORY_LIMIT: u32 = 1 << 18;
+const HISTORY_BLOCK: usize = 256;
+const HISTORY_EVENTS: usize = 6;
+
+/// `w` records a CP write. `g` records differing guest memory at a sync.
+#[derive(Clone, Copy, Default)]
+pub(super) struct LabelEv {
+    pub(super) kind: u8,
+    pub(super) queue: u32,
+    pub(super) value: u32,
+    pub(super) flip: u64,
+    pub(super) us: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WriteStamp {
+    pub(super) queue: u32,
+    pub(super) flip: u64,
+    pub(super) us: u64,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct HistorySlot {
+    addr: u64,
+    events: [LabelEv; HISTORY_EVENTS],
+    next: u8,
+    len: u8,
+}
+
+impl HistorySlot {
+    fn push(&mut self, event: LabelEv) {
+        self.events[self.next as usize] = event;
+        self.next += 1;
+        if self.next as usize == HISTORY_EVENTS {
+            self.next = 0;
+        }
+        self.len = (self.len + 1).min(HISTORY_EVENTS as u8);
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &LabelEv> {
+        let len = self.len as usize;
+        let first = (self.next as usize + HISTORY_EVENTS - len) % HISTORY_EVENTS;
+        (0..len).map(move |i| &self.events[(first + i) % HISTORY_EVENTS])
+    }
+}
+
+#[derive(Default)]
+struct History {
+    // Grow in small blocks without relocating existing events.
+    blocks: Vec<Box<[HistorySlot]>>,
+    used: u32,
+}
+
+impl History {
+    fn get(&self, addr: u64, slot: u32) -> Option<&HistorySlot> {
+        let index = slot.wrapping_sub(1);
+        if index >= self.used {
+            return None;
+        }
+        let index = index as usize;
+        let entry = &self.blocks[index / HISTORY_BLOCK][index % HISTORY_BLOCK];
+        (entry.addr == addr).then_some(entry)
+    }
+
+    #[inline]
+    fn record(&mut self, addr: u64, slot: &mut u32, event: LabelEv) {
+        let index = slot.wrapping_sub(1);
+        if index < self.used {
+            let index = index as usize;
+            let entry = &mut self.blocks[index / HISTORY_BLOCK][index % HISTORY_BLOCK];
+            if entry.addr == addr {
+                entry.push(event);
+                return;
+            }
+        }
+
+        *slot = self.insert(addr, event);
+    }
+
+    fn insert(&mut self, addr: u64, event: LabelEv) -> u32 {
+        // The next new address at the cap drops every address's history.
+        // Keep blocks for reuse. A stale index must match both bounds and address.
+        if self.used == HISTORY_LIMIT {
+            self.used = 0;
+        }
+        let index = self.used as usize;
+        let block = index / HISTORY_BLOCK;
+        if block == self.blocks.len() {
+            self.blocks.push(vec![HistorySlot::default(); HISTORY_BLOCK].into_boxed_slice());
+        }
+        let entry = &mut self.blocks[block][index % HISTORY_BLOCK];
+        entry.addr = addr;
+        entry.next = 0;
+        entry.len = 0;
+        entry.push(event);
+        self.used += 1;
+        self.used
+    }
+}
 
 #[derive(Default)]
 struct Label {
@@ -14,6 +113,7 @@ struct Label {
     writers: SmallVec<[u32; 4]>,
     value: Option<u32>,
     due: Option<u64>,
+    history_slot: u32, // One plus the history index, or zero for no history.
     fresh: bool,
 }
 
@@ -24,6 +124,7 @@ type Leaf = Map<u16, Label>;
 #[derive(Default)]
 pub(super) struct Directory {
     pages: BTreeMap<u64, Leaf>,
+    history: History,
 }
 
 fn offset(addr: u64) -> u16 {
@@ -33,11 +134,16 @@ fn offset(addr: u64) -> u16 {
 impl Directory {
     /// One directory search per page of dword starts. Never form an exclusive
     /// end address: the last dword may be at the top of the address space.
-    fn visit(&mut self, addr: u64, len: usize, mut f: impl FnMut(&mut Label, usize, u64)) {
+    fn visit(
+        pages: &mut BTreeMap<u64, Leaf>,
+        addr: u64,
+        len: usize,
+        mut f: impl FnMut(&mut Label, usize, u64),
+    ) {
         let mut first = 0;
         while first < len {
             let start = addr + 4 * first as u64;
-            let leaf = self.pages.entry(start >> SHIFT).or_default();
+            let leaf = pages.entry(start >> SHIFT).or_default();
             let left = 1 + ((MASK - (start & MASK)) / 4) as usize;
             let end = first + left.min(len - first);
             for k in first..end {
@@ -49,7 +155,7 @@ impl Directory {
     }
 
     pub(super) fn take(&mut self, addr: u64, len: usize, queue: u32) {
-        self.visit(addr, len, |label, _, _| {
+        Self::visit(&mut self.pages, addr, len, |label, _, _| {
             if !label.writers.contains(&queue) {
                 label.writers.push(queue);
             }
@@ -63,17 +169,29 @@ impl Directory {
         addr: u64,
         data: &[u32],
         due: Option<u64>,
+        stamp: WriteStamp,
         mut after: impl FnMut(u64, u32),
     ) {
-        self.visit(addr, data.len(), |label, k, a| {
+        let history = &mut self.history;
+        Self::visit(&mut self.pages, addr, data.len(), |label, k, a| {
             let value = data[k];
             label.value = Some(value);
             label.fresh = true;
             if due.is_some() {
                 label.due = due;
             }
+            history.record(
+                a,
+                &mut label.history_slot,
+                LabelEv { kind: b'w', queue: stamp.queue, value, flip: stamp.flip, us: stamp.us },
+            );
             after(a, value);
         });
+    }
+
+    pub(super) fn history(&self, addr: u64) -> Option<&HistorySlot> {
+        let label = self.pages.get(&(addr >> SHIFT))?.get(&offset(addr))?;
+        self.history.get(addr, label.history_slot)
     }
 
     /// Borrow both halves once for all the tests of a wait. The high dword
@@ -100,7 +218,11 @@ impl Directory {
     /// At a check, read exactly the writer keys, including pending-only
     /// producers. An unreadable word keeps its old value. All freshness
     /// expires, but producer membership and delivery marks survive.
-    pub(super) fn refresh(&mut self, mut read: impl FnMut(u64) -> Option<u64>, mut changed: impl FnMut(u64, u32)) -> u64 {
+    pub(super) fn refresh(
+        &mut self,
+        mut read: impl FnMut(u64) -> Option<u64>,
+        mut changed: impl FnMut(u64, u32) -> LabelEv,
+    ) -> u64 {
         let mut synced = 0;
         for (&page, leaf) in &mut self.pages {
             for (&off, label) in leaf {
@@ -108,7 +230,7 @@ impl Directory {
                     let addr = (page << SHIFT) | u64::from(off);
                     if let Some(v) = read(addr) {
                         if label.value != Some(v as u32) {
-                            changed(addr, v as u32);
+                            self.history.record(addr, &mut label.history_slot, changed(addr, v as u32));
                         }
                         label.value = Some(v as u32);
                         synced += 1;
@@ -173,13 +295,16 @@ mod tests {
     use crate::gpu::fx::Set;
     use std::collections::HashMap;
 
+    const STAMP: WriteStamp = WriteStamp { queue: 0, flip: 0, us: 0 };
+
     #[test]
     fn taking_only_discovers_distinct_producers_in_arrival_order() {
         let mut d = Directory::default();
         d.take(0, 0, 2);
-        d.write(0, &[], Some(5), |_, _| panic!());
+        d.write(0, &[], Some(5), STAMP, |_, _| panic!());
         assert_eq!(d.wait(0, false).writers(), None);
         assert!(d.pages.is_empty());
+        assert!(d.history.blocks.is_empty());
 
         d.take(0, 1, 0);
         assert!(!d.wait(0, false).cross(0));
@@ -206,7 +331,7 @@ mod tests {
         for a in [0x1001, 0xffc, 0xfff, 0xffff_fffc, u64::MAX - 7] {
             let mut d = Directory::default();
             d.take(a + 4, 1, 9);
-            d.write(a + 4, &[u32::MAX], Some(11), |_, _| {});
+            d.write(a + 4, &[u32::MAX], Some(11), STAMP, |_, _| {});
             let w = d.wait(a, true);
             assert_eq!(w.value(), None);
             assert!(!w.fresh());
@@ -218,7 +343,7 @@ mod tests {
             assert!(!d.wait(a, false).has_due());
 
             d.take(a, 1, 1);
-            d.write(a, &[0], Some(0), |_, _| {});
+            d.write(a, &[0], Some(0), STAMP, |_, _| {});
             let low = d.wait(a, false);
             assert_eq!(low.value(), Some(0));
             assert_eq!(low.due(), Some(0));
@@ -230,7 +355,7 @@ mod tests {
             assert!(!w.delivered(10));
             assert!(w.delivered(11));
 
-            d.write(a, &[0], Some(u64::MAX), |_, _| {});
+            d.write(a, &[0], Some(u64::MAX), STAMP, |_, _| {});
             d.take(a, 2, 7);
             let w = d.wait(a, true);
             assert!(w.fresh());
@@ -245,8 +370,8 @@ mod tests {
         let mut d = Directory::default();
         let a = 0x1_0000_0ffdu64;
         d.take(a, 3, 6);
-        d.write(a, &[1, 2], Some(23), |_, _| {});
-        d.write(a + 12, &[4], None, |_, _| {});
+        d.write(a, &[1, 2], Some(23), STAMP, |_, _| {});
+        d.write(a + 12, &[4], None, STAMP, |_, _| {});
         let mut seen = Vec::new();
         let mut changed = Vec::new();
         let count = d.refresh(|x| {
@@ -257,7 +382,10 @@ mod tests {
                 8 => Some(3), // Taken but never executed.
                 _ => panic!("unexpected guest read"),
             }
-        }, |x, v| changed.push((x, v)));
+        }, |x, v| {
+            changed.push((x, v));
+            LabelEv { kind: b'g', value: v, ..LabelEv::default() }
+        });
         changed.sort_unstable();
         assert_eq!(changed, [(a, 0), (a + 8, 3)]);
         seen.sort_unstable();
@@ -270,7 +398,7 @@ mod tests {
             assert_eq!(w.due(), (i < 2).then_some(23));
             assert_eq!(w.cross(7), i < 3);
         }
-        d.write(a, &[5], None, |_, _| {});
+        d.write(a, &[5], None, STAMP, |_, _| {});
         assert_eq!(d.wait(a, false).due(), Some(23));
         assert!(d.wait(a, false).fresh());
         assert!(!d.wait(a, true).fresh());
@@ -307,7 +435,7 @@ mod tests {
             }
             d.take(addr, len, queue);
             let mut k = 0;
-            d.write(addr, data, Some(mark), |a, v| {
+            d.write(addr, data, Some(mark), STAMP, |a, v| {
                 assert_eq!(a, addr + 4 * k as u64);
                 assert_eq!(v, data[k]);
                 k += 1;
@@ -349,7 +477,7 @@ mod tests {
         let capacity = d.pages[&page].capacity();
         for mark in 1..=64 {
             d.take(addr, 3, 5);
-            d.write(addr, &[8, 9, 10], Some(mark), |_, _| {});
+            d.write(addr, &[8, 9, 10], Some(mark), STAMP, |_, _| {});
             assert_eq!(d.pages.len(), 1);
             assert_eq!(d.pages[&page].len(), 3);
             assert_eq!(d.pages[&page].capacity(), capacity);
@@ -357,6 +485,69 @@ mod tests {
             assert_eq!(w.writers().unwrap(), &[5]);
             assert_eq!(w.value(), Some(10));
             assert_eq!(w.due(), Some(mark));
+        }
+    }
+
+    #[test]
+    fn history_keeps_packet_metadata_and_the_last_six_events_in_order() {
+        let mut d = Directory::default();
+        let addr = 0xffc;
+        d.take(addr, 2, 3);
+        for flip in 0..8 {
+            let stamp = WriteStamp { queue: 3, flip, us: 10 * flip };
+            d.write(addr, &[flip as u32, 42], None, stamp, |_, _| {});
+        }
+        d.refresh(|a| Some(if a == addr { 9 } else { 42 }), |a, value| {
+            assert_eq!(a, addr);
+            LabelEv { kind: b'g', queue: 0, value, flip: 8, us: 81 }
+        });
+        let events = |a| {
+            d.history(a).unwrap().iter()
+                .map(|e| (e.kind, e.queue, e.value, e.flip, e.us))
+                .collect::<Vec<_>>()
+        };
+        let mut expected = (3..8).map(|f| (b'w', 3, f as u32, f, 10 * f)).collect::<Vec<_>>();
+        expected.push((b'g', 0, 9, 8, 81));
+        assert_eq!(events(addr), expected);
+        assert_eq!(events(addr + 4), (2..8).map(|f| (b'w', 3, 42, f, 10 * f)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn history_turnover_reuses_blocks_and_rejects_stale_slots() {
+        let mut history = History::default();
+        let mut first = 0;
+        let mut second = 0;
+        let mut new = 0;
+        let event = LabelEv { value: 1, ..LabelEv::default() };
+        history.record(0, &mut first, event);
+        history.record(1, &mut second, event);
+        let first_block = history.blocks[0].as_ptr();
+        for addr in 2..u64::from(HISTORY_LIMIT) {
+            let mut slot = 0;
+            history.record(addr, &mut slot, event);
+        }
+        assert_eq!(history.blocks[0].as_ptr(), first_block);
+        let blocks = history.blocks.len();
+        let latest = LabelEv { value: 2, ..event };
+        history.record(0, &mut first, latest);
+        assert_eq!(history.used, HISTORY_LIMIT);
+        assert_eq!(history.get(0, first).unwrap().iter().count(), 2);
+        assert!(history.get(1, second).is_some());
+
+        let new_addr = u64::from(HISTORY_LIMIT);
+        history.record(new_addr, &mut new, latest);
+        assert_eq!(history.used, 1);
+        assert_eq!(history.blocks.len(), blocks);
+        assert_eq!(history.blocks[0].as_ptr(), first_block);
+        assert_eq!(new, first);
+        assert!(history.get(0, first).is_none()); // Slot now belongs to another address.
+        assert!(history.get(1, second).is_none()); // Its slot is above the used count.
+
+        history.record(0, &mut first, latest);
+        history.record(1, &mut second, latest);
+        for (addr, slot) in [(0, first), (1, second), (new_addr, new)] {
+            let values = history.get(addr, slot).unwrap().iter().map(|e| e.value).collect::<Vec<_>>();
+            assert_eq!(values, [2]);
         }
     }
 }

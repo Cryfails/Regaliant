@@ -15491,17 +15491,6 @@ fn no_pipe_known(prog: u64) -> bool {
 }
 
 /// The executor thread's state.
-/// A label's event (`Run::label_hist`): `w` a CP write of `queue` run by the executor, `g` the
-/// value guest memory held at a sync where it differed from the executor's.
-#[derive(Clone, Copy)]
-struct LabelEv {
-    kind: u8,
-    queue: u32,
-    value: u32,
-    flip: u64,
-    us: u64,
-}
-
 struct Run {
     /// Alone mode: each queue's submissions run to their end (`alone_wait_writes`).
     alone_ends: HashMap<u32, u64>,
@@ -15641,10 +15630,6 @@ struct Run {
     /// Taking a submission registers producers. Ordered CP writes publish
     /// values and delivery marks. A check refreshes values and clears freshness.
     labels: labels::Directory,
-    /// Dword addresses: their last events (`LabelEv`), so a wait that stays unmet names how its
-    /// label came to hold what it holds (`hold_why`; 2026-12-14: the RTX 5080's and run -152247's
-    /// waits passed by the last resort could not be told apart without it).
-    label_hist: HashMap<u64, VecDeque<LabelEv>>,
     /// With the submit timeline on: each label dword's last CP write run here, its queue and when
     /// (the timeline's waits name what they passed on).
     label_by: HashMap<u64, (u32, Instant)>,
@@ -16524,19 +16509,6 @@ impl Run {
     /// writes queued and not yet run (their queue, the ops before them there, what that queue
     /// waits on first), the queues that wrote it so far, the time since the last submission came
     /// in, the marks given and those the guest thread has passed, the ops queued.
-    /// Keeps a label's event (`label_hist`): its last 6, over at most 262,144 labels (then all
-    /// dropped and kept again from there: labels move with the title's rings).
-    fn note_label(history: &mut HashMap<u64, VecDeque<LabelEv>>, addr: u64, e: LabelEv) {
-        if history.len() >= 1 << 18 && !history.contains_key(&addr) {
-            history.clear();
-        }
-        let h = history.entry(addr).or_default();
-        if h.len() == 6 {
-            h.pop_front();
-        }
-        h.push_back(e);
-    }
-
     fn hold_why(&self, addr: u64) -> String {
         let mut parts: Vec<String> = Vec::new();
         if let Some(set) = self.pending_writes.get(&addr) {
@@ -16552,7 +16524,7 @@ impl Run {
         }
         let writers = self.labels.wait(addr, false).writers().map_or_else(|| "none".to_string(), |v| format!("{v:x?}"));
         let now = crate::gpu::hitch::now_us();
-        let hist = self.label_hist.get(&addr).map_or_else(
+        let hist = self.labels.history(addr).map_or_else(
             || "none kept".to_string(),
             |h| {
                 h.iter()
@@ -20395,8 +20367,12 @@ impl Run {
                     }
                 }
                 let flip = self.flips;
-                self.labels.write(addr, &data, alone().then_some(m), |a, v| {
-                    Self::note_label(&mut self.label_hist, a, LabelEv { kind: b'w', queue: q, value: v, flip, us: crate::gpu::hitch::now_us() });
+                let stamp = labels::WriteStamp {
+                    queue: q,
+                    flip,
+                    us: if data.is_empty() { 0 } else { crate::gpu::hitch::now_us() },
+                };
+                self.labels.write(addr, &data, alone().then_some(m), stamp, |a, v| {
                     if wb_turn_on() && super::shadow::reset_seen(a) {
                         flag_write_note(a, flip, q, v, m);
                     }
@@ -22301,8 +22277,8 @@ impl Run {
         };
         let img_ms = ti.elapsed().as_secs_f64() * 1e3;
         let flip = self.flips;
-        let labels = self.labels.refresh(|a| guest_value(a, false), |a, value| {
-            Self::note_label(&mut self.label_hist, a, LabelEv { kind: b'g', queue: 0, value, flip, us: crate::gpu::hitch::now_us() });
+        let labels = self.labels.refresh(|a| guest_value(a, false), |_, value| {
+            labels::LabelEv { kind: b'g', queue: 0, value, flip, us: crate::gpu::hitch::now_us() }
         });
         self.guest_too.clear();
         let s = &self.stats;
@@ -27315,7 +27291,7 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: AheadFilter::default(), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, last_req: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), label_hist: HashMap::new(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, last_wait: HashMap::new(), pending_writes: Default::default(), pending_fx: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), variant_failed: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
+    let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: AheadFilter::default(), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, last_req: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, last_wait: HashMap::new(), pending_writes: Default::default(), pending_fx: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), variant_failed: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {
@@ -27855,17 +27831,18 @@ mod tests {
         let ok = |v| v == signal;
         dir.take(a, 1, 0);
         dir.take(a + 4, 1, 1);
-        dir.write(a, &[1], Some(7), |_, _| {});
+        let stamp = labels::WriteStamp { queue: 0, flip: 0, us: 0 };
+        dir.write(a, &[1], Some(7), stamp, |_, _| {});
         let w = dir.wait(a, true);
         assert!(!wait_matches(&w, w.delivered(6), false, None, ok, || None));
-        dir.write(a + 4, &[2], Some(9), |_, _| {});
+        dir.write(a + 4, &[2], Some(9), stamp, |_, _| {});
         let w = dir.wait(a, true);
         assert!(dir.wait(a, false).delivered(7));
         assert!(wait_matches(&w, w.delivered(7), false, None, ok, || panic!()));
         assert!(!wait_matches(&w, w.delivered(9), false, None, ok, || Some(0)));
         assert!(wait_matches(&w, w.delivered(9), true, None, ok, || panic!()));
         assert!(wait_matches(&w, w.delivered(9), false, Some(signal), ok, || panic!()));
-        dir.refresh(|_| None, |_, _| {});
+        dir.refresh(|_| None, |_, _| unreachable!());
         let w = dir.wait(a, true);
         assert!(!wait_matches(&w, w.delivered(9), true, None, ok, || Some(0)));
         assert!(wait_matches(&w, w.delivered(9), false, None, ok, || Some(signal)));

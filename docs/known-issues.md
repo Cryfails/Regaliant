@@ -8,6 +8,9 @@
 - Areas, bosses and the story were reached by the developer's shortcuts in testing. A full playthrough has not been made.
 - Water outside the Nexus can show bands. Some other rare picture faults are known.
 - A single black frame can flash as a load begins.
+- On GTX 10 series cards the game can still stop at its start with the graphics card not responding (issue #66). This version has fixes that may help, not yet tested on such a card.
+- On some AMD cards the sky or shadows can turn black in places (issue #68).
+- After several level changes, parts of an older picture can stay in bright glows, and the character can look white in character creation (issue #61). Restarting the game clears it.
 - Sometimes fog turns the distance or the whole screen black, white or green. Restarting the game clears it.
 - On RTX 50, AMD and Intel cards the opening's lightning can flash odd colours for a moment.
 - The sky in the opening cutscene is a little darker than on PS5. Some light shafts look softer too.

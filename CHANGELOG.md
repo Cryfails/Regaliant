@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.2
 
 - On AMD RX 6000 cards the game no longer shows a white screen and closes. AMD's newer drivers
   crashed on how the game's lighting shaders were built, and they are now built in a way the
@@ -11,7 +11,7 @@
   need some. This caused heavy stutters on some PCs.
 - The freeze of about two seconds at the studio logo on a first start is gone.
 - Effects the game resets by filling their memory are now always reset. Before, some resets were
-  skipped, which may have left old images behind (issue #61).
+  skipped, which may have left old images behind.
 - A frozen picture now leaves a report in the log, so its cause can be found.
 - A new game starts in Windows' language, subtitles included, as a PS5 starts in its own. The
   subtitles keep their own setting in Settings > Language > Subtitles Language (issue #68).

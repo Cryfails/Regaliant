@@ -1237,6 +1237,10 @@ fn unit_of(f: vk::Format) -> u32 {
 }
 
 impl Reg {
+    pub(super) fn bench_dummy(&self, ty: i32, class: u8) -> Option<&NImage> {
+        self.dummies.get(&(ty, true, class)).map(|p| &p.0)
+    }
+
     /// The indices the title side's registry gave since the last call.
     pub fn register(&mut self, views: Vec<(u32, [u32; 8], View)>, samplers: Vec<(u32, [u32; 4], u8)>) {
         for (i, t, v) in views {

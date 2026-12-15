@@ -818,7 +818,7 @@ enum PreStage {
 
 /// A command the records' pre-walk decoded, in its submission's order (`walk_list`).
 enum PreCmd {
-    Dispatch { stage: PreStage, groups: ::native::exec::Groups, initiator: u32, local: [u32; 3], rsrc2: u32 },
+    Dispatch { stage: PreStage, groups: ::native::exec::Groups, initiator: u32, local: [u32; 3], rsrc2: (u32, u32) },
     Draw { stages: Vec<PreStage>, planned: Result<super::draws::Plan, &'static str> },
     /// A draw with a stage the walk makes: the registers its plan needs.
     DrawRaw { stages: Vec<PreStage>, regs: Box<Regs>, ds: DrawState, cmd: Command },
@@ -2349,8 +2349,8 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
                 }
             }
             match (kind, &r, cmd) {
-                (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(dispatch_local(regs), regs.get(Space::Sh, 0x213), prog, w, pre(*o), ::native::exec::Groups::Direct(*groups), *initiator),
-                (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(dispatch_local(regs), regs.get(Space::Sh, 0x213), prog, w, pre(*o), ::native::exec::Groups::Indirect(*a), *initiator),
+                (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(dispatch_local(regs), (regs.get(Space::Sh, 0x212), regs.get(Space::Sh, 0x213)), prog, w, pre(*o), ::native::exec::Groups::Direct(*groups), *initiator),
+                (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(dispatch_local(regs), (regs.get(Space::Sh, 0x212), regs.get(Space::Sh, 0x213)), prog, w, pre(*o), ::native::exec::Groups::Indirect(*a), *initiator),
                 (0, _, _) => f.no_program(addr, || match &r { Err(e) => format!("its record not written: {e:?}"), Ok(_) => "not a dispatch command".to_string() }),
                 (_, Ok(o), _) => f.stage(kind, prog, w, pre(*o), None),
                 (_, Err(e), _) => f.stage(kind, prog, w, pre(Outcome::default()), Some(e.as_str())),
@@ -3171,7 +3171,7 @@ fn walk_list(st: &mut State, _queue: u32, list: Vec<PreCmd>) {
 
 /// A stage from the walk's list to the executor's front (`record`'s hand-over); a dispatch's
 /// groups, initiator, group size and RSRC2 with `disp`.
-fn list_stage(st: &mut State, stage: PreStage, disp: Option<(::native::exec::Groups, u32, [u32; 3], u32)>) {
+fn list_stage(st: &mut State, stage: PreStage, disp: Option<(::native::exec::Groups, u32, [u32; 3], (u32, u32))>) {
     use std::sync::atomic::Ordering;
     let views = |f: &mut super::exec::Front| {
         if VIEWS_NEW.swap(false, Ordering::AcqRel) {
@@ -4041,7 +4041,7 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                                 continue;
                             }
                         }
-                        ps.list.push(PreCmd::Dispatch { stage, groups, initiator, local, rsrc2 });
+                        ps.list.push(PreCmd::Dispatch { stage, groups, initiator, local, rsrc2: (regs.get(Space::Sh, 0x212), rsrc2) });
                         if ps.list.len() >= PRE_CHUNK {
                             pre_send(ps, false);
                         }

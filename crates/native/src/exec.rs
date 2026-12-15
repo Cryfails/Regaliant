@@ -1045,8 +1045,8 @@ impl Submitter {
                 // submission.)
                 let mut results: Option<std::sync::mpsc::Receiver<(u64, Recorded)>> = None;
                 let mut held: std::collections::HashMap<u64, Recorded> = std::collections::HashMap::new();
-                let mirror_gpu = std::env::var("DS_NATIVE_MIRROR_GPU_WAIT").ok().as_deref() != Some("0");
-                let pair = std::env::var("DS_NATIVE_SUBMIT_PAIR").ok().as_deref() != Some("0");
+                let mirror_gpu = std::env::var("DS_NATIVE_MIRROR_GPU_WAIT").ok().as_deref() == Some("1"); // 12-15: off by default (DLSS 1-1 misses 9.2 % on vs 1.2 % off)
+                let pair = std::env::var("DS_NATIVE_SUBMIT_PAIR").ok().as_deref() == Some("1");
                 let mut binds = BindOrder::default();
                 let mut interval = SubmitInterval::default();
                 // Reuse the wait arrays across driver calls. A GPU wait should
@@ -3190,6 +3190,11 @@ pub struct Exec {
 }
 
 impl Exec {
+    /// The mapped GDS, for the dispatch capture (test tool).
+    pub fn bench_gds(&self) -> Option<&Buffer> {
+        Some(&self.gds)
+    }
+
     /// Where the records' ring is, for the log.
     pub fn ring_place(&self) -> String {
         if self.ring_dev.is_some() {

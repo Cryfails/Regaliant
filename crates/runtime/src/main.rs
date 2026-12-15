@@ -3486,7 +3486,7 @@ This happens when other software takes that range. Restart the PC and try again.
             let f = gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
             if f != stall_at.0 {
                 stall_at = (f, Instant::now(), false);
-            } else if f > 30 && gpu::vk::try_ctx().is_some() && !stall_at.2 && stall_at.1.elapsed() >= Duration::from_millis(stall_watch) {
+            } else if f > 30 && (native_rt::own() || gpu::vk::try_ctx().is_some()) && !stall_at.2 && stall_at.1.elapsed() >= Duration::from_millis(stall_watch) {
                 stall_at.2 = true;
                 warn!("stall watch: no flip for {} ms after flip {f} (DS_STALL_WATCH)", stall_at.1.elapsed().as_millis());
                 if request_stack_report("stall watch", f) {

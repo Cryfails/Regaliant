@@ -28553,6 +28553,7 @@ mod tests {
     use super::{AheadFilter, Duration, Instant, Need, Pages, Prediction, Rule, SPAN_BASE, TOUCH_SHIFT,
         Variant, busy_pages, labels, mirror_schedule, pipeline_key, saved_gpu_ms, wait_matches};
     use super::{EndFacts, EndKeep, GuestDone, GuestOp};
+    use super::{FRAMES_IN_FLIGHT, frame_waited, trim_call_needed};
 
     #[test]
     fn voted_wave_switch_only_changes_a_full_wave64_on_a_supported_device() {
@@ -29186,7 +29187,7 @@ mod fast_track_tests {
         let mut let_go = 0;
         let mut asked = 0;
         for seed in 1..=300u64 {
-            let mut rng = Rng(seed * 0x9E37_79B9_7F4A_7C15 | 1);
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             let t = track();
             let mut subs: Vec<Sub> = Vec::new();
             let (mut pre, mut walked) = (0usize, 0usize);

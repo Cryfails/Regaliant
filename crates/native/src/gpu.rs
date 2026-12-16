@@ -570,6 +570,34 @@ pub struct Mirror {
     /// Pages `claim` bound since the last `take_zero_fills`, to be filled before any use
     /// (`mirror_fill`).
     zero: Vec<u64>,
+    /// Pages given back and still bound (`retire`): the executor's submission after which no work
+    /// reads them, and the same pages as bits beside `bound`'s. A claim takes one back as it is,
+    /// else it is unbound once the GPU has passed that submission (`due`).
+    limbo: std::collections::BTreeMap<u64, u64>,
+    limbo_bits: Vec<u64>,
+}
+
+/// The mirror's pages given back through its limbo (`Mirror::retire`): retired, taken back by a
+/// claim before their unbind, unbound, and the binds those unbinds were sent as.
+pub static LIMBO: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Binds of neighbouring pages made one: pages in a row all unbound, or bound to memory in a row.
+/// Each page a bind of its own cost 0.25-1 ms of a stalled GPU on players' PCs (Windows updates
+/// the GPU's page tables a bind at a time, NATIVE-FINDINGS.md 2026-12-16).
+fn merge_binds(mut v: Vec<vk::SparseMemoryBind>) -> Vec<vk::SparseMemoryBind> {
+    v.sort_by_key(|b| b.resource_offset);
+    let mut out: Vec<vk::SparseMemoryBind> = Vec::with_capacity(v.len());
+    for b in v {
+        if let Some(l) = out.last_mut() {
+            let null = b.memory == vk::DeviceMemory::null();
+            if l.resource_offset + l.size == b.resource_offset && l.memory == b.memory && l.flags == b.flags && (null || l.memory_offset + l.size == b.memory_offset) {
+                l.size += b.size;
+                continue;
+            }
+        }
+        out.push(b);
+    }
+    out
 }
 
 /// The dword a mirror page newly bound by `Mirror::claim` is filled with before any use
@@ -592,6 +620,10 @@ pub fn mirror_fill() -> Option<u32> {
 
 /// Device memory a mirror takes at once for its pages.
 pub const MIRROR_BLOCK: u64 = 64 << 20;
+
+/// The most pages bound in a block emptied by moving them (`Mirror::compact_blocks`): each is a
+/// bind the GPU stands still for, 0.25-1 ms on players' PCs.
+const COMPACT_PAGES: u32 = 64;
 
 /// A mirror page's move from block to block (`Mirror::plan_moves`): its index from the mirror's
 /// base, its slot (block, offset) now and the one it moves to.
@@ -861,6 +893,79 @@ impl Mirror {
         self.bound.get((p / 64) as usize).is_some_and(|w| w & (1 << (p % 64)) != 0)
     }
 
+    /// Pages given back (indices from the base): kept bound until the GPU has passed submission
+    /// `value`, the last whose work may read them, then unbound (`due`, `unclaim`), unless a claim
+    /// takes them back first. So no bind waits for the work before it: waiting for it drained the
+    /// GPU at every give-back. The pages taken.
+    pub fn retire(&mut self, pages: &[u64], value: u64) -> u64 {
+        if self.limbo_bits.is_empty() {
+            self.limbo_bits = vec![0; self.bound.len()];
+        }
+        let mut n = 0;
+        for &p in pages {
+            let (w, b) = ((p / 64) as usize, 1u64 << (p % 64));
+            if w < self.bound.len() && self.bound[w] & b != 0 && self.limbo_bits[w] & b == 0 {
+                self.limbo_bits[w] |= b;
+                self.limbo.insert(p, value);
+                n += 1;
+            }
+        }
+        LIMBO[0].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        n
+    }
+
+    /// Pages in the limbo among [first, last] claimed again: bound as they are, with their own
+    /// bytes of before (copied in again at their next take, as the give-back told the executor).
+    fn recall(&mut self, first: u64, last: u64) {
+        let (w0, w1) = ((first / 64) as usize, (last / 64) as usize);
+        for w in w0..=w1.min(self.limbo_bits.len().saturating_sub(1)) {
+            let lo = if w == w0 { first % 64 } else { 0 };
+            let hi = if w == w1 { last % 64 } else { 63 };
+            let mut m = self.limbo_bits[w] & ((u64::MAX >> (63 - (hi - lo))) << lo);
+            self.limbo_bits[w] &= !m;
+            while m != 0 {
+                self.limbo.remove(&(w as u64 * 64 + m.trailing_zeros() as u64));
+                LIMBO[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                m &= m - 1;
+            }
+        }
+    }
+
+    /// Pages in the limbo now.
+    pub fn limbo_len(&self) -> usize {
+        self.limbo.len()
+    }
+
+    /// The limbo's pages to unbind now, out of it: those whose submission the GPU has passed
+    /// (`passed`), at most `runs` runs of neighbours of at most `per` pages. Not a page with a
+    /// bind of its own still to be sent (a move, `commit_moves`).
+    pub fn due(&mut self, passed: u64, runs: usize, per: usize) -> Vec<u64> {
+        let mut out: Vec<u64> = Vec::new();
+        let (mut n, mut len) = (0, 0);
+        for (&p, &v) in &self.limbo {
+            if v > passed || self.pending.iter().any(|x| x.resource_offset == p * self.page) {
+                continue;
+            }
+            if out.last().is_some_and(|&l| l + 1 == p) && len < per {
+                len += 1;
+            } else {
+                if n == runs {
+                    break;
+                }
+                n += 1;
+                len = 1;
+            }
+            out.push(p);
+        }
+        for p in &out {
+            self.limbo.remove(p);
+            self.limbo_bits[(p / 64) as usize] &= !(1 << (p % 64));
+        }
+        LIMBO[2].fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        LIMBO[3].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        out
+    }
+
     /// The device address of guest address `guest`.
     pub fn device_address(&self, guest: u64) -> u64 {
         self.address + (guest - self.base)
@@ -873,6 +978,9 @@ impl Mirror {
             return Err(format!("{guest:#x}+{len:#x} is outside the mirror"));
         }
         let (first, last) = ((guest - self.base) / self.page, (guest - self.base + len.max(1) - 1) / self.page);
+        if !self.limbo.is_empty() {
+            self.recall(first, last);
+        }
         // (All bound already, told a word at a time: a record's buffers span thousands of pages,
         // claimed at every draw and dispatch, ~5% of the executor's thread page by page.)
         let (w0, w1) = ((first / 64) as usize, (last / 64) as usize);
@@ -937,7 +1045,8 @@ impl Mirror {
     /// The written-bit map made sparse (`Gpu::marks_map`) attached: its words for every page
     /// bound now bound too (zeroed by the fill the map is made with, its fills dropped).
     pub fn attach_marks(&mut self, gpu: &Gpu, mut m: MarksMap) -> Result<(), String> {
-        for p in self.bound_pages() {
+        let limbo: Vec<u64> = self.limbo.keys().copied().collect();
+        for p in self.bound_pages().into_iter().chain(limbo) {
             m.cover_guest(gpu, self.base + p * self.page, self.page)?;
         }
         self.marks = Some(m);
@@ -948,7 +1057,8 @@ impl Mirror {
     /// taken by later pages; the blocks no page uses any more returned, to be freed once the GPU
     /// has passed the unbind (not the block new pages are taken from). Pages not bound are left.
     pub fn unclaim(&mut self, pages: &[u64]) -> Vec<(vk::DeviceMemory, vk::Buffer)> {
-        for &p in pages {
+        // (Last page first: a run's slots are then taken again in their order, `merge_binds`.)
+        for &p in pages.iter().rev() {
             let (w, b) = ((p / 64) as usize, p % 64);
             if w >= self.bound.len() || self.bound[w] & (1 << b) == 0 {
                 continue;
@@ -1109,7 +1219,7 @@ impl Mirror {
                 break;
             }
             let others = free.saturating_sub(self.free_by[b as usize].len() as u64);
-            if others < live as u64 + per / 4 {
+            if others < live as u64 + per / 4 || live > COMPACT_PAGES {
                 break;
             }
             free = others - live as u64;
@@ -1133,11 +1243,11 @@ impl Mirror {
         (0..self.blocks.len()).filter(|&b| self.blocks[b] != vk::DeviceMemory::null()).map(|b| self.free_by[b].len() as u64 + if b == last { (MIRROR_BLOCK - self.next) / self.page } else { 0 }).sum()
     }
 
-    /// The pages bound now (indices from the mirror's base).
+    /// The pages bound now and not given back (indices from the mirror's base).
     pub fn bound_pages(&self) -> Vec<u64> {
         let mut v = Vec::with_capacity(self.pages as usize);
         for (w, &word) in self.bound.iter().enumerate() {
-            let mut m = word;
+            let mut m = word & !self.limbo_bits.get(w).copied().unwrap_or(0);
             while m != 0 {
                 v.push(w as u64 * 64 + m.trailing_zeros() as u64);
                 m &= m - 1;
@@ -1186,11 +1296,11 @@ impl Mirror {
     /// written-bit map's (its buffer and binds), taken for a bind done elsewhere (the executor's
     /// submission thread, `exec::Submitter`); None when none.
     pub fn take_binds(&mut self) -> Option<SparseBinds> {
-        let marks = self.marks.as_mut().filter(|m| !m.pending.is_empty()).map(|m| (m.buffer, std::mem::take(&mut m.pending)));
+        let marks = self.marks.as_mut().filter(|m| !m.pending.is_empty()).map(|m| (m.buffer, merge_binds(std::mem::take(&mut m.pending))));
         if self.pending.is_empty() && marks.is_none() {
             None
         } else {
-            Some(SparseBinds { buffer: self.buffer, binds: std::mem::take(&mut self.pending), marks, ..Default::default() })
+            Some(SparseBinds { buffer: self.buffer, binds: merge_binds(std::mem::take(&mut self.pending)), marks, ..Default::default() })
         }
     }
 
@@ -3420,7 +3530,7 @@ impl Gpu {
         SPARSE_SYS[0].store(sys_type.unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
         let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         let pages = size.div_ceil(req.alignment);
-        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, sys_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), pages: 0, slot: std::collections::HashMap::new(), live: Vec::new(), free_by: Vec::new(), fill: None, block_bufs: Vec::new(), marks: None, zero: Vec::new() })
+        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, sys_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), pages: 0, slot: std::collections::HashMap::new(), live: Vec::new(), free_by: Vec::new(), fill: None, block_bufs: Vec::new(), marks: None, zero: Vec::new(), limbo: Default::default(), limbo_bits: Vec::new() })
     }
 
     /// The written-bit map of `size` bytes made sparse (`MarksMap`), its bytes from `dense_from`
@@ -4093,6 +4203,17 @@ mod decl_tests {
         assert_eq!(has(&both, 17, &[4466]), 1);
         assert_eq!(has(&both, 16, &[]), has(&m, 16, &[]) + 2);
         assert!(super::declare_nan_rules(&m, 5).is_none());
+    }
+
+    #[test]
+    fn neighbouring_binds_are_made_one() {
+        use ash::vk::{self, Handle};
+        let (a, b, null) = (vk::DeviceMemory::from_raw(1), vk::DeviceMemory::from_raw(2), vk::DeviceMemory::null());
+        let bind = |p: u64, memory, off: u64| vk::SparseMemoryBind { resource_offset: p << 16, size: 1 << 16, memory, memory_offset: off << 16, flags: vk::SparseMemoryBindFlags::empty() };
+        // (Unbinds in a row whatever their order; binds only where their memory is in a row too.)
+        let v = super::merge_binds(vec![bind(7, null, 0), bind(5, null, 0), bind(6, null, 0), bind(9, null, 0), bind(10, a, 3), bind(11, a, 4), bind(12, a, 6), bind(13, b, 7)]);
+        let got: Vec<(u64, u64, vk::DeviceMemory, u64)> = v.iter().map(|x| (x.resource_offset >> 16, x.size >> 16, x.memory, x.memory_offset >> 16)).collect();
+        assert_eq!(got, vec![(5, 3, null, 0), (9, 1, null, 0), (10, 2, a, 3), (12, 1, a, 6), (13, 1, b, 7)]);
     }
 
     #[test]

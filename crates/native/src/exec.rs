@@ -132,6 +132,14 @@ pub fn trim_after_work() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_TRIM_AFTER_WORK").ok().as_deref() != Some("0"))
 }
 
+/// The mirror's pages given back through its limbo (`Exec::mirror_release`);
+/// `DS_NATIVE_MIRROR_LIMBO=0`: unbound at once by a bind that waits for all the work before it, as
+/// before 2026-12-16.
+fn mirror_limbo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_MIRROR_LIMBO").ok().as_deref() != Some("0"))
+}
+
 /// Exact write-backs: a marked module (`Spec::write_marks`) of more blocks than this is made
 /// unmarked instead, the runtime writing its stores back by range. (The NVIDIA driver took over
 /// 90 s on every marked form of a 299-instruction program, 16,000-37,000 blocks, against 1.8 s
@@ -2549,7 +2557,16 @@ impl Exec {
     /// unordered against the work submitted before it, and work recorded before the give-back
     /// went out in one submission with the work after it, so behind the bind: a page given back
     /// was unbound under work that could still read it, NATIVE-FINDINGS.md 2026-12-12.)
+    /// (With one lane, `mirror_limbo`: kept bound until the GPU has passed the work recorded so
+    /// far, then unbound a few at a time, `mirror_drain`, no bind waiting for anything. Waited
+    /// for, a give-back drained the GPU every 30 flips, then unbound its hundreds of pages one by
+    /// one: 0.07-2.6 s a round on players' PCs, 60-80% of their hitches, NATIVE-FINDINGS.md
+    /// 2026-12-16.)
     pub fn mirror_release(&mut self, pages: &[u64]) -> Result<u64, String> {
+        if mirror_limbo() && self.lane_other.is_none() && self.l1_value == 0 {
+            self.mirror.retire(pages, self.value + 1);
+            return Ok(0);
+        }
         let (base, page) = (self.mirror.base, self.mirror.page);
         let after = trim_after_work() && submit_thread_on() && pages.iter().any(|&p| self.mirror.is_bound(base + p * page));
         if after {
@@ -2561,6 +2578,28 @@ impl Exec {
         if after && self.mirror.pages < before {
             self.bind_after_work = true;
         }
+        Ok(before - self.mirror.pages)
+    }
+
+    /// The pages given back whose last work the GPU has passed (`Mirror::due`), unbound with the
+    /// next submission's binds: at most `runs` runs of neighbours of at most 16 pages. The pages
+    /// unbound.
+    pub fn mirror_drain(&mut self, runs: usize) -> Result<u64, String> {
+        if self.mirror.limbo_len() == 0 {
+            return Ok(0);
+        }
+        let done = vkr(unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }, "timeline value")?;
+        // (A lost device reads as every value passed.)
+        if done == u64::MAX {
+            return Ok(0);
+        }
+        let pages = self.mirror.due(done, runs, 16);
+        if pages.is_empty() {
+            return Ok(0);
+        }
+        let before = self.mirror.pages;
+        let freed = self.mirror.unclaim(&pages);
+        self.retire_mem_pending.extend(freed);
         Ok(before - self.mirror.pages)
     }
 

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.3
+
+- A stutter that came back about every second is fixed. It came on PCs with less than about 4 GB
+  of memory free, even with 32 GB installed, and on 8 GB cards. In several logs from players it
+  was most of the stutter, and it held the frame rate down too.
+- Random crashes during play are fixed. When the graphics driver took over some of the game's
+  memory, a few bytes the game had just written could be lost.
+- The distance or the whole screen turning black, white, green or blue (the fog fault) is fixed at
+  its cause. The game and the graphics work could wait for each other while the game started.
+- On AMD RX 5000 and 6000 cards the crash or white screen at the start is fixed. It was tested
+  with AMD's own driver, but not on a real card yet (issue #53).
+- On AMD and Intel cards many shaders ran in a way they were not made for. This likely caused the
+  black parts in the sky and the very low frame rates some saw (issues #65 and #68). Not yet
+  tested on a real card. The shader preparation runs once more there after this update.
+- Choosing an option in Graphics & Display no longer changes a controller button (issue #71).
+- Up to 9 percent more frames in the busiest places.
+- The performance overlay shows the right 1% and 0.1% lows with DLSS Frame Generation on RTX 50
+  cards. Before, it showed about half.
+
 ## 0.2.2
 
 - On AMD RX 6000 cards the game no longer shows a white screen and closes. AMD's newer drivers

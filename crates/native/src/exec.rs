@@ -786,12 +786,6 @@ pub(crate) fn state_sig(s: &gfx::DynState) -> u64 {
     h.finish()
 }
 
-/// `DS_NATIVE_RING_VRAM=1`: the records' ring in mapped video memory (`Gpu::buffer_vram_mapped`).
-fn ring_vram_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_RING_VRAM").ok().as_deref() == Some("1"))
-}
-
 /// The executor's queue operations, its submissions and the mirror's sparse binds, done in order on
 /// a thread of their own (`Submitter`; on, `DS_NATIVE_SUBMIT_THREAD=0` off): a submission cost the
 /// executor's thread ~70 us, ~2.7 ms of a walking flip's ~38 (NATIVE-FINDINGS.md 2026-12-02), and
@@ -1785,8 +1779,9 @@ struct WbCensus {
 /// buffer copies what was written since the one before, and the shaders read them at video memory's
 /// speed (the ring in mapped video memory measured the GPU 38.7 -> 33.7 ms a flip, the executor
 /// 2-3.5 ms heavier for its writes across the bus; this form measured in Doran's walk at +4% to
-/// +15% a boot, its GPU 1.7-4.6 ms a flip lighter, NATIVE-FINDINGS.md 2026-12-02). In place of
-/// `DS_NATIVE_RING_VRAM`.
+/// +15% a boot, its GPU 1.7-4.6 ms a flip lighter, NATIVE-FINDINGS.md 2026-12-02). Replaces the
+/// ring in mapped video memory chosen by `DS_NATIVE_RING_VRAM`, which is gone: `REC_INPLACE` writes
+/// into video memory by what the device reports (`gpu::rec_place`) and copies where it does not.
 fn ring_copy_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_RING_COPY").ok().as_deref() != Some("0"))
@@ -1820,6 +1815,125 @@ fn wb_vec4_cpu_switch_survives_setup() {
     assert_eq!(wb_vec4_enabled(), !initial);
     set_wb_vec4(initial);
     assert_eq!(wb_vec4_enabled(), initial);
+}
+
+static REC_INPLACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn init_rec_inplace() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        REC_INPLACE.store(std::env::var("DS_NATIVE_REC_INPLACE").as_deref() != Ok("0"), std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// Write the records straight into the ring in video memory where the device offers one
+/// (`Exec::ring_place`), with no copy command buffer in front of the submission. On by default
+/// (`DS_NATIVE_REC_INPLACE=0` off); a lane takes a change only at its next submission's
+/// boundary (`Exec::take_ring_copy`).
+pub fn set_rec_inplace(on: bool) {
+    init_rec_inplace();
+    REC_INPLACE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn rec_inplace_enabled() -> bool {
+    init_rec_inplace();
+    REC_INPLACE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A lane's records' ring copy at a submission's boundary, as a pure function. `in_place`: the
+/// lane's records so far were written straight into the video memory ring; `want`: the switch
+/// (`rec_inplace_enabled`) and the device now ask for that; `copied`, `head`, `base`: the lane's
+/// copy mark, head and region start (`Exec::ring_copied`, `ring_head`, `ring_base`); `pending`:
+/// regions left from a lap's end made in copy mode. Returns the regions to copy (system ring to
+/// video memory ring), the lane's mode for the records written next and its new copy mark.
+/// In copy mode (and `want` off) it is the copy as before: `pending`, then `copied..head`.
+/// Copy to in place: that copy still goes first, the records after it are written in place.
+/// In place to copy: nothing is owed (every record is already there), the mark is the head.
+fn ring_copy_step(in_place: bool, want: bool, copied: u64, head: u64, base: u64, mut pending: Vec<vk::BufferCopy>) -> (Vec<vk::BufferCopy>, bool, u64) {
+    if !in_place && copied < head {
+        let at = base + copied;
+        pending.push(vk::BufferCopy { src_offset: at, dst_offset: at, size: head - copied });
+    }
+    (pending, want, head)
+}
+
+#[cfg(test)]
+mod rec_inplace_tests {
+    use super::{ring_copy_step, vk};
+
+    fn r(src: u64, size: u64) -> vk::BufferCopy {
+        vk::BufferCopy { src_offset: src, dst_offset: src, size }
+    }
+
+    /// A region list as numbers (the copy's source, target, size): `BufferCopy` has no `PartialEq`.
+    fn t(v: &[vk::BufferCopy]) -> Vec<(u64, u64, u64)> {
+        v.iter().map(|c| (c.src_offset, c.dst_offset, c.size)).collect()
+    }
+
+    fn today(copied: u64, head: u64, base: u64, mut pending: Vec<vk::BufferCopy>) -> (Vec<vk::BufferCopy>, u64) {
+        // the copy as `take_ring_copy` made it before the in-place path
+        if copied < head {
+            pending.push(r(base + copied, head - copied));
+        }
+        (pending, head)
+    }
+
+    /// The nochange case: in copy mode with the switch off, the regions and the mark are exactly
+    /// the copy's before.
+    #[test]
+    fn copy_mode_with_the_switch_off_is_the_copy_as_before() {
+        for (copied, head, base, pend) in [(0, 0, 0, vec![]), (0, 4096, 0, vec![]), (512, 4096, 1 << 20, vec![]), (4096, 4096, 1 << 20, vec![r(8, 16)]), (0, 256, 64, vec![r(0, 32), r(64, 8)])] {
+            let (reg, copied2) = today(copied, head, base, pend.clone());
+            let (got, mode, mark) = ring_copy_step(false, false, copied, head, base, pend);
+            assert_eq!(t(&got), t(&reg));
+            assert_eq!(mark, copied2);
+            assert!(!mode);
+        }
+    }
+
+    #[test]
+    fn copy_to_in_place_still_copies_what_was_written_in_copy_mode() {
+        let (got, mode, mark) = ring_copy_step(false, true, 256, 1024, 1 << 20, vec![r(0, 64)]);
+        assert_eq!(t(&got), t(&[r(0, 64), r((1 << 20) + 256, 768)]));
+        assert!(mode);
+        assert_eq!(mark, 1024);
+        // nothing owed once in place
+        let (got, mode, mark) = ring_copy_step(true, true, mark, 4096, 1 << 20, Vec::new());
+        assert!(got.is_empty());
+        assert!(mode);
+        assert_eq!(mark, 4096);
+    }
+
+    #[test]
+    fn in_place_to_copy_owes_nothing_and_marks_the_head() {
+        // the records so far were written in place: the mark was behind (it is not moved while in place)
+        let (got, mode, mark) = ring_copy_step(true, false, 0, 8192, 0, Vec::new());
+        assert!(got.is_empty());
+        assert!(!mode);
+        assert_eq!(mark, 8192);
+        // the records written next, in copy mode, are copied from there
+        let (got, mode, mark) = ring_copy_step(false, false, mark, 8192 + 512, 0, Vec::new());
+        assert_eq!(t(&got), t(&[r(8192, 512)]));
+        assert!(!mode);
+        assert_eq!(mark, 8704);
+    }
+
+    #[test]
+    fn a_lap_restart_in_copy_mode_is_copied_after_the_switch_to_in_place() {
+        // the lap ended in copy mode: its tail was queued as pending, the head is back at 0
+        let (got, mode, mark) = ring_copy_step(false, true, 0, 0, 0, vec![r(4096, 1024)]);
+        assert_eq!(t(&got), t(&[r(4096, 1024)]));
+        assert!(mode);
+        assert_eq!(mark, 0);
+    }
+
+    #[test]
+    fn a_second_lane_region_keeps_its_base() {
+        let base = 64 << 20;
+        let (got, _, mark) = ring_copy_step(false, false, 0, 2048, base, Vec::new());
+        assert_eq!(t(&got), t(&[r(base, 2048)]));
+        assert_eq!(mark, 2048);
+    }
 }
 
 static RECCOPY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2107,8 +2221,9 @@ struct LaneParts {
     pool: vk::CommandPool,
     free: Vec<vk::CommandBuffer>,
     ring: (u64, u64, u64, RingMarks),
-    /// Its region's copy to video memory (`Exec::ring_copied`, `ring_pending`).
-    ring_copy: (u64, Vec<vk::BufferCopy>),
+    /// Its region's copy to video memory (`Exec::ring_copied`, `ring_pending`) and whether its
+    /// records are written in place (`Exec::rec_in`).
+    ring_copy: (u64, Vec<vk::BufferCopy>, bool),
     st: (u64, u64, u64, RingMarks),
     /// Its written-bit map and gather (`make_lane_marks`; none without exact write-backs).
     wmarks: Option<Buffer>,
@@ -3455,8 +3570,13 @@ pub struct Exec {
     marked_since: [bool; 2],
     /// The last draw's dynamic state's signature (`mdi_census`).
     mdi_last_sig: u64,
-    /// The records' ring in mapped video memory, or why not (`ring_vram_on`).
-    ring_vram: Result<(), String>,
+    /// Where the records' ring is on this device (`gpu::rec_place`): in place in mapped video
+    /// memory, or the copy and why, for the log (`ring_place`).
+    rec_why: String,
+    /// Whether the current lane's records are written straight into `ring_dev`'s mapping
+    /// (`rec_ptr`), latched at the lane's submission boundary (`take_ring_copy`); the other
+    /// lane's is in `LaneParts::ring_copy`.
+    rec_in: bool,
     /// The records' ring's copy in video memory that the shaders read and the records' slots'
     /// copies write (`ring_copy_on`); how far the current lane's region is copied (its head at
     /// the last submission, `flush_lane`); regions left for the next submission's copy (a lap's
@@ -3508,12 +3628,26 @@ impl Exec {
 
     /// Where the records' ring is, for the log.
     pub fn ring_place(&self) -> String {
-        if self.ring_dev.is_some() {
-            return "system memory, copied to video memory by the GPU at each submission".to_string();
+        if self.ring_dev.is_none() {
+            return "system memory (the copy to video memory is off)".to_string();
         }
-        match &self.ring_vram {
-            Ok(()) => "mapped video memory".to_string(),
-            Err(e) => format!("system memory ({e})"),
+        let now = if self.rec_in { "in place" } else { "copied" };
+        if self.ring_dev.as_ref().is_some_and(|b| !b.ptr.is_null()) {
+            format!("video memory the CPU writes in place ({}), now {now}; the system memory ring and a copy by the GPU at each submission where the switch is off", self.rec_why)
+        } else {
+            format!("system memory, copied to video memory by the GPU at each submission ({})", self.rec_why)
+        }
+    }
+
+    /// Where the CPU writes the current lane's records: the video memory ring's mapping when the
+    /// lane writes in place (`rec_in`), else the system memory ring (`ring_dev` is copied from
+    /// it at the lane's next submission). GPU addresses, bindings and descriptors always name
+    /// `ring_gpu`'s ring, so they do not change with the mode. The CPU only writes through it.
+    #[inline]
+    pub(crate) fn rec_ptr(&self) -> *mut u8 {
+        match &self.ring_dev {
+            Some(b) if self.rec_in && !b.ptr.is_null() => b.ptr,
+            _ => self.ring.ptr,
         }
     }
 
@@ -3530,18 +3664,27 @@ impl Exec {
         hazard::init();
         precise::init();
         let mirror = gpu.mirror(base, size)?;
-        // (`DS_NATIVE_RING_VRAM=1`: the records' ring in video memory the CPU maps. Every command's
-        // shader reads its record from it, in system memory across the bus. The CPU only writes it.)
-        let (ring, ring_vram) = if ring_vram_on() && !ring_copy_on() {
-            match gpu.buffer_vram_mapped(ring_bytes()) {
-                Ok(b) => (b, Ok(())),
-                Err(e) => (gpu.buffer(ring_bytes(), true)?, Err(e)),
+        // (The records' ring in system memory, as before: the copy's source, the staging of the
+        // GPU-written slots' neighbours, and the ring where the device offers no place in video
+        // memory. With the copy on, the GPU's ring is one the device reports a device-local,
+        // host-visible, coherent type with room for (`gpu::rec_place`; every command's shader
+        // reads its record from it, the CPU only writes it) or a device-local buffer the copy
+        // fills.)
+        let ring = gpu.buffer(ring_bytes(), true)?;
+        init_reccopy();
+        init_rec_inplace();
+        let (ring_dev, rec_why) = if ring_copy_on() {
+            match gpu.rec_ring_place(ring_bytes()) {
+                crate::gpu::RecPlace::InPlace(t) => match gpu.buffer_rec(ring_bytes(), t) {
+                    Ok(b) => (Some(b), format!("memory type {t}")),
+                    Err(e) => (Some(gpu.buffer(ring_bytes(), false)?), format!("copied: {e}")),
+                },
+                crate::gpu::RecPlace::Copy(why) => (Some(gpu.buffer(ring_bytes(), false)?), format!("copied: {why}")),
             }
         } else {
-            (gpu.buffer(ring_bytes(), true)?, Err("off".to_string()))
+            (None, "off".to_string())
         };
-        init_reccopy();
-        let ring_dev = if ring_copy_on() { Some(gpu.buffer(ring_bytes(), false)?) } else { None };
+        let rec_in = rec_inplace_enabled() && ring_dev.as_ref().is_some_and(|b| !b.ptr.is_null());
         let staging = gpu.buffer(staging_bytes(), true)?;
         // (In video memory: the LOD statistics' atomics past it. Zeroed, and the statistics started,
         // by the first command buffer, `cb_in`.)
@@ -3609,7 +3752,7 @@ impl Exec {
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
         let mut images = ImageArena::default();
         images.maintenance8 = gpu.maintenance8;
-        Ok(Exec { frozen: Default::default(), snapshots: Default::default(), gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, hazards: Default::default(), precise: Default::default(), dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retirement: MirrorRetirement::default(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), scatter: None, free: Vec::new(), stats: Stats::default(), images, img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_progs: [0; 10], sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, compute_sets: Default::default(), crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], bind_win: BindWindow::default(), early_blocks: Vec::new(), early_value: 0, rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
+        Ok(Exec { frozen: Default::default(), snapshots: Default::default(), gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, hazards: Default::default(), precise: Default::default(), dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retirement: MirrorRetirement::default(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), scatter: None, free: Vec::new(), stats: Stats::default(), images, img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_progs: [0; 10], sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, compute_sets: Default::default(), crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, rec_why, rec_in, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], bind_win: BindWindow::default(), early_blocks: Vec::new(), early_value: 0, rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -4036,7 +4179,7 @@ impl Exec {
                 (None, None)
             };
             let guard = self.guard_split()?;
-            self.lane_other = Some(LaneParts { pool, free: Vec::new(), ring: (rh, rh, 0, RingMarks::default()), ring_copy: (0, Vec::new()), st: (sh, sh, 0, RingMarks::default()), wmarks, wbg, open: LaneOpen::default(), guard });
+            self.lane_other = Some(LaneParts { pool, free: Vec::new(), ring: (rh, rh, 0, RingMarks::default()), ring_copy: (0, Vec::new(), self.rec_in), st: (sh, sh, 0, RingMarks::default()), wmarks, wbg, open: LaneOpen::default(), guard });
         }
         // (The serial form, a diagnosis: each change submits the old lane's work and the new
         // lane's next submission waits for it.)
@@ -4143,8 +4286,8 @@ impl Exec {
         let free = std::mem::replace(&mut self.free, o.free);
         let (rb, rs, rhd, rm) = o.ring;
         let ring = (std::mem::replace(&mut self.ring_base, rb), std::mem::replace(&mut self.ring_size, rs), std::mem::replace(&mut self.ring_head, rhd), std::mem::replace(&mut self.ring_marks, rm));
-        let (rcp, rpd) = o.ring_copy;
-        let ring_copy = (std::mem::replace(&mut self.ring_copied, rcp), std::mem::replace(&mut self.ring_pending, rpd));
+        let (rcp, rpd, rin) = o.ring_copy;
+        let ring_copy = (std::mem::replace(&mut self.ring_copied, rcp), std::mem::replace(&mut self.ring_pending, rpd), std::mem::replace(&mut self.rec_in, rin));
         let (sb, ss, shd, sm) = o.st;
         let st = (std::mem::replace(&mut self.st_base, sb), std::mem::replace(&mut self.st_size, ss), std::mem::replace(&mut self.st_head, shd), std::mem::replace(&mut self.st_marks, sm));
         let wmarks = std::mem::replace(&mut self.wmarks, o.wmarks);
@@ -4720,14 +4863,29 @@ impl Exec {
     }
 
     /// The records' ring's regions written since the last submission (`ring_dev`), for its copy.
+    ///
+    /// The lane's mode for the records written next is latched here (`rec_in`, from
+    /// `REC_INPLACE` and the device's place, `ring_copy_step`): written in place, a record is
+    /// already in `ring_dev` and no copy is owed, so there is no copy command buffer and no
+    /// transfer barrier; the submission's own full barrier (`cb_in`) orders it after the
+    /// earlier ones on the queue.
     fn take_ring_copy(&mut self) -> Option<RingCopy> {
         let dst = self.ring_dev.as_ref()?.buffer;
-        let mut regions = std::mem::take(&mut self.ring_pending);
-        if self.ring_copied < self.ring_head {
-            let at = self.ring_base + self.ring_copied;
-            regions.push(vk::BufferCopy { src_offset: at, dst_offset: at, size: self.ring_head - self.ring_copied });
-            self.ring_copied = self.ring_head;
+        let mapped = self.ring_dev.as_ref().is_some_and(|b| !b.ptr.is_null());
+        let want = mapped && rec_inplace_enabled();
+        if self.rec_in {
+            // (Write-combined stores are visible to the GPU once the queue submission runs, which
+            // may be another thread's: drain this core's write-combining buffers first.)
+            #[cfg(target_arch = "x86_64")]
+            #[allow(unused_unsafe)]
+            unsafe {
+                std::arch::x86_64::_mm_sfence()
+            }
         }
+        let pending = std::mem::take(&mut self.ring_pending);
+        let (regions, rec_in, copied) = ring_copy_step(self.rec_in, want, self.ring_copied, self.ring_head, self.ring_base, pending);
+        self.rec_in = rec_in;
+        self.ring_copied = copied;
         (!regions.is_empty()).then(|| RingCopy::new(self.ring.buffer, dst, regions))
     }
 
@@ -5276,7 +5434,7 @@ impl Exec {
         }
         // (The ring and the guard's scratch first: either may record the open stretch and wait.)
         let at = self.ring_alloc(4 * rec.len() as u64)?;
-        unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.ring.ptr.add(at as usize), 4 * rec.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.rec_ptr().add(at as usize), 4 * rec.len()) };
         self.mirror.claim(&self.gpu, a, 12)?;
         self.bind_ahead()?;
         let (buf, off, job) = self.guard_alloc(a, 1, 12, 3, 1 << 24, guard::GUARD_DISPATCH, false)?;
@@ -5354,7 +5512,7 @@ impl Exec {
     /// or a new run begun: its record into the ring, its table entries, its records' copies.
     fn dispatch_run(&mut self, pipe: &Pipe, rec: &[u32], gx: u32, label: Option<u64>) -> Result<(), String> {
         let at = self.ring_alloc(4 * rec.len() as u64)?;
-        unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.ring.ptr.add(at as usize), 4 * rec.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.rec_ptr().add(at as usize), 4 * rec.len()) };
         let mut copies: Vec<vk::BufferCopy> = Vec::new();
         let mut sources: Vec<(u64, u64)> = Vec::new();
         for &(d, a, n) in &self.rec_loads[0] {
@@ -5382,7 +5540,7 @@ impl Exec {
         let item = (at / 4) as u32;
         let r = self.crun.as_mut().unwrap();
         unsafe {
-            let t = self.ring.ptr.add(r.table as usize) as *mut u32;
+            let t = self.rec_ptr().add(r.table as usize) as *mut u32;
             for k in 0..gx {
                 let e = t.add((rdna::translate::BATCH_ENTRY_DWORDS * (r.groups + k)) as usize);
                 e.write(item);
@@ -6104,7 +6262,8 @@ impl Exec {
     /// the lap is not copied to video memory yet (`ring_dev`: nothing was submitted since) goes
     /// with the next submission's copy.
     fn ring_restart(&mut self) {
-        if self.ring_dev.is_some() && self.ring_copied < self.ring_head {
+        // (Written in place, the lap is in `ring_dev` already: nothing is left to copy.)
+        if self.ring_dev.is_some() && !self.rec_in && self.ring_copied < self.ring_head {
             let at = self.ring_base + self.ring_copied;
             self.ring_pending.push(vk::BufferCopy { src_offset: at, dst_offset: at, size: self.ring_head - self.ring_copied });
         }
@@ -6533,7 +6692,7 @@ impl Exec {
             }
         }
         let at = self.ring_alloc(4 * rec.len() as u64)?;
-        unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.ring.ptr.add(at as usize), 4 * rec.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.rec_ptr().add(at as usize), 4 * rec.len()) };
         if let Groups::Indirect(a) = groups {
             if !self.mirror.contains(a, 12) {
                 return Err(format!("indirect arguments at {a:#x} outside the mirror"));

@@ -233,6 +233,19 @@ impl Budget {
         Some((budget.heap_usage[i], props.memory_heaps[i].size))
     }
 
+    /// This process's usage and budget of every heap, bytes, by heap index (None without
+    /// VK_EXT_memory_budget): the form `rec_place` takes.
+    pub fn heaps(&self) -> Option<Vec<(u64, u64)>> {
+        if !self.on {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut p2) };
+        let n = p2.memory_properties.memory_heap_count as usize;
+        Some((0..n).map(|i| (budget.heap_usage[i], budget.heap_budget[i])).collect())
+    }
+
     fn heap(&self, local: bool) -> Option<(u64, u64)> {
         if !self.on {
             return None;
@@ -436,6 +449,71 @@ fn system_type_in(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32) -> Option
     let bad = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::LAZILY_ALLOCATED | vk::MemoryPropertyFlags::PROTECTED;
     let ok = |i: &u32| bits & (1 << i) != 0 && !mem.memory_types[*i as usize].property_flags.intersects(bad);
     (0..mem.memory_type_count).filter(ok).find(|&i| !mem.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)).or_else(|| (0..mem.memory_type_count).find(ok))
+}
+
+/// Where the executor's record ring lives (`rec_place`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecPlace {
+    /// The records written straight into memory type `.0`: device-local, host-visible and
+    /// coherent, so the shaders read them at video memory's speed with no copy.
+    InPlace(u32),
+    /// The records written in system memory and copied to video memory by the GPU (the form
+    /// before), and why not in place.
+    Copy(&'static str),
+}
+
+/// How many rings the CPU-visible video memory heap must hold to be taken for the records: the
+/// 256 MiB window of a card without a resizable BAR is not (the ring is 128 MiB).
+pub const REC_HEAP_RINGS: u64 = 16;
+/// How many rings of the heap's budget must be free (`VK_EXT_memory_budget`).
+pub const REC_BUDGET_RINGS: u64 = 2;
+
+/// The place for a record ring of `ring` bytes by what the device reports: `mem` its memory
+/// types and heaps, `budget` each heap's (usage, budget) where VK_EXT_memory_budget is on,
+/// `type_bits` the memory types a buffer with the ring's usage can take. In place only in a
+/// device-local, host-visible, coherent type of such a type whose heap holds at least
+/// `REC_HEAP_RINGS` rings and, with the budget known, has `REC_BUDGET_RINGS` rings of it free. A
+/// card is never named: a resizable BAR, a unified memory device and a card with only the small
+/// window report themselves through these.
+pub fn rec_place(mem: &vk::PhysicalDeviceMemoryProperties, budget: Option<&[(u64, u64)]>, type_bits: u32, ring: u64) -> RecPlace {
+    use vk::MemoryPropertyFlags as F;
+    let (mut seen, mut coherent, mut big) = (false, false, false);
+    for i in 0..mem.memory_type_count.min(32) {
+        if type_bits & (1 << i) == 0 {
+            continue;
+        }
+        let t = mem.memory_types[i as usize];
+        if !t.property_flags.contains(F::DEVICE_LOCAL | F::HOST_VISIBLE) || t.property_flags.intersects(F::LAZILY_ALLOCATED | F::PROTECTED) {
+            continue;
+        }
+        seen = true;
+        if !t.property_flags.contains(F::HOST_COHERENT) {
+            continue;
+        }
+        coherent = true;
+        let h = t.heap_index as usize;
+        if h >= mem.memory_heap_count as usize || mem.memory_heaps[h].size < ring.saturating_mul(REC_HEAP_RINGS) {
+            continue;
+        }
+        big = true;
+        if let Some(b) = budget {
+            // (A heap the report leaves out is a budget unknown: taken as short.)
+            match b.get(h) {
+                Some(&(usage, limit)) if limit.saturating_sub(usage) >= ring.saturating_mul(REC_BUDGET_RINGS) => {}
+                _ => continue,
+            }
+        }
+        return RecPlace::InPlace(i);
+    }
+    RecPlace::Copy(if !seen {
+        "no device-local host-visible memory type"
+    } else if !coherent {
+        "not coherent"
+    } else if !big {
+        "the CPU-visible video memory is the small window"
+    } else {
+        "the video memory budget is short"
+    })
 }
 
 fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
@@ -3746,6 +3824,52 @@ impl Gpu {
         })
     }
 
+    /// Where the record ring of `ring` bytes goes on this device (`rec_place`), by the memory
+    /// types a buffer with `buffer`'s usage can take (a probe buffer, as `system_copy_type`).
+    pub fn rec_ring_place(&self, ring: u64) -> RecPlace {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::UNIFORM_BUFFER;
+        let ci = vk::BufferCreateInfo::default().size(1 << 16).usage(usage);
+        let ci = if self.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.share_families) } else { ci };
+        let Ok(b) = (unsafe { self.device.create_buffer(&ci, None) }) else { return RecPlace::Copy("the probe buffer was refused") };
+        let req = unsafe { self.device.get_buffer_memory_requirements(b) };
+        unsafe { self.device.destroy_buffer(b, None) };
+        let heaps = self.budget().heaps();
+        rec_place(&self.mem, heaps.as_deref(), req.memory_type_bits, ring)
+    }
+
+    /// A mapped buffer of `size` bytes in memory type `mt` (`rec_ring_place`'s: device-local,
+    /// host-visible, coherent), as `buffer` makes one, never taken in system memory in its place:
+    /// the record ring the CPU writes in place. The CPU only writes it (write-combined).
+    #[track_caller]
+    pub fn buffer_rec(&self, size: u64, mt: u32) -> Result<Buffer, String> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::UNIFORM_BUFFER;
+        let ci = vk::BufferCreateInfo::default().size(size.max(4)).usage(usage);
+        let ci = if self.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.share_families) } else { ci };
+        let buffer = vkr(unsafe { self.device.create_buffer(&ci, None) }, "buffer")?;
+        let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+        let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        if mt >= self.mem.memory_type_count || req.memory_type_bits & (1 << mt) == 0 || !self.mem.memory_types[mt as usize].property_flags.contains(want) {
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            return Err("the record ring's memory type does not take the buffer".into());
+        }
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let memory = match vkr(alloc(&self.device, &vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt).push_next(&mut flags)), "memory") {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(e);
+            }
+        };
+        vkr(unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }, "bind")?;
+        let at = std::panic::Location::caller();
+        buf_note(memory, true, req.size, true, Some(at));
+        crate::addrbook::name_of(buffer, || crate::addrbook::Name::Buffer { bytes: req.size, at });
+        crate::addrbook::name_of(memory, || crate::addrbook::Name::Buffer { bytes: req.size, at });
+        let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
+        let ptr = vkr(unsafe { self.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }, "map")? as *mut u8;
+        Ok(Buffer { buffer, memory, address, size, ptr })
+    }
+
     #[track_caller]
     fn buffer_in(&self, size: u64, want: vk::MemoryPropertyFlags, map: bool, extra: vk::BufferUsageFlags) -> Result<Buffer, String> {
         self.buffer_avoiding(size, want, vk::MemoryPropertyFlags::empty(), map, extra)
@@ -4906,5 +5030,108 @@ mod bind_queue_tests {
         let f = [fam(g, 4), fam(C(), 2)];
         let mut counts = vec![(0, 1)];
         assert_eq!(bind_queue_from(&f, &mut counts, 0), Some((1, 0)));
+    }
+}
+
+#[cfg(test)]
+mod rec_place_tests {
+    use super::{RecPlace, rec_place};
+    use ash::vk;
+    use vk::MemoryPropertyFlags as F;
+
+    const RING: u64 = 128 << 20;
+
+    /// A made-up device report: the types as (flags, heap), the heaps' sizes.
+    fn report(types: &[(F, u32)], heaps: &[u64]) -> vk::PhysicalDeviceMemoryProperties {
+        let mut m = vk::PhysicalDeviceMemoryProperties::default();
+        m.memory_type_count = types.len() as u32;
+        for (i, &(f, h)) in types.iter().enumerate() {
+            m.memory_types[i] = vk::MemoryType { property_flags: f, heap_index: h };
+        }
+        m.memory_heap_count = heaps.len() as u32;
+        for (i, &s) in heaps.iter().enumerate() {
+            m.memory_heaps[i] = vk::MemoryHeap { size: s, flags: vk::MemoryHeapFlags::empty() };
+        }
+        m
+    }
+
+    fn dl() -> F {
+        F::DEVICE_LOCAL
+    }
+    fn dlhv() -> F {
+        F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT
+    }
+    fn hv() -> F {
+        F::HOST_VISIBLE | F::HOST_COHERENT
+    }
+
+    #[test]
+    fn a_resizable_bar_card_is_in_place() {
+        // video memory, system memory, and the CPU-visible video memory the size of the card
+        let m = report(&[(dl(), 0), (hv(), 1), (dlhv(), 2)], &[16 << 30, 32 << 30, 16 << 30]);
+        let b = [(1 << 30, 15 << 30), (0, 30 << 30), (1 << 30, 15 << 30)];
+        assert_eq!(rec_place(&m, Some(&b), 0b111, RING), RecPlace::InPlace(2));
+        assert_eq!(rec_place(&m, None, 0b111, RING), RecPlace::InPlace(2));
+    }
+
+    #[test]
+    fn the_small_window_is_a_copy() {
+        let m = report(&[(dl(), 0), (hv(), 1), (dlhv(), 2)], &[16 << 30, 32 << 30, 256 << 20]);
+        assert_eq!(rec_place(&m, None, 0b111, RING), RecPlace::Copy("the CPU-visible video memory is the small window"));
+        // exactly 16 rings is enough, one byte less is not
+        let m = report(&[(dlhv(), 0)], &[16 * RING]);
+        assert_eq!(rec_place(&m, None, 1, RING), RecPlace::InPlace(0));
+        let m = report(&[(dlhv(), 0)], &[16 * RING - 1]);
+        assert!(matches!(rec_place(&m, None, 1, RING), RecPlace::Copy(_)));
+    }
+
+    #[test]
+    fn a_unified_memory_device_is_in_place() {
+        // one heap, every type device-local and host-visible
+        let m = report(&[(dlhv(), 0), (dlhv() | F::HOST_CACHED, 0)], &[24 << 30]);
+        assert_eq!(rec_place(&m, None, 0b11, RING), RecPlace::InPlace(0));
+        assert_eq!(rec_place(&m, Some(&[(4 << 30, 20 << 30)]), 0b11, RING), RecPlace::InPlace(0));
+    }
+
+    #[test]
+    fn a_type_that_is_not_coherent_is_a_copy() {
+        let m = report(&[(dl(), 0), (F::DEVICE_LOCAL | F::HOST_VISIBLE, 1)], &[16 << 30, 16 << 30]);
+        assert_eq!(rec_place(&m, None, 0b11, RING), RecPlace::Copy("not coherent"));
+    }
+
+    #[test]
+    fn a_short_budget_is_a_copy() {
+        let m = report(&[(dl(), 0), (dlhv(), 1)], &[16 << 30, 16 << 30]);
+        // under two rings free
+        let b = [(0, 16 << 30), (16 << 30, (16 << 30) + 2 * RING - 1)];
+        assert_eq!(rec_place(&m, Some(&b), 0b11, RING), RecPlace::Copy("the video memory budget is short"));
+        let b = [(0, 16 << 30), (16 << 30, (16 << 30) + 2 * RING)];
+        assert_eq!(rec_place(&m, Some(&b), 0b11, RING), RecPlace::InPlace(1));
+        // usage past the budget does not wrap
+        let b = [(0, 16 << 30), (20 << 30, 16 << 30)];
+        assert!(matches!(rec_place(&m, Some(&b), 0b11, RING), RecPlace::Copy(_)));
+        // a heap the report leaves out
+        assert!(matches!(rec_place(&m, Some(&[(0, 16 << 30)]), 0b11, RING), RecPlace::Copy(_)));
+    }
+
+    #[test]
+    fn no_such_type_is_a_copy() {
+        let m = report(&[(dl(), 0), (hv(), 1)], &[16 << 30, 32 << 30]);
+        assert_eq!(rec_place(&m, None, 0b11, RING), RecPlace::Copy("no device-local host-visible memory type"));
+        assert_eq!(rec_place(&report(&[], &[]), None, 0, RING), RecPlace::Copy("no device-local host-visible memory type"));
+    }
+
+    #[test]
+    fn a_type_outside_the_buffers_type_bits_is_a_copy() {
+        let m = report(&[(dl(), 0), (dlhv(), 1)], &[16 << 30, 16 << 30]);
+        assert_eq!(rec_place(&m, None, 0b01, RING), RecPlace::Copy("no device-local host-visible memory type"));
+        assert_eq!(rec_place(&m, None, 0b10, RING), RecPlace::InPlace(1));
+    }
+
+    #[test]
+    fn the_first_type_that_passes_is_taken() {
+        // the first is the small window, the second the whole card's
+        let m = report(&[(dlhv(), 0), (dlhv(), 1)], &[256 << 20, 16 << 30]);
+        assert_eq!(rec_place(&m, None, 0b11, RING), RecPlace::InPlace(1));
     }
 }

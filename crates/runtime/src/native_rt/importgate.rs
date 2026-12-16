@@ -60,7 +60,8 @@ struct Events {
 }
 
 /// The watch's events, its thread begun with them: None where either could not be made (then no
-/// thread is suspended, and an import is made as before).
+/// thread is suspended, and an import is made as before), or the watch did not run within a second:
+/// its start takes Windows' locks, so no thread is suspended before it runs.
 fn events() -> Option<&'static Events> {
     static E: std::sync::OnceLock<Option<Events>> = std::sync::OnceLock::new();
     E.get_or_init(|| {
@@ -71,7 +72,7 @@ fn events() -> Option<&'static Events> {
         }
         let (b, o) = (e.begins, e.over);
         std::thread::Builder::new().name("native-import-watch".into()).spawn(move || watch(b, o)).ok()?;
-        Some(e)
+        (unsafe { WaitForSingleObject(o as HANDLE, 1000) } != WAIT_TIMEOUT).then_some(e)
     })
     .as_ref()
 }
@@ -117,6 +118,8 @@ fn resume_all() {
 /// Ends a pause that lasts too long (`PAUSE_MAX_MS`), again and again until the importer says it is
 /// over: it may have been held up between two suspensions.
 fn watch(begins: isize, over: isize) {
+    // (It runs: `events`.)
+    unsafe { SetEvent(over as HANDLE) };
     loop {
         unsafe { WaitForSingleObject(begins as HANDLE, INFINITE) };
         while ACTIVE.load(Ordering::Acquire) {

@@ -14647,6 +14647,8 @@ struct XStats {
     /// The mirror's pages kept at their release for GPU results guest memory does not hold yet.
     mirror_kept_gpu: u64,
     last_mirror_trim: u64,
+    /// The flip of the last look for a mirror block to empty by moving its pages.
+    last_mirror_compact: u64,
     /// The imports given back unused (`Imports::idle`): the last flip it looked, its rounds.
     last_import_idle: u64,
     import_idle_rounds: u64,
@@ -16742,6 +16744,10 @@ impl Run {
 
     /// Runs a queue's first op, which `passes` let through.
     fn run_front(&mut self, q: u32) {
+        // (`TITLE_HOLDS`: something runs again, by a label the title wrote itself perhaps.)
+        if TITLE_HOLDS.load(Ordering::Relaxed) != 0 {
+            TITLE_HOLDS.store(0, Ordering::Release);
+        }
         let bt = self.blocked.remove(&q);
         FRONT_BLOCKED_US.store(bt.map_or(0, |t| t.elapsed().as_micros() as u64), Ordering::Relaxed);
         if let Some(&Op::Wait { addr, wide, func, reference, mask, walk, epoch, .. }) = self.queues.get(&q).and_then(|v| v.front()) {
@@ -20762,9 +20768,11 @@ impl Run {
                             // (Under video memory's pressure the emptiest block emptied too, its
                             // pages moved on the GPU, `DS_NATIVE_MIRROR_COMPACT=0` not: while more
                             // than two blocks' worth of slots is free. Only one of 64 pages or
-                            // fewer (`Exec::mirror_compact`), each page moved a bind the GPU waits
-                            // for: rounds of ~760 pages until 2026-12-16.)
-                            if mirror_compact_on() && VRAM_PRESSURE.load(Ordering::Relaxed) && !VRAM_COMMIT_ONLY.load(Ordering::Relaxed) && self.k.sync().ex.mirror.holes() >= 2 * ::native::gpu::MIRROR_BLOCK {
+                            // fewer (`Exec::mirror_compact`) and every 120 flips at most, each page
+                            // moved a bind the GPU waits for: rounds of ~760 pages until
+                            // 2026-12-16.)
+                            if mirror_compact_on() && self.flips >= self.stats.last_mirror_compact + 120 && VRAM_PRESSURE.load(Ordering::Relaxed) && !VRAM_COMMIT_ONLY.load(Ordering::Relaxed) && self.k.sync().ex.mirror.holes() >= 2 * ::native::gpu::MIRROR_BLOCK {
+                                self.stats.last_mirror_compact = self.flips;
                                 match self.k.sync().ex.mirror_compact(1) {
                                     Ok((n, _)) if n > 0 => self.stats.mirror_compact_rounds += 1,
                                     Ok(_) => {}

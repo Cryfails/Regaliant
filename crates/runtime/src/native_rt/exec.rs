@@ -1559,6 +1559,210 @@ static ALONE_DONE: parking_lot::Mutex<BTreeMap<u32, u64>> = parking_lot::Mutex::
 /// Alone mode's reads that waited, their time (us) and those that reached the limit.
 static ALONE_READ_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+// SubEnd points held (`END_HOLD`) and their submissions merged (`END_MERGE`): a submission's end
+// that carries nothing the title can see is made at the next point instead of its own (design
+// REC, sync #2 lane B). Both off by default until the A/B boot.
+static END_HOLD: AtomicBool = AtomicBool::new(false);
+static END_MERGE: AtomicBool = AtomicBool::new(false);
+
+fn init_end_switches() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        END_HOLD.store(std::env::var("DS_NATIVE_END_HOLD").as_deref() == Ok("1"), Ordering::Relaxed);
+        END_MERGE.store(std::env::var("DS_NATIVE_END_MERGE").as_deref() == Ok("1"), Ordering::Relaxed);
+    });
+}
+
+/// A submission's end point held to the next point when nothing the title can see is pending
+/// (`end_hold`). Read at each `Op::End`.
+pub fn set_end_hold(on: bool) {
+    init_end_switches();
+    END_HOLD.store(on, Ordering::Relaxed);
+}
+
+pub fn end_hold_enabled() -> bool {
+    init_end_switches();
+    END_HOLD.load(Ordering::Relaxed)
+}
+
+/// With `END_HOLD`: a held end also leaves out the lister's submit, so the submission joins the
+/// next one (one Vulkan submission, one timeline value; the full barrier and the hazards' reset
+/// the boundary gives are kept in it, `Lister::hold_end`). Read at each held end.
+pub fn set_end_merge(on: bool) {
+    init_end_switches();
+    END_MERGE.store(on, Ordering::Relaxed);
+}
+
+pub fn end_merge_enabled() -> bool {
+    init_end_switches();
+    END_MERGE.load(Ordering::Relaxed)
+}
+
+/// Why a submission's end is not held (`end_hold`), counted in `END_KEPT` by number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndKeep {
+    /// Not alone mode or no exact write-backs: the point is the only gather there is.
+    NotExact,
+    /// A label, timestamp, interrupt, copy, LOD or flip effect since the last point.
+    Effect,
+    /// Small ranges dispatches wrote since the last point, for the next write-backs.
+    WriteBacks,
+    /// A read of the title's GPU results is waiting now.
+    ReadsWaiting,
+    /// The submission wrote a block the title's reads have looked at (or the record of it is gone).
+    Watched,
+    /// No later end is queued to make the point.
+    NoNextEnd,
+    /// `END_RUN_MAX` ends held in a row.
+    RunLimit,
+    /// The GPU has nothing earlier to run: waiting would idle it.
+    GpuIdle,
+}
+const END_KEEPS: usize = 8;
+const END_KEEP_NAMES: [&str; END_KEEPS] = ["not exact", "effect", "write-backs", "read waiting", "watched", "no next end", "run limit", "GPU idle"];
+/// Ends held in a row, at most.
+const END_RUN_MAX: u32 = 3;
+
+/// What `end_hold` decides on, all read where the end is run.
+#[derive(Clone, Copy, Debug, Default)]
+struct EndFacts {
+    /// Alone mode, and exact write-backs.
+    alone: bool,
+    exact: bool,
+    /// An effect the title can see (`guest_visible`) came since the last point.
+    effect_since_point: bool,
+    /// Work with ranges written back came since the last point (`Run::wb_maybe`).
+    wb_maybe: bool,
+    /// The title's reads of GPU results waiting now (`READS_WAITING`).
+    reads_waiting: u64,
+    /// The submission wrote a watched block, or that is not known (`watched_in_sub`).
+    watched: bool,
+    /// The ends queued behind this one.
+    later_ends: u32,
+    /// The ends held in a row so far.
+    held_run: u32,
+    /// The last timeline value given to the GPU, and the last seen passed (`SUBMITTED_V`, `PASSED_V`).
+    submitted_v: u64,
+    passed_v: u64,
+}
+
+/// Whether a submission's end is held to the next point: only when no effect the title can see
+/// waits on it. Every label write, timestamp, interrupt, DMA copy, LOD statistic, flip and small
+/// range written back lands in guest memory, so each is an effect; the gathered stores come out
+/// only with a later point's gather, which the held end follows; a read of GPU results the
+/// submission wrote waits for it (`alone_wait_writes`), so those are kept. Else why not.
+fn end_hold(f: EndFacts) -> Result<(), EndKeep> {
+    if !f.alone || !f.exact {
+        return Err(EndKeep::NotExact);
+    }
+    if f.effect_since_point {
+        return Err(EndKeep::Effect);
+    }
+    if f.wb_maybe {
+        return Err(EndKeep::WriteBacks);
+    }
+    if f.reads_waiting != 0 {
+        return Err(EndKeep::ReadsWaiting);
+    }
+    if f.watched {
+        return Err(EndKeep::Watched);
+    }
+    if f.later_ends == 0 {
+        return Err(EndKeep::NoNextEnd);
+    }
+    if f.held_run >= END_RUN_MAX {
+        return Err(EndKeep::RunLimit);
+    }
+    if f.submitted_v <= f.passed_v {
+        return Err(EndKeep::GpuIdle);
+    }
+    Ok(())
+}
+
+/// Whether a command processor effect is one the title can see in guest memory.
+fn guest_visible(g: &GuestOp) -> bool {
+    !g.data.is_empty() || g.timestamp || g.interrupt.is_some() || g.copy.is_some() || g.lod.is_some() || g.flip.is_some()
+}
+
+/// The held ends so far, merged ones, and the ends kept by reason (`EndKeep`), for the census.
+static END_HELD: AtomicU64 = AtomicU64::new(0);
+static END_MERGED: AtomicU64 = AtomicU64::new(0);
+static END_KEPT: [AtomicU64; END_KEEPS] = [const { AtomicU64::new(0) }; END_KEEPS];
+
+/// The last timeline value given to the GPU by a submission (the lister's, after each flush) and
+/// the last the GPU was seen to have passed (the guest thread's, and the lister's after a flush):
+/// the GPU has earlier work while the first is past the second (`end_hold`).
+static SUBMITTED_V: AtomicU64 = AtomicU64::new(0);
+static PASSED_V: AtomicU64 = AtomicU64::new(0);
+
+/// Per queue, the submissions the walk noted a write to a watched block in (`note_writers`), the
+/// last `WATCHED_RING` of them: a slot's entry is a submission's number when that submission
+/// wrote one. (Its walk notes the writes before it hands the submission's end over, and the
+/// executor reaches the end after, so the ring is complete for it when `end_hold` asks.)
+const WATCHED_QUEUES: usize = 16;
+const WATCHED_RING: usize = 64;
+static WATCHED_SUB_Q: [AtomicU64; WATCHED_QUEUES] = [const { AtomicU64::new(0) }; WATCHED_QUEUES];
+static WATCHED_SUB_N: [[AtomicU64; WATCHED_RING]; WATCHED_QUEUES] = [const { [const { AtomicU64::new(0) }; WATCHED_RING] }; WATCHED_QUEUES];
+static WATCHED_SUB_FULL: AtomicBool = AtomicBool::new(false);
+
+/// Queue `q`'s slot in the tables above, claimed if `claim` and free.
+fn watched_slot(q: u32, claim: bool) -> Option<usize> {
+    let key = q as u64 + 1;
+    for i in 0..WATCHED_QUEUES {
+        let cur = WATCHED_SUB_Q[i].load(Ordering::Acquire);
+        if cur == key {
+            return Some(i);
+        }
+        if cur == 0 {
+            if !claim {
+                return None;
+            }
+            match WATCHED_SUB_Q[i].compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(i),
+                Err(c) if c == key => return Some(i),
+                Err(_) => {}
+            }
+        }
+    }
+    None
+}
+
+/// Submission `n` of `q` wrote a watched block (`note_writers`, on the walk's thread).
+fn watched_sub_note(q: u32, n: u64) {
+    match watched_slot(q, true) {
+        Some(i) => WATCHED_SUB_N[i][(n % WATCHED_RING as u64) as usize].store(n, Ordering::Release),
+        None => WATCHED_SUB_FULL.store(true, Ordering::Release),
+    }
+}
+
+/// Whether submission `n` of `q` wrote a watched block, or that is not known: a later submission
+/// of the queue took its slot in the ring, or the queues were more than the table holds.
+fn watched_in_sub(q: u32, n: u64) -> bool {
+    if WATCHED_SUB_FULL.load(Ordering::Acquire) {
+        return true;
+    }
+    let Some(i) = watched_slot(q, false) else { return false };
+    let s = WATCHED_SUB_N[i][(n % WATCHED_RING as u64) as usize].load(Ordering::Acquire);
+    s >= n
+}
+
+/// The held-ends line of the census (`Run::exact_report`).
+fn end_census() -> String {
+    let kept: Vec<String> = END_KEEP_NAMES.iter().zip(END_KEPT.iter()).filter(|(_, c)| c.load(Ordering::Relaxed) > 0).map(|(n, c)| format!("{n} {}", c.load(Ordering::Relaxed))).collect();
+    format!("submission ends held {} (merged into the next submission {}); kept by reason: {}", END_HELD.load(Ordering::Relaxed), END_MERGED.load(Ordering::Relaxed), if kept.is_empty() { "none".to_string() } else { kept.join(", ") })
+}
+
+/// The effects `held` waits with, then the point's own `acts`, in order: what a point sends
+/// (`Lister::guest_point_in`).
+fn held_then(held: &mut Vec<GuestDone>, mut acts: Vec<GuestDone>) -> Vec<GuestDone> {
+    if held.is_empty() {
+        return acts;
+    }
+    let mut h = std::mem::take(held);
+    h.append(&mut acts);
+    h
+}
+
 /// Alone mode: a dispatch's ranges written back (`Disp::wb`): those of `WB_RANGE_MAX` or less, and
 /// the part of any other over the title's cull counts (`cullread::array_ranges`, 300 KB); their
 /// blocks' writer noted for the title's reads.
@@ -1691,6 +1895,8 @@ fn note_writers(ranges: &[(u64, u64)], queue: u32) {
         return;
     }
     let next = ALONE_WALKED.lock().get(&queue).copied().unwrap_or(0) + 1;
+    // (This submission wrote a watched block: its end is not held, `end_hold`.)
+    watched_sub_note(queue, next);
     // (The queues' last submissions done, for the prunings: a queue past these 16 counts as none
     // done, its entries kept.)
     let mut done = [(0u32, 0u64); 16];
@@ -6644,6 +6850,8 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                         }
                     }
                     let waited = tw.elapsed();
+                    // (The GPU has passed at least this: `end_hold`'s test for a GPU with work left.)
+                    PASSED_V.fetch_max(if counter == u64::MAX { v } else { counter.max(v) }, Ordering::Relaxed);
                     let seen = super::shadow::hand_clock_ns();
                     let ta = Instant::now();
                     let mut by_kind = [0u64; 10];
@@ -15615,6 +15823,13 @@ struct Run {
     /// lister may have held (`guest_point`): where the order side does its part of a point.
     wb_maybe: bool,
     maybe_held: bool,
+    /// An effect the title can see (`guest_visible`) came since the last point, and the ends held
+    /// in a row since it (`END_HOLD`, `Run::hold_end_ok`).
+    vis_since_point: bool,
+    end_run: u32,
+    /// The ends queued and not yet run, over every queue (kept where ops are queued, run and
+    /// dropped; the idle path's forced point covers a miscount, `maybe_held`).
+    ends_queued: u32,
     /// `native syncups`: the pages GPU work wrote since the last drain (`drain_guest`): an upload
     /// or a wait's snapshot drains first only when its pages meet them.
     gpu_dirty: Pages,
@@ -16270,6 +16485,9 @@ impl Run {
                 for k in 0..g.data.len() as u64 {
                     self.pending_fx.entry(g.addr + 4 * k).or_default().insert((self.next_seq, s.queue));
                 }
+            }
+            if matches!(o, Op::End) {
+                self.ends_queued += 1;
             }
             sq.push_back(self.next_seq);
             self.next_seq += 1;
@@ -17422,6 +17640,9 @@ impl Run {
         }
         let Some(o) = self.queues.get_mut(&q).and_then(|v| v.pop_front()) else { return };
         let seq = self.seqs.get_mut(&q).and_then(|v| v.pop_front());
+        if matches!(o, Op::End) {
+            self.ends_queued = self.ends_queued.saturating_sub(1);
+        }
         if let (Op::Guest(g), Some(s)) = (&o, seq) {
             for k in 0..g.data.len() as u64 {
                 if let Some(set) = self.pending_fx.get_mut(&(g.addr + 4 * k)) {
@@ -17668,6 +17889,13 @@ impl Run {
     fn guest_point(&mut self, g: GuestOp, extra: Option<GuestDone>, force: bool) -> Result<(), String> {
         let point = g.flip.is_some() || extra.is_some() || force;
         let point_kind: u64 = if g.flip.is_some() { 1 } else if extra.is_some() { 2 } else if force { 3 } else { 0 };
+        // (`END_HOLD`: what the title can see since the last point, and the ends held since it.)
+        if point {
+            self.vis_since_point = false;
+            self.end_run = 0;
+        } else if guest_visible(&g) {
+            self.vis_since_point = true;
+        }
         // (The lister makes the effect: a gather point at a point or where write-backs are pending,
         // held to the next point otherwise (`Lister::guest_point`, NATIVE-DESIGN.md 10). Its mark
         // keys what the order side keeps of it, done once the guest thread has passed a point at or
@@ -17806,6 +18034,34 @@ impl Run {
         self.mk
     }
 
+    /// `END_HOLD`: whether the end of submission `n` of queue `q`, run now, is held to the next
+    /// point (`end_hold`); the reasons it is not counted. The watched writes of `n` are noted by
+    /// the walk before it hands the end over, so they are all there (`watched_in_sub`).
+    fn hold_end_ok(&mut self, q: u32, n: u64) -> bool {
+        if !end_hold_enabled() {
+            return false;
+        }
+        let f = EndFacts {
+            alone: alone(),
+            exact: exact_wb(),
+            effect_since_point: self.vis_since_point,
+            wb_maybe: self.wb_maybe,
+            reads_waiting: READS_WAITING.load(Ordering::Relaxed),
+            watched: watched_in_sub(q, n),
+            later_ends: self.ends_queued,
+            held_run: self.end_run,
+            submitted_v: SUBMITTED_V.load(Ordering::Relaxed),
+            passed_v: PASSED_V.load(Ordering::Relaxed),
+        };
+        match end_hold(f) {
+            Ok(()) => true,
+            Err(k) => {
+                END_KEPT[k as usize].fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
     /// Every 10 s with exact write-backs (`guest_point`): the gathers and effects so far, and the
     /// imports' census.
     fn exact_report(&mut self) {
@@ -17815,6 +18071,9 @@ impl Run {
             if t.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
                 *t = Some(Instant::now());
                 crate::info!("native exec: alone mode: exact write-backs so far: {} gathers, {} pages ({} dwords) written to guest memory, {} pages dropped (the ring full; its peak {} of {} records), {} skipped (not wanted); {} effects held to a gather point, {} points forced by a blocked executor; the title's reads of GPU results that waited {} ({} ms, {} at the limit)", self.k.sync().ex.stats.wb_gathers, WB_APPLIED[0].load(Ordering::Relaxed), WB_APPLIED[1].load(Ordering::Relaxed), WB_APPLIED[2].load(Ordering::Relaxed), WB_PEAK.load(Ordering::Relaxed), ::native::exec::WB_RING_N.load(Ordering::Relaxed), WB_APPLIED[3].load(Ordering::Relaxed), HELD_ACTS.load(Ordering::Relaxed), self.stats.forced_points, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
+                if end_hold_enabled() || END_HELD.load(Ordering::Relaxed) > 0 {
+                    crate::info!("native exec: alone mode: {}", end_census());
+                }
                 if let Some(im) = self.imports.as_ref() {
                     let direct = self.k.sync().ex.wbg.as_ref().map_or(0, |g| unsafe { std::ptr::read_volatile((g.ring.ptr as *const u32).add(5)) });
                     { let lx = self.k.sync(); crate::info!("native exec: alone mode: imports: {} live ({} MiB), {} made ({} MiB), {} dropped, {} given back unused ({} MiB), {} failed, {} put off beside fresh unmaps, {} made over a mapping change before their install and freed unused, {} met by copies recorded after they were given back or dropped ({} held for them), at most {} asks in a round of the import worker, {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} filled with zeros of {} marked zero at commits ({} labels written over the fills that the guest thread passed after the take's look; left out: {:?} by not told, marked written, GPU results pending, no mark, and {} in runs with no mark, the OS not asked; marks cleared {:?} by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes, the textures' takes; races with other threads' takes {:?} (looks that gave up waiting, zero fills checked, those holding data); without a mark by what last changed it {:?}; audited {:?}: read, holding data written since the look, holding data the marks missed), {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20, im.made(), im.made_bytes() >> 20, im.dropped, im.idle_released, im.idle_bytes >> 20, im.fails(), im.settles(), im.early, im.late, im.late_held, im.round_max(), im.entries_late, direct, lx.ex.stats.import_copies, lx.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_zero_pages, super::ww::zero_stats()[0], FILL_LABELS_LANDED.load(Ordering::Relaxed), self.stats.zero_rej, self.stats.zero_unasked, &super::ww::zero_clears()[..9], super::ww::races(), &self.stats.zero_nomark[..10], self.stats.zero_audit, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked); }
@@ -21834,18 +22093,37 @@ impl Run {
                 if look_every_end() {
                     self.look_floor = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
                 }
+                // (`END_HOLD`: an end that carries nothing the title can see is held to the next
+                // point and its submit made by the lister, `hold_end`; every other end as before.)
+                let mut held_end = false;
                 if alone() {
                     let n = {
                         let e = self.alone_ends.entry(q).or_insert(0);
                         *e += 1;
                         *e
                     };
-                    let _ = self.guest_with(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None }, Some(GuestDone::SubEnd(q, n)));
+                    if self.hold_end_ok(q, n) {
+                        let m = self.next_mark();
+                        self.maybe_held = true;
+                        self.end_run += 1;
+                        END_HELD.fetch_add(1, Ordering::Relaxed);
+                        let merge = end_merge_enabled();
+                        self.k.go(move |l| l.hold_end(GuestDone::SubEnd(q, n), m, merge));
+                        held_end = true;
+                    } else {
+                        let _ = self.guest_with(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None }, Some(GuestDone::SubEnd(q, n)));
+                    }
                 }
-                self.k.go(|l| {
-                    let r = l.ex.flush();
-                    l.ok(r);
-                });
+                if !held_end {
+                    let sample = end_hold_enabled();
+                    self.k.go(move |l| {
+                        let r = l.ex.flush();
+                        if sample {
+                            l.note_submitted();
+                        }
+                        l.ok(r);
+                    });
+                }
                 Ok(())
             }
             Op::Guest(g) => self.guest(*g),
@@ -22135,6 +22413,7 @@ impl Run {
             self.pending_writes.clear();
             self.pending_fx.clear();
             EXEC_FLIPS_DONE.fetch_add(self.queues.values().map(|q| flips_of(q.iter())).sum::<u64>(), Ordering::Relaxed);
+            self.ends_queued = 0;
             for q in self.queues.values_mut() {
                 for o in q.drain(..) {
                     if let Op::Upload(v) = &o {
@@ -22848,6 +23127,59 @@ impl Lister {
         self.ok(r);
     }
 
+    /// `END_HOLD`: a submission's end held to the next point (`end_hold`): its act waits with the
+    /// effects held, sent before the next point's own, and its mark is seen. The submit follows
+    /// at once, as the end's own would; with `merge` (no lanes, and the GPU still busy with the
+    /// submissions before, read now: else it would idle while the work waits) it is left out,
+    /// the work recorded so far going on in the open command buffer into the next submission,
+    /// and what the boundary gives is kept in it: a full barrier before the next command
+    /// (`Exec::order`) and the hazards' reset, which every command's start does (`cb_for`).
+    fn hold_end(&mut self, act: GuestDone, m: u64, merge: bool) {
+        self.m_seen = self.m_seen.max(m);
+        self.held.push(act);
+        HELD_ACTS.fetch_add(1, Ordering::Relaxed);
+        let merged = merge && !self.ex.lanes_active() && {
+            let busy = self.gpu_has_work();
+            if !busy {
+                END_KEPT[EndKeep::GpuIdle as usize].fetch_add(1, Ordering::Relaxed);
+            }
+            busy
+        };
+        if merged {
+            self.ex.order();
+            END_MERGED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let r = self.ex.flush();
+            self.note_submitted();
+            self.ok(r);
+        }
+    }
+
+    /// Whether the GPU has submissions it has not passed (the timeline's counter now, below the
+    /// last value given). A lost device or an unreadable counter: not busy.
+    fn gpu_has_work(&mut self) -> bool {
+        let (sem, v) = self.ex.timeline_mark();
+        match unsafe { self.ex.device().get_semaphore_counter_value(sem) } {
+            Ok(c) if c != u64::MAX => {
+                PASSED_V.fetch_max(c, Ordering::Relaxed);
+                c < v
+            }
+            _ => false,
+        }
+    }
+
+    /// After a submit: the value the GPU was given and the one it has passed (`end_hold`'s
+    /// `SUBMITTED_V` and `PASSED_V`). A lost device reads as the largest value: not taken.
+    fn note_submitted(&mut self) {
+        let (sem, v) = self.ex.timeline_mark();
+        SUBMITTED_V.fetch_max(v, Ordering::Relaxed);
+        if let Ok(c) = unsafe { self.ex.device().get_semaphore_counter_value(sem) } {
+            if c != u64::MAX {
+                PASSED_V.fetch_max(c, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn guest_point_in(&mut self, g: GuestOp, extra: Option<GuestDone>, force: bool, point_kind: u64) -> Result<(), String> {
         let point = g.flip.is_some() || extra.is_some() || force;
         let mut acts = Vec::new();
@@ -22945,10 +23277,8 @@ impl Lister {
             HELD_ACTS.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        if exact_wb() && !self.held.is_empty() {
-            let mut h = std::mem::take(&mut self.held);
-            h.append(&mut acts);
-            acts = h;
+        if exact_wb() {
+            acts = held_then(&mut self.held, std::mem::take(&mut acts));
         }
         // (`landed_exact`: the guest thread's own writes, labels, timestamps, COPY_DATA and LOD
         // statistics, stamped as they land with the range write-backs: the gathers' pages do not
@@ -22990,6 +23320,7 @@ impl Lister {
         }
         self.ex.flush()?;
         let (dev, sem, v) = self.ex.timeline_info();
+        SUBMITTED_V.fetch_max(v, Ordering::Relaxed);
         if let Some(by) = gath_by_lane.filter(|b| !b[0].is_empty() || !b[1].is_empty()) {
             let lv = [self.ex.lane_submitted(0), self.ex.lane_submitted(1)];
             self.gath_lanes.push_back((v, by, lv));
@@ -27541,7 +27872,7 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: AheadFilter::default(), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, last_req: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, last_wait: HashMap::new(), pending_writes: Default::default(), pending_fx: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: Arc::new(LStats::default()), lsnap_flip: 0, clear_seen_flip: 0, drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), variant_failed: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
+    let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: AheadFilter::default(), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, vis_since_point: false, end_run: 0, ends_queued: 0, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, last_req: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, pending_labels: BTreeMap::new(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, last_wait: HashMap::new(), pending_writes: Default::default(), pending_fx: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: Arc::new(LStats::default()), lsnap_flip: 0, clear_seen_flip: 0, drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), variant_failed: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {
@@ -27749,6 +28080,7 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
             super::present::clear_probe();
             super::present::own_detach();
             r.queues.clear();
+            r.ends_queued = 0;
             r.seqs.clear();
             r.pending_writes.clear();
             r.pending_fx.clear();
@@ -27778,6 +28110,7 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
             if r.queues.values().any(|q| !q.is_empty()) {
                 let mut n = 0u64;
                 EXEC_FLIPS_DONE.fetch_add(r.queues.values().map(|q| flips_of(q.iter())).sum::<u64>(), Ordering::Relaxed);
+                r.ends_queued = 0;
                 for q in r.queues.values_mut() {
                     for o in q.drain(..) {
                         if let Op::Upload(v) = &o {
@@ -27867,6 +28200,7 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
         if r.lost.is_some() {
             // (Its device lost: what is queued is dropped, nothing runs again.)
             r.queues.values_mut().for_each(|q| q.clear());
+            r.ends_queued = 0;
             r.seqs.values_mut().for_each(|q| q.clear());
             r.pending_writes.clear();
             r.pending_fx.clear();
@@ -27993,6 +28327,7 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
 mod tests {
     use super::{AheadFilter, Duration, Instant, Need, Pages, Prediction, Rule, SPAN_BASE, TOUCH_SHIFT,
         Variant, busy_pages, labels, mirror_schedule, pipeline_key, saved_gpu_ms, wait_matches};
+    use super::{EndFacts, EndKeep, GuestDone, GuestOp};
 
     #[test]
     fn voted_wave_switch_only_changes_a_full_wave64_on_a_supported_device() {
@@ -28398,5 +28733,105 @@ mod tests {
         assert_eq!(super::joined_index(ix(96), ix(12)), ix(96));
         assert_eq!(super::joined_index(ix(96), ix(0)), ix(0));
         assert_eq!(super::joined_index(None, None), None);
+    }
+
+    /// The facts of an end that may be held: every test below turns one off.
+    fn clear_end() -> EndFacts {
+        EndFacts { alone: true, exact: true, effect_since_point: false, wb_maybe: false, reads_waiting: 0, watched: false, later_ends: 1, held_run: 0, submitted_v: 9, passed_v: 8 }
+    }
+
+    /// `end_hold`: held only when every condition is clear, and each reason it is kept named.
+    #[test]
+    fn end_hold_keep_reasons() {
+        assert_eq!(super::end_hold(clear_end()), Ok(()));
+        assert_eq!(super::end_hold(EndFacts { alone: false, ..clear_end() }), Err(EndKeep::NotExact));
+        assert_eq!(super::end_hold(EndFacts { exact: false, ..clear_end() }), Err(EndKeep::NotExact));
+        assert_eq!(super::end_hold(EndFacts { effect_since_point: true, ..clear_end() }), Err(EndKeep::Effect));
+        assert_eq!(super::end_hold(EndFacts { wb_maybe: true, ..clear_end() }), Err(EndKeep::WriteBacks));
+        assert_eq!(super::end_hold(EndFacts { reads_waiting: 1, ..clear_end() }), Err(EndKeep::ReadsWaiting));
+        assert_eq!(super::end_hold(EndFacts { watched: true, ..clear_end() }), Err(EndKeep::Watched));
+        assert_eq!(super::end_hold(EndFacts { later_ends: 0, ..clear_end() }), Err(EndKeep::NoNextEnd));
+        assert_eq!(super::end_hold(EndFacts { held_run: super::END_RUN_MAX - 1, ..clear_end() }), Ok(()));
+        assert_eq!(super::end_hold(EndFacts { held_run: super::END_RUN_MAX, ..clear_end() }), Err(EndKeep::RunLimit));
+        assert_eq!(super::end_hold(EndFacts { submitted_v: 8, passed_v: 8, ..clear_end() }), Err(EndKeep::GpuIdle));
+        assert_eq!(super::end_hold(EndFacts { submitted_v: 7, passed_v: 8, ..clear_end() }), Err(EndKeep::GpuIdle));
+        // (The first reason in the order of the conditions: a point's own effects before the rest.)
+        assert_eq!(super::end_hold(EndFacts { effect_since_point: true, wb_maybe: true, watched: true, later_ends: 0, ..clear_end() }), Err(EndKeep::Effect));
+        // (Every reason has a name and a counter.)
+        for k in [EndKeep::NotExact, EndKeep::Effect, EndKeep::WriteBacks, EndKeep::ReadsWaiting, EndKeep::Watched, EndKeep::NoNextEnd, EndKeep::RunLimit, EndKeep::GpuIdle] {
+            assert!((k as usize) < super::END_KEEPS && !super::END_KEEP_NAMES[k as usize].is_empty());
+        }
+    }
+
+    /// Which effects the title can see: all of them but an empty one.
+    #[test]
+    fn guest_effects_the_title_sees() {
+        let none = || GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None };
+        assert!(!super::guest_visible(&none()));
+        assert!(super::guest_visible(&GuestOp { data: vec![1], ..none() }));
+        assert!(super::guest_visible(&GuestOp { timestamp: true, ..none() }));
+        assert!(super::guest_visible(&GuestOp { interrupt: Some(0), ..none() }));
+        assert!(super::guest_visible(&GuestOp { copy: Some((0x1000, 4)), ..none() }));
+        assert!(super::guest_visible(&GuestOp { lod: Some((0x1000, 0, 0)), ..none() }));
+        assert!(super::guest_visible(&GuestOp { flip: Some((1, 0, 0, 0, [0; 4])), ..none() }));
+    }
+
+    /// A submission's write to a watched block is found for it alone, not for the others of its
+    /// queue or another queue, and not known once a later one took its slot in the ring.
+    #[test]
+    fn watched_submissions_by_queue() {
+        let (a, b, c) = (0xe17d_0001u32, 0xe17d_0002u32, 0xe17d_0003u32);
+        // (A queue nothing was noted for: no write.)
+        assert!(!super::watched_in_sub(c, 5));
+        super::watched_sub_note(a, 5);
+        super::watched_sub_note(a, 7);
+        assert!(super::watched_in_sub(a, 5));
+        assert!(super::watched_in_sub(a, 7));
+        assert!(!super::watched_in_sub(a, 6));
+        assert!(!super::watched_in_sub(a, 8));
+        assert!(!super::watched_in_sub(b, 5));
+        // (Later submissions of the queue noted none: every number before them is clear.)
+        assert!(!super::watched_in_sub(a, 1));
+        // (A slot a later submission took: not known, so kept.)
+        super::watched_sub_note(a, 5 + super::WATCHED_RING as u64);
+        assert!(super::watched_in_sub(a, 5));
+        assert!(super::watched_in_sub(a, 5 + super::WATCHED_RING as u64));
+        super::watched_sub_note(b, 5);
+        assert!(super::watched_in_sub(b, 5));
+        assert!(!super::watched_in_sub(b, 6));
+    }
+
+    /// A held submission end comes out at the next point before that point's own effects, in the
+    /// order it was held; with nothing held the point's are as they were.
+    #[test]
+    fn held_end_comes_out_before_the_points_acts() {
+        let mut held = vec![GuestDone::SubEnd(1, 5), GuestDone::SubEnd(2, 3)];
+        let acts = vec![GuestDone::Write(0x10, vec![7]), GuestDone::SubEnd(1, 6)];
+        let out = super::held_then(&mut held, acts);
+        assert!(held.is_empty());
+        assert_eq!(out.len(), 4);
+        assert!(matches!(out[0], GuestDone::SubEnd(1, 5)));
+        assert!(matches!(out[1], GuestDone::SubEnd(2, 3)));
+        assert!(matches!(out[2], GuestDone::Write(0x10, _)));
+        assert!(matches!(out[3], GuestDone::SubEnd(1, 6)));
+        let out = super::held_then(&mut held, vec![GuestDone::Clock(0x20)]);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0], GuestDone::Clock(0x20)));
+    }
+
+    /// Both switches start off (no env) and each is set and read alone.
+    #[test]
+    fn end_switches_set_and_read() {
+        let (h, m) = (super::end_hold_enabled(), super::end_merge_enabled());
+        assert_eq!(h, std::env::var("DS_NATIVE_END_HOLD").as_deref() == Ok("1"));
+        assert_eq!(m, std::env::var("DS_NATIVE_END_MERGE").as_deref() == Ok("1"));
+        super::set_end_hold(!h);
+        assert_eq!(super::end_hold_enabled(), !h);
+        assert_eq!(super::end_merge_enabled(), m);
+        super::set_end_merge(!m);
+        assert_eq!(super::end_merge_enabled(), !m);
+        super::set_end_hold(h);
+        super::set_end_merge(m);
+        assert_eq!((super::end_hold_enabled(), super::end_merge_enabled()), (h, m));
     }
 }

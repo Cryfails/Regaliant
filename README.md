@@ -1,6 +1,6 @@
-## Performance fork notes (based on Regaliant 0.2.2)
+## Performance fork notes (based on Regaliant 0.2.3)
 
-This branch is upstream Regaliant 0.2.2 plus performance work (first made on 0.2.1, merged onto 0.2.2 with every upstream fix kept). Nothing here changes what the game draws. The same commands run with the same results, only scheduled and prepared better.
+This branch is upstream Regaliant 0.2.3 plus performance work (first made on 0.2.1, merged onto 0.2.2 and then 0.2.3 with every upstream fix kept). Nothing here changes what the game draws. The same commands run with the same results, only scheduled and prepared better.
 
 ### What changed
 
@@ -33,10 +33,29 @@ This branch is upstream Regaliant 0.2.2 plus performance work (first made on 0.2
 **Draw streaming**
 - Long draw batches are handed to the GPU every 128 draws instead of waiting for the whole batch (+0.4 to +0.7 fps in 1-1). (On by default; `DS_NATIVE_STREAM128=0` turns it off.)
 
+**Frame waits (new on 0.2.3)**
+At native 4K Ultra the GPU sat idle 1.5 to 2 ms of every frame, waiting for work. These remove most of those waits:
+- Command records are written straight into GPU memory the CPU can write, when the device reports such memory with room (resizable BAR or unified memory). Otherwise the old copy is used. (On by default; `DS_NATIVE_REC_INPLACE=0` turns it off.)
+- The executor no longer waits for its lister thread about 40 times a frame. The lister posts its counters, and the frame work those waits guarded runs in order on the lister. (`DS_NATIVE_FLIP_DRAIN=1` restores the old wait.)
+- The title's reads of GPU results take a lock-free check first, and fall back to the old locked check on any doubt. (`DS_NATIVE_ALONE_FAST=0` turns it off.)
+- Sparse memory binds go on a queue of their own when the device offers one, and are sent as soon as the pages are claimed. In loading and streaming most bind waits had been stuck behind earlier GPU work. (`DS_NATIVE_BIND_QUEUE=0` and `DS_NATIVE_BIND_AHEAD=0` turn them off.)
+- Upstream 0.2.3's two-step release of memory pages (its stutter fix) is wired into this branch's sliced page retirement, so the unbind no longer waits for all earlier GPU work.
+- Measured and left off: holding submission end points into the next one (`DS_NATIVE_END_HOLD=1`, a small loss).
+
 **Diagnostics**
 - The stall watch now works when only the native renderer presents, and stall reports include the pipeline workers.
 
 ### Measured results
+
+On 0.2.3, native 4K Ultra, 1-1, RTX 4090 (fps, mean of the section; slowest 1 % of frames in brackets):
+
+| | 1-1 standing | 1-1 turning |
+|---|---|---|
+| This branch on 0.2.2 | 54.5 (21.4 ms) | 55.9 (22.0 ms) |
+| This branch on 0.2.3, before the frame-wait work | 57.3 to 58.6 (18.6 to 19.6 ms) | 56.7 to 58.4 (20.2 to 21.1 ms) |
+| This branch on 0.2.3 | 60.4 (17.6 ms) | 59.1 (20.4 ms) |
+
+The 1-1 average now reaches 60 fps standing, but about half of the frames are still slightly over 16.7 ms.
 
 Measured on 0.2.1. 4K output, Ultra, RTX 4090, same walk route each run (fps):
 
@@ -49,7 +68,6 @@ Measured on 0.2.1. 4K output, Ultra, RTX 4090, same walk route each run (fps):
 
 - With DLSS Balanced or Performance, 4-2 holds 60 fps with no frames over 16.7 ms.
 - In 1-1, DLSS still has 2 to 6 % of frames slightly over 16.7 ms (most at 17 to 18 ms).
-- Native 4K Ultra in 1-1 is limited by the game's own GPU work, and does not yet hold 60 fps.
 
 - Measured but not kept (within run noise): narrower GPU barriers, record-copy barriers, earlier draw refill, vector write-back, descriptor reuse, a separate async compute queue (a net loss), and a SPIR-V optimizer pass over the hottest shaders (0.06 ms). The Ultra extras over the PS5 settings (finest tessellation, 16x filtering) cost about 0.1 ms.
 

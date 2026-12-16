@@ -7,10 +7,8 @@
   was most of the stutter, and it held the frame rate down too.
 - Random crashes during play are fixed. When the graphics driver took over some of the game's
   memory, a few bytes the game had just written could be lost.
-- The distance or the whole screen turning black, white, green or blue for a whole session (the fog
-  fault) has its cause fixed. The game and the graphics work could wait for each other while the
-  game started. In testing the distance still turned blue once for some seconds after a level
-  loaded. Please report it with your log if you see it.
+- One cause of the distance or the whole screen turning black, white, green or blue (the fog fault)
+  is fixed. It can still happen. Restarting the game clears it, and the search goes on.
 - On AMD RX 5000 and 6000 cards the crash or white screen at the start is fixed. It was tested
   with AMD's own driver, but not on a real card yet (issue #53).
 - On AMD and Intel cards many shaders ran in a way they were not made for. This likely caused the

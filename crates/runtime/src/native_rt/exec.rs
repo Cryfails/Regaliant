@@ -1535,11 +1535,25 @@ fn each_watched(b0: u64, b1: u64, mut f: impl FnMut(u64)) {
             f(b);
         }
     }
+    each_watched_span(b0, b1, &mut f);
+    if b1 >= top {
+        for &b in ALONE_WATCHED.lock().range(b0.max(top)..=b1) {
+            f(b);
+        }
+    }
+}
+
+/// `each_watched`'s blocks over the executor's span only (their bits, no lock). The bits are read
+/// `SeqCst`, as `watch_block` sets them: a writer that does not see a block watched was handed
+/// over before the watch read the hand-over count (`Track::fresh`).
+fn each_watched_span(b0: u64, b1: u64, f: &mut impl FnMut(u64)) {
+    let base = SPAN_BASE >> 16;
+    let top = base + 64 * WATCHED_WORDS as u64;
     let (lo, hi) = (b0.max(base), b1.min(top - 1));
     if lo <= hi {
         let (k0, k1) = (lo - base, hi - base);
         for wi in k0 / 64..=k1 / 64 {
-            let mut bits = WATCHED_BITS[wi as usize].load(Ordering::Acquire);
+            let mut bits = WATCHED_BITS[wi as usize].load(Ordering::SeqCst);
             if wi == k0 / 64 {
                 bits &= !0u64 << (k0 % 64);
             }
@@ -1552,23 +1566,198 @@ fn each_watched(b0: u64, b1: u64, mut f: impl FnMut(u64)) {
             }
         }
     }
-    if b1 >= top {
-        for &b in ALONE_WATCHED.lock().range(b0.max(top)..=b1) {
-            f(b);
-        }
-    }
 }
 
 /// Block `b` watched from now on (`ALONE_WATCHED`, the set held by the caller): whether it was not
 /// before.
 fn watch_block(b: u64, set: &mut std::collections::BTreeSet<u64>) -> bool {
     match b.checked_sub(SPAN_BASE >> 16) {
-        Some(k) if (k as usize) < 64 * WATCHED_WORDS => WATCHED_BITS[k as usize / 64].fetch_or(1 << (k % 64), Ordering::AcqRel) & (1 << (k % 64)) == 0,
+        Some(k) if (k as usize) < 64 * WATCHED_WORDS => {
+            let new = WATCHED_BITS[k as usize / 64].fetch_or(1 << (k % 64), Ordering::SeqCst) & (1 << (k % 64)) == 0;
+            // (Fresh: the writers noted before the watch are not in `TRACK`, so every submission
+            // handed over so far counts as one, `Track::fresh`.)
+            if new && alone_fast_on() {
+                TRACK.fresh(k as usize, super::shadow::enqueued_seqcst());
+            }
+            new
+        }
         _ => set.insert(b),
     }
 }
 static ALONE_ANY_WATCHED: AtomicBool = AtomicBool::new(false);
 static ALONE_DONE: parking_lot::Mutex<BTreeMap<u32, u64>> = parking_lot::Mutex::new(BTreeMap::new());
+/// The lock-free check in front of `alone_wait_writes`' locked path (`DS_NATIVE_ALONE_FAST=0`: off).
+/// Every read of the title's GPU results took the `ALONE_WATCHED`, `ALONE_WRITERS` and `ALONE_DONE`
+/// locks and the pre-walk's (`shadow::prewalk_clear`: its wait, the `PRE_SUBS` lock and a scan
+/// from the walk to the hand-over): ~3,000 reads a flip in the title's job threads, each in the
+/// title's own time (NATIVE sync diagnosis, item 5). Here: per 64 KiB block the newest hand-over
+/// number (+1) of any submission that writes it (`maxw`), the pre-walk's and the walk's notes
+/// (`Track::raise`), and the hand-over number every submission before which is done, its
+/// write-backs landed (`done_seq`, from the submissions' ends `ALONE_DONE` is made from). A read
+/// whose blocks are all watched (`fast`, set after the watch's baseline) and have no writer past
+/// that number goes on at once, when every submission handed over is pre-walked and none the
+/// pre-walk could not work out is pending (`last_unknown`). Anything else takes the locked path as
+/// before, which stays exact per range. The invariant: a read the check lets go is one the locked
+/// path lets go: every writer noted or pre-walked over its blocks, and every submission handed over
+/// before a block was watched, is done. (Submissions that end without a walk end, `Front::end`'s
+/// early return, note no writers.) The tracking costs the walk, the pre-walk and the guest thread
+/// a few atomics; the read ~50 ns of loads.
+struct Track<const N: usize, const W: usize> {
+    /// Each watched block's newest writer's hand-over number + 1 (a fresh watch: the hand-over
+    /// count then).
+    maxw: [AtomicU64; N],
+    /// The blocks whose `maxw` holds the watch's baseline (set after it, `Release`).
+    fast: [AtomicU64; W],
+    /// The newest hand-over number + 1 of a submission with writes the pre-walk could not work out.
+    last_unknown: AtomicU64,
+    /// Every submission with a hand-over number below this is done.
+    done_seq: AtomicU64,
+    seqs: parking_lot::Mutex<SeqState>,
+}
+
+/// The walk's and the guest thread's view for `Track::done_seq`: the submissions walked, and per
+/// queue those ended by the walk and not done yet, as (its number in the queue, its hand-over number).
+struct SeqState {
+    walked: u64,
+    pend: BTreeMap<u32, VecDeque<(u64, u64)>>,
+}
+
+impl<const N: usize, const W: usize> Track<N, W> {
+    const fn new() -> Self {
+        Track { maxw: [const { AtomicU64::new(0) }; N], fast: [const { AtomicU64::new(0) }; W], last_unknown: AtomicU64::new(0), done_seq: AtomicU64::new(0), seqs: parking_lot::Mutex::new(SeqState { walked: 0, pend: BTreeMap::new() }) }
+    }
+
+    /// Block index `k` has a writer in the submission with hand-over number `seq`.
+    fn raise(&self, k: usize, seq: u64) {
+        if k < N {
+            self.maxw[k].fetch_max(seq + 1, Ordering::AcqRel);
+        }
+    }
+
+    /// The submission `seq` has writes the pre-walk could not work out.
+    fn unknown(&self, seq: u64) {
+        self.last_unknown.fetch_max(seq + 1, Ordering::AcqRel);
+    }
+
+    /// Block `k` watched just now, `handed` the hand-over count read after the watch's bit was
+    /// set: every submission handed over before counts as its writer, and the block may take the
+    /// fast check from now on.
+    fn fresh(&self, k: usize, handed: u64) {
+        if k < N {
+            self.maxw[k].fetch_max(handed, Ordering::SeqCst);
+            self.fast[k / 64].fetch_or(1 << (k % 64), Ordering::Release);
+        }
+    }
+
+    /// The walk ended a submission: `queue`'s `n`th, hand-over number `seq`.
+    fn pushed(&self, queue: u32, n: u64, seq: u64) {
+        self.seqs.lock().pend.entry(queue).or_default().push_back((n, seq));
+    }
+
+    /// `queue`'s submissions up to its `n`th are done.
+    fn sub_done(&self, queue: u32, n: u64) {
+        let mut g = self.seqs.lock();
+        if let Some(q) = g.pend.get_mut(&queue) {
+            while q.front().is_some_and(|&(k, _)| k <= n) {
+                q.pop_front();
+            }
+        }
+        self.recompute(&g);
+    }
+
+    /// The walk has walked `walked` submissions.
+    fn walked_to(&self, walked: u64) {
+        let mut g = self.seqs.lock();
+        g.walked = g.walked.max(walked);
+        self.recompute(&g);
+    }
+
+    fn recompute(&self, g: &SeqState) {
+        let oldest = g.pend.values().filter_map(|q| q.front().map(|e| e.1)).min().unwrap_or(u64::MAX);
+        self.done_seq.fetch_max(g.walked.min(oldest), Ordering::Release);
+    }
+
+    /// Whether a read of the blocks `blocks` (indexes from the span's first block, None outside
+    /// it) may go on, with `handed` submissions handed over and `prewalked` pre-walked (read in that
+    /// order).
+    fn clear(&self, handed: u64, prewalked: u64, blocks: impl Iterator<Item = Option<usize>>) -> bool {
+        if prewalked < handed {
+            return false;
+        }
+        let d = self.done_seq.load(Ordering::Acquire);
+        if self.last_unknown.load(Ordering::Acquire) > d {
+            return false;
+        }
+        for k in blocks {
+            let Some(k) = k.filter(|&k| k < N) else { return false };
+            if self.fast[k / 64].load(Ordering::Acquire) >> (k % 64) & 1 == 0 || self.maxw[k].load(Ordering::Acquire) > d {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+static TRACK: Track<{ 64 * WATCHED_WORDS }, WATCHED_WORDS> = Track::new();
+
+/// `DS_NATIVE_ALONE_FAST=0`: every read takes the locked path (the A/B of `Track`); on with the
+/// walk on its own thread and the pre-walk.
+fn alone_fast_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::shadow::fast_possible() && std::env::var("DS_NATIVE_ALONE_FAST").ok().as_deref() != Some("0"))
+}
+
+/// The pre-walk of the submission `seq` found `ranges` ([start, end), sorted) written, or `unknown`
+/// writes: noted before it is published (`PREWALKED`). Only the blocks watched so far.
+pub(super) fn fast_note_prewalk(ranges: &[(u64, u64)], unknown: bool, seq: u64) {
+    if !alone_fast_on() {
+        return;
+    }
+    if unknown {
+        TRACK.unknown(seq);
+    }
+    let base = SPAN_BASE >> 16;
+    for &(a, e) in ranges {
+        if e > a {
+            each_watched_span(a >> 16, (e - 1) >> 16, &mut |b| TRACK.raise((b - base) as usize, seq));
+        }
+    }
+}
+
+/// The walk ended a submission (`Front::end`): `queue`'s `n`th, the hand-over number `seq`.
+fn fast_note_end(queue: u32, n: u64, seq: u64) {
+    if alone_fast_on() {
+        TRACK.pushed(queue, n, seq);
+    }
+}
+
+/// The walk walked `walked` submissions (`shadow`'s walk thread).
+pub(super) fn fast_note_walked(walked: u64) {
+    if alone_fast_on() {
+        TRACK.walked_to(walked);
+    }
+}
+
+/// The reads let go by the check, and those that took the locked path after it failed.
+static ALONE_FAST_READS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `Track::clear` for a read of `ranges` ((address, bytes)): none of more than 256 blocks.
+fn fast_clear(ranges: &[(u64, u64)]) -> bool {
+    if !alone_fast_on() {
+        return false;
+    }
+    let mut total = 0u64;
+    for &(a, n) in ranges.iter().filter(|r| r.1 != 0) {
+        total += ((a + n - 1) >> 16) - (a >> 16) + 1;
+    }
+    if total > 256 {
+        return false;
+    }
+    let (handed, prewalked) = super::shadow::handed_prewalked();
+    let base = SPAN_BASE >> 16;
+    TRACK.clear(handed, prewalked, ranges.iter().filter(|r| r.1 != 0).flat_map(|&(a, n)| (a >> 16)..=((a + n - 1) >> 16)).map(|b| b.checked_sub(base).map(|k| k as usize)))
+}
+
 /// Alone mode's reads that waited, their time (us) and those that reached the limit.
 static ALONE_READ_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -1884,6 +2073,9 @@ fn note_writers(ranges: &[(u64, u64)], queue: u32) {
     if ranges.is_empty() || !ALONE_ANY_WATCHED.load(Ordering::Relaxed) {
         return;
     }
+    // (The walk's own note of the submission's writers for the fast check, `Track::raise`.)
+    let fast = alone_fast_on();
+    let seq = super::shadow::walking();
     // (A command writes one or two ranges: their blocks' parts in place, the rest in `more`.)
     let mut parts = [(0u64, 0u64, 0u64); 8];
     let mut np = 0;
@@ -1894,6 +2086,9 @@ fn note_writers(ranges: &[(u64, u64)], queue: u32) {
                 continue;
             }
             each_watched(a >> 16, (a + n - 1) >> 16, |b| {
+                if fast {
+                    TRACK.raise(b.wrapping_sub(SPAN_BASE >> 16) as usize, seq);
+                }
                 let p = (b, a.max(b << 16), (a + n).min((b + 1) << 16));
                 if np < parts.len() {
                     parts[np] = p;
@@ -6488,6 +6683,13 @@ pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool>
     if read_skipped(ranges) {
         return Some(false);
     }
+    // (The lock-free check first, `Track`: a read of blocks watched before whose writers are all
+    // done goes on with a few atomic loads, none of the locks below.)
+    if fast_clear(ranges) {
+        ALONE_FAST_READS[0].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    ALONE_FAST_READS[1].fetch_add(1, Ordering::Relaxed);
     // (`DS_NATIVE_ALONE_WAIT_LOG=<n>`, diagnosis: the first n waits and every 50th after, each
     // with its range, the submissions it needs, how far the walk and the guest thread were then,
     // and its time.)
@@ -6912,6 +7114,9 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                     let mut d = ALONE_DONE.lock();
                                     let e = d.entry(q).or_insert(0);
                                     *e = (*e).max(n);
+                                }
+                                if alone_fast_on() {
+                                    TRACK.sub_done(q, n);
                                 }
                                 super::shadow::progress_notify();
                             }
@@ -12133,7 +12338,14 @@ impl Front {
         }
         self.ops.push(Op::End);
         if alone() {
-            *ALONE_WALKED.lock().entry(self.queue).or_insert(0) += 1;
+            let n = {
+                let mut w = ALONE_WALKED.lock();
+                let e = w.entry(self.queue).or_insert(0);
+                *e += 1;
+                *e
+            };
+            // (Before the submission is sent, so before its end can be done: `Track::pushed`.)
+            fast_note_end(self.queue, n, super::shadow::walking());
         }
         self.ops_hint.insert(self.queue, self.ops.len());
         let sub = Sub { queue: self.queue, ops: std::mem::take(&mut self.ops), upload_bytes: self.upload_bytes };
@@ -23359,7 +23571,7 @@ impl Lister {
             let (t, c0, b0, w0, n0, s0) = *rep.get_or_insert((Instant::now(), st.wb_copies, st.wb_bytes, st.wb_waits, st.wb_wait_ns, st.wb_stuck));
             if t.elapsed() >= Duration::from_secs(10) {
 
-                crate::info!("native exec: alone mode: write-backs in the last {:.1} s: {} ranges, {:.1} MiB; {} waits for older ones ({:.1} ms), {} left out at a wait's limit; snapshot pages left as the walk read them by the write watch's word so far {}; the title's reads of GPU results that waited so far {} ({} ms, {} at the limit)", t.elapsed().as_secs_f64(), st.wb_copies - c0, (st.wb_bytes - b0) as f64 / 1048576.0, st.wb_waits - w0, (st.wb_wait_ns - n0) as f64 / 1e6, st.wb_stuck - s0, SNAP_PAGES_WW.load(Ordering::Relaxed), ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
+                crate::info!("native exec: alone mode: write-backs in the last {:.1} s: {} ranges, {:.1} MiB; {} waits for older ones ({:.1} ms), {} left out at a wait's limit; snapshot pages left as the walk read them by the write watch's word so far {}; the title's reads of GPU results that waited so far {} ({} ms, {} at the limit); reads let go by the lock-free check {}, taken to the locked path {}", t.elapsed().as_secs_f64(), st.wb_copies - c0, (st.wb_bytes - b0) as f64 / 1048576.0, st.wb_waits - w0, (st.wb_wait_ns - n0) as f64 / 1e6, st.wb_stuck - s0, SNAP_PAGES_WW.load(Ordering::Relaxed), ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed), ALONE_FAST_READS[0].load(Ordering::Relaxed), ALONE_FAST_READS[1].load(Ordering::Relaxed));
                 *rep = Some((Instant::now(), st.wb_copies, st.wb_bytes, st.wb_waits, st.wb_wait_ns, st.wb_stuck));
             }
             drop(rep);
@@ -28846,5 +29058,215 @@ mod tests {
         super::set_end_hold(h);
         super::set_end_merge(m);
         assert_eq!((super::end_hold_enabled(), super::end_merge_enabled()), (h, m));
+    }
+}
+
+#[cfg(test)]
+mod fast_track_tests {
+    use super::*;
+
+    type T = Track<64, 1>;
+
+    fn track() -> Box<T> {
+        Box::new(T::new())
+    }
+
+    fn blocks(v: &[usize]) -> impl Iterator<Item = Option<usize>> + '_ {
+        v.iter().map(|&k| Some(k))
+    }
+
+    /// A block never watched is never let go by the check, whatever is done: its writers before the
+    /// watch were not noted, so the first read takes the locked path (which waits for every
+    /// submission walked).
+    #[test]
+    fn a_fresh_block_is_never_fast() {
+        let t = track();
+        assert!(!t.clear(0, 0, blocks(&[3])));
+        // (Watched: its baseline is the hand-over count, 5 submissions, none done yet.)
+        t.fresh(3, 5);
+        assert!(!t.clear(5, 5, blocks(&[3])));
+        // (Five submissions walked and done: the baseline is passed.)
+        for s in 0..5 {
+            t.pushed(0, s + 1, s);
+            t.walked_to(s + 1);
+        }
+        assert!(!t.clear(5, 5, blocks(&[3])));
+        t.sub_done(0, 5);
+        assert!(t.clear(5, 5, blocks(&[3])));
+        // (Another block, not watched: still not fast. Outside the span: not either.)
+        assert!(!t.clear(5, 5, blocks(&[3, 4])));
+        assert!(!t.clear(5, 5, [Some(3), None].into_iter()));
+        // (A submission handed over and not pre-walked yet: the locked path waits for it.)
+        assert!(!t.clear(6, 5, blocks(&[3])));
+    }
+
+    /// A pending writer of another part of the same block makes the check fall through to the
+    /// locked path (block granularity), which is exact per range and lets the read go on.
+    #[test]
+    fn a_pending_writer_in_the_same_block_falls_through_to_the_exact_path() {
+        let t = track();
+        t.fresh(7, 0);
+        // (Submission 0 writes [0x100, 0x200) of block 7; the read is of [0x8000, 0x8010) of it.)
+        let (writes, read) = ((0x100u64, 0x200u64), (0x8000u64, 0x8010u64));
+        t.raise(7, 0);
+        t.pushed(0, 1, 0);
+        t.walked_to(1);
+        assert!(!t.clear(1, 1, blocks(&[7])));
+        // (The locked path's answer: its exact ranges do not meet, nothing to wait for.)
+        let slow_waits = writes.0 < read.1 && read.0 < writes.1;
+        assert!(!slow_waits);
+        // (Done: the check lets the read go too.)
+        t.sub_done(0, 1);
+        assert!(t.clear(1, 1, blocks(&[7])));
+    }
+
+    /// A submission whose writes the pre-walk could not work out blocks every read until done.
+    #[test]
+    fn an_unknown_submission_blocks_until_it_is_done() {
+        let t = track();
+        t.fresh(1, 0);
+        t.unknown(0);
+        assert!(!t.clear(1, 1, blocks(&[1])));
+        t.pushed(2, 1, 0);
+        t.walked_to(1);
+        assert!(!t.clear(1, 1, blocks(&[1])));
+        t.sub_done(2, 1);
+        assert!(t.clear(1, 1, blocks(&[1])));
+    }
+
+    /// The done number stops at the oldest submission of any queue not done and at what is walked.
+    #[test]
+    fn done_seq_stops_at_the_oldest_pending_of_any_queue() {
+        let t = track();
+        // (Queue 0 submissions 1, 2 and 3 are hand-over numbers 0, 2, 3; queue 1's first is 1.)
+        for (q, n, s) in [(0, 1, 0), (1, 1, 1), (0, 2, 2), (0, 3, 3)] {
+            t.pushed(q, n, s);
+            t.walked_to(s + 1);
+        }
+        assert_eq!(t.done_seq.load(Ordering::Relaxed), 0);
+        t.sub_done(0, 2);
+        assert_eq!(t.done_seq.load(Ordering::Relaxed), 1);
+        t.sub_done(1, 1);
+        assert_eq!(t.done_seq.load(Ordering::Relaxed), 3);
+        t.sub_done(0, 3);
+        assert_eq!(t.done_seq.load(Ordering::Relaxed), 4);
+        // (Never past what the walk has walked, and never back.)
+        t.walked_to(2);
+        assert_eq!(t.done_seq.load(Ordering::Relaxed), 4);
+    }
+
+    struct Sub {
+        q: usize,
+        n: u64,
+        pre: Vec<usize>,
+        walk: Vec<usize>,
+        unknown: bool,
+        walked: bool,
+        done: bool,
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    /// Random runs of the events the runtime makes (hand-over, pre-walk, walk with its writers'
+    /// note and its end, a submission done, a first read that watches, a read) against an exact
+    /// model of the locked path's answer: a read the check lets go is a read whose writers (the
+    /// pre-walk's blocks while not walked, the walk's after, any unknown submission) are all done.
+    #[test]
+    fn fast_none_implies_the_locked_path_goes_on() {
+        const BLOCKS: u64 = 12;
+        let mut let_go = 0;
+        let mut asked = 0;
+        for seed in 1..=300u64 {
+            let mut rng = Rng(seed * 0x9E37_79B9_7F4A_7C15 | 1);
+            let t = track();
+            let mut subs: Vec<Sub> = Vec::new();
+            let (mut pre, mut walked) = (0usize, 0usize);
+            let mut watched = [false; BLOCKS as usize];
+            let mut wq = [0u64; 3];
+            let mut dq = [0u64; 3];
+            for _ in 0..400 {
+                match rng.next(8) {
+                    0 | 1 => {
+                        let nb = rng.next(3);
+                        let pre_b: Vec<usize> = (0..nb).map(|_| rng.next(BLOCKS) as usize).collect();
+                        // (The walk sometimes notes a block the pre-walk did not find: its note, `raise`.)
+                        let mut walk = pre_b.clone();
+                        if rng.next(5) == 0 {
+                            walk.push(rng.next(BLOCKS) as usize);
+                        }
+                        subs.push(Sub { q: rng.next(3) as usize, n: 0, pre: pre_b, walk, unknown: rng.next(10) == 0, walked: false, done: false });
+                    }
+                    2 if pre < subs.len() => {
+                        let (seq, s) = (pre as u64, &subs[pre]);
+                        if s.unknown {
+                            t.unknown(seq);
+                        }
+                        for &b in &s.pre {
+                            if watched[b] {
+                                t.raise(b, seq);
+                            }
+                        }
+                        pre += 1;
+                    }
+                    3 if walked < subs.len() => {
+                        let seq = walked as u64;
+                        let s = &mut subs[walked];
+                        for &b in &s.walk {
+                            if watched[b] {
+                                t.raise(b, seq);
+                            }
+                        }
+                        wq[s.q] += 1;
+                        s.n = wq[s.q];
+                        s.walked = true;
+                        t.pushed(s.q as u32, s.n, seq);
+                        walked += 1;
+                        t.walked_to(walked as u64);
+                    }
+                    4 | 5 => {
+                        let q = rng.next(3) as usize;
+                        if dq[q] < wq[q] {
+                            dq[q] += 1 + rng.next(wq[q] - dq[q]);
+                            for s in subs.iter_mut().filter(|s| s.walked && s.q == q && s.n <= dq[q]) {
+                                s.done = true;
+                            }
+                            t.sub_done(q as u32, dq[q]);
+                        }
+                    }
+                    _ => {
+                        // (A read of one to three blocks, those not watched before watched now.)
+                        let nr = 1 + rng.next(3);
+                        let read: Vec<usize> = (0..nr).map(|_| rng.next(BLOCKS) as usize).collect();
+                        let handed = subs.len() as u64;
+                        let fresh = read.iter().any(|&b| !watched[b]);
+                        let go = t.clear(handed, pre as u64, blocks(&read));
+                        assert!(!(fresh && go), "seed {seed}: a read with a block not watched before was let go");
+                        let strong = subs.iter().filter(|s| s.unknown || (if s.walked { &s.walk } else { &s.pre }).iter().any(|b| read.contains(b))).all(|s| s.done);
+                        asked += 1;
+                        if go {
+                            let_go += 1;
+                            assert!(strong, "seed {seed}: the check let a read of {read:?} go with a writer pending");
+                        }
+                        // (The locked path's watch: the first read of a block, its baseline.)
+                        for &b in &read {
+                            if !watched[b] {
+                                watched[b] = true;
+                                t.fresh(b, handed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(let_go > 0 && let_go < asked, "{let_go} of {asked}");
     }
 }

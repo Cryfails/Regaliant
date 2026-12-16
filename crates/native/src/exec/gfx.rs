@@ -1027,11 +1027,11 @@ impl Exec {
     /// own, as before 2026-11-30 (`DS_NATIVE_EXEC_BATCH=0`: every draw so).
     pub fn draw(&mut self, p: &GfxPipe, vs_rec: &[u32], ps_rec: Option<&[u32]>, t: &Targets, s: &DynState, args: DrawArgs) -> Result<(), String> {
         let at_v = self.ring_alloc(4 * vs_rec.len() as u64)?;
-        unsafe { std::ptr::copy_nonoverlapping(vs_rec.as_ptr() as *const u8, self.ring.ptr.add(at_v as usize), 4 * vs_rec.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(vs_rec.as_ptr() as *const u8, self.rec_ptr().add(at_v as usize), 4 * vs_rec.len()) };
         let at_p = match ps_rec {
             Some(r) => {
                 let a = self.ring_alloc(4 * r.len() as u64)?;
-                unsafe { std::ptr::copy_nonoverlapping(r.as_ptr() as *const u8, self.ring.ptr.add(a as usize), 4 * r.len()) };
+                unsafe { std::ptr::copy_nonoverlapping(r.as_ptr() as *const u8, self.rec_ptr().add(a as usize), 4 * r.len()) };
                 a
             }
             None => 0,
@@ -1077,7 +1077,7 @@ impl Exec {
         let at_p = match ps_rec {
             Some(r) => {
                 let a = self.ring_alloc(4 * r.len() as u64)?;
-                unsafe { std::ptr::copy_nonoverlapping(r.as_ptr() as *const u8, self.ring.ptr.add(a as usize), 4 * r.len()) };
+                unsafe { std::ptr::copy_nonoverlapping(r.as_ptr() as *const u8, self.rec_ptr().add(a as usize), 4 * r.len()) };
                 a
             }
             None => 0,
@@ -1095,9 +1095,11 @@ impl Exec {
             // SAFETY: the ring's `4 * vs_rec.len()` bytes at `a`, ours until the work reading them
             // has run.
             unsafe {
-                let dst = self.ring.ptr.add(a as usize);
-                std::ptr::copy_nonoverlapping(vs_rec.as_ptr() as *const u8, dst, 4 * vs_rec.len());
+                // (The user data first, then the record's rest: each byte written once, front to
+                // back, as the ring in video memory is written across the bus. `n <= vs_rec.len()`.)
+                let dst = self.rec_ptr().add(a as usize);
                 std::ptr::copy_nonoverlapping(u.as_ptr() as *const u8, dst, 4 * n);
+                std::ptr::copy_nonoverlapping(vs_rec.as_ptr().add(n) as *const u8, dst.add(4 * n), 4 * (vs_rec.len() - n));
             }
             self.rec_load_copies(0, a, &mut copies);
             at.push((a / 4) as u32);
@@ -1107,7 +1109,7 @@ impl Exec {
         let tab = self.ring_alloc(4 * (entry * of.len()) as u64)?;
         // SAFETY: as above, the table's bytes.
         unsafe {
-            let w = self.ring.ptr.add(tab as usize) as *mut u32;
+            let w = self.rec_ptr().add(tab as usize) as *mut u32;
             for (j, &r) in of.iter().enumerate() {
                 std::ptr::write_unaligned(w.add(entry * j), at[r as usize]);
                 std::ptr::write_unaligned(w.add(entry * j + 1), (at_p / 4) as u32);

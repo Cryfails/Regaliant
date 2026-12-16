@@ -56,6 +56,11 @@ pub struct Gpu {
     /// A second queue of that family (where it has two), on which the executor's lanes are joined
     /// (`Exec::join`): its submissions wait for both lanes and hold neither lane's queue.
     pub jqueue: Option<vk::Queue>,
+    /// The queue of the executor's sparse binds where the device has one beside the graphics
+    /// queue's (`bind_queue_from`; `DS_NATIVE_BIND_QUEUE=0`: None); `bind_queue` is the one to use.
+    pub bqueue: Option<vk::Queue>,
+    /// Which queue the binds go on and why (`bind_queue_from`), for the log once.
+    pub bqueue_said: String,
     pub share_families: Vec<u32>,
     pub name: String,
     /// Every Vulkan device the loader listed, with what each lacks (`Gpu::new`'s pick).
@@ -226,6 +231,19 @@ impl Budget {
         let props = p2.memory_properties;
         let i = (0..props.memory_heap_count as usize).filter(|&i| props.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|&i| props.memory_heaps[i].size)?;
         Some((budget.heap_usage[i], props.memory_heaps[i].size))
+    }
+
+    /// This process's usage and budget of every heap, bytes, by heap index (None without
+    /// VK_EXT_memory_budget): the form `rec_place` takes.
+    pub fn heaps(&self) -> Option<Vec<(u64, u64)>> {
+        if !self.on {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut p2) };
+        let n = p2.memory_properties.memory_heap_count as usize;
+        Some((0..n).map(|i| (budget.heap_usage[i], budget.heap_budget[i])).collect())
     }
 
     fn heap(&self, local: bool) -> Option<(u64, u64)> {
@@ -433,6 +451,71 @@ fn system_type_in(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32) -> Option
     (0..mem.memory_type_count).filter(ok).find(|&i| !mem.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)).or_else(|| (0..mem.memory_type_count).find(ok))
 }
 
+/// Where the executor's record ring lives (`rec_place`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecPlace {
+    /// The records written straight into memory type `.0`: device-local, host-visible and
+    /// coherent, so the shaders read them at video memory's speed with no copy.
+    InPlace(u32),
+    /// The records written in system memory and copied to video memory by the GPU (the form
+    /// before), and why not in place.
+    Copy(&'static str),
+}
+
+/// How many rings the CPU-visible video memory heap must hold to be taken for the records: the
+/// 256 MiB window of a card without a resizable BAR is not (the ring is 128 MiB).
+pub const REC_HEAP_RINGS: u64 = 16;
+/// How many rings of the heap's budget must be free (`VK_EXT_memory_budget`).
+pub const REC_BUDGET_RINGS: u64 = 2;
+
+/// The place for a record ring of `ring` bytes by what the device reports: `mem` its memory
+/// types and heaps, `budget` each heap's (usage, budget) where VK_EXT_memory_budget is on,
+/// `type_bits` the memory types a buffer with the ring's usage can take. In place only in a
+/// device-local, host-visible, coherent type of such a type whose heap holds at least
+/// `REC_HEAP_RINGS` rings and, with the budget known, has `REC_BUDGET_RINGS` rings of it free. A
+/// card is never named: a resizable BAR, a unified memory device and a card with only the small
+/// window report themselves through these.
+pub fn rec_place(mem: &vk::PhysicalDeviceMemoryProperties, budget: Option<&[(u64, u64)]>, type_bits: u32, ring: u64) -> RecPlace {
+    use vk::MemoryPropertyFlags as F;
+    let (mut seen, mut coherent, mut big) = (false, false, false);
+    for i in 0..mem.memory_type_count.min(32) {
+        if type_bits & (1 << i) == 0 {
+            continue;
+        }
+        let t = mem.memory_types[i as usize];
+        if !t.property_flags.contains(F::DEVICE_LOCAL | F::HOST_VISIBLE) || t.property_flags.intersects(F::LAZILY_ALLOCATED | F::PROTECTED) {
+            continue;
+        }
+        seen = true;
+        if !t.property_flags.contains(F::HOST_COHERENT) {
+            continue;
+        }
+        coherent = true;
+        let h = t.heap_index as usize;
+        if h >= mem.memory_heap_count as usize || mem.memory_heaps[h].size < ring.saturating_mul(REC_HEAP_RINGS) {
+            continue;
+        }
+        big = true;
+        if let Some(b) = budget {
+            // (A heap the report leaves out is a budget unknown: taken as short.)
+            match b.get(h) {
+                Some(&(usage, limit)) if limit.saturating_sub(usage) >= ring.saturating_mul(REC_BUDGET_RINGS) => {}
+                _ => continue,
+            }
+        }
+        return RecPlace::InPlace(i);
+    }
+    RecPlace::Copy(if !seen {
+        "no device-local host-visible memory type"
+    } else if !coherent {
+        "not coherent"
+    } else if !big {
+        "the CPU-visible video memory is the small window"
+    } else {
+        "the video memory budget is short"
+    })
+}
+
 fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
     r.map_err(|e| format!("{what}: {e:?}"))
 }
@@ -459,6 +542,7 @@ static QUEUE_NAMES: std::sync::Mutex<Vec<(u64, &'static str)>> = std::sync::Mute
 const Q_EXEC: &str = "the executor's queue";
 const Q_COMPUTE: &str = "the compute queue";
 const Q_JOIN: &str = "the second compute queue";
+const Q_BIND: &str = "the bind queue";
 
 /// The device is made with AMD's frame generation swapchain's three queues (`Gpu::fg_queues`):
 /// set by the runtime where that library is in the upscalers folder, before the device is made.
@@ -499,6 +583,44 @@ fn fg_queues_from(families: &[vk::QueueFamilyProperties], counts: &mut Vec<(u32,
     Ok([present, acquire, compute])
 }
 
+/// `DS_NATIVE_BIND_QUEUE=0`: the executor's sparse binds stay on the graphics queue (`Gpu::bqueue`
+/// None), the A/B arm of the bind queue; on by default.
+fn bind_queue_on() -> bool {
+    std::env::var("DS_NATIVE_BIND_QUEUE").ok().as_deref() != Some("0")
+}
+
+/// The queue of its own for the executor's sparse binds (`Gpu::bind_queue`), from the device's
+/// reported families (device facts only, no card or vendor keyed): the graphics family's next free
+/// queue (`counts`: the queues already taken by family, which takes this one), else a family with
+/// `SPARSE_BINDING` and no `GRAPHICS` bit that has a free queue (the lanes' compute family
+/// among them: its queues taken in `counts` are the compute lane's and the join's), as
+/// (family, index in it); None where neither has one (the named fallback: the binds stay on the
+/// graphics queue). Every queue needs `SPARSE_BINDING` (`vkQueueBindSparse`'s queue). A queue of
+/// another family than the resources' is allowed: a sparse bind is not an access that needs a
+/// queue family's ownership, the spec says "As no operation to vkQueueBindSparse causes any
+/// pipeline stage to access memory" (Sparse Resource API, binding resource memory), and the
+/// work using the pages waits for the bind's timeline value in any case (`Exec::flush_lane`).
+fn bind_queue_from(families: &[vk::QueueFamilyProperties], counts: &mut Vec<(u32, u32)>, graphics: u32) -> Option<(u32, u32)> {
+    let sparse = vk::QueueFlags::SPARSE_BINDING;
+    let used = |c: &[(u32, u32)], f: u32| c.iter().find(|q| q.0 == f).map_or(0, |q| q.1);
+    let free = |c: &[(u32, u32)], f: u32| families.get(f as usize).is_some_and(|p| p.queue_flags.contains(sparse) && p.queue_count > used(c, f));
+    let f = if free(counts, graphics) && families[graphics as usize].queue_flags.contains(vk::QueueFlags::GRAPHICS) {
+        graphics
+    } else {
+        (0..families.len() as u32).find(|&f| f != graphics && !families[f as usize].queue_flags.contains(vk::QueueFlags::GRAPHICS) && free(counts, f))?
+    };
+    match counts.iter_mut().find(|q| q.0 == f) {
+        Some(q) => {
+            q.1 += 1;
+            Some((f, q.1 - 1))
+        }
+        None => {
+            counts.push((f, 1));
+            Some((f, 0))
+        }
+    }
+}
+
 /// What `q` is to native (None: none of its queues).
 pub fn queue_name(q: vk::Queue) -> Option<&'static str> {
     use ash::vk::Handle;
@@ -514,7 +636,7 @@ pub fn device_wait_queues() -> Vec<(vk::Queue, bool)> {
     use ash::vk::Handle;
     QUEUE_NAMES
         .lock()
-        .map(|v| v.iter().filter(|x| x.1 != Q_COMPUTE && x.1 != Q_JOIN).map(|x| (vk::Queue::from_raw(x.0), x.1 == Q_EXEC)).collect())
+        .map(|v| v.iter().filter(|x| x.1 != Q_COMPUTE && x.1 != Q_JOIN).map(|x| (vk::Queue::from_raw(x.0), x.1 == Q_EXEC || x.1 == Q_BIND)).collect())
         .unwrap_or_default()
 }
 
@@ -1394,6 +1516,9 @@ impl Mirror {
         self.bound.get(w).is_some_and(|x| x & b != 0)
             && self.limbo_bits.get(w).map_or(true, |x| x & b == 0)
             && !self.pending.contains(p * self.page)
+            // (A claim whose bind went out early, `Exec::bind_ahead`, still waits for its fill in
+            // the submission that takes it: `zero` is empty between windows, so this scan is free.)
+            && (self.zero.is_empty() || !self.zero.contains(&p))
     }
 
     /// The pages bound now and not given back (indices from the mirror's base).
@@ -1465,7 +1590,7 @@ impl Mirror {
         let fence = vkr(unsafe { gpu.device.create_fence(&vk::FenceCreateInfo::default(), None) }, "fence")?;
         let r = {
             let _q = queue_lock();
-            unsafe { gpu.device.queue_bind_sparse(gpu.queue, &info, fence) }
+            unsafe { gpu.device.queue_bind_sparse(gpu.bind_queue(), &info, fence) }
         }
         .and_then(|_| unsafe { gpu.device.wait_for_fences(&[fence], true, 10_000_000_000) });
         unsafe { gpu.device.destroy_fence(fence, None) };
@@ -1485,7 +1610,7 @@ impl Mirror {
         vkr(
             {
                 let _q = queue_lock();
-                unsafe { gpu.device.queue_bind_sparse(gpu.queue, &info, vk::Fence::null()) }
+                unsafe { gpu.device.queue_bind_sparse(gpu.bind_queue(), &info, vk::Fence::null()) }
             },
             "bind sparse",
         )?;
@@ -1553,7 +1678,7 @@ impl Mirror {
         let fence = vkr(unsafe { gpu.device.create_fence(&vk::FenceCreateInfo::default(), None) }, "fence")?;
         let r = {
             let _q = queue_lock();
-            unsafe { gpu.device.queue_bind_sparse(gpu.queue, &info, fence) }
+            unsafe { gpu.device.queue_bind_sparse(gpu.bind_queue(), &info, fence) }
         }
         .and_then(|_| unsafe { gpu.device.wait_for_fences(&[fence], true, 10_000_000_000) });
         unsafe { gpu.device.destroy_fence(fence, None) };
@@ -1676,6 +1801,21 @@ pub(crate) mod pending_bind_tests {
         m.bound[(p / 64) as usize] |= 1 << (p % 64);
         m.zero.push(p);
         offset
+    }
+
+    /// A claim whose bind went out early (`take_binds` before the window's end) may not be given
+    /// back until its fill is taken, as before the early bind (the pending bind held it).
+    #[test]
+    fn an_early_bind_does_not_free_a_claim_from_its_fill() {
+        let mut m = resident(2, false);
+        assert!(m.unclaim(&[0]).is_empty());
+        retake(&mut m, 0);
+        assert!(!m.can_retire(0));
+        assert!(m.take_binds().is_some());
+        assert!(!m.can_retire(0));
+        assert_eq!(m.take_zero_fills(), [(0, PAGE)]);
+        assert!(m.can_retire(0));
+        assert!(m.can_retire(1));
     }
 
     #[test]
@@ -2642,6 +2782,14 @@ fn prepared_pipelines_keep_the_same_device_even_when_maintenance8_is_available()
 }
 
 impl Gpu {
+    /// The queue the executor's sparse binds go on: `bqueue` where the device gave one, else the
+    /// graphics queue (the named fallback, as before the bind queue). Every native bind uses it
+    /// (`Submitter`, `Mirror::bind`, `bind_signal`, `bind_host`), so `BindOrder::chain` still
+    /// orders them, and each call is under `queue_lock`.
+    pub fn bind_queue(&self) -> vk::Queue {
+        self.bqueue.unwrap_or(self.queue)
+    }
+
     /// The device (`pick_device`), with the native modules' features.
     pub fn new() -> Result<Gpu, String> {
         Self::new_with(None)
@@ -3384,6 +3532,17 @@ impl Gpu {
                 Err(e) => (None, e),
             }
         };
+        // (The sparse binds' queue of its own, after every other queue is counted.)
+        let (bq_at, bqueue_said) = if !sparse_ok {
+            (None, "no sparse binding: no binds".to_string())
+        } else if !bind_queue_on() {
+            (None, "DS_NATIVE_BIND_QUEUE=0: the graphics queue".to_string())
+        } else {
+            match bind_queue_from(&families, &mut counts, family) {
+                Some((f, i)) => (Some((f, i)), format!("a queue of its own: family {f}, index {i}")),
+                None => (None, "the device has no free queue with sparse binding: the graphics queue".to_string()),
+            }
+        };
         let prios: Vec<Vec<f32>> = counts.iter().map(|&(_, n)| vec![1.0f32; n as usize]).collect();
         let qinfo: Vec<vk::DeviceQueueCreateInfo> = counts.iter().zip(&prios).filter(|(c, _)| c.1 > 0 && !offline()).map(|(c, p)| vk::DeviceQueueCreateInfo::default().queue_family_index(c.0).queue_priorities(p)).collect();
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_features(&features).enabled_extension_names(&ext_names).push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
@@ -3499,10 +3658,12 @@ impl Gpu {
         let wait_idle_proxy = extras.filter(|_| extras_on).and_then(|x| unsafe { (x.proxies.1)(device.handle(), c"vkDeviceWaitIdle".as_ptr()) }).map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkDeviceWaitIdle>(f) });
         let cqueue = cfam.map(|c| unsafe { device.get_device_queue(c, 0) });
         let jqueue = cfam.filter(|_| cq2).map(|c| unsafe { device.get_device_queue(c, 1) });
+        // SAFETY: a queue the device was made with (`bind_queue_from` took it in `counts`).
+        let bqueue = bq_at.filter(|_| !offline()).map(|(f, i)| unsafe { device.get_device_queue(f, i) });
         if let Ok(mut v) = QUEUE_NAMES.lock() {
             use ash::vk::Handle;
             v.clear();
-            v.extend([(Some(queue), Q_EXEC), (pqueue, "the presenter's queue"), (cqueue, Q_COMPUTE), (jqueue, Q_JOIN)].into_iter().filter_map(|(q, n)| q.map(|q| (q.as_raw(), n))));
+            v.extend([(Some(queue), Q_EXEC), (pqueue, "the presenter's queue"), (cqueue, Q_COMPUTE), (jqueue, Q_JOIN), (bqueue, Q_BIND)].into_iter().filter_map(|(q, n)| q.map(|q| (q.as_raw(), n))));
             if let Some(f) = &fg_queues {
                 v.extend([(f[0].2.as_raw(), "AMD frame generation's present queue"), (f[1].2.as_raw(), "AMD frame generation's image acquire queue"), (f[2].2.as_raw(), "AMD frame generation's async compute queue")]);
             }
@@ -3542,7 +3703,7 @@ impl Gpu {
             (None, gpl_said)
         };
         let m5_fns = (want_m5 && want_r2).then(|| ash::khr::maintenance5::Device::new(&instance, &device));
-        Ok(Gpu { maintenance8, _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>(), format!("{}{}", if want_r2 { "-r2" } else if robust1 { "-r1" } else { "" }, if req32.is_empty() { String::new() } else { format!("-s{:x}", req32.as_raw()) })), subgroup_size, sparse: sparse_ok, sparse_space: props.limits.sparse_address_space_size, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, hdr_md, fse, extras_on, extras_said, asks_on, asks_said, wait_idle_proxy, pqueue, fg_queues, fg_queues_said, memory_budget, pageable: want_pageable, robust: if want_r2 { 2 } else { robust1 as u8 }, m5: m5_fns, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
+        Ok(Gpu { maintenance8, _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, bqueue, bqueue_said, share_families, name, devices, driver_id: format!("{:08x}-{}{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>(), format!("{}{}", if want_r2 { "-r2" } else if robust1 { "-r1" } else { "" }, if req32.is_empty() { String::new() } else { format!("-s{:x}", req32.as_raw()) })), subgroup_size, sparse: sparse_ok, sparse_space: props.limits.sparse_address_space_size, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, hdr_md, fse, extras_on, extras_said, asks_on, asks_said, wait_idle_proxy, pqueue, fg_queues, fg_queues_said, memory_budget, pageable: want_pageable, robust: if want_r2 { 2 } else { robust1 as u8 }, m5: m5_fns, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
     }
 
     /// vkDeviceWaitIdle, through an upscaler SDK's proxy where it has the device (`Extras`: its
@@ -3661,6 +3822,52 @@ impl Gpu {
             let f = self.mem.memory_types[i as usize].property_flags;
             req.memory_type_bits & (1 << i) != 0 && f.contains(hv) && !f.intersects(vk::MemoryPropertyFlags::DEVICE_LOCAL)
         })
+    }
+
+    /// Where the record ring of `ring` bytes goes on this device (`rec_place`), by the memory
+    /// types a buffer with `buffer`'s usage can take (a probe buffer, as `system_copy_type`).
+    pub fn rec_ring_place(&self, ring: u64) -> RecPlace {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::UNIFORM_BUFFER;
+        let ci = vk::BufferCreateInfo::default().size(1 << 16).usage(usage);
+        let ci = if self.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.share_families) } else { ci };
+        let Ok(b) = (unsafe { self.device.create_buffer(&ci, None) }) else { return RecPlace::Copy("the probe buffer was refused") };
+        let req = unsafe { self.device.get_buffer_memory_requirements(b) };
+        unsafe { self.device.destroy_buffer(b, None) };
+        let heaps = self.budget().heaps();
+        rec_place(&self.mem, heaps.as_deref(), req.memory_type_bits, ring)
+    }
+
+    /// A mapped buffer of `size` bytes in memory type `mt` (`rec_ring_place`'s: device-local,
+    /// host-visible, coherent), as `buffer` makes one, never taken in system memory in its place:
+    /// the record ring the CPU writes in place. The CPU only writes it (write-combined).
+    #[track_caller]
+    pub fn buffer_rec(&self, size: u64, mt: u32) -> Result<Buffer, String> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::UNIFORM_BUFFER;
+        let ci = vk::BufferCreateInfo::default().size(size.max(4)).usage(usage);
+        let ci = if self.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.share_families) } else { ci };
+        let buffer = vkr(unsafe { self.device.create_buffer(&ci, None) }, "buffer")?;
+        let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+        let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        if mt >= self.mem.memory_type_count || req.memory_type_bits & (1 << mt) == 0 || !self.mem.memory_types[mt as usize].property_flags.contains(want) {
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            return Err("the record ring's memory type does not take the buffer".into());
+        }
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let memory = match vkr(alloc(&self.device, &vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt).push_next(&mut flags)), "memory") {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(e);
+            }
+        };
+        vkr(unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }, "bind")?;
+        let at = std::panic::Location::caller();
+        buf_note(memory, true, req.size, true, Some(at));
+        crate::addrbook::name_of(buffer, || crate::addrbook::Name::Buffer { bytes: req.size, at });
+        crate::addrbook::name_of(memory, || crate::addrbook::Name::Buffer { bytes: req.size, at });
+        let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
+        let ptr = vkr(unsafe { self.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }, "map")? as *mut u8;
+        Ok(Buffer { buffer, memory, address, size, ptr })
     }
 
     #[track_caller]
@@ -4747,4 +4954,184 @@ mod decl_tests {
 fn pre_turing_nvidia(instance: &ash::Instance, pick: vk::PhysicalDevice) -> bool {
     let pr = unsafe { instance.get_physical_device_properties(pick) };
     pr.vendor_id == 0x10de && pr.device_id < 0x1e00 && !(0x1db0..=0x1dbf).contains(&pr.device_id)
+}
+
+#[cfg(test)]
+mod bind_queue_tests {
+    use super::bind_queue_from;
+    use ash::vk;
+
+    fn fam(flags: vk::QueueFlags, n: u32) -> vk::QueueFamilyProperties {
+        vk::QueueFamilyProperties { queue_flags: flags, queue_count: n, ..Default::default() }
+    }
+
+    #[allow(non_snake_case)]
+    fn G() -> vk::QueueFlags {
+        vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER | vk::QueueFlags::SPARSE_BINDING
+    }
+
+    #[allow(non_snake_case)]
+    fn C() -> vk::QueueFlags {
+        vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER | vk::QueueFlags::SPARSE_BINDING
+    }
+
+    /// A made-up 16-queue graphics family (the executor's queue and the presenter's taken):
+    /// the next index of the same family, counted in `counts`.
+    #[test]
+    fn many_graphics_queues_give_the_next_index_of_that_family() {
+        let f = [fam(G(), 16), fam(C(), 8)];
+        let mut counts = vec![(0, 2), (1, 2)];
+        assert_eq!(bind_queue_from(&f, &mut counts, 0), Some((0, 2)));
+        assert_eq!(counts, [(0, 3), (1, 2)]);
+        // (A second ask takes the next one.)
+        assert_eq!(bind_queue_from(&f, &mut counts, 0), Some((0, 3)));
+    }
+
+    /// A made-up AMD-like report: one graphics queue (taken), a compute family with sparse binding
+    /// whose first two queues are the lanes' and the join's: its third.
+    #[test]
+    fn one_graphics_queue_takes_a_compute_familys_free_one() {
+        let f = [fam(G(), 1), fam(C(), 4), fam(vk::QueueFlags::TRANSFER, 2)];
+        let mut counts = vec![(0, 1), (1, 2)];
+        assert_eq!(bind_queue_from(&f, &mut counts, 0), Some((1, 2)));
+        assert_eq!(counts, [(0, 1), (1, 3)]);
+        // (No lanes: that family not in `counts` yet.)
+        let mut counts = vec![(0, 1)];
+        assert_eq!(bind_queue_from(&f, &mut counts, 0), Some((1, 0)));
+        assert_eq!(counts, [(0, 1), (1, 1)]);
+    }
+
+    /// One family with one queue, taken: None (the graphics queue stays the binds' queue).
+    #[test]
+    fn a_single_family_with_one_queue_gives_none() {
+        let f = [fam(G(), 1)];
+        let mut counts = vec![(0, 1)];
+        assert_eq!(bind_queue_from(&f, &mut counts, 0), None);
+        assert_eq!(counts, [(0, 1)]);
+    }
+
+    /// No other family has sparse binding (or all its queues are taken): None, counts unchanged.
+    #[test]
+    fn no_sparse_binding_elsewhere_gives_none() {
+        let no_sparse = vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER;
+        let f = [fam(G(), 1), fam(no_sparse, 4), fam(vk::QueueFlags::TRANSFER, 2)];
+        let mut counts = vec![(0, 1), (1, 2)];
+        assert_eq!(bind_queue_from(&f, &mut counts, 0), None);
+        assert_eq!(counts, [(0, 1), (1, 2)]);
+        let f = [fam(G(), 1), fam(C(), 2)];
+        let mut counts = vec![(0, 1), (1, 2)];
+        assert_eq!(bind_queue_from(&f, &mut counts, 0), None);
+    }
+
+    /// A graphics family whose queues lack sparse binding is never the bind queue's family.
+    #[test]
+    fn a_graphics_family_without_sparse_binding_is_not_used() {
+        let g = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
+        let f = [fam(g, 4), fam(C(), 2)];
+        let mut counts = vec![(0, 1)];
+        assert_eq!(bind_queue_from(&f, &mut counts, 0), Some((1, 0)));
+    }
+}
+
+#[cfg(test)]
+mod rec_place_tests {
+    use super::{RecPlace, rec_place};
+    use ash::vk;
+    use vk::MemoryPropertyFlags as F;
+
+    const RING: u64 = 128 << 20;
+
+    /// A made-up device report: the types as (flags, heap), the heaps' sizes.
+    fn report(types: &[(F, u32)], heaps: &[u64]) -> vk::PhysicalDeviceMemoryProperties {
+        let mut m = vk::PhysicalDeviceMemoryProperties::default();
+        m.memory_type_count = types.len() as u32;
+        for (i, &(f, h)) in types.iter().enumerate() {
+            m.memory_types[i] = vk::MemoryType { property_flags: f, heap_index: h };
+        }
+        m.memory_heap_count = heaps.len() as u32;
+        for (i, &s) in heaps.iter().enumerate() {
+            m.memory_heaps[i] = vk::MemoryHeap { size: s, flags: vk::MemoryHeapFlags::empty() };
+        }
+        m
+    }
+
+    fn dl() -> F {
+        F::DEVICE_LOCAL
+    }
+    fn dlhv() -> F {
+        F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT
+    }
+    fn hv() -> F {
+        F::HOST_VISIBLE | F::HOST_COHERENT
+    }
+
+    #[test]
+    fn a_resizable_bar_card_is_in_place() {
+        // video memory, system memory, and the CPU-visible video memory the size of the card
+        let m = report(&[(dl(), 0), (hv(), 1), (dlhv(), 2)], &[16 << 30, 32 << 30, 16 << 30]);
+        let b = [(1 << 30, 15 << 30), (0, 30 << 30), (1 << 30, 15 << 30)];
+        assert_eq!(rec_place(&m, Some(&b), 0b111, RING), RecPlace::InPlace(2));
+        assert_eq!(rec_place(&m, None, 0b111, RING), RecPlace::InPlace(2));
+    }
+
+    #[test]
+    fn the_small_window_is_a_copy() {
+        let m = report(&[(dl(), 0), (hv(), 1), (dlhv(), 2)], &[16 << 30, 32 << 30, 256 << 20]);
+        assert_eq!(rec_place(&m, None, 0b111, RING), RecPlace::Copy("the CPU-visible video memory is the small window"));
+        // exactly 16 rings is enough, one byte less is not
+        let m = report(&[(dlhv(), 0)], &[16 * RING]);
+        assert_eq!(rec_place(&m, None, 1, RING), RecPlace::InPlace(0));
+        let m = report(&[(dlhv(), 0)], &[16 * RING - 1]);
+        assert!(matches!(rec_place(&m, None, 1, RING), RecPlace::Copy(_)));
+    }
+
+    #[test]
+    fn a_unified_memory_device_is_in_place() {
+        // one heap, every type device-local and host-visible
+        let m = report(&[(dlhv(), 0), (dlhv() | F::HOST_CACHED, 0)], &[24 << 30]);
+        assert_eq!(rec_place(&m, None, 0b11, RING), RecPlace::InPlace(0));
+        assert_eq!(rec_place(&m, Some(&[(4 << 30, 20 << 30)]), 0b11, RING), RecPlace::InPlace(0));
+    }
+
+    #[test]
+    fn a_type_that_is_not_coherent_is_a_copy() {
+        let m = report(&[(dl(), 0), (F::DEVICE_LOCAL | F::HOST_VISIBLE, 1)], &[16 << 30, 16 << 30]);
+        assert_eq!(rec_place(&m, None, 0b11, RING), RecPlace::Copy("not coherent"));
+    }
+
+    #[test]
+    fn a_short_budget_is_a_copy() {
+        let m = report(&[(dl(), 0), (dlhv(), 1)], &[16 << 30, 16 << 30]);
+        // under two rings free
+        let b = [(0, 16 << 30), (16 << 30, (16 << 30) + 2 * RING - 1)];
+        assert_eq!(rec_place(&m, Some(&b), 0b11, RING), RecPlace::Copy("the video memory budget is short"));
+        let b = [(0, 16 << 30), (16 << 30, (16 << 30) + 2 * RING)];
+        assert_eq!(rec_place(&m, Some(&b), 0b11, RING), RecPlace::InPlace(1));
+        // usage past the budget does not wrap
+        let b = [(0, 16 << 30), (20 << 30, 16 << 30)];
+        assert!(matches!(rec_place(&m, Some(&b), 0b11, RING), RecPlace::Copy(_)));
+        // a heap the report leaves out
+        assert!(matches!(rec_place(&m, Some(&[(0, 16 << 30)]), 0b11, RING), RecPlace::Copy(_)));
+    }
+
+    #[test]
+    fn no_such_type_is_a_copy() {
+        let m = report(&[(dl(), 0), (hv(), 1)], &[16 << 30, 32 << 30]);
+        assert_eq!(rec_place(&m, None, 0b11, RING), RecPlace::Copy("no device-local host-visible memory type"));
+        assert_eq!(rec_place(&report(&[], &[]), None, 0, RING), RecPlace::Copy("no device-local host-visible memory type"));
+    }
+
+    #[test]
+    fn a_type_outside_the_buffers_type_bits_is_a_copy() {
+        let m = report(&[(dl(), 0), (dlhv(), 1)], &[16 << 30, 16 << 30]);
+        assert_eq!(rec_place(&m, None, 0b01, RING), RecPlace::Copy("no device-local host-visible memory type"));
+        assert_eq!(rec_place(&m, None, 0b10, RING), RecPlace::InPlace(1));
+    }
+
+    #[test]
+    fn the_first_type_that_passes_is_taken() {
+        // the first is the small window, the second the whole card's
+        let m = report(&[(dlhv(), 0), (dlhv(), 1)], &[256 << 20, 16 << 30]);
+        assert_eq!(rec_place(&m, None, 0b11, RING), RecPlace::InPlace(1));
+    }
 }

@@ -718,6 +718,43 @@ fn join_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_LANES").ok().as_deref() == Some("1") && std::env::var("DS_NATIVE_LANES_JOIN").ok().as_deref() != Some("0"))
 }
 
+/// Binds `Exec::bind_ahead` sent early (counted, reported with the submission thread's interval).
+pub static BINDS_AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `DS_NATIVE_BIND_AHEAD=0`: the claims' bind only at the window's end (`Exec::flush_lane`), as
+/// before 2026-12-16 (the A/B arm of the early bind); on by default.
+fn bind_ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_BIND_AHEAD").ok().as_deref() != Some("0"))
+}
+
+/// The bind queue's early send (`Exec::bind_ahead`): the claims of a submission window go out in one
+/// bind at its end (`flush`), after the whole recording, and the submission then waits for it. The
+/// window's first claims go out at once instead, on the bind queue, so the bind runs while the
+/// rest is recorded; the later claims ride the flush's bind as before (neighbouring runs merge
+/// there). At most one early bind a window.
+#[derive(Default, Debug)]
+struct BindWindow {
+    sent: bool,
+}
+
+impl BindWindow {
+    /// Whether a bind may go out early: with the submission thread, binds waiting, and none sent
+    /// early in this window.
+    fn allow(&self, thread: bool, pending: bool) -> bool {
+        thread && pending && !self.sent
+    }
+
+    fn sent(&mut self) {
+        self.sent = true;
+    }
+
+    /// The window ended (`flush`).
+    fn reset(&mut self) {
+        self.sent = false;
+    }
+}
+
 /// The lanes' join (`join_on`): its timeline and the last value submitted.
 struct Join {
     sem: vk::Semaphore,
@@ -747,12 +784,6 @@ pub(crate) fn state_sig(s: &gfx::DynState) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     format!("{s:?}").hash(&mut h);
     h.finish()
-}
-
-/// `DS_NATIVE_RING_VRAM=1`: the records' ring in mapped video memory (`Gpu::buffer_vram_mapped`).
-fn ring_vram_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_RING_VRAM").ok().as_deref() == Some("1"))
 }
 
 /// The executor's queue operations, its submissions and the mirror's sparse binds, done in order on
@@ -795,12 +826,69 @@ impl BindKind {
 struct BindOrder {
     latest: Option<(vk::Semaphore, u64, BindKind)>,
     pending: bool,
+    /// The newest bind's proof record (`Ahead`), set by `note_ahead`.
+    ahead: Option<(vk::Semaphore, u64, Ahead)>,
+}
+
+/// Why the submission thread waits on the CPU for a bind (the bind queue's proof counter): the
+/// newest graphics submission queued before the bind (`work`) and whether it was still running when
+/// the bind call returned (`pending`). A bind that is slow only because the driver runs it behind
+/// the graphics work queued ahead of it shows `pending` at the call and `work` passed by the time
+/// the host wait ends (`BindProof`).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Ahead {
+    work: Option<(vk::Semaphore, u64)>,
+    pending: bool,
+}
+
+/// The proof counter's counts for a reporting interval: host waits made for a bind (`waited`),
+/// those whose graphics work ahead was still pending when the bind call returned (`pending`), and
+/// of those the ones where that work had passed when the wait ended (`after`: the bind passed only
+/// after the work ahead did). `after` close to `pending` proves the driver runs binds behind the
+/// graphics work queued before them; the bind queue is then the fix, else it is the wrong one.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct BindProof {
+    waited: u64,
+    pending: u64,
+    after: u64,
+}
+
+impl BindProof {
+    /// A host wait for a bind with `ahead` ended; `work_passed` is whether its work ahead had
+    /// passed by then.
+    fn note(&mut self, ahead: Ahead, work_passed: bool) {
+        self.waited += 1;
+        if ahead.pending {
+            self.pending += 1;
+            if work_passed {
+                self.after += 1;
+            }
+        }
+    }
+}
+
+fn bind_proof_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_BIND_PROOF").ok().as_deref() != Some("0"))
+}
+
+/// Whether `sem` has passed `value` (a lost device's all-ones value is not a pass).
+fn counter_passed(device: &ash::Device, sem: vk::Semaphore, value: u64) -> bool {
+    unsafe { device.get_semaphore_counter_value(sem) }.is_ok_and(|c| c >= value && c != u64::MAX)
 }
 
 impl BindOrder {
     fn submitted(&mut self, sem: vk::Semaphore, value: u64, kind: BindKind) {
         self.latest = Some((sem, value, kind));
         self.pending = true;
+    }
+
+    fn note_ahead(&mut self, sem: vk::Semaphore, value: u64, a: Ahead) {
+        self.ahead = Some((sem, value, a));
+    }
+
+    fn ahead_of(&self, sem: vk::Semaphore, value: u64) -> Option<Ahead> {
+        self.ahead.filter(|&(s, v, _)| (s, v) == (sem, value)).map(|(_, _, a)| a)
     }
 
     fn kind(&self, sem: vk::Semaphore, value: u64) -> Option<BindKind> {
@@ -857,6 +945,7 @@ struct SubmitInterval {
     mixed: BindCounts,
     calls: u64,
     pairs: u64,
+    proof: BindProof,
 }
 
 impl SubmitInterval {
@@ -871,9 +960,10 @@ impl SubmitInterval {
     fn report(&mut self, flip: u64) {
         let s = std::mem::take(self);
         let line = format!(
-            "native exec: 600 flips through {flip}, sparse host waits: mirror {} ({:.3} ms), image {} ({:.3} ms), mixed {} ({:.3} ms), GPU waits mirror/image/mixed {}/{}/{}, vkQueueSubmit calls {} ({} pairs)",
+            "native exec: 600 flips through {flip}, sparse host waits: mirror {} ({:.3} ms), image {} ({:.3} ms), mixed {} ({:.3} ms), GPU waits mirror/image/mixed {}/{}/{}, vkQueueSubmit calls {} ({} pairs), binds waited {}, work ahead at the call {}, passed only after it {}, binds sent ahead {}",
             s.mirror.host, s.mirror.ns as f64 / 1e6, s.image.host, s.image.ns as f64 / 1e6,
             s.mixed.host, s.mixed.ns as f64 / 1e6, s.mirror.gpu, s.image.gpu, s.mixed.gpu, s.calls, s.pairs,
+            s.proof.waited, s.proof.pending, s.proof.after, BINDS_AHEAD.swap(0, std::sync::atomic::Ordering::Relaxed),
         );
         if let Some(log) = crate::gpu::LOG.get() {
             log(&line);
@@ -1046,7 +1136,7 @@ struct Submitter {
 }
 
 impl Submitter {
-    fn start(device: ash::Device, bind_queue: vk::Queue, lanes: Option<[vk::Semaphore; 2]>) -> Result<Submitter, String> {
+    fn start(device: ash::Device, bind_queue: vk::Queue, gfx_queue: vk::Queue, lanes: Option<[vk::Semaphore; 2]>) -> Result<Submitter, String> {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::{Arc, Mutex};
         let (tx, rx) = std::sync::mpsc::channel::<QOp>();
@@ -1069,6 +1159,11 @@ impl Submitter {
                 let pair = std::env::var("DS_NATIVE_SUBMIT_PAIR").ok().as_deref() == Some("1");
                 let mut binds = BindOrder::default();
                 let mut interval = SubmitInterval::default();
+                // (The bind proof counter: the last graphics submission queued, and the counts
+                // kept apart from `interval` while a wait's closure holds it.)
+                let proof_on = bind_proof_on();
+                let mut last_gfx: Option<(vk::Semaphore, u64)> = None;
+                let mut proof = BindProof::default();
                 // Reuse the wait arrays across driver calls. A GPU wait should
                 // not add three allocations to each mirror submission.
                 let mut wait_handles = Vec::with_capacity(3);
@@ -1091,6 +1186,7 @@ impl Submitter {
                     let mut consumed = 1;
                     let r = match op {
                         QOp::Report(flip) => {
+                            interval.proof = std::mem::take(&mut proof);
                             interval.report(flip);
                             Ok(())
                         }
@@ -1118,6 +1214,12 @@ impl Submitter {
                             }).map_err(|e| format!("bind sparse: {e:?}"));
                             if r.is_ok() {
                                 binds.submitted(sem, value, BindKind::of(&sb));
+                                if proof_on {
+                                    // (Was the graphics work queued before this bind still
+                                    // running when the call returned?)
+                                    let pending = last_gfx.is_some_and(|(s, v)| !counter_passed(&device, s, v));
+                                    binds.note_ahead(sem, value, Ahead { work: last_gfx, pending });
+                                }
                             }
                             // Renew credit only after the driver has consumed this batch.
                             drop(retirement);
@@ -1181,6 +1283,7 @@ impl Submitter {
                             let sat = !waits.is_empty() && sat_waits_on();
                             waits.retain(|&(s, v)| {
                                 let host = ac::host_allowed(sat, lanes, s);
+                                let ahead = binds.ahead_of(s, v);
                                 let keep = binds.keep_wait((s, v), host, mirror_gpu, &mut interval, || {
                                     let passed = || unsafe { device.get_semaphore_counter_value(s) }.is_ok_and(|c| c >= v && c != u64::MAX);
                                     if passed() {
@@ -1194,6 +1297,10 @@ impl Submitter {
                                     waited += ns;
                                     if ok {
                                         SAT_WAITS[1].fetch_add(1, Ordering::Relaxed);
+                                        if let Some(a) = ahead {
+                                            let passed = a.work.is_some_and(|(ws, wv)| counter_passed(&device, ws, wv));
+                                            proof.note(a, passed);
+                                        }
                                     }
                                     SAT_WAITS[3].fetch_add(ns, Ordering::Relaxed);
                                     SAT_WAITS[4].fetch_max(ns, Ordering::Relaxed);
@@ -1244,8 +1351,13 @@ impl Submitter {
                             if r.is_ok() {
                                 let at = clock_ns();
                                 note_submitted(queue, sem, value, waits, at);
+                                let mut newest = value;
                                 if let Some((v, _)) = follow {
                                     note_submitted(queue, sem, v, Vec::new(), at);
+                                    newest = v;
+                                }
+                                if queue == gfx_queue {
+                                    last_gfx = Some((sem, newest));
                                 }
                             }
                             r
@@ -1438,6 +1550,66 @@ mod mirror_submit_tests {
     }
 }
 
+#[cfg(test)]
+mod bind_ahead_tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    /// At most one early bind a window, only with the submission thread and binds waiting; the
+    /// window's end lets the next one go.
+    #[test]
+    fn one_early_bind_per_window() {
+        let mut w = BindWindow::default();
+        let mut sent = 0;
+        for _claim in 0..5 {
+            if w.allow(true, true) {
+                w.sent();
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, 1);
+        assert!(!w.allow(true, true));
+        w.reset();
+        assert!(w.allow(true, true));
+        // (Nothing waiting, or no submission thread: nothing goes early.)
+        assert!(!w.allow(true, false));
+        assert!(!w.allow(false, true));
+    }
+
+    #[test]
+    fn the_proof_counts_waits_by_whether_the_work_ahead_was_pending_and_passed() {
+        let w = (vk::Semaphore::from_raw(4), 9);
+        let mut p = BindProof::default();
+        // (Work ahead still pending at the call, passed when the wait ended: the cause's mark.)
+        p.note(Ahead { work: Some(w), pending: true }, true);
+        p.note(Ahead { work: Some(w), pending: true }, true);
+        // (Pending at the call, not passed when the wait ended: the bind did not wait for it.)
+        p.note(Ahead { work: Some(w), pending: true }, false);
+        // (Nothing ahead at the call.)
+        p.note(Ahead { work: None, pending: false }, false);
+        p.note(Ahead { work: Some(w), pending: false }, true);
+        assert_eq!(p, BindProof { waited: 5, pending: 3, after: 2 });
+    }
+
+    #[test]
+    fn a_bind_keeps_its_own_proof_record() {
+        let (sem, other) = (vk::Semaphore::from_raw(1), vk::Semaphore::from_raw(2));
+        let mut order = BindOrder::default();
+        assert_eq!(order.ahead_of(sem, 1), None);
+        let a = Ahead { work: Some((other, 3)), pending: true };
+        order.submitted(sem, 1, BindKind::Mirror);
+        order.note_ahead(sem, 1, a);
+        assert_eq!(order.ahead_of(sem, 1), Some(a));
+        // (Another bind's wait, or a later bind's, finds none.)
+        assert_eq!(order.ahead_of(sem, 2), None);
+        assert_eq!(order.ahead_of(other, 1), None);
+        // (The send order is unchanged by the record: `chain` still waits for the latest bind.)
+        let mut waits = vec![];
+        order.chain(&mut waits);
+        assert_eq!(waits, [(sem, 1)]);
+    }
+}
+
 /// `DS_NATIVE_WB_OWNERS=1` (diagnosis for core system 2, NATIVE-DESIGN.md 7l): on the flips the
 /// runtime picks (`Exec::wbc_on`), each gather's touched-page list (its count and first `WBC_PAGES`
 /// pages) copied to the host as the gather reads it, for a census of what the gathers store by
@@ -1607,8 +1779,9 @@ struct WbCensus {
 /// buffer copies what was written since the one before, and the shaders read them at video memory's
 /// speed (the ring in mapped video memory measured the GPU 38.7 -> 33.7 ms a flip, the executor
 /// 2-3.5 ms heavier for its writes across the bus; this form measured in Doran's walk at +4% to
-/// +15% a boot, its GPU 1.7-4.6 ms a flip lighter, NATIVE-FINDINGS.md 2026-12-02). In place of
-/// `DS_NATIVE_RING_VRAM`.
+/// +15% a boot, its GPU 1.7-4.6 ms a flip lighter, NATIVE-FINDINGS.md 2026-12-02). Replaces the
+/// ring in mapped video memory chosen by `DS_NATIVE_RING_VRAM`, which is gone: `REC_INPLACE` writes
+/// into video memory by what the device reports (`gpu::rec_place`) and copies where it does not.
 fn ring_copy_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_RING_COPY").ok().as_deref() != Some("0"))
@@ -1642,6 +1815,125 @@ fn wb_vec4_cpu_switch_survives_setup() {
     assert_eq!(wb_vec4_enabled(), !initial);
     set_wb_vec4(initial);
     assert_eq!(wb_vec4_enabled(), initial);
+}
+
+static REC_INPLACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn init_rec_inplace() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        REC_INPLACE.store(std::env::var("DS_NATIVE_REC_INPLACE").as_deref() != Ok("0"), std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// Write the records straight into the ring in video memory where the device offers one
+/// (`Exec::ring_place`), with no copy command buffer in front of the submission. On by default
+/// (`DS_NATIVE_REC_INPLACE=0` off); a lane takes a change only at its next submission's
+/// boundary (`Exec::take_ring_copy`).
+pub fn set_rec_inplace(on: bool) {
+    init_rec_inplace();
+    REC_INPLACE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn rec_inplace_enabled() -> bool {
+    init_rec_inplace();
+    REC_INPLACE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A lane's records' ring copy at a submission's boundary, as a pure function. `in_place`: the
+/// lane's records so far were written straight into the video memory ring; `want`: the switch
+/// (`rec_inplace_enabled`) and the device now ask for that; `copied`, `head`, `base`: the lane's
+/// copy mark, head and region start (`Exec::ring_copied`, `ring_head`, `ring_base`); `pending`:
+/// regions left from a lap's end made in copy mode. Returns the regions to copy (system ring to
+/// video memory ring), the lane's mode for the records written next and its new copy mark.
+/// In copy mode (and `want` off) it is the copy as before: `pending`, then `copied..head`.
+/// Copy to in place: that copy still goes first, the records after it are written in place.
+/// In place to copy: nothing is owed (every record is already there), the mark is the head.
+fn ring_copy_step(in_place: bool, want: bool, copied: u64, head: u64, base: u64, mut pending: Vec<vk::BufferCopy>) -> (Vec<vk::BufferCopy>, bool, u64) {
+    if !in_place && copied < head {
+        let at = base + copied;
+        pending.push(vk::BufferCopy { src_offset: at, dst_offset: at, size: head - copied });
+    }
+    (pending, want, head)
+}
+
+#[cfg(test)]
+mod rec_inplace_tests {
+    use super::{ring_copy_step, vk};
+
+    fn r(src: u64, size: u64) -> vk::BufferCopy {
+        vk::BufferCopy { src_offset: src, dst_offset: src, size }
+    }
+
+    /// A region list as numbers (the copy's source, target, size): `BufferCopy` has no `PartialEq`.
+    fn t(v: &[vk::BufferCopy]) -> Vec<(u64, u64, u64)> {
+        v.iter().map(|c| (c.src_offset, c.dst_offset, c.size)).collect()
+    }
+
+    fn today(copied: u64, head: u64, base: u64, mut pending: Vec<vk::BufferCopy>) -> (Vec<vk::BufferCopy>, u64) {
+        // the copy as `take_ring_copy` made it before the in-place path
+        if copied < head {
+            pending.push(r(base + copied, head - copied));
+        }
+        (pending, head)
+    }
+
+    /// The nochange case: in copy mode with the switch off, the regions and the mark are exactly
+    /// the copy's before.
+    #[test]
+    fn copy_mode_with_the_switch_off_is_the_copy_as_before() {
+        for (copied, head, base, pend) in [(0, 0, 0, vec![]), (0, 4096, 0, vec![]), (512, 4096, 1 << 20, vec![]), (4096, 4096, 1 << 20, vec![r(8, 16)]), (0, 256, 64, vec![r(0, 32), r(64, 8)])] {
+            let (reg, copied2) = today(copied, head, base, pend.clone());
+            let (got, mode, mark) = ring_copy_step(false, false, copied, head, base, pend);
+            assert_eq!(t(&got), t(&reg));
+            assert_eq!(mark, copied2);
+            assert!(!mode);
+        }
+    }
+
+    #[test]
+    fn copy_to_in_place_still_copies_what_was_written_in_copy_mode() {
+        let (got, mode, mark) = ring_copy_step(false, true, 256, 1024, 1 << 20, vec![r(0, 64)]);
+        assert_eq!(t(&got), t(&[r(0, 64), r((1 << 20) + 256, 768)]));
+        assert!(mode);
+        assert_eq!(mark, 1024);
+        // nothing owed once in place
+        let (got, mode, mark) = ring_copy_step(true, true, mark, 4096, 1 << 20, Vec::new());
+        assert!(got.is_empty());
+        assert!(mode);
+        assert_eq!(mark, 4096);
+    }
+
+    #[test]
+    fn in_place_to_copy_owes_nothing_and_marks_the_head() {
+        // the records so far were written in place: the mark was behind (it is not moved while in place)
+        let (got, mode, mark) = ring_copy_step(true, false, 0, 8192, 0, Vec::new());
+        assert!(got.is_empty());
+        assert!(!mode);
+        assert_eq!(mark, 8192);
+        // the records written next, in copy mode, are copied from there
+        let (got, mode, mark) = ring_copy_step(false, false, mark, 8192 + 512, 0, Vec::new());
+        assert_eq!(t(&got), t(&[r(8192, 512)]));
+        assert!(!mode);
+        assert_eq!(mark, 8704);
+    }
+
+    #[test]
+    fn a_lap_restart_in_copy_mode_is_copied_after_the_switch_to_in_place() {
+        // the lap ended in copy mode: its tail was queued as pending, the head is back at 0
+        let (got, mode, mark) = ring_copy_step(false, true, 0, 0, 0, vec![r(4096, 1024)]);
+        assert_eq!(t(&got), t(&[r(4096, 1024)]));
+        assert!(mode);
+        assert_eq!(mark, 0);
+    }
+
+    #[test]
+    fn a_second_lane_region_keeps_its_base() {
+        let base = 64 << 20;
+        let (got, _, mark) = ring_copy_step(false, false, 0, 2048, base, Vec::new());
+        assert_eq!(t(&got), t(&[r(base, 2048)]));
+        assert_eq!(mark, 2048);
+    }
 }
 
 static RECCOPY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1929,8 +2221,9 @@ struct LaneParts {
     pool: vk::CommandPool,
     free: Vec<vk::CommandBuffer>,
     ring: (u64, u64, u64, RingMarks),
-    /// Its region's copy to video memory (`Exec::ring_copied`, `ring_pending`).
-    ring_copy: (u64, Vec<vk::BufferCopy>),
+    /// Its region's copy to video memory (`Exec::ring_copied`, `ring_pending`) and whether its
+    /// records are written in place (`Exec::rec_in`).
+    ring_copy: (u64, Vec<vk::BufferCopy>, bool),
     st: (u64, u64, u64, RingMarks),
     /// Its written-bit map and gather (`make_lane_marks`; none without exact write-backs).
     wmarks: Option<Buffer>,
@@ -3313,8 +3606,13 @@ pub struct Exec {
     marked_since: [bool; 2],
     /// The last draw's dynamic state's signature (`mdi_census`).
     mdi_last_sig: u64,
-    /// The records' ring in mapped video memory, or why not (`ring_vram_on`).
-    ring_vram: Result<(), String>,
+    /// Where the records' ring is on this device (`gpu::rec_place`): in place in mapped video
+    /// memory, or the copy and why, for the log (`ring_place`).
+    rec_why: String,
+    /// Whether the current lane's records are written straight into `ring_dev`'s mapping
+    /// (`rec_ptr`), latched at the lane's submission boundary (`take_ring_copy`); the other
+    /// lane's is in `LaneParts::ring_copy`.
+    rec_in: bool,
     /// The records' ring's copy in video memory that the shaders read and the records' slots'
     /// copies write (`ring_copy_on`); how far the current lane's region is copied (its head at
     /// the last submission, `flush_lane`); regions left for the next submission's copy (a lap's
@@ -3335,6 +3633,13 @@ pub struct Exec {
     /// The binds' value each lane's submissions have waited for (`flush_lane`): a lane's work after
     /// a bind the other lane's submission took waits for it too.
     bind_waited: [u64; 2],
+    /// Whether this submission window's early bind went out (`bind_ahead`): at most one a window,
+    /// reset at the window's end (`flush`).
+    bind_win: BindWindow,
+    /// The mirror blocks emptied before an early bind (`bind_ahead`): freed, like those of a
+    /// bind at the flush, only once a submission has waited for that bind (`early_value`).
+    early_blocks: Vec<(vk::DeviceMemory, vk::Buffer)>,
+    early_value: u64,
     /// The executor's recorder (`defer::Recorder`: the device's calls, or into its list in deferred
     /// mode), and whether the submission being recorded is deferred (`defer_ok`): its command
     /// buffer is `defer::deferred_cb`, the worker records its list and batches into one.
@@ -3359,12 +3664,26 @@ impl Exec {
 
     /// Where the records' ring is, for the log.
     pub fn ring_place(&self) -> String {
-        if self.ring_dev.is_some() {
-            return "system memory, copied to video memory by the GPU at each submission".to_string();
+        if self.ring_dev.is_none() {
+            return "system memory (the copy to video memory is off)".to_string();
         }
-        match &self.ring_vram {
-            Ok(()) => "mapped video memory".to_string(),
-            Err(e) => format!("system memory ({e})"),
+        let now = if self.rec_in { "in place" } else { "copied" };
+        if self.ring_dev.as_ref().is_some_and(|b| !b.ptr.is_null()) {
+            format!("video memory the CPU writes in place ({}), now {now}; the system memory ring and a copy by the GPU at each submission where the switch is off", self.rec_why)
+        } else {
+            format!("system memory, copied to video memory by the GPU at each submission ({})", self.rec_why)
+        }
+    }
+
+    /// Where the CPU writes the current lane's records: the video memory ring's mapping when the
+    /// lane writes in place (`rec_in`), else the system memory ring (`ring_dev` is copied from
+    /// it at the lane's next submission). GPU addresses, bindings and descriptors always name
+    /// `ring_gpu`'s ring, so they do not change with the mode. The CPU only writes through it.
+    #[inline]
+    pub(crate) fn rec_ptr(&self) -> *mut u8 {
+        match &self.ring_dev {
+            Some(b) if self.rec_in && !b.ptr.is_null() => b.ptr,
+            _ => self.ring.ptr,
         }
     }
 
@@ -3381,18 +3700,27 @@ impl Exec {
         hazard::init();
         precise::init();
         let mirror = gpu.mirror(base, size)?;
-        // (`DS_NATIVE_RING_VRAM=1`: the records' ring in video memory the CPU maps. Every command's
-        // shader reads its record from it, in system memory across the bus. The CPU only writes it.)
-        let (ring, ring_vram) = if ring_vram_on() && !ring_copy_on() {
-            match gpu.buffer_vram_mapped(ring_bytes()) {
-                Ok(b) => (b, Ok(())),
-                Err(e) => (gpu.buffer(ring_bytes(), true)?, Err(e)),
+        // (The records' ring in system memory, as before: the copy's source, the staging of the
+        // GPU-written slots' neighbours, and the ring where the device offers no place in video
+        // memory. With the copy on, the GPU's ring is one the device reports a device-local,
+        // host-visible, coherent type with room for (`gpu::rec_place`; every command's shader
+        // reads its record from it, the CPU only writes it) or a device-local buffer the copy
+        // fills.)
+        let ring = gpu.buffer(ring_bytes(), true)?;
+        init_reccopy();
+        init_rec_inplace();
+        let (ring_dev, rec_why) = if ring_copy_on() {
+            match gpu.rec_ring_place(ring_bytes()) {
+                crate::gpu::RecPlace::InPlace(t) => match gpu.buffer_rec(ring_bytes(), t) {
+                    Ok(b) => (Some(b), format!("memory type {t}")),
+                    Err(e) => (Some(gpu.buffer(ring_bytes(), false)?), format!("copied: {e}")),
+                },
+                crate::gpu::RecPlace::Copy(why) => (Some(gpu.buffer(ring_bytes(), false)?), format!("copied: {why}")),
             }
         } else {
-            (gpu.buffer(ring_bytes(), true)?, Err("off".to_string()))
+            (None, "off".to_string())
         };
-        init_reccopy();
-        let ring_dev = if ring_copy_on() { Some(gpu.buffer(ring_bytes(), false)?) } else { None };
+        let rec_in = rec_inplace_enabled() && ring_dev.as_ref().is_some_and(|b| !b.ptr.is_null());
         let staging = gpu.buffer(staging_bytes(), true)?;
         // (In video memory: the LOD statistics' atomics past it. Zeroed, and the statistics started,
         // by the first command buffer, `cb_in`.)
@@ -3434,6 +3762,15 @@ impl Exec {
             sync_name(timeline.as_raw(), "lane 0's timeline");
             sync_name(bind_timeline.as_raw(), "the binds' timeline");
             sync_name(gpu.queue.as_raw(), "the graphics queue");
+            if let Some(q) = gpu.bqueue {
+                sync_name(q.as_raw(), "the bind queue");
+            }
+            let line = format!("native exec: the sparse binds' queue: {}", gpu.bqueue_said);
+            if let Some(log) = crate::gpu::LOG.get() {
+                log(&line);
+            } else {
+                eprintln!("{line}");
+            }
             if let Some(j) = &join {
                 sync_name(j.sem.as_raw(), "the join's timeline");
             }
@@ -3451,7 +3788,7 @@ impl Exec {
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
         let mut images = ImageArena::default();
         images.maintenance8 = gpu.maintenance8;
-        Ok(Exec { frozen: Default::default(), snapshots: Default::default(), gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, hazards: Default::default(), precise: Default::default(), dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retirement: MirrorRetirement::default(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), scatter: None, free: Vec::new(), stats: Stats::default(), images, img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_progs: [0; 10], sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, compute_sets: Default::default(), crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
+        Ok(Exec { frozen: Default::default(), snapshots: Default::default(), gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, hazards: Default::default(), precise: Default::default(), dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retirement: MirrorRetirement::default(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), scatter: None, free: Vec::new(), stats: Stats::default(), images, img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_progs: [0; 10], sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, compute_sets: Default::default(), crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, rec_why, rec_in, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], bind_win: BindWindow::default(), early_blocks: Vec::new(), early_value: 0, rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -3560,6 +3897,8 @@ impl Exec {
         for (r, res) in plan.resources.iter().enumerate() {
             self.place_one(w, res, r, rec)?;
         }
+        // (The pages claimed so far bound at once, on the bind queue: `bind_ahead`.)
+        self.bind_ahead()?;
         Ok(())
     }
 
@@ -3571,6 +3910,7 @@ impl Exec {
                 self.place_one(w, res, r as usize, rec)?;
             }
         }
+        self.bind_ahead()?;
         Ok(())
     }
 
@@ -3882,7 +4222,7 @@ impl Exec {
                 (None, None)
             };
             let guard = self.guard_split()?;
-            self.lane_other = Some(LaneParts { pool, free: Vec::new(), ring: (rh, rh, 0, RingMarks::default()), ring_copy: (0, Vec::new()), st: (sh, sh, 0, RingMarks::default()), wmarks, wbg, open: LaneOpen::default(), guard });
+            self.lane_other = Some(LaneParts { pool, free: Vec::new(), ring: (rh, rh, 0, RingMarks::default()), ring_copy: (0, Vec::new(), self.rec_in), st: (sh, sh, 0, RingMarks::default()), wmarks, wbg, open: LaneOpen::default(), guard });
         }
         // (The serial form, a diagnosis: each change submits the old lane's work and the new
         // lane's next submission waits for it.)
@@ -3989,8 +4329,8 @@ impl Exec {
         let free = std::mem::replace(&mut self.free, o.free);
         let (rb, rs, rhd, rm) = o.ring;
         let ring = (std::mem::replace(&mut self.ring_base, rb), std::mem::replace(&mut self.ring_size, rs), std::mem::replace(&mut self.ring_head, rhd), std::mem::replace(&mut self.ring_marks, rm));
-        let (rcp, rpd) = o.ring_copy;
-        let ring_copy = (std::mem::replace(&mut self.ring_copied, rcp), std::mem::replace(&mut self.ring_pending, rpd));
+        let (rcp, rpd, rin) = o.ring_copy;
+        let ring_copy = (std::mem::replace(&mut self.ring_copied, rcp), std::mem::replace(&mut self.ring_pending, rpd), std::mem::replace(&mut self.rec_in, rin));
         let (sb, ss, shd, sm) = o.st;
         let st = (std::mem::replace(&mut self.st_base, sb), std::mem::replace(&mut self.st_size, ss), std::mem::replace(&mut self.st_head, shd), std::mem::replace(&mut self.st_marks, sm));
         let wmarks = std::mem::replace(&mut self.wmarks, o.wmarks);
@@ -4566,14 +4906,29 @@ impl Exec {
     }
 
     /// The records' ring's regions written since the last submission (`ring_dev`), for its copy.
+    ///
+    /// The lane's mode for the records written next is latched here (`rec_in`, from
+    /// `REC_INPLACE` and the device's place, `ring_copy_step`): written in place, a record is
+    /// already in `ring_dev` and no copy is owed, so there is no copy command buffer and no
+    /// transfer barrier; the submission's own full barrier (`cb_in`) orders it after the
+    /// earlier ones on the queue.
     fn take_ring_copy(&mut self) -> Option<RingCopy> {
         let dst = self.ring_dev.as_ref()?.buffer;
-        let mut regions = std::mem::take(&mut self.ring_pending);
-        if self.ring_copied < self.ring_head {
-            let at = self.ring_base + self.ring_copied;
-            regions.push(vk::BufferCopy { src_offset: at, dst_offset: at, size: self.ring_head - self.ring_copied });
-            self.ring_copied = self.ring_head;
+        let mapped = self.ring_dev.as_ref().is_some_and(|b| !b.ptr.is_null());
+        let want = mapped && rec_inplace_enabled();
+        if self.rec_in {
+            // (Write-combined stores are visible to the GPU once the queue submission runs, which
+            // may be another thread's: drain this core's write-combining buffers first.)
+            #[cfg(target_arch = "x86_64")]
+            #[allow(unused_unsafe)]
+            unsafe {
+                std::arch::x86_64::_mm_sfence()
+            }
         }
+        let pending = std::mem::take(&mut self.ring_pending);
+        let (regions, rec_in, copied) = ring_copy_step(self.rec_in, want, self.ring_copied, self.ring_head, self.ring_base, pending);
+        self.rec_in = rec_in;
+        self.ring_copied = copied;
         (!regions.is_empty()).then(|| RingCopy::new(self.ring.buffer, dst, regions))
     }
 
@@ -5129,8 +5484,9 @@ impl Exec {
         }
         // (The ring and the guard's scratch first: either may record the open stretch and wait.)
         let at = self.ring_alloc(4 * rec.len() as u64)?;
-        unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.ring.ptr.add(at as usize), 4 * rec.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.rec_ptr().add(at as usize), 4 * rec.len()) };
         self.mirror.claim(&self.gpu, a, 12)?;
+        self.bind_ahead()?;
         let (buf, off, job) = self.guard_alloc(a, 1, 12, 3, 1 << 24, guard::GUARD_DISPATCH, false)?;
         let mut copies: Vec<vk::BufferCopy> = Vec::new();
         let mut reads: Vec<(u64, u64)> = vec![(a, 12)];
@@ -5206,7 +5562,7 @@ impl Exec {
     /// or a new run begun: its record into the ring, its table entries, its records' copies.
     fn dispatch_run(&mut self, pipe: &Pipe, rec: &[u32], gx: u32, label: Option<u64>) -> Result<(), String> {
         let at = self.ring_alloc(4 * rec.len() as u64)?;
-        unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.ring.ptr.add(at as usize), 4 * rec.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.rec_ptr().add(at as usize), 4 * rec.len()) };
         let mut copies: Vec<vk::BufferCopy> = Vec::new();
         let mut sources: Vec<(u64, u64)> = Vec::new();
         for &(d, a, n) in &self.rec_loads[0] {
@@ -5234,7 +5590,7 @@ impl Exec {
         let item = (at / 4) as u32;
         let r = self.crun.as_mut().unwrap();
         unsafe {
-            let t = self.ring.ptr.add(r.table as usize) as *mut u32;
+            let t = self.rec_ptr().add(r.table as usize) as *mut u32;
             for k in 0..gx {
                 let e = t.add((rdna::translate::BATCH_ENTRY_DWORDS * (r.groups + k)) as usize);
                 e.write(item);
@@ -5522,6 +5878,8 @@ impl Exec {
 
     /// Submits the current lane's work recorded so far.
     fn flush_lane(&mut self) -> Result<(), String> {
+        // (The window ends: the next claims may send a bind early again, `bind_ahead`.)
+        self.bind_win.reset();
         self.precise = Default::default();
         self.hazards.invalidate();
         self.invalidate_uploads();
@@ -5621,54 +5979,8 @@ impl Exec {
                 own.push(c);
             }
         }
-        // (The claimed pages' bind signals its own timeline (`bind_timeline`); the work waits for
-        // it on the GPU, the thread does not: a waited bind drained the GPU, ~16 ms each in
-        // gameplay. On the executor's timeline the bind, unordered against the command buffers
-        // before it, could pass a value ahead of one still running: the device lost three times in
-        // ~20 gate runs once the command buffers were handed over every 2 ms, each time by a GPU
-        // write past the mirror at the game's memory remaps, runs -030038, -034925, -041906.)
-        let tb = Instant::now();
-        let mirror_batch;
-        let bound = if submit_thread_on() {
-            let mut sb = self.mirror.take_binds();
-            mirror_batch = sb.is_some();
-            if !self.img_binds.0.is_empty() || !self.img_binds.1.is_empty() {
-                let s = sb.get_or_insert_with(crate::gpu::SparseBinds::default);
-                s.images = std::mem::take(&mut self.img_binds.0);
-                s.tails = std::mem::take(&mut self.img_binds.1);
-                self.stats.texture_binds += 1;
-            }
-            match sb {
-                Some(sb) => {
-                    let (sem, value) = (self.bind_timeline, self.bind_value + 1);
-                    // (Pages moved out of a block to empty it, `Mirror::compact_blocks`: unbound
-                    // or bound elsewhere only after every lane's work submitted before them, which
-                    // may still read them where they were.)
-                    let mut waits = Vec::new();
-                    if std::mem::take(&mut self.bind_after_work) {
-                        if self.value > 0 {
-                            waits.push((self.timeline, self.value));
-                        }
-                        if self.l1_value > 0 && self.l1_timeline != vk::Semaphore::null() {
-                            waits.push((self.l1_timeline, self.l1_value));
-                        }
-                        self.stats.binds_after_work += 1;
-                    }
-                    let retirement = self.retirement.take_credit(mirror_batch);
-                    self.sub_send(QOp::Bind { sb, sem, value, waits, retirement })?;
-                    true
-                }
-                None => false,
-            }
-        } else {
-            mirror_batch = self.mirror.bind_signal(&self.gpu, self.bind_timeline, self.bind_value + 1)?;
-            mirror_batch
-        };
-        if bound {
-            self.bind_value += 1;
-            self.stats.binds += 1;
-            self.stats.bind_ns += tb.elapsed().as_nanos() as u64;
-        }
+        // (The claimed pages' bind, `send_binds`: those claims not sent early, `bind_ahead`.)
+        let (_, mirror_batch) = self.send_binds()?;
         let (mut wait_sems, mut wait_vals) = (Vec::with_capacity(2), Vec::with_capacity(2));
         // (Each lane's work after the last bind, whichever lane's submission took it: claims made
         // while the other lane recorded may be what this lane's work reads. With one lane, the
@@ -5729,6 +6041,11 @@ impl Exec {
         // hand these blocks to normal completion accounting. An earlier
         // empty join or an image-only bind must leave them detached.
         self.retirement.submitted(mirror_batch, &mut self.retire_mem_pending);
+        // (The blocks an early bind emptied: freed with this submission's value where it waited for
+        // that bind, as those of a bind at the flush.)
+        if !self.early_blocks.is_empty() && self.bind_waited[self.lane] >= self.early_value {
+            self.retire_mem_pending.append(&mut self.early_blocks);
+        }
         if lane1 {
             // (Its rings' regions marked with its own values; its retirements wait for lane 0's next
             // submission, which waits for this one.)
@@ -5888,11 +6205,101 @@ impl Exec {
         r
     }
 
+    /// Sends the claimed pages' binds (`Mirror::take_binds`, the sparse textures' `img_binds`) to the
+    /// submission thread as one `QOp::Bind` on the bind queue (`Gpu::bind_queue`): whether a bind
+    /// went out, and whether it holds the mirror's or its written-bit map's binds (not only
+    /// textures'). `flush_lane` calls it before its submission, which waits for the bind's value
+    /// (`bind_waited`); `bind_ahead` calls it earlier in the window.
+    /// (The bind signals its own timeline (`bind_timeline`); the work waits for
+    /// it on the GPU, the thread does not: a waited bind drained the GPU, ~16 ms each in
+    /// gameplay. On the executor's timeline the bind, unordered against the command buffers
+    /// before it, could pass a value ahead of one still running: the device lost three times in
+    /// ~20 gate runs once the command buffers were handed over every 2 ms, each time by a GPU
+    /// write past the mirror at the game's memory remaps, runs -030038, -034925, -041906.)
+    /// (Every bind of a texture here binds memory, none unbinds: `images.rs`'s `img_binds` hold
+    /// non-null memory only, so none needs `bind_after_work`.)
+    fn send_binds(&mut self) -> Result<(bool, bool), String> {
+        let tb = Instant::now();
+        let mirror_batch;
+        let bound = if submit_thread_on() {
+            let mut sb = self.mirror.take_binds();
+            mirror_batch = sb.is_some();
+            if !self.img_binds.0.is_empty() || !self.img_binds.1.is_empty() {
+                let s = sb.get_or_insert_with(crate::gpu::SparseBinds::default);
+                s.images = std::mem::take(&mut self.img_binds.0);
+                s.tails = std::mem::take(&mut self.img_binds.1);
+                self.stats.texture_binds += 1;
+            }
+            match sb {
+                Some(sb) => {
+                    let (sem, value) = (self.bind_timeline, self.bind_value + 1);
+                    // (Pages moved out of a block to empty it, `Mirror::compact_blocks`: unbound
+                    // or bound elsewhere only after every lane's work submitted before them, which
+                    // may still read them where they were. The bind queue runs no work in order
+                    // after the graphics queue's, so these waits are the only order there is.)
+                    let mut waits = Vec::new();
+                    if std::mem::take(&mut self.bind_after_work) {
+                        if self.value > 0 {
+                            waits.push((self.timeline, self.value));
+                        }
+                        if self.l1_value > 0 && self.l1_timeline != vk::Semaphore::null() {
+                            waits.push((self.l1_timeline, self.l1_value));
+                        }
+                        self.stats.binds_after_work += 1;
+                    }
+                    let retirement = self.retirement.take_credit(mirror_batch);
+                    self.sub_send(QOp::Bind { sb, sem, value, waits, retirement })?;
+                    true
+                }
+                None => false,
+            }
+        } else {
+            mirror_batch = self.mirror.bind_signal(&self.gpu, self.bind_timeline, self.bind_value + 1)?;
+            mirror_batch
+        };
+        if bound {
+            self.bind_value += 1;
+            self.stats.binds += 1;
+            self.stats.bind_ns += tb.elapsed().as_nanos() as u64;
+        }
+        Ok((bound, mirror_batch))
+    }
+
+    /// Sends the claims made so far in this submission window as a bind now, on the bind queue,
+    /// instead of at the window's end: the bind runs while the rest of the window is recorded, so
+    /// the submission's wait for it (`Submitter`'s host wait) finds it passed. At most one a
+    /// window (`BindWindow`); the later claims go with `flush_lane`'s bind as before, which
+    /// merges neighbouring runs. Called after the claims (`place`, `place_res`, the uploads' and
+    /// takes' claims). Every submission still waits for the latest bind value (`bind_waited`), so
+    /// a page is bound before any work that reads it; the blocks a bind emptied are freed only at
+    /// a submission that waited for it (`early_blocks`); the zero fills stay in the submission
+    /// that waits for the bind (`flush_lane`). `DS_NATIVE_BIND_AHEAD=0`: off.
+    fn bind_ahead(&mut self) -> Result<(), String> {
+        if !bind_ahead_on() {
+            return Ok(());
+        }
+        let pending = self.mirror.pending_binds() > 0 || !self.img_binds.0.is_empty() || !self.img_binds.1.is_empty();
+        if !self.bind_win.allow(submit_thread_on(), pending) {
+            return Ok(());
+        }
+        self.bind_win.sent();
+        let (bound, mirror_batch) = self.send_binds()?;
+        if bound {
+            BINDS_AHEAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if bound && mirror_batch {
+            // (The blocks emptied so far have their unbinds in this bind.)
+            self.early_blocks.append(&mut self.retirement.detached);
+            self.early_value = self.bind_value;
+        }
+        Ok(())
+    }
+
     /// A queue operation handed to the submission thread (started at the first).
     fn sub_send(&mut self, op: QOp) -> Result<(), String> {
         if self.sub.is_none() {
             let lanes = (ac_reserved() && self.join.is_some()).then_some([self.timeline, self.l1_timeline]);
-            self.sub = Some(Submitter::start(self.gpu.device.clone(), self.gpu.queue, lanes)?);
+            self.sub = Some(Submitter::start(self.gpu.device.clone(), self.gpu.bind_queue(), self.gpu.queue, lanes)?);
         }
         let s = self.sub.as_mut().unwrap();
         let r = s.send(op);
@@ -5905,7 +6312,8 @@ impl Exec {
     /// the lap is not copied to video memory yet (`ring_dev`: nothing was submitted since) goes
     /// with the next submission's copy.
     fn ring_restart(&mut self) {
-        if self.ring_dev.is_some() && self.ring_copied < self.ring_head {
+        // (Written in place, the lap is in `ring_dev` already: nothing is left to copy.)
+        if self.ring_dev.is_some() && !self.rec_in && self.ring_copied < self.ring_head {
             let at = self.ring_base + self.ring_copied;
             self.ring_pending.push(vk::BufferCopy { src_offset: at, dst_offset: at, size: self.ring_head - self.ring_copied });
         }
@@ -6185,6 +6593,7 @@ impl Exec {
             }
         }
         self.record_uploads(&mut regions)?;
+        self.bind_ahead()?;
         Ok(!held)
     }
 
@@ -6219,6 +6628,7 @@ impl Exec {
             }
             self.after_marks(g, g + n);
         }
+        self.bind_ahead()?;
         let cb = self.cb()?;
         let mut k = 0;
         let (mut bytes, mut nreg) = (0u64, 0u64);
@@ -6332,7 +6742,7 @@ impl Exec {
             }
         }
         let at = self.ring_alloc(4 * rec.len() as u64)?;
-        unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.ring.ptr.add(at as usize), 4 * rec.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.rec_ptr().add(at as usize), 4 * rec.len()) };
         if let Groups::Indirect(a) = groups {
             if !self.mirror.contains(a, 12) {
                 return Err(format!("indirect arguments at {a:#x} outside the mirror"));
@@ -6344,6 +6754,7 @@ impl Exec {
                 self.mirror.claim(&self.gpu, a & !3, 4)?;
             }
         }
+        self.bind_ahead()?;
         // (An indirect dispatch's group count through the guard pass: past 2^24 groups it
         // is not the console's work, and such a dispatch ran the executor's GPU for minutes.)
         let guarded = match groups {
@@ -6484,6 +6895,7 @@ impl Exec {
             return Err(format!("a CP write of {n} bytes at {guest:#x}"));
         }
         self.mirror.claim(&self.gpu, guest, n)?;
+        self.bind_ahead()?;
         self.after_marks(guest, guest + n);
         // (Joined: the full barrier due asked for by CP writes alone, none of them overlapping
         // this one, the first of them recorded right after a barrier, the open command buffer
@@ -6626,6 +7038,7 @@ impl Exec {
             return Err(format!("a fill of {bytes} bytes at {guest:#x}"));
         }
         self.mirror.claim(&self.gpu, guest, bytes)?;
+        self.bind_ahead()?;
         self.after_marks(guest, guest + bytes);
         let cb = self.cb()?;
         unsafe { self.rc.cmd_fill_buffer(cb, self.mirror.buffer, guest - self.mirror.base, bytes, value) };
@@ -6668,6 +7081,7 @@ impl Exec {
             }
             self.after_marks(g, g + n);
         }
+        self.bind_ahead()?;
         let cb = self.cb()?;
         for &(g, n) in runs {
             unsafe { self.rc.cmd_fill_buffer(cb, self.mirror.buffer, g - self.mirror.base, n, 0) };
@@ -6689,6 +7103,7 @@ impl Exec {
         }
         self.mirror.claim(&self.gpu, src, bytes)?;
         self.mirror.claim(&self.gpu, dst, bytes)?;
+        self.bind_ahead()?;
         self.after_marks(dst, dst + bytes);
         let (s, t) = (src - self.mirror.base, dst - self.mirror.base);
         let overlap = s < t + bytes && t < s + bytes;
@@ -6836,7 +7251,7 @@ impl Drop for Exec {
         self.mirror.release(&self.gpu);
         // No command buffer may have followed the final unclaim. The sparse
         // buffer is gone and the queues are idle, so unsent blocks are safe.
-        for (memory, buffer) in self.retirement.detached.drain(..) {
+        for (memory, buffer) in self.retirement.detached.drain(..).chain(self.early_blocks.drain(..)) {
             unsafe {
                 if buffer != vk::Buffer::null() {
                     self.gpu.device.destroy_buffer(buffer, None);

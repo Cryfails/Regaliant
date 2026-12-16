@@ -531,7 +531,7 @@ impl Exec {
         let at = self.ring_alloc(16 * n as u64)?;
         // SAFETY: the ring's `16 * n` bytes at `at`, ours until the work reading them has run.
         unsafe {
-            let w = self.ring.ptr.add(at as usize) as *mut u32;
+            let w = self.rec_ptr().add(at as usize) as *mut u32;
             for (j, &(g, delta)) in gather.iter().enumerate() {
                 let a = self.mirror.device_address(g);
                 std::ptr::write_unaligned(w.add(4 * j), a as u32);
@@ -635,7 +635,7 @@ impl Exec {
         // SAFETY: the allocation grants exactly one 16-byte row per job.
         // No table entry aliases the mirror or the separate guard scratch.
         unsafe {
-            let rows = self.ring.ptr.add(at as usize).cast::<[u32; 4]>();
+            let rows = self.rec_ptr().add(at as usize).cast::<[u32; 4]>();
             for (i, j) in jobs.iter().enumerate() {
                 rows.add(i).write_unaligned(stretch_row(j));
             }

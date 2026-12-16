@@ -4043,6 +4043,9 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>, u64)>, ra
             PRE_STATS[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             continue;
         }
+        // (The blocks the title's reads watch noted for the lock-free read check, before the
+        // `PREWALKED` store publishes them, `exec::Track::raise`.)
+        super::exec::fast_note_prewalk(&sub.ranges, sub.unknown, seq);
         {
             let mut g = PRE_SUBS.lock();
             let walked = WALKED.load(Ordering::Acquire);
@@ -4754,6 +4757,24 @@ static ENQUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 pub(crate) static SEND_BLOCKED_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WALKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether the lock-free read check can run (`exec::Track`): the walk on its own thread and the
+/// pre-walk on.
+pub(super) fn fast_possible() -> bool {
+    walk_thread() && prewalk_mode() != 0
+}
+
+/// The submissions handed over, read `SeqCst` (`exec::Track::fresh`, after a block's watch bit).
+pub(super) fn enqueued_seqcst() -> u64 {
+    ENQUEUED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The submissions handed over and then those pre-walked, read in that order: a pre-walked count
+/// at least the handed one means every submission handed over before the call is pre-walked.
+pub(super) fn handed_prewalked() -> (u64, u64) {
+    let handed = ENQUEUED.load(std::sync::atomic::Ordering::SeqCst);
+    (handed, PREWALKED.load(std::sync::atomic::Ordering::Acquire))
+}
+
 /// The submissions handed to the walk's thread so far (0 where the title's own threads walk
 /// them), and the one it walks now (counted from 0): frame generation pairs each of the walk's
 /// flips with the title's submit of its frame by them (`framegen::note_submit`).
@@ -4860,7 +4881,9 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
                         CUR_HAND_NS.store(at, std::sync::atomic::Ordering::Release);
                         CUR_WALK_Q.store(q, std::sync::atomic::Ordering::Relaxed);
                         submit_now(q, &b);
-                        WALKED.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        let walked = WALKED.fetch_add(1, std::sync::atomic::Ordering::Release) + 1;
+                        // (The lock-free read check's view of the walk, `exec::Track::walked_to`.)
+                        super::exec::fast_note_walked(walked);
                         progress_notify();
                     }
                 })
@@ -4871,7 +4894,9 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
         // (The pre-walk gets each submission first, in the same order as the walk.)
         let order = SUBMIT_ORDER.lock();
         let h = super::exec::look_clock();
-        let n = ENQUEUED.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        // (`SeqCst`: a watch's read of the count after its bit, `enqueued_seqcst`, sees every
+        // submission handed over before a pre-walk or walk that missed the bit.)
+        let n = ENQUEUED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         if prewalk_mode() != 0 {
             let ptx = PRE_TX.get_or_init(|| {
                 let (ptx, prx) = std::sync::mpsc::channel::<(u32, Vec<(u64, u32)>, u64)>();

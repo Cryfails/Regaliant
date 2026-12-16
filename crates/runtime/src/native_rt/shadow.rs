@@ -4727,6 +4727,12 @@ pub fn walked_up(limit: std::time::Duration) -> bool {
     ok
 }
 
+/// Every submission the title made is walked (the walk's ops handed to the executor).
+pub(crate) fn all_walked() -> bool {
+    use std::sync::atomic::Ordering;
+    !walk_thread() || WALKED.load(Ordering::Acquire) >= ENQUEUED.load(Ordering::Acquire)
+}
+
 /// The walk's, the pre-walk's and the executor's progress, told to the title's reads of GPU results
 /// that wait for it (`progress_wait`). They polled with sleeps of 20-100 us, and a sleep on Windows
 /// lasts a timer period or more: ~555 such reads a heavy flip, the title's job threads ~30 ms a

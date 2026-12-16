@@ -6016,6 +6016,20 @@ static WB_APPLIED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// executor's stall reports.
 static READS_WAITING: AtomicU64 = AtomicU64::new(0);
 
+/// The title holds up everything: a read of GPU results waits (`alone_wait_writes`) while every
+/// queue with work is blocked on a label, the GPU has done all it was given with its effects in
+/// guest memory, and nothing more is on its way from the walk. What the blocked queues wait for
+/// comes only with the title's next submissions, so the read is let go at once, as on the
+/// console, where the title does not wait there at all. Until 2026-12-16 both sat until the read
+/// was given up after a second and the queue's wait was forced 2 s in, its work run before what
+/// it waited for: the fog's garbage from the boot on (run 20261216-000255, the fog fault), and
+/// with the waits nothing met the RTX 5080's crash of 0.2.0.
+static TITLE_HOLDS: AtomicBool = AtomicBool::new(false);
+/// How long that state must last before a read is let go.
+const TITLE_HOLDS_AFTER: Duration = Duration::from_millis(3);
+/// Reads let go so.
+static READS_LET_GO: AtomicU64 = AtomicU64::new(0);
+
 /// The title's reads of GPU results waiting now (`alone_wait_writes`; the hitch recorder).
 pub fn reads_waiting() -> u64 {
     READS_WAITING.load(Ordering::Relaxed)
@@ -6135,8 +6149,17 @@ pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool>
     } else {
         let mut moved = (done_sum(), Instant::now());
         loop {
-            if super::shadow::progress_wait(limit.min(Duration::from_millis(100)), || met() || EXEC_STOP.load(Ordering::Relaxed)) {
-                break met();
+            if super::shadow::progress_wait(limit.min(Duration::from_millis(100)), || met() || EXEC_STOP.load(Ordering::Relaxed) || TITLE_HOLDS.load(Ordering::Acquire)) {
+                let ok = met();
+                if !ok && TITLE_HOLDS.load(Ordering::Acquire) {
+                    let n = READS_LET_GO.fetch_add(1, Ordering::Relaxed);
+                    if n < 8 || n.is_power_of_two() {
+                        crate::info!("native exec: alone mode: a read of the title's GPU results ({:#x}+{:#x}, allocator {}) let go after {:.1} ms: the submissions {need:x?} (queue, number) wait for what the title submits next (done: {:x?}; {} so far)", ranges[0].0, ranges[0].1, crate::engine::owner(ranges[0].0), t.elapsed().as_secs_f64() * 1e3, ALONE_DONE.lock(), n + 1);
+                    }
+                    READS_WAITING.fetch_sub(1, Ordering::Relaxed);
+                    return Some(false);
+                }
+                break ok;
             }
             let n = done_sum();
             if n != moved.0 || pipe_building() {
@@ -16845,6 +16868,26 @@ impl Run {
         any
     }
 
+    /// Every queue with work is blocked.
+    fn all_blocked(&self) -> bool {
+        !self.blocked.is_empty() && self.queues.iter().all(|(q, v)| v.is_empty() || self.blocked.contains_key(q))
+    }
+
+    /// The guest thread past a point after all the work given: one forced if none is on its way,
+    /// then waited for.
+    fn effects_landed(&mut self) -> bool {
+        let done = GUEST_M_DONE.load(Ordering::Acquire);
+        if done >= self.mk {
+            return true;
+        }
+        if STUCK_POINT_M.load(Ordering::Relaxed) <= done {
+            let _ = self.guest_point(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None }, None, true);
+            self.stats.forced_points += 1;
+            STUCK_POINT_M.store(self.mk, Ordering::Relaxed);
+        }
+        false
+    }
+
     /// Whether a CP write another queue has queued would meet queue `q`'s wait: its value there
     /// meets the compare (a write of a wide label's half alone counts as one that would).
     fn fed(&self, q: u32, addr: u64, wide: bool, func: u32, reference: u64, mask: u64) -> bool {
@@ -16900,15 +16943,7 @@ impl Run {
         if blocked < after {
             return false;
         }
-        // (The guest thread past a point after all the work given: one forced if none is on its way,
-        // then waited for.)
-        let done = GUEST_M_DONE.load(Ordering::Acquire);
-        if done < self.mk {
-            if STUCK_POINT_M.load(Ordering::Relaxed) <= done {
-                let _ = self.guest_point(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None }, None, true);
-                self.stats.forced_points += 1;
-                STUCK_POINT_M.store(self.mk, Ordering::Relaxed);
-            }
+        if !self.effects_landed() {
             return false;
         }
         let now = crate::gpu::hitch::now_us();
@@ -26341,6 +26376,7 @@ fn run(rx: Receiver<Msg>) {
     let mut check: Option<Box<CheckReq>> = None;
     // (A stall said: every queue with work blocked 300 ms or more, reported once until a step runs.)
     let mut stall_said = false;
+    let mut holds_since: Option<Instant> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)
     if continuous() {
@@ -26601,6 +26637,8 @@ fn run(rx: Receiver<Msg>) {
             r.pending_fx.clear();
             r.blocked.clear();
         } else if r.step() {
+            holds_since = None;
+            TITLE_HOLDS.store(false, Ordering::Release);
             EXEC_STARVED.store(false, Ordering::Relaxed);
             stall_said = false;
             continue;
@@ -26645,6 +26683,18 @@ fn run(rx: Receiver<Msg>) {
             }
             if r.force() {
                 continue;
+            }
+            // (`TITLE_HOLDS`.)
+            if READS_WAITING.load(Ordering::Relaxed) > 0 && r.all_blocked() && super::shadow::all_walked() {
+                if r.effects_landed() {
+                    let since = *holds_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= TITLE_HOLDS_AFTER && !TITLE_HOLDS.swap(true, Ordering::AcqRel) {
+                        super::shadow::progress_notify();
+                    }
+                }
+            } else {
+                holds_since = None;
+                TITLE_HOLDS.store(false, Ordering::Release);
             }
             // (A stall: every queue with work blocked 300 ms or more. What each waits on, and the
             // title's reads of GPU results waiting meanwhile, the first 40: at the level's first

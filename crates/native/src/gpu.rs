@@ -1632,6 +1632,7 @@ pub(crate) mod pending_bind_tests {
             slot: (0..n).map(|p| (p, (0, p * PAGE))).collect(),
             live: vec![n as u32], free_by: vec![Vec::new()], fill: None,
             block_bufs: vec![vk::Buffer::null()], marks: sparse_marks.then_some(map), zero: Vec::new(),
+            limbo: Default::default(), limbo_bits: Vec::new(),
         }
     }
 
@@ -1795,6 +1796,8 @@ pub(crate) mod pending_bind_tests {
             block_bufs: vec![vk::Buffer::from_raw(2), vk::Buffer::from_raw(3)],
             marks: None,
             zero: vec![1, 2, 2],
+            limbo: Default::default(),
+            limbo_bits: Vec::new(),
         };
         mirror.pending.stage(bind(1, 2, 0), false);
         let detached = mirror.commit_moves(&[PageMove { page: 0, from: (0, 0), to: (1, 2 * PAGE) }]);

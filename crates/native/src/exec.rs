@@ -2897,7 +2897,10 @@ mod retirement_tests {
         bulk.unclaim(&cold);
         for b in bulk.take_binds().unwrap().binds {
             assert_eq!(b.memory, vk::DeviceMemory::null());
-            expected[(b.resource_offset / bulk.page) as usize] = None;
+            // (Neighbouring unbinds merged into one, `merge_binds`: each page of it.)
+            for i in 0..b.size / bulk.page {
+                expected[(b.resource_offset / bulk.page + i) as usize] = None;
+            }
         }
         // Retake a page from the first slice before its bind, then another
         // after the sweep. Neither must expose the previous occupant's bytes.
@@ -2911,20 +2914,27 @@ mod retirement_tests {
                 assert!(r.admit(&o, false, false));
                 sliced.unclaim(o.pages());
                 if flip == 1 {
-                    assert_ne!(retake(&mut sliced, 1), sliced.page);
+                    // (Which free slot comes back is the unclaim order's, last page first since
+                    // upstream 0.2.3: a run's slots taken again in their order. The bytes check
+                    // below is the test: the retake must never show the slot's previous bytes.)
+                    retake(&mut sliced, 1);
                 }
             } else if flip == 10 {
                 retake(&mut sliced, 2);
             }
             let fills = sliced.take_zero_fills();
             if let Some(batch) = sliced.take_binds() {
+                // (Neighbouring binds merged into one since upstream 0.2.3, `merge_binds`: each
+                // page of a bind mapped in turn.)
                 for b in batch.binds {
-                    assert_eq!(b.size, sliced.page);
-                    mappings[(b.resource_offset / sliced.page) as usize] = match b.memory.as_raw() {
-                        0 => None,
-                        1 => Some((b.memory_offset / sliced.page) as usize),
-                        _ => panic!("unexpected block"),
-                    };
+                    assert!(b.size != 0 && b.size % sliced.page == 0);
+                    for i in 0..b.size / sliced.page {
+                        mappings[(b.resource_offset / sliced.page + i) as usize] = match b.memory.as_raw() {
+                            0 => None,
+                            1 => Some((b.memory_offset / sliced.page + i) as usize),
+                            _ => panic!("unexpected block"),
+                        };
+                    }
                 }
             }
             for (offset, len) in fills {

@@ -714,6 +714,11 @@ const CONTROL_SWITCHES: &[ControlSwitch] = &[
         set: native_rt::exec::set_flip_drain,
     },
     ControlSwitch {
+        name: "REC_INPLACE",
+        get: native::exec::rec_inplace_enabled,
+        set: native::exec::set_rec_inplace,
+    },
+    ControlSwitch {
         name: "RECCOPY",
         get: native::exec::reccopy_enabled,
         set: native::exec::set_reccopy,

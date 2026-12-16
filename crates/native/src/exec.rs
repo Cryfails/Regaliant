@@ -869,7 +869,8 @@ impl BindProof {
 
 fn bind_proof_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_BIND_PROOF").ok().as_deref() != Some("0"))
+    // (A diagnostic: off in play, `DS_NATIVE_BIND_PROOF=1` for the boot that proves the cause.)
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_BIND_PROOF").ok().as_deref() == Some("1"))
 }
 
 /// Whether `sem` has passed `value` (a lost device's all-ones value is not a pass).

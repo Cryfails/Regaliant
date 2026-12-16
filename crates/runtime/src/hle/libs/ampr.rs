@@ -387,6 +387,8 @@ fn worker(n: usize, q: &'static Queue) {
         };
         let (res, err_off) = execute(&s);
         if s.result != 0 {
+            // (Not into a page being imported: `importgate`.)
+            let _gate = crate::native_rt::importgate::store();
             unsafe {
                 wr32(s.result, res as u32);
                 wr32(s.result + 4, err_off);
@@ -577,6 +579,7 @@ fn execute(s: &Submission) -> (i32, u32) {
                             lo | (hi << 32)
                         }
                     };
+                    let _gate = crate::native_rt::importgate::store();
                     unsafe { wr64(a, value) };
                     Ok(REC_FIXED)
                 }

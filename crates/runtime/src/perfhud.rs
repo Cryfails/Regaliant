@@ -119,6 +119,28 @@ pub fn picture(frame_h: u32, hdr: bool) -> Option<Arc<Picture>> {
     PICTURE.lock().clone().filter(|p| p.frame == key)
 }
 
+/// The times between frames where the card spaces the generated frames itself (RTX 50 cards with
+/// DLSS Frame Generation, `VK_NV_present_metering`): the frames of one picture are then presented
+/// together, under a millisecond apart, and shown evenly until the next. Each such burst's time is
+/// shared by its frames; counted as presented, the lows read half or a third of what the screen
+/// showed (a player's RTX 5080, 2026-12-16). Only where at least two in five of the times are
+/// that short, as every burst gives: a stray short one stays as it is.
+fn spread_bursts(iv: &mut [u64]) {
+    const TOGETHER_US: u64 = 1_000;
+    if iv.iter().filter(|&&d| d < TOGETHER_US).count() * 5 < iv.len() * 2 {
+        return;
+    }
+    let mut first = 0;
+    for i in 0..iv.len() {
+        if iv[i] >= TOGETHER_US {
+            let n = (i + 1 - first) as u64;
+            let each = iv[first..=i].iter().sum::<u64>() / n;
+            iv[first..=i].fill(each.max(1));
+            first = i + 1;
+        }
+    }
+}
+
 /// The frame rate over the last second, and the 1% and 0.1% lows over the times kept: the
 /// game's flips (`FLIPS`) or the frames shown below frame generation (`SHOWN`).
 fn rates(now: u64, times: &Mutex<VecDeque<u64>>) -> Option<(f64, f64, f64)> {
@@ -128,6 +150,7 @@ fn rates(now: u64, times: &Mutex<VecDeque<u64>>) -> Option<(f64, f64, f64)> {
         return None;
     }
     let mut iv: Vec<u64> = q.iter().zip(q.iter().skip(1)).map(|(a, b)| b.saturating_sub(*a).max(1)).collect();
+    spread_bursts(&mut iv);
     // (The intervals ending in the last second; the newest at least.)
     let recent: Vec<u64> = q.iter().skip(1).zip(iv.iter()).filter(|(t, _)| **t + RATE_US >= now).map(|(_, d)| *d).collect();
     let recent = if recent.is_empty() { vec![*iv.last()?] } else { recent };
@@ -464,6 +487,21 @@ pub fn status() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frames_presented_together_share_their_time() {
+        // (2x: pairs 0.1 ms apart every 24 ms; 3x: threes.)
+        let mut v = vec![100, 23_900, 100, 23_900];
+        spread_bursts(&mut v);
+        assert_eq!(v, vec![12_000; 4]);
+        let mut v = vec![300, 100, 29_600, 300, 100, 29_600];
+        spread_bursts(&mut v);
+        assert_eq!(v, vec![10_000; 6]);
+        // (Evenly spaced, with one short time: as they are.)
+        let mut v = vec![8_000, 8_100, 500, 15_000, 8_000];
+        spread_bursts(&mut v);
+        assert_eq!(v, vec![8_000, 8_100, 500, 15_000, 8_000]);
+    }
 
     #[test]
     fn nvml_ids_parse() {

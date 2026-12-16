@@ -32,6 +32,9 @@ const fn v(name: &'static str, string: u64, obj: u64, kind: Kind) -> Var {
 }
 
 pub const VARS: &[Var] = &[
+    // The renderer's own: whether its draws' jobs wait in the frame for the GPU's index cull
+    // counts, to leave out the draws the culls emptied (`apply`).
+    v("cullZeroIndexIndirectCalls", 0x24bc876, 0x2f32ae0, Kind::Bool),
     v("r_bloomEnable", 0x24ebf06, 0x2f0ba58, Kind::Bool),
     v("r_bloomOverrideEnable", 0x2479775, 0x2f0bc48, Kind::Bool),
     v("r_dofOverrideEnable", 0x2440f19, 0x2f0c8f8, Kind::Bool),

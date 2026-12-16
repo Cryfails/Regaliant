@@ -4107,6 +4107,9 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                 cond_end = None;
                 ps.list.push(PreCmd::Cond(None));
             }
+            if super::cmdcheck::on() && ps.list_on && p.payload.len() == 2 && matches!(p.op, 0x69 | 0x76 | 0x79) {
+                super::cmdcheck::packet(addr + 4 * p.at as u64, [words[p.at], p.payload[0], p.payload[1]], queue, p.at, words.len());
+            }
             let cmd = pm4::apply(&p, &mut regs, &mut ds, &mut |a, out| Guest.read(a, out)).unwrap_or(None);
             match cmd {
                 Some(c @ (Command::Dispatch { .. } | Command::DispatchIndirect { .. })) => {
@@ -4779,6 +4782,12 @@ pub fn walked_up(limit: std::time::Duration) -> bool {
     WALK_WAITS[0].fetch_add(1, Ordering::Relaxed);
     WALK_WAITS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
     ok
+}
+
+/// Every submission the title made is walked (the walk's ops handed to the executor).
+pub(crate) fn all_walked() -> bool {
+    use std::sync::atomic::Ordering;
+    !walk_thread() || WALKED.load(Ordering::Acquire) >= ENQUEUED.load(Ordering::Acquire)
 }
 
 /// The walk's, the pre-walk's and the executor's progress, told to the title's reads of GPU results

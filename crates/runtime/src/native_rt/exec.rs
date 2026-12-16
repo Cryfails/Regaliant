@@ -1332,6 +1332,23 @@ fn vram_target_pct() -> u64 {
     pressure_vram_pct().saturating_sub(5)
 }
 const PRESSURE_MEMORY_MIB: u64 = 4096;
+/// The mirror's trim: every how many flips, and the flips a page goes untouched before it is given
+/// back. Short of video memory every 15 flips after 120 (after 300 the walk at an 8 GB card's
+/// budget peaked 640 MiB higher than after 30, NATIVE-FINDINGS.md 2026-12-16); short of the PC's commit alone every 120
+/// after 600; else every 300 after 1800, the PC's memory short or not: the mirror is video memory,
+/// and its pages given back leave the PC no more memory. (Until 2026-12-16 every 30 after 30 under
+/// any of them: on a 16 GB PC with 3 GB of video memory free, 900,000 pages went in 27 minutes
+/// and came back, 60% of them within 4 s, 89% within 30 s, each unbind and bind 0.25-1 ms of a
+/// stalled GPU there: NATIVE-FINDINGS.md 2026-12-16.)
+fn mirror_rounds() -> (u64, u64) {
+    if !VRAM_PRESSURE.load(Ordering::Relaxed) {
+        (300, 1800)
+    } else if VRAM_COMMIT_ONLY.load(Ordering::Relaxed) {
+        (120, 600)
+    } else {
+        (15, 120)
+    }
+}
 /// `DS_NATIVE_MIRROR_PACE=<every>/<keep>` (diagnosis): the mirror's trim every that many flips,
 /// giving back blocks the walk has not touched for `keep` flips, whatever the memory says (a fast
 /// pace makes the give-backs' races with the walk's reads frequent, for their A/Bs).
@@ -1348,9 +1365,10 @@ fn mirror_pace() -> Option<(u64, u64)> {
 
 /// A scheduled round also drives compaction. Between rounds only an
 /// unfinished sweep advances. An explicit pace bypasses pressure pacing.
-fn mirror_schedule(flip: u64, last: u64, pace: Option<(u64, u64)>, pressure: bool) -> (bool, bool, u64) {
+/// `rounds`: the cadence and keep the memory asks for (`mirror_rounds`).
+fn mirror_schedule(flip: u64, last: u64, pace: Option<(u64, u64)>, pressure: bool, rounds: (u64, u64)) -> (bool, bool, u64) {
     let pressure = pace.is_none() && pressure;
-    let (every, keep) = pace.unwrap_or(if pressure { (30, 30) } else { (300, 1800) });
+    let (every, keep) = pace.unwrap_or(rounds);
     (flip.saturating_sub(last) >= every, pressure, keep)
 }
 
@@ -6003,7 +6021,7 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, m: u64) {
             touched.push(base >> 12);
         }
         // (Not imported, or it would not have come through the ring: its window wanted.)
-        super::imports::ask(base);
+        super::imports::ask_used(base, EXEC_FLIPS.load(Ordering::Relaxed), true);
         // (Stored straight from the ring, in cached memory (`Gpu::buffer_cached`: read uncached
         // it took 1-3.6 s a gather at the boot's and the level's start, NATIVE-FINDINGS.md
         // 2026-12-04 morning), main's caches invalidated once for the page's written span after
@@ -6014,6 +6032,7 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, m: u64) {
             own_store(base, 4096);
         }
         let (mut lo, mut hi) = (usize::MAX, 0usize);
+        let _gate = super::importgate::store();
         for w in 0..32usize {
             let mut m = unsafe { std::ptr::read_volatile(rec.add(1 + w)) };
             while m != 0 {
@@ -6173,6 +6192,28 @@ static WB_APPLIED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// executor's stall reports.
 static READS_WAITING: AtomicU64 = AtomicU64::new(0);
 
+/// The title holds up everything: a read of GPU results waits (`alone_wait_writes`) while every
+/// queue with work is blocked on a label, the GPU has done all it was given with its effects in
+/// guest memory, and nothing more is on its way from the walk. What the blocked queues wait for
+/// comes only with the title's next submissions, so the read is let go at once, as on the
+/// console, where the title does not wait there at all. Until 2026-12-16 both sat until the read
+/// was given up after a second and the queue's wait was forced 2 s in, its work run before what
+/// it waited for: the fog's garbage from the boot on (run 20261216-000255, the fog fault), and
+/// with the waits nothing met the RTX 5080's crash of 0.2.0.
+/// The title's submissions handed over when it was found so (`shadow::handed`) and one, 0 while
+/// it is not: a read is let go only while that is still all of them (`title_holds`), so none that
+/// waits for a submission made since.
+static TITLE_HOLDS: AtomicU64 = AtomicU64::new(0);
+
+fn title_holds() -> bool {
+    let h = TITLE_HOLDS.load(Ordering::Acquire);
+    h != 0 && h == super::shadow::handed() + 1
+}
+/// How long that state must last before a read is let go.
+const TITLE_HOLDS_AFTER: Duration = Duration::from_millis(3);
+/// Reads let go so.
+static READS_LET_GO: AtomicU64 = AtomicU64::new(0);
+
 /// The title's reads of GPU results waiting now (`alone_wait_writes`; the hitch recorder).
 pub fn reads_waiting() -> u64 {
     READS_WAITING.load(Ordering::Relaxed)
@@ -6292,8 +6333,17 @@ pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool>
     } else {
         let mut moved = (done_sum(), Instant::now());
         loop {
-            if super::shadow::progress_wait(limit.min(Duration::from_millis(100)), || met() || EXEC_STOP.load(Ordering::Relaxed)) {
-                break met();
+            if super::shadow::progress_wait(limit.min(Duration::from_millis(100)), || met() || EXEC_STOP.load(Ordering::Relaxed) || title_holds()) {
+                let ok = met();
+                if !ok && title_holds() {
+                    let n = READS_LET_GO.fetch_add(1, Ordering::Relaxed);
+                    if n < 8 || n.is_power_of_two() {
+                        crate::info!("native exec: alone mode: a read of the title's GPU results ({:#x}+{:#x}, allocator {}) let go after {:.1} ms: the submissions {need:x?} (queue, number) wait for what the title submits next (done: {:x?}; {} so far)", ranges[0].0, ranges[0].1, crate::engine::owner(ranges[0].0), t.elapsed().as_secs_f64() * 1e3, ALONE_DONE.lock(), n + 1);
+                    }
+                    READS_WAITING.fetch_sub(1, Ordering::Relaxed);
+                    return Some(false);
+                }
+                break ok;
             }
             let n = done_sum();
             if n != moved.0 || pipe_building() {
@@ -6665,6 +6715,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                     let words: Vec<u32> = (0..n).map(|k| unsafe { std::ptr::read_volatile((p as *const u32).add(k)) }).collect();
                                     if crate::gpu::cp::guest_readable(buf, crate::gpu::lodstats::BUFFER_BYTES) {
                                         own_store(buf, crate::gpu::lodstats::BUFFER_BYTES);
+                                        let _gate = super::importgate::store();
                                         let (sampled, by_mip) = unsafe { crate::gpu::lodstats::write_measured(buf, &words, slot, None) };
                                         static LOD_LOG: AtomicU64 = AtomicU64::new(0);
                                         let k = LOD_LOG.fetch_add(1, Ordering::Relaxed);
@@ -6681,6 +6732,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                 None => {
                                     if crate::gpu::cp::guest_readable(buf, crate::gpu::lodstats::BUFFER_BYTES) {
                                         own_store(buf, crate::gpu::lodstats::BUFFER_BYTES);
+                                        let _gate = super::importgate::store();
                                         unsafe { crate::gpu::lodstats::report(buf, 1, reset) };
                                     }
                                 }
@@ -8606,24 +8658,29 @@ fn ws_cap_note() -> String {
     }
 }
 
-/// This process's page faults a second since the last call (soft and hard together), for the
-/// memory line.
+/// This process's page faults a second since the last call (soft and hard together), and those of
+/// them that read the disk, for the memory line: the second are a PC short of memory.
 fn fault_rate() -> String {
     use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    static LAST: parking_lot::Mutex<Option<(u32, Instant)>> = parking_lot::Mutex::new(None);
+    static LAST: parking_lot::Mutex<Option<(u32, Option<u32>, Instant)>> = parking_lot::Mutex::new(None);
     let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
     c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
     if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } == 0 {
-        return "?".into();
+        return "? page faults a second".into();
     }
+    let hard = crate::gpu::threadcpu::hard_faults();
     let now = Instant::now();
     let mut g = LAST.lock();
     let r = match *g {
-        Some((n, t)) => format!("{:.0}", c.PageFaultCount.wrapping_sub(n) as f64 / now.duration_since(t).as_secs_f64().max(1e-3)),
-        None => "?".into(),
+        Some((n, h, t)) => {
+            let s = now.duration_since(t).as_secs_f64().max(1e-3);
+            let disk = hard.zip(h).map_or("?".to_string(), |(a, b)| format!("{:.0}", a.wrapping_sub(b) as f64 / s));
+            format!("{:.0} page faults a second, {disk} of them read from the disk", c.PageFaultCount.wrapping_sub(n) as f64 / s)
+        }
+        None => "? page faults a second".into(),
     };
-    *g = Some((c.PageFaultCount, now));
+    *g = Some((c.PageFaultCount, hard, now));
     r
 }
 
@@ -8773,7 +8830,7 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
     let (bl, bn, bm, bmn) = ::native::gpu::buffer_census();
     let ic = |i: usize| EXEC_IMG_CENSUS[i].load(Ordering::Relaxed);
     format!(
-        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident ({} page faults a second{}); video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {} ({} held now, {} freed unused), on its thread {}, freed empty {}; new ones by why: the first of their type {}, the drained one had a range {}, free bytes enough but no range {}, the others full {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; the written-bit map's {}; by owner: {}; bound so far by the records' V#s {} MiB ({} MiB of it written ones'), their global pointers with an extent {} MiB, without one {} MiB (the engine's records looked up for them: {} found, {} read again, {} misses); records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB; pages' blocks in system memory {} MiB ({} MiB given out; page-outs that waited for a block {}, made in a buffer of their own {})",
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident ({}{}); video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {} ({} held now, {} freed unused), on its thread {}, freed empty {}; new ones by why: the first of their type {}, the drained one had a range {}, free bytes enough but no range {}, the others full {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; the written-bit map's {}; by owner: {}; bound so far by the records' V#s {} MiB ({} MiB of it written ones'), their global pointers with an extent {} MiB, without one {} MiB (the engine's records looked up for them: {} found, {} read again, {} misses); records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB; pages' blocks in system memory {} MiB ({} MiB given out; page-outs that waited for a block {}, made in a buffer of their own {})",
         fault_rate(),
         ws_cap_note(),
         EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
@@ -12429,6 +12486,9 @@ impl Front {
         if buf_watch_any() && !wranges.is_empty() {
             buf_writers_note(prog.hash, self.queue, &wranges);
         }
+        if super::cmdcheck::on() {
+            super::cmdcheck::writers(prog.hash, self.queue, &wranges);
+        }
         self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rsrc1, rec: RecRef::new(pre), groups, cond: None, own_loads, snap: None, loads_done: false, note: None, wb, h: self.load_h, gpu: Vec::new(), batch: Vec::new() })));
         self.stats.dispatches += 1;
         ITEM_RUNS_X[0].fetch_add(1, Ordering::Relaxed);
@@ -12834,6 +12894,9 @@ impl Front {
         }
         if buf_watch_any() && !wranges.is_empty() {
             buf_writers_note(prog.hash, self.queue, &wranges);
+        }
+        if super::cmdcheck::on() {
+            super::cmdcheck::writers(prog.hash, self.queue, &wranges);
         }
         self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rsrc1, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue, prog.hash) } else { WbRanges::new() }, h: self.load_h, gpu, batch: Vec::new() })));
         self.stats.dispatches += 1;
@@ -15304,6 +15367,8 @@ struct XStats {
     /// The mirror's pages kept at their release for GPU results guest memory does not hold yet.
     mirror_kept_gpu: u64,
     last_mirror_trim: u64,
+    /// The flip of the last look for a mirror block to empty by moving its pages.
+    last_mirror_compact: u64,
     /// The imports given back unused (`Imports::idle`): the last flip it looked, its rounds.
     last_import_idle: u64,
     import_idle_rounds: u64,
@@ -17271,7 +17336,7 @@ impl Run {
                     let nv = nv.iter().take(6).map(|&(k, c)| format!("{} {}", names.get(&(k as u8)).cloned().unwrap_or_else(|| if k == 0 { "none".to_string() } else { format!("owner {k}") }), m(c))).collect::<Vec<_>>().join(", ");
                     format!("{}, {}, {}, {}, {}, {} (by owner: {nv})", m(n[0]), m(n[1]), m(n[2]), m(n[3]), m(n[4]), m(n[5]))
                 };
-                { let lx = self.k.sync(); crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks ({} MiB of free slots; the pages by the walk's last touch in its last 2, 8, 30 and 120 flips, before, never: {ages} MiB); pages untouched for long proposed for giving back so far {}, unbound {} (kept for GPU results not landed {}, for the executor's own {}); blocks emptied for their memory: {} rounds, {} pages moved on the GPU, {} blocks freed, {} binds after the work before them; the written-bit map's pages bound {} (zeroed so far {} MiB); the mirror's pages filled as bound {} MiB", (lx.ex.mirror.pages * lx.ex.mirror.page) >> 20, lx.ex.mirror.held_bytes() >> 20, lx.ex.mirror.holes() >> 20, self.lsnap.mirror_proposed, MIRROR_UNBOUND.load(Ordering::Relaxed), self.stats.mirror_kept_gpu, MIRROR_KEPT_OWN.load(Ordering::Relaxed), self.stats.mirror_compact_rounds, lx.ex.stats.mirror_moved_pages, lx.ex.stats.mirror_blocks_freed, lx.ex.stats.binds_after_work, lx.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB, {} given back so far", m.bytes >> 20, m.given_back)), lx.ex.stats.marks_zeroed >> 20, lx.ex.stats.mirror_zeroed >> 20); }
+                { let lx = self.k.sync(); crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks ({} MiB of free slots; the pages by the walk's last touch in its last 2, 8, 30 and 120 flips, before, never: {ages} MiB); pages untouched for long proposed for giving back so far {}, unbound {} in {} binds, {} taken back before it (kept for GPU results not landed {}, for the executor's own {}); blocks emptied for their memory: {} rounds, {} pages moved on the GPU, {} blocks freed, {} binds after the work before them; the written-bit map's pages bound {} (zeroed so far {} MiB); the mirror's pages filled as bound {} MiB", (lx.ex.mirror.pages * lx.ex.mirror.page) >> 20, lx.ex.mirror.held_bytes() >> 20, lx.ex.mirror.holes() >> 20, self.lsnap.mirror_proposed, MIRROR_UNBOUND.load(Ordering::Relaxed), ::native::gpu::LIMBO[3].load(Ordering::Relaxed), ::native::gpu::LIMBO[1].load(Ordering::Relaxed), self.stats.mirror_kept_gpu, MIRROR_KEPT_OWN.load(Ordering::Relaxed), self.stats.mirror_compact_rounds, lx.ex.stats.mirror_moved_pages, lx.ex.stats.mirror_blocks_freed, lx.ex.stats.binds_after_work, lx.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB, {} given back so far", m.bytes >> 20, m.given_back)), lx.ex.stats.marks_zeroed >> 20, lx.ex.stats.mirror_zeroed >> 20); }
                 { let sw: Vec<u64> = ::native::exec::SAT_WAITS.iter().map(|a| a.load(Ordering::Relaxed)).collect(); crate::info!("native exec: the submissions' waits so far at flip {}: {} left out as passed, {} taken on the host ({:.1} ms, the longest {:.2} ms), {} kept for the GPU (`native set satwaits`); {} waits passed with a write to their label still queued before them on another queue, {} on a value from before their own pending write", self.flips, sw[0], sw[1], sw[3] as f64 / 1e6, sw[4] as f64 / 1e6, sw[2], self.stats.waits_early, self.stats.waits_stale); }
                 { let rc: Vec<u64> = ::native::gpu::RECLAIMS.iter().map(|a| a.load(Ordering::Relaxed)).collect(); let sites: Vec<String> = { let mut v: Vec<(u32, u64)> = ::native::gpu::RECLAIM_SITES.lock().ok().and_then(|g| g.as_ref().map(|m| m.iter().map(|(a, b)| (*a, *b)).collect())).unwrap_or_default(); v.sort_by(|a, b| b.1.cmp(&a.1)); v.iter().take(8).map(|(l, n)| format!("line {l} {n}")).collect() }; crate::info!("native exec: the mirror's pages bound so far at flip {}: {} given back before (since under 0.25 s {}, 1 s {}, 4 s {}, 30 s {}, longer {}; by the claim's line: {}), {} never given back", self.flips, rc[..5].iter().sum::<u64>(), rc[0], rc[1], rc[2], rc[3], rc[4], sites.join(", "), rc[5]); }
             }
@@ -17281,6 +17346,10 @@ impl Run {
 
     /// Runs a queue's first op, which `passes` let through.
     fn run_front(&mut self, q: u32) {
+        // (`TITLE_HOLDS`: something runs again, by a label the title wrote itself perhaps.)
+        if TITLE_HOLDS.load(Ordering::Relaxed) != 0 {
+            TITLE_HOLDS.store(0, Ordering::Release);
+        }
         let bt = self.blocked.remove(&q);
         FRONT_BLOCKED_US.store(bt.map_or(0, |t| t.elapsed().as_micros() as u64), Ordering::Relaxed);
         if let Some(&Op::Wait { addr, wide, func, reference, mask, walk, epoch, .. }) = self.queues.get(&q).and_then(|v| v.front()) {
@@ -17437,6 +17506,26 @@ impl Run {
         any
     }
 
+    /// Every queue with work is blocked.
+    fn all_blocked(&self) -> bool {
+        !self.blocked.is_empty() && self.queues.iter().all(|(q, v)| v.is_empty() || self.blocked.contains_key(q))
+    }
+
+    /// The guest thread past a point after all the work given: one forced if none is on its way,
+    /// then waited for.
+    fn effects_landed(&mut self) -> bool {
+        let done = GUEST_M_DONE.load(Ordering::Acquire);
+        if done >= self.mk {
+            return true;
+        }
+        if STUCK_POINT_M.load(Ordering::Relaxed) <= done {
+            let _ = self.guest_point(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None }, None, true);
+            self.stats.forced_points += 1;
+            STUCK_POINT_M.store(self.mk, Ordering::Relaxed);
+        }
+        false
+    }
+
     /// Whether a CP write another queue has queued would meet queue `q`'s wait: its value there
     /// meets the compare (a write of a wide label's half alone counts as one that would).
     fn fed(&self, q: u32, addr: u64, wide: bool, func: u32, reference: u64, mask: u64) -> bool {
@@ -17492,15 +17581,7 @@ impl Run {
         if blocked < after {
             return false;
         }
-        // (The guest thread past a point after all the work given: one forced if none is on its way,
-        // then waited for.)
-        let done = GUEST_M_DONE.load(Ordering::Acquire);
-        if done < self.mk {
-            if STUCK_POINT_M.load(Ordering::Relaxed) <= done {
-                let _ = self.guest_point(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None }, None, true);
-                self.stats.forced_points += 1;
-                STUCK_POINT_M.store(self.mk, Ordering::Relaxed);
-            }
+        if !self.effects_landed() {
             return false;
         }
         let now = crate::gpu::hitch::now_us();
@@ -17711,6 +17792,7 @@ impl Run {
                     {
                         let ld = |a: &[std::sync::atomic::AtomicU64; 3]| a.each_ref().map(|x| x.load(Ordering::Relaxed));
                         let (fa, fh, sv) = (ld(&super::imports::FREED_AHEAD), ld(&super::imports::FREED_HERE), ld(&super::imports::SERVICE));
+                        crate::info!("native exec: alone mode: the imports' gate: {}", super::importgate::status());
                         crate::info!("native exec: alone mode: imports freed on the freer's thread {} in {:.1} ms ({:.2} at most), on the executor's {} in {:.1} ms ({:.2} at most); the executor's service of the imports {} times in {:.1} ms ({:.2} at most)", fa[0], fa[1] as f64 / 1e6, fa[2] as f64 / 1e6, fh[0], fh[1] as f64 / 1e6, fh[2] as f64 / 1e6, sv[0], sv[1] as f64 / 1e6, sv[2] as f64 / 1e6);
                     }
                 }
@@ -18178,7 +18260,7 @@ impl Run {
                                 gpu_pages += 1;
                             }
                             None => {
-                                super::imports::ask(a);
+                                super::imports::ask_used(a, self.flips, false);
                                 cpu.push(p);
                             }
                         }
@@ -21370,14 +21452,32 @@ impl Run {
                         { crate::info!("native exec: sparse textures at flip {}: made {}, made whole instead {} ({}), made whole later for the GPU's writes {}, parts bound {}, submissions with their binds {}, held without their top level {} ({} MiB of top levels, {} views of the top level alone given the second); the executor's time making them {:.0} ms (created {:.0}, their requirements {:.0}, their ranges placed {:.0}; the longest {:.1}); the submission thread's binds {} in {:.0} ms (the longest {:.1} ms), {} with textures' in {:.0} ms", self.flips, st.sparse_made, st.sparse_refused, why.join("; "), st.sparse_resident, st.sparse_parts, st.texture_binds, lx.ex.images.top_left_made, lx.ex.images.top_left_bytes >> 20, ::native::exec::TOP_ALONE_VIEWS.load(Ordering::Relaxed), ms(st.sparse_ns[0] + st.sparse_ns[1] + st.sparse_ns[2]), ms(st.sparse_ns[0]), ms(st.sparse_ns[1]), ms(st.sparse_ns[2]), ms(st.sparse_ns[3]), bt[0], ms(bt[1]), ms(bt[2]), bt[3], ms(bt[4])); }
                     }
                     // (Every frame drawn: the mirror's pages the walk has not touched for long
-                    // proposed for giving back: 30 flips under memory pressure, as the images',
-                    // else 1800. At 120 under pressure, until 2026-12-07, the mirror's blocks
-                    // peaked at 2.75-2.88 GB a walk on an 8 GB card's budget, at 30 at 2.56, the
-                    // copies into the mirror within the walks' spread: NATIVE-FINDINGS.md.)
+                    // proposed for giving back, `mirror_rounds`: offered to the walk
+                    // (`Exec::mirror_offer`), an offer of the pressure's only while short of video
+                    // memory itself (the mirror is video memory: its pages given back leave the
+                    // PC's commit no more room), and those given back through the limbo unbound a
+                    // few runs a flip, `Exec::mirror_drain`. Until 2026-12-16 every 30 flips after
+                    // 30 under any memory pressure: NATIVE-FINDINGS.md.)
+                    if mirror_trim_on() {
+                        let runs = if VRAM_PRESSURE_HARD.load(Ordering::Relaxed) && !VRAM_COMMIT_ONLY.load(Ordering::Relaxed) {
+                            64
+                        } else if VRAM_PRESSURE.load(Ordering::Relaxed) {
+                            16
+                        } else {
+                            8
+                        };
+                        self.k.go(move |l| match l.ex.mirror_drain(runs) {
+                            Ok(n) => {
+                                MIRROR_UNBOUND.fetch_add(n, Ordering::Relaxed);
+                            }
+                            Err(e) => crate::warn!("native exec: the mirror's give-back: {e}"),
+                        });
+                    }
                     let lx = self.k.sync();
                     if mirror_trim_on() {
+                        let vram_short = VRAM_PRESSURE.load(Ordering::Relaxed) && !VRAM_COMMIT_ONLY.load(Ordering::Relaxed);
                         let (due, pressure, keep) = mirror_schedule(
-                            self.flips, self.stats.last_mirror_trim, mirror_pace(), MEM_PRESSURE.load(Ordering::Relaxed),
+                            self.flips, self.stats.last_mirror_trim, mirror_pace(), vram_short, mirror_rounds(),
                         );
                         let tm = Instant::now();
                         let (gd, dg, dd, pu) = (
@@ -21391,11 +21491,20 @@ impl Run {
                         });
                         if due {
                             self.stats.last_mirror_trim = self.flips;
+                            // (Under video memory's pressure the emptiest block emptied too, its
+                            // pages moved on the GPU, `DS_NATIVE_MIRROR_COMPACT=0` not: while more
+                            // than two blocks' worth of slots is free. Only one of 64 pages or
+                            // fewer (`Exec::mirror_compact`) and every 120 flips at most, each page
+                            // moved a bind the GPU waits for: rounds of ~760 pages until
+                            // 2026-12-16.)
                             if mirror_compact_on()
+                                && self.flips >= self.stats.last_mirror_compact + 120
                                 && VRAM_PRESSURE.load(Ordering::Relaxed)
+                                && !VRAM_COMMIT_ONLY.load(Ordering::Relaxed)
                                 && lx.ex.mirror.holes() >= 2 * ::native::gpu::MIRROR_BLOCK
                             {
-                                match lx.ex.mirror_compact(2) {
+                                self.stats.last_mirror_compact = self.flips;
+                                match lx.ex.mirror_compact(1) {
                                     Ok((n, _)) if n > 0 => {
                                         self.stats.mirror_compact_rounds += 1;
                                     }
@@ -24671,6 +24780,7 @@ impl Lister {
             let key = self.img.view_owner_of(i, storage)?;
             Some(self.img.images.get(&key)?.n.image)
         }).map_err(|e| format!("{e} (program {:016x}, groups {:?})", d.prog.hash, d.groups));
+        self.ex.note_prog(d.prog.hash);
         self.ex.disp_writes.clear();
         self.ex.checkpoint(d.prog.hash, false);
         self.img.probe_after(&mut self.ex);
@@ -26287,6 +26397,7 @@ impl Lister {
             let key = self.img.view_owner_of(i, storage)?;
             Some(self.img.images.get(&key)?.n.image)
         }).map_err(|e| format!("{e} (program {:016x}, groups {:?})", d.prog.hash, d.groups));
+        self.ex.note_prog(d.prog.hash);
         self.ex.disp_writes.clear();
         self.ex.checkpoint(d.prog.hash, false);
         self.img.probe_after(&mut self.ex);
@@ -27341,6 +27452,7 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
     let mut check: Option<Box<CheckReq>> = None;
     // (A stall said: every queue with work blocked 300 ms or more, reported once until a step runs.)
     let mut stall_said = false;
+    let mut holds_since: Option<(Instant, u64)> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)
     if continuous() {
@@ -27444,7 +27556,7 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
                 // (Every change logged: on even ticks only, the level load's spells went unseen in
                 // half the boots, NATIVE-FINDINGS 2026-12-03.)
                 if hot != MEM_PRESSURE.swap(hot, Ordering::Relaxed) {
-                    crate::info!("native exec: memory pressure {} ({phys} MiB free, {commit} MiB of commit, video memory {} MiB of budget {} MiB)", if !hot { "off" } else if vram_hot || !super::tex::on() { "on: textures unused for 30 flips given back" } else { "on: the mirror's pages given back sooner (textures as before: video memory has room)" }, budget.map_or(0, |b| b.0 >> 20), budget.map_or(0, |b| b.1 >> 20));
+                    crate::info!("native exec: memory pressure {} ({phys} MiB free, {commit} MiB of commit, video memory {} MiB of budget {} MiB)", if !hot { "off" } else if vram_hot || !super::tex::on() { "on: textures unused for 30 flips given back" } else { "on (textures and the mirror's pages as before: video memory has room)" }, budget.map_or(0, |b| b.0 >> 20), budget.map_or(0, |b| b.1 >> 20));
                 }
                 if ticks % 20 == 0 {
                     crate::info!("native exec: memory: {}", memory_line(phys, commit));
@@ -27601,16 +27713,27 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
                 busy.store(false, Ordering::Release);
             });
         }
+        // (`TITLE_HOLDS`: the title's submissions handed over, where each was walked before the
+        // messages are taken, so that all of their work is in the queues after it.)
+        let h = super::shadow::handed();
+        let mut all_in = super::shadow::all_walked().then_some(h);
         loop {
             // (Every frame drawn: no more taken while its queues are full; with nothing to
             // run it still takes one message at a time below, a wait's producer among them.)
             if continuous() && r.queues.values().map(|q| q.len()).sum::<usize>() >= MAX_QUEUED_OPS {
                 r.stats.full_stops += 1;
+                all_in = None;
                 break;
             }
             match rx.try_recv() {
-                Ok(Msg::Sub(s)) => r.take(s),
+                Ok(Msg::Sub(s)) => {
+                    holds_since = None;
+                    TITLE_HOLDS.store(0, Ordering::Release);
+                    r.take(s)
+                }
                 Ok(Msg::Frame(v)) => {
+                    holds_since = None;
+                    TITLE_HOLDS.store(0, Ordering::Release);
                     for s in v {
                         r.take(s);
                     }
@@ -27628,6 +27751,8 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
             r.pending_fx.clear();
             r.blocked.clear();
         } else if r.step() {
+            holds_since = None;
+            TITLE_HOLDS.store(0, Ordering::Release);
             EXEC_STARVED.store(false, Ordering::Relaxed);
             stall_said = false;
             continue;
@@ -27673,6 +27798,24 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
             if r.force() {
                 continue;
             }
+            // (`TITLE_HOLDS`.)
+            match all_in.filter(|&h| h == super::shadow::handed() && READS_WAITING.load(Ordering::Relaxed) > 0 && r.all_blocked()) {
+                Some(h) => {
+                    if r.effects_landed() {
+                        if holds_since.is_none_or(|s| s.1 != h) {
+                            holds_since = Some((Instant::now(), h));
+                        }
+                        let since = holds_since.map_or(Instant::now(), |s| s.0);
+                        if since.elapsed() >= TITLE_HOLDS_AFTER && TITLE_HOLDS.swap(h + 1, Ordering::AcqRel) != h + 1 {
+                            super::shadow::progress_notify();
+                        }
+                    }
+                }
+                None => {
+                    holds_since = None;
+                    TITLE_HOLDS.store(0, Ordering::Release);
+                }
+            }
             // (A stall: every queue with work blocked 300 ms or more. What each waits on, and the
             // title's reads of GPU results waiting meanwhile, the first 40: at the level's first
             // frames the reads that wait for every walked submission went on without them after
@@ -27707,6 +27850,10 @@ fn run(rx: Receiver<Msg>, ahead: Receiver<Ahead>, hints_pending: Arc<AtomicBool>
             r.stats.blocked += tw.elapsed();
         }
         r.publish();
+        if matches!(got, Ok(Msg::Sub(_) | Msg::Frame(_))) {
+            holds_since = None;
+            TITLE_HOLDS.store(0, Ordering::Release);
+        }
         match got {
             Ok(Msg::Sub(s)) => r.take(s),
             Ok(Msg::Frame(v)) => {
@@ -27922,12 +28069,14 @@ mod tests {
 
     #[test]
     fn mirror_schedule_keeps_pressure_and_override_cadences_distinct() {
-        assert_eq!(mirror_schedule(399, 100, None, false), (false, false, 1800));
-        assert_eq!(mirror_schedule(400, 100, None, false), (true, false, 1800));
-        assert_eq!(mirror_schedule(129, 100, None, true), (false, true, 30));
-        assert_eq!(mirror_schedule(130, 100, None, true), (true, true, 30));
-        assert_eq!(mirror_schedule(130, 100, Some((31, 70)), true), (false, false, 70));
-        assert_eq!(mirror_schedule(131, 100, Some((31, 70)), true), (true, false, 70));
+        assert_eq!(mirror_schedule(399, 100, None, false, (300, 1800)), (false, false, 1800));
+        assert_eq!(mirror_schedule(400, 100, None, false, (300, 1800)), (true, false, 1800));
+        assert_eq!(mirror_schedule(114, 100, None, true, (15, 120)), (false, true, 120));
+        assert_eq!(mirror_schedule(115, 100, None, true, (15, 120)), (true, true, 120));
+        assert_eq!(mirror_schedule(219, 100, None, false, (120, 600)), (false, false, 600));
+        assert_eq!(mirror_schedule(220, 100, None, false, (120, 600)), (true, false, 600));
+        assert_eq!(mirror_schedule(130, 100, Some((31, 70)), true, (15, 120)), (false, false, 70));
+        assert_eq!(mirror_schedule(131, 100, Some((31, 70)), true, (15, 120)), (true, false, 70));
     }
 
     #[test]

@@ -292,6 +292,48 @@ pub fn ask(addr: u64) {
     }
 }
 
+/// Each window's pages copied or landed without an import (`ask_used`): the executor's flip of the
+/// last (plus one), how many flips had some with at most `USED_GAP` between two, and their pages.
+static USED: [AtomicU64; (rdna::kernels::MARK_SPAN_BYTES / WINDOW) as usize] = [const { AtomicU64::new(0) }; (rdna::kernels::MARK_SPAN_BYTES / WINDOW) as usize];
+/// Less than the flips an import is kept unused for (30 at the least, `import_press_on`): memory
+/// used further apart would be imported and given back over and over.
+const USED_GAP: u64 = 10;
+/// Landed pages near each other in time that ask for an import at once: the gathers' ring must
+/// never fill (a page past it is lost), and 256 pages cost the guest thread more than an import.
+const USED_PAGES: u64 = 256;
+
+/// `DS_NATIVE_IMPORT_USES=<n>`: the flips a window's pages are copied in without an import before
+/// one is asked for (0: at the first, as before 2026-12-15).
+fn uses_wanted() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_IMPORT_USES").ok().and_then(|v| v.parse().ok()).unwrap_or(4))
+}
+
+/// `ask` for a page copied by the CPU at the executor's flip `flip` for want of an import
+/// (`landed`: the GPU's results through the gathers' ring, else an upload's): only once its
+/// window is in steady use. An import locks 1,024 pages and pauses the title (`importgate`):
+/// 18,823 of a walk's 19,384 were given back with nothing more copied from them (run -220113;
+/// 194,361 of 195,676 in a player's session).
+pub fn ask_used(addr: u64, flip: u64, landed: bool) {
+    let want = uses_wanted();
+    if want > 0 {
+        let Some(u) = addr.checked_sub(super::exec::MARKS_BASE).and_then(|o| USED.get((o / WINDOW) as usize)) else { return ask(addr) };
+        let v = u.load(Ordering::Relaxed);
+        let (f, n, p) = (v >> 32, (v >> 16) & 0xFFFF, v & 0xFFFF);
+        let now = (flip + 1) & 0xFFFF_FFFF;
+        let (n, p) = match now.wrapping_sub(f) {
+            0 => (n, (p + landed as u64).min(0xFFFF)),
+            d if f != 0 && d <= USED_GAP => ((n + 1).min(0xFFFF), (p + landed as u64).min(0xFFFF)),
+            _ => (1, landed as u64),
+        };
+        u.store(now << 32 | n << 16 | p, Ordering::Relaxed);
+        if n < want && p < USED_PAGES {
+            return;
+        }
+    }
+    ask(addr)
+}
+
 /// Main's remap notice (a mapping committed, decommitted or protected over [base, base + len)):
 /// the imports over it are dropped at the executor's next service.
 pub fn remapped(base: u64, len: u64) {
@@ -794,6 +836,11 @@ fn worker(imp: HostImporter, base: u64, span: u64, stop: Arc<AtomicBool>) {
                     continue;
                 }
             }
+            // (One given back or dropped and not freed yet over it: the GPU may still store through
+            // that one, which the new one's check of its pages would undo, `importgate`.)
+            if GRAVES.lock().iter().any(|&(a, e)| a < (addr | (WINDOW - 1)) + 1 && (addr & !(WINDOW - 1)) < e) {
+                continue;
+            }
             let lo = addr & !(WINDOW - 1);
             if FAILED.lock().get(&lo).copied().unwrap_or(0) >= 3 {
                 continue;
@@ -859,8 +906,16 @@ fn worker(imp: HostImporter, base: u64, span: u64, stop: Arc<AtomicBool>) {
                         crate::warn!("native exec: alone mode: importing guest {g0:#x}..{g1:#x} over pages the CPU cannot write: {}", parts.join(", "));
                     }
                 }
-                let made = imp.import(g0, g1 - g0);
+                // (With nothing storing into the range: the kernel's check of its pages undoes a
+                // store made beside it, `importgate`.)
+                let touch = ro.is_empty() && crate::mem::readable(g0, g1 - g0);
+                let made = imp.import_with(g0, g1 - g0, &mut |f| super::importgate::import(g0, g1, touch, f).is_some());
                 crate::hosted::importing(0, 0);
+                let Some(made) = made.transpose() else {
+                    LIVE.lock().remove(&g0);
+                    crate::mem::retry_deferred();
+                    continue;
+                };
                 match made {
                     Ok(b) => {
                         N_MADE.fetch_add(1, Ordering::Relaxed);

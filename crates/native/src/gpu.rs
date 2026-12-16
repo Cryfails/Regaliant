@@ -676,6 +676,34 @@ pub struct Mirror {
     /// Pages `claim` bound since the last `take_zero_fills`, to be filled before any use
     /// (`mirror_fill`).
     zero: Vec<u64>,
+    /// Pages given back and still bound (`retire`): the executor's submission after which no work
+    /// reads them, and the same pages as bits beside `bound`'s. A claim takes one back as it is,
+    /// else it is unbound once the GPU has passed that submission (`due`).
+    limbo: std::collections::BTreeMap<u64, u64>,
+    limbo_bits: Vec<u64>,
+}
+
+/// The mirror's pages given back through its limbo (`Mirror::retire`): retired, taken back by a
+/// claim before their unbind, unbound, and the binds those unbinds were sent as.
+pub static LIMBO: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Binds of neighbouring pages made one: pages in a row all unbound, or bound to memory in a row.
+/// Each page a bind of its own cost 0.25-1 ms of a stalled GPU on players' PCs (Windows updates
+/// the GPU's page tables a bind at a time, NATIVE-FINDINGS.md 2026-12-16).
+fn merge_binds(mut v: Vec<vk::SparseMemoryBind>) -> Vec<vk::SparseMemoryBind> {
+    v.sort_by_key(|b| b.resource_offset);
+    let mut out: Vec<vk::SparseMemoryBind> = Vec::with_capacity(v.len());
+    for b in v {
+        if let Some(l) = out.last_mut() {
+            let null = b.memory == vk::DeviceMemory::null();
+            if l.resource_offset + l.size == b.resource_offset && l.memory == b.memory && l.flags == b.flags && (null || l.memory_offset + l.size == b.memory_offset) {
+                l.size += b.size;
+                continue;
+            }
+        }
+        out.push(b);
+    }
+    out
 }
 
 /// The dword a mirror page newly bound by `Mirror::claim` is filled with before any use
@@ -698,6 +726,10 @@ pub fn mirror_fill() -> Option<u32> {
 
 /// Device memory a mirror takes at once for its pages.
 pub const MIRROR_BLOCK: u64 = 64 << 20;
+
+/// The most pages bound in a block emptied by moving them (`Mirror::compact_blocks`): each is a
+/// bind the GPU stands still for, 0.25-1 ms on players' PCs.
+const COMPACT_PAGES: u32 = 64;
 
 /// A mirror page's move from block to block (`Mirror::plan_moves`): its index from the mirror's
 /// base, its slot (block, offset) now and the one it moves to.
@@ -971,6 +1003,79 @@ impl Mirror {
         self.bound.get((p / 64) as usize).is_some_and(|w| w & (1 << (p % 64)) != 0)
     }
 
+    /// Pages given back (indices from the base): kept bound until the GPU has passed submission
+    /// `value`, the last whose work may read them, then unbound (`due`, `unclaim`), unless a claim
+    /// takes them back first. So no bind waits for the work before it: waiting for it drained the
+    /// GPU at every give-back. The pages taken.
+    pub fn retire(&mut self, pages: &[u64], value: u64) -> u64 {
+        if self.limbo_bits.is_empty() {
+            self.limbo_bits = vec![0; self.bound.len()];
+        }
+        let mut n = 0;
+        for &p in pages {
+            let (w, b) = ((p / 64) as usize, 1u64 << (p % 64));
+            if w < self.bound.len() && self.bound[w] & b != 0 && self.limbo_bits[w] & b == 0 {
+                self.limbo_bits[w] |= b;
+                self.limbo.insert(p, value);
+                n += 1;
+            }
+        }
+        LIMBO[0].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        n
+    }
+
+    /// Pages in the limbo among [first, last] claimed again: bound as they are, with their own
+    /// bytes of before (copied in again at their next take, as the give-back told the executor).
+    fn recall(&mut self, first: u64, last: u64) {
+        let (w0, w1) = ((first / 64) as usize, (last / 64) as usize);
+        for w in w0..=w1.min(self.limbo_bits.len().saturating_sub(1)) {
+            let lo = if w == w0 { first % 64 } else { 0 };
+            let hi = if w == w1 { last % 64 } else { 63 };
+            let mut m = self.limbo_bits[w] & ((u64::MAX >> (63 - (hi - lo))) << lo);
+            self.limbo_bits[w] &= !m;
+            while m != 0 {
+                self.limbo.remove(&(w as u64 * 64 + m.trailing_zeros() as u64));
+                LIMBO[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                m &= m - 1;
+            }
+        }
+    }
+
+    /// Pages in the limbo now.
+    pub fn limbo_len(&self) -> usize {
+        self.limbo.len()
+    }
+
+    /// The limbo's pages to unbind now, out of it: those whose submission the GPU has passed
+    /// (`passed`), at most `runs` runs of neighbours of at most `per` pages. Not a page with a
+    /// bind of its own still to be sent (a move, `commit_moves`).
+    pub fn due(&mut self, passed: u64, runs: usize, per: usize) -> Vec<u64> {
+        let mut out: Vec<u64> = Vec::new();
+        let (mut n, mut len) = (0, 0);
+        for (&p, &v) in &self.limbo {
+            if v > passed || self.pending.contains(p * self.page) {
+                continue;
+            }
+            if out.last().is_some_and(|&l| l + 1 == p) && len < per {
+                len += 1;
+            } else {
+                if n == runs {
+                    break;
+                }
+                n += 1;
+                len = 1;
+            }
+            out.push(p);
+        }
+        for p in &out {
+            self.limbo.remove(p);
+            self.limbo_bits[(p / 64) as usize] &= !(1 << (p % 64));
+        }
+        LIMBO[2].fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        LIMBO[3].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        out
+    }
+
     /// The device address of guest address `guest`.
     pub fn device_address(&self, guest: u64) -> u64 {
         self.address + (guest - self.base)
@@ -983,6 +1088,9 @@ impl Mirror {
             return Err(format!("{guest:#x}+{len:#x} is outside the mirror"));
         }
         let (first, last) = ((guest - self.base) / self.page, (guest - self.base + len.max(1) - 1) / self.page);
+        if !self.limbo.is_empty() {
+            self.recall(first, last);
+        }
         // (All bound already, told a word at a time: a record's buffers span thousands of pages,
         // claimed at every draw and dispatch, ~5% of the executor's thread page by page.)
         let (w0, w1) = ((first / 64) as usize, (last / 64) as usize);
@@ -1043,7 +1151,8 @@ impl Mirror {
     /// The written-bit map made sparse (`Gpu::marks_map`) attached: its words for every page
     /// bound now bound too (zeroed by the fill the map is made with, its fills dropped).
     pub fn attach_marks(&mut self, gpu: &Gpu, mut m: MarksMap) -> Result<(), String> {
-        for p in self.bound_pages() {
+        let limbo: Vec<u64> = self.limbo.keys().copied().collect();
+        for p in self.bound_pages().into_iter().chain(limbo) {
             m.cover_guest(gpu, self.base + p * self.page, self.page)?;
         }
         self.marks = Some(m);
@@ -1054,7 +1163,8 @@ impl Mirror {
     /// taken by later pages; the blocks no page uses any more returned, to be freed once the GPU
     /// has passed the unbind (not the block new pages are taken from). Pages not bound are left.
     pub fn unclaim(&mut self, pages: &[u64]) -> Vec<(vk::DeviceMemory, vk::Buffer)> {
-        for &p in pages {
+        // (Last page first: a run's slots are then taken again in their order, `merge_binds`.)
+        for &p in pages.iter().rev() {
             let (w, b) = ((p / 64) as usize, p % 64);
             if w >= self.bound.len() || self.bound[w] & (1 << b) == 0 {
                 continue;
@@ -1210,7 +1320,7 @@ impl Mirror {
                 break;
             }
             let others = free.saturating_sub(self.free_by[b as usize].len() as u64);
-            if others < live as u64 + per / 4 {
+            if others < live as u64 + per / 4 || live > COMPACT_PAGES {
                 break;
             }
             free = others - live as u64;
@@ -1278,16 +1388,19 @@ impl Mirror {
     }
 
     /// A staged claim may still need its fill. Leave it to its original submission.
+    /// A page in the limbo (`retire`) is already being given back: never retire it twice.
     pub(crate) fn can_retire(&self, p: u64) -> bool {
-        self.bound.get((p / 64) as usize).is_some_and(|w| w & (1 << (p % 64)) != 0)
+        let (w, b) = ((p / 64) as usize, 1u64 << (p % 64));
+        self.bound.get(w).is_some_and(|x| x & b != 0)
+            && self.limbo_bits.get(w).map_or(true, |x| x & b == 0)
             && !self.pending.contains(p * self.page)
     }
 
-    /// The pages bound now (indices from the mirror's base).
+    /// The pages bound now and not given back (indices from the mirror's base).
     pub fn bound_pages(&self) -> Vec<u64> {
         let mut v = Vec::with_capacity(self.pages as usize);
         for (w, &word) in self.bound.iter().enumerate() {
-            let mut m = word;
+            let mut m = word & !self.limbo_bits.get(w).copied().unwrap_or(0);
             while m != 0 {
                 v.push(w as u64 * 64 + m.trailing_zeros() as u64);
                 m &= m - 1;
@@ -1336,11 +1449,11 @@ impl Mirror {
     /// written-bit map's (its buffer and binds), taken for a bind done elsewhere (the executor's
     /// submission thread, `exec::Submitter`); None when none.
     pub fn take_binds(&mut self) -> Option<SparseBinds> {
-        let marks = self.marks.as_mut().filter(|m| !m.pending.is_empty()).map(|m| (m.buffer, m.pending.take()));
+        let marks = self.marks.as_mut().filter(|m| !m.pending.is_empty()).map(|m| (m.buffer, merge_binds(m.pending.take())));
         if self.pending.is_empty() && marks.is_none() {
             None
         } else {
-            Some(SparseBinds { buffer: self.buffer, binds: self.pending.take(), marks, ..Default::default() })
+            Some(SparseBinds { buffer: self.buffer, binds: merge_binds(self.pending.take()), marks, ..Default::default() })
         }
     }
 
@@ -1989,6 +2102,29 @@ pub fn mem_report_line() -> Option<String> {
     Some(format!("video memory {:.0} MiB (at most {:.0} so far): {}; system memory {:.0} MiB; host memory imported {:.0} MiB ({nimp}); refused {}", mib(vsum), mib(peak), v.join(", "), mib(host), mib(imports), r.failed))
 }
 
+/// The stages `stage_info` requires 32-lane subgroups of (`Gpu::new`; raw flags).
+static REQ32: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+struct Req32(vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'static>);
+// SAFETY: a constant, read by the driver alone.
+unsafe impl Sync for Req32 {}
+static REQ32_INFO: std::sync::LazyLock<Req32> = std::sync::LazyLock::new(|| Req32(vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32)));
+
+/// A pipeline's stage. The translation's cross-lane code (ballots, lane reads, the two halves of a
+/// wave) and our own kernels are written for subgroups of 32 lanes, NVIDIA's only size: where the
+/// device has others too (AMD 64 by default, Intel 8 to 32) the stages it lets a pipeline give a
+/// size get 32. Main's renderer did; native gave every program the default until 2026-12-15, so on
+/// AMD's and Intel's cards lanes read others' values and the lists made across lanes were wrong
+/// (GitHub 68, right in 0.1.10; the fog's light loop ~200 ms a frame on an RX 9070 XT and an
+/// RX 7800 XT).
+pub fn stage_info(stage: vk::ShaderStageFlags, module: vk::ShaderModule) -> vk::PipelineShaderStageCreateInfo<'static> {
+    let mut s = vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main");
+    if REQ32.load(std::sync::atomic::Ordering::Relaxed) & stage.as_raw() != 0 {
+        s.p_next = (&REQ32_INFO.0 as *const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo).cast();
+    }
+    s
+}
+
 pub struct Buffer {
     pub buffer: vk::Buffer,
     pub memory: vk::DeviceMemory,
@@ -2007,13 +2143,30 @@ pub fn free_buffer_on(device: &ash::Device, b: Buffer) {
     }
 }
 
+/// AMD's Windows driver without a card (`AMDVLK_NULL_GPU=NAVI21:gfx1030` with `VK_DRIVER_FILES`
+/// naming its manifest): a device that compiles and has no queues, for checking every pipeline
+/// with a player's own driver here (docs/NATIVE-TOOLS.md "AMD's driver without the card"). Its
+/// queue families stand in as one that does everything, no queue is made or taken.
+pub fn offline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("AMDVLK_NULL_GPU").is_some())
+}
+
+fn queue_families(instance: &ash::Instance, p: vk::PhysicalDevice) -> Vec<vk::QueueFamilyProperties> {
+    let v = unsafe { instance.get_physical_device_queue_family_properties(p) };
+    if v.is_empty() && offline() {
+        return vec![vk::QueueFamilyProperties { queue_flags: vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER | vk::QueueFlags::SPARSE_BINDING, queue_count: 1, ..Default::default() }];
+    }
+    v
+}
+
 /// What device `p` lacks of what `Gpu::new` needs (Vulkan 1.3, a graphics and compute queue, the
 /// modules' needed features), and whether it has sparse buffers on that queue's family.
 fn device_lacks(instance: &ash::Instance, p: vk::PhysicalDevice, pr: &vk::PhysicalDeviceProperties) -> (Vec<&'static str>, bool) {
     if pr.api_version < vk::API_VERSION_1_3 {
         return (vec!["Vulkan 1.3"], false);
     }
-    let families = unsafe { instance.get_physical_device_queue_family_properties(p) };
+    let families = queue_families(instance, p);
     let Some(f) = families.iter().find(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)) else { return (vec!["a graphics and compute queue"], false) };
     let mut have12 = vk::PhysicalDeviceVulkan12Features::default();
     let mut have13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -2075,7 +2228,7 @@ fn pick_device(instance: &ash::Instance, pdevs: &[vk::PhysicalDevice], w32: Opti
         // (A hybrid PC's card that cannot show a window ranks below one that can: the presenter
         // shows the picture through the graphics family, NATIVE-HARDWARE.md 12.)
         let shows = w32.is_none_or(|w| {
-            let fams = unsafe { instance.get_physical_device_queue_family_properties(p) };
+            let fams = queue_families(instance, p);
             fams.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)).is_some_and(|i| unsafe { w.get_physical_device_win32_presentation_support(p, i as u32) })
         });
         let rank = (shows as u32) * 32 + (!layer as u32) * 16 + (sparse as u32) * 8 + ty;
@@ -2659,7 +2812,7 @@ impl Gpu {
             return Err("the device does not offer Vulkan 1.3".into());
         }
         let name = props.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
-        let families = unsafe { instance.get_physical_device_queue_family_properties(pick) };
+        let families = queue_families(&instance, pick);
         let family = families
             .iter()
             .position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
@@ -2670,6 +2823,22 @@ impl Gpu {
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut s11).push_next(&mut s13);
         unsafe { instance.get_physical_device_properties2(pick, &mut p2) };
         let subgroup_size = s11.subgroup_size;
+        // (32-lane subgroups required of the stages that take a size, where they are not the
+        // device's only ones: `stage_info`.)
+        let req32 = {
+            let mut f13s = vk::PhysicalDeviceVulkan13Features::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f13s);
+            unsafe { instance.get_physical_device_features2(pick, &mut f2) };
+            let can = f13s.subgroup_size_control == vk::TRUE && s13.min_subgroup_size <= 32 && s13.max_subgroup_size >= 32;
+            let wanted = match std::env::var("DS_NATIVE_SUBGROUP32").ok().as_deref() {
+                Some("0") => false,
+                Some("1") => true,
+                _ => subgroup_size != 32 || s13.min_subgroup_size != 32 || s13.max_subgroup_size != 32,
+            };
+            if can && wanted { s13.required_subgroup_size_stages } else { vk::ShaderStageFlags::empty() }
+        };
+        REQ32.store(req32.as_raw(), std::sync::atomic::Ordering::Relaxed);
+        let subgroups_said = format!("subgroups of {subgroup_size} lanes by default ({} to {}), 32 required of {}", s13.min_subgroup_size, s13.max_subgroup_size, if req32.is_empty() { "no stage".to_string() } else { format!("{req32:?}") });
         let sg_ops = vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::BALLOT | vk::SubgroupFeatureFlags::SHUFFLE;
         let wave_sg = subgroup_size == 32
             && s13.min_subgroup_size == 32
@@ -2953,7 +3122,7 @@ impl Gpu {
         // (The optional parts the modules may use, in the log: a player's card without one runs
         // a path this PC runs only by its switch, 2026-12-13.)
         let gpl_said = format!(
-            "{gpl_said}; fragment barycentrics: {}, partitioned subgroups: {}",
+            "{gpl_said}; {subgroups_said}; fragment barycentrics: {}, partitioned subgroups: {}",
             if want_bary { "on" } else { "off (per-vertex inputs through geometry shaders)" },
             if want_part { "on" } else { "off" }
         );
@@ -3213,7 +3382,7 @@ impl Gpu {
             }
         };
         let prios: Vec<Vec<f32>> = counts.iter().map(|&(_, n)| vec![1.0f32; n as usize]).collect();
-        let qinfo: Vec<vk::DeviceQueueCreateInfo> = counts.iter().zip(&prios).filter(|(c, _)| c.1 > 0).map(|(c, p)| vk::DeviceQueueCreateInfo::default().queue_family_index(c.0).queue_priorities(p)).collect();
+        let qinfo: Vec<vk::DeviceQueueCreateInfo> = counts.iter().zip(&prios).filter(|(c, _)| c.1 > 0 && !offline()).map(|(c, p)| vk::DeviceQueueCreateInfo::default().queue_family_index(c.0).queue_priorities(p)).collect();
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_features(&features).enabled_extension_names(&ext_names).push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
         if let Some(f) = m8.as_mut() {
             dinfo = dinfo.push_next(f);
@@ -3305,7 +3474,7 @@ impl Gpu {
         let marker = want_marker.then(|| ash::amd::buffer_marker::Device::new(&instance, &device));
         let ext_mem = want_ext_mem.then(|| ash::khr::external_memory_win32::Device::new(&instance, &device));
         let ext_host = want_host.then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
-        let queue = unsafe { device.get_device_queue(family, 0) };
+        let queue = if offline() { vk::Queue::null() } else { unsafe { device.get_device_queue(family, 0) } };
         let pqueue = pq.then(|| unsafe { device.get_device_queue(family, 1) });
         // SAFETY: queues the device was made with (`fg_queues_from`).
         let fg_queues = fg_at.map(|a| a.map(|(f, i)| (f, i, unsafe { device.get_device_queue(f, i) })));
@@ -3359,9 +3528,10 @@ impl Gpu {
         let heap_pool = vkr(unsafe { device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND).max_sets(1).pool_sizes(&sizes), None) }, "heap pool")?;
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
-        let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
+        let cmd_pool = if offline() { Ok(vk::CommandPool::null()) } else { unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) } };
+        let cmd_pool = vkr(cmd_pool, "command pool")?;
         let (gfx_libs, gpl_said) = if want_gpl {
-            match crate::exec::GfxLibs::new(&device, heap_layout) {
+            match crate::exec::GfxLibs::new(&device, heap_layout, props.vendor_id == 0x1002) {
                 Ok(l) => (Some(std::sync::Arc::new(l)), gpl_said),
                 Err(e) => (None, format!("{gpl_said}; their layout not made: {e}")),
             }
@@ -3369,7 +3539,7 @@ impl Gpu {
             (None, gpl_said)
         };
         let m5_fns = (want_m5 && want_r2).then(|| ash::khr::maintenance5::Device::new(&instance, &device));
-        Ok(Gpu { maintenance8, _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>(), if want_r2 { "-r2" } else if robust1 { "-r1" } else { "" }), subgroup_size, sparse: sparse_ok, sparse_space: props.limits.sparse_address_space_size, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, hdr_md, fse, extras_on, extras_said, asks_on, asks_said, wait_idle_proxy, pqueue, fg_queues, fg_queues_said, memory_budget, pageable: want_pageable, robust: if want_r2 { 2 } else { robust1 as u8 }, m5: m5_fns, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
+        Ok(Gpu { maintenance8, _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>(), format!("{}{}", if want_r2 { "-r2" } else if robust1 { "-r1" } else { "" }, if req32.is_empty() { String::new() } else { format!("-s{:x}", req32.as_raw()) })), subgroup_size, sparse: sparse_ok, sparse_space: props.limits.sparse_address_space_size, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, hdr_md, fse, extras_on, extras_said, asks_on, asks_said, wait_idle_proxy, pqueue, fg_queues, fg_queues_said, memory_budget, pageable: want_pageable, robust: if want_r2 { 2 } else { robust1 as u8 }, m5: m5_fns, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
     }
 
     /// vkDeviceWaitIdle, through an upscaler SDK's proxy where it has the device (`Extras`: its
@@ -3585,7 +3755,7 @@ impl Gpu {
     pub fn compute_pipeline(&self, spirv: &[u32], layout: vk::PipelineLayout) -> Result<(vk::Pipeline, std::time::Duration), String> {
         let spirv = device_code(spirv);
         let sm = vkr(unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spirv), None) }, "shader module")?;
-        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
+        let stage = stage_info(vk::ShaderStageFlags::COMPUTE, sm);
         let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
         let t = std::time::Instant::now();
         let r = match &self.store {
@@ -3629,8 +3799,8 @@ impl Gpu {
             }
         };
         let stages = [
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vm).name(c"main"),
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(pm).name(c"main"),
+            stage_info(vk::ShaderStageFlags::VERTEX, vm),
+            stage_info(vk::ShaderStageFlags::FRAGMENT, pm),
         ];
         let vi = vk::PipelineVertexInputStateCreateInfo::default();
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
@@ -3853,7 +4023,7 @@ impl Gpu {
         SPARSE_SYS[0].store(sys_type.unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
         let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         let pages = size.div_ceil(req.alignment);
-        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, sys_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: PendingBinds::default(), pages: 0, slot: std::collections::HashMap::new(), live: Vec::new(), free_by: Vec::new(), fill: None, block_bufs: Vec::new(), marks: None, zero: Vec::new() })
+        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, sys_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: PendingBinds::default(), pages: 0, slot: std::collections::HashMap::new(), live: Vec::new(), free_by: Vec::new(), fill: None, block_bufs: Vec::new(), marks: None, zero: Vec::new(), limbo: Default::default(), limbo_bits: Vec::new() })
     }
 
     /// The written-bit map of `size` bytes made sparse (`MarksMap`), its bytes from `dense_from`
@@ -4090,6 +4260,17 @@ impl HostImporter {
 
     /// `Gpu::import_host`.
     pub fn import(&self, ptr: u64, size: u64) -> Result<Buffer, String> {
+        self.import_with(ptr, size, &mut |f| {
+            f();
+            true
+        })?
+        .ok_or_else(|| "not run".into())
+    }
+
+    /// `import`, the allocation that takes the pages (and checks each for writing, undoing a store
+    /// made beside the check) run inside `around`, which keeps the memory still meanwhile; None
+    /// where `around` did not run it.
+    pub fn import_with(&self, ptr: u64, size: u64, around: &mut dyn FnMut(&mut dyn FnMut()) -> bool) -> Result<Option<Buffer>, String> {
         // (`DS_NATIVE_IMPORT_FAIL=1`, a test: every import refused, as by a driver that refuses
         // them.)
         static REFUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4121,7 +4302,12 @@ impl HostImporter {
             let mut imp = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(ht).host_pointer(ptr as *mut std::ffi::c_void);
             let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(mt).push_next(&mut imp).push_next(&mut fl);
-            let memory = match self.device.allocate_memory(&ai, None) {
+            let mut got = None;
+            if !around(&mut || got = Some(self.device.allocate_memory(&ai, None))) {
+                self.device.destroy_buffer(buffer, None);
+                return Ok(None);
+            }
+            let memory = match got.ok_or("the import did not run")? {
                 Ok(m) => m,
                 Err(e) => {
                     self.device.destroy_buffer(buffer, None);
@@ -4136,7 +4322,7 @@ impl HostImporter {
             crate::addrbook::name_of(buffer, || crate::addrbook::Name::Import { ptr, bytes: size });
             crate::addrbook::name_of(memory, || crate::addrbook::Name::Import { ptr, bytes: size });
             let address = self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
-            Ok(Buffer { buffer, memory, address, size, ptr: ptr as *mut u8 })
+            Ok(Some(Buffer { buffer, memory, address, size, ptr: ptr as *mut u8 }))
         }
     }
 }
@@ -4510,6 +4696,17 @@ mod decl_tests {
         assert_eq!(has(&both, 17, &[4466]), 1);
         assert_eq!(has(&both, 16, &[]), has(&m, 16, &[]) + 2);
         assert!(super::declare_nan_rules(&m, 5).is_none());
+    }
+
+    #[test]
+    fn neighbouring_binds_are_made_one() {
+        use ash::vk::{self, Handle};
+        let (a, b, null) = (vk::DeviceMemory::from_raw(1), vk::DeviceMemory::from_raw(2), vk::DeviceMemory::null());
+        let bind = |p: u64, memory, off: u64| vk::SparseMemoryBind { resource_offset: p << 16, size: 1 << 16, memory, memory_offset: off << 16, flags: vk::SparseMemoryBindFlags::empty() };
+        // (Unbinds in a row whatever their order; binds only where their memory is in a row too.)
+        let v = super::merge_binds(vec![bind(7, null, 0), bind(5, null, 0), bind(6, null, 0), bind(9, null, 0), bind(10, a, 3), bind(11, a, 4), bind(12, a, 6), bind(13, b, 7)]);
+        let got: Vec<(u64, u64, vk::DeviceMemory, u64)> = v.iter().map(|x| (x.resource_offset >> 16, x.size >> 16, x.memory, x.memory_offset >> 16)).collect();
+        assert_eq!(got, vec![(5, 3, null, 0), (9, 1, null, 0), (10, 2, a, 3), (12, 1, a, 6), (13, 1, b, 7)]);
     }
 
     #[test]

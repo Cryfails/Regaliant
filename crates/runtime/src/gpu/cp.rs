@@ -1137,8 +1137,11 @@ pub fn native_guest_write(a: u64, data: &[u32]) {
     // with it. It was once a dword before each store (`wr32`), ~27 million times in a boot's first
     // 10 s; once a slice made no clear change to the gathers' 1-3.6 s, whose cause was their ring
     // read uncached, NATIVE-FINDINGS.md 2026-12-04 morning.)
-    for (k, &v) in data.iter().enumerate() {
-        unsafe { std::ptr::write_volatile((a + 4 * k as u64) as *mut u32, v) };
+    {
+        let _gate = crate::native_rt::importgate::store();
+        for (k, &v) in data.iter().enumerate() {
+            unsafe { std::ptr::write_volatile((a + 4 * k as u64) as *mut u32, v) };
+        }
     }
     // (Native running on its own: main's caches are not made; its own write tracking sees the
     // stores through the write watch's marks, NATIVE-DESIGN.md 7o.)
@@ -1181,6 +1184,7 @@ pub fn native_timestamp(a: u64) {
     if crate::native_rt::own() {
         if native_writable(a, 8) {
             crate::native_rt::exec::own_store(a, 8);
+            let _gate = crate::native_rt::importgate::store();
             unsafe { std::ptr::write_volatile(a as *mut u64, gpu_clock()) };
             TS_CPU.fetch_add(1, Ordering::Relaxed);
         }

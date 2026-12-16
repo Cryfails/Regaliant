@@ -9,16 +9,21 @@
 //! button (Esc cancels; a pad button cancels a key's capture); the targets of two buttons swap,
 //! so every target keeps a button. The rows sit in copies of the title's HELP screen (a list
 //! that scrolls), opened from the PC tab (`mod.rs`); the focused row is found in the title's UI
-//! nodes (`uistate`): the list of ACTIONS.len() (PAD_ACTIONS.len()) rows whose definitions are
-//! ROW_WIDTH wide.
+//! nodes (`uistate`): the list of ACTIONS.len() (PAD_ACTIONS.len()) rows whose definitions have
+//! the width only that list's rows are given (KEYS_WIDTH, PAD_WIDTH). (The count alone until
+//! 2026-12-15: Graphics & Display grew to 16 rows too, and Cross on its Frame Generation started
+//! the capture of the controller's eighth action, GitHub 71.)
 
 use crate::input::{self, PromptInput};
 use parking_lot::Mutex;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// The binding rows' design width (`mod.rs` gives their Element this width).
+/// The design width of the PC lists' rows (`mod.rs` gives their Element it); each bindings list's
+/// own differs by a part of a unit, by which `focused_row` knows it from every other list.
 pub const ROW_WIDTH: f32 = 520.0;
+pub const KEYS_WIDTH: f32 = 520.25;
+pub const PAD_WIDTH: f32 = 520.5;
 
 /// The actions (layout targets) in the order of the list, with their names.
 pub const ACTIONS: &[(&str, &str)] = &[
@@ -373,6 +378,16 @@ pub fn test_input(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The bindings list with `n` rows of these design widths: none for any other list.
+fn list_of(n: usize, mut widths: impl Iterator<Item = Option<f32>>) -> Option<List> {
+    let (list, width) = match n {
+        l if l == ACTIONS.len() => (List::Keys, KEYS_WIDTH),
+        l if l == PAD_ACTIONS.len() => (List::Pad, PAD_WIDTH),
+        _ => return None,
+    };
+    widths.all(|w| w == Some(width)).then_some(list)
+}
+
 /// The binding row focused now, if a bindings list has the focus (its list and its index in
 /// ACTIONS or PAD_ACTIONS).
 pub fn focused_row(tree: &crate::uistate::Tree, focused: &[u64]) -> Option<(List, usize)> {
@@ -380,14 +395,7 @@ pub fn focused_row(tree: &crate::uistate::Tree, focused: &[u64]) -> Option<(List
     for &n in focused {
         let p = uistate::parent(n);
         let Some(rows) = tree.children.get(&p) else { continue };
-        let list = match rows.len() {
-            l if l == ACTIONS.len() => List::Keys,
-            l if l == PAD_ACTIONS.len() => List::Pad,
-            _ => continue,
-        };
-        if !rows.iter().all(|&r| uistate::definition_size(r).is_some_and(|(w, _)| w == ROW_WIDTH)) {
-            continue;
-        }
+        let Some(list) = list_of(rows.len(), rows.iter().map(|&r| uistate::definition_size(r).map(|(w, _)| w))) else { continue };
         let mut order: Vec<(f32, u64)> = rows.iter().map(|&r| (uistate::local(r).1, r)).collect();
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
         return order.iter().position(|&(_, r)| r == n).map(|i| (list, i));
@@ -410,5 +418,21 @@ pub fn tick(tree: &crate::uistate::Tree, focused: &[u64]) {
             List::Pad => crate::info!("bindings: {} waits for a controller button", PAD_ACTIONS[a].1),
         }
         *CAPTURE.lock() = Some(Capture { list, row: a, since: Instant::now(), held: None });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A settings list with as many rows as a bindings list is none of them (GitHub 71).
+    #[test]
+    fn only_the_bindings_lists_are_taken() {
+        let of = |n: usize, w: f32| list_of(n, std::iter::repeat_n(Some(w), n));
+        assert_eq!(of(PAD_ACTIONS.len(), PAD_WIDTH), Some(List::Pad));
+        assert_eq!(of(ACTIONS.len(), KEYS_WIDTH), Some(List::Keys));
+        assert_eq!(of(PAD_ACTIONS.len(), ROW_WIDTH), None);
+        assert_eq!(of(ACTIONS.len(), ROW_WIDTH), None);
+        assert_eq!(of(PAD_ACTIONS.len(), KEYS_WIDTH), None);
     }
 }

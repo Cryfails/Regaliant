@@ -102,7 +102,7 @@ Shader preparation happens once. The first time you press Play, the launcher com
 
 - In a window on a 144 or 165 Hz screen the game shows an even 48 or 55 fps. Borderless or fullscreen with G-SYNC or FreeSync, or a 120 Hz screen, gives 60 ([more](docs/settings.md#frame-rate-and-refresh-rate)).
 - A level's first arrival and some first effects can still pause briefly.
-- Sometimes fog turns the distance or the whole screen black, white or green. Restarting the game clears it.
+- Sometimes fog turns the distance or the whole screen black, white, green or blue. Restarting the game clears it.
 - A full playthrough has not been tested.
 - AMD and Intel graphics cards and HDR screens have not been tested with the native renderer. PCs with 16 GB of memory and 6 or 8 GB cards were simulated on the test PC.
 - Online features are not available. The game plays offline.

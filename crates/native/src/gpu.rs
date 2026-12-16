@@ -56,6 +56,11 @@ pub struct Gpu {
     /// A second queue of that family (where it has two), on which the executor's lanes are joined
     /// (`Exec::join`): its submissions wait for both lanes and hold neither lane's queue.
     pub jqueue: Option<vk::Queue>,
+    /// The queue of the executor's sparse binds where the device has one beside the graphics
+    /// queue's (`bind_queue_from`; `DS_NATIVE_BIND_QUEUE=0`: None); `bind_queue` is the one to use.
+    pub bqueue: Option<vk::Queue>,
+    /// Which queue the binds go on and why (`bind_queue_from`), for the log once.
+    pub bqueue_said: String,
     pub share_families: Vec<u32>,
     pub name: String,
     /// Every Vulkan device the loader listed, with what each lacks (`Gpu::new`'s pick).
@@ -459,6 +464,7 @@ static QUEUE_NAMES: std::sync::Mutex<Vec<(u64, &'static str)>> = std::sync::Mute
 const Q_EXEC: &str = "the executor's queue";
 const Q_COMPUTE: &str = "the compute queue";
 const Q_JOIN: &str = "the second compute queue";
+const Q_BIND: &str = "the bind queue";
 
 /// The device is made with AMD's frame generation swapchain's three queues (`Gpu::fg_queues`):
 /// set by the runtime where that library is in the upscalers folder, before the device is made.
@@ -499,6 +505,44 @@ fn fg_queues_from(families: &[vk::QueueFamilyProperties], counts: &mut Vec<(u32,
     Ok([present, acquire, compute])
 }
 
+/// `DS_NATIVE_BIND_QUEUE=0`: the executor's sparse binds stay on the graphics queue (`Gpu::bqueue`
+/// None), the A/B arm of the bind queue; on by default.
+fn bind_queue_on() -> bool {
+    std::env::var("DS_NATIVE_BIND_QUEUE").ok().as_deref() != Some("0")
+}
+
+/// The queue of its own for the executor's sparse binds (`Gpu::bind_queue`), from the device's
+/// reported families (device facts only, no card or vendor keyed): the graphics family's next free
+/// queue (`counts`: the queues already taken by family, which takes this one), else a family with
+/// `SPARSE_BINDING` and no `GRAPHICS` bit that has a free queue (the lanes' compute family
+/// among them: its queues taken in `counts` are the compute lane's and the join's), as
+/// (family, index in it); None where neither has one (the named fallback: the binds stay on the
+/// graphics queue). Every queue needs `SPARSE_BINDING` (`vkQueueBindSparse`'s queue). A queue of
+/// another family than the resources' is allowed: a sparse bind is not an access that needs a
+/// queue family's ownership, the spec says "As no operation to vkQueueBindSparse causes any
+/// pipeline stage to access memory" (Sparse Resource API, binding resource memory), and the
+/// work using the pages waits for the bind's timeline value in any case (`Exec::flush_lane`).
+fn bind_queue_from(families: &[vk::QueueFamilyProperties], counts: &mut Vec<(u32, u32)>, graphics: u32) -> Option<(u32, u32)> {
+    let sparse = vk::QueueFlags::SPARSE_BINDING;
+    let used = |c: &[(u32, u32)], f: u32| c.iter().find(|q| q.0 == f).map_or(0, |q| q.1);
+    let free = |c: &[(u32, u32)], f: u32| families.get(f as usize).is_some_and(|p| p.queue_flags.contains(sparse) && p.queue_count > used(c, f));
+    let f = if free(counts, graphics) && families[graphics as usize].queue_flags.contains(vk::QueueFlags::GRAPHICS) {
+        graphics
+    } else {
+        (0..families.len() as u32).find(|&f| f != graphics && !families[f as usize].queue_flags.contains(vk::QueueFlags::GRAPHICS) && free(counts, f))?
+    };
+    match counts.iter_mut().find(|q| q.0 == f) {
+        Some(q) => {
+            q.1 += 1;
+            Some((f, q.1 - 1))
+        }
+        None => {
+            counts.push((f, 1));
+            Some((f, 0))
+        }
+    }
+}
+
 /// What `q` is to native (None: none of its queues).
 pub fn queue_name(q: vk::Queue) -> Option<&'static str> {
     use ash::vk::Handle;
@@ -514,7 +558,7 @@ pub fn device_wait_queues() -> Vec<(vk::Queue, bool)> {
     use ash::vk::Handle;
     QUEUE_NAMES
         .lock()
-        .map(|v| v.iter().filter(|x| x.1 != Q_COMPUTE && x.1 != Q_JOIN).map(|x| (vk::Queue::from_raw(x.0), x.1 == Q_EXEC)).collect())
+        .map(|v| v.iter().filter(|x| x.1 != Q_COMPUTE && x.1 != Q_JOIN).map(|x| (vk::Queue::from_raw(x.0), x.1 == Q_EXEC || x.1 == Q_BIND)).collect())
         .unwrap_or_default()
 }
 
@@ -1394,6 +1438,9 @@ impl Mirror {
         self.bound.get(w).is_some_and(|x| x & b != 0)
             && self.limbo_bits.get(w).map_or(true, |x| x & b == 0)
             && !self.pending.contains(p * self.page)
+            // (A claim whose bind went out early, `Exec::bind_ahead`, still waits for its fill in
+            // the submission that takes it: `zero` is empty between windows, so this scan is free.)
+            && (self.zero.is_empty() || !self.zero.contains(&p))
     }
 
     /// The pages bound now and not given back (indices from the mirror's base).
@@ -1465,7 +1512,7 @@ impl Mirror {
         let fence = vkr(unsafe { gpu.device.create_fence(&vk::FenceCreateInfo::default(), None) }, "fence")?;
         let r = {
             let _q = queue_lock();
-            unsafe { gpu.device.queue_bind_sparse(gpu.queue, &info, fence) }
+            unsafe { gpu.device.queue_bind_sparse(gpu.bind_queue(), &info, fence) }
         }
         .and_then(|_| unsafe { gpu.device.wait_for_fences(&[fence], true, 10_000_000_000) });
         unsafe { gpu.device.destroy_fence(fence, None) };
@@ -1485,7 +1532,7 @@ impl Mirror {
         vkr(
             {
                 let _q = queue_lock();
-                unsafe { gpu.device.queue_bind_sparse(gpu.queue, &info, vk::Fence::null()) }
+                unsafe { gpu.device.queue_bind_sparse(gpu.bind_queue(), &info, vk::Fence::null()) }
             },
             "bind sparse",
         )?;
@@ -1553,7 +1600,7 @@ impl Mirror {
         let fence = vkr(unsafe { gpu.device.create_fence(&vk::FenceCreateInfo::default(), None) }, "fence")?;
         let r = {
             let _q = queue_lock();
-            unsafe { gpu.device.queue_bind_sparse(gpu.queue, &info, fence) }
+            unsafe { gpu.device.queue_bind_sparse(gpu.bind_queue(), &info, fence) }
         }
         .and_then(|_| unsafe { gpu.device.wait_for_fences(&[fence], true, 10_000_000_000) });
         unsafe { gpu.device.destroy_fence(fence, None) };
@@ -1676,6 +1723,21 @@ pub(crate) mod pending_bind_tests {
         m.bound[(p / 64) as usize] |= 1 << (p % 64);
         m.zero.push(p);
         offset
+    }
+
+    /// A claim whose bind went out early (`take_binds` before the window's end) may not be given
+    /// back until its fill is taken, as before the early bind (the pending bind held it).
+    #[test]
+    fn an_early_bind_does_not_free_a_claim_from_its_fill() {
+        let mut m = resident(2, false);
+        assert!(m.unclaim(&[0]).is_empty());
+        retake(&mut m, 0);
+        assert!(!m.can_retire(0));
+        assert!(m.take_binds().is_some());
+        assert!(!m.can_retire(0));
+        assert_eq!(m.take_zero_fills(), [(0, PAGE)]);
+        assert!(m.can_retire(0));
+        assert!(m.can_retire(1));
     }
 
     #[test]
@@ -2642,6 +2704,14 @@ fn prepared_pipelines_keep_the_same_device_even_when_maintenance8_is_available()
 }
 
 impl Gpu {
+    /// The queue the executor's sparse binds go on: `bqueue` where the device gave one, else the
+    /// graphics queue (the named fallback, as before the bind queue). Every native bind uses it
+    /// (`Submitter`, `Mirror::bind`, `bind_signal`, `bind_host`), so `BindOrder::chain` still
+    /// orders them, and each call is under `queue_lock`.
+    pub fn bind_queue(&self) -> vk::Queue {
+        self.bqueue.unwrap_or(self.queue)
+    }
+
     /// The device (`pick_device`), with the native modules' features.
     pub fn new() -> Result<Gpu, String> {
         Self::new_with(None)
@@ -3384,6 +3454,17 @@ impl Gpu {
                 Err(e) => (None, e),
             }
         };
+        // (The sparse binds' queue of its own, after every other queue is counted.)
+        let (bq_at, bqueue_said) = if !sparse_ok {
+            (None, "no sparse binding: no binds".to_string())
+        } else if !bind_queue_on() {
+            (None, "DS_NATIVE_BIND_QUEUE=0: the graphics queue".to_string())
+        } else {
+            match bind_queue_from(&families, &mut counts, family) {
+                Some((f, i)) => (Some((f, i)), format!("a queue of its own: family {f}, index {i}")),
+                None => (None, "the device has no free queue with sparse binding: the graphics queue".to_string()),
+            }
+        };
         let prios: Vec<Vec<f32>> = counts.iter().map(|&(_, n)| vec![1.0f32; n as usize]).collect();
         let qinfo: Vec<vk::DeviceQueueCreateInfo> = counts.iter().zip(&prios).filter(|(c, _)| c.1 > 0 && !offline()).map(|(c, p)| vk::DeviceQueueCreateInfo::default().queue_family_index(c.0).queue_priorities(p)).collect();
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_features(&features).enabled_extension_names(&ext_names).push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
@@ -3499,10 +3580,12 @@ impl Gpu {
         let wait_idle_proxy = extras.filter(|_| extras_on).and_then(|x| unsafe { (x.proxies.1)(device.handle(), c"vkDeviceWaitIdle".as_ptr()) }).map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkDeviceWaitIdle>(f) });
         let cqueue = cfam.map(|c| unsafe { device.get_device_queue(c, 0) });
         let jqueue = cfam.filter(|_| cq2).map(|c| unsafe { device.get_device_queue(c, 1) });
+        // SAFETY: a queue the device was made with (`bind_queue_from` took it in `counts`).
+        let bqueue = bq_at.filter(|_| !offline()).map(|(f, i)| unsafe { device.get_device_queue(f, i) });
         if let Ok(mut v) = QUEUE_NAMES.lock() {
             use ash::vk::Handle;
             v.clear();
-            v.extend([(Some(queue), Q_EXEC), (pqueue, "the presenter's queue"), (cqueue, Q_COMPUTE), (jqueue, Q_JOIN)].into_iter().filter_map(|(q, n)| q.map(|q| (q.as_raw(), n))));
+            v.extend([(Some(queue), Q_EXEC), (pqueue, "the presenter's queue"), (cqueue, Q_COMPUTE), (jqueue, Q_JOIN), (bqueue, Q_BIND)].into_iter().filter_map(|(q, n)| q.map(|q| (q.as_raw(), n))));
             if let Some(f) = &fg_queues {
                 v.extend([(f[0].2.as_raw(), "AMD frame generation's present queue"), (f[1].2.as_raw(), "AMD frame generation's image acquire queue"), (f[2].2.as_raw(), "AMD frame generation's async compute queue")]);
             }
@@ -3542,7 +3625,7 @@ impl Gpu {
             (None, gpl_said)
         };
         let m5_fns = (want_m5 && want_r2).then(|| ash::khr::maintenance5::Device::new(&instance, &device));
-        Ok(Gpu { maintenance8, _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>(), format!("{}{}", if want_r2 { "-r2" } else if robust1 { "-r1" } else { "" }, if req32.is_empty() { String::new() } else { format!("-s{:x}", req32.as_raw()) })), subgroup_size, sparse: sparse_ok, sparse_space: props.limits.sparse_address_space_size, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, hdr_md, fse, extras_on, extras_said, asks_on, asks_said, wait_idle_proxy, pqueue, fg_queues, fg_queues_said, memory_budget, pageable: want_pageable, robust: if want_r2 { 2 } else { robust1 as u8 }, m5: m5_fns, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
+        Ok(Gpu { maintenance8, _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, bqueue, bqueue_said, share_families, name, devices, driver_id: format!("{:08x}-{}{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>(), format!("{}{}", if want_r2 { "-r2" } else if robust1 { "-r1" } else { "" }, if req32.is_empty() { String::new() } else { format!("-s{:x}", req32.as_raw()) })), subgroup_size, sparse: sparse_ok, sparse_space: props.limits.sparse_address_space_size, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, hdr_md, fse, extras_on, extras_said, asks_on, asks_said, wait_idle_proxy, pqueue, fg_queues, fg_queues_said, memory_budget, pageable: want_pageable, robust: if want_r2 { 2 } else { robust1 as u8 }, m5: m5_fns, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
     }
 
     /// vkDeviceWaitIdle, through an upscaler SDK's proxy where it has the device (`Extras`: its
@@ -4747,4 +4830,81 @@ mod decl_tests {
 fn pre_turing_nvidia(instance: &ash::Instance, pick: vk::PhysicalDevice) -> bool {
     let pr = unsafe { instance.get_physical_device_properties(pick) };
     pr.vendor_id == 0x10de && pr.device_id < 0x1e00 && !(0x1db0..=0x1dbf).contains(&pr.device_id)
+}
+
+#[cfg(test)]
+mod bind_queue_tests {
+    use super::bind_queue_from;
+    use ash::vk;
+
+    fn fam(flags: vk::QueueFlags, n: u32) -> vk::QueueFamilyProperties {
+        vk::QueueFamilyProperties { queue_flags: flags, queue_count: n, ..Default::default() }
+    }
+
+    #[allow(non_snake_case)]
+    fn G() -> vk::QueueFlags {
+        vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER | vk::QueueFlags::SPARSE_BINDING
+    }
+
+    #[allow(non_snake_case)]
+    fn C() -> vk::QueueFlags {
+        vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER | vk::QueueFlags::SPARSE_BINDING
+    }
+
+    /// A made-up 16-queue graphics family (the executor's queue and the presenter's taken):
+    /// the next index of the same family, counted in `counts`.
+    #[test]
+    fn many_graphics_queues_give_the_next_index_of_that_family() {
+        let f = [fam(G(), 16), fam(C(), 8)];
+        let mut counts = vec![(0, 2), (1, 2)];
+        assert_eq!(bind_queue_from(&f, &mut counts, 0), Some((0, 2)));
+        assert_eq!(counts, [(0, 3), (1, 2)]);
+        // (A second ask takes the next one.)
+        assert_eq!(bind_queue_from(&f, &mut counts, 0), Some((0, 3)));
+    }
+
+    /// A made-up AMD-like report: one graphics queue (taken), a compute family with sparse binding
+    /// whose first two queues are the lanes' and the join's: its third.
+    #[test]
+    fn one_graphics_queue_takes_a_compute_familys_free_one() {
+        let f = [fam(G(), 1), fam(C(), 4), fam(vk::QueueFlags::TRANSFER, 2)];
+        let mut counts = vec![(0, 1), (1, 2)];
+        assert_eq!(bind_queue_from(&f, &mut counts, 0), Some((1, 2)));
+        assert_eq!(counts, [(0, 1), (1, 3)]);
+        // (No lanes: that family not in `counts` yet.)
+        let mut counts = vec![(0, 1)];
+        assert_eq!(bind_queue_from(&f, &mut counts, 0), Some((1, 0)));
+        assert_eq!(counts, [(0, 1), (1, 1)]);
+    }
+
+    /// One family with one queue, taken: None (the graphics queue stays the binds' queue).
+    #[test]
+    fn a_single_family_with_one_queue_gives_none() {
+        let f = [fam(G(), 1)];
+        let mut counts = vec![(0, 1)];
+        assert_eq!(bind_queue_from(&f, &mut counts, 0), None);
+        assert_eq!(counts, [(0, 1)]);
+    }
+
+    /// No other family has sparse binding (or all its queues are taken): None, counts unchanged.
+    #[test]
+    fn no_sparse_binding_elsewhere_gives_none() {
+        let no_sparse = vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER;
+        let f = [fam(G(), 1), fam(no_sparse, 4), fam(vk::QueueFlags::TRANSFER, 2)];
+        let mut counts = vec![(0, 1), (1, 2)];
+        assert_eq!(bind_queue_from(&f, &mut counts, 0), None);
+        assert_eq!(counts, [(0, 1), (1, 2)]);
+        let f = [fam(G(), 1), fam(C(), 2)];
+        let mut counts = vec![(0, 1), (1, 2)];
+        assert_eq!(bind_queue_from(&f, &mut counts, 0), None);
+    }
+
+    /// A graphics family whose queues lack sparse binding is never the bind queue's family.
+    #[test]
+    fn a_graphics_family_without_sparse_binding_is_not_used() {
+        let g = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
+        let f = [fam(g, 4), fam(C(), 2)];
+        let mut counts = vec![(0, 1)];
+        assert_eq!(bind_queue_from(&f, &mut counts, 0), Some((1, 0)));
+    }
 }
